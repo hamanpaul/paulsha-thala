@@ -196,9 +196,19 @@ fn m3_wp7_r11_real_core_opens_existing_core_lock_without_truncating_or_recreatin
         .expect("spawn real Core");
     core.wait_for_runtime_identity()
         .expect("Core publishes identity after locking");
+    // Windows LockFileEx is mandatory: while Core holds core.lock, another handle cannot read its
+    // bytes (os error 33). The length still shows that opening did not truncate the file, and the
+    // content is compared once Core has released the lock.
+    #[cfg(unix)]
     assert_eq!(
         fs::read(&lock_path).expect("read core.lock"),
         b"prepared-by-daemon",
+        "opening core.lock must not truncate it"
+    );
+    #[cfg(windows)]
+    assert_eq!(
+        fs::metadata(&lock_path).expect("stat core.lock").len(),
+        b"prepared-by-daemon".len() as u64,
         "opening core.lock must not truncate it"
     );
     #[cfg(unix)]
@@ -209,6 +219,12 @@ fn m3_wp7_r11_real_core_opens_existing_core_lock_without_truncating_or_recreatin
     }
     core.request_stop().expect("stop Core");
     assert!(core.wait().expect("Core shutdown").success());
+    #[cfg(windows)]
+    assert_eq!(
+        fs::read(&lock_path).expect("read core.lock after Core released it"),
+        b"prepared-by-daemon",
+        "opening core.lock must not truncate it"
+    );
 }
 
 /// m3-wp10-r2-rulings: a claim without a plan has no planner stage in its facts. Core still
@@ -464,6 +480,833 @@ fn m3_wp10_core_consumes_rediscovered_unavailable_agent_and_projects_doctor_stat
 }
 
 #[test]
+fn s17_2_real_job_quota_error_marks_exhausted() {
+    use thala_domain::agent::{DiscoveryRecord, HarnessKind, LoginState, SkillSupport};
+    use thala_domain::decision::{Decision, DecisionKind};
+    use thala_domain::ids::{DecisionId, Seq};
+    use thala_domain::resource::SubscriptionAvailability;
+    use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
+    use thala_testkit::builders::{builder_model, reviewer_model, ClaimFactsBuilder};
+
+    let runtime = common::TestRuntime::new().expect("isolated F-A9 runtime");
+    let mut config = common::daemon_config(&runtime).expect("injected daemon config");
+    config.tick_interval_ms = 10;
+    let primary_model = builder_model();
+    let scenario = runtime
+        .write_scenario(&serde_json::json!({
+            "paid_call": false,
+            "model": primary_model.model,
+            "stderr": "weekly quota exhausted",
+            "exit_code": 1
+        }))
+        .expect("write isolated quota failure scenario");
+    common::launch::add_fake_harness_environment(
+        &mut config,
+        runtime
+            .fake_harness_env("codex", &scenario)
+            .expect("build fake Codex environment"),
+    );
+
+    let connection = common::launch::open_test_store(&runtime).expect("open fixture store");
+    let head = thala_git::cli::GitCli::open(&runtime.repo_dir)
+        .expect("open fixture repository")
+        .head_commit(&runtime.repo_dir)
+        .expect("read fixture HEAD")
+        .expect("fixture has an initial commit");
+    let alternate_model = reviewer_model();
+    let mut facts = ClaimFactsBuilder::new("claim-f-a9-core").build();
+    facts.authorization.same_uid_opt_in = true;
+    facts.authorization.allowed_agent_models = vec![primary_model.clone(), alternate_model.clone()];
+    facts.jobs.clear();
+    facts.merge_queue.current_tip = head.clone();
+    facts
+        .gate_sources
+        .values_mut()
+        .for_each(|source| *source = head.clone());
+    facts.resources.subscriptions = vec![
+        SubscriptionAvailability {
+            subscription: "primary".into(),
+            agent_model: primary_model.clone(),
+            weekly_remaining_pct: None,
+            five_hour_exhausted: false,
+            rate_limited_retry_after_secs: None,
+            credential_ok: true,
+            cli_present: true,
+            weekly_reset_unix: None,
+            five_hour_reset_unix: None,
+            observed_unix: None,
+            valid_until_unix: None,
+        },
+        SubscriptionAvailability {
+            subscription: "alternate".into(),
+            agent_model: alternate_model.clone(),
+            weekly_remaining_pct: Some(50),
+            five_hour_exhausted: false,
+            rate_limited_retry_after_secs: None,
+            credential_ok: true,
+            cli_present: true,
+            weekly_reset_unix: None,
+            five_hour_reset_unix: None,
+            observed_unix: None,
+            valid_until_unix: None,
+        },
+    ];
+    let observed_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system time follows Unix epoch")
+        .as_secs()
+        .saturating_sub(60);
+    let primary_discovery = DiscoveryRecord {
+        harness: HarnessKind::Codex,
+        cli_present: true,
+        version: Some("fake-codex".into()),
+        available_models: vec![primary_model.model.clone()],
+        login: LoginState::LoggedIn,
+        quota_readable: false,
+        skill_support: SkillSupport::MaterializedDirectory,
+        signals: Default::default(),
+        observed_unix,
+        login_failure_valid_until_unix: None,
+    };
+    let alternate_discovery = DiscoveryRecord {
+        harness: HarnessKind::Claude,
+        cli_present: true,
+        version: Some("fake-claude".into()),
+        available_models: vec![alternate_model.model.clone()],
+        login: LoginState::LoggedIn,
+        quota_readable: true,
+        skill_support: SkillSupport::MaterializedDirectory,
+        signals: Default::default(),
+        observed_unix,
+        login_failure_valid_until_unix: None,
+    };
+    let job = common::launch::install_ready_builder_fixture(
+        &connection,
+        &mut facts,
+        head,
+        primary_discovery.clone(),
+        None,
+    )
+    .expect("install the current Ready builder job");
+    let capability = Snapshot::new(
+        SnapshotKind::AgentCapability,
+        Seq(facts.observed_seq.0.saturating_add(50)),
+        SnapshotBody::AgentCapability {
+            available: vec![primary_model.clone(), alternate_model.clone()],
+            discovered: vec![primary_discovery, alternate_discovery],
+        },
+    )
+    .expect("two-harness capability snapshot");
+    thala_store::write::insert_snapshot(&connection, &capability)
+        .expect("persist the alternative agent model");
+
+    let plan = facts.plan.as_ref().expect("fixture has a plan");
+    let next_seq: i64 = connection
+        .query_row(
+            "SELECT next FROM sequence WHERE name = 'facts'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("read next facts sequence");
+    let adoption = Decision {
+        id: DecisionId::from("f-a9-plan-adoption"),
+        claim: Some(job.claim.clone()),
+        kind: DecisionKind::PlanAdopted {
+            plan: plan.id.clone(),
+            revision: plan.revision,
+            plan_review: None,
+        },
+        seq: Seq(u64::try_from(next_seq).expect("facts sequence is non-negative")),
+    };
+    thala_store::write::insert_decision(&connection, &adoption)
+        .expect("persist plan adoption decision");
+    thala_store::write::adopt_plan(&connection, &plan.id, plan.revision, &adoption.id, &|_| {
+        true
+    })
+    .expect("adopt the builder plan");
+    let runtime_instance = thala_store::write::record_runtime_instance(
+        &connection,
+        RuntimeInstanceSource::Injected,
+        "ri-f-a9-core",
+        observed_unix,
+    )
+    .expect("record runtime instance");
+
+    // Let the regular Codex adapter parse the checked-in quota marker table. The executable is
+    // still the isolated fake harness; without this opt-in, test-support selects its deliberately
+    // smaller marker parser, which does not model weekly quota errors.
+    config.inherited_env.remove("THALA_FAKE_AS");
+    let wrappers = common::core_loop::launch_fake_ready_job(
+        &config,
+        &connection,
+        &runtime_instance.runtime_instance_id,
+        &job,
+    )
+    .expect("launch the fake job that reports weekly quota exhaustion");
+    assert_eq!(wrappers.len(), 1);
+    assert!(wrappers
+        .into_iter()
+        .next()
+        .unwrap()
+        .wait()
+        .unwrap()
+        .success());
+
+    let mut core =
+        common::core_loop::spawn_core(&runtime, &config, &runtime_instance.runtime_instance_id)
+            .expect("spawn real Core to collect the quota result");
+    core.wait_for_runtime_identity()
+        .expect("Core publishes runtime identity");
+    wait_for_job_collection(&connection, &job.r#ref);
+
+    let collected_failure: String = connection
+        .query_row(
+            "SELECT failure_class FROM job_results WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .expect("read collected quota failure");
+    let runtime_dir = Path::new(&config.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    assert_eq!(
+        collected_failure,
+        "weekly_quota_exhausted",
+        "terminal={}, stderr={}, stdout={}",
+        fs::read_to_string(runtime_dir.join("terminal.json")).unwrap_or_default(),
+        fs::read_to_string(runtime_dir.join("stderr.log")).unwrap_or_default(),
+        fs::read_to_string(runtime_dir.join("stdout.log")).unwrap_or_default(),
+    );
+    let facts = thala_store::facts::load_claim_facts(&connection, &job.claim)
+        .expect("load facts after Core harvest");
+    assert!(
+        facts.resources.subscriptions.iter().any(|availability| {
+            availability.agent_model == primary_model
+                && availability.weekly_remaining_pct == Some(0)
+        }),
+        "Core harvest must persist the primary model's exhausted quota"
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let reassigned = loop {
+        let jobs = thala_store::facts::load_jobs(&connection, &job.claim)
+            .expect("load jobs after Core reassignment");
+        if let Some(reassigned) = jobs
+            .iter()
+            .find(|candidate| candidate.stage == job.stage && candidate.r#ref.attempt == 2)
+        {
+            break reassigned.clone();
+        }
+        let view = thala_store::facts::load_derived_view(&connection, &job.claim)
+            .expect("load derived view while waiting for retry");
+        assert!(
+            Instant::now() < deadline,
+            "quota exhaustion did not dispatch the next builder attempt; jobs={jobs:#?}; view={view:#?}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(reassigned.agent_model, alternate_model);
+
+    core.request_stop().expect("stop Core");
+    assert!(core.wait().expect("Core shutdown").success());
+}
+
+#[test]
+fn s11_12_external_ready_binding_survives_daemon_launch_and_core_tick() {
+    use thala_domain::agent::{DiscoveryRecord, HarnessKind, LoginState, SkillSupport};
+    use thala_domain::decision::{Decision, DecisionKind};
+    use thala_domain::ids::{DecisionId, Seq};
+
+    struct ReleaseOnDrop(std::path::PathBuf);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let _ = fs::write(&self.0, b"release");
+        }
+    }
+
+    let runtime = common::TestRuntime::new().expect("isolated daemon runtime");
+    let mut config = common::daemon_config(&runtime).expect("injected daemon config");
+    config.tick_interval_ms = 10;
+    let release_path = runtime.root.path().join("release-external-ready");
+    let scenario = runtime
+        .write_scenario(&serde_json::json!({
+            "paid_call": false,
+            "wait_for_release_file": release_path,
+            "wait_timeout_ms": 60_000
+        }))
+        .expect("write harness scenario with an injected release barrier");
+    common::launch::add_fake_harness_environment(
+        &mut config,
+        runtime.fake_harness_env("codex", &scenario).unwrap(),
+    );
+    let pause_path = runtime.root.path().join("pause-before-harvest");
+    fs::write(&pause_path, b"pause").expect("pause Core at the harvest boundary");
+    config.inherited_env.insert(
+        "THALA_TEST_CORE_PAUSE_BEFORE_HARVEST".into(),
+        pause_path.to_string_lossy().into_owned(),
+    );
+    let _release_on_failure = ReleaseOnDrop(release_path.clone());
+
+    let connection = common::launch::open_test_store(&runtime).expect("open fixture store");
+    let git = thala_git::cli::GitCli::open(&runtime.repo_dir).expect("open fixture repository");
+    let head = git
+        .head_commit(&runtime.repo_dir)
+        .expect("read fixture HEAD")
+        .expect("fixture repository has an initial commit");
+    let mut facts =
+        thala_testkit::builders::ClaimFactsBuilder::new("claim-r5-external-ready").build();
+    // The plan's gate sources must be commits on the live target branch (plan validation
+    // checks them against Git); the builder's placeholder commits are not in this repository.
+    facts
+        .gate_sources
+        .values_mut()
+        .for_each(|source| *source = head.clone());
+    let model = facts
+        .authorization
+        .allowed_agent_models
+        .iter()
+        .find(|model| model.harness == "codex")
+        .expect("fixture authorizes Codex")
+        .model
+        .clone();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock follows Unix epoch")
+        .as_secs()
+        .saturating_sub(60);
+    let discovery = DiscoveryRecord {
+        harness: HarnessKind::Codex,
+        cli_present: true,
+        version: Some("fake-codex".into()),
+        available_models: vec![model],
+        login: LoginState::LoggedIn,
+        quota_readable: false,
+        skill_support: SkillSupport::MaterializedDirectory,
+        signals: Default::default(),
+        observed_unix: now,
+        login_failure_valid_until_unix: None,
+    };
+    let job = common::wp7::install_ready_builder_claim(
+        &connection,
+        &mut facts,
+        "job-r5-external-ready",
+        "reservation-r5-external-ready",
+        "budget-r5-external-ready",
+        head,
+        discovery,
+        8,
+        None,
+    )
+    .expect("write an externally assigned current Ready row");
+    let plan = facts.plan.as_ref().expect("fixture has a plan");
+    let next_seq: i64 = connection
+        .query_row(
+            "SELECT next FROM sequence WHERE name = 'facts'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("read next facts sequence");
+    let adoption_id = DecisionId::from("decision-r5-external-ready-adopt");
+    thala_store::write::insert_decision(
+        &connection,
+        &Decision {
+            id: adoption_id.clone(),
+            claim: Some(job.claim.clone()),
+            kind: DecisionKind::PlanAdopted {
+                plan: plan.id.clone(),
+                revision: plan.revision,
+                plan_review: None,
+            },
+            seq: Seq(u64::try_from(next_seq).unwrap()),
+        },
+    )
+    .expect("persist plan adoption");
+    thala_store::write::adopt_plan(&connection, &plan.id, plan.revision, &adoption_id, &|_| {
+        true
+    })
+    .expect("adopt fixture plan");
+    let previous_view_seq = thala_store::facts::load_derived_view(&connection, &job.claim)
+        .expect("read fixture view")
+        .map(|view| view.facts_seq.0)
+        .unwrap_or_default();
+    assert_eq!(job.r#ref.job.as_ref(), "job-r5-external-ready");
+
+    let mut daemon =
+        common::daemon::spawn_daemon(&runtime, &config).expect("spawn daemon with the real Core");
+    let ready_path = Path::new(&config.paths.state_dir).join("daemon-ready.json");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if ready_path.is_file() {
+            break;
+        }
+        if let Some(status) = daemon.try_wait().expect("probe daemon startup") {
+            panic!(
+                "daemon exited before ready ({status}): {}",
+                common::daemon::stderr_text(&daemon)
+            );
+        }
+        assert!(Instant::now() < deadline, "daemon did not become ready");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let runtime_dir = Path::new(&config.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    loop {
+        let jobs = thala_store::facts::load_jobs(&connection, &job.claim).unwrap();
+        if jobs.iter().any(|row| {
+            row.r#ref == job.r#ref
+                && row.current
+                && matches!(row.state, thala_domain::job::JobState::Launched(_))
+        }) && runtime_dir.join("runtime.json").is_file()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "daemon did not launch the external Ready row; {}",
+            common::wp10_core::core_diagnostics(&runtime, &mut daemon)
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let target_seq: u64 = connection
+        .query_row(
+            "SELECT next FROM sequence WHERE name = 'facts'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .expect("read sequence after daemon launch")
+        .try_into()
+        .unwrap();
+    fs::remove_file(&pause_path).expect("resume Core after launch");
+    loop {
+        let view = thala_store::facts::load_derived_view(&connection, &job.claim)
+            .expect("read Core projection");
+        let jobs =
+            thala_store::facts::load_jobs(&connection, &job.claim).expect("read job history");
+        if view
+            .as_ref()
+            .is_some_and(|view| view.facts_seq.0 >= target_seq.saturating_sub(1))
+        {
+            assert_eq!(jobs.len(), 1, "Core does not dispatch a duplicate attempt");
+            assert!(
+                jobs[0].current,
+                "Core keeps the launched external row current"
+            );
+            assert!(matches!(
+                jobs[0].state,
+                thala_domain::job::JobState::Launched(_)
+            ));
+            let cancel_requests: i64 = connection
+                .query_row(
+                    "SELECT count(*) FROM job_cancel_requests WHERE job_id = ?1 AND attempt = ?2",
+                    rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+                    |row| row.get(0),
+                )
+                .expect("query stale-attempt cancellation requests");
+            assert_eq!(cancel_requests, 0, "matching current job is not cancelled");
+            assert!(view.as_ref().unwrap().facts_seq.0 > previous_view_seq);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Core did not reconcile the external Ready binding; {}",
+            common::daemon::stderr_text(&daemon)
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    fs::write(&release_path, b"release").expect("release fake harness before daemon guard drops");
+}
+
+#[test]
+fn m3_wp10_r11_real_daemon_launches_conflict_builder_from_ship_candidate_ref() {
+    use std::process::Command;
+    use thala_domain::agent::{DiscoveryRecord, HarnessKind, LoginState, SkillSupport};
+    use thala_domain::authorization::AgentModel;
+    use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, LedgerEntry, LedgerKind};
+    use thala_domain::candidate::CandidateRefRecord;
+    use thala_domain::decision::{Decision, DecisionKind};
+    use thala_domain::evidence::{EvidenceProducer, EvidenceSubject, EvidenceVerdict};
+    use thala_domain::git_operation::{
+        ExpectedResult, GitOperation, GitOperationFailure, GitOperationKind, GitOperationResult,
+    };
+    use thala_domain::ids::{
+        BudgetId, DecisionId, JobId, LedgerEntryId, OperationId, ReservationId, Seq, TreeId,
+    };
+    use thala_domain::job::{JobRef, JobState};
+    use thala_domain::plan::StageInput;
+    use thala_domain::ship_candidate::{MergeStrategy, ShipCandidate, TargetTip};
+    use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
+
+    struct ReleaseOnDrop(std::path::PathBuf);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let _ = fs::write(&self.0, b"release");
+        }
+    }
+
+    let runtime = common::TestRuntime::new().expect("isolated conflict-builder runtime");
+    let mut config = common::daemon_config(&runtime).expect("injected daemon config");
+    config.tick_interval_ms = 10;
+    let release_path = runtime.root.path().join("release-conflict-builder");
+    let scenario = runtime
+        .write_scenario(&serde_json::json!({
+            "paid_call": false,
+            "wait_for_release_file": release_path,
+            "wait_timeout_ms": 60_000
+        }))
+        .expect("write isolated fake harness scenario");
+    common::launch::add_fake_harness_environment(
+        &mut config,
+        runtime
+            .fake_harness_env("codex", &scenario)
+            .expect("fake Codex environment"),
+    );
+
+    let git_output = |arguments: &[&str]| {
+        let output = Command::new("git")
+            .args(arguments)
+            .current_dir(&runtime.repo_dir)
+            .output()
+            .expect("Git is available to prepare the isolated conflict fixture");
+        assert!(
+            output.status.success(),
+            "git {arguments:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout)
+            .expect("Git output is UTF-8")
+            .trim()
+            .to_owned()
+    };
+    git_output(&["config", "user.name", "WP10 conflict fixture"]);
+    git_output(&["config", "user.email", "wp10@example.invalid"]);
+    let git = thala_git::cli::GitCli::open(&runtime.repo_dir).expect("open fixture Git repo");
+    let base = git
+        .head_commit(&runtime.repo_dir)
+        .expect("read base commit")
+        .expect("fixture has an initial commit");
+    git_output(&["checkout", "-b", "wp10-conflict-source"]);
+    fs::write(runtime.repo_dir.join("conflict.txt"), "source version\n")
+        .expect("write source side");
+    git_output(&["add", "--all"]);
+    git_output(&["commit", "--quiet", "-m", "source side"]);
+    let source_commit = thala_domain::ids::CommitId::from(git_output(&["rev-parse", "HEAD"]));
+    let source_tree = TreeId::from(git_output(&["rev-parse", "HEAD^{tree}"]));
+    git_output(&["checkout", "main"]);
+    fs::write(runtime.repo_dir.join("conflict.txt"), "target version\n")
+        .expect("write target side");
+    git_output(&["add", "--all"]);
+    git_output(&["commit", "--quiet", "-m", "target side"]);
+    let target_commit = thala_domain::ids::CommitId::from(git_output(&["rev-parse", "HEAD"]));
+    let (result_tree, conflict) = git
+        .form_ship_candidate_preview_with_conflicts(&source_commit, &target_commit)
+        .expect("preview source against target");
+    assert!(
+        conflict.is_some(),
+        "fixture creates an actual merge conflict"
+    );
+
+    let connection = common::launch::open_test_store(&runtime).expect("open fixture store");
+    let mut facts = thala_testkit::builders::ClaimFactsBuilder::development_m3()
+        .accepted_candidate(source_tree.as_ref(), base.as_ref())
+        .build();
+    facts.authorization.same_uid_opt_in = true;
+    facts.claim.target_branch = thala_domain::ids::BranchName::from("main");
+    facts.merge_queue.current_tip = target_commit.clone();
+    facts.merge_queue.position = Some(0);
+    facts.merge_queue.is_head = true;
+    facts.merge_queue.ahead.clear();
+    facts
+        .gate_sources
+        .values_mut()
+        .for_each(|source| *source = target_commit.clone());
+    let target_snapshot = facts.snapshots[&SnapshotKind::GitTargetTip].clone();
+    let SnapshotBody::GitTargetTip(mut target) = target_snapshot.body else {
+        panic!("fixture target-tip snapshot has Git body");
+    };
+    target.commit = target_commit.clone();
+    facts.snapshots.insert(
+        SnapshotKind::GitTargetTip,
+        Snapshot::new(
+            SnapshotKind::GitTargetTip,
+            target_snapshot.observed_seq,
+            SnapshotBody::GitTargetTip(target),
+        )
+        .expect("updated target-tip snapshot"),
+    );
+    // The development plan's skill list and gate sources must match the fixture repository and the
+    // skill root the Core rescans; otherwise the Core plans again and the one codex slot is taken.
+    common::launch_recovery::make_gate_configuration_valid(&mut facts, &runtime, &target_commit)
+        .expect("conflict fixture gets a valid gate configuration");
+    facts
+        .authorization
+        .allowed_git_operations
+        .insert(GitOperationKind::FormShipCandidate);
+    facts
+        .plan
+        .as_mut()
+        .expect("development plan")
+        .stages
+        .iter_mut()
+        .find(|stage| stage.id.as_ref() == "build")
+        .expect("builder stage")
+        .inputs
+        .push(StageInput::ShipCandidate);
+    let candidate = facts.candidates[0].clone();
+    facts.candidate_touched_paths.insert(
+        candidate.id.clone(),
+        std::collections::BTreeSet::from(["conflict.txt".to_owned()]),
+    );
+    let target = TargetTip {
+        repo: facts.claim.repo.clone(),
+        branch: facts.claim.target_branch.clone(),
+        commit: target_commit.clone(),
+    };
+    let ship = ShipCandidate::new(
+        facts.claim.id.clone(),
+        candidate.id.clone(),
+        target.clone(),
+        MergeStrategy::MergeCommit,
+        result_tree.clone(),
+        conflict,
+        Seq(30_002),
+    );
+    let candidate_ref_operation = OperationId::from("wp10-conflict-builder-candidate-ref");
+    facts.git_operations.push(GitOperation {
+        id: candidate_ref_operation.clone(),
+        claim: facts.claim.id.clone(),
+        kind: GitOperationKind::CreateCandidateRef,
+        expected_source: Some(source_commit.clone()),
+        expected_target: None,
+        strategy: None,
+        expected_result: Some(ExpectedResult::ResultTree(source_tree.clone())),
+        ship_candidate: None,
+        candidate: Some(candidate.id.clone()),
+        child_candidate: None,
+        requested_seq: Seq(30_000),
+        result: Some(GitOperationResult::Succeeded {
+            receipt: None,
+            ship_candidate: None,
+            pr_number: None,
+            resync: None,
+            archive: None,
+            completed_seq: Seq(30_001),
+        }),
+    });
+    facts.candidate_refs.push(CandidateRefRecord {
+        claim: facts.claim.id.clone(),
+        candidate: candidate.id.clone(),
+        ref_name: format!("refs/thala/candidates/{}/{}", facts.claim.id, candidate.id),
+        created_by: candidate_ref_operation,
+        recycled_by: None,
+        retain_until_unix: None,
+    });
+    // The candidate's live ref must exist in Git: the builder checks out the candidate's commit
+    // through it (launch.rs checkout_for_job), and the candidate is the source commit.
+    git_output(&[
+        "update-ref",
+        &format!("refs/thala/candidates/{}/{}", facts.claim.id, candidate.id),
+        source_commit.as_ref(),
+    ]);
+    let form_ship_operation = OperationId::from("wp10-conflict-builder-form-ship");
+    facts.git_operations.push(GitOperation {
+        id: form_ship_operation,
+        claim: facts.claim.id.clone(),
+        kind: GitOperationKind::FormShipCandidate,
+        expected_source: Some(source_commit.clone()),
+        expected_target: Some(target),
+        strategy: Some(MergeStrategy::MergeCommit),
+        expected_result: Some(ExpectedResult::ResultTree(result_tree.clone())),
+        ship_candidate: Some(ship.id.clone()),
+        candidate: Some(candidate.id.clone()),
+        child_candidate: None,
+        requested_seq: Seq(30_003),
+        result: Some(GitOperationResult::Failed {
+            failure: GitOperationFailure::Conflict,
+            completed_seq: Seq(30_004),
+        }),
+    });
+    facts.ship_candidates.push(ship.clone());
+    let ship_ref = format!("refs/thala/ship/{}/{}", facts.claim.id, ship.id);
+    git_output(&["update-ref", &ship_ref, source_commit.as_ref()]);
+
+    let spec_digest = facts
+        .latest_spec
+        .as_ref()
+        .unwrap_or(&facts.spec)
+        .content_digest();
+    let surfaces = ship.surfaces(&candidate, spec_digest).surfaces;
+    for (gate_id, criterion_id) in [
+        ("integration", "AC-3"),
+        ("conventions", "AC-4"),
+        ("preflight-ci", "AC-5"),
+    ] {
+        let gate = facts
+            .gates
+            .iter()
+            .find(|gate| gate.id.as_ref() == gate_id)
+            .expect("ship gate definition");
+        let mut evidence = facts.evidence[0].clone();
+        evidence.id = thala_domain::ids::EvidenceId::from(format!("wp10-ship-gate-{gate_id}"));
+        evidence.subject = EvidenceSubject::ShipCandidate(ship.id.clone());
+        evidence.producer = EvidenceProducer::Gate {
+            identity: gate.identity(),
+        };
+        evidence.origin = JobRef {
+            job: JobId::from(format!("wp10-ship-gate-{gate_id}")),
+            attempt: 1,
+        };
+        evidence.criteria =
+            std::collections::BTreeSet::from([thala_domain::ids::AcceptanceCriterionId::from(
+                criterion_id,
+            )]);
+        evidence.required_surfaces = gate
+            .evidence_surfaces
+            .iter()
+            .map(|surface| (*surface, *surfaces.get(surface).expect("ship surface")))
+            .collect();
+        evidence.verdict = EvidenceVerdict::Pass;
+        evidence.accepted = true;
+        facts.evidence.push(evidence);
+    }
+
+    let model = facts
+        .authorization
+        .allowed_agent_models
+        .iter()
+        .find(|model| model.harness == "codex")
+        .expect("fixture authorizes Codex")
+        .model
+        .clone();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock follows Unix epoch")
+        .as_secs()
+        .saturating_sub(60);
+    let discovery = DiscoveryRecord {
+        harness: HarnessKind::Codex,
+        cli_present: true,
+        version: Some("fake-codex".into()),
+        available_models: vec![model.clone()],
+        login: LoginState::LoggedIn,
+        quota_readable: false,
+        skill_support: SkillSupport::MaterializedDirectory,
+        signals: Default::default(),
+        observed_unix: now,
+        login_failure_valid_until_unix: None,
+    };
+    facts.snapshots.insert(
+        SnapshotKind::AgentCapability,
+        Snapshot::new(
+            SnapshotKind::AgentCapability,
+            Seq(30_005),
+            SnapshotBody::AgentCapability {
+                available: vec![AgentModel {
+                    harness: "codex".into(),
+                    model,
+                }],
+                discovered: vec![discovery],
+            },
+        )
+        .expect("fresh fake Codex snapshot"),
+    );
+    let budget_id = BudgetId::from("wp10-conflict-builder-budget");
+    let reservation = ReservationId::from("wp10-conflict-builder-reservation");
+    facts.budgets.push(
+        Budget::new(
+            budget_id.clone(),
+            BudgetScope::Claim,
+            BudgetOwner::Claim(facts.claim.id.clone()),
+            Units(1_000),
+        )
+        .expect("conflict builder budget"),
+    );
+    facts.ledger.extend([
+        LedgerEntry {
+            id: LedgerEntryId::from("wp10-conflict-builder-estimate"),
+            budget: budget_id.clone(),
+            reservation: reservation.clone(),
+            kind: LedgerKind::Estimate,
+            amount: Units(1),
+            job: None,
+            settlement_key: None,
+            seq: Seq(30_006),
+        },
+        LedgerEntry {
+            id: LedgerEntryId::from("wp10-conflict-builder-reserve"),
+            budget: budget_id,
+            reservation,
+            kind: LedgerKind::Reserve,
+            amount: Units(1),
+            job: None,
+            settlement_key: None,
+            seq: Seq(30_007),
+        },
+    ]);
+    let plan = facts.plan.as_ref().expect("fixture plan");
+    let adoption = Decision {
+        id: DecisionId::from("wp10-conflict-builder-plan-adopted"),
+        claim: Some(facts.claim.id.clone()),
+        kind: DecisionKind::PlanAdopted {
+            plan: plan.id.clone(),
+            revision: plan.revision,
+            plan_review: None,
+        },
+        seq: Seq(30_008),
+    };
+    facts.decisions.push(adoption.clone());
+    thala_testkit::builders::write_claim_facts_fixture(&connection, &facts)
+        .expect("persist conflict and gate facts");
+    thala_store::write::adopt_plan(&connection, &plan.id, plan.revision, &adoption.id, &|_| {
+        true
+    })
+    .expect("adopt conflict builder plan");
+
+    let mut daemon = common::daemon::spawn_daemon(&runtime, &config)
+        .expect("spawn daemon with supervised real Core");
+    let _release_on_failure = ReleaseOnDrop(release_path.clone());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let launched = loop {
+        let jobs = thala_store::facts::load_jobs(&connection, &facts.claim.id)
+            .expect("read conflict builder jobs");
+        if let Some(job) = jobs.into_iter().find(|job| {
+            job.current
+                && job.input.ship_candidate_input.as_ref() == Some(&ship.id)
+                && matches!(job.state, JobState::Launched(_))
+        }) {
+            break job;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Core did not launch a ShipCandidate builder; {}",
+            common::wp10_core::core_diagnostics(&runtime, &mut daemon)
+        );
+        if let Some(status) = daemon.try_wait().expect("probe daemon") {
+            panic!(
+                "daemon exited before conflict builder launch ({status}): {}",
+                common::wp10_core::core_diagnostics(&runtime, &mut daemon)
+            );
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(launched.persona, thala_domain::persona::Persona::Builder);
+    let runtime_dir = Path::new(&config.paths.runtime_root).join(format!(
+        "job-{}@{}",
+        launched.r#ref.job, launched.r#ref.attempt
+    ));
+    let launch: thala_domain::job::LaunchRecord =
+        thala_daemon::envelope_io::read_json(runtime_dir.join("launch.json"))
+            .expect("read conflict builder launch record");
+    assert_eq!(launch.input_manifest_digest, launched.input.digest());
+    let worktree = Path::new(launch.worktree_path.as_deref().expect("builder worktree"));
+    assert_eq!(
+        git.head_commit(worktree)
+            .expect("read conflict builder checkout")
+            .as_ref(),
+        Some(&source_commit),
+        "conflict builder checks out the source commit held by the ShipCandidate ref"
+    );
+    fs::write(&release_path, b"release").expect("release fake builder before daemon shutdown");
+}
+
+#[test]
 fn m3_wp10_real_core_tick_stats_are_read_by_monitor_doctor() {
     let runtime = common::TestRuntime::new().expect("isolated Core runtime");
     let config = common::daemon_config(&runtime).expect("injected daemon config");
@@ -586,9 +1429,20 @@ fn e7_f_w4_builder_head_commit_creates_branch_ref_and_candidate() {
         .unwrap()
         .into_iter()
         .find_map(|(name, commit)| (name == branch).then_some(commit));
+    let interrupted_facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
     assert!(
         branch_target.is_some(),
-        "Core installs the candidate ref before harvest commit"
+        "Core installs the candidate ref before harvest commit; refs={:?}; launch worktree_path={:?}; \
+         intent worktree paths={:?}; job outcome records={:?}\n{}",
+        git.for_each_ref("refs/heads/").unwrap_or_default(),
+        launch.worktree_path,
+        interrupted_facts
+            .worktrees
+            .iter()
+            .map(|record| (&record.intent.job, &record.intent.path, &record.intent.branch))
+            .collect::<Vec<_>>(),
+        interrupted_facts.pending_results,
+        core.stderr_diagnostics()
     );
 
     let mut core =
@@ -859,6 +1713,7 @@ fn install_adopted_builder_claim(
     connection: &thala_store::connection::Connection,
     claim_id: &str,
     closing: std::collections::BTreeSet<thala_domain::git_operation::GitOperationKind>,
+    global_capacity: u32,
 ) -> thala_domain::job::Job {
     let head = thala_git::cli::GitCli::open(&runtime.repo_dir)
         .expect("open fixture repository")
@@ -867,6 +1722,8 @@ fn install_adopted_builder_claim(
         .expect("fixture repository has an initial commit");
     let mut facts = thala_testkit::builders::ClaimFactsBuilder::new(claim_id).build();
     facts.authorization.same_uid_opt_in = true;
+    facts.authorization.max_concurrent_jobs_global = global_capacity;
+    facts.authorization.max_concurrent_jobs_per_subscription = global_capacity;
     facts
         .authorization
         .allowed_git_operations
@@ -966,6 +1823,7 @@ fn m3_wp10_r2_collected_builder_commit_creates_candidate_ref_with_result_tree() 
 
     let runtime = common::TestRuntime::new().expect("isolated Core runtime");
     let mut config = common::daemon_config(&runtime).expect("injected daemon config");
+    config.worktree_capacity = 16;
     let scenario = runtime
         .write_scenario(&serde_json::json!({"paid_call": false}))
         .expect("write non-paid fake harness scenario");
@@ -979,6 +1837,7 @@ fn m3_wp10_r2_collected_builder_commit_creates_candidate_ref_with_result_tree() 
         &connection,
         "claim-wp10-r2-candidate-ref",
         BTreeSet::from([GitOperationKind::CreateCandidateRef]),
+        8,
     );
     let runtime_instance = thala_store::write::record_runtime_instance(
         &connection,
@@ -1015,11 +1874,135 @@ fn m3_wp10_r2_collected_builder_commit_creates_candidate_ref_with_result_tree() 
     assert_eq!(wrappers.len(), 1);
     assert!(wrappers.remove(0).wait().unwrap().success());
 
+    config.inherited_env.insert(
+        "THALA_TEST_CRASH_AT".into(),
+        "core_candidate_accepted_before_ref_intent".into(),
+    );
+    let mut accepted_without_intent =
+        common::core_loop::spawn_core(&runtime, &config, &runtime_instance.runtime_instance_id)
+            .expect("spawn Core with candidate-accepted-before-intent crash point");
+    accepted_without_intent
+        .wait_for_runtime_identity()
+        .expect("Core publishes runtime identity before collecting the builder");
+    assert!(
+        !accepted_without_intent
+            .wait()
+            .expect("Core exits after accepting the candidate")
+            .success(),
+        "the crash point interrupts Core after candidate acceptance but before ref intent"
+    );
+    config.inherited_env.remove("THALA_TEST_CRASH_AT");
+    wait_for_job_collection(&connection, &job.r#ref);
+
+    let (accepted_candidates, candidate_refs, candidate_ref_operations): (i64, i64, i64) =
+        connection
+            .query_row(
+                "SELECT (SELECT count(*) FROM candidates WHERE claim_id = ?1),
+                        (SELECT count(*) FROM candidate_refs WHERE claim_id = ?1),
+                        (SELECT count(*) FROM git_operations
+                         WHERE claim_id = ?1 AND kind = 'create_candidate_ref')",
+                rusqlite::params![job.claim.as_ref()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+    assert_eq!(
+        accepted_candidates, 1,
+        "harvest accepts the builder candidate once"
+    );
+    assert_eq!(candidate_refs, 0, "the ref has not been created yet");
+    assert_eq!(
+        candidate_ref_operations, 0,
+        "the crash preceded the ref intent"
+    );
+
+    config.inherited_env.insert(
+        "THALA_TEST_CRASH_AT".into(),
+        "git_after_ref_update_before_result".into(),
+    );
+    let mut interrupted =
+        common::core_loop::spawn_core(&runtime, &config, &runtime_instance.runtime_instance_id)
+            .expect("spawn Core with K7 result-write crash point");
+    interrupted
+        .wait_for_runtime_identity()
+        .expect("Core publishes runtime identity before harvesting");
+    assert!(
+        !interrupted
+            .wait()
+            .expect("K7 Core exits at crash point")
+            .success(),
+        "K7 interrupts Core after ref update and before result persistence"
+    );
+    config.inherited_env.remove("THALA_TEST_CRASH_AT");
+
+    let candidate_ref_before_reconcile: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM candidate_refs WHERE claim_id = ?1",
+            rusqlite::params![job.claim.as_ref()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(candidate_ref_before_reconcile, 0);
+    let operation_without_result: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM git_operations
+             WHERE claim_id = ?1 AND kind = 'create_candidate_ref' AND result_kind IS NULL",
+            rusqlite::params![job.claim.as_ref()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(operation_without_result, 1);
+    connection
+        .execute_batch(
+            "CREATE TRIGGER fail_wp10_candidate_ref_result
+             BEFORE INSERT ON candidate_refs
+             BEGIN SELECT RAISE(FAIL, 'injected candidate ref result transaction failure'); END;",
+        )
+        .unwrap();
+
     let mut core =
         common::core_loop::spawn_core(&runtime, &config, &runtime_instance.runtime_instance_id)
-            .expect("spawn real Core to collect builder output");
+            .expect("spawn replacement Core to reconcile K7");
     core.wait_for_runtime_identity()
-        .expect("Core publishes runtime identity");
+        .expect("replacement Core publishes runtime identity");
+    let tick_path = Path::new(&config.paths.state_dir).join("core-tick.json");
+    let previous_tick_unix = fs::read(&tick_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|tick| tick.get("tick_unix").and_then(serde_json::Value::as_u64));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let current_tick_unix = fs::read(&tick_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .and_then(|tick| tick.get("tick_unix").and_then(serde_json::Value::as_u64));
+        if current_tick_unix.is_some() && current_tick_unix != previous_tick_unix {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "replacement Core did not publish its first reconciliation tick"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let (failed_result_count, candidate_ref_count): (i64, i64) = connection
+        .query_row(
+            "SELECT (SELECT count(*) FROM git_operations WHERE claim_id = ?1 AND kind = 'create_candidate_ref' AND result_kind IS NOT NULL),
+                    (SELECT count(*) FROM candidate_refs WHERE claim_id = ?1)",
+            rusqlite::params![job.claim.as_ref()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        failed_result_count, 0,
+        "the injected result transaction rolled back"
+    );
+    assert_eq!(
+        candidate_ref_count, 0,
+        "candidate_refs shares the result transaction"
+    );
+    connection
+        .execute_batch("DROP TRIGGER fail_wp10_candidate_ref_result;")
+        .unwrap();
     wait_for_job_collection(&connection, &job.r#ref);
 
     let runtime_dir = Path::new(&config.paths.runtime_root)
@@ -1035,7 +2018,14 @@ fn m3_wp10_r2_collected_builder_commit_creates_candidate_ref_with_result_tree() 
     let candidate = facts
         .candidates
         .first()
-        .expect("harvest accepted the builder candidate");
+        .unwrap_or_else(|| {
+            panic!(
+                "harvest accepted the builder candidate; jobs={:#?}; pending_results={:#?}; diagnostic={}",
+                facts.jobs,
+                facts.pending_results,
+                claim_derivation_diagnostic(&connection, &job.claim)
+            )
+        });
     let CandidateIdentity::Git { tree, .. } = &candidate.identity else {
         panic!("the builder candidate has a Git identity");
     };
@@ -1073,13 +2063,122 @@ fn m3_wp10_r2_collected_builder_commit_creates_candidate_ref_with_result_tree() 
     assert_eq!(operation.0.as_deref(), Some("result_tree"));
     assert_eq!(operation.1.as_deref(), Some(tree.as_str()));
     assert_eq!(operation.2.as_deref(), Some("succeeded"));
+    let candidate_ref: Option<(String, String, String)> = connection
+        .query_row(
+            "SELECT ref_name, candidate_id, created_by FROM candidate_refs WHERE claim_id = ?1",
+            rusqlite::params![job.claim.as_ref()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .unwrap();
+    assert_eq!(
+        candidate_ref,
+        Some((
+            format!("refs/thala/candidates/{}/{}", job.claim, candidate.id),
+            candidate.id.to_string(),
+            connection
+                .query_row(
+                    "SELECT operation_id FROM git_operations WHERE claim_id = ?1 AND kind = 'create_candidate_ref' AND result_kind = 'succeeded'",
+                    rusqlite::params![job.claim.as_ref()],
+                    |row| row.get::<_, String>(0),
+                )
+                .unwrap(),
+        )),
+        "candidate ref ownership must be committed with the successful Git operation"
+    );
     let refs = git.for_each_ref("refs/thala/candidates/").unwrap();
     assert!(
         refs.iter().any(|(_, commit)| commit == &builder_head),
         "the candidate ref points at the builder commit; refs={refs:?}"
     );
 
-    core.request_stop().expect("stop Core");
+    let reviewer_scenario = runtime
+        .write_scenario(&serde_json::json!({"paid_call": false}))
+        .expect("write non-paid fake reviewer scenario");
+    common::launch::add_fake_harness_environment(
+        &mut config,
+        runtime
+            .fake_harness_env("claude", &reviewer_scenario)
+            .unwrap(),
+    );
+    let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+    let reviewer_model = facts
+        .authorization
+        .allowed_agent_models
+        .iter()
+        .find(|model| model.harness == "claude")
+        .expect("builder fixture authorizes a Claude reviewer")
+        .model
+        .clone();
+    let existing_capability = facts
+        .snapshots
+        .get(&SnapshotKind::AgentCapability)
+        .expect("fixture has a capability snapshot");
+    let (mut available, mut discovered) = match &existing_capability.body {
+        SnapshotBody::AgentCapability {
+            available,
+            discovered,
+        } => (available.clone(), discovered.clone()),
+        _ => panic!("fixture capability snapshot has the right body"),
+    };
+    available.push(thala_domain::authorization::AgentModel {
+        harness: "claude".into(),
+        model: reviewer_model,
+    });
+    discovered.push(DiscoveryRecord {
+        harness: HarnessKind::Claude,
+        cli_present: true,
+        version: Some("fake-claude".into()),
+        available_models: vec!["haiku".into()],
+        login: LoginState::LoggedIn,
+        quota_readable: false,
+        skill_support: SkillSupport::MaterializedDirectory,
+        signals: Default::default(),
+        observed_unix: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock after the epoch")
+            .as_secs()
+            .saturating_sub(60),
+        login_failure_valid_until_unix: None,
+    });
+    thala_store::write::insert_snapshot_if_changed(
+        &connection,
+        SnapshotKind::AgentCapability,
+        SnapshotBody::AgentCapability {
+            available,
+            discovered,
+        },
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock after the epoch")
+            .as_secs(),
+    )
+    .expect("add a fake Claude discovery for the reviewer stage");
+
+    let reviewer = {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+            if let Some(reviewer) = facts.jobs.iter().find(|candidate_job| {
+                candidate_job.persona == thala_domain::persona::Persona::Reviewer
+                    && candidate_job.agent_model.harness == "claude"
+                    && candidate_job.input.candidate_input.as_ref() == Some(&candidate.id)
+                    && matches!(candidate_job.state, thala_domain::job::JobState::Ready)
+            }) {
+                break reviewer.clone();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Core did not dispatch a CurrentCandidate reviewer job; {}",
+                claim_derivation_diagnostic(&connection, &job.claim)
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    assert_eq!(reviewer.input.candidate_input.as_ref(), Some(&candidate.id));
+    assert_eq!(reviewer.stage.as_ref(), "review");
+    core.request_stop()
+        .expect("stop Core after deriving reviewer job");
     assert!(core.wait().expect("Core shutdown").success());
 }
 
@@ -1107,6 +2206,7 @@ fn m3_wp10_r6_uncommitted_builder_records_candidate_not_retained_and_retries() {
         &connection,
         "claim-wp10-r6-not-retained",
         BTreeSet::new(),
+        2,
     );
     let runtime_instance = thala_store::write::record_runtime_instance(
         &connection,
@@ -1179,6 +2279,110 @@ fn m3_wp10_r6_uncommitted_builder_records_candidate_not_retained_and_retries() {
 
     core.request_stop().expect("stop Core");
     assert!(core.wait().expect("Core shutdown").success());
+}
+
+/// m3-wp12b-r6-rulings (c). A terminal Failed builder can still leave a commit in its worktree.
+/// Harvest records that output as CandidateNotRetained so the worktree deletion condition (3) is
+/// satisfied without accepting or referencing the commit.
+#[test]
+fn m3_wp12b_r6_failed_builder_commit_records_candidate_not_retained() {
+    use std::collections::BTreeSet;
+    use thala_git::cli::GitCli;
+
+    let runtime = common::TestRuntime::new().expect("isolated Core runtime");
+    let mut config = common::daemon_config(&runtime).expect("injected daemon config");
+    let scenario = runtime
+        .write_scenario(&serde_json::json!({"paid_call": false}))
+        .expect("write non-paid fake harness scenario");
+    common::launch::add_fake_harness_environment(
+        &mut config,
+        runtime.fake_harness_env("codex", &scenario).unwrap(),
+    );
+    let connection = common::launch::open_test_store(&runtime).expect("open fixture store");
+    let job = install_adopted_builder_claim(
+        &runtime,
+        &connection,
+        "claim-wp12b-r6-failed-commit",
+        BTreeSet::new(),
+        2,
+    );
+    let runtime_instance = thala_store::write::record_runtime_instance(
+        &connection,
+        RuntimeInstanceSource::Injected,
+        "ri-wp12b-r6-failed-commit",
+        1_800_000_000,
+    )
+    .expect("record runtime instance");
+    set_builder_scenario(
+        &config,
+        &job,
+        serde_json::json!([
+            ["add", "builder-output.txt"],
+            ["commit", "--quiet", "-m", "failed builder output"]
+        ]),
+    );
+    let scenario_path = config
+        .inherited_env
+        .get("THALA_FAKE_SCENARIO")
+        .expect("fixture provides a fake harness scenario");
+    let mut scenario: serde_json::Value =
+        serde_json::from_slice(&fs::read(scenario_path).unwrap()).unwrap();
+    scenario["write_file"] = serde_json::json!("builder-output.txt");
+    scenario["write_content"] = serde_json::json!("unaccepted builder output\n");
+    scenario["exit_code"] = serde_json::json!(1);
+    fs::write(scenario_path, serde_json::to_vec(&scenario).unwrap()).unwrap();
+
+    let mut wrappers = common::core_loop::launch_fake_ready_job(
+        &config,
+        &connection,
+        &runtime_instance.runtime_instance_id,
+        &job,
+    )
+    .expect("launch builder that commits then fails");
+    assert_eq!(wrappers.len(), 1);
+    assert!(wrappers.remove(0).wait().unwrap().success());
+
+    let mut core =
+        common::core_loop::spawn_core(&runtime, &config, &runtime_instance.runtime_instance_id)
+            .expect("spawn real Core to collect failed builder output");
+    core.wait_for_runtime_identity()
+        .expect("Core publishes runtime identity");
+    wait_for_job_collection(&connection, &job.r#ref);
+    core.request_stop().expect("stop Core");
+    assert!(core.wait().expect("Core shutdown").success());
+
+    let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+    assert!(facts.pending_results.iter().any(|result| {
+        result.binding.job == job.r#ref
+            && matches!(result.outcome, thala_domain::job::JobOutcome::Failed(_))
+    }));
+    assert!(facts.decisions.iter().any(|decision| matches!(
+        &decision.kind,
+        thala_domain::decision::DecisionKind::CandidateNotRetained { job: retained, .. }
+            if retained == &job.r#ref
+    )));
+    assert!(
+        facts.candidates.is_empty(),
+        "failed output is not a candidate"
+    );
+    assert!(
+        facts.candidate_refs.is_empty(),
+        "failed output gets no candidate ref"
+    );
+    let worktree = facts
+        .worktrees
+        .iter()
+        .find(|record| record.intent.job == job.r#ref)
+        .expect("builder worktree record persists");
+    assert!(
+        thala_domain::worktree::worktree_condition(&facts, worktree).output_preserved,
+        "CandidateNotRetained satisfies deletion condition (3)"
+    );
+    let git = GitCli::open(&runtime.repo_dir).unwrap();
+    assert!(git
+        .for_each_ref("refs/thala/candidates/")
+        .unwrap()
+        .is_empty());
 }
 
 #[test]
@@ -1518,9 +2722,20 @@ fn c8_c_confirmed_absent_job_is_harvested_and_next_attempt_generation_plus_one()
                     format!("close: {closure:?}")
                 }
             };
+            let attempt_files = fs::read_dir(&runtime_dir)
+                .map(|entries| {
+                    entries
+                        .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let wrapper_stderr = fs::read_to_string(runtime_dir.join("wrapper.stderr.log"))
+                .unwrap_or_else(|error| format!("<unavailable: {error}>"));
             panic!(
-                "Core did not dispatch the next attempt; plan_stages={stages:?}; jobs={jobs:#?}; pending_results={:#?}; actions={actions}",
-                facts.pending_results
+                "Core did not dispatch the next attempt; plan_stages={stages:?}; jobs={jobs:#?}; pending_results={:#?}; actions={actions}\nplanner runtime files={attempt_files:?}\nplanner wrapper.stderr.log:\n{wrapper_stderr}\n{}",
+                facts.pending_results,
+                core.stderr_diagnostics()
             );
         }
         thread::sleep(Duration::from_millis(10));
@@ -2538,6 +3753,231 @@ fn s7_2_stage_with_unconfirmed_exit_is_not_redispatched() {
     );
 }
 
+/// WP10 re-runs the WP7 F-L16 pending-launch race with the real Core process. A binding change
+/// lets Core supersede the old Ready row, but the daemon's launch-pending fact must keep the stage
+/// occupied until the still-live wrapper is mechanically stopped.
+#[cfg(unix)]
+#[test]
+fn linux_s11_7_real_core_spawned_before_launched_window_never_redispatches_stage() {
+    use std::path::PathBuf;
+    use thala_daemon::platform::ProcessTreePort;
+    use thala_domain::authorization::AgentModel;
+    use thala_domain::job::LaunchRecord;
+    use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
+
+    struct RunningWrapperCleanup {
+        launch: LaunchRecord,
+        release: PathBuf,
+        inherited_env: BTreeMap<String, String>,
+    }
+    impl Drop for RunningWrapperCleanup {
+        fn drop(&mut self) {
+            let _ = fs::write(&self.release, b"release");
+            let process_tree =
+                thala_daemon::platform::unix::process_tree_port(self.inherited_env.clone());
+            let _ = process_tree.kill_by_nonce(&self.launch, 1);
+        }
+    }
+
+    let runtime = common::TestRuntime::new().expect("isolated Core runtime");
+    let (mut config, connection, claim) =
+        core_loop_open_claim_fixture(&runtime, "claim-wp10-f-l16-real-core");
+    config.tick_interval_ms = 10;
+    let release = runtime.root.path().join("release-f-l16-wrapper");
+    let scenario_path = runtime
+        .write_scenario(&serde_json::json!({
+            "paid_call": false,
+            "wait_for_release_file": release,
+            "wait_timeout_ms": 60_000
+        }))
+        .expect("write fake harness release barrier");
+    common::launch::add_fake_harness_environment(
+        &mut config,
+        runtime.fake_harness_env("codex", &scenario_path).unwrap(),
+    );
+
+    let mut first_core =
+        common::core_loop::spawn_core(&runtime, &config, "ri-wp10-f-l16-real-core")
+            .expect("spawn Core to dispatch the initial Ready row");
+    first_core
+        .wait_for_runtime_identity()
+        .expect("initial Core publishes identity");
+    let tick_path = Path::new(&config.paths.state_dir).join("core-tick.json");
+    let first_tick = wait_for_core_tick_after(&tick_path, None);
+    let old_job = thala_store::facts::load_jobs(&connection, &claim)
+        .expect("load initial Core dispatch")
+        .into_iter()
+        .find(|job| {
+            job.current
+                && job.state == thala_domain::job::JobState::Ready
+                && job.agent_model.harness == "codex"
+        })
+        .expect("Core dispatches the Codex Ready row");
+    first_core
+        .request_stop()
+        .expect("stop Core before changing the binding");
+    assert!(first_core.wait().expect("initial Core shutdown").success());
+
+    let facts = thala_store::facts::load_claim_facts(&connection, &claim)
+        .expect("load the claim's current facts");
+    let discovery = facts
+        .snapshots
+        .get(&SnapshotKind::AgentCapability)
+        .and_then(|snapshot| match &snapshot.body {
+            SnapshotBody::AgentCapability { discovered, .. } => discovered
+                .iter()
+                .find(|record| record.harness == HarnessKind::Codex)
+                .cloned(),
+            _ => None,
+        })
+        .expect("fixture has Codex discovery");
+    let mut scenario: serde_json::Value =
+        serde_json::from_slice(&fs::read(&scenario_path).unwrap()).unwrap();
+    scenario["wait_for_release_file"] = serde_json::json!(release);
+    fs::write(&scenario_path, serde_json::to_vec(&scenario).unwrap()).unwrap();
+    let launch_status = common::launch_recovery::crash_launch_subprocess_with_real_wrapper(
+        &runtime,
+        &config,
+        &discovery,
+        thala_daemon::crash_point::CrashPoint::LaunchAfterSpawn,
+    )
+    .expect("launch helper reaches the post-spawn failpoint");
+    assert!(
+        !launch_status.success(),
+        "launch helper must stop after spawning the wrapper"
+    );
+
+    let runtime_dir = Path::new(&config.paths.runtime_root).join(format!(
+        "job-{}@{}",
+        old_job.r#ref.job, old_job.r#ref.attempt
+    ));
+    let launch: LaunchRecord =
+        thala_daemon::envelope_io::read_json(runtime_dir.join("launch.json"))
+            .expect("post-spawn launch record is durable");
+    let cleanup = RunningWrapperCleanup {
+        launch: launch.clone(),
+        release: release.clone(),
+        inherited_env: config.inherited_env.clone(),
+    };
+    let exec_count = Path::new(
+        config
+            .inherited_env
+            .get("THALA_FAKE_EXEC_COUNT")
+            .expect("fixture configures the fake harness execution counter"),
+    );
+    let process_tree =
+        thala_daemon::platform::unix::process_tree_port(config.inherited_env.clone());
+    let spawned_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if process_tree.nonce_process_exists(&launch.nonce, &launch) == Some(true)
+            && exec_count.is_file()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < spawned_deadline,
+            "post-spawn wrapper did not remain alive"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        fs::read_to_string(exec_count).unwrap().lines().count(),
+        1,
+        "the fake harness was spawned once"
+    );
+
+    let mut authorization = facts.authorization.clone();
+    authorization.version += 1;
+    let alternate = AgentModel {
+        harness: "codex".into(),
+        model: "gpt-6-wp10-f-l16-alternate".into(),
+    };
+    authorization.allowed_agent_models = vec![alternate.clone()];
+    thala_store::write::insert_authorization_version(
+        &connection,
+        &claim,
+        authorization.version,
+        &authorization,
+    )
+    .expect("persist changed builder binding");
+    let mut alternate_discovery = discovery;
+    alternate_discovery.available_models = vec![alternate.model.clone()];
+    alternate_discovery.observed_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system time follows Unix epoch")
+        .as_secs()
+        .saturating_sub(60);
+    thala_store::write::insert_snapshot(
+        &connection,
+        &Snapshot::new(
+            SnapshotKind::AgentCapability,
+            Seq(facts.observed_seq.0.saturating_add(100)),
+            SnapshotBody::AgentCapability {
+                available: vec![alternate.clone()],
+                discovered: vec![alternate_discovery],
+            },
+        )
+        .expect("alternate discovery snapshot"),
+    )
+    .expect("persist alternate discovery");
+
+    let mut core = common::core_loop::spawn_core(&runtime, &config, "ri-wp10-f-l16-real-core")
+        .expect("restart real Core against the changed binding");
+    core.wait_for_runtime_identity()
+        .expect("replacement Core publishes identity");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut last_tick = first_tick;
+    loop {
+        last_tick = wait_for_core_tick_after(&tick_path, Some(last_tick));
+        let jobs = thala_store::facts::load_jobs(&connection, &claim)
+            .expect("load jobs after real Core tick");
+        if jobs
+            .iter()
+            .any(|job| job.r#ref == old_job.r#ref && !job.current)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "real Core did not reconcile the changed binding"
+        );
+    }
+    for _ in 0..3 {
+        last_tick = wait_for_core_tick_after(&tick_path, Some(last_tick));
+        let jobs = thala_store::facts::load_jobs(&connection, &claim)
+            .expect("load history while the old wrapper is alive");
+        assert_eq!(
+            jobs.len(),
+            1,
+            "real Core must not dispatch a new attempt while launch is pending"
+        );
+        assert!(
+            process_tree.nonce_process_exists(&launch.nonce, &launch) == Some(true),
+            "the original wrapper remains alive during the occupied-stage window"
+        );
+        let facts = thala_store::facts::load_claim_facts_with_runtime(
+            &connection,
+            &claim,
+            &launch.runtime_instance_id,
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system time follows Unix epoch")
+                .as_secs(),
+        )
+        .expect("load launch-pending Core facts");
+        assert_eq!(
+            thala_domain::job::stage_dispatch_holds(&facts).get(&old_job.stage),
+            Some(&thala_domain::job::DispatchHoldReason::ExitUnconfirmed(
+                old_job.r#ref.clone()
+            )),
+            "the real Core preserves the occupied-stage hold"
+        );
+    }
+    core.request_stop().expect("stop replacement Core");
+    assert!(core.wait().expect("Core shutdown").success());
+    drop(cleanup);
+}
+
 #[test]
 fn s7_2_superseded_ready_job_releases_reservation() {
     let runtime = common::TestRuntime::new().expect("isolated Core runtime");
@@ -2826,10 +4266,13 @@ fn wait_for_core_tick_after(path: &Path, previous: Option<SystemTime>) -> System
                 return modified;
             }
         }
-        assert!(
-            Instant::now() < deadline,
-            "Core did not publish its next tick"
-        );
+        if Instant::now() >= deadline {
+            // The tick file's own stats separate a stopped Core (tick_unix stale) from a slow tick
+            // (large last_tick_ms) on platforms where this wait times out.
+            let stats =
+                fs::read_to_string(path).unwrap_or_else(|error| format!("<unreadable: {error}>"));
+            panic!("Core did not publish its next tick; core-tick.json={stats}");
+        }
         thread::sleep(Duration::from_millis(1));
     }
 }
@@ -2904,11 +4347,12 @@ fn core_loop_open_claim_fixture_with(
         quota_readable: false,
         skill_support: SkillSupport::MaterializedDirectory,
         signals: Default::default(),
-        // 盤點時戳必須不晚於現在：launch 前新鮮度把未來時戳視為過期（§6.3 第 2 步）。
+        // Keep the fixture safely inside the freshness window despite a wall-clock step.
         observed_unix: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("system clock after Unix epoch")
-            .as_secs(),
+            .as_secs()
+            .saturating_sub(60),
         login_failure_valid_until_unix: None,
     };
     facts.snapshots.insert(

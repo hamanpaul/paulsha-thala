@@ -1641,6 +1641,7 @@ fn reconcile_with_history(facts: &ClaimFacts, git: Option<&dyn GitHistoryPort>) 
         .unwrap_or_default();
 
     let mut retry_counts = BTreeMap::new();
+    let mut retry_counted_jobs = BTreeSet::new();
     for result in &applied_results {
         if let JobOutcome::Failed(class) = result.outcome {
             if matches!(class.recovery(), Recovery::Retry | Recovery::Semantic) {
@@ -1649,14 +1650,18 @@ fn reconcile_with_history(facts: &ClaimFacts, git: Option<&dyn GitHistoryPort>) 
                     .iter()
                     .find(|job| job.r#ref == result.binding.job)
                 {
-                    *retry_counts.entry(job.stage.clone()).or_insert(0) += 1;
+                    if retry_counted_jobs.insert(job.r#ref.clone()) {
+                        *retry_counts.entry(job.stage.clone()).or_insert(0) += 1;
+                    }
                 }
             }
         }
     }
     for job_ref in &contract_violation_jobs {
         if let Some(job) = jobs.iter().find(|job| &job.r#ref == job_ref) {
-            *retry_counts.entry(job.stage.clone()).or_insert(0) += 1;
+            if retry_counted_jobs.insert(job.r#ref.clone()) {
+                *retry_counts.entry(job.stage.clone()).or_insert(0) += 1;
+            }
         }
     }
     let candidate_not_retained_jobs = facts
@@ -1677,7 +1682,9 @@ fn reconcile_with_history(facts: &ClaimFacts, git: Option<&dyn GitHistoryPort>) 
         .collect::<BTreeSet<_>>();
     for job_ref in candidate_not_retained_jobs {
         if let Some(job) = facts.jobs.iter().find(|job| job.r#ref == job_ref) {
-            *retry_counts.entry(job.stage.clone()).or_insert(0) += 1;
+            if retry_counted_jobs.insert(job.r#ref.clone()) {
+                *retry_counts.entry(job.stage.clone()).or_insert(0) += 1;
+            }
         }
     }
 
@@ -10009,6 +10016,66 @@ mod wp5_domain_rule_tests {
                 NextAction::ReadyJob(ready) if ready.stage == job.stage
             )),
             "exhausted builder must not be dispatched again: {step:#?}"
+        );
+    }
+
+    #[test]
+    fn m3_wp12b_r6_retry_failure_and_candidate_not_retained_count_job_once() {
+        let mut facts = workflow_facts(
+            WorkflowKind::SatisfyUntilDone,
+            KindParams::SatisfyUntilDone {},
+            1,
+        );
+        add_claim_budget(&mut facts);
+        let mut job = facts
+            .jobs
+            .iter()
+            .find(|job| job.stage == StageId::from("build"))
+            .expect("fixture contains builder job")
+            .clone();
+        facts.jobs.retain(|candidate| candidate.r#ref == job.r#ref);
+        let runtime = crate::job::RuntimeEnvelope {
+            runtime_instance_id: "wp12b-r6-double-retry-runtime".into(),
+            pid: 31,
+            process_start_time: 32,
+            process_group_id: 31,
+            nonce: "wp12b-r6-double-retry-nonce".into(),
+        };
+        job.state = JobState::Terminal { collected: true };
+        job.last_runtime_envelope = Some(runtime.clone());
+        facts.jobs[0] = job.clone();
+        facts.pending_results.push(JobResult {
+            binding: crate::job::JobResultBinding {
+                job: job.r#ref.clone(),
+                stage_contract_digest: job.stage_contract_digest,
+                input_manifest_digest: job.input.digest(),
+                runtime_instance_id: runtime.runtime_instance_id,
+                resolved_agent_model: job.agent_model.clone(),
+                actual_build: None,
+            },
+            outcome: JobOutcome::Failed(FailureClass::ProcessCrash),
+            used_skills: Vec::new(),
+            result_seq: Seq(500),
+            terminal_exit: None,
+        });
+        facts.decisions.push(Decision {
+            id: DecisionId::from("wp12b-r6-double-retry-not-retained"),
+            claim: Some(facts.claim.id.clone()),
+            kind: DecisionKind::CandidateNotRetained {
+                commit: CommitId::from("wp12b-r6-unretained-commit"),
+                job: job.r#ref.clone(),
+                reason: NonEmptyString::new("builder output was not retained")
+                    .expect("reason is nonempty"),
+            },
+            seq: Seq(501),
+        });
+
+        let reconciled = reconcile_from_facts(&facts);
+
+        assert_eq!(
+            reconciled.retry_counts.get(&job.stage),
+            Some(&1),
+            "a Retry-class Failed result and CandidateNotRetained for one job count once"
         );
     }
 

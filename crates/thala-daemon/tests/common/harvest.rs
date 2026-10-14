@@ -403,12 +403,27 @@ impl CoreHarvestFixture {
             kind,
             agent_model: model.clone(),
             shell: job.shell,
-            shell_program: if cfg!(windows) { "pwsh" } else { "bash" }.into(),
+            // The wrapper resolves the shell program on a minimal child PATH, and it rejects a
+            // launch whose toolchain or skill paths cannot be canonicalized (Windows). Both values
+            // are therefore absolute, as the production launch writes them.
+            shell_program: if cfg!(windows) {
+                super::find_executable("pwsh")
+                    .unwrap_or_else(|| PathBuf::from("pwsh"))
+                    .to_string_lossy()
+                    .into_owned()
+            } else {
+                "bash".into()
+            },
             stage_contract_digest,
             input_manifest_digest: input.digest(),
             skill_list_digest: input.skill_list_digest,
             materialized_skills: materialized_skills.clone(),
-            skill_mount: "skills".into(),
+            skill_mount: runtime
+                .root
+                .path()
+                .join("skills")
+                .to_string_lossy()
+                .into_owned(),
             runtime_instance_id: runtime_instance_id.clone(),
             nonce: nonce.clone(),
             isolation: JobIsolation::SameUidOptIn,
@@ -560,8 +575,8 @@ impl CoreHarvestFixture {
             serde_json::to_vec(&self.config).expect("serialize Core config"),
         )
         .expect("write isolated Core config");
-        let mut child = Command::new(env!("CARGO_BIN_EXE_thala-core"));
-        child
+        let mut command = Command::new(env!("CARGO_BIN_EXE_thala-core"));
+        command
             .args([
                 "--config",
                 &config_path.to_string_lossy(),
@@ -577,14 +592,22 @@ impl CoreHarvestFixture {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
-        let mut child = child
+        // Core runs `git --version` at startup; see `core_loop::spawn_core` for the Windows PATH rule.
+        super::add_git_to_command_path(&mut command);
+        let mut child = command
             .spawn()
             .expect("spawn real Core with captured diagnostics");
         let identity_path = Path::new(&self.config.paths.state_dir).join("core-runtime.json");
         let deadline = Instant::now() + Duration::from_secs(10);
         while !identity_path.is_file() {
             if let Some(status) = child.try_wait().expect("probe Core startup") {
-                panic!("Core exited before publishing identity: {status}");
+                let mut diagnostics = String::new();
+                if let Some(mut stderr) = child.stderr.take() {
+                    let _ = std::io::Read::read_to_string(&mut stderr, &mut diagnostics);
+                }
+                panic!(
+                    "Core exited before publishing identity: {status}\nCore stderr:\n{diagnostics}"
+                );
             }
             assert!(
                 Instant::now() < deadline,

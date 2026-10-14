@@ -105,6 +105,65 @@ fn s11_5_corrupt_terminal_json_is_output_invalid() {
 }
 
 #[test]
+fn m3_wp12b_r7_invalid_unregistered_worktree_observation_is_branch_mutation() {
+    let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    let runtime_instance = thala_store::write::record_runtime_instance(
+        &connection,
+        RuntimeInstanceSource::Injected,
+        "ri-wp12b-r7-invalid-worktree-observation",
+        1_800_000_000,
+    )
+    .expect("record runtime instance");
+    let mut wrappers = common::core_loop::launch_fake_ready_job(
+        &config,
+        &connection,
+        &runtime_instance.runtime_instance_id,
+        &job,
+    )
+    .expect("launch fake harness job");
+    assert_eq!(wrappers.len(), 1);
+    assert!(wrappers.remove(0).wait().unwrap().success());
+
+    let runtime_dir = Path::new(&config.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    fs::write(runtime_dir.join("unregistered-worktrees.json"), b"not-json")
+        .expect("inject an unreadable observation payload");
+    let mut core =
+        common::core_loop::spawn_core(&runtime, &config, &runtime_instance.runtime_instance_id)
+            .expect("spawn real Core");
+    core.wait_for_runtime_identity()
+        .expect("Core publishes runtime identity");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let collected: bool = connection
+            .query_row(
+                "SELECT terminal_collected FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+                rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+                |row| row.get(0),
+            )
+            .expect("read collection status");
+        if collected {
+            break;
+        }
+        assert!(Instant::now() < deadline, "Core did not collect the job");
+        thread::sleep(Duration::from_millis(10));
+    }
+    core.request_stop().expect("stop Core");
+    assert!(core.wait().expect("Core shutdown").success());
+
+    let result = thala_store::facts::load_claim_facts(&connection, &job.claim)
+        .unwrap()
+        .pending_results
+        .into_iter()
+        .find(|result| result.binding.job == job.r#ref)
+        .expect("Core persists one result");
+    assert_eq!(
+        result.outcome,
+        thala_domain::job::JobOutcome::Failed(thala_domain::job::FailureClass::BranchMutation)
+    );
+}
+
+#[test]
 fn s11_4_llm_payload_without_hashes_is_applied() {
     let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
     let runtime_instance = thala_store::write::record_runtime_instance(
@@ -176,6 +235,161 @@ fn s11_4_llm_payload_without_hashes_is_applied() {
     assert!(payload.get("input_manifest_digest").is_none());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn s11_3_harvest_waits_for_live_wrapper_after_terminal_is_published() {
+    use std::collections::BTreeSet;
+    use thala_domain::job::{LaunchRecord, TerminalRecord};
+
+    let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    let runtime_instance = thala_store::write::record_runtime_instance(
+        &connection,
+        RuntimeInstanceSource::Injected,
+        "ri-harvest-live-terminal",
+        1_800_000_000,
+    )
+    .expect("record isolated runtime instance");
+    let release_path = runtime.root.path().join("release-live-terminal-wrapper");
+    let scenario_path = config
+        .inherited_env
+        .get("THALA_FAKE_SCENARIO")
+        .expect("fake harness scenario exists");
+    let mut scenario: serde_json::Value =
+        serde_json::from_slice(&fs::read(scenario_path).unwrap()).unwrap();
+    scenario["wait_for_release_file"] = serde_json::json!(release_path);
+    scenario["wait_timeout_ms"] = serde_json::json!(30_000);
+    fs::write(scenario_path, serde_json::to_vec(&scenario).unwrap()).unwrap();
+
+    let mut wrappers = common::core_loop::launch_fake_ready_job(
+        &config,
+        &connection,
+        &runtime_instance.runtime_instance_id,
+        &job,
+    )
+    .expect("launch a fake harness which waits at a release-file barrier");
+    assert_eq!(wrappers.len(), 1);
+    let exec_count_path = Path::new(
+        config
+            .inherited_env
+            .get("THALA_FAKE_EXEC_COUNT")
+            .expect("fake harness execution counter exists"),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !fs::read_to_string(exec_count_path)
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .is_some_and(|count| count >= 1)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "fake harness did not reach the release-file barrier"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let runtime_dir = Path::new(&config.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    let launch: LaunchRecord =
+        thala_daemon::envelope_io::read_json(runtime_dir.join("launch.json")).unwrap();
+    let runtime_record: RuntimeRecord =
+        thala_daemon::envelope_io::read_json(runtime_dir.join("runtime.json")).unwrap();
+    let terminal = TerminalRecord {
+        format_version: 1,
+        job: job.r#ref.clone(),
+        runtime_instance_id: runtime_instance.runtime_instance_id.clone(),
+        nonce: launch.nonce.clone(),
+        exit_code: Some(0),
+        timed_out: false,
+        stragglers_killed: 0,
+        rate_limit_retry_after_secs: None,
+        observed_agent_model: Some(job.agent_model.clone()),
+        payload: Some(serde_json::json!({"findings": []})),
+        failure_markers: BTreeSet::new(),
+        used_skills: launch.materialized_skills.clone(),
+        skill_usage_reported: true,
+        skills_after: launch.materialized_skills.clone(),
+        build_location: None,
+        workspace_check: None,
+    };
+    thala_daemon::envelope_io::write_json_atomic(runtime_dir.join("terminal.json"), &terminal)
+        .expect("publish a valid terminal record while the wrapper is still alive");
+    assert!(wrappers[0].try_wait().unwrap().is_none());
+    assert_eq!(runtime_record.job, job.r#ref);
+    let process_tree =
+        thala_daemon::platform::unix::process_tree_port(config.inherited_env.clone());
+    assert_eq!(
+        thala_daemon::rediscover::inspect_runtime(&process_tree, &runtime_record),
+        InspectOutcome::Alive,
+        "the fixture must prove the wrapper tree is alive before Core starts"
+    );
+
+    let tick_path = Path::new(&config.paths.state_dir).join("core-tick.json");
+    assert!(
+        !tick_path.exists(),
+        "fresh fixture has no completed Core tick"
+    );
+    let mut core =
+        common::core_loop::spawn_core(&runtime, &config, &runtime_instance.runtime_instance_id)
+            .expect("spawn real Core while wrapper remains alive");
+    core.wait_for_runtime_identity()
+        .expect("Core publishes runtime identity");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !tick_path.is_file() {
+        assert!(
+            Instant::now() < deadline,
+            "Core did not complete its first tick"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let (collected, result_count, settle_count): (bool, i64, i64) = connection
+        .query_row(
+            "SELECT j.terminal_collected,
+                    (SELECT count(*) FROM job_results r WHERE r.job_id = j.job_id AND r.attempt = j.attempt),
+                    (SELECT count(*) FROM budget_ledger l WHERE l.job_id = j.job_id AND l.attempt = j.attempt AND l.kind = 'settle')
+             FROM jobs j WHERE j.job_id = ?1 AND j.attempt = ?2",
+            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert!(!collected, "terminal alone must not mark the job collected");
+    assert_eq!(result_count, 0, "live wrapper result remains unapplied");
+    assert_eq!(settle_count, 0, "live wrapper is not charged or settled");
+    assert!(wrappers[0].try_wait().unwrap().is_none());
+
+    fs::write(&release_path, b"continue").expect("release fake harness after assertions");
+    assert!(wrappers.remove(0).wait().unwrap().success());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let collected: bool = connection
+            .query_row(
+                "SELECT terminal_collected FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+                rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+                |row| row.get(0),
+            )
+            .unwrap();
+        if collected {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Core did not collect after wrapper exit"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let (result_count, settle_count): (i64, i64) = connection
+        .query_row(
+            "SELECT (SELECT count(*) FROM job_results WHERE job_id = ?1 AND attempt = ?2),
+                    (SELECT count(*) FROM budget_ledger WHERE job_id = ?1 AND attempt = ?2 AND kind = 'settle')",
+            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(result_count, 1, "the wrapper result is collected once");
+    assert_eq!(settle_count, 1, "the reservation is settled once");
+    core.request_stop().expect("stop Core");
+    assert!(core.wait().expect("Core shutdown").success());
+}
+
 #[test]
 fn c4_379_harvest_payload_verdict_is_ignored() {
     let fixture = common::harvest::CoreHarvestFixture::gate("c4-379-gate-fail");
@@ -183,6 +397,8 @@ fn c4_379_harvest_payload_verdict_is_ignored() {
         terminal.exit_code = Some(1);
         terminal.payload = Some(serde_json::json!({"verdict": "pass"}));
     });
+
+    common::wp10_harvest::confirm_synthetic_exit(&fixture);
 
     fixture.collect_with_real_core();
 
@@ -210,6 +426,8 @@ fn c4_379_harvest_exit_zero_with_fail_payload_is_pass() {
             "findings": [{"id": "payload-must-be-ignored"}]
         }));
     });
+
+    common::wp10_harvest::confirm_synthetic_exit(&fixture);
 
     fixture.collect_with_real_core();
 
@@ -245,6 +463,8 @@ fn s8_2_gate_job_runs_command_without_harness() {
     let stdout = fs::read_to_string(runtime_dir.join("stdout.log")).expect("read gate output");
     assert!(stdout.contains("gate"), "gate command output: {stdout:?}");
 
+    common::wp10_harvest::confirm_synthetic_exit(&fixture);
+
     fixture.collect_with_real_core();
     let result = fixture.result();
     assert_eq!(result.terminal_exit, Some(0));
@@ -257,6 +477,8 @@ fn s8_2_gate_worktree_exec_result_is_harvested_by_core_without_harness() {
         thala_domain::agent::GateRunnerKind::WorktreeExec,
     );
     fixture.update_terminal(|terminal| terminal.exit_code = Some(17));
+
+    common::wp10_harvest::confirm_synthetic_exit(&fixture);
 
     fixture.collect_with_real_core();
 
@@ -313,6 +535,7 @@ fn s12_6_gate_exit_fidelity_bash_sequence_and_pipeline() {
         let terminal = common::run_wrapper(&launch_path, &fixture.config)
             .expect("execute Bash gate command through wrapper");
         assert_ne!(terminal.exit_code, Some(0), "command: {command}");
+        common::wp10_harvest::confirm_synthetic_exit(&fixture);
         fixture.collect_with_real_core();
 
         let result = fixture.result();
@@ -356,6 +579,7 @@ fn windows_s12_6_gate_exit_fidelity_pwsh_native_core_half() {
     let terminal = common::run_wrapper(&launch_path, &fixture.config)
         .expect("execute PowerShell native-command gate through wrapper");
     assert_ne!(terminal.exit_code, Some(0));
+    common::wp10_harvest::confirm_synthetic_exit(&fixture);
     fixture.collect_with_real_core();
 
     assert!(matches!(
@@ -382,6 +606,8 @@ fn c4_379_review_verdict_from_findings_not_payload_field() {
         }));
     });
 
+    common::wp10_harvest::confirm_synthetic_exit(&fixture);
+
     fixture.collect_with_real_core();
 
     let evidence = fixture
@@ -407,6 +633,8 @@ fn v4_harvest_evidence_subject_and_provenance_from_job() {
             "persona": "builder"
         }));
     });
+
+    common::wp10_harvest::confirm_synthetic_exit(&fixture);
 
     fixture.collect_with_real_core();
 
@@ -435,6 +663,8 @@ fn v4_stale_terminal_from_previous_attempt_refused() {
         terminal.payload = Some(serde_json::json!({"findings": []}));
     });
 
+    common::wp10_harvest::confirm_synthetic_exit(&fixture);
+
     fixture.collect_with_real_core();
 
     let result = fixture.result();
@@ -452,6 +682,8 @@ fn s9_4_skill_mutated_during_job_is_input_mutation() {
     fixture.update_terminal(|terminal| {
         terminal.skills_after.clear();
     });
+
+    common::wp10_harvest::confirm_synthetic_exit(&fixture);
 
     fixture.collect_with_real_core();
 
@@ -471,6 +703,8 @@ fn s9_6_required_skill_omitted_is_contract_violation() {
         terminal.skill_usage_reported = true;
         terminal.used_skills.clear();
     });
+
+    common::wp10_harvest::confirm_synthetic_exit(&fixture);
 
     fixture.collect_with_real_core();
 
@@ -503,6 +737,7 @@ fn s9_6_1_every_job_records_list_digest_and_used_skills() {
         terminal.skills_after = launch.materialized_skills.clone();
         terminal.skill_usage_reported = true;
     });
+    common::wp10_harvest::confirm_synthetic_exit(&reported);
     reported.collect_with_real_core();
 
     let used_skills_json: String = reported
@@ -547,6 +782,7 @@ fn s9_6_1_every_job_records_list_digest_and_used_skills() {
         terminal.used_skills.clear();
         terminal.skill_usage_reported = false;
     });
+    common::wp10_harvest::confirm_synthetic_exit(&unreported);
     unreported.collect_with_real_core();
     assert_eq!(
         unreported.result().outcome,
@@ -597,6 +833,8 @@ fn e7_unregistered_worktree_isolated_before_harvest_still_branch_mutation() {
     )
     .expect("persist worktree observation from daemon reconciliation");
 
+    common::wp10_harvest::confirm_synthetic_exit(&fixture);
+
     fixture.collect_with_real_core();
 
     let result = fixture.result();
@@ -613,12 +851,14 @@ fn s11_6_same_uid_ship_required_gate_evidence_not_accepted() {
         "u10-ordinary-gate",
         thala_domain::agent::GateRunnerKind::CargoTest,
     );
+    common::wp10_harvest::confirm_synthetic_exit(&ordinary);
     ordinary.collect_with_real_core();
     let ordinary_evidence = ordinary.evidence().expect("ordinary gate evidence");
     assert!(ordinary_evidence.accepted);
 
     let ship_required = common::harvest::CoreHarvestFixture::ship_required_gate("u10-ship-gate");
-    let diagnostics = ship_required.collect_with_real_core_capturing_stderr();
+    common::wp10_harvest::confirm_synthetic_exit(&ship_required);
+    let diagnostics = common::wp10_core::collect_with_real_core_capturing_stderr(&ship_required);
     let result = ship_required.result();
     assert!(matches!(
         result.outcome,
@@ -1150,6 +1390,7 @@ fn wp9_gap_05_timeout_is_harvested_as_failed_timeout_core_half() {
         terminal.exit_code = None;
         terminal.failure_markers.clear();
     });
+    common::wp10_harvest::confirm_synthetic_exit(&fixture);
     fixture.collect_with_real_core();
 
     let result = fixture.result();
@@ -1171,6 +1412,7 @@ fn wp9_gap_05_timeout_is_harvested_as_failed_timeout_core_half() {
 #[test]
 fn wp9_gap_05_stale_attempt_cancelled() {
     let fixture = common::harvest::CoreHarvestFixture::non_current_reviewer("cli4d-stale-core");
+    common::wp10_harvest::confirm_synthetic_exit(&fixture);
     fixture.collect_with_real_core();
 
     let current: bool = fixture
@@ -1204,6 +1446,8 @@ fn wp9_gap_05_launch_racing_cancel_core_collects_closed_claim_as_history_only() 
         0,
     )
     .expect("close claim and persist its cancellation request");
+
+    common::wp10_harvest::confirm_synthetic_exit(&fixture);
 
     fixture.collect_with_real_core();
 

@@ -823,6 +823,22 @@ pub fn load_git_operations(
                 ))
             }
         };
+        let operation_candidate = row.23.as_deref().map(CandidateId::from);
+        let ship_candidate = row.9.as_deref().map(ShipCandidateId::from).or_else(|| {
+            if row.1 != "form_ship_candidate" {
+                return None;
+            }
+            let source = operation_candidate.as_ref()?;
+            let target = expected_target.as_ref()?;
+            let strategy = strategy?;
+            // The frozen M1 DDL has an immediate FK from request ship_candidate_id to the
+            // result fact. Reconstruct the deterministic identity from the immutable request
+            // fields while the operation is pending; the result transaction later writes the
+            // ShipCandidate fact and result-side FK together.
+            Some(ShipCandidateId(
+                Digest::of(&(source, target, strategy)).to_string(),
+            ))
+        });
         let result = match row.11.as_deref() {
             None => None,
             Some("succeeded") => {
@@ -944,8 +960,8 @@ pub fn load_git_operations(
             expected_target,
             strategy,
             expected_result,
-            ship_candidate: row.9.map(ShipCandidateId::from),
-            candidate: row.23.map(CandidateId::from),
+            ship_candidate,
+            candidate: operation_candidate,
 
             child_candidate: row.24.map(CandidateId::from),
 

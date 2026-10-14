@@ -11,6 +11,7 @@ pub mod skills;
 pub mod worktree;
 pub mod worktree_cleanup;
 pub mod wp10_core;
+pub mod wp10_harvest;
 pub mod wp7;
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(windows)]

@@ -115,6 +115,19 @@ fn remove_stale_temporary_file(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Reads a runtime document that Core replaces atomically. On Windows the read shares delete access
+/// so an open reader never blocks Core's rename; Unix keeps the plain read it always used.
+pub fn read_runtime_document(path: &Path) -> io::Result<Vec<u8>> {
+    #[cfg(windows)]
+    {
+        read_limited_nofollow(path, MAX_ENVELOPE_BYTES)
+    }
+    #[cfg(not(windows))]
+    {
+        fs::read(path)
+    }
+}
+
 pub fn read_json<T: DeserializeOwned>(path: impl AsRef<Path>) -> io::Result<T> {
     let bytes = read_limited_nofollow(path.as_ref(), MAX_ENVELOPE_BYTES)?;
     serde_json::from_slice(&bytes).map_err(invalid_data)
@@ -180,8 +193,14 @@ fn open_nofollow(path: &Path) -> io::Result<File> {
 fn open_nofollow(path: &Path) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_SHARE_READ: u32 = 0x1;
+    const FILE_SHARE_WRITE: u32 = 0x2;
+    const FILE_SHARE_DELETE: u32 = 0x4;
+    // Without FILE_SHARE_DELETE, a reader that is open when Core renames a new document onto the
+    // path makes the rename fail with a sharing violation (see platform::windows::replace_file_atomic).
     let file = OpenOptions::new()
         .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
     use std::os::windows::fs::MetadataExt;

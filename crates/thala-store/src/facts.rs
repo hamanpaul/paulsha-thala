@@ -1854,6 +1854,21 @@ pub fn load_uncollected_launched_jobs(connection: &Connection) -> Result<Vec<Job
     load_jobs_by_state(connection, "state = 'launched' AND terminal_collected = 0")
 }
 
+/// Launched jobs for the daemon's rediscovery (m3-wp12b-r6-rulings (b)): every uncollected launched row, as
+/// `load_uncollected_launched_jobs` returns it, plus each collected launched row that has no process-tree exit
+/// row yet. Harvest moves a launched row to `terminal` with `terminal_collected = 1` and keeps its runtime
+/// columns, so the daemon can still record the exit after Core has collected the job.
+pub fn load_launched_jobs_without_exit(connection: &Connection) -> Result<Vec<Job>, StoreError> {
+    load_jobs_by_state(
+        connection,
+        "(state = 'launched' AND terminal_collected = 0)
+         OR (state = 'terminal' AND terminal_collected = 1 AND runtime_instance_id IS NOT NULL
+             AND NOT EXISTS (
+                SELECT 1 FROM process_tree_exits e
+                WHERE e.job_id = jobs.job_id AND e.attempt = jobs.attempt))",
+    )
+}
+
 fn load_jobs_by_state(connection: &Connection, predicate: &str) -> Result<Vec<Job>, StoreError> {
     let sql = format!(
         "SELECT job_id, attempt, claim_id FROM jobs WHERE {predicate}

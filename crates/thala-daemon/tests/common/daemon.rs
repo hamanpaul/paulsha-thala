@@ -215,6 +215,10 @@ impl DaemonProcess {
             state_dir: state_dir.to_path_buf(),
         }
     }
+
+    pub fn child(&mut self) -> &mut Child {
+        &mut self.child
+    }
 }
 
 impl Deref for DaemonProcess {
@@ -233,6 +237,12 @@ impl DerefMut for DaemonProcess {
 
 impl Drop for DaemonProcess {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!(
+                "daemon stderr:\n{}",
+                stop_daemon_and_read_stderr(&mut self.child)
+            );
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
         // Drop cannot fail the test, so a Core that outlives the cap is reported in the test output.

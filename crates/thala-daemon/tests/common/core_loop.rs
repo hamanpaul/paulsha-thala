@@ -9,6 +9,11 @@ use std::time::{Duration, Instant};
 use super::{add_git_to_command_path, TestRuntime};
 use thala_daemon::config::DaemonConfig;
 
+/// Without a completed tick for this long, a stop request has failed.
+const STOP_STALL_LIMIT: Duration = Duration::from_secs(10);
+/// Hard cap on the whole stop wait, whatever progress Core shows.
+const STOP_TOTAL_LIMIT: Duration = Duration::from_secs(60);
+
 pub struct CoreProcess {
     child: Child,
     state_dir: PathBuf,
@@ -87,17 +92,40 @@ impl CoreProcess {
         self.child.kill()
     }
 
+    /// Waits for Core to exit. The limit is progress-based: a slow tick (Windows process start-up makes
+    /// each git call expensive) only fails the wait after `STOP_STALL_LIMIT` without a new tick, and
+    /// never beyond `STOP_TOTAL_LIMIT`. Each completed tick rewrites core-tick.json, which counts as
+    /// progress.
     pub fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let tick_path = self.state_dir.join("core-tick.json");
+        let started = Instant::now();
+        let mut last_progress = Instant::now();
+        let mut last_tick = fs::metadata(&tick_path)
+            .and_then(|meta| meta.modified())
+            .ok();
         loop {
             if let Some(status) = self.child.try_wait()? {
                 return Ok(status);
             }
-            if Instant::now() >= deadline {
+            let tick = fs::metadata(&tick_path)
+                .and_then(|meta| meta.modified())
+                .ok();
+            if tick != last_tick {
+                last_tick = tick;
+                last_progress = Instant::now();
+            }
+            let stalled = last_progress.elapsed() >= STOP_STALL_LIMIT;
+            let overall = started.elapsed() >= STOP_TOTAL_LIMIT;
+            if stalled || overall {
+                let reason = if stalled {
+                    format!("no tick completed for {STOP_STALL_LIMIT:?}")
+                } else {
+                    format!("still running after {STOP_TOTAL_LIMIT:?}")
+                };
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!(
-                        "Core did not stop after its shutdown request\n{}",
+                        "Core did not stop after its shutdown request ({reason})\n{}",
                         self.stderr_diagnostics()
                     ),
                 ));

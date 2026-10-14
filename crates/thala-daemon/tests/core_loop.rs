@@ -602,10 +602,19 @@ fn e7_f_w4_builder_head_commit_creates_branch_ref_and_candidate() {
         .unwrap()
         .into_iter()
         .find_map(|(name, commit)| (name == branch).then_some(commit));
+    let interrupted_facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
     assert!(
         branch_target.is_some(),
-        "Core installs the candidate ref before harvest commit; refs={:?}\n{}",
+        "Core installs the candidate ref before harvest commit; refs={:?}; launch worktree_path={:?}; \
+         intent worktree paths={:?}; job outcome records={:?}\n{}",
         git.for_each_ref("refs/heads/").unwrap_or_default(),
+        launch.worktree_path,
+        interrupted_facts
+            .worktrees
+            .iter()
+            .map(|record| (&record.intent.job, &record.intent.path, &record.intent.branch))
+            .collect::<Vec<_>>(),
+        interrupted_facts.pending_results,
         core.stderr_diagnostics()
     );
 

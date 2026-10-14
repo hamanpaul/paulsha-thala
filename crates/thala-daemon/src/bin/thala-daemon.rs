@@ -1075,6 +1075,26 @@ fn old_instance_jobs_exited(
             let Ok(launch) = thala_daemon::envelope_io::read_json::<thala_domain::job::LaunchRecord>(
                 directory.join("launch.json"),
             ) else {
+                // m3-wp10 round 16: a collected job has no tree to probe without its records. Collection
+                // already confirmed the tree gone (Harvestable, exit row, or liveness Impossible), so the
+                // gate records the exit from the collection state instead of waiting forever.
+                if matches!(job.state, JobState::Terminal { collected: true })
+                    && envelope.runtime_instance_id == current
+                {
+                    doctor_entries.push(undetermined_job(
+                        &job.claim,
+                        &job.r#ref,
+                        "collected job's runtime and launch records are missing; exit recorded from collection state",
+                    ));
+                    thala_store::write::record_process_tree_exit(
+                        connection,
+                        &job.r#ref,
+                        &envelope.runtime_instance_id,
+                        "runtime_instance_changed",
+                    )
+                    .map_err(store_io)?;
+                    continue;
+                }
                 doctor_entries.push(undetermined_job(
                     &job.claim,
                     &job.r#ref,

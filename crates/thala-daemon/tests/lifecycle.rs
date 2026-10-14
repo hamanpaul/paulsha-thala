@@ -897,6 +897,17 @@ fn m3_wp7_runtime_epoch_gate_retries_after_live_job_exits_without_daemon_restart
 /// wait for the job's exit row and must write it, not open the gate without it.
 #[test]
 fn m3_wp10_r15_epoch_gate_keeps_job_collected_between_passes_until_exit_row() {
+    run_epoch_gate_collected_between_passes(false);
+}
+
+/// m3-wp10 round 16: a collected job whose runtime.json and launch.json are both gone has no tree to probe.
+/// The gate records its exit from the collection state and opens without waiting forever.
+#[test]
+fn m3_wp10_r16_collected_job_without_runtime_or_launch_records_gets_exit_row() {
+    run_epoch_gate_collected_between_passes(true);
+}
+
+fn run_epoch_gate_collected_between_passes(remove_records: bool) {
     let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
     let release = runtime.root.path().join("epoch-gate-release");
     configure_release_file(&config, &release);
@@ -973,6 +984,12 @@ fn m3_wp10_r15_epoch_gate_keeps_job_collected_between_passes_until_exit_row() {
             "Core did not collect the job during the gate pause",
         );
         thread::sleep(Duration::from_millis(10));
+    }
+    if remove_records {
+        let runtime_dir = Path::new(&config.paths.runtime_root)
+            .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+        fs::remove_file(runtime_dir.join("runtime.json")).unwrap();
+        fs::remove_file(runtime_dir.join("launch.json")).unwrap();
     }
     let exits_before_release: i64 = connection
         .query_row(

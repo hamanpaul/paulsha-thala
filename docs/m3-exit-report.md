@@ -139,7 +139,7 @@
 
 **待填**
 - WP13 已合併（`m3-wp13-merge`，2026-10-14）：E3 相關 run URL 已填（§1，r10、r8、r7），E3 列標為已交付。
-- 無 `m3-wpN-merge` 列的 WP0、WP1、WP2、WP4、WP5：以 feature 最終 CI 為證。目前最新證據為 feature `deff0de`（WP10＋WP12b 合併）run `38579280031`（兩平台全綠）。WP13 合併後 feature 最終 CI：【待填：WP13 合併後 feature 最終 CI】。
+- 無 `m3-wpN-merge` 列的 WP0、WP1、WP2、WP4、WP5：以 feature 最終 CI 為證。目前最新證據為 feature `deff0de`（WP10＋WP12b 合併）run `38579280031`（兩平台全綠）。WP13 合併後 feature 最終 CI：feature `795c9ab`（WP10＋WP12b＋WP13 全部合併，run https://github.com/hamanpaul/paulsha-thala/actions/runs/38597784992，Linux＋Windows 全綠）。
 
 **未執行實機驗收（交 M4）**
 - E8 實機驗收紀錄（§3）、E4 真實 harness 證據（§5 第 1～5 項）、claude keychain 實機查明（§4 第 1 項）。

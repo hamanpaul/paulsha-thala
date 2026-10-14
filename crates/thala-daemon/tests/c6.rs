@@ -1028,6 +1028,102 @@ fn no_agent_model_actions() -> Vec<String> {
     ]
 }
 
+/// Rows of `sql` as one line per row, each cell in `Debug` form. Query failures are reported in
+/// place of the rows, so a diagnostic never hides the timeout it is explaining.
+fn c6_1_query_rows(
+    connection: &thala_store::connection::Connection,
+    sql: &str,
+    params: &[&str],
+) -> String {
+    let run = || -> rusqlite::Result<Vec<String>> {
+        let mut statement = connection.prepare(sql)?;
+        let columns = statement.column_count();
+        let rows = statement.query_map(rusqlite::params_from_iter(params.iter()), |row| {
+            let mut cells = Vec::with_capacity(columns);
+            for index in 0..columns {
+                cells.push(format!(
+                    "{:?}",
+                    row.get::<_, rusqlite::types::Value>(index)?
+                ));
+            }
+            Ok(cells.join(" | "))
+        })?;
+        rows.collect()
+    };
+    match run() {
+        Ok(lines) if lines.is_empty() => "<no rows>".to_owned(),
+        Ok(lines) => lines.join("\n"),
+        Err(error) => format!("<query failed: {error}>"),
+    }
+}
+
+/// Everything c6_1 needs to explain a timeout: both NextStep replies, the derived views and job rows
+/// of both claims, the discovery snapshot each claim sees, and the daemon's stderr (the Core writes
+/// to the same log). Printed with the panic so the next CI run names the state that never arrived.
+fn c6_1_timeout_diagnostics(
+    connection: &thala_store::connection::Connection,
+    blocked: &thala_domain::ids::ClaimId,
+    healthy: &thala_domain::ids::ClaimId,
+    blocked_reply: &str,
+    healthy_reply: &str,
+    daemon_stderr: &str,
+) -> String {
+    use std::fmt::Write as _;
+    use thala_domain::snapshot::SnapshotKind;
+
+    let mut out = String::new();
+    let _ = writeln!(out, "--- blocked claim NextStep reply: {blocked_reply}");
+    let _ = writeln!(out, "--- healthy claim NextStep reply: {healthy_reply}");
+    let blocked_id: &str = blocked.as_ref();
+    let healthy_id: &str = healthy.as_ref();
+    let claims = [blocked_id, healthy_id];
+    let _ = writeln!(
+        out,
+        "--- jobs (job_id | attempt | claim | stage | harness | model | state | is_current | terminal_collected):\n{}",
+        c6_1_query_rows(
+            connection,
+            "SELECT job_id, attempt, claim_id, stage_id, agent_harness, agent_model, state, \
+             is_current, terminal_collected FROM jobs WHERE claim_id IN (?1, ?2) ORDER BY claim_id, created_seq",
+            &claims,
+        )
+    );
+    let _ = writeln!(
+        out,
+        "--- job_results:\n{}",
+        c6_1_query_rows(
+            connection,
+            "SELECT job_id, attempt, outcome, failure_class FROM job_results WHERE job_id IN \
+             (SELECT job_id FROM jobs WHERE claim_id IN (?1, ?2))",
+            &claims,
+        )
+    );
+    let _ = writeln!(
+        out,
+        "--- derived_views:\n{}",
+        c6_1_query_rows(
+            connection,
+            "SELECT claim_id, facts_seq, view_json FROM derived_views WHERE claim_id IN (?1, ?2)",
+            &claims,
+        )
+    );
+    for (label, claim) in [("blocked", blocked), ("healthy", healthy)] {
+        let discovery = match thala_store::facts::load_claim_facts(connection, claim) {
+            Ok(facts) => facts
+                .snapshots
+                .get(&SnapshotKind::AgentCapability)
+                .map(|snapshot| format!("{:?}", snapshot.body))
+                .unwrap_or_else(|| "<no AgentCapability snapshot>".to_owned()),
+            Err(error) => format!("<load failed: {error:?}>"),
+        };
+        let _ = writeln!(
+            out,
+            "--- {label} claim AgentCapability snapshot: {discovery}"
+        );
+    }
+    let _ = writeln!(out, "--- daemon stderr:\n{daemon_stderr}");
+    out
+}
+
 #[test]
 fn c6_1_unavailable_claim_is_exactly_blocked_while_independent_ready_job_finishes() {
     use std::thread;
@@ -1098,16 +1194,32 @@ fn c6_1_unavailable_claim_is_exactly_blocked_while_independent_ready_job_finishe
                 claim: blocked_claim.clone(),
             },
         );
-        if let Ok(MonitorReply::NextStep(view)) = response {
+        if let Ok(MonitorReply::NextStep(view)) = &response {
             observed_blocked = view.rendered.actions == no_agent_model_actions();
         }
         if collected && observed_blocked {
             break;
         }
-        assert!(
-            Instant::now() < deadline,
-            "healthy job or exact blocked view did not arrive"
-        );
+        if Instant::now() >= deadline {
+            let healthy_reply = common::wp10_core::request(
+                &runtime.paths.monitor_endpoint,
+                MonitorQuery::NextStep {
+                    claim: healthy_job.claim.clone(),
+                },
+            );
+            let diagnostics = c6_1_timeout_diagnostics(
+                &connection,
+                &blocked_claim,
+                &healthy_job.claim,
+                &format!("{response:?}"),
+                &format!("{healthy_reply:?}"),
+                &common::daemon::stderr_text(daemon.child()),
+            );
+            panic!(
+                "healthy job or exact blocked view did not arrive \
+                 (collected={collected}, observed_blocked={observed_blocked})\n{diagnostics}"
+            );
+        }
         if let Some(status) = daemon.try_wait().expect("poll real daemon") {
             panic!("daemon exited before C6 isolation assertions: {status}");
         }

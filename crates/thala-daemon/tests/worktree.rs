@@ -2152,6 +2152,282 @@ fn s17f_4_deleted_append_rechecks_output_retention_after_concurrent_acceptance()
     );
 }
 
+#[cfg(debug_assertions)]
+#[test]
+fn s17f_4_deleted_append_keeps_recheck_and_write_in_one_immediate_transaction() {
+    use thala_domain::candidate::{
+        AcceptanceRecord, Candidate, CandidateChecks, CandidateIdentity, CandidateOrigin,
+        CandidateRefRecord, Lineage,
+    };
+    use thala_domain::git_operation::{
+        ExpectedResult, GitOperation, GitOperationKind, GitOperationResult,
+    };
+    use thala_domain::ids::{OperationId, Seq};
+
+    let (runtime, config, connection, job) = common::worktree_cleanup::ready_builder_fixture();
+    let scenario_path = config.inherited_env.get("THALA_FAKE_SCENARIO").unwrap();
+    let mut scenario: serde_json::Value =
+        serde_json::from_slice(&fs::read(scenario_path).unwrap()).unwrap();
+    scenario["write_file"] = serde_json::json!("atomic-lock-output.txt");
+    scenario["write_content"] = serde_json::json!("candidate for transactional cleanup\n");
+    scenario["git_actions"] = serde_json::json!([
+        ["add", "atomic-lock-output.txt"],
+        ["commit", "--quiet", "-m", "atomic lock output"]
+    ]);
+    fs::write(scenario_path, serde_json::to_vec(&scenario).unwrap()).unwrap();
+
+    let mut wrappers =
+        common::core_loop::launch_fake_ready_job(&config, &connection, "ri-wp12b-cleanup", &job)
+            .unwrap();
+    assert_eq!(wrappers.len(), 1);
+    assert!(wrappers.remove(0).wait().unwrap().success());
+    let worktree = thala_store::facts::load_claim_facts(&connection, &job.claim)
+        .unwrap()
+        .worktrees
+        .into_iter()
+        .find(|record| record.intent.job == job.r#ref)
+        .unwrap();
+    let launch_path = Path::new(&config.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt))
+        .join("launch.json");
+    let launch: thala_domain::job::LaunchRecord =
+        thala_daemon::envelope_io::read_json(launch_path).unwrap();
+    let source_commit = GitCli::open(runtime.repo_dir.clone())
+        .unwrap()
+        .head_commit(Path::new(&worktree.intent.path))
+        .unwrap()
+        .unwrap();
+    thala_store::write::record_process_tree_exit(
+        &connection,
+        &job.r#ref,
+        "ri-wp12b-cleanup",
+        "tree_exited",
+    )
+    .unwrap();
+    common::launch_recovery::stub_core_harvest(&connection, &config, &job).unwrap();
+    let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+    thala_store::write::insert_decision(
+        &connection,
+        &thala_domain::decision::Decision {
+            id: thala_domain::ids::DecisionId::from("atomic-lock-not-retained"),
+            claim: Some(job.claim.clone()),
+            kind: thala_domain::decision::DecisionKind::CandidateNotRetained {
+                commit: source_commit.clone(),
+                job: job.r#ref.clone(),
+                reason: thala_domain::ids::NonEmptyString::new("fixture output not retained")
+                    .unwrap(),
+            },
+            seq: Seq(facts.observed_seq.0 + 1),
+        },
+    )
+    .unwrap();
+
+    let identity = GitCli::open(runtime.repo_dir.clone())
+        .unwrap()
+        .candidate_identity_of(
+            &job.claim,
+            &source_commit,
+            launch.launch_commit.as_ref().unwrap(),
+        )
+        .unwrap();
+    let CandidateIdentity::Git {
+        tree,
+        base,
+        work_diff,
+    } = identity
+    else {
+        panic!("fixture candidate identity is Git-backed");
+    };
+    let candidate_tree = tree.clone();
+    let candidate_seq: i64 = connection
+        .query_row(
+            "SELECT next FROM sequence WHERE name = 'facts'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let candidate = Candidate::new(
+        job.claim.clone(),
+        CandidateIdentity::Git {
+            tree,
+            base,
+            work_diff,
+        },
+        facts.spec.version,
+        Lineage {
+            parent: None,
+            origin: CandidateOrigin::JobOutput(job.r#ref.clone()),
+        },
+        Some(
+            AcceptanceRecord::new(
+                Some(job.r#ref.clone()),
+                None,
+                Seq(u64::try_from(candidate_seq + 1).unwrap()),
+                CandidateChecks {
+                    commit_exists: true,
+                    lineage_ok: true,
+                    within_allowed_scope: true,
+                    branch_rules_ok: true,
+                    terminal_collected: true,
+                },
+            )
+            .unwrap(),
+        ),
+    );
+    thala_store::write::insert_candidate(&connection, &candidate).unwrap();
+    let operation_id = OperationId::from("op-wp12b-atomic-lock-candidate-ref");
+    let operation = GitOperation {
+        id: operation_id.clone(),
+        claim: job.claim.clone(),
+        kind: GitOperationKind::CreateCandidateRef,
+        expected_source: Some(source_commit.clone()),
+        expected_target: None,
+        strategy: None,
+        expected_result: Some(ExpectedResult::ResultTree(candidate_tree)),
+        ship_candidate: None,
+        candidate: Some(candidate.id.clone()),
+        child_candidate: None,
+        requested_seq: Seq(u64::try_from(candidate_seq + 2).unwrap()),
+        result: None,
+    };
+    thala_store::write::insert_git_operation(&connection, &operation).unwrap();
+    let ref_name = format!("refs/thala/candidates/{}/{}", job.claim, candidate.id);
+    assert!(GitCli::open(runtime.repo_dir.clone())
+        .unwrap()
+        .update_ref_cas(&ref_name, &source_commit, None)
+        .unwrap());
+    thala_store::write::record_git_operation_result(
+        &connection,
+        &operation_id,
+        &GitOperationResult::Succeeded {
+            receipt: None,
+            ship_candidate: None,
+            pr_number: None,
+            resync: None,
+            archive: None,
+            completed_seq: Seq(u64::try_from(candidate_seq + 3).unwrap()),
+        },
+    )
+    .unwrap();
+    thala_store::write::insert_candidate_ref(
+        &connection,
+        &CandidateRefRecord {
+            claim: job.claim.clone(),
+            candidate: candidate.id.clone(),
+            ref_name,
+            created_by: operation_id,
+            recycled_by: None,
+            retain_until_unix: None,
+        },
+    )
+    .unwrap();
+
+    let mut dispatched = job.clone();
+    let next_stage = facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .stages
+        .iter()
+        .find(|stage| stage.id != job.stage)
+        .expect("plan has a second stage that can consume the candidate");
+    dispatched.r#ref.job = "job-wp12b-atomic-lock-reader".into();
+    dispatched.stage = next_stage.id.clone();
+    dispatched.persona = next_stage.persona;
+    dispatched.input.candidate_input = Some(candidate.id.clone());
+    dispatched.reservation = "reservation-wp12b-atomic-lock-reader".into();
+    dispatched.state = thala_domain::job::JobState::Ready;
+    dispatched.last_runtime_envelope = None;
+    dispatched.current = true;
+    let reservation = dispatched.reservation.clone();
+    let budget = facts.budgets.first().unwrap();
+    let ledger_entry = |suffix: &str, kind| thala_domain::budget::LedgerEntry {
+        id: format!("{suffix}-wp12b-atomic-lock-reader").into(),
+        budget: budget.id.clone(),
+        reservation: reservation.clone(),
+        kind,
+        amount: thala_domain::budget::Units(1),
+        job: None,
+        settlement_key: None,
+        seq: Seq(0),
+    };
+    let late_dispatch = thala_store::write::DispatchRecord {
+        job: dispatched,
+        estimate: ledger_entry("estimate", thala_domain::budget::LedgerKind::Estimate),
+        reserve: ledger_entry("reserve", thala_domain::budget::LedgerKind::Reserve),
+    };
+    let second_connection =
+        thala_store::connection::open_path(Path::new(&runtime.paths.state_db)).unwrap();
+
+    let pause_dir = runtime.root.path().join("deleted-transaction-pause");
+    fs::create_dir_all(&pause_dir).unwrap();
+    let marker = pause_dir.join("checked.paused");
+    let release = pause_dir.join("checked.release");
+    thala_store::write::arm_worktree_deleted_pause_for_test(
+        worktree.intent.id.clone(),
+        marker.clone(),
+        release.clone(),
+    )
+    .unwrap();
+    struct ReleaseOnDrop(PathBuf);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let _ = fs::write(&self.0, b"release");
+        }
+    }
+    let _release_on_drop = ReleaseOnDrop(release.clone());
+
+    let worktree_id = worktree.intent.id.clone();
+    let delete_thread = std::thread::spawn(move || {
+        let outcome = thala_store::write::append_worktree_deleted_if_deletable(
+            &connection,
+            &worktree_id,
+            1_800_000_052,
+        );
+        (connection, outcome)
+    });
+    assert!(common::poll_until(Duration::from_secs(10), || marker.is_file()));
+    second_connection.busy_timeout(Duration::ZERO).unwrap();
+    let competing_begin = second_connection.execute_batch("BEGIN IMMEDIATE");
+    if competing_begin.is_ok() {
+        second_connection.execute_batch("ROLLBACK").unwrap();
+    }
+    assert!(
+        matches!(
+            competing_begin,
+            Err(rusqlite::Error::SqliteFailure(ref code, _))
+                if matches!(
+                    code.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                )
+        ),
+        "a second writer cannot begin while the cleanup recheck is paused; got {competing_begin:?}"
+    );
+
+    fs::write(&release, b"release").unwrap();
+    let (connection, outcome) = delete_thread.join().unwrap();
+    assert_eq!(
+        outcome.unwrap(),
+        thala_domain::worktree::WorktreeOutcome::Delete
+    );
+    assert!(event_kinds(&connection, &worktree.intent.id).contains(&"deleted".into()));
+    second_connection
+        .busy_timeout(std::time::Duration::from_millis(u64::from(
+            thala_store::connection::BUSY_TIMEOUT_MS,
+        )))
+        .unwrap();
+    assert_eq!(
+        thala_store::write::dispatch_job(
+            &second_connection,
+            &late_dispatch,
+            config.worktree_capacity.max(8),
+            1_800_000_053,
+        )
+        .unwrap(),
+        thala_store::write::DispatchOutcome::Dispatched
+    );
+}
+
 #[test]
 fn s17f_2_reconcile_keeps_registered_two_component_worktree_path() {
     let runtime = TestRuntime::new().unwrap();
@@ -2811,6 +3087,145 @@ fn s17f_4_remove_failure_after_deleted_is_retried_after_restart() {
         &[],
         &[],
     );
+}
+
+#[test]
+fn s17f_4_removed_worktree_directory_clears_current_doctor_but_keeps_failure_history() {
+    let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    let path = PathBuf::from(&runtime.paths.worktree_root)
+        .join(job.claim.as_ref())
+        .join(job.r#ref.job.as_ref())
+        .join(job.r#ref.attempt.to_string());
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let git = GitCli::open(runtime.repo_dir.clone()).unwrap();
+    let checkout = git.head_commit(&runtime.repo_dir).unwrap().unwrap();
+    git.worktree_add(&path, &checkout, None).unwrap();
+
+    let mut intent = intent(&job, &path);
+    intent.branch = None;
+    seed_intent(&connection, &intent);
+    thala_store::write::append_worktree_event(
+        &connection,
+        &intent.id,
+        &thala_domain::worktree::WorktreeEvent::Created,
+    )
+    .unwrap();
+    let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+    thala_store::write::insert_decision(
+        &connection,
+        &thala_domain::decision::Decision {
+            id: thala_domain::ids::DecisionId::from("cleanup-doctor-not-retained"),
+            claim: Some(job.claim.clone()),
+            kind: thala_domain::decision::DecisionKind::CandidateNotRetained {
+                commit: checkout,
+                job: job.r#ref.clone(),
+                reason: thala_domain::ids::NonEmptyString::new("doctor fixture has no output")
+                    .unwrap(),
+            },
+            seq: thala_domain::ids::Seq(facts.observed_seq.0 + 1),
+        },
+    )
+    .unwrap();
+    thala_store::write::append_worktree_event(
+        &connection,
+        &intent.id,
+        &thala_domain::worktree::WorktreeEvent::Deleted,
+    )
+    .unwrap();
+
+    #[cfg(unix)]
+    let original_parent_mode = {
+        use std::os::unix::fs::PermissionsExt;
+        let parent = path.parent().unwrap();
+        let mode = fs::metadata(parent).unwrap().permissions().mode();
+        fs::set_permissions(parent, fs::Permissions::from_mode(mode & !0o222)).unwrap();
+        mode
+    };
+    #[cfg(windows)]
+    let locked_file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        let file_path = path.join("doctor-lock.bin");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .open(file_path)
+            .unwrap()
+    };
+
+    let mut daemon = common::daemon::spawn_daemon(&runtime, &config).unwrap();
+    let doctor_path = Path::new(&config.paths.state_dir).join("daemon-doctor.json");
+    assert!(
+        common::poll_until(Duration::from_secs(10), || {
+            fs::read(&doctor_path)
+                .ok()
+                .and_then(|bytes| {
+                    serde_json::from_slice::<Vec<thala_domain::projection::DoctorEntry>>(&bytes)
+                        .ok()
+                })
+                .is_some_and(|entries| {
+                    entries
+                        .iter()
+                        .any(|entry| entry.kind == DoctorKind::WorktreeCleanupFailed)
+                })
+        }),
+        "the daemon doctor snapshot reports the injected remove failure"
+    );
+    let failure_count: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM worktree_cleanup_failures WHERE worktree_id = ?1",
+            [intent.id.0.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(failure_count, 1);
+    daemon.kill().unwrap();
+    assert!(common::poll_until(Duration::from_secs(5), || {
+        daemon.try_wait().unwrap().is_some()
+    }));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            path.parent().unwrap(),
+            fs::Permissions::from_mode(original_parent_mode),
+        )
+        .unwrap();
+    }
+    #[cfg(windows)]
+    drop(locked_file);
+    fs::remove_dir_all(&path).unwrap();
+
+    let mut restarted = common::daemon::spawn_daemon(&runtime, &config).unwrap();
+    assert!(
+        common::poll_until(Duration::from_secs(10), || {
+            fs::read(&doctor_path)
+                .ok()
+                .and_then(|bytes| {
+                    serde_json::from_slice::<Vec<thala_domain::projection::DoctorEntry>>(&bytes)
+                        .ok()
+                })
+                .is_some_and(|entries| {
+                    !entries
+                        .iter()
+                        .any(|entry| entry.kind == DoctorKind::WorktreeCleanupFailed)
+                })
+        }),
+        "the current daemon doctor snapshot drops the failure after the directory is removed"
+    );
+    let failure_count: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM worktree_cleanup_failures WHERE worktree_id = ?1",
+            [intent.id.0.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(failure_count, 1, "cleanup failure history remains durable");
+    restarted.kill().unwrap();
+    assert!(common::poll_until(Duration::from_secs(5), || {
+        restarted.try_wait().unwrap().is_some()
+    }));
 }
 
 #[test]

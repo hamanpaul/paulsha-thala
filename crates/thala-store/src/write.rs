@@ -63,6 +63,11 @@ const IMMEDIATE_STALL_TIMEOUT: Duration = Duration::from_secs(120);
 const IMMEDIATE_MAX_WAIT: Duration = Duration::from_secs(600);
 static BUSY_RETRY_SEQUENCE: AtomicU64 = AtomicU64::new(0x6a09_e667_f3bc_c909);
 
+#[cfg(debug_assertions)]
+static WORKTREE_DELETED_TEST_PAUSE: std::sync::OnceLock<
+    std::sync::Mutex<Option<(String, std::path::PathBuf, std::path::PathBuf)>>,
+> = std::sync::OnceLock::new();
+
 /// Store outcome for atomic capacity checked dispatch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DispatchOutcome {
@@ -1561,6 +1566,7 @@ pub fn append_worktree_deleted_if_deletable(
             .ok_or_else(|| StoreError::InvalidData(format!("worktree 未登記：{}", worktree.0)))?;
         let condition = thala_domain::worktree::worktree_condition_with_exit(&facts, record);
         let outcome = thala_domain::worktree::worktree_cleanup(record, &condition);
+        pause_worktree_deleted_after_check_for_test(worktree)?;
         if matches!(outcome, WorktreeOutcome::Delete) {
             let seq_value = allocate_seq(tx)?;
             let seq = Seq(u64::try_from(seq_value)
@@ -1589,6 +1595,64 @@ pub fn append_worktree_deleted_if_deletable(
         }
         Ok(outcome)
     })
+}
+
+/// Arm a one-shot pause after the cleanup recheck and before the Deleted write.
+/// This is available only in debug builds so production behavior is unaffected.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn arm_worktree_deleted_pause_for_test(
+    worktree: WorktreeId,
+    marker: std::path::PathBuf,
+    release: std::path::PathBuf,
+) -> Result<(), String> {
+    let pause = WORKTREE_DELETED_TEST_PAUSE.get_or_init(|| std::sync::Mutex::new(None));
+    let mut pause = pause
+        .lock()
+        .map_err(|_| "worktree Deleted test pause lock poisoned".to_owned())?;
+    if pause.is_some() {
+        return Err("worktree Deleted test pause already armed".into());
+    }
+    *pause = Some((worktree.0, marker, release));
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+fn pause_worktree_deleted_after_check_for_test(worktree: &WorktreeId) -> Result<(), StoreError> {
+    let pause = WORKTREE_DELETED_TEST_PAUSE.get_or_init(|| std::sync::Mutex::new(None));
+    let armed = {
+        let mut pause = pause
+            .lock()
+            .map_err(|_| StoreError::InvalidData("worktree Deleted test pause poisoned".into()))?;
+        if pause
+            .as_ref()
+            .is_some_and(|(worktree_id, _, _)| worktree_id == &worktree.0)
+        {
+            pause.take()
+        } else {
+            None
+        }
+    };
+    let Some((_, marker, release)) = armed else {
+        return Ok(());
+    };
+    std::fs::write(&marker, b"paused")
+        .map_err(|error| StoreError::InvalidData(format!("test pause marker: {error}")))?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !release.is_file() {
+        if Instant::now() >= deadline {
+            return Err(StoreError::InvalidData(
+                "timed out waiting for worktree Deleted test pause release".into(),
+            ));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+#[cfg(not(debug_assertions))]
+fn pause_worktree_deleted_after_check_for_test(_worktree: &WorktreeId) -> Result<(), StoreError> {
+    Ok(())
 }
 
 /// Classify a directory against this claim's registered worktrees and record the doctor hint for

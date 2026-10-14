@@ -37,6 +37,15 @@ pub fn harvest_with_core_at_cut(
             ));
         }
     }
+    let claim = thala_domain::ids::ClaimId::from(
+        connection
+            .query_row(
+                "SELECT claim_id FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+                rusqlite::params![job.job.as_ref(), job.attempt],
+                |row| row.get::<_, String>(0),
+            )
+            .map_err(io::Error::other)?,
+    );
     let config_path = runtime.root.path().join("wp12b-core-harvest-config.json");
     fs::write(
         &config_path,
@@ -100,6 +109,34 @@ pub fn harvest_with_core_at_cut(
                 current.0 == "terminal" && current.1 && current.2 == 1,
                 current,
             ))
+        })?;
+
+        wait_for_child_condition(&mut child, "Core candidate ref registration", || {
+            let facts = thala_store::facts::load_claim_facts(connection, &claim)
+                .map_err(io::Error::other)?;
+            let accepted_outputs = facts
+                .candidates
+                .iter()
+                .filter(|candidate| {
+                    candidate.accepted.is_some()
+                        && matches!(
+                            &candidate.lineage.origin,
+                            thala_domain::candidate::CandidateOrigin::JobOutput(origin)
+                                if origin == job
+                        )
+                })
+                .map(|candidate| candidate.id.clone())
+                .collect::<Vec<_>>();
+            let refs = facts
+                .candidate_refs
+                .iter()
+                .filter(|reference| reference.recycled_by.is_none())
+                .map(|reference| reference.candidate.clone())
+                .collect::<std::collections::BTreeSet<_>>();
+            let complete = accepted_outputs
+                .iter()
+                .all(|candidate| refs.contains(candidate));
+            Ok((complete, (accepted_outputs, facts.candidate_refs.len())))
         })?;
 
         #[cfg(unix)]
@@ -615,6 +652,28 @@ fn assert_no_loss_no_orphan_inner(
     let runtime_instance = thala_store::facts::load_runtime_instance(connection)
         .expect("load runtime instance")
         .map(|instance| instance.runtime_instance_id);
+    let cleanup_evaluations = runtime_instance.as_deref().map(|runtime_instance| {
+        let facts = thala_store::facts::load_claim_facts_with_runtime(
+            connection,
+            claim,
+            runtime_instance,
+            2_000_000_001,
+        )
+        .expect("load live cleanup conditions");
+        facts
+            .worktrees
+            .iter()
+            .map(|record| {
+                let condition =
+                    thala_domain::worktree::worktree_condition_with_exit(&facts, record);
+                (
+                    record.intent.id.clone(),
+                    condition.clone(),
+                    thala_domain::worktree::worktree_cleanup(record, &condition),
+                )
+            })
+            .collect::<Vec<_>>()
+    });
     let mut doctor = thala_daemon::worktree::worktree_reconcile(&config, connection, 2_000_000_001);
     if let Some(runtime_instance) = runtime_instance.as_deref() {
         thala_daemon::core_loop::cleanup_for_test(
@@ -653,11 +712,16 @@ fn assert_no_loss_no_orphan_inner(
         .map(|(reference, _)| reference)
         .collect();
     let cleanup = thala_domain::worktree::cleanup_zero(&thala_domain::worktree::WorktreeFacts {
-        worktrees: facts.worktrees,
+        worktrees: facts.worktrees.clone(),
         local_branches,
         temporary_refs,
     });
-    assert_eq!(cleanup, Ok(()), "Cleanup Zero must hold after cancellation");
+    assert_eq!(
+        cleanup,
+        Ok(()),
+        "Cleanup Zero must hold after cancellation; worktrees={:#?}; doctor={doctor:#?}; live_conditions={cleanup_evaluations:#?}",
+        facts.worktrees,
+    );
 
     let managed_root = PathBuf::from(&runtime.paths.worktree_root)
         .canonicalize()

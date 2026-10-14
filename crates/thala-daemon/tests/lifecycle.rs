@@ -753,7 +753,10 @@ fn s17f_wp12b_daemon_clears_stale_core_stop_before_core_spawn() {
     let runtime = common::TestRuntime::new().unwrap();
     let state_dir = Path::new(&runtime.paths.state_dir);
     fs::write(state_dir.join("core-stop"), b"stop").unwrap();
-    let config = daemon_config(&runtime);
+    // This Core is real and runs git on its inherited PATH, so on Windows the fixture must carry the Git
+    // directory.
+    let mut config = daemon_config(&runtime);
+    common::add_git_to_inherited_path(&mut config);
     let mut daemon = RunningDaemon(common::daemon::spawn_daemon(&runtime, &config).unwrap());
     wait_for_ready(&mut daemon.0, &runtime);
 

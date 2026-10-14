@@ -55,7 +55,10 @@ pub fn harvest_with_core_at_cut(
     let pause_name = "core_harvest_before_commit";
     let paused_path = pause_dir.join(format!("{pause_name}.paused"));
     let release_path = pause_dir.join(format!("{pause_name}.release"));
-    let mut child = Command::new(env!("CARGO_BIN_EXE_thala-core"))
+    // Core's stderr goes to a file so that a startup failure reports its own message.
+    let stderr_path = runtime.root.path().join("wp12b-core-harvest.stderr");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_thala-core"));
+    command
         .args([
             "--config",
             &config_path.to_string_lossy(),
@@ -70,7 +73,10 @@ pub fn harvest_with_core_at_cut(
         .env("THALA_TEST_PAUSE_AT", pause_name)
         .env("THALA_TEST_PAUSE_DIR", &pause_dir)
         .current_dir(runtime.root.path())
-        .spawn()?;
+        .stderr(fs::File::create(&stderr_path)?);
+    // Core runs `git --version` at startup; see `core_loop::spawn_core` for the Windows PATH rule.
+    super::add_git_to_command_path(&mut command);
+    let mut child = command.spawn()?;
 
     let result = (|| {
         wait_for_child_condition(&mut child, "Core harvest pause marker", || {
@@ -188,11 +194,16 @@ pub fn harvest_with_core_at_cut(
         Ok(())
     })();
 
-    if result.is_err() {
+    if let Err(error) = result {
         let _ = child.kill();
         let _ = child.wait();
+        let core_stderr = fs::read_to_string(&stderr_path).unwrap_or_default();
+        return Err(io::Error::other(format!(
+            "{error}; Core stderr: {}",
+            core_stderr.trim()
+        )));
     }
-    result
+    Ok(())
 }
 
 fn wait_for_child_condition<T: PartialEq>(
@@ -617,14 +628,24 @@ pub fn normalized(path: &Path) -> String {
 pub fn same_worktree_path(git_text: &str, path: &Path) -> bool {
     #[cfg(windows)]
     {
-        git_text
-            .replace('/', "\\")
-            .eq_ignore_ascii_case(&path.to_string_lossy().replace('/', "\\"))
+        windows_path_key(Path::new(git_text)) == windows_path_key(path)
     }
     #[cfg(not(windows))]
     {
         Path::new(git_text) == path
     }
+}
+
+/// Comparison key for a Windows path: its canonical display form, so an 8.3 short name and git's
+/// long name for one directory match. Separators and case are folded.
+#[cfg(windows)]
+fn windows_path_key(path: &Path) -> String {
+    let display = thala_daemon::config::canonical_windows_path_for_display(path)
+        .unwrap_or_else(|_| path.to_path_buf());
+    display
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase()
 }
 
 /// Terminate only the Core process whose PID and start time are recorded in this isolated runtime.
@@ -660,11 +681,20 @@ pub fn terminate_recorded_core(runtime: &TestRuntime) -> io::Result<()> {
     let status = std::process::Command::new("taskkill")
         .args(["/PID", &pid.to_string(), "/F"])
         .status()?;
-    if !status.success() && thala_daemon::platform::process_start_time(pid).ok() == Some(start_time)
-    {
-        return Err(io::Error::other(format!(
-            "failed to terminate test-owned Core process {pid}: {status}"
-        )));
+    if status.success() {
+        return Ok(());
+    }
+    // taskkill reports "not found" (exit 128) for a Core that is already exiting: the process is
+    // gone from its enumeration while its kernel object, and so its start time, is still readable.
+    // Wait for that exit to finish before treating the Core as alive.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while thala_daemon::platform::process_start_time(pid).ok() == Some(start_time) {
+        if Instant::now() >= deadline {
+            return Err(io::Error::other(format!(
+                "failed to terminate test-owned Core process {pid}: {status}"
+            )));
+        }
+        thread::sleep(Duration::from_millis(50));
     }
     Ok(())
 }

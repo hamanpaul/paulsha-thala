@@ -895,6 +895,21 @@ fn ci_gate_runner_child_runs() {
         .unwrap();
 }
 
+/// Parent directory for a test root. On Windows it is the canonical long form: `temp_dir()` can
+/// return an 8.3 short name such as `RUNNER~1`, while git prints worktree paths in long form, so a
+/// root given in short form would never match git's own paths.
+fn long_temp_parent() -> io::Result<PathBuf> {
+    let temp = std::env::temp_dir();
+    #[cfg(windows)]
+    {
+        thala_daemon::config::canonical_windows_path_for_display(&temp)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(temp)
+    }
+}
+
 impl TestRuntime {
     pub fn new() -> io::Result<Self> {
         Self::build(false)
@@ -914,10 +929,12 @@ impl TestRuntime {
     }
 
     fn build(root_mode: bool) -> io::Result<Self> {
-        let temp_parent = std::env::temp_dir();
-        let root = tempfile::tempdir().map_err(|error| {
-            Self::test_runtime_io_error("create temporary root", error, &[&temp_parent])
-        })?;
+        let temp_parent = long_temp_parent()?;
+        let root = tempfile::Builder::new()
+            .tempdir_in(&temp_parent)
+            .map_err(|error| {
+                Self::test_runtime_io_error("create temporary root", error, &[&temp_parent])
+            })?;
         let root_path = root.path();
         let home = root_path.join("home");
         let state = root_path.join("state");

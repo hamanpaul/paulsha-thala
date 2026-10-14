@@ -1,8 +1,8 @@
 ### Added
 
-- M3 Bootstrap Execution 已合併工作包 WP0～WP11、WP12a（`feature/m3-core`，尚未出關）：新增 `thala-daemon`，包含 daemon 啟動序列與單例鎖、`runtime.lock`（runtime_root 單 daemon 獨佔）、runtime instance 閘門、job envelope 五檔與 wrapper、Linux process group 與 Windows Job Object 第一備援、受信任 gate runner（#1302）、launch／rediscover／cancel、skill 掃描與 job HOME materialization、Codex／Claude 命令表與 discovery（agy 只 discover、不派工）、monitor 查詢（Unix socket／Named Pipe）、worktree 建立與登記。
+- M3 Bootstrap Execution 已合併工作包 WP0～WP12b（`feature/m3-core`，尚未出關）：新增 `thala-daemon`，包含 daemon 啟動序列與單例鎖、`runtime.lock`（runtime_root 單 daemon 獨佔）、runtime instance 閘門、job envelope 五檔與 wrapper、Linux process group 與 Windows Job Object 第一備援、受信任 gate runner（#1302）、launch／rediscover／cancel、skill 掃描與 job HOME materialization、Codex／Claude 命令表與 discovery（agy 只 discover、不派工）、monitor 查詢（Unix socket／Named Pipe）、worktree 建立與登記。
 - `thala-store` 新增 migration 0004（M3 additive 表與 trigger、寫入者分工、facts 載入）；`thala-git` 新增 worktree、refs 與 `commit_is_ancestor`、`resync_preview`、`update_ref_cas` 等 adapter 方法；`thala-domain` 新增 agent 型別與 M3 純函式（rediscover、pending Ready、stage 派工禁止、skill pinning）。
-- 尚未合併：worktree 清理（WP12b）、CLI 與 doctor（WP13）【待填：合併後】。M3 出關條件尚未全數完成（E4 與 E8 未完成，見 `docs/m3-exit-report.md`）。
+- 尚未合併：CLI 與 doctor（WP13）【待填：合併後】。M3 出關條件尚未全數完成（E4 與 E8 未完成，見 `docs/m3-exit-report.md`）。
 - C5 身分來源：codex 的 observed model 改取 harness 寫入的 rollout 檔（經 stdout 的 `thread.started.thread_id` 連結），claude 改用 `stream-json` 的 `assistant` 事件；payload 自報 model 忽略（待 owner 覆核）。
 - Prompt 經 stdin 交付（codex 以 `-`、claude 無 prompt 參數）；`dispatch_enabled` 的命令表不得含 `{prompt}`。
 - `within_allowed_scope` 在 M3 恆為 true；範圍保證來自收取時檢查、gate 與 reviewer stage。
@@ -22,3 +22,8 @@
 - 閘門涵蓋已收取 job：epoch 閘門不再對已收取但無退出列的 job 放行。
 - Windows 身分檔讀者以 share mode 開啟，替換 Core 時不再讀到殘留的身分檔或 tick 檔。
 - thala-git 的 EPIPE 不遮蔽子行程的錯誤。
+- worktree 刪除的 `Deleted` 事件與四條件複查同一交易（`append_worktree_deleted_if_deletable`），條件不成立即不刪除。
+- 已收取（`Terminal { collected: true }`）的 job 不算 worktree 的 candidate 參照，store 的跨 claim SQL 同步排除。
+- Windows 的 `Shell::Bash` 只接受工具目錄解析出的 bash，不使用 `System32\bash.exe`；找不到則 `config_invalid` 並寫 doctor。
+- daemon spawn Core 前清除殘留 `core-stop` 旗標。
+- 收取時觀測檔不可讀或損壞即 fail-closed（`Failed(BranchMutation)`），不再視為無觀測。

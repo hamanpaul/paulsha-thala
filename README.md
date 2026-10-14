@@ -113,7 +113,7 @@ cargo test -p thala-domain --test naming_lint
 - `--features test-support` 會編譯 `thala-fake-harness` 並啟用測試注入點。
 - root 模式測試標為 `#[ignore]`（共 23 處），由 CI 的 root 步驟以 sudo 與 persona UID 執行；一般使用者的本機執行不會跑到這些測試。
 - 測試一律使用暫存目錄與空的 global git config，不讀寫使用者的設定或真實 `$HOME` 狀態。
-- `THALA_FAKE_*`、`THALA_TEST_*` 與 `THALA_CRASH_POINT` 是測試注入用變數，正式環境不得設定。真流程 fixture 必須在 scenario 設定 `exec_count_dir`（該 key 目前在 WP12b 分支，尚未合併），不依賴 fake harness 的全域 `THALA_FAKE_EXEC_COUNT` 退路；後者在多 job 共計時會誤判重跑。
+- `THALA_FAKE_*`、`THALA_TEST_*` 與 `THALA_CRASH_POINT` 是測試注入用變數，正式環境不得設定。真流程 fixture 必須在 scenario 設定 `exec_count_dir`（該 key 已於 WP12b 合併），不依賴 fake harness 的全域 `THALA_FAKE_EXEC_COUNT` 退路；後者在多 job 共計時會誤判重跑。
 
 ### 已知限制
 

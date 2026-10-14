@@ -828,6 +828,34 @@ fn s15_2_subscribe_replay_multiple_pages_is_not_throttled() {
 }
 
 #[test]
+fn s15_2_subscribe_poll_sleep_observes_stop_within_deadline() {
+    // m3-wp7-r12-rulings (b): a subscriber idling in an injected 30 s poll sleep must not hold the
+    // server past its shutdown deadline. The stop flag, not the poll interval, ends the wait.
+    const INJECTED_POLL_INTERVAL: Duration = Duration::from_secs(30);
+    const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(5);
+    let fixture = Fixture::new();
+    let mut server = fixture.start_server_with_subscribe_poll_interval(INJECTED_POLL_INTERVAL);
+    insert_event(&fixture, "claim_submitted");
+    let endpoint = fixture.runtime.paths.monitor_endpoint.clone();
+    let baseline = fixture.baseline_cursor;
+    let (delivered_tx, delivered) = mpsc::channel();
+    // The subscriber is detached: once the server stops, its connection ends and it returns on its own.
+    thread::spawn(move || {
+        let _ = thala_daemon::monitor::client::subscribe(&endpoint, baseline, |_| {
+            let _ = delivered_tx.send(());
+            true
+        });
+    });
+    // Receiving the event shows the subscription is established. The server then reads an empty page
+    // and enters the 30 s poll sleep; the short settle lets it reach that sleep before the stop.
+    wait_for_event(&delivered, Duration::from_secs(5));
+    thread::sleep(Duration::from_millis(200));
+    server
+        .stop_with_timeout(SHUTDOWN_DEADLINE)
+        .expect("server must stop within the shutdown deadline while a poll sleep is pending");
+}
+
+#[test]
 fn s15_2_events_page_caps_rows_and_serialized_bytes_without_skipping() {
     let fixture = Fixture::new();
     let _server = fixture.start_server();

@@ -567,10 +567,14 @@ fn build_ready_launch_fixture(
         quota_readable: false,
         skill_support: SkillSupport::MaterializedDirectory,
         signals: Default::default(),
+        // Dated a minute back so a wall clock that steps backwards (WSL2) does not make the record look
+        // from the future, which would force a discovery reread. The fixture's launch_quota_max_age_secs
+        // is 3600, so the record is still fresh (m3-wp7-r12-rulings (e)).
         observed_unix: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
-            .as_secs(),
+            .as_secs()
+            .saturating_sub(60),
         login_failure_valid_until_unix: None,
     };
     let connection = super::launch::open_test_store(&runtime).unwrap();

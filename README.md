@@ -10,22 +10,110 @@
 cargo build --workspace
 ```
 
-目前為 M1（核心 domain、SQLite、workflow 定義、merge queue 純規則）開發階段，尚無可安裝的 daemon 或 CLI；替換安裝流程見計畫 §19。
+目前為 M3 開發階段（尚未出關）：`cargo build --workspace` 會產出 daemon 與各 bin；Core 與 CLI 的完整行為待 WP10、WP13 合併後才可用；替換安裝流程見計畫 §19。
 
 ## Usage
 
-目前完成的 M1＋M2 能力包含四個 Rust crate：`thala-domain` 提供 claim／spec／plan／workflow 型別、V1～V8 不變式、下一步推導、candidate surface 與 gate 權威（pinned identity、來源須在 target 歷史、ship_required 以最大 revision 判定）、evidence applicability 機械判定與 worktree ownership 規則；`thala-store` 提供 SQLite migration（0001～0003）、append-only 寫入、gate／worktree／candidate ref 表與 `ClaimFacts` 載入；`thala-testkit` 提供記憶體 Git、fixture builders 與雙路 store 驗證；`thala-git` 以系統 git CLI 提供 candidate identity、touched paths（NFC 正規化）、merge preview 與 archive／resync 等 git 操作。M2 仍是 library，尚未提供使用者 CLI 或 daemon（M3），以下命令用於開發與驗證 workspace。
+本節說明 M3 的啟動方式與 CLI。M3 尚未出關：`thala-daemon` 可依設定檔前景執行；Core（`thala-core`）與 CLI（`thala`）的完整行為待 WP10、WP13 合併後才可用，合併前這兩個 bin 的 `main` 為空。
+
+### 元件
+
+| 元件 | 執行檔 | 說明 |
+|---|---|---|
+| daemon | `thala-daemon` | 前景程式。取得單例鎖後讀取設定檔、整理 job 與 worktree 狀態、開啟 monitor endpoint，並監督 Core（§6.1.1）。 |
+| Core | `thala-core` | 無狀態 tick 迴圈，由 daemon spawn 與監督，不需手動執行。 |
+| CLI | `thala` | 主 agent 入口，子命令見下。 |
+| 測試用 harness | `thala-fake-harness` | 需 `--features test-support`，只供測試使用。 |
+
+### 需求
+
+- Rust stable（依 `rust-toolchain.toml`）。
+- git ≥ 2.38：`thala-git` 以系統 git CLI 實作，`GitCli::open` 會檢查版本。git 不在 PATH 上時，設定環境變數 `THALA_GIT_BIN` 指定執行檔。
+- pwsh ≥ 7.4（Windows）：於設定檔 `powershell_bin` 指定執行檔（例如 `pwsh`）。
+- Linux 的多 UID 模式需要 root 與 persona UID；非 root 或 Windows 以同 UID 模式運作（見設定檔說明）。
+
+### 啟動 daemon
 
 ```bash
-cargo fmt --all -- --check                              # formatting gate
-cargo test --workspace                                   # Linux 單元／契約測試
-cargo check --workspace --all-targets --target x86_64-pc-windows-gnu   # Windows 契約檢查
-cargo clippy --workspace --all-targets -- -D warnings
+cargo build --workspace
+target/debug/thala-daemon --config "$HOME/.config/thala/daemon.json"
 ```
 
-**前置（thala-git）**：`thala-git` 以系統 `git` CLI 實作（`merge-tree --write-tree`、patch-id、worktree 等 plumbing），需要 git ≥ 2.38；`GitCli::open` 會檢查版本，低於 2.38 即回錯。若 git 不在 PATH 上，可設環境變數 `THALA_GIT_BIN` 指定 git 執行檔路徑。測試與 fixture 一律使用暫存目錄與空的 global git config，不讀寫使用者的 git 設定。
+也可以改用環境變數 `THALA_CONFIG` 指定設定檔（`--config` 優先）。缺少設定檔時 daemon 拒絕啟動，不猜測預設路徑。
 
-**前置（Windows 交叉檢查）**：`rustup target add x86_64-pc-windows-gnu`，並安裝 mingw-w64（Debian／Ubuntu：`sudo apt-get install -y gcc-mingw-w64-x86-64`）。`rusqlite` 的 `bundled` 特性在交叉編譯時需要 mingw 編譯 `sqlite3.c`；linker 與 `CC_x86_64_pc_windows_gnu` 設定已寫在 `.cargo/config.toml`。Windows 原生（MSVC）環境不需要 mingw。
+### 設定檔
+
+設定檔為 JSON。JSON 不展開環境變數，實際使用時把 `$HOME` 換成實際路徑；`harness_executables` 與 `toolchain_executables` 的值必須是絕對路徑。以下為節錄：`harness_tables` 以陣列收三個命令表（內容與 `crates/thala-daemon/harness/{codex,claude,agy}.json` 相同），其餘欄位完整列出。
+
+```json
+{
+  "paths": {
+    "state_dir": "$HOME/.local/state/thala",
+    "state_db": "$HOME/.local/state/thala/state.sqlite",
+    "runtime_root": "$HOME/.local/state/thala/runtime",
+    "worktree_root": "$HOME/.local/state/thala/worktrees",
+    "isolation_root": "$HOME/.local/state/thala/isolation",
+    "job_home_root": "$HOME/.local/state/thala/job-homes",
+    "skill_mount_root": "$HOME/.local/state/thala/skill-mounts",
+    "skills_root": "$HOME/.agents/skills",
+    "skill_cache_root": "$HOME/.cache/thala/skills",
+    "credential_source_home": "$HOME",
+    "monitor_endpoint": "$HOME/.local/state/thala/monitor.sock"
+  },
+  "repo_dir": "$HOME/prj_pri/paulsha-thala",
+  "harness_tables": [
+    { "...": "codex.json 的內容" },
+    { "...": "claude.json 的內容" },
+    { "...": "agy.json 的內容" }
+  ],
+  "persona_uids": {},
+  "core_uid": null,
+  "same_uid_execution_enabled": false,
+  "discovery_concurrency": 3,
+  "launch_quota_max_age_secs": 600,
+  "job_timeout_secs": { "planner": 900, "builder": 3600, "reviewer": 1800 },
+  "gate_timeout_secs": 3600,
+  "straggler_grace_secs": 5,
+  "kill_grace_secs": 10,
+  "retention_secs": 604800,
+  "tick_interval_ms": 1000,
+  "worktree_capacity": 8,
+  "job_git_identity": ["thala-job", "thala-job@localhost"],
+  "powershell_bin": "pwsh",
+  "inherited_env": {},
+  "toolchain_executables": {}
+}
+```
+
+- `same_uid_execution_enabled`：`false` 時 daemon 只觀察、不派工。設為 `true` 後，還需每個 claim 的授權明確 opt-in（`same_uid_opt_in`），兩者皆為真才派工（§6.9.2）。
+- `persona_uids`、`core_uid`：Linux root 的 UID 分離模式才需要；留空時不進入該模式。
+- 數值：`job_timeout_secs`（planner 900、builder 3600、reviewer 1800）、`gate_timeout_secs`（3600）、`worktree_capacity`（預設 8）與 `tick_interval_ms`（預設 1000）依規格；其餘數值為示例。
+
+### thala 子命令
+
+全域選項為 `--config <PATH>`（或 `THALA_CONFIG`），輸出格式為 `--json`（預設）或 `--text`。各子命令的 `--help` 顯示完整說明。下表依 WP13 分支 463e00d 的 `cli.rs`，合併後核對。
+
+| 子命令 | 說明 | 主要參數 |
+|---|---|---|
+| `submit` | 提交 claim 或修訂 spec／授權 | `--file <PATH>`（SubmitRecord JSON）、`--revise-spec <CLAIM>`、`--revise-authorization <CLAIM>` |
+| `status` | 讀取 status | `--claim <CLAIM>` |
+| `decide` | 回答目前開放的問題 | `--claim <CLAIM>`、`--question <INDEX>`、`--answer <PATH>`（AnswerRecord JSON） |
+| `cancel` | 結案並要求 daemon 取消執行中的 job | `<CLAIM>`、`--reason <TEXT>` |
+| `doctor` | 檢查持久狀態與本機資源 | `--confirm-absent <JOB@ATTEMPT>`（只重查程序樹，不寫入資料）、`--reason <TEXT>` |
+| `refresh` | 立即更新 agent 或 skill 清單 | `--agents`、`--skills` |
+
+### 測試
+
+```bash
+cargo test --workspace
+cargo test -p thala-daemon --features test-support
+cargo test -p thala-domain --test naming_lint
+```
+
+- `--features test-support` 會編譯 `thala-fake-harness` 並啟用測試注入點。
+- root 模式測試標為 `#[ignore]`（共 23 處），由 CI 的 root 步驟以 sudo 與 persona UID 執行；一般使用者的本機執行不會跑到這些測試。
+- 測試一律使用暫存目錄與空的 global git config，不讀寫使用者的設定或真實 `$HOME` 狀態。
+- `THALA_FAKE_*`、`THALA_TEST_*` 與 `THALA_CRASH_POINT` 是測試注入用變數，正式環境不得設定。
 
 ## Version
 

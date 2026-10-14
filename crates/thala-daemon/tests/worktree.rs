@@ -2351,6 +2351,8 @@ fn s17f_4_deleted_append_keeps_recheck_and_write_in_one_immediate_transaction() 
         settlement_key: None,
         seq: Seq(0),
     };
+    let late_job_id = dispatched.r#ref.job.as_ref().to_owned();
+    let late_job_attempt = dispatched.r#ref.attempt;
     let late_dispatch = thala_store::write::DispatchRecord {
         job: dispatched,
         estimate: ledger_entry("estimate", thala_domain::budget::LedgerKind::Estimate),
@@ -2387,6 +2389,8 @@ fn s17f_4_deleted_append_keeps_recheck_and_write_in_one_immediate_transaction() 
         (connection, outcome)
     });
     assert!(common::poll_until(Duration::from_secs(10), || marker.is_file()));
+    // 清理持有寫鎖並停在 recheck 之後、Deleted 寫入之前。第二連線的 dispatch 必須在寫鎖上等待，
+    // 直到 Deleted 提交後才派工；這裡不拆開 recheck 與 Deleted 的原子交易。
     second_connection.busy_timeout(Duration::ZERO).unwrap();
     let competing_begin = second_connection.execute_batch("BEGIN IMMEDIATE");
     if competing_begin.is_ok() {
@@ -2404,6 +2408,35 @@ fn s17f_4_deleted_append_keeps_recheck_and_write_in_one_immediate_transaction() 
         "a second writer cannot begin while the cleanup recheck is paused; got {competing_begin:?}"
     );
 
+    second_connection
+        .busy_timeout(std::time::Duration::from_millis(u64::from(
+            thala_store::connection::BUSY_TIMEOUT_MS,
+        )))
+        .unwrap();
+    let dispatch_finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let dispatch_finished_on_thread = std::sync::Arc::clone(&dispatch_finished);
+    let worker_capacity = config.worktree_capacity.max(8);
+    let dispatch_thread = std::thread::spawn(move || {
+        let outcome = thala_store::write::dispatch_job(
+            &second_connection,
+            &late_dispatch,
+            worker_capacity,
+            1_800_000_053,
+        );
+        dispatch_finished_on_thread.store(true, std::sync::atomic::Ordering::SeqCst);
+        (second_connection, outcome)
+    });
+    // 讓第二連線的 dispatch 有時間抵達寫鎖；它必須仍在等待，尚未完成派工。
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        !dispatch_finished.load(std::sync::atomic::Ordering::SeqCst),
+        "the late dispatch must wait on the write lock while cleanup holds it"
+    );
+    assert!(
+        !dispatch_thread.is_finished(),
+        "the late dispatch thread must still be blocked on the write lock"
+    );
+
     fs::write(&release, b"release").unwrap();
     let (connection, outcome) = delete_thread.join().unwrap();
     assert_eq!(
@@ -2411,20 +2444,30 @@ fn s17f_4_deleted_append_keeps_recheck_and_write_in_one_immediate_transaction() 
         thala_domain::worktree::WorktreeOutcome::Delete
     );
     assert!(event_kinds(&connection, &worktree.intent.id).contains(&"deleted".into()));
-    second_connection
-        .busy_timeout(std::time::Duration::from_millis(u64::from(
-            thala_store::connection::BUSY_TIMEOUT_MS,
-        )))
-        .unwrap();
+    let (second_connection, dispatch_outcome) = dispatch_thread.join().unwrap();
     assert_eq!(
-        thala_store::write::dispatch_job(
-            &second_connection,
-            &late_dispatch,
-            config.worktree_capacity.max(8),
-            1_800_000_053,
-        )
-        .unwrap(),
+        dispatch_outcome.unwrap(),
         thala_store::write::DispatchOutcome::Dispatched
+    );
+    assert!(dispatch_finished.load(std::sync::atomic::Ordering::SeqCst));
+    // 派工的 job 列必須在 Deleted 事件之後建立（seq 大於 Deleted 的 seq）。
+    let deleted_seq: i64 = connection
+        .query_row(
+            "SELECT seq FROM worktree_events WHERE worktree_id = ?1 AND kind = 'deleted'",
+            [worktree.intent.id.0.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let dispatched_seq: i64 = second_connection
+        .query_row(
+            "SELECT created_seq FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![late_job_id.as_str(), late_job_attempt],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        dispatched_seq > deleted_seq,
+        "late job seq {dispatched_seq} must follow the Deleted seq {deleted_seq}"
     );
 }
 

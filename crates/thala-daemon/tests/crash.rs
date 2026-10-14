@@ -2014,6 +2014,53 @@ fn s17f_k8_core_crash_after_candidate_acceptance_precedes_ref_intent() {
     );
 }
 
+/// Waits for a child that is still making progress. The stall limit restarts whenever `progress`
+/// changes (daemon stderr grew or the store advanced); `total_limit` bounds the whole wait.
+fn wait_for_child_with_progress<P: PartialEq>(
+    child: &mut std::process::Child,
+    description: &str,
+    stall_limit: std::time::Duration,
+    total_limit: std::time::Duration,
+    mut progress: impl FnMut(&mut std::process::Child) -> P,
+) -> std::process::ExitStatus {
+    let started = std::time::Instant::now();
+    let mut last_progress = progress(child);
+    let mut last_change = std::time::Instant::now();
+    loop {
+        if let Some(status) = child
+            .try_wait()
+            .unwrap_or_else(|error| panic!("could not poll {description}: {error}"))
+        {
+            return status;
+        }
+        let current = progress(child);
+        if current != last_progress {
+            last_progress = current;
+            last_change = std::time::Instant::now();
+        }
+        let stalled = last_change.elapsed() >= stall_limit;
+        let overall = started.elapsed() >= total_limit;
+        if stalled || overall {
+            let reason = if stalled {
+                format!("no progress for {stall_limit:?}")
+            } else {
+                format!("exceeded the total limit {total_limit:?}")
+            };
+            let stderr = common::daemon::stderr_text(child);
+            let _ = child.kill();
+            let cleanup_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while std::time::Instant::now() < cleanup_deadline {
+                if child.try_wait().ok().flatten().is_some() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("timed out waiting for {description} ({reason}); daemon stderr:\n{stderr}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 #[test]
 fn s17f_k10_crash_after_deleted_before_remove_retries_remove_on_startup() {
     use std::time::Duration;
@@ -2083,10 +2130,23 @@ fn s17f_k10_crash_after_deleted_before_remove_retries_remove_on_startup() {
     )
     .unwrap();
     // The daemon's stderr goes to a log file (see `common::daemon::spawn_with_stderr_log`).
-    let status = wait_for_child_with_timeout(
+    let progress_db =
+        thala_store::connection::open_path(Path::new(&runtime.paths.state_db)).unwrap();
+    let status = wait_for_child_with_progress(
         daemon.child(),
         "K10 daemon crash point",
         Duration::from_secs(30),
+        Duration::from_secs(120),
+        |child| {
+            let store_sequence: i64 = progress_db
+                .query_row(
+                    "SELECT next FROM sequence WHERE name = 'facts'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap_or(0);
+            (common::daemon::stderr_text(child).len(), store_sequence)
+        },
     );
     let stderr = common::daemon::stderr_text(&daemon);
     assert!(
@@ -2414,6 +2474,9 @@ fn run_k9_crash_after_candidate_ref_before_deleted(kill_core_at_cut: bool) {
         replacement
             .wait_for_runtime_identity()
             .expect("replacement Core publishes its process identity");
+        replacement
+            .wait_for_first_tick()
+            .expect("replacement Core completes at least one tick of its own");
         replacement.request_stop().unwrap();
         let status = replacement.wait().unwrap();
         assert!(

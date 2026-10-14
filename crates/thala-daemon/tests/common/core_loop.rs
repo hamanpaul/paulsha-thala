@@ -18,13 +18,18 @@ impl CoreProcess {
         self.child.id()
     }
 
+    /// Waits for the identity published by *this* Core process. A `core-runtime.json` left by an
+    /// earlier generation is ignored because its pid does not match the spawned child.
     pub fn wait_for_runtime_identity(&mut self) -> io::Result<serde_json::Value> {
         let path = self.state_dir.join("core-runtime.json");
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             if let Ok(bytes) = fs::read(&path) {
-                return serde_json::from_slice(&bytes)
-                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error));
+                let identity: serde_json::Value = serde_json::from_slice(&bytes)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+                if identity["pid"].as_u64() == Some(u64::from(self.child.id())) {
+                    return Ok(identity);
+                }
             }
             if let Some(status) = self.child.try_wait()? {
                 return Err(io::Error::other(format!(
@@ -35,6 +40,30 @@ impl CoreProcess {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "Core did not publish core-runtime.json",
+                ));
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Waits until this Core process has completed at least one tick. `core-tick.json` is cleared
+    /// before spawn, so its existence proves this generation wrote it.
+    pub fn wait_for_first_tick(&mut self) -> io::Result<()> {
+        let path = self.state_dir.join("core-tick.json");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if path.is_file() {
+                return Ok(());
+            }
+            if let Some(status) = self.child.try_wait()? {
+                return Err(io::Error::other(format!(
+                    "Core exited before completing a tick: {status}"
+                )));
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Core did not complete a tick",
                 ));
             }
             thread::sleep(Duration::from_millis(10));
@@ -86,11 +115,28 @@ impl Drop for CoreProcess {
     }
 }
 
+/// Per-generation markers that a previous Core left in the state directory. A stale `core-stop`
+/// would make the next Core exit right after publishing its identity (Windows stop path).
+const GENERATION_MARKERS: [&str; 3] = ["core-stop", "core-runtime.json", "core-tick.json"];
+
+fn clear_generation_markers(state_dir: &Path) -> io::Result<()> {
+    for name in GENERATION_MARKERS {
+        match fs::remove_file(state_dir.join(name)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 pub fn spawn_core(
     runtime: &TestRuntime,
     config: &DaemonConfig,
     instance: &str,
 ) -> io::Result<CoreProcess> {
+    // Callers stop or kill the previous generation (and reap it) before spawning the next one.
+    clear_generation_markers(Path::new(&config.paths.state_dir))?;
     let config_path = runtime.root.path().join("core-loop-test-config.json");
     fs::write(&config_path, serde_json::to_vec(config)?)?;
     let mut command = Command::new(env!("CARGO_BIN_EXE_thala-core"));

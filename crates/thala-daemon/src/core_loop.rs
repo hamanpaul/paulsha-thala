@@ -189,6 +189,19 @@ fn run_tick(
         }
     }
     request_job_cancellations(connection, config, runtime_instance_id, isolation, now);
+    #[cfg(feature = "test-support")]
+    if let Some(pause_path) = config
+        .inherited_env
+        .get("THALA_TEST_CORE_PAUSE_BEFORE_HARVEST")
+    {
+        if !wait_before_harvest(
+            Path::new(pause_path),
+            || stop_requested(&config.paths.state_dir),
+            || {},
+        )? {
+            return Ok(());
+        }
+    }
     #[cfg(unix)]
     let process_tree = crate::platform::unix::process_tree_port(config.inherited_env.clone());
     #[cfg(windows)]
@@ -882,6 +895,7 @@ fn run_git_operation(
     facts: &ClaimFacts,
     intent: &GitOperationIntent,
 ) -> io::Result<()> {
+    ensure_git_io_outside_store_transaction(connection)?;
     let mut seq = next_facts_seq(connection)?;
     let operation_digest = Digest::of(&(&facts.claim.id, intent, seq)).to_string();
     let operation_id = OperationId::from(format!("go-{}", &operation_digest[..16]));
@@ -1082,6 +1096,7 @@ fn reconcile_git_operation(
     facts: &ClaimFacts,
     operation: &GitOperation,
 ) -> io::Result<Option<thala_domain::git_operation::GitOperationResult>> {
+    ensure_git_io_outside_store_transaction(connection)?;
     use thala_domain::git_operation::{
         ExpectedResult, GitOperationFailure, GitOperationResult, ResyncReceipt,
     };
@@ -1305,6 +1320,17 @@ fn reconcile_git_operation(
         | GitOperationKind::Archive
         | GitOperationKind::RecycleCandidateRef
         | GitOperationKind::DeleteBranch => Ok(None),
+    }
+}
+
+fn ensure_git_io_outside_store_transaction(connection: &Connection) -> io::Result<()> {
+    if connection.is_autocommit() {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Core Git process must run outside a store transaction",
+        ))
     }
 }
 
@@ -1549,6 +1575,25 @@ fn stop_requested(_state_dir: &str) -> bool {
     false
 }
 
+#[cfg(feature = "test-support")]
+fn wait_before_harvest(
+    pause_path: &Path,
+    mut should_stop: impl FnMut() -> bool,
+    mut on_poll: impl FnMut(),
+) -> io::Result<bool> {
+    loop {
+        on_poll();
+        if should_stop() {
+            return Ok(false);
+        }
+        match std::fs::symlink_metadata(pause_path) {
+            Ok(_) => thread::sleep(Duration::from_millis(10)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 fn data_version(connection: &Connection) -> io::Result<i64> {
     connection
         .pragma_query_value(None, "data_version", |row| row.get(0))
@@ -1591,6 +1636,67 @@ mod tests {
     use thala_domain::job::InputManifest;
     use thala_domain::next_step::ReadyJob;
     use thala_domain::persona::Persona;
+
+    #[test]
+    fn m3_wp4_r2_store_transactions_do_not_spawn_processes_core_half() {
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        assert!(connection.is_autocommit());
+        ensure_git_io_outside_store_transaction(&connection)
+            .expect("Core Git operations may run outside store transactions");
+
+        connection.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let error = ensure_git_io_outside_store_transaction(&connection)
+            .expect_err("Core must refuse Git process work inside an active store transaction");
+        assert!(error.to_string().contains("outside a store transaction"));
+        connection.execute_batch("ROLLBACK").unwrap();
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn m3_wp13_pause_before_harvest_rechecks_marker_and_stop() {
+        use std::cell::Cell;
+        use std::sync::mpsc;
+
+        let runtime = tempfile::tempdir().unwrap();
+        let pause_path = runtime.path().join("pause-before-harvest");
+        std::fs::write(&pause_path, b"pause").unwrap();
+        let (polled_tx, polled_rx) = mpsc::channel();
+        let worker_path = pause_path.clone();
+        let worker = thread::spawn(move || {
+            wait_before_harvest(
+                &worker_path,
+                || false,
+                || {
+                    let _ = polled_tx.send(());
+                },
+            )
+            .unwrap()
+        });
+        polled_rx.recv().expect("Core checks the pause marker");
+        std::fs::remove_file(&pause_path).unwrap();
+        assert!(
+            worker.join().unwrap(),
+            "removing the marker resumes harvest"
+        );
+
+        std::fs::write(&pause_path, b"pause").unwrap();
+        let (polled_tx, polled_rx) = mpsc::channel();
+        let worker_path = pause_path.clone();
+        let worker = thread::spawn(move || {
+            let polls = Cell::new(0);
+            wait_before_harvest(
+                &worker_path,
+                || polls.get() > 0,
+                || {
+                    polls.set(polls.get() + 1);
+                    let _ = polled_tx.send(());
+                },
+            )
+            .unwrap()
+        });
+        polled_rx.recv().expect("Core checks for a stop request");
+        assert!(!worker.join().unwrap(), "stop ends the wait before harvest");
+    }
 
     #[test]
     fn s11_6_same_uid_opt_in_blocks_both_dispatch_and_binding_actions() {

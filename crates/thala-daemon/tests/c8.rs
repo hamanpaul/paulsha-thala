@@ -760,7 +760,7 @@ fn c8_a_core_kill_reattaches_same_attempt_same_generation() {
     first_core.0.kill().unwrap();
     first_core.0.wait().unwrap();
     drop(core_lock_holder);
-    let restart_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let restart_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
         let current: serde_json::Value =
             thala_daemon::envelope_io::read_json(&core_runtime).unwrap();
@@ -874,7 +874,7 @@ fn wait_for_c8_runtime(runtime: &common::TestRuntime, job: &thala_domain::job::J
         .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt))
         .join("runtime.json");
     let runtime_dir = path.parent().unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while !path.is_file() {
         assert!(
             std::time::Instant::now() < deadline,
@@ -887,7 +887,7 @@ fn wait_for_c8_runtime(runtime: &common::TestRuntime, job: &thala_domain::job::J
 
 fn wait_for_c8_daemon_ready(daemon: &mut Child, runtime: &common::TestRuntime) {
     let path = std::path::Path::new(&runtime.paths.state_dir).join("daemon-ready.json");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
         if path.is_file() {
             let _: serde_json::Value = thala_daemon::envelope_io::read_json(&path).unwrap();

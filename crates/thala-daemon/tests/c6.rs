@@ -266,6 +266,261 @@ fn c6_malformed_snapshot_is_not_persisted_and_projection_survives() {
 }
 
 #[test]
+fn c6_missing_cli_marks_doctor_other_harness_continues() {
+    use std::thread;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    use thala_domain::agent::{DiscoveryRecord, HarnessKind, LoginState, SkillSupport};
+    use thala_domain::authorization::AgentModel;
+    use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
+    use thala_domain::ids::{BudgetId, Seq};
+    use thala_domain::resource::SubscriptionAvailability;
+    use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
+    use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
+
+    let runtime = common::TestRuntime::new().expect("isolated Core runtime");
+    let mut config = common::daemon_config(&runtime).expect("injected daemon config");
+    config.tick_interval_ms = 10;
+    let connection = common::launch::open_test_store(&runtime).expect("open fixture store");
+    let head = thala_git::cli::GitCli::open(&runtime.repo_dir)
+        .expect("open fixture repository")
+        .head_commit(&runtime.repo_dir)
+        .expect("read fixture HEAD")
+        .expect("fixture repository has an initial commit");
+    let observed_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock follows Unix epoch")
+        .as_secs()
+        .saturating_sub(60);
+    let codex_missing = DiscoveryRecord {
+        harness: HarnessKind::Codex,
+        cli_present: false,
+        version: None,
+        available_models: Vec::new(),
+        login: LoginState::Unknown,
+        quota_readable: false,
+        skill_support: SkillSupport::MaterializedDirectory,
+        signals: Default::default(),
+        observed_unix,
+        login_failure_valid_until_unix: None,
+    };
+    let claude_available = DiscoveryRecord {
+        harness: HarnessKind::Claude,
+        cli_present: true,
+        version: Some("fake-claude".into()),
+        available_models: vec!["claude-haiku-5-5".into()],
+        login: LoginState::LoggedIn,
+        quota_readable: false,
+        skill_support: SkillSupport::MaterializedDirectory,
+        signals: Default::default(),
+        observed_unix,
+        login_failure_valid_until_unix: None,
+    };
+
+    let mut claims = Vec::new();
+    for (claim_id, harness, model_name, sequence_bump) in [
+        ("c6-missing-codex", "codex", "gpt-6-luna", 0),
+        ("c6-healthy-claude", "claude", "claude-haiku-5-5", 100),
+    ] {
+        let mut facts = ClaimFactsBuilder::new(claim_id).build();
+        let model = AgentModel {
+            harness: harness.into(),
+            model: model_name.into(),
+        };
+        facts.authorization.allowed_agent_models = vec![model.clone()];
+        facts.authorization.same_uid_opt_in = true;
+        facts.authorization.max_concurrent_jobs_global = 4;
+        facts.authorization.max_concurrent_jobs_per_subscription = 4;
+        facts.budgets.push(
+            Budget::new(
+                BudgetId::from(format!("budget-{claim_id}")),
+                BudgetScope::Claim,
+                BudgetOwner::Claim(facts.claim.id.clone()),
+                Units(100),
+            )
+            .expect("fixture claim budget"),
+        );
+        facts.merge_queue.current_tip = head.clone();
+        facts
+            .gate_sources
+            .values_mut()
+            .for_each(|source| *source = head.clone());
+        let target = facts
+            .snapshots
+            .get(&SnapshotKind::GitTargetTip)
+            .expect("fixture target snapshot");
+        let SnapshotBody::GitTargetTip(mut target_tip) = target.body.clone() else {
+            panic!("fixture target has declared snapshot body");
+        };
+        target_tip.commit = head.clone();
+        facts.snapshots.insert(
+            SnapshotKind::GitTargetTip,
+            Snapshot::new(
+                SnapshotKind::GitTargetTip,
+                Seq(target.observed_seq.0 + sequence_bump),
+                SnapshotBody::GitTargetTip(target_tip),
+            )
+            .expect("fixture target snapshot matches its kind"),
+        );
+        if sequence_bump > 0 {
+            facts.observed_seq = Seq(facts.observed_seq.0 + sequence_bump);
+            facts.snapshots = facts
+                .snapshots
+                .iter()
+                .map(|(kind, snapshot)| {
+                    (
+                        *kind,
+                        Snapshot::new(
+                            *kind,
+                            Seq(snapshot.observed_seq.0 + sequence_bump),
+                            snapshot.body.clone(),
+                        )
+                        .expect("claim snapshot has unique facts sequence"),
+                    )
+                })
+                .collect();
+        }
+        facts.snapshots.insert(
+            SnapshotKind::AgentCapability,
+            Snapshot::new(
+                SnapshotKind::AgentCapability,
+                Seq(facts.observed_seq.0 + 1),
+                SnapshotBody::AgentCapability {
+                    available: vec![model.clone()],
+                    discovered: vec![codex_missing.clone(), claude_available.clone()],
+                },
+            )
+            .expect("claim capability snapshot matches its kind"),
+        );
+        let claim = facts.claim.id.clone();
+        let plan = facts.plan.as_ref().expect("fixture has a plan").clone();
+        write_claim_facts_fixture(&connection, &facts).expect("persist claim fixture");
+        let next_seq: i64 = connection
+            .query_row(
+                "SELECT next FROM sequence WHERE name = 'facts'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read next facts sequence");
+        let adoption_id = thala_domain::ids::DecisionId::from(format!("{claim_id}-adopt"));
+        thala_store::write::insert_decision(
+            &connection,
+            &thala_domain::decision::Decision {
+                id: adoption_id.clone(),
+                claim: Some(claim.clone()),
+                kind: thala_domain::decision::DecisionKind::PlanAdopted {
+                    plan: plan.id.clone(),
+                    revision: plan.revision,
+                    plan_review: None,
+                },
+                seq: Seq(u64::try_from(next_seq).unwrap()),
+            },
+        )
+        .expect("persist plan adoption");
+        thala_store::write::adopt_plan(&connection, &plan.id, plan.revision, &adoption_id, &|_| {
+            true
+        })
+        .expect("adopt plan for the Core");
+        claims.push((claim, model));
+    }
+
+    thala_store::write::insert_snapshot_if_changed(
+        &connection,
+        SnapshotKind::AgentCapability,
+        SnapshotBody::AgentCapability {
+            available: vec![claims[0].1.clone(), claims[1].1.clone()],
+            discovered: vec![codex_missing, claude_available],
+        },
+        observed_unix,
+    )
+    .expect("persist missing Codex and healthy Claude discovery");
+    for (model, credential_ok, cli_present, valid_until_unix) in [
+        (&claims[0].1, false, false, None),
+        (
+            &claims[1].1,
+            true,
+            true,
+            Some(observed_unix.saturating_sub(1)),
+        ),
+    ] {
+        thala_store::write::insert_snapshot_if_changed(
+            &connection,
+            SnapshotKind::Quota,
+            SnapshotBody::Quota(SubscriptionAvailability {
+                subscription: model.harness.clone(),
+                agent_model: model.clone(),
+                weekly_remaining_pct: None,
+                five_hour_exhausted: false,
+                rate_limited_retry_after_secs: None,
+                weekly_reset_unix: None,
+                five_hour_reset_unix: None,
+                credential_ok,
+                cli_present,
+                observed_unix: Some(observed_unix),
+                valid_until_unix,
+            }),
+            observed_unix,
+        )
+        .expect("persist harness availability");
+    }
+    thala_store::write::record_runtime_instance(
+        &connection,
+        thala_domain::job::RuntimeInstanceSource::Injected,
+        "ri-c6-missing-cli",
+        observed_unix,
+    )
+    .expect("record Core runtime instance");
+
+    let mut core = common::core_loop::spawn_core(&runtime, &config, "ri-c6-missing-cli")
+        .expect("spawn real Core");
+    core.wait_for_runtime_identity()
+        .expect("Core publishes runtime identity");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let codex_view = thala_store::facts::load_derived_view(&connection, &claims[0].0)
+            .expect("read Codex claim view");
+        let claude_jobs = thala_store::facts::load_jobs(&connection, &claims[1].0)
+            .expect("read Claude claim jobs");
+        if codex_view.as_ref().is_some_and(|view| {
+            view.rendered
+                .actions
+                .iter()
+                .any(|action| action.contains("目前受阻：沒有可用的 agent model"))
+        }) && claude_jobs.iter().any(|job| {
+            job.current
+                && job.agent_model.harness == "claude"
+                && matches!(job.state, thala_domain::job::JobState::Ready)
+        }) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Core did not block the missing Codex claim while dispatching Claude; codex_view={codex_view:#?}; claude_jobs={claude_jobs:#?}; claude_view={:#?}; codex_resources={:#?}; codex_snapshots={:#?}",
+            thala_store::facts::load_derived_view(&connection, &claims[1].0)
+                .expect("read Claude claim view"),
+            thala_store::facts::load_claim_facts(&connection, &claims[0].0)
+                .expect("read Codex facts")
+                .resources,
+            thala_store::facts::load_claim_facts(&connection, &claims[0].0)
+                .expect("read Codex facts")
+                .snapshots
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let status = thala_store::facts::load_runtime_status(&connection, observed_unix)
+        .expect("load Core runtime status");
+    assert!(status.agents.iter().any(|agent| {
+        agent.agent_model.harness == "codex"
+            && agent.decision == thala_domain::resource::AvailabilityDecision::UnavailableDoctor
+    }));
+    assert!(status.agents.iter().any(|agent| {
+        agent.agent_model.harness == "claude"
+            && agent.decision == thala_domain::resource::AvailabilityDecision::AvailableQuotaUnknown
+    }));
+    core.request_stop().expect("stop Core");
+    assert!(core.wait().expect("Core shutdown").success());
+}
+
+#[test]
 fn c6_malformed_global_snapshot_quarantined_all_claims_keep_next_step() {
     use std::thread;
     use std::time::{Duration, Instant};

@@ -105,6 +105,65 @@ fn s11_5_corrupt_terminal_json_is_output_invalid() {
 }
 
 #[test]
+fn m3_wp12b_r7_invalid_unregistered_worktree_observation_is_branch_mutation() {
+    let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    let runtime_instance = thala_store::write::record_runtime_instance(
+        &connection,
+        RuntimeInstanceSource::Injected,
+        "ri-wp12b-r7-invalid-worktree-observation",
+        1_800_000_000,
+    )
+    .expect("record runtime instance");
+    let mut wrappers = common::core_loop::launch_fake_ready_job(
+        &config,
+        &connection,
+        &runtime_instance.runtime_instance_id,
+        &job,
+    )
+    .expect("launch fake harness job");
+    assert_eq!(wrappers.len(), 1);
+    assert!(wrappers.remove(0).wait().unwrap().success());
+
+    let runtime_dir = Path::new(&config.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    fs::write(runtime_dir.join("unregistered-worktrees.json"), b"not-json")
+        .expect("inject an unreadable observation payload");
+    let mut core =
+        common::core_loop::spawn_core(&runtime, &config, &runtime_instance.runtime_instance_id)
+            .expect("spawn real Core");
+    core.wait_for_runtime_identity()
+        .expect("Core publishes runtime identity");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let collected: bool = connection
+            .query_row(
+                "SELECT terminal_collected FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+                rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+                |row| row.get(0),
+            )
+            .expect("read collection status");
+        if collected {
+            break;
+        }
+        assert!(Instant::now() < deadline, "Core did not collect the job");
+        thread::sleep(Duration::from_millis(10));
+    }
+    core.request_stop().expect("stop Core");
+    assert!(core.wait().expect("Core shutdown").success());
+
+    let result = thala_store::facts::load_claim_facts(&connection, &job.claim)
+        .unwrap()
+        .pending_results
+        .into_iter()
+        .find(|result| result.binding.job == job.r#ref)
+        .expect("Core persists one result");
+    assert_eq!(
+        result.outcome,
+        thala_domain::job::JobOutcome::Failed(thala_domain::job::FailureClass::BranchMutation)
+    );
+}
+
+#[test]
 fn s11_4_llm_payload_without_hashes_is_applied() {
     let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
     let runtime_instance = thala_store::write::record_runtime_instance(

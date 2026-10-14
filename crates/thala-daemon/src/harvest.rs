@@ -183,8 +183,9 @@ fn harvest_job(
     if terminal_malformed {
         terminal = None;
     }
+    let unregistered_worktrees_error =
+        merge_unregistered_worktrees(terminal.as_mut(), &runtime_dir).err();
     if let Some(terminal) = terminal.as_mut() {
-        merge_unregistered_worktrees(terminal, &runtime_dir);
         invalidate_unverified_baseline(terminal, &launch, &runtime_dir);
     }
 
@@ -209,6 +210,13 @@ fn harvest_job(
             Seq(0),
         )
     };
+    if let Some(error) = unregistered_worktrees_error {
+        eprintln!(
+            "Core diagnostic: unregistered worktree observation unavailable for {}@{}: {error}",
+            job.r#ref.job, job.r#ref.attempt
+        );
+        result.outcome = JobOutcome::Failed(FailureClass::BranchMutation);
+    }
 
     let mut evidence = build_evidence(&facts, job, &launch, &result);
     if runtime.isolation == thala_domain::job::JobIsolation::SameUidOptIn
@@ -283,10 +291,10 @@ fn harvest_job(
     Ok(())
 }
 
-/// Records that a builder job left no new commit, so it retains no candidate (m2-adv-07; §10.2
-/// condition (3); m3-wp10-r6-rulings (b)). The record is written before the harvest transaction. A
-/// Core that dies after the job is collected therefore cannot lose it. The decision id derives from
-/// the job and its commit, and an existing record is kept, so collecting again writes nothing.
+/// Records that a builder job produced no accepted candidate (m2-adv-07; §10.2 condition (3);
+/// m3-wp12b-r6-rulings (c)). The record is written before the harvest transaction. A Core that
+/// dies after the job is collected therefore cannot lose it. The decision id derives from the job
+/// and its commit, and an existing record is kept, so collecting again writes nothing.
 fn record_candidate_not_retained(
     connection: &Connection,
     job: &Job,
@@ -319,7 +327,7 @@ fn record_candidate_not_retained(
         kind: DecisionKind::CandidateNotRetained {
             commit: commit.clone(),
             job: job.r#ref.clone(),
-            reason: thala_domain::ids::NonEmptyString::new("builder 未留下新 commit")
+            reason: thala_domain::ids::NonEmptyString::new("builder 輸出未保留為 candidate")
                 .map_err(|error| invalid_data(&error.to_string()))?,
         },
         seq: Seq(u64::try_from(next_seq).map_err(|_| invalid_data("facts sequence 超出範圍"))?),
@@ -339,28 +347,36 @@ fn builder_candidate_at_harvest(
     terminal: Option<&TerminalRecord>,
     result: &mut JobResult,
 ) -> io::Result<(Option<Candidate>, Option<BTreeSet<String>>)> {
-    if job.persona != thala_domain::persona::Persona::Builder
-        || !matches!(result.outcome, JobOutcome::Completed { .. })
-        || !matches!(
+    if job.persona != thala_domain::persona::Persona::Builder {
+        return Ok((None, None));
+    }
+    let result_accepted = matches!(result.outcome, JobOutcome::Completed { .. })
+        && matches!(
             thala_domain::agent::harvest_acceptance(job, result),
             thala_domain::job::ResultAcceptance::Applied
-        )
-    {
+        );
+    if !result_accepted {
+        record_unretained_builder_output(connection, job, launch, terminal)?;
         return Ok((None, None));
     }
     let Some(worktree_path) = launch.worktree_path.as_deref().map(Path::new) else {
+        result.outcome = JobOutcome::Failed(FailureClass::BranchMutation);
+        record_unretained_builder_output(connection, job, launch, terminal)?;
         return Ok((None, None));
     };
     let Some(launch_commit) = launch.launch_commit.as_ref() else {
         result.outcome = JobOutcome::Failed(FailureClass::BranchMutation);
+        record_unretained_builder_output(connection, job, launch, terminal)?;
         return Ok((None, None));
     };
     let Some(check) = terminal.and_then(|terminal| terminal.workspace_check.as_ref()) else {
         result.outcome = JobOutcome::Failed(FailureClass::BranchMutation);
+        record_unretained_builder_output(connection, job, launch, terminal)?;
         return Ok((None, None));
     };
     let Some(head) = check.head_commit.as_ref() else {
         result.outcome = JobOutcome::Failed(FailureClass::BranchMutation);
+        record_unretained_builder_output(connection, job, launch, terminal)?;
         return Ok((None, None));
     };
     if head == launch_commit {
@@ -376,12 +392,14 @@ fn builder_candidate_at_harvest(
                 .find(|candidate| &candidate.id == input_candidate)
             else {
                 result.outcome = JobOutcome::Failed(FailureClass::BranchMutation);
+                record_unretained_builder_output(connection, job, launch, terminal)?;
                 return Ok((None, None));
             };
             match &input.identity {
                 CandidateIdentity::Git { base, .. } => base,
                 CandidateIdentity::Blob { .. } => {
                     result.outcome = JobOutcome::Failed(FailureClass::BranchMutation);
+                    record_unretained_builder_output(connection, job, launch, terminal)?;
                     return Ok((None, None));
                 }
             }
@@ -395,6 +413,7 @@ fn builder_candidate_at_harvest(
     });
     let Some(branch) = stored_worktree.and_then(|record| record.intent.branch.as_ref()) else {
         result.outcome = JobOutcome::Failed(FailureClass::BranchMutation);
+        record_unretained_builder_output(connection, job, launch, terminal)?;
         return Ok((None, None));
     };
     let actual_head = git.head_commit(worktree_path).map_err(git_io)?;
@@ -415,6 +434,7 @@ fn builder_candidate_at_harvest(
         && git.commit_is_ancestor(base, head);
     if !current_is_consistent {
         result.outcome = JobOutcome::Failed(FailureClass::BranchMutation);
+        record_unretained_builder_output(connection, job, launch, terminal)?;
         return Ok((None, None));
     }
 
@@ -423,12 +443,14 @@ fn builder_candidate_at_harvest(
         .map_err(git_io)?;
     if !matches!(&identity, CandidateIdentity::Git { .. }) {
         result.outcome = JobOutcome::Failed(FailureClass::BranchMutation);
+        record_unretained_builder_output(connection, job, launch, terminal)?;
         return Ok((None, None));
     }
     let touched_paths = git.touched_paths(head, base).map_err(git_io)?;
     let reference = format!("refs/heads/{branch}");
     if !ensure_builder_branch_ref(git, &reference, head)? {
         result.outcome = JobOutcome::Failed(FailureClass::BranchMutation);
+        record_unretained_builder_output(connection, job, launch, terminal)?;
         return Ok((None, None));
     }
     let accepted = AcceptanceRecord::new(
@@ -455,6 +477,22 @@ fn builder_candidate_at_harvest(
         Some(accepted),
     );
     Ok((Some(candidate), Some(touched_paths)))
+}
+
+fn record_unretained_builder_output(
+    connection: &Connection,
+    job: &Job,
+    launch: &thala_domain::job::LaunchRecord,
+    terminal: Option<&TerminalRecord>,
+) -> io::Result<()> {
+    if let Some(commit) = terminal
+        .and_then(|terminal| terminal.workspace_check.as_ref())
+        .and_then(|check| check.head_commit.as_ref())
+        .or(launch.launch_commit.as_ref())
+    {
+        record_candidate_not_retained(connection, job, commit)?;
+    }
+    Ok(())
 }
 
 fn ensure_builder_branch_ref(
@@ -702,25 +740,47 @@ fn invalid_output_result(
     }
 }
 
-fn merge_unregistered_worktrees(terminal: &mut TerminalRecord, runtime_dir: &Path) {
+fn merge_unregistered_worktrees(
+    terminal: Option<&mut TerminalRecord>,
+    runtime_dir: &Path,
+) -> io::Result<()> {
     let path = runtime_dir.join("unregistered-worktrees.json");
-    let Ok(bytes) = read_limited_nofollow(&path, 1024 * 1024) else {
-        return;
-    };
-    let parsed: serde_json::Value = match serde_json::from_slice(&bytes) {
-        Ok(value) => value,
-        Err(_) => return,
-    };
+    match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+        Ok(metadata) if !metadata.file_type().is_file() => {
+            return Err(invalid_data(
+                "unregistered-worktrees observation is not a regular file",
+            ));
+        }
+        Ok(_) => {}
+    }
+    let bytes = read_limited_nofollow(&path, 1024 * 1024)?;
+    let parsed: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| {
+        invalid_data(&format!("unregistered-worktrees JSON is invalid: {error}"))
+    })?;
     let entries = parsed
         .as_array()
-        .or_else(|| parsed.get("paths").and_then(serde_json::Value::as_array));
-    let Some(entries) = entries else { return };
-    let Some(check) = terminal.workspace_check.as_mut() else {
-        return;
-    };
-    for path in entries.iter().filter_map(serde_json::Value::as_str) {
-        check.worktrees_after.insert(path.to_owned());
+        .or_else(|| parsed.get("paths").and_then(serde_json::Value::as_array))
+        .ok_or_else(|| invalid_data("unregistered-worktrees JSON has no paths array"))?;
+    let mut paths = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let path = entry
+            .as_str()
+            .filter(|path| !path.is_empty())
+            .ok_or_else(|| invalid_data("unregistered-worktrees paths must be nonempty strings"))?;
+        paths.push(path.to_owned());
     }
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let check = terminal
+        .and_then(|terminal| terminal.workspace_check.as_mut())
+        .ok_or_else(|| invalid_data("terminal lacks workspace check for unregistered worktrees"))?;
+    for path in paths {
+        check.worktrees_after.insert(path);
+    }
+    Ok(())
 }
 
 /// A failed or unreadable trusted checkout baseline never counts as an unchanged tracked tree.
@@ -1449,12 +1509,42 @@ mod tests {
             }),
         };
 
-        merge_unregistered_worktrees(&mut terminal, runtime_dir.path());
+        merge_unregistered_worktrees(Some(&mut terminal), runtime_dir.path()).unwrap();
 
         assert_eq!(
             terminal.workspace_check.unwrap().worktrees_after,
             BTreeSet::from([registered, unregistered])
         );
+    }
+
+    #[test]
+    fn m3_wp12b_r7_unregistered_worktree_observation_errors_are_rejected() {
+        #[cfg(unix)]
+        let cases = ["directory", "unreadable", "invalid_json", "oversized"];
+        #[cfg(not(unix))]
+        let cases = ["directory", "invalid_json", "oversized"];
+        for case in cases {
+            let runtime_dir = tempfile::tempdir().unwrap();
+            let path = runtime_dir.path().join("unregistered-worktrees.json");
+            match case {
+                "directory" => fs::create_dir(&path).unwrap(),
+                #[cfg(unix)]
+                "unreadable" => {
+                    use std::os::unix::fs::PermissionsExt;
+
+                    fs::write(&path, b"[]").unwrap();
+                    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+                }
+                "invalid_json" => fs::write(&path, b"{").unwrap(),
+                "oversized" => fs::write(&path, vec![b'x'; 1024 * 1024 + 1]).unwrap(),
+                _ => unreachable!(),
+            }
+
+            assert!(
+                merge_unregistered_worktrees(None, runtime_dir.path()).is_err(),
+                "an existing {case} observation must be treated as unknown"
+            );
+        }
     }
 
     #[test]

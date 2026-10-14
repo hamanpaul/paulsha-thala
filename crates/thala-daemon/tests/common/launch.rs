@@ -57,6 +57,7 @@ impl ProcessTreePort for TestProcessTree {
         let child = command
             .spawn()
             .map_err(|error| LaunchError::Spawn(error.to_string()))?;
+        super::register_spawned_wrapper_child(&child, Path::new(launch_path));
         #[cfg(windows)]
         {
             thala_daemon::platform::windows_job::make_job_object_handle_noninheritable(&job)

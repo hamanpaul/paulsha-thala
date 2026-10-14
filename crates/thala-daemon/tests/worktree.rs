@@ -2772,10 +2772,51 @@ fn cleanup_zero_after_real_builder_reviewer_gate_flow() {
                 common::daemon::stderr_text(&daemon)
             );
         }
-        assert!(
-            Instant::now() < collect_deadline,
-            "real daemon/Core did not collect builder, reviewer, and local gate jobs"
-        );
+        if Instant::now() >= collect_deadline {
+            let jobs = connection
+                .prepare(
+                    "SELECT job_id, attempt, stage_id, state, is_current, terminal_collected, pid, generation
+                     FROM jobs WHERE claim_id = ?1 ORDER BY created_seq",
+                )
+                .unwrap()
+                .query_map([builder.claim.as_ref()], |row| {
+                    Ok(format!(
+                        "job={} attempt={} stage={} state={} current={} collected={} pid={:?} generation={}",
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, i64>(5)?,
+                        row.get::<_, Option<i64>>(6)?,
+                        row.get::<_, i64>(7)?,
+                    ))
+                })
+                .unwrap()
+                .map(Result::unwrap)
+                .collect::<Vec<_>>();
+            let core_stderr = fs::read_dir(runtime.root.path())
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.file_name()
+                        .is_some_and(|name| name.to_string_lossy().starts_with("core-stderr-"))
+                })
+                .map(|path| {
+                    format!(
+                        "{}:\n{}",
+                        path.display(),
+                        fs::read_to_string(&path).unwrap_or_default()
+                    )
+                })
+                .collect::<Vec<_>>();
+            panic!(
+                "real daemon/Core did not collect builder, reviewer, and local gate jobs\n\
+                 jobs: {jobs:#?}\ncore stderr: {core_stderr:#?}\ndaemon stderr: {}",
+                common::daemon::stderr_text(&daemon)
+            );
+        }
         thread::sleep(Duration::from_millis(10));
     }
     let flow_facts = thala_store::facts::load_claim_facts(&connection, &builder.claim).unwrap();

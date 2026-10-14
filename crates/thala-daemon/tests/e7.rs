@@ -503,6 +503,11 @@ fn e7_unregistered_worktree_isolated_before_live_harvest_still_branch_mutation()
 }
 
 #[test]
+fn e7_observation_unreadable_after_isolation_is_branch_mutation() {
+    run_live_unregistered_worktree_case(LiveReconcile::ObservationUnreadableAfterIsolation);
+}
+
+#[test]
 fn e7_observation_survives_daemon_kill_before_isolation_and_restart() {
     run_live_unregistered_worktree_case(LiveReconcile::RestartBetweenObservationAndMove);
 }
@@ -586,6 +591,7 @@ enum LiveReconcile {
     AfterHarvest,
     BeforeHarvest,
     RestartBetweenObservationAndMove,
+    ObservationUnreadableAfterIsolation,
 }
 
 #[test]
@@ -672,7 +678,10 @@ fn run_live_unregistered_worktree_case(mode: LiveReconcile) {
         orphan.is_dir(),
         "builder-created worktree exists before reconcile"
     );
-    if mode == LiveReconcile::BeforeHarvest {
+    if matches!(
+        mode,
+        LiveReconcile::BeforeHarvest | LiveReconcile::ObservationUnreadableAfterIsolation
+    ) {
         let doctor = common::worktree_cleanup::reconcile(&runtime, &connection, 1_800_000_010)
             .expect("daemon reconcile while builder remains live");
         assert!(
@@ -691,6 +700,15 @@ fn run_live_unregistered_worktree_case(mode: LiveReconcile) {
             !orphan.exists(),
             "reconcile isolates but never deletes the worktree"
         );
+        if mode == LiveReconcile::ObservationUnreadableAfterIsolation {
+            // The observation is present but no longer readable as a regular JSON file. Harvest
+            // must fail closed to BranchMutation instead of treating the worktree as absent.
+            let observation = PathBuf::from(&config.paths.runtime_root)
+                .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt))
+                .join("unregistered-worktrees.json");
+            fs::remove_file(&observation).unwrap();
+            fs::create_dir(&observation).unwrap();
+        }
     } else if mode == LiveReconcile::RestartBetweenObservationAndMove {
         let config_path = runtime.root.path().join("worktree-reconcile-config.json");
         fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();

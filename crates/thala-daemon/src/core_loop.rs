@@ -3603,7 +3603,6 @@ mod tests {
 }
 
 mod cleanup {
-    use std::collections::BTreeSet;
     use std::fs;
     use std::io;
     use std::path::{Path, PathBuf};
@@ -3653,7 +3652,6 @@ mod cleanup {
         let mut git = GitCli::open(PathBuf::from(&config.repo_dir))
             .map_err(|error| io::Error::other(error.to_string()))?;
         reconcile_pending_candidate_refs(connection, &mut git)?;
-        register_succeeded_candidate_refs(connection)?;
         for claim in claims {
             let claim = thala_domain::ids::ClaimId::from(claim);
             let facts = match thala_store::facts::load_claim_facts_with_runtime(
@@ -3788,61 +3786,6 @@ mod cleanup {
                 thala_store::write::insert_git_operation(connection, &operation)
                     .map_err(store_error)?;
                 execute_delete_branch(connection, &mut git, operation)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Keep the candidate-ref facts aligned with already successful operations. This closes the
-    /// result-persisted/ref-row crash window without changing the existing WP10 operation path.
-    fn register_succeeded_candidate_refs(connection: &Connection) -> io::Result<()> {
-        let claims = {
-            let mut statement = connection
-                .prepare(
-                    "SELECT DISTINCT claim_id FROM git_operations
-                     WHERE kind = 'create_candidate_ref' AND result_kind = 'succeeded'
-                     ORDER BY claim_id",
-                )
-                .map_err(store_error)?;
-            let rows = statement
-                .query_map([], |row| row.get::<_, String>(0))
-                .map_err(store_error)?;
-            rows.collect::<Result<Vec<_>, _>>().map_err(store_error)?
-        };
-        for claim in claims {
-            let claim = thala_domain::ids::ClaimId::from(claim);
-            let facts =
-                thala_store::facts::load_claim_facts(connection, &claim).map_err(store_error)?;
-            let mut registered_candidates = facts
-                .candidate_refs
-                .iter()
-                .map(|record| record.candidate.as_ref().to_owned())
-                .collect::<BTreeSet<_>>();
-            for operation in facts.git_operations.iter().filter(|operation| {
-                operation.kind == GitOperationKind::CreateCandidateRef
-                    && matches!(
-                        operation.result,
-                        Some(thala_domain::git_operation::GitOperationResult::Succeeded { .. })
-                    )
-            }) {
-                let Some(candidate) = operation.candidate.as_ref() else {
-                    continue;
-                };
-                if !registered_candidates.insert(candidate.as_ref().to_owned()) {
-                    continue;
-                }
-                thala_store::write::insert_candidate_ref(
-                    connection,
-                    &thala_domain::candidate::CandidateRefRecord {
-                        claim: claim.clone(),
-                        candidate: candidate.clone(),
-                        ref_name: format!("refs/thala/candidates/{claim}/{candidate}"),
-                        created_by: operation.id.clone(),
-                        recycled_by: None,
-                        retain_until_unix: None,
-                    },
-                )
-                .map_err(store_error)?;
             }
         }
         Ok(())

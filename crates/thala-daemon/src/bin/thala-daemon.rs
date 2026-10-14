@@ -1989,6 +1989,14 @@ fn spawn_core(
             .ok_or_else(|| invalid_data("core_uid is required"))?;
         command.uid(uid).gid(gid);
     }
+    // A core-stop flag left by an earlier Core generation would make the new Core exit right after it
+    // publishes its identity (Windows stop protocol), so the daemon clears it before every spawn.
+    if thala_daemon::core_loop::clear_stale_stop_flag(&config.paths.state_dir)? {
+        eprintln!(
+            "{} info removed stale core-stop flag before spawning Core",
+            unix_now()
+        );
+    }
     // The real Core publishes core-runtime.json itself after it takes core.lock; the daemon only
     // reads that identity (m3-wp10-int-rulings (b)). Test Core stubs publish their own file too.
     command.spawn()

@@ -745,6 +745,36 @@ fn s11_2_daemon_ready_file_after_startup() {
         if view.runtime_instance_id.as_deref() == Some(expected_runtime_instance_id.as_str()) && view.isolation.is_none()));
 }
 
+/// A `core-stop` flag left in the state directory before the daemon starts belongs to an earlier Core
+/// generation. The daemon must clear it before spawning its Core, or the new Core exits right after
+/// publishing its identity (Windows stop protocol) and never completes a tick.
+#[test]
+fn s17f_wp12b_daemon_clears_stale_core_stop_before_core_spawn() {
+    let runtime = common::TestRuntime::new().unwrap();
+    let state_dir = Path::new(&runtime.paths.state_dir);
+    fs::write(state_dir.join("core-stop"), b"stop").unwrap();
+    let config = daemon_config(&runtime);
+    let mut daemon = RunningDaemon(common::daemon::spawn_daemon(&runtime, &config).unwrap());
+    wait_for_ready(&mut daemon.0, &runtime);
+
+    assert!(
+        common::poll_until(Duration::from_secs(10), || state_dir
+            .join("core-tick.json")
+            .is_file()),
+        "Core did not complete its first tick after a stale core-stop flag; stderr: {}",
+        common::daemon::stderr_text(&daemon.0)
+    );
+    assert!(
+        !state_dir.join("core-stop").exists(),
+        "the daemon must remove the stale core-stop flag before spawning a Core"
+    );
+    let stderr = common::daemon::stderr_text(&daemon.0);
+    assert!(
+        stderr.contains("removed stale core-stop flag before spawning Core"),
+        "stderr: {stderr}"
+    );
+}
+
 #[test]
 fn s11_2_second_daemon_refuses_to_start() {
     for lock_contents in [b"".as_slice(), b"{ half-written".as_slice()] {

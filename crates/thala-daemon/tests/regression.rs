@@ -496,7 +496,9 @@ fn c3_1307_long_job_does_not_block_control_plane() {
     let mut scenario: serde_json::Value =
         serde_json::from_slice(&fs::read(&scenario_path).unwrap()).unwrap();
     scenario["wait_for_release_file"] = serde_json::json!(release);
-    scenario["wait_timeout_ms"] = serde_json::json!(30_000);
+    // The test's fixed total cap is 120 seconds. Keep the fake harness alive longer so
+    // an accidental harness timeout cannot make the control-plane assertions pass.
+    scenario["wait_timeout_ms"] = serde_json::json!(150_000);
     fs::write(&scenario_path, serde_json::to_vec(&scenario).unwrap()).unwrap();
 
     let first_facts = thala_store::facts::load_claim_facts(&connection, &first_job.claim).unwrap();
@@ -645,6 +647,29 @@ fn c3_1307_long_job_does_not_block_control_plane() {
         !release.exists(),
         "claim A remains held during status query"
     );
+    let first_runtime_dir = Path::new(&config.paths.runtime_root).join(format!(
+        "job-{}@{}",
+        first_job.r#ref.job, first_job.r#ref.attempt
+    ));
+    assert!(
+        !first_runtime_dir.join("terminal.json").exists(),
+        "claim A has not published a terminal record while B is launched and status is responsive"
+    );
+    let first_runtime: thala_domain::job::RuntimeRecord =
+        thala_daemon::envelope_io::read_json(first_runtime_dir.join("runtime.json"))
+            .expect("claim A has a runtime record");
+    #[cfg(unix)]
+    let process_tree =
+        thala_daemon::platform::unix::process_tree_port(config.inherited_env.clone());
+    #[cfg(windows)]
+    let process_tree =
+        thala_daemon::platform::windows::process_tree_port(config.inherited_env.clone());
+    let first_process =
+        thala_daemon::platform::ProcessTreePort::probe(&process_tree, &first_runtime);
+    assert!(
+        first_process.leader_present && first_process.tree_member_count.unwrap_or(0) > 0,
+        "claim A's fake harness tree remains alive until the release file is written: {first_process:?}"
+    );
 
     fs::write(&release, b"release").unwrap();
     drop(daemon);
@@ -721,12 +746,18 @@ fn s7_2_core_loop_always_passes_git() {
 fn core_and_cli_do_not_call_runtime_writer_entry_points() {
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let files = ["core_loop.rs", "harvest.rs", "cli.rs"];
+    // m3-wp10-r14-rulings (d): the daemon-owned writers of spec §5.4 (daemon row) are all listed.
     let writers = [
         "launch_job",
         "record_runtime_instance",
         "begin_launch",
         "clear_launch_pending",
         "record_process_tree_exit",
+        "record_launch_refusals",
+        "insert_worktree_intent",
+        "append_worktree_event",
+        "classify_worktree_directory",
+        "record_worktree_cleanup_failed",
     ];
     for file in files {
         let path = source.join(file);

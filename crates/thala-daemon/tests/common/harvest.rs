@@ -82,7 +82,7 @@ impl CoreHarvestFixture {
             true,
             true,
             false,
-            false,
+            true,
         )
     }
 
@@ -199,7 +199,7 @@ impl CoreHarvestFixture {
                 TargetTip {
                     repo: facts.claim.repo.clone(),
                     branch: facts.claim.target_branch.clone(),
-                    commit: CommitId::from("ship-target"),
+                    commit: facts.merge_queue.current_tip.clone(),
                 },
                 MergeStrategy::MergeCommit,
                 thala_domain::ids::TreeId::from(format!("integration-{job_name}")),
@@ -216,14 +216,28 @@ impl CoreHarvestFixture {
                 .expect("development plan")
                 .stages
                 .iter()
-                .find(|stage| stage.id.as_ref() == "unit-gate")
-                .expect("unit gate stage")
+                .find(|stage| {
+                    stage.id.as_ref()
+                        == if use_ship_candidate {
+                            "integration-gate"
+                        } else {
+                            "unit-gate"
+                        }
+                })
+                .expect("fixture gate stage")
                 .clone();
             let gate = facts
                 .gates
                 .iter()
-                .find(|gate| gate.id.as_ref() == "unit")
-                .expect("unit gate definition");
+                .find(|gate| {
+                    gate.id.as_ref()
+                        == if use_ship_candidate {
+                            "integration"
+                        } else {
+                            "unit"
+                        }
+                })
+                .expect("fixture gate definition");
             (
                 stage,
                 Persona::Reviewer,
@@ -275,7 +289,9 @@ impl CoreHarvestFixture {
                 .skill_list_digest,
             required_skill_digests: stage.required_skill_digests.clone(),
             seed_inputs: BTreeMap::new(),
-            candidate_input: ship_candidate.is_none().then(|| candidate.id.clone()),
+            // Production StageInput::ShipCandidate carries both its current source and ship.
+            // Keeping both here catches harvest paths that incorrectly prefer the candidate.
+            candidate_input: Some(candidate.id.clone()),
             ship_candidate_input: ship_candidate.as_ref().map(|ship| ship.id.clone()),
             memory_bundle: None,
             expected_build: has_expected_build.then(|| match &ship_candidate {

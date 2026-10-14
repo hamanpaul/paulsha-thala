@@ -2236,7 +2236,7 @@ BEGIN SELECT RAISE(ABORT, 'm2-adv-08: 只有 resync 可預先指派子代 candid
 | 寫入者 | 入口（全部自開 `BEGIN IMMEDIATE`、同交易寫 outbox hint；交易內不得做 process／git I/O） |
 |---|---|
 | daemon（runtime 事實） | `record_runtime_instance`、`begin_launch`、`clear_launch_pending`（spawn 前登記／解除 launch 中，astra threat-A 1）、`launch_job`（含競態時同交易寫一列取消要求，見下表）、`record_process_tree_exit`（只有 daemon 寫）、`insert_snapshot_if_changed`（只限 agent_capability／quota）、`record_launch_refusals`、`insert_worktree_intent`、`append_worktree_event`、`classify_worktree_directory`、`record_worktree_cleanup_failed` |
-| Core（authority） | `dispatch_job`、`supersede_ready_job`、`harvest_job_result`、`request_job_cancel`（origin `core`）、`persist_derived_view`、`apply_answer_request`、`isolate_snapshot`、`insert_git_operation`／`record_git_operation_result`（對成功的 `CreateCandidateRef` 同交易插入 `candidate_refs`，§7.10；§14.6 m3-wp10-r7 (a)）、`close_claim`、`insert_gate`、`adopt_plan`、`insert_snapshot_if_changed`（skill_list 掃描，§9.1；真實 job 回寫，§8.5） |
+| Core（authority） | `dispatch_job`、`supersede_ready_job`、`harvest_job_result`、`request_job_cancel`（origin `core`）、`persist_derived_view`、`apply_answer_request`、`isolate_snapshot`、`insert_git_operation`／`record_git_operation_result`（對成功的 `CreateCandidateRef` 同交易插入 `candidate_refs`，§7.10；§14.6 m3-wp10-r7 (a)）、`close_claim`、`insert_gate`、`adopt_plan`、`insert_snapshot_if_changed`（skill_list 掃描，§9.1；真實 job 回寫，§8.5）、`insert_decision`（planner 採納與 CandidateNotRetained 決策）、`insert_plan`、`insert_candidate_ref`（§14.6 m3-wp10-r10-rulings (a) 補登）；以上 Core 欄補列依 m3-wp10-r14-rulings |
 | CLI（主 agent 入口） | `submit_claim`、`request_answer`、`cancel_claim`、`insert_spec`／`insert_authorization_version`（修訂）、`insert_snapshot_if_changed`（僅 `thala refresh`：agent_capability／quota／skill_list，§8.7、§9.1） |
 | monitor（唯讀） | `open_read_only`、`load_derived_view(s)`、`events_after`、`load_runtime_status`、`load_doctor_facts`、`load_claim_facts`（Inspect 用）、`load_launchable_jobs`／`load_launch_refusals`（status 的 pending launch 與拒絕理由）、`load_pending_answer_requests` |
 
@@ -2667,7 +2667,7 @@ Core 是無狀態迴圈（每 tick 預設 1 s，或 SQLite `data_version` 變動
 10. **worktree 清理決策**（§10.2；同樣涵蓋已結案 claim 的 worktree）。
 11. 原子寫 `<state_dir>/core-tick.json`（`TickStatsView`；B-CAP）；tick 耗時 > 5 s 連續 3 次 → doctor `TickSlow`。
 
-Core 不等待任何 job（無 waitpid、無阻塞讀），任何 job 的長度都不影響 tick 時間（#1307，F-R2）。
+Core 不等待任何 job（無 waitpid、無阻塞讀），任何 job 的長度都不影響 tick 時間（#1307，F-R2）。Core 收到停止訊號後完成當前交易再退出；停止延遲上限為單一 git 命令時長，SQLite busy（120／600 秒）亦為例外（依 m3-wp10-r13-rulings）。
 
 ### 7.2 dispatch：ReadyJob → Job（決定性發號＋pending Ready 對帳）
 
@@ -2877,6 +2877,7 @@ gate job（`LaunchKind::Gate`）：不呼叫任何 harness、沒有 model 產出
 - Resync（m2 §13.3 L1655；m2-adv-08；§14.6 m3-wp4-resync-child）：子代 id 必須是 M1 身分（`Digest(claim, tree, base)`，`Candidate::new`），而 tree 在執行前未知，故 Core 在 intent 時先以 thala-git 的唯讀 `resync_preview(source_commit, new_base)` 取得子代 tree、work_diff 與所用的 merge base（`git merge-base --all <source_commit> <new_base>` 必須恰好一個，否則不可 Resync；`git merge-tree --write-tree <new_base> <source_commit>`，git ≥ 2.38、不帶 `--merge-base`；只寫 tree 物件、不動 ref 與工作樹；衝突 → 不發 Resync，依 M2 衝突規則處理），且 **preview 回報的 merge base 必須等於 candidate 身分的 base**，不等即依保守規則不發 Resync、依 M2 規則處理（可能原因：目標分支被改寫，或目標已含 candidate 的部分提交；相等也不代表目標未改寫，只代表三方合併以 candidate base 為基準；astra WP5 第 3 輪），再以 `Candidate::new` 算出子代 id，寫入 `child_candidate` 與 `expected_result = ResultTree(tree)`；thala-git `execute(Resync)` 以同一函式（同樣的 merge-base 檢查與 merge-tree 命令，不以直接 parent 代替 merge base）產生 commit，tree 與 `expected_result` 不符 → Failed（不建 ref），相符 → 同一次 `execute` 內以 CAS 建立 `refs/thala/candidates/<claim>/<child>`（ref 建立失敗 → 整個操作 Failed，不留無 ref 的子代；重試時既有 ref 指向同一 commit 則沿用）；store `record_git_operation_result` 以 receipt 建子代 Candidate，驗證其 id 等於請求的 `child_candidate`（不符 → 交易拒絕、`InvalidData`），同交易寫子代與 `candidate_refs`（§5.3 放寬的 insert guard）。測試 `m2_adv_08_resync_child_ref_written_in_same_operation`（gc 後讀回）。
 - Merge（Q-16；astra r1-Y1，編排者暫定）：**不在 M3**。本機受保護 ref update、`MergeReceipt` 保存與 live `reconcile_merge`（V8）延至 M4（L2152「live merge queue CAS、V8 actual tree reconcile」）；M3 的 `Merge` 仍回 `Failed{ProviderRejected{code:"m2-not-implemented"}}`，`git_unimplemented_operations_are_rejected_not_unknown` 不改。推導走到 Merge 的 claim 依 M1／M2 規則呈現（下一步非空），M3 的端到端 claim 以 `thala cancel` 結案。
 - `CreatePullRequest`／`CloseIssue`／`Archive`：仍回 `Failed{ProviderRejected{code:"m2-not-implemented"}}`（Q-16、Q-37）。Archive 的子代 ref（m2-adv-08 後半）隨 Archive live 再推。
+- Core 選用「最新形成」的 ShipCandidate 時，以 `(created_seq, id)` 最大者為準；Core 重建時以 `requested_seq` 作為形成順序（依 m3-wp10-r15-rulings）。
 - crash 切點：`CrashPoint::GitAfterRefUpdateBeforeResult`（K7；CreateCandidateRef 的 ref 已寫、結果未寫回）。
 
 ---

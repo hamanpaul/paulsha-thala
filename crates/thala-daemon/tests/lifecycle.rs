@@ -793,6 +793,86 @@ fn s17c_8_runtime_instance_reused_across_daemon_restart() {
     assert_eq!(rows, 1, "same-epoch daemon restarts reuse one runtime row");
 }
 
+/// m3-wp10-r14-rulings (c): the epoch-gate waits fail only without progress, not at a fixed deadline.
+/// Progress is a changed mtime of core-tick.json, daemon-doctor.json or daemon-ready.json, a new facts
+/// row, or new daemon stderr. A wait fails after 30 s without progress, or after 120 s in total.
+const EPOCH_WAIT_STALL_LIMIT: Duration = Duration::from_secs(30);
+const EPOCH_WAIT_TOTAL_LIMIT: Duration = Duration::from_secs(120);
+
+type EpochWaitSignature = (
+    Option<std::time::SystemTime>,
+    Option<std::time::SystemTime>,
+    Option<std::time::SystemTime>,
+    i64,
+    usize,
+);
+
+fn epoch_wait_signature(
+    runtime: &common::TestRuntime,
+    daemon: &std::process::Child,
+) -> EpochWaitSignature {
+    let state = Path::new(&runtime.paths.state_dir);
+    let modified = |name: &str| fs::metadata(state.join(name)).ok()?.modified().ok();
+    let facts_sequence = common::launch::open_test_store(runtime)
+        .ok()
+        .and_then(|connection| {
+            connection
+                .query_row(
+                    "SELECT next FROM sequence WHERE name = 'facts'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .ok()
+        })
+        .unwrap_or_default();
+    (
+        modified("core-tick.json"),
+        modified("daemon-doctor.json"),
+        modified("daemon-ready.json"),
+        facts_sequence,
+        common::daemon::stderr_text(daemon).len(),
+    )
+}
+
+struct ProgressWait {
+    started: Instant,
+    last_progress: Instant,
+    last_signature: Option<EpochWaitSignature>,
+}
+
+impl ProgressWait {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            started: now,
+            last_progress: now,
+            last_signature: None,
+        }
+    }
+
+    /// Panics once the wait stalls or runs over its total budget; the message carries daemon stderr.
+    fn check(&mut self, runtime: &common::TestRuntime, daemon: &std::process::Child, what: &str) {
+        let signature = epoch_wait_signature(runtime, daemon);
+        if self.last_signature != Some(signature) {
+            self.last_signature = Some(signature);
+            self.last_progress = Instant::now();
+        }
+        let stalled = self.last_progress.elapsed() >= EPOCH_WAIT_STALL_LIMIT;
+        let overall = self.started.elapsed() >= EPOCH_WAIT_TOTAL_LIMIT;
+        if stalled || overall {
+            let reason = if stalled {
+                format!("no progress for {EPOCH_WAIT_STALL_LIMIT:?}")
+            } else {
+                format!("still waiting after {EPOCH_WAIT_TOTAL_LIMIT:?}")
+            };
+            panic!(
+                "{what} ({reason})\ndaemon stderr:\n{}",
+                common::daemon::stderr_text(daemon)
+            );
+        }
+    }
+}
+
 #[test]
 fn m3_wp7_runtime_epoch_gate_retries_after_live_job_exits_without_daemon_restart() {
     use thala_domain::projection::DoctorKind;
@@ -834,7 +914,7 @@ fn m3_wp7_runtime_epoch_gate_retries_after_live_job_exits_without_daemon_restart
         protocol: MonitorProtocolVersion(1),
         query: MonitorQuery::Doctor,
     };
-    let doctor_deadline = Instant::now() + Duration::from_secs(3);
+    let mut doctor_wait = ProgressWait::new();
     loop {
         let report =
             thala_daemon::monitor::client::request(&config.paths.monitor_endpoint, &doctor_request)
@@ -844,9 +924,10 @@ fn m3_wp7_runtime_epoch_gate_retries_after_live_job_exits_without_daemon_restart
         {
             break;
         }
-        assert!(
-            Instant::now() < doctor_deadline,
-            "epoch gate did not retain its Doctor entry"
+        doctor_wait.check(
+            &runtime,
+            &daemon.0,
+            "epoch gate did not retain its Doctor entry",
         );
         thread::sleep(Duration::from_millis(10));
     }
@@ -876,7 +957,7 @@ fn m3_wp7_runtime_epoch_gate_retries_after_live_job_exits_without_daemon_restart
     fs::write(&release, b"release").unwrap();
 
     let expected_epoch = "ri-wp7-next";
-    let ready_deadline = Instant::now() + Duration::from_secs(8);
+    let mut ready_wait = ProgressWait::new();
     let ready_path = Path::new(&runtime.paths.state_dir).join("daemon-ready.json");
     let updated = loop {
         let ready: serde_json::Value =
@@ -884,9 +965,10 @@ fn m3_wp7_runtime_epoch_gate_retries_after_live_job_exits_without_daemon_restart
         if ready["runtime_instance_id"] != ready_before["runtime_instance_id"] {
             break ready;
         }
-        assert!(
-            Instant::now() < ready_deadline,
-            "daemon did not reopen the epoch gate after job exit"
+        ready_wait.check(
+            &runtime,
+            &daemon.0,
+            "daemon did not reopen the epoch gate after job exit",
         );
         assert!(
             daemon.0.try_wait().unwrap().is_none(),
@@ -910,7 +992,7 @@ fn m3_wp7_runtime_epoch_gate_retries_after_live_job_exits_without_daemon_restart
     assert_eq!(exit_reason, "runtime_instance_changed");
     // The Doctor snapshot is rewritten at the end of the tick that closes the gate, so it can
     // still name the job for one tick after daemon-ready.json has moved to the new instance.
-    let settle_deadline = Instant::now() + Duration::from_secs(8);
+    let mut settle_wait = ProgressWait::new();
     loop {
         let latest_doctor =
             thala_daemon::monitor::client::request(&config.paths.monitor_endpoint, &doctor_request)
@@ -920,9 +1002,10 @@ fn m3_wp7_runtime_epoch_gate_retries_after_live_job_exits_without_daemon_restart
         {
             break;
         }
-        assert!(
-            Instant::now() < settle_deadline,
-            "Doctor kept the job entry after the epoch gate passed"
+        settle_wait.check(
+            &runtime,
+            &daemon.0,
+            "Doctor kept the job entry after the epoch gate passed",
         );
         assert!(
             daemon.0.try_wait().unwrap().is_none(),
@@ -930,6 +1013,155 @@ fn m3_wp7_runtime_epoch_gate_retries_after_live_job_exits_without_daemon_restart
         );
         thread::sleep(Duration::from_millis(10));
     }
+    daemon.0.kill().unwrap();
+    daemon.0.wait().unwrap();
+    drop(wrappers);
+}
+
+/// m3-wp10 round 15: the epoch gate's pass that blocked on a live job is held at the test pause. The job
+/// then exits and Core collects it (`terminal_collected = 1`) before the next pass. That pass must still
+/// wait for the job's exit row and must write it, not open the gate without it.
+#[test]
+fn m3_wp10_r15_epoch_gate_keeps_job_collected_between_passes_until_exit_row() {
+    run_epoch_gate_collected_between_passes(false);
+}
+
+/// m3-wp10 round 16: a collected job whose runtime.json and launch.json are both gone has no tree to probe.
+/// The gate records its exit from the collection state and opens without waiting forever.
+#[test]
+fn m3_wp10_r16_collected_job_without_runtime_or_launch_records_gets_exit_row() {
+    run_epoch_gate_collected_between_passes(true);
+}
+
+fn run_epoch_gate_collected_between_passes(remove_records: bool) {
+    let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    let release = runtime.root.path().join("epoch-gate-release");
+    configure_release_file(&config, &release);
+    #[cfg(unix)]
+    let process_tree = common::launch_recovery::RealBinaryWrapperTree::new(&config);
+    #[cfg(windows)]
+    let process_tree = common::launch::TestProcessTree::new();
+    let previous_instance = prepare_test_runtime_instance(&connection);
+    let wrappers = RunningWrappers(launch_fixture_with_process_tree(
+        &config,
+        &connection,
+        &job,
+        &previous_instance,
+        &process_tree,
+    ));
+    wait_for_fake_harness_start(&config);
+    let epoch_file = runtime.root.path().join("runtime-epoch.txt");
+    fs::write(&epoch_file, b"ri-wp7-test").unwrap();
+    let epoch_path = epoch_file.to_string_lossy().into_owned();
+    // The pause is armed before the epoch changes, so the first blocked gate pass holds at it.
+    let pause_path = runtime.root.path().join("epoch-gate-pause");
+    let pause_entered = runtime.root.path().join("epoch-gate-pause.entered");
+    fs::write(&pause_path, b"pause").unwrap();
+    let pause_str = pause_path.to_string_lossy().into_owned();
+    let daemon_env = [
+        ("THALA_TEST_RUNTIME_EPOCH_FILE", epoch_path.as_str()),
+        ("THALA_TEST_DAEMON_EPOCH_GATE_PAUSE", pause_str.as_str()),
+        common::daemon::FAST_CORE_RESTART_ENV[0],
+        common::daemon::FAST_CORE_RESTART_ENV[1],
+    ];
+    let mut daemon = RunningDaemon(
+        common::daemon::spawn_daemon_with_env(&runtime, &config, &daemon_env).unwrap(),
+    );
+    let ready_before = wait_for_ready(&mut daemon.0, &runtime);
+    assert_eq!(ready_before["runtime_instance_id"], previous_instance);
+    fs::write(&epoch_file, b"ri-wp7-next").unwrap();
+
+    // The first gate pass sees the live job, blocks, and holds at the pause.
+    let mut entered_wait = ProgressWait::new();
+    while !pause_entered.exists() {
+        entered_wait.check(
+            &runtime,
+            &daemon.0,
+            "epoch gate did not reach the test pause",
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let runtime_json_path = Path::new(&config.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt))
+        .join("runtime.json");
+    assert!(
+        runtime_json_path.exists(),
+        "the launched job keeps its runtime record"
+    );
+
+    // The job exits and Core collects it while the gate is held, so the next pass no longer sees it
+    // as uncollected.
+    fs::write(&release, b"release").unwrap();
+    let mut collected_wait = ProgressWait::new();
+    loop {
+        let (state, collected): (String, i64) = connection
+            .query_row(
+                "SELECT state, terminal_collected FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+                rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        if state == "terminal" && collected == 1 {
+            break;
+        }
+        collected_wait.check(
+            &runtime,
+            &daemon.0,
+            "Core did not collect the job during the gate pause",
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    if remove_records {
+        let runtime_dir = Path::new(&config.paths.runtime_root)
+            .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+        fs::remove_file(runtime_dir.join("runtime.json")).unwrap();
+        fs::remove_file(runtime_dir.join("launch.json")).unwrap();
+    }
+    let exits_before_release: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM process_tree_exits WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        exits_before_release, 0,
+        "no exit row exists while the gate is held"
+    );
+
+    // Release the pause. The next pass must record the collected job's exit before it opens the gate.
+    fs::remove_file(&pause_path).unwrap();
+    let ready_path = Path::new(&runtime.paths.state_dir).join("daemon-ready.json");
+    let mut ready_wait = ProgressWait::new();
+    let updated = loop {
+        let ready: serde_json::Value =
+            serde_json::from_slice(&fs::read(&ready_path).unwrap()).unwrap();
+        if ready["runtime_instance_id"] != ready_before["runtime_instance_id"] {
+            break ready;
+        }
+        ready_wait.check(
+            &runtime,
+            &daemon.0,
+            "daemon did not reopen the epoch gate after the collected job exited",
+        );
+        assert!(
+            daemon.0.try_wait().unwrap().is_none(),
+            "daemon must stay alive through epoch recovery"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    let instance = thala_store::facts::load_runtime_instance(&connection)
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated["runtime_instance_id"], instance.runtime_instance_id);
+    let exit_reason: String = connection
+        .query_row(
+            "SELECT reason FROM process_tree_exits WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .expect("the gate records the exit of a job that Core collected between passes");
+    assert_eq!(exit_reason, "runtime_instance_changed");
     daemon.0.kill().unwrap();
     daemon.0.wait().unwrap();
     drop(wrappers);

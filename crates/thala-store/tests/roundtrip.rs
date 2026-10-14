@@ -169,6 +169,7 @@ fn roundtrips_all_nine_decision_kinds() {
             work_diff,
             spec_version: facts.spec.version,
             source_candidate: source.id.clone(),
+            ship_candidate_id: None,
         }),
         seq: Seq(200),
     };

@@ -1844,6 +1844,22 @@ pub fn load_launched_jobs_without_exit(connection: &Connection) -> Result<Vec<Jo
     )
 }
 
+/// Launched rows that still lack a process-tree exit row, whatever Core's collection state is
+/// (m3-wp10 round 15). An uncollected launched row and a collected terminal row that keeps its runtime
+/// columns both qualify. Unlike `load_launched_jobs_without_exit`, a launched row that already has its
+/// exit row is excluded. The epoch gate uses this set, so a job harvested between two gate passes is
+/// still waited for and gets its row.
+pub fn load_launched_jobs_awaiting_exit(connection: &Connection) -> Result<Vec<Job>, StoreError> {
+    load_jobs_by_state(
+        connection,
+        "((state = 'launched') OR (state = 'terminal' AND terminal_collected = 1))
+         AND runtime_instance_id IS NOT NULL
+         AND NOT EXISTS (
+            SELECT 1 FROM process_tree_exits e
+            WHERE e.job_id = jobs.job_id AND e.attempt = jobs.attempt)",
+    )
+}
+
 fn load_jobs_by_state(connection: &Connection, predicate: &str) -> Result<Vec<Job>, StoreError> {
     let sql = format!(
         "SELECT job_id, attempt, claim_id FROM jobs WHERE {predicate}

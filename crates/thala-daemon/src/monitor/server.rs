@@ -895,7 +895,8 @@ fn read_daemon_ready(state_dir: &Path) -> (Option<String>, Option<JobIsolation>)
 }
 
 fn read_tick_stats(state_dir: &Path) -> Option<TickStatsView> {
-    let bytes = fs::read(state_dir.join("core-tick.json")).ok()?;
+    let bytes =
+        crate::envelope_io::read_runtime_document(&state_dir.join("core-tick.json")).ok()?;
     serde_json::from_slice(&bytes).ok()
 }
 

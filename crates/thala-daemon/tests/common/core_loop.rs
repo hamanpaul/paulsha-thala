@@ -22,11 +22,17 @@ impl CoreProcess {
 
     pub fn wait_for_runtime_identity(&mut self) -> io::Result<serde_json::Value> {
         let path = self.state_dir.join("core-runtime.json");
+        let child_pid = u64::from(self.child.id());
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            if let Ok(bytes) = fs::read(&path) {
-                return serde_json::from_slice(&bytes)
-                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error));
+            // Core never removes core-runtime.json, so a replacement Core in the same runtime root
+            // finds its predecessor's identity here. Only this child's own pid counts as published.
+            if let Ok(bytes) = thala_daemon::envelope_io::read_runtime_document(&path) {
+                if let Ok(identity) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                    if identity["pid"].as_u64() == Some(child_pid) {
+                        return Ok(identity);
+                    }
+                }
             }
             if let Some(status) = self.child.try_wait()? {
                 return Err(io::Error::other(format!(

@@ -166,6 +166,7 @@ fn conflict_fixture_with_hunks(
             },
             spec_version: fixture.facts.spec.version,
             source_candidate: source.id,
+            ship_candidate_id: None,
         }),
         seq: Seq(104),
     });
@@ -360,6 +361,7 @@ fn approval_fixture() -> common::Fixture {
             work_diff,
             spec_version: fixture.facts.spec.version,
             source_candidate: source.id,
+            ship_candidate_id: None,
         }),
         seq: Seq(fixture.facts.observed_seq.0 + 1),
     });

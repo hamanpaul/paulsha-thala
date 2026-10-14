@@ -1604,19 +1604,8 @@ fn reconcile_with_history(facts: &ClaimFacts, git: Option<&dyn GitHistoryPort>) 
 
     let current_source = current_source_for(facts, &contract_violation_jobs);
     let active_ship = current_source.as_ref().and_then(|source| {
-        let mut ships = facts
-            .ship_candidates
-            .iter()
-            .filter(|ship| {
-                ship.claim == facts.claim.id
-                    && ship.source == *source
-                    && ship.expected_target.commit == facts.merge_queue.current_tip
-            })
-            .collect::<Vec<_>>();
-        ships.sort_by(|left, right| {
-            (left.created_seq, &left.id).cmp(&(right.created_seq, &right.id))
-        });
-        ships.last().map(|ship| (*ship).clone())
+        latest_ship_for_current_source(facts, source)
+            .or_else(|| nearest_unresolved_conflict_ship_for_source(facts, source))
     });
     let current_lineage = current_source
         .as_ref()
@@ -3339,6 +3328,16 @@ fn find_producers_inner(
             plan.acceptance_mapping.get(&criterion.id),
             &criterion.id,
         );
+        if integration
+            && reconciled
+                .active_ship
+                .as_ref()
+                .is_some_and(|ship| ship.conflict.is_some())
+        {
+            // Integration evidence can only describe a conflict-free result tree. Resolve the
+            // ship's conflict first; the normal criterion path will run the gate on the new ship.
+            continue;
+        }
         if matches!(evaluation.verdict, CriterionVerdict::Unknown(_)) {
             producers.push(Producer::Stage {
                 stage: planner_stage(facts).id,
@@ -3713,6 +3712,23 @@ fn find_producers_inner(
                     input: StageInput::ShipCandidate,
                     reason: ProduceReason::Initial,
                 });
+            }
+            return (
+                producers,
+                queue_event,
+                derived_approval,
+                judgments,
+                diagnostics,
+            );
+        }
+
+        if conflict_scope_final_approval_matches(facts, ship, resolution) {
+            if let Some(producer) = form_ship_producer(facts, reconciled, git, &resolution.id) {
+                producers.push(producer);
+            } else {
+                diagnostics.push(Diagnostic::ResourcePolicy(
+                    "conflict resolution candidate commit is unavailable".into(),
+                ));
             }
             return (
                 producers,
@@ -5545,10 +5561,22 @@ fn input_manifest(
                     .find(|candidate| &candidate.id == id)
             })
             .map(|candidate| BuildId::of_candidate(&candidate.identity)),
-        StageInput::ShipCandidate => reconciled
-            .active_ship
-            .as_ref()
-            .map(|ship| BuildId::of_integration_tree(&ship.result_tree)),
+        StageInput::ShipCandidate => reconciled.active_ship.as_ref().and_then(|ship| {
+            if ship.conflict.is_some() {
+                facts
+                    .candidates
+                    .iter()
+                    .find(|candidate| candidate.id == ship.source)
+                    .and_then(|candidate| match &candidate.identity {
+                        CandidateIdentity::Git { tree, .. } => {
+                            Some(BuildId::of_integration_tree(tree))
+                        }
+                        CandidateIdentity::Blob { .. } => None,
+                    })
+            } else {
+                Some(BuildId::of_integration_tree(&ship.result_tree))
+            }
+        }),
     };
     let seed_inputs = stage_seed_inputs(facts, stage);
     let manifest = InputManifest {
@@ -5903,6 +5931,87 @@ pub(crate) fn candidates_current_for_facts<'a>(
     candidates
 }
 
+fn latest_ship_for_current_source(
+    facts: &ClaimFacts,
+    source: &CandidateId,
+) -> Option<ShipCandidate> {
+    facts
+        .ship_candidates
+        .iter()
+        .filter(|ship| {
+            ship.claim == facts.claim.id
+                && ship.source == *source
+                && ship.expected_target.commit == facts.merge_queue.current_tip
+        })
+        .max_by(|left, right| (left.created_seq, &left.id).cmp(&(right.created_seq, &right.id)))
+        .cloned()
+}
+
+fn conflict_scope_final_approval_matches(
+    facts: &ClaimFacts,
+    ship: &ShipCandidate,
+    resolution: &Candidate,
+) -> bool {
+    let Some(decision) = facts
+        .decisions
+        .iter()
+        .filter(|decision| decision.claim.as_ref() == Some(&facts.claim.id))
+        .filter(|decision| matches!(decision.kind, DecisionKind::FinalApproval(_)))
+        .max_by_key(|decision| decision.seq)
+    else {
+        return false;
+    };
+    let DecisionKind::FinalApproval(approval) = &decision.kind else {
+        return false;
+    };
+    let CandidateIdentity::Git { work_diff, .. } = &resolution.identity else {
+        return false;
+    };
+    approval.source_candidate == resolution.id
+        && approval.ship_candidate_id.as_ref() == Some(&ship.id)
+        && approval.spec_version == facts.spec.version
+        && approval.work_diff == *work_diff
+        && matches!(
+            &resolution.lineage.origin,
+            CandidateOrigin::ConflictResolution { ship_candidate, .. }
+                if ship_candidate == &ship.id
+        )
+}
+
+fn nearest_unresolved_conflict_ship_for_source(
+    facts: &ClaimFacts,
+    source: &CandidateId,
+) -> Option<ShipCandidate> {
+    let mut current = Some(source.clone());
+    let mut visited = BTreeSet::new();
+    while let Some(candidate_id) = current {
+        if !visited.insert(candidate_id.clone()) {
+            break;
+        }
+        let Some(candidate) = facts
+            .candidates
+            .iter()
+            .find(|candidate| candidate.id == candidate_id)
+        else {
+            break;
+        };
+        if let CandidateOrigin::ConflictResolution { ship_candidate, .. } =
+            &candidate.lineage.origin
+        {
+            if let Some(ship) = facts.ship_candidates.iter().find(|ship| {
+                ship.id == *ship_candidate
+                    && ship.claim == facts.claim.id
+                    && ship.expected_target.commit == facts.merge_queue.current_tip
+                    && ship.conflict.is_some()
+            }) {
+                return Some(ship.clone());
+            }
+        }
+        current = candidate.lineage.parent.clone();
+    }
+    None
+}
+
 fn current_source_for(
     facts: &ClaimFacts,
     contract_violation_jobs: &BTreeSet<JobRef>,
@@ -6252,7 +6361,7 @@ mod wp5_domain_rule_tests {
     use super::*;
     use crate::authorization::{AgentModel, IndependenceRequirement};
     use crate::budget::{Budget, BudgetOwner, BudgetScope, Units};
-    use crate::candidate::Lineage;
+    use crate::candidate::{AcceptanceRecord, CandidateChecks, Lineage};
     use crate::decision::{Decision, DecisionKind};
     use crate::digest::Digest;
     use crate::evidence::{
@@ -6293,6 +6402,49 @@ mod wp5_domain_rule_tests {
 
     fn candidate(facts: &ClaimFacts) -> Candidate {
         facts.candidates[0].clone()
+    }
+
+    fn accepted_conflict_resolution(
+        parent: &Candidate,
+        ship: &ShipCandidate,
+        target: &CommitId,
+        name: &str,
+        seq: u64,
+    ) -> Candidate {
+        Candidate::new(
+            parent.claim.clone(),
+            CandidateIdentity::Git {
+                tree: TreeId::from(format!("{name}-tree")),
+                base: target.clone(),
+                work_diff: WorkDiffId::from(format!("{name}-diff")),
+            },
+            parent.spec_version,
+            Lineage {
+                parent: Some(parent.id.clone()),
+                origin: CandidateOrigin::ConflictResolution {
+                    from: parent.id.clone(),
+                    ship_candidate: ship.id.clone(),
+                },
+            },
+            Some(
+                AcceptanceRecord::new(
+                    Some(crate::job::JobRef {
+                        job: JobId::from(format!("{name}-builder")),
+                        attempt: 1,
+                    }),
+                    None,
+                    Seq(seq),
+                    CandidateChecks {
+                        commit_exists: true,
+                        lineage_ok: true,
+                        within_allowed_scope: true,
+                        branch_rules_ok: true,
+                        terminal_collected: true,
+                    },
+                )
+                .expect("accepted conflict resolution has valid checks"),
+            ),
+        )
     }
 
     fn archive_child(parent: &Candidate) -> Candidate {
@@ -7025,6 +7177,646 @@ mod wp5_domain_rule_tests {
             _ => unreachable!("fixture carries skill-list snapshot"),
         };
         assert!(crate::job::input_manifest_covers_stage(manifest, review_stage, skills).is_ok());
+    }
+
+    #[test]
+    fn m3_wp10_r12_accepted_conflict_builder_keeps_its_ship_active_for_next_derivation() {
+        let mut facts = development_candidate();
+        let source = candidate(&facts);
+        let target = facts.merge_queue.current_tip.clone();
+        let ship = ship_candidate_with_gate_passes(
+            &mut facts,
+            &target,
+            Some(ConflictInfo {
+                hunks: vec![ConflictHunk {
+                    file: "source.rs".into(),
+                    start: 1,
+                    end: 5,
+                }],
+            }),
+        );
+        let builder_reconciled = reconcile_from_facts(&facts);
+        let builder_stage = facts
+            .plan
+            .as_ref()
+            .unwrap()
+            .stages
+            .iter()
+            .find(|stage| stage.id == StageId::from("build"))
+            .unwrap();
+        let builder_manifest = input_manifest(
+            &facts,
+            builder_stage,
+            &StageInput::ShipCandidate,
+            &builder_reconciled,
+        )
+        .unwrap();
+        assert_eq!(
+            builder_manifest.expected_build,
+            Some(BuildId::of_integration_tree(match &source.identity {
+                CandidateIdentity::Git { tree, .. } => tree,
+                CandidateIdentity::Blob { .. } => panic!("source candidate has Git identity"),
+            })),
+            "a conflict builder checks out the source candidate commit/tree"
+        );
+        let builder = JobRef {
+            job: JobId::from("accepted-conflict-builder"),
+            attempt: 1,
+        };
+        let resolution = Candidate::new(
+            facts.claim.id.clone(),
+            CandidateIdentity::Git {
+                tree: TreeId::from("resolved-tree"),
+                base: facts.merge_queue.current_tip.clone(),
+                work_diff: WorkDiffId::from("resolved-work-diff"),
+            },
+            facts.spec.version,
+            Lineage {
+                parent: Some(source.id.clone()),
+                origin: CandidateOrigin::ConflictResolution {
+                    from: source.id.clone(),
+                    ship_candidate: ship.id.clone(),
+                },
+            },
+            Some(
+                AcceptanceRecord::new(
+                    Some(builder),
+                    None,
+                    Seq(facts.observed_seq.0 + 2),
+                    CandidateChecks {
+                        commit_exists: true,
+                        lineage_ok: true,
+                        within_allowed_scope: true,
+                        branch_rules_ok: true,
+                        terminal_collected: true,
+                    },
+                )
+                .expect("accepted conflict resolution has valid checks"),
+            ),
+        );
+        let resolution_surfaces = resolution.surfaces(facts.spec.content_digest()).surfaces;
+        let resolution_evidence = facts
+            .evidence
+            .iter()
+            .filter(|evidence| evidence.subject == EvidenceSubject::Candidate(source.id.clone()))
+            .enumerate()
+            .map(|(index, evidence)| {
+                let mut evidence = evidence.clone();
+                evidence.id = EvidenceId::from(format!("wp10-r12-resolution-evidence-{index}"));
+                evidence.subject = EvidenceSubject::Candidate(resolution.id.clone());
+                evidence.required_surfaces = resolution_surfaces.clone();
+                evidence
+            })
+            .collect::<Vec<_>>();
+        facts.evidence.extend(resolution_evidence);
+        facts.candidates.push(resolution.clone());
+
+        let reconciled = reconcile_from_facts(&facts);
+        assert_eq!(reconciled.current_source, Some(resolution.id.clone()));
+        assert_eq!(
+            reconciled.active_ship.as_ref().map(|ship| &ship.id),
+            Some(&ship.id),
+            "accepted conflict resolution must keep its originating ship active"
+        );
+        let git = TestGit {
+            tip: Some(facts.merge_queue.current_tip.clone()),
+            ..TestGit::default()
+        };
+        let producers = find_producers_inner(
+            &facts,
+            &reconciled,
+            &definitions_ok(),
+            &evaluate_criteria(&facts, &reconciled, &definitions_ok()),
+            &git,
+            &DeterministicFallback,
+        );
+        assert!(producers.0.iter().any(|producer| matches!(
+            producer,
+            Producer::Ask(Question::ConflictScopeNeedsApproval(id)) if id == &ship.id
+        )), "the accepted conflict builder output must continue to conflict-scope derivation: {:#?}", producers.0);
+    }
+
+    #[test]
+    fn m3_wp10_r15_conflict_scope_approval_binds_resolution_and_expires_on_newer_output() {
+        let mut facts = development_candidate();
+        let source = candidate(&facts);
+        let target = facts.merge_queue.current_tip.clone();
+        let ship = ship_candidate_with_gate_passes(
+            &mut facts,
+            &target,
+            Some(ConflictInfo {
+                hunks: vec![ConflictHunk {
+                    file: "source.rs".into(),
+                    start: 1,
+                    end: 5,
+                }],
+            }),
+        );
+        let resolution = accepted_conflict_resolution(
+            &source,
+            &ship,
+            &target,
+            "r15-resolution",
+            facts.observed_seq.0 + 2,
+        );
+        let copy_review_evidence =
+            |facts: &mut ClaimFacts, resolution: &Candidate, prefix: &str| {
+                let surfaces = resolution.surfaces(facts.spec.content_digest()).surfaces;
+                let copied = facts
+                    .evidence
+                    .iter()
+                    .filter(|evidence| {
+                        evidence.subject == EvidenceSubject::Candidate(source.id.clone())
+                    })
+                    .enumerate()
+                    .map(|(index, evidence)| {
+                        let mut evidence = evidence.clone();
+                        evidence.id = EvidenceId::from(format!("{prefix}-{index}"));
+                        evidence.subject = EvidenceSubject::Candidate(resolution.id.clone());
+                        evidence.required_surfaces = surfaces.clone();
+                        evidence
+                    })
+                    .collect::<Vec<_>>();
+                facts.evidence.extend(copied);
+            };
+        copy_review_evidence(&mut facts, &resolution, "r15-review-first");
+        facts.candidates.push(resolution.clone());
+
+        let question = Question::ConflictScopeNeedsApproval(ship.id.clone());
+        let approval = crate::decision::decision_for_answer(
+            &question,
+            &crate::decision::AnswerRecord::Approve,
+            &facts,
+        )
+        .expect("the current conflict-scope question accepts approval");
+        let encoded = serde_json::to_value(&approval).expect("serialize approval decision");
+        assert_eq!(
+            encoded["final_approval"]["source_candidate"],
+            resolution.id.as_ref(),
+            "approval must bind to the accepted resolution candidate, not the original source"
+        );
+        assert_eq!(
+            encoded["final_approval"]["ship_candidate_id"],
+            ship.id.as_ref(),
+            "approval must retain the conflicted ship candidate that scoped the question"
+        );
+
+        facts.decisions.push(Decision {
+            id: DecisionId::from("r15-conflict-resolution-approval"),
+            claim: Some(facts.claim.id.clone()),
+            kind: approval,
+            seq: Seq(facts.observed_seq.0 + 3),
+        });
+        let definitions = definitions_ok();
+        let git = TestGit {
+            tip: Some(target.clone()),
+            candidate_commits: vec![(
+                resolution.identity.clone(),
+                CommitId::from("r15-resolution-commit"),
+            )],
+            ..TestGit::default()
+        };
+        let reconciled = reconcile_from_facts(&facts);
+        let producers = find_producers_inner(
+            &facts,
+            &reconciled,
+            &definitions,
+            &evaluate_criteria(&facts, &reconciled, &definitions),
+            &git,
+            &DeterministicFallback,
+        );
+        assert!(producers.0.iter().any(|producer| matches!(
+            producer,
+            Producer::Git(GitOperationIntent::FormShipCandidate { source, target: ship_target, .. })
+                if source == &resolution.id
+                    && ship_target.commit == target
+        )), "effective approval of the resolution must form a ship from it at the unchanged target: {:#?}", producers.0);
+        assert!(
+            !producers.0.iter().any(|producer| matches!(
+                producer,
+                Producer::Ask(Question::ConflictScopeNeedsApproval(_))
+            )),
+            "the approved conflict-scope question must disappear"
+        );
+
+        let newer_resolution = accepted_conflict_resolution(
+            &source,
+            &ship,
+            &target,
+            "r15-newer-resolution",
+            facts.observed_seq.0 + 4,
+        );
+        copy_review_evidence(&mut facts, &newer_resolution, "r15-review-newer");
+        facts.candidates.push(newer_resolution);
+        let reconciled = reconcile_from_facts(&facts);
+        let producers = find_producers_inner(
+            &facts,
+            &reconciled,
+            &definitions,
+            &evaluate_criteria(&facts, &reconciled, &definitions),
+            &git,
+            &DeterministicFallback,
+        );
+        assert!(
+            producers.0.iter().any(|producer| matches!(
+                producer,
+                Producer::Ask(Question::ConflictScopeNeedsApproval(id)) if id == &ship.id
+            )),
+            "a newer resolution invalidates the prior approval and reopens the question: {:#?}",
+            producers.0
+        );
+        assert!(
+            !producers.0.iter().any(|producer| matches!(
+                producer,
+                Producer::Git(GitOperationIntent::FormShipCandidate { .. })
+            )),
+            "the superseded resolution must not form a ship"
+        );
+    }
+
+    #[test]
+    fn m3_wp10_r13_new_ship_on_current_resync_source_precedes_parent_conflict_ship() {
+        use crate::ship_candidate::MergeStrategy;
+
+        let mut facts = development_candidate();
+        let original = candidate(&facts);
+        let target = facts.merge_queue.current_tip.clone();
+        let target_tip = || crate::ship_candidate::TargetTip {
+            repo: facts.claim.repo.clone(),
+            branch: facts.claim.target_branch.clone(),
+            commit: target.clone(),
+        };
+        let old_ship = ShipCandidate::new(
+            facts.claim.id.clone(),
+            original.id.clone(),
+            target_tip(),
+            MergeStrategy::MergeCommit,
+            TreeId::from("r13-old-conflict-tree"),
+            Some(ConflictInfo {
+                hunks: vec![ConflictHunk {
+                    file: "source.rs".into(),
+                    start: 1,
+                    end: 3,
+                }],
+            }),
+            Seq(400),
+        );
+        let resolution = accepted_conflict_resolution(
+            &original,
+            &old_ship,
+            &target,
+            "r13-parent-conflict-resolution",
+            401,
+        );
+        let current_ship = ShipCandidate::new(
+            facts.claim.id.clone(),
+            resolution.id.clone(),
+            target_tip(),
+            MergeStrategy::MergeCommit,
+            TreeId::from("r13-new-integration-tree"),
+            None,
+            Seq(402),
+        );
+        facts
+            .ship_candidates
+            .extend([old_ship, current_ship.clone()]);
+        facts.candidates.push(resolution.clone());
+
+        let reconciled = reconcile_from_facts(&facts);
+
+        assert_eq!(reconciled.current_source, Some(resolution.id));
+        assert_eq!(
+            reconciled.active_ship.as_ref().map(|ship| &ship.id),
+            Some(&current_ship.id),
+            "the newest ship formed from the current source and target must supersede its parent conflict ship"
+        );
+    }
+
+    #[test]
+    fn m3_wp10_r13_unresolved_conflict_ship_defers_integration_gate_to_conflict_builder() {
+        let mut facts = development_candidate();
+        let source = candidate(&facts);
+        let target = facts.merge_queue.current_tip.clone();
+        let ship = ship_candidate_with_gate_passes(
+            &mut facts,
+            &target,
+            Some(ConflictInfo {
+                hunks: vec![ConflictHunk {
+                    file: "source.rs".into(),
+                    start: 1,
+                    end: 5,
+                }],
+            }),
+        );
+        // 未解決衝突的 ship 尚無 integration 證據：只保留它的 conventions／preflight 證據。
+        facts
+            .evidence
+            .retain(|evidence| evidence.id != EvidenceId::from("ship-gate-integration"));
+        let reconciled = reconcile_from_facts(&facts);
+        assert_eq!(
+            reconciled.active_ship.as_ref().map(|active| &active.id),
+            Some(&ship.id),
+            "the unresolved conflict ship must stay the active ship"
+        );
+
+        let plan = facts.plan.as_ref().unwrap();
+        let integration_criterion = facts
+            .spec
+            .acceptance_criteria
+            .iter()
+            .find(|criterion| {
+                is_integration_criterion(
+                    &facts,
+                    plan.acceptance_mapping.get(&criterion.id),
+                    &criterion.id,
+                )
+            })
+            .expect("fixture has an integration criterion")
+            .id
+            .clone();
+        let evaluations = evaluate_criteria(&facts, &reconciled, &definitions_ok());
+        let integration_evaluation = evaluations
+            .iter()
+            .find(|evaluation| evaluation.id == integration_criterion)
+            .expect("integration criterion is evaluated");
+        assert!(
+            matches!(integration_evaluation.verdict, CriterionVerdict::Missing),
+            "integration must be missing for the conflicted ship: {integration_evaluation:#?}"
+        );
+
+        let git = TestGit {
+            tip: Some(target.clone()),
+            history: BTreeSet::from([target.clone()]),
+            ..TestGit::default()
+        };
+        let (producers, ..) = find_producers_inner(
+            &facts,
+            &reconciled,
+            &definitions_ok(),
+            &evaluations,
+            &git,
+            &DeterministicFallback,
+        );
+        let build_stage = builder_stage(plan).expect("fixture has a builder stage");
+        assert_eq!(
+            producers,
+            vec![Producer::Stage {
+                stage: build_stage.id.clone(),
+                input: StageInput::ShipCandidate,
+                reason: ProduceReason::Initial,
+            }],
+            "an unresolved conflict must dispatch only the conflict builder, never the integration gate"
+        );
+        assert_eq!(build_stage.persona, Persona::Builder);
+        let manifest = input_manifest(&facts, build_stage, &StageInput::ShipCandidate, &reconciled)
+            .expect("conflict builder manifest");
+        assert_eq!(
+            manifest.expected_build,
+            Some(BuildId::of_integration_tree(match &source.identity {
+                CandidateIdentity::Git { tree, .. } => tree,
+                CandidateIdentity::Blob { .. } => panic!("source candidate has Git identity"),
+            })),
+            "the conflict builder checks out the source candidate tree"
+        );
+    }
+
+    #[test]
+    fn m3_wp10_r13_integration_gate_follows_accepted_resolution_on_new_clean_ship() {
+        use crate::ship_candidate::{MergeStrategy, TargetTip};
+
+        let mut facts = development_candidate();
+        let source = candidate(&facts);
+        let target = facts.merge_queue.current_tip.clone();
+        let target_tip = || TargetTip {
+            repo: facts.claim.repo.clone(),
+            branch: facts.claim.target_branch.clone(),
+            commit: target.clone(),
+        };
+        let conflict_ship = ShipCandidate::new(
+            facts.claim.id.clone(),
+            source.id.clone(),
+            target_tip(),
+            MergeStrategy::MergeCommit,
+            TreeId::from("wp10-r13-conflict-tree"),
+            Some(ConflictInfo {
+                hunks: vec![ConflictHunk {
+                    file: "source.rs".into(),
+                    start: 1,
+                    end: 5,
+                }],
+            }),
+            Seq(400),
+        );
+        let resolution = accepted_conflict_resolution(
+            &source,
+            &conflict_ship,
+            &target,
+            "wp10-r13-resolution",
+            401,
+        );
+        // 衝突解決候選被接受後，以它為來源形成的新 ship 不帶衝突。
+        let clean_ship = ShipCandidate::new(
+            facts.claim.id.clone(),
+            resolution.id.clone(),
+            target_tip(),
+            MergeStrategy::MergeCommit,
+            TreeId::from("wp10-r13-clean-tree"),
+            None,
+            Seq(402),
+        );
+        // 讓 resolution 沿用來源候選的 AC-1／AC-2 證據，使 criterion 評估只剩 ship 層級缺口。
+        let resolution_surfaces = resolution.surfaces(facts.spec.content_digest()).surfaces;
+        let resolution_evidence = facts
+            .evidence
+            .iter()
+            .filter(|evidence| evidence.subject == EvidenceSubject::Candidate(source.id.clone()))
+            .enumerate()
+            .map(|(index, evidence)| {
+                let mut evidence = evidence.clone();
+                evidence.id = EvidenceId::from(format!("wp10-r13-resolution-evidence-{index}"));
+                evidence.subject = EvidenceSubject::Candidate(resolution.id.clone());
+                evidence.required_surfaces = resolution_surfaces.clone();
+                evidence
+            })
+            .collect::<Vec<_>>();
+        facts.evidence.extend(resolution_evidence);
+        facts
+            .ship_candidates
+            .extend([conflict_ship.clone(), clean_ship.clone()]);
+        facts.candidates.push(resolution.clone());
+
+        let reconciled = reconcile_from_facts(&facts);
+        assert_eq!(reconciled.current_source, Some(resolution.id.clone()));
+        assert_eq!(
+            reconciled.active_ship.as_ref().map(|active| &active.id),
+            Some(&clean_ship.id),
+            "the clean ship formed from the accepted resolution must be active"
+        );
+        assert!(reconciled
+            .active_ship
+            .as_ref()
+            .is_some_and(|active| active.conflict.is_none()));
+
+        let plan = facts.plan.as_ref().unwrap();
+        let build_stage = builder_stage(plan).expect("fixture has a builder stage");
+        let integration_criterion = facts
+            .spec
+            .acceptance_criteria
+            .iter()
+            .find(|criterion| {
+                is_integration_criterion(
+                    &facts,
+                    plan.acceptance_mapping.get(&criterion.id),
+                    &criterion.id,
+                )
+            })
+            .expect("fixture has an integration criterion")
+            .id
+            .clone();
+        let integration_stage = mapped_stage(plan, &integration_criterion)
+            .expect("integration criterion maps to a gate stage")
+            .id
+            .clone();
+        let evaluations = evaluate_criteria(&facts, &reconciled, &definitions_ok());
+        let git = TestGit {
+            tip: Some(target.clone()),
+            history: BTreeSet::from([target.clone()]),
+            ..TestGit::default()
+        };
+        let (producers, ..) = find_producers_inner(
+            &facts,
+            &reconciled,
+            &definitions_ok(),
+            &evaluations,
+            &git,
+            &DeterministicFallback,
+        );
+        assert!(
+            producers.iter().any(|producer| matches!(
+                producer,
+                Producer::Stage { stage, input: StageInput::ShipCandidate, .. }
+                    if stage == &integration_stage
+            )),
+            "the integration gate runs once the conflict is cleared by a new clean ship: {producers:#?}"
+        );
+        assert!(
+            !producers.iter().any(|producer| matches!(
+                producer,
+                Producer::Stage { stage, .. } if stage == &build_stage.id
+            )),
+            "a clean ship must not re-dispatch the conflict builder: {producers:#?}"
+        );
+    }
+
+    #[test]
+    fn m3_wp10_r13_current_conflict_resolution_uses_nearest_parent_ship() {
+        use crate::candidate::CandidateIdentity;
+        use crate::ship_candidate::{MergeStrategy, TargetTip};
+
+        let mut facts = development_candidate();
+        let original = candidate(&facts);
+        let target = facts.merge_queue.current_tip.clone();
+        let target_tip = || TargetTip {
+            repo: facts.claim.repo.clone(),
+            branch: facts.claim.target_branch.clone(),
+            commit: target.clone(),
+        };
+        let first_ship = ShipCandidate::new(
+            facts.claim.id.clone(),
+            original.id.clone(),
+            target_tip(),
+            MergeStrategy::MergeCommit,
+            TreeId::from("r13-generation-one-conflict-tree"),
+            Some(ConflictInfo {
+                hunks: vec![ConflictHunk {
+                    file: "one.rs".into(),
+                    start: 1,
+                    end: 2,
+                }],
+            }),
+            Seq(500),
+        );
+        let first_resolution = accepted_conflict_resolution(
+            &original,
+            &first_ship,
+            &target,
+            "r13-generation-one-resolution",
+            501,
+        );
+        let second_ship = ShipCandidate::new(
+            facts.claim.id.clone(),
+            first_resolution.id.clone(),
+            target_tip(),
+            MergeStrategy::MergeCommit,
+            TreeId::from("r13-generation-two-conflict-tree"),
+            Some(ConflictInfo {
+                hunks: vec![ConflictHunk {
+                    file: "two.rs".into(),
+                    start: 4,
+                    end: 6,
+                }],
+            }),
+            Seq(502),
+        );
+        // Pick a canonical candidate identity whose ID sorts after the first resolution. This
+        // makes the old BTreeSet-based lineage scan deterministically select the wrong ship.
+        let second_resolution = (0..128)
+            .map(|suffix| {
+                Candidate::new(
+                    facts.claim.id.clone(),
+                    CandidateIdentity::Git {
+                        tree: TreeId::from(format!("r13-generation-two-resolution-{suffix}")),
+                        base: target.clone(),
+                        work_diff: WorkDiffId::from(format!(
+                            "r13-generation-two-resolution-diff-{suffix}"
+                        )),
+                    },
+                    facts.spec.version,
+                    Lineage {
+                        parent: Some(first_resolution.id.clone()),
+                        origin: CandidateOrigin::ConflictResolution {
+                            from: first_resolution.id.clone(),
+                            ship_candidate: second_ship.id.clone(),
+                        },
+                    },
+                    Some(
+                        AcceptanceRecord::new(
+                            Some(crate::job::JobRef {
+                                job: JobId::from(format!("r13-generation-two-builder-{suffix}")),
+                                attempt: 1,
+                            }),
+                            None,
+                            Seq(503),
+                            CandidateChecks {
+                                commit_exists: true,
+                                lineage_ok: true,
+                                within_allowed_scope: true,
+                                branch_rules_ok: true,
+                                terminal_collected: true,
+                            },
+                        )
+                        .expect("second resolution has valid checks"),
+                    ),
+                )
+            })
+            .find(|candidate| first_resolution.id < candidate.id)
+            .expect("find a canonical candidate ID ordered after the first resolution");
+
+        facts
+            .ship_candidates
+            .extend([first_ship, second_ship.clone()]);
+        facts
+            .candidates
+            .extend([first_resolution, second_resolution.clone()]);
+
+        let reconciled = reconcile_from_facts(&facts);
+
+        assert_eq!(reconciled.current_source, Some(second_resolution.id));
+        assert_eq!(
+            reconciled.active_ship.as_ref().map(|ship| &ship.id),
+            Some(&second_ship.id),
+            "a multi-generation conflict must resume at the nearest unresolved parent ship"
+        );
     }
 
     #[test]

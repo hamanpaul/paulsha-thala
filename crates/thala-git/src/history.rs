@@ -506,9 +506,17 @@ fn parse_resolution_regions(output: &[u8]) -> Result<Vec<DiffRegion>, String> {
                 ));
             }
             if line.starts_with("@@ ") {
-                let (start, count) = added_range(line)
+                let (start, count) = removed_range(line)
                     .ok_or_else(|| format!("resolution diff has an invalid hunk: {line}"))?;
                 block.has_text_hunk = true;
+                // The left side is the conflict-marker tree. A zero-length left range marks
+                // an insertion after `start`, represented by the following line.
+                let start = if count == 0 {
+                    start.saturating_add(1)
+                } else {
+                    start
+                };
+                let count = count.max(1);
                 regions.push(DiffRegion {
                     file: block.path.clone(),
                     start,
@@ -556,6 +564,14 @@ fn resolution_scope_marker(line: &str) -> Option<&'static str> {
 }
 
 fn added_range(header: &str) -> Option<(u32, u32)> {
+    range_for_side(header, '+')
+}
+
+fn removed_range(header: &str) -> Option<(u32, u32)> {
+    range_for_side(header, '-')
+}
+
+fn range_for_side(header: &str, side: char) -> Option<(u32, u32)> {
     let closing = if header.starts_with("@@@") {
         "@@@"
     } else {
@@ -564,8 +580,8 @@ fn added_range(header: &str) -> Option<(u32, u32)> {
     let body = header.strip_prefix(closing)?.trim_start();
     let body = body.split_once(closing)?.0.trim_end();
     body.split_whitespace()
-        .find(|range| range.starts_with('+'))
-        .and_then(|range| parse_range(range.trim_start_matches('+')))
+        .find(|range| range.starts_with(side))
+        .and_then(|range| parse_range(range.trim_start_matches(side)))
 }
 
 fn parse_range(range: &str) -> Option<(u32, u32)> {
@@ -578,6 +594,89 @@ fn parse_range(range: &str) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::{added_range, parse_range};
+    use crate::cli::GitCli;
+    use std::fs;
+    use std::path::Path;
+    use std::process::{Command, Output};
+    use thala_domain::ids::TreeId;
+    use thala_domain::ports::GitHistoryPort;
+    use thala_domain::ship_candidate::{resolution_within_hunks, ResolutionSurface};
+
+    fn git(repo: &Path, args: &[&str]) -> Output {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .output()
+            .expect("run Git fixture command");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    }
+
+    fn output_text(output: Output) -> String {
+        String::from_utf8(output.stdout)
+            .expect("Git fixture output is UTF-8")
+            .trim()
+            .to_owned()
+    }
+
+    fn resolution_fixture(
+        outside_change: bool,
+        remove_conflict_range: bool,
+    ) -> (
+        tempfile::TempDir,
+        GitCli,
+        TreeId,
+        TreeId,
+        Vec<thala_domain::ship_candidate::ConflictHunk>,
+    ) {
+        let repo = tempfile::tempdir().expect("temporary Git repository");
+        git(repo.path(), &["init", "--quiet", "--initial-branch=main"]);
+        git(repo.path(), &["config", "user.name", "Thala test"]);
+        git(
+            repo.path(),
+            &["config", "user.email", "thala-test@example.invalid"],
+        );
+        let before = (1..=9)
+            .map(|line| format!("line-{line}\n"))
+            .collect::<String>();
+        let after = (11..=30)
+            .map(|line| format!("line-{line}\n"))
+            .collect::<String>();
+        let conflict_text = format!(
+            "{before}<<<<<<< target\ntarget-line-10\n=======\nsource-line-10\n>>>>>>> source\n{after}"
+        );
+        fs::write(repo.path().join("conflict.txt"), conflict_text)
+            .expect("write conflict-tree content");
+        git(repo.path(), &["add", "conflict.txt"]);
+        git(repo.path(), &["commit", "--quiet", "-m", "conflict tree"]);
+        let conflict_tree =
+            TreeId::from(output_text(git(repo.path(), &["rev-parse", "HEAD^{tree}"])));
+
+        let mut resolution = if remove_conflict_range {
+            format!("{before}{after}")
+        } else {
+            format!("{before}source-line-10\n{after}")
+        };
+        if outside_change {
+            resolution = resolution.replace("line-14\n", "outside-change-original-line-14\n");
+        }
+        fs::write(repo.path().join("conflict.txt"), resolution).expect("write resolved content");
+        git(repo.path(), &["add", "conflict.txt"]);
+        git(repo.path(), &["commit", "--quiet", "-m", "resolution"]);
+        let resolved_tree =
+            TreeId::from(output_text(git(repo.path(), &["rev-parse", "HEAD^{tree}"])));
+        let git_cli = GitCli::open(repo.path()).expect("open GitCli");
+        let hunk = thala_domain::ship_candidate::ConflictHunk {
+            file: "conflict.txt".to_owned(),
+            start: 10,
+            end: 14,
+        };
+        (repo, git_cli, conflict_tree, resolved_tree, vec![hunk])
+    }
 
     #[test]
     fn diff_hunk_range_parsers_handle_omitted_count_and_combined_headers() {
@@ -585,5 +684,34 @@ mod tests {
         assert_eq!(parse_range("4,0"), Some((4, 0)));
         assert_eq!(added_range("@@ -3,1 +4 @@"), Some((4, 1)));
         assert_eq!(added_range("@@@ -2,1 -2,1 +2,5 @@@"), Some((2, 5)));
+    }
+
+    #[test]
+    fn resolution_diff_checked_rejects_outside_change_in_conflict_tree_coordinates() {
+        let (_repo, git, conflict_tree, resolved_tree, hunks) = resolution_fixture(true, false);
+        let resolution =
+            GitHistoryPort::resolution_diff_checked(&git, &conflict_tree, &resolved_tree)
+                .expect("compute resolution diff from the recorded conflict tree");
+        assert!(
+            matches!(resolution_within_hunks(&resolution, &hunks),
+                ResolutionSurface::OutsideHunks { first_violation }
+                    if first_violation.start == 18 && first_violation.end == 18),
+            "a second edit at original line 14 is outside the marker block: {resolution:?}, {hunks:?}"
+        );
+    }
+
+    #[test]
+    fn resolution_diff_checked_accepts_empty_new_range_inside_conflict_hunk() {
+        let (_repo, git, conflict_tree, resolved_tree, hunks) = resolution_fixture(false, true);
+        let resolution =
+            GitHistoryPort::resolution_diff_checked(&git, &conflict_tree, &resolved_tree)
+                .expect("compute deletion-only resolution diff");
+        assert!(
+            matches!(
+                resolution_within_hunks(&resolution, &hunks),
+                ResolutionSurface::WithinHunks
+            ),
+            "deleting content at the conflict hunk has a zero-length new range but remains in scope: {resolution:?}, {hunks:?}"
+        );
     }
 }

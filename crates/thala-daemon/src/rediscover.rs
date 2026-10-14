@@ -45,6 +45,23 @@ pub fn record_confirmed_exit(
     Ok(true)
 }
 
+/// Record the exit of a collected job whose runtime and launch records are gone (m3-wp10 round 16). Collection
+/// already confirmed the tree absent, so the epoch gate writes `runtime_instance_changed` from that state.
+/// The caller checks that the job belongs to the instance being replaced.
+pub fn record_exit_from_collection(
+    connection: &rusqlite::Connection,
+    job: &JobRef,
+    instance: &str,
+) -> io::Result<()> {
+    thala_store::write::record_process_tree_exit(
+        connection,
+        job,
+        instance,
+        "runtime_instance_changed",
+    )
+    .map_err(|error| io::Error::other(error.to_string()))
+}
+
 /// Apply the daemon-owned effects of one rediscovery decision.
 #[allow(clippy::too_many_arguments)]
 pub fn record_outcome(

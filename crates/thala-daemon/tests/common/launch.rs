@@ -57,6 +57,7 @@ impl ProcessTreePort for TestProcessTree {
         let child = command
             .spawn()
             .map_err(|error| LaunchError::Spawn(error.to_string()))?;
+        super::register_spawned_wrapper_child(&child, Path::new(launch_path));
         #[cfg(windows)]
         {
             thala_daemon::platform::windows_job::make_job_object_handle_noninheritable(&job)
@@ -110,6 +111,20 @@ pub fn add_fake_harness_environment(
             .inherited_env
             .retain(|existing, _| !existing.eq_ignore_ascii_case(&key));
         config.inherited_env.insert(key, value);
+    }
+    // Discovery drops every spelling of a name that appears twice (minimal_discovery_environment), so
+    // a case-variant pair here would silently make every harness unavailable. Fail at the fixture.
+    #[cfg(windows)]
+    {
+        let mut seen = std::collections::BTreeMap::<String, &String>::new();
+        for name in config.inherited_env.keys() {
+            if let Some(previous) = seen.insert(name.to_ascii_lowercase(), name) {
+                panic!(
+                    "inherited_env holds case-variant duplicates {previous:?} and {name:?}; \
+                     discovery would drop both"
+                );
+            }
+        }
     }
 }
 

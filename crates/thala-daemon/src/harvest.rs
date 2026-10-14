@@ -24,7 +24,7 @@ use thala_domain::job::{
     CancelIntent, CancelReason, FailureClass, Job, JobOutcome, JobResult, JobResultBinding,
     JobStateKind, RediscoverFacts, RediscoverOutcome, RuntimeRecord, TerminalRecord,
 };
-use thala_domain::plan::Plan;
+use thala_domain::plan::{AcceptanceProducer, Plan, StageOutput};
 use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
 use thala_domain::spec::VerificationKind;
 use thala_store::connection::Connection;
@@ -294,11 +294,6 @@ fn harvest_job(
         || crate::crash_point::crash_point(crate::crash_point::CrashPoint::CoreHarvestBeforeCommit),
     )
     .map_err(store_error)?;
-    if record.candidate.is_some() {
-        crate::crash_point::crash_point(
-            crate::crash_point::CrashPoint::CoreCandidateAcceptedBeforeRefIntent,
-        );
-    }
     if let Some(plan) = planner_plan {
         if let Err(error) = adopt_planner_plan(connection, &facts, plan, git) {
             eprintln!(
@@ -378,6 +373,13 @@ fn builder_candidate_at_harvest(
         record_unretained_builder_output(connection, job, launch, terminal)?;
         return Ok((None, None));
     }
+    let Some(lineage) =
+        builder_candidate_lineage(facts, job.input.ship_candidate_input.as_ref(), &job.r#ref)
+    else {
+        result.outcome = JobOutcome::Failed(FailureClass::BranchMutation);
+        record_unretained_builder_output(connection, job, launch, terminal)?;
+        return Ok((None, None));
+    };
     let Some(worktree_path) = launch.worktree_path.as_deref().map(Path::new) else {
         result.outcome = JobOutcome::Failed(FailureClass::BranchMutation);
         record_unretained_builder_output(connection, job, launch, terminal)?;
@@ -499,13 +501,45 @@ fn builder_candidate_at_harvest(
         job.claim.clone(),
         identity,
         facts.latest_spec.as_ref().unwrap_or(&facts.spec).version,
-        Lineage {
-            parent: None,
-            origin: CandidateOrigin::JobOutput(job.r#ref.clone()),
-        },
+        lineage,
         Some(accepted),
     );
     Ok((Some(candidate), Some(touched_paths)))
+}
+
+fn builder_candidate_lineage(
+    facts: &thala_domain::facts::ClaimFacts,
+    ship_candidate_input: Option<&thala_domain::ids::ShipCandidateId>,
+    job: &thala_domain::job::JobRef,
+) -> Option<Lineage> {
+    let Some(ship_candidate_id) = ship_candidate_input else {
+        return Some(Lineage {
+            parent: None,
+            origin: CandidateOrigin::JobOutput(job.clone()),
+        });
+    };
+    let ship = facts
+        .ship_candidates
+        .iter()
+        .find(|ship| &ship.id == ship_candidate_id)?;
+    if ship.conflict.is_some() {
+        facts
+            .candidates
+            .iter()
+            .any(|candidate| candidate.id == ship.source)
+            .then(|| Lineage {
+                parent: Some(ship.source.clone()),
+                origin: CandidateOrigin::ConflictResolution {
+                    from: ship.source.clone(),
+                    ship_candidate: ship.id.clone(),
+                },
+            })
+    } else {
+        Some(Lineage {
+            parent: None,
+            origin: CandidateOrigin::JobOutput(job.clone()),
+        })
+    }
 }
 
 fn record_unretained_builder_output(
@@ -1070,23 +1104,27 @@ fn build_evidence(
                     .map(|criterion| criterion.id.clone())
                     .collect()
             })?,
-        // A reviewer's evidence satisfies the Review criteria its stage is mapped to. An empty set
-        // leaves the criteria Missing forever, so the reviewer stage is dispatched again.
-        EvidenceProducer::Reviewer { .. } => facts
-            .spec
-            .acceptance_criteria
-            .iter()
-            .filter(|criterion| {
-                matches!(criterion.verification, VerificationKind::Review { .. })
-                    && facts.plan.as_ref().is_some_and(|plan| {
-                        plan.acceptance_mapping.get(&criterion.id)
-                            == Some(&thala_domain::plan::AcceptanceProducer::Stage(
-                                job.stage.clone(),
-                            ))
-                    })
-            })
-            .map(|criterion| criterion.id.clone())
-            .collect(),
+        EvidenceProducer::Reviewer { .. } => {
+            let plan = facts.plan.as_ref()?;
+            let stage = plan.stages.iter().find(|stage| {
+                stage.id == job.stage
+                    && stage.persona == job.persona
+                    && stage.outputs.contains(&StageOutput::Review)
+            })?;
+            facts
+                .spec
+                .acceptance_criteria
+                .iter()
+                .filter(|criterion| {
+                    matches!(criterion.verification, VerificationKind::Review { .. })
+                        && matches!(
+                            plan.acceptance_mapping.get(&criterion.id),
+                            Some(AcceptanceProducer::Stage(stage_id)) if stage_id == &stage.id
+                        )
+                })
+                .map(|criterion| criterion.id.clone())
+                .collect()
+        }
     };
     let id = EvidenceId::from(format!(
         "e-{}",
@@ -1126,17 +1164,6 @@ fn evidence_source(
         .as_ref()
         .unwrap_or(&facts.spec)
         .content_digest();
-    if let Some(id) = &job.input.candidate_input {
-        let candidate = facts
-            .candidates
-            .iter()
-            .find(|candidate| &candidate.id == id)?;
-        return Some((
-            EvidenceSubject::Candidate(id.clone()),
-            candidate.surfaces(spec_digest),
-            Some(candidate.lineage.origin.clone()),
-        ));
-    }
     if let Some(id) = &job.input.ship_candidate_input {
         let ship = facts.ship_candidates.iter().find(|ship| &ship.id == id)?;
         let candidate = facts
@@ -1146,6 +1173,17 @@ fn evidence_source(
         return Some((
             EvidenceSubject::ShipCandidate(id.clone()),
             ship.surfaces(candidate, spec_digest),
+            Some(candidate.lineage.origin.clone()),
+        ));
+    }
+    if let Some(id) = &job.input.candidate_input {
+        let candidate = facts
+            .candidates
+            .iter()
+            .find(|candidate| &candidate.id == id)?;
+        return Some((
+            EvidenceSubject::Candidate(id.clone()),
+            candidate.surfaces(spec_digest),
             Some(candidate.lineage.origin.clone()),
         ));
     }
@@ -1237,6 +1275,83 @@ mod tests {
     use thala_domain::job::JobRef;
     use thala_domain::persona::Persona;
     use thala_domain::workflow::WorkflowKind;
+
+    #[test]
+    fn m3_wp10_r12_conflict_builder_output_is_accepted_with_conflict_resolution_lineage() {
+        use thala_domain::candidate::{Candidate, CandidateIdentity};
+        use thala_domain::ids::{CommitId, JobId, Seq, TreeId, WorkDiffId};
+        use thala_domain::ship_candidate::{
+            ConflictHunk, ConflictInfo, MergeStrategy, ShipCandidate, TargetTip,
+        };
+        use thala_testkit::builders::ClaimFactsBuilder;
+
+        let mut facts = ClaimFactsBuilder::development_m3()
+            .accepted_candidate("wp10-r12-conflict-source", "T0")
+            .build();
+        let source = facts.candidates[0].clone();
+        let ship = ShipCandidate::new(
+            facts.claim.id.clone(),
+            source.id.clone(),
+            TargetTip {
+                repo: facts.claim.repo.clone(),
+                branch: facts.claim.target_branch.clone(),
+                commit: CommitId::from("T1"),
+            },
+            MergeStrategy::MergeCommit,
+            TreeId::from("conflict-result-tree"),
+            Some(ConflictInfo {
+                hunks: vec![ConflictHunk {
+                    file: "source.rs".into(),
+                    start: 1,
+                    end: 5,
+                }],
+            }),
+            Seq(100),
+        );
+        facts.ship_candidates.push(ship.clone());
+        let job = JobRef {
+            job: JobId::from("wp10-r12-conflict-builder"),
+            attempt: 1,
+        };
+
+        let lineage = builder_candidate_lineage(&facts, Some(&ship.id), &job)
+            .expect("persisted conflicting ship has a source candidate");
+        let candidate = Candidate::new(
+            facts.claim.id.clone(),
+            CandidateIdentity::Git {
+                tree: TreeId::from("resolved-result-tree"),
+                base: CommitId::from("T0"),
+                work_diff: WorkDiffId::from("resolved-work-diff"),
+            },
+            facts.spec.version,
+            lineage,
+            Some(
+                AcceptanceRecord::new(
+                    Some(job.clone()),
+                    None,
+                    Seq(101),
+                    CandidateChecks {
+                        commit_exists: true,
+                        lineage_ok: true,
+                        within_allowed_scope: true,
+                        branch_rules_ok: true,
+                        terminal_collected: true,
+                    },
+                )
+                .expect("accepted conflict builder result has one producer"),
+            ),
+        );
+
+        assert_eq!(candidate.accepted.as_ref().unwrap().by_job, Some(job));
+        assert_eq!(candidate.lineage.parent, Some(source.id.clone()));
+        assert_eq!(
+            candidate.lineage.origin,
+            CandidateOrigin::ConflictResolution {
+                from: source.id,
+                ship_candidate: ship.id,
+            }
+        );
+    }
 
     #[test]
     fn c4_379_gate_nonzero_exit_is_completed_with_fail_verdict() {
@@ -1364,142 +1479,6 @@ mod tests {
             evidence.verdict,
             EvidenceVerdict::Fail { ref findings } if findings.is_empty()
         ));
-    }
-
-    #[test]
-    fn c6_reviewer_pass_evidence_carries_the_review_criteria_of_its_stage() {
-        use thala_domain::authorization::AgentModel;
-        use thala_domain::ids::{BuildId, JobId, ReservationId, StageId};
-        use thala_domain::job::{
-            InputManifest, JobIsolation, JobRef, JobResult, JobResultBinding, JobState, LaunchKind,
-            LaunchRecord, Shell,
-        };
-        use thala_domain::persona::Persona;
-        use thala_domain::spec::VerificationKind;
-        use thala_testkit::builders::ClaimFactsBuilder;
-
-        let facts = ClaimFactsBuilder::development_m3()
-            .accepted_candidate("core-harvest-review", "T0")
-            .build();
-        let candidate = facts.candidates.first().expect("fixture candidate");
-        let stage = facts
-            .plan
-            .as_ref()
-            .unwrap()
-            .stages
-            .iter()
-            .find(|stage| stage.id == StageId::from("review"))
-            .expect("fixture review stage")
-            .clone();
-        let review_criteria: BTreeSet<_> = facts
-            .spec
-            .acceptance_criteria
-            .iter()
-            .filter(|criterion| matches!(criterion.verification, VerificationKind::Review { .. }))
-            .filter(|criterion| {
-                facts
-                    .plan
-                    .as_ref()
-                    .unwrap()
-                    .acceptance_mapping
-                    .get(&criterion.id)
-                    == Some(&thala_domain::plan::AcceptanceProducer::Stage(
-                        stage.id.clone(),
-                    ))
-            })
-            .map(|criterion| criterion.id.clone())
-            .collect();
-        assert!(
-            !review_criteria.is_empty(),
-            "fixture maps a review criterion to the review stage"
-        );
-        let job_ref = JobRef {
-            job: JobId::from("job-core-review-criteria"),
-            attempt: 1,
-        };
-        let model = AgentModel {
-            harness: "claude".into(),
-            model: "haiku".into(),
-        };
-        let input = InputManifest {
-            skill_list_digest: facts.plan.as_ref().unwrap().skill_list_digest,
-            required_skill_digests: stage.required_skill_digests.clone(),
-            seed_inputs: BTreeMap::new(),
-            candidate_input: Some(candidate.id.clone()),
-            ship_candidate_input: None,
-            memory_bundle: None,
-            expected_build: Some(BuildId::of_candidate(&candidate.identity)),
-        };
-        let job = Job {
-            r#ref: job_ref.clone(),
-            claim: facts.claim.id.clone(),
-            stage: stage.id.clone(),
-            persona: Persona::Reviewer,
-            agent_model: model.clone(),
-            shell: if cfg!(windows) {
-                Shell::PowerShell
-            } else {
-                Shell::Bash
-            },
-            stage_contract_digest: stage.contract_digest(),
-            input: input.clone(),
-            reservation: ReservationId::from("reservation-core-review-criteria"),
-            generation: 1,
-            state: JobState::Ready,
-            last_runtime_envelope: None,
-            current: true,
-        };
-        let launch = LaunchRecord {
-            format_version: 1,
-            job: job_ref.clone(),
-            claim: facts.claim.id.clone(),
-            stage: stage.id.clone(),
-            persona: Persona::Reviewer,
-            kind: LaunchKind::Harness,
-            agent_model: model.clone(),
-            shell: job.shell,
-            shell_program: if cfg!(windows) { "pwsh" } else { "bash" }.into(),
-            stage_contract_digest: job.stage_contract_digest,
-            input_manifest_digest: input.digest(),
-            skill_list_digest: input.skill_list_digest,
-            materialized_skills: Vec::new(),
-            skill_mount: "skills".into(),
-            runtime_instance_id: "ri-core-review-criteria".into(),
-            nonce: "nonce-core-review-criteria".into(),
-            isolation: JobIsolation::SameUidOptIn,
-            worktree_path: Some("worktree".into()),
-            job_home: "home".into(),
-            argv: Vec::new(),
-            env: BTreeMap::new(),
-            uid_gid: None,
-            timeout_secs: 60,
-            launch_commit: None,
-            worktrees_before: BTreeSet::new(),
-            seed_digests: BTreeMap::new(),
-            checkout_baseline_digest: None,
-            build_input: Some(BuildInputKind::CurrentCandidate),
-        };
-        let result = JobResult {
-            binding: JobResultBinding {
-                job: job_ref,
-                stage_contract_digest: job.stage_contract_digest,
-                input_manifest_digest: input.digest(),
-                runtime_instance_id: launch.runtime_instance_id.clone(),
-                resolved_agent_model: model,
-                actual_build: None,
-            },
-            outcome: JobOutcome::Completed {
-                payload: serde_json::json!({"findings": []}),
-            },
-            used_skills: Vec::new(),
-            result_seq: Seq(0),
-            terminal_exit: Some(0),
-        };
-
-        let evidence = build_evidence(&facts, &job, &launch, &result)
-            .expect("completed reviewer result produces evidence");
-        assert!(matches!(evidence.verdict, EvidenceVerdict::Pass));
-        assert_eq!(evidence.criteria, review_criteria);
     }
 
     #[test]

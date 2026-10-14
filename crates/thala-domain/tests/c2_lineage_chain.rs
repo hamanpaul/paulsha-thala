@@ -758,6 +758,7 @@ fn c2_1356_review_reused_by_lineage_integration_not() {
         work_diff: parent_work_diff,
         spec_version: facts.spec.version,
         source_candidate: parent_id.clone(),
+        ship_candidate_id: None,
     };
     facts.decisions.push(Decision {
         id: DecisionId::from("c2-1356-final-approval"),
@@ -917,6 +918,7 @@ fn c2_1356_imported_false_claim_rejected_on_both_paths() {
         work_diff: work_diff.clone(),
         spec_version: imported_facts.spec.version,
         source_candidate: original.id.clone(),
+        ship_candidate_id: None,
     };
     imported_facts.decisions.push(Decision {
         id: DecisionId::from("c2-1356-imported-final-approval"),

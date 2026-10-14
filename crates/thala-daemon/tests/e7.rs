@@ -134,10 +134,15 @@ fn f_w4_builder_without_commit_has_no_candidate_or_ref() {
     };
     core.request_stop().unwrap();
     assert!(core.wait().unwrap().success());
-    assert!(matches!(
+    assert!(
+        matches!(
+            result.outcome,
+            thala_domain::job::JobOutcome::Completed { .. }
+        ),
+        "outcome {:?}\n{}",
         result.outcome,
-        thala_domain::job::JobOutcome::Completed { .. }
-    ));
+        common::worktree_cleanup::job_stderr_diagnostic(&runtime, &job.r#ref)
+    );
 
     let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
     assert!(facts.decisions.iter().any(|decision| matches!(
@@ -268,7 +273,9 @@ fn run_live_branch_mutation(mutation: LiveBranchMutation) {
     assert!(core.wait().unwrap().success());
     assert_eq!(
         result.outcome,
-        thala_domain::job::JobOutcome::Failed(thala_domain::job::FailureClass::BranchMutation)
+        thala_domain::job::JobOutcome::Failed(thala_domain::job::FailureClass::BranchMutation),
+        "{}",
+        common::worktree_cleanup::job_stderr_diagnostic(&runtime, &job.r#ref)
     );
 
     let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
@@ -503,8 +510,89 @@ fn e7_unregistered_worktree_isolated_before_live_harvest_still_branch_mutation()
 }
 
 #[test]
+fn e7_observation_unreadable_after_isolation_is_branch_mutation() {
+    run_live_unregistered_worktree_case(LiveReconcile::ObservationUnreadableAfterIsolation);
+}
+
+#[test]
 fn e7_observation_survives_daemon_kill_before_isolation_and_restart() {
     run_live_unregistered_worktree_case(LiveReconcile::RestartBetweenObservationAndMove);
+}
+
+#[test]
+fn e7_oversized_unregistered_observation_keeps_orphan_and_skips_prune() {
+    let (runtime, config, connection, job) = common::worktree_cleanup::ready_builder_fixture();
+    let release = runtime.root.path().join("e7-oversized-observation-release");
+    let scenario_path = config.inherited_env.get("THALA_FAKE_SCENARIO").unwrap();
+    let mut scenario: serde_json::Value =
+        serde_json::from_slice(&fs::read(scenario_path).unwrap()).unwrap();
+    scenario["model"] = serde_json::json!(job.agent_model.model);
+    scenario["wait_for_release_file"] = serde_json::json!(release);
+    scenario["wait_timeout_ms"] = serde_json::json!(20_000);
+    fs::write(scenario_path, serde_json::to_vec(&scenario).unwrap()).unwrap();
+    let mut wrappers =
+        common::core_loop::launch_fake_ready_job(&config, &connection, "ri-wp12b-cleanup", &job)
+            .unwrap();
+    assert_eq!(wrappers.len(), 1);
+    assert!(
+        wrappers[0].try_wait().unwrap().is_none(),
+        "the fake harness remains in its injected wait until the test releases it"
+    );
+
+    let runtime_dir = PathBuf::from(&config.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    let observation_path = runtime_dir.join("unregistered-worktrees.json");
+    let initial = serde_json::json!({
+        "paths": ["x".repeat(1024 * 1024 - 128)],
+        "observations": []
+    });
+    let initial_bytes = serde_json::to_vec(&initial).unwrap();
+    assert!(initial_bytes.len() <= 1024 * 1024);
+    fs::write(&observation_path, &initial_bytes).unwrap();
+    let orphan = common::worktree_cleanup::managed_orphan(&runtime, "e7-oversized").unwrap();
+    let prunable = common::worktree_cleanup::managed_orphan(&runtime, "e7-prunable").unwrap();
+    fs::remove_dir_all(&prunable).unwrap();
+
+    let doctor = common::worktree_cleanup::reconcile(&runtime, &connection, 1_800_000_120).unwrap();
+    let observations_after = fs::read(&observation_path).unwrap();
+    let terminal_present = runtime_dir.join("terminal.json").exists();
+    let remained_in_place = orphan.exists();
+    let isolated = doctor
+        .iter()
+        .any(|entry| entry.kind == thala_domain::projection::DoctorKind::WorktreeIsolated);
+    let blocked = doctor.iter().any(|entry| {
+        entry.kind == thala_domain::projection::DoctorKind::WorktreeKept
+            && entry.detail.contains("could not be persisted")
+    });
+    let prunable_record_remains = thala_git::cli::GitCli::open(runtime.repo_dir.clone())
+        .unwrap()
+        .worktree_list()
+        .unwrap()
+        .iter()
+        .any(|record| {
+            record.prunable && common::worktree_cleanup::same_worktree_path(&record.path, &prunable)
+        });
+    fs::write(release, b"continue").unwrap();
+    assert!(wrappers.remove(0).wait().unwrap().success());
+
+    assert!(
+        remained_in_place,
+        "an orphan without durable E7 evidence stays in place; terminal_present={terminal_present}; doctor={doctor:?}; file_size={}",
+        observations_after.len()
+    );
+    assert!(!isolated, "the oversized observation must stop isolation");
+    assert!(
+        prunable_record_remains,
+        "failed observation persistence also prevents Git metadata pruning"
+    );
+    assert!(
+        blocked,
+        "doctor reports that observation persistence was blocked: {doctor:?}"
+    );
+    assert_eq!(
+        observations_after, initial_bytes,
+        "failed append leaves the prior file intact"
+    );
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -512,6 +600,7 @@ enum LiveReconcile {
     AfterHarvest,
     BeforeHarvest,
     RestartBetweenObservationAndMove,
+    ObservationUnreadableAfterIsolation,
 }
 
 #[test]
@@ -598,7 +687,10 @@ fn run_live_unregistered_worktree_case(mode: LiveReconcile) {
         orphan.is_dir(),
         "builder-created worktree exists before reconcile"
     );
-    if mode == LiveReconcile::BeforeHarvest {
+    if matches!(
+        mode,
+        LiveReconcile::BeforeHarvest | LiveReconcile::ObservationUnreadableAfterIsolation
+    ) {
         let doctor = common::worktree_cleanup::reconcile(&runtime, &connection, 1_800_000_010)
             .expect("daemon reconcile while builder remains live");
         assert!(
@@ -617,6 +709,15 @@ fn run_live_unregistered_worktree_case(mode: LiveReconcile) {
             !orphan.exists(),
             "reconcile isolates but never deletes the worktree"
         );
+        if mode == LiveReconcile::ObservationUnreadableAfterIsolation {
+            // The observation is present but no longer readable as a regular JSON file. Harvest
+            // must fail closed to BranchMutation instead of treating the worktree as absent.
+            let observation = PathBuf::from(&config.paths.runtime_root)
+                .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt))
+                .join("unregistered-worktrees.json");
+            fs::remove_file(&observation).unwrap();
+            fs::create_dir(&observation).unwrap();
+        }
     } else if mode == LiveReconcile::RestartBetweenObservationAndMove {
         let config_path = runtime.root.path().join("worktree-reconcile-config.json");
         fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();

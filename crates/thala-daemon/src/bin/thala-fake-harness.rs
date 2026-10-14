@@ -310,6 +310,20 @@ fn run() -> io::Result<i32> {
                     "agent_model": {"harness": harness, "model": model}
                 })
             );
+            // Claude's observed model is read only from stream-json `assistant` events
+            // (identity pointer `assistant:/message/model`), so opt-in scenarios that need the
+            // Claude identity to be observed must emit one.
+            if harness == "claude"
+                && scenario
+                    .get("claude_assistant_identity")
+                    .and_then(Value::as_bool)
+                    == Some(true)
+            {
+                println!(
+                    "{}",
+                    json!({"type": "assistant", "message": {"model": model}})
+                );
+            }
         }
         if let Some(output) = scenario.get("stdout").and_then(Value::as_str) {
             print!("{output}");

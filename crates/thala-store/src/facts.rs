@@ -1140,21 +1140,39 @@ pub fn load_claim_facts_with_runtime(
         ));
     }
     let transaction = connection.unchecked_transaction()?;
-    let mut facts = load_claim_facts_in_transaction(&transaction, id)?;
+    let facts = load_claim_facts_with_runtime_in_transaction(&transaction, id, instance, now_unix)?;
+    transaction.commit()?;
+    Ok(facts)
+}
+
+/// Load runtime-aware facts within a caller-owned transaction so a writer can validate and
+/// persist a transition against one SQLite snapshot.
+pub(crate) fn load_claim_facts_with_runtime_in_transaction(
+    connection: &Connection,
+    id: &ClaimId,
+    instance: &str,
+    now_unix: u64,
+) -> Result<ClaimFacts, StoreError> {
+    if instance.is_empty() {
+        return Err(StoreError::InvalidData(
+            "current runtime instance 不可為空".into(),
+        ));
+    }
+    let mut facts = load_claim_facts_in_transaction(connection, id)?;
     facts.current_runtime_instance_id = instance.to_owned();
-    facts.exited_process_trees = load_process_tree_exits(&transaction, id)?
+    facts.exited_process_trees = load_process_tree_exits(connection, id)?
         .into_keys()
         .collect();
-    facts.launch_pending_jobs = load_launch_pending_jobs(&transaction, id)?;
+    facts.launch_pending_jobs = load_launch_pending_jobs(connection, id)?;
     facts.adopted_skill_list = facts
         .plan
         .as_ref()
         .map(|plan| &plan.skill_list_digest)
-        .map(|digest| load_skill_list_by_digest(&transaction, digest))
+        .map(|digest| load_skill_list_by_digest(connection, digest))
         .transpose()?
         .flatten();
 
-    let usage = load_slot_usage(&transaction)?;
+    let usage = load_slot_usage(connection)?;
     let own_pending = facts
         .jobs
         .iter()
@@ -1179,8 +1197,7 @@ pub fn load_claim_facts_with_runtime(
         *count = count.saturating_add(pending.saturating_sub(own_count));
     }
     facts.resources.running_jobs_per_subscription = per_subscription;
-    facts.resources.subscriptions = load_runtime_subscriptions(&transaction, now_unix)?;
-    transaction.commit()?;
+    facts.resources.subscriptions = load_runtime_subscriptions(connection, now_unix)?;
     Ok(facts)
 }
 
@@ -2097,12 +2114,14 @@ fn load_cleanup_candidate_references(
         "SELECT json_extract(j.input_manifest_json, '$.candidate_input')
          FROM jobs j
          WHERE j.claim_id <> ?1 AND j.is_current = 1
+           AND NOT (j.state = 'terminal' AND j.terminal_collected = 1)
            AND json_type(j.input_manifest_json, '$.candidate_input') = 'text'
          UNION
          SELECT s.source_candidate_id
          FROM jobs j JOIN ship_candidates s
            ON s.ship_candidate_id = json_extract(j.input_manifest_json, '$.ship_candidate_input')
          WHERE j.claim_id <> ?1 AND j.is_current = 1
+           AND NOT (j.state = 'terminal' AND j.terminal_collected = 1)
            AND json_type(j.input_manifest_json, '$.ship_candidate_input') = 'text'",
     )?;
     for row in statement.query_map([claim_id.as_ref()], |row| row.get::<_, String>(0))? {

@@ -140,7 +140,10 @@ fn s11_12_daemon_startup_inventory_and_launch_quota_reread() {
             })
         })
     };
-    let startup_deadline = Instant::now() + Duration::from_secs(10);
+    // Discovery runs one harness command at a time (discovery_concurrency = 1), and each fake
+    // harness is a fresh Windows process. The loop returns as soon as the inventory is complete, so
+    // this bound only matters when the runner is slow.
+    let startup_deadline = Instant::now() + Duration::from_secs(60);
     let startup_logs = loop {
         let logs = common::discovery::argv_log(&runtime).unwrap();
         if has_startup_inventory(&logs) {
@@ -148,9 +151,10 @@ fn s11_12_daemon_startup_inventory_and_launch_quota_reread() {
         }
         assert!(
             Instant::now() < startup_deadline,
-            "daemon did not inventory every configured harness: {logs:?}\n{}\n{}",
+            "daemon did not inventory every configured harness: {logs:?}\n{}\n{}\ndaemon stderr:\n{}",
             common::wp7::harness_executable_diagnostic(&config.harness_executables),
-            discovery_store_diagnostic(&runtime)
+            discovery_store_diagnostic(&runtime),
+            common::daemon::stderr_text(&daemon.0)
         );
         thread::sleep(Duration::from_millis(20));
     };

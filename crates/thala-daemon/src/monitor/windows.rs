@@ -682,6 +682,15 @@ mod tests {
 
     #[test]
     fn windows_monitor_blocking_read_is_cancelled_at_its_deadline() {
+        const CANCEL_MARKER: &str = "cancel_complete operation=read reason=deadline error_code=995";
+        // A loaded runner can stall this thread longer than a short window between arming the
+        // deadline and entering the read. Such an attempt returns at the entry check without ever
+        // reaching CancelSynchronousIo, so it is repeated with a fresh deadline. The window is the
+        // only tolerance; the expectations (TimedOut, bounded latency, a cancel reported with
+        // ERROR_OPERATION_ABORTED) are unchanged.
+        const DEADLINE_WINDOW: Duration = Duration::from_millis(250);
+        const ATTEMPTS: usize = 4;
+
         let endpoint = endpoint();
         let server = crate::platform::windows_pipe::create_server_pipe_instance(&endpoint, true)
             .expect("create deadline-cancellation pipe");
@@ -691,18 +700,31 @@ mod tests {
             .expect("accept deadline-cancellation client");
         let stop = Arc::new(AtomicBool::new(false));
         let mut stream = super::PipeStream::server(std::fs::File::from(server), stop, 9001);
-        stream.set_read_deadline(std::time::Instant::now() + Duration::from_millis(50));
 
-        let started = std::time::Instant::now();
-        let error = stream
-            .read(&mut [0_u8; 1])
-            .expect_err("an idle blocking read must be cancelled at its deadline");
-        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-        assert!(started.elapsed() < Duration::from_secs(2));
+        let mut cancelled = false;
+        for _ in 0..ATTEMPTS {
+            let deadline = std::time::Instant::now() + DEADLINE_WINDOW;
+            stream.set_read_deadline(deadline);
+            if std::time::Instant::now() >= deadline {
+                continue;
+            }
+            let markers_before = super::diagnostics_snapshot().matches(CANCEL_MARKER).count();
+
+            let started = std::time::Instant::now();
+            let error = stream
+                .read(&mut [0_u8; 1])
+                .expect_err("an idle blocking read must be cancelled at its deadline");
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            assert!(started.elapsed() < Duration::from_secs(2));
+            if super::diagnostics_snapshot().matches(CANCEL_MARKER).count() > markers_before {
+                cancelled = true;
+                break;
+            }
+        }
         assert!(
-            super::diagnostics_snapshot()
-                .contains("cancel_complete operation=read reason=deadline error_code=995"),
-            "diagnostics must report ERROR_OPERATION_ABORTED after cancellation"
+            cancelled,
+            "diagnostics must report ERROR_OPERATION_ABORTED after cancellation \
+             (no attempt reached CancelSynchronousIo in {ATTEMPTS} tries)"
         );
         drop(client);
     }

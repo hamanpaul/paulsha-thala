@@ -427,6 +427,7 @@ fn run_tick(
         &process_tree,
         now,
     )?;
+    cleanup::run(connection, config, runtime_instance_id, now)?;
     for claim in &open_claims {
         if stop_requested(&config.paths.state_dir) {
             return Ok(());
@@ -438,7 +439,6 @@ fn run_tick(
             );
         }
     }
-    cleanup::run(connection, config, runtime_instance_id, now)?;
     Ok(())
 }
 
@@ -4730,13 +4730,14 @@ mod tests {
 }
 
 mod cleanup {
-    use std::collections::BTreeSet;
     use std::fs;
     use std::io;
     use std::path::{Path, PathBuf};
 
     use thala_domain::digest::Digest;
-    use thala_domain::git_operation::{GitOperation, GitOperationKind};
+    use thala_domain::git_operation::{
+        GitOperation, GitOperationFailure, GitOperationKind, GitOperationResult,
+    };
     use thala_domain::ids::{OperationId, Seq};
     use thala_domain::ports::GitOperationPort;
     use thala_domain::ship_candidate::TargetTip;
@@ -4745,6 +4746,8 @@ mod cleanup {
 
     use crate::config::DaemonConfig;
     use crate::worktree::safe_managed_worktree_path;
+
+    const DELETE_BRANCH_RETRYABLE_CODE: &str = "delete-branch-retryable";
 
     #[cfg(feature = "test-support")]
     pub fn run_for_test(
@@ -4776,7 +4779,6 @@ mod cleanup {
         let mut git = GitCli::open(PathBuf::from(&config.repo_dir))
             .map_err(|error| io::Error::other(error.to_string()))?;
         reconcile_pending_candidate_refs(connection, &mut git)?;
-        register_succeeded_candidate_refs(connection)?;
         for claim in claims {
             let claim = thala_domain::ids::ClaimId::from(claim);
             let facts = match thala_store::facts::load_claim_facts_with_runtime(
@@ -4831,7 +4833,18 @@ mod cleanup {
                     })
                     .collect::<Vec<_>>();
                 let prior = matching_operations.last().copied();
-                if prior.is_some_and(|operation| operation.result.is_some()) {
+                let retrying_temporary_failure = prior.is_some_and(|operation| {
+                    matches!(
+                        operation.result.as_ref(),
+                        Some(GitOperationResult::Failed {
+                            failure: GitOperationFailure::ProviderRejected { code, .. },
+                            ..
+                        }) if code == DELETE_BRANCH_RETRYABLE_CODE
+                    )
+                });
+                if prior.is_some_and(|operation| {
+                    operation.result.is_some() && !retrying_temporary_failure
+                }) {
                     continue;
                 }
                 let reference = format!("refs/heads/{branch}");
@@ -4841,9 +4854,9 @@ mod cleanup {
                     .into_iter()
                     .find_map(|(name, commit)| (name == reference).then_some(commit));
                 if let Some(operation) = prior {
-                    if current.is_none() {
+                    if operation.result.is_none() && current.is_none() {
                         let completed_seq = next_facts_seq(connection)?;
-                        let result = thala_domain::git_operation::GitOperationResult::Succeeded {
+                        let result = GitOperationResult::Succeeded {
                             receipt: None,
                             ship_candidate: None,
                             pr_number: None,
@@ -4857,12 +4870,18 @@ mod cleanup {
                             &result,
                         )
                         .map_err(store_error)?;
-                    } else {
-                        execute_delete_branch(connection, &mut git, (*operation).clone())?;
+                        continue;
                     }
-                    continue;
+                    if operation.result.is_none() {
+                        execute_delete_branch(connection, &mut git, (*operation).clone())?;
+                        continue;
+                    }
                 }
-                let Some(commit) = current else {
+                let commit = prior
+                    .and_then(|operation| operation.expected_target.as_ref())
+                    .map(|target| target.commit.clone())
+                    .or(current);
+                let Some(commit) = commit else {
                     continue;
                 };
                 let requested_seq = next_facts_seq(connection)?;
@@ -4894,61 +4913,6 @@ mod cleanup {
                 thala_store::write::insert_git_operation(connection, &operation)
                     .map_err(store_error)?;
                 execute_delete_branch(connection, &mut git, operation)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Keep the candidate-ref facts aligned with already successful operations. This closes the
-    /// result-persisted/ref-row crash window without changing the existing WP10 operation path.
-    fn register_succeeded_candidate_refs(connection: &Connection) -> io::Result<()> {
-        let claims = {
-            let mut statement = connection
-                .prepare(
-                    "SELECT DISTINCT claim_id FROM git_operations
-                     WHERE kind = 'create_candidate_ref' AND result_kind = 'succeeded'
-                     ORDER BY claim_id",
-                )
-                .map_err(store_error)?;
-            let rows = statement
-                .query_map([], |row| row.get::<_, String>(0))
-                .map_err(store_error)?;
-            rows.collect::<Result<Vec<_>, _>>().map_err(store_error)?
-        };
-        for claim in claims {
-            let claim = thala_domain::ids::ClaimId::from(claim);
-            let facts =
-                thala_store::facts::load_claim_facts(connection, &claim).map_err(store_error)?;
-            let mut registered_candidates = facts
-                .candidate_refs
-                .iter()
-                .map(|record| record.candidate.as_ref().to_owned())
-                .collect::<BTreeSet<_>>();
-            for operation in facts.git_operations.iter().filter(|operation| {
-                operation.kind == GitOperationKind::CreateCandidateRef
-                    && matches!(
-                        operation.result,
-                        Some(thala_domain::git_operation::GitOperationResult::Succeeded { .. })
-                    )
-            }) {
-                let Some(candidate) = operation.candidate.as_ref() else {
-                    continue;
-                };
-                if !registered_candidates.insert(candidate.as_ref().to_owned()) {
-                    continue;
-                }
-                thala_store::write::insert_candidate_ref(
-                    connection,
-                    &thala_domain::candidate::CandidateRefRecord {
-                        claim: claim.clone(),
-                        candidate: candidate.clone(),
-                        ref_name: format!("refs/thala/candidates/{claim}/{candidate}"),
-                        created_by: operation.id.clone(),
-                        recycled_by: None,
-                        retain_until_unix: None,
-                    },
-                )
-                .map_err(store_error)?;
             }
         }
         Ok(())
@@ -5005,19 +4969,81 @@ mod cleanup {
         git: &mut GitCli,
         operation: GitOperation,
     ) -> io::Result<()> {
-        match git.execute(&operation) {
-            Ok(result) => {
-                thala_store::write::record_git_operation_result(connection, &operation.id, &result)
-                    .map_err(store_error)
-            }
+        let attempted = git.execute(&operation);
+        let target = operation
+            .expected_target
+            .as_ref()
+            .ok_or_else(|| io::Error::other("DeleteBranch 缺少 expected target"))?;
+        let reference = format!("refs/heads/{}", target.branch);
+        let current = match git.for_each_ref(&reference) {
+            Ok(refs) => refs
+                .into_iter()
+                .find_map(|(name, commit)| (name == reference).then_some(commit)),
             Err(error) => {
-                eprintln!(
-                    "Core DeleteBranch outcome unknown for {}: {error:?}",
-                    operation.id
-                );
-                Ok(())
+                let result = GitOperationResult::Failed {
+                    failure: GitOperationFailure::ProviderRejected {
+                        code: DELETE_BRANCH_RETRYABLE_CODE.to_owned(),
+                        message: format!("ref observation failed after DeleteBranch: {error}"),
+                    },
+                    completed_seq: next_facts_seq(connection)?,
+                };
+                return thala_store::write::record_git_operation_result(
+                    connection,
+                    &operation.id,
+                    &result,
+                )
+                .map_err(store_error);
             }
-        }
+        };
+        let result = match current {
+            None => GitOperationResult::Succeeded {
+                receipt: None,
+                ship_candidate: None,
+                pr_number: None,
+                resync: None,
+                archive: None,
+                completed_seq: next_facts_seq(connection)?,
+            },
+            Some(actual) if actual != target.commit => GitOperationResult::Failed {
+                failure: GitOperationFailure::ExpectedTargetMismatch { actual },
+                completed_seq: next_facts_seq(connection)?,
+            },
+            Some(_) => match attempted {
+                Ok(GitOperationResult::Succeeded { .. }) => GitOperationResult::Failed {
+                    failure: GitOperationFailure::ProviderRejected {
+                        code: DELETE_BRANCH_RETRYABLE_CODE.to_owned(),
+                        message:
+                            "DeleteBranch returned success but the expected ref is still present"
+                                .into(),
+                    },
+                    completed_seq: next_facts_seq(connection)?,
+                },
+                Ok(GitOperationResult::Failed { failure, .. }) => match failure {
+                    GitOperationFailure::ProviderRejected { code, message } => {
+                        GitOperationResult::Failed {
+                            failure: GitOperationFailure::ProviderRejected {
+                                code: DELETE_BRANCH_RETRYABLE_CODE.to_owned(),
+                                message: format!("{code}: {message}"),
+                            },
+                            completed_seq: next_facts_seq(connection)?,
+                        }
+                    }
+                    failure => GitOperationResult::Failed {
+                        failure,
+                        completed_seq: next_facts_seq(connection)?,
+                    },
+                },
+                Err(error) => GitOperationResult::Failed {
+                    failure: GitOperationFailure::ProviderRejected {
+                        code: DELETE_BRANCH_RETRYABLE_CODE.to_owned(),
+                        message: format!("GitOperationPort outcome unknown: {error:?}"),
+                    },
+                    completed_seq: next_facts_seq(connection)?,
+                },
+            },
+        };
+        thala_store::write::record_git_operation_result(connection, &operation.id, &result)
+            .map_err(store_error)
     }
 
     fn next_facts_seq(connection: &Connection) -> io::Result<Seq> {

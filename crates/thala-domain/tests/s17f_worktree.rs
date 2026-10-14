@@ -440,6 +440,8 @@ fn m2_adv_29_conflict_resolution_output_uses_accepted_by_job_identity() {
     };
     current.persona = Persona::Reviewer;
     current.current = true;
+    // WP12b r9 (a)：已收取（Terminal collected）的 job 不再參照候選；此處須為未收取的 current job。
+    current.state = thala_domain::job::JobState::Ready;
     current.input.candidate_input = Some(candidate.id.clone());
     current.input.ship_candidate_input = None;
     facts.jobs.push(current);
@@ -517,6 +519,13 @@ fn m2_adv_16_current_candidate_ship_and_child_inputs_keep_worktree() {
     else {
         panic!("fixture candidate comes from a builder job")
     };
+    // WP12b r9 (a)：builder fixture 為 Terminal collected；此測試驗證未收取 job 的參照，故設為 Ready。
+    facts
+        .jobs
+        .iter_mut()
+        .find(|job| job.r#ref == *job_ref)
+        .unwrap()
+        .state = thala_domain::job::JobState::Ready;
     let mut record = created_record();
     record.intent.job = job_ref.clone();
     record.intent.id = WorktreeId(format!("{}@{}", job_ref.job, job_ref.attempt));

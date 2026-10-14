@@ -336,7 +336,26 @@ fn launch_validation_failures(
     if let Err(error) = crate::gate_runner::validate_launch_record(launch) {
         failures.push(format!("gate_launch_record: {error}"));
     }
+    if let Some(detail) = shell_launcher_violation(launch) {
+        failures.push(format!("shell_program: {detail}"));
+    }
     failures
+}
+
+/// A Bash job on Windows must not run the WSL launcher from `System32`, which has no Git for
+/// Windows distribution behind it. The daemon never writes such a launch record; this is the
+/// wrapper-side guard for one written by another path.
+fn shell_launcher_violation(launch: &LaunchRecord) -> Option<String> {
+    if cfg!(windows)
+        && matches!(launch.shell, thala_domain::job::Shell::Bash)
+        && crate::launch::is_windows_system_launcher_path(Path::new(&launch.shell_program))
+    {
+        return Some(format!(
+            "Bash shell_program {} is a Windows system launcher, not a Git for Windows bash",
+            launch.shell_program
+        ));
+    }
+    None
 }
 
 /// Writes one diagnostic line for a config_invalid decision to the wrapper's stderr. The daemon

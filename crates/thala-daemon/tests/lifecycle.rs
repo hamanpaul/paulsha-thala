@@ -193,7 +193,8 @@ fn s11_12_daemon_startup_inventory_and_launch_quota_reread() {
         observed_unix: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
-            .as_secs(),
+            .as_secs()
+            .saturating_sub(60),
         login_failure_valid_until_unix: None,
     };
     let job = common::launch::install_ready_builder_fixture(

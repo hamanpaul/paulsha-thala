@@ -182,6 +182,34 @@ pub fn stop_daemon_and_read_stderr(child: &mut Child) -> String {
     stderr_text(child)
 }
 
+/// Owns a daemon that a test started. Dropping it kills and reaps the daemon. While the test is
+/// unwinding, the drop also prints the daemon's stderr to the test report first.
+pub struct DaemonProcess(Child);
+
+impl DaemonProcess {
+    pub fn new(child: Child) -> Self {
+        Self(child)
+    }
+
+    pub fn child(&mut self) -> &mut Child {
+        &mut self.0
+    }
+}
+
+impl Drop for DaemonProcess {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!(
+                "daemon stderr:\n{}",
+                stop_daemon_and_read_stderr(&mut self.0)
+            );
+            return;
+        }
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// Daemon-process environment that shortens the Core restart backoff for fixtures whose Core is a stub.
 ///
 /// `thala-core` is still an empty binary (WP10), so each spawned Core exits at once. With the

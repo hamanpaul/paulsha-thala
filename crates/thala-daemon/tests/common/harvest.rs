@@ -614,12 +614,13 @@ impl CoreHarvestFixture {
             &state_dir,
             &stderr_text,
             &|| identity_path.is_file(),
-            &mut || match child.try_wait().expect("probe Core startup") {
-                Some(status) => Some(format!(
-                    "Core exited before publishing identity: {status}\nCore stderr:\n{}",
-                    stderr_text()
-                )),
-                None => None,
+            &mut || {
+                child.try_wait().expect("probe Core startup").map(|status| {
+                    format!(
+                        "Core exited before publishing identity: {status}\nCore stderr:\n{}",
+                        stderr_text()
+                    )
+                })
             },
         )
         .unwrap_or_else(|message| panic!("{message}"));

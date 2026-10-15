@@ -1195,7 +1195,7 @@ mod tests {
         assert!(!restart_limit_reached(9));
         assert!(restart_limit_reached(10));
 
-        let now = Instant::now();
+        let now = Instant::now() + Duration::from_secs(3600);
         assert_eq!(
             restart_count_in_window(&[now - Duration::from_secs(601), now], now),
             1

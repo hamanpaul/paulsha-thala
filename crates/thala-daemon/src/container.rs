@@ -673,7 +673,7 @@ mod tests {
         assert_eq!(first_started.load(Ordering::Relaxed), 1);
         assert_eq!(duplicate_started.load(Ordering::Relaxed), 0);
 
-        state.pending.as_mut().unwrap().started = Instant::now() - PROBE_DEADLINE;
+        thread::sleep(PROBE_DEADLINE + Duration::from_millis(1));
         let timeout_tick_started_at = Instant::now();
         assert!(probe_tick_linux_with_state(0, false, &mut state, || {
             panic!("an in-flight timed-out probe must not be duplicated")

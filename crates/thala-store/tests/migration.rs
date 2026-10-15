@@ -282,7 +282,7 @@ fn v4_database_migrates_to_v5_preserving_rows() {
         .query_row("SELECT unit_kind FROM budgets LIMIT 1", [], |row| {
             row.get(0)
         })
-        .unwrap_or_else(|_| "job_units".to_owned());
+        .expect("legacy budget row receives the job_units default");
     assert_eq!(budget_unit, "job_units");
     assert_eq!(
         conn.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| {
@@ -302,11 +302,75 @@ fn migration_runner_rejects_database_newer_than_binary() {
 
     let error = migrate_with(&mut conn, MIGRATIONS, None)
         .expect_err("a v5 binary must refuse a v6 database");
-    assert!(error.to_string().contains("6"), "unexpected error: {error}");
+    assert!(matches!(
+        error,
+        StoreError::SchemaNewerThanBinary {
+            db: 6,
+            max_known: 5
+        }
+    ));
     assert_eq!(
         user_version(&conn),
         6,
         "refusal must not change the schema version"
+    );
+}
+
+#[test]
+fn migrate_with_seed_checks_foreign_keys_after_seed_and_rolls_back() {
+    let mut conn = Connection::open_in_memory().expect("raw in-memory connection");
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .expect("enable foreign keys");
+    let seed = |tx: &rusqlite::Transaction<'_>| -> Result<(), StoreError> {
+        tx.execute(
+            "INSERT INTO job_usage(job_id, attempt, agent_harness, agent_model, source,
+                                   input_tokens, output_tokens, cache_read_tokens,
+                                   cache_write_tokens, settled_units, recorded_seq)
+             VALUES ('missing-job', 1, 'codex', 'model-x', 'unobservable', 0, 0, 0, 0, 0, 1)",
+            [],
+        )?;
+        Ok(())
+    };
+
+    let error = migrate_with(&mut conn, MIGRATIONS, Some(&seed))
+        .expect_err("seed foreign-key violations must abort initialization");
+    assert!(matches!(
+        error,
+        StoreError::ForeignKeyCheck {
+            version: 5,
+            violations: 1
+        }
+    ));
+    assert_eq!(user_version(&conn), 0, "schema and seed roll back together");
+    assert!(names_of(&conn, "table").is_empty());
+    assert_eq!(
+        conn.pragma_query_value(None, "foreign_keys", |row| row.get::<_, i64>(0))
+            .expect("foreign keys remain enabled after rollback"),
+        1
+    );
+}
+
+#[test]
+fn migrate_with_seed_runs_when_no_migration_is_applied() {
+    let mut conn = Connection::open_in_memory().expect("raw in-memory connection");
+    migrate(&mut conn).expect("migrate to current version");
+    let seed = |tx: &rusqlite::Transaction<'_>| -> Result<(), StoreError> {
+        tx.execute(
+            "INSERT INTO volume_identity(singleton, volume_set_key, created_unix)
+             VALUES (1, 'unexpected-reseed', 1)",
+            [],
+        )?;
+        Ok(())
+    };
+
+    migrate_with(&mut conn, MIGRATIONS, Some(&seed))
+        .expect("seed callback runs in the migration transaction even at current version");
+    assert_eq!(user_version(&conn), 5);
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM volume_identity", [], |row| row
+            .get::<_, i64>(0))
+            .expect("read volume identity"),
+        1
     );
 }
 

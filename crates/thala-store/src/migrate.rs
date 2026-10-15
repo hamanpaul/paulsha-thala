@@ -21,10 +21,11 @@ pub fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
     migrate_with(conn, MIGRATIONS, None)
 }
 
-/// 以指定的 migration 清單套用；可在同一交易提交前插入初始化資料。
+/// 以指定的 migration 清單套用；可在同一交易提交前執行 seed 或 guard。
 ///
 /// `migrations` 必須依版本號遞增；版本號 ≤ 目前 `user_version` 的檔案略過。
-/// `seed` 只在 migration 交易內呼叫，且失敗時 migrations 與 seed 一併 rollback。
+/// `seed` 在交易內、所有 migration 之後執行一次，即使沒有新 migration 也會執行；失敗或留下外鍵違反時，
+/// migrations 與 seed 一併 rollback。`--init` 只接受尚未初始化的資料庫，因此其 seed 必定與 0001～0005 同交易。
 #[allow(clippy::type_complexity)]
 pub fn migrate_with(
     conn: &mut Connection,
@@ -90,6 +91,14 @@ fn apply_migrations(
         }
         if let Some(seed) = seed {
             seed(tx)?;
+            let violations = foreign_key_violations(tx)?;
+            if violations != 0 {
+                let version: u32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+                return Err(StoreError::ForeignKeyCheck {
+                    version,
+                    violations,
+                });
+            }
         }
         Ok(())
     })

@@ -189,26 +189,47 @@ pub fn open_for_migration(
     seed: Option<&dyn Fn(&rusqlite::Transaction<'_>) -> Result<(), StoreError>>,
 ) -> Result<StoreConnectionReceipt, StoreError> {
     let maintenance_lock = lock_maintenance_shared(path)?;
-    let connection = Connection::open_with_flags(
-        path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
-            | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
-            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    configure(&connection, true)?;
-
-    let before: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
     let max_known = MIGRATIONS
         .iter()
         .map(|(version, _)| *version)
         .max()
         .unwrap_or(0);
+    let database_exists = match fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => {
+            return Err(StoreError::InvalidData(format!(
+                "無法檢查資料庫路徑：{error}"
+            )))
+        }
+    };
+    if !database_exists && guard.is_some() {
+        return Err(StoreError::SchemaNeedsMigration {
+            db: 0,
+            required: max_known,
+        });
+    }
+
+    let mut flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    if !database_exists {
+        flags |= rusqlite::OpenFlags::SQLITE_OPEN_CREATE;
+    }
+    let connection = Connection::open_with_flags(path, flags)?;
+    let before: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if before > max_known {
+        return Err(StoreError::SchemaNewerThanBinary {
+            db: before,
+            max_known,
+        });
+    }
     if guard.is_none() && before != 0 {
         return Err(StoreError::SchemaNeedsMigration {
             db: before,
             required: max_known,
         });
     }
+    configure(&connection, true)?;
 
     let guard_and_seed = |tx: &rusqlite::Transaction<'_>| -> Result<(), StoreError> {
         if let Some(promotion_id) = guard {
@@ -387,14 +408,9 @@ fn lock_maintenance_shared(path: &Path) -> Result<File, StoreError> {
 fn open_maintenance_lock(database: &Path) -> Result<File, StoreError> {
     let lock_path = maintenance_path(database);
     let database_metadata = fs::metadata(database).ok();
-    #[cfg(unix)]
-    let is_root = {
-        use std::os::unix::fs::MetadataExt;
-        fs::metadata("/proc/self")
-            .map(|metadata| metadata.uid() == 0)
-            .unwrap_or(false)
-    };
-    #[cfg(not(unix))]
+    #[cfg(target_os = "linux")]
+    let is_root = effective_uid().map_err(lock_file_error)? == 0;
+    #[cfg(not(target_os = "linux"))]
     let is_root = false;
 
     if is_root && database_metadata.is_none() {
@@ -471,8 +487,7 @@ fn open_lock_file(path: &Path, create_new: bool) -> io::Result<File> {
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
-        #[cfg(target_os = "linux")]
-        options.custom_flags(0o400000);
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
     }
     #[cfg(windows)]
     {
@@ -484,6 +499,28 @@ fn open_lock_file(path: &Path, create_new: bool) -> io::Result<File> {
 
 fn lock_file_error(error: io::Error) -> StoreError {
     StoreError::MaintenanceLockInvalid(error.to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn effective_uid() -> io::Result<u32> {
+    let status = fs::read_to_string("/proc/self/status")?;
+    effective_uid_from_status(&status).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "無法從 /proc/self/status 的 Uid 行解析 euid",
+        )
+    })
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn effective_uid_from_status(status: &str) -> Option<u32> {
+    status.lines().find_map(|line| {
+        let values = line
+            .strip_prefix("Uid:")?
+            .split_whitespace()
+            .collect::<Vec<_>>();
+        values.get(1)?.parse().ok()
+    })
 }
 
 #[cfg(unix)]
@@ -530,4 +567,29 @@ fn assert_foreign_keys_enabled(conn: &Connection) -> Result<(), StoreError> {
         return Err(StoreError::ForeignKeysDisabled);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::effective_uid_from_status;
+
+    #[test]
+    fn effective_uid_parser_uses_the_second_uid_column() {
+        let status = "Name:\ttest\nUid:\t1000\t0\t0\t0\nGid:\t1000\t1000\t1000\t1000\n";
+        assert_eq!(effective_uid_from_status(status), Some(0));
+        assert_eq!(
+            effective_uid_from_status("Uid:\t1000\t1000\t1000\t1000\n"),
+            Some(1000)
+        );
+    }
+
+    #[test]
+    fn effective_uid_parser_rejects_missing_or_malformed_uid_lines() {
+        assert_eq!(effective_uid_from_status("Name:\ttest\n"), None);
+        assert_eq!(effective_uid_from_status("Uid:\t1000\n"), None);
+        assert_eq!(
+            effective_uid_from_status("Uid:\t1000\troot\t1000\t1000"),
+            None
+        );
+    }
 }

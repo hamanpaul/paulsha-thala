@@ -1085,6 +1085,116 @@ fn m4_release_promotion_restored_from_backup_is_the_only_terminal_rewrite() {
 }
 
 #[test]
+fn m4_release_promotion_transition_matrix_matches_contract() {
+    let allowed_edges = [
+        ("requested", "waiting_drain"),
+        ("requested", "backed_up"),
+        ("requested", "switched"),
+        ("requested", "refused"),
+        ("waiting_drain", "backed_up"),
+        ("waiting_drain", "switched"),
+        ("waiting_drain", "refused"),
+        ("backed_up", "switched"),
+        ("backed_up", "rolling_back"),
+        ("backed_up", "refused"),
+        ("switched", "healthy"),
+        ("switched", "rolling_back"),
+        ("healthy", "rolling_back"),
+        ("rolling_back", "rolled_back"),
+    ];
+    for (from, to) in allowed_edges {
+        let conn = seeded();
+        conn.execute_batch(
+            "INSERT INTO release_records(release_id, manifest_json, binary_sha256, installed_seq)
+             VALUES ('release-matrix', '{}', 'sha-matrix', 20);",
+        )
+        .expect("release setup");
+        conn.execute(
+            "INSERT INTO release_promotions(promotion_id, to_release, approved_sha256, origin,
+                                            state, requested_seq, updated_seq)
+             VALUES ('promotion-matrix', 'release-matrix', 'sha-matrix', 'test', ?1, 20, 20)",
+            [from],
+        )
+        .expect("promotion setup");
+        conn.execute(
+            "UPDATE release_promotions SET state = ?1, updated_seq = 21
+             WHERE promotion_id = 'promotion-matrix'",
+            [to],
+        )
+        .unwrap_or_else(|error| panic!("allowed release promotion edge {from} -> {to}: {error}"));
+    }
+
+    for from in [
+        "requested",
+        "waiting_drain",
+        "backed_up",
+        "switched",
+        "healthy",
+        "rolling_back",
+    ] {
+        let conn = seeded();
+        conn.execute_batch(
+            "INSERT INTO release_records(release_id, manifest_json, binary_sha256, installed_seq)
+             VALUES ('release-restore-matrix', '{}', 'sha-restore', 20);",
+        )
+        .expect("release setup");
+        conn.execute(
+            "INSERT INTO release_promotions(promotion_id, to_release, approved_sha256, origin,
+                                            state, requested_seq, updated_seq)
+             VALUES ('promotion-restore-matrix', 'release-restore-matrix', 'sha-restore',
+                     'test', ?1, 20, 20)",
+            [from],
+        )
+        .expect("promotion setup");
+        conn.execute(
+            "UPDATE release_promotions SET state = 'rolled_back', reason = 'restored_from_backup',
+                                           updated_seq = 21
+             WHERE promotion_id = 'promotion-restore-matrix'",
+            [],
+        )
+        .unwrap_or_else(|error| panic!("restore rewrite from {from}: {error}"));
+    }
+
+    let states = [
+        "requested",
+        "waiting_drain",
+        "backed_up",
+        "switched",
+        "healthy",
+        "rolling_back",
+        "rolled_back",
+        "refused",
+    ];
+    for terminal in ["rolled_back", "refused"] {
+        for next in states.into_iter().filter(|next| *next != terminal) {
+            let conn = seeded();
+            conn.execute_batch(
+                "INSERT INTO release_records(release_id, manifest_json, binary_sha256, installed_seq)
+                 VALUES ('release-terminal-matrix', '{}', 'sha-terminal', 20);",
+            )
+            .expect("release setup");
+            conn.execute(
+                "INSERT INTO release_promotions(promotion_id, to_release, approved_sha256, origin,
+                                                state, requested_seq, updated_seq)
+                 VALUES ('promotion-terminal-matrix', 'release-terminal-matrix', 'sha-terminal',
+                         'test', ?1, 20, 20)",
+                [terminal],
+            )
+            .expect("terminal promotion setup");
+            let reason = (next == "rolled_back").then_some("restored_from_backup");
+            let error = conn
+                .execute(
+                    "UPDATE release_promotions SET state = ?1, reason = ?2, updated_seq = 21
+                     WHERE promotion_id = 'promotion-terminal-matrix'",
+                    rusqlite::params![next, reason],
+                )
+                .unwrap_err();
+            assert_constraint(&error, "M4: release promotion state 只能依序前進");
+        }
+    }
+}
+
+#[test]
 fn cases_cover_every_update_or_delete_trigger_exactly_once() {
     let mut seen: Vec<&str> = CASES
         .iter()

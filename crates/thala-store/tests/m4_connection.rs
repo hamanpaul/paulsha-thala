@@ -120,6 +120,49 @@ fn s17c_9_store_refuses_newer_schema() {
 }
 
 #[test]
+fn open_for_migration_without_guard_refuses_newer_schema() {
+    let directory = tempdir().expect("temporary directory");
+    let path = db_path(directory.path());
+    create_database(&path, MIGRATIONS);
+    let conn = Connection::open(&path).expect("mark fixture newer");
+    conn.pragma_update(None, "user_version", 6).expect("set v6");
+    drop(conn);
+
+    let error = open_for_migration(&path, None, None)
+        .expect_err("init entry must refuse an initialized newer schema");
+    assert!(matches!(
+        error,
+        StoreError::SchemaNewerThanBinary {
+            db: 6,
+            max_known: 5
+        }
+    ));
+    let conn = Connection::open(&path).expect("inspect database after refusal");
+    assert_eq!(
+        conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+            .unwrap(),
+        6
+    );
+}
+
+#[test]
+fn rejected_migration_guard_does_not_create_a_missing_database() {
+    let directory = tempdir().expect("temporary directory");
+    let path = db_path(directory.path());
+
+    let error = open_for_migration(&path, Some("missing-promotion"), None)
+        .expect_err("guarded migration requires an existing database");
+    assert!(matches!(
+        error,
+        StoreError::MaintenanceLockInvalid(_) | StoreError::SchemaNeedsMigration { .. }
+    ));
+    assert!(
+        !path.exists(),
+        "rejected guard must not leave an empty database"
+    );
+}
+
+#[test]
 fn open_for_migration_guard_rejects_non_switched_state() {
     for state in ["requested", "waiting_drain", "backed_up", "healthy"] {
         let directory = tempdir().expect("temporary directory");
@@ -166,7 +209,14 @@ fn s17c_9_every_store_open_entry_takes_maintenance_lock_first() {
     let directory = tempdir().expect("temporary directory");
     let path = db_path(directory.path());
     create_database(&path, MIGRATIONS);
-    let lock_path = maintenance_path(&path);
+    let blocked_path = directory.path().join("newer.db");
+    create_database(&blocked_path, MIGRATIONS);
+    let newer = Connection::open(&blocked_path).expect("mark blocked fixture newer");
+    newer
+        .pragma_update(None, "user_version", 6)
+        .expect("set blocked fixture v6");
+    drop(newer);
+    let lock_path = maintenance_path(&blocked_path);
     let lock = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -182,14 +232,12 @@ fn s17c_9_every_store_open_entry_takes_maintenance_lock_first() {
     }
     lock.try_lock().expect("hold exclusive maintenance lock");
 
-    let read_path = path.clone();
+    let read_path = blocked_path.clone();
     let read = std::thread::spawn(move || open_checked(&read_path, &V5_RANGE, false));
-    let write_path = path.clone();
+    let write_path = blocked_path.clone();
     let write = std::thread::spawn(move || open_checked(&write_path, &V5_RANGE, true));
-    let migration_path = path.clone();
-    let migration = std::thread::spawn(move || {
-        open_for_migration(&migration_path, Some("promotion-test"), None)
-    });
+    let migration_path = blocked_path.clone();
+    let migration = std::thread::spawn(move || open_for_migration(&migration_path, None, None));
     for result in [
         read.join().unwrap(),
         write.join().unwrap(),
@@ -198,8 +246,8 @@ fn s17c_9_every_store_open_entry_takes_maintenance_lock_first() {
         assert!(matches!(result, Err(StoreError::MaintenanceInProgress)));
     }
     assert!(
-        !PathBuf::from(format!("{}-wal", path.display())).exists()
-            && !PathBuf::from(format!("{}-shm", path.display())).exists(),
+        !PathBuf::from(format!("{}-wal", blocked_path.display())).exists()
+            && !PathBuf::from(format!("{}-shm", blocked_path.display())).exists(),
         "a lock-blocked entry must not open SQLite"
     );
     assert_eq!(BUSY_TIMEOUT_MS, 5000);
@@ -251,6 +299,10 @@ fn maintenance_lock_rejects_symlinks_and_non_regular_files() {
         open_checked(&path, &V5_RANGE, false),
         Err(StoreError::MaintenanceLockInvalid(_))
     ));
+    assert!(matches!(
+        try_lock_maintenance_exclusive(&path),
+        Err(StoreError::MaintenanceLockInvalid(_))
+    ));
     assert_eq!(fs::read_to_string(&target).unwrap(), "preserve target");
 
     fs::remove_file(&lock_path).expect("remove symlink");
@@ -259,6 +311,57 @@ fn maintenance_lock_rejects_symlinks_and_non_regular_files() {
         open_checked(&path, &V5_RANGE, false),
         Err(StoreError::MaintenanceLockInvalid(_))
     ));
+}
+
+#[test]
+fn open_for_restore_is_writable_without_migrating_or_taking_a_shared_lock() {
+    let directory = tempdir().expect("temporary directory");
+    let path = db_path(directory.path());
+    create_database(&path, MIGRATIONS);
+    let marker = Connection::open(&path).expect("mark database version");
+    marker
+        .pragma_update(None, "user_version", 4)
+        .expect("mark v4 without changing fixture schema");
+    drop(marker);
+
+    let lock = try_lock_maintenance_exclusive(&path).expect("take maintenance exclusive lock");
+    let conn = open_for_restore(&path, &lock).expect("restore entry accepts its exclusive lock");
+    assert_eq!(
+        conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+            .unwrap(),
+        4,
+        "restore entry does not migrate"
+    );
+    conn.execute(
+        "INSERT INTO forge_etags(object_key, last_response, fetched_unix)
+         VALUES ('restore-write', '{}', 1)",
+        [],
+    )
+    .expect("restore entry is writable");
+    assert!(matches!(
+        open_checked(&path, &V5_RANGE, false),
+        Err(StoreError::MaintenanceInProgress)
+    ));
+
+    drop(conn);
+    drop(lock);
+    let inspect = Connection::open(&path).expect("inspect restored database");
+    assert_eq!(
+        inspect
+            .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+            .unwrap(),
+        4
+    );
+    assert_eq!(
+        inspect
+            .query_row(
+                "SELECT count(*) FROM forge_etags WHERE object_key = 'restore-write'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+        1
+    );
 }
 
 #[test]
@@ -303,7 +406,17 @@ fn maintenance_lock_has_database_owner_and_private_mode() {
 fn root_lock_creation_matches_database_owner_and_requires_existing_database() {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-    if fs::metadata("/proc/self").unwrap().uid() != 0 {
+    let effective_uid = fs::read_to_string("/proc/self/status")
+        .expect("read process status")
+        .lines()
+        .find_map(|line| {
+            let mut fields = line.split_whitespace();
+            (fields.next()? == "Uid:")
+                .then(|| fields.nth(1)?.parse::<u32>().ok())
+                .flatten()
+        })
+        .expect("parse effective uid from Uid status line");
+    if effective_uid != 0 {
         return;
     }
 

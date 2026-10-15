@@ -585,8 +585,23 @@ fn s8_2_dispatch_launch_argv_excludes_prompt_content_and_prompt_path() {
         assert!(!argv.iter().any(|argument| argument == prompt));
         assert!(!argv.iter().any(|argument| argument == &prompt_file));
         let model = table.models.first().unwrap();
+        let skill_mount = runtime
+            .root
+            .path()
+            .join("skill-mounts/job-test")
+            .to_string_lossy()
+            .into_owned();
         let expected = match table.harness {
-            HarnessKind::Codex => vec!["exec", "--json", "-m", model, "--skip-git-repo-check", "-"],
+            HarnessKind::Codex => vec![
+                "exec",
+                "--json",
+                "-m",
+                model,
+                "--skip-git-repo-check",
+                "--sandbox",
+                "workspace-write",
+                "-",
+            ],
             HarnessKind::Claude => vec![
                 "-p",
                 "--model",
@@ -594,6 +609,10 @@ fn s8_2_dispatch_launch_argv_excludes_prompt_content_and_prompt_path() {
                 "--output-format",
                 "stream-json",
                 "--verbose",
+                "--permission-mode",
+                "acceptEdits",
+                "--add-dir",
+                skill_mount.as_str(),
             ],
             HarnessKind::Agy => unreachable!("agy cannot dispatch"),
         };
@@ -1852,5 +1871,36 @@ fn harness_name(harness: HarnessKind) -> &'static str {
         HarnessKind::Codex => "codex",
         HarnessKind::Claude => "claude",
         HarnessKind::Agy => "agy",
+    }
+}
+
+#[test]
+fn e4_shipped_codex_and_claude_declare_materialized_skills_and_permission_flags() {
+    for table in harness_tables().unwrap() {
+        match table.harness {
+            HarnessKind::Codex => {
+                assert_eq!(table.skill_support, SkillSupport::MaterializedDirectory);
+                assert!(table.skill_usage_reporting);
+                assert!(table
+                    .launch_argv
+                    .windows(2)
+                    .any(|pair| pair == ["--sandbox", "workspace-write"]));
+            }
+            HarnessKind::Claude => {
+                assert_eq!(table.skill_support, SkillSupport::MaterializedDirectory);
+                assert!(table.skill_usage_reporting);
+                assert!(table
+                    .launch_argv
+                    .windows(2)
+                    .any(|pair| pair == ["--permission-mode", "acceptEdits"]));
+                assert!(table
+                    .launch_argv
+                    .windows(2)
+                    .any(|pair| pair == ["--add-dir", "{skills}"]));
+            }
+            HarnessKind::Agy => {
+                assert!(!table.dispatch_enabled);
+            }
+        }
     }
 }

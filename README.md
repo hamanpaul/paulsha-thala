@@ -85,6 +85,7 @@ target/debug/thala-daemon --config "$HOME/.config/thala/daemon.json"
 }
 ```
 
+- `harness_tables`（出貨表）：codex、claude 的 `skill_support` 為 `materialized_directory`、`skill_usage_reporting` 為 `true`（E4 實機 2026-10-15 查明）。`launch_argv` 含實跑必要的權限旗標：codex `--sandbox workspace-write`；claude `--permission-mode acceptEdits --add-dir {skills}`（`{skills}` 為 job 的 skill 掛載目錄）。無這些旗標時 harness 無法寫入 `payload.json`。agy 不派工，表不變。
 - `same_uid_execution_enabled`：`false` 時 daemon 只觀察、不派工。設為 `true` 後，還需每個 claim 的授權明確 opt-in（`same_uid_opt_in`），兩者皆為真才派工（§6.9.2）。
 - `persona_uids`、`core_uid`：Linux root 的 UID 分離模式才需要；留空時不進入該模式。
 - 數值：`job_timeout_secs`（planner 900、builder 3600、reviewer 1800）、`gate_timeout_secs`（3600）、`worktree_capacity`（預設 8）與 `tick_interval_ms`（預設 1000）依規格；其餘數值為示例。
@@ -96,6 +97,8 @@ target/debug/thala-daemon --config "$HOME/.config/thala/daemon.json"
 | 子命令 | 說明 | 主要參數 |
 |---|---|---|
 | `submit` | 提交 claim 或修訂 spec／授權 | `--file <PATH>`（SubmitRecord JSON）、`--revise-spec <CLAIM>`、`--revise-authorization <CLAIM>` |
+
+`retry_limit`（authorization 欄）為允許的 attempt 總數（含首次）；0 表示該 stage 不可執行（不得派工）。
 | `status` | 讀取 status | `--claim <CLAIM>` |
 | `decide` | 回答目前開放的問題 | `--claim <CLAIM>`、`--question <INDEX>`、`--answer <PATH>`（AnswerRecord JSON）；三者皆必填 |
 | `cancel` | 結案並要求 daemon 取消執行中的 job | `<CLAIM>`（必填）、`--reason <TEXT>`（必填） |
@@ -117,7 +120,7 @@ cargo test -p thala-domain --test naming_lint
 
 ### 已知限制
 
-- M3 尚未出關；E4 真實 harness 證據與 E8 第 4 項 Thala usage 未完成，M3 只以 fake harness 驗證，真 harness 由 M4 首次實跑時補（見 `docs/m3-exit-report.md`）。
+- M3 判定出關（Linux 實機；Windows 真 harness 與容器內實跑屬 M4，見 `docs/m3-exit-report.md`）。E4 已於 2026-10-15 以 Linux 實機 job 取得證據（codex、claude 各一組）。
 - store 寫入遇 busy 採無進度期限：連續 120 秒無任何提交才回 BUSY，總上限 600 秒（規格 §5.4）（WP10 已合併，實作即此行為）。
 - `runtime_root` 由 `runtime.lock` 限定單一 daemon。
 - root 執行但 git 布局不合格時退回同 UID 模式，doctor 寫 `UidSeparationUnavailable`，但未指出具體原因。

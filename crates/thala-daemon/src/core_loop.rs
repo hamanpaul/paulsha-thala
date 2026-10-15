@@ -372,6 +372,11 @@ fn run_tick(
 ) -> io::Result<()> {
     let now = unix_now();
     let open_claims = thala_store::facts::load_open_claims(connection).map_err(store_error)?;
+    // A claim that closed no longer needs its unreadable-tip state; dropping it here keeps the
+    // set bounded by open claims and lets a reopened-then-unreadable claim print again.
+    target_tips
+        .unreadable
+        .retain(|id| open_claims.iter().any(|claim| &claim.id == id));
     for claim in &open_claims {
         if stop_requested(&config.paths.state_dir) {
             return Ok(());

@@ -4,10 +4,10 @@
 
 ## 0. 判定與摘要
 
-- **判定：未出關（維持）。** E4 真實 harness 證據未取得，M3 出關仍待 E4。E8 已完成（Linux 實機；Windows 以 CI 固定副本為證）：2026-10-15 於 owner canonical store 完成 §9.7 (2)(3) 實機驗收（見 §3）；E3 已於 WP13 合併後交付（§1）。2026-10-15 補記：E4 門檻依規格 §14.1 第 53 項（fail-closed：每個 `dispatch_enabled` harness 須有真實環境證據）維持，不以計畫 M1 非目標「不跑真 agent」（L2061 屬 M1 列）放寬。
+- **判定：出關（Linux 實機；Windows 真 harness 與容器內實跑屬 M4）。** 依本文件既有準則逐項重判，E1～E8 皆成立：E4 於 2026-10-15 取得 codex、claude 各一組 Linux 實機真實 job 證據（§5）；E8 實機驗收同日完成（§3）；E3 於 WP13 合併後交付（§1）。E4 的 M4 項目（Windows 真 harness、容器內實跑）不在本判定範圍，列於 §8。E1 的附錄 A.6 `_core_half` 兩項仍未找到同名測試（§9 待確認），此為 owner 覆核時需一併確認的殘餘項，不影響本次判定依據。2026-10-15 E4 門檻（§14.1 第 53 項，fail-closed：每個 `dispatch_enabled` harness 須有真實環境證據）以實機證據滿足，未放寬。
 - **已合併（依 merge 歷史）**：WP0（`m3-skeleton`）、WP1（`m3-domain-types`）、WP2（`m3-store-schema-0004`）、WP3（`m3-windows-spike`；第一備援由 `m3-windows-job-fallback` 實作）、WP4（`m3-store-api`）、WP5（`m3-git-adapter-ext`）、WP6（`m3-daemon-platform`）、WP7（`m3-launch-rediscover-cancel`）及其後續包（`m3-wp7-followup`，2026-10-14 合併）、WP8（`m3-agent-discovery`）、WP9（`m3-skill-scan`）、WP10（`m3-core-loop-harvest`，`m3-wp10-merge`，2026-10-14 合併，merge `6042265`）、WP11（`m3-monitor-transport`）、WP12a（`m3-worktree-create`）、WP12b（`m3-wp12b-merge`，merge `deff0de`，2026-10-14）。
 - **已合併**：WP13（`m3-wp13-merge`，合併 commit `235c88f`，2026-10-14；CLI 與 doctor）。WP12b 已於 2026-10-14 合併（原分支 `wt/m3-core/m3-worktree-cleanup`，commit `3030618`）。WP7 後續包 `m3-wp7-followup` 已於 2026-10-14 合併（§7 第 1 項）。
-- **阻擋項**：（1）E4 真實 harness 證據（M4 首次實跑補證，或 owner 裁決門檻）；（2）feature 最終 CI 已完成：`795c9ab`（WP13 合併＋F-PT1 測試修）run 38597784992 與 `b895612`（E8 thala-usage 合併，crates 只增測試 fixture）run 38667499429 皆 Linux＋Windows 全綠（§9）。原阻擋項「E8 實機驗收紀錄」已於 2026-10-15 解除（§3）。
+- **阻擋項**：無（E4 實機證據已於 2026-10-15 取得，見 §5）。feature 最終 CI：本輪 E4 出貨表與 exit report 提交合併後待填（§9）。
 - **附錄 A 核對（第二輪）**：原列 52 項為改名 9、待合併分支上已存在 40、併入他測試 1、真缺 2（A.3-2、A.3-3）。另 #1302 UID 版 (b) 斷言為 WP6 已合併範圍的真缺（A.3-1）。與唯讀核對者結論相比，已合併 WP 的真缺由 2 項減為 1 項：Windows sigterm 測試經 grep 確認存在，僅需改名（規格 §12.3 E1 已更新）。2026-10-14 補記：A.3-1 已由 `m3-wp7-followup` 解決，已合併 WP 的真缺為 0 項。
 
 - **2026-10-15 補記（thala-usage 交付）**：E8 第 4 項 `thala-usage` 已交付（清單、固定副本與 digest 已驗，§3）。E4 曾考慮改列為 M3 非目標；經核對，「不跑真 agent」是計畫 M1 列的非目標（L2061），M3 列的非目標只有 pi production fallback、container production deployment 與遠端主機，且規格 §14.1 第 53 項與 §9.6／§9.7 明定 E4 須每個 `dispatch_enabled` harness 的真實環境證據，因此 E4 維持未完成，待真 harness 首跑（M4 容器內）補證或 owner 裁決門檻。§0 判定句因此維持「未出關」。
@@ -20,7 +20,7 @@
 | E1 Core／daemon 重啟可重接；輸出不依賴 parent | 25 項，例：`c8_a_core_kill_reattaches_same_attempt_same_generation`、`c8_b_daemon_sigkill_rediscovers_by_durable_identity`、`s11_5_logs_survive_launcher_death` | 25／25 | 已交付（WP6、WP7（stub Core 版）、WP10（真 Core 版））。WP10 原缺 4 項於合併後存在（附錄 A.2）。附錄 A.6 的 `_core_half` 兩項 daemon 半邊仍未找到，列為待確認（§9）。 | WP6：https://github.com/hamanpaul/paulsha-thala/actions/runs/38171637701　WP7：https://github.com/hamanpaul/paulsha-thala/actions/runs/38340594964　WP10：r12 https://github.com/hamanpaul/paulsha-thala/actions/runs/38559174870（兩平台全綠，合併依據）；r11 https://github.com/hamanpaul/paulsha-thala/actions/runs/38553247209（兩平台全綠）；r13 https://github.com/hamanpaul/paulsha-thala/actions/runs/38561253868（Windows 綠、Linux 敗於 test-support clippy，590d14c 修）；r14 https://github.com/hamanpaul/paulsha-thala/actions/runs/38565162777（Linux 綠、Windows 僅敗已知間歇 s11_12_daemon_startup_inventory） |
 | E2 model mismatch hard fail；provider 故障不拖垮無依賴 claim | 13 項，例：`c5_observed_model_mismatch_is_contract_violation`、`c6_executor_config_corruption_blocks_only_dependent_claim` | 13／13 | 已交付（WP8 adapter 層、WP10 Core 層）。WP10 原缺 10 項與 `c6_missing_cli_marks_doctor_other_harness_continues`（附錄 A.3-2）於合併後存在。Windows 間歇 `c6_1` 見附錄 A.6。 | WP8（adapter 層）：https://github.com/hamanpaul/paulsha-thala/actions/runs/38195771069　WP1 無 merge 列，見 §9 feature 最終 CI　WP10：r12 https://github.com/hamanpaul/paulsha-thala/actions/runs/38559174870（兩平台全綠）；r11 https://github.com/hamanpaul/paulsha-thala/actions/runs/38553247209；r13 https://github.com/hamanpaul/paulsha-thala/actions/runs/38561253868；r14 https://github.com/hamanpaul/paulsha-thala/actions/runs/38565162777 |
 | E3 `thala status` 的 agent／model 與實際可用性一致；discovery 0 付費呼叫 | 12 項＋`s17_2_*`八列，例：`s11_12_status_agents_equal_availability_table`、`s11_12_zero_paid_calls_argv_subset_of_command_table` | 12／12 | **已交付**（WP8 函式層；WP13 CLI 層於 `m3-wp13-merge` 合併）。WP13 原缺 2 項（`s11_12_declared_model_without_observation_is_labelled_unverified`、`s11_12_stuck_harness_does_not_delay_status_cancel_or_other_launch`）於合併後存在（附錄 A.2）。實機 `thala status` 輸出未在 M3 驗收（§5）。 | WP8：https://github.com/hamanpaul/paulsha-thala/actions/runs/38195771069　WP13：r10 https://github.com/hamanpaul/paulsha-thala/actions/runs/38588044899（兩平台全綠，一次性分支最終）；r8 https://github.com/hamanpaul/paulsha-thala/actions/runs/38573899593（Windows 全綠、Linux 因 runner 磁碟失敗）；r7 https://github.com/hamanpaul/paulsha-thala/actions/runs/38571431947（Windows 全綠、Linux 因 runner 磁碟失敗） |
-| E4 skill 清單正確；新增 skill 後下一 job 不重啟即可見；每 job 有實際 skill 使用紀錄 | 14 項，例：`s9_6_1_status_skill_list_equals_directory`、`s9_4_excluded_files_never_materialized`；另需真實 harness 證據 | 13／14（fake 管線） | **未完成（維持）**。fake 管線 13／14 項存在（附錄 A.2；1 項併入他測試不另計，附錄 A.4）；真實 harness 證據 0 項（§5）。依 spec §9.6 L2834 與 §9.7 的 E4 門檻（fail-closed），每個 `dispatch_enabled` harness 須有真實 job 證據，任一缺項即不得宣稱出關。曾由 coordinator 指示改列為「M3 非目標」，依據引用的「計畫 L2061」經核對不存在：`docs/m3-spec.md` 無該非目標文字；`docs/m2-spec.md` L140「不跑真 agent」列為 M2 非目標並明示 M3+ 承接，與 M3 出關無關。故本次不改判，待 owner 裁決門檻或 M4 補證。 | WP9（fake 管線）：https://github.com/hamanpaul/paulsha-thala/actions/runs/38197388981　WP10（fake 管線）：r12 https://github.com/hamanpaul/paulsha-thala/actions/runs/38559174870　真實證據：M3 未執行實機驗收，交 M4 |
+| E4 skill 清單正確；新增 skill 後下一 job 不重啟即可見；每 job 有實際 skill 使用紀錄 | 14 項，例：`s9_6_1_status_skill_list_equals_directory`、`s9_4_excluded_files_never_materialized`；另需真實 harness 證據 | 13／14（fake 管線）；真實 harness 證據 2 組（codex、claude，各一組真實 job，見 §5） | **已完成（Linux 實機）**。codex（`j-6e8b441663975b93@1`）與 claude（`j-54970347a9887a3f@1`）各一組，五項逐一對應見 §5；claude 首次嘗試（`j-a5da93b20707898a@1`）因 job HOME 位於 `.claude/` 目錄下被 Claude Code 拒寫而 contract_violation，已處置（§5）。fake 管線 13／14 項存在（附錄 A.2；1 項併入他測試不另計，附錄 A.4）。Windows 真 harness 未執行，列 M4。 | WP9（fake 管線）：https://github.com/hamanpaul/paulsha-thala/actions/runs/38197388981　WP10（fake 管線）：r12 https://github.com/hamanpaul/paulsha-thala/actions/runs/38559174870　真實證據：2026-10-15，Linux／WSL2，明細見 §5 |
 | E5 Windows Job Object／Linux process group 行為 | 5 項（改名後）：`linux_s11_2_process_group_kill_reaches_grandchildren`、`linux_s11_2_setpgid_child_keeps_tree_alive_and_is_killed`、`linux_s11_2_daemon_pty_death_does_not_hup_detached_job`、`s11_2_windows_job_object_survives_daemon_exit_and_reopens_by_name`、`windows_s11_2_terminate_job_object_clears_child_tree` | 5／5 | 已存在於 HEAD。原列 `s11_2_linux_daemon_kill_does_not_hup_job`、`s11_2_windows_job_object_contains_grandchildren` 依核對改為上列名稱（附錄 A.1），【待確認】已解。Windows 側採第一備援（§2） | WP6：https://github.com/hamanpaul/paulsha-thala/actions/runs/38171637701　WP3 第一備援（Windows）：https://github.com/hamanpaul/paulsha-thala/actions/runs/38039298724 |
 | E6 Unix socket／Named Pipe query＋cursor 補漏 | 9 項（全部） | 9／9 | 已交付 | WP11：https://github.com/hamanpaul/paulsha-thala/actions/runs/38199019794 |
 | E7 builder 不能自行換 branch 或另開未登記 worktree | 6 項，例：`e7_uid_builder_cannot_write_refs_or_worktree_metadata`、`e7_builder_branch_switch_is_branch_mutation`、`e7_builder_unregistered_worktree_is_branch_mutation_and_isolated`、`e7_unregistered_worktree_isolated_before_harvest_still_branch_mutation`、`e7_builder_seed_metadata_edit_is_input_mutation`、`e7_readonly_job_detached_head_is_not_violation` | 6／6 | 已交付（WP12a 的 UID 布局、WP12b 的刪除序列與收取時一致判定）。6 項名稱於合併後 HEAD 皆存在；`linux_e7_uid_*` 為 root 測試（`#[ignore]`，由 CI root 步驟執行）。同 UID 模式為契約降級，E7 結論只到「收取時一致」（§6）。 | WP12a（UID 布局部分）：https://github.com/hamanpaul/paulsha-thala/actions/runs/38186192774　WP12b：r14 https://github.com/hamanpaul/paulsha-thala/actions/runs/38573889778（兩平台全綠，合併依據）；r13 https://github.com/hamanpaul/paulsha-thala/actions/runs/38569879534（Windows 首次全綠，Linux 因 runner 磁碟 ENOSPC 失敗） |
@@ -92,17 +92,33 @@
 | 11 | M1 對 Blocked 類失敗的過濾 | 不改 M1；M3 不合成 Blocked 類失敗，維持 M1 行為 | §14.5 第 11 項；§13.6 |
 | 12 | E4 真實 harness 出關門檻（Q-54） | 編排者暫定，待 owner 複核（fail-closed）。目前未滿足，E4 未完成 | §14.5 第 12 項；§12.3 E4 列 |
 
-## 5. E4 真實 harness 證據（未完成）
+## 5. E4 真實 harness 證據（已完成，Linux 實機）
 
-- 目前沒有任何 `dispatch_enabled` harness 在真實環境跑過真實 job。本文件不宣稱 E4 完成。未完成：M3 只以 fake harness 驗證，真 harness 由 M4 首次實跑時補。
-- 出貨表現況（`crates/thala-daemon/harness/*.json`）：codex、claude 的 `dispatch_enabled=true`，`skill_support=unknown`、`skill_usage_reporting=false`；agy 的 `dispatch_enabled=false`。依 §9.6，未查明的 skill 交付與使用回報能力使 required skill stage 不合格（fail-closed）。
-- 需補的證據，每個 `dispatch_enabled` harness 各一組：
-  1. 查明並寫入出貨表的 skill 交付方式與使用回報能力（`skill_support`、`skill_usage_reporting`）。
-  2. owner 實際環境中至少一個真實 job 的 skill 交付紀錄：materialized skill mount 的內容與 digest 與 pinned digest 相符。
-  3. 同一 job 的 skill 使用紀錄（`job_results.used_skills_json`，§9.6）。
-  4. 真實 job 的識別資料：job id 與 attempt、harness、observed model、時戳、terminal 與 run 紀錄。
-  5. `thala status` 的 skill 清單，以及新增 skill 後下一個 job 的可見性（WP10 真 Core 與 WP13 CLI 已合併；真實 harness 下的 status 輸出仍未取得）。
-- 假 harness 測試（`s9_6_1_*`、`s9_4_*` 等）只證明管線，不計入真實證據。
+2026-10-15，WSL2（Linux 6.6 WSL2 核心）、非 root、同 UID 模式（`same_uid_execution_enabled=true`，claim 授權 `same_uid_opt_in`，`isolation=same_uid_opt_in`）。二進位為 `7f8007f`（prompt Skills 段、collect 去除回報鍵、GitTargetTip 初始 seed）；之後的產品程式碼差異只有 `bd5a736` 的 GitTargetTip 每 tick 同步與本次的出貨表。harness 版本：codex-cli 0.161.0、Claude Code 2.1.300；`thala status` 兩個 harness 皆 `cli_present=true`、`login=logged_in`。
+
+**環境**：設定檔為暫存目錄內的設定，只有 `skills_root` 指向 owner 實際 canonical store（`$HOME/.agents/skills`，唯讀掃描）；`state_dir`、`state_db`、`runtime_root`、job HOME 等皆在暫存目錄。驗收後暫存目錄已依規定清除。帳號識別、nonce 與 process 識別未入 repo。
+
+**五項證據（每個 harness 一組）**：
+
+| 項目 | codex | claude |
+|---|---|---|
+| 出貨表值 | `materialized_directory`／`true`；`launch_argv` 含 `--sandbox workspace-write` | `materialized_directory`／`true`；`launch_argv` 含 `--permission-mode acceptEdits --add-dir {skills}` |
+| materialized＝skills_after，且 `skill_list_digest` 等於 pinned 快照 | pinned `e310e208ded872cfb7e5d55f8f197a4c3915a38febccef230db3bf0d5b47a363`（seq 5）；skills_after 100＝pinned 100 | pinned `7442f46fa111ab102ee7e90078c54974dba74237a98f63b1f396ddaa80df1b8d`（探針加入後，seq 48）；skills_after 101＝pinned 101 |
+| `used_skills_json` | `[["thala-usage","d74a6ecf812285a5a84805890eb648f4555c6d84d7edebf87fb5503b70bd36ff"]]`；payload 頂層 `skill_usage_reported=true`；stdout 有 3 次對掛載目錄 `thala-usage/SKILL.md` 的 `command_execution`（讀檔） | `[["thala-usage","d74a6ecf812285a5a84805890eb648f4555c6d84d7edebf87fb5503b70bd36ff"]]`；`skill_usage_reported=true`；Read 工具讀取 SKILL.md 一次 |
+| job id／attempt／harness | `j-6e8b441663975b93`／1／codex（stage planning，persona planner） | `j-54970347a9887a3f`／1／claude（stage planning，persona planner） |
+| 選定／觀測 model | gpt-6-luna／gpt-6-luna | claude-sonnet-5-5／claude-sonnet-5-5 |
+| launched（UTC） | 2026-10-15 03:15:28Z | 2026-10-15 03:19:54Z |
+| exit／outcome | exit 0；`completed`／`applied` | exit 0；`completed`／`applied` |
+
+**`thala status` 與 skill 清單**：`thala status` 讀取 agent 清單（兩個 harness 皆 cli_present、logged_in，version 如上）與 skill 清單（canonical store 116 entry，Valid 100、Invalid 16；原因類別同 §3）。**探針驗證**：於 canonical store 暫時加入一個探針 skill，執行 `thala refresh --skills`（116→117 entry）後，下一個 claude job 的 pinned 清單 digest 由 `e310e208…` 變為 `7442f46f…`，掛載數 100→101 且含探針；即「新增 skill 後下一 job 不重啟即可見」成立。
+
+**claude 首次嘗試（`j-a5da93b20707898a@1`，失敗）**：Read 工具讀取 SKILL.md、Write 嘗試寫入 `payload.json`（內容正確），但 Claude Code 以「sensitive file」拒絕寫入，原因是 job HOME 位於 `.claude/` 目錄下；outcome `failed`／`contract_violation`，`used_skills=[]`。**處置**：將 job HOME 移至不含 `.claude` 路徑段的位置後重跑（即上表 `j-54970347a9887a3f@1`，completed）。這是部署約束而非產品缺陷，列為 M4 部署約束（§7 第 32 項），並已寫入規格 §14.6 m3-e4-prep-rulings (d)。
+
+**實跑中發現並修正的缺口**（皆為 `m3-e4-prep` 既有修正，本輪未再改產品邏輯）：(1) prompt 未交付 skill 掛載位置與回報格式（已修）；(2) 回報鍵與 Plan 的 `deny_unknown_fields` 互斥（已修）；(3) 生產無 GitTargetTip 寫入者，submit 後永遠受阻（已修：初始 seed，之後每 tick 同步）；(4) 出貨表 `skill_support`、`skill_usage_reporting` 與 `launch_argv` 權限旗標需依實證更新（本輪已更新，見 §14.6 m3-e4-prep-rulings (d)）。
+
+**二進位 commit**：實跑 binary 由 `7f8007f` 建置。之後的產品程式碼差異為：`bd5a736` 的 GitTargetTip 每 tick 同步；本次提交的出貨表、Core 對已結案 claim 釋放無法讀 tip 狀態（`TargetTipWatch.unreadable`）、測試 fixture 宣告對齊（見 §10）。
+
+假 harness 測試（`s9_6_1_*`、`s9_4_*` 等）只證明管線，不計入真實證據。
 
 ## 6. isolation level（§0.5-33）
 
@@ -144,6 +160,10 @@
 30. **decide 的 R 綁定**：`thala decide` 形狀預檢失敗退出碼 3 且不寫列；原樣帶問題所綁解決候選 R，CLI 無任何可改寫 R 的輸入（承接第 20 項；`m3-wp13-merge`）。
 31. **Windows 盤點環境失敗**：盤點環境建構失敗時 `refresh` 退出碼 4「盤點環境不可用」，daemon 定期盤點保留上次快照，不吞成空快照（`m3-wp13-merge`）。
 
+32. **E4 實跑部署約束（2026-10-15，§14.6 m3-e4-prep-rulings (d)）**：(a) job HOME 不得位於 `.claude/` 目錄下，Claude Code 視為敏感路徑拒寫（M4 部署時固定 job HOME 路徑）；(b) daemon 執行中若二進位被重建，`/proc/self/exe` 變為 (deleted)，wrapper spawn 得 ENOENT（M4 以固定 image 即免，本機實跑需使用固定副本）；(c) 執行中勿重建二進位。
+33. **`retry_limit` 語意**：為允許的 attempt 總數（含首次）；0 表示該 stage 不可執行（不得派工）。README 與 §10.7.2 submit 說明已註明（§14.6 m3-e4-prep-rulings (d)）。
+34. **repo 不比對（已接受風險）**：`tip()` 忽略 repo，submit 與同步皆不比對 `claim.repo`；M3 的 daemon 只服務 `repo_dir` 單一 repo（DaemonConfig 無 repo id）。M3 決定列為已接受風險（2026-10-15 Sonnet 複審，編排者裁決），多 repo 支援列 M4（§8 第 15 項）。
+
 ## 8. M4 交接項目（§14.6 標為 M4 者）
 
 1. submodule 基準：M3 對含 gitlink 的 worktree fail-closed，M4 再定 submodule 基準（`m3-wp5-r1-rulings` (a)）。
@@ -155,25 +175,30 @@
 7. 細粒度 scope 的機械判定，M4 再定（`m3-wp10-r1-rulings` (a)）。
 8. store 寫入上限的已知限制（停滯 120 秒、總上限 600 秒），M4 評估改為可延後重試的寫入工作（`m3-wp10-r7-rulings` (g)）。
 9. root 布局不合格的具體 doctor 原因與全新 repo 布局初始化，M4 thala-init（`m3-wp7-merge` (3)）。
-10. E4 真實 harness 證據（§5）未完成，M3 只以 fake harness 驗證，由 M4 首次實跑時補。
+10. E4 真實 harness 證據已於 2026-10-15 以 Linux 實機取得（§5）；Windows 真 harness 實跑仍屬 M4（第 13 項）。
 11. ship ref（`refs/thala/ship/<ship_candidate_id>`）回收需新 DDL 與操作型別（WP10 已知限制，見附錄 A.6）。
 12. Windows 間歇 `s11_12_daemon_startup_inventory`（WP7／WP8 測試，見附錄 A.6）。
+13. **Windows 真 harness 實跑與容器內實跑**：E4 實機證據僅 Linux／WSL2；Windows 真 harness 與容器內實跑交 M4。
+14. **GitTargetTip 與 live 對帳**：GitTargetTip 已改每 tick 以 live tip 同步（`bd5a736`，§14.6 m3-e4-prep-rulings (c)）；合併後 ship／merge queue 的 live 對帳仍屬 M4 V8。Core 的無法讀 tip 狀態在 claim 結案後於下一 tick 釋放。
+15. **skill 使用的機械觀測**：M3 的 skill 使用回報為 harness 自報（payload `used_skills`）；M4 改以解析 tool 事件機械觀測實際讀取的 skill。多 repo 支援（含 repo id 與 `claim.repo` 比對，已接受風險見 §7 第 34 項）同列 M4。
 
 ## 9. 待填與待確認清單
 
 **待填**
 - WP13 已合併（`m3-wp13-merge`，2026-10-14）：E3 相關 run URL 已填（§1，r10、r8、r7），E3 列標為已交付。
+- 本輪 E4 出貨表、exit report 與 Core 小修提交（commit 待填）合併至 `feature/m3-core` 後的 feature 最終 CI：待填（Linux＋Windows run URL）。
 - 無 `m3-wpN-merge` 列的 WP0、WP1、WP2、WP4、WP5：以 feature 最終 CI 為證。目前最新證據為 feature `deff0de`（WP10＋WP12b 合併）run `38579280031`（兩平台全綠）。WP13 合併後 feature 最終 CI：feature `795c9ab`（WP10＋WP12b＋WP13 全部合併，run https://github.com/hamanpaul/paulsha-thala/actions/runs/38597784992，Linux＋Windows 全綠）。E8 thala-usage 合併後 feature `b895612` run https://github.com/hamanpaul/paulsha-thala/actions/runs/38667499429，Linux＋Windows 全綠；之後只有本 docs-only 提交。
 
 **未執行實機驗收（交 M4）**
-- E4 真實 harness 證據（§5 第 1～5 項）、claude keychain 實機查明（§4 第 1 項）。E8 實機驗收紀錄已於 2026-10-15 補入（§3）。
+- E4 實機證據已於 2026-10-15 補入（§5，codex 與 claude 各一組）；Windows 真 harness 實跑與容器內實跑交 M4。claude keychain 實機查明（§4 第 1 項）交 M4。E8 實機驗收紀錄見 §3。
 
 **【待確認】**
 
 - 缺項測試的歸屬與名稱：附錄 A 已依核對結論更新（WP10 合併後，附錄 A.2 的 WP10 缺項皆已存在）。仍待確認：（a）`s9_6_1_new_skill_visible_to_next_job_without_restart_core_half` 與 `c8_confirm_absent_with_expected_build_and_live_process_never_redispatches_core_half` 的 daemon 層另一半（規格 §12.3 說明稱另一半在 daemon 層）；HEAD 與各待合併分支皆未以同名找到，本輪未能核實；（b）`wp9_gap_05_launch_racing_cancel_is_cancelled_and_cleaned` 清理半邊的整合輪歸屬（WP10 或 WP12b）；（c）規格其他章節（§0.4、§1.3、§6.1.2、§6.6.3、§6.7.2、§7.4.2、§7.5、§9.4、§12.2、§15，共 20 行）仍含改名前的舊名，依本輪範圍（§12.1／§12.3）未改，待另行決定。
 - 舊式 `<name>.tmp` 寫入時清除（`envelope_io.rs`）與「不自動清除」描述的範圍。
 - M1 §6.5 與 M2 §6.4 規格文字修改的 owner 同意（§7 第 5 項）。
-- claude keychain 指向方式的實機查明；codex、claude 的 skill 交付與使用回報能力查明結果。
+- claude keychain 指向方式的實機查明（交 M4）。codex、claude 的 skill 交付與使用回報能力已於 2026-10-15 查明（§5）。
+- 【待確認】E4 實跑時加入 canonical store 的探針 skill 是否已移除（§5 探針驗證）；owner 覆核 canonical store 內容。
 
 ## 10. 驗證
 
@@ -181,6 +206,9 @@
 - 第二輪以 `git grep` 核對 HEAD、待合併分支的 commit 與工作樹，並以唯讀 grep 核對主 repo 的 `lifecycle.rs`；未執行其他 cargo test，未啟動 daemon 或任何 thala 程式，未呼叫付費 API。
 - 規格 §14.6 表格未動：`git diff -U0 -- docs/m3-spec.md | grep -c "^[-+]| m3-"` 結果為 0。
 - 本文件與規格本文不含個人絕對路徑（R-21），新增文字已檢查無簡體字。
+- 2026-10-15（E4 實機實跑與收尾）：`scripts/gates.sh "$PWD" all` → `ALL_GATES_OK`（fmt、clippy、test、windows、windows-clippy、domain-deps 皆 rc=0）；`cargo clippy -q -p thala-daemon --features test-support --all-targets -- -D warnings` 無輸出；`cargo test -q -p thala-domain --test naming_lint` 結果 **19 passed**；`cargo test -q --no-fail-fast -p thala-daemon --features test-support` 全數通過（含新增 `e4_shipped_codex_and_claude_declare_materialized_skills_and_permission_flags`）。repo 內以 `/home/`、使用者名稱做 grep（`docs`、`README.md`、`changelog.d`、`crates/thala-daemon/harness`、`crates/thala-daemon/tests/fixtures`），無輸出。
+  - 測試調整：`tests/discovery.rs` 的 s8_2 期望 argv 同步新出貨值（claude 的 `--add-dir` 值為測試 skill 掛載路徑）；`tests/common/mod.rs` 的共用 `daemon_config` 將出貨 `skill_support`／`skill_usage_reporting` 還原為更新前的宣告（Unknown／false），因為啟用 `true` 後，未回報 `skill_usage_reported` 的既有 fixture 會判 ContractViolation（與 `harvest` 測試既有的 reporting 覆寫同一做法）；出貨值本身改由 `e4_shipped_*` 測試斷言。
+  - Core 小修：`run_tick` 開頭以 open_claims 對 `TargetTipWatch.unreadable` 做 `retain`，已結案 claim 不再留存。集合為模組私有狀態，整合測試無法觀測，故只改碼、未加斷言。
 - 2026-10-15（E8 實機驗收）：`cargo build -p thala-daemon --features test-support` 成功；`thala refresh --skills` 兩次與 `thala status --json` 兩次皆退出 0（明細見 §3）；`cargo test -q -p thala-domain --test naming_lint` 結果 **19 passed**；對 `docs`、`README.md`、`changelog.d`、`crates/thala-daemon/tests/fixtures` 以家目錄前綴與使用者名稱做 grep，無輸出。未改 `crates/`，未啟動 daemon，未 commit、未 push。
 - 2026-10-14（WP10 合併後，docs worktree）：`git merge feature/m3-core` 產生 merge commit `a49e3c9`（無衝突）；`cargo test -q -p thala-domain --test naming_lint` 結果 **19 passed**。
 - 2026-10-14（WP12b 合併後，docs worktree）：`git merge --no-edit feature/m3-core` 產生 merge commit `de1c07a`（無衝突）；`cargo test -q -p thala-domain --test naming_lint` 結果 **19 passed**。

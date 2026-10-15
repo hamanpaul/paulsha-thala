@@ -2071,10 +2071,15 @@ fn cleanup_closed_claim_refs(
                 continue;
             }
             if let Some(ship_candidate) = ship_candidate {
-                let seq = thala_store::write::with_immediate_retry(connection, |tx| {
-                    thala_store::seq::next_seq(tx).map(|seq| thala_domain::ids::Seq(seq as u64))
-                })
-                .map_err(store_io)?;
+                let transaction = rusqlite::Transaction::new_unchecked(
+                    connection,
+                    rusqlite::TransactionBehavior::Immediate,
+                )
+                .map_err(sql_io)?;
+                let seq = thala_domain::ids::Seq(
+                    thala_store::seq::next_seq(&transaction).map_err(store_io)? as u64,
+                );
+                transaction.commit().map_err(sql_io)?;
                 thala_store::write::recycle_ship_ref(connection, &ship_candidate, seq)
                     .map_err(store_io)?;
             }

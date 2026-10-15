@@ -394,6 +394,13 @@ fn run_tick(
         if stop_requested(&config.paths.state_dir) {
             return Ok(());
         }
+        if claim.repo.as_ref() != config.repo_id {
+            eprintln!(
+                "claim {} 的 repo {} 與 daemon 的 repo id {} 不符，略過處理",
+                claim.id, claim.repo, config.repo_id
+            );
+            continue;
+        }
         // The tip sync must precede every loader of this claim's facts (bootstrap_gates included),
         // so facts and launch read the tip as of this tick.
         if let Err(error) = sync_target_tip(connection, git, claim, now, target_tips) {
@@ -790,8 +797,8 @@ fn process_claim(
     Ok(())
 }
 
-/// Admit the V8 queue transition in one IMMEDIATE transaction. Git history is read before
-/// taking SQLite's writer lock; the reducer rechecks the actual queue head inside the lock.
+/// Admit the V8 queue transition through the store's IMMEDIATE transaction. Git history
+/// and the expected entry are read first; the reducer rechecks the head under the writer lock.
 fn admit_merged_queue(connection: &Connection, facts: &ClaimFacts, git: &GitCli) -> io::Result<()> {
     use thala_domain::git_operation::reconcile_merge;
     use thala_domain::merge_queue::queue_event_after_merge;
@@ -815,26 +822,25 @@ fn admit_merged_queue(connection: &Connection, facts: &ClaimFacts, git: &GitCli)
         facts.claim.repo.clone(),
         facts.claim.target_branch.clone(),
     );
-    let admitted = thala_store::write::with_immediate_retry(connection, |tx| {
-        let queue = thala_store::merge_queue::load(tx, &key)?;
-        if let Some(entry) = queue
-            .entries
-            .iter()
-            .find(|entry| entry.claim == facts.claim.id)
-        {
-            if let Some(event) = queue_event_after_merge(
-                &facts.merge_queue,
-                &facts.claim.id,
-                entry.ready_seq,
-                &reconciliation,
-            ) {
-                thala_store::merge_queue::apply(tx, &key, &event)?;
-            }
-        }
-        Ok(())
-    });
+    use rusqlite::OptionalExtension;
+    let ready_seq = connection.query_row(
+        "SELECT ready_seq FROM merge_queue WHERE claim_id = ?1 AND repo = ?2 AND target_branch = ?3",
+        rusqlite::params![facts.claim.id.as_ref(), key.repo.as_ref(), key.branch.as_ref()],
+        |row| row.get::<_, u64>(0),
+    ).optional().map_err(store_error)?;
+    let Some(event) = ready_seq.and_then(|seq| {
+        queue_event_after_merge(
+            &facts.merge_queue,
+            &facts.claim.id,
+            Seq(seq),
+            &reconciliation,
+        )
+    }) else {
+        return Ok(());
+    };
+    let admitted = thala_store::merge_queue::apply_event(connection, &key, &event);
     match admitted {
-        Ok(()) => Ok(()),
+        Ok(_) => Ok(()),
         Err(error @ thala_store::connection::StoreError::MergeQueueHeadMismatch { .. }) => {
             eprintln!("merge queue head 已改變，claim {}：{error}", facts.claim.id);
             Ok(())
@@ -1645,6 +1651,9 @@ fn execute_core_git_operation(
             persist_error = Some(store_error(error));
             return Err(thala_domain::git_operation::OutcomeUnknown);
         }
+        crate::crash_point::crash_point(
+            crate::crash_point::CrashPoint::GitMergeAfterIntentBeforeCas,
+        );
         Ok(())
     });
     if let Some(error) = persist_error {
@@ -2539,8 +2548,7 @@ struct TargetTipWatch {
 /// Keeps the claim's `GitTargetTip` snapshot equal to the live tip of its (repo, branch) every tick
 /// (m1 §6.2-3: the live tip is authority; the snapshot is the hint that facts and launch read).
 /// Core's `insert_snapshot_if_changed` drops an equal digest, so an unchanged tip writes nothing.
-/// M3 has no repo id in the daemon configuration: the daemon serves the single repository at
-/// `repo_dir`, and `claim.repo` is taken as that repository (spec §14.6 (c)).
+/// The tick loop checks claim.repo against config.repo_id before calling this function.
 fn sync_target_tip(
     connection: &Connection,
     git: &GitCli,
@@ -2552,7 +2560,7 @@ fn sync_target_tip(
     if live.as_ref().is_empty() {
         if watch.unreadable.insert(claim.id.clone()) {
             eprintln!(
-                "無法讀取目標分支 tip（分支不存在或 git 失敗）：{}/{}（claim {}；M3 無 repo id，daemon 只服務 repo_dir 的單一 repo）；略過同步，不寫入 snapshot",
+                "無法讀取目標分支 tip（分支不存在或 git 失敗）：{}/{}（claim {}）；略過同步，不寫入 snapshot",
                 claim.repo, claim.target_branch, claim.id
             );
         }
@@ -2829,7 +2837,10 @@ mod tests {
     fn s7_release_switch_gate_holds_git_effects_until_closed() {
         let (mut fixture, connection, facts, intent) = m4_ship_fixture();
         crate::gates::set_gate(&connection, "ReleaseSwitch", true).unwrap();
+        let git_bin = fixture.cli.git_bin.clone();
+        fixture.cli.git_bin = fixture.dir.path().join("gate-must-prevent-git-spawn");
         run_git_operation(&connection, &mut fixture.cli, &facts, &intent).unwrap();
+        fixture.cli.git_bin = git_bin;
         assert!(fixture
             .cli
             .for_each_ref("refs/thala/ship/")
@@ -3033,6 +3044,315 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn s7_merge_intent_reused_after_kill_before_cas() {
+        use thala_domain::ports::GitHistoryPort;
+        const CHILD: &str = "THALA_WP9_MERGE_CHILD";
+        if let Ok(directory) = std::env::var(CHILD) {
+            let directory = Path::new(&directory);
+            let connection =
+                thala_store::connection::open_path(&directory.join("restart.db")).unwrap();
+            let git = GitCli::open(directory).unwrap();
+            let facts = thala_store::facts::load_claim_facts(
+                &connection,
+                &thala_domain::ids::ClaimId::from("wp9"),
+            )
+            .unwrap();
+            let point = serde_json::from_str(&std::env::var("THALA_WP9_CRASH").unwrap()).unwrap();
+            crate::crash_point::arm(Some(point));
+            reconcile_pending_git_operations(&connection, &git, &facts).unwrap();
+            return;
+        }
+        for point in [
+            "git_merge_after_intent_before_cas",
+            "git_after_ref_update_before_result",
+        ] {
+            let (fixture, connection, facts, operation) = m4_pending_merge();
+            let db = fixture.dir.path().join("restart.db");
+            connection
+                .execute("VACUUM INTO ?1", [db.to_str().unwrap()])
+                .unwrap();
+            drop(connection);
+            let executable = fixture.dir.path().join(if cfg!(windows) {
+                "core-test.exe"
+            } else {
+                "core-test"
+            });
+            #[cfg(target_os = "linux")]
+            std::fs::copy("/proc/self/exe", &executable).unwrap();
+            #[cfg(not(target_os = "linux"))]
+            std::fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
+            let output = std::process::Command::new(executable)
+                .args([
+                    "--exact",
+                    "core_loop::tests::s7_merge_intent_reused_after_kill_before_cas",
+                    "--nocapture",
+                ])
+                .env(CHILD, fixture.dir.path())
+                .env("THALA_WP9_CRASH", format!("\"{point}\""))
+                .output()
+                .unwrap();
+            assert!(!output.status.success(), "Core must stop at {point}");
+            let connection = thala_store::connection::open_path(&db).unwrap();
+            let intent = thala_store::facts::load_merge_intent(&connection, &operation.id)
+                .unwrap()
+                .unwrap_or_else(|| {
+                    panic!(
+                        "intent must survive {point}: {}",
+                        String::from_utf8_lossy(&output.stderr)
+                    )
+                });
+            let expected = if point == "git_merge_after_intent_before_cas" {
+                intent.expected_old.clone()
+            } else {
+                intent.planned_commit.clone()
+            };
+            assert_eq!(
+                fixture.cli.resolve_ref("refs/heads/main").unwrap(),
+                Some(expected)
+            );
+            let ship_ref = thala_store::facts::load_ship_refs(&connection, true)
+                .unwrap()
+                .remove(0);
+            fixture
+                .cli
+                .run_with_timeout(
+                    ["update-ref", "-d", &ship_ref.reference],
+                    Duration::from_secs(10),
+                )
+                .unwrap();
+            let fresh = thala_store::facts::load_claim_facts(&connection, &facts.claim.id).unwrap();
+            assert!(reconcile_pending_git_operations(&connection, &fixture.cli, &fresh).unwrap());
+            assert_eq!(
+                thala_store::facts::load_merge_intent(&connection, &operation.id).unwrap(),
+                Some(intent.clone())
+            );
+            assert_eq!(
+                fixture.cli.resolve_ref("refs/heads/main").unwrap(),
+                Some(intent.planned_commit.clone())
+            );
+            assert_eq!(
+                fixture.cli.tree_of(&intent.planned_commit),
+                Some(intent.planned_tree)
+            );
+            let fresh = thala_store::facts::load_claim_facts(&connection, &facts.claim.id).unwrap();
+            admit_merged_queue(&connection, &fresh, &fixture.cli).unwrap();
+            let seq = next_facts_seq(&connection).unwrap();
+            admit_merged_queue(&connection, &fresh, &fixture.cli).unwrap();
+            assert_eq!(
+                next_facts_seq(&connection).unwrap(),
+                seq,
+                "HeadMerged replay must be a no-op"
+            );
+            let history = fixture
+                .cli
+                .run_with_timeout(
+                    ["reflog", "show", "--format=%H", "refs/heads/main"],
+                    Duration::from_secs(10),
+                )
+                .unwrap();
+            assert_eq!(
+                String::from_utf8(history.stdout)
+                    .unwrap()
+                    .lines()
+                    .filter(|commit| *commit == intent.planned_commit.as_ref())
+                    .count(),
+                1,
+                "CAS must advance the target exactly once"
+            );
+        }
+    }
+
+    #[test]
+    fn s12a_claim_repo_mismatch_fail_closed() {
+        use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
+        use thala_domain::ids::BudgetId;
+        use thala_domain::projection::SubmitRecord;
+        let (fixture, _, facts, _) = m4_ship_fixture();
+        let mut config = m4_fixture_config(&fixture, &facts);
+        let connection =
+            thala_store::connection::open_path(Path::new(&config.paths.state_db)).unwrap();
+        let record = SubmitRecord {
+            claim: facts.claim.id.clone(),
+            issue: None,
+            repo: facts.claim.repo.to_string(),
+            target_branch: facts.claim.target_branch.to_string(),
+            spec: facts.spec,
+            authorization: facts.authorization,
+            budget: Budget::new(
+                BudgetId::from("submit-budget"),
+                BudgetScope::Claim,
+                BudgetOwner::Claim(facts.claim.id),
+                Units(100),
+            )
+            .unwrap(),
+            workflow: facts.workflow.kind,
+        };
+        let input = fixture.dir.path().join("submit.json");
+        let config_path = fixture.dir.path().join("config.json");
+        std::fs::write(&input, serde_json::to_vec(&record).unwrap()).unwrap();
+        for repo_id in ["different-repo", "", record.repo.as_str()] {
+            config.repo_id = repo_id.into();
+            std::fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+            let code = crate::cli::run(
+                [
+                    std::ffi::OsString::from("submit"),
+                    "--file".into(),
+                    input.clone().into_os_string(),
+                ],
+                Some(config_path.clone().into_os_string()),
+                BTreeMap::new(),
+            );
+            assert_eq!(code, if repo_id == record.repo { 0 } else { 2 });
+            let count: i64 = connection
+                .query_row("SELECT count(*) FROM claims", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(
+                count,
+                i64::from(repo_id == record.repo),
+                "mismatch must not write a claim"
+            );
+        }
+    }
+
+    #[test]
+    fn s12a_core_repo_mismatch_does_not_read_target_tip() {
+        let (mut fixture, connection, facts, _) = m4_ship_fixture();
+        let mut config = m4_fixture_config(&fixture, &facts);
+        config.repo_id = "another-repo".into();
+        let before = facts.merge_queue.current_tip.clone();
+        let moved = fixture.commit_file("external.txt", b"external advance\n", "external advance");
+        fixture.branch("main", &moved);
+        run_tick(
+            &connection,
+            &config,
+            "runtime",
+            JobIsolation::UidSeparated,
+            &mut fixture.cli,
+            &mut TargetTipWatch::default(),
+        )
+        .unwrap();
+        let stored = thala_store::facts::load_claim_facts(&connection, &facts.claim.id).unwrap();
+        assert_eq!(stored.merge_queue.current_tip, before);
+    }
+
+    fn m4_approve_ship(connection: &Connection, facts: &ClaimFacts) -> ClaimFacts {
+        use thala_domain::candidate::Surface;
+        use thala_domain::decision::{Decision, DecisionKind, FinalApproval};
+        use thala_domain::evidence::{EvidenceProducer, EvidenceSubject};
+        use thala_domain::ids::{AcceptanceCriterionId, DecisionId, EvidenceId};
+        let ship = &facts.ship_candidates[0];
+        let source = &facts.candidates[0];
+        let gate = facts
+            .gates
+            .iter()
+            .find(|gate| gate.evidence_surfaces.contains(&Surface::IntegrationTree))
+            .unwrap();
+        let mut evidence = facts
+            .evidence
+            .iter()
+            .find(|evidence| matches!(evidence.producer, EvidenceProducer::Reviewer { .. }))
+            .unwrap()
+            .clone();
+        evidence.id = EvidenceId::from("wp9-integration-pass");
+        evidence.subject = EvidenceSubject::ShipCandidate(ship.id.clone());
+        evidence.producer = EvidenceProducer::Gate {
+            identity: gate.identity(),
+        };
+        evidence.criteria = BTreeSet::from([AcceptanceCriterionId::from("AC-3")]);
+        evidence.required_surfaces = ship.surfaces(source, facts.spec.content_digest()).surfaces;
+        thala_store::write::insert_evidence_fixture_accepted(connection, &evidence).unwrap();
+        let CandidateIdentity::Git { work_diff, .. } = &source.identity else {
+            unreachable!()
+        };
+        thala_store::write::insert_decision(
+            connection,
+            &Decision {
+                id: DecisionId::from("wp9-final-approval"),
+                claim: Some(facts.claim.id.clone()),
+                kind: DecisionKind::FinalApproval(FinalApproval {
+                    work_diff: work_diff.clone(),
+                    spec_version: facts.spec.version,
+                    source_candidate: source.id.clone(),
+                    ship_candidate_id: None,
+                }),
+                seq: next_facts_seq(connection).unwrap(),
+            },
+        )
+        .unwrap();
+        thala_store::facts::load_claim_facts(connection, &facts.claim.id).unwrap()
+    }
+
+    #[test]
+    fn s7_ship_ref_recycle_after_close_keeps_merge_reconcile_by_expected_result() {
+        use thala_domain::git_operation::{reconcile_merge, MergeReconciliation};
+        let (mut fixture, connection, initial, form) = m4_ship_fixture();
+        run_git_operation(&connection, &mut fixture.cli, &initial, &form).unwrap();
+        let formed = thala_store::facts::load_claim_facts(&connection, &initial.claim.id).unwrap();
+        let facts = m4_approve_ship(&connection, &formed);
+        let Derivation::Continue(step) = derive_core_step(&facts, &mut fixture.cli, &[]) else {
+            panic!("Merge has not run");
+        };
+        let merge = step
+            .actions()
+            .iter()
+            .find_map(|action| match action {
+                NextAction::GitOperation(intent @ GitOperationIntent::Merge(_)) => {
+                    Some(intent.clone())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("approved tested ship must derive Merge: {step:#?}"));
+        run_git_operation(&connection, &mut fixture.cli, &facts, &merge).unwrap();
+        let merged = thala_store::facts::load_claim_facts(&connection, &facts.claim.id).unwrap();
+        let mut operation = merged
+            .git_operations
+            .iter()
+            .find(|op| op.kind == GitOperationKind::Merge)
+            .unwrap()
+            .clone();
+        let ship = &merged.ship_candidates[0];
+        assert!(
+            thala_store::facts::load_merge_intent(&connection, &operation.id)
+                .unwrap()
+                .is_some()
+        );
+        let config = m4_fixture_config(&fixture, &facts);
+        process_claim(
+            &connection,
+            &config,
+            "runtime",
+            JobIsolation::UidSeparated,
+            &mut fixture.cli,
+            &facts.claim.id,
+            100,
+        )
+        .unwrap();
+        let closed = thala_store::facts::load_claim_facts(&connection, &facts.claim.id).unwrap();
+        assert!(matches!(
+            closed.claim.closure,
+            Some(thala_domain::closure::Closure::Done(_))
+        ));
+        crate::worktree::worktree_reconcile(&config, &connection, 101);
+        let records = thala_store::facts::load_ship_refs(&connection, false).unwrap();
+        assert!(records[0].recycled_seq.is_some());
+        assert!(fixture
+            .cli
+            .resolve_ref(&records[0].reference)
+            .unwrap()
+            .is_none());
+        assert!(matches!(
+            reconcile_merge(&operation, ship, &fixture.cli),
+            MergeReconciliation::Done { .. }
+        ));
+        operation.result = None;
+        assert!(matches!(
+            reconcile_merge(&operation, ship, &fixture.cli),
+            MergeReconciliation::ReceiptMissingRecovered { .. }
+        ));
     }
 
     #[test]

@@ -12,6 +12,8 @@ code_paths:
   - "**/*.yml"
   - "**/*.yaml"
   - ".github/**"
+  - "docker/**"
+  - "scripts/container/**"
 agent_files:
   mode: symlink
 conventions_engine:

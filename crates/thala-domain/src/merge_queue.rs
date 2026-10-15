@@ -95,14 +95,25 @@ pub struct MergeIntentRecord {
     pub created_seq: Seq,
 }
 
-/// The M4 contract needs the queue-head ready sequence to construct `HeadMerged`, but the frozen
-/// `MergeQueueView` exposes only its position. See the WP1 spec gap reported with this package.
 pub fn queue_event_after_merge(
-    _view: &MergeQueueView,
-    _claim: &ClaimId,
-    _reconciliation: &MergeReconciliation,
+    view: &MergeQueueView,
+    claim: &ClaimId,
+    ready_seq: Seq,
+    reconciliation: &MergeReconciliation,
 ) -> Option<MergeQueueEvent> {
-    None
+    if view.position != Some(0) || !view.is_head {
+        return None;
+    }
+
+    match reconciliation {
+        MergeReconciliation::Done { .. } | MergeReconciliation::ReceiptMissingRecovered { .. } => {
+            Some(MergeQueueEvent::HeadMerged {
+                claim: claim.clone(),
+                ready_seq,
+            })
+        }
+        _ => None,
+    }
 }
 
 impl MergeQueue {

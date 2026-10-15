@@ -573,6 +573,7 @@ fn scaffold(claim: &str) -> ClaimFacts {
     let skill_list = SkillListSnapshot {
         entries: Vec::new(),
         scanned_seq: Seq(OBSERVED_SEQ),
+        source: None,
     };
     plan.skill_list_digest = skill_list.list_digest();
     let snapshot = Snapshot::new(
@@ -647,6 +648,7 @@ fn scaffold(claim: &str) -> ClaimFacts {
             running_jobs_global: 0,
             running_jobs_per_subscription: BTreeMap::new(),
             workspace_capacity: 2,
+            subscription_reservations: Vec::new(),
         },
         blocked_deadline_passed: false,
         current_runtime_instance_id: RUNTIME_INSTANCE.to_owned(),
@@ -727,6 +729,7 @@ impl ClaimFactsBuilder {
                 validation: SkillValidation::Valid,
             }],
             scanned_seq: builder.facts.observed_seq,
+            source: None,
         };
         plan.skill_list_digest = skill_list.list_digest();
         for stage in &mut plan.stages {

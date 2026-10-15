@@ -2453,6 +2453,7 @@ mod launch_recheck_tests {
                 validation: SkillValidation::Valid,
             }],
             scanned_seq: Seq(10),
+            source: None,
         };
         let historical_job_list = SkillListSnapshot {
             entries: vec![SkillListEntry {
@@ -2462,6 +2463,7 @@ mod launch_recheck_tests {
                 validation: SkillValidation::Valid,
             }],
             scanned_seq: Seq(11),
+            source: None,
         };
         let latest = SkillListSnapshot {
             entries: vec![SkillListEntry {
@@ -2471,6 +2473,7 @@ mod launch_recheck_tests {
                 validation: SkillValidation::Valid,
             }],
             scanned_seq: Seq(12),
+            source: None,
         };
         facts.adopted_skill_list = Some(adopted);
         facts.snapshots.insert(

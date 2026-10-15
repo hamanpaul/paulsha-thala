@@ -832,6 +832,8 @@ fn claim_status(
         launch_refusals,
         pending_answers,
         recent_answer_outcomes,
+        fallback: None,
+        cost: None,
     })
 }
 

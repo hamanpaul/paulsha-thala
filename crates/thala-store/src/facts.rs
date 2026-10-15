@@ -1414,6 +1414,7 @@ fn harness_name(harness: HarnessKind) -> &'static str {
         HarnessKind::Codex => "codex",
         HarnessKind::Claude => "claude",
         HarnessKind::Agy => "agy",
+        HarnessKind::Pi => "pi",
     }
 }
 
@@ -1813,6 +1814,13 @@ pub fn load_runtime_status(
         agents,
         skills,
         tick: None,
+        init: None,
+        gates: Vec::new(),
+        release: None,
+        refresh: Vec::new(),
+        volumes: Vec::new(),
+        api_budgets: Vec::new(),
+        forge: None,
     })
 }
 
@@ -1881,6 +1889,9 @@ pub fn load_doctor_facts(connection: &Connection) -> Result<DoctorView, StoreErr
         temporary_refs,
         candidate_refs,
         entries,
+        volumes: Vec::new(),
+        worktree_bytes: None,
+        thala_refs: Vec::new(),
     })
 }
 
@@ -2604,6 +2615,7 @@ fn load_resources(
         workspace_capacity: authorization
             .max_concurrent_jobs_global
             .saturating_sub(active_worktrees),
+        subscription_reservations: Vec::new(),
     })
 }
 

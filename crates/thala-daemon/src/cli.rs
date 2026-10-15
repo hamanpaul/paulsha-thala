@@ -1447,6 +1447,24 @@ fn doctor_kind_label(kind: DoctorKind) -> &'static str {
         DoctorKind::CoreRestartsExhausted => "Core 重啟次數耗盡",
         DoctorKind::TickSlow => "Core 循環耗時過久",
         DoctorKind::SnapshotIsolated => "snapshot 已隔離",
+        DoctorKind::DiskWarn => "磁碟空間偏低",
+        DoctorKind::DiskCritical => "磁碟空間嚴重不足",
+        DoctorKind::UidPoolExhausted => "UID 池已耗盡",
+        DoctorKind::UidLeaseHeld => "UID 租約尚未釋放",
+        DoctorKind::CredentialSourceMissing => "憑證來源不存在",
+        DoctorKind::CredentialRevokeFailed => "憑證撤銷失敗",
+        DoctorKind::ReleaseIncompatible => "release 不相容",
+        DoctorKind::ReleaseRolledBack => "release 已回退",
+        DoctorKind::ForgeBudgetExhausted => "forge API 額度耗盡",
+        DoctorKind::ForgeDegraded => "forge 服務降級",
+        DoctorKind::RetentionFailed => "保留清理失敗",
+        DoctorKind::ThalaRefResidual => "Thala ref 殘留",
+        DoctorKind::SkillGenerationIncomplete => "skill 世代未完成",
+        DoctorKind::CredentialRefreshedInAttempt => "job 執行期間憑證遭更新",
+        DoctorKind::DockerApiReachable => "Docker API 可連線",
+        DoctorKind::ApiBudgetExhausted => "API 預算耗盡",
+        DoctorKind::StorageFault => "儲存故障",
+        DoctorKind::ObjectImportRejected => "Git object 匯入遭拒",
     }
 }
 
@@ -1531,6 +1549,9 @@ mod wp13_render_tests {
             residual_local_branches: 0,
             temporary_refs: 0,
             candidate_refs: 0,
+            volumes: Vec::new(),
+            worktree_bytes: None,
+            thala_refs: Vec::new(),
         };
         let rendered = render_doctor_text(&doctor);
         assert!(rendered.starts_with("系統診斷"));

@@ -469,6 +469,7 @@ fn skill_list_rescan_refreshes_freshness_without_new_snapshot_or_hint() {
             validation: SkillValidation::Valid,
         }],
         scanned_seq: Seq(scanned_seq),
+        source: None,
     };
     let digest = make_list(0).list_digest().to_string();
     assert!(insert_snapshot_if_changed(
@@ -769,6 +770,7 @@ fn quota_snapshot_identity_includes_agent_model() {
             validation: SkillValidation::Valid,
         }],
         scanned_seq: Seq(1),
+        source: None,
     });
     let skills_digest = match &skills {
         SnapshotBody::SkillList(list) => list.list_digest().to_string(),

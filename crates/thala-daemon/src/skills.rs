@@ -66,6 +66,7 @@ pub fn scan_skill_root(
     Ok(SkillListSnapshot {
         entries,
         scanned_seq,
+        source: None,
     })
 }
 

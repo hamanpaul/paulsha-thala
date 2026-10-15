@@ -13,12 +13,14 @@ use thala_domain::forge::{
     forge_budget_after, forge_refresh_verdict, ExternalApiBudgetFacts, ForgeRefreshVerdict,
     ForgeResponseKind,
 };
-use thala_domain::ids::BuildId;
+use thala_domain::git_operation::MergeReconciliation;
 use thala_domain::ids::Seq;
 use thala_domain::ids::{BudgetId, JobId};
+use thala_domain::ids::{BuildId, CommitId};
 use thala_domain::job::{
     uid_pool_for, uid_release_condition, JobRef, UidLeaseFacts, UidPoolKind, UidReleaseCondition,
 };
+use thala_domain::merge_queue::{queue_event_after_merge, MergeQueueEvent, MergeQueueView};
 use thala_domain::persona::Persona;
 use thala_domain::projection::{
     disk_condition, DiskWatermarkCondition, VolumeKind, VolumeUsageRecord,
@@ -128,6 +130,138 @@ fn api_profile_login_state_uses_profile_validity_and_key_presence() {
         thala_domain::agent::api_profile_login_state(&invalid, true),
         LoginState::Unknown
     );
+}
+
+#[test]
+fn api_profile_login_state_rejects_each_incomplete_profile_condition() {
+    let mut cases = Vec::new();
+
+    let mut invalid = profile();
+    invalid.profile.clear();
+    cases.push(("profile name", invalid));
+
+    let mut invalid = profile();
+    invalid.base_url.clear();
+    cases.push(("base URL", invalid));
+
+    let mut invalid = profile();
+    invalid.key_file.clear();
+    cases.push(("key path", invalid));
+
+    let mut invalid = profile();
+    invalid.models.clear();
+    cases.push(("model list", invalid));
+
+    let mut invalid = profile();
+    invalid.unit_kind = BudgetUnitKind::JobUnits;
+    cases.push(("budget unit", invalid));
+
+    let mut invalid = profile();
+    invalid.reserve_units_per_job = Units(0);
+    cases.push(("reservation", invalid));
+
+    let mut invalid = profile();
+    invalid.budget_version = 0;
+    cases.push(("budget version", invalid));
+
+    for (condition, invalid) in cases {
+        assert_eq!(
+            thala_domain::agent::api_profile_login_state(&invalid, true),
+            LoginState::Unknown,
+            "invalid {condition} must not be reported as logged in"
+        );
+    }
+}
+
+#[test]
+fn queue_event_after_merge_emits_head_merged_only_for_successful_head_reconciliation() {
+    let claim = thala_domain::ids::ClaimId::from("claim-a");
+    let ready_seq = Seq(17);
+    let head = MergeQueueView {
+        position: Some(0),
+        is_head: true,
+        ahead: Vec::new(),
+        current_tip: CommitId::from("tip"),
+    };
+    let expected = Some(MergeQueueEvent::HeadMerged {
+        claim: claim.clone(),
+        ready_seq,
+    });
+
+    for reconciliation in [
+        MergeReconciliation::Done {
+            merge_commit: CommitId::from("merged"),
+        },
+        MergeReconciliation::ReceiptMissingRecovered {
+            merge_commit: CommitId::from("recovered"),
+        },
+    ] {
+        assert_eq!(
+            queue_event_after_merge(&head, &claim, ready_seq, &reconciliation),
+            expected
+        );
+    }
+
+    for reconciliation in [
+        MergeReconciliation::Pending,
+        MergeReconciliation::NotInHistory,
+        MergeReconciliation::TreeMismatch {
+            expected: thala_domain::ids::TreeId::from("expected"),
+            actual: thala_domain::ids::TreeId::from("actual"),
+        },
+    ] {
+        assert_eq!(
+            queue_event_after_merge(&head, &claim, ready_seq, &reconciliation),
+            None
+        );
+    }
+
+    let non_head = MergeQueueView {
+        position: Some(1),
+        is_head: false,
+        ahead: vec![thala_domain::ids::ClaimId::from("claim-before")],
+        current_tip: CommitId::from("tip"),
+    };
+    assert_eq!(
+        queue_event_after_merge(
+            &non_head,
+            &claim,
+            ready_seq,
+            &MergeReconciliation::Done {
+                merge_commit: CommitId::from("merged"),
+            }
+        ),
+        None
+    );
+}
+
+proptest! {
+    #[test]
+    fn queue_event_after_merge_preserves_ready_seq_for_any_successful_head(
+        ready_seq in any::<u64>(),
+        recovered in any::<bool>(),
+    ) {
+        let claim = thala_domain::ids::ClaimId::from("claim-a");
+        let view = MergeQueueView {
+            position: Some(0),
+            is_head: true,
+            ahead: Vec::new(),
+            current_tip: CommitId::from("tip"),
+        };
+        let reconciliation = if recovered {
+            MergeReconciliation::ReceiptMissingRecovered {
+                merge_commit: CommitId::from("recovered"),
+            }
+        } else {
+            MergeReconciliation::Done {
+                merge_commit: CommitId::from("merged"),
+            }
+        };
+        prop_assert_eq!(
+            queue_event_after_merge(&view, &claim, Seq(ready_seq), &reconciliation),
+            Some(MergeQueueEvent::HeadMerged { claim, ready_seq: Seq(ready_seq) })
+        );
+    }
 }
 
 #[test]

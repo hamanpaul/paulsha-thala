@@ -87,6 +87,8 @@ pub struct ApiProfileRecord {
 }
 
 /// pi 的登入狀態純判定；不讀 key 內容、不連網。
+/// profile 合法條件：profile 名稱、base URL 與 key 路徑非空，model 清單及每個 model 名稱非空，
+/// 單位為 KiloTokens，reserve 為正，且 budget version 存在（大於 0）。
 pub fn api_profile_login_state(profile: &ApiProfileRecord, key_file_present: bool) -> LoginState {
     let valid = !profile.profile.trim().is_empty()
         && !profile.base_url.trim().is_empty()

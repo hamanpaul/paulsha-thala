@@ -77,12 +77,12 @@ pub enum WaitingCondition {
 mod m4_d23_tests {
     use super::*;
     use crate::authorization::ApiFallback;
-    use crate::budget::Units;
+    use crate::budget::{Budget, BudgetOwner, BudgetScope, Units};
     use crate::digest::Digest;
-    use crate::ids::{JobId, ReservationId};
+    use crate::ids::{BudgetId, JobId, ReservationId};
     use crate::job::{Job, JobState, Shell};
     use crate::ports::DeterministicFallback;
-    use crate::resource::SubscriptionAvailability;
+    use crate::resource::{fallback_trace, SubscriptionAvailability};
     use thala_testkit::builders::ClaimFactsBuilder;
 
     fn model(harness: &str, model: &str) -> AgentModel {
@@ -100,6 +100,15 @@ mod m4_d23_tests {
         facts.authorization.allowed_agent_models = models;
         facts.authorization.api_fallback = fallback;
         facts.resources.api_budget_remaining = Units(budget);
+        facts.budgets.push(
+            Budget::new(
+                BudgetId::from("m4-d23-claim-budget"),
+                BudgetScope::Claim,
+                BudgetOwner::Claim(facts.claim.id.clone()),
+                Units(100),
+            )
+            .expect("fixture claim budget matches claim"),
+        );
         facts.resources.subscriptions = vec![SubscriptionAvailability {
             subscription: "codex-sub".into(),
             agent_model: model("codex", "codex-model"),
@@ -125,14 +134,66 @@ mod m4_d23_tests {
     }
 
     fn authorize_and_schedule(facts: &ClaimFacts, reason: ProduceReason) -> Scheduled {
+        authorize_and_schedule_with(facts, reason, &DeterministicFallback)
+    }
+
+    fn authorize_and_schedule_with(
+        facts: &ClaimFacts,
+        reason: ProduceReason,
+        judgment: &dyn JudgmentPort,
+    ) -> Scheduled {
         let reconciled = reconcile_from_facts(facts);
-        let authorized = apply_authorization(
-            facts,
-            &reconciled,
-            vec![producer(facts, reason)],
-            &DeterministicFallback,
-        );
-        schedule_resources(facts, authorized.kept)
+        let authorized =
+            apply_authorization(facts, &reconciled, vec![producer(facts, reason)], judgment);
+        let mut scheduled = schedule_resources(facts, authorized.kept);
+        scheduled.removed.extend(authorized.removed);
+        scheduled.diagnostics.extend(authorized.diagnostics);
+        scheduled
+    }
+
+    fn semantic_repair_facts(
+        models: Vec<AgentModel>,
+        fallback: ApiFallback,
+        budget: u64,
+    ) -> (ClaimFacts, ProduceReason) {
+        let mut facts = facts(models, fallback, budget);
+        let stage = facts.plan.as_ref().unwrap().stages[0].clone();
+        let failed_attempt = JobRef {
+            job: JobId::from("prior-pi-job"),
+            attempt: 1,
+        };
+        facts.jobs.push(Job {
+            r#ref: failed_attempt.clone(),
+            claim: facts.claim.id.clone(),
+            stage: stage.id.clone(),
+            persona: stage.persona,
+            agent_model: model("pi", "api-model"),
+            shell: Shell::Bash,
+            stage_contract_digest: stage.contract_digest(),
+            input: InputManifest {
+                skill_list_digest: Digest([1; 32]),
+                required_skill_digests: BTreeSet::new(),
+                seed_inputs: BTreeMap::new(),
+                candidate_input: None,
+                ship_candidate_input: None,
+                memory_bundle: None,
+                expected_build: None,
+            },
+            reservation: ReservationId::from("reservation"),
+            generation: 1,
+            state: JobState::Terminal { collected: true },
+            last_runtime_envelope: None,
+            current: false,
+        });
+        (facts, ProduceReason::SemanticRepair { failed_attempt })
+    }
+
+    struct RejectJudgment;
+
+    impl JudgmentPort for RejectJudgment {
+        fn ask(&self, _request: &JudgmentRequest) -> JudgmentReply {
+            panic!("SemanticRepair reusing the same pi model must not call JEV")
+        }
     }
 
     #[test]
@@ -177,6 +238,8 @@ mod m4_d23_tests {
                 ScheduledProducer::ReadyJob(job) if job.agent_model.harness == "pi"
             )));
         }
+
+        semantic_repair_reuses_pi_with_api_lane_guards();
     }
 
     #[test]
@@ -226,6 +289,98 @@ mod m4_d23_tests {
             item,
             ScheduledProducer::ReadyJob(job) if job.agent_model.harness == "pi"
         )));
+    }
+
+    fn semantic_repair_reuses_pi_with_api_lane_guards() {
+        let codex = model("codex", "codex-model");
+        let pi = model("pi", "api-model");
+        let (facts, reason) = semantic_repair_facts(
+            vec![codex.clone(), pi.clone()],
+            ApiFallback::AllowedAfterSubscriptions,
+            500,
+        );
+        let scheduled = authorize_and_schedule_with(&facts, reason.clone(), &RejectJudgment);
+        assert!(
+            scheduled.scheduled.iter().any(|item| matches!(
+                item,
+                ScheduledProducer::ReadyJob(job) if job.agent_model == pi
+            )),
+            "unexpected schedule: scheduled={:?}, removed={:?}, waits={:?}",
+            scheduled.scheduled,
+            scheduled.removed,
+            scheduled.waits
+        );
+        assert!(!scheduled.scheduled.iter().any(|item| matches!(
+            item,
+            ScheduledProducer::ReadyJob(job) if job.agent_model == codex
+        )));
+        let trace = fallback_trace(
+            std::slice::from_ref(&pi),
+            &facts.resources,
+            ApiFallback::AllowedAfterSubscriptions,
+            Units(100),
+        );
+        assert_eq!(trace.selected, Some(pi.clone()));
+        assert!(trace.entered_api);
+
+        for (fallback, budget) in [
+            (ApiFallback::AllowedAfterSubscriptions, 0),
+            (ApiFallback::Forbidden, 500),
+        ] {
+            let (facts, reason) =
+                semantic_repair_facts(vec![codex.clone(), pi.clone()], fallback, budget);
+            let scheduled = authorize_and_schedule(&facts, reason);
+            assert!(!scheduled.scheduled.iter().any(|item| matches!(
+                item,
+                ScheduledProducer::ReadyJob(job) if job.agent_model.harness == "pi"
+            )));
+            assert!(scheduled
+                .removed
+                .iter()
+                .any(|(_, reason)| { reason == &BlockedReason::NoEligibleAgentModel }));
+            let trace = fallback_trace(
+                std::slice::from_ref(&pi),
+                &facts.resources,
+                fallback,
+                Units(100),
+            );
+            assert!(!trace.entered_api);
+            assert_eq!(
+                trace.refusal.as_deref(),
+                Some(if budget == 0 {
+                    "API budget 不足"
+                } else {
+                    "pi 不可用"
+                })
+            );
+        }
+
+        let (mut capacity_facts, reason) = semantic_repair_facts(
+            vec![codex.clone(), pi.clone()],
+            ApiFallback::AllowedAfterSubscriptions,
+            500,
+        );
+        capacity_facts.resources.running_jobs_global =
+            capacity_facts.authorization.max_concurrent_jobs_global;
+        let capacity = authorize_and_schedule(&capacity_facts, reason);
+        assert!(capacity.waits.contains(&WaitingCondition::AgentCapacity));
+        assert!(capacity.removed.is_empty());
+        assert!(!capacity
+            .scheduled
+            .iter()
+            .any(|item| matches!(item, ScheduledProducer::ReadyJob(_))));
+
+        let (facts, reason) =
+            semantic_repair_facts(vec![codex], ApiFallback::AllowedAfterSubscriptions, 500);
+        let unauthorized = authorize_and_schedule(&facts, reason);
+        assert!(!unauthorized.scheduled.iter().any(|item| matches!(
+            item,
+            ScheduledProducer::ReadyJob(job) if job.agent_model.harness == "pi"
+        )));
+        assert!(unauthorized
+            .removed
+            .iter()
+            .any(|(_, reason)| { reason == &BlockedReason::NoEligibleAgentModel }));
     }
 }
 

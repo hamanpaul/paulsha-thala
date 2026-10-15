@@ -194,6 +194,7 @@ fn c6_malformed_snapshot_is_not_persisted_and_projection_survives() {
                 validation: SkillValidation::Valid,
             }],
             scanned_seq: Seq(100),
+            source: None,
         }),
         1_800_000_001,
     )
@@ -565,6 +566,7 @@ fn c6_malformed_global_snapshot_quarantined_all_claims_keep_next_step() {
                 validation: SkillValidation::Valid,
             }],
             scanned_seq: Seq(100),
+            source: None,
         }),
         1_800_000_001,
     )

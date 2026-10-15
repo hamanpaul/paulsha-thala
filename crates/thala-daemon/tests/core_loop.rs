@@ -674,6 +674,8 @@ fn s17_2_real_job_quota_error_marks_exhausted() {
             five_hour_reset_unix: None,
             observed_unix: None,
             valid_until_unix: None,
+            weekly_observed_unix: None,
+            five_hour_observed_unix: None,
         },
         SubscriptionAvailability {
             subscription: "alternate".into(),
@@ -687,6 +689,8 @@ fn s17_2_real_job_quota_error_marks_exhausted() {
             five_hour_reset_unix: None,
             observed_unix: None,
             valid_until_unix: None,
+            weekly_observed_unix: None,
+            five_hour_observed_unix: None,
         },
     ];
     let observed_unix = SystemTime::now()
@@ -1645,6 +1649,7 @@ fn m3_wp10_r16_real_core_rejects_stale_conflict_approval_after_harvesting_new_re
         (thala_domain::agent::HarnessKind::Claude, "fake-claude"),
     ] {
         let harness_name = match harness {
+            thala_domain::agent::HarnessKind::Pi => "pi",
             thala_domain::agent::HarnessKind::Codex => "codex",
             thala_domain::agent::HarnessKind::Claude => "claude",
             thala_domain::agent::HarnessKind::Agy => "agy",
@@ -5358,6 +5363,8 @@ fn s12_reserve_not_duplicated_on_refused_launch() {
                 five_hour_reset_unix: None,
                 observed_unix: Some(observed_unix),
                 valid_until_unix: Some(observed_unix.saturating_add(3600)),
+                weekly_observed_unix: None,
+                five_hour_observed_unix: None,
             }),
         )
         .expect("quota snapshot identity")

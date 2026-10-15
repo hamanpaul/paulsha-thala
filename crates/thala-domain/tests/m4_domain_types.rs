@@ -372,6 +372,8 @@ fn subscription(name: &str, remaining: Option<u8>) -> SubscriptionAvailability {
         five_hour_reset_unix: None,
         observed_unix: None,
         valid_until_unix: None,
+        weekly_observed_unix: None,
+        five_hour_observed_unix: None,
     }
 }
 
@@ -467,6 +469,159 @@ fn s17_2_five_hour_exhausted_until_reset_then_available() {
 }
 
 #[test]
+fn quota_window_without_usage_preserves_existing_weekly_observation() {
+    let mut previous = subscription("s1", Some(7));
+    previous.weekly_reset_unix = Some(50_000);
+    previous.observed_unix = Some(100);
+    previous.valid_until_unix = Some(50_000);
+    let no_usage = QuotaWindowRecord {
+        window: QuotaWindowKind::Weekly,
+        used_pct: None,
+        resets_at_unix: None,
+        source: QuotaSourceKind::RealJobEvent,
+        observed_unix: 200,
+    };
+
+    let merged = merge_quota_windows(&previous, &[no_usage], 201, 21_600);
+
+    assert_eq!(merged.weekly_remaining_pct, Some(7));
+    assert_eq!(merged.weekly_reset_unix, Some(50_000));
+}
+
+#[test]
+fn five_hour_window_without_usage_preserves_existing_observation_until_reset() {
+    let mut previous = subscription("s1", Some(40));
+    previous.five_hour_exhausted = true;
+    previous.five_hour_reset_unix = Some(10_000);
+    previous.observed_unix = Some(100);
+    let no_usage = QuotaWindowRecord {
+        window: QuotaWindowKind::FiveHour,
+        used_pct: None,
+        resets_at_unix: None,
+        source: QuotaSourceKind::RealJobEvent,
+        observed_unix: 200,
+    };
+
+    let merged = merge_quota_windows(&previous, &[no_usage], 4_000, 21_600);
+
+    assert!(merged.five_hour_exhausted);
+    assert_eq!(merged.five_hour_reset_unix, Some(10_000));
+    assert_eq!(merged.weekly_remaining_pct, Some(40));
+}
+
+#[test]
+fn five_hour_expiry_does_not_clear_weekly_observation() {
+    for remaining in [Some(5), Some(40)] {
+        let mut previous = subscription("s1", remaining);
+        previous.weekly_reset_unix = Some(100_000);
+        previous.five_hour_exhausted = true;
+        previous.five_hour_reset_unix = Some(1_000);
+        previous.observed_unix = Some(100);
+        // The old shared deadline is the five-hour reset; it must not expire weekly.
+        previous.valid_until_unix = Some(1_000);
+        previous.weekly_observed_unix = Some(100);
+        previous.five_hour_observed_unix = Some(100);
+
+        let merged = merge_quota_windows(&previous, &[], 1_500, 21_600);
+
+        assert_eq!(merged.weekly_remaining_pct, remaining);
+        assert!(!merged.five_hour_exhausted);
+        assert_eq!(merged.observed_unix, Some(100));
+        assert_eq!(merged.valid_until_unix, Some(1_000));
+    }
+}
+
+#[test]
+fn five_hour_recovery_does_not_change_weekly_observation() {
+    let mut previous = subscription("s1", Some(40));
+    previous.weekly_reset_unix = Some(100_000);
+    previous.five_hour_exhausted = true;
+    previous.five_hour_reset_unix = Some(1_000);
+    previous.observed_unix = Some(100);
+    previous.valid_until_unix = Some(1_000);
+    previous.weekly_observed_unix = Some(100);
+    previous.five_hour_observed_unix = Some(100);
+    let recovery = QuotaWindowRecord {
+        window: QuotaWindowKind::FiveHour,
+        used_pct: Some(50),
+        resets_at_unix: Some(12_000),
+        source: QuotaSourceKind::RealJobEvent,
+        observed_unix: 200,
+    };
+
+    let merged = merge_quota_windows(&previous, &[recovery], 1_500, 21_600);
+
+    assert_eq!(merged.weekly_remaining_pct, Some(40));
+    assert!(!merged.five_hour_exhausted);
+}
+
+#[test]
+fn older_quota_event_does_not_replace_newer_window_observation() {
+    let mut previous = subscription("s1", Some(40));
+    previous.weekly_reset_unix = Some(10_000);
+    previous.observed_unix = Some(300);
+    previous.valid_until_unix = Some(10_000);
+    previous.weekly_observed_unix = Some(300);
+    let old_weekly = QuotaWindowRecord {
+        window: QuotaWindowKind::Weekly,
+        used_pct: Some(95),
+        resets_at_unix: Some(5_000),
+        source: QuotaSourceKind::RealJobEvent,
+        observed_unix: 200,
+    };
+
+    let merged = merge_quota_windows(&previous, &[old_weekly], 400, 21_600);
+
+    assert_eq!(merged.weekly_remaining_pct, Some(40));
+    assert_eq!(merged.weekly_reset_unix, Some(10_000));
+    assert_eq!(merged.weekly_observed_unix, Some(300));
+}
+
+#[test]
+fn five_hour_event_without_usage_does_not_extend_exhaustion() {
+    let mut previous = subscription("s1", None);
+    previous.five_hour_exhausted = true;
+    previous.observed_unix = Some(100);
+    previous.five_hour_observed_unix = Some(100);
+    let no_usage = QuotaWindowRecord {
+        window: QuotaWindowKind::FiveHour,
+        used_pct: None,
+        resets_at_unix: None,
+        source: QuotaSourceKind::RealJobEvent,
+        observed_unix: 3_500,
+    };
+
+    let merged = merge_quota_windows(&previous, &[no_usage], 3_800, 21_600);
+
+    assert!(!merged.five_hour_exhausted);
+    assert_eq!(merged.five_hour_observed_unix, Some(100));
+}
+
+#[test]
+fn five_hour_event_does_not_extend_weekly_ttl_from_its_observation_time() {
+    let previous = subscription("s1", None);
+    let weekly = QuotaWindowRecord {
+        window: QuotaWindowKind::Weekly,
+        used_pct: Some(60),
+        resets_at_unix: Some(10_000),
+        source: QuotaSourceKind::RealJobEvent,
+        observed_unix: 100,
+    };
+    let five_hour = QuotaWindowRecord {
+        window: QuotaWindowKind::FiveHour,
+        used_pct: Some(20),
+        resets_at_unix: Some(12_000),
+        source: QuotaSourceKind::RealJobEvent,
+        observed_unix: 200,
+    };
+    let first = merge_quota_windows(&previous, &[weekly, five_hour], 201, 300);
+    assert_eq!(first.weekly_remaining_pct, Some(40));
+
+    let no_new_weekly = merge_quota_windows(&first, &[], 400, 300);
+    assert_eq!(no_new_weekly.weekly_remaining_pct, None);
+}
+
+#[test]
 fn s12a_unknown_quota_not_reduced_by_reservation() {
     let observed = subscription("s1", None);
     let active = [reservation("s1", 5, true), reservation("s1", 9, true)];
@@ -551,6 +706,59 @@ fn s17_1_fallback_trace_explains_skip_and_pi() {
     assert_eq!(trace.skipped[0].reset_unix, Some(90_000));
 }
 
+#[test]
+fn fallback_trace_treats_missing_snapshots_as_available_and_waiting_as_a_stop() {
+    let codex = model("codex", "codex-model");
+    let claude = model("claude", "claude-model");
+    let pi = model("pi", "primary");
+    let order = [codex.clone(), claude.clone(), pi.clone()];
+
+    let no_snapshot = fallback_trace(
+        &order,
+        &resources(Vec::new(), 500),
+        ApiFallback::AllowedAfterSubscriptions,
+        Units(100),
+    );
+    assert_eq!(no_snapshot.selected, Some(codex.clone()));
+    assert!(!no_snapshot.entered_api);
+
+    let mut waiting_subscription = subscription("codex", Some(50));
+    waiting_subscription.agent_model = codex.clone();
+    waiting_subscription.rate_limited_retry_after_secs = Some(30);
+    let mut available_subscription = subscription("claude", Some(50));
+    available_subscription.agent_model = claude;
+    let waiting = fallback_trace(
+        &order,
+        &resources(vec![waiting_subscription, available_subscription], 500),
+        ApiFallback::AllowedAfterSubscriptions,
+        Units(100),
+    );
+    assert_eq!(waiting.selected, None);
+    assert!(!waiting.entered_api);
+    assert_eq!(waiting.skipped.len(), 1);
+    assert_eq!(
+        waiting.skipped[0].decision,
+        AvailabilityDecision::WaitingOnly {
+            retry_after_secs: Some(30)
+        }
+    );
+
+    let mut quota_subscription = subscription("codex", Some(15));
+    quota_subscription.agent_model = codex.clone();
+    let mut facts = resources(vec![quota_subscription], 500);
+    facts
+        .subscription_reservations
+        .push(reservation("codex", 10, true));
+    let trace = fallback_trace(
+        &[codex.clone(), pi.clone()],
+        &facts,
+        ApiFallback::AllowedAfterSubscriptions,
+        Units(100),
+    );
+    assert_eq!(trace.selected, Some(codex));
+    assert!(!trace.entered_api);
+}
+
 proptest! {
     #[test]
     fn weekly_reservations_never_increase_the_observed_remaining(
@@ -613,7 +821,7 @@ fn release_manifest() -> ReleaseManifestRecord {
     }
 }
 
-fn runtime_contract() -> RuntimeContractFacts {
+fn runtime_contract(build_flavor: BuildFlavorKind) -> RuntimeContractFacts {
     RuntimeContractFacts {
         daemon_protocol: 1,
         monitor_wire: 2,
@@ -626,14 +834,14 @@ fn runtime_contract() -> RuntimeContractFacts {
         active_jobs: 0,
         pending_git_operations: 0,
         drain_gate_active: true,
-        daemon_build_flavor: BuildFlavorKind::TestSupport,
+        daemon_build_flavor: build_flavor,
     }
 }
 
 #[test]
 fn c8_d2_compat_combines_drain_and_migration_requirements() {
     let mut manifest = release_manifest();
-    let mut facts = runtime_contract();
+    let mut facts = runtime_contract(BuildFlavorKind::TestSupport);
     manifest.schema_version = 6;
     assert_eq!(
         release_compat(&manifest, &facts),
@@ -688,9 +896,108 @@ proptest! {
         let mut manifest = release_manifest();
         manifest.schema_version = 6;
         manifest.stage_contract = stage_contract;
-        let facts = runtime_contract();
+        let facts = runtime_contract(BuildFlavorKind::TestSupport);
         prop_assert_eq!(release_compat(&manifest, &facts), ReleaseCompatVerdict::DrainThenSwitch { migration: Some((5, 6)) });
     }
+}
+
+#[test]
+fn c8_d2_compat_first_phase_rejects_in_priority_order_and_respects_build_flavor() {
+    let manifest = release_manifest();
+    let facts = runtime_contract(BuildFlavorKind::Release);
+
+    let mut cases = Vec::new();
+    let mut input = manifest.clone();
+    input.source_tree = None;
+    input.build_flavor = BuildFlavorKind::TestSupport;
+    input.daemon_protocol += 1;
+    cases.push((
+        input,
+        facts.clone(),
+        ReleaseCompatVerdict::Refused(vec![ReleaseIncompatReason::SourceTreeUnknown]),
+    ));
+
+    let mut input = manifest.clone();
+    input.build_flavor = BuildFlavorKind::TestSupport;
+    input.daemon_protocol += 1;
+    cases.push((
+        input,
+        facts.clone(),
+        ReleaseCompatVerdict::Refused(vec![ReleaseIncompatReason::TestSupportBuild]),
+    ));
+
+    let mut input = manifest.clone();
+    input.daemon_protocol += 1;
+    input.monitor_wire += 1;
+    cases.push((
+        input,
+        facts.clone(),
+        ReleaseCompatVerdict::RequiresImageUpgrade(vec![ReleaseIncompatReason::DaemonProtocol {
+            release: 2,
+            daemon: 1,
+        }]),
+    ));
+
+    let mut input = manifest.clone();
+    input.monitor_wire += 1;
+    input.schema_version = 7;
+    cases.push((
+        input,
+        facts.clone(),
+        ReleaseCompatVerdict::RequiresImageUpgrade(vec![ReleaseIncompatReason::MonitorWire {
+            release: 3,
+            daemon: 2,
+        }]),
+    ));
+
+    let mut input = manifest.clone();
+    input.schema_version = 7;
+    let mut out_of_range = facts.clone();
+    out_of_range.db_schema_version = 8;
+    cases.push((
+        input,
+        out_of_range,
+        ReleaseCompatVerdict::RequiresImageUpgrade(vec![
+            ReleaseIncompatReason::SchemaBeyondDaemonRange {
+                release: 7,
+                daemon_max: 6,
+            },
+        ]),
+    ));
+
+    let mut input = manifest.clone();
+    input.schema_version = 4;
+    let mut older_schema = facts.clone();
+    older_schema.daemon_schema_min = 4;
+    cases.push((
+        input,
+        older_schema,
+        ReleaseCompatVerdict::Refused(vec![ReleaseIncompatReason::SchemaOlderThanDb {
+            release: 4,
+            db: 5,
+        }]),
+    ));
+
+    for (manifest, facts, expected) in cases {
+        assert_eq!(release_compat(&manifest, &facts), expected);
+    }
+
+    let mut fixture_manifest = manifest;
+    fixture_manifest.build_flavor = BuildFlavorKind::TestSupport;
+    assert_eq!(
+        release_compat(
+            &fixture_manifest,
+            &runtime_contract(BuildFlavorKind::Release)
+        ),
+        ReleaseCompatVerdict::Refused(vec![ReleaseIncompatReason::TestSupportBuild])
+    );
+    assert_eq!(
+        release_compat(
+            &fixture_manifest,
+            &runtime_contract(BuildFlavorKind::TestSupport)
+        ),
+        ReleaseCompatVerdict::HotSwitch
+    );
 }
 
 fn promotion() -> ReleasePromotionRecord {
@@ -802,11 +1109,48 @@ fn schema_open_verdict_separates_migration_read_only_and_too_new() {
         SchemaOpenVerdict::ReadWrite
     );
     assert_eq!(
-        schema_open_verdict(&range, 7, Some((5, 5))),
+        schema_open_verdict(&range, 7, Some((7, 5))),
         SchemaOpenVerdict::TooNew {
             db: 7,
             max_known: 6
         }
+    );
+}
+
+#[test]
+fn schema_open_verdict_uses_compat_only_when_database_is_above_readable_max() {
+    let range = SchemaRangeRecord {
+        readable_min: 5,
+        readable_max: 6,
+        writable_min: 5,
+        writable_max: 6,
+        migrates_to: None,
+    };
+    assert_eq!(
+        schema_open_verdict(&range, 7, Some((5, 6))),
+        SchemaOpenVerdict::ReadWrite
+    );
+    assert_eq!(
+        schema_open_verdict(&range, 7, Some((5, 7))),
+        SchemaOpenVerdict::ReadOnly
+    );
+    assert_eq!(
+        schema_open_verdict(&range, 7, Some((7, 7))),
+        SchemaOpenVerdict::TooNew {
+            db: 7,
+            max_known: 6,
+        }
+    );
+    assert_eq!(
+        schema_open_verdict(&range, 7, None),
+        SchemaOpenVerdict::TooNew {
+            db: 7,
+            max_known: 6,
+        }
+    );
+    assert_eq!(
+        schema_open_verdict(&range, 6, Some((7, 7))),
+        SchemaOpenVerdict::ReadWrite
     );
 }
 
@@ -815,6 +1159,34 @@ proptest! {
     fn schema_open_never_reads_versions_above_known_max(db in 7u32..u32::MAX) {
         let range = SchemaRangeRecord { readable_min: 5, readable_max: 6, writable_min: 5, writable_max: 6, migrates_to: None };
         prop_assert_eq!(schema_open_verdict(&range, db, None), SchemaOpenVerdict::TooNew { db, max_known: 6 });
+    }
+
+    #[test]
+    fn schema_open_compat_does_not_change_a_version_within_the_readable_range(
+        db in 5u32..=6,
+        min_reader in 0u32..20,
+        min_writer in 0u32..20,
+    ) {
+        let range = SchemaRangeRecord { readable_min: 5, readable_max: 6, writable_min: 5, writable_max: 6, migrates_to: None };
+        let baseline = schema_open_verdict(&range, db, None);
+        let with_compat = schema_open_verdict(&range, db, Some((min_reader, min_writer)));
+        prop_assert_eq!(with_compat, baseline);
+    }
+
+    #[test]
+    fn schema_open_uses_binary_ranges_against_newer_database_compat(
+        min_reader in 0u32..10,
+        min_writer in 0u32..10,
+    ) {
+        let range = SchemaRangeRecord { readable_min: 5, readable_max: 6, writable_min: 5, writable_max: 6, migrates_to: None };
+        let expected = if range.readable_max < min_reader {
+            SchemaOpenVerdict::TooNew { db: 7, max_known: 6 }
+        } else if range.writable_max < min_writer {
+            SchemaOpenVerdict::ReadOnly
+        } else {
+            SchemaOpenVerdict::ReadWrite
+        };
+        prop_assert_eq!(schema_open_verdict(&range, 7, Some((min_reader, min_writer))), expected);
     }
 }
 
@@ -869,7 +1241,7 @@ fn volume_set_verdict_covers_fresh_resume_ready_and_mismatch() {
             ]
             .map(|kind| (kind, None)),
             &empty,
-            false,
+            None,
             None
         ),
         VolumeSetVerdict::FreshInit
@@ -878,18 +1250,94 @@ fn volume_set_verdict_covers_fresh_resume_ready_and_mismatch() {
     partial.pop();
     partial.push((VolumeKind::Releases, None));
     assert_eq!(
-        volume_set_verdict(&partial, &empty, false, None),
+        volume_set_verdict(&partial, &empty, None, None),
         VolumeSetVerdict::ResumeInit { key: key.clone() }
     );
     let complete = volume_records(&key, VolumeSetStateKind::Complete);
     assert_eq!(
-        volume_set_verdict(&complete, &empty, true, Some(&key)),
+        volume_set_verdict(&complete, &empty, Some(5), Some(&key)),
         VolumeSetVerdict::Ready
     );
     assert!(matches!(
-        volume_set_verdict(&complete, &empty, true, Some(&VolumeSetKey("other".into()))),
+        volume_set_verdict(
+            &complete,
+            &empty,
+            Some(5),
+            Some(&VolumeSetKey("other".into()))
+        ),
         VolumeSetVerdict::Refuse { .. }
     ));
+}
+
+#[test]
+fn volume_set_verdict_refuses_complete_without_db_identity_and_nonempty_missing_volume() {
+    let key = VolumeSetKey("same-key".into());
+    let complete = volume_records(&key, VolumeSetStateKind::Complete);
+    let initializing = volume_records(&key, VolumeSetStateKind::Initializing);
+    let empty = empty_volumes();
+
+    assert!(matches!(
+        volume_set_verdict(&complete, &empty, None, None),
+        VolumeSetVerdict::Refuse { .. }
+    ));
+
+    let mut missing_record = initializing.clone();
+    missing_record.pop();
+    missing_record.push((VolumeKind::Claim, None));
+    let mut nonempty = empty;
+    if let Some((_, value)) = nonempty
+        .iter_mut()
+        .find(|(volume, _)| *volume == VolumeKind::Claim)
+    {
+        *value = true;
+    }
+    assert!(matches!(
+        volume_set_verdict(&missing_record, &nonempty, None, None),
+        VolumeSetVerdict::Refuse { .. }
+    ));
+
+    assert!(matches!(
+        volume_set_verdict(&initializing, &empty_volumes(), Some(1), None),
+        VolumeSetVerdict::Refuse { .. }
+    ));
+}
+
+#[test]
+fn volume_set_verdict_resumes_init_after_core_init_crash_at_user_version_zero() {
+    let key = VolumeSetKey("same-key".into());
+    let initializing = volume_records(&key, VolumeSetStateKind::Initializing);
+
+    assert_eq!(
+        volume_set_verdict(&initializing, &empty_volumes(), Some(0), None),
+        VolumeSetVerdict::ResumeInit { key }
+    );
+}
+
+#[test]
+fn volume_set_verdict_refuses_nonzero_user_version_without_db_identity() {
+    let key = VolumeSetKey("same-key".into());
+    let initializing = volume_records(&key, VolumeSetStateKind::Initializing);
+
+    assert!(matches!(
+        volume_set_verdict(&initializing, &empty_volumes(), Some(1), None),
+        VolumeSetVerdict::Refuse { .. }
+    ));
+}
+
+#[test]
+fn volume_set_verdict_starts_fresh_init_when_db_is_absent() {
+    let no_records = [
+        VolumeKind::State,
+        VolumeKind::Git,
+        VolumeKind::Claim,
+        VolumeKind::Releases,
+    ]
+    .map(|kind| (kind, None));
+
+    assert_eq!(
+        volume_set_verdict(&no_records, &empty_volumes(), None, None),
+        VolumeSetVerdict::FreshInit
+    );
 }
 
 #[test]
@@ -1022,6 +1470,55 @@ fn c9_installer_next_never_removes_before_all_checks() {
         outcome,
         InstallerStepOutcome::Advance(InstallerStepKind::RemoveLegacy)
     );
+}
+
+#[test]
+fn c9_installer_journals_the_first_scan_before_fence_and_post_shutdown_scan_after_stop() {
+    let scan = LegacyScanRecord {
+        non_terminal_claims: Vec::new(),
+        active_attempts: 0,
+        pending_effects: 0,
+        live_writers: Vec::new(),
+        scanned_unix: 1,
+    };
+    let base = InstallerRunRecord {
+        id: InstallerRunId("run-scan-order".into()),
+        step: InstallerStepKind::AcquireLock,
+        fence: ReplacementFence::default(),
+        first_scan: None,
+        post_shutdown_scan: None,
+        stopped: None,
+        deletion_started: false,
+        recovered_from: None,
+        install_progress: None,
+        journal_seq: 0,
+    };
+    let (locked, _) = installer_next(&base, &InstallerStepEvent::LockAcquired);
+    let (first, _) = installer_next(&locked, &InstallerStepEvent::Scanned(scan.clone()));
+    assert_eq!(first.first_scan, Some(scan.clone()));
+    assert_eq!(first.post_shutdown_scan, None);
+
+    let (fenced, _) = installer_next(&first, &InstallerStepEvent::FenceEstablished);
+    let (stopping, _) = installer_next(&fenced, &InstallerStepEvent::StepSucceeded);
+    let (stopped, _) = installer_next(&stopping, &InstallerStepEvent::LegacyStopped);
+    let (awaiting, _) = installer_next(
+        &stopped,
+        &InstallerStepEvent::ShutdownAcked { acknowledged: true },
+    );
+    let mut post_shutdown = scan;
+    post_shutdown.scanned_unix = 2;
+    let (after_scan, _) = installer_next(
+        &awaiting,
+        &InstallerStepEvent::Scanned(post_shutdown.clone()),
+    );
+    assert_eq!(
+        after_scan.first_scan,
+        Some(LegacyScanRecord {
+            scanned_unix: 1,
+            ..post_shutdown.clone()
+        })
+    );
+    assert_eq!(after_scan.post_shutdown_scan, Some(post_shutdown));
 }
 
 fn installer_to_restart_check(
@@ -1242,6 +1739,6 @@ proptest! {
         let other = VolumeSetKey(other);
         prop_assume!(other != key);
         let records = volume_records(&key, VolumeSetStateKind::Complete);
-        prop_assert!(matches!(volume_set_verdict(&records, &empty_volumes(), true, Some(&other)), VolumeSetVerdict::Refuse { .. }), "database identity mismatch must refuse");
+        prop_assert!(matches!(volume_set_verdict(&records, &empty_volumes(), Some(1), Some(&other)), VolumeSetVerdict::Refuse { .. }), "database identity mismatch must refuse");
     }
 }

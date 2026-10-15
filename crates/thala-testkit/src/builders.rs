@@ -2297,6 +2297,8 @@ mod tests {
                     five_hour_reset_unix: None,
                     observed_unix: None,
                     valid_until_unix: None,
+                    weekly_observed_unix: None,
+                    five_hour_observed_unix: None,
                 });
         }
         facts.evidence.retain(|evidence| {
@@ -3296,6 +3298,8 @@ mod tests {
             five_hour_reset_unix: None,
             observed_unix: None,
             valid_until_unix: None,
+            weekly_observed_unix: None,
+            five_hour_observed_unix: None,
         }];
 
         facts.blocked_deadline_passed = false;
@@ -3349,6 +3353,8 @@ mod tests {
             five_hour_reset_unix: None,
             observed_unix: None,
             valid_until_unix: None,
+            weekly_observed_unix: None,
+            five_hour_observed_unix: None,
         }];
         let waiting = continue_step("rate limit snapshot", &facts);
         assert!(waiting.actions().iter().any(|action| matches!(

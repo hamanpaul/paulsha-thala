@@ -201,6 +201,14 @@ pub fn installer_next(
         InstallerStepOutcome::Advance(step)
     };
     let outcome = match (run.step, event) {
+        (_, InstallerStepEvent::Scanned(scan))
+            if run.fence.state == FenceState::NotEstablished
+                && !run.fence.legacy_stopped
+                && run.first_scan.is_none() =>
+        {
+            next.first_scan = Some(scan.clone());
+            advance(run.step)
+        }
         (InstallerStepKind::AcquireLock, InstallerStepEvent::LockBusy) => {
             stop_installer(&mut next, InstallerStopReason::LockHeld)
         }

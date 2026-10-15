@@ -171,6 +171,8 @@ pub fn availability_inputs(
         five_hour_reset_unix: quota.and_then(|q| q.five_hour_reset_unix),
         observed_unix: Some(record.observed_unix),
         valid_until_unix: quota.map(|q| observation_valid_until(record.observed_unix, q)),
+        weekly_observed_unix: None,
+        five_hour_observed_unix: None,
     }
 }
 

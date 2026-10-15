@@ -280,6 +280,9 @@ fn s8_1_each_free_command_uses_ten_seconds_and_timeout_results_stay_unknown() {
             table.commands.values().cloned().collect::<BTreeSet<_>>()
         );
         match table.harness {
+            HarnessKind::Pi => unreachable!(
+                "M4 的出貨表尚無 pi（WP6 交付 pi.json）；此處只走訪 codex／claude／agy 表"
+            ),
             HarnessKind::Codex | HarnessKind::Claude => {
                 assert_eq!(record.version.as_deref(), Some("fake-cli 1.0"));
                 assert_eq!(record.login, LoginState::Unknown);
@@ -592,6 +595,9 @@ fn s8_2_dispatch_launch_argv_excludes_prompt_content_and_prompt_path() {
             .to_string_lossy()
             .into_owned();
         let expected = match table.harness {
+            HarnessKind::Pi => unreachable!(
+                "M4 的出貨表尚無 pi（WP6 交付 pi.json）；此處只走訪 codex／claude／agy 表"
+            ),
             HarnessKind::Codex => vec![
                 "exec",
                 "--json",
@@ -763,6 +769,9 @@ fn s11_12_discover_reports_six_fields_per_harness() {
         assert!(!record.quota_readable);
         assert!(record.signals.contains(&DiscoverySignalKind::CliVersion));
         match record.harness {
+            HarnessKind::Pi => unreachable!(
+                "M4 的出貨表尚無 pi（WP6 交付 pi.json）；此處只走訪 codex／claude／agy 表"
+            ),
             HarnessKind::Codex | HarnessKind::Claude => {
                 assert_eq!(record.login, LoginState::LoggedIn);
                 assert!(record.signals.contains(&DiscoverySignalKind::LoginStatus));
@@ -1838,6 +1847,8 @@ fn quota(
         five_hour_reset_unix: None,
         observed_unix: Some(observed_unix),
         valid_until_unix: Some(valid_until_unix),
+        weekly_observed_unix: None,
+        five_hour_observed_unix: None,
     }
 }
 
@@ -1868,6 +1879,7 @@ fn write_discovery_snapshot(
 
 fn harness_name(harness: HarnessKind) -> &'static str {
     match harness {
+        HarnessKind::Pi => "pi",
         HarnessKind::Codex => "codex",
         HarnessKind::Claude => "claude",
         HarnessKind::Agy => "agy",
@@ -1878,6 +1890,9 @@ fn harness_name(harness: HarnessKind) -> &'static str {
 fn e4_shipped_codex_and_claude_declare_materialized_skills_and_permission_flags() {
     for table in harness_tables().unwrap() {
         match table.harness {
+            HarnessKind::Pi => unreachable!(
+                "M4 的出貨表尚無 pi（WP6 交付 pi.json）；此處只走訪 codex／claude／agy 表"
+            ),
             HarnessKind::Codex => {
                 assert_eq!(table.skill_support, SkillSupport::MaterializedDirectory);
                 assert!(table.skill_usage_reporting);

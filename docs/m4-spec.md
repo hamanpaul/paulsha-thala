@@ -983,6 +983,8 @@ pub fn api_profile_login_state(profile: &ApiProfileRecord, key_file_present: boo
 
 ### 4.3 resource.rs additive：quota 視窗、每訂閱預留、fallback 說明
 
+既有 `SubscriptionAvailability`（M1 型別）additive 欄位（m4-wp1-r4-rulings、m4-wp1-r5-rulings (a)；皆 `#[serde(default, skip_serializing_if = "Option::is_none")]`）：`weekly_reset_unix`、`five_hour_reset_unix`、`observed_unix`（兩視窗較新者）、`valid_until_unix`（只在輸出時取兩視窗到期的 min，判定不得讀它）、`weekly_observed_unix`、`five_hour_observed_unix`（各視窗自身最近一次觀測時間；各視窗只接受不舊於此值的事件，無 usage 事件不移動它）。
+
 ```rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -3687,6 +3689,11 @@ C 稿 §13.2 的第 2 列（`next_step.rs:4336` 的 `> 0` 改 `>= estimated_unit
 | m4-wp1-r3-rulings（2026-10-15） | WP1 第 3 輪 spec_gaps：weekly 與 5h 共用 `observed_unix`／`valid_until_unix`；`forge_refresh_needed` 缺 slug；`volume_set_verdict` 無法區分 `user_version` 0 與 ≥1 缺 identity；F-PI9(g) 屬 store | (a) 共用觀測時間欄位接受為 M4 已知限制（<10% 觀測保持到 reset 不受影響；≥10% 的 weekly TTL 可能被 5h 事件延長，最壞結果是真實 job 回 quota 錯誤後改標；M5 實跑評估，列 §16）；(b) §4.8 `forge_refresh_needed` 增 `repo_slug` 參數（已同步）；(c) `volume_set_verdict` 第三參數改為 `db_user_version: Option<u32>`：Some(0) 依 §5.6 第 2 列可 ResumeInit、Some(n≥1) 且無 identity 依第 8 列 Refuse（WP1 第 4 輪實作）；(d) F-PI9(g) 移交 WP7 |
 | m4-wp2-r1-rulings（2026-10-15） | WP2 第 1 輪：M3 既有 `crates/thala-store/tests/connection.rs` 三個斷言 `user_version == 4` 在 0005 後為 5 | 允許只改這三處（或改引用最新版本常數）；additive migration 使最新版本遞增屬必然變化，不視為修改 M1～M3 fixture 期望行為 |
 | m4-wp1-merge（2026-10-15，待 CI） | WP1 `m4-domain-types`：§4.2～§4.10 domain 型別與純函式、`HarnessKind::Pi` 與機械性修補、D-23 M1 修補（首選排除 pi、空集合進 API lane、SemanticRepair 沿用 pi 與缺前次 job 不放行）、`merge_quota_windows`（<10% 保持到 reset）、`fallback_trace`＝推導、`release_compat` 兩階段、`schema_open_verdict`（D-17 compat）、`volume_set_verdict`（`db_user_version`）、`uid_release_condition`、`installer_next` 的 `first_scan`、forge key 用 `repo_slug`、`uid_pools`／`api_profiles` 設定欄位 | Codex 4 輪（r1 卡跨 crate 修補授權、r2 全綠、r3 修 Sonnet 11 項、r4 volume 判定）；Sonnet 審查 1 次（11 項全採納，m4-wp1-r1～r3-rulings）；一次性 CI 【待填】 |
+| m4-wp2-r2-rulings（2026-10-15） | WP2 Sonnet 審查 5 medium＋4 low（root 判定依賴 /proc/self 擁有者、O_NOFOLLOW 寫死 x86 值、F-REL35 第一組假綠、open_for_restore 缺正向測試、部分唯一索引無測試等） | 全部交第 3 輪；允許 thala-store 新增 unix 條件式 libc 依賴；既有 migration.rs 版本號、表數與 MIGRATIONS 切片的改寫屬 additive migration 必然結果，採納 |
+| m4-wp1-r4-rulings（2026-10-15） | WP1 確認審查：共用 `valid_until_unix` 使 5h 到期提早清掉仍有效的 weekly（含 <10%，第 3 輪回歸）；舊事件過濾被移除 | **推翻 m4-wp1-r3-rulings (a)**：`SubscriptionAvailability` 新增 additive 欄位 `weekly_observed_unix`、`five_hour_observed_unix`（serde 預設；§13.6 第 19 列範圍），判定一律依各視窗自己的觀測與 reset，不讀共用 `valid_until_unix`（只在輸出時取 min）；各視窗只接受不舊於自身觀測的事件；無 usage 事件不移動到期基準。WP1 第 5 輪實作 |
+| m4-wp4a1-r2-rulings（2026-10-15） | WP4a-1 astra r2：CA bootstrap 改從浮動 archive 安裝，破壞 O-12 系統套件鎖定 | runtime-base 改以 `COPY --from=<digest 鎖定的 builder 階段>` 取得 CA bundle（`/etc/ssl/certs/ca-certificates.crt`），再以 https 連 apt snapshot 安裝鎖版 ca-certificates；全程不使用浮動來源。其餘 astra r2 發現交第 3 輪 |
+| m4-wp2-r3-rulings（2026-10-15） | WP2 第 3 輪確認審查 3 項 low | (1) 鎖檔 `O_NOFOLLOW` 為縱深防禦，後續 symlink_metadata＋same_file 檢查才是主防線，接受、程式註解說明；(2) `open_for_restore` 的「持舊鎖 fd 後鎖路徑被換成 symlink」分支測試交 WP3 補（WP3 改既有開檔入口）；(3) `/proc` 不可讀時所有鎖入口 fail-closed，接受（thala-store `unsafe_code=forbid` 不能用 `geteuid`）；Linux 部署需掛 `/proc`（容器預設具備） |
+| m4-wp1-r5-rulings（2026-10-15） | WP1 第 5 輪 spec_gaps：§4.3 未宣告 `weekly_observed_unix`／`five_hour_observed_unix`；store 載入路徑仍以 M3 `effective_availability` 依共用 `valid_until_unix` 清除 quota；新增測試無獨立 fixture ID；一次性 CI r1 因 test-support 輔助碼的 `HarnessKind` match 缺 Pi 而失敗 | (a) §4.3 補宣告兩欄（serde 預設，additive）；(b) store 載入路徑改依各視窗分別判定交 WP3（WP3 brief 已加）；(c) 新增 quota 案例歸 F-Q2／F-Q7 系列，pi capability 案例歸 F-PI9；(d) 編排者補 test-support 輔助碼 7 處 match（名稱型回 "pi"，斷言型 `unreachable!`：M4 出貨表尚無 pi，WP6 交付 pi.json 後由 WP6 改為實際斷言）；Codex 規則加 test-support all-targets clippy |
 
 ### 14.7 需 owner 提供的資源清單（C 稿 §14.5 移植；開工前即可準備）
 - **pi**（O-01）：執行形態、執行檔或套件來源與版本、profile（Azure 或 LiteLLM、endpoint、model 對照）、key 檔、API budget 的千 token 上限。

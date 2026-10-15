@@ -1649,6 +1649,7 @@ fn m3_wp10_r16_real_core_rejects_stale_conflict_approval_after_harvesting_new_re
         (thala_domain::agent::HarnessKind::Claude, "fake-claude"),
     ] {
         let harness_name = match harness {
+            thala_domain::agent::HarnessKind::Pi => "pi",
             thala_domain::agent::HarnessKind::Codex => "codex",
             thala_domain::agent::HarnessKind::Claude => "claude",
             thala_domain::agent::HarnessKind::Agy => "agy",

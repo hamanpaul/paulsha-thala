@@ -1280,6 +1280,7 @@ fn resolve_fake_harness_executables(
     )]);
     for table in &tables {
         let name = match table.harness {
+            thala_domain::agent::HarnessKind::Pi => "pi",
             thala_domain::agent::HarnessKind::Codex => "codex",
             thala_domain::agent::HarnessKind::Claude => "claude",
             thala_domain::agent::HarnessKind::Agy => "agy",

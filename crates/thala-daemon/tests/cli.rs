@@ -1329,6 +1329,7 @@ fn s11_12_status_agents_equal_availability_table() {
 
 fn harness_name_for_test(harness: thala_domain::agent::HarnessKind) -> &'static str {
     match harness {
+        thala_domain::agent::HarnessKind::Pi => "pi",
         thala_domain::agent::HarnessKind::Codex => "codex",
         thala_domain::agent::HarnessKind::Claude => "claude",
         thala_domain::agent::HarnessKind::Agy => "agy",

@@ -28,6 +28,25 @@ const SUBSCRIBE_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const SUBSCRIBE_STOP_SLICE: Duration = Duration::from_millis(50);
 const EVENT_PAGE_SIZE: u32 = 1000;
 
+/// M4 維護旗標（§9.5 第 (0) 步、§13.6 第 32 列；與全域 stop 分離）。WP0b：預設關閉，未設時行為與 M3 相同。
+static MAINTENANCE: AtomicBool = AtomicBool::new(false);
+
+/// 設定或解除維護旗標。WP11 在回退還原開始時設起、還原程序結束後解除。
+pub fn set_maintenance(active: bool) {
+    MAINTENANCE.store(active, Ordering::Release);
+}
+
+/// 維護旗標是否設起；設起時新連線不開 DB、立即關閉。
+pub fn maintenance_active() -> bool {
+    MAINTENANCE.load(Ordering::Acquire)
+}
+
+/// 等待既有服務執行緒結束（連線數歸零）。WP0b：恆回 true；實作屬 WP11。
+pub fn wait_for_connections_drained(timeout: Duration) -> bool {
+    let _ = timeout;
+    true
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct ServeLimits {
     pub(crate) max_connections: usize,
@@ -203,6 +222,9 @@ fn serve_connection<C: MonitorConnection>(
     stop: Arc<AtomicBool>,
     limits: ServeLimits,
 ) -> io::Result<()> {
+    if maintenance_active() {
+        return Ok(());
+    }
     let database =
         thala_store::connection::open_read_only(Path::new(state_db)).map_err(store_io_error)?;
     let mut reader = BufReader::new(connection);

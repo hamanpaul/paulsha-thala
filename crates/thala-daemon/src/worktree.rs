@@ -2039,6 +2039,9 @@ fn cleanup_closed_claim_refs(
         }
         let temporary_prefix = format!("refs/thala/ship/{claim}/");
         for (reference, _) in git.for_each_ref(&temporary_prefix).map_err(git_io)? {
+            if !crate::gates::git_effects_open(connection)? {
+                continue;
+            }
             if let Err(error) = delete_ref_if_present(git, &reference) {
                 doctor.push(worktree_doctor(
                     DoctorKind::TemporaryRefResidual,

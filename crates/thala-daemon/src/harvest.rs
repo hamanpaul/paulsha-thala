@@ -184,6 +184,9 @@ fn harvest_job(
     if !confirmed_exit {
         return Ok(());
     }
+    if !crate::uid_lease::processes_cleared(connection, &job.r#ref)? {
+        return Ok(());
+    }
     if terminal_malformed {
         terminal = None;
     }
@@ -252,9 +255,18 @@ fn harvest_job(
         }
     }
     (result, evidence) = prepare_harvest_evidence(result, evidence);
+    // D-27：builder 的 harvest 會匯入 attempt 物件（寫共用 store）並可能更新 builder ref，都是 git 效果；
+    // 閘門關閉時本輪不收取此 job，稍後重試（與 processes_cleared 為 false 的提前返回相同）。
+    if job.persona == thala_domain::persona::Persona::Builder
+        && !crate::gates::git_effects_open(connection)?
+    {
+        return Ok(());
+    }
     let (candidate, candidate_touched_paths) = builder_candidate_at_harvest(
         connection,
         git,
+        &config.paths,
+        config.object_import_timeout_secs,
         &facts,
         job,
         &launch,
@@ -294,6 +306,7 @@ fn harvest_job(
         || crate::crash_point::crash_point(crate::crash_point::CrashPoint::CoreHarvestBeforeCommit),
     )
     .map_err(store_error)?;
+    crate::cred_grant::revoke(connection, config, &job.r#ref)?;
     if let Some(plan) = planner_plan {
         if let Err(error) = adopt_planner_plan(connection, &facts, plan, git) {
             eprintln!(
@@ -352,9 +365,13 @@ fn record_candidate_not_retained(
 /// Validate the builder's detached HEAD again at collection time, then persist its commit through
 /// a Core-owned branch ref and an accepted job-output candidate. A builder that left no new commit
 /// records `CandidateNotRetained` instead.
+// M4 WP0b：匯入掛點需要 paths 與逾時（§13.6 第 27 列）；參數數量超過 clippy 門檻屬預期。
+#[allow(clippy::too_many_arguments)]
 fn builder_candidate_at_harvest(
     connection: &Connection,
     git: &thala_git::cli::GitCli,
+    paths: &crate::config::RuntimePaths,
+    object_import_timeout_secs: u64,
     facts: &thala_domain::facts::ClaimFacts,
     job: &Job,
     launch: &thala_domain::job::LaunchRecord,
@@ -402,6 +419,18 @@ fn builder_candidate_at_harvest(
     };
     if head == launch_commit {
         record_candidate_not_retained(connection, job, head)?;
+        return Ok((None, None));
+    }
+    if !crate::objects_import::import_attempt(
+        connection,
+        git,
+        paths,
+        object_import_timeout_secs,
+        &job.r#ref,
+        launch,
+    )? {
+        result.outcome = JobOutcome::Failed(FailureClass::BranchMutation);
+        record_unretained_builder_output(connection, job, launch, terminal)?;
         return Ok((None, None));
     }
 
@@ -2013,6 +2042,8 @@ mod tests {
         let (candidate, touched_paths) = builder_candidate_at_harvest(
             &connection,
             &git_cli,
+            &crate::config::runtime_paths_from(Path::new("/"), Path::new("/")),
+            120,
             &facts,
             &job,
             &launch,

@@ -229,14 +229,22 @@ fn run_daemon() -> io::Result<()> {
     thala_daemon::platform::unix::install_daemon_shutdown_handlers(&ready_cleanup_path)?;
     #[cfg(windows)]
     thala_daemon::platform::windows::install_daemon_shutdown_handler(&ready_cleanup_path)?;
+    thala_daemon::container::preflight()?;
+    thala_daemon::volume::check_identity()?;
+    thala_daemon::layout::ensure_missing()?;
     let (trust_mode, isolation_ready) = trust_mode(&config);
     if trust_mode == TrustMode::Observe {
         eprintln!("{} warn 多 UID 未啟用，未派工", unix_now());
     }
     check_database_ownership(&config, trust_mode)?;
+    thala_daemon::db::open_or_init()?;
     let connection =
         thala_store::connection::open_path(Path::new(&config.paths.state_db)).map_err(store_io)?;
     ensure_db_sidecar_ownership(&config, trust_mode)?;
+    thala_daemon::release::startup()?;
+    thala_daemon::cred::initial_sync()?;
+    thala_daemon::uid_lease::reconcile(&connection)?;
+    thala_daemon::gates::load(&connection)?;
     let mut startup_doctor_entries = Vec::new();
 
     let (instance_source, epoch) = runtime_epoch()?;
@@ -549,6 +557,8 @@ fn run_daemon() -> io::Result<()> {
         if shutdown_requested() {
             break;
         }
+        thala_daemon::schedule::tick(&connection)?;
+        thala_daemon::release::process_requests(&connection)?;
         thread::sleep(deadlines.loop_interval);
     }
 
@@ -2114,6 +2124,7 @@ fn parse_crash_point(name: &str) -> Option<thala_daemon::crash_point::CrashPoint
         "worktree_after_ref_persisted_before_deleted" => C::WorktreeAfterRefPersistedBeforeDeleted,
         "worktree_after_deleted_before_remove" => C::WorktreeAfterDeletedBeforeRemove,
         "core_dispatch_after_commit" => C::CoreDispatchAfterCommit,
+        "core_init_before_commit" => C::CoreInitBeforeCommit,
         _ => return None,
     })
 }

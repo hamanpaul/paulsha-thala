@@ -128,6 +128,8 @@ enum Commands {
         #[command(flatten)]
         output: OutputOptions,
     },
+    #[command(subcommand)]
+    M4(crate::cli_m4::M4Command),
 }
 
 #[derive(Debug, Default, Args)]
@@ -139,7 +141,7 @@ struct OutputOptions {
 }
 
 #[derive(Debug)]
-enum CliError {
+pub(crate) enum CliError {
     Input(&'static str),
     Rejected(&'static str),
     Store,
@@ -311,6 +313,7 @@ fn handle_command(
                 }
             }
         }
+        Commands::M4(command) => command.run(config, environment),
         Commands::Refresh {
             agents,
             skills,

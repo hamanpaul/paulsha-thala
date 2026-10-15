@@ -28,7 +28,7 @@ required-features = ["test-support"]
 
 [features]
 default = []
-test-support = []
+test-support = ["thala-store/test-support"]
 
 [dependencies]
 thala-domain.workspace = true

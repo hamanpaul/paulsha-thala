@@ -9,6 +9,7 @@ publish = false
 [features]
 default = []
 fixtures = []
+test-support = []
 
 [dependencies]
 thala-domain.workspace = true

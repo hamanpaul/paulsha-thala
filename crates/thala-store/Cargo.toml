@@ -21,6 +21,7 @@ thiserror.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
+thala-store = { path = ".", features = ["test-support"] }
 thala-testkit.workspace = true
 tempfile.workspace = true
 

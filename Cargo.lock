@@ -723,6 +723,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thala-domain",
+ "thala-store",
  "thala-testkit",
  "thiserror",
 ]

@@ -3456,7 +3456,7 @@ fn start_real_timeout_without_runtime(
 ) -> (
     TestRuntime,
     thala_daemon::config::DaemonConfig,
-    thala_store::connection::Connection,
+    thala_store::connection::StoreConnectionReceipt,
     thala_domain::job::Job,
     std::path::PathBuf,
     DelayedRuntimeWrapper,

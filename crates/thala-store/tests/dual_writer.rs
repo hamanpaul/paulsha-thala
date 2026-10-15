@@ -4,7 +4,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use thala_domain::job::RuntimeInstanceSource;
 use thala_domain::projection::{events_page_is_gapless, MonitorCursor};
-use thala_store::connection::{open_path, Connection};
+use thala_store::connection::{open_path, StoreConnectionReceipt};
 use thala_store::facts::events_after;
 use thala_store::write::{insert_notification, record_runtime_instance};
 
@@ -112,13 +112,13 @@ fn s15_2_cursor_replay_has_no_gap_under_concurrent_writes() {
     assert_eq!(events.last().unwrap().cursor, MonitorCursor(2_000));
 }
 
-fn write_core_hints(connection: Connection) {
+fn write_core_hints(connection: StoreConnectionReceipt) {
     for _ in 0..1_000 {
         insert_notification(&connection, None, "next_step_changed").expect("Core hint transaction");
     }
 }
 
-fn write_daemon_instances(connection: Connection) {
+fn write_daemon_instances(connection: StoreConnectionReceipt) {
     for index in 0..1_000_u64 {
         record_runtime_instance(
             &connection,

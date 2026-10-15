@@ -3,14 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
-use thala_domain::agent::{
-    availability_inputs, effective_availability, merge_discovery, merge_quota_observation,
-    DiscoveryRecord, HarnessKind,
-};
+use thala_domain::agent::{availability_inputs, merge_discovery, DiscoveryRecord, HarnessKind};
 use thala_domain::authorization::{AgentModel, Authorization};
-use thala_domain::budget::{
-    balance, Budget, BudgetOwner, BudgetScope, LedgerEntry, SettlementKey, Units,
-};
+use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, LedgerEntry, SettlementKey, Units};
 use thala_domain::candidate::{
     AcceptanceRecord, Candidate, CandidateIdentity, CandidateRefRecord, Lineage, Surface,
 };
@@ -47,7 +42,9 @@ use thala_domain::projection::{
     MonitorError, NotificationKind, NotificationRecord, RuntimeStatusView, SkillStatusView,
 };
 use thala_domain::resource::{decide_availability, AvailabilityDecision};
-use thala_domain::resource::{ResourceFacts, SubscriptionAvailability};
+use thala_domain::resource::{
+    merge_quota_windows, ResourceFacts, SubscriptionAvailability, SubscriptionReservationRecord,
+};
 use thala_domain::ship_candidate::{ConflictInfo, MergeStrategy, ShipCandidate, TargetTip};
 use thala_domain::skill::{SkillListSnapshot, SkillValidation};
 use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
@@ -114,6 +111,20 @@ impl_from_json!(
     BudgetScope,
     thala_domain::budget::LedgerKind,
     RuntimeInstanceSource,
+    thala_domain::budget::UsageRecord,
+    thala_domain::resource::FallbackTrace,
+    thala_domain::job::UidLeaseRecord,
+    thala_domain::job::CredentialGrantRecord,
+    thala_domain::release::ReleaseManifestRecord,
+    thala_domain::release::ReleasePromotionRecord,
+    thala_domain::release::ReleaseRequestRecord,
+    thala_domain::release::RefreshFreshnessRecord,
+    thala_domain::release::VolumeSetKey,
+    thala_domain::merge_queue::MergeIntentRecord,
+    thala_domain::ship_candidate::ShipRefRecord,
+    thala_domain::forge::ForgeRefreshIntent,
+    thala_domain::forge::ForgeEtagRecord,
+    thala_domain::forge::ForgeResponseKind,
 );
 
 fn decode<T: FromJson>(source: &str) -> Result<T, StoreError> {
@@ -1350,12 +1361,31 @@ fn load_runtime_subscriptions(
     let mut availability = quotas
         .into_iter()
         .map(|(key, stored)| {
-            let stored = effective_availability(&stored, now_unix);
+            // Weekly and five-hour quota observations have independent clocks. A shared
+            // legacy valid_until value must not erase a still-current window. Preserve the
+            // legacy expiry behavior only for the independent rate-limit observation.
+            let legacy_valid_until = stored.valid_until_unix;
+            let has_window_observations =
+                stored.weekly_observed_unix.is_some() || stored.five_hour_observed_unix.is_some();
+            let mut stored = merge_quota_windows(&stored, &[], now_unix, 21_600);
+            if legacy_valid_until.is_some_and(|expires_at| now_unix >= expires_at) {
+                stored.rate_limited_retry_after_secs = None;
+            }
+            if !has_window_observations
+                && stored.weekly_remaining_pct.is_none()
+                && !stored.five_hour_exhausted
+            {
+                stored.valid_until_unix = legacy_valid_until;
+            }
             let discovery = discoveries
                 .values()
                 .find(|record| harness_name(record.harness) == key.0);
             let value = discovery.map_or(Some(stored.clone()), |record| {
-                merge_quota_observation(None, Some(stored.clone()), record, now_unix)
+                let mut current = stored.clone();
+                current.cli_present = record.cli_present;
+                current.credential_ok = record.cli_present
+                    && record.login != thala_domain::agent::LoginState::LoggedOut;
+                Some(current)
             });
             (key, value)
         })
@@ -2067,7 +2097,7 @@ pub(crate) fn load_claim_facts_in_transaction(
     let worktrees = load_worktrees(connection, id)?;
     let candidate_refs = load_candidate_refs(connection, id)?;
     let cleanup_candidate_references = load_cleanup_candidate_references(connection, id, &claim)?;
-    let resources = load_resources(connection, &authorization, &budgets, &ledger)?;
+    let resources = load_resources(connection, &authorization)?;
     let blocked_deadline_passed = authorization.blocked_ask_after_secs.is_none();
     // The schema has no daemon runtime authority. The empty value marks this external fact as
     // unavailable; adapters with the current runtime id supply it alongside the loaded facts.
@@ -2407,6 +2437,45 @@ pub(crate) fn load_gate_records(connection: &Connection) -> Result<Vec<GateRecor
     .collect()
 }
 
+/// Load the durable M4 gate history used by dispatch and external-effect guards.
+pub fn load_dispatch_gates(
+    connection: &Connection,
+) -> Result<Vec<thala_domain::release::DispatchGateRecord>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT reason, opened_seq, closed_seq, detail FROM dispatch_gates
+         ORDER BY opened_seq, gate_id",
+    )?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(statement);
+    rows.into_iter()
+        .map(|row| {
+            let (reason, opened_seq, closed_seq, detail) = row;
+            Ok(thala_domain::release::DispatchGateRecord {
+                reason: serde_json::from_str(&format!("\"{reason}\""))?,
+                opened_seq: Seq(u64::try_from(opened_seq)
+                    .map_err(|_| StoreError::InvalidData("dispatch gate 序號為負值".into()))?),
+                closed_seq: closed_seq
+                    .map(|value| {
+                        u64::try_from(value).map(Seq).map_err(|_| {
+                            StoreError::InvalidData("dispatch gate close 序號為負值".into())
+                        })
+                    })
+                    .transpose()?,
+                detail,
+            })
+        })
+        .collect()
+}
+
 fn load_evidence_seq(
     connection: &Connection,
     claim: &ClaimId,
@@ -2557,8 +2626,6 @@ fn load_candidate_refs(
 fn load_resources(
     connection: &Connection,
     authorization: &Authorization,
-    budgets: &[Budget],
-    ledger: &[LedgerEntry],
 ) -> Result<ResourceFacts, StoreError> {
     let mut statement = connection.prepare(
         "SELECT body_json FROM snapshots s WHERE kind = 'quota'
@@ -2592,11 +2659,8 @@ fn load_resources(
         running_global = running_global.saturating_add(count);
         per_subscription.insert(harness, count);
     }
-    let api_budget_remaining = budgets
-        .iter()
-        .filter(|budget| budget.scope == BudgetScope::Api)
-        .map(|budget| balance(budget, ledger).remaining.0)
-        .fold(0u64, u64::saturating_add);
+    let api_budget_remaining = load_api_budget_remaining(connection)?;
+    let subscription_reservations = load_subscription_reservations(connection)?;
     let active_worktrees: i64 = connection.query_row(
         "SELECT count(*) FROM worktrees w
          WHERE w.deleted_seq IS NULL AND EXISTS (
@@ -2609,14 +2673,865 @@ fn load_resources(
         .map_err(|_| StoreError::InvalidData("worktree 數量超出 u32 範圍".into()))?;
     Ok(ResourceFacts {
         subscriptions: subscriptions.into_values().collect(),
-        api_budget_remaining: Units(api_budget_remaining),
+        api_budget_remaining,
         running_jobs_global: running_global,
         running_jobs_per_subscription: per_subscription,
         workspace_capacity: authorization
             .max_concurrent_jobs_global
             .saturating_sub(active_worktrees),
-        subscription_reservations: Vec::new(),
+        subscription_reservations,
     })
+}
+
+fn load_subscription_reservations(
+    connection: &Connection,
+) -> Result<Vec<SubscriptionReservationRecord>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT job_id, attempt, subscription, quota_pct, reserved_seq, released_seq
+         FROM subscription_reservations ORDER BY reserved_seq, job_id, attempt",
+    )?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, u32>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, u8>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, Option<i64>>(5)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(statement);
+    rows.into_iter()
+        .map(|row| {
+            let (job_id, attempt, subscription, quota_pct, reserved_seq, released_seq) = row;
+            Ok(SubscriptionReservationRecord {
+                subscription,
+                job: JobRef {
+                    job: JobId::from(job_id),
+                    attempt,
+                },
+                slot: true,
+                quota_pct,
+                reserved_seq: seq(reserved_seq)?,
+                released_seq: released_seq.map(seq).transpose()?,
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn api_budget_version(budget_id: &str) -> Option<u32> {
+    let version = budget_id
+        .rsplit_once(":v")
+        .and_then(|(_, suffix)| suffix.parse::<u32>().ok())?;
+    (version > 0).then_some(version)
+}
+
+/// Load the unthresholded remaining units for each configured pi profile.
+/// Core applies the current `reserve_units_per_job` from its configuration.
+pub fn load_api_budget_remaining_by_profile(
+    connection: &Connection,
+) -> Result<BTreeMap<String, Units>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT DISTINCT provider FROM budgets
+         WHERE scope = 'api' AND provider LIKE 'pi:%' AND unit_kind = 'kilo_tokens'
+         ORDER BY provider",
+    )?;
+    let providers = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(statement);
+
+    let mut profiles = BTreeMap::new();
+    for provider in providers {
+        let mut statement = connection.prepare(
+            "SELECT budget_id, limit_units FROM budgets
+             WHERE scope = 'api' AND provider = ?1 AND unit_kind = 'kilo_tokens'
+             ORDER BY budget_id",
+        )?;
+        let rows = statement
+            .query_map([&provider], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(statement);
+
+        let mut latest: Option<(u32, u64)> = None;
+        for (budget_id, limit) in rows {
+            let Some(version) = api_budget_version(&budget_id) else {
+                eprintln!("忽略格式錯誤的 API budget id：{budget_id}");
+                continue;
+            };
+            let limit = u64::try_from(limit)
+                .map_err(|_| StoreError::InvalidData("API budget limit 為負值".into()))?;
+            if latest
+                .as_ref()
+                .map_or(true, |(latest_version, _)| version > *latest_version)
+            {
+                latest = Some((version, limit));
+            }
+        }
+        let Some((_, active_limit)) = latest else {
+            continue;
+        };
+        let consumed: i64 = connection.query_row(
+            "SELECT coalesce(sum(CASE kind WHEN 'reserve' THEN amount WHEN 'release' THEN -amount ELSE 0 END), 0)
+             FROM budget_ledger WHERE budget_id IN
+               (SELECT budget_id FROM budgets WHERE scope = 'api' AND provider = ?1 AND unit_kind = 'kilo_tokens')",
+            [&provider],
+            |row| row.get(0),
+        )?;
+        let consumed = u64::try_from(consumed.max(0))
+            .map_err(|_| StoreError::InvalidData("API budget 用量超出範圍".into()))?;
+        let profile = provider.strip_prefix("pi:").unwrap_or_default();
+        let overrun: i64 = connection.query_row(
+            "SELECT coalesce(sum(u.overrun_units), 0)
+             FROM job_usage u JOIN job_api_reservations r USING(job_id, attempt)
+             WHERE r.profile = ?1",
+            [profile],
+            |row| row.get(0),
+        )?;
+        let overrun = u64::try_from(overrun.max(0))
+            .map_err(|_| StoreError::InvalidData("API budget overrun 超出範圍".into()))?;
+        profiles.insert(
+            profile.to_owned(),
+            thala_domain::budget::api_profile_remaining(
+                Units(active_limit),
+                Units(consumed),
+                Units(overrun),
+            ),
+        );
+    }
+    Ok(profiles)
+}
+
+fn load_api_budget_remaining(connection: &Connection) -> Result<Units, StoreError> {
+    Ok(Units(
+        load_api_budget_remaining_by_profile(connection)?
+            .values()
+            .fold(0u64, |total, remaining| total.saturating_add(remaining.0)),
+    ))
+}
+
+/// Rebuild the immutable usage observation for one launched attempt.
+#[allow(clippy::type_complexity)]
+pub fn load_job_usage(
+    connection: &Connection,
+    job: &JobRef,
+) -> Result<Option<thala_domain::budget::UsageRecord>, StoreError> {
+    let row: Option<(String, String, String, i64, i64, i64, i64, Option<i64>)> = connection
+        .query_row(
+            "SELECT agent_harness, agent_model, source, input_tokens, output_tokens,
+                    cache_read_tokens, cache_write_tokens, cost_micros
+             FROM job_usage WHERE job_id = ?1 AND attempt = ?2",
+            params![job.job.as_ref(), job.attempt],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                ))
+            },
+        )
+        .optional()?;
+    row.map(
+        |(harness, model, source, input, output, cache_read, cache_write, cost)| {
+            let units = |value: i64, label: &str| {
+                u64::try_from(value).map_err(|_| StoreError::InvalidData(format!("{label} 為負值")))
+            };
+            Ok(thala_domain::budget::UsageRecord {
+                job: job.clone(),
+                agent_model: AgentModel { harness, model },
+                source: serde_json::from_str(&format!("\"{source}\""))?,
+                input_tokens: units(input, "input tokens")?,
+                output_tokens: units(output, "output tokens")?,
+                cache_read_tokens: units(cache_read, "cache read tokens")?,
+                cache_write_tokens: units(cache_write, "cache write tokens")?,
+                cost_micros: cost.map(|value| units(value, "usage cost")).transpose()?,
+            })
+        },
+    )
+    .transpose()
+}
+
+/// Load the durable fallback explanation recorded with a dispatch.
+pub fn load_job_selection_trace(
+    connection: &Connection,
+    job: &JobRef,
+) -> Result<Option<thala_domain::resource::FallbackTrace>, StoreError> {
+    let json: Option<String> = connection
+        .query_row(
+            "SELECT trace_json FROM job_selection_traces WHERE job_id = ?1 AND attempt = ?2",
+            params![job.job.as_ref(), job.attempt],
+            |row| row.get(0),
+        )
+        .optional()?;
+    json.map(|value| decode(&value)).transpose()
+}
+
+/// Load UID lease history, including its one-time process-clear and release sequence.
+pub fn load_uid_leases(
+    connection: &Connection,
+    include_released: bool,
+) -> Result<Vec<thala_domain::job::UidLeaseRecord>, StoreError> {
+    let sql = if include_released {
+        "SELECT lease_id, pool, uid, gid, job_id, attempt, leased_seq,
+                processes_cleared_seq, released_seq
+         FROM uid_leases ORDER BY leased_seq, lease_id"
+    } else {
+        "SELECT lease_id, pool, uid, gid, job_id, attempt, leased_seq,
+                processes_cleared_seq, released_seq
+         FROM uid_leases WHERE released_seq IS NULL ORDER BY leased_seq, lease_id"
+    };
+    let mut statement = connection.prepare(sql)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, u32>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, Option<i64>>(7)?,
+                row.get::<_, Option<i64>>(8)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.into_iter()
+        .map(|row| {
+            let (id, pool, uid, gid, job, attempt, leased, cleared, released) = row;
+            let seq = |value: i64, label: &str| {
+                u64::try_from(value)
+                    .map(Seq)
+                    .map_err(|_| StoreError::InvalidData(format!("{label} 為負值")))
+            };
+            Ok(thala_domain::job::UidLeaseRecord {
+                id: thala_domain::job::UidLeaseId(id),
+                pool: serde_json::from_str(&format!("\"{pool}\""))?,
+                uid: u32::try_from(uid)
+                    .map_err(|_| StoreError::InvalidData("UID lease uid 超出 u32".into()))?,
+                gid: u32::try_from(gid)
+                    .map_err(|_| StoreError::InvalidData("UID lease gid 超出 u32".into()))?,
+                job: JobRef {
+                    job: JobId::from(job),
+                    attempt,
+                },
+                leased_seq: seq(leased, "UID lease sequence")?,
+                processes_cleared_seq: cleared
+                    .map(|value| seq(value, "UID process-clear sequence"))
+                    .transpose()?,
+                released_seq: released
+                    .map(|value| seq(value, "UID release sequence"))
+                    .transpose()?,
+            })
+        })
+        .collect()
+}
+
+/// Load credential grants for one attempt in durable sequence order.
+pub fn load_credential_grants(
+    connection: &Connection,
+    job: Option<&JobRef>,
+) -> Result<Vec<thala_domain::job::CredentialGrantRecord>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT grant_id, job_id, attempt, harness, files_json, state,
+                refreshed_in_attempt, seq
+         FROM credential_grants
+         WHERE (?1 IS NULL OR (job_id = ?1 AND attempt = ?2))
+         ORDER BY seq, grant_id",
+    )?;
+    let rows = statement
+        .query_map(
+            params![
+                job.map(|value| value.job.as_ref()),
+                job.map(|value| value.attempt)
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, u32>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, Option<i64>>(6)?,
+                    row.get::<_, i64>(7)?,
+                ))
+            },
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.into_iter()
+        .map(
+            |(id, job_id, attempt, harness, files, state, refreshed, seq_value)| {
+                Ok(thala_domain::job::CredentialGrantRecord {
+                    id: thala_domain::job::CredentialGrantId(id),
+                    job: JobRef {
+                        job: JobId::from(job_id),
+                        attempt,
+                    },
+                    harness: serde_json::from_str(&format!("\"{harness}\""))?,
+                    files: serde_json::from_str(&files)?,
+                    state: serde_json::from_str(&format!("\"{state}\""))?,
+                    refreshed_in_attempt: refreshed
+                        .map(|value| match value {
+                            0 => Ok(false),
+                            1 => Ok(true),
+                            _ => Err(StoreError::InvalidData(
+                                "credential refreshed_in_attempt 值無效".into(),
+                            )),
+                        })
+                        .transpose()?,
+                    seq: Seq(u64::try_from(seq_value).map_err(|_| {
+                        StoreError::InvalidData("credential grant sequence 為負值".into())
+                    })?),
+                })
+            },
+        )
+        .collect()
+}
+
+/// Load the immutable singleton database volume identity.
+pub fn load_volume_identity(
+    connection: &Connection,
+) -> Result<Option<(thala_domain::release::VolumeSetKey, u64)>, StoreError> {
+    let row: Option<(String, i64)> = connection
+        .query_row(
+            "SELECT volume_set_key, created_unix FROM volume_identity WHERE singleton = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    row.map(|(key, created)| {
+        Ok((
+            thala_domain::release::VolumeSetKey(key),
+            u64::try_from(created)
+                .map_err(|_| StoreError::InvalidData("volume identity time 為負值".into()))?,
+        ))
+    })
+    .transpose()
+}
+
+/// Load durable refresh timestamps and the last observed error for each refresh kind.
+pub fn load_refresh_freshness(
+    connection: &Connection,
+) -> Result<Vec<thala_domain::release::RefreshFreshnessRecord>, StoreError> {
+    let mut statement = connection
+        .prepare("SELECT kind, last_ok_unix, last_error FROM refresh_freshness ORDER BY kind")?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<i64>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.into_iter()
+        .map(|(kind, last_ok, last_error)| {
+            Ok(thala_domain::release::RefreshFreshnessRecord {
+                kind: serde_json::from_str(&format!("\"{kind}\""))?,
+                last_ok_unix: last_ok
+                    .map(|value| {
+                        u64::try_from(value).map_err(|_| {
+                            StoreError::InvalidData("refresh last_ok 時間為負值".into())
+                        })
+                    })
+                    .transpose()?,
+                last_error,
+            })
+        })
+        .collect()
+}
+
+/// Build the status and inspect cost projection from usage and ledger rows.
+pub fn load_cost_view(
+    connection: &Connection,
+    claim: &ClaimId,
+) -> Result<thala_domain::budget::CostView, StoreError> {
+    let root: String = connection
+        .query_row(
+            "SELECT root_claim_id FROM claims WHERE claim_id = ?1",
+            [claim.as_ref()],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| StoreError::InvalidData(format!("claim 不存在：{claim}")))?;
+    let tokens_for = |root_scope: bool| -> Result<u64, StoreError> {
+        let sql = if root_scope {
+            "SELECT coalesce(sum(u.input_tokens + u.output_tokens), 0)
+             FROM job_usage u JOIN jobs j USING(job_id, attempt)
+             JOIN claims c ON c.claim_id = j.claim_id WHERE c.root_claim_id = ?1"
+        } else {
+            "SELECT coalesce(sum(u.input_tokens + u.output_tokens), 0)
+             FROM job_usage u JOIN jobs j USING(job_id, attempt) WHERE j.claim_id = ?1"
+        };
+        let id = if root_scope {
+            root.as_str()
+        } else {
+            claim.as_ref()
+        };
+        let tokens: i64 = connection.query_row(sql, [id], |row| row.get(0))?;
+        u64::try_from(tokens)
+            .map_err(|_| StoreError::InvalidData("usage token total overflow".into()))
+    };
+    let claim_tokens = tokens_for(false)?;
+    let root_tokens = tokens_for(true)?;
+    let claim_jobs_settled: i64 = connection.query_row(
+        "SELECT coalesce(sum(l.amount), 0) FROM budget_ledger l
+         JOIN budgets b USING(budget_id) JOIN jobs j USING(job_id, attempt)
+         WHERE j.claim_id = ?1 AND l.kind = 'settle' AND b.scope <> 'api'
+           AND b.unit_kind = 'job_units'",
+        [claim.as_ref()],
+        |row| row.get(0),
+    )?;
+    let api_settled: i64 = connection.query_row(
+        "SELECT coalesce(sum(l.amount), 0) FROM budget_ledger l
+         JOIN budgets b USING(budget_id) JOIN jobs j USING(job_id, attempt)
+         JOIN job_api_reservations r USING(job_id, attempt)
+         WHERE j.claim_id = ?1 AND l.kind = 'settle' AND b.scope = 'api'",
+        [claim.as_ref()],
+        |row| row.get(0),
+    )?;
+    let (api_overrun, unobserved_jobs, cost_micros, usage_rows, priced_rows): (
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+    ) = connection.query_row(
+        "SELECT coalesce(sum(CASE WHEN r.job_id IS NOT NULL THEN u.overrun_units ELSE 0 END), 0),
+                    coalesce(sum(CASE WHEN u.source = 'unobservable' THEN 1 ELSE 0 END), 0),
+                    coalesce(sum(u.cost_micros), 0), count(*), count(u.cost_micros)
+             FROM job_usage u JOIN jobs j USING(job_id, attempt)
+             LEFT JOIN job_api_reservations r USING(job_id, attempt)
+             WHERE j.claim_id = ?1",
+        [claim.as_ref()],
+        |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        },
+    )?;
+    let units = |value: i64, label: &str| {
+        u64::try_from(value)
+            .map(Units)
+            .map_err(|_| StoreError::InvalidData(format!("{label} 為負值或超出範圍")))
+    };
+    Ok(thala_domain::budget::CostView {
+        claim: claim.clone(),
+        claim_tokens,
+        root_tokens,
+        claim_jobs_settled: units(claim_jobs_settled, "claim settled jobs")?,
+        api_settled: units(api_settled, "API settled units")?,
+        api_overrun: units(api_overrun, "API overrun")?,
+        unobserved_jobs: u32::try_from(unobserved_jobs)
+            .map_err(|_| StoreError::InvalidData("unobserved job count 超出 u32".into()))?,
+        cost_micros: (usage_rows > 0 && usage_rows == priced_rows)
+            .then(|| u64::try_from(cost_micros))
+            .transpose()
+            .map_err(|_| StoreError::InvalidData("usage cost overflow".into()))?,
+    })
+}
+
+/// Load installed release manifests in install order.
+pub fn load_release_manifests(
+    connection: &Connection,
+) -> Result<Vec<thala_domain::release::ReleaseManifestRecord>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT manifest_json, binary_sha256 FROM release_records ORDER BY installed_seq, release_id",
+    )?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.into_iter()
+        .map(|(manifest_json, digest)| {
+            let manifest: thala_domain::release::ReleaseManifestRecord = decode(&manifest_json)?;
+            if manifest.binary_sha256.to_string() != digest {
+                return Err(StoreError::InvalidData(
+                    "release manifest binary_sha256 與索引欄位不一致".into(),
+                ));
+            }
+            Ok(manifest)
+        })
+        .collect()
+}
+
+/// Load release requests, optionally limiting the result to requests not yet processed.
+pub fn load_release_requests(
+    connection: &Connection,
+    pending_only: bool,
+) -> Result<Vec<thala_domain::release::ReleaseRequestRecord>, StoreError> {
+    let sql = if pending_only {
+        "SELECT request_seq, payload_json FROM release_requests
+         WHERE processed_unix IS NULL ORDER BY request_seq"
+    } else {
+        "SELECT request_seq, payload_json FROM release_requests ORDER BY request_seq"
+    };
+    let mut statement = connection.prepare(sql)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.into_iter()
+        .map(|(request_seq, payload)| {
+            let request: thala_domain::release::ReleaseRequestRecord = decode(&payload)?;
+            if sqlite_seq_from_record(request.requested_seq)? != request_seq {
+                return Err(StoreError::InvalidData(
+                    "release request payload sequence 與索引欄位不一致".into(),
+                ));
+            }
+            Ok(request)
+        })
+        .collect()
+}
+
+/// Load release promotion history.
+pub fn load_release_promotions(
+    connection: &Connection,
+) -> Result<Vec<thala_domain::release::ReleasePromotionRecord>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT promotion_id, from_release, to_release, approved_sha256, origin, state,
+                backup_path, backup_sha256, reason, requested_seq, updated_seq
+         FROM release_promotions ORDER BY requested_seq, promotion_id",
+    )?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, Option<String>>(8)?,
+                row.get::<_, i64>(9)?,
+                row.get::<_, i64>(10)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.into_iter()
+        .map(|row| {
+            let (
+                id,
+                from,
+                to,
+                approved_sha,
+                origin,
+                state,
+                backup,
+                backup_sha,
+                reason,
+                requested,
+                updated,
+            ) = row;
+            let seq = |value: i64, label: &str| {
+                u64::try_from(value)
+                    .map(Seq)
+                    .map_err(|_| StoreError::InvalidData(format!("{label} 為負值")))
+            };
+            Ok(thala_domain::release::ReleasePromotionRecord {
+                id: thala_domain::release::PromotionId(id),
+                from: from.map(thala_domain::release::ReleaseId),
+                to: thala_domain::release::ReleaseId(to),
+                approved_sha256: serde_json::from_str(&format!("\"{approved_sha}\""))?,
+                origin,
+                state: serde_json::from_str(&format!("\"{state}\""))?,
+                backup,
+                backup_sha256: backup_sha
+                    .map(|value| serde_json::from_str(&format!("\"{value}\"")))
+                    .transpose()?,
+                reason,
+                requested_seq: seq(requested, "promotion requested sequence")?,
+                updated_seq: seq(updated, "promotion updated sequence")?,
+            })
+        })
+        .collect()
+}
+
+/// Load built-in release mappings in the order the image identities were first seen.
+pub fn load_image_builtin_releases(
+    connection: &Connection,
+) -> Result<Vec<(String, thala_domain::release::ReleaseId, Seq)>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT image_build_id, release_id, first_seen_seq
+         FROM image_builtin_releases ORDER BY first_seen_seq, image_build_id",
+    )?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.into_iter()
+        .map(|(image, release, seq_value)| {
+            Ok((
+                image,
+                thala_domain::release::ReleaseId(release),
+                Seq(u64::try_from(seq_value).map_err(|_| {
+                    StoreError::InvalidData("image builtin sequence 為負值".into())
+                })?),
+            ))
+        })
+        .collect()
+}
+
+/// Load image adoption events; the last row is the currently adopted image.
+#[allow(clippy::type_complexity)]
+pub fn load_image_adoptions(
+    connection: &Connection,
+) -> Result<
+    Vec<(
+        Seq,
+        String,
+        thala_domain::release::ReleaseId,
+        Option<String>,
+    )>,
+    StoreError,
+> {
+    let mut statement = connection.prepare(
+        "SELECT adopted_seq, image_build_id, release_id, promotion_id
+         FROM image_adoptions ORDER BY adopted_seq",
+    )?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.into_iter()
+        .map(|(seq_value, image, release, promotion)| {
+            Ok((
+                Seq(u64::try_from(seq_value).map_err(|_| {
+                    StoreError::InvalidData("image adoption sequence 為負值".into())
+                })?),
+                image,
+                thala_domain::release::ReleaseId(release),
+                promotion,
+            ))
+        })
+        .collect()
+}
+
+/// Load one merge intent by Git operation id.
+pub fn load_merge_intent(
+    connection: &Connection,
+    operation: &OperationId,
+) -> Result<Option<thala_domain::merge_queue::MergeIntentRecord>, StoreError> {
+    let row: Option<(String, String, String, String, i64)> = connection
+        .query_row(
+            "SELECT planned_commit, planned_tree, expected_old, strategy, created_seq
+             FROM merge_intents WHERE operation_id = ?1",
+            [operation.as_ref()],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    row.map(|(commit, tree, old, strategy, created)| {
+        Ok(thala_domain::merge_queue::MergeIntentRecord {
+            operation: operation.clone(),
+            planned_commit: CommitId::from(commit),
+            planned_tree: TreeId::from(tree),
+            expected_old: CommitId::from(old),
+            strategy: serde_json::from_str(&format!("\"{strategy}\""))?,
+            created_seq: Seq(u64::try_from(created)
+                .map_err(|_| StoreError::InvalidData("merge intent sequence 為負值".into()))?),
+        })
+    })
+    .transpose()
+}
+
+/// Load ship refs, optionally excluding refs already recycled.
+pub fn load_ship_refs(
+    connection: &Connection,
+    active_only: bool,
+) -> Result<Vec<thala_domain::ship_candidate::ShipRefRecord>, StoreError> {
+    let sql = if active_only {
+        "SELECT ship_candidate_id, claim_id, ref_name, created_seq, recycled_seq
+         FROM ship_refs WHERE recycled_seq IS NULL ORDER BY created_seq, ship_candidate_id"
+    } else {
+        "SELECT ship_candidate_id, claim_id, ref_name, created_seq, recycled_seq
+         FROM ship_refs ORDER BY created_seq, ship_candidate_id"
+    };
+    let mut statement = connection.prepare(sql)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, Option<i64>>(4)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.into_iter()
+        .map(|(candidate, claim, reference, created, recycled)| {
+            let seq = |value: i64, label: &str| {
+                u64::try_from(value)
+                    .map(Seq)
+                    .map_err(|_| StoreError::InvalidData(format!("{label} 為負值")))
+            };
+            Ok(thala_domain::ship_candidate::ShipRefRecord {
+                ship_candidate: ShipCandidateId::from(candidate),
+                claim: ClaimId::from(claim),
+                reference,
+                created_seq: seq(created, "ship ref created sequence")?,
+                recycled_seq: recycled
+                    .map(|value| seq(value, "ship ref recycled sequence"))
+                    .transpose()?,
+            })
+        })
+        .collect()
+}
+
+/// Load ETag state for one forge key.
+pub fn load_forge_etag(
+    connection: &Connection,
+    key: &thala_domain::forge::ForgeObjectKey,
+) -> Result<Option<thala_domain::forge::ForgeEtagRecord>, StoreError> {
+    let row: Option<(Option<String>, String, i64)> = connection
+        .query_row(
+            "SELECT etag, last_response, fetched_unix FROM forge_etags WHERE object_key = ?1",
+            [key.0.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    row.map(|(etag, response, fetched)| {
+        Ok(thala_domain::forge::ForgeEtagRecord {
+            key: key.clone(),
+            etag,
+            last_response: decode(&response)?,
+            fetched_unix: u64::try_from(fetched)
+                .map_err(|_| StoreError::InvalidData("forge fetched time 為負值".into()))?,
+        })
+    })
+    .transpose()
+}
+
+/// Load pending forge refresh requests in FIFO order.
+pub fn load_forge_refresh_requests(
+    connection: &Connection,
+    pending_only: bool,
+) -> Result<Vec<thala_domain::forge::ForgeRefreshIntent>, StoreError> {
+    let sql = if pending_only {
+        "SELECT object_key, reason, claim_id, requested_seq FROM forge_refresh_requests
+         WHERE served_seq IS NULL ORDER BY requested_seq, request_id"
+    } else {
+        "SELECT object_key, reason, claim_id, requested_seq FROM forge_refresh_requests
+         ORDER BY requested_seq, request_id"
+    };
+    let mut statement = connection.prepare(sql)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.into_iter()
+        .map(|(key, reason, claim, requested)| {
+            Ok(thala_domain::forge::ForgeRefreshIntent {
+                key: thala_domain::forge::ForgeObjectKey(key),
+                reason: serde_json::from_str(&format!("\"{reason}\""))?,
+                claim: claim.map(ClaimId::from),
+                requested_seq: Seq(u64::try_from(requested).map_err(|_| {
+                    StoreError::InvalidData("forge request sequence 為負值".into())
+                })?),
+            })
+        })
+        .collect()
+}
+
+/// Rebuild the current hourly forge budget window without charging a request.
+pub fn load_external_api_budget(
+    connection: &Connection,
+    now_unix: u64,
+    limit_requests: u32,
+    window_secs: u64,
+) -> Result<thala_domain::forge::ExternalApiBudgetFacts, StoreError> {
+    if window_secs == 0 {
+        return Err(StoreError::InvalidData("forge API window 不可為 0".into()));
+    }
+    let start = now_unix / window_secs * window_secs;
+    let row: Option<(i64, i64, Option<i64>, i64)> = connection
+        .query_row(
+            "SELECT window_start_unix, requests, backoff_until_unix, consecutive_failures
+             FROM forge_api_windows ORDER BY window_start_unix DESC LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+    let Some((stored_start, requests, backoff, failures)) = row else {
+        return Ok(thala_domain::forge::ExternalApiBudgetFacts {
+            window_start_unix: start,
+            window_secs,
+            limit_requests,
+            used_requests: 0,
+            backoff_until_unix: None,
+            consecutive_failures: 0,
+        });
+    };
+    let same_window = u64::try_from(stored_start)
+        .map_err(|_| StoreError::InvalidData("forge window start 為負值".into()))?
+        == start;
+    Ok(thala_domain::forge::ExternalApiBudgetFacts {
+        window_start_unix: start,
+        window_secs,
+        limit_requests,
+        used_requests: if same_window {
+            u32::try_from(requests)
+                .map_err(|_| StoreError::InvalidData("forge request count 超出 u32".into()))?
+        } else {
+            0
+        },
+        backoff_until_unix: backoff
+            .map(|value| {
+                u64::try_from(value)
+                    .map_err(|_| StoreError::InvalidData("forge backoff 為負值".into()))
+            })
+            .transpose()?,
+        consecutive_failures: u32::try_from(failures)
+            .map_err(|_| StoreError::InvalidData("forge failure count 超出 u32".into()))?,
+    })
+}
+
+fn sqlite_seq_from_record(seq: Seq) -> Result<i64, StoreError> {
+    i64::try_from(seq.0)
+        .map_err(|_| StoreError::InvalidData("sequence 超出 SQLite INTEGER 範圍".into()))
 }
 
 #[cfg(test)]

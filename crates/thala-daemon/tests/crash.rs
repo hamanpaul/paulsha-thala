@@ -669,7 +669,7 @@ fn read_fake_exec_count(count_path: &Path, runtime_dir: &Path) -> String {
 
 fn run_s11_7_crash_after_launch_json_relaunches_once() -> (
     common::TestRuntime,
-    thala_store::connection::Connection,
+    thala_store::connection::StoreConnectionReceipt,
     thala_domain::ids::ClaimId,
     Vec<thala_domain::job::JobRef>,
     Vec<PathBuf>,
@@ -2602,7 +2602,7 @@ fn assert_real_launch_crash_is_adopted(
     point: thala_daemon::crash_point::CrashPoint,
 ) -> (
     common::TestRuntime,
-    thala_store::connection::Connection,
+    thala_store::connection::StoreConnectionReceipt,
     thala_domain::ids::ClaimId,
     Vec<thala_domain::job::JobRef>,
     Vec<thala_domain::ids::CommitId>,
@@ -2800,7 +2800,7 @@ fn s11_7_adopt_after_job_already_finished() {
 fn ready_runtime_fixture() -> (
     common::TestRuntime,
     thala_daemon::config::DaemonConfig,
-    thala_store::connection::Connection,
+    thala_store::connection::StoreConnectionReceipt,
     thala_domain::job::Job,
     RuntimeRecord,
 ) {

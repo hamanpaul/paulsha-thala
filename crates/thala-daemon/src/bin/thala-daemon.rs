@@ -288,8 +288,13 @@ fn run_daemon() -> io::Result<()> {
     }
     check_database_ownership(&config, trust_mode)?;
     thala_daemon::db::open_or_init()?;
-    let connection =
-        thala_store::connection::open_path(Path::new(&config.paths.state_db)).map_err(store_io)?;
+    let schema_range = thala_daemon::cli::current_schema_range();
+    let connection = thala_store::connection::open_checked(
+        Path::new(&config.paths.state_db),
+        &schema_range,
+        true,
+    )
+    .map_err(store_io)?;
     ensure_db_sidecar_ownership(&config, trust_mode)?;
     thala_daemon::release::startup()?;
     thala_daemon::cred::initial_sync()?;
@@ -420,7 +425,7 @@ fn run_daemon() -> io::Result<()> {
     thala_daemon::monitor::client::request(
         &config.paths.monitor_endpoint,
         &MonitorRequest {
-            protocol: MonitorProtocolVersion(1),
+            protocol: MonitorProtocolVersion(2),
             query: MonitorQuery::RuntimeStatus,
         },
     )
@@ -2086,7 +2091,7 @@ fn wait_for_monitor(
     monitor: &mut Option<thread::JoinHandle<io::Result<()>>>,
 ) -> io::Result<()> {
     let request = MonitorRequest {
-        protocol: MonitorProtocolVersion(1),
+        protocol: MonitorProtocolVersion(2),
         query: MonitorQuery::RuntimeStatus,
     };
     let deadline = std::time::Instant::now() + Duration::from_secs(5);

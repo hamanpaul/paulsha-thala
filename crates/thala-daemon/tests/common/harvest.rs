@@ -23,13 +23,13 @@ use thala_domain::job::{
 use thala_domain::persona::Persona;
 use thala_domain::ship_candidate::{MergeStrategy, ShipCandidate, TargetTip};
 use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
-use thala_store::connection::Connection;
+use thala_store::connection::StoreConnectionReceipt;
 use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
 
 pub struct CoreHarvestFixture {
     pub runtime: TestRuntime,
     pub config: DaemonConfig,
-    pub connection: Connection,
+    pub connection: StoreConnectionReceipt,
     pub job: Job,
     runtime_instance_id: String,
     terminal_path: PathBuf,
@@ -571,6 +571,8 @@ impl CoreHarvestFixture {
     }
 
     pub fn collect_with_real_core_capturing_stderr(&self) -> String {
+        super::initialize_test_store(&self.config)
+            .expect("initialize isolated test store before starting Core");
         let config_path = self
             .runtime
             .root

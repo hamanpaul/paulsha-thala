@@ -415,7 +415,7 @@ fn adopt_fixture_plan(
 fn c3_1307_ready_fixture() -> (
     common::TestRuntime,
     thala_daemon::config::DaemonConfig,
-    thala_store::connection::Connection,
+    thala_store::connection::StoreConnectionReceipt,
     thala_domain::job::Job,
 ) {
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -639,7 +639,7 @@ fn c3_1307_long_job_does_not_block_control_plane() {
     let reply = thala_daemon::monitor::client::request(
         &config.paths.monitor_endpoint,
         &MonitorRequest {
-            protocol: MonitorProtocolVersion(1),
+            protocol: MonitorProtocolVersion(2),
             query: MonitorQuery::Status {
                 claim: Some(second_job.claim.clone()),
             },

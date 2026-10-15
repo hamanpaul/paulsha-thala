@@ -130,7 +130,7 @@ pub fn add_fake_harness_environment(
 
 pub fn open_test_store(
     runtime: &super::TestRuntime,
-) -> io::Result<thala_store::connection::Connection> {
+) -> io::Result<thala_store::connection::StoreConnectionReceipt> {
     thala_store::connection::open_path(Path::new(&runtime.paths.state_db))
         .map_err(|error| io::Error::other(error.to_string()))
 }

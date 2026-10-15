@@ -55,6 +55,20 @@ pub enum StoreError {
     /// 維護鎖檔無效或不可安全建立。
     #[error("資料庫維護鎖無效：{0}")]
     MaintenanceLockInvalid(String),
+    /// CLI intake is closed by the durable dispatch gate.
+    #[error("目前不收新 claim")]
+    IntakeClosed,
+    /// Business writes are frozen while a release switch is in progress.
+    #[error("維護中")]
+    ReleaseSwitchInProgress,
+    /// A UID pool has no unleased identity available for this launch.
+    #[error("UID pool exhausted: {pool:?}")]
+    UidPoolExhausted {
+        pool: thala_domain::job::UidPoolKind,
+    },
+    /// A subscription cannot accept another slot or quota reservation.
+    #[error("subscription reservation rejected: {0}")]
+    SubscriptionReservation(thala_domain::resource::SubscriptionReservationError),
     /// 指定版本的 migration 執行失敗（整批已 rollback）。
     #[error("migration {version} 失敗：{source}")]
     Migration {
@@ -139,6 +153,7 @@ pub fn open_checked(
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
     };
     let connection = Connection::open_with_flags(path, flags)?;
+    test_support_pause_after_open()?;
     configure_checked(&connection)?;
 
     let db_version: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -216,6 +231,7 @@ pub fn open_for_migration(
         flags |= rusqlite::OpenFlags::SQLITE_OPEN_CREATE;
     }
     let connection = Connection::open_with_flags(path, flags)?;
+    test_support_pause_after_open()?;
     let before: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if before > max_known {
         return Err(StoreError::SchemaNewerThanBinary {
@@ -301,28 +317,38 @@ pub fn open_for_restore(path: &Path, lock: &File) -> Result<Connection, StoreErr
                 "描述元不是此資料庫的維護鎖".to_owned(),
             ));
         }
-        Ok(Connection::open_with_flags(
+        let connection = Connection::open_with_flags(
             path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?)
+        )?;
+        test_support_pause_after_open()?;
+        Ok(connection)
     }
 }
 
 /// 開啟（或建立）檔案資料庫，套用連線契約（含 WAL）與全部 migration。
-pub fn open_path(path: &Path) -> Result<Connection, StoreError> {
+#[cfg(any(test, feature = "test-support"))]
+pub fn open_path(path: &Path) -> Result<StoreConnectionReceipt, StoreError> {
+    let maintenance_lock = lock_maintenance_shared(path)?;
     let mut conn = Connection::open(path)?;
+    test_support_pause_after_open()?;
     configure(&conn, true)?;
     migrate(&mut conn)?;
     assert_foreign_keys_enabled(&conn)?;
-    Ok(conn)
+    Ok(StoreConnectionReceipt {
+        connection: conn,
+        maintenance_lock,
+    })
 }
 
 /// Open an existing database without migration or write access for monitor reads.
-pub fn open_read_only(path: &Path) -> Result<Connection, StoreError> {
+pub fn open_read_only(path: &Path) -> Result<StoreConnectionReceipt, StoreError> {
+    let maintenance_lock = lock_maintenance_shared(path)?;
     let conn = Connection::open_with_flags(
         path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
+    test_support_pause_after_open()?;
     conn.busy_timeout(Duration::from_millis(u64::from(BUSY_TIMEOUT_MS)))?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     conn.pragma_update(None, "recursive_triggers", "ON")?;
@@ -335,7 +361,31 @@ pub fn open_read_only(path: &Path) -> Result<Connection, StoreError> {
         return Err(StoreError::RecursiveTriggersDisabled);
     }
     conn.pragma_update(None, "query_only", "ON")?;
-    Ok(conn)
+    Ok(StoreConnectionReceipt {
+        connection: conn,
+        maintenance_lock,
+    })
+}
+
+#[cfg(feature = "test-support")]
+fn test_support_pause_after_open() -> Result<(), StoreError> {
+    let Some(marker) = std::env::var_os("THALA_TEST_STORE_OPEN_PAUSE") else {
+        return Ok(());
+    };
+    let marker = PathBuf::from(marker);
+    let entered = PathBuf::from(format!("{}.entered", marker.display()));
+    fs::write(&entered, b"opened")
+        .map_err(|error| StoreError::InvalidData(format!("test-support pause marker: {error}")))?;
+    let started = Instant::now();
+    while marker.exists() && started.elapsed() < Duration::from_secs(60) {
+        thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "test-support"))]
+fn test_support_pause_after_open() -> Result<(), StoreError> {
+    Ok(())
 }
 
 fn configure_checked(conn: &Connection) -> Result<(), StoreError> {

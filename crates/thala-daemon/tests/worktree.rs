@@ -3657,7 +3657,7 @@ fn deleted_branch_cleanup_fixture(
 ) -> (
     TestRuntime,
     thala_daemon::config::DaemonConfig,
-    thala_store::connection::Connection,
+    thala_store::connection::StoreConnectionReceipt,
     thala_domain::job::Job,
     String,
     thala_domain::ids::CommitId,

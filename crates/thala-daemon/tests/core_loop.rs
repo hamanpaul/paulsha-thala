@@ -11,6 +11,8 @@ use thala_domain::agent::{DiscoveryRecord, HarnessKind, LoginState, SkillSupport
 use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
 use thala_domain::ids::{BudgetId, Seq};
 use thala_domain::job::{JobIsolation, RuntimeInstanceSource};
+#[cfg(unix)]
+use thala_domain::release::DispatchGateReason;
 use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
 
 #[cfg(target_os = "linux")]
@@ -5498,7 +5500,7 @@ fn core_loop_open_claim_fixture(
     claim_id: &str,
 ) -> (
     thala_daemon::config::DaemonConfig,
-    thala_store::connection::Connection,
+    thala_store::connection::StoreConnectionReceipt,
     thala_domain::ids::ClaimId,
 ) {
     core_loop_open_claim_fixture_with(runtime, claim_id, |_| {})
@@ -5512,7 +5514,7 @@ fn core_loop_open_claim_fixture_with(
     customize: impl FnOnce(&mut thala_domain::facts::ClaimFacts),
 ) -> (
     thala_daemon::config::DaemonConfig,
-    thala_store::connection::Connection,
+    thala_store::connection::StoreConnectionReceipt,
     thala_domain::ids::ClaimId,
 ) {
     let config = common::daemon_config(runtime).expect("injected daemon config");
@@ -6177,6 +6179,93 @@ fn run_one_real_core_tick(
     core.request_stop().expect("request Core stop");
     assert!(core.wait().expect("Core shutdown").success());
     core.stderr_diagnostics()
+}
+
+#[cfg(unix)]
+#[test]
+fn s17c_10_core_tick_reconciles_stale_down_gate_without_ready_jobs() {
+    let runtime = common::TestRuntime::new().expect("isolated Core runtime");
+    let mut config = common::daemon_config(&runtime).expect("injected daemon config");
+    config.tick_interval_ms = 1_000;
+    let connection = common::launch::open_test_store(&runtime).expect("open empty fixture store");
+    let previous = thala_store::write::record_runtime_instance(
+        &connection,
+        RuntimeInstanceSource::Injected,
+        "stale-down-gate-epoch",
+        1_800_000_000,
+    )
+    .expect("record previous runtime identity");
+    let current = thala_store::write::record_runtime_instance(
+        &connection,
+        RuntimeInstanceSource::Injected,
+        "current-down-gate-epoch",
+        1_800_000_001,
+    )
+    .expect("record current runtime identity");
+    assert_ne!(previous.runtime_instance_id, current.runtime_instance_id);
+
+    let mut core = common::core_loop::spawn_core(&runtime, &config, &current.runtime_instance_id)
+        .expect("spawn real Core");
+    core.wait_for_runtime_identity()
+        .expect("Core publishes runtime identity");
+    core.wait_for_first_tick()
+        .expect("Core completes first tick");
+    let tick_path = Path::new(&config.paths.state_dir).join("core-tick.json");
+    let first_tick = fs::metadata(&tick_path)
+        .and_then(|metadata| metadata.modified())
+        .expect("first Core tick timestamp");
+
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT count(*) FROM jobs WHERE state = 'ready'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+        0,
+        "fixture has no ReadyJob"
+    );
+    thala_store::write::set_dispatch_gate(
+        &connection,
+        DispatchGateReason::Drain,
+        "down",
+        &format!(
+            "reason=down;runtime_instance_id={}",
+            previous.runtime_instance_id
+        ),
+        true,
+    )
+    .expect("reopen stale down gate after startup reconciliation");
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT count(*) FROM dispatch_gates
+                 WHERE reason = 'drain' AND origin = 'down' AND closed_seq IS NULL",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+        1,
+        "the stale down gate is reopened before the next tick"
+    );
+
+    wait_for_core_tick_after(&tick_path, Some(first_tick));
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT count(*) FROM dispatch_gates
+                 WHERE reason = 'drain' AND origin = 'down' AND closed_seq IS NULL",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+        0,
+        "the next tick closes the stale down gate even without ReadyJob"
+    );
+
+    core.request_stop().expect("request Core stop");
+    assert!(core.wait().expect("Core shutdown").success());
 }
 
 #[cfg(unix)]

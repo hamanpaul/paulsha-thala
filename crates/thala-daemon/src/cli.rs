@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -24,7 +25,7 @@ use thala_domain::resource::SubscriptionAvailability;
 use thala_domain::skill::SkillListSnapshot;
 use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
 use thala_domain::workflow::{Workflow, WorkflowKind};
-use thala_store::connection::Connection;
+use thala_store::connection::{Connection, StoreConnectionReceipt};
 
 const WORKFLOW_FIXTURES: [(&str, &str); 8] = [
     (
@@ -128,7 +129,7 @@ enum Commands {
         #[command(flatten)]
         output: OutputOptions,
     },
-    #[command(subcommand)]
+    #[command(flatten)]
     M4(crate::cli_m4::M4Command),
 }
 
@@ -144,6 +145,10 @@ struct OutputOptions {
 pub(crate) enum CliError {
     Input(&'static str),
     Rejected(&'static str),
+    DrainTimeout {
+        active_jobs: Vec<String>,
+        pending_git_operations: Vec<String>,
+    },
     Store,
     Io,
     /// A local read or Git query failed; `stage` names the step and `detail` is its error text,
@@ -164,6 +169,7 @@ impl CliError {
         match self {
             Self::Input(_) => 2,
             Self::Rejected(_) => 3,
+            Self::DrainTimeout { .. } => 5,
             Self::Store | Self::Io | Self::IoAt { .. } | Self::DiscoveryUnavailable { .. } => 4,
         }
     }
@@ -171,6 +177,7 @@ impl CliError {
     fn message(&self) -> &'static str {
         match self {
             Self::Input(message) | Self::Rejected(message) => message,
+            Self::DrainTimeout { .. } => "排空逾時",
             Self::Store => "資料庫操作失敗",
             Self::Io | Self::IoAt { .. } => "本機資料讀寫失敗",
             Self::DiscoveryUnavailable { .. } => "盤點環境不可用",
@@ -183,6 +190,24 @@ pub fn run(
     arguments: impl IntoIterator<Item = OsString>,
     config_from_environment: Option<OsString>,
     environment: BTreeMap<String, String>,
+) -> u8 {
+    let stdout = io::stdout();
+    let stderr = io::stderr();
+    run_with_output(
+        arguments,
+        config_from_environment,
+        environment,
+        &mut stdout.lock(),
+        &mut stderr.lock(),
+    )
+}
+
+fn run_with_output(
+    arguments: impl IntoIterator<Item = OsString>,
+    config_from_environment: Option<OsString>,
+    environment: BTreeMap<String, String>,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
 ) -> u8 {
     let mut parse_arguments = vec![OsString::from("thala")];
     parse_arguments.extend(arguments);
@@ -197,7 +222,7 @@ pub fn run(
             return 0;
         }
         Err(_) => {
-            eprintln!("參數格式錯誤");
+            let _ = writeln!(stderr, "參數格式錯誤");
             return 2;
         }
     };
@@ -205,28 +230,40 @@ pub fn run(
         .config
         .or_else(|| config_from_environment.map(PathBuf::from));
     let Some(config_path) = config_path else {
-        eprintln!("缺少 --config 或 THALA_CONFIG");
+        let _ = writeln!(stderr, "缺少 --config 或 THALA_CONFIG");
         return 2;
     };
     let config = match load_config(config_path) {
         Ok(config) if config.validate().is_ok() => config,
         _ => {
-            eprintln!("設定檔無法讀取或內容無效");
+            let _ = writeln!(stderr, "設定檔無法讀取或內容無效");
             return 4;
         }
     };
     match handle_command(&config, cli.command, &environment) {
         Ok(output) => {
-            println!("{output}");
+            let _ = writeln!(stdout, "{output}");
             0
         }
         Err(error) => {
-            eprintln!("{}", error.message());
+            let _ = writeln!(stderr, "{}", error.message());
             if let CliError::IoAt { stage, detail } = &error {
-                eprintln!("診斷：{stage}：{detail}");
+                let _ = writeln!(stderr, "診斷：{stage}：{detail}");
             }
             if let CliError::DiscoveryUnavailable { detail } = &error {
-                eprintln!("診斷：盤點環境：{detail}");
+                let _ = writeln!(stderr, "診斷：盤點環境：{detail}");
+            }
+            if let CliError::DrainTimeout {
+                active_jobs,
+                pending_git_operations,
+            } = &error
+            {
+                let _ = writeln!(stderr, "仍在執行 jobs：{}", active_jobs.join(","));
+                let _ = writeln!(
+                    stderr,
+                    "待處理 git 操作：{}",
+                    pending_git_operations.join(",")
+                );
             }
             error.exit_code()
         }
@@ -321,9 +358,7 @@ fn handle_command(
         } => {
             let refresh_agents = agents || !skills;
             let refresh_skills = skills || !agents;
-            let mut connection =
-                thala_store::connection::open_path(Path::new(&config.paths.state_db))
-                    .map_err(|_| CliError::Store)?;
+            let mut connection = open_checked_state(config)?;
             let agent_count = if refresh_agents {
                 refresh_agent_snapshots(config, &mut connection, environment)?
             } else {
@@ -385,10 +420,9 @@ fn submit(
         ));
     }
     let workflow = built_in_workflow(&record.workflow)?;
-    let connection = thala_store::connection::open_path(Path::new(&config.paths.state_db))
-        .map_err(|_| CliError::Store)?;
+    let connection = open_checked_state(config)?;
     thala_store::write::submit_claim(&connection, &record, &workflow)
-        .map_err(|_| CliError::Store)?;
+        .map_err(map_business_write_error)?;
     if text {
         Ok(format!("已提交 claim：{}", record.claim))
     } else {
@@ -412,8 +446,7 @@ fn revise_spec(
     if spec.validate().is_err() {
         return Err(CliError::Input("spec 必須至少包含一項有效的驗收標準"));
     }
-    let connection = thala_store::connection::open_path(Path::new(&config.paths.state_db))
-        .map_err(|_| CliError::Store)?;
+    let connection = open_checked_state(config)?;
     let current_spec: Option<(String, u32)> = connection
         .query_row(
             "SELECT spec_id, spec_version FROM claims WHERE claim_id = ?1 AND closure_kind IS NULL",
@@ -428,7 +461,7 @@ fn revise_spec(
     if spec.id.as_ref() != spec_id || spec.version <= version {
         return Err(CliError::Input("修訂 spec 必須沿用 spec id 並提高版本"));
     }
-    thala_store::write::insert_spec(&connection, &spec).map_err(|_| CliError::Store)?;
+    thala_store::write::insert_spec(&connection, &spec).map_err(map_business_write_error)?;
     if text {
         Ok(format!("已提交 claim {claim} 的 spec 修訂"))
     } else {
@@ -453,8 +486,7 @@ fn revise_authorization(
     authorization
         .validate()
         .map_err(|_| CliError::Input("授權含有重複的 agent model"))?;
-    let connection = thala_store::connection::open_path(Path::new(&config.paths.state_db))
-        .map_err(|_| CliError::Store)?;
+    let connection = open_checked_state(config)?;
     let current_version: Option<u32> = connection
         .query_row(
             "SELECT max(version) FROM authorization WHERE claim_id = ?1",
@@ -476,7 +508,7 @@ fn revise_authorization(
         authorization.version,
         &authorization,
     )
-    .map_err(|_| CliError::Store)?;
+    .map_err(map_business_write_error)?;
     if text {
         Ok(format!("已提交 claim {claim} 的授權修訂"))
     } else {
@@ -525,8 +557,7 @@ fn decide(
     let input = read_json_file(answer_path)?;
     let answer: AnswerRecord =
         serde_json::from_value(input).map_err(|_| CliError::Input("AnswerRecord 格式錯誤"))?;
-    let connection = thala_store::connection::open_path(Path::new(&config.paths.state_db))
-        .map_err(|_| CliError::Store)?;
+    let connection = open_checked_state(config)?;
     let claim = ClaimId::from(claim);
     let view = thala_store::facts::load_derived_view(&connection, &claim)
         .map_err(|_| CliError::Store)?
@@ -550,7 +581,7 @@ fn decide(
             origin: DecisionOrigin::MainAgentCli,
         },
     )
-    .map_err(|_| CliError::Store)?;
+    .map_err(map_business_write_error)?;
     if text {
         Ok(format!("回答要求 {request_id} 已送出，待 Core 處理"))
     } else {
@@ -571,8 +602,7 @@ fn cancel(
     if reason.trim().is_empty() {
         return Err(CliError::Input("cancel 需要非空的結案原因"));
     }
-    let connection = thala_store::connection::open_path(Path::new(&config.paths.state_db))
-        .map_err(|_| CliError::Store)?;
+    let connection = open_checked_state(config)?;
     let is_open: bool = connection
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM claims WHERE claim_id = ?1 AND closure_kind IS NULL)",
@@ -586,7 +616,7 @@ fn cancel(
     let now = i64::try_from(unix_now()).map_err(|_| CliError::Store)?;
     let retention = i64::try_from(config.retention_secs).map_err(|_| CliError::Store)?;
     thala_store::write::cancel_claim(&connection, &ClaimId::from(claim), reason, now, retention)
-        .map_err(|_| CliError::Store)?;
+        .map_err(map_business_write_error)?;
     if text {
         Ok(format!("已結案 claim：{claim}；daemon 將處理取消要求"))
     } else {
@@ -599,7 +629,7 @@ fn cancel(
 
 fn status_view(config: &DaemonConfig, claim: Option<&ClaimId>) -> Result<StatusView, CliError> {
     let request = MonitorRequest {
-        protocol: MonitorProtocolVersion(1),
+        protocol: MonitorProtocolVersion(2),
         query: MonitorQuery::Status {
             claim: claim.cloned(),
         },
@@ -642,7 +672,7 @@ fn status_fallback(
 
 fn doctor_view(config: &DaemonConfig) -> Result<DoctorView, CliError> {
     let request = MonitorRequest {
-        protocol: MonitorProtocolVersion(1),
+        protocol: MonitorProtocolVersion(2),
         query: MonitorQuery::Doctor,
     };
     match crate::monitor::client::request(&config.paths.monitor_endpoint, &request) {
@@ -1505,6 +1535,32 @@ fn json_output(value: &impl serde::Serialize) -> Result<String, CliError> {
     serde_json::to_string_pretty(value).map_err(|_| CliError::Store)
 }
 
+fn open_checked_state(config: &DaemonConfig) -> Result<StoreConnectionReceipt, CliError> {
+    let range = current_schema_range();
+    thala_store::connection::open_checked(Path::new(&config.paths.state_db), &range, true)
+        .map_err(|_| CliError::Store)
+}
+
+pub fn current_schema_range() -> thala_domain::release::SchemaRangeRecord {
+    thala_domain::release::SchemaRangeRecord {
+        readable_min: 5,
+        readable_max: 5,
+        writable_min: 5,
+        writable_max: 5,
+        migrates_to: None,
+    }
+}
+
+fn map_business_write_error(error: thala_store::connection::StoreError) -> CliError {
+    match error {
+        thala_store::connection::StoreError::ReleaseSwitchInProgress => {
+            CliError::Rejected("維護中")
+        }
+        thala_store::connection::StoreError::IntakeClosed => CliError::Rejected("目前不收新 claim"),
+        _ => CliError::Store,
+    }
+}
+
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1568,5 +1624,147 @@ mod wp13_render_tests {
                 "doctor label must not expose snake_case: {label}"
             );
         }
+    }
+
+    #[test]
+    fn s17c_9_release_switch_write_errors_are_refused_with_exit_three() {
+        let maintenance =
+            map_business_write_error(thala_store::connection::StoreError::ReleaseSwitchInProgress);
+        assert_eq!(maintenance.exit_code(), 3);
+        assert_eq!(maintenance.message(), "維護中");
+
+        let intake_closed =
+            map_business_write_error(thala_store::connection::StoreError::IntakeClosed);
+        assert_eq!(intake_closed.exit_code(), 3);
+        assert_eq!(intake_closed.message(), "目前不收新 claim");
+
+        let invalid = map_business_write_error(thala_store::connection::StoreError::InvalidData(
+            "invalid fixture".into(),
+        ));
+        assert_eq!(invalid.exit_code(), 4);
+    }
+
+    #[test]
+    fn s17c_10_drain_timeout_uses_exit_code_five() {
+        let timeout = CliError::DrainTimeout {
+            active_jobs: vec!["job-1@1".into()],
+            pending_git_operations: vec!["merge-1".into()],
+        };
+        assert_eq!(timeout.exit_code(), 5);
+        assert_eq!(timeout.message(), "排空逾時");
+    }
+
+    #[test]
+    fn s17c_10_current_schema_range_tracks_latest_migration() {
+        let latest = thala_store::migrate::MIGRATIONS.last().unwrap().0;
+        let range = current_schema_range();
+        assert_eq!(range.readable_max, latest);
+        assert_eq!(range.writable_max, latest);
+        assert_eq!(range.migrates_to, None);
+    }
+}
+
+#[cfg(test)]
+mod wp3_drain_cli_entry_tests {
+    use super::*;
+    use std::io::Cursor;
+    use thala_store::connection::open_path;
+    use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
+
+    #[test]
+    fn m4_drain_is_top_level_and_legacy_m4_prefix_is_rejected() {
+        let help = Cli::try_parse_from(["thala", "drain", "--help"])
+            .expect_err("drain help exits through clap after parsing the top-level command");
+        assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
+        assert!(help.to_string().contains("drain"));
+
+        let legacy = Cli::try_parse_from(["thala", "m4"])
+            .expect_err("M4 commands are no longer nested below m4");
+        assert_eq!(legacy.kind(), clap::error::ErrorKind::InvalidSubcommand);
+    }
+
+    #[test]
+    fn s17c_10_drain_timeout_cli_entry_returns_five_and_lists_active_jobs() {
+        let directory = tempfile::tempdir().expect("temporary CLI runtime");
+        let database = directory.path().join("state.sqlite");
+        let facts = ClaimFactsBuilder::development_m3().build();
+        let connection = open_path(&database).expect("create fixture database");
+        write_claim_facts_fixture(&connection, &facts).expect("seed claim facts");
+        connection
+            .execute(
+                "INSERT INTO jobs(
+                   job_id, attempt, claim_id, stage_id, persona, agent_harness, agent_model,
+                   shell, stage_contract_digest, input_manifest_digest, input_manifest_json,
+                   skill_list_digest, reservation_id, generation, state, is_current,
+                   terminal_collected, runtime_instance_id, pid, process_start_time,
+                   process_group_id, nonce, created_seq, launched_unix, launch_pending_seq,
+                   expected_build_id
+                 ) VALUES ('drain-entry-job', 1, ?1, 'build', 'builder', 'codex', 'model',
+                   'bash', 'stage-digest', 'input-digest', '{\"expected_build\":null}',
+                   'skill-digest', 'drain-entry-reservation', 1, 'launched', 1, 0,
+                   'runtime-drain-entry', 101, 202, 303, 'drain-entry-nonce', 100, 100, NULL, NULL)",
+                [facts.claim.id.as_ref()],
+            )
+            .expect("insert active job");
+        drop(connection);
+
+        let root = directory.path().to_string_lossy();
+        let config_path = directory.path().join("config.json");
+        let config = serde_json::json!({
+            "paths": {
+                "state_dir": root,
+                "state_db": database,
+                "runtime_root": root,
+                "worktree_root": root,
+                "isolation_root": root,
+                "job_home_root": root,
+                "skill_mount_root": root,
+                "skills_root": root,
+                "skill_cache_root": root,
+                "credential_source_home": root,
+                "monitor_endpoint": root
+            },
+            "repo_dir": root,
+            "harness_tables": [],
+            "persona_uids": {},
+            "core_uid": null,
+            "same_uid_execution_enabled": false,
+            "discovery_concurrency": 1,
+            "launch_quota_max_age_secs": 3600,
+            "job_timeout_secs": {},
+            "gate_timeout_secs": 1,
+            "straggler_grace_secs": 1,
+            "kill_grace_secs": 1,
+            "retention_secs": 1,
+            "tick_interval_ms": 10,
+            "worktree_capacity": 1,
+            "job_git_identity": ["CLI Test", "cli-test@example.invalid"],
+            "powershell_bin": "pwsh",
+            "inherited_env": {},
+            "toolchain_executables": {}
+        });
+        fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+
+        let mut stdout = Cursor::new(Vec::new());
+        let mut stderr = Cursor::new(Vec::new());
+        let code = run_with_output(
+            [
+                OsString::from("--config"),
+                config_path.into_os_string(),
+                OsString::from("drain"),
+                OsString::from("--wait"),
+                OsString::from("--timeout"),
+                OsString::from("0"),
+            ],
+            None,
+            BTreeMap::new(),
+            &mut stdout,
+            &mut stderr,
+        );
+
+        let stderr = String::from_utf8(stderr.into_inner()).unwrap();
+        assert_eq!(code, 5, "{stderr}");
+        assert!(stderr.contains("排空逾時"));
+        assert!(stderr.contains("drain-entry-job@1"), "{stderr}");
     }
 }

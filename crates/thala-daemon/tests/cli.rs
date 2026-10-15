@@ -344,7 +344,7 @@ fn s7_status_uses_monitor_snapshot_without_discovery() {
     let before = client::request(
         &config.paths.monitor_endpoint,
         &MonitorRequest {
-            protocol: MonitorProtocolVersion(1),
+            protocol: MonitorProtocolVersion(2),
             query: MonitorQuery::Status { claim: None },
         },
     )

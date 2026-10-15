@@ -1,0 +1,1 @@
+CREATE TABLE future_table (id INTEGER PRIMARY KEY);

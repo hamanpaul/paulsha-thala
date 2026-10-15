@@ -715,6 +715,7 @@ version = "0.1.0"
 name = "thala-store"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "rusqlite",
  "serde_json",
  "tempfile",

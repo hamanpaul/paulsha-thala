@@ -16,6 +16,8 @@ const INIT_SQL: &str = include_str!("../migrations/0001_init.sql");
 const M2_SQL: &str = include_str!("../migrations/0002_m2.sql");
 const M3_SQL: &str = include_str!("../migrations/0003_m2_evidence_guards.sql");
 const M4_SQL: &str = include_str!("../migrations/0004_m3.sql");
+const M5_SQL: &str = include_str!("../migrations/0005_m4.sql");
+const MISSING_SCHEMA_COMPAT_SQL: &str = include_str!("fixtures/0006_missing_schema_compat.sql");
 const BROKEN_0002_SQL: &str =
     "CREATE TABLE broken_extra (id INTEGER PRIMARY KEY);\nTHIS IS NOT SQL;\n";
 const BROKEN_0005_SQL: &str =
@@ -40,6 +42,20 @@ fn names_of(conn: &Connection, kind: &str) -> BTreeSet<String> {
 
 fn set_of(names: &[&str]) -> BTreeSet<String> {
     names.iter().map(|s| (*s).to_string()).collect()
+}
+
+fn trigger_names_from_migrations(migrations: &[(u32, &str)]) -> BTreeSet<String> {
+    migrations
+        .iter()
+        .flat_map(|(_, sql)| sql.lines())
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            if parts.next()? != "CREATE" || parts.next()? != "TRIGGER" {
+                return None;
+            }
+            parts.next().map(|name| name.trim_matches('(').to_owned())
+        })
+        .collect()
 }
 
 const M1_TABLES: &[&str] = &[
@@ -169,7 +185,7 @@ fn canonical_rows(conn: &Connection, table: &str, columns: &[String]) -> Digest 
 fn seed_v1_with_cross_table_references(
     conn: &mut Connection,
 ) -> Vec<(String, Vec<String>, i64, Digest)> {
-    migrate_with(conn, &[(1, INIT_SQL)]).expect("apply M1 only");
+    migrate_with(conn, &[(1, INIT_SQL)], None).expect("apply M1 only");
     conn.execute_batch(common::BASE_SEED).expect("M1 base seed");
     conn.execute_batch(
         "UPDATE candidates SET accepted_seq=6, accepted_job_id='job-1', accepted_attempt=1, acceptance_json='{}'
@@ -199,18 +215,215 @@ fn seed_v1_with_cross_table_references(
 }
 
 #[test]
-fn empty_database_migrates_to_user_version_4() {
+fn empty_database_migrates_to_user_version_5() {
     let mut conn = Connection::open_in_memory().expect("raw in-memory connection");
     assert_eq!(user_version(&conn), 0, "fresh database starts at version 0");
     migrate(&mut conn).expect("migrate empty database");
-    assert_eq!(user_version(&conn), 4);
+    assert_eq!(user_version(&conn), 5);
+}
+
+#[test]
+fn v4_database_migrates_to_v5_preserving_rows() {
+    let mut conn = Connection::open_in_memory().expect("raw in-memory connection");
+    migrate_with(&mut conn, &MIGRATIONS[..4], None).expect("apply M1 through M3 schema");
+    conn.execute_batch(common::BASE_SEED).expect("M3 base seed");
+    conn.execute_batch(
+        "INSERT INTO notifications(notification_seq, claim_id, kind, cursor_seq, event_id, created_at_core)
+         VALUES (17, 'claim-1', 'claim_submitted', 20, 'event-v4', 21);",
+    )
+    .expect("M3 notification seed");
+
+    let tables_before = names_of(&conn, "table");
+    let rows_before = tables_before
+        .iter()
+        .map(|table| {
+            let columns = columns_of(&conn, table);
+            let count: i64 = conn
+                .query_row(&format!("SELECT count(*) FROM \"{table}\""), [], |row| {
+                    row.get(0)
+                })
+                .expect("v4 table count");
+            (
+                table.clone(),
+                columns.clone(),
+                count,
+                canonical_rows(&conn, table, &columns),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    migrate(&mut conn).expect("migrate v4 database to v5");
+
+    assert_eq!(user_version(&conn), 5);
+    assert_eq!(names_of(&conn, "table"), set_of(TABLES));
+    assert_eq!(names_of(&conn, "trigger"), set_of(TRIGGERS));
+    for (table, columns, expected_count, expected_digest) in rows_before {
+        let count: i64 = conn
+            .query_row(&format!("SELECT count(*) FROM \"{table}\""), [], |row| {
+                row.get(0)
+            })
+            .expect("migrated table count");
+        assert_eq!(count, expected_count, "row count changed in {table}");
+        assert_eq!(
+            canonical_rows(&conn, &table, &columns),
+            expected_digest,
+            "canonical row digest changed in {table}"
+        );
+    }
+    let compat: (i64, i64, i64) = conn
+        .query_row(
+            "SELECT version, min_reader, min_writer FROM schema_compat WHERE version = 5",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("schema compatibility row");
+    assert_eq!(compat, (5, 5, 5));
+    let budget_unit: String = conn
+        .query_row("SELECT unit_kind FROM budgets LIMIT 1", [], |row| {
+            row.get(0)
+        })
+        .expect("legacy budget row receives the job_units default");
+    assert_eq!(budget_unit, "job_units");
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .expect("foreign_key_check"),
+        0
+    );
+}
+
+#[test]
+fn migration_runner_rejects_database_newer_than_binary() {
+    let mut conn = Connection::open_in_memory().expect("raw in-memory connection");
+    migrate(&mut conn).expect("migrate to current version");
+    conn.pragma_update(None, "user_version", 6)
+        .expect("mark newer schema");
+
+    let error = migrate_with(&mut conn, MIGRATIONS, None)
+        .expect_err("a v5 binary must refuse a v6 database");
+    assert!(matches!(
+        error,
+        StoreError::SchemaNewerThanBinary {
+            db: 6,
+            max_known: 5
+        }
+    ));
+    assert_eq!(
+        user_version(&conn),
+        6,
+        "refusal must not change the schema version"
+    );
+}
+
+#[test]
+fn migrate_with_seed_checks_foreign_keys_after_seed_and_rolls_back() {
+    let mut conn = Connection::open_in_memory().expect("raw in-memory connection");
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .expect("enable foreign keys");
+    let seed = |tx: &rusqlite::Transaction<'_>| -> Result<(), StoreError> {
+        tx.execute(
+            "INSERT INTO job_usage(job_id, attempt, agent_harness, agent_model, source,
+                                   input_tokens, output_tokens, cache_read_tokens,
+                                   cache_write_tokens, settled_units, recorded_seq)
+             VALUES ('missing-job', 1, 'codex', 'model-x', 'unobservable', 0, 0, 0, 0, 0, 1)",
+            [],
+        )?;
+        Ok(())
+    };
+
+    let error = migrate_with(&mut conn, MIGRATIONS, Some(&seed))
+        .expect_err("seed foreign-key violations must abort initialization");
+    assert!(matches!(
+        error,
+        StoreError::ForeignKeyCheck {
+            version: 5,
+            violations: 1
+        }
+    ));
+    assert_eq!(user_version(&conn), 0, "schema and seed roll back together");
+    assert!(names_of(&conn, "table").is_empty());
+    assert_eq!(
+        conn.pragma_query_value(None, "foreign_keys", |row| row.get::<_, i64>(0))
+            .expect("foreign keys remain enabled after rollback"),
+        1
+    );
+}
+
+#[test]
+fn migrate_with_seed_runs_when_no_migration_is_applied() {
+    let mut conn = Connection::open_in_memory().expect("raw in-memory connection");
+    migrate(&mut conn).expect("migrate to current version");
+    let seed = |tx: &rusqlite::Transaction<'_>| -> Result<(), StoreError> {
+        tx.execute(
+            "INSERT INTO volume_identity(singleton, volume_set_key, created_unix)
+             VALUES (1, 'unexpected-reseed', 1)",
+            [],
+        )?;
+        Ok(())
+    };
+
+    migrate_with(&mut conn, MIGRATIONS, Some(&seed))
+        .expect("seed callback runs in the migration transaction even at current version");
+    assert_eq!(user_version(&conn), 5);
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM volume_identity", [], |row| row
+            .get::<_, i64>(0))
+            .expect("read volume identity"),
+        1
+    );
+}
+
+#[test]
+fn every_migration_after_0005_declares_schema_compat() {
+    let migrations_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+    let mut versions = std::fs::read_dir(&migrations_dir)
+        .expect("read migration directory")
+        .map(|entry| entry.expect("migration entry").path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "sql"))
+        .filter_map(|path| {
+            let file_stem = path.file_stem()?.to_str()?;
+            let version = file_stem.get(..4)?.parse::<u32>().ok()?;
+            (version >= 5).then_some((version, path))
+        })
+        .collect::<Vec<_>>();
+    versions.sort_by_key(|(version, _)| *version);
+    assert!(!versions.is_empty(), "0005 migration must be present");
+    for (version, path) in versions {
+        let sql = std::fs::read_to_string(&path).expect("read migration SQL");
+        assert!(
+            declares_schema_compat(&sql, version),
+            "migration {version} must insert its schema_compat row"
+        );
+    }
+    assert!(
+        !declares_schema_compat(MISSING_SCHEMA_COMPAT_SQL, 6),
+        "the counterexample migration must be rejected"
+    );
+}
+
+fn declares_schema_compat(sql: &str, version: u32) -> bool {
+    let without_comments = sql
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("--"))
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_uppercase();
+    let normalized = without_comments
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    normalized.contains(&format!("INSERT INTO SCHEMA_COMPAT VALUES ({version},"))
+        || normalized.contains(&format!(
+            "INSERT INTO SCHEMA_COMPAT(VERSION, MIN_READER, MIN_WRITER) VALUES ({version},"
+        ))
 }
 
 #[test]
 fn table_names_equal_schema_tables_constant() {
     let conn = open_in_memory().expect("open_in_memory");
     assert_eq!(names_of(&conn, "table"), set_of(TABLES));
-    assert_eq!(TABLES.len(), 34, "§5：21 張 M1 表＋4 張 M2 表＋9 張 M3 表");
+    assert_eq!(TABLES.len(), 54, "M1～M3 的 34 張表加上 0005 的 20 張表");
 }
 
 #[test]
@@ -243,19 +456,19 @@ fn migrate_is_idempotent_on_already_migrated_database() {
     migrate(&mut conn).expect("first migrate");
     let before = names_of(&conn, "table");
     migrate(&mut conn).expect("second migrate must be a no-op");
-    assert_eq!(user_version(&conn), 4);
+    assert_eq!(user_version(&conn), 5);
     assert_eq!(names_of(&conn, "table"), before);
 }
 
 #[test]
 fn broken_0002_migration_fails_and_leaves_version_and_tables_unchanged() {
     let mut conn = Connection::open_in_memory().expect("raw in-memory connection");
-    migrate_with(&mut conn, &[(1, INIT_SQL)]).expect("apply 0001 only");
+    migrate_with(&mut conn, &[(1, INIT_SQL)], None).expect("apply 0001 only");
     let tables_before = names_of(&conn, "table");
     let triggers_before = names_of(&conn, "trigger");
 
     let injected: &[(u32, &str)] = &[(1, INIT_SQL), (2, BROKEN_0002_SQL)];
-    let result = migrate_with(&mut conn, injected);
+    let result = migrate_with(&mut conn, injected, None);
 
     assert!(result.is_err(), "broken 0002 must fail");
     assert_eq!(user_version(&conn), 1, "user_version 仍為 1");
@@ -271,7 +484,7 @@ fn broken_0002_migration_fails_and_leaves_version_and_tables_unchanged() {
 fn failed_first_migration_rolls_back_everything() {
     let mut conn = Connection::open_in_memory().expect("raw in-memory connection");
     let injected: &[(u32, &str)] = &[(1, INIT_SQL), (2, BROKEN_0002_SQL)];
-    assert!(migrate_with(&mut conn, injected).is_err());
+    assert!(migrate_with(&mut conn, injected, None).is_err());
     assert_eq!(user_version(&conn), 0, "整批 rollback，版本維持 0");
     assert!(
         names_of(&conn, "table").is_empty(),
@@ -280,8 +493,8 @@ fn failed_first_migration_rolls_back_everything() {
 }
 
 #[test]
-fn shipped_migration_list_is_exactly_0001_0002_0003_0004() {
-    assert_eq!(MIGRATIONS.len(), 4);
+fn shipped_migration_list_is_exactly_0001_0002_0003_0004_0005() {
+    assert_eq!(MIGRATIONS.len(), 5);
     assert_eq!(MIGRATIONS[0].0, 1);
     assert_eq!(MIGRATIONS[0].1, INIT_SQL);
     assert_eq!(MIGRATIONS[1].0, 2);
@@ -290,6 +503,8 @@ fn shipped_migration_list_is_exactly_0001_0002_0003_0004() {
     assert_eq!(MIGRATIONS[2].1, M3_SQL);
     assert_eq!(MIGRATIONS[3].0, 4);
     assert_eq!(MIGRATIONS[3].1, M4_SQL);
+    assert_eq!(MIGRATIONS[4].0, 5);
+    assert_eq!(MIGRATIONS[4].1, M5_SQL);
 }
 
 #[test]
@@ -299,7 +514,7 @@ fn v1_database_migrates_to_v2_preserving_rows() {
         .expect("enable foreign keys");
     let before = seed_v1_with_cross_table_references(&mut conn);
 
-    migrate(&mut conn).expect("migrate M1 database to v4");
+    migrate_with(&mut conn, &MIGRATIONS[..4], None).expect("migrate M1 database to v4");
     assert_eq!(user_version(&conn), 4);
     for (table, columns, expected_count, expected_digest) in before {
         let count: i64 = conn
@@ -324,7 +539,10 @@ fn v1_database_migrates_to_v2_preserving_rows() {
         .pragma_query_value(None, "integrity_check", |row| row.get(0))
         .expect("integrity_check");
     assert_eq!(integrity, "ok");
-    assert_eq!(names_of(&conn, "trigger"), set_of(TRIGGERS));
+    assert_eq!(
+        names_of(&conn, "trigger"),
+        trigger_names_from_migrations(&MIGRATIONS[..4])
+    );
 }
 
 #[test]
@@ -332,7 +550,7 @@ fn v3_database_migrates_to_v4_preserving_rows() {
     let mut conn = Connection::open_in_memory().expect("raw in-memory connection");
     conn.pragma_update(None, "foreign_keys", "ON")
         .expect("enable foreign keys");
-    migrate_with(&mut conn, &[(1, INIT_SQL), (2, M2_SQL), (3, M3_SQL)])
+    migrate_with(&mut conn, &[(1, INIT_SQL), (2, M2_SQL), (3, M3_SQL)], None)
         .expect("apply migrations through v3");
     conn.execute_batch(common::BASE_SEED)
         .expect("M1 and M2 base seed");
@@ -371,7 +589,7 @@ fn v3_database_migrates_to_v4_preserving_rows() {
         .expect("v3 notifications sequence");
     assert_eq!(user_version(&conn), 3);
 
-    migrate(&mut conn).expect("migrate v3 database to v4");
+    migrate_with(&mut conn, &MIGRATIONS[..4], None).expect("migrate v3 database to v4");
 
     assert_eq!(user_version(&conn), 4);
     for (table, columns, expected_count, expected_digest) in rows_before {
@@ -395,7 +613,7 @@ fn v3_database_migrates_to_v4_preserving_rows() {
         )
         .expect("v4 notifications sequence");
     assert_eq!(notification_sequence_after, notification_sequence);
-    assert_eq!(names_of(&conn, "table"), set_of(TABLES));
+    assert_eq!(names_of(&conn, "table"), set_of(&TABLES[..34]));
     let scan_freshness_rows: i64 = conn
         .query_row("SELECT count(*) FROM scan_freshness", [], |row| row.get(0))
         .expect("new scan_freshness table");
@@ -448,12 +666,12 @@ fn migration_rebuild_with_cross_table_trigger_reference_succeeds() {
 #[test]
 fn broken_0005_migration_fails_and_leaves_version_4() {
     let mut conn = Connection::open_in_memory().expect("raw in-memory connection");
-    migrate(&mut conn).expect("migrate through 0003");
+    migrate_with(&mut conn, &MIGRATIONS[..4], None).expect("migrate through 0004");
     let tables_before = names_of(&conn, "table");
     let triggers_before = names_of(&conn, "trigger");
-    let injected = [MIGRATIONS, &[(5, BROKEN_0005_SQL)][..]].concat();
+    let injected = [&MIGRATIONS[..4], &[(5, BROKEN_0005_SQL)][..]].concat();
 
-    let result = migrate_with(&mut conn, &injected);
+    let result = migrate_with(&mut conn, &injected, None);
 
     assert!(result.is_err(), "broken 0005 must fail");
     assert_eq!(user_version(&conn), 4);
@@ -538,6 +756,7 @@ fn migration_runner_rejects_fk_violation_introduced_by_migration() {
                 "DROP TRIGGER candidates_no_delete; DELETE FROM candidates WHERE candidate_id='cand-1';",
             ),
         ],
+        None,
     );
     let error = result.expect_err("foreign-key violation must reject migration");
     assert!(

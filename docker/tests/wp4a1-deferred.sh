@@ -391,8 +391,8 @@ raise SystemExit(0 if health["state"] == sys.argv[1] and health["daemon_starts"]
   return 1
 }
 
-# F-C8C5: SYS_ADMIN exists only long enough for this fixture to remount proc.
-# The normal entrypoint starts after setpriv removes it from the bounding set.
+# F-C8C5: SYS_ADMIN and SETPCAP exist only long enough to remount proc and
+# remove both capabilities from the bounding and inheritable sets.
 c8c5_name="thala-wp4a1-c8c5-$$"
 c8c5_script="$work_dir/wp4a1-c8c5-entrypoint.sh"
 cat > "$c8c5_script" <<'SH'
@@ -415,13 +415,15 @@ case ",$proc_options," in
     ;;
 esac
 printf 'F-C8C5 remounted /proc: %s\n' "$proc_mount"
-exec /usr/bin/setpriv --bounding-set=-sys_admin -- /usr/bin/tini -s -- /opt/thala/bin/thala-init
+/usr/bin/setpriv --bounding-set=-sys_admin,-setpcap --inh-caps=-sys_admin,-setpcap -- \
+  /bin/sh -c 'grep "^CapBnd:" /proc/self/status; exec /usr/bin/tini -s -- /opt/thala/bin/thala-init'
 SH
 active_container="$c8c5_name"
 if ! docker run -d --name "$c8c5_name" --read-only \
   --security-opt=no-new-privileges --cap-drop=ALL \
   --cap-add=DAC_OVERRIDE --cap-add=SETUID --cap-add=SETGID \
-  --cap-add=CHOWN --cap-add=FOWNER --cap-add=KILL --cap-add=SYS_ADMIN \
+  --cap-add=CHOWN --cap-add=FOWNER --cap-add=KILL \
+  --cap-add=SYS_ADMIN --cap-add=SETPCAP \
   --tmpfs /run/thala:rw,nosuid,nodev,mode=0755 \
   --tmpfs /tmp:rw,nosuid,nodev,mode=1777 \
   --mount "type=bind,src=$c8c5_script,dst=/tmp/wp4a1-c8c5-entrypoint.sh,readonly" \

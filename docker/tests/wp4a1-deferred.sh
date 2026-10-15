@@ -420,7 +420,7 @@ printf 'F-C8C5 remounted /proc: %s\n' "$proc_mount"
 SH
 active_container="$c8c5_name"
 if ! docker run -d --name "$c8c5_name" --read-only \
-  --security-opt=no-new-privileges --cap-drop=ALL \
+  --security-opt=no-new-privileges --security-opt apparmor=unconfined --cap-drop=ALL \
   --cap-add=DAC_OVERRIDE --cap-add=SETUID --cap-add=SETGID \
   --cap-add=CHOWN --cap-add=FOWNER --cap-add=KILL \
   --cap-add=SYS_ADMIN --cap-add=SETPCAP \

@@ -1461,6 +1461,8 @@ fn run_git_operation_with_state(
         record_git_operation_requested(path, &operation.id, unix_now())?;
     }
     thala_store::write::insert_git_operation(connection, &operation).map_err(store_error)?;
+    // M4 §13.5／D-27：git 效果在 ReleaseSwitch 期間保留；intent 已持久化，閘門關閉時由對帳路徑稍後執行。
+    crate::gates::git_effects_open(connection)?;
     if let Ok(result) = git.execute(&operation) {
         if operation.kind == GitOperationKind::CreateCandidateRef
             && matches!(

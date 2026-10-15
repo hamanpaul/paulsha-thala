@@ -825,6 +825,7 @@ pub const EXACT_WHITELIST: &[&str] = &[
     "StageOutput",
     "StatusView",
     "StorageFaultRecord",
+    "StoreConnectionReceipt",
     "StoreError",
     "SubjectSurfaces",
     "SubmitRecord",

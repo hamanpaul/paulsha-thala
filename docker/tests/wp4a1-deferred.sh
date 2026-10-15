@@ -29,6 +29,7 @@ cleanup_runtime() {
 }
 
 cleanup() {
+  stop_docker_api_listener
   cleanup_runtime
   if ((${#volumes[@]})); then docker volume rm "${volumes[@]}" >/dev/null 2>&1 || true; fi
 }
@@ -73,10 +74,56 @@ path.write_text(json.dumps(config, indent=2, sort_keys=True) + '\n')
 PY
 }
 
+prepare_initialized_volumes() {
+  local image="$1" config_dir="$2" created_unix
+  fixture_volume_set_key="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
+  created_unix="$(date +%s)"
+  docker run --rm -i --network none \
+    --mount "type=volume,src=$state_volume,dst=/state" \
+    --mount "type=volume,src=$git_volume,dst=/git" \
+    --mount "type=volume,src=$claim_volume,dst=/claim" \
+    --mount "type=volume,src=$releases_volume,dst=/releases" \
+    --env "THALA_FIXTURE_VOLUME_SET_KEY=$fixture_volume_set_key" \
+    --env "THALA_FIXTURE_CREATED_UNIX=$created_unix" \
+    --entrypoint python3 "$image" - <<'PY'
+import json
+import os
+from pathlib import Path
+
+record = {
+    "key": os.environ["THALA_FIXTURE_VOLUME_SET_KEY"],
+    "state": "initializing",
+    "created_unix": int(os.environ["THALA_FIXTURE_CREATED_UNIX"]),
+}
+for name in ("state", "git", "claim", "releases"):
+    root = Path("/") / name
+    root.mkdir(parents=True, exist_ok=True)
+    if name == "state":
+        os.chown(root, 23003, 23003)
+        root.chmod(0o700)
+    else:
+        os.chown(root, 0, 0)
+        root.chmod(0o755)
+    path = root / "volume-set.json"
+    temporary = root / "volume-set.json.tmp"
+    temporary.write_text(json.dumps(record, sort_keys=True) + "\n")
+    temporary.chmod(0o600 if name == "state" else 0o644)
+    if name == "state":
+        os.chown(temporary, 23003, 23003)
+    os.replace(temporary, path)
+PY
+  docker run --rm --network none --user 23003:23003 \
+    --mount "type=volume,src=$state_volume,dst=/state" \
+    --mount "type=bind,src=$config_dir,dst=/etc/thala,readonly" \
+    --env THALA_CONFIG=/etc/thala/daemon.json \
+    --entrypoint /opt/thala/bin/thala-core "$image" \
+    --init --volume-set-key "$fixture_volume_set_key"
+}
+
 init_repo() {
   docker run --rm --network none --mount "type=volume,src=$git_volume,dst=/git" \
     --entrypoint /bin/sh "$release_image" -ec \
-    'mkdir -p /git/repo; chown -R 23003:23003 /git/repo; runuser -u thala-core -- git -C /git/repo init -q'
+    'mkdir -p /git/repo; chown -R 23003:23003 /git/repo; runuser -u thala-core -- sh -ec "git -C /git/repo init -q; mkdir -p /git/repo/.git/worktrees /git/repo/.git/logs"'
 }
 
 seed_claim_fixture() {
@@ -88,10 +135,10 @@ seed_claim_fixture() {
 }
 
 start_runtime() {
-  local name="$1" image="$2" config_dir="$3" credentials_dir="$4"
+  local name="$1" image="$2" config_dir="$3" credentials_dir="$4" network="${5:-none}"
   cleanup_runtime
   active_container="$name"
-  docker run -d --name "$name" --network none --read-only \
+  docker run -d --name "$name" --network "$network" --read-only \
     --security-opt=no-new-privileges --cap-drop=ALL \
     --cap-add=DAC_OVERRIDE --cap-add=SETUID --cap-add=SETGID \
     --cap-add=CHOWN --cap-add=FOWNER --cap-add=KILL \
@@ -104,6 +151,116 @@ start_runtime() {
     --mount "type=bind,src=$config_dir,dst=/etc/thala,readonly" \
     --mount "type=bind,src=$credentials_dir,dst=/run/thala-cred-src,readonly" \
     --env THALA_CONFIG=/etc/thala/daemon.json "$image" >/dev/null
+}
+
+docker_bridge_gateway() {
+  docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}'
+}
+
+start_docker_api_listener() {
+  local gateway="$1" name="$2" ready_file="$work_dir/$name.ready" log_file="$work_dir/$name.log"
+  docker_api_listener_connections_file="$work_dir/$name.connections"
+  rm -f "$ready_file" "$log_file" "$docker_api_listener_connections_file"
+  python3 -u - "$gateway" "$ready_file" "$docker_api_listener_connections_file" >"$log_file" 2>&1 <<'PY' &
+import pathlib
+import socket
+import sys
+
+gateway, ready_file, connections_file = sys.argv[1:]
+server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+server.bind((gateway, 2375))
+server.listen(32)
+pathlib.Path(ready_file).write_text("ready\n")
+while True:
+    connection, _ = server.accept()
+    with open(connections_file, 'a') as output:
+        output.write('connected\n')
+    connection.close()
+PY
+  docker_api_listener_pid=$!
+  for _ in $(seq 1 100); do
+    [[ -s "$ready_file" ]] && return 0
+    if ! kill -0 "$docker_api_listener_pid" 2>/dev/null; then
+      cat "$log_file" >&2 || true
+      echo "could not open fake Docker API endpoint at $gateway:2375" >&2
+      return 1
+    fi
+    sleep 0.05
+  done
+  cat "$log_file" >&2 || true
+  echo "timed out opening fake Docker API endpoint at $gateway:2375" >&2
+  return 1
+}
+
+stop_docker_api_listener() {
+  if [[ -n "${docker_api_listener_pid:-}" ]]; then
+    kill "$docker_api_listener_pid" 2>/dev/null || true
+    wait "$docker_api_listener_pid" 2>/dev/null || true
+    docker_api_listener_pid=""
+  fi
+}
+
+docker_api_listener_connection_count() {
+  if [[ -s "${docker_api_listener_connections_file:-}" ]]; then
+    wc -l < "$docker_api_listener_connections_file"
+  else
+    printf '0\n'
+  fi
+}
+
+doctor_has_entry() {
+  local name="$1" kind="$2"
+  docker exec "$name" python3 -c 'import json,sys
+entries=json.load(open("/state/daemon-doctor.json"))
+raise SystemExit(0 if any(entry["kind"] == sys.argv[1] for entry in entries) else 1)' "$kind" \
+    >/dev/null 2>&1
+}
+
+wait_for_doctor_entries() {
+  local name="$1" attempt kind complete
+  shift
+  for attempt in $(seq 1 600); do
+    complete=1
+    for kind in "$@"; do
+      if ! doctor_has_entry "$name" "$kind"; then
+        complete=0
+        break
+      fi
+    done
+    (( complete == 1 )) && return 0
+    sleep 0.05
+  done
+  docker logs "$name" >&2 || true
+  echo "$name doctor output did not contain: $*" >&2
+  return 1
+}
+
+wait_for_container_log() {
+  local name="$1" pattern="$2"
+  for _ in $(seq 1 300); do
+    if docker logs "$name" 2>&1 | grep -Fq -- "$pattern"; then return 0; fi
+    sleep 0.1
+  done
+  docker logs "$name" >&2 || true
+  echo "$name logs did not contain: $pattern" >&2
+  return 1
+}
+
+docker_api_gate_is_open() {
+  local name="$1"
+  docker exec --user thala-core "$name" python3 -c 'import sqlite3
+db=sqlite3.connect("/state/state.db", timeout=5)
+print("yes" if db.execute("SELECT 1 FROM dispatch_gates WHERE reason=? AND closed_seq IS NULL", ("docker_api_reachable",)).fetchone() else "no")' \
+    2>/dev/null
+}
+
+current_job_ref() {
+  local name="$1" claim="$2"
+  docker exec --user thala-core "$name" python3 -c 'import sqlite3,sys
+db=sqlite3.connect("/state/state.db", timeout=5)
+row=db.execute("SELECT job_id,attempt FROM jobs WHERE claim_id=? AND is_current=1 ORDER BY created_seq DESC LIMIT 1", (sys.argv[1],)).fetchone()
+if row: print(f"{row[0]}|{row[1]}")' "$claim" 2>/dev/null || true
 }
 
 wait_ready() {
@@ -202,6 +359,7 @@ if [[ "${WP4A2_READY:-0}" == 1 ]]; then
   mkdir -p "$empty_credentials"
   config_dir="$work_dir/wp4a1-runtime-config"
   prepare_config "$release_image" "$config_dir" no
+  prepare_initialized_volumes "$release_image" "$config_dir"
   init_repo
   start_runtime "thala-wp4a1-real-$$" "$release_image" "$config_dir" "$empty_credentials"
   runtime_name="$active_container"
@@ -281,15 +439,14 @@ else
   mark_deferred 'F-IMG8 discovery, F-INIT4/5 real daemon, F-C8B2 real daemon' WP4a-2
 fi
 
-# Exercise the production daemon loop and doctor writer in a real ci-test
-# image. The acknowledged Docker API entry must remain beside an unrelated
-# Core restart warning across several non-probe ticks.
-new_volumes wp4a1-doctor-loop
-empty_credentials="$work_dir/wp4a1-doctor-credentials"
-mkdir -p "$empty_credentials"
-doctor_config_dir="$work_dir/wp4a1-doctor-config"
-prepare_config "$test_image" "$doctor_config_dir" no
-python3 - "$doctor_config_dir/daemon.json" <<'PY'
+if [[ "${WP4A2_READY:-0}" == 1 ]]; then
+  # This live daemon case needs the Core-owned database and root layout from WP4a-2.
+  new_volumes wp4a1-doctor-loop
+  empty_credentials="$work_dir/wp4a1-doctor-credentials"
+  mkdir -p "$empty_credentials"
+  doctor_config_dir="$work_dir/wp4a1-doctor-config"
+  prepare_config "$test_image" "$doctor_config_dir" no
+  python3 - "$doctor_config_dir/daemon.json" <<'PY'
 import json
 import pathlib
 import sys
@@ -297,54 +454,68 @@ import sys
 path = pathlib.Path(sys.argv[1])
 config = json.loads(path.read_text())
 config['docker_api_reachable_ack'] = True
-config['docker_probe_secs'] = 300
+config['docker_probe_secs'] = 1
 config['tick_interval_ms'] = 20
 path.write_text(json.dumps(config, indent=2, sort_keys=True) + '\n')
 PY
-init_repo
-doctor_container="thala-wp4a1-doctor-$$"
-active_container="$doctor_container"
-docker run -d --name "$doctor_container" --network none --read-only \
-  --security-opt=no-new-privileges --cap-drop=ALL \
-  --cap-add=DAC_OVERRIDE --cap-add=SETUID --cap-add=SETGID \
-  --cap-add=CHOWN --cap-add=FOWNER --cap-add=KILL \
-  --tmpfs /run/thala:rw,nosuid,nodev,mode=0755 \
-  --tmpfs /tmp:rw,nosuid,nodev,mode=1777 \
-  --mount "type=volume,src=$state_volume,dst=/state" \
-  --mount "type=volume,src=$git_volume,dst=/git" \
-  --mount "type=volume,src=$claim_volume,dst=/claim" \
-  --mount "type=volume,src=$releases_volume,dst=/releases" \
-  --mount "type=bind,src=$doctor_config_dir,dst=/etc/thala,readonly" \
-  --mount "type=bind,src=$empty_credentials,dst=/run/thala-cred-src,readonly" \
-  --env THALA_CONFIG=/etc/thala/daemon.json \
-  --env THALA_RUNTIME_INSTANCE_ID=ci-wp4a1-doctor-loop \
-  --env THALA_TEST_CORE_RESTART_WINDOW_MS=600000 \
-  --env THALA_TEST_CORE_RESTART_INITIAL_BACKOFF_MS=1 \
-  --env THALA_TEST_CORE_RESTART_MAX_BACKOFF_MS=1 \
-  --env THALA_TEST_DAEMON_TICK_INTERVAL_MS=20 \
-  --entrypoint /opt/thala/bin/thala-daemon "$test_image" >/dev/null
-wait_ready "$doctor_container"
+  prepare_initialized_volumes "$test_image" "$doctor_config_dir"
+  init_repo
+  bridge_gateway="$(docker_bridge_gateway)"
+  start_docker_api_listener "$bridge_gateway" wp4a1-doctor-api
+  doctor_container="thala-wp4a1-doctor-$$"
+  active_container="$doctor_container"
+  docker run -d --name "$doctor_container" --network bridge --read-only \
+    --security-opt=no-new-privileges --cap-drop=ALL \
+    --cap-add=DAC_OVERRIDE --cap-add=SETUID --cap-add=SETGID \
+    --cap-add=CHOWN --cap-add=FOWNER --cap-add=KILL \
+    --tmpfs /run/thala:rw,nosuid,nodev,mode=0755 \
+    --tmpfs /tmp:rw,nosuid,nodev,mode=1777 \
+    --mount "type=volume,src=$state_volume,dst=/state" \
+    --mount "type=volume,src=$git_volume,dst=/git" \
+    --mount "type=volume,src=$claim_volume,dst=/claim" \
+    --mount "type=volume,src=$releases_volume,dst=/releases" \
+    --mount "type=bind,src=$doctor_config_dir,dst=/etc/thala,readonly" \
+    --mount "type=bind,src=$empty_credentials,dst=/run/thala-cred-src,readonly" \
+    --env THALA_CONFIG=/etc/thala/daemon.json \
+    --env THALA_RUNTIME_INSTANCE_ID=ci-wp4a1-doctor-loop \
+    --env THALA_TEST_CORE_RESTART_WINDOW_MS=600000 \
+    --env THALA_TEST_CORE_RESTART_INITIAL_BACKOFF_MS=1 \
+    --env THALA_TEST_CORE_RESTART_MAX_BACKOFF_MS=1 \
+    --env THALA_TEST_DAEMON_TICK_INTERVAL_MS=20 \
+    --entrypoint /opt/thala/bin/thala-daemon "$test_image" >/dev/null
+  wait_ready "$doctor_container"
+  wait_for_doctor_entries "$doctor_container" docker_api_reachable
+  wait_for_container_log "$doctor_container" 'Docker API is reachable and explicitly acknowledged'
 
-for restart in $(seq 1 10); do
-  current_core=""
-  for _ in $(seq 1 500); do
+  exhausted=0
+  for restart in $(seq 1 20); do
     current_core="$(core_pid "$doctor_container" 2>/dev/null || true)"
-    [[ "$current_core" =~ ^[0-9]+$ ]] && break
-    sleep 0.02
+    if [[ ! "$current_core" =~ ^[0-9]+$ ]]; then
+      docker logs "$doctor_container" >&2 || true
+      echo "doctor-loop fixture could not find Core for restart $restart" >&2
+      exit 1
+    fi
+    docker exec "$doctor_container" /bin/kill -9 "$current_core"
+    for _ in $(seq 1 500); do
+      if doctor_has_entry "$doctor_container" core_restarts_exhausted; then
+        exhausted=1
+        break
+      fi
+      next_core="$(core_pid "$doctor_container" 2>/dev/null || true)"
+      if [[ "$next_core" =~ ^[0-9]+$ && "$next_core" != "$current_core" ]]; then
+        break
+      fi
+      sleep 0.02
+    done
+    (( exhausted == 1 )) && break
   done
-  if [[ ! "$current_core" =~ ^[0-9]+$ ]]; then
+  (( exhausted == 1 )) || {
     docker logs "$doctor_container" >&2 || true
-    echo "doctor-loop fixture could not find Core for restart $restart" >&2
+    echo 'doctor-loop fixture did not reach core_restarts_exhausted' >&2
     exit 1
-  fi
-  docker exec "$doctor_container" /bin/kill -9 "$current_core"
-  for _ in $(seq 1 100); do
-    if ! docker exec "$doctor_container" test -d "/proc/$current_core"; then break; fi
-    sleep 0.02
-  done
-done
+  }
 
-docker exec "$doctor_container" python3 - <<'PY'
+  docker exec -i "$doctor_container" python3 - <<'PY'
 import json
 import pathlib
 import time
@@ -358,16 +529,21 @@ while time.monotonic() < deadline and len(mtimes) < 3:
     except (OSError, json.JSONDecodeError):
         time.sleep(0.02)
         continue
-    kinds = {entry['kind'] for entry in entries}
-    assert 'DockerApiReachable' in kinds, entries
-    assert 'CoreRestartsExhausted' in kinds, entries
+    by_kind = {entry['kind']: entry for entry in entries}
+    assert 'docker_api_reachable' in by_kind, entries
+    assert by_kind['docker_api_reachable']['detail'].startswith('error:'), entries
+    assert 'core_restarts_exhausted' in by_kind, entries
     mtimes.add(doctor.stat().st_mtime_ns)
     time.sleep(0.03)
-assert len(mtimes) >= 3, f'doctor output did not persist across ticks: {mtimes}'
-print('F-DOCTOR-MAIN-LOOP: DockerApiReachable and CoreRestartsExhausted persisted over multiple ticks')
+assert len(mtimes) >= 3, f'doctor output did not update across ticks: {mtimes}'
+print('F-DOCTOR-MAIN-LOOP: docker_api_reachable and core_restarts_exhausted persisted across three updates')
 PY
-mark_passed F-DOCTOR-MAIN-LOOP
-cleanup_runtime
+  mark_passed F-DOCTOR-MAIN-LOOP
+  stop_docker_api_listener
+  cleanup_runtime
+else
+  mark_deferred F-DOCTOR-MAIN-LOOP WP4a-2
+fi
 
 if [[ "${WP4A2_READY:-0}" == 1 && "${WP3_READY:-0}" == 1 && "${WP8_READY:-0}" == 1 ]]; then
   new_volumes wp4a1-init2
@@ -378,6 +554,7 @@ if [[ "${WP4A2_READY:-0}" == 1 && "${WP3_READY:-0}" == 1 && "${WP8_READY:-0}" ==
   printf '{"paid_call":false,"spawn_descendant_secs":420,"spawn_descendant_levels":1}\n' > "$fixture_dir/scenario.json"
   python3 -m json.tool "$fixture_dir/submit.json" >/dev/null
   prepare_config "$test_image" "$config_dir" yes
+  prepare_initialized_volumes "$test_image" "$config_dir"
   init_repo
   seed_claim_fixture "$fixture_dir"
   start_runtime "thala-wp4a1-init2-$$" "$test_image" "$config_dir" "$empty_credentials"
@@ -427,7 +604,7 @@ except OSError:
     raise SystemExit(1)' "$child_pid" >/dev/null 2>&1
   }
   child_active || { echo 'F-INIT2 descendant exited before supervisor restart' >&2; exit 1; }
-  docker exec "$runtime_name" python3 - "$child_pid" <<'PY'
+  docker exec -i "$runtime_name" python3 - "$child_pid" <<'PY'
 import pathlib
 import sys
 
@@ -454,10 +631,10 @@ print(f'leased UID {uid}: stat/status/cmdline readable')
 PY
   mark_passed F-C8B3
 
-  for restart in $(seq 1 9); do
+  for restart in $(seq 1 10); do
     old_pid="$(daemon_pid "$runtime_name")"
     docker exec "$runtime_name" /bin/kill -9 "$old_pid"
-    if (( restart < 9 )); then
+    if (( restart < 10 )); then
       wait_new_daemon "$runtime_name" "$old_pid"
     else
       wait_health "$runtime_name" restarts_exhausted 10
@@ -507,6 +684,212 @@ else
   mark_deferred F-C8B3 WP8
 fi
 
+if [[ "${WP4A2_READY:-0}" == 1 && "${WP3_READY:-0}" == 1 && "${WP8_READY:-0}" == 1 ]]; then
+  new_volumes wp4a1-img10
+  fixture_dir="$work_dir/wp4a1-img10-fixtures"
+  config_dir="$work_dir/wp4a1-img10-config"
+  credentials_dir="$work_dir/wp4a1-img10-credentials"
+  mkdir -p "$fixture_dir" "$credentials_dir"
+  python3 - "$repo_root/docker/tests/fixtures/wp4a1-init2-submit.json" "$fixture_dir" <<'PY'
+import json
+import pathlib
+import sys
+
+source = json.loads(pathlib.Path(sys.argv[1]).read_text())
+destination = pathlib.Path(sys.argv[2])
+for claim in ('wp4a1-img10-active', 'wp4a1-img10-blocked'):
+    item = json.loads(json.dumps(source))
+    item['claim'] = claim
+    item['spec']['id'] = f'spec-{claim}'
+    item['budget']['id'] = f'budget-{claim}'
+    item['budget']['owner']['claim'] = claim
+    (destination / f'{claim}.json').write_text(json.dumps(item, indent=2) + '\n')
+(destination / 'scenario.json').write_text(
+    json.dumps({'paid_call': False, 'spawn_descendant_secs': 420, 'spawn_descendant_levels': 1}) + '\n'
+)
+PY
+  prepare_config "$release_image" "$config_dir" yes
+  python3 - "$config_dir/daemon.json" <<'PY'
+import json
+import pathlib
+import sys
+
+path = pathlib.Path(sys.argv[1])
+config = json.loads(path.read_text())
+config['docker_api_reachable_ack'] = False
+config['docker_probe_secs'] = 5
+config['tick_interval_ms'] = 250
+path.write_text(json.dumps(config, indent=2, sort_keys=True) + '\n')
+PY
+  prepare_initialized_volumes "$release_image" "$config_dir"
+  init_repo
+  seed_claim_fixture "$fixture_dir"
+  bridge_gateway="$(docker_bridge_gateway)"
+  start_runtime "thala-wp4a1-img10-$$" "$release_image" "$config_dir" "$credentials_dir" bridge
+  runtime_name="$active_container"
+  wait_ready "$runtime_name"
+  [[ "$(docker_api_gate_is_open "$runtime_name")" == no ]] || {
+    echo 'F-IMG10 DockerApiReachable was already open before the fake endpoint was started' >&2
+    exit 1
+  }
+  docker exec --user thala-core "$runtime_name" /opt/thala/bin/thala \
+    --config /etc/thala/daemon.json intake open >/dev/null
+  docker exec --user thala-core "$runtime_name" /opt/thala/bin/thala \
+    --config /etc/thala/daemon.json submit --file /claim/wp4a1-fixtures/wp4a1-img10-active.json >/dev/null
+
+  active_ref=""
+  child_pid=""
+  for _ in $(seq 1 180); do
+    active_ref="$(current_job_ref "$runtime_name" wp4a1-img10-active)"
+    child_pid="$(docker exec "$runtime_name" cat /dev/shm/wp4a1-child.pid 2>/dev/null || true)"
+    if [[ -n "$active_ref" && "$child_pid" =~ ^[0-9]+$ ]]; then break; fi
+    sleep 0.25
+  done
+  [[ -n "$active_ref" && "$child_pid" =~ ^[0-9]+$ ]] || {
+    docker logs "$runtime_name" >&2 || true
+    echo 'F-IMG10 could not start its long-running fake job before opening the endpoint' >&2
+    exit 1
+  }
+  child_active() {
+    docker exec "$runtime_name" python3 -c 'import pathlib,sys
+p=pathlib.Path("/proc")/sys.argv[1]
+try:
+    status=(p/"status").read_text()
+    state=next(line.split()[1] for line in status.splitlines() if line.startswith("State:"))
+    raise SystemExit(0 if state != "Z" else 1)
+except OSError:
+    raise SystemExit(1)' "$child_pid" >/dev/null 2>&1
+  }
+  child_active || { echo 'F-IMG10 initial fake job exited before the Docker API probe' >&2; exit 1; }
+
+  start_docker_api_listener "$bridge_gateway" wp4a1-img10-api
+  gate_state=no
+  for _ in $(seq 1 300); do
+    gate_state="$(docker_api_gate_is_open "$runtime_name" || true)"
+    [[ "$gate_state" == yes ]] && break
+    sleep 0.1
+  done
+  [[ "$gate_state" == yes ]] || {
+    docker logs "$runtime_name" >&2 || true
+    echo 'F-IMG10 reachable fake endpoint did not open DockerApiReachable' >&2
+    exit 1
+  }
+  wait_for_doctor_entries "$runtime_name" docker_api_reachable
+  [[ "$(current_job_ref "$runtime_name" wp4a1-img10-active)" == "$active_ref" ]] || {
+    echo 'F-IMG10 existing job row changed while DockerApiReachable was open' >&2
+    exit 1
+  }
+  child_active || { echo 'F-IMG10 existing job process was killed when the gate opened' >&2; exit 1; }
+
+  docker exec --user thala-core "$runtime_name" /opt/thala/bin/thala \
+    --config /etc/thala/daemon.json submit --file /claim/wp4a1-fixtures/wp4a1-img10-blocked.json >/dev/null
+  for _ in $(seq 1 2); do
+    sleep 5.1
+    [[ "$(docker_api_gate_is_open "$runtime_name")" == yes ]] || {
+      echo 'F-IMG10 gate closed while the fake endpoint remained reachable' >&2
+      exit 1
+    }
+    [[ -z "$(current_job_ref "$runtime_name" wp4a1-img10-blocked)" ]] || {
+      echo 'F-IMG10 launched a new job while DockerApiReachable was open' >&2
+      exit 1
+    }
+    [[ "$(current_job_ref "$runtime_name" wp4a1-img10-active)" == "$active_ref" ]] || {
+      echo 'F-IMG10 changed the existing job while a new launch was blocked' >&2
+      exit 1
+    }
+    child_active || { echo 'F-IMG10 gate opening killed the existing job process' >&2; exit 1; }
+  done
+
+  last_successful_probe_count="$(docker_api_listener_connection_count)"
+  for _ in $(seq 1 120); do
+    current_probe_count="$(docker_api_listener_connection_count)"
+    (( current_probe_count > last_successful_probe_count )) && break
+    sleep 0.1
+  done
+  (( current_probe_count > last_successful_probe_count )) || {
+    echo 'F-IMG10 did not observe a successful endpoint probe before closing it' >&2
+    exit 1
+  }
+  sleep 0.5
+  stop_docker_api_listener
+  sleep 5.2
+  [[ "$(docker_api_gate_is_open "$runtime_name")" == yes ]] || {
+    echo 'F-IMG10 closed DockerApiReachable after only one unavailable probe period' >&2
+    exit 1
+  }
+  sleep 5.2
+  gate_state="$(docker_api_gate_is_open "$runtime_name")"
+  [[ "$gate_state" == no ]] || {
+    echo 'F-IMG10 did not close DockerApiReachable after two unavailable probe periods' >&2
+    exit 1
+  }
+  [[ "$(current_job_ref "$runtime_name" wp4a1-img10-active)" == "$active_ref" ]] || {
+    echo 'F-IMG10 existing job row changed while the endpoint was removed' >&2
+    exit 1
+  }
+  child_active || { echo 'F-IMG10 existing job did not survive endpoint removal' >&2; exit 1; }
+  blocked_ref=""
+  for _ in $(seq 1 180); do
+    blocked_ref="$(current_job_ref "$runtime_name" wp4a1-img10-blocked)"
+    [[ -n "$blocked_ref" ]] && break
+    sleep 0.25
+  done
+  [[ -n "$blocked_ref" ]] || {
+    docker logs "$runtime_name" >&2 || true
+    echo 'F-IMG10 did not launch the waiting job after two unavailable probe periods' >&2
+    exit 1
+  }
+  cleanup_runtime
+
+  # An explicit owner acknowledgement leaves the persistent launch gate closed,
+  # while the live Docker API warning remains visible to doctor.
+  new_volumes wp4a1-img10-ack
+  ack_config_dir="$work_dir/wp4a1-img10-ack-config"
+  ack_credentials_dir="$work_dir/wp4a1-img10-ack-credentials"
+  mkdir -p "$ack_credentials_dir"
+  prepare_config "$release_image" "$ack_config_dir" no
+  python3 - "$ack_config_dir/daemon.json" <<'PY'
+import json
+import pathlib
+import sys
+
+path = pathlib.Path(sys.argv[1])
+config = json.loads(path.read_text())
+config['docker_api_reachable_ack'] = True
+config['docker_probe_secs'] = 1
+config['tick_interval_ms'] = 250
+path.write_text(json.dumps(config, indent=2, sort_keys=True) + '\n')
+PY
+  prepare_initialized_volumes "$release_image" "$ack_config_dir"
+  init_repo
+  start_docker_api_listener "$bridge_gateway" wp4a1-img10-ack-api
+  start_runtime "thala-wp4a1-img10-ack-$$" "$release_image" "$ack_config_dir" "$ack_credentials_dir" bridge
+  ack_runtime="$active_container"
+  wait_ready "$ack_runtime"
+  wait_for_doctor_entries "$ack_runtime" docker_api_reachable
+  wait_for_container_log "$ack_runtime" 'Docker API is reachable and explicitly acknowledged'
+  docker exec -i "$ack_runtime" python3 - <<'PY'
+import json
+from pathlib import Path
+
+entries = json.loads(Path('/state/daemon-doctor.json').read_text())
+entry = next(item for item in entries if item['kind'] == 'docker_api_reachable')
+assert 'explicitly acknowledged' in entry['detail'], entry
+PY
+  for _ in $(seq 1 3); do
+    [[ "$(docker_api_gate_is_open "$ack_runtime")" == no ]] || {
+      echo 'F-IMG10 docker_api_reachable_ack opened the dispatch gate' >&2
+      exit 1
+    }
+    sleep 1
+  done
+  mark_passed F-IMG10
+  stop_docker_api_listener
+  cleanup_runtime
+else
+  mark_deferred F-IMG10 'WP4a-2 + WP3 + WP8'
+fi
+
 if [[ "${WP5_READY:-0}" == 1 && "${WP4A2_READY:-0}" == 1 ]]; then
   new_volumes wp4a1-cred6
   credentials_dir="$work_dir/wp4a1-credentials"
@@ -515,6 +898,7 @@ if [[ "${WP5_READY:-0}" == 1 && "${WP4A2_READY:-0}" == 1 ]]; then
   printf '{"fixture":"first-source"}\n' > "$credentials_dir/codex/auth.json"
   chmod 0600 "$credentials_dir/codex/auth.json"
   prepare_config "$release_image" "$config_dir" no
+  prepare_initialized_volumes "$release_image" "$config_dir"
   init_repo
   start_runtime "thala-wp4a1-cred6-$$" "$release_image" "$config_dir" "$credentials_dir"
   runtime_name="$active_container"
@@ -552,7 +936,6 @@ fi
 
 mark_deferred 'F-IMG7, F-INIT6' WP4b
 mark_deferred F-IMG9-adapter WP12
-mark_deferred F-IMG10 WP8
 mark_deferred 'F-C8C3, F-C8C5' 'orchestrator/CI root acceptance'
 mark_deferred 'M3 container reruns' 'their §12.4 prerequisites'
 

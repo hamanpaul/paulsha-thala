@@ -103,6 +103,7 @@ init_info_output = subprocess.run(
 )
 assert init_info_output.returncode == 0, (init_info_output.returncode, init_info_output.stderr)
 init_info = json.loads(init_info_output.stdout)
+# thala-init has no test-support feature, so its own build flavor stays release in ci-test.
 assert init_info['build_flavor'] == 'release', init_info
 assert init_info['source_tree'] == expected_source_tree, init_info
 
@@ -438,7 +439,7 @@ fi
 # compiler, libc headers, archiver, and linker are exercised without network or
 # crates.io dependencies.
 docker run --rm -i --read-only --user=24100:24100 \
-  --tmpfs /tmp/wp4a1-job:rw,nosuid,nodev,mode=0700,uid=24100,gid=24100 \
+  --tmpfs /tmp/wp4a1-job:rw,exec,nosuid,nodev,mode=0700,uid=24100,gid=24100 \
   --entrypoint python3 "$release_image" - <<'PY'
 import json
 import pathlib

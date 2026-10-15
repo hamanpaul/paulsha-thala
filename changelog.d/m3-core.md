@@ -32,3 +32,4 @@
 - Windows 的 `Shell::Bash` 只接受工具目錄解析出的 bash，不使用 `System32\bash.exe`；找不到則 `config_invalid` 並寫 doctor。
 - daemon spawn Core 前清除殘留 `core-stop` 旗標。
 - 收取時觀測檔不可讀或損壞即 fail-closed（`Failed(BranchMutation)`），不再視為無觀測。
+- E8 第 4 項 Thala usage 已交付：薄 skill `thala-usage`（canonical store 登記、固定副本與 digest 已驗；實機驗收仍未執行，E8 維持未完成）。

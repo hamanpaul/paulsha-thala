@@ -78,15 +78,24 @@
     },
     {
       "id": "thala-usage",
-      "entry": null,
+      "entry": "thala-usage",
       "purpose": "Thala usage",
-      "status": "pending",
-      "registration": "pending",
-      "source": null,
-      "source_version": null,
-      "digest_linux": null,
-      "digest_windows": null,
-      "entries": []
+      "status": "registered",
+      "registration": "thin-skill",
+      "source": "$HOME/.agents/skills/thala-usage",
+      "source_version": {
+        "repository": "paulsha-thala",
+        "commit": "80aae22",
+        "date": "2026-10-15",
+        "content": "owner-authored thin skill; fixed copy at tests/fixtures/canonical-skills/thala-usage"
+      },
+      "entries": [
+        {
+          "name": "thala-usage",
+          "digest_linux": "d74a6ecf812285a5a84805890eb648f4555c6d84d7edebf87fb5503b70bd36ff",
+          "digest_windows": "d74a6ecf812285a5a84805890eb648f4555c6d84d7edebf87fb5503b70bd36ff"
+        }
+      ]
     },
     {
       "id": "adversarial-review",
@@ -156,6 +165,11 @@
       "entry": "preflight-ci",
       "digest_linux": "81952188d2501ee91b1e9b0bad63b9c6072cce5d404a1a520b72a8ac19b2c7c0",
       "digest_windows": "11eff4cd53938201d42753c7bf8035d0abefedc5e635726fcfdea0073893daf9"
+    },
+    {
+      "entry": "thala-usage",
+      "digest_linux": "d74a6ecf812285a5a84805890eb648f4555c6d84d7edebf87fb5503b70bd36ff",
+      "digest_windows": "d74a6ecf812285a5a84805890eb648f4555c6d84d7edebf87fb5503b70bd36ff"
     }
   ]
 }

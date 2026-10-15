@@ -2721,45 +2721,60 @@ fn load_subscription_reservations(
         .collect()
 }
 
-fn load_api_budget_remaining(connection: &Connection) -> Result<Units, StoreError> {
+pub(crate) fn api_budget_version(budget_id: &str) -> Option<u32> {
+    let version = budget_id
+        .rsplit_once(":v")
+        .and_then(|(_, suffix)| suffix.parse::<u32>().ok())?;
+    (version > 0).then_some(version)
+}
+
+/// Load the unthresholded remaining units for each configured pi profile.
+/// Core applies the current `reserve_units_per_job` from its configuration.
+pub fn load_api_budget_remaining_by_profile(
+    connection: &Connection,
+) -> Result<BTreeMap<String, Units>, StoreError> {
     let mut statement = connection.prepare(
-        "SELECT budget_id, provider, limit_units FROM budgets
+        "SELECT DISTINCT provider FROM budgets
          WHERE scope = 'api' AND provider LIKE 'pi:%' AND unit_kind = 'kilo_tokens'
-         ORDER BY provider, budget_id",
+         ORDER BY provider",
     )?;
-    let rows = statement.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, i64>(2)?,
-        ))
-    })?;
-    let mut profiles = BTreeMap::<String, (u32, BudgetId, u64, BTreeSet<BudgetId>)>::new();
-    for row in rows {
-        let (budget_id, provider, limit) = row?;
-        let version = budget_id
-            .rsplit_once(":v")
-            .and_then(|(_, version)| version.parse::<u32>().ok())
-            .ok_or_else(|| {
-                StoreError::InvalidData(format!("API budget id 格式錯誤：{budget_id}"))
-            })?;
-        let limit = u64::try_from(limit)
-            .map_err(|_| StoreError::InvalidData("API budget limit 為負值".into()))?;
-        let id = BudgetId::from(budget_id);
-        let profile = profiles
-            .entry(provider)
-            .or_insert_with(|| (0, id.clone(), 0, BTreeSet::new()));
-        profile.3.insert(id.clone());
-        if version > profile.0 {
-            profile.0 = version;
-            profile.1 = id;
-            profile.2 = limit;
-        }
-    }
+    let providers = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
     drop(statement);
 
-    let mut remaining = 0u64;
-    for (provider, (_, _active_id, active_limit, _all_ids)) in profiles {
+    let mut profiles = BTreeMap::new();
+    for provider in providers {
+        let mut statement = connection.prepare(
+            "SELECT budget_id, limit_units FROM budgets
+             WHERE scope = 'api' AND provider = ?1 AND unit_kind = 'kilo_tokens'
+             ORDER BY budget_id",
+        )?;
+        let rows = statement
+            .query_map([&provider], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(statement);
+
+        let mut latest: Option<(u32, u64)> = None;
+        for (budget_id, limit) in rows {
+            let Some(version) = api_budget_version(&budget_id) else {
+                eprintln!("忽略格式錯誤的 API budget id：{budget_id}");
+                continue;
+            };
+            let limit = u64::try_from(limit)
+                .map_err(|_| StoreError::InvalidData("API budget limit 為負值".into()))?;
+            if latest
+                .as_ref()
+                .map_or(true, |(latest_version, _)| version > *latest_version)
+            {
+                latest = Some((version, limit));
+            }
+        }
+        let Some((_, active_limit)) = latest else {
+            continue;
+        };
         let consumed: i64 = connection.query_row(
             "SELECT coalesce(sum(CASE kind WHEN 'reserve' THEN amount WHEN 'release' THEN -amount ELSE 0 END), 0)
              FROM budget_ledger WHERE budget_id IN
@@ -2779,30 +2794,24 @@ fn load_api_budget_remaining(connection: &Connection) -> Result<Units, StoreErro
         )?;
         let overrun = u64::try_from(overrun.max(0))
             .map_err(|_| StoreError::InvalidData("API budget overrun 超出範圍".into()))?;
-        let profile_remaining = thala_domain::budget::api_profile_remaining(
-            Units(active_limit),
-            Units(consumed),
-            Units(overrun),
-        );
-        let reserve_per_job: i64 = connection.query_row(
-            "SELECT coalesce(max(l.amount), 0)
-             FROM job_api_reservations r JOIN budget_ledger l
-               ON l.budget_id = r.budget_id AND l.reservation_id = r.reservation_id
-             WHERE r.profile = ?1 AND l.kind = 'reserve'",
-            [profile],
-            |row| row.get(0),
-        )?;
-        let reserve_per_job = u64::try_from(reserve_per_job.max(0))
-            .map_err(|_| StoreError::InvalidData("API job reserve 超出範圍".into()))?;
-        remaining = remaining.saturating_add(
-            thala_domain::budget::pi_dispatchable_remaining(
-                profile_remaining,
-                Units(reserve_per_job),
-            )
-            .0,
+        profiles.insert(
+            profile.to_owned(),
+            thala_domain::budget::api_profile_remaining(
+                Units(active_limit),
+                Units(consumed),
+                Units(overrun),
+            ),
         );
     }
-    Ok(Units(remaining))
+    Ok(profiles)
+}
+
+fn load_api_budget_remaining(connection: &Connection) -> Result<Units, StoreError> {
+    Ok(Units(
+        load_api_budget_remaining_by_profile(connection)?
+            .values()
+            .fold(0u64, |total, remaining| total.saturating_add(remaining.0)),
+    ))
 }
 
 /// Rebuild the immutable usage observation for one launched attempt.

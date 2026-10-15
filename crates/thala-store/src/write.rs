@@ -230,6 +230,33 @@ pub fn set_dispatch_gate_checked(
     })
 }
 
+/// Set an operator-owned gate and report whether this call opened a new row.
+pub fn set_dispatch_gate_checked_changed(
+    connection: &rusqlite::Connection,
+    reason: thala_domain::release::DispatchGateReason,
+    origin: &str,
+    detail: &str,
+    open: bool,
+) -> Result<bool, StoreError> {
+    if origin.trim().is_empty() {
+        return Err(StoreError::InvalidData(
+            "dispatch gate origin 不可為空".into(),
+        ));
+    }
+    immediate(connection, |tx| {
+        require_no_release_switch(tx)?;
+        let reason_tag = enum_tag(&reason)?;
+        let already_open: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM dispatch_gates
+             WHERE reason = ?1 AND closed_seq IS NULL)",
+            [&reason_tag],
+            |row| row.get(0),
+        )?;
+        set_dispatch_gate_tx(tx, reason, origin, detail, open)?;
+        Ok(open && !already_open)
+    })
+}
+
 /// Close a gate only when its current open row has the requested origin.
 pub fn close_dispatch_gate_origin(
     connection: &rusqlite::Connection,
@@ -242,6 +269,93 @@ pub fn close_dispatch_gate_origin(
             require_no_release_switch(tx)?;
         }
         close_dispatch_gate_origin_tx(tx, reason, origin)
+    })
+}
+
+/// Close a stale `origin=down` gate after Core records the new runtime. The runtime
+/// comparison, unresolved-process check, and gate close share one IMMEDIATE transaction.
+pub fn close_stale_down_gate(connection: &rusqlite::Connection) -> Result<bool, StoreError> {
+    immediate(connection, |tx| {
+        let runtime: Option<String> = tx
+            .query_row(
+                "SELECT runtime_instance_id FROM runtime_instances
+                 ORDER BY created_seq DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(runtime) = runtime else {
+            return Ok(false);
+        };
+        let gate: Option<(String, String)> = tx
+            .query_row(
+                "SELECT gate_id, detail FROM dispatch_gates
+                 WHERE reason = 'drain' AND origin = 'down' AND closed_seq IS NULL",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((gate_id, detail)) = gate else {
+            return Ok(false);
+        };
+        let previous = detail
+            .split(';')
+            .find_map(|part| part.strip_prefix("runtime_instance_id="));
+        if previous.is_none() || previous == Some(runtime.as_str()) {
+            return Ok(false);
+        }
+        let unresolved: bool = tx.query_row(
+            "SELECT EXISTS(
+               SELECT 1 FROM jobs j
+               WHERE j.state = 'launched' AND j.terminal_collected = 0
+                 AND j.runtime_instance_id IS NOT NULL
+                 AND j.runtime_instance_id <> ?1
+                 AND NOT EXISTS (
+                   SELECT 1 FROM process_tree_exits e
+                   WHERE e.job_id = j.job_id AND e.attempt = j.attempt
+                 )
+             )",
+            [&runtime],
+            |row| row.get(0),
+        )?;
+        if unresolved {
+            return Ok(false);
+        }
+        let seq = allocate_seq(tx)?;
+        let changed = tx.execute(
+            "UPDATE dispatch_gates SET closed_seq = ?1
+             WHERE gate_id = ?2 AND origin = 'down' AND closed_seq IS NULL",
+            params![seq, gate_id],
+        )?;
+        if changed == 1 {
+            insert_notification_tx(
+                tx,
+                None,
+                NotificationKind::DispatchGateChanged,
+                current_facts_seq(tx)?,
+                current_unix_seconds(),
+            )?;
+            return Ok(true);
+        }
+        Ok(false)
+    })
+}
+
+/// Update a gate and its daemon refresh observation atomically.
+#[allow(clippy::too_many_arguments)]
+pub fn set_dispatch_gate_with_refresh(
+    connection: &rusqlite::Connection,
+    reason: thala_domain::release::DispatchGateReason,
+    origin: &str,
+    detail: &str,
+    open: bool,
+    kind: thala_domain::release::RefreshKind,
+    now_unix: u64,
+    error: Option<&str>,
+) -> Result<(), StoreError> {
+    immediate(connection, |tx| {
+        set_dispatch_gate_tx(tx, reason, origin, detail, open)?;
+        record_refresh_freshness_tx(tx, kind, now_unix, error)
     })
 }
 
@@ -1843,9 +1957,13 @@ pub(crate) fn insert_budget_tx(tx: &Transaction<'_>, budget: &Budget) -> Result<
             ))
         }
     };
+    let unit_kind = match budget.scope {
+        thala_domain::budget::BudgetScope::Api => "kilo_tokens",
+        _ => "job_units",
+    };
     tx.execute(
-        "INSERT INTO budgets(budget_id, scope, claim_id, preparation_id, round_no, provider, limit_units) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![budget.id.as_ref(), scope, claim, preparation, round, provider, i64::try_from(budget.limit.0).map_err(|_| StoreError::InvalidData("budget limit 超出 SQLite INTEGER 範圍".into()))?],
+        "INSERT INTO budgets(budget_id, scope, claim_id, preparation_id, round_no, provider, limit_units, unit_kind) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![budget.id.as_ref(), scope, claim, preparation, round, provider, i64::try_from(budget.limit.0).map_err(|_| StoreError::InvalidData("budget limit 超出 SQLite INTEGER 範圍".into()))?, unit_kind],
     )?;
     Ok(())
 }
@@ -3201,17 +3319,31 @@ fn api_profile_budget_tx(
     profile: &str,
 ) -> Result<Option<(Budget, thala_domain::budget::Units)>, StoreError> {
     let provider = thala_domain::budget::api_budget_provider(profile);
-    let latest: Option<(String, i64)> = tx
-        .query_row(
-            "SELECT budget_id, limit_units FROM budgets
-             WHERE scope = 'api' AND provider = ?1 AND unit_kind = 'kilo_tokens'
-             ORDER BY CAST(substr(budget_id, instr(budget_id, ':v') + 2) AS INTEGER) DESC
-             LIMIT 1",
-            [&provider],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-    let Some((budget_id, limit)) = latest else {
+    let mut statement = tx.prepare(
+        "SELECT budget_id, limit_units FROM budgets
+         WHERE scope = 'api' AND provider = ?1 AND unit_kind = 'kilo_tokens'
+         ORDER BY budget_id",
+    )?;
+    let rows = statement
+        .query_map([&provider], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(statement);
+    let mut latest: Option<(u32, String, i64)> = None;
+    for (budget_id, limit) in rows {
+        let Some(version) = crate::facts::api_budget_version(&budget_id) else {
+            eprintln!("忽略格式錯誤的 API budget id：{budget_id}");
+            continue;
+        };
+        if latest
+            .as_ref()
+            .map_or(true, |(latest_version, _, _)| version > *latest_version)
+        {
+            latest = Some((version, budget_id, limit));
+        }
+    }
+    let Some((_, budget_id, limit)) = latest else {
         return Ok(None);
     };
     let consumed: i64 = tx.query_row(
@@ -3514,31 +3646,60 @@ pub fn begin_launch_with_uid_pool(
         let local_gate = thala_domain::authorization::AgentModel { harness, model }
             == thala_domain::authorization::AgentModel::local_gate();
         let pool_kind = thala_domain::job::uid_pool_for(persona, local_gate);
-        let mut statement =
-            tx.prepare("SELECT uid FROM uid_leases WHERE released_seq IS NULL ORDER BY uid")?;
+        let pool_tag = enum_tag(&pool_kind)?;
+        let existing_lease: Option<(u32, u32, String)> = tx
+            .query_row(
+                "SELECT uid, gid, pool FROM uid_leases
+                 WHERE job_id = ?1 AND attempt = ?2 AND released_seq IS NULL",
+                params![job.job.as_ref(), job.attempt],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        if existing_lease
+            .as_ref()
+            .is_some_and(|(_, _, stored_pool)| stored_pool != &pool_tag)
+        {
+            return Err(StoreError::InvalidData(
+                "現役 UID lease pool 與 job persona 不符".into(),
+            ));
+        }
+        let mut statement = tx.prepare(
+            "SELECT uid FROM uid_leases WHERE released_seq IS NULL
+                        AND NOT (job_id = ?1 AND attempt = ?2) ORDER BY uid",
+        )?;
         let leased = statement
-            .query_map([], |row| row.get::<_, u32>(0))?
+            .query_map(params![job.job.as_ref(), job.attempt], |row| {
+                row.get::<_, u32>(0)
+            })?
             .collect::<Result<BTreeSet<_>, _>>()?;
         drop(statement);
-        let selected = pool.iter().find(|(uid, _)| !leased.contains(uid));
-        let Some((uid, gid)) = selected else {
+        let (uid, gid, insert_lease) = if let Some((uid, gid, _)) = existing_lease {
+            if !pool.contains(&(uid, gid)) {
+                return Err(StoreError::UidPoolExhausted { pool: pool_kind });
+            }
+            (uid, gid, false)
+        } else if let Some((uid, gid)) = pool.iter().find(|(uid, _)| !leased.contains(uid)) {
+            (*uid, *gid, true)
+        } else {
             return Err(StoreError::UidPoolExhausted { pool: pool_kind });
         };
-        let lease_seq = allocate_seq(tx)?;
-        let lease_id = format!("{}:{}", job.job, job.attempt);
-        tx.execute(
-            "INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                lease_id,
-                enum_tag(&pool_kind)?,
-                uid,
-                gid,
-                job.job.as_ref(),
-                job.attempt,
-                lease_seq,
-            ],
-        )?;
+        if insert_lease {
+            let lease_seq = allocate_seq(tx)?;
+            let lease_id = format!("{}:{}", job.job, job.attempt);
+            tx.execute(
+                "INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    lease_id,
+                    pool_tag,
+                    uid,
+                    gid,
+                    job.job.as_ref(),
+                    job.attempt,
+                    lease_seq,
+                ],
+            )?;
+        }
         let pending_seq = allocate_seq(tx)?;
         tx.execute(
             "UPDATE jobs SET launch_pending_seq = ?1 WHERE job_id = ?2 AND attempt = ?3",
@@ -3561,7 +3722,6 @@ pub fn mark_uid_processes_cleared(
     job: &JobRef,
 ) -> Result<(), StoreError> {
     immediate(connection, |tx| {
-        require_no_release_switch(tx)?;
         let seq = allocate_seq(tx)?;
         let changed = tx.execute(
             "UPDATE uid_leases SET processes_cleared_seq = ?1
@@ -3914,6 +4074,13 @@ pub fn advance_release_promotion(
             .optional()?
             .ok_or_else(|| StoreError::InvalidData("release promotion 不存在".into()))?;
         let current: thala_domain::release::ReleasePromotionRecord = serde_json::from_str(&json)?;
+        if let thala_domain::release::PromotionEvent::BackupWritten { path } = event {
+            if path.trim().is_empty() || backup_sha256.is_none() {
+                return Err(StoreError::InvalidData(
+                    "首次 BackupWritten 必須同時提供非空路徑與 backup_sha256".into(),
+                ));
+            }
+        }
         let (mut next, outcome) = thala_domain::release::promotion_next(&current, event);
         if let (
             Some(current_backup),
@@ -4057,21 +4224,30 @@ pub fn record_refresh_freshness(
     error: Option<&str>,
 ) -> Result<(), StoreError> {
     immediate(connection, |tx| {
-        let kind = enum_tag(&kind)?;
-        let now_unix = sqlite_units(now_unix, "refresh time")?;
-        tx.execute(
-            "INSERT INTO refresh_freshness(kind, last_started_unix, last_ok_unix, last_error)
-             VALUES (?1, ?2, CASE WHEN ?3 IS NULL THEN ?2 ELSE NULL END, ?3)
-             ON CONFLICT(kind) DO UPDATE SET
-               last_started_unix = excluded.last_started_unix,
-               last_ok_unix = CASE WHEN excluded.last_error IS NULL
-                                   THEN excluded.last_started_unix
-                                   ELSE refresh_freshness.last_ok_unix END,
-               last_error = excluded.last_error",
-            params![kind, now_unix, error],
-        )?;
-        Ok(())
+        record_refresh_freshness_tx(tx, kind, now_unix, error)
     })
+}
+
+fn record_refresh_freshness_tx(
+    tx: &Transaction<'_>,
+    kind: thala_domain::release::RefreshKind,
+    now_unix: u64,
+    error: Option<&str>,
+) -> Result<(), StoreError> {
+    let kind = enum_tag(&kind)?;
+    let now_unix = sqlite_units(now_unix, "refresh time")?;
+    tx.execute(
+        "INSERT INTO refresh_freshness(kind, last_started_unix, last_ok_unix, last_error)
+         VALUES (?1, ?2, CASE WHEN ?3 IS NULL THEN ?2 ELSE NULL END, ?3)
+         ON CONFLICT(kind) DO UPDATE SET
+           last_started_unix = excluded.last_started_unix,
+           last_ok_unix = CASE WHEN excluded.last_error IS NULL
+                               THEN excluded.last_started_unix
+                               ELSE refresh_freshness.last_ok_unix END,
+           last_error = excluded.last_error",
+        params![kind, now_unix, error],
+    )?;
+    Ok(())
 }
 
 /// Record a merge intent before target ref compare-and-swap; identical retries reuse it.
@@ -4661,20 +4837,25 @@ fn supersede_ready_job_tx(
     job: &JobRef,
     now_unix: u64,
 ) -> Result<(), StoreError> {
-    let row: Option<(String, String, i64, String)> = tx
+    let row: Option<(String, String, i64, String, Option<i64>)> = tx
         .query_row(
-            "SELECT claim_id, state, is_current, reservation_id
+            "SELECT claim_id, state, is_current, reservation_id, launch_pending_seq
              FROM jobs WHERE job_id = ?1 AND attempt = ?2",
             params![job.job.as_ref(), job.attempt],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
         )
         .optional()?;
-    let Some((claim, state, is_current, reservation)) = row else {
+    let Some((claim, state, is_current, reservation, launch_pending_seq)) = row else {
         return Err(StoreError::InvalidData(format!("job 不存在：{}", job.job)));
     };
-    if is_current == 0 {
-        return Ok(());
-    }
     if state != "ready" {
         return Err(StoreError::InvalidData(
             "supersede_ready_job 只接受 Ready job".into(),
@@ -4687,6 +4868,10 @@ fn supersede_ready_job_tx(
     release_subscription_reservation_tx(tx, job)?;
 
     let claim = ClaimId::from(claim);
+    if launch_pending_seq.is_none() {
+        release_unlaunched_uid_lease_tx(tx, job)?;
+        release_unlaunched_api_reservation_tx(tx, job, &claim)?;
+    }
     let history = crate::facts::load_ledger(tx, &claim)?;
     let reservation = thala_domain::ids::ReservationId::from(reservation);
     let entries = history
@@ -4742,13 +4927,136 @@ fn supersede_ready_job_tx(
             projected.push(entry);
         }
     }
-    insert_notification_tx(
-        tx,
-        Some(&claim),
-        NotificationKind::NextStepChanged,
-        current_facts_seq(tx)?,
-        now_unix,
+    if is_current != 0 {
+        insert_notification_tx(
+            tx,
+            Some(&claim),
+            NotificationKind::NextStepChanged,
+            current_facts_seq(tx)?,
+            now_unix,
+        )?;
+    }
+    Ok(())
+}
+
+fn release_unlaunched_uid_lease_tx(tx: &Transaction<'_>, job: &JobRef) -> Result<(), StoreError> {
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM uid_leases
+         WHERE job_id = ?1 AND attempt = ?2 AND released_seq IS NULL)",
+        params![job.job.as_ref(), job.attempt],
+        |row| row.get(0),
     )?;
+    if exists {
+        let seq = allocate_seq(tx)?;
+        tx.execute(
+            "UPDATE uid_leases SET released_seq = ?1, release_reason = 'superseded_before_launch'
+             WHERE job_id = ?2 AND attempt = ?3 AND released_seq IS NULL",
+            params![seq, job.job.as_ref(), job.attempt],
+        )?;
+    }
+    Ok(())
+}
+
+fn release_unlaunched_api_reservation_tx(
+    tx: &Transaction<'_>,
+    job: &JobRef,
+    claim: &ClaimId,
+) -> Result<(), StoreError> {
+    let reservation: Option<(String, String, String, String, i64)> = tx
+        .query_row(
+            "SELECT r.budget_id, r.reservation_id, r.profile, b.provider, b.limit_units
+             FROM job_api_reservations r JOIN budgets b ON b.budget_id = r.budget_id
+             WHERE r.job_id = ?1 AND r.attempt = ?2",
+            params![job.job.as_ref(), job.attempt],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((budget_id, reservation_id, profile, provider, limit)) = reservation else {
+        return Ok(());
+    };
+    let reservation_id = thala_domain::ids::ReservationId::from(reservation_id);
+    let history = crate::facts::load_ledger(tx, claim)?;
+    let mut reservation_history = history
+        .into_iter()
+        .filter(|entry| entry.reservation == reservation_id)
+        .collect::<Vec<_>>();
+    let Some(last) = reservation_history
+        .iter()
+        .max_by_key(|entry| entry.seq.0)
+        .cloned()
+    else {
+        return Err(StoreError::InvalidData(
+            "API reservation 缺少 ledger 歷程".into(),
+        ));
+    };
+    if last.kind != thala_domain::budget::LedgerKind::Reserve {
+        return Ok(());
+    }
+    let budget = Budget::new(
+        thala_domain::ids::BudgetId::from(budget_id),
+        thala_domain::budget::BudgetScope::Api,
+        BudgetOwner::Api { provider },
+        thala_domain::budget::Units(
+            u64::try_from(limit)
+                .map_err(|_| StoreError::InvalidData("API budget limit 為負值".into()))?,
+        ),
+    )
+    .map_err(|error| StoreError::InvalidData(error.to_string()))?;
+    let settlement_key = thala_domain::budget::SettlementKey::new(format!(
+        "{}:{}:api-superseded",
+        job.job, job.attempt
+    ));
+    for (suffix, kind, amount, key) in [
+        ("bind", thala_domain::budget::LedgerKind::Bind, 0, None),
+        (
+            "settle",
+            thala_domain::budget::LedgerKind::Settle,
+            0,
+            Some(settlement_key),
+        ),
+        (
+            "release",
+            thala_domain::budget::LedgerKind::Release,
+            last.amount.0,
+            None,
+        ),
+    ] {
+        let entry = LedgerEntry {
+            id: LedgerEntryId::from(format!(
+                "{}:{}:api-superseded-{suffix}",
+                job.job, job.attempt
+            )),
+            budget: budget.id.clone(),
+            reservation: reservation_id.clone(),
+            kind,
+            amount: thala_domain::budget::Units(amount),
+            job: matches!(
+                kind,
+                thala_domain::budget::LedgerKind::Bind | thala_domain::budget::LedgerKind::Settle
+            )
+            .then(|| job.clone()),
+            settlement_key: key,
+            seq: Seq(allocate_seq(tx)? as u64),
+        };
+        ledger_apply(&budget, &reservation_history, &entry)
+            .map_err(|error| ledger_store_error("supersede API reservation", error))?;
+        insert_ledger_entry_tx(tx, &entry)?;
+        reservation_history.push(entry);
+    }
+    // Keep the profile binding read above part of the validated reservation identity.
+    if profile.is_empty() {
+        return Err(StoreError::InvalidData(
+            "API reservation profile 不可為空".into(),
+        ));
+    }
     Ok(())
 }
 

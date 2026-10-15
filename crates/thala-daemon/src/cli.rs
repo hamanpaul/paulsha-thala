@@ -144,6 +144,10 @@ struct OutputOptions {
 pub(crate) enum CliError {
     Input(&'static str),
     Rejected(&'static str),
+    DrainTimeout {
+        active_jobs: Vec<String>,
+        pending_git_operations: Vec<String>,
+    },
     Store,
     Io,
     /// A local read or Git query failed; `stage` names the step and `detail` is its error text,
@@ -164,6 +168,7 @@ impl CliError {
         match self {
             Self::Input(_) => 2,
             Self::Rejected(_) => 3,
+            Self::DrainTimeout { .. } => 5,
             Self::Store | Self::Io | Self::IoAt { .. } | Self::DiscoveryUnavailable { .. } => 4,
         }
     }
@@ -171,6 +176,7 @@ impl CliError {
     fn message(&self) -> &'static str {
         match self {
             Self::Input(message) | Self::Rejected(message) => message,
+            Self::DrainTimeout { .. } => "排空逾時",
             Self::Store => "資料庫操作失敗",
             Self::Io | Self::IoAt { .. } => "本機資料讀寫失敗",
             Self::DiscoveryUnavailable { .. } => "盤點環境不可用",
@@ -227,6 +233,14 @@ pub fn run(
             }
             if let CliError::DiscoveryUnavailable { detail } = &error {
                 eprintln!("診斷：盤點環境：{detail}");
+            }
+            if let CliError::DrainTimeout {
+                active_jobs,
+                pending_git_operations,
+            } = &error
+            {
+                eprintln!("仍在執行 jobs：{}", active_jobs.join(","));
+                eprintln!("待處理 git 操作：{}", pending_git_operations.join(","));
             }
             error.exit_code()
         }
@@ -1499,15 +1513,19 @@ fn json_output(value: &impl serde::Serialize) -> Result<String, CliError> {
 }
 
 fn open_checked_state(config: &DaemonConfig) -> Result<StoreConnectionReceipt, CliError> {
-    let range = thala_domain::release::SchemaRangeRecord {
+    let range = current_schema_range();
+    thala_store::connection::open_checked(Path::new(&config.paths.state_db), &range, true)
+        .map_err(|_| CliError::Store)
+}
+
+pub fn current_schema_range() -> thala_domain::release::SchemaRangeRecord {
+    thala_domain::release::SchemaRangeRecord {
         readable_min: 5,
         readable_max: 5,
         writable_min: 5,
         writable_max: 5,
         migrates_to: None,
-    };
-    thala_store::connection::open_checked(Path::new(&config.paths.state_db), &range, true)
-        .map_err(|_| CliError::Store)
+    }
 }
 
 fn map_business_write_error(error: thala_store::connection::StoreError) -> CliError {
@@ -1601,5 +1619,24 @@ mod wp13_render_tests {
             "invalid fixture".into(),
         ));
         assert_eq!(invalid.exit_code(), 4);
+    }
+
+    #[test]
+    fn s17c_10_drain_timeout_uses_exit_code_five() {
+        let timeout = CliError::DrainTimeout {
+            active_jobs: vec!["job-1@1".into()],
+            pending_git_operations: vec!["merge-1".into()],
+        };
+        assert_eq!(timeout.exit_code(), 5);
+        assert_eq!(timeout.message(), "排空逾時");
+    }
+
+    #[test]
+    fn s17c_10_current_schema_range_tracks_latest_migration() {
+        let latest = thala_store::migrate::MIGRATIONS.last().unwrap().0;
+        let range = current_schema_range();
+        assert_eq!(range.readable_max, latest);
+        assert_eq!(range.writable_max, latest);
+        assert_eq!(range.migrates_to, None);
     }
 }

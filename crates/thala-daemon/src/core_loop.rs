@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use thala_domain::agent::{DiscoveryRecord, HarnessKind, LoginState};
-use thala_domain::budget::{BudgetOwner, LedgerEntry, LedgerKind};
+use thala_domain::budget::{pi_dispatchable_remaining, BudgetOwner, LedgerEntry, LedgerKind};
 use thala_domain::candidate::{Candidate, CandidateIdentity, CandidateOrigin, Lineage};
 use thala_domain::decision::DecisionOrigin;
 use thala_domain::digest::Digest;
@@ -68,13 +68,7 @@ pub fn run_core(
         std::fs::TryLockError::Error(error) => error,
     })?;
 
-    let schema_range = thala_domain::release::SchemaRangeRecord {
-        readable_min: 5,
-        readable_max: 5,
-        writable_min: 5,
-        writable_max: 5,
-        migrates_to: None,
-    };
+    let schema_range = crate::cli::current_schema_range();
     let connection = thala_store::connection::open_checked(
         Path::new(&config.paths.state_db),
         &schema_range,
@@ -124,6 +118,10 @@ fn run_loop(
     let mut immediate_rounds = 0_u8;
     let mut discovery_work = CoreDiscoveryWork::default();
     let mut target_tips = TargetTipWatch::default();
+
+    // A restart drain may be the only barrier for already-Ready jobs. Reconcile it after
+    // startup has recorded the current runtime, without waiting for a new ReadyJob.
+    crate::gates::reconcile_after_core_ready(&connection)?;
 
     loop {
         if stop_requested(&config.paths.state_dir) {
@@ -611,13 +609,14 @@ fn process_claim(
     claim: &thala_domain::ids::ClaimId,
     now: u64,
 ) -> io::Result<()> {
-    let mut facts = match load_claim_facts_for_tick(connection, claim, runtime_instance_id, now) {
-        Ok(facts) => facts,
-        Err(error) => {
-            persist_facts_unavailable_view(connection, claim, now, &error)?;
-            return Ok(());
-        }
-    };
+    let mut facts =
+        match load_claim_facts_for_tick(connection, claim, runtime_instance_id, now, config) {
+            Ok(facts) => facts,
+            Err(error) => {
+                persist_facts_unavailable_view(connection, claim, now, &error)?;
+                return Ok(());
+            }
+        };
     let git_reconciliation_path =
         Path::new(&config.paths.state_dir).join("core-git-operation-reconciliation.json");
     if reconcile_pending_git_operations_with_state(
@@ -628,7 +627,8 @@ fn process_claim(
         now,
         120,
     )? {
-        facts = match load_claim_facts_for_tick(connection, claim, runtime_instance_id, now) {
+        facts = match load_claim_facts_for_tick(connection, claim, runtime_instance_id, now, config)
+        {
             Ok(facts) => facts,
             Err(error) => {
                 persist_facts_unavailable_view(connection, claim, now, &error)?;
@@ -663,7 +663,13 @@ fn process_claim(
             });
         if prior != Some(fresh.list_digest()) {
             insert_skill_snapshot(connection, fresh, now)?;
-            facts = match load_claim_facts_for_tick(connection, claim, runtime_instance_id, now) {
+            facts = match load_claim_facts_for_tick(
+                connection,
+                claim,
+                runtime_instance_id,
+                now,
+                config,
+            ) {
                 Ok(facts) => facts,
                 Err(error) => {
                     persist_facts_unavailable_view(connection, claim, now, &error)?;
@@ -1108,14 +1114,15 @@ fn load_claim_facts_for_tick(
     claim: &thala_domain::ids::ClaimId,
     runtime_instance_id: &str,
     now: u64,
+    config: &DaemonConfig,
 ) -> io::Result<ClaimFacts> {
-    match thala_store::facts::load_claim_facts_with_runtime(
+    let mut facts = match thala_store::facts::load_claim_facts_with_runtime(
         connection,
         claim,
         runtime_instance_id,
         now,
     ) {
-        Ok(facts) => Ok(facts),
+        Ok(facts) => facts,
         Err(error) => {
             let snapshot = match &error {
                 thala_store::connection::StoreError::InvalidData(message) => {
@@ -1138,9 +1145,36 @@ fn load_claim_facts_for_tick(
                 runtime_instance_id,
                 now,
             )
-            .map_err(store_error)
+            .map_err(store_error)?
         }
-    }
+    };
+    apply_api_budget_config(connection, &mut facts, config)?;
+    Ok(facts)
+}
+
+fn apply_api_budget_config(
+    connection: &Connection,
+    facts: &mut ClaimFacts,
+    config: &DaemonConfig,
+) -> io::Result<()> {
+    let remaining = thala_store::facts::load_api_budget_remaining_by_profile(connection)
+        .map_err(store_error)?;
+    let dispatchable = api_budget_remaining_for_profiles(&remaining, &config.api_profiles);
+    facts.resources.api_budget_remaining = thala_domain::budget::Units(dispatchable);
+    Ok(())
+}
+
+fn api_budget_remaining_for_profiles(
+    remaining: &BTreeMap<String, thala_domain::budget::Units>,
+    profiles: &[thala_domain::agent::ApiProfileRecord],
+) -> u64 {
+    profiles.iter().fold(0_u64, |total, profile| {
+        let raw = remaining
+            .get(&profile.profile)
+            .copied()
+            .unwrap_or(thala_domain::budget::Units(0));
+        total.saturating_add(pi_dispatchable_remaining(raw, profile.reserve_units_per_job).0)
+    })
 }
 
 fn snapshot_id_from_invalid_data(message: &str) -> Option<String> {
@@ -1319,9 +1353,23 @@ fn dispatch_ready(
         estimate: make_entry("estimate", LedgerKind::Estimate),
         reserve: make_entry("reserve", LedgerKind::Reserve),
     };
-    let outcome =
-        thala_store::write::dispatch_job(connection, &record, config.worktree_capacity, now)
-            .map_err(store_error)?;
+    let api_profile = config.api_profiles.iter().find(|profile| {
+        ready.agent_model.harness == "pi"
+            && profile
+                .models
+                .iter()
+                .any(|model| model == &ready.agent_model.model)
+    });
+    let outcome = thala_store::write::dispatch_job_with_api_budget_and_trace(
+        connection,
+        &record,
+        config.worktree_capacity,
+        now,
+        api_profile.map(|profile| profile.profile.as_str()),
+        api_profile.map(|profile| profile.reserve_units_per_job),
+        None,
+    )
+    .map_err(store_error)?;
     if outcome == thala_store::write::DispatchOutcome::Dispatched {
         crate::crash_point::crash_point(crate::crash_point::CrashPoint::CoreDispatchAfterCommit);
     }
@@ -2535,6 +2583,40 @@ mod tests {
     use thala_domain::job::InputManifest;
     use thala_domain::next_step::ReadyJob;
     use thala_domain::persona::Persona;
+
+    #[test]
+    fn m4_wp3_core_api_budget_threshold_uses_current_profile_configuration() {
+        let profile = |reserve| {
+            serde_json::from_value::<thala_domain::agent::ApiProfileRecord>(serde_json::json!({
+                "profile": "p",
+                "endpoint": "azure_open_ai",
+                "base_url": "https://example.invalid",
+                "models": ["model"],
+                "key_file": "key",
+                "unit_kind": "kilo_tokens",
+                "reserve_units_per_job": reserve,
+                "budget_version": 1
+            }))
+            .unwrap()
+        };
+        let remaining = BTreeMap::from([("p".to_owned(), thala_domain::budget::Units(420))]);
+
+        assert_eq!(
+            api_budget_remaining_for_profiles(&remaining, &[profile(500)]),
+            0,
+            "raising the configured per-job reserve must block dispatch"
+        );
+        assert_eq!(
+            api_budget_remaining_for_profiles(&remaining, &[profile(100)]),
+            420,
+            "lowering the configured reserve must restore remaining budget"
+        );
+        assert_eq!(
+            api_budget_remaining_for_profiles(&BTreeMap::new(), &[profile(100)]),
+            0,
+            "a profile without historical budget rows has no dispatchable amount"
+        );
+    }
 
     #[test]
     fn m3_wp4_r2_store_transactions_do_not_spawn_processes_core_half() {

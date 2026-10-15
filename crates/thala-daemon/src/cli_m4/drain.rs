@@ -9,7 +9,7 @@ use crate::cli::CliError;
 use crate::config::DaemonConfig;
 use clap::ValueEnum;
 use rusqlite::OptionalExtension;
-use thala_domain::release::{DispatchGateReason, DispatchGateRecord, SchemaRangeRecord};
+use thala_domain::release::{DispatchGateReason, DispatchGateRecord};
 use thala_store::connection::{open_checked, StoreConnectionReceipt};
 
 /// `thala drain` flags and the read-only status subcommand.
@@ -164,7 +164,7 @@ pub(crate) fn run(
             runtime.runtime_instance_id
         ));
     }
-    thala_store::write::set_dispatch_gate_checked(
+    let opened = thala_store::write::set_dispatch_gate_checked_changed(
         &connection,
         reason.gate(),
         origin,
@@ -174,36 +174,66 @@ pub(crate) fn run(
     .map_err(map_gate_error)?;
 
     if !args.wait {
-        return Ok(format!("排空閘門已開啟：{origin}"));
+        return Ok(format!("opened={opened}\n排空閘門：{origin}"));
     }
 
     let started = Instant::now();
     loop {
         let status = drain_status(&connection)?;
         if status.active_jobs == 0 && status.pending_git_operations == 0 {
-            return Ok("排空完成：active_jobs=0、pending_git_operations=0".to_owned());
+            return Ok(format!(
+                "opened={opened}\n排空完成：active_jobs=0、pending_git_operations=0"
+            ));
         }
         if args
             .timeout
             .is_some_and(|timeout| started.elapsed() >= Duration::from_secs(timeout))
         {
-            // The frozen CLI error contract currently maps errors to exit 2/3/4. Keep the
-            // pending gate open and report the outstanding work; the spec requires exit 5.
-            return Err(CliError::Rejected("排空逾時；閘門保持開啟"));
+            return Err(CliError::DrainTimeout {
+                active_jobs: active_job_ids(&connection)?,
+                pending_git_operations: pending_git_operation_ids(&connection)?,
+            });
         }
         thread::sleep(Duration::from_millis(250));
     }
 }
 
 fn open_database(config: &DaemonConfig) -> Result<StoreConnectionReceipt, CliError> {
-    let range = SchemaRangeRecord {
-        readable_min: 5,
-        readable_max: 5,
-        writable_min: 5,
-        writable_max: 5,
-        migrates_to: None,
-    };
+    let range = crate::cli::current_schema_range();
     open_checked(Path::new(&config.paths.state_db), &range, true).map_err(|_| CliError::Store)
+}
+
+fn active_job_ids(connection: &rusqlite::Connection) -> Result<Vec<String>, CliError> {
+    let mut statement = connection
+        .prepare(
+            "SELECT job_id, attempt FROM jobs
+             WHERE (state = 'launched' AND terminal_collected = 0)
+                OR (state = 'ready' AND launch_pending_seq IS NOT NULL)
+             ORDER BY job_id, attempt",
+        )
+        .map_err(|_| CliError::Store)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok(format!(
+                "{}@{}",
+                row.get::<_, String>(0)?,
+                row.get::<_, u32>(1)?
+            ))
+        })
+        .map_err(|_| CliError::Store)?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|_| CliError::Store)
+}
+
+fn pending_git_operation_ids(connection: &rusqlite::Connection) -> Result<Vec<String>, CliError> {
+    let mut statement = connection
+        .prepare("SELECT operation_id FROM git_operations WHERE result_kind IS NULL ORDER BY operation_id")
+        .map_err(|_| CliError::Store)?;
+    let rows = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|_| CliError::Store)?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|_| CliError::Store)
 }
 
 fn drain_status(connection: &rusqlite::Connection) -> Result<DrainStatus, CliError> {
@@ -463,8 +493,95 @@ mod tests {
         .expect("drain should wait until jobs and Git operations finish");
         updater.join().expect("join fixture updater");
 
-        assert_eq!(result, "排空完成：active_jobs=0、pending_git_operations=0");
+        assert_eq!(
+            result,
+            "opened=true\n排空完成：active_jobs=0、pending_git_operations=0"
+        );
         assert!(started.elapsed() >= Duration::from_millis(450));
+    }
+
+    #[test]
+    fn s17c_10_drain_timeout_reports_active_jobs_and_keeps_gate_open() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let database = directory.path().join("state.sqlite");
+        let claim = seed_database(&database);
+        let connection = open_path(&database).expect("open fixture database");
+        insert_active_job(&connection, &claim, "runtime-drain-timeout");
+        drop(connection);
+
+        let error = run(
+            &DrainArgs {
+                reason: Some(DrainReason::Operator),
+                wait: true,
+                timeout: Some(0),
+                reopen: false,
+                command: None,
+            },
+            &test_config(directory.path(), &database),
+            &BTreeMap::new(),
+        )
+        .expect_err("timeout should be a distinct CLI error");
+        match error {
+            CliError::DrainTimeout {
+                active_jobs,
+                pending_git_operations,
+            } => {
+                assert_eq!(active_jobs, vec!["drain-running@1"]);
+                assert!(pending_git_operations.is_empty());
+            }
+            other => panic!("unexpected timeout error: {other:?}"),
+        }
+
+        let connection = open_path(&database).expect("reopen fixture database");
+        let gates = thala_store::facts::load_dispatch_gates(&connection).unwrap();
+        assert!(gates
+            .iter()
+            .any(|gate| { gate.reason == DispatchGateReason::Drain && gate.closed_seq.is_none() }));
+    }
+
+    #[test]
+    fn s17c_10_drain_reports_if_this_call_opened_the_gate() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let database = directory.path().join("state.sqlite");
+        seed_database(&database);
+        let config = test_config(directory.path(), &database);
+        let first = run(
+            &DrainArgs {
+                reason: Some(DrainReason::Operator),
+                wait: false,
+                timeout: None,
+                reopen: false,
+                command: None,
+            },
+            &config,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(first.starts_with("opened=true\n"));
+
+        let second = run(
+            &DrainArgs {
+                reason: Some(DrainReason::Upgrade),
+                wait: false,
+                timeout: None,
+                reopen: false,
+                command: None,
+            },
+            &config,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(second.starts_with("opened=false\n"));
+        let connection = open_path(&database).unwrap();
+        let gate: (String, String) = connection
+            .query_row(
+                "SELECT origin, detail FROM dispatch_gates
+                 WHERE reason = 'drain' AND closed_seq IS NULL",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(gate, ("operator".into(), "reason=operator".into()));
     }
 
     #[test]

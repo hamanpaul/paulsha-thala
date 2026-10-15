@@ -1,5 +1,5 @@
 use thala_domain::authorization::AgentModel;
-use thala_domain::budget::{Units, UsageRecord, UsageSourceKind};
+use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units, UsageRecord, UsageSourceKind};
 use thala_domain::candidate::{Candidate, CandidateIdentity, CandidateOrigin, Lineage};
 use thala_domain::digest::Digest;
 use thala_domain::forge::{
@@ -9,7 +9,7 @@ use thala_domain::forge::{
 use thala_domain::git_operation::{
     ExpectedResult, GitOperation, GitOperationKind, GitOperationResult,
 };
-use thala_domain::ids::{CommitId, OperationId, Seq, TreeId, WorkDiffId};
+use thala_domain::ids::{BudgetId, CommitId, OperationId, Seq, TreeId, WorkDiffId};
 use thala_domain::release::{
     PromotionEvent, PromotionId, PromotionOutcome, PromotionStateKind, RefreshKind, ReleaseId,
     ReleasePromotionRecord, VolumeSetKey,
@@ -23,7 +23,7 @@ use thala_store::facts::{
     load_job_selection_trace, load_refresh_freshness, load_volume_identity,
 };
 use thala_store::write::{
-    dispatch_job, record_forge_api_response, record_forge_etag,
+    dispatch_job, insert_budget, record_forge_api_response, record_forge_etag,
     record_git_operation_result_with_ship_candidate_and_ref, record_job_selection_trace,
     record_job_usage, record_refresh_freshness, record_volume_identity, request_forge_refresh,
     reserve_forge_api_request, DispatchOutcome,
@@ -476,4 +476,122 @@ fn m4_wp3_release_promotion_rejects_conflicting_backup_identity() {
         .unwrap();
     assert_eq!(stored_after_path_conflict.0, "/backup/first.db");
     assert_eq!(stored_after_path_conflict.1, first_digest.to_string());
+}
+
+#[test]
+fn m4_wp3_release_promotion_requires_digest_before_backup_written_commits() {
+    let connection = open_in_memory().unwrap();
+    connection
+        .execute(
+            "INSERT INTO release_records(release_id, manifest_json, binary_sha256, installed_seq)
+             VALUES ('release-digest-required', '{}', 'sha256', 1)",
+            [],
+        )
+        .unwrap();
+    let id = PromotionId("promotion-digest-required".into());
+    let requested = ReleasePromotionRecord {
+        id: id.clone(),
+        from: None,
+        to: ReleaseId("release-digest-required".into()),
+        approved_sha256: Digest([1; 32]),
+        origin: "test".into(),
+        state: PromotionStateKind::Requested,
+        backup: None,
+        backup_sha256: None,
+        reason: None,
+        requested_seq: Seq(0),
+        updated_seq: Seq(0),
+    };
+    thala_store::write::insert_release_promotion(&connection, &requested).unwrap();
+    let before_seq: i64 = connection
+        .query_row(
+            "SELECT next FROM sequence WHERE name = 'facts'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+
+    assert!(thala_store::write::advance_release_promotion(
+        &connection,
+        &id,
+        &PromotionEvent::BackupWritten {
+            path: "/backup/required.db".into(),
+        },
+        None,
+    )
+    .is_err());
+    let after: (String, Option<String>, i64, i64) = connection
+        .query_row(
+            "SELECT state, backup_sha256, requested_seq, updated_seq
+             FROM release_promotions WHERE promotion_id = ?1",
+            [id.0.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
+    let after_seq: i64 = connection
+        .query_row(
+            "SELECT next FROM sequence WHERE name = 'facts'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(after, ("requested".into(), None, 1, 1));
+    assert_eq!(after_seq, before_seq);
+}
+
+#[test]
+fn m4_wp3_api_budget_versions_handle_v_prefixed_profiles_and_malformed_ids() {
+    for profile in ["vllm", "v1", "v2"] {
+        let (connection, facts, claim_budget) = seeded_m3(4);
+        for (version, limit) in [(1, 20), (2, 100)] {
+            let budget = Budget::new(
+                BudgetId::from(format!("api:pi:{profile}:v{version}")),
+                BudgetScope::Api,
+                BudgetOwner::Api {
+                    provider: format!("pi:{profile}"),
+                },
+                Units(limit),
+            )
+            .unwrap();
+            insert_budget(&connection, &budget).unwrap();
+        }
+        let malformed = Budget::new(
+            BudgetId::from(format!("api:pi:{profile}:invalid")),
+            BudgetScope::Api,
+            BudgetOwner::Api {
+                provider: format!("pi:{profile}"),
+            },
+            Units(10_000),
+        )
+        .unwrap();
+        insert_budget(&connection, &malformed).unwrap();
+        assert!(thala_store::facts::load_claim_facts(&connection, &facts.claim.id).is_ok());
+
+        let mut record = dispatch_record(&facts, &claim_budget, &format!("profile-{profile}"), 1);
+        record.job.agent_model = AgentModel {
+            harness: "pi".into(),
+            model: "test-model".into(),
+        };
+        assert_eq!(
+            thala_store::write::dispatch_job_with_api_budget(
+                &connection,
+                &record,
+                8,
+                10,
+                Some(profile),
+                Some(Units(50)),
+            )
+            .unwrap(),
+            DispatchOutcome::Dispatched,
+            "profile {profile} should select v2 and ignore malformed IDs"
+        );
+        let selected: String = connection
+            .query_row(
+                "SELECT budget_id FROM job_api_reservations WHERE job_id = ?1 AND attempt = 1",
+                [format!("profile-{profile}")],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(selected, format!("api:pi:{profile}:v2"));
+    }
 }

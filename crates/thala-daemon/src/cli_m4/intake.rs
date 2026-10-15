@@ -5,7 +5,7 @@ use std::path::Path;
 
 use crate::cli::CliError;
 use crate::config::DaemonConfig;
-use thala_domain::release::{DispatchGateReason, SchemaRangeRecord};
+use thala_domain::release::DispatchGateReason;
 
 /// `thala intake` arguments.
 #[derive(Debug, clap::Args)]
@@ -27,13 +27,7 @@ pub(crate) fn run(
 ) -> Result<String, CliError> {
     match args.command {
         IntakeCommand::Open => {
-            let range = SchemaRangeRecord {
-                readable_min: 5,
-                readable_max: 5,
-                writable_min: 5,
-                writable_max: 5,
-                migrates_to: None,
-            };
+            let range = crate::cli::current_schema_range();
             let connection = thala_store::connection::open_checked(
                 Path::new(&config.paths.state_db),
                 &range,

@@ -238,13 +238,7 @@ fn run_daemon() -> io::Result<()> {
     }
     check_database_ownership(&config, trust_mode)?;
     thala_daemon::db::open_or_init()?;
-    let schema_range = thala_domain::release::SchemaRangeRecord {
-        readable_min: 5,
-        readable_max: 5,
-        writable_min: 5,
-        writable_max: 5,
-        migrates_to: None,
-    };
+    let schema_range = thala_daemon::cli::current_schema_range();
     let connection = thala_store::connection::open_checked(
         Path::new(&config.paths.state_db),
         &schema_range,

@@ -382,6 +382,28 @@ fn open_for_restore_rejects_a_lock_for_another_database() {
     ));
 }
 
+#[cfg(unix)]
+#[test]
+fn open_for_restore_rejects_lock_path_replaced_by_symlink_after_fd_open() {
+    use std::os::unix::fs::symlink;
+
+    let directory = tempdir().expect("temporary directory");
+    let path = db_path(directory.path());
+    create_database(&path, MIGRATIONS);
+    let lock = try_lock_maintenance_exclusive(&path).expect("open and hold original lock fd");
+    let lock_path = maintenance_path(&path);
+    let target = directory.path().join("attacker-lock-target");
+    fs::write(&target, b"target remains unchanged").expect("create symlink target");
+    fs::remove_file(&lock_path).expect("remove the lock directory entry while retaining fd");
+    symlink(&target, &lock_path).expect("replace lock path with a symlink");
+
+    assert!(matches!(
+        open_for_restore(&path, &lock),
+        Err(StoreError::MaintenanceLockInvalid(_))
+    ));
+    assert_eq!(fs::read(&target).unwrap(), b"target remains unchanged");
+}
+
 #[test]
 fn maintenance_lock_has_database_owner_and_private_mode() {
     let directory = tempdir().expect("temporary directory");

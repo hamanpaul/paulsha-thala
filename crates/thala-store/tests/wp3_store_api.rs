@@ -13,13 +13,13 @@ use thala_domain::projection::SubmitRecord;
 use thala_domain::release::{DispatchGateReason, ReleaseRequestKind, ReleaseRequestRecord};
 use thala_domain::resource::SubscriptionAvailability;
 use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
-use thala_store::facts::{load_claim_facts, load_claim_facts_with_runtime};
+use thala_store::facts::{load_claim_facts, load_claim_facts_with_runtime, load_dispatch_gates};
 use thala_store::write::{
-    begin_launch, begin_launch_with_uid_pool, cancel_claim, dispatch_job, harvest_job_result,
-    insert_authorization_version, insert_budget, insert_release_request, insert_snapshot,
-    insert_spec, launch_job, record_job_usage, request_answer, set_dispatch_gate,
-    set_dispatch_gate_checked, submit_claim, submit_smoke_claim, supersede_ready_job,
-    DispatchOutcome, HarvestOutcome, HarvestRecord,
+    begin_launch, begin_launch_with_uid_pool, cancel_claim, clear_launch_pending, dispatch_job,
+    dispatch_job_with_api_budget, harvest_job_result, insert_authorization_version, insert_budget,
+    insert_release_request, insert_snapshot, insert_spec, launch_job, record_job_usage,
+    request_answer, set_dispatch_gate, set_dispatch_gate_checked, submit_claim, submit_smoke_claim,
+    supersede_ready_job, DispatchOutcome, HarvestOutcome, HarvestRecord,
 };
 use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
 
@@ -514,6 +514,324 @@ fn s17c_10_uid_pool_query_error_fails_closed() {
     );
 }
 
+fn pi_dispatch_record(
+    facts: &thala_domain::facts::ClaimFacts,
+    budget: &Budget,
+    name: &str,
+) -> thala_store::write::DispatchRecord {
+    let mut record = dispatch_record(facts, budget, name, 1);
+    record.job.agent_model = AgentModel {
+        harness: "pi".into(),
+        model: "test-model".into(),
+    };
+    record
+}
+
+fn api_budget(profile: &str, version: u32, limit: u64) -> Budget {
+    Budget::new(
+        BudgetId::from(format!("api:pi:{profile}:v{version}")),
+        BudgetScope::Api,
+        BudgetOwner::Api {
+            provider: format!("pi:{profile}"),
+        },
+        Units(limit),
+    )
+    .unwrap()
+}
+
+#[test]
+fn s12_api_budget_insert_sets_kilo_tokens_and_dispatches_pi_job() {
+    let (connection, facts, claim_budget) = seeded_m3(4);
+    let api = api_budget("p", 1, 100);
+    insert_budget(&connection, &api).unwrap();
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT unit_kind FROM budgets WHERE budget_id = 'api:pi:p:v1'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap(),
+        "kilo_tokens"
+    );
+
+    let record = pi_dispatch_record(&facts, &claim_budget, "api-budget-public-entry");
+    assert_eq!(
+        dispatch_job_with_api_budget(&connection, &record, 8, 10, Some("p"), Some(Units(100)),)
+            .unwrap(),
+        DispatchOutcome::Dispatched
+    );
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT budget_id FROM job_api_reservations
+                 WHERE job_id = 'api-budget-public-entry' AND attempt = 1",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap(),
+        "api:pi:p:v1"
+    );
+}
+
+#[test]
+fn s12_api_reservation_released_when_ready_pi_job_is_superseded_or_cancelled() {
+    for cancel in [false, true] {
+        let (connection, facts, claim_budget) = seeded_m3(4);
+        let api = api_budget("p", 1, 100);
+        insert_budget(&connection, &api).unwrap();
+        let name = if cancel {
+            "api-cancel"
+        } else {
+            "api-supersede"
+        };
+        let record = pi_dispatch_record(&facts, &claim_budget, name);
+        assert_eq!(
+            dispatch_job_with_api_budget(&connection, &record, 8, 10, Some("p"), Some(Units(100)),)
+                .unwrap(),
+            DispatchOutcome::Dispatched
+        );
+
+        if cancel {
+            cancel_claim(&connection, &facts.claim.id, "operator request", 11, 60).unwrap();
+        } else {
+            supersede_ready_job(&connection, &record.job.r#ref, 11).unwrap();
+        }
+        let expected_reservation = format!("api:{name}:1");
+        let releases: (i64, i64) = connection
+            .query_row(
+                "SELECT count(*), coalesce(sum(amount), 0) FROM budget_ledger
+                 WHERE budget_id = 'api:pi:p:v1' AND reservation_id = ?1 AND kind = 'release'",
+                [&expected_reservation],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(releases, (1, 100));
+        supersede_ready_job(&connection, &record.job.r#ref, 12).unwrap();
+        let replay_count: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM budget_ledger WHERE budget_id = 'api:pi:p:v1'
+                 AND reservation_id = ?1 AND kind = 'release'",
+                [&expected_reservation],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(replay_count, 1);
+        assert_eq!(
+            thala_store::facts::load_claim_facts(&connection, &facts.claim.id)
+                .unwrap()
+                .resources
+                .api_budget_remaining,
+            Units(100)
+        );
+    }
+}
+
+#[test]
+fn s12_api_reservation_release_failure_rolls_back_supersede() {
+    let (connection, facts, claim_budget) = seeded_m3(4);
+    insert_budget(&connection, &api_budget("p", 1, 100)).unwrap();
+    let record = pi_dispatch_record(&facts, &claim_budget, "api-release-rollback");
+    assert_eq!(
+        dispatch_job_with_api_budget(&connection, &record, 8, 10, Some("p"), Some(Units(100)),)
+            .unwrap(),
+        DispatchOutcome::Dispatched
+    );
+    connection
+        .execute_batch(
+            "CREATE TRIGGER fail_api_release BEFORE INSERT ON budget_ledger
+             WHEN NEW.budget_id = 'api:pi:p:v1' AND NEW.kind = 'release'
+             BEGIN SELECT RAISE(ABORT, 'forced API release failure'); END;",
+        )
+        .unwrap();
+
+    assert!(supersede_ready_job(&connection, &record.job.r#ref, 11).is_err());
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT is_current FROM jobs WHERE job_id = 'api-release-rollback' AND attempt = 1",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT count(*) FROM budget_ledger WHERE budget_id = 'api:pi:p:v1' AND kind = 'release'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn s17c_10_uid_lease_is_reused_after_spawn_failure_and_released_on_cancel() {
+    let (connection, facts, budget) = seeded_m3(4);
+    let record = dispatch_record(&facts, &budget, "uid-retry", 1);
+    dispatch_job(&connection, &record, 8, 10).unwrap();
+    let pool = [(23001, 23001)];
+    assert!(begin_launch_with_uid_pool(
+        &connection,
+        &record.job.r#ref,
+        JobIsolation::UidSeparated,
+        &pool,
+    )
+    .unwrap());
+    clear_launch_pending(&connection, &record.job.r#ref).unwrap();
+    assert!(begin_launch_with_uid_pool(
+        &connection,
+        &record.job.r#ref,
+        JobIsolation::UidSeparated,
+        &pool,
+    )
+    .unwrap());
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT count(*) FROM uid_leases WHERE job_id = 'uid-retry' AND attempt = 1 AND released_seq IS NULL",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+        1
+    );
+    clear_launch_pending(&connection, &record.job.r#ref).unwrap();
+    cancel_claim(&connection, &facts.claim.id, "operator request", 11, 60).unwrap();
+    assert!(connection
+        .query_row(
+            "SELECT released_seq IS NOT NULL FROM uid_leases WHERE job_id = 'uid-retry' AND attempt = 1",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap());
+}
+
+#[test]
+fn s17c_10_mark_uid_processes_cleared_is_allowed_during_release_switch() {
+    let (connection, facts, budget) = seeded_m3(4);
+    let record = dispatch_record(&facts, &budget, "uid-release-switch", 1);
+    dispatch_job(&connection, &record, 8, 10).unwrap();
+    assert!(begin_launch_with_uid_pool(
+        &connection,
+        &record.job.r#ref,
+        JobIsolation::UidSeparated,
+        &[(23001, 23001)],
+    )
+    .unwrap());
+    set_dispatch_gate(
+        &connection,
+        DispatchGateReason::ReleaseSwitch,
+        "promotion",
+        "switching",
+        true,
+    )
+    .unwrap();
+    thala_store::write::mark_uid_processes_cleared(&connection, &record.job.r#ref).unwrap();
+    thala_store::write::release_uid_lease(&connection, &record.job.r#ref, "test cleanup").unwrap();
+}
+
+#[test]
+fn s17c_10_checked_gate_open_reports_whether_this_call_opened_it() {
+    let connection = thala_store::connection::open_in_memory().unwrap();
+    assert!(thala_store::write::set_dispatch_gate_checked_changed(
+        &connection,
+        DispatchGateReason::Drain,
+        "upgrade",
+        "upgrade drain",
+        true,
+    )
+    .unwrap());
+    assert!(!thala_store::write::set_dispatch_gate_checked_changed(
+        &connection,
+        DispatchGateReason::Drain,
+        "down",
+        "down request",
+        true,
+    )
+    .unwrap());
+    let gate = load_dispatch_gates(&connection).unwrap();
+    assert_eq!(gate.len(), 1);
+    assert_eq!(gate[0].detail, "upgrade drain");
+    assert_eq!(gate[0].reason, DispatchGateReason::Drain);
+}
+
+#[test]
+fn s17c_9_intake_closed_blocks_new_claims_but_allows_revisions_cancel_and_decide() {
+    let (connection, facts, _) = seeded_m3(2);
+    set_dispatch_gate(
+        &connection,
+        DispatchGateReason::IntakeClosed,
+        "installer",
+        "intake closed",
+        true,
+    )
+    .unwrap();
+    let new_facts = ClaimFactsBuilder::new("intake-closed-submit").build();
+    let new_budget = Budget::new(
+        BudgetId::from("intake-closed-submit-budget"),
+        BudgetScope::Claim,
+        BudgetOwner::Claim(new_facts.claim.id.clone()),
+        Units(10),
+    )
+    .unwrap();
+    let submit = SubmitRecord {
+        claim: new_facts.claim.id.clone(),
+        issue: None,
+        repo: new_facts.claim.repo.to_string(),
+        target_branch: new_facts.claim.target_branch.to_string(),
+        spec: new_facts.spec.clone(),
+        authorization: new_facts.authorization.clone(),
+        budget: new_budget,
+        workflow: new_facts.workflow.kind,
+    };
+    assert!(matches!(
+        submit_claim(&connection, &submit, &new_facts.workflow),
+        Err(thala_store::connection::StoreError::IntakeClosed)
+    ));
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT count(*) FROM claims WHERE claim_id = ?1",
+                [new_facts.claim.id.as_ref()],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+        0
+    );
+
+    let mut revised_spec = facts.spec.clone();
+    revised_spec.version += 1;
+    insert_spec(&connection, &revised_spec).unwrap();
+    let mut revised_authorization = facts.authorization.clone();
+    revised_authorization.version += 1;
+    insert_authorization_version(
+        &connection,
+        &facts.claim.id,
+        revised_authorization.version,
+        &revised_authorization,
+    )
+    .unwrap();
+    request_answer(
+        &connection,
+        &AnswerRequest {
+            claim: facts.claim.id.clone(),
+            question: thala_domain::next_step::Question::FinalApproval(ShipCandidateId::from(
+                "intake-closed-decide",
+            )),
+            answer: AnswerRecord::Reject {
+                reason: thala_domain::ids::NonEmptyString::new("declined").unwrap(),
+            },
+            origin: DecisionOrigin::MainAgentCli,
+        },
+    )
+    .unwrap();
+    cancel_claim(&connection, &facts.claim.id, "operator request", 10, 60).unwrap();
+}
+
 #[test]
 fn s12a_subscription_slot_and_cost_reserved_in_same_transaction() {
     let (connection, facts, budget) = seeded_m3(4);
@@ -834,13 +1152,25 @@ fn s12_6_api_budget_remaining_is_profile_total_minus_all_versions() {
     let (connection, facts, budget) = seeded_m3(2);
     let record = dispatch_record(&facts, &budget, "api-budget-profile", 1);
     dispatch_job(&connection, &record, 8, 10).unwrap();
+    for (id, provider, limit) in [
+        ("api:pi:p:v1", "pi:p", 500),
+        ("api:pi:p:v2", "pi:p", 1000),
+        ("api:other:v1", "other", 1000),
+    ] {
+        let api_budget = Budget::new(
+            BudgetId::from(id),
+            BudgetScope::Api,
+            BudgetOwner::Api {
+                provider: provider.into(),
+            },
+            Units(limit),
+        )
+        .unwrap();
+        insert_budget(&connection, &api_budget).unwrap();
+    }
     connection
         .execute_batch(
-            "INSERT INTO budgets(budget_id, scope, provider, limit_units, unit_kind)
-                 VALUES ('api:pi:p:v1', 'api', 'pi:p', 500, 'kilo_tokens'),
-                        ('api:pi:p:v2', 'api', 'pi:p', 1000, 'kilo_tokens'),
-                        ('api:other:v1', 'api', 'other', 1000, 'kilo_tokens');
-             INSERT INTO budget_ledger(entry_id, budget_id, reservation_id, kind, amount,
+            "INSERT INTO budget_ledger(entry_id, budget_id, reservation_id, kind, amount,
                                        job_id, attempt, settlement_key, seq)
                  VALUES ('v1-reserve', 'api:pi:p:v1', 'v1-api-reserve', 'reserve', 400,
                          NULL, NULL, NULL, 10),
@@ -866,6 +1196,65 @@ fn s12_6_api_budget_remaining_is_profile_total_minus_all_versions() {
         thala_domain::budget::pi_dispatchable_remaining(Units(420), Units(500)),
         Units(0)
     );
+}
+
+#[test]
+fn s12_api_budget_version_parser_handles_v_prefixed_profiles_and_skips_malformed_ids() {
+    for profile in ["vllm", "v1", "v2"] {
+        let (connection, facts, claim_budget) = seeded_m3(4);
+        for (version, limit) in [(1, 20), (2, 100)] {
+            insert_budget(
+                &connection,
+                &Budget::new(
+                    BudgetId::from(format!("api:pi:{profile}:v{version}")),
+                    BudgetScope::Api,
+                    BudgetOwner::Api {
+                        provider: format!("pi:{profile}"),
+                    },
+                    Units(limit),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        }
+        insert_budget(
+            &connection,
+            &Budget::new(
+                BudgetId::from(format!("api:pi:{profile}:invalid")),
+                BudgetScope::Api,
+                BudgetOwner::Api {
+                    provider: format!("pi:{profile}"),
+                },
+                Units(10_000),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(load_claim_facts(&connection, &facts.claim.id).is_ok());
+
+        let record = pi_dispatch_record(&facts, &claim_budget, &format!("profile-{profile}"));
+        assert_eq!(
+            dispatch_job_with_api_budget(
+                &connection,
+                &record,
+                8,
+                10,
+                Some(profile),
+                Some(Units(50)),
+            )
+            .unwrap(),
+            DispatchOutcome::Dispatched,
+            "profile {profile} should select v2 and ignore the malformed id"
+        );
+        let selected: String = connection
+            .query_row(
+                "SELECT budget_id FROM job_api_reservations WHERE job_id = ?1 AND attempt = 1",
+                [format!("profile-{profile}")],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(selected, format!("api:pi:{profile}:v2"));
+    }
 }
 
 #[test]

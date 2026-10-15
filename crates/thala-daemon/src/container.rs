@@ -497,7 +497,7 @@ fn check_other_uid_proc_stat() -> io::Result<()> {
         Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!(
-                "UID 65534 cannot read /proc/1/stat: {}",
+                "容器 /proc 不可讀：UID 65534 cannot read /proc/1/stat: {}",
                 String::from_utf8_lossy(&output.stderr).trim()
             ),
         ))

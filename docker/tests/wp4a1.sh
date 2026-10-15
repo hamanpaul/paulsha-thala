@@ -84,28 +84,24 @@ expected_flavor = sys.argv[1]
 expected_source_tree = os.environ['WP4A1_EXPECTED_SOURCE_TREE']
 root = pathlib.Path('/opt/thala')
 expected_binary_flavor = 'release' if expected_flavor == 'ci-release' else 'test_support'
-for name in ('thala-daemon', 'thala-core', 'thala'):
-    binary = root / 'bin' / name
-    assert binary.is_file() and os.access(binary, os.X_OK), f'missing {binary}'
+executables = sorted(
+    path for path in (root / 'bin').iterdir()
+    if path.is_file() and os.access(path, os.X_OK)
+)
+names = {path.name for path in executables}
+required_current_bins = {'thala-init', 'thala-daemon', 'thala-core', 'thala'}
+assert required_current_bins <= names, (required_current_bins, names)
+for binary in executables:
+    name = binary.name
     info = json.loads(subprocess.check_output([str(binary), '--build-info'], text=True))
-    assert info['build_flavor'] == expected_binary_flavor, (name, info)
+    binary_flavor = 'release' if name == 'thala-init' else expected_binary_flavor
+    assert info['build_flavor'] == binary_flavor, (name, info)
     assert info['source_tree'] == expected_source_tree, (name, info, expected_source_tree)
     raw = binary.read_bytes()
     marker = b'THALA_TEST_SUPPORT_BUILD'
-    assert (marker in raw) == (expected_flavor == 'ci-test'), name
-
-init_info_output = subprocess.run(
-    ['/opt/thala/bin/thala-init', '--build-info'],
-    text=True,
-    capture_output=True,
-    check=False,
-    timeout=2,
-)
-assert init_info_output.returncode == 0, (init_info_output.returncode, init_info_output.stderr)
-init_info = json.loads(init_info_output.stdout)
-# thala-init has no test-support feature, so its own build flavor stays release in ci-test.
-assert init_info['build_flavor'] == 'release', init_info
-assert init_info['source_tree'] == expected_source_tree, init_info
+    test_support_expected = expected_flavor == 'ci-test' and name != 'thala-init'
+    assert (marker in raw) == test_support_expected, name
+print('F-IMG9 build-info table covered: ' + ', '.join(path.name for path in executables))
 
 default_config = json.loads(pathlib.Path('/opt/thala/daemon.default.json').read_text())
 assert default_config['deployment'] == 'container'

@@ -158,7 +158,8 @@ docker_bridge_gateway() {
 }
 
 start_docker_api_listener() {
-  local gateway="$1" name="$2" ready_file="$work_dir/$name.ready" log_file="$work_dir/$name.log"
+  local gateway="$1" name="$2"
+  local ready_file="$work_dir/$name.ready" log_file="$work_dir/$name.log"
   docker_api_listener_connections_file="$work_dir/$name.connections"
   rm -f "$ready_file" "$log_file" "$docker_api_listener_connections_file"
   python3 -u - "$gateway" "$ready_file" "$docker_api_listener_connections_file" >"$log_file" 2>&1 <<'PY' &
@@ -255,12 +256,49 @@ print("yes" if db.execute("SELECT 1 FROM dispatch_gates WHERE reason=? AND close
     2>/dev/null
 }
 
-current_job_ref() {
+ready_job_ref() {
   local name="$1" claim="$2"
   docker exec --user thala-core "$name" python3 -c 'import sqlite3,sys
 db=sqlite3.connect("/state/state.db", timeout=5)
-row=db.execute("SELECT job_id,attempt FROM jobs WHERE claim_id=? AND is_current=1 ORDER BY created_seq DESC LIMIT 1", (sys.argv[1],)).fetchone()
+row=db.execute("SELECT job_id,attempt FROM jobs WHERE claim_id=? AND is_current=1 AND state=\"ready\" AND launch_pending_seq IS NULL AND runtime_instance_id IS NULL AND pid IS NULL ORDER BY created_seq DESC LIMIT 1", (sys.argv[1],)).fetchone()
 if row: print(f"{row[0]}|{row[1]}")' "$claim" 2>/dev/null || true
+}
+
+launched_job_ref() {
+  local name="$1" claim="$2"
+  docker exec --user thala-core "$name" python3 -c 'import sqlite3,sys
+db=sqlite3.connect("/state/state.db", timeout=5)
+row=db.execute("SELECT job_id,attempt,pid,process_start_time FROM jobs WHERE claim_id=? AND is_current=1 AND state=\"launched\" AND launch_pending_seq IS NOT NULL AND runtime_instance_id IS NOT NULL AND pid IS NOT NULL AND process_start_time IS NOT NULL ORDER BY created_seq DESC LIMIT 1", (sys.argv[1],)).fetchone()
+if row: print("|".join(map(str,row)))' "$claim" 2>/dev/null || true
+}
+
+assert_live_launch_process() {
+  local name="$1" launch_ref="$2" job_id attempt pid start_time
+  IFS='|' read -r job_id attempt pid start_time <<< "$launch_ref"
+  docker exec -i "$name" python3 - "$job_id" "$attempt" "$pid" "$start_time" <<'PY'
+import pathlib
+import sys
+
+job_id, attempt, pid, expected_start = sys.argv[1:]
+process = pathlib.Path('/proc') / pid
+stat = process.joinpath('stat').read_text()
+fields = stat[stat.rfind(')') + 2:].split()
+actual_start = fields[19]
+status = process.joinpath('status').read_text().splitlines()
+uid = int(next(line.split()[1] for line in status if line.startswith('Uid:')))
+cmdline = process.joinpath('cmdline').read_bytes()
+values = {}
+for line in pathlib.Path('/usr/share/thala/uids.env').read_text().splitlines():
+    line = line.strip()
+    if line and not line.startswith('#'):
+        key, value = line.split('=', 1)
+        values[key] = value
+builder_uids = {int(value) for value in values['THALA_BUILDER_UIDS'].split()}
+assert actual_start == expected_start, (pid, actual_start, expected_start)
+assert uid in builder_uids, (uid, builder_uids)
+assert cmdline, f'/proc/{pid}/cmdline is empty'
+print(f'launch record {job_id}@{attempt} has live PID {pid} with start time {actual_start} and builder UID {uid}')
+PY
 }
 
 wait_ready() {
@@ -352,6 +390,144 @@ raise SystemExit(0 if health["state"] == sys.argv[1] and health["daemon_starts"]
   echo "$name init-health.json did not reach state=$wanted_state daemon_starts>=$minimum_starts" >&2
   return 1
 }
+
+# F-C8C5: SYS_ADMIN exists only long enough for this fixture to remount proc.
+# The normal entrypoint starts after setpriv removes it from the bounding set.
+c8c5_name="thala-wp4a1-c8c5-$$"
+c8c5_script="$work_dir/wp4a1-c8c5-entrypoint.sh"
+cat > "$c8c5_script" <<'SH'
+#!/bin/sh
+set -eu
+if ! mount -o remount,hidepid=2 /proc 2>/tmp/c8c5-remount.err; then
+  echo 'F-C8C5 prerequisite failure: unable to remount /proc with hidepid=2'
+  grep ' /proc ' /proc/mounts || true
+  cat /tmp/c8c5-remount.err || true
+  exit 79
+fi
+proc_mount="$(grep ' /proc ' /proc/mounts | head -n 1)"
+proc_options="$(awk '$2 == "/proc" { print $4; exit }' /proc/mounts)"
+case ",$proc_options," in
+  *,hidepid=2,*) ;;
+  *)
+    echo 'F-C8C5 prerequisite failure: /proc mount did not report hidepid=2'
+    printf '%s\n' "$proc_mount"
+    exit 79
+    ;;
+esac
+printf 'F-C8C5 remounted /proc: %s\n' "$proc_mount"
+exec /usr/bin/setpriv --bounding-set=-sys_admin -- /usr/bin/tini -s -- /opt/thala/bin/thala-init
+SH
+active_container="$c8c5_name"
+if ! docker run -d --name "$c8c5_name" --read-only \
+  --security-opt=no-new-privileges --cap-drop=ALL \
+  --cap-add=DAC_OVERRIDE --cap-add=SETUID --cap-add=SETGID \
+  --cap-add=CHOWN --cap-add=FOWNER --cap-add=KILL --cap-add=SYS_ADMIN \
+  --tmpfs /run/thala:rw,nosuid,nodev,mode=0755 \
+  --tmpfs /tmp:rw,nosuid,nodev,mode=1777 \
+  --mount "type=bind,src=$c8c5_script,dst=/tmp/wp4a1-c8c5-entrypoint.sh,readonly" \
+  --entrypoint /bin/sh "$release_image" /tmp/wp4a1-c8c5-entrypoint.sh >/dev/null; then
+  echo 'F-C8C5 could not start the dedicated SYS_ADMIN fixture container' >&2
+  exit 1
+fi
+c8c5_complete=0
+for _ in $(seq 1 300); do
+  c8c5_logs="$(docker logs "$c8c5_name" 2>&1 || true)"
+  if grep -Fq 'F-C8C5 prerequisite failure:' <<< "$c8c5_logs"; then
+    printf '%s\n' "$c8c5_logs" >&2
+    echo 'F-C8C5 failed: fixture environment did not permit the required proc remount' >&2
+    exit 1
+  fi
+  if grep -Fq 'container preflight failed:' <<< "$c8c5_logs"; then
+    if ! grep -Fq '容器 /proc 不可讀' <<< "$c8c5_logs"; then
+      printf '%s\n' "$c8c5_logs" >&2
+      echo 'F-C8C5 daemon refused for a reason other than unreadable /proc' >&2
+      exit 1
+    fi
+    if ! grep -Fq 'F-C8C5 remounted /proc:' <<< "$c8c5_logs"; then
+      printf '%s\n' "$c8c5_logs" >&2
+      echo 'F-C8C5 daemon check ran without evidence of the hidepid=2 remount' >&2
+      exit 1
+    fi
+    c8c5_complete=1
+    break
+  fi
+  if [[ "$(docker inspect --format '{{.State.Running}}' "$c8c5_name" 2>/dev/null || true)" != true ]]; then
+    printf '%s\n' "$c8c5_logs" >&2
+    echo 'F-C8C5 fixture container exited before daemon preflight recorded its refusal' >&2
+    exit 1
+  fi
+  sleep 0.1
+done
+if (( c8c5_complete != 1 )); then
+  docker logs "$c8c5_name" >&2 || true
+  echo 'F-C8C5 timed out waiting for daemon to refuse unreadable /proc' >&2
+  exit 1
+fi
+mark_passed F-C8C5
+cleanup_runtime
+
+if [[ "${WP4A2_READY:-0}" == 1 ]]; then
+  # Container half of F-C8C3: recreate a fresh PID namespace and force its
+  # first child to reuse PID 2 while preserving the old process identity.
+  new_volumes wp4a1-c8c3
+  c8c3_script="$work_dir/wp4a1-c8c3.py"
+  cat > "$c8c3_script" <<'PY'
+import json
+import os
+import pathlib
+import signal
+import sys
+import time
+
+mode = sys.argv[1]
+record_path = pathlib.Path('/claim/c8c3-process.json')
+if mode == 'new':
+    time.sleep(0.05)
+pid = os.fork()
+if pid == 0:
+    os.execl('/bin/sleep', 'sleep', '600')
+stat = pathlib.Path(f'/proc/{pid}/stat').read_text()
+fields = stat[stat.rfind(')') + 2:].split()
+identity = {'pid': pid, 'start_time': int(fields[19])}
+if mode == 'old':
+    record_path.write_text(json.dumps(identity, sort_keys=True) + '\n')
+    print(f'F-C8C3 old process identity: {identity}', flush=True)
+else:
+    previous = json.loads(record_path.read_text())
+    assert identity['pid'] == previous['pid'] == 2, (previous, identity)
+    assert identity['start_time'] != previous['start_time'], (previous, identity)
+    print(f'F-C8C3 reused PID {identity["pid"]} with a new process start time', flush=True)
+while True:
+    signal.pause()
+PY
+  docker run -d --name "thala-wp4a1-c8c3-old-$$" --read-only \
+    --security-opt=no-new-privileges --cap-drop=ALL \
+    --mount "type=volume,src=$claim_volume,dst=/claim" \
+    --mount "type=bind,src=$c8c3_script,dst=/tmp/wp4a1-c8c3.py,readonly" \
+    --entrypoint python3 "$release_image" /tmp/wp4a1-c8c3.py old >/dev/null
+  active_container="thala-wp4a1-c8c3-old-$$"
+  for _ in $(seq 1 100); do
+    if docker exec "$active_container" test -s /claim/c8c3-process.json >/dev/null 2>&1; then break; fi
+    sleep 0.05
+  done
+  docker exec "$active_container" test -s /claim/c8c3-process.json || {
+    docker logs "$active_container" >&2 || true
+    echo 'F-C8C3 old container did not record the child process identity' >&2
+    exit 1
+  }
+  cleanup_runtime
+  docker run -d --name "thala-wp4a1-c8c3-new-$$" --read-only \
+    --security-opt=no-new-privileges --cap-drop=ALL \
+    --mount "type=volume,src=$claim_volume,dst=/claim" \
+    --mount "type=bind,src=$c8c3_script,dst=/tmp/wp4a1-c8c3.py,readonly" \
+    --entrypoint python3 "$release_image" /tmp/wp4a1-c8c3.py new >/dev/null
+  active_container="thala-wp4a1-c8c3-new-$$"
+  wait_for_container_log "$active_container" 'F-C8C3 reused PID 2 with a new process start time'
+  mark_passed 'F-C8C3 container half'
+  cleanup_runtime
+else
+  mark_deferred 'F-C8C3 container half' WP4a-2
+fi
 
 if [[ "${WP4A2_READY:-0}" == 1 ]]; then
   new_volumes wp4a1-image-init
@@ -545,13 +721,13 @@ else
   mark_deferred F-DOCTOR-MAIN-LOOP WP4a-2
 fi
 
-if [[ "${WP4A2_READY:-0}" == 1 && "${WP3_READY:-0}" == 1 && "${WP8_READY:-0}" == 1 ]]; then
+if [[ "${WP8_READY:-0}" == 1 ]]; then
   new_volumes wp4a1-init2
   fixture_dir="$work_dir/wp4a1-init2-fixtures"
   config_dir="$work_dir/wp4a1-init2-config"
   mkdir -p "$fixture_dir"
   cp "$repo_root/docker/tests/fixtures/wp4a1-init2-submit.json" "$fixture_dir/submit.json"
-  printf '{"paid_call":false,"spawn_descendant_secs":420,"spawn_descendant_levels":1}\n' > "$fixture_dir/scenario.json"
+  printf '{"paid_call":false,"spawn_descendant_secs":420,"spawn_descendant_levels":1,"sleep_secs":420}\n' > "$fixture_dir/scenario.json"
   python3 -m json.tool "$fixture_dir/submit.json" >/dev/null
   prepare_config "$test_image" "$config_dir" yes
   prepare_initialized_volumes "$test_image" "$config_dir"
@@ -680,7 +856,7 @@ print(row[0] if row else "missing")' "$job_ref" 2>/dev/null || true)"
   mark_passed F-INIT2
   cleanup_runtime
 else
-  mark_deferred F-INIT2 'WP4a-2 + WP3 + WP8'
+  mark_deferred F-INIT2 WP8
   mark_deferred F-C8B3 WP8
 fi
 
@@ -703,9 +879,11 @@ for claim in ('wp4a1-img10-active', 'wp4a1-img10-blocked'):
     item['spec']['id'] = f'spec-{claim}'
     item['budget']['id'] = f'budget-{claim}'
     item['budget']['owner']['claim'] = claim
+    item['authorization']['max_concurrent_jobs_global'] = 2
+    item['authorization']['max_concurrent_jobs_per_subscription'] = 2
     (destination / f'{claim}.json').write_text(json.dumps(item, indent=2) + '\n')
 (destination / 'scenario.json').write_text(
-    json.dumps({'paid_call': False, 'spawn_descendant_secs': 420, 'spawn_descendant_levels': 1}) + '\n'
+    json.dumps({'paid_call': False, 'spawn_descendant_secs': 420, 'spawn_descendant_levels': 1, 'sleep_secs': 420}) + '\n'
 )
 PY
   prepare_config "$release_image" "$config_dir" yes
@@ -719,6 +897,7 @@ config = json.loads(path.read_text())
 config['docker_api_reachable_ack'] = False
 config['docker_probe_secs'] = 5
 config['tick_interval_ms'] = 250
+config['uid_pools'] = {'builder': [[24100, 24100], [24101, 24101]]}
 path.write_text(json.dumps(config, indent=2, sort_keys=True) + '\n')
 PY
   prepare_initialized_volumes "$release_image" "$config_dir"
@@ -740,7 +919,7 @@ PY
   active_ref=""
   child_pid=""
   for _ in $(seq 1 180); do
-    active_ref="$(current_job_ref "$runtime_name" wp4a1-img10-active)"
+    active_ref="$(launched_job_ref "$runtime_name" wp4a1-img10-active)"
     child_pid="$(docker exec "$runtime_name" cat /dev/shm/wp4a1-child.pid 2>/dev/null || true)"
     if [[ -n "$active_ref" && "$child_pid" =~ ^[0-9]+$ ]]; then break; fi
     sleep 0.25
@@ -761,6 +940,7 @@ except OSError:
     raise SystemExit(1)' "$child_pid" >/dev/null 2>&1
   }
   child_active || { echo 'F-IMG10 initial fake job exited before the Docker API probe' >&2; exit 1; }
+  assert_live_launch_process "$runtime_name" "$active_ref"
 
   start_docker_api_listener "$bridge_gateway" wp4a1-img10-api
   gate_state=no
@@ -775,26 +955,60 @@ except OSError:
     exit 1
   }
   wait_for_doctor_entries "$runtime_name" docker_api_reachable
-  [[ "$(current_job_ref "$runtime_name" wp4a1-img10-active)" == "$active_ref" ]] || {
-    echo 'F-IMG10 existing job row changed while DockerApiReachable was open' >&2
+  [[ "$(launched_job_ref "$runtime_name" wp4a1-img10-active)" == "$active_ref" ]] || {
+    echo 'F-IMG10 existing launch record changed while DockerApiReachable was open' >&2
     exit 1
   }
   child_active || { echo 'F-IMG10 existing job process was killed when the gate opened' >&2; exit 1; }
 
   docker exec --user thala-core "$runtime_name" /opt/thala/bin/thala \
     --config /etc/thala/daemon.json submit --file /claim/wp4a1-fixtures/wp4a1-img10-blocked.json >/dev/null
+  blocked_ready_ref=""
+  for _ in $(seq 1 180); do
+    blocked_ready_ref="$(ready_job_ref "$runtime_name" wp4a1-img10-blocked)"
+    [[ -n "$blocked_ready_ref" ]] && break
+    sleep 0.25
+  done
+  [[ -n "$blocked_ready_ref" ]] || {
+    docker logs "$runtime_name" >&2 || true
+    echo 'F-IMG10 second claim did not become Ready before checking the DockerApiReachable gate' >&2
+    exit 1
+  }
+  IFS='|' read -r blocked_job_id blocked_attempt <<< "$blocked_ready_ref"
+  docker exec --user thala-core -i "$runtime_name" python3 - "$blocked_job_id" "$blocked_attempt" <<'PY'
+import json
+import sqlite3
+import sys
+
+db = sqlite3.connect('/state/state.db', timeout=5)
+row = db.execute(
+    'SELECT refusals_json FROM launch_refusals WHERE job_id=? AND attempt=?',
+    (sys.argv[1], int(sys.argv[2])),
+).fetchone()
+assert row is None or json.loads(row[0]) == [], row
+print('F-IMG10 waiting job has no recorded launch refusals')
+PY
+  [[ -z "$(launched_job_ref "$runtime_name" wp4a1-img10-blocked)" ]] || {
+    echo 'F-IMG10 launched the second job before the DockerApiReachable recovery check' >&2
+    exit 1
+  }
+  echo "F-IMG10 second job is Ready with two configured builder UIDs and two authorization slots: $blocked_ready_ref"
   for _ in $(seq 1 2); do
     sleep 5.1
     [[ "$(docker_api_gate_is_open "$runtime_name")" == yes ]] || {
       echo 'F-IMG10 gate closed while the fake endpoint remained reachable' >&2
       exit 1
     }
-    [[ -z "$(current_job_ref "$runtime_name" wp4a1-img10-blocked)" ]] || {
+    [[ "$(ready_job_ref "$runtime_name" wp4a1-img10-blocked)" == "$blocked_ready_ref" ]] || {
+      echo 'F-IMG10 second job stopped being Ready while DockerApiReachable was open' >&2
+      exit 1
+    }
+    [[ -z "$(launched_job_ref "$runtime_name" wp4a1-img10-blocked)" ]] || {
       echo 'F-IMG10 launched a new job while DockerApiReachable was open' >&2
       exit 1
     }
-    [[ "$(current_job_ref "$runtime_name" wp4a1-img10-active)" == "$active_ref" ]] || {
-      echo 'F-IMG10 changed the existing job while a new launch was blocked' >&2
+    [[ "$(launched_job_ref "$runtime_name" wp4a1-img10-active)" == "$active_ref" ]] || {
+      echo 'F-IMG10 changed the existing launch record while a new launch was blocked' >&2
       exit 1
     }
     child_active || { echo 'F-IMG10 gate opening killed the existing job process' >&2; exit 1; }
@@ -823,14 +1037,14 @@ except OSError:
     echo 'F-IMG10 did not close DockerApiReachable after two unavailable probe periods' >&2
     exit 1
   }
-  [[ "$(current_job_ref "$runtime_name" wp4a1-img10-active)" == "$active_ref" ]] || {
-    echo 'F-IMG10 existing job row changed while the endpoint was removed' >&2
+  [[ "$(launched_job_ref "$runtime_name" wp4a1-img10-active)" == "$active_ref" ]] || {
+    echo 'F-IMG10 existing launch record changed while the endpoint was removed' >&2
     exit 1
   }
   child_active || { echo 'F-IMG10 existing job did not survive endpoint removal' >&2; exit 1; }
   blocked_ref=""
   for _ in $(seq 1 180); do
-    blocked_ref="$(current_job_ref "$runtime_name" wp4a1-img10-blocked)"
+    blocked_ref="$(launched_job_ref "$runtime_name" wp4a1-img10-blocked)"
     [[ -n "$blocked_ref" ]] && break
     sleep 0.25
   done
@@ -839,6 +1053,8 @@ except OSError:
     echo 'F-IMG10 did not launch the waiting job after two unavailable probe periods' >&2
     exit 1
   }
+  assert_live_launch_process "$runtime_name" "$blocked_ref"
+  echo "F-IMG10 recovered launch record and live process: $blocked_ref"
   cleanup_runtime
 
   # An explicit owner acknowledgement leaves the persistent launch gate closed,
@@ -935,9 +1151,7 @@ else
 fi
 
 mark_deferred 'F-IMG7, F-INIT6' WP4b
-mark_deferred F-IMG9-adapter WP12
-mark_deferred 'F-C8C3, F-C8C5' 'orchestrator/CI root acceptance'
-mark_deferred 'M3 container reruns' 'their §12.4 prerequisites'
+mark_deferred 'M3 container reruns' WP14
 
 printf 'WP4a-1 deferred fixture summary: passed=%s deferred=%s\n' "${#passed[@]}" "${#deferred[@]}"
 printf 'passed: %s\n' "${passed[*]:-(none)}"

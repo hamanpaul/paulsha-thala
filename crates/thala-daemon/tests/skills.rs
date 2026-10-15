@@ -738,18 +738,13 @@ fn s9_2_canonical_skill_pinned_copy_matches_manifest() {
             "typesafe-ai".to_owned(),
         ])
     );
-    let pending = registrations
+    let thala_usage = registrations
         .iter()
         .find(|registration| registration["id"] == "thala-usage")
-        .expect("pending Thala usage registration");
-    assert_eq!(pending["status"], "pending");
-    assert!(pending["entries"].as_array().unwrap().is_empty());
-    assert!(pending["digest_linux"].is_null());
-    assert!(pending["digest_windows"].is_null());
-    for registration in registrations
-        .iter()
-        .filter(|registration| registration["id"] != "thala-usage")
-    {
+        .expect("Thala usage registration");
+    assert_eq!(thala_usage["status"], "registered");
+    assert_eq!(thala_usage["entry"], "thala-usage");
+    for registration in registrations.iter() {
         let source = registration["source"].as_str().unwrap();
         assert!(
             source.starts_with("$HOME/"),
@@ -814,6 +809,7 @@ fn s9_2_canonical_skill_pinned_copy_matches_manifest() {
         std::collections::BTreeSet::from([
             "openspec-workflow".to_owned(),
             "preflight-ci".to_owned(),
+            "thala-usage".to_owned(),
         ])
     );
 

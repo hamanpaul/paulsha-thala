@@ -11,6 +11,7 @@ use thala_domain::agent::{DiscoveryRecord, HarnessKind, LoginState, SkillSupport
 use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
 use thala_domain::ids::{BudgetId, Seq};
 use thala_domain::job::{JobIsolation, RuntimeInstanceSource};
+#[cfg(unix)]
 use thala_domain::release::DispatchGateReason;
 use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
 

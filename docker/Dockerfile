@@ -19,7 +19,7 @@ ARG THALA_BUILD_SOURCE_TREE=unknown
 ARG THALA_FAKE_HARNESSES=0
 ARG THALA_TEST_SUPPORT=0
 
-FROM --platform=linux/amd64 rust:${RUST_VERSION}-bookworm@${RUST_DIGEST} AS builder
+FROM rust:${RUST_VERSION}-bookworm@${RUST_DIGEST} AS builder
 ARG THALA_BUILD_SOURCE_TREE
 WORKDIR /workspace
 COPY . .
@@ -29,7 +29,7 @@ RUN THALA_BUILD_SOURCE_TREE="$THALA_BUILD_SOURCE_TREE" cargo build --release --l
 
 # This stage is deliberately separate: its test-support binaries never enter
 # prod or ci-release. ci-release only copies the fake harness executable.
-FROM --platform=linux/amd64 rust:${RUST_VERSION}-bookworm@${RUST_DIGEST} AS test-builder
+FROM rust:${RUST_VERSION}-bookworm@${RUST_DIGEST} AS test-builder
 ARG THALA_BUILD_SOURCE_TREE
 WORKDIR /workspace
 COPY . .
@@ -38,7 +38,7 @@ RUN THALA_BUILD_SOURCE_TREE="$THALA_BUILD_SOURCE_TREE" cargo build --release --l
       -p thala-daemon --features test-support \
       --bin thala-daemon --bin thala-core --bin thala --bin thala-fake-harness
 
-FROM --platform=linux/amd64 ubuntu:${UBUNTU_VERSION}@${UBUNTU_DIGEST} AS runtime-base
+FROM ubuntu:${UBUNTU_VERSION}@${UBUNTU_DIGEST} AS runtime-base
 ARG UBUNTU_SNAPSHOT
 ARG CA_CERTIFICATES_VERSION
 ARG NODE_VERSION
@@ -68,7 +68,7 @@ RUN set -eux; \
     sed -i "s|http://archive.ubuntu.com/ubuntu/|https://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT}/|g; s|https://archive.ubuntu.com/ubuntu/|https://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT}/|g; s|http://security.ubuntu.com/ubuntu/|https://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT}/|g; s|https://security.ubuntu.com/ubuntu/|https://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT}/|g" /etc/apt/sources.list.d/ubuntu.sources; \
     printf 'Acquire::Check-Valid-Until "false";\nAcquire::Retries "5";\n' > /etc/apt/apt.conf.d/99snapshot; \
     apt-get update; \
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "ca-certificates=${CA_CERTIFICATES_VERSION}" coreutils curl git libc-bin passwd procps python3 tini xz-utils; \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "ca-certificates=${CA_CERTIFICATES_VERSION}" coreutils curl gcc git libc-bin libc6-dev passwd pkg-config procps python3 tini util-linux xz-utils; \
     rm -rf /var/lib/apt/lists/*; \
     mkdir -p /opt/node /opt/rust /opt/thala/bin /opt/harness/bin /opt/harness/libexec /usr/share/thala/harness /etc/thala /state /git /claim /releases /skills /run/thala /run/thala-cred-src; \
     curl --fail --location --silent --show-error "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz" --output /tmp/node.tar.xz; \

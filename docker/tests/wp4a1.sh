@@ -94,6 +94,18 @@ for name in ('thala-daemon', 'thala-core', 'thala'):
     marker = b'THALA_TEST_SUPPORT_BUILD'
     assert (marker in raw) == (expected_flavor == 'ci-test'), name
 
+init_info_output = subprocess.run(
+    ['/opt/thala/bin/thala-init', '--build-info'],
+    text=True,
+    capture_output=True,
+    check=False,
+    timeout=2,
+)
+assert init_info_output.returncode == 0, (init_info_output.returncode, init_info_output.stderr)
+init_info = json.loads(init_info_output.stdout)
+assert init_info['build_flavor'] == 'release', init_info
+assert init_info['source_tree'] == expected_source_tree, init_info
+
 default_config = json.loads(pathlib.Path('/opt/thala/daemon.default.json').read_text())
 assert default_config['deployment'] == 'container'
 assert default_config['inherited_env']['PATH'].startswith('/opt/harness/bin:')
@@ -421,8 +433,10 @@ else
   listener_pid=""
 fi
 
-# F-ISO7: run cargo as a lease UID with the generated inherited environment,
-# env_clear semantics, and a private writable CARGO_HOME.
+# F-ISO7: build and run a minimal Rust executable as a lease UID, with a
+# private CARGO_HOME. Its build.rs compiles a C file so the runtime's native
+# compiler, libc headers, archiver, and linker are exercised without network or
+# crates.io dependencies.
 docker run --rm -i --read-only --user=24100:24100 \
   --tmpfs /tmp/wp4a1-job:rw,nosuid,nodev,mode=0700,uid=24100,gid=24100 \
   --entrypoint python3 "$release_image" - <<'PY'
@@ -432,22 +446,57 @@ import subprocess
 
 config = json.loads(pathlib.Path('/opt/thala/daemon.default.json').read_text())
 environment = dict(config['inherited_env'])
+project = pathlib.Path('/tmp/wp4a1-job/toolchain-probe')
+project.mkdir(parents=True)
+home = pathlib.Path('/tmp/wp4a1-job/home')
+cargo_home = pathlib.Path('/tmp/wp4a1-job/cargo-home')
+target = pathlib.Path('/tmp/wp4a1-job/target')
+for directory in (home, cargo_home, target):
+    directory.mkdir()
 environment.update({
-    'HOME': '/tmp/wp4a1-job/home',
-    'CARGO_HOME': '/tmp/wp4a1-job/cargo',
+    'HOME': str(home),
+    'CARGO_HOME': str(cargo_home),
+    'CARGO_TARGET_DIR': str(target),
 })
-pathlib.Path(environment['HOME']).mkdir()
-pathlib.Path(environment['CARGO_HOME']).mkdir()
+project.joinpath('Cargo.toml').write_text(
+    '[package]\nname = "toolchain-probe"\nversion = "0.1.0"\nedition = "2021"\nbuild = "build.rs"\n',
+)
+project.joinpath('build.rs').write_text(r'''use std::{env, path::PathBuf, process::Command};
+fn main() {
+    let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let object = out.join("probe.o");
+    let library = out.join("libprobe.a");
+    assert!(Command::new("cc").args(["-std=c11", "-Werror", "-c"])
+        .arg(root.join("probe.c")).arg("-o").arg(&object).status().unwrap().success());
+    assert!(Command::new("ar").arg("crs").arg(&library).arg(&object)
+        .status().unwrap().success());
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static=probe");
+}
+''')
+project.joinpath('probe.c').write_text(
+    '#include <stdint.h>\nint32_t thala_toolchain_probe(void) { return 42; }\n',
+)
+project.joinpath('src').mkdir()
+project.joinpath('src/main.rs').write_text('''extern "C" { fn thala_toolchain_probe() -> i32; }
+fn main() { let value = unsafe { thala_toolchain_probe() }; println!("native={value}"); }
+''')
+for tool in ('cc', 'ar', 'pkg-config'):
+    completed = subprocess.run([tool, '--version'], env=environment, text=True,
+                               capture_output=True, check=False)
+    assert completed.returncode == 0, (tool, completed.stdout, completed.stderr)
 completed = subprocess.run(
-    ['/opt/rust/cargo/bin/cargo', '--version'],
+    ['/opt/rust/cargo/bin/cargo', 'run', '--offline', '--manifest-path',
+     str(project / 'Cargo.toml')],
     env=environment,
     text=True,
     capture_output=True,
     check=False,
 )
 assert completed.returncode == 0, (completed.returncode, completed.stdout, completed.stderr)
-assert completed.stdout.startswith('cargo '), completed.stdout
-print(completed.stdout.strip())
+assert 'native=42' in completed.stdout, completed.stdout
+print('lease UID compiled and ran Rust executable linked with a locally built C object')
 PY
 
 # F-CRED5: a credential file owned by any image UID must block startup.
@@ -466,15 +515,6 @@ fi
   echo "F-CRED5 failed for an unexpected reason: $credential_probe" >&2
   exit 1
 }
-echo 'F-ISO7 lease-UID Rustup environment and F-CRED5 credential-owner checks: PASS (ci-release)'
+echo 'F-ISO7 lease-UID native toolchain build/run and F-CRED5 credential-owner checks: PASS (ci-release)'
 
-echo 'F-IMG9 installer adapter assertion: deferred until thala-installer is delivered (WP12).'
-echo 'F-INIT1 supervisor restart-limit fixture runs in cargo test (starts=10, restarts=9 per §5.8).'
-echo 'F-INIT2 exhausted reset and F-INIT3 signal/job supervisor fixtures run in cargo test; this script checks normal-reload setsid-job survival in both CI images.'
-echo 'WP4a-2 deferrals (§13.4, not counted as pass): F-INIT2 real-daemon container case, full F-INIT4/5 daemon cases, F-C8B2/B3 daemon cases, and F-IMG8 discovery.'
-echo 'F-C8C3/F-C8C5 container cases remain assigned to orchestrator/CI root acceptance.'
-echo 'WP4b deferral: F-INIT6 thala health acceptance.'
-echo 'F-IMG7 deferred to WP4b: thala-ctl preflight/up acknowledgement behavior is not delivered in WP4a-1.'
-echo 'F-CRED6 deferred to WP5: credential cache rebuild after container restart needs the WP5 cache implementation; not counted as pass.'
-echo 'WP8 deferral (§13.4): F-IMG10 launch/gate assertions; M3 container reruns follow §12.4 after their integration prerequisites land.'
-echo 'Orchestrator/CI root acceptance still required for F-C8C3 and F-C8C5; Codex sandbox cannot run those fixtures.'
+bash docker/tests/wp4a1-deferred.sh "$release_image" "$test_image" "$fixture_tmp"

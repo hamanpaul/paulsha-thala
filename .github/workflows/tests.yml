@@ -226,6 +226,7 @@ jobs:
   container:
     # M4 container job: build both image flavors and run the WP4a-1 image fixtures.
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0

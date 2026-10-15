@@ -260,9 +260,11 @@ fn run_daemon() -> io::Result<()> {
             detail: format!("container preflight failed: {error}"),
         });
         if ensure_state_directory(Path::new(&config.paths.state_dir)).is_ok() {
-            if let Err(write_error) =
-                write_daemon_doctor(&config.paths.state_dir, &startup_doctor_entries)
-            {
+            if let Err(write_error) = write_daemon_doctor(
+                &config.paths.state_dir,
+                &startup_doctor_entries,
+                thala_daemon::container::doctor_entry(),
+            ) {
                 eprintln!("container preflight doctor write failed: {write_error}");
             }
         }
@@ -371,7 +373,11 @@ fn run_daemon() -> io::Result<()> {
         Err(detail) => discovery_refusal = Some(discovery_unavailable_entry(&detail)),
     }
     startup_doctor_entries.extend(discovery_refusal.iter().cloned());
-    write_daemon_doctor(&config.paths.state_dir, &startup_doctor_entries)?;
+    write_daemon_doctor(
+        &config.paths.state_dir,
+        &startup_doctor_entries,
+        thala_daemon::container::doctor_entry(),
+    )?;
 
     let mut discovery_records = BTreeMap::new();
     let mut wrapper_children = Vec::new();
@@ -446,7 +452,6 @@ fn run_daemon() -> io::Result<()> {
             break;
         }
         let mut doctor_entries = Vec::new();
-        merge_container_doctor_entry(&mut doctor_entries, thala_daemon::container::doctor_entry());
         let (observed_source, observed_epoch) = runtime_epoch()?;
         if runtime_instance.source != observed_source || runtime_instance.epoch != observed_epoch {
             launch_enabled = false;
@@ -600,7 +605,11 @@ fn run_daemon() -> io::Result<()> {
             }
         }
         doctor_entries.extend(discovery_refusal.iter().cloned());
-        write_daemon_doctor(&config.paths.state_dir, &doctor_entries)?;
+        write_daemon_doctor(
+            &config.paths.state_dir,
+            &doctor_entries,
+            thala_daemon::container::doctor_entry(),
+        )?;
         if shutdown_requested() {
             break;
         }
@@ -753,9 +762,12 @@ fn write_daemon_ready(state_dir: &str, ready: &DaemonReady) -> io::Result<PathBu
 fn write_daemon_doctor(
     state_dir: &str,
     entries: &[thala_domain::projection::DoctorEntry],
+    container_entry: Option<thala_domain::projection::DoctorEntry>,
 ) -> io::Result<()> {
     let path = Path::new(state_dir).join("daemon-doctor.json");
-    thala_daemon::envelope_io::write_json_atomic(&path, &entries)
+    let mut output = entries.to_vec();
+    merge_container_doctor_entry(&mut output, container_entry);
+    thala_daemon::envelope_io::write_json_atomic(&path, &output)
 }
 
 fn merge_container_doctor_entry(
@@ -2201,10 +2213,10 @@ fn store_io(error: impl std::fmt::Display) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::{
-        acquire_daemon_lock, merge_container_doctor_entry, monitor_endpoint_for_windows,
-        normalize_monitor_endpoint, open_lock_file, parse_crash_point, runtime_epoch_from,
-        should_log_core_lock_transition, try_lock, write_daemon_ready, CoreLockObservation,
-        DaemonDeadlines, DaemonReady,
+        acquire_daemon_lock, monitor_endpoint_for_windows, normalize_monitor_endpoint,
+        open_lock_file, parse_crash_point, runtime_epoch_from, should_log_core_lock_transition,
+        try_lock, write_daemon_doctor, write_daemon_ready, CoreLockObservation, DaemonDeadlines,
+        DaemonReady,
     };
     use std::ffi::OsString;
     use std::fs;
@@ -2214,23 +2226,48 @@ mod tests {
     use thala_domain::projection::{DoctorEntry, DoctorKind};
 
     #[test]
-    fn s17c_6_docker_api_doctor_is_merged_into_serializable_main_loop_entries() {
-        let mut doctor_entries = Vec::<DoctorEntry>::new();
-        merge_container_doctor_entry(
-            &mut doctor_entries,
-            Some(DoctorEntry {
-                kind: DoctorKind::DockerApiReachable,
-                claim: None,
-                job: None,
-                detail: "error: Docker API is reachable".to_owned(),
-            }),
-        );
+    fn s17c_6_main_loop_doctor_file_keeps_container_warning_across_ticks() {
+        let state_dir = std::env::temp_dir().join(format!(
+            "thala-main-loop-doctor-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&state_dir).unwrap();
+        let unrelated = DoctorEntry {
+            kind: DoctorKind::CoreRestartsExhausted,
+            claim: None,
+            job: None,
+            detail: "Core exceeded the restart limit".to_owned(),
+        };
+        let docker_api = DoctorEntry {
+            kind: DoctorKind::DockerApiReachable,
+            claim: None,
+            job: None,
+            detail: "error: Docker API is reachable".to_owned(),
+        };
 
-        let encoded = serde_json::to_vec(&doctor_entries).unwrap();
-        let decoded: Vec<DoctorEntry> = serde_json::from_slice(&encoded).unwrap();
-        assert_eq!(decoded.len(), 1);
-        assert_eq!(decoded[0].kind, DoctorKind::DockerApiReachable);
-        assert!(decoded[0].detail.starts_with("error:"));
+        for _ in 0..3 {
+            write_daemon_doctor(
+                state_dir.to_str().unwrap(),
+                std::slice::from_ref(&unrelated),
+                Some(docker_api.clone()),
+            )
+            .unwrap();
+            let bytes = fs::read(state_dir.join("daemon-doctor.json")).unwrap();
+            let decoded: Vec<DoctorEntry> = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(decoded.len(), 2);
+            assert!(decoded.iter().any(|entry| {
+                entry.kind == DoctorKind::DockerApiReachable && entry.detail.starts_with("error:")
+            }));
+            assert!(decoded
+                .iter()
+                .any(|entry| entry.kind == DoctorKind::CoreRestartsExhausted));
+        }
+
+        fs::remove_dir_all(state_dir).unwrap();
     }
 
     #[test]

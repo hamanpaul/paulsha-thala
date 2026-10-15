@@ -1155,6 +1155,10 @@ mod linux {
 
 #[cfg(target_os = "linux")]
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--build-info") {
+        print_build_info();
+        return;
+    }
     if let Err(error) = linux::run() {
         eprintln!("thala-init: {error}");
         std::process::exit(1);
@@ -1163,8 +1167,17 @@ fn main() {
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--build-info") {
+        print_build_info();
+        return;
+    }
     eprintln!("thala-init is only supported on Linux");
     std::process::exit(1);
+}
+
+fn print_build_info() {
+    let source_tree = option_env!("THALA_BUILD_SOURCE_TREE").unwrap_or("unknown");
+    println!(r#"{{"build_flavor":"release","source_tree":"{source_tree}"}}"#);
 }
 
 #[cfg(test)]

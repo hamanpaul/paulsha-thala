@@ -88,5 +88,5 @@ for variable in THALA_AGY_URL THALA_AGY_SHA256 THALA_PI_URL THALA_PI_SHA256; do
   if [[ -n "${!variable:-}" ]]; then build_args+=(--build-arg "$variable=${!variable}"); fi
 done
 
-docker build --file "$script_dir/Dockerfile" --target "$target" --tag "$tag" \
+docker build --platform linux/amd64 --file "$script_dir/Dockerfile" --target "$target" --tag "$tag" \
   "${build_args[@]}" "$repo_root"

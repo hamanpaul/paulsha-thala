@@ -15,11 +15,12 @@ use thala_domain::resource::SubscriptionAvailability;
 use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
 use thala_store::facts::{load_claim_facts, load_claim_facts_with_runtime, load_dispatch_gates};
 use thala_store::write::{
-    begin_launch, begin_launch_with_uid_pool, cancel_claim, clear_launch_pending, dispatch_job,
-    dispatch_job_with_api_budget, harvest_job_result, insert_authorization_version, insert_budget,
-    insert_release_request, insert_snapshot, insert_spec, launch_job, record_job_usage,
-    request_answer, set_dispatch_gate, set_dispatch_gate_checked, submit_claim, submit_smoke_claim,
-    supersede_ready_job, DispatchOutcome, HarvestOutcome, HarvestRecord,
+    advance_release_promotion, begin_launch, begin_launch_with_uid_pool, cancel_claim,
+    clear_launch_pending, dispatch_job, dispatch_job_with_api_budget, harvest_job_result,
+    harvest_job_result_with_usage, insert_authorization_version, insert_budget,
+    insert_release_promotion, insert_release_request, insert_snapshot, insert_spec, launch_job,
+    record_job_usage, request_answer, set_dispatch_gate, set_dispatch_gate_checked, submit_claim,
+    submit_smoke_claim, supersede_ready_job, DispatchOutcome, HarvestOutcome, HarvestRecord,
 };
 use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
 
@@ -666,6 +667,494 @@ fn s12_api_reservation_release_failure_rolls_back_supersede() {
             .unwrap(),
         0
     );
+}
+
+#[test]
+fn s12_api_launch_harvest_usage_settlement_and_release_are_one_transaction() {
+    let (connection, facts, claim_budget) = seeded_m3(8);
+    insert_budget(&connection, &api_budget("p", 1, 300)).unwrap();
+
+    let successful = pi_dispatch_record(&facts, &claim_budget, "api-settle-ok");
+    assert_eq!(
+        dispatch_job_with_api_budget(&connection, &successful, 8, 10, Some("p"), Some(Units(100)),)
+            .unwrap(),
+        DispatchOutcome::Dispatched
+    );
+    let successful_harvest = launched_record(
+        &connection,
+        &successful,
+        &claim_budget,
+        "runtime-api-settle-ok",
+        10,
+        0,
+    );
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT kind, amount FROM budget_ledger
+                 WHERE budget_id = 'api:pi:p:v1' AND reservation_id = 'api:api-settle-ok:1'
+                 ORDER BY seq DESC LIMIT 1",
+                [],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .unwrap(),
+        ("bind".into(), 0),
+        "launch_job must bind the API reservation in its transaction"
+    );
+    let observed = UsageRecord {
+        job: successful.job.r#ref.clone(),
+        agent_model: successful.job.agent_model.clone(),
+        source: UsageSourceKind::ApiResponse,
+        input_tokens: 12_000,
+        output_tokens: 8_000,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        cost_micros: Some(25),
+    };
+    assert!(matches!(
+        harvest_job_result_with_usage(&connection, &successful_harvest, Some(&observed), 20)
+            .unwrap(),
+        HarvestOutcome::Collected(_)
+    ));
+    let api_ledger: Vec<(String, i64, Option<String>)> = connection
+        .prepare(
+            "SELECT kind, amount, settlement_key FROM budget_ledger
+             WHERE budget_id = 'api:pi:p:v1' AND reservation_id = 'api:api-settle-ok:1'
+             ORDER BY seq",
+        )
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        api_ledger,
+        vec![
+            ("estimate".into(), 100, None),
+            ("reserve".into(), 100, None),
+            ("bind".into(), 0, None),
+            ("usage".into(), 20, None),
+            (
+                "settle".into(),
+                20,
+                Some("api-settle-ok:1:terminal:api".into())
+            ),
+            ("release".into(), 80, None),
+        ]
+    );
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT settled_units, overrun_units FROM job_usage
+                 WHERE job_id = 'api-settle-ok' AND attempt = 1",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .unwrap(),
+        (20, 0)
+    );
+    assert_eq!(
+        harvest_job_result_with_usage(&connection, &successful_harvest, Some(&observed), 21)
+            .unwrap(),
+        HarvestOutcome::AlreadyCollected,
+        "harvest replay must not duplicate usage or ledger entries"
+    );
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT count(*) FROM budget_ledger
+                 WHERE budget_id = 'api:pi:p:v1' AND reservation_id = 'api:api-settle-ok:1'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+        6
+    );
+
+    let unobservable = pi_dispatch_record(&facts, &claim_budget, "api-settle-unobserved");
+    dispatch_job_with_api_budget(
+        &connection,
+        &unobservable,
+        8,
+        22,
+        Some("p"),
+        Some(Units(100)),
+    )
+    .unwrap();
+    let unobservable_harvest = launched_record(
+        &connection,
+        &unobservable,
+        &claim_budget,
+        "runtime-api-unobserved",
+        10,
+        0,
+    );
+    harvest_job_result(&connection, &unobservable_harvest, 23).unwrap();
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT source, settled_units, overrun_units FROM job_usage
+                 WHERE job_id = 'api-settle-unobserved' AND attempt = 1",
+                [],
+                |row| Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?
+                )),
+            )
+            .unwrap(),
+        ("unobservable".into(), 100, 0)
+    );
+
+    let overrun = pi_dispatch_record(&facts, &claim_budget, "api-settle-overrun");
+    dispatch_job_with_api_budget(&connection, &overrun, 8, 24, Some("p"), Some(Units(100)))
+        .unwrap();
+    let overrun_harvest = launched_record(
+        &connection,
+        &overrun,
+        &claim_budget,
+        "runtime-api-overrun",
+        10,
+        0,
+    );
+    let excessive = UsageRecord {
+        job: overrun.job.r#ref.clone(),
+        agent_model: overrun.job.agent_model.clone(),
+        source: UsageSourceKind::ApiResponse,
+        input_tokens: 120_000,
+        output_tokens: 5_000,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        cost_micros: None,
+    };
+    harvest_job_result_with_usage(&connection, &overrun_harvest, Some(&excessive), 25).unwrap();
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT settled_units, overrun_units FROM job_usage
+                 WHERE job_id = 'api-settle-overrun' AND attempt = 1",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .unwrap(),
+        (100, 25)
+    );
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT amount FROM budget_ledger
+                 WHERE budget_id = 'api:pi:p:v1' AND reservation_id = 'api:api-settle-overrun:1'
+                   AND kind = 'usage'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+        125
+    );
+    assert_eq!(
+        thala_store::facts::load_api_budget_remaining_by_profile(&connection).unwrap()["p"],
+        Units(55)
+    );
+}
+
+#[test]
+fn s12_api_harvest_failures_roll_back_usage_ledger_and_terminal_state() {
+    for failed_kind in ["usage", "settle", "release"] {
+        let (connection, facts, claim_budget) = seeded_m3(4);
+        insert_budget(&connection, &api_budget("p", 1, 100)).unwrap();
+        let record = pi_dispatch_record(&facts, &claim_budget, &format!("api-fail-{failed_kind}"));
+        dispatch_job_with_api_budget(&connection, &record, 8, 10, Some("p"), Some(Units(100)))
+            .unwrap();
+        let harvest = launched_record(
+            &connection,
+            &record,
+            &claim_budget,
+            &format!("runtime-api-fail-{failed_kind}"),
+            10,
+            0,
+        );
+        connection
+            .execute_batch(&format!(
+                "CREATE TRIGGER fail_api_{failed_kind} BEFORE INSERT ON budget_ledger
+                 WHEN NEW.budget_id = 'api:pi:p:v1' AND NEW.kind = '{failed_kind}'
+                 BEGIN SELECT RAISE(ABORT, 'forced API {failed_kind} failure'); END;"
+            ))
+            .unwrap();
+        let usage = UsageRecord {
+            job: record.job.r#ref.clone(),
+            agent_model: record.job.agent_model.clone(),
+            source: UsageSourceKind::ApiResponse,
+            input_tokens: 10_000,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            cost_micros: None,
+        };
+        assert!(harvest_job_result_with_usage(&connection, &harvest, Some(&usage), 20).is_err());
+        assert_eq!(
+            connection
+                .query_row(
+                    "SELECT state, terminal_collected FROM jobs WHERE job_id = ?1 AND attempt = 1",
+                    [record.job.r#ref.job.as_ref()],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
+                )
+                .unwrap(),
+            ("launched".into(), false)
+        );
+        assert_eq!(
+            connection
+                .query_row(
+                    "SELECT count(*) FROM job_usage WHERE job_id = ?1 AND attempt = 1",
+                    [record.job.r#ref.job.as_ref()],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            connection
+                .query_row(
+                    "SELECT count(*) FROM budget_ledger
+                     WHERE budget_id = 'api:pi:p:v1' AND reservation_id = ?1
+                       AND kind IN ('usage', 'settle', 'release')",
+                    [format!("api:{}:1", record.job.r#ref.job)],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap(),
+            0,
+            "failure at API {failed_kind} must roll back the entire harvest transaction"
+        );
+    }
+}
+
+#[test]
+fn s17c_10_cancel_before_clear_launch_pending_releases_uid_and_api_reservations() {
+    let (connection, facts, claim_budget) = seeded_m3(4);
+    insert_budget(&connection, &api_budget("p", 1, 100)).unwrap();
+    let record = pi_dispatch_record(&facts, &claim_budget, "cancel-before-clear");
+    dispatch_job_with_api_budget(&connection, &record, 8, 10, Some("p"), Some(Units(100))).unwrap();
+    assert!(begin_launch_with_uid_pool(
+        &connection,
+        &record.job.r#ref,
+        JobIsolation::UidSeparated,
+        &[(23001, 23001)],
+    )
+    .unwrap());
+    cancel_claim(
+        &connection,
+        &facts.claim.id,
+        "cancel pending launch",
+        11,
+        60,
+    )
+    .unwrap();
+    clear_launch_pending(&connection, &record.job.r#ref).unwrap();
+    clear_launch_pending(&connection, &record.job.r#ref).unwrap();
+
+    assert!(connection
+        .query_row(
+            "SELECT released_seq IS NOT NULL FROM uid_leases
+             WHERE job_id = 'cancel-before-clear' AND attempt = 1",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap());
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT count(*), coalesce(sum(amount), 0) FROM budget_ledger
+                 WHERE budget_id = 'api:pi:p:v1' AND reservation_id = 'api:cancel-before-clear:1'
+                   AND kind = 'release'",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .unwrap(),
+        (1, 100)
+    );
+}
+
+#[test]
+fn s17c_10_begin_launch_rechecks_each_gate_without_uid_pool() {
+    let (connection, facts, budget) = seeded_m3(4);
+    let record = dispatch_record(&facts, &budget, "begin-launch-gate-recheck", 1);
+    dispatch_job(&connection, &record, 8, 10).unwrap();
+
+    for reason in [
+        DispatchGateReason::Drain,
+        DispatchGateReason::DiskCritical,
+        DispatchGateReason::ReleaseSwitch,
+        DispatchGateReason::HostDiskLow,
+        DispatchGateReason::DockerApiReachable,
+    ] {
+        set_dispatch_gate(&connection, reason, "test", "closed", true).unwrap();
+        assert!(!begin_launch(&connection, &record.job.r#ref, JobIsolation::UidSeparated).unwrap());
+        assert_eq!(
+            connection
+                .query_row(
+                    "SELECT launch_pending_seq FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+                    rusqlite::params![record.job.r#ref.job.as_ref(), record.job.r#ref.attempt],
+                    |row| row.get::<_, Option<i64>>(0),
+                )
+                .unwrap(),
+            None,
+            "closed {reason:?} gate must leave begin_launch without a pending marker"
+        );
+        set_dispatch_gate(&connection, reason, "test", "", false).unwrap();
+    }
+
+    assert!(begin_launch(&connection, &record.job.r#ref, JobIsolation::UidSeparated).unwrap());
+}
+
+#[test]
+fn s16_release_promotion_requires_backup_path_and_digest_before_current_switch() {
+    use thala_domain::digest::Digest;
+    use thala_domain::release::{
+        PromotionEvent, PromotionId, PromotionOutcome, PromotionStateKind, ReleaseId,
+        ReleasePromotionRecord,
+    };
+
+    let requested = |id: &str| ReleasePromotionRecord {
+        id: PromotionId(id.into()),
+        from: None,
+        to: ReleaseId("release-new".into()),
+        approved_sha256: Digest::of(b"approved release"),
+        origin: "test".into(),
+        state: PromotionStateKind::Requested,
+        backup: None,
+        backup_sha256: None,
+        reason: None,
+        requested_seq: Seq(0),
+        updated_seq: Seq(0),
+    };
+
+    let connection = thala_store::connection::open_in_memory().unwrap();
+    connection
+        .execute(
+            "INSERT INTO release_records(release_id, manifest_json, binary_sha256, installed_seq)
+             VALUES ('release-new', '{}', 'approved', 1)",
+            [],
+        )
+        .unwrap();
+    let direct =
+        insert_release_promotion(&connection, &requested("promotion-direct-switch")).unwrap();
+    assert!(advance_release_promotion(
+        &connection,
+        &direct.id,
+        &PromotionEvent::CurrentSwitched,
+        None,
+    )
+    .is_err());
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT state, backup_path, backup_sha256 FROM release_promotions
+                 WHERE promotion_id = 'promotion-direct-switch'",
+                [],
+                |row| Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?
+                )),
+            )
+            .unwrap(),
+        ("requested".into(), None, None),
+        "failed CurrentSwitched must roll back the state transition"
+    );
+
+    let mut missing_digest = requested("promotion-backed-up-no-digest");
+    missing_digest.backup = Some("backup/state.db".into());
+    let missing_digest = insert_release_promotion(&connection, &missing_digest).unwrap();
+    connection
+        .execute(
+            "UPDATE release_promotions SET state = 'backed_up' WHERE promotion_id = ?1",
+            [missing_digest.id.0.as_str()],
+        )
+        .unwrap();
+    assert!(advance_release_promotion(
+        &connection,
+        &missing_digest.id,
+        &PromotionEvent::CurrentSwitched,
+        None,
+    )
+    .is_err());
+
+    let legal =
+        insert_release_promotion(&connection, &requested("promotion-switch-legal")).unwrap();
+    let backup_digest = Digest::of(b"verified backup");
+    advance_release_promotion(
+        &connection,
+        &legal.id,
+        &PromotionEvent::BackupWritten {
+            path: "backup/verified.db".into(),
+        },
+        Some(&backup_digest),
+    )
+    .unwrap();
+    let (switched, outcome) = advance_release_promotion(
+        &connection,
+        &legal.id,
+        &PromotionEvent::CurrentSwitched,
+        None,
+    )
+    .unwrap();
+    assert_eq!(switched.state, PromotionStateKind::Switched);
+    assert_eq!(switched.backup.as_deref(), Some("backup/verified.db"));
+    assert_eq!(switched.backup_sha256, Some(backup_digest));
+    assert_eq!(outcome, PromotionOutcome::RestartCore);
+    let (replayed, replay_outcome) = advance_release_promotion(
+        &connection,
+        &legal.id,
+        &PromotionEvent::CurrentSwitched,
+        None,
+    )
+    .unwrap();
+    assert_eq!(replayed.backup_sha256, Some(backup_digest));
+    assert_eq!(replay_outcome, PromotionOutcome::RestartCore);
+}
+
+#[test]
+fn s17_2_store_reload_expires_quota_windows_on_their_independent_clocks() {
+    let (connection, facts, _) = seeded_m3(2);
+    let model = AgentModel {
+        harness: "claude".into(),
+        model: "fixture-model".into(),
+    };
+    let quota = SubscriptionAvailability {
+        subscription: "claude-primary".into(),
+        agent_model: model.clone(),
+        weekly_remaining_pct: Some(5),
+        five_hour_exhausted: true,
+        rate_limited_retry_after_secs: None,
+        credential_ok: true,
+        cli_present: true,
+        weekly_reset_unix: Some(10_000),
+        five_hour_reset_unix: Some(2_000),
+        observed_unix: Some(1_500),
+        valid_until_unix: Some(2_000),
+        weekly_observed_unix: Some(1_000),
+        five_hour_observed_unix: Some(1_500),
+    };
+    let snapshot =
+        Snapshot::new(SnapshotKind::Quota, Seq(700), SnapshotBody::Quota(quota)).unwrap();
+    insert_snapshot(&connection, &snapshot).unwrap();
+
+    let loaded = thala_store::facts::load_claim_facts_with_runtime(
+        &connection,
+        &facts.claim.id,
+        "runtime-independent-quota",
+        2_500,
+    )
+    .unwrap();
+    let quota = loaded
+        .resources
+        .subscriptions
+        .iter()
+        .find(|value| value.agent_model == model)
+        .expect("quota snapshot remains visible after reload");
+    assert_eq!(quota.weekly_remaining_pct, Some(5));
+    assert!(!quota.five_hour_exhausted);
+    assert_eq!(quota.weekly_observed_unix, Some(1_000));
+    assert_eq!(quota.five_hour_observed_unix, Some(1_500));
 }
 
 #[test]

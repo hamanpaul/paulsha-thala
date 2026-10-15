@@ -4110,6 +4110,17 @@ pub fn advance_release_promotion(
             }
             next.backup_sha256 = Some(*digest);
         }
+        if next.state == thala_domain::release::PromotionStateKind::Switched
+            && (next
+                .backup
+                .as_deref()
+                .map_or(true, |path| path.trim().is_empty())
+                || next.backup_sha256.is_none())
+        {
+            return Err(StoreError::InvalidData(
+                "CurrentSwitched 需要有效的 backup path 與 backup_sha256".into(),
+            ));
+        }
         tx.execute(
             "UPDATE release_promotions SET state = ?1, backup_path = ?2,
                backup_sha256 = coalesce(backup_sha256, ?3), reason = ?4, updated_seq = ?5
@@ -4674,14 +4685,15 @@ pub fn clear_launch_pending(
     job: &JobRef,
 ) -> Result<(), StoreError> {
     immediate(connection, |tx| {
-        let row: Option<(String, String, Option<i64>)> = tx
+        let row: Option<(String, String, i64, Option<i64>)> = tx
             .query_row(
-                "SELECT claim_id, state, launch_pending_seq FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+                "SELECT claim_id, state, is_current, launch_pending_seq
+                 FROM jobs WHERE job_id = ?1 AND attempt = ?2",
                 params![job.job.as_ref(), job.attempt],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?;
-        let Some((claim, state, pending)) = row else {
+        let Some((claim_text, state, is_current, pending)) = row else {
             return Err(StoreError::InvalidData(format!("job 不存在：{}", job.job)));
         };
         if state != "ready" {
@@ -4696,9 +4708,14 @@ pub fn clear_launch_pending(
             "UPDATE jobs SET launch_pending_seq = NULL WHERE job_id = ?1 AND attempt = ?2",
             params![job.job.as_ref(), job.attempt],
         )?;
+        let claim = ClaimId::from(claim_text);
+        if is_current == 0 || !crate::facts::load_claim_row_is_open(tx, &claim)? {
+            release_unlaunched_uid_lease_tx(tx, job)?;
+            release_unlaunched_api_reservation_tx(tx, job, &claim)?;
+        }
         insert_notification_tx(
             tx,
-            Some(&ClaimId::from(claim)),
+            Some(&claim),
             NotificationKind::NextStepChanged,
             current_facts_seq(tx)?,
             current_unix_seconds(),
@@ -4726,7 +4743,18 @@ pub fn record_job_usage(
     overrun_units: thala_domain::budget::Units,
 ) -> Result<(), StoreError> {
     immediate(connection, |tx| {
-        let existing: Option<(String, String, String, i64, i64, i64, i64, Option<i64>, i64, i64)> = tx
+        record_job_usage_tx(tx, usage, settled_units, overrun_units)
+    })
+}
+
+#[allow(clippy::type_complexity)]
+fn record_job_usage_tx(
+    tx: &Transaction<'_>,
+    usage: &thala_domain::budget::UsageRecord,
+    settled_units: thala_domain::budget::Units,
+    overrun_units: thala_domain::budget::Units,
+) -> Result<(), StoreError> {
+    let existing: Option<(String, String, String, i64, i64, i64, i64, Option<i64>, i64, i64)> = tx
             .query_row(
                 "SELECT agent_harness, agent_model, source, input_tokens, output_tokens,
                         cache_read_tokens, cache_write_tokens, cost_micros, settled_units, overrun_units
@@ -4740,70 +4768,69 @@ pub fn record_job_usage(
                 },
             )
             .optional()?;
-        let fields = (
+    let fields = (
+        usage.agent_model.harness.clone(),
+        usage.agent_model.model.clone(),
+        enum_tag(&usage.source)?,
+        sqlite_units(usage.input_tokens, "input tokens")?,
+        sqlite_units(usage.output_tokens, "output tokens")?,
+        sqlite_units(usage.cache_read_tokens, "cache read tokens")?,
+        sqlite_units(usage.cache_write_tokens, "cache write tokens")?,
+        usage
+            .cost_micros
+            .map(|value| sqlite_units(value, "usage cost"))
+            .transpose()?,
+        sqlite_units(settled_units.0, "settled usage")?,
+        sqlite_units(overrun_units.0, "usage overrun")?,
+    );
+    if let Some(existing) = existing {
+        if existing == fields {
+            return Ok(());
+        }
+        return Err(StoreError::InvalidData(
+            "job usage 重放內容與已記錄值不同".into(),
+        ));
+    }
+    let job_binding: Option<(String, String)> = tx
+        .query_row(
+            "SELECT agent_harness, agent_model FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            params![usage.job.job.as_ref(), usage.job.attempt],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if job_binding.as_ref()
+        != Some(&(
             usage.agent_model.harness.clone(),
             usage.agent_model.model.clone(),
-            enum_tag(&usage.source)?,
-            sqlite_units(usage.input_tokens, "input tokens")?,
-            sqlite_units(usage.output_tokens, "output tokens")?,
-            sqlite_units(usage.cache_read_tokens, "cache read tokens")?,
-            sqlite_units(usage.cache_write_tokens, "cache write tokens")?,
-            usage
-                .cost_micros
-                .map(|value| sqlite_units(value, "usage cost"))
-                .transpose()?,
-            sqlite_units(settled_units.0, "settled usage")?,
-            sqlite_units(overrun_units.0, "usage overrun")?,
-        );
-        if let Some(existing) = existing {
-            if existing == fields {
-                return Ok(());
-            }
-            return Err(StoreError::InvalidData(
-                "job usage 重放內容與已記錄值不同".into(),
-            ));
-        }
-        let job_binding: Option<(String, String)> = tx
-            .query_row(
-                "SELECT agent_harness, agent_model FROM jobs WHERE job_id = ?1 AND attempt = ?2",
-                params![usage.job.job.as_ref(), usage.job.attempt],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        if job_binding.as_ref()
-            != Some(&(
-                usage.agent_model.harness.clone(),
-                usage.agent_model.model.clone(),
-            ))
-        {
-            return Err(StoreError::InvalidData(
-                "job usage harness/model 與 job binding 不一致".into(),
-            ));
-        }
-        let recorded_seq = allocate_seq(tx)?;
-        tx.execute(
-            "INSERT INTO job_usage(job_id, attempt, agent_harness, agent_model, source,
+        ))
+    {
+        return Err(StoreError::InvalidData(
+            "job usage harness/model 與 job binding 不一致".into(),
+        ));
+    }
+    let recorded_seq = allocate_seq(tx)?;
+    tx.execute(
+        "INSERT INTO job_usage(job_id, attempt, agent_harness, agent_model, source,
                input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
                settled_units, overrun_units, cost_micros, recorded_seq)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-            params![
-                usage.job.job.as_ref(),
-                usage.job.attempt,
-                fields.0,
-                fields.1,
-                fields.2,
-                fields.3,
-                fields.4,
-                fields.5,
-                fields.6,
-                fields.8,
-                fields.9,
-                fields.7,
-                recorded_seq,
-            ],
-        )?;
-        Ok(())
-    })
+        params![
+            usage.job.job.as_ref(),
+            usage.job.attempt,
+            fields.0,
+            fields.1,
+            fields.2,
+            fields.3,
+            fields.4,
+            fields.5,
+            fields.6,
+            fields.8,
+            fields.9,
+            fields.7,
+            recorded_seq,
+        ],
+    )?;
+    Ok(())
 }
 
 fn sqlite_units(value: u64, label: &str) -> Result<i64, StoreError> {
@@ -5198,6 +5225,7 @@ pub fn launch_job(
                 launched_unix,
             )?;
         }
+        bind_api_reservation_tx(tx, job, &claim)?;
         insert_notification_tx(
             tx,
             Some(&claim),
@@ -5207,6 +5235,65 @@ pub fn launch_job(
         )?;
         Ok(())
     })
+}
+
+fn bind_api_reservation_tx(
+    tx: &Transaction<'_>,
+    job: &JobRef,
+    claim: &ClaimId,
+) -> Result<(), StoreError> {
+    let reservation: Option<(String, String)> = tx
+        .query_row(
+            "SELECT budget_id, reservation_id FROM job_api_reservations
+             WHERE job_id = ?1 AND attempt = ?2",
+            params![job.job.as_ref(), job.attempt],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((budget_id, reservation_id)) = reservation else {
+        return Ok(());
+    };
+    let reservation_id = thala_domain::ids::ReservationId::from(reservation_id);
+    let history = crate::facts::load_ledger(tx, claim)?;
+    let reservation_history = history
+        .iter()
+        .filter(|entry| entry.reservation == reservation_id)
+        .collect::<Vec<_>>();
+    let Some(last) = reservation_history
+        .iter()
+        .max_by_key(|entry| entry.seq.0)
+        .copied()
+    else {
+        return Err(StoreError::InvalidData(
+            "API reservation 缺少 ledger 歷程".into(),
+        ));
+    };
+    if last.kind == thala_domain::budget::LedgerKind::Bind {
+        return Ok(());
+    }
+    if last.kind != thala_domain::budget::LedgerKind::Reserve {
+        return Err(StoreError::InvalidData(
+            "launch API reservation 必須從 Reserve 綁定".into(),
+        ));
+    }
+    let budget = crate::facts::load_budgets(tx, claim)?
+        .into_iter()
+        .find(|budget| budget.id.as_ref() == budget_id)
+        .ok_or_else(|| StoreError::InvalidData("API reservation budget 不存在".into()))?;
+    let bind = LedgerEntry {
+        id: LedgerEntryId::from(format!("{}:{}:api-bind", job.job, job.attempt)),
+        budget: budget.id.clone(),
+        reservation: reservation_id,
+        kind: thala_domain::budget::LedgerKind::Bind,
+        amount: thala_domain::budget::Units(0),
+        job: Some(job.clone()),
+        settlement_key: None,
+        seq: Seq(allocate_seq(tx)? as u64),
+    };
+    let current_history = crate::facts::load_ledger(tx, claim)?;
+    ledger_apply(&budget, &current_history, &bind)
+        .map_err(|error| ledger_store_error("API Bind", error))?;
+    insert_ledger_entry_tx(tx, &bind)
 }
 
 /// Persist a durable cancel intent and invalidate the job unless this is only a timeout.
@@ -6313,6 +6400,26 @@ pub fn harvest_job_result(
     harvest_job_result_with_capability(connection, record, None, now_unix)
 }
 
+/// Collect a terminal result and persist observed usage with API settlement in the same transaction.
+/// A missing observation is represented as `unobservable` and conservatively settles the full
+/// API reservation.
+pub fn harvest_job_result_with_usage(
+    connection: &rusqlite::Connection,
+    record: &HarvestRecord,
+    usage: Option<&thala_domain::budget::UsageRecord>,
+    now_unix: u64,
+) -> Result<HarvestOutcome, StoreError> {
+    harvest_job_result_with_capability_before_commit_and_touched_paths_and_usage(
+        connection,
+        record,
+        None,
+        None,
+        usage,
+        now_unix,
+        || {},
+    )
+}
+
 /// Collect a terminal result and an optional Core-produced capability snapshot atomically.
 pub fn harvest_job_result_with_capability(
     connection: &rusqlite::Connection,
@@ -6364,6 +6471,29 @@ pub fn harvest_job_result_with_capability_before_commit_and_touched_paths<F>(
 where
     F: FnOnce(),
 {
+    harvest_job_result_with_capability_before_commit_and_touched_paths_and_usage(
+        connection,
+        record,
+        capability,
+        candidate_touched_paths,
+        None,
+        now_unix,
+        before_commit,
+    )
+}
+
+fn harvest_job_result_with_capability_before_commit_and_touched_paths_and_usage<F>(
+    connection: &rusqlite::Connection,
+    record: &HarvestRecord,
+    capability: Option<&SnapshotBody>,
+    candidate_touched_paths: Option<BTreeSet<String>>,
+    usage: Option<&thala_domain::budget::UsageRecord>,
+    now_unix: u64,
+    before_commit: F,
+) -> Result<HarvestOutcome, StoreError>
+where
+    F: FnOnce(),
+{
     immediate(connection, move |tx| {
         let claim_text: String = tx.query_row(
             "SELECT claim_id FROM jobs WHERE job_id = ?1 AND attempt = ?2",
@@ -6389,6 +6519,26 @@ where
         if record.result.binding.job != record.job {
             return Err(StoreError::InvalidData(
                 "harvest result binding 與 job 不一致".into(),
+            ));
+        }
+        let usage = match usage {
+            Some(usage) => usage.clone(),
+            None => crate::facts::load_job_usage(tx, &record.job)?.unwrap_or_else(|| {
+                thala_domain::budget::UsageRecord {
+                    job: record.job.clone(),
+                    agent_model: stored.agent_model.clone(),
+                    source: thala_domain::budget::UsageSourceKind::Unobservable,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                    cost_micros: None,
+                }
+            }),
+        };
+        if usage.job != record.job || usage.agent_model != stored.agent_model {
+            return Err(StoreError::InvalidData(
+                "harvest usage job/model 與 job binding 不一致".into(),
             ));
         }
         if record
@@ -6529,6 +6679,19 @@ where
             }
         }
 
+        let api_settlement = settle_api_reservation_tx(tx, &claim, &record.job, &usage)?;
+        if api_settlement.is_none() {
+            record_job_usage_tx(
+                tx,
+                &usage,
+                record
+                    .settle
+                    .as_ref()
+                    .map_or(thala_domain::budget::Units(0), |entry| entry.amount),
+                thala_domain::budget::Units(0),
+            )?;
+        }
+
         if let Some(quota) = &record.quota {
             insert_snapshot_if_changed_tx(
                 tx,
@@ -6555,6 +6718,113 @@ where
         before_commit();
         Ok(HarvestOutcome::Collected(acceptance))
     })
+}
+
+fn settle_api_reservation_tx(
+    tx: &Transaction<'_>,
+    claim: &ClaimId,
+    job: &JobRef,
+    usage: &thala_domain::budget::UsageRecord,
+) -> Result<Option<thala_domain::budget::SettlementOutcome>, StoreError> {
+    let reservation: Option<(String, String)> = tx
+        .query_row(
+            "SELECT budget_id, reservation_id FROM job_api_reservations
+             WHERE job_id = ?1 AND attempt = ?2",
+            params![job.job.as_ref(), job.attempt],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((budget_id, reservation_id)) = reservation else {
+        return Ok(None);
+    };
+    let budget_id = thala_domain::ids::BudgetId::from(budget_id);
+    let reservation_id = thala_domain::ids::ReservationId::from(reservation_id);
+    let history = crate::facts::load_ledger(tx, claim)?;
+    let reservation_history = history
+        .iter()
+        .filter(|entry| entry.reservation == reservation_id)
+        .collect::<Vec<_>>();
+    let last = reservation_history
+        .iter()
+        .max_by_key(|entry| entry.seq.0)
+        .copied()
+        .ok_or_else(|| StoreError::InvalidData("API reservation 缺少 ledger 歷程".into()))?;
+    if !matches!(
+        last.kind,
+        thala_domain::budget::LedgerKind::Bind | thala_domain::budget::LedgerKind::Usage
+    ) {
+        return Err(StoreError::InvalidData(
+            "harvest API reservation 必須已由 launch 綁定".into(),
+        ));
+    }
+    let reserved = reservation_history
+        .iter()
+        .find(|entry| entry.kind == thala_domain::budget::LedgerKind::Reserve)
+        .map(|entry| entry.amount)
+        .ok_or_else(|| StoreError::InvalidData("API reservation 缺少 Reserve".into()))?;
+    let budget = crate::facts::load_budgets(tx, claim)?
+        .into_iter()
+        .find(|budget| budget.id == budget_id)
+        .ok_or_else(|| StoreError::InvalidData("API reservation budget 不存在".into()))?;
+    if budget.scope != thala_domain::budget::BudgetScope::Api {
+        return Err(StoreError::InvalidData(
+            "API reservation 指向非 API budget".into(),
+        ));
+    }
+    let outcome = thala_domain::budget::settlement_for(
+        thala_domain::budget::BudgetUnitKind::KiloTokens,
+        reserved,
+        Some(usage),
+    );
+    let mut current_history = history;
+    if let Some(observed) = outcome.usage {
+        let observed_usage = LedgerEntry {
+            id: LedgerEntryId::from(format!("{}:{}:api-usage", job.job, job.attempt)),
+            budget: budget_id.clone(),
+            reservation: reservation_id.clone(),
+            kind: thala_domain::budget::LedgerKind::Usage,
+            amount: observed,
+            job: Some(job.clone()),
+            settlement_key: None,
+            seq: Seq(allocate_seq(tx)? as u64),
+        };
+        ledger_apply(&budget, &current_history, &observed_usage)
+            .map_err(|error| ledger_store_error("API Usage", error))?;
+        insert_ledger_entry_tx(tx, &observed_usage)?;
+        current_history.push(observed_usage);
+    }
+    let settlement = LedgerEntry {
+        id: LedgerEntryId::from(format!("{}:{}:api-settle", job.job, job.attempt)),
+        budget: budget_id.clone(),
+        reservation: reservation_id.clone(),
+        kind: thala_domain::budget::LedgerKind::Settle,
+        amount: outcome.settle,
+        job: Some(job.clone()),
+        settlement_key: Some(thala_domain::budget::SettlementKey::new(format!(
+            "{}:{}:terminal:api",
+            job.job, job.attempt
+        ))),
+        seq: Seq(allocate_seq(tx)? as u64),
+    };
+    ledger_apply(&budget, &current_history, &settlement)
+        .map_err(|error| ledger_store_error("API Settle", error))?;
+    insert_ledger_entry_tx(tx, &settlement)?;
+    current_history.push(settlement);
+    let release = LedgerEntry {
+        id: LedgerEntryId::from(format!("{}:{}:api-release", job.job, job.attempt)),
+        budget: budget_id,
+        reservation: reservation_id,
+        kind: thala_domain::budget::LedgerKind::Release,
+        amount: outcome.release,
+        job: None,
+        settlement_key: None,
+        seq: Seq(allocate_seq(tx)? as u64),
+    };
+    ledger_apply(&budget, &current_history, &release)
+        .map_err(|error| ledger_store_error("API Release", error))?;
+    insert_ledger_entry_tx(tx, &release)?;
+    record_job_usage_tx(tx, usage, outcome.settle, outcome.overrun)?;
+    Ok(Some(outcome))
 }
 
 fn insert_job_result_record_tx(

@@ -23,7 +23,7 @@ pub fn dispatch_open(connection: &Connection) -> io::Result<bool> {
         .map_err(store_io)
 }
 
-/// Reconcile restart drains once Core has recorded its current runtime identity.
+/// Reconcile restart drains against the latest persisted runtime identity.
 pub(crate) fn reconcile_after_core_ready(connection: &Connection) -> io::Result<()> {
     write::close_stale_down_gate(connection)
         .map(|_| ())
@@ -173,6 +173,126 @@ mod tests {
                 )
                 .unwrap(),
             ("ready".into(), true)
+        );
+    }
+
+    #[test]
+    fn s17c_10_down_gate_stays_open_for_the_same_runtime_instance() {
+        let connection = open_in_memory().unwrap();
+        let runtime = record_runtime_instance(
+            &connection,
+            RuntimeInstanceSource::BootEpoch,
+            "runtime-same",
+            1,
+        )
+        .unwrap();
+        set_dispatch_gate(
+            &connection,
+            DispatchGateReason::Drain,
+            "down",
+            &format!(
+                "reason=down;runtime_instance_id={}",
+                runtime.runtime_instance_id
+            ),
+            true,
+        )
+        .unwrap();
+
+        reconcile_after_core_ready(&connection).unwrap();
+
+        let gate_open: bool = connection
+            .query_row(
+                "SELECT closed_seq IS NULL FROM dispatch_gates
+                 WHERE reason = 'drain' AND origin = 'down'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(gate_open, "same runtime must not clear its own down gate");
+    }
+
+    #[test]
+    fn s17c_10_down_gate_stays_open_until_runtime_identity_exists() {
+        let connection = open_in_memory().unwrap();
+        set_dispatch_gate(
+            &connection,
+            DispatchGateReason::Drain,
+            "down",
+            "reason=down;runtime_instance_id=runtime-previous",
+            true,
+        )
+        .unwrap();
+
+        reconcile_after_core_ready(&connection).unwrap();
+
+        let gate_open: bool = connection
+            .query_row(
+                "SELECT closed_seq IS NULL FROM dispatch_gates
+                 WHERE reason = 'drain' AND origin = 'down'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(gate_open, "missing runtime identity must fail closed");
+    }
+
+    #[test]
+    fn s17c_10_down_gate_stays_open_while_old_runtime_job_is_unresolved() {
+        let connection = open_in_memory().unwrap();
+        let facts = ClaimFactsBuilder::development_m3().build();
+        write_claim_facts_fixture(&connection, &facts).unwrap();
+        record_runtime_instance(
+            &connection,
+            RuntimeInstanceSource::Injected,
+            "runtime-previous",
+            1,
+        )
+        .unwrap();
+        set_dispatch_gate(
+            &connection,
+            DispatchGateReason::Drain,
+            "down",
+            "reason=down;runtime_instance_id=runtime-previous",
+            true,
+        )
+        .unwrap();
+        record_runtime_instance(
+            &connection,
+            RuntimeInstanceSource::BootEpoch,
+            "runtime-current",
+            2,
+        )
+        .unwrap();
+        connection
+            .execute(
+                "INSERT INTO jobs(
+                   job_id, attempt, claim_id, stage_id, persona, agent_harness, agent_model,
+                   shell, stage_contract_digest, input_manifest_digest, input_manifest_json,
+                   skill_list_digest, reservation_id, generation, state, is_current,
+                   terminal_collected, runtime_instance_id, pid, process_start_time,
+                   process_group_id, nonce, created_seq, launched_unix, launch_pending_seq,
+                   expected_build_id
+                 ) VALUES ('old-runtime-job', 1, ?1, 'build', 'builder', 'codex', 'model',
+                   'bash', 'stage-digest', 'input-digest', '{\"expected_build\":null}',
+                   'skill-digest', 'old-runtime-reservation', 1, 'launched', 1, 0,
+                   'runtime-previous', 101, 202, 303, 'old-runtime-nonce', 100, 100, NULL, NULL)",
+                [facts.claim.id.as_ref()],
+            )
+            .unwrap();
+
+        reconcile_after_core_ready(&connection).unwrap();
+
+        let gate_open: bool = connection
+            .query_row(
+                "SELECT closed_seq IS NULL FROM dispatch_gates
+                 WHERE reason = 'drain' AND origin = 'down'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            gate_open,
+            "unresolved work from the previous runtime holds the gate"
         );
     }
 

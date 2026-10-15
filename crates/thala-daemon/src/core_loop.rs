@@ -127,6 +127,9 @@ fn run_loop(
         if stop_requested(&config.paths.state_dir) {
             break;
         }
+        // A down-origin drain can become safe to close after a later reconciliation records
+        // the final old-runtime exit. Recheck every tick even when there is no ReadyJob.
+        crate::gates::reconcile_after_core_ready(&connection)?;
         let started = Instant::now();
         if let Err(error) =
             service_due_discoveries(&connection, &config, &mut discovery_work, unix_now())
@@ -2615,6 +2618,213 @@ mod tests {
             api_budget_remaining_for_profiles(&BTreeMap::new(), &[profile(100)]),
             0,
             "a profile without historical budget rows has no dispatchable amount"
+        );
+    }
+
+    fn core_api_fixture(
+        claim_id: &str,
+        reserve_units: u64,
+        api_limit: u64,
+    ) -> (
+        Connection,
+        thala_domain::facts::ClaimFacts,
+        DaemonConfig,
+        ReadyJob,
+    ) {
+        use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
+        use thala_domain::ids::BudgetId;
+        use thala_domain::job::InputManifest;
+        use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
+
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let facts = ClaimFactsBuilder::new(claim_id).build();
+        write_claim_facts_fixture(&connection, &facts).unwrap();
+        let claim_budget = Budget::new(
+            BudgetId::from(format!("{claim_id}-claim-budget")),
+            BudgetScope::Claim,
+            BudgetOwner::Claim(facts.claim.id.clone()),
+            Units(100),
+        )
+        .unwrap();
+        thala_store::write::insert_budget(&connection, &claim_budget).unwrap();
+        let api_budget = Budget::new(
+            BudgetId::from("api:pi:p:v1"),
+            BudgetScope::Api,
+            BudgetOwner::Api {
+                provider: "pi:p".into(),
+            },
+            Units(api_limit),
+        )
+        .unwrap();
+        thala_store::write::insert_budget(&connection, &api_budget).unwrap();
+        let profile = serde_json::json!({
+            "profile": "p",
+            "endpoint": "azure_open_ai",
+            "base_url": "https://example.invalid",
+            "models": ["model"],
+            "key_file": "key",
+            "unit_kind": "kilo_tokens",
+            "reserve_units_per_job": reserve_units,
+            "budget_version": 1
+        });
+        let config: DaemonConfig = serde_json::from_value(serde_json::json!({
+            "paths": {
+                "state_dir": "fixture-state",
+                "state_db": "fixture-state.db",
+                "runtime_root": "fixture-runtime",
+                "worktree_root": "fixture-worktrees",
+                "isolation_root": "fixture-isolation",
+                "job_home_root": "fixture-homes",
+                "skill_mount_root": "fixture-skills",
+                "skills_root": "fixture-skills",
+                "skill_cache_root": "fixture-skill-cache",
+                "credential_source_home": "fixture-credentials",
+                "monitor_endpoint": "fixture-monitor"
+            },
+            "repo_dir": "fixture-repository",
+            "harness_tables": [],
+            "persona_uids": {},
+            "core_uid": null,
+            "same_uid_execution_enabled": false,
+            "discovery_concurrency": 1,
+            "launch_quota_max_age_secs": 3600,
+            "job_timeout_secs": {},
+            "gate_timeout_secs": 1,
+            "straggler_grace_secs": 1,
+            "kill_grace_secs": 1,
+            "retention_secs": 1,
+            "tick_interval_ms": 10,
+            "worktree_capacity": 8,
+            "job_git_identity": ["Core Test", "core-test@example.invalid"],
+            "powershell_bin": "pwsh",
+            "inherited_env": {},
+            "toolchain_executables": {},
+            "api_profiles": [profile]
+        }))
+        .unwrap();
+        let stage = facts
+            .plan
+            .as_ref()
+            .unwrap()
+            .stages
+            .iter()
+            .find(|stage| stage.id.as_ref() == "build")
+            .unwrap();
+        let ready = ReadyJob {
+            stage: stage.id.clone(),
+            persona: stage.persona,
+            attempt: 1,
+            agent_model: AgentModel {
+                harness: "pi".into(),
+                model: "model".into(),
+            },
+            input: InputManifest {
+                skill_list_digest: facts.plan.as_ref().unwrap().skill_list_digest,
+                required_skill_digests: BTreeSet::new(),
+                seed_inputs: BTreeMap::new(),
+                candidate_input: None,
+                ship_candidate_input: None,
+                memory_bundle: None,
+                expected_build: None,
+            },
+            stage_contract_digest: stage.contract_digest(),
+            estimated_units: Units(1),
+        };
+        (connection, facts, config, ready)
+    }
+
+    #[test]
+    fn m4_wp3_core_pi_dispatch_uses_loaded_facts_and_current_profile_budget() {
+        let (connection, persisted, mut config, ready) =
+            core_api_fixture("core-pi-budget", 50, 100);
+        let facts = load_claim_facts_for_tick(
+            &connection,
+            &persisted.claim.id,
+            "core-pi-runtime",
+            10,
+            &config,
+        )
+        .unwrap();
+        assert_eq!(
+            facts.resources.api_budget_remaining,
+            thala_domain::budget::Units(100)
+        );
+        dispatch_ready(&connection, &config, &facts, &ready, 10).unwrap();
+        assert_eq!(
+            connection
+                .query_row(
+                    "SELECT count(*) FROM jobs WHERE claim_id = 'core-pi-budget' AND agent_harness = 'pi'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            connection
+                .query_row(
+                    "SELECT count(*) FROM job_api_reservations r JOIN jobs j USING(job_id, attempt)
+                     WHERE j.claim_id = 'core-pi-budget' AND r.profile = 'p'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap(),
+            1
+        );
+
+        config.api_profiles[0].reserve_units_per_job = thala_domain::budget::Units(101);
+        let raised_threshold =
+            load_claim_facts_for_tick(&connection, &facts.claim.id, "core-pi-runtime", 11, &config)
+                .unwrap();
+        assert_eq!(
+            raised_threshold.resources.api_budget_remaining,
+            thala_domain::budget::Units(0),
+            "raising the configured reserve above profile remaining must close the API lane"
+        );
+        config.api_profiles[0].reserve_units_per_job = thala_domain::budget::Units(25);
+        let lowered_threshold =
+            load_claim_facts_for_tick(&connection, &facts.claim.id, "core-pi-runtime", 12, &config)
+                .unwrap();
+        assert_eq!(
+            lowered_threshold.resources.api_budget_remaining,
+            thala_domain::budget::Units(50),
+            "lowering the configured reserve must restore the reloaded profile remaining"
+        );
+
+        let (insufficient, insufficient_facts, insufficient_config, insufficient_ready) =
+            core_api_fixture("core-pi-insufficient", 101, 100);
+        let insufficient_facts = load_claim_facts_for_tick(
+            &insufficient,
+            &insufficient_facts.claim.id,
+            "core-pi-insufficient-runtime",
+            10,
+            &insufficient_config,
+        )
+        .unwrap();
+        assert_eq!(
+            insufficient_facts.resources.api_budget_remaining,
+            thala_domain::budget::Units(0)
+        );
+        dispatch_ready(
+            &insufficient,
+            &insufficient_config,
+            &insufficient_facts,
+            &insufficient_ready,
+            10,
+        )
+        .unwrap();
+        assert_eq!(
+            insufficient
+                .query_row(
+                    "SELECT (SELECT count(*) FROM jobs WHERE claim_id = 'core-pi-insufficient'),
+                            (SELECT count(*) FROM job_api_reservations r JOIN jobs j USING(job_id, attempt)
+                             WHERE j.claim_id = 'core-pi-insufficient')",
+                    [],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                )
+                .unwrap(),
+            (0, 0),
+            "the authoritative dispatch transaction must reject insufficient budget"
         );
     }
 

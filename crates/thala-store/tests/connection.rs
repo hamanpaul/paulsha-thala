@@ -3,6 +3,8 @@
 
 use rusqlite::ffi::ErrorCode;
 use rusqlite::Connection;
+#[cfg(unix)]
+use thala_store::connection::open_for_restore;
 use thala_store::connection::{
     open_in_memory, open_path, open_read_only, try_lock_maintenance_exclusive, StoreError,
 };
@@ -162,6 +164,38 @@ fn s17c_9_open_path_and_read_only_hold_maintenance_shared_lock() {
     drop(readonly);
     let lock = try_lock_maintenance_exclusive(&path).expect("exclusive lock after close");
     drop(lock);
+}
+
+#[cfg(unix)]
+#[test]
+fn s17c_9_open_for_restore_rejects_lock_path_replaced_by_symlink() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("restore-lock-swap.db");
+    drop(open_path(&path).expect("create database"));
+    let lock = try_lock_maintenance_exclusive(&path).expect("hold original lock file");
+    let lock_path = std::path::PathBuf::from(format!("{}.maint", path.display()));
+    let target = dir.path().join("unrelated-target");
+    std::fs::write(&target, b"target remains untouched").expect("write symlink target");
+
+    std::fs::remove_file(&lock_path).expect("remove path while old descriptor stays open");
+    symlink(&target, &lock_path).expect("replace lock path with symlink");
+
+    assert!(matches!(
+        open_for_restore(&path, &lock),
+        Err(StoreError::MaintenanceLockInvalid(_))
+    ));
+    assert!(std::fs::symlink_metadata(&lock_path)
+        .expect("read replacement metadata")
+        .file_type()
+        .is_symlink());
+    assert_eq!(std::fs::read_link(&lock_path).unwrap(), target);
+    assert_eq!(
+        std::fs::read(&target).unwrap(),
+        b"target remains untouched",
+        "restore open must not follow the swapped symlink"
+    );
 }
 
 #[cfg(unix)]

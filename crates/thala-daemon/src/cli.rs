@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -190,6 +191,24 @@ pub fn run(
     config_from_environment: Option<OsString>,
     environment: BTreeMap<String, String>,
 ) -> u8 {
+    let stdout = io::stdout();
+    let stderr = io::stderr();
+    run_with_output(
+        arguments,
+        config_from_environment,
+        environment,
+        &mut stdout.lock(),
+        &mut stderr.lock(),
+    )
+}
+
+fn run_with_output(
+    arguments: impl IntoIterator<Item = OsString>,
+    config_from_environment: Option<OsString>,
+    environment: BTreeMap<String, String>,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> u8 {
     let mut parse_arguments = vec![OsString::from("thala")];
     parse_arguments.extend(arguments);
     let cli = match Cli::try_parse_from(parse_arguments) {
@@ -203,7 +222,7 @@ pub fn run(
             return 0;
         }
         Err(_) => {
-            eprintln!("參數格式錯誤");
+            let _ = writeln!(stderr, "參數格式錯誤");
             return 2;
         }
     };
@@ -211,36 +230,40 @@ pub fn run(
         .config
         .or_else(|| config_from_environment.map(PathBuf::from));
     let Some(config_path) = config_path else {
-        eprintln!("缺少 --config 或 THALA_CONFIG");
+        let _ = writeln!(stderr, "缺少 --config 或 THALA_CONFIG");
         return 2;
     };
     let config = match load_config(config_path) {
         Ok(config) if config.validate().is_ok() => config,
         _ => {
-            eprintln!("設定檔無法讀取或內容無效");
+            let _ = writeln!(stderr, "設定檔無法讀取或內容無效");
             return 4;
         }
     };
     match handle_command(&config, cli.command, &environment) {
         Ok(output) => {
-            println!("{output}");
+            let _ = writeln!(stdout, "{output}");
             0
         }
         Err(error) => {
-            eprintln!("{}", error.message());
+            let _ = writeln!(stderr, "{}", error.message());
             if let CliError::IoAt { stage, detail } = &error {
-                eprintln!("診斷：{stage}：{detail}");
+                let _ = writeln!(stderr, "診斷：{stage}：{detail}");
             }
             if let CliError::DiscoveryUnavailable { detail } = &error {
-                eprintln!("診斷：盤點環境：{detail}");
+                let _ = writeln!(stderr, "診斷：盤點環境：{detail}");
             }
             if let CliError::DrainTimeout {
                 active_jobs,
                 pending_git_operations,
             } = &error
             {
-                eprintln!("仍在執行 jobs：{}", active_jobs.join(","));
-                eprintln!("待處理 git 操作：{}", pending_git_operations.join(","));
+                let _ = writeln!(stderr, "仍在執行 jobs：{}", active_jobs.join(","));
+                let _ = writeln!(
+                    stderr,
+                    "待處理 git 操作：{}",
+                    pending_git_operations.join(",")
+                );
             }
             error.exit_code()
         }
@@ -1638,5 +1661,99 @@ mod wp13_render_tests {
         assert_eq!(range.readable_max, latest);
         assert_eq!(range.writable_max, latest);
         assert_eq!(range.migrates_to, None);
+    }
+}
+
+#[cfg(test)]
+mod wp3_drain_cli_entry_tests {
+    use super::*;
+    use std::io::Cursor;
+    use thala_store::connection::open_path;
+    use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
+
+    #[test]
+    fn s17c_10_drain_timeout_cli_entry_returns_five_and_lists_active_jobs() {
+        let directory = tempfile::tempdir().expect("temporary CLI runtime");
+        let database = directory.path().join("state.sqlite");
+        let facts = ClaimFactsBuilder::development_m3().build();
+        let connection = open_path(&database).expect("create fixture database");
+        write_claim_facts_fixture(&connection, &facts).expect("seed claim facts");
+        connection
+            .execute(
+                "INSERT INTO jobs(
+                   job_id, attempt, claim_id, stage_id, persona, agent_harness, agent_model,
+                   shell, stage_contract_digest, input_manifest_digest, input_manifest_json,
+                   skill_list_digest, reservation_id, generation, state, is_current,
+                   terminal_collected, runtime_instance_id, pid, process_start_time,
+                   process_group_id, nonce, created_seq, launched_unix, launch_pending_seq,
+                   expected_build_id
+                 ) VALUES ('drain-entry-job', 1, ?1, 'build', 'builder', 'codex', 'model',
+                   'bash', 'stage-digest', 'input-digest', '{\"expected_build\":null}',
+                   'skill-digest', 'drain-entry-reservation', 1, 'launched', 1, 0,
+                   'runtime-drain-entry', 101, 202, 303, 'drain-entry-nonce', 100, 100, NULL, NULL)",
+                [facts.claim.id.as_ref()],
+            )
+            .expect("insert active job");
+        drop(connection);
+
+        let root = directory.path().to_string_lossy();
+        let config_path = directory.path().join("config.json");
+        let config = serde_json::json!({
+            "paths": {
+                "state_dir": root,
+                "state_db": database,
+                "runtime_root": root,
+                "worktree_root": root,
+                "isolation_root": root,
+                "job_home_root": root,
+                "skill_mount_root": root,
+                "skills_root": root,
+                "skill_cache_root": root,
+                "credential_source_home": root,
+                "monitor_endpoint": root
+            },
+            "repo_dir": root,
+            "harness_tables": [],
+            "persona_uids": {},
+            "core_uid": null,
+            "same_uid_execution_enabled": false,
+            "discovery_concurrency": 1,
+            "launch_quota_max_age_secs": 3600,
+            "job_timeout_secs": {},
+            "gate_timeout_secs": 1,
+            "straggler_grace_secs": 1,
+            "kill_grace_secs": 1,
+            "retention_secs": 1,
+            "tick_interval_ms": 10,
+            "worktree_capacity": 1,
+            "job_git_identity": ["CLI Test", "cli-test@example.invalid"],
+            "powershell_bin": "pwsh",
+            "inherited_env": {},
+            "toolchain_executables": {}
+        });
+        fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+
+        let mut stdout = Cursor::new(Vec::new());
+        let mut stderr = Cursor::new(Vec::new());
+        let code = run_with_output(
+            [
+                OsString::from("--config"),
+                config_path.into_os_string(),
+                OsString::from("m4"),
+                OsString::from("drain"),
+                OsString::from("--wait"),
+                OsString::from("--timeout"),
+                OsString::from("0"),
+            ],
+            None,
+            BTreeMap::new(),
+            &mut stdout,
+            &mut stderr,
+        );
+
+        let stderr = String::from_utf8(stderr.into_inner()).unwrap();
+        assert_eq!(code, 5, "{stderr}");
+        assert!(stderr.contains("排空逾時"));
+        assert!(stderr.contains("drain-entry-job@1"), "{stderr}");
     }
 }

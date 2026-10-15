@@ -6,8 +6,11 @@ use thala_domain::budget::{
     Budget, BudgetOwner, BudgetScope, LedgerEntry, LedgerKind, SettlementKey, Units, UsageRecord,
     UsageSourceKind,
 };
+use thala_domain::candidate::{Candidate, CandidateIdentity, CandidateOrigin, Lineage};
 use thala_domain::decision::{AnswerRecord, AnswerRequest, DecisionOrigin};
-use thala_domain::ids::{BudgetId, LedgerEntryId, Seq, ShipCandidateId};
+use thala_domain::ids::{
+    BudgetId, CommitId, LedgerEntryId, Seq, ShipCandidateId, TreeId, WorkDiffId,
+};
 use thala_domain::job::{JobIsolation, JobOutcome, JobResult, JobResultBinding, RuntimeEnvelope};
 use thala_domain::projection::SubmitRecord;
 use thala_domain::release::{DispatchGateReason, ReleaseRequestKind, ReleaseRequestRecord};
@@ -17,6 +20,7 @@ use thala_store::facts::{load_claim_facts, load_claim_facts_with_runtime, load_d
 use thala_store::write::{
     advance_release_promotion, begin_launch, begin_launch_with_uid_pool, cancel_claim,
     clear_launch_pending, dispatch_job, dispatch_job_with_api_budget, harvest_job_result,
+    harvest_job_result_with_capability_before_commit_and_touched_paths_and_usage,
     harvest_job_result_with_usage, insert_authorization_version, insert_budget,
     insert_release_promotion, insert_release_request, insert_snapshot, insert_spec, launch_job,
     record_job_usage, request_answer, set_dispatch_gate, set_dispatch_gate_checked, submit_claim,
@@ -770,6 +774,36 @@ fn s12_api_launch_harvest_usage_settlement_and_release_are_one_transaction() {
             .unwrap(),
         6
     );
+    let mut conflicting = observed.clone();
+    conflicting.input_tokens += 1;
+    assert!(matches!(
+        harvest_job_result_with_usage(&connection, &successful_harvest, Some(&conflicting), 22),
+        Err(thala_store::connection::StoreError::InvalidData(_))
+    ));
+    let mut conflicting = observed.clone();
+    conflicting.source = UsageSourceKind::HarnessEvents;
+    assert!(matches!(
+        harvest_job_result_with_usage(&connection, &successful_harvest, Some(&conflicting), 23),
+        Err(thala_store::connection::StoreError::InvalidData(_))
+    ));
+    let mut conflicting = observed.clone();
+    conflicting.agent_model.model.push_str("-different");
+    assert!(matches!(
+        harvest_job_result_with_usage(&connection, &successful_harvest, Some(&conflicting), 24),
+        Err(thala_store::connection::StoreError::InvalidData(_))
+    ));
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT count(*) FROM budget_ledger
+                 WHERE budget_id = 'api:pi:p:v1' AND reservation_id = 'api:api-settle-ok:1'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+        6,
+        "conflicting replays must not settle the API reservation again"
+    );
 
     let unobservable = pi_dispatch_record(&facts, &claim_budget, "api-settle-unobserved");
     dispatch_job_with_api_budget(
@@ -855,6 +889,290 @@ fn s12_api_launch_harvest_usage_settlement_and_release_are_one_transaction() {
         thala_store::facts::load_api_budget_remaining_by_profile(&connection).unwrap()["p"],
         Units(55)
     );
+}
+
+#[test]
+fn s12_api_harvest_preserves_pre_recorded_usage_settlement_amounts() {
+    let (connection, facts, claim_budget) = seeded_m3(4);
+    insert_budget(&connection, &api_budget("p", 1, 100)).unwrap();
+    let record = pi_dispatch_record(&facts, &claim_budget, "api-usage-pre-recorded");
+    dispatch_job_with_api_budget(&connection, &record, 8, 10, Some("p"), Some(Units(100))).unwrap();
+    let harvest = launched_record(
+        &connection,
+        &record,
+        &claim_budget,
+        "runtime-api-usage-pre-recorded",
+        10,
+        0,
+    );
+    let usage = UsageRecord {
+        job: record.job.r#ref.clone(),
+        agent_model: record.job.agent_model.clone(),
+        source: UsageSourceKind::ApiResponse,
+        input_tokens: 25_000,
+        output_tokens: 0,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        cost_micros: None,
+    };
+
+    record_job_usage(&connection, &usage, Units(1), Units(2)).unwrap();
+    assert!(matches!(
+        harvest_job_result_with_usage(&connection, &harvest, Some(&usage), 20).unwrap(),
+        HarvestOutcome::Collected(_)
+    ));
+
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT settled_units, overrun_units FROM job_usage
+                 WHERE job_id = 'api-usage-pre-recorded' AND attempt = 1",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .unwrap(),
+        (1, 2),
+        "harvest reuses immutable usage settlement columns"
+    );
+    let api_settlement: Vec<(String, i64)> = connection
+        .prepare(
+            "SELECT kind, amount FROM budget_ledger
+             WHERE budget_id = 'api:pi:p:v1' AND reservation_id = 'api:api-usage-pre-recorded:1'
+               AND kind IN ('usage', 'settle', 'release') ORDER BY seq",
+        )
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        api_settlement,
+        vec![
+            ("usage".into(), 25),
+            ("settle".into(), 25),
+            ("release".into(), 75),
+        ]
+    );
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT count(*) FROM budget_ledger
+                 WHERE budget_id = 'api:pi:p:v1' AND reservation_id = 'api:api-usage-pre-recorded:1'
+                   AND kind = 'settle' AND amount = 25",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+        1,
+        "the API ledger still settles from observed tokens"
+    );
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT state, terminal_collected FROM jobs
+                 WHERE job_id = 'api-usage-pre-recorded' AND attempt = 1",
+                [],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
+            )
+            .unwrap(),
+        ("terminal".into(), true)
+    );
+}
+
+#[test]
+fn s12_non_api_harvest_without_usage_records_unobservable_usage() {
+    let (connection, facts, budget) = seeded_m3(2);
+    let mut record = dispatch_record(&facts, &budget, "non-api-unobservable-usage", 1);
+    record.estimate.amount = Units(1);
+    record.reserve.amount = Units(1);
+    dispatch_job(&connection, &record, 8, 10).unwrap();
+    let harvest = launched_record(
+        &connection,
+        &record,
+        &budget,
+        "runtime-non-api-unobservable",
+        1,
+        0,
+    );
+
+    harvest_job_result(&connection, &harvest, 20).unwrap();
+
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT source, input_tokens, output_tokens, settled_units, overrun_units
+                 FROM job_usage WHERE job_id = 'non-api-unobservable-usage' AND attempt = 1",
+                [],
+                |row| Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                )),
+            )
+            .unwrap(),
+        ("unobservable".into(), 0, 0, 1, 0)
+    );
+}
+
+#[test]
+fn s12_observable_api_harvest_keeps_candidate_paths_and_rolls_back_as_one_transaction() {
+    for fail_api_usage in [false, true] {
+        let (connection, facts, claim_budget) = seeded_m3(4);
+        insert_budget(&connection, &api_budget("p", 1, 100)).unwrap();
+        let name = if fail_api_usage {
+            "observable-api-harvest-rollback"
+        } else {
+            "observable-api-harvest"
+        };
+        let record = pi_dispatch_record(&facts, &claim_budget, name);
+        dispatch_job_with_api_budget(&connection, &record, 8, 10, Some("p"), Some(Units(100)))
+            .unwrap();
+        let mut harvest = launched_record(
+            &connection,
+            &record,
+            &claim_budget,
+            "runtime-observable-api-harvest",
+            10,
+            0,
+        );
+        let candidate = Candidate::new(
+            facts.claim.id.clone(),
+            CandidateIdentity::Git {
+                tree: TreeId::from(format!("{name}-tree")),
+                base: CommitId::from("observable-api-base"),
+                work_diff: WorkDiffId::from(format!("{name}-diff")),
+            },
+            facts.spec.version,
+            Lineage {
+                parent: None,
+                origin: CandidateOrigin::JobOutput(record.job.r#ref.clone()),
+            },
+            None,
+        );
+        let paths = std::collections::BTreeSet::from(["src/observed.rs".to_owned()]);
+        let capability = SnapshotBody::AgentCapability {
+            available: facts.authorization.allowed_agent_models.clone(),
+            discovered: Vec::new(),
+        };
+        let usage = UsageRecord {
+            job: record.job.r#ref.clone(),
+            agent_model: record.job.agent_model.clone(),
+            source: UsageSourceKind::ApiResponse,
+            input_tokens: 4_000,
+            output_tokens: 3_000,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            cost_micros: Some(9),
+        };
+        harvest.candidate = Some(candidate.clone());
+        if fail_api_usage {
+            connection
+                .execute_batch(
+                    "CREATE TRIGGER fail_observable_api_usage BEFORE INSERT ON budget_ledger
+                     WHEN NEW.budget_id = 'api:pi:p:v1' AND NEW.kind = 'usage'
+                     BEGIN SELECT RAISE(ABORT, 'forced observable API settlement failure'); END;",
+                )
+                .unwrap();
+        }
+        let hook_called = std::cell::Cell::new(false);
+        let result = harvest_job_result_with_capability_before_commit_and_touched_paths_and_usage(
+            &connection,
+            &harvest,
+            Some(&capability),
+            Some(paths.clone()),
+            Some(&usage),
+            20,
+            || hook_called.set(true),
+        );
+
+        if fail_api_usage {
+            assert!(result.is_err());
+            assert!(
+                !hook_called.get(),
+                "failed transaction must not reach its commit hook"
+            );
+            assert_eq!(
+                connection
+                    .query_row(
+                        "SELECT state, terminal_collected FROM jobs WHERE job_id = ?1 AND attempt = 1",
+                        [name],
+                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
+                    )
+                    .unwrap(),
+                ("launched".into(), false)
+            );
+            for table in ["job_results", "job_usage"] {
+                let count: i64 = connection
+                    .query_row(
+                        &format!("SELECT count(*) FROM {table} WHERE job_id = ?1"),
+                        [name],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(count, 0, "{table} writes roll back with API settlement");
+            }
+            assert_eq!(
+                connection
+                    .query_row(
+                        "SELECT count(*) FROM candidates WHERE candidate_id = ?1",
+                        [candidate.id.as_ref()],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .unwrap(),
+                0,
+                "candidate and changed-path writes roll back with API settlement"
+            );
+            assert_eq!(
+                connection
+                    .query_row(
+                        "SELECT count(*) FROM budget_ledger
+                         WHERE budget_id = ?1 AND reservation_id = ?2
+                           AND kind IN ('settle','release')",
+                        [claim_budget.id.as_ref(), record.job.reservation.as_ref()],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .unwrap(),
+                0,
+                "claim budget settlement also rolls back"
+            );
+            assert_eq!(
+                connection
+                    .query_row(
+                        "SELECT count(*) FROM budget_ledger WHERE budget_id = 'api:pi:p:v1'
+                           AND reservation_id = ?1 AND kind IN ('usage','settle','release')",
+                        [format!("api:{name}:1")],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .unwrap(),
+                0
+            );
+        } else {
+            assert!(matches!(result.unwrap(), HarvestOutcome::Collected(_)));
+            assert!(
+                hook_called.get(),
+                "the caller hook runs before successful commit"
+            );
+            let stored_paths: String = connection
+                .query_row(
+                    "SELECT touched_paths_json FROM candidates WHERE candidate_id = ?1",
+                    [candidate.id.as_ref()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                serde_json::from_str::<std::collections::BTreeSet<String>>(&stored_paths).unwrap(),
+                paths
+            );
+            assert_eq!(
+                thala_store::facts::load_job_usage(&connection, &record.job.r#ref)
+                    .unwrap()
+                    .unwrap(),
+                usage
+            );
+        }
+    }
 }
 
 #[test]

@@ -4838,6 +4838,34 @@ fn sqlite_units(value: u64, label: &str) -> Result<i64, StoreError> {
         .map_err(|_| StoreError::InvalidData(format!("{label} 超出 SQLite INTEGER 範圍")))
 }
 
+fn load_job_usage_settlement_tx(
+    tx: &Transaction<'_>,
+    job: &thala_domain::job::JobRef,
+) -> Result<Option<(thala_domain::budget::Units, thala_domain::budget::Units)>, StoreError> {
+    let amounts: Option<(i64, i64)> = tx
+        .query_row(
+            "SELECT settled_units, overrun_units FROM job_usage
+             WHERE job_id = ?1 AND attempt = ?2",
+            params![job.job.as_ref(), job.attempt],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    amounts
+        .map(|(settled, overrun)| {
+            let settled = u64::try_from(settled).map_err(|_| {
+                StoreError::InvalidData("job usage settled_units 不是非負整數".into())
+            })?;
+            let overrun = u64::try_from(overrun).map_err(|_| {
+                StoreError::InvalidData("job usage overrun_units 不是非負整數".into())
+            })?;
+            Ok((
+                thala_domain::budget::Units(settled),
+                thala_domain::budget::Units(overrun),
+            ))
+        })
+        .transpose()
+}
+
 fn release_subscription_reservation_tx(
     tx: &Transaction<'_>,
     job: &JobRef,
@@ -6482,7 +6510,7 @@ where
     )
 }
 
-fn harvest_job_result_with_capability_before_commit_and_touched_paths_and_usage<F>(
+pub fn harvest_job_result_with_capability_before_commit_and_touched_paths_and_usage<F>(
     connection: &rusqlite::Connection,
     record: &HarvestRecord,
     capability: Option<&SnapshotBody>,
@@ -6509,6 +6537,19 @@ where
             stored.state,
             thala_domain::job::JobState::Terminal { collected: true }
         ) {
+            if let Some(replayed_usage) = usage {
+                let persisted_usage =
+                    crate::facts::load_job_usage(tx, &record.job)?.ok_or_else(|| {
+                        StoreError::InvalidData(
+                            "已收取的 job 缺少持久化 usage，無法驗證 harvest 重放".into(),
+                        )
+                    })?;
+                if replayed_usage != &persisted_usage {
+                    return Err(StoreError::InvalidData(
+                        "harvest usage 重放內容與已收取值不同".into(),
+                    ));
+                }
+            }
             return Ok(HarvestOutcome::AlreadyCollected);
         }
         if !matches!(stored.state, thala_domain::job::JobState::Launched(_)) {
@@ -6681,15 +6722,17 @@ where
 
         let api_settlement = settle_api_reservation_tx(tx, &claim, &record.job, &usage)?;
         if api_settlement.is_none() {
-            record_job_usage_tx(
-                tx,
-                &usage,
-                record
-                    .settle
-                    .as_ref()
-                    .map_or(thala_domain::budget::Units(0), |entry| entry.amount),
-                thala_domain::budget::Units(0),
-            )?;
+            let (settled_units, overrun_units) = load_job_usage_settlement_tx(tx, &record.job)?
+                .unwrap_or_else(|| {
+                    (
+                        record
+                            .settle
+                            .as_ref()
+                            .map_or(thala_domain::budget::Units(0), |entry| entry.amount),
+                        thala_domain::budget::Units(0),
+                    )
+                });
+            record_job_usage_tx(tx, &usage, settled_units, overrun_units)?;
         }
 
         if let Some(quota) = &record.quota {
@@ -6823,7 +6866,9 @@ fn settle_api_reservation_tx(
     ledger_apply(&budget, &current_history, &release)
         .map_err(|error| ledger_store_error("API Release", error))?;
     insert_ledger_entry_tx(tx, &release)?;
-    record_job_usage_tx(tx, usage, outcome.settle, outcome.overrun)?;
+    let (settled_units, overrun_units) =
+        load_job_usage_settlement_tx(tx, job)?.unwrap_or((outcome.settle, outcome.overrun));
+    record_job_usage_tx(tx, usage, settled_units, overrun_units)?;
     Ok(Some(outcome))
 }
 

@@ -96,6 +96,8 @@ mod tests {
         epoch: &str,
         created_unix: i64,
     ) {
+        // `daemon_calls_only_runtime_writer_entry_points` statically restricts the runtime
+        // instance writer to bin/thala-daemon.rs, so this unit fixture seeds SQL directly.
         let transaction = connection.unchecked_transaction().unwrap();
         let created_seq: i64 = transaction
             .query_row(

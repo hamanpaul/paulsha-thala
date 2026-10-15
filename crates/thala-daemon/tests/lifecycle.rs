@@ -2428,6 +2428,7 @@ fn s17c_8_windows_boot_epoch_stable_within_boot() {
 
     let runtime = common::TestRuntime::new().unwrap();
     let config = daemon_config(&runtime);
+    common::initialize_test_store(&config).unwrap();
     let config_path = runtime.root.path().join("daemon-boot-epoch-config.json");
     fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_thala-daemon"));

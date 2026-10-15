@@ -110,6 +110,7 @@ fn s11_6_daemon_refuses_root_mode_when_db_owner_mismatch() {
     let runtime = common::TestRuntime::new_root_mode().unwrap();
     let config = common::daemon_config(&runtime).unwrap();
     let database = Path::new(&runtime.paths.state_db);
+    fs::File::create_new(database).expect("pre-create root-owned database fixture");
     let connection = thala_store::connection::open_path(database).unwrap();
     drop(connection);
     assert_eq!(

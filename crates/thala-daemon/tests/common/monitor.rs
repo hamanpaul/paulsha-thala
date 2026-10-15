@@ -43,12 +43,23 @@ pub struct Fixture {
 impl Fixture {
     pub fn new() -> Self {
         let runtime = TestRuntime::new().expect("create isolated test runtime");
+        fs::File::create_new(runtime_db(&runtime))
+            .expect("pre-create fixture state database before open_path");
         Self::with_runtime(runtime)
     }
 
     #[cfg(unix)]
     pub fn new_root_mode() -> Self {
         let runtime = TestRuntime::new_root_mode().expect("create isolated root-mode runtime");
+        let database = runtime_db(&runtime);
+        fs::File::create_new(database)
+            .expect("pre-create root-mode fixture state database before open_path");
+        std::os::unix::fs::chown(
+            database,
+            Some(super::TEST_CORE_UID),
+            Some(super::TEST_CORE_GID),
+        )
+        .expect("assign root-mode fixture database to Core UID");
         Self::with_runtime(runtime)
     }
 

@@ -41,9 +41,8 @@ jobs:
           fi
       - name: Setup Rust
         run: |
-          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
-          rustup default stable
-          rustup target add x86_64-pc-windows-gnu
+          # 依 rust-toolchain.toml（1.96.1；含 rustfmt、clippy、windows target）安裝；不得使用 stable。
+          rustup toolchain install
           echo "RUSTUP_HOME=$(rustup show home)" >> "$GITHUB_ENV"
       - name: Install mingw (windows cross-check 需要 rusqlite bundled 的 C 編譯器)
         run: |
@@ -252,8 +251,8 @@ jobs:
           fi
       - name: Setup Rust
         run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
+          # 依 rust-toolchain.toml（1.96.1）安裝；不得使用 stable。
+          rustup toolchain install
       - name: PowerShell 版本 (>= 7.4)
         shell: pwsh
         run: |

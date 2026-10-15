@@ -1454,6 +1454,12 @@ fn run_git_operation_with_state(
         }
         _ => return Ok(()),
     };
+    // M4 §13.5／D-27：ReleaseSwitch 期間不產生 git 效果。閘門必須在 intent 持久化之前檢查：
+    // 對帳路徑只觀察 ref、不重新執行 intent，且會在寬限期後把未執行的 intent 記成失敗；
+    // 閘門關閉時不寫 intent，下一輪 tick 由推導重新產生同一個 intent。
+    if !crate::gates::git_effects_open(connection)? {
+        return Ok(());
+    }
     if operation.kind == GitOperationKind::CreateCandidateRef {
         crate::crash_point::crash_point(
             crate::crash_point::CrashPoint::CoreCandidateAcceptedBeforeRefIntent,
@@ -1463,10 +1469,6 @@ fn run_git_operation_with_state(
         record_git_operation_requested(path, &operation.id, unix_now())?;
     }
     thala_store::write::insert_git_operation(connection, &operation).map_err(store_error)?;
-    // M4 §13.5／D-27：git 效果在 ReleaseSwitch 期間保留；intent 已持久化，閘門關閉時由對帳路徑稍後執行。
-    if !crate::gates::git_effects_open(connection)? {
-        return Ok(());
-    }
     if let Ok(result) = git.execute(&operation) {
         if operation.kind == GitOperationKind::CreateCandidateRef
             && matches!(

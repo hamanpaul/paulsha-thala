@@ -83,7 +83,9 @@ mod m4_d23_tests {
     use crate::job::{Job, JobState, Shell};
     use crate::judgment::QualificationKey;
     use crate::ports::{DeterministicFallback, JudgmentPort};
-    use crate::resource::{fallback_trace, SubscriptionAvailability};
+    use crate::resource::{
+        fallback_trace, SubscriptionAvailability, SubscriptionReservationRecord,
+    };
     use proptest::prelude::*;
     use std::cell::Cell;
     use thala_testkit::builders::ClaimFactsBuilder;
@@ -124,6 +126,8 @@ mod m4_d23_tests {
             five_hour_reset_unix: None,
             observed_unix: None,
             valid_until_unix: None,
+            weekly_observed_unix: None,
+            five_hour_observed_unix: None,
         }];
         facts
     }
@@ -505,6 +509,8 @@ mod m4_d23_tests {
                 five_hour_reset_unix: None,
                 observed_unix: None,
                 valid_until_unix: None,
+                weekly_observed_unix: None,
+                five_hour_observed_unix: None,
             },
             SubscriptionAvailability {
                 subscription: "pi-sub".into(),
@@ -518,6 +524,8 @@ mod m4_d23_tests {
                 five_hour_reset_unix: None,
                 observed_unix: None,
                 valid_until_unix: None,
+                weekly_observed_unix: None,
+                five_hour_observed_unix: None,
             },
         ]
         .into();
@@ -634,8 +642,14 @@ mod m4_d23_tests {
             quota in 0u8..=100,
             five_hour_exhausted in any::<bool>(),
             waiting in any::<bool>(),
+            credential_ok in any::<bool>(),
+            cli_present in any::<bool>(),
+            reservation_count in 0usize..=3,
+            reservation_quota_pct in 0u8..=100,
+            reservation_slot in any::<bool>(),
+            reservation_released in any::<bool>(),
             api_allowed in any::<bool>(),
-            budget in 0u64..=1,
+            budget in 0u64..=500,
         ) {
             let codex = model("codex", "codex-model");
             let pi = model("pi", "api-model");
@@ -649,9 +663,24 @@ mod m4_d23_tests {
                 facts.resources.subscriptions[0].weekly_remaining_pct = Some(quota);
                 facts.resources.subscriptions[0].five_hour_exhausted = five_hour_exhausted;
                 facts.resources.subscriptions[0].rate_limited_retry_after_secs = waiting.then_some(30);
+                facts.resources.subscriptions[0].credential_ok = credential_ok;
+                facts.resources.subscriptions[0].cli_present = cli_present;
             } else {
                 facts.resources.subscriptions.clear();
             }
+            facts.resources.subscription_reservations = (0..reservation_count)
+                .map(|index| SubscriptionReservationRecord {
+                    subscription: "codex-sub".into(),
+                    job: JobRef {
+                        job: JobId::from(format!("reservation-{index}")),
+                        attempt: 1,
+                    },
+                    slot: reservation_slot,
+                    quota_pct: reservation_quota_pct,
+                    reserved_seq: Seq(index as u64 + 1),
+                    released_seq: reservation_released.then_some(Seq(index as u64 + 10)),
+                })
+                .collect();
 
             let scheduled = authorize_and_schedule(&facts, ProduceReason::Initial);
             let derived = scheduled.scheduled.iter().find_map(|item| match item {
@@ -665,7 +694,7 @@ mod m4_d23_tests {
                 Units(100),
             );
             prop_assert_eq!(trace.selected.clone(), derived);
-            if waiting && has_snapshot {
+            if waiting && has_snapshot && credential_ok && cli_present {
                 prop_assert!(trace.selected.is_none());
                 prop_assert!(!trace.entered_api);
             }
@@ -7034,6 +7063,8 @@ mod wp15_resource_tests {
             five_hour_reset_unix: None,
             observed_unix: None,
             valid_until_unix: None,
+            weekly_observed_unix: None,
+            five_hour_observed_unix: None,
         }];
         facts.resources.running_jobs_per_subscription = BTreeMap::from([("codex".into(), 1)]);
         facts.resources.workspace_capacity = 10;

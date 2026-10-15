@@ -458,6 +458,8 @@ fn c6_missing_cli_marks_doctor_other_harness_continues() {
                 cli_present,
                 observed_unix: Some(observed_unix),
                 valid_until_unix,
+                weekly_observed_unix: None,
+                five_hour_observed_unix: None,
             }),
             observed_unix,
         )

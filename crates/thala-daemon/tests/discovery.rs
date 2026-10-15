@@ -1838,6 +1838,8 @@ fn quota(
         five_hour_reset_unix: None,
         observed_unix: Some(observed_unix),
         valid_until_unix: Some(valid_until_unix),
+        weekly_observed_unix: None,
+        five_hour_observed_unix: None,
     }
 }
 

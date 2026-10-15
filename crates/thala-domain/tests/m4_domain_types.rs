@@ -372,6 +372,8 @@ fn subscription(name: &str, remaining: Option<u8>) -> SubscriptionAvailability {
         five_hour_reset_unix: None,
         observed_unix: None,
         valid_until_unix: None,
+        weekly_observed_unix: None,
+        five_hour_observed_unix: None,
     }
 }
 
@@ -505,6 +507,94 @@ fn five_hour_window_without_usage_preserves_existing_observation_until_reset() {
     assert!(merged.five_hour_exhausted);
     assert_eq!(merged.five_hour_reset_unix, Some(10_000));
     assert_eq!(merged.weekly_remaining_pct, Some(40));
+}
+
+#[test]
+fn five_hour_expiry_does_not_clear_weekly_observation() {
+    for remaining in [Some(5), Some(40)] {
+        let mut previous = subscription("s1", remaining);
+        previous.weekly_reset_unix = Some(100_000);
+        previous.five_hour_exhausted = true;
+        previous.five_hour_reset_unix = Some(1_000);
+        previous.observed_unix = Some(100);
+        // The old shared deadline is the five-hour reset; it must not expire weekly.
+        previous.valid_until_unix = Some(1_000);
+        previous.weekly_observed_unix = Some(100);
+        previous.five_hour_observed_unix = Some(100);
+
+        let merged = merge_quota_windows(&previous, &[], 1_500, 21_600);
+
+        assert_eq!(merged.weekly_remaining_pct, remaining);
+        assert!(!merged.five_hour_exhausted);
+        assert_eq!(merged.observed_unix, Some(100));
+        assert_eq!(merged.valid_until_unix, Some(1_000));
+    }
+}
+
+#[test]
+fn five_hour_recovery_does_not_change_weekly_observation() {
+    let mut previous = subscription("s1", Some(40));
+    previous.weekly_reset_unix = Some(100_000);
+    previous.five_hour_exhausted = true;
+    previous.five_hour_reset_unix = Some(1_000);
+    previous.observed_unix = Some(100);
+    previous.valid_until_unix = Some(1_000);
+    previous.weekly_observed_unix = Some(100);
+    previous.five_hour_observed_unix = Some(100);
+    let recovery = QuotaWindowRecord {
+        window: QuotaWindowKind::FiveHour,
+        used_pct: Some(50),
+        resets_at_unix: Some(12_000),
+        source: QuotaSourceKind::RealJobEvent,
+        observed_unix: 200,
+    };
+
+    let merged = merge_quota_windows(&previous, &[recovery], 1_500, 21_600);
+
+    assert_eq!(merged.weekly_remaining_pct, Some(40));
+    assert!(!merged.five_hour_exhausted);
+}
+
+#[test]
+fn older_quota_event_does_not_replace_newer_window_observation() {
+    let mut previous = subscription("s1", Some(40));
+    previous.weekly_reset_unix = Some(10_000);
+    previous.observed_unix = Some(300);
+    previous.valid_until_unix = Some(10_000);
+    previous.weekly_observed_unix = Some(300);
+    let old_weekly = QuotaWindowRecord {
+        window: QuotaWindowKind::Weekly,
+        used_pct: Some(95),
+        resets_at_unix: Some(5_000),
+        source: QuotaSourceKind::RealJobEvent,
+        observed_unix: 200,
+    };
+
+    let merged = merge_quota_windows(&previous, &[old_weekly], 400, 21_600);
+
+    assert_eq!(merged.weekly_remaining_pct, Some(40));
+    assert_eq!(merged.weekly_reset_unix, Some(10_000));
+    assert_eq!(merged.weekly_observed_unix, Some(300));
+}
+
+#[test]
+fn five_hour_event_without_usage_does_not_extend_exhaustion() {
+    let mut previous = subscription("s1", None);
+    previous.five_hour_exhausted = true;
+    previous.observed_unix = Some(100);
+    previous.five_hour_observed_unix = Some(100);
+    let no_usage = QuotaWindowRecord {
+        window: QuotaWindowKind::FiveHour,
+        used_pct: None,
+        resets_at_unix: None,
+        source: QuotaSourceKind::RealJobEvent,
+        observed_unix: 3_500,
+    };
+
+    let merged = merge_quota_windows(&previous, &[no_usage], 3_800, 21_600);
+
+    assert!(!merged.five_hour_exhausted);
+    assert_eq!(merged.five_hour_observed_unix, Some(100));
 }
 
 #[test]

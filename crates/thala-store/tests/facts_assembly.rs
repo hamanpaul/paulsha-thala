@@ -1391,6 +1391,8 @@ fn quota_snapshots_keep_each_agent_model_for_a_shared_harness() {
         five_hour_reset_unix: None,
         observed_unix: None,
         valid_until_unix: None,
+        weekly_observed_unix: None,
+        five_hour_observed_unix: None,
     };
     astra_facts.snapshots.insert(
         SnapshotKind::Quota,
@@ -1446,6 +1448,8 @@ fn quota_snapshots_keep_each_agent_model_for_a_shared_harness() {
         five_hour_reset_unix: None,
         observed_unix: None,
         valid_until_unix: None,
+        weekly_observed_unix: None,
+        five_hour_observed_unix: None,
     };
     luna_facts.snapshots.insert(
         SnapshotKind::Quota,

@@ -1894,6 +1894,31 @@ pub fn load_open_claims(connection: &Connection) -> Result<Vec<Claim>, StoreErro
         .collect()
 }
 
+/// Whether a non-isolated `GitTargetTip` snapshot for the claim's repo and target branch exists.
+/// Snapshots are keyed by kind only, so the body decides which branch a row belongs to.
+pub fn has_git_target_tip(connection: &Connection, claim: &Claim) -> Result<bool, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT s.snapshot_id FROM snapshots s
+         WHERE s.kind = 'git_target_tip' AND NOT EXISTS (
+           SELECT 1 FROM isolated_snapshots i WHERE i.snapshot_id = s.snapshot_id
+         )",
+    )?;
+    let ids = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(statement);
+    for id in ids {
+        let snapshot = load_snapshot(connection, &SnapshotId::from(id.clone()))
+            .map_err(|error| StoreError::InvalidData(format!("snapshot {id} 無法載入：{error}")))?;
+        if let SnapshotBody::GitTargetTip(target) = snapshot.body {
+            if target.repo == claim.repo && target.branch == claim.target_branch {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Launch candidates include only current Ready rows.
 pub fn load_launchable_jobs(connection: &Connection) -> Result<Vec<Job>, StoreError> {
     load_jobs_by_state(connection, "state = 'ready' AND is_current = 1")

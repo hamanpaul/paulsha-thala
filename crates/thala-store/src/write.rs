@@ -5059,9 +5059,11 @@ fn insert_snapshot_if_changed_tx(
         thala_domain::snapshot::SnapshotKind::AgentCapability
             | thala_domain::snapshot::SnapshotKind::Quota
             | thala_domain::snapshot::SnapshotKind::SkillList
+            | thala_domain::snapshot::SnapshotKind::GitTargetTip
     ) {
         return Err(StoreError::InvalidData(
-            "insert_snapshot_if_changed 只接受 agent capability、quota、skill list".into(),
+            "insert_snapshot_if_changed 只接受 agent capability、quota、skill list、git target tip"
+                .into(),
         ));
     }
     Snapshot::new(kind, Seq(0), body.clone())

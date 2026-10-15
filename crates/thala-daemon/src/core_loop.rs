@@ -373,6 +373,11 @@ fn run_tick(
         if stop_requested(&config.paths.state_dir) {
             return Ok(());
         }
+        // The target-tip seed must precede every loader of this claim's facts (bootstrap_gates
+        // included), or a fresh claim fails before its first tick.
+        if let Err(error) = seed_missing_target_tip(connection, git, claim, now) {
+            eprintln!("目標分支觀測失敗，claim {} 維持受阻：{error}", claim.id);
+        }
         if let Err(error) = bootstrap_gates(connection, git, &claim.id) {
             eprintln!("gate bootstrap failed for {}: {error}", claim.id);
         }
@@ -2281,6 +2286,44 @@ fn bootstrap_gates(
         }
     }
     Ok(())
+}
+
+/// Creates the first `GitTargetTip` snapshot for an open claim whose repo and target branch have
+/// none. Production had no other writer, so a freshly submitted claim could never load its facts
+/// (m1 §6.2-3: the live tip is authority, the snapshot is only a hint). Existing snapshots are left
+/// alone; their update stays on the merge path.
+fn seed_missing_target_tip(
+    connection: &Connection,
+    git: &GitCli,
+    claim: &thala_domain::claim::Claim,
+    now: u64,
+) -> io::Result<()> {
+    if thala_store::facts::has_git_target_tip(connection, claim).map_err(store_error)? {
+        return Ok(());
+    }
+    let commit = thala_domain::ports::GitHistoryPort::tip(git, &claim.repo, &claim.target_branch);
+    if commit.as_ref().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "目標分支不存在於 repo：{}/{}",
+                claim.repo, claim.target_branch
+            ),
+        ));
+    }
+    let body = SnapshotBody::GitTargetTip(TargetTip {
+        repo: claim.repo.clone(),
+        branch: claim.target_branch.clone(),
+        commit,
+    });
+    thala_store::write::insert_snapshot_if_changed(
+        connection,
+        SnapshotKind::GitTargetTip,
+        body,
+        now,
+    )
+    .map(|_| ())
+    .map_err(store_error)
 }
 
 fn scan_skills(

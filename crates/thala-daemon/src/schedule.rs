@@ -11,7 +11,7 @@ pub fn tick(connection: &Connection) -> io::Result<()> {
     crate::disk::tick()?;
     crate::retention::tick()?;
     crate::storage_fault::probe_tick()?;
-    crate::container::probe_tick()?;
+    crate::container::probe_tick(connection)?;
     crate::uid_lease::tick(connection)?;
     Ok(())
 }

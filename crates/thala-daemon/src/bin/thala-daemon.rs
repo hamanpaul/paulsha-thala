@@ -145,6 +145,10 @@ struct DaemonReady {
 }
 
 fn main() -> ExitCode {
+    if std::env::args().nth(1).as_deref() == Some("--build-info") {
+        print_build_info();
+        return ExitCode::SUCCESS;
+    }
     if let Err(error) = arm_crash_point_from_environment() {
         eprintln!("daemon error: {error}");
         return ExitCode::FAILURE;
@@ -165,6 +169,32 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+#[cfg(feature = "test-support")]
+#[used]
+static THALA_TEST_SUPPORT_BUILD_MARKER: &[u8; 24] = b"THALA_TEST_SUPPORT_BUILD";
+
+fn print_build_info() {
+    let build_flavor = if cfg!(feature = "test-support") {
+        "test_support"
+    } else {
+        "release"
+    };
+    let source_tree = option_env!("THALA_BUILD_SOURCE_TREE").unwrap_or("unknown");
+    #[cfg(feature = "test-support")]
+    let info = serde_json::json!({
+        "build_flavor": build_flavor,
+        "source_tree": source_tree,
+        "build_marker": std::str::from_utf8(THALA_TEST_SUPPORT_BUILD_MARKER)
+            .expect("build marker is valid UTF-8"),
+    });
+    #[cfg(not(feature = "test-support"))]
+    let info = serde_json::json!({
+        "build_flavor": build_flavor,
+        "source_tree": source_tree,
+    });
+    println!("{info}");
 }
 
 fn run_wrapper_command() -> io::Result<()> {
@@ -219,6 +249,27 @@ fn run_daemon() -> io::Result<()> {
         harness_executables: executables,
         ..config
     };
+    let runtime_instance_id_present =
+        std::env::var_os("THALA_RUNTIME_INSTANCE_ID").is_some_and(|value| !value.is_empty());
+    let mut startup_doctor_entries = Vec::new();
+    if let Err(error) = thala_daemon::container::preflight(&config, runtime_instance_id_present) {
+        startup_doctor_entries.push(thala_domain::projection::DoctorEntry {
+            kind: thala_domain::projection::DoctorKind::UidSeparationUnavailable,
+            claim: None,
+            job: None,
+            detail: format!("container preflight failed: {error}"),
+        });
+        if ensure_state_directory(Path::new(&config.paths.state_dir)).is_ok() {
+            if let Err(write_error) = write_daemon_doctor(
+                &config.paths.state_dir,
+                &startup_doctor_entries,
+                thala_daemon::container::doctor_entry(),
+            ) {
+                eprintln!("container preflight doctor write failed: {write_error}");
+            }
+        }
+        return Err(error);
+    }
     let deadlines = DaemonDeadlines::for_config(&config)?;
 
     ensure_state_directory(Path::new(&config.paths.state_dir))?;
@@ -229,7 +280,6 @@ fn run_daemon() -> io::Result<()> {
     thala_daemon::platform::unix::install_daemon_shutdown_handlers(&ready_cleanup_path)?;
     #[cfg(windows)]
     thala_daemon::platform::windows::install_daemon_shutdown_handler(&ready_cleanup_path)?;
-    thala_daemon::container::preflight()?;
     thala_daemon::volume::check_identity()?;
     thala_daemon::layout::ensure_missing()?;
     let (trust_mode, isolation_ready) = trust_mode(&config);
@@ -250,8 +300,6 @@ fn run_daemon() -> io::Result<()> {
     thala_daemon::cred::initial_sync()?;
     thala_daemon::uid_lease::reconcile(&connection)?;
     thala_daemon::gates::load(&connection)?;
-    let mut startup_doctor_entries = Vec::new();
-
     let (instance_source, epoch) = runtime_epoch()?;
     let previous = load_runtime_instance(&connection).map_err(store_io)?;
     let mut runtime_instance = previous.clone();
@@ -330,7 +378,11 @@ fn run_daemon() -> io::Result<()> {
         Err(detail) => discovery_refusal = Some(discovery_unavailable_entry(&detail)),
     }
     startup_doctor_entries.extend(discovery_refusal.iter().cloned());
-    write_daemon_doctor(&config.paths.state_dir, &startup_doctor_entries)?;
+    write_daemon_doctor(
+        &config.paths.state_dir,
+        &startup_doctor_entries,
+        thala_daemon::container::doctor_entry(),
+    )?;
 
     let mut discovery_records = BTreeMap::new();
     let mut wrapper_children = Vec::new();
@@ -558,7 +610,11 @@ fn run_daemon() -> io::Result<()> {
             }
         }
         doctor_entries.extend(discovery_refusal.iter().cloned());
-        write_daemon_doctor(&config.paths.state_dir, &doctor_entries)?;
+        write_daemon_doctor(
+            &config.paths.state_dir,
+            &doctor_entries,
+            thala_daemon::container::doctor_entry(),
+        )?;
         if shutdown_requested() {
             break;
         }
@@ -711,9 +767,21 @@ fn write_daemon_ready(state_dir: &str, ready: &DaemonReady) -> io::Result<PathBu
 fn write_daemon_doctor(
     state_dir: &str,
     entries: &[thala_domain::projection::DoctorEntry],
+    container_entry: Option<thala_domain::projection::DoctorEntry>,
 ) -> io::Result<()> {
     let path = Path::new(state_dir).join("daemon-doctor.json");
-    thala_daemon::envelope_io::write_json_atomic(&path, &entries)
+    let mut output = entries.to_vec();
+    merge_container_doctor_entry(&mut output, container_entry);
+    thala_daemon::envelope_io::write_json_atomic(&path, &output)
+}
+
+fn merge_container_doctor_entry(
+    entries: &mut Vec<thala_domain::projection::DoctorEntry>,
+    entry: Option<thala_domain::projection::DoctorEntry>,
+) {
+    if let Some(entry) = entry {
+        entries.push(entry);
+    }
 }
 
 /// Queue discovery for `tables` through the refusal-aware entry point. `Err` carries the refusal
@@ -2152,13 +2220,60 @@ mod tests {
     use super::{
         acquire_daemon_lock, monitor_endpoint_for_windows, normalize_monitor_endpoint,
         open_lock_file, parse_crash_point, runtime_epoch_from, should_log_core_lock_transition,
-        try_lock, write_daemon_ready, CoreLockObservation, DaemonDeadlines, DaemonReady,
+        try_lock, write_daemon_doctor, write_daemon_ready, CoreLockObservation, DaemonDeadlines,
+        DaemonReady,
     };
     use std::ffi::OsString;
     use std::fs;
     use thala_daemon::crash_point::CrashPoint;
     use thala_domain::digest::Digest;
     use thala_domain::job::{runtime_instance_for, JobIsolation, RuntimeInstanceSource};
+    use thala_domain::projection::{DoctorEntry, DoctorKind};
+
+    #[test]
+    fn s17c_6_main_loop_doctor_file_keeps_container_warning_across_ticks() {
+        let state_dir = std::env::temp_dir().join(format!(
+            "thala-main-loop-doctor-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&state_dir).unwrap();
+        let unrelated = DoctorEntry {
+            kind: DoctorKind::CoreRestartsExhausted,
+            claim: None,
+            job: None,
+            detail: "Core exceeded the restart limit".to_owned(),
+        };
+        let docker_api = DoctorEntry {
+            kind: DoctorKind::DockerApiReachable,
+            claim: None,
+            job: None,
+            detail: "error: Docker API is reachable".to_owned(),
+        };
+
+        for _ in 0..3 {
+            write_daemon_doctor(
+                state_dir.to_str().unwrap(),
+                std::slice::from_ref(&unrelated),
+                Some(docker_api.clone()),
+            )
+            .unwrap();
+            let bytes = fs::read(state_dir.join("daemon-doctor.json")).unwrap();
+            let decoded: Vec<DoctorEntry> = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(decoded.len(), 2);
+            assert!(decoded.iter().any(|entry| {
+                entry.kind == DoctorKind::DockerApiReachable && entry.detail.starts_with("error:")
+            }));
+            assert!(decoded
+                .iter()
+                .any(|entry| entry.kind == DoctorKind::CoreRestartsExhausted));
+        }
+
+        fs::remove_dir_all(state_dir).unwrap();
+    }
 
     #[test]
     fn monitor_endpoint_uses_state_directory_digest_prefix() {

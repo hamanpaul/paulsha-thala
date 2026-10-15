@@ -1,13 +1,726 @@
-//! 容器模式的啟動檢查與 docker API 週期探測（規格 §5.2 第 2 步、D-12）。WP0b：骨架；實作屬 WP4a-1。
+//! 容器模式的啟動檢查與 docker API 週期探測（規格 §5.2 第 2 步、D-12）。
 
+use crate::config::{DaemonConfig, DeploymentKind};
+use rusqlite::Connection;
 use std::io;
+use std::sync::OnceLock;
 
-/// 啟動序列第 2 步（§5.2）。WP0b：no-op。
-pub fn preflight() -> io::Result<()> {
+#[cfg(any(target_os = "linux", test))]
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+#[cfg(any(target_os = "linux", test))]
+use std::time::Duration;
+#[cfg(target_os = "linux")]
+use std::time::Instant;
+
+static ACTIVE_CONFIG: OnceLock<DaemonConfig> = OnceLock::new();
+
+#[cfg(any(target_os = "linux", test))]
+const CAPABILITY_CHOWN: u64 = 1 << 0;
+#[cfg(any(target_os = "linux", test))]
+const CAPABILITY_DAC_OVERRIDE: u64 = 1 << 1;
+#[cfg(any(target_os = "linux", test))]
+const CAPABILITY_FOWNER: u64 = 1 << 3;
+#[cfg(any(target_os = "linux", test))]
+const CAPABILITY_KILL: u64 = 1 << 5;
+#[cfg(any(target_os = "linux", test))]
+const CAPABILITY_SETGID: u64 = 1 << 6;
+#[cfg(any(target_os = "linux", test))]
+const CAPABILITY_SETUID: u64 = 1 << 7;
+#[cfg(target_os = "linux")]
+const PROBE_DEADLINE: Duration = Duration::from_secs(3);
+#[cfg(target_os = "linux")]
+const CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
+
+#[cfg(any(target_os = "linux", test))]
+fn required_capability_mask() -> u64 {
+    CAPABILITY_CHOWN
+        | CAPABILITY_DAC_OVERRIDE
+        | CAPABILITY_FOWNER
+        | CAPABILITY_KILL
+        | CAPABILITY_SETGID
+        | CAPABILITY_SETUID
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_cap_eff(status: &str) -> io::Result<u64> {
+    let value = status
+        .lines()
+        .find_map(|line| line.strip_prefix("CapEff:"))
+        .map(str::trim)
+        .ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "missing CapEff in proc status")
+        })?;
+    u64::from_str_radix(value, 16).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid CapEff: {error}"),
+        )
+    })
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn has_only_required_capabilities(cap_eff: u64) -> bool {
+    cap_eff == required_capability_mask()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn default_route_gateways(routes: &str) -> Vec<IpAddr> {
+    routes
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let mut fields = line.split_ascii_whitespace();
+            let _interface = fields.next()?;
+            let destination = u32::from_str_radix(fields.next()?, 16).ok()?;
+            let gateway = u32::from_str_radix(fields.next()?, 16).ok()?;
+            let flags = u16::from_str_radix(fields.next()?, 16).ok()?;
+            if destination != 0 || flags & 1 == 0 || gateway == 0 {
+                return None;
+            }
+            Some(IpAddr::V4(Ipv4Addr::from(gateway.to_le_bytes())))
+        })
+        .collect()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn tcp_probe(address: SocketAddr, timeout: Duration) -> bool {
+    TcpStream::connect_timeout(&address, timeout).is_ok()
+}
+
+/// Container startup steps 1–2 (M4 §5.2).
+pub fn preflight(config: &DaemonConfig, runtime_instance_id_present: bool) -> io::Result<()> {
+    let _ = ACTIVE_CONFIG.set(config.clone());
+    if config.deployment != DeploymentKind::Container {
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Err(error) = preflight_linux(config, runtime_instance_id_present) {
+            let detail = error.to_string();
+            eprintln!("container preflight failed: {detail}");
+            return Err(error);
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = runtime_instance_id_present;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "container deployment is supported only on Linux",
+        ))
+    }
+}
+
+/// Periodic Docker API probe called from `schedule::tick`.
+pub fn probe_tick(connection: &Connection) -> io::Result<()> {
+    let Some(config) = ACTIVE_CONFIG.get() else {
+        return Ok(());
+    };
+    if config.deployment != DeploymentKind::Container {
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Err(error) = probe_tick_linux(connection, config) {
+            eprintln!("Docker API probe failed: {error}");
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = connection;
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn preflight_linux(
+    config: &crate::config::DaemonConfig,
+    runtime_instance_id_present: bool,
+) -> io::Result<()> {
+    if std::path::Path::new(&config.paths.job_home_root)
+        .components()
+        .any(|component| component.as_os_str() == ".claude")
+    {
+        return Err(invalid_input(
+            "container job_home_root contains forbidden .claude path component",
+        ));
+    }
+    if config.paths.release_root.trim().is_empty()
+        || config.paths.credential_source_dir.trim().is_empty()
+    {
+        return Err(invalid_input(
+            "container configuration must set release_root and credential_source_dir",
+        ));
+    }
+    std::fs::read("/proc/1/status")
+        .map_err(|error| with_context(error, "/proc/1/status is not readable"))?;
+    check_other_uid_proc_stat()?;
+    for socket in ["/var/run/docker.sock", "/run/docker.sock"] {
+        if path_exists(socket)? {
+            return Err(invalid_input(format!(
+                "Docker API socket must not exist in the container: {socket}"
+            )));
+        }
+    }
+    let status = std::fs::read_to_string("/proc/self/status")
+        .map_err(|error| with_context(error, "/proc/self/status is not readable"))?;
+    let cap_eff = parse_cap_eff(&status)?;
+    if !has_only_required_capabilities(cap_eff) {
+        return Err(invalid_input(format!(
+            "container CapEff must equal the six required capabilities (expected {:#x}, got {cap_eff:#x})",
+            required_capability_mask()
+        )));
+    }
+    check_credential_uid_separation(&config.paths.credential_source_dir)?;
+    check_read_only_rootfs()?;
+    if !runtime_instance_id_present {
+        return Err(invalid_input(
+            "THALA_RUNTIME_INSTANCE_ID was not injected by thala-init",
+        ));
+    }
+    let docker_api_reachable = run_bounded_probe(docker_api_reachable, PROBE_DEADLINE)?;
+    if docker_api_reachable && !config.docker_api_reachable_ack {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Docker API is reachable from this container; close host TCP 2375/2376 or set docker_api_reachable_ack=true",
+        ));
+    }
     Ok(())
 }
 
-/// 主迴圈經 `schedule::tick` 呼叫（docker API 週期探測）。WP0b：no-op。
-pub fn probe_tick() -> io::Result<()> {
+#[cfg(target_os = "linux")]
+fn docker_api_reachable() -> io::Result<bool> {
+    let deadline = Instant::now() + PROBE_DEADLINE;
+    for socket in ["/var/run/docker.sock", "/run/docker.sock"] {
+        if path_exists(socket)? {
+            return Ok(true);
+        }
+    }
+    let routes = std::fs::read_to_string("/proc/net/route")
+        .map_err(|error| with_context(error, "cannot read /proc/net/route"))?;
+    let gateways = default_route_gateways(&routes);
+    if tcp_targets_reachable(&gateways, deadline)? {
+        return Ok(true);
+    }
+    let addresses = resolve_host_docker_internal(deadline)?;
+    if tcp_targets_reachable(&addresses, deadline)? {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_host_docker_internal(deadline: Instant) -> io::Result<Vec<IpAddr>> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    if Instant::now() >= deadline {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "Docker API probe exceeded its deadline before DNS resolution",
+        ));
+    }
+    let mut child = Command::new("/usr/bin/getent")
+        .args(["ahosts", "host.docker.internal"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("getent stdout was not piped"))?;
+    let reader = std::thread::spawn(move || {
+        let mut output = String::new();
+        stdout.read_to_string(&mut output).map(|_| output)
+    });
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = reader.join();
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Docker API probe DNS resolution exceeded its deadline",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let output = reader
+        .join()
+        .map_err(|_| io::Error::other("getent output reader panicked"))??;
+    if !status.success() {
+        return Ok(Vec::new());
+    }
+    let mut addresses = Vec::new();
+    for address in output
+        .lines()
+        .filter_map(|line| line.split_ascii_whitespace().next())
+        .filter_map(|value| value.parse::<IpAddr>().ok())
+    {
+        if !addresses.contains(&address) {
+            addresses.push(address);
+        }
+    }
+    Ok(addresses)
+}
+
+#[cfg(target_os = "linux")]
+fn tcp_targets_reachable(targets: &[IpAddr], deadline: Instant) -> io::Result<bool> {
+    for target in targets {
+        for port in [2375, 2376] {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Docker API probe exceeded its deadline during TCP checks",
+                ));
+            }
+            if tcp_probe(
+                SocketAddr::new(*target, port),
+                remaining.min(CONNECT_TIMEOUT),
+            ) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(target_os = "linux")]
+fn run_bounded_probe<F>(probe: F, timeout: Duration) -> io::Result<bool>
+where
+    F: FnOnce() -> io::Result<bool> + Send + 'static,
+{
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("thala-docker-probe-preflight".to_owned())
+        .spawn(move || {
+            let _ = sender.send(probe());
+        })?;
+    receiver
+        .recv_timeout(timeout)
+        .map_err(|error| match error {
+            std::sync::mpsc::RecvTimeoutError::Timeout => io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Docker API probe exceeded its deadline",
+            ),
+            std::sync::mpsc::RecvTimeoutError::Disconnected => {
+                io::Error::other("Docker API probe worker stopped without a result")
+            }
+        })?
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct ProbeState {
+    last_probe: Option<Instant>,
+    unavailable_count: u8,
+    reachable: Option<bool>,
+    pending: Option<PendingProbe>,
+}
+
+#[cfg(target_os = "linux")]
+struct PendingProbe {
+    started: Instant,
+    receiver: std::sync::mpsc::Receiver<io::Result<bool>>,
+    deadline_reported: bool,
+}
+
+#[cfg(target_os = "linux")]
+static PROBE_STATE: OnceLock<std::sync::Mutex<ProbeState>> = OnceLock::new();
+
+/// The current in-process Docker API doctor item for the daemon loop to merge into its list.
+pub fn doctor_entry() -> Option<thala_domain::projection::DoctorEntry> {
+    let config = ACTIVE_CONFIG.get()?;
+    if config.deployment != DeploymentKind::Container {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let state = PROBE_STATE.get()?.lock().ok()?;
+        docker_api_doctor_entry(state.reachable, config.docker_api_reachable_ack)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn probe_tick_linux(
+    connection: &Connection,
+    config: &crate::config::DaemonConfig,
+) -> io::Result<()> {
+    let probe_state = PROBE_STATE.get_or_init(|| std::sync::Mutex::new(ProbeState::default()));
+    let mut state = probe_state
+        .lock()
+        .map_err(|_| io::Error::other("Docker API probe state lock is poisoned"))?;
+    let gate_value = probe_tick_linux_with_state(
+        config.docker_probe_secs,
+        config.docker_api_reachable_ack,
+        &mut state,
+        docker_api_reachable,
+    )?;
+    drop(state);
+    if let Some(value) = gate_value {
+        crate::gates::set_gate(connection, "DockerApiReachable", value)?;
+    }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn probe_tick_linux_with_state<F>(
+    docker_probe_secs: u64,
+    docker_api_reachable_ack: bool,
+    state: &mut ProbeState,
+    probe: F,
+) -> io::Result<Option<bool>>
+where
+    F: FnOnce() -> io::Result<bool> + Send + 'static,
+{
+    let now = Instant::now();
+    let mut completed = None;
+    if let Some(pending) = state.pending.as_mut() {
+        match pending.receiver.try_recv() {
+            Ok(result) => {
+                completed = Some(result);
+                state.pending = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                state.pending = None;
+                eprintln!("Docker API probe worker exited without a result");
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty)
+                if now.saturating_duration_since(pending.started) >= PROBE_DEADLINE
+                    && !pending.deadline_reported =>
+            {
+                pending.deadline_reported = true;
+                eprintln!("Docker API probe exceeded its deadline");
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+    }
+    let mut gate_value = None;
+    if let Some(result) = completed {
+        match result {
+            Ok(reachable) => {
+                let status_changed = state.reachable != Some(reachable);
+                state.reachable = Some(reachable);
+                if reachable {
+                    state.unavailable_count = 0;
+                } else {
+                    state.unavailable_count = state.unavailable_count.saturating_add(1).min(2);
+                }
+                gate_value = if docker_api_reachable_ack {
+                    Some(false)
+                } else if reachable {
+                    Some(true)
+                } else if state.unavailable_count >= 2 {
+                    Some(false)
+                } else {
+                    None
+                };
+                if docker_api_reachable_ack && reachable && status_changed {
+                    eprintln!("Docker API is reachable and explicitly acknowledged");
+                }
+            }
+            Err(error) => eprintln!("Docker API probe failed: {error}"),
+        }
+    }
+    if state.pending.is_none()
+        && state.last_probe.map_or(true, |last| {
+            now.saturating_duration_since(last) >= Duration::from_secs(docker_probe_secs)
+        })
+    {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("thala-docker-probe".to_owned())
+            .spawn(move || {
+                let _ = sender.send(probe());
+            })?;
+        state.last_probe = Some(now);
+        state.pending = Some(PendingProbe {
+            started: now,
+            receiver,
+            deadline_reported: false,
+        });
+    }
+
+    Ok(gate_value)
+}
+
+#[cfg(target_os = "linux")]
+fn docker_api_doctor_entry(
+    reachable: Option<bool>,
+    docker_api_reachable_ack: bool,
+) -> Option<thala_domain::projection::DoctorEntry> {
+    if !docker_api_reachable_ack && reachable != Some(true) {
+        return None;
+    }
+    Some(thala_domain::projection::DoctorEntry {
+        kind: thala_domain::projection::DoctorKind::DockerApiReachable,
+        claim: None,
+        job: None,
+        detail: if docker_api_reachable_ack {
+            "error: Docker API reachability was explicitly acknowledged".to_owned()
+        } else {
+            "error: Docker API is reachable from this container".to_owned()
+        },
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn check_other_uid_proc_stat() -> io::Result<()> {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let output = Command::new("/bin/cat")
+        .arg("/proc/1/stat")
+        .uid(65534)
+        .gid(65534)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()?;
+    if output.status.success() && !output.stderr.is_empty() {
+        return Err(invalid_data(
+            "other UID /proc/1/stat emitted unexpected stderr",
+        ));
+    }
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "容器 /proc 不可讀：UID 65534 cannot read /proc/1/stat: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+        ))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn check_read_only_rootfs() -> io::Result<()> {
+    use std::fs::OpenOptions;
+
+    let path = std::path::Path::new("/opt/thala/.probe");
+    match OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(file) => {
+            drop(file);
+            let _ = std::fs::remove_file(path);
+            Err(invalid_input(
+                "container root filesystem is writable (expected EROFS)",
+            ))
+        }
+        Err(error) if error.raw_os_error() == Some(libc::EROFS) => Ok(()),
+        Err(error) => Err(with_context(
+            error,
+            "/opt/thala/.probe did not fail with EROFS",
+        )),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn check_credential_uid_separation(root: &str) -> io::Result<()> {
+    use std::collections::BTreeSet;
+    use std::os::unix::fs::MetadataExt;
+
+    let passwd = std::fs::read_to_string("/etc/passwd")
+        .map_err(|error| with_context(error, "cannot read /etc/passwd"))?;
+    let container_uids = passwd
+        .lines()
+        .filter_map(|line| line.split(':').nth(2)?.parse::<u32>().ok())
+        .collect::<BTreeSet<_>>();
+    let root = std::path::Path::new(root);
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let entries = match std::fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let file_type = entry.file_type()?;
+            if file_type.is_dir() {
+                pending.push(entry.path());
+            } else if file_type.is_file() || file_type.is_symlink() {
+                let uid = entry.metadata()?.uid();
+                if container_uids.contains(&uid) {
+                    return Err(invalid_input(format!(
+                        "credential source file owner UID {uid} exists in the container"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn path_exists(path: &str) -> io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn invalid_input(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message.into())
+}
+
+#[cfg(target_os = "linux")]
+fn invalid_data(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
+#[cfg(target_os = "linux")]
+fn with_context(error: io::Error, message: &str) -> io::Error {
+    io::Error::new(error.kind(), format!("{message}: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::thread;
+
+    #[test]
+    fn s17c_1_cap_set_is_minimal_and_unprivileged() {
+        let status = "Name:\tdaemon\nCapEff:\t00000000000000eb\n";
+        assert_eq!(parse_cap_eff(status).unwrap(), required_capability_mask());
+        assert!(!has_only_required_capabilities(
+            required_capability_mask() | (1 << 21)
+        ));
+        assert!(!has_only_required_capabilities(
+            required_capability_mask() & !(1 << 5)
+        ));
+    }
+
+    #[test]
+    fn s17c_6_default_route_finds_gateway_addresses() {
+        let routes = "Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\neth0 00000000 010011AC 0003 0 0 100 00000000 0 0 0\neth0 000011AC 00000000 0001 0 0 100 0000FFFF 0 0 0\n";
+        assert_eq!(
+            default_route_gateways(routes),
+            ["172.17.0.1".parse::<IpAddr>().unwrap()]
+        );
+    }
+
+    #[test]
+    fn s17c_6_tcp_probe_detects_a_reachable_docker_api_port() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let accept = thread::spawn(move || listener.accept().unwrap());
+        assert!(tcp_probe(address, Duration::from_secs(1)));
+        let _ = accept.join().unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn s17c_6_slow_dns_worker_does_not_block_probe_caller() {
+        let started = Instant::now();
+        let result = run_bounded_probe(
+            || {
+                thread::sleep(Duration::from_millis(250));
+                Ok(true)
+            },
+            Duration::from_millis(5),
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_millis(150));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn s17c_6_periodic_probe_ticks_are_nonblocking_deduplicated_and_ignore_worker_errors() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{mpsc, Arc};
+
+        let mut state = ProbeState::default();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let first_started = Arc::new(AtomicUsize::new(0));
+        let worker_started = Arc::clone(&first_started);
+        let started_at = Instant::now();
+
+        assert!(probe_tick_linux_with_state(0, false, &mut state, move || {
+            worker_started.fetch_add(1, Ordering::Relaxed);
+            started_tx.send(()).unwrap();
+            release_rx.recv().unwrap()
+        })
+        .unwrap()
+        .is_none());
+        assert!(started_at.elapsed() < Duration::from_millis(150));
+        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+        let duplicate_started = Arc::new(AtomicUsize::new(0));
+        let duplicate_worker_started = Arc::clone(&duplicate_started);
+        let tick_started_at = Instant::now();
+        assert!(probe_tick_linux_with_state(0, false, &mut state, move || {
+            duplicate_worker_started.fetch_add(1, Ordering::Relaxed);
+            Ok(false)
+        })
+        .unwrap()
+        .is_none());
+        assert!(tick_started_at.elapsed() < Duration::from_millis(150));
+        assert_eq!(first_started.load(Ordering::Relaxed), 1);
+        assert_eq!(duplicate_started.load(Ordering::Relaxed), 0);
+
+        state.pending.as_mut().unwrap().started = Instant::now() - PROBE_DEADLINE;
+        let timeout_tick_started_at = Instant::now();
+        assert!(probe_tick_linux_with_state(0, false, &mut state, || {
+            panic!("an in-flight timed-out probe must not be duplicated")
+        })
+        .unwrap()
+        .is_none());
+        assert!(timeout_tick_started_at.elapsed() < Duration::from_millis(150));
+        assert!(state.pending.as_ref().unwrap().deadline_reported);
+
+        release_tx
+            .send(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "controlled slow DNS worker",
+            )))
+            .unwrap();
+        let completion_deadline = Instant::now() + Duration::from_secs(1);
+        while state.pending.is_some() {
+            assert!(probe_tick_linux_with_state(300, false, &mut state, || {
+                panic!("the completed error result must not start another worker")
+            })
+            .unwrap()
+            .is_none());
+            assert!(
+                Instant::now() < completion_deadline,
+                "probe worker result was not consumed"
+            );
+            thread::yield_now();
+        }
+        assert_eq!(first_started.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn s17c_6_docker_api_probe_doctor_entry_is_error_level_and_acknowledgement_persists() {
+        let reachable = docker_api_doctor_entry(Some(true), false);
+        assert_eq!(
+            reachable.as_ref().map(|entry| &entry.kind),
+            Some(&thala_domain::projection::DoctorKind::DockerApiReachable)
+        );
+        assert!(reachable.unwrap().detail.starts_with("error:"));
+
+        let acknowledged = docker_api_doctor_entry(None, true).unwrap();
+        assert_eq!(
+            acknowledged.kind,
+            thala_domain::projection::DoctorKind::DockerApiReachable
+        );
+        assert!(acknowledged.detail.starts_with("error:"));
+        assert!(docker_api_doctor_entry(Some(false), false).is_none());
+    }
 }

@@ -1,0 +1,52 @@
+{
+  "claim": "wp4a1-init2",
+  "issue": null,
+  "repo": "repo",
+  "target_branch": "main",
+  "spec": {
+    "id": "spec-wp4a1-init2",
+    "version": 1,
+    "goal": "exercise daemon restart while a job descendant remains alive",
+    "scope": "one fake codex job in the container acceptance fixture",
+    "non_goals": [],
+    "constraints": [],
+    "acceptance_criteria": [
+      {
+        "id": "AC-1",
+        "statement": "the container job completes after its escaped descendant exits",
+        "verification": {"machine_gate": {"gate": "unit"}},
+        "gherkin": []
+      }
+    ],
+    "derived_from": null,
+    "jev_fields": {
+      "task_class": "normal_development",
+      "sizing_inputs": {"criteria_count": 1, "touched_areas": ["src"]},
+      "uncertainty": "low",
+      "candidate_context": "builder candidate",
+      "agent_model_context": [{"harness": "codex", "model": "gpt-6-luna"}]
+    }
+  },
+  "authorization": {
+    "version": 1,
+    "allowed_agent_models": [{"harness": "codex", "model": "gpt-6-luna"}],
+    "retry_limit": 1,
+    "adversarial_review_limit": 1,
+    "allowed_git_operations": [],
+    "api_fallback": "forbidden",
+    "auto_adopt_judgment": {},
+    "independence": "none",
+    "max_concurrent_jobs_global": 1,
+    "max_concurrent_jobs_per_subscription": 1,
+    "cancel_running_on_tighten": false,
+    "require_plan_review_on_risk": false,
+    "blocked_ask_after_secs": null
+  },
+  "budget": {
+    "id": "budget-wp4a1-init2",
+    "scope": "claim",
+    "owner": {"claim": "wp4a1-init2"},
+    "limit": 100
+  },
+  "workflow": "satisfy_until_done"
+}

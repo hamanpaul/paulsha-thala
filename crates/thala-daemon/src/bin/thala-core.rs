@@ -5,6 +5,10 @@ use thala_daemon::config::load_config;
 use thala_domain::job::JobIsolation;
 
 fn main() -> ExitCode {
+    if std::env::args().nth(1).as_deref() == Some("--build-info") {
+        print_build_info();
+        return ExitCode::SUCCESS;
+    }
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -12,6 +16,32 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+#[cfg(feature = "test-support")]
+#[used]
+static THALA_TEST_SUPPORT_BUILD_MARKER: &[u8; 24] = b"THALA_TEST_SUPPORT_BUILD";
+
+fn print_build_info() {
+    let build_flavor = if cfg!(feature = "test-support") {
+        "test_support"
+    } else {
+        "release"
+    };
+    let source_tree = option_env!("THALA_BUILD_SOURCE_TREE").unwrap_or("unknown");
+    #[cfg(feature = "test-support")]
+    let info = serde_json::json!({
+        "build_flavor": build_flavor,
+        "source_tree": source_tree,
+        "build_marker": std::str::from_utf8(THALA_TEST_SUPPORT_BUILD_MARKER)
+            .expect("build marker is valid UTF-8"),
+    });
+    #[cfg(not(feature = "test-support"))]
+    let info = serde_json::json!({
+        "build_flavor": build_flavor,
+        "source_tree": source_tree,
+    });
+    println!("{info}");
 }
 
 fn run() -> std::io::Result<()> {

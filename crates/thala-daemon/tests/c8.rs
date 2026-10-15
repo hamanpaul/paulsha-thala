@@ -57,6 +57,64 @@ fn alive_facts() -> ProcessFacts {
 }
 
 #[test]
+fn c8_c_reused_pid_is_foreign_after_recreate() {
+    let cases = [
+        (
+            "matching identity remains alive",
+            ProcessFacts {
+                readable: true,
+                leader_present: true,
+                leader_start_time_matches: Some(true),
+                nonce_matches: Some(true),
+                tree_member_count: Some(1),
+            },
+            InspectOutcome::Alive,
+        ),
+        (
+            "reused pid with no matching process is foreign",
+            ProcessFacts {
+                readable: true,
+                leader_present: true,
+                leader_start_time_matches: Some(false),
+                nonce_matches: Some(false),
+                tree_member_count: Some(0),
+            },
+            InspectOutcome::ForeignProcess,
+        ),
+        (
+            "absent pid with an empty tree is exited",
+            ProcessFacts {
+                readable: true,
+                leader_present: false,
+                leader_start_time_matches: None,
+                nonce_matches: None,
+                tree_member_count: Some(0),
+            },
+            InspectOutcome::Exited,
+        ),
+        (
+            "unreadable proc data stays indeterminate",
+            ProcessFacts {
+                readable: false,
+                leader_present: false,
+                leader_start_time_matches: None,
+                nonce_matches: None,
+                tree_member_count: None,
+            },
+            InspectOutcome::Unreadable,
+        ),
+    ];
+
+    for (case, facts, expected) in cases {
+        assert_eq!(
+            thala_domain::job::inspect_outcome(&facts),
+            expected,
+            "{case}"
+        );
+    }
+}
+
+#[test]
 fn s11_7_restart_rediscovery_reattaches_live_job_without_exit_fact() {
     let runtime = common::TestRuntime::new().unwrap();
     let scenario = runtime

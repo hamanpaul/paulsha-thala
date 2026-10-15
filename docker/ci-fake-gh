@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+echo 'thala-fake-gh is supplied by WP10' >&2
+exit 70

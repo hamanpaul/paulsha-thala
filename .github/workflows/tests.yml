@@ -95,6 +95,11 @@ jobs:
           sudo useradd --uid 23001 --gid 23004 --no-create-home --shell /usr/sbin/nologin thala-test-builder
           sudo useradd --uid 23002 --gid 23004 --no-create-home --shell /usr/sbin/nologin thala-test-reviewer
           sudo useradd --uid 23003 --gid 23003 --no-create-home --shell /usr/sbin/nologin thala-test-core
+          # M4 容器模式的池帳號（§3.4 CI root-mode 對應）：每個 UID 帶同號私有群組，不加入任何輔助群組。
+          for uid in 23010 23011 23012 24000 24001 24100 24101 24200 24201 24300 24301; do
+            sudo groupadd --gid "$uid" "thala-test-$uid"
+            sudo useradd --uid "$uid" --gid "$uid" --no-create-home --shell /usr/sbin/nologin "thala-test-$uid"
+          done
           uid_list_status=0
           "$uid_exe" --ignored --list > root-uid.list 2>&1 || uid_list_status=$?
           cat root-uid.list
@@ -126,7 +131,7 @@ jobs:
           fi
 
           # Root-mode jobs execute Cargo from the runner's rustup toolchain.
-          # Let the isolated persona UID traverse /home/runner to reach it.
+          # Let the isolated persona UID traverse the runner home directory to reach it.
           sudo chmod o+x "$HOME"
           uid_status=0
           timeout --kill-after=30 900 sudo env -u SUDO_UID -u SUDO_GID -u SUDO_USER RUSTUP_HOME="$RUSTUP_HOME" "$uid_exe" --ignored --format pretty --test-threads=1 > root-uid.log 2>&1 || uid_status=$?
@@ -215,6 +220,15 @@ jobs:
             echo "thala-daemon production dependency tree 啟用了 fixtures"
             exit 1
           fi
+
+  container:
+    # M4 容器 job 骨架（§12.4）：WP0a 只 build、不 run、不 push；WP4a-1 才啟用 ci-release 的容器 fixture 與 ci-test。
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - name: docker build ci-release（骨架，只 build）
+        run: docker build --file docker/Dockerfile --target ci-release --build-arg THALA_FAKE_HARNESSES=1 --tag thala-ci-release:skeleton .
 
   windows:
     runs-on: windows-latest

@@ -40,6 +40,16 @@ fi
 # This file is repository-controlled shell assignments only.
 # shellcheck disable=SC1091
 source "$script_dir/versions.env"
+if [[ ! "$UBUNTU_SNAPSHOT" =~ ^[0-9]{8}T[0-9]{6}Z$ || ! "$UBUNTU_BASE_CREATED" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+  echo "invalid Ubuntu base creation date or snapshot timestamp" >&2
+  exit 2
+fi
+snapshot_day="${UBUNTU_SNAPSHOT%%T*}"
+base_day="${UBUNTU_BASE_CREATED//-/}"
+if [[ "$snapshot_day" < "$base_day" ]]; then
+  echo "Ubuntu snapshot $snapshot_day predates digest-locked base image $UBUNTU_BASE_CREATED" >&2
+  exit 2
+fi
 if git -C "$repo_root" rev-parse --verify HEAD >/dev/null 2>&1; then
   if [[ -z "$(git -C "$repo_root" status --porcelain --untracked-files=normal 2>/dev/null || true)" ]]; then
     source_tree="$(git -C "$repo_root" rev-parse HEAD)"
@@ -57,7 +67,9 @@ fi
 build_args=(
   --build-arg "UBUNTU_VERSION=$UBUNTU_VERSION"
   --build-arg "UBUNTU_DIGEST=$UBUNTU_DIGEST"
+  --build-arg "UBUNTU_BASE_CREATED=$UBUNTU_BASE_CREATED"
   --build-arg "UBUNTU_SNAPSHOT=$UBUNTU_SNAPSHOT"
+  --build-arg "CA_CERTIFICATES_VERSION=$CA_CERTIFICATES_VERSION"
   --build-arg "RUST_VERSION=$RUST_VERSION"
   --build-arg "RUST_DIGEST=$RUST_DIGEST"
   --build-arg "NODE_VERSION=$NODE_VERSION"

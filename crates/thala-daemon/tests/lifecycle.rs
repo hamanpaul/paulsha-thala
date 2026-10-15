@@ -2813,6 +2813,55 @@ fn s11_2_daemon_shutdown_leaves_jobs_running() {
     wrappers.0.clear();
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+// Pair with thala-init's supervisor signal-forwarding fixture: this half exercises the real daemon
+// and launch process tree, while the init unit test proves it forwards TERM without killing them.
+fn s17c_1_sigterm_forwarded_daemon_graceful_jobs_untouched() {
+    let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    let _release = configure_job_release_gate(&runtime, &config);
+    let process_tree = common::launch_recovery::RealBinaryWrapperTree::new(&config);
+    let runtime_instance_id = prepare_test_runtime_instance(&connection);
+    let mut wrappers = RunningWrappers(launch_fixture_with_process_tree(
+        &config,
+        &connection,
+        &job,
+        &runtime_instance_id,
+        &process_tree,
+    ));
+    wait_for_fake_harness_start(&config);
+    wait_for_runtime_file(&runtime, &job);
+    let runtime_dir = Path::new(&runtime.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    let runtime_record: thala_domain::job::RuntimeRecord =
+        thala_daemon::envelope_io::read_json(runtime_dir.join("runtime.json")).unwrap();
+    drop(connection);
+
+    let mut daemon = RunningDaemon(spawn_daemon_for_shutdown(&runtime, &config).unwrap());
+    wait_for_ready(&mut daemon.0, &runtime);
+    let ready_path = Path::new(&runtime.paths.state_dir).join("daemon-ready.json");
+    send_shutdown_signal(&daemon.0).unwrap();
+    let (status, stderr) = wait_for_exit(&mut daemon.0);
+
+    assert!(status.success(), "daemon stderr: {stderr}");
+    assert!(
+        !ready_path.exists(),
+        "daemon-ready.json survived graceful shutdown"
+    );
+    assert_eq!(
+        thala_domain::job::inspect_outcome(&platform_process_tree().probe(&runtime_record)),
+        thala_domain::job::InspectOutcome::Alive,
+        "the real daemon's launched setsid job must remain alive after SIGTERM"
+    );
+    process_tree
+        .kill_tree(&runtime_record, 1)
+        .expect("fixture should clean up its launched process tree");
+    for wrapper in &mut wrappers.0 {
+        let _ = wrapper.kill();
+        let _ = wrapper.wait();
+    }
+}
+
 /// The Core stub publishes its identity separately from the OS lock, so the daemon adopts it
 /// rather than spawning a second Core.
 #[cfg(unix)]

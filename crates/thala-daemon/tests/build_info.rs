@@ -98,7 +98,9 @@ fn s17c_1_versions_env_pins_requested_toolchain_and_harness_versions() {
             "UBUNTU_DIGEST",
             "sha256:534baea6a22c03a63003dbc8dbe78fe34bc0d7e595d9a9dc9834884ff530eb55",
         ),
-        ("UBUNTU_SNAPSHOT", "20260113T000000Z"),
+        ("UBUNTU_BASE_CREATED", "2026-09-18"),
+        ("UBUNTU_SNAPSHOT", "20260920T000000Z"),
+        ("CA_CERTIFICATES_VERSION", "20260601~24.04.1"),
         ("RUST_VERSION", "1.96.1"),
         ("NODE_VERSION", "22.20.0"),
         (
@@ -118,6 +120,12 @@ fn s17c_1_versions_env_pins_requested_toolchain_and_harness_versions() {
     for (key, value) in expected {
         assert_eq!(values.get(key), Some(&value), "{key}");
     }
+    let snapshot_day = values["UBUNTU_SNAPSHOT"].split('T').next().unwrap();
+    let base_day = values["UBUNTU_BASE_CREATED"].replace('-', "");
+    assert!(
+        snapshot_day >= base_day.as_str(),
+        "snapshot predates locked base image"
+    );
 }
 
 #[test]
@@ -135,7 +143,9 @@ fn s17c_1_dockerfile_arg_defaults_match_versions_env() {
     for key in [
         "UBUNTU_VERSION",
         "UBUNTU_DIGEST",
+        "UBUNTU_BASE_CREATED",
         "UBUNTU_SNAPSHOT",
+        "CA_CERTIFICATES_VERSION",
         "RUST_VERSION",
         "RUST_DIGEST",
         "NODE_VERSION",
@@ -160,6 +170,12 @@ fn s17c_1_dockerfile_arg_defaults_match_versions_env() {
             "Dockerfile ARG {key} drifted from versions.env"
         );
     }
+
+    assert!(dockerfile.contains(
+        "COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt"
+    ));
+    assert!(dockerfile.contains("Acquire::Retries \"5\";"));
+    assert!(dockerfile.contains("ca-certificates=${CA_CERTIFICATES_VERSION}"));
 }
 
 #[test]

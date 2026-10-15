@@ -2,7 +2,9 @@
 # docker/build.sh; default values also keep direct `docker build` reproducible.
 ARG UBUNTU_VERSION=24.04
 ARG UBUNTU_DIGEST=sha256:534baea6a22c03a63003dbc8dbe78fe34bc0d7e595d9a9dc9834884ff530eb55
-ARG UBUNTU_SNAPSHOT=20260113T000000Z
+ARG UBUNTU_BASE_CREATED=2026-09-18
+ARG UBUNTU_SNAPSHOT=20260920T000000Z
+ARG CA_CERTIFICATES_VERSION=20260601~24.04.1
 ARG RUST_VERSION=1.96.1
 ARG RUST_DIGEST=sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663
 ARG NODE_VERSION=22.20.0
@@ -38,6 +40,7 @@ RUN THALA_BUILD_SOURCE_TREE="$THALA_BUILD_SOURCE_TREE" cargo build --release --l
 
 FROM --platform=linux/amd64 ubuntu:${UBUNTU_VERSION}@${UBUNTU_DIGEST} AS runtime-base
 ARG UBUNTU_SNAPSHOT
+ARG CA_CERTIFICATES_VERSION
 ARG NODE_VERSION
 ARG NODE_LINUX_X64_SHA256
 ARG RUST_VERSION
@@ -58,17 +61,14 @@ ENV PATH=/opt/harness/bin:/opt/node/bin:/opt/rust/cargo/bin:/opt/thala/bin:/usr/
     RUSTUP_HOME=/opt/rust/rustup \
     CARGO_HOME=/opt/rust/cargo \
     THALA_BUILD_SOURCE_TREE=${THALA_BUILD_SOURCE_TREE}
-# The base image has no CA bundle. Bootstrap it from the current Ubuntu archive
-# before switching the package sources to the pinned HTTPS snapshot.
-RUN set -eux; \
-    apt-get update; \
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates; \
-    rm -rf /var/lib/apt/lists/*
+# Bootstrap HTTPS trust from the digest-locked Rust builder image. Every apt
+# request, including the CA package, then uses the pinned Ubuntu snapshot.
+COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 RUN set -eux; \
     sed -i "s|http://archive.ubuntu.com/ubuntu/|https://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT}/|g; s|https://archive.ubuntu.com/ubuntu/|https://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT}/|g; s|http://security.ubuntu.com/ubuntu/|https://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT}/|g; s|https://security.ubuntu.com/ubuntu/|https://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT}/|g" /etc/apt/sources.list.d/ubuntu.sources; \
-    printf 'Acquire::Check-Valid-Until "false";\n' > /etc/apt/apt.conf.d/99snapshot; \
+    printf 'Acquire::Check-Valid-Until "false";\nAcquire::Retries "5";\n' > /etc/apt/apt.conf.d/99snapshot; \
     apt-get update; \
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends coreutils curl git libc-bin passwd procps python3 tini xz-utils; \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "ca-certificates=${CA_CERTIFICATES_VERSION}" coreutils curl git libc-bin passwd procps python3 tini xz-utils; \
     rm -rf /var/lib/apt/lists/*; \
     mkdir -p /opt/node /opt/rust /opt/thala/bin /opt/harness/bin /opt/harness/libexec /usr/share/thala/harness /etc/thala /state /git /claim /releases /skills /run/thala /run/thala-cred-src; \
     curl --fail --location --silent --show-error "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz" --output /tmp/node.tar.xz; \

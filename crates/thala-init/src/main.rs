@@ -150,6 +150,7 @@ mod linux {
             run_dir,
             health,
             std::path::Path::new(DAEMON_PATH),
+            std::env::var_os("THALA_CONFIG"),
             SupervisorPolicy::runtime(),
             take_signal_action,
         )
@@ -159,6 +160,7 @@ mod linux {
         run_dir: &std::path::Path,
         health: &mut HealthState,
         daemon_path: &std::path::Path,
+        configured_config: Option<OsString>,
         policy: SupervisorPolicy,
         mut signal_action: F,
     ) -> io::Result<()>
@@ -222,7 +224,11 @@ mod linux {
             health.daemon_starts = health.daemon_starts.saturating_add(1);
             write_health(run_dir, health)?;
 
-            match spawn_daemon_at(daemon_path, &health.runtime_instance_id) {
+            match spawn_daemon_at(
+                daemon_path,
+                &health.runtime_instance_id,
+                configured_config.clone(),
+            ) {
                 Ok(mut child) => {
                     match wait_for_daemon(&mut child, run_dir, health, policy, &mut signal_action)?
                     {
@@ -311,14 +317,15 @@ mod linux {
     fn spawn_daemon_at(
         daemon_path: &std::path::Path,
         runtime_instance_id: &str,
+        configured_config: Option<OsString>,
     ) -> io::Result<Child> {
         let path = std::env::var_os("PATH").unwrap_or_else(|| OsString::from(DEFAULT_PATH));
         let lang = std::env::var_os("LANG").unwrap_or_else(|| OsString::from(DEFAULT_LANG));
         let config = resolve_config_path(
-            std::env::var_os("THALA_CONFIG"),
+            configured_config,
             std::path::Path::new(DEFAULT_CONFIG_PATH),
             std::path::Path::new(IMAGE_DEFAULT_CONFIG_PATH),
-        );
+        )?;
         let mut command = Command::new(daemon_path);
         command.env_clear().env("PATH", path).env("LANG", lang);
         command.env("THALA_CONFIG", config);
@@ -331,16 +338,41 @@ mod linux {
         configured: Option<OsString>,
         default_config_path: &std::path::Path,
         image_default_config_path: &std::path::Path,
-    ) -> OsString {
+    ) -> io::Result<OsString> {
         let configured = configured.unwrap_or_else(|| default_config_path.as_os_str().to_owned());
         let configured_path = std::path::Path::new(&configured);
-        if configured_path == default_config_path
-            && !configured_path.is_file()
-            && image_default_config_path.is_file()
-        {
-            image_default_config_path.as_os_str().to_owned()
-        } else {
-            configured
+        if configured_path != default_config_path {
+            return Ok(configured);
+        }
+        match configured_path.metadata() {
+            Ok(metadata) if metadata.is_file() => Ok(configured),
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "configured daemon path is not a regular file: {}",
+                    configured_path.display()
+                ),
+            )),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let image_metadata = image_default_config_path.metadata()?;
+                if !image_metadata.is_file() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "image daemon default is not a regular file: {}",
+                            image_default_config_path.display()
+                        ),
+                    ));
+                }
+                Ok(image_default_config_path.as_os_str().to_owned())
+            }
+            Err(error) => Err(io::Error::new(
+                error.kind(),
+                format!(
+                    "cannot inspect configured daemon path {}: {error}",
+                    configured_path.display()
+                ),
+            )),
         }
     }
 
@@ -478,9 +510,25 @@ mod linux {
     }
 
     fn take_signal_action() -> Option<WaitAction> {
-        if TERMINATION_SIGNALS.swap(0, Ordering::Relaxed) > 0 {
+        take_signal_action_from(&TERMINATION_SIGNALS, &HANGUP_SIGNAL)
+    }
+
+    fn take_signal_action_from(
+        termination_signals: &AtomicU32,
+        hangup_signal: &AtomicBool,
+    ) -> Option<WaitAction> {
+        if termination_signals
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                if count == 0 {
+                    None
+                } else {
+                    Some(count - 1)
+                }
+            })
+            .is_ok()
+        {
             Some(WaitAction::Terminate)
-        } else if HANGUP_SIGNAL.swap(false, Ordering::Relaxed) {
+        } else if hangup_signal.swap(false, Ordering::Relaxed) {
             Some(WaitAction::Reload)
         } else {
             None
@@ -676,6 +724,7 @@ mod linux {
                     &worker_run_dir,
                     &mut health,
                     std::path::Path::new("/bin/false"),
+                    Some(OsString::from("/dev/null")),
                     policy,
                     move || signal_rx.try_recv().ok(),
                 );
@@ -725,7 +774,8 @@ mod linux {
             fs::write(&image_default, "{}\n").unwrap();
 
             for configured in [None, Some(mounted_config.as_os_str().to_owned())] {
-                let selected = resolve_config_path(configured, &mounted_config, &image_default);
+                let selected =
+                    resolve_config_path(configured, &mounted_config, &image_default).unwrap();
                 assert_eq!(std::path::PathBuf::from(selected), image_default);
             }
 
@@ -734,9 +784,302 @@ mod linux {
                 Some(custom_config.as_os_str().to_owned()),
                 mounted_config.as_path(),
                 &image_default,
-            );
+            )
+            .unwrap();
             assert_eq!(std::path::PathBuf::from(selected), custom_config);
             fs::remove_dir_all(run_dir).unwrap();
+        }
+
+        #[test]
+        fn s17c_1_config_fallback_rejects_directory_and_metadata_errors() {
+            use std::os::unix::fs::symlink;
+
+            let run_dir = temp_dir("init-config-invalid");
+            let mounted_config = run_dir.join("etc-thala").join("daemon.json");
+            let image_default = run_dir.join("opt-thala").join("daemon.default.json");
+            fs::create_dir_all(mounted_config.parent().unwrap()).unwrap();
+            fs::create_dir_all(image_default.parent().unwrap()).unwrap();
+            fs::write(&image_default, "{}\n").unwrap();
+
+            fs::create_dir(&mounted_config).unwrap();
+            let directory_error =
+                resolve_config_path(None, &mounted_config, &image_default).unwrap_err();
+            assert_eq!(directory_error.kind(), io::ErrorKind::InvalidInput);
+            fs::remove_dir(&mounted_config).unwrap();
+
+            symlink(&mounted_config, &mounted_config).unwrap();
+            let metadata_error =
+                resolve_config_path(None, &mounted_config, &image_default).unwrap_err();
+            assert_ne!(metadata_error.kind(), io::ErrorKind::NotFound);
+            fs::remove_file(&mounted_config).unwrap();
+            fs::remove_dir_all(run_dir).unwrap();
+        }
+
+        #[test]
+        fn s17c_1_termination_counter_consumes_only_one_signal_per_poll() {
+            let terminations = AtomicU32::new(2);
+            let hangup = AtomicBool::new(false);
+
+            assert!(matches!(
+                take_signal_action_from(&terminations, &hangup),
+                Some(WaitAction::Terminate)
+            ));
+            assert_eq!(terminations.load(Ordering::Relaxed), 1);
+            assert!(matches!(
+                take_signal_action_from(&terminations, &hangup),
+                Some(WaitAction::Terminate)
+            ));
+            assert_eq!(terminations.load(Ordering::Relaxed), 0);
+            assert!(take_signal_action_from(&terminations, &hangup).is_none());
+        }
+
+        #[test]
+        fn s17c_1_sighup_resets_unhealthy_and_keeps_jobs() {
+            let run_dir = temp_dir("init-unhealthy-reload");
+            let starts_file = run_dir.join("daemon-starts");
+            let job_pid_file = run_dir.join("setsid-job.pid");
+            let daemon_path = run_dir.join("fake-daemon");
+            fs::write(
+                &daemon_path,
+                format!(
+                    "#!/bin/sh\ntrap 'exit 0' TERM\nprintf x >> '{}'\nif [ ! -f '{}' ]; then setsid /bin/sleep 60 & echo $! > '{}'; fi\ncount=$(wc -c < '{}')\n[ \"$count\" -lt 11 ] || exec /bin/sleep 2\nexit 1\n",
+                    starts_file.display(),
+                    job_pid_file.display(),
+                    job_pid_file.display(),
+                    starts_file.display()
+                ),
+            )
+            .unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&daemon_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let health = HealthState {
+                runtime_instance_id: "f-init2-instance".to_owned(),
+                state: "running",
+                daemon_starts: 0,
+                window_restarts: 0,
+                last_exit: None,
+            };
+            let (signal_tx, signal_rx) = mpsc::channel();
+            let worker_run_dir = run_dir.clone();
+            let worker_daemon_path = daemon_path.clone();
+            let supervisor = thread::spawn(move || {
+                let mut health = health;
+                let result = supervise_with(
+                    &worker_run_dir,
+                    &mut health,
+                    &worker_daemon_path,
+                    Some(OsString::from("/dev/null")),
+                    SupervisorPolicy::for_test(),
+                    move || signal_rx.try_recv().ok(),
+                );
+                (health, result)
+            });
+
+            let health_path = run_dir.join("init-health.json");
+            let exhausted = wait_for_health(&health_path, |value| {
+                value.contains("\"state\":\"restarts_exhausted\"")
+                    && value.contains("\"daemon_starts\":10")
+                    && value.contains("\"window_restarts\":9")
+            });
+            let job_pid = fs::read_to_string(&job_pid_file)
+                .unwrap_or_default()
+                .trim()
+                .parse::<u32>()
+                .unwrap_or_default();
+            let job_guard = RunningProcess(job_pid);
+            let job_alive_before_reload =
+                job_pid > 0 && std::path::Path::new(&format!("/proc/{job_pid}/stat")).exists();
+            if exhausted {
+                signal_tx.send(WaitAction::Reload).unwrap();
+            }
+            let recovered = exhausted
+                && wait_for_health(&health_path, |value| {
+                    value.contains("\"state\":\"running\"")
+                        && value.contains("\"daemon_starts\":11")
+                        && value.contains("\"window_restarts\":0")
+                });
+            signal_tx.send(WaitAction::Terminate).unwrap();
+            let (health, result) = supervisor.join().unwrap();
+            result.unwrap();
+            assert_eq!(health.state, "stopping");
+            assert_eq!(health.runtime_instance_id, "f-init2-instance");
+            let job_alive_after_reload =
+                std::path::Path::new(&format!("/proc/{job_pid}/stat")).exists();
+            assert!(exhausted, "init did not enter restarts_exhausted");
+            assert!(
+                recovered,
+                "SIGHUP did not reset and restart the exhausted supervisor"
+            );
+            assert!(
+                job_alive_before_reload && job_alive_after_reload,
+                "setsid job was killed"
+            );
+            drop(job_guard);
+            fs::remove_dir_all(run_dir).unwrap();
+        }
+
+        #[test]
+        fn s17c_1_supervisor_forwarded_term_keeps_detached_job_alive() {
+            use std::os::unix::fs::PermissionsExt;
+
+            let run_dir = temp_dir("init-term-jobs");
+            let daemon_path = run_dir.join("fake-daemon");
+            let ready_path = run_dir.join("daemon-ready");
+            let job_pid_path = run_dir.join("setsid-job.pid");
+            fs::write(
+                &daemon_path,
+                format!(
+                    "#!/bin/sh\ntrap 'rm -f \"{}\"; exit 0' TERM\nsetsid /bin/sleep 60 &\necho $! > '{}'\nprintf ready > '{}'\nwhile :; do /bin/sleep 0.01; done\n",
+                    ready_path.display(),
+                    job_pid_path.display(),
+                    ready_path.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&daemon_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let health = HealthState {
+                runtime_instance_id: "f-init3-instance".to_owned(),
+                state: "running",
+                daemon_starts: 0,
+                window_restarts: 0,
+                last_exit: None,
+            };
+            let (signal_tx, signal_rx) = mpsc::channel();
+            let worker_run_dir = run_dir.clone();
+            let worker_daemon_path = daemon_path.clone();
+            let supervisor = thread::spawn(move || {
+                let mut health = health;
+                let result = supervise_with(
+                    &worker_run_dir,
+                    &mut health,
+                    &worker_daemon_path,
+                    Some(OsString::from("/dev/null")),
+                    SupervisorPolicy::for_test(),
+                    move || signal_rx.try_recv().ok(),
+                );
+                (health, result)
+            });
+
+            let ready_deadline = Instant::now() + Duration::from_secs(2);
+            while !ready_path.exists() || !job_pid_path.exists() {
+                assert!(
+                    Instant::now() < ready_deadline,
+                    "fixture daemon did not start"
+                );
+                thread::sleep(Duration::from_millis(2));
+            }
+            let job_pid = fs::read_to_string(&job_pid_path)
+                .unwrap()
+                .trim()
+                .parse::<u32>()
+                .unwrap();
+            let job_guard = RunningProcess(job_pid);
+            signal_tx.send(WaitAction::Terminate).unwrap();
+
+            let (health, result) = supervisor.join().unwrap();
+            result.unwrap();
+            assert_eq!(health.state, "stopping");
+            assert_eq!(health.runtime_instance_id, "f-init3-instance");
+            assert!(
+                !ready_path.exists(),
+                "daemon did not complete graceful shutdown"
+            );
+            assert!(
+                std::path::Path::new(&format!("/proc/{job_pid}/stat")).exists(),
+                "setsid job was killed with the daemon"
+            );
+            drop(job_guard);
+            fs::remove_dir_all(run_dir).unwrap();
+        }
+
+        #[test]
+        fn s17c_1_two_sigterm_during_reload_exit_without_waiting_for_daemon() {
+            use std::os::unix::fs::PermissionsExt;
+
+            let run_dir = temp_dir("init-reload-double-term");
+            let daemon_path = run_dir.join("fake-daemon");
+            let ready_path = run_dir.join("daemon-ready");
+            fs::write(
+                &daemon_path,
+                format!(
+                    "#!/bin/sh\ntrap '/bin/sleep 0.5; exit 0' TERM\nprintf ready > '{}'\nwhile :; do /bin/sleep 0.01; done\n",
+                    ready_path.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&daemon_path, fs::Permissions::from_mode(0o755)).unwrap();
+            let mut child = spawn_daemon_at(
+                &daemon_path,
+                "double-term-instance",
+                Some(OsString::from("/dev/null")),
+            )
+            .unwrap();
+            let ready_deadline = Instant::now() + Duration::from_secs(1);
+            while !ready_path.exists() {
+                assert!(Instant::now() < ready_deadline, "fake daemon did not start");
+                thread::sleep(Duration::from_millis(2));
+            }
+
+            let terminations = AtomicU32::new(2);
+            let hangup = AtomicBool::new(false);
+            let mut reload_pending = true;
+            let mut signal_action = || {
+                if reload_pending {
+                    reload_pending = false;
+                    Some(WaitAction::Reload)
+                } else {
+                    take_signal_action_from(&terminations, &hangup)
+                }
+            };
+            let mut health = HealthState {
+                runtime_instance_id: "double-term-instance".to_owned(),
+                state: "running",
+                daemon_starts: 1,
+                window_restarts: 0,
+                last_exit: None,
+            };
+            let started = Instant::now();
+            let result = wait_for_daemon(
+                &mut child,
+                &run_dir,
+                &mut health,
+                SupervisorPolicy::for_test(),
+                &mut signal_action,
+            )
+            .unwrap();
+            assert!(matches!(result, ChildAction::Terminated));
+            assert!(started.elapsed() < Duration::from_millis(300));
+            assert_eq!(health.runtime_instance_id, "double-term-instance");
+            assert_eq!(child.wait().unwrap().code(), Some(0));
+            fs::remove_dir_all(run_dir).unwrap();
+        }
+
+        fn wait_for_health(path: &std::path::Path, condition: impl Fn(&str) -> bool) -> bool {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let contents = fs::read_to_string(path).unwrap_or_default();
+                if condition(&contents) {
+                    return true;
+                }
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        struct RunningProcess(u32);
+
+        impl Drop for RunningProcess {
+            fn drop(&mut self) {
+                if self.0 > 0 {
+                    let _ = Command::new("/bin/kill")
+                        .args(["-KILL", &self.0.to_string()])
+                        .status();
+                }
+            }
         }
 
         #[test]
@@ -755,7 +1098,12 @@ mod linux {
             )
             .unwrap();
             fs::set_permissions(&daemon_path, fs::Permissions::from_mode(0o755)).unwrap();
-            let mut child = spawn_daemon_at(&daemon_path, "stable-instance").unwrap();
+            let mut child = spawn_daemon_at(
+                &daemon_path,
+                "stable-instance",
+                Some(OsString::from("/dev/null")),
+            )
+            .unwrap();
             let ready_deadline = Instant::now() + Duration::from_secs(1);
             while !ready_path.exists() {
                 assert!(Instant::now() < ready_deadline, "fake daemon did not start");

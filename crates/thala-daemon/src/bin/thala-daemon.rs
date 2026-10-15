@@ -446,6 +446,7 @@ fn run_daemon() -> io::Result<()> {
             break;
         }
         let mut doctor_entries = Vec::new();
+        merge_container_doctor_entry(&mut doctor_entries, thala_daemon::container::doctor_entry());
         let (observed_source, observed_epoch) = runtime_epoch()?;
         if runtime_instance.source != observed_source || runtime_instance.epoch != observed_epoch {
             launch_enabled = false;
@@ -755,6 +756,15 @@ fn write_daemon_doctor(
 ) -> io::Result<()> {
     let path = Path::new(state_dir).join("daemon-doctor.json");
     thala_daemon::envelope_io::write_json_atomic(&path, &entries)
+}
+
+fn merge_container_doctor_entry(
+    entries: &mut Vec<thala_domain::projection::DoctorEntry>,
+    entry: Option<thala_domain::projection::DoctorEntry>,
+) {
+    if let Some(entry) = entry {
+        entries.push(entry);
+    }
 }
 
 /// Queue discovery for `tables` through the refusal-aware entry point. `Err` carries the refusal
@@ -2191,15 +2201,37 @@ fn store_io(error: impl std::fmt::Display) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::{
-        acquire_daemon_lock, monitor_endpoint_for_windows, normalize_monitor_endpoint,
-        open_lock_file, parse_crash_point, runtime_epoch_from, should_log_core_lock_transition,
-        try_lock, write_daemon_ready, CoreLockObservation, DaemonDeadlines, DaemonReady,
+        acquire_daemon_lock, merge_container_doctor_entry, monitor_endpoint_for_windows,
+        normalize_monitor_endpoint, open_lock_file, parse_crash_point, runtime_epoch_from,
+        should_log_core_lock_transition, try_lock, write_daemon_ready, CoreLockObservation,
+        DaemonDeadlines, DaemonReady,
     };
     use std::ffi::OsString;
     use std::fs;
     use thala_daemon::crash_point::CrashPoint;
     use thala_domain::digest::Digest;
     use thala_domain::job::{runtime_instance_for, JobIsolation, RuntimeInstanceSource};
+    use thala_domain::projection::{DoctorEntry, DoctorKind};
+
+    #[test]
+    fn s17c_6_docker_api_doctor_is_merged_into_serializable_main_loop_entries() {
+        let mut doctor_entries = Vec::<DoctorEntry>::new();
+        merge_container_doctor_entry(
+            &mut doctor_entries,
+            Some(DoctorEntry {
+                kind: DoctorKind::DockerApiReachable,
+                claim: None,
+                job: None,
+                detail: "error: Docker API is reachable".to_owned(),
+            }),
+        );
+
+        let encoded = serde_json::to_vec(&doctor_entries).unwrap();
+        let decoded: Vec<DoctorEntry> = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].kind, DoctorKind::DockerApiReachable);
+        assert!(decoded[0].detail.starts_with("error:"));
+    }
 
     #[test]
     fn monitor_endpoint_uses_state_directory_digest_prefix() {

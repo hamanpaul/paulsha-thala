@@ -332,17 +332,57 @@ struct PendingProbe {
 }
 
 #[cfg(target_os = "linux")]
+static PROBE_STATE: OnceLock<std::sync::Mutex<ProbeState>> = OnceLock::new();
+
+/// The current in-process Docker API doctor item for the daemon loop to merge into its list.
+pub fn doctor_entry() -> Option<thala_domain::projection::DoctorEntry> {
+    let config = ACTIVE_CONFIG.get()?;
+    if config.deployment != DeploymentKind::Container {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let state = PROBE_STATE.get()?.lock().ok()?;
+        docker_api_doctor_entry(state.reachable, config.docker_api_reachable_ack)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn probe_tick_linux(
     connection: &Connection,
     config: &crate::config::DaemonConfig,
 ) -> io::Result<()> {
-    use std::sync::{Mutex, OnceLock};
-
-    static PROBE_STATE: OnceLock<Mutex<ProbeState>> = OnceLock::new();
-    let probe_state = PROBE_STATE.get_or_init(|| Mutex::new(ProbeState::default()));
+    let probe_state = PROBE_STATE.get_or_init(|| std::sync::Mutex::new(ProbeState::default()));
     let mut state = probe_state
         .lock()
         .map_err(|_| io::Error::other("Docker API probe state lock is poisoned"))?;
+    let gate_value = probe_tick_linux_with_state(
+        config.docker_probe_secs,
+        config.docker_api_reachable_ack,
+        &mut state,
+        docker_api_reachable,
+    )?;
+    drop(state);
+    if let Some(value) = gate_value {
+        crate::gates::set_gate(connection, "DockerApiReachable", value)?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn probe_tick_linux_with_state<F>(
+    docker_probe_secs: u64,
+    docker_api_reachable_ack: bool,
+    state: &mut ProbeState,
+    probe: F,
+) -> io::Result<Option<bool>>
+where
+    F: FnOnce() -> io::Result<bool> + Send + 'static,
+{
     let now = Instant::now();
     let mut completed = None;
     if let Some(pending) = state.pending.as_mut() {
@@ -376,7 +416,7 @@ fn probe_tick_linux(
                 } else {
                     state.unavailable_count = state.unavailable_count.saturating_add(1).min(2);
                 }
-                gate_value = if config.docker_api_reachable_ack {
+                gate_value = if docker_api_reachable_ack {
                     Some(false)
                 } else if reachable {
                     Some(true)
@@ -385,7 +425,7 @@ fn probe_tick_linux(
                 } else {
                     None
                 };
-                if config.docker_api_reachable_ack && reachable && status_changed {
+                if docker_api_reachable_ack && reachable && status_changed {
                     eprintln!("Docker API is reachable and explicitly acknowledged");
                 }
             }
@@ -394,14 +434,14 @@ fn probe_tick_linux(
     }
     if state.pending.is_none()
         && state.last_probe.map_or(true, |last| {
-            now.saturating_duration_since(last) >= Duration::from_secs(config.docker_probe_secs)
+            now.saturating_duration_since(last) >= Duration::from_secs(docker_probe_secs)
         })
     {
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::Builder::new()
             .name("thala-docker-probe".to_owned())
             .spawn(move || {
-                let _ = sender.send(docker_api_reachable());
+                let _ = sender.send(probe());
             })?;
         state.last_probe = Some(now);
         state.pending = Some(PendingProbe {
@@ -411,11 +451,27 @@ fn probe_tick_linux(
         });
     }
 
-    drop(state);
-    if let Some(value) = gate_value {
-        crate::gates::set_gate(connection, "DockerApiReachable", value)?;
+    Ok(gate_value)
+}
+
+#[cfg(target_os = "linux")]
+fn docker_api_doctor_entry(
+    reachable: Option<bool>,
+    docker_api_reachable_ack: bool,
+) -> Option<thala_domain::projection::DoctorEntry> {
+    if !docker_api_reachable_ack && reachable != Some(true) {
+        return None;
     }
-    Ok(())
+    Some(thala_domain::projection::DoctorEntry {
+        kind: thala_domain::projection::DoctorKind::DockerApiReachable,
+        claim: None,
+        job: None,
+        detail: if docker_api_reachable_ack {
+            "error: Docker API reachability was explicitly acknowledged".to_owned()
+        } else {
+            "error: Docker API is reachable from this container".to_owned()
+        },
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -579,5 +635,92 @@ mod tests {
         );
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
         assert!(started.elapsed() < Duration::from_millis(150));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn s17c_6_periodic_probe_ticks_are_nonblocking_deduplicated_and_ignore_worker_errors() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{mpsc, Arc};
+
+        let mut state = ProbeState::default();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let first_started = Arc::new(AtomicUsize::new(0));
+        let worker_started = Arc::clone(&first_started);
+        let started_at = Instant::now();
+
+        assert!(probe_tick_linux_with_state(0, false, &mut state, move || {
+            worker_started.fetch_add(1, Ordering::Relaxed);
+            started_tx.send(()).unwrap();
+            release_rx.recv().unwrap()
+        })
+        .unwrap()
+        .is_none());
+        assert!(started_at.elapsed() < Duration::from_millis(150));
+        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+        let duplicate_started = Arc::new(AtomicUsize::new(0));
+        let duplicate_worker_started = Arc::clone(&duplicate_started);
+        let tick_started_at = Instant::now();
+        assert!(probe_tick_linux_with_state(0, false, &mut state, move || {
+            duplicate_worker_started.fetch_add(1, Ordering::Relaxed);
+            Ok(false)
+        })
+        .unwrap()
+        .is_none());
+        assert!(tick_started_at.elapsed() < Duration::from_millis(150));
+        assert_eq!(first_started.load(Ordering::Relaxed), 1);
+        assert_eq!(duplicate_started.load(Ordering::Relaxed), 0);
+
+        state.pending.as_mut().unwrap().started = Instant::now() - PROBE_DEADLINE;
+        let timeout_tick_started_at = Instant::now();
+        assert!(probe_tick_linux_with_state(0, false, &mut state, || {
+            panic!("an in-flight timed-out probe must not be duplicated")
+        })
+        .unwrap()
+        .is_none());
+        assert!(timeout_tick_started_at.elapsed() < Duration::from_millis(150));
+        assert!(state.pending.as_ref().unwrap().deadline_reported);
+
+        release_tx
+            .send(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "controlled slow DNS worker",
+            )))
+            .unwrap();
+        let completion_deadline = Instant::now() + Duration::from_secs(1);
+        while state.pending.is_some() {
+            assert!(probe_tick_linux_with_state(300, false, &mut state, || {
+                panic!("the completed error result must not start another worker")
+            })
+            .unwrap()
+            .is_none());
+            assert!(
+                Instant::now() < completion_deadline,
+                "probe worker result was not consumed"
+            );
+            thread::yield_now();
+        }
+        assert_eq!(first_started.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn s17c_6_docker_api_probe_doctor_entry_is_error_level_and_acknowledgement_persists() {
+        let reachable = docker_api_doctor_entry(Some(true), false);
+        assert_eq!(
+            reachable.as_ref().map(|entry| &entry.kind),
+            Some(&thala_domain::projection::DoctorKind::DockerApiReachable)
+        );
+        assert!(reachable.unwrap().detail.starts_with("error:"));
+
+        let acknowledged = docker_api_doctor_entry(None, true).unwrap();
+        assert_eq!(
+            acknowledged.kind,
+            thala_domain::projection::DoctorKind::DockerApiReachable
+        );
+        assert!(acknowledged.detail.starts_with("error:"));
+        assert!(docker_api_doctor_entry(Some(false), false).is_none());
     }
 }

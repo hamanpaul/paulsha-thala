@@ -254,7 +254,7 @@ SH
     "$image" >/dev/null
   active_init_container="$name"
   wait_for_log_count "$name" WP4A1_INIT_WRAPPER_OK 1
-  read -r init_pid daemon_pid daemon_ppid init_ppid tini_comm <<<"$(docker exec "$name" python3 - <<'PY'
+  read -r init_pid daemon_pid daemon_ppid init_ppid tini_comm <<<"$(docker exec -i "$name" python3 - <<'PY'
 import pathlib
 
 processes = [entry for entry in pathlib.Path('/proc').iterdir() if entry.name.isdigit()]
@@ -274,6 +274,12 @@ for entry in processes:
 print(init_pid, daemon_pid, daemon_ppid, init_ppid, pathlib.Path('/proc/1/comm').read_text().strip())
 PY
   )"
+  for pid in "$init_pid" "$daemon_pid" "$daemon_ppid" "$init_ppid"; do
+    [[ "$pid" =~ ^[0-9]+$ ]] || {
+      echo "$flavor topology probe returned an invalid PID field: init=$init_pid daemon=$daemon_pid daemon_ppid=$daemon_ppid init_ppid=$init_ppid" >&2
+      return 1
+    }
+  done
   [[ "$init_pid" != 1 && "$daemon_pid" != 1 && "$daemon_ppid" == "$init_pid" && "$tini_comm" == tini ]] || {
     echo "$flavor daemon is not the direct child of thala-init under tini: init=$init_pid daemon=$daemon_pid ppid=$daemon_ppid init_ppid=$init_ppid pid1=$tini_comm" >&2
     return 1
@@ -300,8 +306,16 @@ PY
   # the graceful stop path. Docker stop then verifies TERM forwarding from init.
   docker kill --signal HUP "$name" >/dev/null
   wait_for_log_count "$name" WP4A1_INIT_WRAPPER_OK 3
+  docker exec "$name" /bin/kill -0 "$orphan_pid" || {
+    echo "$flavor setsid job did not survive the first SIGHUP restart" >&2
+    return 1
+  }
   docker kill --signal HUP "$name" >/dev/null
   wait_for_log_count "$name" WP4A1_INIT_WRAPPER_OK 4
+  docker exec "$name" /bin/kill -0 "$orphan_pid" || {
+    echo "$flavor setsid job did not survive the second SIGHUP restart" >&2
+    return 1
+  }
   instance_after="$(docker exec "$name" cat /run/thala/instance-id)"
   [[ "$instance_after" == "$instance_before" ]] || {
     echo "$flavor runtime instance id changed across SIGHUP reload" >&2
@@ -359,36 +373,53 @@ expect_preflight_refusal 'container root filesystem is writable' writable presen
 expect_preflight_refusal 'THALA_RUNTIME_INSTANCE_ID was not injected by thala-init' readonly missing
 
 listener_script="$fixture_tmp/docker-api-listener.py"
+listener_port_file="$fixture_tmp/docker-api-listener.port"
 cat > "$listener_script" <<'PY'
 import socket
+import sys
+import time
 
-server = socket.socket()
-server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-server.bind(('0.0.0.0', 2375))
+server = None
+for port in (2376, 2375):
+    candidate = socket.socket()
+    candidate.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        candidate.bind(('0.0.0.0', port))
+    except OSError:
+        candidate.close()
+        continue
+    server = candidate
+    with open(sys.argv[1], 'w', encoding='ascii') as output:
+        output.write(str(port))
+    break
+if server is None:
+    raise SystemExit(75)
 server.listen()
 while True:
     client, _ = server.accept()
     client.close()
 PY
-python3 -u "$listener_script" >"$fixture_tmp/docker-api-listener.log" 2>&1 &
+python3 -u "$listener_script" "$listener_port_file" >"$fixture_tmp/docker-api-listener.log" 2>&1 &
 listener_pid=$!
 for _ in $(seq 1 50); do
-  if python3 -c 'import socket; s=socket.create_connection(("127.0.0.1", 2375), timeout=0.2); s.close()' >/dev/null 2>&1; then
-    break
-  fi
+  if [[ -s "$listener_port_file" ]] && kill -0 "$listener_pid" 2>/dev/null; then break; fi
+  if ! kill -0 "$listener_pid" 2>/dev/null; then break; fi
   sleep 0.1
 done
-if ! kill -0 "$listener_pid" 2>/dev/null; then
-  cat "$fixture_tmp/docker-api-listener.log" >&2
-  echo 'could not start the temporary host TCP 2375 listener for F-IMG1' >&2
-  exit 1
+if [[ -s "$listener_port_file" ]] && kill -0 "$listener_pid" 2>/dev/null; then
+  listener_port="$(cat "$listener_port_file")"
+  expect_preflight_refusal 'Docker API is reachable from this container' readonly present --add-host host.docker.internal:host-gateway
+  kill "$listener_pid"
+  wait "$listener_pid" >/dev/null 2>&1 || true
+  listener_pid=""
+  echo "F-IMG1 daemon preflight capability/rootfs/instance/API negative cases: PASS (ci-release, fake listener port $listener_port)"
+else
+  cat "$fixture_tmp/docker-api-listener.log" >&2 || true
+  echo 'F-IMG1 environment skip: unable to verify TCP reachability because host ports 2375 and 2376 are both occupied (dockerd may own 2375)' >&2
+  kill "$listener_pid" >/dev/null 2>&1 || true
+  wait "$listener_pid" >/dev/null 2>&1 || true
+  listener_pid=""
 fi
-expect_preflight_refusal 'Docker API is reachable from this container' readonly present \
-  --add-host host.docker.internal:host-gateway
-kill "$listener_pid"
-wait "$listener_pid" >/dev/null 2>&1 || true
-listener_pid=""
-echo 'F-IMG1 daemon preflight capability/rootfs/instance/API negative cases: PASS (ci-release)'
 
 # F-ISO7: run cargo as a lease UID with the generated inherited environment,
 # env_clear semantics, and a private writable CARGO_HOME.
@@ -439,8 +470,11 @@ echo 'F-ISO7 lease-UID Rustup environment and F-CRED5 credential-owner checks: P
 
 echo 'F-IMG9 installer adapter assertion: deferred until thala-installer is delivered (WP12).'
 echo 'F-INIT1 supervisor restart-limit fixture runs in cargo test (starts=10, restarts=9 per §5.8).'
-echo 'WP4a-2 deferrals (§13.4): F-INIT2 setsid-job container assertion, full F-INIT4/5 daemon cases, F-C8B2/B3 daemon cases, and F-IMG8 discovery.'
-echo 'F-INIT3 real-daemon/job preservation and F-C8C3/C8C5 root/proc fixtures remain for orchestrator/CI acceptance after their daemon prerequisites.'
+echo 'F-INIT2 exhausted reset and F-INIT3 signal/job supervisor fixtures run in cargo test; this script checks normal-reload setsid-job survival in both CI images.'
+echo 'WP4a-2 deferrals (§13.4, not counted as pass): F-INIT2 real-daemon container case, full F-INIT4/5 daemon cases, F-C8B2/B3 daemon cases, and F-IMG8 discovery.'
+echo 'F-C8C3/F-C8C5 container cases remain assigned to orchestrator/CI root acceptance.'
 echo 'WP4b deferral: F-INIT6 thala health acceptance.'
+echo 'F-IMG7 deferred to WP4b: thala-ctl preflight/up acknowledgement behavior is not delivered in WP4a-1.'
+echo 'F-CRED6 deferred to WP5: credential cache rebuild after container restart needs the WP5 cache implementation; not counted as pass.'
 echo 'WP8 deferral (§13.4): F-IMG10 launch/gate assertions; M3 container reruns follow §12.4 after their integration prerequisites land.'
 echo 'Orchestrator/CI root acceptance still required for F-C8C3 and F-C8C5; Codex sandbox cannot run those fixtures.'

@@ -193,6 +193,172 @@ pub struct DispatchRecord {
     pub reserve: LedgerEntry,
 }
 
+/// Persist the open/close edge for a durable M4 dispatch gate.
+pub fn set_dispatch_gate(
+    connection: &rusqlite::Connection,
+    reason: thala_domain::release::DispatchGateReason,
+    origin: &str,
+    detail: &str,
+    open: bool,
+) -> Result<(), StoreError> {
+    if origin.trim().is_empty() {
+        return Err(StoreError::InvalidData("dispatch gate origin 不可為空".into()));
+    }
+    immediate(connection, |tx| set_dispatch_gate_tx(tx, reason, origin, detail, open))
+}
+
+/// Change an operator-owned gate only if no release switch is in progress.
+pub fn set_dispatch_gate_checked(
+    connection: &rusqlite::Connection,
+    reason: thala_domain::release::DispatchGateReason,
+    origin: &str,
+    detail: &str,
+    open: bool,
+) -> Result<(), StoreError> {
+    if origin.trim().is_empty() {
+        return Err(StoreError::InvalidData("dispatch gate origin 不可為空".into()));
+    }
+    immediate(connection, |tx| {
+        require_no_release_switch(tx)?;
+        set_dispatch_gate_tx(tx, reason, origin, detail, open)
+    })
+}
+
+/// Close a gate only when its current open row has the requested origin.
+pub fn close_dispatch_gate_origin(
+    connection: &rusqlite::Connection,
+    reason: thala_domain::release::DispatchGateReason,
+    origin: &str,
+    reject_release_switch: bool,
+) -> Result<bool, StoreError> {
+    immediate(connection, |tx| {
+        if reject_release_switch {
+            require_no_release_switch(tx)?;
+        }
+        close_dispatch_gate_origin_tx(tx, reason, origin)
+    })
+}
+
+fn close_dispatch_gate_origin_tx(
+    tx: &Transaction<'_>,
+    reason: thala_domain::release::DispatchGateReason,
+    origin: &str,
+) -> Result<bool, StoreError> {
+    let reason_tag = enum_tag(&reason)?;
+    let gate_id: Option<String> = tx
+        .query_row(
+            "SELECT gate_id FROM dispatch_gates
+             WHERE reason = ?1 AND origin = ?2 AND closed_seq IS NULL",
+            params![reason_tag, origin],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(gate_id) = gate_id else {
+        return Ok(false);
+    };
+    let seq = allocate_seq(tx)?;
+    tx.execute(
+        "UPDATE dispatch_gates SET closed_seq = ?1 WHERE gate_id = ?2 AND closed_seq IS NULL",
+        params![seq, gate_id],
+    )?;
+    insert_notification_tx(
+        tx,
+        None,
+        NotificationKind::DispatchGateChanged,
+        current_facts_seq(tx)?,
+        current_unix_seconds(),
+    )?;
+    Ok(true)
+}
+
+pub(crate) fn set_dispatch_gate_tx(
+    tx: &Transaction<'_>,
+    reason: thala_domain::release::DispatchGateReason,
+    origin: &str,
+    detail: &str,
+    open: bool,
+) -> Result<(), StoreError> {
+    let reason_tag = enum_tag(&reason)?;
+    let current: Option<String> = tx
+        .query_row(
+            "SELECT gate_id FROM dispatch_gates WHERE reason = ?1 AND closed_seq IS NULL",
+            [&reason_tag],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match (open, current) {
+        (true, Some(_)) | (false, None) => Ok(()),
+        (true, None) => {
+            let seq = allocate_seq(tx)?;
+            let gate_id = format!("{reason_tag}:{seq}");
+            tx.execute(
+                "INSERT INTO dispatch_gates(gate_id, reason, origin, detail, opened_seq)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![gate_id, reason_tag, origin, detail, seq],
+            )?;
+            insert_notification_tx(
+                tx,
+                None,
+                NotificationKind::DispatchGateChanged,
+                current_facts_seq(tx)?,
+                current_unix_seconds(),
+            )?;
+            Ok(())
+        }
+        (false, Some(gate_id)) => {
+            let seq = allocate_seq(tx)?;
+            tx.execute(
+                "UPDATE dispatch_gates SET closed_seq = ?1 WHERE gate_id = ?2 AND closed_seq IS NULL",
+                params![seq, gate_id],
+            )?;
+            insert_notification_tx(
+                tx,
+                None,
+                NotificationKind::DispatchGateChanged,
+                current_facts_seq(tx)?,
+                current_unix_seconds(),
+            )?;
+            Ok(())
+        }
+    }
+}
+
+fn dispatch_gates_tx(
+    tx: &rusqlite::Connection,
+) -> Result<Vec<thala_domain::release::DispatchGateRecord>, StoreError> {
+    crate::facts::load_dispatch_gates(tx)
+}
+
+fn launch_gate_open_tx(tx: &rusqlite::Connection) -> Result<bool, StoreError> {
+    Ok(thala_domain::release::launch_allowed(&dispatch_gates_tx(tx)?))
+}
+
+fn require_no_release_switch(tx: &Transaction<'_>) -> Result<(), StoreError> {
+    if dispatch_gates_tx(tx)?.iter().any(|gate| {
+        gate.reason == thala_domain::release::DispatchGateReason::ReleaseSwitch
+            && gate.closed_seq.is_none()
+    }) {
+        Err(StoreError::ReleaseSwitchInProgress)
+    } else {
+        Ok(())
+    }
+}
+
+fn require_submit_open(tx: &Transaction<'_>, smoke: bool) -> Result<(), StoreError> {
+    let gates = dispatch_gates_tx(tx)?;
+    let claims = tx.query_row("SELECT count(*) FROM claims", [], |row| row.get::<_, i64>(0))?;
+    if !thala_domain::release::submit_allowed(&gates, claims as u32, smoke) {
+        if gates.iter().any(|gate| {
+            gate.reason == thala_domain::release::DispatchGateReason::ReleaseSwitch
+                && gate.closed_seq.is_none()
+        }) {
+            return Err(StoreError::ReleaseSwitchInProgress);
+        }
+        return Err(StoreError::IntakeClosed);
+    }
+    Ok(())
+}
+
 /// Inputs for atomic terminal collection.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HarvestRecord {
@@ -1045,6 +1211,9 @@ impl_json_value!(
     thala_domain::candidate::Lineage,
     thala_domain::ship_candidate::ConflictInfo,
     thala_domain::ship_candidate::MergeStrategy,
+    thala_domain::release::DispatchGateReason,
+    thala_domain::job::UidPoolKind,
+    thala_domain::budget::UsageSourceKind,
     thala_domain::persona::Persona,
     thala_domain::job::Shell,
     thala_domain::job::InputManifest,
@@ -1143,6 +1312,7 @@ fn allocate_seq(tx: &Transaction<'_>) -> Result<i64, StoreError> {
 /// Insert an immutable spec version. The digest is always stored as lowercase hexadecimal.
 pub fn insert_spec(connection: &rusqlite::Connection, spec: &Spec) -> Result<(), StoreError> {
     immediate(connection, |tx| {
+        require_no_release_switch(tx)?;
         insert_spec_tx(tx, spec)?;
         insert_notification_tx(
             tx,
@@ -1322,6 +1492,8 @@ pub fn submit_claim(
     }
 
     immediate(connection, |tx| {
+        require_no_release_switch(tx)?;
+        require_submit_open(tx, false)?;
         insert_spec_tx(tx, &record.spec)?;
         insert_workflow_tx(tx, workflow)?;
         let claim = Claim {
@@ -1379,6 +1551,7 @@ pub fn insert_authorization_version(
     authorization: &Authorization,
 ) -> Result<(), StoreError> {
     immediate(connection, |tx| {
+        require_no_release_switch(tx)?;
         insert_authorization_version_tx(tx, claim, version, authorization)?;
         insert_notification_tx(
             tx,
@@ -1491,7 +1664,12 @@ fn snapshot_tags(snapshot: &Snapshot) -> (&'static str, &'static str) {
 
 /// Insert a budget using its scope/owner pair as the relational authority.
 pub fn insert_budget(connection: &rusqlite::Connection, budget: &Budget) -> Result<(), StoreError> {
-    immediate(connection, |tx| insert_budget_tx(tx, budget))
+    immediate(connection, |tx| {
+        if budget.scope == thala_domain::budget::BudgetScope::Api {
+            require_no_release_switch(tx)?;
+        }
+        insert_budget_tx(tx, budget)
+    })
 }
 
 pub(crate) fn insert_budget_tx(tx: &Transaction<'_>, budget: &Budget) -> Result<(), StoreError> {
@@ -2486,6 +2664,21 @@ pub fn dispatch_job(
     worktree_capacity: u32,
     now: u64,
 ) -> Result<DispatchOutcome, StoreError> {
+    dispatch_job_with_api_budget(connection, record, worktree_capacity, now, None, None)
+}
+
+/// Dispatch with the configured pi API profile and per-job API reservation.
+///
+/// A pi job must use this entry point so its API budget is checked and reserved in the same
+/// transaction as its claim budget and Ready row.
+pub fn dispatch_job_with_api_budget(
+    connection: &rusqlite::Connection,
+    record: &DispatchRecord,
+    worktree_capacity: u32,
+    now: u64,
+    api_profile: Option<&str>,
+    api_reserve_per_job: Option<thala_domain::budget::Units>,
+) -> Result<DispatchOutcome, StoreError> {
     immediate(connection, |tx| {
         let existing_claim: Option<String> = tx
             .query_row(
@@ -2511,6 +2704,21 @@ pub fn dispatch_job(
             return Err(StoreError::InvalidData(
                 "dispatch_job 只接受 current Ready job".into(),
             ));
+        }
+
+        if !launch_gate_open_tx(tx)? {
+            return Ok(DispatchOutcome::CapacityFull);
+        }
+
+        let is_pi = record.job.agent_model.harness == "pi";
+        if is_pi != api_profile.is_some() || is_pi != api_reserve_per_job.is_some() {
+            return if is_pi {
+                Ok(DispatchOutcome::BudgetExhausted)
+            } else {
+                Err(StoreError::InvalidData(
+                    "非 pi job 不可攜帶 API profile 預留".into(),
+                ))
+            };
         }
 
         let facts = crate::facts::load_claim_facts_in_transaction(tx, &record.job.claim)?;
@@ -2543,6 +2751,37 @@ pub fn dispatch_job(
         ) {
             return Ok(DispatchOutcome::CapacityFull);
         }
+
+        let subscription_reservation = if harness.is_some() && !is_pi {
+            let Some(reservation) = subscription_reservation_for_job(
+                tx,
+                &record.job,
+                facts
+                    .latest_authorization
+                    .as_ref()
+                    .unwrap_or(&facts.authorization),
+                now,
+            )? else {
+                return Ok(DispatchOutcome::CapacityFull);
+            };
+            Some(reservation)
+        } else {
+            None
+        };
+
+        let api_budget = if let (Some(profile), Some(reserve)) =
+            (api_profile, api_reserve_per_job)
+        {
+            let Some((budget, remaining)) = api_profile_budget_tx(tx, profile)? else {
+                return Ok(DispatchOutcome::BudgetExhausted);
+            };
+            if thala_domain::budget::pi_dispatchable_remaining(remaining, reserve).0 == 0 {
+                return Ok(DispatchOutcome::BudgetExhausted);
+            }
+            Some((budget, reserve))
+        } else {
+            None
+        };
 
         if validate_dispatch_ledger(
             record,
@@ -2582,6 +2821,69 @@ pub fn dispatch_job(
             .map_err(|error| ledger_store_error("Reserve", error))?;
         insert_ledger_entry_tx(tx, &reserve)?;
 
+        if let Some((subscription, quota_pct)) = subscription_reservation {
+            let reserved_seq = allocate_seq(tx)?;
+            tx.execute(
+                "INSERT INTO subscription_reservations(
+                   job_id, attempt, subscription, slot, quota_pct, ledger_reservation_id, reserved_seq
+                 ) VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6)",
+                params![
+                    record.job.r#ref.job.as_ref(),
+                    record.job.r#ref.attempt,
+                    subscription,
+                    quota_pct,
+                    record.job.reservation.as_ref(),
+                    reserved_seq,
+                ],
+            )?;
+        }
+
+        if let Some((budget, api_reserve)) = api_budget {
+            let reservation = thala_domain::ids::ReservationId::from(format!(
+                "api:{}:{}",
+                record.job.r#ref.job, record.job.r#ref.attempt
+            ));
+            let estimate = LedgerEntry {
+                id: LedgerEntryId::from(format!("{}:{}:api-estimate", record.job.r#ref.job, record.job.r#ref.attempt)),
+                budget: budget.id.clone(),
+                reservation: reservation.clone(),
+                kind: thala_domain::budget::LedgerKind::Estimate,
+                amount: api_reserve,
+                job: None,
+                settlement_key: None,
+                seq: Seq(allocate_seq(tx)? as u64),
+            };
+            let mut api_history = crate::facts::load_ledger(tx, &record.job.claim)?;
+            ledger_apply(&budget, &api_history, &estimate)
+                .map_err(|error| ledger_store_error("API Estimate", error))?;
+            insert_ledger_entry_tx(tx, &estimate)?;
+            api_history.push(estimate);
+            let api_reserved = LedgerEntry {
+                id: LedgerEntryId::from(format!("{}:{}:api-reserve", record.job.r#ref.job, record.job.r#ref.attempt)),
+                budget: budget.id.clone(),
+                reservation,
+                kind: thala_domain::budget::LedgerKind::Reserve,
+                amount: api_reserve,
+                job: None,
+                settlement_key: None,
+                seq: Seq(allocate_seq(tx)? as u64),
+            };
+            ledger_apply(&budget, &api_history, &api_reserved)
+                .map_err(|error| ledger_store_error("API Reserve", error))?;
+            insert_ledger_entry_tx(tx, &api_reserved)?;
+            tx.execute(
+                "INSERT INTO job_api_reservations(job_id, attempt, budget_id, reservation_id, profile)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    record.job.r#ref.job.as_ref(),
+                    record.job.r#ref.attempt,
+                    budget.id.as_ref(),
+                    format!("api:{}:{}", record.job.r#ref.job, record.job.r#ref.attempt),
+                    api_profile.unwrap_or_default(),
+                ],
+            )?;
+        }
+
         insert_notification_tx(
             tx,
             Some(&record.job.claim),
@@ -2591,6 +2893,130 @@ pub fn dispatch_job(
         )?;
         Ok(DispatchOutcome::Dispatched)
     })
+}
+
+fn subscription_reservation_for_job(
+    tx: &Transaction<'_>,
+    job: &Job,
+    authorization: &Authorization,
+    now_unix: u64,
+) -> Result<Option<(String, u8)>, StoreError> {
+    let subscription = job.agent_model.harness.clone();
+    let mut statement = tx.prepare(
+        "SELECT job_id, attempt, subscription, quota_pct, reserved_seq, released_seq
+         FROM subscription_reservations ORDER BY reserved_seq, job_id, attempt",
+    )?;
+    let active = statement
+        .query_map([], |row| {
+            let job_id: String = row.get(0)?;
+            let attempt: u32 = row.get(1)?;
+            Ok(thala_domain::resource::SubscriptionReservationRecord {
+                subscription: row.get(2)?,
+                job: JobRef {
+                    job: thala_domain::ids::JobId::from(job_id),
+                    attempt,
+                },
+                slot: true,
+                quota_pct: row.get(3)?,
+                reserved_seq: Seq(u64::try_from(row.get::<_, i64>(4)?).unwrap_or_default()),
+                released_seq: row
+                    .get::<_, Option<i64>>(5)?
+                    .map(|value| Seq(u64::try_from(value).unwrap_or_default())),
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(statement);
+
+    let (_, quotas) = crate::facts::load_runtime_agent_observations(tx)?;
+    let observed = quotas
+        .iter()
+        .find(|quota| quota.subscription == subscription && quota.agent_model == job.agent_model)
+        .map(|quota| thala_domain::resource::merge_quota_windows(quota, &[], now_unix, 21_600))
+        .unwrap_or_else(|| thala_domain::resource::SubscriptionAvailability {
+            subscription: subscription.clone(),
+            agent_model: job.agent_model.clone(),
+            weekly_remaining_pct: None,
+            five_hour_exhausted: false,
+            rate_limited_retry_after_secs: None,
+            credential_ok: true,
+            cli_present: true,
+            weekly_reset_unix: None,
+            five_hour_reset_unix: None,
+            observed_unix: None,
+            valid_until_unix: None,
+            weekly_observed_unix: None,
+            five_hour_observed_unix: None,
+        });
+    let quota_pct = match job.persona {
+        thala_domain::persona::Persona::Planner => 2,
+        thala_domain::persona::Persona::Builder => 5,
+        thala_domain::persona::Persona::Reviewer => 3,
+    };
+    match thala_domain::resource::subscription_reservation_ok(
+        &subscription,
+        &active,
+        &observed,
+        authorization.max_concurrent_jobs_per_subscription,
+        quota_pct,
+    ) {
+        Ok(()) => Ok(Some((subscription, quota_pct))),
+        Err(_) => Ok(None),
+    }
+}
+
+fn api_profile_budget_tx(
+    tx: &Transaction<'_>,
+    profile: &str,
+) -> Result<Option<(Budget, thala_domain::budget::Units)>, StoreError> {
+    let provider = thala_domain::budget::api_budget_provider(profile);
+    let latest: Option<(String, i64)> = tx
+        .query_row(
+            "SELECT budget_id, limit_units FROM budgets
+             WHERE scope = 'api' AND provider = ?1 AND unit_kind = 'kilo_tokens'
+             ORDER BY CAST(substr(budget_id, instr(budget_id, ':v') + 2) AS INTEGER) DESC
+             LIMIT 1",
+            [&provider],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((budget_id, limit)) = latest else {
+        return Ok(None);
+    };
+    let consumed: i64 = tx.query_row(
+        "SELECT coalesce(sum(CASE kind WHEN 'reserve' THEN amount WHEN 'release' THEN -amount ELSE 0 END), 0)
+         FROM budget_ledger WHERE budget_id IN
+           (SELECT budget_id FROM budgets WHERE scope = 'api' AND provider = ?1 AND unit_kind = 'kilo_tokens')",
+        [&provider],
+        |row| row.get(0),
+    )?;
+    let overrun: i64 = tx.query_row(
+        "SELECT coalesce(sum(u.overrun_units), 0)
+         FROM job_usage u JOIN job_api_reservations r USING(job_id, attempt)
+         WHERE r.profile = ?1",
+        [profile],
+        |row| row.get(0),
+    )?;
+    let remaining = thala_domain::budget::api_profile_remaining(
+        thala_domain::budget::Units(u64::try_from(limit).map_err(|_| {
+            StoreError::InvalidData("API budget limit 為負值".into())
+        })?),
+        thala_domain::budget::Units(u64::try_from(consumed.max(0)).map_err(|_| {
+            StoreError::InvalidData("API budget 用量超出範圍".into())
+        })?),
+        thala_domain::budget::Units(u64::try_from(overrun.max(0)).map_err(|_| {
+            StoreError::InvalidData("API budget overrun 超出範圍".into())
+        })?),
+    );
+    let budget = Budget::new(
+        thala_domain::ids::BudgetId::from(budget_id),
+        thala_domain::budget::BudgetScope::Api,
+        BudgetOwner::Api { provider },
+        thala_domain::budget::Units(u64::try_from(limit).map_err(|_| {
+            StoreError::InvalidData("API budget limit 為負值".into())
+        })?),
+    )
+    .map_err(|error| StoreError::InvalidData(error.to_string()))?;
+    Ok(Some((budget, remaining)))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2767,6 +3193,9 @@ pub fn begin_launch(
         if state != "ready" || is_current != 1 {
             return Ok(false);
         }
+        if !launch_gate_open_tx(tx)? {
+            return Ok(false);
+        }
         let claim = ClaimId::from(claim_text);
         let facts = crate::facts::load_claim_facts_in_transaction(tx, &claim)?;
         if facts.claim.closure.is_some()
@@ -2792,6 +3221,142 @@ pub fn begin_launch(
             current_unix_seconds(),
         )?;
         Ok(true)
+    })
+}
+
+/// Acquire one UID from the persona's configured pool and mark the Ready job launch-pending
+/// in the same SQLite transaction as the gate check.
+pub fn begin_launch_with_uid_pool(
+    connection: &rusqlite::Connection,
+    job: &JobRef,
+    isolation: JobIsolation,
+    pool: &[(u32, u32)],
+) -> Result<bool, StoreError> {
+    immediate(connection, |tx| {
+        let row: Option<(String, String, i64, String)> = tx
+            .query_row(
+                "SELECT claim_id, state, is_current, persona FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+                params![job.job.as_ref(), job.attempt],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        let Some((claim_text, state, is_current, persona_text)) = row else {
+            return Ok(false);
+        };
+        if state != "ready" || is_current != 1 || !launch_gate_open_tx(tx)? {
+            return Ok(false);
+        }
+        let claim = ClaimId::from(claim_text);
+        let facts = crate::facts::load_claim_facts_in_transaction(tx, &claim)?;
+        if facts.claim.closure.is_some()
+            || (isolation == JobIsolation::SameUidOptIn
+                && !facts
+                    .latest_authorization
+                    .as_ref()
+                    .unwrap_or(&facts.authorization)
+                    .same_uid_opt_in)
+        {
+            return Ok(false);
+        }
+        let persona: thala_domain::persona::Persona =
+            serde_json::from_str(&format!("\"{persona_text}\""))?;
+        let pool_kind = thala_domain::job::uid_pool_for(persona, false);
+        let selected = pool.iter().find(|(uid, _)| {
+            tx.query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM uid_leases WHERE uid = ?1 AND released_seq IS NULL)",
+                [uid],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap_or(false)
+        });
+        let Some((uid, gid)) = selected else {
+            return Err(StoreError::UidPoolExhausted { pool: pool_kind });
+        };
+        let lease_seq = allocate_seq(tx)?;
+        let lease_id = format!("{}:{}", job.job, job.attempt);
+        tx.execute(
+            "INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                lease_id,
+                enum_tag(&pool_kind)?,
+                uid,
+                gid,
+                job.job.as_ref(),
+                job.attempt,
+                lease_seq,
+            ],
+        )?;
+        let pending_seq = allocate_seq(tx)?;
+        tx.execute(
+            "UPDATE jobs SET launch_pending_seq = ?1 WHERE job_id = ?2 AND attempt = ?3",
+            params![pending_seq, job.job.as_ref(), job.attempt],
+        )?;
+        insert_notification_tx(
+            tx,
+            Some(&claim),
+            NotificationKind::NextStepChanged,
+            current_facts_seq(tx)?,
+            current_unix_seconds(),
+        )?;
+        Ok(true)
+    })
+}
+
+/// Mark a UID lease safe for release after the process scan confirms the UID is empty.
+pub fn mark_uid_processes_cleared(
+    connection: &rusqlite::Connection,
+    job: &JobRef,
+) -> Result<(), StoreError> {
+    immediate(connection, |tx| {
+        require_no_release_switch(tx)?;
+        let seq = allocate_seq(tx)?;
+        let changed = tx.execute(
+            "UPDATE uid_leases SET processes_cleared_seq = ?1
+             WHERE job_id = ?2 AND attempt = ?3 AND processes_cleared_seq IS NULL AND released_seq IS NULL",
+            params![seq, job.job.as_ref(), job.attempt],
+        )?;
+        if changed == 0 {
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM uid_leases WHERE job_id = ?1 AND attempt = ?2 AND processes_cleared_seq IS NOT NULL)",
+                params![job.job.as_ref(), job.attempt],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                return Err(StoreError::InvalidData("UID lease 不存在".into()));
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Release a cleared UID lease after attempt cleanup has completed.
+pub fn release_uid_lease(
+    connection: &rusqlite::Connection,
+    job: &JobRef,
+    reason: &str,
+) -> Result<(), StoreError> {
+    immediate(connection, |tx| {
+        let cleared: Option<i64> = tx
+            .query_row(
+                "SELECT processes_cleared_seq FROM uid_leases WHERE job_id = ?1 AND attempt = ?2 AND released_seq IS NULL",
+                params![job.job.as_ref(), job.attempt],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        if cleared.is_none() {
+            return Err(StoreError::InvalidData(
+                "UID lease 仍有程序或尚未完成清理".into(),
+            ));
+        }
+        let seq = allocate_seq(tx)?;
+        tx.execute(
+            "UPDATE uid_leases SET released_seq = ?1, release_reason = ?2
+             WHERE job_id = ?3 AND attempt = ?4 AND released_seq IS NULL",
+            params![seq, reason, job.job.as_ref(), job.attempt],
+        )?;
+        Ok(())
     })
 }
 
@@ -2843,6 +3408,121 @@ pub fn supersede_ready_job(
     immediate(connection, |tx| supersede_ready_job_tx(tx, job, now_unix))
 }
 
+/// Persist one usage row per attempt. Replaying identical usage is idempotent; conflicting
+/// values for the same attempt are rejected without replacing the original observation.
+pub fn record_job_usage(
+    connection: &rusqlite::Connection,
+    usage: &thala_domain::budget::UsageRecord,
+    settled_units: thala_domain::budget::Units,
+    overrun_units: thala_domain::budget::Units,
+) -> Result<(), StoreError> {
+    immediate(connection, |tx| {
+        let existing: Option<(String, String, String, i64, i64, i64, i64, Option<i64>, i64, i64)> = tx
+            .query_row(
+                "SELECT agent_harness, agent_model, source, input_tokens, output_tokens,
+                        cache_read_tokens, cache_write_tokens, cost_micros, settled_units, overrun_units
+                 FROM job_usage WHERE job_id = ?1 AND attempt = ?2",
+                params![usage.job.job.as_ref(), usage.job.attempt],
+                |row| {
+                    Ok((
+                        row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?,
+                        row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let fields = (
+            usage.agent_model.harness.clone(),
+            usage.agent_model.model.clone(),
+            enum_tag(&usage.source)?,
+            sqlite_units(usage.input_tokens, "input tokens")?,
+            sqlite_units(usage.output_tokens, "output tokens")?,
+            sqlite_units(usage.cache_read_tokens, "cache read tokens")?,
+            sqlite_units(usage.cache_write_tokens, "cache write tokens")?,
+            usage
+                .cost_micros
+                .map(|value| sqlite_units(value, "usage cost"))
+                .transpose()?,
+            sqlite_units(settled_units.0, "settled usage")?,
+            sqlite_units(overrun_units.0, "usage overrun")?,
+        );
+        if let Some(existing) = existing {
+            if existing == fields {
+                return Ok(());
+            }
+            return Err(StoreError::InvalidData(
+                "job usage 重放內容與已記錄值不同".into(),
+            ));
+        }
+        let job_binding: Option<(String, String)> = tx
+            .query_row(
+                "SELECT agent_harness, agent_model FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+                params![usage.job.job.as_ref(), usage.job.attempt],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if job_binding.as_ref()
+            != Some(&(
+                usage.agent_model.harness.clone(),
+                usage.agent_model.model.clone(),
+            ))
+        {
+            return Err(StoreError::InvalidData(
+                "job usage harness/model 與 job binding 不一致".into(),
+            ));
+        }
+        let recorded_seq = allocate_seq(tx)?;
+        tx.execute(
+            "INSERT INTO job_usage(job_id, attempt, agent_harness, agent_model, source,
+               input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+               settled_units, overrun_units, cost_micros, recorded_seq)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                usage.job.job.as_ref(),
+                usage.job.attempt,
+                fields.0,
+                fields.1,
+                fields.2,
+                fields.3,
+                fields.4,
+                fields.5,
+                fields.6,
+                fields.8,
+                fields.9,
+                fields.7,
+                recorded_seq,
+            ],
+        )?;
+        Ok(())
+    })
+}
+
+fn sqlite_units(value: u64, label: &str) -> Result<i64, StoreError> {
+    i64::try_from(value)
+        .map_err(|_| StoreError::InvalidData(format!("{label} 超出 SQLite INTEGER 範圍")))
+}
+
+fn release_subscription_reservation_tx(
+    tx: &Transaction<'_>,
+    job: &JobRef,
+) -> Result<(), StoreError> {
+    let active: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM subscription_reservations
+         WHERE job_id = ?1 AND attempt = ?2 AND released_seq IS NULL)",
+        params![job.job.as_ref(), job.attempt],
+        |row| row.get(0),
+    )?;
+    if active {
+        let seq = allocate_seq(tx)?;
+        tx.execute(
+            "UPDATE subscription_reservations SET released_seq = ?1
+             WHERE job_id = ?2 AND attempt = ?3 AND released_seq IS NULL",
+            params![seq, job.job.as_ref(), job.attempt],
+        )?;
+    }
+    Ok(())
+}
+
 fn supersede_ready_job_tx(
     tx: &Transaction<'_>,
     job: &JobRef,
@@ -2871,6 +3551,7 @@ fn supersede_ready_job_tx(
         "UPDATE jobs SET is_current = 0 WHERE job_id = ?1 AND attempt = ?2 AND is_current = 1",
         params![job.job.as_ref(), job.attempt],
     )?;
+    release_subscription_reservation_tx(tx, job)?;
 
     let claim = ClaimId::from(claim);
     let history = crate::facts::load_ledger(tx, &claim)?;
@@ -4301,6 +4982,7 @@ where
              WHERE job_id = ?1 AND attempt = ?2 AND state = 'launched' AND terminal_collected = 0",
             params![record.job.job.as_ref(), record.job.attempt],
         )?;
+        release_subscription_reservation_tx(tx, &record.job)?;
 
         let history = crate::facts::load_ledger(tx, &claim)?;
         let reservation_history = history
@@ -4730,6 +5412,7 @@ pub fn request_answer(
     request: &thala_domain::decision::AnswerRequest,
 ) -> Result<String, StoreError> {
     immediate(connection, |tx| {
+        require_no_release_switch(tx)?;
         let question_json = json(&request.question)?;
         let answer_json = json(&request.answer)?;
         let origin = enum_tag(&request.origin)?;

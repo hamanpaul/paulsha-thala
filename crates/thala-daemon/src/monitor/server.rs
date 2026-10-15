@@ -16,7 +16,7 @@ use thala_domain::projection::{
 };
 use thala_store::facts;
 
-const SUPPORTED_PROTOCOL: MonitorProtocolVersion = MonitorProtocolVersion(1);
+const SUPPORTED_PROTOCOL: MonitorProtocolVersion = MonitorProtocolVersion(2);
 const MAX_JSON_LINE: usize = 4 * 1024 * 1024;
 const MAX_CONNECTIONS: usize = 32;
 const REQUEST_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1101,11 +1101,16 @@ mod tests {
         DerivedViewRecord, DoctorEntry, DoctorKind, MonitorCursor, MonitorQuery, MonitorReply,
         NextStepView, WorkflowProgress,
     };
-    use thala_store::connection::{open_path, open_read_only, Connection};
+    use thala_store::connection::{open_path, open_read_only, StoreConnectionReceipt};
     use thala_store::write::persist_derived_view;
     use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
 
-    fn fixture() -> (tempfile::TempDir, Connection, ClaimId, DerivedViewRecord) {
+    fn fixture() -> (
+        tempfile::TempDir,
+        StoreConnectionReceipt,
+        ClaimId,
+        DerivedViewRecord,
+    ) {
         let root = tempfile::tempdir().expect("create monitor test state root");
         let database =
             open_path(&root.path().join("state.sqlite")).expect("create monitor test database");

@@ -268,7 +268,7 @@ pub fn managed_orphan(runtime: &TestRuntime, name: &str) -> io::Result<PathBuf> 
 pub fn ready_builder_fixture() -> (
     TestRuntime,
     thala_daemon::config::DaemonConfig,
-    thala_store::connection::Connection,
+    thala_store::connection::StoreConnectionReceipt,
     thala_domain::job::Job,
 ) {
     ready_builder_fixture_with_seed_inputs(std::collections::BTreeMap::new())
@@ -279,7 +279,7 @@ pub fn ready_builder_fixture_with_seed_inputs(
 ) -> (
     TestRuntime,
     thala_daemon::config::DaemonConfig,
-    thala_store::connection::Connection,
+    thala_store::connection::StoreConnectionReceipt,
     thala_domain::job::Job,
 ) {
     ready_builder_fixture_inner(seed_inputs, false)
@@ -290,7 +290,7 @@ pub fn ready_builder_fixture_with_seed_inputs(
 pub fn ready_builder_cargo_fixture() -> (
     TestRuntime,
     thala_daemon::config::DaemonConfig,
-    thala_store::connection::Connection,
+    thala_store::connection::StoreConnectionReceipt,
     thala_domain::job::Job,
 ) {
     ready_builder_fixture_inner(std::collections::BTreeMap::new(), true)
@@ -333,7 +333,7 @@ fn ready_builder_fixture_inner(
 ) -> (
     TestRuntime,
     thala_daemon::config::DaemonConfig,
-    thala_store::connection::Connection,
+    thala_store::connection::StoreConnectionReceipt,
     thala_domain::job::Job,
 ) {
     use std::time::{SystemTime, UNIX_EPOCH};

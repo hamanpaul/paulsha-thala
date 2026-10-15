@@ -24,7 +24,7 @@ use thala_domain::resource::SubscriptionAvailability;
 use thala_domain::skill::SkillListSnapshot;
 use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
 use thala_domain::workflow::{Workflow, WorkflowKind};
-use thala_store::connection::Connection;
+use thala_store::connection::{Connection, StoreConnectionReceipt};
 
 const WORKFLOW_FIXTURES: [(&str, &str); 8] = [
     (
@@ -321,9 +321,7 @@ fn handle_command(
         } => {
             let refresh_agents = agents || !skills;
             let refresh_skills = skills || !agents;
-            let mut connection =
-                thala_store::connection::open_path(Path::new(&config.paths.state_db))
-                    .map_err(|_| CliError::Store)?;
+            let mut connection = open_checked_state(config)?;
             let agent_count = if refresh_agents {
                 refresh_agent_snapshots(config, &mut connection, environment)?
             } else {
@@ -385,10 +383,9 @@ fn submit(
         ));
     }
     let workflow = built_in_workflow(&record.workflow)?;
-    let connection = thala_store::connection::open_path(Path::new(&config.paths.state_db))
-        .map_err(|_| CliError::Store)?;
+    let connection = open_checked_state(config)?;
     thala_store::write::submit_claim(&connection, &record, &workflow)
-        .map_err(|_| CliError::Store)?;
+        .map_err(map_business_write_error)?;
     if text {
         Ok(format!("已提交 claim：{}", record.claim))
     } else {
@@ -412,8 +409,7 @@ fn revise_spec(
     if spec.validate().is_err() {
         return Err(CliError::Input("spec 必須至少包含一項有效的驗收標準"));
     }
-    let connection = thala_store::connection::open_path(Path::new(&config.paths.state_db))
-        .map_err(|_| CliError::Store)?;
+    let connection = open_checked_state(config)?;
     let current_spec: Option<(String, u32)> = connection
         .query_row(
             "SELECT spec_id, spec_version FROM claims WHERE claim_id = ?1 AND closure_kind IS NULL",
@@ -428,7 +424,7 @@ fn revise_spec(
     if spec.id.as_ref() != spec_id || spec.version <= version {
         return Err(CliError::Input("修訂 spec 必須沿用 spec id 並提高版本"));
     }
-    thala_store::write::insert_spec(&connection, &spec).map_err(|_| CliError::Store)?;
+    thala_store::write::insert_spec(&connection, &spec).map_err(map_business_write_error)?;
     if text {
         Ok(format!("已提交 claim {claim} 的 spec 修訂"))
     } else {
@@ -453,8 +449,7 @@ fn revise_authorization(
     authorization
         .validate()
         .map_err(|_| CliError::Input("授權含有重複的 agent model"))?;
-    let connection = thala_store::connection::open_path(Path::new(&config.paths.state_db))
-        .map_err(|_| CliError::Store)?;
+    let connection = open_checked_state(config)?;
     let current_version: Option<u32> = connection
         .query_row(
             "SELECT max(version) FROM authorization WHERE claim_id = ?1",
@@ -476,7 +471,7 @@ fn revise_authorization(
         authorization.version,
         &authorization,
     )
-    .map_err(|_| CliError::Store)?;
+    .map_err(map_business_write_error)?;
     if text {
         Ok(format!("已提交 claim {claim} 的授權修訂"))
     } else {
@@ -525,8 +520,7 @@ fn decide(
     let input = read_json_file(answer_path)?;
     let answer: AnswerRecord =
         serde_json::from_value(input).map_err(|_| CliError::Input("AnswerRecord 格式錯誤"))?;
-    let connection = thala_store::connection::open_path(Path::new(&config.paths.state_db))
-        .map_err(|_| CliError::Store)?;
+    let connection = open_checked_state(config)?;
     let claim = ClaimId::from(claim);
     let view = thala_store::facts::load_derived_view(&connection, &claim)
         .map_err(|_| CliError::Store)?
@@ -550,7 +544,7 @@ fn decide(
             origin: DecisionOrigin::MainAgentCli,
         },
     )
-    .map_err(|_| CliError::Store)?;
+    .map_err(map_business_write_error)?;
     if text {
         Ok(format!("回答要求 {request_id} 已送出，待 Core 處理"))
     } else {
@@ -571,8 +565,7 @@ fn cancel(
     if reason.trim().is_empty() {
         return Err(CliError::Input("cancel 需要非空的結案原因"));
     }
-    let connection = thala_store::connection::open_path(Path::new(&config.paths.state_db))
-        .map_err(|_| CliError::Store)?;
+    let connection = open_checked_state(config)?;
     let is_open: bool = connection
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM claims WHERE claim_id = ?1 AND closure_kind IS NULL)",
@@ -586,7 +579,7 @@ fn cancel(
     let now = i64::try_from(unix_now()).map_err(|_| CliError::Store)?;
     let retention = i64::try_from(config.retention_secs).map_err(|_| CliError::Store)?;
     thala_store::write::cancel_claim(&connection, &ClaimId::from(claim), reason, now, retention)
-        .map_err(|_| CliError::Store)?;
+        .map_err(map_business_write_error)?;
     if text {
         Ok(format!("已結案 claim：{claim}；daemon 將處理取消要求"))
     } else {
@@ -1503,6 +1496,30 @@ fn read_json_file(path: &Path) -> Result<serde_json::Value, CliError> {
 
 fn json_output(value: &impl serde::Serialize) -> Result<String, CliError> {
     serde_json::to_string_pretty(value).map_err(|_| CliError::Store)
+}
+
+fn open_checked_state(config: &DaemonConfig) -> Result<StoreConnectionReceipt, CliError> {
+    let range = thala_domain::release::SchemaRangeRecord {
+        readable_min: 5,
+        readable_max: 5,
+        writable_min: 5,
+        writable_max: 5,
+        migrates_to: None,
+    };
+    thala_store::connection::open_checked(Path::new(&config.paths.state_db), &range, true)
+        .map_err(|_| CliError::Store)
+}
+
+fn map_business_write_error(error: thala_store::connection::StoreError) -> CliError {
+    match error {
+        thala_store::connection::StoreError::ReleaseSwitchInProgress => {
+            CliError::Rejected("維護中")
+        }
+        thala_store::connection::StoreError::IntakeClosed => {
+            CliError::Rejected("目前不收新 claim")
+        }
+        _ => CliError::Store,
+    }
 }
 
 fn unix_now() -> u64 {

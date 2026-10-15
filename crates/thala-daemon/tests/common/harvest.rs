@@ -23,13 +23,13 @@ use thala_domain::job::{
 use thala_domain::persona::Persona;
 use thala_domain::ship_candidate::{MergeStrategy, ShipCandidate, TargetTip};
 use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
-use thala_store::connection::Connection;
+use thala_store::connection::{Connection, StoreConnectionReceipt};
 use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
 
 pub struct CoreHarvestFixture {
     pub runtime: TestRuntime,
     pub config: DaemonConfig,
-    pub connection: Connection,
+    pub connection: StoreConnectionReceipt,
     pub job: Job,
     runtime_instance_id: String,
     terminal_path: PathBuf,

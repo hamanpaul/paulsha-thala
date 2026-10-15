@@ -3,14 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
-use thala_domain::agent::{
-    availability_inputs, effective_availability, merge_discovery, merge_quota_observation,
-    DiscoveryRecord, HarnessKind,
-};
+use thala_domain::agent::{availability_inputs, merge_discovery, DiscoveryRecord, HarnessKind};
 use thala_domain::authorization::{AgentModel, Authorization};
-use thala_domain::budget::{
-    balance, Budget, BudgetOwner, BudgetScope, LedgerEntry, SettlementKey, Units,
-};
+use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, LedgerEntry, SettlementKey, Units};
 use thala_domain::candidate::{
     AcceptanceRecord, Candidate, CandidateIdentity, CandidateRefRecord, Lineage, Surface,
 };
@@ -47,7 +42,9 @@ use thala_domain::projection::{
     MonitorError, NotificationKind, NotificationRecord, RuntimeStatusView, SkillStatusView,
 };
 use thala_domain::resource::{decide_availability, AvailabilityDecision};
-use thala_domain::resource::{ResourceFacts, SubscriptionAvailability};
+use thala_domain::resource::{
+    merge_quota_windows, ResourceFacts, SubscriptionAvailability, SubscriptionReservationRecord,
+};
 use thala_domain::ship_candidate::{ConflictInfo, MergeStrategy, ShipCandidate, TargetTip};
 use thala_domain::skill::{SkillListSnapshot, SkillValidation};
 use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
@@ -1350,12 +1347,18 @@ fn load_runtime_subscriptions(
     let mut availability = quotas
         .into_iter()
         .map(|(key, stored)| {
-            let stored = effective_availability(&stored, now_unix);
+            // Weekly and five-hour quota observations have independent clocks. A shared
+            // legacy valid_until value must not erase a still-current window.
+            let stored = merge_quota_windows(&stored, &[], now_unix, 21_600);
             let discovery = discoveries
                 .values()
                 .find(|record| harness_name(record.harness) == key.0);
             let value = discovery.map_or(Some(stored.clone()), |record| {
-                merge_quota_observation(None, Some(stored.clone()), record, now_unix)
+                let mut current = stored.clone();
+                current.cli_present = record.cli_present;
+                current.credential_ok = record.cli_present
+                    && record.login != thala_domain::agent::LoginState::LoggedOut;
+                Some(current)
             });
             (key, value)
         })
@@ -2407,6 +2410,46 @@ pub(crate) fn load_gate_records(connection: &Connection) -> Result<Vec<GateRecor
     .collect()
 }
 
+/// Load the durable M4 gate history used by dispatch and external-effect guards.
+pub fn load_dispatch_gates(
+    connection: &Connection,
+) -> Result<Vec<thala_domain::release::DispatchGateRecord>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT reason, opened_seq, closed_seq, detail FROM dispatch_gates
+         ORDER BY opened_seq, gate_id",
+    )?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(statement);
+    rows
+        .into_iter()
+        .map(|row| {
+            let (reason, opened_seq, closed_seq, detail) = row;
+            Ok(thala_domain::release::DispatchGateRecord {
+                reason: serde_json::from_str(&format!("\"{reason}\""))?,
+                opened_seq: Seq(u64::try_from(opened_seq)
+                    .map_err(|_| StoreError::InvalidData("dispatch gate 序號為負值".into()))?),
+                closed_seq: closed_seq
+                    .map(|value| {
+                        u64::try_from(value).map(Seq).map_err(|_| {
+                            StoreError::InvalidData("dispatch gate close 序號為負值".into())
+                        })
+                    })
+                    .transpose()?,
+                detail,
+            })
+        })
+        .collect()
+}
+
 fn load_evidence_seq(
     connection: &Connection,
     claim: &ClaimId,
@@ -2557,7 +2600,7 @@ fn load_candidate_refs(
 fn load_resources(
     connection: &Connection,
     authorization: &Authorization,
-    budgets: &[Budget],
+    _budgets: &[Budget],
     ledger: &[LedgerEntry],
 ) -> Result<ResourceFacts, StoreError> {
     let mut statement = connection.prepare(
@@ -2592,11 +2635,8 @@ fn load_resources(
         running_global = running_global.saturating_add(count);
         per_subscription.insert(harness, count);
     }
-    let api_budget_remaining = budgets
-        .iter()
-        .filter(|budget| budget.scope == BudgetScope::Api)
-        .map(|budget| balance(budget, ledger).remaining.0)
-        .fold(0u64, u64::saturating_add);
+    let api_budget_remaining = load_api_budget_remaining(connection, ledger)?;
+    let subscription_reservations = load_subscription_reservations(connection)?;
     let active_worktrees: i64 = connection.query_row(
         "SELECT count(*) FROM worktrees w
          WHERE w.deleted_seq IS NULL AND EXISTS (
@@ -2609,14 +2649,137 @@ fn load_resources(
         .map_err(|_| StoreError::InvalidData("worktree 數量超出 u32 範圍".into()))?;
     Ok(ResourceFacts {
         subscriptions: subscriptions.into_values().collect(),
-        api_budget_remaining: Units(api_budget_remaining),
+        api_budget_remaining,
         running_jobs_global: running_global,
         running_jobs_per_subscription: per_subscription,
         workspace_capacity: authorization
             .max_concurrent_jobs_global
             .saturating_sub(active_worktrees),
-        subscription_reservations: Vec::new(),
+        subscription_reservations,
     })
+}
+
+fn load_subscription_reservations(
+    connection: &Connection,
+) -> Result<Vec<SubscriptionReservationRecord>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT job_id, attempt, subscription, quota_pct, reserved_seq, released_seq
+         FROM subscription_reservations ORDER BY reserved_seq, job_id, attempt",
+    )?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, u32>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, u8>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, Option<i64>>(5)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(statement);
+    rows
+        .into_iter()
+        .map(|row| {
+            let (job_id, attempt, subscription, quota_pct, reserved_seq, released_seq) = row;
+            Ok(SubscriptionReservationRecord {
+                subscription,
+                job: JobRef {
+                    job: JobId::from(job_id),
+                    attempt,
+                },
+                slot: true,
+                quota_pct,
+                reserved_seq: seq(reserved_seq)?,
+                released_seq: released_seq.map(seq).transpose()?,
+            })
+        })
+        .collect()
+}
+
+fn load_api_budget_remaining(
+    connection: &Connection,
+    ledger: &[LedgerEntry],
+) -> Result<Units, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT budget_id, provider, limit_units FROM budgets
+         WHERE scope = 'api' AND provider LIKE 'pi:%' AND unit_kind = 'kilo_tokens'
+         ORDER BY provider, budget_id",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?,
+        ))
+    })?;
+    let mut profiles = BTreeMap::<String, (u32, BudgetId, u64, BTreeSet<BudgetId>)>::new();
+    for row in rows {
+        let (budget_id, provider, limit) = row?;
+        let version = budget_id
+            .rsplit_once(":v")
+            .and_then(|(_, version)| version.parse::<u32>().ok())
+            .ok_or_else(|| StoreError::InvalidData(format!("API budget id 格式錯誤：{budget_id}")))?;
+        let limit = u64::try_from(limit)
+            .map_err(|_| StoreError::InvalidData("API budget limit 為負值".into()))?;
+        let id = BudgetId::from(budget_id);
+        let profile = profiles
+            .entry(provider)
+            .or_insert_with(|| (0, id.clone(), 0, BTreeSet::new()));
+        profile.3.insert(id.clone());
+        if version > profile.0 {
+            profile.0 = version;
+            profile.1 = id;
+            profile.2 = limit;
+        }
+    }
+    drop(statement);
+
+    let mut remaining = 0u64;
+    for (provider, (_, _active_id, active_limit, all_ids)) in profiles {
+        let consumed = ledger
+            .iter()
+            .filter(|entry| all_ids.contains(&entry.budget))
+            .fold(0u64, |total, entry| match entry.kind {
+                thala_domain::budget::LedgerKind::Reserve => total.saturating_add(entry.amount.0),
+                thala_domain::budget::LedgerKind::Release => total.saturating_sub(entry.amount.0),
+                _ => total,
+            });
+        let profile = provider.strip_prefix("pi:").unwrap_or_default();
+        let overrun: i64 = connection.query_row(
+            "SELECT coalesce(sum(u.overrun_units), 0)
+             FROM job_usage u JOIN job_api_reservations r USING(job_id, attempt)
+             WHERE r.profile = ?1",
+            [profile],
+            |row| row.get(0),
+        )?;
+        let overrun = u64::try_from(overrun.max(0))
+            .map_err(|_| StoreError::InvalidData("API budget overrun 超出範圍".into()))?;
+        let profile_remaining = thala_domain::budget::api_profile_remaining(
+            Units(active_limit),
+            Units(consumed),
+            Units(overrun),
+        );
+        let reserve_per_job: i64 = connection.query_row(
+            "SELECT coalesce(max(l.amount), 0)
+             FROM job_api_reservations r JOIN budget_ledger l
+               ON l.budget_id = r.budget_id AND l.reservation_id = r.reservation_id
+             WHERE r.profile = ?1 AND l.kind = 'reserve'",
+            [profile],
+            |row| row.get(0),
+        )?;
+        let reserve_per_job = u64::try_from(reserve_per_job.max(0))
+            .map_err(|_| StoreError::InvalidData("API job reserve 超出範圍".into()))?;
+        remaining = remaining.saturating_add(
+            thala_domain::budget::pi_dispatchable_remaining(
+                profile_remaining,
+                Units(reserve_per_job),
+            )
+            .0,
+        );
+    }
+    Ok(Units(remaining))
 }
 
 #[cfg(test)]

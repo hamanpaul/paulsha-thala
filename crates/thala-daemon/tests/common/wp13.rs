@@ -95,7 +95,7 @@ pub fn assert_pending_ready_status_actions_admitted(
 pub fn pending_ready_projection_fixture() -> (
     super::TestRuntime,
     thala_daemon::config::DaemonConfig,
-    thala_store::connection::Connection,
+    thala_store::connection::StoreConnectionReceipt,
     Job,
 ) {
     use std::time::{SystemTime, UNIX_EPOCH};

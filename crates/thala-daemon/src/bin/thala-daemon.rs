@@ -238,8 +238,19 @@ fn run_daemon() -> io::Result<()> {
     }
     check_database_ownership(&config, trust_mode)?;
     thala_daemon::db::open_or_init()?;
-    let connection =
-        thala_store::connection::open_path(Path::new(&config.paths.state_db)).map_err(store_io)?;
+    let schema_range = thala_domain::release::SchemaRangeRecord {
+        readable_min: 5,
+        readable_max: 5,
+        writable_min: 5,
+        writable_max: 5,
+        migrates_to: None,
+    };
+    let connection = thala_store::connection::open_checked(
+        Path::new(&config.paths.state_db),
+        &schema_range,
+        true,
+    )
+    .map_err(store_io)?;
     ensure_db_sidecar_ownership(&config, trust_mode)?;
     thala_daemon::release::startup()?;
     thala_daemon::cred::initial_sync()?;

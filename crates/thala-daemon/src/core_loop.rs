@@ -29,7 +29,7 @@ use thala_domain::ship_candidate::{ShipCandidate, TargetTip};
 use thala_domain::skill::SkillListSnapshot;
 use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
 use thala_git::cli::GitCli;
-use thala_store::connection::Connection;
+use thala_store::connection::{Connection, StoreConnectionReceipt};
 use thala_store::write::DispatchRecord;
 
 use crate::agents::HarnessCommandTable;
@@ -68,8 +68,19 @@ pub fn run_core(
         std::fs::TryLockError::Error(error) => error,
     })?;
 
-    let connection = thala_store::connection::open_path(Path::new(&config.paths.state_db))
-        .map_err(store_error)?;
+    let schema_range = thala_domain::release::SchemaRangeRecord {
+        readable_min: 5,
+        readable_max: 5,
+        writable_min: 5,
+        writable_max: 5,
+        migrates_to: None,
+    };
+    let connection = thala_store::connection::open_checked(
+        Path::new(&config.paths.state_db),
+        &schema_range,
+        true,
+    )
+    .map_err(store_error)?;
     let git =
         GitCli::open(&config.repo_dir).map_err(|error| io::Error::other(error.to_string()))?;
 
@@ -102,7 +113,7 @@ fn run_loop(
     config: DaemonConfig,
     runtime_instance_id: String,
     isolation: JobIsolation,
-    connection: Connection,
+    connection: StoreConnectionReceipt,
     mut git: GitCli,
 ) -> io::Result<()> {
     let interval = Duration::from_millis(config.tick_interval_ms.max(1));

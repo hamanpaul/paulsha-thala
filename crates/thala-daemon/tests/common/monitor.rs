@@ -21,7 +21,7 @@ use thala_domain::projection::{
 };
 use thala_domain::skill::{SkillListEntry, SkillValidation};
 use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
-use thala_store::connection::{open_path, Connection};
+use thala_store::connection::{open_path, StoreConnectionReceipt};
 use thala_store::write::persist_derived_view;
 use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
 
@@ -187,7 +187,7 @@ impl Fixture {
         (claim, view)
     }
 
-    pub fn open_database(&self) -> Connection {
+    pub fn open_database(&self) -> StoreConnectionReceipt {
         open_path(runtime_db(&self.runtime)).expect("open fixture state database")
     }
 

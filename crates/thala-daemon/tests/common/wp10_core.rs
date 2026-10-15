@@ -87,7 +87,7 @@ pub fn request(endpoint: &str, query: MonitorQuery) -> io::Result<MonitorReply> 
     thala_daemon::monitor::client::request(
         endpoint,
         &MonitorRequest {
-            protocol: MonitorProtocolVersion(1),
+            protocol: MonitorProtocolVersion(2),
             query,
         },
     )

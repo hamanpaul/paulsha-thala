@@ -263,7 +263,7 @@ pub fn derived_view(claim: ClaimId, facts_seq: u64) -> DerivedViewRecord {
 
 pub fn request(endpoint: &str, query: MonitorQuery) -> MonitorReply {
     let request = MonitorRequest {
-        protocol: MonitorProtocolVersion(1),
+        protocol: MonitorProtocolVersion(2),
         query,
     };
     thala_daemon::monitor::client::request(endpoint, &request).expect("monitor request")
@@ -377,7 +377,7 @@ impl RunningServer {
                 match thala_daemon::monitor::client::request(
                     &endpoint,
                     &MonitorRequest {
-                        protocol: MonitorProtocolVersion(1),
+                        protocol: MonitorProtocolVersion(2),
                         query: MonitorQuery::Events {
                             after: MonitorCursor(0),
                             limit: 0,

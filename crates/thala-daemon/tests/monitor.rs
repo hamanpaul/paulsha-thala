@@ -168,7 +168,7 @@ mod linux_monitor {
         });
 
         let request_payload = MonitorRequest {
-            protocol: MonitorProtocolVersion(1),
+            protocol: MonitorProtocolVersion(2),
             query: MonitorQuery::Events {
                 after: MonitorCursor(7),
                 limit: 3,
@@ -447,7 +447,7 @@ fn s15_version_mismatch_rejected() {
     assert_eq!(
         mismatch,
         MonitorReply::Error(MonitorError::ProtocolMismatch {
-            supported: thala_domain::projection::MonitorProtocolVersion(1),
+            supported: thala_domain::projection::MonitorProtocolVersion(2),
         })
     );
     assert!(matches!(
@@ -456,6 +456,29 @@ fn s15_version_mismatch_rejected() {
         }),
         MonitorReply::NextStep(_)
     ));
+}
+
+#[test]
+fn s15_v1_request_is_rejected_by_protocol_v2_server() {
+    let fixture = Fixture::new();
+    let _server = fixture.start_server();
+    let mismatch = thala_daemon::monitor::client::request(
+        &fixture.runtime.paths.monitor_endpoint,
+        &monitor_request(
+            MonitorQuery::Status {
+                claim: Some(fixture.claim.clone()),
+            },
+            1,
+        ),
+    )
+    .expect("protocol mismatch is a reply");
+
+    assert_eq!(
+        mismatch,
+        MonitorReply::Error(MonitorError::ProtocolMismatch {
+            supported: thala_domain::projection::MonitorProtocolVersion(2),
+        })
+    );
 }
 
 #[test]

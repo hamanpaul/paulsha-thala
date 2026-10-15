@@ -118,7 +118,7 @@ fn wait_for_doctor_entry(
         if let Ok(MonitorReply::Doctor(doctor)) = thala_daemon::monitor::client::request(
             &config.paths.monitor_endpoint,
             &MonitorRequest {
-                protocol: MonitorProtocolVersion(1),
+                protocol: MonitorProtocolVersion(2),
                 query: MonitorQuery::Doctor,
             },
         ) {

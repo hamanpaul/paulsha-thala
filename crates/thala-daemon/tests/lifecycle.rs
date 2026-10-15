@@ -395,7 +395,7 @@ fn m3_wp13_daemon_refused_discovery_keeps_previous_snapshot() {
     );
 
     let request = MonitorRequest {
-        protocol: MonitorProtocolVersion(1),
+        protocol: MonitorProtocolVersion(2),
         query: MonitorQuery::Doctor,
     };
     match thala_daemon::monitor::client::request(&config.paths.monitor_endpoint, &request)
@@ -726,7 +726,7 @@ fn s11_2_daemon_ready_file_round_trips_through_monitor_reader() {
     assert_eq!(ready["isolation"], "same_uid_opt_in");
 
     let request = MonitorRequest {
-        protocol: MonitorProtocolVersion(1),
+        protocol: MonitorProtocolVersion(2),
         query: MonitorQuery::RuntimeStatus,
     };
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -798,7 +798,7 @@ fn s11_2_daemon_ready_file_after_startup() {
     let status = thala_daemon::monitor::client::request(
         &config.paths.monitor_endpoint,
         &MonitorRequest {
-            protocol: MonitorProtocolVersion(1),
+            protocol: MonitorProtocolVersion(2),
             query: MonitorQuery::RuntimeStatus,
         },
     )
@@ -1012,7 +1012,7 @@ fn m3_wp7_runtime_epoch_gate_retries_after_live_job_exits_without_daemon_restart
     fs::write(&epoch_file, b"ri-wp7-next").unwrap();
 
     let doctor_request = MonitorRequest {
-        protocol: MonitorProtocolVersion(1),
+        protocol: MonitorProtocolVersion(2),
         query: MonitorQuery::Doctor,
     };
     let mut doctor_wait = ProgressWait::new();
@@ -2238,7 +2238,7 @@ fn assert_core_restarts_not_exhausted(
     let reply = thala_daemon::monitor::client::request(
         &config.paths.monitor_endpoint,
         &MonitorRequest {
-            protocol: MonitorProtocolVersion(1),
+            protocol: MonitorProtocolVersion(2),
             query: MonitorQuery::Doctor,
         },
     )
@@ -2303,7 +2303,7 @@ fn c8_a_core_restart_backoff_stops_after_ten_fast_deaths() {
     wait_for_ready(&mut daemon.0, &runtime);
 
     let doctor_request = MonitorRequest {
-        protocol: MonitorProtocolVersion(1),
+        protocol: MonitorProtocolVersion(2),
         query: MonitorQuery::Doctor,
     };
     let deadline = Instant::now() + Duration::from_secs(8);
@@ -2347,7 +2347,7 @@ fn c8_a_core_restart_backoff_stops_after_ten_fast_deaths() {
     let status = thala_daemon::monitor::client::request(
         &config.paths.monitor_endpoint,
         &MonitorRequest {
-            protocol: MonitorProtocolVersion(1),
+            protocol: MonitorProtocolVersion(2),
             query: MonitorQuery::RuntimeStatus,
         },
     )

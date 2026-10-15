@@ -14,8 +14,8 @@ pub fn load(connection: &Connection) -> io::Result<()> {
         .map_err(store_io)
 }
 
-/// Core's dispatch precheck. `begin_launch` repeats the authoritative check in its
-/// write transaction, so a gate committed after this read still blocks the launch.
+/// Core's dispatch precheck. The launch entry point repeats the authoritative check
+/// in its write transaction, so a gate committed after this read still blocks launch.
 pub fn dispatch_open(connection: &Connection) -> io::Result<bool> {
     reconcile_after_core_ready(connection)?;
     facts::load_dispatch_gates(connection)
@@ -83,11 +83,36 @@ mod tests {
     use super::*;
     use std::collections::{BTreeMap, BTreeSet};
     use thala_domain::ids::{JobId, ReservationId};
-    use thala_domain::job::{InputManifest, Job, JobRef, JobState, RuntimeInstanceSource, Shell};
+    use thala_domain::job::{InputManifest, Job, JobRef, JobState, Shell};
     use thala_domain::persona::Persona;
     use thala_store::connection::open_in_memory;
-    use thala_store::write::{insert_job, record_runtime_instance, set_dispatch_gate};
+    use thala_store::write::{insert_job, set_dispatch_gate};
     use thala_testkit::builders::{builder_model, write_claim_facts_fixture, ClaimFactsBuilder};
+
+    fn seed_runtime_instance(
+        connection: &Connection,
+        runtime_instance_id: &str,
+        source: &str,
+        epoch: &str,
+        created_unix: i64,
+    ) {
+        let transaction = connection.unchecked_transaction().unwrap();
+        let created_seq: i64 = transaction
+            .query_row(
+                "UPDATE sequence SET next = next + 1 WHERE name = 'facts' RETURNING next - 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        transaction
+            .execute(
+                "INSERT INTO runtime_instances(runtime_instance_id, source, epoch, created_unix, created_seq)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![runtime_instance_id, source, epoch, created_unix, created_seq],
+            )
+            .unwrap();
+        transaction.commit().unwrap();
+    }
 
     #[test]
     fn s17c_10_down_gate_reopens_after_core_ready_with_only_existing_ready_job() {
@@ -132,31 +157,28 @@ mod tests {
             },
         )
         .unwrap();
-        let previous = record_runtime_instance(
+        seed_runtime_instance(
             &connection,
-            RuntimeInstanceSource::Injected,
+            "runtime-previous",
+            "injected",
             "previous-runtime",
             1,
-        )
-        .unwrap();
+        );
         set_dispatch_gate(
             &connection,
             DispatchGateReason::Drain,
             "down",
-            &format!(
-                "reason=down;runtime_instance_id={}",
-                previous.runtime_instance_id
-            ),
+            "reason=down;runtime_instance_id=runtime-previous",
             true,
         )
         .unwrap();
-        record_runtime_instance(
+        seed_runtime_instance(
             &connection,
-            RuntimeInstanceSource::BootEpoch,
+            "runtime-current",
+            "boot_epoch",
             "current-runtime",
             2,
-        )
-        .unwrap();
+        );
 
         reconcile_after_core_ready(&connection).unwrap();
 
@@ -179,21 +201,12 @@ mod tests {
     #[test]
     fn s17c_10_down_gate_stays_open_for_the_same_runtime_instance() {
         let connection = open_in_memory().unwrap();
-        let runtime = record_runtime_instance(
-            &connection,
-            RuntimeInstanceSource::BootEpoch,
-            "runtime-same",
-            1,
-        )
-        .unwrap();
+        seed_runtime_instance(&connection, "runtime-same", "boot_epoch", "runtime-same", 1);
         set_dispatch_gate(
             &connection,
             DispatchGateReason::Drain,
             "down",
-            &format!(
-                "reason=down;runtime_instance_id={}",
-                runtime.runtime_instance_id
-            ),
+            "reason=down;runtime_instance_id=runtime-same",
             true,
         )
         .unwrap();
@@ -241,13 +254,13 @@ mod tests {
         let connection = open_in_memory().unwrap();
         let facts = ClaimFactsBuilder::development_m3().build();
         write_claim_facts_fixture(&connection, &facts).unwrap();
-        record_runtime_instance(
+        seed_runtime_instance(
             &connection,
-            RuntimeInstanceSource::Injected,
+            "runtime-previous",
+            "injected",
             "runtime-previous",
             1,
-        )
-        .unwrap();
+        );
         set_dispatch_gate(
             &connection,
             DispatchGateReason::Drain,
@@ -256,13 +269,13 @@ mod tests {
             true,
         )
         .unwrap();
-        record_runtime_instance(
+        seed_runtime_instance(
             &connection,
-            RuntimeInstanceSource::BootEpoch,
+            "runtime-current",
+            "boot_epoch",
             "runtime-current",
             2,
-        )
-        .unwrap();
+        );
         connection
             .execute(
                 "INSERT INTO jobs(

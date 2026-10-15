@@ -129,7 +129,7 @@ enum Commands {
         #[command(flatten)]
         output: OutputOptions,
     },
-    #[command(subcommand)]
+    #[command(flatten)]
     M4(crate::cli_m4::M4Command),
 }
 
@@ -629,7 +629,7 @@ fn cancel(
 
 fn status_view(config: &DaemonConfig, claim: Option<&ClaimId>) -> Result<StatusView, CliError> {
     let request = MonitorRequest {
-        protocol: MonitorProtocolVersion(1),
+        protocol: MonitorProtocolVersion(2),
         query: MonitorQuery::Status {
             claim: claim.cloned(),
         },
@@ -672,7 +672,7 @@ fn status_fallback(
 
 fn doctor_view(config: &DaemonConfig) -> Result<DoctorView, CliError> {
     let request = MonitorRequest {
-        protocol: MonitorProtocolVersion(1),
+        protocol: MonitorProtocolVersion(2),
         query: MonitorQuery::Doctor,
     };
     match crate::monitor::client::request(&config.paths.monitor_endpoint, &request) {
@@ -1672,6 +1672,18 @@ mod wp3_drain_cli_entry_tests {
     use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
 
     #[test]
+    fn m4_drain_is_top_level_and_legacy_m4_prefix_is_rejected() {
+        let help = Cli::try_parse_from(["thala", "drain", "--help"])
+            .expect_err("drain help exits through clap after parsing the top-level command");
+        assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
+        assert!(help.to_string().contains("drain"));
+
+        let legacy = Cli::try_parse_from(["thala", "m4"])
+            .expect_err("M4 commands are no longer nested below m4");
+        assert_eq!(legacy.kind(), clap::error::ErrorKind::InvalidSubcommand);
+    }
+
+    #[test]
     fn s17c_10_drain_timeout_cli_entry_returns_five_and_lists_active_jobs() {
         let directory = tempfile::tempdir().expect("temporary CLI runtime");
         let database = directory.path().join("state.sqlite");
@@ -1739,7 +1751,6 @@ mod wp3_drain_cli_entry_tests {
             [
                 OsString::from("--config"),
                 config_path.into_os_string(),
-                OsString::from("m4"),
                 OsString::from("drain"),
                 OsString::from("--wait"),
                 OsString::from("--timeout"),

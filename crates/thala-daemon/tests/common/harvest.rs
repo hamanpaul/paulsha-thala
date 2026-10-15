@@ -571,6 +571,8 @@ impl CoreHarvestFixture {
     }
 
     pub fn collect_with_real_core_capturing_stderr(&self) -> String {
+        super::initialize_test_store(&self.config)
+            .expect("initialize isolated test store before starting Core");
         let config_path = self
             .runtime
             .root

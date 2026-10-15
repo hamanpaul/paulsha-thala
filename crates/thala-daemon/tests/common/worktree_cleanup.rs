@@ -21,6 +21,7 @@ pub fn harvest_with_core_at_cut(
     job: &JobRef,
     runtime_instance_id: &str,
 ) -> io::Result<()> {
+    super::initialize_test_store(config)?;
     let existing_instance =
         thala_store::facts::load_runtime_instance(connection).map_err(io::Error::other)?;
     match existing_instance {

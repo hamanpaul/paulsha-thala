@@ -357,7 +357,7 @@ mod windows_monitor {
                 after: fixture.baseline_cursor,
                 limit: 1_000,
             },
-            1,
+            2,
         );
         serde_json::to_writer(&mut client, &request).expect("write large Events request");
         client
@@ -668,7 +668,7 @@ fn s15_3_transport_limits_and_malformed_framing_are_isolated() {
 
     let mut idle = RawMonitorClient::connect(&fixture.runtime.paths.monitor_endpoint)
         .expect("connect idle raw client");
-    idle.write_all(br#"{"protocol":1"#)
+    idle.write_all(br#"{"protocol":2"#)
         .expect("send incomplete request without a newline");
     idle.wait_closed(Duration::from_secs(2))
         .expect("idle request connection closes at the injected read deadline");
@@ -707,7 +707,7 @@ fn s15_3_transport_limits_and_malformed_framing_are_isolated() {
             after: malformed_fixture.baseline_cursor,
             limit: 0,
         },
-        1,
+        2,
     );
     let mut valid_line = serde_json::to_vec(&valid).expect("serialize next valid request");
     valid_line.push(b'\n');
@@ -762,7 +762,7 @@ fn s15_3_transport_limits_and_malformed_framing_are_isolated() {
             after: oversized_fixture.baseline_cursor,
             limit: 0,
         },
-        1,
+        2,
     ))
     .expect("serialize request after oversized line");
     next_line.push(b'\n');
@@ -795,7 +795,7 @@ fn s15_3_transport_limits_and_malformed_framing_are_isolated() {
         MonitorQuery::Subscribe {
             after: fixture.baseline_cursor,
         },
-        1,
+        2,
     ))
     .expect("serialize Subscribe request");
     subscribe.push(b'\n');
@@ -982,7 +982,7 @@ fn linux_monitor_client_times_out_after_a_partial_reply() {
     let client = thread::spawn(move || {
         let result = thala_daemon::monitor::client::request(
             &endpoint,
-            &monitor_request(MonitorQuery::Status { claim: None }, 1),
+            &monitor_request(MonitorQuery::Status { claim: None }, 2),
         );
         result_tx
             .send(result)
@@ -1273,7 +1273,7 @@ fn linux_monitor_connection_limit_drops_excess_clients_and_recovers_slots() {
             after: fixture.baseline_cursor,
             limit: 0,
         },
-        1,
+        2,
     );
     let mut held = Vec::new();
     let fill_deadline = Instant::now() + Duration::from_secs(5);
@@ -1362,7 +1362,7 @@ fn linux_monitor_shutdown_cancels_large_subscribe_replay() {
         MonitorQuery::Subscribe {
             after: fixture.baseline_cursor,
         },
-        1,
+        2,
     );
     serde_json::to_writer(reader.get_mut(), &request).expect("write subscribe request");
     reader

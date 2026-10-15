@@ -2924,8 +2924,7 @@ fn spawn_daemon_for_shutdown_with_env(
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let _connection = thala_store::connection::open_path(Path::new(&runtime.paths.state_db))
-            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        common::initialize_test_store(config)?;
         let config_path = runtime.root.path().join("daemon-shutdown-config.json");
         fs::write(&config_path, serde_json::to_vec(config)?)?;
         let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_thala-daemon"));

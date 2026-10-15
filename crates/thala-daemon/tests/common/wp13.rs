@@ -14,6 +14,7 @@ pub fn run_cli_with_env(
     args: &[&str],
     extra_env: &[(&str, &str)],
 ) -> io::Result<Output> {
+    super::initialize_test_store(config)?;
     let config_path = super::cli::write_config(runtime, config)?;
     let mut command = Command::new(env!("CARGO_BIN_EXE_thala"));
     command

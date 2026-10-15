@@ -39,6 +39,21 @@ pub(super) const TEST_JOB_GID: u32 = 23_004;
 pub(super) const TEST_CORE_UID: u32 = 23_003;
 pub(super) const TEST_CORE_GID: u32 = 23_003;
 
+/// Prepare the isolated test database before a real Core, daemon, or CLI opens it through
+/// `open_checked`. Production startup deliberately does not create or migrate the database.
+pub(super) fn initialize_test_store(config: &thala_daemon::config::DaemonConfig) -> io::Result<()> {
+    let database = Path::new(&config.paths.state_db);
+    if let Some(parent) = database
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let _receipt = thala_store::connection::open_path(database)
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    Ok(())
+}
+
 pub struct TestRuntime {
     pub root: TempDir,
     pub paths: RuntimePaths,

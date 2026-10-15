@@ -415,7 +415,7 @@ fn adopt_fixture_plan(
 fn c3_1307_ready_fixture() -> (
     common::TestRuntime,
     thala_daemon::config::DaemonConfig,
-    thala_store::connection::Connection,
+    thala_store::connection::StoreConnectionReceipt,
     thala_domain::job::Job,
 ) {
     use std::time::{SystemTime, UNIX_EPOCH};

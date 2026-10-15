@@ -18,7 +18,7 @@ use thala_testkit::builders::ClaimFactsBuilder;
 struct Fixture {
     runtime: TestRuntime,
     config: thala_daemon::config::DaemonConfig,
-    connection: thala_store::connection::Connection,
+    connection: thala_store::connection::StoreConnectionReceipt,
     job: Job,
     discovery: DiscoveryRecord,
 }

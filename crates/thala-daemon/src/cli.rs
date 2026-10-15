@@ -1515,9 +1515,7 @@ fn map_business_write_error(error: thala_store::connection::StoreError) -> CliEr
         thala_store::connection::StoreError::ReleaseSwitchInProgress => {
             CliError::Rejected("維護中")
         }
-        thala_store::connection::StoreError::IntakeClosed => {
-            CliError::Rejected("目前不收新 claim")
-        }
+        thala_store::connection::StoreError::IntakeClosed => CliError::Rejected("目前不收新 claim"),
         _ => CliError::Store,
     }
 }
@@ -1585,5 +1583,23 @@ mod wp13_render_tests {
                 "doctor label must not expose snake_case: {label}"
             );
         }
+    }
+
+    #[test]
+    fn s17c_9_release_switch_write_errors_are_refused_with_exit_three() {
+        let maintenance =
+            map_business_write_error(thala_store::connection::StoreError::ReleaseSwitchInProgress);
+        assert_eq!(maintenance.exit_code(), 3);
+        assert_eq!(maintenance.message(), "維護中");
+
+        let intake_closed =
+            map_business_write_error(thala_store::connection::StoreError::IntakeClosed);
+        assert_eq!(intake_closed.exit_code(), 3);
+        assert_eq!(intake_closed.message(), "目前不收新 claim");
+
+        let invalid = map_business_write_error(thala_store::connection::StoreError::InvalidData(
+            "invalid fixture".into(),
+        ));
+        assert_eq!(invalid.exit_code(), 4);
     }
 }

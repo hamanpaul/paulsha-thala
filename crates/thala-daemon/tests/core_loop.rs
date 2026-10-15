@@ -5498,7 +5498,7 @@ fn core_loop_open_claim_fixture(
     claim_id: &str,
 ) -> (
     thala_daemon::config::DaemonConfig,
-    thala_store::connection::Connection,
+    thala_store::connection::StoreConnectionReceipt,
     thala_domain::ids::ClaimId,
 ) {
     core_loop_open_claim_fixture_with(runtime, claim_id, |_| {})
@@ -5512,7 +5512,7 @@ fn core_loop_open_claim_fixture_with(
     customize: impl FnOnce(&mut thala_domain::facts::ClaimFacts),
 ) -> (
     thala_daemon::config::DaemonConfig,
-    thala_store::connection::Connection,
+    thala_store::connection::StoreConnectionReceipt,
     thala_domain::ids::ClaimId,
 ) {
     let config = common::daemon_config(runtime).expect("injected daemon config");

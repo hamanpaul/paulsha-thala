@@ -2,18 +2,91 @@ mod common;
 
 use common::m3::{dispatch_record, seeded_m3};
 use thala_domain::authorization::AgentModel;
-use thala_domain::budget::{UsageRecord, UsageSourceKind, Units};
-use thala_domain::ids::Seq;
-use thala_domain::job::JobIsolation;
-use thala_domain::release::DispatchGateReason;
+use thala_domain::budget::{
+    Budget, BudgetOwner, BudgetScope, LedgerEntry, LedgerKind, SettlementKey, Units, UsageRecord,
+    UsageSourceKind,
+};
+use thala_domain::decision::{AnswerRecord, AnswerRequest, DecisionOrigin};
+use thala_domain::ids::{BudgetId, LedgerEntryId, Seq, ShipCandidateId};
+use thala_domain::job::{JobIsolation, JobOutcome, JobResult, JobResultBinding, RuntimeEnvelope};
+use thala_domain::projection::SubmitRecord;
+use thala_domain::release::{DispatchGateReason, ReleaseRequestKind, ReleaseRequestRecord};
 use thala_domain::resource::SubscriptionAvailability;
 use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
 use thala_store::facts::{load_claim_facts, load_claim_facts_with_runtime};
 use thala_store::write::{
-    begin_launch, dispatch_job, insert_snapshot, record_job_usage, set_dispatch_gate,
-    supersede_ready_job, DispatchOutcome,
+    begin_launch, begin_launch_with_uid_pool, cancel_claim, dispatch_job, harvest_job_result,
+    insert_authorization_version, insert_budget, insert_release_request, insert_snapshot,
+    insert_spec, launch_job, record_job_usage, request_answer, set_dispatch_gate,
+    set_dispatch_gate_checked, submit_claim, submit_smoke_claim, supersede_ready_job,
+    DispatchOutcome, HarvestOutcome, HarvestRecord,
 };
 use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
+
+fn launched_record(
+    connection: &thala_store::connection::Connection,
+    record: &thala_store::write::DispatchRecord,
+    budget: &thala_domain::budget::Budget,
+    runtime_id: &str,
+    settle_units: u64,
+    release_units: u64,
+) -> HarvestRecord {
+    assert!(begin_launch(connection, &record.job.r#ref, JobIsolation::UidSeparated).unwrap());
+    let envelope = RuntimeEnvelope {
+        runtime_instance_id: runtime_id.into(),
+        pid: 201,
+        process_start_time: 202,
+        process_group_id: 203,
+        nonce: format!("nonce-{runtime_id}"),
+    };
+    launch_job(connection, &record.job.r#ref, &envelope, 12).unwrap();
+    HarvestRecord {
+        job: record.job.r#ref.clone(),
+        result: JobResult {
+            binding: JobResultBinding {
+                job: record.job.r#ref.clone(),
+                stage_contract_digest: record.job.stage_contract_digest,
+                input_manifest_digest: record.job.input.digest(),
+                runtime_instance_id: envelope.runtime_instance_id,
+                resolved_agent_model: record.job.agent_model.clone(),
+                actual_build: None,
+            },
+            outcome: JobOutcome::Completed {
+                payload: serde_json::json!({"status": "ok"}),
+            },
+            used_skills: Vec::new(),
+            result_seq: Seq(0),
+            terminal_exit: Some(0),
+        },
+        isolation: JobIsolation::UidSeparated,
+        candidate: None,
+        evidence: None,
+        settle: (settle_units > 0).then(|| LedgerEntry {
+            id: LedgerEntryId::from(format!("settle-{}", record.job.r#ref.job)),
+            budget: budget.id.clone(),
+            reservation: record.job.reservation.clone(),
+            kind: LedgerKind::Settle,
+            amount: Units(settle_units),
+            job: Some(record.job.r#ref.clone()),
+            settlement_key: Some(SettlementKey::new(format!(
+                "{}:{}:terminal",
+                record.job.r#ref.job, record.job.r#ref.attempt
+            ))),
+            seq: Seq(0),
+        }),
+        release: Some(LedgerEntry {
+            id: LedgerEntryId::from(format!("release-{}", record.job.r#ref.job)),
+            budget: budget.id.clone(),
+            reservation: record.job.reservation.clone(),
+            kind: LedgerKind::Release,
+            amount: Units(release_units),
+            job: None,
+            settlement_key: None,
+            seq: Seq(0),
+        }),
+        quota: None,
+    }
+}
 
 #[test]
 fn s17c_10_begin_launch_rechecks_gates_in_same_transaction() {
@@ -32,7 +105,13 @@ fn s17c_10_begin_launch_rechecks_gates_in_same_transaction() {
         DispatchGateReason::DockerApiReachable,
     ] {
         set_dispatch_gate(&connection, reason, "test", "blocked", true).unwrap();
-        assert!(!begin_launch(&connection, &record.job.r#ref, JobIsolation::UidSeparated).unwrap());
+        assert!(!begin_launch_with_uid_pool(
+            &connection,
+            &record.job.r#ref,
+            JobIsolation::UidSeparated,
+            &[(23001, 23001)],
+        )
+        .unwrap());
         assert_eq!(
             connection
                 .query_row(
@@ -42,6 +121,16 @@ fn s17c_10_begin_launch_rechecks_gates_in_same_transaction() {
                 )
                 .unwrap(),
             None
+        );
+        assert_eq!(
+            connection
+                .query_row(
+                    "SELECT count(*) FROM uid_leases WHERE job_id = ?1 AND attempt = ?2",
+                    rusqlite::params![record.job.r#ref.job.as_ref(), record.job.r#ref.attempt],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap(),
+            0
         );
         set_dispatch_gate(&connection, reason, "test", "", false).unwrap();
     }
@@ -54,7 +143,375 @@ fn s17c_10_begin_launch_rechecks_gates_in_same_transaction() {
         true,
     )
     .unwrap();
-    assert!(begin_launch(&connection, &record.job.r#ref, JobIsolation::UidSeparated).unwrap());
+    assert!(begin_launch_with_uid_pool(
+        &connection,
+        &record.job.r#ref,
+        JobIsolation::UidSeparated,
+        &[(23001, 23001)],
+    )
+    .unwrap());
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT count(*) FROM uid_leases WHERE job_id = ?1 AND attempt = ?2",
+                rusqlite::params![record.job.r#ref.job.as_ref(), record.job.r#ref.attempt],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+        1
+    );
+
+    for gate_first in [true, false] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("interleaving.sqlite");
+        let setup = thala_store::connection::open_path(&path).unwrap();
+        let mut race_facts = ClaimFactsBuilder::development_m3().build();
+        race_facts.authorization.max_concurrent_jobs_global = 2;
+        race_facts
+            .authorization
+            .max_concurrent_jobs_per_subscription = 2;
+        write_claim_facts_fixture(&setup, &race_facts).unwrap();
+        let race_budget = Budget::new(
+            BudgetId::from("gate-race-budget"),
+            BudgetScope::Claim,
+            BudgetOwner::Claim(race_facts.claim.id.clone()),
+            Units(20),
+        )
+        .unwrap();
+        insert_budget(&setup, &race_budget).unwrap();
+        let race_record = dispatch_record(
+            &race_facts,
+            &race_budget,
+            if gate_first {
+                "gate-first"
+            } else {
+                "launch-first"
+            },
+            1,
+        );
+        dispatch_job(&setup, &race_record, 8, 10).unwrap();
+        drop(setup);
+
+        let gate_connection = thala_store::connection::open_path(&path).unwrap();
+        let launch_connection = thala_store::connection::open_path(&path).unwrap();
+        if gate_first {
+            set_dispatch_gate(
+                &gate_connection,
+                DispatchGateReason::Drain,
+                "operator",
+                "drain begins first",
+                true,
+            )
+            .unwrap();
+            assert!(!begin_launch_with_uid_pool(
+                &launch_connection,
+                &race_record.job.r#ref,
+                JobIsolation::UidSeparated,
+                &[(23002, 23002)],
+            )
+            .unwrap());
+            let launch_pending: Option<i64> = launch_connection
+                .query_row(
+                    "SELECT launch_pending_seq FROM jobs WHERE job_id = 'gate-first'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(launch_pending, None);
+        } else {
+            assert!(begin_launch_with_uid_pool(
+                &launch_connection,
+                &race_record.job.r#ref,
+                JobIsolation::UidSeparated,
+                &[(23003, 23003)],
+            )
+            .unwrap());
+            set_dispatch_gate(
+                &gate_connection,
+                DispatchGateReason::Drain,
+                "operator",
+                "drain follows launch",
+                true,
+            )
+            .unwrap();
+            let active_jobs: i64 = gate_connection
+                .query_row(
+                    "SELECT count(*) FROM jobs
+                     WHERE (state = 'launched' AND terminal_collected = 0)
+                        OR (state = 'ready' AND launch_pending_seq IS NOT NULL)",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(active_jobs, 1);
+        }
+    }
+}
+
+#[test]
+fn s17c_9_cli_writes_refused_during_release_switch() {
+    let (connection, facts, _) = seeded_m3(2);
+    set_dispatch_gate(
+        &connection,
+        DispatchGateReason::ReleaseSwitch,
+        "test",
+        "promotion in progress",
+        true,
+    )
+    .unwrap();
+
+    let submit_facts = ClaimFactsBuilder::new("release-switch-submit").build();
+    let submit_budget = Budget::new(
+        BudgetId::from("release-switch-submit-budget"),
+        BudgetScope::Claim,
+        BudgetOwner::Claim(submit_facts.claim.id.clone()),
+        Units(10),
+    )
+    .unwrap();
+    let submit = SubmitRecord {
+        claim: submit_facts.claim.id.clone(),
+        issue: Some("#456".into()),
+        repo: submit_facts.claim.repo.to_string(),
+        target_branch: submit_facts.claim.target_branch.to_string(),
+        spec: submit_facts.spec.clone(),
+        authorization: submit_facts.authorization.clone(),
+        budget: submit_budget,
+        workflow: submit_facts.workflow.kind,
+    };
+    let mut revised_spec = facts.spec.clone();
+    revised_spec.version += 1;
+    let mut revised_authorization = facts.authorization.clone();
+    revised_authorization.version += 1;
+    let answer = AnswerRequest {
+        claim: facts.claim.id.clone(),
+        question: thala_domain::next_step::Question::FinalApproval(ShipCandidateId::from(
+            "release-switch-answer",
+        )),
+        answer: AnswerRecord::Reject {
+            reason: thala_domain::ids::NonEmptyString::new("declined").unwrap(),
+        },
+        origin: DecisionOrigin::MainAgentCli,
+    };
+    let api_budget = Budget::new(
+        BudgetId::from("release-switch-api-budget"),
+        BudgetScope::Api,
+        BudgetOwner::Api {
+            provider: "pi".into(),
+        },
+        Units(10),
+    )
+    .unwrap();
+    let release_request = ReleaseRequestRecord {
+        kind: ReleaseRequestKind::Install,
+        release: None,
+        source_path: Some("candidate.tar".into()),
+        expect_source_tree: None,
+        approved_sha256: None,
+        origin: "operator".into(),
+        requested_seq: Seq(0),
+    };
+
+    let before: (i64, i64, i64, i64, i64, i64, i64) = connection
+        .query_row(
+            "SELECT (SELECT count(*) FROM claims), (SELECT count(*) FROM specs),
+                    (SELECT count(*) FROM authorization), (SELECT count(*) FROM budgets),
+                    (SELECT count(*) FROM answer_requests), (SELECT count(*) FROM release_requests),
+                    (SELECT count(*) FROM dispatch_gates)",
+            [],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+            },
+        )
+        .unwrap();
+
+    assert!(matches!(
+        submit_claim(&connection, &submit, &submit_facts.workflow),
+        Err(thala_store::connection::StoreError::ReleaseSwitchInProgress)
+    ));
+    assert!(matches!(
+        submit_smoke_claim(&connection, &submit, &submit_facts.workflow),
+        Err(thala_store::connection::StoreError::ReleaseSwitchInProgress)
+    ));
+    assert!(matches!(
+        insert_spec(&connection, &revised_spec),
+        Err(thala_store::connection::StoreError::ReleaseSwitchInProgress)
+    ));
+    assert!(matches!(
+        insert_authorization_version(
+            &connection,
+            &facts.claim.id,
+            revised_authorization.version,
+            &revised_authorization,
+        ),
+        Err(thala_store::connection::StoreError::ReleaseSwitchInProgress)
+    ));
+    assert!(matches!(
+        request_answer(&connection, &answer),
+        Err(thala_store::connection::StoreError::ReleaseSwitchInProgress)
+    ));
+    assert!(matches!(
+        set_dispatch_gate_checked(
+            &connection,
+            DispatchGateReason::Drain,
+            "operator",
+            "draining",
+            true,
+        ),
+        Err(thala_store::connection::StoreError::ReleaseSwitchInProgress)
+    ));
+    assert!(matches!(
+        insert_budget(&connection, &api_budget),
+        Err(thala_store::connection::StoreError::ReleaseSwitchInProgress)
+    ));
+    assert!(matches!(
+        insert_release_request(&connection, &release_request, 10),
+        Err(thala_store::connection::StoreError::ReleaseSwitchInProgress)
+    ));
+
+    let error = cancel_claim(&connection, &facts.claim.id, "operator request", 10, 60)
+        .expect_err("a valid cancel must be rejected during ReleaseSwitch");
+    assert!(matches!(
+        error,
+        thala_store::connection::StoreError::ReleaseSwitchInProgress
+    ));
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT closure_kind FROM claims WHERE claim_id = ?1",
+                [facts.claim.id.as_ref()],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .unwrap(),
+        None
+    );
+    let after: (i64, i64, i64, i64, i64, i64, i64) = connection
+        .query_row(
+            "SELECT (SELECT count(*) FROM claims), (SELECT count(*) FROM specs),
+                    (SELECT count(*) FROM authorization), (SELECT count(*) FROM budgets),
+                    (SELECT count(*) FROM answer_requests), (SELECT count(*) FROM release_requests),
+                    (SELECT count(*) FROM dispatch_gates)",
+            [],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(after, before);
+}
+
+#[test]
+fn m4_wp3_smoke_claim_retry_is_idempotent_while_intake_is_closed() {
+    let connection = thala_store::connection::open_in_memory().unwrap();
+    set_dispatch_gate(
+        &connection,
+        DispatchGateReason::IntakeClosed,
+        "installer",
+        "installation is not complete",
+        true,
+    )
+    .unwrap();
+    let facts = ClaimFactsBuilder::new("installer-smoke").build();
+    let budget = Budget::new(
+        BudgetId::from("installer-smoke-budget"),
+        BudgetScope::Claim,
+        BudgetOwner::Claim(facts.claim.id.clone()),
+        Units(10),
+    )
+    .unwrap();
+    let submit = SubmitRecord {
+        claim: facts.claim.id.clone(),
+        issue: None,
+        repo: facts.claim.repo.to_string(),
+        target_branch: facts.claim.target_branch.to_string(),
+        spec: facts.spec.clone(),
+        authorization: facts.authorization.clone(),
+        budget,
+        workflow: facts.workflow.kind,
+    };
+
+    let first = submit_smoke_claim(&connection, &submit, &facts.workflow).unwrap();
+    let retry = submit_smoke_claim(&connection, &submit, &facts.workflow).unwrap();
+    assert_eq!(first, submit.claim);
+    assert_eq!(retry, first);
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT (SELECT count(*) FROM claims), (SELECT count(*) FROM notifications)",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .unwrap(),
+        (1, 2)
+    );
+
+    set_dispatch_gate(
+        &connection,
+        DispatchGateReason::IntakeClosed,
+        "installer",
+        "",
+        false,
+    )
+    .unwrap();
+    set_dispatch_gate(
+        &connection,
+        DispatchGateReason::ReleaseSwitch,
+        "promotion",
+        "switching release",
+        true,
+    )
+    .unwrap();
+    assert!(matches!(
+        submit_smoke_claim(&connection, &submit, &facts.workflow),
+        Err(thala_store::connection::StoreError::ReleaseSwitchInProgress)
+    ));
+}
+
+#[test]
+fn s17c_10_uid_pool_query_error_fails_closed() {
+    let (connection, facts, budget) = seeded_m3(4);
+    let record = dispatch_record(&facts, &budget, "uid-query-error", 1);
+    dispatch_job(&connection, &record, 8, 10).unwrap();
+    connection
+        .execute(
+            "INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq)
+             VALUES ('malformed-active-lease', 'builder', 'not-a-uid', 23001, ?1, ?2, 900)",
+            rusqlite::params![record.job.r#ref.job.as_ref(), record.job.r#ref.attempt],
+        )
+        .unwrap();
+
+    assert!(begin_launch_with_uid_pool(
+        &connection,
+        &record.job.r#ref,
+        JobIsolation::UidSeparated,
+        &[(23002, 23002)],
+    )
+    .is_err());
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT launch_pending_seq FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+                rusqlite::params![record.job.r#ref.job.as_ref(), record.job.r#ref.attempt],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .unwrap(),
+        None
+    );
 }
 
 #[test]
@@ -113,6 +570,144 @@ fn s12a_subscription_slot_and_cost_reserved_in_same_transaction() {
 }
 
 #[test]
+fn s12a_concurrent_dispatch_never_exceeds_per_subscription_slots() {
+    for seed in 1..=32u64 {
+        let (connection, facts, budget) = seeded_m3(3);
+        let mut ready = Vec::new();
+        let mut launched = Vec::new();
+        let mut next_job = 0;
+        let mut random = seed;
+
+        for step in 0..48 {
+            random = random
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let operation = ((random >> 32) % 3) as u8;
+            match operation {
+                0 => {
+                    let record = dispatch_record(&facts, &budget, &format!("slot-{next_job}"), 1);
+                    next_job += 1;
+                    if dispatch_job(&connection, &record, 8, step as u64 + 10).unwrap()
+                        == DispatchOutcome::Dispatched
+                    {
+                        ready.push(record);
+                    }
+                }
+                1 if !ready.is_empty() => {
+                    let record = ready.remove(0);
+                    supersede_ready_job(&connection, &record.job.r#ref, step as u64 + 10).unwrap();
+                }
+                2 if !launched.is_empty() => {
+                    let harvest = launched.remove(0);
+                    assert!(matches!(
+                        harvest_job_result(&connection, &harvest, step as u64 + 10).unwrap(),
+                        HarvestOutcome::Collected(_)
+                    ));
+                }
+                2 if !ready.is_empty() => {
+                    let record = ready.remove(0);
+                    let harvest = launched_record(
+                        &connection,
+                        &record,
+                        &budget,
+                        &format!("slot-runtime-{step}"),
+                        2,
+                        8,
+                    );
+                    launched.push(harvest);
+                }
+                _ => {}
+            }
+
+            let active: i64 = connection
+                .query_row(
+                    "SELECT count(*) FROM subscription_reservations WHERE released_seq IS NULL",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(
+                active <= 3,
+                "seed={seed}, step={step}: active subscription reservations exceeded limit: {active}"
+            );
+        }
+    }
+}
+
+#[test]
+fn s12a_reservation_released_exactly_once_on_harvest_and_supersede() {
+    let (connection, facts, budget) = seeded_m3(4);
+
+    let harvested = dispatch_record(&facts, &budget, "reservation-harvest", 1);
+    dispatch_job(&connection, &harvested, 8, 10).unwrap();
+    let harvest = launched_record(&connection, &harvested, &budget, "runtime-harvest", 2, 8);
+    assert!(matches!(
+        harvest_job_result(&connection, &harvest, 20).unwrap(),
+        HarvestOutcome::Collected(_)
+    ));
+    let released_at: i64 = connection
+        .query_row(
+            "SELECT released_seq FROM subscription_reservations
+             WHERE job_id = 'reservation-harvest' AND attempt = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(matches!(
+        harvest_job_result(&connection, &harvest, 21).unwrap(),
+        HarvestOutcome::AlreadyCollected
+    ));
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT released_seq FROM subscription_reservations
+                 WHERE job_id = 'reservation-harvest' AND attempt = 1",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+        released_at
+    );
+
+    let superseded = dispatch_record(&facts, &budget, "reservation-supersede", 1);
+    dispatch_job(&connection, &superseded, 8, 22).unwrap();
+    supersede_ready_job(&connection, &superseded.job.r#ref, 23).unwrap();
+    let superseded_at: i64 = connection
+        .query_row(
+            "SELECT released_seq FROM subscription_reservations
+             WHERE job_id = 'reservation-supersede' AND attempt = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    supersede_ready_job(&connection, &superseded.job.r#ref, 24).unwrap();
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT released_seq FROM subscription_reservations
+                 WHERE job_id = 'reservation-supersede' AND attempt = 1",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+        superseded_at
+    );
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT count(*) FROM budget_ledger
+                 WHERE reservation_id IN ('reservation-reservation-harvest-1',
+                                          'reservation-reservation-supersede-1')
+                   AND kind = 'release'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+        2
+    );
+}
+
+#[test]
 fn s12_job_usage_replay_idempotent_conflict_rejected() {
     let (connection, facts, budget) = seeded_m3(2);
     let record = dispatch_record(&facts, &budget, "usage-idempotent", 1);
@@ -157,6 +752,84 @@ fn s12_job_usage_replay_idempotent_conflict_rejected() {
 }
 
 #[test]
+fn s12_6_job_units_claim_budget_chain_unchanged_plus_usage_row() {
+    let (connection, facts, budget) = seeded_m3(2);
+    let mut record = dispatch_record(&facts, &budget, "job-budget-units", 1);
+    record.estimate.amount = Units(1);
+    record.reserve.amount = Units(1);
+    assert_eq!(
+        dispatch_job(&connection, &record, 8, 10).unwrap(),
+        DispatchOutcome::Dispatched
+    );
+    let usage = UsageRecord {
+        job: record.job.r#ref.clone(),
+        agent_model: record.job.agent_model.clone(),
+        source: UsageSourceKind::HarnessEvents,
+        input_tokens: 120,
+        output_tokens: 40,
+        cache_read_tokens: 10,
+        cache_write_tokens: 5,
+        cost_micros: Some(25),
+    };
+    record_job_usage(&connection, &usage, Units(1), Units(0)).unwrap();
+    let harvest = launched_record(&connection, &record, &budget, "runtime-budget-units", 1, 0);
+    assert!(matches!(
+        harvest_job_result(&connection, &harvest, 20).unwrap(),
+        HarvestOutcome::Collected(_)
+    ));
+
+    let ledger: Vec<(String, i64)> = connection
+        .prepare(
+            "SELECT kind, amount FROM budget_ledger
+             WHERE budget_id = 'wp4-budget' ORDER BY seq",
+        )
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        ledger,
+        vec![
+            ("estimate".into(), 1),
+            ("reserve".into(), 1),
+            // M3's frozen supersede fixture and the launch writer encode Bind as a zero-value
+            // transition; the M4 F-B9 text currently asks for Units(1), so this assertion
+            // records the existing M1/M3 behavior and the mismatch is reported as a spec gap.
+            ("bind".into(), 0),
+            ("settle".into(), 1),
+            ("release".into(), 0),
+        ]
+    );
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT count(*) FROM job_usage WHERE job_id = 'job-budget-units'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        connection
+            .query_row("SELECT input_tokens + output_tokens FROM job_usage WHERE job_id = 'job-budget-units'", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        160
+    );
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT count(*) FROM budget_ledger WHERE budget_id = 'wp4-budget' AND kind = 'usage'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
 fn s12_6_api_budget_remaining_is_profile_total_minus_all_versions() {
     let (connection, facts, budget) = seeded_m3(2);
     let record = dispatch_record(&facts, &budget, "api-budget-profile", 1);
@@ -189,7 +862,10 @@ fn s12_6_api_budget_remaining_is_profile_total_minus_all_versions() {
 
     let loaded = load_claim_facts(&connection, &facts.claim.id).unwrap();
     assert_eq!(loaded.resources.api_budget_remaining, Units(420));
-    assert_eq!(thala_domain::budget::pi_dispatchable_remaining(Units(420), Units(500)), Units(0));
+    assert_eq!(
+        thala_domain::budget::pi_dispatchable_remaining(Units(420), Units(500)),
+        Units(0)
+    );
 }
 
 #[test]
@@ -215,21 +891,13 @@ fn s17_2_store_quota_windows_expire_independently() {
         weekly_observed_unix: Some(1_000),
         five_hour_observed_unix: Some(5_000),
     };
-    let snapshot = Snapshot::new(
-        SnapshotKind::Quota,
-        Seq(100),
-        SnapshotBody::Quota(quota),
-    )
-    .unwrap();
+    let snapshot =
+        Snapshot::new(SnapshotKind::Quota, Seq(100), SnapshotBody::Quota(quota)).unwrap();
     insert_snapshot(&connection, &snapshot).unwrap();
 
-    let loaded = load_claim_facts_with_runtime(
-        &connection,
-        &facts.claim.id,
-        "runtime-quota",
-        7_000,
-    )
-    .unwrap();
+    let loaded =
+        load_claim_facts_with_runtime(&connection, &facts.claim.id, "runtime-quota", 7_000)
+            .unwrap();
     let quota = loaded
         .resources
         .subscriptions

@@ -202,9 +202,13 @@ pub fn set_dispatch_gate(
     open: bool,
 ) -> Result<(), StoreError> {
     if origin.trim().is_empty() {
-        return Err(StoreError::InvalidData("dispatch gate origin 不可為空".into()));
+        return Err(StoreError::InvalidData(
+            "dispatch gate origin 不可為空".into(),
+        ));
     }
-    immediate(connection, |tx| set_dispatch_gate_tx(tx, reason, origin, detail, open))
+    immediate(connection, |tx| {
+        set_dispatch_gate_tx(tx, reason, origin, detail, open)
+    })
 }
 
 /// Change an operator-owned gate only if no release switch is in progress.
@@ -216,7 +220,9 @@ pub fn set_dispatch_gate_checked(
     open: bool,
 ) -> Result<(), StoreError> {
     if origin.trim().is_empty() {
-        return Err(StoreError::InvalidData("dispatch gate origin 不可為空".into()));
+        return Err(StoreError::InvalidData(
+            "dispatch gate origin 不可為空".into(),
+        ));
     }
     immediate(connection, |tx| {
         require_no_release_switch(tx)?;
@@ -330,7 +336,9 @@ fn dispatch_gates_tx(
 }
 
 fn launch_gate_open_tx(tx: &rusqlite::Connection) -> Result<bool, StoreError> {
-    Ok(thala_domain::release::launch_allowed(&dispatch_gates_tx(tx)?))
+    Ok(thala_domain::release::launch_allowed(&dispatch_gates_tx(
+        tx,
+    )?))
 }
 
 fn require_no_release_switch(tx: &Transaction<'_>) -> Result<(), StoreError> {
@@ -346,7 +354,9 @@ fn require_no_release_switch(tx: &Transaction<'_>) -> Result<(), StoreError> {
 
 fn require_submit_open(tx: &Transaction<'_>, smoke: bool) -> Result<(), StoreError> {
     let gates = dispatch_gates_tx(tx)?;
-    let claims = tx.query_row("SELECT count(*) FROM claims", [], |row| row.get::<_, i64>(0))?;
+    let claims = tx.query_row("SELECT count(*) FROM claims", [], |row| {
+        row.get::<_, i64>(0)
+    })?;
     if !thala_domain::release::submit_allowed(&gates, claims as u32, smoke) {
         if gates.iter().any(|gate| {
             gate.reason == thala_domain::release::DispatchGateReason::ReleaseSwitch
@@ -1212,7 +1222,13 @@ impl_json_value!(
     thala_domain::ship_candidate::ConflictInfo,
     thala_domain::ship_candidate::MergeStrategy,
     thala_domain::release::DispatchGateReason,
+    thala_domain::release::ReleaseRequestKind,
+    thala_domain::release::PromotionStateKind,
+    thala_domain::release::RefreshKind,
+    thala_domain::agent::HarnessKind,
+    thala_domain::forge::ForgeRefreshReason,
     thala_domain::job::UidPoolKind,
+    thala_domain::job::CredentialGrantStateKind,
     thala_domain::budget::UsageSourceKind,
     thala_domain::persona::Persona,
     thala_domain::job::Shell,
@@ -1464,6 +1480,46 @@ pub fn submit_claim(
     record: &SubmitRecord,
     workflow: &Workflow,
 ) -> Result<ClaimId, StoreError> {
+    validate_submit_record(record, workflow)?;
+
+    immediate(connection, |tx| {
+        require_no_release_switch(tx)?;
+        require_submit_open(tx, false)?;
+        insert_submit_tx(tx, record, workflow)
+    })
+}
+
+/// Submit the installer smoke claim, allowing an identical retry with the same claim id.
+pub fn submit_smoke_claim(
+    connection: &rusqlite::Connection,
+    record: &SubmitRecord,
+    workflow: &Workflow,
+) -> Result<ClaimId, StoreError> {
+    validate_submit_record(record, workflow)?;
+
+    immediate(connection, |tx| {
+        require_no_release_switch(tx)?;
+        let claim_count = tx.query_row("SELECT count(*) FROM claims", [], |row| {
+            row.get::<_, i64>(0)
+        })?;
+        if claim_count == 1 && smoke_submission_matches_tx(tx, record, workflow)? {
+            return Ok(record.claim.clone());
+        }
+        if claim_count != 0 {
+            return Err(StoreError::IntakeClosed);
+        }
+        let intake_closed = dispatch_gates_tx(tx)?.iter().any(|gate| {
+            gate.reason == thala_domain::release::DispatchGateReason::IntakeClosed
+                && gate.closed_seq.is_none()
+        });
+        if !intake_closed {
+            return Err(StoreError::IntakeClosed);
+        }
+        insert_submit_tx(tx, record, workflow)
+    })
+}
+
+fn validate_submit_record(record: &SubmitRecord, workflow: &Workflow) -> Result<(), StoreError> {
     thala_domain::projection::validate_submit(record)
         .map_err(|error| StoreError::InvalidData(error.to_string()))?;
     record
@@ -1490,39 +1546,134 @@ pub fn submit_claim(
             "submit budget 必須屬於該 claim".into(),
         ));
     }
+    Ok(())
+}
 
-    immediate(connection, |tx| {
-        require_no_release_switch(tx)?;
-        require_submit_open(tx, false)?;
-        insert_spec_tx(tx, &record.spec)?;
-        insert_workflow_tx(tx, workflow)?;
-        let claim = Claim {
-            id: record.claim.clone(),
-            issue: record.issue.clone(),
-            root: record.claim.clone(),
-            parent: None,
-            repo: RepoId::from(record.repo.clone()),
-            target_branch: BranchName::from(record.target_branch.clone()),
-            spec: SpecVersionRef {
-                spec_id: record.spec.id.clone(),
-                version: record.spec.version,
-            },
-            authorization_version: record.authorization.version,
-            workflow: workflow.identity(),
-            closure: None,
-        };
-        insert_claim_tx(tx, &claim)?;
-        insert_authorization_tx(tx, &claim.id, &record.authorization)?;
-        insert_budget_tx(tx, &record.budget)?;
-        insert_notification_tx(
-            tx,
-            Some(&claim.id),
-            NotificationKind::ClaimSubmitted,
-            current_facts_seq(tx)?,
-            current_unix_seconds(),
-        )?;
-        Ok(claim.id)
-    })
+fn insert_submit_tx(
+    tx: &Transaction<'_>,
+    record: &SubmitRecord,
+    workflow: &Workflow,
+) -> Result<ClaimId, StoreError> {
+    insert_spec_tx(tx, &record.spec)?;
+    insert_workflow_tx(tx, workflow)?;
+    let claim = Claim {
+        id: record.claim.clone(),
+        issue: record.issue.clone(),
+        root: record.claim.clone(),
+        parent: None,
+        repo: RepoId::from(record.repo.clone()),
+        target_branch: BranchName::from(record.target_branch.clone()),
+        spec: SpecVersionRef {
+            spec_id: record.spec.id.clone(),
+            version: record.spec.version,
+        },
+        authorization_version: record.authorization.version,
+        workflow: workflow.identity(),
+        closure: None,
+    };
+    insert_claim_tx(tx, &claim)?;
+    insert_authorization_tx(tx, &claim.id, &record.authorization)?;
+    insert_budget_tx(tx, &record.budget)?;
+    insert_notification_tx(
+        tx,
+        Some(&claim.id),
+        NotificationKind::ClaimSubmitted,
+        current_facts_seq(tx)?,
+        current_unix_seconds(),
+    )?;
+    Ok(claim.id)
+}
+
+fn smoke_submission_matches_tx(
+    tx: &Transaction<'_>,
+    record: &SubmitRecord,
+    workflow: &Workflow,
+) -> Result<bool, StoreError> {
+    let claim: Option<String> = tx
+        .query_row(
+            "SELECT json_object(
+                    'issue_ref', issue_ref, 'repo', repo, 'target_branch', target_branch,
+                    'spec_id', spec_id, 'spec_version', spec_version,
+                    'authorization_version', authorization_version,
+                    'workflow_identity', workflow_identity)
+             FROM claims WHERE claim_id = ?1 AND root_claim_id = ?1 AND parent_claim_id IS NULL",
+            [record.claim.as_ref()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(claim) = claim else {
+        return Ok(false);
+    };
+    let expected_workflow_id = identity_text(&workflow.identity())?;
+    let claim: serde_json::Value = serde_json::from_str(&claim)?;
+    let expected_claim = serde_json::json!({
+        "issue_ref": record.issue,
+        "repo": record.repo,
+        "target_branch": record.target_branch,
+        "spec_id": record.spec.id,
+        "spec_version": record.spec.version,
+        "authorization_version": record.authorization.version,
+        "workflow_identity": expected_workflow_id,
+    });
+    if claim != expected_claim {
+        return Ok(false);
+    }
+
+    let expected_spec_json = json(&record.spec)?;
+    let expected_spec_digest = record.spec.content_digest().to_string();
+    let stored_spec: Option<(String, String)> = tx
+        .query_row(
+            "SELECT content_json, content_digest FROM specs WHERE spec_id = ?1 AND version = ?2",
+            params![record.spec.id.as_ref(), record.spec.version],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if stored_spec != Some((expected_spec_json, expected_spec_digest)) {
+        return Ok(false);
+    }
+
+    let expected_authorization_json = json(&record.authorization)?;
+    let expected_authorization_digest = record.authorization.content_digest().to_string();
+    let stored_authorization: Option<(String, String)> = tx
+        .query_row(
+            "SELECT content_json, content_digest FROM authorization
+             WHERE claim_id = ?1 AND version = ?2",
+            params![record.claim.as_ref(), record.authorization.version],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if stored_authorization != Some((expected_authorization_json, expected_authorization_digest)) {
+        return Ok(false);
+    }
+
+    let expected_limit = i64::try_from(record.budget.limit.0)
+        .map_err(|_| StoreError::InvalidData("budget limit 超出 SQLite INTEGER 範圍".into()))?;
+    let stored_budget: Option<(String, Option<String>, i64)> = tx
+        .query_row(
+            "SELECT scope, claim_id, limit_units FROM budgets WHERE budget_id = ?1",
+            [record.budget.id.as_ref()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    if stored_budget
+        != Some((
+            "claim".to_owned(),
+            Some(record.claim.to_string()),
+            expected_limit,
+        ))
+    {
+        return Ok(false);
+    }
+
+    let expected_workflow_json = json(workflow)?;
+    let stored_workflow: Option<String> = tx
+        .query_row(
+            "SELECT definition_json FROM workflows WHERE workflow_identity = ?1",
+            [&expected_workflow_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(stored_workflow == Some(expected_workflow_json))
 }
 
 /// Insert one immutable authorization version.
@@ -2679,6 +2830,27 @@ pub fn dispatch_job_with_api_budget(
     api_profile: Option<&str>,
     api_reserve_per_job: Option<thala_domain::budget::Units>,
 ) -> Result<DispatchOutcome, StoreError> {
+    dispatch_job_with_api_budget_and_trace(
+        connection,
+        record,
+        worktree_capacity,
+        now,
+        api_profile,
+        api_reserve_per_job,
+        None,
+    )
+}
+
+/// Dispatch and persist the selected fallback trace in the same transaction.
+pub fn dispatch_job_with_api_budget_and_trace(
+    connection: &rusqlite::Connection,
+    record: &DispatchRecord,
+    worktree_capacity: u32,
+    now: u64,
+    api_profile: Option<&str>,
+    api_reserve_per_job: Option<thala_domain::budget::Units>,
+    selection_trace: Option<&thala_domain::resource::FallbackTrace>,
+) -> Result<DispatchOutcome, StoreError> {
     immediate(connection, |tx| {
         let existing_claim: Option<String> = tx
             .query_row(
@@ -2697,6 +2869,9 @@ pub fn dispatch_job_with_api_budget(
                     "job attempt 已存在但 binding 不同：{}@{}",
                     record.job.r#ref.job, record.job.r#ref.attempt
                 )));
+            }
+            if let Some(trace) = selection_trace {
+                insert_job_selection_trace_tx(tx, &record.job.r#ref, trace)?;
             }
             return Ok(DispatchOutcome::AlreadyDispatched);
         }
@@ -2761,7 +2936,8 @@ pub fn dispatch_job_with_api_budget(
                     .as_ref()
                     .unwrap_or(&facts.authorization),
                 now,
-            )? else {
+            )?
+            else {
                 return Ok(DispatchOutcome::CapacityFull);
             };
             Some(reservation)
@@ -2769,8 +2945,7 @@ pub fn dispatch_job_with_api_budget(
             None
         };
 
-        let api_budget = if let (Some(profile), Some(reserve)) =
-            (api_profile, api_reserve_per_job)
+        let api_budget = if let (Some(profile), Some(reserve)) = (api_profile, api_reserve_per_job)
         {
             let Some((budget, remaining)) = api_profile_budget_tx(tx, profile)? else {
                 return Ok(DispatchOutcome::BudgetExhausted);
@@ -2844,7 +3019,10 @@ pub fn dispatch_job_with_api_budget(
                 record.job.r#ref.job, record.job.r#ref.attempt
             ));
             let estimate = LedgerEntry {
-                id: LedgerEntryId::from(format!("{}:{}:api-estimate", record.job.r#ref.job, record.job.r#ref.attempt)),
+                id: LedgerEntryId::from(format!(
+                    "{}:{}:api-estimate",
+                    record.job.r#ref.job, record.job.r#ref.attempt
+                )),
                 budget: budget.id.clone(),
                 reservation: reservation.clone(),
                 kind: thala_domain::budget::LedgerKind::Estimate,
@@ -2859,7 +3037,10 @@ pub fn dispatch_job_with_api_budget(
             insert_ledger_entry_tx(tx, &estimate)?;
             api_history.push(estimate);
             let api_reserved = LedgerEntry {
-                id: LedgerEntryId::from(format!("{}:{}:api-reserve", record.job.r#ref.job, record.job.r#ref.attempt)),
+                id: LedgerEntryId::from(format!(
+                    "{}:{}:api-reserve",
+                    record.job.r#ref.job, record.job.r#ref.attempt
+                )),
                 budget: budget.id.clone(),
                 reservation,
                 kind: thala_domain::budget::LedgerKind::Reserve,
@@ -2884,6 +3065,10 @@ pub fn dispatch_job_with_api_budget(
             )?;
         }
 
+        if let Some(trace) = selection_trace {
+            insert_job_selection_trace_tx(tx, &record.job.r#ref, trace)?;
+        }
+
         insert_notification_tx(
             tx,
             Some(&record.job.claim),
@@ -2892,6 +3077,53 @@ pub fn dispatch_job_with_api_budget(
             now,
         )?;
         Ok(DispatchOutcome::Dispatched)
+    })
+}
+
+fn insert_job_selection_trace_tx(
+    tx: &Transaction<'_>,
+    job: &JobRef,
+    trace: &thala_domain::resource::FallbackTrace,
+) -> Result<(), StoreError> {
+    let existing: Option<String> = tx
+        .query_row(
+            "SELECT trace_json FROM job_selection_traces WHERE job_id = ?1 AND attempt = ?2",
+            params![job.job.as_ref(), job.attempt],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let trace_json = serde_json::to_string(trace)?;
+    if let Some(existing) = existing {
+        if existing == trace_json {
+            return Ok(());
+        }
+        return Err(StoreError::InvalidData(
+            "job selection trace 重放內容與已記錄值不同".into(),
+        ));
+    }
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM jobs WHERE job_id = ?1 AND attempt = ?2)",
+        params![job.job.as_ref(), job.attempt],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        return Err(StoreError::InvalidData("selection trace job 不存在".into()));
+    }
+    tx.execute(
+        "INSERT INTO job_selection_traces(job_id, attempt, trace_json) VALUES (?1, ?2, ?3)",
+        params![job.job.as_ref(), job.attempt, trace_json],
+    )?;
+    Ok(())
+}
+
+/// Persist a fallback explanation for an already durable attempt.
+pub fn record_job_selection_trace(
+    connection: &rusqlite::Connection,
+    job: &JobRef,
+    trace: &thala_domain::resource::FallbackTrace,
+) -> Result<(), StoreError> {
+    immediate(connection, |tx| {
+        insert_job_selection_trace_tx(tx, job, trace)
     })
 }
 
@@ -2997,23 +3229,27 @@ fn api_profile_budget_tx(
         |row| row.get(0),
     )?;
     let remaining = thala_domain::budget::api_profile_remaining(
-        thala_domain::budget::Units(u64::try_from(limit).map_err(|_| {
-            StoreError::InvalidData("API budget limit 為負值".into())
-        })?),
-        thala_domain::budget::Units(u64::try_from(consumed.max(0)).map_err(|_| {
-            StoreError::InvalidData("API budget 用量超出範圍".into())
-        })?),
-        thala_domain::budget::Units(u64::try_from(overrun.max(0)).map_err(|_| {
-            StoreError::InvalidData("API budget overrun 超出範圍".into())
-        })?),
+        thala_domain::budget::Units(
+            u64::try_from(limit)
+                .map_err(|_| StoreError::InvalidData("API budget limit 為負值".into()))?,
+        ),
+        thala_domain::budget::Units(
+            u64::try_from(consumed.max(0))
+                .map_err(|_| StoreError::InvalidData("API budget 用量超出範圍".into()))?,
+        ),
+        thala_domain::budget::Units(
+            u64::try_from(overrun.max(0))
+                .map_err(|_| StoreError::InvalidData("API budget overrun 超出範圍".into()))?,
+        ),
     );
     let budget = Budget::new(
         thala_domain::ids::BudgetId::from(budget_id),
         thala_domain::budget::BudgetScope::Api,
         BudgetOwner::Api { provider },
-        thala_domain::budget::Units(u64::try_from(limit).map_err(|_| {
-            StoreError::InvalidData("API budget limit 為負值".into())
-        })?),
+        thala_domain::budget::Units(
+            u64::try_from(limit)
+                .map_err(|_| StoreError::InvalidData("API budget limit 為負值".into()))?,
+        ),
     )
     .map_err(|error| StoreError::InvalidData(error.to_string()))?;
     Ok(Some((budget, remaining)))
@@ -3226,6 +3462,7 @@ pub fn begin_launch(
 
 /// Acquire one UID from the persona's configured pool and mark the Ready job launch-pending
 /// in the same SQLite transaction as the gate check.
+#[allow(clippy::type_complexity)]
 pub fn begin_launch_with_uid_pool(
     connection: &rusqlite::Connection,
     job: &JobRef,
@@ -3233,17 +3470,31 @@ pub fn begin_launch_with_uid_pool(
     pool: &[(u32, u32)],
 ) -> Result<bool, StoreError> {
     immediate(connection, |tx| {
-        let row: Option<(String, String, i64, String)> = tx
+        let row: Option<(String, String, i64, String, String, String, Option<i64>)> = tx
             .query_row(
-                "SELECT claim_id, state, is_current, persona FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+                "SELECT claim_id, state, is_current, persona, agent_harness, agent_model,
+                        launch_pending_seq
+                 FROM jobs WHERE job_id = ?1 AND attempt = ?2",
                 params![job.job.as_ref(), job.attempt],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                },
             )
             .optional()?;
-        let Some((claim_text, state, is_current, persona_text)) = row else {
+        let Some((claim_text, state, is_current, persona_text, harness, model, pending_seq)) = row
+        else {
             return Ok(false);
         };
-        if state != "ready" || is_current != 1 || !launch_gate_open_tx(tx)? {
+        if state != "ready" || is_current != 1 || pending_seq.is_some() || !launch_gate_open_tx(tx)?
+        {
             return Ok(false);
         }
         let claim = ClaimId::from(claim_text);
@@ -3260,15 +3511,16 @@ pub fn begin_launch_with_uid_pool(
         }
         let persona: thala_domain::persona::Persona =
             serde_json::from_str(&format!("\"{persona_text}\""))?;
-        let pool_kind = thala_domain::job::uid_pool_for(persona, false);
-        let selected = pool.iter().find(|(uid, _)| {
-            tx.query_row(
-                "SELECT NOT EXISTS(SELECT 1 FROM uid_leases WHERE uid = ?1 AND released_seq IS NULL)",
-                [uid],
-                |row| row.get::<_, bool>(0),
-            )
-            .unwrap_or(false)
-        });
+        let local_gate = thala_domain::authorization::AgentModel { harness, model }
+            == thala_domain::authorization::AgentModel::local_gate();
+        let pool_kind = thala_domain::job::uid_pool_for(persona, local_gate);
+        let mut statement =
+            tx.prepare("SELECT uid FROM uid_leases WHERE released_seq IS NULL ORDER BY uid")?;
+        let leased = statement
+            .query_map([], |row| row.get::<_, u32>(0))?
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        drop(statement);
+        let selected = pool.iter().find(|(uid, _)| !leased.contains(uid));
         let Some((uid, gid)) = selected else {
             return Err(StoreError::UidPoolExhausted { pool: pool_kind });
         };
@@ -3360,6 +3612,886 @@ pub fn release_uid_lease(
     })
 }
 
+/// Create the durable credential-grant intent before any credential file is materialized.
+pub fn create_credential_grant(
+    connection: &rusqlite::Connection,
+    id: &thala_domain::job::CredentialGrantId,
+    job: &JobRef,
+    harness: thala_domain::agent::HarnessKind,
+    files: &[String],
+) -> Result<thala_domain::job::CredentialGrantRecord, StoreError> {
+    immediate(connection, |tx| {
+        if files.is_empty()
+            || files.iter().any(|file| {
+                let path = std::path::Path::new(file);
+                file.trim().is_empty()
+                    || path.is_absolute()
+                    || path.components().any(|component| {
+                        matches!(
+                            component,
+                            std::path::Component::ParentDir | std::path::Component::RootDir
+                        )
+                    })
+            })
+        {
+            return Err(StoreError::InvalidData(
+                "credential grant 只接受非空相對檔案路徑".into(),
+            ));
+        }
+        let binding: Option<(String, String)> = tx
+            .query_row(
+                "SELECT agent_harness, agent_model FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+                params![job.job.as_ref(), job.attempt],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let (job_harness, _job_model) =
+            binding.ok_or_else(|| StoreError::InvalidData("credential grant job 不存在".into()))?;
+        let harness_tag = enum_tag(&harness)?;
+        if job_harness == "local" || job_harness != harness_tag {
+            return Err(StoreError::InvalidData(
+                "credential grant harness 與 job 不一致或不允許授予".into(),
+            ));
+        }
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT job_id FROM credential_grants WHERE grant_id = ?1",
+                [id.0.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if existing.is_some() {
+            return Err(StoreError::InvalidData("credential grant id 已存在".into()));
+        }
+        let seq = Seq(allocate_seq(tx)? as u64);
+        let record = thala_domain::job::CredentialGrantRecord {
+            id: id.clone(),
+            job: job.clone(),
+            harness,
+            files: files.to_vec(),
+            state: thala_domain::job::CredentialGrantStateKind::Intended,
+            refreshed_in_attempt: None,
+            seq,
+        };
+        tx.execute(
+            "INSERT INTO credential_grants(grant_id, job_id, attempt, harness, files_json,
+               state, refreshed_in_attempt, seq)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'intended', NULL, ?6)",
+            params![
+                record.id.0,
+                record.job.job.as_ref(),
+                record.job.attempt,
+                harness_tag,
+                serde_json::to_string(&record.files)?,
+                sqlite_seq(record.seq)?,
+            ],
+        )?;
+        Ok(record)
+    })
+}
+
+/// Advance a credential grant through intended, materialized, and revoked states.
+pub fn transition_credential_grant(
+    connection: &rusqlite::Connection,
+    id: &thala_domain::job::CredentialGrantId,
+    state: thala_domain::job::CredentialGrantStateKind,
+    refreshed_in_attempt: Option<bool>,
+) -> Result<(), StoreError> {
+    immediate(connection, |tx| {
+        let existing: Option<(String, Option<i64>)> = tx
+            .query_row(
+                "SELECT state, refreshed_in_attempt FROM credential_grants WHERE grant_id = ?1",
+                [id.0.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((old_state, old_refreshed)) = existing else {
+            return Err(StoreError::InvalidData("credential grant 不存在".into()));
+        };
+        let next_state = enum_tag(&state)?;
+        let allowed = matches!(
+            (old_state.as_str(), next_state.as_str()),
+            ("intended", "intended" | "materialized" | "revoked")
+                | ("materialized", "materialized" | "revoked")
+                | ("revoked", "revoked")
+        );
+        if !allowed {
+            return Err(StoreError::InvalidData(
+                "credential grant state 不可倒退".into(),
+            ));
+        }
+        if old_refreshed == Some(1) && refreshed_in_attempt == Some(false) {
+            return Err(StoreError::InvalidData(
+                "credential grant refreshed_in_attempt 不可改寫".into(),
+            ));
+        }
+        let next_refreshed = if old_refreshed == Some(1) || refreshed_in_attempt == Some(true) {
+            Some(1)
+        } else {
+            old_refreshed.or(refreshed_in_attempt.map(i64::from))
+        };
+        if old_state == next_state && old_refreshed == next_refreshed {
+            return Ok(());
+        }
+        let seq = allocate_seq(tx)?;
+        tx.execute(
+            "UPDATE credential_grants
+             SET state = ?1, refreshed_in_attempt = ?2, seq = ?3
+             WHERE grant_id = ?4",
+            params![next_state, next_refreshed, seq, id.0,],
+        )?;
+        Ok(())
+    })
+}
+
+/// Store one immutable release manifest; a repeated identical seed is a no-op.
+pub fn record_release_manifest(
+    connection: &rusqlite::Connection,
+    manifest: &thala_domain::release::ReleaseManifestRecord,
+) -> Result<Seq, StoreError> {
+    immediate(connection, |tx| {
+        let manifest_json = serde_json::to_string(manifest)?;
+        let digest = manifest.binary_sha256.to_string();
+        let existing: Option<(String, String, i64)> = tx
+            .query_row(
+                "SELECT manifest_json, binary_sha256, installed_seq
+                 FROM release_records WHERE release_id = ?1",
+                [manifest.release.0.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        if let Some((existing_json, existing_digest, installed_seq)) = existing {
+            if existing_json != manifest_json || existing_digest != digest {
+                return Err(StoreError::InvalidData(
+                    "release id 已綁定不同 manifest".into(),
+                ));
+            }
+            return Ok(Seq(u64::try_from(installed_seq).map_err(|_| {
+                StoreError::InvalidData("release installed_seq 為負值".into())
+            })?));
+        }
+        let installed_seq = allocate_seq(tx)?;
+        tx.execute(
+            "INSERT INTO release_records(release_id, manifest_json, binary_sha256, installed_seq)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![manifest.release.0, manifest_json, digest, installed_seq],
+        )?;
+        Ok(Seq(u64::try_from(installed_seq).map_err(|_| {
+            StoreError::InvalidData("release installed_seq 為負值".into())
+        })?))
+    })
+}
+
+/// Create a CLI-owned release request. Manual restore records are written only in restore-tmp.
+pub fn insert_release_request(
+    connection: &rusqlite::Connection,
+    request: &thala_domain::release::ReleaseRequestRecord,
+    requested_unix: u64,
+) -> Result<thala_domain::release::ReleaseRequestRecord, StoreError> {
+    immediate(connection, |tx| {
+        require_no_release_switch(tx)?;
+        if request.kind == thala_domain::release::ReleaseRequestKind::ManualRestore {
+            return Err(StoreError::InvalidData(
+                "manual_restore 只能由還原流程寫入".into(),
+            ));
+        }
+        if request.origin.trim().is_empty() {
+            return Err(StoreError::InvalidData(
+                "release request origin 不可為空".into(),
+            ));
+        }
+        let requested_unix = sqlite_units(requested_unix, "release request time")?;
+        let mut stored = request.clone();
+        stored.requested_seq = Seq(allocate_seq(tx)? as u64);
+        tx.execute(
+            "INSERT INTO release_requests(request_seq, kind, payload_json, origin, requested_unix)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                sqlite_seq(stored.requested_seq)?,
+                enum_tag(&stored.kind)?,
+                serde_json::to_string(&stored)?,
+                stored.origin,
+                requested_unix,
+            ],
+        )?;
+        Ok(stored)
+    })
+}
+
+/// Mark a release request as processed exactly once.
+pub fn complete_release_request(
+    connection: &rusqlite::Connection,
+    request_seq: Seq,
+    processed_unix: u64,
+    outcome: &str,
+    detail: Option<&str>,
+) -> Result<(), StoreError> {
+    if !matches!(outcome, "done" | "refused" | "failed") {
+        return Err(StoreError::InvalidData(
+            "release request outcome 無效".into(),
+        ));
+    }
+    immediate(connection, |tx| {
+        let processed_unix = sqlite_units(processed_unix, "release request time")?;
+        let changed = tx.execute(
+            "UPDATE release_requests SET processed_unix = ?1, outcome = ?2, detail = ?3
+             WHERE request_seq = ?4 AND processed_unix IS NULL",
+            params![processed_unix, outcome, detail, sqlite_seq(request_seq)?],
+        )?;
+        if changed != 1 {
+            return Err(StoreError::InvalidData(
+                "release request 不存在或已處理".into(),
+            ));
+        }
+        Ok(())
+    })
+}
+
+/// Insert one immutable promotion record with store-owned sequence numbers.
+pub fn insert_release_promotion(
+    connection: &rusqlite::Connection,
+    promotion: &thala_domain::release::ReleasePromotionRecord,
+) -> Result<thala_domain::release::ReleasePromotionRecord, StoreError> {
+    immediate(connection, |tx| {
+        if promotion.state != thala_domain::release::PromotionStateKind::Requested {
+            return Err(StoreError::InvalidData(
+                "release promotion 必須以 requested 狀態建立".into(),
+            ));
+        }
+        let requested_seq = allocate_seq(tx)?;
+        let stored = thala_domain::release::ReleasePromotionRecord {
+            requested_seq: Seq(requested_seq as u64),
+            updated_seq: Seq(requested_seq as u64),
+            ..promotion.clone()
+        };
+        tx.execute(
+            "INSERT INTO release_promotions(promotion_id, from_release, to_release,
+               approved_sha256, origin, state, backup_path, backup_sha256, reason,
+               requested_seq, updated_seq)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'requested', ?6, ?7, ?8, ?9, ?10)",
+            params![
+                stored.id.0,
+                stored.from.as_ref().map(|release| release.0.as_str()),
+                stored.to.0,
+                stored.approved_sha256.to_string(),
+                stored.origin,
+                stored.backup,
+                stored.backup_sha256.as_ref().map(ToString::to_string),
+                stored.reason,
+                requested_seq,
+                requested_seq,
+            ],
+        )?;
+        Ok(stored)
+    })
+}
+
+/// Apply a promotion event through the domain transition function and persist the next state.
+pub fn advance_release_promotion(
+    connection: &rusqlite::Connection,
+    id: &thala_domain::release::PromotionId,
+    event: &thala_domain::release::PromotionEvent,
+    backup_sha256: Option<&thala_domain::digest::Digest>,
+) -> Result<
+    (
+        thala_domain::release::ReleasePromotionRecord,
+        thala_domain::release::PromotionOutcome,
+    ),
+    StoreError,
+> {
+    immediate(connection, |tx| {
+        let json: String = tx
+            .query_row(
+                "SELECT json_object(
+                   'id', promotion_id, 'from', from_release, 'to', to_release,
+                   'approved_sha256', approved_sha256, 'origin', origin, 'state', state,
+                   'backup', backup_path, 'backup_sha256', backup_sha256, 'reason', reason,
+                   'requested_seq', requested_seq, 'updated_seq', updated_seq)
+                 FROM release_promotions WHERE promotion_id = ?1",
+                [id.0.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::InvalidData("release promotion 不存在".into()))?;
+        let current: thala_domain::release::ReleasePromotionRecord = serde_json::from_str(&json)?;
+        let (mut next, outcome) = thala_domain::release::promotion_next(&current, event);
+        if let (
+            Some(current_backup),
+            thala_domain::release::PromotionEvent::BackupWritten { path },
+        ) = (current.backup.as_deref(), event)
+        {
+            if current_backup != path {
+                return Err(StoreError::InvalidData(
+                    "release promotion 備份路徑不可變更".into(),
+                ));
+            }
+        }
+        if let (Some(current_digest), Some(next_digest)) = (current.backup_sha256, backup_sha256) {
+            if current_digest != *next_digest {
+                return Err(StoreError::InvalidData(
+                    "release promotion backup_sha256 不可變更".into(),
+                ));
+            }
+        }
+        let updated_seq = allocate_seq(tx)?;
+        next.updated_seq = Seq(updated_seq as u64);
+        if let Some(digest) = backup_sha256 {
+            if next.backup.is_none() {
+                return Err(StoreError::InvalidData(
+                    "backup_sha256 需要先由 BackupWritten 設定 backup path".into(),
+                ));
+            }
+            next.backup_sha256 = Some(*digest);
+        }
+        tx.execute(
+            "UPDATE release_promotions SET state = ?1, backup_path = ?2,
+               backup_sha256 = coalesce(backup_sha256, ?3), reason = ?4, updated_seq = ?5
+             WHERE promotion_id = ?6",
+            params![
+                enum_tag(&next.state)?,
+                next.backup,
+                next.backup_sha256.as_ref().map(ToString::to_string),
+                next.reason,
+                updated_seq,
+                id.0,
+            ],
+        )?;
+        Ok((next, outcome))
+    })
+}
+
+/// Record an image's immutable built-in release mapping idempotently.
+pub fn record_image_builtin_release(
+    connection: &rusqlite::Connection,
+    image_build_id: &thala_domain::ids::BuildId,
+    release: &thala_domain::release::ReleaseId,
+) -> Result<Seq, StoreError> {
+    immediate(connection, |tx| {
+        let existing: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT release_id, first_seen_seq FROM image_builtin_releases WHERE image_build_id = ?1",
+                [image_build_id.0.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((existing_release, seq)) = existing {
+            if existing_release != release.0 {
+                return Err(StoreError::InvalidData(
+                    "image build id 已綁定不同 built-in release".into(),
+                ));
+            }
+            return Ok(Seq(u64::try_from(seq).map_err(|_| {
+                StoreError::InvalidData("image builtin sequence 為負值".into())
+            })?));
+        }
+        let seq = allocate_seq(tx)?;
+        tx.execute(
+            "INSERT INTO image_builtin_releases(image_build_id, release_id, first_seen_seq)
+             VALUES (?1, ?2, ?3)",
+            params![image_build_id.0.to_string(), release.0, seq],
+        )?;
+        Ok(Seq(seq as u64))
+    })
+}
+
+/// Append one adoption event; adopting the same image again is still a distinct event.
+pub fn record_image_adoption(
+    connection: &rusqlite::Connection,
+    image_build_id: &thala_domain::ids::BuildId,
+    release: &thala_domain::release::ReleaseId,
+    promotion: Option<&thala_domain::release::PromotionId>,
+) -> Result<Seq, StoreError> {
+    immediate(connection, |tx| {
+        let seq = allocate_seq(tx)?;
+        tx.execute(
+            "INSERT INTO image_adoptions(adopted_seq, image_build_id, release_id, promotion_id)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                seq,
+                image_build_id.0.to_string(),
+                release.0,
+                promotion.map(|id| id.0.as_str())
+            ],
+        )?;
+        Ok(Seq(seq as u64))
+    })
+}
+
+/// Store the singleton database volume identity. A different key can never replace it.
+pub fn record_volume_identity(
+    connection: &rusqlite::Connection,
+    key: &thala_domain::release::VolumeSetKey,
+    created_unix: u64,
+) -> Result<(), StoreError> {
+    immediate(connection, |tx| {
+        let created_unix = sqlite_units(created_unix, "volume identity time")?;
+        let existing: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT volume_set_key, created_unix FROM volume_identity WHERE singleton = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((existing_key, _existing_created)) = existing {
+            if existing_key == key.0 {
+                return Ok(());
+            }
+            return Err(StoreError::InvalidData(
+                "volume identity 已存在且不可改寫".into(),
+            ));
+        }
+        tx.execute(
+            "INSERT INTO volume_identity(singleton, volume_set_key, created_unix)
+             VALUES (1, ?1, ?2)",
+            params![key.0, created_unix],
+        )?;
+        Ok(())
+    })
+}
+
+/// Record the latest refresh start and either its success time or error detail.
+pub fn record_refresh_freshness(
+    connection: &rusqlite::Connection,
+    kind: thala_domain::release::RefreshKind,
+    now_unix: u64,
+    error: Option<&str>,
+) -> Result<(), StoreError> {
+    immediate(connection, |tx| {
+        let kind = enum_tag(&kind)?;
+        let now_unix = sqlite_units(now_unix, "refresh time")?;
+        tx.execute(
+            "INSERT INTO refresh_freshness(kind, last_started_unix, last_ok_unix, last_error)
+             VALUES (?1, ?2, CASE WHEN ?3 IS NULL THEN ?2 ELSE NULL END, ?3)
+             ON CONFLICT(kind) DO UPDATE SET
+               last_started_unix = excluded.last_started_unix,
+               last_ok_unix = CASE WHEN excluded.last_error IS NULL
+                                   THEN excluded.last_started_unix
+                                   ELSE refresh_freshness.last_ok_unix END,
+               last_error = excluded.last_error",
+            params![kind, now_unix, error],
+        )?;
+        Ok(())
+    })
+}
+
+/// Record a merge intent before target ref compare-and-swap; identical retries reuse it.
+pub fn record_merge_intent(
+    connection: &rusqlite::Connection,
+    intent: &thala_domain::merge_queue::MergeIntentRecord,
+) -> Result<(), StoreError> {
+    immediate(connection, |tx| {
+        let existing: Option<(String, String, String, String, i64)> = tx
+            .query_row(
+                "SELECT planned_commit, planned_tree, expected_old, strategy, created_seq
+                 FROM merge_intents WHERE operation_id = ?1",
+                [intent.operation.as_ref()],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let values = (
+            intent.planned_commit.to_string(),
+            intent.planned_tree.to_string(),
+            intent.expected_old.to_string(),
+            enum_tag(&intent.strategy)?,
+            sqlite_seq(intent.created_seq)?,
+        );
+        if let Some(existing) = existing {
+            if existing == values {
+                return Ok(());
+            }
+            return Err(StoreError::InvalidData("merge intent 不可改寫".into()));
+        }
+        tx.execute(
+            "INSERT INTO merge_intents(operation_id, planned_commit, planned_tree,
+               expected_old, strategy, created_seq)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                intent.operation.as_ref(),
+                values.0,
+                values.1,
+                values.2,
+                values.3,
+                values.4,
+            ],
+        )?;
+        Ok(())
+    })
+}
+
+/// Create a ship ref record in the same store transaction as its ship candidate.
+pub fn record_ship_ref(
+    connection: &rusqlite::Connection,
+    ship_ref: &thala_domain::ship_candidate::ShipRefRecord,
+) -> Result<(), StoreError> {
+    immediate(connection, |tx| record_ship_ref_tx(tx, ship_ref))
+}
+
+fn record_ship_ref_tx(
+    tx: &Transaction<'_>,
+    ship_ref: &thala_domain::ship_candidate::ShipRefRecord,
+) -> Result<(), StoreError> {
+    let candidate_claim: Option<String> = tx
+        .query_row(
+            "SELECT claim_id FROM ship_candidates WHERE ship_candidate_id = ?1",
+            [ship_ref.ship_candidate.as_ref()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if candidate_claim.as_deref() != Some(ship_ref.claim.as_ref()) {
+        return Err(StoreError::InvalidData(
+            "ship ref claim 必須符合其 ShipCandidate".into(),
+        ));
+    }
+    let expected_ref = format!(
+        "refs/thala/ship/{}/{}",
+        ship_ref.claim, ship_ref.ship_candidate
+    );
+    if ship_ref.reference != expected_ref {
+        return Err(StoreError::InvalidData("ship ref 必須使用規範路徑".into()));
+    }
+
+    let existing: Option<(String, String, i64)> = tx
+        .query_row(
+            "SELECT claim_id, ref_name, created_seq FROM ship_refs
+             WHERE ship_candidate_id = ?1",
+            [ship_ref.ship_candidate.as_ref()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let values = (
+        ship_ref.claim.to_string(),
+        ship_ref.reference.clone(),
+        sqlite_seq(ship_ref.created_seq)?,
+    );
+    if let Some(existing) = existing {
+        if existing == values {
+            return Ok(());
+        }
+        return Err(StoreError::InvalidData("ship ref 不可改寫".into()));
+    }
+    tx.execute(
+        "INSERT INTO ship_refs(ship_candidate_id, claim_id, ref_name, created_seq)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![
+            ship_ref.ship_candidate.as_ref(),
+            values.0,
+            values.1,
+            values.2
+        ],
+    )?;
+    Ok(())
+}
+
+/// Mark a ship ref as recycled once after worktree/ref cleanup.
+pub fn recycle_ship_ref(
+    connection: &rusqlite::Connection,
+    ship_candidate: &thala_domain::ids::ShipCandidateId,
+    recycled_seq: Seq,
+) -> Result<bool, StoreError> {
+    immediate(connection, |tx| {
+        let changed = tx.execute(
+            "UPDATE ship_refs SET recycled_seq = ?1
+             WHERE ship_candidate_id = ?2 AND recycled_seq IS NULL",
+            params![sqlite_seq(recycled_seq)?, ship_candidate.as_ref()],
+        )?;
+        Ok(changed == 1)
+    })
+}
+
+/// Merge one pending request per forge object key.
+pub fn request_forge_refresh(
+    connection: &rusqlite::Connection,
+    intent: &thala_domain::forge::ForgeRefreshIntent,
+) -> Result<bool, StoreError> {
+    immediate(connection, |tx| {
+        let pending: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM forge_refresh_requests
+             WHERE object_key = ?1 AND served_seq IS NULL)",
+            [intent.key.0.as_str()],
+            |row| row.get(0),
+        )?;
+        if pending {
+            return Ok(false);
+        }
+        let requested_seq = allocate_seq(tx)?;
+        let request_id = format!("forge:{}:{requested_seq}", intent.key.0);
+        tx.execute(
+            "INSERT INTO forge_refresh_requests(request_id, object_key, reason, claim_id,
+               requested_seq)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                request_id,
+                intent.key.0,
+                enum_tag(&intent.reason)?,
+                intent.claim.as_ref().map(|claim| claim.as_ref()),
+                requested_seq,
+            ],
+        )?;
+        Ok(true)
+    })
+}
+
+/// Mark the pending request for a forge object as served.
+pub fn serve_forge_refresh(
+    connection: &rusqlite::Connection,
+    key: &thala_domain::forge::ForgeObjectKey,
+    served_seq: Seq,
+    outcome: &str,
+) -> Result<bool, StoreError> {
+    immediate(connection, |tx| {
+        let changed = tx.execute(
+            "UPDATE forge_refresh_requests SET served_seq = ?1, outcome = ?2
+             WHERE request_id = (
+               SELECT request_id FROM forge_refresh_requests
+               WHERE object_key = ?3 AND served_seq IS NULL
+               ORDER BY requested_seq LIMIT 1
+             )",
+            params![sqlite_seq(served_seq)?, outcome, key.0],
+        )?;
+        Ok(changed == 1)
+    })
+}
+
+/// Persist the latest conditional-request result for a forge object.
+pub fn record_forge_etag(
+    connection: &rusqlite::Connection,
+    record: &thala_domain::forge::ForgeEtagRecord,
+    snapshot: Option<&SnapshotId>,
+) -> Result<(), StoreError> {
+    immediate(connection, |tx| {
+        tx.execute(
+            "INSERT INTO forge_etags(object_key, etag, last_response, fetched_unix, snapshot_id)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(object_key) DO UPDATE SET etag = excluded.etag,
+               last_response = excluded.last_response, fetched_unix = excluded.fetched_unix,
+               snapshot_id = excluded.snapshot_id",
+            params![
+                record.key.0,
+                record.etag,
+                serde_json::to_string(&record.last_response)?,
+                sqlite_units(record.fetched_unix, "forge ETag time")?,
+                snapshot.map(|id| id.as_ref()),
+            ],
+        )?;
+        Ok(())
+    })
+}
+
+/// Charge one forge request before the worker spawns `gh`.
+pub fn reserve_forge_api_request(
+    connection: &rusqlite::Connection,
+    now_unix: u64,
+    limit_requests: u32,
+    window_secs: u64,
+) -> Result<thala_domain::forge::ForgeRefreshVerdict, StoreError> {
+    if window_secs == 0 {
+        return Err(StoreError::InvalidData("forge API window 不可為 0".into()));
+    }
+    immediate(connection, |tx| {
+        let now = sqlite_units(now_unix, "forge API time")?;
+        let window = sqlite_units(window_secs, "forge API window")?;
+        let start = (now / window) * window;
+        let latest: Option<(i64, i64, Option<i64>, i64)> = tx
+            .query_row(
+                "SELECT window_start_unix, requests, backoff_until_unix, consecutive_failures
+                 FROM forge_api_windows ORDER BY window_start_unix DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        let current: Option<(i64, i64, i64, Option<i64>, i64)> = tx
+            .query_row(
+                "SELECT window_start_unix, requests, not_modified, backoff_until_unix,
+                        consecutive_failures FROM forge_api_windows WHERE window_start_unix = ?1",
+                [start],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let (requests, backoff, failures) = current.as_ref().map_or_else(
+            || {
+                latest
+                    .as_ref()
+                    .map_or((0, None, 0), |(_, _, backoff, failures)| {
+                        (0, *backoff, *failures)
+                    })
+            },
+            |(_, requests, _, backoff, failures)| (*requests, *backoff, *failures),
+        );
+        let budget = thala_domain::forge::ExternalApiBudgetFacts {
+            window_start_unix: u64::try_from(start)
+                .map_err(|_| StoreError::InvalidData("forge window start 為負值".into()))?,
+            window_secs,
+            limit_requests,
+            used_requests: u32::try_from(requests)
+                .map_err(|_| StoreError::InvalidData("forge request count 超出 u32".into()))?,
+            backoff_until_unix: backoff
+                .map(|value| {
+                    u64::try_from(value)
+                        .map_err(|_| StoreError::InvalidData("forge backoff 為負值".into()))
+                })
+                .transpose()?,
+            consecutive_failures: u32::try_from(failures)
+                .map_err(|_| StoreError::InvalidData("forge failure count 超出 u32".into()))?,
+        };
+        let verdict = thala_domain::forge::forge_refresh_verdict(&budget, now_unix);
+        if verdict == thala_domain::forge::ForgeRefreshVerdict::Allowed {
+            if current.is_some() {
+                tx.execute(
+                    "UPDATE forge_api_windows SET requests = requests + 1
+                     WHERE window_start_unix = ?1",
+                    [start],
+                )?;
+            } else {
+                tx.execute(
+                    "INSERT INTO forge_api_windows(window_start_unix, requests,
+                       backoff_until_unix, consecutive_failures)
+                     VALUES (?1, 1, ?2, ?3)",
+                    params![start, backoff, failures],
+                )?;
+            }
+        }
+        Ok(verdict)
+    })
+}
+
+/// Persist response counters and backoff without changing the already charged request count.
+pub fn record_forge_api_response(
+    connection: &rusqlite::Connection,
+    request_window_start_unix: u64,
+    now_unix: u64,
+    limit_requests: u32,
+    window_secs: u64,
+    response: &thala_domain::forge::ForgeResponseKind,
+) -> Result<(), StoreError> {
+    if window_secs == 0 {
+        return Err(StoreError::InvalidData("forge API window 不可為 0".into()));
+    }
+    immediate(connection, |tx| {
+        let start = sqlite_units(request_window_start_unix, "forge request window")?;
+        let now = sqlite_units(now_unix, "forge API response time")?;
+        let window = sqlite_units(window_secs, "forge API window")?;
+        let current_start = (now / window) * window;
+        let row: (i64, i64, Option<i64>, i64, i64, i64) = tx.query_row(
+            "SELECT requests, not_modified, backoff_until_unix, consecutive_failures,
+                        rate_limited, window_start_unix
+                 FROM forge_api_windows WHERE window_start_unix = ?1",
+            [start],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )?;
+        let carrier: Option<(i64, i64, Option<i64>, i64)> = if current_start == start {
+            None
+        } else {
+            let current = tx
+                .query_row(
+                    "SELECT window_start_unix, requests, backoff_until_unix,
+                            consecutive_failures
+                 FROM forge_api_windows WHERE window_start_unix = ?1",
+                    [current_start],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .optional()?;
+            match current {
+                Some(current) => Some(current),
+                None => tx
+                    .query_row(
+                        "SELECT window_start_unix, requests, backoff_until_unix,
+                                consecutive_failures
+                         FROM forge_api_windows ORDER BY window_start_unix DESC LIMIT 1",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    )
+                    .optional()?,
+            }
+        };
+        let (facts_start, facts_requests, facts_backoff, facts_failures) = carrier
+            .as_ref()
+            .map_or((row.5, row.0, row.2, row.3), |carrier| {
+                (carrier.0, carrier.1, carrier.2, carrier.3)
+            });
+        let facts = thala_domain::forge::ExternalApiBudgetFacts {
+            window_start_unix: u64::try_from(facts_start)
+                .map_err(|_| StoreError::InvalidData("forge window start 為負值".into()))?,
+            window_secs,
+            limit_requests,
+            used_requests: u32::try_from(facts_requests)
+                .map_err(|_| StoreError::InvalidData("forge request count 超出 u32".into()))?,
+            backoff_until_unix: facts_backoff
+                .map(|value| {
+                    u64::try_from(value)
+                        .map_err(|_| StoreError::InvalidData("forge backoff 為負值".into()))
+                })
+                .transpose()?,
+            consecutive_failures: u32::try_from(facts_failures)
+                .map_err(|_| StoreError::InvalidData("forge failure count 超出 u32".into()))?,
+        };
+        let next = thala_domain::forge::forge_budget_after(&facts, response, now_unix);
+        let not_modified = row.1
+            + i64::from(matches!(
+                response,
+                thala_domain::forge::ForgeResponseKind::NotModified
+            ));
+        let rate_limited = row.4
+            + i64::from(matches!(
+                response,
+                thala_domain::forge::ForgeResponseKind::Forbidden { .. }
+                    | thala_domain::forge::ForgeResponseKind::TooManyRequests { .. }
+            ));
+        tx.execute(
+            "UPDATE forge_api_windows SET not_modified = ?1, rate_limited = ?2,
+               backoff_until_unix = ?3, consecutive_failures = ?4
+             WHERE window_start_unix = ?5",
+            params![
+                not_modified,
+                rate_limited,
+                next.backoff_until_unix
+                    .map(|value| sqlite_units(value, "forge backoff time"))
+                    .transpose()?,
+                next.consecutive_failures,
+                start,
+            ],
+        )?;
+        if let Some((carrier_start, _, _, _)) = carrier.filter(|carrier| carrier.0 != start) {
+            tx.execute(
+                "UPDATE forge_api_windows SET backoff_until_unix = ?1,
+                   consecutive_failures = ?2 WHERE window_start_unix = ?3",
+                params![
+                    next.backoff_until_unix
+                        .map(|value| sqlite_units(value, "forge backoff time"))
+                        .transpose()?,
+                    next.consecutive_failures,
+                    carrier_start,
+                ],
+            )?;
+        }
+        Ok(())
+    })
+}
+
 /// Clear a spawn-pending marker only after the daemon has established that no process started.
 pub fn clear_launch_pending(
     connection: &rusqlite::Connection,
@@ -3410,6 +4542,7 @@ pub fn supersede_ready_job(
 
 /// Persist one usage row per attempt. Replaying identical usage is idempotent; conflicting
 /// values for the same attempt are rejected without replacing the original observation.
+#[allow(clippy::type_complexity)]
 pub fn record_job_usage(
     connection: &rusqlite::Connection,
     usage: &thala_domain::budget::UsageRecord,
@@ -4347,7 +5480,47 @@ pub fn record_git_operation_result_with_ship_candidate(
     ship_candidate: Option<&ShipCandidate>,
 ) -> Result<(), StoreError> {
     immediate(connection, |tx| {
-        let intent: FormShipCandidateResultIntentRow = tx.query_row(
+        record_git_operation_result_with_ship_candidate_tx(tx, operation, result, ship_candidate)
+    })
+}
+
+/// Persist a successful FormShipCandidate result, its ShipCandidate, and its durable ref record
+/// in one transaction so a crash cannot leave only one of the two facts.
+pub fn record_git_operation_result_with_ship_candidate_and_ref(
+    connection: &rusqlite::Connection,
+    operation: &OperationId,
+    result: &GitOperationResult,
+    ship_candidate: &ShipCandidate,
+    ship_ref: &thala_domain::ship_candidate::ShipRefRecord,
+) -> Result<(), StoreError> {
+    immediate(connection, |tx| {
+        if ship_ref.ship_candidate != ship_candidate.id || ship_ref.claim != ship_candidate.claim {
+            return Err(StoreError::InvalidData(
+                "ShipRef 必須綁定同一個 ShipCandidate".into(),
+            ));
+        }
+        if !matches!(result, GitOperationResult::Succeeded { .. }) {
+            return Err(StoreError::InvalidData(
+                "只有成功的 FormShipCandidate 可建立 ship ref".into(),
+            ));
+        }
+        record_git_operation_result_with_ship_candidate_tx(
+            tx,
+            operation,
+            result,
+            Some(ship_candidate),
+        )?;
+        record_ship_ref_tx(tx, ship_ref)
+    })
+}
+
+fn record_git_operation_result_with_ship_candidate_tx(
+    tx: &Transaction<'_>,
+    operation: &OperationId,
+    result: &GitOperationResult,
+    ship_candidate: Option<&ShipCandidate>,
+) -> Result<(), StoreError> {
+    let intent: FormShipCandidateResultIntentRow = tx.query_row(
             "SELECT claim_id, kind, repo, target_branch, expected_target_commit, strategy, expected_result_kind, expected_result_id, candidate_id FROM git_operations WHERE operation_id = ?1",
             [operation.as_ref()],
             |row| Ok(FormShipCandidateResultIntentRow {
@@ -4362,113 +5535,112 @@ pub fn record_git_operation_result_with_ship_candidate(
                 source_candidate: row.get(8)?,
             }),
         )?;
-        if let Some(candidate) = ship_candidate {
-            if intent.kind != "form_ship_candidate" || candidate.claim != intent.claim {
-                return Err(StoreError::InvalidData(
-                    "ShipCandidate facts 只可隨相同 claim 的 FormShipCandidate 結果寫入".into(),
-                ));
-            }
-            let expected_target = match (
-                intent.target_repo,
-                intent.target_branch,
-                intent.target_commit,
-            ) {
-                (Some(repo), Some(branch), Some(commit)) => TargetTip {
-                    repo: RepoId::from(repo),
-                    branch: BranchName::from(branch),
-                    commit: CommitId::from(commit),
-                },
-                _ => {
-                    return Err(StoreError::InvalidData(
-                        "FormShipCandidate intent 缺少 expected target".into(),
-                    ));
-                }
-            };
-            let expected_id = ShipCandidate::new(
-                intent.claim.clone(),
-                candidate.source.clone(),
-                expected_target.clone(),
-                candidate.strategy,
-                candidate.result_tree.clone(),
-                candidate.conflict.clone(),
-                candidate.created_seq,
-            )
-            .id;
-            let expected_strategy = enum_tag(&candidate.strategy)?;
-            if intent.source_candidate.as_deref() != Some(candidate.source.as_ref())
-                || candidate.expected_target != expected_target
-                || intent.strategy.as_deref() != Some(expected_strategy.as_str())
-                || candidate.id != expected_id
-            {
-                return Err(StoreError::InvalidData(
-                    "ShipCandidate facts 與 FormShipCandidate intent 身分不一致".into(),
-                ));
-            }
-            let expected_id = match result {
-                GitOperationResult::Succeeded {
-                    ship_candidate: Some(id),
-                    ..
-                } if id == &candidate.id
-                    && intent.expected_kind.as_deref() == Some("result_tree")
-                    && intent.expected_value.as_deref() == Some(candidate.result_tree.as_ref())
-                    && candidate.conflict.is_none() =>
-                {
-                    true
-                }
-                GitOperationResult::Failed {
-                    failure: thala_domain::git_operation::GitOperationFailure::Conflict,
-                    ..
-                } => candidate.conflict.is_some(),
-                _ => false,
-            };
-            if !expected_id {
-                return Err(StoreError::InvalidData(
-                    "ShipCandidate facts 與 FormShipCandidate 終態結果不一致".into(),
-                ));
-            }
-            let exists: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM ship_candidates WHERE ship_candidate_id = ?1)",
-                [candidate.id.as_ref()],
-                |row| row.get(0),
-            )?;
-            if !exists {
-                insert_ship_candidate_tx(tx, candidate)?;
-            }
+    if let Some(candidate) = ship_candidate {
+        if intent.kind != "form_ship_candidate" || candidate.claim != intent.claim {
+            return Err(StoreError::InvalidData(
+                "ShipCandidate facts 只可隨相同 claim 的 FormShipCandidate 結果寫入".into(),
+            ));
         }
-        record_git_operation_result_tx(tx, operation, result)?;
-        if let GitOperationResult::Succeeded { .. } = result {
-            let create_candidate: Option<(String, String)> = tx
-                .query_row(
-                    "SELECT claim_id, candidate_id FROM git_operations
-                     WHERE operation_id = ?1 AND kind = 'create_candidate_ref'",
-                    [operation.as_ref()],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()?;
-            if let Some((claim_id, candidate_id)) = create_candidate {
-                let claim = ClaimId::from(claim_id);
-                let candidate = CandidateId::from(candidate_id);
-                insert_candidate_ref_tx(
-                    tx,
-                    &CandidateRefRecord {
-                        claim: claim.clone(),
-                        candidate: candidate.clone(),
-                        ref_name: format!("refs/thala/candidates/{claim}/{candidate}"),
-                        created_by: operation.clone(),
-                        recycled_by: None,
-                        retain_until_unix: None,
-                    },
-                )?;
+        let expected_target = match (
+            intent.target_repo,
+            intent.target_branch,
+            intent.target_commit,
+        ) {
+            (Some(repo), Some(branch), Some(commit)) => TargetTip {
+                repo: RepoId::from(repo),
+                branch: BranchName::from(branch),
+                commit: CommitId::from(commit),
+            },
+            _ => {
+                return Err(StoreError::InvalidData(
+                    "FormShipCandidate intent 缺少 expected target".into(),
+                ));
             }
-        }
-        insert_notification_tx(
-            tx,
-            Some(&intent.claim),
-            NotificationKind::NextStepChanged,
-            current_facts_seq(tx)?,
-            current_unix_seconds(),
+        };
+        let expected_id = ShipCandidate::new(
+            intent.claim.clone(),
+            candidate.source.clone(),
+            expected_target.clone(),
+            candidate.strategy,
+            candidate.result_tree.clone(),
+            candidate.conflict.clone(),
+            candidate.created_seq,
         )
-    })
+        .id;
+        let expected_strategy = enum_tag(&candidate.strategy)?;
+        if intent.source_candidate.as_deref() != Some(candidate.source.as_ref())
+            || candidate.expected_target != expected_target
+            || intent.strategy.as_deref() != Some(expected_strategy.as_str())
+            || candidate.id != expected_id
+        {
+            return Err(StoreError::InvalidData(
+                "ShipCandidate facts 與 FormShipCandidate intent 身分不一致".into(),
+            ));
+        }
+        let expected_id = match result {
+            GitOperationResult::Succeeded {
+                ship_candidate: Some(id),
+                ..
+            } if id == &candidate.id
+                && intent.expected_kind.as_deref() == Some("result_tree")
+                && intent.expected_value.as_deref() == Some(candidate.result_tree.as_ref())
+                && candidate.conflict.is_none() =>
+            {
+                true
+            }
+            GitOperationResult::Failed {
+                failure: thala_domain::git_operation::GitOperationFailure::Conflict,
+                ..
+            } => candidate.conflict.is_some(),
+            _ => false,
+        };
+        if !expected_id {
+            return Err(StoreError::InvalidData(
+                "ShipCandidate facts 與 FormShipCandidate 終態結果不一致".into(),
+            ));
+        }
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM ship_candidates WHERE ship_candidate_id = ?1)",
+            [candidate.id.as_ref()],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            insert_ship_candidate_tx(tx, candidate)?;
+        }
+    }
+    record_git_operation_result_tx(tx, operation, result)?;
+    if let GitOperationResult::Succeeded { .. } = result {
+        let create_candidate: Option<(String, String)> = tx
+            .query_row(
+                "SELECT claim_id, candidate_id FROM git_operations
+                     WHERE operation_id = ?1 AND kind = 'create_candidate_ref'",
+                [operation.as_ref()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((claim_id, candidate_id)) = create_candidate {
+            let claim = ClaimId::from(claim_id);
+            let candidate = CandidateId::from(candidate_id);
+            insert_candidate_ref_tx(
+                tx,
+                &CandidateRefRecord {
+                    claim: claim.clone(),
+                    candidate: candidate.clone(),
+                    ref_name: format!("refs/thala/candidates/{claim}/{candidate}"),
+                    created_by: operation.clone(),
+                    recycled_by: None,
+                    retain_until_unix: None,
+                },
+            )?;
+        }
+    }
+    insert_notification_tx(
+        tx,
+        Some(&intent.claim),
+        NotificationKind::NextStepChanged,
+        current_facts_seq(tx)?,
+        current_unix_seconds(),
+    )
 }
 
 pub(crate) fn record_git_operation_result_tx(
@@ -5266,6 +6438,7 @@ pub fn cancel_claim(
         .checked_add(retention_secs)
         .ok_or_else(|| StoreError::InvalidData("candidate ref retain_until_unix 溢位".into()))?;
     immediate(connection, |tx| {
+        require_no_release_switch(tx)?;
         let seq = allocate_seq(tx)?;
         let decision_id = DecisionId::from(format!("cancel-{}-{seq}", claim.as_ref()));
         let decision = Decision {
@@ -5730,6 +6903,40 @@ pub fn insert_snapshot_if_changed(
 ) -> Result<bool, StoreError> {
     immediate(connection, |tx| {
         insert_snapshot_if_changed_tx(tx, kind, body, now_unix)
+    })
+}
+
+/// Persist discovery and its optional quota observation as one atomic snapshot batch.
+pub fn persist_discovery_batch(
+    connection: &rusqlite::Connection,
+    agent_capability: &SnapshotBody,
+    quota: Option<&SubscriptionAvailability>,
+    now_unix: u64,
+) -> Result<(bool, bool), StoreError> {
+    if !matches!(agent_capability, SnapshotBody::AgentCapability { .. }) {
+        return Err(StoreError::InvalidData(
+            "discovery batch 必須包含 AgentCapability snapshot".into(),
+        ));
+    }
+    immediate(connection, |tx| {
+        let agent_changed = insert_snapshot_if_changed_tx(
+            tx,
+            thala_domain::snapshot::SnapshotKind::AgentCapability,
+            agent_capability.clone(),
+            now_unix,
+        )?;
+        let quota_changed = quota
+            .map(|quota| {
+                insert_snapshot_if_changed_tx(
+                    tx,
+                    thala_domain::snapshot::SnapshotKind::Quota,
+                    SnapshotBody::Quota(quota.clone()),
+                    now_unix,
+                )
+            })
+            .transpose()?
+            .unwrap_or(false);
+        Ok((agent_changed, quota_changed))
     })
 }
 

@@ -63,7 +63,9 @@ pub enum StoreError {
     ReleaseSwitchInProgress,
     /// A UID pool has no unleased identity available for this launch.
     #[error("UID pool exhausted: {pool:?}")]
-    UidPoolExhausted { pool: thala_domain::job::UidPoolKind },
+    UidPoolExhausted {
+        pool: thala_domain::job::UidPoolKind,
+    },
     /// A subscription cannot accept another slot or quota reservation.
     #[error("subscription reservation rejected: {0}")]
     SubscriptionReservation(thala_domain::resource::SubscriptionReservationError),

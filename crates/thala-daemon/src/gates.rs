@@ -3,9 +3,8 @@
 use std::io;
 
 use rusqlite::Connection;
-use thala_domain::release::{
-    git_effects_allowed, launch_allowed, DispatchGateReason,
-};
+use std::time::{SystemTime, UNIX_EPOCH};
+use thala_domain::release::{git_effects_allowed, launch_allowed, DispatchGateReason};
 use thala_store::{facts, write};
 
 /// Startup step 9: read persisted gates. A down-origin drain is closed later by
@@ -47,7 +46,21 @@ pub fn set_gate(connection: &Connection, gate: &str, open: bool) -> io::Result<(
         })?,
     };
     write::set_dispatch_gate(connection, reason, "daemon", "daemon gate update", open)
-        .map_err(store_io)
+        .map_err(store_io)?;
+    if reason == DispatchGateReason::DockerApiReachable {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(store_io)?
+            .as_secs();
+        write::record_refresh_freshness(
+            connection,
+            thala_domain::release::RefreshKind::DockerApiProbe,
+            now,
+            None,
+        )
+        .map_err(store_io)?;
+    }
+    Ok(())
 }
 
 fn close_reconciled_down_gate(connection: &Connection) -> io::Result<()> {
@@ -95,13 +108,8 @@ fn close_reconciled_down_gate(connection: &Connection) -> io::Result<()> {
         )
         .map_err(store_io)?;
     if !unresolved {
-        write::close_dispatch_gate_origin(
-            connection,
-            DispatchGateReason::Drain,
-            "down",
-            false,
-        )
-        .map_err(store_io)?;
+        write::close_dispatch_gate_origin(connection, DispatchGateReason::Drain, "down", false)
+            .map_err(store_io)?;
     }
     Ok(())
 }

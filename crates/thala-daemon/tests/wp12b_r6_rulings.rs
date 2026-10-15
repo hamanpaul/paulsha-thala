@@ -71,7 +71,7 @@ impl Drop for RunningWrappers {
 struct CandidateFixture {
     runtime: common::TestRuntime,
     config: thala_daemon::config::DaemonConfig,
-    connection: thala_store::connection::Connection,
+    connection: thala_store::connection::StoreConnectionReceipt,
     job: Job,
     discovery: DiscoveryRecord,
     worktree: PathBuf,
@@ -614,7 +614,7 @@ fn wait_for_ready(daemon: &mut Child, runtime: &common::TestRuntime) {
 struct CollectedLaunch {
     runtime: common::TestRuntime,
     config: thala_daemon::config::DaemonConfig,
-    connection: thala_store::connection::Connection,
+    connection: thala_store::connection::StoreConnectionReceipt,
     job: Job,
     instance_id: String,
 }

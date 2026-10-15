@@ -145,6 +145,7 @@ fn set_failure_backoff(
 pub fn forge_refresh_needed(
     facts: &ClaimFacts,
     trace: &DerivationTrace,
+    repo_slug: &str,
     _now_unix: u64,
 ) -> Vec<ForgeObjectKey> {
     let missing: BTreeSet<_> = trace
@@ -177,7 +178,7 @@ pub fn forge_refresh_needed(
         else {
             continue;
         };
-        keys.insert(ForgeObjectKey(format!("pr:{}#{number}", facts.claim.repo)));
+        keys.insert(ForgeObjectKey(format!("pr:{repo_slug}#{number}")));
     }
     keys.into_iter().collect()
 }
@@ -268,22 +269,60 @@ mod tests {
     fn x8_dependency_scope_only_waiting_claims_requested() {
         let (facts, trace) = facts_with_pr(17);
         assert_eq!(
-            forge_refresh_needed(&facts, &trace, 100),
-            vec![ForgeObjectKey(format!("pr:{}#17", facts.claim.repo))]
+            forge_refresh_needed(&facts, &trace, "configured/repo", 100),
+            vec![ForgeObjectKey("pr:configured/repo#17".into())]
         );
-        let mut satisfied = trace;
+        let mut satisfied = trace.clone();
         satisfied.criteria[0].verdict = CriterionVerdict::Satisfied {
             evidence: crate::ids::EvidenceId::from("evidence"),
         };
-        assert!(forge_refresh_needed(&facts, &satisfied, 100).is_empty());
+        assert!(forge_refresh_needed(&facts, &satisfied, "configured/repo", 100).is_empty());
+
+        let (mut no_pr_facts, no_pr_trace) = facts_with_pr(19);
+        no_pr_facts.spec.acceptance_criteria.retain(|criterion| {
+            !matches!(
+                criterion.verification,
+                VerificationKind::GitSnapshot {
+                    kind: SnapshotKind::PullRequest
+                }
+            )
+        });
+
+        let mut second_claim = facts.clone();
+        second_claim.claim.id = crate::ids::ClaimId::from("claim-with-satisfied-pr");
+        let mut missing_for_second_claim = trace.clone();
+        missing_for_second_claim.criteria[0].verdict = CriterionVerdict::Satisfied {
+            evidence: crate::ids::EvidenceId::from("satisfied-pr"),
+        };
+        let mut third_claim = no_pr_facts;
+        third_claim.claim.id = crate::ids::ClaimId::from("claim-without-pr-criterion");
+
+        let claim_results = [
+            forge_refresh_needed(&facts, &trace, "configured/repo", 100),
+            forge_refresh_needed(
+                &second_claim,
+                &missing_for_second_claim,
+                "configured/repo",
+                100,
+            ),
+            forge_refresh_needed(&third_claim, &no_pr_trace, "configured/repo", 100),
+        ];
+        assert_eq!(
+            claim_results,
+            [
+                vec![ForgeObjectKey("pr:configured/repo#17".into())],
+                Vec::new(),
+                Vec::new()
+            ]
+        );
     }
 
     proptest::proptest! {
         #[test]
         fn forge_refresh_needed_preserves_pr_identity(number in 1u64..u64::MAX) {
             let (facts, trace) = facts_with_pr(number);
-            let expected = ForgeObjectKey(format!("pr:{}#{number}", facts.claim.repo));
-            proptest::prop_assert_eq!(forge_refresh_needed(&facts, &trace, 0), vec![expected]);
+            let expected = ForgeObjectKey(format!("pr:configured/repo#{number}"));
+            proptest::prop_assert_eq!(forge_refresh_needed(&facts, &trace, "configured/repo", 0), vec![expected]);
         }
     }
 }

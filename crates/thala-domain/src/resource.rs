@@ -141,7 +141,6 @@ pub fn merge_quota_windows(
     weekly_ttl_secs: u64,
 ) -> SubscriptionAvailability {
     let mut merged = previous.clone();
-    let previous_observed = previous.observed_unix.unwrap_or(0);
     let weekly = windows
         .iter()
         .filter(|window| window.window == QuotaWindowKind::Weekly)
@@ -151,52 +150,48 @@ pub fn merge_quota_windows(
         .filter(|window| window.window == QuotaWindowKind::FiveHour)
         .max_by_key(|window| window.observed_unix);
 
-    if let Some(window) = weekly.filter(|window| window.observed_unix >= previous_observed) {
-        merged.weekly_remaining_pct = window
-            .used_pct
-            .map(|used| 100u8.saturating_sub(used.min(100)));
-        merged.weekly_reset_unix = window.resets_at_unix;
-        merged.observed_unix = Some(merged.observed_unix.unwrap_or(0).max(window.observed_unix));
-        let expires_at = weekly_expiry(
-            merged.weekly_remaining_pct,
-            window.resets_at_unix,
-            Some(window.observed_unix),
-            weekly_ttl_secs,
-        );
-        if expires_at.is_some_and(|expires_at| now_unix >= expires_at) {
-            merged.weekly_remaining_pct = None;
+    if let Some(window) = weekly {
+        if let Some(used) = window.used_pct {
+            merged.weekly_remaining_pct = Some(100u8.saturating_sub(used.min(100)));
+            merged.weekly_reset_unix = window.resets_at_unix;
+            merged.observed_unix =
+                Some(merged.observed_unix.unwrap_or(0).max(window.observed_unix));
+            merged.valid_until_unix = weekly_expiry(
+                merged.weekly_remaining_pct,
+                window.resets_at_unix,
+                Some(window.observed_unix),
+                weekly_ttl_secs,
+            );
         }
-        merged.valid_until_unix = expires_at;
-    } else if let Some(remaining) = merged.weekly_remaining_pct {
-        let expires_at = weekly_expiry(
-            Some(remaining),
-            merged.weekly_reset_unix,
-            merged.observed_unix,
-            weekly_ttl_secs,
-        );
-        if expires_at.is_some_and(|expires_at| now_unix >= expires_at) {
-            merged.weekly_remaining_pct = None;
-        }
-        merged.valid_until_unix = expires_at;
+    }
+    if merged.weekly_remaining_pct.is_some()
+        && merged
+            .valid_until_unix
+            .is_some_and(|expires_at| now_unix >= expires_at)
+    {
+        merged.weekly_remaining_pct = None;
     }
 
-    if let Some(window) = five_hour.filter(|window| window.observed_unix >= previous_observed) {
-        merged.five_hour_reset_unix = window.resets_at_unix;
-        merged.five_hour_exhausted = window.used_pct.is_some_and(|used| used >= 100);
-        merged.observed_unix = Some(merged.observed_unix.unwrap_or(0).max(window.observed_unix));
+    if let Some(window) = five_hour {
+        if let Some(used) = window.used_pct {
+            merged.five_hour_reset_unix = window.resets_at_unix;
+            merged.five_hour_exhausted = used >= 100;
+            merged.observed_unix =
+                Some(merged.observed_unix.unwrap_or(0).max(window.observed_unix));
+        }
         if merged.five_hour_exhausted
-            && five_hour_expiry(window.resets_at_unix, window.observed_unix)
+            && five_hour_expiry(merged.five_hour_reset_unix, window.observed_unix)
                 .is_some_and(|expires_at| now_unix >= expires_at)
         {
             merged.five_hour_exhausted = false;
         }
         let five_hour_valid_until = merged
             .five_hour_exhausted
-            .then(|| five_hour_expiry(window.resets_at_unix, window.observed_unix))
+            .then(|| five_hour_expiry(merged.five_hour_reset_unix, window.observed_unix))
             .flatten();
         merged.valid_until_unix = min_option(merged.valid_until_unix, five_hour_valid_until);
     } else if merged.five_hour_exhausted {
-        if let Some(observed_unix) = merged.observed_unix {
+        if let Some(observed_unix) = previous.observed_unix {
             if five_hour_expiry(merged.five_hour_reset_unix, observed_unix)
                 .is_some_and(|expires_at| now_unix >= expires_at)
             {
@@ -315,30 +310,42 @@ pub fn fallback_trace(
             return trace;
         }
 
-        for subscription in resources
+        if let Some(subscription) = resources
             .subscriptions
             .iter()
-            .filter(|subscription| &subscription.agent_model == agent_model)
+            .find(|subscription| &subscription.agent_model == agent_model)
         {
-            let effective =
-                effective_weekly_remaining(subscription, &resources.subscription_reservations);
-            let mut availability = subscription.clone();
-            availability.weekly_remaining_pct = effective;
-            let decision = decide_availability(&availability);
-            if matches!(
-                decision,
-                AvailabilityDecision::Available | AvailabilityDecision::AvailableQuotaUnknown
-            ) {
-                trace.selected = Some(agent_model.clone());
-                return trace;
+            let decision = decide_availability(subscription);
+            match decision {
+                AvailabilityDecision::Available | AvailabilityDecision::AvailableQuotaUnknown => {
+                    trace.selected = Some(agent_model.clone());
+                    return trace;
+                }
+                AvailabilityDecision::WaitingOnly { .. } => {
+                    trace.skipped.push(FallbackSkipRecord {
+                        agent_model: agent_model.clone(),
+                        subscription: subscription.subscription.clone(),
+                        decision,
+                        effective_weekly_remaining_pct: subscription.weekly_remaining_pct,
+                        reset_unix: subscription.weekly_reset_unix,
+                    });
+                    return trace;
+                }
+                AvailabilityDecision::SkipToNext
+                | AvailabilityDecision::TemporarilyUnavailable
+                | AvailabilityDecision::UnavailableDoctor => {}
             }
             trace.skipped.push(FallbackSkipRecord {
                 agent_model: agent_model.clone(),
                 subscription: subscription.subscription.clone(),
                 decision,
-                effective_weekly_remaining_pct: effective,
+                effective_weekly_remaining_pct: subscription.weekly_remaining_pct,
                 reset_unix: subscription.weekly_reset_unix,
             });
+        } else {
+            // M1 derivation treats an absent snapshot as available; this trace must match it.
+            trace.selected = Some(agent_model.clone());
+            return trace;
         }
     }
 

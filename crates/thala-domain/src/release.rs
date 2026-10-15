@@ -330,9 +330,18 @@ pub fn schema_open_verdict(
     compat: Option<(u32, u32)>,
 ) -> SchemaOpenVerdict {
     if db_version > range.readable_max {
-        return SchemaOpenVerdict::TooNew {
-            db: db_version,
-            max_known: range.readable_max,
+        return match compat {
+            Some((min_reader, min_writer)) if range.readable_max >= min_reader => {
+                if range.writable_max >= min_writer {
+                    SchemaOpenVerdict::ReadWrite
+                } else {
+                    SchemaOpenVerdict::ReadOnly
+                }
+            }
+            _ => SchemaOpenVerdict::TooNew {
+                db: db_version,
+                max_known: range.readable_max,
+            },
         };
     }
     if db_version < range.readable_min {
@@ -347,17 +356,7 @@ pub fn schema_open_verdict(
             max_known: range.readable_max,
         };
     }
-    if let Some((min_reader, min_writer)) = compat {
-        if db_version < min_reader {
-            return SchemaOpenVerdict::TooNew {
-                db: db_version,
-                max_known: range.readable_max,
-            };
-        }
-        if db_version < min_writer || db_version < range.writable_min {
-            return SchemaOpenVerdict::ReadOnly;
-        }
-    } else if db_version < range.writable_min {
+    if db_version < range.writable_min {
         return SchemaOpenVerdict::ReadOnly;
     }
     if db_version > range.writable_max {
@@ -488,11 +487,17 @@ pub fn volume_set_verdict(
     {
         return VolumeSetVerdict::Ready;
     }
-    if db_key.is_some_and(|db| db == &key)
-        || (db_key.is_none()
-            && records
-                .iter()
-                .all(|r| r.state == VolumeSetStateKind::Initializing))
+    if db_present && db_key.is_none() {
+        return VolumeSetVerdict::Refuse {
+            detail: "database_volume_set_key_missing".into(),
+        };
+    }
+    if (!db_present || db_key.is_some())
+        && (db_key.is_some_and(|db| db == &key)
+            || (db_key.is_none()
+                && records
+                    .iter()
+                    .all(|r| r.state == VolumeSetStateKind::Initializing)))
     {
         VolumeSetVerdict::ResumeInit { key }
     } else {

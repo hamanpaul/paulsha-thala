@@ -81,8 +81,11 @@ mod m4_d23_tests {
     use crate::digest::Digest;
     use crate::ids::{BudgetId, JobId, ReservationId};
     use crate::job::{Job, JobState, Shell};
-    use crate::ports::DeterministicFallback;
+    use crate::judgment::QualificationKey;
+    use crate::ports::{DeterministicFallback, JudgmentPort};
     use crate::resource::{fallback_trace, SubscriptionAvailability};
+    use proptest::prelude::*;
+    use std::cell::Cell;
     use thala_testkit::builders::ClaimFactsBuilder;
 
     fn model(harness: &str, model: &str) -> AgentModel {
@@ -129,6 +132,14 @@ mod m4_d23_tests {
         Producer::Stage {
             stage: facts.plan.as_ref().unwrap().stages[0].id.clone(),
             input: StageInput::Spec,
+            reason,
+        }
+    }
+
+    fn producer_on_stage(stage: StageId, reason: ProduceReason) -> Producer {
+        Producer::Stage {
+            stage,
+            input: StageInput::CurrentCandidate,
             reason,
         }
     }
@@ -194,6 +205,71 @@ mod m4_d23_tests {
         fn ask(&self, _request: &JudgmentRequest) -> JudgmentReply {
             panic!("SemanticRepair reusing the same pi model must not call JEV")
         }
+    }
+
+    struct ChoosePiJudgment {
+        calls: Cell<u32>,
+        qualification: QualificationKey,
+    }
+
+    impl JudgmentPort for ChoosePiJudgment {
+        fn ask(&self, _request: &JudgmentRequest) -> JudgmentReply {
+            self.calls.set(self.calls.get() + 1);
+            JudgmentReply::Answer {
+                value: serde_json::json!({ "harness": "pi", "model": "api-model" }),
+                qualification: self.qualification.clone(),
+            }
+        }
+    }
+
+    #[test]
+    fn f_pi4_excludes_pi_before_judgment_and_fallback_trace() {
+        let codex = model("codex", "codex-model");
+        let pi = model("pi", "api-model");
+        let mut facts = facts(
+            vec![codex.clone(), pi.clone()],
+            ApiFallback::AllowedAfterSubscriptions,
+            500,
+        );
+        let qualification = QualificationKey {
+            model_rev: "model-r1".into(),
+            criteria_rev: "criteria-r1".into(),
+            schema_rev: "schema-r1".into(),
+            domain: "agent-model-selection".into(),
+            dataset_rev: "dataset-r1".into(),
+        };
+        facts
+            .authorization
+            .auto_adopt_judgment
+            .insert(JudgmentPoint::AgentModelSelection, qualification.clone());
+        let judgment = ChoosePiJudgment {
+            calls: Cell::new(0),
+            qualification,
+        };
+
+        let scheduled = authorize_and_schedule_with(&facts, ProduceReason::Initial, &judgment);
+        assert_eq!(judgment.calls.get(), 0, "pi must be excluded before JEV");
+        assert!(scheduled.scheduled.iter().any(|item| matches!(
+            item,
+            ScheduledProducer::ReadyJob(job) if job.agent_model == codex
+        )));
+        assert!(!scheduled.scheduled.iter().any(|item| matches!(
+            item,
+            ScheduledProducer::ReadyJob(job) if job.agent_model == pi
+        )));
+
+        let trace = fallback_trace(
+            &[codex.clone(), pi.clone()],
+            &facts.resources,
+            ApiFallback::AllowedAfterSubscriptions,
+            Units(100),
+        );
+        assert_eq!(trace.selected, Some(codex));
+        assert!(!trace.entered_api);
+        assert!(!trace
+            .skipped
+            .iter()
+            .any(|skip| skip.agent_model.harness == "pi"));
     }
 
     #[test]
@@ -381,6 +457,219 @@ mod m4_d23_tests {
             .removed
             .iter()
             .any(|(_, reason)| { reason == &BlockedReason::NoEligibleAgentModel }));
+    }
+
+    #[test]
+    fn f_pi9_c_model_independence_can_empty_cli_lane_before_pi() {
+        use crate::authorization::IndependenceRequirement;
+        use crate::workflow::{KindParams, WorkflowKind};
+
+        let external = ClaimFactsBuilder::development_m2()
+            .accepted_candidate("pi-independent-review", "T0")
+            .build();
+        let mut facts: ClaimFacts = serde_json::from_value(
+            serde_json::to_value(external).expect("serialize candidate fixture"),
+        )
+        .expect("decode candidate fixture");
+        let codex = model("codex", "gpt-6-luna");
+        let pi = model("pi", "api-model");
+        facts.authorization.allowed_agent_models = vec![codex.clone(), pi.clone()];
+        facts.authorization.api_fallback = ApiFallback::AllowedAfterSubscriptions;
+        facts.authorization.independence = IndependenceRequirement::DifferentAgentModel;
+        facts.resources.api_budget_remaining = Units(500);
+        facts.budgets.push(
+            Budget::new(
+                BudgetId::from("pi-independent-claim-budget"),
+                BudgetScope::Claim,
+                BudgetOwner::Claim(facts.claim.id.clone()),
+                Units(100),
+            )
+            .expect("candidate fixture claim budget matches claim"),
+        );
+        facts.workflow.kind = WorkflowKind::CrossValidation;
+        facts.workflow.params = KindParams::CrossValidation {
+            required_independent_reviews: 2,
+            independence: IndependenceRequirement::DifferentAgentModel,
+        };
+        facts.plan.as_mut().unwrap().workflow = facts.workflow.identity();
+        facts.resources.subscriptions = [
+            SubscriptionAvailability {
+                subscription: "codex-sub".into(),
+                agent_model: codex,
+                weekly_remaining_pct: Some(80),
+                five_hour_exhausted: false,
+                rate_limited_retry_after_secs: None,
+                credential_ok: true,
+                cli_present: true,
+                weekly_reset_unix: None,
+                five_hour_reset_unix: None,
+                observed_unix: None,
+                valid_until_unix: None,
+            },
+            SubscriptionAvailability {
+                subscription: "pi-sub".into(),
+                agent_model: pi.clone(),
+                weekly_remaining_pct: Some(80),
+                five_hour_exhausted: false,
+                rate_limited_retry_after_secs: None,
+                credential_ok: true,
+                cli_present: true,
+                weekly_reset_unix: None,
+                five_hour_reset_unix: None,
+                observed_unix: None,
+                valid_until_unix: None,
+            },
+        ]
+        .into();
+        let review = facts
+            .plan
+            .as_ref()
+            .unwrap()
+            .stages
+            .iter()
+            .find(|stage| stage.id.as_ref() == "review")
+            .unwrap()
+            .id
+            .clone();
+        let reconciled = reconcile_from_facts(&facts);
+        let authorized = apply_authorization(
+            &facts,
+            &reconciled,
+            vec![producer_on_stage(review, ProduceReason::Initial)],
+            &DeterministicFallback,
+        );
+        let mut scheduled = schedule_resources(&facts, authorized.kept);
+        scheduled.removed.extend(authorized.removed);
+        assert!(scheduled.scheduled.iter().any(|item| matches!(
+            item,
+            ScheduledProducer::ReadyJob(job) if job.agent_model == pi
+        )), "pi should be selected after model_independent removes the CLI model; scheduled={:?}, waits={:?}, removed={:?}", scheduled.scheduled, scheduled.waits, scheduled.removed);
+    }
+
+    #[test]
+    fn f_pi9_e_fresh_pi_candidate_waits_when_global_capacity_is_full() {
+        let mut facts = facts(
+            vec![model("pi", "api-model")],
+            ApiFallback::AllowedAfterSubscriptions,
+            500,
+        );
+        facts.resources.running_jobs_global = facts.authorization.max_concurrent_jobs_global;
+        let scheduled = authorize_and_schedule(&facts, ProduceReason::Initial);
+        assert!(scheduled.waits.contains(&WaitingCondition::AgentCapacity));
+        assert!(scheduled.removed.is_empty());
+        assert!(!scheduled
+            .scheduled
+            .iter()
+            .any(|item| matches!(item, ScheduledProducer::ReadyJob(_))));
+    }
+
+    #[test]
+    fn f_pi9_f_semantic_repair_never_changes_a_previous_non_pi_model() {
+        let codex = model("codex", "codex-model");
+        let pi = model("pi", "api-model");
+
+        let (mut unauthorized, reason) = semantic_repair_facts(
+            vec![pi.clone()],
+            ApiFallback::AllowedAfterSubscriptions,
+            500,
+        );
+        unauthorized.jobs.last_mut().unwrap().agent_model = codex.clone();
+        let first = authorize_and_schedule(&unauthorized, reason);
+        assert!(!first.scheduled.iter().any(|item| matches!(
+            item,
+            ScheduledProducer::ReadyJob(job) if job.agent_model == pi
+        )));
+        assert!(first
+            .removed
+            .iter()
+            .any(|(_, reason)| { reason == &BlockedReason::NoEligibleAgentModel }));
+
+        let (mut unavailable, reason) = semantic_repair_facts(
+            vec![codex.clone(), pi.clone()],
+            ApiFallback::AllowedAfterSubscriptions,
+            500,
+        );
+        unavailable.jobs.last_mut().unwrap().agent_model = codex;
+        unavailable.resources.subscriptions[0].weekly_remaining_pct = Some(5);
+        let second = authorize_and_schedule(&unavailable, reason);
+        assert!(!second.scheduled.iter().any(|item| matches!(
+            item,
+            ScheduledProducer::ReadyJob(job) if job.agent_model == pi
+        )));
+        assert!(second
+            .removed
+            .iter()
+            .any(|(_, reason)| { reason == &BlockedReason::NoEligibleAgentModel }));
+    }
+
+    #[test]
+    fn f_pi9_missing_failed_attempt_cannot_open_the_pi_api_lane() {
+        let pi = model("pi", "api-model");
+        let facts = facts(
+            vec![pi.clone()],
+            ApiFallback::AllowedAfterSubscriptions,
+            500,
+        );
+        let reason = ProduceReason::SemanticRepair {
+            failed_attempt: JobRef {
+                job: JobId::from("missing-prior-job"),
+                attempt: 1,
+            },
+        };
+        let scheduled = authorize_and_schedule(&facts, reason);
+        assert!(!scheduled.scheduled.iter().any(|item| matches!(
+            item,
+            ScheduledProducer::ReadyJob(job) if job.agent_model == pi
+        )));
+        assert!(scheduled
+            .removed
+            .iter()
+            .any(|(_, reason)| { reason == &BlockedReason::NoEligibleAgentModel }));
+    }
+
+    proptest! {
+        #[test]
+        fn f_pi6_fallback_trace_selected_matches_next_step_derivation(
+            has_snapshot in any::<bool>(),
+            quota in 0u8..=100,
+            five_hour_exhausted in any::<bool>(),
+            waiting in any::<bool>(),
+            api_allowed in any::<bool>(),
+            budget in 0u64..=1,
+        ) {
+            let codex = model("codex", "codex-model");
+            let pi = model("pi", "api-model");
+            let fallback = if api_allowed {
+                ApiFallback::AllowedAfterSubscriptions
+            } else {
+                ApiFallback::Forbidden
+            };
+            let mut facts = facts(vec![codex.clone(), pi.clone()], fallback, budget);
+            if has_snapshot {
+                facts.resources.subscriptions[0].weekly_remaining_pct = Some(quota);
+                facts.resources.subscriptions[0].five_hour_exhausted = five_hour_exhausted;
+                facts.resources.subscriptions[0].rate_limited_retry_after_secs = waiting.then_some(30);
+            } else {
+                facts.resources.subscriptions.clear();
+            }
+
+            let scheduled = authorize_and_schedule(&facts, ProduceReason::Initial);
+            let derived = scheduled.scheduled.iter().find_map(|item| match item {
+                ScheduledProducer::ReadyJob(job) => Some(job.agent_model.clone()),
+                _ => None,
+            });
+            let trace = fallback_trace(
+                &[codex, pi],
+                &facts.resources,
+                fallback,
+                Units(100),
+            );
+            prop_assert_eq!(trace.selected.clone(), derived);
+            if waiting && has_snapshot {
+                prop_assert!(trace.selected.is_none());
+                prop_assert!(!trace.entered_api);
+            }
+        }
     }
 }
 
@@ -4385,31 +4674,39 @@ pub(crate) fn apply_authorization(
                         .cloned()
                         .collect::<Vec<_>>()
                 };
+                // A valid SemanticRepair may reuse the exact model from its referenced failed
+                // attempt, including Pi. A missing reference must not open the generic Pi lane.
                 if eligible.is_empty()
                     && !local_gate_stage
-                    && facts.authorization.api_fallback == ApiFallback::AllowedAfterSubscriptions
-                    && facts.resources.api_budget_remaining.0 > 0
+                    && matches!(&reason, ProduceReason::SemanticRepair { .. })
                 {
-                    if let Some(api) =
-                        facts
-                            .authorization
-                            .allowed_agent_models
-                            .iter()
-                            .find(|model| {
-                                model.harness == "pi"
-                                    && reassign_from.as_ref() != Some(*model)
-                                    && semantic_model
-                                        .as_ref()
-                                        .map_or(true, |previous| *model == previous)
-                                    && model_independent(
-                                        facts,
-                                        reconciled,
-                                        &stage_definition,
-                                        model,
-                                    )
-                            })
+                    if let Some(previous) = semantic_model
+                        .as_ref()
+                        .filter(|model| model.harness == "pi")
                     {
-                        eligible.push(api.clone());
+                        if let Some(api) = api_lane_pi(
+                            facts,
+                            reconciled,
+                            &stage_definition,
+                            reassign_from.as_ref(),
+                            Some(previous),
+                        ) {
+                            eligible.push(api);
+                        }
+                    }
+                }
+                if eligible.is_empty()
+                    && !local_gate_stage
+                    && !matches!(&reason, ProduceReason::SemanticRepair { .. })
+                {
+                    if let Some(api) = api_lane_pi(
+                        facts,
+                        reconciled,
+                        &stage_definition,
+                        reassign_from.as_ref(),
+                        semantic_model.as_ref(),
+                    ) {
+                        eligible.push(api);
                     }
                 }
                 if eligible.is_empty() {
@@ -6012,6 +6309,31 @@ fn stage_persona(facts: &ClaimFacts, stage: &StageId) -> Persona {
         .as_ref()
         .and_then(|plan| plan.stages.iter().find(|candidate| &candidate.id == stage))
         .map_or(Persona::Planner, |stage| stage.persona)
+}
+
+fn api_lane_pi(
+    facts: &ClaimFacts,
+    reconciled: &Reconciled,
+    stage: &Stage,
+    reassign_from: Option<&AgentModel>,
+    semantic_model: Option<&AgentModel>,
+) -> Option<AgentModel> {
+    if facts.authorization.api_fallback != ApiFallback::AllowedAfterSubscriptions
+        || facts.resources.api_budget_remaining.0 == 0
+    {
+        return None;
+    }
+    facts
+        .authorization
+        .allowed_agent_models
+        .iter()
+        .find(|model| {
+            model.harness == "pi"
+                && reassign_from != Some(*model)
+                && semantic_model.map_or(true, |previous| *model == previous)
+                && model_independent(facts, reconciled, stage, model)
+        })
+        .cloned()
 }
 
 fn model_independent(

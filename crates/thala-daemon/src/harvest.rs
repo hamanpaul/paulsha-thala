@@ -751,7 +751,7 @@ fn capability_after_job(
         "codex" => HarnessKind::Codex,
         "claude" => HarnessKind::Claude,
         "agy" => HarnessKind::Agy,
-        "pi" => HarnessKind::Pi,
+        "pi" => return None,
         _ => return None,
     };
     let (available, mut discovered) = match current {

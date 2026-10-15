@@ -145,6 +145,10 @@ struct DaemonReady {
 }
 
 fn main() -> ExitCode {
+    if std::env::args().nth(1).as_deref() == Some("--build-info") {
+        print_build_info();
+        return ExitCode::SUCCESS;
+    }
     if let Err(error) = arm_crash_point_from_environment() {
         eprintln!("daemon error: {error}");
         return ExitCode::FAILURE;
@@ -165,6 +169,32 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+#[cfg(feature = "test-support")]
+#[used]
+static THALA_TEST_SUPPORT_BUILD_MARKER: &[u8; 24] = b"THALA_TEST_SUPPORT_BUILD";
+
+fn print_build_info() {
+    let build_flavor = if cfg!(feature = "test-support") {
+        "test_support"
+    } else {
+        "release"
+    };
+    let source_tree = option_env!("THALA_BUILD_SOURCE_TREE").unwrap_or("unknown");
+    #[cfg(feature = "test-support")]
+    let info = serde_json::json!({
+        "build_flavor": build_flavor,
+        "source_tree": source_tree,
+        "build_marker": std::str::from_utf8(THALA_TEST_SUPPORT_BUILD_MARKER)
+            .expect("build marker is valid UTF-8"),
+    });
+    #[cfg(not(feature = "test-support"))]
+    let info = serde_json::json!({
+        "build_flavor": build_flavor,
+        "source_tree": source_tree,
+    });
+    println!("{info}");
 }
 
 fn run_wrapper_command() -> io::Result<()> {
@@ -219,6 +249,9 @@ fn run_daemon() -> io::Result<()> {
         harness_executables: executables,
         ..config
     };
+    let runtime_instance_id_present =
+        std::env::var_os("THALA_RUNTIME_INSTANCE_ID").is_some_and(|value| !value.is_empty());
+    thala_daemon::container::preflight(&config, runtime_instance_id_present)?;
     let deadlines = DaemonDeadlines::for_config(&config)?;
 
     ensure_state_directory(Path::new(&config.paths.state_dir))?;
@@ -229,7 +262,6 @@ fn run_daemon() -> io::Result<()> {
     thala_daemon::platform::unix::install_daemon_shutdown_handlers(&ready_cleanup_path)?;
     #[cfg(windows)]
     thala_daemon::platform::windows::install_daemon_shutdown_handler(&ready_cleanup_path)?;
-    thala_daemon::container::preflight()?;
     thala_daemon::volume::check_identity()?;
     thala_daemon::layout::ensure_missing()?;
     let (trust_mode, isolation_ready) = trust_mode(&config);

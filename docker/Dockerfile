@@ -1,26 +1,192 @@
-# M4 容器 image 骨架（規格 §3.2 image flavor）。WP0a 佔位：只提供多階段結構與 flavor 標記，
-# 不含 cargo build、harness、gh、帳號與 volume 內容；這些由 WP4a-1／WP4a-2 補上。
-#
-# 待 WP4a-1 鎖定的項目：
-# - base 的 Ubuntu 24.04 以 digest 釘住（目前是 tag，尚未鎖 digest）。
-# - builder 內的 `cargo build --release --locked`（鎖版 Rust 1.96.1，見 rust-toolchain.toml）。
-#
-# 建置範例：docker build --target ci-release --build-arg THALA_FAKE_HARNESSES=1 .
-
+# Multi-stage M4 image. Build values are passed from docker/versions.env by
+# docker/build.sh; default values also keep direct `docker build` reproducible.
+ARG UBUNTU_VERSION=24.04
+ARG UBUNTU_DIGEST=sha256:534baea6a22c03a63003dbc8dbe78fe34bc0d7e595d9a9dc9834884ff530eb55
+ARG UBUNTU_SNAPSHOT=20260113T000000Z
+ARG RUST_VERSION=1.96.1
+ARG NODE_VERSION=22.20.0
+ARG NODE_LINUX_X64_SHA256=00bbd05e306ea68b6e13e17360d0e2f680b493ef95f2fea1c4296ff7437530bc
+ARG CODEX_VERSION=0.162.1
+ARG CLAUDE_VERSION=2.1.300
+ARG AGY_VERSION=1.3.5
+ARG GH_VERSION=2.101.0
+ARG GH_LINUX_AMD64_SHA256=9bca2d1c16825f109907a23307628a2f0698fbf99662b73a5cf0b020293072b8
+ARG GIT_MIN_VERSION=2.38
+ARG THALA_BUILD_SOURCE_TREE=unknown
 ARG THALA_FAKE_HARNESSES=0
+ARG THALA_TEST_SUPPORT=0
 
-# runtime 基底（Ubuntu 24.04；digest 待 WP4a-1 鎖定）。
-FROM ubuntu:24.04 AS base
+FROM --platform=linux/amd64 rust:${RUST_VERSION}-bookworm AS builder
+ARG THALA_BUILD_SOURCE_TREE
+WORKDIR /workspace
+COPY . .
+RUN THALA_BUILD_SOURCE_TREE="$THALA_BUILD_SOURCE_TREE" cargo build --release --locked \
+      -p thala-init --bin thala-init \
+      -p thala-daemon --bin thala-daemon --bin thala-core --bin thala
 
-# builder：WP4a-1 才填入 Rust 工具鏈與 `cargo build --release --locked`。
-FROM base AS builder
+# This stage is deliberately separate: its test-support binaries never enter
+# prod or ci-release. ci-release only copies the fake harness executable.
+FROM --platform=linux/amd64 rust:${RUST_VERSION}-bookworm AS test-builder
+ARG THALA_BUILD_SOURCE_TREE
+WORKDIR /workspace
+COPY . .
+ENV CARGO_TARGET_DIR=/workspace/target/test-support
+RUN THALA_BUILD_SOURCE_TREE="$THALA_BUILD_SOURCE_TREE" cargo build --release --locked \
+      -p thala-daemon --features test-support \
+      --bin thala-daemon --bin thala-core --bin thala --bin thala-fake-harness
 
-# prod flavor：真實 harness、無 test-support（WP4a-1 補內容）。
-FROM base AS prod
-LABEL thala.flavor="prod"
-
-# ci-release flavor：與 prod 同一 builder 產物，外部執行檔換成 fake（§3.2）。
-FROM base AS ci-release
+FROM --platform=linux/amd64 ubuntu:${UBUNTU_VERSION}@${UBUNTU_DIGEST} AS runtime-base
+ARG UBUNTU_SNAPSHOT
+ARG NODE_VERSION
+ARG NODE_LINUX_X64_SHA256
+ARG RUST_VERSION
+ARG CODEX_VERSION
+ARG CLAUDE_VERSION
+ARG AGY_VERSION
+ARG GH_VERSION
+ARG GIT_MIN_VERSION
+ARG THALA_BUILD_SOURCE_TREE
 ARG THALA_FAKE_HARNESSES
+ARG THALA_TEST_SUPPORT
+LABEL org.opencontainers.image.revision="${THALA_BUILD_SOURCE_TREE}" \
+      thala.flavor="unset" \
+      thala.daemon-protocol="2" \
+      thala.schema-range="5..=5" \
+      thala.monitor-wire="2"
+ENV PATH=/opt/harness/bin:/opt/node/bin:/opt/rust/cargo/bin:/opt/thala/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    RUSTUP_HOME=/opt/rust/rustup \
+    CARGO_HOME=/opt/rust/cargo \
+    THALA_CONFIG=/etc/thala/daemon.json \
+    THALA_BUILD_SOURCE_TREE=${THALA_BUILD_SOURCE_TREE} \
+    THALA_CODEX_VERSION=${CODEX_VERSION} \
+    THALA_CLAUDE_VERSION=${CLAUDE_VERSION} \
+    THALA_AGY_VERSION=${AGY_VERSION} \
+    THALA_GH_VERSION=${GH_VERSION} \
+    THALA_NODE_VERSION=${NODE_VERSION}
+RUN set -eux; \
+    sed -i "s|http://archive.ubuntu.com/ubuntu/|http://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT}/|g; s|https://archive.ubuntu.com/ubuntu/|http://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT}/|g; s|http://security.ubuntu.com/ubuntu/|http://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT}/|g; s|https://security.ubuntu.com/ubuntu/|http://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT}/|g" /etc/apt/sources.list.d/ubuntu.sources; \
+    printf 'Acquire::Check-Valid-Until "false";\n' > /etc/apt/apt.conf.d/99snapshot; \
+    apt-get update; \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates coreutils curl git passwd procps python3 tini xz-utils; \
+    rm -rf /var/lib/apt/lists/*; \
+    mkdir -p /opt/node /opt/rust /opt/thala/bin /opt/harness/bin /opt/harness/libexec /usr/share/thala/harness /etc/thala /state /git /claim /releases /skills /run/thala /run/thala-cred-src; \
+    curl --fail --location --silent --show-error "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz" --output /tmp/node.tar.xz; \
+    printf '%s  %s\n' "$NODE_LINUX_X64_SHA256" /tmp/node.tar.xz | sha256sum --check --status; \
+    tar -xJf /tmp/node.tar.xz --strip-components=1 -C /opt/node; \
+    rm /tmp/node.tar.xz; \
+    test -x /usr/bin/tini; test -x /bin/kill; test -x /usr/bin/git; \
+    git --version; tini --version; node --version; npm --version; \
+    git_version="$(git --version | sed -E 's/^git version ([0-9]+\.[0-9]+).*/\1/')"; \
+    git_major="${git_version%%.*}"; git_minor="${git_version#*.}"; \
+    if [ "$git_major" -lt 2 ] || { [ "$git_major" -eq 2 ] && [ "$git_minor" -lt "${GIT_MIN_VERSION#*.}" ]; }; then echo "git >= ${GIT_MIN_VERSION} required, got ${git_version}" >&2; exit 1; fi
+COPY --from=builder /usr/local/rustup /opt/rust/rustup
+COPY --from=builder /usr/local/cargo /opt/rust/cargo
+COPY docker/uids.env /usr/share/thala/uids.env
+COPY docker/create-accounts.py /usr/share/thala/create-accounts.py
+COPY docker/versions.env /usr/share/thala/versions.env
+COPY docker/generate-default-config.py /usr/share/thala/generate-default-config.py
+COPY docker/generate-harness-versions.py /usr/share/thala/generate-harness-versions.py
+COPY docker/ci-harness-shim /usr/share/thala/ci-harness-shim
+COPY docker/ci-fake-gh /usr/share/thala/ci-fake-gh
+COPY crates/thala-daemon/harness/codex.json /usr/share/thala/harness/codex.json
+COPY crates/thala-daemon/harness/claude.json /usr/share/thala/harness/claude.json
+COPY crates/thala-daemon/harness/agy.json /usr/share/thala/harness/agy.json
+RUN set -eux; \
+    chmod -R a-w /opt/rust/rustup /opt/rust/cargo; \
+    python3 /usr/share/thala/create-accounts.py; \
+    chown "${THALA_CORE_UID}:${THALA_CORE_UID}" /state; chmod 0700 /state; \
+    chmod 0755 /git /claim /releases /skills /run/thala /run/thala-cred-src; \
+    python3 /usr/share/thala/generate-default-config.py /usr/share/thala/harness /opt/thala/daemon.default.json; \
+    ln -sf /opt/thala/daemon.default.json /etc/thala/daemon.json; \
+    chmod 0444 /opt/thala/daemon.default.json /usr/share/thala/uids.env /usr/share/thala/versions.env; \
+    chmod 0555 /usr/share/thala/ci-harness-shim /usr/share/thala/ci-fake-gh; \
+    chmod -R a-w /usr/share/thala
+
+FROM runtime-base AS real-harness
+COPY docker/harness/package.json docker/harness/package-lock.json /opt/harness/
+RUN cd /opt/harness && npm ci --omit=optional --no-audit --no-fund && \
+    ln -sf ../node_modules/.bin/codex /opt/harness/bin/codex && \
+    ln -sf ../node_modules/.bin/claude /opt/harness/bin/claude
+
+FROM runtime-base AS real-tools
+ARG GH_VERSION
+ARG GH_LINUX_AMD64_SHA256
+ARG THALA_AGY_URL=
+ARG THALA_AGY_SHA256=
+ARG THALA_PI_URL=
+ARG THALA_PI_SHA256=
+RUN set -eux; \
+    curl --fail --location --silent --show-error "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_amd64.tar.gz" --output /tmp/gh.tar.gz; \
+    printf '%s  %s\n' "$GH_LINUX_AMD64_SHA256" /tmp/gh.tar.gz | sha256sum --check --status; \
+    tar -xzf /tmp/gh.tar.gz --strip-components=2 -C /usr/local/bin "gh_${GH_VERSION}_linux_amd64/bin/gh"; \
+    rm /tmp/gh.tar.gz; \
+    test -n "$THALA_AGY_URL" && test -n "$THALA_AGY_SHA256" || { echo 'prod requires O-02 THALA_AGY_URL and THALA_AGY_SHA256' >&2; exit 1; }; \
+    test -n "$THALA_PI_URL" && test -n "$THALA_PI_SHA256" || { echo 'prod requires O-01 THALA_PI_URL and THALA_PI_SHA256' >&2; exit 1; }; \
+    curl --fail --location --silent --show-error "$THALA_AGY_URL" --output /opt/harness/bin/agy; \
+    printf '%s  %s\n' "$THALA_AGY_SHA256" /opt/harness/bin/agy | sha256sum --check --status; \
+    curl --fail --location --silent --show-error "$THALA_PI_URL" --output /opt/harness/bin/pi; \
+    printf '%s  %s\n' "$THALA_PI_SHA256" /opt/harness/bin/pi | sha256sum --check --status; \
+    chmod 0555 /usr/local/bin/gh /opt/harness/bin/agy /opt/harness/bin/pi
+
+FROM runtime-base AS prod
+ARG THALA_FAKE_HARNESSES
+ARG THALA_TEST_SUPPORT
+LABEL thala.flavor="prod"
+RUN test "$THALA_FAKE_HARNESSES" = 0 && test "$THALA_TEST_SUPPORT" = 0
+COPY --from=builder /workspace/target/release/thala-init /opt/thala/bin/thala-init
+COPY --from=builder /workspace/target/release/thala-daemon /opt/thala/bin/thala-daemon
+COPY --from=builder /workspace/target/release/thala-core /opt/thala/bin/thala-core
+COPY --from=builder /workspace/target/release/thala /opt/thala/bin/thala
+COPY --from=real-harness /opt/harness /opt/harness
+COPY --from=real-tools /usr/local/bin/gh /usr/local/bin/gh
+COPY --from=real-tools /opt/harness/bin/agy /opt/harness/bin/agy
+COPY --from=real-tools /opt/harness/bin/pi /opt/harness/bin/pi
+RUN set -eux; \
+    test -x /opt/thala/bin/thala-installer || { echo 'prod image requires thala-installer from WP12' >&2; exit 1; }; \
+    test -f /opt/thala/builtin-release/manifest.json || { echo 'prod image requires the built-in release manifest from WP11/WP4a-2' >&2; exit 1; }; \
+    python3 /usr/share/thala/generate-harness-versions.py --versions-env /usr/share/thala/versions.env --bin-dir /opt/harness/bin --output /opt/thala/harness-versions.json; \
+    chmod 0555 /opt/thala/bin/* /opt/harness/bin/*; \
+    chmod 0444 /opt/thala/harness-versions.json; \
+    chmod -R a-w /opt/thala /opt/harness
+ENTRYPOINT ["/usr/bin/tini", "-s", "--", "/opt/thala/bin/thala-init"]
+STOPSIGNAL SIGTERM
+
+FROM runtime-base AS ci-release
+ARG THALA_FAKE_HARNESSES
+ARG THALA_TEST_SUPPORT
 LABEL thala.flavor="ci-release"
-ENV THALA_FAKE_HARNESSES=${THALA_FAKE_HARNESSES}
+RUN test "$THALA_FAKE_HARNESSES" = 1 && test "$THALA_TEST_SUPPORT" = 0
+COPY --from=builder /workspace/target/release/thala-init /opt/thala/bin/thala-init
+COPY --from=builder /workspace/target/release/thala-daemon /opt/thala/bin/thala-daemon
+COPY --from=builder /workspace/target/release/thala-core /opt/thala/bin/thala-core
+COPY --from=builder /workspace/target/release/thala /opt/thala/bin/thala
+COPY --from=test-builder /workspace/target/test-support/release/thala-fake-harness /opt/harness/libexec/thala-fake-harness
+RUN set -eux; \
+    for harness in codex claude agy pi; do ln -s /usr/share/thala/ci-harness-shim "/opt/harness/bin/${harness}"; done; \
+    ln -s /usr/share/thala/ci-fake-gh /opt/harness/bin/gh; \
+    chmod 0555 /opt/thala/bin/* /opt/harness/libexec/*; \
+    python3 /usr/share/thala/generate-harness-versions.py --versions-env /usr/share/thala/versions.env --bin-dir /opt/harness/bin --output /opt/thala/harness-versions.json; \
+    chmod 0444 /opt/thala/harness-versions.json; \
+    chmod -R a-w /opt/thala /opt/harness
+ENTRYPOINT ["/usr/bin/tini", "-s", "--", "/opt/thala/bin/thala-init"]
+STOPSIGNAL SIGTERM
+
+FROM runtime-base AS ci-test
+ARG THALA_FAKE_HARNESSES
+ARG THALA_TEST_SUPPORT
+LABEL thala.flavor="ci-test"
+RUN test "$THALA_FAKE_HARNESSES" = 1 && test "$THALA_TEST_SUPPORT" = 1
+COPY --from=builder /workspace/target/release/thala-init /opt/thala/bin/thala-init
+COPY --from=test-builder /workspace/target/test-support/release/thala-daemon /opt/thala/bin/thala-daemon
+COPY --from=test-builder /workspace/target/test-support/release/thala-core /opt/thala/bin/thala-core
+COPY --from=test-builder /workspace/target/test-support/release/thala /opt/thala/bin/thala
+COPY --from=test-builder /workspace/target/test-support/release/thala-fake-harness /opt/harness/libexec/thala-fake-harness
+RUN set -eux; \
+    for harness in codex claude agy pi; do ln -s /usr/share/thala/ci-harness-shim "/opt/harness/bin/${harness}"; done; \
+    ln -s /usr/share/thala/ci-fake-gh /opt/harness/bin/gh; \
+    chmod 0555 /opt/thala/bin/* /opt/harness/libexec/*; \
+    python3 /usr/share/thala/generate-harness-versions.py --versions-env /usr/share/thala/versions.env --bin-dir /opt/harness/bin --output /opt/thala/harness-versions.json; \
+    chmod 0444 /opt/thala/harness-versions.json; \
+    chmod -R a-w /opt/thala /opt/harness
+ENTRYPOINT ["/usr/bin/tini", "-s", "--", "/opt/thala/bin/thala-init"]
+STOPSIGNAL SIGTERM

@@ -727,6 +727,7 @@ fn capability_after_job(
         "codex" => HarnessKind::Codex,
         "claude" => HarnessKind::Claude,
         "agy" => HarnessKind::Agy,
+        "pi" => HarnessKind::Pi,
         _ => return None,
     };
     let (available, mut discovered) = match current {
@@ -929,6 +930,7 @@ fn harness_name(harness: thala_domain::agent::HarnessKind) -> &'static str {
         thala_domain::agent::HarnessKind::Codex => "codex",
         thala_domain::agent::HarnessKind::Claude => "claude",
         thala_domain::agent::HarnessKind::Agy => "agy",
+        thala_domain::agent::HarnessKind::Pi => "pi",
     }
 }
 

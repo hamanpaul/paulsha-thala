@@ -1412,6 +1412,7 @@ fn record_protocol_event(
                     identity_pointer.and_then(|pointer| generic_model_from_event(event, pointer));
             }
         }
+        HarnessKind::Pi => {}
     }
 }
 
@@ -1462,6 +1463,7 @@ fn observed_model_from_protocol(
             facts.claude_model.clone()?
         }
         HarnessKind::Agy => facts.generic_model.clone()?,
+        HarnessKind::Pi => return None,
     };
     Some(AgentModel {
         harness: harness_name(harness).into(),
@@ -1663,6 +1665,7 @@ fn structured_error_texts(harness: HarnessKind, event: &serde_json::Value) -> Ve
             .collect()
         }
         HarnessKind::Agy => Vec::new(),
+        HarnessKind::Pi => Vec::new(),
     }
 }
 
@@ -1833,6 +1836,7 @@ fn parse_harness_name(value: &str) -> Option<HarnessKind> {
         "codex" => Some(HarnessKind::Codex),
         "claude" => Some(HarnessKind::Claude),
         "agy" => Some(HarnessKind::Agy),
+        "pi" => Some(HarnessKind::Pi),
         _ => None,
     }
 }
@@ -1842,6 +1846,7 @@ fn harness_name(harness: HarnessKind) -> &'static str {
         HarnessKind::Codex => "codex",
         HarnessKind::Claude => "claude",
         HarnessKind::Agy => "agy",
+        HarnessKind::Pi => "pi",
     }
 }
 

@@ -1260,6 +1260,7 @@ fn harness_name(harness: HarnessKind) -> &'static str {
         HarnessKind::Codex => "codex",
         HarnessKind::Claude => "claude",
         HarnessKind::Agy => "agy",
+        HarnessKind::Pi => "pi",
     }
 }
 
@@ -1268,6 +1269,7 @@ fn parse_harness(value: &str) -> Option<HarnessKind> {
         "codex" => Some(HarnessKind::Codex),
         "claude" => Some(HarnessKind::Claude),
         "agy" => Some(HarnessKind::Agy),
+        "pi" => Some(HarnessKind::Pi),
         _ => None,
     }
 }

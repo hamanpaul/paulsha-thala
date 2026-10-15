@@ -1384,6 +1384,8 @@ pub(super) fn daemon_config(
         backup_keep: 3,
         log_file_max_bytes: 50 * 1024 * 1024,
         object_import_timeout_secs: 120,
+        uid_pools: BTreeMap::new(),
+        api_profiles: Vec::new(),
     })
 }
 

@@ -1,0 +1,1113 @@
+use proptest::prelude::*;
+use std::collections::BTreeMap;
+use thala_domain::agent::ApiProfileRecord;
+use thala_domain::agent::{ApiEndpointKind, HarnessKind, LoginState};
+use thala_domain::authorization::{AgentModel, ApiFallback};
+use thala_domain::budget::{
+    api_budget_id, api_budget_provider, api_profile_remaining, pi_dispatchable_remaining,
+    settlement_for, usage_units, BudgetUnitKind, SettlementOutcome, Units, UsageRecord,
+    UsageSourceKind,
+};
+use thala_domain::digest::Digest;
+use thala_domain::forge::{
+    forge_budget_after, forge_refresh_verdict, ExternalApiBudgetFacts, ForgeRefreshVerdict,
+    ForgeResponseKind,
+};
+use thala_domain::ids::BuildId;
+use thala_domain::ids::Seq;
+use thala_domain::ids::{BudgetId, JobId};
+use thala_domain::job::{
+    uid_pool_for, uid_release_condition, JobRef, UidLeaseFacts, UidPoolKind, UidReleaseCondition,
+};
+use thala_domain::persona::Persona;
+use thala_domain::projection::{
+    disk_condition, DiskWatermarkCondition, VolumeKind, VolumeUsageRecord,
+};
+use thala_domain::release::{
+    git_effects_allowed, launch_allowed, release_compat, schema_open_verdict, submit_allowed,
+    volume_set_verdict, BuildFlavorKind, DispatchGateReason, DispatchGateRecord, PromotionEvent,
+    PromotionOutcome, PromotionStateKind, ReleaseCompatVerdict, ReleaseId, ReleaseIncompatReason,
+    ReleaseManifestRecord, ReleasePromotionRecord, RuntimeContractFacts, SchemaOpenVerdict,
+    SchemaRangeRecord, VolumeSetKey, VolumeSetRecord, VolumeSetStateKind, VolumeSetVerdict,
+};
+use thala_domain::replacement_fence::{
+    installer_next, InstallerRunId, InstallerRunRecord, InstallerStepEvent, InstallerStepKind,
+    InstallerStepOutcome, LegacyScanRecord, ReplacementFence,
+};
+use thala_domain::resource::{
+    effective_weekly_remaining, fallback_trace, merge_quota_windows, subscription_reservation_ok,
+    AvailabilityDecision, QuotaSourceKind, QuotaWindowKind, QuotaWindowRecord, ResourceFacts,
+    SubscriptionAvailability, SubscriptionReservationError, SubscriptionReservationRecord,
+};
+use thala_domain::skill::{SkillListSnapshot, SkillSourceRecord};
+use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
+
+#[test]
+fn harness_kind_pi_serializes_with_the_m4_tag() {
+    assert_eq!(serde_json::to_string(&HarnessKind::Pi).unwrap(), "\"pi\"");
+    assert_eq!(
+        serde_json::from_str::<HarnessKind>("\"pi\"").unwrap(),
+        HarnessKind::Pi
+    );
+}
+
+#[test]
+fn s9_6_skill_source_record_does_not_change_existing_snapshot_id() {
+    let legacy_json = serde_json::json!({"entries": [], "scanned_seq": 5});
+    let legacy: SkillListSnapshot = serde_json::from_value(legacy_json.clone()).unwrap();
+    assert_eq!(legacy.source, None);
+    let old_snapshot = Snapshot::new(
+        SnapshotKind::SkillList,
+        legacy.scanned_seq,
+        SnapshotBody::SkillList(legacy.clone()),
+    )
+    .unwrap();
+    let decoded: SkillListSnapshot = serde_json::from_value(legacy_json).unwrap();
+    let decoded_snapshot = Snapshot::new(
+        SnapshotKind::SkillList,
+        decoded.scanned_seq,
+        SnapshotBody::SkillList(decoded.clone()),
+    )
+    .unwrap();
+    assert_eq!(old_snapshot.id, decoded_snapshot.id);
+
+    let mut with_source = decoded;
+    with_source.source = Some(SkillSourceRecord {
+        generation: "gen-5".into(),
+        complete_marker: Some(Digest([5; 32])),
+    });
+    assert_eq!(legacy.list_digest(), with_source.list_digest());
+}
+
+fn profile() -> ApiProfileRecord {
+    ApiProfileRecord {
+        profile: "primary".into(),
+        endpoint: ApiEndpointKind::LiteLlm,
+        base_url: "https://api.example.invalid".into(),
+        models: vec!["model-a".into()],
+        key_file: "pi/key".into(),
+        unit_kind: BudgetUnitKind::KiloTokens,
+        reserve_units_per_job: Units(100),
+        budget_version: 1,
+    }
+}
+
+fn usage(source: UsageSourceKind, input: u64, output: u64) -> UsageRecord {
+    UsageRecord {
+        job: JobRef {
+            job: JobId("job-1".into()),
+            attempt: 1,
+        },
+        agent_model: thala_domain::authorization::AgentModel {
+            harness: "pi".into(),
+            model: "model-a".into(),
+        },
+        source,
+        input_tokens: input,
+        output_tokens: output,
+        cache_read_tokens: 900_000,
+        cache_write_tokens: 700_000,
+        cost_micros: None,
+    }
+}
+
+#[test]
+fn api_profile_login_state_uses_profile_validity_and_key_presence() {
+    let profile = profile();
+    assert_eq!(
+        thala_domain::agent::api_profile_login_state(&profile, true),
+        LoginState::LoggedIn
+    );
+    assert_eq!(
+        thala_domain::agent::api_profile_login_state(&profile, false),
+        LoginState::LoggedOut
+    );
+    let mut invalid = profile;
+    invalid.unit_kind = BudgetUnitKind::JobUnits;
+    assert_eq!(
+        thala_domain::agent::api_profile_login_state(&invalid, true),
+        LoginState::Unknown
+    );
+}
+
+#[test]
+fn usage_units_uses_input_and_output_tokens_with_ceiling() {
+    let rows = [
+        (0, 0, Some(Units(0))),
+        (999, 0, Some(Units(1))),
+        (500, 500, Some(Units(1))),
+        (1001, 0, Some(Units(2))),
+    ];
+    for (input, output, expected) in rows {
+        assert_eq!(
+            usage_units(
+                BudgetUnitKind::KiloTokens,
+                &usage(UsageSourceKind::ApiResponse, input, output)
+            ),
+            expected
+        );
+    }
+    assert_eq!(
+        usage_units(
+            BudgetUnitKind::JobUnits,
+            &usage(UsageSourceKind::ApiResponse, 9, 9)
+        ),
+        None
+    );
+    assert_eq!(
+        usage_units(
+            BudgetUnitKind::KiloTokens,
+            &usage(UsageSourceKind::Unobservable, 9, 9)
+        ),
+        None
+    );
+}
+
+#[test]
+fn settlement_for_caps_usage_and_releases_unused_reservation() {
+    let measured = usage(UsageSourceKind::ApiResponse, 180_000, 0);
+    assert_eq!(
+        settlement_for(BudgetUnitKind::KiloTokens, Units(100), Some(&measured)),
+        SettlementOutcome {
+            usage: Some(Units(180)),
+            settle: Units(100),
+            release: Units(0),
+            overrun: Units(80),
+        }
+    );
+    let lower = usage(UsageSourceKind::ApiResponse, 40_000, 0);
+    assert_eq!(
+        settlement_for(BudgetUnitKind::KiloTokens, Units(100), Some(&lower)),
+        SettlementOutcome {
+            usage: Some(Units(40)),
+            settle: Units(40),
+            release: Units(60),
+            overrun: Units(0),
+        }
+    );
+    assert_eq!(
+        settlement_for(BudgetUnitKind::KiloTokens, Units(100), None),
+        SettlementOutcome {
+            usage: None,
+            settle: Units(100),
+            release: Units(0),
+            overrun: Units(0),
+        }
+    );
+}
+
+#[test]
+fn api_budget_helpers_preserve_profile_identity_and_saturate_remaining() {
+    assert_eq!(api_budget_provider("primary"), "pi:primary");
+    assert_eq!(
+        api_budget_id("primary", 7),
+        BudgetId("api:pi:primary:v7".into())
+    );
+    assert_eq!(
+        api_profile_remaining(Units(100), Units(70), Units(40)),
+        Units(0)
+    );
+    assert_eq!(
+        api_profile_remaining(Units(100), Units(40), Units(30)),
+        Units(30)
+    );
+    assert_eq!(pi_dispatchable_remaining(Units(99), Units(100)), Units(0));
+    assert_eq!(
+        pi_dispatchable_remaining(Units(100), Units(100)),
+        Units(100)
+    );
+}
+
+fn model(harness: &str, name: &str) -> AgentModel {
+    AgentModel {
+        harness: harness.into(),
+        model: name.into(),
+    }
+}
+
+fn subscription(name: &str, remaining: Option<u8>) -> SubscriptionAvailability {
+    SubscriptionAvailability {
+        subscription: name.into(),
+        agent_model: model("codex", name),
+        weekly_remaining_pct: remaining,
+        five_hour_exhausted: false,
+        rate_limited_retry_after_secs: None,
+        credential_ok: true,
+        cli_present: true,
+        weekly_reset_unix: None,
+        five_hour_reset_unix: None,
+        observed_unix: None,
+        valid_until_unix: None,
+    }
+}
+
+fn quota_window(window: QuotaWindowKind, used_pct: u8, reset: Option<u64>) -> QuotaWindowRecord {
+    QuotaWindowRecord {
+        window,
+        used_pct: Some(used_pct),
+        resets_at_unix: reset,
+        source: QuotaSourceKind::RealJobEvent,
+        observed_unix: 100,
+    }
+}
+
+fn reservation(
+    subscription_name: &str,
+    quota_pct: u8,
+    slot: bool,
+) -> SubscriptionReservationRecord {
+    SubscriptionReservationRecord {
+        subscription: subscription_name.into(),
+        job: JobRef {
+            job: JobId("job-reserved".into()),
+            attempt: 1,
+        },
+        slot,
+        quota_pct,
+        reserved_seq: Seq(1),
+        released_seq: None,
+    }
+}
+
+fn resources(subscriptions: Vec<SubscriptionAvailability>, api_remaining: u64) -> ResourceFacts {
+    ResourceFacts {
+        subscriptions,
+        api_budget_remaining: Units(api_remaining),
+        running_jobs_global: 0,
+        running_jobs_per_subscription: BTreeMap::new(),
+        workspace_capacity: 1,
+        subscription_reservations: Vec::new(),
+    }
+}
+
+#[test]
+fn s17_2_quota_observation_expires_to_unknown_after_reset() {
+    let previous = subscription("s1", None);
+    let ttl_expired = merge_quota_windows(
+        &previous,
+        &[quota_window(QuotaWindowKind::Weekly, 60, Some(10_000))],
+        4_000,
+        3_600,
+    );
+    assert_eq!(ttl_expired.weekly_remaining_pct, None);
+
+    let reset_passed = merge_quota_windows(
+        &previous,
+        &[quota_window(QuotaWindowKind::Weekly, 95, Some(2_000))],
+        2_001,
+        21_600,
+    );
+    assert_eq!(reset_passed.weekly_remaining_pct, None);
+}
+
+#[test]
+fn s17_2_below_threshold_weekly_persists_until_reset() {
+    let previous = subscription("s1", None);
+    let long_reset = [quota_window(QuotaWindowKind::Weekly, 95, Some(400_000))];
+    let before_reset = merge_quota_windows(&previous, &long_reset, 25_300, 21_600);
+    assert_eq!(before_reset.weekly_remaining_pct, Some(5));
+    assert_eq!(
+        thala_domain::resource::decide_availability(&before_reset),
+        AvailabilityDecision::SkipToNext
+    );
+    let after_reset = merge_quota_windows(&previous, &long_reset, 400_000, 21_600);
+    assert_eq!(after_reset.weekly_remaining_pct, None);
+
+    let no_reset = [quota_window(QuotaWindowKind::Weekly, 95, None)];
+    assert_eq!(
+        merge_quota_windows(&previous, &no_reset, 21_700, 21_600).weekly_remaining_pct,
+        None
+    );
+}
+
+#[test]
+fn s17_2_five_hour_exhausted_until_reset_then_available() {
+    let previous = subscription("s1", Some(80));
+    let windows = [quota_window(QuotaWindowKind::FiveHour, 100, Some(2_000))];
+    assert!(merge_quota_windows(&previous, &windows, 1_999, 21_600).five_hour_exhausted);
+    assert!(!merge_quota_windows(&previous, &windows, 2_000, 21_600).five_hour_exhausted);
+
+    let no_reset = [quota_window(QuotaWindowKind::FiveHour, 100, None)];
+    assert!(merge_quota_windows(&previous, &no_reset, 3_699, 21_600).five_hour_exhausted);
+    assert!(!merge_quota_windows(&previous, &no_reset, 3_700, 21_600).five_hour_exhausted);
+}
+
+#[test]
+fn s12a_unknown_quota_not_reduced_by_reservation() {
+    let observed = subscription("s1", None);
+    let active = [reservation("s1", 5, true), reservation("s1", 9, true)];
+    assert_eq!(effective_weekly_remaining(&observed, &active), None);
+    assert_eq!(
+        subscription_reservation_ok("s1", &active, &observed, 3, 20),
+        Ok(())
+    );
+}
+
+#[test]
+fn effective_weekly_remaining_subtracts_active_reservations_only() {
+    let observed = subscription("s1", Some(20));
+    let mut released = reservation("s1", 4, true);
+    released.released_seq = Some(Seq(3));
+    let active = [reservation("s1", 5, false), released];
+    assert_eq!(effective_weekly_remaining(&observed, &active), Some(15));
+}
+
+#[test]
+fn subscription_reservation_reports_slot_and_weekly_quota_limits() {
+    let observed = subscription("s1", Some(15));
+    let slots = [reservation("s1", 0, true), reservation("s1", 0, true)];
+    assert_eq!(
+        subscription_reservation_ok("s1", &slots, &observed, 2, 0),
+        Err(SubscriptionReservationError::SlotsFull {
+            subscription: "s1".into(),
+            limit: 2,
+        })
+    );
+    let quota = [reservation("s1", 3, false)];
+    assert_eq!(
+        subscription_reservation_ok("s1", &quota, &observed, 4, 3),
+        Err(SubscriptionReservationError::QuotaReservedBelowThreshold {
+            subscription: "s1".into(),
+        })
+    );
+}
+
+#[test]
+fn s17_1_fallback_trace_explains_skip_and_pi() {
+    let skipped = vec![
+        {
+            let mut entry = subscription("low-weekly", Some(7));
+            entry.agent_model = model("codex", "weekly");
+            entry.weekly_reset_unix = Some(90_000);
+            entry
+        },
+        {
+            let mut entry = subscription("five-hour", Some(50));
+            entry.agent_model = model("claude", "five-hour");
+            entry.five_hour_exhausted = true;
+            entry.five_hour_reset_unix = Some(12_000);
+            entry
+        },
+        {
+            let mut entry = subscription("logged-out", Some(50));
+            entry.agent_model = model("agy", "logged-out");
+            entry.credential_ok = false;
+            entry
+        },
+    ];
+    let api = model("pi", "primary");
+    let order = vec![
+        model("codex", "weekly"),
+        model("claude", "five-hour"),
+        model("agy", "logged-out"),
+        api.clone(),
+    ];
+    let trace = fallback_trace(
+        &order,
+        &resources(skipped, 500),
+        ApiFallback::AllowedAfterSubscriptions,
+        Units(100),
+    );
+    assert_eq!(trace.skipped.len(), 3);
+    assert_eq!(trace.selected, Some(api));
+    assert!(trace.entered_api);
+    assert_eq!(trace.api_budget_remaining, Some(Units(500)));
+    assert_eq!(trace.api_estimate, Some(Units(100)));
+    assert_eq!(trace.skipped[0].decision, AvailabilityDecision::SkipToNext);
+    assert_eq!(trace.skipped[0].reset_unix, Some(90_000));
+}
+
+proptest! {
+    #[test]
+    fn weekly_reservations_never_increase_the_observed_remaining(
+        remaining in 0u8..=100,
+        reserved in 0u8..=100,
+    ) {
+        let observed = subscription("s1", Some(remaining));
+        let active = [reservation("s1", reserved, false)];
+        let effective = effective_weekly_remaining(&observed, &active).unwrap();
+        prop_assert!(effective <= remaining);
+    }
+
+    #[test]
+    fn unknown_weekly_quota_remains_unknown_under_any_reservation(
+        reserved in 0u8..=u8::MAX,
+    ) {
+        let observed = subscription("s1", None);
+        let active = [reservation("s1", reserved, true)];
+        prop_assert_eq!(effective_weekly_remaining(&observed, &active), None);
+        prop_assert_eq!(subscription_reservation_ok("s1", &active, &observed, 2, u8::MAX), Ok(()));
+    }
+
+    #[test]
+    fn exhausted_weekly_quota_is_not_released_by_ttl_before_reset(
+        used in 91u8..=100,
+        ttl in 0u64..100_000,
+    ) {
+        let previous = subscription("s1", None);
+        let reset = 100_000_000;
+        let mut window = quota_window(QuotaWindowKind::Weekly, used, Some(reset));
+        window.observed_unix = 100;
+        let merged = merge_quota_windows(&previous, &[window], 100 + ttl, ttl);
+        prop_assert_eq!(merged.weekly_remaining_pct, Some(100 - used));
+    }
+
+    #[test]
+    fn fallback_trace_never_enters_api_when_budget_is_zero(
+        fallback_allowed in any::<bool>(),
+    ) {
+        let policy = if fallback_allowed { ApiFallback::AllowedAfterSubscriptions } else { ApiFallback::Forbidden };
+        let trace = fallback_trace(&[model("pi", "primary")], &resources(Vec::new(), 0), policy, Units(100));
+        prop_assert!(!trace.entered_api);
+        prop_assert_eq!(trace.selected, None);
+    }
+}
+
+fn release_manifest() -> ReleaseManifestRecord {
+    ReleaseManifestRecord {
+        format_version: 1,
+        release: ReleaseId("build-release".into()),
+        source_tree: Some(BuildId(Digest([3; 32]))),
+        binary_sha256: Digest([1; 32]),
+        schema_version: 5,
+        daemon_protocol: 1,
+        monitor_wire: 2,
+        envelope_format: 1,
+        terminal_contract: 1,
+        stage_contract: 1,
+        build_flavor: BuildFlavorKind::Release,
+    }
+}
+
+fn runtime_contract() -> RuntimeContractFacts {
+    RuntimeContractFacts {
+        daemon_protocol: 1,
+        monitor_wire: 2,
+        daemon_schema_min: 5,
+        daemon_schema_max: 6,
+        db_schema_version: 5,
+        running_envelope_formats: Default::default(),
+        running_terminal_contracts: Default::default(),
+        current_stage_contract: 1,
+        active_jobs: 0,
+        pending_git_operations: 0,
+        drain_gate_active: true,
+        daemon_build_flavor: BuildFlavorKind::TestSupport,
+    }
+}
+
+#[test]
+fn c8_d2_compat_combines_drain_and_migration_requirements() {
+    let mut manifest = release_manifest();
+    let mut facts = runtime_contract();
+    manifest.schema_version = 6;
+    assert_eq!(
+        release_compat(&manifest, &facts),
+        ReleaseCompatVerdict::DrainThenSwitch {
+            migration: Some((5, 6))
+        }
+    );
+
+    manifest.stage_contract = 2;
+    assert_eq!(
+        release_compat(&manifest, &facts),
+        ReleaseCompatVerdict::DrainThenSwitch {
+            migration: Some((5, 6))
+        }
+    );
+    manifest.stage_contract = 1;
+    facts.running_envelope_formats.insert(2);
+    assert_eq!(
+        release_compat(&manifest, &facts),
+        ReleaseCompatVerdict::DrainThenSwitch {
+            migration: Some((5, 6))
+        }
+    );
+
+    manifest.schema_version = 5;
+    facts.running_envelope_formats.clear();
+    manifest.stage_contract = 2;
+    assert_eq!(
+        release_compat(&manifest, &facts),
+        ReleaseCompatVerdict::DrainThenSwitch { migration: None }
+    );
+    manifest.stage_contract = 1;
+    assert_eq!(
+        release_compat(&manifest, &facts),
+        ReleaseCompatVerdict::HotSwitch
+    );
+
+    manifest.schema_version = 6;
+    manifest.monitor_wire = 3;
+    assert_eq!(
+        release_compat(&manifest, &facts),
+        ReleaseCompatVerdict::RequiresImageUpgrade(vec![ReleaseIncompatReason::MonitorWire {
+            release: 3,
+            daemon: 2,
+        }])
+    );
+}
+
+proptest! {
+    #[test]
+    fn release_compat_never_drops_migration_when_drain_is_needed(stage_contract in 2u32..100) {
+        let mut manifest = release_manifest();
+        manifest.schema_version = 6;
+        manifest.stage_contract = stage_contract;
+        let facts = runtime_contract();
+        prop_assert_eq!(release_compat(&manifest, &facts), ReleaseCompatVerdict::DrainThenSwitch { migration: Some((5, 6)) });
+    }
+}
+
+fn promotion() -> ReleasePromotionRecord {
+    ReleasePromotionRecord {
+        id: thala_domain::release::PromotionId("promotion-1".into()),
+        from: None,
+        to: ReleaseId("build-release".into()),
+        approved_sha256: Digest([1; 32]),
+        origin: "operator".into(),
+        state: PromotionStateKind::Requested,
+        backup: None,
+        backup_sha256: None,
+        reason: None,
+        requested_seq: Seq(1),
+        updated_seq: Seq(1),
+    }
+}
+
+#[test]
+fn promotion_rehash_refuses_changed_binary_and_backup_advances_state() {
+    let record = promotion();
+    let (refused, outcome) = thala_domain::release::promotion_next(
+        &record,
+        &PromotionEvent::Rehashed {
+            sha256: Digest([2; 32]),
+        },
+    );
+    assert_eq!(refused.state, PromotionStateKind::Refused);
+    assert!(matches!(outcome, PromotionOutcome::Refused { .. }));
+
+    let (backed_up, outcome) = thala_domain::release::promotion_next(
+        &record,
+        &PromotionEvent::BackupWritten {
+            path: "backups/db".into(),
+        },
+    );
+    assert_eq!(backed_up.state, PromotionStateKind::BackedUp);
+    assert_eq!(backed_up.backup.as_deref(), Some("backups/db"));
+    assert_eq!(outcome, PromotionOutcome::SwitchNow);
+}
+
+fn gate(reason: DispatchGateReason, closed: bool) -> DispatchGateRecord {
+    DispatchGateRecord {
+        reason,
+        opened_seq: Seq(1),
+        closed_seq: closed.then_some(Seq(2)),
+        detail: String::new(),
+    }
+}
+
+#[test]
+fn dispatch_gate_helpers_keep_intake_and_external_effect_scopes_distinct() {
+    assert!(launch_allowed(&[gate(
+        DispatchGateReason::IntakeClosed,
+        false
+    )]));
+    assert!(!launch_allowed(&[gate(DispatchGateReason::Drain, false)]));
+    assert!(!git_effects_allowed(&[gate(
+        DispatchGateReason::ReleaseSwitch,
+        false
+    )]));
+    assert!(git_effects_allowed(&[gate(
+        DispatchGateReason::Drain,
+        false
+    )]));
+    assert!(submit_allowed(
+        &[gate(DispatchGateReason::IntakeClosed, false)],
+        0,
+        true
+    ));
+    assert!(!submit_allowed(
+        &[gate(DispatchGateReason::IntakeClosed, false)],
+        1,
+        true
+    ));
+    assert!(!submit_allowed(
+        &[gate(DispatchGateReason::ReleaseSwitch, false)],
+        0,
+        true
+    ));
+}
+
+proptest! {
+    #[test]
+    fn release_switch_always_blocks_git_effects(closed in any::<bool>()) {
+        prop_assert_eq!(git_effects_allowed(&[gate(DispatchGateReason::ReleaseSwitch, closed)]), closed);
+    }
+}
+
+#[test]
+fn schema_open_verdict_separates_migration_read_only_and_too_new() {
+    let range = SchemaRangeRecord {
+        readable_min: 5,
+        readable_max: 6,
+        writable_min: 6,
+        writable_max: 6,
+        migrates_to: Some(6),
+    };
+    assert_eq!(
+        schema_open_verdict(&range, 4, Some((5, 5))),
+        SchemaOpenVerdict::NeedsMigration { db: 4, target: 6 }
+    );
+    assert_eq!(
+        schema_open_verdict(&range, 5, Some((5, 6))),
+        SchemaOpenVerdict::ReadOnly
+    );
+    assert_eq!(
+        schema_open_verdict(&range, 6, Some((5, 5))),
+        SchemaOpenVerdict::ReadWrite
+    );
+    assert_eq!(
+        schema_open_verdict(&range, 7, Some((5, 5))),
+        SchemaOpenVerdict::TooNew {
+            db: 7,
+            max_known: 6
+        }
+    );
+}
+
+proptest! {
+    #[test]
+    fn schema_open_never_reads_versions_above_known_max(db in 7u32..u32::MAX) {
+        let range = SchemaRangeRecord { readable_min: 5, readable_max: 6, writable_min: 5, writable_max: 6, migrates_to: None };
+        prop_assert_eq!(schema_open_verdict(&range, db, None), SchemaOpenVerdict::TooNew { db, max_known: 6 });
+    }
+}
+
+fn volume_records(
+    key: &VolumeSetKey,
+    state: VolumeSetStateKind,
+) -> Vec<(VolumeKind, Option<VolumeSetRecord>)> {
+    [
+        VolumeKind::State,
+        VolumeKind::Git,
+        VolumeKind::Claim,
+        VolumeKind::Releases,
+    ]
+    .into_iter()
+    .map(|volume| {
+        (
+            volume,
+            Some(VolumeSetRecord {
+                format_version: 1,
+                key: key.clone(),
+                state,
+                created_unix: 1,
+            }),
+        )
+    })
+    .collect()
+}
+
+fn empty_volumes() -> Vec<(VolumeKind, bool)> {
+    [
+        VolumeKind::State,
+        VolumeKind::Git,
+        VolumeKind::Claim,
+        VolumeKind::Releases,
+    ]
+    .into_iter()
+    .map(|volume| (volume, false))
+    .collect()
+}
+
+#[test]
+fn volume_set_verdict_covers_fresh_resume_ready_and_mismatch() {
+    let key = VolumeSetKey("same-key".into());
+    let empty = empty_volumes();
+    assert_eq!(
+        volume_set_verdict(
+            &[
+                VolumeKind::State,
+                VolumeKind::Git,
+                VolumeKind::Claim,
+                VolumeKind::Releases
+            ]
+            .map(|kind| (kind, None)),
+            &empty,
+            false,
+            None
+        ),
+        VolumeSetVerdict::FreshInit
+    );
+    let mut partial = volume_records(&key, VolumeSetStateKind::Initializing);
+    partial.pop();
+    partial.push((VolumeKind::Releases, None));
+    assert_eq!(
+        volume_set_verdict(&partial, &empty, false, None),
+        VolumeSetVerdict::ResumeInit { key: key.clone() }
+    );
+    let complete = volume_records(&key, VolumeSetStateKind::Complete);
+    assert_eq!(
+        volume_set_verdict(&complete, &empty, true, Some(&key)),
+        VolumeSetVerdict::Ready
+    );
+    assert!(matches!(
+        volume_set_verdict(&complete, &empty, true, Some(&VolumeSetKey("other".into()))),
+        VolumeSetVerdict::Refuse { .. }
+    ));
+}
+
+#[test]
+fn disk_condition_uses_available_bytes_and_critical_precedence() {
+    let usage = VolumeUsageRecord {
+        volume: VolumeKind::Claim,
+        total_bytes: 100,
+        available_bytes: 20,
+        thala_bytes: None,
+    };
+    assert_eq!(disk_condition(&usage, 50, 10), DiskWatermarkCondition::Warn);
+    assert_eq!(
+        disk_condition(&usage, 20, 20),
+        DiskWatermarkCondition::Critical
+    );
+    assert_eq!(
+        disk_condition(&usage, 10, 5),
+        DiskWatermarkCondition::Normal
+    );
+}
+
+proptest! {
+    #[test]
+    fn disk_condition_never_warns_above_warn_threshold(available in 51u64..u64::MAX) {
+        let usage = VolumeUsageRecord { volume: VolumeKind::State, total_bytes: available, available_bytes: available, thala_bytes: None };
+        prop_assert_eq!(disk_condition(&usage, 50, 10), DiskWatermarkCondition::Normal);
+    }
+}
+
+fn forge_budget() -> ExternalApiBudgetFacts {
+    ExternalApiBudgetFacts {
+        window_start_unix: 100,
+        window_secs: 3_600,
+        limit_requests: 10,
+        used_requests: 10,
+        backoff_until_unix: None,
+        consecutive_failures: 0,
+    }
+}
+
+#[test]
+fn x8_backoff_honors_retry_after_and_reset() {
+    assert_eq!(
+        forge_refresh_verdict(&forge_budget(), 200),
+        ForgeRefreshVerdict::BudgetExhausted { until_unix: 3_700 }
+    );
+    assert_eq!(
+        forge_refresh_verdict(&forge_budget(), 3_700),
+        ForgeRefreshVerdict::Allowed
+    );
+    let mut budget = forge_budget();
+    budget.used_requests = 1;
+    budget.backoff_until_unix = Some(250);
+    assert_eq!(
+        forge_refresh_verdict(&budget, 200),
+        ForgeRefreshVerdict::Deferred { until_unix: 250 }
+    );
+    let failed = forge_budget_after(
+        &budget,
+        &ForgeResponseKind::TooManyRequests {
+            retry_after_secs: Some(30),
+            reset_unix: None,
+        },
+        200,
+    );
+    assert_eq!(failed.backoff_until_unix, Some(230));
+    let reset = forge_budget_after(
+        &budget,
+        &ForgeResponseKind::Forbidden {
+            retry_after_secs: None,
+            reset_unix: Some(205),
+        },
+        200,
+    );
+    assert_eq!(reset.backoff_until_unix, Some(205));
+    let next = forge_budget_after(&failed, &ForgeResponseKind::Transport, 230);
+    assert_eq!(next.backoff_until_unix, Some(350));
+    let recovered = forge_budget_after(&next, &ForgeResponseKind::Fresh, 400);
+    assert_eq!(recovered.consecutive_failures, 0);
+    assert_eq!(recovered.backoff_until_unix, None);
+    let initial = forge_budget_after(
+        &budget,
+        &ForgeResponseKind::Forbidden {
+            retry_after_secs: None,
+            reset_unix: None,
+        },
+        500,
+    );
+    assert_eq!(initial.backoff_until_unix, Some(560));
+}
+
+proptest! {
+    #[test]
+    fn forge_backoff_is_capped_at_one_hour(failures in 0u32..100) {
+        let mut budget = forge_budget();
+        budget.used_requests = 0;
+        budget.consecutive_failures = failures;
+        let after = forge_budget_after(&budget, &ForgeResponseKind::Transport, 1_000);
+        prop_assert!(after.backoff_until_unix.unwrap() <= 4_600);
+    }
+}
+
+#[test]
+fn c9_installer_next_never_removes_before_all_checks() {
+    let base = InstallerRunRecord {
+        id: InstallerRunId("run-1".into()),
+        step: InstallerStepKind::AcquireLock,
+        fence: ReplacementFence::default(),
+        first_scan: None,
+        post_shutdown_scan: None,
+        stopped: None,
+        deletion_started: false,
+        recovered_from: None,
+        install_progress: None,
+        journal_seq: 0,
+    };
+    let run = installer_to_restart_check(
+        base,
+        LegacyScanRecord {
+            non_terminal_claims: Vec::new(),
+            active_attempts: 0,
+            pending_effects: 0,
+            live_writers: Vec::new(),
+            scanned_unix: 1,
+        },
+    );
+    let (removed, outcome) = installer_next(&run, &InstallerStepEvent::StepSucceeded);
+    assert_eq!(removed.step, InstallerStepKind::RemoveLegacy);
+    assert_eq!(
+        outcome,
+        InstallerStepOutcome::Advance(InstallerStepKind::RemoveLegacy)
+    );
+}
+
+fn installer_to_restart_check(
+    mut run: InstallerRunRecord,
+    scan: LegacyScanRecord,
+) -> InstallerRunRecord {
+    let (next, _) = installer_next(&run, &InstallerStepEvent::LockAcquired);
+    run = next;
+    let (next, _) = installer_next(&run, &InstallerStepEvent::FenceEstablished);
+    run = next;
+    let (next, _) = installer_next(&run, &InstallerStepEvent::StepSucceeded);
+    run = next;
+    let (next, _) = installer_next(&run, &InstallerStepEvent::LegacyStopped);
+    run = next;
+    let (next, _) = installer_next(
+        &run,
+        &InstallerStepEvent::ShutdownAcked { acknowledged: true },
+    );
+    run = next;
+    let (next, _) = installer_next(&run, &InstallerStepEvent::Scanned(scan));
+    run = next;
+    let (next, _) = installer_next(&run, &InstallerStepEvent::StepSucceeded);
+    run = next;
+    let (next, _) = installer_next(&run, &InstallerStepEvent::StepSucceeded);
+    run = next;
+    let (next, _) = installer_next(
+        &run,
+        &InstallerStepEvent::AutoRestartProbe {
+            writer: "writer".into(),
+            can_restart: false,
+        },
+    );
+    next
+}
+
+proptest! {
+    #[test]
+    fn c9_installer_remove_legacy_requires_zero_scan_and_no_restart(failure in 0u8..5, can_restart in any::<bool>()) {
+        let mut scan = LegacyScanRecord { non_terminal_claims: Vec::new(), active_attempts: 0, pending_effects: 0, live_writers: Vec::new(), scanned_unix: 1 };
+        match failure {
+            0 => scan.non_terminal_claims.push("open".into()),
+            1 => scan.active_attempts = 1,
+            2 => scan.pending_effects = 1,
+            3 => scan.live_writers.push("writer".into()),
+            _ => {}
+        }
+        let base = InstallerRunRecord { id: InstallerRunId("run".into()), step: InstallerStepKind::AcquireLock, fence: ReplacementFence::default(), first_scan: None, post_shutdown_scan: None, stopped: None, deletion_started: false, recovered_from: None, install_progress: None, journal_seq: 0 };
+        let run = installer_to_restart_check(base, scan);
+        let (after_probe, probe_outcome) = installer_next(&run, &InstallerStepEvent::AutoRestartProbe { writer: "writer".into(), can_restart });
+        let (after_succeed, succeed_outcome) = if can_restart { (after_probe, probe_outcome) } else { installer_next(&after_probe, &InstallerStepEvent::StepSucceeded) };
+        let removed = after_succeed.step == InstallerStepKind::RemoveLegacy || succeed_outcome == InstallerStepOutcome::Advance(InstallerStepKind::RemoveLegacy);
+        prop_assert!(!removed || (failure == 4 && !can_restart));
+    }
+}
+
+proptest! {
+    #[test]
+    fn api_profile_remaining_never_exceeds_the_active_limit(
+        active in any::<u64>(),
+        consumed in any::<u64>(),
+        overrun in any::<u64>(),
+    ) {
+        prop_assert!(api_profile_remaining(Units(active), Units(consumed), Units(overrun)).0 <= active);
+    }
+
+    #[test]
+    fn pi_dispatchable_remaining_is_zero_below_the_job_reserve(
+        remaining in 0u64..1_000_000,
+        reserve in 1u64..1_000_000,
+    ) {
+        let actual = pi_dispatchable_remaining(Units(remaining), Units(reserve));
+        prop_assert_eq!(actual.0, if remaining < reserve { 0 } else { remaining });
+    }
+
+    #[test]
+    fn settlement_for_never_settles_above_the_reservation(
+        tokens in 0u64..1_000_000,
+        reserve in 0u64..10_000,
+    ) {
+        let outcome = settlement_for(
+            BudgetUnitKind::KiloTokens,
+            Units(reserve),
+            Some(&usage(UsageSourceKind::ApiResponse, tokens, 0)),
+        );
+        prop_assert!(outcome.settle.0 <= reserve);
+        prop_assert_eq!(outcome.settle.0 + outcome.release.0, reserve);
+    }
+}
+
+fn releasable_uid_facts() -> UidLeaseFacts {
+    UidLeaseFacts {
+        collected: true,
+        tree_exit_recorded: true,
+        live_pids_with_uid: Vec::new(),
+        home_removed: true,
+        tmpdir_removed: true,
+        candidate_test_removed: true,
+        worktree_released: true,
+        attempt_objects_removed: true,
+        residual_files_with_uid: 0,
+        residual_ipc_with_uid: 0,
+    }
+}
+
+#[test]
+fn uid_release_condition_checks_exit_process_collection_then_cleanup() {
+    let mut facts = releasable_uid_facts();
+    facts.tree_exit_recorded = false;
+    assert_eq!(
+        uid_release_condition(&facts),
+        UidReleaseCondition::TreeExitMissing
+    );
+
+    facts.tree_exit_recorded = true;
+    facts.live_pids_with_uid = vec![21, 22];
+    assert_eq!(
+        uid_release_condition(&facts),
+        UidReleaseCondition::ProcessesRemain { pids: vec![21, 22] }
+    );
+
+    facts.live_pids_with_uid.clear();
+    facts.collected = false;
+    assert_eq!(
+        uid_release_condition(&facts),
+        UidReleaseCondition::NotCollected
+    );
+
+    facts.collected = true;
+    facts.residual_ipc_with_uid = 1;
+    assert_eq!(
+        uid_release_condition(&facts),
+        UidReleaseCondition::CleanupPending
+    );
+    facts.residual_ipc_with_uid = 0;
+    assert_eq!(
+        uid_release_condition(&facts),
+        UidReleaseCondition::Releasable
+    );
+}
+
+#[test]
+fn uid_pool_for_routes_personas_and_local_gate() {
+    assert_eq!(uid_pool_for(Persona::Planner, false), UidPoolKind::Planner);
+    assert_eq!(uid_pool_for(Persona::Builder, false), UidPoolKind::Builder);
+    assert_eq!(
+        uid_pool_for(Persona::Reviewer, false),
+        UidPoolKind::Reviewer
+    );
+    assert_eq!(
+        uid_pool_for(Persona::Builder, true),
+        UidPoolKind::CandidateTest
+    );
+}
+
+proptest! {
+    #[test]
+    fn uid_release_never_precedes_any_cleanup(failures in 0u8..6) {
+        let mut facts = releasable_uid_facts();
+        match failures {
+            0 => facts.home_removed = false,
+            1 => facts.tmpdir_removed = false,
+            2 => facts.candidate_test_removed = false,
+            3 => facts.worktree_released = false,
+            4 => facts.attempt_objects_removed = false,
+            _ => facts.residual_files_with_uid = 1,
+        }
+        prop_assert_eq!(uid_release_condition(&facts), UidReleaseCondition::CleanupPending);
+    }
+}
+
+proptest! {
+    #[test]
+    fn api_profile_login_state_matches_key_presence_for_valid_profile(present in any::<bool>()) {
+        let expected = if present { LoginState::LoggedIn } else { LoginState::LoggedOut };
+        prop_assert_eq!(thala_domain::agent::api_profile_login_state(&profile(), present), expected);
+    }
+
+    #[test]
+    fn api_budget_provider_keeps_profile_namespace(profile_name in "[a-zA-Z0-9_-]{1,32}") {
+        prop_assert_eq!(api_budget_provider(&profile_name), format!("pi:{profile_name}"));
+    }
+
+    #[test]
+    fn usage_units_rounds_observable_tokens_up(tokens in any::<u64>()) {
+        let expected = tokens / 1_000 + u64::from(tokens % 1_000 != 0);
+        prop_assert_eq!(usage_units(BudgetUnitKind::KiloTokens, &usage(UsageSourceKind::ApiResponse, tokens, 0)), Some(Units(expected)));
+    }
+
+    #[test]
+    fn promotion_next_does_not_refuse_matching_approved_digest(seed in any::<u8>()) {
+        let mut record = promotion();
+        record.approved_sha256 = Digest([seed; 32]);
+        let (next, outcome) = thala_domain::release::promotion_next(&record, &PromotionEvent::Rehashed { sha256: record.approved_sha256 });
+        prop_assert_ne!(next.state, PromotionStateKind::Refused);
+        prop_assert_ne!(outcome, PromotionOutcome::Refused { reason: "approved_sha256_mismatch".into() });
+    }
+
+    #[test]
+    fn launch_gate_result_ignores_closed_gates_and_intake_only(reason_index in 0u8..6, closed in any::<bool>()) {
+        let reason = [DispatchGateReason::Drain, DispatchGateReason::DiskCritical, DispatchGateReason::ReleaseSwitch, DispatchGateReason::IntakeClosed, DispatchGateReason::HostDiskLow, DispatchGateReason::DockerApiReachable][reason_index as usize];
+        let expected = closed || reason == DispatchGateReason::IntakeClosed;
+        prop_assert_eq!(launch_allowed(&[gate(reason, closed)]), expected);
+    }
+
+    #[test]
+    fn intake_gate_allows_only_first_smoke_claim(existing in any::<u32>(), smoke in any::<bool>()) {
+        prop_assert_eq!(submit_allowed(&[gate(DispatchGateReason::IntakeClosed, false)], existing, smoke), smoke && existing == 0);
+    }
+
+    #[test]
+    fn forge_budget_allows_requests_after_window_end(now in 3_700u64..u64::MAX) {
+        prop_assert_eq!(forge_refresh_verdict(&forge_budget(), now), ForgeRefreshVerdict::Allowed);
+    }
+
+    #[test]
+    fn volume_set_rejects_database_identity_mismatch(other in "[a-z]{1,16}") {
+        let key = VolumeSetKey("canonical".into());
+        let other = VolumeSetKey(other);
+        prop_assume!(other != key);
+        let records = volume_records(&key, VolumeSetStateKind::Complete);
+        prop_assert!(matches!(volume_set_verdict(&records, &empty_volumes(), true, Some(&other)), VolumeSetVerdict::Refuse { .. }), "database identity mismatch must refuse");
+    }
+}

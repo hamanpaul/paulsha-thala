@@ -25,6 +25,15 @@ pub struct SkillListEntry {
 pub struct SkillListSnapshot {
     pub entries: Vec<SkillListEntry>,
     pub scanned_seq: Seq,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<SkillSourceRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SkillSourceRecord {
+    pub generation: String,
+    pub complete_marker: Option<Digest>,
 }
 
 impl SkillListSnapshot {
@@ -188,6 +197,7 @@ mod tests {
                 },
             ],
             scanned_seq: Seq(5),
+            source: None,
         };
         assert_eq!(snapshot.list_digest(), snapshot.list_digest());
         let mut rescanned = snapshot.clone();
@@ -206,6 +216,7 @@ mod tests {
         let mut snapshot = SkillListSnapshot {
             entries: Vec::new(),
             scanned_seq: Seq(1),
+            source: None,
         };
         snapshot.entries.push(SkillListEntry {
             name: "b".into(),

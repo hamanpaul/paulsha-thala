@@ -43,6 +43,7 @@ pub fn harness_launch_argv(
         "codex" => thala_domain::agent::HarnessKind::Codex,
         "claude" => thala_domain::agent::HarnessKind::Claude,
         "agy" => thala_domain::agent::HarnessKind::Agy,
+        "pi" => thala_domain::agent::HarnessKind::Pi,
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1624,6 +1625,7 @@ fn parse_harness(harness: &str) -> Option<HarnessKind> {
         "codex" => Some(HarnessKind::Codex),
         "claude" => Some(HarnessKind::Claude),
         "agy" => Some(HarnessKind::Agy),
+        "pi" => Some(HarnessKind::Pi),
         _ => None,
     }
 }
@@ -1633,6 +1635,7 @@ fn harness_name(harness: HarnessKind) -> &'static str {
         HarnessKind::Codex => "codex",
         HarnessKind::Claude => "claude",
         HarnessKind::Agy => "agy",
+        HarnessKind::Pi => "pi",
     }
 }
 

@@ -74,6 +74,162 @@ pub enum WaitingCondition {
 }
 
 #[cfg(test)]
+mod m4_d23_tests {
+    use super::*;
+    use crate::authorization::ApiFallback;
+    use crate::budget::Units;
+    use crate::digest::Digest;
+    use crate::ids::{JobId, ReservationId};
+    use crate::job::{Job, JobState, Shell};
+    use crate::ports::DeterministicFallback;
+    use crate::resource::SubscriptionAvailability;
+    use thala_testkit::builders::ClaimFactsBuilder;
+
+    fn model(harness: &str, model: &str) -> AgentModel {
+        AgentModel {
+            harness: harness.into(),
+            model: model.into(),
+        }
+    }
+
+    fn facts(models: Vec<AgentModel>, fallback: ApiFallback, budget: u64) -> ClaimFacts {
+        let external = ClaimFactsBuilder::development_m2().build();
+        let mut facts: ClaimFacts =
+            serde_json::from_value(serde_json::to_value(external).expect("serialize test facts"))
+                .expect("decode test facts into current domain types");
+        facts.authorization.allowed_agent_models = models;
+        facts.authorization.api_fallback = fallback;
+        facts.resources.api_budget_remaining = Units(budget);
+        facts.resources.subscriptions = vec![SubscriptionAvailability {
+            subscription: "codex-sub".into(),
+            agent_model: model("codex", "codex-model"),
+            weekly_remaining_pct: Some(80),
+            five_hour_exhausted: false,
+            rate_limited_retry_after_secs: None,
+            credential_ok: true,
+            cli_present: true,
+            weekly_reset_unix: None,
+            five_hour_reset_unix: None,
+            observed_unix: None,
+            valid_until_unix: None,
+        }];
+        facts
+    }
+
+    fn producer(facts: &ClaimFacts, reason: ProduceReason) -> Producer {
+        Producer::Stage {
+            stage: facts.plan.as_ref().unwrap().stages[0].id.clone(),
+            input: StageInput::Spec,
+            reason,
+        }
+    }
+
+    fn authorize_and_schedule(facts: &ClaimFacts, reason: ProduceReason) -> Scheduled {
+        let reconciled = reconcile_from_facts(facts);
+        let authorized = apply_authorization(
+            facts,
+            &reconciled,
+            vec![producer(facts, reason)],
+            &DeterministicFallback,
+        );
+        schedule_resources(facts, authorized.kept)
+    }
+
+    #[test]
+    fn s17_2_subscription_first_pi_not_selected_while_available() {
+        let facts = facts(
+            vec![model("codex", "codex-model"), model("pi", "api-model")],
+            ApiFallback::AllowedAfterSubscriptions,
+            500,
+        );
+        let schedule = authorize_and_schedule(&facts, ProduceReason::Initial);
+        assert!(schedule.scheduled.iter().any(|item| matches!(
+            item,
+            ScheduledProducer::ReadyJob(job) if job.agent_model == model("codex", "codex-model")
+        )));
+        assert!(!schedule.scheduled.iter().any(|item| matches!(
+            item,
+            ScheduledProducer::ReadyJob(job) if job.agent_model.harness == "pi"
+        )));
+    }
+
+    #[test]
+    fn s17_2_empty_subscription_candidates_enter_api_lane_with_guards() {
+        let allowed = facts(
+            vec![model("pi", "api-model")],
+            ApiFallback::AllowedAfterSubscriptions,
+            500,
+        );
+        let schedule = authorize_and_schedule(&allowed, ProduceReason::Initial);
+        assert!(schedule.scheduled.iter().any(|item| matches!(
+            item,
+            ScheduledProducer::ReadyJob(job) if job.agent_model.harness == "pi"
+        )));
+
+        for (fallback, budget) in [
+            (ApiFallback::Forbidden, 500),
+            (ApiFallback::AllowedAfterSubscriptions, 0),
+        ] {
+            let blocked = facts(vec![model("pi", "api-model")], fallback, budget);
+            let schedule = authorize_and_schedule(&blocked, ProduceReason::Initial);
+            assert!(!schedule.scheduled.iter().any(|item| matches!(
+                item,
+                ScheduledProducer::ReadyJob(job) if job.agent_model.harness == "pi"
+            )));
+        }
+    }
+
+    #[test]
+    fn semantic_repair_reuses_pi_only_when_api_lane_is_authorized_and_budgeted() {
+        let mut facts = facts(
+            vec![model("pi", "api-model")],
+            ApiFallback::AllowedAfterSubscriptions,
+            500,
+        );
+        let stage = facts.plan.as_ref().unwrap().stages[0].clone();
+        let failed_attempt = JobRef {
+            job: JobId::from("prior-pi-job"),
+            attempt: 1,
+        };
+        facts.jobs.push(Job {
+            r#ref: failed_attempt.clone(),
+            claim: facts.claim.id.clone(),
+            stage: stage.id.clone(),
+            persona: stage.persona,
+            agent_model: model("pi", "api-model"),
+            shell: Shell::Bash,
+            stage_contract_digest: stage.contract_digest(),
+            input: InputManifest {
+                skill_list_digest: Digest([1; 32]),
+                required_skill_digests: BTreeSet::new(),
+                seed_inputs: BTreeMap::new(),
+                candidate_input: None,
+                ship_candidate_input: None,
+                memory_bundle: None,
+                expected_build: None,
+            },
+            reservation: ReservationId::from("reservation"),
+            generation: 1,
+            state: JobState::Terminal { collected: true },
+            last_runtime_envelope: None,
+            current: false,
+        });
+        let reason = ProduceReason::SemanticRepair { failed_attempt };
+        let scheduled = authorize_and_schedule(&facts, reason.clone());
+        assert!(scheduled.scheduled.iter().any(|item| matches!(
+            item,
+            ScheduledProducer::ReadyJob(job) if job.agent_model.harness == "pi"
+        )));
+        facts.authorization.api_fallback = ApiFallback::Forbidden;
+        let blocked = authorize_and_schedule(&facts, reason);
+        assert!(!blocked.scheduled.iter().any(|item| matches!(
+            item,
+            ScheduledProducer::ReadyJob(job) if job.agent_model.harness == "pi"
+        )));
+    }
+}
+
+#[cfg(test)]
 mod m3_wp1_selection_tests {
     use super::*;
     use crate::ports::DeterministicFallback;
@@ -4064,7 +4220,8 @@ pub(crate) fn apply_authorization(
                         .allowed_agent_models
                         .iter()
                         .filter(|model| {
-                            reassign_from.as_ref() != Some(*model)
+                            model.harness != "pi"
+                                && reassign_from.as_ref() != Some(*model)
                                 && semantic_model
                                     .as_ref()
                                     .map_or(true, |previous| *model == previous)
@@ -4073,6 +4230,33 @@ pub(crate) fn apply_authorization(
                         .cloned()
                         .collect::<Vec<_>>()
                 };
+                if eligible.is_empty()
+                    && !local_gate_stage
+                    && facts.authorization.api_fallback == ApiFallback::AllowedAfterSubscriptions
+                    && facts.resources.api_budget_remaining.0 > 0
+                {
+                    if let Some(api) =
+                        facts
+                            .authorization
+                            .allowed_agent_models
+                            .iter()
+                            .find(|model| {
+                                model.harness == "pi"
+                                    && reassign_from.as_ref() != Some(*model)
+                                    && semantic_model
+                                        .as_ref()
+                                        .map_or(true, |previous| *model == previous)
+                                    && model_independent(
+                                        facts,
+                                        reconciled,
+                                        &stage_definition,
+                                        model,
+                                    )
+                            })
+                    {
+                        eligible.push(api.clone());
+                    }
+                }
                 if eligible.is_empty() {
                     removed.push((producer, BlockedReason::NoEligibleAgentModel));
                     continue;
@@ -4264,6 +4448,28 @@ pub(crate) fn schedule_resources(
                     }
                 }
                 let gate_stage = agent_model == AgentModel::local_gate();
+                if !gate_stage && agent_model.harness == "pi" {
+                    if facts.authorization.api_fallback != ApiFallback::AllowedAfterSubscriptions
+                        || facts.resources.api_budget_remaining.0 == 0
+                    {
+                        removed.push((source_producer, BlockedReason::NoEligibleAgentModel));
+                        continue;
+                    }
+                    if let Some(waiting) = resource_capacity_wait(facts, &agent_model) {
+                        waits.push(waiting);
+                    } else {
+                        scheduled.push(ScheduledProducer::ReadyJob(ReadyJob {
+                            stage: stage.clone(),
+                            persona: stage_persona(facts, &stage),
+                            attempt,
+                            agent_model,
+                            input: input_manifest,
+                            stage_contract_digest,
+                            estimated_units,
+                        }));
+                    }
+                    continue;
+                }
                 let matched = facts
                     .resources
                     .subscriptions
@@ -5532,6 +5738,7 @@ fn input_manifest(
             crate::skill::SkillListSnapshot {
                 entries: Vec::new(),
                 scanned_seq: facts.observed_seq,
+                source: None,
             },
             Digest::of("missing-skill-list"),
         ),

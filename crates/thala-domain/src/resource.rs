@@ -1,7 +1,11 @@
 use crate::authorization::AgentModel;
+use crate::authorization::ApiFallback;
 use crate::budget::Units;
+use crate::ids::Seq;
+use crate::job::JobRef;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,6 +38,71 @@ pub enum AvailabilityDecision {
     UnavailableDoctor,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaWindowKind {
+    Weekly,
+    FiveHour,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaSourceKind {
+    RealJobEvent,
+    FreeCommand,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuotaWindowRecord {
+    pub window: QuotaWindowKind,
+    pub used_pct: Option<u8>,
+    pub resets_at_unix: Option<u64>,
+    pub source: QuotaSourceKind,
+    pub observed_unix: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubscriptionReservationRecord {
+    pub subscription: String,
+    pub job: JobRef,
+    pub slot: bool,
+    pub quota_pct: u8,
+    pub reserved_seq: Seq,
+    pub released_seq: Option<Seq>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Error)]
+#[serde(rename_all = "snake_case")]
+pub enum SubscriptionReservationError {
+    #[error("訂閱 {subscription} 的並行 slot 已滿（上限 {limit}）")]
+    SlotsFull { subscription: String, limit: u32 },
+    #[error("訂閱 {subscription} 扣除預留後週額度低於 10%")]
+    QuotaReservedBelowThreshold { subscription: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FallbackSkipRecord {
+    pub agent_model: AgentModel,
+    pub subscription: String,
+    pub decision: AvailabilityDecision,
+    pub effective_weekly_remaining_pct: Option<u8>,
+    pub reset_unix: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FallbackTrace {
+    pub skipped: Vec<FallbackSkipRecord>,
+    pub selected: Option<AgentModel>,
+    pub entered_api: bool,
+    pub api_budget_remaining: Option<Units>,
+    pub api_estimate: Option<Units>,
+    pub refusal: Option<String>,
+}
+
 pub fn decide_availability(obs: &SubscriptionAvailability) -> AvailabilityDecision {
     if !obs.credential_ok || !obs.cli_present {
         AvailabilityDecision::UnavailableDoctor
@@ -60,6 +129,220 @@ pub struct ResourceFacts {
     pub running_jobs_global: u32,
     pub running_jobs_per_subscription: BTreeMap<String, u32>,
     pub workspace_capacity: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subscription_reservations: Vec<SubscriptionReservationRecord>,
+}
+
+/// Merges the newest weekly and five-hour observations into the current availability.
+pub fn merge_quota_windows(
+    previous: &SubscriptionAvailability,
+    windows: &[QuotaWindowRecord],
+    now_unix: u64,
+    weekly_ttl_secs: u64,
+) -> SubscriptionAvailability {
+    let mut merged = previous.clone();
+    let previous_observed = previous.observed_unix.unwrap_or(0);
+    let weekly = windows
+        .iter()
+        .filter(|window| window.window == QuotaWindowKind::Weekly)
+        .max_by_key(|window| window.observed_unix);
+    let five_hour = windows
+        .iter()
+        .filter(|window| window.window == QuotaWindowKind::FiveHour)
+        .max_by_key(|window| window.observed_unix);
+
+    if let Some(window) = weekly.filter(|window| window.observed_unix >= previous_observed) {
+        merged.weekly_remaining_pct = window
+            .used_pct
+            .map(|used| 100u8.saturating_sub(used.min(100)));
+        merged.weekly_reset_unix = window.resets_at_unix;
+        merged.observed_unix = Some(merged.observed_unix.unwrap_or(0).max(window.observed_unix));
+        let expires_at = weekly_expiry(
+            merged.weekly_remaining_pct,
+            window.resets_at_unix,
+            Some(window.observed_unix),
+            weekly_ttl_secs,
+        );
+        if expires_at.is_some_and(|expires_at| now_unix >= expires_at) {
+            merged.weekly_remaining_pct = None;
+        }
+        merged.valid_until_unix = expires_at;
+    } else if let Some(remaining) = merged.weekly_remaining_pct {
+        let expires_at = weekly_expiry(
+            Some(remaining),
+            merged.weekly_reset_unix,
+            merged.observed_unix,
+            weekly_ttl_secs,
+        );
+        if expires_at.is_some_and(|expires_at| now_unix >= expires_at) {
+            merged.weekly_remaining_pct = None;
+        }
+        merged.valid_until_unix = expires_at;
+    }
+
+    if let Some(window) = five_hour.filter(|window| window.observed_unix >= previous_observed) {
+        merged.five_hour_reset_unix = window.resets_at_unix;
+        merged.five_hour_exhausted = window.used_pct.is_some_and(|used| used >= 100);
+        merged.observed_unix = Some(merged.observed_unix.unwrap_or(0).max(window.observed_unix));
+        if merged.five_hour_exhausted
+            && five_hour_expiry(window.resets_at_unix, window.observed_unix)
+                .is_some_and(|expires_at| now_unix >= expires_at)
+        {
+            merged.five_hour_exhausted = false;
+        }
+        let five_hour_valid_until = merged
+            .five_hour_exhausted
+            .then(|| five_hour_expiry(window.resets_at_unix, window.observed_unix))
+            .flatten();
+        merged.valid_until_unix = min_option(merged.valid_until_unix, five_hour_valid_until);
+    } else if merged.five_hour_exhausted {
+        if let Some(observed_unix) = merged.observed_unix {
+            if five_hour_expiry(merged.five_hour_reset_unix, observed_unix)
+                .is_some_and(|expires_at| now_unix >= expires_at)
+            {
+                merged.five_hour_exhausted = false;
+            }
+        }
+    }
+
+    merged
+}
+
+fn weekly_expiry(
+    remaining_pct: Option<u8>,
+    resets_at_unix: Option<u64>,
+    observed_unix: Option<u64>,
+    weekly_ttl_secs: u64,
+) -> Option<u64> {
+    let ttl_expiry = observed_unix.map(|observed| observed.saturating_add(weekly_ttl_secs));
+    if matches!(remaining_pct, Some(remaining) if remaining < 10) {
+        resets_at_unix.or(ttl_expiry)
+    } else {
+        min_option(resets_at_unix, ttl_expiry)
+    }
+}
+
+fn five_hour_expiry(resets_at_unix: Option<u64>, observed_unix: u64) -> Option<u64> {
+    Some(resets_at_unix.unwrap_or_else(|| observed_unix.saturating_add(3_600)))
+}
+
+fn min_option(left: Option<u64>, right: Option<u64>) -> Option<u64> {
+    match (left, right) {
+        (Some(left), Some(right)) => Some(left.min(right)),
+        (Some(value), None) | (None, Some(value)) => Some(value),
+        (None, None) => None,
+    }
+}
+
+/// Returns observed weekly remaining after all active reservations for the same subscription.
+pub fn effective_weekly_remaining(
+    observed: &SubscriptionAvailability,
+    active: &[SubscriptionReservationRecord],
+) -> Option<u8> {
+    observed.weekly_remaining_pct.map(|remaining| {
+        let reserved: u16 = active
+            .iter()
+            .filter(|reservation| {
+                reservation.subscription == observed.subscription
+                    && reservation.released_seq.is_none()
+            })
+            .map(|reservation| u16::from(reservation.quota_pct))
+            .sum();
+        u16::from(remaining).saturating_sub(reserved).min(100) as u8
+    })
+}
+
+pub fn subscription_reservation_ok(
+    subscription: &str,
+    active: &[SubscriptionReservationRecord],
+    observed: &SubscriptionAvailability,
+    limit: u32,
+    quota_pct: u8,
+) -> Result<(), SubscriptionReservationError> {
+    let matching: Vec<_> = active
+        .iter()
+        .filter(|reservation| {
+            reservation.subscription == subscription && reservation.released_seq.is_none()
+        })
+        .collect();
+    let slots = matching
+        .iter()
+        .filter(|reservation| reservation.slot)
+        .count() as u32;
+    if slots >= limit {
+        return Err(SubscriptionReservationError::SlotsFull {
+            subscription: subscription.to_owned(),
+            limit,
+        });
+    }
+    if effective_weekly_remaining(observed, active)
+        .is_some_and(|remaining| remaining.saturating_sub(quota_pct) < 10)
+    {
+        return Err(SubscriptionReservationError::QuotaReservedBelowThreshold {
+            subscription: subscription.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+pub fn fallback_trace(
+    order: &[AgentModel],
+    resources: &ResourceFacts,
+    api_fallback: ApiFallback,
+    estimate: Units,
+) -> FallbackTrace {
+    let mut trace = FallbackTrace {
+        skipped: Vec::new(),
+        selected: None,
+        entered_api: false,
+        api_budget_remaining: Some(resources.api_budget_remaining),
+        api_estimate: Some(estimate),
+        refusal: None,
+    };
+
+    for agent_model in order {
+        if agent_model.harness == "pi" {
+            if api_fallback == ApiFallback::AllowedAfterSubscriptions
+                && resources.api_budget_remaining.0 > 0
+            {
+                trace.selected = Some(agent_model.clone());
+                trace.entered_api = true;
+            } else if resources.api_budget_remaining.0 == 0 {
+                trace.refusal = Some("API budget 不足".into());
+            } else {
+                trace.refusal = Some("pi 不可用".into());
+            }
+            return trace;
+        }
+
+        for subscription in resources
+            .subscriptions
+            .iter()
+            .filter(|subscription| &subscription.agent_model == agent_model)
+        {
+            let effective =
+                effective_weekly_remaining(subscription, &resources.subscription_reservations);
+            let mut availability = subscription.clone();
+            availability.weekly_remaining_pct = effective;
+            let decision = decide_availability(&availability);
+            if matches!(
+                decision,
+                AvailabilityDecision::Available | AvailabilityDecision::AvailableQuotaUnknown
+            ) {
+                trace.selected = Some(agent_model.clone());
+                return trace;
+            }
+            trace.skipped.push(FallbackSkipRecord {
+                agent_model: agent_model.clone(),
+                subscription: subscription.subscription.clone(),
+                decision,
+                effective_weekly_remaining_pct: effective,
+                reset_unix: subscription.weekly_reset_unix,
+            });
+        }
+    }
+
+    trace
 }
 
 #[cfg(test)]

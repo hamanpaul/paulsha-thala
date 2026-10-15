@@ -5,9 +5,14 @@ use std::io;
 use rusqlite::Connection;
 use thala_domain::job::JobRef;
 
-/// launch 準備時取得 UID 租約（§13.5；WP0b：no-op）。
-pub fn lease(job: &JobRef) -> io::Result<()> {
-    let _ = job;
+use crate::config::DaemonConfig;
+
+/// launch 準備時把 UID 租約結果落到 job 環境（§13.5）。
+///
+/// 租約在 launch 的 IMMEDIATE 交易內取得（§13.6 第 31 列，WP3）；此函式只把交易內已取得的
+/// 租約結果落到 job 環境（WP8）。WP0b：no-op。
+pub fn lease_apply(connection: &Connection, config: &DaemonConfig, job: &JobRef) -> io::Result<()> {
+    let _ = (connection, config, job);
     Ok(())
 }
 

@@ -1,6 +1,12 @@
 //! M4 CLI 子命令預切檔（規格 §13.3）。各包只改自己的子檔；`cli.rs` 只保留分派行。
 //!
-//! WP0b：子命令皆為 clap stub，執行時回「尚未實作」並以非零退出碼結束（退出碼 2，同參數錯誤類）。
+//! WP0b：所有子命令皆為 clap stub（`#[command(hide = true)]`），執行時回「尚未實作」並以退出碼 2 結束。
+//! 各包實作時取消隱藏。
+
+use std::collections::BTreeMap;
+
+use crate::cli::CliError;
+use crate::config::DaemonConfig;
 
 pub mod admin;
 pub mod budget;
@@ -17,29 +23,52 @@ pub mod volume;
 /// stub 子命令的回覆文字（CLI 錯誤訊息）。
 pub(crate) const NOT_IMPLEMENTED: &str = "尚未實作";
 
-/// M4 新增的頂層子命令（WP0b stub）。
+/// M4 新增的頂層子命令。每個變體包一個子檔的參數型別。
 #[derive(Debug, clap::Subcommand)]
 pub(crate) enum M4Command {
-    #[command(about = "初始化容器部署（尚未實作）")]
-    Setup,
-    #[command(about = "排空並暫停派工（尚未實作）")]
-    Drain,
-    #[command(about = "開放或關閉 intake（尚未實作）")]
-    Intake,
-    #[command(about = "release 管理（尚未實作）")]
-    Release,
-    #[command(about = "API budget 管理（尚未實作）")]
-    Budget,
-    #[command(about = "retention 與 log 管理（尚未實作）")]
-    Retention,
-    #[command(about = "forge 狀態（尚未實作）")]
-    Forge,
-    #[command(about = "容器健康判定（尚未實作）")]
-    Health,
-    #[command(about = "管理性檢查與修復（尚未實作）")]
-    Admin,
-    #[command(about = "volume 身分與還原（尚未實作）")]
-    Volume,
-    #[command(about = "還原備份（尚未實作）")]
-    Restore,
+    #[command(about = "初始化容器部署（尚未實作）", hide = true)]
+    Setup(setup::SetupArgs),
+    #[command(about = "排空並暫停派工（尚未實作）", hide = true)]
+    Drain(drain::DrainArgs),
+    #[command(about = "開放或關閉 intake（尚未實作）", hide = true)]
+    Intake(intake::IntakeArgs),
+    #[command(about = "release 管理（尚未實作）", hide = true)]
+    Release(release::ReleaseArgs),
+    #[command(about = "API budget 管理（尚未實作）", hide = true)]
+    Budget(budget::BudgetArgs),
+    #[command(about = "retention 與 log 管理（尚未實作）", hide = true)]
+    Retention(retention::RetentionArgs),
+    #[command(about = "forge 狀態（尚未實作）", hide = true)]
+    Forge(forge::ForgeArgs),
+    #[command(about = "容器健康判定（尚未實作）", hide = true)]
+    Health(health::HealthArgs),
+    #[command(about = "管理性檢查與修復（尚未實作）", hide = true)]
+    Admin(admin::AdminArgs),
+    #[command(about = "volume 身分與還原（尚未實作）", hide = true)]
+    Volume(volume::VolumeArgs),
+    #[command(about = "還原備份（尚未實作）", hide = true)]
+    Restore(restore::RestoreArgs),
+}
+
+impl M4Command {
+    /// 分派到各子檔的 `run`。新增子命令時只改這裡的一行與子檔本身。
+    pub(crate) fn run(
+        &self,
+        config: &DaemonConfig,
+        environment: &BTreeMap<String, String>,
+    ) -> Result<String, CliError> {
+        match self {
+            Self::Setup(args) => setup::run(args, config, environment),
+            Self::Drain(args) => drain::run(args, config, environment),
+            Self::Intake(args) => intake::run(args, config, environment),
+            Self::Release(args) => release::run(args, config, environment),
+            Self::Budget(args) => budget::run(args, config, environment),
+            Self::Retention(args) => retention::run(args, config, environment),
+            Self::Forge(args) => forge::run(args, config, environment),
+            Self::Health(args) => health::run(args, config, environment),
+            Self::Admin(args) => admin::run(args, config, environment),
+            Self::Volume(args) => volume::run(args, config, environment),
+            Self::Restore(args) => restore::run(args, config, environment),
+        }
+    }
 }

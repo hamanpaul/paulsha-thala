@@ -41,9 +41,11 @@ jobs:
           fi
       - name: Setup Rust
         run: |
-          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
-          rustup default stable
-          rustup target add x86_64-pc-windows-gnu
+          # 依 rust-toolchain.toml 鎖定版本安裝（明確版本，不依賴 rustup 讀檔行為）；不得使用 stable。
+          rustup toolchain install 1.96.1 --profile minimal --component rustfmt --component clippy --target x86_64-pc-windows-gnu
+          want="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+          got="$(rustc --version | cut -d' ' -f2)"
+          test "$want" = "1.96.1" && test "$got" = "$want" || { echo "toolchain 不一致：toolchain 檔 $want、rustc $got"; exit 1; }
           echo "RUSTUP_HOME=$(rustup show home)" >> "$GITHUB_ENV"
       - name: Install mingw (windows cross-check 需要 rusqlite bundled 的 C 編譯器)
         run: |
@@ -255,9 +257,13 @@ jobs:
             exit 1
           fi
       - name: Setup Rust
+        shell: pwsh
         run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
+          # 依 rust-toolchain.toml 鎖定版本安裝（明確版本）；不得使用 stable。
+          rustup toolchain install 1.96.1 --profile minimal --component rustfmt --component clippy --target x86_64-pc-windows-gnu
+          $want = (Select-String -Path rust-toolchain.toml -Pattern '^channel = "(.*)"').Matches[0].Groups[1].Value
+          $got = (rustc --version).Split(' ')[1]
+          if ($want -ne "1.96.1" -or $got -ne $want) { throw "toolchain 不一致：toolchain 檔 $want、rustc $got" }
       - name: PowerShell 版本 (>= 7.4)
         shell: pwsh
         run: |

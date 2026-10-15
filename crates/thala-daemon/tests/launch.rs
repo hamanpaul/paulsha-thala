@@ -755,6 +755,177 @@ fn s11_7_linux_launch_runs_fake_harness_with_prompt_stdin_and_absolute_argv_zero
 
 #[cfg(unix)]
 #[test]
+fn s9_6_prompt_file_matches_launch_record_skill_mount_and_materialized_skills() {
+    for usage_reporting in [false, true] {
+        assert_prompt_file_matches_launch_record(usage_reporting);
+    }
+}
+
+#[cfg(unix)]
+fn assert_prompt_file_matches_launch_record(usage_reporting: bool) {
+    use std::collections::BTreeMap;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use thala_domain::agent::{DiscoveryRecord, HarnessKind, LoginState, SkillSupport};
+    use thala_domain::ids::Seq;
+    use thala_domain::job::JobIsolation;
+    use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
+    use thala_testkit::builders::ClaimFactsBuilder;
+
+    let runtime = TestRuntime::new().unwrap();
+    let scenario = runtime
+        .write_scenario(&serde_json::json!({"paid_call": false}))
+        .unwrap();
+    let mut config = common::daemon_config(&runtime).unwrap();
+    let codex_table = config
+        .harness_tables
+        .iter_mut()
+        .find(|table| table.harness == HarnessKind::Codex)
+        .unwrap();
+    codex_table.skill_usage_reporting = usage_reporting;
+    common::launch::add_fake_harness_environment(
+        &mut config,
+        runtime.fake_harness_env("codex", &scenario).unwrap(),
+    );
+    let head = thala_git::cli::GitCli::open(runtime.repo_dir.clone())
+        .unwrap()
+        .head_commit(&runtime.repo_dir)
+        .unwrap()
+        .unwrap();
+
+    // Two skills in the fixture root, scanned and pinned into the claim so that the launch
+    // materializes both and the prompt must list them in scan order.
+    let skills_root = PathBuf::from(&config.paths.skills_root);
+    for name in ["alpha-skill", "beta-skill"] {
+        common::skills::create_skill(&skills_root, name).unwrap();
+    }
+    let scanned = thala_daemon::skills::scan_skill_root(
+        &skills_root,
+        Path::new(&config.paths.skill_cache_root),
+        Seq(0),
+    )
+    .unwrap();
+    let skill_digest = scanned.list_digest();
+
+    let mut facts = ClaimFactsBuilder::new("claim-launch-prompt-wiring").build();
+    facts.authorization.same_uid_opt_in = true;
+    facts.snapshots.insert(
+        SnapshotKind::SkillList,
+        Snapshot::new(
+            SnapshotKind::SkillList,
+            scanned.scanned_seq,
+            SnapshotBody::SkillList(scanned.clone()),
+        )
+        .unwrap(),
+    );
+    if let Some(plan) = facts.plan.as_mut() {
+        plan.skill_list_digest = skill_digest;
+        for stage in &mut plan.stages {
+            stage.required_skill_names.clear();
+            stage.required_skill_digests.clear();
+        }
+    }
+    for job in &mut facts.jobs {
+        job.input.skill_list_digest = skill_digest;
+    }
+    let model = facts
+        .authorization
+        .allowed_agent_models
+        .iter()
+        .find(|model| model.harness == "codex")
+        .unwrap()
+        .model
+        .clone();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let discovery = DiscoveryRecord {
+        harness: HarnessKind::Codex,
+        cli_present: true,
+        version: Some("fake-codex".into()),
+        available_models: vec![model],
+        login: LoginState::LoggedIn,
+        quota_readable: false,
+        skill_support: SkillSupport::MaterializedDirectory,
+        signals: Default::default(),
+        observed_unix: now.saturating_sub(60),
+        login_failure_valid_until_unix: None,
+    };
+    let connection = common::launch::open_test_store(&runtime).unwrap();
+    let job = common::launch::install_ready_builder_fixture(
+        &connection,
+        &mut facts,
+        head,
+        discovery.clone(),
+        None,
+    )
+    .unwrap();
+    let mut wrappers = Vec::new();
+    let mut doctor_entries = Vec::new();
+    let process_tree = common::launch::TestProcessTree::new();
+    let refresh = thala_daemon::launch::launch_ready_jobs(
+        &config,
+        &connection,
+        "ri-launch-prompt-wiring",
+        Some(JobIsolation::SameUidOptIn),
+        &BTreeMap::from([(HarnessKind::Codex, discovery)]),
+        &mut doctor_entries,
+        &mut wrappers,
+        &process_tree,
+    )
+    .unwrap();
+    assert!(refresh.is_empty());
+    assert_eq!(process_tree.spawn_count(), 1);
+
+    let runtime_dir = Path::new(&runtime.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    let launch: thala_domain::job::LaunchRecord =
+        thala_daemon::envelope_io::read_json(runtime_dir.join("launch.json")).unwrap();
+    let prompt = fs::read_to_string(runtime_dir.join("prompt.md")).unwrap();
+
+    // (1) reporting branch text follows the harness table flag.
+    if usage_reporting {
+        assert!(prompt.contains("須回報"), "{prompt}");
+        assert!(!prompt.contains("請勿加入"), "{prompt}");
+    } else {
+        assert!(prompt.contains("請勿加入"), "{prompt}");
+        assert!(!prompt.contains("須回報"), "{prompt}");
+    }
+
+    let skills = prompt
+        .split("\n# Skills\n")
+        .nth(1)
+        .and_then(|section| section.split("\n# Goal").next())
+        .expect("skills section");
+    // (2) the mount directory in the prompt is the launch record's skill mount.
+    assert!(
+        skills.contains(&format!("`{}`", launch.skill_mount)),
+        "{skills}"
+    );
+    // (3) listed name/digest pairs match the materialized skills in order.
+    let listed = skills
+        .split("本 job 可用的 skill（name、digest）：\n")
+        .nth(1)
+        .and_then(|section| section.split("使用回報：").next())
+        .expect("skill list block")
+        .lines()
+        .filter_map(|line| line.strip_prefix("- "))
+        .map(|entry| {
+            let (name, digest) = entry.rsplit_once(' ').expect("name and digest");
+            (name.to_owned(), digest.to_owned())
+        })
+        .collect::<Vec<_>>();
+    let expected = launch
+        .materialized_skills
+        .iter()
+        .map(|(name, digest)| (name.clone(), digest.to_string()))
+        .collect::<Vec<_>>();
+    assert_eq!(expected.len(), 2, "both fixture skills materialize");
+    assert_eq!(listed, expected);
+}
+
+#[cfg(unix)]
+#[test]
 fn m3_wp10_r2_planning_ready_job_launches_without_plan_with_spec_prompt() {
     use std::collections::BTreeMap;
     use std::thread;

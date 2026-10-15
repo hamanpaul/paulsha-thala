@@ -2012,8 +2012,28 @@ mod prompt_contract_tests {
             .expect("skills section");
         assert!(skills.contains(&format!("`{}`", skill_mount.to_string_lossy())));
         assert!(skills.contains("THALA_SKILLS_DIR"));
-        for (name, digest) in &materialized {
-            assert!(skills.contains(&format!("- {name} {digest}\n")), "{skills}");
+        let expected_block = materialized
+            .iter()
+            .map(|(name, digest)| format!("- {name} {digest}\n"))
+            .collect::<String>();
+        assert!(
+            skills.contains(&format!(
+                "本 job 可用的 skill（name、digest）：\n{expected_block}使用回報："
+            )),
+            "{skills}"
+        );
+        let listed_digests = materialized
+            .iter()
+            .map(|(_, digest)| digest.to_string())
+            .collect::<Vec<_>>();
+        for digest in &listed_digests {
+            assert_eq!(digest.len(), 64, "{skills}");
+            assert!(
+                digest
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+                "{skills}"
+            );
         }
         assert!(skills.contains("\"skill_usage_reported\": true"));
         assert!(skills.contains("\"used_skills\""));

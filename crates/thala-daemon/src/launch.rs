@@ -984,8 +984,10 @@ fn launch_one_inner(
         isolate_unlaunched(config, job, &[&runtime_dir, &job_home, &skill_mount])?;
         return Ok(());
     }
-    crate::uid_lease::lease(&job.r#ref)?;
-    crate::cred_grant::materialize(&job.r#ref)?;
+    // 租約在 begin_launch 的 IMMEDIATE 交易內取得（§13.6 第 31 列，WP3）；此行只把交易內已取得的
+    // 租約結果落到 job 環境（WP8）。
+    crate::uid_lease::lease_apply(connection, config, &job.r#ref)?;
+    crate::cred_grant::materialize(connection, config, &job.r#ref)?;
     crate::crash_point::crash_point(
         crate::crash_point::CrashPoint::LaunchAfterLaunchPendingRecorded,
     );

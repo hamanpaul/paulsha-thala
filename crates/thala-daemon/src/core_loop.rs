@@ -1229,7 +1229,9 @@ fn dispatch_ready(
     ready: &thala_domain::next_step::ReadyJob,
     now: u64,
 ) -> io::Result<()> {
-    crate::gates::dispatch_open(connection)?;
+    if !crate::gates::dispatch_open(connection)? {
+        return Ok(());
+    }
     // Same resolution as the daemon's launch (m3-wp10-r2-rulings): a planning ReadyJob without a
     // valid plan resolves to the bootstrap planner instead of failing the dispatch.
     let stage = thala_domain::next_step::stage_for_ready_job(facts, &ready.stage)
@@ -1454,6 +1456,12 @@ fn run_git_operation_with_state(
         }
         _ => return Ok(()),
     };
+    // M4 §13.5／D-27：ReleaseSwitch 期間不產生 git 效果。閘門必須在 intent 持久化之前檢查：
+    // 對帳路徑只觀察 ref、不重新執行 intent，且會在寬限期後把未執行的 intent 記成失敗；
+    // 閘門關閉時不寫 intent，下一輪 tick 由推導重新產生同一個 intent。
+    if !crate::gates::git_effects_open(connection)? {
+        return Ok(());
+    }
     if operation.kind == GitOperationKind::CreateCandidateRef {
         crate::crash_point::crash_point(
             crate::crash_point::CrashPoint::CoreCandidateAcceptedBeforeRefIntent,
@@ -1463,8 +1471,6 @@ fn run_git_operation_with_state(
         record_git_operation_requested(path, &operation.id, unix_now())?;
     }
     thala_store::write::insert_git_operation(connection, &operation).map_err(store_error)?;
-    // M4 §13.5／D-27：git 效果在 ReleaseSwitch 期間保留；intent 已持久化，閘門關閉時由對帳路徑稍後執行。
-    crate::gates::git_effects_open(connection)?;
     if let Ok(result) = git.execute(&operation) {
         if operation.kind == GitOperationKind::CreateCandidateRef
             && matches!(
@@ -5021,7 +5027,9 @@ mod cleanup {
             for operation in facts.git_operations.iter().filter(|operation| {
                 operation.kind == GitOperationKind::CreateCandidateRef && operation.result.is_none()
             }) {
-                crate::gates::git_effects_open(connection)?;
+                if !crate::gates::git_effects_open(connection)? {
+                    continue;
+                }
                 match git.execute(operation) {
                     Ok(result) => {
                         thala_store::write::record_git_operation_result(
@@ -5046,7 +5054,9 @@ mod cleanup {
         git: &mut GitCli,
         operation: GitOperation,
     ) -> io::Result<()> {
-        crate::gates::git_effects_open(connection)?;
+        if !crate::gates::git_effects_open(connection)? {
+            return Ok(());
+        }
         let attempted = git.execute(&operation);
         let target = operation
             .expected_target

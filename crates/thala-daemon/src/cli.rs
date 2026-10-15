@@ -141,7 +141,7 @@ struct OutputOptions {
 }
 
 #[derive(Debug)]
-enum CliError {
+pub(crate) enum CliError {
     Input(&'static str),
     Rejected(&'static str),
     Store,
@@ -313,7 +313,7 @@ fn handle_command(
                 }
             }
         }
-        Commands::M4(_) => Err(CliError::Input(crate::cli_m4::NOT_IMPLEMENTED)),
+        Commands::M4(command) => command.run(config, environment),
         Commands::Refresh {
             agents,
             skills,

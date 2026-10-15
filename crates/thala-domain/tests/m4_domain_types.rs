@@ -1151,7 +1151,7 @@ fn volume_set_verdict_covers_fresh_resume_ready_and_mismatch() {
             ]
             .map(|kind| (kind, None)),
             &empty,
-            false,
+            None,
             None
         ),
         VolumeSetVerdict::FreshInit
@@ -1160,16 +1160,21 @@ fn volume_set_verdict_covers_fresh_resume_ready_and_mismatch() {
     partial.pop();
     partial.push((VolumeKind::Releases, None));
     assert_eq!(
-        volume_set_verdict(&partial, &empty, false, None),
+        volume_set_verdict(&partial, &empty, None, None),
         VolumeSetVerdict::ResumeInit { key: key.clone() }
     );
     let complete = volume_records(&key, VolumeSetStateKind::Complete);
     assert_eq!(
-        volume_set_verdict(&complete, &empty, true, Some(&key)),
+        volume_set_verdict(&complete, &empty, Some(5), Some(&key)),
         VolumeSetVerdict::Ready
     );
     assert!(matches!(
-        volume_set_verdict(&complete, &empty, true, Some(&VolumeSetKey("other".into()))),
+        volume_set_verdict(
+            &complete,
+            &empty,
+            Some(5),
+            Some(&VolumeSetKey("other".into()))
+        ),
         VolumeSetVerdict::Refuse { .. }
     ));
 }
@@ -1182,7 +1187,7 @@ fn volume_set_verdict_refuses_complete_without_db_identity_and_nonempty_missing_
     let empty = empty_volumes();
 
     assert!(matches!(
-        volume_set_verdict(&complete, &empty, false, None),
+        volume_set_verdict(&complete, &empty, None, None),
         VolumeSetVerdict::Refuse { .. }
     ));
 
@@ -1197,14 +1202,52 @@ fn volume_set_verdict_refuses_complete_without_db_identity_and_nonempty_missing_
         *value = true;
     }
     assert!(matches!(
-        volume_set_verdict(&missing_record, &nonempty, false, None),
+        volume_set_verdict(&missing_record, &nonempty, None, None),
         VolumeSetVerdict::Refuse { .. }
     ));
 
     assert!(matches!(
-        volume_set_verdict(&initializing, &empty_volumes(), true, None),
+        volume_set_verdict(&initializing, &empty_volumes(), Some(1), None),
         VolumeSetVerdict::Refuse { .. }
     ));
+}
+
+#[test]
+fn volume_set_verdict_resumes_init_after_core_init_crash_at_user_version_zero() {
+    let key = VolumeSetKey("same-key".into());
+    let initializing = volume_records(&key, VolumeSetStateKind::Initializing);
+
+    assert_eq!(
+        volume_set_verdict(&initializing, &empty_volumes(), Some(0), None),
+        VolumeSetVerdict::ResumeInit { key }
+    );
+}
+
+#[test]
+fn volume_set_verdict_refuses_nonzero_user_version_without_db_identity() {
+    let key = VolumeSetKey("same-key".into());
+    let initializing = volume_records(&key, VolumeSetStateKind::Initializing);
+
+    assert!(matches!(
+        volume_set_verdict(&initializing, &empty_volumes(), Some(1), None),
+        VolumeSetVerdict::Refuse { .. }
+    ));
+}
+
+#[test]
+fn volume_set_verdict_starts_fresh_init_when_db_is_absent() {
+    let no_records = [
+        VolumeKind::State,
+        VolumeKind::Git,
+        VolumeKind::Claim,
+        VolumeKind::Releases,
+    ]
+    .map(|kind| (kind, None));
+
+    assert_eq!(
+        volume_set_verdict(&no_records, &empty_volumes(), None, None),
+        VolumeSetVerdict::FreshInit
+    );
 }
 
 #[test]
@@ -1606,6 +1649,6 @@ proptest! {
         let other = VolumeSetKey(other);
         prop_assume!(other != key);
         let records = volume_records(&key, VolumeSetStateKind::Complete);
-        prop_assert!(matches!(volume_set_verdict(&records, &empty_volumes(), true, Some(&other)), VolumeSetVerdict::Refuse { .. }), "database identity mismatch must refuse");
+        prop_assert!(matches!(volume_set_verdict(&records, &empty_volumes(), Some(1), Some(&other)), VolumeSetVerdict::Refuse { .. }), "database identity mismatch must refuse");
     }
 }

@@ -420,7 +420,7 @@ pub enum VolumeSetVerdict {
 pub fn volume_set_verdict(
     files: &[(crate::projection::VolumeKind, Option<VolumeSetRecord>)],
     volume_nonempty: &[(crate::projection::VolumeKind, bool)],
-    db_present: bool,
+    db_user_version: Option<u32>,
     db_key: Option<&VolumeSetKey>,
 ) -> VolumeSetVerdict {
     use crate::projection::VolumeKind::{Claim, Git, Releases, State};
@@ -443,7 +443,9 @@ pub fn volume_set_verdict(
         .filter_map(|(_, record)| record.as_ref())
         .collect();
     if records.is_empty() {
-        if !db_present && db_key.is_none() && volume_nonempty.iter().all(|(_, nonempty)| !nonempty)
+        if db_user_version.is_none()
+            && db_key.is_none()
+            && volume_nonempty.iter().all(|(_, nonempty)| !nonempty)
         {
             return VolumeSetVerdict::FreshInit;
         }
@@ -472,7 +474,7 @@ pub fn volume_set_verdict(
     if records
         .iter()
         .any(|record| record.state == VolumeSetStateKind::Complete)
-        && (!db_present || db_key != Some(&key))
+        && (matches!(db_user_version, None | Some(0)) || db_key != Some(&key))
     {
         return VolumeSetVerdict::Refuse {
             detail: "complete_volume_set_without_db_identity".into(),
@@ -482,17 +484,17 @@ pub fn volume_set_verdict(
         .iter()
         .all(|record| record.state == VolumeSetStateKind::Complete)
         && records.len() == expected.len()
-        && db_present
+        && db_user_version.is_some_and(|version| version >= 1)
         && db_key == Some(&key)
     {
         return VolumeSetVerdict::Ready;
     }
-    if db_present && db_key.is_none() {
+    if db_user_version.is_some_and(|version| version >= 1) && db_key.is_none() {
         return VolumeSetVerdict::Refuse {
             detail: "database_volume_set_key_missing".into(),
         };
     }
-    if (!db_present || db_key.is_some())
+    if (matches!(db_user_version, None | Some(0)) || db_key.is_some())
         && (db_key.is_some_and(|db| db == &key)
             || (db_key.is_none()
                 && records

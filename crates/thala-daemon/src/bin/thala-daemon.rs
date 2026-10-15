@@ -251,7 +251,23 @@ fn run_daemon() -> io::Result<()> {
     };
     let runtime_instance_id_present =
         std::env::var_os("THALA_RUNTIME_INSTANCE_ID").is_some_and(|value| !value.is_empty());
-    thala_daemon::container::preflight(&config, runtime_instance_id_present)?;
+    let mut startup_doctor_entries = Vec::new();
+    if let Err(error) = thala_daemon::container::preflight(&config, runtime_instance_id_present) {
+        startup_doctor_entries.push(thala_domain::projection::DoctorEntry {
+            kind: thala_domain::projection::DoctorKind::UidSeparationUnavailable,
+            claim: None,
+            job: None,
+            detail: format!("container preflight failed: {error}"),
+        });
+        if ensure_state_directory(Path::new(&config.paths.state_dir)).is_ok() {
+            if let Err(write_error) =
+                write_daemon_doctor(&config.paths.state_dir, &startup_doctor_entries)
+            {
+                eprintln!("container preflight doctor write failed: {write_error}");
+            }
+        }
+        return Err(error);
+    }
     let deadlines = DaemonDeadlines::for_config(&config)?;
 
     ensure_state_directory(Path::new(&config.paths.state_dir))?;
@@ -277,8 +293,6 @@ fn run_daemon() -> io::Result<()> {
     thala_daemon::cred::initial_sync()?;
     thala_daemon::uid_lease::reconcile(&connection)?;
     thala_daemon::gates::load(&connection)?;
-    let mut startup_doctor_entries = Vec::new();
-
     let (instance_source, epoch) = runtime_epoch()?;
     let previous = load_runtime_instance(&connection).map_err(store_io)?;
     let mut runtime_instance = previous.clone();

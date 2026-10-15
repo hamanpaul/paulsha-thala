@@ -60,7 +60,8 @@ def main() -> int:
         "job_git_identity": ["Thala Agent", "agent@localhost"],
         "powershell_bin": "/usr/bin/pwsh",
         "inherited_env": {
-            "PATH": "/opt/harness/bin:/opt/node/bin:/opt/rust/cargo/bin:/opt/thala/bin:/usr/local/bin:/usr/bin:/bin"
+            "PATH": "/opt/harness/bin:/opt/node/bin:/opt/rust/cargo/bin:/opt/thala/bin:/usr/local/bin:/usr/bin:/bin",
+            "RUSTUP_HOME": "/opt/rust/rustup",
         },
         "toolchain_executables": {
             "cargo": "/opt/rust/cargo/bin/cargo",

@@ -1,15 +1,16 @@
 //! 容器模式的啟動檢查與 docker API 週期探測（規格 §5.2 第 2 步、D-12）。
 
 use crate::config::{DaemonConfig, DeploymentKind};
+use rusqlite::Connection;
 use std::io;
 use std::sync::OnceLock;
 
-#[cfg(target_os = "linux")]
-use std::net::ToSocketAddrs;
 #[cfg(any(target_os = "linux", test))]
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 #[cfg(any(target_os = "linux", test))]
 use std::time::Duration;
+#[cfg(target_os = "linux")]
+use std::time::Instant;
 
 static ACTIVE_CONFIG: OnceLock<DaemonConfig> = OnceLock::new();
 
@@ -25,6 +26,10 @@ const CAPABILITY_KILL: u64 = 1 << 5;
 const CAPABILITY_SETGID: u64 = 1 << 6;
 #[cfg(any(target_os = "linux", test))]
 const CAPABILITY_SETUID: u64 = 1 << 7;
+#[cfg(target_os = "linux")]
+const PROBE_DEADLINE: Duration = Duration::from_secs(3);
+#[cfg(target_os = "linux")]
+const CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
 
 #[cfg(any(target_os = "linux", test))]
 fn required_capability_mask() -> u64 {
@@ -93,14 +98,6 @@ pub fn preflight(config: &DaemonConfig, runtime_instance_id_present: bool) -> io
         if let Err(error) = preflight_linux(config, runtime_instance_id_present) {
             let detail = error.to_string();
             eprintln!("container preflight failed: {detail}");
-            let kind = if detail.contains("Docker API") || detail.contains("docker.sock") {
-                "docker_api_reachable"
-            } else {
-                "uid_separation_unavailable"
-            };
-            if let Err(write_error) = record_preflight_doctor(config, kind, &detail) {
-                eprintln!("container preflight doctor write failed: {write_error}");
-            }
             return Err(error);
         }
         Ok(())
@@ -116,7 +113,7 @@ pub fn preflight(config: &DaemonConfig, runtime_instance_id_present: bool) -> io
 }
 
 /// Periodic Docker API probe called from `schedule::tick`.
-pub fn probe_tick() -> io::Result<()> {
+pub fn probe_tick(connection: &Connection) -> io::Result<()> {
     let Some(config) = ACTIVE_CONFIG.get() else {
         return Ok(());
     };
@@ -125,10 +122,14 @@ pub fn probe_tick() -> io::Result<()> {
     }
     #[cfg(target_os = "linux")]
     {
-        probe_tick_linux(config)
+        if let Err(error) = probe_tick_linux(connection, config) {
+            eprintln!("Docker API probe failed: {error}");
+        }
+        Ok(())
     }
     #[cfg(not(target_os = "linux"))]
     {
+        let _ = connection;
         Ok(())
     }
 }
@@ -179,8 +180,7 @@ fn preflight_linux(
             "THALA_RUNTIME_INSTANCE_ID was not injected by thala-init",
         ));
     }
-    let docker_api_reachable = docker_api_reachable()?;
-    record_docker_api_doctor(config, docker_api_reachable)?;
+    let docker_api_reachable = run_bounded_probe(docker_api_reachable, PROBE_DEADLINE)?;
     if docker_api_reachable && !config.docker_api_reachable_ack {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -192,6 +192,7 @@ fn preflight_linux(
 
 #[cfg(target_os = "linux")]
 fn docker_api_reachable() -> io::Result<bool> {
+    let deadline = Instant::now() + PROBE_DEADLINE;
     for socket in ["/var/run/docker.sock", "/run/docker.sock"] {
         if path_exists(socket)? {
             return Ok(true);
@@ -199,17 +200,90 @@ fn docker_api_reachable() -> io::Result<bool> {
     }
     let routes = std::fs::read_to_string("/proc/net/route")
         .map_err(|error| with_context(error, "cannot read /proc/net/route"))?;
-    let mut targets = default_route_gateways(&routes);
-    if let Ok(addresses) = ("host.docker.internal", 0).to_socket_addrs() {
-        for address in addresses {
-            if !targets.contains(&address.ip()) {
-                targets.push(address.ip());
-            }
+    let gateways = default_route_gateways(&routes);
+    if tcp_targets_reachable(&gateways, deadline)? {
+        return Ok(true);
+    }
+    let addresses = resolve_host_docker_internal(deadline)?;
+    if tcp_targets_reachable(&addresses, deadline)? {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_host_docker_internal(deadline: Instant) -> io::Result<Vec<IpAddr>> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    if Instant::now() >= deadline {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "Docker API probe exceeded its deadline before DNS resolution",
+        ));
+    }
+    let mut child = Command::new("/usr/bin/getent")
+        .args(["ahosts", "host.docker.internal"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("getent stdout was not piped"))?;
+    let reader = std::thread::spawn(move || {
+        let mut output = String::new();
+        stdout.read_to_string(&mut output).map(|_| output)
+    });
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = reader.join();
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Docker API probe DNS resolution exceeded its deadline",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let output = reader
+        .join()
+        .map_err(|_| io::Error::other("getent output reader panicked"))??;
+    if !status.success() {
+        return Ok(Vec::new());
+    }
+    let mut addresses = Vec::new();
+    for address in output
+        .lines()
+        .filter_map(|line| line.split_ascii_whitespace().next())
+        .filter_map(|value| value.parse::<IpAddr>().ok())
+    {
+        if !addresses.contains(&address) {
+            addresses.push(address);
         }
     }
+    Ok(addresses)
+}
+
+#[cfg(target_os = "linux")]
+fn tcp_targets_reachable(targets: &[IpAddr], deadline: Instant) -> io::Result<bool> {
     for target in targets {
         for port in [2375, 2376] {
-            if tcp_probe(SocketAddr::new(target, port), Duration::from_secs(1)) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Docker API probe exceeded its deadline during TCP checks",
+                ));
+            }
+            if tcp_probe(
+                SocketAddr::new(*target, port),
+                remaining.min(CONNECT_TIMEOUT),
+            ) {
                 return Ok(true);
             }
         }
@@ -218,16 +292,51 @@ fn docker_api_reachable() -> io::Result<bool> {
 }
 
 #[cfg(target_os = "linux")]
-#[derive(Default)]
-struct ProbeState {
-    last_probe: Option<std::time::Instant>,
-    unavailable_count: u8,
+fn run_bounded_probe<F>(probe: F, timeout: Duration) -> io::Result<bool>
+where
+    F: FnOnce() -> io::Result<bool> + Send + 'static,
+{
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("thala-docker-probe-preflight".to_owned())
+        .spawn(move || {
+            let _ = sender.send(probe());
+        })?;
+    receiver
+        .recv_timeout(timeout)
+        .map_err(|error| match error {
+            std::sync::mpsc::RecvTimeoutError::Timeout => io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Docker API probe exceeded its deadline",
+            ),
+            std::sync::mpsc::RecvTimeoutError::Disconnected => {
+                io::Error::other("Docker API probe worker stopped without a result")
+            }
+        })?
 }
 
 #[cfg(target_os = "linux")]
-fn probe_tick_linux(config: &crate::config::DaemonConfig) -> io::Result<()> {
+#[derive(Default)]
+struct ProbeState {
+    last_probe: Option<Instant>,
+    unavailable_count: u8,
+    reachable: Option<bool>,
+    pending: Option<PendingProbe>,
+}
+
+#[cfg(target_os = "linux")]
+struct PendingProbe {
+    started: Instant,
+    receiver: std::sync::mpsc::Receiver<io::Result<bool>>,
+    deadline_reported: bool,
+}
+
+#[cfg(target_os = "linux")]
+fn probe_tick_linux(
+    connection: &Connection,
+    config: &crate::config::DaemonConfig,
+) -> io::Result<()> {
     use std::sync::{Mutex, OnceLock};
-    use std::time::Instant;
 
     static PROBE_STATE: OnceLock<Mutex<ProbeState>> = OnceLock::new();
     let probe_state = PROBE_STATE.get_or_init(|| Mutex::new(ProbeState::default()));
@@ -235,41 +344,78 @@ fn probe_tick_linux(config: &crate::config::DaemonConfig) -> io::Result<()> {
         .lock()
         .map_err(|_| io::Error::other("Docker API probe state lock is poisoned"))?;
     let now = Instant::now();
-    if state.last_probe.is_some_and(|last| {
-        now.saturating_duration_since(last) < Duration::from_secs(config.docker_probe_secs)
-    }) {
-        return Ok(());
+    let mut completed = None;
+    if let Some(pending) = state.pending.as_mut() {
+        match pending.receiver.try_recv() {
+            Ok(result) => {
+                completed = Some(result);
+                state.pending = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                state.pending = None;
+                eprintln!("Docker API probe worker exited without a result");
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty)
+                if now.saturating_duration_since(pending.started) >= PROBE_DEADLINE
+                    && !pending.deadline_reported =>
+            {
+                pending.deadline_reported = true;
+                eprintln!("Docker API probe exceeded its deadline");
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
     }
-    state.last_probe = Some(now);
-    let reachable = docker_api_reachable()?;
-    if reachable {
-        state.unavailable_count = 0;
-    } else {
-        state.unavailable_count = state.unavailable_count.saturating_add(1).min(2);
+    let mut gate_value = None;
+    if let Some(result) = completed {
+        match result {
+            Ok(reachable) => {
+                let status_changed = state.reachable != Some(reachable);
+                state.reachable = Some(reachable);
+                if reachable {
+                    state.unavailable_count = 0;
+                } else {
+                    state.unavailable_count = state.unavailable_count.saturating_add(1).min(2);
+                }
+                gate_value = if config.docker_api_reachable_ack {
+                    Some(false)
+                } else if reachable {
+                    Some(true)
+                } else if state.unavailable_count >= 2 {
+                    Some(false)
+                } else {
+                    None
+                };
+                if config.docker_api_reachable_ack && reachable && status_changed {
+                    eprintln!("Docker API is reachable and explicitly acknowledged");
+                }
+            }
+            Err(error) => eprintln!("Docker API probe failed: {error}"),
+        }
     }
-    let should_close_gate = state.unavailable_count >= 2;
-    drop(state);
+    if state.pending.is_none()
+        && state.last_probe.map_or(true, |last| {
+            now.saturating_duration_since(last) >= Duration::from_secs(config.docker_probe_secs)
+        })
+    {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("thala-docker-probe".to_owned())
+            .spawn(move || {
+                let _ = sender.send(docker_api_reachable());
+            })?;
+        state.last_probe = Some(now);
+        state.pending = Some(PendingProbe {
+            started: now,
+            receiver,
+            deadline_reported: false,
+        });
+    }
 
-    if config.docker_api_reachable_ack {
-        let connection = open_gate_connection(config)?;
-        crate::gates::set_gate(&connection, "DockerApiReachable", false)?;
-        record_docker_api_doctor(config, reachable)?;
-    } else if reachable {
-        let connection = open_gate_connection(config)?;
-        crate::gates::set_gate(&connection, "DockerApiReachable", true)?;
-        record_docker_api_doctor(config, true)?;
-    } else if should_close_gate {
-        let connection = open_gate_connection(config)?;
-        crate::gates::set_gate(&connection, "DockerApiReachable", false)?;
-        record_docker_api_doctor(config, false)?;
+    drop(state);
+    if let Some(value) = gate_value {
+        crate::gates::set_gate(connection, "DockerApiReachable", value)?;
     }
     Ok(())
-}
-
-#[cfg(target_os = "linux")]
-fn open_gate_connection(config: &crate::config::DaemonConfig) -> io::Result<rusqlite::Connection> {
-    thala_store::connection::open_path(std::path::Path::new(&config.paths.state_db))
-        .map_err(|error| io::Error::other(error.to_string()))
 }
 
 #[cfg(target_os = "linux")]
@@ -370,59 +516,6 @@ fn path_exists(path: &str) -> io::Result<bool> {
 }
 
 #[cfg(target_os = "linux")]
-fn record_preflight_doctor(
-    config: &crate::config::DaemonConfig,
-    kind: &str,
-    detail: &str,
-) -> io::Result<()> {
-    if !std::path::Path::new(&config.paths.state_db).exists() {
-        return Ok(());
-    }
-    write_doctor_entry(
-        config,
-        kind,
-        Some(&format!("container preflight: {detail}")),
-    )
-}
-
-#[cfg(target_os = "linux")]
-fn record_docker_api_doctor(
-    config: &crate::config::DaemonConfig,
-    reachable: bool,
-) -> io::Result<()> {
-    if !std::path::Path::new(&config.paths.state_db).exists() {
-        return Ok(());
-    }
-    let detail = "Docker API 可連；先 drain 或 down --crash，再關閉 host 端監聽";
-    write_doctor_entry(config, "docker_api_reachable", reachable.then_some(detail))
-}
-
-#[cfg(target_os = "linux")]
-fn write_doctor_entry(
-    config: &crate::config::DaemonConfig,
-    kind: &str,
-    detail: Option<&str>,
-) -> io::Result<()> {
-    let path = std::path::Path::new(&config.paths.state_dir).join("daemon-doctor.json");
-    let mut entries = if path.exists() {
-        serde_json::from_slice::<Vec<serde_json::Value>>(&std::fs::read(&path)?)
-            .map_err(|error| invalid_data(format!("daemon-doctor.json is invalid: {error}")))?
-    } else {
-        Vec::new()
-    };
-    entries.retain(|entry| entry.get("kind").and_then(serde_json::Value::as_str) != Some(kind));
-    if let Some(detail) = detail {
-        entries.push(serde_json::json!({
-            "kind": kind,
-            "claim": null,
-            "job": null,
-            "detail": detail,
-        }));
-    }
-    crate::envelope_io::write_json_atomic(&path, &entries)
-}
-
-#[cfg(target_os = "linux")]
 fn invalid_input(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }
@@ -471,5 +564,20 @@ mod tests {
         let accept = thread::spawn(move || listener.accept().unwrap());
         assert!(tcp_probe(address, Duration::from_secs(1)));
         let _ = accept.join().unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn s17c_6_slow_dns_worker_does_not_block_probe_caller() {
+        let started = Instant::now();
+        let result = run_bounded_probe(
+            || {
+                thread::sleep(Duration::from_millis(250));
+                Ok(true)
+            },
+            Duration::from_millis(5),
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_millis(150));
     }
 }

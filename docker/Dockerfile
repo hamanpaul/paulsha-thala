@@ -4,6 +4,7 @@ ARG UBUNTU_VERSION=24.04
 ARG UBUNTU_DIGEST=sha256:534baea6a22c03a63003dbc8dbe78fe34bc0d7e595d9a9dc9834884ff530eb55
 ARG UBUNTU_SNAPSHOT=20260113T000000Z
 ARG RUST_VERSION=1.96.1
+ARG RUST_DIGEST=sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663
 ARG NODE_VERSION=22.20.0
 ARG NODE_LINUX_X64_SHA256=00bbd05e306ea68b6e13e17360d0e2f680b493ef95f2fea1c4296ff7437530bc
 ARG CODEX_VERSION=0.162.1
@@ -16,7 +17,7 @@ ARG THALA_BUILD_SOURCE_TREE=unknown
 ARG THALA_FAKE_HARNESSES=0
 ARG THALA_TEST_SUPPORT=0
 
-FROM --platform=linux/amd64 rust:${RUST_VERSION}-bookworm AS builder
+FROM --platform=linux/amd64 rust:${RUST_VERSION}-bookworm@${RUST_DIGEST} AS builder
 ARG THALA_BUILD_SOURCE_TREE
 WORKDIR /workspace
 COPY . .
@@ -26,7 +27,7 @@ RUN THALA_BUILD_SOURCE_TREE="$THALA_BUILD_SOURCE_TREE" cargo build --release --l
 
 # This stage is deliberately separate: its test-support binaries never enter
 # prod or ci-release. ci-release only copies the fake harness executable.
-FROM --platform=linux/amd64 rust:${RUST_VERSION}-bookworm AS test-builder
+FROM --platform=linux/amd64 rust:${RUST_VERSION}-bookworm@${RUST_DIGEST} AS test-builder
 ARG THALA_BUILD_SOURCE_TREE
 WORKDIR /workspace
 COPY . .
@@ -56,18 +57,18 @@ LABEL org.opencontainers.image.revision="${THALA_BUILD_SOURCE_TREE}" \
 ENV PATH=/opt/harness/bin:/opt/node/bin:/opt/rust/cargo/bin:/opt/thala/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     RUSTUP_HOME=/opt/rust/rustup \
     CARGO_HOME=/opt/rust/cargo \
-    THALA_CONFIG=/etc/thala/daemon.json \
-    THALA_BUILD_SOURCE_TREE=${THALA_BUILD_SOURCE_TREE} \
-    THALA_CODEX_VERSION=${CODEX_VERSION} \
-    THALA_CLAUDE_VERSION=${CLAUDE_VERSION} \
-    THALA_AGY_VERSION=${AGY_VERSION} \
-    THALA_GH_VERSION=${GH_VERSION} \
-    THALA_NODE_VERSION=${NODE_VERSION}
+    THALA_BUILD_SOURCE_TREE=${THALA_BUILD_SOURCE_TREE}
+# The base image has no CA bundle. Bootstrap it from the current Ubuntu archive
+# before switching the package sources to the pinned HTTPS snapshot.
 RUN set -eux; \
-    sed -i "s|http://archive.ubuntu.com/ubuntu/|http://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT}/|g; s|https://archive.ubuntu.com/ubuntu/|http://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT}/|g; s|http://security.ubuntu.com/ubuntu/|http://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT}/|g; s|https://security.ubuntu.com/ubuntu/|http://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT}/|g" /etc/apt/sources.list.d/ubuntu.sources; \
+    apt-get update; \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates; \
+    rm -rf /var/lib/apt/lists/*
+RUN set -eux; \
+    sed -i "s|http://archive.ubuntu.com/ubuntu/|https://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT}/|g; s|https://archive.ubuntu.com/ubuntu/|https://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT}/|g; s|http://security.ubuntu.com/ubuntu/|https://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT}/|g; s|https://security.ubuntu.com/ubuntu/|https://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT}/|g" /etc/apt/sources.list.d/ubuntu.sources; \
     printf 'Acquire::Check-Valid-Until "false";\n' > /etc/apt/apt.conf.d/99snapshot; \
     apt-get update; \
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates coreutils curl git passwd procps python3 tini xz-utils; \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends coreutils curl git libc-bin passwd procps python3 tini xz-utils; \
     rm -rf /var/lib/apt/lists/*; \
     mkdir -p /opt/node /opt/rust /opt/thala/bin /opt/harness/bin /opt/harness/libexec /usr/share/thala/harness /etc/thala /state /git /claim /releases /skills /run/thala /run/thala-cred-src; \
     curl --fail --location --silent --show-error "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz" --output /tmp/node.tar.xz; \
@@ -86,20 +87,21 @@ COPY docker/create-accounts.py /usr/share/thala/create-accounts.py
 COPY docker/versions.env /usr/share/thala/versions.env
 COPY docker/generate-default-config.py /usr/share/thala/generate-default-config.py
 COPY docker/generate-harness-versions.py /usr/share/thala/generate-harness-versions.py
-COPY docker/ci-harness-shim /usr/share/thala/ci-harness-shim
+COPY docker/generate-ci-harness-wrappers.py /usr/share/thala/generate-ci-harness-wrappers.py
 COPY docker/ci-fake-gh /usr/share/thala/ci-fake-gh
 COPY crates/thala-daemon/harness/codex.json /usr/share/thala/harness/codex.json
 COPY crates/thala-daemon/harness/claude.json /usr/share/thala/harness/claude.json
 COPY crates/thala-daemon/harness/agy.json /usr/share/thala/harness/agy.json
 RUN set -eux; \
     chmod -R a-w /opt/rust/rustup /opt/rust/cargo; \
+    THALA_CORE_UID="$(python3 /usr/share/thala/create-accounts.py --print-core-uid)"; \
     python3 /usr/share/thala/create-accounts.py; \
     chown "${THALA_CORE_UID}:${THALA_CORE_UID}" /state; chmod 0700 /state; \
     chmod 0755 /git /claim /releases /skills /run/thala /run/thala-cred-src; \
     python3 /usr/share/thala/generate-default-config.py /usr/share/thala/harness /opt/thala/daemon.default.json; \
     ln -sf /opt/thala/daemon.default.json /etc/thala/daemon.json; \
     chmod 0444 /opt/thala/daemon.default.json /usr/share/thala/uids.env /usr/share/thala/versions.env; \
-    chmod 0555 /usr/share/thala/ci-harness-shim /usr/share/thala/ci-fake-gh; \
+    chmod 0555 /usr/share/thala/ci-fake-gh; \
     chmod -R a-w /usr/share/thala
 
 FROM runtime-base AS real-harness
@@ -162,7 +164,7 @@ COPY --from=builder /workspace/target/release/thala-core /opt/thala/bin/thala-co
 COPY --from=builder /workspace/target/release/thala /opt/thala/bin/thala
 COPY --from=test-builder /workspace/target/test-support/release/thala-fake-harness /opt/harness/libexec/thala-fake-harness
 RUN set -eux; \
-    for harness in codex claude agy pi; do ln -s /usr/share/thala/ci-harness-shim "/opt/harness/bin/${harness}"; done; \
+    python3 /usr/share/thala/generate-ci-harness-wrappers.py --versions-env /usr/share/thala/versions.env --bin-dir /opt/harness/bin; \
     ln -s /usr/share/thala/ci-fake-gh /opt/harness/bin/gh; \
     chmod 0555 /opt/thala/bin/* /opt/harness/libexec/*; \
     python3 /usr/share/thala/generate-harness-versions.py --versions-env /usr/share/thala/versions.env --bin-dir /opt/harness/bin --output /opt/thala/harness-versions.json; \
@@ -182,7 +184,7 @@ COPY --from=test-builder /workspace/target/test-support/release/thala-core /opt/
 COPY --from=test-builder /workspace/target/test-support/release/thala /opt/thala/bin/thala
 COPY --from=test-builder /workspace/target/test-support/release/thala-fake-harness /opt/harness/libexec/thala-fake-harness
 RUN set -eux; \
-    for harness in codex claude agy pi; do ln -s /usr/share/thala/ci-harness-shim "/opt/harness/bin/${harness}"; done; \
+    python3 /usr/share/thala/generate-ci-harness-wrappers.py --versions-env /usr/share/thala/versions.env --bin-dir /opt/harness/bin; \
     ln -s /usr/share/thala/ci-fake-gh /opt/harness/bin/gh; \
     chmod 0555 /opt/thala/bin/* /opt/harness/libexec/*; \
     python3 /usr/share/thala/generate-harness-versions.py --versions-env /usr/share/thala/versions.env --bin-dir /opt/harness/bin --output /opt/thala/harness-versions.json; \

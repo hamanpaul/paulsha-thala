@@ -119,3 +119,248 @@ fn s17c_1_versions_env_pins_requested_toolchain_and_harness_versions() {
         assert_eq!(values.get(key), Some(&value), "{key}");
     }
 }
+
+#[test]
+fn s17c_1_dockerfile_arg_defaults_match_versions_env() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let values = std::fs::read_to_string(root.join("docker/versions.env"))
+        .expect("read versions.env")
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .map(|(key, value)| (key.trim().to_owned(), value.trim().to_owned()))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let dockerfile =
+        std::fs::read_to_string(root.join("docker/Dockerfile")).expect("read Dockerfile");
+
+    for key in [
+        "UBUNTU_VERSION",
+        "UBUNTU_DIGEST",
+        "UBUNTU_SNAPSHOT",
+        "RUST_VERSION",
+        "RUST_DIGEST",
+        "NODE_VERSION",
+        "NODE_LINUX_X64_SHA256",
+        "CODEX_VERSION",
+        "CLAUDE_VERSION",
+        "AGY_VERSION",
+        "GH_VERSION",
+        "GH_LINUX_AMD64_SHA256",
+        "GIT_MIN_VERSION",
+    ] {
+        let expected = values
+            .get(key)
+            .unwrap_or_else(|| panic!("versions.env is missing {key}"));
+        let prefix = format!("ARG {key}=");
+        let default = dockerfile
+            .lines()
+            .find_map(|line| line.strip_prefix(&prefix))
+            .unwrap_or_else(|| panic!("Dockerfile is missing default for {key}"));
+        assert_eq!(
+            default, expected,
+            "Dockerfile ARG {key} drifted from versions.env"
+        );
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn s17c_1_generated_default_config_keeps_rustup_home_in_job_environment() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let temp = std::env::temp_dir().join(format!(
+        "thala-default-config-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let harness_dir = temp.join("harness");
+    std::fs::create_dir_all(&harness_dir).unwrap();
+    for name in ["codex", "claude", "agy"] {
+        std::fs::write(harness_dir.join(format!("{name}.json")), "{}\n").unwrap();
+    }
+    let output = temp.join("daemon.json");
+    let result = Command::new("python3")
+        .arg(root.join("docker/generate-default-config.py"))
+        .arg(&harness_dir)
+        .arg(&output)
+        .output()
+        .expect("run default-config generator");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&output).unwrap()).expect("generated JSON");
+    assert_eq!(config["inherited_env"]["RUSTUP_HOME"], "/opt/rust/rustup");
+    assert!(config["inherited_env"]["CARGO_HOME"].is_null());
+    std::fs::remove_dir_all(temp).unwrap();
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn s17c_1_fake_harness_wrappers_are_physical_and_keep_identity_without_ambient_env() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let temp = std::env::temp_dir().join(format!(
+        "thala-harness-wrappers-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let bin_dir = temp.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let generator = Command::new("python3")
+        .arg(root.join("docker/generate-ci-harness-wrappers.py"))
+        .arg("--versions-env")
+        .arg(root.join("docker/versions.env"))
+        .arg("--bin-dir")
+        .arg(&bin_dir)
+        .output()
+        .expect("run CI harness wrapper generator");
+    assert!(
+        generator.status.success(),
+        "{}",
+        String::from_utf8_lossy(&generator.stderr)
+    );
+
+    for (name, expected) in [
+        ("codex", "codex-cli 0.162.1"),
+        ("claude", "2.1.300 (Claude Code)"),
+        ("agy", "agy 1.3.5"),
+        ("pi", "pi unknown"),
+    ] {
+        let path = bin_dir.join(name);
+        let metadata = std::fs::symlink_metadata(&path).expect("generated harness wrapper");
+        assert!(
+            metadata.is_file() && !metadata.file_type().is_symlink(),
+            "{name}"
+        );
+        let output = Command::new(&path)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .arg("--version")
+            .output()
+            .unwrap_or_else(|error| panic!("run {name} wrapper: {error}"));
+        assert!(
+            output.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            expected,
+            "{name}"
+        );
+    }
+    std::fs::remove_dir_all(temp).unwrap();
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn s17c_1_uid_file_core_uid_parser_returns_validated_decimal_uid() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let result = Command::new("python3")
+        .arg(root.join("docker/create-accounts.py"))
+        .arg("--uids-env")
+        .arg(root.join("docker/uids.env"))
+        .arg("--print-core-uid")
+        .output()
+        .expect("run image UID parser");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "23003");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn s17c_1_build_script_marks_dirty_tree_unknown_even_with_external_revision() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let temp = std::env::temp_dir().join(format!(
+        "thala-build-source-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let repo = temp.join("repo");
+    let docker_dir = repo.join("docker");
+    let fake_bin = temp.join("bin");
+    std::fs::create_dir_all(&docker_dir).unwrap();
+    std::fs::create_dir_all(&fake_bin).unwrap();
+    std::fs::copy(root.join("docker/build.sh"), docker_dir.join("build.sh")).unwrap();
+    std::fs::copy(
+        root.join("docker/versions.env"),
+        docker_dir.join("versions.env"),
+    )
+    .unwrap();
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .output()
+            .expect("run git for temporary source tree");
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    };
+    git(&["init", "--quiet", "--initial-branch=main"]);
+    git(&["config", "user.name", "WP4a-1 test"]);
+    git(&["config", "user.email", "wp4a1-test@example.invalid"]);
+    std::fs::write(repo.join("tracked-source.txt"), "baseline\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "baseline"]);
+    let requested = String::from_utf8_lossy(&git(&["rev-parse", "HEAD"]).stdout)
+        .trim()
+        .to_owned();
+    std::fs::write(repo.join("tracked-source.txt"), "dirty\n").unwrap();
+
+    let args_path = temp.join("docker-args.txt");
+    let fake_docker = fake_bin.join("docker");
+    std::fs::write(
+        &fake_docker,
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$WP4A1_DOCKER_ARGS\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let path = format!(
+        "{}:{}",
+        fake_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let result = Command::new("bash")
+        .arg(docker_dir.join("build.sh"))
+        .args(["--target", "ci-release", "--tag", "thala-dirty-source-test"])
+        .env("PATH", path)
+        .env("WP4A1_DOCKER_ARGS", &args_path)
+        .env("THALA_BUILD_SOURCE_TREE", requested)
+        .output()
+        .expect("run docker build script with docker stub");
+    let docker_args = std::fs::read_to_string(&args_path).unwrap_or_default();
+    std::fs::remove_dir_all(temp).unwrap();
+
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(
+        docker_args
+            .lines()
+            .any(|line| line == "THALA_BUILD_SOURCE_TREE=unknown"),
+        "{docker_args}"
+    );
+}

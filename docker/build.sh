@@ -5,7 +5,8 @@ script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd -- "$script_dir/.." && pwd)"
 target=""
 tag=""
-source_tree="${THALA_BUILD_SOURCE_TREE:-}"
+requested_source_tree="${THALA_BUILD_SOURCE_TREE:-}"
+source_tree=unknown
 test_support=0
 
 usage() {
@@ -39,12 +40,14 @@ fi
 # This file is repository-controlled shell assignments only.
 # shellcheck disable=SC1091
 source "$script_dir/versions.env"
-if [[ -z "$source_tree" ]]; then
-  if [[ -n "$(git -C "$repo_root" status --porcelain --untracked-files=normal 2>/dev/null || true)" ]]; then
-    source_tree=unknown
-  else
-    source_tree="$(git -C "$repo_root" rev-parse HEAD 2>/dev/null || printf unknown)"
+if git -C "$repo_root" rev-parse --verify HEAD >/dev/null 2>&1; then
+  if [[ -z "$(git -C "$repo_root" status --porcelain --untracked-files=normal 2>/dev/null || true)" ]]; then
+    source_tree="$(git -C "$repo_root" rev-parse HEAD)"
   fi
+fi
+if [[ -n "$requested_source_tree" && "$source_tree" != unknown && "$requested_source_tree" != "$source_tree" ]]; then
+  echo "THALA_BUILD_SOURCE_TREE does not match the clean source tree; refusing a mislabeled image" >&2
+  exit 3
 fi
 if [[ "$target" == prod && "$source_tree" == unknown ]]; then
   echo "prod image requires a clean source tree id; refusing to label an uncommitted build" >&2
@@ -56,6 +59,7 @@ build_args=(
   --build-arg "UBUNTU_DIGEST=$UBUNTU_DIGEST"
   --build-arg "UBUNTU_SNAPSHOT=$UBUNTU_SNAPSHOT"
   --build-arg "RUST_VERSION=$RUST_VERSION"
+  --build-arg "RUST_DIGEST=$RUST_DIGEST"
   --build-arg "NODE_VERSION=$NODE_VERSION"
   --build-arg "NODE_LINUX_X64_SHA256=$NODE_LINUX_X64_SHA256"
   --build-arg "CODEX_VERSION=$CODEX_VERSION"

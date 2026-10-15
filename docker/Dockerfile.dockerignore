@@ -11,8 +11,8 @@
 !docker/uids.env
 !docker/generate-default-config.py
 !docker/generate-harness-versions.py
+!docker/generate-ci-harness-wrappers.py
 !docker/create-accounts.py
-!docker/ci-harness-shim
 !docker/ci-fake-gh
 !docker/build.sh
 !docker/harness/

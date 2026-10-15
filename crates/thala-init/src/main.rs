@@ -24,9 +24,14 @@ fn restart_delay(completed_restarts: u32) -> Duration {
     Duration::from_secs(seconds)
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(test)]
 fn restart_limit_reached(upcoming_restart: u32) -> bool {
     upcoming_restart >= MAX_RESTARTS_PER_WINDOW
+}
+
+#[cfg(target_os = "linux")]
+fn restart_limit_reached_with(upcoming_restart: u32, maximum_restarts: u32) -> bool {
+    upcoming_restart >= maximum_restarts
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -39,7 +44,9 @@ fn restart_count_in_window(restarts: &[Instant], now: Instant) -> u32 {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::{restart_count_in_window, restart_delay, restart_limit_reached, MAX_DAEMON_STOP};
+    use super::{
+        restart_count_in_window, restart_delay, restart_limit_reached_with, MAX_DAEMON_STOP,
+    };
     use std::collections::VecDeque;
     use std::ffi::OsString;
     use std::fs::{self, File, OpenOptions};
@@ -53,6 +60,9 @@ mod linux {
     const INIT_DIR: &str = "/run/thala";
     const DEFAULT_PATH: &str = "/opt/thala/bin:/opt/harness/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
     const DEFAULT_LANG: &str = "C.UTF-8";
+    const DAEMON_PATH: &str = "/opt/thala/bin/thala-daemon";
+    const DEFAULT_CONFIG_PATH: &str = "/etc/thala/daemon.json";
+    const IMAGE_DEFAULT_CONFIG_PATH: &str = "/opt/thala/daemon.default.json";
     const POLL_INTERVAL: Duration = Duration::from_millis(50);
     static TERMINATION_SIGNALS: AtomicU32 = AtomicU32::new(0);
     static HANGUP_SIGNAL: AtomicBool = AtomicBool::new(false);
@@ -82,6 +92,41 @@ mod linux {
         Terminate,
     }
 
+    #[derive(Clone, Copy)]
+    struct SupervisorPolicy {
+        restart_window: Duration,
+        maximum_restarts: u32,
+        daemon_stop_timeout: Duration,
+        poll_interval: Duration,
+        restart_delay_unit: Duration,
+    }
+
+    impl SupervisorPolicy {
+        fn runtime() -> Self {
+            Self {
+                restart_window: super::RESTART_WINDOW,
+                maximum_restarts: super::MAX_RESTARTS_PER_WINDOW,
+                daemon_stop_timeout: MAX_DAEMON_STOP,
+                poll_interval: POLL_INTERVAL,
+                restart_delay_unit: Duration::from_secs(1),
+            }
+        }
+
+        #[cfg(test)]
+        fn for_test() -> Self {
+            Self {
+                restart_delay_unit: Duration::from_millis(5),
+                poll_interval: Duration::from_millis(1),
+                ..Self::runtime()
+            }
+        }
+
+        fn restart_delay(self, completed_restarts: u32) -> Duration {
+            let seconds = restart_delay(completed_restarts).as_secs();
+            self.restart_delay_unit.saturating_mul(seconds as u32)
+        }
+    }
+
     pub fn run() -> io::Result<()> {
         let run_dir = std::path::Path::new(INIT_DIR);
         fs::create_dir_all(run_dir)?;
@@ -101,12 +146,31 @@ mod linux {
     }
 
     fn supervise(run_dir: &std::path::Path, health: &mut HealthState) -> io::Result<()> {
+        supervise_with(
+            run_dir,
+            health,
+            std::path::Path::new(DAEMON_PATH),
+            SupervisorPolicy::runtime(),
+            take_signal_action,
+        )
+    }
+
+    fn supervise_with<F>(
+        run_dir: &std::path::Path,
+        health: &mut HealthState,
+        daemon_path: &std::path::Path,
+        policy: SupervisorPolicy,
+        mut signal_action: F,
+    ) -> io::Result<()>
+    where
+        F: FnMut() -> Option<WaitAction>,
+    {
         let mut restart_times = VecDeque::new();
         let mut started_once = false;
         let mut next_delay = Duration::ZERO;
 
         loop {
-            if let Some(action) = take_signal_action() {
+            if let Some(action) = signal_action() {
                 match action {
                     WaitAction::Reload => {
                         reset_after_hangup(run_dir, health, &mut restart_times)?;
@@ -126,7 +190,7 @@ mod linux {
                 health.window_restarts =
                     restart_count_in_window(restart_times.make_contiguous(), Instant::now());
                 write_health(run_dir, health)?;
-                match wait_interruptibly(next_delay) {
+                match wait_interruptibly(next_delay, policy, &mut signal_action) {
                     Some(WaitAction::Terminate) => {
                         health.state = "stopping";
                         write_health(run_dir, health)?;
@@ -146,7 +210,7 @@ mod linux {
             if started_once {
                 let now = Instant::now();
                 while restart_times.front().is_some_and(|restart| {
-                    now.saturating_duration_since(*restart) > super::RESTART_WINDOW
+                    now.saturating_duration_since(*restart) > policy.restart_window
                 }) {
                     restart_times.pop_front();
                 }
@@ -158,61 +222,75 @@ mod linux {
             health.daemon_starts = health.daemon_starts.saturating_add(1);
             write_health(run_dir, health)?;
 
-            match spawn_daemon(&health.runtime_instance_id) {
-                Ok(mut child) => match wait_for_daemon(&mut child, run_dir, health)? {
-                    ChildAction::Exited(status, uptime) => {
-                        health.last_exit = Some(exit_description(status));
-                        let now = Instant::now();
-                        while restart_times.front().is_some_and(|restart| {
-                            now.saturating_duration_since(*restart) > super::RESTART_WINDOW
-                        }) {
-                            restart_times.pop_front();
-                        }
-                        if uptime >= super::RESTART_WINDOW {
-                            restart_times.clear();
-                        }
-                        health.window_restarts =
-                            restart_count_in_window(restart_times.make_contiguous(), now);
-                        if restart_limit_reached(health.window_restarts.saturating_add(1)) {
-                            health.state = "restarts_exhausted";
-                            write_health(run_dir, health)?;
-                            match wait_for_reset_or_stop(run_dir, health)? {
-                                WaitAction::Reload => {
-                                    reset_after_hangup(run_dir, health, &mut restart_times)?;
-                                    started_once = false;
-                                }
-                                WaitAction::Terminate => return Ok(()),
+            match spawn_daemon_at(daemon_path, &health.runtime_instance_id) {
+                Ok(mut child) => {
+                    match wait_for_daemon(&mut child, run_dir, health, policy, &mut signal_action)?
+                    {
+                        ChildAction::Exited(status, uptime) => {
+                            health.last_exit = Some(exit_description(status));
+                            let now = Instant::now();
+                            while restart_times.front().is_some_and(|restart| {
+                                now.saturating_duration_since(*restart) > policy.restart_window
+                            }) {
+                                restart_times.pop_front();
                             }
-                        } else {
-                            next_delay = restart_delay(restart_times.len() as u32);
-                            health.state = "backoff";
+                            if uptime >= policy.restart_window {
+                                restart_times.clear();
+                            }
+                            health.window_restarts =
+                                restart_count_in_window(restart_times.make_contiguous(), now);
+                            if restart_limit_reached_with(
+                                health.window_restarts.saturating_add(1),
+                                policy.maximum_restarts,
+                            ) {
+                                health.state = "restarts_exhausted";
+                                write_health(run_dir, health)?;
+                                match wait_for_reset_or_stop(
+                                    run_dir,
+                                    health,
+                                    policy,
+                                    &mut signal_action,
+                                )? {
+                                    WaitAction::Reload => {
+                                        reset_after_hangup(run_dir, health, &mut restart_times)?;
+                                        started_once = false;
+                                    }
+                                    WaitAction::Terminate => return Ok(()),
+                                }
+                            } else {
+                                next_delay = policy.restart_delay(restart_times.len() as u32);
+                                health.state = "backoff";
+                                write_health(run_dir, health)?;
+                                started_once = true;
+                            }
+                        }
+                        ChildAction::Reloaded(status) => {
+                            health.last_exit = Some(exit_description(status));
+                            restart_times.clear();
+                            health.window_restarts = 0;
+                            health.state = "running";
                             write_health(run_dir, health)?;
-                            started_once = true;
+                            started_once = false;
+                        }
+                        ChildAction::Terminated => {
+                            health.state = "stopping";
+                            write_health(run_dir, health)?;
+                            return Ok(());
                         }
                     }
-                    ChildAction::Reloaded(status) => {
-                        health.last_exit = Some(exit_description(status));
-                        restart_times.clear();
-                        health.window_restarts = 0;
-                        health.state = "running";
-                        write_health(run_dir, health)?;
-                        started_once = false;
-                    }
-                    ChildAction::Terminated => {
-                        health.state = "stopping";
-                        write_health(run_dir, health)?;
-                        return Ok(());
-                    }
-                },
+                }
                 Err(error) => {
                     eprintln!("thala-init: cannot start thala-daemon: {error}");
                     health.last_exit = Some("spawn_failed".into());
                     health.window_restarts =
                         restart_count_in_window(restart_times.make_contiguous(), Instant::now());
-                    if restart_limit_reached(health.window_restarts.saturating_add(1)) {
+                    if restart_limit_reached_with(
+                        health.window_restarts.saturating_add(1),
+                        policy.maximum_restarts,
+                    ) {
                         health.state = "restarts_exhausted";
                         write_health(run_dir, health)?;
-                        match wait_for_reset_or_stop(run_dir, health)? {
+                        match wait_for_reset_or_stop(run_dir, health, policy, &mut signal_action)? {
                             WaitAction::Reload => {
                                 reset_after_hangup(run_dir, health, &mut restart_times)?;
                                 started_once = false;
@@ -220,7 +298,7 @@ mod linux {
                             WaitAction::Terminate => return Ok(()),
                         }
                     } else {
-                        next_delay = restart_delay(restart_times.len() as u32);
+                        next_delay = policy.restart_delay(restart_times.len() as u32);
                         health.state = "backoff";
                         write_health(run_dir, health)?;
                         started_once = true;
@@ -230,45 +308,78 @@ mod linux {
         }
     }
 
-    fn spawn_daemon(runtime_instance_id: &str) -> io::Result<Child> {
+    fn spawn_daemon_at(
+        daemon_path: &std::path::Path,
+        runtime_instance_id: &str,
+    ) -> io::Result<Child> {
         let path = std::env::var_os("PATH").unwrap_or_else(|| OsString::from(DEFAULT_PATH));
         let lang = std::env::var_os("LANG").unwrap_or_else(|| OsString::from(DEFAULT_LANG));
-        let config = std::env::var_os("THALA_CONFIG").unwrap_or_else(|| {
-            let image_default = std::path::Path::new("/opt/thala/daemon.default.json");
-            if image_default.is_file() {
-                image_default.as_os_str().to_owned()
-            } else {
-                OsString::new()
-            }
-        });
-        let mut command = Command::new("thala-daemon");
+        let config = resolve_config_path(
+            std::env::var_os("THALA_CONFIG"),
+            std::path::Path::new(DEFAULT_CONFIG_PATH),
+            std::path::Path::new(IMAGE_DEFAULT_CONFIG_PATH),
+        );
+        let mut command = Command::new(daemon_path);
         command.env_clear().env("PATH", path).env("LANG", lang);
-        if !config.is_empty() {
-            command.env("THALA_CONFIG", config);
-        }
+        command.env("THALA_CONFIG", config);
         command
             .env("THALA_RUNTIME_INSTANCE_ID", runtime_instance_id)
             .spawn()
+    }
+
+    fn resolve_config_path(
+        configured: Option<OsString>,
+        default_config_path: &std::path::Path,
+        image_default_config_path: &std::path::Path,
+    ) -> OsString {
+        let configured = configured.unwrap_or_else(|| default_config_path.as_os_str().to_owned());
+        let configured_path = std::path::Path::new(&configured);
+        if configured_path == default_config_path
+            && !configured_path.is_file()
+            && image_default_config_path.is_file()
+        {
+            image_default_config_path.as_os_str().to_owned()
+        } else {
+            configured
+        }
     }
 
     fn wait_for_daemon(
         child: &mut Child,
         run_dir: &std::path::Path,
         health: &mut HealthState,
+        policy: SupervisorPolicy,
+        signal_action: &mut impl FnMut() -> Option<WaitAction>,
     ) -> io::Result<ChildAction> {
         let started_at = Instant::now();
         loop {
-            match take_signal_action() {
+            match signal_action() {
                 Some(WaitAction::Terminate) => {
                     health.state = "stopping";
                     write_health(run_dir, health)?;
                     let _ = send_signal(child.id(), libc::SIGTERM);
-                    let _ = wait_for_child_stop(child, MAX_DAEMON_STOP)?;
+                    let _ = wait_for_child_stop(
+                        child,
+                        policy.daemon_stop_timeout,
+                        policy,
+                        signal_action,
+                        true,
+                    )?;
                     return Ok(ChildAction::Terminated);
                 }
                 Some(WaitAction::Reload) => {
                     let _ = send_signal(child.id(), libc::SIGTERM);
-                    return match wait_for_child_stop(child, MAX_DAEMON_STOP)? {
+                    let (stop, termination_seen) = wait_for_child_stop(
+                        child,
+                        policy.daemon_stop_timeout,
+                        policy,
+                        signal_action,
+                        false,
+                    )?;
+                    return match stop {
+                        ChildStop::Exited(_) | ChildStop::TimedOut(_) if termination_seen => {
+                            Ok(ChildAction::Terminated)
+                        }
                         ChildStop::Exited(status) | ChildStop::TimedOut(status) => {
                             Ok(ChildAction::Reloaded(status))
                         }
@@ -280,47 +391,68 @@ mod linux {
             if let Some(status) = child.try_wait()? {
                 return Ok(ChildAction::Exited(status, started_at.elapsed()));
             }
-            thread::sleep(POLL_INTERVAL);
+            thread::sleep(policy.poll_interval);
         }
     }
 
-    fn wait_for_child_stop(child: &mut Child, timeout: Duration) -> io::Result<ChildStop> {
+    fn wait_for_child_stop(
+        child: &mut Child,
+        timeout: Duration,
+        policy: SupervisorPolicy,
+        signal_action: &mut impl FnMut() -> Option<WaitAction>,
+        mut termination_seen: bool,
+    ) -> io::Result<(ChildStop, bool)> {
         let deadline = Instant::now() + timeout;
         loop {
-            if termination_signal_count() > 0 {
-                return Ok(ChildStop::SecondTermination);
+            if let Some(action) = signal_action() {
+                match action {
+                    WaitAction::Terminate if termination_seen => {
+                        return Ok((ChildStop::SecondTermination, true));
+                    }
+                    WaitAction::Terminate => termination_seen = true,
+                    WaitAction::Reload => {}
+                }
             }
             if let Some(status) = child.try_wait()? {
-                return Ok(ChildStop::Exited(status));
+                return Ok((ChildStop::Exited(status), termination_seen));
             }
             if Instant::now() >= deadline {
                 let _ = send_signal(child.id(), libc::SIGKILL);
-                return child.wait().map(ChildStop::TimedOut);
+                return child
+                    .wait()
+                    .map(ChildStop::TimedOut)
+                    .map(|stop| (stop, termination_seen));
             }
-            thread::sleep(POLL_INTERVAL);
+            thread::sleep(policy.poll_interval);
         }
     }
 
-    fn wait_interruptibly(duration: Duration) -> Option<WaitAction> {
+    fn wait_interruptibly(
+        duration: Duration,
+        policy: SupervisorPolicy,
+        signal_action: &mut impl FnMut() -> Option<WaitAction>,
+    ) -> Option<WaitAction> {
         let deadline = Instant::now() + duration;
         loop {
-            if let Some(action) = take_signal_action() {
+            if let Some(action) = signal_action() {
                 return Some(action);
             }
             let now = Instant::now();
             if now >= deadline {
                 return None;
             }
-            thread::sleep((deadline - now).min(POLL_INTERVAL));
+            thread::sleep((deadline - now).min(policy.poll_interval));
         }
     }
 
     fn wait_for_reset_or_stop(
         run_dir: &std::path::Path,
         health: &mut HealthState,
+        policy: SupervisorPolicy,
+        signal_action: &mut impl FnMut() -> Option<WaitAction>,
     ) -> io::Result<WaitAction> {
         loop {
-            if let Some(action) = take_signal_action() {
+            if let Some(action) = signal_action() {
                 match action {
                     WaitAction::Reload => return Ok(WaitAction::Reload),
                     WaitAction::Terminate => {
@@ -330,7 +462,7 @@ mod linux {
                     }
                 }
             }
-            thread::sleep(POLL_INTERVAL);
+            thread::sleep(policy.poll_interval);
         }
     }
 
@@ -343,10 +475,6 @@ mod linux {
         health.window_restarts = 0;
         health.state = "running";
         write_health(run_dir, health)
-    }
-
-    fn termination_signal_count() -> u32 {
-        TERMINATION_SIGNALS.load(Ordering::Relaxed)
     }
 
     fn take_signal_action() -> Option<WaitAction> {
@@ -522,6 +650,159 @@ mod linux {
             }
         }
     }
+
+    #[cfg(test)]
+    mod lifecycle_tests {
+        use super::*;
+        use std::sync::mpsc;
+
+        #[test]
+        fn s17c_1_thala_init_backoff_then_unhealthy_stops_restart() {
+            let run_dir = temp_dir("init-backoff");
+            let health = HealthState {
+                runtime_instance_id: "ci-test-instance".to_owned(),
+                state: "running",
+                daemon_starts: 0,
+                window_restarts: 0,
+                last_exit: None,
+            };
+            let (signal_tx, signal_rx) = mpsc::channel();
+            let policy = SupervisorPolicy::for_test();
+            let worker_run_dir = run_dir.clone();
+            let started_at = Instant::now();
+            let supervisor = thread::spawn(move || {
+                let mut health = health;
+                let result = supervise_with(
+                    &worker_run_dir,
+                    &mut health,
+                    std::path::Path::new("/bin/false"),
+                    policy,
+                    move || signal_rx.try_recv().ok(),
+                );
+                (health, result)
+            });
+
+            let health_path = run_dir.join("init-health.json");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let contents = fs::read_to_string(&health_path).unwrap_or_default();
+                if contents.contains("\"state\":\"restarts_exhausted\"") {
+                    assert!(contents.contains("\"daemon_starts\":10"), "{contents}");
+                    assert!(contents.contains("\"window_restarts\":9"), "{contents}");
+                    assert!(started_at.elapsed() >= Duration::from_secs(1));
+                    assert!(
+                        !supervisor.is_finished(),
+                        "thala-init exited at the restart limit"
+                    );
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "init did not exhaust restarts: {contents}"
+                );
+                assert!(
+                    !supervisor.is_finished(),
+                    "supervisor exited before unhealthy state"
+                );
+                thread::sleep(Duration::from_millis(2));
+            }
+
+            signal_tx.send(WaitAction::Terminate).unwrap();
+            let (health, result) = supervisor.join().unwrap();
+            result.unwrap();
+            assert_eq!(health.state, "stopping");
+            assert_eq!(health.runtime_instance_id, "ci-test-instance");
+            fs::remove_dir_all(run_dir).unwrap();
+        }
+
+        #[test]
+        fn s17c_1_empty_default_config_mount_uses_image_default_only_for_default_path() {
+            let run_dir = temp_dir("init-config");
+            let mounted_config = run_dir.join("etc-thala").join("daemon.json");
+            let image_default = run_dir.join("opt-thala").join("daemon.default.json");
+            fs::create_dir_all(mounted_config.parent().unwrap()).unwrap();
+            fs::create_dir_all(image_default.parent().unwrap()).unwrap();
+            fs::write(&image_default, "{}\n").unwrap();
+
+            for configured in [None, Some(mounted_config.as_os_str().to_owned())] {
+                let selected = resolve_config_path(configured, &mounted_config, &image_default);
+                assert_eq!(std::path::PathBuf::from(selected), image_default);
+            }
+
+            let custom_config = run_dir.join("custom.json");
+            let selected = resolve_config_path(
+                Some(custom_config.as_os_str().to_owned()),
+                mounted_config.as_path(),
+                &image_default,
+            );
+            assert_eq!(std::path::PathBuf::from(selected), custom_config);
+            fs::remove_dir_all(run_dir).unwrap();
+        }
+
+        #[test]
+        fn s17c_1_first_sigterm_during_reload_finishes_gracefully() {
+            use std::os::unix::fs::PermissionsExt;
+
+            let run_dir = temp_dir("init-reload-term");
+            let daemon_path = run_dir.join("fake-daemon");
+            let ready_path = run_dir.join("daemon-ready");
+            fs::write(
+                &daemon_path,
+                format!(
+                    "#!/bin/sh\ntrap '/bin/sleep 0.5; exit 0' TERM\nprintf ready > '{}'\nwhile :; do /bin/sleep 0.01; done\n",
+                    ready_path.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&daemon_path, fs::Permissions::from_mode(0o755)).unwrap();
+            let mut child = spawn_daemon_at(&daemon_path, "stable-instance").unwrap();
+            let ready_deadline = Instant::now() + Duration::from_secs(1);
+            while !ready_path.exists() {
+                assert!(Instant::now() < ready_deadline, "fake daemon did not start");
+                thread::sleep(Duration::from_millis(2));
+            }
+            let (signal_tx, signal_rx) = mpsc::channel();
+            signal_tx.send(WaitAction::Reload).unwrap();
+            let shutdown = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(50));
+                signal_tx.send(WaitAction::Terminate).unwrap();
+            });
+            let mut signal_action = || signal_rx.try_recv().ok();
+            let mut health = HealthState {
+                runtime_instance_id: "stable-instance".to_owned(),
+                state: "running",
+                daemon_starts: 1,
+                window_restarts: 0,
+                last_exit: None,
+            };
+            let result = wait_for_daemon(
+                &mut child,
+                &run_dir,
+                &mut health,
+                SupervisorPolicy::for_test(),
+                &mut signal_action,
+            )
+            .unwrap();
+            shutdown.join().unwrap();
+            assert!(matches!(result, ChildAction::Terminated));
+            assert_eq!(health.runtime_instance_id, "stable-instance");
+            assert_eq!(child.try_wait().unwrap().unwrap().code(), Some(0));
+            fs::remove_dir_all(run_dir).unwrap();
+        }
+
+        fn temp_dir(label: &str) -> std::path::PathBuf {
+            let path = std::env::temp_dir().join(format!(
+                "thala-init-{label}-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            ));
+            fs::create_dir_all(&path).unwrap();
+            path
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -544,7 +825,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
-    fn s17c_1_thala_init_backoff_then_unhealthy_stops_restart() {
+    fn s17c_1_thala_init_backoff_delay_window_helpers() {
         let delays = (0..9).map(restart_delay).collect::<Vec<_>>();
         assert_eq!(
             delays,

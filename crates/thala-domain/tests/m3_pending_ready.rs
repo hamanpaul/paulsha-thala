@@ -243,6 +243,8 @@ fn s7_5_non_gate_stage_selection_matches_feature_m3_core_m2_golden() {
         five_hour_reset_unix: None,
         observed_unix: None,
         valid_until_unix: None,
+        weekly_observed_unix: None,
+        five_hour_observed_unix: None,
     }];
     assert_eq!(
         m2_selection_actions(&quota),
@@ -262,6 +264,8 @@ fn s7_5_non_gate_stage_selection_matches_feature_m3_core_m2_golden() {
         five_hour_reset_unix: None,
         observed_unix: None,
         valid_until_unix: None,
+        weekly_observed_unix: None,
+        five_hour_observed_unix: None,
     }];
     subscription_capacity
         .resources
@@ -1263,6 +1267,8 @@ fn pending_ready_facts() -> (thala_domain::facts::ClaimFacts, ReadyJob) {
         five_hour_reset_unix: None,
         observed_unix: Some(100),
         valid_until_unix: None,
+        weekly_observed_unix: None,
+        five_hour_observed_unix: None,
     };
     facts.resources.subscriptions = vec![available];
 
@@ -1457,6 +1463,8 @@ fn s7_2_f_a4_actual_alternate_binding_supersedes_pending_ready() {
             five_hour_reset_unix: None,
             observed_unix: Some(100),
             valid_until_unix: None,
+            weekly_observed_unix: None,
+            five_hour_observed_unix: None,
         },
     ];
     let actions = derived_actions(&facts);
@@ -1890,6 +1898,8 @@ fn s7_2_capacity_neutral_facts_changes_only_slot_and_pending_model_quota() {
         five_hour_reset_unix: Some(500),
         observed_unix: Some(90),
         valid_until_unix: Some(150),
+        weekly_observed_unix: None,
+        five_hour_observed_unix: None,
     };
     facts.resources.subscriptions.push(unrelated.clone());
     let weekly_at_threshold = thala_domain::resource::SubscriptionAvailability {
@@ -1904,6 +1914,8 @@ fn s7_2_capacity_neutral_facts_changes_only_slot_and_pending_model_quota() {
         five_hour_reset_unix: None,
         observed_unix: Some(800),
         valid_until_unix: Some(1_000),
+        weekly_observed_unix: None,
+        five_hour_observed_unix: None,
     };
     facts
         .resources
@@ -2038,6 +2050,8 @@ mod launch_recheck_tests {
             five_hour_reset_unix: None,
             observed_unix: Some(10),
             valid_until_unix: None,
+            weekly_observed_unix: None,
+            five_hour_observed_unix: None,
         }
     }
 
@@ -2453,6 +2467,7 @@ mod launch_recheck_tests {
                 validation: SkillValidation::Valid,
             }],
             scanned_seq: Seq(10),
+            source: None,
         };
         let historical_job_list = SkillListSnapshot {
             entries: vec![SkillListEntry {
@@ -2462,6 +2477,7 @@ mod launch_recheck_tests {
                 validation: SkillValidation::Valid,
             }],
             scanned_seq: Seq(11),
+            source: None,
         };
         let latest = SkillListSnapshot {
             entries: vec![SkillListEntry {
@@ -2471,6 +2487,7 @@ mod launch_recheck_tests {
                 validation: SkillValidation::Valid,
             }],
             scanned_seq: Seq(12),
+            source: None,
         };
         facts.adopted_skill_list = Some(adopted);
         facts.snapshots.insert(

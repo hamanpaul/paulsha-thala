@@ -1280,6 +1280,7 @@ fn resolve_fake_harness_executables(
     )]);
     for table in &tables {
         let name = match table.harness {
+            thala_domain::agent::HarnessKind::Pi => "pi",
             thala_domain::agent::HarnessKind::Codex => "codex",
             thala_domain::agent::HarnessKind::Claude => "claude",
             thala_domain::agent::HarnessKind::Agy => "agy",
@@ -1384,6 +1385,8 @@ pub(super) fn daemon_config(
         backup_keep: 3,
         log_file_max_bytes: 50 * 1024 * 1024,
         object_import_timeout_secs: 120,
+        uid_pools: BTreeMap::new(),
+        api_profiles: Vec::new(),
     })
 }
 

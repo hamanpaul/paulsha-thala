@@ -873,6 +873,8 @@ fn s7_status_reports_stale_view_instead_of_deriving() {
             five_hour_reset_unix: None,
             observed_unix: Some(observed_unix),
             valid_until_unix: None,
+            weekly_observed_unix: None,
+            five_hour_observed_unix: None,
         }),
         observed_unix,
     )
@@ -1252,6 +1254,8 @@ fn s11_12_status_agents_equal_availability_table() {
                         || weekly.is_some_and(|value| value < 10)
                         || retry_after.is_some())
                     .then_some(now.saturating_add(600)),
+                    weekly_observed_unix: None,
+                    five_hour_observed_unix: None,
                 };
                 thala_store::write::insert_snapshot_if_changed(
                     &connection,
@@ -1307,6 +1311,8 @@ fn s11_12_status_agents_equal_availability_table() {
                     || weekly.is_some_and(|value| value < 10)
                     || retry_after.is_some())
                 .then_some(now.saturating_add(600)),
+                weekly_observed_unix: None,
+                five_hour_observed_unix: None,
             });
             assert_eq!(serde_json::to_value(decision).unwrap(), agent["decision"]);
         }
@@ -1323,6 +1329,7 @@ fn s11_12_status_agents_equal_availability_table() {
 
 fn harness_name_for_test(harness: thala_domain::agent::HarnessKind) -> &'static str {
     match harness {
+        thala_domain::agent::HarnessKind::Pi => "pi",
         thala_domain::agent::HarnessKind::Codex => "codex",
         thala_domain::agent::HarnessKind::Claude => "claude",
         thala_domain::agent::HarnessKind::Agy => "agy",

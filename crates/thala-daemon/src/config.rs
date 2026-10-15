@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 
 use crate::agents::HarnessCommandTable;
 use serde::{Deserialize, Serialize};
-use thala_domain::agent::HarnessKind;
+use thala_domain::agent::{ApiProfileRecord, HarnessKind};
 use thala_domain::budget::Units;
-use thala_domain::job::LaunchRecord;
+use thala_domain::job::{LaunchRecord, UidPoolKind};
 use thala_domain::persona::Persona;
 
 /// All daemon paths are supplied by the caller; library code never consults HOME.
@@ -177,6 +177,10 @@ pub struct DaemonConfig {
     pub log_file_max_bytes: u64,
     #[serde(default = "default_object_import_timeout_secs")]
     pub object_import_timeout_secs: u64,
+    #[serde(default)]
+    pub uid_pools: BTreeMap<UidPoolKind, Vec<(u32, u32)>>,
+    #[serde(default)]
+    pub api_profiles: Vec<ApiProfileRecord>,
 }
 
 fn default_discovery_interval_secs() -> u64 {
@@ -349,6 +353,7 @@ pub fn resolve_harness_executables(
             HarnessKind::Codex => "codex",
             HarnessKind::Claude => "claude",
             HarnessKind::Agy => "agy",
+            HarnessKind::Pi => "pi",
         };
         let requested = environment
             .iter()

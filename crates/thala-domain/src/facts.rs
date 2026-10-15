@@ -270,6 +270,7 @@ pub(crate) mod tests {
                 running_jobs_global: 0,
                 running_jobs_per_subscription: BTreeMap::new(),
                 workspace_capacity: 0,
+                subscription_reservations: Vec::new(),
             },
             blocked_deadline_passed: false,
             current_runtime_instance_id: "runtime".into(),

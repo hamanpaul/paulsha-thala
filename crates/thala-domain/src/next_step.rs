@@ -74,6 +74,635 @@ pub enum WaitingCondition {
 }
 
 #[cfg(test)]
+mod m4_d23_tests {
+    use super::*;
+    use crate::authorization::ApiFallback;
+    use crate::budget::{Budget, BudgetOwner, BudgetScope, Units};
+    use crate::digest::Digest;
+    use crate::ids::{BudgetId, JobId, ReservationId};
+    use crate::job::{Job, JobState, Shell};
+    use crate::judgment::QualificationKey;
+    use crate::ports::{DeterministicFallback, JudgmentPort};
+    use crate::resource::{
+        fallback_trace, SubscriptionAvailability, SubscriptionReservationRecord,
+    };
+    use proptest::prelude::*;
+    use std::cell::Cell;
+    use thala_testkit::builders::ClaimFactsBuilder;
+
+    fn model(harness: &str, model: &str) -> AgentModel {
+        AgentModel {
+            harness: harness.into(),
+            model: model.into(),
+        }
+    }
+
+    fn facts(models: Vec<AgentModel>, fallback: ApiFallback, budget: u64) -> ClaimFacts {
+        let external = ClaimFactsBuilder::development_m2().build();
+        let mut facts: ClaimFacts =
+            serde_json::from_value(serde_json::to_value(external).expect("serialize test facts"))
+                .expect("decode test facts into current domain types");
+        facts.authorization.allowed_agent_models = models;
+        facts.authorization.api_fallback = fallback;
+        facts.resources.api_budget_remaining = Units(budget);
+        facts.budgets.push(
+            Budget::new(
+                BudgetId::from("m4-d23-claim-budget"),
+                BudgetScope::Claim,
+                BudgetOwner::Claim(facts.claim.id.clone()),
+                Units(100),
+            )
+            .expect("fixture claim budget matches claim"),
+        );
+        facts.resources.subscriptions = vec![SubscriptionAvailability {
+            subscription: "codex-sub".into(),
+            agent_model: model("codex", "codex-model"),
+            weekly_remaining_pct: Some(80),
+            five_hour_exhausted: false,
+            rate_limited_retry_after_secs: None,
+            credential_ok: true,
+            cli_present: true,
+            weekly_reset_unix: None,
+            five_hour_reset_unix: None,
+            observed_unix: None,
+            valid_until_unix: None,
+            weekly_observed_unix: None,
+            five_hour_observed_unix: None,
+        }];
+        facts
+    }
+
+    fn producer(facts: &ClaimFacts, reason: ProduceReason) -> Producer {
+        Producer::Stage {
+            stage: facts.plan.as_ref().unwrap().stages[0].id.clone(),
+            input: StageInput::Spec,
+            reason,
+        }
+    }
+
+    fn producer_on_stage(stage: StageId, reason: ProduceReason) -> Producer {
+        Producer::Stage {
+            stage,
+            input: StageInput::CurrentCandidate,
+            reason,
+        }
+    }
+
+    fn authorize_and_schedule(facts: &ClaimFacts, reason: ProduceReason) -> Scheduled {
+        authorize_and_schedule_with(facts, reason, &DeterministicFallback)
+    }
+
+    fn authorize_and_schedule_with(
+        facts: &ClaimFacts,
+        reason: ProduceReason,
+        judgment: &dyn JudgmentPort,
+    ) -> Scheduled {
+        let reconciled = reconcile_from_facts(facts);
+        let authorized =
+            apply_authorization(facts, &reconciled, vec![producer(facts, reason)], judgment);
+        let mut scheduled = schedule_resources(facts, authorized.kept);
+        scheduled.removed.extend(authorized.removed);
+        scheduled.diagnostics.extend(authorized.diagnostics);
+        scheduled
+    }
+
+    fn semantic_repair_facts(
+        models: Vec<AgentModel>,
+        fallback: ApiFallback,
+        budget: u64,
+    ) -> (ClaimFacts, ProduceReason) {
+        let mut facts = facts(models, fallback, budget);
+        let stage = facts.plan.as_ref().unwrap().stages[0].clone();
+        let failed_attempt = JobRef {
+            job: JobId::from("prior-pi-job"),
+            attempt: 1,
+        };
+        facts.jobs.push(Job {
+            r#ref: failed_attempt.clone(),
+            claim: facts.claim.id.clone(),
+            stage: stage.id.clone(),
+            persona: stage.persona,
+            agent_model: model("pi", "api-model"),
+            shell: Shell::Bash,
+            stage_contract_digest: stage.contract_digest(),
+            input: InputManifest {
+                skill_list_digest: Digest([1; 32]),
+                required_skill_digests: BTreeSet::new(),
+                seed_inputs: BTreeMap::new(),
+                candidate_input: None,
+                ship_candidate_input: None,
+                memory_bundle: None,
+                expected_build: None,
+            },
+            reservation: ReservationId::from("reservation"),
+            generation: 1,
+            state: JobState::Terminal { collected: true },
+            last_runtime_envelope: None,
+            current: false,
+        });
+        (facts, ProduceReason::SemanticRepair { failed_attempt })
+    }
+
+    struct RejectJudgment;
+
+    impl JudgmentPort for RejectJudgment {
+        fn ask(&self, _request: &JudgmentRequest) -> JudgmentReply {
+            panic!("SemanticRepair reusing the same pi model must not call JEV")
+        }
+    }
+
+    struct ChoosePiJudgment {
+        calls: Cell<u32>,
+        qualification: QualificationKey,
+    }
+
+    impl JudgmentPort for ChoosePiJudgment {
+        fn ask(&self, _request: &JudgmentRequest) -> JudgmentReply {
+            self.calls.set(self.calls.get() + 1);
+            JudgmentReply::Answer {
+                value: serde_json::json!({ "harness": "pi", "model": "api-model" }),
+                qualification: self.qualification.clone(),
+            }
+        }
+    }
+
+    #[test]
+    fn f_pi4_excludes_pi_before_judgment_and_fallback_trace() {
+        let codex = model("codex", "codex-model");
+        let pi = model("pi", "api-model");
+        let mut facts = facts(
+            vec![codex.clone(), pi.clone()],
+            ApiFallback::AllowedAfterSubscriptions,
+            500,
+        );
+        let qualification = QualificationKey {
+            model_rev: "model-r1".into(),
+            criteria_rev: "criteria-r1".into(),
+            schema_rev: "schema-r1".into(),
+            domain: "agent-model-selection".into(),
+            dataset_rev: "dataset-r1".into(),
+        };
+        facts
+            .authorization
+            .auto_adopt_judgment
+            .insert(JudgmentPoint::AgentModelSelection, qualification.clone());
+        let judgment = ChoosePiJudgment {
+            calls: Cell::new(0),
+            qualification,
+        };
+
+        let scheduled = authorize_and_schedule_with(&facts, ProduceReason::Initial, &judgment);
+        assert_eq!(judgment.calls.get(), 0, "pi must be excluded before JEV");
+        assert!(scheduled.scheduled.iter().any(|item| matches!(
+            item,
+            ScheduledProducer::ReadyJob(job) if job.agent_model == codex
+        )));
+        assert!(!scheduled.scheduled.iter().any(|item| matches!(
+            item,
+            ScheduledProducer::ReadyJob(job) if job.agent_model == pi
+        )));
+
+        let trace = fallback_trace(
+            &[codex.clone(), pi.clone()],
+            &facts.resources,
+            ApiFallback::AllowedAfterSubscriptions,
+            Units(100),
+        );
+        assert_eq!(trace.selected, Some(codex));
+        assert!(!trace.entered_api);
+        assert!(!trace
+            .skipped
+            .iter()
+            .any(|skip| skip.agent_model.harness == "pi"));
+    }
+
+    #[test]
+    fn s17_2_subscription_first_pi_not_selected_while_available() {
+        let facts = facts(
+            vec![model("codex", "codex-model"), model("pi", "api-model")],
+            ApiFallback::AllowedAfterSubscriptions,
+            500,
+        );
+        let schedule = authorize_and_schedule(&facts, ProduceReason::Initial);
+        assert!(schedule.scheduled.iter().any(|item| matches!(
+            item,
+            ScheduledProducer::ReadyJob(job) if job.agent_model == model("codex", "codex-model")
+        )));
+        assert!(!schedule.scheduled.iter().any(|item| matches!(
+            item,
+            ScheduledProducer::ReadyJob(job) if job.agent_model.harness == "pi"
+        )));
+    }
+
+    #[test]
+    fn s17_2_empty_subscription_candidates_enter_api_lane_with_guards() {
+        let allowed = facts(
+            vec![model("pi", "api-model")],
+            ApiFallback::AllowedAfterSubscriptions,
+            500,
+        );
+        let schedule = authorize_and_schedule(&allowed, ProduceReason::Initial);
+        assert!(schedule.scheduled.iter().any(|item| matches!(
+            item,
+            ScheduledProducer::ReadyJob(job) if job.agent_model.harness == "pi"
+        )));
+
+        for (fallback, budget) in [
+            (ApiFallback::Forbidden, 500),
+            (ApiFallback::AllowedAfterSubscriptions, 0),
+        ] {
+            let blocked = facts(vec![model("pi", "api-model")], fallback, budget);
+            let schedule = authorize_and_schedule(&blocked, ProduceReason::Initial);
+            assert!(!schedule.scheduled.iter().any(|item| matches!(
+                item,
+                ScheduledProducer::ReadyJob(job) if job.agent_model.harness == "pi"
+            )));
+        }
+
+        semantic_repair_reuses_pi_with_api_lane_guards();
+    }
+
+    #[test]
+    fn semantic_repair_reuses_pi_only_when_api_lane_is_authorized_and_budgeted() {
+        let mut facts = facts(
+            vec![model("pi", "api-model")],
+            ApiFallback::AllowedAfterSubscriptions,
+            500,
+        );
+        let stage = facts.plan.as_ref().unwrap().stages[0].clone();
+        let failed_attempt = JobRef {
+            job: JobId::from("prior-pi-job"),
+            attempt: 1,
+        };
+        facts.jobs.push(Job {
+            r#ref: failed_attempt.clone(),
+            claim: facts.claim.id.clone(),
+            stage: stage.id.clone(),
+            persona: stage.persona,
+            agent_model: model("pi", "api-model"),
+            shell: Shell::Bash,
+            stage_contract_digest: stage.contract_digest(),
+            input: InputManifest {
+                skill_list_digest: Digest([1; 32]),
+                required_skill_digests: BTreeSet::new(),
+                seed_inputs: BTreeMap::new(),
+                candidate_input: None,
+                ship_candidate_input: None,
+                memory_bundle: None,
+                expected_build: None,
+            },
+            reservation: ReservationId::from("reservation"),
+            generation: 1,
+            state: JobState::Terminal { collected: true },
+            last_runtime_envelope: None,
+            current: false,
+        });
+        let reason = ProduceReason::SemanticRepair { failed_attempt };
+        let scheduled = authorize_and_schedule(&facts, reason.clone());
+        assert!(scheduled.scheduled.iter().any(|item| matches!(
+            item,
+            ScheduledProducer::ReadyJob(job) if job.agent_model.harness == "pi"
+        )));
+        facts.authorization.api_fallback = ApiFallback::Forbidden;
+        let blocked = authorize_and_schedule(&facts, reason);
+        assert!(!blocked.scheduled.iter().any(|item| matches!(
+            item,
+            ScheduledProducer::ReadyJob(job) if job.agent_model.harness == "pi"
+        )));
+    }
+
+    fn semantic_repair_reuses_pi_with_api_lane_guards() {
+        let codex = model("codex", "codex-model");
+        let pi = model("pi", "api-model");
+        let (facts, reason) = semantic_repair_facts(
+            vec![codex.clone(), pi.clone()],
+            ApiFallback::AllowedAfterSubscriptions,
+            500,
+        );
+        let scheduled = authorize_and_schedule_with(&facts, reason.clone(), &RejectJudgment);
+        assert!(
+            scheduled.scheduled.iter().any(|item| matches!(
+                item,
+                ScheduledProducer::ReadyJob(job) if job.agent_model == pi
+            )),
+            "unexpected schedule: scheduled={:?}, removed={:?}, waits={:?}",
+            scheduled.scheduled,
+            scheduled.removed,
+            scheduled.waits
+        );
+        assert!(!scheduled.scheduled.iter().any(|item| matches!(
+            item,
+            ScheduledProducer::ReadyJob(job) if job.agent_model == codex
+        )));
+        let trace = fallback_trace(
+            std::slice::from_ref(&pi),
+            &facts.resources,
+            ApiFallback::AllowedAfterSubscriptions,
+            Units(100),
+        );
+        assert_eq!(trace.selected, Some(pi.clone()));
+        assert!(trace.entered_api);
+
+        for (fallback, budget) in [
+            (ApiFallback::AllowedAfterSubscriptions, 0),
+            (ApiFallback::Forbidden, 500),
+        ] {
+            let (facts, reason) =
+                semantic_repair_facts(vec![codex.clone(), pi.clone()], fallback, budget);
+            let scheduled = authorize_and_schedule(&facts, reason);
+            assert!(!scheduled.scheduled.iter().any(|item| matches!(
+                item,
+                ScheduledProducer::ReadyJob(job) if job.agent_model.harness == "pi"
+            )));
+            assert!(scheduled
+                .removed
+                .iter()
+                .any(|(_, reason)| { reason == &BlockedReason::NoEligibleAgentModel }));
+            let trace = fallback_trace(
+                std::slice::from_ref(&pi),
+                &facts.resources,
+                fallback,
+                Units(100),
+            );
+            assert!(!trace.entered_api);
+            assert_eq!(
+                trace.refusal.as_deref(),
+                Some(if budget == 0 {
+                    "API budget 不足"
+                } else {
+                    "pi 不可用"
+                })
+            );
+        }
+
+        let (mut capacity_facts, reason) = semantic_repair_facts(
+            vec![codex.clone(), pi.clone()],
+            ApiFallback::AllowedAfterSubscriptions,
+            500,
+        );
+        capacity_facts.resources.running_jobs_global =
+            capacity_facts.authorization.max_concurrent_jobs_global;
+        let capacity = authorize_and_schedule(&capacity_facts, reason);
+        assert!(capacity.waits.contains(&WaitingCondition::AgentCapacity));
+        assert!(capacity.removed.is_empty());
+        assert!(!capacity
+            .scheduled
+            .iter()
+            .any(|item| matches!(item, ScheduledProducer::ReadyJob(_))));
+
+        let (facts, reason) =
+            semantic_repair_facts(vec![codex], ApiFallback::AllowedAfterSubscriptions, 500);
+        let unauthorized = authorize_and_schedule(&facts, reason);
+        assert!(!unauthorized.scheduled.iter().any(|item| matches!(
+            item,
+            ScheduledProducer::ReadyJob(job) if job.agent_model.harness == "pi"
+        )));
+        assert!(unauthorized
+            .removed
+            .iter()
+            .any(|(_, reason)| { reason == &BlockedReason::NoEligibleAgentModel }));
+    }
+
+    #[test]
+    fn f_pi9_c_model_independence_can_empty_cli_lane_before_pi() {
+        use crate::authorization::IndependenceRequirement;
+        use crate::workflow::{KindParams, WorkflowKind};
+
+        let external = ClaimFactsBuilder::development_m2()
+            .accepted_candidate("pi-independent-review", "T0")
+            .build();
+        let mut facts: ClaimFacts = serde_json::from_value(
+            serde_json::to_value(external).expect("serialize candidate fixture"),
+        )
+        .expect("decode candidate fixture");
+        let codex = model("codex", "gpt-6-luna");
+        let pi = model("pi", "api-model");
+        facts.authorization.allowed_agent_models = vec![codex.clone(), pi.clone()];
+        facts.authorization.api_fallback = ApiFallback::AllowedAfterSubscriptions;
+        facts.authorization.independence = IndependenceRequirement::DifferentAgentModel;
+        facts.resources.api_budget_remaining = Units(500);
+        facts.budgets.push(
+            Budget::new(
+                BudgetId::from("pi-independent-claim-budget"),
+                BudgetScope::Claim,
+                BudgetOwner::Claim(facts.claim.id.clone()),
+                Units(100),
+            )
+            .expect("candidate fixture claim budget matches claim"),
+        );
+        facts.workflow.kind = WorkflowKind::CrossValidation;
+        facts.workflow.params = KindParams::CrossValidation {
+            required_independent_reviews: 2,
+            independence: IndependenceRequirement::DifferentAgentModel,
+        };
+        facts.plan.as_mut().unwrap().workflow = facts.workflow.identity();
+        facts.resources.subscriptions = [
+            SubscriptionAvailability {
+                subscription: "codex-sub".into(),
+                agent_model: codex,
+                weekly_remaining_pct: Some(80),
+                five_hour_exhausted: false,
+                rate_limited_retry_after_secs: None,
+                credential_ok: true,
+                cli_present: true,
+                weekly_reset_unix: None,
+                five_hour_reset_unix: None,
+                observed_unix: None,
+                valid_until_unix: None,
+                weekly_observed_unix: None,
+                five_hour_observed_unix: None,
+            },
+            SubscriptionAvailability {
+                subscription: "pi-sub".into(),
+                agent_model: pi.clone(),
+                weekly_remaining_pct: Some(80),
+                five_hour_exhausted: false,
+                rate_limited_retry_after_secs: None,
+                credential_ok: true,
+                cli_present: true,
+                weekly_reset_unix: None,
+                five_hour_reset_unix: None,
+                observed_unix: None,
+                valid_until_unix: None,
+                weekly_observed_unix: None,
+                five_hour_observed_unix: None,
+            },
+        ]
+        .into();
+        let review = facts
+            .plan
+            .as_ref()
+            .unwrap()
+            .stages
+            .iter()
+            .find(|stage| stage.id.as_ref() == "review")
+            .unwrap()
+            .id
+            .clone();
+        let reconciled = reconcile_from_facts(&facts);
+        let authorized = apply_authorization(
+            &facts,
+            &reconciled,
+            vec![producer_on_stage(review, ProduceReason::Initial)],
+            &DeterministicFallback,
+        );
+        let mut scheduled = schedule_resources(&facts, authorized.kept);
+        scheduled.removed.extend(authorized.removed);
+        assert!(scheduled.scheduled.iter().any(|item| matches!(
+            item,
+            ScheduledProducer::ReadyJob(job) if job.agent_model == pi
+        )), "pi should be selected after model_independent removes the CLI model; scheduled={:?}, waits={:?}, removed={:?}", scheduled.scheduled, scheduled.waits, scheduled.removed);
+    }
+
+    #[test]
+    fn f_pi9_e_fresh_pi_candidate_waits_when_global_capacity_is_full() {
+        let mut facts = facts(
+            vec![model("pi", "api-model")],
+            ApiFallback::AllowedAfterSubscriptions,
+            500,
+        );
+        facts.resources.running_jobs_global = facts.authorization.max_concurrent_jobs_global;
+        let scheduled = authorize_and_schedule(&facts, ProduceReason::Initial);
+        assert!(scheduled.waits.contains(&WaitingCondition::AgentCapacity));
+        assert!(scheduled.removed.is_empty());
+        assert!(!scheduled
+            .scheduled
+            .iter()
+            .any(|item| matches!(item, ScheduledProducer::ReadyJob(_))));
+    }
+
+    #[test]
+    fn f_pi9_f_semantic_repair_never_changes_a_previous_non_pi_model() {
+        let codex = model("codex", "codex-model");
+        let pi = model("pi", "api-model");
+
+        let (mut unauthorized, reason) = semantic_repair_facts(
+            vec![pi.clone()],
+            ApiFallback::AllowedAfterSubscriptions,
+            500,
+        );
+        unauthorized.jobs.last_mut().unwrap().agent_model = codex.clone();
+        let first = authorize_and_schedule(&unauthorized, reason);
+        assert!(!first.scheduled.iter().any(|item| matches!(
+            item,
+            ScheduledProducer::ReadyJob(job) if job.agent_model == pi
+        )));
+        assert!(first
+            .removed
+            .iter()
+            .any(|(_, reason)| { reason == &BlockedReason::NoEligibleAgentModel }));
+
+        let (mut unavailable, reason) = semantic_repair_facts(
+            vec![codex.clone(), pi.clone()],
+            ApiFallback::AllowedAfterSubscriptions,
+            500,
+        );
+        unavailable.jobs.last_mut().unwrap().agent_model = codex;
+        unavailable.resources.subscriptions[0].weekly_remaining_pct = Some(5);
+        let second = authorize_and_schedule(&unavailable, reason);
+        assert!(!second.scheduled.iter().any(|item| matches!(
+            item,
+            ScheduledProducer::ReadyJob(job) if job.agent_model == pi
+        )));
+        assert!(second
+            .removed
+            .iter()
+            .any(|(_, reason)| { reason == &BlockedReason::NoEligibleAgentModel }));
+    }
+
+    #[test]
+    fn f_pi9_missing_failed_attempt_cannot_open_the_pi_api_lane() {
+        let pi = model("pi", "api-model");
+        let facts = facts(
+            vec![pi.clone()],
+            ApiFallback::AllowedAfterSubscriptions,
+            500,
+        );
+        let reason = ProduceReason::SemanticRepair {
+            failed_attempt: JobRef {
+                job: JobId::from("missing-prior-job"),
+                attempt: 1,
+            },
+        };
+        let scheduled = authorize_and_schedule(&facts, reason);
+        assert!(!scheduled.scheduled.iter().any(|item| matches!(
+            item,
+            ScheduledProducer::ReadyJob(job) if job.agent_model == pi
+        )));
+        assert!(scheduled
+            .removed
+            .iter()
+            .any(|(_, reason)| { reason == &BlockedReason::NoEligibleAgentModel }));
+    }
+
+    proptest! {
+        #[test]
+        fn f_pi6_fallback_trace_selected_matches_next_step_derivation(
+            has_snapshot in any::<bool>(),
+            quota in 0u8..=100,
+            five_hour_exhausted in any::<bool>(),
+            waiting in any::<bool>(),
+            credential_ok in any::<bool>(),
+            cli_present in any::<bool>(),
+            reservation_count in 0usize..=3,
+            reservation_quota_pct in 0u8..=100,
+            reservation_slot in any::<bool>(),
+            reservation_released in any::<bool>(),
+            api_allowed in any::<bool>(),
+            budget in 0u64..=500,
+        ) {
+            let codex = model("codex", "codex-model");
+            let pi = model("pi", "api-model");
+            let fallback = if api_allowed {
+                ApiFallback::AllowedAfterSubscriptions
+            } else {
+                ApiFallback::Forbidden
+            };
+            let mut facts = facts(vec![codex.clone(), pi.clone()], fallback, budget);
+            if has_snapshot {
+                facts.resources.subscriptions[0].weekly_remaining_pct = Some(quota);
+                facts.resources.subscriptions[0].five_hour_exhausted = five_hour_exhausted;
+                facts.resources.subscriptions[0].rate_limited_retry_after_secs = waiting.then_some(30);
+                facts.resources.subscriptions[0].credential_ok = credential_ok;
+                facts.resources.subscriptions[0].cli_present = cli_present;
+            } else {
+                facts.resources.subscriptions.clear();
+            }
+            facts.resources.subscription_reservations = (0..reservation_count)
+                .map(|index| SubscriptionReservationRecord {
+                    subscription: "codex-sub".into(),
+                    job: JobRef {
+                        job: JobId::from(format!("reservation-{index}")),
+                        attempt: 1,
+                    },
+                    slot: reservation_slot,
+                    quota_pct: reservation_quota_pct,
+                    reserved_seq: Seq(index as u64 + 1),
+                    released_seq: reservation_released.then_some(Seq(index as u64 + 10)),
+                })
+                .collect();
+
+            let scheduled = authorize_and_schedule(&facts, ProduceReason::Initial);
+            let derived = scheduled.scheduled.iter().find_map(|item| match item {
+                ScheduledProducer::ReadyJob(job) => Some(job.agent_model.clone()),
+                _ => None,
+            });
+            let trace = fallback_trace(
+                &[codex, pi],
+                &facts.resources,
+                fallback,
+                Units(100),
+            );
+            prop_assert_eq!(trace.selected.clone(), derived);
+            if waiting && has_snapshot && credential_ok && cli_present {
+                prop_assert!(trace.selected.is_none());
+                prop_assert!(!trace.entered_api);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod m3_wp1_selection_tests {
     use super::*;
     use crate::ports::DeterministicFallback;
@@ -4064,7 +4693,8 @@ pub(crate) fn apply_authorization(
                         .allowed_agent_models
                         .iter()
                         .filter(|model| {
-                            reassign_from.as_ref() != Some(*model)
+                            model.harness != "pi"
+                                && reassign_from.as_ref() != Some(*model)
                                 && semantic_model
                                     .as_ref()
                                     .map_or(true, |previous| *model == previous)
@@ -4073,6 +4703,41 @@ pub(crate) fn apply_authorization(
                         .cloned()
                         .collect::<Vec<_>>()
                 };
+                // A valid SemanticRepair may reuse the exact model from its referenced failed
+                // attempt, including Pi. A missing reference must not open the generic Pi lane.
+                if eligible.is_empty()
+                    && !local_gate_stage
+                    && matches!(&reason, ProduceReason::SemanticRepair { .. })
+                {
+                    if let Some(previous) = semantic_model
+                        .as_ref()
+                        .filter(|model| model.harness == "pi")
+                    {
+                        if let Some(api) = api_lane_pi(
+                            facts,
+                            reconciled,
+                            &stage_definition,
+                            reassign_from.as_ref(),
+                            Some(previous),
+                        ) {
+                            eligible.push(api);
+                        }
+                    }
+                }
+                if eligible.is_empty()
+                    && !local_gate_stage
+                    && !matches!(&reason, ProduceReason::SemanticRepair { .. })
+                {
+                    if let Some(api) = api_lane_pi(
+                        facts,
+                        reconciled,
+                        &stage_definition,
+                        reassign_from.as_ref(),
+                        semantic_model.as_ref(),
+                    ) {
+                        eligible.push(api);
+                    }
+                }
                 if eligible.is_empty() {
                     removed.push((producer, BlockedReason::NoEligibleAgentModel));
                     continue;
@@ -4264,6 +4929,28 @@ pub(crate) fn schedule_resources(
                     }
                 }
                 let gate_stage = agent_model == AgentModel::local_gate();
+                if !gate_stage && agent_model.harness == "pi" {
+                    if facts.authorization.api_fallback != ApiFallback::AllowedAfterSubscriptions
+                        || facts.resources.api_budget_remaining.0 == 0
+                    {
+                        removed.push((source_producer, BlockedReason::NoEligibleAgentModel));
+                        continue;
+                    }
+                    if let Some(waiting) = resource_capacity_wait(facts, &agent_model) {
+                        waits.push(waiting);
+                    } else {
+                        scheduled.push(ScheduledProducer::ReadyJob(ReadyJob {
+                            stage: stage.clone(),
+                            persona: stage_persona(facts, &stage),
+                            attempt,
+                            agent_model,
+                            input: input_manifest,
+                            stage_contract_digest,
+                            estimated_units,
+                        }));
+                    }
+                    continue;
+                }
                 let matched = facts
                     .resources
                     .subscriptions
@@ -5532,6 +6219,7 @@ fn input_manifest(
             crate::skill::SkillListSnapshot {
                 entries: Vec::new(),
                 scanned_seq: facts.observed_seq,
+                source: None,
             },
             Digest::of("missing-skill-list"),
         ),
@@ -5650,6 +6338,31 @@ fn stage_persona(facts: &ClaimFacts, stage: &StageId) -> Persona {
         .as_ref()
         .and_then(|plan| plan.stages.iter().find(|candidate| &candidate.id == stage))
         .map_or(Persona::Planner, |stage| stage.persona)
+}
+
+fn api_lane_pi(
+    facts: &ClaimFacts,
+    reconciled: &Reconciled,
+    stage: &Stage,
+    reassign_from: Option<&AgentModel>,
+    semantic_model: Option<&AgentModel>,
+) -> Option<AgentModel> {
+    if facts.authorization.api_fallback != ApiFallback::AllowedAfterSubscriptions
+        || facts.resources.api_budget_remaining.0 == 0
+    {
+        return None;
+    }
+    facts
+        .authorization
+        .allowed_agent_models
+        .iter()
+        .find(|model| {
+            model.harness == "pi"
+                && reassign_from != Some(*model)
+                && semantic_model.map_or(true, |previous| *model == previous)
+                && model_independent(facts, reconciled, stage, model)
+        })
+        .cloned()
 }
 
 fn model_independent(
@@ -6350,6 +7063,8 @@ mod wp15_resource_tests {
             five_hour_reset_unix: None,
             observed_unix: None,
             valid_until_unix: None,
+            weekly_observed_unix: None,
+            five_hour_observed_unix: None,
         }];
         facts.resources.running_jobs_per_subscription = BTreeMap::from([("codex".into(), 1)]);
         facts.resources.workspace_capacity = 10;

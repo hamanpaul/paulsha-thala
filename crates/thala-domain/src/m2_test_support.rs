@@ -165,6 +165,7 @@ pub(crate) fn skills(entries: Vec<SkillListEntry>) -> SkillListSnapshot {
     SkillListSnapshot {
         entries,
         scanned_seq: Seq(1),
+        source: None,
     }
 }
 

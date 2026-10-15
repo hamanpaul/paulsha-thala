@@ -174,6 +174,7 @@ mod tests {
                 SnapshotBody::SkillList(SkillListSnapshot {
                     entries: vec![],
                     scanned_seq: Seq(2),
+                    source: None,
                 }),
             )
             .unwrap(),

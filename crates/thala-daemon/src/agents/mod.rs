@@ -207,6 +207,7 @@ fn known_free_command_argv(
     // This is a closed set: a newly evidenced free command must update this table and its
     // command-table regression test together; editing JSON alone cannot authorize a spawn.
     let expected: &[&str] = match (harness, kind) {
+        (HarnessKind::Pi, _) => return false,
         (_, HarnessCommandKind::Version) => &["--version"],
         (HarnessKind::Codex, HarnessCommandKind::LoginStatus) => &["login", "status"],
         (HarnessKind::Claude, HarnessCommandKind::LoginStatus) => &["auth", "status"],
@@ -278,7 +279,10 @@ pub fn adapter_for(
     fake_harness: bool,
     table: &HarnessCommandTable,
 ) -> Option<Box<dyn AgentPort>> {
-    if table.harness != harness || !harness_table_free_commands_valid(table) {
+    if harness == HarnessKind::Pi
+        || table.harness != harness
+        || !harness_table_free_commands_valid(table)
+    {
         return None;
     }
     #[cfg(feature = "test-support")]
@@ -308,6 +312,7 @@ impl AgentPort for HarnessAdapter {
             HarnessKind::Codex => codex::discover(table, runner),
             HarnessKind::Claude => claude::discover(table, runner),
             HarnessKind::Agy => agy::discover(table, runner),
+            HarnessKind::Pi => crate::discovery::empty_discovery(HarnessKind::Pi),
         }
     }
 
@@ -320,6 +325,9 @@ impl AgentPort for HarnessAdapter {
             HarnessKind::Codex => codex::launch_argv(launch, prompt_file),
             HarnessKind::Claude => claude::launch_argv(launch, prompt_file),
             HarnessKind::Agy => agy::launch_argv(launch, prompt_file),
+            HarnessKind::Pi => Err(AgentError::UnsupportedOption(
+                "pi has no harness adapter".into(),
+            )),
         }
     }
 
@@ -349,6 +357,14 @@ impl AgentPort for HarnessAdapter {
                 stderr_path,
                 payload_path,
             ),
+            HarnessKind::Pi => CollectedFacts {
+                observed_agent_model: None,
+                payload: None,
+                failure_markers: BTreeSet::new(),
+                used_skills: Vec::new(),
+                skill_usage_reported: false,
+                rate_limit_retry_after_secs: None,
+            },
         };
         collected
     }

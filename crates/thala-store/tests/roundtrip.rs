@@ -366,6 +366,8 @@ fn roundtrips_all_six_snapshot_kinds() {
                 five_hour_reset_unix: None,
                 observed_unix: None,
                 valid_until_unix: None,
+                weekly_observed_unix: None,
+                five_hour_observed_unix: None,
             }),
         )
         .unwrap(),

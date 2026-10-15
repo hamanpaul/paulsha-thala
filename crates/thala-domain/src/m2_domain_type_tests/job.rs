@@ -174,6 +174,7 @@ fn m2_stage_required_skill_digests_retire_superseded_name_resolutions() {
                 })
                 .collect(),
             scanned_seq: Seq(1),
+            source: None,
         }
     }
     fn stage(names: &[&str], digests: &[Digest]) -> Stage {

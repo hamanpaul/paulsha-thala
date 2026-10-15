@@ -696,6 +696,8 @@ mod m3_wp4_followup_tests {
             five_hour_reset_unix: None,
             observed_unix: Some(100),
             valid_until_unix: Some(500),
+            weekly_observed_unix: None,
+            five_hour_observed_unix: None,
         }
     }
 

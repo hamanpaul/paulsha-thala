@@ -953,6 +953,7 @@ fn harness_name(harness: thala_domain::agent::HarnessKind) -> &'static str {
         thala_domain::agent::HarnessKind::Codex => "codex",
         thala_domain::agent::HarnessKind::Claude => "claude",
         thala_domain::agent::HarnessKind::Agy => "agy",
+        thala_domain::agent::HarnessKind::Pi => "pi",
     }
 }
 
@@ -1596,6 +1597,8 @@ mod tests {
             five_hour_reset_unix: None,
             observed_unix: None,
             valid_until_unix: None,
+            weekly_observed_unix: None,
+            five_hour_observed_unix: None,
         };
         let mut markers = BTreeSet::new();
         markers.insert(thala_domain::agent::FailureMarker::RateLimited);
@@ -1639,6 +1642,26 @@ mod tests {
             },
             model,
         )
+    }
+
+    #[test]
+    fn capability_after_job_does_not_discover_pi_from_job_outcomes() {
+        let pi = AgentModel {
+            harness: "pi".into(),
+            model: "api-model".into(),
+        };
+
+        assert_eq!(
+            capability_after_job(
+                None,
+                &pi,
+                &JobOutcome::Completed {
+                    payload: serde_json::Value::Null,
+                },
+                1_000,
+            ),
+            None
+        );
     }
 
     #[test]

@@ -155,6 +155,7 @@ pub fn run_wrapper(
                 "codex" => HarnessKind::Codex,
                 "claude" => HarnessKind::Claude,
                 "agy" => HarnessKind::Agy,
+                "pi" => HarnessKind::Pi,
                 _ => return Err(invalid_input("launch agent model has unknown harness")),
             };
             let table = config
@@ -168,6 +169,7 @@ pub fn run_wrapper(
                         HarnessKind::Codex => "codex",
                         HarnessKind::Claude => "claude",
                         HarnessKind::Agy => "agy",
+                        HarnessKind::Pi => "pi",
                     }
             });
             let Some(adapter) = crate::agents::adapter_for(harness, fake_harness, table) else {
@@ -515,6 +517,7 @@ fn harness_launch_violation(launch: &LaunchRecord, config: &DaemonConfig) -> Opt
         "codex" => HarnessKind::Codex,
         "claude" => HarnessKind::Claude,
         "agy" => HarnessKind::Agy,
+        "pi" => HarnessKind::Pi,
         other => return Some(format!("unknown harness \"{other}\"")),
     };
     let Some(configured) = config.harness_executables.get(&harness) else {

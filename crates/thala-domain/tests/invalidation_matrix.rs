@@ -243,6 +243,7 @@ fn correctness_snapshot(kind: SnapshotKind, revision: u64) -> Snapshot {
                 validation: SkillValidation::Valid,
             }],
             scanned_seq: Seq(revision),
+            source: None,
         }),
         _ => unreachable!("only correctness snapshots are used here"),
     };
@@ -1021,6 +1022,7 @@ fn s12_2_row_12_skill_list_changed() {
             validation: SkillValidation::Valid,
         }],
         scanned_seq: Seq(facts.observed_seq.0 + 1),
+        source: None,
     };
     let new_digest = new_list.list_digest();
     let snapshot = Snapshot::new(
@@ -1293,6 +1295,8 @@ fn subscription(subscription: &str, agent_model: AgentModel) -> SubscriptionAvai
         five_hour_reset_unix: None,
         observed_unix: None,
         valid_until_unix: None,
+        weekly_observed_unix: None,
+        five_hour_observed_unix: None,
     }
 }
 

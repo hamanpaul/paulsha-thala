@@ -905,6 +905,8 @@ fn harvest_writes_quota_snapshot_and_hint_in_same_transaction() {
         five_hour_reset_unix: None,
         observed_unix: Some(20),
         valid_until_unix: Some(3_620),
+        weekly_observed_unix: None,
+        five_hour_observed_unix: None,
     });
     let before: (i64, i64, i64) = connection
         .query_row(

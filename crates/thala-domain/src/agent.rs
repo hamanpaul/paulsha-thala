@@ -1,4 +1,5 @@
 use crate::authorization::AgentModel;
+use crate::budget::{BudgetUnitKind, Units};
 use crate::digest::Digest;
 use crate::evidence::{EvidenceVerdict, Finding};
 use crate::facts::ClaimFacts;
@@ -25,6 +26,7 @@ pub enum HarnessKind {
     Codex,
     Claude,
     Agy,
+    Pi,
 }
 
 impl HarnessKind {
@@ -33,6 +35,7 @@ impl HarnessKind {
             Self::Codex => "codex",
             Self::Claude => "claude",
             Self::Agy => "agy",
+            Self::Pi => "pi",
         }
     }
 }
@@ -60,6 +63,48 @@ pub enum LoginState {
     LoggedIn,
     LoggedOut,
     Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiEndpointKind {
+    AzureOpenAi,
+    LiteLlm,
+}
+
+/// pi 的 API profile；不含任何 secret。`key_file` 是憑證來源目錄下的相對路徑。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiProfileRecord {
+    pub profile: String,
+    pub endpoint: ApiEndpointKind,
+    pub base_url: String,
+    pub models: Vec<String>,
+    pub key_file: String,
+    pub unit_kind: BudgetUnitKind,
+    pub reserve_units_per_job: Units,
+    pub budget_version: u32,
+}
+
+/// pi 的登入狀態純判定；不讀 key 內容、不連網。
+/// profile 合法條件：profile 名稱、base URL 與 key 路徑非空，model 清單及每個 model 名稱非空，
+/// 單位為 KiloTokens，reserve 為正，且 budget version 存在（大於 0）。
+pub fn api_profile_login_state(profile: &ApiProfileRecord, key_file_present: bool) -> LoginState {
+    let valid = !profile.profile.trim().is_empty()
+        && !profile.base_url.trim().is_empty()
+        && !profile.models.is_empty()
+        && profile.models.iter().all(|model| !model.trim().is_empty())
+        && !profile.key_file.trim().is_empty()
+        && profile.unit_kind == BudgetUnitKind::KiloTokens
+        && profile.reserve_units_per_job.0 > 0
+        && profile.budget_version > 0;
+    if !valid {
+        LoginState::Unknown
+    } else if key_file_present {
+        LoginState::LoggedIn
+    } else {
+        LoginState::LoggedOut
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,6 +171,8 @@ pub fn availability_inputs(
         five_hour_reset_unix: quota.and_then(|q| q.five_hour_reset_unix),
         observed_unix: Some(record.observed_unix),
         valid_until_unix: quota.map(|q| observation_valid_until(record.observed_unix, q)),
+        weekly_observed_unix: None,
+        five_hour_observed_unix: None,
     }
 }
 

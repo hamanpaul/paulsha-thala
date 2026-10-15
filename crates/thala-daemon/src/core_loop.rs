@@ -359,6 +359,7 @@ fn harness_name(harness: HarnessKind) -> &'static str {
         HarnessKind::Codex => "codex",
         HarnessKind::Claude => "claude",
         HarnessKind::Agy => "agy",
+        HarnessKind::Pi => "pi",
     }
 }
 
@@ -1050,6 +1051,7 @@ fn model_reports_required_skills(
         "codex" => thala_domain::agent::HarnessKind::Codex,
         "claude" => thala_domain::agent::HarnessKind::Claude,
         "agy" => thala_domain::agent::HarnessKind::Agy,
+        "pi" => thala_domain::agent::HarnessKind::Pi,
         _ => return false,
     };
     let Some(table) = harness_tables.iter().find(|table| table.harness == harness) else {

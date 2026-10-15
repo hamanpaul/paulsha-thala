@@ -32,4 +32,7 @@
 - Windows 的 `Shell::Bash` 只接受工具目錄解析出的 bash，不使用 `System32\bash.exe`；找不到則 `config_invalid` 並寫 doctor。
 - daemon spawn Core 前清除殘留 `core-stop` 旗標。
 - 收取時觀測檔不可讀或損壞即 fail-closed（`Failed(BranchMutation)`），不再視為無觀測。
-- E8 第 4 項 Thala usage 已交付：薄 skill `thala-usage`（canonical store 登記、固定副本與 digest 已驗；實機驗收仍未執行，E8 維持未完成）。
+- E8 第 4 項 Thala usage 已交付：薄 skill `thala-usage`（canonical store 登記、固定副本與 digest 已驗；2026-10-15 Linux 實機驗收完成）。
+- E4 真實 harness 證據完成（2026-10-15，Linux 實機；codex 與 claude 各一組真實 job，skill 經掛載目錄交付並回報使用）。
+- 出貨表更新：codex、claude 的 `skill_support`＝`materialized_directory`、`skill_usage_reporting`＝`true`；`launch_argv` 加權限旗標（codex `--sandbox workspace-write`；claude `--permission-mode acceptEdits --add-dir {skills}`）。
+- Core 每 tick 清除已結案 claim 的無法讀 tip 狀態（`TargetTipWatch.unreadable`）。

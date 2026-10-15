@@ -822,16 +822,24 @@ fn launch_one_inner(
     }
     let nonce = random_nonce()?;
     let prompt_path = runtime_dir.join("prompt.md");
+    // Path and environment text are computed once so the harness argv (which substitutes the job
+    // home, skill mount and worktree), the prompt's Skills section and the LaunchRecord carry
+    // identical values.
+    let skill_mount_text = launch_record_path_text(&skill_mount)?;
     if !gate_job {
         let payload_path = absolute_path(&job_home)?.join("payload.json");
-        let prompt = build_prompt(initial_facts, stage, &payload_path);
+        let prompt = build_prompt(
+            initial_facts,
+            stage,
+            &payload_path,
+            Path::new(&skill_mount_text),
+            &receipt.skills,
+            usage_reporting,
+        );
         write_private_file(&prompt_path, prompt.as_bytes(), runtime_owner)?;
     }
     let shell_program = shell_program(config, job.shell)?;
-    // Path and environment text are computed once so the harness argv (which substitutes the job
-    // home, skill mount and worktree) and the LaunchRecord carry identical values.
     let job_home_text = launch_record_path_text(&job_home)?;
-    let skill_mount_text = launch_record_path_text(&skill_mount)?;
     let worktree_path_text = worktree_path
         .as_deref()
         .map(|path| launch_record_path_text(Path::new(path)))
@@ -1243,7 +1251,14 @@ fn reservation_is_open(facts: &ClaimFacts, job: &Job) -> bool {
         .is_some_and(|entry| entry.kind == LedgerKind::Reserve)
 }
 
-fn build_prompt(facts: &ClaimFacts, stage: &Stage, payload_path: &Path) -> String {
+fn build_prompt(
+    facts: &ClaimFacts,
+    stage: &Stage,
+    payload_path: &Path,
+    skill_mount: &Path,
+    materialized_skills: &[(String, thala_domain::digest::Digest)],
+    usage_reporting_required: bool,
+) -> String {
     let mut prompt = String::from("# Required skills\n");
     if stage.required_skill_names.is_empty() {
         prompt.push_str("無\n");
@@ -1254,6 +1269,33 @@ fn build_prompt(facts: &ClaimFacts, stage: &Stage, payload_path: &Path) -> Strin
             prompt.push_str(name);
             prompt.push('\n');
         }
+    }
+
+    prompt.push_str("\n# Skills\n");
+    prompt.push_str("skill 掛載目錄：`");
+    prompt.push_str(&skill_mount.to_string_lossy());
+    prompt.push_str(
+        "`（環境變數 THALA_SKILLS_DIR 相同）。每個 skill 位於 `<目錄>/<name>/SKILL.md`。\n",
+    );
+    prompt.push_str("本 job 可用的 skill（name、digest）：\n");
+    if materialized_skills.is_empty() {
+        prompt.push_str("無\n");
+    } else {
+        for (name, digest) in materialized_skills {
+            prompt.push_str("- ");
+            prompt.push_str(name);
+            prompt.push(' ');
+            prompt.push_str(&digest.to_string());
+            prompt.push('\n');
+        }
+    }
+    prompt.push_str("使用回報：");
+    if usage_reporting_required {
+        prompt.push_str("本 harness 須回報。請在輸出檔頂層加入 `\"skill_usage_reported\": true` 與 `\"used_skills\": [{\"name\": \"<name>\", \"digest\": \"<上表 digest>\"}]`，只列實際讀取並依循的 skill；未使用任何 skill 時 `used_skills` 為 `[]`。\n");
+    } else {
+        prompt.push_str(
+            "本 harness 不需回報 skill 使用，請勿加入 `skill_usage_reported` 或 `used_skills`。\n",
+        );
     }
 
     prompt.push_str("\n# Goal\n");
@@ -1839,6 +1881,7 @@ mod discovery_freshness_tests {
 mod prompt_contract_tests {
     use super::build_prompt;
     use std::collections::BTreeSet;
+    use thala_domain::digest::Digest;
     use thala_testkit::builders::ClaimFactsBuilder;
 
     #[test]
@@ -1857,7 +1900,19 @@ mod prompt_contract_tests {
         let stage = stage.clone();
 
         let payload_path = std::path::Path::new("/tmp/job-home/payload.json");
-        let prompt = build_prompt(&facts, &stage, payload_path);
+        let skill_mount = std::path::Path::new("/tmp/job-home-skills/job@1");
+        let materialized = vec![
+            ("openspec-workflow".to_owned(), Digest([7; 32])),
+            ("preflight-ci".to_owned(), Digest([9; 32])),
+        ];
+        let prompt = build_prompt(
+            &facts,
+            &stage,
+            payload_path,
+            skill_mount,
+            &materialized,
+            true,
+        );
         let headings = prompt
             .lines()
             .filter(|line| line.starts_with("# "))
@@ -1866,6 +1921,7 @@ mod prompt_contract_tests {
             headings,
             [
                 "# Required skills",
+                "# Skills",
                 "# Goal",
                 "# Scope",
                 "# Constraints",
@@ -1874,11 +1930,10 @@ mod prompt_contract_tests {
                 "# Output",
             ]
         );
-
         let required_skills = prompt
             .split("# Required skills\n")
             .nth(1)
-            .and_then(|section| section.split("\n# Goal").next())
+            .and_then(|section| section.split("\n# Skills").next())
             .expect("required skills section");
         let listed = required_skills
             .lines()
@@ -1907,13 +1962,106 @@ mod prompt_contract_tests {
 
         let mut no_required_skills = stage.clone();
         no_required_skills.required_skill_names.clear();
-        let prompt_without_skills = build_prompt(&facts, &no_required_skills, payload_path);
+        let prompt_without_skills = build_prompt(
+            &facts,
+            &no_required_skills,
+            payload_path,
+            skill_mount,
+            &materialized,
+            true,
+        );
         let required_skills = prompt_without_skills
             .split("# Required skills\n")
             .nth(1)
-            .and_then(|section| section.split("\n# Goal").next())
+            .and_then(|section| section.split("\n# Skills").next())
             .expect("empty required skills section");
         assert_eq!(required_skills, "無\n");
+    }
+
+    #[test]
+    fn s9_6_prompt_lists_skill_mount_materialized_digests_and_reporting_branches() {
+        let facts = ClaimFactsBuilder::new("claim-prompt-skills").build();
+        let stage = facts
+            .plan
+            .as_ref()
+            .expect("fixture plan")
+            .stages
+            .iter()
+            .find(|stage| stage.id.as_ref() == "build")
+            .expect("builder stage")
+            .clone();
+        let payload_path = std::path::Path::new("/tmp/job-home/payload.json");
+        let skill_mount = std::path::Path::new("/tmp/job-home-skills/job@1");
+        let materialized = vec![
+            ("openspec-workflow".to_owned(), Digest([7; 32])),
+            ("preflight-ci".to_owned(), Digest([9; 32])),
+        ];
+
+        let reporting = build_prompt(
+            &facts,
+            &stage,
+            payload_path,
+            skill_mount,
+            &materialized,
+            true,
+        );
+        let skills = reporting
+            .split("\n# Skills\n")
+            .nth(1)
+            .and_then(|section| section.split("\n# Goal").next())
+            .expect("skills section");
+        assert!(skills.contains(&format!("`{}`", skill_mount.to_string_lossy())));
+        assert!(skills.contains("THALA_SKILLS_DIR"));
+        let expected_block = materialized
+            .iter()
+            .map(|(name, digest)| format!("- {name} {digest}\n"))
+            .collect::<String>();
+        assert!(
+            skills.contains(&format!(
+                "本 job 可用的 skill（name、digest）：\n{expected_block}使用回報："
+            )),
+            "{skills}"
+        );
+        let listed_digests = materialized
+            .iter()
+            .map(|(_, digest)| digest.to_string())
+            .collect::<Vec<_>>();
+        for digest in &listed_digests {
+            assert_eq!(digest.len(), 64, "{skills}");
+            assert!(
+                digest
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+                "{skills}"
+            );
+        }
+        assert!(skills.contains("\"skill_usage_reported\": true"));
+        assert!(skills.contains("\"used_skills\""));
+        assert!(!skills.contains("請勿加入"));
+
+        let no_reporting = build_prompt(
+            &facts,
+            &stage,
+            payload_path,
+            skill_mount,
+            &materialized,
+            false,
+        );
+        let skills = no_reporting
+            .split("\n# Skills\n")
+            .nth(1)
+            .and_then(|section| section.split("\n# Goal").next())
+            .expect("skills section");
+        assert!(skills.contains("請勿加入 `skill_usage_reported` 或 `used_skills`"));
+        assert!(!skills.contains("本 harness 須回報"));
+
+        let empty = build_prompt(&facts, &stage, payload_path, skill_mount, &[], true);
+        let skills = empty
+            .split("\n# Skills\n")
+            .nth(1)
+            .and_then(|section| section.split("\n# Goal").next())
+            .expect("skills section");
+        assert!(skills.contains("（name、digest）：\n無\n"), "{skills}");
     }
 }
 

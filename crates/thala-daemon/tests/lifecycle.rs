@@ -1800,10 +1800,18 @@ fn s11_cancel_after_daemon_restart_uses_durable_identity() {
         thread::sleep(Duration::from_millis(20));
     };
     assert_eq!(exit_reason, "tree_exited");
-    assert!(matches!(
-        common::launch_recovery::stub_core_harvest(&connection, &config, &job).unwrap(),
-        thala_store::write::HarvestOutcome::Collected(_)
-    ));
+    // The restarted daemon runs a real Core, which may harvest the job before this stub does
+    // (same race as s11_2; m3-wp10 ruling): the first stub call accepts either outcome, and the
+    // second must observe the durable collected flag.
+    let first = common::launch_recovery::stub_core_harvest(&connection, &config, &job).unwrap();
+    assert!(
+        matches!(
+            first,
+            thala_store::write::HarvestOutcome::Collected(_)
+                | thala_store::write::HarvestOutcome::AlreadyCollected
+        ),
+        "first stub harvest after the restart returned {first:?}"
+    );
     assert!(matches!(
         common::launch_recovery::stub_core_harvest(&connection, &config, &job).unwrap(),
         thala_store::write::HarvestOutcome::AlreadyCollected

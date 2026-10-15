@@ -254,6 +254,16 @@ fn expand_argv_template(
     Ok(expanded)
 }
 
+/// 移除已由 collect 讀取的 skill 回報鍵（`used_skills`、`skill_usage_reported`）。
+/// 這兩鍵是 Thala 與 harness 之間的回報通道，不屬於 planner／builder 的輸出契約；
+/// 保留時 `deny_unknown_fields` 的型別（如 `Plan`）採納會失敗。
+pub(crate) fn strip_skill_reporting_keys(payload: &mut Option<serde_json::Value>) {
+    if let Some(object) = payload.as_mut().and_then(serde_json::Value::as_object_mut) {
+        object.remove("used_skills");
+        object.remove("skill_usage_reported");
+    }
+}
+
 #[derive(Clone)]
 #[cfg(feature = "test-support")]
 struct FakeAgentAdapter(HarnessCommandTable);
@@ -438,7 +448,7 @@ impl AgentPort for FakeAgentAdapter {
         let stdout = read_small(stdout_path).unwrap_or_default();
         let stderr = read_small(stderr_path).unwrap_or_default();
         let payload_bytes = read_small(payload_path).ok();
-        let payload = payload_bytes
+        let mut payload = payload_bytes
             .as_deref()
             .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok());
         let mut failure_markers = BTreeSet::new();
@@ -490,6 +500,7 @@ impl AgentPort for FakeAgentAdapter {
             })
             .and_then(|event| event.get("agent_model").cloned())
             .and_then(|model| serde_json::from_value::<AgentModel>(model).ok());
+        strip_skill_reporting_keys(&mut payload);
         CollectedFacts {
             observed_agent_model,
             payload,

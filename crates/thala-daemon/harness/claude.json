@@ -22,10 +22,10 @@
   ],
   "models": ["claude-haiku-5-5", "claude-sonnet-5-5"],
   "model_aliases": [],
-  "launch_argv": ["-p", "--model", "{model}", "--output-format", "stream-json", "--verbose"],
+  "launch_argv": ["-p", "--model", "{model}", "--output-format", "stream-json", "--verbose", "--permission-mode", "acceptEdits", "--add-dir", "{skills}"],
   "identity_pointer": "assistant:/message/model",
-  "skill_support": "unknown",
-  "skill_usage_reporting": false,
+  "skill_support": "materialized_directory",
+  "skill_usage_reporting": true,
   "credential_files": [".claude/.credentials.json"],
   "dispatch_enabled": true
 }

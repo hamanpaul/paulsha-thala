@@ -1227,7 +1227,7 @@ pub(crate) fn collect_for_harness(
         now_unix(),
     );
     let stderr = read_small(stderr_path).unwrap_or_default();
-    let payload = read_small(payload_path)
+    let mut payload = read_small(payload_path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
     let mut failure_markers = stdout_facts.failure_markers.clone();
@@ -1250,6 +1250,7 @@ pub(crate) fn collect_for_harness(
         .and_then(|value| value.get("skill_usage_reported"))
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
+    crate::agents::strip_skill_reporting_keys(&mut payload);
     let observed_agent_model = identity_pointer
         .filter(|_| stdout_read_ok)
         .and_then(|pointer| {
@@ -1987,6 +1988,58 @@ mod tests {
 
         assert_eq!(program, r"C:\Windows\System32\cmd.exe");
         assert!(!program.contains('/'), "cmd.exe path was {program}");
+    }
+
+    #[test]
+    fn s9_6_collect_strips_skill_reporting_keys_so_plan_payload_still_adopts() {
+        use thala_domain::digest::Digest;
+        use thala_domain::plan::Plan;
+
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().join("job-home");
+        let plan: Plan = thala_testkit::builders::ClaimFactsBuilder::new("claim-skill-keys")
+            .build()
+            .plan
+            .expect("fixture plan");
+        let mut value = serde_json::to_value(&plan).unwrap();
+        let object = value.as_object_mut().expect("plan serializes as an object");
+        object.insert(
+            "used_skills".into(),
+            serde_json::json!([{
+                "name": "preflight-ci",
+                "digest": serde_json::to_value(Digest([7; 32])).unwrap(),
+            }]),
+        );
+        object.insert("skill_usage_reported".into(), serde_json::json!(true));
+        let payload = serde_json::to_vec(&value).unwrap();
+        // Without the strip, `deny_unknown_fields` would reject this payload as a Plan.
+        assert!(serde_json::from_slice::<Plan>(&payload).is_err());
+        let (stdout_path, stderr_path, payload_path) =
+            write_collection_fixture(directory.path(), &home, b"", &payload);
+
+        let collected = collect_for_harness(
+            HarnessKind::Claude,
+            None,
+            &[],
+            &[],
+            &stdout_path,
+            &stderr_path,
+            &payload_path,
+        );
+        assert_eq!(
+            collected.used_skills,
+            vec![("preflight-ci".to_owned(), Digest([7; 32]))]
+        );
+        assert!(collected.skill_usage_reported);
+        let remaining = collected.payload.expect("payload is kept");
+        assert!(remaining.get("used_skills").is_none());
+        assert!(remaining.get("skill_usage_reported").is_none());
+        let adopted: Plan = serde_json::from_value(remaining).expect("plan adopts");
+        assert_eq!(adopted, plan);
+
+        let mut non_object = Some(serde_json::json!([1, 2]));
+        crate::agents::strip_skill_reporting_keys(&mut non_object);
+        assert_eq!(non_object, Some(serde_json::json!([1, 2])));
     }
 
     #[test]

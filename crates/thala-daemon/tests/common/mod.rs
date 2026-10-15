@@ -1290,10 +1290,18 @@ fn resolve_fake_harness_executables(
 pub(super) fn daemon_config(
     runtime: &TestRuntime,
 ) -> io::Result<thala_daemon::config::DaemonConfig> {
-    let harness_tables = thala_daemon::agents::load_harness_command_tables(concat!(
+    let mut harness_tables = thala_daemon::agents::load_harness_command_tables(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/harness"
     ))?;
+    // Fixtures keep the pre-E4 declarations (no skill delivery, no usage reporting). Enabling the
+    // shipped `materialized_directory`／`true` would require every fake harness payload to report
+    // skill usage, which unrelated fixtures do not model. The shipped values are asserted in
+    // tests/discovery.rs; tests that need reporting set it explicitly.
+    for table in &mut harness_tables {
+        table.skill_support = thala_domain::agent::SkillSupport::Unknown;
+        table.skill_usage_reporting = false;
+    }
     Ok(thala_daemon::config::DaemonConfig {
         paths: runtime.paths.clone(),
         repo_dir: runtime.repo_dir.to_string_lossy().into_owned(),

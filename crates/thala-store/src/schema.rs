@@ -3,7 +3,7 @@
 //! `TABLES`／`TRIGGERS` 與 migrations 0001～0004 對應；migration 測試以名稱集合斷言兩者一致。
 //! 名稱依 SQL 檔案的出現順序排列。
 
-/// §12.1 表名（16 張）、§12.6 允許的小表（5 張）、M2 四表與 M3 九表，共 34 張。`sqlite_sequence` 不在此列。
+/// M1～M3 的 34 張表與 M4 0005 的 20 張表。`sqlite_sequence` 不在此列。
 pub const TABLES: &[&str] = &[
     "sequence",
     "specs",
@@ -39,9 +39,29 @@ pub const TABLES: &[&str] = &[
     "isolated_snapshots",
     "worktree_cleanup_failures",
     "scan_freshness",
+    "schema_compat",
+    "subscription_reservations",
+    "job_api_reservations",
+    "job_usage",
+    "job_selection_traces",
+    "uid_leases",
+    "credential_grants",
+    "release_records",
+    "release_requests",
+    "release_promotions",
+    "image_builtin_releases",
+    "image_adoptions",
+    "dispatch_gates",
+    "merge_intents",
+    "ship_refs",
+    "forge_etags",
+    "forge_api_windows",
+    "forge_refresh_requests",
+    "volume_identity",
+    "refresh_freshness",
 ];
 
-/// migrations 0001～0004 所有 `CREATE TRIGGER` 名稱（V1／V4／V5／V8／P4 守護 trigger）。
+/// migrations 0001～0005 所有 `CREATE TRIGGER` 名稱。
 pub const TRIGGERS: &[&str] = &[
     "specs_immutable",
     "specs_no_delete",
@@ -127,4 +147,31 @@ pub const TRIGGERS: &[&str] = &[
     "decisions_origin_known",
     "git_operations_child_candidate_only_for_resync",
     "notifications_kind_known",
+    "subscription_reservations_released_once",
+    "job_api_reservations_immutable",
+    "job_api_reservations_no_delete",
+    "job_usage_immutable",
+    "job_usage_no_delete",
+    "job_selection_traces_immutable",
+    "job_selection_traces_no_delete",
+    "uid_leases_processes_cleared_once",
+    "uid_leases_released_once",
+    "credential_grants_state_forward_only",
+    "release_records_immutable",
+    "release_records_no_delete",
+    "release_requests_processed_once",
+    "release_promotions_backup_sha256_once",
+    "release_promotions_state_forward_only",
+    "image_builtin_releases_immutable",
+    "image_builtin_releases_no_delete",
+    "image_adoptions_immutable",
+    "image_adoptions_no_delete",
+    "dispatch_gates_closed_once",
+    "merge_intents_immutable",
+    "merge_intents_no_delete",
+    "ship_refs_recycled_once",
+    "forge_refresh_requests_served_once",
+    "volume_identity_immutable",
+    "volume_identity_no_delete",
+    "forge_api_windows_requests_forward_only",
 ];

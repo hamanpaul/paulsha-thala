@@ -1688,3 +1688,82 @@ fn m2_adv_34_non_builder_worktree_deletes_without_disposition() {
     )
     .expect("read-only (non-builder) worktrees need no CandidateNotRetained");
 }
+
+#[test]
+fn m4_store_schema_checks_reject_invalid_values_and_accept_manual_restore() {
+    let conn = seeded();
+    let invalid_rows = [
+        (
+            "INSERT INTO budgets(budget_id, scope, claim_id, limit_units, unit_kind)
+             VALUES ('b-unit-bad', 'claim', 'claim-1', 100, 'unknown');",
+            "CHECK constraint failed",
+        ),
+        (
+            "INSERT INTO subscription_reservations(job_id, attempt, subscription, slot, quota_pct,
+                                                   ledger_reservation_id, reserved_seq)
+             VALUES ('job-1', 1, 'sub-1', 2, 50, 'ledger-res-bad', 20);",
+            "CHECK constraint failed",
+        ),
+        (
+            "INSERT INTO job_usage(job_id, attempt, agent_harness, agent_model, source, input_tokens,
+                                   output_tokens, cache_read_tokens, cache_write_tokens, settled_units, recorded_seq)
+             VALUES ('job-1', 1, 'codex', 'model-x', 'api_response', -1, 0, 0, 0, 0, 20);",
+            "CHECK constraint failed",
+        ),
+        (
+            "INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq)
+             VALUES ('lease-pool-bad', 'unknown', 51001, 51001, 'job-1', 1, 20);",
+            "CHECK constraint failed",
+        ),
+        (
+            "INSERT INTO release_requests(request_seq, kind, payload_json, origin, requested_unix)
+             VALUES (20, 'unknown', '{}', 'test', 20);",
+            "CHECK constraint failed",
+        ),
+        (
+            "INSERT INTO dispatch_gates(gate_id, reason, origin, detail, opened_seq)
+             VALUES ('gate-reason-bad', 'unknown', 'test', '', 20);",
+            "CHECK constraint failed",
+        ),
+        (
+            "INSERT INTO forge_refresh_requests(request_id, object_key, reason, requested_seq)
+             VALUES ('refresh-reason-bad', 'pr:bad', 'unknown', 20);",
+            "CHECK constraint failed",
+        ),
+        (
+            "INSERT INTO forge_api_windows(window_start_unix, requests) VALUES (20, -1);",
+            "CHECK constraint failed",
+        ),
+        (
+            "INSERT INTO refresh_freshness(kind) VALUES ('unknown');",
+            "CHECK constraint failed",
+        ),
+    ];
+    for (sql, needle) in invalid_rows {
+        let error = conn
+            .execute_batch(sql)
+            .expect_err("0005 CHECK constraint must reject invalid row");
+        assert_constraint(&error, needle);
+    }
+
+    conn.execute(
+        "INSERT INTO release_requests(request_seq, kind, payload_json, origin, requested_unix,
+                                      processed_unix, outcome)
+         VALUES (21, 'manual_restore', '{}', 'operator', 20, 20, 'done')",
+        [],
+    )
+    .expect("manual_restore is a valid completed release request kind");
+
+    for (sequence, kind) in [
+        (30, "dispatch_gate_changed"),
+        (31, "release_changed"),
+        (32, "disk_alert"),
+    ] {
+        conn.execute(
+            "INSERT INTO notifications(claim_id, kind, cursor_seq, event_id, created_at_core)
+             VALUES ('claim-1', ?1, ?2, ?3, ?2)",
+            rusqlite::params![kind, sequence, format!("event-{sequence}")],
+        )
+        .expect("0005 notification kind remains allowed");
+    }
+}

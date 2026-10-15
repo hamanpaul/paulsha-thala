@@ -518,6 +518,222 @@ const CASES: &[Case] = &[
     },
 ];
 
+const M4_CASES: &[Case] = &[
+    Case {
+        trigger: "subscription_reservations_released_once",
+        setup: "INSERT INTO subscription_reservations(job_id, attempt, subscription, slot, quota_pct, ledger_reservation_id, reserved_seq)
+                VALUES ('job-1', 1, 'sub-1', 0, 50, 'ledger-res-1', 20);
+                UPDATE subscription_reservations SET released_seq = 21 WHERE job_id = 'job-1' AND attempt = 1;",
+        action: "UPDATE subscription_reservations SET released_seq = 22 WHERE job_id = 'job-1' AND attempt = 1;",
+        needle: "M4: subscription reservation release 只能寫入一次",
+    },
+    Case {
+        trigger: "job_api_reservations_immutable",
+        setup: "INSERT INTO job_api_reservations(job_id, attempt, budget_id, reservation_id, profile)
+                VALUES ('job-1', 1, 'b-1', 'api-res-1', 'default');",
+        action: "UPDATE job_api_reservations SET profile = 'changed' WHERE job_id = 'job-1' AND attempt = 1;",
+        needle: "M4: job API reservation 不可變",
+    },
+    Case {
+        trigger: "job_api_reservations_no_delete",
+        setup: "INSERT INTO job_api_reservations(job_id, attempt, budget_id, reservation_id, profile)
+                VALUES ('job-1', 1, 'b-1', 'api-res-1', 'default');",
+        action: "DELETE FROM job_api_reservations WHERE job_id = 'job-1' AND attempt = 1;",
+        needle: "M4: job API reservation append-only",
+    },
+    Case {
+        trigger: "job_usage_immutable",
+        setup: "INSERT INTO job_usage(job_id, attempt, agent_harness, agent_model, source, input_tokens, output_tokens,
+                                      cache_read_tokens, cache_write_tokens, settled_units, recorded_seq)
+                VALUES ('job-1', 1, 'codex', 'model-x', 'api_response', 1, 2, 0, 0, 3, 20);",
+        action: "UPDATE job_usage SET input_tokens = 4 WHERE job_id = 'job-1' AND attempt = 1;",
+        needle: "M4: job usage 不可變",
+    },
+    Case {
+        trigger: "job_usage_no_delete",
+        setup: "INSERT INTO job_usage(job_id, attempt, agent_harness, agent_model, source, input_tokens, output_tokens,
+                                      cache_read_tokens, cache_write_tokens, settled_units, recorded_seq)
+                VALUES ('job-1', 1, 'codex', 'model-x', 'api_response', 1, 2, 0, 0, 3, 20);",
+        action: "DELETE FROM job_usage WHERE job_id = 'job-1' AND attempt = 1;",
+        needle: "M4: job usage append-only",
+    },
+    Case {
+        trigger: "job_selection_traces_immutable",
+        setup: "INSERT INTO job_selection_traces(job_id, attempt, trace_json) VALUES ('job-1', 1, '{}');",
+        action: "UPDATE job_selection_traces SET trace_json = '{\"changed\":true}' WHERE job_id = 'job-1' AND attempt = 1;",
+        needle: "M4: job selection trace 不可變",
+    },
+    Case {
+        trigger: "job_selection_traces_no_delete",
+        setup: "INSERT INTO job_selection_traces(job_id, attempt, trace_json) VALUES ('job-1', 1, '{}');",
+        action: "DELETE FROM job_selection_traces WHERE job_id = 'job-1' AND attempt = 1;",
+        needle: "M4: job selection trace append-only",
+    },
+    Case {
+        trigger: "uid_leases_processes_cleared_once",
+        setup: "INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq)
+                VALUES ('lease-1', 'builder', 51001, 51001, 'job-1', 1, 20);
+                UPDATE uid_leases SET processes_cleared_seq = 21 WHERE lease_id = 'lease-1';",
+        action: "UPDATE uid_leases SET processes_cleared_seq = 22 WHERE lease_id = 'lease-1';",
+        needle: "M4: processes_cleared_seq 只能寫入一次",
+    },
+    Case {
+        trigger: "uid_leases_released_once",
+        setup: "INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq)
+                VALUES ('lease-1', 'builder', 51001, 51001, 'job-1', 1, 20);
+                UPDATE uid_leases SET released_seq = 21 WHERE lease_id = 'lease-1';",
+        action: "UPDATE uid_leases SET released_seq = 22 WHERE lease_id = 'lease-1';",
+        needle: "M4: uid lease release 只能寫入一次",
+    },
+    Case {
+        trigger: "credential_grants_state_forward_only",
+        setup: "INSERT INTO credential_grants(grant_id, job_id, attempt, harness, files_json, state, seq)
+                VALUES ('grant-1', 'job-1', 1, 'codex', '[]', 'revoked', 20);",
+        action: "UPDATE credential_grants SET state = 'materialized' WHERE grant_id = 'grant-1';",
+        needle: "M4: credential grant state 只能前進",
+    },
+    Case {
+        trigger: "release_records_immutable",
+        setup: "INSERT INTO release_records(release_id, manifest_json, binary_sha256, installed_seq)
+                VALUES ('release-1', '{}', 'sha-1', 20);",
+        action: "UPDATE release_records SET binary_sha256 = 'sha-2' WHERE release_id = 'release-1';",
+        needle: "M4: release record 不可變",
+    },
+    Case {
+        trigger: "release_records_no_delete",
+        setup: "INSERT INTO release_records(release_id, manifest_json, binary_sha256, installed_seq)
+                VALUES ('release-1', '{}', 'sha-1', 20);",
+        action: "DELETE FROM release_records WHERE release_id = 'release-1';",
+        needle: "M4: release records append-only",
+    },
+    Case {
+        trigger: "release_requests_processed_once",
+        setup: "INSERT INTO release_requests(request_seq, kind, payload_json, origin, requested_unix)
+                VALUES (20, 'manual_restore', '{}', 'test', 20);
+                UPDATE release_requests SET processed_unix = 21, outcome = 'done' WHERE request_seq = 20;",
+        action: "UPDATE release_requests SET processed_unix = 22 WHERE request_seq = 20;",
+        needle: "M4: release request processed_unix 只能寫入一次",
+    },
+    Case {
+        trigger: "release_promotions_backup_sha256_once",
+        setup: "INSERT INTO release_records(release_id, manifest_json, binary_sha256, installed_seq)
+                VALUES ('release-1', '{}', 'sha-1', 20);
+                INSERT INTO release_promotions(promotion_id, to_release, approved_sha256, origin, state, requested_seq, updated_seq)
+                VALUES ('promotion-1', 'release-1', 'sha-1', 'test', 'requested', 20, 20);
+                UPDATE release_promotions SET backup_sha256 = 'backup-1' WHERE promotion_id = 'promotion-1';",
+        action: "UPDATE release_promotions SET backup_sha256 = 'backup-2' WHERE promotion_id = 'promotion-1';",
+        needle: "M4: release promotion backup_sha256 只能寫入一次",
+    },
+    Case {
+        trigger: "release_promotions_state_forward_only",
+        setup: "INSERT INTO release_records(release_id, manifest_json, binary_sha256, installed_seq)
+                VALUES ('release-1', '{}', 'sha-1', 20);
+                INSERT INTO release_promotions(promotion_id, to_release, approved_sha256, origin, state, requested_seq, updated_seq)
+                VALUES ('promotion-1', 'release-1', 'sha-1', 'test', 'requested', 20, 20);",
+        action: "UPDATE release_promotions SET state = 'healthy' WHERE promotion_id = 'promotion-1';",
+        needle: "M4: release promotion state 只能依序前進",
+    },
+    Case {
+        trigger: "image_builtin_releases_immutable",
+        setup: "INSERT INTO release_records(release_id, manifest_json, binary_sha256, installed_seq)
+                VALUES ('release-1', '{}', 'sha-1', 20);
+                INSERT INTO image_builtin_releases(image_build_id, release_id, first_seen_seq)
+                VALUES ('image-1', 'release-1', 21);",
+        action: "UPDATE image_builtin_releases SET first_seen_seq = 22 WHERE image_build_id = 'image-1';",
+        needle: "M4: image builtin release 不可變",
+    },
+    Case {
+        trigger: "image_builtin_releases_no_delete",
+        setup: "INSERT INTO release_records(release_id, manifest_json, binary_sha256, installed_seq)
+                VALUES ('release-1', '{}', 'sha-1', 20);
+                INSERT INTO image_builtin_releases(image_build_id, release_id, first_seen_seq)
+                VALUES ('image-1', 'release-1', 21);",
+        action: "DELETE FROM image_builtin_releases WHERE image_build_id = 'image-1';",
+        needle: "M4: image builtin releases append-only",
+    },
+    Case {
+        trigger: "image_adoptions_immutable",
+        setup: "INSERT INTO release_records(release_id, manifest_json, binary_sha256, installed_seq)
+                VALUES ('release-1', '{}', 'sha-1', 20);
+                INSERT INTO image_adoptions(adopted_seq, image_build_id, release_id)
+                VALUES (21, 'image-1', 'release-1');",
+        action: "UPDATE image_adoptions SET image_build_id = 'image-2' WHERE adopted_seq = 21;",
+        needle: "M4: image adoption 不可變",
+    },
+    Case {
+        trigger: "image_adoptions_no_delete",
+        setup: "INSERT INTO release_records(release_id, manifest_json, binary_sha256, installed_seq)
+                VALUES ('release-1', '{}', 'sha-1', 20);
+                INSERT INTO image_adoptions(adopted_seq, image_build_id, release_id)
+                VALUES (21, 'image-1', 'release-1');",
+        action: "DELETE FROM image_adoptions WHERE adopted_seq = 21;",
+        needle: "M4: image adoptions append-only",
+    },
+    Case {
+        trigger: "dispatch_gates_closed_once",
+        setup: "INSERT INTO dispatch_gates(gate_id, reason, origin, detail, opened_seq)
+                VALUES ('gate-1', 'drain', 'test', '', 20);
+                UPDATE dispatch_gates SET closed_seq = 21 WHERE gate_id = 'gate-1';",
+        action: "UPDATE dispatch_gates SET closed_seq = 22 WHERE gate_id = 'gate-1';",
+        needle: "M4: dispatch gate close 只能寫入一次",
+    },
+    Case {
+        trigger: "merge_intents_immutable",
+        setup: "INSERT INTO git_operations(operation_id, claim_id, kind, requested_seq)
+                VALUES ('op-merge', 'claim-1', 'archive', 20);
+                INSERT INTO merge_intents(operation_id, planned_commit, planned_tree, expected_old, strategy, created_seq)
+                VALUES ('op-merge', 'commit-1', 'tree-1', 'old-1', 'merge_commit', 21);",
+        action: "UPDATE merge_intents SET planned_commit = 'commit-2' WHERE operation_id = 'op-merge';",
+        needle: "M4: merge intent 不可變",
+    },
+    Case {
+        trigger: "merge_intents_no_delete",
+        setup: "INSERT INTO git_operations(operation_id, claim_id, kind, requested_seq)
+                VALUES ('op-merge', 'claim-1', 'archive', 20);
+                INSERT INTO merge_intents(operation_id, planned_commit, planned_tree, expected_old, strategy, created_seq)
+                VALUES ('op-merge', 'commit-1', 'tree-1', 'old-1', 'merge_commit', 21);",
+        action: "DELETE FROM merge_intents WHERE operation_id = 'op-merge';",
+        needle: "M4: merge intents append-only",
+    },
+    Case {
+        trigger: "ship_refs_recycled_once",
+        setup: "INSERT INTO ship_candidates(ship_candidate_id, claim_id, source_candidate_id, repo, target_branch,
+                                           expected_target_commit, strategy, result_tree, created_seq)
+                VALUES ('ship-1', 'claim-1', 'cand-1', 'org/repo', 'main', 'target-1', 'merge_commit', 'tree-1', 20);
+                INSERT INTO ship_refs(ship_candidate_id, claim_id, ref_name, created_seq)
+                VALUES ('ship-1', 'claim-1', 'refs/heads/ship-1', 21);
+                UPDATE ship_refs SET recycled_seq = 22 WHERE ship_candidate_id = 'ship-1';",
+        action: "UPDATE ship_refs SET recycled_seq = 23 WHERE ship_candidate_id = 'ship-1';",
+        needle: "M4: ship ref recycle 只能寫入一次",
+    },
+    Case {
+        trigger: "forge_refresh_requests_served_once",
+        setup: "INSERT INTO forge_refresh_requests(request_id, object_key, reason, requested_seq)
+                VALUES ('refresh-1', 'pr:1', 'manual', 20);
+                UPDATE forge_refresh_requests SET served_seq = 21 WHERE request_id = 'refresh-1';",
+        action: "UPDATE forge_refresh_requests SET served_seq = 22 WHERE request_id = 'refresh-1';",
+        needle: "M4: forge refresh served_seq 只能寫入一次",
+    },
+    Case {
+        trigger: "volume_identity_immutable",
+        setup: "INSERT INTO volume_identity(singleton, volume_set_key, created_unix) VALUES (1, 'volume-1', 20);",
+        action: "UPDATE volume_identity SET volume_set_key = 'volume-2' WHERE singleton = 1;",
+        needle: "M4: volume identity 不可變",
+    },
+    Case {
+        trigger: "volume_identity_no_delete",
+        setup: "INSERT INTO volume_identity(singleton, volume_set_key, created_unix) VALUES (1, 'volume-1', 20);",
+        action: "DELETE FROM volume_identity WHERE singleton = 1;",
+        needle: "M4: volume identity append-only",
+    },
+    Case {
+        trigger: "forge_api_windows_requests_forward_only",
+        setup: "INSERT INTO forge_api_windows(window_start_unix, requests) VALUES (20, 3);",
+        action: "UPDATE forge_api_windows SET requests = 2 WHERE window_start_unix = 20;",
+        needle: "M4: forge API requests 只能增加",
+    },
+];
+
 const NEW_INSERT_CASES: &[Case] = &[
     Case {
         trigger: "process_tree_exits_requires_launched",
@@ -559,7 +775,7 @@ const NEW_INSERT_CASES: &[Case] = &[
 
 #[test]
 fn every_update_or_delete_guard_aborts_with_its_own_message() {
-    for case in CASES {
+    for case in CASES.iter().chain(M4_CASES) {
         let conn = seeded();
         if !case.setup.is_empty() {
             conn.execute_batch(case.setup)
@@ -829,14 +1045,62 @@ fn answer_requests_outcome_requires_one_complete_immutable_update() {
 }
 
 #[test]
+fn m4_release_promotion_restored_from_backup_is_the_only_terminal_rewrite() {
+    let conn = seeded();
+    conn.execute_batch(
+        "INSERT INTO release_records(release_id, manifest_json, binary_sha256, installed_seq)
+         VALUES ('release-restore', '{}', 'sha-1', 20);
+         INSERT INTO release_promotions(promotion_id, to_release, approved_sha256, origin, state,
+                                        requested_seq, updated_seq)
+         VALUES ('promotion-restore', 'release-restore', 'sha-1', 'test', 'healthy', 20, 20);
+         UPDATE release_promotions SET state = 'rolled_back', reason = 'restored_from_backup'
+         WHERE promotion_id = 'promotion-restore';",
+    )
+    .expect("restored_from_backup may terminate a nonterminal promotion");
+    let state: String = conn
+        .query_row(
+            "SELECT state FROM release_promotions WHERE promotion_id = 'promotion-restore'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("read restored promotion");
+    assert_eq!(state, "rolled_back");
+
+    let conn = seeded();
+    conn.execute_batch(
+        "INSERT INTO release_records(release_id, manifest_json, binary_sha256, installed_seq)
+         VALUES ('release-no-restore', '{}', 'sha-1', 20);
+         INSERT INTO release_promotions(promotion_id, to_release, approved_sha256, origin, state,
+                                        requested_seq, updated_seq)
+         VALUES ('promotion-no-restore', 'release-no-restore', 'sha-1', 'test', 'healthy', 20, 20);",
+    )
+    .expect("promotion setup");
+    let error = conn
+        .execute_batch(
+            "UPDATE release_promotions SET state = 'rolled_back', reason = 'other'
+             WHERE promotion_id = 'promotion-no-restore';",
+        )
+        .expect_err("terminal rewrite needs the restore reason");
+    assert_constraint(&error, "M4: release promotion state 只能依序前進");
+}
+
+#[test]
 fn cases_cover_every_update_or_delete_trigger_exactly_once() {
-    let mut seen: Vec<&str> = CASES.iter().map(|c| c.trigger).collect();
+    let mut seen: Vec<&str> = CASES
+        .iter()
+        .chain(M4_CASES)
+        .map(|case| case.trigger)
+        .collect();
     seen.sort_unstable();
     let before = seen.len();
     seen.dedup();
     assert_eq!(seen.len(), before, "duplicate trigger case");
 
-    let covered: BTreeSet<&str> = CASES.iter().map(|c| c.trigger).collect();
+    let covered: BTreeSet<&str> = CASES
+        .iter()
+        .chain(M4_CASES)
+        .map(|case| case.trigger)
+        .collect();
     let expected: BTreeSet<&str> = IMMUTABLE_TRIGGERS.iter().copied().collect();
     assert_eq!(covered, expected);
 }

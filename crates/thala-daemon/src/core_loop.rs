@@ -1227,6 +1227,7 @@ fn dispatch_ready(
     ready: &thala_domain::next_step::ReadyJob,
     now: u64,
 ) -> io::Result<()> {
+    crate::gates::dispatch_open(connection)?;
     // Same resolution as the daemon's launch (m3-wp10-r2-rulings): a planning ReadyJob without a
     // valid plan resolves to the bootstrap planner instead of failing the dispatch.
     let stage = thala_domain::next_step::stage_for_ready_job(facts, &ready.stage)
@@ -5016,6 +5017,7 @@ mod cleanup {
             for operation in facts.git_operations.iter().filter(|operation| {
                 operation.kind == GitOperationKind::CreateCandidateRef && operation.result.is_none()
             }) {
+                crate::gates::git_effects_open(connection)?;
                 match git.execute(operation) {
                     Ok(result) => {
                         thala_store::write::record_git_operation_result(
@@ -5040,6 +5042,7 @@ mod cleanup {
         git: &mut GitCli,
         operation: GitOperation,
     ) -> io::Result<()> {
+        crate::gates::git_effects_open(connection)?;
         let attempted = git.execute(&operation);
         let target = operation
             .expected_target

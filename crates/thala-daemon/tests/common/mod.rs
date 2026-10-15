@@ -1069,6 +1069,14 @@ impl TestRuntime {
             skill_cache_root: skill_cache.to_string_lossy().into_owned(),
             credential_source_home: home.to_string_lossy().into_owned(),
             monitor_endpoint,
+            release_root: "/releases".into(),
+            credential_source_dir: "/run/thala-cred-src".into(),
+            credential_cache_dir: "/run/thala/cred".into(),
+            candidate_test_root: "/claim/candidate-test".into(),
+            job_tmp_root: "/claim/tmp".into(),
+            attempt_objects_root: "/claim/attempt-objects".into(),
+            release_probe_root: "/claim/release-probe".into(),
+            import_quarantine_root: "/git/.thala-import".into(),
         };
 
         if root_mode {
@@ -1351,6 +1359,31 @@ pub(super) fn daemon_config(
             }
             tools
         },
+        deployment: thala_daemon::config::DeploymentKind::Local,
+        repo_id: String::new(),
+        discovery_interval_secs: 600,
+        skill_scan_interval_secs: 60,
+        credential_poll_secs: 30,
+        discovery_uid: None,
+        forge_uid: None,
+        api_budget_limits: BTreeMap::new(),
+        docker_api_reachable_ack: false,
+        docker_probe_secs: 300,
+        release_probe_uid: Some((23012, 23012)),
+        release_probe_timeout_secs: 10,
+        storage_probe_secs: 30,
+        quota_reservation_pct: BTreeMap::from([
+            (Persona::Planner, 2),
+            (Persona::Builder, 5),
+            (Persona::Reviewer, 3),
+        ]),
+        weekly_quota_ttl_secs: 21_600,
+        forge: None,
+        disk: thala_daemon::config::DiskWatermarkRecord::default(),
+        release_health_secs: 120,
+        backup_keep: 3,
+        log_file_max_bytes: 50 * 1024 * 1024,
+        object_import_timeout_secs: 120,
     })
 }
 

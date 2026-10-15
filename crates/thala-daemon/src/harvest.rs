@@ -184,6 +184,9 @@ fn harvest_job(
     if !confirmed_exit {
         return Ok(());
     }
+    if !crate::uid_lease::processes_cleared(connection, &job.r#ref)? {
+        return Ok(());
+    }
     if terminal_malformed {
         terminal = None;
     }
@@ -294,6 +297,7 @@ fn harvest_job(
         || crate::crash_point::crash_point(crate::crash_point::CrashPoint::CoreHarvestBeforeCommit),
     )
     .map_err(store_error)?;
+    crate::cred_grant::revoke(&job.r#ref)?;
     if let Some(plan) = planner_plan {
         if let Err(error) = adopt_planner_plan(connection, &facts, plan, git) {
             eprintln!(
@@ -404,6 +408,7 @@ fn builder_candidate_at_harvest(
         record_candidate_not_retained(connection, job, head)?;
         return Ok((None, None));
     }
+    crate::objects_import::import_attempt(&job.r#ref, launch)?;
 
     let base = match job.input.candidate_input.as_ref() {
         Some(input_candidate) => {

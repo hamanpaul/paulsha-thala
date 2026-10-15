@@ -26,6 +26,7 @@ pub enum CrashPoint {
     WorktreeAfterRefPersistedBeforeDeleted,
     WorktreeAfterDeletedBeforeRemove,
     CoreDispatchAfterCommit,
+    CoreInitBeforeCommit,
 }
 
 static ARMED: OnceLock<Option<CrashPoint>> = OnceLock::new();

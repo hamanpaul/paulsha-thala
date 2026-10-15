@@ -983,6 +983,8 @@ fn launch_one_inner(
         isolate_unlaunched(config, job, &[&runtime_dir, &job_home, &skill_mount])?;
         return Ok(());
     }
+    crate::uid_lease::lease(&job.r#ref)?;
+    crate::cred_grant::materialize(&job.r#ref)?;
     crate::crash_point::crash_point(
         crate::crash_point::CrashPoint::LaunchAfterLaunchPendingRecorded,
     );

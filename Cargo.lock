@@ -708,6 +708,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "thala-init"
+version = "0.1.0"
+
+[[package]]
 name = "thala-store"
 version = "0.1.0"
 dependencies = [

@@ -1,6 +1,7 @@
 pub mod agy;
 pub mod claude;
 pub mod codex;
+pub mod pi;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;

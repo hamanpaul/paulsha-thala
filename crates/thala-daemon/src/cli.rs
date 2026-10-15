@@ -128,6 +128,8 @@ enum Commands {
         #[command(flatten)]
         output: OutputOptions,
     },
+    #[command(subcommand)]
+    M4(crate::cli_m4::M4Command),
 }
 
 #[derive(Debug, Default, Args)]
@@ -311,6 +313,7 @@ fn handle_command(
                 }
             }
         }
+        Commands::M4(_) => Err(CliError::Input(crate::cli_m4::NOT_IMPLEMENTED)),
         Commands::Refresh {
             agents,
             skills,

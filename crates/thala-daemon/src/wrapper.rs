@@ -1398,6 +1398,7 @@ fn measure_workspace_check(
     }
     let seed_digests_after = measure_seed_digests(launch)?;
     if launch.persona == Persona::Builder {
+        let _object_context = crate::objects_import::object_context(launch)?;
         let head_branch = git
             .head_branch(worktree)
             .map_err(|error| invalid_data(error.to_string()))?;

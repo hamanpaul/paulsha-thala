@@ -91,6 +91,9 @@ executables = sorted(
 names = {path.name for path in executables}
 required_current_bins = {'thala-init', 'thala-daemon', 'thala-core', 'thala'}
 assert required_current_bins <= names, (required_current_bins, names)
+wp12_only_bin = 'thala-installer'
+if wp12_only_bin not in names:
+    print(f'F-IMG9 named WP12-only executable not present in this image: {wp12_only_bin}')
 for binary in executables:
     name = binary.name
     info = json.loads(subprocess.check_output([str(binary), '--build-info'], text=True))

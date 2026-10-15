@@ -106,7 +106,11 @@ fn c8_c_reused_pid_is_foreign_after_recreate() {
     ];
 
     for (case, facts, expected) in cases {
-        assert_eq!(thala_domain::job::inspect_outcome(&facts), expected, "{case}");
+        assert_eq!(
+            thala_domain::job::inspect_outcome(&facts),
+            expected,
+            "{case}"
+        );
     }
 }
 

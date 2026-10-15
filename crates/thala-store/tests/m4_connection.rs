@@ -313,6 +313,9 @@ fn maintenance_lock_rejects_symlinks_and_non_regular_files() {
     ));
 }
 
+// 還原（§9.5）只在 Linux 容器內執行；非 unix 平台的 `open_for_restore` 無法驗證鎖描述元的檔案身分而一律拒絕（fail-closed），
+// 由下方的 `open_for_restore_fails_closed_on_non_unix` 斷言。
+#[cfg(unix)]
 #[test]
 fn open_for_restore_is_writable_without_migrating_or_taking_a_shared_lock() {
     let directory = tempdir().expect("temporary directory");
@@ -493,5 +496,24 @@ fn migrate_with_seed_failure_rolls_back_migrations_and_seed() {
         )
         .unwrap(),
         0
+    );
+}
+
+#[cfg(not(unix))]
+#[test]
+fn open_for_restore_fails_closed_on_non_unix() {
+    let directory = tempdir().expect("temporary directory");
+    let db = directory.path().join("state.db");
+    {
+        let connection = Connection::open(&db).expect("create database");
+        connection
+            .execute_batch("PRAGMA user_version = 4;")
+            .expect("mark version");
+    }
+    let lock = try_lock_maintenance_exclusive(&db).expect("exclusive maintenance lock");
+    let error = open_for_restore(&db, &lock).expect_err("non-unix restore entry must refuse");
+    assert!(
+        matches!(error, StoreError::MaintenanceLockInvalid(_)),
+        "unexpected error: {error:?}"
     );
 }

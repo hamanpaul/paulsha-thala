@@ -1,13 +1,13 @@
 # M3 出關報告（WP15 預先起草）
 
-**狀態：M3 出關（Linux 實機，2026-10-15；判定以 feature 最終 CI 兩平台全綠為生效前提，見 §0、§9）。** 依 `feature/m3-core` 與 `docs/m3-spec.md` §14.6 撰寫，起草日期 2026-10-13；第二輪（同日）依唯讀核對者結論修正附錄 A、§1 缺項數字與規格 §12.3 測試名稱。核對基準為 HEAD `c606a80`（`crates/` 與 `feature/m3-core`（`e7b8a2b`）相同）。WP10 與 WP12b 已於 2026-10-14 合併（見下方補記），WP13 已於 2026-10-14 合併（見下方四補），依賴其結果的欄位已填入。2026-10-14 補記：docs worktree 已 merge `feature/m3-core`（至 `6866af2`），§0、§3、§5、§7、§8、§9 與附錄 A.3、A.6 已依此更新；§1 與附錄 A.1～A.5 的核對基準仍為 `c606a80`、`e7b8a2b`。2026-10-14 再補：WP10 已合併（`m3-wp10-merge`，合併 commit `6042265`，`feature/m3-core`），§0、§1（E1、E2、E4 的 WP10 部分）、§5、§7、§9、§10 與附錄 A.3-2、A.6 已依此更新；2026-10-14 三補：WP12b 已合併（`m3-wp12b-merge`，合併 commit `deff0de`，`feature/m3-core`），§0、§1（E7 列）、§4 第 6 項、§7 第 24～28 項、§8 第 11～12 項、§9、§10、附錄 A.6 已依此更新；WP13 已合併（見四補）。§1 的 E7 列依 WP12b 後的 HEAD 更新，其餘核對基準仍為 `c606a80`。2026-10-14 四補：WP13 已合併（`m3-wp13-merge`，合併 commit `235c88f`，`feature/m3-core`），§0、§1（E3、E4、E8 列）、§3、§4 第 1 與第 4 項、§5 第 5 項、§7 第 11 項與第 29～31 項、§9、§10、附錄 A.2、A.6 已依此更新；docs worktree 已 merge `feature/m3-core`（至 `91e5a70`）。2026-10-15 E4 實機證據取得後，本文件依 §0 判定出關；以下各段的歷史補記保留原日期敘述，與 §0 不一致處以 §0 與 §5 為準。
+**狀態：M3 出關（Linux 實機，2026-10-15；生效前提 feature 最終 CI 已兩平台全綠：`a5aa78a`，run 38684635153，見 §9）。** 依 `feature/m3-core` 與 `docs/m3-spec.md` §14.6 撰寫，起草日期 2026-10-13；第二輪（同日）依唯讀核對者結論修正附錄 A、§1 缺項數字與規格 §12.3 測試名稱。核對基準為 HEAD `c606a80`（`crates/` 與 `feature/m3-core`（`e7b8a2b`）相同）。WP10 與 WP12b 已於 2026-10-14 合併（見下方補記），WP13 已於 2026-10-14 合併（見下方四補），依賴其結果的欄位已填入。2026-10-14 補記：docs worktree 已 merge `feature/m3-core`（至 `6866af2`），§0、§3、§5、§7、§8、§9 與附錄 A.3、A.6 已依此更新；§1 與附錄 A.1～A.5 的核對基準仍為 `c606a80`、`e7b8a2b`。2026-10-14 再補：WP10 已合併（`m3-wp10-merge`，合併 commit `6042265`，`feature/m3-core`），§0、§1（E1、E2、E4 的 WP10 部分）、§5、§7、§9、§10 與附錄 A.3-2、A.6 已依此更新；2026-10-14 三補：WP12b 已合併（`m3-wp12b-merge`，合併 commit `deff0de`，`feature/m3-core`），§0、§1（E7 列）、§4 第 6 項、§7 第 24～28 項、§8 第 11～12 項、§9、§10、附錄 A.6 已依此更新；WP13 已合併（見四補）。§1 的 E7 列依 WP12b 後的 HEAD 更新，其餘核對基準仍為 `c606a80`。2026-10-14 四補：WP13 已合併（`m3-wp13-merge`，合併 commit `235c88f`，`feature/m3-core`），§0、§1（E3、E4、E8 列）、§3、§4 第 1 與第 4 項、§5 第 5 項、§7 第 11 項與第 29～31 項、§9、§10、附錄 A.2、A.6 已依此更新；docs worktree 已 merge `feature/m3-core`（至 `91e5a70`）。2026-10-15 E4 實機證據取得後，本文件依 §0 判定出關；以下各段的歷史補記保留原日期敘述，與 §0 不一致處以 §0 與 §5 為準。
 
 ## 0. 判定與摘要
 
 - **判定：出關（Linux 實機；Windows 真 harness 與容器內實跑屬 M4）。** 依本文件既有準則逐項重判，E1～E8 皆成立：E4 於 2026-10-15 取得 codex、claude 各一組 Linux 實機真實 job 證據（§5）；E8 實機驗收同日完成（§3）；E3 於 WP13 合併後交付（§1）。E4 的 M4 項目（Windows 真 harness、容器內實跑）不在本判定範圍，列於 §8。E1／E4 規格 §12.3 列名的兩個 `_core_half` 測試皆存在於 HEAD（`crates/thala-daemon/tests/harvest.rs` 的 `c8_confirm_absent_with_expected_build_and_live_process_never_redispatches_core_half`、`crates/thala-daemon/tests/core_loop.rs` 的 `s9_6_1_new_skill_visible_to_next_job_without_restart_core_half`）；規格 §12 未列不帶後綴的 daemon 半邊，無缺口。2026-10-15 E4 門檻（§14.1 第 53 項，fail-closed：每個 `dispatch_enabled` harness 須有真實環境證據）以實機證據滿足，未放寬。
 - **已合併（依 merge 歷史）**：WP0（`m3-skeleton`）、WP1（`m3-domain-types`）、WP2（`m3-store-schema-0004`）、WP3（`m3-windows-spike`；第一備援由 `m3-windows-job-fallback` 實作）、WP4（`m3-store-api`）、WP5（`m3-git-adapter-ext`）、WP6（`m3-daemon-platform`）、WP7（`m3-launch-rediscover-cancel`）及其後續包（`m3-wp7-followup`，2026-10-14 合併）、WP8（`m3-agent-discovery`）、WP9（`m3-skill-scan`）、WP10（`m3-core-loop-harvest`，`m3-wp10-merge`，2026-10-14 合併，merge `6042265`）、WP11（`m3-monitor-transport`）、WP12a（`m3-worktree-create`）、WP12b（`m3-wp12b-merge`，merge `deff0de`，2026-10-14）。
 - **已合併**：WP13（`m3-wp13-merge`，合併 commit `235c88f`，2026-10-14；CLI 與 doctor）。WP12b 已於 2026-10-14 合併（原分支 `wt/m3-core/m3-worktree-cleanup`，commit `3030618`）。WP7 後續包 `m3-wp7-followup` 已於 2026-10-14 合併（§7 第 1 項）。
-- **阻擋項**：無（E4 實機證據已於 2026-10-15 取得，見 §5）。生效前提：本輪提交（E4 前置修正、GitTargetTip 每 tick 同步、出貨表更新、本報告）合併至 `feature/m3-core` 後的 feature 最終 CI 兩平台全綠（§9）；在此之前的證據層級為一次性分支 CI（r1、r2 兩平台全綠，r3 見 §9）與本機 gates 全綠。`TargetTipWatch` 結案釋放只改碼、無整合測試可觀測（風險低：只影響診斷重印的記憶）。
+- **阻擋項**：無。E4 實機證據於 2026-10-15 取得（§5）；生效前提 feature 最終 CI 已滿足：`a5aa78a` run 38684635153 Linux＋Windows 全綠（§9）。
 - **附錄 A 核對（第二輪）**：原列 52 項為改名 9、待合併分支上已存在 40、併入他測試 1、真缺 2（A.3-2、A.3-3）。另 #1302 UID 版 (b) 斷言為 WP6 已合併範圍的真缺（A.3-1）。與唯讀核對者結論相比，已合併 WP 的真缺由 2 項減為 1 項：Windows sigterm 測試經 grep 確認存在，僅需改名（規格 §12.3 E1 已更新）。2026-10-14 補記：A.3-1 已由 `m3-wp7-followup` 解決，已合併 WP 的真缺為 0 項。
 
 - **2026-10-15 補記（thala-usage 交付）**：E8 第 4 項 `thala-usage` 已交付（清單、固定副本與 digest 已驗，§3）。E4 曾考慮改列為 M3 非目標；經核對，「不跑真 agent」是計畫 M1 列的非目標（L2061），M3 列的非目標只有 pi production fallback、container production deployment 與遠端主機，且規格 §14.1 第 53 項與 §9.6／§9.7 明定 E4 須每個 `dispatch_enabled` harness 的真實環境證據，因此當時 E4 維持未完成。（已被取代：同日稍晚以本機 WSL2 真實 harness job 取得 E4 證據，門檻未放寬，§0 改判出關，見 §5。）
@@ -182,11 +182,11 @@
 14. **GitTargetTip 與 live 對帳**：GitTargetTip 已改每 tick 以 live tip 同步（`bd5a736`，§14.6 m3-e4-prep-rulings (c)）；合併後 ship／merge queue 的 live 對帳仍屬 M4 V8。Core 的無法讀 tip 狀態在 claim 結案後於下一 tick 釋放。
 15. **skill 使用的機械觀測**：M3 的 skill 使用回報為 harness 自報（payload `used_skills`）；M4 改以解析 tool 事件機械觀測實際讀取的 skill。多 repo 支援（含 repo id 與 `claim.repo` 比對，已接受風險見 §7 第 34 項）同列 M4。
 
-## 9. 待填與待確認清單
+## 9. 證據 URL 與待確認清單
 
-**待填**
+**證據 URL（原待填）**
 - WP13 已合併（`m3-wp13-merge`，2026-10-14）：E3 相關 run URL 已填（§1，r10、r8、r7），E3 列標為已交付。
-- 本輪 E4 出貨表、exit report 與 Core 小修提交（commit 待填）合併至 `feature/m3-core` 後的 feature 最終 CI：待填（Linux＋Windows run URL）。
+- E4 修正包（prompt Skills 段、collect 去除回報鍵、GitTargetTip 每 tick 同步、出貨表更新、本報告；一次性分支 CI r4 run 38681606669 兩平台全綠）合併至 `feature/m3-core`（merge `a5aa78a`）後的 feature 最終 CI：https://github.com/hamanpaul/paulsha-thala/actions/runs/38684635153，Linux＋Windows 全綠（2026-10-15）。
 - 無 `m3-wpN-merge` 列的 WP0、WP1、WP2、WP4、WP5：以 feature 最終 CI 為證。目前最新證據為 feature `deff0de`（WP10＋WP12b 合併）run `38579280031`（兩平台全綠）。WP13 合併後 feature 最終 CI：feature `795c9ab`（WP10＋WP12b＋WP13 全部合併，run https://github.com/hamanpaul/paulsha-thala/actions/runs/38597784992，Linux＋Windows 全綠）。E8 thala-usage 合併後 feature `b895612` run https://github.com/hamanpaul/paulsha-thala/actions/runs/38667499429，Linux＋Windows 全綠；之後只有本 docs-only 提交。
 
 **未執行實機驗收（交 M4）**

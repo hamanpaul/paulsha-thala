@@ -2038,8 +2038,27 @@ fn cleanup_closed_claim_refs(
             ));
         }
         let temporary_prefix = format!("refs/thala/ship/{claim}/");
-        for (reference, _) in git.for_each_ref(&temporary_prefix).map_err(git_io)? {
+        let mut references = git
+            .for_each_ref(&temporary_prefix)
+            .map_err(git_io)?
+            .into_iter()
+            .map(|(reference, _)| (reference, None))
+            .collect::<BTreeMap<_, _>>();
+        // Include missing refs: a crash after deletion but before SQLite bookkeeping must
+        // converge on the next sweep without requiring the ref to reappear.
+        for record in thala_store::facts::load_ship_refs(connection, true).map_err(store_io)? {
+            if record.claim.as_ref() == claim {
+                references.insert(record.reference, Some(record.ship_candidate));
+            }
+        }
+        for (reference, ship_candidate) in references {
             if !crate::gates::git_effects_open(connection)? {
+                doctor.push(worktree_doctor(
+                    DoctorKind::TemporaryRefResidual,
+                    Some(thala_domain::ids::ClaimId::from(claim.clone())),
+                    None,
+                    format!("{reference}: ReleaseSwitch 期間只報告，暫停回收"),
+                ));
                 continue;
             }
             if let Err(error) = delete_ref_if_present(git, &reference) {
@@ -2049,6 +2068,15 @@ fn cleanup_closed_claim_refs(
                     None,
                     format!("{reference}: {error}"),
                 ));
+                continue;
+            }
+            if let Some(ship_candidate) = ship_candidate {
+                let seq = thala_store::write::with_immediate_retry(connection, |tx| {
+                    thala_store::seq::next_seq(tx).map(|seq| thala_domain::ids::Seq(seq as u64))
+                })
+                .map_err(store_io)?;
+                thala_store::write::recycle_ship_ref(connection, &ship_candidate, seq)
+                    .map_err(store_io)?;
             }
         }
     }

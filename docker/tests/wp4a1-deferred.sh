@@ -407,9 +407,9 @@ fi
 proc_mount="$(grep ' /proc ' /proc/mounts | head -n 1)"
 proc_options="$(awk '$2 == "/proc" { print $4; exit }' /proc/mounts)"
 case ",$proc_options," in
-  *,hidepid=2,*) ;;
+  *,hidepid=2,*|*,hidepid=invisible,*) ;;
   *)
-    echo 'F-C8C5 prerequisite failure: /proc mount did not report hidepid=2'
+    echo "F-C8C5 prerequisite failure: /proc mount options lack hidepid=2 or hidepid=invisible: $proc_options"
     printf '%s\n' "$proc_mount"
     exit 79
     ;;

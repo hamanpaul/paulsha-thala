@@ -112,6 +112,7 @@ fn run_loop(
     let mut previous_data_version = data_version(&connection)?;
     let mut immediate_rounds = 0_u8;
     let mut discovery_work = CoreDiscoveryWork::default();
+    let mut target_tips = TargetTipWatch::default();
 
     loop {
         if stop_requested(&config.paths.state_dir) {
@@ -129,6 +130,7 @@ fn run_loop(
             &runtime_instance_id,
             isolation,
             &mut git,
+            &mut target_tips,
         );
         if let Err(error) = tick {
             eprintln!("Core tick failed: {error}");
@@ -366,6 +368,7 @@ fn run_tick(
     runtime_instance_id: &str,
     isolation: JobIsolation,
     git: &mut GitCli,
+    target_tips: &mut TargetTipWatch,
 ) -> io::Result<()> {
     let now = unix_now();
     let open_claims = thala_store::facts::load_open_claims(connection).map_err(store_error)?;
@@ -373,10 +376,10 @@ fn run_tick(
         if stop_requested(&config.paths.state_dir) {
             return Ok(());
         }
-        // The target-tip seed must precede every loader of this claim's facts (bootstrap_gates
-        // included), or a fresh claim fails before its first tick.
-        if let Err(error) = seed_missing_target_tip(connection, git, claim, now) {
-            eprintln!("目標分支觀測失敗，claim {} 維持受阻：{error}", claim.id);
+        // The tip sync must precede every loader of this claim's facts (bootstrap_gates included),
+        // so facts and launch read the tip as of this tick.
+        if let Err(error) = sync_target_tip(connection, git, claim, now, target_tips) {
+            eprintln!("目標分支 tip 同步失敗，claim {}：{error}", claim.id);
         }
         if let Err(error) = bootstrap_gates(connection, git, &claim.id) {
             eprintln!("gate bootstrap failed for {}: {error}", claim.id);
@@ -2288,33 +2291,40 @@ fn bootstrap_gates(
     Ok(())
 }
 
-/// Creates the first `GitTargetTip` snapshot for an open claim whose repo and target branch have
-/// none. Production had no other writer, so a freshly submitted claim could never load its facts
-/// (m1 §6.2-3: the live tip is authority, the snapshot is only a hint). Existing snapshots are left
-/// alone; their update stays on the merge path.
-fn seed_missing_target_tip(
+/// Remembers, per claim, whether the last tick could not read the target-branch tip. The
+/// diagnostic is printed when that state changes, not on every tick.
+#[derive(Default)]
+struct TargetTipWatch {
+    unreadable: BTreeSet<thala_domain::ids::ClaimId>,
+}
+
+/// Keeps the claim's `GitTargetTip` snapshot equal to the live tip of its (repo, branch) every tick
+/// (m1 §6.2-3: the live tip is authority; the snapshot is the hint that facts and launch read).
+/// Core's `insert_snapshot_if_changed` drops an equal digest, so an unchanged tip writes nothing.
+/// M3 has no repo id in the daemon configuration: the daemon serves the single repository at
+/// `repo_dir`, and `claim.repo` is taken as that repository (spec §14.6 (c)).
+fn sync_target_tip(
     connection: &Connection,
     git: &GitCli,
     claim: &thala_domain::claim::Claim,
     now: u64,
+    watch: &mut TargetTipWatch,
 ) -> io::Result<()> {
-    if thala_store::facts::has_git_target_tip(connection, claim).map_err(store_error)? {
+    let live = thala_domain::ports::GitHistoryPort::tip(git, &claim.repo, &claim.target_branch);
+    if live.as_ref().is_empty() {
+        if watch.unreadable.insert(claim.id.clone()) {
+            eprintln!(
+                "無法讀取目標分支 tip（分支不存在或 git 失敗）：{}/{}（claim {}；M3 無 repo id，daemon 只服務 repo_dir 的單一 repo）；略過同步，不寫入 snapshot",
+                claim.repo, claim.target_branch, claim.id
+            );
+        }
         return Ok(());
     }
-    let commit = thala_domain::ports::GitHistoryPort::tip(git, &claim.repo, &claim.target_branch);
-    if commit.as_ref().is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!(
-                "目標分支不存在於 repo：{}/{}",
-                claim.repo, claim.target_branch
-            ),
-        ));
-    }
+    watch.unreadable.remove(&claim.id);
     let body = SnapshotBody::GitTargetTip(TargetTip {
         repo: claim.repo.clone(),
         branch: claim.target_branch.clone(),
-        commit,
+        commit: live,
     });
     thala_store::write::insert_snapshot_if_changed(
         connection,

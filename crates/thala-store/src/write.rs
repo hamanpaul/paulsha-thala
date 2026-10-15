@@ -5083,6 +5083,20 @@ fn insert_snapshot_if_changed_tx(
         _ => Digest::of(&body).to_string(),
     };
     let existing: Option<String> = match &body {
+        // Target tips are keyed by (repo, branch): several claims on different branches share the
+        // kind, so the latest row of the kind alone would flip between them every tick.
+        SnapshotBody::GitTargetTip(tip) => tx
+            .query_row(
+                "SELECT s.body_digest FROM snapshots s
+                 WHERE s.kind = 'git_target_tip' AND s.body_json IS NOT NULL
+                   AND NOT EXISTS (SELECT 1 FROM isolated_snapshots i WHERE i.snapshot_id = s.snapshot_id)
+                   AND json_extract(s.body_json, '$.git_target_tip.repo') = ?1
+                   AND json_extract(s.body_json, '$.git_target_tip.branch') = ?2
+                 ORDER BY s.observed_seq DESC LIMIT 1",
+                params![tip.repo.to_string(), tip.branch.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?,
         SnapshotBody::Quota(quota) => tx
             .query_row(
                 "SELECT s.body_digest FROM snapshots s

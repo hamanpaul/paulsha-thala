@@ -6143,13 +6143,15 @@ fn wait_for_job_collection(
     }
 }
 
-/// Runs one real Core generation until it completes a tick, stops it, and returns its stderr.
+/// Runs one real Core generation until it completes a tick, optionally lets it run longer, stops it,
+/// and returns its stderr.
 #[cfg(unix)]
 fn run_one_real_core_tick(
     runtime: &common::TestRuntime,
     config: &thala_daemon::config::DaemonConfig,
     connection: &thala_store::connection::Connection,
     instance: &str,
+    extra_run: Duration,
 ) -> String {
     let runtime_instance = thala_store::write::record_runtime_instance(
         connection,
@@ -6164,6 +6166,7 @@ fn run_one_real_core_tick(
     core.wait_for_runtime_identity()
         .expect("Core publishes identity");
     core.wait_for_first_tick().expect("Core completes a tick");
+    thread::sleep(extra_run);
     core.request_stop().expect("request Core stop");
     assert!(core.wait().expect("Core shutdown").success());
     core.stderr_diagnostics()
@@ -6178,6 +6181,37 @@ fn head_of_fixture_repository(runtime: &common::TestRuntime) -> thala_domain::id
         .expect("fixture repository has a commit")
 }
 
+/// Rows of the snapshot table with the target-tip kind, whatever their branch.
+#[cfg(unix)]
+fn git_target_tip_rows(connection: &thala_store::connection::Connection) -> i64 {
+    connection
+        .query_row(
+            "SELECT count(*) FROM snapshots WHERE kind = 'git_target_tip'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("count target-tip snapshot rows")
+}
+
+/// The commit of the claim's target-tip snapshot, as the claim facts see it.
+#[cfg(unix)]
+fn claim_target_tip_snapshot_commit(
+    connection: &thala_store::connection::Connection,
+    claim: &thala_domain::ids::ClaimId,
+) -> thala_domain::ids::CommitId {
+    let facts = thala_store::facts::load_claim_facts(connection, claim)
+        .expect("claim facts load with a target-tip snapshot");
+    let SnapshotBody::GitTargetTip(target) = &facts
+        .snapshots
+        .get(&SnapshotKind::GitTargetTip)
+        .expect("target-tip snapshot is present")
+        .body
+    else {
+        panic!("target-tip snapshot has the target-tip body");
+    };
+    target.commit.clone()
+}
+
 #[cfg(unix)]
 #[test]
 fn s7_1_core_seeds_missing_target_tip_snapshot_and_claim_progresses() {
@@ -6186,41 +6220,26 @@ fn s7_1_core_seeds_missing_target_tip_snapshot_and_claim_progresses() {
         core_loop_open_claim_fixture_with(&runtime, "claim-s7-1-seed-tip", |facts| {
             facts.snapshots.remove(&SnapshotKind::GitTargetTip);
         });
-    assert!(
-        !thala_store::facts::has_git_target_tip(
-            &connection,
-            &thala_store::facts::load_open_claims(&connection)
-                .expect("open claims")
-                .into_iter()
-                .find(|candidate| candidate.id == claim)
-                .expect("fixture claim is open"),
-        )
-        .expect("check target tip"),
-        "the fixture starts without a target-tip snapshot"
+    assert_eq!(
+        git_target_tip_rows(&connection),
+        0,
+        "the fixture starts without a row"
     );
     let head = head_of_fixture_repository(&runtime);
 
-    let stderr = run_one_real_core_tick(&runtime, &config, &connection, "ri-s7-1-seed-tip");
-
-    let facts = thala_store::facts::load_claim_facts(&connection, &claim)
-        .expect("claim facts load once the tip snapshot exists");
-    let SnapshotBody::GitTargetTip(target) = &facts
-        .snapshots
-        .get(&SnapshotKind::GitTargetTip)
-        .expect("Core seeded the target-tip snapshot")
-        .body
-    else {
-        panic!("seeded snapshot has the target-tip body");
-    };
-    assert_eq!(target.commit, head);
-    assert_eq!(target.branch, facts.claim.target_branch);
-    assert!(
-        !stderr.contains("缺少目標分支 snapshot"),
-        "claim facts must no longer fail to load: {stderr}"
+    let stderr = run_one_real_core_tick(
+        &runtime,
+        &config,
+        &connection,
+        "ri-s7-1-seed-tip",
+        Duration::ZERO,
     );
+
+    assert_eq!(claim_target_tip_snapshot_commit(&connection, &claim), head);
+    assert_eq!(git_target_tip_rows(&connection), 1);
     assert!(
-        !stderr.contains("狀態資料無法載入"),
-        "the claim's facts load on the tick, so no unavailable view is persisted: {stderr}"
+        !stderr.contains("缺少目標分支 snapshot") && !stderr.contains("狀態資料無法載入"),
+        "claim facts load on the tick: {stderr}"
     );
     let ready = thala_store::facts::load_jobs(&connection, &claim)
         .expect("load claim jobs")
@@ -6235,7 +6254,7 @@ fn s7_1_core_seeds_missing_target_tip_snapshot_and_claim_progresses() {
 
 #[cfg(unix)]
 #[test]
-fn s7_1_core_missing_target_branch_is_diagnosed_and_claim_stays_blocked() {
+fn s7_1_core_missing_target_branch_is_diagnosed_once_and_writes_nothing() {
     let runtime = common::TestRuntime::new().expect("isolated Core runtime");
     let (config, connection, claim) =
         core_loop_open_claim_fixture_with(&runtime, "claim-s7-1-missing-branch", |facts| {
@@ -6243,42 +6262,49 @@ fn s7_1_core_missing_target_branch_is_diagnosed_and_claim_stays_blocked() {
             facts.claim.target_branch = thala_domain::ids::BranchName::from("absent-branch");
         });
 
-    let stderr = run_one_real_core_tick(&runtime, &config, &connection, "ri-s7-1-missing");
+    // The extra run lets several ticks happen, so the throttle is observable.
+    let stderr = run_one_real_core_tick(
+        &runtime,
+        &config,
+        &connection,
+        "ri-s7-1-missing",
+        Duration::from_millis(600),
+    );
 
-    assert!(
-        stderr.contains("目標分支不存在於 repo：") && stderr.contains("absent-branch"),
-        "Core names the missing branch: {stderr}"
+    assert_eq!(
+        git_target_tip_rows(&connection),
+        0,
+        "no snapshot is fabricated"
     );
     assert!(
-        !thala_store::facts::has_git_target_tip(
-            &connection,
-            &thala_store::facts::load_open_claims(&connection)
-                .expect("open claims")
-                .into_iter()
-                .find(|candidate| candidate.id == claim)
-                .expect("claim stays open"),
-        )
-        .expect("check target tip"),
-        "no target-tip snapshot is fabricated for a missing branch"
+        stderr.matches("狀態資料無法載入").count() >= 2,
+        "several ticks ran and the claim stayed blocked: {stderr}"
+    );
+    assert_eq!(
+        stderr.matches("無法讀取目標分支 tip").count(),
+        1,
+        "the unreadable-tip diagnostic prints once per state change: {stderr}"
     );
     assert!(
-        stderr.contains("狀態資料無法載入"),
-        "the blocked claim reports its unavailable facts: {stderr}"
+        stderr.contains("absent-branch"),
+        "the diagnostic names the branch: {stderr}"
     );
     assert!(
-        thala_store::facts::load_derived_view(&connection, &claim)
-            .expect("load derived view")
-            .is_some(),
-        "the blocked claim keeps a derived view"
+        thala_store::facts::load_open_claims(&connection)
+            .expect("open claims")
+            .iter()
+            .any(|candidate| candidate.id == claim),
+        "the claim stays open"
     );
 }
 
 #[cfg(unix)]
 #[test]
-fn s7_1_existing_target_tip_snapshot_is_not_rewritten_by_core_tick() {
+fn s7_1_target_tip_snapshot_follows_live_tip_after_branch_advances() {
     let runtime = common::TestRuntime::new().expect("isolated Core runtime");
     let (config, connection, claim) =
-        core_loop_open_claim_fixture_with(&runtime, "claim-s7-1-existing-tip", |_| {});
+        core_loop_open_claim_fixture_with(&runtime, "claim-s7-1-follow-tip", |_| {});
+    assert_eq!(git_target_tip_rows(&connection), 1);
     let old_head = head_of_fixture_repository(&runtime);
     runtime
         .git_fixture(&["commit", "--quiet", "--allow-empty", "-m", "advance main"])
@@ -6286,20 +6312,110 @@ fn s7_1_existing_target_tip_snapshot_is_not_rewritten_by_core_tick() {
     let new_head = head_of_fixture_repository(&runtime);
     assert_ne!(old_head, new_head);
 
-    run_one_real_core_tick(&runtime, &config, &connection, "ri-s7-1-existing");
+    run_one_real_core_tick(
+        &runtime,
+        &config,
+        &connection,
+        "ri-s7-1-follow",
+        Duration::ZERO,
+    );
 
-    let facts = thala_store::facts::load_claim_facts(&connection, &claim)
-        .expect("claim facts load with the existing snapshot");
-    let SnapshotBody::GitTargetTip(target) = &facts
-        .snapshots
-        .get(&SnapshotKind::GitTargetTip)
-        .expect("existing snapshot remains")
-        .body
-    else {
-        panic!("existing snapshot has the target-tip body");
-    };
     assert_eq!(
-        target.commit, old_head,
-        "the snapshot is a hint updated only on the merge path, not on every tick"
+        claim_target_tip_snapshot_commit(&connection, &claim),
+        new_head
+    );
+    assert_eq!(
+        git_target_tip_rows(&connection),
+        2,
+        "exactly one new row for the new tip"
+    );
+    let facts = thala_store::facts::load_claim_facts(&connection, &claim).expect("claim facts");
+    assert_eq!(
+        facts.merge_queue.current_tip, new_head,
+        "facts (and checkout_for_job's non-candidate path) read the advanced tip"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn s7_1_target_tip_rows_stay_put_while_tip_is_unchanged() {
+    let runtime = common::TestRuntime::new().expect("isolated Core runtime");
+    let (config, connection, claim) =
+        core_loop_open_claim_fixture_with(&runtime, "claim-s7-1-unchanged", |_| {});
+    let head = head_of_fixture_repository(&runtime);
+
+    run_one_real_core_tick(
+        &runtime,
+        &config,
+        &connection,
+        "ri-s7-1-unchanged-a",
+        Duration::ZERO,
+    );
+    run_one_real_core_tick(
+        &runtime,
+        &config,
+        &connection,
+        "ri-s7-1-unchanged-b",
+        Duration::ZERO,
+    );
+
+    assert_eq!(
+        git_target_tip_rows(&connection),
+        1,
+        "equal tips write nothing"
+    );
+    assert_eq!(claim_target_tip_snapshot_commit(&connection, &claim), head);
+}
+
+#[cfg(unix)]
+#[test]
+fn s7_1_target_tip_rows_do_not_flip_between_claims_on_different_branches() {
+    let runtime = common::TestRuntime::new().expect("isolated Core runtime");
+    let (config, connection, main_claim) =
+        core_loop_open_claim_fixture_with(&runtime, "claim-s7-1-main", |_| {});
+    assert_eq!(git_target_tip_rows(&connection), 1);
+    // A second claim on another branch has already recorded its row. The two claims cannot share
+    // one store through the fixture writer (fixed snapshot ids), so only its row is seeded here.
+    let repo = thala_store::facts::load_claim_facts(&connection, &main_claim)
+        .expect("main claim facts")
+        .claim
+        .repo;
+    let head = head_of_fixture_repository(&runtime);
+    thala_store::write::insert_snapshot_if_changed(
+        &connection,
+        SnapshotKind::GitTargetTip,
+        SnapshotBody::GitTargetTip(thala_domain::ship_candidate::TargetTip {
+            repo,
+            branch: thala_domain::ids::BranchName::from("other"),
+            commit: head.clone(),
+        }),
+        1_800_000_000,
+    )
+    .expect("seed the other branch's row");
+    assert_eq!(git_target_tip_rows(&connection), 2);
+
+    run_one_real_core_tick(
+        &runtime,
+        &config,
+        &connection,
+        "ri-s7-1-two-a",
+        Duration::ZERO,
+    );
+    run_one_real_core_tick(
+        &runtime,
+        &config,
+        &connection,
+        "ri-s7-1-two-b",
+        Duration::ZERO,
+    );
+
+    assert_eq!(
+        git_target_tip_rows(&connection),
+        2,
+        "each (repo, branch) keeps one row; the kind-wide latest row (other's) must not decide"
+    );
+    assert_eq!(
+        claim_target_tip_snapshot_commit(&connection, &main_claim),
+        head
     );
 }

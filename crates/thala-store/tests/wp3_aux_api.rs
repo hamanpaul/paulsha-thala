@@ -230,7 +230,7 @@ fn m4_wp3_cost_view_and_selection_trace_use_persisted_usage() {
         cache_write_tokens: 5,
         cost_micros: Some(25),
     };
-    record_job_usage(&connection, &usage, Units(1), Units(0)).unwrap();
+    record_job_usage(&connection, &usage, record.reserve.amount, Units(0)).unwrap();
     let trace = FallbackTrace {
         skipped: Vec::new(),
         selected: Some(record.job.agent_model.clone()),

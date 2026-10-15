@@ -4754,6 +4754,12 @@ fn record_job_usage_tx(
     settled_units: thala_domain::budget::Units,
     overrun_units: thala_domain::budget::Units,
 ) -> Result<(), StoreError> {
+    let derived = job_usage_settlement_tx(tx, usage)?;
+    if settled_units != derived.settle || overrun_units != derived.overrun {
+        return Err(StoreError::InvalidData(
+            "job usage settled_units／overrun_units 與觀測用量及預留不一致".into(),
+        ));
+    }
     let existing: Option<(String, String, String, i64, i64, i64, i64, Option<i64>, i64, i64)> = tx
             .query_row(
                 "SELECT agent_harness, agent_model, source, input_tokens, output_tokens,
@@ -4833,37 +4839,122 @@ fn record_job_usage_tx(
     Ok(())
 }
 
-fn sqlite_units(value: u64, label: &str) -> Result<i64, StoreError> {
-    i64::try_from(value)
-        .map_err(|_| StoreError::InvalidData(format!("{label} 超出 SQLite INTEGER 範圍")))
-}
-
-fn load_job_usage_settlement_tx(
+fn job_usage_settlement_tx(
     tx: &Transaction<'_>,
-    job: &thala_domain::job::JobRef,
-) -> Result<Option<(thala_domain::budget::Units, thala_domain::budget::Units)>, StoreError> {
-    let amounts: Option<(i64, i64)> = tx
+    usage: &thala_domain::budget::UsageRecord,
+) -> Result<thala_domain::budget::SettlementOutcome, StoreError> {
+    let api_reservation: Option<(String, String, String, String, String, i64)> = tx
         .query_row(
-            "SELECT settled_units, overrun_units FROM job_usage
-             WHERE job_id = ?1 AND attempt = ?2",
-            params![job.job.as_ref(), job.attempt],
+            "SELECT r.budget_id, r.reservation_id, r.profile, b.scope, b.unit_kind, l.amount
+             FROM job_api_reservations r
+             JOIN budgets b ON b.budget_id = r.budget_id
+             JOIN budget_ledger l ON l.budget_id = r.budget_id
+                                AND l.reservation_id = r.reservation_id
+                                AND l.kind = 'reserve'
+             WHERE r.job_id = ?1 AND r.attempt = ?2",
+            params![usage.job.job.as_ref(), usage.job.attempt],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )
+        .optional()?;
+    if let Some((budget_id, reservation_id, profile, scope, unit_kind, reserved)) = api_reservation
+    {
+        if scope != "api" || unit_kind != "kilo_tokens" {
+            return Err(StoreError::InvalidData(
+                "job API reservation 的 budget 類型不一致".into(),
+            ));
+        }
+        if reservation_id != format!("api:{}:{}", usage.job.job, usage.job.attempt) {
+            return Err(StoreError::InvalidData(
+                "job API reservation id 與 attempt 不一致".into(),
+            ));
+        }
+        let expected_provider = thala_domain::budget::api_budget_provider(&profile);
+        let actual_provider: String = tx.query_row(
+            "SELECT provider FROM budgets WHERE budget_id = ?1",
+            [&budget_id],
+            |row| row.get(0),
+        )?;
+        if actual_provider != expected_provider {
+            return Err(StoreError::InvalidData(
+                "job API reservation profile 與 budget provider 不一致".into(),
+            ));
+        }
+        let reserved = u64::try_from(reserved)
+            .map_err(|_| StoreError::InvalidData("API reservation 為負值".into()))?;
+        return Ok(thala_domain::budget::settlement_for(
+            thala_domain::budget::BudgetUnitKind::KiloTokens,
+            thala_domain::budget::Units(reserved),
+            Some(usage),
+        ));
+    }
+
+    let claim: Option<String> = tx
+        .query_row(
+            "SELECT claim_id FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            params![usage.job.job.as_ref(), usage.job.attempt],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(claim) = claim else {
+        return Err(StoreError::InvalidData("job usage 找不到 job".into()));
+    };
+
+    let reservation: Option<(String, i64)> = tx
+        .query_row(
+            "SELECT b.unit_kind, l.amount
+             FROM jobs j
+             JOIN budgets b ON b.claim_id = j.claim_id AND b.scope = 'claim'
+             JOIN budget_ledger l ON l.budget_id = b.budget_id
+                                AND l.reservation_id = j.reservation_id
+                                AND l.kind = 'reserve'
+             WHERE j.job_id = ?1 AND j.attempt = ?2",
+            params![usage.job.job.as_ref(), usage.job.attempt],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    amounts
-        .map(|(settled, overrun)| {
-            let settled = u64::try_from(settled).map_err(|_| {
-                StoreError::InvalidData("job usage settled_units 不是非負整數".into())
-            })?;
-            let overrun = u64::try_from(overrun).map_err(|_| {
-                StoreError::InvalidData("job usage overrun_units 不是非負整數".into())
-            })?;
-            Ok((
-                thala_domain::budget::Units(settled),
-                thala_domain::budget::Units(overrun),
-            ))
-        })
-        .transpose()
+    let Some((unit_kind, reserved)) = reservation else {
+        let has_claim_budget: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM budgets WHERE claim_id = ?1 AND scope = 'claim')",
+            [&claim],
+            |row| row.get(0),
+        )?;
+        if has_claim_budget {
+            return Err(StoreError::InvalidData(
+                "job usage 找不到 claim budget 預留".into(),
+            ));
+        }
+        return Ok(thala_domain::budget::settlement_for(
+            thala_domain::budget::BudgetUnitKind::JobUnits,
+            thala_domain::budget::Units(0),
+            Some(usage),
+        ));
+    };
+    if unit_kind != "job_units" {
+        return Err(StoreError::InvalidData(
+            "claim budget unit_kind 不是 job_units".into(),
+        ));
+    }
+    let reserved = u64::try_from(reserved)
+        .map_err(|_| StoreError::InvalidData("claim reservation 為負值".into()))?;
+    Ok(thala_domain::budget::settlement_for(
+        thala_domain::budget::BudgetUnitKind::JobUnits,
+        thala_domain::budget::Units(reserved),
+        Some(usage),
+    ))
+}
+
+fn sqlite_units(value: u64, label: &str) -> Result<i64, StoreError> {
+    i64::try_from(value)
+        .map_err(|_| StoreError::InvalidData(format!("{label} 超出 SQLite INTEGER 範圍")))
 }
 
 fn release_subscription_reservation_tx(
@@ -6722,17 +6813,8 @@ where
 
         let api_settlement = settle_api_reservation_tx(tx, &claim, &record.job, &usage)?;
         if api_settlement.is_none() {
-            let (settled_units, overrun_units) = load_job_usage_settlement_tx(tx, &record.job)?
-                .unwrap_or_else(|| {
-                    (
-                        record
-                            .settle
-                            .as_ref()
-                            .map_or(thala_domain::budget::Units(0), |entry| entry.amount),
-                        thala_domain::budget::Units(0),
-                    )
-                });
-            record_job_usage_tx(tx, &usage, settled_units, overrun_units)?;
+            let outcome = job_usage_settlement_tx(tx, &usage)?;
+            record_job_usage_tx(tx, &usage, outcome.settle, outcome.overrun)?;
         }
 
         if let Some(quota) = &record.quota {
@@ -6800,11 +6882,6 @@ fn settle_api_reservation_tx(
             "harvest API reservation 必須已由 launch 綁定".into(),
         ));
     }
-    let reserved = reservation_history
-        .iter()
-        .find(|entry| entry.kind == thala_domain::budget::LedgerKind::Reserve)
-        .map(|entry| entry.amount)
-        .ok_or_else(|| StoreError::InvalidData("API reservation 缺少 Reserve".into()))?;
     let budget = crate::facts::load_budgets(tx, claim)?
         .into_iter()
         .find(|budget| budget.id == budget_id)
@@ -6814,11 +6891,7 @@ fn settle_api_reservation_tx(
             "API reservation 指向非 API budget".into(),
         ));
     }
-    let outcome = thala_domain::budget::settlement_for(
-        thala_domain::budget::BudgetUnitKind::KiloTokens,
-        reserved,
-        Some(usage),
-    );
+    let outcome = job_usage_settlement_tx(tx, usage)?;
     let mut current_history = history;
     if let Some(observed) = outcome.usage {
         let observed_usage = LedgerEntry {
@@ -6866,9 +6939,7 @@ fn settle_api_reservation_tx(
     ledger_apply(&budget, &current_history, &release)
         .map_err(|error| ledger_store_error("API Release", error))?;
     insert_ledger_entry_tx(tx, &release)?;
-    let (settled_units, overrun_units) =
-        load_job_usage_settlement_tx(tx, job)?.unwrap_or((outcome.settle, outcome.overrun));
-    record_job_usage_tx(tx, usage, settled_units, overrun_units)?;
+    record_job_usage_tx(tx, usage, outcome.settle, outcome.overrun)?;
     Ok(Some(outcome))
 }
 

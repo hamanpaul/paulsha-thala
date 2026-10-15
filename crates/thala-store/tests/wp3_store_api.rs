@@ -892,9 +892,9 @@ fn s12_api_launch_harvest_usage_settlement_and_release_are_one_transaction() {
 }
 
 #[test]
-fn s12_api_harvest_preserves_pre_recorded_usage_settlement_amounts() {
+fn s12_api_harvest_recomputes_pre_recorded_overrun_and_is_idempotent() {
     let (connection, facts, claim_budget) = seeded_m3(4);
-    insert_budget(&connection, &api_budget("p", 1, 100)).unwrap();
+    insert_budget(&connection, &api_budget("p", 1, 200)).unwrap();
     let record = pi_dispatch_record(&facts, &claim_budget, "api-usage-pre-recorded");
     dispatch_job_with_api_budget(&connection, &record, 8, 10, Some("p"), Some(Units(100))).unwrap();
     let harvest = launched_record(
@@ -909,14 +909,27 @@ fn s12_api_harvest_preserves_pre_recorded_usage_settlement_amounts() {
         job: record.job.r#ref.clone(),
         agent_model: record.job.agent_model.clone(),
         source: UsageSourceKind::ApiResponse,
-        input_tokens: 25_000,
+        input_tokens: 250_000,
         output_tokens: 0,
         cache_read_tokens: 0,
         cache_write_tokens: 0,
         cost_micros: None,
     };
 
-    record_job_usage(&connection, &usage, Units(1), Units(2)).unwrap();
+    assert!(matches!(
+        record_job_usage(&connection, &usage, Units(100), Units(0)),
+        Err(thala_store::connection::StoreError::InvalidData(_))
+    ));
+    assert_eq!(
+        connection
+            .query_row("SELECT count(*) FROM job_usage", [], |row| row
+                .get::<_, i64>(0))
+            .unwrap(),
+        0,
+        "inconsistent API settlement must not persist"
+    );
+
+    record_job_usage(&connection, &usage, Units(100), Units(150)).unwrap();
     assert!(matches!(
         harvest_job_result_with_usage(&connection, &harvest, Some(&usage), 20).unwrap(),
         HarvestOutcome::Collected(_)
@@ -931,8 +944,8 @@ fn s12_api_harvest_preserves_pre_recorded_usage_settlement_amounts() {
                 |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
             )
             .unwrap(),
-        (1, 2),
-        "harvest reuses immutable usage settlement columns"
+        (100, 150),
+        "harvest keeps only the settlement derived from observed usage and reservation"
     );
     let api_settlement: Vec<(String, i64)> = connection
         .prepare(
@@ -948,9 +961,9 @@ fn s12_api_harvest_preserves_pre_recorded_usage_settlement_amounts() {
     assert_eq!(
         api_settlement,
         vec![
-            ("usage".into(), 25),
-            ("settle".into(), 25),
-            ("release".into(), 75),
+            ("usage".into(), 250),
+            ("settle".into(), 100),
+            ("release".into(), 0),
         ]
     );
     assert_eq!(
@@ -958,13 +971,45 @@ fn s12_api_harvest_preserves_pre_recorded_usage_settlement_amounts() {
             .query_row(
                 "SELECT count(*) FROM budget_ledger
                  WHERE budget_id = 'api:pi:p:v1' AND reservation_id = 'api:api-usage-pre-recorded:1'
-                   AND kind = 'settle' AND amount = 25",
+                   AND kind = 'settle' AND amount = 100",
                 [],
                 |row| row.get::<_, i64>(0),
             )
             .unwrap(),
         1,
         "the API ledger still settles from observed tokens"
+    );
+    assert_eq!(
+        thala_store::facts::load_api_budget_remaining_by_profile(&connection).unwrap()["p"],
+        Units(0)
+    );
+
+    let next = pi_dispatch_record(&facts, &claim_budget, "api-usage-after-overrun");
+    assert_eq!(
+        dispatch_job_with_api_budget(&connection, &next, 8, 21, Some("p"), Some(Units(100)))
+            .unwrap(),
+        DispatchOutcome::BudgetExhausted
+    );
+    assert_eq!(
+        harvest_job_result_with_usage(&connection, &harvest, Some(&usage), 22).unwrap(),
+        HarvestOutcome::AlreadyCollected
+    );
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT count(*) FROM budget_ledger
+                 WHERE budget_id = 'api:pi:p:v1' AND reservation_id = 'api:api-usage-pre-recorded:1'
+                   AND kind = 'settle'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+        1,
+        "harvest replay must not settle API usage twice"
+    );
+    assert_eq!(
+        thala_store::facts::load_api_budget_remaining_by_profile(&connection).unwrap()["p"],
+        Units(0)
     );
     assert_eq!(
         connection
@@ -976,6 +1021,54 @@ fn s12_api_harvest_preserves_pre_recorded_usage_settlement_amounts() {
             )
             .unwrap(),
         ("terminal".into(), true)
+    );
+}
+
+#[test]
+fn s12_non_api_usage_rejects_settlement_that_disagrees_with_job_units_reservation() {
+    let (connection, facts, budget) = seeded_m3(4);
+    let mut record = dispatch_record(&facts, &budget, "non-api-usage-settlement", 1);
+    record.estimate.amount = Units(1);
+    record.reserve.amount = Units(1);
+    dispatch_job(&connection, &record, 8, 10).unwrap();
+    let usage = UsageRecord {
+        job: record.job.r#ref.clone(),
+        agent_model: record.job.agent_model.clone(),
+        source: UsageSourceKind::HarnessEvents,
+        input_tokens: 250_000,
+        output_tokens: 0,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        cost_micros: None,
+    };
+
+    assert!(matches!(
+        record_job_usage(&connection, &usage, Units(1), Units(1)),
+        Err(thala_store::connection::StoreError::InvalidData(_))
+    ));
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT count(*) FROM job_usage WHERE job_id = 'non-api-usage-settlement'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+        0,
+        "inconsistent claim budget settlement must not persist"
+    );
+
+    record_job_usage(&connection, &usage, Units(1), Units(0)).unwrap();
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT settled_units, overrun_units FROM job_usage
+                 WHERE job_id = 'non-api-usage-settlement' AND attempt = 1",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .unwrap(),
+        (1, 0)
     );
 }
 
@@ -1848,8 +1941,8 @@ fn s12_job_usage_replay_idempotent_conflict_rejected() {
         cost_micros: Some(25),
     };
 
-    record_job_usage(&connection, &usage, Units(1), Units(0)).unwrap();
-    record_job_usage(&connection, &usage, Units(1), Units(0)).unwrap();
+    record_job_usage(&connection, &usage, record.reserve.amount, Units(0)).unwrap();
+    record_job_usage(&connection, &usage, record.reserve.amount, Units(0)).unwrap();
     assert_eq!(
         connection
             .query_row(

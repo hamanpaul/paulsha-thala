@@ -1,0 +1,13 @@
+{
+  "evidence_surfaces": [
+    "base",
+    "spec",
+    "integration_tree"
+  ],
+  "how_to_execute": "gate.py",
+  "id": "integration",
+  "implementation_paths": [],
+  "required_environment": "runner=worktree-exec\npackage=wp9_candidate",
+  "revision": 1,
+  "ship_required": true
+}

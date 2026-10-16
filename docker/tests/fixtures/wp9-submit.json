@@ -1,0 +1,104 @@
+{
+  "authorization": {
+    "adversarial_review_limit": 8,
+    "allowed_agent_models": [
+      {
+        "harness": "codex",
+        "model": "gpt-6-luna"
+      },
+      {
+        "harness": "claude",
+        "model": "claude-haiku-5-5"
+      }
+    ],
+    "allowed_git_operations": [
+      "form_ship_candidate",
+      "create_pull_request",
+      "merge",
+      "create_candidate_ref",
+      "recycle_candidate_ref",
+      "delete_branch"
+    ],
+    "api_fallback": "forbidden",
+    "auto_adopt_judgment": {},
+    "blocked_ask_after_secs": null,
+    "cancel_running_on_tighten": false,
+    "independence": "different_agent_model",
+    "max_concurrent_jobs_global": 8,
+    "max_concurrent_jobs_per_subscription": 1,
+    "require_plan_review_on_risk": false,
+    "retry_limit": 2,
+    "version": 1
+  },
+  "budget": {
+    "id": "wp9-e0-budget",
+    "limit": 100,
+    "owner": {
+      "claim": "wp9-e0"
+    },
+    "scope": "claim"
+  },
+  "claim": "wp9-e0",
+  "issue": null,
+  "repo": "repo",
+  "spec": {
+    "acceptance_criteria": [
+      {
+        "gherkin": [],
+        "id": "AC-1",
+        "statement": "unit gate passes",
+        "verification": {
+          "machine_gate": {
+            "gate": "unit"
+          }
+        }
+      },
+      {
+        "gherkin": [],
+        "id": "AC-2",
+        "statement": "independent review passes",
+        "verification": {
+          "review": {
+            "independence": "different_agent_model"
+          }
+        }
+      },
+      {
+        "gherkin": [],
+        "id": "AC-3",
+        "statement": "integration gate passes",
+        "verification": {
+          "machine_gate": {
+            "gate": "integration"
+          }
+        }
+      }
+    ],
+    "constraints": [],
+    "derived_from": null,
+    "goal": "goal of wp9-e0",
+    "id": "spec-wp9-e0",
+    "jev_fields": {
+      "agent_model_context": [
+        {
+          "harness": "codex",
+          "model": "gpt-6-luna"
+        }
+      ],
+      "candidate_context": "builder candidate",
+      "sizing_inputs": {
+        "criteria_count": 3,
+        "touched_areas": [
+          "src"
+        ]
+      },
+      "task_class": "normal_development",
+      "uncertainty": "low"
+    },
+    "non_goals": [],
+    "scope": "scope",
+    "version": 1
+  },
+  "target_branch": "main",
+  "workflow": "satisfy_until_done"
+}

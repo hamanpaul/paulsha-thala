@@ -426,6 +426,9 @@ fn submit(
     let input = read_json_file(&file)?;
     let record: SubmitRecord =
         serde_json::from_value(input).map_err(|_| CliError::Input("SubmitRecord 格式錯誤"))?;
+    if !config.repo_id.is_empty() && record.repo != config.repo_id {
+        return Err(CliError::Input("claim 的 repo 與 daemon 的 repo id 不符"));
+    }
     validate_claim_id(record.claim.as_ref())?;
     if record.spec.acceptance_criteria.is_empty() {
         return Err(CliError::Input("spec 必須至少包含一項驗收標準"));

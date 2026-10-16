@@ -79,6 +79,8 @@ enum Commands {
         revise_spec: Option<String>,
         #[arg(long, value_name = "CLAIM", help = "修訂指定 claim 的授權")]
         revise_authorization: Option<String>,
+        #[arg(long, conflicts_with_all = ["revise_spec", "revise_authorization"], help = "installer 專用的冪等 smoke claim")]
+        smoke: bool,
         #[command(flatten)]
         output: OutputOptions,
     },
@@ -302,8 +304,16 @@ fn handle_command(
             file,
             revise_spec,
             revise_authorization,
+            smoke,
             output,
-        } => submit(config, file, revise_spec, revise_authorization, output.text),
+        } => submit(
+            config,
+            file,
+            revise_spec,
+            revise_authorization,
+            smoke,
+            output.text,
+        ),
         Commands::Status { claim, output } => {
             if let Some(claim) = claim.as_deref() {
                 validate_claim_id(claim)?;
@@ -387,6 +397,7 @@ fn submit(
     file: Option<PathBuf>,
     revise_spec_claim: Option<String>,
     revise_authorization_claim: Option<String>,
+    smoke: bool,
     text: bool,
 ) -> Result<String, CliError> {
     let file = file.ok_or(CliError::Input("submit 需要 --file"))?;
@@ -403,6 +414,9 @@ fn submit(
     let input = read_json_file(&file)?;
     let record: SubmitRecord =
         serde_json::from_value(input).map_err(|_| CliError::Input("SubmitRecord 格式錯誤"))?;
+    if !config.repo_id.is_empty() && record.repo != config.repo_id {
+        return Err(CliError::Input("claim 的 repo 與 daemon 的 repo id 不符"));
+    }
     validate_claim_id(record.claim.as_ref())?;
     if record.spec.acceptance_criteria.is_empty() {
         return Err(CliError::Input("spec 必須至少包含一項驗收標準"));
@@ -419,8 +433,12 @@ fn submit(
     }
     let workflow = built_in_workflow(&record.workflow)?;
     let connection = open_checked_state(config)?;
-    thala_store::write::submit_claim(&connection, &record, &workflow)
-        .map_err(map_business_write_error)?;
+    if smoke {
+        thala_store::write::submit_smoke_claim(&connection, &record, &workflow)
+    } else {
+        thala_store::write::submit_claim(&connection, &record, &workflow)
+    }
+    .map_err(map_business_write_error)?;
     if text {
         Ok(format!("已提交 claim：{}", record.claim))
     } else {

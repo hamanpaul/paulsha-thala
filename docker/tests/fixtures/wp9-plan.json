@@ -1,0 +1,96 @@
+{
+  "acceptance_mapping": {
+    "AC-1": {
+      "stage": "unit-gate"
+    },
+    "AC-2": {
+      "stage": "review"
+    },
+    "AC-3": {
+      "stage": "integration-gate"
+    }
+  },
+  "claim": "wp9-e0",
+  "gate_pins": [
+    {
+      "gate": "unit",
+      "revision": 1
+    },
+    {
+      "gate": "integration",
+      "revision": 1
+    }
+  ],
+  "id": "plan-wp9-e0",
+  "merge_strategy": "merge_commit",
+  "planning_risk": {
+    "crosses_repo_or_domain": false,
+    "modifies_gate_infrastructure": false,
+    "planner_uncertainty": false,
+    "privileged_git_operation": false,
+    "sizing_not_green": false
+  },
+  "required_closing_operations": [
+    "create_candidate_ref",
+    "delete_branch"
+  ],
+  "revision": 1,
+  "skill_list_digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+  "spec_version": 1,
+  "stages": [
+    {
+      "id": "build",
+      "inputs": [
+        "spec"
+      ],
+      "outputs": [
+        "candidate"
+      ],
+      "persona": "builder",
+      "required_skill_digests": []
+    },
+    {
+      "id": "review",
+      "inputs": [
+        "current_candidate"
+      ],
+      "outputs": [
+        "review"
+      ],
+      "persona": "reviewer",
+      "required_skill_digests": []
+    },
+    {
+      "id": "unit-gate",
+      "inputs": [
+        "current_candidate"
+      ],
+      "outputs": [
+        {
+          "evidence": {
+            "gate": "unit"
+          }
+        }
+      ],
+      "persona": "reviewer",
+      "required_skill_digests": []
+    },
+    {
+      "id": "integration-gate",
+      "inputs": [
+        "ship_candidate"
+      ],
+      "outputs": [
+        {
+          "evidence": {
+            "gate": "integration"
+          }
+        }
+      ],
+      "persona": "reviewer",
+      "required_skill_digests": []
+    }
+  ],
+  "tasks": [],
+  "workflow": "7e1db61018c74c95892c213e62816edf6f2329c973b5a987e9c6d797bd1130e6"
+}

@@ -1,0 +1,12 @@
+{
+  "id": "unit",
+  "revision": 1,
+  "how_to_execute": "gate.py",
+  "required_environment": "runner=worktree-exec\npackage=wp9_candidate",
+  "evidence_surfaces": [
+    "work_diff",
+    "spec"
+  ],
+  "ship_required": false,
+  "implementation_paths": []
+}

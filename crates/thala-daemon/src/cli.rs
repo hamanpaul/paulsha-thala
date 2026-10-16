@@ -12,6 +12,7 @@ use thala_domain::agent::{DiscoveryRecord, HarnessKind, LoginState};
 use thala_domain::authorization::{AgentModel, Authorization};
 use thala_domain::budget::{BudgetOwner, BudgetScope};
 use thala_domain::decision::{decision_for_answer, AnswerRecord, AnswerRequest, DecisionOrigin};
+use thala_domain::forge::{ForgeObjectKey, ForgeRefreshIntent, ForgeRefreshReason};
 use thala_domain::ids::{ClaimId, JobId, Seq};
 use thala_domain::job::{
     InspectOutcome, JobIsolation, JobRef, JobState, LaunchRecord, ProcessTreeRef, RuntimeEnvelope,
@@ -81,6 +82,8 @@ enum Commands {
         revise_spec: Option<String>,
         #[arg(long, value_name = "CLAIM", help = "修訂指定 claim 的授權")]
         revise_authorization: Option<String>,
+        #[arg(long, conflicts_with_all = ["revise_spec", "revise_authorization"], help = "installer 專用的冪等 smoke claim")]
+        smoke: bool,
         #[command(flatten)]
         output: OutputOptions,
     },
@@ -126,6 +129,8 @@ enum Commands {
         agents: bool,
         #[arg(long, help = "更新 skill 清單")]
         skills: bool,
+        #[arg(long, help = "建立 GitHub forge 手動刷新請求")]
+        forge: bool,
         #[command(flatten)]
         output: OutputOptions,
     },
@@ -304,8 +309,16 @@ fn handle_command(
             file,
             revise_spec,
             revise_authorization,
+            smoke,
             output,
-        } => submit(config, file, revise_spec, revise_authorization, output.text),
+        } => submit(
+            config,
+            file,
+            revise_spec,
+            revise_authorization,
+            smoke,
+            output.text,
+        ),
         Commands::Status { claim, output } => {
             if let Some(claim) = claim.as_deref() {
                 validate_claim_id(claim)?;
@@ -354,10 +367,11 @@ fn handle_command(
         Commands::Refresh {
             agents,
             skills,
+            forge,
             output,
         } => {
-            let refresh_agents = agents || !skills;
-            let refresh_skills = skills || !agents;
+            let refresh_agents = agents || (!skills && !forge);
+            let refresh_skills = skills || (!agents && !forge);
             let mut connection = open_checked_state(config)?;
             let agent_count = if refresh_agents {
                 refresh_agent_snapshots(config, &mut connection, environment)?
@@ -369,15 +383,21 @@ fn handle_command(
             } else {
                 0
             };
+            let forge_count = if forge {
+                request_manual_forge_refresh(&connection)?
+            } else {
+                0
+            };
             if output.text {
                 Ok(format!(
-                    "已完成刷新：agent 觀測 {agent_count} 筆，skill 清單 {skill_count} 項"
+                    "已完成刷新：agent 觀測 {agent_count} 筆，skill 清單 {skill_count} 項，forge 請求 {forge_count} 筆"
                 ))
             } else {
                 json_output(&serde_json::json!({
                     "訊息": "已完成刷新",
                     "agent數量": agent_count,
                     "skill數量": skill_count,
+                    "forge請求數": forge_count,
                 }))
             }
         }
@@ -389,6 +409,7 @@ fn submit(
     file: Option<PathBuf>,
     revise_spec_claim: Option<String>,
     revise_authorization_claim: Option<String>,
+    smoke: bool,
     text: bool,
 ) -> Result<String, CliError> {
     let file = file.ok_or(CliError::Input("submit 需要 --file"))?;
@@ -405,6 +426,9 @@ fn submit(
     let input = read_json_file(&file)?;
     let record: SubmitRecord =
         serde_json::from_value(input).map_err(|_| CliError::Input("SubmitRecord 格式錯誤"))?;
+    if !config.repo_id.is_empty() && record.repo != config.repo_id {
+        return Err(CliError::Input("claim 的 repo 與 daemon 的 repo id 不符"));
+    }
     validate_claim_id(record.claim.as_ref())?;
     if record.spec.acceptance_criteria.is_empty() {
         return Err(CliError::Input("spec 必須至少包含一項驗收標準"));
@@ -421,8 +445,12 @@ fn submit(
     }
     let workflow = built_in_workflow(&record.workflow)?;
     let connection = open_checked_state(config)?;
-    thala_store::write::submit_claim(&connection, &record, &workflow)
-        .map_err(map_business_write_error)?;
+    if smoke {
+        thala_store::write::submit_smoke_claim(&connection, &record, &workflow)
+    } else {
+        thala_store::write::submit_claim(&connection, &record, &workflow)
+    }
+    .map_err(map_business_write_error)?;
     if text {
         Ok(format!("已提交 claim：{}", record.claim))
     } else {
@@ -1283,6 +1311,22 @@ fn refresh_skill_snapshot(
     )
     .map_err(|_| CliError::Store)?;
     Ok(count)
+}
+
+/// `thala refresh --forge` is a Core-UID write of intent only.  The daemon-owned forge worker
+/// later performs the conditional request and is the sole holder of the forge credential.
+fn request_manual_forge_refresh(connection: &Connection) -> Result<usize, CliError> {
+    thala_store::write::request_forge_refresh(
+        connection,
+        &ForgeRefreshIntent {
+            key: ForgeObjectKey("provider:github".into()),
+            reason: ForgeRefreshReason::Manual,
+            claim: None,
+            requested_seq: Seq(0),
+        },
+    )
+    .map(usize::from)
+    .map_err(map_business_write_error)
 }
 
 fn harness_name(harness: HarnessKind) -> &'static str {

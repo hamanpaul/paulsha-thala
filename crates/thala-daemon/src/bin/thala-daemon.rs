@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -829,20 +829,10 @@ fn run_periodic_discovery(
     requests: std::sync::mpsc::Receiver<BTreeSet<thala_domain::agent::HarnessKind>>,
     updates: &std::sync::mpsc::SyncSender<io::Result<DiscoveryUpdate>>,
 ) -> io::Result<()> {
-    let connection = thala_store::connection::open_checked(
-        Path::new(&config.paths.state_db),
-        &thala_daemon::cli::current_schema_range(),
-        true,
-    )
-    .map_err(store_io)?;
-    let (previous, _) =
-        thala_store::facts::load_runtime_agent_observations(&connection).map_err(store_io)?;
-    drop(connection);
-    let mut records = previous
-        .into_iter()
-        .map(|record| (record.harness, record))
-        .collect();
+    let mut records = BTreeMap::new();
+    let mut initialized = false;
     let mut receivers = Vec::new();
+    let mut completed = VecDeque::new();
     let mut pending = BTreeSet::new();
     let mut errors = BTreeMap::new();
     let mut refusal = None;
@@ -851,51 +841,73 @@ fn run_periodic_discovery(
         .iter()
         .map(|table| table.harness)
         .collect::<BTreeSet<_>>();
+    let mut retry_delay = Duration::from_millis(250);
     loop {
-        let connection = thala_store::connection::open_checked(
-            Path::new(&config.paths.state_db),
-            &thala_daemon::cli::current_schema_range(),
-            true,
-        )
-        .map_err(store_io)?;
-        for harness in std::mem::take(&mut due) {
-            if pending.contains(&harness) {
-                continue;
+        let result = (|| -> io::Result<()> {
+            let connection = thala_store::connection::open_checked(
+                Path::new(&config.paths.state_db),
+                &thala_daemon::cli::current_schema_range(),
+                true,
+            )
+            .map_err(store_io)?;
+            if !initialized {
+                let (previous, _) =
+                    thala_store::facts::load_runtime_agent_observations(&connection)
+                        .map_err(store_io)?;
+                records.extend(previous.into_iter().map(|record| (record.harness, record)));
+                initialized = true;
             }
-            let Some(table) = config
-                .harness_tables
-                .iter()
-                .find(|table| table.harness == harness)
-            else {
-                continue;
-            };
-            match queue_daemon_discovery(&config, vec![table.clone()]) {
-                Ok(receiver) => {
-                    thala_daemon::schedule::discovery_queued(harness);
-                    pending.insert(harness);
-                    receivers.push(receiver);
-                    refusal = None;
+            while let Some(harness) = due.pop_first() {
+                if pending.contains(&harness) {
+                    continue;
                 }
-                Err(detail) => {
-                    record_agent_discovery_error(&connection, &detail)?;
-                    refusal = Some(discovery_unavailable_entry(&detail));
+                let Some(table) = config
+                    .harness_tables
+                    .iter()
+                    .find(|table| table.harness == harness)
+                else {
+                    continue;
+                };
+                match queue_daemon_discovery(&config, vec![table.clone()]) {
+                    Ok(receiver) => {
+                        thala_daemon::schedule::discovery_queued(harness);
+                        pending.insert(harness);
+                        receivers.push(receiver);
+                        refusal = None;
+                    }
+                    Err(detail) => {
+                        refusal = Some(discovery_unavailable_entry(&detail));
+                        if let Err(error) = record_agent_discovery_error(&connection, &detail) {
+                            due.insert(harness);
+                            return Err(error);
+                        }
+                    }
                 }
             }
-        }
-        drain_discovery(
-            &mut receivers,
-            &mut pending,
-            &mut records,
-            &mut errors,
-            &connection,
-        )?;
-        due.extend(thala_daemon::schedule::tick(
-            &connection,
-            &config,
-            unix_now(),
-            &pending,
-        ));
+            let persisted = drain_discovery(
+                &mut receivers,
+                &mut completed,
+                &mut pending,
+                &mut records,
+                &mut errors,
+                &connection,
+            );
+            due.extend(thala_daemon::schedule::tick(
+                &connection,
+                &config,
+                unix_now(),
+                &pending,
+            ));
+            persisted
+        })();
         let mut doctor = Vec::new();
+        let failed = result.is_err();
+        if let Err(error) = result {
+            eprintln!("periodic discovery deferred; retrying after {retry_delay:?}: {error}");
+            doctor.push(discovery_unavailable_entry(&format!(
+                "periodic discovery persistence deferred: {error}"
+            )));
+        }
         for table in &config.harness_tables {
             for file in
                 thala_daemon::cred::missing_config_source_files(&config, &table.credential_files)
@@ -926,19 +938,34 @@ fn run_periodic_discovery(
         ) {
             return Ok(());
         }
-        drop(connection);
-        match requests.recv_timeout(Duration::from_millis(config.tick_interval_ms.max(50))) {
-            // A launch request may have crossed a just-completed update in the other channel.
-            // Avoid repeating the same free commands for that already-fresh observation.
-            Ok(requested) => due.extend(requested.into_iter().filter(|harness| {
-                records.get(harness).map_or(true, |record| {
-                    let now = unix_now();
-                    now < record.observed_unix
-                        || now - record.observed_unix >= config.launch_quota_max_age_secs
-                })
-            })),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+        let delay = if failed {
+            let delay = retry_delay;
+            retry_delay = (retry_delay * 2).min(Duration::from_secs(30));
+            delay
+        } else {
+            retry_delay = Duration::from_millis(250);
+            Duration::from_millis(config.tick_interval_ms.max(50))
+        };
+        let next_attempt = std::time::Instant::now() + delay;
+        loop {
+            match requests
+                .recv_timeout(next_attempt.saturating_duration_since(std::time::Instant::now()))
+            {
+                // A launch request may have crossed a just-completed update in the other channel.
+                // Avoid repeating the same free commands for that already-fresh observation.
+                Ok(requested) => due.extend(requested.into_iter().filter(|harness| {
+                    records.get(harness).map_or(true, |record| {
+                        let now = unix_now();
+                        now < record.observed_unix
+                            || now - record.observed_unix >= config.launch_quota_max_age_secs
+                    })
+                })),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+            }
+            if !failed || std::time::Instant::now() >= next_attempt {
+                break;
+            }
         }
     }
 }
@@ -2003,6 +2030,7 @@ fn rediscover_uncollected_jobs(
 
 fn drain_discovery(
     receivers: &mut Vec<std::sync::mpsc::Receiver<thala_domain::agent::DiscoveryRecord>>,
+    completed: &mut VecDeque<thala_domain::agent::DiscoveryRecord>,
     pending: &mut BTreeSet<thala_domain::agent::HarnessKind>,
     records: &mut BTreeMap<thala_domain::agent::HarnessKind, thala_domain::agent::DiscoveryRecord>,
     errors: &mut BTreeMap<thala_domain::agent::HarnessKind, String>,
@@ -2012,36 +2040,49 @@ fn drain_discovery(
     while index < receivers.len() {
         match receivers[index].try_recv() {
             Ok(record) => {
-                pending.remove(&record.harness);
-                if !thala_daemon::schedule::discovery_is_current(record.harness) {
-                    continue;
-                }
-                // Launch waits for a completed reread, including an unreadable result. Keep its
-                // attempt time in memory; durable facts and last_ok still preserve valid observations.
-                records.insert(record.harness, record.clone());
-                let (previous, _) = thala_store::facts::load_runtime_agent_observations(connection)
-                    .map_err(store_io)?;
-                let mut durable = previous
-                    .into_iter()
-                    .map(|record| (record.harness, record))
-                    .collect::<BTreeMap<_, _>>();
-                let (merged, refresh_error) =
-                    merge_daemon_discovery(durable.get(&record.harness), record, unix_now());
-                let harness = merged.harness;
-                if let Some(error) = refresh_error {
-                    errors.insert(harness, error);
-                } else {
-                    errors.remove(&harness);
-                }
-                durable.insert(harness, merged);
-                let error = errors.values().next().map(String::as_str);
-                persist_discovery(&durable, connection, error, pending.is_empty())?;
+                completed.push_back(record);
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => index += 1,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 receivers.swap_remove(index);
             }
         }
+    }
+    while let Some(mut record) = completed.front().cloned() {
+        if !thala_daemon::schedule::discovery_is_current(record.harness) {
+            pending.remove(&record.harness);
+            completed.pop_front();
+            continue;
+        }
+        let (previous, _) =
+            thala_store::facts::load_runtime_agent_observations(connection).map_err(store_io)?;
+        let mut durable = previous
+            .into_iter()
+            .map(|record| (record.harness, record))
+            .collect::<BTreeMap<_, _>>();
+        let (mut merged, refresh_error) =
+            merge_daemon_discovery(durable.get(&record.harness), record.clone(), unix_now());
+        if thala_daemon::schedule::credential_revoked(merged.harness) {
+            merged.login = thala_domain::agent::LoginState::LoggedOut;
+            merged.observed_unix = record.observed_unix;
+            merged.login_failure_valid_until_unix = Some(record.observed_unix.saturating_add(3600));
+            record.login = merged.login;
+            record.login_failure_valid_until_unix = merged.login_failure_valid_until_unix;
+        }
+        let harness = merged.harness;
+        if let Some(error) = refresh_error {
+            errors.insert(harness, error);
+        } else {
+            errors.remove(&harness);
+        }
+        durable.insert(harness, merged);
+        let error = errors.values().next().map(String::as_str);
+        persist_discovery(&durable, connection, error, pending.len() <= 1)?;
+        // A failed write leaves the completion and pending harness intact for retry.
+        // Launch recognizes a completed reread only once its facts are durable.
+        records.insert(harness, record);
+        pending.remove(&harness);
+        completed.pop_front();
     }
     Ok(())
 }
@@ -2536,6 +2577,240 @@ mod tests {
     // that state separate, including persist_discovery's freshness check during a pending refresh.
     static DISCOVERY_SCHEDULE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    fn periodic_config(root: &std::path::Path) -> thala_daemon::config::DaemonConfig {
+        let mut paths = thala_daemon::config::runtime_paths_from(root, root);
+        paths.credential_source_dir = root.join("source").to_string_lossy().into_owned();
+        paths.credential_cache_dir = root.join("cache").to_string_lossy().into_owned();
+        paths.job_tmp_root = root.join("tmp").to_string_lossy().into_owned();
+        let table = thala_daemon::agents::load_harness_command_table(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/harness/codex.json"
+        ))
+        .unwrap();
+        serde_json::from_value(serde_json::json!({
+            "paths": paths, "repo_dir": root, "harness_tables": [table],
+            "persona_uids": {}, "core_uid": null, "same_uid_execution_enabled": false,
+            "discovery_concurrency": 2, "launch_quota_max_age_secs": 3600,
+            "job_timeout_secs": {}, "gate_timeout_secs": 60, "straggler_grace_secs": 1,
+            "kill_grace_secs": 1, "retention_secs": 3600, "tick_interval_ms": 10,
+            "worktree_capacity": 2, "job_git_identity": ["Test", "test@example.invalid"],
+            "powershell_bin": "pwsh", "inherited_env": {}, "toolchain_executables": {},
+            "credential_poll_secs": 1, "discovery_interval_secs": 600
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn s11_12_periodic_discovery_retries_failed_persistence() {
+        use std::path::Path;
+        use std::time::{Duration, Instant};
+
+        // Isolate the process-wide production scheduler from fixtures with synthetic clocks.
+        if std::env::var_os("THALA_WP5_PERSIST_RETRY_CHILD").is_none() {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .env_clear()
+                .env("THALA_WP5_PERSIST_RETRY_CHILD", "1")
+                .args([
+                    "--exact",
+                    "tests::s11_12_periodic_discovery_retries_failed_persistence",
+                    "--nocapture",
+                ]);
+            if let Some(root) = std::env::var_os("SystemRoot") {
+                child.env("SystemRoot", root);
+            }
+            let output = child.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let config = periodic_config(directory.path());
+        fs::create_dir_all(&config.paths.state_dir).unwrap();
+        thala_daemon::cred::sync_config(&config).unwrap();
+        let connection =
+            thala_store::connection::open_path(Path::new(&config.paths.state_db)).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TRIGGER fail_discovery BEFORE INSERT ON snapshots
+             BEGIN SELECT RAISE(FAIL, 'injected persistence failure'); END;",
+            )
+            .unwrap();
+        let mut discovery = super::PeriodicDiscovery::start(&config).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some((_, doctor)) = discovery
+                .poll()
+                .expect("persistence failure stopped the worker")
+            {
+                if doctor
+                    .iter()
+                    .any(|entry| entry.kind == DoctorKind::AgentUnavailable)
+                {
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "persistence failure was not diagnosed"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            thala_store::facts::load_runtime_agent_observations(&connection)
+                .unwrap()
+                .0
+                .is_empty()
+        );
+        connection
+            .execute_batch("DROP TRIGGER fail_discovery")
+            .unwrap();
+        loop {
+            discovery
+                .poll()
+                .expect("worker did not survive transient persistence failure");
+            if !thala_store::facts::load_runtime_agent_observations(&connection)
+                .unwrap()
+                .0
+                .is_empty()
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "completed discovery was lost instead of retried"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let super::PeriodicDiscovery {
+            requests,
+            updates,
+            _worker,
+            ..
+        } = discovery;
+        drop(requests);
+        drop(updates);
+        _worker.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn s11_12_credential_removal_login_failure_still_unavailable() {
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::Path;
+        use std::time::{Duration, Instant};
+        if std::env::var_os("THALA_WP5_REVOKED_CHILD").is_none() {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.env_clear().env("THALA_WP5_REVOKED_CHILD", "1").args([
+                "--exact",
+                "tests::s11_12_credential_removal_login_failure_still_unavailable",
+                "--nocapture",
+            ]);
+            let output = child.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let _guard = DISCOVERY_SCHEDULE_TEST_LOCK.lock().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = periodic_config(directory.path());
+        config
+            .inherited_env
+            .insert("PATH".into(), "/usr/bin:/bin".into());
+        let source = Path::new(&config.paths.credential_source_dir).join(".codex");
+        fs::create_dir_all(&source).unwrap();
+        let executable = directory.path().join("codex");
+        config.harness_executables.insert(
+            HarnessKind::Codex,
+            executable.to_string_lossy().into_owned(),
+        );
+        let connection =
+            thala_store::connection::open_path(&directory.path().join("state.db")).unwrap();
+        let previous: DiscoveryRecord = serde_json::from_value(serde_json::json!({
+            "harness": "codex", "cli_present": true, "version": "1.0", "available_models": ["codex"],
+            "login": "logged_in", "quota_readable": false, "skill_support": "unknown",
+            "signals": ["cli_version", "login_status"], "observed_unix": 100
+        })).unwrap();
+        let mut records = BTreeMap::from([(HarnessKind::Codex, previous)]);
+        let mut pending = BTreeSet::new();
+        let mut errors = BTreeMap::new();
+        let mut completed = std::collections::VecDeque::new();
+        for (index, command) in ["exit 23", "sleep 11"].into_iter().enumerate() {
+            fs::write(source.join("auth.json"), b"fake credential").unwrap();
+            thala_daemon::cred::sync_config(&config).unwrap();
+            let now = 1_000 + index as u64 * 10;
+            thala_daemon::schedule::tick(&connection, &config, now, &pending);
+            super::persist_discovery(&records, &connection, None, true).unwrap();
+            fs::remove_file(source.join("auth.json")).unwrap();
+            assert_eq!(
+                thala_daemon::schedule::tick(&connection, &config, now + 1, &pending),
+                vec![HarnessKind::Codex]
+            );
+            fs::write(&executable, format!("#!/bin/sh\ncase \"$1\" in\n--version) echo 'codex 2.0';;\nlogin) {command};;\nesac\n")).unwrap();
+            fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+            let mut receivers =
+                vec![
+                    super::queue_daemon_discovery(&config, config.harness_tables.clone()).unwrap(),
+                ];
+            thala_daemon::schedule::discovery_queued(HarnessKind::Codex);
+            pending.insert(HarnessKind::Codex);
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !pending.is_empty() {
+                super::drain_discovery(
+                    &mut receivers,
+                    &mut completed,
+                    &mut pending,
+                    &mut records,
+                    &mut errors,
+                    &connection,
+                )
+                .unwrap();
+                assert!(
+                    Instant::now() < deadline,
+                    "login failure discovery did not finish"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let status =
+                thala_store::facts::load_runtime_status(&connection, super::unix_now()).unwrap();
+            let agent = status
+                .agents
+                .iter()
+                .find(|agent| agent.subscription == "codex")
+                .unwrap();
+            assert_eq!(
+                agent.discovery.as_ref().unwrap().login,
+                LoginState::LoggedOut,
+                "revoked credentials remained logged in after {command}"
+            );
+            assert!(
+                !thala_domain::agent::availability_inputs(
+                    agent.discovery.as_ref().unwrap(),
+                    "codex",
+                    &agent.agent_model.model,
+                    None
+                )
+                .credential_ok
+            );
+            assert_eq!(agent.label, "不可用");
+            assert!(
+                errors.contains_key(&HarnessKind::Codex),
+                "failed login must not count as a successful refresh"
+            );
+            // Restore a valid previous observation for the second independent failure mode.
+            records.get_mut(&HarnessKind::Codex).unwrap().login = LoginState::LoggedIn;
+        }
+    }
+
     #[test]
     fn s11_12_periodic_discovery_does_not_block_launch_on_store_contention() {
         use std::path::Path;
@@ -2715,9 +2990,11 @@ esac
         fs::write(&release, b"release").unwrap();
         let mut records = BTreeMap::new();
         let mut errors = BTreeMap::new();
+        let mut completed = std::collections::VecDeque::new();
         wait(&mut || {
             super::drain_discovery(
                 &mut receivers,
+                &mut completed,
                 &mut pending,
                 &mut records,
                 &mut errors,
@@ -2748,6 +3025,7 @@ esac
         wait(&mut || {
             super::drain_discovery(
                 &mut receivers,
+                &mut completed,
                 &mut pending,
                 &mut records,
                 &mut errors,
@@ -2803,6 +3081,7 @@ esac
             wait(&mut || {
                 super::drain_discovery(
                     &mut receivers,
+                    &mut completed,
                     &mut pending,
                     &mut records,
                     &mut errors,
@@ -2883,6 +3162,7 @@ esac
             wait(&mut || {
                 super::drain_discovery(
                     &mut receivers,
+                    &mut completed,
                     &mut pending,
                     &mut records,
                     &mut errors,
@@ -3046,6 +3326,7 @@ esac
         let mut errors = std::collections::BTreeMap::new();
         super::drain_discovery(
             &mut vec![receiver],
+            &mut std::collections::VecDeque::new(),
             &mut pending,
             &mut records,
             &mut errors,

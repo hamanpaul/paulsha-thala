@@ -1098,10 +1098,11 @@ fn refresh_agent_snapshots(
     if config.deployment == crate::config::DeploymentKind::Local {
         return refresh_local_agent_snapshots(config, connection, environment);
     }
+    let requested_unix = unix_now();
     thala_store::write::record_refresh_freshness(
         connection,
         RefreshKind::AgentDiscovery,
-        unix_now(),
+        requested_unix,
         Some("manual agent refresh requested"),
     )
     .map_err(|_| CliError::Store)?;
@@ -1130,7 +1131,10 @@ fn refresh_agent_snapshots(
             .find(|record| record.kind == RefreshKind::AgentDiscovery)
         {
             match record.last_error.as_deref() {
-                None if record.last_ok_unix.is_some() => {
+                None if record
+                    .last_ok_unix
+                    .is_some_and(|last_ok| last_ok >= requested_unix) =>
+                {
                     return Ok(config
                         .harness_tables
                         .iter()
@@ -1578,6 +1582,88 @@ fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_secs())
+}
+
+#[cfg(test)]
+mod wp5_refresh_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+    use thala_domain::release::RefreshKind;
+
+    #[test]
+    fn s11_12_manual_refresh_does_not_accept_an_older_success() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let paths = crate::config::runtime_paths_from(root, root);
+        fs::create_dir_all(&paths.state_dir).unwrap();
+        fs::write(Path::new(&paths.state_dir).join("daemon-ready.json"), b"{}").unwrap();
+        let table = crate::agents::load_harness_command_table(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/harness/codex.json"
+        ))
+        .unwrap();
+        let config: DaemonConfig = serde_json::from_value(serde_json::json!({
+            "paths": paths, "repo_dir": root, "harness_tables": [table], "deployment": "container",
+            "persona_uids": {}, "core_uid": null, "same_uid_execution_enabled": false,
+            "discovery_concurrency": 2, "launch_quota_max_age_secs": 3600,
+            "job_timeout_secs": {}, "gate_timeout_secs": 60, "straggler_grace_secs": 1,
+            "kill_grace_secs": 1, "retention_secs": 3600, "tick_interval_ms": 10,
+            "worktree_capacity": 2, "job_git_identity": ["Test", "test@example.invalid"],
+            "powershell_bin": "pwsh", "inherited_env": {}, "toolchain_executables": {}
+        }))
+        .unwrap();
+        let writer = thala_store::connection::open_path(Path::new(&config.paths.state_db)).unwrap();
+        let mut cli =
+            thala_store::connection::open_path(Path::new(&config.paths.state_db)).unwrap();
+        let (done, result) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let refreshed = refresh_agent_snapshots(&config, &mut cli, &BTreeMap::new());
+            done.send(refreshed).unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if thala_store::facts::load_refresh_freshness(&writer)
+                .unwrap()
+                .iter()
+                .any(|row| {
+                    row.kind == RefreshKind::AgentDiscovery
+                        && row.last_error.as_deref() == Some("manual agent refresh requested")
+                })
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "CLI did not request refresh");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Reproduce an old discovery completing after the request has been published.
+        thala_store::write::record_refresh_freshness(
+            &writer,
+            RefreshKind::AgentDiscovery,
+            100,
+            None,
+        )
+        .unwrap();
+        let early = result.recv_timeout(Duration::from_millis(150));
+        let accepted_old = early.is_ok();
+        // Always release/join the CLI before asserting so a failed fixture leaves no background work.
+        thala_store::write::record_refresh_freshness(
+            &writer,
+            RefreshKind::AgentDiscovery,
+            unix_now(),
+            None,
+        )
+        .unwrap();
+        let refreshed = match early {
+            Ok(result) => result,
+            Err(_) => result.recv_timeout(Duration::from_secs(3)).unwrap(),
+        };
+        worker.join().unwrap();
+        assert!(
+            !accepted_old,
+            "CLI acknowledged a success older than this request"
+        );
+        assert_eq!(refreshed.unwrap(), 1);
+    }
 }
 
 #[cfg(test)]

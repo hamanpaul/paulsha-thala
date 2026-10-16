@@ -22,6 +22,7 @@ struct ScheduleState {
     credential_source: Option<Digest>,
     credential_source_content: Option<Digest>,
     credential_discovery: BTreeSet<HarnessKind>,
+    revoked_credentials: BTreeSet<HarnessKind>,
     deadline_attempts: BTreeMap<(HarnessKind, u64), u64>,
     serviced_deadlines: BTreeSet<(HarnessKind, u64)>,
 }
@@ -46,6 +47,16 @@ pub fn credential_discovery_pending() -> bool {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .credential_discovery
         .is_empty()
+}
+
+/// Confirmed source/cache revocation remains authoritative even if a free login command fails.
+pub fn credential_revoked(harness: HarnessKind) -> bool {
+    SCHEDULE_STATE
+        .get_or_init(|| Mutex::new(ScheduleState::default()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .revoked_credentials
+        .contains(&harness)
 }
 
 pub fn discovery_queued(harness: HarnessKind) {
@@ -172,6 +183,17 @@ fn tick_state(context: TickContext<'_>, state: &mut ScheduleState) -> io::Result
                     .credential_discovery
                     .extend(config.harness_tables.iter().map(|table| table.harness));
             }
+            if changed || config.deployment == crate::config::DeploymentKind::Container {
+                for table in &config.harness_tables {
+                    if crate::cred::missing_config_source_files(config, &table.credential_files)
+                        .is_empty()
+                    {
+                        state.revoked_credentials.remove(&table.harness);
+                    } else {
+                        state.revoked_credentials.insert(table.harness);
+                    }
+                }
+            }
             state.credential_source = Some(fingerprint);
             if let Some(content) = content {
                 state.credential_source_content = Some(content);
@@ -183,6 +205,13 @@ fn tick_state(context: TickContext<'_>, state: &mut ScheduleState) -> io::Result
             // bypass the revocation performed by sync_config when copying fails later on.
             state.credential_source = None;
             state.credential_source_content = None;
+            state.revoked_credentials.extend(
+                config
+                    .harness_tables
+                    .iter()
+                    .filter(|table| !table.credential_files.is_empty())
+                    .map(|table| table.harness),
+            );
             let generation_changed = match crate::cred::revoke_cache(cache) {
                 Ok(()) => credential_contents_fingerprint(cache)
                     .map_or(true, |generation| cache_generation != Some(generation)),

@@ -242,6 +242,100 @@ fn s11_12_discovery_hang_does_not_block_periodic_other_harness() {
 
 #[cfg(unix)]
 #[test]
+fn c8_core_lock_stub_process_child() {
+    common::daemon::run_passive_core_stub();
+}
+
+/// F-SNAP5 persistence counterexample. The real daemon and monitor run throughout the fault;
+/// a Ready job with already-valid facts must still launch while snapshot writes are failing.
+#[cfg(unix)]
+#[test]
+fn s11_12_periodic_persistence_failure_keeps_daemon_monitor_and_launch_running() {
+    use thala_domain::projection::{
+        MonitorProtocolVersion, MonitorQuery, MonitorReply, MonitorRequest,
+    };
+    use thala_domain::release::DispatchGateReason;
+
+    let (runtime, mut config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    config.tick_interval_ms = 10;
+    config.discovery_interval_secs = 600;
+    config
+        .harness_tables
+        .retain(|table| table.harness == HarnessKind::Codex);
+    thala_store::write::set_dispatch_gate(
+        &connection,
+        DispatchGateReason::Drain,
+        "test",
+        "wait for periodic write failure",
+        true,
+    )
+    .unwrap();
+    connection
+        .execute_batch(
+            "CREATE TRIGGER fail_discovery BEFORE INSERT ON snapshots
+         WHEN NEW.kind = 'agent_capability'
+         BEGIN SELECT RAISE(FAIL, 'injected discovery persistence failure'); END;",
+        )
+        .unwrap();
+    let passive = common::daemon::PassiveCore::new(&runtime);
+    let mut daemon =
+        common::daemon::spawn_daemon_with_env(&runtime, &config, &passive.env()).unwrap();
+    wait_ready(&mut daemon, &config);
+    assert!(
+        common::poll_until(Duration::from_secs(5), || {
+            assert!(
+                daemon.try_wait().unwrap().is_none(),
+                "daemon exited on recoverable discovery failure"
+            );
+            common::daemon::stderr_text(&daemon).contains("injected discovery persistence failure")
+        }),
+        "discovery persistence fault was not reached"
+    );
+    let request = MonitorRequest {
+        protocol: MonitorProtocolVersion(2),
+        query: MonitorQuery::RuntimeStatus,
+    };
+    assert!(matches!(
+        thala_daemon::monitor::client::request(&config.paths.monitor_endpoint, &request).unwrap(),
+        MonitorReply::RuntimeStatus(_)
+    ));
+    thala_store::write::set_dispatch_gate(
+        &connection,
+        DispatchGateReason::Drain,
+        "test",
+        "release unrelated Ready job",
+        false,
+    )
+    .unwrap();
+    let runtime_dir = Path::new(&config.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    assert!(
+        common::poll_until(Duration::from_secs(10), || {
+            assert!(
+                daemon.try_wait().unwrap().is_none(),
+                "daemon exited before unrelated launch"
+            );
+            runtime_dir.join("runtime.json").is_file()
+        }),
+        "unrelated launch stalled: {}",
+        common::daemon::stderr_text(&daemon)
+    );
+    assert!(matches!(
+        thala_daemon::monitor::client::request(&config.paths.monitor_endpoint, &request).unwrap(),
+        MonitorReply::RuntimeStatus(_)
+    ));
+    connection
+        .execute_batch("DROP TRIGGER fail_discovery")
+        .unwrap();
+    assert!(
+        common::poll_until(Duration::from_secs(5), || last_ok(&connection).is_some()),
+        "completed discovery did not persist after recovery"
+    );
+    assert!(daemon.try_wait().unwrap().is_none());
+}
+
+#[cfg(unix)]
+#[test]
 fn s11_12_periodic_discovery_reflects_credential_removal_without_launch() {
     use std::os::unix::fs::PermissionsExt;
     let runtime = common::TestRuntime::new().unwrap();

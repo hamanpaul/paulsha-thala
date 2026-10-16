@@ -1821,27 +1821,44 @@ mod tests {
     #[test]
     fn x8_gh_timeout_kills_the_child_and_leaves_the_worker_recoverable() {
         use std::os::unix::fs::PermissionsExt;
+        use std::process::Stdio;
         use std::time::{Duration, Instant};
 
         use super::GhCli;
 
         let directory = tempfile::tempdir().unwrap();
         let script = directory.path().join("slow-gh");
-        std::fs::write(&script, "#!/bin/sh\n/bin/sleep 1\n").unwrap();
+        // The child keeps waiting even if the test process is descheduled for longer than
+        // the timeout. A short sleep could finish first and return a malformed response.
+        std::fs::write(&script, "#!/bin/sh\nIFS= read -r release\n").unwrap();
         let mut permissions = std::fs::metadata(&script).unwrap().permissions();
         permissions.set_mode(0o755);
         std::fs::set_permissions(&script, permissions).unwrap();
-        let mut port = GhCli::for_test(script, "unit-test-token".into(), BTreeMap::new());
-        port.timeout = Duration::from_millis(25);
+        let mut port = GhCli::for_test(script.clone(), "unit-test-token".into(), BTreeMap::new());
+        port.timeout = Duration::from_secs(1);
+        let key = ForgeObjectKey("provider:github".into());
+        let mut command = port.command_for(&key, None).unwrap();
+        // output_with_timeout owns ChildStdin until it reaps the child. Nothing writes to
+        // this pipe, so the shell's built-in read cannot finish or leave a sleeping helper.
+        command.stdin(Stdio::piped());
 
         let started = Instant::now();
-        let error = port
-            .fetch(&ForgeObjectKey("provider:github".into()), None)
-            .unwrap_err();
-        assert!(matches!(error, ForgeError::Timeout));
+        let error = port.output_with_timeout(command).unwrap_err();
+        assert!(matches!(error, ForgeError::Timeout), "{error:?}");
         assert!(
-            started.elapsed() < Duration::from_millis(500),
+            started.elapsed() < Duration::from_secs(10),
             "the scheduler must recover from a stuck gh subprocess promptly"
+        );
+
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf 'HTTP/1.1 200 OK\\r\\n\\r\\n{}'\n",
+        )
+        .unwrap();
+        assert_eq!(
+            port.fetch(&key, None).unwrap().response,
+            ForgeResponseKind::Fresh,
+            "the same worker must serve a normal request after timing out"
         );
     }
 

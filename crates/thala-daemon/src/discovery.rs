@@ -353,7 +353,7 @@ fn run_discovery_task(task: DiscoveryTask) -> DiscoveryRecord {
         task.credential_source_home,
         task.toolchain_executables,
     );
-    adapter.discover(&task.table, &runner)
+    adapter.discover(&task.table, &runner, None, Path::new(""))
 }
 
 fn build_discovery_environment(
@@ -2545,7 +2545,7 @@ mod tests {
 
         let record = adapter_for(HarnessKind::Codex, false, &table)
             .unwrap()
-            .discover(&table, &runner);
+            .discover(&table, &runner, None, Path::new(""));
         assert!(!record.cli_present);
         assert_eq!(record.login, LoginState::Unknown);
     }

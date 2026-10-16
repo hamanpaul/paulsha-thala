@@ -20,7 +20,13 @@ pub fn fake_discovery_environment(
     runtime: &TestRuntime,
     scenario: &Value,
 ) -> io::Result<BTreeMap<String, String>> {
-    let scenario = runtime.write_scenario(scenario)?;
+    let mut scenario = scenario.clone();
+    if let Some(object) = scenario.as_object_mut() {
+        object
+            .entry("harness_from_executable")
+            .or_insert(Value::Bool(true));
+    }
+    let scenario = runtime.write_scenario(&scenario)?;
     Ok(runtime
         .fake_harness_env("codex", &scenario)?
         .into_iter()

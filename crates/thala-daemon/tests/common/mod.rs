@@ -1022,7 +1022,7 @@ impl TestRuntime {
         }
         let fake_harness_binary = PathBuf::from(env!("CARGO_BIN_EXE_thala-fake-harness"));
         let fake_harness_suffix = if cfg!(windows) { ".exe" } else { "" };
-        for harness in ["codex", "claude", "agy"] {
+        for harness in ["codex", "claude", "agy", "pi"] {
             let destination = fake_harness_dir.join(format!("{harness}{fake_harness_suffix}"));
             fs::copy(&fake_harness_binary, &destination).map_err(|error| {
                 Self::test_runtime_io_error(

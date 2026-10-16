@@ -1,0 +1,25 @@
+{
+  "harness": "pi",
+  "subscription": "pi",
+  "executable_env": "THALA_PI_BIN",
+  "commands": {
+    "version": ["--version"]
+  },
+  "markers": [
+    ["rate limited", "rate_limited"],
+    ["rate_limit_exceeded", "rate_limited"],
+    ["authentication required", "auth_required"],
+    ["auth required", "auth_required"],
+    ["config invalid", "config_invalid"],
+    ["model unavailable", "model_unavailable"],
+    ["output unparseable", "output_unparseable"]
+  ],
+  "models": [],
+  "model_aliases": [],
+  "launch_argv": ["--model", "{model}", "--prompt-file", "{prompt}"],
+  "identity_pointer": "openai_response:/model",
+  "skill_support": "unknown",
+  "skill_usage_reporting": false,
+  "credential_files": [],
+  "dispatch_enabled": false
+}

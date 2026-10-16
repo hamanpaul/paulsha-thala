@@ -299,7 +299,44 @@ fn run() -> io::Result<i32> {
             println!("{output}");
         }
     } else {
-        if let Some(model) =
+        if harness == "pi" {
+            let model = scenario
+                .get("pi_response_model")
+                .or_else(|| {
+                    scenario_value_for_harness(&scenario, "model_by_harness", &harness, "model")
+                })
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    argv.windows(2)
+                        .find(|pair| pair[0] == "--model")
+                        .map(|pair| pair[1].as_str())
+                })
+                .unwrap_or("fake-gpt");
+            let usage = scenario.get("pi_usage");
+            let prompt_tokens = usage
+                .and_then(|value| value.get("prompt_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let completion_tokens = usage
+                .and_then(|value| value.get("completion_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let total_tokens = usage
+                .and_then(|value| value.get("total_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or_else(|| prompt_tokens.saturating_add(completion_tokens));
+            println!(
+                "{}",
+                json!({
+                    "model": model,
+                    "usage": {
+                        "prompt_tokens": prompt_tokens,
+                        "completion_tokens": completion_tokens,
+                        "total_tokens": total_tokens
+                    }
+                })
+            );
+        } else if let Some(model) =
             scenario_value_for_harness(&scenario, "model_by_harness", &harness, "model")
                 .and_then(Value::as_str)
         {
@@ -328,7 +365,7 @@ fn run() -> io::Result<i32> {
         if let Some(output) = scenario.get("stdout").and_then(Value::as_str) {
             print!("{output}");
             io::stdout().flush()?;
-        } else {
+        } else if harness != "pi" {
             println!("{}", json!({"fake_harness": harness, "argv": argv}));
         }
     }
@@ -618,7 +655,7 @@ fn selected_harness(scenario: &Value) -> String {
             path.file_stem()
                 .map(|name| name.to_string_lossy().into_owned())
         })
-        .filter(|harness| matches!(harness.as_str(), "codex" | "claude" | "agy"))
+        .filter(|harness| matches!(harness.as_str(), "codex" | "claude" | "agy" | "pi"))
         .unwrap_or_else(configured)
 }
 
@@ -700,6 +737,7 @@ fn is_launch_invocation(harness: &str, argv: &[String]) -> bool {
         "claude" | "agy" => argv
             .iter()
             .any(|argument| argument == "-p" || argument == "--print"),
+        "pi" => argv.first().is_some_and(|argument| argument != "--version"),
         _ => false,
     }
 }

@@ -3469,25 +3469,27 @@ pub fn load_forge_etags(
         .collect()
 }
 
-/// Return PR keys that are still referenced by a nonterminal claim's dependency request.
-/// Historical requests are intentionally retained for audit, but must not let a periodic refresh
-/// perpetuate a PR after every referencing claim has closed.
+/// Derive PR dependencies from successful PR operations on nonterminal claims. Coalesced refresh
+/// requests have only one owner and therefore cannot represent all claims referencing a PR.
 pub fn load_active_forge_dependency_keys(
     connection: &Connection,
+    repo_slug: &str,
 ) -> Result<Vec<thala_domain::forge::ForgeObjectKey>, StoreError> {
     let mut statement = connection.prepare(
-        "SELECT DISTINCT request.object_key
-         FROM forge_refresh_requests AS request
-         JOIN claims ON claims.claim_id = request.claim_id
-         WHERE request.reason = 'dependency'
+        "SELECT DISTINCT operation.result_pr_number
+         FROM git_operations AS operation
+         JOIN claims ON claims.claim_id = operation.claim_id
+         WHERE operation.kind = 'create_pull_request'
+           AND operation.result_kind = 'succeeded'
+           AND operation.result_pr_number IS NOT NULL
            AND claims.closure_kind IS NULL
-         ORDER BY request.object_key",
+         ORDER BY operation.result_pr_number",
     )?;
     let keys = statement
-        .query_map([], |row| row.get::<_, String>(0))?
+        .query_map([], |row| row.get::<_, u64>(0))?
         .collect::<Result<Vec<_>, _>>()?
         .into_iter()
-        .map(thala_domain::forge::ForgeObjectKey)
+        .map(|number| thala_domain::forge::ForgeObjectKey(format!("pr:{repo_slug}#{number}")))
         .collect();
     Ok(keys)
 }

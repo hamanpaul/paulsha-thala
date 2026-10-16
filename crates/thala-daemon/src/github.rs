@@ -266,10 +266,24 @@ pub fn tick_background(config: &DaemonConfig) -> io::Result<()> {
     if config.forge.is_none() {
         return Ok(());
     }
+    let effects_open = thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
+        .is_ok_and(|connection| crate::gates::git_effects_open(&connection).unwrap_or(false));
     let workers = FORGE_WORKER.get_or_init(|| Mutex::new(None));
     let mut worker = workers
         .lock()
         .map_err(|_| io::Error::other("forge worker state unavailable"))?;
+    if !effects_open {
+        // schedule::tick runs before the next release::process_requests step. Finish recording
+        // the in-flight observation and drop its checked connection (and maintenance lock)
+        // before release advances. Per-request gate checks leave all followups pending.
+        // An unreadable gate/DB also holds forge without stopping unrelated daemon work.
+        if let Some(running) = worker.take() {
+            running
+                .join()
+                .map_err(|_| io::Error::other("forge worker drain failed"))?;
+        }
+        return Ok(());
+    }
     if worker.as_ref().is_some_and(thread::JoinHandle::is_finished) {
         if let Some(finished) = worker.take() {
             let _ = finished.join();
@@ -306,6 +320,7 @@ pub fn doctor_entry(
     config: &DaemonConfig,
     now_unix: u64,
 ) -> Option<thala_domain::projection::DoctorEntry> {
+    crate::monitor::m4::forge::configure(config);
     let access = config.forge.as_ref()?;
     let degraded = |detail: String| thala_domain::projection::DoctorEntry {
         kind: thala_domain::projection::DoctorKind::ForgeDegraded,
@@ -372,6 +387,9 @@ where
     let requests =
         thala_store::facts::load_forge_refresh_requests(connection, true).map_err(store_error)?;
     for request in requests {
+        if !crate::gates::git_effects_open(connection)? {
+            break;
+        }
         let request_now = now_unix();
         match thala_store::write::reserve_forge_api_request(
             connection,
@@ -392,6 +410,9 @@ where
                     &mut now_unix,
                 )?;
                 if first == RequestDisposition::NeedsUnconditionalRetry {
+                    if !crate::gates::git_effects_open(connection)? {
+                        break;
+                    }
                     let retry_now = now_unix();
                     match thala_store::write::reserve_forge_api_request(
                         connection,
@@ -446,11 +467,11 @@ fn schedule_periodic_requests(
     if !records.iter().any(|record| record.key == provider) {
         keys.push(provider);
     }
-    // A periodic refresh cannot create or prolong a dependency.  The request history is joined
-    // with claims that remain nonterminal, so a completed claim immediately stops retaining its
-    // PR key even though `fetched_unix` advances on each successful periodic response.
+    // Coalescing keeps one pending request, while actual PR references retain every live claim's
+    // dependency. Periodic responses never extend retention after the last claim closes.
     let active_dependency_keys =
-        thala_store::facts::load_active_forge_dependency_keys(connection).map_err(store_error)?;
+        thala_store::facts::load_active_forge_dependency_keys(connection, &access.repo_slug)
+            .map_err(store_error)?;
     keys.extend(
         active_dependency_keys
             .into_iter()
@@ -551,6 +572,11 @@ where
     let has_snapshot = !force_unconditional
         && thala_store::facts::forge_etag_has_valid_snapshot(connection, key)
             .map_err(store_error)?;
+    if !crate::gates::git_effects_open(connection)? {
+        // A switch may have started since reservation. Keep the durable request pending; an
+        // already committed charge is conservative and is never refunded (D-30).
+        return Ok(RequestDisposition::Finished);
+    }
     let fetched = port.fetch(
         key,
         has_snapshot
@@ -910,6 +936,240 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn x8_background_worker_drains_before_the_next_release_step() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::time::{Duration, Instant};
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("state.db");
+        std::fs::File::create(&database).unwrap();
+        let connection = thala_store::connection::open_path(&database).unwrap();
+        request(&connection, "provider:github");
+        request(&connection, "pr:example/thala#42");
+        let token = directory.path().join("forge");
+        std::fs::create_dir(&token).unwrap();
+        std::fs::write(token.join("token"), "fixture-token").unwrap();
+        let started = directory.path().join("started");
+        let release = directory.path().join("release");
+        let script = directory.path().join("gh");
+        std::fs::write(&script, format!("#!/bin/sh\nprintf 'call\\n' >> '{}'\nwhile [ ! -f '{}' ]; do /bin/sleep 0.01; done\nprintf 'HTTP/1.1 200 OK\\r\\n\\r\\n{{\"number\":42,\"head\":{{\"sha\":\"head\"}},\"state\":\"open\"}}'\n", started.display(), release.display())).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut config = configured_daemon(directory.path());
+        config.paths.state_db = database.to_string_lossy().into_owned();
+        config.paths.state_dir = directory.path().to_string_lossy().into_owned();
+        config.inherited_env.insert(
+            "PATH".into(),
+            directory.path().to_string_lossy().into_owned(),
+        );
+        let owner = std::fs::metadata(directory.path()).unwrap();
+        config.forge_uid = Some((owner.uid(), owner.gid()));
+        config.forge.as_mut().unwrap().periodic_secs = 0;
+        super::tick_background(&config).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !started.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "background worker did not start gh"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        thala_store::write::set_dispatch_gate(
+            &connection,
+            thala_domain::release::DispatchGateReason::ReleaseSwitch,
+            "release",
+            "pause forge before backup",
+            true,
+        )
+        .unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        let paused_config = config.clone();
+        let scheduler =
+            std::thread::spawn(move || send.send(super::tick_background(&paused_config)).unwrap());
+        let returned_early = receive.recv_timeout(Duration::from_millis(50)).is_ok();
+        // Always release the subprocess before asserting, including the expected-red run.
+        std::fs::write(release, "finish the in-flight request").unwrap();
+        scheduler.join().unwrap();
+        if !returned_early {
+            receive
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+        }
+        assert!(
+            !returned_early,
+            "the schedule hook must drain the worker before release can advance"
+        );
+        assert_eq!(
+            std::fs::read_to_string(started).unwrap().lines().count(),
+            1,
+            "the second request must stay pending"
+        );
+        assert_eq!(
+            thala_store::facts::load_forge_refresh_requests(&connection, true)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn x8_release_switch_during_fetch_holds_followup_and_unconditional_retry() {
+        struct SwitchingPort<'a> {
+            connection: &'a rusqlite::Connection,
+            calls: std::cell::Cell<usize>,
+            response: ForgeResponseKind,
+        }
+        impl ForgePort for SwitchingPort<'_> {
+            fn fetch(
+                &self,
+                _: &ForgeObjectKey,
+                _: Option<&str>,
+            ) -> Result<ForgeFetchRecord, ForgeError> {
+                self.calls.set(self.calls.get() + 1);
+                thala_store::write::set_dispatch_gate(
+                    self.connection,
+                    thala_domain::release::DispatchGateReason::ReleaseSwitch,
+                    "release",
+                    "switch while gh is in flight",
+                    true,
+                )
+                .unwrap();
+                Ok(ForgeFetchRecord {
+                    response: self.response.clone(),
+                    etag: None,
+                    body: (self.response == ForgeResponseKind::Fresh).then_some(
+                        SnapshotBody::ProviderStatus {
+                            provider: "github".into(),
+                            healthy: true,
+                        },
+                    ),
+                })
+            }
+        }
+        for response in [ForgeResponseKind::Fresh, ForgeResponseKind::NotModified] {
+            let connection = thala_store::connection::open_in_memory().unwrap();
+            request(&connection, "provider:github");
+            request(&connection, "pr:example/thala#42");
+            let port = SwitchingPort {
+                connection: &connection,
+                calls: std::cell::Cell::new(0),
+                response,
+            };
+            service_pending(&connection, &access(5), 100, &port).unwrap();
+            assert_eq!(
+                port.calls.get(),
+                1,
+                "ReleaseSwitch must stop both followup requests and unconditional retries"
+            );
+            assert_eq!(
+                thala_store::facts::load_external_api_budget(&connection, 100, 5, 3_600)
+                    .unwrap()
+                    .used_requests,
+                1
+            );
+            assert!(
+                !thala_store::facts::load_forge_refresh_requests(&connection, true)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn x8_coalesced_pr_dependency_survives_the_first_claim_closing() {
+        use thala_domain::git_operation::{GitOperation, GitOperationKind, GitOperationResult};
+        use thala_domain::ids::OperationId;
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let key = ForgeObjectKey("pr:example/thala#42".into());
+        for name in ["coalesced-a", "coalesced-b"] {
+            let mut facts = ClaimFactsBuilder::new(name).build();
+            // Both claims share immutable snapshot rows in this database.
+            if name.ends_with('b') {
+                facts.snapshots = facts
+                    .snapshots
+                    .into_iter()
+                    .map(|(kind, snapshot)| {
+                        (
+                            kind,
+                            thala_domain::snapshot::Snapshot::new(
+                                kind,
+                                Seq(snapshot.observed_seq.0 + 100),
+                                snapshot.body,
+                            )
+                            .unwrap(),
+                        )
+                    })
+                    .collect();
+            }
+            facts.git_operations.push(GitOperation {
+                id: OperationId::from(format!("pr-{name}")),
+                claim: facts.claim.id.clone(),
+                kind: GitOperationKind::CreatePullRequest,
+                expected_source: None,
+                expected_target: None,
+                strategy: None,
+                expected_result: None,
+                ship_candidate: None,
+                candidate: None,
+                child_candidate: None,
+                requested_seq: Seq(1),
+                result: Some(GitOperationResult::Succeeded {
+                    receipt: None,
+                    ship_candidate: None,
+                    pr_number: Some(42),
+                    resync: None,
+                    archive: None,
+                    completed_seq: Seq(2),
+                }),
+            });
+            write_claim_facts_fixture(&connection, &facts).unwrap();
+            thala_store::write::request_forge_refresh(
+                &connection,
+                &ForgeRefreshIntent {
+                    key: key.clone(),
+                    reason: ForgeRefreshReason::Dependency,
+                    claim: Some(facts.claim.id),
+                    requested_seq: Seq(0),
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            thala_store::facts::load_forge_refresh_requests(&connection, true)
+                .unwrap()
+                .len(),
+            1
+        );
+        let port = ScriptedForgePort::new([ForgeFetchRecord {
+            response: ForgeResponseKind::Fresh,
+            etag: Some("shared-pr".into()),
+            body: Some(SnapshotBody::PullRequest {
+                number: 42,
+                head: "head".into(),
+                reviews: vec![],
+                comments: vec![],
+                state: "open".into(),
+            }),
+        }]);
+        service_pending(&connection, &access(10), 10, &port).unwrap();
+        assert!(
+            thala_store::facts::load_claim_facts(&connection, &"coalesced-b".into())
+                .unwrap()
+                .snapshots
+                .contains_key(&thala_domain::snapshot::SnapshotKind::PullRequest)
+        );
+        connection.execute("UPDATE claims SET closure_kind = 'reject', closure_json = '{\"reason\":\"fixture\"}', closure_seq = 99 WHERE claim_id = 'coalesced-a'", []).unwrap();
+        super::schedule_periodic_requests(&connection, &access(10), 3_610).unwrap();
+        assert!(
+            thala_store::facts::load_forge_refresh_requests(&connection, true)
+                .unwrap()
+                .iter()
+                .any(|request| request.key == key),
+            "B still references the PR even though coalescing only recorded A"
+        );
+    }
+
+    #[test]
     fn x8_conditional_refresh_304_reuses_snapshot() {
         let connection = thala_store::connection::open_in_memory().unwrap();
         let key = ForgeObjectKey("provider:github".into());
@@ -1213,7 +1473,33 @@ mod tests {
             .unwrap();
         }
 
-        let first = ClaimFactsBuilder::new("forge-periodic-first").build();
+        let referenced_claim = |name: &str| {
+            use thala_domain::git_operation::{GitOperation, GitOperationKind, GitOperationResult};
+            let mut facts = ClaimFactsBuilder::new(name).build();
+            facts.git_operations.push(GitOperation {
+                id: thala_domain::ids::OperationId::from(format!("pr-{name}")),
+                claim: facts.claim.id.clone(),
+                kind: GitOperationKind::CreatePullRequest,
+                expected_source: None,
+                expected_target: None,
+                strategy: None,
+                expected_result: None,
+                ship_candidate: None,
+                candidate: None,
+                child_candidate: None,
+                requested_seq: Seq(1),
+                result: Some(GitOperationResult::Succeeded {
+                    receipt: None,
+                    ship_candidate: None,
+                    pr_number: Some(42),
+                    resync: None,
+                    archive: None,
+                    completed_seq: Seq(2),
+                }),
+            });
+            facts
+        };
+        let first = referenced_claim("forge-periodic-first");
         write_claim_facts_fixture(&connection, &first).unwrap();
         thala_store::write::request_forge_refresh(
             &connection,
@@ -1270,7 +1556,7 @@ mod tests {
         // retention.  Use a separate materialized fixture because the deterministic testkit
         // snapshots are intentionally immutable and shared per fixture database.
         let second_connection = thala_store::connection::open_in_memory().unwrap();
-        let second = ClaimFactsBuilder::new("forge-periodic-second").build();
+        let second = referenced_claim("forge-periodic-second");
         write_claim_facts_fixture(&second_connection, &second).unwrap();
         for key in [&provider, &pr] {
             thala_store::write::record_forge_etag(
@@ -1632,6 +1918,7 @@ mod tests {
         )]);
         config.forge.as_mut().unwrap().periodic_secs = 0;
         let token = "root-only-token";
+        std::fs::File::create(&database).unwrap();
         let connection = thala_store::connection::open_path(&database).unwrap();
         request(&connection, "provider:github");
 

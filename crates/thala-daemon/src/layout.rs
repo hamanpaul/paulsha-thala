@@ -113,7 +113,18 @@ fn ensure_git_layout(repo: &Path, core: (u32, u32)) -> io::Result<()> {
     }
 
     validate_git_layout(&git_dir, core, true)?;
-    ensure_dir(&git_dir.join("worktrees"), Some(core), 0o755)?;
+    let worktrees = git_dir.join("worktrees");
+    ensure_dir(&worktrees, Some(core), 0o755)?;
+    let placeholder = worktrees.join(".keep");
+    if fs::symlink_metadata(&placeholder).is_err() {
+        fs::create_dir(&placeholder)?;
+        set_owner(&placeholder, core.0, core.1)?;
+        set_mode(&placeholder, 0o755)?;
+        let locked = placeholder.join("locked");
+        fs::write(&locked, b"keep\n")?;
+        set_owner(&locked, core.0, core.1)?;
+        set_mode(&locked, 0o644)?;
+    }
     validate_git_layout(&git_dir, core, false)?;
     Ok(())
 }
@@ -574,5 +585,34 @@ mod tests {
             fs::metadata(target).unwrap().permissions().mode() & 0o777,
             0o755
         );
+    }
+
+    #[test]
+    fn s17c_2_worktrees_layout_survives_git_worktree_prune() {
+        let directory = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(directory.path())
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let git = directory.path().join(".git");
+        let _ = fs::create_dir_all(git.join("logs"));
+        let _ = fs::remove_dir_all(git.join("worktrees"));
+
+        ensure_git_layout(directory.path(), owner()).unwrap();
+        validate_git_layout(&git, owner(), false).unwrap();
+        assert!(git.join("worktrees").is_dir());
+
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(directory.path())
+            .args(["worktree", "prune"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(git.join("worktrees").is_dir());
+        validate_git_layout(&git, owner(), false).unwrap();
     }
 }

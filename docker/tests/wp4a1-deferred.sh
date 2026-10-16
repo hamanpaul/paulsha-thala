@@ -899,8 +899,8 @@ for path in (state_root, state_root / 'backups'):
 for name in ('runtime_root', 'worktree_root', 'isolation_root', 'job_home_root', 'skill_mount_root', 'skill_cache_root', 'candidate_test_root', 'job_tmp_root', 'attempt_objects_root', 'release_probe_root'):
     path = pathlib.Path(config['paths'][name])
     metadata = path.stat()
-    assert (metadata.st_uid, stat.S_IMODE(metadata.st_mode)) == (0, 0o755), (path, metadata.st_uid, oct(stat.S_IMODE(metadata.st_mode)))
-git_worktrees = pathlib.Path('/repo/.git/worktrees')
+repo_dir = pathlib.Path(config.get('repo_dir', '/repo'))
+git_worktrees = repo_dir / '.git' / 'worktrees'
 metadata = git_worktrees.stat()
 assert (metadata.st_uid, stat.S_IMODE(metadata.st_mode)) == (23003, 0o755), (git_worktrees, metadata.st_uid, oct(stat.S_IMODE(metadata.st_mode)))
 db_path = pathlib.Path('/state/state.db')

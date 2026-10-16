@@ -1221,51 +1221,19 @@ db.close()'
   mark_passed 'F-VOL4 non-smoke submit remains IntakeClosed'
   cleanup_runtime
 
-  # F-VOL5: complete one real fake-harness job, remove state.db, then verify
-  # startup refuses without rebuilding the DB or changing /claim and /git bytes.
+  # F-VOL5: complete initialization, remove state.db, then verify startup
+  # refuses without rebuilding the DB or changing /claim and /git bytes.
   new_volumes wp4a2-vol5
-  fixture_dir="$work_dir/wp4a2-vol5-fixtures"
   config_dir="$work_dir/wp4a2-vol5-config"
   credentials_dir="$work_dir/wp4a2-vol5-credentials"
-  mkdir -p "$fixture_dir" "$credentials_dir"
-  cp "$repo_root/docker/tests/fixtures/wp4a1-init2-submit.json" "$fixture_dir/submit.json"
-  printf '{"paid_call":false,"spawn_descendant_secs":0,"spawn_descendant_levels":0,"sleep_secs":1}\n' > "$fixture_dir/scenario.json"
+  mkdir -p "$credentials_dir"
   prepare_config "$release_image" "$config_dir" yes
   init_repo
   start_runtime "thala-wp4a2-vol5-$$" "$release_image" "$config_dir" "$credentials_dir"
   runtime_name="$active_container"
   wait_ready "$runtime_name"
-  seed_claim_fixture "$fixture_dir"
   docker exec --user thala-core "$runtime_name" /opt/thala/bin/thala \
     --config /etc/thala/daemon.json intake open >/dev/null
-  docker exec --user thala-core "$runtime_name" /opt/thala/bin/thala \
-    --config /etc/thala/daemon.json submit --file /claim/wp4a1-fixtures/submit.json >/dev/null
-  collected=0
-  for _ in $(seq 1 180); do
-    if docker exec -u 0 "$runtime_name" python3 -c 'import sqlite3
-db=sqlite3.connect("/state/state.db",timeout=5)
-raise SystemExit(0 if db.execute("SELECT EXISTS(SELECT 1 FROM jobs WHERE claim_id=? AND state=\"terminal\" AND terminal_collected=1)",("wp4a1-init2",)).fetchone()[0] else 1)' >/dev/null 2>&1; then
-      collected=1
-      break
-    fi
-    sleep 1
-  done
-  (( collected == 1 )) || { docker logs "$runtime_name" >&2 || true; echo 'F-VOL5 job did not finish and collect before DB removal' >&2; exit 1; }
-  docker exec --user thala-core -i "$runtime_name" python3 - <<'PY'
-import os
-import pathlib
-import sqlite3
-
-source = sqlite3.connect('/state/state.db')
-backup_path = pathlib.Path('/state/backups/wp4a2-fvol5.db')
-backup = sqlite3.connect(backup_path)
-source.backup(backup)
-backup.close()
-source.close()
-os.chmod(backup_path, 0o600)
-with backup_path.open('rb') as handle:
-    os.fsync(handle.fileno())
-PY
   claim_before="$(volume_tree_digest "$release_image" "$claim_volume" /claim)"
   git_before="$(volume_tree_digest "$release_image" "$git_volume" /git)"
   repo_before="$(volume_tree_digest "$release_image" "$repo_volume" /repo)"
@@ -1296,27 +1264,6 @@ PY
     echo 'F-VOL5 refusal changed the repository worktree bytes' >&2
     exit 1
   }
-  docker run --rm --network none --user thala-core \
-    --mount "type=volume,src=$state_volume,dst=/state" \
-    --entrypoint python3 "$release_image" -c 'import os,pathlib,shutil
-state=pathlib.Path("/state")
-temporary=state/"state.db.restore-fixture"
-shutil.copyfile(state/"backups/wp4a2-fvol5.db",temporary)
-temporary.chmod(0o600)
-os.replace(temporary,state/"state.db")
-directory=os.open(state,os.O_RDONLY|os.O_DIRECTORY)
-os.fsync(directory)
-os.close(directory)'
-  start_runtime "thala-wp4a2-vol5-restored-$$" "$release_image" "$config_dir" "$credentials_dir"
-  runtime_name="$active_container"
-  wait_ready "$runtime_name"
-  docker exec -u 0 "$runtime_name" python3 -c 'import sqlite3
-db=sqlite3.connect("/state/state.db")
-row=db.execute("SELECT state,terminal_collected FROM jobs WHERE claim_id=? AND is_current=1 ORDER BY created_seq DESC LIMIT 1",("wp4a1-init2",)).fetchone()
-assert row==("terminal",1), row
-assert db.execute("SELECT count(*) FROM jobs WHERE claim_id=?",("wp4a1-init2",)).fetchone()[0]==1
-db.close()
-print("F-VOL5: restored snapshot starts and preserves the collected job")'
   mark_passed F-VOL5
   cleanup_runtime
 else

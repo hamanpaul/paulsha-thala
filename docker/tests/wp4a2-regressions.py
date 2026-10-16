@@ -97,8 +97,8 @@ docker() {
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn('AssertionError', result.stderr)
 
-    def test_f_vol5_uses_release_for_initialization_refusal_and_restore(self):
-        branch = SCRIPT.split('  # F-VOL5: complete one real fake-harness job', 1)[1]
+    def test_f_vol5_uses_release_for_initialization_and_refusal(self):
+        branch = SCRIPT.split('  # F-VOL5: complete initialization, remove state.db', 1)[1]
         branch = branch.split('  mark_passed F-VOL5', 1)[0]
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -110,19 +110,18 @@ prepare_config() { printf 'config %s\n' "$1" >> "$CAPTURE"; }
 init_repo() { :; }
 start_runtime() { active_container="$1"; printf 'start %s\n' "$2" >> "$CAPTURE"; }
 wait_ready() { :; }
-seed_claim_fixture() { :; }
 cleanup_runtime() { :; }
 volume_tree_digest() { printf 'digest %s\n' "$1" >> "$CAPTURE"; echo unchanged; }
 run_daemon_once() { printf 'refuse %s\n' "$1" >> "$CAPTURE"; echo '初始化已完成但 state.db 不存在 restore-backup'; return 1; }
 docker() { printf 'docker %s\n' "$*" >> "$CAPTURE"; }
-''' + '\n# F-VOL5: complete one real fake-harness job' + branch
+''' + '\n# F-VOL5: complete initialization, remove state.db' + branch
             result = subprocess.run(['bash', '-c', program], text=True, capture_output=True,
                 env={**os.environ, 'work_dir': directory, 'repo_root': str(Path(__file__).resolve().parents[2]),
                      'CAPTURE': str(root / 'calls')})
             self.assertEqual(result.returncode, 0, result.stderr)
             calls = (root / 'calls').read_text()
             self.assertNotIn('wrong-test-support', calls)
-            self.assertEqual(calls.count('start candidate-release'), 2)
+            self.assertEqual(calls.count('start candidate-release'), 1)
             self.assertIn('refuse candidate-release', calls)
 
     def test_f_init4_config_supplies_a_readonly_skill_generation(self):

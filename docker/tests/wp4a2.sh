@@ -11,14 +11,10 @@ test_image="$2"
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd -- "$script_dir/../.." && pwd)"
 work_dir="$(mktemp -d)"
-helper_lock="$repo_root/docker/tests/wp4a2-process-probe/Cargo.lock"
-remove_helper_lock=0
-[[ -e "$helper_lock" ]] || remove_helper_lock=1
 
 cleanup() {
   chmod -R u+w "$work_dir" 2>/dev/null || true
   rm -rf "$work_dir"
-  if (( remove_helper_lock )); then rm -f "$helper_lock"; fi
 }
 trap cleanup EXIT
 
@@ -91,10 +87,24 @@ done
 prepare_cutpoint_builtin "$work_dir/builtin-test" "$work_dir/builtin-test-cutpoint"
 
 helper_target="$work_dir/process-probe-target"
-cargo build --offline --release \
-  --manifest-path "$repo_root/docker/tests/wp4a2-process-probe/Cargo.toml" \
-  --target-dir "$helper_target"
-process_probe="$helper_target/release/wp4a2-process-probe"
+mkdir -p "$helper_target"
+# The candidate image contains the pinned builder toolchain and its registry cache.
+# Build against the candidate source without depending on any host Cargo installation/cache.
+docker run --rm --network none --read-only \
+  --tmpfs /tmp:rw,exec,nosuid,nodev,mode=1777 \
+  --mount "type=bind,src=$repo_root,dst=/workspace,readonly" \
+  --mount "type=bind,src=$helper_target,dst=/output" \
+  --entrypoint /bin/sh "$release_image" -ec '
+    mkdir -p /tmp/cargo
+    cp -a /opt/rust/cargo/registry /tmp/cargo/registry
+    chmod -R u+w /tmp/cargo
+    CARGO_HOME=/tmp/cargo cargo build --offline --locked --release \
+      --manifest-path /workspace/docker/tests/wp4a2-process-probe/Cargo.toml \
+      --target-dir /tmp/process-probe-target
+    cp /tmp/process-probe-target/release/wp4a2-process-probe /output/wp4a2-process-probe
+    chmod 0555 /output/wp4a2-process-probe
+  '
+process_probe="$helper_target/wp4a2-process-probe"
 [[ -x "$process_probe" ]] || { echo 'production process-probe helper was not built' >&2; exit 1; }
 
 export WP4A2_READY=1

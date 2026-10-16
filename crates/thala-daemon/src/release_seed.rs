@@ -11,7 +11,7 @@ use thala_domain::release::ReleaseManifestRecord;
 
 const BUILTIN_RELEASE: &str = "/opt/thala/builtin-release";
 
-/// Ensure the image's immutable built-in release is installed and selected when `current` is absent.
+/// During initialization, install and select this image's immutable built-in release.
 /// The return values are the image manifest and image identity used by the database seed.
 pub fn seed_builtin() -> io::Result<(ReleaseManifestRecord, BuildId)> {
     seed_builtin_from(
@@ -47,6 +47,12 @@ fn seed_builtin_from(
                 "unsupported built-in release manifest version {}",
                 manifest.format_version
             ),
+        ));
+    }
+    if manifest.source_tree.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "SourceTreeUnknown: built-in release has no injected source identity; refusing installation",
         ));
     }
     let image_id_path = builtin.join("image-build-id");
@@ -99,7 +105,9 @@ fn seed_builtin_from(
             let target = releases.join(target);
             require_directory(&target)?;
             validate_release_directory(&target, owner)?;
-            return Ok((manifest, image_id));
+            // ResumeInit may run in a replacement image. A valid old current is
+            // not evidence that this image's built-in release has been installed.
+            // Continue through installation and selection before returning its identity.
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
@@ -574,5 +582,55 @@ mod tests {
         std::os::unix::fs::symlink(&build_name, releases.join("current")).unwrap();
 
         assert!(seed_builtin_from(&releases, &builtin, &builtin.join("thala-core"), None).is_err());
+    }
+
+    #[test]
+    fn s17c_2_init_crash_points_converge_with_intake_closed_image_changes_before_supplement() {
+        let directory = tempfile::tempdir().unwrap();
+        let releases = directory.path().join("releases");
+        fs::create_dir(&releases).unwrap();
+        let image_a = directory.path().join("image-a");
+        let image_b = directory.path().join("image-b");
+        let manifest_a = write_builtin(&image_a, b"Core image A");
+        let manifest_b = write_builtin(&image_b, b"Core image B");
+        seed_builtin_from(&releases, &image_a, &image_a.join("thala-core"), None).unwrap();
+
+        // Core --init committed, but the daemon died before supplementing the DB.
+        // The replacement image must be installed and selected before it can be adopted.
+        for _ in 0..2 {
+            let (manifest, _) =
+                seed_builtin_from(&releases, &image_b, &image_b.join("thala-core"), None).unwrap();
+            assert_eq!(manifest, manifest_b);
+            let current = fs::read_link(releases.join("current")).unwrap();
+            assert_eq!(
+                current,
+                Path::new(&format!("build-{}", manifest_b.release.0))
+            );
+            assert_eq!(
+                fs::read(releases.join(current).join("thala-core")).unwrap(),
+                b"Core image B"
+            );
+        }
+        assert!(releases
+            .join(format!("build-{}", manifest_a.release.0))
+            .is_dir());
+    }
+
+    #[test]
+    fn s17c_9_builtin_release_without_source_tree_is_not_installed() {
+        let directory = tempfile::tempdir().unwrap();
+        let releases = directory.path().join("releases");
+        fs::create_dir(&releases).unwrap();
+        let builtin = directory.path().join("builtin");
+        let mut manifest = write_builtin(&builtin, b"unknown source Core");
+        manifest.source_tree = None;
+        fs::write(
+            builtin.join("manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        assert!(seed_builtin_from(&releases, &builtin, &builtin.join("thala-core"), None).is_err());
+        assert_eq!(fs::read_dir(&releases).unwrap().count(), 0);
     }
 }

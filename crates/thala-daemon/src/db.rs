@@ -285,7 +285,8 @@ fn seed_release_records(
         if adopted_image == &image_build_id.0.to_string() && adopted_release == &manifest.release {
             return Ok(());
         }
-        return Ok(());
+        // A crash after supplementing but before marking the volumes complete may
+        // be resumed by a different image. Its release has now actually been seeded.
     }
     thala_store::write::record_image_adoption(connection, image_build_id, &manifest.release, None)
         .map_err(store_io)?;
@@ -471,6 +472,47 @@ mod tests {
     use rusqlite::Transaction;
     use thala_domain::release::VolumeSetKey;
     use thala_store::connection::StoreError;
+
+    #[test]
+    fn s17c_2_init_crash_points_converge_with_intake_closed_image_changes_after_supplement() {
+        use thala_domain::digest::Digest;
+        use thala_domain::ids::BuildId;
+        use thala_domain::release::{BuildFlavorKind, ReleaseId, ReleaseManifestRecord};
+
+        let directory = tempfile::tempdir().unwrap();
+        let key = VolumeSetKey("00112233445566778899aabbccddeeff".into());
+        let seed = |transaction: &Transaction<'_>| seed_init_transaction(transaction, &key, 1);
+        let connection = thala_store::connection::open_for_migration(
+            &directory.path().join("state.db"),
+            None,
+            Some(&seed),
+        )
+        .unwrap();
+        for byte in [1, 2, 2] {
+            let manifest = ReleaseManifestRecord {
+                format_version: 1,
+                release: ReleaseId(format!("{byte:016x}")),
+                source_tree: Some(BuildId(Digest([byte; 32]))),
+                binary_sha256: Digest([byte; 32]),
+                schema_version: 5,
+                daemon_protocol: 1,
+                monitor_wire: 2,
+                envelope_format: 1,
+                terminal_contract: 1,
+                stage_contract: 1,
+                build_flavor: BuildFlavorKind::Release,
+            };
+            super::seed_release_records(&connection, &manifest, &BuildId(Digest([byte; 32])))
+                .unwrap();
+        }
+        let adoptions = thala_store::facts::load_image_adoptions(&connection).unwrap();
+        assert_eq!(adoptions.len(), 2);
+        assert_eq!(
+            adoptions.last().unwrap().2,
+            ReleaseId("0000000000000002".into())
+        );
+        assert_eq!(adoptions.last().unwrap().1, "02".repeat(32));
+    }
 
     #[cfg(feature = "test-support")]
     #[test]

@@ -15,6 +15,111 @@ SCRIPT = Path(__file__).with_name('wp4a1-deferred.sh').read_text()
 
 
 class DriverTests(unittest.TestCase):
+    def test_f_vol3_injected_revision_never_silently_becomes_unknown(self):
+        dockerfile = Path(__file__).resolve().parents[1] / 'Dockerfile'
+        generator = dockerfile.read_text().split("cat > /usr/local/libexec/thala-builtin-release.py <<'PY'\n", 1)[1].split('\nPY', 1)[0]
+        for revision in ('1234567890abcdef1234567890abcdef12345678',
+                         '1234567890abcdef1234567890abcdef12345678-dirty', 'ab' * 32):
+            with self.subTest(revision=revision), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / 'bin').mkdir()
+                binary = root / 'bin/thala-core'
+                binary.write_text('#!/bin/sh\nprintf \'%s\\n\' \'{\"build_flavor\":\"release\",\"source_tree\":\"' + revision + '\"}\'\n')
+                binary.chmod(0o555)
+                (root / 'harness-versions.json').write_text('{}')
+                try:
+                    with patch('sys.argv', ['generator', directory]):
+                        exec(compile(generator, 'image-metadata-generator', 'exec'), {})
+                except SystemExit as error:
+                    # A missing conversion contract must stop the build explicitly,
+                    # rather than manufacturing a SourceTreeUnknown release.
+                    self.assertIn('BuildId', str(error))
+                    self.assertIn(revision, str(error))
+                    self.assertFalse((root / 'builtin-release/manifest.json').exists())
+                else:
+                    manifest = json.loads((root / 'builtin-release/manifest.json').read_text())
+                    self.assertIsNotNone(manifest['source_tree'])
+                    self.assertRegex(manifest['source_tree'], r'^[0-9a-f]{64}$')
+                    for path in (root / 'builtin-release').iterdir():
+                        path.chmod(0o644)
+                    (root / 'builtin-release').chmod(0o755)
+
+    def test_f_init4_snapshot_selects_core_runtime_instead_of_docker_exec_probe(self):
+        function = SCRIPT.split('process_snapshot() {', 1)[1].split('\ncore_pid()', 1)[0]
+        for executable in ('/opt/thala/bin/thala-core', '/releases/current/thala-core'):
+            with self.subTest(executable=executable), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                proc = root / 'proc'
+                for pid, ppid, comm, command in (
+                    (1, 0, 'tini', '/usr/bin/tini'),
+                    (7, 1, 'thala-init', '/opt/thala/bin/thala-init'),
+                    (8, 7, 'thala-daemon', '/opt/thala/bin/thala-daemon'),
+                    (9, 8, 'thala-core', executable),
+                    (10, 0, 'thala-core', '/opt/thala/bin/thala-core'),
+                ):
+                    entry = proc / str(pid)
+                    entry.mkdir(parents=True)
+                    (entry / 'status').write_text(f'PPid:\t{ppid}\n')
+                    (entry / 'comm').write_text(comm + '\n')
+                    (entry / 'cmdline').write_bytes(command.encode() + b'\0--config\0test\0')
+                    (entry / 'stat').write_text(f'{pid} ({comm}) ' + ' '.join(['S'] + ['0'] * 18 + ['900']))
+                runtime = root / 'core-runtime.json'
+                runtime.write_text(json.dumps({'pid': 9, 'process_start_time': 900}))
+                function_at = function.replace('/proc', str(proc)).replace('/state/core-runtime.json', str(runtime))
+                program = 'set -eu\ndocker() { shift 2; "$@"; }\nprocess_snapshot() {' + function_at + '\nprocess_snapshot container\n'
+                result = subprocess.run(['bash', '-c', program], check=True, text=True, capture_output=True)
+                self.assertEqual(result.stdout.strip(), '7 1 8 7 9 8 tini')
+
+    def test_f_doctor_main_loop_reaches_container_start_without_builtin_override(self):
+        branch = SCRIPT.split('  # This live daemon case needs the Core-owned database', 1)[1]
+        branch = branch.split('  wait_ready "$doctor_container"', 1)[0]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = root / 'wp4a1-doctor-config'
+            config.mkdir()
+            (config / 'daemon.json').write_text('{}')
+            program = '''set -eu
+test_image=candidate release_image=release repo_volume=''
+state_volume=state git_volume=git claim_volume=claim releases_volume=releases
+new_volumes() { :; }
+prepare_config() { :; }
+prepare_initialized_volumes() { :; }
+init_repo() { :; }
+docker_bridge_gateway() { echo gateway; }
+start_docker_api_listener() { :; }
+docker() { printf '%s\\n' "$@" > "$CAPTURE"; exit 73; }
+''' + '\n# This live daemon case needs the Core-owned database' + branch
+            result = subprocess.run(['bash', '-c', program], text=True, capture_output=True,
+                                    env={**os.environ, 'work_dir': directory, 'CAPTURE': str(root / 'argv')})
+            self.assertEqual(result.returncode, 73, result.stderr)
+            arguments = (root / 'argv').read_text().splitlines()
+            self.assertEqual(arguments[:2], ['run', '-d'])
+            self.assertIn('candidate', arguments)
+            self.assertFalse(any('dst=/opt/thala/builtin-release' in arg for arg in arguments))
+
+    def test_f_c8c3_helper_build_uses_image_with_empty_host_cargo_cache(self):
+        entry = Path(__file__).with_name('wp4a2.sh').read_text()
+        build = 'helper_target=' + entry.split('helper_target=', 1)[1].split('export WP4A2_READY', 1)[0]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            program = '''set -eu
+cargo() { echo 'host cargo must not run' >&2; return 99; }
+docker() {
+  printf '%s\\n' "$@" > "$CAPTURE"
+  mkdir -p "$work_dir/process-probe-target"
+  printf '#!/bin/sh\\nexit 0\\n' > "$work_dir/process-probe-target/wp4a2-process-probe"
+  chmod +x "$work_dir/process-probe-target/wp4a2-process-probe"
+}
+''' + build
+            result = subprocess.run(['bash', '-c', program], text=True, capture_output=True,
+                                    env={**os.environ, 'work_dir': directory, 'repo_root': str(Path(__file__).resolve().parents[2]),
+                                         'release_image': 'candidate', 'CARGO_HOME': str(root / 'empty-cargo'), 'CAPTURE': str(root / 'argv')})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            arguments = (root / 'argv').read_text().splitlines()
+            self.assertIn('candidate', arguments)
+            self.assertIn('--network', arguments)
+            self.assertIn('none', arguments)
+
     def test_f_vol3_image_metadata_matches_core(self):
         dockerfile = Path(__file__).resolve().parents[1] / 'Dockerfile'
         generator = dockerfile.read_text().split("cat > /usr/local/libexec/thala-builtin-release.py <<'PY'\n", 1)[1].split('\nPY', 1)[0]

@@ -1,10 +1,12 @@
 //! Create only the missing directories required before the daemon opens its store.
 
-use std::fs;
-use std::io;
-use std::path::Path;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Component, Path};
 
 use crate::config::{DaemonConfig, DeploymentKind};
+
+const LAYOUT_MARKER: &str = ".layout-initializing.json";
 
 /// Startup step 4 (§5.2): retain the non-bare repository layout selected by O-24.
 pub fn ensure_missing(config: &DaemonConfig) -> io::Result<()> {
@@ -94,6 +96,9 @@ fn validate_git_layout(
             return Err(layout_error(&worktrees, "does not exist"));
         }
         Err(error) => return Err(error),
+        Ok(_)
+            if allow_missing_worktrees
+                && pending_directories(git_dir)?.contains(&"worktrees".to_owned()) => {}
         Ok(_) => validate_git_component(&worktrees, true, core)?,
     }
     let packed_refs = git_dir.join("packed-refs");
@@ -157,9 +162,29 @@ fn validate_git_component(path: &Path, directory: bool, core: (u32, u32)) -> io:
 }
 
 fn ensure_dir(path: &Path, owner: Option<(u32, u32)>, mode: u32) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| layout_error(path, "has no parent"))?;
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| layout_error(path, "has no directory name"))?;
+    let mut pending = pending_directories(parent)?;
+    let recorded = pending.iter().any(|entry| entry == name);
     match fs::symlink_metadata(path) {
-        Ok(metadata) => validate_existing_directory(path, &metadata, owner, mode),
+        Ok(metadata) if !recorded => {
+            return validate_existing_directory(path, &metadata, owner, mode)
+        }
+        Ok(metadata) if !metadata.file_type().is_dir() => {
+            return Err(layout_error(path, "is not a real directory"));
+        }
+        Ok(_) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            if !recorded {
+                pending.push(name.to_owned());
+                // Persist intent before mkdir, so a crash before chmod/chown is resumable.
+                write_pending_directories(parent, &pending)?;
+            }
             fs::create_dir(path).map_err(|error| {
                 io::Error::new(
                     error.kind(),
@@ -169,14 +194,88 @@ fn ensure_dir(path: &Path, owner: Option<(u32, u32)>, mode: u32) -> io::Result<(
                     ),
                 )
             })?;
-            set_mode(path, mode)?;
-            if let Some((uid, gid)) = owner {
-                set_owner(path, uid, gid)?;
-            }
-            Ok(())
         }
-        Err(error) => Err(error),
+        Err(error) => return Err(error),
     }
+    if let Some((uid, gid)) = owner {
+        set_owner(path, uid, gid)?;
+    }
+    set_mode(path, mode)?;
+    validate_existing_directory(path, &fs::symlink_metadata(path)?, owner, mode)?;
+    sync_directory(path)?;
+    sync_directory(parent)?;
+    pending.retain(|entry| entry != name);
+    if pending.is_empty() {
+        fs::remove_file(parent.join(LAYOUT_MARKER))?;
+        sync_directory(parent)?;
+    } else {
+        write_pending_directories(parent, &pending)?;
+    }
+    Ok(())
+}
+
+fn pending_directories(parent: &Path) -> io::Result<Vec<String>> {
+    let marker = parent.join(LAYOUT_MARKER);
+    match fs::symlink_metadata(&marker) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+        Ok(metadata) if !metadata.file_type().is_file() => {
+            return Err(layout_error(&marker, "is not a regular file"));
+        }
+        Ok(_) => {}
+    }
+    let pending: Vec<String> = serde_json::from_slice(&fs::read(&marker)?).map_err(|error| {
+        layout_error(&marker, &format!("invalid initialization marker: {error}"))
+    })?;
+    for name in &pending {
+        let mut components = Path::new(name).components();
+        if !matches!(components.next(), Some(Component::Normal(_)))
+            || components.next().is_some()
+            || name == LAYOUT_MARKER
+        {
+            return Err(layout_error(
+                &marker,
+                "initialization marker must list directory names",
+            ));
+        }
+    }
+    Ok(pending)
+}
+
+fn write_pending_directories(parent: &Path, pending: &[String]) -> io::Result<()> {
+    let mut random = [0; 8];
+    getrandom::fill(&mut random).map_err(|error| io::Error::other(error.to_string()))?;
+    let temporary = parent.join(format!(
+        "{LAYOUT_MARKER}.tmp-{:016x}",
+        u64::from_le_bytes(random)
+    ));
+    let result = (|| {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temporary)?;
+        let bytes = serde_json::to_vec(pending).map_err(io::Error::other)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        fs::rename(&temporary, parent.join(LAYOUT_MARKER))?;
+        sync_directory(parent)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    result
+}
+
+fn sync_directory(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    fs::File::open(path)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }
 
 fn validate_existing_directory(
@@ -319,5 +418,88 @@ mod tests {
 
         let error = validate_git_layout(&git, owner(), false).unwrap_err();
         assert!(error.to_string().contains(".git/hooks"));
+    }
+
+    #[test]
+    fn s17c_2_init_crash_points_converge_with_intake_closed_layout_mkdir_before_permissions() {
+        let directory = tempfile::tempdir().unwrap();
+        let git = seeded_git_directory(directory.path());
+        let worktrees = git.join("worktrees");
+        // Marker was persisted before mkdir; interruption left the default mode.
+        fs::write(git.join(".layout-initializing.json"), b"[\"worktrees\"]\n").unwrap();
+        fs::set_permissions(&worktrees, fs::Permissions::from_mode(0o777)).unwrap();
+
+        ensure_git_layout(directory.path(), owner()).unwrap();
+        validate_git_layout(&git, owner(), false).unwrap();
+        assert_eq!(
+            fs::metadata(worktrees).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert!(!git.join(".layout-initializing.json").exists());
+        ensure_git_layout(directory.path(), owner()).unwrap();
+    }
+
+    #[test]
+    fn s17c_2_layout_marker_does_not_authorize_repair_of_other_directories() {
+        let directory = tempfile::tempdir().unwrap();
+        let git = seeded_git_directory(directory.path());
+        fs::write(git.join(".layout-initializing.json"), b"[\"other\"]\n").unwrap();
+        fs::set_permissions(git.join("worktrees"), fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(ensure_git_layout(directory.path(), owner()).is_err());
+        assert_eq!(
+            fs::metadata(git.join("worktrees"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o777
+        );
+    }
+
+    #[test]
+    fn s17c_2_init_crash_points_converge_with_intake_closed_backups_permissions() {
+        let directory = tempfile::tempdir().unwrap();
+        let backups = directory.path().join("backups");
+        fs::write(
+            directory.path().join(".layout-initializing.json"),
+            b"[\"backups\"]",
+        )
+        .unwrap();
+        fs::create_dir(&backups).unwrap();
+        fs::set_permissions(&backups, fs::Permissions::from_mode(0o755)).unwrap();
+        super::ensure_dir(&backups, Some(owner()), 0o700).unwrap();
+        assert_eq!(
+            fs::metadata(&backups).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert!(!directory.path().join(".layout-initializing.json").exists());
+
+        // Once the marker is gone, this is an existing directory and cannot be repaired.
+        fs::set_permissions(&backups, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(super::ensure_dir(&backups, Some(owner()), 0o700).is_err());
+        assert_eq!(
+            fs::metadata(backups).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+    }
+
+    #[test]
+    fn s17c_2_layout_marker_does_not_authorize_following_symlinks() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("unrelated");
+        fs::create_dir(&target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(
+            directory.path().join(".layout-initializing.json"),
+            b"[\"backups\"]",
+        )
+        .unwrap();
+        let backups = directory.path().join("backups");
+        std::os::unix::fs::symlink(&target, &backups).unwrap();
+        assert!(super::ensure_dir(&backups, Some(owner()), 0o700).is_err());
+        assert_eq!(
+            fs::metadata(target).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
     }
 }

@@ -458,8 +458,12 @@ for entry in pathlib.Path("/proc").iterdir():
 }
 
 process_snapshot() {
-  docker exec "$1" python3 -c 'import pathlib
+  docker exec "$1" python3 -c 'import json, pathlib
 items = {}
+try:
+    runtime = json.loads(pathlib.Path("/state/core-runtime.json").read_text())
+except (OSError, ValueError):
+    runtime = {}
 for entry in pathlib.Path("/proc").iterdir():
     if not entry.name.isdigit(): continue
     try:
@@ -467,11 +471,17 @@ for entry in pathlib.Path("/proc").iterdir():
         ppid = int(next(line.split()[1] for line in status if line.startswith("PPid:")))
         cmd = (entry / "cmdline").read_bytes()
         comm = (entry / "comm").read_text().strip()
-    except (OSError, StopIteration, ValueError):
+        fields = (entry / "stat").read_text().rsplit(")", 1)[1].split()
+        start_time = int(fields[19])
+    except (OSError, StopIteration, ValueError, IndexError):
         continue
     if comm == "thala-init": items["init"] = (int(entry.name), ppid)
     if cmd.split(b"\0", 1)[0] == b"/opt/thala/bin/thala-daemon": items["daemon"] = (int(entry.name), ppid)
-    if cmd.split(b"\0", 1)[0] == b"/opt/thala/bin/thala-core": items["core"] = (int(entry.name), ppid)
+    # Only the Core that owns core.lock publishes this identity. Ignore transient
+    # docker exec --build-info/--init probes and accept the installed release path.
+    if (int(entry.name) == runtime.get("pid") and start_time == runtime.get("process_start_time")
+            and pathlib.Path(cmd.split(b"\0", 1)[0].decode()).name == "thala-core"):
+        items["core"] = (int(entry.name), ppid)
 init = items.get("init", (0, 0))
 daemon = items.get("daemon", (0, 0))
 core = items.get("core", (0, 0))
@@ -479,16 +489,10 @@ print(init[0], init[1], daemon[0], daemon[1], core[0], core[1], pathlib.Path("/p
 }
 
 core_pid() {
-  docker exec "$1" python3 -c 'import pathlib
-for entry in pathlib.Path("/proc").iterdir():
-    if not entry.name.isdigit(): continue
-    try:
-        cmd = (entry / "cmdline").read_bytes()
-    except OSError:
-        continue
-    if cmd.split(b"\0", 1)[0] == b"/opt/thala/bin/thala-core":
-        print(entry.name)
-        break'
+  local init init_parent daemon daemon_parent core core_parent pid1
+  read -r init init_parent daemon daemon_parent core core_parent pid1 <<<"$(process_snapshot "$1")"
+  [[ "$core" =~ ^[1-9][0-9]*$ ]] || return 1
+  printf '%s\n' "$core"
 }
 
 wait_new_daemon() {
@@ -887,11 +891,30 @@ for name in ("git","claim","releases"):
   [[ ! -e "$control_dir/core-init-committed" ]] || { echo 'F-VOL4(i) Core unexpectedly committed before allow-core-init' >&2; exit 1; }
   docker rm -f "$runtime_name" >/dev/null
   active_container=""
+  # r5(b): reproduce mkdir succeeding before chmod/chown on a marked directory.
+  # Only root/container acceptance can prove root:root -> Core ownership recovery.
+  docker run --rm --network none --mount "type=volume,src=$state_volume,dst=/state" \
+    --entrypoint python3 "$test_image" -c 'import json,os,pathlib,stat
+root=pathlib.Path("/state")
+backups=root/"backups"
+backups.rmdir()
+marker=root/".layout-initializing.json"
+marker.write_text(json.dumps(["backups"])+"\n")
+marker.chmod(0o600)
+with marker.open("rb") as file: os.fsync(file.fileno())
+backups.mkdir(mode=0o755)
+backups.chmod(0o755)
+assert (backups.stat().st_uid, stat.S_IMODE(backups.stat().st_mode)) == (0, 0o755)'
   touch "$control_dir/allow-core-init" "$control_dir/allow-core-return"
   start_runtime "thala-wp4a2-vol4-before-init-retry-$$" "$test_image" "$config_dir" "$empty_credentials" none "$control_dir" cutpoint
   runtime_name="$active_container"
   wait_ready "$runtime_name"
   fvol4_assert_complete "$runtime_name"
+  docker exec "$runtime_name" python3 -c 'import pathlib,stat
+root=pathlib.Path("/state")
+assert not (root/".layout-initializing.json").exists()
+metadata=(root/"backups").stat()
+assert (metadata.st_uid, metadata.st_gid, stat.S_IMODE(metadata.st_mode)) == (23003, 23003, 0o700)'
   cleanup_runtime
 
   # F-VOL4(ii): CoreInitBeforeCommit rolls back migration and seed in one transaction.
@@ -936,10 +959,19 @@ for name in ("git","claim","releases"):
   docker rm -f "$runtime_name" >/dev/null
   active_container=""
   touch "$control_dir/allow-core-return"
-  start_runtime "thala-wp4a2-vol4-after-core-commit-retry-$$" "$test_image" "$config_dir" "$empty_credentials" none "$control_dir" cutpoint
+  # Resume with the image's real release instead of the earlier crash wrapper:
+  # current must switch before supplementary records can name the new release.
+  start_runtime "thala-wp4a2-vol4-after-core-commit-retry-$$" "$test_image" "$config_dir" "$empty_credentials"
   runtime_name="$active_container"
   wait_ready "$runtime_name"
   fvol4_assert_complete "$runtime_name"
+  docker exec "$runtime_name" python3 -c 'import hashlib,json,pathlib,sqlite3
+manifest=json.loads(pathlib.Path("/opt/thala/builtin-release/manifest.json").read_text())
+current=pathlib.Path("/releases/current").resolve()
+assert current.name == "build-"+manifest["release"], current
+assert hashlib.sha256((current/"thala-core").read_bytes()).hexdigest() == manifest["binary_sha256"]
+db=sqlite3.connect("/state/state.db")
+assert db.execute("SELECT release_id FROM image_adoptions ORDER BY adopted_seq DESC LIMIT 1").fetchone()[0] == manifest["release"]'
   cleanup_runtime
 
   # F-VOL4(iv): the candidate daemon pauses synchronously after supplementary
@@ -1131,10 +1163,7 @@ PY
   start_docker_api_listener "$bridge_gateway" wp4a1-doctor-api
   doctor_container="thala-wp4a1-doctor-$$"
   active_container="$doctor_container"
-  doctor_builtin_mount="$(builtin_mount_for_image "$test_image")"
-  doctor_builtin_args=()
   doctor_repo_args=()
-  if [[ -n "$doctor_builtin_mount" ]]; then doctor_builtin_args=(--mount "$doctor_builtin_mount"); fi
   if [[ -n "$repo_volume" ]]; then doctor_repo_args=(--mount "type=volume,src=$repo_volume,dst=/repo"); fi
   docker run -d --name "$doctor_container" --network bridge --read-only \
     --security-opt=no-new-privileges --cap-drop=ALL \
@@ -1149,7 +1178,6 @@ PY
     "${doctor_repo_args[@]}" \
     --mount "type=bind,src=$doctor_config_dir,dst=/etc/thala,readonly" \
     --mount "type=bind,src=$empty_credentials,dst=/run/thala-cred-src,readonly" \
-    "${doctor_builtin_args[@]}" \
     --env THALA_CONFIG=/etc/thala/daemon.json \
     --env THALA_RUNTIME_INSTANCE_ID=ci-wp4a1-doctor-loop \
     --env THALA_TEST_CORE_RESTART_WINDOW_MS=600000 \

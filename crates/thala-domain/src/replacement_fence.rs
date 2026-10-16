@@ -150,6 +150,8 @@ pub struct InstallerRunRecord {
     pub recovered_from: Option<InstallerRunId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub install_progress: Option<InstallProgressRecord>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub aborted: bool,
     pub journal_seq: u64,
 }
 

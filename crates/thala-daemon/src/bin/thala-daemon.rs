@@ -2431,6 +2431,10 @@ mod tests {
     use thala_domain::job::{runtime_instance_for, JobIsolation, RuntimeInstanceSource};
     use thala_domain::projection::{DoctorEntry, DoctorKind};
 
+    // The scheduler tracks credential generations process-wide. Keep tests that read or mutate
+    // that state separate, including persist_discovery's freshness check during a pending refresh.
+    static DISCOVERY_SCHEDULE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     #[cfg(unix)]
     fn s11_12_credential_removal_inflight_requeues_and_discards_old_generation() {
@@ -2438,6 +2442,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         use std::path::Path;
         use std::time::{Duration, Instant};
+        let _schedule_guard = DISCOVERY_SCHEDULE_TEST_LOCK.lock().unwrap();
         let directory = tempfile::tempdir().unwrap();
         let mut paths =
             thala_daemon::config::runtime_paths_from(directory.path(), directory.path());
@@ -2623,6 +2628,7 @@ esac
 
     #[test]
     fn s11_12_stuck_harness_completed_reread_does_not_repeat_before_launch() {
+        let _schedule_guard = DISCOVERY_SCHEDULE_TEST_LOCK.lock().unwrap();
         let directory = tempfile::tempdir().unwrap();
         let connection =
             thala_store::connection::open_path(&directory.path().join("state.db")).unwrap();
@@ -2683,6 +2689,7 @@ esac
 
     #[test]
     fn s11_12_discovery_persist_single_entry_no_duplicate_snapshot() {
+        let _schedule_guard = DISCOVERY_SCHEDULE_TEST_LOCK.lock().unwrap();
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("state.db");
         let connection = thala_store::connection::open_path(&path).unwrap();

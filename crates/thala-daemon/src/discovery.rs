@@ -603,6 +603,91 @@ fn build_discovery_environment(
     Ok(environment)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct NormalizedSkillPath {
+    drive: Option<char>,
+    is_rooted: bool,
+    components: Vec<String>,
+}
+
+fn strip_verbatim_prefix(value: &str) -> &str {
+    if let Some(rest) = value
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| value.strip_prefix("//?/UNC/"))
+    {
+        rest
+    } else if let Some(rest) = value
+        .strip_prefix(r"\\?\")
+        .or_else(|| value.strip_prefix("//?/"))
+    {
+        rest
+    } else {
+        value
+    }
+}
+
+fn parse_normalized_skill_path(raw: &str) -> NormalizedSkillPath {
+    let s = strip_verbatim_prefix(raw);
+    let bytes = s.as_bytes();
+    let (drive, remainder) =
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            (Some((bytes[0] as char).to_ascii_uppercase()), &s[2..])
+        } else if bytes.len() >= 3
+            && (bytes[0] == b'/' || bytes[0] == b'\\')
+            && bytes[1].is_ascii_alphabetic()
+            && (bytes[2] == b'/' || bytes[2] == b'\\')
+        {
+            (Some((bytes[1] as char).to_ascii_uppercase()), &s[2..])
+        } else {
+            (None, s)
+        };
+    let is_rooted = remainder.starts_with('/') || remainder.starts_with('\\');
+    let mut components = Vec::new();
+    for part in remainder.split(['/', '\\']) {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            components.pop();
+        } else {
+            components.push(part.to_owned());
+        }
+    }
+    NormalizedSkillPath {
+        drive,
+        is_rooted,
+        components,
+    }
+}
+
+fn normalized_skill_paths_match(
+    candidate: &NormalizedSkillPath,
+    target: &NormalizedSkillPath,
+) -> bool {
+    if candidate.is_rooted != target.is_rooted {
+        return false;
+    }
+    if let (Some(cand_drive), Some(target_drive)) = (candidate.drive, target.drive) {
+        if cand_drive != target_drive {
+            return false;
+        }
+    }
+    if candidate.components.len() != target.components.len() {
+        return false;
+    }
+    let case_insensitive = cfg!(windows) || candidate.drive.is_some() || target.drive.is_some();
+    for (c, t) in candidate.components.iter().zip(target.components.iter()) {
+        if case_insensitive {
+            if !c.eq_ignore_ascii_case(t) {
+                return false;
+            }
+        } else if c != t {
+            return false;
+        }
+    }
+    true
+}
+
 /// Prefer completed harness events that prove a read of a materialized SKILL.md over payload
 /// self-report. The bool indicates whether the observation is complete. `None` means the stream
 /// could not be observed; only a complete empty observation proves no materialized skill was read.
@@ -618,12 +703,9 @@ pub(crate) fn mechanically_observed_skills(
     let targets = materialized_skills
         .iter()
         .map(|(name, digest)| {
+            let target_path = skill_mount.join(name).join("SKILL.md");
             (
-                skill_mount
-                    .join(name)
-                    .join("SKILL.md")
-                    .to_string_lossy()
-                    .into_owned(),
+                parse_normalized_skill_path(&target_path.to_string_lossy()),
                 name.clone(),
                 *digest,
             )
@@ -646,8 +728,14 @@ pub(crate) fn mechanically_observed_skills(
                 if let Some(command) = completed_codex_command(&event) {
                     match codex_command_read_paths(command, 0) {
                         Some(paths) => {
+                            let parsed_paths = paths
+                                .iter()
+                                .map(|p| parse_normalized_skill_path(p))
+                                .collect::<Vec<_>>();
                             for (target, name, _) in &targets {
-                                if paths.contains(target) {
+                                if parsed_paths.iter().any(|candidate| {
+                                    normalized_skill_paths_match(candidate, target)
+                                }) {
                                     observed.insert(name.clone());
                                 }
                             }
@@ -720,7 +808,7 @@ fn completed_codex_command(event: &serde_json::Value) -> Option<&str> {
 
 fn record_claude_read_requests(
     event: &serde_json::Value,
-    targets: &[(String, String, Digest)],
+    targets: &[(NormalizedSkillPath, String, Digest)],
     reads: &mut BTreeMap<String, String>,
 ) {
     for content in event
@@ -744,7 +832,11 @@ fn record_claude_read_requests(
         ) else {
             continue;
         };
-        if let Some((_, name, _)) = targets.iter().find(|(target, _, _)| path == target) {
+        let parsed_path = parse_normalized_skill_path(path);
+        if let Some((_, name, _)) = targets
+            .iter()
+            .find(|(target, _, _)| normalized_skill_paths_match(&parsed_path, target))
+        {
             reads.insert(id.to_owned(), name.clone());
         }
     }
@@ -787,15 +879,20 @@ fn codex_command_read_paths(command: &str, depth: u8) -> Option<Vec<String>> {
     let Some(program) = arguments.first() else {
         return Some(Vec::new());
     };
-    let program = Path::new(program)
-        .file_name()
-        .and_then(|name| name.to_str())
+    let program = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    let program = program
+        .strip_suffix(".exe")
+        .or_else(|| program.strip_suffix(".EXE"))
         .unwrap_or(program);
     let args = arguments[1..]
         .iter()
         .map(String::as_str)
         .collect::<Vec<_>>();
-    if matches!(program, "sh" | "bash" | "dash" | "zsh") {
+    if program.eq_ignore_ascii_case("sh")
+        || program.eq_ignore_ascii_case("bash")
+        || program.eq_ignore_ascii_case("dash")
+        || program.eq_ignore_ascii_case("zsh")
+    {
         return match args.as_slice() {
             ["-c" | "-lc", inner] | ["-l", "-c", inner] => {
                 codex_command_read_paths(inner, depth + 1)
@@ -803,7 +900,10 @@ fn codex_command_read_paths(command: &str, depth: u8) -> Option<Vec<String>> {
             _ => None,
         };
     }
-    if matches!(program, "cat" | "head" | "tail" | "sed")
+    if (program.eq_ignore_ascii_case("cat")
+        || program.eq_ignore_ascii_case("head")
+        || program.eq_ignore_ascii_case("tail")
+        || program.eq_ignore_ascii_case("sed"))
         && args
             .iter()
             .take_while(|arg| **arg != "--")
@@ -818,21 +918,20 @@ fn codex_command_read_paths(command: &str, depth: u8) -> Option<Vec<String>> {
             Some(args.iter().map(|path| (*path).to_owned()).collect())
         }
     };
-    match program {
-        "cat" => {
-            let mut start = 0;
-            while args
-                .get(start)
-                .is_some_and(|arg| matches!(*arg, "-n" | "-b" | "-s"))
-            {
-                start += 1;
-            }
-            if args.get(start) == Some(&"--") {
-                start += 1;
-            }
-            files(&args[start..])
+    if program.eq_ignore_ascii_case("cat") {
+        let mut start = 0;
+        while args
+            .get(start)
+            .is_some_and(|arg| matches!(*arg, "-n" | "-b" | "-s"))
+        {
+            start += 1;
         }
-        "head" | "tail" => match args.as_slice() {
+        if args.get(start) == Some(&"--") {
+            start += 1;
+        }
+        files(&args[start..])
+    } else if program.eq_ignore_ascii_case("head") || program.eq_ignore_ascii_case("tail") {
+        match args.as_slice() {
             ["-n" | "-c", count, rest @ ..] => match count.parse::<u64>() {
                 Ok(0) => Some(Vec::new()),
                 Ok(_) => files(rest),
@@ -840,14 +939,20 @@ fn codex_command_read_paths(command: &str, depth: u8) -> Option<Vec<String>> {
             },
             ["--", rest @ ..] => files(rest),
             _ => files(&args),
-        },
-        "sed" => match args.as_slice() {
+        }
+    } else if program.eq_ignore_ascii_case("sed") {
+        match args.as_slice() {
             ["-n", range, rest @ ..] if positive_print_range(range) => files(rest),
             ["-n", "0p", ..] => Some(Vec::new()),
             _ => None,
-        },
-        "echo" | "printf" | "pwd" | "ls" | "true" | "false" => Some(Vec::new()),
-        _ => None,
+        }
+    } else if matches!(
+        program.to_ascii_lowercase().as_str(),
+        "echo" | "printf" | "pwd" | "ls" | "true" | "false"
+    ) {
+        Some(Vec::new())
+    } else {
+        None
     }
 }
 
@@ -888,7 +993,11 @@ fn shell_words(command: &str) -> Option<Vec<String>> {
                 ';' | '|' | '&' | '<' | '>' | '$' | '`' | '(' | ')' | '*' | '?' | '[' | '~'
                 | '#' | '\n' | '\r' => return None,
                 '\\' => {
-                    word.push(chars.next()?);
+                    let escaped = chars.next()?;
+                    if !matches!(escaped, ' ' | '\t' | '\'' | '"' | '\\' | '$' | '`') {
+                        word.push('\\');
+                    }
+                    word.push(escaped);
                     started = true;
                 }
                 c if c.is_whitespace() => {
@@ -3084,6 +3193,88 @@ mod tests {
         assert_eq!(mechanically_observed_skills(HarnessKind::Codex,
             br#"{"type":"item.completed","item":{"type":"command_execution","command":"cat /skills/required/SKILL.md || true","exit_code":0}}"#,
             Path::new("/skills"), &skills), None, "unresolved shell control flow is not proof of zero reads");
+    }
+
+    #[test]
+    fn s9_6_mechanical_skill_usage_windows_paths_and_casing() {
+        let skills = vec![("periodic-skill".to_owned(), Digest::of(&"periodic"))];
+        for command in [
+            r"cat C:\skills\periodic-skill\SKILL.md",
+            r#"cat "C:\skills\periodic-skill\SKILL.md""#,
+            r"cat 'C:\skills\periodic-skill\SKILL.md'",
+            r"cat c:/skills/periodic-skill/SKILL.md",
+            r"cat C:/skills/periodic-skill/skill.md",
+            r"cat /c/skills/periodic-skill/SKILL.md",
+            r"cat \skills\periodic-skill\SKILL.md",
+            r"cat /skills/periodic-skill/SKILL.md",
+            r"C:\tools\cat.exe C:\skills\periodic-skill\SKILL.md",
+            r"head -n 5 C:\skills\periodic-skill\SKILL.md",
+            r"sed -n '1,5p' C:\skills\periodic-skill\SKILL.md",
+        ] {
+            let event = serde_json::to_vec(&serde_json::json!({
+                "type": "item.completed", "item": {
+                    "type": "command_execution", "command": command,
+                    "exit_code": 0, "status": "completed"
+                }
+            }))
+            .unwrap();
+            assert_eq!(
+                mechanically_observed_skills(
+                    HarnessKind::Codex,
+                    &event,
+                    Path::new(r"C:\skills"),
+                    &skills
+                ),
+                Some((skills.clone(), true)),
+                "{command} with C:\\skills"
+            );
+            assert_eq!(
+                mechanically_observed_skills(
+                    HarnessKind::Codex,
+                    &event,
+                    Path::new("/skills"),
+                    &skills
+                ),
+                Some((skills.clone(), true)),
+                "{command} with /skills"
+            );
+        }
+
+        for path in [
+            r"C:\skills\periodic-skill\SKILL.md",
+            r"c:/skills/periodic-skill/SKILL.md",
+            r"C:/skills/periodic-skill/skill.md",
+            r"/c/skills/periodic-skill/SKILL.md",
+            r"\skills\periodic-skill\SKILL.md",
+            r"/skills/periodic-skill/SKILL.md",
+            r"\\?\C:\skills\periodic-skill\SKILL.md",
+        ] {
+            let claude = format!(
+                r##"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"read-1","name":"Read","input":{{"file_path":{}}}}}]}}}}
+{{"type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"read-1","content":"# skill"}}]}}}}"##,
+                serde_json::to_string(path).unwrap()
+            );
+            assert_eq!(
+                mechanically_observed_skills(
+                    HarnessKind::Claude,
+                    claude.as_bytes(),
+                    Path::new(r"C:\skills"),
+                    &skills
+                ),
+                Some((skills.clone(), true)),
+                "claude Read {path} with C:\\skills"
+            );
+            assert_eq!(
+                mechanically_observed_skills(
+                    HarnessKind::Claude,
+                    claude.as_bytes(),
+                    Path::new("/skills"),
+                    &skills
+                ),
+                Some((skills.clone(), true)),
+                "claude Read {path} with /skills"
+            );
+        }
     }
 
     #[cfg(unix)]

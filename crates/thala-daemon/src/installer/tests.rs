@@ -1,5 +1,6 @@
 use super::*;
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 
 fn fast_sleep(_: Duration) {}
 
@@ -8,6 +9,9 @@ struct Target {
     calls: RefCell<Vec<String>>,
     fail: Cell<bool>,
     root: tempfile::TempDir,
+    smoke_journal: RefCell<Option<PathBuf>>,
+    journal: RefCell<Option<PathBuf>>,
+    smoke_pending: Cell<u32>,
 }
 impl Target {
     fn new() -> Self {
@@ -16,6 +20,9 @@ impl Target {
             calls: RefCell::default(),
             fail: Cell::new(false),
             root: tempfile::tempdir().unwrap(),
+            smoke_journal: RefCell::new(None),
+            journal: RefCell::new(None),
+            smoke_pending: Cell::new(0),
         }
     }
     fn call(&self, name: &str) -> Result<(), InstallerError> {
@@ -79,10 +86,17 @@ impl InstallTargetPort for Target {
     }
     fn doctor_clean(&self) -> Result<bool, InstallerError> {
         self.call("doctor")?;
-        Ok(true)
+        let Some(id) = self.stored_smoke() else {
+            return Ok(true);
+        };
+        let path = self.journal.borrow();
+        let run: InstallerRunRecord = read_json(path.as_ref().expect("engine journal"))?;
+        Ok(run
+            .install_progress
+            .is_some_and(|p| p.smoke_submitted && p.smoke_claim == Some(id)))
     }
-    fn smoke(&self, p: &InstallProgressRecord) -> Result<bool, InstallerError> {
-        self.call("smoke")?;
+    fn submit_smoke(&self, p: &InstallProgressRecord) -> Result<(), InstallerError> {
+        self.call("submit_smoke")?;
         let id = p
             .smoke_claim
             .clone()
@@ -95,8 +109,24 @@ impl InstallTargetPort for Target {
         self.update(|prior| {
             prior.smoke_claim = Some(id);
             prior.smoke_submitted = true;
-            prior.smoke_done = true;
         });
+        Ok(())
+    }
+    fn smoke_done(&self, _p: &InstallProgressRecord) -> Result<bool, InstallerError> {
+        self.call("smoke_done")?;
+        if let Some(path) = self.smoke_journal.borrow().as_ref() {
+            let run: InstallerRunRecord = read_json(path)?;
+            assert!(
+                run.install_progress.unwrap().smoke_submitted,
+                "submission must be journaled before waiting for done"
+            );
+        }
+        let pending = self.smoke_pending.get();
+        if pending > 0 {
+            self.smoke_pending.set(pending - 1);
+            return Ok(false);
+        }
+        self.update(|prior| prior.smoke_done = true);
         Ok(true)
     }
     fn enable_intake(&self) -> Result<(), InstallerError> {
@@ -120,12 +150,21 @@ fn setup() -> (tempfile::TempDir, FixtureLegacy, Target, PathBuf) {
     )
 }
 fn engine<'a>(state: &Path, legacy: &'a dyn LegacyAdapterPort, target: &'a Target) -> Engine<'a> {
+    target.journal.replace(Some(state.join("journal.json")));
     Engine {
         state: state.into(),
+        legacy_root: state.parent().unwrap().join("legacy"),
+        legacy_identity: super::fixture::rooted::Root::open(
+            &state.parent().unwrap().join("legacy"),
+        )
+        .unwrap()
+        .identity(&state.parent().unwrap().join("legacy"))
+        .unwrap(),
         legacy,
         target,
         sleep: fast_sleep,
         kill_seq: None,
+        kill_point: None,
         out: Box::new(io::sink()),
     }
 }
@@ -166,6 +205,7 @@ fn c9_delete_requires_fence_stop_second_scan_all_zero_in_order() {
         legacy: &legacy,
         state: state.clone(),
         calls: RefCell::default(),
+        fault: None,
     };
     let mut e = engine(&state, &recorded, &target);
     let run = e.execute(false, false).unwrap();
@@ -191,7 +231,8 @@ fn c9_delete_requires_fence_stop_second_scan_all_zero_in_order() {
             "health",
             "initialize",
             "doctor",
-            "smoke",
+            "submit_smoke",
+            "smoke_done",
             "enable"
         ]
     );
@@ -204,6 +245,12 @@ fn c9_r1_claim_created_before_fence_detected_by_second_scan_stop() {
     let mut run = fresh_run();
     run.first_scan = Some(legacy.authority_scan().unwrap());
     fixture_mutate(&root, "intake", false).unwrap();
+    run.target = Some(
+        super::fixture::rooted::Root::open(&root)
+            .unwrap()
+            .identity(&root)
+            .unwrap(),
+    );
     run.step = InstallerStepKind::EstablishFence;
     e.save(&mut run).unwrap();
     let stopped = e.drive(run).unwrap();
@@ -310,6 +357,7 @@ fn c9_crash_at_each_step_resumes_safely() {
         let state = dir.path().join("installer");
         let mut e = engine(&state, &legacy, &target);
         let mut run = fresh_run();
+        run.target = Some(e.current_target().unwrap());
         e.save(&mut run).unwrap();
         for _ in 1..cut {
             run = e.step(run).unwrap();
@@ -355,18 +403,42 @@ fn c9_adapter_refuses_path_outside_declared_root() {
 fn c9_injected_failure_steps_2_to_9_preserves_legacy_digest() {
     for cut in [2, 3, 4, 5, 6, 7, 9] {
         let (dir, legacy, target, root) = setup();
-        let mut e = engine(&dir.path().join("installer"), &legacy, &target);
-        let mut run = fresh_run();
-        while step_number(run.step) < cut {
-            run = e.step(run).unwrap();
-        }
+        let state = dir.path().join("installer");
+        let faulty = Recorded {
+            legacy: &legacy,
+            state: state.clone(),
+            calls: RefCell::default(),
+            fault: Some(cut),
+        };
         let before = digest(&root);
-        run = e.failed(run, "injected").unwrap();
-        assert!(run.stopped.is_some());
+        let run = engine(&state, &faulty, &target)
+            .execute(false, false)
+            .unwrap();
+        assert!(run.stopped.is_some(), "step {cut}");
+        assert!(!run.deletion_started);
         assert_eq!(step_number(run.step), if cut == 9 { 9 } else { 8 });
         assert_eq!(digest(&root), before);
-        let journal: InstallerRunRecord = read_json(&e.state.join("journal.json")).unwrap();
-        assert_eq!(journal, run);
+        assert!(target.calls.borrow().is_empty());
+        let calls = faulty.calls.borrow();
+        assert_eq!(
+            calls.last(),
+            Some(&match cut {
+                2 => "fence",
+                3 => "probes",
+                4 => "stop",
+                5 => "ack",
+                6 | 7 => "scan",
+                9 => "restart",
+                _ => unreachable!(),
+            })
+        );
+        assert!(!calls
+            .iter()
+            .any(|c| ["remove", "absent", "lift"].contains(c)));
+        assert_eq!(
+            read_json::<InstallerRunRecord>(&state.join("journal.json")).unwrap(),
+            run
+        );
     }
 }
 #[test]
@@ -472,6 +544,7 @@ fn c9_resume_after_kill_in_step_12_reaches_step_16_file_target() {
             legacy: &legacy,
             state: state.clone(),
             calls: RefCell::default(),
+            fault: None,
         };
         let mut e = engine(&state, &recorded, &target);
         let mut run = fresh_run();
@@ -531,8 +604,11 @@ fn c9_resume_after_kill_in_steps_13_to_15_smoke_idempotent_file_target() {
             p.smoke_claim = Some(ClaimId(format!("smoke-{}", p.installer_run_label)));
             e.save(&mut run).unwrap();
             if cut > 1 {
+                target
+                    .submit_smoke(run.install_progress.as_ref().unwrap())
+                    .unwrap();
                 assert!(target
-                    .smoke(run.install_progress.as_ref().unwrap())
+                    .smoke_done(run.install_progress.as_ref().unwrap())
                     .unwrap());
             }
             if cut > 3 {
@@ -648,34 +724,51 @@ struct Recorded<'a> {
     legacy: &'a FixtureLegacy,
     state: PathBuf,
     calls: RefCell<Vec<&'static str>>,
+    fault: Option<u8>,
+}
+impl Recorded<'_> {
+    fn call(&self, name: &'static str) -> Result<(), InstallerError> {
+        self.calls.borrow_mut().push(name);
+        let run: InstallerRunRecord = read_json(&self.state.join("journal.json"))?;
+        if self.fault == Some(step_number(run.step)) {
+            return Err(InstallerError::Adapter("injected port failure".into()));
+        }
+        Ok(())
+    }
 }
 impl LegacyAdapterPort for Recorded<'_> {
     fn establish_fence(&self) -> Result<(), InstallerError> {
-        self.calls.borrow_mut().push("fence");
+        self.call("fence")?;
         self.legacy.establish_fence()
     }
     fn probe_surfaces(&self) -> Result<Vec<(String, bool)>, InstallerError> {
-        self.calls.borrow_mut().push("probes");
+        self.call("probes")?;
         self.legacy.probe_surfaces()
     }
     fn stop_and_disable(&self) -> Result<(), InstallerError> {
-        self.calls.borrow_mut().push("stop");
+        self.call("stop")?;
         self.legacy.stop_and_disable()
     }
     fn shutdown_acknowledged(&self, t: u64) -> Result<bool, InstallerError> {
-        self.calls.borrow_mut().push("ack");
+        self.call("ack")?;
         self.legacy.shutdown_acknowledged(t)
     }
     fn authority_scan(&self) -> Result<LegacyScanRecord, InstallerError> {
-        self.calls.borrow_mut().push("scan");
-        self.legacy.authority_scan()
+        self.call("scan")?;
+        let mut scan = self.legacy.authority_scan()?;
+        let run: InstallerRunRecord = read_json(&self.state.join("journal.json"))?;
+        // Step 7 is pure: inject its rejected observation via the real step-6 port.
+        if self.fault == Some(7) && run.step == InstallerStepKind::AuthorityScan {
+            scan.active_attempts = 1;
+        }
+        Ok(scan)
     }
     fn writers_can_restart(&self) -> Result<Vec<(String, bool)>, InstallerError> {
-        self.calls.borrow_mut().push("restart");
+        self.call("restart")?;
         self.legacy.writers_can_restart()
     }
     fn remove_all(&self) -> Result<(), InstallerError> {
-        self.calls.borrow_mut().push("remove");
+        self.call("remove")?;
         let run: InstallerRunRecord = read_json(&self.state.join("journal.json"))?;
         assert!(run.deletion_started);
         assert_eq!(run.step, InstallerStepKind::RemoveLegacy);
@@ -690,11 +783,11 @@ impl LegacyAdapterPort for Recorded<'_> {
         self.legacy.remove_all()
     }
     fn verify_absent(&self) -> Result<bool, InstallerError> {
-        self.calls.borrow_mut().push("absent");
+        self.call("absent")?;
         self.legacy.verify_absent()
     }
     fn lift_fence_and_reenable(&self) -> Result<(), InstallerError> {
-        self.calls.borrow_mut().push("lift");
+        self.call("lift")?;
         self.legacy.lift_fence_and_reenable()
     }
     fn restart_period_secs(&self) -> u64 {
@@ -738,4 +831,218 @@ fn c9_finished_lock_scope_releases_inherited_descriptor() {
         lock_state(dir.path()).is_ok(),
         "completed scope must explicitly unlock while a child still has a descriptor"
     );
+}
+
+// F-C9-11: every mutation surface must preserve an external sentinel, including fenced intake.
+#[test]
+fn c9_adapter_refuses_path_outside_declared_root_surface_symlinks() {
+    for surface in ["intake", "control", "writer"] {
+        let (dir, legacy, _target, root) = setup();
+        let outside = dir.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("sentinel"), b"outside bytes").unwrap();
+        if surface == "writer" {
+            std::os::unix::fs::symlink(outside.join("sentinel"), root.join("workspace/writer"))
+                .unwrap();
+            assert!(matches!(
+                fixture_mutate(&root, surface, false),
+                Err(InstallerError::OutsideRoot)
+            ));
+        } else {
+            fs::remove_dir(root.join(format!("runtime/{surface}"))).unwrap();
+            std::os::unix::fs::symlink(&outside, root.join(format!("runtime/{surface}"))).unwrap();
+            legacy.establish_fence().unwrap();
+            let stop_root = root.clone();
+            let stopper = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                fs::write(stop_root.join("stop"), b"true").unwrap();
+            });
+            let result = super::fixture::process_loop(&root, true, Path::new("/bin/true"));
+            stopper.join().unwrap();
+            assert!(
+                matches!(result, Err(InstallerError::OutsideRoot)),
+                "{surface}: {result:?}"
+            );
+        }
+        assert_eq!(
+            fs::read(outside.join("sentinel")).unwrap(),
+            b"outside bytes"
+        );
+    }
+}
+
+// F-C9-7/15/17: the same journal must never fence or abort a different legacy root.
+#[test]
+fn c9_resume_and_abort_refuse_a_different_legacy_root() {
+    for abort in [false, true] {
+        let (dir, legacy, target, root) = setup();
+        fs::write(root.join("no-ack"), b"true").unwrap();
+        let state = dir.path().join("installer");
+        let stopped = engine(&state, &legacy, &target)
+            .execute(false, false)
+            .unwrap();
+        let other = dir.path().join("other");
+        fixture_init(&other).unwrap();
+        let before = digest(&other);
+        let env = BTreeMap::new();
+        let command = if abort {
+            Command::Abort {
+                legacy_root: other.clone(),
+            }
+        } else {
+            Command::Resume {
+                recover: true,
+                legacy_root: other.clone(),
+            }
+        };
+        assert!(matches!(
+            super::host::dispatch(command, &state, &env, dir.path()),
+            Err(InstallerError::Journal(_))
+        ));
+        assert_eq!(digest(&other), before);
+        assert!(!other.join("fence").exists());
+        assert_eq!(
+            read_json::<InstallerRunRecord>(&state.join("journal.json")).unwrap(),
+            stopped
+        );
+        assert!(root.join("fence").exists());
+    }
+}
+
+#[test]
+fn c9_smoke_submission_is_durable_before_wait_and_polling_is_bounded() {
+    let (dir, legacy, target, _) = setup();
+    let state = dir.path().join("installer");
+    let mut e = engine(&state, &legacy, &target);
+    let mut run = fresh_run();
+    while run.step != InstallerStepKind::ProductionSmoke {
+        run = e.step(run).unwrap();
+    }
+    target
+        .smoke_journal
+        .replace(Some(state.join("journal.json")));
+    target.smoke_pending.set(2);
+    let done = e.step(run).unwrap();
+    assert!(done.stopped.is_none());
+    assert_eq!(
+        target
+            .calls
+            .borrow()
+            .iter()
+            .filter(|c| *c == "submit_smoke")
+            .count(),
+        1
+    );
+    assert_eq!(
+        target
+            .calls
+            .borrow()
+            .iter()
+            .filter(|c| *c == "smoke_done")
+            .count(),
+        3
+    );
+    assert!(done.install_progress.unwrap().smoke_done);
+}
+
+#[test]
+fn c9_resume_and_abort_refuse_replaced_inode_and_unbound_old_journal() {
+    for unbound in [false, true] {
+        let (dir, legacy, target, root) = setup();
+        fs::write(root.join("no-ack"), b"true").unwrap();
+        let state = dir.path().join("installer");
+        let stopped = engine(&state, &legacy, &target)
+            .execute(false, false)
+            .unwrap();
+        if unbound {
+            let mut old = serde_json::to_value(&stopped).unwrap();
+            old.as_object_mut().unwrap().remove("target");
+            atomic_json(&state.join("journal.json"), &old).unwrap();
+        } else {
+            fs::rename(&root, dir.path().join("original")).unwrap();
+            fixture_init(&root).unwrap();
+        }
+        let current = FixtureLegacy::open(&root).unwrap();
+        let mut e = engine(&state, &current, &target);
+        let before = fs::read(state.join("journal.json")).unwrap();
+        assert!(matches!(
+            e.execute(true, false),
+            Err(InstallerError::Journal(_))
+        ));
+        assert!(matches!(e.abort(), Err(InstallerError::Journal(_))));
+        assert_eq!(fs::read(state.join("journal.json")).unwrap(), before);
+    }
+}
+
+#[test]
+fn c9_smoke_timeout_preserves_submission_and_never_enables_intake() {
+    let (dir, legacy, target, _) = setup();
+    let mut e = engine(&dir.path().join("installer"), &legacy, &target);
+    let mut run = fresh_run();
+    while run.step != InstallerStepKind::ProductionSmoke {
+        run = e.step(run).unwrap();
+    }
+    target.smoke_pending.set(u32::MAX);
+    let stopped = e.drive(run).unwrap();
+    assert_eq!(stopped.stopped, Some(InstallerStopReason::SmokeFailed));
+    let p = stopped.install_progress.unwrap();
+    assert!(p.smoke_submitted && !p.smoke_done);
+    assert!(!target.calls.borrow().iter().any(|c| c == "enable"));
+    assert_eq!(
+        target
+            .calls
+            .borrow()
+            .iter()
+            .filter(|c| *c == "smoke_done")
+            .count(),
+        1801
+    );
+}
+
+#[test]
+fn c9_ctl_target_refuses_before_any_legacy_side_effect_when_contract_is_missing() {
+    let (dir, _legacy, _target, root) = setup();
+    let state = dir.path().join("installer");
+    let before = digest(&root);
+    let result = super::host::dispatch(
+        Command::Run {
+            legacy: "fixture".into(),
+            legacy_root: root.clone(),
+            dry_run: false,
+        },
+        &state,
+        &BTreeMap::new(),
+        dir.path(),
+    );
+    assert!(result.is_err());
+    assert_eq!(digest(&root), before);
+    assert!(!root.join("fence").exists());
+    assert!(!root.join("stop").exists());
+    assert!(!state.join("journal.json").exists());
+}
+
+#[test]
+fn c9_doctor_clean_checks_fixture_claim_authority() {
+    for submitted in [false, true] {
+        let (dir, legacy, target, _) = setup();
+        let mut e = engine(&dir.path().join("installer"), &legacy, &target);
+        let mut run = fresh_run();
+        while run.step != InstallerStepKind::Doctor {
+            run = e.step(run).unwrap();
+        }
+        let id = ClaimId("smoke-persisted".into());
+        atomic_json(&target.root.path().join("smoke.json"), &id).unwrap();
+        if submitted {
+            let p = run.install_progress.as_mut().unwrap();
+            p.smoke_claim = Some(id);
+            p.smoke_submitted = true;
+            e.save(&mut run).unwrap();
+        }
+        let checked = e.step(run).unwrap();
+        if submitted {
+            assert!(checked.stopped.is_none());
+        } else {
+            assert_eq!(checked.stopped, Some(InstallerStopReason::DoctorFailed));
+        }
+    }
 }

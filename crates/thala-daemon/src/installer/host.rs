@@ -23,7 +23,7 @@ pub(super) fn unix_now() -> u64 {
         .unwrap_or_default()
         .as_secs()
 }
-fn nonce() -> String {
+pub(super) fn nonce() -> String {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).expect("OS random source");
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -153,6 +153,7 @@ pub(super) fn fresh_run() -> InstallerRunRecord {
         recovered_from: None,
         install_progress: None,
         aborted: false,
+        target: None,
         journal_seq: 0,
     }
 }
@@ -162,13 +163,21 @@ pub(super) fn step_number(step: InstallerStepKind) -> u8 {
 
 pub(super) struct Engine<'a> {
     pub(super) state: PathBuf,
+    pub(super) legacy_root: PathBuf,
+    pub(super) legacy_identity: thala_domain::replacement_fence::InstallerTargetRecord,
     pub(super) legacy: &'a dyn LegacyAdapterPort,
     pub(super) target: &'a dyn InstallTargetPort,
     pub(super) sleep: fn(Duration),
     pub(super) kill_seq: Option<u64>,
+    pub(super) kill_point: Option<String>,
     pub(super) out: Box<dyn Write + 'a>,
 }
 impl Engine<'_> {
+    fn crash(&self, point: &str) {
+        if self.kill_point.as_deref() == Some(point) {
+            std::process::abort();
+        }
+    }
     pub(super) fn save(&self, run: &mut InstallerRunRecord) -> Result<(), InstallerError> {
         run.journal_seq = run
             .journal_seq
@@ -228,6 +237,7 @@ impl Engine<'_> {
         }
         Ok(run)
     }
+    #[cfg(test)]
     pub(super) fn execute(
         &mut self,
         recover: bool,
@@ -258,6 +268,9 @@ impl Engine<'_> {
             .map_err(io_error)?;
             return Ok(fresh_run());
         }
+        if let Some(prior) = prior.as_ref().filter(|p| !p.aborted) {
+            self.verify_target(prior)?;
+        }
         let mut run = if let Some(prior) = prior.filter(|p| !p.aborted) {
             if prior.step == InstallerStepKind::ReleaseLock && prior.stopped.is_none() {
                 return Ok(prior);
@@ -278,6 +291,7 @@ impl Engine<'_> {
                 return Ok(refused);
             }
             let mut next = fresh_run();
+            next.target = prior.target;
             next.recovered_from = Some(prior.id);
             next.deletion_started = prior.deletion_started;
             next.install_progress = prior.install_progress;
@@ -307,6 +321,7 @@ impl Engine<'_> {
         } else {
             fresh_run()
         };
+        run.target = Some(self.current_target()?);
         self.save(&mut run)?;
         self.write_lock_record(&run)?;
         self.drive(run)
@@ -343,6 +358,10 @@ impl Engine<'_> {
         &mut self,
         mut run: InstallerRunRecord,
     ) -> Result<InstallerRunRecord, InstallerError> {
+        if run.step == InstallerStepKind::AcquireLock && run.target.is_none() {
+            run.target = Some(self.current_target()?);
+        }
+        self.verify_target(&run)?;
         self.save(&mut run)?; // durable intent before every external effect
         let result: Result<InstallerStepEvent, InstallerError> = (|| {
             use InstallerStepEvent as E;
@@ -417,6 +436,7 @@ impl Engine<'_> {
                     let mut progress = run.install_progress.clone().expect("created above");
                     // Revalidate ownership/key even when container_started was already journaled.
                     let key = self.target.install(&progress)?;
+                    self.crash("12a_after_start_before_journal");
                     if progress
                         .volume_set_key
                         .as_ref()
@@ -434,7 +454,9 @@ impl Engine<'_> {
                         run.install_progress = Some(progress.clone());
                         self.save(&mut run)?;
                     }
+                    self.crash("12b_after_seed");
                     if !progress.healthy {
+                        self.crash("12c_before_health");
                         if !self.target.health()? {
                             return Err(InstallerError::Adapter("health 失敗".into()));
                         }
@@ -446,6 +468,7 @@ impl Engine<'_> {
                 }
                 S::InitializeSqlite => {
                     self.target.initialize_clean_state()?;
+                    self.crash("13_after_initialize");
                     E::StepSucceeded
                 }
                 S::Doctor => {
@@ -468,13 +491,31 @@ impl Engine<'_> {
                         run.install_progress = Some(progress.clone());
                         self.save(&mut run)?;
                     }
-                    if !progress.smoke_done {
-                        if !self.target.smoke(&progress)? {
-                            return Err(InstallerError::Adapter("smoke 未 done".into()));
-                        }
+                    self.crash("15_after_claim_id");
+                    if !progress.smoke_submitted {
+                        self.target.submit_smoke(&progress)?;
+                        self.crash("15_after_submit_before_journal");
                         progress.smoke_submitted = true;
                         run.install_progress = Some(progress.clone());
                         self.save(&mut run)?;
+                    }
+                    if !progress.smoke_done {
+                        let mut done = false;
+                        for elapsed in 0..=1800 {
+                            if self.target.smoke_done(&progress)? {
+                                done = true;
+                                break;
+                            }
+                            if elapsed < 1800 {
+                                (self.sleep)(Duration::from_secs(1));
+                            }
+                        }
+                        if !done {
+                            return Err(InstallerError::Adapter(
+                                "smoke 等待 done 逾時（1800 秒）".into(),
+                            ));
+                        }
+                        self.crash("15_after_done_before_journal");
                         progress.smoke_done = true;
                         run.install_progress = Some(progress);
                         self.save(&mut run)?;
@@ -507,11 +548,30 @@ impl Engine<'_> {
             }
         }
     }
+    pub(super) fn current_target(
+        &self,
+    ) -> Result<thala_domain::replacement_fence::InstallerTargetRecord, InstallerError> {
+        let root = fs::canonicalize(checked_path(&self.legacy_root)?).map_err(io_error)?;
+        let current = super::fixture::rooted::Root::open(&root)?.identity(&root)?;
+        if current != self.legacy_identity {
+            return Err(InstallerError::Journal("legacy 根目錄已被替換".into()));
+        }
+        Ok(current)
+    }
+    fn verify_target(&self, run: &InstallerRunRecord) -> Result<(), InstallerError> {
+        if run.target.as_ref() != Some(&self.current_target()?) {
+            return Err(InstallerError::Journal(
+                "legacy adapter fixture 的根目錄身分與原 run 不符或未記錄".into(),
+            ));
+        }
+        Ok(())
+    }
     pub(super) fn abort(&self) -> Result<InstallerRunRecord, InstallerError> {
         with_state_lock(&self.state, |_| self.abort_locked())
     }
     fn abort_locked(&self) -> Result<InstallerRunRecord, InstallerError> {
         let mut run: InstallerRunRecord = read_json(&self.state.join("journal.json"))?;
+        self.verify_target(&run)?;
         if run.deletion_started {
             return Err(InstallerError::Adapter(
                 "刪除已開始，只能 resume --recover".into(),
@@ -558,7 +618,7 @@ struct Cli {
     command: Option<Command>,
 }
 #[derive(Subcommand)]
-enum Command {
+pub(super) enum Command {
     Run {
         #[arg(long)]
         legacy: String,
@@ -585,6 +645,25 @@ pub fn run_cli(
     arguments: Vec<OsString>,
     environment: BTreeMap<String, String>,
     current_dir: PathBuf,
+) -> u8 {
+    run_cli_inner(arguments, environment, current_dir, None)
+}
+
+/// Test-support process harness: exercises the candidate engine with an injected target port.
+/// The installed executable always uses CtlTarget and its prerequisite check.
+pub fn run_fixture_cli(
+    arguments: Vec<OsString>,
+    environment: BTreeMap<String, String>,
+    current_dir: PathBuf,
+    target: &dyn InstallTargetPort,
+) -> u8 {
+    run_cli_inner(arguments, environment, current_dir, Some(target))
+}
+fn run_cli_inner(
+    arguments: Vec<OsString>,
+    environment: BTreeMap<String, String>,
+    current_dir: PathBuf,
+    target: Option<&dyn InstallTargetPort>,
 ) -> u8 {
     if arguments.get(1).and_then(|s| s.to_str()) == Some("--build-info") {
         println!(
@@ -623,7 +702,7 @@ pub fn run_cli(
     } else {
         current_dir.join(state)
     };
-    match dispatch(command, &state, &environment, &current_dir) {
+    match dispatch_with_target(command, &state, &environment, &current_dir, target) {
         Ok(code) => code,
         Err(error) => {
             eprintln!("REFUSED {error}");
@@ -635,11 +714,21 @@ pub fn run_cli(
         }
     }
 }
-fn dispatch(
+#[cfg(test)]
+pub(super) fn dispatch(
     command: Command,
     state: &Path,
     environment: &BTreeMap<String, String>,
     current_dir: &Path,
+) -> Result<u8, InstallerError> {
+    dispatch_with_target(command, state, environment, current_dir, None)
+}
+fn dispatch_with_target(
+    command: Command,
+    state: &Path,
+    environment: &BTreeMap<String, String>,
+    current_dir: &Path,
+    target_override: Option<&dyn InstallTargetPort>,
 ) -> Result<u8, InstallerError> {
     if matches!(command, Command::Status) {
         let run: InstallerRunRecord = read_json(&state.join("journal.json"))?;
@@ -671,7 +760,7 @@ fn dispatch(
         } else {
             current_dir.join(root)
         };
-        let root = checked_path(&root)?;
+        let root = fs::canonicalize(checked_path(&root)?).map_err(io_error)?;
         let state = checked_path(state)?;
         if root.starts_with(&state) || state.starts_with(&root) {
             return Err(InstallerError::OutsideRoot);
@@ -680,18 +769,31 @@ fn dispatch(
         let target = CtlTarget::from_environment(&state, environment)?;
         let mut engine = Engine {
             state,
+            legacy_identity: legacy.identity(&root)?,
+            legacy_root: root,
             legacy: &legacy,
-            target: &target,
+            target: target_override.unwrap_or(&target),
             sleep: std::thread::sleep,
             kill_seq: environment
                 .get("THALA_INSTALLER_KILL_SEQ")
                 .and_then(|s| s.parse().ok()),
+            kill_point: environment.get("THALA_INSTALLER_KILL_POINT").cloned(),
             out: Box::new(io::stdout()),
         };
         let result = if abort {
             engine.abort()?
         } else {
-            engine.execute(recover, dry)?
+            let lock_state_path = engine.state.clone();
+            with_state_lock(&lock_state_path, |_| {
+                let journal = engine.state.join("journal.json");
+                if journal.try_exists().map_err(io_error)? {
+                    engine.verify_target(&read_json(&journal)?)?;
+                }
+                if target_override.is_none() && !dry {
+                    target.require_contract()?;
+                }
+                engine.execute_locked(recover, dry)
+            })?
         };
         Ok(if result.stopped.is_some() && !result.aborted {
             3

@@ -25,6 +25,9 @@ impl CtlTarget {
             state: state.into(),
         })
     }
+    pub(super) fn require_contract(&self) -> Result<(), InstallerError> {
+        Err(InstallerError::Adapter("半邊：待 WP4b；尚缺權威 claims 列舉、done 與 reject 查詢、內建 smoke 固定 claim id 輸入契約；在 legacy fence／stop／delete 前拒絕".into()))
+    }
     fn command(&self, args: &[&str]) -> Result<String, InstallerError> {
         let output = Command::new(&self.ctl)
             .args(args)
@@ -84,11 +87,10 @@ impl InstallTargetPort for CtlTarget {
     }
     fn initialize_clean_state(&self) -> Result<(), InstallerError> {
         self.command(&["health"])?;
-        // Current status lists only derived_views (monitor/server.rs), so an unprojected claim
-        // is invisible. Treating that list as DB authority would make the empty-DB check fake-green.
-        Err(InstallerError::Adapter("半邊：待 WP4b；需權威 claims 數與固定 smoke claim 查詢，現有 status 只列 derived_views".into()))
+        Ok(())
     }
     fn doctor_clean(&self) -> Result<bool, InstallerError> {
+        self.require_contract()?;
         self.command(&["exec", "doctor", "--strict"])?;
         Ok(true)
     }
@@ -96,10 +98,15 @@ impl InstallTargetPort for CtlTarget {
         self.command(&["health"])?;
         Ok(true)
     }
-    fn smoke(&self, _progress: &InstallProgressRecord) -> Result<bool, InstallerError> {
+    fn submit_smoke(&self, _progress: &InstallProgressRecord) -> Result<(), InstallerError> {
         // StatusView.closed cannot distinguish done from reject. No new CLI or wire fields are invented here.
         Err(InstallerError::Adapter(
-            "半邊：待 WP4b；需可驗證 done 的 smoke claim 查詢與 claim.json 傳入容器路徑契約".into(),
+            "半邊：待 WP4b；需內建固定 smoke spec 與固定 claim id 的輸入契約".into(),
+        ))
+    }
+    fn smoke_done(&self, _progress: &InstallProgressRecord) -> Result<bool, InstallerError> {
+        Err(InstallerError::Adapter(
+            "半邊：待 WP4b 與權威 done 查詢契約".into(),
         ))
     }
     fn enable_intake(&self) -> Result<(), InstallerError> {

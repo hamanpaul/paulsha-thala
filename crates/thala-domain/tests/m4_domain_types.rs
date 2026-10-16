@@ -1453,6 +1453,7 @@ fn c9_installer_next_never_removes_before_all_checks() {
         recovered_from: None,
         install_progress: None,
         aborted: false,
+        target: None,
         journal_seq: 0,
     };
     let run = installer_to_restart_check(
@@ -1493,6 +1494,7 @@ fn c9_installer_journals_the_first_scan_before_fence_and_post_shutdown_scan_afte
         recovered_from: None,
         install_progress: None,
         aborted: false,
+        target: None,
         journal_seq: 0,
     };
     let (locked, _) = installer_next(&base, &InstallerStepEvent::LockAcquired);
@@ -1567,7 +1569,7 @@ proptest! {
             3 => scan.live_writers.push("writer".into()),
             _ => {}
         }
-        let base = InstallerRunRecord { id: InstallerRunId("run".into()), step: InstallerStepKind::AcquireLock, fence: ReplacementFence::default(), first_scan: None, post_shutdown_scan: None, stopped: None, deletion_started: false, recovered_from: None, install_progress: None, aborted: false, journal_seq: 0 };
+        let base = InstallerRunRecord { id: InstallerRunId("run".into()), step: InstallerStepKind::AcquireLock, fence: ReplacementFence::default(), first_scan: None, post_shutdown_scan: None, stopped: None, deletion_started: false, recovered_from: None, install_progress: None, aborted: false, target: None, journal_seq: 0 };
         let run = installer_to_restart_check(base, scan);
         let (after_probe, probe_outcome) = installer_next(&run, &InstallerStepEvent::AutoRestartProbe { writer: "writer".into(), can_restart });
         let (after_succeed, succeed_outcome) = if can_restart { (after_probe, probe_outcome) } else { installer_next(&after_probe, &InstallerStepEvent::StepSucceeded) };

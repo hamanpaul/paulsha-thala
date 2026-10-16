@@ -152,7 +152,18 @@ pub struct InstallerRunRecord {
     pub install_progress: Option<InstallProgressRecord>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub aborted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<InstallerTargetRecord>,
     pub journal_seq: u64,
+}
+
+/// Legacy root bound to a run before any legacy side effect (§4.9).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstallerTargetRecord {
+    pub root: String,
+    pub device: u64,
+    pub inode: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

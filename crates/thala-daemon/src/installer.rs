@@ -23,7 +23,8 @@ pub trait InstallTargetPort {
     fn initialize_clean_state(&self) -> Result<(), InstallerError>;
     fn doctor_clean(&self) -> Result<bool, InstallerError>;
     fn health(&self) -> Result<bool, InstallerError>;
-    fn smoke(&self, progress: &InstallProgressRecord) -> Result<bool, InstallerError>;
+    fn submit_smoke(&self, progress: &InstallProgressRecord) -> Result<(), InstallerError>;
+    fn smoke_done(&self, progress: &InstallProgressRecord) -> Result<bool, InstallerError>;
     fn enable_intake(&self) -> Result<(), InstallerError>;
 }
 
@@ -46,6 +47,8 @@ mod host;
 pub use host::run_cli;
 #[cfg(all(unix, feature = "test-support"))]
 pub use host::run_fake_legacy;
+#[cfg(all(unix, feature = "test-support"))]
+pub use host::run_fixture_cli;
 #[cfg(all(unix, feature = "test-support"))]
 #[path = "installer/fixture.rs"]
 mod fixture;

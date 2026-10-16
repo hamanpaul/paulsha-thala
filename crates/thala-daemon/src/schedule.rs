@@ -130,6 +130,8 @@ fn tick_state(context: TickContext<'_>, state: &mut ScheduleState) -> io::Result
         state.last_credential_poll_unix = Some(now_unix);
         state.credential_polls = state.credential_polls.saturating_add(1);
         let source = Path::new(&config.paths.credential_source_dir);
+        let cache = Path::new(&config.paths.credential_cache_dir);
+        let cache_generation = credential_contents_fingerprint(cache).ok();
         let fingerprint = source_fingerprint(config, source, false, false);
         let include_contents =
             state.credential_source.is_none() || state.credential_polls % 10 == 0;
@@ -177,15 +179,23 @@ fn tick_state(context: TickContext<'_>, state: &mut ScheduleState) -> io::Result
             // bypass the revocation performed by sync_config when copying fails later on.
             state.credential_source = None;
             state.credential_source_content = None;
-            state
-                .credential_discovery
-                .extend(config.harness_tables.iter().map(|table| table.harness));
-            if let Err(error) =
-                crate::cred::revoke_cache(Path::new(&config.paths.credential_cache_dir))
-            {
-                result = Err(io::Error::other(format!(
-                    "credential poll and cache revocation failed: {error}"
-                )));
+            let generation_changed = match crate::cred::revoke_cache(cache) {
+                Ok(()) => credential_contents_fingerprint(cache)
+                    .map_or(true, |generation| cache_generation != Some(generation)),
+                Err(error) => {
+                    result = Err(io::Error::other(format!(
+                        "credential poll and cache revocation failed: {error}"
+                    )));
+                    true
+                }
+            };
+            // Results only become stale when the published cache generation changes. Repeated
+            // source errors publish the same empty generation; they must not starve its in-flight
+            // logout observation by repeatedly invalidating it.
+            if generation_changed {
+                state
+                    .credential_discovery
+                    .extend(config.harness_tables.iter().map(|table| table.harness));
             }
         }
         let error = result.as_ref().err().map(ToString::to_string);

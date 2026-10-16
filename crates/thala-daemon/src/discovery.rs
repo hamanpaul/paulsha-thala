@@ -1630,6 +1630,9 @@ pub(crate) fn discover_for_harness(
             record.version = None;
             record.login = LoginState::Unknown;
             record.signals.clear();
+            // A completed executable lookup proves absence. Keep its free-command source so
+            // callers can distinguish this fact from an unknown timeout or HOME setup failure.
+            record.signals.insert(DiscoverySignalKind::CliVersion);
             break;
         }
         match kind {

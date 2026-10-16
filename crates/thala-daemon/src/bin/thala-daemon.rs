@@ -2048,6 +2048,9 @@ fn persist_discovery(
 fn discovery_refresh_error(record: &thala_domain::agent::DiscoveryRecord) -> Option<String> {
     use thala_domain::agent::{DiscoverySignalKind, HarnessKind, LoginState};
 
+    if !record.cli_present && record.signals.contains(&DiscoverySignalKind::CliVersion) {
+        return None;
+    }
     if record.signals.is_empty() {
         return Some("discovery produced no completed free-command observation".into());
     }
@@ -2466,10 +2469,8 @@ mod tests {
         fs::write(&executable, format!(r#"#!/bin/sh
 case "$1" in
 --version)
-  if test -f "$HOME/.codex/auth.json"; then
-    touch '{}'
-    while ! test -f '{}'; do sleep 0.01; done
-  fi
+  touch '{}'
+  while ! test -f '{}'; do sleep 0.01; done
   echo 'codex fake 1.0';;
 login) if test -f "$HOME/.codex/auth.json"; then echo 'Logged in using ChatGPT'; else echo 'Not logged in'; exit 1; fi;;
 esac
@@ -2507,7 +2508,7 @@ esac
             thala_daemon::schedule::tick(&connection, &config, 101, &pending),
             vec![HarnessKind::Codex]
         );
-        fs::write(release, b"release").unwrap();
+        fs::write(&release, b"release").unwrap();
         let mut records = BTreeMap::new();
         let mut errors = BTreeMap::new();
         wait(&mut || {
@@ -2574,6 +2575,8 @@ esac
                 fs::remove_file(source.join("auth.json")).unwrap();
                 fs::remove_file(source.join("other.json")).unwrap();
                 std::os::unix::fs::symlink("absent", source.join("other.json")).unwrap();
+                fs::remove_file(&entered).unwrap();
+                fs::remove_file(&release).unwrap();
             }
             assert_eq!(
                 thala_daemon::schedule::tick(&connection, &config, now, &pending),
@@ -2584,6 +2587,15 @@ esac
             );
             thala_daemon::schedule::discovery_queued(HarnessKind::Codex);
             pending.insert(HarnessKind::Codex);
+            if expected_login == LoginState::LoggedOut {
+                wait(&mut || entered.exists());
+                // Keep polling the broken source while the actual free command is blocked.
+                // Re-publishing the same empty cache must not invalidate this generation.
+                for poll_unix in now + 1..=now + 3 {
+                    thala_daemon::schedule::tick(&connection, &config, poll_unix, &pending);
+                }
+                fs::write(&release, b"release").unwrap();
+            }
             wait(&mut || {
                 super::drain_discovery(
                     &mut receivers,
@@ -2636,6 +2648,87 @@ esac
             &config.harness_tables[0].credential_files,
         )
         .contains(&".codex/auth.json".into()));
+
+        // F-SNAP2: after successful discovery, distinguish an unknown HOME setup failure
+        // from a confirmed missing executable on subsequent periodic passes.
+        let mut initial = Vec::new();
+        let temporary_root = config.paths.job_tmp_root.clone();
+        config.discovery_interval_secs = 1;
+        for now in [108, 109, 110] {
+            if now == 108 {
+                fs::remove_file(source.join("other.json")).unwrap();
+                fs::write(source.join("auth.json"), b"fake credential").unwrap();
+                fs::write(source.join("other.json"), b"other credential").unwrap();
+            } else if now == 109 {
+                let blocked_root = directory.path().join("not-a-directory");
+                fs::write(&blocked_root, b"blocked").unwrap();
+                config.paths.job_tmp_root = blocked_root.to_string_lossy().into();
+            } else {
+                config.paths.job_tmp_root = temporary_root.clone();
+                fs::remove_file(&executable).unwrap();
+            }
+            assert_eq!(
+                thala_daemon::schedule::tick(&connection, &config, now, &pending),
+                vec![HarnessKind::Codex]
+            );
+            receivers.push(
+                super::queue_daemon_discovery(&config, config.harness_tables.clone()).unwrap(),
+            );
+            thala_daemon::schedule::discovery_queued(HarnessKind::Codex);
+            pending.insert(HarnessKind::Codex);
+            wait(&mut || {
+                super::drain_discovery(
+                    &mut receivers,
+                    &mut pending,
+                    &mut records,
+                    &mut errors,
+                    &connection,
+                )
+                .unwrap();
+                pending.is_empty()
+            });
+            let (durable, _) =
+                thala_store::facts::load_runtime_agent_observations(&connection).unwrap();
+            if now == 108 {
+                assert!(durable[0].cli_present);
+                assert_eq!(durable[0].version.as_deref(), Some("codex fake 1.0"));
+                assert_eq!(durable[0].login, LoginState::LoggedIn);
+                assert!(errors.is_empty());
+                initial = durable;
+            } else if now == 109 {
+                assert_eq!(durable, initial);
+                assert!(errors.contains_key(&HarnessKind::Codex));
+            } else {
+                assert!(
+                    !durable[0].cli_present,
+                    "removed executable stayed installed"
+                );
+                assert_eq!(durable[0].version, None);
+                let status =
+                    thala_store::facts::load_runtime_status(&connection, super::unix_now())
+                        .unwrap();
+                let agent = status
+                    .agents
+                    .iter()
+                    .find(|a| a.subscription == "codex")
+                    .unwrap();
+                assert!(!agent.discovery.as_ref().unwrap().cli_present);
+                assert_eq!(agent.label, "不可用");
+                assert!(
+                    !thala_domain::agent::availability_inputs(
+                        &durable[0],
+                        "codex",
+                        &agent.agent_model.model,
+                        None,
+                    )
+                    .credential_ok
+                );
+                assert!(
+                    errors.is_empty(),
+                    "confirmed absence is a valid observation"
+                );
+            }
+        }
         assert_eq!(
             connection
                 .query_row("SELECT count(*) FROM jobs", [], |row| row.get::<_, u64>(0))

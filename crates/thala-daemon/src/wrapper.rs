@@ -1629,8 +1629,13 @@ fn adopt_mechanically_observed_skills(
     if complete {
         collected.used_skills = mechanically_observed;
     } else {
-        // Unknown commands cannot disprove auxiliary self-reports, but proved reads must be
-        // retained even when the payload omitted them. Canonicalize the combined positive facts.
+        // Unknown commands cannot disprove other names' auxiliary self-reports. For names with
+        // proved reads, the mechanically observed digest is authoritative even on a partial pass.
+        collected.used_skills.retain(|(name, _)| {
+            !mechanically_observed
+                .iter()
+                .any(|(observed_name, _)| observed_name == name)
+        });
         collected.used_skills.extend(mechanically_observed);
         collected.used_skills.sort();
         collected.used_skills.dedup();
@@ -1745,6 +1750,15 @@ mod launch_validation_tests {
             (
                 ["cat /skills/a/SKILL.md", "python3 read_skills.py"],
                 vec![skills[1].clone()],
+            ),
+            // Incomplete observation still proves a's digest. A conflicting self-report for
+            // that same name must not make the completed job OutputInvalid.
+            (
+                ["cat /skills/a/SKILL.md", "git status"],
+                vec![
+                    ("a".to_owned(), Digest::of(&"wrong self-reported digest")),
+                    skills[1].clone(),
+                ],
             ),
         ] {
             let events = commands

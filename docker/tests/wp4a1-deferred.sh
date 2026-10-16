@@ -258,7 +258,7 @@ docker_api_listener_connection_count() {
 
 doctor_has_entry() {
   local name="$1" kind="$2"
-  docker exec "$name" python3 -c 'import json,sys
+  docker exec -u 0 "$name" python3 -c 'import json,sys
 entries=json.load(open("/state/daemon-doctor.json"))
 raise SystemExit(0 if any(entry["kind"] == sys.argv[1] for entry in entries) else 1)' "$kind" \
     >/dev/null 2>&1
@@ -361,7 +361,7 @@ db.close()' "$supplementary_count"
 
 fvol4_assert_complete() {
   local name="$1"
-  docker exec -i "$name" python3 - <<'PY'
+  docker exec -i -u 0 "$name" python3 - <<'PY'
 import json
 import pathlib
 import sqlite3
@@ -383,7 +383,7 @@ PY
 
 docker_api_gate_is_open() {
   local name="$1"
-  docker exec --user thala-core "$name" python3 -c 'import sqlite3
+  docker exec -u 0 "$name" python3 -c 'import sqlite3
 db=sqlite3.connect("/state/state.db", timeout=5)
 print("yes" if db.execute("SELECT 1 FROM dispatch_gates WHERE reason=? AND closed_seq IS NULL", ("docker_api_reachable",)).fetchone() else "no")' \
     2>/dev/null
@@ -391,7 +391,7 @@ print("yes" if db.execute("SELECT 1 FROM dispatch_gates WHERE reason=? AND close
 
 ready_job_ref() {
   local name="$1" claim="$2"
-  docker exec --user thala-core "$name" python3 -c 'import sqlite3,sys
+  docker exec -u 0 "$name" python3 -c 'import sqlite3,sys
 db=sqlite3.connect("/state/state.db", timeout=5)
 row=db.execute("SELECT job_id,attempt FROM jobs WHERE claim_id=? AND is_current=1 AND state=\"ready\" AND launch_pending_seq IS NULL AND runtime_instance_id IS NULL AND pid IS NULL ORDER BY created_seq DESC LIMIT 1", (sys.argv[1],)).fetchone()
 if row: print(f"{row[0]}|{row[1]}")' "$claim" 2>/dev/null || true
@@ -399,7 +399,7 @@ if row: print(f"{row[0]}|{row[1]}")' "$claim" 2>/dev/null || true
 
 launched_job_ref() {
   local name="$1" claim="$2"
-  docker exec --user thala-core "$name" python3 -c 'import sqlite3,sys
+  docker exec -u 0 "$name" python3 -c 'import sqlite3,sys
 db=sqlite3.connect("/state/state.db", timeout=5)
 row=db.execute("SELECT job_id,attempt,pid,process_start_time FROM jobs WHERE claim_id=? AND is_current=1 AND state=\"launched\" AND launch_pending_seq IS NOT NULL AND runtime_instance_id IS NOT NULL AND pid IS NOT NULL AND process_start_time IS NOT NULL ORDER BY created_seq DESC LIMIT 1", (sys.argv[1],)).fetchone()
 if row: print("|".join(map(str,row)))' "$claim" 2>/dev/null || true
@@ -408,7 +408,7 @@ if row: print("|".join(map(str,row)))' "$claim" 2>/dev/null || true
 assert_live_launch_process() {
   local name="$1" launch_ref="$2" job_id attempt pid start_time
   IFS='|' read -r job_id attempt pid start_time <<< "$launch_ref"
-  docker exec -i "$name" python3 - "$job_id" "$attempt" "$pid" "$start_time" <<'PY'
+  docker exec -i -u 0 "$name" python3 - "$job_id" "$attempt" "$pid" "$start_time" <<'PY'
 import pathlib
 import sys
 
@@ -437,7 +437,7 @@ PY
 wait_ready() {
   local name="$1" attempt running
   for attempt in $(seq 1 120); do
-    if docker exec "$name" test -s /state/daemon-ready.json >/dev/null 2>&1; then return 0; fi
+    if docker exec -u 0 "$name" test -s /state/daemon-ready.json >/dev/null 2>&1; then return 0; fi
     running="$(docker inspect --format '{{.State.Running}}' "$name" 2>/dev/null || true)"
     if [[ "$running" != true ]]; then
       docker logs "$name" >&2 || true
@@ -452,7 +452,7 @@ wait_ready() {
 }
 
 daemon_pid() {
-  docker exec "$1" python3 -c 'import pathlib
+  docker exec -u 0 "$1" python3 -c 'import pathlib
 for entry in pathlib.Path("/proc").iterdir():
     if not entry.name.isdigit(): continue
     try:
@@ -465,7 +465,7 @@ for entry in pathlib.Path("/proc").iterdir():
 }
 
 process_snapshot() {
-  docker exec "$1" python3 -c 'import json, pathlib
+  docker exec -u 0 "$1" python3 -c 'import json, pathlib
 items = {}
 try:
     runtime = json.loads(pathlib.Path("/state/core-runtime.json").read_text())
@@ -515,7 +515,7 @@ wait_core_topology() {
 assert_core_identity() {
   # Without SYS_PTRACE, /proc/<Core UID pid>/exe can be unreadable even to root.
   # Match the published runtime identity and full launch path using readable proc files.
-  docker exec --user 0 "$1" python3 -c 'import json,pathlib,sys
+  docker exec -u 0 "$1" python3 -c 'import json,pathlib,sys
 process=pathlib.Path("/proc")/sys.argv[1]
 runtime=json.loads(pathlib.Path("/state/core-runtime.json").read_text())
 fields=(process/"stat").read_text().rsplit(")",1)[1].split()
@@ -535,7 +535,7 @@ core_pid() {
 }
 
 runtime_instance() {
-  docker exec -i --user thala-core "$1" python3 - "$2" <<'PY'
+  docker exec -i -u 0 "$1" python3 - "$2" <<'PY'
 import hashlib, json, pathlib, socket, sqlite3, sys
 ready = json.loads(pathlib.Path('/state/daemon-ready.json').read_text())
 assert ready['daemon_pid'] == int(sys.argv[1]), ready
@@ -585,7 +585,7 @@ wait_new_daemon() {
 wait_health() {
   local name="$1" wanted_state="$2" minimum_starts="$3" attempt
   for attempt in $(seq 1 900); do
-    if docker exec "$name" python3 -c 'import json,sys
+    if docker exec -u 0 "$name" python3 -c 'import json,sys
 health=json.load(open("/run/thala/init-health.json"))
 raise SystemExit(0 if health["state"] == sys.argv[1] and health["daemon_starts"] >= int(sys.argv[2]) else 1)' \
       "$wanted_state" "$minimum_starts" >/dev/null 2>&1; then return 0; fi
@@ -736,7 +736,7 @@ PY
       --entrypoint python3 "$release_image" /tmp/wp4a1-c8c3.py new >/dev/null
     active_container="thala-wp4a1-c8c3-new-$$"
     wait_for_container_log "$active_container" 'F-C8C3 new process identity:'
-    read -r c8c3_pid c8c3_start <<<"$(docker exec "$active_container" python3 -c 'import json,pathlib; record=json.loads(pathlib.Path("/claim/c8c3-process-new.json").read_text()); print(record["pid"],record["start_time"])')"
+    read -r c8c3_pid c8c3_start <<<"$(docker exec -u 0 "$active_container" python3 -c 'import json,pathlib; record=json.loads(pathlib.Path("/claim/c8c3-process-new.json").read_text()); print(record["pid"],record["start_time"])')"
     if [[ "$c8c3_pid" == "$c8c3_old_pid" && "$c8c3_start" != "$c8c3_old_start" ]]; then
       c8c3_reused=1
       break
@@ -748,7 +748,7 @@ PY
     echo 'F-C8C3 did not observe PID reuse within 20 container recreations' >&2
     exit 1
   }
-  docker exec "$active_container" /tmp/wp4a2-process-probe "$c8c3_old_pid" "$c8c3_old_start"
+  docker exec -u 0 "$active_container" /tmp/wp4a2-process-probe "$c8c3_old_pid" "$c8c3_old_start"
   echo 'F-C8C3 old job container is absent; reused PID is ForeignProcess by the product process probe'
   mark_passed 'F-C8C3 container half'
   cleanup_runtime
@@ -770,7 +770,7 @@ if [[ "${WP4A2_READY:-0}" == 1 ]]; then
 
   discovery_result=""
   for _ in $(seq 1 120); do
-    discovery_result="$(docker exec --user thala-core "$runtime_name" python3 -c 'import json,sqlite3
+    discovery_result="$(docker exec -u 0 "$runtime_name" python3 -c 'import json,sqlite3
 db=sqlite3.connect("/state/state.db", timeout=5)
 rows=db.execute("SELECT body_json FROM snapshots WHERE kind=\"agent_capability\" ORDER BY observed_seq DESC").fetchall()
 for (body,) in rows:
@@ -807,14 +807,14 @@ raise SystemExit(1)' 2>/dev/null || true)"
   mark_passed F-INIT4
   instance_before="$(wait_runtime_instance "$runtime_name" "$daemon")"
 
-  docker exec "$runtime_name" /bin/kill -9 "$daemon"
+  docker exec -u 0 "$runtime_name" /bin/kill -9 "$daemon"
   wait_new_daemon "$runtime_name" "$daemon"
   [[ "$(wait_runtime_instance "$runtime_name" "$(daemon_pid "$runtime_name")")" == "$instance_before" ]] || {
     echo 'F-C8B2 failed: first daemon restart changed the runtime instance id' >&2
     exit 1
   }
   for _ in $(seq 1 100); do
-    orphan_ppid="$(docker exec "$runtime_name" python3 -c "import pathlib; print(next(int(line.split()[1]) for line in pathlib.Path('/proc/$core/status').read_text().splitlines() if line.startswith('PPid:')))" 2>/dev/null || true)"
+    orphan_ppid="$(docker exec -u 0 "$runtime_name" python3 -c "import pathlib; print(next(int(line.split()[1]) for line in pathlib.Path('/proc/$core/status').read_text().splitlines() if line.startswith('PPid:')))" 2>/dev/null || true)"
     [[ "$orphan_ppid" == 1 ]] && break
     sleep 0.1
   done
@@ -826,14 +826,14 @@ raise SystemExit(1)' 2>/dev/null || true)"
 
   for _ in 1 2; do
     old_pid="$(daemon_pid "$runtime_name")"
-    docker exec "$runtime_name" /bin/kill -9 "$old_pid"
+    docker exec -u 0 "$runtime_name" /bin/kill -9 "$old_pid"
     wait_new_daemon "$runtime_name" "$old_pid"
     [[ "$(wait_runtime_instance "$runtime_name" "$(daemon_pid "$runtime_name")")" == "$instance_before" ]] || {
       echo 'F-C8B2 failed: daemon restart changed the runtime instance id' >&2
       exit 1
     }
   done
-  docker exec "$runtime_name" rm -f /state/daemon-ready.json
+  docker exec -u 0 "$runtime_name" rm -f /state/daemon-ready.json
   docker restart --time 60 "$runtime_name" >/dev/null
   wait_ready "$runtime_name"
   instance_after="$(wait_runtime_instance "$runtime_name" "$(daemon_pid "$runtime_name")")"
@@ -881,7 +881,7 @@ path.chmod(0o644)' "$old_key"
   start_runtime "thala-wp4a2-vol3-$$" "$release_image" "$config_dir" "$empty_credentials"
   runtime_name="$active_container"
   wait_ready "$runtime_name"
-  docker exec -i "$runtime_name" python3 - <<'PY'
+  docker exec -i -u 0 "$runtime_name" python3 - <<'PY'
 import json
 import pathlib
 import sqlite3
@@ -1017,7 +1017,7 @@ assert not (root/"current").exists()'
     echo 'adopted releases did not restore the real daemon/Core topology' >&2
     exit 1
   }
-  docker exec --user 0 "$runtime_name" python3 -c 'import hashlib,json,pathlib,sqlite3,sys
+  docker exec -u 0 "$runtime_name" python3 -c 'import hashlib,json,pathlib,sqlite3,sys
 p=pathlib.Path("/state/state.db")
 db=sqlite3.connect(f"file:{p}?mode=ro",uri=True)
 after=[p.stat().st_ino,db.execute("SELECT * FROM volume_identity").fetchall(),db.execute("SELECT * FROM dispatch_gates").fetchall(),[db.execute("SELECT count(*) FROM "+table).fetchone()[0] for table in ("release_records","image_builtin_releases","image_adoptions")]]
@@ -1094,7 +1094,7 @@ assert (backups.stat().st_uid, stat.S_IMODE(backups.stat().st_mode)) == (0, 0o75
   runtime_name="$active_container"
   wait_ready "$runtime_name"
   fvol4_assert_complete "$runtime_name"
-  docker exec "$runtime_name" python3 -c 'import pathlib,stat
+  docker exec -u 0 "$runtime_name" python3 -c 'import pathlib,stat
 root=pathlib.Path("/state")
 assert not (root/".layout-initializing.json").exists()
 metadata=(root/"backups").stat()
@@ -1149,7 +1149,7 @@ assert (metadata.st_uid, metadata.st_gid, stat.S_IMODE(metadata.st_mode)) == (23
   runtime_name="$active_container"
   wait_ready "$runtime_name"
   fvol4_assert_complete "$runtime_name"
-  docker exec "$runtime_name" python3 -c 'import hashlib,json,pathlib,sqlite3
+  docker exec -u 0 "$runtime_name" python3 -c 'import hashlib,json,pathlib,sqlite3
 manifest=json.loads(pathlib.Path("/opt/thala/builtin-release/manifest.json").read_text())
 current=pathlib.Path("/releases/current").resolve()
 assert current.name == "build-"+manifest["release"], current
@@ -1241,7 +1241,7 @@ db.close()'
     --config /etc/thala/daemon.json submit --file /claim/wp4a1-fixtures/submit.json >/dev/null
   collected=0
   for _ in $(seq 1 180); do
-    if docker exec --user thala-core "$runtime_name" python3 -c 'import sqlite3
+    if docker exec -u 0 "$runtime_name" python3 -c 'import sqlite3
 db=sqlite3.connect("/state/state.db",timeout=5)
 raise SystemExit(0 if db.execute("SELECT EXISTS(SELECT 1 FROM jobs WHERE claim_id=? AND state=\"terminal\" AND terminal_collected=1)",("wp4a1-init2",)).fetchone()[0] else 1)' >/dev/null 2>&1; then
       collected=1
@@ -1309,7 +1309,7 @@ os.close(directory)'
   start_runtime "thala-wp4a2-vol5-restored-$$" "$release_image" "$config_dir" "$credentials_dir"
   runtime_name="$active_container"
   wait_ready "$runtime_name"
-  docker exec --user thala-core "$runtime_name" python3 -c 'import sqlite3
+  docker exec -u 0 "$runtime_name" python3 -c 'import sqlite3
 db=sqlite3.connect("/state/state.db")
 row=db.execute("SELECT state,terminal_collected FROM jobs WHERE claim_id=? AND is_current=1 ORDER BY created_seq DESC LIMIT 1",("wp4a1-init2",)).fetchone()
 assert row==("terminal",1), row
@@ -1382,7 +1382,7 @@ PY
       echo "doctor-loop fixture could not find Core for restart $restart" >&2
       exit 1
     fi
-    docker exec "$doctor_container" /bin/kill -9 "$current_core"
+    docker exec -u 0 "$doctor_container" /bin/kill -9 "$current_core"
     for _ in $(seq 1 500); do
       if doctor_has_entry "$doctor_container" core_restarts_exhausted; then
         exhausted=1
@@ -1402,7 +1402,7 @@ PY
     exit 1
   }
 
-  docker exec -i "$doctor_container" python3 - <<'PY'
+  docker exec -i -u 0 "$doctor_container" python3 - <<'PY'
 import json
 import pathlib
 import time
@@ -1447,7 +1447,7 @@ if [[ "${WP8_READY:-0}" == 1 ]]; then
   start_runtime "thala-wp4a1-init2-$$" "$test_image" "$config_dir" "$empty_credentials"
   runtime_name="$active_container"
   wait_ready "$runtime_name"
-  instance_before="$(docker exec "$runtime_name" cat /run/thala/instance-id)"
+  instance_before="$(docker exec -u 0 "$runtime_name" cat /run/thala/instance-id)"
   docker exec --user thala-core "$runtime_name" /opt/thala/bin/thala \
     --config /etc/thala/daemon.json intake open >/dev/null
   docker exec --user thala-core "$runtime_name" /opt/thala/bin/thala \
@@ -1455,7 +1455,7 @@ if [[ "${WP8_READY:-0}" == 1 ]]; then
 
   child_pid=""
   for _ in $(seq 1 180); do
-    child_pid="$(docker exec "$runtime_name" cat /dev/shm/wp4a1-child.pid 2>/dev/null || true)"
+    child_pid="$(docker exec -u 0 "$runtime_name" cat /dev/shm/wp4a1-child.pid 2>/dev/null || true)"
     if [[ "$child_pid" =~ ^[0-9]+$ ]]; then break; fi
     sleep 1
   done
@@ -1471,7 +1471,7 @@ assert int(sys.argv[1]) > 1
 PY
   job_ref=""
   for _ in $(seq 1 60); do
-    job_ref="$(docker exec --user thala-core "$runtime_name" python3 -c 'import sqlite3
+    job_ref="$(docker exec -u 0 "$runtime_name" python3 -c 'import sqlite3
 db=sqlite3.connect("/state/state.db", timeout=5)
 row=db.execute("SELECT job_id,attempt FROM jobs WHERE claim_id=? AND is_current=1 ORDER BY created_seq DESC LIMIT 1", ("wp4a1-init2",)).fetchone()
 if row: print(f"{row[0]}|{row[1]}")' 2>/dev/null || true)"
@@ -1481,7 +1481,7 @@ if row: print(f"{row[0]}|{row[1]}")' 2>/dev/null || true)"
   [[ -n "$job_ref" ]] || { echo 'F-INIT2 did not create a current job row' >&2; exit 1; }
 
   child_active() {
-    docker exec "$runtime_name" python3 -c 'import pathlib,sys
+    docker exec -u 0 "$runtime_name" python3 -c 'import pathlib,sys
 p=pathlib.Path("/proc")/sys.argv[1]
 try:
     status=(p/"status").read_text()
@@ -1491,7 +1491,7 @@ except OSError:
     raise SystemExit(1)' "$child_pid" >/dev/null 2>&1
   }
   child_active || { echo 'F-INIT2 descendant exited before supervisor restart' >&2; exit 1; }
-  docker exec -i "$runtime_name" python3 - "$child_pid" <<'PY'
+  docker exec -i -u 0 "$runtime_name" python3 - "$child_pid" <<'PY'
 import pathlib
 import sys
 
@@ -1520,7 +1520,7 @@ PY
 
   for restart in $(seq 1 10); do
     old_pid="$(daemon_pid "$runtime_name")"
-    docker exec "$runtime_name" /bin/kill -9 "$old_pid"
+    docker exec -u 0 "$runtime_name" /bin/kill -9 "$old_pid"
     if (( restart < 10 )); then
       wait_new_daemon "$runtime_name" "$old_pid"
     else
@@ -1528,17 +1528,17 @@ PY
     fi
   done
   child_active || { echo 'F-INIT2 setsid job died while the real daemon exhausted restarts' >&2; exit 1; }
-  [[ "$(docker exec "$runtime_name" cat /run/thala/instance-id)" == "$instance_before" ]] || {
+  [[ "$(docker exec -u 0 "$runtime_name" cat /run/thala/instance-id)" == "$instance_before" ]] || {
     echo 'F-INIT2 runtime instance changed before SIGHUP recovery' >&2
     exit 1
   }
   docker kill --signal HUP "$runtime_name" >/dev/null
   wait_health "$runtime_name" running 11
-  [[ "$(docker exec "$runtime_name" cat /run/thala/instance-id)" == "$instance_before" ]] || {
+  [[ "$(docker exec -u 0 "$runtime_name" cat /run/thala/instance-id)" == "$instance_before" ]] || {
     echo 'F-INIT2 runtime instance changed after exhausted-state SIGHUP' >&2
     exit 1
   }
-  collected="$(docker exec --user thala-core "$runtime_name" python3 -c 'import sqlite3,sys
+  collected="$(docker exec -u 0 "$runtime_name" python3 -c 'import sqlite3,sys
 job_id,attempt=sys.argv[1].split("|")
 db=sqlite3.connect("/state/state.db", timeout=5)
 print(db.execute("SELECT terminal_collected FROM jobs WHERE job_id=? AND attempt=?", (job_id,int(attempt))).fetchone()[0])' "$job_ref")"
@@ -1547,7 +1547,7 @@ print(db.execute("SELECT terminal_collected FROM jobs WHERE job_id=? AND attempt
   docker kill --signal HUP "$runtime_name" >/dev/null
   wait_health "$runtime_name" running 12
   child_active || { echo 'F-INIT2 setsid job died during normal daemon reload' >&2; exit 1; }
-  [[ "$(docker exec "$runtime_name" cat /run/thala/instance-id)" == "$instance_before" ]] || {
+  [[ "$(docker exec -u 0 "$runtime_name" cat /run/thala/instance-id)" == "$instance_before" ]] || {
     echo 'F-INIT2 runtime instance changed during normal daemon reload' >&2
     exit 1
   }
@@ -1555,7 +1555,7 @@ print(db.execute("SELECT terminal_collected FROM jobs WHERE job_id=? AND attempt
   collected=0
   for _ in $(seq 1 900); do
     child_active || true
-    collected="$(docker exec --user thala-core "$runtime_name" python3 -c 'import sqlite3,sys
+    collected="$(docker exec -u 0 "$runtime_name" python3 -c 'import sqlite3,sys
 job_id,attempt=sys.argv[1].split("|")
 db=sqlite3.connect("/state/state.db", timeout=5)
 row=db.execute("SELECT terminal_collected FROM jobs WHERE job_id=? AND attempt=?", (job_id,int(attempt))).fetchone()
@@ -1631,7 +1631,7 @@ PY
   child_pid=""
   for _ in $(seq 1 180); do
     active_ref="$(launched_job_ref "$runtime_name" wp4a1-img10-active)"
-    child_pid="$(docker exec "$runtime_name" cat /dev/shm/wp4a1-child.pid 2>/dev/null || true)"
+    child_pid="$(docker exec -u 0 "$runtime_name" cat /dev/shm/wp4a1-child.pid 2>/dev/null || true)"
     if [[ -n "$active_ref" && "$child_pid" =~ ^[0-9]+$ ]]; then break; fi
     sleep 0.25
   done
@@ -1641,7 +1641,7 @@ PY
     exit 1
   }
   child_active() {
-    docker exec "$runtime_name" python3 -c 'import pathlib,sys
+    docker exec -u 0 "$runtime_name" python3 -c 'import pathlib,sys
 p=pathlib.Path("/proc")/sys.argv[1]
 try:
     status=(p/"status").read_text()
@@ -1686,7 +1686,7 @@ except OSError:
     exit 1
   }
   IFS='|' read -r blocked_job_id blocked_attempt <<< "$blocked_ready_ref"
-  docker exec --user thala-core -i "$runtime_name" python3 - "$blocked_job_id" "$blocked_attempt" <<'PY'
+  docker exec -i -u 0 "$runtime_name" python3 - "$blocked_job_id" "$blocked_attempt" <<'PY'
 import json
 import sqlite3
 import sys
@@ -1795,7 +1795,7 @@ PY
   wait_ready "$ack_runtime"
   wait_for_doctor_entries "$ack_runtime" docker_api_reachable
   wait_for_container_log "$ack_runtime" 'Docker API is reachable and explicitly acknowledged'
-  docker exec -i "$ack_runtime" python3 - <<'PY'
+  docker exec -i -u 0 "$ack_runtime" python3 - <<'PY'
 import json
 from pathlib import Path
 
@@ -1831,7 +1831,7 @@ if [[ "${WP5_READY:-0}" == 1 && "${WP4A2_READY:-0}" == 1 ]]; then
   runtime_name="$active_container"
   wait_ready "$runtime_name"
   for _ in $(seq 1 120); do
-    copied="$(docker exec "$runtime_name" python3 -c 'from pathlib import Path
+    copied="$(docker exec -u 0 "$runtime_name" python3 -c 'from pathlib import Path
 p=Path("/run/thala/cred/codex/auth.json")
 print(p.read_text() if p.is_file() else "")' 2>/dev/null || true)"
     [[ "$copied" == '{"fixture":"first-source"}' ]] && break
@@ -1845,7 +1845,7 @@ print(p.read_text() if p.is_file() else "")' 2>/dev/null || true)"
   docker restart --time 60 "$runtime_name" >/dev/null
   wait_ready "$runtime_name"
   for _ in $(seq 1 120); do
-    copied="$(docker exec "$runtime_name" python3 -c 'from pathlib import Path
+    copied="$(docker exec -u 0 "$runtime_name" python3 -c 'from pathlib import Path
 p=Path("/run/thala/cred/codex/auth.json")
 print(p.read_text() if p.is_file() else "")' 2>/dev/null || true)"
     [[ "$copied" == '{"fixture":"updated-source"}' ]] && break

@@ -82,7 +82,7 @@ class DriverTests(unittest.TestCase):
 runtime_name=container core=62 daemon=8
 docker() {
   [[ "$1" == exec ]]; shift
-  if [[ "$1" != --user || "$2" != 0 ]]; then
+  if [[ ("$1" != --user && "$1" != -u) || "$2" != 0 ]]; then
     echo 'PermissionError: /proc/62/exe (cross-UID read requires root)' >&2
     return 1
   fi
@@ -268,7 +268,7 @@ bash "$BUILD" --target "$TARGET" --tag candidate
                 runtime = root / 'core-runtime.json'
                 runtime.write_text(json.dumps({'pid': 9, 'process_start_time': 900}))
                 function_at = function.replace('/proc', str(proc)).replace('/state/core-runtime.json', str(runtime))
-                program = 'set -eu\ndocker() { shift 2; "$@"; }\nprocess_snapshot() {' + function_at + '\nprocess_snapshot container\n'
+                program = 'set -eu\ndocker() { [[ "$1" == exec ]]; shift; if [[ "$1" == -u || "$1" == --user ]]; then shift 2; fi; shift; "$@"; }\nprocess_snapshot() {' + function_at + '\nprocess_snapshot container\n'
                 result = subprocess.run(['bash', '-c', program], check=True, text=True, capture_output=True)
                 self.assertEqual(result.stdout.strip(), '7 1 8 7 9 8 tini')
 

@@ -266,7 +266,7 @@ SH
     "$image" >/dev/null
   active_init_container="$name"
   wait_for_log_count "$name" WP4A1_INIT_WRAPPER_OK 1
-  read -r init_pid daemon_pid daemon_ppid init_ppid tini_comm <<<"$(docker exec -i "$name" python3 - <<'PY'
+  read -r init_pid daemon_pid daemon_ppid init_ppid tini_comm <<<"$(docker exec -i -u 0 "$name" python3 - <<'PY'
 import pathlib
 
 processes = [entry for entry in pathlib.Path('/proc').iterdir() if entry.name.isdigit()]
@@ -299,10 +299,10 @@ PY
   [[ "$init_ppid" == 1 ]] || { echo "$flavor thala-init is not directly under tini: $init_ppid" >&2; return 1; }
   orphan_pid="$(docker logs "$name" 2>&1 | sed -n 's/^WP4A1_ORPHAN_PID=//p' | head -n1)"
   [[ "$orphan_pid" =~ ^[0-9]+$ ]] || { echo "$flavor fake daemon did not report its orphan PID" >&2; return 1; }
-  docker exec "$name" /bin/kill -9 "$daemon_pid"
+  docker exec -u 0 "$name" /bin/kill -9 "$daemon_pid"
   wait_for_log_count "$name" WP4A1_INIT_WRAPPER_OK 2
   for _ in $(seq 1 50); do
-    orphan_ppid="$(docker exec "$name" python3 -c "import pathlib; print(next(int(line.split()[1]) for line in pathlib.Path('/proc/$orphan_pid/status').read_text().splitlines() if line.startswith('PPid:')))" 2>/dev/null || true)"
+    orphan_ppid="$(docker exec -u 0 "$name" python3 -c "import pathlib; print(next(int(line.split()[1]) for line in pathlib.Path('/proc/$orphan_pid/status').read_text().splitlines() if line.startswith('PPid:')))" 2>/dev/null || true)"
     [[ "$orphan_ppid" == 1 ]] && break
     sleep 0.1
   done
@@ -311,31 +311,31 @@ PY
     return 1
   }
   echo "F-INIT4/5 process topology half passed with fake daemon: $flavor (real daemon acceptance waits for WP4a-2)"
-  instance_before="$(docker exec "$name" cat /run/thala/instance-id)"
+  instance_before="$(docker exec -u 0 "$name" cat /run/thala/instance-id)"
   [[ -n "$instance_before" ]] || { echo "$flavor init did not write instance-id" >&2; return 1; }
 
   # HUP asks init to stop and restart its child; the first later TERM still follows
   # the graceful stop path. Docker stop then verifies TERM forwarding from init.
   docker kill --signal HUP "$name" >/dev/null
   wait_for_log_count "$name" WP4A1_INIT_WRAPPER_OK 3
-  docker exec "$name" /bin/kill -0 "$orphan_pid" || {
+  docker exec -u 0 "$name" /bin/kill -0 "$orphan_pid" || {
     echo "$flavor setsid job did not survive the first SIGHUP restart" >&2
     return 1
   }
   docker kill --signal HUP "$name" >/dev/null
   wait_for_log_count "$name" WP4A1_INIT_WRAPPER_OK 4
-  docker exec "$name" /bin/kill -0 "$orphan_pid" || {
+  docker exec -u 0 "$name" /bin/kill -0 "$orphan_pid" || {
     echo "$flavor setsid job did not survive the second SIGHUP restart" >&2
     return 1
   }
-  instance_after="$(docker exec "$name" cat /run/thala/instance-id)"
+  instance_after="$(docker exec -u 0 "$name" cat /run/thala/instance-id)"
   [[ "$instance_after" == "$instance_before" ]] || {
     echo "$flavor runtime instance id changed across SIGHUP reload" >&2
     return 1
   }
   docker restart --time 5 "$name" >/dev/null
   wait_for_log_count "$name" WP4A1_INIT_WRAPPER_OK 5
-  instance_after_restart="$(docker exec "$name" cat /run/thala/instance-id)"
+  instance_after_restart="$(docker exec -u 0 "$name" cat /run/thala/instance-id)"
   [[ "$instance_after_restart" != "$instance_before" ]] || {
     echo "$flavor runtime instance id did not change across container restart" >&2
     return 1

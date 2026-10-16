@@ -2,11 +2,13 @@
 
 mod common;
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use thala_daemon::platform::ProcessTreePort;
 use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
 use thala_domain::candidate::Surface;
 use thala_domain::closure::Closure;
@@ -18,6 +20,127 @@ use thala_domain::next_step::Question;
 use thala_domain::projection::{DerivedViewRecord, DoctorView, SubmitRecord};
 use thala_domain::snapshot::SnapshotKind;
 use thala_testkit::builders::ClaimFactsBuilder;
+
+// E0 runs a separate Core, whose production probe authenticates the wrapper's argv nonce.
+// The common in-process test wrapper authorizes its nonce only inside that test child;
+// Core cannot see that authorization and may mistake a childless live wrapper for a foreign PID.
+struct E0ProcessTree;
+
+impl ProcessTreePort for E0ProcessTree {
+    fn spawn_wrapper(
+        &self,
+        launch_path: &str,
+        config_path: &str,
+        launch: &thala_domain::job::LaunchRecord,
+    ) -> Result<std::process::Child, thala_daemon::platform::LaunchError> {
+        let config = thala_daemon::config::load_config(config_path)
+            .map_err(|error| thala_daemon::platform::LaunchError::Spawn(error.to_string()))?;
+        thala_daemon::platform::unix::spawn_wrapper_with_executable(
+            Path::new(env!("CARGO_BIN_EXE_thala-daemon")),
+            launch_path,
+            config_path,
+            launch,
+            &config.inherited_env,
+        )
+    }
+
+    fn probe(&self, runtime: &thala_domain::job::RuntimeRecord) -> thala_domain::job::ProcessFacts {
+        thala_daemon::platform::unix::process_tree_port(Default::default()).probe(runtime)
+    }
+
+    fn nonce_process_exists(
+        &self,
+        nonce: &str,
+        launch: &thala_domain::job::LaunchRecord,
+    ) -> Option<bool> {
+        thala_daemon::platform::unix::process_tree_port(Default::default())
+            .nonce_process_exists(nonce, launch)
+    }
+
+    fn kill_tree(
+        &self,
+        runtime: &thala_domain::job::RuntimeRecord,
+        grace_secs: u64,
+    ) -> Result<(), thala_daemon::platform::LaunchError> {
+        thala_daemon::platform::unix::process_tree_port(Default::default())
+            .kill_tree(runtime, grace_secs)
+    }
+
+    fn kill_by_nonce(
+        &self,
+        launch: &thala_domain::job::LaunchRecord,
+        grace_secs: u64,
+    ) -> Result<(), thala_daemon::platform::LaunchError> {
+        thala_daemon::platform::unix::process_tree_port(Default::default())
+            .kill_by_nonce(launch, grace_secs)
+    }
+}
+
+// F-MQ7 regression: a wrapper remains alive between runtime publication and harness launch,
+// even though it has no child yet and has not published a terminal record.
+#[test]
+fn e0_wrapper_without_harness_child_remains_alive_until_completion() {
+    let runtime = common::TestRuntime::new().unwrap();
+    let mut config = common::cli::config(&runtime).unwrap();
+    let pause = runtime.root.path().join("wrapper-pause");
+    config.inherited_env.insert(
+        "THALA_TEST_PAUSE_AT".into(),
+        "wrapper_after_runtime_json".into(),
+    );
+    config.inherited_env.insert(
+        "THALA_TEST_PAUSE_DIR".into(),
+        pause.to_string_lossy().into_owned(),
+    );
+    let launch = common::gate_launch(&runtime, "true");
+    let runtime_dir = Path::new(&config.paths.runtime_root).join("e0-wrapper");
+    let launch_path = common::write_launch(&runtime_dir, &launch).unwrap();
+    let config_path = common::cli::write_config(&runtime, &config).unwrap();
+    let process_tree = E0ProcessTree;
+    let mut child = process_tree
+        .spawn_wrapper(
+            launch_path.to_str().unwrap(),
+            config_path.to_str().unwrap(),
+            &launch,
+        )
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !pause.join("wrapper_after_runtime_json.paused").is_file() {
+        let status = child.try_wait().unwrap();
+        if status.is_some() || Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "wrapper did not reach completion handshake: {status:?}; {}",
+                e0_logs(Path::new(&config.paths.runtime_root))
+            );
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let record: thala_domain::job::RuntimeRecord =
+        thala_daemon::envelope_io::read_json(runtime_dir.join("runtime.json")).unwrap();
+    let observed = process_tree.probe(&record);
+    assert_eq!(observed.tree_member_count, Some(0));
+    assert_eq!(observed.nonce_matches, Some(true));
+    assert!(!runtime_dir.join("terminal.json").exists());
+    assert!(child.try_wait().unwrap().is_none());
+    assert_eq!(
+        thala_domain::job::inspect_outcome(&observed),
+        thala_domain::job::InspectOutcome::Alive,
+        "a childless live wrapper must not become ProcessCrash: {observed:?}"
+    );
+    fs::write(pause.join("wrapper_after_runtime_json.release"), b"release").unwrap();
+    assert!(common::wait_for_child(child, Duration::from_secs(10))
+        .unwrap()
+        .success());
+    let terminal: thala_domain::job::TerminalRecord =
+        thala_daemon::envelope_io::read_json(runtime_dir.join("terminal.json")).unwrap();
+    assert_eq!(terminal.exit_code, Some(0));
+    assert!(terminal.failure_markers.is_empty());
+    assert_eq!(
+        thala_daemon::rediscover::inspect_runtime(&process_tree, &record),
+        thala_domain::job::InspectOutcome::Exited
+    );
+}
 
 // F-MQ7. Run on Linux with:
 // cargo test -p thala-daemon --features test-support --test m4_merge -- --nocapture
@@ -198,8 +321,10 @@ fn e0_development(with_daemon: bool) {
     };
     let core = (!with_daemon)
         .then(|| common::core_loop::spawn_core(&runtime, &config, &instance).unwrap());
-    let process_tree = common::cli::ProcessTree::new();
+    let process_tree = E0ProcessTree;
     let mut wrappers = Vec::new();
+    let mut completed_wrappers = BTreeSet::new();
+    let mut process_observations = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut approved = false;
     let mut last_phase = String::new();
@@ -207,7 +332,8 @@ fn e0_development(with_daemon: bool) {
         if let Some(daemon) = daemon.as_mut() {
             assert!(
                 daemon.try_wait().unwrap().is_none(),
-                "daemon stopped before Done"
+                "daemon stopped before Done: {}",
+                common::daemon::stderr_text(daemon)
             );
         } else {
             let mut doctor = Vec::new();
@@ -226,7 +352,11 @@ fn e0_development(with_daemon: bool) {
                 eprintln!("E0 launch: {doctor:?}");
             }
             for wrapper in &mut wrappers {
-                let _ = wrapper.try_wait().unwrap();
+                if let Some(status) = wrapper.try_wait().unwrap() {
+                    if completed_wrappers.insert(wrapper.id()) {
+                        process_observations.push(format!("wrapper pid={} {status}", wrapper.id()));
+                    }
+                }
             }
             for job in thala_store::facts::load_launched_jobs_awaiting_exit(&connection).unwrap() {
                 let path = Path::new(&config.paths.runtime_root).join(format!(
@@ -234,11 +364,16 @@ fn e0_development(with_daemon: bool) {
                     job.r#ref.job, job.r#ref.attempt
                 ));
                 if let Ok(runtime) =
-                    thala_daemon::envelope_io::read_json::<thala_domain::job::RuntimeRecord>(path)
+                    thala_daemon::envelope_io::read_json::<thala_domain::job::RuntimeRecord>(&path)
                 {
+                    // Wait for the actual child exit, then confirm its entire tree is gone.
+                    // Neither a missing terminal nor an elapsed polling interval proves completion.
+                    if !completed_wrappers.contains(&(runtime.envelope.pid as u32)) {
+                        continue;
+                    }
                     let outcome =
                         thala_daemon::rediscover::inspect_runtime(&process_tree, &runtime);
-                    thala_daemon::rediscover::record_confirmed_exit(
+                    let recorded = thala_daemon::rediscover::record_confirmed_exit(
                         &connection,
                         &job.r#ref,
                         &runtime,
@@ -246,6 +381,14 @@ fn e0_development(with_daemon: bool) {
                         "tree_exited",
                     )
                     .unwrap();
+                    if recorded {
+                        process_observations.push(format!(
+                            "{}@{}: inspect={outcome:?}; terminal_present={}",
+                            job.r#ref.job,
+                            job.r#ref.attempt,
+                            path.with_file_name("terminal.json").is_file()
+                        ));
+                    }
                 }
             }
             // The daemon performs this sweep every iteration, including before Close:
@@ -294,15 +437,17 @@ fn e0_development(with_daemon: bool) {
                 .pending_results
                 .iter()
                 .all(|result| !matches!(result.outcome, thala_domain::job::JobOutcome::Failed(_))),
-            "E0 job failed: failed={:?}; logs={}; core={:?}",
+            "E0 job failed: failed={:?}; process_observations={process_observations:?}; exits={:?}; logs={}; core={:?}; daemon={:?}",
             facts
                 .pending_results
                 .iter()
                 .filter(|result| matches!(result.outcome, thala_domain::job::JobOutcome::Failed(_)))
                 .map(|result| (&result.binding.job, &result.outcome))
                 .collect::<Vec<_>>(),
+            thala_store::facts::load_process_tree_exits(&connection, &submit.claim).unwrap(),
             e0_logs(Path::new(&config.paths.runtime_root)),
-            core.as_ref().map(|core| core.stderr_diagnostics())
+            core.as_ref().map(|core| core.stderr_diagnostics()),
+            daemon.as_ref().map(|daemon| common::daemon::stderr_text(daemon))
         );
         if facts.claim.closure.is_some() {
             break;
@@ -350,11 +495,13 @@ fn e0_development(with_daemon: bool) {
         }
         assert!(
             Instant::now() < deadline,
-            "E0 did not reach Done; view={:?}; refusals={:?}; logs={}; core={:?}",
+            "E0 did not reach Done; view={:?}; refusals={:?}; process_observations={process_observations:?}; exits={:?}; logs={}; core={:?}; daemon={:?}",
             thala_store::facts::load_derived_view(&connection, &submit.claim).unwrap(),
             thala_store::facts::load_launch_refusals(&connection, &submit.claim).unwrap(),
+            thala_store::facts::load_process_tree_exits(&connection, &submit.claim).unwrap(),
             e0_logs(Path::new(&config.paths.runtime_root)),
-            core.as_ref().map(|core| core.stderr_diagnostics())
+            core.as_ref().map(|core| core.stderr_diagnostics()),
+            daemon.as_ref().map(|daemon| common::daemon::stderr_text(daemon))
         );
         thread::sleep(Duration::from_millis(25));
     }
@@ -456,7 +603,17 @@ fn e0_logs(runtime_root: &Path) -> String {
             for file in files.flatten() {
                 if matches!(
                     file.file_name().to_str(),
-                    Some("stdout.log" | "stderr.log" | "wrapper.stderr.log" | "terminal.json")
+                    Some(
+                        "stdout.log"
+                            | "stderr.log"
+                            | "wrapper.stderr.log"
+                            | "wrapper.stdout.log"
+                            | "wrapper.child.diag.log"
+                            | "terminal.json"
+                            | "launch.json"
+                            | "runtime.json"
+                            | "gate-run-result.json"
+                    )
                 ) {
                     logs.push_str(&format!(
                         "{}: {}\n",

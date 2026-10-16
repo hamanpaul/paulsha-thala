@@ -25,7 +25,7 @@ pub(crate) fn run(
     let connection = thala_store::connection::open_checked(
         Path::new(&config.paths.state_db),
         &crate::cli::current_schema_range(),
-        true,
+        false,
     )
     .map_err(|_| CliError::Store)?;
     let pending = thala_store::facts::load_forge_refresh_requests(&connection, true)
@@ -71,5 +71,63 @@ mod tests {
             render_status(None, 0),
             "forge: disabled\npending requests: 0"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn forge_status_opens_an_existing_database_read_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use super::{run, ForgeArgs};
+
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("state.db");
+        drop(thala_store::connection::open_for_migration(&database, None, None).unwrap());
+        let mut permissions = std::fs::metadata(&database).unwrap().permissions();
+        permissions.set_mode(0o400);
+        std::fs::set_permissions(&database, permissions).unwrap();
+        let config: crate::config::DaemonConfig = serde_json::from_value(serde_json::json!({
+            "paths": {
+                "state_dir": directory.path(),
+                "state_db": database,
+                "runtime_root": "/tmp/runtime",
+                "worktree_root": "/tmp/worktree",
+                "isolation_root": "/tmp/isolation",
+                "job_home_root": "/tmp/home",
+                "skill_mount_root": "/tmp/skill-mount",
+                "skills_root": "/tmp/skills",
+                "skill_cache_root": "/tmp/skill-cache",
+                "credential_source_home": "/tmp/credentials",
+                "monitor_endpoint": "/tmp/monitor.sock"
+            },
+            "repo_dir": "/tmp/repo",
+            "harness_tables": [],
+            "harness_executables": {},
+            "persona_uids": {},
+            "core_uid": null,
+            "same_uid_execution_enabled": true,
+            "discovery_concurrency": 1,
+            "launch_quota_max_age_secs": 1,
+            "job_timeout_secs": {},
+            "gate_timeout_secs": 1,
+            "straggler_grace_secs": 1,
+            "kill_grace_secs": 1,
+            "retention_secs": 1,
+            "tick_interval_ms": 1,
+            "worktree_capacity": 1,
+            "job_git_identity": ["test", "test@example.invalid"],
+            "powershell_bin": "pwsh",
+            "inherited_env": {},
+            "toolchain_executables": {},
+            "forge": {
+                "repo_slug": "example/thala",
+                "token_file": "forge/token",
+                "hourly_request_limit": 5,
+                "periodic_secs": 600
+            }
+        }))
+        .unwrap();
+
+        assert!(run(&ForgeArgs {}, &config, &Default::default()).is_ok());
     }
 }

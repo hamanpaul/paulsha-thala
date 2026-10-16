@@ -3439,6 +3439,54 @@ pub fn load_forge_etag(
     .transpose()
 }
 
+/// Load every remembered forge ETag so the daemon can schedule bounded periodic refreshes.
+pub fn load_forge_etags(
+    connection: &Connection,
+) -> Result<Vec<thala_domain::forge::ForgeEtagRecord>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT object_key, etag, last_response, fetched_unix FROM forge_etags ORDER BY object_key",
+    )?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.into_iter()
+        .map(|(key, etag, response, fetched)| {
+            Ok(thala_domain::forge::ForgeEtagRecord {
+                key: thala_domain::forge::ForgeObjectKey(key),
+                etag,
+                last_response: decode(&response)?,
+                fetched_unix: u64::try_from(fetched)
+                    .map_err(|_| StoreError::InvalidData("forge fetched time 為負值".into()))?,
+            })
+        })
+        .collect()
+}
+
+/// Whether an ETag's linked snapshot still decodes and satisfies its immutable identity.
+/// A stale ETag with no valid body is never safe for an `If-None-Match` request.
+pub fn forge_etag_has_valid_snapshot(
+    connection: &Connection,
+    key: &thala_domain::forge::ForgeObjectKey,
+) -> Result<bool, StoreError> {
+    let snapshot_id: Option<Option<String>> = connection
+        .query_row(
+            "SELECT snapshot_id FROM forge_etags WHERE object_key = ?1",
+            [key.0.as_str()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(snapshot_id
+        .flatten()
+        .is_some_and(|id| load_snapshot(connection, &SnapshotId::from(id)).is_ok()))
+}
+
 /// Load pending forge refresh requests in FIFO order.
 pub fn load_forge_refresh_requests(
     connection: &Connection,

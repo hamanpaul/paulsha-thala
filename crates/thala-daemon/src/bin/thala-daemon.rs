@@ -378,6 +378,11 @@ fn run_daemon() -> io::Result<()> {
         Err(detail) => discovery_refusal = Some(discovery_unavailable_entry(&detail)),
     }
     startup_doctor_entries.extend(discovery_refusal.iter().cloned());
+    startup_doctor_entries.extend(thala_daemon::github::doctor_entry(
+        &connection,
+        &config,
+        unix_now(),
+    ));
     write_daemon_doctor(
         &config.paths.state_dir,
         &startup_doctor_entries,
@@ -610,6 +615,11 @@ fn run_daemon() -> io::Result<()> {
             }
         }
         doctor_entries.extend(discovery_refusal.iter().cloned());
+        doctor_entries.extend(thala_daemon::github::doctor_entry(
+            &connection,
+            &config,
+            unix_now(),
+        ));
         write_daemon_doctor(
             &config.paths.state_dir,
             &doctor_entries,
@@ -618,7 +628,7 @@ fn run_daemon() -> io::Result<()> {
         if shutdown_requested() {
             break;
         }
-        thala_daemon::schedule::tick(&connection)?;
+        thala_daemon::schedule::tick(&connection, &config)?;
         thala_daemon::release::process_requests(&connection)?;
         thread::sleep(deadlines.loop_interval);
     }

@@ -7,9 +7,11 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use thala_domain::forge::{
-    ForgeEtagRecord, ForgeObjectKey, ForgeRefreshVerdict, ForgeResponseKind,
+    ForgeObjectKey, ForgeRefreshIntent, ForgeRefreshReason, ForgeRefreshVerdict, ForgeResponseKind,
 };
 use thala_domain::ids::Seq;
 use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
@@ -40,6 +42,9 @@ pub enum ForgeError {
 }
 
 const FORGE_WINDOW_SECS: u64 = 3_600;
+const FORGE_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+const DEPENDENCY_REFRESH_SECS: u64 = 3_600;
+const DEPENDENCY_REFRESH_RETENTION_SECS: u64 = 24 * 3_600;
 
 struct GhCli {
     executable: PathBuf,
@@ -49,6 +54,7 @@ struct GhCli {
     fixture_environment: BTreeMap<OsString, OsString>,
     #[cfg(unix)]
     forge_uid: Option<(u32, u32)>,
+    timeout: Duration,
 }
 
 impl GhCli {
@@ -69,6 +75,7 @@ impl GhCli {
             fixture_environment: fake_gh_environment(&config.inherited_env),
             #[cfg(unix)]
             forge_uid: Some(forge_uid),
+            timeout: FORGE_COMMAND_TIMEOUT,
         })
     }
 
@@ -86,6 +93,7 @@ impl GhCli {
             fixture_environment,
             #[cfg(unix)]
             forge_uid: None,
+            timeout: FORGE_COMMAND_TIMEOUT,
         }
     }
 
@@ -122,11 +130,38 @@ impl ForgePort for GhCli {
         key: &ForgeObjectKey,
         etag: Option<&str>,
     ) -> Result<ForgeFetchRecord, ForgeError> {
-        let output = self
-            .command_for(key, etag)?
-            .output()
-            .map_err(|error| ForgeError::Spawn(error.to_string()))?;
+        let output = self.output_with_timeout(self.command_for(key, etag)?)?;
         parse_gh_response(key, &output.stdout, output.status.success())
+    }
+}
+
+impl GhCli {
+    fn output_with_timeout(
+        &self,
+        mut command: Command,
+    ) -> Result<std::process::Output, ForgeError> {
+        let mut child = command
+            .spawn()
+            .map_err(|error| ForgeError::Spawn(error.to_string()))?;
+        let deadline = Instant::now() + self.timeout;
+        loop {
+            match child
+                .try_wait()
+                .map_err(|error| ForgeError::Spawn(error.to_string()))?
+            {
+                Some(_) => {
+                    return child
+                        .wait_with_output()
+                        .map_err(|error| ForgeError::Spawn(error.to_string()));
+                }
+                None if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(ForgeError::Timeout);
+                }
+                None => thread::sleep(Duration::from_millis(10)),
+            }
+        }
     }
 }
 
@@ -142,28 +177,97 @@ fn fake_gh_environment(inherited_env: &BTreeMap<String, String>) -> BTreeMap<OsS
         .collect()
 }
 
-/// Runs the configured `gh` port. The daemon schedule owner calls this once its config-aware tick
-/// signature is available; tests and container wiring can use this function directly meanwhile.
+/// Runs the configured `gh` port. Credential failures leave only forge-dependent claims pending.
 pub fn service_configured_pending(
     connection: &rusqlite::Connection,
     config: &DaemonConfig,
     now_unix: u64,
 ) -> io::Result<()> {
+    service_configured_pending_with_clock(connection, config, || now_unix)
+}
+
+fn service_configured_pending_with_clock<F>(
+    connection: &rusqlite::Connection,
+    config: &DaemonConfig,
+    now_unix: F,
+) -> io::Result<()>
+where
+    F: FnMut() -> u64,
+{
     let Some(access) = config.forge.as_ref() else {
         return Ok(());
     };
+    // A release switch holds all forge effects.  Do this before creating periodic intents too,
+    // so the hold cannot turn into a post-restore request backlog created by this daemon.
+    if !crate::gates::git_effects_open(connection)? {
+        return Ok(());
+    }
+    let mut now_unix = now_unix;
+    // Creating a durable periodic intent is deliberately independent from reading the token.
+    // A credential outage must be visible as a pending forge dependency plus ForgeDegraded,
+    // not silently disable the periodic provider refresh forever.
+    schedule_periodic_requests(connection, access, now_unix())?;
     let Ok(port) = GhCli::from_config(config, access) else {
         // A missing or invalid credential must not take the daemon down. The daemon's doctor
         // owner turns this condition into ForgeDegraded; until then, dependency requests remain
         // pending and unrelated work can continue.
         return Ok(());
     };
-    service_pending(connection, access, now_unix, &port)
+    service_pending_with_clock(connection, access, &port, now_unix)
 }
 
-/// 主迴圈經 `schedule::tick` 呼叫。WP0b：no-op。
-pub fn tick() -> io::Result<()> {
-    Ok(())
+/// Main daemon scheduling entry: it is intentionally the only route that spawns `gh`.
+pub fn tick(connection: &rusqlite::Connection, config: &DaemonConfig) -> io::Result<()> {
+    service_configured_pending_with_clock(connection, config, unix_now)
+}
+
+/// Return the current local reason why forge-dependent claims cannot make progress.
+/// This reads only configuration and SQLite; it never runs `gh`.
+pub fn doctor_entry(
+    connection: &rusqlite::Connection,
+    config: &DaemonConfig,
+    now_unix: u64,
+) -> Option<thala_domain::projection::DoctorEntry> {
+    let access = config.forge.as_ref()?;
+    let degraded = |detail: String| thala_domain::projection::DoctorEntry {
+        kind: thala_domain::projection::DoctorKind::ForgeDegraded,
+        claim: None,
+        job: None,
+        detail,
+    };
+    if let Err(error) = GhCli::from_config(config, access) {
+        return Some(degraded(format!("forge credential unavailable: {error}")));
+    }
+    let pending = match thala_store::facts::load_forge_refresh_requests(connection, true) {
+        Ok(pending) => pending,
+        Err(error) => return Some(degraded(format!("forge state unavailable: {error}"))),
+    };
+    if pending.is_empty() {
+        return None;
+    }
+    let budget = match thala_store::facts::load_external_api_budget(
+        connection,
+        now_unix,
+        access.hourly_request_limit,
+        FORGE_WINDOW_SECS,
+    ) {
+        Ok(budget) => budget,
+        Err(error) => return Some(degraded(format!("forge budget unavailable: {error}"))),
+    };
+    match thala_domain::forge::forge_refresh_verdict(&budget, now_unix) {
+        ForgeRefreshVerdict::BudgetExhausted { until_unix } => {
+            Some(thala_domain::projection::DoctorEntry {
+                kind: thala_domain::projection::DoctorKind::ForgeBudgetExhausted,
+                claim: None,
+                job: None,
+                detail: format!("forge request budget exhausted until {until_unix}"),
+            })
+        }
+        ForgeRefreshVerdict::Deferred { until_unix } => {
+            Some(degraded(format!("forge backoff until {until_unix}")))
+        }
+        ForgeRefreshVerdict::Allowed => None,
+    }
 }
 
 /// Service durable refresh intents with an injected forge port. The caller must pass a port whose
@@ -175,26 +279,65 @@ pub fn service_pending(
     now_unix: u64,
     port: &dyn ForgePort,
 ) -> io::Result<()> {
+    service_pending_with_clock(connection, access, port, || now_unix)
+}
+
+fn service_pending_with_clock<F>(
+    connection: &rusqlite::Connection,
+    access: &ForgeAccessRecord,
+    port: &dyn ForgePort,
+    mut now_unix: F,
+) -> io::Result<()>
+where
+    F: FnMut() -> u64,
+{
     let requests =
         thala_store::facts::load_forge_refresh_requests(connection, true).map_err(store_error)?;
     for request in requests {
+        let request_now = now_unix();
         match thala_store::write::reserve_forge_api_request(
             connection,
-            now_unix,
+            request_now,
             access.hourly_request_limit,
             FORGE_WINDOW_SECS,
         )
         .map_err(store_error)?
         {
             ForgeRefreshVerdict::Allowed => {
-                service_request(
+                let first = service_request(
                     connection,
                     &request.key,
                     request.requested_seq,
                     access,
-                    now_unix,
+                    request_now / FORGE_WINDOW_SECS * FORGE_WINDOW_SECS,
                     port,
+                    &mut now_unix,
                 )?;
+                if first == RequestDisposition::NeedsUnconditionalRetry {
+                    let retry_now = now_unix();
+                    match thala_store::write::reserve_forge_api_request(
+                        connection,
+                        retry_now,
+                        access.hourly_request_limit,
+                        FORGE_WINDOW_SECS,
+                    )
+                    .map_err(store_error)?
+                    {
+                        ForgeRefreshVerdict::Allowed => {
+                            service_request_without_condition(
+                                connection,
+                                &request.key,
+                                request.requested_seq,
+                                access,
+                                retry_now / FORGE_WINDOW_SECS * FORGE_WINDOW_SECS,
+                                port,
+                                &mut now_unix,
+                            )?;
+                        }
+                        ForgeRefreshVerdict::Deferred { .. }
+                        | ForgeRefreshVerdict::BudgetExhausted { .. } => break,
+                    }
+                }
             }
             ForgeRefreshVerdict::Deferred { .. } | ForgeRefreshVerdict::BudgetExhausted { .. } => {
                 // All remaining requests share this configured forge window/backoff. Leave them
@@ -206,19 +349,136 @@ pub fn service_pending(
     Ok(())
 }
 
-fn service_request(
+fn schedule_periodic_requests(
+    connection: &rusqlite::Connection,
+    access: &ForgeAccessRecord,
+    now_unix: u64,
+) -> io::Result<()> {
+    if access.periodic_secs == 0 {
+        return Ok(());
+    }
+    let records = thala_store::facts::load_forge_etags(connection).map_err(store_error)?;
+    let provider = ForgeObjectKey("provider:github".into());
+    let mut keys = records
+        .iter()
+        .filter(|record| record.key == provider)
+        .filter(|record| now_unix.saturating_sub(record.fetched_unix) >= access.periodic_secs)
+        .map(|record| record.key.clone())
+        .collect::<Vec<_>>();
+    if !records.iter().any(|record| record.key == provider) {
+        keys.push(provider);
+    }
+    // A successful dependency refresh is the only durable evidence available in this schema
+    // that a PR key was recently needed.  Revisit it hourly for 24 hours, but never sweep every
+    // historical PR key merely because the provider's much shorter cadence elapsed.
+    keys.extend(
+        records
+            .iter()
+            .filter(|record| {
+                record.key.0 != "provider:github"
+                    && now_unix.saturating_sub(record.fetched_unix) >= DEPENDENCY_REFRESH_SECS
+                    && now_unix.saturating_sub(record.fetched_unix)
+                        <= DEPENDENCY_REFRESH_RETENTION_SECS
+            })
+            .map(|record| record.key.clone()),
+    );
+    for key in keys {
+        thala_store::write::request_forge_refresh(
+            connection,
+            &ForgeRefreshIntent {
+                key,
+                reason: ForgeRefreshReason::Periodic,
+                claim: None,
+                requested_seq: Seq(0),
+            },
+        )
+        .map_err(store_error)?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RequestDisposition {
+    Finished,
+    NeedsUnconditionalRetry,
+}
+
+fn service_request<F>(
     connection: &rusqlite::Connection,
     key: &ForgeObjectKey,
     requested_seq: Seq,
     access: &ForgeAccessRecord,
-    now_unix: u64,
+    request_window_start_unix: u64,
     port: &dyn ForgePort,
-) -> io::Result<()> {
+    now_unix: &mut F,
+) -> io::Result<RequestDisposition>
+where
+    F: FnMut() -> u64,
+{
+    service_request_inner(
+        connection,
+        key,
+        requested_seq,
+        access,
+        request_window_start_unix,
+        port,
+        false,
+        now_unix,
+    )
+}
+
+fn service_request_without_condition<F>(
+    connection: &rusqlite::Connection,
+    key: &ForgeObjectKey,
+    requested_seq: Seq,
+    access: &ForgeAccessRecord,
+    request_window_start_unix: u64,
+    port: &dyn ForgePort,
+    now_unix: &mut F,
+) -> io::Result<RequestDisposition>
+where
+    F: FnMut() -> u64,
+{
+    service_request_inner(
+        connection,
+        key,
+        requested_seq,
+        access,
+        request_window_start_unix,
+        port,
+        true,
+        now_unix,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn service_request_inner<F>(
+    connection: &rusqlite::Connection,
+    key: &ForgeObjectKey,
+    requested_seq: Seq,
+    access: &ForgeAccessRecord,
+    request_window_start_unix: u64,
+    port: &dyn ForgePort,
+    force_unconditional: bool,
+    now_unix: &mut F,
+) -> io::Result<RequestDisposition>
+where
+    F: FnMut() -> u64,
+{
     let previous = thala_store::facts::load_forge_etag(connection, key).map_err(store_error)?;
+    let has_snapshot = !force_unconditional
+        && thala_store::facts::forge_etag_has_valid_snapshot(connection, key)
+            .map_err(store_error)?;
     let fetched = port.fetch(
         key,
-        previous.as_ref().and_then(|record| record.etag.as_deref()),
+        has_snapshot
+            .then(|| previous.as_ref().and_then(|record| record.etag.as_deref()))
+            .flatten(),
     );
+    // The completion time belongs after the external call.  It feeds Retry-After/backoff and
+    // the response window accounting, so using the reservation time here would shorten a slow
+    // response's backoff and misattribute requests that cross a wall-clock window.
+    let completed_unix = now_unix();
     let (mut response, response_etag, body) = match fetched {
         Ok(record) => (record.response, record.etag, record.body),
         Err(_) => (ForgeResponseKind::Transport, None, None),
@@ -226,10 +486,7 @@ fn service_request(
 
     let snapshot = if matches!(response, ForgeResponseKind::Fresh) {
         match body.and_then(|body| validated_snapshot(body, requested_seq)) {
-            Some(snapshot) => {
-                thala_store::write::insert_snapshot(connection, &snapshot).map_err(store_error)?;
-                Some(snapshot.id)
-            }
+            Some(snapshot) => Some(snapshot),
             None => {
                 response = ForgeResponseKind::Malformed;
                 None
@@ -238,47 +495,45 @@ fn service_request(
     } else {
         None
     };
-    let etag = if matches!(response, ForgeResponseKind::NotModified) {
-        previous.and_then(|record| record.etag)
-    } else {
-        response_etag
+    // A conditional ETag is usable only when it names a snapshot that was actually persisted.
+    // In particular, a syntactically bad 200 body must not turn its ETag into a permanent 304
+    // loop with no observation for the claim to consume.  A later transient failure must not
+    // erase an already valid cache: it has not supplied a replacement observation.
+    let preserve_cached_snapshot = has_snapshot
+        && matches!(
+            response,
+            ForgeResponseKind::NotModified
+                | ForgeResponseKind::Forbidden { .. }
+                | ForgeResponseKind::TooManyRequests { .. }
+                | ForgeResponseKind::Malformed
+                | ForgeResponseKind::Transport
+        );
+    let etag = match response {
+        ForgeResponseKind::Fresh if snapshot.is_some() => response_etag,
+        _ if preserve_cached_snapshot => previous.and_then(|record| record.etag),
+        _ => None,
     };
-    let window_start = now_unix / FORGE_WINDOW_SECS * FORGE_WINDOW_SECS;
-    thala_store::write::record_forge_api_response(
+    let needs_unconditional_retry =
+        matches!(response, ForgeResponseKind::NotModified) && !has_snapshot;
+    thala_store::write::record_forge_response(
         connection,
-        window_start,
-        now_unix,
+        key,
+        requested_seq,
+        request_window_start_unix,
+        completed_unix,
         access.hourly_request_limit,
         FORGE_WINDOW_SECS,
         &response,
-    )
-    .map_err(store_error)?;
-    thala_store::write::record_forge_etag(
-        connection,
-        &ForgeEtagRecord {
-            key: key.clone(),
-            etag,
-            last_response: response.clone(),
-            fetched_unix: now_unix,
-        },
+        etag.as_deref(),
         snapshot.as_ref(),
+        preserve_cached_snapshot,
     )
     .map_err(store_error)?;
-    if !matches!(
-        response,
-        ForgeResponseKind::Transport
-            | ForgeResponseKind::Forbidden { .. }
-            | ForgeResponseKind::TooManyRequests { .. }
-    ) {
-        thala_store::write::serve_forge_refresh(
-            connection,
-            key,
-            requested_seq,
-            response_name(&response),
-        )
-        .map_err(store_error)?;
-    }
-    Ok(())
+    Ok(if needs_unconditional_retry {
+        RequestDisposition::NeedsUnconditionalRetry
+    } else {
+        RequestDisposition::Finished
+    })
 }
 
 fn validated_snapshot(body: SnapshotBody, observed_seq: Seq) -> Option<Snapshot> {
@@ -290,20 +545,14 @@ fn validated_snapshot(body: SnapshotBody, observed_seq: Seq) -> Option<Snapshot>
     Snapshot::new(kind, observed_seq, body).ok()
 }
 
-fn response_name(response: &ForgeResponseKind) -> &'static str {
-    match response {
-        ForgeResponseKind::Fresh => "fresh",
-        ForgeResponseKind::NotModified => "not_modified",
-        ForgeResponseKind::Forbidden { .. } => "forbidden",
-        ForgeResponseKind::TooManyRequests { .. } => "too_many_requests",
-        ForgeResponseKind::NotFound => "not_found",
-        ForgeResponseKind::Malformed => "malformed",
-        ForgeResponseKind::Transport => "transport",
-    }
-}
-
 fn store_error(error: impl std::fmt::Display) -> io::Error {
     io::Error::other(error.to_string())
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
 }
 
 fn read_token(root: &Path, token_file: &str) -> Result<String, ForgeError> {
@@ -461,7 +710,8 @@ mod tests {
     use std::sync::Mutex;
 
     use thala_domain::forge::{
-        ForgeObjectKey, ForgeRefreshIntent, ForgeRefreshReason, ForgeResponseKind,
+        ForgeEtagRecord, ForgeObjectKey, ForgeRefreshIntent, ForgeRefreshReason,
+        ForgeRefreshVerdict, ForgeResponseKind,
     };
     use thala_domain::ids::Seq;
     use thala_domain::snapshot::SnapshotBody;
@@ -728,6 +978,309 @@ mod tests {
         );
     }
 
+    #[test]
+    fn x8_malformed_response_does_not_poison_the_next_conditional_refresh() {
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let key = ForgeObjectKey("provider:github".into());
+        request(&connection, &key.0);
+        let port = ScriptedForgePort::new([
+            ForgeFetchRecord {
+                response: ForgeResponseKind::Malformed,
+                etag: Some("bad-etag".into()),
+                body: None,
+            },
+            ForgeFetchRecord {
+                response: ForgeResponseKind::Fresh,
+                etag: Some("good-etag".into()),
+                body: Some(SnapshotBody::ProviderStatus {
+                    provider: "github".into(),
+                    healthy: true,
+                }),
+            },
+        ]);
+
+        service_pending(&connection, &access(3), 10, &port).unwrap();
+        request(&connection, &key.0);
+        service_pending(&connection, &access(3), 70, &port).unwrap();
+
+        assert_eq!(
+            port.seen_etags.lock().unwrap().as_slice(),
+            &[None, None],
+            "a malformed body has no valid cached snapshot, so its ETag must never become conditional state"
+        );
+        let etag = thala_store::facts::load_forge_etag(&connection, &key)
+            .unwrap()
+            .expect("the valid retry writes a conditional state");
+        assert_eq!(etag.etag.as_deref(), Some("good-etag"));
+    }
+
+    #[test]
+    fn x8_transient_response_preserves_an_existing_conditional_cache() {
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let key = ForgeObjectKey("provider:github".into());
+        request(&connection, &key.0);
+        let port = ScriptedForgePort::new([
+            ForgeFetchRecord {
+                response: ForgeResponseKind::Fresh,
+                etag: Some("etag-one".into()),
+                body: Some(SnapshotBody::ProviderStatus {
+                    provider: "github".into(),
+                    healthy: true,
+                }),
+            },
+            ForgeFetchRecord {
+                response: ForgeResponseKind::Transport,
+                etag: None,
+                body: None,
+            },
+        ]);
+
+        service_pending(&connection, &access(5), 10, &port).unwrap();
+        request(&connection, &key.0);
+        service_pending(&connection, &access(5), 100, &port).unwrap();
+
+        assert_eq!(
+            port.seen_etags.lock().unwrap().as_slice(),
+            &[None, Some("etag-one".into())]
+        );
+        assert_eq!(
+            thala_store::facts::load_forge_etag(&connection, &key)
+                .unwrap()
+                .unwrap()
+                .etag
+                .as_deref(),
+            Some("etag-one"),
+            "a failed refresh must retain the only valid ETag/snapshot pair"
+        );
+        assert!(thala_store::facts::forge_etag_has_valid_snapshot(&connection, &key).unwrap());
+    }
+
+    #[test]
+    fn x8_304_without_a_valid_snapshot_retries_unconditionally() {
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let key = ForgeObjectKey("provider:github".into());
+        // This represents a pre-existing corrupt or incomplete cache row.  It must never be
+        // trusted merely because it carries an ETag.
+        thala_store::write::record_forge_etag(
+            &connection,
+            &ForgeEtagRecord {
+                key: key.clone(),
+                etag: Some("stale-etag".into()),
+                last_response: ForgeResponseKind::Fresh,
+                fetched_unix: 1,
+            },
+            None,
+        )
+        .unwrap();
+        request(&connection, &key.0);
+        let port = ScriptedForgePort::new([
+            ForgeFetchRecord {
+                response: ForgeResponseKind::NotModified,
+                etag: None,
+                body: None,
+            },
+            ForgeFetchRecord {
+                response: ForgeResponseKind::Fresh,
+                etag: Some("fresh-etag".into()),
+                body: Some(SnapshotBody::ProviderStatus {
+                    provider: "github".into(),
+                    healthy: true,
+                }),
+            },
+        ]);
+
+        service_pending(&connection, &access(3), 10, &port).unwrap();
+
+        assert_eq!(
+            port.seen_etags.lock().unwrap().as_slice(),
+            &[None, None],
+            "an invalid cached snapshot cannot produce an If-None-Match request"
+        );
+        assert!(
+            thala_store::facts::load_forge_refresh_requests(&connection, true)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            thala_store::facts::load_forge_etag(&connection, &key)
+                .unwrap()
+                .unwrap()
+                .etag
+                .as_deref(),
+            Some("fresh-etag")
+        );
+    }
+
+    #[test]
+    fn x8_periodic_refreshes_provider_and_only_recent_dependency_keys() {
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let provider = ForgeObjectKey("provider:github".into());
+        let recent_pr = ForgeObjectKey("pr:example/thala#42".into());
+        for key in [&provider, &recent_pr] {
+            thala_store::write::record_forge_etag(
+                &connection,
+                &ForgeEtagRecord {
+                    key: key.clone(),
+                    etag: None,
+                    last_response: ForgeResponseKind::Fresh,
+                    fetched_unix: 0,
+                },
+                None,
+            )
+            .unwrap();
+        }
+
+        super::schedule_periodic_requests(&connection, &access(600), 601).unwrap();
+        let keys = thala_store::facts::load_forge_refresh_requests(&connection, true)
+            .unwrap()
+            .into_iter()
+            .map(|intent| intent.key)
+            .collect::<Vec<_>>();
+        assert_eq!(keys, vec![provider.clone()]);
+        thala_store::write::serve_forge_refresh(&connection, &provider, Seq(1), "test").unwrap();
+
+        super::schedule_periodic_requests(&connection, &access(600), 3_600).unwrap();
+        let keys = thala_store::facts::load_forge_refresh_requests(&connection, true)
+            .unwrap()
+            .into_iter()
+            .map(|intent| intent.key)
+            .collect::<Vec<_>>();
+        assert_eq!(keys, vec![provider.clone(), recent_pr.clone()]);
+        for key in [&provider, &recent_pr] {
+            thala_store::write::serve_forge_refresh(&connection, key, Seq(2), "test").unwrap();
+        }
+
+        super::schedule_periodic_requests(&connection, &access(600), 86_401).unwrap();
+        let keys = thala_store::facts::load_forge_refresh_requests(&connection, true)
+            .unwrap()
+            .into_iter()
+            .map(|intent| intent.key)
+            .collect::<Vec<_>>();
+        assert_eq!(keys, vec![provider]);
+    }
+
+    #[test]
+    fn x8_forge_response_commit_is_atomic_and_replay_safe() {
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let key = ForgeObjectKey("provider:github".into());
+        request(&connection, &key.0);
+        let request = thala_store::facts::load_forge_refresh_requests(&connection, true)
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(
+            thala_store::write::reserve_forge_api_request(&connection, 5, 3, 3_600).unwrap(),
+            ForgeRefreshVerdict::Allowed
+        );
+        let snapshot = thala_domain::snapshot::Snapshot::new(
+            thala_domain::snapshot::SnapshotKind::ProviderStatus,
+            request.requested_seq,
+            SnapshotBody::ProviderStatus {
+                provider: "github".into(),
+                healthy: true,
+            },
+        )
+        .unwrap();
+
+        for _ in 0..2 {
+            thala_store::write::record_forge_response(
+                &connection,
+                &key,
+                request.requested_seq,
+                0,
+                6,
+                3,
+                3_600,
+                &ForgeResponseKind::Fresh,
+                Some("etag-one"),
+                Some(&snapshot),
+                false,
+            )
+            .unwrap();
+        }
+
+        assert_eq!(
+            connection
+                .query_row("SELECT count(*) FROM snapshots", [], |row| row.get::<_, u64>(0))
+                .unwrap(),
+            1,
+            "a restart after the snapshot write must replay the response rather than violate snapshot_id uniqueness"
+        );
+        assert!(
+            thala_store::facts::load_forge_refresh_requests(&connection, true)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            thala_store::facts::load_forge_etag(&connection, &key)
+                .unwrap()
+                .unwrap()
+                .etag
+                .as_deref(),
+            Some("etag-one")
+        );
+    }
+
+    #[test]
+    fn x8_each_spawn_uses_its_own_window_and_completion_time() {
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        request(&connection, "provider:github-first");
+        request(&connection, "provider:github-second");
+        let port = ScriptedForgePort::new((0..2).map(|_| ForgeFetchRecord {
+            response: ForgeResponseKind::Fresh,
+            etag: None,
+            body: Some(SnapshotBody::ProviderStatus {
+                provider: "github".into(),
+                healthy: true,
+            }),
+        }));
+        let mut clock = [3_599, 3_601, 3_601, 3_603].into_iter();
+
+        super::service_pending_with_clock(&connection, &access(5), &port, || {
+            clock
+                .next()
+                .expect("one timestamp per reserve and completion")
+        })
+        .unwrap();
+
+        let windows = connection
+            .prepare("SELECT window_start_unix, requests FROM forge_api_windows ORDER BY window_start_unix")
+            .unwrap()
+            .query_map([], |row| Ok((row.get::<_, u64>(0)?, row.get::<_, u64>(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(windows, vec![(0, 1), (3_600, 1)]);
+    }
+
+    #[test]
+    fn x8_retry_after_is_measured_from_response_completion() {
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        request(&connection, "provider:github");
+        let port = ScriptedForgePort::new([ForgeFetchRecord {
+            response: ForgeResponseKind::TooManyRequests {
+                retry_after_secs: Some(120),
+                reset_unix: None,
+            },
+            etag: None,
+            body: None,
+        }]);
+        let mut clock = [10, 100].into_iter();
+
+        super::service_pending_with_clock(&connection, &access(5), &port, || {
+            clock.next().expect("reserve then completion timestamp")
+        })
+        .unwrap();
+
+        assert_eq!(
+            thala_store::facts::load_external_api_budget(&connection, 101, 5, 3_600)
+                .unwrap()
+                .backoff_until_unix,
+            Some(220),
+            "Retry-After starts when the response arrives, not before a slow gh call"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn x8_forge_port_refuses_to_run_without_a_dedicated_forge_uid() {
@@ -755,6 +1308,7 @@ mod tests {
         let mut config = configured_daemon(directory.path());
         let owner = std::fs::metadata(directory.path()).unwrap();
         config.forge_uid = Some((owner.uid(), owner.gid()));
+        config.forge.as_mut().unwrap().periodic_secs = 0;
         let connection = thala_store::connection::open_in_memory().unwrap();
         request(&connection, "pr:example/thala#42");
 
@@ -766,6 +1320,96 @@ mod tests {
                 .len(),
             1,
             "a missing token leaves only the dependent forge request pending"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn x8_release_switch_holds_periodic_forge_work() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = configured_daemon(directory.path());
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        thala_store::write::set_dispatch_gate(
+            &connection,
+            thala_domain::release::DispatchGateReason::ReleaseSwitch,
+            "fixture",
+            "hold forge effects",
+            true,
+        )
+        .unwrap();
+
+        service_configured_pending(&connection, &config, 55).unwrap();
+
+        assert!(
+            thala_store::facts::load_forge_refresh_requests(&connection, true)
+                .unwrap()
+                .is_empty(),
+            "ReleaseSwitch must suppress periodic intents as well as gh spawns"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn x8_doctor_reports_missing_token_and_budget_exhaustion() {
+        use std::os::unix::fs::MetadataExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = configured_daemon(directory.path());
+        let owner = std::fs::metadata(directory.path()).unwrap();
+        config.forge_uid = Some((owner.uid(), owner.gid()));
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        request(&connection, "provider:github");
+
+        assert!(matches!(
+            super::doctor_entry(&connection, &config, 10),
+            Some(thala_domain::projection::DoctorEntry {
+                kind: thala_domain::projection::DoctorKind::ForgeDegraded,
+                ..
+            })
+        ));
+
+        let token_directory = directory.path().join("forge");
+        std::fs::create_dir(&token_directory).unwrap();
+        std::fs::write(token_directory.join("token"), "unit-test-token").unwrap();
+        config.forge.as_mut().unwrap().hourly_request_limit = 1;
+        assert_eq!(
+            thala_store::write::reserve_forge_api_request(&connection, 10, 1, 3_600).unwrap(),
+            ForgeRefreshVerdict::Allowed
+        );
+        assert!(matches!(
+            super::doctor_entry(&connection, &config, 10),
+            Some(thala_domain::projection::DoctorEntry {
+                kind: thala_domain::projection::DoctorKind::ForgeBudgetExhausted,
+                ..
+            })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn x8_gh_timeout_kills_the_child_and_leaves_the_worker_recoverable() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+
+        use super::GhCli;
+
+        let directory = tempfile::tempdir().unwrap();
+        let script = directory.path().join("slow-gh");
+        std::fs::write(&script, "#!/bin/sh\n/bin/sleep 1\n").unwrap();
+        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions).unwrap();
+        let mut port = GhCli::for_test(script, "unit-test-token".into(), BTreeMap::new());
+        port.timeout = Duration::from_millis(25);
+
+        let started = Instant::now();
+        let error = port
+            .fetch(&ForgeObjectKey("provider:github".into()), None)
+            .unwrap_err();
+        assert!(matches!(error, ForgeError::Timeout));
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "the scheduler must recover from a stuck gh subprocess promptly"
         );
     }
 
@@ -916,14 +1560,33 @@ mod tests {
 
     #[test]
     fn x8_monitor_module_does_not_reference_forge_lint() {
+        for source in monitor_module_tree() {
+            assert!(
+                !monitor_references_forge(source),
+                "monitor status must use local SQLite rather than the forge worker"
+            );
+        }
         assert!(
-            !monitor_references_forge(include_str!("monitor/m4/forge.rs")),
-            "monitor status must use local SQLite rather than the forge worker"
+            monitor_references_forge("// monitor/server.rs\nuse crate::github::ForgePort;"),
+            "the lint has a concrete server-path forbidden-reference counterexample"
         );
-        assert!(
-            monitor_references_forge("use crate::github::ForgePort;"),
-            "the lint has a concrete forbidden-reference counterexample"
-        );
+    }
+
+    fn monitor_module_tree() -> [&'static str; 12] {
+        [
+            include_str!("monitor/mod.rs"),
+            include_str!("monitor/server.rs"),
+            include_str!("monitor/client.rs"),
+            include_str!("monitor/unix.rs"),
+            include_str!("monitor/windows.rs"),
+            include_str!("monitor/m4/mod.rs"),
+            include_str!("monitor/m4/api_budget.rs"),
+            include_str!("monitor/m4/disk.rs"),
+            include_str!("monitor/m4/gates.rs"),
+            include_str!("monitor/m4/refresh.rs"),
+            include_str!("monitor/m4/forge.rs"),
+            include_str!("monitor/m4/release.rs"),
+        ]
     }
 
     fn monitor_references_forge(source: &str) -> bool {

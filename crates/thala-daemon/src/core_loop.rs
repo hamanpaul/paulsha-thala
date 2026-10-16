@@ -737,6 +737,14 @@ fn process_claim(
         step.diagnostics,
         step.trace,
     );
+    if let Some(forge) = config.forge.as_ref() {
+        forge_intent::request_for_claim(
+            connection,
+            &facts,
+            &effective_step.trace,
+            &forge.repo_slug,
+        )?;
+    }
     let view =
         thala_domain::projection::derived_view_for(&effective_step, &facts, &facts.workflow, now);
     thala_store::write::persist_derived_view(connection, &view).map_err(store_error)?;
@@ -5460,7 +5468,6 @@ mod forge_intent {
     use thala_domain::ids::Seq;
     use thala_domain::next_step::DerivationTrace;
 
-    #[allow(dead_code)]
     pub(super) fn request_for_claim(
         connection: &thala_store::connection::Connection,
         facts: &ClaimFacts,

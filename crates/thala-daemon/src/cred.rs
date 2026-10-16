@@ -250,7 +250,7 @@ mod tests {
     }
 
     #[test]
-    fn s11_12_credential_source_removal_clears_tmpfs_cache() {
+    fn s11_12_periodic_discovery_reflects_credential_removal_without_launch() {
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("source");
         let cache = directory.path().join("cache");

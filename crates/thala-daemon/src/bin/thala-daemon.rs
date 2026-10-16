@@ -379,7 +379,10 @@ fn run_daemon() -> io::Result<()> {
                 .map(|table| table.harness)
                 .collect::<BTreeSet<_>>();
         }
-        Err(detail) => discovery_refusal = Some(discovery_unavailable_entry(&detail)),
+        Err(detail) => {
+            record_agent_discovery_error(&connection, &detail)?;
+            discovery_refusal = Some(discovery_unavailable_entry(&detail));
+        }
     }
     startup_doctor_entries.extend(discovery_refusal.iter().cloned());
     write_daemon_doctor(
@@ -616,6 +619,7 @@ fn run_daemon() -> io::Result<()> {
                     Err(detail) => {
                         // Refused: nothing is queued, so the next tick asks again.
                         pending_discovery.remove(&harness);
+                        record_agent_discovery_error(&connection, &detail)?;
                         discovery_refusal = Some(discovery_unavailable_entry(&detail));
                     }
                 }
@@ -646,6 +650,7 @@ fn run_daemon() -> io::Result<()> {
                 Ok(receiver) => discovery_receivers.push(receiver),
                 Err(detail) => {
                     pending_discovery.remove(&harness);
+                    record_agent_discovery_error(&connection, &detail)?;
                     discovery_refusal = Some(discovery_unavailable_entry(&detail));
                 }
             }
@@ -843,6 +848,19 @@ fn discovery_unavailable_entry(detail: &str) -> thala_domain::projection::Doctor
         job: None,
         detail: format!("盤點環境不可用：{detail}"),
     }
+}
+
+/// A refused queue is an attempted, but unsuccessful, agent refresh.  It must not look fresh
+/// merely because no discovery record was persisted; the next completed discovery clears this
+/// error in `persist_discovery`.
+fn record_agent_discovery_error(connection: &rusqlite::Connection, detail: &str) -> io::Result<()> {
+    thala_store::write::record_refresh_freshness(
+        connection,
+        thala_domain::release::RefreshKind::AgentDiscovery,
+        unix_now(),
+        Some(detail),
+    )
+    .map_err(store_io)
 }
 
 fn config_path_from_args() -> io::Result<PathBuf> {
@@ -1885,6 +1903,7 @@ fn persist_discovery(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
+    let now = unix_now();
     thala_store::write::persist_discovery_batch(
         connection,
         &SnapshotBody::AgentCapability {
@@ -1892,9 +1911,15 @@ fn persist_discovery(
             discovered,
         },
         None,
-        unix_now(),
+        now,
     )
-    .map(|_| ())
+    .map_err(store_io)?;
+    thala_store::write::record_refresh_freshness(
+        connection,
+        thala_domain::release::RefreshKind::AgentDiscovery,
+        now,
+        None,
+    )
     .map_err(store_io)?;
     Ok(())
 }

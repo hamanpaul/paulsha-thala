@@ -363,7 +363,13 @@ fn persist_core_discovery(
         None,
         now_unix,
     )
-    .map(|_| ())
+    .map_err(store_error)?;
+    thala_store::write::record_refresh_freshness(
+        connection,
+        thala_domain::release::RefreshKind::AgentDiscovery,
+        now_unix,
+        None,
+    )
     .map_err(store_error)?;
     Ok(())
 }

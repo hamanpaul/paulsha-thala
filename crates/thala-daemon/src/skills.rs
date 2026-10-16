@@ -1684,4 +1684,44 @@ mod periodic_scan_tests {
         let error = scan_skill_root(&root, &directory.path().join("cache"), Seq(8)).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn s9_6_updated_skill_next_job_new_digest_previous_job_reproducible() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("skills");
+        let cache = directory.path().join("cache");
+        let first = root.join("gen-1/reproducible-skill");
+        fs::create_dir_all(&first).unwrap();
+        fs::write(
+            first.join("SKILL.md"),
+            "---\nname: reproducible-skill\ndescription: first generation\n---\n",
+        )
+        .unwrap();
+        fs::write(root.join("gen-1/.complete"), b"first").unwrap();
+        symlink("gen-1", root.join("current")).unwrap();
+
+        let first_snapshot = scan_skill_root(&root, &cache, Seq(1)).unwrap();
+        let first_digest = first_snapshot.entries[0].digest;
+        assert!(cache.join(first_digest.to_string()).is_dir());
+
+        let second = root.join("gen-2/reproducible-skill");
+        fs::create_dir_all(&second).unwrap();
+        fs::write(
+            second.join("SKILL.md"),
+            "---\nname: reproducible-skill\ndescription: second generation\n---\n",
+        )
+        .unwrap();
+        fs::write(root.join("gen-2/.complete"), b"second").unwrap();
+        fs::remove_file(root.join("current")).unwrap();
+        symlink("gen-2", root.join("current")).unwrap();
+
+        let second_snapshot = scan_skill_root(&root, &cache, Seq(2)).unwrap();
+        let second_digest = second_snapshot.entries[0].digest;
+        assert_ne!(first_digest, second_digest);
+        assert!(cache.join(first_digest.to_string()).is_dir());
+        assert!(cache.join(second_digest.to_string()).is_dir());
+    }
 }

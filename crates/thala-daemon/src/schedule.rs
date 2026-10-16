@@ -25,6 +25,15 @@ struct ScheduleState {
 
 static SCHEDULE_STATE: OnceLock<Mutex<ScheduleState>> = OnceLock::new();
 
+/// Private extensibility boundary for daemon periodic work.  `DaemonConfig` owns all configured
+/// paths, while the connection and clock remain explicit inputs so future WP ticks can add their
+/// own work without adding another WP5-only public signature.
+struct TickContext<'a> {
+    connection: &'a Connection,
+    config: &'a DaemonConfig,
+    now_unix: u64,
+}
+
 /// Execute non-blocking periodic work and return harnesses that the daemon should queue through
 /// its existing discovery pool. The actual discovery never runs while this lock is held.
 pub fn tick(
@@ -43,15 +52,22 @@ pub fn tick(
     let mut state = state
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    tick_state(connection, config, now_unix, &mut state)
+    tick_state(
+        TickContext {
+            connection,
+            config,
+            now_unix,
+        },
+        &mut state,
+    )
 }
 
-fn tick_state(
-    connection: &Connection,
-    config: &DaemonConfig,
-    now_unix: u64,
-    state: &mut ScheduleState,
-) -> io::Result<Vec<HarnessKind>> {
+fn tick_state(context: TickContext<'_>, state: &mut ScheduleState) -> io::Result<Vec<HarnessKind>> {
+    let TickContext {
+        connection,
+        config,
+        now_unix,
+    } = context;
     let mut due = BTreeSet::new();
     let poll_due = state.last_credential_poll_unix.map_or(true, |previous| {
         now_unix.saturating_sub(previous) >= config.credential_poll_secs.max(1)
@@ -102,15 +118,8 @@ fn tick_state(
         state.last_discovery_unix = Some(now_unix);
         due.extend(config.harness_tables.iter().map(|table| table.harness));
     }
-    if !due.is_empty() {
-        thala_store::write::record_refresh_freshness(
-            connection,
-            RefreshKind::AgentDiscovery,
-            now_unix,
-            None,
-        )
-        .map_err(store_error)?;
-    }
+    // AgentDiscovery freshness is written by the persistence caller after its free commands
+    // complete.  Scheduling is not a successful observation.
     Ok(due.into_iter().collect())
 }
 
@@ -120,6 +129,7 @@ fn credential_fingerprint(root: &Path, include_contents: bool) -> io::Result<Dig
     if fs::symlink_metadata(root).is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
         return Ok(Digest::of(&vec![(
             "missing".to_owned(),
+            0_u64,
             0_u64,
             0_u64,
             None::<Digest>,
@@ -162,16 +172,29 @@ fn credential_fingerprint(root: &Path, include_contents: bool) -> io::Result<Dig
                 .map_or(0, |duration| {
                     duration.as_nanos().min(u128::from(u64::MAX)) as u64
                 });
+            let inode = inode(&metadata);
             let content = if include_contents && metadata.file_type().is_file() {
                 Some(Digest::of(&fs::read(&path)?))
             } else {
                 None
             };
-            records.push((relative, metadata.len(), modified, content));
+            records.push((relative, metadata.len(), modified, inode, content));
         }
     }
     records.sort();
     Ok(Digest::of(&records))
+}
+
+#[cfg(unix)]
+fn inode(metadata: &fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+
+    metadata.ino()
+}
+
+#[cfg(not(unix))]
+fn inode(_metadata: &fs::Metadata) -> u64 {
+    0
 }
 
 fn store_error(error: impl std::fmt::Display) -> io::Error {
@@ -184,14 +207,25 @@ mod tests {
 
     #[test]
     fn s11_12_credential_dir_rename_replace_detected() {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("source");
         fs::create_dir_all(&source).unwrap();
-        fs::write(source.join("codex.json"), b"first").unwrap();
-        let before = credential_fingerprint(&source, true).unwrap();
-        fs::rename(source.join("codex.json"), source.join("old.json")).unwrap();
-        fs::write(source.join("codex.json"), b"second").unwrap();
-        let after = credential_fingerprint(&source, true).unwrap();
+        let current = source.join("codex.json");
+        fs::write(&current, b"same-length").unwrap();
+        let before = credential_fingerprint(&source, false).unwrap();
+        #[cfg(unix)]
+        let before_inode = fs::metadata(&current).unwrap().ino();
+
+        let replacement = source.join("codex.next");
+        fs::write(&replacement, b"same-length").unwrap();
+        fs::rename(&replacement, &current).unwrap();
+
+        let after = credential_fingerprint(&source, false).unwrap();
+        #[cfg(unix)]
+        assert_ne!(before_inode, fs::metadata(&current).unwrap().ino());
         assert_ne!(before, after);
     }
 }

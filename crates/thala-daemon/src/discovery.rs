@@ -633,12 +633,17 @@ pub(crate) fn mechanically_observed_skills(
         let Ok(event) = serde_json::from_slice::<serde_json::Value>(line) else {
             continue;
         };
-        let read_path = match harness {
+        let read_paths = match harness {
             HarnessKind::Codex
                 if event.get("type").and_then(serde_json::Value::as_str)
                     == Some("command_execution") =>
             {
-                event.get("command").and_then(serde_json::Value::as_str)
+                event
+                    .get("command")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|command| codex_command_reads_skill(command, &targets))
+                    .into_iter()
+                    .collect::<Vec<_>>()
             }
             HarnessKind::Claude => event
                 .get("message")
@@ -646,16 +651,17 @@ pub(crate) fn mechanically_observed_skills(
                 .and_then(serde_json::Value::as_array)
                 .into_iter()
                 .flatten()
-                .find(|content| {
+                .filter(|content| {
                     content.get("type").and_then(serde_json::Value::as_str) == Some("tool_use")
                         && content.get("name").and_then(serde_json::Value::as_str) == Some("Read")
                 })
-                .and_then(|content| content.get("input"))
-                .and_then(|input| input.get("file_path"))
-                .and_then(serde_json::Value::as_str),
-            _ => None,
+                .filter_map(|content| content.get("input"))
+                .filter_map(|input| input.get("file_path"))
+                .filter_map(serde_json::Value::as_str)
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
         };
-        if let Some(read_path) = read_path {
+        for read_path in read_paths {
             for (target, name, _) in &targets {
                 if read_path == target
                     || (harness == HarnessKind::Codex && read_path.contains(target))
@@ -670,6 +676,23 @@ pub(crate) fn mechanically_observed_skills(
         .filter(|(name, _)| observed.contains(name))
         .cloned()
         .collect()
+}
+
+fn codex_command_reads_skill(command: &str, targets: &[(String, String, Digest)]) -> bool {
+    let Some(program) = command.split_whitespace().next() else {
+        return false;
+    };
+    let program = Path::new(program)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(program);
+    if !matches!(program, "cat" | "head" | "less" | "more" | "sed" | "tail") {
+        return false;
+    }
+    command
+        .split_whitespace()
+        .map(|argument| argument.trim_matches(['\'', '\"']))
+        .any(|argument| targets.iter().any(|(path, _, _)| argument == path))
 }
 
 fn push_unique_canonical_path(paths: &mut Vec<PathBuf>, candidate: PathBuf) {
@@ -2769,6 +2792,13 @@ mod tests {
             ),
             vec![("other".to_owned(), Digest::of(&"other"))]
         );
+        assert!(mechanically_observed_skills(
+            HarnessKind::Codex,
+            br#"{"type":"command_execution","command":"echo /skills/periodic-skill/SKILL.md"}"#,
+            Path::new("/skills"),
+            &materialized
+        )
+        .is_empty());
     }
 
     #[test]

@@ -67,14 +67,9 @@ struct TickContext<'a> {
     pending: &'a BTreeSet<HarnessKind>,
 }
 
-/// Execute non-blocking periodic work and return harnesses that the daemon should queue through
-/// its existing discovery pool. The actual discovery never runs while this lock is held.
-pub fn tick(
-    connection: &Connection,
-    config: &DaemonConfig,
-    now_unix: u64,
-    pending: &BTreeSet<HarnessKind>,
-) -> Vec<HarnessKind> {
+/// Keep the other work packages' runtime hooks on the daemon loop, including the forge drain
+/// before release request processing. WP5's I/O runs separately in its periodic worker.
+pub fn tick_runtime(connection: &Connection, config: &DaemonConfig) {
     if let Err(error) = crate::github::tick_background(config) {
         eprintln!("periodic GitHub refresh failed: {error}");
     }
@@ -93,7 +88,16 @@ pub fn tick(
     if let Err(error) = crate::uid_lease::tick(connection) {
         eprintln!("periodic UID lease reconciliation failed: {error}");
     }
+}
 
+/// Poll WP5 snapshot sources and return harnesses to queue through the discovery pool. This
+/// includes filesystem I/O and store writes, so the daemon calls it only from its WP5 worker.
+pub fn tick(
+    connection: &Connection,
+    config: &DaemonConfig,
+    now_unix: u64,
+    pending: &BTreeSet<HarnessKind>,
+) -> Vec<HarnessKind> {
     let state = SCHEDULE_STATE.get_or_init(|| Mutex::new(ScheduleState::default()));
     let mut state = state
         .lock()

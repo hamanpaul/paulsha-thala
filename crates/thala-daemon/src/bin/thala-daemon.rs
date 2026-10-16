@@ -361,27 +361,9 @@ fn run_daemon() -> io::Result<()> {
         &mut startup_doctor_entries,
         &startup_process_tree,
     )?;
-    // Discovery is deliberately queued before the monitor and does not block startup. A refused pass
-    // queues nothing, keeps the previous availability snapshot, and stays in Doctor until a later
-    // pass is accepted.
-    let mut discovery_refusal: Option<thala_domain::projection::DoctorEntry> = None;
-    let mut discovery_receivers = Vec::new();
-    let mut pending_discovery = BTreeSet::new();
-    match queue_daemon_discovery(&config, config.harness_tables.clone()) {
-        Ok(receiver) => {
-            discovery_receivers.push(receiver);
-            pending_discovery = config
-                .harness_tables
-                .iter()
-                .map(|table| table.harness)
-                .collect::<BTreeSet<_>>();
-        }
-        Err(detail) => {
-            record_agent_discovery_error(&connection, &detail)?;
-            discovery_refusal = Some(discovery_unavailable_entry(&detail));
-        }
-    }
-    startup_doctor_entries.extend(discovery_refusal.iter().cloned());
+    // Queue WP5 before the monitor; its I/O and store waits stay off the launch loop.
+    let mut periodic_discovery = PeriodicDiscovery::start(&config)?;
+    let mut discovery_doctor = Vec::new();
     startup_doctor_entries.extend(thala_daemon::github::doctor_entry(
         &connection,
         &config,
@@ -399,7 +381,6 @@ fn run_daemon() -> io::Result<()> {
         .into_iter()
         .map(|record| (record.harness, record))
         .collect::<BTreeMap<_, _>>();
-    let mut discovery_errors = BTreeMap::new();
     let mut wrapper_children = Vec::new();
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -472,29 +453,11 @@ fn run_daemon() -> io::Result<()> {
             break;
         }
         let mut doctor_entries = Vec::new();
-        for table in &config.harness_tables {
-            for file in
-                thala_daemon::cred::missing_config_source_files(&config, &table.credential_files)
-            {
-                doctor_entries.push(thala_domain::projection::DoctorEntry {
-                    kind: thala_domain::projection::DoctorKind::CredentialSourceMissing,
-                    claim: None,
-                    job: None,
-                    detail: format!(
-                        "credential source file is missing for {}: {file}",
-                        harness_name(table.harness)
-                    ),
-                });
-            }
+        if let Some((records, doctor)) = periodic_discovery.poll()? {
+            discovery_records = records;
+            discovery_doctor = doctor;
         }
-        if !thala_daemon::skills::skill_generation_complete(Path::new(&config.paths.skills_root)) {
-            doctor_entries.push(thala_domain::projection::DoctorEntry {
-                kind: thala_domain::projection::DoctorKind::SkillGenerationIncomplete,
-                claim: None,
-                job: None,
-                detail: "current skill generation has no valid complete marker".into(),
-            });
-        }
+        doctor_entries.extend(discovery_doctor.iter().cloned());
         let (observed_source, observed_epoch) = runtime_epoch()?;
         if runtime_instance.source != observed_source || runtime_instance.epoch != observed_epoch {
             launch_enabled = false;
@@ -546,13 +509,6 @@ fn run_daemon() -> io::Result<()> {
             &runtime_instance.runtime_instance_id,
             &mut doctor_entries,
             &process_tree,
-        )?;
-        drain_discovery(
-            &mut discovery_receivers,
-            &mut pending_discovery,
-            &mut discovery_records,
-            &mut discovery_errors,
-            &connection,
         )?;
         reap_wrapper_children(&mut wrapper_children)?;
         if let Some(child) = core.as_mut() {
@@ -623,34 +579,8 @@ fn run_daemon() -> io::Result<()> {
                 &process_tree,
                 deadlines.runtime_record_timeout,
             )?;
-            for harness in refresh {
-                if !pending_discovery.insert(harness) {
-                    continue;
-                }
-                let Some(table) = config
-                    .harness_tables
-                    .iter()
-                    .find(|table| table.harness == harness)
-                else {
-                    pending_discovery.remove(&harness);
-                    continue;
-                };
-                match queue_daemon_discovery(&config, vec![table.clone()]) {
-                    Ok(receiver) => {
-                        thala_daemon::schedule::discovery_queued(harness);
-                        discovery_refusal = None;
-                        discovery_receivers.push(receiver);
-                    }
-                    Err(detail) => {
-                        // Refused: nothing is queued, so the next tick asks again.
-                        pending_discovery.remove(&harness);
-                        record_agent_discovery_error(&connection, &detail)?;
-                        discovery_refusal = Some(discovery_unavailable_entry(&detail));
-                    }
-                }
-            }
+            periodic_discovery.request(refresh);
         }
-        doctor_entries.extend(discovery_refusal.iter().cloned());
         doctor_entries.extend(thala_daemon::github::doctor_entry(
             &connection,
             &config,
@@ -664,32 +594,7 @@ fn run_daemon() -> io::Result<()> {
         if shutdown_requested() {
             break;
         }
-        for harness in
-            thala_daemon::schedule::tick(&connection, &config, unix_now(), &pending_discovery)
-        {
-            if !pending_discovery.insert(harness) {
-                continue;
-            }
-            let Some(table) = config
-                .harness_tables
-                .iter()
-                .find(|table| table.harness == harness)
-            else {
-                pending_discovery.remove(&harness);
-                continue;
-            };
-            match queue_daemon_discovery(&config, vec![table.clone()]) {
-                Ok(receiver) => {
-                    thala_daemon::schedule::discovery_queued(harness);
-                    discovery_receivers.push(receiver);
-                }
-                Err(detail) => {
-                    pending_discovery.remove(&harness);
-                    record_agent_discovery_error(&connection, &detail)?;
-                    discovery_refusal = Some(discovery_unavailable_entry(&detail));
-                }
-            }
-        }
+        thala_daemon::schedule::tick_runtime(&connection, &config);
         thala_daemon::release::process_requests(&connection)?;
         thread::sleep(deadlines.loop_interval);
     }
@@ -852,6 +757,189 @@ fn merge_container_doctor_entry(
 ) {
     if let Some(entry) = entry {
         entries.push(entry);
+    }
+}
+
+/// The launch loop exchanges only in-memory messages with WP5. Credential synchronization,
+/// discovery completion persistence and freshness writes can wait on I/O or SQLite without
+/// delaying unrelated launches, monitor service or shutdown. Each channel holds at most one
+/// message; requests are retained until accepted and updates are retried with the latest state.
+struct PeriodicDiscovery {
+    requests: std::sync::mpsc::SyncSender<BTreeSet<thala_domain::agent::HarnessKind>>,
+    updates: std::sync::mpsc::Receiver<io::Result<DiscoveryUpdate>>,
+    requested: BTreeSet<thala_domain::agent::HarnessKind>,
+    _worker: thread::JoinHandle<()>,
+}
+
+type DiscoveryUpdate = (
+    BTreeMap<thala_domain::agent::HarnessKind, thala_domain::agent::DiscoveryRecord>,
+    Vec<thala_domain::projection::DoctorEntry>,
+);
+
+impl PeriodicDiscovery {
+    fn start(config: &DaemonConfig) -> io::Result<Self> {
+        let (requests, requested) = std::sync::mpsc::sync_channel(1);
+        let (updates, completed) = std::sync::mpsc::sync_channel(1);
+        let config = config.clone();
+        let worker = thread::Builder::new()
+            .name("thala-periodic-discovery".into())
+            .spawn(move || {
+                if let Err(error) = run_periodic_discovery(config, requested, &updates) {
+                    let _ = updates.send(Err(error));
+                }
+            })?;
+        Ok(Self {
+            requests,
+            updates: completed,
+            requested: BTreeSet::new(),
+            _worker: worker,
+        })
+    }
+
+    fn request(&mut self, harnesses: impl IntoIterator<Item = thala_domain::agent::HarnessKind>) {
+        self.requested.extend(harnesses);
+        self.flush_requests();
+    }
+
+    fn flush_requests(&mut self) {
+        if self.requested.is_empty() {
+            return;
+        }
+        if let Err(std::sync::mpsc::TrySendError::Full(requested)) =
+            self.requests.try_send(std::mem::take(&mut self.requested))
+        {
+            self.requested = requested;
+        }
+    }
+
+    fn poll(&mut self) -> io::Result<Option<DiscoveryUpdate>> {
+        self.flush_requests();
+        match self.updates.try_recv() {
+            Ok(update) => update.map(Some),
+            Err(std::sync::mpsc::TryRecvError::Empty) => Ok(None),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Err(io::Error::other("periodic discovery worker stopped"))
+            }
+        }
+    }
+}
+
+fn run_periodic_discovery(
+    config: DaemonConfig,
+    requests: std::sync::mpsc::Receiver<BTreeSet<thala_domain::agent::HarnessKind>>,
+    updates: &std::sync::mpsc::SyncSender<io::Result<DiscoveryUpdate>>,
+) -> io::Result<()> {
+    let connection = thala_store::connection::open_checked(
+        Path::new(&config.paths.state_db),
+        &thala_daemon::cli::current_schema_range(),
+        true,
+    )
+    .map_err(store_io)?;
+    let (previous, _) =
+        thala_store::facts::load_runtime_agent_observations(&connection).map_err(store_io)?;
+    drop(connection);
+    let mut records = previous
+        .into_iter()
+        .map(|record| (record.harness, record))
+        .collect();
+    let mut receivers = Vec::new();
+    let mut pending = BTreeSet::new();
+    let mut errors = BTreeMap::new();
+    let mut refusal = None;
+    let mut due = config
+        .harness_tables
+        .iter()
+        .map(|table| table.harness)
+        .collect::<BTreeSet<_>>();
+    loop {
+        let connection = thala_store::connection::open_checked(
+            Path::new(&config.paths.state_db),
+            &thala_daemon::cli::current_schema_range(),
+            true,
+        )
+        .map_err(store_io)?;
+        for harness in std::mem::take(&mut due) {
+            if pending.contains(&harness) {
+                continue;
+            }
+            let Some(table) = config
+                .harness_tables
+                .iter()
+                .find(|table| table.harness == harness)
+            else {
+                continue;
+            };
+            match queue_daemon_discovery(&config, vec![table.clone()]) {
+                Ok(receiver) => {
+                    thala_daemon::schedule::discovery_queued(harness);
+                    pending.insert(harness);
+                    receivers.push(receiver);
+                    refusal = None;
+                }
+                Err(detail) => {
+                    record_agent_discovery_error(&connection, &detail)?;
+                    refusal = Some(discovery_unavailable_entry(&detail));
+                }
+            }
+        }
+        drain_discovery(
+            &mut receivers,
+            &mut pending,
+            &mut records,
+            &mut errors,
+            &connection,
+        )?;
+        due.extend(thala_daemon::schedule::tick(
+            &connection,
+            &config,
+            unix_now(),
+            &pending,
+        ));
+        let mut doctor = Vec::new();
+        for table in &config.harness_tables {
+            for file in
+                thala_daemon::cred::missing_config_source_files(&config, &table.credential_files)
+            {
+                doctor.push(thala_domain::projection::DoctorEntry {
+                    kind: thala_domain::projection::DoctorKind::CredentialSourceMissing,
+                    claim: None,
+                    job: None,
+                    detail: format!(
+                        "credential source file is missing for {}: {file}",
+                        harness_name(table.harness)
+                    ),
+                });
+            }
+        }
+        if !thala_daemon::skills::skill_generation_complete(Path::new(&config.paths.skills_root)) {
+            doctor.push(thala_domain::projection::DoctorEntry {
+                kind: thala_domain::projection::DoctorKind::SkillGenerationIncomplete,
+                claim: None,
+                job: None,
+                detail: "current skill generation has no valid complete marker".into(),
+            });
+        }
+        doctor.extend(refusal.iter().cloned());
+        if matches!(
+            updates.try_send(Ok((records.clone(), doctor))),
+            Err(std::sync::mpsc::TrySendError::Disconnected(_))
+        ) {
+            return Ok(());
+        }
+        drop(connection);
+        match requests.recv_timeout(Duration::from_millis(config.tick_interval_ms.max(50))) {
+            // A launch request may have crossed a just-completed update in the other channel.
+            // Avoid repeating the same free commands for that already-fresh observation.
+            Ok(requested) => due.extend(requested.into_iter().filter(|harness| {
+                records.get(harness).map_or(true, |record| {
+                    let now = unix_now();
+                    now < record.observed_unix
+                        || now - record.observed_unix >= config.launch_quota_max_age_secs
+                })
+            })),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+        }
     }
 }
 
@@ -2447,6 +2535,112 @@ mod tests {
     // The scheduler tracks credential generations process-wide. Keep tests that read or mutate
     // that state separate, including persist_discovery's freshness check during a pending refresh.
     static DISCOVERY_SCHEDULE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn s11_12_periodic_discovery_does_not_block_launch_on_store_contention() {
+        use std::path::Path;
+        use std::time::{Duration, Instant};
+
+        // Run in a separate process because the production scheduler owns process-wide state.
+        // Other fixtures use synthetic clocks and must not inherit this worker's wall clock.
+        if std::env::var_os("THALA_WP5_CONTENTION_CHILD").is_none() {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .env_clear()
+                .env("THALA_WP5_CONTENTION_CHILD", "1")
+                .args([
+                    "--exact",
+                    "tests::s11_12_periodic_discovery_does_not_block_launch_on_store_contention",
+                    "--nocapture",
+                ]);
+            if let Some(root) = std::env::var_os("SystemRoot") {
+                child.env("SystemRoot", root);
+            }
+            let output = child.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let mut paths =
+            thala_daemon::config::runtime_paths_from(directory.path(), directory.path());
+        paths.credential_source_dir = directory
+            .path()
+            .join("source")
+            .to_string_lossy()
+            .into_owned();
+        paths.credential_cache_dir = directory.path().join("cred").to_string_lossy().into_owned();
+        paths.job_tmp_root = directory.path().join("tmp").to_string_lossy().into_owned();
+        let table = thala_daemon::agents::load_harness_command_table(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/harness/codex.json"
+        ))
+        .unwrap();
+        let config: thala_daemon::config::DaemonConfig =
+            serde_json::from_value(serde_json::json!({
+                "paths": paths, "repo_dir": directory.path(), "harness_tables": [table],
+                "persona_uids": {}, "core_uid": null, "same_uid_execution_enabled": false,
+                "discovery_concurrency": 2, "launch_quota_max_age_secs": 3600,
+                "job_timeout_secs": {}, "gate_timeout_secs": 60, "straggler_grace_secs": 1,
+                "kill_grace_secs": 1, "retention_secs": 3600, "tick_interval_ms": 10,
+                "worktree_capacity": 2, "job_git_identity": ["Test", "test@example.invalid"],
+                "powershell_bin": "pwsh", "inherited_env": {}, "toolchain_executables": {}
+            }))
+            .unwrap();
+        fs::create_dir_all(&config.paths.state_dir).unwrap();
+        thala_daemon::cred::sync_config(&config).unwrap();
+        let writer = thala_store::connection::open_path(Path::new(&config.paths.state_db)).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let mut discovery = super::PeriodicDiscovery::start(&config).unwrap();
+        let (done, completed) = std::sync::mpsc::channel();
+        let probe = std::thread::spawn(move || {
+            discovery.poll().unwrap();
+            discovery.request([HarnessKind::Codex]);
+            done.send(()).unwrap();
+            discovery
+        });
+        // Release the store writer only after observing the launch loop's non-blocking boundary.
+        let progressed_while_locked = completed.recv_timeout(Duration::from_secs(3)).is_ok();
+        writer.execute_batch("ROLLBACK").unwrap();
+        let mut discovery = probe.join().unwrap();
+        assert!(progressed_while_locked, "periodic credential/freshness work blocked the daemon's next launch behind a store writer");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some((records, doctor)) = discovery.poll().unwrap() {
+                if records.contains_key(&HarnessKind::Codex) {
+                    assert!(!records[&HarnessKind::Codex].cli_present);
+                    assert!(doctor.iter().any(|entry| entry.kind
+                        == thala_domain::projection::DoctorKind::CredentialSourceMissing));
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "periodic discovery did not resume after store writer released"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(thala_store::facts::load_refresh_freshness(&writer)
+            .unwrap()
+            .iter()
+            .any(
+                |row| row.kind == thala_domain::release::RefreshKind::CredentialPoll
+                    && row.last_ok_unix.is_some()
+            ));
+        let super::PeriodicDiscovery {
+            requests,
+            updates,
+            _worker,
+            ..
+        } = discovery;
+        drop(requests);
+        drop(updates);
+        _worker.join().unwrap();
+    }
 
     #[test]
     #[cfg(unix)]

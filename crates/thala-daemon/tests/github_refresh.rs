@@ -1250,6 +1250,7 @@ fn c6_runtime_fixture() -> (
     thala_store::connection::StoreConnectionReceipt,
     thala_domain::facts::ClaimFacts,
 ) {
+    use std::os::unix::fs::PermissionsExt;
     use thala_domain::snapshot::{Snapshot, SnapshotBody};
     let runtime = common::TestRuntime::new().unwrap();
     let mut config = common::daemon_config(&runtime).unwrap();
@@ -1263,6 +1264,13 @@ fn c6_runtime_fixture() -> (
         .find(|table| table.harness == thala_domain::agent::HarnessKind::Claude)
         .unwrap()
         .skill_usage_reporting = true;
+    // Supply only synthetic credentials in the isolated source HOME. The real launcher
+    // must copy them into the reviewer's HOME, following the existing credential contract.
+    let credential =
+        Path::new(&config.paths.credential_source_home).join(".claude/.credentials.json");
+    std::fs::create_dir_all(credential.parent().unwrap()).unwrap();
+    std::fs::write(&credential, r#"{"token":"c6-fixture-claude-credential"}"#).unwrap();
+    std::fs::set_permissions(&credential, std::fs::Permissions::from_mode(0o600)).unwrap();
     config.tick_interval_ms = 10;
     let git = thala_git::cli::GitCli::open(&runtime.repo_dir).unwrap();
     let base = git.head_commit(&runtime.repo_dir).unwrap().unwrap();
@@ -1509,6 +1517,8 @@ fn x8_c6_gate_and_claude_review_complete_during_forge_backoff_without_monitor() 
     let a = persist_c6_claim(&runtime, &connection, &template, "c6-host-a", "dependency");
     let b = persist_c6_claim(&runtime, &connection, &template, "c6-host-b", "gate");
     let c = persist_c6_claim(&runtime, &connection, &template, "c6-host-c", "review");
+    // The launch precheck reserves an extra slot even when reusing a created worktree.
+    config.worktree_capacity = 3;
     let model = template
         .authorization
         .allowed_agent_models
@@ -1591,6 +1601,56 @@ fn x8_c6_gate_and_claude_review_complete_during_forge_backoff_without_monitor() 
     assert_eq!(latest_forge_window(&connection).1, Some(now + 120));
     let mut core = common::core_loop::spawn_core(&runtime, &config, "ri-c6-host-jobs").unwrap();
     core.wait_for_first_tick().unwrap();
+    // Prepare both registered worktrees before either wrapper measures its baseline. M3
+    // harvest checks worktrees against the current claim, so a different claim's worktree
+    // appearing mid-job would make this forge-isolation fixture fail with BranchMutation.
+    let jobs = thala_store::facts::load_launchable_jobs(&connection).unwrap();
+    assert_eq!(jobs.len(), 2, "only the gate and review must be launchable");
+    let checkout = thala_git::cli::GitCli::open(&runtime.repo_dir)
+        .unwrap()
+        .resolve_ref("refs/heads/c6-candidate")
+        .unwrap()
+        .unwrap();
+    for job in &jobs {
+        let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+        let stage = facts
+            .plan
+            .as_ref()
+            .unwrap()
+            .stages
+            .iter()
+            .find(|stage| stage.id == job.stage)
+            .unwrap();
+        let intent = thala_domain::worktree::worktree_intent_for(
+            &job.r#ref,
+            stage,
+            &job.claim,
+            job.input.ship_candidate_input.as_ref(),
+            &config.paths.worktree_root,
+        );
+        let mut diagnostics = Vec::new();
+        let mut setup_doctor = Vec::new();
+        assert!(thala_daemon::worktree::ensure_worktree_created(
+            &config,
+            &connection,
+            job,
+            &intent,
+            &checkout,
+            JobIsolation::SameUidOptIn,
+            &mut diagnostics,
+            &mut setup_doctor,
+        )
+        .unwrap()
+        .is_some());
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        assert!(setup_doctor.is_empty(), "{setup_doctor:?}");
+        // Only worktree setup belongs to the fixture. Launch owns the runtime directory
+        // and will regenerate this baseline when it prepares the actual job.
+        let runtime_dir = Path::new(&config.paths.runtime_root)
+            .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+        std::fs::remove_file(runtime_dir.join("baseline.json")).unwrap();
+        std::fs::remove_dir(runtime_dir).unwrap();
+    }
     std::fs::write(
         runtime.root.path().join("release-review"),
         "continue under forge backoff",
@@ -1616,6 +1676,12 @@ fn x8_c6_gate_and_claude_review_complete_during_forge_backoff_without_monitor() 
             &process_tree,
         )
         .unwrap();
+        assert!(
+            doctor.iter().all(
+                |entry| entry.kind != thala_domain::projection::DoctorKind::CredentialNotCopied
+            ),
+            "C6 jobs must receive copied fixture credentials: {doctor:?}"
+        );
         if [&b, &c].iter().all(|claim| {
             thala_store::facts::load_job_results(&connection, claim)
                 .unwrap()
@@ -1633,6 +1699,27 @@ fn x8_c6_gate_and_claude_review_complete_during_forge_backoff_without_monitor() 
         );
         std::thread::sleep(Duration::from_millis(20));
     }
+    let reviewer = jobs
+        .iter()
+        .find(|job| job.agent_model.harness == "claude")
+        .unwrap();
+    let relative_credential = ".claude/.credentials.json";
+    let source = Path::new(&config.paths.credential_source_home).join(relative_credential);
+    let copied = Path::new(&config.paths.job_home_root)
+        .join(format!("{}@{}", reviewer.r#ref.job, reviewer.r#ref.attempt))
+        .join(relative_credential);
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let metadata = std::fs::symlink_metadata(&copied).unwrap();
+    assert!(
+        metadata.file_type().is_file(),
+        "credential must be a real file"
+    );
+    assert_ne!(metadata.ino(), std::fs::metadata(&source).unwrap().ino());
+    assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+    assert_eq!(
+        std::fs::read(&copied).unwrap(),
+        std::fs::read(&source).unwrap()
+    );
     for claim in [&b, &c] {
         assert!(
             thala_store::facts::load_evidence(&connection, claim)

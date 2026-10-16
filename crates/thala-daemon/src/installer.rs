@@ -1,1 +1,94 @@
-//! C9 replacement installer（規格 §11.1）。WP0b：空模組；實作屬 WP12。
+//! Host-side C9 replacement installer. Journal and kernel lock never live in either database.
+use thala_domain::release::VolumeSetKey;
+use thala_domain::replacement_fence::{InstallProgressRecord, LegacyScanRecord};
+
+/// C9 legacy boundary (§4.11). Only the test-support fixture implements this in M4.
+pub trait LegacyAdapterPort {
+    fn establish_fence(&self) -> Result<(), InstallerError>;
+    fn probe_surfaces(&self) -> Result<Vec<(String, bool)>, InstallerError>;
+    fn stop_and_disable(&self) -> Result<(), InstallerError>;
+    fn shutdown_acknowledged(&self, timeout_secs: u64) -> Result<bool, InstallerError>;
+    fn authority_scan(&self) -> Result<LegacyScanRecord, InstallerError>;
+    fn writers_can_restart(&self) -> Result<Vec<(String, bool)>, InstallerError>;
+    fn remove_all(&self) -> Result<(), InstallerError>;
+    fn verify_absent(&self) -> Result<bool, InstallerError>;
+    fn lift_fence_and_reenable(&self) -> Result<(), InstallerError>;
+    fn restart_period_secs(&self) -> u64;
+}
+
+/// Idempotent target operations, implemented through the host's thala-ctl (§4.11).
+pub trait InstallTargetPort {
+    fn install(&self, progress: &InstallProgressRecord) -> Result<VolumeSetKey, InstallerError>;
+    fn seed_repo(&self) -> Result<(), InstallerError>;
+    fn initialize_clean_state(&self) -> Result<(), InstallerError>;
+    fn doctor_clean(&self) -> Result<bool, InstallerError>;
+    fn health(&self) -> Result<bool, InstallerError>;
+    fn submit_smoke(&self, progress: &InstallProgressRecord) -> Result<(), InstallerError>;
+    fn smoke_done(&self, progress: &InstallProgressRecord) -> Result<bool, InstallerError>;
+    fn enable_intake(&self) -> Result<(), InstallerError>;
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum InstallerError {
+    #[error("installer lock 已被持有")]
+    LockHeld,
+    #[error("legacy adapter：{0}")]
+    Adapter(String),
+    #[error("journal：{0}")]
+    Journal(String),
+    #[error("目標路徑不在 adapter 宣告的根目錄內")]
+    OutsideRoot,
+}
+
+#[cfg(all(unix, feature = "test-support"))]
+#[path = "installer/host.rs"]
+mod host;
+#[cfg(all(unix, feature = "test-support"))]
+pub use host::run_cli;
+#[cfg(all(unix, feature = "test-support"))]
+pub use host::run_fake_legacy;
+#[cfg(all(unix, feature = "test-support"))]
+pub use host::run_fixture_cli;
+#[cfg(all(unix, feature = "test-support"))]
+#[path = "installer/fixture.rs"]
+mod fixture;
+#[cfg(all(unix, feature = "test-support"))]
+use fixture::*;
+#[cfg(all(test, unix, feature = "test-support"))]
+use host::*;
+
+#[cfg(all(test, unix, feature = "test-support"))]
+#[path = "installer/tests.rs"]
+mod tests;
+
+#[cfg(all(unix, not(feature = "test-support")))]
+/// Release builds physically contain no legacy adapter or installer I/O engine.
+pub fn run_cli(
+    arguments: Vec<std::ffi::OsString>,
+    _environment: std::collections::BTreeMap<String, String>,
+    _current_dir: std::path::PathBuf,
+) -> u8 {
+    match arguments.get(1).and_then(|s| s.to_str()) {
+        Some("--build-info") => {
+            println!(
+                "{}",
+                serde_json::json!({"build_flavor":"release", "source_tree":option_env!("THALA_BUILD_SOURCE_TREE").unwrap_or("unknown")})
+            );
+            0
+        }
+        Some("--list-adapters") => {
+            println!("M4 無正式 legacy adapter（M6）");
+            0
+        }
+        Some("--help" | "-h") => {
+            println!(
+                "thala-installer run|resume --recover|abort|status\nM4 無正式 legacy adapter（M6）"
+            );
+            0
+        }
+        _ => {
+            eprintln!("M4 無正式 legacy adapter（M6）");
+            2
+        }
+    }
+}

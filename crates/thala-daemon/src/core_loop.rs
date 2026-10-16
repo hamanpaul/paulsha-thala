@@ -5448,3 +5448,139 @@ mod cleanup {
 
 #[cfg(feature = "test-support")]
 pub use cleanup::run_for_test as cleanup_for_test;
+
+/// WP10's Core-side half of forge refresh. The main Core reconciliation owner invokes this module
+/// after it has derived a trace; this package deliberately keeps the integration at the file tail
+/// so it does not alter WP9's loop ownership.
+mod forge_intent {
+    use std::io;
+
+    use thala_domain::facts::ClaimFacts;
+    use thala_domain::forge::{ForgeRefreshIntent, ForgeRefreshReason};
+    use thala_domain::ids::Seq;
+    use thala_domain::next_step::DerivationTrace;
+
+    #[allow(dead_code)]
+    pub(super) fn request_for_claim(
+        connection: &thala_store::connection::Connection,
+        facts: &ClaimFacts,
+        trace: &DerivationTrace,
+        repo_slug: &str,
+    ) -> io::Result<usize> {
+        let keys = thala_domain::forge::forge_refresh_needed(facts, trace, repo_slug, 0);
+        let mut requested = 0;
+        for key in keys {
+            if thala_store::write::request_forge_refresh(
+                connection,
+                &ForgeRefreshIntent {
+                    key,
+                    reason: ForgeRefreshReason::Dependency,
+                    claim: Some(facts.claim.id.clone()),
+                    requested_seq: Seq(0),
+                },
+            )
+            .map_err(|error| io::Error::other(error.to_string()))?
+            {
+                requested += 1;
+            }
+        }
+        Ok(requested)
+    }
+}
+
+#[cfg(test)]
+mod forge_intent_tests {
+    use thala_domain::forge::ForgeObjectKey;
+    use thala_domain::git_operation::{GitOperation, GitOperationKind, GitOperationResult};
+    use thala_domain::ids::{AcceptanceCriterionId, OperationId, Seq};
+    use thala_domain::next_step::{
+        AcceptanceCriterionEvaluation, CriterionVerdict, DefinitionStatus, DerivationTrace,
+        ReconcileSummary,
+    };
+    use thala_domain::snapshot::SnapshotKind;
+    use thala_domain::spec::{AcceptanceCriterion, GherkinScenario, VerificationKind};
+    use thala_testkit::builders::ClaimFactsBuilder;
+
+    use super::forge_intent::request_for_claim;
+
+    #[test]
+    fn x8_core_creates_only_the_missing_pr_refresh_intent() {
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let mut facts = ClaimFactsBuilder::new("forge-dependent-claim").build();
+        let criterion = AcceptanceCriterionId::from("pr-observation");
+        facts.spec.acceptance_criteria.push(AcceptanceCriterion {
+            id: criterion.clone(),
+            statement: "a current PR observation exists".into(),
+            verification: VerificationKind::GitSnapshot {
+                kind: SnapshotKind::PullRequest,
+            },
+            gherkin: Vec::<GherkinScenario>::new(),
+        });
+        facts.git_operations.push(GitOperation {
+            id: OperationId::from("create-pr"),
+            claim: facts.claim.id.clone(),
+            kind: GitOperationKind::CreatePullRequest,
+            expected_source: None,
+            expected_target: None,
+            strategy: None,
+            expected_result: None,
+            ship_candidate: None,
+            candidate: None,
+            child_candidate: None,
+            requested_seq: Seq(1),
+            result: Some(GitOperationResult::Succeeded {
+                receipt: None,
+                ship_candidate: None,
+                pr_number: Some(42),
+                resync: None,
+                archive: None,
+                completed_seq: Seq(2),
+            }),
+        });
+        let trace = DerivationTrace {
+            reconciled: ReconcileSummary {
+                applied_results: Vec::new(),
+                history_only: Vec::new(),
+                pending_git_ops: Vec::new(),
+                target_moved_to: None,
+                merge_reconciliation: None,
+                current_tip: facts.merge_queue.current_tip.clone(),
+                current_source: None,
+                active_ship: None,
+                children_terminal: Default::default(),
+                running_current: Vec::new(),
+                retry_counts: Default::default(),
+                adversarial_rounds: 0,
+            },
+            definitions: DefinitionStatus {
+                ok: true,
+                problems: Vec::new(),
+                low_confidence: Vec::new(),
+            },
+            criteria: vec![AcceptanceCriterionEvaluation {
+                id: criterion,
+                verdict: CriterionVerdict::Missing,
+            }],
+            producers: Vec::new(),
+            authorized: Vec::new(),
+            removed: Vec::new(),
+            scheduled: Vec::new(),
+            judgments: Vec::new(),
+            queue_event: None,
+            derived_approval: None,
+        };
+
+        assert_eq!(
+            request_for_claim(&connection, &facts, &trace, "example/thala").unwrap(),
+            1
+        );
+        assert_eq!(
+            thala_store::facts::load_forge_refresh_requests(&connection, true)
+                .unwrap()
+                .into_iter()
+                .map(|request| request.key)
+                .collect::<Vec<_>>(),
+            vec![ForgeObjectKey("pr:example/thala#42".into())]
+        );
+    }
+}

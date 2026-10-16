@@ -1,0 +1,440 @@
+#!/usr/bin/env python3
+"""Host-only checks of acceptance-driver behavior; no Docker or root required."""
+import contextlib
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+SCRIPT = Path(__file__).with_name('wp4a1-deferred.sh').read_text()
+
+
+class DriverTests(unittest.TestCase):
+    def test_f_vol3_adopt_verifier_accepts_preserved_db_and_rejects_changed_identity(self):
+        import sqlite3
+        source = 'import hashlib,json,pathlib,sqlite3,sys\n' + SCRIPT.split(
+            "python3 -c 'import hashlib,json,pathlib,sqlite3,sys\n", 1
+        )[1].split('\' "$adopt_authority_before"', 1)[0]
+        for changed in (False, True):
+            with self.subTest(changed=changed), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                key = '00112233445566778899aabbccddeeff'
+                for name in ('state', 'git', 'claim', 'releases'):
+                    (root / name).mkdir()
+                    (root / name / 'volume-set.json').write_text(json.dumps(
+                        {'format_version': 1, 'key': key, 'state': 'complete', 'created_unix': 10}))
+                database = root / 'state/state.db'
+                with sqlite3.connect(database) as db:
+                    db.executescript('''CREATE TABLE volume_identity(singleton INTEGER, volume_set_key TEXT, created_unix INTEGER);
+                        CREATE TABLE dispatch_gates(gate_id TEXT);
+                        INSERT INTO dispatch_gates VALUES('intake_closed:1');''')
+                    db.execute('INSERT INTO volume_identity VALUES (1, ?, ?)', (key, 11 if changed else 10))
+                    for table in ('release_records', 'image_builtin_releases', 'image_adoptions'):
+                        db.executescript(f'CREATE TABLE {table}(id INTEGER); INSERT INTO {table} VALUES(1);')
+                before = [database.stat().st_ino, [[1, key, 10]], [['intake_closed:1']], [1, 1, 1]]
+                binary = root / 'releases/build-test/thala-core'
+                binary.parent.mkdir()
+                binary.write_bytes(b'candidate Core')
+                (root / 'releases/current').symlink_to('build-test')
+                builtin = root / 'opt/thala/bin/thala-core'
+                builtin.parent.mkdir(parents=True)
+                builtin.write_bytes(b'candidate Core')
+                source_at = source.replace('pathlib.Path("/",root,', f'pathlib.Path("{root}",root,')
+                for prefix in ('/state/', '/releases/', '/opt/'):
+                    source_at = source_at.replace(prefix, directory + prefix)
+                with patch('sys.argv', ['verifier', json.dumps(before)]):
+                    if changed:
+                        with self.assertRaises(AssertionError):
+                            exec(compile(source_at, 'adopt-db-verifier', 'exec'), {})
+                    else:
+                        exec(compile(source_at, 'adopt-db-verifier', 'exec'), {})
+
+    def test_f_init4_checks_core_identity_without_ptrace_exe_access(self):
+        function = 'assert_core_identity() {' + SCRIPT.split('assert_core_identity() {', 1)[1].split('\ncore_pid()', 1)[0]
+        for mismatch in (None, 'executable', 'parent', 'start_time'):
+            with self.subTest(mismatch=mismatch), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                binary = root / 'releases/build-test/thala-core'
+                binary.parent.mkdir(parents=True)
+                binary.write_text('candidate Core')
+                (root / 'releases/current').symlink_to('build-test')
+                process = root / 'proc/62'
+                process.mkdir(parents=True)
+                # exe is unavailable even to root without SYS_PTRACE across UIDs.
+                # Only stat/comm/cmdline are part of the container's readable contract.
+                executable = '/opt/thala/bin/thala-core' if mismatch == 'executable' else '/releases/current/thala-core'
+                (process / 'cmdline').write_bytes(executable.encode() + b'\0--config\0test\0')
+                (process / 'comm').write_text('thala-core\n')
+                fields = ['S', '99' if mismatch == 'parent' else '8'] + ['0'] * 17 + ['901' if mismatch == 'start_time' else '900']
+                (process / 'stat').write_text('62 (thala-core) ' + ' '.join(fields))
+                state = root / 'state'
+                state.mkdir()
+                (state / 'core-runtime.json').write_text(json.dumps({'pid': 62, 'process_start_time': 900}))
+                function_at = function.replace('Path("/proc")', f'Path("{root / "proc"}")').replace(
+                    '/state/', str(state) + '/').replace('pathlib.Path("/releases/current/thala-core")',
+                    f'pathlib.Path("{binary}")')
+                program = '''set -eu
+runtime_name=container core=62 daemon=8
+docker() {
+  [[ "$1" == exec ]]; shift
+  if [[ ("$1" != --user && "$1" != -u) || "$2" != 0 ]]; then
+    echo 'PermissionError: /proc/62/exe (cross-UID read requires root)' >&2
+    return 1
+  fi
+  shift 3
+  "$@"
+}
+''' + function_at + '\nassert_core_identity "$runtime_name" "$core" "$daemon"\n'
+                result = subprocess.run(['bash', '-c', program], text=True, capture_output=True)
+                if mismatch is None:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('AssertionError', result.stderr)
+
+    def test_f_vol5_uses_release_for_initialization_and_refusal(self):
+        branch = SCRIPT.split('  # F-VOL5: complete initialization, remove state.db', 1)[1]
+        branch = branch.split('  mark_passed F-VOL5', 1)[0]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            program = r'''set -eu
+release_image=candidate-release test_image=wrong-test-support
+state_volume=state git_volume=git claim_volume=claim releases_volume=releases repo_volume=repo
+new_volumes() { :; }
+prepare_config() { printf 'config %s\n' "$1" >> "$CAPTURE"; }
+init_repo() { :; }
+start_runtime() { active_container="$1"; printf 'start %s\n' "$2" >> "$CAPTURE"; }
+wait_ready() { :; }
+cleanup_runtime() { :; }
+volume_tree_digest() { printf 'digest %s\n' "$1" >> "$CAPTURE"; echo unchanged; }
+run_daemon_once() { printf 'refuse %s\n' "$1" >> "$CAPTURE"; echo '初始化已完成但 state.db 不存在 restore-backup'; return 1; }
+docker() { printf 'docker %s\n' "$*" >> "$CAPTURE"; }
+''' + '\n# F-VOL5: complete initialization, remove state.db' + branch
+            result = subprocess.run(['bash', '-c', program], text=True, capture_output=True,
+                env={**os.environ, 'work_dir': directory, 'repo_root': str(Path(__file__).resolve().parents[2]),
+                     'CAPTURE': str(root / 'calls')})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            calls = (root / 'calls').read_text()
+            self.assertNotIn('wrong-test-support', calls)
+            self.assertEqual(calls.count('start candidate-release'), 1)
+            self.assertIn('refuse candidate-release', calls)
+
+    def test_f_init4_config_supplies_a_readonly_skill_generation(self):
+        prepare = 'prepare_config() {' + SCRIPT.split('prepare_config() {', 1)[1].split('\nrun_daemon_once()', 1)[0]
+        start = 'start_runtime() {' + SCRIPT.split('start_runtime() {', 1)[1].split('\ndocker_bridge_gateway()', 1)[0]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            program = r'''set -eu
+state_volume=state git_volume=git claim_volume=claim releases_volume=releases repo_volume=''
+cleanup_runtime() { :; }
+docker() {
+  if [[ "$*" == *'/bin/cat'* ]]; then echo '{}';
+  else printf '%s\n' "$@" > "$CAPTURE"; fi
+}
+''' + prepare + start + '\nprepare_config release "$CONFIG" no\nstart_runtime runtime release "$CONFIG" /credentials\n'
+            result = subprocess.run(['bash', '-c', program], text=True, capture_output=True,
+                env={**os.environ, 'CONFIG': directory, 'CAPTURE': str(root / 'argv')})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            arguments = (root / 'argv').read_text().splitlines()
+            self.assertIn(f'type=bind,src={directory}/skills,dst=/skills,readonly', arguments)
+            self.assertTrue((root / 'skills/current/.complete').is_file())
+            self.assertTrue((root / 'skills/current').is_symlink())
+
+    def test_f_c8c3_recreates_until_pid_reuse_then_calls_product_probe(self):
+        branch = '  c8c3_old_container=' + SCRIPT.split('  c8c3_old_container=', 1)[1].split("  mark_passed 'F-C8C3 container half'", 1)[0]
+        for reuse in (True, False):
+            with self.subTest(reuse=reuse), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                program = r'''set -eu
+release_image=release claim_volume=claim c8c3_script=/fixture process_probe=/probe
+active_container=''
+cleanup_runtime() { active_container=''; }
+wait_for_container_log() { :; }
+sleep() { :; }
+docker() {
+  if [[ "$*" == 'container inspect '* ]]; then return 1; fi
+  if [[ "$*" == *'run -d --name thala-wp4a1-c8c3-new-'* ]]; then
+    count=$(cat "$COUNT" 2>/dev/null || echo 0)
+    echo "$((count + 1))" > "$COUNT"
+  elif [[ "$*" == *'c8c3-process-new.json'* ]]; then
+    count=$(cat "$COUNT")
+    if [[ "$REUSE" == yes && "$count" -ge 3 ]]; then echo '8 200'; else echo '7 200'; fi
+  elif [[ "$*" == *'c8c3-process.json'* ]]; then echo '8 100'
+  elif [[ "$*" == *'/tmp/wp4a2-process-probe'* && "$1" == exec ]]; then
+    printf '%s\n' "$@" > "$PROBE"
+  fi
+}
+''' + branch
+                result = subprocess.run(['bash', '-c', program], text=True, capture_output=True,
+                    env={**os.environ, 'COUNT': str(root / 'count'), 'PROBE': str(root / 'probe'),
+                         'REUSE': 'yes' if reuse else 'no'})
+                if reuse:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual((root / 'count').read_text().strip(), '3')
+                    self.assertEqual((root / 'probe').read_text().splitlines()[-2:], ['8', '100'])
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual((root / 'count').read_text().strip(), '20')
+                    self.assertFalse((root / 'probe').exists())
+
+    def test_f_c8c3_mismatched_pid_is_recorded_for_bounded_container_retry(self):
+        source = SCRIPT.split('cat > "$c8c3_script" <<\'PY\'\n', 1)[1].split('\nPY', 1)[0]
+        with tempfile.TemporaryDirectory() as directory:
+            source = source.replace("'/claim/", "'" + directory + '/')
+            previous = {'pid': os.getpid() + 1, 'start_time': 0}
+            old = Path(directory) / 'c8c3-process.json'
+            old.write_text(json.dumps(previous))
+            with patch('sys.argv', ['fixture', 'new']), patch('os.fork', return_value=os.getpid()), \
+                    patch('signal.pause', side_effect=SystemExit), contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    exec(compile(source, 'c8c3-fixture', 'exec'), {})
+            self.assertEqual(json.loads(old.read_text()), previous)
+            self.assertEqual(json.loads((Path(directory) / 'c8c3-process-new.json').read_text())['pid'], os.getpid())
+
+    def test_f_vol3_injected_tree_produces_installable_build_id(self):
+        dockerfile = Path(__file__).resolve().parents[1] / 'Dockerfile'
+        generator = dockerfile.read_text().split("cat > /usr/local/libexec/thala-builtin-release.py <<'PY'\n", 1)[1].split('\nPY', 1)[0]
+        for revision in ('1234567890abcdef1234567890abcdef12345678', 'ab' * 32):
+            with self.subTest(revision=revision), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / 'bin').mkdir()
+                binary = root / 'bin/thala-core'
+                binary.write_text('#!/bin/sh\nprintf \'%s\\n\' \'{\"build_flavor\":\"release\",\"source_tree\":\"' + revision + '\"}\'\n')
+                binary.chmod(0o555)
+                (root / 'harness-versions.json').write_text('{}')
+                with patch('sys.argv', ['generator', directory]):
+                    exec(compile(generator, 'image-metadata-generator', 'exec'), {})
+                manifest = json.loads((root / 'builtin-release/manifest.json').read_text())
+                expected = hashlib.sha256(json.dumps(['git-tree', revision], separators=(',', ':')).encode()).hexdigest()
+                self.assertEqual(manifest['source_tree'], expected)
+                for path in (root / 'builtin-release').iterdir():
+                    path.chmod(0o644)
+                (root / 'builtin-release').chmod(0o755)
+
+    def test_f_vol3_build_entry_injects_tree_only_for_clean_worktree(self):
+        build = (Path(__file__).resolve().parents[1] / 'build.sh').read_text()
+        for dirty, target in ((False, 'ci-release'), (True, 'ci-test'), (True, 'prod')):
+            with self.subTest(dirty=dirty, target=target), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / 'build.sh').write_text(build)
+                (root / 'versions.env').write_text((Path(__file__).resolve().parents[1] / 'versions.env').read_text())
+                commands = '''git() {
+  case "$*" in
+    *status*) printf '%s' "$DIRTY" ;;
+    *'HEAD^{tree}'*) printf '%s\\n' "1234567890abcdef1234567890abcdef12345678" ;;
+    *) printf '%s\\n' "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ;;
+  esac
+}
+docker() { printf '%s\\n' "$@" > "$CAPTURE"; }
+export -f git docker
+bash "$BUILD" --target "$TARGET" --tag candidate
+'''
+                result = subprocess.run(['bash', '-c', commands], text=True, capture_output=True,
+                    env={**os.environ, 'THALA_BUILD_SOURCE_TREE': '', 'DIRTY': ' M file' if dirty else '',
+                         'CAPTURE': str(root / 'argv'), 'BUILD': str(root / 'build.sh'), 'TARGET': target})
+                if dirty and target == 'prod':
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse((root / 'argv').exists())
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    source = 'unknown' if dirty else '1234567890abcdef1234567890abcdef12345678'
+                    self.assertIn('THALA_BUILD_SOURCE_TREE=' + source, (root / 'argv').read_text().splitlines())
+
+    def test_f_init4_snapshot_selects_core_runtime_instead_of_docker_exec_probe(self):
+        function = SCRIPT.split('process_snapshot() {', 1)[1].split('\ncore_pid()', 1)[0]
+        for executable in ('/opt/thala/bin/thala-core', '/releases/current/thala-core'):
+            with self.subTest(executable=executable), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                proc = root / 'proc'
+                for pid, ppid, comm, command in (
+                    (1, 0, 'tini', '/usr/bin/tini'),
+                    (7, 1, 'thala-init', '/opt/thala/bin/thala-init'),
+                    (8, 7, 'thala-daemon', '/opt/thala/bin/thala-daemon'),
+                    (9, 8, 'thala-core', executable),
+                    (10, 0, 'thala-core', '/opt/thala/bin/thala-core'),
+                ):
+                    entry = proc / str(pid)
+                    entry.mkdir(parents=True)
+                    (entry / 'status').write_text(f'PPid:\t{ppid}\n')
+                    (entry / 'comm').write_text(comm + '\n')
+                    (entry / 'cmdline').write_bytes(command.encode() + b'\0--config\0test\0')
+                    (entry / 'stat').write_text(f'{pid} ({comm}) ' + ' '.join(['S'] + ['0'] * 18 + ['900']))
+                runtime = root / 'core-runtime.json'
+                runtime.write_text(json.dumps({'pid': 9, 'process_start_time': 900}))
+                function_at = function.replace('/proc', str(proc)).replace('/state/core-runtime.json', str(runtime))
+                program = 'set -eu\ndocker() { [[ "$1" == exec ]]; shift; if [[ "$1" == -u || "$1" == --user ]]; then shift 2; fi; shift; "$@"; }\nprocess_snapshot() {' + function_at + '\nprocess_snapshot container\n'
+                result = subprocess.run(['bash', '-c', program], check=True, text=True, capture_output=True)
+                self.assertEqual(result.stdout.strip(), '7 1 8 7 9 8 tini')
+
+    def test_f_init4_waits_for_core_identity_after_daemon_ready(self):
+        branch = SCRIPT.split('  read -r init_pid init_ppid daemon daemon_ppid core core_ppid pid1_comm', 1)[1]
+        branch = 'read -r init_pid init_ppid daemon daemon_ppid core core_ppid pid1_comm' + branch.split('  mark_passed F-INIT4', 1)[0]
+        helpers = ''
+        if 'wait_core_topology() {' in SCRIPT:
+            helpers = 'wait_core_topology() {' + SCRIPT.split('wait_core_topology() {', 1)[1].split('\ncore_pid()', 1)[0]
+        with tempfile.TemporaryDirectory() as directory:
+            program = '''set -eu
+runtime_name=container
+sleep() { :; }
+docker() { :; }
+process_snapshot() {
+  if [[ -e "$COUNT" ]]; then echo '7 1 8 7 9 8 tini';
+  else touch "$COUNT"; echo '7 1 8 7 0 0 tini'; fi
+}
+''' + helpers + '\n' + branch
+            result = subprocess.run(['bash', '-c', program], text=True, capture_output=True,
+                                    env={**os.environ, 'COUNT': str(Path(directory) / 'sampled')})
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_f_c8b2_checks_runtime_status_ready_and_persisted_identity(self):
+        # Exercise the verifier with a real temporary DB and controlled monitor replies.
+        source = SCRIPT.split("runtime_instance() {", 1)[1].split("<<'PY'\n", 1)[1].split('\nPY', 1)[0]
+        import sqlite3
+        from unittest.mock import MagicMock
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            epoch = 'ci-' + 'a' * 32
+            instance = 'ri-' + hashlib.sha256(json.dumps(['injected', epoch], separators=(',', ':')).encode()).hexdigest()[:16]
+            (root / 'instance-id').write_text(epoch)
+            ready = {'daemon_pid': os.getpid(), 'runtime_instance_id': instance, 'monitor_endpoint': '/unused'}
+            (root / 'daemon-ready.json').write_text(json.dumps(ready))
+            db = sqlite3.connect(root / 'state.db')
+            db.execute('CREATE TABLE runtime_instances(runtime_instance_id TEXT, source TEXT, epoch TEXT, created_seq INTEGER)')
+            db.execute('INSERT INTO runtime_instances VALUES(?, ?, ?, 1)', (instance, 'injected', epoch))
+            db.commit()
+            db.close()
+            source = source.replace('/state/', directory + '/').replace('/run/thala/', directory + '/')
+            for runtime in (instance, 'ri-ignored-injection'):
+                with self.subTest(runtime=runtime):
+                    reply = json.dumps({'runtime_status': {'runtime_instance_id': runtime}}).encode() + b'\n'
+                    stream = MagicMock()
+                    stream.__enter__.return_value = stream
+                    stream.makefile.return_value.__enter__.return_value.readline.return_value = reply
+                    with patch('socket.socket', return_value=stream), patch('sys.argv', ['verifier', str(os.getpid())]), contextlib.redirect_stdout(io.StringIO()) as output:
+                        if runtime == instance:
+                            exec(compile(source, 'runtime-instance-verifier', 'exec'), {})
+                            self.assertEqual(output.getvalue().strip(), instance)
+                        else:
+                            with self.assertRaises(AssertionError):
+                                exec(compile(source, 'runtime-instance-verifier', 'exec'), {})
+
+    def test_f_doctor_main_loop_reaches_container_start_without_builtin_override(self):
+        branch = SCRIPT.split('  # This live daemon case needs the Core-owned database', 1)[1]
+        branch = branch.split('  wait_ready "$doctor_container"', 1)[0]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = root / 'wp4a1-doctor-config'
+            config.mkdir()
+            (config / 'daemon.json').write_text('{}')
+            program = '''set -eu
+test_image=candidate release_image=release repo_volume=''
+state_volume=state git_volume=git claim_volume=claim releases_volume=releases
+new_volumes() { :; }
+prepare_config() { :; }
+prepare_initialized_volumes() { :; }
+init_repo() { :; }
+docker_bridge_gateway() { echo gateway; }
+start_docker_api_listener() { :; }
+docker() { printf '%s\\n' "$@" > "$CAPTURE"; exit 73; }
+''' + '\n# This live daemon case needs the Core-owned database' + branch
+            result = subprocess.run(['bash', '-c', program], text=True, capture_output=True,
+                                    env={**os.environ, 'work_dir': directory, 'CAPTURE': str(root / 'argv')})
+            self.assertEqual(result.returncode, 73, result.stderr)
+            arguments = (root / 'argv').read_text().splitlines()
+            self.assertEqual(arguments[:2], ['run', '-d'])
+            self.assertIn('candidate', arguments)
+            self.assertFalse(any('dst=/opt/thala/builtin-release' in arg for arg in arguments))
+
+    def test_f_c8c3_helper_build_uses_image_with_empty_host_cargo_cache(self):
+        entry = Path(__file__).with_name('wp4a2.sh').read_text()
+        build = 'helper_target=' + entry.split('helper_target=', 1)[1].split('export WP4A2_READY', 1)[0]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            program = '''set -eu
+cargo() { echo 'host cargo must not run' >&2; return 99; }
+docker() {
+  printf '%s\\n' "$@" > "$CAPTURE"
+  mkdir -p "$work_dir/process-probe-target"
+  printf '#!/bin/sh\\nexit 0\\n' > "$work_dir/process-probe-target/wp4a2-process-probe"
+  chmod +x "$work_dir/process-probe-target/wp4a2-process-probe"
+}
+''' + build
+            result = subprocess.run(['bash', '-c', program], text=True, capture_output=True,
+                                    env={**os.environ, 'work_dir': directory, 'repo_root': str(Path(__file__).resolve().parents[2]),
+                                         'release_image': 'candidate', 'CARGO_HOME': str(root / 'empty-cargo'), 'CAPTURE': str(root / 'argv')})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            arguments = (root / 'argv').read_text().splitlines()
+            self.assertIn('candidate', arguments)
+            self.assertIn('--network', arguments)
+            self.assertIn('none', arguments)
+
+    def test_f_vol3_image_metadata_matches_core(self):
+        dockerfile = Path(__file__).resolve().parents[1] / 'Dockerfile'
+        generator = dockerfile.read_text().split("cat > /usr/local/libexec/thala-builtin-release.py <<'PY'\n", 1)[1].split('\nPY', 1)[0]
+        for flavor in ('release', 'test_support'):
+            with self.subTest(flavor=flavor), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / 'bin').mkdir()
+                binary = root / 'bin/thala-core'
+                binary.write_text('#!/bin/sh\nprintf \'%s\\n\' \'{"build_flavor":"' + flavor + '","source_tree":"unknown"}\'\n')
+                binary.chmod(0o555)
+                (root / 'harness-versions.json').write_text('{}')
+                with patch('sys.argv', ['generator', directory]):
+                    exec(compile(generator, 'image-metadata-generator', 'exec'), {})
+                manifest = json.loads((root / 'builtin-release/manifest.json').read_text())
+                self.assertEqual(manifest['binary_sha256'], hashlib.sha256(binary.read_bytes()).hexdigest())
+                self.assertIsNone(manifest['source_tree'])
+                self.assertEqual(manifest['daemon_protocol'], 1)
+                self.assertEqual(manifest['monitor_wire'], 2)
+                self.assertEqual(manifest['build_flavor'], flavor)
+                self.assertRegex((root / 'builtin-release/image-build-id').read_text(), r'^[0-9a-f]{64}\n$')
+                # Builtin contains metadata only; the product must use bin/thala-core.
+                self.assertFalse((root / 'builtin-release/thala-core').exists())
+                for path in (root / 'builtin-release').iterdir():
+                    path.chmod(0o644)
+                (root / 'builtin-release').chmod(0o755)
+
+    def test_f_vol4_control_directory_has_one_mount(self):
+        function = SCRIPT.split('start_runtime() {', 1)[1].split('\ndocker_bridge_gateway()', 1)[0]
+        with tempfile.TemporaryDirectory() as directory:
+            capture = Path(directory) / 'argv'
+            program = '''set -eu
+release_image=release test_image=test repo_volume=''
+state_volume=state git_volume=git claim_volume=claim releases_volume=releases
+cleanup_runtime() { :; }
+docker() { printf '%s\\n' "$@" > "$CAPTURE"; }
+start_runtime() {''' + function + '\nstart_runtime runtime release /config /credentials none /control\n'
+            subprocess.run(['bash', '-c', program], check=True,
+                           env={**os.environ, 'CAPTURE': str(capture)})
+            arguments = capture.read_text().splitlines()
+            mounts = [value for value in arguments if
+                      'dst=/run/wp4a2-control' in value or value.startswith('/run/wp4a2-control:')]
+            self.assertEqual(len(mounts), 1, mounts)
+
+    def test_f_c8c3_new_identity_is_saved_separately(self):
+        source = SCRIPT.split('cat > "$c8c3_script" <<\'PY\'\n', 1)[1].split('\nPY', 1)[0]
+        with tempfile.TemporaryDirectory() as directory:
+            source = source.replace("'/claim/", "'" + directory + '/')
+            # Keep /proc real; only the persisted volume path is relocated into a tempdir.
+            previous = {'pid': os.getpid(), 'start_time': 0}
+            old_path = Path(directory) / 'c8c3-process.json'
+            old_path.write_text(json.dumps(previous))
+            with patch('sys.argv', ['fixture', 'new']), patch('os.fork', return_value=os.getpid()), \
+                    patch('signal.pause', side_effect=SystemExit), contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    exec(compile(source, 'c8c3-fixture', 'exec'), {})
+            self.assertEqual(json.loads(old_path.read_text()), previous)
+            new_path = Path(directory) / 'c8c3-process-new.json'
+            self.assertTrue(new_path.is_file(), 'new process identity was never persisted')
+            actual = json.loads(new_path.read_text())
+            self.assertEqual(actual['pid'], previous['pid'])
+            self.assertGreater(actual['start_time'], previous['start_time'])
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -10,6 +10,20 @@ fn main() -> ExitCode {
         print_build_info();
         return ExitCode::SUCCESS;
     }
+    if std::env::args().nth(1).as_deref() == Some("--release-manifest") {
+        return match thala_daemon::release::executable_manifest()
+            .and_then(|manifest| serde_json::to_string(&manifest).map_err(std::io::Error::other))
+        {
+            Ok(manifest) => {
+                println!("{manifest}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -56,11 +70,50 @@ fn run() -> std::io::Result<()> {
             config.validate()?;
             return thala_daemon::db::initialize(&config, &key);
         }
+        CoreArguments::Backup {
+            config_path,
+            destination,
+        } => {
+            let config = load_config(config_path)?;
+            config.validate()?;
+            let digest = thala_daemon::release::backup_database(
+                std::path::Path::new(&config.paths.state_db),
+                &destination,
+            )?;
+            println!("{digest}");
+            return Ok(());
+        }
+        CoreArguments::Restore {
+            config_path,
+            source,
+            promotion,
+        } => {
+            let config = load_config(config_path)?;
+            config.validate()?;
+            let digest = thala_daemon::release::restore_database(
+                std::path::Path::new(&config.paths.state_db),
+                &source,
+                Some(&promotion),
+                true,
+                "daemon",
+                std::time::Duration::from_secs(30),
+            )?;
+            println!("{digest}");
+            return Ok(());
+        }
         CoreArguments::Run {
             config_path,
             isolation,
             runtime_instance_id,
-        } => (config_path, isolation, runtime_instance_id),
+            allow_migration,
+        } => {
+            if let Some(promotion) = allow_migration {
+                let config = load_config(&config_path)?;
+                config.validate()?;
+                thala_daemon::release::allow_migration(&config, &promotion)?;
+            }
+            (config_path, isolation, runtime_instance_id)
+        }
     };
     let config = load_config(config_path)?;
     #[cfg(feature = "test-support")]
@@ -86,6 +139,10 @@ fn run() -> std::io::Result<()> {
         }
         _ => unreachable!("parse_args validates isolation mode"),
     };
+    #[cfg(feature = "test-support")]
+    if thala_daemon::release::run_fixture(&config, &runtime_instance_id)? {
+        return Ok(());
+    }
     thala_daemon::core_loop::run_core(config, runtime_instance_id, isolation)
 }
 
@@ -130,6 +187,15 @@ fn parse_core_crash_point(name: &str) -> Option<thala_daemon::crash_point::Crash
 }
 
 enum CoreArguments {
+    Backup {
+        config_path: PathBuf,
+        destination: PathBuf,
+    },
+    Restore {
+        config_path: PathBuf,
+        source: PathBuf,
+        promotion: String,
+    },
     Init {
         config_path: PathBuf,
         key: VolumeSetKey,
@@ -138,6 +204,7 @@ enum CoreArguments {
         config_path: PathBuf,
         isolation: String,
         runtime_instance_id: String,
+        allow_migration: Option<String>,
     },
 }
 
@@ -158,14 +225,26 @@ fn parse_args_from(
     let mut runtime_instance = None;
     let mut initialize = false;
     let mut volume_set_key = None;
+    let mut backup = None;
+    let mut restore = None;
+    let mut promotion = None;
+    let mut migration = None;
+    let mut protocol = None;
     while let Some(argument) = args.next() {
         match argument.as_str() {
             "--init" => initialize = true,
-            "--config" | "--isolation" | "--runtime-instance" | "--volume-set-key" => {
+            "--config" | "--isolation" | "--runtime-instance" | "--volume-set-key"
+            | "--backup-to" | "--restore-from" | "--promotion" | "--allow-migration"
+            | "--daemon-protocol" => {
                 let value = args
                     .next()
                     .ok_or_else(|| invalid_input(format!("missing value after {argument}")))?;
                 match argument.as_str() {
+                    "--backup-to" => backup = Some(PathBuf::from(value)),
+                    "--restore-from" => restore = Some(PathBuf::from(value)),
+                    "--promotion" => promotion = Some(value),
+                    "--allow-migration" => migration = Some(value),
+                    "--daemon-protocol" => protocol = Some(value),
                     "--config" => config = Some(PathBuf::from(value)),
                     "--isolation" => isolation = Some(value),
                     "--runtime-instance" => runtime_instance = Some(value),
@@ -179,6 +258,44 @@ fn parse_args_from(
     let config = config
         .or(config_from_environment)
         .ok_or_else(|| invalid_input("--config or THALA_CONFIG is required"))?;
+    if protocol.as_deref().is_some_and(|p| p != "1") {
+        return Err(invalid_input("DAEMON_PROTOCOL mismatch"));
+    }
+    if backup.is_some() || restore.is_some() {
+        if initialize
+            || volume_set_key.is_some()
+            || isolation.is_some()
+            || runtime_instance.is_some()
+            || migration.is_some()
+            || (backup.is_some() && restore.is_some())
+        {
+            return Err(invalid_input(
+                "maintenance entry cannot combine run/init flags",
+            ));
+        }
+        if let Some(destination) = backup {
+            if promotion.is_some() {
+                return Err(invalid_input("--promotion requires --restore-from"));
+            }
+            return Ok(CoreArguments::Backup {
+                config_path: config,
+                destination,
+            });
+        }
+        return Ok(CoreArguments::Restore {
+            config_path: config,
+            source: restore.expect("restore checked"),
+            promotion: promotion
+                .filter(|p| !p.trim().is_empty())
+                .ok_or_else(|| invalid_input("--restore-from requires --promotion"))?,
+        });
+    }
+    if promotion.is_some() {
+        return Err(invalid_input("--promotion requires --restore-from"));
+    }
+    if initialize && (migration.is_some() || protocol.is_some()) {
+        return Err(invalid_input("--init cannot combine release flags"));
+    }
     if initialize {
         if isolation.is_some() || runtime_instance.is_some() {
             return Err(invalid_input(
@@ -218,6 +335,7 @@ fn parse_args_from(
         config_path: config,
         isolation,
         runtime_instance_id: runtime_instance,
+        allow_migration: migration,
     })
 }
 
@@ -230,6 +348,43 @@ mod tests {
     use super::{parse_args_from, parse_core_crash_point, CoreArguments};
     use std::path::Path;
     use thala_daemon::crash_point::CrashPoint;
+
+    #[test]
+    fn c8_d3_core_accepts_guarded_maintenance_entry_points() {
+        let parse = |arguments: &[&str]| {
+            parse_args_from(
+                arguments.iter().map(|v| (*v).into()),
+                Some("fixture.json".into()),
+            )
+        };
+        assert!(parse(&["--backup-to", "backup.sqlite"]).is_ok());
+        assert!(parse(&[
+            "--restore-from",
+            "backup.sqlite",
+            "--promotion",
+            "promotion-1"
+        ])
+        .is_ok());
+        assert!(parse(&["--restore-from", "backup.sqlite"]).is_err());
+        assert!(parse(&[
+            "--isolation",
+            "same_uid_opt_in",
+            "--runtime-instance",
+            "fixture",
+            "--daemon-protocol",
+            "1"
+        ])
+        .is_ok());
+        assert!(parse(&[
+            "--isolation",
+            "same_uid_opt_in",
+            "--runtime-instance",
+            "fixture",
+            "--daemon-protocol",
+            "99"
+        ])
+        .is_err());
+    }
 
     #[test]
     fn wp12b_core_candidate_crash_points_are_accepted() {

@@ -125,6 +125,8 @@ impl TrustMode {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProcessIdentity {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    build: Option<thala_domain::ids::BuildId>,
     pid: u32,
     process_start_time: u64,
     nonce: String,
@@ -137,6 +139,8 @@ struct ProcessIdentity {
 #[derive(Serialize)]
 #[serde(deny_unknown_fields)]
 struct DaemonReady {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    monitor_wire: Option<u32>,
     runtime_instance_id: String,
     daemon_pid: u32,
     daemon_start_unix: u64,
@@ -333,7 +337,7 @@ fn run_daemon() -> io::Result<()> {
         &environment,
     )?;
     check_database_ownership(&config, trust_mode, false)?;
-    let schema_range = thala_daemon::cli::current_schema_range();
+    let schema_range = thala_daemon::release::daemon_schema_range();
     let connection = thala_store::connection::open_checked(
         Path::new(&config.paths.state_db),
         &schema_range,
@@ -341,7 +345,7 @@ fn run_daemon() -> io::Result<()> {
     )
     .map_err(store_io)?;
     ensure_db_sidecar_ownership(&config, trust_mode)?;
-    thala_daemon::release::startup()?;
+    thala_daemon::release::startup(&config, &connection)?;
     thala_daemon::cred::initial_sync()?;
     thala_daemon::uid_lease::reconcile(&connection)?;
     thala_daemon::gates::load(&connection)?;
@@ -457,14 +461,20 @@ fn run_daemon() -> io::Result<()> {
     wait_for_monitor(&config.paths.monitor_endpoint, &mut monitor)?;
 
     let mut core_lock_observation = None;
-    let mut core = ensure_core(
-        &config,
-        &config_path,
-        trust_mode,
-        &runtime_instance.runtime_instance_id,
-        &mut core_lock_observation,
-    )?;
+    let mut core = if thala_daemon::release::owns_core(&connection)? {
+        None
+    } else {
+        ensure_core(
+            &config,
+            &config_path,
+            trust_mode,
+            &runtime_instance.runtime_instance_id,
+            &mut core_lock_observation,
+        )?
+    };
     let mut ready = DaemonReady {
+        monitor_wire: (config.deployment == thala_daemon::config::DeploymentKind::Container)
+            .then_some(thala_daemon::release::MONITOR_WIRE),
         runtime_instance_id: runtime_instance.runtime_instance_id.clone(),
         daemon_pid: std::process::id(),
         daemon_start_unix: unix_now(),
@@ -496,6 +506,7 @@ fn run_daemon() -> io::Result<()> {
     let mut core_started_at = core.as_ref().map(|_| std::time::Instant::now());
     let mut core_restarts_exhausted = false;
     let mut next_core_restart_at = None;
+    let mut owned_connection = Some(connection);
     loop {
         if shutdown_requested() {
             break;
@@ -506,14 +517,30 @@ fn run_daemon() -> io::Result<()> {
         {
             break;
         }
+        let release_owns_core = thala_daemon::release::tick(
+            &config,
+            &config_path,
+            &mut owned_connection,
+            &mut core,
+            trust_mode.argument(),
+            &ready.runtime_instance_id,
+        )?;
+        let connection = owned_connection
+            .as_ref()
+            .ok_or_else(|| invalid_data("daemon maintenance connection missing"))?;
+        if !thala_daemon::gates::git_effects_open(connection)? {
+            thread::sleep(deadlines.loop_interval);
+            continue;
+        }
         let mut doctor_entries = Vec::new();
+        doctor_entries.extend(thala_daemon::release::doctor_entry(connection)?);
         let (observed_source, observed_epoch) = runtime_epoch()?;
         if runtime_instance.source != observed_source || runtime_instance.epoch != observed_epoch {
             launch_enabled = false;
-            if old_instance_jobs_exited(&config, &connection, &observed_epoch, &mut doctor_entries)?
+            if old_instance_jobs_exited(&config, connection, &observed_epoch, &mut doctor_entries)?
             {
                 runtime_instance = record_runtime_instance(
-                    &connection,
+                    connection,
                     observed_source,
                     &observed_epoch,
                     unix_now(),
@@ -530,19 +557,19 @@ fn run_daemon() -> io::Result<()> {
             runtime_instance.source != observed_source || runtime_instance.epoch != observed_epoch;
         doctor_entries.extend(thala_daemon::worktree::worktree_reconcile(
             &config,
-            &connection,
+            connection,
             unix_now(),
         ));
         rediscover_uncollected_jobs(
             &config,
-            &connection,
+            connection,
             &runtime_instance.runtime_instance_id,
             epoch_gate_closed,
             &mut doctor_entries,
         )?;
         rediscover_orphan_runtime_directories(
             &config,
-            &connection,
+            connection,
             &mut isolated_orphans,
             &mut doctor_entries,
         )?;
@@ -554,7 +581,7 @@ fn run_daemon() -> io::Result<()> {
             thala_daemon::platform::windows::process_tree_port(config.inherited_env.clone());
         thala_daemon::launch::rediscover_ready_jobs(
             &config,
-            &connection,
+            connection,
             &runtime_instance.runtime_instance_id,
             &mut doctor_entries,
             &process_tree,
@@ -563,10 +590,10 @@ fn run_daemon() -> io::Result<()> {
             &mut discovery_receivers,
             &mut pending_discovery,
             &mut discovery_records,
-            &connection,
+            connection,
         )?;
         reap_wrapper_children(&mut wrapper_children)?;
-        if let Some(child) = core.as_mut() {
+        if let Some(child) = core.as_mut().filter(|_| !release_owns_core) {
             if child.try_wait()?.is_some() {
                 core = None;
                 let exited_at = std::time::Instant::now();
@@ -596,6 +623,7 @@ fn run_daemon() -> io::Result<()> {
             reconcile_core_identity(&config, trust_mode, &mut core_lock_observation)?;
         }
         if core.is_none()
+            && !release_owns_core
             && !core_restarts_exhausted
             && next_core_restart_at
                 .map_or(true, |restart_at| std::time::Instant::now() >= restart_at)
@@ -625,7 +653,7 @@ fn run_daemon() -> io::Result<()> {
         } else if let Some(isolation) = trust_mode.isolation() {
             let refresh = thala_daemon::launch::launch_ready_jobs_with_runtime_timeout(
                 &config,
-                &connection,
+                connection,
                 &runtime_instance.runtime_instance_id,
                 Some(isolation),
                 &discovery_records,
@@ -661,7 +689,7 @@ fn run_daemon() -> io::Result<()> {
         }
         doctor_entries.extend(discovery_refusal.iter().cloned());
         doctor_entries.extend(thala_daemon::github::doctor_entry(
-            &connection,
+            connection,
             &config,
             unix_now(),
         ));
@@ -673,8 +701,7 @@ fn run_daemon() -> io::Result<()> {
         if shutdown_requested() {
             break;
         }
-        thala_daemon::schedule::tick(&connection, &config)?;
-        thala_daemon::release::process_requests(&connection)?;
+        thala_daemon::schedule::tick(connection, &config)?;
         thread::sleep(deadlines.loop_interval);
     }
 
@@ -2008,6 +2035,7 @@ fn ensure_core(
     }
     note_core_lock_available(observation);
     drop(core_lock);
+    thala_daemon::release::validate_current_for_spawn(config)?;
     spawn_core(config, config_path, trust, instance).map(Some)
 }
 
@@ -2137,6 +2165,12 @@ fn spawn_core(
             trust.argument(),
             "--runtime-instance",
             instance,
+        ]);
+    }
+    if test_core.is_none() && config.deployment == thala_daemon::config::DeploymentKind::Container {
+        command.args([
+            "--daemon-protocol",
+            &thala_daemon::release::DAEMON_PROTOCOL.to_string(),
         ]);
     }
     for (key, value) in &config.inherited_env {
@@ -2696,6 +2730,7 @@ mod tests {
             runtime_instance_id: "ri-observe".into(),
             daemon_pid: 19,
             daemon_start_unix: 23,
+            monitor_wire: None,
             monitor_endpoint: "monitor.sock".into(),
             isolation: None,
         };

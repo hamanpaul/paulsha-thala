@@ -171,15 +171,111 @@ fn install_builtin(
         set_owner(&staged_manifest, owner)?;
         sync_file(&staged_manifest)?;
         sync_directory(&staging)?;
-        set_mode(&staging, 0o555)?;
-        fs::rename(&staging, build_path)?;
-        sync_directory(releases)?;
+        let manifest: ReleaseManifestRecord =
+            serde_json::from_slice(&read_regular_file(manifest_path)?).map_err(io::Error::other)?;
+        publish_staged(releases, &staging, &manifest, owner)?;
+        let _ = build_path;
         Ok(())
     })();
     if install.is_err() {
         let _ = fs::remove_dir_all(&staging);
     }
     install
+}
+
+/// Publish an already copied/probed staging directory using the bootstrap immutable contract.
+pub(crate) fn publish_staged(
+    releases: &Path,
+    staging: &Path,
+    manifest: &ReleaseManifestRecord,
+    owner: Option<(u32, u32)>,
+) -> io::Result<()> {
+    let binary = staging.join("thala-core");
+    if manifest.source_tree.is_none()
+        || manifest.format_version != 1
+        || sha256_file(&binary)? != manifest.binary_sha256
+        || manifest.release.0 != manifest.binary_sha256.to_string()[..16]
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid staged release identity",
+        ));
+    }
+    let path = staging.join("manifest.json");
+    if path.exists() {
+        let existing: ReleaseManifestRecord =
+            serde_json::from_slice(&read_regular_file(&path)?).map_err(io::Error::other)?;
+        if existing != *manifest {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "staged manifest differs",
+            ));
+        }
+    } else {
+        fs::write(
+            &path,
+            serde_json::to_vec(manifest).map_err(io::Error::other)?,
+        )?;
+    }
+    set_mode(&binary, 0o555)?;
+    set_mode(&path, 0o444)?;
+    set_owner(&binary, owner)?;
+    set_owner(&path, owner)?;
+    set_owner(staging, owner)?;
+    sync_file(&binary)?;
+    sync_file(&path)?;
+    sync_directory(staging)?;
+    let destination = releases.join(format!("build-{}", manifest.release.0));
+    if destination.exists() {
+        validate_release_directory(&destination, owner)?;
+        let existing: ReleaseManifestRecord =
+            serde_json::from_slice(&read_regular_file(&destination.join("manifest.json"))?)
+                .map_err(io::Error::other)?;
+        if existing != *manifest {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "existing release manifest conflicts",
+            ));
+        }
+        return Ok(());
+    }
+    set_mode(staging, 0o555)?;
+    fs::rename(staging, destination)?;
+    sync_directory(releases)
+}
+
+pub(crate) fn verify_installed(path: &Path, owner: Option<(u32, u32)>) -> io::Result<()> {
+    validate_release_directory(path, owner)
+}
+
+/// Install the image binary without selecting it; promotion owns current after initialization.
+pub(crate) fn install_image(
+    releases: &Path,
+    builtin: &Path,
+    binary: &Path,
+    owner: Option<(u32, u32)>,
+) -> io::Result<(ReleaseManifestRecord, BuildId)> {
+    let manifest: ReleaseManifestRecord =
+        serde_json::from_slice(&read_regular_file(&builtin.join("manifest.json"))?)
+            .map_err(io::Error::other)?;
+    let image = parse_build_id(
+        String::from_utf8(read_regular_file(&builtin.join("image-build-id"))?)
+            .map_err(io::Error::other)?
+            .trim(),
+    )?;
+    let staging = releases.join(format!(".staging-{}", random_hex(8)?));
+    fs::create_dir(&staging)?;
+    set_mode(&staging, 0o711)?;
+    let result = (|| {
+        fs::copy(binary, staging.join("thala-core"))?;
+        publish_staged(releases, &staging, &manifest, owner)?;
+        Ok((manifest, image))
+    })();
+    if staging.exists() {
+        let _ = set_mode(&staging, 0o711);
+        let _ = fs::remove_dir_all(staging);
+    }
+    result
 }
 
 fn read_regular_file(path: &Path) -> io::Result<Vec<u8>> {

@@ -1,21 +1,43 @@
-//! M4 CLI 子命令 `restore`（規格 §13.3 預切檔）。WP0b：參數與執行函式皆為 stub。
-//! 實作的包只改本檔；`mod.rs` 的 match 與 cli.rs 分派已寫定。
-
-use std::collections::BTreeMap;
-
+//! Stopped-volume restore. Automatic rollback is a separate guarded Core entry.
 use crate::cli::CliError;
 use crate::config::DaemonConfig;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-/// `thala restore` 的參數（WP0b：尚無欄位）。
 #[derive(Debug, clap::Args)]
-pub(crate) struct RestoreArgs {}
-
-/// 執行 `thala restore`。WP0b：回 NOT_IMPLEMENTED。
+pub(crate) struct RestoreArgs {
+    backup: PathBuf,
+    #[arg(long)]
+    accept_loss: bool,
+}
 pub(crate) fn run(
+    _args: &RestoreArgs,
+    _config: &DaemonConfig,
+    _environment: &BTreeMap<String, String>,
+) -> Result<String, CliError> {
+    Err(CliError::Input("請使用 thala volume restore-backup"))
+}
+pub(crate) fn run_volume(
     args: &RestoreArgs,
     config: &DaemonConfig,
     environment: &BTreeMap<String, String>,
 ) -> Result<String, CliError> {
-    let _ = (args, config, environment);
-    Err(CliError::Input(super::NOT_IMPLEMENTED))
+    let origin = environment
+        .get("USER")
+        .or_else(|| environment.get("USERNAME"))
+        .map_or("operator", String::as_str);
+    let digest = crate::release::restore_database(
+        Path::new(&config.paths.state_db),
+        &args.backup,
+        None,
+        args.accept_loss,
+        origin,
+        Duration::from_secs(30),
+    )
+    .map_err(|error| {
+        eprintln!("{error}");
+        CliError::Rejected("備份還原遭拒絕；請確認已停機並檢查 --accept-loss")
+    })?;
+    Ok(format!("備份已還原：{digest}"))
 }

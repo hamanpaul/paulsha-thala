@@ -289,7 +289,11 @@ where
     };
     // A release switch holds all forge effects.  Do this before creating periodic intents too,
     // so the hold cannot turn into a post-restore request backlog created by this daemon.
-    if !crate::gates::git_effects_open(connection)? {
+    if connection
+        .path()
+        .is_some_and(|path| crate::release::maintenance_requested(Path::new(path)))
+        || !crate::gates::git_effects_open(connection)?
+    {
         return Ok(());
     }
     let mut now_unix = now_unix;
@@ -315,7 +319,9 @@ pub fn tick(connection: &rusqlite::Connection, config: &DaemonConfig) -> io::Res
 /// opens its own SQLite connection so it can perform network I/O without borrowing the daemon
 /// loop's connection or blocking the next launch pass.
 pub fn tick_background(config: &DaemonConfig) -> io::Result<()> {
-    if config.forge.is_none() {
+    if config.forge.is_none()
+        || crate::release::maintenance_requested(Path::new(&config.paths.state_db))
+    {
         return Ok(());
     }
     let effects_open = thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
@@ -346,14 +352,25 @@ pub fn tick_background(config: &DaemonConfig) -> io::Result<()> {
         let handle = thread::Builder::new()
             .name("thala-forge".into())
             .spawn(move || {
-                let result = thala_store::connection::open_checked(
-                    Path::new(&config.paths.state_db),
-                    &crate::cli::current_schema_range(),
-                    true,
-                )
-                .map_err(store_error)
-                .and_then(|connection| {
-                    service_configured_pending_with_clock(&connection, &config, unix_now)
+                let registration =
+                    crate::release::register_connection(Path::new(&config.paths.state_db));
+                let result = registration.and_then(|_registration| {
+                    if crate::release::maintenance_requested(Path::new(&config.paths.state_db)) {
+                        return Ok(());
+                    }
+                    thala_store::connection::open_checked(
+                        Path::new(&config.paths.state_db),
+                        &crate::release::daemon_schema_range(),
+                        true,
+                    )
+                    .map_err(store_error)
+                    .and_then(|connection| {
+                        if crate::release::maintenance_requested(Path::new(&config.paths.state_db))
+                        {
+                            return Ok(());
+                        }
+                        service_configured_pending_with_clock(&connection, &config, unix_now)
+                    })
                 });
                 if let Err(error) = result {
                     eprintln!("forge worker failed: {error}");
@@ -439,7 +456,11 @@ where
     let requests =
         thala_store::facts::load_forge_refresh_requests(connection, true).map_err(store_error)?;
     for request in requests {
-        if !crate::gates::git_effects_open(connection)? {
+        if connection
+            .path()
+            .is_some_and(|path| crate::release::maintenance_requested(Path::new(path)))
+            || !crate::gates::git_effects_open(connection)?
+        {
             break;
         }
         let request_now = now_unix();
@@ -462,7 +483,11 @@ where
                     &mut now_unix,
                 )?;
                 if first == RequestDisposition::NeedsUnconditionalRetry {
-                    if !crate::gates::git_effects_open(connection)? {
+                    if connection
+                        .path()
+                        .is_some_and(|path| crate::release::maintenance_requested(Path::new(path)))
+                        || !crate::gates::git_effects_open(connection)?
+                    {
                         break;
                     }
                     let retry_now = now_unix();
@@ -624,7 +649,11 @@ where
     let has_snapshot = !force_unconditional
         && thala_store::facts::forge_etag_has_valid_snapshot(connection, key)
             .map_err(store_error)?;
-    if !crate::gates::git_effects_open(connection)? {
+    if connection
+        .path()
+        .is_some_and(|path| crate::release::maintenance_requested(Path::new(path)))
+        || !crate::gates::git_effects_open(connection)?
+    {
         // A switch may have started since reservation. Keep the durable request pending; an
         // already committed charge is conservative and is never refunded (D-30).
         return Ok(RequestDisposition::Finished);

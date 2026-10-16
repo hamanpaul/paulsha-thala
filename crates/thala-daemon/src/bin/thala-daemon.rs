@@ -2559,6 +2559,89 @@ esac
                 |row| row.kind == thala_domain::release::RefreshKind::AgentDiscovery
                     && row.last_ok_unix.is_some()
             ));
+
+        // F-SNAP1 counterexample: a confirmed removal must reach status even when another
+        // declared source entry is unreadable. Exercise the real tick -> worker -> persistence
+        // path, starting with a durable logged-in observation and without launching any job.
+        let mut config = config;
+        config.harness_tables[0]
+            .credential_files
+            .push(".codex/other.json".into());
+        fs::write(source.join("auth.json"), b"fake credential").unwrap();
+        fs::write(source.join("other.json"), b"other credential").unwrap();
+        for (now, expected_login) in [(103, LoginState::LoggedIn), (104, LoginState::LoggedOut)] {
+            if expected_login == LoginState::LoggedOut {
+                fs::remove_file(source.join("auth.json")).unwrap();
+                fs::remove_file(source.join("other.json")).unwrap();
+                std::os::unix::fs::symlink("absent", source.join("other.json")).unwrap();
+            }
+            assert_eq!(
+                thala_daemon::schedule::tick(&connection, &config, now, &pending),
+                vec![HarnessKind::Codex]
+            );
+            receivers.push(
+                super::queue_daemon_discovery(&config, config.harness_tables.clone()).unwrap(),
+            );
+            thala_daemon::schedule::discovery_queued(HarnessKind::Codex);
+            pending.insert(HarnessKind::Codex);
+            wait(&mut || {
+                super::drain_discovery(
+                    &mut receivers,
+                    &mut pending,
+                    &mut records,
+                    &mut errors,
+                    &connection,
+                )
+                .unwrap();
+                pending.is_empty()
+            });
+            let status =
+                thala_store::facts::load_runtime_status(&connection, super::unix_now()).unwrap();
+            let agent = status
+                .agents
+                .iter()
+                .find(|agent| agent.subscription == "codex")
+                .unwrap();
+            assert_eq!(agent.discovery.as_ref().unwrap().login, expected_login);
+            let availability = thala_domain::agent::availability_inputs(
+                agent.discovery.as_ref().unwrap(),
+                "codex",
+                &agent.agent_model.model,
+                None,
+            );
+            assert_eq!(
+                availability.credential_ok,
+                expected_login == LoginState::LoggedIn
+            );
+            if expected_login == LoginState::LoggedOut {
+                assert_eq!(agent.label, "不可用");
+                assert!(
+                    errors.is_empty(),
+                    "login command must complete after cache revocation"
+                );
+            }
+        }
+        let poll = thala_store::facts::load_refresh_freshness(&connection)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.kind == thala_domain::release::RefreshKind::CredentialPoll)
+            .unwrap();
+        assert_eq!(poll.last_ok_unix, Some(103));
+        assert!(
+            poll.last_error.is_some(),
+            "source error must remain visible after discovery"
+        );
+        assert!(thala_daemon::cred::missing_config_source_files(
+            &config,
+            &config.harness_tables[0].credential_files,
+        )
+        .contains(&".codex/auth.json".into()));
+        assert_eq!(
+            connection
+                .query_row("SELECT count(*) FROM jobs", [], |row| row.get::<_, u64>(0))
+                .unwrap(),
+            0
+        );
     }
 
     #[test]

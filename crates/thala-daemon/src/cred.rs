@@ -55,7 +55,12 @@ pub(crate) fn revoke_cache(cache_dir: &Path) -> io::Result<()> {
     let _lease = cache_generation_lock()
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    clear_cache(cache_dir)
+    clear_cache(cache_dir)?;
+    // Revocation publishes a complete empty HOME source, not a partial failed copy. Discovery
+    // must still run its free login command without the revoked credentials; an absent cache
+    // would prevent that command and leave a previous logged-in snapshot in place. The caller
+    // separately preserves the source failure in credential-poll freshness.
+    create_private_dir(cache_dir)
 }
 
 /// Container source paths use §3.3 names; the command tables describe paths inside HOME.

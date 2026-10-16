@@ -604,14 +604,14 @@ fn build_discovery_environment(
 }
 
 /// Prefer completed harness events that prove a read of a materialized SKILL.md over payload
-/// self-report. `None` means the stream could not be observed; `Some(empty)` is a successful
-/// observation that no materialized skill was read.
+/// self-report. The bool indicates whether the observation is complete. `None` means the stream
+/// could not be observed; only a complete empty observation proves no materialized skill was read.
 pub(crate) fn mechanically_observed_skills(
     harness: HarnessKind,
     stdout: &[u8],
     skill_mount: &Path,
     materialized_skills: &[(String, Digest)],
-) -> Option<Vec<(String, Digest)>> {
+) -> Option<(Vec<(String, Digest)>, bool)> {
     if !matches!(harness, HarnessKind::Codex | HarnessKind::Claude) {
         return None;
     }
@@ -664,12 +664,16 @@ pub(crate) fn mechanically_observed_skills(
             HarnessKind::Agy | HarnessKind::Pi => return None,
         }
     }
-    (observed_stream && !unparsed_command).then(|| {
-        materialized_skills
+    if unparsed_command {
+        eprintln!("skill usage mechanical observation is incomplete: unparsed codex command");
+    }
+    (observed_stream && (!unparsed_command || !observed.is_empty())).then(|| {
+        let skills = materialized_skills
             .iter()
             .filter(|(name, _)| observed.contains(name))
             .cloned()
-            .collect()
+            .collect();
+        (skills, !unparsed_command)
     })
 }
 
@@ -3010,7 +3014,10 @@ mod tests {
                 Path::new("/skills"),
                 &materialized
             ),
-            Some(vec![("periodic-skill".to_owned(), Digest::of(&"periodic"))])
+            Some((
+                vec![("periodic-skill".to_owned(), Digest::of(&"periodic"))],
+                true
+            ))
         );
         assert_eq!(
             mechanically_observed_skills(
@@ -3019,14 +3026,14 @@ mod tests {
                 Path::new("/skills"),
                 &materialized
             ),
-            Some(vec![("other".to_owned(), Digest::of(&"other"))])
+            Some((vec![("other".to_owned(), Digest::of(&"other"))], true))
         );
         assert_eq!(mechanically_observed_skills(
             HarnessKind::Codex,
             br#"{"type":"item.completed","item":{"type":"command_execution","command":"cat --help /skills/periodic-skill/SKILL.md","exit_code":0}}"#,
             Path::new("/skills"),
             &materialized
-        ), Some(Vec::new()));
+        ), Some((Vec::new(), true)));
         assert_eq!(
             mechanically_observed_skills(
                 HarnessKind::Codex,
@@ -3042,7 +3049,7 @@ mod tests {
 {"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"read-failed","is_error":true,"content":"permission denied"}]}}"#,
             Path::new("/skills"),
             &materialized
-        ), Some(Vec::new()));
+        ), Some((Vec::new(), true)));
     }
 
     #[test]
@@ -3067,7 +3074,7 @@ mod tests {
                     Path::new("/skills"),
                     &skills
                 ),
-                Some(vec![]),
+                Some((vec![], true)),
                 "{command}, {exit_code}, {status}"
             );
         }

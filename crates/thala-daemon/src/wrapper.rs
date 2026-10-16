@@ -1607,13 +1607,13 @@ fn empty_collected_facts() -> CollectedFacts {
 fn adopt_mechanically_observed_skills(
     collected: &mut CollectedFacts,
     harness: HarnessKind,
-    mechanically_observed: Option<Vec<(String, Digest)>>,
+    mechanically_observed: Option<(Vec<(String, Digest)>, bool)>,
     skill_usage_reporting: bool,
 ) {
     if !skill_usage_reporting {
         return;
     }
-    let Some(mechanically_observed) = mechanically_observed else {
+    let Some((mechanically_observed, complete)) = mechanically_observed else {
         return;
     };
     if collected.used_skills != mechanically_observed {
@@ -1626,7 +1626,15 @@ fn adopt_mechanically_observed_skills(
             }
         );
     }
-    collected.used_skills = mechanically_observed;
+    if complete {
+        collected.used_skills = mechanically_observed;
+    } else {
+        // Unknown commands cannot disprove auxiliary self-reports, but proved reads must be
+        // retained even when the payload omitted them. Canonicalize the combined positive facts.
+        collected.used_skills.extend(mechanically_observed);
+        collected.used_skills.sort();
+        collected.used_skills.dedup();
+    }
     collected.skill_usage_reported = true;
 }
 
@@ -1720,6 +1728,75 @@ mod launch_validation_tests {
                 result.outcome
             );
         }
+
+        // F-SK6: unknown commands before or after a proven read cannot erase it and make
+        // an otherwise successful result violate the required-skill contract.
+        for (commands, self_reported) in [
+            (
+                ["cat /skills/a/SKILL.md /skills/b/SKILL.md", "git status"],
+                vec![],
+            ),
+            (
+                ["git status", "cat /skills/a/SKILL.md /skills/b/SKILL.md"],
+                vec![],
+            ),
+            // An unparsed reader supplies no negative proof about b. Retain that auxiliary
+            // self-report while adding the proven read of a.
+            (
+                ["cat /skills/a/SKILL.md", "python3 read_skills.py"],
+                vec![skills[1].clone()],
+            ),
+        ] {
+            let events = commands
+                .map(|command| {
+                    serde_json::json!({
+                        "type":"item.completed", "item":{
+                            "type":"command_execution", "command":command,
+                            "exit_code":0, "status":"completed"
+                        }
+                    })
+                    .to_string()
+                })
+                .join("\n");
+            let mut collected = empty_collected_facts();
+            collected.skill_usage_reported = true;
+            collected.used_skills = self_reported;
+            adopt_mechanically_observed_skills(
+                &mut collected,
+                HarnessKind::Codex,
+                crate::discovery::mechanically_observed_skills(
+                    HarnessKind::Codex,
+                    events.as_bytes(),
+                    Path::new("/skills"),
+                    &skills,
+                ),
+                true,
+            );
+            assert_eq!(collected.used_skills, skills);
+            let mut terminal = super::config_invalid_terminal(&launch);
+            terminal.exit_code = Some(0);
+            terminal.failure_markers.clear();
+            terminal.observed_agent_model = Some(launch.agent_model.clone());
+            terminal.used_skills = collected.used_skills;
+            terminal.skill_usage_reported = collected.skill_usage_reported;
+            terminal.skills_after = skills.clone();
+            let result = thala_domain::agent::job_result_from_terminal(
+                &launch,
+                &runtime,
+                Some(&terminal),
+                None,
+                &skills.iter().map(|(_, digest)| *digest).collect(),
+                true,
+                &[],
+                &BTreeSet::new(),
+                thala_domain::ids::Seq(1),
+            );
+            assert!(
+                matches!(result.outcome, JobOutcome::Completed { .. }),
+                "{:?}",
+                result.outcome
+            );
+        }
     }
 
     #[test]
@@ -1752,7 +1829,7 @@ mod launch_validation_tests {
         adopt_mechanically_observed_skills(
             &mut collected,
             HarnessKind::Codex,
-            Some(Vec::new()),
+            Some((Vec::new(), true)),
             true,
         );
 
@@ -1767,7 +1844,7 @@ mod launch_validation_tests {
         adopt_mechanically_observed_skills(
             &mut collected,
             HarnessKind::Claude,
-            Some(Vec::new()),
+            Some((Vec::new(), true)),
             false,
         );
 

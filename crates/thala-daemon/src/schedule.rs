@@ -83,10 +83,12 @@ fn tick_state(context: TickContext<'_>, state: &mut ScheduleState) -> io::Result
             let content = include_contents
                 .then(|| credential_fingerprint(source, true))
                 .transpose()?;
-            let changed = state.credential_source.as_ref() != Some(&fingerprint)
-                || content.as_ref().is_some_and(|content| {
-                    state.credential_source_content.as_ref() != Some(content)
-                });
+            let changed = credential_source_changed(
+                state.credential_source.as_ref(),
+                state.credential_source_content.as_ref(),
+                &fingerprint,
+                content.as_ref(),
+            );
             if changed {
                 crate::cred::sync_from_source(
                     source,
@@ -111,16 +113,45 @@ fn tick_state(context: TickContext<'_>, state: &mut ScheduleState) -> io::Result
         result?;
     }
 
-    let discovery_due = state.last_discovery_unix.map_or(true, |previous| {
-        now_unix.saturating_sub(previous) >= config.discovery_interval_secs.max(1)
-    });
-    if discovery_due {
+    if state.last_discovery_unix.is_none() {
+        // M3 queues the startup discovery before this periodic tick is entered.  Establishing the
+        // baseline here prevents the scheduler from issuing a duplicate discovery immediately.
+        state.last_discovery_unix = Some(now_unix);
+    } else if periodic_discovery_due(
+        state.last_discovery_unix,
+        now_unix,
+        config.discovery_interval_secs,
+    ) {
         state.last_discovery_unix = Some(now_unix);
         due.extend(config.harness_tables.iter().map(|table| table.harness));
     }
     // AgentDiscovery freshness is written by the persistence caller after its free commands
     // complete.  Scheduling is not a successful observation.
     Ok(due.into_iter().collect())
+}
+
+/// The first credential poll establishes the post-startup baseline.  Startup already rebuilt the
+/// tmpfs cache, so treating that first fingerprint as a change would enqueue duplicate discovery.
+fn credential_source_changed(
+    previous_fingerprint: Option<&Digest>,
+    previous_content: Option<&Digest>,
+    fingerprint: &Digest,
+    content: Option<&Digest>,
+) -> bool {
+    let Some(previous_fingerprint) = previous_fingerprint else {
+        return false;
+    };
+    previous_fingerprint != fingerprint
+        || content.is_some_and(|content| previous_content != Some(content))
+}
+
+fn periodic_discovery_due(
+    last_discovery_unix: Option<u64>,
+    now_unix: u64,
+    interval_secs: u64,
+) -> bool {
+    last_discovery_unix
+        .is_some_and(|previous| now_unix.saturating_sub(previous) >= interval_secs.max(1))
 }
 
 /// Metadata notices normal changes; every tenth pass includes file content to catch a replacement
@@ -227,5 +258,45 @@ mod tests {
         #[cfg(unix)]
         assert_ne!(before_inode, fs::metadata(&current).unwrap().ino());
         assert_ne!(before, after);
+    }
+
+    #[test]
+    fn s11_12_periodic_discovery_waits_for_interval_after_startup_discovery() {
+        let interval = 600;
+
+        assert!(!periodic_discovery_due(None, 1_000, interval));
+        assert!(!periodic_discovery_due(Some(1_000), 1_599, interval));
+        assert!(periodic_discovery_due(Some(1_000), 1_600, interval));
+    }
+
+    #[test]
+    fn s11_12_initial_credential_poll_establishes_baseline_without_rediscovery() {
+        let fingerprint = Digest::of(&"credential-source");
+        let content = Digest::of(&"credential-content");
+
+        assert!(!credential_source_changed(
+            None,
+            None,
+            &fingerprint,
+            Some(&content)
+        ));
+        assert!(!credential_source_changed(
+            Some(&fingerprint),
+            Some(&content),
+            &fingerprint,
+            Some(&content)
+        ));
+        assert!(credential_source_changed(
+            Some(&fingerprint),
+            Some(&content),
+            &Digest::of(&"replacement"),
+            Some(&content)
+        ));
+        assert!(credential_source_changed(
+            Some(&fingerprint),
+            Some(&content),
+            &fingerprint,
+            Some(&Digest::of(&"replacement-content"))
+        ));
     }
 }

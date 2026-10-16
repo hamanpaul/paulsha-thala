@@ -2577,6 +2577,39 @@ mod tests {
     // that state separate, including persist_discovery's freshness check during a pending refresh.
     static DISCOVERY_SCHEDULE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    /// On Windows the discovery environment builder (`build_discovery_environment`) requires
+    /// `SystemRoot` in `inherited_env` to construct PATH, COMSPEC, TEMP, etc. for the discovery
+    /// subprocess. On Unix this returns an empty map.
+    fn windows_inherited_env() -> serde_json::Value {
+        #[cfg(windows)]
+        {
+            let mut map = serde_json::Map::new();
+            if let Some(root) = std::env::var_os("SystemRoot") {
+                map.insert("SystemRoot".into(), serde_json::Value::String(root.to_string_lossy().into_owned()));
+            }
+            serde_json::Value::Object(map)
+        }
+        #[cfg(not(windows))]
+        {
+            serde_json::json!({})
+        }
+    }
+
+    /// Forward Windows-critical environment variables to a child process spawned with `env_clear`.
+    /// Without TEMP/TMP the child cannot create temp files (tempfile, SQLite journal); without
+    /// SystemRoot it cannot locate system DLLs. On Unix this is a no-op.
+    fn forward_windows_child_env(command: &mut std::process::Command) {
+        #[cfg(windows)]
+        for key in ["SystemRoot", "TEMP", "TMP"] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = command;
+    }
+
+
     fn periodic_config(root: &std::path::Path) -> thala_daemon::config::DaemonConfig {
         let mut paths = thala_daemon::config::runtime_paths_from(root, root);
         paths.credential_source_dir = root.join("source").to_string_lossy().into_owned();
@@ -2587,6 +2620,7 @@ mod tests {
             "/harness/codex.json"
         ))
         .unwrap();
+        let inherited_env = windows_inherited_env();
         serde_json::from_value(serde_json::json!({
             "paths": paths, "repo_dir": root, "harness_tables": [table],
             "persona_uids": {}, "core_uid": null, "same_uid_execution_enabled": false,
@@ -2594,7 +2628,7 @@ mod tests {
             "job_timeout_secs": {}, "gate_timeout_secs": 60, "straggler_grace_secs": 1,
             "kill_grace_secs": 1, "retention_secs": 3600, "tick_interval_ms": 10,
             "worktree_capacity": 2, "job_git_identity": ["Test", "test@example.invalid"],
-            "powershell_bin": "pwsh", "inherited_env": {}, "toolchain_executables": {},
+            "powershell_bin": "pwsh", "inherited_env": inherited_env, "toolchain_executables": {},
             "credential_poll_secs": 1, "discovery_interval_secs": 600
         }))
         .unwrap()
@@ -2616,9 +2650,7 @@ mod tests {
                     "tests::s11_12_periodic_discovery_retries_failed_persistence",
                     "--nocapture",
                 ]);
-            if let Some(root) = std::env::var_os("SystemRoot") {
-                child.env("SystemRoot", root);
-            }
+            forward_windows_child_env(&mut child);
             let output = child.output().unwrap();
             assert!(
                 output.status.success(),
@@ -2828,9 +2860,7 @@ mod tests {
                     "tests::s11_12_periodic_discovery_does_not_block_launch_on_store_contention",
                     "--nocapture",
                 ]);
-            if let Some(root) = std::env::var_os("SystemRoot") {
-                child.env("SystemRoot", root);
-            }
+            forward_windows_child_env(&mut child);
             let output = child.output().unwrap();
             assert!(
                 output.status.success(),
@@ -2855,6 +2885,7 @@ mod tests {
             "/harness/codex.json"
         ))
         .unwrap();
+        let inherited_env = windows_inherited_env();
         let config: thala_daemon::config::DaemonConfig =
             serde_json::from_value(serde_json::json!({
                 "paths": paths, "repo_dir": directory.path(), "harness_tables": [table],
@@ -2863,7 +2894,7 @@ mod tests {
                 "job_timeout_secs": {}, "gate_timeout_secs": 60, "straggler_grace_secs": 1,
                 "kill_grace_secs": 1, "retention_secs": 3600, "tick_interval_ms": 10,
                 "worktree_capacity": 2, "job_git_identity": ["Test", "test@example.invalid"],
-                "powershell_bin": "pwsh", "inherited_env": {}, "toolchain_executables": {}
+                "powershell_bin": "pwsh", "inherited_env": inherited_env, "toolchain_executables": {}
             }))
             .unwrap();
         fs::create_dir_all(&config.paths.state_dir).unwrap();

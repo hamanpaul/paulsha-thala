@@ -2585,7 +2585,10 @@ mod tests {
         {
             let mut map = serde_json::Map::new();
             if let Some(root) = std::env::var_os("SystemRoot") {
-                map.insert("SystemRoot".into(), serde_json::Value::String(root.to_string_lossy().into_owned()));
+                map.insert(
+                    "SystemRoot".into(),
+                    serde_json::Value::String(root.to_string_lossy().into_owned()),
+                );
             }
             serde_json::Value::Object(map)
         }
@@ -2608,7 +2611,6 @@ mod tests {
         #[cfg(not(windows))]
         let _ = command;
     }
-
 
     fn periodic_config(root: &std::path::Path) -> thala_daemon::config::DaemonConfig {
         let mut paths = thala_daemon::config::runtime_paths_from(root, root);

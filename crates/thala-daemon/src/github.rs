@@ -1,5 +1,8 @@
 //! M4 forge worker（規格 §10.5）。
 
+#[cfg(any(test, feature = "test-support"))]
+use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -41,6 +44,9 @@ const FORGE_WINDOW_SECS: u64 = 3_600;
 struct GhCli {
     executable: PathBuf,
     token: String,
+    path: Option<OsString>,
+    #[cfg(any(test, feature = "test-support"))]
+    fixture_environment: BTreeMap<OsString, OsString>,
     #[cfg(unix)]
     forge_uid: Option<(u32, u32)>,
 }
@@ -51,31 +57,39 @@ impl GhCli {
             Path::new(&config.paths.credential_source_dir),
             &access.token_file,
         )?;
+        #[cfg(unix)]
+        let forge_uid = config
+            .forge_uid
+            .ok_or_else(|| ForgeError::Spawn("forge 子程序需要獨立的 forge UID".to_owned()))?;
         Ok(Self {
             executable: PathBuf::from("gh"),
             token,
+            path: config.inherited_env.get("PATH").map(OsString::from),
+            #[cfg(any(test, feature = "test-support"))]
+            fixture_environment: fake_gh_environment(&config.inherited_env),
             #[cfg(unix)]
-            forge_uid: config.forge_uid,
+            forge_uid: Some(forge_uid),
         })
     }
 
     #[cfg(all(test, unix))]
-    fn for_test(executable: PathBuf, token: String) -> Self {
+    fn for_test(
+        executable: PathBuf,
+        token: String,
+        fixture_environment: BTreeMap<OsString, OsString>,
+    ) -> Self {
         Self {
             executable,
             token,
+            path: None,
+            #[cfg(any(test, feature = "test-support"))]
+            fixture_environment,
             #[cfg(unix)]
             forge_uid: None,
         }
     }
-}
 
-impl ForgePort for GhCli {
-    fn fetch(
-        &self,
-        key: &ForgeObjectKey,
-        etag: Option<&str>,
-    ) -> Result<ForgeFetchRecord, ForgeError> {
+    fn command_for(&self, key: &ForgeObjectKey, etag: Option<&str>) -> Result<Command, ForgeError> {
         let endpoint = endpoint_for(key)?;
         let mut command = Command::new(&self.executable);
         command.arg("api").arg("--include");
@@ -88,7 +102,9 @@ impl ForgePort for GhCli {
             .env("GH_TOKEN", &self.token)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if let Some(path) = std::env::var_os("PATH") {
+        #[cfg(any(test, feature = "test-support"))]
+        command.envs(&self.fixture_environment);
+        if let Some(path) = &self.path {
             command.env("PATH", path);
         }
         #[cfg(unix)]
@@ -96,11 +112,34 @@ impl ForgePort for GhCli {
             use std::os::unix::process::CommandExt;
             command.uid(uid).gid(gid);
         }
-        let output = command
+        Ok(command)
+    }
+}
+
+impl ForgePort for GhCli {
+    fn fetch(
+        &self,
+        key: &ForgeObjectKey,
+        etag: Option<&str>,
+    ) -> Result<ForgeFetchRecord, ForgeError> {
+        let output = self
+            .command_for(key, etag)?
             .output()
             .map_err(|error| ForgeError::Spawn(error.to_string()))?;
         parse_gh_response(key, &output.stdout, output.status.success())
     }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn fake_gh_environment(inherited_env: &BTreeMap<String, String>) -> BTreeMap<OsString, OsString> {
+    ["THALA_FAKE_GH_SCENARIO", "THALA_FAKE_GH_LOG"]
+        .into_iter()
+        .filter_map(|name| {
+            inherited_env
+                .get(name)
+                .map(|value| (OsString::from(name), OsString::from(value)))
+        })
+        .collect()
 }
 
 /// Runs the configured `gh` port. The daemon schedule owner calls this once its config-aware tick
@@ -412,7 +451,13 @@ fn parse_snapshot_body(key: &ForgeObjectKey, body: &str) -> Result<SnapshotBody,
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::collections::BTreeMap;
     use std::collections::VecDeque;
+    #[cfg(unix)]
+    use std::ffi::OsString;
+    #[cfg(unix)]
+    use std::path::PathBuf;
     use std::sync::Mutex;
 
     use thala_domain::forge::{
@@ -421,8 +466,14 @@ mod tests {
     use thala_domain::ids::Seq;
     use thala_domain::snapshot::SnapshotBody;
 
+    #[cfg(unix)]
+    use crate::config::DaemonConfig;
     use crate::config::ForgeAccessRecord;
 
+    #[cfg(unix)]
+    use super::parse_gh_response;
+    #[cfg(unix)]
+    use super::service_configured_pending;
     use super::{service_pending, ForgeError, ForgeFetchRecord, ForgePort};
 
     struct ScriptedForgePort {
@@ -464,6 +515,52 @@ mod tests {
             hourly_request_limit: limit,
             periodic_secs: 600,
         }
+    }
+
+    #[cfg(unix)]
+    fn configured_daemon(credential_source_dir: &std::path::Path) -> DaemonConfig {
+        let config = serde_json::json!({
+            "paths": {
+                "state_dir": "/tmp/thala-state",
+                "state_db": "/tmp/thala-state/state.db",
+                "runtime_root": "/tmp/thala-runtime",
+                "worktree_root": "/tmp/thala-worktrees",
+                "isolation_root": "/tmp/thala-isolation",
+                "job_home_root": "/tmp/thala-homes",
+                "skill_mount_root": "/tmp/thala-skill-mounts",
+                "skills_root": "/tmp/thala-skills",
+                "skill_cache_root": "/tmp/thala-skill-cache",
+                "credential_source_home": "/tmp/thala-credentials",
+                "monitor_endpoint": "/tmp/thala-state/monitor.sock",
+                "credential_source_dir": credential_source_dir,
+            },
+            "repo_dir": "/tmp/thala-repo",
+            "harness_tables": [],
+            "harness_executables": {},
+            "persona_uids": {},
+            "core_uid": null,
+            "same_uid_execution_enabled": true,
+            "discovery_concurrency": 1,
+            "launch_quota_max_age_secs": 1,
+            "job_timeout_secs": {},
+            "gate_timeout_secs": 1,
+            "straggler_grace_secs": 1,
+            "kill_grace_secs": 1,
+            "retention_secs": 1,
+            "tick_interval_ms": 1,
+            "worktree_capacity": 1,
+            "job_git_identity": ["test", "test@example.invalid"],
+            "powershell_bin": "pwsh",
+            "inherited_env": {},
+            "toolchain_executables": {},
+            "forge": {
+                "repo_slug": "example/thala",
+                "token_file": "forge/token",
+                "hourly_request_limit": 5,
+                "periodic_secs": 600,
+            },
+        });
+        serde_json::from_value(config).unwrap()
     }
 
     fn request(connection: &rusqlite::Connection, key: &str) {
@@ -530,7 +627,7 @@ mod tests {
     }
 
     #[test]
-    fn x8_forge_budget_exhausted_defers_pending_requests() {
+    fn x8_forge_budget_exhausted_defers_only_dependent() {
         let connection = thala_store::connection::open_in_memory().unwrap();
         for index in 0..5 {
             request(&connection, &format!("provider:github-{index}"));
@@ -633,39 +730,203 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn x8_gh_port_passes_the_etag_and_token_only_to_the_child() {
-        use std::os::unix::fs::PermissionsExt;
+    fn x8_forge_port_refuses_to_run_without_a_dedicated_forge_uid() {
+        use super::GhCli;
+
+        let directory = tempfile::tempdir().unwrap();
+        let token_directory = directory.path().join("forge");
+        std::fs::create_dir(&token_directory).unwrap();
+        std::fs::write(token_directory.join("token"), "unit-test-token").unwrap();
+        let config = configured_daemon(directory.path());
+        let access = config.forge.as_ref().unwrap();
+
+        assert!(
+            GhCli::from_config(&config, access).is_err(),
+            "a configured forge must never fall back to the daemon UID"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn x8_no_token_degrades_only_dependent() {
+        use std::os::unix::fs::MetadataExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = configured_daemon(directory.path());
+        let owner = std::fs::metadata(directory.path()).unwrap();
+        config.forge_uid = Some((owner.uid(), owner.gid()));
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        request(&connection, "pr:example/thala#42");
+
+        service_configured_pending(&connection, &config, 55).unwrap();
+
+        assert_eq!(
+            thala_store::facts::load_forge_refresh_requests(&connection, true)
+                .unwrap()
+                .len(),
+            1,
+            "a missing token leaves only the dependent forge request pending"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn x8_configured_fake_gh_uses_only_inherited_fixture_environment() {
+        use std::os::unix::fs::MetadataExt;
 
         use super::GhCli;
 
         let directory = tempfile::tempdir().unwrap();
-        let log = directory.path().join("child.json");
-        let executable = directory.path().join("fake-gh");
-        std::fs::write(
-            &executable,
-            format!(
-                "#!/bin/sh\nprintf '%s|%s' \"$GH_TOKEN\" \"$4\" > '{}'\nprintf 'HTTP/2 304 Not Modified\\r\\nETag: \"etag-two\"\\r\\n\\r\\n'\n",
-                log.display()
-            ),
-        )
-        .unwrap();
-        let mut permissions = std::fs::metadata(&executable).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&executable, permissions).unwrap();
+        let token_directory = directory.path().join("forge");
+        std::fs::create_dir(&token_directory).unwrap();
+        std::fs::write(token_directory.join("token"), "unit-test-token").unwrap();
 
-        let port = GhCli::for_test(executable, "unit-test-token".into());
-        let response = port
-            .fetch(
+        let mut config = configured_daemon(directory.path());
+        let owner = std::fs::metadata(directory.path()).unwrap();
+        config.forge_uid = Some((owner.uid(), owner.gid()));
+        config.inherited_env = BTreeMap::from([
+            (
+                "PATH".into(),
+                directory.path().to_string_lossy().into_owned(),
+            ),
+            ("THALA_FAKE_GH_SCENARIO".into(), "fixture-scenario".into()),
+            ("THALA_FAKE_GH_LOG".into(), "fixture-log".into()),
+        ]);
+        let access = config.forge.as_ref().unwrap();
+
+        let port = GhCli::from_config(&config, access).unwrap();
+        let command = port
+            .command_for(&ForgeObjectKey("provider:github".into()), None)
+            .unwrap();
+        let environment = command
+            .get_envs()
+            .map(|(name, value)| (name.to_os_string(), value.map(OsString::from)))
+            .collect::<BTreeMap<_, _>>();
+
+        assert_eq!(
+            environment,
+            BTreeMap::from([
+                (
+                    OsString::from("GH_TOKEN"),
+                    Some(OsString::from("unit-test-token"))
+                ),
+                (
+                    OsString::from("PATH"),
+                    Some(OsString::from(
+                        directory.path().to_string_lossy().into_owned()
+                    )),
+                ),
+                (
+                    OsString::from("THALA_FAKE_GH_LOG"),
+                    Some(OsString::from("fixture-log")),
+                ),
+                (
+                    OsString::from("THALA_FAKE_GH_SCENARIO"),
+                    Some(OsString::from("fixture-scenario")),
+                ),
+            ]),
+            "the child receives only the credential, configured PATH, and explicit fixture paths"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn x8_gh_port_passes_the_etag_and_token_only_to_the_child() {
+        use super::GhCli;
+
+        let port = GhCli::for_test(
+            PathBuf::from("fake-gh"),
+            "unit-test-token".into(),
+            BTreeMap::new(),
+        );
+        let command = port
+            .command_for(
                 &ForgeObjectKey("provider:github".into()),
                 Some("\"etag-one\""),
             )
             .unwrap();
-
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            [
+                std::ffi::OsStr::new("api"),
+                std::ffi::OsStr::new("--include"),
+                std::ffi::OsStr::new("-H"),
+                std::ffi::OsStr::new("If-None-Match: \"etag-one\""),
+                std::ffi::OsStr::new("rate_limit"),
+            ]
+        );
+        assert_eq!(
+            command
+                .get_envs()
+                .find(|(name, _)| *name == std::ffi::OsStr::new("GH_TOKEN"))
+                .and_then(|(_, value)| value),
+            Some(std::ffi::OsStr::new("unit-test-token"))
+        );
+        let response = parse_gh_response(
+            &ForgeObjectKey("provider:github".into()),
+            b"HTTP/2 304 Not Modified\r\nETag: \"etag-two\"\r\n\r\n",
+            true,
+        )
+        .unwrap();
         assert_eq!(response.response, ForgeResponseKind::NotModified);
         assert_eq!(response.etag.as_deref(), Some("\"etag-two\""));
-        assert_eq!(
-            std::fs::read_to_string(log).unwrap(),
-            "unit-test-token|If-None-Match: \"etag-one\""
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn x8_fake_gh_fixture_environment_reaches_only_the_child() {
+        use super::GhCli;
+
+        let port = GhCli::for_test(
+            PathBuf::from("fake-gh"),
+            "unit-test-token".into(),
+            BTreeMap::from([
+                ("THALA_FAKE_GH_SCENARIO".into(), "fixture-scenario".into()),
+                ("THALA_FAKE_GH_LOG".into(), "fixture-log".into()),
+            ]),
         );
+        let command = port
+            .command_for(&ForgeObjectKey("provider:github".into()), None)
+            .unwrap();
+
+        assert_eq!(
+            command
+                .get_envs()
+                .filter_map(|(name, value)| {
+                    value.map(|value| (name.to_os_string(), value.to_os_string()))
+                })
+                .collect::<BTreeMap<_, _>>(),
+            BTreeMap::from([
+                (
+                    OsString::from("GH_TOKEN"),
+                    OsString::from("unit-test-token")
+                ),
+                (
+                    OsString::from("THALA_FAKE_GH_LOG"),
+                    OsString::from("fixture-log"),
+                ),
+                (
+                    OsString::from("THALA_FAKE_GH_SCENARIO"),
+                    OsString::from("fixture-scenario"),
+                ),
+            ]),
+            "the fake-gh fixture needs its scenario and append-only log paths"
+        );
+    }
+
+    #[test]
+    fn x8_monitor_module_does_not_reference_forge_lint() {
+        assert!(
+            !monitor_references_forge(include_str!("monitor/m4/forge.rs")),
+            "monitor status must use local SQLite rather than the forge worker"
+        );
+        assert!(
+            monitor_references_forge("use crate::github::ForgePort;"),
+            "the lint has a concrete forbidden-reference counterexample"
+        );
+    }
+
+    fn monitor_references_forge(source: &str) -> bool {
+        source.contains("crate::github") || source.contains("github::")
     }
 }

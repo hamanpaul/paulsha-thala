@@ -22,6 +22,7 @@ pub enum CrashPoint {
     LaunchAfterSqliteLaunch,
     CoreHarvestBeforeCommit,
     GitAfterRefUpdateBeforeResult,
+    GitMergeAfterIntentBeforeCas,
     CoreCandidateAcceptedBeforeRefIntent,
     WorktreeAfterRefPersistedBeforeDeleted,
     WorktreeAfterDeletedBeforeRemove,

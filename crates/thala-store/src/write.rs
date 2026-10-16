@@ -5998,7 +5998,7 @@ pub fn record_git_operation_result_with_ship_candidate(
     })
 }
 
-/// Persist a successful FormShipCandidate result, its ShipCandidate, and its durable ref record
+/// Persist a successful or conflicting FormShipCandidate result, its ShipCandidate, and ref record
 /// in one transaction so a crash cannot leave only one of the two facts.
 pub fn record_git_operation_result_with_ship_candidate_and_ref(
     connection: &rusqlite::Connection,
@@ -6013,9 +6013,16 @@ pub fn record_git_operation_result_with_ship_candidate_and_ref(
                 "ShipRef 必須綁定同一個 ShipCandidate".into(),
             ));
         }
-        if !matches!(result, GitOperationResult::Succeeded { .. }) {
+        if !matches!(
+            result,
+            GitOperationResult::Succeeded { .. }
+                | GitOperationResult::Failed {
+                    failure: thala_domain::git_operation::GitOperationFailure::Conflict,
+                    ..
+                }
+        ) {
             return Err(StoreError::InvalidData(
-                "只有成功的 FormShipCandidate 可建立 ship ref".into(),
+                "只有成功或衝突的 FormShipCandidate 可建立 ship ref".into(),
             ));
         }
         record_git_operation_result_with_ship_candidate_tx(

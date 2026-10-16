@@ -570,10 +570,11 @@ fn m3_wp10_core_reinventories_expired_login_failure_and_updates_doctor_status() 
             .expect("build fake Codex environment"),
     );
 
-    let mut core = common::core_loop::spawn_core(&runtime, &config, "ri-wp10-expired-discovery")
-        .expect("spawn real Core");
-    core.wait_for_runtime_identity()
-        .expect("Core publishes runtime identity");
+    // WP5 moved secret-bearing rediscovery to the daemon. Keep the M3 assertion at its
+    // Core-visible status boundary: the daemon tick must persist the new observation before the
+    // doctor projection is read.
+    let mut daemon =
+        common::daemon::spawn_daemon(&runtime, &config).expect("spawn daemon with real Core");
 
     let deadline = Instant::now() + Duration::from_secs(10);
     let refreshed = loop {
@@ -594,8 +595,8 @@ fn m3_wp10_core_reinventories_expired_login_failure_and_updates_doctor_status() 
         }
         assert!(
             Instant::now() < deadline,
-            "Core did not consume the expired discovery result\n{}",
-            core.stderr_diagnostics()
+            "Core did not consume the daemon-refreshed discovery result\n{}",
+            common::daemon::core_restart_diagnostic(&mut daemon, &runtime)
         );
         thread::sleep(Duration::from_millis(10));
     };
@@ -614,9 +615,6 @@ fn m3_wp10_core_reinventories_expired_login_failure_and_updates_doctor_status() 
         refreshed.decision,
         thala_domain::resource::AvailabilityDecision::UnavailableDoctor
     );
-
-    core.request_stop().expect("stop Core");
-    assert!(core.wait().expect("Core shutdown").success());
 }
 
 #[test]

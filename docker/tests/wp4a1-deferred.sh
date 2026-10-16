@@ -313,7 +313,7 @@ wait_for_host_file() {
 
 fvol4_assert_initializing() {
   docker run --rm --network none --user 0 \
-    --mount "type=volume,src=$state_volume,dst=/state,readonly" \
+    --mount "type=volume,src=$state_volume,dst=/state" \
     --mount "type=volume,src=$git_volume,dst=/git,readonly" \
     --mount "type=volume,src=$claim_volume,dst=/claim,readonly" \
     --mount "type=volume,src=$releases_volume,dst=/releases,readonly" \
@@ -324,7 +324,7 @@ assert all(record["state"]=="initializing" for record in records), records
 assert len({record["key"] for record in records})==1, records
 db=pathlib.Path("/state/state.db")
 if db.exists():
-    connection=sqlite3.connect(f"file:{db}?mode=ro&immutable=1",uri=True)
+    connection=sqlite3.connect(f"file:{db}?mode=ro",uri=True)
     assert connection.execute("PRAGMA user_version").fetchone()[0]==0
     assert connection.execute("SELECT count(*) FROM sqlite_master WHERE type=\"table\"").fetchone()[0]==0
     connection.close()'
@@ -346,9 +346,9 @@ assert len({record["key"] for record in records})==1, records'
 fvol4_assert_core_committed() {
   local supplementary_count="${1:-0}"
   docker run --rm --network none --user 0 \
-    --mount "type=volume,src=$state_volume,dst=/state,readonly" \
+    --mount "type=volume,src=$state_volume,dst=/state" \
     --entrypoint python3 "$test_image" -c 'import sqlite3,sys
-db=sqlite3.connect("file:/state/state.db?mode=ro&immutable=1",uri=True)
+db=sqlite3.connect("file:/state/state.db?mode=ro",uri=True)
 assert db.execute("PRAGMA user_version").fetchone()[0]==5
 for table in ("schema_compat","dispatch_gates","volume_identity"):
     count=db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
@@ -992,10 +992,10 @@ assert all("stale preflight diagnosis" not in entry["detail"] for entry in entri
   docker volume create "$releases_volume" >/dev/null
   volumes+=("$releases_volume")
   adopt_authority_before="$(docker run --rm --network none --user 0 \
-    --mount "type=volume,src=$state_volume,dst=/state,readonly" \
+    --mount "type=volume,src=$state_volume,dst=/state" \
     --entrypoint python3 "$release_image" -c 'import json,pathlib,sqlite3
 p=pathlib.Path("/state/state.db")
-db=sqlite3.connect(f"file:{p}?mode=ro&immutable=1",uri=True)
+db=sqlite3.connect(f"file:{p}?mode=ro",uri=True)
 print(json.dumps([p.stat().st_ino,db.execute("SELECT * FROM volume_identity").fetchall(),db.execute("SELECT * FROM dispatch_gates").fetchall(),[db.execute("SELECT count(*) FROM "+table).fetchone()[0] for table in ("release_records","image_builtin_releases","image_adoptions")]]))')"
   docker run --rm --network none --user 0 \
     --mount "type=volume,src=$state_volume,dst=/state" \
@@ -1187,7 +1187,7 @@ PYPAUSE
   docker rm -f "$runtime_name" >/dev/null
   active_container=""
   docker run --rm --network none --user 0 \
-    --mount "type=volume,src=$state_volume,dst=/state,readonly" \
+    --mount "type=volume,src=$state_volume,dst=/state" \
     --mount "type=volume,src=$git_volume,dst=/git,readonly" \
     --mount "type=volume,src=$claim_volume,dst=/claim,readonly" \
     --mount "type=volume,src=$releases_volume,dst=/releases,readonly" \
@@ -1195,7 +1195,7 @@ PYPAUSE
 roots=[pathlib.Path("/state"),pathlib.Path("/git"),pathlib.Path("/claim"),pathlib.Path("/releases")]
 records=[json.loads((root/"volume-set.json").read_text()) for root in roots]
 assert any(record["state"]!="complete" for record in records), records
-db=sqlite3.connect("file:/state/state.db?mode=ro&immutable=1",uri=True)
+db=sqlite3.connect("file:/state/state.db?mode=ro",uri=True)
 for table in ("release_records","image_builtin_releases","image_adoptions"):
     assert db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]==1, table
 db.close()'

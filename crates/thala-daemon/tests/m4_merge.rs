@@ -293,8 +293,15 @@ fn e0_development(with_daemon: bool) {
                 .pending_results
                 .iter()
                 .all(|result| !matches!(result.outcome, thala_domain::job::JobOutcome::Failed(_))),
-            "E0 job failed: {}",
-            e0_logs(Path::new(&config.paths.runtime_root))
+            "E0 job failed: failed={:?}; logs={}; core={:?}",
+            facts
+                .pending_results
+                .iter()
+                .filter(|result| matches!(result.outcome, thala_domain::job::JobOutcome::Failed(_)))
+                .map(|result| (&result.binding.job, &result.outcome))
+                .collect::<Vec<_>>(),
+            e0_logs(Path::new(&config.paths.runtime_root)),
+            core.as_ref().map(|core| core.stderr_diagnostics())
         );
         if facts.claim.closure.is_some() {
             break;

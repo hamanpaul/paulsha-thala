@@ -50,6 +50,54 @@ pub fn sync_config(config: &crate::config::DaemonConfig) -> io::Result<()> {
     })
 }
 
+/// A poll that cannot even fingerprint its source must also revoke the published generation.
+pub(crate) fn revoke_cache(cache_dir: &Path) -> io::Result<()> {
+    let _lease = cache_generation_lock()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    clear_cache(cache_dir)
+}
+
+/// Container source paths use §3.3 names; the command tables describe paths inside HOME.
+pub(crate) fn credential_home_path(relative: &Path) -> PathBuf {
+    for (source, destination) in [("codex", ".codex"), ("claude", ".claude")] {
+        if let Ok(suffix) = relative.strip_prefix(source) {
+            return if suffix.as_os_str().is_empty() {
+                PathBuf::from(destination)
+            } else {
+                Path::new(destination).join(suffix)
+            };
+        }
+    }
+    relative.to_path_buf()
+}
+
+pub fn missing_config_source_files(
+    config: &crate::config::DaemonConfig,
+    files: &[String],
+) -> Vec<String> {
+    let source = Path::new(&config.paths.credential_source_dir);
+    files
+        .iter()
+        .filter(|file| {
+            let Ok(mut relative) = relative_path(file) else {
+                return true;
+            };
+            if config.deployment == crate::config::DeploymentKind::Container {
+                for (home, source) in [(".codex", "codex"), (".claude", "claude")] {
+                    if let Ok(suffix) = relative.strip_prefix(home) {
+                        relative = Path::new(source).join(suffix);
+                        break;
+                    }
+                }
+            }
+            !fs::symlink_metadata(source.join(relative))
+                .is_ok_and(|metadata| metadata.file_type().is_file())
+        })
+        .cloned()
+        .collect()
+}
+
 /// 快取檔路徑（`<cache_dir>/<name>`）。
 pub fn cache_file(cache_dir: &Path, name: &str) -> PathBuf {
     cache_dir.join(name)
@@ -203,7 +251,7 @@ fn copy_tree(source_root: &Path, source: &Path, destination_root: &Path) -> io::
                 "credential source escaped its root",
             )
         })?;
-        let destination = destination_root.join(relative);
+        let destination = destination_root.join(credential_home_path(relative));
         if metadata.file_type().is_dir() {
             create_private_dir(&destination)?;
             copy_tree(source_root, &source_path, destination_root)?;

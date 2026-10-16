@@ -467,10 +467,9 @@ fn run_daemon() -> io::Result<()> {
             break;
         }
         let mut doctor_entries = Vec::new();
-        let credential_source = Path::new(&config.paths.credential_source_dir);
         for table in &config.harness_tables {
             for file in
-                thala_daemon::cred::missing_source_files(credential_source, &table.credential_files)
+                thala_daemon::cred::missing_config_source_files(&config, &table.credential_files)
             {
                 doctor_entries.push(thala_domain::projection::DoctorEntry {
                     kind: thala_domain::projection::DoctorKind::CredentialSourceMissing,
@@ -633,6 +632,7 @@ fn run_daemon() -> io::Result<()> {
                 };
                 match queue_daemon_discovery(&config, vec![table.clone()]) {
                     Ok(receiver) => {
+                        thala_daemon::schedule::discovery_queued(harness);
                         discovery_refusal = None;
                         discovery_receivers.push(receiver);
                     }
@@ -669,7 +669,10 @@ fn run_daemon() -> io::Result<()> {
                 continue;
             };
             match queue_daemon_discovery(&config, vec![table.clone()]) {
-                Ok(receiver) => discovery_receivers.push(receiver),
+                Ok(receiver) => {
+                    thala_daemon::schedule::discovery_queued(harness);
+                    discovery_receivers.push(receiver);
+                }
                 Err(detail) => {
                     pending_discovery.remove(&harness);
                     record_agent_discovery_error(&connection, &detail)?;
@@ -1912,6 +1915,9 @@ fn drain_discovery(
         match receivers[index].try_recv() {
             Ok(record) => {
                 pending.remove(&record.harness);
+                if !thala_daemon::schedule::discovery_is_current(record.harness) {
+                    continue;
+                }
                 // Launch waits for a completed reread, including an unreadable result. Keep its
                 // attempt time in memory; durable facts and last_ok still preserve valid observations.
                 records.insert(record.harness, record.clone());
@@ -2018,7 +2024,7 @@ fn persist_discovery(
             record.kind == thala_domain::release::RefreshKind::AgentDiscovery
                 && record.last_error.as_deref() == Some("manual agent refresh requested")
         });
-    if manual_pending {
+    if manual_pending || thala_daemon::schedule::credential_discovery_pending() {
         return Ok(());
     }
     let error = refresh_error.or(if completed {
@@ -2424,6 +2430,131 @@ mod tests {
     use thala_domain::digest::Digest;
     use thala_domain::job::{runtime_instance_for, JobIsolation, RuntimeInstanceSource};
     use thala_domain::projection::{DoctorEntry, DoctorKind};
+
+    #[test]
+    #[cfg(unix)]
+    fn s11_12_credential_removal_inflight_requeues_and_discards_old_generation() {
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::Path;
+        use std::time::{Duration, Instant};
+        let directory = tempfile::tempdir().unwrap();
+        let mut paths =
+            thala_daemon::config::runtime_paths_from(directory.path(), directory.path());
+        paths.credential_source_dir = directory
+            .path()
+            .join("source")
+            .to_string_lossy()
+            .into_owned();
+        paths.credential_cache_dir = directory
+            .path()
+            .join("cache")
+            .to_string_lossy()
+            .into_owned();
+        paths.job_tmp_root = directory.path().join("tmp").to_string_lossy().into_owned();
+        let source = Path::new(&paths.credential_source_dir).join(".codex");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("auth.json"), b"fake credential").unwrap();
+        let entered = directory.path().join("entered");
+        let release = directory.path().join("release");
+        let executable = directory.path().join("slow-codex");
+        fs::write(&executable, format!(r#"#!/bin/sh
+case "$1" in
+--version)
+  if test -f "$HOME/.codex/auth.json"; then
+    touch '{}'
+    while ! test -f '{}'; do sleep 0.01; done
+  fi
+  echo 'codex fake 1.0';;
+login) if test -f "$HOME/.codex/auth.json"; then echo 'Logged in using ChatGPT'; else echo 'Not logged in'; exit 1; fi;;
+esac
+"#, entered.display(), release.display())).unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let table = thala_daemon::agents::load_harness_command_table(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/harness/codex.json"
+        ))
+        .unwrap();
+        let config: thala_daemon::config::DaemonConfig = serde_json::from_value(serde_json::json!({
+            "paths":paths,"repo_dir":directory.path(),"harness_tables":[table],"harness_executables":{"codex":executable},
+            "persona_uids":{},"core_uid":null,"same_uid_execution_enabled":false,"discovery_concurrency":2,"launch_quota_max_age_secs":3600,
+            "job_timeout_secs":{},"gate_timeout_secs":60,"straggler_grace_secs":1,"kill_grace_secs":1,"retention_secs":3600,"tick_interval_ms":10,
+            "worktree_capacity":2,"job_git_identity":["Test","test@example.invalid"],"powershell_bin":"pwsh","inherited_env":{"PATH":"/usr/bin:/bin"},"toolchain_executables":{},
+            "credential_poll_secs":1,"discovery_interval_secs":600
+        })).unwrap();
+        let connection =
+            thala_store::connection::open_path(&directory.path().join("state.db")).unwrap();
+        thala_daemon::cred::sync_config(&config).unwrap();
+        let mut pending = BTreeSet::from([HarnessKind::Codex]);
+        let mut receivers =
+            vec![super::queue_daemon_discovery(&config, config.harness_tables.clone()).unwrap()];
+        let wait = |predicate: &mut dyn FnMut() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !predicate() {
+                assert!(Instant::now() < deadline, "discovery barrier timed out");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait(&mut || entered.exists());
+        assert!(thala_daemon::schedule::tick(&connection, &config, 100, &pending).is_empty());
+        fs::remove_file(source.join("auth.json")).unwrap();
+        assert_eq!(
+            thala_daemon::schedule::tick(&connection, &config, 101, &pending),
+            vec![HarnessKind::Codex]
+        );
+        fs::write(release, b"release").unwrap();
+        let mut records = BTreeMap::new();
+        let mut errors = BTreeMap::new();
+        wait(&mut || {
+            super::drain_discovery(
+                &mut receivers,
+                &mut pending,
+                &mut records,
+                &mut errors,
+                &connection,
+            )
+            .unwrap();
+            pending.is_empty()
+        });
+        assert!(records.is_empty(), "stale HOME result was accepted");
+        let freshness = thala_store::facts::load_refresh_freshness(&connection).unwrap();
+        assert!(
+            freshness
+                .iter()
+                .filter(|row| row.kind == thala_domain::release::RefreshKind::AgentDiscovery)
+                .all(|row| row.last_ok_unix.is_none()),
+            "old generation acknowledged new credentials"
+        );
+        assert_eq!(
+            thala_daemon::schedule::tick(&connection, &config, 102, &pending),
+            vec![HarnessKind::Codex],
+            "credential change was lost while pending"
+        );
+        // The retry reads the newly empty cache and observes logout without any launch.
+        receivers
+            .push(super::queue_daemon_discovery(&config, config.harness_tables.clone()).unwrap());
+        thala_daemon::schedule::discovery_queued(HarnessKind::Codex);
+        pending.insert(HarnessKind::Codex);
+        wait(&mut || {
+            super::drain_discovery(
+                &mut receivers,
+                &mut pending,
+                &mut records,
+                &mut errors,
+                &connection,
+            )
+            .unwrap();
+            pending.is_empty()
+        });
+        assert_eq!(records[&HarnessKind::Codex].login, LoginState::LoggedOut);
+        assert!(thala_store::facts::load_refresh_freshness(&connection)
+            .unwrap()
+            .iter()
+            .any(
+                |row| row.kind == thala_domain::release::RefreshKind::AgentDiscovery
+                    && row.last_ok_unix.is_some()
+            ));
+    }
 
     #[test]
     fn s11_12_discovery_hang_does_not_replace_unexpired_logged_out_observation() {

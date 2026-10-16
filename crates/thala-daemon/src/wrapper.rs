@@ -1654,6 +1654,96 @@ mod launch_validation_tests {
     use thala_domain::digest::Digest;
 
     #[test]
+    fn s9_6_mechanical_skill_usage_multifile_shell_reads_satisfy_required_skills() {
+        use std::collections::BTreeSet;
+        use thala_domain::job::{JobOutcome, LaunchRecord, RuntimeRecord};
+        let skills = vec![
+            ("a".to_owned(), Digest::of(&"a")),
+            ("b".to_owned(), Digest::of(&"b")),
+        ];
+        let digest = Digest::of(&"fixture");
+        let launch: LaunchRecord = serde_json::from_value(serde_json::json!({
+            "format_version":1,"job":{"job":"job","attempt":1},"claim":"claim","stage":"stage","persona":"builder",
+            "kind":"harness","agent_model":{"harness":"codex","model":"fixture"},"shell":"bash","shell_program":"bash",
+            "stage_contract_digest":digest,"input_manifest_digest":digest,"skill_list_digest":digest,"materialized_skills":skills,
+            "skill_mount":"/skills","runtime_instance_id":"instance","nonce":"nonce","isolation":"same_uid_opt_in",
+            "worktree_path":null,"job_home":"/fixture/home","argv":[],"env":{},"uid_gid":null,"timeout_secs":1,
+            "launch_commit":null,"worktrees_before":[],"seed_digests":{},"checkout_baseline_digest":null
+        })).unwrap();
+        let runtime: RuntimeRecord = serde_json::from_value(serde_json::json!({
+            "format_version":1,"job":launch.job,"envelope":{"runtime_instance_id":"instance","pid":1,"process_start_time":1,"process_group_id":1,"nonce":"nonce"},
+            "resolved_agent_model":launch.agent_model,"process_tree":{"process_group":{"pgid":1}},"isolation":"same_uid_opt_in","launched_unix":1
+        })).unwrap();
+        for command in [
+            "cat /skills/a/SKILL.md /skills/b/SKILL.md",
+            "/bin/bash -lc 'cat /skills/a/SKILL.md /skills/b/SKILL.md'",
+            "/bin/sh -c \"cat -- '/skills/a/SKILL.md' '/skills/b/SKILL.md'\"",
+        ] {
+            let event = serde_json::to_vec(&serde_json::json!({"type":"item.completed","item":{"type":"command_execution","command":command,"exit_code":0,"status":"completed"}})).unwrap();
+            let mut collected = empty_collected_facts();
+            collected.skill_usage_reported = true;
+            // Deliberately different from the actual reads, to exercise the wrapper override.
+            collected.used_skills = vec![skills[0].clone()];
+            adopt_mechanically_observed_skills(
+                &mut collected,
+                HarnessKind::Codex,
+                crate::discovery::mechanically_observed_skills(
+                    HarnessKind::Codex,
+                    &event,
+                    Path::new("/skills"),
+                    &skills,
+                ),
+                true,
+            );
+            assert_eq!(collected.used_skills, skills, "{command}");
+            let mut terminal = super::config_invalid_terminal(&launch);
+            terminal.exit_code = Some(0);
+            terminal.failure_markers.clear();
+            terminal.observed_agent_model = Some(launch.agent_model.clone());
+            terminal.used_skills = collected.used_skills;
+            terminal.skill_usage_reported = collected.skill_usage_reported;
+            terminal.skills_after = skills.clone();
+            let result = thala_domain::agent::job_result_from_terminal(
+                &launch,
+                &runtime,
+                Some(&terminal),
+                None,
+                &skills.iter().map(|(_, digest)| *digest).collect(),
+                true,
+                &[],
+                &BTreeSet::new(),
+                thala_domain::ids::Seq(1),
+            );
+            assert!(
+                matches!(result.outcome, JobOutcome::Completed { .. }),
+                "{command}: {:?}",
+                result.outcome
+            );
+        }
+    }
+
+    #[test]
+    fn s9_6_mechanical_skill_usage_unparsed_command_keeps_self_report() {
+        let skills = vec![("required".to_owned(), Digest::of(&"required"))];
+        let mut collected = empty_collected_facts();
+        collected.used_skills = skills.clone();
+        collected.skill_usage_reported = true;
+        let event = br#"{"type":"item.completed","item":{"type":"command_execution","command":"python3 read_skills.py /skills/required/SKILL.md","exit_code":0}}"#;
+        adopt_mechanically_observed_skills(
+            &mut collected,
+            HarnessKind::Codex,
+            crate::discovery::mechanically_observed_skills(
+                HarnessKind::Codex,
+                event,
+                Path::new("/skills"),
+                &skills,
+            ),
+            true,
+        );
+        assert_eq!(collected.used_skills, skills);
+    }
+
+    #[test]
     fn s9_6_successful_empty_mechanical_observation_overrides_self_report() {
         let mut collected = empty_collected_facts();
         collected.used_skills = vec![("required".to_owned(), Digest::of(&"required"))];

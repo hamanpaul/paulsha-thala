@@ -21,11 +21,41 @@ struct ScheduleState {
     credential_polls: u64,
     credential_source: Option<Digest>,
     credential_source_content: Option<Digest>,
+    credential_discovery: BTreeSet<HarnessKind>,
     deadline_attempts: BTreeMap<(HarnessKind, u64), u64>,
     serviced_deadlines: BTreeSet<(HarnessKind, u64)>,
 }
 
 static SCHEDULE_STATE: OnceLock<Mutex<ScheduleState>> = OnceLock::new();
+
+/// A source change remains outstanding until a discovery using the new cache is actually queued.
+/// Pending tasks still own their old HOME, so their result cannot acknowledge the new generation.
+pub fn discovery_is_current(harness: HarnessKind) -> bool {
+    let state = SCHEDULE_STATE.get_or_init(|| Mutex::new(ScheduleState::default()));
+    !state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .credential_discovery
+        .contains(&harness)
+}
+
+pub fn credential_discovery_pending() -> bool {
+    let state = SCHEDULE_STATE.get_or_init(|| Mutex::new(ScheduleState::default()));
+    !state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .credential_discovery
+        .is_empty()
+}
+
+pub fn discovery_queued(harness: HarnessKind) {
+    let state = SCHEDULE_STATE.get_or_init(|| Mutex::new(ScheduleState::default()));
+    state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .credential_discovery
+        .remove(&harness);
+}
 
 /// Private extensibility boundary for daemon periodic work.  `DaemonConfig` owns all configured
 /// paths, while the connection and clock remain explicit inputs so future WP ticks can add their
@@ -103,7 +133,7 @@ fn tick_state(context: TickContext<'_>, state: &mut ScheduleState) -> io::Result
         let fingerprint = source_fingerprint(config, source, false, false);
         let include_contents =
             state.credential_source.is_none() || state.credential_polls % 10 == 0;
-        let result = fingerprint.and_then(|fingerprint| {
+        let mut result = fingerprint.and_then(|fingerprint| {
             let content = include_contents
                 .then(|| source_fingerprint(config, source, true, true))
                 .transpose()?;
@@ -132,7 +162,9 @@ fn tick_state(context: TickContext<'_>, state: &mut ScheduleState) -> io::Result
             };
             if changed {
                 crate::cred::sync_config(config)?;
-                due.extend(config.harness_tables.iter().map(|table| table.harness));
+                state
+                    .credential_discovery
+                    .extend(config.harness_tables.iter().map(|table| table.harness));
             }
             state.credential_source = Some(fingerprint);
             if let Some(content) = content {
@@ -140,6 +172,22 @@ fn tick_state(context: TickContext<'_>, state: &mut ScheduleState) -> io::Result
             }
             Ok(())
         });
+        if result.is_err() {
+            // Fingerprinting is part of synchronization's trust boundary. Failure here must not
+            // bypass the revocation performed by sync_config when copying fails later on.
+            state.credential_source = None;
+            state.credential_source_content = None;
+            state
+                .credential_discovery
+                .extend(config.harness_tables.iter().map(|table| table.harness));
+            if let Err(error) =
+                crate::cred::revoke_cache(Path::new(&config.paths.credential_cache_dir))
+            {
+                result = Err(io::Error::other(format!(
+                    "credential poll and cache revocation failed: {error}"
+                )));
+            }
+        }
         let error = result.as_ref().err().map(ToString::to_string);
         if let Err(error) = thala_store::write::record_refresh_freshness(
             connection,
@@ -153,6 +201,8 @@ fn tick_state(context: TickContext<'_>, state: &mut ScheduleState) -> io::Result
             eprintln!("credential poll deferred after error: {error}");
         }
     }
+
+    due.extend(&state.credential_discovery);
 
     let freshness = thala_store::facts::load_refresh_freshness(connection)
         .ok()
@@ -451,6 +501,8 @@ fn credential_contents_fingerprint(root: &Path) -> io::Result<Digest> {
                 .map_err(|_| {
                     io::Error::new(io::ErrorKind::InvalidData, "credential path escaped source")
                 })?
+                .to_path_buf();
+            let relative = crate::cred::credential_home_path(&relative)
                 .to_string_lossy()
                 .into_owned();
             if metadata.file_type().is_dir() {
@@ -513,6 +565,131 @@ mod tests {
             "powershell_bin": "pwsh", "inherited_env": {}, "toolchain_executables": {}
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn s11_12_credential_source_layout_maps_to_home_without_duplicate_initial_poll() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = config(directory.path());
+        config.deployment = crate::config::DeploymentKind::Container;
+        let source = Path::new(&config.paths.credential_source_dir);
+        fs::create_dir_all(source.join("codex")).unwrap();
+        fs::create_dir_all(source.join("claude")).unwrap();
+        fs::write(source.join("codex/auth.json"), b"codex-secret").unwrap();
+        fs::write(source.join("claude/.credentials.json"), b"claude-secret").unwrap();
+        crate::cred::sync_config(&config).unwrap();
+        let cache = Path::new(&config.paths.credential_cache_dir);
+        assert_eq!(
+            crate::cred::read_cached(cache, ".codex/auth.json").unwrap(),
+            Some(b"codex-secret".to_vec())
+        );
+        assert_eq!(
+            crate::cred::read_cached(cache, ".claude/.credentials.json").unwrap(),
+            Some(b"claude-secret".to_vec())
+        );
+        let connection =
+            thala_store::connection::open_path(&directory.path().join("test.db")).unwrap();
+        assert!(tick_state(
+            TickContext {
+                connection: &connection,
+                config: &config,
+                now_unix: 100,
+                pending: &BTreeSet::new()
+            },
+            &mut ScheduleState::default()
+        )
+        .unwrap()
+        .is_empty());
+        for table in &config.harness_tables {
+            assert!(
+                crate::cred::missing_config_source_files(&config, &table.credential_files)
+                    .is_empty()
+            );
+        }
+        let home = directory.path().join("discovery-home");
+        crate::cred::copy_cached_files(
+            cache,
+            &home,
+            &[
+                ".codex/auth.json".into(),
+                ".claude/.credentials.json".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(home.join(".codex/auth.json")).unwrap(),
+            b"codex-secret"
+        );
+        assert_eq!(
+            fs::read(home.join(".claude/.credentials.json")).unwrap(),
+            b"claude-secret"
+        );
+        fs::remove_file(source.join("codex/auth.json")).unwrap();
+        crate::cred::sync_config(&config).unwrap();
+        assert_eq!(
+            crate::cred::missing_config_source_files(&config, &[".codex/auth.json".into()]),
+            vec![".codex/auth.json"]
+        );
+        assert_eq!(
+            crate::cred::read_cached(cache, ".codex/auth.json").unwrap(),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn s11_12_periodic_discovery_reflects_credential_removal_with_fingerprint_error() {
+        use std::os::unix::fs::symlink;
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = config(directory.path());
+        config.deployment = crate::config::DeploymentKind::Container;
+        config.credential_poll_secs = 1;
+        let source = Path::new(&config.paths.credential_source_dir);
+        fs::write(source.join("credential"), b"secret").unwrap();
+        crate::cred::sync_config(&config).unwrap();
+        let connection =
+            thala_store::connection::open_path(&directory.path().join("test.db")).unwrap();
+        let mut state = ScheduleState::default();
+        let mut run = |now| {
+            tick_state(
+                TickContext {
+                    connection: &connection,
+                    config: &config,
+                    now_unix: now,
+                    pending: &BTreeSet::new(),
+                },
+                &mut state,
+            )
+            .unwrap()
+        };
+        assert!(run(100).is_empty());
+        fs::remove_file(source.join("credential")).unwrap();
+        symlink("absent", source.join("broken")).unwrap();
+        assert!(
+            !run(101).is_empty(),
+            "a failed poll must trigger credential re-evaluation"
+        );
+        assert_eq!(
+            crate::cred::read_cached(Path::new(&config.paths.credential_cache_dir), "credential")
+                .unwrap(),
+            None,
+            "fingerprint failure kept revoked credentials available"
+        );
+        let freshness = thala_store::facts::load_refresh_freshness(&connection).unwrap();
+        let poll = freshness
+            .iter()
+            .find(|record| record.kind == RefreshKind::CredentialPoll)
+            .unwrap();
+        assert_eq!(poll.last_ok_unix, Some(100));
+        assert!(poll.last_error.is_some());
+        fs::remove_file(source.join("broken")).unwrap();
+        fs::write(source.join("credential"), b"replacement").unwrap();
+        assert!(!run(102).is_empty());
+        assert_eq!(
+            crate::cred::read_cached(Path::new(&config.paths.credential_cache_dir), "credential")
+                .unwrap(),
+            Some(b"replacement".to_vec())
+        );
     }
 
     #[test]

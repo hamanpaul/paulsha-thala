@@ -130,7 +130,7 @@ fn poll(mut predicate: impl FnMut() -> bool) {
     }
 }
 
-fn fixture() -> Option<(String, DaemonConfig)> {
+fn fixture(inject_scenarios: bool) -> Option<(String, DaemonConfig)> {
     let Ok(container) = std::env::var("THALA_WP5_CONTAINER") else {
         eprintln!("DEFERRED: WP5 container acceptance requires THALA_WP5_CONTAINER; see this file's run contract");
         return None;
@@ -152,11 +152,11 @@ fn fixture() -> Option<(String, DaemonConfig)> {
     assert_eq!(config.deployment, DeploymentKind::Container);
     assert!(config.discovery_uid.is_some());
     assert_eq!(python(&container, "import json,sqlite3\nc=json.load(open('/etc/thala/daemon.json')); d=sqlite3.connect(c['paths']['state_db']); print(d.execute('SELECT count(*) FROM claims').fetchone()[0])", &[]).trim(), "0");
-    // Test wrappers run the image's fake harness under the real daemon's discovery UID. Their
-    // fixed fake environment also works with a release binary's production env allowlist.
-    python(
-        &container,
-        r#"import json,os,pathlib
+    if inject_scenarios {
+        // Scenario injection belongs to behavior fixtures, never to the image inventory test.
+        python(
+            &container,
+            r#"import json,os,pathlib
 p=pathlib.Path('/claim/wp5'); p.mkdir(exist_ok=True); p.chmod(0o755)
 logs=p/'argv'; logs.mkdir(exist_ok=True); logs.chmod(0o777)
 versions=json.load(open('/opt/thala/harness-versions.json'))
@@ -169,14 +169,51 @@ for name,version in versions.items():
     wrapper.write_text('#!/bin/sh\nexport THALA_FAKE_AS='+name+'\nexport THALA_FAKE_SCENARIO=/claim/wp5/'+name+'-out.json\nif test -f "$HOME/'+credential+'"; then export THALA_FAKE_SCENARIO=/claim/wp5/'+name+'-in.json; fi\nexport THALA_FAKE_PAID_COUNT=/claim/wp5/paid-count\nexec /opt/harness/libexec/thala-fake-harness "$@"\n')
     wrapper.chmod(0o755)
 "#,
-        &[],
-    );
-    for table in &config.harness_tables {
-        let name = serde_json::to_value(table.harness).unwrap();
-        config.harness_executables.insert(
-            table.harness,
-            format!("/claim/wp5/{}", name.as_str().unwrap()),
+            &[],
         );
+        for table in &config.harness_tables {
+            let name = serde_json::to_value(table.harness).unwrap();
+            config.harness_executables.insert(
+                table.harness,
+                format!("/claim/wp5/{}", name.as_str().unwrap()),
+            );
+        }
+    } else {
+        let image_config: DaemonConfig = serde_json::from_str(&docker(&[
+            "exec",
+            &container,
+            "cat",
+            "/opt/thala/daemon.default.json",
+        ]))
+        .unwrap();
+        config.harness_tables = image_config.harness_tables;
+        config.harness_executables = image_config.harness_executables;
+        config.inherited_env = image_config.inherited_env;
+        config.toolchain_executables = image_config.toolchain_executables;
+        // Check the actual image entrypoints before trusting any persisted snapshot. This also
+        // catches missing/non-executable binaries even if a previous fixture left valid facts.
+        let versions: serde_json::Value = serde_json::from_str(&docker(&[
+            "exec",
+            &container,
+            "cat",
+            "/opt/thala/harness-versions.json",
+        ]))
+        .unwrap();
+        for table in &config.harness_tables {
+            let name = serde_json::to_value(table.harness).unwrap();
+            let name = name.as_str().unwrap();
+            let version = docker(&[
+                "exec",
+                &container,
+                &format!("/opt/harness/bin/{name}"),
+                "--version",
+            ]);
+            assert_eq!(
+                version.trim(),
+                versions[name].as_str().unwrap(),
+                "original image entrypoint {name} disagrees with its manifest"
+            );
+        }
     }
     config.discovery_interval_secs = 1;
     config.credential_poll_secs = 1;
@@ -188,12 +225,25 @@ for name,version in versions.items():
         python(&container, "import json,pathlib\nc=json.load(open('/etc/thala/daemon.json'));print(int((pathlib.Path(c['paths']['state_dir'])/'daemon-ready.json').is_file()))", &[]).trim() == "1"
     });
     poll(|| records(&container).len() == config.harness_tables.len());
+    if !inject_scenarios {
+        // Wait for a completed current pass; a pre-restart snapshot is insufficient evidence.
+        docker(&[
+            "exec",
+            &container,
+            "/opt/thala/bin/thala",
+            "--config",
+            "/etc/thala/daemon.json",
+            "refresh",
+            "--agents",
+            "--json",
+        ]);
+    }
     Some((container, config))
 }
 
 #[test]
 fn s11_12_container_discover_matches_image_manifest() {
-    let Some((container, config)) = fixture() else {
+    let Some((container, config)) = fixture(false) else {
         return;
     };
     let versions: serde_json::Value = serde_json::from_str(&docker(&[
@@ -211,47 +261,102 @@ fn s11_12_container_discover_matches_image_manifest() {
             .find(|record| record.harness == table.harness)
             .unwrap();
         let name = serde_json::to_value(table.harness).unwrap();
-        assert!(record.cli_present);
-        assert_eq!(
-            record.version.as_deref(),
-            versions[name.as_str().unwrap()].as_str()
+        assert!(
+            image_record_matches(
+                &record,
+                table,
+                versions[name.as_str().unwrap()].as_str().unwrap(),
+                if table.harness == HarnessKind::Pi {
+                    &config.api_profiles[0].models
+                } else {
+                    &table.models
+                }
+            ),
+            "image discovery disagrees with manifest: {record:?}"
         );
-        assert_eq!(
-            record.available_models,
-            if table.harness == HarnessKind::Pi {
-                config.api_profiles[0].models.clone()
-            } else {
-                table.models.clone()
-            }
-        );
-        assert_eq!(
-            record.login,
-            if table.harness == HarnessKind::Agy {
+    }
+}
+
+fn image_record_matches(
+    record: &DiscoveryRecord,
+    table: &thala_daemon::agents::HarnessCommandTable,
+    version: &str,
+    models: &[String],
+) -> bool {
+    record.cli_present
+        && record.version.as_deref() == Some(version)
+        && record.available_models == models
+        && record.login
+            == if table.harness == HarnessKind::Agy {
                 LoginState::Unknown
             } else {
                 LoginState::LoggedOut
             }
+        && !record.quota_readable
+        && record.skill_support == table.skill_support
+}
+
+/// The F-SNAP6 predicate must reject inventory produced by a missing or wrong-version entry.
+/// This part executes the real discovery pool with temporary executables, without Docker/UIDs.
+#[test]
+fn s11_12_image_manifest_rejects_missing_and_wrong_version_entrypoints() {
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let cache = root.path().join("cache");
+    fs::create_dir(&cache).unwrap();
+    let table = thala_daemon::agents::load_harness_command_table(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/harness/codex.json"
+    ))
+    .unwrap();
+    let entry = root.path().join("codex");
+    let discover = || {
+        thala_daemon::discovery::try_queue_discovery_with_cache(
+            vec![table.clone()],
+            BTreeMap::from([(HarnessKind::Codex, entry.to_string_lossy().into_owned())]),
+            BTreeMap::new(),
+            cache.to_string_lossy().into_owned(),
+            root.path().join("tmp").to_string_lossy().into_owned(),
+            None,
+            root.path().to_string_lossy().into_owned(),
+            BTreeMap::new(),
+            1,
+        )
+        .unwrap()
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+    };
+    let missing = discover();
+    assert!(!missing.cli_present);
+    assert!(!image_record_matches(
+        &missing,
+        &table,
+        "codex expected 1.0",
+        &table.models
+    ));
+    for version in ["codex wrong 2.0", "codex expected 1.0"] {
+        fs::write(&entry, format!("#!/bin/sh\nif test \"$1\" = --version; then echo '{version}'; else echo 'Not logged in'; exit 1; fi\n")).unwrap();
+        fs::set_permissions(&entry, fs::Permissions::from_mode(0o700)).unwrap();
+        let record = discover();
+        assert!(record.cli_present);
+        assert_eq!(record.version.as_deref(), Some(version));
+        assert_eq!(
+            image_record_matches(&record, &table, "codex expected 1.0", &table.models),
+            version == "codex expected 1.0"
         );
-        assert!(!record.quota_readable);
-        assert_eq!(record.skill_support, table.skill_support);
     }
 }
 
 #[test]
 fn s11_12_periodic_discovery_reflects_credential_removal_without_launch() {
-    let Some((container, config)) = fixture() else {
+    let Some((container, config)) = fixture(true) else {
         return;
     };
     let root = PathBuf::from(
         std::env::var("THALA_WP5_CREDENTIALS").expect("host credentials bind required"),
     );
-    let relative = &config
-        .harness_tables
-        .iter()
-        .find(|table| table.harness == HarnessKind::Codex)
-        .unwrap()
-        .credential_files[0];
-    let credential = root.join(relative);
+    let credential = root.join("codex/auth.json");
     assert!(!credential.exists(), "fixture refuses existing credentials");
     fs::create_dir_all(credential.parent().unwrap()).unwrap();
     fs::write(&credential, b"fake-wp5-credential").unwrap();
@@ -299,7 +404,7 @@ fn s11_12_container_zero_paid_calls_over_three_cycles() {
         return;
     };
     let endpoint = fake_endpoint(&name);
-    let Some((container, config)) = fixture() else {
+    let Some((container, config)) = fixture(true) else {
         return;
     };
     assert_eq!(config.harness_tables.len(), 4, "half: waiting for WP6");
@@ -407,7 +512,7 @@ fn s11_12_container_seed_due_quota() {
 #[test]
 fn s9_6_container_skill_sync_generation_swap() {
     use std::os::unix::fs::{symlink, MetadataExt};
-    let Some((container, config)) = fixture() else {
+    let Some((container, config)) = fixture(true) else {
         return;
     };
     let root = PathBuf::from(std::env::var("THALA_WP5_SKILLS").expect("host skills bind required"));

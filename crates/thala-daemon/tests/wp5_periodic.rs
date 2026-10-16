@@ -213,6 +213,80 @@ fn s11_12_periodic_discovery_reflects_credential_removal_without_launch() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn s11_12_periodic_discovery_reflects_credential_removal_during_slow_discovery() {
+    use std::os::unix::fs::PermissionsExt;
+    let runtime = common::TestRuntime::new().unwrap();
+    let mut config = common::daemon_config(&runtime).unwrap();
+    config.discovery_interval_secs = 600;
+    config.credential_poll_secs = 1;
+    config.tick_interval_ms = 10;
+    config
+        .harness_tables
+        .retain(|table| table.harness == HarnessKind::Codex);
+    let source = Path::new(&config.paths.credential_source_dir).join(".codex");
+    fs::create_dir_all(&source).unwrap();
+    fs::write(source.join("auth.json"), b"fake credential").unwrap();
+    let entered = runtime.root.path().join("version-entered");
+    let release = runtime.root.path().join("version-release");
+    let executable = runtime.root.path().join("slow-codex");
+    fs::write(&executable, format!(r#"#!/bin/sh
+case "$1" in
+--version)
+  if test -f "$HOME/.codex/auth.json"; then
+    touch '{}'
+    while ! test -f '{}'; do sleep 0.01; done
+  fi
+  echo 'codex fake 1.0';;
+login) if test -f "$HOME/.codex/auth.json"; then echo 'Logged in using ChatGPT'; else echo 'Not logged in'; exit 1; fi;;
+*) exit 99;;
+esac
+"#, entered.display(), release.display())).unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    config.harness_executables.insert(
+        HarnessKind::Codex,
+        executable.to_string_lossy().into_owned(),
+    );
+    let connection = common::launch::open_test_store(&runtime).unwrap();
+    let mut daemon = common::daemon::spawn_daemon(&runtime, &config).unwrap();
+    wait_ready(&mut daemon, &config);
+    assert!(common::poll_until(Duration::from_secs(5), || entered.exists()));
+    fs::remove_file(source.join("auth.json")).unwrap();
+    assert!(common::poll_until(Duration::from_secs(5), || !Path::new(
+        &config.paths.credential_cache_dir
+    )
+    .join(".codex/auth.json")
+    .exists()));
+    fs::write(&release, b"release old generation").unwrap();
+    // The old HOME still contains its copy, but that result cannot confirm this generation.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let observed = records(&connection);
+        assert!(
+            !observed
+                .iter()
+                .any(|record| record.login == LoginState::LoggedIn),
+            "old credential generation was published as current"
+        );
+        if observed
+            .iter()
+            .any(|record| record.login == LoginState::LoggedOut)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "credential revocation was lost behind pending discovery"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let jobs: u64 = connection
+        .query_row("SELECT count(*) FROM jobs", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(jobs, 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn s11_12_discovery_subprocess_uses_dedicated_uid() {
     use std::collections::BTreeMap;
     use std::os::unix::fs::PermissionsExt;

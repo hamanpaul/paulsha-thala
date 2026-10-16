@@ -632,6 +632,7 @@ pub(crate) fn mechanically_observed_skills(
     let mut observed = BTreeSet::new();
     let mut claude_reads = BTreeMap::new();
     let mut observed_stream = false;
+    let mut unparsed_command = false;
     for line in stdout.split(|byte| *byte == b'\n') {
         if line.is_empty() {
             continue;
@@ -643,10 +644,15 @@ pub(crate) fn mechanically_observed_skills(
             HarnessKind::Codex => {
                 observed_stream |= is_codex_stream_event(&event);
                 if let Some(command) = completed_codex_command(&event) {
-                    for (target, name, _) in &targets {
-                        if codex_command_reads_skill(command, target) {
-                            observed.insert(name.clone());
+                    match codex_command_read_paths(command, 0) {
+                        Some(paths) => {
+                            for (target, name, _) in &targets {
+                                if paths.contains(target) {
+                                    observed.insert(name.clone());
+                                }
+                            }
                         }
+                        None => unparsed_command = true,
                     }
                 }
             }
@@ -658,7 +664,7 @@ pub(crate) fn mechanically_observed_skills(
             HarnessKind::Agy | HarnessKind::Pi => return None,
         }
     }
-    observed_stream.then(|| {
+    (observed_stream && !unparsed_command).then(|| {
         materialized_skills
             .iter()
             .filter(|(name, _)| observed.contains(name))
@@ -767,44 +773,141 @@ fn record_completed_claude_reads(
     }
 }
 
-fn codex_command_reads_skill(command: &str, target: &str) -> bool {
-    // Only recognize a small, unambiguous read grammar. Shell composition, expansions and
-    // informational/zero-length options cannot prove that the target was actually read.
-    if command.chars().any(|c| {
-        matches!(
-            c,
-            ';' | '|' | '&' | '<' | '>' | '$' | '`' | '\\' | '\n' | '\r' | '(' | ')'
-        )
-    }) {
-        return false;
+/// Some(empty) proves no read in this grammar; None means the command cannot be resolved.
+/// Never equate a successful event envelope with a completely understood command.
+fn codex_command_read_paths(command: &str, depth: u8) -> Option<Vec<String>> {
+    if depth > 2 {
+        return None;
     }
-    let arguments = command
-        .split_whitespace()
-        .map(|argument| argument.trim_matches(['\'', '\"']))
-        .collect::<Vec<_>>();
+    let arguments = shell_words(command)?;
     let Some(program) = arguments.first() else {
-        return false;
+        return Some(Vec::new());
     };
     let program = Path::new(program)
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or(program);
-    let args = &arguments[1..];
+    let args = arguments[1..]
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    if matches!(program, "sh" | "bash" | "dash" | "zsh") {
+        return match args.as_slice() {
+            ["-c" | "-lc", inner] | ["-l", "-c", inner] => {
+                codex_command_read_paths(inner, depth + 1)
+            }
+            _ => None,
+        };
+    }
+    if matches!(program, "cat" | "head" | "tail" | "sed")
+        && args
+            .iter()
+            .take_while(|arg| **arg != "--")
+            .any(|arg| matches!(*arg, "--help" | "--version"))
+    {
+        return Some(Vec::new());
+    }
+    let files = |args: &[&str]| {
+        if args.iter().any(|path| path.starts_with('-')) {
+            None
+        } else {
+            Some(args.iter().map(|path| (*path).to_owned()).collect())
+        }
+    };
     match program {
         "cat" => {
-            matches!(args, [path] if *path == target)
-                || matches!(args, ["--" | "-n" | "-b" | "-s", path] if *path == target)
+            let mut start = 0;
+            while args
+                .get(start)
+                .is_some_and(|arg| matches!(*arg, "-n" | "-b" | "-s"))
+            {
+                start += 1;
+            }
+            if args.get(start) == Some(&"--") {
+                start += 1;
+            }
+            files(&args[start..])
         }
-        "head" | "tail" => {
-            matches!(args, [path] if *path == target)
-                || matches!(args, ["-n" | "-c", count, path]
-                if count.parse::<u64>().is_ok_and(|count| count > 0) && *path == target)
-        }
-        "sed" => {
-            matches!(args, ["-n", range, path] if *path == target && positive_print_range(range))
-        }
-        _ => false,
+        "head" | "tail" => match args.as_slice() {
+            ["-n" | "-c", count, rest @ ..] => match count.parse::<u64>() {
+                Ok(0) => Some(Vec::new()),
+                Ok(_) => files(rest),
+                Err(_) => None,
+            },
+            ["--", rest @ ..] => files(rest),
+            _ => files(&args),
+        },
+        "sed" => match args.as_slice() {
+            ["-n", range, rest @ ..] if positive_print_range(range) => files(rest),
+            ["-n", "0p", ..] => Some(Vec::new()),
+            _ => None,
+        },
+        "echo" | "printf" | "pwd" | "ls" | "true" | "false" => Some(Vec::new()),
+        _ => None,
     }
+}
+
+/// Tokenize only literal shell words. Quoted shell payloads are parsed again after unwrapping;
+/// expansions, pipelines and control flow remain unknown rather than guessed as zero reads.
+fn shell_words(command: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quote = None;
+    let mut started = false;
+    let mut chars = command.chars();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if c == '\'' {
+                    quote = None;
+                } else {
+                    word.push(c);
+                }
+            }
+            Some('"') => match c {
+                '"' => quote = None,
+                '$' | '`' => return None,
+                '\\' => {
+                    let escaped = chars.next()?;
+                    if !matches!(escaped, '$' | '`' | '"' | '\\') {
+                        word.push('\\');
+                    }
+                    word.push(escaped);
+                }
+                _ => word.push(c),
+            },
+            None => match c {
+                '\'' | '"' => {
+                    quote = Some(c);
+                    started = true;
+                }
+                ';' | '|' | '&' | '<' | '>' | '$' | '`' | '(' | ')' | '*' | '?' | '[' | '~'
+                | '#' | '\n' | '\r' => return None,
+                '\\' => {
+                    word.push(chars.next()?);
+                    started = true;
+                }
+                c if c.is_whitespace() => {
+                    if started {
+                        words.push(std::mem::take(&mut word));
+                        started = false;
+                    }
+                }
+                _ => {
+                    word.push(c);
+                    started = true;
+                }
+            },
+            _ => unreachable!(),
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    if started {
+        words.push(word);
+    }
+    Some(words)
 }
 
 fn positive_print_range(range: &str) -> bool {
@@ -2951,7 +3054,6 @@ mod tests {
             ("head -n 0 /skills/required/SKILL.md", 0, "completed"),
             ("sed -n '0p' /skills/required/SKILL.md", 0, "completed"),
             ("cat /skills/required/SKILL.md", 0, "failed"),
-            ("cat /skills/required/SKILL.md || true", 0, "completed"),
         ] {
             let event = serde_json::to_vec(&serde_json::json!({
                 "type": "item.completed", "item": {"type": "command_execution",
@@ -2969,6 +3071,9 @@ mod tests {
                 "{command}, {exit_code}, {status}"
             );
         }
+        assert_eq!(mechanically_observed_skills(HarnessKind::Codex,
+            br#"{"type":"item.completed","item":{"type":"command_execution","command":"cat /skills/required/SKILL.md || true","exit_code":0}}"#,
+            Path::new("/skills"), &skills), None, "unresolved shell control flow is not proof of zero reads");
     }
 
     #[cfg(unix)]

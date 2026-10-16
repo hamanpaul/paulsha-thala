@@ -2,7 +2,7 @@
 # F-VOL3 Local/root counterpart: run only by the orchestrator/CI with Docker.
 set -euo pipefail
 image="${1:?usage: wp4a2-local-root.sh CI_RELEASE_IMAGE}"
-docker run --rm -i --network none --read-only \
+docker run --rm -i --network none --user 0 --read-only \
   --security-opt=no-new-privileges --cap-drop=ALL \
   --cap-add=DAC_OVERRIDE --cap-add=SETUID --cap-add=SETGID \
   --cap-add=CHOWN --cap-add=FOWNER --cap-add=KILL \
@@ -80,7 +80,7 @@ for path in (root, root / 'state.db'):
 assert stat.S_IMODE((root / 'state.db').stat().st_mode) == 0o600
 marker = json.loads((root / 'volume-set.json').read_text())
 assert marker['state'] == 'complete'
-db = sqlite3.connect(f'file:{root}/state.db?mode=ro', uri=True)
+db = sqlite3.connect(f'file:{root}/state.db?mode=ro&immutable=1', uri=True)
 assert db.execute('PRAGMA user_version').fetchone()[0] == 5
 assert db.execute('SELECT volume_set_key FROM volume_identity').fetchone()[0] == marker['key']
 assert db.execute("SELECT count(*) FROM dispatch_gates WHERE reason='intake_closed' AND closed_seq IS NULL").fetchone()[0] == 1

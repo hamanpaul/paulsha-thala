@@ -90,7 +90,7 @@ helper_target="$work_dir/process-probe-target"
 mkdir -p "$helper_target"
 # The candidate image contains the pinned builder toolchain and its registry cache.
 # Build against the candidate source without depending on any host Cargo installation/cache.
-docker run --rm --network none --read-only \
+docker run --rm --network none --user 0 --read-only \
   --tmpfs /tmp:rw,exec,nosuid,nodev,mode=1777 \
   --mount "type=bind,src=$repo_root,dst=/workspace,readonly" \
   --mount "type=bind,src=$helper_target,dst=/output" \

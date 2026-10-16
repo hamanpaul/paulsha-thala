@@ -118,7 +118,8 @@ run_daemon_once() {
 
 volume_tree_digest() {
   local image="$1" volume="$2" mountpoint="$3"
-  docker run --rm --network none --mount "type=volume,src=$volume,dst=$mountpoint,readonly" \
+  docker run --rm --network none --user 0 \
+    --mount "type=volume,src=$volume,dst=$mountpoint,readonly" \
     --entrypoint python3 "$image" -c 'import hashlib,pathlib,sys
 root=pathlib.Path(sys.argv[1]); digest=hashlib.sha256()
 for path in sorted(root.rglob("*")):
@@ -139,14 +140,14 @@ init_repo() {
   repo_volume="${git_volume}-repo"
   docker volume create "$repo_volume" >/dev/null
   volumes+=("$repo_volume")
-  docker run --rm --network none --mount "type=volume,src=$repo_volume,dst=/repo" \
+  docker run --rm --network none --user 0 --mount "type=volume,src=$repo_volume,dst=/repo" \
     --entrypoint /bin/sh "$release_image" -ec \
     'chown -R 23003:23003 /repo; runuser -u thala-core -- git -C /repo init -q; mkdir -p /repo/.git/logs; chown -R 23003:23003 /repo/.git'
 }
 
 seed_claim_fixture() {
   local source_dir="$1"
-  docker run --rm --network none --mount "type=volume,src=$claim_volume,dst=/claim" \
+  docker run --rm --network none --user 0 --mount "type=volume,src=$claim_volume,dst=/claim" \
     --mount "type=bind,src=$source_dir,dst=/fixture,readonly" \
     --entrypoint /bin/sh "$release_image" -ec \
     'mkdir -p /claim/wp4a1-fixtures; cp /fixture/* /claim/wp4a1-fixtures/; chmod 0644 /claim/wp4a1-fixtures/*'
@@ -311,7 +312,7 @@ wait_for_host_file() {
 }
 
 fvol4_assert_initializing() {
-  docker run --rm --network none \
+  docker run --rm --network none --user 0 \
     --mount "type=volume,src=$state_volume,dst=/state,readonly" \
     --mount "type=volume,src=$git_volume,dst=/git,readonly" \
     --mount "type=volume,src=$claim_volume,dst=/claim,readonly" \
@@ -323,14 +324,14 @@ assert all(record["state"]=="initializing" for record in records), records
 assert len({record["key"] for record in records})==1, records
 db=pathlib.Path("/state/state.db")
 if db.exists():
-    connection=sqlite3.connect(f"file:{db}?mode=ro",uri=True)
+    connection=sqlite3.connect(f"file:{db}?mode=ro&immutable=1",uri=True)
     assert connection.execute("PRAGMA user_version").fetchone()[0]==0
     assert connection.execute("SELECT count(*) FROM sqlite_master WHERE type=\"table\"").fetchone()[0]==0
     connection.close()'
 }
 
 fvol4_assert_markers_initializing() {
-  docker run --rm --network none \
+  docker run --rm --network none --user 0 \
     --mount "type=volume,src=$state_volume,dst=/state,readonly" \
     --mount "type=volume,src=$git_volume,dst=/git,readonly" \
     --mount "type=volume,src=$claim_volume,dst=/claim,readonly" \
@@ -344,10 +345,10 @@ assert len({record["key"] for record in records})==1, records'
 
 fvol4_assert_core_committed() {
   local supplementary_count="${1:-0}"
-  docker run --rm --network none \
+  docker run --rm --network none --user 0 \
     --mount "type=volume,src=$state_volume,dst=/state,readonly" \
     --entrypoint python3 "$test_image" -c 'import sqlite3,sys
-db=sqlite3.connect("file:/state/state.db?mode=ro",uri=True)
+db=sqlite3.connect("file:/state/state.db?mode=ro&immutable=1",uri=True)
 assert db.execute("PRAGMA user_version").fetchone()[0]==5
 for table in ("schema_compat","dispatch_gates","volume_identity"):
     count=db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
@@ -724,7 +725,7 @@ PY
     echo 'F-C8C3 old job container still exists after forced removal' >&2
     exit 1
   fi
-  read -r c8c3_old_pid c8c3_old_start <<<"$(docker run --rm --network none --mount "type=volume,src=$claim_volume,dst=/claim,readonly" --entrypoint python3 "$release_image" -c 'import json,pathlib; record=json.loads(pathlib.Path("/claim/c8c3-process.json").read_text()); print(record["pid"],record["start_time"])')"
+  read -r c8c3_old_pid c8c3_old_start <<<"$(docker run --rm --network none --user 0 --mount "type=volume,src=$claim_volume,dst=/claim,readonly" --entrypoint python3 "$release_image" -c 'import json,pathlib; record=json.loads(pathlib.Path("/claim/c8c3-process.json").read_text()); print(record["pid"],record["start_time"])')"
   # Container startup PIDs are not guaranteed to repeat on the first attempt.
   c8c3_reused=0
   for c8c3_attempt in $(seq 1 20); do
@@ -851,7 +852,7 @@ if [[ "${WP4A2_READY:-0}" == 1 ]]; then
   # F-VOL1: an empty state volume must not be paired with a marked old claim volume.
   new_volumes wp4a2-vol1
   old_key="11111111111111111111111111111111"
-  docker run --rm --network none \
+  docker run --rm --network none --user 0 \
     --mount "type=volume,src=$claim_volume,dst=/claim" \
     --entrypoint python3 "$release_image" -c 'import json,pathlib,sys
 path=pathlib.Path("/claim/volume-set.json")
@@ -866,7 +867,7 @@ path.chmod(0o644)' "$old_key"
     echo 'F-VOL1 refusal did not identify both /state and /claim' >&2
     exit 1
   }
-  docker run --rm --network none --mount "type=volume,src=$state_volume,dst=/state" \
+  docker run --rm --network none --user 0 --mount "type=volume,src=$state_volume,dst=/state" \
     --entrypoint /bin/sh "$release_image" -ec 'test ! -e /state/state.db'
   mark_passed F-VOL1
 
@@ -946,7 +947,7 @@ PY
       printf '%s\n' "$missing_member_output" >&2
       exit 1
     }
-    docker run --rm --network none \
+    docker run --rm --network none --user 0 \
       --mount "type=volume,src=$state_volume,dst=/state,readonly" \
       --mount "type=volume,src=$replacement,dst=/$member,readonly" \
       --entrypoint python3 "$release_image" -c 'import json,pathlib,sys
@@ -961,7 +962,7 @@ assert any("/"+member+" 缺少 volume-set.json" in item["detail"] and "volume ad
   # §5.2 step 2: preflight must replace stale doctor output in an existing safe
   # /state, for both a missing injected instance and an unexpected capability.
   for refusal in missing-instance extra-capability; do
-    docker run --rm --network none --mount "type=volume,src=$state_volume,dst=/state" \
+    docker run --rm --network none --user 0 --mount "type=volume,src=$state_volume,dst=/state" \
       --entrypoint python3 "$release_image" -c 'import pathlib
 pathlib.Path("/state/daemon-doctor.json").write_text("[{\"detail\":\"stale preflight diagnosis\"}]")'
     if [[ "$refusal" == missing-instance ]]; then
@@ -976,7 +977,7 @@ pathlib.Path("/state/daemon-doctor.json").write_text("[{\"detail\":\"stale prefl
       exit 1
     fi
     [[ "$preflight_output" == *"$expected_reason"* ]] || { printf '%s\n' "$preflight_output" >&2; exit 1; }
-    docker run --rm --network none --mount "type=volume,src=$state_volume,dst=/state,readonly" \
+    docker run --rm --network none --user 0 --mount "type=volume,src=$state_volume,dst=/state,readonly" \
       --entrypoint python3 "$release_image" -c 'import json,pathlib,sys
 entries=json.loads(pathlib.Path("/state/daemon-doctor.json").read_text())
 assert any(sys.argv[1] in entry["detail"] for entry in entries), entries
@@ -990,20 +991,20 @@ assert all("stale preflight diagnosis" not in entry["detail"] for entry in entri
   releases_volume="wp4a2-vol3-adopt-releases-$$"
   docker volume create "$releases_volume" >/dev/null
   volumes+=("$releases_volume")
-  adopt_authority_before="$(docker run --rm --network none \
+  adopt_authority_before="$(docker run --rm --network none --user 0 \
     --mount "type=volume,src=$state_volume,dst=/state,readonly" \
     --entrypoint python3 "$release_image" -c 'import json,pathlib,sqlite3
 p=pathlib.Path("/state/state.db")
-db=sqlite3.connect(f"file:{p}?mode=ro",uri=True)
+db=sqlite3.connect(f"file:{p}?mode=ro&immutable=1",uri=True)
 print(json.dumps([p.stat().st_ino,db.execute("SELECT * FROM volume_identity").fetchall(),db.execute("SELECT * FROM dispatch_gates").fetchall(),[db.execute("SELECT count(*) FROM "+table).fetchone()[0] for table in ("release_records","image_builtin_releases","image_adoptions")]]))')"
-  docker run --rm --network none \
+  docker run --rm --network none --user 0 \
     --mount "type=volume,src=$state_volume,dst=/state" \
     --mount "type=volume,src=$git_volume,dst=/git" \
     --mount "type=volume,src=$claim_volume,dst=/claim" \
     --mount "type=volume,src=$releases_volume,dst=/releases" \
     --mount "type=bind,src=$config_dir,dst=/etc/thala,readonly" \
     --entrypoint /opt/thala/bin/thala "$release_image" --config /etc/thala/daemon.json volume adopt --discard releases
-  docker run --rm --network none \
+  docker run --rm --network none --user 0 \
     --mount "type=volume,src=$releases_volume,dst=/releases,readonly" \
     --entrypoint python3 "$release_image" -c 'import json,pathlib
 root=pathlib.Path("/releases")
@@ -1035,7 +1036,7 @@ assert current.resolve(strict=True).parent.name.startswith("build-")' "$adopt_au
   # F-VOL3's mismatched partial set: three complete peer markers cannot initialize
   # a fresh empty /state volume.
   new_volumes wp4a2-vol3-partial
-  docker run --rm --network none \
+  docker run --rm --network none --user 0 \
     --mount "type=volume,src=$git_volume,dst=/git" \
     --mount "type=volume,src=$claim_volume,dst=/claim" \
     --mount "type=volume,src=$releases_volume,dst=/releases" \
@@ -1054,7 +1055,7 @@ for name in ("git","claim","releases"):
     echo 'F-VOL3 partial-volume refusal did not identify the missing and existing volume' >&2
     exit 1
   }
-  docker run --rm --network none --mount "type=volume,src=$state_volume,dst=/state" \
+  docker run --rm --network none --user 0 --mount "type=volume,src=$state_volume,dst=/state" \
     --entrypoint /bin/sh "$release_image" -ec 'test ! -e /state/state.db'
   cleanup_runtime
 
@@ -1077,7 +1078,7 @@ for name in ("git","claim","releases"):
   active_container=""
   # r5(b): reproduce mkdir succeeding before chmod/chown on a marked directory.
   # Only root/container acceptance can prove root:root -> Core ownership recovery.
-  docker run --rm --network none --mount "type=volume,src=$state_volume,dst=/state" \
+  docker run --rm --network none --user 0 --mount "type=volume,src=$state_volume,dst=/state" \
     --entrypoint python3 "$test_image" -c 'import json,os,pathlib,stat
 root=pathlib.Path("/state")
 backups=root/"backups"
@@ -1185,7 +1186,7 @@ PYPAUSE
   fvol4_assert_markers_initializing
   docker rm -f "$runtime_name" >/dev/null
   active_container=""
-  docker run --rm --network none \
+  docker run --rm --network none --user 0 \
     --mount "type=volume,src=$state_volume,dst=/state,readonly" \
     --mount "type=volume,src=$git_volume,dst=/git,readonly" \
     --mount "type=volume,src=$claim_volume,dst=/claim,readonly" \
@@ -1194,7 +1195,7 @@ PYPAUSE
 roots=[pathlib.Path("/state"),pathlib.Path("/git"),pathlib.Path("/claim"),pathlib.Path("/releases")]
 records=[json.loads((root/"volume-set.json").read_text()) for root in roots]
 assert any(record["state"]!="complete" for record in records), records
-db=sqlite3.connect("file:/state/state.db?mode=ro",uri=True)
+db=sqlite3.connect("file:/state/state.db?mode=ro&immutable=1",uri=True)
 for table in ("release_records","image_builtin_releases","image_adoptions"):
     assert db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]==1, table
 db.close()'
@@ -1270,7 +1271,7 @@ PY
   repo_before="$(volume_tree_digest "$release_image" "$repo_volume" /repo)"
   docker stop --time 60 "$runtime_name" >/dev/null
   cleanup_runtime
-  docker run --rm --network none --mount "type=volume,src=$state_volume,dst=/state" \
+  docker run --rm --network none --user 0 --mount "type=volume,src=$state_volume,dst=/state" \
     --entrypoint /bin/sh "$release_image" -ec 'rm -f /state/state.db /state/state.db-wal /state/state.db-shm'
   if fvol5_output="$(run_daemon_once "$release_image" ci-wp4a2-vol5 2>&1)"; then
     echo 'F-VOL5 expected complete-volume DB loss refusal' >&2
@@ -1281,7 +1282,7 @@ PY
     echo 'F-VOL5 refusal omitted the restore-backup recovery instruction' >&2
     exit 1
   }
-  docker run --rm --network none --mount "type=volume,src=$state_volume,dst=/state" \
+  docker run --rm --network none --user 0 --mount "type=volume,src=$state_volume,dst=/state" \
     --entrypoint /bin/sh "$release_image" -ec 'test ! -e /state/state.db'
   [[ "$(volume_tree_digest "$release_image" "$claim_volume" /claim)" == "$claim_before" ]] || {
     echo 'F-VOL5 refusal changed /claim runtime or worktree bytes' >&2

@@ -138,6 +138,10 @@ chmod 0444 /usr/local/libexec/thala-builtin-release.py
 SH
 RUN set -eux; \
     chmod -R a-w /opt/rust/rustup /opt/rust/cargo; \
+    # The base image ships `ubuntu` at UID/GID 1000, the most common host owner of credential
+    # sources; §3.4 requires no container UID to match that owner (F-CRED5), so drop it.
+    if getent passwd ubuntu >/dev/null; then userdel --remove ubuntu; fi; \
+    if getent group ubuntu >/dev/null; then groupdel ubuntu; fi; \
     THALA_CORE_UID="$(python3 /usr/share/thala/create-accounts.py --print-core-uid)"; \
     python3 /usr/share/thala/create-accounts.py; \
     chown "${THALA_CORE_UID}:${THALA_CORE_UID}" /state; chmod 0700 /state; \

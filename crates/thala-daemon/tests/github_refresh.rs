@@ -24,18 +24,11 @@ const CRASH_CHILD: &str = "THALA_TEST_FORGE_CRASH_CHILD";
 const STATE_DB: &str = "THALA_TEST_FORGE_CRASH_DB";
 const SCENARIO: &str = "THALA_TEST_FORGE_CRASH_SCENARIO";
 const LOG: &str = "THALA_TEST_FORGE_CRASH_LOG";
-const SOCKET_INTEGRATION: &str = "THALA_RUN_SOCKET_INTEGRATION";
 
 #[test]
 fn x8_monitor_queries_never_call_forge() {
     use std::os::unix::fs::{symlink, MetadataExt};
 
-    if std::env::var_os(SOCKET_INTEGRATION).is_none() {
-        eprintln!(
-            "DEFERRED: set {SOCKET_INTEGRATION}=1 in a Unix-socket-capable CI/container environment"
-        );
-        return;
-    }
     let runtime = common::TestRuntime::new().expect("create isolated daemon runtime");
     let mut config = common::daemon_config(&runtime).expect("create daemon configuration");
     let fake_bin = runtime.root.path().join("fake-gh-bin");
@@ -349,9 +342,6 @@ fn x8_slow_forge_does_not_delay_unrelated_ready_launch() {
 
 #[test]
 fn c6_subset_github_429_waits_only_dependent_claim() {
-    if !container_socket_fixture_enabled() {
-        return;
-    }
     run_c6_runtime(
         serde_json::json!({"status": 429, "retry_after_secs": 120}),
         &[120],
@@ -360,27 +350,12 @@ fn c6_subset_github_429_waits_only_dependent_claim() {
 
 #[test]
 fn c6_subset_github_403_backoff_monitor_responsive() {
-    if !container_socket_fixture_enabled() {
-        return;
-    }
     run_c6_runtime(serde_json::json!({"status": 403}), &[60, 120, 240]);
 }
 
 #[test]
 fn c6_subset_malformed_pr_observation_isolated() {
-    if !container_socket_fixture_enabled() {
-        return;
-    }
     run_c6_runtime(serde_json::json!({"status": 200, "raw_body": "{"}), &[60]);
-}
-
-fn container_socket_fixture_enabled() -> bool {
-    if std::env::var_os(SOCKET_INTEGRATION).is_some() {
-        true
-    } else {
-        eprintln!("DEFERRED: set {SOCKET_INTEGRATION}=1 in a Unix-socket-capable CI/container environment");
-        false
-    }
 }
 
 fn charged_requests(connection: &rusqlite::Connection) -> u64 {
@@ -805,6 +780,7 @@ fn run_c6_runtime(response: serde_json::Value, backoffs: &[u64]) {
             latest_forge_window(connection).2 == index as u32 + 1
         });
         let (_, until, failures, fetched) = latest_forge_window(connection);
+        let fetched = fetched.expect("completed forge response records its completion time");
         assert_eq!(failures, index as u32 + 1);
         assert_eq!(
             until,
@@ -908,7 +884,7 @@ fn run_c6_runtime(response: serde_json::Value, backoffs: &[u64]) {
                 "{claim} must retain a next step"
             );
         }
-        // The container test intentionally waits the real 60/120-second deadlines. No fake
+        // The runtime test intentionally waits the real 60/120-second deadlines. No fake
         // records or test clock bypass the scheduler's persisted backoff checks.
         if index + 1 < backoffs.len() {
             wait_runtime_for(
@@ -1173,7 +1149,30 @@ fn monitor_p95(endpoint: &str) -> Duration {
     samples[94]
 }
 
-fn latest_forge_window(connection: &rusqlite::Connection) -> (u64, Option<u64>, u32, u64) {
+#[test]
+fn x8_in_flight_forge_window_is_readable_before_etag() {
+    let connection = thala_store::connection::open_in_memory().unwrap();
+    assert_eq!(
+        thala_store::write::reserve_forge_api_request(&connection, 1, 5, 3_600).unwrap(),
+        thala_domain::forge::ForgeRefreshVerdict::Allowed
+    );
+    let etags: u64 = connection
+        .query_row("SELECT COUNT(*) FROM forge_etags", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(
+        etags, 0,
+        "the request is charged before any response exists"
+    );
+
+    let (requests, until, failures, fetched) = latest_forge_window(&connection);
+    assert_eq!(requests, 1);
+    assert_eq!(until, None);
+    assert_eq!(failures, 0);
+    assert_eq!(fetched, None);
+}
+
+fn latest_forge_window(connection: &rusqlite::Connection) -> (u64, Option<u64>, u32, Option<u64>) {
+    // D-30 commits the request window before the response transaction creates its ETag row.
     connection.query_row("SELECT requests, backoff_until_unix, consecutive_failures, (SELECT fetched_unix FROM forge_etags WHERE object_key = 'pr:example/thala#42') FROM forge_api_windows ORDER BY window_start_unix DESC LIMIT 1", [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))).unwrap()
 }
 

@@ -220,15 +220,22 @@ pub fn run_wrapper(
                     .join("payload.json")
                     .to_string_lossy(),
             );
-            let mechanically_observed = fs::read(&stdout_path).ok().and_then(|stdout| {
-                crate::discovery::mechanically_observed_skills(
-                    harness,
-                    &stdout,
-                    Path::new(&launch.skill_mount),
-                    &launch.materialized_skills,
-                )
+            let mechanically_observed = table.skill_usage_reporting.then(|| {
+                fs::read(&stdout_path).ok().and_then(|stdout| {
+                    crate::discovery::mechanically_observed_skills(
+                        harness,
+                        &stdout,
+                        Path::new(&launch.skill_mount),
+                        &launch.materialized_skills,
+                    )
+                })
             });
-            adopt_mechanically_observed_skills(&mut collected, harness, mechanically_observed);
+            adopt_mechanically_observed_skills(
+                &mut collected,
+                harness,
+                mechanically_observed.flatten(),
+                table.skill_usage_reporting,
+            );
             if payload_is_unparseable(&Path::new(&launch.job_home).join("payload.json"), &launch) {
                 collected
                     .failure_markers
@@ -1601,7 +1608,11 @@ fn adopt_mechanically_observed_skills(
     collected: &mut CollectedFacts,
     harness: HarnessKind,
     mechanically_observed: Option<Vec<(String, Digest)>>,
+    skill_usage_reporting: bool,
 ) {
+    if !skill_usage_reporting {
+        return;
+    }
     let Some(mechanically_observed) = mechanically_observed else {
         return;
     };
@@ -1648,10 +1659,33 @@ mod launch_validation_tests {
         collected.used_skills = vec![("required".to_owned(), Digest::of(&"required"))];
         collected.skill_usage_reported = true;
 
-        adopt_mechanically_observed_skills(&mut collected, HarnessKind::Codex, Some(Vec::new()));
+        adopt_mechanically_observed_skills(
+            &mut collected,
+            HarnessKind::Codex,
+            Some(Vec::new()),
+            true,
+        );
 
         assert!(collected.used_skills.is_empty());
         assert!(collected.skill_usage_reported);
+    }
+
+    #[test]
+    fn s9_6_mechanical_observation_does_not_enable_undeclared_skill_reporting() {
+        let mut collected = empty_collected_facts();
+
+        adopt_mechanically_observed_skills(
+            &mut collected,
+            HarnessKind::Claude,
+            Some(Vec::new()),
+            false,
+        );
+
+        assert!(collected.used_skills.is_empty());
+        assert!(
+            !collected.skill_usage_reported,
+            "a stream event cannot make a harness report a capability its table does not declare"
+        );
     }
 
     #[test]

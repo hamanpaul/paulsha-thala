@@ -619,6 +619,11 @@ fn process_claim(
     claim: &thala_domain::ids::ClaimId,
     now: u64,
 ) -> io::Result<()> {
+    // Derivation and reconciliation also run merge-tree --write-tree. Leave all pending
+    // work intact during maintenance, including the missing-ref grace counters.
+    if !crate::gates::git_effects_open(connection)? {
+        return Ok(());
+    }
     let mut facts =
         match load_claim_facts_for_tick(connection, claim, runtime_instance_id, now, config) {
             Ok(facts) => facts,
@@ -647,7 +652,8 @@ fn process_claim(
         };
     }
     admit_merged_queue(connection, &facts, git)?;
-    let mut derivation = derive_core_step(&facts, git, &config.harness_tables);
+    let mut derivation =
+        derive_core_step_with_gate(Some(connection), &facts, git, &config.harness_tables);
     let mut step = match derivation {
         Derivation::Continue(step) => step,
         Derivation::Close(closure) => {
@@ -687,7 +693,8 @@ fn process_claim(
                     return Ok(());
                 }
             };
-            derivation = derive_core_step(&facts, git, &config.harness_tables);
+            derivation =
+                derive_core_step_with_gate(Some(connection), &facts, git, &config.harness_tables);
             let Derivation::Continue(updated) = derivation else {
                 return Ok(());
             };
@@ -702,7 +709,7 @@ fn process_claim(
         .any(|job| job.current && matches!(job.state, JobState::Ready))
     {
         let neutral = thala_domain::job::capacity_neutral_facts(&facts);
-        match derive_core_step(&neutral, git, &config.harness_tables) {
+        match derive_core_step_with_gate(Some(connection), &neutral, git, &config.harness_tables) {
             Derivation::Continue(neutral_step) => neutral_step.actions().to_vec(),
             Derivation::Close(_) => actions.clone(),
         }
@@ -748,6 +755,25 @@ fn process_claim(
     let view =
         thala_domain::projection::derived_view_for(&effective_step, &facts, &facts.workflow, now);
     thala_store::write::persist_derived_view(connection, &view).map_err(store_error)?;
+
+    // EnqueueMergeQueue is rendered as Waiting. It still needs admission: otherwise
+    // a fresh claim waits forever for a queue entry that no job/Git action will write.
+    if effective_step.trace.queue_event.is_some()
+        && !effective_step.actions().iter().any(|action| {
+            matches!(
+                action,
+                NextAction::ReadyJob(_) | NextAction::GitOperation(_)
+            )
+        })
+    {
+        thala_store::write::admit(
+            connection,
+            &facts,
+            &effective_step,
+            &Ok(Box::new(effective_step.actions()[0].clone())),
+        )
+        .map_err(store_error)?;
+    }
 
     for action in effective_step.actions() {
         if stop_requested(&config.paths.state_dir) {
@@ -817,7 +843,11 @@ fn admit_merged_queue(connection: &Connection, facts: &ClaimFacts, git: &GitCli)
     else {
         return Ok(());
     };
-    let reconciliation = reconcile_merge(operation, ship, &ConflictPreviewHistory::new(facts, git));
+    let reconciliation = reconcile_merge(
+        operation,
+        ship,
+        &ConflictPreviewHistory::new(facts, git, Some(connection)),
+    );
     let key = thala_store::merge_queue::key_for(
         facts.claim.repo.clone(),
         facts.claim.target_branch.clone(),
@@ -849,12 +879,22 @@ fn admit_merged_queue(connection: &Connection, facts: &ClaimFacts, git: &GitCli)
     }
 }
 
+#[cfg(test)]
 fn derive_core_step(
     facts: &ClaimFacts,
     git: &mut GitCli,
     harness_tables: &[HarnessCommandTable],
 ) -> Derivation {
-    let history = ConflictPreviewHistory::new(facts, git);
+    derive_core_step_with_gate(None, facts, git, harness_tables)
+}
+
+fn derive_core_step_with_gate(
+    connection: Option<&Connection>,
+    facts: &ClaimFacts,
+    git: &mut GitCli,
+    harness_tables: &[HarnessCommandTable],
+) -> Derivation {
+    let history = ConflictPreviewHistory::new(facts, git, connection);
     let initial =
         thala_domain::next_step::derive_next_step(facts, &history, &DeterministicFallback);
     let Derivation::Continue(step) = &initial else {
@@ -907,11 +947,12 @@ fn derive_core_step(
 
 struct ConflictPreviewHistory<'a> {
     git: &'a GitCli,
+    connection: Option<&'a Connection>,
     unverified_conflict_trees: std::collections::BTreeSet<thala_domain::ids::TreeId>,
 }
 
 impl<'a> ConflictPreviewHistory<'a> {
-    fn new(facts: &ClaimFacts, git: &'a GitCli) -> Self {
+    fn new(facts: &ClaimFacts, git: &'a GitCli, connection: Option<&'a Connection>) -> Self {
         use thala_domain::candidate::CandidateOrigin;
         let resolution_ship_ids = facts
             .candidates
@@ -937,6 +978,11 @@ impl<'a> ConflictPreviewHistory<'a> {
                         )
                     })
                     .and_then(|source| {
+                        if connection.is_some_and(|connection| {
+                            !crate::gates::git_effects_open(connection).unwrap_or(false)
+                        }) {
+                            return None;
+                        }
                         git.form_ship_candidate_preview_with_conflicts(
                             &source,
                             &ship.expected_target.commit,
@@ -951,6 +997,7 @@ impl<'a> ConflictPreviewHistory<'a> {
             .collect();
         Self {
             git,
+            connection,
             unverified_conflict_trees,
         }
     }
@@ -1000,6 +1047,15 @@ impl thala_domain::ports::GitHistoryPort for ConflictPreviewHistory<'_> {
         source: &thala_domain::ids::CommitId,
         strategy: thala_domain::ship_candidate::MergeStrategy,
     ) -> thala_domain::ports::MergePreview {
+        if self
+            .connection
+            .is_some_and(|connection| !crate::gates::git_effects_open(connection).unwrap_or(false))
+        {
+            return thala_domain::ports::MergePreview {
+                result_tree: thala_domain::ids::TreeId::from(""),
+                conflicts: Vec::new(),
+            };
+        }
         thala_domain::ports::GitHistoryPort::merge_preview(self.git, target, source, strategy)
     }
 
@@ -1586,9 +1642,8 @@ fn run_git_operation_with_state(
         }
         _ => return Ok(()),
     };
-    // M4 §13.5／D-27：ReleaseSwitch 期間不產生 git 效果。閘門必須在 intent 持久化之前檢查：
-    // 對帳路徑只觀察 ref、不重新執行 intent，且會在寬限期後把未執行的 intent 記成失敗；
-    // 閘門關閉時不寫 intent，下一輪 tick 由推導重新產生同一個 intent。
+    // Avoid persisting a request while the gate is already open. If it opens after this
+    // check, the existing reconciliation sidecar preserves the not-started request.
     if !crate::gates::git_effects_open(connection)? {
         return Ok(());
     }
@@ -1598,10 +1653,12 @@ fn run_git_operation_with_state(
         );
     }
     if let Some(path) = reconciliation_path {
-        record_git_operation_requested(path, &operation.id, unix_now())?;
+        record_git_operation_requested(path, &operation.id, GIT_OPERATION_NOT_STARTED)?;
     }
     thala_store::write::insert_git_operation(connection, &operation).map_err(store_error)?;
-    if let Some(result) = execute_core_git_operation(connection, git, &operation)? {
+    if let Some(result) =
+        execute_core_git_operation(connection, git, &operation, reconciliation_path)?
+    {
         if operation.kind == GitOperationKind::CreateCandidateRef
             && matches!(
                 result,
@@ -1640,10 +1697,22 @@ fn execute_core_git_operation(
     connection: &Connection,
     git: &GitCli,
     operation: &GitOperation,
+    reconciliation_path: Option<&Path>,
 ) -> io::Result<Option<thala_domain::git_operation::GitOperationResult>> {
     ensure_git_io_outside_store_transaction(connection)?;
     if !crate::gates::git_effects_open(connection)? {
         return Ok(None);
+    }
+    // Commit the start boundary before any Git execution. After a crash an attempted
+    // operation remains observation-only; only a proven not-started request may resume.
+    if let Some(path) = reconciliation_path {
+        let mut state = load_git_reconciliation_state(path)?;
+        if let Some(entry) = state.operations.get_mut(operation.id.as_ref()) {
+            if entry.requested_at_unix == GIT_OPERATION_NOT_STARTED {
+                entry.requested_at_unix = unix_now();
+                write_git_reconciliation_state(path, &state)?;
+            }
+        }
     }
     if operation.kind != GitOperationKind::Merge {
         return Ok(git.clone().execute(operation).ok());
@@ -1682,19 +1751,20 @@ fn record_core_git_result(
     result: &thala_domain::git_operation::GitOperationResult,
     ship: Option<&ShipCandidate>,
 ) -> io::Result<()> {
-    if let Some(ship) = ship.filter(|_| {
-        matches!(
-            result,
-            thala_domain::git_operation::GitOperationResult::Succeeded { .. }
-        )
-    }) {
-        let record = thala_domain::ship_candidate::ShipRefRecord {
-            ship_candidate: ship.id.clone(),
-            claim: ship.claim.clone(),
-            reference: format!("refs/thala/ship/{}/{}", ship.claim, ship.id),
-            created_seq: ship.created_seq,
-            recycled_seq: None,
-        };
+    if let Some(ship) = ship {
+        // The content-addressed ship id may be observed by a later operation. Its
+        // original ref creation sequence stays authoritative on that replay.
+        let record = thala_store::facts::load_ship_refs(connection, false)
+            .map_err(store_error)?
+            .into_iter()
+            .find(|record| record.ship_candidate == ship.id)
+            .unwrap_or_else(|| thala_domain::ship_candidate::ShipRefRecord {
+                ship_candidate: ship.id.clone(),
+                claim: ship.claim.clone(),
+                reference: format!("refs/thala/ship/{}/{}", ship.claim, ship.id),
+                created_seq: ship.created_seq,
+                recycled_seq: None,
+            });
         thala_store::write::record_git_operation_result_with_ship_candidate_and_ref(
             connection,
             &operation.id,
@@ -1715,8 +1785,8 @@ fn record_core_git_result(
 }
 
 /// Reconcile Core-owned operations whose intent was committed without a result. The Core inspects
-/// only the requested canonical ref and records a definitive result; it never re-executes an
-/// ambiguous Git operation.
+/// only the requested canonical ref and records a definitive result. A request proven not
+/// started by the sidecar can resume; ambiguous non-Merge operations stay observation-only.
 #[cfg(test)]
 fn reconcile_pending_git_operations(
     connection: &Connection,
@@ -1738,6 +1808,10 @@ struct CoreGitReconciliationEntry {
     requested_at_unix: u64,
     missing_ref_attempts: u32,
 }
+
+// An execution has no start time until it actually crosses execute's gate. Reuse the
+// existing sidecar timestamp field; old entries have real times and remain conservative.
+const GIT_OPERATION_NOT_STARTED: u64 = u64::MAX;
 
 fn load_git_reconciliation_state(path: &Path) -> io::Result<CoreGitReconciliationState> {
     match std::fs::read(path) {
@@ -1837,6 +1911,9 @@ fn reconcile_pending_git_operations_with_state(
     now: u64,
     grace_secs: u64,
 ) -> io::Result<bool> {
+    if !crate::gates::git_effects_open(connection)? {
+        return Ok(false);
+    }
     let mut changed = false;
     for operation in &facts.git_operations {
         if operation.kind == GitOperationKind::CreateCandidateRef
@@ -1877,7 +1954,7 @@ fn reconcile_pending_git_operations_with_state(
                     })
                 }
                 MergeReconciliation::Pending => {
-                    execute_core_git_operation(connection, git, operation)?
+                    execute_core_git_operation(connection, git, operation, state_path)?
                 }
                 _ => None,
             };
@@ -1896,7 +1973,14 @@ fn reconcile_pending_git_operations_with_state(
         } else {
             None
         };
-        let result = if let Some(message) = missing_preview_input {
+        let not_started = state_path
+            .map(load_git_reconciliation_state)
+            .transpose()?
+            .and_then(|state| state.operations.get(operation.id.as_ref()).cloned())
+            .is_some_and(|entry| entry.requested_at_unix == GIT_OPERATION_NOT_STARTED);
+        let result = if not_started {
+            execute_core_git_operation(connection, git, operation, state_path)?
+        } else if let Some(message) = missing_preview_input {
             let completed_seq = next_facts_seq(connection)?;
             Some(thala_domain::git_operation::GitOperationResult::Failed {
                 failure: thala_domain::git_operation::GitOperationFailure::ProviderRejected {
@@ -1937,26 +2021,35 @@ fn reconcile_pending_git_operations_with_state(
                 ..
             }
         );
-        let ship_candidate =
-            if operation.kind == GitOperationKind::FormShipCandidate && needs_ship_facts {
-                ship_candidate_from_operation(git, facts, operation)?.filter(|candidate| {
-                    matches!(
-                        &result,
-                        thala_domain::git_operation::GitOperationResult::Succeeded {
-                            ship_candidate: Some(id),
-                            ..
-                        } if id == &candidate.id && candidate.conflict.is_none()
-                    ) || matches!(
-                        &result,
-                        thala_domain::git_operation::GitOperationResult::Failed {
-                            failure: thala_domain::git_operation::GitOperationFailure::Conflict,
-                            ..
-                        } if candidate.conflict.is_some()
-                    )
-                })
-            } else {
-                None
-            };
+        let ship_candidate = if operation.kind == GitOperationKind::FormShipCandidate
+            && needs_ship_facts
+        {
+            ship_candidate_from_operation(connection, git, facts, operation)?.filter(|candidate| {
+                matches!(
+                    &result,
+                    thala_domain::git_operation::GitOperationResult::Succeeded {
+                        ship_candidate: Some(id),
+                        ..
+                    } if id == &candidate.id && candidate.conflict.is_none()
+                ) || matches!(
+                    &result,
+                    thala_domain::git_operation::GitOperationResult::Failed {
+                        failure: thala_domain::git_operation::GitOperationFailure::Conflict,
+                        ..
+                    } if candidate.conflict.is_some()
+                )
+            })
+        } else {
+            None
+        };
+        if operation.kind == GitOperationKind::FormShipCandidate
+            && needs_ship_facts
+            && ship_candidate.is_none()
+        {
+            // The gate may have opened after observing the ref. Reconstruct and register
+            // its ShipCandidate on a later tick, before publishing a terminal result.
+            continue;
+        }
         record_core_git_result(connection, operation, &result, ship_candidate.as_ref())?;
         if let Some(path) = state_path {
             forget_git_operation(path, &operation.id)?;
@@ -2022,10 +2115,14 @@ fn repair_succeeded_candidate_ref(
 }
 
 fn ship_candidate_from_operation(
+    connection: &Connection,
     git: &GitCli,
     facts: &ClaimFacts,
     operation: &GitOperation,
 ) -> io::Result<Option<ShipCandidate>> {
+    if !crate::gates::git_effects_open(connection)? {
+        return Ok(None);
+    }
     let Some(source) = operation.candidate.as_ref() else {
         return Ok(None);
     };
@@ -2168,6 +2265,9 @@ fn reconcile_git_operation(
             }
         }
         GitOperationKind::FormShipCandidate => {
+            if !crate::gates::git_effects_open(connection)? {
+                return Ok(None);
+            }
             let (
                 Some(expected_source),
                 Some(target),
@@ -2901,6 +3001,326 @@ mod tests {
         (fixture, connection, facts, operation)
     }
 
+    #[cfg(unix)]
+    fn m4_trace_git(fixture: &mut thala_git::fixture::RepoFixture) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let output = Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let git = String::from_utf8(output.stdout).unwrap();
+        let trace = fixture.dir.path().join("git-calls");
+        let wrapper = fixture.dir.path().join("trace-git");
+        let quote = |value: &str| format!("'{}'", value.replace('\'', "'\\''"));
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\nexec {} \"$@\"\n",
+                quote(trace.to_str().unwrap()),
+                quote(git.trim()),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        fixture.cli.git_bin = wrapper;
+        trace
+    }
+
+    // F-MQ12: both normal derivation and observation of an executed-but-unrecorded form
+    // used to write merge-tree objects while ReleaseSwitch was open.
+    #[cfg(unix)]
+    #[test]
+    fn s7_release_switch_run_tick_defers_preview_and_form_reconciliation() {
+        for pending_form in [false, true] {
+            let (mut fixture, connection, facts, form) = m4_ship_fixture();
+            if pending_form {
+                run_git_operation(&connection, &mut fixture.cli, &facts, &form).unwrap();
+                let mut operation =
+                    thala_store::facts::load_claim_facts(&connection, &facts.claim.id)
+                        .unwrap()
+                        .git_operations
+                        .into_iter()
+                        .find(|op| op.kind == GitOperationKind::FormShipCandidate)
+                        .unwrap();
+                operation.id = OperationId::from("form-with-lost-result");
+                operation.result = None;
+                thala_store::write::insert_git_operation(&connection, &operation).unwrap();
+            } else {
+                let moved = fixture.commit_file("target.txt", b"target advance\n", "advance");
+                fixture.branch("main", &moved);
+            }
+            let config = m4_fixture_config(&fixture, &facts);
+            let trace = m4_trace_git(&mut fixture);
+            crate::gates::set_gate(&connection, "ReleaseSwitch", true).unwrap();
+            for _ in 0..4 {
+                run_tick(
+                    &connection,
+                    &config,
+                    "runtime",
+                    JobIsolation::UidSeparated,
+                    &mut fixture.cli,
+                    &mut TargetTipWatch::default(),
+                )
+                .unwrap();
+            }
+            let calls = std::fs::read_to_string(&trace).unwrap_or_default();
+            assert!(
+                !calls.contains("merge-tree"),
+                "gate must cover every preview: {calls}"
+            );
+            if pending_form {
+                let loaded =
+                    thala_store::facts::load_claim_facts(&connection, &facts.claim.id).unwrap();
+                assert!(loaded
+                    .git_operations
+                    .iter()
+                    .find(|op| op.id.as_ref() == "form-with-lost-result")
+                    .unwrap()
+                    .result
+                    .is_none());
+            }
+            crate::gates::set_gate(&connection, "ReleaseSwitch", false).unwrap();
+            run_tick(
+                &connection,
+                &config,
+                "runtime",
+                JobIsolation::UidSeparated,
+                &mut fixture.cli,
+                &mut TargetTipWatch::default(),
+            )
+            .unwrap();
+            assert!(
+                std::fs::read_to_string(trace)
+                    .unwrap()
+                    .contains("merge-tree"),
+                "closing the gate must resume the pending preview"
+            );
+            if pending_form {
+                let loaded =
+                    thala_store::facts::load_claim_facts(&connection, &facts.claim.id).unwrap();
+                assert!(loaded
+                    .git_operations
+                    .iter()
+                    .find(|op| op.id.as_ref() == "form-with-lost-result")
+                    .unwrap()
+                    .result
+                    .is_some());
+            }
+        }
+    }
+
+    // F-MQ12: commit the gate at the exact insert/execute boundary, without a timing race.
+    #[test]
+    fn s7_release_switch_after_insert_resumes_unexecuted_non_merge() {
+        for create_ref in [false, true] {
+            let (mut fixture, memory, facts, form) = m4_ship_fixture();
+            let db = fixture.dir.path().join("gate-race.db");
+            memory
+                .execute("VACUUM INTO ?1", [db.to_str().unwrap()])
+                .unwrap();
+            let connection = thala_store::connection::open_path(&db).unwrap();
+            let config = m4_fixture_config(&fixture, &facts);
+            std::fs::create_dir_all(&config.paths.state_dir).unwrap();
+            let state =
+                Path::new(&config.paths.state_dir).join("core-git-operation-reconciliation.json");
+            let intent = if create_ref {
+                let GitOperationIntent::FormShipCandidate {
+                    source,
+                    source_commit,
+                    ..
+                } = form
+                else {
+                    unreachable!()
+                };
+                GitOperationIntent::CreateCandidateRef {
+                    candidate: source,
+                    source_commit,
+                }
+            } else {
+                form
+            };
+            connection.execute_batch(
+                "CREATE TRIGGER gate_after_requested AFTER INSERT ON git_operations
+                 BEGIN INSERT INTO dispatch_gates(gate_id, reason, origin, detail, opened_seq)
+                 VALUES ('insert-execute-gate', 'release_switch', 'daemon', 'interleaving', NEW.requested_seq); END;"
+            ).unwrap();
+            run_git_operation_with_state(
+                &connection,
+                &mut fixture.cli,
+                &facts,
+                &intent,
+                Some(&state),
+            )
+            .unwrap();
+            connection
+                .execute_batch("DROP TRIGGER gate_after_requested")
+                .unwrap();
+            let pending =
+                thala_store::facts::load_claim_facts(&connection, &facts.claim.id).unwrap();
+            let operation = pending
+                .git_operations
+                .iter()
+                .max_by_key(|op| op.requested_seq)
+                .unwrap()
+                .clone();
+            assert!(operation.result.is_none());
+            // Force an elapsed grace period: maintenance must not turn this into a failure.
+            for now in [unix_now() + 130, unix_now() + 140, unix_now() + 150] {
+                reconcile_pending_git_operations_with_state(
+                    &connection,
+                    &fixture.cli,
+                    &pending,
+                    Some(&state),
+                    now,
+                    120,
+                )
+                .unwrap();
+            }
+            assert!(
+                thala_store::facts::load_claim_facts(&connection, &facts.claim.id)
+                    .unwrap()
+                    .git_operations
+                    .iter()
+                    .find(|op| op.id == operation.id)
+                    .unwrap()
+                    .result
+                    .is_none()
+            );
+            drop(connection); // Recovery must not depend on an in-memory deferred-operation list.
+            let connection = thala_store::connection::open_path(&db).unwrap();
+            crate::gates::set_gate(&connection, "ReleaseSwitch", false).unwrap();
+            run_tick(
+                &connection,
+                &config,
+                "runtime",
+                JobIsolation::UidSeparated,
+                &mut fixture.cli,
+                &mut TargetTipWatch::default(),
+            )
+            .unwrap();
+            let loaded =
+                thala_store::facts::load_claim_facts(&connection, &facts.claim.id).unwrap();
+            assert!(
+                matches!(
+                    loaded
+                        .git_operations
+                        .iter()
+                        .find(|op| op.id == operation.id)
+                        .unwrap()
+                        .result,
+                    Some(thala_domain::git_operation::GitOperationResult::Succeeded { .. })
+                ),
+                "the original requested operation must resume after maintenance"
+            );
+        }
+    }
+
+    // F-MQ8: a conflict creates a real ship ref too, including the lost-result path.
+    #[test]
+    fn s17f_6_conflict_ship_ref_recycled_after_reject_and_delete_crash() {
+        use thala_domain::closure::Closure;
+        use thala_domain::ids::{DecisionId, NonEmptyString};
+        for lost_result in [false, true] {
+            for deleted_before_bookkeeping in [false, true] {
+                let (mut fixture, memory, facts, mut form) = m4_ship_fixture();
+                let database = fixture.dir.path().join("conflict-cleanup.db");
+                memory
+                    .execute("VACUUM INTO ?1", [database.to_str().unwrap()])
+                    .unwrap();
+                let mut connection = thala_store::connection::open_path(&database).unwrap();
+                let target = fixture.commit_file("source.txt", b"conflicting target\n", "target");
+                let GitOperationIntent::FormShipCandidate {
+                    target: expected, ..
+                } = &mut form
+                else {
+                    unreachable!()
+                };
+                expected.commit = target;
+                if lost_result {
+                    // Interrupt result persistence after execute, leaving both the ref and request.
+                    connection.execute_batch("CREATE TRIGGER stop_result BEFORE UPDATE OF result_kind ON git_operations BEGIN SELECT RAISE(ABORT, 'lost result'); END;").unwrap();
+                    assert!(
+                        run_git_operation(&connection, &mut fixture.cli, &facts, &form).is_err()
+                    );
+                    connection
+                        .execute_batch("DROP TRIGGER stop_result")
+                        .unwrap();
+                    let pending =
+                        thala_store::facts::load_claim_facts(&connection, &facts.claim.id).unwrap();
+                    reconcile_pending_git_operations(&connection, &fixture.cli, &pending).unwrap();
+                } else {
+                    run_git_operation(&connection, &mut fixture.cli, &facts, &form).unwrap();
+                }
+                let refs = thala_store::facts::load_ship_refs(&connection, true).unwrap();
+                assert_eq!(
+                    refs.len(),
+                    1,
+                    "conflict result and ref must be registered atomically"
+                );
+                let ship_ref = &refs[0];
+                assert!(fixture
+                    .cli
+                    .resolve_ref(&ship_ref.reference)
+                    .unwrap()
+                    .is_some());
+                let loaded =
+                    thala_store::facts::load_claim_facts(&connection, &facts.claim.id).unwrap();
+                assert!(loaded
+                    .ship_candidates
+                    .iter()
+                    .any(|ship| ship.id == ship_ref.ship_candidate && ship.conflict.is_some()));
+                thala_store::write::close_claim(
+                    &connection,
+                    &facts.claim.id,
+                    &Closure::Reject {
+                        reason: NonEmptyString::new("reject conflict").unwrap(),
+                        decided_by: DecisionId::from("owner"),
+                    },
+                    100,
+                    0,
+                )
+                .unwrap();
+                let config = m4_fixture_config(&fixture, &facts);
+                crate::gates::set_gate(&connection, "Drain", true).unwrap();
+                if deleted_before_bookkeeping {
+                    // Interrupt the real deleter at its SQLite half, then reopen the DB.
+                    connection.execute_batch("CREATE TRIGGER stop_recycle BEFORE UPDATE OF recycled_seq ON ship_refs BEGIN SELECT RAISE(ABORT, 'crash after delete'); END;").unwrap();
+                    crate::worktree::worktree_reconcile(&config, &connection, 101);
+                    assert!(fixture
+                        .cli
+                        .resolve_ref(&ship_ref.reference)
+                        .unwrap()
+                        .is_none());
+                    assert!(
+                        thala_store::facts::load_ship_refs(&connection, false).unwrap()[0]
+                            .recycled_seq
+                            .is_none()
+                    );
+                    drop(connection);
+                    connection = thala_store::connection::open_path(&database).unwrap();
+                    connection
+                        .execute_batch("DROP TRIGGER stop_recycle")
+                        .unwrap();
+                }
+                crate::worktree::worktree_reconcile(&config, &connection, 101);
+                assert!(fixture
+                    .cli
+                    .resolve_ref(&ship_ref.reference)
+                    .unwrap()
+                    .is_none());
+                let recycled = thala_store::facts::load_ship_refs(&connection, false).unwrap();
+                assert_eq!(recycled.len(), 1);
+                assert!(recycled[0].recycled_seq.is_some());
+                crate::worktree::worktree_reconcile(&config, &connection, 102);
+                assert_eq!(
+                    thala_store::facts::load_ship_refs(&connection, false).unwrap(),
+                    recycled
+                );
+            }
+        }
+    }
+
     fn m4_fixture_config(
         fixture: &thala_git::fixture::RepoFixture,
         facts: &ClaimFacts,
@@ -2979,6 +3399,44 @@ mod tests {
             )
             .unwrap();
         assert_eq!(remaining, 0, "V8 Done must apply HeadMerged before closure");
+    }
+
+    // F-MQ7: enqueue is derived alongside a Waiting action, with no job or Git action
+    // whose admission could incidentally persist ClaimReady.
+    #[test]
+    fn s12a_ready_waiting_action_enters_merge_queue() {
+        let (mut fixture, connection, facts, _) = m4_ship_fixture();
+        let key = thala_store::merge_queue::key_for(
+            facts.claim.repo.clone(),
+            facts.claim.target_branch.clone(),
+        );
+        thala_store::merge_queue::apply_event(
+            &connection,
+            &key,
+            &thala_domain::merge_queue::MergeQueueEvent::ClaimNotReady(facts.claim.id.clone()),
+        )
+        .unwrap();
+        let config = m4_fixture_config(&fixture, &facts);
+        run_tick(
+            &connection,
+            &config,
+            "runtime",
+            JobIsolation::UidSeparated,
+            &mut fixture.cli,
+            &mut TargetTipWatch::default(),
+        )
+        .unwrap();
+        let entries: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM merge_queue WHERE claim_id = ?1",
+                [facts.claim.id.as_ref()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            entries, 1,
+            "a ready claim must enter the queue even when its only action is Waiting"
+        );
     }
 
     #[test]

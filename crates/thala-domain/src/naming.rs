@@ -680,6 +680,7 @@ pub const EXACT_WHITELIST: &[&str] = &[
     "InstallerStepKind",
     "InstallerStepOutcome",
     "InstallerStopReason",
+    "InstallerTargetRecord",
     "JevTypedFields",
     "Job",
     "JobIsolation",

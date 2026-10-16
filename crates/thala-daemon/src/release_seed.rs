@@ -17,6 +17,7 @@ pub fn seed_builtin() -> io::Result<(ReleaseManifestRecord, BuildId)> {
     seed_builtin_from(
         Path::new("/releases"),
         Path::new(BUILTIN_RELEASE),
+        Path::new("/opt/thala/bin/thala-core"),
         Some((0, 0)),
     )
 }
@@ -24,6 +25,7 @@ pub fn seed_builtin() -> io::Result<(ReleaseManifestRecord, BuildId)> {
 fn seed_builtin_from(
     releases: &Path,
     builtin: &Path,
+    source_binary: &Path,
     owner: Option<(u32, u32)>,
 ) -> io::Result<(ReleaseManifestRecord, BuildId)> {
     let manifest_path = builtin.join("manifest.json");
@@ -51,8 +53,7 @@ fn seed_builtin_from(
     let image_id_text = String::from_utf8(read_regular_file(&image_id_path)?)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let image_id = parse_build_id(image_id_text.trim())?;
-    let source_binary = builtin.join("thala-core");
-    let binary_digest = sha256_file(&source_binary)?;
+    let binary_digest = sha256_file(source_binary)?;
     if binary_digest != manifest.binary_sha256 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -124,7 +125,7 @@ fn seed_builtin_from(
             validate_release_directory(&build_path, owner)?;
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            install_builtin(releases, &build_path, &source_binary, &manifest_path, owner)?;
+            install_builtin(releases, &build_path, source_binary, &manifest_path, owner)?;
             validate_release_directory(&build_path, owner)?;
         }
         Err(error) => return Err(error),
@@ -456,7 +457,8 @@ mod tests {
         )
         .unwrap();
 
-        let seeded = seed_builtin_from(&releases, &builtin, None).unwrap();
+        let seeded =
+            seed_builtin_from(&releases, &builtin, &builtin.join("thala-core"), None).unwrap();
         let current = fs::read_link(releases.join("current")).unwrap();
         assert_eq!(current, Path::new(&format!("build-{}", release_id.0)));
         let installed = releases.join(current);
@@ -497,7 +499,7 @@ mod tests {
         let binary = vec![0x5a; 16 * 1024 * 1024 + 1];
         write_builtin(&builtin, &binary);
 
-        let seeded = seed_builtin_from(&releases, &builtin, None)
+        let seeded = seed_builtin_from(&releases, &builtin, &builtin.join("thala-core"), None)
             .expect("the complete Core binary digest must match its manifest");
         let current = fs::read_link(releases.join("current")).unwrap();
         assert_eq!(
@@ -508,6 +510,24 @@ mod tests {
             seeded.0.binary_sha256,
             Digest(Sha256::digest(&binary).into())
         );
+    }
+
+    #[test]
+    fn s17c_2_fresh_volume_core_init_then_daemon_starts_core_source_is_image_bin() {
+        let directory = tempfile::tempdir().unwrap();
+        let builtin = directory.path().join("builtin-release");
+        let releases = directory.path().join("releases");
+        fs::create_dir(&releases).unwrap();
+        let manifest = write_builtin(&builtin, b"image Core binary");
+        let source = directory.path().join("thala-core");
+        fs::rename(builtin.join("thala-core"), &source).unwrap();
+
+        seed_builtin_from(&releases, &builtin, &source, None).unwrap();
+        assert_eq!(
+            fs::read(releases.join(format!("build-{}/thala-core", manifest.release.0))).unwrap(),
+            b"image Core binary"
+        );
+        assert!(!builtin.join("thala-core").exists());
     }
 
     #[test]
@@ -534,7 +554,7 @@ mod tests {
         )
         .unwrap();
 
-        assert!(seed_builtin_from(&releases, &builtin, None).is_err());
+        assert!(seed_builtin_from(&releases, &builtin, &builtin.join("thala-core"), None).is_err());
         assert!(!releases.join("current").exists());
     }
 
@@ -553,6 +573,6 @@ mod tests {
         fs::set_permissions(&build, fs::Permissions::from_mode(0o777)).unwrap();
         std::os::unix::fs::symlink(&build_name, releases.join("current")).unwrap();
 
-        assert!(seed_builtin_from(&releases, &builtin, None).is_err());
+        assert!(seed_builtin_from(&releases, &builtin, &builtin.join("thala-core"), None).is_err());
     }
 }

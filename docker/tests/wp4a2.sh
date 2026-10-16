@@ -34,48 +34,6 @@ check_flavor() {
   }
 }
 
-prepare_builtin_fixture() {
-  local image="$1" directory="$2" flavor="$3" metadata
-  mkdir -p "$directory"
-  docker run --rm --network none --entrypoint /bin/cat "$image" \
-    /opt/thala/bin/thala-core > "$directory/thala-core"
-  chmod 0555 "$directory/thala-core"
-  metadata="$(docker run --rm --network none --entrypoint python3 "$image" -c 'import hashlib,json,pathlib,sys
-root=pathlib.Path("/opt/thala/bin")
-names=("thala-init","thala-daemon","thala-core","thala")
-digests={name:hashlib.sha256((root/name).read_bytes()).hexdigest() for name in names}
-print(json.dumps({"core_sha256":digests["thala-core"],"image_build_id":hashlib.sha256((sys.argv[1]+"\n"+json.dumps(digests,sort_keys=True)).encode()).hexdigest()}))' "$flavor")"
-  python3 - "$directory" "$metadata" "$flavor" <<'PY'
-import json
-import pathlib
-import sys
-
-directory = pathlib.Path(sys.argv[1])
-image = json.loads(sys.argv[2])
-flavor = sys.argv[3]
-core_sha256 = image['core_sha256']
-manifest = {
-    'format_version': 1,
-    'release': core_sha256[:16],
-    'source_tree': None,
-    'binary_sha256': core_sha256,
-    'schema_version': 5,
-    'daemon_protocol': 2,
-    'monitor_wire': 2,
-    'envelope_format': 1,
-    'terminal_contract': 1,
-    'stage_contract': 1,
-    'build_flavor': flavor,
-}
-
-(directory / 'manifest.json').write_text(json.dumps(manifest, sort_keys=True) + '\n')
-(directory / 'image-build-id').write_text(image['image_build_id'] + '\n')
-for path in directory.iterdir():
-    path.chmod(0o444 if path.name != 'thala-core' else 0o555)
-directory.chmod(0o555)
-PY
-}
-
 prepare_cutpoint_builtin() {
   local source="$1" directory="$2"
   mkdir -p "$directory"
@@ -120,8 +78,16 @@ PY
 
 check_flavor "$release_image" ci-release
 check_flavor "$test_image" ci-test
-prepare_builtin_fixture "$release_image" "$work_dir/builtin-release" release
-prepare_builtin_fixture "$test_image" "$work_dir/builtin-test" test_support
+bash "$script_dir/wp4a2-local-root.sh" "$release_image"
+# Normal startup uses the candidate image's own immutable metadata and Core binary.
+# Only the two crash-injection cases replace Core with a controlled wrapper.
+mkdir -p "$work_dir/builtin-test"
+docker run --rm --network none --entrypoint /bin/cat "$test_image" \
+  /opt/thala/bin/thala-core > "$work_dir/builtin-test/thala-core"
+for name in manifest.json image-build-id; do
+  docker run --rm --network none --entrypoint /bin/cat "$test_image" \
+    "/opt/thala/builtin-release/$name" > "$work_dir/builtin-test/$name"
+done
 prepare_cutpoint_builtin "$work_dir/builtin-test" "$work_dir/builtin-test-cutpoint"
 
 helper_target="$work_dir/process-probe-target"
@@ -132,8 +98,6 @@ process_probe="$helper_target/release/wp4a2-process-probe"
 [[ -x "$process_probe" ]] || { echo 'production process-probe helper was not built' >&2; exit 1; }
 
 export WP4A2_READY=1
-export WP4A2_RELEASE_BUILTIN_DIR="$work_dir/builtin-release"
-export WP4A2_TEST_BUILTIN_DIR="$work_dir/builtin-test"
 export WP4A2_CUTPOINT_BUILTIN_DIR="$work_dir/builtin-test-cutpoint"
 export WP4A2_PROCESS_PROBE="$process_probe"
 bash "$script_dir/wp4a1-deferred.sh" "$release_image" "$test_image" "$work_dir"

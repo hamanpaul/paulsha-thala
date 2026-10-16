@@ -127,7 +127,8 @@ fn refuse_uncollected_jobs(connection: &Connection) -> Result<(), CliError> {
         .query_row(
             "SELECT EXISTS(
                SELECT 1 FROM jobs
-               WHERE (state = 'launched' AND terminal_collected = 0)
+               WHERE state = 'launched'
+                  OR (state = 'terminal' AND terminal_collected = 0)
                   OR (state = 'ready' AND launch_pending_seq IS NOT NULL)
              )",
             [],
@@ -199,7 +200,6 @@ mod tests {
         for (kind, root) in &roots {
             if *kind == VolumeKind::Claim {
                 fs::write(root.join("stale-claim-data"), b"discarded by operator").unwrap();
-                continue;
             }
             let marker = VolumeSetRecord {
                 format_version: 1,

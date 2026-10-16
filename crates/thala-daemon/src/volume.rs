@@ -276,6 +276,7 @@ pub(crate) fn adopt_volume_at(
             format!("{} is not a real volume directory", target_root.display()),
         ));
     }
+    verify_discard_authority(target_root, connection, &key)?;
     discard_volume_contents(target_root)?;
     after_discard()?;
     let marker = VolumeSetRecord {
@@ -290,6 +291,78 @@ pub(crate) fn adopt_volume_at(
         (None, 0o644)
     };
     write_record_atomic(&target_root.join("volume-set.json"), &marker, owner, mode)
+}
+
+fn verify_discard_authority(
+    root: &Path,
+    current: &rusqlite::Connection,
+    current_key: &VolumeSetKey,
+) -> io::Result<()> {
+    let target = read_record(&root.join("volume-set.json"))?;
+    if target
+        .as_ref()
+        .is_some_and(|record| &record.key == current_key)
+    {
+        return verify_no_uncollected_jobs(current);
+    }
+    // An empty target is also the retry state after an interrupted explicit discard.
+    if target.is_none() && !volume_has_data(VolumeKind::Claim, root, &[])? {
+        return Ok(());
+    }
+    // Never infer a foreign volume's safety from the currently mounted state volume.
+    // Only an existing, readable M4 state.db with that volume's own identity can prove it.
+    let database = root.join("state.db");
+    let metadata = fs::symlink_metadata(&database)?;
+    if !metadata.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "foreign volume state.db is not a regular file",
+        ));
+    }
+    let foreign = thala_store::connection::open_checked(
+        &database,
+        &crate::cli::current_schema_range(),
+        false,
+    )
+    .map_err(store_io)?;
+    let version: u32 = foreign
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(store_io)?;
+    if version != 5 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "foreign volume database schema is not recognized",
+        ));
+    }
+    let identity = thala_store::facts::load_volume_identity(&foreign).map_err(store_io)?;
+    if target.as_ref().map(|record| &record.key) != identity.as_ref().map(|(key, _)| key)
+        || target.is_none()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "foreign volume database identity is unproven; refusing volume adopt",
+        ));
+    }
+    verify_no_uncollected_jobs(&foreign)
+}
+
+fn verify_no_uncollected_jobs(connection: &rusqlite::Connection) -> io::Result<()> {
+    let exists: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE state = 'launched'
+         OR (state = 'terminal' AND terminal_collected = 0)
+         OR (state = 'ready' AND launch_pending_seq IS NOT NULL))",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(store_io)?;
+    if exists {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "被丟棄的 volume 有未收取 job；拒絕 volume adopt",
+        ));
+    }
+    Ok(())
 }
 
 fn discard_volume_contents(root: &Path) -> io::Result<()> {
@@ -348,15 +421,26 @@ fn check_identity_at(
     core_uid: Option<(u32, u32)>,
 ) -> io::Result<VolumeSetVerdict> {
     let mut files = Vec::with_capacity(roots.len());
+    let mut pending = Vec::new();
     let mut nonempty = Vec::with_capacity(roots.len());
     for (kind, root) in roots {
-        let record_path = root.join("volume-set.json");
-        let record = read_record(&record_path)?;
-        if record.is_some() {
-            validate_marker_metadata(&record_path, *kind, core_uid)?;
+        let (record, temporary) = read_marker_with_pending(root, *kind, core_uid)?;
+        let has_data = volume_has_data(*kind, root, &temporary)?;
+        if !temporary.is_empty()
+            && read_record(&root.join("volume-set.json"))?.is_none()
+            && has_data
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "{} has content without a committed volume marker; refusing temporary recovery",
+                    root.display()
+                ),
+            ));
         }
         files.push((*kind, record));
-        nonempty.push((*kind, volume_has_data(*kind, root)?));
+        nonempty.push((*kind, has_data));
+        pending.extend(temporary);
     }
 
     let (db_user_version, db_key) = read_database_identity(database)?;
@@ -388,12 +472,25 @@ fn check_identity_at(
                 .min()
                 .unwrap_or(now_unix),
         ),
-        VolumeSetVerdict::Ready => return Ok(verdict),
+        VolumeSetVerdict::Ready => (
+            files[0]
+                .1
+                .as_ref()
+                .expect("Ready requires all markers")
+                .key
+                .clone(),
+            VolumeSetStateKind::Complete,
+            files[0]
+                .1
+                .as_ref()
+                .expect("Ready requires all markers")
+                .created_unix,
+        ),
         VolumeSetVerdict::Refuse { .. } => unreachable!("refusal returned above"),
     };
 
-    for ((kind, root), (_, existing)) in roots.iter().zip(&files) {
-        if existing.is_some() {
+    for (kind, root) in roots {
+        if read_record(&root.join("volume-set.json"))?.is_some() {
             continue;
         }
         let marker = VolumeSetRecord {
@@ -410,7 +507,105 @@ fn check_identity_at(
         write_record_atomic(&root.join("volume-set.json"), &marker, owner, mode)?;
     }
 
+    for path in pending {
+        fs::remove_file(&path)?;
+        sync_directory(path.parent().expect("marker temporary has a parent"))?;
+    }
+
     Ok(verdict)
+}
+
+// Classify only our bounded atomic-write temporaries. Complete JSON retains its identity;
+// an empty or interrupted JSON write has no authority. No files are changed until the whole
+// volume set passes the usual mismatch/DB/nonempty decision table.
+fn read_marker_with_pending(
+    root: &Path,
+    kind: VolumeKind,
+    core_uid: Option<(u32, u32)>,
+) -> io::Result<(Option<VolumeSetRecord>, Vec<PathBuf>)> {
+    let marker_path = root.join("volume-set.json");
+    let mut record = read_record(&marker_path)?;
+    if record.is_some() {
+        validate_marker_metadata(&marker_path, kind, core_uid)?;
+    }
+    let mut pending = Vec::new();
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(suffix) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix("volume-set.json.tmp-"))
+        else {
+            continue;
+        };
+        if suffix.len() != 16
+            || !suffix
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            continue;
+        }
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path)?;
+        if !metadata.file_type().is_file() || metadata.len() > 64 * 1024 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid volume marker temporary",
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let mode = metadata.permissions().mode() & 0o7777;
+            let owner = (metadata.uid(), metadata.gid());
+            let expected = if kind == VolumeKind::State {
+                core_uid
+            } else {
+                running_as_root().then_some((0, 0))
+            };
+            // A crash may precede final chmod/chown; root-created state temporaries are valid too.
+            if metadata.nlink() != 1
+                || mode
+                    & !(if kind == VolumeKind::State {
+                        0o600
+                    } else {
+                        0o644
+                    })
+                    != 0
+                || expected.is_some_and(|expected| {
+                    owner != expected && !(running_as_root() && owner == (0, 0))
+                })
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "untrusted volume marker temporary",
+                ));
+            }
+        }
+        let bytes = fs::read(&path)?;
+        match serde_json::from_slice::<VolumeSetRecord>(&bytes) {
+            Ok(candidate) => {
+                if candidate.format_version != 1
+                    || !valid_volume_key(&candidate.key.0)
+                    || record
+                        .as_ref()
+                        .is_some_and(|record| record.key != candidate.key)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "volume marker temporary identity mismatch",
+                    ));
+                }
+                if record.is_none() || candidate.state == VolumeSetStateKind::Complete {
+                    record = Some(candidate);
+                }
+            }
+            Err(error) if error.is_eof() => {}
+            Err(error) => return Err(io::Error::new(io::ErrorKind::InvalidData, error)),
+        }
+        pending.push(path);
+    }
+    Ok((record, pending))
 }
 
 fn read_record(path: &Path) -> io::Result<Option<VolumeSetRecord>> {
@@ -569,11 +764,14 @@ pub(crate) fn mark_complete(
     Ok(())
 }
 
-fn volume_has_data(kind: VolumeKind, root: &Path) -> io::Result<bool> {
+fn volume_has_data(kind: VolumeKind, root: &Path, pending: &[PathBuf]) -> io::Result<bool> {
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         let name = entry.file_name();
         if name == "lost+found" || name == "volume-set.json" {
+            continue;
+        }
+        if pending.contains(&entry.path()) {
             continue;
         }
         if kind == VolumeKind::State
@@ -955,6 +1153,145 @@ mod tests {
     }
 
     #[test]
+    fn s17c_2_init_crash_points_converge_with_intake_closed_first_marker_temporary() {
+        let key = "00112233445566778899aabbccddeeff";
+        let complete_bytes =
+            serde_json::to_vec(&marker(key, VolumeSetStateKind::Initializing)).unwrap();
+        for bytes in [b"".as_slice(), b"{\"format_version\":1,", &complete_bytes] {
+            let directory = tempfile::tempdir().unwrap();
+            let roots = roots(directory.path());
+            let temporary = roots[0].1.join("volume-set.json.tmp-0123456789abcdef");
+            fs::write(&temporary, bytes).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            let verdict = check_identity_at(&roots, &roots[0].1.join("state.db"), 20, None)
+                .expect("a crash before the first marker rename must be recoverable");
+            assert!(matches!(
+                verdict,
+                VolumeSetVerdict::FreshInit | VolumeSetVerdict::ResumeInit { .. }
+            ));
+            let first = read_record(&roots[0].1.join("volume-set.json"))
+                .unwrap()
+                .unwrap();
+            if !bytes.is_empty() && bytes == complete_bytes {
+                assert_eq!(first.key.0, key);
+            }
+            for (_, root) in &roots {
+                let record = read_record(&root.join("volume-set.json")).unwrap().unwrap();
+                assert_eq!(record.key, first.key);
+                assert_eq!(record.state, VolumeSetStateKind::Initializing);
+            }
+            assert!(!temporary.exists());
+        }
+    }
+
+    #[test]
+    fn s17c_4_volume_set_mismatch_with_pending_marker_preserves_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let roots = roots(directory.path());
+        let path = roots[0].1.join("volume-set.json.tmp-0123456789abcdef");
+        write_record_atomic(
+            &roots[1].1.join("volume-set.json"),
+            &marker(
+                "ffffffffffffffffffffffffffffffff",
+                VolumeSetStateKind::Initializing,
+            ),
+            None,
+            0o644,
+        )
+        .unwrap();
+        fs::write(
+            &path,
+            serde_json::to_vec(&marker(
+                "00112233445566778899aabbccddeeff",
+                VolumeSetStateKind::Initializing,
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert!(check_identity_at(&roots, &roots[0].1.join("state.db"), 20, None).is_err());
+        assert!(path.exists());
+        assert!(!roots[0].1.join("volume-set.json").exists());
+        fs::remove_file(roots[1].1.join("volume-set.json")).unwrap();
+        fs::write(roots[0].1.join("foreign-content"), b"preserve").unwrap();
+        assert!(
+            check_identity_at(&roots, &roots[0].1.join("state.db"), 20, None).is_err(),
+            "a full pending marker must not bless foreign content without a committed marker"
+        );
+        assert!(path.exists());
+        assert!(!roots[0].1.join("volume-set.json").exists());
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, b"").unwrap();
+        fs::write(roots[0].1.join("foreign-content"), b"preserve").unwrap();
+        assert!(check_identity_at(&roots, &roots[0].1.join("state.db"), 20, None).is_err());
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn s17c_4_volume_adopt_refuses_discard_with_uncollected_jobs_foreign_authority() {
+        for state in ["absent", "unknown_schema", "launched", "terminal", "ready"] {
+            let directory = tempfile::tempdir().unwrap();
+            let roots = roots(directory.path());
+            for (kind, root) in &roots {
+                write_marker(
+                    root,
+                    *kind,
+                    if *kind == VolumeKind::Claim {
+                        "ffffffffffffffffffffffffffffffff"
+                    } else {
+                        "00112233445566778899aabbccddeeff"
+                    },
+                );
+            }
+            let target = &roots[2].1;
+            fs::write(target.join("foreign-runtime"), b"uncollected B runtime").unwrap();
+            if state == "unknown_schema" {
+                let db = rusqlite::Connection::open(target.join("state.db")).unwrap();
+                db.pragma_update(None, "user_version", 99).unwrap();
+            } else if state != "absent" {
+                foreign_database(target, Some(state));
+            }
+            let before = fs::read(target.join("foreign-runtime")).unwrap();
+            let result = adopt_volume_at(&roots, &authority(), "claim", None, || Ok(()));
+            assert!(
+                result.is_err(),
+                "A has no jobs, but B ({state}) must not be discarded"
+            );
+            assert_eq!(fs::read(target.join("foreign-runtime")).unwrap(), before);
+            assert_eq!(
+                read_record(&target.join("volume-set.json"))
+                    .unwrap()
+                    .unwrap()
+                    .key
+                    .0,
+                "ffffffffffffffffffffffffffffffff"
+            );
+        }
+    }
+
+    fn foreign_database(root: &Path, job_state: Option<&str>) {
+        let db = thala_store::connection::open_path(&root.join("state.db")).unwrap();
+        db.execute(
+            "INSERT INTO volume_identity VALUES (1, 'ffffffffffffffffffffffffffffffff', 10)",
+            [],
+        )
+        .unwrap();
+        if let Some(state) = job_state {
+            // Only the job lifecycle columns are relevant; all reads still use the real M4 schema.
+            db.pragma_update(None, "foreign_keys", false).unwrap();
+            db.execute("INSERT INTO jobs(job_id,attempt,claim_id,stage_id,persona,agent_harness,agent_model,shell,stage_contract_digest,input_manifest_digest,input_manifest_json,skill_list_digest,reservation_id,state,created_seq,launch_pending_seq) VALUES ('foreign-job',1,'foreign-claim','build','builder','codex','test','bash','digest','digest','{}','digest','reservation',?1,1,1)", [state]).unwrap();
+        }
+    }
+
+    #[test]
     fn s17c_4_db_missing_after_init_complete_refuses_start() {
         let directory = tempfile::tempdir().unwrap();
         let roots = roots(directory.path());
@@ -1060,6 +1397,7 @@ mod tests {
         }
         let claim_root = &roots[2].1;
         fs::write(claim_root.join("old-runtime.json"), b"discard me").unwrap();
+        foreign_database(claim_root, None);
         let connection = authority();
 
         adopt_volume_at(&roots, &connection, "claim", None, || Ok(())).unwrap();
@@ -1112,6 +1450,7 @@ mod tests {
         }
         let claim_root = &roots[2].1;
         fs::write(claim_root.join("old-runtime.json"), b"discard me").unwrap();
+        foreign_database(claim_root, None);
         let connection = authority();
         let interrupted = adopt_volume_at(&roots, &connection, "claim", None, || {
             Err(io::Error::other("simulated interruption after discard"))

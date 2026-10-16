@@ -83,6 +83,8 @@ pub fn open_or_init(
     verify_identity(&connection, &key)?;
     if let Some((manifest, image_build_id)) = seeded_release {
         seed_release_records(&connection, &manifest, &image_build_id)?;
+        #[cfg(feature = "test-support")]
+        pause_after_supplement(&config.inherited_env)?;
         crate::volume::mark_complete(&config.paths.state_dir, &key, config.core_uid)?;
     } else {
         crate::volume::mark_local_complete(
@@ -95,15 +97,26 @@ pub fn open_or_init(
 }
 
 fn verify_core_database_ownership(config: &DaemonConfig, allow_missing: bool) -> io::Result<()> {
-    if config.deployment != DeploymentKind::Container {
-        return Ok(());
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let (uid, gid) = config.core_uid.ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "container Core UID is required")
-        })?;
+        let Some((uid, gid)) = core_init_owner(config, crate::platform::unix::is_root())? else {
+            return Ok(());
+        };
+        let state = Path::new(&config.paths.state_dir);
+        let state_metadata = fs::symlink_metadata(state)?;
+        if !state_metadata.file_type().is_dir()
+            || (state_metadata.uid(), state_metadata.gid()) != (uid, gid)
+            || state_metadata.permissions().mode() & 0o7777 != 0o700
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "Core UID {uid}:{gid} requires state directory {} owned by Core with mode 0700",
+                    state.display()
+                ),
+            ));
+        }
         let metadata = match fs::symlink_metadata(&config.paths.state_db) {
             Ok(metadata) if !metadata.file_type().is_file() => {
                 return Err(io::Error::new(
@@ -167,6 +180,9 @@ fn verify_core_database_ownership(config: &DaemonConfig, allow_missing: bool) ->
     #[cfg(not(unix))]
     {
         let _ = allow_missing;
+        if config.deployment == DeploymentKind::Local {
+            return Ok(());
+        }
         Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "container Core UID ownership is unavailable on this platform",
@@ -216,6 +232,42 @@ fn verify_identity(connection: &rusqlite::Connection, key: &VolumeSetKey) -> io:
             io::ErrorKind::PermissionDenied,
             "state.db volume_identity 與 volume-set.json 不符",
         ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn core_init_owner(config: &DaemonConfig, root: bool) -> io::Result<Option<(u32, u32)>> {
+    if config.deployment == DeploymentKind::Container {
+        return config.core_uid.map(Some).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "container Core UID is required")
+        });
+    }
+    Ok(if root && !config.persona_uids.is_empty() {
+        config.core_uid
+    } else {
+        None
+    })
+}
+
+#[cfg(feature = "test-support")]
+fn pause_after_supplement(
+    environment: &std::collections::BTreeMap<String, String>,
+) -> io::Result<()> {
+    let Some(directory) = environment.get("THALA_TEST_BOOTSTRAP_PAUSE_AFTER_SUPPLEMENT") else {
+        return Ok(());
+    };
+    let directory = Path::new(directory);
+    fs::write(directory.join("after-supplement.paused"), b"paused\n")?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !directory.join("after-supplement.release").is_file() {
+        if std::time::Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "bootstrap supplementary pause timed out",
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
     Ok(())
 }
@@ -281,10 +333,7 @@ fn run_core_init(
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        if config.deployment == DeploymentKind::Container {
-            let (uid, gid) = config.core_uid.ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "container Core UID is required")
-            })?;
+        if let Some((uid, gid)) = core_init_owner(config, crate::platform::unix::is_root())? {
             command.uid(uid).gid(gid);
         }
     }
@@ -423,6 +472,35 @@ mod tests {
     use thala_domain::release::VolumeSetKey;
     use thala_store::connection::StoreError;
 
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn s17c_2_init_crash_points_converge_with_intake_closed_supplement_pause() {
+        let directory = tempfile::tempdir().unwrap();
+        let environment = std::collections::BTreeMap::from([(
+            "THALA_TEST_BOOTSTRAP_PAUSE_AFTER_SUPPLEMENT".to_owned(),
+            directory.path().to_string_lossy().into_owned(),
+        )]);
+        let thread = std::thread::spawn(move || super::pause_after_supplement(&environment));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !directory.path().join("after-supplement.paused").exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "pause handshake was never published"
+            );
+            std::thread::yield_now();
+        }
+        assert!(
+            !thread.is_finished(),
+            "daemon must stay paused until explicitly released"
+        );
+        std::fs::write(
+            directory.path().join("after-supplement.release"),
+            b"release",
+        )
+        .unwrap();
+        thread.join().unwrap().unwrap();
+    }
+
     #[test]
     fn s17c_2_init_crash_points_converge_with_intake_closed() {
         let directory = tempfile::tempdir().unwrap();
@@ -517,6 +595,19 @@ mod tests {
             "deployment": "local"
         }))
         .unwrap();
+        #[cfg(unix)]
+        {
+            let mut separated = config.clone();
+            separated.core_uid = Some((23003, 23003));
+            separated
+                .persona_uids
+                .insert(thala_domain::persona::Persona::Builder, (24100, 24100));
+            assert_eq!(
+                super::core_init_owner(&separated, true).unwrap(),
+                Some((23003, 23003))
+            );
+            assert_eq!(super::core_init_owner(&separated, false).unwrap(), None);
+        }
         let verdict = crate::volume::check_identity(&config).unwrap();
         assert!(matches!(
             verdict,

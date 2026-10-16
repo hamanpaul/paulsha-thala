@@ -82,27 +82,10 @@ path.write_text(json.dumps(config, indent=2, sort_keys=True) + '\n')
 PY
 }
 
-builtin_mount_for_image() {
-  local image="$1"
-  case "$image" in
-    "$release_image")
-      [[ -n "${WP4A2_RELEASE_BUILTIN_DIR:-}" ]] &&
-        printf '%s\n' "type=bind,src=$WP4A2_RELEASE_BUILTIN_DIR,dst=/opt/thala/builtin-release,readonly"
-      ;;
-    "$test_image")
-      [[ -n "${WP4A2_TEST_BUILTIN_DIR:-}" ]] &&
-        printf '%s\n' "type=bind,src=$WP4A2_TEST_BUILTIN_DIR,dst=/opt/thala/builtin-release,readonly"
-      ;;
-  esac
-}
-
 run_daemon_once() {
-  local image="$1" runtime_id="$2" crash_point="${3:-}" config_directory="${4:-}" builtin_mount
-  local -a builtin_args=()
+  local image="$1" runtime_id="$2" crash_point="${3:-}" config_directory="${4:-}"
   local -a crash_args=()
   local -a repo_args=() config_args=()
-  builtin_mount="$(builtin_mount_for_image "$image")"
-  if [[ -n "$builtin_mount" ]]; then builtin_args=(--mount "$builtin_mount"); fi
   if [[ -n "$crash_point" ]]; then crash_args=(--env "THALA_CRASH_POINT=$crash_point"); fi
   if [[ -n "$repo_volume" ]]; then repo_args=(--mount "type=volume,src=$repo_volume,dst=/repo"); fi
   if [[ -n "$config_directory" ]]; then
@@ -121,7 +104,6 @@ run_daemon_once() {
     --mount "type=volume,src=$claim_volume,dst=/claim" \
     --mount "type=volume,src=$releases_volume,dst=/releases" \
     "${repo_args[@]}" \
-    "${builtin_args[@]}" \
     "${config_args[@]}" \
     --env "THALA_RUNTIME_INSTANCE_ID=$runtime_id" \
     "${crash_args[@]}" \
@@ -169,22 +151,18 @@ start_runtime() {
   local control_dir="${6:-}" builtin_mode="${7:-image}" defer_entrypoint="${8:-no}" builtin_dir
   local -a builtin_mount=()
   local -a repo_mount=()
-  local -a control_mount=() control_tmpfs=() entrypoint_args=() command_args=()
+  local -a control_mount=() entrypoint_args=() command_args=()
   if [[ "$builtin_mode" == cutpoint ]]; then
     builtin_dir="${WP4A2_CUTPOINT_BUILTIN_DIR:?wp4a2.sh must prepare the cutpoint built-in release}"
-  elif [[ "$image" == "$release_image" && -n "${WP4A2_RELEASE_BUILTIN_DIR:-}" ]]; then
-    builtin_dir="$WP4A2_RELEASE_BUILTIN_DIR"
-  elif [[ "$image" == "$test_image" && -n "${WP4A2_TEST_BUILTIN_DIR:-}" ]]; then
-    builtin_dir="$WP4A2_TEST_BUILTIN_DIR"
   else
     builtin_dir=""
   fi
   if [[ -n "$builtin_dir" ]]; then
-    builtin_mount=(--mount "type=bind,src=$builtin_dir,dst=/opt/thala/builtin-release,readonly")
+    builtin_mount=(--mount "type=bind,src=$builtin_dir,dst=/opt/thala/builtin-release,readonly"
+      --mount "type=bind,src=$builtin_dir/thala-core,dst=/opt/thala/bin/thala-core,readonly")
   fi
   if [[ -n "$control_dir" ]]; then
     control_mount=(--mount "type=bind,src=$control_dir,dst=/run/wp4a2-control")
-    control_tmpfs=(--tmpfs /run/wp4a2-control:rw,nosuid,nodev,mode=0755)
   fi
   if [[ "$defer_entrypoint" == yes ]]; then
     entrypoint_args=(--entrypoint /bin/sh)
@@ -200,7 +178,6 @@ start_runtime() {
     --cap-add=DAC_OVERRIDE --cap-add=SETUID --cap-add=SETGID \
     --cap-add=CHOWN --cap-add=FOWNER --cap-add=KILL \
     --tmpfs /run/thala:rw,nosuid,nodev,mode=0755 \
-    "${control_tmpfs[@]}" \
     --tmpfs /tmp:rw,nosuid,nodev,mode=1777 \
     --mount "type=volume,src=$state_volume,dst=/state" \
     --mount "type=volume,src=$git_volume,dst=/git" \
@@ -359,9 +336,10 @@ assert len({record["key"] for record in records})==1, records'
 }
 
 fvol4_assert_core_committed() {
+  local supplementary_count="${1:-0}"
   docker run --rm --network none \
     --mount "type=volume,src=$state_volume,dst=/state,readonly" \
-    --entrypoint python3 "$test_image" -c 'import sqlite3
+    --entrypoint python3 "$test_image" -c 'import sqlite3,sys
 db=sqlite3.connect("file:/state/state.db?mode=ro",uri=True)
 assert db.execute("PRAGMA user_version").fetchone()[0]==5
 for table in ("schema_compat","dispatch_gates","volume_identity"):
@@ -370,8 +348,8 @@ for table in ("schema_compat","dispatch_gates","volume_identity"):
 assert db.execute("SELECT count(*) FROM dispatch_gates WHERE reason=\"intake_closed\" AND closed_seq IS NULL").fetchone()[0]==1
 for table in ("release_records","image_builtin_releases","image_adoptions"):
     count=db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
-    assert count==0,(table,count)
-db.close()'
+    assert count==int(sys.argv[1]),(table,count)
+db.close()' "$supplementary_count"
 }
 
 fvol4_assert_complete() {
@@ -650,6 +628,7 @@ else:
     previous = json.loads(record_path.read_text())
     assert identity['pid'] == previous['pid'], (previous, identity)
     assert identity['start_time'] != previous['start_time'], (previous, identity)
+    record_path.with_name('c8c3-process-new.json').write_text(json.dumps(identity, sort_keys=True) + '\n')
     print(f'F-C8C3 reused PID {identity["pid"]} with a new process start time', flush=True)
 while True:
     signal.pause()
@@ -683,13 +662,13 @@ PY
     --entrypoint python3 "$release_image" /tmp/wp4a1-c8c3.py new >/dev/null
   active_container="thala-wp4a1-c8c3-new-$$"
   wait_for_container_log "$active_container" 'with a new process start time'
-  read -r c8c3_pid c8c3_start <<<"$(docker exec "$active_container" python3 -c 'import json,pathlib; record=json.loads(pathlib.Path("/claim/c8c3-process.json").read_text()); print(record["pid"],record["start_time"])')"
+  read -r c8c3_pid c8c3_start <<<"$(docker exec "$active_container" python3 -c 'import json,pathlib; record=json.loads(pathlib.Path("/claim/c8c3-process-new.json").read_text()); print(record["pid"],record["start_time"])')"
   read -r c8c3_old_pid c8c3_old_start <<<"$(docker run --rm --network none --mount "type=volume,src=$claim_volume,dst=/claim,readonly" --entrypoint python3 "$release_image" -c 'import json,pathlib; record=json.loads(pathlib.Path("/claim/c8c3-process.json").read_text()); print(record["pid"],record["start_time"])')"
   [[ "$c8c3_pid" == "$c8c3_old_pid" && "$c8c3_start" != "$c8c3_old_start" ]] || {
     echo "F-C8C3 expected reused PID with changed start time, old=$c8c3_old_pid/$c8c3_old_start new=$c8c3_pid/$c8c3_start" >&2
     exit 1
   }
-  docker exec "$active_container" /tmp/wp4a2-process-probe "$c8c3_pid" "$c8c3_start"
+  docker exec "$active_container" /tmp/wp4a2-process-probe "$c8c3_old_pid" "$c8c3_old_start"
   echo 'F-C8C3 old job container is absent; reused PID is ForeignProcess by the product process probe'
   mark_passed 'F-C8C3 container half'
   cleanup_runtime
@@ -963,8 +942,8 @@ for name in ("git","claim","releases"):
   fvol4_assert_complete "$runtime_name"
   cleanup_runtime
 
-  # F-VOL4(iv): a Core-UID sidecar observes all supplementary rows with a
-  # partial marker set; the host test driver then stops the startup container.
+  # F-VOL4(iv): the candidate daemon pauses synchronously after supplementary
+  # rows commit and before the first complete marker. Host polling cannot race past it.
   new_volumes wp4a2-vol4-after-supplement
   fixture_dir="$work_dir/wp4a2-vol4-after-supplement-fixtures"
   empty_credentials="$work_dir/wp4a2-vol4-after-supplement-credentials"
@@ -972,75 +951,24 @@ for name in ("git","claim","releases"):
   control_dir="$work_dir/wp4a2-vol4-after-supplement-control"
   mkdir -p "$fixture_dir" "$empty_credentials" "$control_dir"
   chmod 0777 "$control_dir"
-  touch "$control_dir/allow-core-init" "$control_dir/allow-core-return"
   cp "$repo_root/docker/tests/fixtures/wp4a1-init2-submit.json" "$fixture_dir/submit.json"
   printf '{"paid_call":false,"spawn_descendant_secs":0,"spawn_descendant_levels":0,"sleep_secs":1}\n' > "$fixture_dir/scenario.json"
   prepare_config "$test_image" "$config_dir" no
+  python3 - "$config_dir/daemon.json" <<'PYPAUSE'
+import json, pathlib, sys
+path = pathlib.Path(sys.argv[1])
+config = json.loads(path.read_text())
+config['inherited_env']['THALA_TEST_BOOTSTRAP_PAUSE_AFTER_SUPPLEMENT'] = '/run/wp4a2-control'
+path.write_text(json.dumps(config) + '\n')
+PYPAUSE
   init_repo
   runtime_name="thala-wp4a2-vol4-after-supplement-$$"
-  start_runtime "$runtime_name" "$test_image" "$config_dir" "$empty_credentials" none "$control_dir" cutpoint yes
-  active_container="$runtime_name"
-  watcher_name="thala-wp4a2-vol4-watcher-$$"
-  active_watcher="$watcher_name"
-  watcher_script="$work_dir/wp4a2-vol4-watcher.py"
-  cat > "$watcher_script" <<'PY'
-import json
-import pathlib
-import sqlite3
-import time
-
-control = pathlib.Path('/run/wp4a2-control')
-(control / 'watcher-ready').write_text('ready\n')
-deadline = time.monotonic() + 90
-while time.monotonic() < deadline:
-    database = pathlib.Path('/state/state.db')
-    if database.exists():
-        try:
-            connection = sqlite3.connect('file:/state/state.db?mode=ro', uri=True, timeout=0.1)
-            counts = [connection.execute(f'SELECT count(*) FROM {table}').fetchone()[0]
-                      for table in ('release_records', 'image_builtin_releases', 'image_adoptions')]
-            connection.close()
-        except sqlite3.Error:
-            counts = []
-        if counts == [1, 1, 1]:
-            roots = [pathlib.Path(path) for path in ('/state', '/git', '/claim', '/releases')]
-            states = [json.loads((root / 'volume-set.json').read_text())['state'] for root in roots]
-            if any(state != 'complete' for state in states):
-                (control / 'caught').write_text(json.dumps(states) + '\n')
-                raise SystemExit(0)
-    time.sleep(0.0005)
-raise SystemExit('never observed supplementary rows with a partial marker set')
-PY
-  docker run -d --name "$watcher_name" --network none --read-only --user thala-core \
-    --security-opt=no-new-privileges --cap-drop=ALL --pid="container:$runtime_name" \
-    --tmpfs /run/wp4a2-control:rw,nosuid,nodev,mode=0755 \
-    --mount "type=volume,src=$state_volume,dst=/state,readonly" \
-    --mount "type=volume,src=$git_volume,dst=/git,readonly" \
-    --mount "type=volume,src=$claim_volume,dst=/claim,readonly" \
-    --mount "type=volume,src=$releases_volume,dst=/releases,readonly" \
-    --mount "type=bind,src=$control_dir,dst=/run/wp4a2-control" \
-    --mount "type=bind,src=$watcher_script,dst=/tmp/wp4a2-vol4-watcher.py,readonly" \
-    --entrypoint python3 "$test_image" /tmp/wp4a2-vol4-watcher.py >/dev/null
-  wait_for_host_file "$control_dir/watcher-ready" "$watcher_name"
-  touch "$control_dir/allow-start"
-  wait_for_host_file "$control_dir/caught" "$watcher_name"
-  [[ "$(docker inspect --format '{{.State.Running}}' "$runtime_name" 2>/dev/null || true)" == true ]] || {
-    echo 'F-VOL4(iv) startup container exited before the watcher observed the partial marker set' >&2
-    exit 1
-  }
-  docker kill "$runtime_name" >/dev/null
-  for _ in $(seq 1 300); do
-    [[ "$(docker inspect --format '{{.State.Running}}' "$runtime_name" 2>/dev/null || true)" != true ]] && break
-    sleep 0.02
-  done
-  [[ "$(docker inspect --format '{{.State.Running}}' "$runtime_name" 2>/dev/null || true)" != true ]] || {
-    echo 'F-VOL4(iv) host test driver could not stop the startup container' >&2
-    exit 1
-  }
-  docker rm "$runtime_name" >/dev/null
+  start_runtime "$runtime_name" "$test_image" "$config_dir" "$empty_credentials" none "$control_dir"
+  wait_for_host_file "$control_dir/after-supplement.paused" "$runtime_name"
+  fvol4_assert_core_committed 1
+  fvol4_assert_markers_initializing
+  docker rm -f "$runtime_name" >/dev/null
   active_container=""
-  docker rm -f "$watcher_name" >/dev/null 2>&1 || true
-  active_watcher=""
   docker run --rm --network none \
     --mount "type=volume,src=$state_volume,dst=/state,readonly" \
     --mount "type=volume,src=$git_volume,dst=/git,readonly" \
@@ -1054,7 +982,8 @@ db=sqlite3.connect("file:/state/state.db?mode=ro",uri=True)
 for table in ("release_records","image_builtin_releases","image_adoptions"):
     assert db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]==1, table
 db.close()'
-  start_runtime "thala-wp4a2-vol4-after-supplement-retry-$$" "$test_image" "$config_dir" "$empty_credentials" none "$control_dir" cutpoint
+  touch "$control_dir/after-supplement.release"
+  start_runtime "thala-wp4a2-vol4-after-supplement-retry-$$" "$test_image" "$config_dir" "$empty_credentials" none "$control_dir"
   runtime_name="$active_container"
   wait_ready "$runtime_name"
   fvol4_assert_complete "$runtime_name"

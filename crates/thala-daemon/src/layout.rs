@@ -49,7 +49,21 @@ fn ensure_container_layout(config: &DaemonConfig, core: (u32, u32)) -> io::Resul
 fn ensure_git_layout(repo: &Path, core: (u32, u32)) -> io::Result<()> {
     let git_dir = repo.join(".git");
     match fs::symlink_metadata(&git_dir) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            match fs::read_dir(repo) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(error),
+                Ok(mut entries) => {
+                    if entries.next().transpose()?.is_none() {
+                        return Ok(());
+                    }
+                }
+            }
+            return Err(layout_error(
+                &git_dir,
+                "does not exist in a nonempty seeded repository",
+            ));
+        }
         Err(error) => return Err(error),
         Ok(metadata) if !metadata.file_type().is_dir() => {
             return Err(layout_error(&git_dir, "is not a real directory"));
@@ -266,6 +280,21 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         ensure_git_layout(directory.path(), owner()).unwrap();
         assert!(!directory.path().join(".git").exists());
+    }
+
+    #[test]
+    fn s17c_2_seeded_git_layout_missing_git_is_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let git = seeded_git_directory(directory.path());
+        fs::write(directory.path().join("checkout.txt"), b"seeded checkout").unwrap();
+        fs::remove_dir_all(git).unwrap();
+
+        let error = ensure_git_layout(directory.path(), owner()).unwrap_err();
+        assert!(error.to_string().contains(".git"));
+        assert_eq!(
+            fs::read(directory.path().join("checkout.txt")).unwrap(),
+            b"seeded checkout"
+        );
     }
 
     #[test]

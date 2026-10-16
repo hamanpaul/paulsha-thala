@@ -1059,13 +1059,16 @@ fn process_tree_port(config: &DaemonConfig) -> impl crate::platform::ProcessTree
 fn refresh_agent_snapshots(
     config: &DaemonConfig,
     connection: &mut Connection,
-    _environment: &BTreeMap<String, String>,
+    environment: &BTreeMap<String, String>,
 ) -> Result<usize, CliError> {
     use std::time::{Duration, Instant};
     use thala_domain::release::RefreshKind;
 
     if config.harness_tables.is_empty() {
         return Err(CliError::Input("設定檔沒有 agent command table"));
+    }
+    if config.deployment == crate::config::DeploymentKind::Local {
+        return refresh_local_agent_snapshots(config, connection, environment);
     }
     thala_store::write::record_refresh_freshness(
         connection,
@@ -1117,6 +1120,108 @@ fn refresh_agent_snapshots(
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// Local refresh retains the M3 CLI path; container credentials remain daemon-owned.
+fn refresh_local_agent_snapshots(
+    config: &DaemonConfig,
+    connection: &Connection,
+    environment: &BTreeMap<String, String>,
+) -> Result<usize, CliError> {
+    use thala_domain::agent::{DiscoveryRecord, HarnessKind, LoginState};
+    use thala_domain::authorization::AgentModel;
+
+    let harness_name = |harness| match harness {
+        HarnessKind::Codex => "codex",
+        HarnessKind::Claude => "claude",
+        HarnessKind::Agy => "agy",
+        HarnessKind::Pi => "pi",
+    };
+
+    let tables = config.harness_tables.clone();
+    let executables = if tables
+        .iter()
+        .all(|table| config.harness_executables.contains_key(&table.harness))
+    {
+        config.harness_executables.clone()
+    } else {
+        let mut resolved = crate::config::resolve_harness_executables(&tables, environment)
+            .map_err(|_| CliError::Io)?;
+        resolved.extend(config.harness_executables.clone());
+        resolved
+    };
+    let receiver = crate::discovery::try_queue_discovery(
+        tables.clone(),
+        executables,
+        config.inherited_env.clone(),
+        config.paths.credential_source_home.clone(),
+        config.paths.state_dir.clone(),
+        config.toolchain_executables.clone(),
+        config.discovery_concurrency,
+    )
+    .map_err(|detail| {
+        let _ = record_discovery_unavailable(config, &detail);
+        CliError::DiscoveryUnavailable { detail }
+    })?;
+    let expected = tables
+        .iter()
+        .map(|table| table.harness)
+        .collect::<BTreeSet<_>>()
+        .len();
+    let mut fresh = BTreeMap::<HarnessKind, DiscoveryRecord>::new();
+    while fresh.len() < expected {
+        let record = receiver.recv().map_err(|_| CliError::Io)?;
+        fresh.insert(record.harness, record);
+    }
+    let now = unix_now();
+    let (previous, quotas) = thala_store::facts::load_runtime_agent_observations(connection)
+        .map_err(|_| CliError::Store)?;
+    let merged = fresh
+        .into_iter()
+        .map(|(harness, record)| {
+            let previous = previous.iter().find(|record| record.harness == harness);
+            (
+                harness,
+                thala_domain::agent::merge_discovery(previous, record, now),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    let available = merged
+        .values()
+        .filter(|record| record.cli_present && record.login != LoginState::LoggedOut)
+        .flat_map(|record| {
+            record.available_models.iter().map(|model| AgentModel {
+                harness: harness_name(record.harness).to_owned(),
+                model: model.clone(),
+            })
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let body = SnapshotBody::AgentCapability {
+        available,
+        discovered: merged.values().cloned().collect(),
+    };
+    thala_store::write::persist_discovery_batch(connection, &body, None, now)
+        .map_err(|_| CliError::Store)?;
+    for quota in quotas {
+        let Some(discovery) = merged
+            .values()
+            .find(|record| harness_name(record.harness) == quota.agent_model.harness)
+        else {
+            continue;
+        };
+        if let Some(updated) = thala_domain::agent::merge_quota_observation(
+            Some(&quota),
+            Some(quota.clone()),
+            discovery,
+            now,
+        ) {
+            thala_store::write::persist_discovery_batch(connection, &body, Some(&updated), now)
+                .map_err(|_| CliError::Store)?;
+        }
+    }
+    Ok(expected)
 }
 
 /// Append a doctor entry for a refused discovery pass to `daemon-doctor.json`, keeping entries that

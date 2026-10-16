@@ -1912,17 +1912,26 @@ fn drain_discovery(
         match receivers[index].try_recv() {
             Ok(record) => {
                 pending.remove(&record.harness);
+                // Launch waits for a completed reread, including an unreadable result. Keep its
+                // attempt time in memory; durable facts and last_ok still preserve valid observations.
+                records.insert(record.harness, record.clone());
+                let (previous, _) = thala_store::facts::load_runtime_agent_observations(connection)
+                    .map_err(store_io)?;
+                let mut durable = previous
+                    .into_iter()
+                    .map(|record| (record.harness, record))
+                    .collect::<BTreeMap<_, _>>();
                 let (merged, refresh_error) =
-                    merge_daemon_discovery(records.get(&record.harness), record, unix_now());
+                    merge_daemon_discovery(durable.get(&record.harness), record, unix_now());
                 let harness = merged.harness;
                 if let Some(error) = refresh_error {
                     errors.insert(harness, error);
                 } else {
                     errors.remove(&harness);
                 }
-                records.insert(harness, merged);
+                durable.insert(harness, merged);
                 let error = errors.values().next().map(String::as_str);
-                persist_discovery(records, connection, error, pending.is_empty())?;
+                persist_discovery(&durable, connection, error, pending.is_empty())?;
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => index += 1,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -2479,6 +2488,66 @@ mod tests {
         assert_eq!(merged.version, previous.version);
         // A completed logout is still authoritative even when the version command timed out.
         assert_eq!(merged.login, LoginState::LoggedOut);
+    }
+
+    #[test]
+    fn s11_12_stuck_harness_completed_reread_does_not_repeat_before_launch() {
+        let directory = tempfile::tempdir().unwrap();
+        let connection =
+            thala_store::connection::open_path(&directory.path().join("state.db")).unwrap();
+        let previous = DiscoveryRecord {
+            harness: HarnessKind::Codex,
+            cli_present: true,
+            version: Some("1.0".into()),
+            available_models: vec!["codex".into()],
+            login: LoginState::LoggedIn,
+            quota_readable: false,
+            skill_support: SkillSupport::MaterializedDirectory,
+            signals: std::collections::BTreeSet::from([
+                DiscoverySignalKind::CliVersion,
+                DiscoverySignalKind::LoginStatus,
+            ]),
+            observed_unix: 100,
+            login_failure_valid_until_unix: None,
+        };
+        let mut records = std::collections::BTreeMap::from([(previous.harness, previous.clone())]);
+        super::persist_discovery(&records, &connection, None, true).unwrap();
+        let baseline = thala_store::facts::load_refresh_freshness(&connection).unwrap();
+        let completed_unix = super::unix_now();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        sender
+            .send(DiscoveryRecord {
+                login: LoginState::Unknown,
+                version: None,
+                signals: Default::default(),
+                observed_unix: completed_unix,
+                ..previous.clone()
+            })
+            .unwrap();
+        drop(sender);
+        let mut pending = std::collections::BTreeSet::from([HarnessKind::Codex]);
+        let mut errors = std::collections::BTreeMap::new();
+        super::drain_discovery(
+            &mut vec![receiver],
+            &mut pending,
+            &mut records,
+            &mut errors,
+            &connection,
+        )
+        .unwrap();
+        assert!(pending.is_empty());
+        assert!(errors.contains_key(&HarnessKind::Codex));
+        let (durable, _) =
+            thala_store::facts::load_runtime_agent_observations(&connection).unwrap();
+        assert_eq!(durable, vec![previous]);
+        let freshness = thala_store::facts::load_refresh_freshness(&connection).unwrap();
+        assert_eq!(freshness[0].last_ok_unix, baseline[0].last_ok_unix);
+        assert!(freshness[0].last_error.is_some());
+        assert_eq!(
+            records[&HarnessKind::Codex].observed_unix,
+            completed_unix,
+            "launch must recognize the completed reread even when its quota is unreadable"
+        );
     }
 
     #[test]

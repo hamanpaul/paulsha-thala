@@ -49,6 +49,9 @@ for name, value in config['paths'].items():
         config['paths'][name] = str(root / value.lstrip('/'))
 config['paths']['runtime_root'] = str(root / 'runtime')
 config['tick_interval_ms'] = 100
+skills = root / 'skills'
+skills.mkdir()
+config['paths']['skills_root'] = str(skills)
 (root / 'daemon.json').write_text(json.dumps(config))
 PY
   /opt/thala/bin/thala-daemon --config "$case_dir/daemon.json" >"$case_dir/log" 2>&1 &

@@ -21,7 +21,7 @@ pub fn check_identity(config: &crate::config::DaemonConfig) -> io::Result<Volume
             Path::new(&config.paths.state_dir),
             Path::new(&config.paths.state_db),
             unix_now()?,
-            config.core_uid,
+            crate::db::initialization_owner(config)?,
         );
     }
     let roots = VOLUME_ROOTS
@@ -444,6 +444,30 @@ fn check_identity_at(
     }
 
     let (db_user_version, db_key) = read_database_identity(database)?;
+    // §14.6 m4-wp4a2-r7 (b): once any member is complete, a missing member
+    // marker is an explicit adopt operation, even when that volume is empty.
+    if files.iter().any(|(_, record)| {
+        record
+            .as_ref()
+            .is_some_and(|record| record.state == VolumeSetStateKind::Complete)
+    }) && files
+        .iter()
+        .any(|(kind, record)| *kind != VolumeKind::State && record.is_none())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{}；空成員 volume 必須由操作者明確執行 thala volume adopt",
+                refusal_detail(
+                    "missing_member_marker",
+                    &files,
+                    db_user_version,
+                    db_key.as_ref(),
+                    database
+                )
+            ),
+        ));
+    }
     let verdict = thala_domain::release::volume_set_verdict(
         &files,
         &nonempty,
@@ -811,6 +835,9 @@ fn read_database_identity(database: &Path) -> io::Result<(Option<u32>, Option<Vo
                 .map_err(store_io)?
                 .map(|(key, _)| key);
             Ok((Some(version), identity))
+        }
+        Err(thala_store::connection::StoreError::SchemaNewerThanBinary { db: 0, .. }) => {
+            Ok((Some(0), None))
         }
         Err(thala_store::connection::StoreError::SchemaNeedsMigration { db, .. }) => {
             Ok((Some(db), None))
@@ -1288,6 +1315,74 @@ mod tests {
             // Only the job lifecycle columns are relevant; all reads still use the real M4 schema.
             db.pragma_update(None, "foreign_keys", false).unwrap();
             db.execute("INSERT INTO jobs(job_id,attempt,claim_id,stage_id,persona,agent_harness,agent_model,shell,stage_contract_digest,input_manifest_digest,input_manifest_json,skill_list_digest,reservation_id,state,created_seq,launch_pending_seq) VALUES ('foreign-job',1,'foreign-claim','build','builder','codex','test','bash','digest','digest','{}','digest','reservation',?1,1,1)", [state]).unwrap();
+        }
+    }
+
+    #[test]
+    fn s17c_2_init_crash_points_converge_with_intake_closed_version_zero_identity() {
+        let directory = tempfile::tempdir().unwrap();
+        let roots = roots(directory.path());
+        let database = roots[0].1.join("state.db");
+        assert_eq!(
+            check_identity_at(&roots, &database, 10, None).unwrap(),
+            VolumeSetVerdict::FreshInit
+        );
+        drop(rusqlite::Connection::open(&database).unwrap());
+        let key = read_record(&roots[0].1.join("volume-set.json"))
+            .unwrap()
+            .unwrap()
+            .key;
+        assert_eq!(
+            check_identity_at(&roots, &database, 20, None).unwrap(),
+            VolumeSetVerdict::ResumeInit { key }
+        );
+        let db = rusqlite::Connection::open(&database).unwrap();
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn s17c_4_volume_set_mismatch_refuses_empty_replacement_until_adopted() {
+        for discarded in 1..4 {
+            let directory = tempfile::tempdir().unwrap();
+            let roots = roots(directory.path());
+            let database = roots[0].1.join("state.db");
+            let connection = thala_store::connection::open_path(&database).unwrap();
+            connection.execute("INSERT INTO volume_identity VALUES (1, '00112233445566778899aabbccddeeff', 10)", []).unwrap();
+            drop(connection);
+            for (index, (kind, root)) in roots.iter().enumerate() {
+                if index != discarded {
+                    write_marker(root, *kind, "00112233445566778899aabbccddeeff");
+                }
+            }
+            let error = check_identity_at(&roots, &database, 20, None).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(super::volume_path(roots[discarded].0)),
+                "{error}"
+            );
+            assert!(error.to_string().contains("volume adopt"), "{error}");
+            assert_eq!(fs::read_dir(&roots[discarded].1).unwrap().count(), 0);
+            let connection = thala_store::connection::open_checked(
+                &database,
+                &crate::cli::current_schema_range(),
+                true,
+            )
+            .unwrap();
+            let name = match discarded {
+                1 => "git",
+                2 => "claim",
+                _ => "releases",
+            };
+            adopt_volume_at(&roots, &connection, name, None, || Ok(())).unwrap();
+            assert_eq!(
+                check_identity_at(&roots, &database, 20, None).unwrap(),
+                VolumeSetVerdict::Ready
+            );
         }
     }
 

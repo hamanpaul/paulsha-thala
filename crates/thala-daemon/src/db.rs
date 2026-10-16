@@ -38,7 +38,7 @@ pub fn open_or_init(
                 )?;
             } else if let Some(key) = crate::volume::read_local_state_key(
                 Path::new(&config.paths.state_dir),
-                config.core_uid,
+                initialization_owner(config)?,
             )? {
                 verify_identity(&connection, &key)?;
             } else if thala_store::facts::load_volume_identity(&connection)
@@ -90,7 +90,7 @@ pub fn open_or_init(
         crate::volume::mark_local_complete(
             Path::new(&config.paths.state_dir),
             &key,
-            config.core_uid,
+            initialization_owner(config)?,
         )?;
     }
     Ok(())
@@ -100,7 +100,7 @@ fn verify_core_database_ownership(config: &DaemonConfig, allow_missing: bool) ->
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let Some((uid, gid)) = core_init_owner(config, crate::platform::unix::is_root())? else {
+        let Some((uid, gid)) = initialization_owner(config)? else {
             return Ok(());
         };
         let state = Path::new(&config.paths.state_dir);
@@ -193,7 +193,7 @@ fn verify_core_database_ownership(config: &DaemonConfig, allow_missing: bool) ->
 /// Core-only entry point for `thala-core --init --volume-set-key`.
 pub fn initialize(config: &DaemonConfig, key: &VolumeSetKey) -> io::Result<()> {
     let database = Path::new(&config.paths.state_db);
-    prepare_database_file(database, config.core_uid)?;
+    prepare_database_file(database, initialization_owner(config)?)?;
     let created_unix = unix_now()?;
     let seed =
         |transaction: &Transaction<'_>| seed_init_transaction(transaction, key, created_unix);
@@ -219,7 +219,10 @@ fn open_existing_if_ready(
                 verify_identity(&connection, key)?;
                 Ok(Some(connection))
             }
-            Err(StoreError::SchemaNeedsMigration { db: 0, .. }) => Ok(None),
+            Err(
+                StoreError::SchemaNeedsMigration { db: 0, .. }
+                | StoreError::SchemaNewerThanBinary { db: 0, .. },
+            ) => Ok(None),
             Err(error) => Err(store_io(error)),
         },
     }
@@ -236,7 +239,14 @@ fn verify_identity(connection: &rusqlite::Connection, key: &VolumeSetKey) -> io:
     Ok(())
 }
 
-#[cfg(unix)]
+pub(crate) fn initialization_owner(config: &DaemonConfig) -> io::Result<Option<(u32, u32)>> {
+    #[cfg(unix)]
+    let root = crate::platform::unix::is_root();
+    #[cfg(not(unix))]
+    let root = false;
+    core_init_owner(config, root)
+}
+
 fn core_init_owner(config: &DaemonConfig, root: bool) -> io::Result<Option<(u32, u32)>> {
     if config.deployment == DeploymentKind::Container {
         return config.core_uid.map(Some).ok_or_else(|| {
@@ -334,7 +344,7 @@ fn run_core_init(
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        if let Some((uid, gid)) = core_init_owner(config, crate::platform::unix::is_root())? {
+        if let Some((uid, gid)) = initialization_owner(config)? {
             command.uid(uid).gid(gid);
         }
     }
@@ -377,7 +387,10 @@ fn prepare_database_file(database: &Path, core_uid: Option<(u32, u32)>) -> io::R
         )),
         Ok(_metadata) => {
             match open_checked(database, &crate::cli::current_schema_range(), false) {
-                Err(StoreError::SchemaNeedsMigration { db: 0, .. }) => {}
+                Err(
+                    StoreError::SchemaNeedsMigration { db: 0, .. }
+                    | StoreError::SchemaNewerThanBinary { db: 0, .. },
+                ) => {}
                 Err(StoreError::SchemaNeedsMigration { db, .. }) => {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
@@ -472,6 +485,44 @@ mod tests {
     use rusqlite::Transaction;
     use thala_domain::release::VolumeSetKey;
     use thala_store::connection::StoreError;
+
+    #[test]
+    fn s17c_2_init_crash_points_converge_with_intake_closed_existing_version_zero() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("state.db");
+        drop(rusqlite::Connection::open(&database).unwrap());
+        let key = VolumeSetKey("00112233445566778899aabbccddeeff".into());
+        assert!(super::open_existing_if_ready(&database, &key)
+            .unwrap()
+            .is_none());
+        let db = rusqlite::Connection::open(&database).unwrap();
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+                .unwrap(),
+            0
+        );
+        drop(db);
+        super::prepare_database_file(&database, None).unwrap();
+        let seed = |transaction: &Transaction<'_>| seed_init_transaction(transaction, &key, 1);
+        let connection =
+            thala_store::connection::open_for_migration(&database, None, Some(&seed)).unwrap();
+        verify_identity(&connection, &key).unwrap();
+        assert_eq!(
+            connection
+                .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+                .unwrap(),
+            5
+        );
+        assert_eq!(connection.query_row("SELECT count(*) FROM dispatch_gates WHERE reason='intake_closed' AND closed_seq IS NULL", [], |row| row.get::<_, u32>(0)).unwrap(), 1);
+    }
+
+    #[test]
+    fn s17c_2_init_crash_points_converge_with_intake_closed_core_reopens_version_zero() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("state.db");
+        drop(rusqlite::Connection::open(&database).unwrap());
+        super::prepare_database_file(&database, None).unwrap();
+    }
 
     #[test]
     fn s17c_2_init_crash_points_converge_with_intake_closed_image_changes_after_supplement() {
@@ -593,6 +644,85 @@ mod tests {
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
         assert_eq!(user_version, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn s17c_2_local_fresh_state_configured_uid_uses_actual_initialization_owner() {
+        use std::os::unix::fs::MetadataExt;
+        let directory = tempfile::tempdir().unwrap();
+        let state_dir = directory.path().join("state");
+        std::fs::create_dir(&state_dir).unwrap();
+        let state_dir_text = state_dir.to_string_lossy().into_owned();
+        let database = state_dir.join("state.db");
+        let config: DaemonConfig = serde_json::from_value(serde_json::json!({
+            "paths": {
+                "state_dir": state_dir_text,
+                "state_db": database.to_string_lossy(),
+                "runtime_root": directory.path().join("runtime").to_string_lossy(),
+                "worktree_root": directory.path().join("worktrees").to_string_lossy(),
+                "isolation_root": directory.path().join("isolation").to_string_lossy(),
+                "job_home_root": directory.path().join("homes").to_string_lossy(),
+                "skill_mount_root": directory.path().join("skill-mounts").to_string_lossy(),
+                "skills_root": directory.path().join("skills").to_string_lossy(),
+                "skill_cache_root": directory.path().join("skill-cache").to_string_lossy(),
+                "credential_source_home": directory.path().join("credentials").to_string_lossy(),
+                "monitor_endpoint": directory.path().join("monitor").to_string_lossy()
+            },
+            "repo_dir": directory.path().join("repo").to_string_lossy(),
+            "harness_tables": [],
+            "persona_uids": {},
+            "core_uid": [23004, 23004],
+            "same_uid_execution_enabled": false,
+            "discovery_concurrency": 1,
+            "launch_quota_max_age_secs": 3600,
+            "job_timeout_secs": {},
+            "gate_timeout_secs": 1,
+            "straggler_grace_secs": 1,
+            "kill_grace_secs": 1,
+            "retention_secs": 1,
+            "tick_interval_ms": 10,
+            "worktree_capacity": 1,
+            "job_git_identity": ["Test", "test@example.invalid"],
+            "powershell_bin": "pwsh",
+            "inherited_env": {},
+            "toolchain_executables": {},
+            "deployment": "local"
+        }))
+        .unwrap();
+        let owner = crate::platform::unix::current_uid_gid();
+        assert_ne!(config.core_uid.unwrap(), owner);
+        let verdict = crate::volume::check_identity(&config).unwrap();
+        assert_eq!(verdict, thala_domain::release::VolumeSetVerdict::FreshInit);
+        let marker = state_dir.join("volume-set.json");
+        let metadata = std::fs::metadata(&marker).unwrap();
+        assert_eq!((metadata.uid(), metadata.gid()), owner);
+        let key = crate::volume::read_state_key(&config.paths.state_dir).unwrap();
+        // Keep an existing version 0 file so Core's own ownership check is exercised too.
+        drop(rusqlite::Connection::open(&database).unwrap());
+        initialize(&config, &key).unwrap();
+        super::open_or_init(
+            &config,
+            &directory.path().join("daemon.json"),
+            &verdict,
+            None,
+            &std::collections::BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            crate::volume::check_identity(&config).unwrap(),
+            thala_domain::release::VolumeSetVerdict::Ready
+        );
+        super::open_or_init(
+            &config,
+            &directory.path().join("daemon.json"),
+            &thala_domain::release::VolumeSetVerdict::Ready,
+            None,
+            &std::collections::BTreeMap::new(),
+        )
+        .unwrap();
+        let metadata = std::fs::metadata(marker).unwrap();
+        assert_eq!((metadata.uid(), metadata.gid()), owner);
     }
 
     #[test]

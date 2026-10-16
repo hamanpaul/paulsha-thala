@@ -15,6 +15,106 @@ SCRIPT = Path(__file__).with_name('wp4a1-deferred.sh').read_text()
 
 
 class DriverTests(unittest.TestCase):
+    def test_f_vol5_uses_release_for_initialization_refusal_and_restore(self):
+        branch = SCRIPT.split('  # F-VOL5: complete one real fake-harness job', 1)[1]
+        branch = branch.split('  mark_passed F-VOL5', 1)[0]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            program = r'''set -eu
+release_image=candidate-release test_image=wrong-test-support
+state_volume=state git_volume=git claim_volume=claim releases_volume=releases repo_volume=repo
+new_volumes() { :; }
+prepare_config() { printf 'config %s\n' "$1" >> "$CAPTURE"; }
+init_repo() { :; }
+start_runtime() { active_container="$1"; printf 'start %s\n' "$2" >> "$CAPTURE"; }
+wait_ready() { :; }
+seed_claim_fixture() { :; }
+cleanup_runtime() { :; }
+volume_tree_digest() { printf 'digest %s\n' "$1" >> "$CAPTURE"; echo unchanged; }
+run_daemon_once() { printf 'refuse %s\n' "$1" >> "$CAPTURE"; echo '初始化已完成但 state.db 不存在 restore-backup'; return 1; }
+docker() { printf 'docker %s\n' "$*" >> "$CAPTURE"; }
+''' + '\n# F-VOL5: complete one real fake-harness job' + branch
+            result = subprocess.run(['bash', '-c', program], text=True, capture_output=True,
+                env={**os.environ, 'work_dir': directory, 'repo_root': str(Path(__file__).resolve().parents[2]),
+                     'CAPTURE': str(root / 'calls')})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            calls = (root / 'calls').read_text()
+            self.assertNotIn('wrong-test-support', calls)
+            self.assertEqual(calls.count('start candidate-release'), 2)
+            self.assertIn('refuse candidate-release', calls)
+
+    def test_f_init4_config_supplies_a_readonly_skill_generation(self):
+        prepare = 'prepare_config() {' + SCRIPT.split('prepare_config() {', 1)[1].split('\nrun_daemon_once()', 1)[0]
+        start = 'start_runtime() {' + SCRIPT.split('start_runtime() {', 1)[1].split('\ndocker_bridge_gateway()', 1)[0]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            program = r'''set -eu
+state_volume=state git_volume=git claim_volume=claim releases_volume=releases repo_volume=''
+cleanup_runtime() { :; }
+docker() {
+  if [[ "$*" == *'/bin/cat'* ]]; then echo '{}';
+  else printf '%s\n' "$@" > "$CAPTURE"; fi
+}
+''' + prepare + start + '\nprepare_config release "$CONFIG" no\nstart_runtime runtime release "$CONFIG" /credentials\n'
+            result = subprocess.run(['bash', '-c', program], text=True, capture_output=True,
+                env={**os.environ, 'CONFIG': directory, 'CAPTURE': str(root / 'argv')})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            arguments = (root / 'argv').read_text().splitlines()
+            self.assertIn(f'type=bind,src={directory}/skills,dst=/skills,readonly', arguments)
+            self.assertTrue((root / 'skills/current/.complete').is_file())
+            self.assertTrue((root / 'skills/current').is_symlink())
+
+    def test_f_c8c3_recreates_until_pid_reuse_then_calls_product_probe(self):
+        branch = '  c8c3_old_container=' + SCRIPT.split('  c8c3_old_container=', 1)[1].split("  mark_passed 'F-C8C3 container half'", 1)[0]
+        for reuse in (True, False):
+            with self.subTest(reuse=reuse), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                program = r'''set -eu
+release_image=release claim_volume=claim c8c3_script=/fixture process_probe=/probe
+active_container=''
+cleanup_runtime() { active_container=''; }
+wait_for_container_log() { :; }
+sleep() { :; }
+docker() {
+  if [[ "$*" == 'container inspect '* ]]; then return 1; fi
+  if [[ "$*" == *'run -d --name thala-wp4a1-c8c3-new-'* ]]; then
+    count=$(cat "$COUNT" 2>/dev/null || echo 0)
+    echo "$((count + 1))" > "$COUNT"
+  elif [[ "$*" == *'c8c3-process-new.json'* ]]; then
+    count=$(cat "$COUNT")
+    if [[ "$REUSE" == yes && "$count" -ge 3 ]]; then echo '8 200'; else echo '7 200'; fi
+  elif [[ "$*" == *'c8c3-process.json'* ]]; then echo '8 100'
+  elif [[ "$*" == *'/tmp/wp4a2-process-probe'* && "$1" == exec ]]; then
+    printf '%s\n' "$@" > "$PROBE"
+  fi
+}
+''' + branch
+                result = subprocess.run(['bash', '-c', program], text=True, capture_output=True,
+                    env={**os.environ, 'COUNT': str(root / 'count'), 'PROBE': str(root / 'probe'),
+                         'REUSE': 'yes' if reuse else 'no'})
+                if reuse:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual((root / 'count').read_text().strip(), '3')
+                    self.assertEqual((root / 'probe').read_text().splitlines()[-2:], ['8', '100'])
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual((root / 'count').read_text().strip(), '20')
+                    self.assertFalse((root / 'probe').exists())
+
+    def test_f_c8c3_mismatched_pid_is_recorded_for_bounded_container_retry(self):
+        source = SCRIPT.split('cat > "$c8c3_script" <<\'PY\'\n', 1)[1].split('\nPY', 1)[0]
+        with tempfile.TemporaryDirectory() as directory:
+            source = source.replace("'/claim/", "'" + directory + '/')
+            previous = {'pid': os.getpid() + 1, 'start_time': 0}
+            old = Path(directory) / 'c8c3-process.json'
+            old.write_text(json.dumps(previous))
+            with patch('sys.argv', ['fixture', 'new']), patch('os.fork', return_value=os.getpid()), \
+                    patch('signal.pause', side_effect=SystemExit), contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    exec(compile(source, 'c8c3-fixture', 'exec'), {})
+            self.assertEqual(json.loads(old.read_text()), previous)
+            self.assertEqual(json.loads((Path(directory) / 'c8c3-process-new.json').read_text())['pid'], os.getpid())
+
     def test_f_vol3_injected_tree_produces_installable_build_id(self):
         dockerfile = Path(__file__).resolve().parents[1] / 'Dockerfile'
         generator = dockerfile.read_text().split("cat > /usr/local/libexec/thala-builtin-release.py <<'PY'\n", 1)[1].split('\nPY', 1)[0]

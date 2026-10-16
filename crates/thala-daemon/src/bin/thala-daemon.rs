@@ -282,7 +282,17 @@ fn run_daemon() -> io::Result<()> {
     ensure_state_directory(Path::new(&config.paths.state_dir))?;
     let _lock = acquire_daemon_lock(Path::new(&config.paths.state_dir))?;
     let _identity_locks = thala_daemon::volume::acquire_identity_locks(&config)?;
-    let volume_verdict = thala_daemon::volume::check_identity(&config)?;
+    let volume_verdict = thala_daemon::volume::check_identity(&config).inspect_err(|error| {
+        let entry = thala_domain::projection::DoctorEntry {
+            kind: thala_domain::projection::DoctorKind::UidSeparationUnavailable,
+            claim: None,
+            job: None,
+            detail: format!("volume identity check failed: {error}"),
+        };
+        if let Err(write_error) = write_daemon_doctor(&config.paths.state_dir, &[entry], None) {
+            eprintln!("volume identity doctor write failed: {write_error}");
+        }
+    })?;
     thala_daemon::layout::ensure_missing(&config)?;
     let _runtime_lock = acquire_runtime_lock(Path::new(&config.paths.runtime_root))?;
     let ready_cleanup_path = Path::new(&config.paths.state_dir).join("daemon-ready.json");
@@ -2071,11 +2081,15 @@ fn spawn_core(
     instance: &str,
 ) -> io::Result<std::process::Child> {
     let current = std::env::current_exe()?;
-    let production_core = current.with_file_name(if cfg!(windows) {
-        "thala-core.exe"
+    let production_core = if config.deployment == thala_daemon::config::DeploymentKind::Container {
+        Path::new(&config.paths.release_root).join("current/thala-core")
     } else {
-        "thala-core"
-    });
+        current.with_file_name(if cfg!(windows) {
+            "thala-core.exe"
+        } else {
+            "thala-core"
+        })
+    };
     #[cfg(feature = "test-support")]
     let test_core = std::env::var_os("THALA_TEST_CORE_STUB_EXECUTABLE").map(PathBuf::from);
     #[cfg(not(feature = "test-support"))]
@@ -2288,6 +2302,67 @@ mod tests {
     use thala_domain::digest::Digest;
     use thala_domain::job::{runtime_instance_for, JobIsolation, RuntimeInstanceSource};
     use thala_domain::projection::{DoctorEntry, DoctorKind};
+
+    #[cfg(unix)]
+    #[test]
+    fn s17c_2_fresh_volume_core_init_then_daemon_starts_selected_release() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let config: thala_daemon::config::DaemonConfig =
+            serde_json::from_value(serde_json::json!({
+                "paths": {
+                    "state_dir": root, "state_db": root.join("state.db"),
+                    "runtime_root": root, "worktree_root": root, "isolation_root": root,
+                    "job_home_root": root, "skill_mount_root": root, "skills_root": root,
+                    "skill_cache_root": root, "credential_source_home": root,
+                    "monitor_endpoint": root.join("monitor"), "release_root": root.join("releases")
+                },
+                "repo_dir": root, "harness_tables": [], "persona_uids": {}, "core_uid": null,
+                "same_uid_execution_enabled": true, "discovery_concurrency": 1,
+                "launch_quota_max_age_secs": 1, "job_timeout_secs": {}, "gate_timeout_secs": 1,
+                "straggler_grace_secs": 1, "kill_grace_secs": 1, "retention_secs": 1,
+                "tick_interval_ms": 10, "worktree_capacity": 1,
+                "job_git_identity": ["Test", "test@example.invalid"], "powershell_bin": "pwsh",
+                "inherited_env": {}, "toolchain_executables": {}, "deployment": "container"
+            }))
+            .unwrap();
+        let release = root.join("releases/current");
+        fs::create_dir_all(&release).unwrap();
+        let executable = release.join("thala-core");
+        let observed = root.join("spawned-core");
+        fs::write(
+            &executable,
+            format!("#!/bin/sh\nprintf '%s' \"$0\" > '{}'\n", observed.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut child = super::spawn_core(
+            &config,
+            &root.join("daemon.json"),
+            super::TrustMode::SameUidOptIn,
+            "test-instance",
+        )
+        .unwrap();
+        assert!(child.wait().unwrap().success());
+        assert_eq!(
+            fs::read_to_string(&observed).unwrap(),
+            executable.to_string_lossy()
+        );
+        fs::remove_file(&executable).unwrap();
+        let error = super::spawn_core(
+            &config,
+            &root.join("daemon.json"),
+            super::TrustMode::SameUidOptIn,
+            "test-instance",
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert!(
+            error.to_string().contains(executable.to_str().unwrap()),
+            "{error}"
+        );
+    }
 
     #[test]
     fn s17c_6_main_loop_doctor_file_keeps_container_warning_across_ticks() {

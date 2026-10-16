@@ -3,6 +3,7 @@
 mod common;
 
 use std::fs;
+use std::io::Write;
 use std::path::Path;
 use std::time::{Duration, Instant};
 #[cfg(unix)]
@@ -43,14 +44,43 @@ fn records(connection: &rusqlite::Connection) -> Vec<DiscoveryRecord> {
         .0
 }
 
-fn wait_login(connection: &rusqlite::Connection, login: LoginState) {
-    assert!(common::poll_until(Duration::from_secs(5), || records(
-        connection
-    )
-    .iter()
-    .any(
-        |record| record.harness == HarnessKind::Codex && record.login == login
-    )));
+fn wait_login(
+    connection: &rusqlite::Connection,
+    login: LoginState,
+    daemon: &mut common::daemon::DaemonProcess,
+    runtime: &common::TestRuntime,
+) {
+    let matched = common::poll_until(Duration::from_secs(5), || {
+        daemon.try_wait().unwrap().is_some()
+            || records(connection)
+                .iter()
+                .any(|record| record.harness == HarnessKind::Codex && record.login == login)
+    });
+    assert!(
+        matched && daemon.try_wait().unwrap().is_none(),
+        "waiting for Codex {login:?}; discovery records: {:#?}; refresh freshness: {:#?}; fake argv: {:#?}; daemon stderr:\n{}",
+        records(connection),
+        thala_store::facts::load_refresh_freshness(connection),
+        common::discovery::argv_log(runtime),
+        common::daemon::stderr_text(daemon),
+    );
+}
+
+// Discovery processes reopen the scenario for each free command. Publish a complete document:
+// truncating the live file lets a concurrent child read empty/partial JSON, especially while
+// Windows is starting the next process. persist replaces the destination on both platforms.
+fn replace_scenario(path: &Path, scenario: &serde_json::Value) {
+    let mut replacement = tempfile::NamedTempFile::new_in(path.parent().unwrap()).unwrap();
+    replacement
+        .write_all(&serde_json::to_vec(scenario).unwrap())
+        .unwrap();
+    replacement.persist(path).unwrap();
+}
+
+fn log_out_codex(path: &Path, scenario: &mut serde_json::Value) {
+    scenario["codex_login_status"] = serde_json::json!("Not logged in");
+    scenario["codex_login_status_exit_code"] = serde_json::json!(1);
+    replace_scenario(path, scenario);
 }
 
 fn last_ok(connection: &rusqlite::Connection) -> Option<u64> {
@@ -66,28 +96,86 @@ fn s11_12_periodic_discovery_reflects_logout() {
     let runtime = common::TestRuntime::new().unwrap();
     let mut config = common::daemon_config(&runtime).unwrap();
     config.discovery_interval_secs = 1;
+    // Give each harness a worker so the measured Codex interval has no sibling queue backlog.
+    config.discovery_concurrency = 3;
     config.tick_interval_ms = 10;
-    let scenario = common::cli::configure_fake_discovery(&runtime, &mut config,
-        &serde_json::json!({"codex_login_status":"Logged in using ChatGPT", "claude_login_status":"{\"loggedIn\":true}"})).unwrap();
+    let mut scenario = serde_json::json!({
+        "codex_login_status": "Logged in using ChatGPT",
+        "claude_login_status": "{\"loggedIn\":true}",
+        "discovery_log_per_invocation": true,
+        "discovery_log_dir": runtime.root.path().join("discovery-argv"),
+    });
+    let scenario_path =
+        common::cli::configure_fake_discovery(&runtime, &mut config, &scenario).unwrap();
     let connection = common::launch::open_test_store(&runtime).unwrap();
     let mut daemon = common::daemon::spawn_daemon(&runtime, &config).unwrap();
     wait_ready(&mut daemon, &config);
-    wait_login(&connection, LoginState::LoggedIn);
-    fs::write(
-        scenario,
-        serde_json::to_vec(
-            &serde_json::json!({"codex_login_status":"Not logged in", "login_exit_code":1}),
-        )
-        .unwrap(),
-    )
-    .unwrap();
+    wait_login(&connection, LoginState::LoggedIn, &mut daemon, &runtime);
     let started = Instant::now();
-    wait_login(&connection, LoginState::LoggedOut);
+    log_out_codex(&scenario_path, &mut scenario);
+    wait_login(&connection, LoginState::LoggedOut, &mut daemon, &runtime);
     assert!(started.elapsed() < Duration::from_secs(config.discovery_interval_secs + 4));
     let jobs: u64 = connection
         .query_row("SELECT count(*) FROM jobs", [], |row| row.get(0))
         .unwrap();
     assert_eq!(jobs, 0);
+    assert_eq!(common::discovery::paid_call_count(&runtime).unwrap(), 0);
+}
+
+#[test]
+fn s11_12_periodic_discovery_reflects_logout_without_changing_other_harness_login() {
+    // Exercise the actual subprocess/exit-code path without a monitor socket. Replacing the
+    // whole scenario would drop Claude's JSON login status and change this fixture's stimulus.
+    let _lock = common::discovery::DISCOVERY_TEST_LOCK.lock().unwrap();
+    let runtime = common::TestRuntime::new().unwrap();
+    let mut config = common::daemon_config(&runtime).unwrap();
+    let initial = serde_json::json!({
+        "codex_login_status": "Logged in using ChatGPT",
+        "claude_login_status": "{\"loggedIn\":true}",
+    });
+    let scenario_path =
+        common::cli::configure_fake_discovery(&runtime, &mut config, &initial).unwrap();
+    let discover = || {
+        let receiver = thala_daemon::discovery::try_queue_discovery_with_cache(
+            config.harness_tables.clone(),
+            config.harness_executables.clone(),
+            config.inherited_env.clone(),
+            config.paths.credential_cache_dir.clone(),
+            config.paths.job_tmp_root.clone(),
+            None,
+            config.paths.state_dir.clone(),
+            config.toolchain_executables.clone(),
+            3,
+        )
+        .unwrap();
+        let mut discovered = Vec::new();
+        for _ in &config.harness_tables {
+            discovered.push(receiver.recv_timeout(Duration::from_secs(5)).unwrap());
+        }
+        assert_eq!(
+            fs::read_dir(&config.paths.job_tmp_root).unwrap().count(),
+            0,
+            "discovery retained a temporary HOME"
+        );
+        discovered
+    };
+    for expected in [LoginState::LoggedIn, LoginState::LoggedOut] {
+        if expected == LoginState::LoggedOut {
+            let mut changed = initial.clone();
+            log_out_codex(&scenario_path, &mut changed);
+        }
+        let discovered = discover();
+        for (harness, login) in [
+            (HarnessKind::Codex, expected),
+            (HarnessKind::Claude, LoginState::LoggedIn),
+        ] {
+            let record = discovered
+                .iter()
+                .find(|record| record.harness == harness)
+                .unwrap();
+            assert_eq!(record.login, login, "{record:#?}");
+        }
+    }
     assert_eq!(common::discovery::paid_call_count(&runtime).unwrap(), 0);
 }
 
@@ -177,10 +265,10 @@ fn s11_12_periodic_discovery_reflects_credential_removal_without_launch() {
     let connection = common::launch::open_test_store(&runtime).unwrap();
     let mut daemon = common::daemon::spawn_daemon(&runtime, &config).unwrap();
     wait_ready(&mut daemon, &config);
-    wait_login(&connection, LoginState::LoggedIn);
+    wait_login(&connection, LoginState::LoggedIn, &mut daemon, &runtime);
     let started = Instant::now();
     fs::remove_file(source.join("auth.json")).unwrap();
-    wait_login(&connection, LoginState::LoggedOut);
+    wait_login(&connection, LoginState::LoggedOut, &mut daemon, &runtime);
     assert!(started.elapsed() < Duration::from_secs(config.credential_poll_secs + 4));
     assert!(!Path::new(&config.paths.credential_cache_dir)
         .join(".codex/auth.json")
@@ -294,6 +382,7 @@ fn s11_12_discovery_subprocess_uses_dedicated_uid() {
         eprintln!("DEFERRED: enable THALA_WP5_UID_TEST=1 in root CI for discovery UID acceptance");
         return;
     }
+    let _lock = common::discovery::DISCOVERY_TEST_LOCK.lock().unwrap();
     let directory = tempfile::tempdir().unwrap();
     fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o755)).unwrap();
     let source = directory.path().join("source");

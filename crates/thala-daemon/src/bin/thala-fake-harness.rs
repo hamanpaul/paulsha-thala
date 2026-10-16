@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -823,18 +824,8 @@ fn append_argv_log(argv: &[String], harness: &str) -> io::Result<()> {
         return Ok(());
     };
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    serde_json::to_writer(
-        &mut file,
-        &json!({
-            "harness": harness,
-            "executable": std::env::current_exe()
-                .ok()
-                .map(|path| path.to_string_lossy().into_owned()),
-            "argv": argv,
-            "shell_zero": std::env::var("THALA_FAKE_SHELL_ZERO").unwrap_or_default(),
-        }),
-    )
-    .map_err(invalid_data)?;
+    serde_json::to_writer(&mut file, &fake_invocation_record(argv, harness))
+        .map_err(invalid_data)?;
     file.write_all(b"\n")
 }
 
@@ -852,18 +843,25 @@ fn append_discovery_argv_log(argv: &[String], harness: &str, scenario: &Value) -
     fs::create_dir_all(&directory)?;
     let path = directory.join(format!("{harness}-{}.json", std::process::id()));
     let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
-    serde_json::to_writer(
-        &mut file,
-        &json!({
-            "harness": harness,
-            "executable": std::env::current_exe()
-                .ok()
-                .map(|path| path.to_string_lossy().into_owned()),
-            "argv": argv,
-            "shell_zero": std::env::var("THALA_FAKE_SHELL_ZERO").unwrap_or_default(),
-        }),
-    )
-    .map_err(invalid_data)
+    serde_json::to_writer(&mut file, &fake_invocation_record(argv, harness)).map_err(invalid_data)
+}
+
+fn fake_invocation_record(argv: &[String], harness: &str) -> Value {
+    let mut record = json!({
+        "harness": harness,
+        "executable": std::env::current_exe()
+            .ok()
+            .map(|path| path.to_string_lossy().into_owned()),
+        "argv": argv,
+        "shell_zero": std::env::var("THALA_FAKE_SHELL_ZERO").unwrap_or_default(),
+    });
+    if harness == "pi" {
+        record.as_object_mut().unwrap().insert(
+            "env".into(),
+            json!(std::env::vars().collect::<BTreeMap<_, _>>()),
+        );
+    }
+    record
 }
 
 fn increment_counter(environment: &str) -> io::Result<()> {

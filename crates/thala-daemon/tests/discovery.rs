@@ -19,13 +19,15 @@ use thala_daemon::agents::{
 };
 use thala_domain::agent::{
     availability_inputs, effective_availability, merge_discovery, merge_quota_observation,
-    quota_after_job, DiscoveryRecord, DiscoverySignalKind, FailureMarker, HarnessCommandKind,
-    HarnessKind, LoginState, QuotaReading, SkillSupport,
+    quota_after_job, ApiEndpointKind, ApiProfileRecord, DiscoveryRecord, DiscoverySignalKind,
+    FailureMarker, HarnessCommandKind, HarnessKind, LoginState, QuotaReading, SkillSupport,
 };
 use thala_domain::authorization::AgentModel;
+use thala_domain::budget::{BudgetUnitKind, Units};
+use thala_domain::ids::Seq;
 use thala_domain::job::{FailureClass, JobOutcome};
 use thala_domain::resource::{decide_availability, AvailabilityDecision, SubscriptionAvailability};
-use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
+use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
 use thala_store::facts::load_runtime_status;
 use thala_store::write::insert_snapshot_if_changed;
 
@@ -121,89 +123,194 @@ fn s11_12_fake_pi_emits_openai_compatible_usage() {
 #[cfg(target_os = "linux")]
 #[test]
 fn s17_1_pi_key_never_in_launch_json_or_sqlite() {
-    use thala_domain::agent::{ApiEndpointKind, ApiProfileRecord};
-    use thala_domain::budget::{BudgetUnitKind, Units};
+    // F-PI7 adapter half only. Credential grants and wrapper delivery remain a required WP8 half.
+    let secret = b"pi-adapter-fixture-secret-bytes";
+    let mut fixture = start_formal_pi_discovery(Some(secret), "http://127.0.0.1:1/v1");
+    assert_eq!(fixture.record.login, LoginState::LoggedIn);
+    assert_eq!(fixture.record.available_models, vec!["fake-gpt"]);
 
+    let invocations = common::discovery::argv_log(&fixture.runtime).unwrap();
+    let pi_invocation = invocations
+        .iter()
+        .find(|entry| entry["harness"] == "pi")
+        .expect("fake pi received its free version command");
+    assert_eq!(pi_invocation["argv"], json!(["--version"]));
+    assert_eq!(
+        pi_invocation["env"]["HOME"],
+        fixture.config.paths.credential_source_home
+    );
+    assert_json_does_not_contain(pi_invocation, secret);
+
+    let status = load_runtime_status(&fixture.connection, 0).unwrap();
+    assert_json_does_not_contain(&status, secret);
+    let database = fs::read(&fixture.config.paths.state_db).unwrap();
+    assert!(!database
+        .windows(secret.len())
+        .any(|window| window == secret));
+    assert_tree_does_not_contain(
+        std::path::Path::new(&fixture.config.paths.runtime_root),
+        secret,
+    );
+    assert_tree_does_not_contain(
+        std::path::Path::new(&fixture.config.paths.state_dir),
+        secret,
+    );
+    assert!(!fixture
+        .core
+        .stderr_diagnostics()
+        .as_bytes()
+        .windows(secret.len())
+        .any(|window| window == secret));
+
+    fixture.core.request_stop().unwrap();
+    assert!(fixture.core.wait().unwrap().success());
+}
+
+#[test]
+fn s11_12_pi_discover_six_fields_no_network() {
+    let endpoint = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    endpoint.set_nonblocking(true).unwrap();
+    let base_url = format!("http://{}/v1", endpoint.local_addr().unwrap());
+
+    for (key, expected_login) in [
+        (
+            Some(b"pi-formal-discovery-key".as_slice()),
+            LoginState::LoggedIn,
+        ),
+        (None, LoginState::LoggedOut),
+    ] {
+        let mut fixture = start_formal_pi_discovery(key, &base_url);
+        assert_eq!(fixture.record.harness, HarnessKind::Pi);
+        assert!(fixture.record.cli_present);
+        assert_eq!(fixture.record.version.as_deref(), Some("pi fake 0.1.0"));
+        assert_eq!(fixture.record.available_models, vec!["fake-gpt"]);
+        assert_eq!(fixture.record.login, expected_login);
+        assert!(!fixture.record.quota_readable);
+        assert_eq!(fixture.record.skill_support, SkillSupport::Unknown);
+        assert!(fixture
+            .record
+            .signals
+            .contains(&DiscoverySignalKind::CliVersion));
+        assert!(!fixture
+            .record
+            .signals
+            .contains(&DiscoverySignalKind::LoginStatus));
+
+        fixture.core.request_stop().unwrap();
+        assert!(fixture.core.wait().unwrap().success());
+    }
+
+    assert!(matches!(
+        endpoint.accept(),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+    ));
+}
+
+struct PiDiscoveryFixture {
+    #[cfg(target_os = "linux")]
+    runtime: TestRuntime,
+    #[cfg(target_os = "linux")]
+    config: thala_daemon::config::DaemonConfig,
+    core: common::core_loop::CoreProcess,
+    #[cfg(target_os = "linux")]
+    connection: thala_store::connection::StoreConnectionReceipt,
+    record: DiscoveryRecord,
+}
+
+fn start_formal_pi_discovery(key: Option<&[u8]>, base_url: &str) -> PiDiscoveryFixture {
     let runtime = TestRuntime::new().unwrap();
     let credential_source = runtime.root.path().join("credential-source");
     fs::create_dir_all(&credential_source).unwrap();
-    let secret = b"pi-fixture-secret-bytes";
-    fs::write(credential_source.join("pi.key"), secret).unwrap();
-    let mut config = common::daemon_config(&runtime).unwrap();
-    config.paths.credential_source_dir = credential_source.to_string_lossy().into_owned();
-    config.api_profiles = vec![ApiProfileRecord {
+    if let Some(key) = key {
+        fs::write(credential_source.join("pi.key"), key).unwrap();
+    }
+
+    let profile = ApiProfileRecord {
         profile: "fixture".into(),
         endpoint: ApiEndpointKind::LiteLlm,
-        base_url: "http://127.0.0.1:1/v1".into(),
+        base_url: base_url.into(),
         models: vec!["fake-gpt".into()],
         key_file: "pi.key".into(),
         unit_kind: BudgetUnitKind::KiloTokens,
         reserve_units_per_job: Units(10),
         budget_version: 1,
-    }];
-    common::initialize_test_store(&config).unwrap();
-
-    let scenario = runtime
-        .write_scenario(&json!({
-            "harness_from_executable": true,
-            "paid_call": false
-        }))
-        .unwrap();
-    let pi_executable = config.harness_executables[&HarnessKind::Pi].clone();
-    let prompt_file = runtime
-        .root
-        .path()
-        .join("runtime/pi-key-fixture/prompt.md")
-        .to_string_lossy()
-        .into_owned();
-    let launch_env = BTreeMap::from([
-        ("THALA_FAKE_AS".into(), "pi".into()),
-        (
-            "THALA_FAKE_SCENARIO".into(),
-            scenario.to_string_lossy().into_owned(),
-        ),
-    ]);
-    let mut launch = launch_record(
-        &runtime,
-        thala_domain::job::LaunchKind::Harness,
-        vec![
-            "--model".into(),
-            "fake-gpt".into(),
-            "--prompt-file".into(),
-            prompt_file,
-        ],
-        launch_env,
-        None,
-    );
-    launch.argv[0] = pi_executable;
-    launch.agent_model = AgentModel {
-        harness: "pi".into(),
-        model: "fake-gpt".into(),
     };
-    let runtime_dir = std::path::Path::new(&config.paths.runtime_root).join("pi-key-fixture");
-    let launch_path = common::write_launch(&runtime_dir, &launch).unwrap();
-
-    let terminal = common::run_wrapper(&launch_path, &config).unwrap();
-
-    assert_eq!(terminal.exit_code, Some(0));
-    assert_eq!(
-        terminal.observed_agent_model,
-        Some(AgentModel {
-            harness: "pi".into(),
-            model: "fake-gpt".into(),
-        })
+    let mut config = common::daemon_config(&runtime).unwrap();
+    config.tick_interval_ms = 10;
+    config.paths.credential_source_dir = credential_source.to_string_lossy().into_owned();
+    config.api_profiles = vec![profile];
+    let scenario = runtime
+        .write_scenario(&json!({"paid_call": false}))
+        .unwrap();
+    common::launch::add_fake_harness_environment(
+        &mut config,
+        runtime.fake_harness_env("pi", &scenario).unwrap(),
     );
-    assert_tree_does_not_contain(&runtime_dir, secret);
 
-    let receipt =
-        thala_store::connection::open_path(std::path::Path::new(&config.paths.state_db)).unwrap();
-    let view = load_runtime_status(&receipt, 0).unwrap();
-    let view_bytes = serde_json::to_vec(&view).unwrap();
-    assert!(!view_bytes
+    let connection = common::launch::open_test_store(&runtime).unwrap();
+    let previous = DiscoveryRecord {
+        harness: HarnessKind::Pi,
+        cli_present: true,
+        version: Some("expired-discovery".into()),
+        available_models: vec!["fake-gpt".into()],
+        login: LoginState::LoggedOut,
+        quota_readable: false,
+        skill_support: SkillSupport::Unknown,
+        signals: Default::default(),
+        observed_unix: 1,
+        login_failure_valid_until_unix: Some(1),
+    };
+    let snapshot = Snapshot::new(
+        SnapshotKind::AgentCapability,
+        Seq(1),
+        SnapshotBody::AgentCapability {
+            available: vec![AgentModel {
+                harness: "pi".into(),
+                model: "fake-gpt".into(),
+            }],
+            discovered: vec![previous],
+        },
+    )
+    .unwrap();
+    thala_store::write::insert_snapshot(&connection, &snapshot).unwrap();
+
+    let mut core =
+        common::core_loop::spawn_core(&runtime, &config, "ri-formal-pi-discovery").unwrap();
+    core.wait_for_runtime_identity().unwrap();
+    assert!(common::poll_until(Duration::from_secs(10), || {
+        thala_store::facts::load_runtime_agent_observations(&connection)
+            .ok()
+            .is_some_and(|(records, _)| {
+                records.iter().any(|record| {
+                    record.harness == HarnessKind::Pi
+                        && record.version.as_deref() == Some("pi fake 0.1.0")
+                })
+            })
+    }));
+    let (records, _) = thala_store::facts::load_runtime_agent_observations(&connection).unwrap();
+    let record = records
+        .into_iter()
+        .find(|record| record.harness == HarnessKind::Pi)
+        .unwrap();
+
+    PiDiscoveryFixture {
+        #[cfg(target_os = "linux")]
+        runtime,
+        #[cfg(target_os = "linux")]
+        config,
+        core,
+        #[cfg(target_os = "linux")]
+        connection,
+        record,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn assert_json_does_not_contain(value: &impl serde::Serialize, secret: &[u8]) {
+    let serialized = serde_json::to_vec(value).unwrap();
+    assert!(!serialized
         .windows(secret.len())
         .any(|window| window == secret));
-    drop(receipt);
-    assert_tree_does_not_contain(std::path::Path::new(&config.paths.state_dir), secret);
 }
 
 #[cfg(target_os = "linux")]
@@ -216,11 +323,14 @@ fn assert_tree_does_not_contain(root: &std::path::Path, secret: &[u8]) {
             if entry_type.is_dir() {
                 pending.push(entry.path());
             } else if entry_type.is_file() {
-                let bytes = fs::read(entry.path()).unwrap();
-                assert!(
-                    !bytes.windows(secret.len()).any(|window| window == secret),
-                    "secret bytes found in runtime or state output"
-                );
+                match fs::read(entry.path()) {
+                    Ok(bytes) => assert!(
+                        !bytes.windows(secret.len()).any(|window| window == secret),
+                        "secret bytes found in runtime or state output"
+                    ),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => panic!("failed to scan runtime or state output: {error}"),
+                }
             }
         }
     }
@@ -981,6 +1091,8 @@ fn s11_12_discovery_pool_is_bounded_and_reuses_its_first_concurrency() {
         runtime.harness_executables.clone(),
         environment.clone(),
         runtime.paths.credential_source_home.clone(),
+        runtime.paths.credential_source_dir.clone(),
+        Vec::new(),
         runtime.paths.state_dir.clone(),
         toolchain_executables.clone(),
         2,
@@ -990,6 +1102,8 @@ fn s11_12_discovery_pool_is_bounded_and_reuses_its_first_concurrency() {
         runtime.harness_executables.clone(),
         environment,
         runtime.paths.credential_source_home.clone(),
+        runtime.paths.credential_source_dir.clone(),
+        Vec::new(),
         runtime.paths.state_dir.clone(),
         toolchain_executables,
         1,
@@ -1305,6 +1419,8 @@ fn s11_12_discovery_repeated_requests_are_coalesced_and_all_waiters_complete() {
             runtime.harness_executables.clone(),
             environment.clone(),
             runtime.paths.credential_source_home.clone(),
+            runtime.paths.credential_source_dir.clone(),
+            Vec::new(),
             runtime.paths.state_dir.clone(),
             toolchain_executables.clone(),
             2,
@@ -1715,6 +1831,8 @@ fn s17_2_missing_cli_unavailable_doctor_other_harness_continues() {
         )
         .unwrap(),
         runtime.paths.credential_source_home.clone(),
+        runtime.paths.credential_source_dir.clone(),
+        config.api_profiles.clone(),
         runtime.paths.state_dir.clone(),
         config.toolchain_executables,
         2,

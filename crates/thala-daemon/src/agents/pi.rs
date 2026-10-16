@@ -67,7 +67,7 @@ pub(super) fn collect(
             .insert(FailureMarker::OutputUnparseable);
         return collected;
     };
-    let Some((model, _usage)) = parse_api_response(&stdout) else {
+    let Some((Some(model), _usage)) = parse_api_response(&stdout) else {
         collected
             .failure_markers
             .insert(FailureMarker::OutputUnparseable);
@@ -89,19 +89,20 @@ pub(super) fn collect(
     collected
 }
 
-/// Parse the response fields shared by discovery tests and the later usage writer.
+/// Parse identity and usage independently. A valid usage observation remains available when the
+/// response omits `model`; C5 still rejects that response as unobservable identity.
 /// Token counts remain unavailable when the response omits or contradicts `total_tokens`.
-pub(crate) fn parse_api_response(bytes: &[u8]) -> Option<(String, Option<(u64, u64)>)> {
+#[allow(clippy::type_complexity)] // Identity and usage are independent optional observations.
+pub(crate) fn parse_api_response(bytes: &[u8]) -> Option<(Option<String>, Option<(u64, u64)>)> {
     let response = serde_json::from_slice::<serde_json::Value>(bytes).ok()?;
     let model = response
         .get("model")
-        .and_then(serde_json::Value::as_str)?
-        .trim();
-    if model.is_empty() {
-        return None;
-    }
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .map(str::to_owned);
     let usage = response.get("usage").and_then(parse_api_usage);
-    Some((model.to_owned(), usage))
+    Some((model, usage))
 }
 
 fn parse_api_usage(usage: &serde_json::Value) -> Option<(u64, u64)> {
@@ -161,8 +162,11 @@ mod tests {
         LoginState,
     };
     use thala_domain::authorization::AgentModel;
-    use thala_domain::budget::{BudgetUnitKind, Units};
-    use thala_domain::job::FailureClass;
+    use thala_domain::budget::{
+        settlement_for, BudgetUnitKind, Units, UsageRecord, UsageSourceKind,
+    };
+    use thala_domain::ids::JobId;
+    use thala_domain::job::{FailureClass, JobRef};
 
     struct VersionRunner(AtomicUsize);
 
@@ -187,7 +191,7 @@ mod tests {
     }
 
     #[test]
-    fn s11_12_pi_discover_six_fields_no_network() {
+    fn pi_adapter_discovers_declared_profile_without_network() {
         let source = tempfile::tempdir().unwrap();
         let key_file = source.path().join("pi.key");
         std::fs::write(&key_file, b"fixture-only-secret").unwrap();
@@ -290,7 +294,7 @@ mod tests {
             .contains(&FailureMarker::OptionIgnored));
         assert_eq!(
             parse_api_response(&std::fs::read(&stdout).unwrap()),
-            Some(("fake-gpt".into(), Some((1200, 300))))
+            Some((Some("fake-gpt".into()), Some((1200, 300))))
         );
 
         let mismatch = run(Some("other-model"));
@@ -312,10 +316,36 @@ mod tests {
     }
 
     #[test]
-    fn c5_pi_response_without_model_is_not_observable() {
+    fn c5_pi_missing_model_keeps_usage_but_identity_is_not_observable() {
         let response =
-            br#"{"usage":{"prompt_tokens":1200,"completion_tokens":300,"total_tokens":1500}}"#;
-        assert!(parse_api_response(response).is_none());
+            br#"{"usage":{"prompt_tokens":250000,"completion_tokens":0,"total_tokens":250000}}"#;
+        let parsed = parse_api_response(response)
+            .expect("valid usage must remain observable when model identity is absent");
+        assert_eq!(parsed.0, None);
+        let (input_tokens, output_tokens) = parsed.1.unwrap();
+        assert_eq!((input_tokens, output_tokens), (250000, 0));
+
+        let usage = UsageRecord {
+            job: JobRef {
+                job: JobId("pi-job".into()),
+                attempt: 1,
+            },
+            agent_model: AgentModel {
+                harness: "pi".into(),
+                model: "fake-gpt".into(),
+            },
+            source: UsageSourceKind::ApiResponse,
+            input_tokens,
+            output_tokens,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            cost_micros: None,
+        };
+        let settlement = settlement_for(BudgetUnitKind::KiloTokens, Units(100), Some(&usage));
+        assert_eq!(settlement.usage, Some(Units(250)));
+        assert_eq!(settlement.settle, Units(100));
+        assert_eq!(settlement.release, Units(0));
+        assert_eq!(settlement.overrun, Units(150));
     }
 
     #[test]
@@ -323,7 +353,7 @@ mod tests {
         let response = br#"{"model":"fake-gpt","usage":{"prompt_tokens":1200,"completion_tokens":300,"total_tokens":1499}}"#;
         let parsed = parse_api_response(response).expect("identity remains observable");
 
-        assert_eq!(parsed.0, "fake-gpt");
+        assert_eq!(parsed.0.as_deref(), Some("fake-gpt"));
         assert_eq!(parsed.1, None);
     }
 

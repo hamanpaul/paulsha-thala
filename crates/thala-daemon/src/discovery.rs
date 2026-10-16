@@ -13,8 +13,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use thala_domain::agent::{
-    DiscoveryRecord, DiscoverySignalKind, FailureMarker, HarnessCommandKind, HarnessKind,
-    LoginState, SkillSupport,
+    ApiProfileRecord, DiscoveryRecord, DiscoverySignalKind, FailureMarker, HarnessCommandKind,
+    HarnessKind, LoginState, SkillSupport,
 };
 use thala_domain::authorization::AgentModel;
 use thala_domain::digest::Digest;
@@ -63,6 +63,8 @@ struct DiscoveryTask {
     executable: Option<String>,
     environment: BTreeMap<String, String>,
     credential_source_home: String,
+    credential_source_dir: String,
+    api_profiles: Vec<ApiProfileRecord>,
     toolchain_executables: BTreeMap<String, String>,
 }
 
@@ -83,11 +85,14 @@ struct DiscoveryPool {
 /// continue its daemon tick while a bounded number of workers run the free commands. The first
 /// request fixes the process-wide worker count; later requests reuse that pool even if their
 /// configured concurrency differs.
+#[allow(clippy::too_many_arguments)] // Keep the existing runner inputs explicit at the queue boundary.
 pub fn queue_discovery(
     tables: Vec<HarnessCommandTable>,
     executables: BTreeMap<HarnessKind, String>,
     environment: BTreeMap<String, String>,
     credential_source_home: String,
+    credential_source_dir: String,
+    api_profiles: Vec<ApiProfileRecord>,
     state_dir: String,
     toolchain_executables: BTreeMap<String, String>,
     concurrency: u32,
@@ -101,6 +106,8 @@ pub fn queue_discovery(
         executables,
         environment,
         credential_source_home,
+        credential_source_dir,
+        api_profiles,
         state_dir,
         toolchain_executables,
         concurrency,
@@ -121,11 +128,14 @@ pub fn queue_discovery(
 /// Queue one discovery pass per harness. When the discovery environment or the worker pool cannot be
 /// built, nothing is queued and the error text is returned, so the caller never mistakes a refused
 /// pass for an empty observation.
+#[allow(clippy::too_many_arguments)] // Queue context mirrors the caller's runtime configuration.
 pub fn try_queue_discovery(
     tables: Vec<HarnessCommandTable>,
     executables: BTreeMap<HarnessKind, String>,
     environment: BTreeMap<String, String>,
     credential_source_home: String,
+    credential_source_dir: String,
+    api_profiles: Vec<ApiProfileRecord>,
     state_dir: String,
     toolchain_executables: BTreeMap<String, String>,
     concurrency: u32,
@@ -167,6 +177,8 @@ pub fn try_queue_discovery(
             table,
             environment: environment.clone(),
             credential_source_home: credential_source_home.clone(),
+            credential_source_dir: credential_source_dir.clone(),
+            api_profiles: api_profiles.clone(),
             toolchain_executables: toolchain_executables.clone(),
         });
     }
@@ -344,16 +356,35 @@ fn run_discovery_task(task: DiscoveryTask) -> DiscoveryRecord {
     let Some(adapter) = adapter_for(task.table.harness, false, &task.table) else {
         return empty_discovery(task.table.harness);
     };
+    let DiscoveryTask {
+        table,
+        executable,
+        environment,
+        credential_source_home,
+        credential_source_dir,
+        api_profiles,
+        toolchain_executables,
+    } = task;
     let runner = ScopedCommandRunner::new(
-        task.table.harness,
-        task.table.executable_env.clone(),
-        task.executable,
-        task.table.commands.values().cloned().collect(),
-        task.environment,
-        task.credential_source_home,
-        task.toolchain_executables,
+        table.harness,
+        table.executable_env.clone(),
+        executable,
+        table.commands.values().cloned().collect(),
+        environment,
+        credential_source_home,
+        toolchain_executables,
     );
-    adapter.discover(&task.table, &runner, None, Path::new(""))
+    let api_profile = if table.harness == HarnessKind::Pi {
+        api_profiles.first()
+    } else {
+        None
+    };
+    adapter.discover(
+        &table,
+        &runner,
+        api_profile,
+        Path::new(&credential_source_dir),
+    )
 }
 
 fn build_discovery_environment(

@@ -71,6 +71,15 @@ impl GhCli {
         let forge_uid = config
             .forge_uid
             .ok_or_else(|| ForgeError::Spawn("forge 子程序需要獨立的 forge UID".to_owned()))?;
+        #[cfg(any(test, feature = "test-support"))]
+        let timeout = config
+            .inherited_env
+            .get("THALA_TEST_FORGE_TIMEOUT_MS")
+            .and_then(|value| value.parse::<u64>().ok())
+            .map(Duration::from_millis)
+            .unwrap_or(FORGE_COMMAND_TIMEOUT);
+        #[cfg(not(any(test, feature = "test-support")))]
+        let timeout = FORGE_COMMAND_TIMEOUT;
         Ok(Self {
             executable: PathBuf::from("gh"),
             token,
@@ -79,7 +88,7 @@ impl GhCli {
             fixture_environment: fake_gh_environment(&config.inherited_env),
             #[cfg(unix)]
             forge_uid: Some(forge_uid),
-            timeout: FORGE_COMMAND_TIMEOUT,
+            timeout,
         })
     }
 
@@ -114,6 +123,11 @@ impl GhCli {
             .env("GH_TOKEN", &self.token)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
         #[cfg(any(test, feature = "test-support"))]
         command.envs(&self.fixture_environment);
         if let Some(path) = &self.path {
@@ -161,32 +175,70 @@ impl GhCli {
         let stdout_reader = thread::spawn(move || read_pipe(stdout));
         let stderr_reader = thread::spawn(move || read_pipe(stderr));
         let deadline = Instant::now() + self.timeout;
-        let status = loop {
-            match child
-                .try_wait()
-                .map_err(|error| ForgeError::Spawn(error.to_string()))?
+        let mut child_status = None;
+        let (stdout_bytes, stderr_bytes) = loop {
+            if child_status.is_none() {
+                if let Some(status) = child
+                    .try_wait()
+                    .map_err(|error| ForgeError::Spawn(error.to_string()))?
+                {
+                    child_status = Some(status);
+                }
+            }
+
+            if child_status.is_some() && stdout_reader.is_finished() && stderr_reader.is_finished()
             {
-                Some(status) => break status,
-                None if Instant::now() >= deadline => {
+                let stdout = join_pipe(stdout_reader)?;
+                let stderr = join_pipe(stderr_reader)?;
+                break (stdout, stderr);
+            }
+
+            if Instant::now() >= deadline {
+                if child_status.is_none() {
                     let _ = child.kill();
                     let _ = child.wait();
-                    // Do not join these readers on the timeout path. A misbehaving `gh` may
-                    // have left a descendant holding a pipe open; joining it would turn the
-                    // configured deadline back into an unbounded main-loop wait. The direct
-                    // child has been reaped above, and the detached readers own only their
-                    // respective pipes.
-                    drop(stdout_reader);
-                    drop(stderr_reader);
-                    return Err(ForgeError::Timeout);
                 }
-                None => thread::sleep(Duration::from_millis(10)),
+                reap_descendants(&child);
+                drop(stdout_reader);
+                drop(stderr_reader);
+                return Err(ForgeError::Timeout);
             }
+
+            thread::sleep(Duration::from_millis(10));
         };
         Ok(std::process::Output {
-            status,
-            stdout: join_pipe(stdout_reader)?,
-            stderr: join_pipe(stderr_reader)?,
+            status: child_status.expect("child status must be set"),
+            stdout: stdout_bytes,
+            stderr: stderr_bytes,
         })
+    }
+}
+
+fn reap_descendants(child: &std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id();
+        let _ = std::process::Command::new("/bin/kill")
+            .args(["-s", "KILL", "--", &format!("-{pid}")])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .or_else(|_| {
+                std::process::Command::new("kill")
+                    .args(["-s", "KILL", "--", &format!("-{pid}")])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+            });
+    }
+    #[cfg(windows)]
+    {
+        let pid = child.id();
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
     }
 }
 
@@ -757,21 +809,31 @@ fn parse_gh_response(
         404 => ForgeResponseKind::NotFound,
         _ => ForgeResponseKind::Transport,
     };
-    let body = if matches!(response, ForgeResponseKind::Fresh) {
-        parse_snapshot_body(key, body).ok()
+    let (response, etag, body) = if matches!(response, ForgeResponseKind::Fresh) {
+        match parse_snapshot_body(key, body) {
+            Ok(snapshot_body) => (ForgeResponseKind::Fresh, etag, Some(snapshot_body)),
+            Err(_) => (ForgeResponseKind::Malformed, None, None),
+        }
     } else {
-        None
-    };
-    let response = if matches!(response, ForgeResponseKind::Fresh) && body.is_none() {
-        ForgeResponseKind::Malformed
-    } else {
-        response
+        (response, etag, None)
     };
     Ok(ForgeFetchRecord {
         response,
         etag,
         body,
     })
+}
+
+fn pr_number_from_key(key: &ForgeObjectKey) -> Result<u64, ForgeError> {
+    let Some(value) = key.0.strip_prefix("pr:") else {
+        return Err(ForgeError::Spawn("未知的 forge 物件 key".into()));
+    };
+    let Some((_repo, number)) = value.rsplit_once('#') else {
+        return Err(ForgeError::Spawn("PR forge key 缺少號碼".into()));
+    };
+    number
+        .parse::<u64>()
+        .map_err(|_| ForgeError::Spawn("PR forge key 號碼不合法".into()))
 }
 
 fn parse_snapshot_body(key: &ForgeObjectKey, body: &str) -> Result<SnapshotBody, ForgeError> {
@@ -783,10 +845,16 @@ fn parse_snapshot_body(key: &ForgeObjectKey, body: &str) -> Result<SnapshotBody,
             healthy: true,
         });
     }
+    let expected_number = pr_number_from_key(key)?;
     let number = value
         .get("number")
         .and_then(serde_json::Value::as_u64)
         .ok_or_else(|| ForgeError::Spawn("PR JSON 缺少 number".into()))?;
+    if number != expected_number {
+        return Err(ForgeError::Spawn(format!(
+            "PR JSON number ({number}) 與請求 key ({expected_number}) 不符"
+        )));
+    }
     let head = value
         .pointer("/head/sha")
         .and_then(serde_json::Value::as_str)
@@ -829,7 +897,6 @@ mod tests {
     use crate::config::DaemonConfig;
     use crate::config::ForgeAccessRecord;
 
-    #[cfg(unix)]
     use super::parse_gh_response;
     #[cfg(unix)]
     use super::service_configured_pending;
@@ -935,9 +1002,26 @@ mod tests {
         .unwrap();
     }
 
+    #[cfg(unix)]
+    static TEST_BACKGROUND_WORKER: Mutex<()> = Mutex::new(());
+
+    #[cfg(unix)]
+    fn reset_test_worker() -> std::sync::MutexGuard<'static, ()> {
+        let guard = TEST_BACKGROUND_WORKER.lock().unwrap();
+        if let Some(workers) = super::FORGE_WORKER.get() {
+            if let Ok(mut worker) = workers.lock() {
+                if let Some(handle) = worker.take() {
+                    let _ = handle.join();
+                }
+            }
+        }
+        guard
+    }
+
     #[test]
     #[cfg(unix)]
     fn x8_background_worker_drains_before_the_next_release_step() {
+        let _worker_guard = reset_test_worker();
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         use std::time::{Duration, Instant};
         let directory = tempfile::tempdir().unwrap();
@@ -1010,6 +1094,82 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn x8_parent_exited_descendant_holding_pipes_times_out_and_drains() {
+        let _worker_guard = reset_test_worker();
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::time::{Duration, Instant};
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("state.db");
+        std::fs::File::create(&database).unwrap();
+        let connection = thala_store::connection::open_path(&database).unwrap();
+        request(&connection, "pr:example/thala#42");
+        let token = directory.path().join("forge");
+        std::fs::create_dir(&token).unwrap();
+        std::fs::write(token.join("token"), "fixture-token").unwrap();
+        let started = directory.path().join("started");
+        let script = directory.path().join("gh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf 'call\\n' >> '{}'\n/bin/sleep 30 &\nprintf 'HTTP/1.1 200 OK\\r\\n\\r\\n{{\"number\":42,\"head\":{{\"sha\":\"head\"}},\"state\":\"open\"}}'\nexit 0\n",
+                started.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut config = configured_daemon(directory.path());
+        config.paths.state_db = database.to_string_lossy().into_owned();
+        config.paths.state_dir = directory.path().to_string_lossy().into_owned();
+        config.inherited_env.insert(
+            "PATH".into(),
+            directory.path().to_string_lossy().into_owned(),
+        );
+        config
+            .inherited_env
+            .insert("THALA_TEST_FORGE_TIMEOUT_MS".into(), "100".into());
+        let owner = std::fs::metadata(directory.path()).unwrap();
+        config.forge_uid = Some((owner.uid(), owner.gid()));
+        config.forge.as_mut().unwrap().periodic_secs = 0;
+
+        super::tick_background(&config).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !started.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "background worker did not start gh"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        thala_store::write::set_dispatch_gate(
+            &connection,
+            thala_domain::release::DispatchGateReason::ReleaseSwitch,
+            "release",
+            "pause forge before backup",
+            true,
+        )
+        .unwrap();
+
+        let drain_start = Instant::now();
+        super::tick_background(&config).unwrap();
+        let drain_elapsed = drain_start.elapsed();
+        assert!(
+            drain_elapsed < Duration::from_secs(5),
+            "ReleaseSwitch drain took {drain_elapsed:?}, exceeding upper bound"
+        );
+
+        let etag = thala_store::facts::load_forge_etag(
+            &connection,
+            &ForgeObjectKey("pr:example/thala#42".into()),
+        )
+        .unwrap();
+        if let Some(record) = etag {
+            assert_eq!(record.last_response, ForgeResponseKind::Transport);
+        }
     }
 
     #[test]
@@ -2139,6 +2299,108 @@ mod tests {
             include_str!("monitor/m4/forge.rs"),
             include_str!("monitor/m4/release.rs"),
         ]
+    }
+
+    #[test]
+    fn x8_mismatched_pr_number_recorded_as_malformed_and_does_not_pollute_claims() {
+        use thala_domain::git_operation::{GitOperation, GitOperationKind, GitOperationResult};
+        use thala_domain::ids::OperationId;
+        use thala_domain::snapshot::SnapshotKind;
+
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        for (name, pr_num) in [("claim-42", 42), ("claim-43", 43)] {
+            let mut facts = ClaimFactsBuilder::new(name).build();
+            if name == "claim-43" {
+                facts.snapshots = facts
+                    .snapshots
+                    .into_iter()
+                    .map(|(kind, snapshot)| {
+                        (
+                            kind,
+                            thala_domain::snapshot::Snapshot::new(
+                                kind,
+                                Seq(snapshot.observed_seq.0 + 100),
+                                snapshot.body,
+                            )
+                            .unwrap(),
+                        )
+                    })
+                    .collect();
+            }
+            facts.git_operations.push(GitOperation {
+                id: OperationId::from(format!("pr-{name}")),
+                claim: facts.claim.id.clone(),
+                kind: GitOperationKind::CreatePullRequest,
+                expected_source: None,
+                expected_target: None,
+                strategy: None,
+                expected_result: None,
+                ship_candidate: None,
+                candidate: None,
+                child_candidate: None,
+                requested_seq: Seq(1),
+                result: Some(GitOperationResult::Succeeded {
+                    receipt: None,
+                    ship_candidate: None,
+                    pr_number: Some(pr_num),
+                    resync: None,
+                    archive: None,
+                    completed_seq: Seq(2),
+                }),
+            });
+            write_claim_facts_fixture(&connection, &facts).unwrap();
+        }
+
+        let key_42 = ForgeObjectKey("pr:example/thala#42".into());
+        let key_43 = ForgeObjectKey("pr:example/thala#43".into());
+        request(&connection, &key_42.0);
+
+        let raw_mismatched = b"HTTP/1.1 200 OK\r\nETag: \"etag-43\"\r\n\r\n{\"number\":43,\"head\":{\"sha\":\"head43\"},\"state\":\"open\"}";
+        let parsed = parse_gh_response(&key_42, raw_mismatched, true).unwrap();
+        assert_eq!(
+            parsed.response,
+            ForgeResponseKind::Malformed,
+            "response with mismatched PR number must be classified as Malformed"
+        );
+        assert_eq!(parsed.etag, None, "mismatched ETag must not be adopted");
+        assert_eq!(parsed.body, None, "mismatched body must be discarded");
+
+        let port = ScriptedForgePort::new([parsed]);
+        service_pending(&connection, &access(5), 10, &port).unwrap();
+
+        let facts_42 =
+            thala_store::facts::load_claim_facts(&connection, &"claim-42".into()).unwrap();
+        assert!(
+            !facts_42.snapshots.contains_key(&SnapshotKind::PullRequest),
+            "claim-42 must not receive an observation when the response was malformed"
+        );
+        let facts_43 =
+            thala_store::facts::load_claim_facts(&connection, &"claim-43".into()).unwrap();
+        assert!(
+            !facts_43.snapshots.contains_key(&SnapshotKind::PullRequest),
+            "claim-43 must not be polluted by mismatched observation from claim-42 request"
+        );
+
+        let etag_42 = thala_store::facts::load_forge_etag(&connection, &key_42)
+            .unwrap()
+            .unwrap();
+        assert_eq!(etag_42.last_response, ForgeResponseKind::Malformed);
+        assert_eq!(etag_42.etag, None, "key_42 must not adopt etag-43");
+        assert!(
+            thala_store::facts::load_forge_etag(&connection, &key_43)
+                .unwrap()
+                .is_none(),
+            "key_43 must have no etag record created"
+        );
+
+        let count: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM snapshots WHERE kind = 'pull_request'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0, "no PR snapshot should be saved for mismatched PR");
     }
 
     fn monitor_references_forge(source: &str) -> bool {

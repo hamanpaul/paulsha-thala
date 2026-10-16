@@ -280,14 +280,14 @@ fn run_daemon() -> io::Result<()> {
     thala_daemon::platform::unix::install_daemon_shutdown_handlers(&ready_cleanup_path)?;
     #[cfg(windows)]
     thala_daemon::platform::windows::install_daemon_shutdown_handler(&ready_cleanup_path)?;
-    thala_daemon::volume::check_identity()?;
-    thala_daemon::layout::ensure_missing()?;
+    let volume_verdict = thala_daemon::volume::check_identity(&config)?;
+    thala_daemon::layout::ensure_missing(&config)?;
     let (trust_mode, isolation_ready) = trust_mode(&config);
     if trust_mode == TrustMode::Observe {
         eprintln!("{} warn 多 UID 未啟用，未派工", unix_now());
     }
     check_database_ownership(&config, trust_mode)?;
-    thala_daemon::db::open_or_init()?;
+    thala_daemon::db::open_or_init(&config, &config_path, &volume_verdict)?;
     let schema_range = thala_daemon::cli::current_schema_range();
     let connection = thala_store::connection::open_checked(
         Path::new(&config.paths.state_db),
@@ -2031,7 +2031,8 @@ fn spawn_core(
     let test_core = std::env::var_os("THALA_TEST_CORE_STUB_EXECUTABLE").map(PathBuf::from);
     #[cfg(not(feature = "test-support"))]
     let test_core: Option<PathBuf> = None;
-    let mut command = Command::new(test_core.as_ref().unwrap_or(&production_core));
+    let executable = test_core.as_ref().unwrap_or(&production_core).clone();
+    let mut command = Command::new(&executable);
     command.env_clear();
     if test_core.is_some() {
         command.args(["--exact", "c8_core_lock_stub_process_child", "--nocapture"]);
@@ -2083,7 +2084,16 @@ fn spawn_core(
     }
     // The real Core publishes core-runtime.json itself after it takes core.lock; the daemon only
     // reads that identity (m3-wp10-int-rulings (b)). Test Core stubs publish their own file too.
-    command.spawn()
+    command.spawn().map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            io::Error::new(
+                error.kind(),
+                format!("Core executable does not exist: {}", executable.display()),
+            )
+        } else {
+            error
+        }
+    })
 }
 
 fn wait_for_monitor(

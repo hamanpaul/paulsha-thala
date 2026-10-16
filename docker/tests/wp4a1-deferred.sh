@@ -14,6 +14,7 @@ repo_root="$(cd -- "$script_dir/../.." && pwd)"
 declare -a passed=() deferred=() volumes=()
 active_container=""
 state_volume="" git_volume="" claim_volume="" releases_volume=""
+repo_volume=""
 
 mark_passed() { passed+=("$1"); }
 mark_deferred() {
@@ -40,6 +41,7 @@ new_volumes() {
   cleanup_runtime
   if ((${#volumes[@]})); then docker volume rm "${volumes[@]}" >/dev/null; fi
   volumes=()
+  repo_volume=""
   for suffix in state git claim releases; do
     name="${prefix}-${suffix}-$$"
     docker volume create "$name" >/dev/null
@@ -70,60 +72,83 @@ if sys.argv[2] == 'yes':
         'THALA_FAKE_CHILD_SETSID': '1',
         'THALA_FAKE_DESCENDANT_READY': '/dev/shm/wp4a1-child.pid',
     })
-path.write_text(json.dumps(config, indent=2, sort_keys=True) + '\n')
+config['repo_dir'] = '/repo'
+  path.write_text(json.dumps(config, indent=2, sort_keys=True) + '\n')
 PY
 }
 
-prepare_initialized_volumes() {
-  local image="$1" config_dir="$2" created_unix
-  fixture_volume_set_key="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
-  created_unix="$(date +%s)"
-  docker run --rm -i --network none \
+builtin_mount_for_image() {
+  local image="$1"
+  case "$image" in
+    "$release_image")
+      [[ -n "${WP4A2_RELEASE_BUILTIN_DIR:-}" ]] &&
+        printf '%s\n' "type=bind,src=$WP4A2_RELEASE_BUILTIN_DIR,dst=/opt/thala/builtin-release,readonly"
+      ;;
+    "$test_image")
+      [[ -n "${WP4A2_TEST_BUILTIN_DIR:-}" ]] &&
+        printf '%s\n' "type=bind,src=$WP4A2_TEST_BUILTIN_DIR,dst=/opt/thala/builtin-release,readonly"
+      ;;
+  esac
+}
+
+run_daemon_once() {
+  local image="$1" runtime_id="$2" crash_point="${3:-}" config_directory="${4:-}" builtin_mount
+  local -a builtin_args=()
+  local -a crash_args=()
+  local -a repo_args=() config_args=()
+  builtin_mount="$(builtin_mount_for_image "$image")"
+  if [[ -n "$builtin_mount" ]]; then builtin_args=(--mount "$builtin_mount"); fi
+  if [[ -n "$crash_point" ]]; then crash_args=(--env "THALA_CRASH_POINT=$crash_point"); fi
+  if [[ -n "$repo_volume" ]]; then repo_args=(--mount "type=volume,src=$repo_volume,dst=/repo"); fi
+  if [[ -n "$config_directory" ]]; then
+    config_args=(--mount "type=bind,src=$config_directory,dst=/etc/thala,readonly" --env THALA_CONFIG=/etc/thala/daemon.json)
+  else
+    config_args=(--env THALA_CONFIG=/opt/thala/daemon.default.json)
+  fi
+  docker run --rm --network none --read-only \
+    --security-opt=no-new-privileges --cap-drop=ALL \
+    --cap-add=DAC_OVERRIDE --cap-add=SETUID --cap-add=SETGID \
+    --cap-add=CHOWN --cap-add=FOWNER --cap-add=KILL \
+    --tmpfs /run/thala:rw,nosuid,nodev,mode=0755 \
+    --tmpfs /tmp:rw,nosuid,nodev,mode=1777 \
     --mount "type=volume,src=$state_volume,dst=/state" \
     --mount "type=volume,src=$git_volume,dst=/git" \
     --mount "type=volume,src=$claim_volume,dst=/claim" \
     --mount "type=volume,src=$releases_volume,dst=/releases" \
-    --env "THALA_FIXTURE_VOLUME_SET_KEY=$fixture_volume_set_key" \
-    --env "THALA_FIXTURE_CREATED_UNIX=$created_unix" \
-    --entrypoint python3 "$image" - <<'PY'
-import json
-import os
-from pathlib import Path
-
-record = {
-    "key": os.environ["THALA_FIXTURE_VOLUME_SET_KEY"],
-    "state": "initializing",
-    "created_unix": int(os.environ["THALA_FIXTURE_CREATED_UNIX"]),
+    "${repo_args[@]}" \
+    "${builtin_args[@]}" \
+    "${config_args[@]}" \
+    --env "THALA_RUNTIME_INSTANCE_ID=$runtime_id" \
+    "${crash_args[@]}" \
+    --entrypoint /opt/thala/bin/thala-daemon "$image"
 }
-for name in ("state", "git", "claim", "releases"):
-    root = Path("/") / name
-    root.mkdir(parents=True, exist_ok=True)
-    if name == "state":
-        os.chown(root, 23003, 23003)
-        root.chmod(0o700)
-    else:
-        os.chown(root, 0, 0)
-        root.chmod(0o755)
-    path = root / "volume-set.json"
-    temporary = root / "volume-set.json.tmp"
-    temporary.write_text(json.dumps(record, sort_keys=True) + "\n")
-    temporary.chmod(0o600 if name == "state" else 0o644)
-    if name == "state":
-        os.chown(temporary, 23003, 23003)
-    os.replace(temporary, path)
-PY
-  docker run --rm --network none --user 23003:23003 \
-    --mount "type=volume,src=$state_volume,dst=/state" \
-    --mount "type=bind,src=$config_dir,dst=/etc/thala,readonly" \
-    --env THALA_CONFIG=/etc/thala/daemon.json \
-    --entrypoint /opt/thala/bin/thala-core "$image" \
-    --init --volume-set-key "$fixture_volume_set_key"
+
+volume_tree_digest() {
+  local image="$1" volume="$2" mountpoint="$3"
+  docker run --rm --network none --mount "type=volume,src=$volume,dst=$mountpoint,readonly" \
+    --entrypoint python3 "$image" -c 'import hashlib,pathlib,sys
+root=pathlib.Path(sys.argv[1]); digest=hashlib.sha256()
+for path in sorted(root.rglob("*")):
+    relative=path.relative_to(root).as_posix().encode()
+    digest.update(len(relative).to_bytes(4,"big")); digest.update(relative)
+    if path.is_file():
+        data=path.read_bytes(); digest.update(len(data).to_bytes(8,"big")); digest.update(data)
+    elif path.is_symlink(): digest.update(path.readlink().as_posix().encode())
+print(digest.hexdigest())' "$mountpoint"
+}
+
+prepare_initialized_volumes() {
+  # WP4a-2 owns bootstrap now: never pre-create markers or the database here.
+  : "$1" "$2"
 }
 
 init_repo() {
-  docker run --rm --network none --mount "type=volume,src=$git_volume,dst=/git" \
+  repo_volume="${git_volume}-repo"
+  docker volume create "$repo_volume" >/dev/null
+  volumes+=("$repo_volume")
+  docker run --rm --network none --mount "type=volume,src=$repo_volume,dst=/repo" \
     --entrypoint /bin/sh "$release_image" -ec \
-    'mkdir -p /git/repo; chown -R 23003:23003 /git/repo; runuser -u thala-core -- sh -ec "git -C /git/repo init -q; mkdir -p /git/repo/.git/worktrees /git/repo/.git/logs"'
+    'chown -R 23003:23003 /repo; runuser -u thala-core -- sh -ec "git -C /repo init -q; mkdir -p /repo/.git/worktrees /repo/.git/logs"'
 }
 
 seed_claim_fixture() {
@@ -135,7 +160,22 @@ seed_claim_fixture() {
 }
 
 start_runtime() {
-  local name="$1" image="$2" config_dir="$3" credentials_dir="$4" network="${5:-none}"
+  local name="$1" image="$2" config_dir="$3" credentials_dir="$4" network="${5:-none}" builtin_dir
+  local -a builtin_mount=()
+  local -a repo_mount=()
+  if [[ "$image" == "$release_image" && -n "${WP4A2_RELEASE_BUILTIN_DIR:-}" ]]; then
+    builtin_dir="$WP4A2_RELEASE_BUILTIN_DIR"
+  elif [[ "$image" == "$test_image" && -n "${WP4A2_TEST_BUILTIN_DIR:-}" ]]; then
+    builtin_dir="$WP4A2_TEST_BUILTIN_DIR"
+  else
+    builtin_dir=""
+  fi
+  if [[ -n "$builtin_dir" ]]; then
+    builtin_mount=(--mount "type=bind,src=$builtin_dir,dst=/opt/thala/builtin-release,readonly")
+  fi
+  if [[ -n "$repo_volume" ]]; then
+    repo_mount=(--mount "type=volume,src=$repo_volume,dst=/repo")
+  fi
   cleanup_runtime
   active_container="$name"
   docker run -d --name "$name" --network "$network" --read-only \
@@ -148,8 +188,10 @@ start_runtime() {
     --mount "type=volume,src=$git_volume,dst=/git" \
     --mount "type=volume,src=$claim_volume,dst=/claim" \
     --mount "type=volume,src=$releases_volume,dst=/releases" \
+    "${repo_mount[@]}" \
     --mount "type=bind,src=$config_dir,dst=/etc/thala,readonly" \
     --mount "type=bind,src=$credentials_dir,dst=/run/thala-cred-src,readonly" \
+    "${builtin_mount[@]}" \
     --env THALA_CONFIG=/etc/thala/daemon.json "$image" >/dev/null
 }
 
@@ -469,8 +511,10 @@ mark_passed F-C8C5
 cleanup_runtime
 
 if [[ "${WP4A2_READY:-0}" == 1 ]]; then
-  # Container half of F-C8C3: recreate a fresh PID namespace and force its
-  # first child to reuse PID 2 while preserving the old process identity.
+  # Container half of F-C8C3: the new PID namespace reuses PID 2, then the
+  # product's Unix process probe must classify the old runtime as ForeignProcess.
+  process_probe="${WP4A2_PROCESS_PROBE:?wp4a2.sh must build the production process-probe helper}"
+  [[ -x "$process_probe" ]] || { echo 'production process-probe helper was not built' >&2; exit 1; }
   new_volumes wp4a1-c8c3
   c8c3_script="$work_dir/wp4a1-c8c3.py"
   cat > "$c8c3_script" <<'PY'
@@ -487,6 +531,8 @@ if mode == 'new':
     time.sleep(0.05)
 pid = os.fork()
 if pid == 0:
+    if mode == 'old':
+        os.setsid()
     os.execl('/bin/sleep', 'sleep', '600')
 stat = pathlib.Path(f'/proc/{pid}/stat').read_text()
 fields = stat[stat.rfind(')') + 2:].split()
@@ -522,9 +568,13 @@ PY
     --security-opt=no-new-privileges --cap-drop=ALL \
     --mount "type=volume,src=$claim_volume,dst=/claim" \
     --mount "type=bind,src=$c8c3_script,dst=/tmp/wp4a1-c8c3.py,readonly" \
+    --mount "type=bind,src=$process_probe,dst=/tmp/wp4a2-process-probe,readonly" \
     --entrypoint python3 "$release_image" /tmp/wp4a1-c8c3.py new >/dev/null
   active_container="thala-wp4a1-c8c3-new-$$"
   wait_for_container_log "$active_container" 'F-C8C3 reused PID 2 with a new process start time'
+  read -r c8c3_pid c8c3_start <<<"$(docker exec "$active_container" python3 -c 'import json,pathlib; record=json.loads(pathlib.Path("/claim/c8c3-process.json").read_text()); print(record["pid"],record["start_time"])')"
+  [[ "$c8c3_pid" == 2 ]] || { echo "F-C8C3 expected reused PID 2, got $c8c3_pid" >&2; exit 1; }
+  docker exec "$active_container" /tmp/wp4a2-process-probe "$c8c3_pid" "$c8c3_start"
   mark_passed 'F-C8C3 container half'
   cleanup_runtime
 else
@@ -618,6 +668,215 @@ else
 fi
 
 if [[ "${WP4A2_READY:-0}" == 1 ]]; then
+  # F-VOL1: an empty state volume must not be paired with a marked old claim volume.
+  new_volumes wp4a2-vol1
+  old_key="11111111111111111111111111111111"
+  docker run --rm --network none \
+    --mount "type=volume,src=$claim_volume,dst=/claim" \
+    --entrypoint python3 "$release_image" -c 'import json,pathlib,sys
+path=pathlib.Path("/claim/volume-set.json")
+path.write_text(json.dumps({"format_version":1,"key":sys.argv[1],"state":"complete","created_unix":1},sort_keys=True)+"\n")
+path.chmod(0o644)' "$old_key"
+  if fvol1_output="$(run_daemon_once "$release_image" ci-wp4a2-vol1 2>&1)"; then
+    echo 'F-VOL1 expected a volume-set mismatch refusal' >&2
+    exit 1
+  fi
+  [[ "$fvol1_output" == *'/state'* && "$fvol1_output" == *'/claim'* ]] || {
+    printf '%s\n' "$fvol1_output" >&2
+    echo 'F-VOL1 refusal did not identify both /state and /claim' >&2
+    exit 1
+  }
+  docker run --rm --network none --mount "type=volume,src=$state_volume,dst=/state" \
+    --entrypoint /bin/sh "$release_image" -ec 'test ! -e /state/state.db'
+  mark_passed F-VOL1
+
+  # F-VOL3 and the complete F-INIT3 topology: real daemon, Core, and thala-init
+  # start over genuinely fresh volumes and must finish bootstrap before ready.
+  new_volumes wp4a2-vol3
+  empty_credentials="$work_dir/wp4a2-vol3-credentials"
+  config_dir="$work_dir/wp4a2-vol3-config"
+  mkdir -p "$empty_credentials"
+  prepare_config "$release_image" "$config_dir" no
+  init_repo
+  start_runtime "thala-wp4a2-vol3-$$" "$release_image" "$config_dir" "$empty_credentials"
+  runtime_name="$active_container"
+  wait_ready "$runtime_name"
+  docker exec -i "$runtime_name" python3 - <<'PY'
+import json
+import pathlib
+import sqlite3
+import stat
+
+roots = [pathlib.Path('/state'), pathlib.Path('/git'), pathlib.Path('/claim'), pathlib.Path('/releases')]
+records = [json.loads((root / 'volume-set.json').read_text()) for root in roots]
+assert all(record['state'] == 'complete' for record in records), records
+assert len({record['key'] for record in records}) == 1, records
+db_path = pathlib.Path('/state/state.db')
+mode = stat.S_IMODE(db_path.stat().st_mode)
+assert (db_path.stat().st_uid, mode) == (23003, 0o600), (db_path.stat().st_uid, oct(mode))
+db = sqlite3.connect(db_path)
+assert db.execute('PRAGMA user_version').fetchone()[0] == 5
+for table in ('schema_compat', 'dispatch_gates', 'volume_identity', 'release_records', 'image_builtin_releases', 'image_adoptions'):
+    count = db.execute(f'SELECT count(*) FROM {table}').fetchone()[0]
+    assert count == 1, (table, count)
+assert db.execute("SELECT count(*) FROM dispatch_gates WHERE reason='intake_closed' AND closed_seq IS NULL").fetchone()[0] == 1
+assert db.execute('SELECT count(*) FROM volume_identity').fetchone()[0] == 1
+db.close()
+print('F-VOL3: schema 5, identity, IntakeClosed, release seed, and Core UID ownership verified')
+PY
+  read -r init_pid init_ppid daemon daemon_ppid core core_ppid pid1_comm <<<"$(process_snapshot "$runtime_name")"
+  [[ "$init_pid" =~ ^[0-9]+$ && "$daemon" =~ ^[0-9]+$ && "$core" =~ ^[0-9]+$ ]] || {
+    echo "F-INIT3 topology missing process: init=$init_pid daemon=$daemon core=$core" >&2
+    exit 1
+  }
+  [[ "$pid1_comm" == tini && "$init_ppid" == 1 && "$daemon_ppid" == "$init_pid" && "$core_ppid" == "$daemon" ]] || {
+    echo "F-INIT3 topology mismatch: PID1=$pid1_comm init=$init_pid/$init_ppid daemon=$daemon/$daemon_ppid core=$core/$core_ppid" >&2
+    exit 1
+  }
+  mark_passed 'F-INIT3 complete topology with DB initialization'
+  mark_passed F-VOL3
+  cleanup_runtime
+
+  # F-VOL3's mismatched partial set: three complete peer markers cannot initialize
+  # a fresh empty /state volume.
+  new_volumes wp4a2-vol3-partial
+  docker run --rm --network none \
+    --mount "type=volume,src=$git_volume,dst=/git" \
+    --mount "type=volume,src=$claim_volume,dst=/claim" \
+    --mount "type=volume,src=$releases_volume,dst=/releases" \
+    --entrypoint python3 "$release_image" -c 'import json,pathlib
+record={"format_version":1,"key":"22222222222222222222222222222222","state":"complete","created_unix":1}
+for name in ("git","claim","releases"):
+    path=pathlib.Path("/")/name/"volume-set.json"
+    path.write_text(json.dumps(record,sort_keys=True)+"\n")
+    path.chmod(0o644)'
+  if partial_output="$(run_daemon_once "$release_image" ci-wp4a2-vol3-partial 2>&1)"; then
+    echo 'F-VOL3 expected incomplete complete-marked volume set refusal' >&2
+    exit 1
+  fi
+  [[ "$partial_output" == *'/state'* && "$partial_output" == *'/claim'* ]] || {
+    printf '%s\n' "$partial_output" >&2
+    echo 'F-VOL3 partial-volume refusal did not identify the missing and existing volume' >&2
+    exit 1
+  }
+  docker run --rm --network none --mount "type=volume,src=$state_volume,dst=/state" \
+    --entrypoint /bin/sh "$release_image" -ec 'test ! -e /state/state.db'
+  cleanup_runtime
+
+  # F-VOL4: CoreInitBeforeCommit aborts its migration+seed transaction; a retry
+  # from ResumeInit must converge exactly once with the intake gate still closed.
+  new_volumes wp4a2-vol4
+  empty_credentials="$work_dir/wp4a2-vol4-credentials"
+  config_dir="$work_dir/wp4a2-vol4-config"
+  mkdir -p "$empty_credentials"
+  prepare_config "$test_image" "$config_dir" no
+  init_repo
+  if fvol4_output="$(run_daemon_once "$test_image" ci-wp4a2-vol4 "core_init_before_commit" "$config_dir" 2>&1)"; then
+    echo 'F-VOL4 expected CoreInitBeforeCommit to abort the test-support Core' >&2
+    exit 1
+  fi
+  [[ "$fvol4_output" == *'Core --init failed'* || "$fvol4_output" == *'Aborted'* ]] || {
+    printf '%s\n' "$fvol4_output" >&2
+    echo 'F-VOL4 Core failed for a reason other than the test crash point' >&2
+    exit 1
+  }
+  docker run --rm --network none --mount "type=volume,src=$state_volume,dst=/state" \
+    --entrypoint python3 "$test_image" -c 'import pathlib,sqlite3
+db_path=pathlib.Path("/state/state.db")
+assert db_path.is_file(), "Core did not create the pre-migration database file"
+db=sqlite3.connect(db_path)
+assert db.execute("PRAGMA user_version").fetchone()[0] == 0
+assert db.execute("SELECT count(*) FROM sqlite_master WHERE type=\"table\"").fetchone()[0] == 0
+db.close()'
+  for volume_mount in "$state_volume:/state" "$git_volume:/git" "$claim_volume:/claim" "$releases_volume:/releases"; do
+    volume="${volume_mount%%:*}"
+    mountpoint="${volume_mount#*:}"
+    docker run --rm --network none --mount "type=volume,src=$volume,dst=$mountpoint" \
+      --entrypoint python3 "$test_image" -c 'import json,pathlib,sys
+record=json.loads(pathlib.Path(sys.argv[1]).read_text()); assert record["state"] == "initializing", record' \
+      "$mountpoint/volume-set.json"
+  done
+  start_runtime "thala-wp4a2-vol4-$$" "$test_image" "$config_dir" "$empty_credentials"
+  runtime_name="$active_container"
+  wait_ready "$runtime_name"
+  docker exec "$runtime_name" python3 -c 'import sqlite3
+db=sqlite3.connect("/state/state.db")
+assert db.execute("PRAGMA user_version").fetchone()[0] == 5
+assert db.execute("SELECT count(*) FROM dispatch_gates WHERE reason=\"intake_closed\" AND closed_seq IS NULL").fetchone()[0] == 1
+assert db.execute("SELECT count(*) FROM volume_identity").fetchone()[0] == 1
+for table in ("release_records","image_builtin_releases","image_adoptions"):
+    assert db.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 1, table
+print("F-VOL4: retry committed schema 5, identity, and one copy of each seed row")'
+  mark_passed 'F-VOL4 CoreInitBeforeCommit container retry'
+  cleanup_runtime
+
+  # F-VOL5: complete one real fake-harness job, remove state.db, then verify
+  # startup refuses without rebuilding the DB or changing /claim and /git bytes.
+  new_volumes wp4a2-vol5
+  fixture_dir="$work_dir/wp4a2-vol5-fixtures"
+  config_dir="$work_dir/wp4a2-vol5-config"
+  credentials_dir="$work_dir/wp4a2-vol5-credentials"
+  mkdir -p "$fixture_dir" "$credentials_dir"
+  cp "$repo_root/docker/tests/fixtures/wp4a1-init2-submit.json" "$fixture_dir/submit.json"
+  printf '{"paid_call":false,"spawn_descendant_secs":0,"spawn_descendant_levels":0,"sleep_secs":1}\n' > "$fixture_dir/scenario.json"
+  prepare_config "$test_image" "$config_dir" yes
+  init_repo
+  seed_claim_fixture "$fixture_dir"
+  start_runtime "thala-wp4a2-vol5-$$" "$test_image" "$config_dir" "$credentials_dir"
+  runtime_name="$active_container"
+  wait_ready "$runtime_name"
+  docker exec --user thala-core "$runtime_name" /opt/thala/bin/thala \
+    --config /etc/thala/daemon.json intake open >/dev/null
+  docker exec --user thala-core "$runtime_name" /opt/thala/bin/thala \
+    --config /etc/thala/daemon.json submit --file /claim/wp4a1-fixtures/submit.json >/dev/null
+  collected=0
+  for _ in $(seq 1 180); do
+    if docker exec --user thala-core "$runtime_name" python3 -c 'import sqlite3
+db=sqlite3.connect("/state/state.db",timeout=5)
+raise SystemExit(0 if db.execute("SELECT EXISTS(SELECT 1 FROM jobs WHERE claim_id=? AND state=\"terminal\" AND terminal_collected=1)",("wp4a1-init2",)).fetchone()[0] else 1)' >/dev/null 2>&1; then
+      collected=1
+      break
+    fi
+    sleep 1
+  done
+  (( collected == 1 )) || { docker logs "$runtime_name" >&2 || true; echo 'F-VOL5 job did not finish and collect before DB removal' >&2; exit 1; }
+  claim_before="$(volume_tree_digest "$test_image" "$claim_volume" /claim)"
+  git_before="$(volume_tree_digest "$test_image" "$git_volume" /git)"
+  repo_before="$(volume_tree_digest "$test_image" "$repo_volume" /repo)"
+  docker stop --time 60 "$runtime_name" >/dev/null
+  cleanup_runtime
+  docker run --rm --network none --mount "type=volume,src=$state_volume,dst=/state" \
+    --entrypoint /bin/sh "$test_image" -ec 'rm -f /state/state.db /state/state.db-wal /state/state.db-shm'
+  if fvol5_output="$(run_daemon_once "$test_image" ci-wp4a2-vol5 2>&1)"; then
+    echo 'F-VOL5 expected complete-volume DB loss refusal' >&2
+    exit 1
+  fi
+  [[ "$fvol5_output" == *'初始化已完成但 state.db 不存在'* && "$fvol5_output" == *'restore-backup'* ]] || {
+    printf '%s\n' "$fvol5_output" >&2
+    echo 'F-VOL5 refusal omitted the restore-backup recovery instruction' >&2
+    exit 1
+  }
+  docker run --rm --network none --mount "type=volume,src=$state_volume,dst=/state" \
+    --entrypoint /bin/sh "$test_image" -ec 'test ! -e /state/state.db'
+  [[ "$(volume_tree_digest "$test_image" "$claim_volume" /claim)" == "$claim_before" ]] || {
+    echo 'F-VOL5 refusal changed /claim runtime or worktree bytes' >&2
+    exit 1
+  }
+  [[ "$(volume_tree_digest "$test_image" "$git_volume" /git)" == "$git_before" ]] || {
+    echo 'F-VOL5 refusal changed /git worktree bytes' >&2
+    exit 1
+  }
+  [[ "$(volume_tree_digest "$test_image" "$repo_volume" /repo)" == "$repo_before" ]] || {
+    echo 'F-VOL5 refusal changed the repository worktree bytes' >&2
+    exit 1
+  }
+  mark_passed F-VOL5
+  cleanup_runtime
+else
+  mark_deferred 'F-VOL1, F-VOL3, F-VOL4, F-VOL5, F-INIT3 complete topology' WP4a-2
+fi
+
+if [[ "${WP4A2_READY:-0}" == 1 ]]; then
   # This live daemon case needs the Core-owned database and root layout from WP4a-2.
   new_volumes wp4a1-doctor-loop
   empty_credentials="$work_dir/wp4a1-doctor-credentials"
@@ -642,6 +901,11 @@ PY
   start_docker_api_listener "$bridge_gateway" wp4a1-doctor-api
   doctor_container="thala-wp4a1-doctor-$$"
   active_container="$doctor_container"
+  doctor_builtin_mount="$(builtin_mount_for_image "$test_image")"
+  doctor_builtin_args=()
+  doctor_repo_args=()
+  if [[ -n "$doctor_builtin_mount" ]]; then doctor_builtin_args=(--mount "$doctor_builtin_mount"); fi
+  if [[ -n "$repo_volume" ]]; then doctor_repo_args=(--mount "type=volume,src=$repo_volume,dst=/repo"); fi
   docker run -d --name "$doctor_container" --network bridge --read-only \
     --security-opt=no-new-privileges --cap-drop=ALL \
     --cap-add=DAC_OVERRIDE --cap-add=SETUID --cap-add=SETGID \
@@ -652,8 +916,10 @@ PY
     --mount "type=volume,src=$git_volume,dst=/git" \
     --mount "type=volume,src=$claim_volume,dst=/claim" \
     --mount "type=volume,src=$releases_volume,dst=/releases" \
+    "${doctor_repo_args[@]}" \
     --mount "type=bind,src=$doctor_config_dir,dst=/etc/thala,readonly" \
     --mount "type=bind,src=$empty_credentials,dst=/run/thala-cred-src,readonly" \
+    "${doctor_builtin_args[@]}" \
     --env THALA_CONFIG=/etc/thala/daemon.json \
     --env THALA_RUNTIME_INSTANCE_ID=ci-wp4a1-doctor-loop \
     --env THALA_TEST_CORE_RESTART_WINDOW_MS=600000 \

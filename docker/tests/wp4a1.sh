@@ -517,4 +517,4 @@ fi
 }
 echo 'F-ISO7 lease-UID native toolchain build/run and F-CRED5 credential-owner checks: PASS (ci-release)'
 
-bash docker/tests/wp4a1-deferred.sh "$release_image" "$test_image" "$fixture_tmp"
+bash docker/tests/wp4a2.sh "$release_image" "$test_image"

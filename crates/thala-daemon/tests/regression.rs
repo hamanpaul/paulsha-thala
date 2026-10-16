@@ -830,11 +830,62 @@ fn s11_12_stuck_harness_does_not_delay_status_cancel_or_other_launch() {
     // gates are global in the store, so the first claim fixes every gate source: use the aligned
     // fixture (gate sources on the fixture HEAD) instead of the plain Ready launch fixture.
     let (runtime, mut config, connection, running_job) = c3_1307_ready_fixture();
-    let initial_refresh = common::cli::run(&runtime, &config, &["refresh", "--agents"]).unwrap();
+    // This setup must leave the pre-existing Ready job untouched. CLI refresh now requires a
+    // live daemon, whose launch loop would consume that job before the scenario starts. Seed
+    // through real free-command discovery and the same store entry used by the daemon instead.
+    thala_daemon::cred::sync_config(&config).unwrap();
+    let receiver = thala_daemon::discovery::try_queue_discovery_with_cache(
+        config.harness_tables.clone(),
+        config.harness_executables.clone(),
+        config.inherited_env.clone(),
+        config.paths.credential_cache_dir.clone(),
+        config.paths.job_tmp_root.clone(),
+        config.discovery_uid,
+        config.paths.state_dir.clone(),
+        config.toolchain_executables.clone(),
+        config.discovery_concurrency,
+    )
+    .unwrap();
+    let mut discovered = Vec::new();
+    for _ in 0..config.harness_tables.len() {
+        discovered.push(
+            receiver
+                .recv_timeout(Duration::from_secs(30))
+                .expect("seed discovery completes"),
+        );
+    }
     assert!(
-        initial_refresh.status.success(),
+        discovered
+            .iter()
+            .all(|record| record.cli_present && record.version.is_some()),
         "seed durable agent observations"
     );
+    let available = discovered
+        .iter()
+        .flat_map(|record| {
+            record.available_models.iter().map(|model| AgentModel {
+                harness: serde_json::to_value(record.harness)
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+                model: model.clone(),
+            })
+        })
+        .collect();
+    thala_store::write::persist_discovery_batch(
+        &connection,
+        &thala_domain::snapshot::SnapshotBody::AgentCapability {
+            available,
+            discovered,
+        },
+        None,
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+    )
+    .expect("seed durable agent observations through the daemon's store entry");
     let scenario_path = runtime.root.path().join("r5-stuck-codex-scenario.json");
     let release_path = runtime.root.path().join("r5-launch-release");
     let gate_dir = runtime.root.path().join("r5-codex-command-gate");

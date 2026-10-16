@@ -1733,5 +1733,24 @@ mod periodic_scan_tests {
         assert_ne!(first_digest, second_digest);
         assert!(cache.join(first_digest.to_string()).is_dir());
         assert!(cache.join(second_digest.to_string()).is_dir());
+
+        // Reproduce the pinned first job after its source generation has gone away.
+        fs::remove_dir_all(root.join("gen-1")).unwrap();
+        let mount = directory.path().join("job-a-skills");
+        let job = thala_domain::job::JobRef {
+            job: thala_domain::ids::JobId::from("wp5-job-a"),
+            attempt: 1,
+        };
+        materialize_skills(&cache, &root, &mount, job, &first_snapshot).unwrap();
+        assert_eq!(
+            fs::read_to_string(mount.join("reproducible-skill/SKILL.md")).unwrap(),
+            "---\nname: reproducible-skill\ndescription: first generation\n---\n"
+        );
+        let facts =
+            inspect_skill_directory(&mount.join("reproducible-skill"), "reproducible-skill");
+        assert_eq!(
+            thala_domain::skill::validate_skill_directory(&facts).digest,
+            first_digest
+        );
     }
 }

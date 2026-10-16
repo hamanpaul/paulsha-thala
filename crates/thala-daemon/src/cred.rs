@@ -19,6 +19,37 @@ pub fn initial_sync(source_dir: &Path, cache_dir: &Path) -> io::Result<()> {
     sync_from_source(source_dir, cache_dir)
 }
 
+/// Local retains M3's HOME source, but only declared credential files enter the private cache.
+/// Container sources are already dedicated credential directories.
+pub fn sync_config(config: &crate::config::DaemonConfig) -> io::Result<()> {
+    let source = Path::new(&config.paths.credential_source_dir);
+    let cache = Path::new(&config.paths.credential_cache_dir);
+    if config.deployment == crate::config::DeploymentKind::Container {
+        return initial_sync(source, cache);
+    }
+    sync_generation(source, cache, |staging| {
+        for file in config
+            .harness_tables
+            .iter()
+            .flat_map(|table| &table.credential_files)
+        {
+            let relative = relative_path(file)?;
+            let path = source.join(&relative);
+            match fs::symlink_metadata(&path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+                Ok(_) => {}
+            }
+            let destination = staging.join(relative);
+            if let Some(parent) = destination.parent() {
+                create_private_dir(parent)?;
+            }
+            copy_regular_file(&path, &destination)?;
+        }
+        Ok(())
+    })
+}
+
 /// 快取檔路徑（`<cache_dir>/<name>`）。
 pub fn cache_file(cache_dir: &Path, name: &str) -> PathBuf {
     cache_dir.join(name)
@@ -60,23 +91,51 @@ pub fn missing_source_files(source_dir: &Path, files: &[String]) -> Vec<String> 
 
 /// 由 host 來源目錄同步到快取（新增、變更、刪除）。來源讀取失敗時不保留舊憑證。
 pub fn sync_from_source(source_dir: &Path, cache_dir: &Path) -> io::Result<()> {
+    sync_generation(source_dir, cache_dir, |staging| {
+        copy_tree(source_dir, source_dir, staging)
+    })
+}
+
+fn sync_generation(
+    source_dir: &Path,
+    cache_dir: &Path,
+    copy: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
     let _lease = cache_generation_lock()
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    clear_cache(cache_dir)?;
-    match fs::symlink_metadata(source_dir) {
-        Ok(metadata) if metadata.file_type().is_dir() => {}
-        Ok(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "credential source is not a directory",
-            ));
+    let parent = cache_dir.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "credential cache needs a parent",
+        )
+    })?;
+    fs::create_dir_all(parent)?;
+    let staging = temporary_sibling(cache_dir)?;
+    create_private_dir(&staging)?;
+    let result = (|| {
+        match fs::symlink_metadata(source_dir) {
+            Ok(metadata) if metadata.file_type().is_dir() => copy(&staging)?,
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "credential source is not a directory",
+                ))
+            }
+            // An absent source publishes a complete empty generation: explicit revocation.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
+        clear_cache(cache_dir)?;
+        fs::rename(&staging, cache_dir)
+    })();
+    if result.is_err() {
+        // A failed refresh revokes the old cache, rather than serving stale secrets or publishing
+        // the partial staging directory as a successful generation.
+        let _ = clear_cache(cache_dir);
+        let _ = clear_cache(&staging);
     }
-    create_private_dir(cache_dir)?;
-    copy_tree(source_dir, source_dir, cache_dir)
+    result
 }
 
 /// Copy only a harness's declared files from the tmpfs cache into a disposable discovery HOME.
@@ -89,6 +148,13 @@ pub(crate) fn copy_cached_files(
     let _lease = cache_generation_lock()
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let metadata = fs::symlink_metadata(cache_dir)?;
+    if !metadata.file_type().is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "credential cache generation is unavailable",
+        ));
+    }
     for file in files {
         let relative = relative_path(file)?;
         let source = cache_dir.join(&relative);
@@ -317,6 +383,62 @@ mod tests {
         let files = vec!["codex.json".to_owned(), "claude.json".to_owned()];
 
         assert_eq!(missing_source_files(&source, &files), vec!["codex.json"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn s11_12_failed_credential_generation_is_not_published() {
+        use std::os::unix::fs::symlink;
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source");
+        let cache = directory.path().join("cache");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("a"), b"first").unwrap();
+        fs::write(source.join("b"), b"second").unwrap();
+        sync_from_source(&source, &cache).unwrap();
+        fs::remove_file(source.join("b")).unwrap();
+        symlink("missing", source.join("b")).unwrap();
+        assert!(sync_from_source(&source, &cache).is_err());
+        assert!(
+            copy_cached_files(
+                &cache,
+                &directory.path().join("home"),
+                &["a".into(), "b".into()]
+            )
+            .is_err(),
+            "a partial failed generation was readable"
+        );
+        fs::remove_file(source.join("b")).unwrap();
+        sync_from_source(&source, &cache).unwrap();
+        assert_eq!(read_cached(&cache, "b").unwrap(), None);
+    }
+
+    #[test]
+    fn s11_12_source_unlinked_mid_copy_revokes_failed_generation() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source");
+        let cache = directory.path().join("cache");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("a"), b"first").unwrap();
+        fs::write(source.join("b"), b"second").unwrap();
+        sync_from_source(&source, &cache).unwrap();
+        let error = super::sync_generation(&source, &cache, |staging| {
+            super::copy_regular_file(&source.join("a"), &staging.join("a"))?;
+            fs::remove_file(source.join("b"))?;
+            super::copy_regular_file(&source.join("b"), &staging.join("b"))
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert!(copy_cached_files(
+            &cache,
+            &directory.path().join("home"),
+            &["a".into(), "b".into()]
+        )
+        .is_err());
+        assert!(!cache.exists(), "failed generation survived");
+        sync_from_source(&source, &cache).unwrap();
+        assert_eq!(read_cached(&cache, "a").unwrap(), Some(b"first".to_vec()));
+        assert_eq!(read_cached(&cache, "b").unwrap(), None);
     }
 
     #[test]

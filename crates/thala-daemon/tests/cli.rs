@@ -430,6 +430,16 @@ fn s11_12_refresh_runs_only_free_commands_without_paid_calls() {
     common::cli::configure_fake_discovery(&runtime, &mut config, &scenario)
         .expect("configure isolated fake harnesses");
 
+    let _daemon = common::daemon::spawn_daemon(&runtime, &config).unwrap();
+    assert!(
+        common::poll_until(std::time::Duration::from_secs(10), || Path::new(
+            &config.paths.state_dir
+        )
+        .join("daemon-ready.json")
+        .is_file()),
+        "daemon did not become ready: {}",
+        common::daemon::stderr_text(&_daemon)
+    );
     let refresh = common::cli::run(&runtime, &config, &["refresh", "--agents", "--json"])
         .expect("refresh agent observations");
     assert!(refresh.status.success(), "refresh failed: {refresh:?}");
@@ -1087,6 +1097,16 @@ fn s11_12_credential_removed_reflected_on_rediscover() {
     });
     let scenario_path =
         common::cli::configure_fake_discovery(&runtime, &mut config, &initial_scenario).unwrap();
+    let _daemon = common::daemon::spawn_daemon(&runtime, &config).unwrap();
+    assert!(
+        common::poll_until(std::time::Duration::from_secs(10), || Path::new(
+            &config.paths.state_dir
+        )
+        .join("daemon-ready.json")
+        .is_file()),
+        "daemon did not become ready: {}",
+        common::daemon::stderr_text(&_daemon)
+    );
     let refresh = common::cli::run(&runtime, &config, &["refresh", "--agents", "--json"]).unwrap();
     assert!(refresh.status.success());
     let before = common::cli::run(&runtime, &config, &["status", "--json"]).unwrap();
@@ -1266,6 +1286,16 @@ fn s11_12_status_agents_equal_availability_table() {
                 .unwrap();
             }
         }
+        let _daemon = common::daemon::spawn_daemon(&runtime, &config).unwrap();
+        assert!(
+            common::poll_until(std::time::Duration::from_secs(10), || Path::new(
+                &config.paths.state_dir
+            )
+            .join("daemon-ready.json")
+            .is_file()),
+            "daemon did not become ready: {}",
+            common::daemon::stderr_text(&_daemon)
+        );
         let refresh =
             common::cli::run(&runtime, &config, &["refresh", "--agents", "--json"]).unwrap();
         assert!(refresh.status.success(), "refresh for {state}: {refresh:?}");
@@ -2448,4 +2478,23 @@ fn wp13_decide_stale_conflict_scope_question_writes_no_request() {
     assert_eq!(stale.status.code(), Some(3), "stale question is rejected");
     let after = wp13_answer_request_rows(&config, fixture.claim.as_ref());
     assert_eq!(after, before, "stale rejection writes no answer request");
+}
+
+#[test]
+fn s11_12_refresh_agents_requires_daemon_and_never_executes_in_cli() {
+    let runtime = common::TestRuntime::new().unwrap();
+    let mut config = common::cli::config(&runtime).unwrap();
+    common::cli::configure_fake_discovery(
+        &runtime,
+        &mut config,
+        &serde_json::json!({"paid_call": true}),
+    )
+    .unwrap();
+    let output = common::cli::run(&runtime, &config, &["refresh", "--agents", "--json"]).unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(4),
+        "CLI ran discovery without a daemon: {output:?}"
+    );
+    assert!(common::discovery::argv_log(&runtime).unwrap().is_empty());
 }

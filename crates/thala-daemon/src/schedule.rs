@@ -1,6 +1,6 @@
 //! daemon 主迴圈的 M4 排程入口（規格 §6.2、§13.5）。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -21,6 +21,8 @@ struct ScheduleState {
     credential_polls: u64,
     credential_source: Option<Digest>,
     credential_source_content: Option<Digest>,
+    deadline_attempts: BTreeMap<(HarnessKind, u64), u64>,
+    serviced_deadlines: BTreeSet<(HarnessKind, u64)>,
 }
 
 static SCHEDULE_STATE: OnceLock<Mutex<ScheduleState>> = OnceLock::new();
@@ -32,11 +34,17 @@ struct TickContext<'a> {
     connection: &'a Connection,
     config: &'a DaemonConfig,
     now_unix: u64,
+    pending: &'a BTreeSet<HarnessKind>,
 }
 
 /// Execute non-blocking periodic work and return harnesses that the daemon should queue through
 /// its existing discovery pool. The actual discovery never runs while this lock is held.
-pub fn tick(connection: &Connection, config: &DaemonConfig, now_unix: u64) -> Vec<HarnessKind> {
+pub fn tick(
+    connection: &Connection,
+    config: &DaemonConfig,
+    now_unix: u64,
+    pending: &BTreeSet<HarnessKind>,
+) -> Vec<HarnessKind> {
     if let Err(error) = crate::github::tick() {
         eprintln!("periodic GitHub refresh failed: {error}");
     }
@@ -65,6 +73,7 @@ pub fn tick(connection: &Connection, config: &DaemonConfig, now_unix: u64) -> Ve
             connection,
             config,
             now_unix,
+            pending,
         },
         &mut state,
     ) {
@@ -81,6 +90,7 @@ fn tick_state(context: TickContext<'_>, state: &mut ScheduleState) -> io::Result
         connection,
         config,
         now_unix,
+        pending,
     } = context;
     let mut due = BTreeSet::new();
     let poll_due = state.last_credential_poll_unix.map_or(true, |previous| {
@@ -90,12 +100,12 @@ fn tick_state(context: TickContext<'_>, state: &mut ScheduleState) -> io::Result
         state.last_credential_poll_unix = Some(now_unix);
         state.credential_polls = state.credential_polls.saturating_add(1);
         let source = Path::new(&config.paths.credential_source_dir);
-        let fingerprint = credential_fingerprint(source, false);
+        let fingerprint = source_fingerprint(config, source, false, false);
         let include_contents =
             state.credential_source.is_none() || state.credential_polls % 10 == 0;
         let result = fingerprint.and_then(|fingerprint| {
             let content = include_contents
-                .then(|| credential_contents_fingerprint(source))
+                .then(|| source_fingerprint(config, source, true, true))
                 .transpose()?;
             let changed = match state.credential_source.as_ref() {
                 Some(previous) => credential_source_changed(
@@ -104,16 +114,24 @@ fn tick_state(context: TickContext<'_>, state: &mut ScheduleState) -> io::Result
                     &fingerprint,
                     content.as_ref(),
                 ),
-                None => initial_credential_source_changed(
-                    source,
-                    Path::new(&config.paths.credential_cache_dir),
-                )?,
+                None if config.deployment == crate::config::DeploymentKind::Container => {
+                    initial_credential_source_changed(
+                        source,
+                        Path::new(&config.paths.credential_cache_dir),
+                    )?
+                }
+                None => {
+                    source_fingerprint(config, source, true, true)?
+                        != source_fingerprint(
+                            config,
+                            Path::new(&config.paths.credential_cache_dir),
+                            true,
+                            true,
+                        )?
+                }
             };
             if changed {
-                crate::cred::sync_from_source(
-                    source,
-                    Path::new(&config.paths.credential_cache_dir),
-                )?;
+                crate::cred::sync_config(config)?;
                 due.extend(config.harness_tables.iter().map(|table| table.harness));
             }
             state.credential_source = Some(fingerprint);
@@ -136,30 +154,167 @@ fn tick_state(context: TickContext<'_>, state: &mut ScheduleState) -> io::Result
         }
     }
 
+    let freshness = thala_store::facts::load_refresh_freshness(connection)
+        .ok()
+        .and_then(|records| {
+            records
+                .into_iter()
+                .find(|record| record.kind == RefreshKind::AgentDiscovery)
+        });
+    let manual = freshness
+        .as_ref()
+        .and_then(|record| record.last_error.as_deref())
+        == Some("manual agent refresh requested");
+    if manual && pending.is_empty() {
+        crate::cred::sync_config(config)?;
+        thala_store::write::record_refresh_freshness(
+            connection,
+            RefreshKind::AgentDiscovery,
+            now_unix,
+            Some("agent discovery running"),
+        )
+        .map_err(|error| io::Error::other(error.to_string()))?;
+        due.extend(config.harness_tables.iter().map(|table| table.harness));
+    }
     if state.last_discovery_unix.is_none() {
-        // M3 queues the startup discovery before this periodic tick is entered.  Establishing the
-        // baseline here prevents the scheduler from issuing a duplicate discovery immediately.
         state.last_discovery_unix = Some(now_unix);
     } else if periodic_discovery_due(
         state.last_discovery_unix,
         now_unix,
         config.discovery_interval_secs,
-    ) || persisted_discovery_due(connection, now_unix, config.discovery_interval_secs)
+    ) || (periodic_discovery_due(state.last_discovery_unix, now_unix, 30)
+        && persisted_discovery_due(connection, now_unix, config.discovery_interval_secs))
     {
         state.last_discovery_unix = Some(now_unix);
         due.extend(config.harness_tables.iter().map(|table| table.harness));
     }
     match thala_store::facts::load_runtime_agent_observations(connection) {
         Ok((records, quotas)) => {
-            due.extend(crate::discovery::rediscovery_due(
-                &records, &quotas, now_unix,
-            ));
+            let mut deadlines = BTreeSet::new();
+            for record in &records {
+                if !crate::discovery::rediscovery_due(std::slice::from_ref(record), &[], now_unix)
+                    .is_empty()
+                {
+                    if let Some(deadline) = record.login_failure_valid_until_unix {
+                        deadlines.insert((record.harness, deadline));
+                    }
+                }
+            }
+            for quota in &quotas {
+                for harness in
+                    crate::discovery::rediscovery_due(&[], std::slice::from_ref(quota), now_unix)
+                {
+                    if let Some(deadline) = quota.valid_until_unix {
+                        deadlines.insert((harness, deadline));
+                    }
+                }
+            }
+            state
+                .deadline_attempts
+                .retain(|key, _| deadlines.contains(key));
+            state
+                .serviced_deadlines
+                .retain(|key| deadlines.contains(key));
+            for key @ (harness, _) in deadlines {
+                if state.serviced_deadlines.contains(&key) {
+                    continue;
+                }
+                let record = records.iter().find(|record| record.harness == harness);
+                if let Some(attempted) = state.deadline_attempts.get(&key) {
+                    if freshness.as_ref().is_some_and(|freshness| {
+                        freshness.last_error.is_none()
+                            && freshness.last_ok_unix.is_some_and(|ok| ok >= *attempted)
+                    }) && record.is_some_and(|record| record.observed_unix >= *attempted)
+                    {
+                        state.serviced_deadlines.insert(key);
+                        continue;
+                    }
+                    if now_unix.saturating_sub(*attempted) < 30 {
+                        continue;
+                    }
+                }
+                if pending.contains(&harness) {
+                    continue;
+                }
+                state.deadline_attempts.insert(key, now_unix);
+                due.insert(harness);
+            }
         }
         Err(error) => eprintln!("periodic discovery freshness read failed: {error}"),
     }
-    // AgentDiscovery freshness is written by the persistence caller after its free commands
-    // complete.  Scheduling is not a successful observation.
+    // A completed pass can have identical facts and the same second-resolution timestamp.
+    // Mark a real queued attempt as running so only its later completion can acknowledge the
+    // deadline. Never advance last_ok on scheduling, or consume a manual request while older
+    // work is still pending.
+    if (!manual || pending.is_empty()) && due.iter().any(|harness| !pending.contains(harness)) {
+        thala_store::write::record_refresh_freshness(
+            connection,
+            RefreshKind::AgentDiscovery,
+            now_unix,
+            Some("agent discovery running"),
+        )
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    }
     Ok(due.into_iter().collect())
+}
+
+/// Local sources may be a user's HOME. Never walk that directory: only declared credentials
+/// participate in polling and cache synchronization, so unrelated files and symlinks are untouched.
+fn source_fingerprint(
+    config: &DaemonConfig,
+    root: &Path,
+    content: bool,
+    content_only: bool,
+) -> io::Result<Digest> {
+    if config.deployment == crate::config::DeploymentKind::Container {
+        return if content_only {
+            credential_contents_fingerprint(root)
+        } else {
+            credential_fingerprint(root, content)
+        };
+    }
+    let files = config
+        .harness_tables
+        .iter()
+        .flat_map(|table| &table.credential_files)
+        .collect::<BTreeSet<_>>();
+    let mut records = Vec::new();
+    for file in files {
+        let path = root.join(file);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_file() => {
+                let modified = metadata
+                    .modified()?
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos();
+                let bytes = if content {
+                    Some(Digest::of(&fs::read(path)?))
+                } else {
+                    None
+                };
+                records.push((
+                    file,
+                    true,
+                    if content_only { 0 } else { metadata.len() },
+                    if content_only { 0 } else { modified },
+                    if content_only { 0 } else { inode(&metadata) },
+                    bytes,
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                records.push((file, false, 0, 0, 0, None))
+            }
+            Err(error) => return Err(error),
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "credential source entry is not a regular file",
+                ))
+            }
+        }
+    }
+    Ok(Digest::of(&records))
 }
 
 /// The first credential poll establishes the post-startup baseline.  Startup already rebuilt the
@@ -330,6 +485,263 @@ fn inode(_metadata: &fs::Metadata) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn config(root: &Path) -> DaemonConfig {
+        let home = root.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let mut paths = crate::config::runtime_paths_from(&home, root);
+        paths.credential_source_dir = home.to_string_lossy().into_owned();
+        paths.credential_cache_dir = root.join("cred").to_string_lossy().into_owned();
+        paths.job_tmp_root = root.join("tmp").to_string_lossy().into_owned();
+        crate::cred::initial_sync(
+            Path::new(&paths.credential_source_dir),
+            Path::new(&paths.credential_cache_dir),
+        )
+        .unwrap();
+        let tables = crate::agents::load_harness_command_tables(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/harness"
+        ))
+        .unwrap();
+        serde_json::from_value(serde_json::json!({
+            "paths": paths, "repo_dir": root, "harness_tables": tables,
+            "persona_uids": {}, "core_uid": null, "same_uid_execution_enabled": false,
+            "discovery_concurrency": 2, "launch_quota_max_age_secs": 3600,
+            "job_timeout_secs": {}, "gate_timeout_secs": 60, "straggler_grace_secs": 1,
+            "kill_grace_secs": 1, "retention_secs": 3600, "tick_interval_ms": 10,
+            "worktree_capacity": 2, "job_git_identity": ["Test", "test@example.invalid"],
+            "powershell_bin": "pwsh", "inherited_env": {}, "toolchain_executables": {}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn s11_12_same_expired_quota_is_serviced_once_across_ticks() {
+        use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
+        let directory = tempfile::tempdir().unwrap();
+        let config = config(directory.path());
+        let connection =
+            thala_store::connection::open_path(&directory.path().join("test.db")).unwrap();
+        let quota = serde_json::from_value(serde_json::json!({
+            "subscription": "codex", "agent_model": {"harness": "codex", "model": "codex"},
+            "weekly_remaining_pct": null, "five_hour_exhausted": true,
+            "rate_limited_retry_after_secs": null, "credential_ok": true,
+            "cli_present": true, "observed_unix": 10, "valid_until_unix": 100
+        }))
+        .unwrap();
+        thala_store::write::insert_snapshot_if_changed(
+            &connection,
+            SnapshotKind::Quota,
+            SnapshotBody::Quota(quota),
+            10,
+        )
+        .unwrap();
+        let mut state = ScheduleState::default();
+        let mut run = |now| {
+            tick_state(
+                TickContext {
+                    connection: &connection,
+                    config: &config,
+                    now_unix: now,
+                    pending: &BTreeSet::new(),
+                },
+                &mut state,
+            )
+            .unwrap()
+        };
+        assert_eq!(run(100), vec![HarnessKind::Codex]);
+        assert!(
+            run(101).is_empty(),
+            "the same deadline was queued on the next tick"
+        );
+        assert!(
+            run(110).is_empty(),
+            "failed discovery retried without backoff"
+        );
+        assert_eq!(
+            run(130),
+            vec![HarnessKind::Codex],
+            "failure was never retried"
+        );
+        let record = serde_json::from_value(serde_json::json!({
+            "harness": "codex", "cli_present": true, "version": "1.0", "available_models": ["codex"],
+            "login": "logged_in", "quota_readable": false, "skill_support": "unknown",
+            "signals": ["cli_version", "login_status"], "observed_unix": 132
+        })).unwrap();
+        thala_store::write::persist_discovery_batch(
+            &connection,
+            &SnapshotBody::AgentCapability {
+                available: vec![],
+                discovered: vec![record],
+            },
+            None,
+            132,
+        )
+        .unwrap();
+        thala_store::write::record_refresh_freshness(
+            &connection,
+            RefreshKind::AgentDiscovery,
+            132,
+            None,
+        )
+        .unwrap();
+        for now in [133, 160, 200, 599] {
+            assert!(run(now).is_empty(), "deadline repeated at {now}");
+        }
+    }
+
+    #[test]
+    fn s11_12_same_second_success_services_unchanged_quota_once() {
+        use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
+        let directory = tempfile::tempdir().unwrap();
+        let config = config(directory.path());
+        let connection =
+            thala_store::connection::open_path(&directory.path().join("test.db")).unwrap();
+        let quota = serde_json::from_value(serde_json::json!({"subscription":"codex", "agent_model":{"harness":"codex","model":"codex"}, "weekly_remaining_pct":null,"five_hour_exhausted":true,"rate_limited_retry_after_secs":null,"credential_ok":true,"cli_present":true,"observed_unix":10,"valid_until_unix":100})).unwrap();
+        thala_store::write::insert_snapshot_if_changed(
+            &connection,
+            SnapshotKind::Quota,
+            SnapshotBody::Quota(quota),
+            10,
+        )
+        .unwrap();
+        let record = serde_json::from_value(serde_json::json!({"harness":"codex","cli_present":true,"version":"1.0","available_models":["codex"],"login":"logged_in","quota_readable":false,"skill_support":"unknown","signals":["cli_version","login_status"],"observed_unix":100})).unwrap();
+        thala_store::write::persist_discovery_batch(
+            &connection,
+            &SnapshotBody::AgentCapability {
+                available: vec![],
+                discovered: vec![record],
+            },
+            None,
+            100,
+        )
+        .unwrap();
+        thala_store::write::record_refresh_freshness(
+            &connection,
+            RefreshKind::AgentDiscovery,
+            100,
+            None,
+        )
+        .unwrap();
+        let mut state = ScheduleState::default();
+        let mut run = |now| {
+            tick_state(
+                TickContext {
+                    connection: &connection,
+                    config: &config,
+                    now_unix: now,
+                    pending: &BTreeSet::new(),
+                },
+                &mut state,
+            )
+            .unwrap()
+        };
+        assert_eq!(run(100), vec![HarnessKind::Codex]);
+        // The free commands completed in the same second, with identical facts. Persistence
+        // correctly deduplicates the snapshot; freshness still acknowledges this new attempt.
+        thala_store::write::record_refresh_freshness(
+            &connection,
+            RefreshKind::AgentDiscovery,
+            100,
+            None,
+        )
+        .unwrap();
+        for now in [101, 130, 200] {
+            assert!(
+                run(now).is_empty(),
+                "unchanged successful observation retriggered at {now}"
+            );
+        }
+    }
+
+    #[test]
+    fn s11_12_manual_refresh_is_queued_before_interval_and_failure_retries_are_bounded() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = config(directory.path());
+        let connection =
+            thala_store::connection::open_path(&directory.path().join("test.db")).unwrap();
+        let mut state = ScheduleState::default();
+        assert!(tick_state(
+            TickContext {
+                connection: &connection,
+                config: &config,
+                now_unix: 100,
+                pending: &BTreeSet::new()
+            },
+            &mut state
+        )
+        .unwrap()
+        .is_empty());
+        thala_store::write::record_refresh_freshness(
+            &connection,
+            RefreshKind::AgentDiscovery,
+            100,
+            Some("manual agent refresh requested"),
+        )
+        .unwrap();
+        assert_eq!(
+            tick_state(
+                TickContext {
+                    connection: &connection,
+                    config: &config,
+                    now_unix: 101,
+                    pending: &BTreeSet::new()
+                },
+                &mut state
+            )
+            .unwrap()
+            .len(),
+            config.harness_tables.len()
+        );
+        assert!(tick_state(
+            TickContext {
+                connection: &connection,
+                config: &config,
+                now_unix: 102,
+                pending: &BTreeSet::new()
+            },
+            &mut state
+        )
+        .unwrap()
+        .is_empty());
+    }
+
+    #[test]
+    fn s11_12_legacy_local_config_keeps_home_credentials_and_private_state_paths() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = config(directory.path());
+        let mut json = serde_json::to_value(config).unwrap();
+        for key in [
+            "credential_source_dir",
+            "credential_cache_dir",
+            "job_tmp_root",
+        ] {
+            json["paths"].as_object_mut().unwrap().remove(key);
+        }
+        json.as_object_mut().unwrap().remove("deployment");
+        let path = directory.path().join("legacy.json");
+        fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+        let loaded = crate::config::load_config(&path).unwrap();
+        assert_eq!(
+            loaded.paths.credential_source_dir,
+            loaded.paths.credential_source_home
+        );
+        assert!(Path::new(&loaded.paths.credential_cache_dir).starts_with(&loaded.paths.state_dir));
+        assert!(Path::new(&loaded.paths.job_tmp_root).starts_with(&loaded.paths.state_dir));
+        let source = Path::new(&loaded.paths.credential_source_home);
+        fs::create_dir_all(source.join(".codex")).unwrap();
+        fs::write(source.join(".codex/auth.json"), b"fake-secret").unwrap();
+        fs::write(source.join("unrelated"), b"must not be cached").unwrap();
+        crate::cred::sync_config(&loaded).unwrap();
+        assert_eq!(
+            fs::read(Path::new(&loaded.paths.credential_cache_dir).join(".codex/auth.json"))
+                .unwrap(),
+            b"fake-secret"
+        );
+        assert!(!Path::new(&loaded.paths.credential_cache_dir)
+            .join("unrelated")
+            .exists());
+    }
 
     #[test]
     fn s11_12_credential_dir_rename_replace_detected() {

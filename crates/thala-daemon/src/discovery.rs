@@ -702,7 +702,7 @@ fn completed_codex_command(event: &serde_json::Value) -> Option<&str> {
         .then_some(())?;
     let exit_code = item.get("exit_code").and_then(serde_json::Value::as_i64);
     let status = item.get("status").and_then(serde_json::Value::as_str);
-    if exit_code != Some(0) && status != Some("completed") {
+    if exit_code != Some(0) || status.is_some_and(|status| status != "completed") {
         return None;
     }
     item.get("command").and_then(serde_json::Value::as_str)
@@ -768,6 +768,16 @@ fn record_completed_claude_reads(
 }
 
 fn codex_command_reads_skill(command: &str, target: &str) -> bool {
+    // Only recognize a small, unambiguous read grammar. Shell composition, expansions and
+    // informational/zero-length options cannot prove that the target was actually read.
+    if command.chars().any(|c| {
+        matches!(
+            c,
+            ';' | '|' | '&' | '<' | '>' | '$' | '`' | '\\' | '\n' | '\r' | '(' | ')'
+        )
+    }) {
+        return false;
+    }
     let arguments = command
         .split_whitespace()
         .map(|argument| argument.trim_matches(['\'', '\"']))
@@ -779,13 +789,36 @@ fn codex_command_reads_skill(command: &str, target: &str) -> bool {
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or(program);
-    if !matches!(program, "cat" | "head" | "less" | "more" | "sed" | "tail") {
-        return false;
+    let args = &arguments[1..];
+    match program {
+        "cat" => {
+            matches!(args, [path] if *path == target)
+                || matches!(args, ["--" | "-n" | "-b" | "-s", path] if *path == target)
+        }
+        "head" | "tail" => {
+            matches!(args, [path] if *path == target)
+                || matches!(args, ["-n" | "-c", count, path]
+                if count.parse::<u64>().is_ok_and(|count| count > 0) && *path == target)
+        }
+        "sed" => {
+            matches!(args, ["-n", range, path] if *path == target && positive_print_range(range))
+        }
+        _ => false,
     }
-    !arguments
-        .iter()
-        .any(|argument| matches!(*argument, "--help" | "-h"))
-        && arguments.iter().skip(1).any(|argument| *argument == target)
+}
+
+fn positive_print_range(range: &str) -> bool {
+    let Some(range) = range.strip_suffix('p') else {
+        return false;
+    };
+    let mut values = range.split(',');
+    let Some(first) = values.next().and_then(|value| value.parse::<u64>().ok()) else {
+        return false;
+    };
+    let last = values.next().map(|value| value.parse::<u64>());
+    first > 0
+        && values.next().is_none()
+        && last.map_or(true, |last| last.is_ok_and(|last| last >= first))
 }
 
 fn push_unique_canonical_path(paths: &mut Vec<PathBuf>, candidate: PathBuf) {
@@ -2907,6 +2940,35 @@ mod tests {
             Path::new("/skills"),
             &materialized
         ), Some(Vec::new()));
+    }
+
+    #[test]
+    fn s9_6_mechanical_skill_usage_rejects_non_reads_and_failed_completion() {
+        let skills = vec![("required".into(), Digest::of(&"required"))];
+        for (command, exit_code, status) in [
+            ("cat --version /skills/required/SKILL.md", 0, "completed"),
+            ("cat /skills/required/SKILL.md", 1, "completed"),
+            ("head -n 0 /skills/required/SKILL.md", 0, "completed"),
+            ("sed -n '0p' /skills/required/SKILL.md", 0, "completed"),
+            ("cat /skills/required/SKILL.md", 0, "failed"),
+            ("cat /skills/required/SKILL.md || true", 0, "completed"),
+        ] {
+            let event = serde_json::to_vec(&serde_json::json!({
+                "type": "item.completed", "item": {"type": "command_execution",
+                "command": command, "exit_code": exit_code, "status": status}
+            }))
+            .unwrap();
+            assert_eq!(
+                mechanically_observed_skills(
+                    HarnessKind::Codex,
+                    &event,
+                    Path::new("/skills"),
+                    &skills
+                ),
+                Some(vec![]),
+                "{command}, {exit_code}, {status}"
+            );
+        }
     }
 
     #[cfg(unix)]

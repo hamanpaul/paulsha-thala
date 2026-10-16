@@ -11,6 +11,7 @@ use rusqlite::OptionalExtension;
 use thala_domain::authorization::Authorization;
 use thala_domain::budget::{BudgetOwner, BudgetScope};
 use thala_domain::decision::{decision_for_answer, AnswerRecord, AnswerRequest, DecisionOrigin};
+use thala_domain::forge::{ForgeObjectKey, ForgeRefreshIntent, ForgeRefreshReason};
 use thala_domain::ids::{ClaimId, JobId, Seq};
 use thala_domain::job::{
     InspectOutcome, JobIsolation, JobRef, JobState, LaunchRecord, ProcessTreeRef, RuntimeEnvelope,
@@ -126,6 +127,8 @@ enum Commands {
         agents: bool,
         #[arg(long, help = "更新 skill 清單")]
         skills: bool,
+        #[arg(long, help = "建立 GitHub forge 手動刷新請求")]
+        forge: bool,
         #[command(flatten)]
         output: OutputOptions,
     },
@@ -362,10 +365,11 @@ fn handle_command(
         Commands::Refresh {
             agents,
             skills,
+            forge,
             output,
         } => {
-            let refresh_agents = agents || !skills;
-            let refresh_skills = skills || !agents;
+            let refresh_agents = agents || (!skills && !forge);
+            let refresh_skills = skills || (!agents && !forge);
             let mut connection = open_checked_state(config)?;
             let agent_count = if refresh_agents {
                 refresh_agent_snapshots(config, &mut connection, environment)?
@@ -377,15 +381,21 @@ fn handle_command(
             } else {
                 0
             };
+            let forge_count = if forge {
+                request_manual_forge_refresh(&connection)?
+            } else {
+                0
+            };
             if output.text {
                 Ok(format!(
-                    "已完成刷新：agent 觀測 {agent_count} 筆，skill 清單 {skill_count} 項"
+                    "已完成刷新：agent 觀測 {agent_count} 筆，skill 清單 {skill_count} 項，forge 請求 {forge_count} 筆"
                 ))
             } else {
                 json_output(&serde_json::json!({
                     "訊息": "已完成刷新",
                     "agent數量": agent_count,
                     "skill數量": skill_count,
+                    "forge請求數": forge_count,
                 }))
             }
         }
@@ -1289,6 +1299,22 @@ fn refresh_skill_snapshot(
     )
     .map_err(|_| CliError::Store)?;
     Ok(count)
+}
+
+/// `thala refresh --forge` is a Core-UID write of intent only.  The daemon-owned forge worker
+/// later performs the conditional request and is the sole holder of the forge credential.
+fn request_manual_forge_refresh(connection: &Connection) -> Result<usize, CliError> {
+    thala_store::write::request_forge_refresh(
+        connection,
+        &ForgeRefreshIntent {
+            key: ForgeObjectKey("provider:github".into()),
+            reason: ForgeRefreshReason::Manual,
+            claim: None,
+            requested_seq: Seq(0),
+        },
+    )
+    .map(usize::from)
+    .map_err(map_business_write_error)
 }
 
 fn render_status_text(status: &StatusView) -> String {

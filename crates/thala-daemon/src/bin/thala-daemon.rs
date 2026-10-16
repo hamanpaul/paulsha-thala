@@ -382,6 +382,11 @@ fn run_daemon() -> io::Result<()> {
         }
     }
     startup_doctor_entries.extend(discovery_refusal.iter().cloned());
+    startup_doctor_entries.extend(thala_daemon::github::doctor_entry(
+        &connection,
+        &config,
+        unix_now(),
+    ));
     write_daemon_doctor(
         &config.paths.state_dir,
         &startup_doctor_entries,
@@ -646,6 +651,11 @@ fn run_daemon() -> io::Result<()> {
             }
         }
         doctor_entries.extend(discovery_refusal.iter().cloned());
+        doctor_entries.extend(thala_daemon::github::doctor_entry(
+            &connection,
+            &config,
+            unix_now(),
+        ));
         write_daemon_doctor(
             &config.paths.state_dir,
             &doctor_entries,

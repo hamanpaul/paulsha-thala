@@ -75,7 +75,7 @@ pub fn tick(
     now_unix: u64,
     pending: &BTreeSet<HarnessKind>,
 ) -> Vec<HarnessKind> {
-    if let Err(error) = crate::github::tick() {
+    if let Err(error) = crate::github::tick_background(config) {
         eprintln!("periodic GitHub refresh failed: {error}");
     }
     if let Err(error) = crate::disk::tick() {

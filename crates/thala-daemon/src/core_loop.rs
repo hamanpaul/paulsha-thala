@@ -3375,22 +3375,177 @@ mod tests {
 
     #[test]
     fn s12a_head_merged_advances_queue_next_claim_reevaluates() {
+        use thala_domain::candidate::Surface;
+        use thala_domain::evidence::{Applicability, EvidenceProducer, EvidenceSubject};
         use thala_domain::ports::GitOperationPort;
+        use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
         let (mut fixture, connection, facts, operation) = m4_pending_merge();
-        let result = fixture.cli.execute(&operation).unwrap();
-        thala_store::write::record_git_operation_result(&connection, &operation.id, &result)
-            .unwrap();
+        let initial = operation.expected_target.as_ref().unwrap().commit.clone();
+        let mut old_b = None;
+        for name in ["wp9-b", "wp9-c"] {
+            fixture
+                .cli
+                .run_with_timeout(
+                    ["checkout", "--detach", "-f", initial.as_ref()],
+                    Duration::from_secs(10),
+                )
+                .unwrap();
+            let source = fixture.commit_file(&format!("{name}.txt"), name.as_bytes(), name);
+            fixture.branch(name, &source);
+            let identity = fixture
+                .cli
+                .candidate_identity_of(&ClaimId::from(name), &source, &initial)
+                .unwrap();
+            let mut other = ClaimFactsBuilder::new(name)
+                .accepted_candidate_identity(identity)
+                .build();
+            // The builder uses short job/evidence IDs. Give each independent claim its own
+            // origin IDs without changing the candidate or evidence contracts.
+            fn qualify(value: &mut serde_json::Value, claim: &str) {
+                match value {
+                    serde_json::Value::String(text)
+                        if ["job-", "ev-", "reservation-"]
+                            .iter()
+                            .any(|prefix| text.starts_with(prefix)) =>
+                    {
+                        *text = format!("{claim}-{text}")
+                    }
+                    serde_json::Value::Array(values) => {
+                        values.iter_mut().for_each(|value| qualify(value, claim))
+                    }
+                    serde_json::Value::Object(values) => {
+                        values.values_mut().for_each(|value| qualify(value, claim))
+                    }
+                    _ => {}
+                }
+            }
+            let mut json = serde_json::to_value(other).unwrap();
+            qualify(&mut json, name);
+            other = serde_json::from_value(json).unwrap();
+            other.budgets.push(
+                Budget::new(
+                    BudgetId::from(format!("{name}-budget")),
+                    BudgetScope::Claim,
+                    BudgetOwner::Claim(other.claim.id.clone()),
+                    Units(100),
+                )
+                .unwrap(),
+            );
+            other.claim.target_branch = BranchName::from("main");
+            other.merge_queue.current_tip = initial.clone();
+            other
+                .gate_sources
+                .values_mut()
+                .for_each(|tip| *tip = initial.clone());
+            let target = TargetTip {
+                repo: other.claim.repo.clone(),
+                branch: other.claim.target_branch.clone(),
+                commit: initial.clone(),
+            };
+            for (kind, snapshot) in &mut other.snapshots {
+                let body = if *kind == SnapshotKind::GitTargetTip {
+                    SnapshotBody::GitTargetTip(target.clone())
+                } else {
+                    snapshot.body.clone()
+                };
+                *snapshot = thala_domain::snapshot::Snapshot::new(
+                    *kind,
+                    next_facts_seq(&connection).unwrap(),
+                    body,
+                )
+                .unwrap();
+            }
+            if name == "wp9-b" {
+                let (tree, conflict) = fixture
+                    .cli
+                    .form_ship_candidate_preview_with_conflicts(&source, &initial)
+                    .unwrap();
+                let ship = ShipCandidate::new(
+                    other.claim.id.clone(),
+                    other.candidates[0].id.clone(),
+                    target.clone(),
+                    thala_domain::ship_candidate::MergeStrategy::MergeCommit,
+                    tree.clone(),
+                    conflict,
+                    Seq(110),
+                );
+                let mut form = GitOperation {
+                    id: OperationId::from("b-old-form"),
+                    claim: other.claim.id.clone(),
+                    kind: GitOperationKind::FormShipCandidate,
+                    expected_source: Some(source),
+                    expected_target: Some(target),
+                    strategy: Some(ship.strategy),
+                    expected_result: Some(ExpectedResult::ResultTree(tree)),
+                    ship_candidate: Some(ship.id.clone()),
+                    candidate: Some(ship.source.clone()),
+                    child_candidate: None,
+                    requested_seq: ship.created_seq,
+                    result: None,
+                };
+                form.result = Some(fixture.cli.execute(&form).unwrap());
+                let mut evidence = other.evidence[0].clone();
+                evidence.id = thala_domain::ids::EvidenceId::from("b-old-integration");
+                evidence.subject = EvidenceSubject::ShipCandidate(ship.id.clone());
+                evidence.producer = EvidenceProducer::Gate {
+                    identity: other
+                        .gates
+                        .iter()
+                        .find(|gate| gate.evidence_surfaces.contains(&Surface::IntegrationTree))
+                        .unwrap()
+                        .identity(),
+                };
+                evidence.criteria = [thala_domain::ids::AcceptanceCriterionId::from("AC-3")].into();
+                evidence.required_surfaces = ship
+                    .surfaces(&other.candidates[0], other.spec.content_digest())
+                    .surfaces;
+                evidence.origin.job = thala_domain::ids::JobId::from("b-old-integration-job");
+                other.ship_candidates.push(ship.clone());
+                other.git_operations.push(form);
+                other.evidence.push(evidence.clone());
+                old_b = Some((ship, evidence));
+            }
+            write_claim_facts_fixture(&connection, &other).unwrap();
+        }
         let config = m4_fixture_config(&fixture, &facts);
-        process_claim(
-            &connection,
-            &config,
-            "runtime",
-            JobIsolation::UidSeparated,
-            &mut fixture.cli,
-            &facts.claim.id,
-            100,
-        )
-        .unwrap();
+        std::fs::create_dir_all(&config.paths.skills_root).unwrap();
+        std::fs::create_dir_all(&config.paths.skill_cache_root).unwrap();
+        let load = |id: &str| {
+            thala_store::facts::load_claim_facts(&connection, &ClaimId::from(id)).unwrap()
+        };
+        assert_eq!(
+            load("wp9-b").merge_queue.ahead,
+            vec![facts.claim.id.clone()]
+        );
+        assert_eq!(
+            load("wp9-c").merge_queue.ahead,
+            vec![facts.claim.id.clone(), ClaimId::from("wp9-b")]
+        );
+        let mut tips = TargetTipWatch::default();
+        // A is still requested here. Only the production tick may execute its CAS.
+        assert_eq!(
+            fixture.cli.resolve_ref("refs/heads/main").unwrap(),
+            Some(initial.clone())
+        );
+        for _ in 0..3 {
+            run_tick(
+                &connection,
+                &config,
+                "runtime",
+                JobIsolation::UidSeparated,
+                &mut fixture.cli,
+                &mut tips,
+            )
+            .unwrap();
+        }
+        let merged = thala_store::facts::load_merge_intent(&connection, &operation.id)
+            .unwrap()
+            .unwrap()
+            .planned_commit;
+        assert_eq!(
+            fixture.cli.resolve_ref("refs/heads/main").unwrap(),
+            Some(merged.clone())
+        );
         let remaining: i64 = connection
             .query_row(
                 "SELECT count(*) FROM merge_queue WHERE claim_id = ?1",
@@ -3399,6 +3554,47 @@ mod tests {
             )
             .unwrap();
         assert_eq!(remaining, 0, "V8 Done must apply HeadMerged before closure");
+        let b = load("wp9-b");
+        assert!(b.merge_queue.is_head, "B must take A's place");
+        assert_eq!(b.merge_queue.current_tip, merged);
+        let (old, evidence) = old_b.unwrap();
+        let new = b
+            .ship_candidates
+            .iter()
+            .find(|ship| ship.expected_target.commit == merged)
+            .expect("B must rebuild its ship candidate on A's merged tip");
+        assert_ne!(new.id, old.id);
+        assert_ne!(new.result_tree, old.result_tree);
+        assert_eq!(new.source, old.source);
+        let current = new.surfaces(&b.candidates[0], b.spec.content_digest());
+        let pins = b
+            .gates
+            .iter()
+            .map(|gate| gate.identity())
+            .collect::<Vec<_>>();
+        assert!(
+            matches!(
+                thala_domain::evidence::evidence_applicability(
+                    &evidence,
+                    &evidence.subject,
+                    &current,
+                    &pins
+                ),
+                Applicability::NotApplicable(_)
+            ),
+            "old base-dependent integration evidence must be invalidated"
+        );
+        assert!(b.jobs.iter().any(|job| job.current && job.input.ship_candidate_input.as_ref() == Some(&new.id)), "the replacement integration job must bind the new ship candidate: jobs={:?}; view={:?}", b.jobs, thala_store::facts::load_derived_view(&connection, &b.claim.id).unwrap());
+        let c = load("wp9-c");
+        assert!(!c.merge_queue.is_head);
+        assert_eq!(c.merge_queue.ahead, vec![b.claim.id.clone()]);
+        assert!(
+            !c.git_operations.iter().any(|operation| matches!(
+                operation.kind,
+                GitOperationKind::FormShipCandidate | GitOperationKind::Merge
+            )),
+            "C must not take B's place"
+        );
     }
 
     // F-MQ7: enqueue is derived alongside a Waiting action, with no job or Git action
@@ -3506,6 +3702,175 @@ mod tests {
                     Some(recycled)
                 );
             }
+        }
+    }
+
+    // F-MQ8 / m4-wp9-r6 (a): a completed M3 FormShipCandidate has no ship_refs row.
+    #[test]
+    fn s17f_6_cleanup_existing_m3_ship_ref_after_upgrade_and_reject() {
+        use thala_domain::closure::Closure;
+        use thala_domain::ids::{DecisionId, NonEmptyString};
+        use thala_domain::ports::GitOperationPort;
+        for interrupt_bookkeeping in [false, true] {
+            let (mut fixture, mut connection, facts, form) = m4_ship_fixture();
+            // Retain the M3 facts but remove the additive M4 schema, before creating the
+            // ship. Applying the actual 0005 below must start with an empty ship_refs.
+            connection
+                .pragma_update(None, "foreign_keys", false)
+                .unwrap();
+            let tables = thala_store::migrate::MIGRATIONS[4]
+                .1
+                .lines()
+                .filter_map(|line| line.strip_prefix("CREATE TABLE "))
+                .filter_map(|line| line.split_whitespace().next())
+                .collect::<Vec<_>>();
+            for table in tables.into_iter().rev() {
+                connection
+                    .execute_batch(&format!("DROP TABLE {table}"))
+                    .unwrap();
+            }
+            connection
+                .execute_batch(
+                    "ALTER TABLE budgets DROP COLUMN unit_kind; PRAGMA user_version = 4;",
+                )
+                .unwrap();
+            connection
+                .pragma_update(None, "foreign_keys", true)
+                .unwrap();
+            let GitOperationIntent::FormShipCandidate {
+                source,
+                source_commit,
+                target,
+                strategy,
+            } = form
+            else {
+                unreachable!()
+            };
+            let preview = fixture
+                .cli
+                .form_ship_candidate_preview_with_conflicts(&source_commit, &target.commit)
+                .unwrap();
+            let seq = next_facts_seq(&connection).unwrap();
+            let ship = ShipCandidate::new(
+                facts.claim.id.clone(),
+                source.clone(),
+                target.clone(),
+                strategy,
+                preview.0.clone(),
+                None,
+                seq,
+            );
+            let operation = GitOperation {
+                id: OperationId::from("m3-completed-form"),
+                claim: facts.claim.id.clone(),
+                kind: GitOperationKind::FormShipCandidate,
+                expected_source: Some(source_commit),
+                expected_target: Some(target),
+                strategy: Some(strategy),
+                expected_result: Some(ExpectedResult::ResultTree(preview.0)),
+                ship_candidate: Some(ship.id.clone()),
+                candidate: Some(source),
+                child_candidate: None,
+                requested_seq: seq,
+                result: None,
+            };
+            thala_store::write::insert_git_operation(&connection, &operation).unwrap();
+            let result = fixture.cli.execute(&operation).unwrap();
+            thala_store::write::record_git_operation_result_with_ship_candidate(
+                &connection,
+                &operation.id,
+                &result,
+                Some(&ship),
+            )
+            .unwrap();
+            thala_store::migrate::migrate(&mut connection).unwrap();
+            assert!(thala_store::facts::load_ship_refs(&connection, false)
+                .unwrap()
+                .is_empty());
+            let reference = format!("refs/thala/ship/{}/{}", facts.claim.id, ship.id);
+            assert!(fixture.cli.resolve_ref(&reference).unwrap().is_some());
+            thala_store::write::close_claim(
+                &connection,
+                &facts.claim.id,
+                &Closure::Reject {
+                    reason: NonEmptyString::new("reject after upgrade").unwrap(),
+                    decided_by: DecisionId::from("owner"),
+                },
+                100,
+                0,
+            )
+            .unwrap();
+            let config = m4_fixture_config(&fixture, &facts);
+            let original = fixture.cli.resolve_ref(&reference).unwrap().unwrap();
+            let unknown = format!("refs/thala/ship/{}/unknown", facts.claim.id);
+            fixture
+                .cli
+                .run_with_timeout(
+                    ["update-ref", &unknown, original.as_ref()],
+                    Duration::from_secs(10),
+                )
+                .unwrap();
+            fixture
+                .cli
+                .run_with_timeout(
+                    [
+                        "update-ref",
+                        &reference,
+                        ship.expected_target.commit.as_ref(),
+                    ],
+                    Duration::from_secs(10),
+                )
+                .unwrap();
+            let doctor = crate::worktree::worktree_reconcile(&config, &connection, 100);
+            assert!(doctor.iter().any(|entry| entry.kind
+                == thala_domain::projection::DoctorKind::TemporaryRefResidual
+                && entry.detail.contains("無法")));
+            assert_eq!(
+                fixture.cli.resolve_ref(&reference).unwrap(),
+                Some(ship.expected_target.commit.clone()),
+                "unreconciled historical refs must be preserved"
+            );
+            assert!(fixture.cli.resolve_ref(&unknown).unwrap().is_some());
+            assert!(thala_store::facts::load_ship_refs(&connection, false)
+                .unwrap()
+                .is_empty());
+            fixture
+                .cli
+                .run_with_timeout(
+                    ["update-ref", &reference, original.as_ref()],
+                    Duration::from_secs(10),
+                )
+                .unwrap();
+            if interrupt_bookkeeping {
+                connection.execute_batch("CREATE TRIGGER stop_existing_recycle BEFORE UPDATE OF recycled_seq ON ship_refs BEGIN SELECT RAISE(ABORT, 'crash after delete'); END;").unwrap();
+                crate::worktree::worktree_reconcile(&config, &connection, 101);
+                assert!(fixture.cli.resolve_ref(&reference).unwrap().is_none());
+                assert!(
+                    thala_store::facts::load_ship_refs(&connection, false)
+                        .unwrap()
+                        .is_empty(),
+                    "backfill and recycling must roll back together"
+                );
+                connection
+                    .execute_batch("DROP TRIGGER stop_existing_recycle")
+                    .unwrap();
+            }
+            crate::worktree::worktree_reconcile(&config, &connection, 102);
+            assert!(fixture.cli.resolve_ref(&reference).unwrap().is_none());
+            let recycled = thala_store::facts::load_ship_refs(&connection, false).unwrap();
+            assert_eq!(
+                recycled.len(),
+                1,
+                "every deleted historical ref must be accounted for"
+            );
+            assert_eq!(recycled[0].ship_candidate, ship.id);
+            assert_eq!(recycled[0].created_seq, ship.created_seq);
+            assert!(recycled[0].recycled_seq.is_some());
+            crate::worktree::worktree_reconcile(&config, &connection, 103);
+            assert_eq!(
+                thala_store::facts::load_ship_refs(&connection, false).unwrap(),
+                recycled
+            );
         }
     }
 

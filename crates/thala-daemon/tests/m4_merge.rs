@@ -21,7 +21,8 @@ use thala_testkit::builders::ClaimFactsBuilder;
 
 // F-MQ7. Run on Linux with:
 // cargo test -p thala-daemon --features test-support --test m4_merge -- --nocapture
-// Container invocation (same test body, fresh temporary state): docker/tests/wp9.sh
+// Linux container integration: docker/tests/wp9-linux.sh
+// ci-release acceptance (formal UID layout): docker/tests/wp9.sh CI_RELEASE_IMAGE
 // No fixture writes candidates, jobs, evidence, decisions, or merge results to SQLite.
 #[test]
 fn e0_development_claim_reaches_done_via_local_merge() {
@@ -474,4 +475,39 @@ fn e0_now() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs()
+}
+
+// F-MQ7's release driver feeds these standard contracts through the real CLI/harness.
+#[test]
+fn e0_ci_release_inputs_follow_development_contract() {
+    let submit: SubmitRecord = serde_json::from_str(include_str!(
+        "../../../docker/tests/fixtures/wp9-submit.json"
+    ))
+    .unwrap();
+    let plan: thala_domain::plan::Plan =
+        serde_json::from_str(include_str!("../../../docker/tests/fixtures/wp9-plan.json")).unwrap();
+    let workflow: thala_domain::workflow::Workflow = serde_json::from_str(include_str!(
+        "../../thala-domain/tests/fixtures/workflow/satisfy_until_done.json"
+    ))
+    .unwrap();
+    assert!(submit.spec.validate().is_ok());
+    assert!(!submit.authorization.same_uid_opt_in);
+    assert_eq!(plan.claim, submit.claim);
+    assert_eq!(plan.workflow, workflow.identity());
+    assert!(matches!(
+        thala_domain::plan::validate_plan(&plan, &submit.spec, &workflow),
+        thala_domain::plan::PlanValidation::Valid
+    ));
+    for raw in [
+        include_str!("../../../docker/tests/fixtures/wp9-gate-unit.json"),
+        include_str!("../../../docker/tests/fixtures/wp9-gate-integration.json"),
+    ] {
+        let gate: thala_domain::gate::Gate = serde_json::from_str(raw).unwrap();
+        assert!(plan
+            .gate_pins
+            .iter()
+            .any(|pin| pin.identity() == gate.identity()));
+        assert!(gate.required_environment.contains("runner=worktree-exec"));
+        assert_eq!(gate.ship_required, gate.id.as_ref() == "integration");
+    }
 }

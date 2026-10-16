@@ -2038,50 +2038,175 @@ fn cleanup_closed_claim_refs(
             ));
         }
         let temporary_prefix = format!("refs/thala/ship/{claim}/");
-        let mut references = git
+        let live = git
             .for_each_ref(&temporary_prefix)
             .map_err(git_io)?
             .into_iter()
-            .map(|(reference, _)| (reference, None))
             .collect::<BTreeMap<_, _>>();
-        // Include missing refs: a crash after deletion but before SQLite bookkeeping must
-        // converge on the next sweep without requiring the ref to reappear.
-        for record in thala_store::facts::load_ship_refs(connection, true).map_err(store_io)? {
-            if record.claim.as_ref() == claim {
-                references.insert(record.reference, Some(record.ship_candidate));
+        let registered = thala_store::facts::load_ship_refs(connection, false).map_err(store_io)?;
+        let claim_id = thala_domain::ids::ClaimId::from(claim.clone());
+        let ships =
+            thala_store::facts::load_ship_candidates(connection, &claim_id).map_err(store_io)?;
+        let operations =
+            thala_store::facts::load_git_operations(connection, &claim_id).map_err(store_io)?;
+        let mut references = live
+            .keys()
+            .map(|reference| (reference.clone(), None))
+            .collect::<BTreeMap<_, _>>();
+        for record in registered
+            .iter()
+            .filter(|record| record.claim == claim_id && record.recycled_seq.is_none())
+        {
+            references.insert(record.reference.clone(), Some((record.clone(), false)));
+        }
+        // Pre-0005 operations have no registration. Include their canonical ref even when
+        // absent, so a crash after Git deletion and before the atomic backfill can recover.
+        for ship in ships {
+            if registered
+                .iter()
+                .any(|record| record.ship_candidate == ship.id)
+            {
+                continue;
+            }
+            use thala_domain::git_operation::{
+                ExpectedResult, GitOperationFailure, GitOperationKind, GitOperationResult,
+            };
+            use thala_domain::ports::GitHistoryPort;
+            use thala_domain::ship_candidate::{MergeStrategy, ShipRefRecord};
+            let reference = format!("{temporary_prefix}{}", ship.id);
+            let verified = operations.iter().any(|operation| {
+                if operation.kind != GitOperationKind::FormShipCandidate
+                    || operation.candidate.as_ref() != Some(&ship.source)
+                    || operation.expected_target.as_ref() != Some(&ship.expected_target)
+                    || operation.strategy != Some(ship.strategy)
+                    || operation.expected_result
+                        != Some(ExpectedResult::ResultTree(ship.result_tree.clone()))
+                {
+                    return false;
+                }
+                let result_matches = match &operation.result {
+                    Some(GitOperationResult::Succeeded {
+                        ship_candidate: Some(id),
+                        ..
+                    }) => id == &ship.id && ship.conflict.is_none(),
+                    Some(GitOperationResult::Failed {
+                        failure: GitOperationFailure::Conflict,
+                        ..
+                    }) => ship.conflict.is_some(),
+                    _ => false,
+                };
+                if !result_matches {
+                    return false;
+                }
+                // Missing refs are the recovery half. Existing refs must still match the
+                // recorded result; never delete an unknown or externally replaced ref.
+                let Some(commit) = live.get(&reference) else {
+                    return true;
+                };
+                if ship.conflict.is_some() {
+                    return operation.expected_source.as_ref() == Some(commit);
+                }
+                let Some(source) = operation.expected_source.as_ref() else {
+                    return false;
+                };
+                let parents = match ship.strategy {
+                    MergeStrategy::MergeCommit => {
+                        vec![ship.expected_target.commit.clone(), source.clone()]
+                    }
+                    MergeStrategy::Squash | MergeStrategy::Rebase => {
+                        vec![ship.expected_target.commit.clone()]
+                    }
+                };
+                git.tree_of(commit).as_ref() == Some(&ship.result_tree)
+                    && git.parents(commit) == Some(parents)
+            });
+            if verified {
+                references.insert(
+                    reference.clone(),
+                    Some((
+                        ShipRefRecord {
+                            ship_candidate: ship.id,
+                            claim: claim_id.clone(),
+                            reference,
+                            created_seq: ship.created_seq,
+                            recycled_seq: None,
+                        },
+                        true,
+                    )),
+                );
             }
         }
-        for (reference, ship_candidate) in references {
+        for (reference, record) in references {
             if !crate::gates::git_effects_open(connection)? {
                 doctor.push(worktree_doctor(
                     DoctorKind::TemporaryRefResidual,
-                    Some(thala_domain::ids::ClaimId::from(claim.clone())),
+                    Some(claim_id.clone()),
                     None,
                     format!("{reference}: ReleaseSwitch 期間只報告，暫停回收"),
                 ));
                 continue;
             }
-            if let Err(error) = delete_ref_if_present(git, &reference) {
+            let Some((record, existing)) = record else {
                 doctor.push(worktree_doctor(
                     DoctorKind::TemporaryRefResidual,
-                    Some(thala_domain::ids::ClaimId::from(claim.clone())),
+                    Some(claim_id.clone()),
+                    None,
+                    format!("{reference}: 既有 ref 無法與 ship candidate 及操作結果對帳，保留"),
+                ));
+                continue;
+            };
+            let deletion = if existing {
+                // Bind deletion to the commit verified above, rather than rereading a
+                // replacement ref and accidentally deleting that unverified value.
+                match live.get(&reference) {
+                    Some(expected) => git
+                        .run_with_timeout(
+                            ["update-ref", "-d", &reference, expected.as_ref()],
+                            Duration::from_secs(10),
+                        )
+                        .map(|_| ())
+                        .map_err(git_io),
+                    None => match git.resolve_ref(&reference).map_err(git_io)? {
+                        None => Ok(()),
+                        Some(_) => Err(io::Error::other("既有 ref 已改變，保留至下輪重新對帳")),
+                    },
+                }
+            } else {
+                delete_ref_if_present(git, &reference)
+            };
+            if let Err(error) = deletion {
+                doctor.push(worktree_doctor(
+                    DoctorKind::TemporaryRefResidual,
+                    Some(claim_id.clone()),
                     None,
                     format!("{reference}: {error}"),
                 ));
                 continue;
             }
-            if let Some(ship_candidate) = ship_candidate {
-                let transaction = rusqlite::Transaction::new_unchecked(
-                    connection,
-                    rusqlite::TransactionBehavior::Immediate,
-                )
-                .map_err(sql_io)?;
-                let seq = thala_domain::ids::Seq(
-                    thala_store::seq::next_seq(&transaction).map_err(store_io)? as u64,
+            // Git I/O stays outside the store transaction. Backfill and recycling share
+            // one commit; the immutable M3 facts above also recover a rolled-back insert.
+            let transaction = rusqlite::Transaction::new_unchecked(
+                connection,
+                rusqlite::TransactionBehavior::Immediate,
+            )
+            .map_err(sql_io)?;
+            let seq = thala_store::seq::next_seq(&transaction).map_err(store_io)?;
+            if existing {
+                transaction.execute(
+                    "INSERT INTO ship_refs(ship_candidate_id, claim_id, ref_name, created_seq) VALUES (?1, ?2, ?3, ?4)",
+                    rusqlite::params![record.ship_candidate.as_ref(), record.claim.as_ref(), &record.reference, record.created_seq.0],
+                ).map_err(sql_io)?;
+            }
+            transaction.execute(
+                "UPDATE ship_refs SET recycled_seq = ?1 WHERE ship_candidate_id = ?2 AND recycled_seq IS NULL",
+                rusqlite::params![seq, record.ship_candidate.as_ref()],
+            ).map_err(sql_io)?;
+            transaction.commit().map_err(sql_io)?;
+            if existing {
+                eprintln!(
+                    "ship ref 回收來源：既有 ref {reference}（created_seq={}）",
+                    record.created_seq.0
                 );
-                transaction.commit().map_err(sql_io)?;
-                thala_store::write::recycle_ship_ref(connection, &ship_candidate, seq)
-                    .map_err(store_io)?;
             }
         }
     }

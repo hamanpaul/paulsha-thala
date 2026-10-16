@@ -3821,30 +3821,25 @@ mod tests {
                     Duration::from_secs(10),
                 )
                 .unwrap();
-            let doctor = crate::worktree::worktree_reconcile(&config, &connection, 100);
-            assert!(doctor.iter().any(|entry| entry.kind
-                == thala_domain::projection::DoctorKind::TemporaryRefResidual
-                && entry.detail.contains("無法")));
-            assert_eq!(
-                fixture.cli.resolve_ref(&reference).unwrap(),
-                Some(ship.expected_target.commit.clone()),
-                "unreconciled historical refs must be preserved"
-            );
+            // A closed claim owns the whole prefix, including refs with no candidate
+            // row and canonical refs whose value changed after FormShipCandidate.
+            crate::gates::set_gate(&connection, "ReleaseSwitch", true).unwrap();
+            crate::worktree::worktree_reconcile(&config, &connection, 100);
+            assert!(fixture.cli.resolve_ref(&reference).unwrap().is_some());
             assert!(fixture.cli.resolve_ref(&unknown).unwrap().is_some());
             assert!(thala_store::facts::load_ship_refs(&connection, false)
                 .unwrap()
                 .is_empty());
-            fixture
-                .cli
-                .run_with_timeout(
-                    ["update-ref", &reference, original.as_ref()],
-                    Duration::from_secs(10),
-                )
-                .unwrap();
+            crate::gates::set_gate(&connection, "ReleaseSwitch", false).unwrap();
+            crate::gates::set_gate(&connection, "Drain", true).unwrap();
             if interrupt_bookkeeping {
                 connection.execute_batch("CREATE TRIGGER stop_existing_recycle BEFORE UPDATE OF recycled_seq ON ship_refs BEGIN SELECT RAISE(ABORT, 'crash after delete'); END;").unwrap();
                 crate::worktree::worktree_reconcile(&config, &connection, 101);
                 assert!(fixture.cli.resolve_ref(&reference).unwrap().is_none());
+                assert!(
+                    fixture.cli.resolve_ref(&unknown).unwrap().is_none(),
+                    "failed bookkeeping must not prevent cleanup of remaining refs"
+                );
                 assert!(
                     thala_store::facts::load_ship_refs(&connection, false)
                         .unwrap()
@@ -3857,11 +3852,12 @@ mod tests {
             }
             crate::worktree::worktree_reconcile(&config, &connection, 102);
             assert!(fixture.cli.resolve_ref(&reference).unwrap().is_none());
+            assert!(fixture.cli.resolve_ref(&unknown).unwrap().is_none());
             let recycled = thala_store::facts::load_ship_refs(&connection, false).unwrap();
             assert_eq!(
                 recycled.len(),
                 1,
-                "every deleted historical ref must be accounted for"
+                "the historical candidate ref must be accounted for"
             );
             assert_eq!(recycled[0].ship_candidate, ship.id);
             assert_eq!(recycled[0].created_seq, ship.created_seq);

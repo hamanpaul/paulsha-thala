@@ -74,6 +74,15 @@ pub fn scan_skill_root(
     })
 }
 
+/// Whether the current skill generation is complete enough to adopt. Plain local roots have no
+/// generation link and remain valid; a `current` link must satisfy the same marker checks as the
+/// scanner before Core is allowed to replace its last completed snapshot.
+pub fn skill_generation_complete(skills_root: &Path) -> bool {
+    fs::canonicalize(skills_root)
+        .and_then(|root| generation_scan_root(&root).map(|_| ()))
+        .is_ok()
+}
+
 /// Resolve a completed generation when the stable skill root has a `current` link. A plain root
 /// remains supported for local deployments and existing M3 fixtures.
 fn generation_scan_root(root: &Path) -> io::Result<(PathBuf, Option<SkillSourceRecord>)> {
@@ -1683,6 +1692,7 @@ mod periodic_scan_tests {
 
         let error = scan_skill_root(&root, &directory.path().join("cache"), Seq(8)).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(!skill_generation_complete(&root));
     }
 
     #[cfg(unix)]

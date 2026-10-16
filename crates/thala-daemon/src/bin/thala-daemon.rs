@@ -464,12 +464,28 @@ fn run_daemon() -> io::Result<()> {
             break;
         }
         let mut doctor_entries = Vec::new();
-        if !Path::new(&config.paths.credential_source_dir).is_dir() {
+        let credential_source = Path::new(&config.paths.credential_source_dir);
+        for table in &config.harness_tables {
+            for file in
+                thala_daemon::cred::missing_source_files(credential_source, &table.credential_files)
+            {
+                doctor_entries.push(thala_domain::projection::DoctorEntry {
+                    kind: thala_domain::projection::DoctorKind::CredentialSourceMissing,
+                    claim: None,
+                    job: None,
+                    detail: format!(
+                        "credential source file is missing for {}: {file}",
+                        harness_name(table.harness)
+                    ),
+                });
+            }
+        }
+        if !thala_daemon::skills::skill_generation_complete(Path::new(&config.paths.skills_root)) {
             doctor_entries.push(thala_domain::projection::DoctorEntry {
-                kind: thala_domain::projection::DoctorKind::CredentialSourceMissing,
+                kind: thala_domain::projection::DoctorKind::SkillGenerationIncomplete,
                 claim: None,
                 job: None,
-                detail: "credential source directory is missing".into(),
+                detail: "current skill generation has no valid complete marker".into(),
             });
         }
         let (observed_source, observed_epoch) = runtime_epoch()?;
@@ -634,7 +650,7 @@ fn run_daemon() -> io::Result<()> {
         if shutdown_requested() {
             break;
         }
-        for harness in thala_daemon::schedule::tick(&connection, &config, unix_now())? {
+        for harness in thala_daemon::schedule::tick(&connection, &config, unix_now()) {
             if !pending_discovery.insert(harness) {
                 continue;
             }
@@ -1870,8 +1886,10 @@ fn drain_discovery(
         match receivers[index].try_recv() {
             Ok(record) => {
                 pending.remove(&record.harness);
-                records.insert(record.harness, record);
-                persist_discovery(records, connection)?;
+                let (merged, refresh_error) =
+                    merge_daemon_discovery(records.get(&record.harness), record, unix_now());
+                records.insert(merged.harness, merged);
+                persist_discovery(records, connection, refresh_error.as_deref())?;
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => index += 1,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -1882,9 +1900,24 @@ fn drain_discovery(
     Ok(())
 }
 
+fn merge_daemon_discovery(
+    previous: Option<&thala_domain::agent::DiscoveryRecord>,
+    fresh: thala_domain::agent::DiscoveryRecord,
+    now_unix: u64,
+) -> (thala_domain::agent::DiscoveryRecord, Option<String>) {
+    let refresh_error = discovery_refresh_error(&fresh);
+    let merged = if refresh_error.is_some() {
+        previous.cloned().unwrap_or(fresh)
+    } else {
+        thala_domain::agent::merge_discovery(previous, fresh, now_unix)
+    };
+    (merged, refresh_error)
+}
+
 fn persist_discovery(
     records: &BTreeMap<thala_domain::agent::HarnessKind, thala_domain::agent::DiscoveryRecord>,
     connection: &rusqlite::Connection,
+    refresh_error: Option<&str>,
 ) -> io::Result<()> {
     use thala_domain::agent::{DiscoveryRecord, LoginState};
     use thala_domain::authorization::AgentModel;
@@ -1918,10 +1951,28 @@ fn persist_discovery(
         connection,
         thala_domain::release::RefreshKind::AgentDiscovery,
         now,
-        None,
+        refresh_error,
     )
     .map_err(store_io)?;
     Ok(())
+}
+
+/// A failed refresh must not replace the last valid harness facts or advance `last_ok`. agy is
+/// specified to report an honest unknown login state, so only login-capable harnesses require the
+/// LoginStatus signal for a successful periodic refresh.
+fn discovery_refresh_error(record: &thala_domain::agent::DiscoveryRecord) -> Option<String> {
+    use thala_domain::agent::{DiscoverySignalKind, HarnessKind, LoginState};
+
+    if record.signals.is_empty() {
+        return Some("discovery produced no completed free-command observation".into());
+    }
+    if matches!(record.harness, HarnessKind::Codex | HarnessKind::Claude)
+        && record.login == LoginState::Unknown
+        && !record.signals.contains(&DiscoverySignalKind::LoginStatus)
+    {
+        return Some("discovery login observation did not complete".into());
+    }
+    None
 }
 
 fn reap_wrapper_children(children: &mut Vec<std::process::Child>) -> io::Result<()> {
@@ -2277,17 +2328,53 @@ fn store_io(error: impl std::fmt::Display) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::{
-        acquire_daemon_lock, monitor_endpoint_for_windows, normalize_monitor_endpoint,
-        open_lock_file, parse_crash_point, runtime_epoch_from, should_log_core_lock_transition,
-        try_lock, write_daemon_doctor, write_daemon_ready, CoreLockObservation, DaemonDeadlines,
-        DaemonReady,
+        acquire_daemon_lock, merge_daemon_discovery, monitor_endpoint_for_windows,
+        normalize_monitor_endpoint, open_lock_file, parse_crash_point, runtime_epoch_from,
+        should_log_core_lock_transition, try_lock, write_daemon_doctor, write_daemon_ready,
+        CoreLockObservation, DaemonDeadlines, DaemonReady,
     };
     use std::ffi::OsString;
     use std::fs;
     use thala_daemon::crash_point::CrashPoint;
+    use thala_domain::agent::{
+        DiscoveryRecord, DiscoverySignalKind, HarnessKind, LoginState, SkillSupport,
+    };
     use thala_domain::digest::Digest;
     use thala_domain::job::{runtime_instance_for, JobIsolation, RuntimeInstanceSource};
     use thala_domain::projection::{DoctorEntry, DoctorKind};
+
+    #[test]
+    fn s11_12_discovery_hang_does_not_replace_unexpired_logged_out_observation() {
+        let previous = DiscoveryRecord {
+            harness: HarnessKind::Codex,
+            cli_present: true,
+            version: Some("1.0".into()),
+            available_models: vec!["codex".into()],
+            login: LoginState::LoggedOut,
+            quota_readable: false,
+            skill_support: SkillSupport::MaterializedDirectory,
+            signals: std::collections::BTreeSet::from([
+                DiscoverySignalKind::CliVersion,
+                DiscoverySignalKind::LoginStatus,
+            ]),
+            observed_unix: 100,
+            login_failure_valid_until_unix: Some(200),
+        };
+        let timed_out = DiscoveryRecord {
+            login: LoginState::Unknown,
+            signals: std::collections::BTreeSet::from([DiscoverySignalKind::CliVersion]),
+            observed_unix: 110,
+            ..previous.clone()
+        };
+
+        let (merged, error) = merge_daemon_discovery(Some(&previous), timed_out, 110);
+
+        assert_eq!(
+            error.as_deref(),
+            Some("discovery login observation did not complete")
+        );
+        assert_eq!(merged, previous);
+    }
 
     #[test]
     fn s17c_6_main_loop_doctor_file_keeps_container_warning_across_ticks() {

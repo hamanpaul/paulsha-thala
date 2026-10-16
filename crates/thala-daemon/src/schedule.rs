@@ -36,30 +36,44 @@ struct TickContext<'a> {
 
 /// Execute non-blocking periodic work and return harnesses that the daemon should queue through
 /// its existing discovery pool. The actual discovery never runs while this lock is held.
-pub fn tick(
-    connection: &Connection,
-    config: &DaemonConfig,
-    now_unix: u64,
-) -> io::Result<Vec<HarnessKind>> {
-    crate::github::tick()?;
-    crate::disk::tick()?;
-    crate::retention::tick()?;
-    crate::storage_fault::probe_tick()?;
-    crate::container::probe_tick(connection)?;
-    crate::uid_lease::tick(connection)?;
+pub fn tick(connection: &Connection, config: &DaemonConfig, now_unix: u64) -> Vec<HarnessKind> {
+    if let Err(error) = crate::github::tick() {
+        eprintln!("periodic GitHub refresh failed: {error}");
+    }
+    if let Err(error) = crate::disk::tick() {
+        eprintln!("periodic disk sample failed: {error}");
+    }
+    if let Err(error) = crate::retention::tick() {
+        eprintln!("periodic retention failed: {error}");
+    }
+    if let Err(error) = crate::storage_fault::probe_tick() {
+        eprintln!("periodic storage probe failed: {error}");
+    }
+    if let Err(error) = crate::container::probe_tick(connection) {
+        eprintln!("periodic container probe failed: {error}");
+    }
+    if let Err(error) = crate::uid_lease::tick(connection) {
+        eprintln!("periodic UID lease reconciliation failed: {error}");
+    }
 
     let state = SCHEDULE_STATE.get_or_init(|| Mutex::new(ScheduleState::default()));
     let mut state = state
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    tick_state(
+    match tick_state(
         TickContext {
             connection,
             config,
             now_unix,
         },
         &mut state,
-    )
+    ) {
+        Ok(due) => due,
+        Err(error) => {
+            eprintln!("periodic credential poll failed: {error}");
+            Vec::new()
+        }
+    }
 }
 
 fn tick_state(context: TickContext<'_>, state: &mut ScheduleState) -> io::Result<Vec<HarnessKind>> {
@@ -81,14 +95,20 @@ fn tick_state(context: TickContext<'_>, state: &mut ScheduleState) -> io::Result
             state.credential_source.is_none() || state.credential_polls % 10 == 0;
         let result = fingerprint.and_then(|fingerprint| {
             let content = include_contents
-                .then(|| credential_fingerprint(source, true))
+                .then(|| credential_contents_fingerprint(source))
                 .transpose()?;
-            let changed = credential_source_changed(
-                state.credential_source.as_ref(),
-                state.credential_source_content.as_ref(),
-                &fingerprint,
-                content.as_ref(),
-            );
+            let changed = match state.credential_source.as_ref() {
+                Some(previous) => credential_source_changed(
+                    Some(previous),
+                    state.credential_source_content.as_ref(),
+                    &fingerprint,
+                    content.as_ref(),
+                ),
+                None => initial_credential_source_changed(
+                    source,
+                    Path::new(&config.paths.credential_cache_dir),
+                )?,
+            };
             if changed {
                 crate::cred::sync_from_source(
                     source,
@@ -103,14 +123,17 @@ fn tick_state(context: TickContext<'_>, state: &mut ScheduleState) -> io::Result
             Ok(())
         });
         let error = result.as_ref().err().map(ToString::to_string);
-        thala_store::write::record_refresh_freshness(
+        if let Err(error) = thala_store::write::record_refresh_freshness(
             connection,
             RefreshKind::CredentialPoll,
             now_unix,
             error.as_deref(),
-        )
-        .map_err(store_error)?;
-        result?;
+        ) {
+            eprintln!("credential refresh freshness write failed: {error}");
+        }
+        if let Err(error) = result {
+            eprintln!("credential poll deferred after error: {error}");
+        }
     }
 
     if state.last_discovery_unix.is_none() {
@@ -121,9 +144,18 @@ fn tick_state(context: TickContext<'_>, state: &mut ScheduleState) -> io::Result
         state.last_discovery_unix,
         now_unix,
         config.discovery_interval_secs,
-    ) {
+    ) || persisted_discovery_due(connection, now_unix, config.discovery_interval_secs)
+    {
         state.last_discovery_unix = Some(now_unix);
         due.extend(config.harness_tables.iter().map(|table| table.harness));
+    }
+    match thala_store::facts::load_runtime_agent_observations(connection) {
+        Ok((records, quotas)) => {
+            due.extend(crate::discovery::rediscovery_due(
+                &records, &quotas, now_unix,
+            ));
+        }
+        Err(error) => eprintln!("periodic discovery freshness read failed: {error}"),
     }
     // AgentDiscovery freshness is written by the persistence caller after its free commands
     // complete.  Scheduling is not a successful observation.
@@ -145,6 +177,13 @@ fn credential_source_changed(
         || content.is_some_and(|content| previous_content != Some(content))
 }
 
+/// Startup publishes a credential cache before the first poll. The first poll must compare the
+/// current source to that published generation: otherwise a removal between startup and this poll
+/// becomes the baseline and leaves the revoked credentials in the cache forever.
+fn initial_credential_source_changed(source: &Path, cache: &Path) -> io::Result<bool> {
+    Ok(credential_contents_fingerprint(source)? != credential_contents_fingerprint(cache)?)
+}
+
 fn periodic_discovery_due(
     last_discovery_unix: Option<u64>,
     now_unix: u64,
@@ -152,6 +191,20 @@ fn periodic_discovery_due(
 ) -> bool {
     last_discovery_unix
         .is_some_and(|previous| now_unix.saturating_sub(previous) >= interval_secs.max(1))
+}
+
+/// The daemon owns secret-bearing rediscovery.  Persisted freshness is authoritative across a
+/// Core restart, while the in-process timestamp above merely prevents duplicate startup work.
+fn persisted_discovery_due(connection: &Connection, now_unix: u64, interval_secs: u64) -> bool {
+    thala_store::facts::load_refresh_freshness(connection)
+        .ok()
+        .and_then(|freshness| {
+            freshness
+                .into_iter()
+                .find(|record| record.kind == RefreshKind::AgentDiscovery)
+        })
+        .and_then(|record| record.last_ok_unix)
+        .is_some_and(|last_ok| now_unix.saturating_sub(last_ok) >= interval_secs.max(1))
 }
 
 /// Metadata notices normal changes; every tenth pass includes file content to catch a replacement
@@ -216,6 +269,52 @@ fn credential_fingerprint(root: &Path, include_contents: bool) -> io::Result<Dig
     Ok(Digest::of(&records))
 }
 
+/// Content comparison intentionally excludes inode and mtime. Cache publication necessarily
+/// creates new inodes and timestamps, so those metadata fields can only identify a source change,
+/// never equality between the source and the published cache generation.
+fn credential_contents_fingerprint(root: &Path) -> io::Result<Digest> {
+    if fs::symlink_metadata(root).is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
+        return Ok(Digest::of(&vec![("missing".to_owned(), None::<Digest>)]));
+    }
+    let metadata = fs::symlink_metadata(root)?;
+    if !metadata.file_type().is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "credential source is not a directory",
+        ));
+    }
+    let mut pending = vec![root.to_path_buf()];
+    let mut records = Vec::new();
+    while let Some(directory) = pending.pop() {
+        let mut entries = fs::read_dir(&directory)?.collect::<Result<Vec<_>, _>>()?;
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let metadata = fs::symlink_metadata(&path)?;
+            let relative = path
+                .strip_prefix(root)
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "credential path escaped source")
+                })?
+                .to_string_lossy()
+                .into_owned();
+            if metadata.file_type().is_dir() {
+                pending.push(path);
+                records.push((relative, None));
+            } else if metadata.file_type().is_file() {
+                records.push((relative, Some(Digest::of(&fs::read(path)?))));
+            } else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "credential source contains a non-regular entry",
+                ));
+            }
+        }
+    }
+    records.sort();
+    Ok(Digest::of(&records))
+}
+
 #[cfg(unix)]
 fn inode(metadata: &fs::Metadata) -> u64 {
     use std::os::unix::fs::MetadataExt;
@@ -226,10 +325,6 @@ fn inode(metadata: &fs::Metadata) -> u64 {
 #[cfg(not(unix))]
 fn inode(_metadata: &fs::Metadata) -> u64 {
     0
-}
-
-fn store_error(error: impl std::fmt::Display) -> io::Error {
-    io::Error::other(error.to_string())
 }
 
 #[cfg(test)]
@@ -298,5 +393,21 @@ mod tests {
             &fingerprint,
             Some(&Digest::of(&"replacement-content"))
         ));
+    }
+
+    #[test]
+    fn s11_12_initial_credential_poll_detects_startup_then_revoke() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source");
+        let cache = directory.path().join("cache");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(source.join("codex.json"), b"credential-a").unwrap();
+        fs::write(cache.join("codex.json"), b"credential-a").unwrap();
+
+        assert!(!initial_credential_source_changed(&source, &cache).unwrap());
+
+        fs::remove_file(source.join("codex.json")).unwrap();
+        assert!(initial_credential_source_changed(&source, &cache).unwrap());
     }
 }

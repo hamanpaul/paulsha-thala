@@ -3,6 +3,16 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{OnceLock, RwLock};
+
+/// A discovery task copies all of its declared credentials while holding one read lease. A
+/// synchronizer holds the writer lease across the replacement, so a task receives either the
+/// previous complete cache or the next complete cache, never a partially rebuilt directory.
+static CACHE_GENERATION_LOCK: OnceLock<RwLock<()>> = OnceLock::new();
+
+fn cache_generation_lock() -> &'static RwLock<()> {
+    CACHE_GENERATION_LOCK.get_or_init(|| RwLock::new(()))
+}
 
 /// 啟動序列第 7 步（§5.2）。tmpfs 快取不具持久性，因此每次啟動都從來源重建。
 pub fn initial_sync(source_dir: &Path, cache_dir: &Path) -> io::Result<()> {
@@ -16,6 +26,9 @@ pub fn cache_file(cache_dir: &Path, name: &str) -> PathBuf {
 
 /// 讀取快取內容；不存在回 `None`。
 pub fn read_cached(cache_dir: &Path, name: &str) -> io::Result<Option<Vec<u8>>> {
+    let _lease = cache_generation_lock()
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let relative = relative_path(name)?;
     let path = cache_dir.join(relative);
     match fs::symlink_metadata(&path) {
@@ -29,8 +42,27 @@ pub fn read_cached(cache_dir: &Path, name: &str) -> io::Result<Option<Vec<u8>>> 
     }
 }
 
+/// Return declared credential paths that are absent or unsafe in the host source directory.
+/// Callers use the paths only to attribute a doctor entry; credential bytes are never read here.
+pub fn missing_source_files(source_dir: &Path, files: &[String]) -> Vec<String> {
+    files
+        .iter()
+        .filter(|file| {
+            let Ok(relative) = relative_path(file) else {
+                return true;
+            };
+            !fs::symlink_metadata(source_dir.join(relative))
+                .is_ok_and(|metadata| metadata.file_type().is_file())
+        })
+        .cloned()
+        .collect()
+}
+
 /// 由 host 來源目錄同步到快取（新增、變更、刪除）。來源讀取失敗時不保留舊憑證。
 pub fn sync_from_source(source_dir: &Path, cache_dir: &Path) -> io::Result<()> {
+    let _lease = cache_generation_lock()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     clear_cache(cache_dir)?;
     match fs::symlink_metadata(source_dir) {
         Ok(metadata) if metadata.file_type().is_dir() => {}
@@ -54,6 +86,9 @@ pub(crate) fn copy_cached_files(
     destination_root: &Path,
     files: &[String],
 ) -> io::Result<()> {
+    let _lease = cache_generation_lock()
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     for file in files {
         let relative = relative_path(file)?;
         let source = cache_dir.join(&relative);
@@ -221,8 +256,13 @@ fn set_private_file_mode(_path: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{read_cached, sync_from_source};
+    use super::{
+        cache_generation_lock, copy_cached_files, missing_source_files, read_cached,
+        sync_from_source,
+    };
     use std::fs;
+    use std::sync::mpsc;
+    use std::time::Duration;
 
     #[test]
     fn s11_12_credential_dir_rename_replace_detected() {
@@ -266,5 +306,57 @@ mod tests {
         sync_from_source(&source, &cache).unwrap();
 
         assert_eq!(read_cached(&cache, "claude.json").unwrap(), None);
+    }
+
+    #[test]
+    fn s11_12_missing_single_harness_credential_is_reported_with_a_present_parent() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("claude.json"), b"present").unwrap();
+        let files = vec!["codex.json".to_owned(), "claude.json".to_owned()];
+
+        assert_eq!(missing_source_files(&source, &files), vec!["codex.json"]);
+    }
+
+    #[test]
+    fn s11_12_discovery_copy_waits_for_a_complete_credential_generation() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source");
+        let cache = directory.path().join("cache");
+        let destination = directory.path().join("discovery-home");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("codex.json"), b"codex").unwrap();
+        fs::write(source.join("claude.json"), b"claude").unwrap();
+        sync_from_source(&source, &cache).unwrap();
+
+        let lease = cache_generation_lock().write().unwrap();
+        let (started_at, started) = mpsc::channel();
+        let (finished_at, finished) = mpsc::channel();
+        let cache_for_reader = cache.clone();
+        let destination_for_reader = destination.clone();
+        let reader = std::thread::spawn(move || {
+            started_at.send(()).unwrap();
+            let result = copy_cached_files(
+                &cache_for_reader,
+                &destination_for_reader,
+                &["codex.json".to_owned(), "claude.json".to_owned()],
+            );
+            finished_at.send(result).unwrap();
+        });
+        started.recv().unwrap();
+        assert!(finished.recv_timeout(Duration::from_millis(30)).is_err());
+        drop(lease);
+        finished
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap()
+            .unwrap();
+        reader.join().unwrap();
+
+        assert_eq!(fs::read(destination.join("codex.json")).unwrap(), b"codex");
+        assert_eq!(
+            fs::read(destination.join("claude.json")).unwrap(),
+            b"claude"
+        );
     }
 }

@@ -220,30 +220,15 @@ pub fn run_wrapper(
                     .join("payload.json")
                     .to_string_lossy(),
             );
-            let mechanically_observed = fs::read(&stdout_path)
-                .map(|stdout| {
-                    crate::discovery::mechanically_observed_skills(
-                        harness,
-                        &stdout,
-                        Path::new(&launch.skill_mount),
-                        &launch.materialized_skills,
-                    )
-                })
-                .unwrap_or_default();
-            if !mechanically_observed.is_empty() {
-                if collected.used_skills != mechanically_observed {
-                    eprintln!(
-                        "skill usage self-report differs from mechanically observed {} event",
-                        match harness {
-                            HarnessKind::Codex => "codex",
-                            HarnessKind::Claude => "claude",
-                            HarnessKind::Agy | HarnessKind::Pi => "unreachable",
-                        }
-                    );
-                }
-                collected.used_skills = mechanically_observed;
-                collected.skill_usage_reported = true;
-            }
+            let mechanically_observed = fs::read(&stdout_path).ok().and_then(|stdout| {
+                crate::discovery::mechanically_observed_skills(
+                    harness,
+                    &stdout,
+                    Path::new(&launch.skill_mount),
+                    &launch.materialized_skills,
+                )
+            });
+            adopt_mechanically_observed_skills(&mut collected, harness, mechanically_observed);
             if payload_is_unparseable(&Path::new(&launch.job_home).join("payload.json"), &launch) {
                 collected
                     .failure_markers
@@ -1612,6 +1597,28 @@ fn empty_collected_facts() -> CollectedFacts {
     }
 }
 
+fn adopt_mechanically_observed_skills(
+    collected: &mut CollectedFacts,
+    harness: HarnessKind,
+    mechanically_observed: Option<Vec<(String, Digest)>>,
+) {
+    let Some(mechanically_observed) = mechanically_observed else {
+        return;
+    };
+    if collected.used_skills != mechanically_observed {
+        eprintln!(
+            "skill usage self-report differs from mechanically observed {} event",
+            match harness {
+                HarnessKind::Codex => "codex",
+                HarnessKind::Claude => "claude",
+                HarnessKind::Agy | HarnessKind::Pi => "unreachable",
+            }
+        );
+    }
+    collected.used_skills = mechanically_observed;
+    collected.skill_usage_reported = true;
+}
+
 fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1628,8 +1635,24 @@ fn invalid_data(message: impl Into<String>) -> io::Error {
 
 #[cfg(test)]
 mod launch_validation_tests {
-    use super::wrapper_invocation_valid;
+    use super::{
+        adopt_mechanically_observed_skills, empty_collected_facts, wrapper_invocation_valid,
+    };
     use std::path::Path;
+    use thala_domain::agent::HarnessKind;
+    use thala_domain::digest::Digest;
+
+    #[test]
+    fn s9_6_successful_empty_mechanical_observation_overrides_self_report() {
+        let mut collected = empty_collected_facts();
+        collected.used_skills = vec![("required".to_owned(), Digest::of(&"required"))];
+        collected.skill_usage_reported = true;
+
+        adopt_mechanically_observed_skills(&mut collected, HarnessKind::Codex, Some(Vec::new()));
+
+        assert!(collected.used_skills.is_empty());
+        assert!(collected.skill_usage_reported);
+    }
 
     #[test]
     fn wrapper_invocation_requires_known_version_and_matching_unique_nonce() {

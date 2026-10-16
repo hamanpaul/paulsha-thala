@@ -603,16 +603,17 @@ fn build_discovery_environment(
     Ok(environment)
 }
 
-/// Prefer harness events that prove a read of a materialized SKILL.md over payload self-report.
-/// The parser deliberately accepts only the event forms observed for Codex and Claude.
+/// Prefer completed harness events that prove a read of a materialized SKILL.md over payload
+/// self-report. `None` means the stream could not be observed; `Some(empty)` is a successful
+/// observation that no materialized skill was read.
 pub(crate) fn mechanically_observed_skills(
     harness: HarnessKind,
     stdout: &[u8],
     skill_mount: &Path,
     materialized_skills: &[(String, Digest)],
-) -> Vec<(String, Digest)> {
+) -> Option<Vec<(String, Digest)>> {
     if !matches!(harness, HarnessKind::Codex | HarnessKind::Claude) {
-        return Vec::new();
+        return None;
     }
     let targets = materialized_skills
         .iter()
@@ -629,57 +630,149 @@ pub(crate) fn mechanically_observed_skills(
         })
         .collect::<Vec<_>>();
     let mut observed = BTreeSet::new();
+    let mut claude_reads = BTreeMap::new();
+    let mut observed_stream = false;
     for line in stdout.split(|byte| *byte == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
         let Ok(event) = serde_json::from_slice::<serde_json::Value>(line) else {
             continue;
         };
-        let read_paths = match harness {
-            HarnessKind::Codex
-                if event.get("type").and_then(serde_json::Value::as_str)
-                    == Some("command_execution") =>
-            {
-                event
-                    .get("command")
-                    .and_then(serde_json::Value::as_str)
-                    .filter(|command| codex_command_reads_skill(command, &targets))
-                    .into_iter()
-                    .collect::<Vec<_>>()
-            }
-            HarnessKind::Claude => event
-                .get("message")
-                .and_then(|message| message.get("content"))
-                .and_then(serde_json::Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter(|content| {
-                    content.get("type").and_then(serde_json::Value::as_str) == Some("tool_use")
-                        && content.get("name").and_then(serde_json::Value::as_str) == Some("Read")
-                })
-                .filter_map(|content| content.get("input"))
-                .filter_map(|input| input.get("file_path"))
-                .filter_map(serde_json::Value::as_str)
-                .collect::<Vec<_>>(),
-            _ => Vec::new(),
-        };
-        for read_path in read_paths {
-            for (target, name, _) in &targets {
-                if read_path == target
-                    || (harness == HarnessKind::Codex && read_path.contains(target))
-                {
-                    observed.insert(name.clone());
+        match harness {
+            HarnessKind::Codex => {
+                observed_stream |= is_codex_stream_event(&event);
+                if let Some(command) = completed_codex_command(&event) {
+                    for (target, name, _) in &targets {
+                        if codex_command_reads_skill(command, target) {
+                            observed.insert(name.clone());
+                        }
+                    }
                 }
             }
+            HarnessKind::Claude => {
+                observed_stream |= is_claude_stream_event(&event);
+                record_claude_read_requests(&event, &targets, &mut claude_reads);
+                record_completed_claude_reads(&event, &claude_reads, &mut observed);
+            }
+            HarnessKind::Agy | HarnessKind::Pi => return None,
         }
     }
-    materialized_skills
-        .iter()
-        .filter(|(name, _)| observed.contains(name))
-        .cloned()
-        .collect()
+    observed_stream.then(|| {
+        materialized_skills
+            .iter()
+            .filter(|(name, _)| observed.contains(name))
+            .cloned()
+            .collect()
+    })
 }
 
-fn codex_command_reads_skill(command: &str, targets: &[(String, String, Digest)]) -> bool {
-    let Some(program) = command.split_whitespace().next() else {
+/// A syntactically valid arbitrary JSON value is not evidence that the harness stream was
+/// observed. Only its documented event envelopes authorize an empty mechanical observation to
+/// override the payload self-report.
+fn is_codex_stream_event(event: &serde_json::Value) -> bool {
+    matches!(
+        event.get("type").and_then(serde_json::Value::as_str),
+        Some(
+            "thread.started"
+                | "turn.started"
+                | "turn.completed"
+                | "item.started"
+                | "item.completed"
+                | "command_execution"
+                | "error"
+        )
+    )
+}
+
+fn is_claude_stream_event(event: &serde_json::Value) -> bool {
+    matches!(
+        event.get("type").and_then(serde_json::Value::as_str),
+        Some("assistant" | "user" | "system" | "result")
+    )
+}
+
+fn completed_codex_command(event: &serde_json::Value) -> Option<&str> {
+    let item = match event.get("type").and_then(serde_json::Value::as_str) {
+        Some("command_execution") => event,
+        Some("item.completed") => event.get("item")?,
+        _ => return None,
+    };
+    (item.get("type").and_then(serde_json::Value::as_str) == Some("command_execution"))
+        .then_some(())?;
+    let exit_code = item.get("exit_code").and_then(serde_json::Value::as_i64);
+    let status = item.get("status").and_then(serde_json::Value::as_str);
+    if exit_code != Some(0) && status != Some("completed") {
+        return None;
+    }
+    item.get("command").and_then(serde_json::Value::as_str)
+}
+
+fn record_claude_read_requests(
+    event: &serde_json::Value,
+    targets: &[(String, String, Digest)],
+    reads: &mut BTreeMap<String, String>,
+) {
+    for content in event
+        .get("message")
+        .and_then(|message| message.get("content"))
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if content.get("type").and_then(serde_json::Value::as_str) != Some("tool_use")
+            || content.get("name").and_then(serde_json::Value::as_str) != Some("Read")
+        {
+            continue;
+        }
+        let (Some(id), Some(path)) = (
+            content.get("id").and_then(serde_json::Value::as_str),
+            content
+                .get("input")
+                .and_then(|input| input.get("file_path"))
+                .and_then(serde_json::Value::as_str),
+        ) else {
+            continue;
+        };
+        if let Some((_, name, _)) = targets.iter().find(|(target, _, _)| path == target) {
+            reads.insert(id.to_owned(), name.clone());
+        }
+    }
+}
+
+fn record_completed_claude_reads(
+    event: &serde_json::Value,
+    reads: &BTreeMap<String, String>,
+    observed: &mut BTreeSet<String>,
+) {
+    let content = event
+        .get("message")
+        .and_then(|message| message.get("content"))
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten();
+    for result in content {
+        if result.get("type").and_then(serde_json::Value::as_str) != Some("tool_result")
+            || result.get("is_error").and_then(serde_json::Value::as_bool) == Some(true)
+        {
+            continue;
+        }
+        if let Some(name) = result
+            .get("tool_use_id")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|id| reads.get(id))
+        {
+            observed.insert(name.clone());
+        }
+    }
+}
+
+fn codex_command_reads_skill(command: &str, target: &str) -> bool {
+    let arguments = command
+        .split_whitespace()
+        .map(|argument| argument.trim_matches(['\'', '\"']))
+        .collect::<Vec<_>>();
+    let Some(program) = arguments.first() else {
         return false;
     };
     let program = Path::new(program)
@@ -689,10 +782,10 @@ fn codex_command_reads_skill(command: &str, targets: &[(String, String, Digest)]
     if !matches!(program, "cat" | "head" | "less" | "more" | "sed" | "tail") {
         return false;
     }
-    command
-        .split_whitespace()
-        .map(|argument| argument.trim_matches(['\'', '\"']))
-        .any(|argument| targets.iter().any(|(path, _, _)| argument == path))
+    !arguments
+        .iter()
+        .any(|argument| matches!(*argument, "--help" | "-h"))
+        && arguments.iter().skip(1).any(|argument| *argument == target)
 }
 
 fn push_unique_canonical_path(paths: &mut Vec<PathBuf>, candidate: PathBuf) {
@@ -2770,9 +2863,9 @@ mod tests {
             ("periodic-skill".to_owned(), Digest::of(&"periodic")),
             ("other".to_owned(), Digest::of(&"other")),
         ];
-        let codex =
-            br#"{"type":"command_execution","command":"cat /skills/periodic-skill/SKILL.md"}"#;
-        let claude = br#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"/skills/other/SKILL.md"}}]}}"#;
+        let codex = br#"{"type":"item.completed","item":{"type":"command_execution","command":"cat /skills/periodic-skill/SKILL.md","exit_code":0}}"#;
+        let claude = br##"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"read-1","name":"Read","input":{"file_path":"/skills/other/SKILL.md"}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"read-1","content":"# skill"}]}}"##;
 
         assert_eq!(
             mechanically_observed_skills(
@@ -2781,7 +2874,7 @@ mod tests {
                 Path::new("/skills"),
                 &materialized
             ),
-            vec![("periodic-skill".to_owned(), Digest::of(&"periodic"))]
+            Some(vec![("periodic-skill".to_owned(), Digest::of(&"periodic"))])
         );
         assert_eq!(
             mechanically_observed_skills(
@@ -2790,21 +2883,99 @@ mod tests {
                 Path::new("/skills"),
                 &materialized
             ),
-            vec![("other".to_owned(), Digest::of(&"other"))]
+            Some(vec![("other".to_owned(), Digest::of(&"other"))])
         );
-        assert!(mechanically_observed_skills(
+        assert_eq!(mechanically_observed_skills(
             HarnessKind::Codex,
-            br#"{"type":"command_execution","command":"echo /skills/periodic-skill/SKILL.md"}"#,
+            br#"{"type":"item.completed","item":{"type":"command_execution","command":"cat --help /skills/periodic-skill/SKILL.md","exit_code":0}}"#,
             Path::new("/skills"),
             &materialized
-        )
-        .is_empty());
+        ), Some(Vec::new()));
+        assert_eq!(
+            mechanically_observed_skills(
+                HarnessKind::Codex,
+                br#"{"ordinary":"json"}"#,
+                Path::new("/skills"),
+                &materialized
+            ),
+            None
+        );
+        assert_eq!(mechanically_observed_skills(
+            HarnessKind::Claude,
+            br#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"read-failed","name":"Read","input":{"file_path":"/skills/other/SKILL.md"}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"read-failed","is_error":true,"content":"permission denied"}]}}"#,
+            Path::new("/skills"),
+            &materialized
+        ), Some(Vec::new()));
     }
 
+    #[cfg(unix)]
     #[test]
     fn s11_12_discovery_temp_home_removed_after_task() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
         let directory = tempfile::tempdir().unwrap();
         let temporary_root = directory.path().join("tmp");
+        let cache = directory.path().join("cache");
+        let environment_log = directory.path().join("discovery-environment.log");
+        let executable = directory.path().join("free-discovery");
+        fs::create_dir_all(cache.join(".codex")).unwrap();
+        fs::write(cache.join(".codex/auth.json"), b"cached credential").unwrap();
+        fs::write(
+            &executable,
+            format!(
+                "#!/bin/sh\nprintf '%s|%s\\n' \"$HOME\" \"$USERPROFILE\" > '{}'\ntest -d \"$HOME\"\n",
+                environment_log.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        let mut permissions = fs::metadata(&executable).unwrap().permissions();
+        permissions.set_mode(0o700);
+        fs::set_permissions(&executable, permissions).unwrap();
+        let table = crate::agents::load_harness_command_table(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/harness/codex.json"
+        ))
+        .unwrap();
+        let task = DiscoveryTask {
+            table: table.clone(),
+            executable: Some(executable.to_string_lossy().into_owned()),
+            environment: BTreeMap::new(),
+            credential_cache_dir: cache.to_string_lossy().into_owned(),
+            job_tmp_root: temporary_root.to_string_lossy().into_owned(),
+            discovery_uid: None,
+            toolchain_executables: BTreeMap::new(),
+        };
+
+        let record = run_discovery_task(task);
+        assert!(record.cli_present);
+        let observed = fs::read_to_string(&environment_log).unwrap();
+        let (home, userprofile) = observed.trim_end().split_once('|').unwrap();
+        assert_eq!(home, userprofile);
+        assert!(home.contains("/tmp/discovery-"));
+        assert!(!Path::new(home).exists());
+        assert!(fs::read_dir(&temporary_root).unwrap().next().is_none());
+
+        let failed_cache = directory.path().join("failed-cache");
+        fs::create_dir_all(failed_cache.join(".codex")).unwrap();
+        symlink(
+            directory.path().join("outside-credential"),
+            failed_cache.join(".codex/auth.json"),
+        )
+        .unwrap();
+        let failed = run_discovery_task(DiscoveryTask {
+            table,
+            executable: Some(executable.to_string_lossy().into_owned()),
+            environment: BTreeMap::new(),
+            credential_cache_dir: failed_cache.to_string_lossy().into_owned(),
+            job_tmp_root: temporary_root.to_string_lossy().into_owned(),
+            discovery_uid: None,
+            toolchain_executables: BTreeMap::new(),
+        });
+        assert!(!failed.cli_present);
+        assert!(fs::read_dir(&temporary_root).unwrap().next().is_none());
+
+        // This represents a daemon killed between temporary HOME creation and task cleanup.
         let stale = temporary_root.join("discovery-7");
         let retained = temporary_root.join("job-7");
         fs::create_dir_all(&stale).unwrap();

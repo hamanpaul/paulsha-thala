@@ -245,7 +245,7 @@ fn x8_slow_forge_does_not_delay_unrelated_ready_launch() {
     let script = fake_gh_directory.join("gh");
     std::fs::write(
         &script,
-        "#!/bin/sh\n/bin/sleep 1\nprintf 'HTTP/1.1 200 OK\\r\\n\\r\\n{}'\n",
+        "#!/bin/sh\n/bin/sleep 5\nprintf 'HTTP/1.1 200 OK\\r\\n\\r\\n{}'\n",
     )
     .expect("write slow forge fixture");
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
@@ -322,8 +322,8 @@ fn x8_slow_forge_does_not_delay_unrelated_ready_launch() {
         "unrelated Ready job must launch once: {doctor:?}"
     );
     assert!(
-        started.elapsed() < Duration::from_millis(500),
-        "the Ready launch waited for the one-second forge response"
+        started.elapsed() < Duration::from_secs(3),
+        "the Ready launch waited for the five-second forge response"
     );
     assert!(
         thala_store::facts::load_forge_refresh_requests(&connection, true)

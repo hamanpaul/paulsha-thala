@@ -1463,6 +1463,11 @@ fn run_git_operation_with_state(
     reconciliation_path: Option<&Path>,
 ) -> io::Result<()> {
     ensure_git_io_outside_store_transaction(connection)?;
+    // D-27 also covers preparation: merge-tree --write-tree writes Git objects.
+    // Defer before any Git I/O or intent persistence so the next tick can retry.
+    if !crate::gates::git_effects_open(connection)? {
+        return Ok(());
+    }
     let seq = next_facts_seq(connection)?;
     let mut ship_candidate_fact = None;
     let operation_digest = Digest::of(&(&facts.claim.id, intent, seq)).to_string();
@@ -3046,13 +3051,13 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "test-support")]
+    #[cfg(all(feature = "test-support", target_os = "linux"))]
     #[test]
     fn s7_merge_intent_reused_after_kill_before_cas() {
         use thala_domain::ports::GitHistoryPort;
-        const CHILD: &str = "THALA_WP9_MERGE_CHILD";
-        if let Ok(directory) = std::env::var(CHILD) {
-            let directory = Path::new(&directory);
+        // The child runs inside the temporary fixture repo with its persisted database.
+        if Path::new("restart.db").is_file() {
+            let directory = Path::new(".");
             let connection =
                 thala_store::connection::open_path(&directory.join("restart.db")).unwrap();
             let git = GitCli::open(directory).unwrap();
@@ -3061,7 +3066,7 @@ mod tests {
                 &thala_domain::ids::ClaimId::from("wp9"),
             )
             .unwrap();
-            let point = serde_json::from_str(&std::env::var("THALA_WP9_CRASH").unwrap()).unwrap();
+            let point = serde_json::from_reader(std::io::stdin()).unwrap();
             crate::crash_point::arm(Some(point));
             reconcile_pending_git_operations(&connection, &git, &facts).unwrap();
             return;
@@ -3076,25 +3081,22 @@ mod tests {
                 .execute("VACUUM INTO ?1", [db.to_str().unwrap()])
                 .unwrap();
             drop(connection);
-            let executable = fixture.dir.path().join(if cfg!(windows) {
-                "core-test.exe"
-            } else {
-                "core-test"
-            });
-            #[cfg(target_os = "linux")]
-            std::fs::copy("/proc/self/exe", &executable).unwrap();
-            #[cfg(not(target_os = "linux"))]
-            std::fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
-            let output = std::process::Command::new(executable)
+            // F-MQ10 is Linux-only. Re-exec the running binary without copying it, which
+            // also avoids ETXTBSY from another test thread inheriting the copy's writer.
+            let mut child = std::process::Command::new("/proc/self/exe")
+                .current_dir(fixture.dir.path())
                 .args([
                     "--exact",
                     "core_loop::tests::s7_merge_intent_reused_after_kill_before_cas",
                     "--nocapture",
                 ])
-                .env(CHILD, fixture.dir.path())
-                .env("THALA_WP9_CRASH", format!("\"{point}\""))
-                .output()
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
                 .unwrap();
+            serde_json::to_writer(child.stdin.take().unwrap(), point).unwrap();
+            let output = child.wait_with_output().unwrap();
             assert!(!output.status.success(), "Core must stop at {point}");
             let connection = thala_store::connection::open_path(&db).unwrap();
             let intent = thala_store::facts::load_merge_intent(&connection, &operation.id)
@@ -3243,7 +3245,8 @@ mod tests {
         use thala_domain::candidate::Surface;
         use thala_domain::decision::{Decision, DecisionKind, FinalApproval};
         use thala_domain::evidence::{EvidenceProducer, EvidenceSubject};
-        use thala_domain::ids::{AcceptanceCriterionId, DecisionId, EvidenceId};
+        use thala_domain::ids::{AcceptanceCriterionId, BuildId, DecisionId, EvidenceId, JobId};
+        use thala_domain::job::{JobOutcome, JobResult, JobResultBinding, ResultAcceptance};
         let ship = &facts.ship_candidates[0];
         let source = &facts.candidates[0];
         let gate = facts
@@ -3264,7 +3267,48 @@ mod tests {
         };
         evidence.criteria = BTreeSet::from([AcceptanceCriterionId::from("AC-3")]);
         evidence.required_surfaces = ship.surfaces(source, facts.spec.content_digest()).surfaces;
-        thala_store::write::insert_evidence_fixture_accepted(connection, &evidence).unwrap();
+        let mut job = facts
+            .jobs
+            .iter()
+            .find(|job| job.r#ref == evidence.origin)
+            .unwrap()
+            .clone();
+        job.r#ref.job = JobId::from("wp9-integration-job");
+        job.last_runtime_envelope.as_mut().unwrap().nonce = "wp9-integration".into();
+        job.agent_model = thala_domain::authorization::AgentModel::local_gate();
+        job.input.candidate_input = None;
+        job.input.ship_candidate_input = Some(ship.id.clone());
+        job.input.expected_build = Some(BuildId::of_integration_tree(&ship.result_tree));
+        evidence.origin = job.r#ref.clone();
+        evidence.provenance.agent_model = job.agent_model.clone();
+        thala_store::write::insert_job(connection, &job).unwrap();
+        // C4 requires the gate's matching, applied exit-0 result before its evidence.
+        let result = JobResult {
+            binding: JobResultBinding {
+                job: job.r#ref.clone(),
+                stage_contract_digest: job.stage_contract_digest,
+                input_manifest_digest: job.input.digest(),
+                runtime_instance_id: job
+                    .last_runtime_envelope
+                    .as_ref()
+                    .unwrap()
+                    .runtime_instance_id
+                    .clone(),
+                resolved_agent_model: job.agent_model.clone(),
+                actual_build: job.input.expected_build,
+            },
+            outcome: JobOutcome::Completed {
+                payload: serde_json::json!({}),
+            },
+            used_skills: Vec::new(),
+            result_seq: next_facts_seq(connection).unwrap(),
+            terminal_exit: Some(0),
+        };
+        assert_eq!(
+            thala_store::write::accept_job_result(connection, &job, &result).unwrap(),
+            ResultAcceptance::Applied
+        );
+        thala_store::write::insert_evidence(connection, &evidence).unwrap();
         let CandidateIdentity::Git { work_diff, .. } = &source.identity else {
             unreachable!()
         };

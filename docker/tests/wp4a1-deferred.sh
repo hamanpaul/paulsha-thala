@@ -86,7 +86,10 @@ PY
 
 run_daemon_once() {
   local image="$1" runtime_id="$2" crash_point="${3:-}" config_directory="${4:-}"
-  local -a crash_args=()
+  local extra_capability="${5:-}"
+  local -a crash_args=() instance_args=() capability_args=()
+  if [[ -n "$runtime_id" ]]; then instance_args=(--env "THALA_RUNTIME_INSTANCE_ID=$runtime_id"); fi
+  if [[ -n "$extra_capability" ]]; then capability_args=(--cap-add "$extra_capability"); fi
   local -a repo_args=() config_args=()
   if [[ -n "$crash_point" ]]; then crash_args=(--env "THALA_CRASH_POINT=$crash_point"); fi
   if [[ -n "$repo_volume" ]]; then repo_args=(--mount "type=volume,src=$repo_volume,dst=/repo"); fi
@@ -99,6 +102,7 @@ run_daemon_once() {
     --security-opt=no-new-privileges --cap-drop=ALL \
     --cap-add=DAC_OVERRIDE --cap-add=SETUID --cap-add=SETGID \
     --cap-add=CHOWN --cap-add=FOWNER --cap-add=KILL \
+    "${capability_args[@]}" \
     --tmpfs /run/thala:rw,nosuid,nodev,mode=0755 \
     --tmpfs /tmp:rw,nosuid,nodev,mode=1777 \
     --mount "type=volume,src=$state_volume,dst=/state" \
@@ -107,7 +111,7 @@ run_daemon_once() {
     --mount "type=volume,src=$releases_volume,dst=/releases" \
     "${repo_args[@]}" \
     "${config_args[@]}" \
-    --env "THALA_RUNTIME_INSTANCE_ID=$runtime_id" \
+    "${instance_args[@]}" \
     "${crash_args[@]}" \
     --entrypoint /opt/thala/bin/thala-daemon "$image"
 }
@@ -508,6 +512,21 @@ wait_core_topology() {
   return 1
 }
 
+assert_core_identity() {
+  # Without SYS_PTRACE, /proc/<Core UID pid>/exe can be unreadable even to root.
+  # Match the published runtime identity and full launch path using readable proc files.
+  docker exec --user 0 "$1" python3 -c 'import json,pathlib,sys
+process=pathlib.Path("/proc")/sys.argv[1]
+runtime=json.loads(pathlib.Path("/state/core-runtime.json").read_text())
+fields=(process/"stat").read_text().rsplit(")",1)[1].split()
+assert int(sys.argv[1])==runtime["pid"], runtime
+assert int(fields[19])==runtime["process_start_time"], (fields,runtime)
+assert int(fields[1])==int(sys.argv[2]), (fields,sys.argv[2])
+assert (process/"comm").read_text().strip()=="thala-core"
+assert (process/"cmdline").read_bytes().split(b"\0",1)[0]==b"/releases/current/thala-core"
+assert pathlib.Path("/releases/current/thala-core").is_file()' "$2" "$3"
+}
+
 core_pid() {
   local init init_parent daemon daemon_parent core core_parent pid1
   read -r init init_parent daemon daemon_parent core core_parent pid1 <<<"$(process_snapshot "$1")"
@@ -784,10 +803,7 @@ raise SystemExit(1)' 2>/dev/null || true)"
     echo "F-INIT4 failed: daemon ppid=$daemon_ppid init=$init_pid; Core ppid=$core_ppid daemon=$daemon" >&2
     exit 1
   }
-  docker exec "$runtime_name" python3 -c 'import pathlib,sys
-actual=pathlib.Path(f"/proc/{sys.argv[1]}/exe").resolve(strict=True)
-expected=pathlib.Path("/releases/current/thala-core").resolve(strict=True)
-assert actual==expected, (actual,expected)' "$core"
+  assert_core_identity "$runtime_name" "$core" "$daemon"
   mark_passed F-INIT4
   instance_before="$(wait_runtime_instance "$runtime_name" "$daemon")"
 
@@ -941,6 +957,80 @@ assert any("/"+member+" 缺少 volume-set.json" in item["detail"] and "volume ad
     printf -v "$variable" '%s' "$original"
   done
   mark_passed 'F-VOL1 complete set refuses each empty non-state replacement'
+
+  # §5.2 step 2: preflight must replace stale doctor output in an existing safe
+  # /state, for both a missing injected instance and an unexpected capability.
+  for refusal in missing-instance extra-capability; do
+    docker run --rm --network none --mount "type=volume,src=$state_volume,dst=/state" \
+      --entrypoint python3 "$release_image" -c 'import pathlib
+pathlib.Path("/state/daemon-doctor.json").write_text("[{\"detail\":\"stale preflight diagnosis\"}]")'
+    if [[ "$refusal" == missing-instance ]]; then
+      expected_reason='THALA_RUNTIME_INSTANCE_ID was not injected by thala-init'
+      instance='' extra_cap=''
+    else
+      expected_reason='container CapEff must equal the six required capabilities'
+      instance='ci-wp4a2-preflight' extra_cap='NET_RAW'
+    fi
+    if preflight_output="$(run_daemon_once "$release_image" "$instance" '' "$config_dir" "$extra_cap" 2>&1)"; then
+      echo "preflight unexpectedly accepted $refusal" >&2
+      exit 1
+    fi
+    [[ "$preflight_output" == *"$expected_reason"* ]] || { printf '%s\n' "$preflight_output" >&2; exit 1; }
+    docker run --rm --network none --mount "type=volume,src=$state_volume,dst=/state,readonly" \
+      --entrypoint python3 "$release_image" -c 'import json,pathlib,sys
+entries=json.loads(pathlib.Path("/state/daemon-doctor.json").read_text())
+assert any(sys.argv[1] in entry["detail"] for entry in entries), entries
+assert all("stale preflight diagnosis" not in entry["detail"] for entry in entries), entries' "$expected_reason"
+  done
+  mark_passed 'container preflight updates doctor for missing instance and extra capability'
+
+  # F-VOL1/F-VOL3 recovery: explicitly adopt an empty replacement releases volume,
+  # then restart the real image. The same DB and initial gate must survive, while
+  # the candidate image supplies current/thala-core again (no external release).
+  releases_volume="wp4a2-vol3-adopt-releases-$$"
+  docker volume create "$releases_volume" >/dev/null
+  volumes+=("$releases_volume")
+  adopt_authority_before="$(docker run --rm --network none \
+    --mount "type=volume,src=$state_volume,dst=/state,readonly" \
+    --entrypoint python3 "$release_image" -c 'import json,pathlib,sqlite3
+p=pathlib.Path("/state/state.db")
+db=sqlite3.connect(f"file:{p}?mode=ro",uri=True)
+print(json.dumps([p.stat().st_ino,db.execute("SELECT * FROM volume_identity").fetchall(),db.execute("SELECT * FROM dispatch_gates").fetchall(),[db.execute("SELECT count(*) FROM "+table).fetchone()[0] for table in ("release_records","image_builtin_releases","image_adoptions")]]))')"
+  docker run --rm --network none \
+    --mount "type=volume,src=$state_volume,dst=/state" \
+    --mount "type=volume,src=$git_volume,dst=/git" \
+    --mount "type=volume,src=$claim_volume,dst=/claim" \
+    --mount "type=volume,src=$releases_volume,dst=/releases" \
+    --mount "type=bind,src=$config_dir,dst=/etc/thala,readonly" \
+    --entrypoint /opt/thala/bin/thala "$release_image" --config /etc/thala/daemon.json volume adopt --discard releases
+  docker run --rm --network none \
+    --mount "type=volume,src=$releases_volume,dst=/releases,readonly" \
+    --entrypoint python3 "$release_image" -c 'import json,pathlib
+root=pathlib.Path("/releases")
+assert json.loads((root/"volume-set.json").read_text())["state"]=="initializing"
+assert not (root/"current").exists()'
+  start_runtime "thala-wp4a2-adopt-releases-$$" "$release_image" "$config_dir" "$empty_credentials"
+  runtime_name="$active_container"
+  wait_ready "$runtime_name"
+  read -r init_pid init_ppid daemon daemon_ppid core core_ppid pid1_comm <<<"$(wait_core_topology "$runtime_name")"
+  [[ "$pid1_comm" == tini && "$init_ppid" == 1 && "$daemon_ppid" == "$init_pid" && "$core_ppid" == "$daemon" ]] || {
+    echo 'adopted releases did not restore the real daemon/Core topology' >&2
+    exit 1
+  }
+  docker exec --user 0 "$runtime_name" python3 -c 'import hashlib,json,pathlib,sqlite3,sys
+p=pathlib.Path("/state/state.db")
+db=sqlite3.connect(f"file:{p}?mode=ro",uri=True)
+after=[p.stat().st_ino,db.execute("SELECT * FROM volume_identity").fetchall(),db.execute("SELECT * FROM dispatch_gates").fetchall(),[db.execute("SELECT count(*) FROM "+table).fetchone()[0] for table in ("release_records","image_builtin_releases","image_adoptions")]]
+assert json.loads(json.dumps(after))==json.loads(sys.argv[1]), (after,sys.argv[1])
+for root in ("state","git","claim","releases"):
+    assert json.loads(pathlib.Path("/",root,"volume-set.json").read_text())["state"]=="complete"
+current=pathlib.Path("/releases/current/thala-core")
+assert current.is_file()
+assert hashlib.sha256(current.read_bytes()).digest()==hashlib.sha256(pathlib.Path("/opt/thala/bin/thala-core").read_bytes()).digest()
+assert current.resolve(strict=True).parent.name.startswith("build-")' "$adopt_authority_before"
+  assert_core_identity "$runtime_name" "$core" "$daemon"
+  cleanup_runtime
+  mark_passed 'F-VOL1/F-VOL3 empty releases adopt restores real Core and preserves DB'
 
   # F-VOL3's mismatched partial set: three complete peer markers cannot initialize
   # a fresh empty /state volume.

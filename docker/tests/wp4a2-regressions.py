@@ -15,6 +15,88 @@ SCRIPT = Path(__file__).with_name('wp4a1-deferred.sh').read_text()
 
 
 class DriverTests(unittest.TestCase):
+    def test_f_vol3_adopt_verifier_accepts_preserved_db_and_rejects_changed_identity(self):
+        import sqlite3
+        source = 'import hashlib,json,pathlib,sqlite3,sys\n' + SCRIPT.split(
+            "python3 -c 'import hashlib,json,pathlib,sqlite3,sys\n", 1
+        )[1].split('\' "$adopt_authority_before"', 1)[0]
+        for changed in (False, True):
+            with self.subTest(changed=changed), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                key = '00112233445566778899aabbccddeeff'
+                for name in ('state', 'git', 'claim', 'releases'):
+                    (root / name).mkdir()
+                    (root / name / 'volume-set.json').write_text(json.dumps(
+                        {'format_version': 1, 'key': key, 'state': 'complete', 'created_unix': 10}))
+                database = root / 'state/state.db'
+                with sqlite3.connect(database) as db:
+                    db.executescript('''CREATE TABLE volume_identity(singleton INTEGER, volume_set_key TEXT, created_unix INTEGER);
+                        CREATE TABLE dispatch_gates(gate_id TEXT);
+                        INSERT INTO dispatch_gates VALUES('intake_closed:1');''')
+                    db.execute('INSERT INTO volume_identity VALUES (1, ?, ?)', (key, 11 if changed else 10))
+                    for table in ('release_records', 'image_builtin_releases', 'image_adoptions'):
+                        db.executescript(f'CREATE TABLE {table}(id INTEGER); INSERT INTO {table} VALUES(1);')
+                before = [database.stat().st_ino, [[1, key, 10]], [['intake_closed:1']], [1, 1, 1]]
+                binary = root / 'releases/build-test/thala-core'
+                binary.parent.mkdir()
+                binary.write_bytes(b'candidate Core')
+                (root / 'releases/current').symlink_to('build-test')
+                builtin = root / 'opt/thala/bin/thala-core'
+                builtin.parent.mkdir(parents=True)
+                builtin.write_bytes(b'candidate Core')
+                source_at = source.replace('pathlib.Path("/",root,', f'pathlib.Path("{root}",root,')
+                for prefix in ('/state/', '/releases/', '/opt/'):
+                    source_at = source_at.replace(prefix, directory + prefix)
+                with patch('sys.argv', ['verifier', json.dumps(before)]):
+                    if changed:
+                        with self.assertRaises(AssertionError):
+                            exec(compile(source_at, 'adopt-db-verifier', 'exec'), {})
+                    else:
+                        exec(compile(source_at, 'adopt-db-verifier', 'exec'), {})
+
+    def test_f_init4_checks_core_identity_without_ptrace_exe_access(self):
+        function = 'assert_core_identity() {' + SCRIPT.split('assert_core_identity() {', 1)[1].split('\ncore_pid()', 1)[0]
+        for mismatch in (None, 'executable', 'parent', 'start_time'):
+            with self.subTest(mismatch=mismatch), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                binary = root / 'releases/build-test/thala-core'
+                binary.parent.mkdir(parents=True)
+                binary.write_text('candidate Core')
+                (root / 'releases/current').symlink_to('build-test')
+                process = root / 'proc/62'
+                process.mkdir(parents=True)
+                # exe is unavailable even to root without SYS_PTRACE across UIDs.
+                # Only stat/comm/cmdline are part of the container's readable contract.
+                executable = '/opt/thala/bin/thala-core' if mismatch == 'executable' else '/releases/current/thala-core'
+                (process / 'cmdline').write_bytes(executable.encode() + b'\0--config\0test\0')
+                (process / 'comm').write_text('thala-core\n')
+                fields = ['S', '99' if mismatch == 'parent' else '8'] + ['0'] * 17 + ['901' if mismatch == 'start_time' else '900']
+                (process / 'stat').write_text('62 (thala-core) ' + ' '.join(fields))
+                state = root / 'state'
+                state.mkdir()
+                (state / 'core-runtime.json').write_text(json.dumps({'pid': 62, 'process_start_time': 900}))
+                function_at = function.replace('Path("/proc")', f'Path("{root / "proc"}")').replace(
+                    '/state/', str(state) + '/').replace('pathlib.Path("/releases/current/thala-core")',
+                    f'pathlib.Path("{binary}")')
+                program = '''set -eu
+runtime_name=container core=62 daemon=8
+docker() {
+  [[ "$1" == exec ]]; shift
+  if [[ "$1" != --user || "$2" != 0 ]]; then
+    echo 'PermissionError: /proc/62/exe (cross-UID read requires root)' >&2
+    return 1
+  fi
+  shift 3
+  "$@"
+}
+''' + function_at + '\nassert_core_identity "$runtime_name" "$core" "$daemon"\n'
+                result = subprocess.run(['bash', '-c', program], text=True, capture_output=True)
+                if mismatch is None:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('AssertionError', result.stderr)
+
     def test_f_vol5_uses_release_for_initialization_refusal_and_restore(self):
         branch = SCRIPT.split('  # F-VOL5: complete one real fake-harness job', 1)[1]
         branch = branch.split('  mark_passed F-VOL5', 1)[0]

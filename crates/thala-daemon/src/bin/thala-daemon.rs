@@ -259,8 +259,12 @@ fn run_daemon() -> io::Result<()> {
             job: None,
             detail: format!("container preflight failed: {error}"),
         });
-        if config.deployment != thala_daemon::config::DeploymentKind::Container
-            && ensure_state_directory(Path::new(&config.paths.state_dir)).is_ok()
+        let state = Path::new(&config.paths.state_dir);
+        // Preflight precedes volume initialization. Report into an existing safe state
+        // directory, without creating a missing container mount or following a symlink.
+        if (config.deployment != thala_daemon::config::DeploymentKind::Container
+            || fs::symlink_metadata(state).is_ok_and(|metadata| metadata.file_type().is_dir()))
+            && ensure_state_directory(state).is_ok()
         {
             if let Err(write_error) = write_daemon_doctor(
                 &config.paths.state_dir,

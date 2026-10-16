@@ -282,7 +282,14 @@ pub(crate) fn adopt_volume_at(
     let marker = VolumeSetRecord {
         format_version: 1,
         key,
-        state: VolumeSetStateKind::Complete,
+        // Replacing releases removes the Core executable too. Let startup seed the
+        // image release and supplement its records before completing this member;
+        // the existing state.db remains authoritative and is never reinitialized.
+        state: if discarded_kind == VolumeKind::Releases {
+            VolumeSetStateKind::Initializing
+        } else {
+            VolumeSetStateKind::Complete
+        },
         created_unix,
     };
     let (owner, mode) = if discarded_kind == VolumeKind::State {
@@ -1379,10 +1386,37 @@ mod tests {
                 _ => "releases",
             };
             adopt_volume_at(&roots, &connection, name, None, || Ok(())).unwrap();
+            let expected = if discarded == 3 {
+                // No Core exists on the replacement releases volume yet. Keep bootstrap
+                // resumable so open_or_init seeds it without reinitializing the database.
+                VolumeSetVerdict::ResumeInit {
+                    key: VolumeSetKey("00112233445566778899aabbccddeeff".into()),
+                }
+            } else {
+                VolumeSetVerdict::Ready
+            };
             assert_eq!(
                 check_identity_at(&roots, &database, 20, None).unwrap(),
-                VolumeSetVerdict::Ready
+                expected
             );
+            if discarded == 3 {
+                assert!(!roots[3].1.join("current").exists());
+                // Repeated startup classification must retain the recovery state and DB.
+                assert_eq!(
+                    check_identity_at(&roots, &database, 30, None).unwrap(),
+                    expected
+                );
+                assert_eq!(
+                    connection
+                        .query_row(
+                            "SELECT volume_set_key, created_unix FROM volume_identity",
+                            [],
+                            |row| Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?))
+                        )
+                        .unwrap(),
+                    ("00112233445566778899aabbccddeeff".into(), 10)
+                );
+            }
         }
     }
 

@@ -16,6 +16,7 @@ remove_helper_lock=0
 [[ -e "$helper_lock" ]] || remove_helper_lock=1
 
 cleanup() {
+  chmod -R u+w "$work_dir" 2>/dev/null || true
   rm -rf "$work_dir"
   if (( remove_helper_lock )); then rm -f "$helper_lock"; fi
 }
@@ -82,7 +83,11 @@ prepare_cutpoint_builtin() {
   cat > "$directory/thala-core" <<'SH'
 #!/bin/sh
 set -eu
-if [ "${1:-}" = --init ]; then
+init_flag=0
+for argument do
+  if [ "$argument" = --init ]; then init_flag=1; fi
+done
+if [ "$init_flag" = 1 ]; then
   : > /run/wp4a2-control/core-init-started
   while [ ! -e /run/wp4a2-control/allow-core-init ]; do sleep 0.01; done
   /opt/thala/builtin-release/thala-core.real "$@"

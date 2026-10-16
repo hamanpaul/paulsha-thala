@@ -617,7 +617,7 @@ mark_passed F-C8C5
 cleanup_runtime
 
 if [[ "${WP4A2_READY:-0}" == 1 ]]; then
-  # Container half of F-C8C3: the new PID namespace reuses PID 2, then the
+  # Container half of F-C8C3: the new PID namespace reuses a PID, then the
   # product's Unix process probe must classify the old runtime as ForeignProcess.
   process_probe="${WP4A2_PROCESS_PROBE:?wp4a2.sh must build the production process-probe helper}"
   [[ -x "$process_probe" ]] || { echo 'production process-probe helper was not built' >&2; exit 1; }
@@ -648,7 +648,7 @@ if mode == 'old':
     print(f'F-C8C3 old process identity: {identity}', flush=True)
 else:
     previous = json.loads(record_path.read_text())
-    assert identity['pid'] == previous['pid'] == 2, (previous, identity)
+    assert identity['pid'] == previous['pid'], (previous, identity)
     assert identity['start_time'] != previous['start_time'], (previous, identity)
     print(f'F-C8C3 reused PID {identity["pid"]} with a new process start time', flush=True)
 while True:
@@ -682,9 +682,13 @@ PY
     --mount "type=bind,src=$process_probe,dst=/tmp/wp4a2-process-probe,readonly" \
     --entrypoint python3 "$release_image" /tmp/wp4a1-c8c3.py new >/dev/null
   active_container="thala-wp4a1-c8c3-new-$$"
-  wait_for_container_log "$active_container" 'F-C8C3 reused PID 2 with a new process start time'
+  wait_for_container_log "$active_container" 'with a new process start time'
   read -r c8c3_pid c8c3_start <<<"$(docker exec "$active_container" python3 -c 'import json,pathlib; record=json.loads(pathlib.Path("/claim/c8c3-process.json").read_text()); print(record["pid"],record["start_time"])')"
-  [[ "$c8c3_pid" == 2 ]] || { echo "F-C8C3 expected reused PID 2, got $c8c3_pid" >&2; exit 1; }
+  read -r c8c3_old_pid c8c3_old_start <<<"$(docker run --rm --network none --mount "type=volume,src=$claim_volume,dst=/claim,readonly" --entrypoint python3 "$release_image" -c 'import json,pathlib; record=json.loads(pathlib.Path("/claim/c8c3-process.json").read_text()); print(record["pid"],record["start_time"])')"
+  [[ "$c8c3_pid" == "$c8c3_old_pid" && "$c8c3_start" != "$c8c3_old_start" ]] || {
+    echo "F-C8C3 expected reused PID with changed start time, old=$c8c3_old_pid/$c8c3_old_start new=$c8c3_pid/$c8c3_start" >&2
+    exit 1
+  }
   docker exec "$active_container" /tmp/wp4a2-process-probe "$c8c3_pid" "$c8c3_start"
   echo 'F-C8C3 old job container is absent; reused PID is ForeignProcess by the product process probe'
   mark_passed 'F-C8C3 container half'
@@ -959,8 +963,8 @@ for name in ("git","claim","releases"):
   fvol4_assert_complete "$runtime_name"
   cleanup_runtime
 
-  # F-VOL4(iv): a sidecar shares the startup container PID namespace, observes
-  # all supplementary rows with a partial marker set, then kills PID 1.
+  # F-VOL4(iv): a Core-UID sidecar observes all supplementary rows with a
+  # partial marker set; the host test driver then stops the startup container.
   new_volumes wp4a2-vol4-after-supplement
   fixture_dir="$work_dir/wp4a2-vol4-after-supplement-fixtures"
   empty_credentials="$work_dir/wp4a2-vol4-after-supplement-credentials"
@@ -973,7 +977,6 @@ for name in ("git","claim","releases"):
   printf '{"paid_call":false,"spawn_descendant_secs":0,"spawn_descendant_levels":0,"sleep_secs":1}\n' > "$fixture_dir/scenario.json"
   prepare_config "$test_image" "$config_dir" no
   init_repo
-  seed_claim_fixture "$fixture_dir"
   runtime_name="thala-wp4a2-vol4-after-supplement-$$"
   start_runtime "$runtime_name" "$test_image" "$config_dir" "$empty_credentials" none "$control_dir" cutpoint yes
   active_container="$runtime_name"
@@ -982,9 +985,7 @@ for name in ("git","claim","releases"):
   watcher_script="$work_dir/wp4a2-vol4-watcher.py"
   cat > "$watcher_script" <<'PY'
 import json
-import os
 import pathlib
-import signal
 import sqlite3
 import time
 
@@ -1006,12 +1007,11 @@ while time.monotonic() < deadline:
             states = [json.loads((root / 'volume-set.json').read_text())['state'] for root in roots]
             if any(state != 'complete' for state in states):
                 (control / 'caught').write_text(json.dumps(states) + '\n')
-                os.kill(1, signal.SIGKILL)
                 raise SystemExit(0)
     time.sleep(0.0005)
 raise SystemExit('never observed supplementary rows with a partial marker set')
 PY
-  docker run -d --name "$watcher_name" --network none --read-only \
+  docker run -d --name "$watcher_name" --network none --read-only --user thala-core \
     --security-opt=no-new-privileges --cap-drop=ALL --pid="container:$runtime_name" \
     --tmpfs /run/wp4a2-control:rw,nosuid,nodev,mode=0755 \
     --mount "type=volume,src=$state_volume,dst=/state,readonly" \
@@ -1024,12 +1024,17 @@ PY
   wait_for_host_file "$control_dir/watcher-ready" "$watcher_name"
   touch "$control_dir/allow-start"
   wait_for_host_file "$control_dir/caught" "$watcher_name"
+  [[ "$(docker inspect --format '{{.State.Running}}' "$runtime_name" 2>/dev/null || true)" == true ]] || {
+    echo 'F-VOL4(iv) startup container exited before the watcher observed the partial marker set' >&2
+    exit 1
+  }
+  docker kill "$runtime_name" >/dev/null
   for _ in $(seq 1 300); do
     [[ "$(docker inspect --format '{{.State.Running}}' "$runtime_name" 2>/dev/null || true)" != true ]] && break
     sleep 0.02
   done
   [[ "$(docker inspect --format '{{.State.Running}}' "$runtime_name" 2>/dev/null || true)" != true ]] || {
-    echo 'F-VOL4(iv) sidecar observed a partial set but could not kill startup PID 1' >&2
+    echo 'F-VOL4(iv) host test driver could not stop the startup container' >&2
     exit 1
   }
   docker rm "$runtime_name" >/dev/null
@@ -1053,6 +1058,7 @@ db.close()'
   runtime_name="$active_container"
   wait_ready "$runtime_name"
   fvol4_assert_complete "$runtime_name"
+  seed_claim_fixture "$fixture_dir"
   if fvol4_submit_output="$(docker exec --user thala-core "$runtime_name" /opt/thala/bin/thala --config /etc/thala/daemon.json submit --file /claim/wp4a1-fixtures/submit.json 2>&1)"; then
     echo 'F-VOL4 expected non-smoke submit to remain blocked by IntakeClosed' >&2
     exit 1
@@ -1080,10 +1086,10 @@ db.close()'
   printf '{"paid_call":false,"spawn_descendant_secs":0,"spawn_descendant_levels":0,"sleep_secs":1}\n' > "$fixture_dir/scenario.json"
   prepare_config "$test_image" "$config_dir" yes
   init_repo
-  seed_claim_fixture "$fixture_dir"
   start_runtime "thala-wp4a2-vol5-$$" "$test_image" "$config_dir" "$credentials_dir"
   runtime_name="$active_container"
   wait_ready "$runtime_name"
+  seed_claim_fixture "$fixture_dir"
   docker exec --user thala-core "$runtime_name" /opt/thala/bin/thala \
     --config /etc/thala/daemon.json intake open >/dev/null
   docker exec --user thala-core "$runtime_name" /opt/thala/bin/thala \

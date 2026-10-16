@@ -713,7 +713,10 @@ mod tests {
             reachable.as_ref().map(|entry| &entry.kind),
             Some(&thala_domain::projection::DoctorKind::DockerApiReachable)
         );
-        assert!(reachable.unwrap().detail.starts_with("error:"));
+        let detail = reachable.unwrap().detail;
+        assert!(detail.starts_with("error:"));
+        assert!(detail.contains("drain --wait"));
+        assert!(detail.contains("down --crash"));
 
         let acknowledged = docker_api_doctor_entry(None, true).unwrap();
         assert_eq!(

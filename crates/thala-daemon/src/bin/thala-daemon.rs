@@ -259,7 +259,9 @@ fn run_daemon() -> io::Result<()> {
             job: None,
             detail: format!("container preflight failed: {error}"),
         });
-        if ensure_state_directory(Path::new(&config.paths.state_dir)).is_ok() {
+        if config.deployment != thala_daemon::config::DeploymentKind::Container
+            && ensure_state_directory(Path::new(&config.paths.state_dir)).is_ok()
+        {
             if let Err(write_error) = write_daemon_doctor(
                 &config.paths.state_dir,
                 &startup_doctor_entries,
@@ -272,7 +274,12 @@ fn run_daemon() -> io::Result<()> {
     }
     let deadlines = DaemonDeadlines::for_config(&config)?;
 
+    // Serialize identity classification without creating entries in any volume. Persistent
+    // daemon/runtime lock files are created only after check_identity has classified the set.
+    let _identity_locks = thala_daemon::volume::acquire_identity_locks(&config)?;
+    let volume_verdict = thala_daemon::volume::check_identity(&config)?;
     ensure_state_directory(Path::new(&config.paths.state_dir))?;
+    thala_daemon::layout::ensure_missing(&config)?;
     let _lock = acquire_daemon_lock(Path::new(&config.paths.state_dir))?;
     let _runtime_lock = acquire_runtime_lock(Path::new(&config.paths.runtime_root))?;
     let ready_cleanup_path = Path::new(&config.paths.state_dir).join("daemon-ready.json");
@@ -280,14 +287,35 @@ fn run_daemon() -> io::Result<()> {
     thala_daemon::platform::unix::install_daemon_shutdown_handlers(&ready_cleanup_path)?;
     #[cfg(windows)]
     thala_daemon::platform::windows::install_daemon_shutdown_handler(&ready_cleanup_path)?;
-    let volume_verdict = thala_daemon::volume::check_identity(&config)?;
-    thala_daemon::layout::ensure_missing(&config)?;
     let (trust_mode, isolation_ready) = trust_mode(&config);
     if trust_mode == TrustMode::Observe {
         eprintln!("{} warn 多 UID 未啟用，未派工", unix_now());
     }
-    check_database_ownership(&config, trust_mode)?;
-    thala_daemon::db::open_or_init(&config, &config_path, &volume_verdict, &environment)?;
+    let allow_missing_database = matches!(
+        &volume_verdict,
+        thala_domain::release::VolumeSetVerdict::FreshInit
+            | thala_domain::release::VolumeSetVerdict::ResumeInit { .. }
+    );
+    check_database_ownership(&config, trust_mode, allow_missing_database)?;
+    let local_core_executable = if config.deployment == thala_daemon::config::DeploymentKind::Local
+    {
+        Some(
+            std::env::current_exe()?
+                .parent()
+                .ok_or_else(|| invalid_data("daemon executable has no parent"))?
+                .join("thala-core"),
+        )
+    } else {
+        None
+    };
+    thala_daemon::db::open_or_init(
+        &config,
+        &config_path,
+        &volume_verdict,
+        local_core_executable.as_deref(),
+        &environment,
+    )?;
+    check_database_ownership(&config, trust_mode, false)?;
     let schema_range = thala_daemon::cli::current_schema_range();
     let connection = thala_store::connection::open_checked(
         Path::new(&config.paths.state_db),
@@ -981,7 +1009,11 @@ fn root_git_layout_valid(config: &DaemonConfig) -> bool {
         })
 }
 
-fn check_database_ownership(config: &DaemonConfig, trust: TrustMode) -> io::Result<()> {
+fn check_database_ownership(
+    config: &DaemonConfig,
+    trust: TrustMode,
+    allow_missing_database: bool,
+) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     let root_config_requires_core_ownership = thala_daemon::platform::unix::is_root()
         && config.core_uid.is_some()
@@ -994,41 +1026,55 @@ fn check_database_ownership(config: &DaemonConfig, trust: TrustMode) -> io::Resu
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let Some((core_uid, _)) = config.core_uid else {
+        let Some((core_uid, core_gid)) = config.core_uid else {
             return Err(invalid_data("core_uid is required in UID-separated mode"));
         };
-        match fs::symlink_metadata(&config.paths.state_db) {
+        let database_metadata = match fs::symlink_metadata(&config.paths.state_db) {
             Ok(metadata) if !metadata.file_type().is_file() => {
-                Err(permission_denied("state database is not a regular file"))
+                return Err(permission_denied("state database is not a regular file"));
             }
-            Ok(metadata) if metadata.uid() != core_uid => Err(permission_denied(
-                "state database owner does not match Core UID",
-            )),
-            Ok(_) => {
-                for suffix in ["-wal", "-shm", "-journal"] {
-                    let path = PathBuf::from(format!("{}{}", config.paths.state_db, suffix));
-                    match fs::symlink_metadata(&path) {
-                        Ok(metadata) if !metadata.file_type().is_file() => {
-                            return Err(permission_denied(
-                                "state database sidecar is not a regular file",
-                            ));
-                        }
-                        Ok(_) => {}
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                        Err(error) => return Err(error),
-                    }
+            Ok(metadata) if metadata.uid() != core_uid || metadata.gid() != core_gid => {
+                return Err(permission_denied(
+                    "state database owner does not match Core UID",
+                ));
+            }
+            Ok(metadata) => Some(metadata),
+            Err(error) if error.kind() == io::ErrorKind::NotFound && allow_missing_database => None,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(permission_denied(
+                    "state database must be initialized by Core before daemon startup",
+                ));
+            }
+            Err(error) => return Err(error),
+        };
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let path = PathBuf::from(format!("{}{}", config.paths.state_db, suffix));
+            match fs::symlink_metadata(&path) {
+                Ok(metadata) if !metadata.file_type().is_file() => {
+                    return Err(permission_denied(
+                        "state database sidecar is not a regular file",
+                    ));
                 }
-                Ok(())
+                Ok(metadata) if metadata.uid() != core_uid || metadata.gid() != core_gid => {
+                    return Err(permission_denied(
+                        "state database sidecar owner does not match Core UID",
+                    ));
+                }
+                Ok(_) if database_metadata.is_none() => {
+                    return Err(permission_denied(
+                        "state database sidecar exists without state database",
+                    ));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Err(permission_denied(
-                "state database must be initialized by Core before daemon startup",
-            )),
-            Err(error) => Err(error),
         }
+        Ok(())
     }
     #[cfg(not(unix))]
     {
-        let _ = config;
+        let _ = (config, allow_missing_database);
         Err(permission_denied(
             "UID-separated mode is unavailable on this platform",
         ))

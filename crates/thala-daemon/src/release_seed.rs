@@ -52,8 +52,7 @@ fn seed_builtin_from(
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let image_id = parse_build_id(image_id_text.trim())?;
     let source_binary = builtin.join("thala-core");
-    let binary_bytes = read_regular_file(&source_binary)?;
-    let binary_digest = Digest(Sha256::digest(&binary_bytes).into());
+    let binary_digest = sha256_file(&source_binary)?;
     if binary_digest != manifest.binary_sha256 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -96,7 +95,9 @@ fn seed_builtin_from(
                     ),
                 ));
             }
-            require_directory(&releases.join(target))?;
+            let target = releases.join(target);
+            require_directory(&target)?;
+            validate_release_directory(&target, owner)?;
             return Ok((manifest, image_id));
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -108,7 +109,7 @@ fn seed_builtin_from(
     match fs::symlink_metadata(&build_path) {
         Ok(metadata) => {
             if !metadata.file_type().is_dir()
-                || read_regular_file(&build_path.join("thala-core"))? != binary_bytes
+                || sha256_file(&build_path.join("thala-core"))? != binary_digest
                 || read_regular_file(&build_path.join("manifest.json"))?
                     != read_regular_file(&manifest_path)?
             {
@@ -120,9 +121,11 @@ fn seed_builtin_from(
                     ),
                 ));
             }
+            validate_release_directory(&build_path, owner)?;
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             install_builtin(releases, &build_path, &source_binary, &manifest_path, owner)?;
+            validate_release_directory(&build_path, owner)?;
         }
         Err(error) => return Err(error),
     }
@@ -179,10 +182,29 @@ fn read_regular_file(path: &Path) -> io::Result<Vec<u8>> {
         ));
     }
     let mut bytes = Vec::new();
-    File::open(path)?
-        .take(16 * 1024 * 1024)
-        .read_to_end(&mut bytes)?;
+    File::open(path)?.read_to_end(&mut bytes)?;
     Ok(bytes)
+}
+
+fn sha256_file(path: &Path) -> io::Result<Digest> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} must be a regular file", path.display()),
+        ));
+    }
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
+    Ok(Digest(hasher.finalize().into()))
 }
 
 fn parse_build_id(value: &str) -> io::Result<BuildId> {
@@ -201,6 +223,92 @@ fn require_directory(path: &Path) -> io::Result<()> {
             format!("{} is not a real directory", path.display()),
         ));
     }
+    Ok(())
+}
+
+fn validate_release_directory(path: &Path, owner: Option<(u32, u32)>) -> io::Result<()> {
+    require_owned_mode(path, owner, 0o555, "release directory")?;
+    for (name, mode) in [("thala-core", 0o555), ("manifest.json", 0o444)] {
+        require_owned_mode(&path.join(name), owner, mode, "release file")?;
+    }
+    let binary = path.join("thala-core");
+    let manifest_path = path.join("manifest.json");
+    let manifest: ReleaseManifestRecord =
+        serde_json::from_slice(&read_regular_file(&manifest_path)?).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "invalid release manifest at {}: {error}",
+                    manifest_path.display()
+                ),
+            )
+        })?;
+    let digest = sha256_file(&binary)?;
+    if digest != manifest.binary_sha256
+        || manifest.release.0 != digest.to_string()[..16]
+        || path.file_name().and_then(|name| name.to_str())
+            != Some(format!("build-{}", manifest.release.0).as_str())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "release contents do not match the immutable identity at {}",
+                path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn require_owned_mode(
+    path: &Path,
+    owner: Option<(u32, u32)>,
+    mode: u32,
+    kind: &str,
+) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    let is_directory = kind == "release directory";
+    let right_type = if is_directory {
+        metadata.file_type().is_dir()
+    } else {
+        metadata.file_type().is_file()
+    };
+    if !right_type {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} must be a regular {kind}", path.display()),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let actual_mode = metadata.permissions().mode() & 0o7777;
+        if actual_mode != mode {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "{} mode is {actual_mode:04o}, expected {mode:04o}",
+                    path.display()
+                ),
+            ));
+        }
+        if owner.is_some_and(|expected| (metadata.uid(), metadata.gid()) != expected) {
+            let expected = owner.expect("owner checked above");
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "{} owner is {}:{}, expected {}:{}",
+                    path.display(),
+                    metadata.uid(),
+                    metadata.gid(),
+                    expected.0,
+                    expected.1
+                ),
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (owner, mode);
     Ok(())
 }
 
@@ -282,6 +390,36 @@ mod tests {
     use thala_domain::ids::BuildId;
     use thala_domain::release::{BuildFlavorKind, ReleaseId, ReleaseManifestRecord};
 
+    fn write_builtin(directory: &Path, binary: &[u8]) -> ReleaseManifestRecord {
+        fs::create_dir_all(directory).unwrap();
+        let digest = Digest(Sha256::digest(binary).into());
+        let manifest = ReleaseManifestRecord {
+            format_version: 1,
+            release: ReleaseId(digest.to_string()[..16].to_owned()),
+            source_tree: Some(BuildId(Digest([1; 32]))),
+            binary_sha256: digest,
+            schema_version: 5,
+            daemon_protocol: 1,
+            monitor_wire: 2,
+            envelope_format: 1,
+            terminal_contract: 1,
+            stage_contract: 1,
+            build_flavor: BuildFlavorKind::Release,
+        };
+        fs::write(directory.join("thala-core"), binary).unwrap();
+        fs::write(
+            directory.join("manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            directory.join("image-build-id"),
+            format!("{}\n", "0".repeat(64)),
+        )
+        .unwrap();
+        manifest
+    }
+
     #[test]
     fn s17c_9_image_builtin_release_is_seeded_as_current() {
         let directory = tempfile::tempdir().unwrap();
@@ -348,5 +486,73 @@ mod tests {
             0o444
         );
         assert_eq!(seeded.0, manifest);
+    }
+
+    #[test]
+    fn s17c_9_builtin_core_digest_covers_binary_larger_than_sixteen_mib() {
+        let directory = tempfile::tempdir().unwrap();
+        let builtin = directory.path().join("builtin");
+        let releases = directory.path().join("releases");
+        fs::create_dir(&releases).unwrap();
+        let binary = vec![0x5a; 16 * 1024 * 1024 + 1];
+        write_builtin(&builtin, &binary);
+
+        let seeded = seed_builtin_from(&releases, &builtin, None)
+            .expect("the complete Core binary digest must match its manifest");
+        let current = fs::read_link(releases.join("current")).unwrap();
+        assert_eq!(
+            fs::read(releases.join(current).join("thala-core")).unwrap(),
+            binary
+        );
+        assert_eq!(
+            seeded.0.binary_sha256,
+            Digest(Sha256::digest(&binary).into())
+        );
+    }
+
+    #[test]
+    fn s17c_9_existing_release_with_mutable_permissions_is_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let builtin = directory.path().join("builtin");
+        let releases = directory.path().join("releases");
+        fs::create_dir(&releases).unwrap();
+        let binary = b"built-in Core fixture";
+        let manifest = write_builtin(&builtin, binary);
+        let build = releases.join(format!("build-{}", manifest.release.0));
+        fs::create_dir(&build).unwrap();
+        fs::write(build.join("thala-core"), binary).unwrap();
+        fs::write(
+            build.join("manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        fs::set_permissions(&build, fs::Permissions::from_mode(0o777)).unwrap();
+        fs::set_permissions(build.join("thala-core"), fs::Permissions::from_mode(0o444)).unwrap();
+        fs::set_permissions(
+            build.join("manifest.json"),
+            fs::Permissions::from_mode(0o444),
+        )
+        .unwrap();
+
+        assert!(seed_builtin_from(&releases, &builtin, None).is_err());
+        assert!(!releases.join("current").exists());
+    }
+
+    #[test]
+    fn s17c_9_existing_current_release_with_invalid_permissions_is_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let builtin = directory.path().join("builtin");
+        let releases = directory.path().join("releases");
+        fs::create_dir(&releases).unwrap();
+        let manifest = write_builtin(&builtin, b"built-in Core fixture");
+        let build_name = format!("build-{}", manifest.release.0);
+        let build = releases.join(&build_name);
+        fs::create_dir(&build).unwrap();
+        fs::write(build.join("thala-core"), b"not executable").unwrap();
+        fs::write(build.join("manifest.json"), b"{}").unwrap();
+        fs::set_permissions(&build, fs::Permissions::from_mode(0o777)).unwrap();
+        std::os::unix::fs::symlink(&build_name, releases.join("current")).unwrap();
+
+        assert!(seed_builtin_from(&releases, &builtin, None).is_err());
     }
 }

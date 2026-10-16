@@ -17,7 +17,12 @@ const VOLUME_ROOTS: [(VolumeKind, &str); 4] = [
 /// Startup step 3 (§5.2): refuse mismatched volumes before layout or database work.
 pub fn check_identity(config: &crate::config::DaemonConfig) -> io::Result<VolumeSetVerdict> {
     if config.deployment != crate::config::DeploymentKind::Container {
-        return Ok(VolumeSetVerdict::Ready);
+        return check_local_identity(
+            Path::new(&config.paths.state_dir),
+            Path::new(&config.paths.state_db),
+            unix_now()?,
+            config.core_uid,
+        );
     }
     let roots = VOLUME_ROOTS
         .iter()
@@ -29,6 +34,311 @@ pub fn check_identity(config: &crate::config::DaemonConfig) -> io::Result<Volume
         unix_now()?,
         config.core_uid,
     )
+}
+
+/// Hold kernel locks on the mounted volume directories before inspecting or writing identity
+/// markers. Directory locks leave a fresh volume empty while serializing competing bootstraps.
+pub fn acquire_identity_locks(config: &crate::config::DaemonConfig) -> io::Result<Vec<File>> {
+    #[cfg(unix)]
+    {
+        let roots = if config.deployment == crate::config::DeploymentKind::Container {
+            VOLUME_ROOTS
+                .iter()
+                .map(|(kind, root)| {
+                    if *kind == VolumeKind::State {
+                        PathBuf::from(&config.paths.state_dir)
+                    } else {
+                        PathBuf::from(root)
+                    }
+                })
+                .collect::<Vec<_>>()
+        } else {
+            let state = PathBuf::from(&config.paths.state_dir);
+            fs::create_dir_all(&state)?;
+            vec![state]
+        };
+        let mut locks = Vec::with_capacity(roots.len());
+        for root in roots {
+            let metadata = fs::symlink_metadata(&root)?;
+            if !metadata.file_type().is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("volume root {} is not a real directory", root.display()),
+                ));
+            }
+            let file = File::open(&root)?;
+            // File locking on directories is supported by Unix flock and does not create a
+            // directory entry in the volume being classified.
+            #[allow(clippy::incompatible_msrv)]
+            file.lock()?;
+            locks.push(file);
+        }
+        Ok(locks)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = config;
+        Ok(Vec::new())
+    }
+}
+
+fn check_local_identity(
+    state_dir: &Path,
+    database: &Path,
+    now_unix: u64,
+    core_uid: Option<(u32, u32)>,
+) -> io::Result<VolumeSetVerdict> {
+    let marker_path = state_dir.join("volume-set.json");
+    let record = read_record(&marker_path)?;
+    if record.is_some() {
+        validate_marker_metadata(&marker_path, VolumeKind::State, core_uid)?;
+    }
+    let (db_user_version, db_key) = read_database_identity(database)?;
+    let Some(record) = record else {
+        if db_key.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Local state.db is initialized but /state/volume-set.json is missing; refusing reinitialization",
+            ));
+        }
+        if db_user_version.is_some_and(|version| version >= 1) {
+            // Preserve existing M3 Local databases that predate volume identity. A new Local
+            // database still takes the Core --init path below and receives a marker.
+            return Ok(VolumeSetVerdict::Ready);
+        }
+        let key = new_key()?;
+        write_record_atomic(
+            &marker_path,
+            &VolumeSetRecord {
+                format_version: 1,
+                key: key.clone(),
+                state: VolumeSetStateKind::Initializing,
+                created_unix: now_unix,
+            },
+            core_uid,
+            0o600,
+        )?;
+        return Ok(VolumeSetVerdict::FreshInit);
+    };
+
+    if db_key.as_ref().is_some_and(|key| key != &record.key) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Local state.db volume_identity 與 /state/volume-set.json 不符",
+        ));
+    }
+    if db_user_version.is_some_and(|version| version >= 1) && db_key.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Local state.db 沒有 volume_identity；拒絕重新初始化",
+        ));
+    }
+    match (record.state, db_user_version, db_key.as_ref()) {
+        (VolumeSetStateKind::Complete, Some(version), Some(key))
+            if version >= 1 && key == &record.key =>
+        {
+            Ok(VolumeSetVerdict::Ready)
+        }
+        (VolumeSetStateKind::Complete, _, _) => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Local 初始化已完成但 state.db 不存在或尚未初始化；拒絕重新初始化",
+        )),
+        (VolumeSetStateKind::Initializing, None | Some(0), None) => {
+            Ok(VolumeSetVerdict::ResumeInit { key: record.key })
+        }
+        (VolumeSetStateKind::Initializing, Some(version), Some(key))
+            if version >= 1 && key == &record.key =>
+        {
+            Ok(VolumeSetVerdict::ResumeInit { key: record.key })
+        }
+        (VolumeSetStateKind::Initializing, _, _) => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Local volume identity state does not match state.db; refusing startup",
+        )),
+    }
+}
+
+pub(crate) fn read_local_state_key(
+    state_dir: &Path,
+    core_uid: Option<(u32, u32)>,
+) -> io::Result<Option<VolumeSetKey>> {
+    let path = state_dir.join("volume-set.json");
+    let record = read_record(&path)?;
+    if let Some(record) = record {
+        validate_marker_metadata(&path, VolumeKind::State, core_uid)?;
+        Ok(Some(record.key))
+    } else {
+        Ok(None)
+    }
+}
+
+pub(crate) fn mark_local_complete(
+    state_dir: &Path,
+    key: &VolumeSetKey,
+    core_uid: Option<(u32, u32)>,
+) -> io::Result<()> {
+    let path = state_dir.join("volume-set.json");
+    let Some(mut record) = read_record(&path)? else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Local volume-set.json disappeared during initialization",
+        ));
+    };
+    if &record.key != key {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Local volume-set key changed during initialization",
+        ));
+    }
+    record.state = VolumeSetStateKind::Complete;
+    write_record_atomic(&path, &record, core_uid, 0o600)
+}
+
+/// Re-adopt one explicitly discarded non-state volume using the database and the other three
+/// complete markers as authority. `after_discard` models interruption before the atomic marker
+/// rename and keeps retry behaviour testable without a test-only external interface.
+pub(crate) fn adopt_volume_at(
+    roots: &[(VolumeKind, PathBuf)],
+    connection: &rusqlite::Connection,
+    discard: &str,
+    core_uid: Option<(u32, u32)>,
+    after_discard: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let discarded_kind = match discard {
+        "git" => VolumeKind::Git,
+        "claim" => VolumeKind::Claim,
+        "releases" => VolumeKind::Releases,
+        "state" => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "volume adopt cannot discard state because it holds the identity database",
+            ));
+        }
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--discard must be git, claim, or releases",
+            ));
+        }
+    };
+    let identity = thala_store::facts::load_volume_identity(connection)
+        .map_err(store_io)?
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "state.db has no volume_identity authority",
+            )
+        })?;
+    let (key, created_unix) = identity;
+    let peers = roots
+        .iter()
+        .filter(|(kind, _)| *kind != discarded_kind)
+        .collect::<Vec<_>>();
+    if peers.len() != 3 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "volume adopt requires all four volume roots",
+        ));
+    }
+    for (kind, root) in peers {
+        let marker_path = root.join("volume-set.json");
+        let Some(record) = read_record(&marker_path)? else {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{} has no volume-set.json authority", volume_path(*kind)),
+            ));
+        };
+        validate_marker_metadata(&marker_path, *kind, core_uid)?;
+        if record.key != key || record.state != VolumeSetStateKind::Complete {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "{} does not match the complete state.db volume authority",
+                    volume_path(*kind)
+                ),
+            ));
+        }
+    }
+    let target_root = roots
+        .iter()
+        .find(|(kind, _)| *kind == discarded_kind)
+        .map(|(_, root)| root)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "discard volume root is missing",
+            )
+        })?;
+    let metadata = fs::symlink_metadata(target_root)?;
+    if !metadata.file_type().is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} is not a real volume directory", target_root.display()),
+        ));
+    }
+    discard_volume_contents(target_root)?;
+    after_discard()?;
+    let marker = VolumeSetRecord {
+        format_version: 1,
+        key,
+        state: VolumeSetStateKind::Complete,
+        created_unix,
+    };
+    let (owner, mode) = if discarded_kind == VolumeKind::State {
+        (core_uid, 0o600)
+    } else {
+        (None, 0o644)
+    };
+    write_record_atomic(&target_root.join("volume-set.json"), &marker, owner, mode)
+}
+
+fn discard_volume_contents(root: &Path) -> io::Result<()> {
+    let root_metadata = fs::symlink_metadata(root)?;
+    #[cfg(unix)]
+    let root_device = {
+        use std::os::unix::fs::MetadataExt;
+        Some(root_metadata.dev())
+    };
+    #[cfg(not(unix))]
+    let root_device = {
+        let _ = root_metadata;
+        None
+    };
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        if entry.file_name() == "lost+found" {
+            continue;
+        }
+        remove_discard_entry(&entry.path(), root_device)?;
+    }
+    sync_directory(root)
+}
+
+fn remove_discard_entry(path: &Path, root_device: Option<u64>) -> io::Result<()> {
+    #[cfg(not(unix))]
+    let _ = root_device;
+    let metadata = fs::symlink_metadata(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if root_device.is_some_and(|device| metadata.dev() != device) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing to discard nested filesystem at {}",
+                    path.display()
+                ),
+            ));
+        }
+    }
+    if metadata.file_type().is_dir() {
+        for entry in fs::read_dir(path)? {
+            remove_discard_entry(&entry?.path(), root_device)?;
+        }
+        fs::remove_dir(path)
+    } else {
+        fs::remove_file(path)
+    }
 }
 
 fn check_identity_at(
@@ -502,11 +812,17 @@ fn store_io(error: impl std::fmt::Display) -> io::Error {
 
 #[cfg(test)]
 mod tests {
-    use super::{check_identity_at, read_record, write_record_atomic};
+    use super::{
+        acquire_identity_locks, adopt_volume_at, check_identity_at, mark_local_complete,
+        read_record, write_record_atomic,
+    };
     use std::fs;
+    use std::io;
     use std::path::{Path, PathBuf};
     use thala_domain::projection::VolumeKind;
-    use thala_domain::release::{VolumeSetKey, VolumeSetRecord, VolumeSetStateKind};
+    use thala_domain::release::{
+        VolumeSetKey, VolumeSetRecord, VolumeSetStateKind, VolumeSetVerdict,
+    };
 
     fn roots(directory: &Path) -> Vec<(VolumeKind, PathBuf)> {
         [
@@ -531,6 +847,32 @@ mod tests {
             state,
             created_unix: 10,
         }
+    }
+
+    fn authority() -> rusqlite::Connection {
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        connection
+            .execute(
+                "INSERT INTO volume_identity(singleton, volume_set_key, created_unix)
+                 VALUES (1, ?1, 10)",
+                ["00112233445566778899aabbccddeeff"],
+            )
+            .unwrap();
+        connection
+    }
+
+    fn write_marker(root: &Path, kind: VolumeKind, key: &str) {
+        write_record_atomic(
+            &root.join("volume-set.json"),
+            &marker(key, VolumeSetStateKind::Complete),
+            None,
+            if kind == VolumeKind::State {
+                0o600
+            } else {
+                0o644
+            },
+        )
+        .unwrap();
     }
 
     #[test]
@@ -610,5 +952,151 @@ mod tests {
             check_identity_at(&roots, &directory.path().join("state.db"), 20, None).unwrap_err();
         assert!(error.to_string().contains("restore-backup"));
         assert!(!directory.path().join("state.db").exists());
+    }
+
+    #[test]
+    fn s17c_2_volume_identity_lock_leaves_fresh_local_state_empty() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("state.db");
+        let config: crate::config::DaemonConfig = serde_json::from_value(serde_json::json!({
+            "paths": {
+                "state_dir": directory.path(),
+                "state_db": database,
+                "runtime_root": directory.path(),
+                "worktree_root": directory.path(),
+                "isolation_root": directory.path(),
+                "job_home_root": directory.path(),
+                "skill_mount_root": directory.path(),
+                "skills_root": directory.path(),
+                "skill_cache_root": directory.path(),
+                "credential_source_home": directory.path(),
+                "monitor_endpoint": directory.path()
+            },
+            "repo_dir": directory.path(),
+            "harness_tables": [], "persona_uids": {}, "core_uid": null,
+            "same_uid_execution_enabled": false, "discovery_concurrency": 1,
+            "launch_quota_max_age_secs": 1, "job_timeout_secs": {},
+            "gate_timeout_secs": 1, "straggler_grace_secs": 1, "kill_grace_secs": 1,
+            "retention_secs": 1, "tick_interval_ms": 1, "worktree_capacity": 1,
+            "job_git_identity": ["Test", "test@example.invalid"], "powershell_bin": "pwsh",
+            "inherited_env": {}, "toolchain_executables": {}
+        }))
+        .unwrap();
+        let identity_locks = acquire_identity_locks(&config).unwrap();
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
+        let verdict = super::check_identity(&config).unwrap();
+        assert_eq!(verdict, VolumeSetVerdict::FreshInit);
+        assert!(directory.path().join("volume-set.json").is_file());
+        drop(identity_locks);
+    }
+
+    #[test]
+    fn s17c_2_local_volume_identity_completes_only_with_matching_database_key() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("state.db");
+        let key = "00112233445566778899aabbccddeeff";
+        let record_path = directory.path().join("volume-set.json");
+        write_record_atomic(
+            &record_path,
+            &marker(key, VolumeSetStateKind::Initializing),
+            None,
+            0o600,
+        )
+        .unwrap();
+        assert!(matches!(
+            super::check_local_identity(directory.path(), &database, 20, None).unwrap(),
+            VolumeSetVerdict::ResumeInit { .. }
+        ));
+        let connection = authority();
+        let stored: String = connection
+            .query_row("SELECT volume_set_key FROM volume_identity", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(stored, key);
+        mark_local_complete(directory.path(), &VolumeSetKey(key.to_owned()), None).unwrap();
+        let record = read_record(&record_path).unwrap().unwrap();
+        assert_eq!(record.state, VolumeSetStateKind::Complete);
+    }
+
+    #[test]
+    fn s17c_4_volume_adopt_discards_only_selected_volume_and_reuses_database_authority() {
+        let directory = tempfile::tempdir().unwrap();
+        let roots = roots(directory.path());
+        for (kind, root) in &roots {
+            let key = if *kind == VolumeKind::Claim {
+                "ffffffffffffffffffffffffffffffff"
+            } else {
+                "00112233445566778899aabbccddeeff"
+            };
+            write_marker(root, *kind, key);
+        }
+        let claim_root = &roots[2].1;
+        fs::write(claim_root.join("old-runtime.json"), b"discard me").unwrap();
+        let connection = authority();
+
+        adopt_volume_at(&roots, &connection, "claim", None, || Ok(())).unwrap();
+
+        assert!(!claim_root.join("old-runtime.json").exists());
+        let adopted = read_record(&claim_root.join("volume-set.json"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(adopted.key.0, "00112233445566778899aabbccddeeff");
+        assert_eq!(adopted.state, VolumeSetStateKind::Complete);
+    }
+
+    #[test]
+    fn s17c_4_volume_adopt_refuses_unconfirmed_authority_without_discarding_data() {
+        let directory = tempfile::tempdir().unwrap();
+        let roots = roots(directory.path());
+        for (kind, root) in &roots {
+            let key = if *kind == VolumeKind::Git {
+                "ffffffffffffffffffffffffffffffff"
+            } else {
+                "00112233445566778899aabbccddeeff"
+            };
+            write_marker(root, *kind, key);
+        }
+        let claim_root = &roots[2].1;
+        fs::write(
+            claim_root.join("preserve-until-authority-confirmed"),
+            b"data",
+        )
+        .unwrap();
+        let connection = authority();
+
+        assert!(adopt_volume_at(&roots, &connection, "claim", None, || Ok(())).is_err());
+        assert!(claim_root
+            .join("preserve-until-authority-confirmed")
+            .exists());
+    }
+
+    #[test]
+    fn s17c_4_volume_adopt_retry_converges_after_interruption_before_marker_rename() {
+        let directory = tempfile::tempdir().unwrap();
+        let roots = roots(directory.path());
+        for (kind, root) in &roots {
+            let key = if *kind == VolumeKind::Claim {
+                "ffffffffffffffffffffffffffffffff"
+            } else {
+                "00112233445566778899aabbccddeeff"
+            };
+            write_marker(root, *kind, key);
+        }
+        let claim_root = &roots[2].1;
+        fs::write(claim_root.join("old-runtime.json"), b"discard me").unwrap();
+        let connection = authority();
+        let interrupted = adopt_volume_at(&roots, &connection, "claim", None, || {
+            Err(io::Error::other("simulated interruption after discard"))
+        });
+        assert!(interrupted.is_err());
+        assert!(!claim_root.join("volume-set.json").exists());
+        assert_eq!(fs::read_dir(claim_root).unwrap().count(), 0);
+
+        adopt_volume_at(&roots, &connection, "claim", None, || Ok(())).unwrap();
+        let adopted = read_record(&claim_root.join("volume-set.json"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(adopted.key.0, "00112233445566778899aabbccddeeff");
     }
 }

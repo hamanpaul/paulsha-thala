@@ -3,6 +3,8 @@
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::process::Command;
 
 use rusqlite::Transaction;
@@ -13,27 +15,41 @@ use thala_store::connection::{open_checked, StoreError};
 
 use crate::config::{DaemonConfig, DeploymentKind};
 
-/// Startup step 5 (§5.2): initialize only an initializing container volume set.
+/// Startup step 5 (§5.2): initialize only an initializing volume set.
 pub fn open_or_init(
     config: &DaemonConfig,
     config_path: &Path,
     verdict: &VolumeSetVerdict,
+    local_core_executable: Option<&Path>,
     _environment: &std::collections::BTreeMap<String, String>,
 ) -> io::Result<()> {
-    if config.deployment != DeploymentKind::Container {
-        return Ok(());
-    }
     let database = Path::new(&config.paths.state_db);
     let key = match verdict {
         VolumeSetVerdict::FreshInit => crate::volume::read_state_key(&config.paths.state_dir)?,
         VolumeSetVerdict::ResumeInit { key } => key.clone(),
         VolumeSetVerdict::Ready => {
+            verify_core_database_ownership(config, false)?;
             let connection = open_checked(database, &crate::cli::current_schema_range(), true)
                 .map_err(store_io)?;
-            verify_identity(
-                &connection,
-                &crate::volume::read_state_key(&config.paths.state_dir)?,
-            )?;
+            if config.deployment == DeploymentKind::Container {
+                verify_identity(
+                    &connection,
+                    &crate::volume::read_state_key(&config.paths.state_dir)?,
+                )?;
+            } else if let Some(key) = crate::volume::read_local_state_key(
+                Path::new(&config.paths.state_dir),
+                config.core_uid,
+            )? {
+                verify_identity(&connection, &key)?;
+            } else if thala_store::facts::load_volume_identity(&connection)
+                .map_err(store_io)?
+                .is_some()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Local state.db has volume_identity but /state/volume-set.json is missing",
+                ));
+            }
             return Ok(());
         }
         VolumeSetVerdict::Refuse { detail } => {
@@ -44,28 +60,122 @@ pub fn open_or_init(
         }
     };
 
-    let (manifest, image_build_id) = crate::release_seed::seed_builtin()?;
+    verify_core_database_ownership(config, true)?;
+    let seeded_release = if config.deployment == DeploymentKind::Container {
+        Some(crate::release_seed::seed_builtin()?)
+    } else {
+        None
+    };
     match open_existing_if_ready(database, &key)? {
         Some(connection) => verify_identity(&connection, &key)?,
-        None => run_core_init(config, config_path, &key, _environment)?,
+        None => run_core_init(
+            config,
+            config_path,
+            &key,
+            local_core_executable,
+            _environment,
+        )?,
     }
 
+    verify_core_database_ownership(config, false)?;
     let connection =
         open_checked(database, &crate::cli::current_schema_range(), true).map_err(store_io)?;
     verify_identity(&connection, &key)?;
-    seed_release_records(&connection, &manifest, &image_build_id)?;
-    crate::volume::mark_complete(&config.paths.state_dir, &key, config.core_uid)?;
+    if let Some((manifest, image_build_id)) = seeded_release {
+        seed_release_records(&connection, &manifest, &image_build_id)?;
+        crate::volume::mark_complete(&config.paths.state_dir, &key, config.core_uid)?;
+    } else {
+        crate::volume::mark_local_complete(
+            Path::new(&config.paths.state_dir),
+            &key,
+            config.core_uid,
+        )?;
+    }
     Ok(())
+}
+
+fn verify_core_database_ownership(config: &DaemonConfig, allow_missing: bool) -> io::Result<()> {
+    if config.deployment != DeploymentKind::Container {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let (uid, gid) = config.core_uid.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "container Core UID is required")
+        })?;
+        let metadata = match fs::symlink_metadata(&config.paths.state_db) {
+            Ok(metadata) if !metadata.file_type().is_file() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "state database is not a regular file",
+                ));
+            }
+            Ok(metadata) if metadata.uid() != uid || metadata.gid() != gid => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "state database owner does not match Core UID",
+                ));
+            }
+            Ok(metadata) => Some(metadata),
+            Err(error) if error.kind() == io::ErrorKind::NotFound && allow_missing => None,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "state database must be initialized by Core before daemon startup",
+                ));
+            }
+            Err(error) => return Err(error),
+        };
+        if let Some(metadata) = &metadata {
+            let mode = metadata.permissions().mode() & 0o7777;
+            if mode != 0o600 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("state database mode is {mode:04o}, expected 0600"),
+                ));
+            }
+        }
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let path = PathBuf::from(format!("{}{}", config.paths.state_db, suffix));
+            match fs::symlink_metadata(&path) {
+                Ok(sidecar) if !sidecar.file_type().is_file() => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "state database sidecar is not a regular file",
+                    ));
+                }
+                Ok(sidecar) if sidecar.uid() != uid || sidecar.gid() != gid => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "state database sidecar owner does not match Core UID",
+                    ));
+                }
+                Ok(_) if metadata.is_none() => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "state database sidecar exists without state database",
+                    ));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = allow_missing;
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "container Core UID ownership is unavailable on this platform",
+        ))
+    }
 }
 
 /// Core-only entry point for `thala-core --init --volume-set-key`.
 pub fn initialize(config: &DaemonConfig, key: &VolumeSetKey) -> io::Result<()> {
-    if config.deployment != DeploymentKind::Container {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "--init is available only for container deployment",
-        ));
-    }
     let database = Path::new(&config.paths.state_db);
     prepare_database_file(database, config.core_uid)?;
     let created_unix = unix_now()?;
@@ -134,11 +244,20 @@ fn run_core_init(
     config: &DaemonConfig,
     config_path: &Path,
     key: &VolumeSetKey,
+    local_core_executable: Option<&Path>,
     _environment: &std::collections::BTreeMap<String, String>,
 ) -> io::Result<()> {
-    let executable = Path::new(&config.paths.release_root)
-        .join("current")
-        .join("thala-core");
+    let executable = if config.deployment == DeploymentKind::Container {
+        Path::new(&config.paths.release_root)
+            .join("current")
+            .join("thala-core")
+    } else {
+        local_core_executable
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "Local Core path is required")
+            })?
+            .to_path_buf()
+    };
     let mut command = Command::new(&executable);
     command.env_clear();
     command
@@ -162,10 +281,12 @@ fn run_core_init(
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        let (uid, gid) = config.core_uid.ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "container Core UID is required")
-        })?;
-        command.uid(uid).gid(gid);
+        if config.deployment == DeploymentKind::Container {
+            let (uid, gid) = config.core_uid.ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "container Core UID is required")
+            })?;
+            command.uid(uid).gid(gid);
+        }
     }
     let status = command.status().map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
@@ -294,7 +415,8 @@ fn store_io(error: impl std::fmt::Display) -> io::Error {
 
 #[cfg(test)]
 mod tests {
-    use super::seed_init_transaction;
+    use super::{initialize, run_core_init, seed_init_transaction, verify_identity};
+    use crate::config::DaemonConfig;
     use std::path::Path;
 
     use rusqlite::Transaction;
@@ -351,5 +473,91 @@ mod tests {
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
         assert_eq!(user_version, 0);
+    }
+
+    #[test]
+    fn s17c_2_local_fresh_state_uses_core_init_and_completes_volume_identity() {
+        let directory = tempfile::tempdir().unwrap();
+        let state_dir = directory.path().join("state");
+        std::fs::create_dir(&state_dir).unwrap();
+        let state_dir_text = state_dir.to_string_lossy().into_owned();
+        let database = state_dir.join("state.db");
+        let config: DaemonConfig = serde_json::from_value(serde_json::json!({
+            "paths": {
+                "state_dir": state_dir_text,
+                "state_db": database.to_string_lossy(),
+                "runtime_root": directory.path().join("runtime").to_string_lossy(),
+                "worktree_root": directory.path().join("worktrees").to_string_lossy(),
+                "isolation_root": directory.path().join("isolation").to_string_lossy(),
+                "job_home_root": directory.path().join("homes").to_string_lossy(),
+                "skill_mount_root": directory.path().join("skill-mounts").to_string_lossy(),
+                "skills_root": directory.path().join("skills").to_string_lossy(),
+                "skill_cache_root": directory.path().join("skill-cache").to_string_lossy(),
+                "credential_source_home": directory.path().join("credentials").to_string_lossy(),
+                "monitor_endpoint": directory.path().join("monitor").to_string_lossy()
+            },
+            "repo_dir": directory.path().join("repo").to_string_lossy(),
+            "harness_tables": [],
+            "persona_uids": {},
+            "core_uid": null,
+            "same_uid_execution_enabled": false,
+            "discovery_concurrency": 1,
+            "launch_quota_max_age_secs": 3600,
+            "job_timeout_secs": {},
+            "gate_timeout_secs": 1,
+            "straggler_grace_secs": 1,
+            "kill_grace_secs": 1,
+            "retention_secs": 1,
+            "tick_interval_ms": 10,
+            "worktree_capacity": 1,
+            "job_git_identity": ["Test", "test@example.invalid"],
+            "powershell_bin": "pwsh",
+            "inherited_env": {},
+            "toolchain_executables": {},
+            "deployment": "local"
+        }))
+        .unwrap();
+        let verdict = crate::volume::check_identity(&config).unwrap();
+        assert!(matches!(
+            verdict,
+            thala_domain::release::VolumeSetVerdict::FreshInit
+        ));
+        let key = crate::volume::read_state_key(&config.paths.state_dir).unwrap();
+        let missing_core = directory.path().join("missing-thala-core");
+        let missing_error = run_core_init(
+            &config,
+            &directory.path().join("daemon.json"),
+            &key,
+            Some(&missing_core),
+            &std::collections::BTreeMap::new(),
+        )
+        .unwrap_err();
+        assert_eq!(missing_error.kind(), std::io::ErrorKind::NotFound);
+        assert!(missing_error
+            .to_string()
+            .contains(missing_core.to_string_lossy().as_ref()));
+
+        initialize(&config, &key).unwrap();
+
+        let connection = thala_store::connection::open_checked(
+            &database,
+            &crate::cli::current_schema_range(),
+            true,
+        )
+        .unwrap();
+        verify_identity(&connection, &key).unwrap();
+        let gate_count: u32 = connection
+            .query_row(
+                "SELECT count(*) FROM dispatch_gates WHERE reason='intake_closed' AND closed_seq IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(gate_count, 1);
+        crate::volume::mark_local_complete(&state_dir, &key, None).unwrap();
+        assert!(matches!(
+            crate::volume::check_identity(&config).unwrap(),
+            thala_domain::release::VolumeSetVerdict::Ready
+        ));
     }
 }

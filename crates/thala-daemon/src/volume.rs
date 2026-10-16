@@ -140,7 +140,7 @@ fn validate_marker_metadata(
     kind: VolumeKind,
     core_uid: Option<(u32, u32)>,
 ) -> io::Result<()> {
-    let metadata = fs::symlink_metadata(path)?;
+    let _metadata = fs::symlink_metadata(path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -149,7 +149,7 @@ fn validate_marker_metadata(
         } else {
             0o644
         };
-        let actual_mode = metadata.permissions().mode() & 0o7777;
+        let actual_mode = _metadata.permissions().mode() & 0o7777;
         if actual_mode != expected_mode {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -165,14 +165,14 @@ fn validate_marker_metadata(
             running_as_root().then_some((0, 0))
         };
         if let Some((uid, gid)) = expected_owner {
-            if metadata.uid() != uid || metadata.gid() != gid {
+            if _metadata.uid() != uid || _metadata.gid() != gid {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     format!(
                         "{} owner is {}:{}, expected {uid}:{gid}",
                         path.display(),
-                        metadata.uid(),
-                        metadata.gid()
+                        _metadata.uid(),
+                        _metadata.gid()
                     ),
                 ));
             }
@@ -183,6 +183,7 @@ fn validate_marker_metadata(
     Ok(())
 }
 
+#[cfg(unix)]
 fn running_as_root() -> bool {
     #[cfg(target_os = "linux")]
     {

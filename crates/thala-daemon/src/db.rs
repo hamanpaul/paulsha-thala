@@ -18,6 +18,7 @@ pub fn open_or_init(
     config: &DaemonConfig,
     config_path: &Path,
     verdict: &VolumeSetVerdict,
+    _environment: &std::collections::BTreeMap<String, String>,
 ) -> io::Result<()> {
     if config.deployment != DeploymentKind::Container {
         return Ok(());
@@ -46,7 +47,7 @@ pub fn open_or_init(
     let (manifest, image_build_id) = crate::release_seed::seed_builtin()?;
     match open_existing_if_ready(database, &key)? {
         Some(connection) => verify_identity(&connection, &key)?,
-        None => run_core_init(config, config_path, &key)?,
+        None => run_core_init(config, config_path, &key, _environment)?,
     }
 
     let connection =
@@ -129,7 +130,12 @@ fn seed_release_records(
     Ok(())
 }
 
-fn run_core_init(config: &DaemonConfig, config_path: &Path, key: &VolumeSetKey) -> io::Result<()> {
+fn run_core_init(
+    config: &DaemonConfig,
+    config_path: &Path,
+    key: &VolumeSetKey,
+    _environment: &std::collections::BTreeMap<String, String>,
+) -> io::Result<()> {
     let executable = Path::new(&config.paths.release_root)
         .join("current")
         .join("thala-core");
@@ -149,7 +155,7 @@ fn run_core_init(config: &DaemonConfig, config_path: &Path, key: &VolumeSetKey) 
         "THALA_TEST_PAUSE_AT",
         "THALA_TEST_PAUSE_DIR",
     ] {
-        if let Some(value) = std::env::var_os(name) {
+        if let Some(value) = _environment.get(name) {
             command.env(name, value);
         }
     }
@@ -198,27 +204,27 @@ fn prepare_database_file(database: &Path, core_uid: Option<(u32, u32)>) -> io::R
             io::ErrorKind::InvalidData,
             format!("{} must be a regular file", database.display()),
         )),
-        Ok(metadata) => {
-            let connection = rusqlite::Connection::open_with_flags(
-                database,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-            )
-            .map_err(store_io)?;
-            let version: u32 = connection
-                .pragma_query_value(None, "user_version", |row| row.get(0))
-                .map_err(store_io)?;
-            if version != 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "--init only accepts an uninitialized database; user_version={version}"
-                    ),
-                ));
+        Ok(_metadata) => {
+            match open_checked(database, &crate::cli::current_schema_range(), false) {
+                Err(StoreError::SchemaNeedsMigration { db: 0, .. }) => {}
+                Err(StoreError::SchemaNeedsMigration { db, .. }) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("--init only accepts an uninitialized database; user_version={db}"),
+                    ));
+                }
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "--init only accepts an uninitialized database; user_version is initialized",
+                    ));
+                }
+                Err(error) => return Err(store_io(error)),
             }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-                if core_uid.is_some_and(|(uid, _)| metadata.uid() != uid) {
+                if core_uid.is_some_and(|(uid, _)| _metadata.uid() != uid) {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
                         "state database owner does not match Core UID",

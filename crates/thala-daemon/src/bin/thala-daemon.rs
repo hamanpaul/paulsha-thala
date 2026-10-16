@@ -287,7 +287,7 @@ fn run_daemon() -> io::Result<()> {
         eprintln!("{} warn 多 UID 未啟用，未派工", unix_now());
     }
     check_database_ownership(&config, trust_mode)?;
-    thala_daemon::db::open_or_init(&config, &config_path, &volume_verdict)?;
+    thala_daemon::db::open_or_init(&config, &config_path, &volume_verdict, &environment)?;
     let schema_range = thala_daemon::cli::current_schema_range();
     let connection = thala_store::connection::open_checked(
         Path::new(&config.paths.state_db),

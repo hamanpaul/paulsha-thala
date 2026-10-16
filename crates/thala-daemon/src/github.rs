@@ -4,9 +4,10 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -44,7 +45,10 @@ pub enum ForgeError {
 const FORGE_WINDOW_SECS: u64 = 3_600;
 const FORGE_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 const DEPENDENCY_REFRESH_SECS: u64 = 3_600;
-const DEPENDENCY_REFRESH_RETENTION_SECS: u64 = 24 * 3_600;
+
+/// The daemon loop only schedules this worker.  `gh` can wait for an external response and must
+/// never hold up launching unrelated ready jobs on the daemon loop thread.
+static FORGE_WORKER: OnceLock<Mutex<Option<thread::JoinHandle<()>>>> = OnceLock::new();
 
 struct GhCli {
     executable: PathBuf,
@@ -143,26 +147,60 @@ impl GhCli {
         let mut child = command
             .spawn()
             .map_err(|error| ForgeError::Spawn(error.to_string()))?;
+        // `gh` can return a PR response that is larger than the OS pipe buffer.  Start draining
+        // both pipes before polling for exit; waiting first would deadlock a child blocked in
+        // write(2), eventually turning a healthy response into a timeout/backoff.
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| ForgeError::Spawn("gh stdout pipe unavailable".into()))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| ForgeError::Spawn("gh stderr pipe unavailable".into()))?;
+        let stdout_reader = thread::spawn(move || read_pipe(stdout));
+        let stderr_reader = thread::spawn(move || read_pipe(stderr));
         let deadline = Instant::now() + self.timeout;
-        loop {
+        let status = loop {
             match child
                 .try_wait()
                 .map_err(|error| ForgeError::Spawn(error.to_string()))?
             {
-                Some(_) => {
-                    return child
-                        .wait_with_output()
-                        .map_err(|error| ForgeError::Spawn(error.to_string()));
-                }
+                Some(status) => break status,
                 None if Instant::now() >= deadline => {
                     let _ = child.kill();
                     let _ = child.wait();
+                    // Do not join these readers on the timeout path. A misbehaving `gh` may
+                    // have left a descendant holding a pipe open; joining it would turn the
+                    // configured deadline back into an unbounded main-loop wait. The direct
+                    // child has been reaped above, and the detached readers own only their
+                    // respective pipes.
+                    drop(stdout_reader);
+                    drop(stderr_reader);
                     return Err(ForgeError::Timeout);
                 }
                 None => thread::sleep(Duration::from_millis(10)),
             }
-        }
+        };
+        Ok(std::process::Output {
+            status,
+            stdout: join_pipe(stdout_reader)?,
+            stderr: join_pipe(stderr_reader)?,
+        })
     }
+}
+
+fn read_pipe(mut pipe: impl Read) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    pipe.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn join_pipe(reader: thread::JoinHandle<io::Result<Vec<u8>>>) -> Result<Vec<u8>, ForgeError> {
+    reader
+        .join()
+        .map_err(|_| ForgeError::Spawn("gh pipe reader panicked".into()))?
+        .map_err(|error| ForgeError::Spawn(error.to_string()))
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -219,6 +257,46 @@ where
 /// Main daemon scheduling entry: it is intentionally the only route that spawns `gh`.
 pub fn tick(connection: &rusqlite::Connection, config: &DaemonConfig) -> io::Result<()> {
     service_configured_pending_with_clock(connection, config, unix_now)
+}
+
+/// Schedule one controlled forge worker, if none is still serving durable requests.  The worker
+/// opens its own SQLite connection so it can perform network I/O without borrowing the daemon
+/// loop's connection or blocking the next launch pass.
+pub fn tick_background(config: &DaemonConfig) -> io::Result<()> {
+    if config.forge.is_none() {
+        return Ok(());
+    }
+    let workers = FORGE_WORKER.get_or_init(|| Mutex::new(None));
+    let mut worker = workers
+        .lock()
+        .map_err(|_| io::Error::other("forge worker state unavailable"))?;
+    if worker.as_ref().is_some_and(thread::JoinHandle::is_finished) {
+        if let Some(finished) = worker.take() {
+            let _ = finished.join();
+        }
+    }
+    if worker.is_none() {
+        let config = config.clone();
+        let handle = thread::Builder::new()
+            .name("thala-forge".into())
+            .spawn(move || {
+                let result = thala_store::connection::open_checked(
+                    Path::new(&config.paths.state_db),
+                    &crate::cli::current_schema_range(),
+                    true,
+                )
+                .map_err(store_error)
+                .and_then(|connection| {
+                    service_configured_pending_with_clock(&connection, &config, unix_now)
+                });
+                if let Err(error) = result {
+                    eprintln!("forge worker failed: {error}");
+                }
+            })
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        *worker = Some(handle);
+    }
+    Ok(())
 }
 
 /// Return the current local reason why forge-dependent claims cannot make progress.
@@ -368,19 +446,23 @@ fn schedule_periodic_requests(
     if !records.iter().any(|record| record.key == provider) {
         keys.push(provider);
     }
-    // A successful dependency refresh is the only durable evidence available in this schema
-    // that a PR key was recently needed.  Revisit it hourly for 24 hours, but never sweep every
-    // historical PR key merely because the provider's much shorter cadence elapsed.
+    // A periodic refresh cannot create or prolong a dependency.  The request history is joined
+    // with claims that remain nonterminal, so a completed claim immediately stops retaining its
+    // PR key even though `fetched_unix` advances on each successful periodic response.
+    let active_dependency_keys =
+        thala_store::facts::load_active_forge_dependency_keys(connection).map_err(store_error)?;
     keys.extend(
-        records
-            .iter()
-            .filter(|record| {
-                record.key.0 != "provider:github"
-                    && now_unix.saturating_sub(record.fetched_unix) >= DEPENDENCY_REFRESH_SECS
-                    && now_unix.saturating_sub(record.fetched_unix)
-                        <= DEPENDENCY_REFRESH_RETENTION_SECS
-            })
-            .map(|record| record.key.clone()),
+        active_dependency_keys
+            .into_iter()
+            .filter(|key| key.0 != "provider:github")
+            .filter(|key| {
+                records
+                    .iter()
+                    .find(|record| record.key == *key)
+                    .is_some_and(|record| {
+                        now_unix.saturating_sub(record.fetched_unix) >= DEPENDENCY_REFRESH_SECS
+                    })
+            }),
     );
     for key in keys {
         thala_store::write::request_forge_refresh(
@@ -715,6 +797,7 @@ mod tests {
     };
     use thala_domain::ids::Seq;
     use thala_domain::snapshot::SnapshotBody;
+    use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
 
     #[cfg(unix)]
     use crate::config::DaemonConfig;
@@ -1112,11 +1195,11 @@ mod tests {
     }
 
     #[test]
-    fn x8_periodic_refreshes_provider_and_only_recent_dependency_keys() {
+    fn x8_periodic_refresh_keeps_only_nonterminal_claim_dependencies() {
         let connection = thala_store::connection::open_in_memory().unwrap();
         let provider = ForgeObjectKey("provider:github".into());
-        let recent_pr = ForgeObjectKey("pr:example/thala#42".into());
-        for key in [&provider, &recent_pr] {
+        let pr = ForgeObjectKey("pr:example/thala#42".into());
+        for key in [&provider, &pr] {
             thala_store::write::record_forge_etag(
                 &connection,
                 &ForgeEtagRecord {
@@ -1129,6 +1212,20 @@ mod tests {
             )
             .unwrap();
         }
+
+        let first = ClaimFactsBuilder::new("forge-periodic-first").build();
+        write_claim_facts_fixture(&connection, &first).unwrap();
+        thala_store::write::request_forge_refresh(
+            &connection,
+            &ForgeRefreshIntent {
+                key: pr.clone(),
+                reason: ForgeRefreshReason::Dependency,
+                claim: Some(first.claim.id.clone()),
+                requested_seq: Seq(0),
+            },
+        )
+        .unwrap();
+        thala_store::write::serve_forge_refresh(&connection, &pr, Seq(1), "fresh").unwrap();
 
         super::schedule_periodic_requests(&connection, &access(600), 601).unwrap();
         let keys = thala_store::facts::load_forge_refresh_requests(&connection, true)
@@ -1145,18 +1242,67 @@ mod tests {
             .into_iter()
             .map(|intent| intent.key)
             .collect::<Vec<_>>();
-        assert_eq!(keys, vec![provider.clone(), recent_pr.clone()]);
-        for key in [&provider, &recent_pr] {
+        assert_eq!(keys, vec![provider.clone(), pr.clone()]);
+        for key in [&provider, &pr] {
             thala_store::write::serve_forge_refresh(&connection, key, Seq(2), "test").unwrap();
         }
 
-        super::schedule_periodic_requests(&connection, &access(600), 86_401).unwrap();
+        connection
+            .execute(
+                "UPDATE claims SET closure_kind = 'reject', closure_json = '{\"reason\":\"fixture\"}', closure_seq = 99 WHERE claim_id = ?1",
+                [first.claim.id.as_ref()],
+            )
+            .unwrap();
+        super::schedule_periodic_requests(&connection, &access(600), 7_200).unwrap();
         let keys = thala_store::facts::load_forge_refresh_requests(&connection, true)
             .unwrap()
             .into_iter()
             .map(|intent| intent.key)
             .collect::<Vec<_>>();
-        assert_eq!(keys, vec![provider]);
+        assert_eq!(
+            keys,
+            vec![provider.clone()],
+            "a periodic refresh must not extend a closed claim's dependency retention"
+        );
+        thala_store::write::serve_forge_refresh(&connection, &provider, Seq(3), "test").unwrap();
+
+        // A later dependency is a new open claim, not a periodic response mutating the old
+        // retention.  Use a separate materialized fixture because the deterministic testkit
+        // snapshots are intentionally immutable and shared per fixture database.
+        let second_connection = thala_store::connection::open_in_memory().unwrap();
+        let second = ClaimFactsBuilder::new("forge-periodic-second").build();
+        write_claim_facts_fixture(&second_connection, &second).unwrap();
+        for key in [&provider, &pr] {
+            thala_store::write::record_forge_etag(
+                &second_connection,
+                &ForgeEtagRecord {
+                    key: key.clone(),
+                    etag: None,
+                    last_response: ForgeResponseKind::Fresh,
+                    fetched_unix: 0,
+                },
+                None,
+            )
+            .unwrap();
+        }
+        thala_store::write::request_forge_refresh(
+            &second_connection,
+            &ForgeRefreshIntent {
+                key: pr.clone(),
+                reason: ForgeRefreshReason::Dependency,
+                claim: Some(second.claim.id),
+                requested_seq: Seq(0),
+            },
+        )
+        .unwrap();
+        thala_store::write::serve_forge_refresh(&second_connection, &pr, Seq(4), "fresh").unwrap();
+        super::schedule_periodic_requests(&second_connection, &access(600), 10_800).unwrap();
+        let keys = thala_store::facts::load_forge_refresh_requests(&second_connection, true)
+            .unwrap()
+            .into_iter()
+            .map(|intent| intent.key)
+            .collect::<Vec<_>>();
+        assert_eq!(keys, vec![provider, pr]);
     }
 
     #[test]
@@ -1411,6 +1557,108 @@ mod tests {
             started.elapsed() < Duration::from_millis(500),
             "the scheduler must recover from a stuck gh subprocess promptly"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn x8_gh_large_response_is_drained_before_waiting_for_exit() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+
+        use super::GhCli;
+
+        let directory = tempfile::tempdir().unwrap();
+        let script = directory.path().join("large-response-gh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf 'HTTP/1.1 200 OK\\r\\n\\r\\n'\nhead -c 131072 /dev/zero | tr '\\000' ' '\nprintf '{}'\n",
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions).unwrap();
+        let mut port = GhCli::for_test(script, "unit-test-token".into(), BTreeMap::new());
+        port.timeout = Duration::from_secs(2);
+
+        let started = Instant::now();
+        let response = port
+            .fetch(&ForgeObjectKey("provider:github".into()), None)
+            .expect("a response larger than the pipe capacity is drained while gh is running");
+        assert_eq!(response.response, ForgeResponseKind::Fresh);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn x8_token_only_in_forge_subprocess_env() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if !crate::platform::unix::is_root() {
+            eprintln!("DEFERRED: requires a Linux root CI runner to verify the forge UID");
+            return;
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let root_permissions = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(directory.path(), root_permissions).unwrap();
+        let credential_directory = directory.path().join("forge");
+        std::fs::create_dir(&credential_directory).unwrap();
+        std::fs::write(credential_directory.join("token"), "root-only-token").unwrap();
+        let child_observation = directory.path().join("child-observation");
+        std::fs::write(&child_observation, "").unwrap();
+        std::fs::set_permissions(&child_observation, std::fs::Permissions::from_mode(0o666))
+            .unwrap();
+        let script = directory.path().join("gh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n/usr/bin/id -u > '{}'\nif [ \"$GH_TOKEN\" = root-only-token ]; then printf token-present >> '{}'; else printf token-missing >> '{}'; fi\nprintf 'HTTP/1.1 200 OK\\r\\n\\r\\n{{}}'\n",
+                child_observation.display(),
+                child_observation.display(),
+                child_observation.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut config = configured_daemon(directory.path());
+        let database = directory.path().join("state.db");
+        config.paths.state_db = database.to_string_lossy().into_owned();
+        config.paths.state_dir = directory.path().to_string_lossy().into_owned();
+        config.forge_uid = Some((23_011, 23_011));
+        config.inherited_env = BTreeMap::from([(
+            "PATH".into(),
+            directory.path().to_string_lossy().into_owned(),
+        )]);
+        config.forge.as_mut().unwrap().periodic_secs = 0;
+        let token = "root-only-token";
+        let connection = thala_store::connection::open_path(&database).unwrap();
+        request(&connection, "provider:github");
+
+        service_configured_pending(&connection, &config, 1).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&child_observation).unwrap(),
+            "23011\ntoken-present",
+            "gh must run as the configured forge UID and receive the token only there"
+        );
+        drop(connection);
+        assert!(
+            !serde_json::to_string(&config).unwrap().contains(token),
+            "the daemon configuration must not carry the credential"
+        );
+        for suffix in ["", "-wal", "-shm"] {
+            let path = PathBuf::from(format!("{}{suffix}", database.display()));
+            if path.exists() {
+                assert!(
+                    !std::fs::read(&path)
+                        .unwrap()
+                        .windows(token.len())
+                        .any(|bytes| bytes == token.as_bytes()),
+                    "SQLite must not persist the forge token: {}",
+                    path.display()
+                );
+            }
+        }
     }
 
     #[cfg(unix)]

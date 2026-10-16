@@ -3469,6 +3469,29 @@ pub fn load_forge_etags(
         .collect()
 }
 
+/// Return PR keys that are still referenced by a nonterminal claim's dependency request.
+/// Historical requests are intentionally retained for audit, but must not let a periodic refresh
+/// perpetuate a PR after every referencing claim has closed.
+pub fn load_active_forge_dependency_keys(
+    connection: &Connection,
+) -> Result<Vec<thala_domain::forge::ForgeObjectKey>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT DISTINCT request.object_key
+         FROM forge_refresh_requests AS request
+         JOIN claims ON claims.claim_id = request.claim_id
+         WHERE request.reason = 'dependency'
+           AND claims.closure_kind IS NULL
+         ORDER BY request.object_key",
+    )?;
+    let keys = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .map(thala_domain::forge::ForgeObjectKey)
+        .collect();
+    Ok(keys)
+}
+
 /// Whether an ETag's linked snapshot still decodes and satisfies its immutable identity.
 /// A stale ETag with no valid body is never safe for an `If-None-Match` request.
 pub fn forge_etag_has_valid_snapshot(

@@ -394,7 +394,7 @@ fn run_tick(
         if stop_requested(&config.paths.state_dir) {
             return Ok(());
         }
-        if claim.repo.as_ref() != config.repo_id {
+        if !config.repo_id.is_empty() && claim.repo.as_ref() != config.repo_id {
             eprintln!(
                 "claim {} 的 repo {} 與 daemon 的 repo id {} 不符，略過處理",
                 claim.id, claim.repo, config.repo_id
@@ -3168,13 +3168,15 @@ mod tests {
         }
     }
 
-    #[test]
-    fn s12a_claim_repo_mismatch_fail_closed() {
+    fn m4_submit_with_repo_id(repo_id: Option<&str>) -> (u8, i64) {
         use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
         use thala_domain::ids::BudgetId;
         use thala_domain::projection::SubmitRecord;
         let (fixture, _, facts, _) = m4_ship_fixture();
         let mut config = m4_fixture_config(&fixture, &facts);
+        if let Some(repo_id) = repo_id {
+            config.repo_id = repo_id.into();
+        }
         let connection =
             thala_store::connection::open_path(Path::new(&config.paths.state_db)).unwrap();
         let record = SubmitRecord {
@@ -3196,28 +3198,51 @@ mod tests {
         let input = fixture.dir.path().join("submit.json");
         let config_path = fixture.dir.path().join("config.json");
         std::fs::write(&input, serde_json::to_vec(&record).unwrap()).unwrap();
-        for repo_id in ["different-repo", "", record.repo.as_str()] {
-            config.repo_id = repo_id.into();
-            std::fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
-            let code = crate::cli::run(
-                [
-                    std::ffi::OsString::from("submit"),
-                    "--file".into(),
-                    input.clone().into_os_string(),
-                ],
-                Some(config_path.clone().into_os_string()),
-                BTreeMap::new(),
-            );
-            assert_eq!(code, if repo_id == record.repo { 0 } else { 2 });
-            let count: i64 = connection
-                .query_row("SELECT count(*) FROM claims", [], |row| row.get(0))
-                .unwrap();
-            assert_eq!(
-                count,
-                i64::from(repo_id == record.repo),
-                "mismatch must not write a claim"
-            );
-        }
+        std::fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+        let code = crate::cli::run(
+            [
+                std::ffi::OsString::from("submit"),
+                "--file".into(),
+                input.into_os_string(),
+            ],
+            Some(config_path.into_os_string()),
+            BTreeMap::new(),
+        );
+        let count = connection
+            .query_row("SELECT count(*) FROM claims", [], |row| row.get(0))
+            .unwrap();
+        (code, count)
+    }
+
+    #[test]
+    fn s12a_claim_repo_mismatch_fail_closed() {
+        assert_eq!(m4_submit_with_repo_id(Some("different-repo")), (2, 0));
+        assert_eq!(m4_submit_with_repo_id(None), (0, 1));
+    }
+
+    #[test]
+    fn s12a_submit_without_repo_id_keeps_m1_m3_behavior() {
+        assert_eq!(m4_submit_with_repo_id(Some("")), (0, 1));
+    }
+
+    #[test]
+    fn s12a_core_without_repo_id_reads_target_tip() {
+        let (mut fixture, connection, facts, _) = m4_ship_fixture();
+        let mut config = m4_fixture_config(&fixture, &facts);
+        config.repo_id.clear();
+        let moved = fixture.commit_file("external.txt", b"external advance\n", "external advance");
+        fixture.branch("main", &moved);
+        run_tick(
+            &connection,
+            &config,
+            "runtime",
+            JobIsolation::UidSeparated,
+            &mut fixture.cli,
+            &mut TargetTipWatch::default(),
+        )
+        .unwrap();
+        let stored = thala_store::facts::load_claim_facts(&connection, &facts.claim.id).unwrap();
+        assert_eq!(stored.merge_queue.current_tip, moved);
     }
 
     #[test]

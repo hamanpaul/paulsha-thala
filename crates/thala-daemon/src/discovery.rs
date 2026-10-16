@@ -5,7 +5,6 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-#[cfg(windows)]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -28,6 +27,7 @@ use crate::agents::{
 
 static DISCOVERY_POOL: OnceLock<Result<Arc<DiscoveryPool>, String>> = OnceLock::new();
 const HARNESS_JSONL_LINE_LIMIT: usize = 16 * 1024 * 1024;
+static DISCOVERY_HOME_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 #[cfg(windows)]
 static NEXT_DISCOVERY_JOB_OBJECT: AtomicU64 = AtomicU64::new(0);
 
@@ -62,7 +62,9 @@ struct DiscoveryTask {
     table: HarnessCommandTable,
     executable: Option<String>,
     environment: BTreeMap<String, String>,
-    credential_source_home: String,
+    credential_cache_dir: String,
+    job_tmp_root: String,
+    discovery_uid: Option<(u32, u32)>,
     toolchain_executables: BTreeMap<String, String>,
 }
 
@@ -130,6 +132,33 @@ pub fn try_queue_discovery(
     toolchain_executables: BTreeMap<String, String>,
     concurrency: u32,
 ) -> Result<Receiver<DiscoveryRecord>, String> {
+    let job_tmp_root = Path::new(&state_dir).join("tmp");
+    try_queue_discovery_with_cache(
+        tables,
+        executables,
+        environment,
+        credential_source_home,
+        job_tmp_root.to_string_lossy().into_owned(),
+        None,
+        state_dir,
+        toolchain_executables,
+        concurrency,
+    )
+}
+
+/// Queue discovery with the daemon's tmpfs credential cache and disposable per-pass HOME.
+#[allow(clippy::too_many_arguments)] // frozen public queue contract; callers supply daemon paths separately.
+pub fn try_queue_discovery_with_cache(
+    tables: Vec<HarnessCommandTable>,
+    executables: BTreeMap<HarnessKind, String>,
+    environment: BTreeMap<String, String>,
+    credential_cache_dir: String,
+    job_tmp_root: String,
+    discovery_uid: Option<(u32, u32)>,
+    state_dir: String,
+    toolchain_executables: BTreeMap<String, String>,
+    concurrency: u32,
+) -> Result<Receiver<DiscoveryRecord>, String> {
     let (result_sender, result_receiver) = mpsc::channel::<DiscoveryRecord>();
     let mut seen = BTreeSet::new();
     let unique_tables = tables
@@ -143,7 +172,7 @@ pub fn try_queue_discovery(
     let environment = build_discovery_environment(
         environment,
         &toolchain_executables,
-        &credential_source_home,
+        &credential_cache_dir,
         &state_dir,
     )
     .map_err(|error| format!("盤點環境建構失敗：{error}"))?;
@@ -166,7 +195,9 @@ pub fn try_queue_discovery(
             executable: executables.get(&harness).cloned(),
             table,
             environment: environment.clone(),
-            credential_source_home: credential_source_home.clone(),
+            credential_cache_dir: credential_cache_dir.clone(),
+            job_tmp_root: job_tmp_root.clone(),
+            discovery_uid,
             toolchain_executables: toolchain_executables.clone(),
         });
     }
@@ -183,18 +214,21 @@ struct ScopedCommandRunner {
     executable: Option<String>,
     allowed_commands: BTreeSet<Vec<String>>,
     environment: BTreeMap<String, String>,
-    credential_source_home: String,
+    discovery_home: String,
+    discovery_uid: Option<(u32, u32)>,
     toolchain_executables: BTreeMap<String, String>,
 }
 
 impl ScopedCommandRunner {
+    #[allow(clippy::too_many_arguments)] // values originate in one DiscoveryTask; keeping fields explicit aids command auditing.
     fn new(
         harness: HarnessKind,
         executable_env: String,
         executable: Option<String>,
         allowed_commands: BTreeSet<Vec<String>>,
         environment: BTreeMap<String, String>,
-        credential_source_home: String,
+        discovery_home: String,
+        discovery_uid: Option<(u32, u32)>,
         toolchain_executables: BTreeMap<String, String>,
     ) -> Self {
         #[cfg(not(feature = "test-support"))]
@@ -206,7 +240,8 @@ impl ScopedCommandRunner {
             executable,
             allowed_commands,
             environment,
-            credential_source_home,
+            discovery_home,
+            discovery_uid,
             toolchain_executables,
         }
     }
@@ -246,13 +281,31 @@ impl CommandRunPort for ScopedCommandRunner {
             };
         }
         let mut environment = self.environment.clone();
-        environment.insert("HOME".into(), self.credential_source_home.clone());
-        environment.insert("USERPROFILE".into(), self.credential_source_home.clone());
+        environment.insert("HOME".into(), self.discovery_home.clone());
+        environment.insert("USERPROFILE".into(), self.discovery_home.clone());
+        #[cfg(windows)]
+        {
+            let app_data = Path::new(&self.discovery_home).join("AppData");
+            environment.insert(
+                "APPDATA".into(),
+                app_data.join("Roaming").to_string_lossy().into_owned(),
+            );
+            environment.insert(
+                "LOCALAPPDATA".into(),
+                app_data.join("Local").to_string_lossy().into_owned(),
+            );
+        }
         #[cfg(feature = "test-support")]
         if environment.contains_key("THALA_FAKE_AS") {
             environment.insert("THALA_FAKE_AS".into(), harness_name(self.harness).into());
         }
-        run_discovery_process(executable, argv, &environment, timeout_secs)
+        run_discovery_process_as(
+            executable,
+            argv,
+            &environment,
+            timeout_secs,
+            self.discovery_uid,
+        )
     }
 }
 
@@ -344,22 +397,130 @@ fn run_discovery_task(task: DiscoveryTask) -> DiscoveryRecord {
     let Some(adapter) = adapter_for(task.table.harness, false, &task.table) else {
         return empty_discovery(task.table.harness);
     };
+    let temporary_home = match prepare_discovery_home(&task) {
+        Ok(home) => home,
+        Err(error) => {
+            eprintln!("discovery temporary HOME setup failed: {error}");
+            return empty_discovery(task.table.harness);
+        }
+    };
     let runner = ScopedCommandRunner::new(
         task.table.harness,
         task.table.executable_env.clone(),
         task.executable,
         task.table.commands.values().cloned().collect(),
         task.environment,
-        task.credential_source_home,
+        temporary_home.to_string_lossy().into_owned(),
+        task.discovery_uid,
         task.toolchain_executables,
     );
-    adapter.discover(&task.table, &runner)
+    let result = adapter.discover(&task.table, &runner);
+    let _ = fs::remove_dir_all(&temporary_home);
+    result
+}
+
+fn prepare_discovery_home(task: &DiscoveryTask) -> io::Result<PathBuf> {
+    let root = Path::new(&task.job_tmp_root);
+    fs::create_dir_all(root)?;
+    for _ in 0..1024 {
+        let sequence = DISCOVERY_HOME_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let home = root.join(format!("discovery-{sequence}"));
+        match fs::create_dir(&home) {
+            Ok(()) => {
+                let result = set_private_discovery_home_mode(&home)
+                    .and_then(|()| {
+                        crate::cred::copy_cached_files(
+                            Path::new(&task.credential_cache_dir),
+                            &home,
+                            &task.table.credential_files,
+                        )
+                    })
+                    .and_then(|()| set_discovery_home_owner(&home, task.discovery_uid));
+                match result {
+                    Ok(()) => return Ok(home),
+                    Err(error) => {
+                        let _ = fs::remove_dir_all(&home);
+                        return Err(error);
+                    }
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate temporary discovery HOME",
+    ))
+}
+
+#[cfg(unix)]
+fn set_private_discovery_home_mode(home: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut permissions = fs::metadata(home)?.permissions();
+    permissions.set_mode(0o700);
+    fs::set_permissions(home, permissions)
+}
+
+#[cfg(not(unix))]
+fn set_private_discovery_home_mode(_home: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_discovery_home_owner(home: &Path, owner: Option<(u32, u32)>) -> io::Result<()> {
+    let Some((uid, gid)) = owner else {
+        return Ok(());
+    };
+    crate::platform::unix::set_owner(home, uid, gid)?;
+    let mut pending = vec![home.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            let metadata = fs::symlink_metadata(entry.path())?;
+            if metadata.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "temporary discovery HOME must not contain symlinks",
+                ));
+            }
+            crate::platform::unix::set_owner(&entry.path(), uid, gid)?;
+            if metadata.is_dir() {
+                pending.push(entry.path());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn set_discovery_home_owner(_home: &Path, _owner: Option<(u32, u32)>) -> io::Result<()> {
+    Ok(())
+}
+
+/// Remove only real stale per-discovery directories at daemon startup.
+pub fn clear_stale_temporary_homes(job_tmp_root: &Path) -> io::Result<()> {
+    let entries = match fs::read_dir(job_tmp_root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let metadata = fs::symlink_metadata(entry.path())?;
+        if name.to_string_lossy().starts_with("discovery-") && metadata.file_type().is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 fn build_discovery_environment(
     inherited_environment: BTreeMap<String, String>,
     toolchain_executables: &BTreeMap<String, String>,
-    credential_source_home: &str,
+    _credential_cache_dir: &str,
     state_dir: &str,
 ) -> io::Result<BTreeMap<String, String>> {
     #[cfg(not(windows))]
@@ -414,7 +575,7 @@ fn build_discovery_environment(
         environment.insert("TMP".into(), temporary.to_string_lossy().into_owned());
         environment.insert(
             "APPDATA".into(),
-            Path::new(credential_source_home)
+            Path::new(_credential_cache_dir)
                 .join("AppData")
                 .join("Roaming")
                 .to_string_lossy()
@@ -422,7 +583,7 @@ fn build_discovery_environment(
         );
         environment.insert(
             "LOCALAPPDATA".into(),
-            Path::new(credential_source_home)
+            Path::new(_credential_cache_dir)
                 .join("AppData")
                 .join("Local")
                 .to_string_lossy()
@@ -439,9 +600,76 @@ fn build_discovery_environment(
         .collect::<Vec<_>>()
         .join(path_separator);
     environment.insert("PATH".into(), path);
-    environment.insert("HOME".into(), credential_source_home.into());
-    environment.insert("USERPROFILE".into(), credential_source_home.into());
     Ok(environment)
+}
+
+/// Prefer harness events that prove a read of a materialized SKILL.md over payload self-report.
+/// The parser deliberately accepts only the event forms observed for Codex and Claude.
+pub(crate) fn mechanically_observed_skills(
+    harness: HarnessKind,
+    stdout: &[u8],
+    skill_mount: &Path,
+    materialized_skills: &[(String, Digest)],
+) -> Vec<(String, Digest)> {
+    if !matches!(harness, HarnessKind::Codex | HarnessKind::Claude) {
+        return Vec::new();
+    }
+    let targets = materialized_skills
+        .iter()
+        .map(|(name, digest)| {
+            (
+                skill_mount
+                    .join(name)
+                    .join("SKILL.md")
+                    .to_string_lossy()
+                    .into_owned(),
+                name.clone(),
+                *digest,
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut observed = BTreeSet::new();
+    for line in stdout.split(|byte| *byte == b'\n') {
+        let Ok(event) = serde_json::from_slice::<serde_json::Value>(line) else {
+            continue;
+        };
+        let read_path = match harness {
+            HarnessKind::Codex
+                if event.get("type").and_then(serde_json::Value::as_str)
+                    == Some("command_execution") =>
+            {
+                event.get("command").and_then(serde_json::Value::as_str)
+            }
+            HarnessKind::Claude => event
+                .get("message")
+                .and_then(|message| message.get("content"))
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .find(|content| {
+                    content.get("type").and_then(serde_json::Value::as_str) == Some("tool_use")
+                        && content.get("name").and_then(serde_json::Value::as_str) == Some("Read")
+                })
+                .and_then(|content| content.get("input"))
+                .and_then(|input| input.get("file_path"))
+                .and_then(serde_json::Value::as_str),
+            _ => None,
+        };
+        if let Some(read_path) = read_path {
+            for (target, name, _) in &targets {
+                if read_path == target
+                    || (harness == HarnessKind::Codex && read_path.contains(target))
+                {
+                    observed.insert(name.clone());
+                }
+            }
+        }
+    }
+    materialized_skills
+        .iter()
+        .filter(|(name, _)| observed.contains(name))
+        .cloned()
+        .collect()
 }
 
 fn push_unique_canonical_path(paths: &mut Vec<PathBuf>, candidate: PathBuf) {
@@ -529,11 +757,12 @@ fn toolchain_contains(toolchain_executables: &BTreeMap<String, String>, name: &s
     })
 }
 
-fn run_discovery_process(
+fn run_discovery_process_as(
     executable: &str,
     argv: &[String],
     environment: &BTreeMap<String, String>,
     timeout_secs: u64,
+    discovery_uid: Option<(u32, u32)>,
 ) -> CommandOutcome {
     let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
     #[cfg(windows)]
@@ -596,7 +825,12 @@ fn run_discovery_process(
     {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
+        if let Some((uid, gid)) = discovery_uid {
+            command.uid(uid).gid(gid);
+        }
     }
+    #[cfg(not(unix))]
+    let _ = discovery_uid;
     #[cfg(not(windows))]
     let mut child = match command.spawn() {
         Ok(child) => child,
@@ -1923,6 +2157,7 @@ mod tests {
             BTreeSet::from([vec!["--version".into()]]),
             BTreeMap::new(),
             "unused-home".into(),
+            None,
             BTreeMap::new(),
         );
         let outcome = runner.run("THALA_CODEX_BIN", &["--help".into()], &BTreeMap::new(), 1);
@@ -1949,11 +2184,12 @@ mod tests {
         .unwrap();
         let environment = BTreeMap::from([("SystemRoot".into(), r"C:\Windows".into())]);
 
-        let outcome = run_discovery_process(
+        let outcome = run_discovery_process_as(
             &shim.to_string_lossy(),
             &["--version".into()],
             &environment,
             5,
+            None,
         );
 
         assert_eq!(
@@ -2501,11 +2737,54 @@ mod tests {
         assert!(entries.contains(&PathBuf::from("/usr/bin").canonicalize().unwrap()));
         assert!(entries.contains(&PathBuf::from("/bin").canonicalize().unwrap()));
         assert!(!path.contains("poisoned-inherited-path"));
+        assert!(!environment.contains_key("HOME"));
+        assert!(!environment.contains_key("USERPROFILE"));
+    }
+
+    #[test]
+    fn s9_6_mechanical_skill_usage_from_harness_events() {
+        let materialized = vec![
+            ("periodic-skill".to_owned(), Digest::of(&"periodic")),
+            ("other".to_owned(), Digest::of(&"other")),
+        ];
+        let codex =
+            br#"{"type":"command_execution","command":"cat /skills/periodic-skill/SKILL.md"}"#;
+        let claude = br#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"/skills/other/SKILL.md"}}]}}"#;
+
         assert_eq!(
-            environment.get("HOME"),
-            Some(&credential_home.to_string_lossy().into_owned())
+            mechanically_observed_skills(
+                HarnessKind::Codex,
+                codex,
+                Path::new("/skills"),
+                &materialized
+            ),
+            vec![("periodic-skill".to_owned(), Digest::of(&"periodic"))]
         );
-        assert_eq!(environment.get("USERPROFILE"), environment.get("HOME"));
+        assert_eq!(
+            mechanically_observed_skills(
+                HarnessKind::Claude,
+                claude,
+                Path::new("/skills"),
+                &materialized
+            ),
+            vec![("other".to_owned(), Digest::of(&"other"))]
+        );
+    }
+
+    #[test]
+    fn s11_12_discovery_temp_home_removed_after_task() {
+        let directory = tempfile::tempdir().unwrap();
+        let temporary_root = directory.path().join("tmp");
+        let stale = temporary_root.join("discovery-7");
+        let retained = temporary_root.join("job-7");
+        fs::create_dir_all(&stale).unwrap();
+        fs::create_dir_all(&retained).unwrap();
+        fs::write(stale.join("credential"), b"secret").unwrap();
+
+        clear_stale_temporary_homes(&temporary_root).unwrap();
+
+        assert!(!stale.exists());
+        assert!(retained.is_dir());
     }
 
     #[cfg(all(target_os = "linux", feature = "test-support"))]
@@ -2531,6 +2810,7 @@ mod tests {
             table.commands.values().cloned().collect(),
             BTreeMap::new(),
             directory.path().to_string_lossy().into_owned(),
+            None,
             BTreeMap::new(),
         );
         let outcome = runner.run(
@@ -2633,6 +2913,7 @@ mod tests {
             table.commands.values().cloned().collect(),
             BTreeMap::new(),
             directory.path().to_string_lossy().into_owned(),
+            None,
             BTreeMap::from([(
                 "node-wp8".into(),
                 versioned_interpreter.to_string_lossy().into_owned(),
@@ -2708,7 +2989,8 @@ mod tests {
         .collect::<Vec<_>>();
         let run = |scenario: serde_json::Value| {
             fs::write(&scenario_path, scenario.to_string()).unwrap();
-            let outcome = run_discovery_process(&fake.to_string_lossy(), &argv, &environment, 5);
+            let outcome =
+                run_discovery_process_as(&fake.to_string_lossy(), &argv, &environment, 5, None);
             assert_eq!(
                 outcome.exit_code,
                 Some(0),
@@ -2808,6 +3090,7 @@ mod tests {
             BTreeSet::from([vec!["--version".into()]]),
             environment,
             directory.path().join("home").to_string_lossy().into_owned(),
+            None,
             BTreeMap::new(),
         );
         let (sender, receiver) = mpsc::channel();
@@ -2907,7 +3190,7 @@ mod tests {
                 "-c".into(),
                 "/usr/bin/setsid /bin/sh -c 'echo $$ > \"$THALA_TEST_CHILD_PID_FILE\"; exec /bin/sleep 30' & exit 0".into(),
             ];
-            let outcome = run_discovery_process("/bin/sh", &argv, &environment, 1);
+            let outcome = run_discovery_process_as("/bin/sh", &argv, &environment, 1, None);
             assert_eq!(outcome.exit_code, None, "the inherited pipe must time out");
 
             let pid_deadline = Instant::now() + Duration::from_secs(1);
@@ -3024,11 +3307,12 @@ mod tests {
                 scenario_path.to_string_lossy().into_owned(),
             ),
         ]);
-        let outcome = run_discovery_process(
+        let outcome = run_discovery_process_as(
             &fake.to_string_lossy(),
             &["--version".into()],
             &environment,
             1,
+            None,
         );
         assert_eq!(outcome.exit_code, None, "the inherited pipe must time out");
         assert!(

@@ -1,11 +1,12 @@
 //! 憑證 host 來源與 tmpfs 快取（規格 §6.2、§8.4、D-3）。WP0b：快取 API 簽名凍結，實作屬 WP5。
 
-use std::io;
-use std::path::{Path, PathBuf};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Component, Path, PathBuf};
 
-/// 啟動序列第 7 步（§5.2）。WP0b：no-op。
-pub fn initial_sync() -> io::Result<()> {
-    Ok(())
+/// 啟動序列第 7 步（§5.2）。tmpfs 快取不具持久性，因此每次啟動都從來源重建。
+pub fn initial_sync(source_dir: &Path, cache_dir: &Path) -> io::Result<()> {
+    sync_from_source(source_dir, cache_dir)
 }
 
 /// 快取檔路徑（`<cache_dir>/<name>`）。
@@ -13,14 +14,257 @@ pub fn cache_file(cache_dir: &Path, name: &str) -> PathBuf {
     cache_dir.join(name)
 }
 
-/// 讀取快取內容；不存在回 `None`。WP0b：恆回 `None`。
+/// 讀取快取內容；不存在回 `None`。
 pub fn read_cached(cache_dir: &Path, name: &str) -> io::Result<Option<Vec<u8>>> {
-    let _ = (cache_dir, name);
-    Ok(None)
+    let relative = relative_path(name)?;
+    let path = cache_dir.join(relative);
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_file() => fs::read(path).map(Some),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "credential cache entry is not a regular file",
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
-/// 由 host 來源目錄同步到快取（新增、變更、刪除）。WP0b：no-op。
+/// 由 host 來源目錄同步到快取（新增、變更、刪除）。來源讀取失敗時不保留舊憑證。
 pub fn sync_from_source(source_dir: &Path, cache_dir: &Path) -> io::Result<()> {
-    let _ = (source_dir, cache_dir);
+    clear_cache(cache_dir)?;
+    match fs::symlink_metadata(source_dir) {
+        Ok(metadata) if metadata.file_type().is_dir() => {}
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "credential source is not a directory",
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    }
+    create_private_dir(cache_dir)?;
+    copy_tree(source_dir, source_dir, cache_dir)
+}
+
+/// Copy only a harness's declared files from the tmpfs cache into a disposable discovery HOME.
+/// This stays crate-private because launch-time grants are owned by WP8.
+pub(crate) fn copy_cached_files(
+    cache_dir: &Path,
+    destination_root: &Path,
+    files: &[String],
+) -> io::Result<()> {
+    for file in files {
+        let relative = relative_path(file)?;
+        let source = cache_dir.join(&relative);
+        let metadata = match fs::symlink_metadata(&source) {
+            Ok(metadata) if metadata.file_type().is_file() => metadata,
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "credential cache entry is not a regular file",
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let _ = metadata;
+        let destination = destination_root.join(relative);
+        if let Some(parent) = destination.parent() {
+            create_private_dir(parent)?;
+        }
+        copy_regular_file(&source, &destination)?;
+    }
     Ok(())
+}
+
+fn clear_cache(cache_dir: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(cache_dir) {
+        Ok(metadata) if metadata.file_type().is_dir() => fs::remove_dir_all(cache_dir),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "credential cache root is not a real directory",
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn copy_tree(source_root: &Path, source: &Path, destination_root: &Path) -> io::Result<()> {
+    let mut entries = fs::read_dir(source)?.collect::<Result<Vec<_>, _>>()?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let source_path = entry.path();
+        let metadata = fs::symlink_metadata(&source_path)?;
+        let relative = source_path.strip_prefix(source_root).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "credential source escaped its root",
+            )
+        })?;
+        let destination = destination_root.join(relative);
+        if metadata.file_type().is_dir() {
+            create_private_dir(&destination)?;
+            copy_tree(source_root, &source_path, destination_root)?;
+        } else if metadata.file_type().is_file() {
+            if let Some(parent) = destination.parent() {
+                create_private_dir(parent)?;
+            }
+            copy_regular_file(&source_path, &destination)?;
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "credential source contains a non-regular entry",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn copy_regular_file(source: &Path, destination: &Path) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(source)?;
+    if !metadata.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "credential source entry is not a regular file",
+        ));
+    }
+    let mut input = fs::File::open(source)?;
+    let mut bytes = Vec::new();
+    input.read_to_end(&mut bytes)?;
+    let temporary = temporary_sibling(destination)?;
+    let mut output = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)?;
+    output.write_all(&bytes)?;
+    output.sync_all()?;
+    set_private_file_mode(&temporary)?;
+    fs::rename(temporary, destination)
+}
+
+fn temporary_sibling(destination: &Path) -> io::Result<PathBuf> {
+    let parent = destination.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "credential destination has no parent",
+        )
+    })?;
+    let file_name = destination.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "credential destination has no file name",
+        )
+    })?;
+    for sequence in 0..1024_u32 {
+        let candidate = parent.join(format!(
+            ".{}.thala-cred-{sequence}",
+            file_name.to_string_lossy()
+        ));
+        if !candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate a temporary credential cache file",
+    ))
+}
+
+fn relative_path(value: &str) -> io::Result<PathBuf> {
+    let path = Path::new(value);
+    if path.as_os_str().is_empty()
+        || path.is_absolute()
+        || path.components().any(|component| {
+            matches!(
+                component,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "credential path must be a relative path below its root",
+        ));
+    }
+    Ok(path.to_path_buf())
+}
+
+fn create_private_dir(path: &Path) -> io::Result<()> {
+    fs::create_dir_all(path)?;
+    set_private_dir_mode(path)
+}
+
+#[cfg(unix)]
+fn set_private_dir_mode(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+}
+
+#[cfg(not(unix))]
+fn set_private_dir_mode(_path: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_private_file_mode(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(not(unix))]
+fn set_private_file_mode(_path: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{read_cached, sync_from_source};
+    use std::fs;
+
+    #[test]
+    fn s11_12_credential_dir_rename_replace_detected() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source");
+        let cache = directory.path().join("cache");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("codex.json"), b"first").unwrap();
+
+        sync_from_source(&source, &cache).unwrap();
+        assert_eq!(
+            read_cached(&cache, "codex.json").unwrap(),
+            Some(b"first".to_vec())
+        );
+
+        let replacement = source.join("codex.next");
+        fs::write(&replacement, b"second").unwrap();
+        fs::rename(replacement, source.join("codex.json")).unwrap();
+
+        sync_from_source(&source, &cache).unwrap();
+        assert_eq!(
+            read_cached(&cache, "codex.json").unwrap(),
+            Some(b"second".to_vec())
+        );
+    }
+
+    #[test]
+    fn s11_12_credential_source_removal_clears_tmpfs_cache() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source");
+        let cache = directory.path().join("cache");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("claude.json"), b"present").unwrap();
+        sync_from_source(&source, &cache).unwrap();
+        assert_eq!(
+            read_cached(&cache, "claude.json").unwrap(),
+            Some(b"present".to_vec())
+        );
+
+        fs::remove_file(source.join("claude.json")).unwrap();
+        sync_from_source(&source, &cache).unwrap();
+
+        assert_eq!(read_cached(&cache, "claude.json").unwrap(), None);
+    }
 }

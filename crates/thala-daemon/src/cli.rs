@@ -1078,11 +1078,13 @@ fn refresh_agent_snapshots(
         resolved.extend(config.harness_executables.clone());
         resolved
     };
-    let receiver = match crate::discovery::try_queue_discovery(
+    let receiver = match crate::discovery::try_queue_discovery_with_cache(
         tables.clone(),
         executables,
         config.inherited_env.clone(),
-        config.paths.credential_source_home.clone(),
+        config.paths.credential_cache_dir.clone(),
+        config.paths.job_tmp_root.clone(),
+        config.discovery_uid,
         config.paths.state_dir.clone(),
         config.toolchain_executables.clone(),
         config.discovery_concurrency,

@@ -136,6 +136,7 @@ fn run_loop(
         {
             eprintln!("Core discovery scheduling failed: {error}");
         }
+        periodic_skill_scan::tick(&connection, &config, unix_now())?;
         let tick = run_tick(
             &connection,
             &config,
@@ -353,15 +354,16 @@ fn persist_core_discovery(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    thala_store::write::insert_snapshot_if_changed(
+    thala_store::write::persist_discovery_batch(
         connection,
-        SnapshotKind::AgentCapability,
-        SnapshotBody::AgentCapability {
+        &SnapshotBody::AgentCapability {
             available,
             discovered,
         },
+        None,
         now_unix,
     )
+    .map(|_| ())
     .map_err(store_error)?;
     Ok(())
 }
@@ -5443,6 +5445,42 @@ mod cleanup {
 
     fn store_error(error: impl std::fmt::Display) -> io::Error {
         io::Error::other(error.to_string())
+    }
+}
+
+mod periodic_skill_scan {
+    use std::sync::{Mutex, OnceLock};
+
+    use thala_store::connection::Connection;
+
+    use crate::config::DaemonConfig;
+
+    static LAST_SCAN_UNIX: OnceLock<Mutex<Option<u64>>> = OnceLock::new();
+
+    pub(super) fn tick(
+        connection: &Connection,
+        config: &DaemonConfig,
+        now: u64,
+    ) -> std::io::Result<()> {
+        let state = LAST_SCAN_UNIX.get_or_init(|| Mutex::new(None));
+        let mut last = state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if last.is_some_and(|previous| {
+            now.saturating_sub(previous) < config.skill_scan_interval_secs.max(1)
+        }) {
+            return Ok(());
+        }
+        *last = Some(now);
+        match super::scan_skills(connection, config, now) {
+            Ok(snapshot) => super::insert_skill_snapshot(connection, snapshot, now),
+            Err(error) => {
+                // Doctor is file-backed by the daemon; this Core-side diagnostic carries no new
+                // durable field and leaves the previous completed generation in force.
+                eprintln!("SkillGenerationIncomplete: {error}");
+                Ok(())
+            }
+        }
     }
 }
 

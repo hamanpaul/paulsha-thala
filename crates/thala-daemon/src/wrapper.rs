@@ -220,6 +220,30 @@ pub fn run_wrapper(
                     .join("payload.json")
                     .to_string_lossy(),
             );
+            let mechanically_observed = fs::read(&stdout_path)
+                .map(|stdout| {
+                    crate::discovery::mechanically_observed_skills(
+                        harness,
+                        &stdout,
+                        Path::new(&launch.skill_mount),
+                        &launch.materialized_skills,
+                    )
+                })
+                .unwrap_or_default();
+            if !mechanically_observed.is_empty() {
+                if collected.used_skills != mechanically_observed {
+                    eprintln!(
+                        "skill usage self-report differs from mechanically observed {} event",
+                        match harness {
+                            HarnessKind::Codex => "codex",
+                            HarnessKind::Claude => "claude",
+                            HarnessKind::Agy | HarnessKind::Pi => "unreachable",
+                        }
+                    );
+                }
+                collected.used_skills = mechanically_observed;
+                collected.skill_usage_reported = true;
+            }
             if payload_is_unparseable(&Path::new(&launch.job_home).join("payload.json"), &launch) {
                 collected
                     .failure_markers

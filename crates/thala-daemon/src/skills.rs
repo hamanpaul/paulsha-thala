@@ -12,7 +12,7 @@ use thala_domain::job::{JobRef, LaunchRefusal};
 use thala_domain::projection::{DoctorEntry, DoctorKind};
 use thala_domain::skill::{
     skill_content_digest, validate_skill_directory, MaterializationReceipt, SkillDirectoryFacts,
-    SkillFileFacts, SkillListEntry, SkillListSnapshot, SkillValidation,
+    SkillFileFacts, SkillListEntry, SkillListSnapshot, SkillSourceRecord, SkillValidation,
 };
 use unicode_normalization::UnicodeNormalization;
 
@@ -45,13 +45,17 @@ pub fn scan_skill_root(
     scanned_seq: Seq,
 ) -> io::Result<SkillListSnapshot> {
     let root = fs::canonicalize(skills_root)?;
+    let (scan_root, source) = generation_scan_root(&root)?;
     fs::create_dir_all(skill_cache_root)?;
-    let mut children = fs::read_dir(&root)?.collect::<Result<Vec<_>, _>>()?;
+    let mut children = fs::read_dir(&scan_root)?.collect::<Result<Vec<_>, _>>()?;
     children.sort_by_key(|entry| entry.file_name());
 
     let mut entries = Vec::with_capacity(children.len());
     for child in children {
         let name = child.file_name();
+        if name == ".complete" {
+            continue;
+        }
         let Some(name) = name.to_str() else {
             let mut facts = empty_facts(name.to_string_lossy().into_owned());
             facts.unreadable = true;
@@ -66,8 +70,64 @@ pub fn scan_skill_root(
     Ok(SkillListSnapshot {
         entries,
         scanned_seq,
-        source: None,
+        source,
     })
+}
+
+/// Resolve a completed generation when the stable skill root has a `current` link. A plain root
+/// remains supported for local deployments and existing M3 fixtures.
+fn generation_scan_root(root: &Path) -> io::Result<(PathBuf, Option<SkillSourceRecord>)> {
+    let current = root.join("current");
+    let target = match fs::read_link(&current) {
+        Ok(target) => target,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok((root.to_path_buf(), None))
+        }
+        Err(error) => return Err(error),
+    };
+    if target.is_absolute()
+        || target.components().count() != 1
+        || !target
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+    {
+        return Err(invalid_data(
+            "skill current link must name one relative generation",
+        ));
+    }
+    let generation = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| name.starts_with("gen-") && name.len() > "gen-".len())
+        .ok_or_else(|| invalid_data("skill current link must name a gen-* directory"))?
+        .to_owned();
+    let generation_root = fs::canonicalize(root.join(&target))?;
+    if generation_root.parent() != Some(root) {
+        return Err(invalid_data(
+            "skill current generation escaped the stable root",
+        ));
+    }
+    let complete = generation_root.join(".complete");
+    let metadata = fs::symlink_metadata(&complete).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            invalid_data("skill generation has no complete marker")
+        } else {
+            error
+        }
+    })?;
+    if !metadata.file_type().is_file() {
+        return Err(invalid_data(
+            "skill generation complete marker is not a regular file",
+        ));
+    }
+    let (bytes, _) = read_file_nofollow(&complete)?;
+    Ok((
+        generation_root,
+        Some(SkillSourceRecord {
+            generation,
+            complete_marker: Some(Digest::of(&bytes)),
+        }),
+    ))
 }
 
 /// Populate a content-addressed cache from the scanned file list and hash the copied bytes again.
@@ -1568,4 +1628,60 @@ fn set_owner(path: &Path, owner: Option<(u32, u32)>) -> io::Result<()> {
 
 fn invalid_data(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+#[cfg(test)]
+mod periodic_scan_tests {
+    #[cfg(unix)]
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn s9_6_periodic_scan_new_skill_visible_to_next_job() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("skills");
+        let generation = root.join("gen-7");
+        let skill = generation.join("periodic-skill");
+        fs::create_dir_all(&skill).unwrap();
+        fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: periodic-skill\ndescription: periodic scan\n---\n",
+        )
+        .unwrap();
+        fs::write(generation.join(".complete"), b"generation-seven").unwrap();
+        symlink("gen-7", root.join("current")).unwrap();
+
+        let snapshot = scan_skill_root(&root, &directory.path().join("cache"), Seq(7)).unwrap();
+
+        assert_eq!(snapshot.entries.len(), 1);
+        assert_eq!(snapshot.entries[0].name, "periodic-skill");
+        assert_eq!(
+            snapshot.source,
+            Some(thala_domain::skill::SkillSourceRecord {
+                generation: "gen-7".into(),
+                complete_marker: Some(Digest::of(&b"generation-seven")),
+            })
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn s9_6_incomplete_generation_not_adopted() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("skills");
+        fs::create_dir_all(root.join("gen-8/incomplete-skill")).unwrap();
+        fs::write(
+            root.join("gen-8/incomplete-skill/SKILL.md"),
+            "---\nname: incomplete-skill\ndescription: must not be adopted\n---\n",
+        )
+        .unwrap();
+        symlink("gen-8", root.join("current")).unwrap();
+
+        let error = scan_skill_root(&root, &directory.path().join("cache"), Seq(8)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
 }

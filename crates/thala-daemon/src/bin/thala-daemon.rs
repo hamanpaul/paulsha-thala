@@ -297,7 +297,11 @@ fn run_daemon() -> io::Result<()> {
     .map_err(store_io)?;
     ensure_db_sidecar_ownership(&config, trust_mode)?;
     thala_daemon::release::startup()?;
-    thala_daemon::cred::initial_sync()?;
+    thala_daemon::cred::initial_sync(
+        Path::new(&config.paths.credential_source_dir),
+        Path::new(&config.paths.credential_cache_dir),
+    )?;
+    thala_daemon::discovery::clear_stale_temporary_homes(Path::new(&config.paths.job_tmp_root))?;
     thala_daemon::uid_lease::reconcile(&connection)?;
     thala_daemon::gates::load(&connection)?;
     let (instance_source, epoch) = runtime_epoch()?;
@@ -457,6 +461,14 @@ fn run_daemon() -> io::Result<()> {
             break;
         }
         let mut doctor_entries = Vec::new();
+        if !Path::new(&config.paths.credential_source_dir).is_dir() {
+            doctor_entries.push(thala_domain::projection::DoctorEntry {
+                kind: thala_domain::projection::DoctorKind::CredentialSourceMissing,
+                claim: None,
+                job: None,
+                detail: "credential source directory is missing".into(),
+            });
+        }
         let (observed_source, observed_epoch) = runtime_epoch()?;
         if runtime_instance.source != observed_source || runtime_instance.epoch != observed_epoch {
             launch_enabled = false;
@@ -618,7 +630,26 @@ fn run_daemon() -> io::Result<()> {
         if shutdown_requested() {
             break;
         }
-        thala_daemon::schedule::tick(&connection)?;
+        for harness in thala_daemon::schedule::tick(&connection, &config, unix_now())? {
+            if !pending_discovery.insert(harness) {
+                continue;
+            }
+            let Some(table) = config
+                .harness_tables
+                .iter()
+                .find(|table| table.harness == harness)
+            else {
+                pending_discovery.remove(&harness);
+                continue;
+            };
+            match queue_daemon_discovery(&config, vec![table.clone()]) {
+                Ok(receiver) => discovery_receivers.push(receiver),
+                Err(detail) => {
+                    pending_discovery.remove(&harness);
+                    discovery_refusal = Some(discovery_unavailable_entry(&detail));
+                }
+            }
+        }
         thala_daemon::release::process_requests(&connection)?;
         thread::sleep(deadlines.loop_interval);
     }
@@ -790,11 +821,13 @@ fn queue_daemon_discovery(
     config: &DaemonConfig,
     tables: Vec<thala_daemon::agents::HarnessCommandTable>,
 ) -> Result<std::sync::mpsc::Receiver<thala_domain::agent::DiscoveryRecord>, String> {
-    thala_daemon::discovery::try_queue_discovery(
+    thala_daemon::discovery::try_queue_discovery_with_cache(
         tables,
         config.harness_executables.clone(),
         config.inherited_env.clone(),
-        config.paths.credential_source_home.clone(),
+        config.paths.credential_cache_dir.clone(),
+        config.paths.job_tmp_root.clone(),
+        config.discovery_uid,
         config.paths.state_dir.clone(),
         config.toolchain_executables.clone(),
         config.discovery_concurrency,
@@ -1837,7 +1870,7 @@ fn persist_discovery(
 ) -> io::Result<()> {
     use thala_domain::agent::{DiscoveryRecord, LoginState};
     use thala_domain::authorization::AgentModel;
-    use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
+    use thala_domain::snapshot::SnapshotBody;
 
     let discovered = records.values().cloned().collect::<Vec<DiscoveryRecord>>();
     let available = discovered
@@ -1852,15 +1885,16 @@ fn persist_discovery(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    thala_store::write::insert_snapshot_if_changed(
+    thala_store::write::persist_discovery_batch(
         connection,
-        SnapshotKind::AgentCapability,
-        SnapshotBody::AgentCapability {
+        &SnapshotBody::AgentCapability {
             available,
             discovered,
         },
+        None,
         unix_now(),
     )
+    .map(|_| ())
     .map_err(store_io)?;
     Ok(())
 }

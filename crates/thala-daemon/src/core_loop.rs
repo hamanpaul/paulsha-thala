@@ -948,12 +948,27 @@ fn derive_core_step_with_gate(
 struct ConflictPreviewHistory<'a> {
     git: &'a GitCli,
     connection: Option<&'a Connection>,
+    merge_intent: io::Result<Option<thala_domain::merge_queue::MergeIntentRecord>>,
     unverified_conflict_trees: std::collections::BTreeSet<thala_domain::ids::TreeId>,
 }
 
 impl<'a> ConflictPreviewHistory<'a> {
     fn new(facts: &ClaimFacts, git: &'a GitCli, connection: Option<&'a Connection>) -> Self {
         use thala_domain::candidate::CandidateOrigin;
+        // Both M1 derivation and queue admission reconcile the latest Merge. Bind their
+        // receipt-less history lookup to its durable intent, including while still pending.
+        let operation = facts
+            .git_operations
+            .iter()
+            .filter(|operation| operation.kind == GitOperationKind::Merge)
+            .max_by(|a, b| (a.requested_seq, &a.id).cmp(&(b.requested_seq, &b.id)));
+        let merge_intent = match (connection, operation) {
+            (Some(connection), Some(operation)) => {
+                thala_store::facts::load_merge_intent(connection, &operation.id)
+                    .map_err(store_error)
+            }
+            _ => Ok(None),
+        };
         let resolution_ship_ids = facts
             .candidates
             .iter()
@@ -998,6 +1013,7 @@ impl<'a> ConflictPreviewHistory<'a> {
         Self {
             git,
             connection,
+            merge_intent,
             unverified_conflict_trees,
         }
     }
@@ -1068,6 +1084,13 @@ impl thala_domain::ports::GitHistoryPort for ConflictPreviewHistory<'_> {
         strategy: thala_domain::ship_candidate::MergeStrategy,
         expected: &thala_domain::git_operation::ExpectedResult,
     ) -> Option<thala_domain::ids::CommitId> {
+        // A failed intent read cannot authorize falling back to a matching tree.
+        let intent_result = self
+            .merge_intent
+            .as_ref()
+            .ok()?
+            .as_ref()
+            .map(|intent| ExpectedResult::MergeCommit(intent.planned_commit.clone()));
         thala_domain::ports::GitHistoryPort::find_by_expected_result(
             self.git,
             repo,
@@ -1075,7 +1098,7 @@ impl thala_domain::ports::GitHistoryPort for ConflictPreviewHistory<'_> {
             expected_target,
             expected_source,
             strategy,
-            expected,
+            intent_result.as_ref().unwrap_or(expected),
         )
     }
 
@@ -1939,7 +1962,17 @@ fn reconcile_pending_git_operations_with_state(
             use thala_domain::git_operation::{
                 reconcile_merge, GitOperationResult, MergeReconciliation,
             };
-            let result = match reconcile_merge(operation, ship, git) {
+            // A durable intent identifies the exact CAS commit. A different commit with
+            // the same tree and parents cannot settle it (D-15 / m4-wp9-r10 (a)). Keep
+            // M1's expected-tree recovery only for operations without an M4 intent.
+            let mut reconciliation_operation = operation.clone();
+            if let Some(intent) = thala_store::facts::load_merge_intent(connection, &operation.id)
+                .map_err(store_error)?
+            {
+                reconciliation_operation.expected_result =
+                    Some(ExpectedResult::MergeCommit(intent.planned_commit));
+            }
+            let result = match reconcile_merge(&reconciliation_operation, ship, git) {
                 MergeReconciliation::Done { .. }
                 | MergeReconciliation::ReceiptMissingRecovered { .. } => {
                     // Keep the missing-receipt V8 path observable, while settling the requested
@@ -3025,6 +3058,137 @@ mod tests {
         std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
         fixture.cli.git_bin = wrapper;
         trace
+    }
+
+    // F-MQ10 / m4-wp9-r10 (a): recovering by tree alone must not settle a different commit.
+    #[test]
+    fn s7_merge_intent_reused_after_kill_before_cas_rejects_same_tree_commit() {
+        use thala_domain::git_operation::{
+            reconcile_merge, GitOperationFailure, GitOperationResult, MergeReconciliation,
+            OutcomeUnknown,
+        };
+        use thala_domain::ports::GitHistoryPort;
+
+        for has_intent in [true, false] {
+            let (fixture, connection, facts, operation) = m4_pending_merge();
+            let ship = &facts.ship_candidates[0];
+            let reference = format!("refs/thala/ship/{}/{}", facts.claim.id, ship.id);
+            let planned = fixture.cli.resolve_ref(&reference).unwrap().unwrap();
+            if has_intent {
+                // Stop at the crash boundary: the transaction commits, but CAS never runs.
+                assert_eq!(
+                    fixture
+                        .cli
+                        .execute_merge_with_intent(&operation, None, |intent| {
+                            thala_store::write::record_merge_intent(&connection, intent).unwrap();
+                            Err(OutcomeUnknown)
+                        }),
+                    Err(OutcomeUnknown)
+                );
+            }
+            assert_eq!(
+                fixture.cli.resolve_ref("refs/heads/main").unwrap(),
+                Some(ship.expected_target.commit.clone())
+            );
+            let output = fixture
+                .cli
+                .run_with_timeout(
+                    [
+                        "commit-tree",
+                        ship.result_tree.as_ref(),
+                        "-p",
+                        ship.expected_target.commit.as_ref(),
+                        "-p",
+                        operation.expected_source.as_ref().unwrap().as_ref(),
+                        "-m",
+                        "external commit with the same tree and parents",
+                    ],
+                    Duration::from_secs(10),
+                )
+                .unwrap();
+            let external = CommitId::from(String::from_utf8(output.stdout).unwrap().trim());
+            assert_ne!(external, planned);
+            assert_eq!(
+                fixture.cli.tree_of(&external),
+                fixture.cli.tree_of(&planned)
+            );
+            assert_eq!(
+                fixture.cli.parents(&external),
+                fixture.cli.parents(&planned)
+            );
+            fixture.branch("main", &external);
+            assert!(!fixture
+                .cli
+                .contains(&facts.claim.repo, &facts.claim.target_branch, &planned));
+            // This is a valid M1 tree match, but cannot satisfy a durable M4 intent for C.
+            assert_eq!(
+                reconcile_merge(&operation, ship, &fixture.cli),
+                MergeReconciliation::ReceiptMissingRecovered {
+                    merge_commit: external.clone()
+                }
+            );
+            let database = fixture.dir.path().join("intent-recovery.db");
+            connection
+                .execute("VACUUM INTO ?1", [database.to_str().unwrap()])
+                .unwrap();
+            drop(connection);
+            let connection = thala_store::connection::open_path(&database).unwrap();
+            let intent_before =
+                thala_store::facts::load_merge_intent(&connection, &operation.id).unwrap();
+            assert_eq!(intent_before.is_some(), has_intent);
+            let pending =
+                thala_store::facts::load_claim_facts(&connection, &facts.claim.id).unwrap();
+            if has_intent {
+                // Queue admission and next-step derivation share this history adapter.
+                // They must also stay pending if the intent cannot yet be settled.
+                assert_eq!(
+                    reconcile_merge(
+                        &operation,
+                        ship,
+                        &ConflictPreviewHistory::new(&pending, &fixture.cli, Some(&connection))
+                    ),
+                    MergeReconciliation::Pending
+                );
+                admit_merged_queue(&connection, &pending, &fixture.cli).unwrap();
+                assert_eq!(
+                    thala_store::facts::load_claim_facts(&connection, &facts.claim.id)
+                        .unwrap()
+                        .merge_queue
+                        .position,
+                    Some(0)
+                );
+            }
+            assert!(reconcile_pending_git_operations(&connection, &fixture.cli, &pending).unwrap());
+            let recovered =
+                thala_store::facts::load_claim_facts(&connection, &facts.claim.id).unwrap();
+            let result = &recovered
+                .git_operations
+                .iter()
+                .find(|op| op.id == operation.id)
+                .unwrap()
+                .result;
+            if has_intent {
+                assert!(
+                    matches!(result, Some(GitOperationResult::Failed {
+                        failure: GitOperationFailure::ExpectedTargetMismatch { actual }, ..
+                    }) if actual == &external),
+                    "a different commit must not settle the durable intent: {result:?}"
+                );
+            } else {
+                assert!(matches!(result, Some(GitOperationResult::Succeeded { .. })));
+            }
+            admit_merged_queue(&connection, &recovered, &fixture.cli).unwrap();
+            let after = thala_store::facts::load_claim_facts(&connection, &facts.claim.id).unwrap();
+            assert_eq!(after.merge_queue.position, has_intent.then_some(0));
+            assert_eq!(
+                fixture.cli.resolve_ref("refs/heads/main").unwrap(),
+                Some(external)
+            );
+            assert_eq!(
+                thala_store::facts::load_merge_intent(&connection, &operation.id).unwrap(),
+                intent_before
+            );
+        }
     }
 
     // F-MQ4 / r10: a transient read error after CAS must not become an immutable failure.

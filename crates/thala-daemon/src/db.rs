@@ -117,65 +117,12 @@ fn verify_core_database_ownership(config: &DaemonConfig, allow_missing: bool) ->
                 ),
             ));
         }
-        let metadata = match fs::symlink_metadata(&config.paths.state_db) {
-            Ok(metadata) if !metadata.file_type().is_file() => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "state database is not a regular file",
-                ));
-            }
-            Ok(metadata) if metadata.uid() != uid || metadata.gid() != gid => {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "state database owner does not match Core UID",
-                ));
-            }
-            Ok(metadata) => Some(metadata),
-            Err(error) if error.kind() == io::ErrorKind::NotFound && allow_missing => None,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "state database must be initialized by Core before daemon startup",
-                ));
-            }
-            Err(error) => return Err(error),
-        };
-        if let Some(metadata) = &metadata {
-            let mode = metadata.permissions().mode() & 0o7777;
-            if mode != 0o600 {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("state database mode is {mode:04o}, expected 0600"),
-                ));
-            }
-        }
-        for suffix in ["-wal", "-shm", "-journal"] {
-            let path = PathBuf::from(format!("{}{}", config.paths.state_db, suffix));
-            match fs::symlink_metadata(&path) {
-                Ok(sidecar) if !sidecar.file_type().is_file() => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "state database sidecar is not a regular file",
-                    ));
-                }
-                Ok(sidecar) if sidecar.uid() != uid || sidecar.gid() != gid => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "state database sidecar owner does not match Core UID",
-                    ));
-                }
-                Ok(_) if metadata.is_none() => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "state database sidecar exists without state database",
-                    ));
-                }
-                Ok(_) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(())
+        verify_database_files(
+            Path::new(&config.paths.state_db),
+            (uid, gid),
+            allow_missing,
+            config.deployment,
+        )
     }
     #[cfg(not(unix))]
     {
@@ -188,6 +135,107 @@ fn verify_core_database_ownership(config: &DaemonConfig, allow_missing: bool) ->
             "container Core UID ownership is unavailable on this platform",
         ))
     }
+}
+
+#[cfg(unix)]
+fn verify_database_files(
+    database: &Path,
+    (uid, gid): (u32, u32),
+    allow_missing: bool,
+    deployment: DeploymentKind,
+) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+    let mut database_exists = false;
+    let mut files = Vec::new();
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let mut path = database.as_os_str().to_os_string();
+        path.push(suffix);
+        let path = PathBuf::from(path);
+        let label = if suffix.is_empty() {
+            "state database"
+        } else {
+            "state database sidecar"
+        };
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if suffix.is_empty() && !allow_missing {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "state database must be initialized by Core before daemon startup",
+                    ));
+                }
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        if !metadata.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{label} is not a regular file"),
+            ));
+        }
+        if (metadata.uid(), metadata.gid()) != (uid, gid) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{label} owner does not match Core UID"),
+            ));
+        }
+        if suffix.is_empty() {
+            database_exists = true;
+            let mode = metadata.permissions().mode() & 0o7777;
+            if mode != 0o600 && deployment == DeploymentKind::Container {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("state database mode is {mode:04o}, expected 0600"),
+                ));
+            }
+        } else if !database_exists {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "state database sidecar exists without state database",
+            ));
+        }
+        if deployment == DeploymentKind::Local {
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&path)?;
+            let opened = file.metadata()?;
+            if !opened.file_type().is_file()
+                || (opened.uid(), opened.gid()) != (uid, gid)
+                || (opened.dev(), opened.ino()) != (metadata.dev(), metadata.ino())
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("{label} changed while checking Core UID ownership"),
+                ));
+            }
+            if opened.permissions().mode() & 0o7777 != 0o600 {
+                files.push(file);
+            }
+        }
+    }
+    // M3 Local databases were created by SQLite under the inherited umask. Validate
+    // the entire set before changing permissions, then chmod only verified handles
+    // as Core. Keeping the inodes also preserves live SQLite connections and locks.
+    if !files.is_empty() {
+        let tighten = || {
+            for file in files {
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
+            Ok(())
+        };
+        if crate::platform::unix::is_root()
+            && crate::platform::unix::current_uid_gid() != (uid, gid)
+        {
+            crate::platform::unix::run_as_uid(uid, gid, tighten)?;
+        } else {
+            tighten()?;
+        }
+    }
+    Ok(())
 }
 
 /// Core-only entry point for `thala-core --init --volume-set-key`.
@@ -377,6 +425,11 @@ fn prepare_database_file(database: &Path, core_uid: Option<(u32, u32)>) -> io::R
                 options.mode(0o600);
             }
             let file = options.open(database)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
             file.sync_all()?;
             Ok(())
         }
@@ -386,6 +439,17 @@ fn prepare_database_file(database: &Path, core_uid: Option<(u32, u32)>) -> io::R
             format!("{} must be a regular file", database.display()),
         )),
         Ok(_metadata) => {
+            // Secure a version-zero file and any crash-left sidecars before SQLite
+            // opens them; otherwise new WAL/SHM files inherit the legacy DB mode.
+            #[cfg(unix)]
+            verify_database_files(
+                database,
+                core_uid.unwrap_or_else(crate::platform::unix::current_uid_gid),
+                false,
+                DeploymentKind::Local,
+            )?;
+            #[cfg(not(unix))]
+            let _ = core_uid;
             match open_checked(database, &crate::cli::current_schema_range(), false) {
                 Err(
                     StoreError::SchemaNeedsMigration { db: 0, .. }
@@ -405,19 +469,6 @@ fn prepare_database_file(database: &Path, core_uid: Option<(u32, u32)>) -> io::R
                 }
                 Err(error) => return Err(store_io(error)),
             }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::{MetadataExt, PermissionsExt};
-                if core_uid.is_some_and(|(uid, _)| _metadata.uid() != uid) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "state database owner does not match Core UID",
-                    ));
-                }
-                fs::set_permissions(database, fs::Permissions::from_mode(0o600))?;
-            }
-            #[cfg(not(unix))]
-            let _ = core_uid;
             Ok(())
         }
     }
@@ -485,6 +536,175 @@ mod tests {
     use rusqlite::Transaction;
     use thala_domain::release::VolumeSetKey;
     use thala_store::connection::StoreError;
+
+    #[cfg(unix)]
+    #[test]
+    fn s17c_2_r14_local_legacy_database_and_sidecars_tighten_without_replacing_data() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("state.sqlite");
+        let key = VolumeSetKey("00112233445566778899aabbccddeeff".into());
+        let seed = |transaction: &Transaction<'_>| seed_init_transaction(transaction, &key, 1);
+        let connection =
+            thala_store::connection::open_for_migration(&database, None, Some(&seed)).unwrap();
+        let owner = crate::platform::unix::current_uid_gid();
+        let files: Vec<_> = ["", "-wal", "-shm"]
+            .into_iter()
+            .map(|suffix| {
+                let path = directory.path().join(format!("state.sqlite{suffix}"));
+                // Reproduce SQLite's M3 creation mode independently of the test runner's umask.
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+                let inode = std::fs::metadata(&path).unwrap().ino();
+                (path, inode)
+            })
+            .collect();
+
+        super::verify_database_files(
+            &database,
+            owner,
+            false,
+            crate::config::DeploymentKind::Local,
+        )
+        .unwrap();
+        for (path, inode) in &files {
+            let metadata = std::fs::symlink_metadata(path).unwrap();
+            assert_eq!(metadata.mode() & 0o7777, 0o600, "{}", path.display());
+            assert_eq!((metadata.uid(), metadata.gid()), owner);
+            assert_eq!(
+                metadata.ino(),
+                *inode,
+                "startup must keep the existing file"
+            );
+        }
+        verify_identity(&connection, &key).unwrap();
+        assert_eq!(connection.query_row("SELECT count(*) FROM dispatch_gates WHERE reason='intake_closed' AND closed_seq IS NULL", [], |row| row.get::<_, u32>(0)).unwrap(), 1);
+        drop(connection);
+        // WAL and SHM recreated on reopen must inherit the secured DB's mode.
+        let reopened = thala_store::connection::open_checked(
+            &database,
+            &crate::cli::current_schema_range(),
+            true,
+        )
+        .unwrap();
+        verify_identity(&reopened, &key).unwrap();
+        for (path, _) in files {
+            assert_eq!(std::fs::metadata(path).unwrap().mode() & 0o7777, 0o600);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn s17c_2_r14_local_sidecars_tighten_even_when_database_is_already_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("state.sqlite");
+        std::fs::write(&database, b"database").unwrap();
+        std::fs::set_permissions(&database, std::fs::Permissions::from_mode(0o600)).unwrap();
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let sidecar = directory.path().join(format!("state.sqlite{suffix}"));
+            std::fs::write(&sidecar, b"sidecar").unwrap();
+            std::fs::set_permissions(sidecar, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        super::verify_database_files(
+            &database,
+            crate::platform::unix::current_uid_gid(),
+            false,
+            crate::config::DeploymentKind::Local,
+        )
+        .unwrap();
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let path = directory.path().join(format!("state.sqlite{suffix}"));
+            assert_eq!(
+                std::fs::metadata(path).unwrap().permissions().mode() & 0o7777,
+                0o600
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn s17c_2_r14_local_database_rejects_foreign_owner_symlink_and_non_file_before_chmod() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("state.sqlite");
+        let target = directory.path().join("untouched");
+        std::fs::write(&target, b"do not change").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let owner = crate::platform::unix::current_uid_gid();
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            for kind in ["uid", "gid", "symlink", "directory"] {
+                std::fs::write(&database, b"database").unwrap();
+                std::fs::set_permissions(&database, std::fs::Permissions::from_mode(0o644))
+                    .unwrap();
+                let path = directory.path().join(format!("state.sqlite{suffix}"));
+                if path.exists() {
+                    std::fs::remove_file(&path).unwrap();
+                }
+                let expected_owner = match kind {
+                    "uid" | "gid" => {
+                        std::fs::hard_link(&target, &path).unwrap();
+                        if kind == "uid" {
+                            (owner.0 + 1, owner.1)
+                        } else {
+                            (owner.0, owner.1 + 1)
+                        }
+                    }
+                    "symlink" => {
+                        symlink(&target, &path).unwrap();
+                        owner
+                    }
+                    "directory" => {
+                        std::fs::create_dir(&path).unwrap();
+                        owner
+                    }
+                    _ => unreachable!(),
+                };
+                assert!(
+                    super::verify_database_files(
+                        &database,
+                        expected_owner,
+                        false,
+                        crate::config::DeploymentKind::Local,
+                    )
+                    .is_err(),
+                    "accepted {suffix} {kind}"
+                );
+                assert_eq!(
+                    std::fs::metadata(&target).unwrap().permissions().mode() & 0o7777,
+                    0o644
+                );
+                assert_eq!(std::fs::read(&target).unwrap(), b"do not change");
+                if kind == "directory" {
+                    std::fs::remove_dir(&path).unwrap();
+                } else {
+                    std::fs::remove_file(&path).unwrap();
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn s17c_2_r14_core_init_database_and_recreated_sidecars_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("state.sqlite");
+        super::prepare_database_file(&database, None).unwrap();
+        let connection =
+            thala_store::connection::open_for_migration(&database, None, None).unwrap();
+        for suffix in ["", "-wal", "-shm"] {
+            let path = directory.path().join(format!("state.sqlite{suffix}"));
+            assert_eq!(
+                std::fs::metadata(path).unwrap().permissions().mode() & 0o7777,
+                0o600
+            );
+        }
+        drop(connection);
+    }
 
     #[test]
     fn s17c_2_init_crash_points_converge_with_intake_closed_existing_version_zero() {

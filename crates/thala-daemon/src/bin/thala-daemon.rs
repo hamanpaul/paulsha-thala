@@ -274,13 +274,14 @@ fn run_daemon() -> io::Result<()> {
     }
     let deadlines = DaemonDeadlines::for_config(&config)?;
 
-    // Serialize identity classification without creating entries in any volume. Persistent
-    // daemon/runtime lock files are created only after check_identity has classified the set.
+    // The M1-M3 daemon singleton lock is the first persistent lock: reject a second daemon before
+    // it can enter startup classification. Volume identity deliberately ignores this and the
+    // daemon's other runtime files while checking whether an unmarked volume has content.
+    ensure_state_directory(Path::new(&config.paths.state_dir))?;
+    let _lock = acquire_daemon_lock(Path::new(&config.paths.state_dir))?;
     let _identity_locks = thala_daemon::volume::acquire_identity_locks(&config)?;
     let volume_verdict = thala_daemon::volume::check_identity(&config)?;
-    ensure_state_directory(Path::new(&config.paths.state_dir))?;
     thala_daemon::layout::ensure_missing(&config)?;
-    let _lock = acquire_daemon_lock(Path::new(&config.paths.state_dir))?;
     let _runtime_lock = acquire_runtime_lock(Path::new(&config.paths.runtime_root))?;
     let ready_cleanup_path = Path::new(&config.paths.state_dir).join("daemon-ready.json");
     #[cfg(unix)]

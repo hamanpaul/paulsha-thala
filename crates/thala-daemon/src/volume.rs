@@ -356,7 +356,7 @@ fn check_identity_at(
             validate_marker_metadata(&record_path, *kind, core_uid)?;
         }
         files.push((*kind, record));
-        nonempty.push((*kind, volume_has_data(root)?));
+        nonempty.push((*kind, volume_has_data(*kind, root)?));
     }
 
     let (db_user_version, db_key) = read_database_identity(database)?;
@@ -569,11 +569,20 @@ pub(crate) fn mark_complete(
     Ok(())
 }
 
-fn volume_has_data(root: &Path) -> io::Result<bool> {
+fn volume_has_data(kind: VolumeKind, root: &Path) -> io::Result<bool> {
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         let name = entry.file_name();
         if name == "lost+found" || name == "volume-set.json" {
+            continue;
+        }
+        if kind == VolumeKind::State
+            && matches!(
+                name.to_str(),
+                Some("daemon.lock" | "core.lock" | "daemon-doctor.json" | "daemon-ready.json")
+            )
+            && entry.file_type()?.is_file()
+        {
             continue;
         }
         return Ok(true);
@@ -906,6 +915,24 @@ mod tests {
         assert!(detail.contains("/state"), "{detail}");
         assert!(detail.contains("/claim"), "{detail}");
         assert!(!directory.path().join("state.db").exists());
+    }
+
+    #[test]
+    fn s17c_2_runtime_files_do_not_make_fresh_volume_nonempty() {
+        let directory = tempfile::tempdir().unwrap();
+        let roots = roots(directory.path());
+        for name in [
+            "daemon.lock",
+            "core.lock",
+            "daemon-doctor.json",
+            "daemon-ready.json",
+        ] {
+            fs::write(roots[0].1.join(name), b"runtime state").unwrap();
+        }
+
+        let verdict =
+            check_identity_at(&roots, &directory.path().join("state.db"), 20, None).unwrap();
+        assert_eq!(verdict, VolumeSetVerdict::FreshInit);
     }
 
     #[test]

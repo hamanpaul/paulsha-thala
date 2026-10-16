@@ -313,30 +313,13 @@ fn run() -> io::Result<i32> {
                         .map(|pair| pair[1].as_str())
                 })
                 .unwrap_or("fake-gpt");
-            let usage = scenario.get("pi_usage");
-            let prompt_tokens = usage
-                .and_then(|value| value.get("prompt_tokens"))
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let completion_tokens = usage
-                .and_then(|value| value.get("completion_tokens"))
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let total_tokens = usage
-                .and_then(|value| value.get("total_tokens"))
-                .and_then(Value::as_u64)
-                .unwrap_or_else(|| prompt_tokens.saturating_add(completion_tokens));
-            println!(
-                "{}",
-                json!({
-                    "model": model,
-                    "usage": {
-                        "prompt_tokens": prompt_tokens,
-                        "completion_tokens": completion_tokens,
-                        "total_tokens": total_tokens
-                    }
-                })
-            );
+            let mut response = json!({"model": model});
+            if scenario.get("pi_omit_usage").and_then(Value::as_bool) != Some(true) {
+                response["usage"] = scenario.get("pi_usage").cloned().unwrap_or_else(
+                    || json!({"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}),
+                );
+            }
+            println!("{response}");
         } else if let Some(model) =
             scenario_value_for_harness(&scenario, "model_by_harness", &harness, "model")
                 .and_then(Value::as_str)
@@ -856,10 +839,29 @@ fn fake_invocation_record(argv: &[String], harness: &str) -> Value {
         "shell_zero": std::env::var("THALA_FAKE_SHELL_ZERO").unwrap_or_default(),
     });
     if harness == "pi" {
-        record.as_object_mut().unwrap().insert(
+        let object = record.as_object_mut().unwrap();
+        object.insert(
             "env".into(),
             json!(std::env::vars().collect::<BTreeMap<_, _>>()),
         );
+        if let Some(home) = std::env::var_os("HOME") {
+            let home = PathBuf::from(home);
+            object.insert("home_is_directory".into(), json!(home.is_dir()));
+            object.insert(
+                "home_is_empty".into(),
+                json!(fs::read_dir(&home).is_ok_and(|mut entries| entries.next().is_none())),
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                object.insert(
+                    "home_mode".into(),
+                    json!(fs::metadata(&home)
+                        .ok()
+                        .map(|metadata| metadata.permissions().mode() & 0o777)),
+                );
+            }
+        }
     }
     record
 }

@@ -358,6 +358,68 @@ mod tests {
     }
 
     #[test]
+    fn c5_pi_invalid_usage_settles_full_reservation_zero_usage_releases_it() {
+        for usage in [
+            None,
+            Some(serde_json::json!({})),
+            Some(serde_json::Value::Null),
+            Some(serde_json::json!({"prompt_tokens": 1200, "completion_tokens": 300})),
+            Some(
+                serde_json::json!({"prompt_tokens": 1200, "completion_tokens": 300, "total_tokens": "bad"}),
+            ),
+            Some(
+                serde_json::json!({"prompt_tokens": null, "completion_tokens": 300, "total_tokens": 300}),
+            ),
+            Some(
+                serde_json::json!({"prompt_tokens": 1200, "completion_tokens": 300, "total_tokens": 1499}),
+            ),
+            Some(
+                serde_json::json!({"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}),
+            ),
+        ] {
+            let mut response = serde_json::json!({"model": "fake-gpt"});
+            if let Some(usage) = usage {
+                response["usage"] = usage;
+            }
+            let (_, tokens) = parse_api_response(&serde_json::to_vec(&response).unwrap()).unwrap();
+            let zero = response["usage"]
+                == serde_json::json!({
+                    "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0
+                });
+            assert_eq!(tokens, zero.then_some((0, 0)), "{response}");
+            let usage = tokens.map(|(input_tokens, output_tokens)| UsageRecord {
+                job: JobRef {
+                    job: JobId("pi-job".into()),
+                    attempt: 1,
+                },
+                agent_model: AgentModel {
+                    harness: "pi".into(),
+                    model: "fake-gpt".into(),
+                },
+                source: UsageSourceKind::ApiResponse,
+                input_tokens,
+                output_tokens,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                cost_micros: None,
+            });
+            let settlement = settlement_for(BudgetUnitKind::KiloTokens, Units(100), usage.as_ref());
+            assert_eq!(settlement.usage, zero.then_some(Units(0)), "{response}");
+            assert_eq!(
+                settlement.settle,
+                Units(if zero { 0 } else { 100 }),
+                "{response}"
+            );
+            assert_eq!(
+                settlement.release,
+                Units(if zero { 100 } else { 0 }),
+                "{response}"
+            );
+            assert_eq!(settlement.overrun, Units(0), "{response}");
+        }
+    }
+
+    #[test]
     fn c5_pi_identity_requires_the_shipped_response_pointer() {
         let directory = tempfile::tempdir().unwrap();
         let runtime = directory.path().join("runtime");

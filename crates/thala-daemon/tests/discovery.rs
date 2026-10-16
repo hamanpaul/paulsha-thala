@@ -24,10 +24,9 @@ use thala_domain::agent::{
 };
 use thala_domain::authorization::AgentModel;
 use thala_domain::budget::{BudgetUnitKind, Units};
-use thala_domain::ids::Seq;
 use thala_domain::job::{FailureClass, JobOutcome};
 use thala_domain::resource::{decide_availability, AvailabilityDecision, SubscriptionAvailability};
-use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
+use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
 use thala_store::facts::load_runtime_status;
 use thala_store::write::insert_snapshot_if_changed;
 
@@ -120,26 +119,77 @@ fn s11_12_fake_pi_emits_openai_compatible_usage() {
     assert_eq!(response["usage"]["total_tokens"].as_u64(), Some(0));
 }
 
+#[test]
+fn s11_12_fake_pi_preserves_explicit_usage_and_can_omit_usage() {
+    let directory = tempfile::tempdir().unwrap();
+    let scenario_path = directory.path().join("scenario.json");
+    for usage in [
+        json!({}),
+        json!(null),
+        json!({"prompt_tokens": 1200, "completion_tokens": 300, "total_tokens": "bad"}),
+        json!({"prompt_tokens": 1200, "completion_tokens": 300}),
+        json!({"prompt_tokens": null, "completion_tokens": 300, "total_tokens": 300}),
+        json!({"prompt_tokens": 1200, "completion_tokens": 300, "total_tokens": 1499}),
+        json!({"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}),
+        json!({"prompt_tokens": 1200, "completion_tokens": 300, "total_tokens": 1500}),
+    ] {
+        fs::write(&scenario_path, json!({"pi_usage": usage}).to_string()).unwrap();
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_thala-fake-harness"))
+            .env_clear()
+            .env("THALA_FAKE_AS", "pi")
+            .env("THALA_FAKE_SCENARIO", &scenario_path)
+            .args(["--model", "fake-gpt", "--prompt-file", "ignored-prompt"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(response["model"], "fake-gpt");
+        assert_eq!(response.get("usage"), Some(&usage));
+    }
+
+    fs::write(&scenario_path, br#"{"pi_omit_usage":true}"#).unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_thala-fake-harness"))
+        .env_clear()
+        .env("THALA_FAKE_AS", "pi")
+        .env("THALA_FAKE_SCENARIO", &scenario_path)
+        .args(["--model", "fake-gpt", "--prompt-file", "ignored-prompt"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["model"], "fake-gpt");
+    assert!(response.get("usage").is_none());
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn s17_1_pi_key_never_in_launch_json_or_sqlite() {
     // F-PI7 adapter half only. Credential grants and wrapper delivery remain a required WP8 half.
     let secret = b"pi-adapter-fixture-secret-bytes";
-    let mut fixture = start_formal_pi_discovery(Some(secret), "http://127.0.0.1:1/v1");
+    let fixture = start_formal_pi_discovery(Some(secret), "http://127.0.0.1:1/v1");
     assert_eq!(fixture.record.login, LoginState::LoggedIn);
     assert_eq!(fixture.record.available_models, vec!["fake-gpt"]);
 
-    let invocations = common::discovery::argv_log(&fixture.runtime).unwrap();
+    let invocations = common::discovery::argv_log(&fixture._runtime).unwrap();
     let pi_invocation = invocations
         .iter()
         .find(|entry| entry["harness"] == "pi")
         .expect("fake pi received its free version command");
     assert_eq!(pi_invocation["argv"], json!(["--version"]));
-    assert_eq!(
-        pi_invocation["env"]["HOME"],
-        fixture.config.paths.credential_source_home
+    // m4-wp5-r1-rulings (a): retain this assertion when merging WP5's runner and cleanup.
+    let home = pi_invocation["env"]["HOME"].as_str().unwrap();
+    assert_ne!(home, fixture.config.paths.credential_source_home);
+    assert_ne!(home, fixture.config.paths.credential_source_dir);
+    assert_eq!(pi_invocation["env"]["USERPROFILE"], home);
+    assert_eq!(pi_invocation["home_is_directory"], true);
+    assert_eq!(pi_invocation["home_is_empty"], true);
+    assert_eq!(pi_invocation["home_mode"], 0o700);
+    assert!(
+        !std::path::Path::new(home).exists(),
+        "discovery HOME was not removed"
     );
-    assert_json_does_not_contain(pi_invocation, secret);
+    assert_json_does_not_contain(&invocations, secret);
+    assert_eq!(paid_call_count(&fixture._runtime).unwrap(), 0);
 
     let status = load_runtime_status(&fixture.connection, 0).unwrap();
     assert_json_does_not_contain(&status, secret);
@@ -155,15 +205,10 @@ fn s17_1_pi_key_never_in_launch_json_or_sqlite() {
         std::path::Path::new(&fixture.config.paths.state_dir),
         secret,
     );
-    assert!(!fixture
-        .core
-        .stderr_diagnostics()
+    assert!(!common::daemon::stderr_text(&fixture._daemon)
         .as_bytes()
         .windows(secret.len())
         .any(|window| window == secret));
-
-    fixture.core.request_stop().unwrap();
-    assert!(fixture.core.wait().unwrap().success());
 }
 
 #[test]
@@ -179,7 +224,7 @@ fn s11_12_pi_discover_six_fields_no_network() {
         ),
         (None, LoginState::LoggedOut),
     ] {
-        let mut fixture = start_formal_pi_discovery(key, &base_url);
+        let fixture = start_formal_pi_discovery(key, &base_url);
         assert_eq!(fixture.record.harness, HarnessKind::Pi);
         assert!(fixture.record.cli_present);
         assert_eq!(fixture.record.version.as_deref(), Some("pi fake 0.1.0"));
@@ -195,9 +240,6 @@ fn s11_12_pi_discover_six_fields_no_network() {
             .record
             .signals
             .contains(&DiscoverySignalKind::LoginStatus));
-
-        fixture.core.request_stop().unwrap();
-        assert!(fixture.core.wait().unwrap().success());
     }
 
     assert!(matches!(
@@ -207,14 +249,13 @@ fn s11_12_pi_discover_six_fields_no_network() {
 }
 
 struct PiDiscoveryFixture {
-    #[cfg(target_os = "linux")]
-    runtime: TestRuntime,
+    _daemon: common::daemon::DaemonProcess,
     #[cfg(target_os = "linux")]
     config: thala_daemon::config::DaemonConfig,
-    core: common::core_loop::CoreProcess,
     #[cfg(target_os = "linux")]
     connection: thala_store::connection::StoreConnectionReceipt,
     record: DiscoveryRecord,
+    _runtime: TestRuntime,
 }
 
 fn start_formal_pi_discovery(key: Option<&[u8]>, base_url: &str) -> PiDiscoveryFixture {
@@ -240,7 +281,11 @@ fn start_formal_pi_discovery(key: Option<&[u8]>, base_url: &str) -> PiDiscoveryF
     config.paths.credential_source_dir = credential_source.to_string_lossy().into_owned();
     config.api_profiles = vec![profile];
     let scenario = runtime
-        .write_scenario(&json!({"paid_call": false}))
+        .write_scenario(&json!({
+            "paid_call": false,
+            "discovery_log_per_invocation": true,
+            "discovery_log_dir": runtime.root.path().join("discovery-argv"),
+        }))
         .unwrap();
     common::launch::add_fake_harness_environment(
         &mut config,
@@ -248,36 +293,13 @@ fn start_formal_pi_discovery(key: Option<&[u8]>, base_url: &str) -> PiDiscoveryF
     );
 
     let connection = common::launch::open_test_store(&runtime).unwrap();
-    let previous = DiscoveryRecord {
-        harness: HarnessKind::Pi,
-        cli_present: true,
-        version: Some("expired-discovery".into()),
-        available_models: vec!["fake-gpt".into()],
-        login: LoginState::LoggedOut,
-        quota_readable: false,
-        skill_support: SkillSupport::Unknown,
-        signals: Default::default(),
-        observed_unix: 1,
-        login_failure_valid_until_unix: Some(1),
-    };
-    let snapshot = Snapshot::new(
-        SnapshotKind::AgentCapability,
-        Seq(1),
-        SnapshotBody::AgentCapability {
-            available: vec![AgentModel {
-                harness: "pi".into(),
-                model: "fake-gpt".into(),
-            }],
-            discovered: vec![previous],
-        },
-    )
-    .unwrap();
-    thala_store::write::insert_snapshot(&connection, &snapshot).unwrap();
-
-    let mut core =
-        common::core_loop::spawn_core(&runtime, &config, "ri-formal-pi-discovery").unwrap();
-    core.wait_for_runtime_identity().unwrap();
+    let mut daemon = common::daemon::spawn_daemon(&runtime, &config).unwrap();
     assert!(common::poll_until(Duration::from_secs(10), || {
+        assert!(
+            daemon.try_wait().unwrap().is_none(),
+            "daemon stopped during pi discovery: {}",
+            common::daemon::stderr_text(&daemon)
+        );
         thala_store::facts::load_runtime_agent_observations(&connection)
             .ok()
             .is_some_and(|(records, _)| {
@@ -294,14 +316,13 @@ fn start_formal_pi_discovery(key: Option<&[u8]>, base_url: &str) -> PiDiscoveryF
         .unwrap();
 
     PiDiscoveryFixture {
-        #[cfg(target_os = "linux")]
-        runtime,
+        _daemon: daemon,
         #[cfg(target_os = "linux")]
         config,
-        core,
         #[cfg(target_os = "linux")]
         connection,
         record,
+        _runtime: runtime,
     }
 }
 

@@ -930,9 +930,11 @@ mod tests {
             .exists());
     }
 
+    // F-SNAP3 is a Linux case (§16 platform column): Windows has no stable inode in std, so a
+    // same-length rename within one mtime tick is indistinguishable there by metadata alone.
+    #[cfg(unix)]
     #[test]
     fn s11_12_credential_dir_rename_replace_detected() {
-        #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
 
         let directory = tempfile::tempdir().unwrap();
@@ -941,7 +943,6 @@ mod tests {
         let current = source.join("codex.json");
         fs::write(&current, b"same-length").unwrap();
         let before = credential_fingerprint(&source, false).unwrap();
-        #[cfg(unix)]
         let before_inode = fs::metadata(&current).unwrap().ino();
 
         let replacement = source.join("codex.next");
@@ -949,7 +950,6 @@ mod tests {
         fs::rename(&replacement, &current).unwrap();
 
         let after = credential_fingerprint(&source, false).unwrap();
-        #[cfg(unix)]
         assert_ne!(before_inode, fs::metadata(&current).unwrap().ino());
         assert_ne!(before, after);
     }

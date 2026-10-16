@@ -467,9 +467,9 @@ fn docker_api_doctor_entry(
         claim: None,
         job: None,
         detail: if docker_api_reachable_ack {
-            "error: Docker API reachability was explicitly acknowledged".to_owned()
+            "error: Docker API reachability was explicitly acknowledged; run `thala-ctl exec drain --wait` or `thala-ctl down --crash`, then close host TCP 2375/2376".to_owned()
         } else {
-            "error: Docker API is reachable from this container".to_owned()
+            "error: Docker API is reachable from this container; run `thala-ctl exec drain --wait` or `thala-ctl down --crash`, then close host TCP 2375/2376".to_owned()
         },
     })
 }
@@ -713,7 +713,10 @@ mod tests {
             reachable.as_ref().map(|entry| &entry.kind),
             Some(&thala_domain::projection::DoctorKind::DockerApiReachable)
         );
-        assert!(reachable.unwrap().detail.starts_with("error:"));
+        let detail = reachable.unwrap().detail;
+        assert!(detail.starts_with("error:"));
+        assert!(detail.contains("drain --wait"));
+        assert!(detail.contains("down --crash"));
 
         let acknowledged = docker_api_doctor_entry(None, true).unwrap();
         assert_eq!(

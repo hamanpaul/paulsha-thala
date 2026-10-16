@@ -1820,8 +1820,10 @@ fn s17_2_missing_cli_unavailable_doctor_other_harness_continues() {
     let config = common::daemon_config(&runtime).unwrap();
     let mut executables = runtime.harness_executables.clone();
     executables.remove(&HarnessKind::Codex);
+    let tables = harness_tables().unwrap();
+    let expected_records = tables.len();
     let receiver = thala_daemon::discovery::queue_discovery(
-        harness_tables().unwrap(),
+        tables,
         executables,
         fake_discovery_environment(
             &runtime,
@@ -1837,9 +1839,10 @@ fn s17_2_missing_cli_unavailable_doctor_other_harness_continues() {
         config.toolchain_executables,
         2,
     );
-    let records = (0..3)
+    let records = (0..expected_records)
         .map(|_| receiver.recv_timeout(Duration::from_secs(30)).unwrap())
         .collect::<Vec<_>>();
+    assert_eq!(records.len(), expected_records);
     let codex = records
         .iter()
         .find(|record| record.harness == HarnessKind::Codex)

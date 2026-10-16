@@ -488,11 +488,64 @@ core = items.get("core", (0, 0))
 print(init[0], init[1], daemon[0], daemon[1], core[0], core[1], pathlib.Path("/proc/1/comm").read_text().strip())'
 }
 
+wait_core_topology() {
+  local name="$1" snapshot init init_parent daemon daemon_parent core core_parent pid1
+  for _ in $(seq 1 300); do
+    snapshot="$(process_snapshot "$name")"
+    read -r init init_parent daemon daemon_parent core core_parent pid1 <<<"$snapshot"
+    if [[ "$init" =~ ^[1-9][0-9]*$ && "$daemon" =~ ^[1-9][0-9]*$ && "$core" =~ ^[1-9][0-9]*$ \
+          && "$init_parent" == 1 && "$daemon_parent" == "$init" && "$core_parent" == "$daemon" && "$pid1" == tini ]]; then
+      printf '%s\n' "$snapshot"
+      return 0
+    fi
+    sleep 0.1
+  done
+  docker logs "$name" >&2 || true
+  echo "F-INIT4 timed out waiting for the daemon child Core identity: $snapshot" >&2
+  return 1
+}
+
 core_pid() {
   local init init_parent daemon daemon_parent core core_parent pid1
   read -r init init_parent daemon daemon_parent core core_parent pid1 <<<"$(process_snapshot "$1")"
   [[ "$core" =~ ^[1-9][0-9]*$ ]] || return 1
   printf '%s\n' "$core"
+}
+
+runtime_instance() {
+  docker exec -i --user thala-core "$1" python3 - "$2" <<'PY'
+import hashlib, json, pathlib, socket, sqlite3, sys
+ready = json.loads(pathlib.Path('/state/daemon-ready.json').read_text())
+assert ready['daemon_pid'] == int(sys.argv[1]), ready
+assert pathlib.Path('/proc', sys.argv[1], 'stat').exists(), ready
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stream:
+    stream.settimeout(5)
+    stream.connect(ready['monitor_endpoint'])
+    stream.sendall(b'{"protocol":2,"query":{"query":"runtime_status"}}\n')
+    with stream.makefile('rb') as reply:
+        status = json.loads(reply.readline())['runtime_status']
+instance = status['runtime_instance_id']
+assert instance and instance == ready['runtime_instance_id'], (status, ready)
+with sqlite3.connect('file:/state/state.db?mode=ro', uri=True) as db:
+    persisted = db.execute('SELECT runtime_instance_id,source,epoch FROM runtime_instances ORDER BY created_seq DESC LIMIT 1').fetchone()
+epoch = pathlib.Path('/run/thala/instance-id').read_text().strip()
+expected = 'ri-' + hashlib.sha256(json.dumps(['injected', epoch], separators=(',', ':')).encode()).hexdigest()[:16]
+assert persisted == (instance, 'injected', epoch), (status, persisted, epoch)
+assert instance == expected, (instance, expected)
+print(instance)
+PY
+}
+
+wait_runtime_instance() {
+  local name="$1" pid="$2" instance
+  for _ in $(seq 1 300); do
+    if instance="$(runtime_instance "$name" "$pid" 2>/dev/null)"; then
+      printf '%s\n' "$instance"
+      return 0
+    fi
+    sleep 0.1
+  done
+  runtime_instance "$name" "$pid"
 }
 
 wait_new_daemon() {
@@ -714,8 +767,8 @@ raise SystemExit(1)' 2>/dev/null || true)"
   }
   mark_passed F-IMG8
 
-  read -r init_pid init_ppid daemon daemon_ppid core core_ppid pid1_comm <<<"$(process_snapshot "$runtime_name")"
-  [[ "$init_pid" =~ ^[0-9]+$ && "$daemon" =~ ^[0-9]+$ && "$core" =~ ^[0-9]+$ ]] || {
+  read -r init_pid init_ppid daemon daemon_ppid core core_ppid pid1_comm <<<"$(wait_core_topology "$runtime_name")"
+  [[ "$init_pid" =~ ^[1-9][0-9]*$ && "$daemon" =~ ^[1-9][0-9]*$ && "$core" =~ ^[1-9][0-9]*$ ]] || {
     echo "real daemon topology is incomplete: init=$init_pid daemon=$daemon core=$core" >&2
     exit 1
   }
@@ -728,10 +781,14 @@ raise SystemExit(1)' 2>/dev/null || true)"
     exit 1
   }
   mark_passed F-INIT4
-  instance_before="$(docker exec "$runtime_name" cat /run/thala/instance-id)"
+  instance_before="$(wait_runtime_instance "$runtime_name" "$daemon")"
 
   docker exec "$runtime_name" /bin/kill -9 "$daemon"
   wait_new_daemon "$runtime_name" "$daemon"
+  [[ "$(wait_runtime_instance "$runtime_name" "$(daemon_pid "$runtime_name")")" == "$instance_before" ]] || {
+    echo 'F-C8B2 failed: first daemon restart changed the runtime instance id' >&2
+    exit 1
+  }
   for _ in $(seq 1 100); do
     orphan_ppid="$(docker exec "$runtime_name" python3 -c "import pathlib; print(next(int(line.split()[1]) for line in pathlib.Path('/proc/$core/status').read_text().splitlines() if line.startswith('PPid:')))" 2>/dev/null || true)"
     [[ "$orphan_ppid" == 1 ]] && break
@@ -747,7 +804,7 @@ raise SystemExit(1)' 2>/dev/null || true)"
     old_pid="$(daemon_pid "$runtime_name")"
     docker exec "$runtime_name" /bin/kill -9 "$old_pid"
     wait_new_daemon "$runtime_name" "$old_pid"
-    [[ "$(docker exec "$runtime_name" cat /run/thala/instance-id)" == "$instance_before" ]] || {
+    [[ "$(wait_runtime_instance "$runtime_name" "$(daemon_pid "$runtime_name")")" == "$instance_before" ]] || {
       echo 'F-C8B2 failed: daemon restart changed the runtime instance id' >&2
       exit 1
     }
@@ -755,7 +812,7 @@ raise SystemExit(1)' 2>/dev/null || true)"
   docker exec "$runtime_name" rm -f /state/daemon-ready.json
   docker restart --time 60 "$runtime_name" >/dev/null
   wait_ready "$runtime_name"
-  instance_after="$(docker exec "$runtime_name" cat /run/thala/instance-id)"
+  instance_after="$(wait_runtime_instance "$runtime_name" "$(daemon_pid "$runtime_name")")"
   [[ "$instance_after" != "$instance_before" ]] || {
     echo 'F-C8B2 failed: container restart preserved the runtime instance id' >&2
     exit 1

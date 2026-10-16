@@ -399,6 +399,66 @@ mod tests {
     use thala_domain::ids::BuildId;
     use thala_domain::release::{BuildFlavorKind, ReleaseId, ReleaseManifestRecord};
 
+    #[test]
+    fn s17c_2_fresh_volume_image_tree_build_id_matches_domain_and_installs() {
+        use thala_domain::candidate::CandidateIdentity;
+        use thala_domain::ids::{CommitId, TreeId, WorkDiffId};
+
+        let generator = include_str!("../../../docker/Dockerfile")
+            .split_once("cat > /usr/local/libexec/thala-builtin-release.py <<'PY'\n")
+            .unwrap()
+            .1
+            .split_once("\nPY")
+            .unwrap()
+            .0;
+        for tree in ["1234567890abcdef1234567890abcdef12345678", &"ab".repeat(32)] {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path();
+            fs::create_dir(root.join("bin")).unwrap();
+            let binary = root.join("bin/thala-core");
+            fs::write(
+                &binary,
+                format!(
+                    "#!/bin/sh\nprintf '%s\\n' '{{\"build_flavor\":\"release\",\"source_tree\":\"{tree}\"}}'\n"
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&binary, fs::Permissions::from_mode(0o555)).unwrap();
+            fs::write(root.join("harness-versions.json"), b"{}").unwrap();
+            let output = std::process::Command::new("python3")
+                .args(["-c", generator])
+                .arg(root)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let releases = root.join("releases");
+            fs::create_dir(&releases).unwrap();
+            let (manifest, _) =
+                seed_builtin_from(&releases, &root.join("builtin-release"), &binary, None).unwrap();
+            let expected = BuildId::of_candidate(&CandidateIdentity::Git {
+                tree: TreeId::from(tree),
+                base: CommitId::from("irrelevant-to-build-id"),
+                work_diff: WorkDiffId::from("irrelevant-to-build-id"),
+            });
+            assert_eq!(manifest.source_tree, Some(expected));
+            assert_eq!(
+                fs::read(releases.join("current/thala-core")).unwrap(),
+                fs::read(binary).unwrap()
+            );
+            // Restore directory write permission for tempdir cleanup.
+            for path in [
+                root.join("builtin-release"),
+                releases.join(format!("build-{}", manifest.release.0)),
+            ] {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+    }
+
     fn write_builtin(directory: &Path, binary: &[u8]) -> ReleaseManifestRecord {
         fs::create_dir_all(directory).unwrap();
         let digest = Digest(Sha256::digest(binary).into());

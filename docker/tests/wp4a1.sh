@@ -24,7 +24,7 @@ trap cleanup EXIT
 repo_root="$(git rev-parse --show-toplevel)"
 expected_source_tree=unknown
 if [[ -z "$(git -C "$repo_root" status --porcelain --untracked-files=normal)" ]]; then
-  expected_source_tree="$(git -C "$repo_root" rev-parse HEAD)"
+  expected_source_tree="$(git -C "$repo_root" rev-parse 'HEAD^{tree}')"
 fi
 
 check_flavor() {

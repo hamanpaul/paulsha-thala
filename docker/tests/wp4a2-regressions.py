@@ -15,11 +15,10 @@ SCRIPT = Path(__file__).with_name('wp4a1-deferred.sh').read_text()
 
 
 class DriverTests(unittest.TestCase):
-    def test_f_vol3_injected_revision_never_silently_becomes_unknown(self):
+    def test_f_vol3_injected_tree_produces_installable_build_id(self):
         dockerfile = Path(__file__).resolve().parents[1] / 'Dockerfile'
         generator = dockerfile.read_text().split("cat > /usr/local/libexec/thala-builtin-release.py <<'PY'\n", 1)[1].split('\nPY', 1)[0]
-        for revision in ('1234567890abcdef1234567890abcdef12345678',
-                         '1234567890abcdef1234567890abcdef12345678-dirty', 'ab' * 32):
+        for revision in ('1234567890abcdef1234567890abcdef12345678', 'ab' * 32):
             with self.subTest(revision=revision), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 (root / 'bin').mkdir()
@@ -27,22 +26,43 @@ class DriverTests(unittest.TestCase):
                 binary.write_text('#!/bin/sh\nprintf \'%s\\n\' \'{\"build_flavor\":\"release\",\"source_tree\":\"' + revision + '\"}\'\n')
                 binary.chmod(0o555)
                 (root / 'harness-versions.json').write_text('{}')
-                try:
-                    with patch('sys.argv', ['generator', directory]):
-                        exec(compile(generator, 'image-metadata-generator', 'exec'), {})
-                except SystemExit as error:
-                    # A missing conversion contract must stop the build explicitly,
-                    # rather than manufacturing a SourceTreeUnknown release.
-                    self.assertIn('BuildId', str(error))
-                    self.assertIn(revision, str(error))
-                    self.assertFalse((root / 'builtin-release/manifest.json').exists())
+                with patch('sys.argv', ['generator', directory]):
+                    exec(compile(generator, 'image-metadata-generator', 'exec'), {})
+                manifest = json.loads((root / 'builtin-release/manifest.json').read_text())
+                expected = hashlib.sha256(json.dumps(['git-tree', revision], separators=(',', ':')).encode()).hexdigest()
+                self.assertEqual(manifest['source_tree'], expected)
+                for path in (root / 'builtin-release').iterdir():
+                    path.chmod(0o644)
+                (root / 'builtin-release').chmod(0o755)
+
+    def test_f_vol3_build_entry_injects_tree_only_for_clean_worktree(self):
+        build = (Path(__file__).resolve().parents[1] / 'build.sh').read_text()
+        for dirty, target in ((False, 'ci-release'), (True, 'ci-test'), (True, 'prod')):
+            with self.subTest(dirty=dirty, target=target), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / 'build.sh').write_text(build)
+                (root / 'versions.env').write_text((Path(__file__).resolve().parents[1] / 'versions.env').read_text())
+                commands = '''git() {
+  case "$*" in
+    *status*) printf '%s' "$DIRTY" ;;
+    *'HEAD^{tree}'*) printf '%s\\n' "1234567890abcdef1234567890abcdef12345678" ;;
+    *) printf '%s\\n' "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ;;
+  esac
+}
+docker() { printf '%s\\n' "$@" > "$CAPTURE"; }
+export -f git docker
+bash "$BUILD" --target "$TARGET" --tag candidate
+'''
+                result = subprocess.run(['bash', '-c', commands], text=True, capture_output=True,
+                    env={**os.environ, 'THALA_BUILD_SOURCE_TREE': '', 'DIRTY': ' M file' if dirty else '',
+                         'CAPTURE': str(root / 'argv'), 'BUILD': str(root / 'build.sh'), 'TARGET': target})
+                if dirty and target == 'prod':
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse((root / 'argv').exists())
                 else:
-                    manifest = json.loads((root / 'builtin-release/manifest.json').read_text())
-                    self.assertIsNotNone(manifest['source_tree'])
-                    self.assertRegex(manifest['source_tree'], r'^[0-9a-f]{64}$')
-                    for path in (root / 'builtin-release').iterdir():
-                        path.chmod(0o644)
-                    (root / 'builtin-release').chmod(0o755)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    source = 'unknown' if dirty else '1234567890abcdef1234567890abcdef12345678'
+                    self.assertIn('THALA_BUILD_SOURCE_TREE=' + source, (root / 'argv').read_text().splitlines())
 
     def test_f_init4_snapshot_selects_core_runtime_instead_of_docker_exec_probe(self):
         function = SCRIPT.split('process_snapshot() {', 1)[1].split('\ncore_pid()', 1)[0]
@@ -69,6 +89,58 @@ class DriverTests(unittest.TestCase):
                 program = 'set -eu\ndocker() { shift 2; "$@"; }\nprocess_snapshot() {' + function_at + '\nprocess_snapshot container\n'
                 result = subprocess.run(['bash', '-c', program], check=True, text=True, capture_output=True)
                 self.assertEqual(result.stdout.strip(), '7 1 8 7 9 8 tini')
+
+    def test_f_init4_waits_for_core_identity_after_daemon_ready(self):
+        branch = SCRIPT.split('  read -r init_pid init_ppid daemon daemon_ppid core core_ppid pid1_comm', 1)[1]
+        branch = 'read -r init_pid init_ppid daemon daemon_ppid core core_ppid pid1_comm' + branch.split('  mark_passed F-INIT4', 1)[0]
+        helpers = ''
+        if 'wait_core_topology() {' in SCRIPT:
+            helpers = 'wait_core_topology() {' + SCRIPT.split('wait_core_topology() {', 1)[1].split('\ncore_pid()', 1)[0]
+        with tempfile.TemporaryDirectory() as directory:
+            program = '''set -eu
+runtime_name=container
+sleep() { :; }
+docker() { :; }
+process_snapshot() {
+  if [[ -e "$COUNT" ]]; then echo '7 1 8 7 9 8 tini';
+  else touch "$COUNT"; echo '7 1 8 7 0 0 tini'; fi
+}
+''' + helpers + '\n' + branch
+            result = subprocess.run(['bash', '-c', program], text=True, capture_output=True,
+                                    env={**os.environ, 'COUNT': str(Path(directory) / 'sampled')})
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_f_c8b2_checks_runtime_status_ready_and_persisted_identity(self):
+        # Exercise the verifier with a real temporary DB and controlled monitor replies.
+        source = SCRIPT.split("runtime_instance() {", 1)[1].split("<<'PY'\n", 1)[1].split('\nPY', 1)[0]
+        import sqlite3
+        from unittest.mock import MagicMock
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            epoch = 'ci-' + 'a' * 32
+            instance = 'ri-' + hashlib.sha256(json.dumps(['injected', epoch], separators=(',', ':')).encode()).hexdigest()[:16]
+            (root / 'instance-id').write_text(epoch)
+            ready = {'daemon_pid': os.getpid(), 'runtime_instance_id': instance, 'monitor_endpoint': '/unused'}
+            (root / 'daemon-ready.json').write_text(json.dumps(ready))
+            db = sqlite3.connect(root / 'state.db')
+            db.execute('CREATE TABLE runtime_instances(runtime_instance_id TEXT, source TEXT, epoch TEXT, created_seq INTEGER)')
+            db.execute('INSERT INTO runtime_instances VALUES(?, ?, ?, 1)', (instance, 'injected', epoch))
+            db.commit()
+            db.close()
+            source = source.replace('/state/', directory + '/').replace('/run/thala/', directory + '/')
+            for runtime in (instance, 'ri-ignored-injection'):
+                with self.subTest(runtime=runtime):
+                    reply = json.dumps({'runtime_status': {'runtime_instance_id': runtime}}).encode() + b'\n'
+                    stream = MagicMock()
+                    stream.__enter__.return_value = stream
+                    stream.makefile.return_value.__enter__.return_value.readline.return_value = reply
+                    with patch('socket.socket', return_value=stream), patch('sys.argv', ['verifier', str(os.getpid())]), contextlib.redirect_stdout(io.StringIO()) as output:
+                        if runtime == instance:
+                            exec(compile(source, 'runtime-instance-verifier', 'exec'), {})
+                            self.assertEqual(output.getvalue().strip(), instance)
+                        else:
+                            with self.assertRaises(AssertionError):
+                                exec(compile(source, 'runtime-instance-verifier', 'exec'), {})
 
     def test_f_doctor_main_loop_reaches_container_start_without_builtin_override(self):
         branch = SCRIPT.split('  # This live daemon case needs the Core-owned database', 1)[1]
@@ -135,6 +207,7 @@ docker() {
                     exec(compile(generator, 'image-metadata-generator', 'exec'), {})
                 manifest = json.loads((root / 'builtin-release/manifest.json').read_text())
                 self.assertEqual(manifest['binary_sha256'], hashlib.sha256(binary.read_bytes()).hexdigest())
+                self.assertIsNone(manifest['source_tree'])
                 self.assertEqual(manifest['daemon_protocol'], 1)
                 self.assertEqual(manifest['monitor_wire'], 2)
                 self.assertEqual(manifest['build_flavor'], flavor)

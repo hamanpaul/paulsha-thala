@@ -8,6 +8,45 @@ use crate::config::{DaemonConfig, DeploymentKind};
 
 const LAYOUT_MARKER: &str = ".layout-initializing.json";
 
+/// Prepare a new Local state directory before taking the daemon singleton lock.
+/// The same durable layout intent covers interruption between mkdir and chown.
+#[cfg(target_os = "linux")]
+pub fn prepare_local_state_directory(config: &DaemonConfig) -> io::Result<()> {
+    if config.deployment == DeploymentKind::Local
+        && crate::platform::unix::is_root()
+        && !config.persona_uids.is_empty()
+    {
+        if let Some(core) = config.core_uid {
+            ensure_local_state(Path::new(&config.paths.state_dir), core)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn ensure_local_state(path: &Path, core: (u32, u32)) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let parent = path
+        .parent()
+        .ok_or_else(|| layout_error(path, "has no parent"))?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(parent)?;
+    let pending = pending_directories(parent)?;
+    if fs::symlink_metadata(path).is_ok()
+        && !pending
+            .iter()
+            .any(|name| Some(name.as_ref()) == path.file_name())
+    {
+        // Existing state without initialization intent is validated by the normal
+        // state/DB ownership checks; it never grants permission to repair it.
+        return Ok(());
+    }
+    ensure_dir(path, Some(core), 0o700)
+}
+
 /// Startup step 4 (§5.2): retain the non-bare repository layout selected by O-24.
 pub fn ensure_missing(config: &DaemonConfig) -> io::Result<()> {
     if config.deployment != DeploymentKind::Container {
@@ -359,6 +398,40 @@ mod tests {
     fn owner() -> (u32, u32) {
         let metadata = fs::metadata(".").unwrap();
         (metadata.uid(), metadata.gid())
+    }
+
+    #[test]
+    fn s17c_2_init_crash_points_converge_with_intake_closed_local_state_mkdir_before_permissions() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = directory.path().join("state");
+        // Interruption after mkdir but before chmod/chown. The intent is durable.
+        fs::write(
+            directory.path().join(super::LAYOUT_MARKER),
+            b"[\"state\"]\n",
+        )
+        .unwrap();
+        fs::create_dir(&state).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o777)).unwrap();
+        super::ensure_local_state(&state, owner()).unwrap();
+        assert_eq!(
+            fs::metadata(&state).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert!(!directory.path().join(super::LAYOUT_MARKER).exists());
+        super::ensure_local_state(&state, owner()).unwrap();
+    }
+
+    #[test]
+    fn s17c_2_local_state_without_intent_is_not_repaired() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = directory.path().join("state");
+        fs::create_dir(&state).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o777)).unwrap();
+        super::ensure_local_state(&state, owner()).unwrap();
+        assert_eq!(
+            fs::metadata(&state).unwrap().permissions().mode() & 0o777,
+            0o777
+        );
     }
 
     fn seeded_git_directory(root: &Path) -> std::path::PathBuf {

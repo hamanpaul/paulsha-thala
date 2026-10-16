@@ -278,18 +278,8 @@ fn run_daemon() -> io::Result<()> {
     // it can enter startup classification. Volume identity deliberately ignores this and the
     // daemon's other runtime files while checking whether an unmarked volume has content.
     #[cfg(target_os = "linux")]
-    let state_directory_missing = !Path::new(&config.paths.state_dir).try_exists()?;
+    thala_daemon::layout::prepare_local_state_directory(&config)?;
     ensure_state_directory(Path::new(&config.paths.state_dir))?;
-    #[cfg(target_os = "linux")]
-    if state_directory_missing
-        && config.deployment == thala_daemon::config::DeploymentKind::Local
-        && thala_daemon::platform::unix::is_root()
-        && !config.persona_uids.is_empty()
-    {
-        if let Some((uid, gid)) = config.core_uid {
-            thala_daemon::platform::unix::set_owner(Path::new(&config.paths.state_dir), uid, gid)?;
-        }
-    }
     let _lock = acquire_daemon_lock(Path::new(&config.paths.state_dir))?;
     let _identity_locks = thala_daemon::volume::acquire_identity_locks(&config)?;
     let volume_verdict = thala_daemon::volume::check_identity(&config)?;

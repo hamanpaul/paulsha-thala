@@ -107,15 +107,14 @@ binary = root / 'bin/thala-core'
 info = json.loads(subprocess.check_output([str(binary), '--build-info']))
 digest = hashlib.sha256(binary.read_bytes()).hexdigest()
 source = info['source_tree']
-# Frozen M2 BuildId is a 32-byte Digest. Never silently discard an injected
-# revision (including a dirty suffix). Its conversion needs an explicit contract.
+# M2 BuildId::of_candidate(Git { tree, .. }) hashes canonical JSON ["git-tree", tree].
+# The build entry supplies HEAD^{tree} only for a clean worktree (M4 r6 ruling).
 if source in ('', 'unknown'):
     source_tree = None  # Local development metadata only; seeding refuses it.
-elif re.fullmatch(r'[0-9a-f]{64}', source):
-    source_tree = source
+elif re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', source):
+    source_tree = hashlib.sha256(json.dumps(['git-tree', source], separators=(',', ':')).encode()).hexdigest()
 else:
-    raise SystemExit(f'cannot represent injected source revision {source!r} as BuildId; '
-                     'the revision-to-BuildId conversion contract must be resolved before building')
+    raise SystemExit(f'cannot compute BuildId from invalid Git tree {source!r}')
 # M4 spec sections 4.6/9.2: daemon protocol is the Core protocol (1), independently
 # of the CLI/monitor SUPPORTED_PROTOCOL (2). These are image build constants.
 manifest = dict(format_version=1, release=digest[:16], source_tree=source_tree,

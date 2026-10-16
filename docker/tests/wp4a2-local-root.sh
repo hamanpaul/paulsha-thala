@@ -16,7 +16,7 @@ cleanup() {
   if [[ -n "$daemon_pid" ]]; then kill "$daemon_pid" 2>/dev/null || true; wait "$daemon_pid" || true; fi
 }
 trap cleanup EXIT
-for state_case in existing missing inaccessible; do
+for state_case in existing missing interrupted inaccessible; do
   case_dir="$task_dir/$state_case"
   mkdir -p "$case_dir/repo"
   chmod 0755 "$case_dir" "$case_dir/repo"
@@ -26,6 +26,11 @@ for state_case in existing missing inaccessible; do
   chmod 0755 "$case_dir/runtime"
   chown -R 23003:23003 "$case_dir/repo"
   if [[ "$state_case" != missing ]]; then
+    if [[ "$state_case" == interrupted ]]; then
+      # Durable snapshot of interruption after mkdir and before Core chown.
+      printf '["state"]\n' > "$case_dir/.layout-initializing.json"
+      chmod 0600 "$case_dir/.layout-initializing.json"
+    fi
     mkdir "$case_dir/state"
     chmod 0700 "$case_dir/state"
     if [[ "$state_case" == existing ]]; then chown 23003:23003 "$case_dir/state"; fi
@@ -62,6 +67,7 @@ PY
     sleep 0.1
   done
   if (( ready != 1 )); then cat "$case_dir/log" >&2; exit 1; fi
+  test ! -e "$case_dir/.layout-initializing.json"
   python3 - "$case_dir/state" <<'PY'
 import json, pathlib, sqlite3, stat, sys
 root = pathlib.Path(sys.argv[1])
@@ -81,5 +87,5 @@ PY
   wait "$daemon_pid"
   daemon_pid=''
 done
-echo 'PASS F-VOL3 Local root UID-separated fresh initialization and inaccessible-state refusal'
+echo 'PASS F-VOL3/F-VOL4 Local root initialization, mkdir-before-chown recovery and inaccessible-state refusal'
 SH

@@ -2114,6 +2114,22 @@ fn cleanup_closed_claim_refs(
                 continue;
             }
             let Some((record, existing)) = record else {
+                // Orphan refs have no candidate for ship_refs' FK. The r9 ruling
+                // keeps prefix cleanup and records the deletion in its report and
+                // doctor entries instead of inventing a candidate or schema.
+                let deleted_unix = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let detail =
+                    format!("孤兒 ship ref 已刪除：{reference}；deleted_unix={deleted_unix}");
+                eprintln!("{detail}");
+                doctor.push(worktree_doctor(
+                    DoctorKind::TemporaryRefResidual,
+                    Some(claim_id.clone()),
+                    None,
+                    detail,
+                ));
                 continue;
             };
             // Git I/O stays outside the store transaction. Backfill and recycling share

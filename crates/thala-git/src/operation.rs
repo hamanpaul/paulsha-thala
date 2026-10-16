@@ -101,9 +101,23 @@ impl GitCli {
             || planned.expected_old != target.commit
             || planned.strategy != strategy
             || &planned.planned_tree != expected_tree
-            || self.tree_of(&planned.planned_commit).as_ref() != Some(expected_tree)
-            || self.parents(&planned.planned_commit).as_ref() != Some(&parents)
         {
+            return Ok(failed(
+                operation,
+                "ship-ref-mismatch",
+                "ship ref 的 tree 或 parent topology 與核准的 ship 綁定不符",
+            ));
+        }
+        // Read failures (including unavailable/shallow parents) are not proof of a
+        // mismatch. A previous CAS may already have succeeded with its result lost;
+        // keep that operation pending until Git can provide the validation facts.
+        let tree = self
+            .tree_id_of(&planned.planned_commit)
+            .map_err(|_| OutcomeUnknown)?;
+        let actual_parents = self
+            .parents(&planned.planned_commit)
+            .ok_or(OutcomeUnknown)?;
+        if &tree != expected_tree || actual_parents != parents {
             return Ok(failed(
                 operation,
                 "ship-ref-mismatch",

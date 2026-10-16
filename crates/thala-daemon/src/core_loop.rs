@@ -3027,6 +3027,97 @@ mod tests {
         trace
     }
 
+    // F-MQ4 / r10: a transient read error after CAS must not become an immutable failure.
+    #[cfg(unix)]
+    #[test]
+    fn v8_r2_live_receipt_lost_read_failure_recovers_without_remerge() {
+        for failure in ["tree", "parents", "shallow"] {
+            let (mut fixture, connection, facts, operation) = m4_pending_merge();
+            let trace = m4_trace_git(&mut fixture);
+            let result = execute_core_git_operation(&connection, &fixture.cli, &operation, None)
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                result,
+                thala_domain::git_operation::GitOperationResult::Succeeded { .. }
+            ));
+            // Simulate losing the result after the real CAS and durable intent.
+            let intent = thala_store::facts::load_merge_intent(&connection, &operation.id)
+                .unwrap()
+                .unwrap();
+            let wrapper = &fixture.cli.git_bin;
+            let script = std::fs::read_to_string(wrapper).unwrap();
+            let pattern = match failure {
+                "tree" => "*'^{tree}'*",
+                "parents" => "*'rev-list --parents'*",
+                "shallow" => "*'rev-parse --is-shallow-repository'*",
+                _ => unreachable!(),
+            };
+            // Hide history and fail exactly the validation read being exercised. All
+            // other commands still run real Git; no process-wide environment changes.
+            let injection = format!(
+                "case \"$*\" in *'rev-list --end-of-options'*|{pattern}) exit 128 ;; esac\nexec "
+            );
+            std::fs::write(wrapper, script.replacen("exec ", &injection, 1)).unwrap();
+            assert!(
+                !reconcile_pending_git_operations(&connection, &fixture.cli, &facts).unwrap(),
+                "{failure} read failure must leave the merge pending"
+            );
+            let pending =
+                thala_store::facts::load_claim_facts(&connection, &facts.claim.id).unwrap();
+            assert!(pending
+                .git_operations
+                .iter()
+                .find(|op| op.id == operation.id)
+                .unwrap()
+                .result
+                .is_none());
+            assert_eq!(pending.merge_queue.position, Some(0));
+
+            std::fs::write(wrapper, script).unwrap();
+            assert!(reconcile_pending_git_operations(&connection, &fixture.cli, &pending).unwrap());
+            let recovered =
+                thala_store::facts::load_claim_facts(&connection, &facts.claim.id).unwrap();
+            assert!(matches!(
+                recovered
+                    .git_operations
+                    .iter()
+                    .find(|op| op.id == operation.id)
+                    .unwrap()
+                    .result,
+                Some(thala_domain::git_operation::GitOperationResult::Succeeded {
+                    receipt: None,
+                    ..
+                })
+            ));
+            admit_merged_queue(&connection, &recovered, &fixture.cli).unwrap();
+            let merged =
+                thala_store::facts::load_claim_facts(&connection, &facts.claim.id).unwrap();
+            assert_eq!(merged.merge_queue.position, None);
+            let seq = next_facts_seq(&connection).unwrap();
+            admit_merged_queue(&connection, &recovered, &fixture.cli).unwrap();
+            assert!(!reconcile_pending_git_operations(&connection, &fixture.cli, &merged).unwrap());
+            assert_eq!(
+                next_facts_seq(&connection).unwrap(),
+                seq,
+                "HeadMerged occurs once"
+            );
+            assert_eq!(
+                fixture.cli.resolve_ref("refs/heads/main").unwrap(),
+                Some(intent.planned_commit)
+            );
+            let calls = std::fs::read_to_string(trace).unwrap();
+            assert_eq!(
+                calls
+                    .lines()
+                    .filter(|line| line.contains("update-ref --no-deref refs/heads/main "))
+                    .count(),
+                1,
+                "recovery must not repeat the successful CAS"
+            );
+        }
+    }
+
     // F-MQ12: both normal derivation and observation of an executed-but-unrecorded form
     // used to write merge-tree objects while ReleaseSwitch was open.
     #[cfg(unix)]
@@ -3832,9 +3923,15 @@ mod tests {
                 .is_empty());
             crate::gates::set_gate(&connection, "ReleaseSwitch", false).unwrap();
             crate::gates::set_gate(&connection, "Drain", true).unwrap();
+            let before_cleanup = unix_now();
+            let mut cleanup_report = Vec::new();
             if interrupt_bookkeeping {
                 connection.execute_batch("CREATE TRIGGER stop_existing_recycle BEFORE UPDATE OF recycled_seq ON ship_refs BEGIN SELECT RAISE(ABORT, 'crash after delete'); END;").unwrap();
-                crate::worktree::worktree_reconcile(&config, &connection, 101);
+                cleanup_report.extend(crate::worktree::worktree_reconcile(
+                    &config,
+                    &connection,
+                    101,
+                ));
                 assert!(fixture.cli.resolve_ref(&reference).unwrap().is_none());
                 assert!(
                     fixture.cli.resolve_ref(&unknown).unwrap().is_none(),
@@ -3850,9 +3947,35 @@ mod tests {
                     .execute_batch("DROP TRIGGER stop_existing_recycle")
                     .unwrap();
             }
-            crate::worktree::worktree_reconcile(&config, &connection, 102);
+            cleanup_report.extend(crate::worktree::worktree_reconcile(
+                &config,
+                &connection,
+                102,
+            ));
             assert!(fixture.cli.resolve_ref(&reference).unwrap().is_none());
             assert!(fixture.cli.resolve_ref(&unknown).unwrap().is_none());
+            // m4-wp9-r9: orphan refs have no candidate FK. Each deletion must instead
+            // appear in cleanup's doctor entries, with its ref and deletion time.
+            let prefix = format!("孤兒 ship ref 已刪除：{unknown}；deleted_unix=");
+            let deletions = cleanup_report
+                .iter()
+                .filter_map(|entry| {
+                    entry.detail.strip_prefix(&prefix).map(|time| {
+                        assert_eq!(
+                            entry.kind,
+                            thala_domain::projection::DoctorKind::TemporaryRefResidual
+                        );
+                        assert_eq!(entry.claim.as_ref(), Some(&facts.claim.id));
+                        time.parse::<u64>().unwrap()
+                    })
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                deletions.len(),
+                1,
+                "each deleted orphan must be reported once"
+            );
+            assert!((before_cleanup..=unix_now()).contains(&deletions[0]));
             let recycled = thala_store::facts::load_ship_refs(&connection, false).unwrap();
             assert_eq!(
                 recycled.len(),

@@ -4570,113 +4570,241 @@ pub fn record_forge_api_response(
         return Err(StoreError::InvalidData("forge API window 不可為 0".into()));
     }
     immediate(connection, |tx| {
-        let start = sqlite_units(request_window_start_unix, "forge request window")?;
-        let now = sqlite_units(now_unix, "forge API response time")?;
-        let window = sqlite_units(window_secs, "forge API window")?;
-        let current_start = (now / window) * window;
-        let row: (i64, i64, Option<i64>, i64, i64, i64) = tx.query_row(
-            "SELECT requests, not_modified, backoff_until_unix, consecutive_failures,
-                        rate_limited, window_start_unix
-                 FROM forge_api_windows WHERE window_start_unix = ?1",
-            [start],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                ))
-            },
-        )?;
-        let carrier: Option<(i64, i64, Option<i64>, i64)> = if current_start == start {
-            None
-        } else {
-            let current = tx
-                .query_row(
-                    "SELECT window_start_unix, requests, backoff_until_unix,
-                            consecutive_failures
-                 FROM forge_api_windows WHERE window_start_unix = ?1",
-                    [current_start],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-                )
-                .optional()?;
-            match current {
-                Some(current) => Some(current),
-                None => tx
-                    .query_row(
-                        "SELECT window_start_unix, requests, backoff_until_unix,
-                                consecutive_failures
-                         FROM forge_api_windows ORDER BY window_start_unix DESC LIMIT 1",
-                        [],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-                    )
-                    .optional()?,
-            }
-        };
-        let (facts_start, facts_requests, facts_backoff, facts_failures) = carrier
-            .as_ref()
-            .map_or((row.5, row.0, row.2, row.3), |carrier| {
-                (carrier.0, carrier.1, carrier.2, carrier.3)
-            });
-        let facts = thala_domain::forge::ExternalApiBudgetFacts {
-            window_start_unix: u64::try_from(facts_start)
-                .map_err(|_| StoreError::InvalidData("forge window start 為負值".into()))?,
-            window_secs,
+        record_forge_api_response_tx(
+            tx,
+            request_window_start_unix,
+            now_unix,
             limit_requests,
-            used_requests: u32::try_from(facts_requests)
-                .map_err(|_| StoreError::InvalidData("forge request count 超出 u32".into()))?,
-            backoff_until_unix: facts_backoff
-                .map(|value| {
-                    u64::try_from(value)
-                        .map_err(|_| StoreError::InvalidData("forge backoff 為負值".into()))
-                })
-                .transpose()?,
-            consecutive_failures: u32::try_from(facts_failures)
-                .map_err(|_| StoreError::InvalidData("forge failure count 超出 u32".into()))?,
+            window_secs,
+            response,
+        )
+    })
+}
+
+/// Commit a forge response as one replay-safe transaction. The request charge is deliberately
+/// excluded: callers must have committed [`reserve_forge_api_request`] before spawning `gh`.
+/// A repeated completion after a process crash is therefore safe even when its deterministic
+/// snapshot id already exists.
+#[allow(clippy::too_many_arguments)]
+pub fn record_forge_response(
+    connection: &rusqlite::Connection,
+    key: &thala_domain::forge::ForgeObjectKey,
+    requested_seq: Seq,
+    request_window_start_unix: u64,
+    completed_unix: u64,
+    limit_requests: u32,
+    window_secs: u64,
+    response: &thala_domain::forge::ForgeResponseKind,
+    etag: Option<&str>,
+    snapshot: Option<&Snapshot>,
+    preserve_cached_snapshot: bool,
+) -> Result<(), StoreError> {
+    if window_secs == 0 {
+        return Err(StoreError::InvalidData("forge API window 不可為 0".into()));
+    }
+    immediate(connection, |tx| {
+        let snapshot_id = if let Some(snapshot) = snapshot {
+            let (kind, freshness) = snapshot_tags(snapshot);
+            let body_digest = match &snapshot.body {
+                SnapshotBody::SkillList(list) => list.list_digest(),
+                body => Digest::of(body),
+            };
+            let inserted = tx.execute(
+                "INSERT OR IGNORE INTO snapshots(snapshot_id, kind, observed_seq, freshness_class, body_json, body_digest)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    snapshot.id.as_ref(),
+                    kind,
+                    sqlite_seq(snapshot.observed_seq)?,
+                    freshness,
+                    json(&snapshot.body)?,
+                    body_digest.to_string(),
+                ],
+            )?;
+            if inserted == 1 {
+                bump_sequence(tx, snapshot.observed_seq)?;
+            }
+            Some(snapshot.id.as_ref())
+        } else {
+            None
         };
-        let next = thala_domain::forge::forge_budget_after(&facts, response, now_unix);
-        let not_modified = row.1
-            + i64::from(matches!(
-                response,
-                thala_domain::forge::ForgeResponseKind::NotModified
-            ));
-        let rate_limited = row.4
-            + i64::from(matches!(
-                response,
-                thala_domain::forge::ForgeResponseKind::Forbidden { .. }
-                    | thala_domain::forge::ForgeResponseKind::TooManyRequests { .. }
-            ));
+
+        record_forge_api_response_tx(
+            tx,
+            request_window_start_unix,
+            completed_unix,
+            limit_requests,
+            window_secs,
+            response,
+        )?;
         tx.execute(
-            "UPDATE forge_api_windows SET not_modified = ?1, rate_limited = ?2,
-               backoff_until_unix = ?3, consecutive_failures = ?4
-             WHERE window_start_unix = ?5",
+            "INSERT INTO forge_etags(object_key, etag, last_response, fetched_unix, snapshot_id)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(object_key) DO UPDATE SET
+               etag = excluded.etag,
+               last_response = excluded.last_response,
+               fetched_unix = excluded.fetched_unix,
+               snapshot_id = CASE WHEN ?6 THEN forge_etags.snapshot_id ELSE excluded.snapshot_id END",
             params![
-                not_modified,
-                rate_limited,
-                next.backoff_until_unix
-                    .map(|value| sqlite_units(value, "forge backoff time"))
-                    .transpose()?,
-                next.consecutive_failures,
-                start,
+                key.0,
+                etag,
+                serde_json::to_string(response)?,
+                sqlite_units(completed_unix, "forge ETag time")?,
+                snapshot_id,
+                preserve_cached_snapshot,
             ],
         )?;
-        if let Some((carrier_start, _, _, _)) = carrier.filter(|carrier| carrier.0 != start) {
+        let can_serve = !matches!(
+            response,
+            thala_domain::forge::ForgeResponseKind::Transport
+                | thala_domain::forge::ForgeResponseKind::Forbidden { .. }
+                | thala_domain::forge::ForgeResponseKind::TooManyRequests { .. }
+        ) && (!matches!(
+            response,
+            thala_domain::forge::ForgeResponseKind::NotModified
+        ) || preserve_cached_snapshot);
+        if can_serve {
             tx.execute(
-                "UPDATE forge_api_windows SET backoff_until_unix = ?1,
-                   consecutive_failures = ?2 WHERE window_start_unix = ?3",
+                "UPDATE forge_refresh_requests SET served_seq = ?1, outcome = ?2
+                 WHERE object_key = ?3 AND requested_seq = ?4 AND served_seq IS NULL",
                 params![
-                    next.backoff_until_unix
-                        .map(|value| sqlite_units(value, "forge backoff time"))
-                        .transpose()?,
-                    next.consecutive_failures,
-                    carrier_start,
+                    sqlite_seq(requested_seq)?,
+                    forge_response_name(response),
+                    key.0,
+                    sqlite_seq(requested_seq)?,
                 ],
             )?;
         }
         Ok(())
     })
+}
+
+fn forge_response_name(response: &thala_domain::forge::ForgeResponseKind) -> &'static str {
+    match response {
+        thala_domain::forge::ForgeResponseKind::Fresh => "fresh",
+        thala_domain::forge::ForgeResponseKind::NotModified => "not_modified",
+        thala_domain::forge::ForgeResponseKind::Forbidden { .. } => "forbidden",
+        thala_domain::forge::ForgeResponseKind::TooManyRequests { .. } => "too_many_requests",
+        thala_domain::forge::ForgeResponseKind::NotFound => "not_found",
+        thala_domain::forge::ForgeResponseKind::Malformed => "malformed",
+        thala_domain::forge::ForgeResponseKind::Transport => "transport",
+    }
+}
+
+fn record_forge_api_response_tx(
+    tx: &Transaction<'_>,
+    request_window_start_unix: u64,
+    now_unix: u64,
+    limit_requests: u32,
+    window_secs: u64,
+    response: &thala_domain::forge::ForgeResponseKind,
+) -> Result<(), StoreError> {
+    let start = sqlite_units(request_window_start_unix, "forge request window")?;
+    let now = sqlite_units(now_unix, "forge API response time")?;
+    let window = sqlite_units(window_secs, "forge API window")?;
+    let current_start = (now / window) * window;
+    let row: (i64, i64, Option<i64>, i64, i64, i64) = tx.query_row(
+        "SELECT requests, not_modified, backoff_until_unix, consecutive_failures,
+                    rate_limited, window_start_unix
+             FROM forge_api_windows WHERE window_start_unix = ?1",
+        [start],
+        |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            ))
+        },
+    )?;
+    let carrier: Option<(i64, i64, Option<i64>, i64)> = if current_start == start {
+        None
+    } else {
+        let current = tx
+            .query_row(
+                "SELECT window_start_unix, requests, backoff_until_unix,
+                        consecutive_failures
+                 FROM forge_api_windows WHERE window_start_unix = ?1",
+                [current_start],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        match current {
+            Some(current) => Some(current),
+            None => tx
+                .query_row(
+                    "SELECT window_start_unix, requests, backoff_until_unix,
+                            consecutive_failures
+                     FROM forge_api_windows ORDER BY window_start_unix DESC LIMIT 1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .optional()?,
+        }
+    };
+    let (facts_start, facts_requests, facts_backoff, facts_failures) = carrier
+        .as_ref()
+        .map_or((row.5, row.0, row.2, row.3), |carrier| {
+            (carrier.0, carrier.1, carrier.2, carrier.3)
+        });
+    let facts = thala_domain::forge::ExternalApiBudgetFacts {
+        window_start_unix: u64::try_from(facts_start)
+            .map_err(|_| StoreError::InvalidData("forge window start 為負值".into()))?,
+        window_secs,
+        limit_requests,
+        used_requests: u32::try_from(facts_requests)
+            .map_err(|_| StoreError::InvalidData("forge request count 超出 u32".into()))?,
+        backoff_until_unix: facts_backoff
+            .map(|value| {
+                u64::try_from(value)
+                    .map_err(|_| StoreError::InvalidData("forge backoff 為負值".into()))
+            })
+            .transpose()?,
+        consecutive_failures: u32::try_from(facts_failures)
+            .map_err(|_| StoreError::InvalidData("forge failure count 超出 u32".into()))?,
+    };
+    let next = thala_domain::forge::forge_budget_after(&facts, response, now_unix);
+    let not_modified = row.1
+        + i64::from(matches!(
+            response,
+            thala_domain::forge::ForgeResponseKind::NotModified
+        ));
+    let rate_limited = row.4
+        + i64::from(matches!(
+            response,
+            thala_domain::forge::ForgeResponseKind::Forbidden { .. }
+                | thala_domain::forge::ForgeResponseKind::TooManyRequests { .. }
+        ));
+    tx.execute(
+        "UPDATE forge_api_windows SET not_modified = ?1, rate_limited = ?2,
+           backoff_until_unix = ?3, consecutive_failures = ?4
+         WHERE window_start_unix = ?5",
+        params![
+            not_modified,
+            rate_limited,
+            next.backoff_until_unix
+                .map(|value| sqlite_units(value, "forge backoff time"))
+                .transpose()?,
+            next.consecutive_failures,
+            start,
+        ],
+    )?;
+    if let Some((carrier_start, _, _, _)) = carrier.filter(|carrier| carrier.0 != start) {
+        tx.execute(
+            "UPDATE forge_api_windows SET backoff_until_unix = ?1,
+               consecutive_failures = ?2 WHERE window_start_unix = ?3",
+            params![
+                next.backoff_until_unix
+                    .map(|value| sqlite_units(value, "forge backoff time"))
+                    .transpose()?,
+                next.consecutive_failures,
+                carrier_start,
+            ],
+        )?;
+    }
+    Ok(())
 }
 
 /// Clear a spawn-pending marker only after the daemon has established that no process started.

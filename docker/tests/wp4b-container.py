@@ -37,9 +37,11 @@ def eventually(check, timeout=120):
             value = check()
             if value:
                 return value
-        except (AssertionError, ValueError, OSError) as error:
+            last = f"check returned {value!r}"
+        except Exception as error:
             last = error
         time.sleep(.2)
+    sys.stderr.write(f"\n[eventually timed out after {timeout}s: {last}]\n")
     raise AssertionError(('timed out', last))
 
 
@@ -272,12 +274,15 @@ class Acceptance:
         self.cli('health')
         (self.host / 'skills/gen-1').mkdir()
         (self.host / 'skills/gen-1/file').write_text('generation')
+        (self.host / 'skills/gen-1/.complete').write_text('ok\n')
         (self.host / 'skills/current').symlink_to('gen-1')
         for command in ['echo changed > /skills/current/file', 'rm /skills/current', 'echo changed > /skills/gen-1/file']:
             result = self.docker('exec', self.container, 'sh', '-c', command, expected=None)
             assert result.returncode != 0, command
         assert (self.host / 'skills/gen-1/file').read_text() == 'generation'
         assert (self.host / 'skills/current').is_symlink()
+        (self.host / 'skills/current').unlink()
+        shutil.rmtree(self.host / 'skills/gen-1')
         print('PASS F-INIT6 health 0/1/2 + actual HEALTHCHECK mapping + read-only skills bind', flush=True)
 
     def credentials(self):
@@ -286,6 +291,43 @@ class Acceptance:
         env = dict(self.env, THALA_CREDENTIAL_SOURCE=str(source.parent))
         parent = self.host / 'creds'
         inode = parent.stat().st_ino
+        seed_quota = (
+            'import json,sqlite3,time,hashlib\n'
+            'c=sqlite3.connect("/state/state.db")\n'
+            'rows=c.execute("SELECT count(*) FROM snapshots WHERE kind=\'quota\' AND json_extract(body_json, \'$.quota.agent_model.harness\')=\'claude\'").fetchone()[0]\n'
+            'if rows == 0:\n'
+            '    now = int(time.time())\n'
+            '    quota = {\n'
+            '        "subscription": "claude",\n'
+            '        "agent_model": {"harness": "claude", "model": "claude-haiku-5-5"},\n'
+            '        "weekly_remaining_pct": None,\n'
+            '        "five_hour_exhausted": False,\n'
+            '        "rate_limited_retry_after_secs": None,\n'
+            '        "credential_ok": False,\n'
+            '        "cli_present": True,\n'
+            '        "observed_unix": now,\n'
+            '        "valid_until_unix": now + 3600,\n'
+            '        "weekly_reset_unix": None,\n'
+            '        "five_hour_reset_unix": None,\n'
+            '        "weekly_observed_unix": None,\n'
+            '        "five_hour_observed_unix": None\n'
+            '    }\n'
+            '    body = {"quota": quota}\n'
+            '    body_json = json.dumps(body, separators=(",", ":"))\n'
+            '    body_digest = hashlib.sha256(body_json.encode()).hexdigest()\n'
+            '    seq = c.execute("SELECT coalesce(max(observed_seq), 0) + 1 FROM snapshots").fetchone()[0]\n'
+            '    id_input = json.dumps(["quota", seq, body], separators=(",", ":"))\n'
+            '    snapshot_id = hashlib.sha256(id_input.encode()).hexdigest()\n'
+            '    c.execute("INSERT INTO snapshots(snapshot_id, kind, observed_seq, freshness_class, body_json, body_digest) VALUES (?, \'quota\', ?, \'resource_race\', ?, ?)", (snapshot_id, seq, body_json, body_digest))\n'
+            '    c.commit()\n'
+        )
+        self.docker('exec', '-i', '-u', '0', self.container, 'python3', '-', data=seed_quota)
+
+        def check_code(data_code):
+            result = self.docker('exec', '-i', '-u', '0', self.container, 'python3', '-', data=data_code, expected=None)
+            assert result.returncode == 0, f"code execution failed (exit {result.returncode}):\nSTDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
+            return True
+
         for nonce in ['first', 'updated']:
             (source / '.credentials.json').write_text(json.dumps({'fixture': nonce}))
             self.ctl('sync-creds', '--harness', 'claude', env=env)
@@ -295,14 +337,14 @@ class Acceptance:
                     'rows=c.execute("SELECT body_json FROM snapshots WHERE kind=\'quota\' ORDER BY observed_seq DESC").fetchall()\n'
                     'record=next(json.loads(r[0])["quota"] for r in rows if json.loads(r[0])["quota"]["agent_model"]["harness"]=="claude")\n'
                     'assert record["credential_ok"]\n')
-            eventually(lambda: self.docker('exec', '-i', '-u', '0', self.container, 'python3', '-', data=code, expected=None).returncode == 0, timeout=45)
+            eventually(lambda: check_code(code), timeout=45)
         self.ctl('sync-creds', '--remove', 'claude', env=env)
         code = ('import pathlib,json,sqlite3\nassert not pathlib.Path("/run/thala/cred/.claude/.credentials.json").exists()\n'
                 'c=sqlite3.connect("file:/state/state.db?mode=ro",uri=True)\n'
                 'rows=c.execute("SELECT body_json FROM snapshots WHERE kind=\'quota\' ORDER BY observed_seq DESC").fetchall()\n'
                 'record=next(json.loads(r[0])["quota"] for r in rows if json.loads(r[0])["quota"]["agent_model"]["harness"]=="claude")\n'
                 'assert not record["credential_ok"]\n')
-        eventually(lambda: self.docker('exec', '-i', '-u', '0', self.container, 'python3', '-', data=code, expected=None).returncode == 0, timeout=45)
+        eventually(lambda: check_code(code), timeout=45)
         assert parent.stat().st_ino == inode
         # Counterexample: replacing the mounted parent pins the container to the old inode.
         old = self.host / 'creds-old'

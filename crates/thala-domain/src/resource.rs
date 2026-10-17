@@ -362,9 +362,14 @@ pub fn fallback_trace(
                     trace.skipped.push(FallbackSkipRecord {
                         agent_model: agent_model.clone(),
                         subscription: subscription.subscription.clone(),
+                        reset_unix: match decision {
+                            AvailabilityDecision::TemporarilyUnavailable => {
+                                subscription.five_hour_reset_unix
+                            }
+                            _ => subscription.weekly_reset_unix,
+                        },
                         decision,
                         effective_weekly_remaining_pct: subscription.weekly_remaining_pct,
-                        reset_unix: subscription.weekly_reset_unix,
                     });
                     return trace;
                 }
@@ -375,9 +380,14 @@ pub fn fallback_trace(
             trace.skipped.push(FallbackSkipRecord {
                 agent_model: agent_model.clone(),
                 subscription: subscription.subscription.clone(),
+                reset_unix: match decision {
+                    AvailabilityDecision::TemporarilyUnavailable => {
+                        subscription.five_hour_reset_unix
+                    }
+                    _ => subscription.weekly_reset_unix,
+                },
                 decision,
                 effective_weekly_remaining_pct: subscription.weekly_remaining_pct,
-                reset_unix: subscription.weekly_reset_unix,
             });
         } else {
             // M1 derivation treats an absent snapshot as available; this trace must match it.

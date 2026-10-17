@@ -1209,6 +1209,12 @@ pub(crate) fn load_claim_facts_with_runtime_in_transaction(
     }
     facts.resources.running_jobs_per_subscription = per_subscription;
     facts.resources.subscriptions = load_runtime_subscriptions(connection, now_unix)?;
+    // pi discovery remains visible to monitor/capability consumers, but cannot authorize
+    // a paid dispatch through M1's alternative-subscription branch.
+    facts
+        .resources
+        .subscriptions
+        .retain(|availability| availability.agent_model.harness != "pi");
     Ok(facts)
 }
 

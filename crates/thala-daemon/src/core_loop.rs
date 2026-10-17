@@ -75,6 +75,7 @@ pub fn run_core(
         true,
     )
     .map_err(store_error)?;
+    fallback::ensure_configured_api_budgets(&connection, &config)?;
     let git =
         GitCli::open(&config.repo_dir).map_err(|error| io::Error::other(error.to_string()))?;
 
@@ -7054,6 +7055,98 @@ mod tests {
     }
 
     #[test]
+    fn s17_2_empty_subscription_candidates_enter_api_lane_with_guards_after_pi_discovery() {
+        use thala_domain::agent::SkillSupport;
+        use thala_domain::authorization::ApiFallback;
+        for (policy, limit, allowed) in [
+            (ApiFallback::Forbidden, 1000, false),
+            (ApiFallback::AllowedAfterSubscriptions, 0, false),
+            (ApiFallback::AllowedAfterSubscriptions, 1000, true),
+        ] {
+            let (connection, persisted, config, pi) = core_api_fixture("pi-discovery", 100, limit);
+            let codex = thala_testkit::builders::builder_model();
+            let discoveries = [
+                (HarnessKind::Codex, codex.clone(), LoginState::LoggedOut),
+                (
+                    HarnessKind::Pi,
+                    pi.agent_model.clone(),
+                    LoginState::LoggedIn,
+                ),
+            ]
+            .into_iter()
+            .map(|(harness, model, login)| DiscoveryRecord {
+                harness,
+                cli_present: true,
+                version: Some("fixture".into()),
+                available_models: vec![model.model],
+                login,
+                quota_readable: false,
+                skill_support: SkillSupport::Unknown,
+                signals: BTreeSet::new(),
+                observed_unix: 1000,
+                login_failure_valid_until_unix: None,
+            })
+            .collect();
+            thala_store::write::persist_discovery_batch(
+                &connection,
+                &SnapshotBody::AgentCapability {
+                    available: vec![codex.clone(), pi.agent_model.clone()],
+                    discovered: discoveries,
+                },
+                None,
+                1000,
+            )
+            .unwrap();
+            let mut facts = load_claim_facts_for_tick(
+                &connection,
+                &persisted.claim.id,
+                "runtime",
+                1001,
+                &config,
+            )
+            .unwrap();
+            facts.authorization.allowed_agent_models = vec![codex, pi.agent_model.clone()];
+            facts.authorization.api_fallback = policy;
+            assert!(facts
+                .resources
+                .subscriptions
+                .iter()
+                .all(|sub| sub.agent_model.harness != "pi"));
+            let (discovered, _) =
+                thala_store::facts::load_runtime_agent_observations(&connection).unwrap();
+            assert!(discovered
+                .iter()
+                .any(|record| record.harness == HarnessKind::Pi));
+            assert!(thala_store::facts::load_runtime_status(&connection, 1001)
+                .unwrap()
+                .agents
+                .iter()
+                .any(|agent| agent
+                    .discovery
+                    .as_ref()
+                    .is_some_and(|record| record.harness == HarnessKind::Pi)));
+            let git = thala_testkit::builders::facts_git_for_test(&facts);
+            let Derivation::Continue(step) =
+                thala_domain::next_step::derive_next_step(&facts, &git, &DeterministicFallback)
+            else {
+                panic!("open claim")
+            };
+            let ready: Vec<_> = step
+                .actions()
+                .iter()
+                .filter_map(|action| match action {
+                    NextAction::ReadyJob(ready) => Some(ready),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(!ready.is_empty(), allowed, "{policy:?}: {step:?}");
+            for ready in ready {
+                assert_eq!(ready.agent_model, pi.agent_model);
+            }
+        }
+    }
+
+    #[test]
     fn s17_2_rpm_tpm_waits_not_pi_dispatch_and_claim_diagnostic() {
         use thala_domain::authorization::ApiFallback;
         let (connection, persisted, config, pi) = core_api_fixture("rpm-wait", 100, 1000);
@@ -7127,6 +7220,97 @@ mod tests {
             panic!("{reply:?}")
         };
         assert_eq!(status.claims[0].fallback.as_ref(), Some(trace));
+    }
+
+    #[test]
+    fn s17_1_five_hour_reset_survives_derivation_dispatch_status_and_inspect() {
+        use thala_domain::projection::{InspectTarget, InspectView, MonitorQuery, MonitorReply};
+        for weekly_reset in [Some(700000), None] {
+            let (connection, persisted, config, pi) =
+                core_api_fixture("five-hour-trace", 100, 1000);
+            let mut facts = load_claim_facts_for_tick(
+                &connection,
+                &persisted.claim.id,
+                "runtime",
+                1000,
+                &config,
+            )
+            .unwrap();
+            let codex = thala_testkit::builders::builder_model();
+            facts.authorization.allowed_agent_models = vec![codex.clone(), pi.agent_model];
+            facts.authorization.api_fallback =
+                thala_domain::authorization::ApiFallback::AllowedAfterSubscriptions;
+            let mut quota = unavailable(&codex.harness, &codex.model);
+            quota.credential_ok = true;
+            quota.weekly_remaining_pct = Some(65);
+            quota.five_hour_exhausted = true;
+            quota.weekly_reset_unix = weekly_reset;
+            quota.five_hour_reset_unix = Some(10000);
+            facts.resources.subscriptions = vec![quota];
+            let git = thala_testkit::builders::facts_git_for_test(&facts);
+            let Derivation::Continue(step) =
+                thala_domain::next_step::derive_next_step(&facts, &git, &DeterministicFallback)
+            else {
+                panic!("open claim")
+            };
+            let ready = step
+                .actions()
+                .iter()
+                .find_map(|action| match action {
+                    NextAction::ReadyJob(ready) => Some(ready),
+                    _ => None,
+                })
+                .unwrap();
+            let trace = &step.selection_traces[&ready.stage];
+            assert_eq!(trace.skipped[0].reset_unix, Some(10000));
+            let view =
+                thala_domain::projection::derived_view_for(&step, &facts, &facts.workflow, 1000);
+            dispatch_ready_with_trace(
+                &connection,
+                &config,
+                &facts,
+                ready,
+                1000,
+                Some(trace),
+                Some(&view),
+            )
+            .unwrap();
+            let job = thala_store::facts::load_jobs(&connection, &facts.claim.id)
+                .unwrap()
+                .remove(0);
+            let root = tempfile::tempdir().unwrap();
+            let status = crate::monitor::server::query(
+                &connection,
+                &MonitorQuery::Status {
+                    claim: Some(facts.claim.id.clone()),
+                },
+                root.path(),
+                root.path(),
+            );
+            let MonitorReply::Status(status) = status else {
+                panic!("{status:?}")
+            };
+            assert_eq!(
+                status.claims[0].fallback.as_ref().unwrap().skipped[0].reset_unix,
+                Some(10000)
+            );
+            let inspect = crate::monitor::server::query(
+                &connection,
+                &MonitorQuery::Inspect {
+                    claim: job.claim,
+                    target: InspectTarget::Job(job.r#ref),
+                },
+                root.path(),
+                root.path(),
+            );
+            let MonitorReply::Inspect(InspectView::Job {
+                trace: Some(trace), ..
+            }) = inspect
+            else {
+                panic!("{inspect:?}")
+            };
+            assert_eq!(trace.skipped[0].reset_unix, Some(10000));
+        }
     }
 
     #[test]

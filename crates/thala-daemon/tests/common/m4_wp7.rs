@@ -238,6 +238,29 @@ fn collect(connection: &Connection, config: &DaemonConfig, job: &Job, now: u64) 
 }
 
 #[test]
+fn s17_2_optional_rollout_read_failure_never_prevents_collection() {
+    let (root, connection, config, job, launch) = fixture("codex");
+    let dir = root.path().join("job-wp7-collect@1");
+    fs::write(dir.join("stdout.log"), b"{\"type\":\"thread.started\",\"thread_id\":\"bound\"}\n").unwrap();
+    fs::create_dir_all(Path::new(&launch.job_home).join(".codex")).unwrap();
+    // An unavailable optional source must not strand terminal collection and reservations.
+    std::os::unix::fs::symlink(root.path().join("missing"), Path::new(&launch.job_home).join(".codex/sessions")).unwrap();
+    collect(&connection, &config, &job, 3000);
+    assert_eq!(connection.query_row("SELECT count(*) FROM subscription_reservations WHERE released_seq IS NULL", [], |row| row.get::<_, i64>(0)).unwrap(), 0);
+    assert_eq!(connection.query_row("SELECT count(*) FROM job_usage", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+}
+
+fn forward_wrapper_quota(dir: &Path, launch: &LaunchRecord, launched: u64) {
+    let terminal = TerminalRecord {
+        format_version: 1, job: launch.job.clone(), runtime_instance_id: launch.runtime_instance_id.clone(), nonce: launch.nonce.clone(),
+        exit_code: Some(0), timed_out: false, stragglers_killed: 0, rate_limit_retry_after_secs: None,
+        quota_windows: rollout_quota_windows(dir, launch, launched), observed_agent_model: Some(launch.agent_model.clone()), payload: None,
+        failure_markers: BTreeSet::new(), used_skills: vec![], skill_usage_reported: false, skills_after: vec![], build_location: None, workspace_check: None,
+    };
+    crate::envelope_io::write_json_atomic(dir.join("terminal.json"), &terminal).unwrap();
+}
+
+#[test]
 fn s17_2_real_job_quota_event_updates_snapshot_from_thread_rollout() {
     let (root, connection, config, job, launch) = fixture("codex");
     let dir = root.path().join("job-wp7-collect@1");
@@ -256,6 +279,7 @@ fn s17_2_real_job_quota_event_updates_snapshot_from_thread_rollout() {
         serde_json::to_vec(&event).unwrap(),
     )
     .unwrap();
+    forward_wrapper_quota(&dir, &launch, 1000);
     collect(&connection, &config, &job, 1792022410);
     let (_, quotas) = thala_store::facts::load_runtime_agent_observations(&connection).unwrap();
     let quota = quotas
@@ -339,6 +363,8 @@ fn s17_2_two_jobs_reverse_harvest_does_not_replace_newer_quota() {
         .unwrap();
         fs::write(sessions.join(format!("rollout-fixture-{id}.jsonl")),serde_json::to_vec(&serde_json::json!({"timestamp":time,"type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":used,"window_minutes":10080,"resets_at":100000},"secondary":null}}})).unwrap()).unwrap();
     }
+    forward_wrapper_quota(&root.path().join("job-wp7-collect@1"), &launch, 1000);
+    forward_wrapper_quota(&root.path().join("job-wp7-second@1"), &second_launch, 2000);
     collect(&connection, &config, &second, 3000);
     collect(&connection, &config, &job, 4000);
     let (_, quotas) = thala_store::facts::load_runtime_agent_observations(&connection).unwrap();
@@ -536,4 +562,77 @@ fn s12_settle_overrun_long_stdout_harvest_and_inspect_real_rows() {
         )
         .unwrap();
     assert_eq!(quotas, 0);
+}
+
+#[test]
+fn s17_2_claude_concurrent_jobs_reverse_harvest_without_timestamps() {
+    let (root, connection, config, job, launch) = fixture("claude");
+    let mut second = job.clone();
+    second.r#ref.job = JobId::from("wp7-second");
+    second.stage = thala_domain::ids::StageId::from("parallel-review");
+    second.reservation = ReservationId::from("wp7-second-reservation");
+    let mut second_envelope = second.last_runtime_envelope.clone().unwrap();
+    second_envelope.nonce = "second-nonce".into();
+    second.state = JobState::Launched(second_envelope.clone());
+    second.last_runtime_envelope = Some(second_envelope.clone());
+    let mut ready = second.clone();
+    ready.state = JobState::Ready;
+    ready.last_runtime_envelope = None;
+    let entry = |kind| LedgerEntry {
+        id: LedgerEntryId::from(format!("second-{kind:?}")),
+        budget: BudgetId::from("wp7-claim-budget"),
+        reservation: second.reservation.clone(),
+        kind,
+        amount: Units(1),
+        job: None,
+        settlement_key: None,
+        seq: Seq(0),
+    };
+    assert_eq!(
+        write::dispatch_job(
+            &connection,
+            &DispatchRecord {
+                job: ready,
+                estimate: entry(LedgerKind::Estimate),
+                reserve: entry(LedgerKind::Reserve)
+            },
+            8,
+            2000
+        )
+        .unwrap(),
+        write::DispatchOutcome::Dispatched
+    );
+    assert!(write::begin_launch(&connection, &second.r#ref, JobIsolation::UidSeparated).unwrap());
+    write::launch_job(&connection, &second.r#ref, &second_envelope, 2000).unwrap();
+    write::record_process_tree_exit(&connection, &second.r#ref, "wp7-runtime", "tree_exited")
+        .unwrap();
+    let dir = root.path().join("job-wp7-second@1");
+    fs::create_dir_all(&dir).unwrap();
+    let mut second_launch = launch.clone();
+    second_launch.job = second.r#ref.clone();
+    second_launch.stage = second.stage.clone();
+    second_launch.nonce = second_envelope.nonce.clone();
+    let mut runtime: RuntimeRecord =
+        crate::envelope_io::read_json(root.path().join("job-wp7-collect@1/runtime.json")).unwrap();
+    runtime.job = second.r#ref.clone();
+    runtime.launched_unix = 2000;
+    runtime.envelope = second_envelope;
+    crate::envelope_io::write_json_atomic(dir.join("launch.json"), &second_launch).unwrap();
+    crate::envelope_io::write_json_atomic(dir.join("runtime.json"), &runtime).unwrap();
+    for (dir, used) in [(root.path().join("job-wp7-collect@1"), 0.95), (dir, 0.35)] {
+        let samples: serde_json::Value = serde_json::from_str(include_str!("../fixtures/m4_wp7/claude-stream-samples.json")).unwrap();
+        let mut event = samples["events"][0]["event"].clone();
+        event["rate_limit_info"]["unifiedWindows"]["seven_day"]["utilization"] = used.into();
+        event["rate_limit_info"]["unifiedWindows"]["seven_day"]["resetsAt"] = 100000.into();
+        fs::write(dir.join("stdout.log"), serde_json::to_vec(&event).unwrap()).unwrap();
+    }
+    collect(&connection, &config, &second, 3000);
+    collect(&connection, &config, &job, 4000);
+    let (_, quotas) = thala_store::facts::load_runtime_agent_observations(&connection).unwrap();
+    let quota = quotas
+        .iter()
+        .find(|quota| quota.agent_model == job.agent_model)
+        .unwrap();
+    assert_eq!(quota.weekly_remaining_pct, Some(5));
+    assert_eq!(quota.weekly_observed_unix, Some(2000));
 }

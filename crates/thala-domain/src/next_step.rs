@@ -2245,9 +2245,14 @@ fn selection_traces_for(
                     trace.skipped.push(crate::resource::FallbackSkipRecord {
                         agent_model: model.clone(),
                         subscription: subscription.subscription.clone(),
+                        reset_unix: match decision {
+                            AvailabilityDecision::TemporarilyUnavailable => {
+                                subscription.five_hour_reset_unix
+                            }
+                            _ => subscription.weekly_reset_unix,
+                        },
                         decision,
                         effective_weekly_remaining_pct: subscription.weekly_remaining_pct,
-                        reset_unix: subscription.weekly_reset_unix,
                     });
                 }
                 if waiting || (trace.selected.is_none() && chosen == Some(&model) && available) {

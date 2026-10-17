@@ -435,6 +435,7 @@ fn run_daemon() -> io::Result<()> {
         thread::Builder::new()
             .name("thala-monitor".to_owned())
             .spawn(move || {
+                thala_daemon::monitor::m4::api_budget::configure(&monitor_config);
                 thala_daemon::monitor::server::serve(
                     &monitor_config.paths.monitor_endpoint,
                     &monitor_config.paths.state_db,

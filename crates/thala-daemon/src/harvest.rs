@@ -281,7 +281,13 @@ fn harvest_job(
     )?;
     let planner_plan = planner_plan_output(&facts, job, &result);
     let (settle, release) = settlement_entries(connection, job)?;
-    let stdout = read_job_output(&runtime_dir, &launch, runtime.launched_unix)?;
+    // Core must never traverse job HOME (0700, owned by a different UID).
+    // Optional telemetry errors must not hold terminal collection or settlement hostage.
+    let stdout = compact_job_events(&runtime_dir.join("stdout.log"), runtime.launched_unix)
+        .unwrap_or_else(|error| {
+            eprintln!("job usage 觀測無法讀取：{error}");
+            Vec::new()
+        });
     let usage = usage_from_stdout(
         &job.agent_model.harness,
         &job.r#ref,
@@ -296,6 +302,7 @@ fn harvest_job(
         now,
         &stdout,
         config.weekly_quota_ttl_secs,
+        runtime.launched_unix,
     );
     let capability = matches!(launch.kind, thala_domain::job::LaunchKind::Harness)
         .then(|| {
@@ -1259,6 +1266,8 @@ fn select_surfaces(
 }
 
 struct StdoutQuota<'a> {
+    launched_unix: u64,
+    rollout: &'a [QuotaWindowRecord],
     harness: &'a str,
     stdout: &'a [u8],
     outcome: &'a JobOutcome,
@@ -1268,6 +1277,7 @@ struct StdoutQuota<'a> {
     retry_after_secs: Option<u64>,
 }
 
+#[allow(clippy::too_many_arguments)] // Collection time and launch lower bound have different semantics.
 fn quota_after_job(
     facts: &thala_domain::facts::ClaimFacts,
     launch: &thala_domain::job::LaunchRecord,
@@ -1276,6 +1286,7 @@ fn quota_after_job(
     now: u64,
     stdout: &[u8],
     weekly_ttl_secs: u64,
+    launched_unix: u64,
 ) -> Option<SubscriptionAvailability> {
     if !matches!(launch.kind, thala_domain::job::LaunchKind::Harness) {
         return None;
@@ -1308,6 +1319,8 @@ fn quota_after_job(
             now,
             weekly_ttl_secs,
             retry_after_secs: terminal.and_then(|record| record.rate_limit_retry_after_secs),
+            launched_unix,
+            rollout: terminal.map_or(&[], |record| record.quota_windows.as_slice()),
         },
     )
 }
@@ -1319,20 +1332,70 @@ fn quota_snapshot_after_stdout(
     if observation.harness == "pi" {
         return None;
     }
-    let windows =
-        quota_windows_from_stdout(observation.harness, observation.stdout, observation.now);
-    let has_window = windows.iter().any(|window| window.used_pct.is_some());
-    // 沒有新窗時不要 merge：載入路徑會依 TTL 過期，收取當下不該把尚未到期的觀測清掉。
-    let base = if has_window {
+    let mut base = if observation.rollout.is_empty() {
+        previous.clone()
+    } else {
         merge_quota_windows(
             previous,
-            &windows,
+            observation.rollout,
             observation.now,
             observation.weekly_ttl_secs,
         )
-    } else {
-        previous.clone()
     };
+    let mut has_window = !observation.rollout.is_empty();
+    for value in json_values(observation.stdout) {
+        let reliable = event_time(&value).is_some();
+        for mut window in
+            quota_windows_from_event(observation.harness, &value, observation.launched_unix)
+        {
+            if window.used_pct.is_none() {
+                continue;
+            }
+            has_window = true;
+            if !reliable {
+                // No event clock: a concurrent job's launch time cannot order observations.
+                // Until the current reset/expiry, only deplete and retain its expiry anchor.
+                let current =
+                    merge_quota_windows(&base, &[], observation.now, observation.weekly_ttl_secs);
+                let (used, reset, observed) = match window.window {
+                    QuotaWindowKind::Weekly => (
+                        current.weekly_remaining_pct.map(|pct| 100 - pct),
+                        current.weekly_reset_unix,
+                        current.weekly_observed_unix,
+                    ),
+                    QuotaWindowKind::FiveHour => (
+                        current
+                            .five_hour_observed_unix
+                            .filter(|_| {
+                                current
+                                    .five_hour_reset_unix
+                                    .map_or(true, |reset| reset > observation.now)
+                            })
+                            .map(|_| if current.five_hour_exhausted { 100 } else { 0 }),
+                        current.five_hour_reset_unix,
+                        current.five_hour_observed_unix,
+                    ),
+                };
+                if let Some(used) = used {
+                    if window
+                        .resets_at_unix
+                        .is_some_and(|reset| reset <= observation.now)
+                    {
+                        continue;
+                    }
+                    window.used_pct = Some(used.max(window.used_pct.unwrap()));
+                    window.resets_at_unix = reset;
+                    window.observed_unix = observed.unwrap_or(window.observed_unix);
+                }
+            }
+            base = merge_quota_windows(
+                &base,
+                &[window],
+                observation.now,
+                observation.weekly_ttl_secs,
+            );
+        }
+    }
     match quota_from_observation(
         &base,
         observation.outcome,
@@ -1354,12 +1417,9 @@ fn read_job_stdout(runtime_dir: &Path) -> Vec<u8> {
 // Only bounded, relevant observations survive; the total log length is unrestricted.
 fn compact_job_events(path: &Path, fallback_time: u64) -> io::Result<Vec<u8>> {
     let mut retained = BTreeMap::<String, (u64, serde_json::Value)>::new();
-    stream_job_events(path, |mut value| {
+    stream_job_events(path, |value| {
         if !value.is_object() {
             return;
-        }
-        if event_time(&value).is_none() {
-            value["timestamp"] = fallback_time.into();
         }
         let time = event_time(&value).unwrap_or(fallback_time);
         for harness in ["codex", "claude", "pi"] {
@@ -1375,9 +1435,17 @@ fn compact_job_events(path: &Path, fallback_time: u64) -> io::Result<Vec<u8>> {
                 retained.insert(format!("usage:{harness}"), (time, value.clone()));
             }
             for window in quota_windows_from_event(harness, &value, fallback_time) {
-                let key = format!("{harness}:{:?}", window.window);
-                if retained.get(&key).map_or(true, |(old, _)| time >= *old) {
-                    retained.insert(key, (time, value.clone()));
+                // Preserve the strongest untimed observation separately from timed events.
+                // Launch time is a lower bound, not an event ordering key.
+                let reliable = event_time(&value).is_some();
+                let key = format!("{harness}:{:?}:{reliable}", window.window);
+                let rank = if reliable {
+                    time
+                } else {
+                    u64::from(window.used_pct.unwrap_or(0))
+                };
+                if retained.get(&key).map_or(true, |(old, _)| rank >= *old) {
+                    retained.insert(key, (rank, value.clone()));
                 }
             }
         }
@@ -1403,6 +1471,31 @@ fn compact_job_events(path: &Path, fallback_time: u64) -> io::Result<Vec<u8>> {
         bytes.push(b'\n');
     }
     Ok(bytes)
+}
+
+/// Called only by the wrapper while it still has job HOME access.
+/// No transcript, identity, or credential bytes cross into the terminal observation.
+pub(crate) fn rollout_quota_windows(
+    runtime_dir: &Path,
+    launch: &thala_domain::job::LaunchRecord,
+    launched_unix: u64,
+) -> Vec<QuotaWindowRecord> {
+    if launch.agent_model.harness != "codex"
+        || !matches!(launch.kind, thala_domain::job::LaunchKind::Harness)
+    {
+        return Vec::new();
+    }
+    match read_job_output(runtime_dir, launch, launched_unix) {
+        Ok(bytes) => json_values(&bytes)
+            .iter()
+            .filter(|event| event_time(event).is_some())
+            .flat_map(|event| quota_windows_from_event("codex", event, launched_unix))
+            .collect(),
+        Err(error) => {
+            eprintln!("rollout quota 觀測無法讀取：{error}");
+            Vec::new()
+        }
+    }
 }
 
 fn read_job_output(
@@ -1667,6 +1760,7 @@ fn utc_timestamp(text: &str) -> Option<u64> {
     Some(days * 86400 + time[0] * 3600 + time[1] * 60 + time[2])
 }
 
+#[cfg(test)]
 fn quota_windows_from_stdout(
     harness: &str,
     bytes: &[u8],
@@ -2456,6 +2550,7 @@ mod tests {
             timed_out: false,
             stragglers_killed: 0,
             rate_limit_retry_after_secs: None,
+            quota_windows: Vec::new(),
             observed_agent_model: None,
             payload: None,
             failure_markers: BTreeSet::new(),
@@ -2735,6 +2830,7 @@ mod tests {
             timed_out: false,
             stragglers_killed: 0,
             rate_limit_retry_after_secs: None,
+            quota_windows: Vec::new(),
             observed_agent_model: Some(model.clone()),
             payload: Some(serde_json::Value::Null),
             failure_markers: BTreeSet::new(),
@@ -3023,6 +3119,8 @@ mod tests {
         now: u64,
     ) -> StdoutQuota<'a> {
         StdoutQuota {
+            launched_unix: now,
+            rollout: &[],
             harness,
             stdout,
             outcome,
@@ -3230,6 +3328,77 @@ mod tests {
         assert_eq!(
             expired.weekly_remaining_pct, None,
             "late harvest cannot renew TTL"
+        );
+    }
+
+    #[test]
+    fn s17_2_claude_untimed_reverse_observations_never_raise_remaining_or_extend_ttl() {
+        let outcome = JobOutcome::Completed {
+            payload: serde_json::json!({}),
+        };
+        let markers = BTreeSet::new();
+        // Job A started at 1000, job B at 2000; B is collected first.
+        let event = |used, five| {
+            serde_json::to_vec(&serde_json::json!({
+                "type":"rate_limit_event", "rate_limit_info":{"unifiedWindows":{
+                    "seven_day":{"utilization":used,"resetsAt":100000},
+                    "five_hour":{"utilization":five,"resetsAt":10000}
+                }}
+            }))
+            .unwrap()
+        };
+        let b = event(0.35, 0.2);
+        let previous = quota_snapshot_after_stdout(
+            &quota_base("claude"),
+            &observe("claude", &b, &outcome, &markers, 2000),
+        )
+        .unwrap();
+        let a = event(0.95, 1.0);
+        let updated = quota_snapshot_after_stdout(
+            &previous,
+            &observe("claude", &a, &outcome, &markers, 1000),
+        )
+        .unwrap_or(previous);
+        assert_eq!(updated.weekly_remaining_pct, Some(5));
+        assert!(updated.five_hour_exhausted);
+        let later = event(0.1, 0.0);
+        let still = quota_snapshot_after_stdout(
+            &updated,
+            &observe("claude", &later, &outcome, &markers, 4000),
+        )
+        .unwrap_or(updated);
+        assert_eq!(still.weekly_remaining_pct, Some(5));
+        assert!(still.five_hour_exhausted);
+        assert_eq!(still.weekly_reset_unix, Some(100000));
+        assert_eq!(still.five_hour_reset_unix, Some(10000));
+        assert!(still.weekly_observed_unix.unwrap() <= 2000);
+        let at_reset = merge_quota_windows(&still, &[], 100000, 21600);
+        assert_eq!(at_reset.weekly_remaining_pct, None);
+        assert!(!at_reset.five_hour_exhausted);
+    }
+
+    #[test]
+    fn s17_2_claude_untimed_observation_keeps_existing_ttl_anchor() {
+        let outcome = JobOutcome::Completed {
+            payload: serde_json::json!({}),
+        };
+        let markers = BTreeSet::new();
+        let event = br#"{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"seven_day":{"utilization":0.35,"resetsAt":100000}}}}"#;
+        let previous = quota_snapshot_after_stdout(
+            &quota_base("claude"),
+            &observe("claude", event, &outcome, &markers, 1000),
+        )
+        .unwrap();
+        let later = quota_snapshot_after_stdout(
+            &previous,
+            &observe("claude", event, &outcome, &markers, 2000),
+        )
+        .unwrap_or(previous);
+        assert_eq!(later.weekly_observed_unix, Some(1000));
+        assert_eq!(later.valid_until_unix, Some(22600));
+        assert_eq!(
+            merge_quota_windows(&later, &[], 22600, 21600).weekly_remaining_pct,
+            None
         );
     }
 

@@ -659,6 +659,9 @@ pub struct TerminalRecord {
     pub stragglers_killed: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_limit_retry_after_secs: Option<u64>,
+    /// Sanitized rollout quota observations collected by the job UID (M4 WP7 adv2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quota_windows: Vec<crate::resource::QuotaWindowRecord>,
     pub observed_agent_model: Option<AgentModel>,
     pub payload: Option<serde_json::Value>,
     pub failure_markers: BTreeSet<crate::agent::FailureMarker>,

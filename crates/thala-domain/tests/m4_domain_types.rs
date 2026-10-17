@@ -759,6 +759,27 @@ fn fallback_trace_treats_missing_snapshots_as_available_and_waiting_as_a_stop() 
     assert!(!trace.entered_api);
 }
 
+#[test]
+fn s17_1_fallback_trace_five_hour_reset_is_the_blocking_window() {
+    for weekly_reset in [Some(700000), None] {
+        let mut sub = subscription("five-hour", Some(65));
+        sub.five_hour_exhausted = true;
+        sub.weekly_reset_unix = weekly_reset;
+        sub.five_hour_reset_unix = Some(10000);
+        let trace = fallback_trace(
+            &[sub.agent_model.clone(), model("pi", "primary")],
+            &resources(vec![sub], 500),
+            ApiFallback::AllowedAfterSubscriptions,
+            Units(100),
+        );
+        assert_eq!(
+            trace.skipped[0].decision,
+            AvailabilityDecision::TemporarilyUnavailable
+        );
+        assert_eq!(trace.skipped[0].reset_unix, Some(10000));
+    }
+}
+
 proptest! {
     #[test]
     fn weekly_reservations_never_increase_the_observed_remaining(

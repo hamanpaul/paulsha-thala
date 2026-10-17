@@ -221,6 +221,232 @@ fn s11_6_linux_uid_mapping_is_applied_when_root() {
         common::TEST_CORE_UID,
         common::TEST_CORE_GID
     ));
+    s17_2_uid_separated_codex_quota_collection();
+}
+
+/// F-Q1 / WP7 adv2: run by the existing sudo UID fixture above. No HOME permission changes.
+#[cfg(target_os = "linux")]
+fn s17_2_uid_separated_codex_quota_collection() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fs;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+    use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, LedgerEntry, LedgerKind, Units};
+    use thala_domain::ids::{BudgetId, LedgerEntryId, ReservationId, Seq};
+    use thala_domain::job::{
+        InputManifest, Job, JobIsolation, JobState, LaunchKind, RuntimeRecord,
+    };
+    use thala_domain::persona::Persona;
+    use thala_store::write::{self, DispatchRecord};
+
+    let runtime = common::TestRuntime::new_root_mode().unwrap();
+    let config = common::daemon_config(&runtime).unwrap();
+    let scenario = runtime.write_scenario(&serde_json::json!({"stdout":"{\"type\":\"thread.started\",\"thread_id\":\"quota-thread\"}\n"})).unwrap();
+    let mut launch = common::launch_record(
+        &runtime,
+        LaunchKind::Harness,
+        vec!["exec".into(), "-m".into(), "gpt-6-luna".into()],
+        runtime
+            .fake_harness_env("codex", &scenario)
+            .unwrap()
+            .into_iter()
+            .collect(),
+        Some((common::TEST_JOB_UID, common::TEST_JOB_GID)),
+    );
+    let facts = thala_testkit::builders::ClaimFactsBuilder::new("wp7-uid-quota").build();
+    let stage = facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .stages
+        .iter()
+        .find(|stage| stage.persona == Persona::Reviewer)
+        .unwrap();
+    let input = InputManifest {
+        skill_list_digest: facts.plan.as_ref().unwrap().skill_list_digest,
+        required_skill_digests: BTreeSet::new(),
+        seed_inputs: BTreeMap::new(),
+        candidate_input: None,
+        ship_candidate_input: None,
+        memory_bundle: None,
+        expected_build: None,
+    };
+    launch.claim = facts.claim.id.clone();
+    launch.stage = stage.id.clone();
+    launch.persona = Persona::Reviewer;
+    launch.stage_contract_digest = stage.contract_digest();
+    launch.input_manifest_digest = input.digest();
+    launch.skill_list_digest = input.skill_list_digest;
+    let job = Job {
+        r#ref: launch.job.clone(),
+        claim: launch.claim.clone(),
+        stage: launch.stage.clone(),
+        persona: launch.persona,
+        agent_model: launch.agent_model.clone(),
+        shell: launch.shell,
+        stage_contract_digest: launch.stage_contract_digest,
+        input,
+        reservation: ReservationId::from("wp7-uid-reservation"),
+        generation: 0,
+        state: JobState::Ready,
+        last_runtime_envelope: None,
+        current: true,
+    };
+    let database = Path::new(&config.paths.state_db).to_path_buf();
+    thala_daemon::platform::unix::run_as_uid(common::TEST_CORE_UID, common::TEST_CORE_GID, || {
+        let connection =
+            thala_store::connection::open_path(&database).map_err(std::io::Error::other)?;
+        thala_testkit::builders::write_claim_facts_fixture(&connection, &facts)
+            .map_err(std::io::Error::other)?;
+        let quota = serde_json::from_value(serde_json::json!({
+            "subscription":"codex", "agent_model":launch.agent_model,
+            "weekly_remaining_pct":null, "five_hour_exhausted":false,
+            "rate_limited_retry_after_secs":null, "credential_ok":true, "cli_present":true
+        }))
+        .unwrap();
+        write::insert_snapshot(
+            &connection,
+            &thala_domain::snapshot::Snapshot::new(
+                thala_domain::snapshot::SnapshotKind::Quota,
+                Seq(1000),
+                thala_domain::snapshot::SnapshotBody::Quota(quota),
+            )
+            .unwrap(),
+        )
+        .map_err(std::io::Error::other)?;
+        let budget = Budget::new(
+            BudgetId::from("wp7-uid-budget"),
+            BudgetScope::Claim,
+            BudgetOwner::Claim(job.claim.clone()),
+            Units(100),
+        )
+        .unwrap();
+        write::insert_budget(&connection, &budget).map_err(std::io::Error::other)?;
+        let entry = |kind| LedgerEntry {
+            id: LedgerEntryId::from(format!("uid-{kind:?}")),
+            budget: budget.id.clone(),
+            reservation: job.reservation.clone(),
+            kind,
+            amount: Units(1),
+            job: None,
+            settlement_key: None,
+            seq: Seq(0),
+        };
+        assert_eq!(
+            write::dispatch_job(
+                &connection,
+                &DispatchRecord {
+                    job: job.clone(),
+                    estimate: entry(LedgerKind::Estimate),
+                    reserve: entry(LedgerKind::Reserve)
+                },
+                8,
+                1000
+            )
+            .unwrap(),
+            write::DispatchOutcome::Dispatched
+        );
+        write::begin_launch(&connection, &job.r#ref, JobIsolation::UidSeparated)
+            .map_err(std::io::Error::other)?;
+        Ok(())
+    })
+    .unwrap();
+    let sessions = Path::new(&launch.job_home).join(".codex/sessions/2026/10/17");
+    fs::create_dir_all(&sessions).unwrap();
+    fs::write(sessions.join("rollout-fixture-quota-thread.jsonl"), br#"{"timestamp":1792022400,"type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":95,"window_minutes":10080,"resets_at":1999999999},"secondary":null}}}"#).unwrap();
+    let home_metadata = fs::metadata(&launch.job_home).unwrap();
+    assert_eq!(home_metadata.uid(), common::TEST_JOB_UID);
+    assert_eq!(home_metadata.mode() & 0o777, 0o700);
+    assert!(!common::access_as_uid(
+        Path::new(&launch.job_home),
+        "-r",
+        common::TEST_CORE_UID,
+        common::TEST_CORE_GID
+    ));
+    let dir = Path::new(&config.paths.runtime_root).join(format!("job-{}@1", job.r#ref.job));
+    let path = common::write_launch(&dir, &launch).unwrap();
+    let terminal = common::run_wrapper(&path, &config).unwrap();
+    assert_eq!(terminal.quota_windows[0].used_pct, Some(95));
+    common::assert_access_as_uid(
+        &dir.join("terminal.json"),
+        "-r",
+        common::TEST_CORE_UID,
+        common::TEST_CORE_GID,
+    );
+    let record: RuntimeRecord =
+        thala_daemon::envelope_io::read_json(dir.join("runtime.json")).unwrap();
+    thala_daemon::platform::unix::run_as_uid(common::TEST_CORE_UID, common::TEST_CORE_GID, || {
+        let connection =
+            thala_store::connection::open_path(&database).map_err(std::io::Error::other)?;
+        write::launch_job(
+            &connection,
+            &job.r#ref,
+            &record.envelope,
+            record.launched_unix,
+        )
+        .map_err(std::io::Error::other)?;
+        write::record_process_tree_exit(
+            &connection,
+            &job.r#ref,
+            &launch.runtime_instance_id,
+            "tree_exited",
+        )
+        .map_err(std::io::Error::other)?;
+        Ok(())
+    })
+    .unwrap();
+    let config_path = runtime.root.path().join("quota-core.json");
+    fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+    fs::set_permissions(&config_path, fs::Permissions::from_mode(0o644)).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_thala-core"));
+    command
+        .args([
+            "--config",
+            config_path.to_str().unwrap(),
+            "--runtime-instance",
+            &launch.runtime_instance_id,
+            "--isolation",
+            "uid_separated",
+        ])
+        .env_clear()
+        .envs(&config.inherited_env)
+        .current_dir(&runtime.repo_dir)
+        .uid(common::TEST_CORE_UID)
+        .gid(common::TEST_CORE_GID)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(
+            fs::File::create(runtime.root.path().join("quota-core.stderr")).unwrap(),
+        ));
+    common::add_git_to_command_path(&mut command);
+    let _core = common::daemon::DaemonProcess::new(
+        command.spawn().unwrap(),
+        Path::new(&config.paths.state_dir),
+    );
+    thala_daemon::platform::unix::run_as_uid(common::TEST_CORE_UID, common::TEST_CORE_GID, || {
+        let connection = thala_store::connection::open_read_only(&database).map_err(std::io::Error::other)?;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let collected: bool = connection.query_row("SELECT terminal_collected FROM jobs WHERE job_id=?1 AND attempt=1", [job.r#ref.job.as_ref()], |row| row.get(0)).unwrap();
+            if collected { break; }
+            assert!(Instant::now() < deadline, "UID-separated Core failed collection");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let quota = thala_store::facts::load_runtime_agent_observations(&connection).unwrap().1;
+        assert!(quota.iter().any(|sub| sub.agent_model == job.agent_model && sub.weekly_remaining_pct == Some(5)));
+        assert!(thala_store::facts::load_job_usage(&connection, &job.r#ref).unwrap().is_some());
+        let released: bool = connection.query_row("SELECT released_seq IS NOT NULL FROM subscription_reservations WHERE job_id=?1 AND attempt=1", [job.r#ref.job.as_ref()], |row| row.get(0)).unwrap();
+        assert!(released);
+        let settled: i64 = connection.query_row("SELECT amount FROM budget_ledger WHERE reservation_id='wp7-uid-reservation' AND kind='settle'", [], |row| row.get(0)).unwrap();
+        assert_eq!(settled, 1);
+        Ok(())
+    }).unwrap();
+    assert_eq!(
+        fs::metadata(&launch.job_home).unwrap().mode() & 0o777,
+        0o700
+    );
 }
 
 #[cfg(unix)]

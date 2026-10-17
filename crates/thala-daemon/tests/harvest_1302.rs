@@ -150,6 +150,7 @@ fn launch_fixture(
         timed_out: false,
         stragglers_killed: 0,
         rate_limit_retry_after_secs: None,
+        quota_windows: Vec::new(),
         observed_agent_model: Some(model),
         payload: Some(serde_json::json!({"findings": []})),
         failure_markers: BTreeSet::new(),

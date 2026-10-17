@@ -28,7 +28,7 @@ struct ConfiguredApiBudget {
 
 static API_BUDGETS: OnceLock<Mutex<BTreeMap<PathBuf, ConfiguredApiBudget>>> = OnceLock::new();
 
-pub(crate) fn configure(config: &crate::config::DaemonConfig) {
+pub fn configure(config: &crate::config::DaemonConfig) {
     let mut configs = API_BUDGETS
         .get_or_init(|| Mutex::new(BTreeMap::new()))
         .lock()

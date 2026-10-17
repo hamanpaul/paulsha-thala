@@ -11,7 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::config::{DaemonConfig, DeploymentKind};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest as _, Sha256};
 use thala_domain::digest::Digest;
 use thala_domain::ids::{BuildId, Seq};
@@ -427,7 +427,14 @@ pub fn restore_database(
                 let payload = serde_json::json!({"backup":backup.file_name().map(|s|s.to_string_lossy()),"backup_sha256":backup_digest,"accept_loss":accept_loss,"current":live.map(|c|serde_json::json!({"schema":c.0,"seq":c.1,"claims":c.2})).unwrap_or_else(||serde_json::json!(if existing {"unreadable"} else {"absent"})),"saved":{"schema":saved.0,"seq":saved.1,"claims":saved.2}});
                 tx.execute("INSERT INTO release_requests(request_seq,kind,payload_json,origin,requested_unix,processed_unix,outcome) VALUES (?1,'manual_restore',?2,?3,?4,?4,'done')",params![seq,payload.to_string(),origin,now()]).map_err(store)?;
             }
-            tx.execute("UPDATE dispatch_gates SET closed_seq=?1 WHERE reason='release_switch' AND closed_seq IS NULL",[seq]).map_err(store)?;
+            write::set_dispatch_gate_tx(
+                &tx,
+                DispatchGateReason::ReleaseSwitch,
+                "restore",
+                "restored_from_backup",
+                false,
+            )
+            .map_err(store)?;
             tx.commit().map_err(store)?;
             connection
                 .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
@@ -919,42 +926,17 @@ pub fn owns_core(connection: &Connection) -> io::Result<bool> {
     Ok(active_promotion(connection)?.is_some_and(|p| p.state != PromotionStateKind::WaitingDrain))
 }
 
-// The store's generic advance entry requires a backup even for HotSwitch. §9.4 permits a
-// same-schema switch without a backup; this daemon-owned entry applies the same domain transition
-// and keeps terminal state, gates, adoption and notification in ONE SQLite transaction.
+/// Persist one promotion event through the store. Terminal gate closes and image adoption
+/// happen in that same transaction.
 fn advance(
     connection: &Connection,
     p: &ReleasePromotionRecord,
     event: PromotionEvent,
     backup_digest: Option<Digest>,
-    image: Option<BuildId>,
 ) -> io::Result<ReleasePromotionRecord> {
-    let (mut next, _) = promotion_next(p, &event);
-    if let Some(digest) = backup_digest {
-        next.backup_sha256 = Some(digest);
-    }
-    let tx = connection.unchecked_transaction().map_err(store)?;
-    tx.execute_batch("PRAGMA defer_foreign_keys=ON;")
-        .map_err(store)?;
-    next.updated_seq = Seq(notify(&tx)? as u64);
-    let tag = serde_json::to_value(next.state).map_err(store)?;
-    let changed=tx.execute("UPDATE release_promotions SET state=?1,backup_path=?2,backup_sha256=coalesce(backup_sha256,?3),reason=?4,updated_seq=?5 WHERE promotion_id=?6 AND state=?7",params![tag.as_str(),next.backup,next.backup_sha256.map(|v|v.to_string()),next.reason,next.updated_seq.0,next.id.0,serde_json::to_value(p.state).map_err(store)?.as_str()]).map_err(store)?;
-    if changed != 1 {
-        return Err(invalid("promotion changed concurrently"));
-    }
-    if matches!(
-        next.state,
-        PromotionStateKind::Healthy | PromotionStateKind::RolledBack | PromotionStateKind::Refused
-    ) {
-        tx.execute("UPDATE dispatch_gates SET closed_seq=?1 WHERE reason='release_switch' AND closed_seq IS NULL",[next.updated_seq.0]).map_err(store)?;
-        if next.state == PromotionStateKind::Healthy {
-            tx.execute("UPDATE dispatch_gates SET closed_seq=?1 WHERE reason='drain' AND closed_seq IS NULL",[next.updated_seq.0]).map_err(store)?;
-            if let Some(image) = image {
-                tx.execute("INSERT INTO image_adoptions(adopted_seq,image_build_id,release_id,promotion_id) VALUES (?1,?2,?3,?4)",params![next.updated_seq.0,image.0.to_string(),next.to.0,next.id.0]).map_err(store)?;
-            }
-        }
-    }
-    tx.commit().map_err(store)?;
+    let (next, _) =
+        write::advance_release_promotion(connection, &p.id, &event, backup_digest.as_ref())
+            .map_err(store)?;
     Ok(next)
 }
 fn create_promotion(
@@ -1100,7 +1082,6 @@ pub fn process_requests(connection: &Connection, config: &DaemonConfig) -> io::R
                                 detail: error.to_string(),
                             },
                             None,
-                            None,
                         )?;
                         return Err(error);
                     }
@@ -1112,7 +1093,6 @@ pub fn process_requests(connection: &Connection, config: &DaemonConfig) -> io::R
                         PromotionEvent::Rehashed {
                             sha256: actual.binary_sha256,
                         },
-                        None,
                         None,
                     )?;
                     return Err(invalid("approved_sha256_mismatch"));
@@ -1154,7 +1134,6 @@ pub fn process_requests(connection: &Connection, config: &DaemonConfig) -> io::R
                         PromotionEvent::CoreUnhealthy {
                             detail: "operator rollback".into(),
                         },
-                        None,
                         None,
                     )?;
                     return Ok(prior.id.0);
@@ -1469,16 +1448,6 @@ struct Health {
     spawned: bool,
 }
 static HEALTH: OnceLock<Mutex<BTreeMap<String, Health>>> = OnceLock::new();
-fn image_for(p: &ReleasePromotionRecord) -> Option<BuildId> {
-    if p.origin != "image-builtin" {
-        return None;
-    }
-    p.id.0
-        .strip_prefix("image-")
-        .and_then(|s| s.get(..64))
-        .and_then(|s| serde_json::from_value::<Digest>(serde_json::Value::String(s.into())).ok())
-        .map(BuildId)
-}
 
 /// One recoverable release step. Connection ownership is explicit so restore cannot retain the
 /// daemon's maintenance shared lock. Returns true while the release supervisor owns Core restart.
@@ -1511,7 +1480,6 @@ pub fn tick(
                         detail: e.to_string(),
                     },
                     None,
-                    None,
                 )?;
                 return Ok(false);
             }
@@ -1522,7 +1490,6 @@ pub fn tick(
             PromotionEvent::Rehashed {
                 sha256: candidate.binary_sha256,
             },
-            None,
             None,
         )?;
         if terminal(p.state) {
@@ -1540,7 +1507,6 @@ pub fn tick(
                 &p,
                 PromotionEvent::CompatEvaluated(verdict.clone()),
                 None,
-                None,
             )?;
         }
         if matches!(
@@ -1548,7 +1514,7 @@ pub fn tick(
             ReleaseCompatVerdict::Refused(_) | ReleaseCompatVerdict::RequiresImageUpgrade(_)
         ) {
             if !terminal(p.state) {
-                advance(c, &p, PromotionEvent::CompatEvaluated(verdict), None, None)?;
+                advance(c, &p, PromotionEvent::CompatEvaluated(verdict), None)?;
             }
             return Ok(false);
         }
@@ -1608,7 +1574,6 @@ pub fn tick(
                         detail: "Backup failed".into(),
                     },
                     None,
-                    None,
                 )?;
                 return Ok(false);
             }
@@ -1622,15 +1587,14 @@ pub fn tick(
                 &p,
                 PromotionEvent::BackupWritten { path: relative },
                 Some(sha256(&backup)?),
-                None,
             )?;
             retain_backups(c, config)?;
             pause("backed_up")?;
         }
-        p = advance(c, &p, PromotionEvent::CurrentSwitched, None, None)?;
+        p = advance(c, &p, PromotionEvent::CurrentSwitched, None)?;
         pause("switched")?;
     } else if p.state == PromotionStateKind::BackedUp {
-        p = advance(c, &p, PromotionEvent::CurrentSwitched, None, None)?;
+        p = advance(c, &p, PromotionEvent::CurrentSwitched, None)?;
     }
     if p.state == PromotionStateKind::Switched {
         let mut all = HEALTH.get_or_init(Default::default).lock().map_err(store)?;
@@ -1644,7 +1608,20 @@ pub fn tick(
             let runtime = fs::read(Path::new(&config.paths.state_dir).join("core-runtime.json"))
                 .ok()
                 .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
-            let target = manifest(config, &p.to)?;
+            let target = match manifest(config, &p.to) {
+                Ok(manifest) => manifest,
+                Err(error) => {
+                    advance(
+                        c,
+                        &p,
+                        PromotionEvent::CoreUnhealthy {
+                            detail: error.to_string(),
+                        },
+                        None,
+                    )?;
+                    return Ok(true);
+                }
+            };
             let live_target = runtime
                 .as_ref()
                 .is_some_and(|r| runtime_matches(r, &target));
@@ -1666,7 +1643,6 @@ pub fn tick(
                         PromotionEvent::CoreUnhealthy {
                             detail: error.to_string(),
                         },
-                        None,
                         None,
                     )?;
                     return Ok(true);
@@ -1693,7 +1669,20 @@ pub fn tick(
         let runtime = fs::read(Path::new(&config.paths.state_dir).join("core-runtime.json"))
             .ok()
             .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
-        let candidate = manifest(config, &p.to)?;
+        let candidate = match manifest(config, &p.to) {
+            Ok(manifest) => manifest,
+            Err(error) => {
+                advance(
+                    c,
+                    &p,
+                    PromotionEvent::CoreUnhealthy {
+                        detail: error.to_string(),
+                    },
+                    None,
+                )?;
+                return Ok(true);
+            }
+        };
         let build_matches = runtime.as_ref().is_some_and(|r| {
             serde_json::from_value::<Option<BuildId>>(r["build"].clone())
                 .ok()
@@ -1715,7 +1704,6 @@ pub fn tick(
                     build: candidate.source_tree,
                 },
                 None,
-                image_for(&p),
             )?;
             return Ok(true);
         }
@@ -1735,7 +1723,6 @@ pub fn tick(
                     }
                     .into(),
                 },
-                None,
                 None,
             )?;
         }
@@ -1781,7 +1768,7 @@ pub fn tick(
                 return Ok(true);
             }
         } else {
-            advance(c, &p, PromotionEvent::RollbackCompleted, None, None)?;
+            advance(c, &p, PromotionEvent::RollbackCompleted, None)?;
         }
         let c = connection
             .as_ref()
@@ -1864,21 +1851,79 @@ fn retain_backups(connection: &Connection, config: &DaemonConfig) -> io::Result<
     Ok(())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum MigrationDecision {
+    AlreadyAtTarget,
+    Migrate,
+}
+
+fn manifest_schema(connection: &Connection, release_id: &str) -> Result<Option<u32>, StoreError> {
+    let raw: Option<String> = connection
+        .query_row(
+            "SELECT manifest_json FROM release_records WHERE release_id=?1",
+            [release_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(StoreError::from)?;
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Ok(None);
+    };
+    Ok(value
+        .get("schema_version")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|version| u32::try_from(version).ok()))
+}
+
+/// Bind `--allow-migration` to this promotion's from/to manifests.
+/// Idempotent open is only legal once the database is already at that promotion's target schema
+/// and this binary's schema is that same target. An upgrade must see the source schema.
 fn migration_guard(
     connection: &Connection,
     config: &DaemonConfig,
     id: &str,
-) -> Result<(), StoreError> {
-    let fail = || StoreError::SchemaNeedsMigration { db: 5, required: 6 };
-    let (state, backup, digest): (String, Option<String>, Option<String>) = connection
-        .query_row(
-            "SELECT state,backup_path,backup_sha256 FROM release_promotions WHERE promotion_id=?1",
-            [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .map_err(|_| fail())?;
+    running_schema: u32,
+) -> Result<MigrationDecision, StoreError> {
+    let user_version: u32 = connection
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(StoreError::from)?;
+    let fail = |required: u32| StoreError::SchemaNeedsMigration {
+        db: user_version,
+        required,
+    };
+    let row = connection.query_row(
+        "SELECT state, from_release, to_release, backup_path, backup_sha256
+         FROM release_promotions WHERE promotion_id=?1",
+        [id],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+            ))
+        },
+    );
+    let (state, from_release, to_release, backup, digest) = match row {
+        Ok(row) => row,
+        Err(_) => return Err(fail(running_schema)),
+    };
+    let Some(to_schema) = manifest_schema(connection, &to_release)? else {
+        return Err(fail(running_schema));
+    };
+    let from_schema = match from_release.as_deref() {
+        Some(release) => match manifest_schema(connection, release)? {
+            Some(schema) => Some(schema),
+            None => return Err(fail(to_schema)),
+        },
+        None => None,
+    };
     if state != "switched" {
-        return Err(fail());
+        return Err(fail(to_schema));
     }
     let gates = facts::load_dispatch_gates(connection)?;
     if ![DispatchGateReason::Drain, DispatchGateReason::ReleaseSwitch]
@@ -1886,44 +1931,63 @@ fn migration_guard(
         .all(|reason| {
             gates
                 .iter()
-                .any(|g| g.reason == *reason && g.closed_seq.is_none())
+                .any(|gate| gate.reason == *reason && gate.closed_seq.is_none())
         })
     {
-        return Err(fail());
+        return Err(fail(to_schema));
     }
-    let active:u32=connection.query_row("SELECT count(*) FROM jobs WHERE (state='launched' AND terminal_collected=0) OR (state='ready' AND launch_pending_seq IS NOT NULL)",[],|r|r.get(0))?;
+    let active: u32 = connection.query_row(
+        "SELECT count(*) FROM jobs WHERE (state='launched' AND terminal_collected=0) OR (state='ready' AND launch_pending_seq IS NOT NULL)",
+        [],
+        |row| row.get(0),
+    )?;
     let pending: u32 = connection.query_row(
         "SELECT count(*) FROM git_operations WHERE result_kind IS NULL",
         [],
-        |r| r.get(0),
+        |row| row.get(0),
     )?;
     if active != 0 || pending != 0 {
-        return Err(fail());
+        return Err(fail(to_schema));
     }
-    let backup = backup.ok_or_else(fail)?;
+    let backup = backup.ok_or_else(|| fail(to_schema))?;
     let path = Path::new(&config.paths.state_dir).join(backup);
-    if sha256(&path).map_err(|_| fail())?.to_string() != digest.ok_or_else(fail)? {
-        return Err(fail());
+    if sha256(&path).map_err(|_| fail(to_schema))?.to_string()
+        != digest.ok_or_else(|| fail(to_schema))?
+    {
+        return Err(fail(to_schema));
     }
-    Ok(())
+    if user_version == to_schema {
+        if running_schema != to_schema {
+            return Err(fail(to_schema));
+        }
+        return Ok(MigrationDecision::AlreadyAtTarget);
+    }
+    let Some(from_schema) = from_schema else {
+        return Err(fail(to_schema));
+    };
+    if user_version != from_schema || running_schema != to_schema {
+        return Err(fail(to_schema));
+    }
+    Ok(MigrationDecision::Migrate)
 }
 
 pub fn allow_migration(config: &DaemonConfig, id: &str) -> io::Result<()> {
     let database = Path::new(&config.paths.state_db);
+    let running_schema = executable_manifest()?.schema_version;
     let connection = thala_store::connection::open_read_only(database).map_err(store)?;
-    let version: u32 = connection
-        .pragma_query_value(None, "user_version", |r| r.get(0))
-        .map_err(store)?;
-    let manifest = executable_manifest()?;
-    if version == manifest.schema_version {
-        return Ok(());
+    match migration_guard(&connection, config, id, running_schema).map_err(store)? {
+        MigrationDecision::AlreadyAtTarget => return Ok(()),
+        MigrationDecision::Migrate => {}
     }
-    migration_guard(&connection, config, id).map_err(store)?;
     drop(connection);
     #[cfg(feature = "test-support")]
     let mode = fixture_mode()?;
+    let prelude = |tx: &rusqlite::Transaction<'_>| {
+        migration_guard(tx, config, id, running_schema)?;
+        Ok(())
+    };
     let seed = |tx: &rusqlite::Transaction<'_>| {
-        migration_guard(tx, config, id)?;
+        migration_guard(tx, config, id, running_schema)?;
         #[cfg(feature = "test-support")]
         if mode.as_deref() == Some("fail6") {
             return Err(StoreError::InvalidData("fixture migration failure".into()));
@@ -1931,12 +1995,21 @@ pub fn allow_migration(config: &DaemonConfig, id: &str) -> io::Result<()> {
         Ok(())
     };
     #[cfg(feature = "test-support")]
-    if manifest.schema_version == 6 {
-        thala_store::connection::open_for_fixture_migration(database, id, &seed).map_err(store)?;
+    if running_schema == 6 {
+        thala_store::connection::open_for_fixture_migration_with_prelude(
+            database, id, &prelude, &seed,
+        )
+        .map_err(store)?;
         pause("migration_committed")?;
         return Ok(());
     }
-    thala_store::connection::open_for_migration(database, Some(id), Some(&seed)).map_err(store)?;
+    thala_store::connection::open_for_migration_with_prelude(
+        database,
+        Some(id),
+        &prelude,
+        Some(&seed),
+    )
+    .map_err(store)?;
     pause("migration_committed")?;
     Ok(())
 }
@@ -2186,5 +2259,213 @@ mod tests {
         assert!(open_source(root, &root.join("safe/core")).is_ok());
         fs::hard_link(root.join("safe/core"), root.join("hard")).unwrap();
         assert!(open_source(root, &root.join("safe/core")).is_err());
+    }
+
+    fn fixture_config(root: &str) -> DaemonConfig {
+        serde_json::from_value(serde_json::json!({"paths":{"state_dir":root,"state_db":format!("{root}/state.db"),"runtime_root":root,"worktree_root":root,"isolation_root":root,"job_home_root":root,"skill_mount_root":root,"skills_root":root,"skill_cache_root":root,"credential_source_home":root,"monitor_endpoint":root},"repo_dir":root,"harness_tables":[],"persona_uids":{},"core_uid":null,"same_uid_execution_enabled":true,"discovery_concurrency":1,"launch_quota_max_age_secs":1,"job_timeout_secs":{},"gate_timeout_secs":1,"straggler_grace_secs":1,"kill_grace_secs":1,"retention_secs":1,"tick_interval_ms":1,"worktree_capacity":1,"job_git_identity":["Fixture","fixture@example.invalid"],"powershell_bin":"pwsh","inherited_env":{},"toolchain_executables":{}})).unwrap()
+    }
+
+    fn release_row(connection: &Connection, id: &str, schema: u32) {
+        connection
+            .execute(
+                "INSERT INTO release_records(release_id, manifest_json, binary_sha256, installed_seq)
+                 VALUES (?1, ?2, 'approved', 1)",
+                params![id, format!(r#"{{"schema_version":{schema}}}"#)],
+            )
+            .unwrap();
+    }
+
+    fn switched_promotion(
+        connection: &Connection,
+        config: &DaemonConfig,
+        id: &str,
+        from: &str,
+        to: &str,
+        backup_name: &str,
+    ) {
+        let backup = Path::new(&config.paths.state_dir).join(backup_name);
+        fs::create_dir_all(backup.parent().unwrap()).unwrap();
+        fs::write(&backup, format!("backup-{id}")).unwrap();
+        let digest = sha256(&backup).unwrap();
+        let stored = write::insert_release_promotion(
+            connection,
+            &ReleasePromotionRecord {
+                id: PromotionId(id.into()),
+                from: Some(ReleaseId(from.into())),
+                to: ReleaseId(to.into()),
+                approved_sha256: Digest::of(id.as_bytes()),
+                origin: "fixture".into(),
+                state: PromotionStateKind::Requested,
+                backup: None,
+                backup_sha256: None,
+                reason: None,
+                requested_seq: Seq(0),
+                updated_seq: Seq(0),
+            },
+        )
+        .unwrap();
+        connection
+            .execute(
+                "UPDATE release_promotions
+                 SET state = 'switched', backup_path = ?1, backup_sha256 = ?2
+                 WHERE promotion_id = ?3",
+                params![backup_name, digest.to_string(), stored.id.0],
+            )
+            .unwrap();
+    }
+
+    fn assert_needs_migration(
+        result: Result<MigrationDecision, StoreError>,
+        db: u32,
+        required: u32,
+    ) {
+        match result {
+            Err(StoreError::SchemaNeedsMigration {
+                db: actual,
+                required: want,
+            }) => assert_eq!((actual, want), (db, required)),
+            other => panic!("expected SchemaNeedsMigration, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn migration_guard_binds_promotion_from_and_to_schema() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().to_str().unwrap();
+        let config = fixture_config(root);
+        let connection =
+            thala_store::connection::open_path(Path::new(&config.paths.state_db)).unwrap();
+        release_row(&connection, "from-5", 5);
+        release_row(&connection, "to-6", 6);
+        release_row(&connection, "from-4", 4);
+        switched_promotion(
+            &connection,
+            &config,
+            "promo-5",
+            "from-5",
+            "to-6",
+            "backups/promo-5.sqlite",
+        );
+        switched_promotion(
+            &connection,
+            &config,
+            "promo-bad-from",
+            "from-4",
+            "to-6",
+            "backups/promo-bad-from.sqlite",
+        );
+        write::set_dispatch_gate(&connection, DispatchGateReason::Drain, "test", "open", true)
+            .unwrap();
+        write::set_dispatch_gate(
+            &connection,
+            DispatchGateReason::ReleaseSwitch,
+            "test",
+            "open",
+            true,
+        )
+        .unwrap();
+
+        // Schema 5→6 is already Switched. An old Core whose schema equals the live database
+        // must still be rejected; equality with the running binary is not the target binding.
+        assert_needs_migration(migration_guard(&connection, &config, "promo-5", 5), 5, 6);
+        assert_eq!(
+            connection
+                .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+                .unwrap(),
+            5
+        );
+        assert_eq!(
+            migration_guard(&connection, &config, "promo-5", 6).unwrap(),
+            MigrationDecision::Migrate
+        );
+        assert_needs_migration(
+            migration_guard(&connection, &config, "promo-bad-from", 6),
+            5,
+            6,
+        );
+
+        connection.pragma_update(None, "user_version", 6).unwrap();
+        assert_needs_migration(migration_guard(&connection, &config, "promo-5", 5), 6, 6);
+        assert_eq!(
+            migration_guard(&connection, &config, "promo-5", 6).unwrap(),
+            MigrationDecision::AlreadyAtTarget
+        );
+    }
+
+    fn notification_count(connection: &Connection, kind: &str) -> i64 {
+        connection
+            .query_row(
+                "SELECT count(*) FROM notifications WHERE kind = ?1",
+                [kind],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn restore_closes_release_switch_with_one_gate_notification() {
+        let directory = tempfile::tempdir().unwrap();
+        let db = directory.path().join("state.db");
+        let connection = thala_store::connection::open_path(&db).unwrap();
+        write::set_dispatch_gate(
+            &connection,
+            DispatchGateReason::ReleaseSwitch,
+            "test",
+            "open",
+            true,
+        )
+        .unwrap();
+        drop(connection);
+        let backup = directory.path().join("open-gate.sqlite");
+        backup_database(&db, &backup).unwrap();
+        let saved = thala_store::connection::open_read_only(&backup).unwrap();
+        let gate_before = notification_count(&saved, "dispatch_gate_changed");
+        let release_before = notification_count(&saved, "release_changed");
+        drop(saved);
+        restore_database(&db, &backup, None, true, "fixture", Duration::from_secs(2)).unwrap();
+        let restored = thala_store::connection::open_read_only(&db).unwrap();
+        assert_eq!(
+            notification_count(&restored, "dispatch_gate_changed"),
+            gate_before + 1
+        );
+        assert_eq!(
+            notification_count(&restored, "release_changed"),
+            release_before + 1
+        );
+        assert_eq!(
+            restored
+                .query_row(
+                    "SELECT count(*) FROM dispatch_gates
+                     WHERE reason = 'release_switch' AND closed_seq IS NULL",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap(),
+            0
+        );
+
+        let closed = directory.path().join("closed.sqlite");
+        drop(restored);
+        backup_database(&db, &closed).unwrap();
+        let saved = thala_store::connection::open_read_only(&closed).unwrap();
+        let gate_before = notification_count(&saved, "dispatch_gate_changed");
+        drop(saved);
+        let replay = directory.path().join("state-replay.db");
+        fs::copy(&db, &replay).unwrap();
+        restore_database(
+            &replay,
+            &closed,
+            None,
+            true,
+            "fixture",
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let restored = thala_store::connection::open_read_only(&replay).unwrap();
+        assert_eq!(
+            notification_count(&restored, "dispatch_gate_changed"),
+            gate_before,
+            "closing an already-closed ReleaseSwitch gate must not emit another notification"
+        );
     }
 }

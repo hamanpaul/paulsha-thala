@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 pub use rusqlite::Connection;
 
-use crate::migrate::{migrate, migrate_with, MIGRATIONS};
+use crate::migrate::{migrate, MIGRATIONS};
 use rusqlite::OptionalExtension;
 use thala_domain::release::{schema_open_verdict, SchemaOpenVerdict, SchemaRangeRecord};
 
@@ -203,7 +203,19 @@ pub fn open_for_migration(
     guard: Option<&str>,
     seed: Option<&dyn Fn(&rusqlite::Transaction<'_>) -> Result<(), StoreError>>,
 ) -> Result<StoreConnectionReceipt, StoreError> {
-    open_migration(path, guard, seed, MIGRATIONS)
+    open_migration(path, guard, None, seed, MIGRATIONS)
+}
+
+/// Same as [`open_for_migration`], with a check that runs inside the migration transaction
+/// before any schema SQL. The post-migration `seed` still runs after `user_version` advances.
+#[allow(clippy::type_complexity)]
+pub fn open_for_migration_with_prelude(
+    path: &Path,
+    guard: Option<&str>,
+    prelude: &dyn Fn(&rusqlite::Transaction<'_>) -> Result<(), StoreError>,
+    seed: Option<&dyn Fn(&rusqlite::Transaction<'_>) -> Result<(), StoreError>>,
+) -> Result<StoreConnectionReceipt, StoreError> {
+    open_migration(path, guard, Some(prelude), seed, MIGRATIONS)
 }
 
 /// M4 release-fixture entry: registers schema 6 without changing the schema-5 initialization
@@ -217,6 +229,25 @@ pub fn open_for_fixture_migration(
     open_migration(
         path,
         Some(guard),
+        None,
+        Some(seed),
+        &crate::migrate::registered_migrations(),
+    )
+}
+
+/// Fixture migration whose prelude sees the pre-upgrade `user_version` in the same transaction.
+#[cfg(feature = "test-support")]
+#[allow(clippy::type_complexity)]
+pub fn open_for_fixture_migration_with_prelude(
+    path: &Path,
+    guard: &str,
+    prelude: &dyn Fn(&rusqlite::Transaction<'_>) -> Result<(), StoreError>,
+    seed: &dyn Fn(&rusqlite::Transaction<'_>) -> Result<(), StoreError>,
+) -> Result<StoreConnectionReceipt, StoreError> {
+    open_migration(
+        path,
+        Some(guard),
+        Some(prelude),
         Some(seed),
         &crate::migrate::registered_migrations(),
     )
@@ -226,6 +257,7 @@ pub fn open_for_fixture_migration(
 fn open_migration(
     path: &Path,
     guard: Option<&str>,
+    prelude: Option<&dyn Fn(&rusqlite::Transaction<'_>) -> Result<(), StoreError>>,
     seed: Option<&dyn Fn(&rusqlite::Transaction<'_>) -> Result<(), StoreError>>,
     migrations: &[(u32, &str)],
 ) -> Result<StoreConnectionReceipt, StoreError> {
@@ -296,7 +328,12 @@ fn open_migration(
     };
 
     let mut connection = connection;
-    migrate_with(&mut connection, migrations, Some(&guard_and_seed))?;
+    crate::migrate::migrate_with_hooks(
+        &mut connection,
+        migrations,
+        prelude,
+        Some(&guard_and_seed),
+    )?;
     assert_foreign_keys_enabled(&connection)?;
     Ok(StoreConnectionReceipt {
         connection,

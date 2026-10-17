@@ -46,11 +46,23 @@ pub fn migrate_with(
     migrations: &[(u32, &str)],
     seed: Option<&dyn Fn(&Transaction<'_>) -> Result<(), StoreError>>,
 ) -> Result<(), StoreError> {
+    migrate_with_hooks(conn, migrations, None, seed)
+}
+
+/// Same transaction as [`migrate_with`]. `prelude` runs after the version check and before any
+/// migration SQL, so a release guard can still see the source `user_version`.
+#[allow(clippy::type_complexity)]
+pub fn migrate_with_hooks(
+    conn: &mut Connection,
+    migrations: &[(u32, &str)],
+    prelude: Option<&dyn Fn(&Transaction<'_>) -> Result<(), StoreError>>,
+    seed: Option<&dyn Fn(&Transaction<'_>) -> Result<(), StoreError>>,
+) -> Result<(), StoreError> {
     let foreign_keys_before: i64 =
         conn.pragma_query_value(None, "foreign_keys", |row| row.get(0))?;
     conn.pragma_update(None, "foreign_keys", "OFF")?;
 
-    if let Err(error) = apply_migrations(conn, migrations, seed) {
+    if let Err(error) = apply_migrations(conn, migrations, prelude, seed) {
         let value = if foreign_keys_before == 0 {
             "OFF"
         } else {
@@ -73,6 +85,7 @@ pub fn migrate_with(
 fn apply_migrations(
     conn: &mut Connection,
     migrations: &[(u32, &str)],
+    prelude: Option<&dyn Fn(&Transaction<'_>) -> Result<(), StoreError>>,
     seed: Option<&dyn Fn(&Transaction<'_>) -> Result<(), StoreError>>,
 ) -> Result<(), StoreError> {
     crate::write::with_immediate_retry(conn, |tx| {
@@ -87,6 +100,9 @@ fn apply_migrations(
                 db: current,
                 max_known,
             });
+        }
+        if let Some(prelude) = prelude {
+            prelude(tx)?;
         }
         for &(version, sql) in migrations {
             if version <= current {

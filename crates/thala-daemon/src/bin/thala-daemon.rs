@@ -924,12 +924,25 @@ fn run_periodic_discovery(
     let mut retry_delay = Duration::from_millis(250);
     loop {
         let result = (|| -> io::Result<()> {
+            let database = Path::new(&config.paths.state_db);
+            // Register before opening SQLite; declaration order closes the connection before
+            // reporting the worker drained. Maintenance is a pause, not a persistence failure.
+            let _registration = match thala_daemon::release::register_connection(database) {
+                Ok(registration) => registration,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                Err(error) => return Err(error),
+            };
             let connection = thala_store::connection::open_checked(
-                Path::new(&config.paths.state_db),
+                database,
                 &thala_daemon::cli::current_schema_range(),
                 true,
             )
             .map_err(store_io)?;
+            #[cfg(feature = "test-support")]
+            thala_daemon::release::pause_worker_connection()?;
+            if thala_daemon::release::maintenance_requested(database) {
+                return Ok(());
+            }
             if !initialized {
                 let (previous, _) =
                     thala_store::facts::load_runtime_agent_observations(&connection)
@@ -938,6 +951,10 @@ fn run_periodic_discovery(
                 initialized = true;
             }
             while let Some(harness) = due.pop_first() {
+                if thala_daemon::release::maintenance_requested(database) {
+                    due.insert(harness);
+                    return Ok(());
+                }
                 if pending.contains(&harness) {
                     continue;
                 }
@@ -957,12 +974,19 @@ fn run_periodic_discovery(
                     }
                     Err(detail) => {
                         refusal = Some(discovery_unavailable_entry(&detail));
+                        if thala_daemon::release::maintenance_requested(database) {
+                            due.insert(harness);
+                            return Ok(());
+                        }
                         if let Err(error) = record_agent_discovery_error(&connection, &detail) {
                             due.insert(harness);
                             return Err(error);
                         }
                     }
                 }
+            }
+            if thala_daemon::release::maintenance_requested(database) {
+                return Ok(());
             }
             let persisted = drain_discovery(
                 &mut receivers,
@@ -972,6 +996,9 @@ fn run_periodic_discovery(
                 &mut errors,
                 &connection,
             );
+            if thala_daemon::release::maintenance_requested(database) {
+                return persisted;
+            }
             due.extend(thala_daemon::schedule::tick(
                 &connection,
                 &config,
@@ -2148,6 +2175,12 @@ fn drain_discovery(
         }
     }
     while let Some(mut record) = completed.front().cloned() {
+        if connection
+            .path()
+            .is_some_and(|path| thala_daemon::release::maintenance_requested(Path::new(path)))
+        {
+            break;
+        }
         if !thala_daemon::schedule::discovery_is_current(record.harness) {
             pending.remove(&record.harness);
             completed.pop_front();
@@ -2754,6 +2787,133 @@ mod tests {
             "credential_poll_secs": 1, "discovery_interval_secs": 600
         }))
         .unwrap()
+    }
+
+    /// F-REL34 / F-CTL3: an unregistered WP5 connection lets restore start on its old inode.
+    #[cfg(all(unix, feature = "test-support"))]
+    #[test]
+    fn c8_d3_restore_drains_periodic_worker_and_resumes_discovery() {
+        use std::path::Path;
+        use std::time::{Duration, Instant};
+        use thala_daemon::release;
+
+        // Isolate the process-wide scheduler and the one-shot release pause from other fixtures.
+        if std::env::var_os("THALA_WP11_DRAIN_CHILD").is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .env_clear()
+                .env("THALA_WP11_DRAIN_CHILD", "1")
+                .args([
+                    "--exact",
+                    "tests::c8_d3_restore_drains_periodic_worker_and_resumes_discovery",
+                    "--nocapture",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let config = periodic_config(directory.path());
+        fs::create_dir_all(&config.paths.state_dir).unwrap();
+        thala_daemon::cred::sync_config(&config).unwrap();
+        let database = Path::new(&config.paths.state_db);
+        drop(thala_store::connection::open_path(database).unwrap());
+        let backup = directory.path().join("backup.sqlite");
+        release::backup_database(database, &backup).unwrap();
+        release::arm_pause(
+            Some("worker_connection".into()),
+            Some(directory.path().to_owned()),
+        )
+        .unwrap();
+        let mut discovery = super::PeriodicDiscovery::start(&config).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !directory.path().join("worker_connection.reached").exists() {
+            assert!(
+                Instant::now() < deadline,
+                "worker did not open its database"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (send, entered) = std::sync::mpsc::channel();
+        let db = database.to_owned();
+        let supervisor = std::thread::spawn(move || {
+            release::with_fixture_maintenance(&db, || {
+                send.send(()).unwrap();
+                release::restore_database(&db, &backup, None, true, "fixture", Duration::ZERO)?;
+                let connection =
+                    thala_store::connection::open_read_only(&db).map_err(super::store_io)?;
+                let before = thala_store::facts::load_refresh_freshness(&connection)
+                    .map_err(super::store_io)?;
+                std::thread::sleep(Duration::from_millis(150));
+                assert_eq!(
+                    thala_store::facts::load_refresh_freshness(&connection).unwrap(),
+                    before,
+                    "worker wrote freshness during maintenance"
+                );
+                assert!(
+                    thala_store::facts::load_runtime_agent_observations(&connection)
+                        .unwrap()
+                        .0
+                        .is_empty(),
+                    "worker persisted discovery during maintenance"
+                );
+                Ok(())
+            })
+        });
+        // Observe the request before releasing the paused worker, even on a loaded runner.
+        // An unregistered worker may let the supervisor finish (and reset the flag) immediately.
+        while !release::maintenance_requested(database) && !supervisor.is_finished() {
+            assert!(Instant::now() < deadline, "maintenance was never requested");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let restored_before_drain = entered.recv_timeout(Duration::from_millis(150)).is_ok();
+        // Always release the worker, including the expected-red run.
+        fs::write(
+            directory.path().join("worker_connection.continue"),
+            b"continue",
+        )
+        .unwrap();
+        let restored = supervisor.join().unwrap();
+        assert!(
+            !restored_before_drain,
+            "restore advanced before the WP5 connection drained"
+        );
+        restored.unwrap();
+        let connection = thala_store::connection::open_read_only(database).unwrap();
+        loop {
+            discovery.poll().expect("worker stopped during maintenance");
+            let observed = thala_store::facts::load_runtime_agent_observations(&connection)
+                .unwrap()
+                .0;
+            let freshness = thala_store::facts::load_refresh_freshness(&connection).unwrap();
+            if !observed.is_empty()
+                && freshness.iter().any(|row| {
+                    row.kind == thala_domain::release::RefreshKind::CredentialPoll
+                        && row.last_ok_unix.is_some()
+                })
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "discovery and credential polling did not resume on the restored DB"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let super::PeriodicDiscovery {
+            requests,
+            updates,
+            _worker,
+            ..
+        } = discovery;
+        drop(requests);
+        drop(updates);
+        _worker.join().unwrap();
     }
 
     #[test]

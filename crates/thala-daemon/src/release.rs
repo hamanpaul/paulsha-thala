@@ -179,6 +179,32 @@ fn connections_drained(database: &Path, timeout: Duration) -> bool {
     }
 }
 
+/// Test-support handshake for an in-flight daemon worker, before its next database use.
+#[cfg(feature = "test-support")]
+pub fn pause_worker_connection() -> io::Result<()> {
+    pause("worker_connection")
+}
+
+/// Exercise the supervisor's drain protocol with a fixture-owned restore operation.
+#[cfg(feature = "test-support")]
+pub fn with_fixture_maintenance<T>(
+    database: &Path,
+    operation: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    struct Reset<'a>(&'a Path);
+    impl Drop for Reset<'_> {
+        fn drop(&mut self) {
+            set_maintenance(self.0, false);
+        }
+    }
+    set_maintenance(database, true);
+    let _reset = Reset(database);
+    if !connections_drained(database, Duration::from_secs(5)) {
+        return Err(invalid("fixture worker did not drain"));
+    }
+    operation()
+}
+
 /// VACUUM INTO never overwrites an existing backup. Only a new partial output is removed on error.
 pub fn backup_database(database: &Path, backup: &Path) -> io::Result<Digest> {
     match fs::symlink_metadata(backup) {

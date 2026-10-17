@@ -1077,6 +1077,164 @@ mod lifecycle {
     }
 
     #[test]
+    fn c8_d3_automatic_restore_with_periodic_workers_resumes_refresh() {
+        restore_with_periodic_workers(true);
+    }
+
+    #[test]
+    fn s17c_ctl_manual_restore_after_periodic_workers_stop_resumes_refresh() {
+        restore_with_periodic_workers(false);
+    }
+
+    /// F-REL34 / F-CTL3: use real daemon threads and reopen each reader across DB replacement.
+    fn restore_with_periodic_workers(automatic: bool) {
+        let mut f = Fixture::new();
+        let runtime = super::common::TestRuntime::new().unwrap();
+        let paths = f.config.paths.clone();
+        f.config = super::common::daemon_config(&runtime).unwrap();
+        f.config.core_uid = None;
+        f.config.persona_uids.clear();
+        f.config.paths.state_dir = paths.state_dir;
+        f.config.paths.state_db = paths.state_db;
+        f.config.paths.release_root = paths.release_root;
+        f.config.paths.release_probe_root = paths.release_probe_root;
+        f.config.paths.monitor_endpoint = f
+            .root
+            .path()
+            .join("monitor.sock")
+            .to_string_lossy()
+            .into_owned();
+        f.config.credential_poll_secs = 1;
+        f.config.discovery_interval_secs = 1;
+        f.config.tick_interval_ms = 10;
+        fs::set_permissions(f.root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let old = f.install("healthy5");
+        f.seed(&old);
+        let candidate = automatic.then(|| f.install("crash6"));
+        let backup = f.root.path().join("manual.sqlite");
+        release::backup_database(Path::new(&f.config.paths.state_db), &backup).unwrap();
+        let mut daemon = super::common::daemon::spawn_daemon(&runtime, &f.config).unwrap();
+        let wait_for_refresh = |daemon: &mut Child| {
+            let start = Instant::now();
+            loop {
+                assert!(
+                    daemon.try_wait().unwrap().is_none(),
+                    "daemon exited: {}",
+                    super::common::daemon::stderr_text(daemon)
+                );
+                let connection =
+                    thala_store::connection::open_read_only(Path::new(&f.config.paths.state_db))
+                        .unwrap();
+                let observed = thala_store::facts::load_runtime_agent_observations(&connection)
+                    .unwrap()
+                    .0;
+                let freshness = thala_store::facts::load_refresh_freshness(&connection).unwrap();
+                if !observed.is_empty()
+                    && freshness.iter().any(|row| {
+                        row.kind == RefreshKind::AgentDiscovery && row.last_error.is_none()
+                    })
+                    && freshness.iter().any(|row| {
+                        row.kind == RefreshKind::CredentialPoll && row.last_ok_unix.is_some()
+                    })
+                {
+                    break;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(45),
+                    "worker refresh did not resume: {}",
+                    super::common::daemon::stderr_text(daemon)
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        wait_for_refresh(daemon.child());
+        if let Some(candidate) = candidate {
+            thala_store::write::set_dispatch_gate(
+                f.connection.as_ref().unwrap(),
+                DispatchGateReason::Drain,
+                "operator",
+                "migration",
+                true,
+            )
+            .unwrap();
+            f.request(&candidate);
+            f.connection.take();
+            let start = Instant::now();
+            loop {
+                assert!(
+                    daemon.child().try_wait().unwrap().is_none(),
+                    "daemon exited: {}",
+                    super::common::daemon::stderr_text(daemon.child())
+                );
+                let connection =
+                    thala_store::connection::open_read_only(Path::new(&f.config.paths.state_db))
+                        .unwrap();
+                let records = thala_store::facts::load_release_promotions(&connection).unwrap();
+                if records
+                    .last()
+                    .is_some_and(|p| p.state == PromotionStateKind::RolledBack)
+                {
+                    assert_eq!(
+                        records.last().unwrap().reason.as_deref(),
+                        Some("restored_from_backup")
+                    );
+                    assert_eq!(
+                        connection
+                            .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+                            .unwrap(),
+                        5
+                    );
+                    break;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(60),
+                    "restore blocked by worker: {records:?}\n{}",
+                    super::common::daemon::stderr_text(daemon.child())
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        } else {
+            f.connection.take();
+            // A live daemon (including its workers) must still prevent a manual restore.
+            assert!(release::restore_database(
+                Path::new(&f.config.paths.state_db),
+                &backup,
+                None,
+                true,
+                "operator",
+                Duration::ZERO
+            )
+            .is_err());
+            drop(daemon);
+            release::restore_database(
+                Path::new(&f.config.paths.state_db),
+                &backup,
+                None,
+                true,
+                "operator",
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            daemon = super::common::daemon::spawn_daemon(&runtime, &f.config).unwrap();
+        }
+        let connection = thala_store::connection::open_checked(
+            Path::new(&f.config.paths.state_db),
+            &release::daemon_schema_range(),
+            true,
+        )
+        .unwrap();
+        thala_store::write::record_refresh_freshness(
+            &connection,
+            RefreshKind::AgentDiscovery,
+            0,
+            Some("manual agent refresh requested"),
+        )
+        .unwrap();
+        drop(connection);
+        wait_for_refresh(daemon.child());
+    }
+
+    #[test]
     fn c8_d_daemon_crash_mid_switch_resumes_or_rolls_back() {
         crash_matrix(&["backed_up", "switched", "migration_committed"]);
     }

@@ -1596,7 +1596,41 @@ if [[ "${WP8_READY:-0}" == 1 ]]; then
     sleep 1
   done
   [[ "$child_pid" =~ ^[0-9]+$ ]] || {
-    docker logs "$runtime_name" >&2 || true
+    dump_runtime_diagnostics "$runtime_name" || true
+    docker exec -i -u 0 "$runtime_name" python3 - <<'PY' >&2 || true
+import json
+import pathlib
+import sqlite3
+
+try:
+    config = json.loads(pathlib.Path('/etc/thala/daemon.json').read_text())
+    db = sqlite3.connect('file:/state/state.db?mode=ro', uri=True, timeout=5)
+    row = db.execute(
+        'SELECT job_id,attempt FROM jobs WHERE claim_id=? AND is_current=1 '
+        'ORDER BY created_seq DESC LIMIT 1',
+        ('wp4a1-init2',),
+    ).fetchone()
+    if row is None:
+        print('F-INIT2 job runtime diagnostics: no current job row for wp4a1-init2')
+    else:
+        runtime_dir = pathlib.Path(config['paths']['runtime_root']) / f'job-{row[0]}@{row[1]}'
+        print(f'F-INIT2 job runtime directory: {runtime_dir}')
+        for name in ('stderr.log', 'wrapper.stderr.log'):
+            path = runtime_dir / name
+            try:
+                contents = path.read_text(errors='replace')
+                print(f'{name} (first 2000 characters):\n{contents[:2000]}')
+            except OSError as error:
+                print(f'{name}: {error}')
+except (OSError, ValueError, sqlite3.Error, KeyError) as error:
+    print(f'F-INIT2 job runtime diagnostics: {error}')
+
+scenario = pathlib.Path('/claim/wp4a1-fixtures/scenario.json')
+try:
+    print(f'F-INIT2 scenario ({scenario}):\n{scenario.read_text(errors="replace")}')
+except OSError as error:
+    print(f'F-INIT2 scenario ({scenario}): {error}')
+PY
     echo 'F-INIT2 could not launch the long fake Codex job descendant' >&2
     exit 1
   }

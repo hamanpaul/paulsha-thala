@@ -248,4 +248,31 @@ INSTALLER
   done
 }
 check F-CTL2-installer-mismatch-keeps-existing installer_mismatch_preserves_previous
+disk_volume_probe() {
+  export THALA_IMAGE=candidate
+  docker() {
+    case "$1" in
+      volume)
+        if [[ "$*" == *'inspect my-vol'* ]]; then return 0; fi
+        return 1
+        ;;
+      run)
+        if [[ "$*" == *'--entrypoint df'* && "$*" == *'type=volume,src=my-vol,dst=/probe,readonly'* ]]; then
+          printf '   Avail\n950000000\n'
+          return 0
+        fi
+        return 1
+        ;;
+      *) return 1;;
+    esac
+  }
+  export -f docker
+  local free
+  free="$(thala_disk_free_bytes "/var/lib/docker/volumes/my-vol/_data")"
+  [[ "$free" == "950000000" ]] || return 1
+  free="$(thala_disk_free_bytes "my-vol")"
+  [[ "$free" == "950000000" ]] || return 1
+}
+check F-DOC9-volume-probe-via-container disk_volume_probe
 exit "$failed"
+

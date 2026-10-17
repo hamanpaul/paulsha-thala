@@ -487,9 +487,12 @@ class Acceptance:
                         '    for _ in range(450):\n'
                         '        f.write(chunk)\n')
             self.ctl('disk-guard', env=env, expected=3)
+            env_vol = dict(env, THALA_HOST_DISK_PATHS=vol_name)
+            self.ctl('disk-guard', env=env_vol, expected=3)
             assert ['host_disk_low', 'host-disk'] in self.gates()
             self.ctl('up', '--fresh', env=env, expected=3)
             self.docker('exec', helper, 'rm', '-f', '/probe/fill')
+            self.ctl('disk-guard', env=env_vol)
             self.ctl('disk-guard', env=env)
             assert ['drain', 'upgrade'] in self.gates()
             assert not any(row[0] == 'host_disk_low' for row in self.gates())

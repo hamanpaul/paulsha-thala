@@ -130,11 +130,108 @@ thala_ctl_exec_mapped() {
   return "$status"
 }
 
+thala_ctl_probe_image() {
+  if [[ -n "${THALA_IMAGE:-}" ]]; then
+    printf '%s\n' "$THALA_IMAGE"
+    return 0
+  fi
+  local img=""
+  if declare -F thala_ctl_container_running >/dev/null 2>&1 && thala_ctl_container_running; then
+    img="$(docker inspect --format '{{.Image}}' "${THALA_CONTAINER:-thala-runtime}" 2>/dev/null || true)"
+    if [[ -n "$img" ]]; then
+      printf '%s\n' "$img"
+      return 0
+    fi
+  fi
+  local cand
+  for cand in thala-ci thala-ci:local thala thala:local; do
+    if docker image inspect "$cand" >/dev/null 2>&1; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
 if ! declare -F thala_disk_free_bytes >/dev/null 2>&1; then
   thala_disk_free_bytes() {
-    df -B1 --output=avail "$1" | awk 'NR==2 { print $1 }'
+    local target="$1"
+    if [[ -n "${THALA_TEST_FREE_BYTES:-}" ]]; then
+      printf '%s\n' "$THALA_TEST_FREE_BYTES"
+      return 0
+    fi
+
+    # 1. 若 target 為 Docker volume 或其掛載路徑，以唯讀掛載該 volume 的一次性容器量測
+    local vol="" candidate=""
+    if [[ "$target" =~ /volumes/([^/]+)/_data/?$ ]] || [[ "$target" =~ /volumes/([^/]+)/?$ ]]; then
+      candidate="${BASH_REMATCH[1]}"
+    elif [[ "$target" != /* ]]; then
+      candidate="$target"
+    fi
+
+    if [[ -n "$candidate" ]] && docker volume inspect "$candidate" >/dev/null 2>&1; then
+      vol="$candidate"
+    fi
+
+    if [[ -n "$vol" ]]; then
+      local img="" vol_out=""
+      img="$(thala_ctl_probe_image 2>/dev/null)" || true
+      if [[ -n "$img" ]]; then
+        vol_out="$(docker run --rm --network none --entrypoint df \
+          --mount "type=volume,src=${vol},dst=/probe,readonly" \
+          "$img" -B1 --output=avail /probe 2>/dev/null | awk 'NR==2 { print $1 }')" || true
+        if [[ "$vol_out" =~ ^[0-9]+$ ]]; then
+          printf '%s\n' "$vol_out"
+          return 0
+        fi
+      fi
+    fi
+
+    # 2. 嘗試由 host df 讀取可用空間
+    local host_out=""
+    host_out="$(df -B1 --output=avail -- "$target" 2>/dev/null | awk 'NR==2 { print $1 }')" || true
+    if [[ "$host_out" =~ ^[0-9]+$ ]]; then
+      printf '%s\n' "$host_out"
+      return 0
+    fi
+
+    # 3. 若 host df 失敗（例如非 root 對 Docker volume 目錄無讀取權限），比對 volume inspect 或以 bind 掛載量測
+    if [[ "$target" == /* ]]; then
+      if [[ -z "$vol" ]]; then
+        local vname vmount
+        while IFS= read -r vname; do
+          [[ -n "$vname" ]] || continue
+          vmount="$(docker volume inspect --format '{{.Mountpoint}}' "$vname" 2>/dev/null || true)"
+          if [[ -n "$vmount" && ( "$target" == "$vmount" || "$target" == "$vmount/"* ) ]]; then
+            vol="$vname"
+            break
+          fi
+        done < <(docker volume ls --format '{{.Name}}' 2>/dev/null || true)
+      fi
+
+      local img="" container_out=""
+      img="$(thala_ctl_probe_image 2>/dev/null)" || true
+      if [[ -n "$img" ]]; then
+        if [[ -n "$vol" ]]; then
+          container_out="$(docker run --rm --network none --entrypoint df \
+            --mount "type=volume,src=${vol},dst=/probe,readonly" \
+            "$img" -B1 --output=avail /probe 2>/dev/null | awk 'NR==2 { print $1 }')" || true
+        else
+          container_out="$(docker run --rm --network none --entrypoint df \
+            --mount "type=bind,src=${target},dst=/probe,readonly" \
+            "$img" -B1 --output=avail /probe 2>/dev/null | awk 'NR==2 { print $1 }')" || true
+        fi
+        if [[ "$container_out" =~ ^[0-9]+$ ]]; then
+          printf '%s\n' "$container_out"
+          return 0
+        fi
+      fi
+    fi
+
+    thala_ctl_failed "無法取得路徑可用空間：$target"
   }
 fi
+
 
 thala_ctl_gib_bytes() {
   python3 - "$1" <<'PY'

@@ -625,6 +625,56 @@ fn reap_probe(_uid: u32) -> io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
+fn probe_output(
+    stdout: &mut impl Read,
+    mut try_wait: impl FnMut() -> io::Result<Option<std::process::ExitStatus>>,
+    timeout: Duration,
+) -> io::Result<Vec<u8>> {
+    let start = Instant::now();
+    let mut bytes = Vec::new();
+    let mut exit = None;
+    loop {
+        if start.elapsed() >= timeout {
+            return Err(invalid("Probe: timeout"));
+        }
+        let mut buffer = [0; 4097];
+        let mut eof = false;
+        loop {
+            match stdout.read(&mut buffer) {
+                Ok(0) => {
+                    eof = true;
+                    break;
+                }
+                Ok(n) => {
+                    bytes.extend_from_slice(&buffer[..n]);
+                    if bytes.len() > 4096 {
+                        return Err(invalid("Probe: output exceeds 4 KiB"));
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => return Err(e),
+            }
+        }
+        if exit.is_none() {
+            if let Some(status) = try_wait()? {
+                exit = Some(status);
+                // The child may have written after the last WouldBlock, before try_wait.
+                // Always perform another bounded drain after observing exit.
+                continue;
+            }
+        }
+        if let Some(status) = exit.filter(|_| eof) {
+            return if status.success() {
+                Ok(bytes)
+            } else {
+                Err(invalid("Probe: nonzero exit"))
+            };
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn probe(config: &DaemonConfig, binary: &Path, request: Seq) -> io::Result<ReleaseManifestRecord> {
     let (uid, gid) = config
         .release_probe_uid
@@ -678,42 +728,12 @@ fn probe(config: &DaemonConfig, binary: &Path, request: Seq) -> io::Result<Relea
             let _ = child.wait();
             return Err(error);
         }
-        let start = Instant::now();
         let timeout = Duration::from_secs(config.release_probe_timeout_secs.min(10));
-        let mut bytes = Vec::new();
-        let mut exit = None;
-        let outcome = (|| {
-            loop {
-                let mut buffer = [0; 4097];
-                loop {
-                    match stdout.read(&mut buffer) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            bytes.extend_from_slice(&buffer[..n]);
-                            if bytes.len() > 4096 {
-                                return Err(invalid("Probe: output exceeds 4 KiB"));
-                            }
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                        Err(e) => return Err(e),
-                    }
-                }
-                if let Some(status) = child.try_wait()? {
-                    exit = Some(status);
-                    break;
-                }
-                if start.elapsed() >= timeout {
-                    return Err(invalid("Probe: timeout"));
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-            if !exit.is_some_and(|s| s.success()) {
-                return Err(invalid("Probe: nonzero exit"));
-            }
+        let outcome = probe_output(&mut stdout, || child.try_wait(), timeout).and_then(|bytes| {
             serde_json::from_slice::<ReleaseManifestRecord>(&bytes)
                 .map_err(|e| invalid(format!("Probe: {e}")))
-        })();
-        if exit.is_none() {
+        });
+        if outcome.is_err() {
             let _ = child.kill();
         }
         let _ = child.wait();
@@ -1442,10 +1462,18 @@ fn stop_core(config: &DaemonConfig, core: &mut Option<Child>) -> io::Result<Core
 #[derive(Default)]
 struct Health {
     started: Option<Instant>,
+    instance: Option<(u32, u64, ReleaseId, Digest)>,
     tick: Option<SystemTime>,
     ticks: u32,
     exits: u32,
     spawned: bool,
+}
+impl Health {
+    fn reset_instance(&mut self) {
+        self.instance = None;
+        self.tick = None;
+        self.ticks = 0;
+    }
 }
 static HEALTH: OnceLock<Mutex<BTreeMap<String, Health>>> = OnceLock::new();
 
@@ -1497,10 +1525,9 @@ pub fn tick(
         }
         let facts = runtime_facts(c, config)?;
         let verdict = release_compat(&candidate, &facts);
-        let migration = matches!(
-            verdict,
-            ReleaseCompatVerdict::DrainThenSwitch { migration: Some(_) }
-        );
+        // adv2: restored DBs may already match the target while `from` still names a newer
+        // release. Only an actual advance of the live DB needs a backup and migration gate.
+        let migration = facts.db_schema_version < candidate.schema_version;
         if p.state == PromotionStateKind::Requested {
             p = advance(
                 c,
@@ -1648,13 +1675,21 @@ pub fn tick(
                     return Ok(true);
                 }
                 if !live_target {
+                    health.reset_instance();
                     remove_if_exists(&Path::new(&config.paths.state_dir).join("core-tick.json"))?;
                     match spawn_release_core(config, path, isolation, instance) {
-                        Ok(child) => *core = Some(child),
-                        Err(_) => health.exits += 1,
+                        Ok(child) => {
+                            *core = Some(child);
+                            health.spawned = true;
+                        }
+                        Err(_) => {
+                            health.exits += 1;
+                            health.spawned = false;
+                        }
                     }
+                } else {
+                    health.spawned = true;
                 }
-                health.spawned = true;
             }
         }
         if let Some(child) = core.as_mut() {
@@ -1662,9 +1697,13 @@ pub fn tick(
                 core.take();
                 health.exits += 1;
                 health.spawned = false;
+                health.reset_instance();
             }
-        } else if core_lock_free(config)? {
+        } else if health.spawned && core_lock_free(config)? {
+            // A Core reattached after daemon restart has no Child handle to reap.
+            health.exits += 1;
             health.spawned = false;
+            health.reset_instance();
         }
         let runtime = fs::read(Path::new(&config.paths.state_dir).join("core-runtime.json"))
             .ok()
@@ -1683,29 +1722,37 @@ pub fn tick(
                 return Ok(true);
             }
         };
-        let build_matches = runtime.as_ref().is_some_and(|r| {
-            serde_json::from_value::<Option<BuildId>>(r["build"].clone())
-                .ok()
-                .flatten()
-                == candidate.source_tree
+        let lock_held = !core_lock_free(config)?;
+        let instance = runtime.as_ref().and_then(|r| {
+            if !lock_held
+                || candidate.binary_sha256 != p.approved_sha256
+                || !runtime_matches(r, &candidate)
+            {
+                return None;
+            }
+            let pid = u32::try_from(r["pid"].as_u64()?).ok()?;
+            if core.as_ref().is_some_and(|child| child.id() != pid) {
+                return None;
+            }
+            Some((
+                pid,
+                r["process_start_time"].as_u64()?,
+                p.to.clone(),
+                p.approved_sha256,
+            ))
         });
         let tick = fs::metadata(Path::new(&config.paths.state_dir).join("core-tick.json"))
             .and_then(|m| m.modified())
             .ok();
-        if build_matches && tick.is_some() && tick != health.tick {
+        if health.instance != instance {
+            health.reset_instance();
+            health.instance = instance;
+            // A persisted tick may belong to the previous Core. Establish a baseline and
+            // require three subsequent advances from this same live, approved instance.
+            health.tick = tick;
+        } else if health.instance.is_some() && tick.is_some() && tick != health.tick {
             health.tick = tick;
             health.ticks += 1;
-        }
-        if build_matches && health.ticks >= 3 && !core_lock_free(config)? {
-            advance(
-                c,
-                &p,
-                PromotionEvent::CoreHealthy {
-                    build: candidate.source_tree,
-                },
-                None,
-            )?;
-            return Ok(true);
         }
         if health.exits >= 3
             || health
@@ -1722,6 +1769,15 @@ pub fn tick(
                         "Core health timeout or build mismatch"
                     }
                     .into(),
+                },
+                None,
+            )?;
+        } else if health.instance.is_some() && health.ticks >= 3 {
+            advance(
+                c,
+                &p,
+                PromotionEvent::CoreHealthy {
+                    build: candidate.source_tree,
                 },
                 None,
             )?;
@@ -2042,6 +2098,7 @@ pub fn write_fixture_release(source: &Path, destination: &Path, fixture: &str) -
             | "healthy6"
             | "idle6"
             | "crash6"
+            | "tickcrash6"
             | "fail6"
             | "loop5"
             | "loop6"
@@ -2108,6 +2165,16 @@ pub fn run_fixture(config: &DaemonConfig, instance: &str) -> io::Result<bool> {
                 &serde_json::json!({"last_tick_ms":0,"slowest_claim_ms":0,"open_claims":0,"live_jobs":0,"live_worktrees":0,"tick_unix":now(),"slow_tick_streak":0}),
             )?;
         }
+        if fixture.starts_with("tickcrash") {
+            // Leave exactly one completed tick visible to the supervisor before each exit.
+            let exit = Path::new(&config.paths.state_dir)
+                .join(format!("fixture-tick-exit-{}", std::process::id()));
+            let waiting = Instant::now();
+            while !exit.exists() && waiting.elapsed() < Duration::from_secs(30) {
+                thread::sleep(Duration::from_millis(10));
+            }
+            return Err(invalid("fixture Core crash after one tick"));
+        }
         thread::sleep(Duration::from_millis(config.tick_interval_ms.max(10)));
     }
     Ok(true)
@@ -2156,6 +2223,162 @@ mod tests {
     use std::fs;
     #[cfg(unix)]
     use std::path::Path;
+
+    #[test]
+    fn c8_d_switch_backup_requirement_uses_live_database_schema() {
+        // adv2: from is the pointer's history, not proof that the DB still needs migration.
+        for (from, target, db, with_backup, allowed) in [
+            (5, 5, 5, false, true),
+            (5, 6, 5, false, false),
+            (6, 5, 5, false, true), // F-REL33(c), after manual restore
+            (6, 5, 6, true, false), // a backup cannot authorize schema downgrade
+        ] {
+            let connection = thala_store::connection::open_in_memory().unwrap();
+            connection.pragma_update(None, "user_version", db).unwrap();
+            release_row(&connection, "from", from);
+            release_row(&connection, "to", target);
+            let promotion = write::insert_release_promotion(
+                &connection,
+                &ReleasePromotionRecord {
+                    id: PromotionId("switch".into()),
+                    from: Some(ReleaseId("from".into())),
+                    to: ReleaseId("to".into()),
+                    approved_sha256: Digest::of(b"approved"),
+                    origin: "fixture".into(),
+                    state: PromotionStateKind::Requested,
+                    backup: None,
+                    backup_sha256: None,
+                    reason: None,
+                    requested_seq: Seq(0),
+                    updated_seq: Seq(0),
+                },
+            )
+            .unwrap();
+            if with_backup {
+                write::advance_release_promotion(
+                    &connection,
+                    &promotion.id,
+                    &PromotionEvent::BackupWritten {
+                        path: "backups/verified.sqlite".into(),
+                    },
+                    Some(&Digest::of(b"backup")),
+                )
+                .unwrap();
+            }
+            let result = write::advance_release_promotion(
+                &connection,
+                &promotion.id,
+                &PromotionEvent::CurrentSwitched,
+                None,
+            );
+            assert_eq!(
+                result.is_ok(),
+                allowed,
+                "from={from} target={target} db={db}: {result:?}"
+            );
+            let stored = facts::load_release_promotions(&connection)
+                .unwrap()
+                .pop()
+                .unwrap();
+            assert_eq!(
+                stored.state,
+                if allowed {
+                    PromotionStateKind::Switched
+                } else if with_backup {
+                    PromotionStateKind::BackedUp
+                } else {
+                    PromotionStateKind::Requested
+                }
+            );
+            assert_eq!(
+                connection
+                    .pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
+                    .unwrap(),
+                db
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn s17c_9_probe_drains_stdout_written_between_read_and_exit() {
+        use std::io::Write;
+        let manifest = ReleaseManifestRecord {
+            format_version: 1,
+            release: ReleaseId("fixture".into()),
+            source_tree: Some(BuildId(Digest::of(b"source"))),
+            binary_sha256: Digest::of(b"binary"),
+            schema_version: 5,
+            daemon_protocol: DAEMON_PROTOCOL,
+            monitor_wire: MONITOR_WIRE,
+            envelope_format: 1,
+            terminal_contract: 1,
+            stage_contract: 1,
+            build_flavor: BuildFlavorKind::Release,
+        };
+        let json = serde_json::to_string(&manifest).unwrap();
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "read -r signal; printf '%s' \"$1\"", "probe", &json])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        crate::platform::unix::release_probe_nonblocking(&stdout).unwrap();
+        let mut first = true;
+        let bytes = probe_output(
+            &mut stdout,
+            || {
+                if first {
+                    first = false;
+                    // First read is WouldBlock. Only now permit the real child to write and exit.
+                    child.stdin.take().unwrap().write_all(b"go\n")?;
+                    return child.wait().map(Some);
+                }
+                child.try_wait()
+            },
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<ReleaseManifestRecord>(&bytes).unwrap(),
+            manifest
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn s17c_9_probe_stdout_drain_keeps_size_and_total_timeout_limits() {
+        use std::os::unix::process::ExitStatusExt;
+        for size in [4096, 4097] {
+            let mut stdout = io::Cursor::new(vec![b'x'; size]);
+            let result = probe_output(
+                &mut stdout,
+                || Ok(Some(std::process::ExitStatus::from_raw(0))),
+                Duration::from_secs(1),
+            );
+            if size == 4096 {
+                assert_eq!(result.unwrap().len(), 4096);
+            } else {
+                assert!(result.unwrap_err().to_string().contains("4 KiB"));
+            }
+        }
+        // Model a descendant holding stdout open without producing bytes after the direct
+        // child exits. The original total deadline must also bound this post-exit drain.
+        struct Pending;
+        impl Read for Pending {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::WouldBlock.into())
+            }
+        }
+        let error = probe_output(
+            &mut Pending,
+            || Ok(Some(std::process::ExitStatus::from_raw(0))),
+            Duration::from_millis(20),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("timeout"));
+    }
 
     #[cfg(unix)]
     #[test]

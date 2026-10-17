@@ -4069,25 +4069,21 @@ fn manifest_schema_version(
         .and_then(|version| i64::try_from(version).ok()))
 }
 
-/// A switch needs a backup only when it is a migration, the target schema is ahead of the
-/// database, or the from/to schemas cannot be proved equal. Unknown manifests fail closed.
+/// A switch needs a backup only if the live database must migrate to the target schema.
+/// The previous pointer may still name a newer release after restore (D-31, adv2).
+/// Unknown target schemas fail closed; a backup never authorizes schema downgrade.
 fn switch_requires_backup(
     tx: &Transaction<'_>,
     current: &thala_domain::release::ReleasePromotionRecord,
 ) -> Result<bool, StoreError> {
     let to_schema = manifest_schema_version(tx, current.to.0.as_str())?;
-    let from_schema = match current.from.as_ref() {
-        Some(release) => Some(manifest_schema_version(tx, release.0.as_str())?),
-        None => None,
-    };
     let user_version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    let fail_closed = to_schema.is_none() || matches!(from_schema, Some(None));
-    let schemas_differ = matches!(
-        (from_schema, to_schema),
-        (Some(Some(from)), Some(to)) if from != to
-    );
-    let target_ahead = to_schema.is_some_and(|schema| schema > user_version);
-    Ok(fail_closed || schemas_differ || target_ahead)
+    if to_schema.is_some_and(|schema| schema < user_version) {
+        return Err(StoreError::InvalidData(
+            "CurrentSwitched 不得將現役 DB schema 降版".into(),
+        ));
+    }
+    Ok(to_schema.map_or(true, |schema| schema > user_version))
 }
 
 fn image_adoption_id(origin: &str, promotion_id: &str) -> Option<String> {
@@ -4192,12 +4188,13 @@ pub fn advance_release_promotion(
             next.backup_sha256 = Some(*digest);
         }
         if next.state == thala_domain::release::PromotionStateKind::Switched {
+            let requires_backup = switch_requires_backup(tx, &current)?;
             let missing_backup = next
                 .backup
                 .as_deref()
                 .map_or(true, |path| path.trim().is_empty())
                 || next.backup_sha256.is_none();
-            if missing_backup && switch_requires_backup(tx, &current)? {
+            if missing_backup && requires_backup {
                 return Err(StoreError::InvalidData(
                     "CurrentSwitched 需要有效的 backup path 與 backup_sha256".into(),
                 ));

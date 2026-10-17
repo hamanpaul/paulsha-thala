@@ -820,6 +820,112 @@ mod lifecycle {
     }
 
     #[test]
+    fn s17c_9_image_return_a_b_a_reevaluates_current_after_schema_restore() {
+        use thala_domain::{digest::Digest, ids::BuildId};
+        let mut f = Fixture::new();
+        let a = f.install("healthy5");
+        f.seed(&a);
+        let b = f.install("healthy6");
+        let image_a = BuildId(Digest([1; 32]));
+        let image_b = BuildId(Digest([2; 32]));
+        release::consider_fixture_image(f.connection.as_ref().unwrap(), &f.config, &a, image_a)
+            .unwrap();
+        thala_store::write::set_dispatch_gate(
+            f.connection.as_ref().unwrap(),
+            DispatchGateReason::Drain,
+            "operator",
+            "image upgrade",
+            true,
+        )
+        .unwrap();
+        release::consider_fixture_image(f.connection.as_ref().unwrap(), &f.config, &b, image_b)
+            .unwrap();
+        let healthy = f.drive(PromotionStateKind::Healthy);
+        assert_eq!(healthy.to, b.release);
+        if let Some(mut child) = f.child.take() {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        f.connection.take();
+        let database = Path::new(&f.config.paths.state_db);
+        release::restore_database(
+            database,
+            &f.root.path().join(healthy.backup.unwrap()),
+            None,
+            true,
+            "fixture-operator",
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        f.connection = Some(thala_store::connection::open_path(database).unwrap());
+        let c = f.connection.as_ref().unwrap();
+        assert_eq!(
+            c.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
+                .unwrap(),
+            5
+        );
+        assert_eq!(
+            thala_store::facts::load_release_promotions(c)
+                .unwrap()
+                .last()
+                .unwrap()
+                .state,
+            PromotionStateKind::RolledBack
+        );
+        assert_eq!(
+            thala_store::facts::load_image_adoptions(c)
+                .unwrap()
+                .last()
+                .unwrap()
+                .1,
+            image_a.0.to_string()
+        );
+        assert_eq!(
+            fs::read_link(f.root.path().join("releases/current")).unwrap(),
+            PathBuf::from(format!("build-{}", b.release.0))
+        );
+
+        // The restored adoption says A, but the on-disk pointer is B6: startup must re-evaluate.
+        release::consider_fixture_image(c, &f.config, &a, image_a).unwrap();
+        let adopted = f.drive(PromotionStateKind::Healthy);
+        assert_eq!(
+            (adopted.from, adopted.to),
+            (Some(b.release), a.release.clone())
+        );
+        assert!(adopted.backup.is_none());
+        assert!(adopted.backup_sha256.is_none());
+        assert_eq!(
+            fs::read_link(f.root.path().join("releases/current")).unwrap(),
+            PathBuf::from(format!("build-{}", a.release.0))
+        );
+        let c = f.connection.as_ref().unwrap();
+        assert_eq!(
+            c.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
+                .unwrap(),
+            5
+        );
+        assert_eq!(
+            thala_store::facts::load_image_adoptions(c)
+                .unwrap()
+                .last()
+                .unwrap()
+                .1,
+            image_a.0.to_string()
+        );
+        let runtime: serde_json::Value =
+            serde_json::from_slice(&fs::read(f.root.path().join("core-runtime.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            runtime["pid"].as_u64(),
+            Some(u64::from(f.child.as_ref().unwrap().id()))
+        );
+        assert_eq!(
+            serde_json::from_value::<Option<BuildId>>(runtime["build"].clone()).unwrap(),
+            a.source_tree
+        );
+    }
+
+    #[test]
     fn c8_d_daemon_crash_mid_switch_resumes_or_rolls_back() {
         crash_matrix(&["backed_up", "switched", "migration_committed"]);
     }
@@ -1030,6 +1136,113 @@ mod lifecycle {
         let new = f.install("crash5");
         f.request(&new);
         f.drive(PromotionStateKind::RolledBack);
+    }
+
+    #[test]
+    fn c8_d_new_core_crashloop_with_one_tick_per_process_restores_backup() {
+        let mut f = Fixture::new();
+        let old = f.install("healthy5");
+        f.seed(&old);
+        let new = f.install("tickcrash6");
+        thala_store::write::set_dispatch_gate(
+            f.connection.as_ref().unwrap(),
+            DispatchGateReason::Drain,
+            "operator",
+            "migration",
+            true,
+        )
+        .unwrap();
+        f.request(&new);
+        let started = Instant::now();
+        let mut instances = std::collections::BTreeMap::new();
+        let mut verified_backup = None;
+        loop {
+            release::tick(
+                &f.config,
+                &f.path,
+                &mut f.connection,
+                &mut f.child,
+                "same_uid_opt_in",
+                "fixture-runtime",
+            )
+            .unwrap();
+            let promotion =
+                thala_store::facts::load_release_promotions(f.connection.as_ref().unwrap())
+                    .unwrap()
+                    .pop()
+                    .unwrap();
+            assert_ne!(
+                promotion.state,
+                PromotionStateKind::Healthy,
+                "three ticks from different Core instances must never satisfy health"
+            );
+            if promotion.state == PromotionStateKind::Switched && verified_backup.is_none() {
+                verified_backup = Some((
+                    promotion
+                        .backup
+                        .clone()
+                        .expect("migration requires a backup"),
+                    promotion
+                        .backup_sha256
+                        .expect("migration requires a backup digest"),
+                ));
+            }
+            if promotion.state == PromotionStateKind::RolledBack {
+                assert_eq!(promotion.reason.as_deref(), Some("restored_from_backup"));
+                break;
+            }
+            if let Ok(bytes) = fs::read(f.root.path().join("core-runtime.json")) {
+                let runtime: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                let pid = runtime["pid"].as_u64().unwrap();
+                let seen = instances
+                    .entry((pid, runtime["process_start_time"].as_u64().unwrap()))
+                    .or_insert(0);
+                if f.root.path().join("core-tick.json").exists() {
+                    *seen += 1;
+                    if *seen >= 2 {
+                        // Let the supervisor observe this instance's only tick before it exits.
+                        fs::write(
+                            f.root.path().join(format!("fixture-tick-exit-{pid}")),
+                            b"exit",
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+            let gates =
+                thala_store::facts::load_dispatch_gates(f.connection.as_ref().unwrap()).unwrap();
+            assert!(gates
+                .iter()
+                .any(|g| g.reason == DispatchGateReason::ReleaseSwitch && g.closed_seq.is_none()));
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "crashloop did not roll back: {promotion:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            instances.len() >= 3,
+            "the crash threshold must observe three different Core instances"
+        );
+        // VACUUM's snapshot predates BackupWritten, so the restored terminal row has no backup
+        // metadata. Verify the backup identity captured before restore against the retained file.
+        let (backup, digest) = verified_backup.expect("migration backup was never recorded");
+        assert_eq!(
+            release::sha256(&f.root.path().join(backup)).unwrap(),
+            digest
+        );
+        assert_eq!(
+            f.connection
+                .as_ref()
+                .unwrap()
+                .pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
+                .unwrap(),
+            5
+        );
+        assert_eq!(
+            fs::read_link(f.root.path().join("releases/current")).unwrap(),
+            PathBuf::from(format!("build-{}", old.release.0))
+        );
     }
     #[test]
     fn c8_d2_incompatible_manifest_refused_requires_drain() {

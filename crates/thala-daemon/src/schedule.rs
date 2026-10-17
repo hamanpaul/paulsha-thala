@@ -50,13 +50,78 @@ pub fn credential_discovery_pending() -> bool {
 }
 
 /// Confirmed source/cache revocation remains authoritative even if a free login command fails.
-/// A harness with declared credential files and a missing source cannot stay logged in.
+/// Local harnesses may authenticate without a file source. Only a previously observed source
+/// can be revoked there; container harnesses always require their declared source files.
 pub fn credential_source_missing(config: &DaemonConfig, harness: HarnessKind) -> bool {
     config.harness_tables.iter().any(|table| {
         table.harness == harness
             && !table.credential_files.is_empty()
             && !crate::cred::missing_config_source_files(config, &table.credential_files).is_empty()
+            && (config.deployment == crate::config::DeploymentKind::Container
+                || load_credential_sources(config)
+                    .map_or(true, |sources| sources.contains_key(&harness)))
     })
+}
+
+const CREDENTIAL_SOURCE_FINGERPRINTS: &str = "credential-source-fingerprints.json";
+
+fn load_credential_sources(config: &DaemonConfig) -> io::Result<BTreeMap<HarnessKind, Digest>> {
+    let path = Path::new(&config.paths.state_dir).join(CREDENTIAL_SOURCE_FINGERPRINTS);
+    match crate::envelope_io::read_json(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        result => result,
+    }
+}
+
+/// Persist only positive, per-harness observations, keeping them after source/cache removal.
+/// These are metadata fingerprints, never credential content or content digests. A fresh daemon
+/// can distinguish revocation from Local's never-configured source without depending on tmpfs.
+fn record_credential_sources(config: &DaemonConfig) -> io::Result<()> {
+    if config.deployment == crate::config::DeploymentKind::Container {
+        return Ok(());
+    }
+    let mut sources = load_credential_sources(config)?;
+    let mut changed = false;
+    for table in &config.harness_tables {
+        let mut files = Vec::new();
+        for file in &table.credential_files {
+            let path = Path::new(&config.paths.credential_source_dir).join(file);
+            match fs::symlink_metadata(path) {
+                Ok(metadata) if metadata.file_type().is_file() => files.push((
+                    file,
+                    metadata.len(),
+                    metadata
+                        .modified()?
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_nanos(),
+                    inode(&metadata),
+                )),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "credential source entry is not a regular file",
+                    ))
+                }
+            }
+        }
+        if !files.is_empty() {
+            let fingerprint = Digest::of(&files);
+            if sources.get(&table.harness) != Some(&fingerprint) {
+                sources.insert(table.harness, fingerprint);
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        crate::envelope_io::write_json_atomic(
+            Path::new(&config.paths.state_dir).join(CREDENTIAL_SOURCE_FINGERPRINTS),
+            &sources,
+        )?;
+    }
+    Ok(())
 }
 
 pub fn credential_revoked(harness: HarnessKind) -> bool {
@@ -156,7 +221,8 @@ fn tick_state(context: TickContext<'_>, state: &mut ScheduleState) -> io::Result
         let source = Path::new(&config.paths.credential_source_dir);
         let cache = Path::new(&config.paths.credential_cache_dir);
         let cache_generation = credential_contents_fingerprint(cache).ok();
-        let fingerprint = source_fingerprint(config, source, false, false);
+        let fingerprint = record_credential_sources(config)
+            .and_then(|()| source_fingerprint(config, source, false, false));
         let include_contents =
             state.credential_source.is_none() || state.credential_polls % 10 == 0;
         let mut result = fingerprint.and_then(|fingerprint| {
@@ -193,13 +259,10 @@ fn tick_state(context: TickContext<'_>, state: &mut ScheduleState) -> io::Result
                     .extend(config.harness_tables.iter().map(|table| table.harness));
             }
             for table in &config.harness_tables {
-                if table.credential_files.is_empty()
-                    || crate::cred::missing_config_source_files(config, &table.credential_files)
-                        .is_empty()
-                {
-                    state.revoked_credentials.remove(&table.harness);
-                } else {
+                if credential_source_missing(config, table.harness) {
                     state.revoked_credentials.insert(table.harness);
+                } else {
+                    state.revoked_credentials.remove(&table.harness);
                 }
             }
             state.credential_source = Some(fingerprint);
@@ -619,6 +682,77 @@ mod tests {
             "powershell_bin": "pwsh", "inherited_env": {}, "toolchain_executables": {}
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn s11_12_local_credential_removal_remains_revoked_after_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = config(directory.path());
+        let auth = Path::new(&config.paths.credential_source_dir).join(".codex/auth.json");
+        fs::create_dir_all(auth.parent().unwrap()).unwrap();
+        fs::write(&auth, b"wp8-private-source-canary").unwrap();
+        crate::cred::sync_config(&config).unwrap();
+        let db = directory.path().join("test.db");
+        let connection = thala_store::connection::open_path(&db).unwrap();
+        tick_state(
+            TickContext {
+                connection: &connection,
+                config: &config,
+                now_unix: 100,
+                pending: &BTreeSet::new(),
+            },
+            &mut ScheduleState::default(),
+        )
+        .unwrap();
+        drop(connection);
+        fs::remove_file(&auth).unwrap();
+        // Startup has already rebuilt an empty cache. Neither the old cache nor scheduler
+        // memory may be needed to recognize this harness's previously observed source.
+        crate::cred::sync_config(&config).unwrap();
+        let connection = thala_store::connection::open_path(&db).unwrap();
+        let mut restarted = ScheduleState::default();
+        tick_state(
+            TickContext {
+                connection: &connection,
+                config: &config,
+                now_unix: 101,
+                pending: &BTreeSet::new(),
+            },
+            &mut restarted,
+        )
+        .unwrap();
+        assert!(restarted.revoked_credentials.contains(&HarnessKind::Codex));
+        assert!(credential_source_missing(&config, HarnessKind::Codex));
+        assert!(
+            !restarted.revoked_credentials.contains(&HarnessKind::Claude),
+            "a source observed for Codex must not revoke an unconfigured Claude harness"
+        );
+        assert!(!credential_source_missing(&config, HarnessKind::Claude));
+        fs::write(&auth, b"wp8-replacement-source-canary").unwrap();
+        tick_state(
+            TickContext {
+                connection: &connection,
+                config: &config,
+                now_unix: 131,
+                pending: &BTreeSet::new(),
+            },
+            &mut restarted,
+        )
+        .unwrap();
+        assert!(!restarted.revoked_credentials.contains(&HarnessKind::Codex));
+        assert!(!credential_source_missing(&config, HarnessKind::Codex));
+        for entry in fs::read_dir(&config.paths.state_dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                let bytes = fs::read(path).unwrap();
+                for secret in [
+                    b"wp8-private-source-canary".as_slice(),
+                    b"wp8-replacement-source-canary",
+                ] {
+                    assert!(!bytes.windows(secret.len()).any(|window| window == secret));
+                }
+            }
+        }
     }
 
     #[test]

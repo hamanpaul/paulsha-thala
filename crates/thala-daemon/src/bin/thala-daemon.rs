@@ -2715,6 +2715,7 @@ mod tests {
         should_log_core_lock_transition, try_lock, write_daemon_doctor, write_daemon_ready,
         CoreLockObservation, DaemonDeadlines, DaemonReady,
     };
+    use std::collections::{BTreeMap, BTreeSet};
     use std::ffi::OsString;
     use std::fs;
     use thala_daemon::crash_point::CrashPoint;
@@ -3550,7 +3551,120 @@ esac
     }
 
     #[test]
+    fn s11_12_login_timeout_respects_local_credential_history() {
+        const CHILD: &str = "THALA_WP8_CREDENTIAL_HISTORY_CASE";
+        let Ok(case) = std::env::var(CHILD) else {
+            for case in ["absent", "empty", "other-harness", "container"] {
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child.env_clear().env(CHILD, case).args([
+                    "--exact",
+                    "tests::s11_12_login_timeout_respects_local_credential_history",
+                    "--nocapture",
+                ]);
+                forward_windows_child_env(&mut child);
+                let output = child.output().unwrap();
+                assert!(
+                    output.status.success(),
+                    "{case}: {}\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            return;
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = periodic_config(directory.path());
+        match case.as_str() {
+            "empty" => fs::create_dir_all(&config.paths.credential_source_dir).unwrap(),
+            "other-harness" => {
+                config.harness_tables.push(
+                    thala_daemon::agents::load_harness_command_table(concat!(
+                        env!("CARGO_MANIFEST_DIR"),
+                        "/harness/claude.json"
+                    ))
+                    .unwrap(),
+                );
+                let auth = directory.path().join("source/.claude/.credentials.json");
+                fs::create_dir_all(auth.parent().unwrap()).unwrap();
+                fs::write(auth, b"{}").unwrap();
+            }
+            "container" => config.deployment = thala_daemon::config::DeploymentKind::Container,
+            "absent" => {}
+            _ => panic!("unknown credential history case"),
+        }
+        let connection =
+            thala_store::connection::open_path(&directory.path().join("state.db")).unwrap();
+        thala_daemon::cred::sync_config(&config).unwrap();
+        thala_daemon::schedule::tick(&connection, &config, 100, &BTreeSet::new());
+        thala_daemon::schedule::discovery_queued(HarnessKind::Codex);
+        // A real poll must not turn the first observation of an empty Local source into logout.
+        let previous = DiscoveryRecord {
+            harness: HarnessKind::Codex,
+            cli_present: true,
+            version: Some("1.0".into()),
+            available_models: vec!["codex".into()],
+            login: LoginState::LoggedIn,
+            quota_readable: false,
+            skill_support: SkillSupport::MaterializedDirectory,
+            signals: BTreeSet::from([
+                DiscoverySignalKind::CliVersion,
+                DiscoverySignalKind::LoginStatus,
+            ]),
+            observed_unix: 100,
+            login_failure_valid_until_unix: None,
+        };
+        let mut records = BTreeMap::from([(HarnessKind::Codex, previous.clone())]);
+        super::persist_discovery(&records, &connection, None, true, None).unwrap();
+        // Model a completed version command followed by a timed-out login command.
+        let mut completed = std::collections::VecDeque::from([DiscoveryRecord {
+            login: LoginState::Unknown,
+            signals: BTreeSet::from([DiscoverySignalKind::CliVersion]),
+            observed_unix: 110,
+            ..previous
+        }]);
+        super::drain_discovery(
+            &mut Vec::new(),
+            &mut completed,
+            &mut BTreeSet::from([HarnessKind::Codex]),
+            &mut records,
+            &mut BTreeMap::new(),
+            &connection,
+            &config,
+            None,
+        )
+        .unwrap();
+        let (durable, _) =
+            thala_store::facts::load_runtime_agent_observations(&connection).unwrap();
+        let expected = if case == "container" {
+            LoginState::LoggedOut
+        } else {
+            LoginState::LoggedIn
+        };
+        assert_eq!(durable[0].login, expected);
+    }
+
+    #[test]
     fn s11_12_login_timeout_revokes_logged_in_when_credential_source_is_missing() {
+        // A fresh daemon has its own scheduler clock and source generation. Other fixtures
+        // advance synthetic clocks, so a mutex alone cannot guarantee that this first poll runs.
+        const CHILD: &str = "THALA_WP8_CREDENTIAL_REVOCATION_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.env_clear().env(CHILD, "1").args([
+                "--exact",
+                "tests::s11_12_login_timeout_revokes_logged_in_when_credential_source_is_missing",
+                "--nocapture",
+            ]);
+            forward_windows_child_env(&mut child);
+            let output = child.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
         let _schedule_guard = DISCOVERY_SCHEDULE_TEST_LOCK.lock().unwrap();
         let directory = tempfile::tempdir().unwrap();
         let config = periodic_config(directory.path());
@@ -3577,6 +3691,8 @@ esac
             &config,
             HarnessKind::Codex
         ));
+        // Like run_periodic_discovery, acknowledge queuing a pass with the current cache.
+        thala_daemon::schedule::discovery_queued(HarnessKind::Codex);
         let previous = DiscoveryRecord {
             harness: HarnessKind::Codex,
             cli_present: true,

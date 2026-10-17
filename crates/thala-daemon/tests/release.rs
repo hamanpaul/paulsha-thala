@@ -1106,7 +1106,22 @@ mod lifecycle {
             .into_owned();
         f.config.credential_poll_secs = 1;
         f.config.discovery_interval_secs = 1;
+        f.config.discovery_concurrency = 3;
         f.config.tick_interval_ms = 10;
+        super::common::cli::configure_fake_discovery(
+            &runtime,
+            &mut f.config,
+            &serde_json::json!({
+                "codex_login_status": "Logged in using ChatGPT",
+                "claude_login_status": "{\"loggedIn\":true}",
+                "discovery_log_per_invocation": true,
+                "discovery_log_dir": runtime.root.path().join("discovery-argv"),
+            }),
+        )
+        .unwrap();
+        let credential_source = Path::new(&f.config.paths.credential_source_dir).join(".codex");
+        fs::create_dir_all(&credential_source).unwrap();
+        fs::write(credential_source.join("auth.json"), b"fake credential").unwrap();
         fs::set_permissions(f.root.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let old = f.install("healthy5");
         f.seed(&old);
@@ -1114,7 +1129,7 @@ mod lifecycle {
         let backup = f.root.path().join("manual.sqlite");
         release::backup_database(Path::new(&f.config.paths.state_db), &backup).unwrap();
         let mut daemon = super::common::daemon::spawn_daemon(&runtime, &f.config).unwrap();
-        let wait_for_refresh = |daemon: &mut Child| {
+        let wait_for_refresh = |daemon: &mut Child, phase: &str| {
             let start = Instant::now();
             loop {
                 assert!(
@@ -1130,24 +1145,28 @@ mod lifecycle {
                     .0;
                 let freshness = thala_store::facts::load_refresh_freshness(&connection).unwrap();
                 if !observed.is_empty()
-                    && freshness.iter().any(|row| {
-                        row.kind == RefreshKind::AgentDiscovery && row.last_error.is_none()
-                    })
-                    && freshness.iter().any(|row| {
-                        row.kind == RefreshKind::CredentialPoll && row.last_ok_unix.is_some()
-                    })
+                    && [RefreshKind::AgentDiscovery, RefreshKind::CredentialPoll]
+                        .iter()
+                        .all(|kind| {
+                            freshness.iter().any(|row| {
+                                row.kind == *kind
+                                    && row.last_ok_unix.is_some()
+                                    && row.last_error.is_none()
+                            })
+                        })
                 {
                     break;
                 }
                 assert!(
                     start.elapsed() < Duration::from_secs(45),
-                    "worker refresh did not resume: {}",
+                    "worker refresh did not complete {phase}; observations: {observed:#?}; freshness: {freshness:#?}; fake argv: {:#?}; daemon stderr:\n{}",
+                    super::common::discovery::argv_log(&runtime),
                     super::common::daemon::stderr_text(daemon)
                 );
                 std::thread::sleep(Duration::from_millis(20));
             }
         };
-        wait_for_refresh(daemon.child());
+        wait_for_refresh(daemon.child(), "before restore");
         if let Some(candidate) = candidate {
             thala_store::write::set_dispatch_gate(
                 f.connection.as_ref().unwrap(),
@@ -1223,15 +1242,17 @@ mod lifecycle {
             true,
         )
         .unwrap();
-        thala_store::write::record_refresh_freshness(
-            &connection,
-            RefreshKind::AgentDiscovery,
-            0,
-            Some("manual agent refresh requested"),
-        )
-        .unwrap();
+        for kind in [RefreshKind::AgentDiscovery, RefreshKind::CredentialPoll] {
+            thala_store::write::record_refresh_freshness(
+                &connection,
+                kind,
+                0,
+                Some("refresh after restore requested"),
+            )
+            .unwrap();
+        }
         drop(connection);
-        wait_for_refresh(daemon.child());
+        wait_for_refresh(daemon.child(), "after restore");
     }
 
     #[test]

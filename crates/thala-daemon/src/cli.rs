@@ -92,6 +92,15 @@ enum Commands {
         #[command(flatten)]
         output: OutputOptions,
     },
+    #[command(about = "讀取 job 的用量與派工選模紀錄")]
+    Inspect {
+        #[arg(long, value_name = "CLAIM")]
+        claim: String,
+        #[arg(value_name = "JOB@ATTEMPT")]
+        job: String,
+        #[command(flatten)]
+        output: OutputOptions,
+    },
     #[command(about = "回答目前開放的問題")]
     Decide {
         #[arg(long, value_name = "CLAIM", help = "claim id")]
@@ -329,6 +338,7 @@ fn handle_command(
                 json_output(&status)
             }
         }
+        Commands::Inspect { claim, job, output } => inspect_job(config, &claim, &job, output.text),
         Commands::Decide {
             claim,
             question,
@@ -651,6 +661,80 @@ fn cancel(
             "訊息": "已結案，取消要求已寫入",
         }))
     }
+}
+
+pub(crate) fn inspect_job(
+    config: &DaemonConfig,
+    claim: &str,
+    job: &str,
+    text: bool,
+) -> Result<String, CliError> {
+    validate_claim_id(claim)?;
+    let (id, attempt) = job
+        .rsplit_once('@')
+        .ok_or(CliError::Input("job 格式應為 JOB@ATTEMPT"))?;
+    validate_claim_id(id)?;
+    let attempt: u32 = attempt
+        .parse()
+        .ok()
+        .filter(|attempt| *attempt > 0)
+        .ok_or(CliError::Input("attempt 必須為正整數"))?;
+    let query = MonitorQuery::Inspect {
+        claim: ClaimId::from(claim),
+        target: thala_domain::projection::InspectTarget::Job(JobRef {
+            job: JobId::from(id),
+            attempt,
+        }),
+    };
+    let request = MonitorRequest {
+        protocol: MonitorProtocolVersion(2),
+        query: query.clone(),
+    };
+    let reply = match crate::monitor::client::request(&config.paths.monitor_endpoint, &request) {
+        Ok(reply) => reply,
+        Err(_) => {
+            let connection =
+                thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
+                    .map_err(|_| CliError::Store)?;
+            crate::monitor::server::query(
+                &connection,
+                &query,
+                Path::new(&config.paths.state_dir),
+                Path::new(&config.paths.runtime_root),
+            )
+        }
+    };
+    match reply {
+        MonitorReply::Inspect(view) if text => Ok(render_inspect_text(&view)),
+        MonitorReply::Inspect(view) => json_output(&view),
+        MonitorReply::Error(MonitorError::NotFound) => Err(CliError::Rejected("找不到指定 job")),
+        _ => Err(CliError::Store),
+    }
+}
+
+fn render_inspect_text(view: &thala_domain::projection::InspectView) -> String {
+    let thala_domain::projection::InspectView::Job {
+        job, usage, trace, ..
+    } = view
+    else {
+        return String::new();
+    };
+    let mut lines = vec![format!("job {}@{}", job.r#ref.job, job.r#ref.attempt)];
+    if let Some(usage) = usage {
+        lines.push(format!(
+            "用量：input {}，output {}，cache read {}，cache write {}，來源 {:?}",
+            usage.input_tokens,
+            usage.output_tokens,
+            usage.cache_read_tokens,
+            usage.cache_write_tokens,
+            usage.source
+        ));
+    }
+    if let Some(cost) = usage.as_ref().and_then(|usage| usage.cost_micros) {
+        lines.push(format!("成本 microUSD {cost}"));
+    }
+    lines.extend(status_budget_lines(None, trace.as_ref()));
+    lines.join("\n")
 }
 
 fn status_view(config: &DaemonConfig, claim: Option<&ClaimId>) -> Result<StatusView, CliError> {
@@ -1338,6 +1422,9 @@ fn status_budget_lines(
     let Some(fallback) = fallback else {
         return lines;
     };
+    for (model, reason) in &fallback.excluded {
+        lines.push(format!("排除 {}/{}：{reason}", model.harness, model.model));
+    }
     for skip in &fallback.skipped {
         let weekly = skip
             .effective_weekly_remaining_pct
@@ -1937,6 +2024,9 @@ mod wp3_drain_cli_entry_tests {
         use thala_domain::resource::{AvailabilityDecision, FallbackSkipRecord, FallbackTrace};
 
         let trace = FallbackTrace {
+            candidates: Vec::new(),
+            excluded: Vec::new(),
+            reason: None,
             skipped: vec![FallbackSkipRecord {
                 agent_model: AgentModel {
                     harness: "codex".into(),
@@ -1983,6 +2073,9 @@ mod wp3_drain_cli_entry_tests {
             cost_micros: None,
         };
         let trace = FallbackTrace {
+            candidates: Vec::new(),
+            excluded: Vec::new(),
+            reason: None,
             skipped: vec![FallbackSkipRecord {
                 agent_model: AgentModel {
                     harness: "claude".into(),
@@ -2013,5 +2106,14 @@ mod wp3_drain_cli_entry_tests {
         );
         assert!(text.contains("選中 pi/model"), "{text}");
         assert!(text.contains("API 剩餘 100"), "{text}");
+    }
+}
+
+#[cfg(test)]
+mod wp7_inspect_tests {
+    use super::*;
+    #[test]
+    fn s17_1_inspect_job_cli_accepts_usage_trace_query() {
+        assert!(Cli::try_parse_from(["thala", "inspect", "--claim", "c", "j@1", "--text"]).is_ok());
     }
 }

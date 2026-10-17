@@ -281,7 +281,7 @@ fn harvest_job(
     )?;
     let planner_plan = planner_plan_output(&facts, job, &result);
     let (settle, release) = settlement_entries(connection, job)?;
-    let stdout = read_job_stdout(&runtime_dir);
+    let stdout = read_job_output(&runtime_dir, &launch, runtime.launched_unix)?;
     let usage = usage_from_stdout(
         &job.agent_model.harness,
         &job.r#ref,
@@ -1346,15 +1346,325 @@ fn quota_snapshot_after_stdout(
     }
 }
 
+#[cfg(test)]
 fn read_job_stdout(runtime_dir: &Path) -> Vec<u8> {
-    match read_limited_nofollow(&runtime_dir.join("stdout.log"), STDOUT_LIMIT) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
-        Err(error) => {
-            eprintln!("忽略無法讀取的 stdout.log：{error}");
-            Vec::new()
+    compact_job_events(&runtime_dir.join("stdout.log"), 0).unwrap()
+}
+
+// Only bounded, relevant observations survive; the total log length is unrestricted.
+fn compact_job_events(path: &Path, fallback_time: u64) -> io::Result<Vec<u8>> {
+    let mut retained = BTreeMap::<String, (u64, serde_json::Value)>::new();
+    stream_job_events(path, |mut value| {
+        if !value.is_object() {
+            return;
+        }
+        if event_time(&value).is_none() {
+            value["timestamp"] = fallback_time.into();
+        }
+        let time = event_time(&value).unwrap_or(fallback_time);
+        for harness in ["codex", "claude", "pi"] {
+            let job = thala_domain::job::JobRef {
+                job: thala_domain::ids::JobId::from("observation"),
+                attempt: 1,
+            };
+            let model = thala_domain::authorization::AgentModel {
+                harness: harness.into(),
+                model: String::new(),
+            };
+            if usage_from_event(harness, &job, &model, &value).is_some() {
+                retained.insert(format!("usage:{harness}"), (time, value.clone()));
+            }
+            for window in quota_windows_from_event(harness, &value, fallback_time) {
+                let key = format!("{harness}:{:?}", window.window);
+                if retained.get(&key).map_or(true, |(old, _)| time >= *old) {
+                    retained.insert(key, (time, value.clone()));
+                }
+            }
+        }
+        if value.get("type").and_then(serde_json::Value::as_str) == Some("thread.started") {
+            if let Some(id) = value.get("thread_id").and_then(serde_json::Value::as_str) {
+                // Keep at most two identities: ambiguity is terminal for rollout attribution.
+                let key = format!("thread:{id}");
+                if retained
+                    .keys()
+                    .filter(|key| key.starts_with("thread:"))
+                    .count()
+                    < 2
+                {
+                    retained.insert(key, (time, value));
+                }
+            }
+        }
+    })?;
+    let mut bytes = Vec::new();
+    for (_, value) in retained.into_values() {
+        serde_json::to_writer(&mut bytes, &value)
+            .map_err(|error| invalid_data(&error.to_string()))?;
+        bytes.push(b'\n');
+    }
+    Ok(bytes)
+}
+
+fn read_job_output(
+    runtime_dir: &Path,
+    launch: &thala_domain::job::LaunchRecord,
+    launched_unix: u64,
+) -> io::Result<Vec<u8>> {
+    let mut stdout = compact_job_events(&runtime_dir.join("stdout.log"), launched_unix)?;
+    if launch.agent_model.harness != "codex" {
+        return Ok(stdout);
+    }
+    let ids: BTreeSet<_> = json_values(&stdout)
+        .iter()
+        .filter(|event| {
+            event.get("type").and_then(serde_json::Value::as_str) == Some("thread.started")
+        })
+        .filter_map(|event| {
+            event
+                .get("thread_id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect();
+    let Some(id) = ids.iter().next().filter(|_| ids.len() == 1) else {
+        return Ok(stdout);
+    };
+    if id.is_empty()
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Ok(stdout);
+    }
+    let home = launch
+        .env
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("CODEX_HOME"))
+        .map(|(_, value)| std::path::PathBuf::from(value))
+        .unwrap_or_else(|| Path::new(&launch.job_home).join(".codex"));
+    if !home.is_absolute() {
+        return Ok(stdout);
+    }
+    for ancestor in home.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        if let Ok(metadata) = fs::symlink_metadata(ancestor) {
+            if metadata.file_type().is_symlink() {
+                return Err(invalid_data("CODEX_HOME contains a symlink"));
+            }
         }
     }
+    let mut matching = Vec::new();
+    collect_job_rollouts(&home.join("sessions"), id, 0, &mut matching)?;
+    if matching.len() == 1 {
+        stdout.extend(compact_job_events(&matching[0], launched_unix)?);
+    }
+    Ok(stdout)
+}
+
+fn collect_job_rollouts(
+    directory: &Path,
+    id: &str,
+    depth: usize,
+    matching: &mut Vec<std::path::PathBuf>,
+) -> io::Result<()> {
+    if depth > 4 || matching.len() > 1 {
+        return Ok(());
+    }
+    match fs::symlink_metadata(directory) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+        Ok(_) => return Err(invalid_data("rollout directory is not a regular directory")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    }
+    let suffix = format!("-{id}.jsonl");
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            collect_job_rollouts(&entry.path(), id, depth + 1, matching)?;
+        } else if kind.is_file() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("rollout-") && name.ends_with(&suffix) {
+                matching.push(entry.path());
+            }
+        }
+        if matching.len() > 1 {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn stream_job_events(path: &Path, mut visit: impl FnMut(serde_json::Value)) -> io::Result<()> {
+    use std::io::BufRead;
+    let file = match open_job_stream(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(invalid_data("job output is not a regular file"));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if file.metadata()?.file_attributes() & 0x400 != 0 {
+            return Err(invalid_data("job output is a reparse point"));
+        }
+    }
+    let mut reader = io::BufReader::new(file);
+    let mut line = Vec::new();
+    let mut pending = Vec::new();
+    let mut oversized = false;
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            if !oversized && !line.is_empty() {
+                visit_job_line(&line, &mut pending, &mut visit);
+            }
+            break;
+        }
+        let newline = buf.iter().position(|b| *b == b'\n');
+        let count = newline.map_or(buf.len(), |i| i + 1);
+        if line.len().saturating_add(count) > STDOUT_LIMIT {
+            oversized = true;
+            line.clear();
+            pending.clear();
+        }
+        if !oversized {
+            line.extend_from_slice(&buf[..count]);
+        }
+        reader.consume(count);
+        if newline.is_some() {
+            if !oversized {
+                visit_job_line(&line, &mut pending, &mut visit);
+            }
+            line.clear();
+            oversized = false;
+        }
+    }
+    Ok(())
+}
+
+fn visit_job_line(line: &[u8], pending: &mut Vec<u8>, visit: &mut impl FnMut(serde_json::Value)) {
+    // A JSONL event or a new pretty response starts at column zero. Recover there after a
+    // truncated event; indented continuation lines may complete a bounded pretty response.
+    if line.first() == Some(&b'{') {
+        pending.clear();
+    }
+    if pending.len().saturating_add(line.len()) > STDOUT_LIMIT {
+        pending.clear();
+        return;
+    }
+    pending.extend_from_slice(line);
+    match serde_json::from_slice(pending) {
+        Ok(value) => {
+            visit(value);
+            pending.clear();
+        }
+        Err(error) if error.is_eof() => {}
+        Err(_) => pending.clear(),
+    }
+}
+
+fn open_job_stream(path: &Path) -> io::Result<fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut directory = fs::File::open(if path.is_absolute() { "/" } else { "." })?;
+        let components = path.components().collect::<Vec<_>>();
+        for (index, component) in components.iter().enumerate() {
+            let name = match component {
+                std::path::Component::Normal(name) => *name,
+                std::path::Component::RootDir => continue,
+                _ => return Err(invalid_data("job output path has a non-normal component")),
+            };
+            let last = index + 1 == components.len();
+            // /proc/self/fd anchors each lookup to the directory handle already held. Only
+            // that kernel-managed fd link is followed; O_NOFOLLOW rejects every job component.
+            let anchored = Path::new("/proc/self/fd")
+                .join(directory.as_raw_fd().to_string())
+                .join(name);
+            directory = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(
+                    libc::O_CLOEXEC
+                        | libc::O_NOFOLLOW
+                        | if last {
+                            libc::O_NONBLOCK
+                        } else {
+                            libc::O_DIRECTORY
+                        },
+                )
+                .open(anchored)?;
+        }
+        Ok(directory)
+    }
+    #[cfg(not(unix))]
+    {
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.custom_flags(0x0020_0000);
+        }
+        options.open(path)
+    }
+}
+
+// SP4 rollout timestamps are UTC RFC3339. Missing/unusable timestamps use launch time,
+// never harvest time, so delayed collection cannot refresh an old quota observation.
+fn event_time(value: &serde_json::Value) -> Option<u64> {
+    let value = value.get("timestamp")?;
+    unix_timestamp(value).or_else(|| utc_timestamp(value.as_str()?))
+}
+
+fn utc_timestamp(text: &str) -> Option<u64> {
+    let (date, time) = text.strip_suffix('Z')?.split_once('T')?;
+    let date = date
+        .split('-')
+        .map(str::parse::<u64>)
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    let time = time
+        .split('.')
+        .next()?
+        .split(':')
+        .map(str::parse::<u64>)
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    if date.len() != 3 || time.len() != 3 {
+        return None;
+    }
+    let (year, month, day) = (date[0], date[1], date[2]);
+    if !(1970..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || time[0] > 23
+        || time[1] > 59
+        || time[2] > 59
+    {
+        return None;
+    }
+    let leap = |y: u64| y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let mut months = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if leap(year) {
+        months[1] = 29;
+    }
+    if day == 0 || day > months[(month - 1) as usize] {
+        return None;
+    }
+    let days: u64 = (1970..year)
+        .map(|y| if leap(y) { 366 } else { 365 })
+        .sum::<u64>()
+        + months[..(month - 1) as usize].iter().sum::<u64>()
+        + day
+        - 1;
+    Some(days * 86400 + time[0] * 3600 + time[1] * 60 + time[2])
 }
 
 fn quota_windows_from_stdout(
@@ -1420,6 +1730,7 @@ fn quota_windows_from_event(
     value: &serde_json::Value,
     observed_unix: u64,
 ) -> Vec<QuotaWindowRecord> {
+    let observed_unix = event_time(value).unwrap_or(observed_unix);
     match harness {
         "claude" => claude_quota_windows(value, observed_unix),
         "codex" => codex_quota_windows(value, observed_unix),
@@ -1480,9 +1791,7 @@ fn codex_quota_windows(value: &serde_json::Value, observed_unix: u64) -> Vec<Quo
     match named_codex_rate_limits(value) {
         Some(Some(limits)) => codex_windows_from_limits(limits, observed_unix),
         Some(None) => Vec::new(),
-        None => find_rate_limits(value)
-            .map(|limits| codex_windows_from_limits(limits, observed_unix))
-            .unwrap_or_default(),
+        None => Vec::new(),
     }
 }
 
@@ -1501,22 +1810,6 @@ fn named_codex_rate_limits(value: &serde_json::Value) -> Option<Option<&serde_js
 
 fn object_field<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
     value.get(key).filter(|field| field.is_object())
-}
-
-fn find_rate_limits(value: &serde_json::Value) -> Option<&serde_json::Value> {
-    if let Some(limits) = object_field(value, "rate_limits") {
-        if limits.get("primary").is_some() || limits.get("secondary").is_some() {
-            return Some(limits);
-        }
-    }
-    match value {
-        serde_json::Value::Object(map) => map
-            .iter()
-            .filter(|(key, _)| key.as_str() != "rate_limits")
-            .find_map(|(_, child)| find_rate_limits(child)),
-        serde_json::Value::Array(items) => items.iter().find_map(find_rate_limits),
-        _ => None,
-    }
 }
 
 fn codex_windows_from_limits(
@@ -2908,5 +3201,101 @@ mod tests {
             br#"{"type":"turn.completed","usage":{}}"#
         )
         .is_none());
+    }
+    #[test]
+    fn s17_2_quota_reverse_harvest_preserves_event_time_and_ttl() {
+        let outcome = JobOutcome::Completed {
+            payload: serde_json::json!({}),
+        };
+        let markers = BTreeSet::new();
+        let older = br#"{"timestamp":1000,"type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":20,"window_minutes":10080,"resets_at":100000},"secondary":null}}}"#;
+        let newer = br#"{"timestamp":2000,"type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":95,"window_minutes":10080,"resets_at":100000},"secondary":null}}}"#;
+        let previous = quota_snapshot_after_stdout(
+            &quota_base("codex"),
+            &observe("codex", newer, &outcome, &markers, 3000),
+        )
+        .unwrap();
+        let updated = quota_snapshot_after_stdout(
+            &previous,
+            &observe("codex", older, &outcome, &markers, 4000),
+        )
+        .unwrap_or(previous);
+        assert_eq!(updated.weekly_remaining_pct, Some(5));
+        assert_eq!(updated.weekly_observed_unix, Some(2000));
+        let expired = quota_snapshot_after_stdout(
+            &quota_base("codex"),
+            &observe("codex", older, &outcome, &markers, 30000),
+        )
+        .unwrap();
+        assert_eq!(
+            expired.weekly_remaining_pct, None,
+            "late harvest cannot renew TTL"
+        );
+    }
+
+    #[test]
+    fn s12_usage_stream_keeps_pretty_response_after_oversized_event() {
+        use std::io::Write;
+        let root = tempfile::tempdir().unwrap();
+        let mut file = fs::File::create(root.path().join("stdout.log")).unwrap();
+        file.write_all(&vec![b'x'; 16 * 1024 * 1024 + 1]).unwrap();
+        writeln!(file).unwrap();
+        writeln!(file, "{{\"unterminated\":").unwrap();
+        writeln!(file,"{{\n  \"usage\": {{\n    \"prompt_tokens\": 1200,\n    \"completion_tokens\": 800,\n    \"total_tokens\": 2000\n  }}\n}}").unwrap();
+        drop(file);
+        let output = read_job_stdout(root.path());
+        let usage = usage_from_stdout(
+            "pi",
+            &JobRef {
+                job: JobId::from("pretty-response"),
+                attempt: 1,
+            },
+            &AgentModel {
+                harness: "pi".into(),
+                model: "m".into(),
+            },
+            &output,
+        )
+        .expect("bounded pretty response remains observable");
+        assert_eq!((usage.input_tokens, usage.output_tokens), (1200, 800));
+    }
+    #[test]
+    fn s12_settle_overrun_long_stdout_keeps_last_valid_usage() {
+        use std::io::Write;
+        let temp = tempfile::tempdir().unwrap();
+        let mut file = fs::File::create(temp.path().join("stdout.log")).unwrap();
+        for _ in 0..17000 {
+            writeln!(file, "{}", "x".repeat(1024)).unwrap();
+        }
+        writeln!(
+            file,
+            r#"{{"usage":{{"prompt_tokens":250000,"completion_tokens":0,"total_tokens":250000}}}}"#
+        )
+        .unwrap();
+        // A malformed later usage must not erase the last observable response.
+        writeln!(file, r#"{{"usage":{{}}}}"#).unwrap();
+        let bytes = read_job_stdout(temp.path());
+        let job = JobRef {
+            job: JobId::from("long-usage"),
+            attempt: 1,
+        };
+        let usage = usage_from_stdout(
+            "pi",
+            &job,
+            &AgentModel {
+                harness: "pi".into(),
+                model: "m".into(),
+            },
+            &bytes,
+        )
+        .expect("tail usage survives total log length");
+        assert_eq!(usage.input_tokens, 250000);
+    }
+
+    // These fixtures run the real harvest entry point and real SQLite transactions. No harness
+    // process or external endpoint is needed; a durable process-tree exit is already recorded.
+    #[cfg(unix)]
+    mod wp7_collection {
+        include!("../tests/common/m4_wp7.rs");
     }
 }

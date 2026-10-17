@@ -373,7 +373,6 @@ pub fn doctor_entry(
     now_unix: u64,
 ) -> Option<thala_domain::projection::DoctorEntry> {
     crate::monitor::m4::forge::configure(config);
-    crate::monitor::m4::api_budget::configure(config);
     let access = config.forge.as_ref()?;
     let degraded = |detail: String| thala_domain::projection::DoctorEntry {
         kind: thala_domain::projection::DoctorKind::ForgeDegraded,

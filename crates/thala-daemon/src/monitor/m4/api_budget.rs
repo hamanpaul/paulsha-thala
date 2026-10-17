@@ -6,33 +6,24 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+#[cfg(test)]
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::OptionalExtension;
-use thala_domain::authorization::{AgentModel, Authorization};
 use thala_domain::budget::{pi_dispatchable_remaining, Units};
 use thala_domain::projection::{
-    ClaimStatusView, DoctorEntry, DoctorKind, MonitorReply, RuntimeStatusView,
+    ClaimStatusView, DoctorEntry, DoctorKind, InspectView, MonitorReply, RuntimeStatusView,
 };
 use thala_domain::release::ApiBudgetStatusView;
-use thala_domain::resource::{
-    fallback_trace, merge_quota_windows, ResourceFacts, SubscriptionAvailability,
-};
-use thala_domain::snapshot::SnapshotBody;
-
-const DEFAULT_WEEKLY_TTL_SECS: u64 = 21_600;
 
 #[derive(Clone)]
 struct ProfileReserve {
     profile: String,
-    models: Vec<String>,
     reserve: Units,
 }
 
 #[derive(Clone)]
 struct ConfiguredApiBudget {
     profiles: Vec<ProfileReserve>,
-    weekly_ttl_secs: u64,
 }
 
 static API_BUDGETS: OnceLock<Mutex<BTreeMap<PathBuf, ConfiguredApiBudget>>> = OnceLock::new();
@@ -49,20 +40,13 @@ pub(crate) fn configure(config: &crate::config::DaemonConfig) {
         .filter(|profile| !profile.profile.is_empty())
         .map(|profile| ProfileReserve {
             profile: profile.profile.clone(),
-            models: profile.models.clone(),
             reserve: profile.reserve_units_per_job,
         })
         .collect::<Vec<_>>();
     if profiles.is_empty() {
         configs.remove(&path);
     } else {
-        configs.insert(
-            path,
-            ConfiguredApiBudget {
-                profiles,
-                weekly_ttl_secs: config.weekly_quota_ttl_secs,
-            },
-        );
+        configs.insert(path, ConfiguredApiBudget { profiles });
     }
 }
 
@@ -73,6 +57,19 @@ pub(crate) fn augment_status(
     state_dir: &Path,
 ) -> MonitorReply {
     match &mut reply {
+        MonitorReply::Inspect(InspectView::Job {
+            job, usage, trace, ..
+        }) => {
+            match thala_store::facts::load_job_usage(connection, &job.r#ref).and_then(|record| {
+                *usage = record;
+                thala_store::facts::load_job_selection_trace(connection, &job.r#ref)
+            }) {
+                Ok(record) => *trace = record,
+                Err(_) => {
+                    return MonitorReply::Error(thala_domain::projection::MonitorError::Malformed)
+                }
+            }
+        }
         MonitorReply::Status(status) => {
             if let Err(error) = fill_runtime_budgets(&mut status.runtime, connection) {
                 eprintln!("API budget 狀態無法載入：{error}");
@@ -119,41 +116,16 @@ fn fill_claim_budget_views(
     connection: &rusqlite::Connection,
     state_dir: &Path,
 ) {
-    let configured = configured_profiles(state_dir);
-    let ttl = configured
-        .as_ref()
-        .map_or(DEFAULT_WEEKLY_TTL_SECS, |config| config.weekly_ttl_secs);
-    let now = unix_now();
-    let subscriptions = match merged_subscriptions(connection, now, ttl) {
-        Ok(subscriptions) => Some(subscriptions),
-        Err(error) => {
-            eprintln!("fallback 訂閱觀測無法載入：{error}");
-            None
-        }
-    };
-    let remaining = match dispatchable_remaining(connection, configured.as_ref()) {
-        Ok(remaining) => remaining,
-        Err(error) => {
-            eprintln!("API budget 剩餘無法載入：{error}");
-            Units(0)
-        }
-    };
-    for claim in claims.iter_mut() {
+    let _ = state_dir;
+    for claim in claims {
         match thala_store::facts::load_cost_view(connection, &claim.claim) {
             Ok(cost) => claim.cost = Some(cost),
             Err(error) => eprintln!("成本視圖無法載入：{error}"),
         }
-        let Some(subscriptions) = subscriptions.as_deref() else {
-            continue;
-        };
-        match fallback_for_claim(
-            connection,
-            &claim.claim,
-            subscriptions,
-            remaining,
-            configured.as_ref(),
-        ) {
-            Ok(Some(trace)) => claim.fallback = Some(trace),
+        match thala_store::facts::load_derived_view(connection, &claim.claim) {
+            Ok(Some(view)) => {
+                claim.fallback = view.rendered.selection_traces.values().next().cloned()
+            }
             Ok(None) => {}
             Err(error) => eprintln!("fallback trace 無法載入：{error}"),
         }
@@ -164,101 +136,36 @@ fn doctor_entries(
     connection: &rusqlite::Connection,
     state_dir: &Path,
 ) -> Result<Vec<DoctorEntry>, thala_store::connection::StoreError> {
-    let Some(configured) = configured_profiles(state_dir) else {
-        return Ok(Vec::new());
-    };
+    let configured = configured_profiles(state_dir);
     let views = load_api_budget_views(connection)?;
     let mut entries = Vec::new();
-    for profile in &configured.profiles {
-        let Some(view) = views.iter().find(|view| view.profile == profile.profile) else {
-            continue;
-        };
-        if pi_dispatchable_remaining(view.remaining, profile.reserve).0 == 0 {
+    let diagnostics = thala_store::facts::load_derived_views(connection)?;
+    for view in &views {
+        let configured_reserve = configured
+            .as_ref()
+            .and_then(|configured| {
+                configured
+                    .profiles
+                    .iter()
+                    .find(|profile| profile.profile == view.profile)
+            })
+            .map(|profile| profile.reserve);
+        let exhausted = configured_reserve
+            .is_some_and(|reserve| pi_dispatchable_remaining(view.remaining, reserve).0 == 0)
+            || diagnostics
+                .iter()
+                .flat_map(|view| view.rendered.selection_traces.values())
+                .any(|trace| trace.refusal.as_deref() == Some("API budget 不足"));
+        if exhausted {
             entries.push(DoctorEntry {
                 kind: DoctorKind::ApiBudgetExhausted,
                 claim: None,
                 job: None,
-                detail: format!("API budget 不足：profile {}", profile.profile),
+                detail: format!("API budget 不足：profile {}", view.profile),
             });
         }
     }
     Ok(entries)
-}
-
-fn fallback_for_claim(
-    connection: &rusqlite::Connection,
-    claim: &thala_domain::ids::ClaimId,
-    subscriptions: &[SubscriptionAvailability],
-    api_budget_remaining: Units,
-    configured: Option<&ConfiguredApiBudget>,
-) -> Result<Option<thala_domain::resource::FallbackTrace>, thala_store::connection::StoreError> {
-    let json: Option<String> = connection
-        .query_row(
-            "SELECT content_json FROM authorization WHERE claim_id = ?1 ORDER BY version DESC LIMIT 1",
-            [claim.as_ref()],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let Some(json) = json else {
-        return Ok(None);
-    };
-    let authorization: Authorization = serde_json::from_str(&json)?;
-    let resources = ResourceFacts {
-        subscriptions: subscriptions.to_vec(),
-        api_budget_remaining,
-        running_jobs_global: 0,
-        running_jobs_per_subscription: BTreeMap::new(),
-        workspace_capacity: 0,
-        subscription_reservations: Vec::new(),
-    };
-    Ok(Some(fallback_trace(
-        &authorization.allowed_agent_models,
-        &resources,
-        authorization.api_fallback,
-        api_estimate(configured, &authorization.allowed_agent_models),
-    )))
-}
-
-fn dispatchable_remaining(
-    connection: &rusqlite::Connection,
-    configured: Option<&ConfiguredApiBudget>,
-) -> Result<Units, thala_store::connection::StoreError> {
-    let raw = thala_store::facts::load_api_budget_remaining_by_profile(connection)?;
-    let Some(configured) = configured else {
-        return Ok(Units(raw.values().fold(0_u64, |total, remaining| {
-            total.saturating_add(remaining.0)
-        })));
-    };
-    Ok(Units(configured.profiles.iter().fold(
-        0_u64,
-        |total, profile| {
-            let remaining = raw.get(&profile.profile).copied().unwrap_or(Units(0));
-            total.saturating_add(pi_dispatchable_remaining(remaining, profile.reserve).0)
-        },
-    )))
-}
-
-fn api_estimate(configured: Option<&ConfiguredApiBudget>, order: &[AgentModel]) -> Units {
-    let Some(configured) = configured else {
-        return Units(1);
-    };
-    for model in order {
-        if model.harness != "pi" {
-            continue;
-        }
-        if let Some(profile) = configured.profiles.iter().find(|profile| {
-            profile
-                .models
-                .iter()
-                .any(|candidate| candidate == &model.model)
-        }) {
-            return profile.reserve;
-        }
-    }
-    configured
-        .profiles
-        .first()
-        .map_or(Units(1), |profile| profile.reserve)
 }
 
 fn load_api_budget_views(
@@ -372,41 +279,7 @@ fn budget_version(budget_id: &str) -> Option<u32> {
     (version > 0).then_some(version)
 }
 
-fn merged_subscriptions(
-    connection: &rusqlite::Connection,
-    now: u64,
-    weekly_ttl_secs: u64,
-) -> Result<Vec<SubscriptionAvailability>, thala_store::connection::StoreError> {
-    let mut statement = connection.prepare(
-        "SELECT snapshot_id FROM snapshots
-         WHERE kind = 'quota' AND NOT EXISTS (
-           SELECT 1 FROM isolated_snapshots i WHERE i.snapshot_id = snapshots.snapshot_id
-         )
-         ORDER BY observed_seq, snapshot_id",
-    )?;
-    let ids = statement
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    drop(statement);
-    let mut quotas = BTreeMap::<(String, AgentModel), SubscriptionAvailability>::new();
-    for id in ids {
-        let snapshot = thala_store::facts::load_snapshot(
-            connection,
-            &thala_domain::ids::SnapshotId::from(id),
-        )?;
-        if let SnapshotBody::Quota(value) = snapshot.body {
-            quotas.insert(
-                (value.subscription.clone(), value.agent_model.clone()),
-                value,
-            );
-        }
-    }
-    Ok(quotas
-        .into_values()
-        .map(|stored| merge_quota_windows(&stored, &[], now, weekly_ttl_secs))
-        .collect())
-}
-
+#[cfg(test)]
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -578,12 +451,42 @@ mod tests {
             now,
         );
         insert_api_budget(&connection, 1_000);
+        thala_store::write::insert_budget(
+            &connection,
+            &Budget::new(
+                BudgetId::from("monitor-claim-budget"),
+                BudgetScope::Claim,
+                BudgetOwner::Claim(facts.claim.id.clone()),
+                Units(100),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut current = thala_store::facts::load_claim_facts_with_runtime(
+            &connection,
+            &facts.claim.id,
+            "monitor-test",
+            now,
+        )
+        .unwrap();
+        current.resources.workspace_capacity = 8;
+        let git = thala_testkit::builders::facts_git_for_test(&current);
+        let thala_domain::next_step::Derivation::Continue(step) =
+            thala_domain::next_step::derive_next_step(
+                &current,
+                &git,
+                &thala_domain::ports::DeterministicFallback,
+            )
+        else {
+            panic!("open claim")
+        };
         thala_store::write::persist_derived_view(
             &connection,
             &thala_domain::projection::DerivedViewRecord {
                 claim: facts.claim.id.clone(),
                 facts_seq: Seq(1),
                 rendered: NextStepView {
+                    selection_traces: step.selection_traces,
                     actions: Vec::new(),
                     action_attempts: Vec::new(),
                 },

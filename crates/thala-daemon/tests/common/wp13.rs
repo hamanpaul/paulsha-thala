@@ -319,12 +319,23 @@ fn assert_status_actions_admitted_with_pending_rewrite(
             },
         });
     }
-    let effective = NextStep::new(
+    let mut effective = NextStep::new(
         effective_actions[0].clone(),
         effective_actions[1..].to_vec(),
         step.diagnostics,
         step.trace,
     );
+    effective.selection_traces = step.selection_traces;
+    for trace in effective.selection_traces.values_mut() {
+        trace.api_estimate = Some(
+            config
+                .api_profiles
+                .first()
+                .map_or(thala_domain::budget::Units(1), |profile| {
+                    profile.reserve_units_per_job
+                }),
+        );
+    }
     let expected = next_step_view(&effective);
     let persisted_attempts = persisted_projection["action_attempts"]
         .as_array()

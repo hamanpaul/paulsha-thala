@@ -203,6 +203,61 @@ mod m4_d23_tests {
         (facts, ProduceReason::SemanticRepair { failed_attempt })
     }
 
+    #[test]
+    fn s17_1_fallback_trace_semantic_context_matches_actual_schedule() {
+        let pi = model("pi", "api-model");
+        let (facts, reason) = semantic_repair_facts(
+            vec![model("codex", "codex-model"), pi.clone()],
+            ApiFallback::AllowedAfterSubscriptions,
+            500,
+        );
+        let authorized = apply_authorization(
+            &facts,
+            &reconcile_from_facts(&facts),
+            vec![producer(&facts, reason.clone())],
+            &RejectJudgment,
+        );
+        let scheduled = schedule_resources(&facts, authorized.kept.clone());
+        let traces = selection_traces_for(&facts, &authorized, &scheduled);
+        let trace = traces.values().next().expect("same-derivation trace");
+        assert_eq!(trace.selected, Some(pi));
+        assert_eq!(trace.reason, Some(reason));
+        assert!(trace
+            .excluded
+            .iter()
+            .any(|(model, reason)| model.harness == "codex" && reason.contains("Semantic")));
+        assert!(trace.entered_api);
+    }
+
+    #[test]
+    fn s17_2_rpm_tpm_waits_not_pi_trace_comes_from_schedule() {
+        let mut facts = facts(
+            vec![model("codex", "codex-model"), model("pi", "api-model")],
+            ApiFallback::AllowedAfterSubscriptions,
+            500,
+        );
+        facts.resources.subscriptions[0].rate_limited_retry_after_secs = Some(30);
+        let authorized = apply_authorization(
+            &facts,
+            &reconcile_from_facts(&facts),
+            vec![producer(&facts, ProduceReason::Initial)],
+            &DeterministicFallback,
+        );
+        let scheduled = schedule_resources(&facts, authorized.kept.clone());
+        assert!(scheduled.scheduled.is_empty());
+        assert!(matches!(
+            scheduled.waits.as_slice(),
+            [WaitingCondition::RateLimitRetryAfter { .. }]
+        ));
+        let traces = selection_traces_for(&facts, &authorized, &scheduled);
+        let trace = traces.values().next().unwrap();
+        assert!(trace.selected.is_none());
+        assert!(!trace.entered_api);
+        assert!(matches!(
+            trace.skipped[0].decision,
+            AvailabilityDecision::WaitingOnly { .. }
+        ));
+    }
     struct RejectJudgment;
 
     impl JudgmentPort for RejectJudgment {
@@ -546,7 +601,14 @@ mod m4_d23_tests {
             vec![producer_on_stage(review, ProduceReason::Initial)],
             &DeterministicFallback,
         );
-        let mut scheduled = schedule_resources(&facts, authorized.kept);
+        let mut scheduled = schedule_resources(&facts, authorized.kept.clone());
+        let traces = selection_traces_for(&facts, &authorized, &scheduled);
+        let trace = traces.values().next().unwrap();
+        assert_eq!(trace.selected, Some(pi.clone()));
+        assert!(trace
+            .excluded
+            .iter()
+            .any(|(model, reason)| model.harness == "codex" && reason.contains("獨立性")));
         scheduled.removed.extend(authorized.removed);
         assert!(scheduled.scheduled.iter().any(|item| matches!(
             item,
@@ -1604,6 +1666,8 @@ pub struct NextStep {
     actions: Vec<NextAction>,
     pub diagnostics: Vec<Diagnostic>,
     pub trace: DerivationTrace,
+    /// Same-derivation selection context and claim-level fallback diagnostics (M4).
+    pub selection_traces: BTreeMap<StageId, crate::resource::FallbackTrace>,
 }
 
 impl NextStep {
@@ -1620,6 +1684,7 @@ impl NextStep {
             actions,
             diagnostics,
             trace,
+            selection_traces: BTreeMap::new(),
         }
     }
 
@@ -2058,6 +2123,7 @@ pub fn derive_next_step(
     diagnostics.extend(authorized.diagnostics.clone());
     let scheduled = schedule_resources(&effective_facts, authorized.kept.clone());
     diagnostics.extend(scheduled.diagnostics.clone());
+    let selection_traces = selection_traces_for(&effective_facts, &authorized, &scheduled);
     let mut removed = authorized.removed.clone();
     removed.extend(scheduled.removed.clone());
     let mut judgments = producer_judgments
@@ -2110,7 +2176,7 @@ pub fn derive_next_step(
         derived_approval,
     };
     let reconciled_for_produce = trace.reconciled.clone();
-    produce(
+    let mut derivation = produce(
         &current_facts,
         &reconciled_for_produce,
         &criteria,
@@ -2118,7 +2184,101 @@ pub fn derive_next_step(
         removed,
         diagnostics,
         trace,
-    )
+    );
+    if let Derivation::Continue(step) = &mut derivation {
+        step.selection_traces = selection_traces;
+    }
+    derivation
+}
+
+// Project the authorization and scheduling decisions already made in this derivation.
+// Selection always comes from the scheduled result, including semantic reuse and waits.
+fn selection_traces_for(
+    facts: &ClaimFacts,
+    authorized: &Authorized,
+    scheduled: &Scheduled,
+) -> BTreeMap<StageId, crate::resource::FallbackTrace> {
+    let mut traces = authorized.selection_context.clone();
+    for (stage, trace) in &mut traces {
+        let chosen = authorized.kept.iter().find_map(|producer| match producer {
+            AuthorizedProducer::Stage {
+                stage: id,
+                agent_model,
+                ..
+            } if id == stage => Some(agent_model),
+            _ => None,
+        });
+        let selected = scheduled
+            .scheduled
+            .iter()
+            .find_map(|producer| match producer {
+                ScheduledProducer::ReadyJob(ready) if &ready.stage == stage => {
+                    Some(ready.agent_model.clone())
+                }
+                _ => None,
+            });
+        let mut order = chosen.cloned().into_iter().collect::<Vec<_>>();
+        order.extend(
+            trace
+                .candidates
+                .iter()
+                .filter(|model| Some(*model) != chosen && model.harness != "pi")
+                .cloned(),
+        );
+        for model in order {
+            if selected.as_ref() == Some(&model) {
+                break;
+            }
+            if let Some(subscription) = facts
+                .resources
+                .subscriptions
+                .iter()
+                .find(|sub| sub.agent_model == model)
+            {
+                let decision = decide_availability(subscription);
+                let waiting = matches!(decision, AvailabilityDecision::WaitingOnly { .. });
+                let available = matches!(
+                    decision,
+                    AvailabilityDecision::Available | AvailabilityDecision::AvailableQuotaUnknown
+                );
+                if !available {
+                    trace.skipped.push(crate::resource::FallbackSkipRecord {
+                        agent_model: model.clone(),
+                        subscription: subscription.subscription.clone(),
+                        decision,
+                        effective_weekly_remaining_pct: subscription.weekly_remaining_pct,
+                        reset_unix: subscription.weekly_reset_unix,
+                    });
+                }
+                if waiting || (trace.selected.is_none() && chosen == Some(&model) && available) {
+                    break;
+                }
+            }
+            if matches!(trace.reason, Some(ProduceReason::SemanticRepair { .. })) {
+                break;
+            }
+        }
+        trace.selected = selected;
+        trace.entered_api = trace
+            .selected
+            .as_ref()
+            .is_some_and(|model| model.harness == "pi");
+        if trace.selected.is_none() {
+            let removed = authorized.removed.iter().chain(&scheduled.removed).any(|(producer, _)| matches!(producer, Producer::Stage { stage: id, .. } if id == stage));
+            trace.refusal = if !removed {
+                Some("等待資源".into())
+            } else if trace.candidates.iter().any(|model| model.harness == "pi")
+                && facts.resources.api_budget_remaining.0 == 0
+            {
+                Some("API budget 不足".into())
+            } else if matches!(trace.reason, Some(ProduceReason::SemanticRepair { .. })) {
+                Some("SemanticRepair：沿用模型不可用或未獲授權".into())
+            } else {
+                Some("沒有符合授權與獨立性要求的可用模型".into())
+            };
+        }
+    }
+    traces
 }
 
 type Reconciled = ReconcileSummary;
@@ -2130,6 +2290,7 @@ type ProducerTrace = (
     Vec<Diagnostic>,
 );
 pub(crate) struct Authorized {
+    selection_context: BTreeMap<StageId, crate::resource::FallbackTrace>,
     kept: Vec<AuthorizedProducer>,
     removed: Vec<(Producer, BlockedReason)>,
     judgments: Vec<Judgment>,
@@ -4594,6 +4755,7 @@ pub(crate) fn apply_authorization(
     judgment: &dyn JudgmentPort,
 ) -> Authorized {
     let mut kept = Vec::new();
+    let mut selection_context = BTreeMap::new();
     let mut removed = Vec::new();
     let mut judgments = Vec::new();
     let mut diagnostics = Vec::new();
@@ -4685,6 +4847,39 @@ pub(crate) fn apply_authorization(
                 } else {
                     None
                 };
+                if !local_gate_stage {
+                    let mut candidates = Vec::new();
+                    let mut excluded = Vec::new();
+                    for model in &facts.authorization.allowed_agent_models {
+                        let exclusion = if reassign_from.as_ref() == Some(model) {
+                            Some("Reassign：排除前次模型")
+                        } else if semantic_model
+                            .as_ref()
+                            .is_some_and(|previous| previous != model)
+                        {
+                            Some("SemanticRepair：沿用前次模型")
+                        } else if !model_independent(facts, reconciled, &stage_definition, model) {
+                            Some("未滿足獨立性要求")
+                        } else {
+                            None
+                        };
+                        if let Some(reason) = exclusion {
+                            excluded.push((model.clone(), reason.to_owned()));
+                        } else {
+                            candidates.push(model.clone());
+                        }
+                    }
+                    let mut context = crate::resource::fallback_trace(
+                        &[],
+                        &facts.resources,
+                        facts.authorization.api_fallback,
+                        Units(0),
+                    );
+                    context.candidates = candidates;
+                    context.excluded = excluded;
+                    context.reason = Some(reason.clone());
+                    selection_context.insert(stage.clone(), context);
+                }
                 let mut eligible = if local_gate_stage {
                     vec![AgentModel::local_gate()]
                 } else {
@@ -4886,6 +5081,7 @@ pub(crate) fn apply_authorization(
         }
     }
     Authorized {
+        selection_context,
         kept,
         removed,
         judgments,

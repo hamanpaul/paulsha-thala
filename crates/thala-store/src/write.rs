@@ -2969,6 +2969,32 @@ pub fn dispatch_job_with_api_budget_and_trace(
     api_reserve_per_job: Option<thala_domain::budget::Units>,
     selection_trace: Option<&thala_domain::resource::FallbackTrace>,
 ) -> Result<DispatchOutcome, StoreError> {
+    dispatch_job_with_reservations_and_trace(
+        connection,
+        record,
+        worktree_capacity,
+        now,
+        api_profile,
+        api_reserve_per_job,
+        selection_trace,
+        &std::collections::BTreeMap::new(),
+        None,
+    )
+}
+
+/// WP7 dispatch: configured subscription reservation and claim diagnostic share the transaction.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_job_with_reservations_and_trace(
+    connection: &rusqlite::Connection,
+    record: &DispatchRecord,
+    worktree_capacity: u32,
+    now: u64,
+    api_profile: Option<&str>,
+    api_reserve_per_job: Option<thala_domain::budget::Units>,
+    selection_trace: Option<&thala_domain::resource::FallbackTrace>,
+    quota_reservation_pct: &std::collections::BTreeMap<thala_domain::persona::Persona, u8>,
+    diagnostic: Option<&DerivedViewRecord>,
+) -> Result<DispatchOutcome, StoreError> {
     immediate(connection, |tx| {
         let existing_claim: Option<String> = tx
             .query_row(
@@ -3054,8 +3080,12 @@ pub fn dispatch_job_with_api_budget_and_trace(
                     .as_ref()
                     .unwrap_or(&facts.authorization),
                 now,
+                quota_reservation_pct.get(&record.job.persona).copied(),
             )?
             else {
+                if let Some(diagnostic) = diagnostic {
+                    persist_subscription_wait_tx(tx, diagnostic, &record.job)?;
+                }
                 return Ok(DispatchOutcome::CapacityFull);
             };
             Some(reservation)
@@ -3183,6 +3213,13 @@ pub fn dispatch_job_with_api_budget_and_trace(
             )?;
         }
 
+        if let Some(diagnostic) = diagnostic {
+            if diagnostic.claim != record.job.claim {
+                return Err(StoreError::InvalidData("claim diagnostic 不符".into()));
+            }
+            persist_derived_view_tx(tx, diagnostic)?;
+        }
+
         if let Some(trace) = selection_trace {
             insert_job_selection_trace_tx(tx, &record.job.r#ref, trace)?;
         }
@@ -3245,11 +3282,38 @@ pub fn record_job_selection_trace(
     })
 }
 
+fn persist_subscription_wait_tx(
+    tx: &Transaction<'_>,
+    diagnostic: &DerivedViewRecord,
+    job: &Job,
+) -> Result<(), StoreError> {
+    if diagnostic.claim != job.claim {
+        return Err(StoreError::InvalidData("claim diagnostic 不符".into()));
+    }
+    let mut waiting = diagnostic.clone();
+    for (index, action) in waiting.rendered.actions.iter_mut().enumerate() {
+        if *action == format!("啟動 job {}", job.stage) {
+            *action = "等待 agent 容量".to_owned();
+            if let Some(attempt) = waiting.rendered.action_attempts.get_mut(index) {
+                *attempt = None;
+            }
+        }
+    }
+    if let Some(trace) = waiting.rendered.selection_traces.get_mut(&job.stage) {
+        trace.selected = None;
+        trace.entered_api = false;
+        trace.refusal = Some("每訂閱 slot 或預留額度不足".into());
+    }
+    persist_derived_view_tx(tx, &waiting)?;
+    Ok(())
+}
+
 fn subscription_reservation_for_job(
     tx: &Transaction<'_>,
     job: &Job,
     authorization: &Authorization,
     now_unix: u64,
+    configured_quota_pct: Option<u8>,
 ) -> Result<Option<(String, u8)>, StoreError> {
     let subscription = job.agent_model.harness.clone();
     let mut statement = tx.prepare(
@@ -3297,11 +3361,11 @@ fn subscription_reservation_for_job(
             weekly_observed_unix: None,
             five_hour_observed_unix: None,
         });
-    let quota_pct = match job.persona {
+    let quota_pct = configured_quota_pct.unwrap_or(match job.persona {
         thala_domain::persona::Persona::Planner => 2,
         thala_domain::persona::Persona::Builder => 5,
         thala_domain::persona::Persona::Reviewer => 3,
-    };
+    });
     match thala_domain::resource::subscription_reservation_ok(
         &subscription,
         &active,
@@ -7685,42 +7749,47 @@ pub fn persist_derived_view(
     connection: &rusqlite::Connection,
     record: &DerivedViewRecord,
 ) -> Result<bool, StoreError> {
-    immediate(connection, |tx| {
-        let rendered_digest = Digest::of(&record.rendered).to_string();
-        let previous: Option<String> = tx
-            .query_row(
-                "SELECT rendered_digest FROM derived_views WHERE claim_id = ?1",
-                [record.claim.as_ref()],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let changed = previous.as_deref() != Some(rendered_digest.as_str());
-        tx.execute(
-            "INSERT INTO derived_views(claim_id, facts_seq, view_json, rendered_digest, derived_unix)
+    immediate(connection, |tx| persist_derived_view_tx(tx, record))
+}
+
+fn persist_derived_view_tx(
+    tx: &Transaction<'_>,
+    record: &DerivedViewRecord,
+) -> Result<bool, StoreError> {
+    let rendered_digest = Digest::of(&record.rendered).to_string();
+    let previous: Option<String> = tx
+        .query_row(
+            "SELECT rendered_digest FROM derived_views WHERE claim_id = ?1",
+            [record.claim.as_ref()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let changed = previous.as_deref() != Some(rendered_digest.as_str());
+    tx.execute(
+        "INSERT INTO derived_views(claim_id, facts_seq, view_json, rendered_digest, derived_unix)
              VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(claim_id) DO UPDATE SET facts_seq = excluded.facts_seq,
                view_json = excluded.view_json, rendered_digest = excluded.rendered_digest,
                derived_unix = excluded.derived_unix",
-            params![
-                record.claim.as_ref(),
-                sqlite_seq(record.facts_seq)?,
-                json(record)?,
-                rendered_digest,
-                i64::try_from(record.derived_unix)
-                    .map_err(|_| StoreError::InvalidData("derived view 時間超出範圍".into()))?,
-            ],
+        params![
+            record.claim.as_ref(),
+            sqlite_seq(record.facts_seq)?,
+            json(record)?,
+            rendered_digest,
+            i64::try_from(record.derived_unix)
+                .map_err(|_| StoreError::InvalidData("derived view 時間超出範圍".into()))?,
+        ],
+    )?;
+    if changed {
+        insert_notification_tx(
+            tx,
+            Some(&record.claim),
+            NotificationKind::NextStepChanged,
+            current_facts_seq(tx)?,
+            record.derived_unix,
         )?;
-        if changed {
-            insert_notification_tx(
-                tx,
-                Some(&record.claim),
-                NotificationKind::NextStepChanged,
-                current_facts_seq(tx)?,
-                record.derived_unix,
-            )?;
-        }
-        Ok(changed)
-    })
+    }
+    Ok(changed)
 }
 
 /// Insert a snapshot only when the latest non-isolated body for its key differs.

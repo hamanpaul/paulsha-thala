@@ -257,6 +257,7 @@ pub fn derived_view(claim: ClaimId, facts_seq: u64) -> DerivedViewRecord {
         claim,
         facts_seq: Seq(facts_seq),
         rendered: NextStepView {
+            selection_traces: Default::default(),
             actions: vec!["等候下一步".to_owned()],
             action_attempts: vec![None],
         },

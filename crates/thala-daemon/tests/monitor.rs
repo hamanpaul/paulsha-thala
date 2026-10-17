@@ -114,6 +114,8 @@ mod linux_monitor {
                 job: fixture.job_record.clone(),
                 runtime: Some(fixture.job_runtime.clone()),
                 results: vec![fixture.job_result.clone()],
+                usage: None,
+                trace: None,
             })
         );
         assert!(matches!(
@@ -305,6 +307,8 @@ mod windows_monitor {
                 job: fixture.job_record.clone(),
                 runtime: Some(fixture.job_runtime.clone()),
                 results: vec![fixture.job_result.clone()],
+                usage: None,
+                trace: None,
             })
         );
         for target in [
@@ -514,6 +518,8 @@ fn s15_3_inspect_allows_a_job_without_result_or_runtime() {
             job,
             runtime: None,
             results: Vec::new(),
+            usage: None,
+            trace: None,
         })
     );
 }

@@ -860,6 +860,8 @@ fn inspect(connection: &Connection, claim: &ClaimId, target: &InspectTarget) -> 
                 job,
                 runtime: None,
                 results,
+                usage: None,
+                trace: None,
             }
         }
         InspectTarget::Candidate(candidate_id) => {
@@ -1130,6 +1132,7 @@ mod tests {
             claim: claim.clone(),
             facts_seq: Seq(facts_seq as u64),
             rendered: NextStepView {
+                selection_traces: Default::default(),
                 actions: vec!["已保存的下一步".to_owned()],
                 action_attempts: vec![None],
             },

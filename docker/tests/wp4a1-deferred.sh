@@ -82,8 +82,10 @@ if sys.argv[2] == 'yes':
     # Free discovery must never consume the job scenario's long sleeps or child controls.
     shim = path.parent / 'wp8-codex'
     shim.write_text('''#!/bin/sh
-unset THALA_FAKE_SCENARIO THALA_FAKE_CHILD_SETSID THALA_FAKE_DESCENDANT_READY
+printf 'wp8-codex shim: first=%s uid=%s\\n' "${1-}" "$(id -u)" >&2
+unset THALA_FAKE_DEBUG THALA_FAKE_SCENARIO THALA_FAKE_CHILD_SETSID THALA_FAKE_DESCENDANT_READY
 if [ "${1-}" = exec ]; then
+  export THALA_FAKE_DEBUG=1
   export THALA_FAKE_SCENARIO=/claim/wp4a1-fixtures/scenario.json
   export THALA_FAKE_CHILD_SETSID=1
   export THALA_FAKE_DESCENDANT_READY=/dev/shm/wp4a1-child.pid

@@ -92,7 +92,10 @@ fn classify_runtime(
         ));
     }
 
-    let doctor = read_doctor(&state_dir.join("daemon-doctor.json"))?;
+    let doctor = read_doctor(
+        &state_dir.join("daemon-doctor.json"),
+        &config.paths.monitor_endpoint,
+    )?;
     if let Some(detail) = unhealthy_doctor(&doctor) {
         return Ok(HealthClass::Unhealthy(detail));
     }
@@ -152,10 +155,36 @@ fn read_init(path: &Path) -> Result<Option<InitHealthRecord>, CliError> {
         .map_err(|_| health_unhealthy("init 健康檔無法讀取"))
 }
 
-fn read_doctor(path: &Path) -> Result<Vec<DoctorEntry>, CliError> {
-    let bytes = match fs::read(path) {
+fn read_doctor(path: &Path, endpoint: &str) -> Result<Vec<DoctorEntry>, CliError> {
+    doctor_from_read(fs::read(path), || {
+        crate::monitor::client::request(
+            endpoint,
+            &MonitorRequest {
+                protocol: MonitorProtocolVersion(2),
+                query: MonitorQuery::Doctor,
+            },
+        )
+    })
+}
+
+fn doctor_from_read(
+    read: std::io::Result<Vec<u8>>,
+    request: impl FnOnce() -> std::io::Result<MonitorReply>,
+) -> Result<Vec<DoctorEntry>, CliError> {
+    let bytes = match read {
         Ok(bytes) => bytes,
+        // Before the first daemon snapshot there are no doctor entries. The
+        // remaining ready/monitor checks still determine health (§5.3).
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        // In a container the daemon writes root:root 0640. Core obtains the
+        // entries through the daemon's existing read-only Doctor query; the
+        // snapshot's ownership and permissions remain unchanged.
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            return match request() {
+                Ok(MonitorReply::Doctor(view)) => Ok(view.entries),
+                _ => Err(health_unhealthy("doctor 紀錄無法透過 monitor 讀取")),
+            };
+        }
         Err(_) => return Err(health_unhealthy("doctor 紀錄無法讀取")),
     };
     serde_json::from_slice(&bytes).map_err(|_| health_unhealthy("doctor 紀錄無法讀取"))
@@ -295,6 +324,66 @@ fn health_unhealthy(detail: &'static str) -> CliError {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    // F-INIT6: the daemon's root-owned 0640 snapshot is read via its monitor,
+    // without granting Core direct file access or losing unhealthy doctor entries.
+    #[test]
+    fn s17c_1_health_core_reads_private_doctor_via_monitor() {
+        for (entries, expected) in [
+            (vec![], None),
+            (
+                vec![DoctorEntry {
+                    kind: DoctorKind::CoreRestartsExhausted,
+                    claim: None,
+                    job: None,
+                    detail: "error: Core exhausted".into(),
+                }],
+                Some("doctor 有 CoreRestartsExhausted"),
+            ),
+        ] {
+            let reply = serde_json::from_value(serde_json::json!({
+                "doctor": {
+                    "orphan_worktrees": 0, "residual_local_branches": 0,
+                    "temporary_refs": 0, "candidate_refs": 0, "entries": entries
+                }
+            }))
+            .unwrap();
+            let doctor = doctor_from_read(Err(std::io::ErrorKind::PermissionDenied.into()), || {
+                Ok(reply)
+            })
+            .expect("Core must obtain the daemon-owned snapshot through monitor Doctor");
+            assert_eq!(unhealthy_doctor(&doctor), expected);
+        }
+    }
+
+    #[test]
+    fn s17c_1_health_private_doctor_without_monitor_is_unhealthy() {
+        for reply in [
+            Err(std::io::ErrorKind::ConnectionRefused.into()),
+            Ok(MonitorReply::Error(
+                thala_domain::projection::MonitorError::NotFound,
+            )),
+        ] {
+            let result =
+                doctor_from_read(Err(std::io::ErrorKind::PermissionDenied.into()), || reply);
+            assert!(matches!(result, Err(CliError::Health { code: 1, .. })));
+        }
+    }
+
+    #[test]
+    fn s17c_1_health_missing_doctor_is_empty_but_malformed_is_unhealthy() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("daemon-doctor.json");
+        assert!(read_doctor(&path, "unused").unwrap().is_empty());
+        assert!(!path.exists(), "health must not create a missing snapshot");
+        fs::write(&path, b"[]").unwrap();
+        assert!(read_doctor(&path, "unused").unwrap().is_empty());
+        fs::write(&path, b"invalid doctor JSON").unwrap();
+        assert!(matches!(
+            read_doctor(&path, "unused"),
+            Err(CliError::Health { code: 1, .. })
+        ));
+    }
 
     // F-INIT6: repeated first-refresh failures cannot remain green forever.
     #[test]

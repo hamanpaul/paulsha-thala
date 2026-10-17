@@ -220,7 +220,15 @@ class Acceptance:
     def startup_seed_and_resume(self):
         self.fresh()
         assert not (self.host / 'config/daemon.json').exists()
+        # The real daemon owns its private snapshot. Core must read it through
+        # monitor Doctor, without changing the file's access permissions.
+        doctor_stat = 'import json,os,stat; s=os.stat("/state/daemon-doctor.json"); print(json.dumps([s.st_uid,s.st_gid,stat.S_IMODE(s.st_mode)]))'
+        before = json.loads(self.py(doctor_stat))
+        assert before == [0, 0, 0o640], before
+        self.docker('exec', '--user', 'thala-core', self.container,
+                    'test', '-r', '/state/daemon-doctor.json', expected=1)
         self.ctl('exec', 'health')  # Image default fallback, including down/admin paths.
+        assert json.loads(self.py(doctor_stat)) == before
         self.ctl('exec', 'admin', 'claims')
         self.ctl('seed-repo', self.bundle)
         self.ctl('exec-root', 'admin', 'init-layout', '--repair')

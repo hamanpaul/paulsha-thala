@@ -55,6 +55,38 @@ exec_config() {
   [[ "$(thala_ctl_exec_raw health)" == healthy ]]
 }
 check F-INIT6-exec-default-config exec_config
+init6_state_restore() {
+  local init6_runtime=fixture program
+  mkdir -p "$work/init6-run"
+  printf '{"format_version":1,"runtime_instance_id":"fixture","state":"running","daemon_starts":7,"window_restarts":0,"last_exit":null,"updated_unix":1}\n' > "$work/init6-run/init-health.json"
+  cp "$work/init6-run/init-health.json" "$work/init6-original.json"
+  # Execute the actual fixture's first case, mapping only its tmpfs into a tempdir.
+  program="$(python3 - "$root/docker/tests/wp4a1-deferred.sh" <<'PY'
+import pathlib, sys
+source = pathlib.Path(sys.argv[1]).read_text()
+print(source.split('  # Case 1: restarts_exhausted -> health exits 1\n', 1)[1].split('  # Case 2: delayed ready', 1)[0])
+PY
+)"
+  docker() {
+    [[ "$1" == exec ]] || return 1
+    shift
+    if [[ "$1" == -u ]]; then shift 2; fi
+    [[ "$1" == fixture ]] || return 1
+    shift
+    if [[ "$1" == /opt/thala/bin/thala ]]; then return 1; fi
+    [[ "$1 $2" == 'python3 -c' ]] || return 1
+    shift 2
+    python3 - "$work/init6-run" "$@" <<'PY'
+import sys
+program = sys.argv[2].replace('/run/thala/', sys.argv[1] + '/')
+sys.argv = ['-c', *sys.argv[3:]]
+exec(compile(program, '<F-INIT6 fixture>', 'exec'))
+PY
+  }
+  eval "$program"
+  cmp "$work/init6-run/init-health.json" "$work/init6-original.json"
+}
+check F-INIT6-restores-valid-init-record init6_state_restore
 missing_volume() {
   docker() {
     if [[ "$1 $2" == 'volume inspect' ]]; then return 1; fi

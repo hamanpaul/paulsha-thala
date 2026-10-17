@@ -1823,11 +1823,12 @@ if [[ "${WP4B_READY:-0}" == 1 && "${WP4A2_READY:-0}" == 1 ]]; then
   wait_ready "$init6_runtime"
 
   # Case 1: restarts_exhausted -> health exits 1
+  init6_original="$(docker exec -u 0 "$init6_runtime" python3 -c 'import base64,pathlib; print(base64.b64encode(pathlib.Path("/run/thala/init-health.json").read_bytes()).decode())')"
   docker exec -u 0 "$init6_runtime" python3 -c 'import json,pathlib; p=pathlib.Path("/run/thala/init-health.json"); d=json.loads(p.read_text()); d["state"]="restarts_exhausted"; p.write_text(json.dumps(d))'
   init6_code=0
   docker exec "$init6_runtime" /opt/thala/bin/thala health >/dev/null 2>&1 || init6_code=$?
   [[ "$init6_code" == 1 ]] || { echo "F-INIT6 restarts_exhausted expected exit 1, got $init6_code" >&2; exit 1; }
-  docker exec -u 0 "$init6_runtime" python3 -c 'import json,pathlib; p=pathlib.Path("/run/thala/init-health.json"); d=json.loads(p.read_text()); d["state"]="healthy"; p.write_text(json.dumps(d))'
+  docker exec -u 0 "$init6_runtime" python3 -c 'import base64,pathlib,sys; pathlib.Path("/run/thala/init-health.json").write_bytes(base64.b64decode(sys.argv[1]))' "$init6_original"
 
   # Case 2: delayed ready -> health exits 1
   docker exec -u 0 "$init6_runtime" python3 -c 'import pathlib,os,time; p=pathlib.Path("/run/thala/instance-id"); os.utime(p,(time.time()-121,time.time()-121)); pathlib.Path("/state/daemon-ready.json").rename("/state/ready-held")'

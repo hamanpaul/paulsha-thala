@@ -126,6 +126,8 @@ class Acceptance:
     def cleanup(self):
         self.docker('rm', '-f', self.listener, expected=None)
         self.docker('rm', '-f', self.container, expected=None)
+        self.docker('rm', '-f', f'{self.container}-probe-helper', expected=None)
+        self.docker('volume', 'rm', '-f', f'{self.container}-disk-probe', expected=None)
         if self.owns_volumes:
             self.docker('volume', 'rm', *VOLUMES, expected=None)
         if self.owns_network:
@@ -465,28 +467,36 @@ class Acceptance:
         print('PASS F-CTL4 unlabeled/ci-test/9p refusals do not create or delete volumes', flush=True)
 
     def disk_tmpfs(self):
-        # Bounded host tmpfs, never fill a host filesystem. Requires orchestrator root.
-        path = self.root / 'disk-probe'
-        path.mkdir()
-        run(['mount', '-t', 'tmpfs', '-o', 'size=1400m', 'tmpfs', path])
+        # Bounded tmpfs volume managed by docker daemon (no host root required).
+        vol_name = f'{self.container}-disk-probe'
+        helper = f'{self.container}-probe-helper'
+        self.docker('volume', 'create', '--driver', 'local',
+                    '--opt', 'type=tmpfs', '--opt', 'device=tmpfs',
+                    '--opt', 'o=size=1400m,mode=1777', vol_name)
         try:
+            self.docker('run', '-d', '--name', helper, '--entrypoint', 'sleep',
+                        '-v', f'{vol_name}:/probe', self.images['ci-release'], '3600')
+            info = json.loads(self.docker('volume', 'inspect', vol_name).stdout)[0]
+            path = Path(info['Mountpoint'])
             env = dict(self.env, THALA_HOST_DISK_PATHS=str(path),
                        THALA_HOST_DISK_CRITICAL_GIB='1', THALA_HOST_DISK_HYSTERESIS_GIB='0.2')
             self.cli('drain', '--reason', 'upgrade')
-            with (path / 'fill').open('wb') as stream:
-                chunk = b'x' * (1024 * 1024)
-                for _ in range(450):
-                    stream.write(chunk)
+            self.docker('exec', helper, 'python3', '-c',
+                        'with open("/probe/fill", "wb") as f:\n'
+                        '    chunk = b"x" * (1024 * 1024)\n'
+                        '    for _ in range(450):\n'
+                        '        f.write(chunk)\n')
             self.ctl('disk-guard', env=env, expected=3)
             assert ['host_disk_low', 'host-disk'] in self.gates()
             self.ctl('up', '--fresh', env=env, expected=3)
-            (path / 'fill').unlink()
+            self.docker('exec', helper, 'rm', '-f', '/probe/fill')
             self.ctl('disk-guard', env=env)
             assert ['drain', 'upgrade'] in self.gates()
             assert not any(row[0] == 'host_disk_low' for row in self.gates())
             self.cli('drain', '--reopen')
         finally:
-            run(['umount', path])
+            self.docker('rm', '-f', helper, expected=None)
+            self.docker('volume', 'rm', '-f', vol_name, expected=None)
         print('PASS F-DOC9 actual bounded tmpfs threshold + decimal hysteresis + gate ownership', flush=True)
 
     def doctor_volume(self):

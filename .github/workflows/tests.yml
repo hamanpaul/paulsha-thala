@@ -11,6 +11,11 @@ on:
 permissions:
   contents: read
 
+# 同一分支或 PR 有新的推送時取消仍在跑的舊 run（Actions 計費；10-17 起改批次 push）。
+concurrency:
+  group: tests-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 env:
   PROPTEST_CASES: "512"
   # Linux runner 曾因 incremental 快取與 test-support 測試執行檔把磁碟吃滿（windows cross-check 時 ENOSPC）。

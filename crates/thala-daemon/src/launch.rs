@@ -302,7 +302,9 @@ pub fn rediscover_ready_jobs(
             && !launch_path.is_file()
             && (job_home_present || skill_mount_present)
         {
-            if let Err(error) = isolate_unlaunched(config, &job, &[&job_home, &skill_mount]) {
+            if let Err(error) =
+                isolate_unlaunched(connection, config, &job, &[&job_home, &skill_mount])
+            {
                 doctor_entries.push(DoctorEntry {
                     kind: thala_domain::projection::DoctorKind::JobUndetermined,
                     claim: Some(job.claim.clone()),
@@ -470,7 +472,7 @@ pub fn rediscover_ready_jobs(
                 });
             }
             RediscoverOutcome::AbandonUnlaunched => {
-                if let Err(error) = isolate_unlaunched_preparation(config, &job) {
+                if let Err(error) = isolate_unlaunched_preparation(connection, config, &job) {
                     doctor_entries.push(DoctorEntry {
                         kind: thala_domain::projection::DoctorKind::JobUndetermined,
                         claim: Some(job.claim.clone()),
@@ -516,6 +518,7 @@ pub fn rediscover_ready_jobs(
 }
 
 fn isolate_unlaunched_preparation(
+    connection: &Connection,
     config: &crate::config::DaemonConfig,
     job: &Job,
 ) -> io::Result<()> {
@@ -532,7 +535,12 @@ fn isolate_unlaunched_preparation(
     };
     let skill_mount = Path::new(&config.paths.skill_mount_root)
         .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt));
-    isolate_unlaunched(config, job, &[&runtime_dir, &job_home, &skill_mount])
+    isolate_unlaunched(
+        connection,
+        config,
+        job,
+        &[&runtime_dir, &job_home, &skill_mount],
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -590,7 +598,12 @@ fn launch_one(
         runtime_record_timeout,
     );
     if result.is_err() && !runtime_dir.join("launch.json").exists() {
-        match isolate_unlaunched(config, job, &[&runtime_dir, &job_home, &skill_mount]) {
+        match isolate_unlaunched(
+            connection,
+            config,
+            job,
+            &[&runtime_dir, &job_home, &skill_mount],
+        ) {
             Ok(()) => {
                 let _ = thala_store::write::clear_launch_pending(connection, &job.r#ref);
             }
@@ -749,7 +762,10 @@ fn launch_one_inner(
     };
     let skill_mount = Path::new(&config.paths.skill_mount_root)
         .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt));
-    let owner = if isolation == JobIsolation::UidSeparated {
+    let owner = if config.deployment == crate::config::DeploymentKind::Container {
+        // Preparation remains inaccessible to every pool UID until the durable lease is known.
+        Some((0, 0))
+    } else if isolation == JobIsolation::UidSeparated {
         config.persona_uids.get(&job.persona).copied()
     } else {
         None
@@ -775,8 +791,16 @@ fn launch_one_inner(
     fs::create_dir_all(&config.paths.skill_mount_root)?;
     create_owned_directory(&runtime_dir, runtime_owner, true)?;
     crate::crash_point::crash_point(crate::crash_point::CrashPoint::LaunchAfterRuntimeDirCreated);
+    if config.deployment == crate::config::DeploymentKind::Container && gate_job {
+        fs::create_dir_all(&config.paths.candidate_test_root)?;
+        create_owned_directory(
+            job_home.parent().expect("candidate attempt parent"),
+            owner,
+            false,
+        )?;
+    }
     if let Err(error) = create_owned_directory(&job_home, owner, false) {
-        isolate_unlaunched(config, job, &[&runtime_dir])?;
+        isolate_unlaunched(connection, config, job, &[&runtime_dir])?;
         return Err(error);
     }
     crate::crash_point::crash_point(crate::crash_point::CrashPoint::LaunchAfterJobHomeCreated);
@@ -807,8 +831,16 @@ fn launch_one_inner(
             ship_candidate,
             &config.paths.worktree_root,
         );
+        let mut preparation_config;
+        let worktree_config = if config.deployment == crate::config::DeploymentKind::Container {
+            preparation_config = config.clone();
+            preparation_config.persona_uids.insert(job.persona, (0, 0));
+            &preparation_config
+        } else {
+            config
+        };
         let baseline = crate::worktree::ensure_worktree_created(
-            config,
+            worktree_config,
             connection,
             job,
             &intent,
@@ -819,7 +851,7 @@ fn launch_one_inner(
         )?;
         if !diagnostics.is_empty() || !doctor.is_empty() {
             doctor_entries.extend(doctor);
-            isolate_unlaunched(config, job, &[&runtime_dir, &job_home])?;
+            isolate_unlaunched(connection, config, job, &[&runtime_dir, &job_home])?;
             return Ok(());
         }
         checkout_baseline_digest = baseline;
@@ -844,7 +876,12 @@ fn launch_one_inner(
                 &[thala_domain::job::LaunchRefusal::PinnedSnapshotMissing],
             )
             .map_err(store_io)?;
-            isolate_unlaunched(config, job, &[&runtime_dir, &job_home, &skill_mount])?;
+            isolate_unlaunched(
+                connection,
+                config,
+                job,
+                &[&runtime_dir, &job_home, &skill_mount],
+            )?;
             return Ok(());
         }
     };
@@ -893,7 +930,7 @@ fn launch_one_inner(
         .map(|path| launch_record_path_text(Path::new(path)))
         .transpose()?;
     let launch_env = if config.deployment == crate::config::DeploymentKind::Container {
-        container_job_environment(config, &job.r#ref, &job_home_text, 0)
+        container_job_environment_for_table(config, &job.r#ref, &job_home_text, 0, table)
     } else {
         job_launch_environment(&config.inherited_env)
     };
@@ -1011,7 +1048,12 @@ fn launch_one_inner(
             &[thala_domain::job::LaunchRefusal::JobNotCurrent],
         )
         .map_err(store_io)?;
-        isolate_unlaunched(config, job, &[&runtime_dir, &job_home, &skill_mount])?;
+        isolate_unlaunched(
+            connection,
+            config,
+            job,
+            &[&runtime_dir, &job_home, &skill_mount],
+        )?;
         return Ok(());
     };
     let refreshed_recheck = thala_domain::agent::launch_recheck_for(
@@ -1028,7 +1070,12 @@ fn launch_one_inner(
     if let Err(refusals) = refreshed_recheck.may_launch() {
         thala_store::write::record_launch_refusals(connection, &job.r#ref, &refusals)
             .map_err(store_io)?;
-        isolate_unlaunched(config, job, &[&runtime_dir, &job_home, &skill_mount])?;
+        isolate_unlaunched(
+            connection,
+            config,
+            job,
+            &[&runtime_dir, &job_home, &skill_mount],
+        )?;
         return Ok(());
     }
     if config.deployment == crate::config::DeploymentKind::Container {
@@ -1044,7 +1091,12 @@ fn launch_one_inner(
                     job: Some(job.r#ref.clone()),
                     detail: "容器模式的 gate 宣告需要 forge 憑證，拒絕啟動".to_owned(),
                 });
-                isolate_unlaunched(config, job, &[&runtime_dir, &job_home, &skill_mount])?;
+                isolate_unlaunched(
+                    connection,
+                    config,
+                    job,
+                    &[&runtime_dir, &job_home, &skill_mount],
+                )?;
                 return Ok(());
             }
         }
@@ -1068,7 +1120,12 @@ fn launch_one_inner(
                     job: Some(job.r#ref.clone()),
                     detail: format!("UID pool exhausted: {pool:?}"),
                 });
-                isolate_unlaunched(config, job, &[&runtime_dir, &job_home, &skill_mount])?;
+                isolate_unlaunched(
+                    connection,
+                    config,
+                    job,
+                    &[&runtime_dir, &job_home, &skill_mount],
+                )?;
                 return Ok(());
             }
             Err(error) => return Err(store_io(error)),
@@ -1077,7 +1134,12 @@ fn launch_one_inner(
         thala_store::write::begin_launch(connection, &job.r#ref, isolation).map_err(store_io)?
     };
     if !started {
-        isolate_unlaunched(config, job, &[&runtime_dir, &job_home, &skill_mount])?;
+        isolate_unlaunched(
+            connection,
+            config,
+            job,
+            &[&runtime_dir, &job_home, &skill_mount],
+        )?;
         return Ok(());
     }
     // 租約在 begin_launch 的 IMMEDIATE 交易內取得（§13.6 第 31 列，WP3）；此行只把交易內已取得的
@@ -1107,7 +1169,12 @@ fn launch_one_inner(
     ) {
         Ok(child) => child,
         Err(error) => {
-            isolate_unlaunched(config, job, &[&runtime_dir, &job_home, &skill_mount])?;
+            isolate_unlaunched(
+                connection,
+                config,
+                job,
+                &[&runtime_dir, &job_home, &skill_mount],
+            )?;
             thala_store::write::clear_launch_pending(connection, &job.r#ref).map_err(store_io)?;
             return Err(io::Error::other(error.to_string()));
         }
@@ -1160,6 +1227,7 @@ fn launch_one_inner(
                                     .to_owned(),
                             });
                         } else if let Err(isolation_error) = isolate_unlaunched(
+                            connection,
                             config,
                             job,
                             &[&runtime_dir, &job_home, &skill_mount],
@@ -1242,7 +1310,10 @@ fn same_path_component(path: Component<'_>, root: Component<'_>) -> bool {
 
 /// 組好的 worktree 路徑必須是 `<worktree_root>/<claim>/<job>/<attempt>`：root 之後恰為三個一般
 /// 路徑元件，且三者皆為安全的單一路徑元件。路徑安全時回 `None`；否則回 doctor 的 detail。
-fn unsafe_worktree_path_detail(worktree_root: &str, worktree_path: &str) -> Option<String> {
+pub(crate) fn unsafe_worktree_path_detail(
+    worktree_root: &str,
+    worktree_path: &str,
+) -> Option<String> {
     let mut path_components = Path::new(worktree_path).components();
     let below_root = Path::new(worktree_root).components().all(|root_component| {
         path_components
@@ -1495,11 +1566,23 @@ fn canonical_program_text(path: &Path) -> io::Result<String> {
 /// rejects reserved keys that arrive in launch.env (m3-wp6-r3-rulings (b), m3-wp6-r4-rulings-2 (b)).
 /// THALA_* keys stay, so the wrapper still rejects them on every platform.
 /// Container job environment. Only the whitelist is copied into `LaunchRecord.env`.
+#[cfg(test)]
 pub(crate) fn container_job_environment(
     config: &crate::config::DaemonConfig,
     job: &JobRef,
     home: &str,
     uid: u32,
+) -> BTreeMap<String, String> {
+    let table = config.harness_tables.first();
+    container_job_environment_for_table(config, job, home, uid, table)
+}
+
+fn container_job_environment_for_table(
+    config: &crate::config::DaemonConfig,
+    job: &JobRef,
+    home: &str,
+    uid: u32,
+    table: Option<&crate::agents::HarnessCommandTable>,
 ) -> BTreeMap<String, String> {
     let key = format!("{}@{}", job.job, job.attempt);
     let mut environment = BTreeMap::new();
@@ -1531,7 +1614,7 @@ pub(crate) fn container_job_environment(
     environment.insert("XDG_DATA_HOME".to_owned(), format!("{home}/.local/share"));
     environment.insert("XDG_STATE_HOME".to_owned(), format!("{home}/.local/state"));
     environment.insert("CARGO_HOME".to_owned(), format!("{home}/.cargo"));
-    environment.insert("RUSTUP_HOME".to_owned(), "/opt/rust".to_owned());
+    environment.insert("RUSTUP_HOME".to_owned(), "/opt/rust/rustup".to_owned());
     environment.insert("GIT_CONFIG_NOSYSTEM".to_owned(), "1".to_owned());
     environment.insert("GIT_CONFIG_GLOBAL".to_owned(), format!("{home}/.gitconfig"));
     let attempt = Path::new(&config.paths.attempt_objects_root).join(&key);
@@ -1545,6 +1628,22 @@ pub(crate) fn container_job_environment(
         alternates.display().to_string(),
     );
     environment.insert("PYTHONDONTWRITEBYTECODE".to_owned(), "1".to_owned());
+    if let Some(table) = table {
+        for key in &table.env_passthrough {
+            // Only inert configuration is eligible. Secret, loader, shell and isolation
+            // variables cannot be made safe by declaring them in a command table.
+            if matches!(
+                key.as_str(),
+                "NO_COLOR" | "CLICOLOR" | "CLICOLOR_FORCE" | "CI" | "COLORTERM"
+            ) {
+                if let Some(value) = config.inherited_env.get(key) {
+                    environment
+                        .entry(key.clone())
+                        .or_insert_with(|| value.clone());
+                }
+            }
+        }
+    }
     environment
 }
 
@@ -1831,6 +1930,12 @@ fn path_exists_without_following(path: &Path) -> io::Result<bool> {
 }
 
 fn create_owned_directory(path: &Path, owner: Option<(u32, u32)>, runtime: bool) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(path)?;
+    }
+    #[cfg(not(unix))]
     fs::create_dir(path)?;
     #[cfg(unix)]
     {
@@ -1882,14 +1987,47 @@ fn set_private_file(path: &Path, owner: Option<(u32, u32)>) -> io::Result<()> {
 }
 
 fn isolate_unlaunched(
+    connection: &Connection,
     config: &crate::config::DaemonConfig,
     job: &Job,
     paths: &[&Path],
 ) -> io::Result<()> {
+    if config.deployment == crate::config::DeploymentKind::Container {
+        crate::cred_grant::revoke(connection, config, &job.r#ref)?;
+        if !crate::cred_grant::revoked(connection, &job.r#ref)? {
+            return Err(io::Error::other(
+                "abandoned launch credential revocation is incomplete",
+            ));
+        }
+        #[cfg(unix)]
+        for path in paths {
+            if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir()) {
+                crate::uid_lease::own_private_tree(path, 0, 0)?;
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+            }
+        }
+    }
+    let candidate = Path::new(&config.paths.candidate_test_root)
+        .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt));
+    let mut isolated = paths.to_vec();
+    if config.deployment == crate::config::DeploymentKind::Container
+        && job.agent_model == thala_domain::authorization::AgentModel::local_gate()
+        && candidate.exists()
+    {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            crate::uid_lease::own_private_tree(&candidate, 0, 0)?;
+            fs::set_permissions(&candidate, fs::Permissions::from_mode(0o700))?;
+        }
+        isolated.retain(|path| !path.starts_with(&candidate));
+        isolated.push(&candidate);
+    }
     isolate_paths(
         config,
         &format!("launch-abandoned-{}@{}", job.r#ref.job, job.r#ref.attempt),
-        paths,
+        &isolated,
     )
 }
 

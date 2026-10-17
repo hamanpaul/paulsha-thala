@@ -226,6 +226,9 @@ pub fn run_wrapper(
                     &stdout_path,
                     Path::new(&launch.skill_mount),
                     &launch.materialized_skills,
+                    Some(Path::new(
+                        launch.worktree_path.as_deref().unwrap_or(&launch.job_home),
+                    )),
                 )
             });
             adopt_mechanically_observed_skills(
@@ -2123,6 +2126,36 @@ mod launch_validation_tests {
             .collect::<BTreeSet<_>>();
         assert_eq!(actual, expected);
         assert_eq!(environment.get("USER").map(String::as_str), Some("24000"));
+        assert_eq!(
+            environment.get("RUSTUP_HOME").map(String::as_str),
+            Some("/opt/rust/rustup")
+        );
+        let mut table: crate::agents::HarnessCommandTable =
+            serde_json::from_str(include_str!("../harness/codex.json")).unwrap();
+        // Exercise the table's actual decoding contract as well as the whitelist.
+        let mut value = serde_json::to_value(&table).unwrap();
+        value["env_passthrough"] = serde_json::json!([
+            "NO_COLOR",
+            "THALA_CONFIG",
+            "HOME",
+            "RUSTUP_HOME",
+            "SECRET_X",
+            "LD_PRELOAD"
+        ]);
+        table = serde_json::from_value(value).unwrap();
+        config.harness_tables.push(table);
+        config.inherited_env.insert("NO_COLOR".into(), "1".into());
+        config
+            .inherited_env
+            .insert("LD_PRELOAD".into(), "malicious.so".into());
+        let passthrough =
+            crate::launch::container_job_environment(&config, &job, &launch.job_home, 24000);
+        assert_eq!(passthrough.get("NO_COLOR").map(String::as_str), Some("1"));
+        for blocked in ["SECRET_X", "THALA_CONFIG", "LD_PRELOAD"] {
+            assert!(!passthrough.contains_key(blocked));
+        }
+        assert_eq!(passthrough["HOME"], launch.job_home);
+        assert_eq!(passthrough["RUSTUP_HOME"], "/opt/rust/rustup");
         assert_eq!(
             environment.get("THALA_JOB").map(String::as_str),
             Some("job-1@1")

@@ -32,12 +32,13 @@ pub fn materialize(connection: &Connection, config: &DaemonConfig, job: &JobRef)
     if files.is_empty() {
         return Ok(());
     }
-    let id = CredentialGrantId(format!("{}:{}", job.job, job.attempt));
+    let grants = thala_store::facts::load_credential_grants(connection, Some(job))
+        .map_err(io::Error::other)?;
+    let id = CredentialGrantId(format!("{}:{}:{}", job.job, job.attempt, grants.len()));
     let existing = grant_for(connection, job)?;
     let record = match existing {
-        Some(record) if record.state != CredentialGrantStateKind::Intended => return Ok(()),
-        Some(record) => record,
-        None => thala_store::write::create_credential_grant(connection, &id, job, harness, &files)
+        Some(record) if record.state != CredentialGrantStateKind::Revoked => record,
+        _ => thala_store::write::create_credential_grant(connection, &id, job, harness, &files)
             .map_err(|error| io::Error::other(error.to_string()))?,
     };
     let home = job_home(config, job);
@@ -249,8 +250,13 @@ fn write_private_file(
     if let Some(parent) = destination.parent() {
         prepare_parents(home, parent, uid, gid)?;
     }
-    if destination.exists() {
-        fs::remove_file(destination)?;
+    match fs::symlink_metadata(destination) {
+        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
+            fs::remove_file(destination)?
+        }
+        Ok(_) => return Err(io::Error::other("grant destination must be a regular file")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
     }
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
@@ -268,17 +274,21 @@ fn write_private_file(
 }
 
 fn prepare_parents(home: &Path, parent: &Path, uid: u32, gid: u32) -> io::Result<()> {
-    let relative = parent.strip_prefix(home).unwrap_or(parent);
+    let relative = parent.strip_prefix(home).map_err(io::Error::other)?;
     let mut cursor = home.to_path_buf();
-    if !cursor.exists() {
-        fs::create_dir_all(&cursor)?;
-    }
-    set_mode(&cursor, 0o700)?;
-    best_effort_owner(&cursor, uid, gid)?;
-    for component in relative.components() {
-        cursor.push(component);
-        if !cursor.exists() {
-            fs::create_dir(&cursor)?;
+    for component in std::iter::once(None).chain(relative.components().map(Some)) {
+        if let Some(component) = component {
+            if !matches!(component, Component::Normal(_)) {
+                return Err(io::Error::other("unsafe grant parent"));
+            }
+            cursor.push(component);
+        }
+        match fs::symlink_metadata(&cursor) {
+            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir_all(&cursor)?;
+            }
+            _ => return Err(io::Error::other("grant parent must be a real directory")),
         }
         set_mode(&cursor, 0o700)?;
         best_effort_owner(&cursor, uid, gid)?;
@@ -427,7 +437,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 fn grant_for(connection: &Connection, job: &JobRef) -> io::Result<Option<CredentialGrantRecord>> {
     let grants = thala_store::facts::load_credential_grants(connection, Some(job))
         .map_err(|error| io::Error::other(error.to_string()))?;
-    Ok(grants.into_iter().next())
+    Ok(grants.into_iter().max_by_key(|grant| grant.seq))
 }
 
 fn job_harness(connection: &Connection, job: &JobRef) -> io::Result<Option<HarnessKind>> {
@@ -695,6 +705,29 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn s17c_5_materialized_grant_rebuilt_after_abandoned_home() {
+        let (directory, config, connection, job) = fixture();
+        materialize(&connection, &config, &job).unwrap();
+        let home = directory.path().join("homes/job-1@1");
+        fs::remove_dir_all(&home).unwrap();
+        materialize(&connection, &config, &job).unwrap();
+        assert_eq!(fs::read(home.join("pi/key")).unwrap(), SECRET);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn s17c_5_materialize_rejects_symlink_parent() {
+        let (directory, config, connection, job) = fixture();
+        let home = directory.path().join("homes/job-1@1");
+        fs::create_dir_all(&home).unwrap();
+        let outside = directory.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, home.join("pi")).unwrap();
+        assert!(materialize(&connection, &config, &job).is_err());
+        assert!(!outside.join("key").exists());
+    }
+
     #[test]
     fn s17c_5_credential_revoked_at_harvest_and_reconciled_after_crash() {
         let (directory, config, connection, job) = fixture();

@@ -48,8 +48,10 @@ pub fn lease_apply(connection: &Connection, config: &DaemonConfig, job: &JobRef)
     set_worktree_identity(connection, config, job, uid, core_gid)?;
     let home = Path::new(&config.paths.job_home_root).join(&key);
     if home.is_dir() {
-        best_effort_owner(&home, uid, gid)?;
         write_job_gitconfig(config, &home)?;
+        best_effort_owner(&home.join(".gitconfig"), uid, gid)?;
+        best_effort_owner(&home, uid, gid)?;
+        set_mode(&home, 0o700)?;
     }
     let tmp = Path::new(&config.paths.job_tmp_root).join(&key);
     fs::create_dir_all(&tmp)?;
@@ -58,15 +60,18 @@ pub fn lease_apply(connection: &Connection, config: &DaemonConfig, job: &JobRef)
     if lease_pool(connection, job)?.is_some_and(|pool| pool == UidPoolKind::CandidateTest) {
         let root = Path::new(&config.paths.candidate_test_root).join(&key);
         fs::create_dir_all(&root)?;
-        best_effort_owner(&root, uid, gid)?;
         set_mode(&root, 0o700)?;
         for name in ["home", "tmp", "state"] {
             let path = root.join(name);
             fs::create_dir_all(&path)?;
             set_mode(&path, 0o700)?;
-            best_effort_owner(&path, uid, gid)?;
         }
         write_job_gitconfig(config, &root.join("home"))?;
+        best_effort_owner(&root.join("home/.gitconfig"), uid, gid)?;
+        for name in ["home", "tmp", "state"] {
+            best_effort_owner(&root.join(name), uid, gid)?;
+        }
+        best_effort_owner(&root, uid, gid)?;
     }
     Ok(())
 }
@@ -220,18 +225,49 @@ fn set_worktree_identity(
         .map_err(io::Error::other)?;
     let Some(path) = path else { return Ok(()) };
     let worktree = Path::new(&path);
-    let root = Path::new(&config.paths.worktree_root).canonicalize()?;
-    let canonical = match worktree.canonicalize() {
-        Ok(path) => path,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    if canonical.parent() != Some(root.as_path())
-        || worktree.symlink_metadata()?.file_type().is_symlink()
+    if let Some(detail) =
+        crate::launch::unsafe_worktree_path_detail(&config.paths.worktree_root, &path)
     {
+        return Err(io::Error::other(detail));
+    }
+    let claim: String = connection
+        .query_row(
+            "SELECT claim_id FROM jobs WHERE job_id=?1 AND attempt=?2",
+            params![job.job.as_ref(), job.attempt],
+            |row| row.get(0),
+        )
+        .map_err(io::Error::other)?;
+    let root = Path::new(&config.paths.worktree_root);
+    let expected = root
+        .join(claim)
+        .join(job.job.as_ref())
+        .join(job.attempt.to_string());
+    if worktree != expected {
         return Err(io::Error::other(
-            "leased worktree is outside its registered root",
+            "leased worktree identity does not match job",
         ));
+    }
+    // lstat every managed layer, including missing leaves; no canonicalization through links.
+    let mut cursor = root.to_path_buf();
+    for component in std::iter::once(None).chain(
+        worktree
+            .strip_prefix(root)
+            .map_err(io::Error::other)?
+            .components()
+            .map(Some),
+    ) {
+        if let Some(component) = component {
+            cursor.push(component);
+        }
+        match fs::symlink_metadata(&cursor) {
+            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            _ => {
+                return Err(io::Error::other(
+                    "leased worktree contains a symlink or non-directory",
+                ))
+            }
+        }
     }
     // Before launch the pointer was created by the trusted worktree adapter. At cleanup never
     // follow a job-rewritten pointer: find admin directories by their unique leased owner instead.
@@ -260,7 +296,7 @@ fn set_worktree_identity(
     own_private_tree(worktree, uid, core_gid)
 }
 
-fn own_private_tree(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
+pub(crate) fn own_private_tree(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
     let metadata = fs::symlink_metadata(path)?;
     if metadata.file_type().is_symlink() {
         #[cfg(unix)]
@@ -745,8 +781,20 @@ fn write_job_gitconfig(config: &DaemonConfig, home: &Path) -> io::Result<()> {
         config.repo_dir
     );
     let path = home.join(".gitconfig");
-    fs::write(&path, body)?;
-    set_mode(&path, 0o644)?;
+    if !fs::symlink_metadata(home)?.is_dir() {
+        return Err(io::Error::other("job HOME must be a real directory"));
+    }
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o644).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = options.open(&path)?;
+    use std::io::Write;
+    file.write_all(body.as_bytes())?;
+    file.sync_all()?;
     Ok(())
 }
 
@@ -1109,6 +1157,47 @@ mod tests {
         assert!(released.is_some());
         assert!(!directory.path().join("homes").join("job-1@1").exists());
         test_set_live_pids(None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn s11_6_prepared_home_rejects_gitconfig_symlink() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = config_at(directory.path());
+        let home = directory.path().join("home");
+        fs::create_dir(&home).unwrap();
+        let database = directory.path().join("state.db");
+        fs::write(&database, b"production must survive").unwrap();
+        std::os::unix::fs::symlink(&database, home.join(".gitconfig")).unwrap();
+        assert!(super::write_job_gitconfig(&config, &home).is_err());
+        assert_eq!(fs::read(database).unwrap(), b"production must survive");
+    }
+
+    #[test]
+    fn s11_6_lease_accepts_launch_managed_three_component_worktree() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = config_at(directory.path());
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let job = seed(&connection, 0);
+        let root = Path::new(&config.paths.worktree_root);
+        let worktree = root.join("claim-1/job-1/1");
+        fs::create_dir_all(&worktree).unwrap();
+        connection
+            .execute(
+                "INSERT INTO worktrees(worktree_id,job_id,attempt,claim_id,path,created_seq)
+            VALUES('job-1@1','job-1',1,'claim-1',?1,5)",
+                [worktree.to_str().unwrap()],
+            )
+            .unwrap();
+        super::set_worktree_identity(&connection, &config, &job, 39999, 39999).unwrap();
+        #[cfg(unix)]
+        {
+            fs::rename(root.join("claim-1"), root.join("outside")).unwrap();
+            std::os::unix::fs::symlink(root.join("outside"), root.join("claim-1")).unwrap();
+            assert!(
+                super::set_worktree_identity(&connection, &config, &job, 39999, 39999).is_err()
+            );
+        }
     }
 
     #[test]

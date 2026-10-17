@@ -28,6 +28,7 @@
   "identity_pointer": "codex-rollout:turn_context.payload.model",
   "skill_support": "materialized_directory",
   "skill_usage_reporting": true,
+  "env_passthrough": ["NO_COLOR", "CI"],
   "credential_files": [".codex/auth.json"],
   "dispatch_enabled": true
 }

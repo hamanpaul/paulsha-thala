@@ -4256,10 +4256,43 @@ fn record_refresh_freshness_tx(
                                THEN excluded.last_started_unix
                                ELSE refresh_freshness.last_ok_unix END,
            last_error = excluded.last_error
-         WHERE excluded.last_started_unix >= COALESCE(refresh_freshness.last_started_unix, 0)",
+         WHERE excluded.last_started_unix >= COALESCE(refresh_freshness.last_started_unix, 0)
+           AND NOT (COALESCE(refresh_freshness.last_error, '') = 'manual agent refresh requested'
+                    AND COALESCE(excluded.last_error, '') = 'agent discovery running')",
         params![kind, now_unix, error],
     )?;
     Ok(())
+}
+
+/// Claim a discovery pass and its manual-request status in one IMMEDIATE transaction.
+/// `None` leaves a manual request queued. `Some(true)` requires credential synchronization
+/// after this commit and before queueing; a later request remains marked for the next pass.
+pub fn begin_refresh_freshness(
+    connection: &rusqlite::Connection,
+    kind: thala_domain::release::RefreshKind,
+    now_unix: u64,
+    consume_manual: bool,
+) -> Result<Option<bool>, StoreError> {
+    immediate(connection, |tx| {
+        let tag = enum_tag(&kind)?;
+        let manual: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM refresh_freshness WHERE kind=?1
+               AND last_error='manual agent refresh requested')",
+            [&tag],
+            |row| row.get(0),
+        )?;
+        if manual && !consume_manual {
+            return Ok(None);
+        }
+        if manual {
+            tx.execute(
+                "UPDATE refresh_freshness SET last_error='agent discovery running' WHERE kind=?1",
+                [&tag],
+            )?;
+        }
+        record_refresh_freshness_tx(tx, kind, now_unix, Some("agent discovery running"))?;
+        Ok(Some(manual))
+    })
 }
 
 /// Finish one discovery pass without moving `last_started_unix`.

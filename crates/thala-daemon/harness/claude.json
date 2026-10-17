@@ -26,6 +26,7 @@
   "identity_pointer": "assistant:/message/model",
   "skill_support": "materialized_directory",
   "skill_usage_reporting": true,
+  "env_passthrough": ["NO_COLOR", "CI"],
   "credential_files": [".claude/.credentials.json"],
   "dispatch_enabled": true
 }

@@ -732,6 +732,7 @@ pub(crate) fn mechanically_observed_skills(
             &mut claude_reads,
             &mut observed_stream,
             &mut unparsed_command,
+            None,
         ) {
             return None;
         }
@@ -790,6 +791,7 @@ pub(crate) fn mechanically_observed_skills_from_path(
     stdout_path: &Path,
     skill_mount: &Path,
     materialized_skills: &[(String, Digest)],
+    cwd: Option<&Path>,
 ) -> Option<(Vec<(String, Digest)>, bool)> {
     if !matches!(harness, HarnessKind::Codex | HarnessKind::Claude) {
         return None;
@@ -817,6 +819,7 @@ pub(crate) fn mechanically_observed_skills_from_path(
                     &mut claude_reads,
                     &mut observed_stream,
                     &mut unparsed_command,
+                    cwd,
                 ) {
                     return None;
                 }
@@ -848,6 +851,7 @@ fn skill_observation_targets(
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn observe_skill_line(
     harness: HarnessKind,
     line: &[u8],
@@ -856,6 +860,7 @@ fn observe_skill_line(
     claude_reads: &mut BTreeMap<String, String>,
     observed_stream: &mut bool,
     unparsed_command: &mut bool,
+    cwd: Option<&Path>,
 ) -> bool {
     if line.is_empty() {
         return true;
@@ -863,6 +868,12 @@ fn observe_skill_line(
     let Ok(event) = serde_json::from_slice::<serde_json::Value>(line) else {
         return true;
     };
+    let cwd = event
+        .pointer("/item/cwd")
+        .or_else(|| event.get("cwd"))
+        .and_then(serde_json::Value::as_str)
+        .map(Path::new)
+        .or(cwd);
     match harness {
         HarnessKind::Codex => {
             *observed_stream |= is_codex_stream_event(&event);
@@ -870,11 +881,14 @@ fn observe_skill_line(
                 match codex_command_read_paths(command, 0) {
                     Some(paths) => {
                         for (target, name, _) in targets {
-                            if paths
-                                .iter()
-                                .any(|candidate| skill_read_matches(candidate, target))
-                            {
-                                observed.insert(name.clone());
+                            for candidate in &paths {
+                                match skill_read_matches(candidate, target, cwd) {
+                                    Some(true) => {
+                                        observed.insert(name.clone());
+                                    }
+                                    None => *unparsed_command = true,
+                                    Some(false) => {}
+                                }
                             }
                         }
                     }
@@ -884,7 +898,7 @@ fn observe_skill_line(
         }
         HarnessKind::Claude => {
             *observed_stream |= is_claude_stream_event(&event);
-            record_claude_read_requests(&event, targets, claude_reads);
+            record_claude_read_requests(&event, targets, claude_reads, cwd, unparsed_command);
             record_completed_claude_reads(&event, claude_reads, observed);
         }
         HarnessKind::Agy | HarnessKind::Pi => return false,
@@ -911,63 +925,24 @@ fn finish_skill_observation(
     })
 }
 
-fn skill_component_suffix_match(
-    candidate: &NormalizedSkillPath,
-    target: &NormalizedSkillPath,
-) -> bool {
-    // A relative read such as `skill/SKILL.md` is the same materialized file when the
-    // absolute target ends in those components. One component (`SKILL.md`) is ambiguous.
-    if candidate.is_rooted || candidate.components.len() < 2 {
-        return false;
-    }
-    if !candidate
-        .components
-        .last()
-        .is_some_and(|name| name.eq_ignore_ascii_case("SKILL.md"))
-    {
-        return false;
-    }
-    if target.components.len() < candidate.components.len() {
-        return false;
-    }
-    let offset = target.components.len() - candidate.components.len();
-    let case_insensitive = cfg!(windows) || candidate.drive.is_some() || target.drive.is_some();
-    candidate
-        .components
-        .iter()
-        .zip(target.components[offset..].iter())
-        .all(|(candidate, target)| {
-            if case_insensitive {
-                candidate.eq_ignore_ascii_case(target)
-            } else {
-                candidate == target
-            }
-        })
-}
-
-fn skill_read_matches(candidate: &str, target: &Path) -> bool {
+fn skill_read_matches(candidate: &str, target: &Path, cwd: Option<&Path>) -> Option<bool> {
     let parsed_candidate = parse_normalized_skill_path(candidate);
     let parsed_target = parse_normalized_skill_path(&target.to_string_lossy());
-    if normalized_skill_paths_match(&parsed_candidate, &parsed_target)
-        || skill_component_suffix_match(&parsed_candidate, &parsed_target)
+    if parsed_candidate.is_rooted && normalized_skill_paths_match(&parsed_candidate, &parsed_target)
     {
-        return true;
+        return Some(true);
     }
-    let Some(mount) = target.parent().and_then(|parent| parent.parent()) else {
-        return false;
-    };
     let candidate_path = Path::new(candidate);
     let resolved = if candidate_path.is_absolute() {
         candidate_path.to_path_buf()
     } else {
-        mount.join(candidate_path)
+        let cwd = cwd.filter(|cwd| cwd.is_absolute())?;
+        cwd.join(candidate_path)
     };
-    if !resolved.exists() || !target.exists() {
-        return false;
-    }
-    match (fs::canonicalize(&resolved), fs::canonicalize(target)) {
-        (Ok(left), Ok(right)) => left == right,
-        _ => false,
+    match (fs::canonicalize(resolved), fs::canonicalize(target)) {
+        (Ok(left), Ok(right)) => Some(left == right),
+        _ if parsed_candidate.is_rooted => Some(false),
+        _ => None,
     }
 }
 
@@ -975,6 +950,8 @@ fn record_claude_read_requests(
     event: &serde_json::Value,
     targets: &[(PathBuf, String, Digest)],
     reads: &mut BTreeMap<String, String>,
+    cwd: Option<&Path>,
+    incomplete: &mut bool,
 ) {
     for content in event
         .get("message")
@@ -997,11 +974,14 @@ fn record_claude_read_requests(
         ) else {
             continue;
         };
-        if let Some((_, name, _)) = targets
-            .iter()
-            .find(|(target, _, _)| skill_read_matches(path, target))
-        {
-            reads.insert(id.to_owned(), name.clone());
+        for (target, name, _) in targets {
+            match skill_read_matches(path, target, cwd) {
+                Some(true) => {
+                    reads.insert(id.to_owned(), name.clone());
+                }
+                None => *incomplete = true,
+                Some(false) => {}
+            }
         }
     }
 }
@@ -3442,53 +3422,71 @@ mod tests {
     }
 
     #[test]
+    fn s9_6_relative_suffix_is_not_proof_of_materialized_skill_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("skills/periodic-skill/SKILL.md");
+        let other = directory.path().join("worktree/periodic-skill/SKILL.md");
+        for path in [&target, &other] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, path.to_string_lossy().as_bytes()).unwrap();
+        }
+        let event = serde_json::to_vec(&serde_json::json!({
+            "type":"item.completed", "item":{"type":"command_execution",
+            "command":"cat periodic-skill/SKILL.md", "cwd": other.parent().unwrap().parent().unwrap(),
+            "exit_code":0,"status":"completed"}
+        })).unwrap();
+        let skills = vec![("periodic-skill".to_owned(), Digest::of(&"periodic"))];
+        let result = mechanically_observed_skills(
+            HarnessKind::Codex,
+            &event,
+            target.parent().unwrap().parent().unwrap(),
+            &skills,
+        );
+        assert_eq!(result, Some((Vec::new(), true)));
+    }
+
+    #[test]
     fn s9_6_relative_skill_read_is_not_judged_unused() {
+        let directory = tempfile::tempdir().unwrap();
+        let mount = directory.path().join("skills");
+        fs::create_dir_all(mount.join("periodic-skill")).unwrap();
+        fs::write(mount.join("periodic-skill/SKILL.md"), b"skill").unwrap();
         let skills = vec![("periodic-skill".to_owned(), Digest::of(&"periodic"))];
         let event = serde_json::to_vec(&serde_json::json!({
-            "type": "item.completed",
-            "item": {
-                "type": "command_execution",
-                "command": "cat periodic-skill/SKILL.md",
-                "exit_code": 0,
-                "status": "completed"
-            }
+            "type":"item.completed", "item":{"type":"command_execution",
+            "command":"cat periodic-skill/SKILL.md", "cwd":mount,
+            "exit_code":0,"status":"completed"}
         }))
         .unwrap();
         assert_eq!(
-            mechanically_observed_skills(HarnessKind::Codex, &event, Path::new("/skills"), &skills),
+            mechanically_observed_skills(HarnessKind::Codex, &event, &mount, &skills),
             Some((skills.clone(), true))
         );
-        let bare = serde_json::to_vec(&serde_json::json!({
-            "type": "item.completed",
-            "item": {
-                "type": "command_execution",
-                "command": "cat SKILL.md",
-                "exit_code": 0,
-                "status": "completed"
-            }
-        }))
-        .unwrap();
-        assert_eq!(
-            mechanically_observed_skills(HarnessKind::Codex, &bare, Path::new("/skills"), &skills),
-            Some((Vec::new(), true)),
-            "a bare SKILL.md name is not proof of one materialized skill"
-        );
-        let directory = tempfile::tempdir().unwrap();
         let log = directory.path().join("stdout.log");
-        fs::write(
-            &log,
-            br#"{"type":"item.completed","item":{"type":"command_execution","command":"cat ./periodic-skill/SKILL.md","exit_code":0,"status":"completed"}}
-"#,
-        )
-        .unwrap();
+        fs::write(&log, &event).unwrap();
         assert_eq!(
             mechanically_observed_skills_from_path(
                 HarnessKind::Codex,
                 &log,
-                Path::new("/skills"),
-                &skills
+                &mount,
+                &skills,
+                Some(&mount)
             ),
             Some((skills, true))
+        );
+        let unknown = serde_json::to_vec(&serde_json::json!({
+            "type":"item.completed", "item":{"type":"command_execution",
+            "command":"cat periodic-skill/SKILL.md", "exit_code":0,"status":"completed"}
+        }))
+        .unwrap();
+        assert_eq!(
+            mechanically_observed_skills(HarnessKind::Codex, &unknown, &mount, &[]),
+            Some((Vec::new(), true))
+        );
+        let skills = vec![("periodic-skill".to_owned(), Digest::of(&"periodic"))];
+        assert_eq!(
+            mechanically_observed_skills(HarnessKind::Codex, &unknown, &mount, &skills),
+            None
         );
     }
 

@@ -905,22 +905,15 @@ fn run_periodic_discovery(
             }
             if owned_start.is_none() && pending.is_empty() && !due.is_empty() {
                 let started = unix_now();
-                let manual_pending = thala_store::facts::load_refresh_freshness(&connection)
-                    .map_err(store_io)?
-                    .iter()
-                    .any(|record| {
-                        record.kind == thala_domain::release::RefreshKind::AgentDiscovery
-                            && record.last_error.as_deref()
-                                == Some("manual agent refresh requested")
-                    });
-                if !manual_pending {
-                    thala_store::write::record_refresh_freshness(
-                        &connection,
-                        thala_domain::release::RefreshKind::AgentDiscovery,
-                        started,
-                        Some("agent discovery running"),
-                    )
-                    .map_err(store_io)?;
+                if thala_store::write::begin_refresh_freshness(
+                    &connection,
+                    thala_domain::release::RefreshKind::AgentDiscovery,
+                    started,
+                    false,
+                )
+                .map_err(store_io)?
+                .is_some()
+                {
                     owned_start = Some(started);
                 }
             }
@@ -2172,6 +2165,18 @@ fn drain_discovery(
             .into_iter()
             .map(|record| (record.harness, record))
             .collect::<BTreeMap<_, _>>();
+        if config.deployment == thala_daemon::config::DeploymentKind::Container
+            && thala_daemon::schedule::credential_source_missing(config, record.harness)
+            && record
+                .signals
+                .contains(&thala_domain::agent::DiscoverySignalKind::CliVersion)
+        {
+            record.login = thala_domain::agent::LoginState::LoggedOut;
+            record
+                .signals
+                .insert(thala_domain::agent::DiscoverySignalKind::LoginStatus);
+            record.login_failure_valid_until_unix = Some(record.observed_unix.saturating_add(3600));
+        }
         let (mut merged, refresh_error) =
             merge_daemon_discovery(durable.get(&record.harness), record.clone(), unix_now());
         if refresh_error.is_some()
@@ -3642,6 +3647,19 @@ esac
             LoginState::LoggedIn
         };
         assert_eq!(durable[0].login, expected);
+        if case == "container" {
+            let freshness = thala_store::facts::load_refresh_freshness(&connection).unwrap();
+            let discovery = freshness
+                .iter()
+                .find(|record| record.kind == thala_domain::release::RefreshKind::AgentDiscovery)
+                .unwrap();
+            assert!(discovery.last_error.is_none(), "empty container credentials must be a completed negative observation: {discovery:?}");
+            assert!(discovery.last_ok_unix.is_some());
+            assert!(
+                !thala_domain::agent::availability_inputs(&durable[0], "codex", "codex", None)
+                    .credential_ok
+            );
+        }
     }
 
     #[test]

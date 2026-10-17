@@ -52,11 +52,19 @@ docker run --rm --network none --read-only --user 0 \
   --tmpfs /tmp:rw,exec,nosuid,nodev,mode=1777 \
   --mount "type=bind,src=$repo_root,dst=/workspace,readonly" \
   --mount "type=bind,src=$work_dir/target,dst=/wp8-target,readonly" \
-  --entrypoint /bin/bash "$release_image" -euc '
+  --entrypoint /usr/bin/tini "$release_image" -s -- /bin/bash -euc '
     executable="$(cat /wp8-target/uid-executable)"
     "$executable" m4_wp8:: --ignored --list > /tmp/wp8.list
+    python3 - <<"PY"
+import pathlib
+required = pathlib.Path("/workspace/docker/tests/wp8-required-tests.txt").read_text().splitlines()
+found = {line.removesuffix(": test") for line in pathlib.Path("/tmp/wp8.list").read_text().splitlines() if line.endswith(": test")}
+assert required and len(required) == len(set(required)), "WP8 required test manifest is empty or duplicated"
+missing = set(required) - found
+assert not missing, f"WP8 required test bodies missing: {sorted(missing)}"
+PY
     expected=$(grep -c ": test$" /tmp/wp8.list)
-    ((expected > 0))
+    ((expected >= 20))
     "$executable" m4_wp8:: --ignored --test-threads=1 --format pretty > /tmp/wp8.log 2>&1 || {
       cat /tmp/wp8.log
       exit 1
@@ -65,4 +73,19 @@ docker run --rm --network none --read-only --user 0 \
     actual=$(grep -c "^test m4_wp8::.* \.\.\. ok$" /tmp/wp8.log)
     [[ "$actual" == "$expected" ]]
     echo "WP8 ci-release root fixtures: $actual/$expected"
+  '
+
+# Ordinary Linux fixtures execute grants -> wrapper -> fake harness, with actual argv/env
+# capture and byte scans. Keep their temporary state owned by Core even in this root container.
+docker run --rm --network none --read-only --user 23003:23003 \
+  --tmpfs /tmp:rw,exec,nosuid,nodev,mode=1777 \
+  --mount "type=bind,src=$repo_root,dst=/workspace,readonly" \
+  --mount "type=bind,src=$work_dir/target,dst=/wp8-target,readonly" \
+  --entrypoint /usr/bin/tini "$release_image" -s -- /bin/bash -euc '
+    executable="$(cat /wp8-target/uid-executable)"
+    for name in s17c_5_credential_bytes_absent_from_state_and_envelope s17_1_pi_key_never_in_launch_json_or_sqlite; do
+      test_name="m4_wp8_credentials::$name"
+      "$executable" "$test_name" --exact --list | grep -Fx "$test_name: test"
+      "$executable" "$test_name" --exact --test-threads=1
+    done
   '

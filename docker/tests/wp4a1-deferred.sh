@@ -90,6 +90,16 @@ path.write_text(json.dumps(config, indent=2, sort_keys=True) + '\n')
 PY
 }
 
+# Empty sources are a valid LoggedOut observation. Fixtures that dispatch a fake Codex job
+# explicitly provide a dummy source, exercising the real cache/grant path without real credentials.
+prepare_job_credentials() {
+  local directory="$1"
+  mkdir -p "$directory/codex"
+  chmod 0700 "$directory" "$directory/codex"
+  printf '{"fixture":"wp8-fake-job-credential"}\n' > "$directory/codex/auth.json"
+  chmod 0600 "$directory/codex/auth.json"
+}
+
 run_daemon_once() {
   local image="$1" runtime_id="$2" crash_point="${3:-}" config_directory="${4:-}"
   local extra_capability="${5:-}"
@@ -1310,6 +1320,7 @@ db.close()'
     config_dir="$work_dir/wp4a2-vol5b-config"
     credentials_dir="$work_dir/wp4a2-vol5b-credentials"
     mkdir -p "$fixture_dir" "$credentials_dir"
+    prepare_job_credentials "$credentials_dir"
     cp "$repo_root/docker/tests/fixtures/wp4a1-init2-submit.json" "$fixture_dir/submit.json"
     printf '{"paid_call":false,"spawn_descendant_secs":30,"spawn_descendant_levels":0,"sleep_secs":30}\n' > "$fixture_dir/scenario.json"
     prepare_config "$test_image" "$config_dir" yes
@@ -1483,6 +1494,8 @@ if [[ "${WP8_READY:-0}" == 1 ]]; then
   new_volumes wp4a1-init2
   fixture_dir="$work_dir/wp4a1-init2-fixtures"
   config_dir="$work_dir/wp4a1-init2-config"
+  credentials_dir="$work_dir/wp4a1-init2-credentials"
+  prepare_job_credentials "$credentials_dir"
   mkdir -p "$fixture_dir"
   cp "$repo_root/docker/tests/fixtures/wp4a1-init2-submit.json" "$fixture_dir/submit.json"
   printf '{"paid_call":false,"spawn_descendant_secs":420,"spawn_descendant_levels":1,"sleep_secs":420}\n' > "$fixture_dir/scenario.json"
@@ -1491,7 +1504,7 @@ if [[ "${WP8_READY:-0}" == 1 ]]; then
   prepare_initialized_volumes "$test_image" "$config_dir"
   init_repo
   seed_claim_fixture "$fixture_dir"
-  start_runtime "thala-wp4a1-init2-$$" "$test_image" "$config_dir" "$empty_credentials"
+  start_runtime "thala-wp4a1-init2-$$" "$test_image" "$config_dir" "$credentials_dir"
   runtime_name="$active_container"
   wait_ready "$runtime_name"
   instance_before="$(docker exec -u 0 "$runtime_name" cat /run/thala/instance-id)"
@@ -1634,6 +1647,7 @@ if [[ "${WP4A2_READY:-0}" == 1 && "${WP3_READY:-0}" == 1 && "${WP8_READY:-0}" ==
   config_dir="$work_dir/wp4a1-img10-config"
   credentials_dir="$work_dir/wp4a1-img10-credentials"
   mkdir -p "$fixture_dir" "$credentials_dir"
+  prepare_job_credentials "$credentials_dir"
   python3 - "$repo_root/docker/tests/fixtures/wp4a1-init2-submit.json" "$fixture_dir" <<'PY'
 import json
 import pathlib

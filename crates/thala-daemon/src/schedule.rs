@@ -330,14 +330,6 @@ fn tick_state(context: TickContext<'_>, state: &mut ScheduleState) -> io::Result
         .and_then(|record| record.last_error.as_deref())
         == Some("manual agent refresh requested");
     if manual && pending.is_empty() {
-        crate::cred::sync_config(config)?;
-        thala_store::write::record_refresh_freshness(
-            connection,
-            RefreshKind::AgentDiscovery,
-            now_unix,
-            Some("agent discovery running"),
-        )
-        .map_err(|error| io::Error::other(error.to_string()))?;
         due.extend(config.harness_tables.iter().map(|table| table.harness));
     }
     if state.last_discovery_unix.is_none() {
@@ -414,13 +406,26 @@ fn tick_state(context: TickContext<'_>, state: &mut ScheduleState) -> io::Result
     // pass's later completion match the new stamp and clear a manual request the scheduler
     // has not consumed. A new pass is marked only when nothing is pending.
     if pending.is_empty() && !due.is_empty() {
-        thala_store::write::record_refresh_freshness(
+        let claimed = thala_store::write::begin_refresh_freshness(
             connection,
             RefreshKind::AgentDiscovery,
             now_unix,
-            Some("agent discovery running"),
+            true,
         )
-        .map_err(|error| io::Error::other(error.to_string()))?;
+        .map_err(io::Error::other)?;
+        if claimed == Some(true) {
+            if let Err(error) = crate::cred::sync_config(config) {
+                thala_store::write::record_refresh_freshness(
+                    connection,
+                    RefreshKind::AgentDiscovery,
+                    now_unix,
+                    Some("manual agent refresh requested"),
+                )
+                .map_err(io::Error::other)?;
+                return Err(error);
+            }
+            due.extend(config.harness_tables.iter().map(|table| table.harness));
+        }
     }
     Ok(due.into_iter().collect())
 }

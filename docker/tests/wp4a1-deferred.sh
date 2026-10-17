@@ -189,10 +189,17 @@ seed_claim_fixture() {
 start_runtime() {
   local name="$1" image="$2" config_dir="$3" credentials_dir="$4" network="${5:-none}"
   local control_dir="${6:-}" builtin_mode="${7:-image}" defer_entrypoint="${8:-no}" builtin_dir
+  local process_probe="${9:-no}"
   local -a builtin_mount=()
+  local -a process_probe_mount=()
   local -a repo_mount=()
   local -a control_mount=() entrypoint_args=() command_args=()
   local -a harness_args=()
+  if [[ "$process_probe" == yes ]]; then
+    local probe_path="${WP4A2_PROCESS_PROBE:?wp4a2.sh must build the production process-probe helper}"
+    [[ -x "$probe_path" ]] || { echo "process probe is not executable: $probe_path" >&2; exit 1; }
+    process_probe_mount=(--mount "type=bind,src=$probe_path,dst=/opt/wp4a2/process-probe,readonly")
+  fi
   if [[ -f "$config_dir/wp8-codex" ]]; then
     # daemon resolves harness paths from its process environment at startup.
     harness_args=(--env THALA_CODEX_BIN=/etc/thala/wp8-codex)
@@ -232,6 +239,7 @@ start_runtime() {
     --mount "type=bind,src=$config_dir,dst=/etc/thala,readonly" \
     --mount "type=bind,src=$config_dir/skills,dst=/skills,readonly" \
     --mount "type=bind,src=$credentials_dir,dst=/run/thala-cred-src,readonly" \
+    "${process_probe_mount[@]}" \
     "${builtin_mount[@]}" \
     "${control_mount[@]}" \
     "${entrypoint_args[@]}" \
@@ -549,8 +557,7 @@ print(f'launch record {job_id}@{attempt} wrapper {pid} is root; child {child_tex
 PY
   if [[ "${WP8_READY:-0}" == 1 ]]; then
     [[ -n "${WP4A2_PROCESS_PROBE:-}" ]] || { echo 'F-IMG10 process probe is unset' >&2; exit 1; }
-    docker cp "$WP4A2_PROCESS_PROBE" "$name:/tmp/wp4a2-process-probe"
-    docker exec -u 0 "$name" /tmp/wp4a2-process-probe "$pid" "$start_time" alive
+    docker exec -u 0 "$name" /opt/wp4a2/process-probe "$pid" "$start_time" alive
   fi
 }
 
@@ -1579,7 +1586,7 @@ if [[ "${WP8_READY:-0}" == 1 ]]; then
   prepare_config "$test_image" "$config_dir" yes
   prepare_initialized_volumes "$test_image" "$config_dir"
   init_repo
-  start_runtime "thala-wp4a1-init2-$$" "$test_image" "$config_dir" "$credentials_dir"
+  start_runtime "thala-wp4a1-init2-$$" "$test_image" "$config_dir" "$credentials_dir" none "" image no yes
   runtime_name="$active_container"
   wait_ready "$runtime_name"
   seed_claim_fixture "$fixture_dir"
@@ -1692,10 +1699,9 @@ PY
   [[ -n "$launch_ref" ]] || { echo 'F-C8B3 launched job has no wrapper pid' >&2; exit 1; }
   IFS='|' read -r _job_id _attempt wrapper_pid wrapper_start <<< "$launch_ref"
   [[ -n "${WP4A2_PROCESS_PROBE:-}" ]] || { echo 'F-C8B3 process probe is unset' >&2; exit 1; }
-  docker cp "$WP4A2_PROCESS_PROBE" "$runtime_name:/tmp/wp4a2-process-probe"
   leased_start="$(docker exec -u 0 "$runtime_name" python3 -c 'import pathlib,sys
 s=(pathlib.Path("/proc")/sys.argv[1]/"stat").read_text(); print(s[s.rfind(")")+2:].split()[19])' "$child_pid")"
-  docker exec -u 0 "$runtime_name" /tmp/wp4a2-process-probe "$child_pid" "$leased_start" alive
+  docker exec -u 0 "$runtime_name" /opt/wp4a2/process-probe "$child_pid" "$leased_start" alive
   mark_passed F-C8B3
 
   for restart in $(seq 1 10); do
@@ -1797,7 +1803,7 @@ PY
   cp "$repo_root/docker/tests/fixtures/wp8-connect.py" "$config_dir/wp8-connect.py"
   printf '%s\n' "$bridge_gateway" > "$config_dir/wp8-gateway"
   printf 'before\n' > "$config_dir/wp8-phase"
-  start_runtime "thala-wp4a1-img10-$$" "$release_image" "$config_dir" "$credentials_dir" bridge
+  start_runtime "thala-wp4a1-img10-$$" "$release_image" "$config_dir" "$credentials_dir" bridge "" image no yes
   runtime_name="$active_container"
   wait_ready "$runtime_name"
   seed_claim_fixture "$fixture_dir"

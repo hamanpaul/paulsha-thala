@@ -1525,6 +1525,15 @@ fn reconcile_worktrees(
                 continue;
             }
         };
+        if present && !crate::gates::git_effects_open(connection)? {
+            doctor.push(worktree_doctor(
+                DoctorKind::WorktreeKept,
+                Some(record.intent.claim.clone()),
+                Some(record.intent.job.clone()),
+                format!("ReleaseSwitch: worktree retained: {}", path.display()),
+            ));
+            continue;
+        }
         if present {
             crate::crash_point::crash_point(
                 crate::crash_point::CrashPoint::WorktreeAfterDeletedBeforeRemove,
@@ -1563,7 +1572,7 @@ fn reconcile_worktrees(
     }
 
     let latest = git.worktree_list().map_err(git_io)?;
-    if !isolation_blocked {
+    if !isolation_blocked && crate::gates::git_effects_open(connection)? {
         let unsafe_prunable = latest
             .iter()
             .filter(|record| record.prunable)

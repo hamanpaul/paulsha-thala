@@ -391,7 +391,7 @@ fn close_dispatch_gate_origin_tx(
     Ok(true)
 }
 
-pub(crate) fn set_dispatch_gate_tx(
+pub fn set_dispatch_gate_tx(
     tx: &Transaction<'_>,
     reason: thala_domain::release::DispatchGateReason,
     origin: &str,
@@ -4142,6 +4142,85 @@ pub fn insert_release_promotion(
     })
 }
 
+fn manifest_schema_version(
+    tx: &Transaction<'_>,
+    release_id: &str,
+) -> Result<Option<i64>, StoreError> {
+    let raw: Option<String> = tx
+        .query_row(
+            "SELECT manifest_json FROM release_records WHERE release_id = ?1",
+            [release_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Ok(None);
+    };
+    Ok(value
+        .get("schema_version")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|version| i64::try_from(version).ok()))
+}
+
+/// A switch needs a backup only if the live database must migrate to the target schema.
+/// The previous pointer may still name a newer release after restore (D-31, adv2).
+/// Unknown target schemas fail closed; a backup never authorizes schema downgrade.
+fn switch_requires_backup(
+    tx: &Transaction<'_>,
+    current: &thala_domain::release::ReleasePromotionRecord,
+) -> Result<bool, StoreError> {
+    let to_schema = manifest_schema_version(tx, current.to.0.as_str())?;
+    let user_version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if to_schema.is_some_and(|schema| schema < user_version) {
+        return Err(StoreError::InvalidData(
+            "CurrentSwitched 不得將現役 DB schema 降版".into(),
+        ));
+    }
+    Ok(to_schema.map_or(true, |schema| schema > user_version))
+}
+
+fn image_adoption_id(origin: &str, promotion_id: &str) -> Option<String> {
+    if origin != "image-builtin" {
+        return None;
+    }
+    let hex = promotion_id.strip_prefix("image-")?.get(..64)?;
+    let digest: Digest = serde_json::from_value(serde_json::Value::String(hex.to_owned())).ok()?;
+    Some(digest.to_string())
+}
+
+fn close_terminal_release_gates(
+    tx: &Transaction<'_>,
+    state: thala_domain::release::PromotionStateKind,
+) -> Result<(), StoreError> {
+    use thala_domain::release::PromotionStateKind;
+    if !matches!(
+        state,
+        PromotionStateKind::Healthy | PromotionStateKind::RolledBack | PromotionStateKind::Refused
+    ) {
+        return Ok(());
+    }
+    set_dispatch_gate_tx(
+        tx,
+        thala_domain::release::DispatchGateReason::ReleaseSwitch,
+        "release",
+        "promotion_terminal",
+        false,
+    )?;
+    if state == PromotionStateKind::Healthy {
+        set_dispatch_gate_tx(
+            tx,
+            thala_domain::release::DispatchGateReason::Drain,
+            "release",
+            "promotion_terminal",
+            false,
+        )?;
+    }
+    Ok(())
+}
+
 /// Apply a promotion event through the domain transition function and persist the next state.
 pub fn advance_release_promotion(
     connection: &rusqlite::Connection,
@@ -4196,8 +4275,6 @@ pub fn advance_release_promotion(
                 ));
             }
         }
-        let updated_seq = allocate_seq(tx)?;
-        next.updated_seq = Seq(updated_seq as u64);
         if let Some(digest) = backup_sha256 {
             if next.backup.is_none() {
                 return Err(StoreError::InvalidData(
@@ -4206,17 +4283,21 @@ pub fn advance_release_promotion(
             }
             next.backup_sha256 = Some(*digest);
         }
-        if next.state == thala_domain::release::PromotionStateKind::Switched
-            && (next
+        if next.state == thala_domain::release::PromotionStateKind::Switched {
+            let requires_backup = switch_requires_backup(tx, &current)?;
+            let missing_backup = next
                 .backup
                 .as_deref()
                 .map_or(true, |path| path.trim().is_empty())
-                || next.backup_sha256.is_none())
-        {
-            return Err(StoreError::InvalidData(
-                "CurrentSwitched 需要有效的 backup path 與 backup_sha256".into(),
-            ));
+                || next.backup_sha256.is_none();
+            if missing_backup && requires_backup {
+                return Err(StoreError::InvalidData(
+                    "CurrentSwitched 需要有效的 backup path 與 backup_sha256".into(),
+                ));
+            }
         }
+        let updated_seq = allocate_seq(tx)?;
+        next.updated_seq = Seq(updated_seq as u64);
         tx.execute(
             "UPDATE release_promotions SET state = ?1, backup_path = ?2,
                backup_sha256 = coalesce(backup_sha256, ?3), reason = ?4, updated_seq = ?5
@@ -4230,6 +4311,30 @@ pub fn advance_release_promotion(
                 id.0,
             ],
         )?;
+        insert_notification_tx(
+            tx,
+            None,
+            NotificationKind::ReleaseChanged,
+            Seq(updated_seq as u64),
+            current_unix_seconds(),
+        )?;
+        close_terminal_release_gates(tx, next.state)?;
+        if next.state == thala_domain::release::PromotionStateKind::Healthy {
+            if let Some(image) = image_adoption_id(current.origin.as_str(), current.id.0.as_str()) {
+                let exists: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM image_adoptions WHERE promotion_id = ?1)",
+                    [current.id.0.as_str()],
+                    |row| row.get(0),
+                )?;
+                if !exists {
+                    tx.execute(
+                        "INSERT INTO image_adoptions(adopted_seq, image_build_id, release_id, promotion_id)
+                         VALUES (?1, ?2, ?3, ?4)",
+                        params![updated_seq, image, current.to.0, current.id.0],
+                    )?;
+                }
+            }
+        }
         Ok((next, outcome))
     })
 }
@@ -7959,4 +8064,254 @@ fn insert_snapshot_if_changed_tx(
         now_unix,
     )?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod release_promotion_backup_tests {
+    use super::*;
+    use thala_domain::digest::Digest;
+    use thala_domain::ids::Seq;
+    use thala_domain::release::{
+        DispatchGateReason, PromotionEvent, PromotionId, PromotionStateKind, ReleaseId,
+        ReleasePromotionRecord,
+    };
+
+    fn database() -> rusqlite::Connection {
+        crate::connection::open_in_memory().unwrap()
+    }
+
+    fn release(connection: &rusqlite::Connection, id: &str, schema: u32) {
+        connection
+            .execute(
+                "INSERT INTO release_records(release_id, manifest_json, binary_sha256, installed_seq)
+                 VALUES (?1, ?2, 'approved', 1)",
+                params![id, format!(r#"{{"schema_version":{schema}}}"#)],
+            )
+            .unwrap();
+    }
+
+    fn requested(id: &str, from: Option<&str>, to: &str) -> ReleasePromotionRecord {
+        ReleasePromotionRecord {
+            id: PromotionId(id.into()),
+            from: from.map(|release| ReleaseId(release.into())),
+            to: ReleaseId(to.into()),
+            approved_sha256: Digest::of(b"approved"),
+            origin: "test".into(),
+            state: PromotionStateKind::Requested,
+            backup: None,
+            backup_sha256: None,
+            reason: None,
+            requested_seq: Seq(0),
+            updated_seq: Seq(0),
+        }
+    }
+
+    fn facts_seq(connection: &rusqlite::Connection) -> i64 {
+        connection
+            .query_row(
+                "SELECT next FROM sequence WHERE name = 'facts'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    fn state_of(connection: &rusqlite::Connection, id: &str) -> String {
+        connection
+            .query_row(
+                "SELECT state FROM release_promotions WHERE promotion_id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    fn gate_notifications(connection: &rusqlite::Connection) -> i64 {
+        connection
+            .query_row(
+                "SELECT count(*) FROM notifications WHERE kind = 'dispatch_gate_changed'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn same_schema_switch_does_not_require_backup() {
+        let connection = database();
+        release(&connection, "from-5", 5);
+        release(&connection, "to-5", 5);
+        release(&connection, "first-5", 5);
+        let promotion = insert_release_promotion(
+            &connection,
+            &requested("same-schema", Some("from-5"), "to-5"),
+        )
+        .unwrap();
+        let (switched, _) = advance_release_promotion(
+            &connection,
+            &promotion.id,
+            &PromotionEvent::CurrentSwitched,
+            None,
+        )
+        .unwrap();
+        assert_eq!(switched.state, PromotionStateKind::Switched);
+        assert!(switched.backup.is_none());
+        assert!(switched.backup_sha256.is_none());
+
+        let first =
+            insert_release_promotion(&connection, &requested("first-adopt", None, "first-5"))
+                .unwrap();
+        assert_eq!(
+            advance_release_promotion(
+                &connection,
+                &first.id,
+                &PromotionEvent::CurrentSwitched,
+                None
+            )
+            .unwrap()
+            .0
+            .state,
+            PromotionStateKind::Switched
+        );
+    }
+
+    #[test]
+    fn migration_switch_without_backup_is_rejected_and_keeps_sequence() {
+        let connection = database();
+        release(&connection, "from-5", 5);
+        release(&connection, "to-6", 6);
+        release(&connection, "ahead-6", 6);
+        let migration = insert_release_promotion(
+            &connection,
+            &requested("needs-backup", Some("from-5"), "to-6"),
+        )
+        .unwrap();
+        let before = facts_seq(&connection);
+        assert!(advance_release_promotion(
+            &connection,
+            &migration.id,
+            &PromotionEvent::CurrentSwitched,
+            None,
+        )
+        .is_err());
+        assert_eq!(state_of(&connection, "needs-backup"), "requested");
+        assert_eq!(facts_seq(&connection), before);
+
+        let ahead = insert_release_promotion(
+            &connection,
+            &requested("target-ahead", Some("ahead-6"), "to-6"),
+        )
+        .unwrap();
+        assert!(advance_release_promotion(
+            &connection,
+            &ahead.id,
+            &PromotionEvent::CurrentSwitched,
+            None,
+        )
+        .is_err());
+        assert_eq!(state_of(&connection, "target-ahead"), "requested");
+
+        let digest = Digest::of(b"verified backup");
+        advance_release_promotion(
+            &connection,
+            &migration.id,
+            &PromotionEvent::BackupWritten {
+                path: "backups/migration.sqlite".into(),
+            },
+            Some(&digest),
+        )
+        .unwrap();
+        let (switched, _) = advance_release_promotion(
+            &connection,
+            &migration.id,
+            &PromotionEvent::CurrentSwitched,
+            None,
+        )
+        .unwrap();
+        assert_eq!(switched.state, PromotionStateKind::Switched);
+        assert_eq!(switched.backup_sha256, Some(digest));
+    }
+
+    #[test]
+    fn terminal_gate_close_notifies_once_and_replay_is_idempotent() {
+        let connection = database();
+        release(&connection, "from-5", 5);
+        release(&connection, "to-5", 5);
+        let image = "ab".repeat(32);
+        let promotion = ReleasePromotionRecord {
+            id: PromotionId(format!("image-{image}-once")),
+            origin: "image-builtin".into(),
+            ..requested("unused", Some("from-5"), "to-5")
+        };
+        let promotion = insert_release_promotion(&connection, &promotion).unwrap();
+        set_dispatch_gate(
+            &connection,
+            DispatchGateReason::ReleaseSwitch,
+            "test",
+            "open",
+            true,
+        )
+        .unwrap();
+        set_dispatch_gate(&connection, DispatchGateReason::Drain, "test", "open", true).unwrap();
+        let opened = gate_notifications(&connection);
+        advance_release_promotion(
+            &connection,
+            &promotion.id,
+            &PromotionEvent::CurrentSwitched,
+            None,
+        )
+        .unwrap();
+        assert_eq!(gate_notifications(&connection), opened);
+        advance_release_promotion(
+            &connection,
+            &promotion.id,
+            &PromotionEvent::CoreHealthy { build: None },
+            None,
+        )
+        .unwrap();
+        assert_eq!(gate_notifications(&connection), opened + 2);
+        assert_eq!(
+            connection
+                .query_row(
+                    "SELECT count(*) FROM dispatch_gates WHERE closed_seq IS NULL
+                     AND reason IN ('release_switch', 'drain')",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            connection
+                .query_row(
+                    "SELECT count(*) FROM image_adoptions WHERE promotion_id = ?1",
+                    [promotion.id.0.as_str()],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap(),
+            1
+        );
+        advance_release_promotion(
+            &connection,
+            &promotion.id,
+            &PromotionEvent::CoreHealthy { build: None },
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            gate_notifications(&connection),
+            opened + 2,
+            "replaying CoreHealthy must not emit another DispatchGateChanged"
+        );
+        assert_eq!(
+            connection
+                .query_row(
+                    "SELECT count(*) FROM image_adoptions WHERE promotion_id = ?1",
+                    [promotion.id.0.as_str()],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap(),
+            1
+        );
+    }
 }

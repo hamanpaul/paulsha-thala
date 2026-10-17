@@ -289,7 +289,11 @@ where
     };
     // A release switch holds all forge effects.  Do this before creating periodic intents too,
     // so the hold cannot turn into a post-restore request backlog created by this daemon.
-    if !crate::gates::git_effects_open(connection)? {
+    if connection
+        .path()
+        .is_some_and(|path| crate::release::maintenance_requested(Path::new(path)))
+        || !crate::gates::git_effects_open(connection)?
+    {
         return Ok(());
     }
     let mut now_unix = now_unix;
@@ -315,11 +319,23 @@ pub fn tick(connection: &rusqlite::Connection, config: &DaemonConfig) -> io::Res
 /// opens its own SQLite connection so it can perform network I/O without borrowing the daemon
 /// loop's connection or blocking the next launch pass.
 pub fn tick_background(config: &DaemonConfig) -> io::Result<()> {
-    if config.forge.is_none() {
+    if config.forge.is_none()
+        || crate::release::maintenance_requested(Path::new(&config.paths.state_db))
+    {
         return Ok(());
     }
-    let effects_open = thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
-        .is_ok_and(|connection| crate::gates::git_effects_open(&connection).unwrap_or(false));
+    let effects_open = {
+        // The scheduling probe is also a daemon-owned connection. Order its open against
+        // maintenance just like the worker's writable connection, and close before deregistering.
+        let _registration =
+            match crate::release::register_connection(Path::new(&config.paths.state_db)) {
+                Ok(registration) => registration,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                Err(error) => return Err(error),
+            };
+        thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
+            .is_ok_and(|connection| crate::gates::git_effects_open(&connection).unwrap_or(false))
+    };
     let workers = FORGE_WORKER.get_or_init(|| Mutex::new(None));
     let mut worker = workers
         .lock()
@@ -346,14 +362,25 @@ pub fn tick_background(config: &DaemonConfig) -> io::Result<()> {
         let handle = thread::Builder::new()
             .name("thala-forge".into())
             .spawn(move || {
-                let result = thala_store::connection::open_checked(
-                    Path::new(&config.paths.state_db),
-                    &crate::cli::current_schema_range(),
-                    true,
-                )
-                .map_err(store_error)
-                .and_then(|connection| {
-                    service_configured_pending_with_clock(&connection, &config, unix_now)
+                let registration =
+                    crate::release::register_connection(Path::new(&config.paths.state_db));
+                let result = registration.and_then(|_registration| {
+                    if crate::release::maintenance_requested(Path::new(&config.paths.state_db)) {
+                        return Ok(());
+                    }
+                    thala_store::connection::open_checked(
+                        Path::new(&config.paths.state_db),
+                        &crate::release::daemon_schema_range(),
+                        true,
+                    )
+                    .map_err(store_error)
+                    .and_then(|connection| {
+                        if crate::release::maintenance_requested(Path::new(&config.paths.state_db))
+                        {
+                            return Ok(());
+                        }
+                        service_configured_pending_with_clock(&connection, &config, unix_now)
+                    })
                 });
                 if let Err(error) = result {
                     eprintln!("forge worker failed: {error}");
@@ -436,10 +463,20 @@ fn service_pending_with_clock<F>(
 where
     F: FnMut() -> u64,
 {
+    if connection
+        .path()
+        .is_some_and(|path| crate::release::maintenance_requested(Path::new(path)))
+    {
+        return Ok(());
+    }
     let requests =
         thala_store::facts::load_forge_refresh_requests(connection, true).map_err(store_error)?;
     for request in requests {
-        if !crate::gates::git_effects_open(connection)? {
+        if connection
+            .path()
+            .is_some_and(|path| crate::release::maintenance_requested(Path::new(path)))
+            || !crate::gates::git_effects_open(connection)?
+        {
             break;
         }
         let request_now = now_unix();
@@ -462,7 +499,11 @@ where
                     &mut now_unix,
                 )?;
                 if first == RequestDisposition::NeedsUnconditionalRetry {
-                    if !crate::gates::git_effects_open(connection)? {
+                    if connection
+                        .path()
+                        .is_some_and(|path| crate::release::maintenance_requested(Path::new(path)))
+                        || !crate::gates::git_effects_open(connection)?
+                    {
                         break;
                     }
                     let retry_now = now_unix();
@@ -624,7 +665,11 @@ where
     let has_snapshot = !force_unconditional
         && thala_store::facts::forge_etag_has_valid_snapshot(connection, key)
             .map_err(store_error)?;
-    if !crate::gates::git_effects_open(connection)? {
+    if connection
+        .path()
+        .is_some_and(|path| crate::release::maintenance_requested(Path::new(path)))
+        || !crate::gates::git_effects_open(connection)?
+    {
         // A switch may have started since reservation. Keep the durable request pending; an
         // already committed charge is conservative and is never refunded (D-30).
         return Ok(RequestDisposition::Finished);
@@ -635,6 +680,15 @@ where
             .then(|| previous.as_ref().and_then(|record| record.etag.as_deref()))
             .flatten(),
     );
+    if connection
+        .path()
+        .is_some_and(|path| crate::release::maintenance_requested(Path::new(path)))
+    {
+        // The response raced maintenance. Keep its durable request pending and release the
+        // connection; the next worker retries against the restored DB. The reservation remains
+        // charged, as required for an external request with an unknown outcome (D-30).
+        return Ok(RequestDisposition::Finished);
+    }
     // The completion time belongs after the external call.  It feeds Retry-After/backoff and
     // the response window accounting, so using the reservation time here would shorten a slow
     // response's backoff and misattribute requests that cross a wall-clock window.
@@ -1016,6 +1070,85 @@ mod tests {
             }
         }
         guard
+    }
+
+    #[test]
+    #[cfg(all(unix, feature = "test-support"))]
+    fn c8_d3_restore_drains_forge_and_retries_inflight_response() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::time::{Duration, Instant};
+        let _worker_guard = reset_test_worker();
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("state.db");
+        let connection = thala_store::connection::open_path(&database).unwrap();
+        request(&connection, "provider:github");
+        let token = directory.path().join("forge");
+        std::fs::create_dir(&token).unwrap();
+        std::fs::write(token.join("token"), "fixture-token").unwrap();
+        let started = directory.path().join("started");
+        let finish = directory.path().join("finish");
+        let script = directory.path().join("gh");
+        std::fs::write(&script, format!("#!/bin/sh\nprintf 'call\\n' >> '{}'\nwhile [ ! -f '{}' ]; do /bin/sleep 0.01; done\nprintf 'HTTP/1.1 200 OK\\r\\n\\r\\n{{}}'\n", started.display(), finish.display())).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut config = configured_daemon(directory.path());
+        config.paths.state_db = database.to_string_lossy().into_owned();
+        config.paths.state_dir = directory.path().to_string_lossy().into_owned();
+        config.inherited_env.insert(
+            "PATH".into(),
+            directory.path().to_string_lossy().into_owned(),
+        );
+        let owner = std::fs::metadata(directory.path()).unwrap();
+        config.forge_uid = Some((owner.uid(), owner.gid()));
+        config.forge.as_mut().unwrap().periodic_secs = 0;
+        super::tick_background(&config).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !started.exists() {
+            assert!(Instant::now() < deadline, "forge did not start");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(connection);
+        let db = database.clone();
+        let complete = std::thread::spawn(move || {
+            while !crate::release::maintenance_requested(&db) {
+                assert!(Instant::now() < deadline, "maintenance was never requested");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::fs::write(finish, "complete in-flight fetch").unwrap();
+        });
+        let pending = crate::release::with_fixture_maintenance(&database, || {
+            // A drained registration must also mean the SQLite shared lock was released.
+            let lock = thala_store::connection::try_lock_maintenance_exclusive(&database)
+                .map_err(super::store_error)?;
+            let connection = thala_store::connection::open_for_restore(&database, &lock)
+                .map_err(super::store_error)?;
+            Ok(
+                thala_store::facts::load_forge_refresh_requests(&connection, true)
+                    .unwrap()
+                    .len(),
+            )
+        })
+        .unwrap();
+        complete.join().unwrap();
+        // Maintenance is over: the durable request can be served by a new connection.
+        super::tick_background(&config).unwrap();
+        if let Some(handle) = super::FORGE_WORKER.get().unwrap().lock().unwrap().take() {
+            handle.join().unwrap();
+        }
+        assert_eq!(
+            pending, 1,
+            "forge wrote its response after maintenance was requested"
+        );
+        assert_eq!(
+            std::fs::read_to_string(started).unwrap().lines().count(),
+            2,
+            "the pending request was not retried after maintenance"
+        );
+        let connection = thala_store::connection::open_read_only(&database).unwrap();
+        assert!(
+            thala_store::facts::load_forge_refresh_requests(&connection, true)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

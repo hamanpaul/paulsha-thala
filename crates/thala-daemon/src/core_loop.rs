@@ -40,6 +40,8 @@ use crate::harvest::harvest_ready_jobs;
 #[derive(Serialize)]
 #[serde(deny_unknown_fields)]
 struct CoreRuntimeIdentity {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    build: Option<thala_domain::ids::BuildId>,
     pid: u32,
     process_start_time: u64,
     nonce: String,
@@ -88,6 +90,7 @@ pub fn run_core(
     )?;
 
     let identity = CoreRuntimeIdentity {
+        build: crate::release::core_build()?,
         pid: std::process::id(),
         process_start_time: crate::platform::process_start_time(std::process::id())?,
         nonce,

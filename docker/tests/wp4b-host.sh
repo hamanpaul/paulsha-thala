@@ -115,6 +115,24 @@ entry_symlink() {
   [[ "$code" == 3 && -z "$(ls -A "$work/outside")" ]]
 }
 check F-CTL6-credential-entry-symlink entry_symlink
+claude_wrapper_login() {
+  local wdir="$work/wrapper-test" bin="$work/wrapper-test/bin" venv="$work/wrapper-test/versions.env"
+  mkdir -p "$bin"
+  printf 'CLAUDE_VERSION=1.2.3\nCODEX_VERSION=2.0.0\nAGY_VERSION=3.0.0\nPI_VERSION=4.0.0\n' > "$venv"
+  python3 "$root/docker/generate-ci-harness-wrappers.py" --versions-env "$venv" --bin-dir "$bin"
+  [[ -x "$bin/claude" ]] || return 1
+  [[ "$("$bin/claude" --version)" == '1.2.3 (Claude Code)' ]] || return 1
+  local fake_home="$work/wrapper-test/home"
+  mkdir -p "$fake_home"
+  local out
+  out="$(HOME="$fake_home" "$bin/claude" auth status)"
+  [[ "$out" == '{"loggedIn": false}' ]] || return 1
+  mkdir -p "$fake_home/.claude"
+  printf '{"token":"xyz"}' > "$fake_home/.claude/.credentials.json"
+  out="$(HOME="$fake_home" "$bin/claude" auth status)"
+  [[ "$out" == '{"loggedIn": true}' ]] || return 1
+}
+check F-CTL6-claude-wrapper-discovery-login claude_wrapper_login
 seed_contract() {
   # Run the candidate's container program against temp paths with real git.
   mkdir -p "$work/seed-source" "$work/git" "$THALA_HOST_ROOT/config"

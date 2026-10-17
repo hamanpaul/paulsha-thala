@@ -775,3 +775,193 @@ fn wp4b_bash_regressions() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn s17c_ctl_sync_creds_claude_quota_snapshot_credential_ok_toggle() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let source = root.join("source");
+    let cache = root.join("cache");
+    let state_db = root.join("state.db");
+    let tmp_root = root.join("tmp");
+    fs::create_dir_all(&source).unwrap();
+    fs::create_dir_all(&cache).unwrap();
+    fs::create_dir_all(&tmp_root).unwrap();
+
+    let connection = thala_store::connection::open_path(&state_db).unwrap();
+
+    let bin_dir = root.join("bin");
+    let venv = root.join("versions.env");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::write(
+        &venv,
+        b"CLAUDE_VERSION=1.0.0\nCODEX_VERSION=1.0.0\nAGY_VERSION=1.0.0\nPI_VERSION=1.0.0\n",
+    )
+    .unwrap();
+    let gen_script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../docker/generate-ci-harness-wrappers.py");
+    let out = Command::new("python3")
+        .args([
+            gen_script.to_str().unwrap(),
+            "--versions-env",
+            venv.to_str().unwrap(),
+            "--bin-dir",
+            bin_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let claude_bin = bin_dir.join("claude");
+
+    let table = thala_daemon::agents::load_harness_command_table(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/harness/claude.json"
+    ))
+    .unwrap();
+
+    // 1. Initial discovery with empty cache -> LoggedOut
+    let receiver = thala_daemon::discovery::try_queue_discovery_with_cache(
+        vec![table.clone()],
+        std::collections::BTreeMap::from([(
+            thala_domain::agent::HarnessKind::Claude,
+            claude_bin.to_string_lossy().into_owned(),
+        )]),
+        std::collections::BTreeMap::new(),
+        cache.to_string_lossy().into_owned(),
+        tmp_root.to_string_lossy().into_owned(),
+        None,
+        root.to_string_lossy().into_owned(),
+        std::collections::BTreeMap::new(),
+        1,
+    )
+    .unwrap();
+    let record = receiver
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(record.login, thala_domain::agent::LoginState::LoggedOut);
+
+    let quota =
+        thala_domain::agent::availability_inputs(&record, "claude", "claude-haiku-5-5", None);
+    assert!(!quota.credential_ok);
+    thala_store::write::persist_discovery_batch(
+        &connection,
+        &thala_domain::snapshot::SnapshotBody::AgentCapability {
+            available: vec![],
+            discovered: vec![record],
+        },
+        Some(&quota),
+        100,
+    )
+    .unwrap();
+
+    // 2. Add credentials in source and sync to cache -> LoggedIn, credential_ok=true
+    fs::create_dir_all(source.join("claude")).unwrap();
+    fs::write(
+        source.join("claude/.credentials.json"),
+        b"{\"fixture\":\"first\"}",
+    )
+    .unwrap();
+    thala_daemon::cred::initial_sync(&source, &cache).unwrap();
+    assert!(cache.join(".claude/.credentials.json").exists());
+
+    let receiver2 = thala_daemon::discovery::try_queue_discovery_with_cache(
+        vec![table.clone()],
+        std::collections::BTreeMap::from([(
+            thala_domain::agent::HarnessKind::Claude,
+            claude_bin.to_string_lossy().into_owned(),
+        )]),
+        std::collections::BTreeMap::new(),
+        cache.to_string_lossy().into_owned(),
+        tmp_root.to_string_lossy().into_owned(),
+        None,
+        root.to_string_lossy().into_owned(),
+        std::collections::BTreeMap::new(),
+        1,
+    )
+    .unwrap();
+    let record2 = receiver2
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(record2.login, thala_domain::agent::LoginState::LoggedIn);
+
+    let updated_quota = thala_domain::agent::merge_quota_observation(
+        Some(&quota),
+        Some(quota.clone()),
+        &record2,
+        200,
+    )
+    .unwrap();
+    assert!(updated_quota.credential_ok);
+    thala_store::write::persist_discovery_batch(
+        &connection,
+        &thala_domain::snapshot::SnapshotBody::AgentCapability {
+            available: vec![thala_domain::authorization::AgentModel {
+                harness: "claude".into(),
+                model: "claude-haiku-5-5".into(),
+            }],
+            discovered: vec![record2],
+        },
+        Some(&updated_quota),
+        200,
+    )
+    .unwrap();
+
+    let (_, db_quotas) = thala_store::facts::load_runtime_agent_observations(&connection).unwrap();
+    let claude_quota = db_quotas
+        .iter()
+        .find(|q| q.agent_model.harness == "claude")
+        .unwrap();
+    assert!(claude_quota.credential_ok);
+
+    // 3. Remove credentials from source and sync to cache -> LoggedOut, credential_ok=false
+    fs::remove_file(source.join("claude/.credentials.json")).unwrap();
+    thala_daemon::cred::initial_sync(&source, &cache).unwrap();
+    assert!(!cache.join(".claude/.credentials.json").exists());
+
+    let receiver3 = thala_daemon::discovery::try_queue_discovery_with_cache(
+        vec![table],
+        std::collections::BTreeMap::from([(
+            thala_domain::agent::HarnessKind::Claude,
+            claude_bin.to_string_lossy().into_owned(),
+        )]),
+        std::collections::BTreeMap::new(),
+        cache.to_string_lossy().into_owned(),
+        tmp_root.to_string_lossy().into_owned(),
+        None,
+        root.to_string_lossy().into_owned(),
+        std::collections::BTreeMap::new(),
+        1,
+    )
+    .unwrap();
+    let record3 = receiver3
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(record3.login, thala_domain::agent::LoginState::LoggedOut);
+
+    let final_quota = thala_domain::agent::merge_quota_observation(
+        Some(&updated_quota),
+        Some(updated_quota.clone()),
+        &record3,
+        300,
+    )
+    .unwrap();
+    assert!(!final_quota.credential_ok);
+    thala_store::write::persist_discovery_batch(
+        &connection,
+        &thala_domain::snapshot::SnapshotBody::AgentCapability {
+            available: vec![],
+            discovered: vec![record3],
+        },
+        Some(&final_quota),
+        300,
+    )
+    .unwrap();
+
+    let (_, db_quotas_final) =
+        thala_store::facts::load_runtime_agent_observations(&connection).unwrap();
+    let final_claude = db_quotas_final
+        .iter()
+        .find(|q| q.agent_model.harness == "claude")
+        .unwrap();
+    assert!(!final_claude.credential_ok);
+}

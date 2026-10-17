@@ -19,10 +19,11 @@ use thala_daemon::agents::{
 };
 use thala_domain::agent::{
     availability_inputs, effective_availability, merge_discovery, merge_quota_observation,
-    quota_after_job, DiscoveryRecord, DiscoverySignalKind, FailureMarker, HarnessCommandKind,
-    HarnessKind, LoginState, QuotaReading, SkillSupport,
+    quota_after_job, ApiEndpointKind, ApiProfileRecord, DiscoveryRecord, DiscoverySignalKind,
+    FailureMarker, HarnessCommandKind, HarnessKind, LoginState, QuotaReading, SkillSupport,
 };
 use thala_domain::authorization::AgentModel;
+use thala_domain::budget::{BudgetUnitKind, Units};
 use thala_domain::job::{FailureClass, JobOutcome};
 use thala_domain::resource::{decide_availability, AvailabilityDecision, SubscriptionAvailability};
 use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
@@ -32,8 +33,23 @@ use thala_store::write::insert_snapshot_if_changed;
 #[test]
 fn s11_12_shipped_harness_tables_free_commands_disjoint_from_launch() {
     let tables = harness_tables().unwrap();
-    assert_eq!(tables.len(), 3);
+    assert_eq!(tables.len(), 4);
     assert!(tables.iter().all(harness_table_free_commands_valid));
+
+    let pi = tables
+        .iter()
+        .find(|table| table.harness == HarnessKind::Pi)
+        .expect("pi command table is shipped");
+    assert_eq!(pi.commands.len(), 1);
+    assert_eq!(
+        pi.commands.get(&HarnessCommandKind::Version),
+        Some(&vec!["--version".into()])
+    );
+    assert!(!pi.dispatch_enabled);
+    assert_eq!(
+        pi.identity_pointer.as_deref(),
+        Some("openai_response:/model")
+    );
 
     for (index, mut table) in tables.into_iter().enumerate() {
         let bad_login = match index {
@@ -84,6 +100,362 @@ fn s11_12_shipped_harness_tables_free_commands_disjoint_from_launch() {
 }
 
 #[test]
+fn s11_12_fake_pi_emits_openai_compatible_usage() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_thala-fake-harness"))
+        .env_clear()
+        .env("THALA_FAKE_AS", "pi")
+        .arg("--model")
+        .arg("fake-gpt")
+        .arg("--prompt-file")
+        .arg("ignored-prompt")
+        .output()
+        .expect("run the test-support fake harness");
+
+    assert!(output.status.success());
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["model"], "fake-gpt");
+    assert_eq!(response["usage"]["prompt_tokens"].as_u64(), Some(0));
+    assert_eq!(response["usage"]["completion_tokens"].as_u64(), Some(0));
+    assert_eq!(response["usage"]["total_tokens"].as_u64(), Some(0));
+}
+
+#[test]
+fn s11_12_fake_pi_preserves_explicit_usage_and_can_omit_usage() {
+    let directory = tempfile::tempdir().unwrap();
+    let scenario_path = directory.path().join("scenario.json");
+    for usage in [
+        json!({}),
+        json!(null),
+        json!({"prompt_tokens": 1200, "completion_tokens": 300, "total_tokens": "bad"}),
+        json!({"prompt_tokens": 1200, "completion_tokens": 300}),
+        json!({"prompt_tokens": null, "completion_tokens": 300, "total_tokens": 300}),
+        json!({"prompt_tokens": 1200, "completion_tokens": 300, "total_tokens": 1499}),
+        json!({"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}),
+        json!({"prompt_tokens": 1200, "completion_tokens": 300, "total_tokens": 1500}),
+    ] {
+        fs::write(&scenario_path, json!({"pi_usage": usage}).to_string()).unwrap();
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_thala-fake-harness"))
+            .env_clear()
+            .env("THALA_FAKE_AS", "pi")
+            .env("THALA_FAKE_SCENARIO", &scenario_path)
+            .args(["--model", "fake-gpt", "--prompt-file", "ignored-prompt"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(response["model"], "fake-gpt");
+        assert_eq!(response.get("usage"), Some(&usage));
+    }
+
+    fs::write(&scenario_path, br#"{"pi_omit_usage":true}"#).unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_thala-fake-harness"))
+        .env_clear()
+        .env("THALA_FAKE_AS", "pi")
+        .env("THALA_FAKE_SCENARIO", &scenario_path)
+        .args(["--model", "fake-gpt", "--prompt-file", "ignored-prompt"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["model"], "fake-gpt");
+    assert!(response.get("usage").is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn s17_1_pi_key_never_in_launch_json_or_sqlite() {
+    // F-PI7 adapter half only. Credential grants and wrapper delivery remain a required WP8 half.
+    let secret = b"pi-adapter-fixture-secret-bytes";
+    let fixture = start_formal_pi_discovery(Some(secret), "http://127.0.0.1:1/v1");
+    assert_eq!(fixture.record.login, LoginState::LoggedIn);
+    assert_eq!(fixture.record.available_models, vec!["fake-gpt"]);
+
+    let invocations = common::discovery::argv_log(&fixture._runtime).unwrap();
+    let pi_invocation = invocations
+        .iter()
+        .find(|entry| entry["harness"] == "pi")
+        .expect("fake pi received its free version command");
+    assert_eq!(pi_invocation["argv"], json!(["--version"]));
+    // m4-wp6-wp5merge-rulings (b): HOME contains only the declared credential copies.
+    let home = pi_invocation["env"]["HOME"].as_str().unwrap();
+    assert_ne!(home, fixture.config.paths.credential_source_home);
+    assert_ne!(home, fixture.config.paths.credential_source_dir);
+    assert_eq!(pi_invocation["env"]["USERPROFILE"], home);
+    assert_eq!(pi_invocation["home_is_directory"], true);
+    assert_eq!(pi_invocation["home_is_empty"], false);
+    assert_eq!(pi_invocation["home_mode"], 0o700);
+    assert!(
+        !std::path::Path::new(home).exists(),
+        "discovery HOME was not removed"
+    );
+    assert_json_does_not_contain(&invocations, secret);
+    assert_eq!(paid_call_count(&fixture._runtime).unwrap(), 0);
+
+    let status = load_runtime_status(&fixture.connection, 0).unwrap();
+    assert_json_does_not_contain(&status, secret);
+    let database = fs::read(&fixture.config.paths.state_db).unwrap();
+    assert!(!database
+        .windows(secret.len())
+        .any(|window| window == secret));
+    assert_tree_does_not_contain(
+        std::path::Path::new(&fixture.config.paths.runtime_root),
+        secret,
+    );
+    assert_tree_does_not_contain(
+        std::path::Path::new(&fixture.config.paths.state_dir),
+        secret,
+    );
+    assert!(!common::daemon::stderr_text(&fixture._daemon)
+        .as_bytes()
+        .windows(secret.len())
+        .any(|window| window == secret));
+}
+
+#[test]
+fn s11_12_pi_discover_six_fields_no_network() {
+    let endpoint = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    endpoint.set_nonblocking(true).unwrap();
+    let base_url = format!("http://{}/v1", endpoint.local_addr().unwrap());
+
+    for (key, expected_login) in [
+        (
+            Some(b"pi-formal-discovery-key".as_slice()),
+            LoginState::LoggedIn,
+        ),
+        (None, LoginState::LoggedOut),
+    ] {
+        let fixture = start_formal_pi_discovery(key, &base_url);
+        assert_eq!(fixture.record.harness, HarnessKind::Pi);
+        assert!(fixture.record.cli_present);
+        assert_eq!(fixture.record.version.as_deref(), Some("pi fake 0.1.0"));
+        assert_eq!(fixture.record.available_models, vec!["fake-gpt"]);
+        assert_eq!(fixture.record.login, expected_login);
+        assert!(!fixture.record.quota_readable);
+        assert_eq!(fixture.record.skill_support, SkillSupport::Unknown);
+        assert!(fixture
+            .record
+            .signals
+            .contains(&DiscoverySignalKind::CliVersion));
+        assert!(!fixture
+            .record
+            .signals
+            .contains(&DiscoverySignalKind::LoginStatus));
+    }
+
+    assert!(matches!(
+        endpoint.accept(),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+    ));
+}
+
+#[test]
+fn s11_12_pi_discover_six_fields_no_network_from_disposable_cached_home() {
+    // F-PI1 / F-PI7 adapter path without a monitor socket. Omitting the shipped key from
+    // credential_files, passing the source directory, or dropping profile context makes it red.
+    let _lock = common::discovery::DISCOVERY_TEST_LOCK.lock().unwrap();
+    let runtime = TestRuntime::new().unwrap();
+    let mut config = common::daemon_config(&runtime).unwrap();
+    config
+        .harness_tables
+        .retain(|table| table.harness == HarnessKind::Pi);
+    let source = std::path::Path::new(&config.paths.credential_source_dir);
+    fs::create_dir_all(source.join("pi")).unwrap();
+    let secret = b"pi-cached-discovery-fixture-secret";
+    let key = source.join("pi/pi.key");
+    fs::write(&key, secret).unwrap();
+    config.api_profiles = vec![ApiProfileRecord {
+        profile: "fixture".into(),
+        endpoint: ApiEndpointKind::LiteLlm,
+        base_url: "http://127.0.0.1:1/v1".into(),
+        models: vec!["fake-gpt".into()],
+        key_file: "pi/pi.key".into(),
+        unit_kind: BudgetUnitKind::KiloTokens,
+        reserve_units_per_job: Units(10),
+        budget_version: 1,
+    }];
+    let scenario = runtime
+        .write_scenario(&json!({
+            "paid_call": false,
+            "discovery_log_per_invocation": true,
+            "discovery_log_dir": runtime.root.path().join("discovery-argv"),
+        }))
+        .unwrap();
+    common::launch::add_fake_harness_environment(
+        &mut config,
+        runtime.fake_harness_env("pi", &scenario).unwrap(),
+    );
+    thala_daemon::cred::sync_config(&config).unwrap();
+    let discover = || {
+        thala_daemon::discovery::try_queue_discovery_with_cache(
+            config.harness_tables.clone(),
+            config.harness_executables.clone(),
+            config.inherited_env.clone(),
+            config.paths.credential_cache_dir.clone(),
+            config.paths.job_tmp_root.clone(),
+            None,
+            config.api_profiles.clone(),
+            config.paths.state_dir.clone(),
+            config.toolchain_executables.clone(),
+            1,
+        )
+        .unwrap()
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap()
+    };
+    for expected in [
+        LoginState::LoggedIn,
+        LoginState::LoggedIn,
+        LoginState::LoggedOut,
+    ] {
+        let record = discover();
+        assert!(record.cli_present);
+        assert_eq!(record.version.as_deref(), Some("pi fake 0.1.0"));
+        assert_eq!(record.available_models, vec!["fake-gpt"]);
+        assert_eq!(record.login, expected);
+        assert!(!record.quota_readable);
+        assert_eq!(record.skill_support, SkillSupport::Unknown);
+        assert_eq!(fs::read_dir(&config.paths.job_tmp_root).unwrap().count(), 0);
+        if key.exists() {
+            // A cache copy remains valid even when its host source disappears mid-pass.
+            fs::remove_file(&key).unwrap();
+        } else {
+            thala_daemon::cred::sync_config(&config).unwrap();
+        }
+    }
+    let invocations = argv_log(&runtime).unwrap();
+    assert_eq!(invocations.len(), 3);
+    let mut homes = BTreeSet::new();
+    for (invocation, empty) in invocations.iter().zip([false, false, true]) {
+        let home = invocation["env"]["HOME"].as_str().unwrap();
+        assert!(homes.insert(home));
+        assert_ne!(home, config.paths.credential_source_dir);
+        assert_ne!(home, config.paths.credential_cache_dir);
+        assert_eq!(invocation["env"]["USERPROFILE"], home);
+        assert_eq!(invocation["argv"], json!(["--version"]));
+        assert_eq!(invocation["home_is_directory"], true);
+        assert_eq!(invocation["home_is_empty"], empty);
+        #[cfg(unix)]
+        assert_eq!(invocation["home_mode"], 0o700);
+        assert!(!std::path::Path::new(home).exists());
+    }
+    assert!(!serde_json::to_vec(&invocations)
+        .unwrap()
+        .windows(secret.len())
+        .any(|bytes| bytes == secret));
+    assert_eq!(paid_call_count(&runtime).unwrap(), 0);
+}
+
+struct PiDiscoveryFixture {
+    _daemon: common::daemon::DaemonProcess,
+    #[cfg(target_os = "linux")]
+    config: thala_daemon::config::DaemonConfig,
+    #[cfg(target_os = "linux")]
+    connection: thala_store::connection::StoreConnectionReceipt,
+    record: DiscoveryRecord,
+    _runtime: TestRuntime,
+}
+
+fn start_formal_pi_discovery(key: Option<&[u8]>, base_url: &str) -> PiDiscoveryFixture {
+    let runtime = TestRuntime::new().unwrap();
+    let credential_source = runtime.root.path().join("credential-source");
+    fs::create_dir_all(&credential_source).unwrap();
+    if let Some(key) = key {
+        fs::create_dir_all(credential_source.join("pi")).unwrap();
+        fs::write(credential_source.join("pi/pi.key"), key).unwrap();
+    }
+
+    let profile = ApiProfileRecord {
+        profile: "fixture".into(),
+        endpoint: ApiEndpointKind::LiteLlm,
+        base_url: base_url.into(),
+        models: vec!["fake-gpt".into()],
+        key_file: "pi/pi.key".into(),
+        unit_kind: BudgetUnitKind::KiloTokens,
+        reserve_units_per_job: Units(10),
+        budget_version: 1,
+    };
+    let mut config = common::daemon_config(&runtime).unwrap();
+    config.tick_interval_ms = 10;
+    config.paths.credential_source_dir = credential_source.to_string_lossy().into_owned();
+    config.api_profiles = vec![profile];
+    let scenario = runtime
+        .write_scenario(&json!({
+            "paid_call": false,
+            "discovery_log_per_invocation": true,
+            "discovery_log_dir": runtime.root.path().join("discovery-argv"),
+        }))
+        .unwrap();
+    common::launch::add_fake_harness_environment(
+        &mut config,
+        runtime.fake_harness_env("pi", &scenario).unwrap(),
+    );
+
+    let connection = common::launch::open_test_store(&runtime).unwrap();
+    let mut daemon = common::daemon::spawn_daemon(&runtime, &config).unwrap();
+    assert!(common::poll_until(Duration::from_secs(10), || {
+        assert!(
+            daemon.try_wait().unwrap().is_none(),
+            "daemon stopped during pi discovery: {}",
+            common::daemon::stderr_text(&daemon)
+        );
+        thala_store::facts::load_runtime_agent_observations(&connection)
+            .ok()
+            .is_some_and(|(records, _)| {
+                records.iter().any(|record| {
+                    record.harness == HarnessKind::Pi
+                        && record.version.as_deref() == Some("pi fake 0.1.0")
+                })
+            })
+    }));
+    let (records, _) = thala_store::facts::load_runtime_agent_observations(&connection).unwrap();
+    let record = records
+        .into_iter()
+        .find(|record| record.harness == HarnessKind::Pi)
+        .unwrap();
+
+    PiDiscoveryFixture {
+        _daemon: daemon,
+        #[cfg(target_os = "linux")]
+        config,
+        #[cfg(target_os = "linux")]
+        connection,
+        record,
+        _runtime: runtime,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn assert_json_does_not_contain(value: &impl serde::Serialize, secret: &[u8]) {
+    let serialized = serde_json::to_vec(value).unwrap();
+    assert!(!serialized
+        .windows(secret.len())
+        .any(|window| window == secret));
+}
+
+#[cfg(target_os = "linux")]
+fn assert_tree_does_not_contain(root: &std::path::Path, secret: &[u8]) {
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        for entry in fs::read_dir(&path).unwrap() {
+            let entry = entry.unwrap();
+            let entry_type = entry.file_type().unwrap();
+            if entry_type.is_dir() {
+                pending.push(entry.path());
+            } else if entry_type.is_file() {
+                match fs::read(entry.path()) {
+                    Ok(bytes) => assert!(
+                        !bytes.windows(secret.len()).any(|window| window == secret),
+                        "secret bytes found in runtime or state output"
+                    ),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => panic!("failed to scan runtime or state output: {error}"),
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn s11_12_free_command_allowlist_rejects_unlisted_commands() {
     let shipped = harness_tables().unwrap();
     let valid = [
@@ -112,8 +484,18 @@ fn s11_12_free_command_allowlist_rejects_unlisted_commands() {
             HarnessCommandKind::Version,
             &["--version"][..],
         ),
+        (
+            HarnessKind::Pi,
+            HarnessCommandKind::Version,
+            &["--version"][..],
+        ),
     ];
-    let harnesses = [HarnessKind::Codex, HarnessKind::Claude, HarnessKind::Agy];
+    let harnesses = [
+        HarnessKind::Codex,
+        HarnessKind::Claude,
+        HarnessKind::Agy,
+        HarnessKind::Pi,
+    ];
     let kinds = [
         HarnessCommandKind::Version,
         HarnessCommandKind::LoginStatus,
@@ -194,6 +576,29 @@ fn s11_12_free_command_allowlist_rejects_unlisted_commands() {
     }
 }
 
+#[test]
+fn s11_12_agy_discover_reports_unknown_login_honestly() {
+    let table = harness_tables()
+        .unwrap()
+        .into_iter()
+        .find(|table| table.harness == HarnessKind::Agy)
+        .unwrap();
+    let runner = OutcomeSequence(Mutex::new(VecDeque::from([CommandOutcome {
+        exit_code: Some(0),
+        stdout: b"agy fake 1.0".to_vec(),
+        stderr: Vec::new(),
+        not_found: false,
+    }])));
+
+    let record = adapter_for(HarnessKind::Agy, false, &table)
+        .unwrap()
+        .discover(&table, &runner, None, std::path::Path::new(""));
+
+    assert_eq!(record.login, LoginState::Unknown);
+    assert!(!table.dispatch_enabled);
+    assert!(record.available_models.is_empty());
+}
+
 struct OutcomeSequence(Mutex<VecDeque<CommandOutcome>>);
 
 impl CommandRunPort for OutcomeSequence {
@@ -253,22 +658,20 @@ fn s8_1_each_free_command_uses_ten_seconds_and_timeout_results_stay_unknown() {
                 version_argv.clone(),
                 command_outcome(Some(0), "fake-cli 1.0\n", ""),
             );
-            outcomes.insert(
-                table
-                    .commands
-                    .get(&HarnessCommandKind::LoginStatus)
-                    .unwrap()
-                    .clone(),
-                command_outcome(None, "", ""),
-            );
+        }
+        if let Some(login_argv) = table.commands.get(&HarnessCommandKind::LoginStatus) {
+            outcomes.insert(login_argv.clone(), command_outcome(None, "", ""));
         }
         let runner = RecordedCommandRunner {
             outcomes,
             calls: Mutex::new(Vec::new()),
         };
-        let record = adapter_for(table.harness, false, &table)
-            .unwrap()
-            .discover(&table, &runner);
+        let record = adapter_for(table.harness, false, &table).unwrap().discover(
+            &table,
+            &runner,
+            None,
+            std::path::Path::new(""),
+        );
         let calls = runner.calls.lock().unwrap();
         assert_eq!(calls.len(), table.commands.len());
         assert!(calls.iter().all(|(_, timeout)| *timeout == 10));
@@ -280,9 +683,11 @@ fn s8_1_each_free_command_uses_ten_seconds_and_timeout_results_stay_unknown() {
             table.commands.values().cloned().collect::<BTreeSet<_>>()
         );
         match table.harness {
-            HarnessKind::Pi => unreachable!(
-                "M4 的出貨表尚無 pi（WP6 交付 pi.json）；此處只走訪 codex／claude／agy 表"
-            ),
+            HarnessKind::Pi => {
+                assert_eq!(record.version.as_deref(), Some("fake-cli 1.0"));
+                assert_eq!(record.login, LoginState::Unknown);
+                assert_eq!(calls.len(), 1);
+            }
             HarnessKind::Codex | HarnessKind::Claude => {
                 assert_eq!(record.version.as_deref(), Some("fake-cli 1.0"));
                 assert_eq!(record.login, LoginState::Unknown);
@@ -314,9 +719,12 @@ fn discover_with_login_outcome(harness: HarnessKind, login: CommandOutcome) -> D
         command_outcome(Some(0), "cli test version", ""),
         login,
     ])));
-    adapter_for(harness, false, &table)
-        .unwrap()
-        .discover(&table, &runner)
+    adapter_for(harness, false, &table).unwrap().discover(
+        &table,
+        &runner,
+        None,
+        std::path::Path::new(""),
+    )
 }
 
 fn protocol_stdout_over_four_mib(first_event: &str) -> Vec<u8> {
@@ -595,9 +1003,7 @@ fn s8_2_dispatch_launch_argv_excludes_prompt_content_and_prompt_path() {
             .to_string_lossy()
             .into_owned();
         let expected = match table.harness {
-            HarnessKind::Pi => unreachable!(
-                "M4 的出貨表尚無 pi（WP6 交付 pi.json）；此處只走訪 codex／claude／agy 表"
-            ),
+            HarnessKind::Pi => vec!["--model", model, "--prompt-file", prompt_file.as_str()],
             HarnessKind::Codex => vec![
                 "exec",
                 "--json",
@@ -707,7 +1113,7 @@ fn s11_12_zero_paid_calls_argv_subset_of_command_table() {
     for _ in 0..13 {
         logs = run_fake_discovery(&runtime, &scenario, 2).unwrap();
     }
-    assert_eq!(logs.len(), 3);
+    assert_eq!(logs.len(), 4);
 
     let tables_by_harness = tables
         .iter()
@@ -720,6 +1126,7 @@ fn s11_12_zero_paid_calls_argv_subset_of_command_table() {
             "codex" => HarnessKind::Codex,
             "claude" => HarnessKind::Claude,
             "agy" => HarnessKind::Agy,
+            "pi" => HarnessKind::Pi,
             other => panic!("unexpected harness {other}"),
         };
         let expected = tables_by_harness[&harness]
@@ -753,7 +1160,7 @@ fn s11_12_discover_reports_six_fields_per_harness() {
     )
     .unwrap();
     let tables = harness_tables().unwrap();
-    assert_eq!(records.len(), 3);
+    assert_eq!(records.len(), 4);
     for record in &records {
         let table = tables
             .iter()
@@ -769,9 +1176,12 @@ fn s11_12_discover_reports_six_fields_per_harness() {
         assert!(!record.quota_readable);
         assert!(record.signals.contains(&DiscoverySignalKind::CliVersion));
         match record.harness {
-            HarnessKind::Pi => unreachable!(
-                "M4 的出貨表尚無 pi（WP6 交付 pi.json）；此處只走訪 codex／claude／agy 表"
-            ),
+            HarnessKind::Pi => {
+                assert_eq!(record.login, LoginState::Unknown);
+                assert!(record.available_models.is_empty());
+                assert!(!record.quota_readable);
+                assert!(!record.signals.contains(&DiscoverySignalKind::LoginStatus));
+            }
             HarnessKind::Codex | HarnessKind::Claude => {
                 assert_eq!(record.login, LoginState::LoggedIn);
                 assert!(record.signals.contains(&DiscoverySignalKind::LoginStatus));
@@ -800,6 +1210,7 @@ fn s11_12_discovery_pool_is_bounded_and_reuses_its_first_concurrency() {
         runtime.harness_executables.clone(),
         environment.clone(),
         runtime.paths.credential_source_home.clone(),
+        Vec::new(),
         runtime.paths.state_dir.clone(),
         toolchain_executables.clone(),
         2,
@@ -809,6 +1220,7 @@ fn s11_12_discovery_pool_is_bounded_and_reuses_its_first_concurrency() {
         runtime.harness_executables.clone(),
         environment,
         runtime.paths.credential_source_home.clone(),
+        Vec::new(),
         runtime.paths.state_dir.clone(),
         toolchain_executables,
         1,
@@ -850,7 +1262,7 @@ fn s11_12_discovery_pool_is_bounded_and_reuses_its_first_concurrency() {
         }
         records
     };
-    assert_eq!(collect(first, 3).len(), 3);
+    assert_eq!(collect(first, 4).len(), 4);
     let second_records = collect(second, 1);
     assert_eq!(second_records[0].harness, HarnessKind::Codex);
     assert!(second_records[0].cli_present);
@@ -1124,6 +1536,7 @@ fn s11_12_discovery_repeated_requests_are_coalesced_and_all_waiters_complete() {
             runtime.harness_executables.clone(),
             environment.clone(),
             runtime.paths.credential_source_home.clone(),
+            Vec::new(),
             runtime.paths.state_dir.clone(),
             toolchain_executables.clone(),
             2,
@@ -1523,8 +1936,10 @@ fn s17_2_missing_cli_unavailable_doctor_other_harness_continues() {
     let config = common::daemon_config(&runtime).unwrap();
     let mut executables = runtime.harness_executables.clone();
     executables.remove(&HarnessKind::Codex);
+    let tables = harness_tables().unwrap();
+    let expected_records = tables.len();
     let receiver = thala_daemon::discovery::queue_discovery(
-        harness_tables().unwrap(),
+        tables,
         executables,
         fake_discovery_environment(
             &runtime,
@@ -1534,13 +1949,15 @@ fn s17_2_missing_cli_unavailable_doctor_other_harness_continues() {
         )
         .unwrap(),
         runtime.paths.credential_source_home.clone(),
+        config.api_profiles.clone(),
         runtime.paths.state_dir.clone(),
         config.toolchain_executables,
         2,
     );
-    let records = (0..3)
+    let records = (0..expected_records)
         .map(|_| receiver.recv_timeout(Duration::from_secs(30)).unwrap())
         .collect::<Vec<_>>();
+    assert_eq!(records.len(), expected_records);
     let codex = records
         .iter()
         .find(|record| record.harness == HarnessKind::Codex)
@@ -1890,9 +2307,11 @@ fn harness_name(harness: HarnessKind) -> &'static str {
 fn e4_shipped_codex_and_claude_declare_materialized_skills_and_permission_flags() {
     for table in harness_tables().unwrap() {
         match table.harness {
-            HarnessKind::Pi => unreachable!(
-                "M4 的出貨表尚無 pi（WP6 交付 pi.json）；此處只走訪 codex／claude／agy 表"
-            ),
+            HarnessKind::Pi => {
+                assert_eq!(table.skill_support, SkillSupport::Unknown);
+                assert!(!table.dispatch_enabled);
+                assert!(!table.skill_usage_reporting);
+            }
             HarnessKind::Codex => {
                 assert_eq!(table.skill_support, SkillSupport::MaterializedDirectory);
                 assert!(table.skill_usage_reporting);

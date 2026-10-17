@@ -1780,7 +1780,7 @@ if [[ "${WP5_READY:-0}" == 1 && "${WP4A2_READY:-0}" == 1 ]]; then
   wait_ready "$runtime_name"
   for _ in $(seq 1 120); do
     copied="$(docker exec -u 0 "$runtime_name" python3 -c 'from pathlib import Path
-p=Path("/run/thala/cred/codex/auth.json")
+p=Path("/run/thala/cred/.codex/auth.json")
 print(p.read_text() if p.is_file() else "")' 2>/dev/null || true)"
     [[ "$copied" == '{"fixture":"first-source"}' ]] && break
     sleep 1
@@ -1794,7 +1794,7 @@ print(p.read_text() if p.is_file() else "")' 2>/dev/null || true)"
   wait_ready "$runtime_name"
   for _ in $(seq 1 120); do
     copied="$(docker exec -u 0 "$runtime_name" python3 -c 'from pathlib import Path
-p=Path("/run/thala/cred/codex/auth.json")
+p=Path("/run/thala/cred/.codex/auth.json")
 print(p.read_text() if p.is_file() else "")' 2>/dev/null || true)"
     [[ "$copied" == '{"fixture":"updated-source"}' ]] && break
     sleep 1

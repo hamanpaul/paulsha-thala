@@ -1008,6 +1008,9 @@ impl TestRuntime {
         let skill_mounts = root_path.join("skill-mounts");
         let skills = root_path.join("skills");
         let skill_cache = root_path.join("skill-cache");
+        let credential_source = root_path.join("credential-source");
+        let credential_cache = root_path.join("credential-cache");
+        let job_tmp = root_path.join("job-tmp");
         let repo_dir = root_path.join("repo");
         let fake_harness_dir = root_path.join("fake-bin");
         let empty_git_config = root_path.join("empty.gitconfig");
@@ -1034,6 +1037,9 @@ impl TestRuntime {
             &skill_mounts,
             &skills,
             &skill_cache,
+            &credential_source,
+            &credential_cache,
+            &job_tmp,
             &repo_dir,
             &fake_harness_dir,
             &xdg_config_dir,
@@ -1044,7 +1050,7 @@ impl TestRuntime {
         }
         let fake_harness_binary = PathBuf::from(env!("CARGO_BIN_EXE_thala-fake-harness"));
         let fake_harness_suffix = if cfg!(windows) { ".exe" } else { "" };
-        for harness in ["codex", "claude", "agy"] {
+        for harness in ["codex", "claude", "agy", "pi"] {
             let destination = fake_harness_dir.join(format!("{harness}{fake_harness_suffix}"));
             fs::copy(&fake_harness_binary, &destination).map_err(|error| {
                 Self::test_runtime_io_error(
@@ -1107,10 +1113,10 @@ impl TestRuntime {
             credential_source_home: home.to_string_lossy().into_owned(),
             monitor_endpoint,
             release_root: "/releases".into(),
-            credential_source_dir: "/run/thala-cred-src".into(),
-            credential_cache_dir: "/run/thala/cred".into(),
+            credential_source_dir: credential_source.to_string_lossy().into_owned(),
+            credential_cache_dir: credential_cache.to_string_lossy().into_owned(),
             candidate_test_root: "/claim/candidate-test".into(),
-            job_tmp_root: "/claim/tmp".into(),
+            job_tmp_root: job_tmp.to_string_lossy().into_owned(),
             attempt_objects_root: "/claim/attempt-objects".into(),
             release_probe_root: "/claim/release-probe".into(),
             import_quarantine_root: "/git/.thala-import".into(),

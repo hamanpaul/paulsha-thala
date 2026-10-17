@@ -1534,6 +1534,7 @@ fn x8_c6_gate_and_claude_review_complete_during_forge_backoff_without_monitor() 
         config.harness_executables.clone(),
         config.inherited_env.clone(),
         config.paths.credential_source_home.clone(),
+        config.api_profiles.clone(),
         config.paths.state_dir.clone(),
         config.toolchain_executables.clone(),
         1,

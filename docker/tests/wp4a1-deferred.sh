@@ -74,14 +74,18 @@ path = pathlib.Path(sys.argv[1])
 config = json.loads(path.read_text())
 if sys.argv[2] == 'yes':
     config['tick_interval_ms'] = 250
-    config['inherited_env'].update({
-        'THALA_FAKE_SCENARIO': '/claim/wp4a1-fixtures/scenario.json',
-        'THALA_FAKE_CHILD_SETSID': '1',
-        'THALA_FAKE_DESCENDANT_READY': '/dev/shm/wp4a1-child.pid',
-    })
     # Explicit immutable test shim: job environments stay on the production whitelist.
+    # Free discovery must never consume the job scenario's long sleeps or child controls.
     shim = path.parent / 'wp8-codex'
-    shim.write_text("#!/bin/sh\nexport THALA_FAKE_SCENARIO=/claim/wp4a1-fixtures/scenario.json\nexport THALA_FAKE_CHILD_SETSID=1\nexport THALA_FAKE_DESCENDANT_READY=/dev/shm/wp4a1-child.pid\nexec /opt/harness/bin/codex \"$@\"\n")
+    shim.write_text('''#!/bin/sh
+unset THALA_FAKE_SCENARIO THALA_FAKE_CHILD_SETSID THALA_FAKE_DESCENDANT_READY
+if [ "${1-}" = exec ]; then
+  export THALA_FAKE_SCENARIO=/claim/wp4a1-fixtures/scenario.json
+  export THALA_FAKE_CHILD_SETSID=1
+  export THALA_FAKE_DESCENDANT_READY=/dev/shm/wp4a1-child.pid
+fi
+exec /opt/harness/bin/codex "$@"
+''')
     shim.chmod(0o555)
     config['inherited_env']['THALA_CODEX_BIN'] = '/etc/thala/wp8-codex'
     config['harness_executables']['codex'] = '/etc/thala/wp8-codex'
@@ -182,6 +186,11 @@ start_runtime() {
   local -a builtin_mount=()
   local -a repo_mount=()
   local -a control_mount=() entrypoint_args=() command_args=()
+  local -a harness_args=()
+  if [[ -f "$config_dir/wp8-codex" ]]; then
+    # daemon resolves harness paths from its process environment at startup.
+    harness_args=(--env THALA_CODEX_BIN=/etc/thala/wp8-codex)
+  fi
   if [[ "$builtin_mode" == cutpoint ]]; then
     builtin_dir="${WP4A2_CUTPOINT_BUILTIN_DIR:?wp4a2.sh must prepare the cutpoint built-in release}"
   else
@@ -220,6 +229,7 @@ start_runtime() {
     "${builtin_mount[@]}" \
     "${control_mount[@]}" \
     "${entrypoint_args[@]}" \
+    "${harness_args[@]}" \
     --env THALA_CONFIG=/etc/thala/daemon.json "$image" "${command_args[@]}" >/dev/null
 }
 

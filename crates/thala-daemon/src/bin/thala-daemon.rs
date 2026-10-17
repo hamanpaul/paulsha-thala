@@ -1006,6 +1006,14 @@ fn run_periodic_discovery(
                 });
             }
         }
+        for record in records.values() {
+            if let Some(detail) = thala_daemon::discovery::command_diagnostics(record) {
+                doctor.push(discovery_unavailable_entry(&detail));
+            }
+        }
+        for error in errors.values() {
+            doctor.push(discovery_unavailable_entry(error));
+        }
         if !thala_daemon::skills::skill_generation_complete(Path::new(&config.paths.skills_root)) {
             doctor.push(thala_domain::projection::DoctorEntry {
                 kind: thala_domain::projection::DoctorKind::SkillGenerationIncomplete,
@@ -2322,20 +2330,27 @@ fn persist_discovery(
 fn discovery_refresh_error(record: &thala_domain::agent::DiscoveryRecord) -> Option<String> {
     use thala_domain::agent::{DiscoverySignalKind, HarnessKind, LoginState};
 
+    let detail = |message: &str| match thala_daemon::discovery::command_diagnostics(record) {
+        Some(detail) => format!("{message}; {detail}"),
+        None => message.to_owned(),
+    };
+
     if !record.cli_present && record.signals.contains(&DiscoverySignalKind::CliVersion) {
         return None;
     }
     if record.signals.is_empty() {
-        return Some("discovery produced no completed free-command observation".into());
+        return Some(detail(
+            "discovery produced no completed free-command observation",
+        ));
     }
     if matches!(record.harness, HarnessKind::Codex | HarnessKind::Claude)
         && record.login == LoginState::Unknown
         && !record.signals.contains(&DiscoverySignalKind::LoginStatus)
     {
-        return Some("discovery login observation did not complete".into());
+        return Some(detail("discovery login observation did not complete"));
     }
     if !record.signals.contains(&DiscoverySignalKind::CliVersion) {
-        return Some("discovery version observation did not complete".into());
+        return Some(detail("discovery version observation did not complete"));
     }
     None
 }
@@ -2784,6 +2799,67 @@ mod tests {
             "credential_poll_secs": 1, "discovery_interval_secs": 600
         }))
         .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn s11_12_container_discovery_failed_command_diagnostics() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::Path;
+
+        let _schedule_guard = DISCOVERY_SCHEDULE_TEST_LOCK.lock().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = periodic_config(directory.path());
+        config.deployment = thala_daemon::config::DeploymentKind::Container;
+        let cache = Path::new(&config.paths.credential_cache_dir).join(".codex");
+        fs::create_dir_all(&cache).unwrap();
+        let secret = "discovery-r8-private-token";
+        fs::write(
+            cache.join("auth.json"),
+            format!(r#"{{"token":"{secret}"}}"#),
+        )
+        .unwrap();
+        let executable = directory.path().join("free-command");
+        config.harness_executables.insert(
+            thala_domain::agent::HarnessKind::Codex,
+            executable.to_string_lossy().into_owned(),
+        );
+        for (version_status, login_status) in [(23, 24), (0, 24), (0, 0)] {
+            fs::write(&executable, format!(
+                "#!/bin/sh\nif [ \"$1\" = --version ]; then echo r8-diagnostic-version; echo version-stderr >&2; exit {version_status}; fi\nprintf 'login-stderr {secret} ' >&2\ncat \"$HOME/.codex/auth.json\" >&2\nprintf '%0600d' 0 >&2\nexit {login_status}\n"
+            )).unwrap();
+            fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+            let record = thala_daemon::discovery::try_queue_discovery_for_config(
+                &config,
+                config.harness_tables.clone(),
+            )
+            .unwrap()
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+            let error = super::discovery_refresh_error(&record).unwrap();
+            assert!(error.contains("harness=codex"), "{error}");
+            assert!(
+                error.contains(&format!("login_status exit_code={login_status}")),
+                "{error}"
+            );
+            assert!(error.contains("login-stderr"), "{error}");
+            assert!(
+                error.contains("uid=") && error.contains("gid=") && error.contains("HOME="),
+                "{error}"
+            );
+            assert!(
+                !error.contains(secret),
+                "credential leaked in discovery diagnostic"
+            );
+            assert!(
+                !error.contains(&"0".repeat(401)),
+                "stderr exceeded 400 characters"
+            );
+            if version_status != 0 {
+                assert!(error.contains("version exit_code=23"), "{error}");
+                assert!(error.contains("version-stderr"), "{error}");
+            }
+        }
     }
 
     #[test]

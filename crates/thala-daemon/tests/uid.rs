@@ -1813,7 +1813,7 @@ print(shm)
             "dangling" => {
                 r#"; object=$(git rev-parse HEAD:first.txt); prefix=$(printf %.2s "$object"); suffix=${object#??}; rm "$GIT_OBJECT_DIRECTORY/$prefix/$suffix""#
             }
-            "repack" => "; git repack -a -d -l",
+            "repack" => repack_attempt_command(),
             "valid" | "wrapper-dead" | "terminal-straggler" | "spawn-fail" | "prep-attack" => "",
             _ => panic!("unknown WP8 case"),
         };
@@ -2219,6 +2219,12 @@ print(shm)
             thala_daemon::envelope_io::read_json(directory.join("terminal.json")).unwrap();
         let launch: thala_domain::job::LaunchRecord =
             thala_daemon::envelope_io::read_json(directory.join("launch.json")).unwrap();
+        assert_eq!(
+            terminal.exit_code,
+            Some(0),
+            "case={case}; {}",
+            common::wp7::runtime_directory_diagnostic(&directory)
+        );
         let status = fs::read_to_string(Path::new(&launch.job_home).join("status.txt")).unwrap();
         let (uid, gid) = launch.uid_gid.unwrap();
         assert_eq!(uid, gid);
@@ -2373,6 +2379,113 @@ print(shm)
                 .starts_with("tmp_pack_"));
         }
         (runtime, config, connection, commit)
+    }
+
+    fn repack_attempt_command() -> &'static str {
+        // repack enumerates every registered worktree's index. Other attempts and the
+        // main index are private; use private metadata with the same attempt object
+        // context and detached HEAD. The pack still goes through wrapper and Core import.
+        r#"; head=$(git rev-parse HEAD) && git init --bare -q "$HOME/repack.git" && printf '%s\n' "$head" > "$HOME/repack.git/HEAD" && GIT_DIR="$HOME/repack.git" git repack -a -d -l && ls "$GIT_OBJECT_DIRECTORY"/pack/pack-*.pack > /dev/null"#
+    }
+
+    #[test]
+    fn s11_6_attempt_repack_does_not_require_other_worktree_indexes() {
+        let runtime = common::TestRuntime::new().unwrap();
+        let worktree = runtime.root.path().join("private-worktree");
+        let home = runtime.root.path().join("repack-home");
+        let attempt = runtime.root.path().join("repack-objects");
+        fs::create_dir(&home).unwrap();
+        fs::create_dir(&attempt).unwrap();
+        let mut command = Command::new("/usr/bin/git");
+        let added = command
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", "/usr/bin:/bin")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args([
+                "-C",
+                runtime.repo_dir.to_str().unwrap(),
+                "worktree",
+                "add",
+                "--detach",
+                worktree.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            added.status.success(),
+            "{}",
+            String::from_utf8_lossy(&added.stderr)
+        );
+        fs::write(worktree.join("new.txt"), b"attempt data").unwrap();
+        let git = |args: &[&str]| {
+            Command::new("/usr/bin/git")
+                .env_clear()
+                .env("HOME", &home)
+                .env("PATH", "/usr/bin:/bin")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_OBJECT_DIRECTORY", &attempt)
+                .env(
+                    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                    runtime.repo_dir.join(".git/objects"),
+                )
+                .args(["-C", worktree.to_str().unwrap()])
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        assert!(git(&["add", "new.txt"]).status.success());
+        assert!(git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "new"
+        ])
+        .status
+        .success());
+        let index = runtime.repo_dir.join(".git/index");
+        let before = fs::metadata(&index).unwrap().permissions();
+        mode(&index, 0);
+        let action = format!("alias.wp8=!true{}", repack_attempt_command());
+        let repacked = git(&["-c", &action, "wp8"]);
+        fs::set_permissions(index, before).unwrap();
+        assert!(
+            repacked.status.success(),
+            "{}",
+            String::from_utf8_lossy(&repacked.stderr)
+        );
+        assert!(fs::read_dir(attempt.join("pack"))
+            .unwrap()
+            .any(|entry| entry
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|extension| extension == "pack")));
+    }
+
+    #[test]
+    fn s11_12_wp8_container_driver_keeps_discovery_and_job_controls_separate() {
+        let script =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docker/tests/wp4a2-regressions.py");
+        let output = Command::new("python3")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .args([
+                script.to_str().unwrap(),
+                "DriverTests.test_wp8_job_scenario_never_reaches_free_discovery_commands",
+                "DriverTests.test_wp8_start_runtime_selects_the_job_shim_in_daemon_environment",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]

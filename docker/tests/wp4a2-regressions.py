@@ -15,6 +15,58 @@ SCRIPT = Path(__file__).with_name('wp4a1-deferred.sh').read_text()
 
 
 class DriverTests(unittest.TestCase):
+    def test_wp8_job_scenario_never_reaches_free_discovery_commands(self):
+        prepare = 'prepare_config() {' + SCRIPT.split('prepare_config() {', 1)[1].split('\nrun_daemon_once()', 1)[0]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            program = '''set -eu
+docker() { printf '{"inherited_env":{},"harness_executables":{}}'; }
+''' + prepare + '\nprepare_config release "$CONFIG" yes\n'
+            result = subprocess.run(['bash', '-c', program], text=True, capture_output=True,
+                                    env={**os.environ, 'CONFIG': directory})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            config = json.loads((root / 'daemon.json').read_text())
+            self.assertFalse(any(key.startswith('THALA_FAKE_') for key in config['inherited_env']))
+            probe = root / 'probe'
+            probe.write_text('''#!/usr/bin/env python3
+import json, os, sys
+keys = ('THALA_FAKE_SCENARIO', 'THALA_FAKE_CHILD_SETSID', 'THALA_FAKE_DESCENDANT_READY')
+print(json.dumps({key: os.environ[key] for key in keys if key in os.environ}))
+''')
+            probe.chmod(0o755)
+            shim = root / 'wp8-codex'
+            shim.chmod(0o755)
+            shim.write_text(shim.read_text().replace('/opt/harness/bin/codex', str(probe)))
+            # Even an ambient stale job scenario must not infect free probes.
+            environment = {**os.environ, 'THALA_FAKE_SCENARIO': 'sleep-420.json',
+                           'THALA_FAKE_CHILD_SETSID': '1', 'THALA_FAKE_DESCENDANT_READY': 'wrong-pid'}
+            for argv in (['--version'], ['login', 'status']):
+                observed = subprocess.run([str(shim), *argv], env=environment, text=True,
+                                          capture_output=True, check=True, timeout=2)
+                self.assertEqual(json.loads(observed.stdout), {})
+            launched = subprocess.run([str(shim), 'exec', '--json'], env=environment,
+                                      text=True, capture_output=True, check=True, timeout=2)
+            self.assertEqual(json.loads(launched.stdout), {
+                'THALA_FAKE_SCENARIO': '/claim/wp4a1-fixtures/scenario.json',
+                'THALA_FAKE_CHILD_SETSID': '1',
+                'THALA_FAKE_DESCENDANT_READY': '/dev/shm/wp4a1-child.pid'})
+
+    def test_wp8_start_runtime_selects_the_job_shim_in_daemon_environment(self):
+        start = 'start_runtime() {' + SCRIPT.split('start_runtime() {', 1)[1].split('\ndocker_bridge_gateway()', 1)[0]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'wp8-codex').write_text('#!/bin/sh\n')
+            program = '''set -eu
+state_volume=state git_volume=git claim_volume=claim releases_volume=releases repo_volume=''
+cleanup_runtime() { :; }
+docker() { printf '%s\\n' "$@" > "$CAPTURE"; }
+''' + start + '\nstart_runtime runtime release "$CONFIG" /credentials\n'
+            result = subprocess.run(['bash', '-c', program], text=True, capture_output=True,
+                                    env={**os.environ, 'CONFIG': directory, 'CAPTURE': str(root / 'argv')})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            arguments = (root / 'argv').read_text().splitlines()
+            self.assertIn('THALA_CODEX_BIN=/etc/thala/wp8-codex', arguments)
+
     def test_f_vol3_adopt_verifier_accepts_preserved_db_and_rejects_changed_identity(self):
         import sqlite3
         source = 'import hashlib,json,pathlib,sqlite3,sys\n' + SCRIPT.split(

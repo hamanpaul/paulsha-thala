@@ -28,6 +28,10 @@ use crate::agents::{
 static DISCOVERY_POOL: OnceLock<Result<Arc<DiscoveryPool>, String>> = OnceLock::new();
 const HARNESS_JSONL_LINE_LIMIT: usize = 16 * 1024 * 1024;
 static DISCOVERY_HOME_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+// Diagnostics accompany the existing DiscoveryRecord without extending its wire/store contract.
+// Keep the record itself as the key so an old completion cannot borrow another pass's error.
+static DISCOVERY_COMMAND_DIAGNOSTICS: Mutex<VecDeque<(DiscoveryRecord, String)>> =
+    Mutex::new(VecDeque::new());
 #[cfg(windows)]
 static NEXT_DISCOVERY_JOB_OBJECT: AtomicU64 = AtomicU64::new(0);
 
@@ -278,6 +282,7 @@ struct ScopedCommandRunner {
     discovery_home: String,
     discovery_uid: Option<(u32, u32)>,
     toolchain_executables: BTreeMap<String, String>,
+    outcomes: Mutex<BTreeMap<Vec<String>, CommandOutcome>>,
 }
 
 impl ScopedCommandRunner {
@@ -304,6 +309,7 @@ impl ScopedCommandRunner {
             discovery_home,
             discovery_uid,
             toolchain_executables,
+            outcomes: Mutex::new(BTreeMap::new()),
         }
     }
 }
@@ -316,6 +322,25 @@ impl CommandRunPort for ScopedCommandRunner {
         _environment: &BTreeMap<String, String>,
         timeout_secs: u64,
     ) -> CommandOutcome {
+        let outcome = self.run_checked(program, argv, timeout_secs);
+        self.outcomes
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(
+                argv.to_vec(),
+                CommandOutcome {
+                    exit_code: outcome.exit_code,
+                    stdout: Vec::new(),
+                    stderr: outcome.stderr.clone(),
+                    not_found: outcome.not_found,
+                },
+            );
+        outcome
+    }
+}
+
+impl ScopedCommandRunner {
+    fn run_checked(&self, program: &str, argv: &[String], timeout_secs: u64) -> CommandOutcome {
         if program != self.executable_env || !self.allowed_commands.contains(argv) {
             return CommandOutcome {
                 exit_code: None,
@@ -462,9 +487,20 @@ fn run_discovery_task(task: DiscoveryTask) -> DiscoveryRecord {
         Ok(home) => home,
         Err(error) => {
             eprintln!("discovery temporary HOME setup failed: {error}");
-            return empty_discovery(task.table.harness);
+            let record = empty_discovery(task.table.harness);
+            remember_command_diagnostics(
+                &record,
+                format!(
+                    "harness={} HOME setup failed: {error}; {}; job_tmp_root={}",
+                    harness_name(record.harness),
+                    discovery_identity(task.discovery_uid),
+                    task.job_tmp_root
+                ),
+            );
+            return record;
         }
     };
+    let secrets = discovery_credential_values(&temporary_home, &task.table.credential_files);
     let runner = ScopedCommandRunner::new(
         task.table.harness,
         task.table.executable_env.clone(),
@@ -499,8 +535,145 @@ fn run_discovery_task(task: DiscoveryTask) -> DiscoveryRecord {
         result.signals.insert(DiscoverySignalKind::LoginStatus);
         result.login_failure_valid_until_unix = Some(result.observed_unix.saturating_add(3600));
     }
+    let outcomes = runner
+        .outcomes
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut diagnostics = Vec::new();
+    for (kind, label, signal) in [
+        (
+            HarnessCommandKind::Version,
+            "version",
+            DiscoverySignalKind::CliVersion,
+        ),
+        (
+            HarnessCommandKind::LoginStatus,
+            "login_status",
+            DiscoverySignalKind::LoginStatus,
+        ),
+    ] {
+        let Some(outcome) = task
+            .table
+            .commands
+            .get(&kind)
+            .and_then(|argv| outcomes.get(argv))
+        else {
+            continue;
+        };
+        if outcome.exit_code == Some(0) && result.signals.contains(&signal) {
+            continue;
+        }
+        let mut stderr = String::from_utf8_lossy(&outcome.stderr).into_owned();
+        for secret in &secrets {
+            stderr = stderr.replace(secret, "<redacted>");
+        }
+        let stderr = stderr.chars().take(400).collect::<String>();
+        let exit = outcome.exit_code.map_or_else(
+            || "none (unfinished or signalled)".into(),
+            |code| code.to_string(),
+        );
+        diagnostics.push(format!(
+            "harness={} {label} exit_code={exit} not_found={} stderr={stderr:?}; {}; HOME={}; parent={}",
+            harness_name(result.harness), outcome.not_found, discovery_identity(task.discovery_uid),
+            temporary_home.display(), discovery_parent_detail(&temporary_home)
+        ));
+    }
+    remember_command_diagnostics(&result, diagnostics.join("; "));
     let _ = fs::remove_dir_all(&temporary_home);
     result
+}
+
+/// Bounded, credential-redacted diagnostics for this exact free-command observation.
+/// The daemon puts them in its existing doctor detail and refresh error fields.
+pub fn command_diagnostics(record: &DiscoveryRecord) -> Option<String> {
+    DISCOVERY_COMMAND_DIAGNOSTICS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .iter()
+        .rev()
+        .find(|(observed, _)| observed == record)
+        .map(|(_, detail)| detail.clone())
+}
+
+fn remember_command_diagnostics(record: &DiscoveryRecord, detail: String) {
+    let mut diagnostics = DISCOVERY_COMMAND_DIAGNOSTICS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    // Latest observation wins when identical records complete within the same clock second.
+    diagnostics.retain(|(observed, _)| observed != record);
+    if !detail.is_empty() {
+        diagnostics.push_back((record.clone(), detail));
+    }
+    while diagnostics.len() > 64 {
+        diagnostics.pop_front();
+    }
+}
+
+fn discovery_identity(owner: Option<(u32, u32)>) -> String {
+    #[cfg(unix)]
+    {
+        let (uid, gid) = owner.unwrap_or_else(crate::platform::unix::current_uid_gid);
+        format!("uid={uid} gid={gid}")
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = owner;
+        "uid=process gid=process".into()
+    }
+}
+
+fn discovery_parent_detail(home: &Path) -> String {
+    let Some(parent) = home.parent() else {
+        return "absent".into();
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match fs::metadata(parent) {
+            Ok(metadata) => format!(
+                "{} uid={} gid={} mode={:04o}",
+                parent.display(),
+                metadata.uid(),
+                metadata.gid(),
+                metadata.mode() & 0o7777
+            ),
+            Err(error) => format!("{}: {error}", parent.display()),
+        }
+    }
+    #[cfg(not(unix))]
+    parent.display().to_string()
+}
+
+fn discovery_credential_values(home: &Path, files: &[String]) -> Vec<String> {
+    fn strings(value: &serde_json::Value, secrets: &mut Vec<String>) {
+        match value {
+            serde_json::Value::String(value) if !value.is_empty() => secrets.push(value.clone()),
+            serde_json::Value::Array(values) => {
+                values.iter().for_each(|value| strings(value, secrets))
+            }
+            serde_json::Value::Object(values) => {
+                values.values().for_each(|value| strings(value, secrets))
+            }
+            _ => {}
+        }
+    }
+    let mut secrets = Vec::new();
+    for file in files {
+        if let Ok(bytes) =
+            crate::envelope_io::read_limited_nofollow(&home.join(file), 4 * 1024 * 1024)
+        {
+            if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                strings(&json, &mut secrets);
+            }
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            if !text.is_empty() {
+                secrets.push(text);
+            }
+        }
+    }
+    secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+    secrets.dedup();
+    secrets
 }
 
 fn prepare_discovery_home(task: &DiscoveryTask) -> io::Result<PathBuf> {

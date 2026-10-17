@@ -12,6 +12,18 @@ def main() -> int:
 
     harness_dir = pathlib.Path(sys.argv[1])
     output = pathlib.Path(sys.argv[2])
+    # The container launch path leases from uid_pools; persona_uids alone is Local-only.
+    # Use the same image-owned assignments that create-accounts.py consumes.
+    uid_pairs = {}
+    for raw_line in pathlib.Path(__file__).with_name("uids.env").read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if line and not line.startswith("#"):
+            key, value = line.split("=", 1)
+            uid_pairs[key] = [[int(uid), int(uid)] for uid in value.split()]
+    uid_pools = {
+        name: uid_pairs[f"THALA_{name.upper()}_UIDS"]
+        for name in ("planner", "builder", "reviewer", "candidate_test")
+    }
     harness_tables = [
         json.loads((harness_dir / f"{name}.json").read_text(encoding="utf-8"))
         for name in ("codex", "claude", "agy")
@@ -41,12 +53,9 @@ def main() -> int:
         "repo_dir": "/git/repo",
         "harness_tables": harness_tables,
         "harness_executables": {},
-        "persona_uids": {
-            "planner": [24000, 24000],
-            "builder": [24100, 24100],
-            "reviewer": [24200, 24200],
-        },
-        "core_uid": [23003, 23003],
+        "persona_uids": {name: uid_pools[name][0] for name in ("planner", "builder", "reviewer")},
+        "uid_pools": uid_pools,
+        "core_uid": uid_pairs["THALA_CORE_UID"][0],
         "same_uid_execution_enabled": False,
         "discovery_concurrency": 3,
         "launch_quota_max_age_secs": 3600,
@@ -74,12 +83,12 @@ def main() -> int:
         "discovery_interval_secs": 600,
         "skill_scan_interval_secs": 60,
         "credential_poll_secs": 30,
-        "discovery_uid": [23010, 23010],
-        "forge_uid": [23011, 23011],
+        "discovery_uid": uid_pairs["THALA_DISCOVERY_UID"][0],
+        "forge_uid": uid_pairs["THALA_FORGE_UID"][0],
         "api_budget_limits": {},
         "docker_api_reachable_ack": False,
         "docker_probe_secs": 300,
-        "release_probe_uid": [23012, 23012],
+        "release_probe_uid": uid_pairs["THALA_RELEASE_PROBE_UID"][0],
         "release_probe_timeout_secs": 10,
         "storage_probe_secs": 30,
         "quota_reservation_pct": {"planner": 2, "builder": 5, "reviewer": 3},

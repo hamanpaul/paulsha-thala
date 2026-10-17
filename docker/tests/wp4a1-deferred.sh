@@ -522,7 +522,6 @@ for line in pathlib.Path('/usr/share/thala/uids.env').read_text().splitlines():
     if line and not line.startswith('#'):
         key, value = line.split('=', 1)
         values[key] = value
-builder_uids = {int(value) for value in values['THALA_BUILDER_UIDS'].split()}
 assert actual_start == expected_start, (pid, actual_start, expected_start)
 assert uid == 0, (pid, uid)
 child_text = pathlib.Path('/dev/shm/wp4a1-child.pid').read_text().strip()
@@ -531,10 +530,12 @@ child_status = child.joinpath('status').read_text().splitlines()
 child_uid = int(next(line.split()[1] for line in child_status if line.startswith('Uid:')))
 child_gid = int(next(line.split()[1] for line in child_status if line.startswith('Gid:')))
 groups = next(line for line in child_status if line.startswith('Groups:'))
-assert child_uid in builder_uids and child_uid != uid, (child_uid, uid, builder_uids)
 db = sqlite3.connect('/state/state.db')
-lease = db.execute('SELECT uid,gid FROM uid_leases WHERE job_id=? AND attempt=? AND released_seq IS NULL', (job_id,int(attempt))).fetchone()
-assert lease == (child_uid, child_gid), (lease, child_uid, child_gid)
+persona = db.execute('SELECT persona FROM jobs WHERE job_id=? AND attempt=?', (job_id,int(attempt))).fetchone()[0]
+pool_uids = {int(value) for value in values[f'THALA_{persona.upper()}_UIDS'].split()}
+assert child_uid in pool_uids and child_uid != uid, (persona, child_uid, uid, pool_uids)
+lease = db.execute('SELECT pool,uid,gid FROM uid_leases WHERE job_id=? AND attempt=? AND released_seq IS NULL', (job_id,int(attempt))).fetchone()
+assert lease == (persona, child_uid, child_gid), (lease, persona, child_uid, child_gid)
 config = json.loads(pathlib.Path('/etc/thala/daemon.json').read_text())
 launch = json.loads((pathlib.Path(config['paths']['runtime_root']) / f'job-{job_id}@{attempt}' / 'launch.json').read_text())
 assert ('--thala-nonce=' + launch['nonce']).encode() in cmdline.split(b'\0'), 'wrapper nonce mismatch'
@@ -1752,7 +1753,6 @@ config = json.loads(path.read_text())
 config['docker_api_reachable_ack'] = False
 config['docker_probe_secs'] = 10
 config['tick_interval_ms'] = 250
-config['uid_pools'] = {'builder': [[24100, 24100], [24101, 24101]]}
 path.write_text(json.dumps(config, indent=2, sort_keys=True) + '\n')
 PY
   prepare_initialized_volumes "$release_image" "$config_dir"

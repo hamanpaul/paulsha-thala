@@ -2468,6 +2468,84 @@ print(shm)
     }
 
     #[test]
+    fn s11_6_image_default_config_leases_each_persona_and_candidate_test() {
+        use thala_domain::authorization::AgentModel;
+        use thala_domain::persona::Persona;
+
+        let runtime = common::TestRuntime::new().unwrap();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let output = runtime.root.path().join("image-default.json");
+        let generated = Command::new("python3")
+            .arg(root.join("docker/generate-default-config.py"))
+            .arg(root.join("crates/thala-daemon/harness"))
+            .arg(&output)
+            .output()
+            .unwrap();
+        assert!(generated.status.success(), "{generated:?}");
+        let config: DaemonConfig = serde_json::from_slice(&fs::read(output).unwrap()).unwrap();
+        for (persona, local_gate, expected_uid) in [
+            (Persona::Planner, false, 24000),
+            (Persona::Builder, false, 24100),
+            (Persona::Reviewer, false, 24200),
+            (Persona::Reviewer, true, 24300),
+        ] {
+            let mut facts = thala_testkit::builders::ClaimFactsBuilder::new("image-pool").build();
+            let model = facts.authorization.allowed_agent_models[0].model.clone();
+            let discovery = DiscoveryRecord {
+                harness: HarnessKind::Codex,
+                cli_present: true,
+                version: Some("fake".into()),
+                available_models: vec![model],
+                login: LoginState::LoggedIn,
+                quota_readable: false,
+                skill_support: SkillSupport::MaterializedDirectory,
+                signals: Default::default(),
+                observed_unix: 1,
+                login_failure_valid_until_unix: None,
+            };
+            let scratch = thala_store::connection::open_in_memory().unwrap();
+            let head = thala_git::cli::GitCli::open(&runtime.repo_dir)
+                .unwrap()
+                .head_commit(&runtime.repo_dir)
+                .unwrap()
+                .unwrap();
+            let mut job = common::launch::install_ready_builder_fixture(
+                &scratch, &mut facts, head, discovery, None,
+            )
+            .unwrap();
+            job.persona = persona;
+            if local_gate {
+                job.agent_model = AgentModel::local_gate();
+            }
+            *facts
+                .jobs
+                .iter_mut()
+                .find(|stored| stored.r#ref == job.r#ref)
+                .unwrap() = job.clone();
+            let connection = thala_store::connection::open_in_memory().unwrap();
+            thala_testkit::builders::write_claim_facts_fixture(&connection, &facts).unwrap();
+            let pool = thala_domain::job::uid_pool_for(persona, local_gate);
+            assert!(thala_store::write::begin_launch_with_uid_pool(
+                &connection,
+                &job.r#ref,
+                JobIsolation::UidSeparated,
+                config
+                    .uid_pools
+                    .get(&pool)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]),
+            )
+            .unwrap_or_else(|error| panic!("image default cannot launch {pool:?}: {error}")));
+            let leases = thala_store::facts::load_uid_leases(&connection, false).unwrap();
+            assert_eq!(leases.len(), 1);
+            assert_eq!(
+                (leases[0].pool, leases[0].uid, leases[0].gid),
+                (pool, expected_uid, expected_uid)
+            );
+        }
+    }
+
+    #[test]
     fn s11_12_wp8_container_driver_keeps_discovery_and_job_controls_separate() {
         let script =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docker/tests/wp4a2-regressions.py");
@@ -2478,6 +2556,8 @@ print(shm)
                 script.to_str().unwrap(),
                 "DriverTests.test_wp8_job_scenario_never_reaches_free_discovery_commands",
                 "DriverTests.test_wp8_start_runtime_selects_the_job_shim_in_daemon_environment",
+                "DriverTests.test_f_img10_keeps_all_configured_uid_pools",
+                "DriverTests.test_f_img10_checks_the_launched_jobs_pool_instead_of_builder_only",
             ])
             .output()
             .unwrap();

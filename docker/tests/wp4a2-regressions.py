@@ -15,6 +15,58 @@ SCRIPT = Path(__file__).with_name('wp4a1-deferred.sh').read_text()
 
 
 class DriverTests(unittest.TestCase):
+    def test_f_img10_keeps_all_configured_uid_pools(self):
+        marker = "config['docker_api_reachable_ack'] = False"
+        source = ("import json,pathlib,sys\npath = pathlib.Path(sys.argv[1])\n"
+                  "config = json.loads(path.read_text())\n" + marker
+                  + SCRIPT.split(marker, 1)[1].split("\nPY\n", 1)[0])
+        pools = {'planner': [[24000, 24000]], 'builder': [[24100, 24100], [24101, 24101]],
+                 'reviewer': [[24200, 24200]], 'candidate_test': [[24300, 24300]]}
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / 'daemon.json'
+            config.write_text(json.dumps({'uid_pools': pools}))
+            result = subprocess.run(['python3', '-c', source, str(config)],
+                                    text=True, capture_output=True, timeout=2)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(config.read_text())['uid_pools'], pools)
+
+    def test_f_img10_checks_the_launched_jobs_pool_instead_of_builder_only(self):
+        import sqlite3
+        source = SCRIPT.split('assert_live_launch_process() {', 1)[1].split(
+            "<<'PY'\n", 1)[1].split('\nPY\n', 1)[0]
+        for persona, uid, accepted in [('planner', 24000, True), ('builder', 24100, True),
+                                        ('reviewer', 24200, True), ('planner', 24100, False)]:
+            with self.subTest(persona=persona, uid=uid), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                for pid, user in [(42, 0), (43, uid)]:
+                    process = root / 'proc' / str(pid)
+                    process.mkdir(parents=True)
+                    (process / 'stat').write_text(f'{pid} (fixture) ' + ' '.join(['S'] + ['0'] * 18 + ['100']))
+                    (process / 'status').write_text(f'Uid:\t{user}\nGid:\t{user}\nGroups:\t\n')
+                    (process / 'cmdline').write_bytes(b'fixture\0--thala-nonce=nonce\0')
+                (root / 'wp4a1-child.pid').write_text('43')
+                (root / 'uids.env').write_text('THALA_PLANNER_UIDS=24000\nTHALA_BUILDER_UIDS=24100\nTHALA_REVIEWER_UIDS=24200\nTHALA_CANDIDATE_TEST_UIDS=24300\n')
+                with sqlite3.connect(root / 'state.db') as db:
+                    db.executescript('CREATE TABLE jobs(job_id,attempt,persona);'
+                                     'CREATE TABLE uid_leases(job_id,attempt,pool,uid,gid,released_seq);')
+                    db.execute('INSERT INTO jobs VALUES(?,?,?)', ('job', 1, persona))
+                    db.execute('INSERT INTO uid_leases VALUES(?,?,?,?,?,NULL)', ('job', 1, persona, uid, uid))
+                (root / 'daemon.json').write_text(json.dumps({'paths': {'runtime_root': directory}}))
+                runtime = root / 'job-job@1'
+                runtime.mkdir()
+                (runtime / 'launch.json').write_text(json.dumps({'nonce': 'nonce'}))
+                actual_source = source.replace("pathlib.Path('/proc')", f'pathlib.Path({str(root / "proc")!r})')
+                for old, new in [('/dev/shm/wp4a1-child.pid', 'wp4a1-child.pid'),
+                                 ('/usr/share/thala/uids.env', 'uids.env'),
+                                 ('/state/state.db', 'state.db'), ('/etc/thala/daemon.json', 'daemon.json')]:
+                    actual_source = actual_source.replace(old, str(root / new))
+                result = subprocess.run(['python3', '-c', actual_source, 'job', '1', '42', '100'],
+                                        text=True, capture_output=True, timeout=2)
+                if accepted:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                else:
+                    self.assertNotEqual(result.returncode, 0, 'wrong persona pool was accepted')
+
     def test_wp8_entrypoint_runs_the_deferred_container_acceptance_driver(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

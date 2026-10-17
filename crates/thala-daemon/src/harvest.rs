@@ -155,11 +155,12 @@ fn harvest_job(
             Err(_) => (None, true),
         },
     };
-    let facts = thala_store::facts::load_claim_facts_with_runtime(
+    let facts = thala_store::facts::load_claim_facts_with_runtime_and_quota_ttl(
         connection,
         &job.claim,
         runtime_instance_id,
         now,
+        config.weekly_quota_ttl_secs,
     )
     .map_err(store_error)?;
     let exits =
@@ -1376,6 +1377,11 @@ fn quota_snapshot_after_stdout(
                         current.five_hour_observed_unix,
                     ),
                 };
+                // Even after TTL expiry, an untimed event cannot be ordered by launch.
+                // Reuse the previous clock so depletion upgrades survive without renewing TTL.
+                window.observed_unix = observed
+                    .unwrap_or(window.observed_unix)
+                    .max(window.observed_unix);
                 if let Some(used) = used {
                     if window
                         .resets_at_unix
@@ -1402,6 +1408,7 @@ fn quota_snapshot_after_stdout(
         observation.markers,
         observation.now,
         observation.retry_after_secs,
+        observation.weekly_ttl_secs,
     ) {
         Some(failed) => Some(failed),
         None if has_window && base != *previous => Some(base),
@@ -2086,19 +2093,62 @@ fn cost_micros(event: &serde_json::Value) -> Option<u64> {
 }
 
 fn quota_from_observation(
-    previous: &thala_domain::resource::SubscriptionAvailability,
+    previous: &SubscriptionAvailability,
     outcome: &JobOutcome,
     markers: &BTreeSet<thala_domain::agent::FailureMarker>,
     observed_unix: u64,
     retry_after_secs: Option<u64>,
-) -> Option<thala_domain::resource::SubscriptionAvailability> {
-    thala_domain::agent::quota_after_job(
+    weekly_ttl_secs: u64,
+) -> Option<SubscriptionAvailability> {
+    use thala_domain::agent::FailureMarker;
+    // The M3 projection resets both windows. WP7 projects only the failed dimension.
+    let (window, used_pct) = match outcome {
+        JobOutcome::Failed(FailureClass::WeeklyQuotaExhausted) => (QuotaWindowKind::Weekly, 100),
+        JobOutcome::Failed(FailureClass::WeeklyQuotaLow) => (
+            QuotaWindowKind::Weekly,
+            previous
+                .weekly_remaining_pct
+                .map_or(91, |pct| (100 - pct).max(91)),
+        ),
+        JobOutcome::Failed(FailureClass::ModelUnavailable)
+            if markers.contains(&FailureMarker::FiveHourExhausted) =>
+        {
+            (QuotaWindowKind::FiveHour, 100)
+        }
+        JobOutcome::Failed(FailureClass::RateLimited)
+            if markers.contains(&FailureMarker::RateLimited) =>
+        {
+            let mut updated = merge_quota_windows(previous, &[], observed_unix, weekly_ttl_secs);
+            let retry = retry_after_secs.unwrap_or(3600);
+            updated.rate_limited_retry_after_secs = Some(retry);
+            updated.observed_unix = Some(observed_unix);
+            let deadline = observed_unix.saturating_add(retry);
+            updated.valid_until_unix = Some(
+                updated
+                    .valid_until_unix
+                    .map_or(deadline, |quota| quota.min(deadline)),
+            );
+            return Some(updated);
+        }
+        _ => return None,
+    };
+    let reset = match window {
+        QuotaWindowKind::Weekly => previous.weekly_reset_unix,
+        QuotaWindowKind::FiveHour => previous.five_hour_reset_unix,
+    }
+    .filter(|reset| *reset > observed_unix);
+    Some(merge_quota_windows(
         previous,
-        outcome,
-        markers,
+        &[QuotaWindowRecord {
+            window,
+            used_pct: Some(used_pct),
+            resets_at_unix: reset,
+            source: QuotaSourceKind::RealJobEvent,
+            observed_unix,
+        }],
         observed_unix,
-        retry_after_secs,
-    )
+        weekly_ttl_secs,
+    ))
 }
 
 fn invalid_data(message: &str) -> io::Error {
@@ -2425,6 +2475,7 @@ mod tests {
             &markers,
             1_000,
             Some(30),
+            21600,
         )
         .expect("rate-limit marker updates quota");
 
@@ -3375,6 +3426,120 @@ mod tests {
         let at_reset = merge_quota_windows(&still, &[], 100000, 21600);
         assert_eq!(at_reset.weekly_remaining_pct, None);
         assert!(!at_reset.five_hour_exhausted);
+    }
+
+    #[test]
+    fn s17_2_configured_quota_ttl_persists_harvest_window() {
+        use thala_domain::snapshot::Snapshot;
+        use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
+        let outcome = JobOutcome::Completed {
+            payload: serde_json::json!({}),
+        };
+        let markers = BTreeSet::new();
+        let event = br#"{"timestamp":1000,"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"seven_day":{"utilization":0.35,"resetsAt":100000}}}}"#;
+        for (ttl, now, remaining) in [(3600, 5000, None), (50000, 30000, Some(65))] {
+            let connection = thala_store::connection::open_in_memory().unwrap();
+            let facts = ClaimFactsBuilder::new("harvest-ttl").build();
+            write_claim_facts_fixture(&connection, &facts).unwrap();
+            let mut observation = observe("claude", event, &outcome, &markers, 1000);
+            observation.weekly_ttl_secs = ttl;
+            let quota = quota_snapshot_after_stdout(&quota_base("claude"), &observation).unwrap();
+            assert_eq!(quota.valid_until_unix, Some(1000 + ttl));
+            thala_store::write::insert_snapshot(
+                &connection,
+                &Snapshot::new(SnapshotKind::Quota, Seq(1000), SnapshotBody::Quota(quota)).unwrap(),
+            )
+            .unwrap();
+            let reloaded = thala_store::facts::load_claim_facts_with_runtime_and_quota_ttl(
+                &connection,
+                &facts.claim.id,
+                "runtime",
+                now,
+                ttl,
+            )
+            .unwrap();
+            assert_eq!(
+                reloaded.resources.subscriptions[0].weekly_remaining_pct,
+                remaining
+            );
+        }
+    }
+
+    #[test]
+    fn s17_2_claude_untimed_depletion_after_previous_ttl_still_blocks() {
+        let outcome = JobOutcome::Completed {
+            payload: serde_json::json!({}),
+        };
+        let markers = BTreeSet::new();
+        let b = br#"{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"seven_day":{"utilization":0.35,"resetsAt":100000}}}}"#;
+        let previous = quota_snapshot_after_stdout(
+            &quota_base("claude"),
+            &observe("claude", b, &outcome, &markers, 2000),
+        )
+        .unwrap();
+        // B has expired by collection; A started earlier but carries a depletion upgrade.
+        let previous = merge_quota_windows(&previous, &[], 30000, 21600);
+        assert_eq!(previous.weekly_remaining_pct, None);
+        let a = br#"{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"seven_day":{"utilization":0.95,"resetsAt":100000}}}}"#;
+        let mut observation = observe("claude", a, &outcome, &markers, 30000);
+        observation.launched_unix = 1000;
+        let updated = quota_snapshot_after_stdout(&previous, &observation).unwrap_or(previous);
+        assert_eq!(updated.weekly_remaining_pct, Some(5));
+        assert_eq!(updated.weekly_reset_unix, Some(100000));
+        assert_eq!(updated.weekly_observed_unix, Some(2000));
+        assert_eq!(
+            merge_quota_windows(&updated, &[], 100000, 21600).weekly_remaining_pct,
+            None
+        );
+    }
+
+    #[test]
+    fn s17_2_terminal_failure_preserves_other_quota_windows() {
+        use thala_domain::agent::FailureMarker;
+        let completed = JobOutcome::Completed {
+            payload: serde_json::json!({}),
+        };
+        let empty = BTreeSet::new();
+        let both = br#"{"timestamp":2000,"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"seven_day":{"utilization":0.95,"resetsAt":100000},"five_hour":{"utilization":1.0,"resetsAt":10000}}}}"#;
+        let previous = quota_snapshot_after_stdout(
+            &quota_base("claude"),
+            &observe("claude", both, &completed, &empty, 3000),
+        )
+        .unwrap();
+        for (failure, marker) in [
+            (FailureClass::RateLimited, Some(FailureMarker::RateLimited)),
+            (FailureClass::WeeklyQuotaExhausted, None),
+            (
+                FailureClass::ModelUnavailable,
+                Some(FailureMarker::FiveHourExhausted),
+            ),
+        ] {
+            let outcome = JobOutcome::Failed(failure);
+            let markers = marker.into_iter().collect();
+            for (base, stdout) in [
+                (&previous, b"".as_slice()),
+                (&quota_base("claude"), both.as_slice()),
+            ] {
+                let mut observation = observe("claude", stdout, &outcome, &markers, 4000);
+                observation.retry_after_secs = Some(30);
+                let updated = quota_snapshot_after_stdout(base, &observation).unwrap();
+                assert!(
+                    updated.weekly_remaining_pct.is_some_and(|pct| pct <= 5),
+                    "{failure:?}: {updated:?}"
+                );
+                assert!(updated.five_hour_exhausted, "{failure:?}: {updated:?}");
+                assert_eq!(updated.weekly_reset_unix, Some(100000));
+                assert_eq!(updated.five_hour_reset_unix, Some(10000));
+                if failure == FailureClass::RateLimited {
+                    assert_eq!(updated.weekly_observed_unix, Some(2000));
+                    assert_eq!(updated.five_hour_observed_unix, Some(2000));
+                    assert_eq!(updated.rate_limited_retry_after_secs, Some(30));
+                }
+                let after_rpm = merge_quota_windows(&updated, &[], 4030, 21600);
+                assert!(after_rpm.weekly_remaining_pct.is_some_and(|pct| pct <= 5));
+                assert!(after_rpm.five_hour_exhausted);
+            }
+        }
     }
 
     #[test]

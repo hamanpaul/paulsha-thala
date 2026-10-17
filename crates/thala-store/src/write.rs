@@ -2995,6 +2995,34 @@ pub fn dispatch_job_with_reservations_and_trace(
     quota_reservation_pct: &std::collections::BTreeMap<thala_domain::persona::Persona, u8>,
     diagnostic: Option<&DerivedViewRecord>,
 ) -> Result<DispatchOutcome, StoreError> {
+    dispatch_job_with_reservations_and_trace_and_quota_ttl(
+        connection,
+        record,
+        worktree_capacity,
+        now,
+        api_profile,
+        api_reserve_per_job,
+        selection_trace,
+        quota_reservation_pct,
+        diagnostic,
+        21_600,
+    )
+}
+
+/// WP7 dispatch with the same weekly TTL as harvest and runtime facts.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_job_with_reservations_and_trace_and_quota_ttl(
+    connection: &rusqlite::Connection,
+    record: &DispatchRecord,
+    worktree_capacity: u32,
+    now: u64,
+    api_profile: Option<&str>,
+    api_reserve_per_job: Option<thala_domain::budget::Units>,
+    selection_trace: Option<&thala_domain::resource::FallbackTrace>,
+    quota_reservation_pct: &std::collections::BTreeMap<thala_domain::persona::Persona, u8>,
+    diagnostic: Option<&DerivedViewRecord>,
+    weekly_quota_ttl_secs: u64,
+) -> Result<DispatchOutcome, StoreError> {
     immediate(connection, |tx| {
         let existing_claim: Option<String> = tx
             .query_row(
@@ -3081,6 +3109,7 @@ pub fn dispatch_job_with_reservations_and_trace(
                     .unwrap_or(&facts.authorization),
                 now,
                 quota_reservation_pct.get(&record.job.persona).copied(),
+                weekly_quota_ttl_secs,
             )?
             else {
                 if let Some(diagnostic) = diagnostic {
@@ -3314,6 +3343,7 @@ fn subscription_reservation_for_job(
     authorization: &Authorization,
     now_unix: u64,
     configured_quota_pct: Option<u8>,
+    weekly_quota_ttl_secs: u64,
 ) -> Result<Option<(String, u8)>, StoreError> {
     let subscription = job.agent_model.harness.clone();
     let mut statement = tx.prepare(
@@ -3345,7 +3375,9 @@ fn subscription_reservation_for_job(
     let observed = quotas
         .iter()
         .find(|quota| quota.subscription == subscription && quota.agent_model == job.agent_model)
-        .map(|quota| thala_domain::resource::merge_quota_windows(quota, &[], now_unix, 21_600))
+        .map(|quota| {
+            thala_domain::resource::merge_quota_windows(quota, &[], now_unix, weekly_quota_ttl_secs)
+        })
         .unwrap_or_else(|| thala_domain::resource::SubscriptionAvailability {
             subscription: subscription.clone(),
             agent_model: job.agent_model.clone(),

@@ -221,12 +221,43 @@ fn s11_6_linux_uid_mapping_is_applied_when_root() {
         common::TEST_CORE_UID,
         common::TEST_CORE_GID
     ));
-    s17_2_uid_separated_codex_quota_collection();
 }
 
-/// F-Q1 / WP7 adv2: run by the existing sudo UID fixture above. No HOME permission changes.
 #[cfg(target_os = "linux")]
-fn s17_2_uid_separated_codex_quota_collection() {
+#[test]
+#[ignore = "requires root and the CI persona users"]
+fn s11_6_uid_separated_codex_quota_collection() {
+    check_codex_quota_collection(true);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn s17_2_codex_quota_collection_through_core() {
+    check_codex_quota_collection(false);
+}
+
+#[cfg(target_os = "linux")]
+fn quota_collection_as_core<T>(
+    root_mode: bool,
+    operation: impl FnOnce() -> std::io::Result<T>,
+) -> std::io::Result<T>
+where
+    T: serde::Serialize + serde::de::DeserializeOwned,
+{
+    if root_mode {
+        thala_daemon::platform::unix::run_as_uid(
+            common::TEST_CORE_UID,
+            common::TEST_CORE_GID,
+            operation,
+        )
+    } else {
+        operation()
+    }
+}
+
+/// F-Q1 / WP7 adv2: same Core collection assertions with and without UID separation.
+#[cfg(target_os = "linux")]
+fn check_codex_quota_collection(root_mode: bool) {
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -241,7 +272,12 @@ fn s17_2_uid_separated_codex_quota_collection() {
     use thala_domain::persona::Persona;
     use thala_store::write::{self, DispatchRecord};
 
-    let runtime = common::TestRuntime::new_root_mode().unwrap();
+    let runtime = if root_mode {
+        common::TestRuntime::new_root_mode()
+    } else {
+        common::TestRuntime::new()
+    }
+    .unwrap();
     let config = common::daemon_config(&runtime).unwrap();
     let scenario = runtime.write_scenario(&serde_json::json!({"stdout":"{\"type\":\"thread.started\",\"thread_id\":\"quota-thread\"}\n"})).unwrap();
     let mut launch = common::launch_record(
@@ -253,8 +289,14 @@ fn s17_2_uid_separated_codex_quota_collection() {
             .unwrap()
             .into_iter()
             .collect(),
-        Some((common::TEST_JOB_UID, common::TEST_JOB_GID)),
+        root_mode.then_some((common::TEST_JOB_UID, common::TEST_JOB_GID)),
     );
+    let isolation = if root_mode {
+        JobIsolation::UidSeparated
+    } else {
+        JobIsolation::SameUidOptIn
+    };
+    launch.isolation = isolation;
     let facts = thala_testkit::builders::ClaimFactsBuilder::new("wp7-uid-quota").build();
     let stage = facts
         .plan
@@ -295,7 +337,7 @@ fn s17_2_uid_separated_codex_quota_collection() {
         current: true,
     };
     let database = Path::new(&config.paths.state_db).to_path_buf();
-    thala_daemon::platform::unix::run_as_uid(common::TEST_CORE_UID, common::TEST_CORE_GID, || {
+    quota_collection_as_core(root_mode, || {
         let connection =
             thala_store::connection::open_path(&database).map_err(std::io::Error::other)?;
         thala_testkit::builders::write_claim_facts_fixture(&connection, &facts)
@@ -348,36 +390,50 @@ fn s17_2_uid_separated_codex_quota_collection() {
             .unwrap(),
             write::DispatchOutcome::Dispatched
         );
-        write::begin_launch(&connection, &job.r#ref, JobIsolation::UidSeparated)
-            .map_err(std::io::Error::other)?;
+        write::begin_launch(&connection, &job.r#ref, isolation).map_err(std::io::Error::other)?;
         Ok(())
     })
     .unwrap();
     let sessions = Path::new(&launch.job_home).join(".codex/sessions/2026/10/17");
     fs::create_dir_all(&sessions).unwrap();
     fs::write(sessions.join("rollout-fixture-quota-thread.jsonl"), br#"{"timestamp":1792022400,"type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":95,"window_minutes":10080,"resets_at":1999999999},"secondary":null}}}"#).unwrap();
-    let home_metadata = fs::metadata(&launch.job_home).unwrap();
-    assert_eq!(home_metadata.uid(), common::TEST_JOB_UID);
-    assert_eq!(home_metadata.mode() & 0o777, 0o700);
-    assert!(!common::access_as_uid(
-        Path::new(&launch.job_home),
-        "-r",
-        common::TEST_CORE_UID,
-        common::TEST_CORE_GID
-    ));
+    if root_mode {
+        let home_metadata = fs::metadata(&launch.job_home).unwrap();
+        assert_eq!(home_metadata.uid(), common::TEST_JOB_UID);
+        assert_eq!(home_metadata.mode() & 0o777, 0o700);
+        assert!(!common::access_as_uid(
+            Path::new(&launch.job_home),
+            "-r",
+            common::TEST_CORE_UID,
+            common::TEST_CORE_GID
+        ));
+    }
     let dir = Path::new(&config.paths.runtime_root).join(format!("job-{}@1", job.r#ref.job));
     let path = common::write_launch(&dir, &launch).unwrap();
+    if root_mode {
+        // The real launch writer is Core. This fixture writes as root, so its 0640
+        // launch.json must explicitly grant Core its production read access.
+        thala_daemon::platform::unix::set_owner(
+            &path,
+            fs::metadata(&path).unwrap().uid(),
+            common::TEST_CORE_GID,
+        )
+        .unwrap();
+        common::assert_access_as_uid(&path, "-r", common::TEST_CORE_UID, common::TEST_CORE_GID);
+    }
     let terminal = common::run_wrapper(&path, &config).unwrap();
     assert_eq!(terminal.quota_windows[0].used_pct, Some(95));
-    common::assert_access_as_uid(
-        &dir.join("terminal.json"),
-        "-r",
-        common::TEST_CORE_UID,
-        common::TEST_CORE_GID,
-    );
+    if root_mode {
+        common::assert_access_as_uid(
+            &dir.join("terminal.json"),
+            "-r",
+            common::TEST_CORE_UID,
+            common::TEST_CORE_GID,
+        );
+    }
     let record: RuntimeRecord =
         thala_daemon::envelope_io::read_json(dir.join("runtime.json")).unwrap();
-    thala_daemon::platform::unix::run_as_uid(common::TEST_CORE_UID, common::TEST_CORE_GID, || {
+    quota_collection_as_core(root_mode, || {
         let connection =
             thala_store::connection::open_path(&database).map_err(std::io::Error::other)?;
         write::launch_job(
@@ -408,45 +464,58 @@ fn s17_2_uid_separated_codex_quota_collection() {
             "--runtime-instance",
             &launch.runtime_instance_id,
             "--isolation",
-            "uid_separated",
+            if root_mode {
+                "uid_separated"
+            } else {
+                "same_uid_opt_in"
+            },
         ])
         .env_clear()
         .envs(&config.inherited_env)
         .current_dir(&runtime.repo_dir)
-        .uid(common::TEST_CORE_UID)
-        .gid(common::TEST_CORE_GID)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::from(
-            fs::File::create(runtime.root.path().join("quota-core.stderr")).unwrap(),
-        ));
+        .stdout(Stdio::null());
+    if root_mode {
+        command
+            .uid(common::TEST_CORE_UID)
+            .gid(common::TEST_CORE_GID);
+    }
     common::add_git_to_command_path(&mut command);
     let _core = common::daemon::DaemonProcess::new(
-        command.spawn().unwrap(),
+        common::daemon::spawn_with_stderr_log(&mut command, &runtime).unwrap(),
         Path::new(&config.paths.state_dir),
     );
-    thala_daemon::platform::unix::run_as_uid(common::TEST_CORE_UID, common::TEST_CORE_GID, || {
+    let (quota, usage_present, released, settled) = quota_collection_as_core(root_mode, || {
         let connection = thala_store::connection::open_read_only(&database).map_err(std::io::Error::other)?;
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let collected: bool = connection.query_row("SELECT terminal_collected FROM jobs WHERE job_id=?1 AND attempt=1", [job.r#ref.job.as_ref()], |row| row.get(0)).unwrap();
             if collected { break; }
-            assert!(Instant::now() < deadline, "UID-separated Core failed collection");
+            if Instant::now() >= deadline { return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "Core failed collection")); }
             std::thread::sleep(Duration::from_millis(10));
         }
         let quota = thala_store::facts::load_runtime_agent_observations(&connection).unwrap().1;
-        assert!(quota.iter().any(|sub| sub.agent_model == job.agent_model && sub.weekly_remaining_pct == Some(5)));
-        assert!(thala_store::facts::load_job_usage(&connection, &job.r#ref).unwrap().is_some());
+        let usage_present = thala_store::facts::load_job_usage(&connection, &job.r#ref).map_err(std::io::Error::other)?.is_some();
         let released: bool = connection.query_row("SELECT released_seq IS NOT NULL FROM subscription_reservations WHERE job_id=?1 AND attempt=1", [job.r#ref.job.as_ref()], |row| row.get(0)).unwrap();
-        assert!(released);
         let settled: i64 = connection.query_row("SELECT amount FROM budget_ledger WHERE reservation_id='wp7-uid-reservation' AND kind='settle'", [], |row| row.get(0)).unwrap();
-        assert_eq!(settled, 1);
-        Ok(())
+        Ok((quota, usage_present, released, settled))
     }).unwrap();
-    assert_eq!(
-        fs::metadata(&launch.job_home).unwrap().mode() & 0o777,
-        0o700
+    // Assertions stay in the parent so a failed assertion cannot become an empty UID pipe.
+    assert!(
+        quota
+            .iter()
+            .any(|sub| sub.agent_model == job.agent_model && sub.weekly_remaining_pct == Some(5)),
+        "{quota:?}"
     );
+    assert!(usage_present);
+    assert!(released);
+    assert_eq!(settled, 1);
+    if root_mode {
+        assert_eq!(
+            fs::metadata(&launch.job_home).unwrap().mode() & 0o777,
+            0o700
+        );
+    }
 }
 
 #[cfg(unix)]

@@ -4262,6 +4262,35 @@ fn record_refresh_freshness_tx(
     Ok(())
 }
 
+/// Finish one discovery pass without moving `last_started_unix`.
+///
+/// The update matches only the stamp this pass wrote. A newer manual request changes that
+/// column, or still carries the manual error, and this statement leaves the row alone.
+/// Zero updated rows are success: the newer request stays queued.
+pub fn complete_refresh_freshness(
+    connection: &rusqlite::Connection,
+    kind: thala_domain::release::RefreshKind,
+    started_unix: u64,
+    now_unix: u64,
+    error: Option<&str>,
+) -> Result<(), StoreError> {
+    immediate(connection, |tx| {
+        let kind = enum_tag(&kind)?;
+        let now_unix = sqlite_units(now_unix, "refresh time")?;
+        let started_unix = sqlite_units(started_unix, "refresh time")?;
+        tx.execute(
+            "UPDATE refresh_freshness
+             SET last_ok_unix = CASE WHEN ?3 IS NULL THEN ?2 ELSE last_ok_unix END,
+                 last_error = ?3
+             WHERE kind = ?1
+               AND last_started_unix = ?4
+               AND COALESCE(last_error, '') != 'manual agent refresh requested'",
+            params![kind, now_unix, error, started_unix],
+        )?;
+        Ok(())
+    })
+}
+
 /// Record a merge intent before target ref compare-and-swap; identical retries reuse it.
 pub fn record_merge_intent(
     connection: &rusqlite::Connection,

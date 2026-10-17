@@ -314,7 +314,7 @@ pub fn reap_one_child_is_idle() -> bool {
     // SAFETY: `status` is a writable int that outlives the call. `waitpid(-1, WNOHANG)`
     // reaps one child of this process or reports that none is ready.
     let pid = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
-    pid == 0 || pid < 0
+    pid <= 0
 }
 
 #[cfg(feature = "test-support")]

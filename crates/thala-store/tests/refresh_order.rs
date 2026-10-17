@@ -34,3 +34,70 @@ fn older_refresh_completion_keeps_a_newer_request() {
         .unwrap();
     assert!(error.is_none());
 }
+
+#[test]
+fn older_completion_keeps_a_newer_manual_request_in_the_same_statement() {
+    let connection = open_in_memory().unwrap();
+    record_refresh_freshness(
+        &connection,
+        RefreshKind::AgentDiscovery,
+        100,
+        Some("agent discovery running"),
+    )
+    .unwrap();
+    record_refresh_freshness(
+        &connection,
+        RefreshKind::AgentDiscovery,
+        200,
+        Some("manual agent refresh requested"),
+    )
+    .unwrap();
+    thala_store::write::complete_refresh_freshness(
+        &connection,
+        RefreshKind::AgentDiscovery,
+        100,
+        250,
+        Some("agent discovery running"),
+    )
+    .unwrap();
+    thala_store::write::complete_refresh_freshness(
+        &connection,
+        RefreshKind::AgentDiscovery,
+        100,
+        260,
+        None,
+    )
+    .unwrap();
+    let (started, error): (i64, Option<String>) = connection
+        .query_row(
+            "SELECT last_started_unix, last_error FROM refresh_freshness WHERE kind = 'agent_discovery'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(started, 200);
+    assert_eq!(error.as_deref(), Some("manual agent refresh requested"));
+    record_refresh_freshness(
+        &connection,
+        RefreshKind::AgentDiscovery,
+        200,
+        Some("agent discovery running"),
+    )
+    .unwrap();
+    thala_store::write::complete_refresh_freshness(
+        &connection,
+        RefreshKind::AgentDiscovery,
+        200,
+        260,
+        None,
+    )
+    .unwrap();
+    let error: Option<String> = connection
+        .query_row(
+            "SELECT last_error FROM refresh_freshness WHERE kind = 'agent_discovery'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(error.is_none());
+}

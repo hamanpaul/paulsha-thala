@@ -1326,15 +1326,15 @@ fn measure_worktree_as_current_uid(
         None
     };
     let mut failures = BTreeSet::new();
-    let workspace_check = match measure_workspace_check(launch, config, &git, &worktree, runtime_dir)
-    {
-        Ok(check) => Some(check),
-        Err(error) => {
-            diagnostics.push(format!("workspace check measurement failed: {error}"));
-            failures.insert(FailureMarker::OutputUnparseable);
-            None
-        }
-    };
+    let workspace_check =
+        match measure_workspace_check(launch, config, &git, &worktree, runtime_dir) {
+            Ok(check) => Some(check),
+            Err(error) => {
+                diagnostics.push(format!("workspace check measurement failed: {error}"));
+                failures.insert(FailureMarker::OutputUnparseable);
+                None
+            }
+        };
     Ok((build_location, workspace_check, failures, diagnostics))
 }
 
@@ -1413,11 +1413,7 @@ fn builder_head_for_measurement(
     config: &DaemonConfig,
     git: &thala_git::cli::GitCli,
     worktree: &Path,
-) -> io::Result<(
-    Option<String>,
-    Option<thala_domain::ids::CommitId>,
-    bool,
-)> {
+) -> io::Result<(Option<String>, Option<thala_domain::ids::CommitId>, bool)> {
     let context = crate::objects_import::object_context(launch)?;
     let env = crate::objects_import::context_env(&context);
     if env.is_empty() {
@@ -2066,10 +2062,16 @@ mod launch_validation_tests {
             "THALA_SKILLS_DIR",
             "PYTHONDONTWRITEBYTECODE",
         ]);
-        let actual = environment.keys().map(String::as_str).collect::<BTreeSet<_>>();
+        let actual = environment
+            .keys()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>();
         assert_eq!(actual, expected);
         assert_eq!(environment.get("USER").map(String::as_str), Some("24000"));
-        assert_eq!(environment.get("THALA_JOB").map(String::as_str), Some("job-1@1"));
+        assert_eq!(
+            environment.get("THALA_JOB").map(String::as_str),
+            Some("job-1@1")
+        );
         assert!(environment
             .get("GIT_OBJECT_DIRECTORY")
             .is_some_and(|value| value.ends_with("job-1@1")));

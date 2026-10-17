@@ -81,10 +81,12 @@ pub fn import_revs_to_quarantine(
         .stdin(Stdio::from(pack_stdout))
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    let mut index = index_command.spawn().map_err(|error| GitCliError::Command {
-        command: "git index-pack --strict --stdin".into(),
-        stderr: error.to_string(),
-    })?;
+    let mut index = index_command
+        .spawn()
+        .map_err(|error| GitCliError::Command {
+            command: "git index-pack --strict --stdin".into(),
+            stderr: error.to_string(),
+        })?;
     let mut pack_stderr = pack.stderr.take();
     let mut index_stderr = index.stderr.take();
     let pack_err_thread = pack_stderr

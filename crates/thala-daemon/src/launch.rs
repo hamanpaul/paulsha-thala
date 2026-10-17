@@ -1034,10 +1034,7 @@ fn launch_one_inner(
             .map(Vec::as_slice)
             .unwrap_or(&[]);
         match thala_store::write::begin_launch_with_uid_pool(
-            connection,
-            &job.r#ref,
-            isolation,
-            pool,
+            connection, &job.r#ref, isolation, pool,
         ) {
             Ok(started) => started,
             Err(thala_store::connection::StoreError::UidPoolExhausted { pool }) => {
@@ -1506,10 +1503,7 @@ pub(crate) fn container_job_environment(
     environment.insert("CARGO_HOME".to_owned(), format!("{home}/.cargo"));
     environment.insert("RUSTUP_HOME".to_owned(), "/opt/rust".to_owned());
     environment.insert("GIT_CONFIG_NOSYSTEM".to_owned(), "1".to_owned());
-    environment.insert(
-        "GIT_CONFIG_GLOBAL".to_owned(),
-        format!("{home}/.gitconfig"),
-    );
+    environment.insert("GIT_CONFIG_GLOBAL".to_owned(), format!("{home}/.gitconfig"));
     let attempt = Path::new(&config.paths.attempt_objects_root).join(&key);
     environment.insert(
         "GIT_OBJECT_DIRECTORY".to_owned(),

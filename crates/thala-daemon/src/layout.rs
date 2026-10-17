@@ -255,7 +255,11 @@ fn validate_objects_tree(root: &Path, core: (u32, u32)) -> io::Result<()> {
     Ok(())
 }
 
-fn reject_shared_object_node(path: &Path, metadata: &fs::Metadata, core: (u32, u32)) -> io::Result<()> {
+fn reject_shared_object_node(
+    path: &Path,
+    metadata: &fs::Metadata,
+    core: (u32, u32),
+) -> io::Result<()> {
     if metadata.file_type().is_symlink() {
         return Err(layout_error(path, "is a symlink"));
     }

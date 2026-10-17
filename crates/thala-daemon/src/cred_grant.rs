@@ -91,7 +91,10 @@ pub fn revoke(connection: &Connection, config: &DaemonConfig, job: &JobRef) -> i
         match fs::read(&path) {
             Ok(bytes) => {
                 let now = sha256_hex(&bytes);
-                if recorded.get(relative).is_some_and(|previous| previous != &now) {
+                if recorded
+                    .get(relative)
+                    .is_some_and(|previous| previous != &now)
+                {
                     refreshed = true;
                 }
             }
@@ -179,9 +182,8 @@ fn grant_files(config: &DaemonConfig, harness: HarnessKind) -> Vec<String> {
 fn read_cache_bytes(config: &DaemonConfig, relative: &str) -> io::Result<Option<Vec<u8>>> {
     let cache = Path::new(&config.paths.credential_cache_dir);
     for name in cache_names(relative) {
-        match crate::cred::read_cached(cache, &name)? {
-            Some(bytes) => return Ok(Some(bytes)),
-            None => {}
+        if let Some(bytes) = crate::cred::read_cached(cache, &name)? {
+            return Ok(Some(bytes));
         }
     }
     Ok(None)
@@ -398,7 +400,10 @@ fn record_doctor(
     Ok(())
 }
 
-fn claim_for(config: &DaemonConfig, _job: &JobRef) -> io::Result<Option<thala_domain::ids::ClaimId>> {
+fn claim_for(
+    config: &DaemonConfig,
+    _job: &JobRef,
+) -> io::Result<Option<thala_domain::ids::ClaimId>> {
     let _ = config;
     Ok(None)
 }
@@ -434,12 +439,129 @@ fn best_effort_owner(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
     }
 }
 
+#[cfg(unix)]
 fn current_uid() -> Option<u32> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        fs::metadata("/proc/self").ok().map(|metadata| metadata.uid())
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata("/proc/self")
+        .ok()
+        .map(|metadata| metadata.uid())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    use thala_domain::ids::JobId;
+    use thala_domain::job::JobRef;
+
+    use super::materialize;
+    use crate::config::DaemonConfig;
+
+    #[test]
+    fn s17_1_pi_key_never_in_launch_json_or_sqlite() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let mut paths = crate::config::runtime_paths_from(root, root);
+        paths.state_dir = root.join("state").display().to_string();
+        paths.state_db = root.join("state.db").display().to_string();
+        paths.job_home_root = root.join("homes").display().to_string();
+        paths.credential_cache_dir = root.join("cache").display().to_string();
+        paths.credential_source_dir = root.join("source").display().to_string();
+        let secret = b"pi-key-bytes-not-for-launch-or-sqlite";
+        let cache_key = Path::new(&paths.credential_cache_dir).join("pi/key");
+        fs::create_dir_all(cache_key.parent().unwrap()).unwrap();
+        fs::write(&cache_key, secret).unwrap();
+        let mut config = serde_json::from_value::<DaemonConfig>(serde_json::json!({
+            "paths": paths,
+            "repo_dir": root.join("repo"),
+            "harness_tables": [],
+            "persona_uids": {},
+            "core_uid": null,
+            "same_uid_execution_enabled": false,
+            "discovery_concurrency": 1,
+            "launch_quota_max_age_secs": 60,
+            "job_timeout_secs": {},
+            "gate_timeout_secs": 60,
+            "straggler_grace_secs": 1,
+            "kill_grace_secs": 1,
+            "retention_secs": 60,
+            "tick_interval_ms": 50,
+            "worktree_capacity": 2,
+            "job_git_identity": ["thala", "thala@example.invalid"],
+            "powershell_bin": "pwsh",
+            "inherited_env": {},
+            "toolchain_executables": {},
+            "deployment": "container",
+            "api_profiles": [{
+                "profile": "pi",
+                "endpoint": "azure_open_ai",
+                "base_url": "https://example.invalid",
+                "models": ["model"],
+                "key_file": "pi/key",
+                "unit_kind": "kilo_tokens",
+                "reserve_units_per_job": 1,
+                "budget_version": 1
+            }]
+        }))
+        .unwrap();
+        config.paths.state_db = root.join("state.db").display().to_string();
+        let connection =
+            thala_store::connection::open_path(Path::new(&config.paths.state_db)).unwrap();
+        connection
+            .execute_batch(
+                "INSERT INTO specs(spec_id, version, content_json, content_digest, created_seq)
+                   VALUES ('spec-1', 1, '{}', 'd-spec', 1);
+                 INSERT INTO workflows(workflow_identity, kind, version, definition_json)
+                   VALUES ('wf-1', 'classify_children', 1, '{}');
+                 INSERT INTO claims(claim_id, root_claim_id, parent_claim_id, issue_ref, repo,
+                                    target_branch, spec_id, spec_version, workflow_identity,
+                                    authorization_version, created_seq)
+                   VALUES ('claim-1', 'claim-1', NULL, NULL, 'org/repo', 'main', 'spec-1', 1,
+                           'wf-1', 1, 2);
+                 INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness,
+                                  agent_model, shell, stage_contract_digest, input_manifest_digest,
+                                  input_manifest_json, skill_list_digest, reservation_id,
+                                  generation, state, is_current, terminal_collected, created_seq)
+                   VALUES ('job-1', 1, 'claim-1', 'stage-1', 'builder', 'pi', 'model', 'bash',
+                           'd-stage', 'd-manifest', '{}', 'd-skills', 'res-1', 0, 'launched', 1,
+                           0, 3);
+                 INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq)
+                   VALUES ('job-1:1', 'builder', 39999, 39999, 'job-1', 1, 4);",
+            )
+            .unwrap();
+        let job = JobRef {
+            job: JobId::from("job-1"),
+            attempt: 1,
+        };
+        materialize(&connection, &config, &job).unwrap();
+        let granted = root.join("homes/job-1@1/pi/key");
+        assert_eq!(fs::read(&granted).unwrap(), secret);
+        let mode = fs::metadata(&granted).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let home = root.join("homes/job-1@1").display().to_string();
+        let environment = crate::launch::container_job_environment(&config, &job, &home, 39999);
+        let launch_json = serde_json::to_vec(&environment).unwrap();
+        assert!(
+            !launch_json
+                .windows(secret.len())
+                .any(|window| window == secret),
+            "pi key bytes were copied into the launch environment"
+        );
+        connection
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+        drop(connection);
+        for name in ["state.db", "state.db-wal", "state.db-shm"] {
+            let path = root.join(name);
+            if path.exists() {
+                let bytes = fs::read(&path).unwrap();
+                assert!(
+                    !bytes.windows(secret.len()).any(|window| window == secret),
+                    "{name} contains pi key bytes"
+                );
+            }
+        }
     }
-    #[cfg(not(unix))]
-    None
 }

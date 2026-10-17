@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use rusqlite::{params, Connection, OptionalExtension};
-use thala_domain::ids::{ClaimId, JobId};
+use thala_domain::ids::ClaimId;
 use thala_domain::job::{JobRef, UidPoolKind};
 use thala_domain::projection::{DoctorEntry, DoctorKind};
 
@@ -152,9 +152,7 @@ fn recover_one(
     let job = &lease.job;
     let tree_exit = tree_exit_recorded(connection, job)?;
     let mut pids = live_pids(lease.uid);
-    if !tree_exit {
-        clear_grace(job);
-    } else if pids.is_empty() {
+    if !tree_exit || pids.is_empty() {
         clear_grace(job);
     } else if grace_elapsed(job, config.straggler_grace_secs) {
         kill_uid(lease.uid);
@@ -194,7 +192,11 @@ fn recover_one(
     Ok(())
 }
 
-fn cleanup_pending(config: &DaemonConfig, lease: &thala_domain::job::UidLeaseRecord, key: &str) -> bool {
+fn cleanup_pending(
+    config: &DaemonConfig,
+    lease: &thala_domain::job::UidLeaseRecord,
+    key: &str,
+) -> bool {
     let home = Path::new(&config.paths.job_home_root).join(key);
     let tmp = Path::new(&config.paths.job_tmp_root).join(key);
     let objects = Path::new(&config.paths.attempt_objects_root).join(key);
@@ -202,7 +204,9 @@ fn cleanup_pending(config: &DaemonConfig, lease: &thala_domain::job::UidLeaseRec
         return true;
     }
     if lease.pool == UidPoolKind::CandidateTest
-        && Path::new(&config.paths.candidate_test_root).join(key).exists()
+        && Path::new(&config.paths.candidate_test_root)
+            .join(key)
+            .exists()
     {
         return true;
     }
@@ -221,7 +225,11 @@ fn worktree_owned_by_uid(config: &DaemonConfig, uid: u32) -> bool {
             return false;
         };
         for entry in entries.flatten() {
-            if entry.metadata().ok().is_some_and(|metadata| metadata.uid() == uid) {
+            if entry
+                .metadata()
+                .ok()
+                .is_some_and(|metadata| metadata.uid() == uid)
+            {
                 return true;
             }
         }
@@ -356,7 +364,8 @@ fn lease_pool(connection: &Connection, job: &JobRef) -> io::Result<Option<UidPoo
         .optional()
         .map_err(|error| io::Error::other(error.to_string()))?;
     pool.map(|pool| {
-        serde_json::from_str(&format!("\"{pool}\"")).map_err(|error| io::Error::other(error.to_string()))
+        serde_json::from_str(&format!("\"{pool}\""))
+            .map_err(|error| io::Error::other(error.to_string()))
     })
     .transpose()
 }
@@ -379,7 +388,7 @@ fn live_pids(uid: u32) -> Vec<u32> {
 fn fake_pid_override() -> Option<Vec<u32>> {
     #[cfg(any(test, feature = "test-support"))]
     {
-        return FAKE_PIDS.lock().ok().and_then(|slot| slot.clone());
+        FAKE_PIDS.lock().ok().and_then(|slot| slot.clone())
     }
     #[cfg(not(any(test, feature = "test-support")))]
     {
@@ -419,7 +428,11 @@ fn kill_uid(uid: u32) {
     }
     #[cfg(any(test, feature = "test-support"))]
     if FAKE_PIDS.lock().ok().is_some_and(|slot| slot.is_some()) {
-        let unkillable = UNKILLABLE_PIDS.lock().ok().map(|slot| slot.clone()).unwrap_or_default();
+        let unkillable = UNKILLABLE_PIDS
+            .lock()
+            .ok()
+            .map(|slot| slot.clone())
+            .unwrap_or_default();
         if let Ok(mut slot) = FAKE_PIDS.lock() {
             if let Some(pids) = slot.as_mut() {
                 pids.retain(|pid| unkillable.contains(pid));
@@ -510,7 +523,9 @@ fn best_effort_owner(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
     {
         match crate::platform::unix::set_owner(path, uid, gid) {
             Ok(()) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::PermissionDenied && current_uid() != Some(0) => {
+            Err(error)
+                if error.kind() == io::ErrorKind::PermissionDenied && current_uid() != Some(0) =>
+            {
                 Ok(())
             }
             Err(error) => Err(error),
@@ -527,7 +542,9 @@ fn current_uid() -> Option<u32> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        fs::metadata("/proc/self").ok().map(|metadata| metadata.uid())
+        fs::metadata("/proc/self")
+            .ok()
+            .map(|metadata| metadata.uid())
     }
     #[cfg(not(unix))]
     {
@@ -564,6 +581,7 @@ fn claim_for(_config: &DaemonConfig, _job: &JobRef) -> Option<ClaimId> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use thala_domain::ids::JobId;
 
     fn config_at(root: &Path) -> DaemonConfig {
         let mut paths = crate::config::runtime_paths_from(root, root);
@@ -688,7 +706,9 @@ mod tests {
         assert!(!processes_cleared(&connection, &job).unwrap());
         let doctor = fs::read(directory.path().join("state").join("daemon-doctor.json")).unwrap();
         let entries: Vec<DoctorEntry> = serde_json::from_slice(&doctor).unwrap();
-        assert!(entries.iter().any(|entry| entry.kind == DoctorKind::UidLeaseHeld));
+        assert!(entries
+            .iter()
+            .any(|entry| entry.kind == DoctorKind::UidLeaseHeld));
 
         test_set_unkillable_pids([]);
         test_set_live_pids(Some(vec![]));

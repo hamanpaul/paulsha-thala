@@ -19,7 +19,8 @@ const OBJECT_DIRECTORY: &str = "GIT_OBJECT_DIRECTORY";
 const ALTERNATE_DIRECTORIES: &str = "GIT_ALTERNATE_OBJECT_DIRECTORIES";
 
 #[cfg(any(test, feature = "test-support"))]
-static SKIP_ATTEMPT_LSTAT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SKIP_ATTEMPT_LSTAT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Test hook for F-ISO17: let a FIFO reach `pack-objects` so the timeout layer can be observed.
 #[cfg(any(test, feature = "test-support"))]
@@ -30,7 +31,7 @@ pub fn test_skip_attempt_lstat(skip: bool) {
 fn lstat_skipped() -> bool {
     #[cfg(any(test, feature = "test-support"))]
     {
-        return SKIP_ATTEMPT_LSTAT.load(std::sync::atomic::Ordering::SeqCst);
+        SKIP_ATTEMPT_LSTAT.load(std::sync::atomic::Ordering::SeqCst)
     }
     #[cfg(not(any(test, feature = "test-support")))]
     {
@@ -74,7 +75,9 @@ pub fn import_attempt(
         .worktree_path
         .as_deref()
         .map(Path::new)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "builder launch 沒有 worktree"))?;
+        .ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "builder launch 沒有 worktree")
+        })?;
     let env = context_env(&context);
     let head = match git.head_commit_with_context(worktree, &env, timeout) {
         Ok(head) => head,
@@ -238,7 +241,10 @@ fn unsafe_file_type(file_type: &fs::FileType) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileTypeExt;
-        if file_type.is_fifo() || file_type.is_socket() || file_type.is_block_device() || file_type.is_char_device()
+        if file_type.is_fifo()
+            || file_type.is_socket()
+            || file_type.is_block_device()
+            || file_type.is_char_device()
         {
             return true;
         }
@@ -510,7 +516,12 @@ mod tests {
     use thala_domain::persona::Persona;
 
     fn git(repo: &Path, args: &[&str]) -> std::process::Output {
-        let output = Command::new("git").arg("-C").arg(repo).args(args).output().unwrap();
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .output()
+            .unwrap();
         assert!(
             output.status.success(),
             "git {args:?} failed: {}",
@@ -527,7 +538,10 @@ mod tests {
         git(root, &["add", "README"]);
         git(root, &["commit", "-q", "-m", "seed"]);
         let head = String::from_utf8(git(root, &["rev-parse", "HEAD"]).stdout).unwrap();
-        (root.join(".git").join("objects"), CommitId::from(head.trim()))
+        (
+            root.join(".git").join("objects"),
+            CommitId::from(head.trim()),
+        )
     }
 
     fn seed_job(connection: &Connection) -> JobRef {
@@ -628,7 +642,11 @@ mod tests {
             .args(["add", "new.txt"])
             .output()
             .unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         let output = Command::new("git")
             .arg("-C")
             .arg(worktree)
@@ -637,7 +655,11 @@ mod tests {
             .args(["commit", "-q", "-m", "attempt"])
             .output()
             .unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         let _ = repo;
     }
 
@@ -674,10 +696,23 @@ mod tests {
         fs::create_dir(&repo).unwrap();
         let (shared, launch_commit) = init_repo(&repo);
         let worktree = directory.path().join("work");
-        git(&repo, &["worktree", "add", "--detach", worktree.to_str().unwrap(), "HEAD"]);
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                worktree.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
         let attempt = directory.path().join("attempt");
         fs::create_dir_all(attempt.join("info")).unwrap();
-        fs::write(attempt.join("info").join("alternates"), shared.display().to_string()).unwrap();
+        fs::write(
+            attempt.join("info").join("alternates"),
+            shared.display().to_string(),
+        )
+        .unwrap();
         let connection = thala_store::connection::open_in_memory().unwrap();
         let job = seed_job(&connection);
         let mut launch = launch_for(job.clone(), &worktree, &attempt, &shared);
@@ -699,7 +734,13 @@ mod tests {
         let worktree = directory.path().join("work");
         git(
             &repo,
-            &["worktree", "add", "--detach", worktree.to_str().unwrap(), "HEAD"],
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                worktree.to_str().unwrap(),
+                "HEAD",
+            ],
         );
         let attempt = directory.path().join("attempt");
         commit_in_attempt(&repo, &worktree, &attempt, &shared, "good\n");
@@ -725,7 +766,13 @@ mod tests {
         let worktree = directory.path().join("work");
         git(
             &repo,
-            &["worktree", "add", "--detach", worktree.to_str().unwrap(), "HEAD"],
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                worktree.to_str().unwrap(),
+                "HEAD",
+            ],
         );
         let attempt = directory.path().join("attempt");
         commit_in_attempt(&repo, &worktree, &attempt, &shared, "published\n");
@@ -750,11 +797,19 @@ mod tests {
         let worktree = directory.path().join("work");
         git(
             &repo,
-            &["worktree", "add", "--detach", worktree.to_str().unwrap(), "HEAD"],
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                worktree.to_str().unwrap(),
+                "HEAD",
+            ],
         );
         let attempt = directory.path().join("attempt");
         fs::create_dir_all(attempt.join("pack")).unwrap();
-        let fifo = attempt.join("pack").join("pack-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.pack");
+        let fifo = attempt
+            .join("pack")
+            .join("pack-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.pack");
         let status = Command::new("mkfifo").arg(&fifo).status().unwrap();
         assert!(status.success(), "mkfifo must create the planted pack");
         let connection = thala_store::connection::open_in_memory().unwrap();
@@ -783,13 +838,13 @@ mod tests {
             for object in fs::read_dir(entry.path()).unwrap() {
                 let object = object.unwrap();
                 if object.file_type().unwrap().is_file() {
-                    let mut permissions = fs::metadata(object.path()).unwrap().permissions();
                     #[cfg(unix)]
                     {
                         use std::os::unix::fs::PermissionsExt;
+                        let mut permissions = fs::metadata(object.path()).unwrap().permissions();
                         permissions.set_mode(0o644);
+                        fs::set_permissions(object.path(), permissions).unwrap();
                     }
-                    fs::set_permissions(object.path(), permissions).unwrap();
                     fs::write(object.path(), b"not-a-git-object").unwrap();
                     return true;
                 }
@@ -848,7 +903,13 @@ mod tests {
         let worktree = directory.path().join("work");
         git(
             &repo,
-            &["worktree", "add", "--detach", worktree.to_str().unwrap(), "HEAD"],
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                worktree.to_str().unwrap(),
+                "HEAD",
+            ],
         );
         let attempt = directory.path().join("attempt");
         commit_in_attempt(&repo, &worktree, &attempt, &shared, "isolated\n");
@@ -861,6 +922,9 @@ mod tests {
                 .chars()
                 .all(|character| character.is_ascii_hexdigit())
         });
-        assert!(loose, "the new commit's objects must land in the attempt directory");
+        assert!(
+            loose,
+            "the new commit's objects must land in the attempt directory"
+        );
     }
 }

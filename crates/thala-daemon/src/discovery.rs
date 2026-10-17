@@ -691,6 +691,10 @@ fn normalized_skill_paths_match(
 /// Prefer completed harness events that prove a read of a materialized SKILL.md over payload
 /// self-report. The bool indicates whether the observation is complete. `None` means the stream
 /// could not be observed; only a complete empty observation proves no materialized skill was read.
+///
+/// Production reads the harness log through [`mechanically_observed_skills_from_path`]. This
+/// in-memory entry exists for unit tests that already hold a bounded buffer.
+#[cfg(test)]
 pub(crate) fn mechanically_observed_skills(
     harness: HarnessKind,
     stdout: &[u8],
@@ -820,7 +824,13 @@ fn skill_observation_targets(
 ) -> Vec<(PathBuf, String, Digest)> {
     materialized_skills
         .iter()
-        .map(|(name, digest)| (skill_mount.join(name).join("SKILL.md"), name.clone(), *digest))
+        .map(|(name, digest)| {
+            (
+                skill_mount.join(name).join("SKILL.md"),
+                name.clone(),
+                *digest,
+            )
+        })
         .collect()
 }
 
@@ -887,10 +897,46 @@ fn finish_skill_observation(
     })
 }
 
+fn skill_component_suffix_match(
+    candidate: &NormalizedSkillPath,
+    target: &NormalizedSkillPath,
+) -> bool {
+    // A relative read such as `skill/SKILL.md` is the same materialized file when the
+    // absolute target ends in those components. One component (`SKILL.md`) is ambiguous.
+    if candidate.is_rooted || candidate.components.len() < 2 {
+        return false;
+    }
+    if !candidate
+        .components
+        .last()
+        .is_some_and(|name| name.eq_ignore_ascii_case("SKILL.md"))
+    {
+        return false;
+    }
+    if target.components.len() < candidate.components.len() {
+        return false;
+    }
+    let offset = target.components.len() - candidate.components.len();
+    let case_insensitive = cfg!(windows) || candidate.drive.is_some() || target.drive.is_some();
+    candidate
+        .components
+        .iter()
+        .zip(target.components[offset..].iter())
+        .all(|(candidate, target)| {
+            if case_insensitive {
+                candidate.eq_ignore_ascii_case(target)
+            } else {
+                candidate == target
+            }
+        })
+}
+
 fn skill_read_matches(candidate: &str, target: &Path) -> bool {
     let parsed_candidate = parse_normalized_skill_path(candidate);
     let parsed_target = parse_normalized_skill_path(&target.to_string_lossy());
-    if normalized_skill_paths_match(&parsed_candidate, &parsed_target) {
+    if normalized_skill_paths_match(&parsed_candidate, &parsed_target)
+        || skill_component_suffix_match(&parsed_candidate, &parsed_target)
+    {
         return true;
     }
     let Some(mount) = target.parent().and_then(|parent| parent.parent()) else {
@@ -3379,6 +3425,87 @@ mod tests {
                 "claude Read {path} with /skills"
             );
         }
+    }
+
+    #[test]
+    fn s9_6_relative_skill_read_is_not_judged_unused() {
+        let skills = vec![("periodic-skill".to_owned(), Digest::of(&"periodic"))];
+        let event = serde_json::to_vec(&serde_json::json!({
+            "type": "item.completed",
+            "item": {
+                "type": "command_execution",
+                "command": "cat periodic-skill/SKILL.md",
+                "exit_code": 0,
+                "status": "completed"
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            mechanically_observed_skills(HarnessKind::Codex, &event, Path::new("/skills"), &skills),
+            Some((skills.clone(), true))
+        );
+        let bare = serde_json::to_vec(&serde_json::json!({
+            "type": "item.completed",
+            "item": {
+                "type": "command_execution",
+                "command": "cat SKILL.md",
+                "exit_code": 0,
+                "status": "completed"
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            mechanically_observed_skills(HarnessKind::Codex, &bare, Path::new("/skills"), &skills),
+            Some((Vec::new(), true)),
+            "a bare SKILL.md name is not proof of one materialized skill"
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let log = directory.path().join("stdout.log");
+        fs::write(
+            &log,
+            br#"{"type":"item.completed","item":{"type":"command_execution","command":"cat ./periodic-skill/SKILL.md","exit_code":0,"status":"completed"}}
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            mechanically_observed_skills_from_path(
+                HarnessKind::Codex,
+                &log,
+                Path::new("/skills"),
+                &skills
+            ),
+            Some((skills, true))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn s9_6_symlink_skill_read_is_not_judged_unused() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let mount = directory.path().join("skills");
+        let skill = mount.join("periodic-skill");
+        fs::create_dir_all(&skill).unwrap();
+        fs::write(skill.join("SKILL.md"), b"# skill").unwrap();
+        let alias = directory.path().join("alias");
+        symlink(&skill, &alias).unwrap();
+        let command = format!("cat {}/SKILL.md", alias.display());
+        let event = serde_json::to_vec(&serde_json::json!({
+            "type": "item.completed",
+            "item": {
+                "type": "command_execution",
+                "command": command,
+                "exit_code": 0,
+                "status": "completed"
+            }
+        }))
+        .unwrap();
+        let skills = vec![("periodic-skill".to_owned(), Digest::of(&"periodic"))];
+        assert_eq!(
+            mechanically_observed_skills(HarnessKind::Codex, &event, &mount, &skills),
+            Some((skills, true))
+        );
     }
 
     #[cfg(unix)]

@@ -347,7 +347,10 @@ fn tick_state(context: TickContext<'_>, state: &mut ScheduleState) -> io::Result
     // Mark a real queued attempt as running so only its later completion can acknowledge the
     // deadline. Never advance last_ok on scheduling, or consume a manual request while older
     // work is still pending.
-    if (!manual || pending.is_empty()) && due.iter().any(|harness| !pending.contains(harness)) {
+    // An in-flight pass already owns `last_started_unix`. Advancing it here would let that
+    // pass's later completion match the new stamp and clear a manual request the scheduler
+    // has not consumed. A new pass is marked only when nothing is pending.
+    if pending.is_empty() && !due.is_empty() {
         thala_store::write::record_refresh_freshness(
             connection,
             RefreshKind::AgentDiscovery,

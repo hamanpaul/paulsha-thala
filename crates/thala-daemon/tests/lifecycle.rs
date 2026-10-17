@@ -334,7 +334,7 @@ fn m3_wp13_daemon_refused_discovery_keeps_previous_snapshot() {
     drop(common::launch::open_test_store(&runtime).unwrap());
 
     // First start: the healthy environment inventories the agents and persists a snapshot.
-    let previous = {
+    {
         let mut daemon = RunningDaemon(common::daemon::spawn_daemon(&runtime, &config).unwrap());
         wait_for_ready(&mut daemon.0, &runtime);
         wait_with_progress(
@@ -347,8 +347,11 @@ fn m3_wp13_daemon_refused_discovery_keeps_previous_snapshot() {
                 (found, discovery_progress(&runtime))
             },
             || discovery_wait_diagnostic(&runtime, &daemon.0),
-        )
-    };
+        );
+    }
+    // The first run may still persist a later per-harness pass while its daemon and Core wind down
+    // (m4-wp5-r15-rulings). Baseline is the last snapshot once the first run has gone quiet.
+    let previous = settled_agent_capability_snapshot(&runtime);
 
     // Second start: the discovery environment cannot be built, because the toolchain path is missing.
     config.toolchain_executables.insert(
@@ -411,6 +414,27 @@ fn m3_wp13_daemon_refused_discovery_keeps_previous_snapshot() {
 }
 
 /// Row count, newest sequence, and body of the agent_capability snapshots; `None` when unreadable.
+/// Waits until the latest agent snapshot stays unchanged for one second (bounded at 60 seconds).
+fn settled_agent_capability_snapshot(runtime: &common::TestRuntime) -> (i64, i64, String) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let mut last = latest_agent_capability_snapshot(runtime);
+    let mut stable_since = std::time::Instant::now();
+    loop {
+        thread::sleep(Duration::from_millis(100));
+        let current = latest_agent_capability_snapshot(runtime);
+        if current != last {
+            last = current;
+            stable_since = std::time::Instant::now();
+        } else if last.is_some() && stable_since.elapsed() >= Duration::from_secs(1) {
+            return last.unwrap();
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "first daemon run never settled its agent snapshot: {last:?}"
+        );
+    }
+}
+
 fn latest_agent_capability_snapshot(runtime: &common::TestRuntime) -> Option<(i64, i64, String)> {
     let connection = thala_store::connection::open_path(Path::new(&runtime.paths.state_db)).ok()?;
     let count: i64 = connection

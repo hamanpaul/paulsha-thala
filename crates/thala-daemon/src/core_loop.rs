@@ -95,8 +95,14 @@ pub fn run_core(
     };
     write_json_atomic(state_dir.join("core-runtime.json"), &identity)?;
 
-    let skills = scan_skills(&connection, &config, unix_now())?;
-    insert_skill_snapshot(&connection, skills, unix_now())?;
+    match scan_skills(&connection, &config, unix_now()) {
+        Ok(skills) => insert_skill_snapshot(&connection, skills, unix_now())?,
+        Err(error) => {
+            // A completed snapshot already in SQLite remains the launch authority. An interrupted
+            // host generation must not prevent Core from restarting and using that snapshot.
+            eprintln!("SkillGenerationIncomplete: {error}");
+        }
+    }
     run_loop(config, runtime_instance_id, isolation, connection, git)
 }
 
@@ -136,6 +142,7 @@ fn run_loop(
         {
             eprintln!("Core discovery scheduling failed: {error}");
         }
+        periodic_skill_scan::tick(&connection, &config, unix_now())?;
         let tick = run_tick(
             &connection,
             &config,
@@ -266,70 +273,12 @@ fn service_due_discoveries(
         work.completed.clear();
     }
 
-    let (records, quotas) =
-        thala_store::facts::load_runtime_agent_observations(connection).map_err(store_error)?;
-    for harness in crate::discovery::rediscovery_due(&records, &quotas, now_unix) {
-        if work.pending.contains_key(&harness) {
-            continue;
-        }
-        let deadlines = due_rediscovery_deadlines(&records, &quotas, harness, now_unix);
-        if deadlines.is_empty()
-            || deadlines.iter().all(|deadline| {
-                work.serviced_deadlines
-                    .get(&harness)
-                    .is_some_and(|serviced| serviced.contains(deadline))
-            })
-        {
-            continue;
-        }
-        let Some(table) = config
-            .harness_tables
-            .iter()
-            .find(|table| table.harness == harness)
-        else {
-            continue;
-        };
-        let receiver = crate::discovery::queue_discovery(
-            vec![table.clone()],
-            config.harness_executables.clone(),
-            config.inherited_env.clone(),
-            config.paths.credential_source_home.clone(),
-            config.paths.state_dir.clone(),
-            config.toolchain_executables.clone(),
-            config.discovery_concurrency,
-        );
-        work.pending.insert(harness, receiver);
-        work.pending_deadlines.insert(harness, deadlines);
-    }
+    // The daemon owns every secret-bearing rediscovery request.  Core retains the completion
+    // drain for an in-flight legacy request, but it must neither read the credential source nor
+    // launch a harness under its own UID. `schedule::tick` reads persisted freshness and queues
+    // the bounded daemon discovery worker with the tmpfs cache and discovery UID.
+    let _ = (config, now_unix);
     Ok(())
-}
-
-fn due_rediscovery_deadlines(
-    discoveries: &[DiscoveryRecord],
-    quotas: &[thala_domain::resource::SubscriptionAvailability],
-    harness: HarnessKind,
-    now_unix: u64,
-) -> BTreeSet<u64> {
-    let mut deadlines = discoveries
-        .iter()
-        .filter(|record| record.harness == harness && record.login == LoginState::LoggedOut)
-        .filter_map(|record| record.login_failure_valid_until_unix)
-        .filter(|deadline| *deadline <= now_unix)
-        .collect::<BTreeSet<_>>();
-    for quota in quotas {
-        let is_failure = quota.rate_limited_retry_after_secs.is_some()
-            || quota.five_hour_exhausted
-            || matches!(quota.weekly_remaining_pct, Some(pct) if pct < 10);
-        if is_failure && quota.agent_model.harness == harness_name(harness) {
-            if let Some(deadline) = quota
-                .valid_until_unix
-                .filter(|deadline| *deadline <= now_unix)
-            {
-                deadlines.insert(deadline);
-            }
-        }
-    }
-    deadlines
 }
 
 fn persist_core_discovery(
@@ -353,14 +302,21 @@ fn persist_core_discovery(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    thala_store::write::insert_snapshot_if_changed(
+    thala_store::write::persist_discovery_batch(
         connection,
-        SnapshotKind::AgentCapability,
-        SnapshotBody::AgentCapability {
+        &SnapshotBody::AgentCapability {
             available,
             discovered,
         },
+        None,
         now_unix,
+    )
+    .map_err(store_error)?;
+    thala_store::write::record_refresh_freshness(
+        connection,
+        thala_domain::release::RefreshKind::AgentDiscovery,
+        now_unix,
+        None,
     )
     .map_err(store_error)?;
     Ok(())
@@ -670,35 +626,47 @@ fn process_claim(
     };
 
     if has_ready_action(&step) {
-        let fresh = scan_skills(connection, config, now)?;
-        let prior = facts
-            .snapshots
-            .get(&SnapshotKind::SkillList)
-            .and_then(|snapshot| match &snapshot.body {
-                SnapshotBody::SkillList(list) => Some(list.list_digest()),
-                _ => None,
-            });
-        if prior != Some(fresh.list_digest()) {
-            insert_skill_snapshot(connection, fresh, now)?;
-            facts = match load_claim_facts_for_tick(
-                connection,
-                claim,
-                runtime_instance_id,
-                now,
-                config,
-            ) {
-                Ok(facts) => facts,
-                Err(error) => {
-                    persist_facts_unavailable_view(connection, claim, now, &error)?;
-                    return Ok(());
+        match scan_skills(connection, config, now) {
+            Ok(fresh) => {
+                let prior = facts
+                    .snapshots
+                    .get(&SnapshotKind::SkillList)
+                    .and_then(|snapshot| match &snapshot.body {
+                        SnapshotBody::SkillList(list) => Some(list.list_digest()),
+                        _ => None,
+                    });
+                if prior != Some(fresh.list_digest()) {
+                    insert_skill_snapshot(connection, fresh, now)?;
+                    facts = match load_claim_facts_for_tick(
+                        connection,
+                        claim,
+                        runtime_instance_id,
+                        now,
+                        config,
+                    ) {
+                        Ok(facts) => facts,
+                        Err(error) => {
+                            persist_facts_unavailable_view(connection, claim, now, &error)?;
+                            return Ok(());
+                        }
+                    };
+                    derivation = derive_core_step_with_gate(
+                        Some(connection),
+                        &facts,
+                        git,
+                        &config.harness_tables,
+                    );
+                    let Derivation::Continue(updated) = derivation else {
+                        return Ok(());
+                    };
+                    step = updated;
                 }
-            };
-            derivation =
-                derive_core_step_with_gate(Some(connection), &facts, git, &config.harness_tables);
-            let Derivation::Continue(updated) = derivation else {
-                return Ok(());
-            };
-            step = updated;
+            }
+            Err(error) => {
+                // Keep the already-pinned, completed list: a half-published generation cannot
+                // turn a valid ReadyJob into a Core failure or a different skill snapshot.
+                eprintln!("SkillGenerationIncomplete: {error}");
+            }
         }
     }
 
@@ -7394,6 +7362,42 @@ mod cleanup {
 
     fn store_error(error: impl std::fmt::Display) -> io::Error {
         io::Error::other(error.to_string())
+    }
+}
+
+mod periodic_skill_scan {
+    use std::sync::{Mutex, OnceLock};
+
+    use thala_store::connection::Connection;
+
+    use crate::config::DaemonConfig;
+
+    static LAST_SCAN_UNIX: OnceLock<Mutex<Option<u64>>> = OnceLock::new();
+
+    pub(super) fn tick(
+        connection: &Connection,
+        config: &DaemonConfig,
+        now: u64,
+    ) -> std::io::Result<()> {
+        let state = LAST_SCAN_UNIX.get_or_init(|| Mutex::new(None));
+        let mut last = state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if last.is_some_and(|previous| {
+            now.saturating_sub(previous) < config.skill_scan_interval_secs.max(1)
+        }) {
+            return Ok(());
+        }
+        *last = Some(now);
+        match super::scan_skills(connection, config, now) {
+            Ok(snapshot) => super::insert_skill_snapshot(connection, snapshot, now),
+            Err(error) => {
+                // Doctor is file-backed by the daemon; this Core-side diagnostic carries no new
+                // durable field and leaves the previous completed generation in force.
+                eprintln!("SkillGenerationIncomplete: {error}");
+                Ok(())
+            }
+        }
     }
 }
 

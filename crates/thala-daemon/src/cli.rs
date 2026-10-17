@@ -5,11 +5,10 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::config::{load_config, resolve_harness_executables, DaemonConfig};
+use crate::config::{load_config, DaemonConfig};
 use clap::{Args, Parser, Subcommand};
 use rusqlite::OptionalExtension;
-use thala_domain::agent::{DiscoveryRecord, HarnessKind, LoginState};
-use thala_domain::authorization::{AgentModel, Authorization};
+use thala_domain::authorization::Authorization;
 use thala_domain::budget::{BudgetOwner, BudgetScope};
 use thala_domain::decision::{decision_for_answer, AnswerRecord, AnswerRequest, DecisionOrigin};
 use thala_domain::forge::{ForgeObjectKey, ForgeRefreshIntent, ForgeRefreshReason};
@@ -22,7 +21,6 @@ use thala_domain::projection::{
     DoctorEntry, DoctorKind, DoctorView, MonitorError, MonitorProtocolVersion, MonitorQuery,
     MonitorReply, MonitorRequest, StatusView, SubmitRecord,
 };
-use thala_domain::resource::SubscriptionAvailability;
 use thala_domain::skill::SkillListSnapshot;
 use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
 use thala_domain::workflow::{Workflow, WorkflowKind};
@@ -1091,22 +1089,100 @@ fn refresh_agent_snapshots(
     connection: &mut Connection,
     environment: &BTreeMap<String, String>,
 ) -> Result<usize, CliError> {
-    let tables = config.harness_tables.clone();
-    if tables.is_empty() {
+    use std::time::{Duration, Instant};
+    use thala_domain::release::RefreshKind;
+
+    if config.harness_tables.is_empty() {
         return Err(CliError::Input("設定檔沒有 agent command table"));
     }
+    if config.deployment == crate::config::DeploymentKind::Local {
+        return refresh_local_agent_snapshots(config, connection, environment);
+    }
+    let requested_unix = unix_now();
+    thala_store::write::record_refresh_freshness(
+        connection,
+        RefreshKind::AgentDiscovery,
+        requested_unix,
+        Some("manual agent refresh requested"),
+    )
+    .map_err(|_| CliError::Store)?;
+    let fail = |detail: String| {
+        let _ = record_discovery_unavailable(config, &detail);
+        CliError::DiscoveryUnavailable { detail }
+    };
+    if !Path::new(&config.paths.state_dir)
+        .join("daemon-ready.json")
+        .is_file()
+    {
+        return Err(fail("daemon 未就緒，無法執行 agent 刷新".into()));
+    }
+    let commands = config
+        .harness_tables
+        .iter()
+        .map(|table| table.commands.len() as u64)
+        .sum::<u64>();
+    let deadline =
+        Instant::now() + Duration::from_secs(commands.saturating_mul(10).saturating_add(5));
+    loop {
+        let freshness =
+            thala_store::facts::load_refresh_freshness(connection).map_err(|_| CliError::Store)?;
+        if let Some(record) = freshness
+            .iter()
+            .find(|record| record.kind == RefreshKind::AgentDiscovery)
+        {
+            match record.last_error.as_deref() {
+                None if record
+                    .last_ok_unix
+                    .is_some_and(|last_ok| last_ok >= requested_unix) =>
+                {
+                    return Ok(config
+                        .harness_tables
+                        .iter()
+                        .map(|table| table.harness)
+                        .collect::<BTreeSet<_>>()
+                        .len())
+                }
+                Some("manual agent refresh requested" | "agent discovery running") => {}
+                Some(error) => return Err(fail(error.to_owned())),
+                None => {}
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(fail("等待 daemon 刷新 agent 逾時".into()));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Local refresh retains the M3 CLI path; container credentials remain daemon-owned.
+fn refresh_local_agent_snapshots(
+    config: &DaemonConfig,
+    connection: &Connection,
+    environment: &BTreeMap<String, String>,
+) -> Result<usize, CliError> {
+    use thala_domain::agent::{DiscoveryRecord, HarnessKind, LoginState};
+    use thala_domain::authorization::AgentModel;
+
+    let harness_name = |harness| match harness {
+        HarnessKind::Codex => "codex",
+        HarnessKind::Claude => "claude",
+        HarnessKind::Agy => "agy",
+        HarnessKind::Pi => "pi",
+    };
+
+    let tables = config.harness_tables.clone();
     let executables = if tables
         .iter()
         .all(|table| config.harness_executables.contains_key(&table.harness))
     {
         config.harness_executables.clone()
     } else {
-        let mut resolved =
-            resolve_harness_executables(&tables, environment).map_err(|_| CliError::Io)?;
+        let mut resolved = crate::config::resolve_harness_executables(&tables, environment)
+            .map_err(|_| CliError::Io)?;
         resolved.extend(config.harness_executables.clone());
         resolved
     };
-    let receiver = match crate::discovery::try_queue_discovery(
+    let receiver = crate::discovery::try_queue_discovery(
         tables.clone(),
         executables,
         config.inherited_env.clone(),
@@ -1114,15 +1190,11 @@ fn refresh_agent_snapshots(
         config.paths.state_dir.clone(),
         config.toolchain_executables.clone(),
         config.discovery_concurrency,
-    ) {
-        Ok(receiver) => receiver,
-        Err(detail) => {
-            // Refuse before persisting: the previous snapshot stays, and no empty observation is
-            // written in its place. The doctor entry is best effort; the refusal is the error.
-            let _ = record_discovery_unavailable(config, &detail);
-            return Err(CliError::DiscoveryUnavailable { detail });
-        }
-    };
+    )
+    .map_err(|detail| {
+        let _ = record_discovery_unavailable(config, &detail);
+        CliError::DiscoveryUnavailable { detail }
+    })?;
     let expected = tables
         .iter()
         .map(|table| table.harness)
@@ -1130,14 +1202,57 @@ fn refresh_agent_snapshots(
         .len();
     let mut fresh = BTreeMap::<HarnessKind, DiscoveryRecord>::new();
     while fresh.len() < expected {
-        match receiver.recv() {
-            Ok(record) => {
-                fresh.insert(record.harness, record);
-            }
-            Err(_) => return Err(CliError::Io),
+        let record = receiver.recv().map_err(|_| CliError::Io)?;
+        fresh.insert(record.harness, record);
+    }
+    let now = unix_now();
+    let (previous, quotas) = thala_store::facts::load_runtime_agent_observations(connection)
+        .map_err(|_| CliError::Store)?;
+    let merged = fresh
+        .into_iter()
+        .map(|(harness, record)| {
+            let previous = previous.iter().find(|record| record.harness == harness);
+            (
+                harness,
+                thala_domain::agent::merge_discovery(previous, record, now),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    let available = merged
+        .values()
+        .filter(|record| record.cli_present && record.login != LoginState::LoggedOut)
+        .flat_map(|record| {
+            record.available_models.iter().map(|model| AgentModel {
+                harness: harness_name(record.harness).to_owned(),
+                model: model.clone(),
+            })
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let body = SnapshotBody::AgentCapability {
+        available,
+        discovered: merged.values().cloned().collect(),
+    };
+    thala_store::write::persist_discovery_batch(connection, &body, None, now)
+        .map_err(|_| CliError::Store)?;
+    for quota in quotas {
+        let Some(discovery) = merged
+            .values()
+            .find(|record| harness_name(record.harness) == quota.agent_model.harness)
+        else {
+            continue;
+        };
+        if let Some(updated) = thala_domain::agent::merge_quota_observation(
+            Some(&quota),
+            Some(quota.clone()),
+            discovery,
+            now,
+        ) {
+            thala_store::write::persist_discovery_batch(connection, &body, Some(&updated), now)
+                .map_err(|_| CliError::Store)?;
         }
     }
-    persist_discovery_snapshots(connection, fresh)?;
     Ok(expected)
 }
 
@@ -1159,129 +1274,6 @@ fn record_discovery_unavailable(config: &DaemonConfig, detail: &str) -> Result<(
         entries.push(entry);
     }
     crate::envelope_io::write_json_atomic(&path, &entries).map_err(|_| CliError::Io)
-}
-
-fn persist_discovery_snapshots(
-    connection: &Connection,
-    fresh: BTreeMap<HarnessKind, DiscoveryRecord>,
-) -> Result<(), CliError> {
-    let now = unix_now();
-    let previous = latest_discoveries(connection)?;
-    let merged = fresh
-        .into_iter()
-        .map(|(harness, record)| {
-            (
-                harness,
-                thala_domain::agent::merge_discovery(previous.get(&harness), record, now),
-            )
-        })
-        .collect::<BTreeMap<_, _>>();
-    let records = merged.values().cloned().collect::<Vec<_>>();
-    let available = records
-        .iter()
-        .filter(|record| record.cli_present && record.login != LoginState::LoggedOut)
-        .flat_map(|record| {
-            record.available_models.iter().map(|model| AgentModel {
-                harness: harness_name(record.harness).to_owned(),
-                model: model.clone(),
-            })
-        })
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    thala_store::write::insert_snapshot_if_changed(
-        connection,
-        SnapshotKind::AgentCapability,
-        SnapshotBody::AgentCapability {
-            available,
-            discovered: records,
-        },
-        now,
-    )
-    .map_err(|_| CliError::Store)?;
-
-    for mut quota in latest_quotas(connection)?.into_values() {
-        let Some(harness) = parse_harness(&quota.agent_model.harness) else {
-            continue;
-        };
-        let Some(discovery) = merged.get(&harness) else {
-            continue;
-        };
-        if let Some(updated) = thala_domain::agent::merge_quota_observation(
-            Some(&quota),
-            Some(quota.clone()),
-            discovery,
-            now,
-        ) {
-            quota = updated;
-            thala_store::write::insert_snapshot_if_changed(
-                connection,
-                SnapshotKind::Quota,
-                SnapshotBody::Quota(quota),
-                now,
-            )
-            .map_err(|_| CliError::Store)?;
-        }
-    }
-    Ok(())
-}
-
-fn latest_discoveries(
-    connection: &Connection,
-) -> Result<BTreeMap<HarnessKind, DiscoveryRecord>, CliError> {
-    let id = connection
-        .query_row(
-            "SELECT s.snapshot_id FROM snapshots s WHERE s.kind = 'agent_capability'
-             AND NOT EXISTS (SELECT 1 FROM isolated_snapshots i WHERE i.snapshot_id = s.snapshot_id)
-             ORDER BY s.observed_seq DESC, s.snapshot_id DESC LIMIT 1",
-            [],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()
-        .map_err(|_| CliError::Store)?;
-    let Some(id) = id else {
-        return Ok(BTreeMap::new());
-    };
-    let snapshot =
-        thala_store::facts::load_snapshot(connection, &thala_domain::ids::SnapshotId::from(id))
-            .map_err(|_| CliError::Store)?;
-    match snapshot.body {
-        SnapshotBody::AgentCapability { discovered, .. } => Ok(discovered
-            .into_iter()
-            .map(|record| (record.harness, record))
-            .collect()),
-        _ => Err(CliError::Store),
-    }
-}
-
-fn latest_quotas(
-    connection: &Connection,
-) -> Result<BTreeMap<(String, AgentModel), SubscriptionAvailability>, CliError> {
-    let mut statement = connection
-        .prepare(
-            "SELECT s.snapshot_id FROM snapshots s WHERE s.kind = 'quota'
-             AND NOT EXISTS (SELECT 1 FROM isolated_snapshots i WHERE i.snapshot_id = s.snapshot_id)
-             ORDER BY s.observed_seq, s.snapshot_id",
-        )
-        .map_err(|_| CliError::Store)?;
-    let ids = statement
-        .query_map([], |row| row.get::<_, String>(0))
-        .map_err(|_| CliError::Store)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| CliError::Store)?;
-    let mut quotas = BTreeMap::new();
-    for id in ids {
-        let snapshot =
-            thala_store::facts::load_snapshot(connection, &thala_domain::ids::SnapshotId::from(id))
-                .map_err(|_| CliError::Store)?;
-        if let SnapshotBody::Quota(quota) = snapshot.body {
-            quotas.insert(
-                (quota.subscription.clone(), quota.agent_model.clone()),
-                quota,
-            );
-        }
-    }
-    Ok(quotas)
 }
 
 fn refresh_skill_snapshot(
@@ -1327,25 +1319,6 @@ fn request_manual_forge_refresh(connection: &Connection) -> Result<usize, CliErr
     )
     .map(usize::from)
     .map_err(map_business_write_error)
-}
-
-fn harness_name(harness: HarnessKind) -> &'static str {
-    match harness {
-        HarnessKind::Codex => "codex",
-        HarnessKind::Claude => "claude",
-        HarnessKind::Agy => "agy",
-        HarnessKind::Pi => "pi",
-    }
-}
-
-fn parse_harness(value: &str) -> Option<HarnessKind> {
-    match value {
-        "codex" => Some(HarnessKind::Codex),
-        "claude" => Some(HarnessKind::Claude),
-        "agy" => Some(HarnessKind::Agy),
-        "pi" => Some(HarnessKind::Pi),
-        _ => None,
-    }
 }
 
 fn render_status_text(status: &StatusView) -> String {
@@ -1609,6 +1582,88 @@ fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_secs())
+}
+
+#[cfg(test)]
+mod wp5_refresh_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+    use thala_domain::release::RefreshKind;
+
+    #[test]
+    fn s11_12_manual_refresh_does_not_accept_an_older_success() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let paths = crate::config::runtime_paths_from(root, root);
+        fs::create_dir_all(&paths.state_dir).unwrap();
+        fs::write(Path::new(&paths.state_dir).join("daemon-ready.json"), b"{}").unwrap();
+        let table = crate::agents::load_harness_command_table(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/harness/codex.json"
+        ))
+        .unwrap();
+        let config: DaemonConfig = serde_json::from_value(serde_json::json!({
+            "paths": paths, "repo_dir": root, "harness_tables": [table], "deployment": "container",
+            "persona_uids": {}, "core_uid": null, "same_uid_execution_enabled": false,
+            "discovery_concurrency": 2, "launch_quota_max_age_secs": 3600,
+            "job_timeout_secs": {}, "gate_timeout_secs": 60, "straggler_grace_secs": 1,
+            "kill_grace_secs": 1, "retention_secs": 3600, "tick_interval_ms": 10,
+            "worktree_capacity": 2, "job_git_identity": ["Test", "test@example.invalid"],
+            "powershell_bin": "pwsh", "inherited_env": {}, "toolchain_executables": {}
+        }))
+        .unwrap();
+        let writer = thala_store::connection::open_path(Path::new(&config.paths.state_db)).unwrap();
+        let mut cli =
+            thala_store::connection::open_path(Path::new(&config.paths.state_db)).unwrap();
+        let (done, result) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let refreshed = refresh_agent_snapshots(&config, &mut cli, &BTreeMap::new());
+            done.send(refreshed).unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if thala_store::facts::load_refresh_freshness(&writer)
+                .unwrap()
+                .iter()
+                .any(|row| {
+                    row.kind == RefreshKind::AgentDiscovery
+                        && row.last_error.as_deref() == Some("manual agent refresh requested")
+                })
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "CLI did not request refresh");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Reproduce an old discovery completing after the request has been published.
+        thala_store::write::record_refresh_freshness(
+            &writer,
+            RefreshKind::AgentDiscovery,
+            100,
+            None,
+        )
+        .unwrap();
+        let early = result.recv_timeout(Duration::from_millis(150));
+        let accepted_old = early.is_ok();
+        // Always release/join the CLI before asserting so a failed fixture leaves no background work.
+        thala_store::write::record_refresh_freshness(
+            &writer,
+            RefreshKind::AgentDiscovery,
+            unix_now(),
+            None,
+        )
+        .unwrap();
+        let refreshed = match early {
+            Ok(result) => result,
+            Err(_) => result.recv_timeout(Duration::from_secs(3)).unwrap(),
+        };
+        worker.join().unwrap();
+        assert!(
+            !accepted_old,
+            "CLI acknowledged a success older than this request"
+        );
+        assert_eq!(refreshed.unwrap(), 1);
+    }
 }
 
 #[cfg(test)]

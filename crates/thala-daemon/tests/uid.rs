@@ -2153,6 +2153,12 @@ print(shm)
                 .insert(UidPoolKind::Builder, vec![(24100, 24100)]);
             let mut next_facts =
                 thala_testkit::builders::ClaimFactsBuilder::new("wp8-next").build();
+            // Keep the adopted plan valid against this fixture repo so Core's next Ready job is
+            // the Builder stage, rather than the Planner stage for stale gate sources.
+            next_facts
+                .gate_sources
+                .values_mut()
+                .for_each(|source| *source = head.clone());
             let next_discovery = DiscoveryRecord {
                 harness: HarnessKind::Codex,
                 cli_present: true,

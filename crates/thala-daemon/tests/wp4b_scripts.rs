@@ -6,9 +6,6 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::PathBuf;
 use std::process::Command;
 
-const LAUNCH_HALF: &str = "半邊：待 WP8";
-const DOC13_HALF: &str = "半邊：待 WP13";
-
 const DOCKER_STUB: &str = r#"#!/usr/bin/env bash
 printf '%s\n' "$*" >> "${DOCKER_LOG:?}"
 sub="${1:-}"
@@ -34,6 +31,7 @@ case "$sub" in
     printf '%s\n' 'log line'
     ;;
   stop)
+    printf '%s\n' thala-runtime
     if [[ "${DOCKER_STOP_FAIL:-}" == 1 ]]; then
       exit 1
     fi
@@ -105,6 +103,9 @@ case "$sub" in
     fi
     ;;
   exec)
+    if [[ "${DOCKER_EXEC_DOCKER_FAIL:-}" == 1 ]]; then exit 1; fi
+    # The candidate shell reports command status in 100..105, distinct from Docker failure.
+    trap 'code=$?; trap - EXIT; exit $((100 + code))' EXIT
     args=()
     seen=0
     for arg in "$@"; do
@@ -554,10 +555,7 @@ fn s17c_ctl_down_opens_drain_before_check_no_launch_race() {
     let status = down.log.find("drain status --json").unwrap();
     let stop = down.log.find("stop -t 60").unwrap();
     assert!(open < status && status < stop, "{}", down.log);
-    assert!(
-        LAUNCH_HALF.contains("WP8"),
-        "{LAUNCH_HALF}：容器內 launch 次數由編排者在 WP8 後實跑"
-    );
+    // 容器內 launch 次數由編排者在 WP8 後實跑；真實驗收在 docker/tests/wp4b-container.py。
 
     let failed = run(
         &[("DOCKER_CONTAINER_EXISTS", "1"), ("DOCKER_STOP_FAIL", "1")],
@@ -657,10 +655,7 @@ fn s17c_ctl_sync_creds_updates_visible_without_replacing_mounted_dir() {
         !counter.join("marker").exists(),
         "反例 rm+mkdir 會丟掉父目錄裡的標記"
     );
-    assert!(
-        LAUNCH_HALF.contains("WP8"),
-        "{LAUNCH_HALF}：容器內 credential_poll 可見性由編排者實跑"
-    );
+    // 容器內 credential_poll 可見性已啟用，需編排者實跑；真實驗收在 docker/tests/wp4b-container.py。
 }
 
 // F-CTL7 (b) 的 host 半邊：active job 讓 down 拒絕並還原 gate。(a) 的 begin_launch 半邊待 WP8。
@@ -680,10 +675,7 @@ fn s17c_ctl_down_races_in_flight_launch_past_gate_precheck() {
     assert_verdict(&busy, 3, "REFUSED");
     assert!(busy.log.contains("drain --reopen --reason down"));
     assert!(!busy.log.contains("stop -t 60"));
-    assert!(
-        LAUNCH_HALF.contains("WP8"),
-        "{LAUNCH_HALF}：begin_launch 重檢由 WP8 合併後的容器實跑覆蓋"
-    );
+    // begin_launch 重檢由 WP8 合併後的容器實跑覆蓋；真實驗收在 docker/tests/wp4b-container.py。
 }
 
 // F-DOC7：doctor 輸出加上 host df 與路徑可用量。critical_pauses_launch 半邊待 WP13。
@@ -711,10 +703,7 @@ fn s17f_5_ctl_doctor_adds_host_complement() {
         doctor.stdout
     );
     assert!(doctor.stdout.contains("avail=1"), "{}", doctor.stdout);
-    assert!(
-        DOC13_HALF.contains("WP13"),
-        "{DOC13_HALF}：critical_pauses_launch=false 不在本包"
-    );
+    // critical_pauses_launch=false 不在本包；真實驗收在 docker/tests/wp4b-container.py。
 }
 
 // F-DOC9：低於門檻拒絕並開 HostDiskLow；回到門檻加滯後只關該 gate。launch 暫停半邊待 WP8。
@@ -768,5 +757,21 @@ fn s17f_5_host_disk_guard_opens_and_closes_host_disk_gate() {
         "不得對 Drain 送 reopen：{}",
         recovered.log
     );
-    assert!(LAUNCH_HALF.contains("WP8"));
+    // launch 半邊由 WP8_READY=1 的容器案例驗證，不以字串斷言計通過。
+}
+
+#[test]
+fn wp4b_bash_regressions() {
+    let output = Command::new("bash")
+        .arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docker/tests/wp4b-host.sh"))
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

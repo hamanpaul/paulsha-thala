@@ -22,6 +22,25 @@ thala_ctl_require() {
   fi
 }
 
+# 掛載根與目的地父目錄一次建立；逐元件檢查，不能穿過 symlink。
+thala_ctl_stable_dir() {
+  local path="$1" mode="${2:-0755}" current="/" part
+  [[ "$path" == /* ]] || thala_ctl_usage "host 路徑必須為絕對路徑"
+  local -a parts
+  IFS=/ read -r -a parts <<< "$path"
+  for part in "${parts[@]}"; do
+    [[ -n "$part" ]] || continue
+    [[ "$part" != . && "$part" != .. ]] || thala_ctl_refused "host 路徑含相對元件"
+    current="${current%/}/$part"
+    [[ ! -L "$current" ]] || thala_ctl_refused "穩定父目錄是 symlink"
+    if [[ -e "$current" ]]; then
+      [[ -d "$current" ]] || thala_ctl_refused "穩定父目錄不是目錄"
+    else
+      mkdir -m "$mode" -- "$current" || thala_ctl_failed "無法建立穩定父目錄"
+    fi
+  done
+}
+
 thala_ctl_volumes() {
   printf '%s\n' thala-state thala-git thala-claim thala-releases
 }
@@ -30,7 +49,7 @@ thala_ctl_run_args() {
   local pids="${THALA_PIDS_LIMIT:-4096}"
   THALA_CTL_RUN_ARGS=(
     --read-only
-    --tmpfs /run/thala:rw,nosuid,nodev,mode=1777
+    --tmpfs /run/thala:rw,nosuid,nodev,mode=0755
     --tmpfs /tmp:rw,nosuid,nodev,exec,mode=1777
     --cap-drop=ALL
     --cap-add=DAC_OVERRIDE
@@ -41,7 +60,6 @@ thala_ctl_run_args() {
     --cap-add=KILL
     --security-opt no-new-privileges
     --pids-limit "$pids"
-    --restart unless-stopped
     --log-driver json-file
     --log-opt max-size=50m
     --log-opt max-file=5
@@ -61,7 +79,7 @@ thala_ctl_mount_args() {
     --mount "type=volume,src=thala-git,dst=/git"
     --mount "type=volume,src=thala-claim,dst=/claim"
     --mount "type=volume,src=thala-releases,dst=/releases"
-    --mount "type=bind,src=${THALA_HOST_ROOT}/skills,dst=/skills"
+    --mount "type=bind,src=${THALA_HOST_ROOT}/skills,dst=/skills,readonly"
     --mount "type=bind,src=${THALA_HOST_ROOT}/creds,dst=/run/thala-cred-src,readonly"
     --mount "type=bind,src=${THALA_HOST_ROOT}/config,dst=/etc/thala,readonly"
   )
@@ -74,23 +92,40 @@ thala_ctl_container_running() {
 }
 
 thala_ctl_exec_raw() {
-  thala_ctl_require THALA_CONTAINER
-  docker exec --user thala-core -e THALA_CONFIG=/etc/thala/daemon.json "$THALA_CONTAINER" thala "$@"
+  thala_ctl_exec_user thala-core "$@"
 }
 
-# 容器內退出碼 1、2、3、5 原樣傳出；docker 自身失敗（>=125）才是 4。成功時 stdout 以 OK 起行。
+# 保留 100～105 作為命令已執行的收據；Docker 自身的退出 1 不會被誤認成 health=1。
+thala_ctl_exec_user() {
+  local user="$1" status=0
+  shift
+  docker exec --user "$user" "$THALA_CONTAINER" sh -c '
+    if [ -f /etc/thala/daemon.json ]; then
+      THALA_CONFIG=/etc/thala/daemon.json
+    else
+      THALA_CONFIG=/opt/thala/daemon.default.json
+    fi
+    export THALA_CONFIG
+    "$@"
+    status=$?
+    case "$status" in 0|1|2|3|4|5) exit $((100 + status));; *) exit 106;; esac
+  ' thala-ctl thala "$@" || status=$?
+  if (( status >= 100 && status <= 105 )); then
+    return "$((status - 100))"
+  fi
+  return 4
+}
+
 thala_ctl_exec_mapped() {
   local out="" status=0
-  out="$(thala_ctl_exec_raw "$@")" || status=$?
-  if (( status >= 125 )); then
-    printf 'FAILED docker exec 失敗\n'
-    return 4
-  fi
+  out="$(thala_ctl_exec_raw "$@" 2>&1)" || status=$?
+  # health 的 1／2 只在 health 路徑保留；一般容器內失敗一律退出 4。
+  if (( status == 1 )); then status=4; fi
   case "$status" in
-    0) printf 'OK\n%s\n' "$out" ;;
-    3) printf 'REFUSED\n%s\n' "$out" ;;
-    5) printf 'FAILED\n%s\n' "$out" ;;
-    *) printf 'FAILED\n%s\n' "$out" ;;
+    0) printf 'OK thala 命令完成\n%s\n' "$out" ;;
+    3) printf 'REFUSED thala 命令拒絕\n%s\n' "$out" ;;
+    5) printf 'FAILED 容器內命令等待逾時\n%s\n' "$out" ;;
+    *) printf 'FAILED thala 或 Docker 命令失敗\n%s\n' "$out" ;;
   esac
   return "$status"
 }
@@ -102,8 +137,17 @@ if ! declare -F thala_disk_free_bytes >/dev/null 2>&1; then
 fi
 
 thala_ctl_gib_bytes() {
-  local gib="$1"
-  echo $((gib * 1024 * 1024 * 1024))
+  python3 - "$1" <<'PY'
+from decimal import Decimal, InvalidOperation
+import sys
+try:
+    value = Decimal(sys.argv[1])
+    if not value.is_finite() or value < 0:
+        raise ValueError()
+    print(int(value * 1024**3))
+except (InvalidOperation, ValueError):
+    raise SystemExit(2)
+PY
 }
 
 thala_ctl_disk_paths() {

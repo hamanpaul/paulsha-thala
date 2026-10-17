@@ -25,18 +25,16 @@ thala_ctl_exec_root() {
     thala_ctl_refused "不在 exec-root 白名單"
   fi
   local out="" status=0
-  out="$(docker exec --user root -e THALA_CONFIG=/etc/thala/daemon.json "$THALA_CONTAINER" thala "$@")" || status=$?
-  if (( status >= 125 )); then
-    thala_ctl_failed "docker exec 失敗"
-  fi
+  out="$(thala_ctl_exec_user root "$@" 2>&1)" || status=$?
   if (( status == 0 )); then
-    printf 'OK\n%s\n' "$out"
+    printf 'OK thala 命令完成\n%s\n' "$out"
     return 0
   fi
   if (( status == 3 )); then
-    printf 'REFUSED\n%s\n' "$out"
+    printf 'REFUSED thala 命令拒絕\n%s\n' "$out"
     exit 3
   fi
-  printf 'FAILED\n%s\n' "$out"
-  exit "$status"
+  printf 'FAILED thala 或 Docker 命令失敗\n%s\n' "$out"
+  if (( status == 2 || status == 5 )); then exit "$status"; fi
+  exit 4
 }

@@ -25,7 +25,7 @@ WORKDIR /workspace
 COPY . .
 RUN THALA_BUILD_SOURCE_TREE="$THALA_BUILD_SOURCE_TREE" cargo build --release --locked \
       -p thala-init --bin thala-init \
-      -p thala-daemon --bin thala-daemon --bin thala-core --bin thala
+      -p thala-daemon --bin thala-daemon --bin thala-core --bin thala --bin thala-installer
 
 # This stage is deliberately separate: its test-support binaries never enter
 # prod or ci-release. ci-release only copies the fake harness executable.
@@ -36,7 +36,7 @@ COPY . .
 ENV CARGO_TARGET_DIR=/workspace/target/test-support
 RUN THALA_BUILD_SOURCE_TREE="$THALA_BUILD_SOURCE_TREE" cargo build --release --locked \
       -p thala-daemon --features test-support \
-      --bin thala-daemon --bin thala-core --bin thala --bin thala-fake-harness
+      --bin thala-daemon --bin thala-core --bin thala --bin thala-installer --bin thala-fake-harness
 
 FROM ubuntu:${UBUNTU_VERSION}@${UBUNTU_DIGEST} AS runtime-base
 ARG UBUNTU_SNAPSHOT
@@ -152,6 +152,9 @@ RUN set -eux; \
     chmod 0555 /usr/share/thala/ci-fake-gh; \
     chmod -R a-w /usr/share/thala
 
+# thala health: 0 healthy, 2 degraded (Docker still healthy), 1 unhealthy.
+HEALTHCHECK --interval=30s --timeout=10s --start-period=120s --retries=3 CMD ["/bin/sh", "-c", "if [ -f /etc/thala/daemon.json ]; then export THALA_CONFIG=/etc/thala/daemon.json; else export THALA_CONFIG=/opt/thala/daemon.default.json; fi; thala health --quiet; status=$?; case $status in 0|2) exit 0;; *) exit 1;; esac"]
+
 FROM runtime-base AS real-harness
 COPY docker/harness/package.json docker/harness/package-lock.json /opt/harness/
 RUN cd /opt/harness && npm ci --omit=optional --no-audit --no-fund && \
@@ -187,6 +190,7 @@ COPY --from=builder /workspace/target/release/thala-init /opt/thala/bin/thala-in
 COPY --from=builder /workspace/target/release/thala-daemon /opt/thala/bin/thala-daemon
 COPY --from=builder /workspace/target/release/thala-core /opt/thala/bin/thala-core
 COPY --from=builder /workspace/target/release/thala /opt/thala/bin/thala
+COPY --from=builder /workspace/target/release/thala-installer /opt/thala/bin/thala-installer
 COPY --from=real-harness /opt/harness /opt/harness
 COPY --from=real-tools /usr/local/bin/gh /usr/local/bin/gh
 COPY --from=real-tools /opt/harness/bin/agy /opt/harness/bin/agy
@@ -210,6 +214,7 @@ COPY --from=builder /workspace/target/release/thala-init /opt/thala/bin/thala-in
 COPY --from=builder /workspace/target/release/thala-daemon /opt/thala/bin/thala-daemon
 COPY --from=builder /workspace/target/release/thala-core /opt/thala/bin/thala-core
 COPY --from=builder /workspace/target/release/thala /opt/thala/bin/thala
+COPY --from=builder /workspace/target/release/thala-installer /opt/thala/bin/thala-installer
 COPY --from=test-builder /workspace/target/test-support/release/thala-fake-harness /opt/harness/libexec/thala-fake-harness
 RUN set -eux; \
     python3 /usr/share/thala/generate-ci-harness-wrappers.py --versions-env /usr/share/thala/versions.env --bin-dir /opt/harness/bin; \
@@ -231,6 +236,7 @@ COPY --from=builder /workspace/target/release/thala-init /opt/thala/bin/thala-in
 COPY --from=test-builder /workspace/target/test-support/release/thala-daemon /opt/thala/bin/thala-daemon
 COPY --from=test-builder /workspace/target/test-support/release/thala-core /opt/thala/bin/thala-core
 COPY --from=test-builder /workspace/target/test-support/release/thala /opt/thala/bin/thala
+COPY --from=test-builder /workspace/target/test-support/release/thala-installer /opt/thala/bin/thala-installer
 COPY --from=test-builder /workspace/target/test-support/release/thala-fake-harness /opt/harness/libexec/thala-fake-harness
 RUN set -eux; \
     python3 /usr/share/thala/generate-ci-harness-wrappers.py --versions-env /usr/share/thala/versions.env --bin-dir /opt/harness/bin; \

@@ -20,7 +20,7 @@ thala_ctl_sync_skills() {
   [[ -d "$src" ]] || thala_ctl_refused "skill 來源不存在"
   thala_ctl_disk_guard_check
   local root="$THALA_HOST_ROOT/skills" n=0 gen name entry target dest path num
-  mkdir -p "$root"
+  thala_ctl_stable_dir "$root"
   shopt -s nullglob
   for path in "$root"/gen-*; do
     num="${path##*-}"

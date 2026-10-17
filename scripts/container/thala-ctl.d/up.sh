@@ -116,7 +116,9 @@ thala_ctl_up_body() {
       docker volume create --label "thala.installer-run=${run_label}" "$volume" >/dev/null
     fi
   done < <(thala_ctl_volumes)
-  mkdir -p "$THALA_HOST_ROOT/skills" "$THALA_HOST_ROOT/creds" "$THALA_HOST_ROOT/config"
+  for volume in skills config; do thala_ctl_stable_dir "$THALA_HOST_ROOT/$volume"; done
+  thala_ctl_stable_dir "$THALA_HOST_ROOT/creds" 0700
+  chmod 0700 "$THALA_HOST_ROOT/creds"
   if docker inspect "$THALA_CONTAINER" >/dev/null 2>&1; then
     if ! thala_ctl_container_running; then
       docker start "$THALA_CONTAINER" >/dev/null
@@ -125,6 +127,7 @@ thala_ctl_up_body() {
     thala_ctl_run_args
     thala_ctl_mount_args
     docker run -d --name "$THALA_CONTAINER" \
+      --restart unless-stopped \
       --label "thala.installer-run=${run_label}" \
       "${THALA_CTL_RUN_ARGS[@]}" \
       "${THALA_CTL_MOUNT_ARGS[@]}" \

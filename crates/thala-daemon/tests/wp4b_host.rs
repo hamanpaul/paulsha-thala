@@ -208,6 +208,29 @@ fn c9_submit_smoke_claim_id_uses_builtin_record_and_admin_claims() {
         "{}",
         String::from_utf8_lossy(&first.stderr)
     );
+    let (authorization, spec, workflow): (String, String, String) = connection.query_row(
+        "SELECT a.content_json, s.content_json, w.definition_json FROM claims c JOIN authorization a ON a.claim_id=c.claim_id JOIN specs s ON s.spec_id=c.spec_id JOIN workflows w ON w.workflow_identity=c.workflow_identity WHERE c.claim_id='smoke-fixed'", [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))).unwrap();
+    let authorization: thala_domain::authorization::Authorization =
+        serde_json::from_str(&authorization).unwrap();
+    let spec: thala_domain::spec::Spec = serde_json::from_str(&spec).unwrap();
+    let workflow: thala_domain::workflow::Workflow = serde_json::from_str(&workflow).unwrap();
+    assert!(
+        !authorization.allowed_agent_models.is_empty(),
+        "smoke must have executable models"
+    );
+    assert!(authorization
+        .allowed_git_operations
+        .contains(&thala_domain::git_operation::GitOperationKind::Merge));
+    for binding in &workflow.bindings {
+        for id in &binding.satisfies {
+            assert!(
+                spec.acceptance_criteria
+                    .iter()
+                    .any(|criterion| &criterion.id == id),
+                "unbound smoke criterion {id}"
+            );
+        }
+    }
     let again = common::cli::run(
         &runtime,
         &config,

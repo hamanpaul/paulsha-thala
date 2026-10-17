@@ -5,7 +5,7 @@ thala_ctl_preflight_check() {
   else
     thala_ctl_require THALA_IMAGE
     thala_ctl_run_args
-    probe="$(docker run --rm -i "${THALA_CTL_RUN_ARGS[@]}" "$THALA_IMAGE" bash -s <<'PROBE'
+    probe="$(docker run --rm -i "${THALA_CTL_RUN_ARGS[@]}" --entrypoint bash "$THALA_IMAGE" -s 2>&1 <<'PROBE'
 set -eu
 api=ok
 probe_tcp() {
@@ -25,7 +25,11 @@ PY
 }
 gateway="$(awk '$2=="00000000" { print $3; exit }' /proc/net/route 2>/dev/null || true)"
 if [[ -n "${gateway:-}" ]]; then
-  gw_ip="$(printf '%s' "$gateway" | sed 's/\(..\)\(..\)\(..\)\(..\)/0x\4 0x\3 0x\2 0x\1/' | awk '{ printf "%d.%d.%d.%d", strtonum($1), strtonum($2), strtonum($3), strtonum($4) }')"
+  gw_ip="$(python3 - "$gateway" <<'PY'
+import socket, sys
+print(socket.inet_ntoa(bytes.fromhex(sys.argv[1])[::-1]))
+PY
+)"
   for port in 2375 2376; do
     if [[ "$(probe_tcp "$gw_ip" "$port")" == open ]]; then api=reachable; fi
   done
@@ -47,7 +51,7 @@ done
 if find /run /var/run -name '*.sock' -print -quit 2>/dev/null | grep -q .; then socks=1; fi
 printf 'api=%s\nhidepid=%s\ncap=%s\nsocks=%s\n' "$api" "$hidepid" "$cap" "$socks"
 PROBE
-)"
+)" || thala_ctl_failed "docker preflight 探測失敗"
   fi
   api="$(printf '%s\n' "$probe" | sed -n 's/^api=//p' | head -n 1)"
   hidepid="$(printf '%s\n' "$probe" | sed -n 's/^hidepid=//p' | head -n 1)"

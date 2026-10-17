@@ -114,7 +114,11 @@ fn classify_runtime(
     if let Some(detail) = degraded_gate(&gates) {
         return Ok(HealthClass::Degraded(detail));
     }
-    if refresh_overdue(config, &refresh, now_unix) {
+    let started_unix = now_unix.saturating_sub(
+        age.or_else(|| file_age_secs(&state_dir.join("daemon-ready.json"), now))
+            .unwrap_or_default(),
+    );
+    if refresh_overdue(config, &refresh, now_unix, started_unix) {
         return Ok(HealthClass::Degraded("刷新逾期"));
     }
     if fault_age.is_some() {
@@ -229,15 +233,26 @@ fn refresh_overdue(
     config: &DaemonConfig,
     records: &[RefreshFreshnessRecord],
     now_unix: u64,
+    started_unix: u64,
 ) -> bool {
-    records.iter().any(|record| {
-        let Some(last_ok) = record.last_ok_unix else {
+    [
+        RefreshKind::AgentDiscovery,
+        RefreshKind::CredentialPoll,
+        RefreshKind::ForgeRefresh,
+        RefreshKind::DiskSample,
+        RefreshKind::DockerApiProbe,
+    ]
+    .into_iter()
+    .any(|kind| {
+        let Some(period) = period_secs(config, kind) else {
             return false;
         };
-        let Some(period) = period_secs(config, record.kind) else {
-            return false;
-        };
-        now_unix.saturating_sub(last_ok) > period.saturating_mul(OVERDUE_PERIODS)
+        let baseline = records
+            .iter()
+            .find(|record| record.kind == kind)
+            .and_then(|record| record.last_ok_unix)
+            .unwrap_or(started_unix);
+        now_unix.saturating_sub(baseline) > period.saturating_mul(OVERDUE_PERIODS)
     })
 }
 
@@ -247,7 +262,12 @@ fn period_secs(config: &DaemonConfig, kind: RefreshKind) -> Option<u64> {
         RefreshKind::CredentialPoll => Some(config.credential_poll_secs),
         RefreshKind::ForgeRefresh => config.forge.as_ref().map(|forge| forge.periodic_secs),
         RefreshKind::DiskSample => Some(DISK_SAMPLE_PERIOD_SECS),
-        RefreshKind::DockerApiProbe => Some(config.docker_probe_secs),
+        RefreshKind::DockerApiProbe
+            if config.deployment == crate::config::DeploymentKind::Container =>
+        {
+            Some(config.docker_probe_secs)
+        }
+        RefreshKind::DockerApiProbe => None,
     }
 }
 
@@ -275,6 +295,42 @@ fn health_unhealthy(detail: &'static str) -> CliError {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    // F-INIT6: repeated first-refresh failures cannot remain green forever.
+    #[test]
+    fn health_never_successful_and_missing_refresh_expire_from_runtime_start() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = config(directory.path());
+        let records = vec![RefreshFreshnessRecord {
+            kind: RefreshKind::CredentialPoll,
+            last_ok_unix: None,
+            last_error: Some("unavailable".into()),
+        }];
+        assert!(refresh_overdue(&config, &records, 1000, 1));
+        assert!(refresh_overdue(&config, &[], 1000, 1));
+        assert!(!refresh_overdue(&config, &records, 10, 1));
+    }
+
+    #[test]
+    fn health_only_requires_enabled_docker_probe_freshness() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = config(directory.path());
+        let records: Vec<_> = [
+            RefreshKind::AgentDiscovery,
+            RefreshKind::CredentialPoll,
+            RefreshKind::DiskSample,
+        ]
+        .into_iter()
+        .map(|kind| RefreshFreshnessRecord {
+            kind,
+            last_ok_unix: Some(1000),
+            last_error: None,
+        })
+        .collect();
+        assert!(!refresh_overdue(&config, &records, 1000, 1));
+        config.deployment = crate::config::DeploymentKind::Container;
+        assert!(refresh_overdue(&config, &records, 1000, 1));
+    }
 
     fn config(root: &Path) -> DaemonConfig {
         let root = root.to_string_lossy().into_owned();

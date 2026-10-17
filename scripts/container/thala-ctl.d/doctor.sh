@@ -19,7 +19,7 @@ thala_ctl_doctor() {
     free="$(thala_disk_free_bytes "$path")"
     lines+=$'\n'"path=${path} avail=${free}"
   done < <(thala_ctl_disk_paths)
-  printf 'OK\n%s\n%s%s\n' "$doctor_out" "$df_out" "$lines"
+  printf 'OK doctor\n%s\n%s%s\n' "$doctor_out" "$df_out" "$lines"
 }
 
 thala_ctl_reload() {

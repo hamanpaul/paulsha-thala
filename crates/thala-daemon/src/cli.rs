@@ -475,9 +475,19 @@ fn builtin_smoke_record(config: &DaemonConfig, claim: &str) -> Result<SubmitReco
         BudgetId::from("installer-smoke"),
         BudgetScope::Claim,
         BudgetOwner::Claim(claim_id.clone()),
-        Units(1),
+        Units(16),
     )
     .map_err(|_| CliError::Input("內建 smoke budget 無效"))?;
+    let models = vec![
+        thala_domain::authorization::AgentModel {
+            harness: "codex".into(),
+            model: "gpt-6-luna".into(),
+        },
+        thala_domain::authorization::AgentModel {
+            harness: "claude".into(),
+            model: "claude-haiku-5-5".into(),
+        },
+    ];
     Ok(SubmitRecord {
         claim: claim_id,
         issue: None,
@@ -489,33 +499,55 @@ fn builtin_smoke_record(config: &DaemonConfig, claim: &str) -> Result<SubmitReco
             goal: "installer smoke".to_owned(),
             scope: "installer".to_owned(),
             non_goals: Vec::new(),
-            constraints: Vec::new(),
-            acceptance_criteria: vec![AcceptanceCriterion {
-                id: AcceptanceCriterionId::from("smoke-exits"),
-                statement: "smoke exits".to_owned(),
-                verification: VerificationKind::Review {
-                    independence: IndependenceRequirement::None,
+            constraints: vec![
+                "verify-only: fixture repo 的工作樹內容不得變更；只允許空 commit、驗證及本機 merge"
+                    .into(),
+            ],
+            acceptance_criteria: vec![
+                AcceptanceCriterion {
+                    id: AcceptanceCriterionId::from("AC-1"),
+                    statement: "fixture unit gate 驗證原始內容且不修改工作樹".into(),
+                    verification: VerificationKind::MachineGate {
+                        gate: thala_domain::ids::GateId::from("unit"),
+                    },
+                    gherkin: Vec::new(),
                 },
-                gherkin: Vec::new(),
-            }],
+                AcceptanceCriterion {
+                    id: AcceptanceCriterionId::from("AC-2"),
+                    statement: "review 確認 verify-only smoke 無內容變更".to_owned(),
+                    verification: VerificationKind::Review {
+                        independence: IndependenceRequirement::DifferentAgentModel,
+                    },
+                    gherkin: Vec::new(),
+                },
+            ],
             derived_from: None,
             jev_fields: JevTypedFields {
-                task_class: None,
-                sizing_inputs: None,
-                uncertainty: None,
-                candidate_context: None,
-                agent_model_context: Vec::new(),
+                task_class: Some(thala_domain::workflow::TaskClass::NormalDevelopment),
+                sizing_inputs: Some(thala_domain::spec::SizingInputs {
+                    criteria_count: 2,
+                    touched_areas: vec!["installer fixture".into()],
+                }),
+                uncertainty: Some("low".into()),
+                candidate_context: Some("verify-only fixture repo".into()),
+                agent_model_context: models.clone(),
             },
         },
         authorization: Authorization {
             version: 1,
-            allowed_agent_models: Vec::new(),
+            allowed_agent_models: models,
             retry_limit: 2,
             adversarial_review_limit: 8,
-            allowed_git_operations: BTreeSet::new(),
+            allowed_git_operations: BTreeSet::from([
+                thala_domain::git_operation::GitOperationKind::FormShipCandidate,
+                thala_domain::git_operation::GitOperationKind::Merge,
+                thala_domain::git_operation::GitOperationKind::CreateCandidateRef,
+                thala_domain::git_operation::GitOperationKind::RecycleCandidateRef,
+                thala_domain::git_operation::GitOperationKind::DeleteBranch,
+            ]),
             api_fallback: ApiFallback::Forbidden,
             auto_adopt_judgment: BTreeMap::new(),
-            independence: IndependenceRequirement::None,
+            independence: IndependenceRequirement::DifferentAgentModel,
             max_concurrent_jobs_global: 1,
             max_concurrent_jobs_per_subscription: 1,
             cancel_running_on_tighten: false,

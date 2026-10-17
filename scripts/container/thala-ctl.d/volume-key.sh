@@ -1,5 +1,6 @@
 thala_ctl_read_volume_key() {
   thala_ctl_require THALA_IMAGE
+  docker volume inspect thala-git >/dev/null 2>&1 || return 1
   local json parsed
   json="$(docker run --rm --network none --entrypoint cat --mount type=volume,src=thala-git,dst=/git,readonly "$THALA_IMAGE" /git/volume-set.json)" \
     || return 1

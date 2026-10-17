@@ -2,13 +2,15 @@
 thala_ctl_cred_copy() {
   local src="$1" dest="$2" dir tmp
   dir="$(dirname "$dest")"
-  mkdir -p "$dir"
+  thala_ctl_stable_dir "$dir" 0700
+  [[ ! -L "$dest" && ( ! -e "$dest" || -f "$dest" ) ]] || thala_ctl_refused "憑證目的地不是一般檔"
   tmp="$(mktemp -p "$dir" ".thala-cred.XXXXXX")"
   if ! cp -f -- "$src" "$tmp"; then
     rm -f -- "$tmp"
     thala_ctl_failed "sync-creds 複製失敗"
   fi
-  mv -f -- "$tmp" "$dest"
+  chmod 0600 "$tmp"
+  mv -fT -- "$tmp" "$dest"
 }
 
 thala_ctl_cred_source() {
@@ -45,7 +47,8 @@ thala_ctl_sync_creds() {
   thala_ctl_require THALA_HOST_ROOT
   thala_ctl_disk_guard_check
   local dest_root="$THALA_HOST_ROOT/creds"
-  mkdir -p "$dest_root"
+  thala_ctl_stable_dir "$dest_root" 0700
+  chmod 0700 "$dest_root"
   local -a names=(codex claude pi forge)
   declare -A primary=(
     [codex]="codex/auth.json"
@@ -69,6 +72,8 @@ thala_ctl_sync_creds() {
     if [[ -z "$dest" || "$dest" == "$dest_root/" ]]; then
       thala_ctl_usage "未知 harness $remove"
     fi
+    thala_ctl_stable_dir "$(dirname "$dest")" 0700
+    [[ ! -L "$dest" && ( ! -e "$dest" || -f "$dest" ) ]] || thala_ctl_refused "憑證目的地不是一般檔"
     if [[ -e "$dest" || -L "$dest" ]]; then
       unlink -- "$dest"
     fi

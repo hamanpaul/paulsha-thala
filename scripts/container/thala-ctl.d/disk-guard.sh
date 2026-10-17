@@ -1,7 +1,7 @@
 thala_ctl_disk_guard_check() {
   local critical hysteresis path free low=0 recovered=1
-  critical="$(thala_ctl_gib_bytes "${THALA_HOST_DISK_CRITICAL_GIB:-100}")"
-  hysteresis="$(thala_ctl_gib_bytes "${THALA_HOST_DISK_HYSTERESIS_GIB:-20}")"
+  critical="$(thala_ctl_gib_bytes "${THALA_HOST_DISK_CRITICAL_GIB:-100}")" || thala_ctl_usage "磁碟門檻無效"
+  hysteresis="$(thala_ctl_gib_bytes "${THALA_HOST_DISK_HYSTERESIS_GIB:-20}")" || thala_ctl_usage "磁碟滯後無效"
   local -a paths=()
   while IFS= read -r path; do
     [[ -n "$path" ]] && paths+=("$path")

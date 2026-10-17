@@ -566,6 +566,7 @@ impl Engine<'_> {
         }
         Ok(())
     }
+    #[cfg(test)]
     pub(super) fn abort(&self) -> Result<InstallerRunRecord, InstallerError> {
         with_state_lock(&self.state, |_| self.abort_locked())
     }
@@ -770,32 +771,44 @@ fn dispatch_with_target(
         } else {
             current_dir.join(root)
         };
-        let root = fs::canonicalize(checked_path(&root)?).map_err(io_error)?;
         let state = checked_path(state)?;
-        if root.starts_with(&state) || state.starts_with(&root) {
-            return Err(InstallerError::OutsideRoot);
-        }
-        let legacy = FixtureLegacy::open(&root)?;
-        let target = CtlTarget::from_environment(&state, environment)?;
-        let mut engine = Engine {
-            state,
-            legacy_identity: legacy.identity(&root)?,
-            legacy_root: root,
-            legacy: &legacy,
-            target: target_override.unwrap_or(&target),
-            sleep: std::thread::sleep,
-            kill_seq: environment
-                .get("THALA_INSTALLER_KILL_SEQ")
-                .and_then(|s| s.parse().ok()),
-            kill_point: environment.get("THALA_INSTALLER_KILL_POINT").cloned(),
-            out: Box::new(io::stdout()),
-        };
-        let result = if abort {
-            engine.abort()?
-        } else {
-            let lock_state_path = engine.state.clone();
-            with_state_lock(&lock_state_path, |_| {
-                let journal = engine.state.join("journal.json");
+        // Read terminal state under the lock before touching the legacy root. A completed
+        // resume or repeated abort remains valid even after that root was removed.
+        let result = with_state_lock(&state, |_| {
+            let journal = state.join("journal.json");
+            if journal.try_exists().map_err(io_error)? {
+                let recorded: InstallerRunRecord = read_json(&journal)?;
+                if !journal_binds_root(&recorded) {
+                    if abort && recorded.aborted || !abort && !recorded.aborted {
+                        return Ok(recorded);
+                    }
+                    if abort {
+                        return Err(InstallerError::Adapter("abort 只適用於 Stop".into()));
+                    }
+                }
+            }
+            let root = fs::canonicalize(checked_path(&root)?).map_err(io_error)?;
+            if root.starts_with(&state) || state.starts_with(&root) {
+                return Err(InstallerError::OutsideRoot);
+            }
+            let legacy = FixtureLegacy::open(&root)?;
+            let target = CtlTarget::from_environment(&state, environment)?;
+            let mut engine = Engine {
+                state: state.clone(),
+                legacy_identity: legacy.identity(&root)?,
+                legacy_root: root,
+                legacy: &legacy,
+                target: target_override.unwrap_or(&target),
+                sleep: std::thread::sleep,
+                kill_seq: environment
+                    .get("THALA_INSTALLER_KILL_SEQ")
+                    .and_then(|s| s.parse().ok()),
+                kill_point: environment.get("THALA_INSTALLER_KILL_POINT").cloned(),
+                out: Box::new(io::stdout()),
+            };
+            if abort {
+                engine.abort_locked()
+            } else {
                 if journal.try_exists().map_err(io_error)? {
                     let recorded: InstallerRunRecord = read_json(&journal)?;
                     if journal_binds_root(&recorded) {
@@ -806,8 +819,8 @@ fn dispatch_with_target(
                     target.require_contract()?;
                 }
                 engine.execute_locked(recover, dry)
-            })?
-        };
+            }
+        })?;
         Ok(if result.stopped.is_some() && !result.aborted {
             3
         } else {

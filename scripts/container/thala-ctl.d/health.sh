@@ -53,5 +53,5 @@ thala_ctl_logs() {
   if (( status != 0 )); then
     thala_ctl_failed "docker logs 失敗"
   fi
-  printf 'OK\n%s\n' "$out"
+  printf 'OK logs\n%s\n' "$out"
 }

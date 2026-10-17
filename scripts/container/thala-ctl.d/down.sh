@@ -8,7 +8,7 @@ thala_ctl_down_body() {
     shift
   done
   local drain_out="" drain_status=0 opened=0
-  drain_out="$(thala_ctl_exec_raw drain --reason down)" || drain_status=$?
+  drain_out="$(thala_ctl_exec_raw drain --reason down 2>&1)" || drain_status=$?
   if printf '%s\n' "$drain_out" | grep -q 'opened=true'; then
     opened=1
   fi
@@ -17,7 +17,7 @@ thala_ctl_down_body() {
   fi
   if (( crash == 0 )); then
     local status_out="" status_code=0
-    status_out="$(thala_ctl_exec_raw drain status --json)" || status_code=$?
+    status_out="$(thala_ctl_exec_raw drain status --json 2>&1)" || status_code=$?
     if (( status_code != 0 )); then
       if (( opened )); then
         thala_ctl_exec_raw drain --reopen --reason down >/dev/null || true
@@ -48,7 +48,7 @@ else:
       thala_ctl_refused "active jobs 或 pending git"
     fi
   fi
-  if ! docker stop -t 60 "$THALA_CONTAINER"; then
+  if ! docker stop -t 60 "$THALA_CONTAINER" >/dev/null 2>&1; then
     if (( opened )); then
       thala_ctl_exec_raw drain --reopen --reason down >/dev/null || true
     fi

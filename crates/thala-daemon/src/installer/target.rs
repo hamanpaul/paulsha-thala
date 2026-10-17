@@ -78,11 +78,30 @@ impl CtlTarget {
             .find('[')
             .map(|index| &output[index..])
             .unwrap_or(output.as_str());
-        serde_json::from_str(json).map_err(|error| InstallerError::Adapter(error.to_string()))
+        let rows: Vec<serde_json::Value> = serde_json::from_str(json)
+            .map_err(|error| InstallerError::Adapter(error.to_string()))?;
+        let mut seen = std::collections::BTreeSet::new();
+        rows.into_iter()
+            .map(|row| {
+                if row.get("closure").is_none() {
+                    return Err(InstallerError::Adapter("claims 缺少 closure".into()));
+                }
+                let claim: ClaimClosure = serde_json::from_value(row)
+                    .map_err(|error| InstallerError::Adapter(error.to_string()))?;
+                if claim.id.is_empty()
+                    || !seen.insert(claim.id.clone())
+                    || !matches!(claim.closure.as_deref(), None | Some("done" | "reject"))
+                {
+                    return Err(InstallerError::Adapter("claims 非權威格式".into()));
+                }
+                Ok(claim)
+            })
+            .collect()
     }
 }
 
 #[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ClaimClosure {
     id: String,
     closure: Option<String>,
@@ -184,6 +203,12 @@ impl InstallTargetPort for CtlTarget {
             .as_ref()
             .ok_or_else(|| InstallerError::Adapter("smoke claim id 未設定".into()))?;
         let claims = self.claims()?;
+        if claims
+            .iter()
+            .any(|claim| claim.id == id.as_ref() && claim.closure.as_deref() == Some("reject"))
+        {
+            return Err(InstallerError::Adapter("smoke claim 已 reject".into()));
+        }
         Ok(claims
             .iter()
             .any(|claim| claim.id == id.as_ref() && claim.closure.as_deref() == Some("done")))
@@ -191,5 +216,55 @@ impl InstallTargetPort for CtlTarget {
     fn enable_intake(&self) -> Result<(), InstallerError> {
         self.command(&["exec", "intake", "open"])?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn c9_ctl_target_done_reject_and_invalid_authority() {
+        let root = tempfile::tempdir().unwrap();
+        let ctl = root.path().join("ctl");
+        std::fs::write(
+            &ctl,
+            "#!/bin/sh\nprintf 'OK\\n'\ncat \"${0%/*}/claims.json\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&ctl, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let target = CtlTarget {
+            ctl,
+            state: root.path().into(),
+        };
+        let progress = InstallProgressRecord {
+            installer_run_label: "run".into(),
+            container_started: true,
+            volume_set_key: None,
+            repo_seeded: true,
+            healthy: true,
+            smoke_claim: Some(ClaimId::from("smoke-fixed")),
+            smoke_submitted: true,
+            smoke_done: false,
+        };
+        let set = |text| std::fs::write(root.path().join("claims.json"), text).unwrap();
+        set(r#"[{"id":"smoke-fixed","closure":"done"}]"#);
+        assert!(target.smoke_done(&progress).unwrap());
+        set(r#"[{"id":"smoke-fixed","closure":null}]"#);
+        assert!(!target.smoke_done(&progress).unwrap());
+        set(r#"[{"id":"smoke-fixed","closure":"reject"}]"#);
+        assert!(
+            target.smoke_done(&progress).is_err(),
+            "reject must stop instead of waiting 1800s"
+        );
+        for text in [
+            r#"[{"id":"smoke-fixed"}]"#,
+            r#"[{"id":"smoke-fixed","closure":"other"}]"#,
+            r#"[{"id":"smoke-fixed","closure":"done"},{"id":"smoke-fixed","closure":null}]"#,
+        ] {
+            set(text);
+            assert!(target.claims().is_err(), "invalid authority {text}");
+        }
     }
 }

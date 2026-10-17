@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -299,7 +300,27 @@ fn run() -> io::Result<i32> {
             println!("{output}");
         }
     } else {
-        if let Some(model) =
+        if harness == "pi" {
+            let model = scenario
+                .get("pi_response_model")
+                .or_else(|| {
+                    scenario_value_for_harness(&scenario, "model_by_harness", &harness, "model")
+                })
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    argv.windows(2)
+                        .find(|pair| pair[0] == "--model")
+                        .map(|pair| pair[1].as_str())
+                })
+                .unwrap_or("fake-gpt");
+            let mut response = json!({"model": model});
+            if scenario.get("pi_omit_usage").and_then(Value::as_bool) != Some(true) {
+                response["usage"] = scenario.get("pi_usage").cloned().unwrap_or_else(
+                    || json!({"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}),
+                );
+            }
+            println!("{response}");
+        } else if let Some(model) =
             scenario_value_for_harness(&scenario, "model_by_harness", &harness, "model")
                 .and_then(Value::as_str)
         {
@@ -328,7 +349,7 @@ fn run() -> io::Result<i32> {
         if let Some(output) = scenario.get("stdout").and_then(Value::as_str) {
             print!("{output}");
             io::stdout().flush()?;
-        } else {
+        } else if harness != "pi" {
             println!("{}", json!({"fake_harness": harness, "argv": argv}));
         }
     }
@@ -618,7 +639,7 @@ fn selected_harness(scenario: &Value) -> String {
             path.file_stem()
                 .map(|name| name.to_string_lossy().into_owned())
         })
-        .filter(|harness| matches!(harness.as_str(), "codex" | "claude" | "agy"))
+        .filter(|harness| matches!(harness.as_str(), "codex" | "claude" | "agy" | "pi"))
         .unwrap_or_else(configured)
 }
 
@@ -700,6 +721,7 @@ fn is_launch_invocation(harness: &str, argv: &[String]) -> bool {
         "claude" | "agy" => argv
             .iter()
             .any(|argument| argument == "-p" || argument == "--print"),
+        "pi" => argv.first().is_some_and(|argument| argument != "--version"),
         _ => false,
     }
 }
@@ -785,18 +807,8 @@ fn append_argv_log(argv: &[String], harness: &str) -> io::Result<()> {
         return Ok(());
     };
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    serde_json::to_writer(
-        &mut file,
-        &json!({
-            "harness": harness,
-            "executable": std::env::current_exe()
-                .ok()
-                .map(|path| path.to_string_lossy().into_owned()),
-            "argv": argv,
-            "shell_zero": std::env::var("THALA_FAKE_SHELL_ZERO").unwrap_or_default(),
-        }),
-    )
-    .map_err(invalid_data)?;
+    serde_json::to_writer(&mut file, &fake_invocation_record(argv, harness))
+        .map_err(invalid_data)?;
     file.write_all(b"\n")
 }
 
@@ -814,18 +826,44 @@ fn append_discovery_argv_log(argv: &[String], harness: &str, scenario: &Value) -
     fs::create_dir_all(&directory)?;
     let path = directory.join(format!("{harness}-{}.json", std::process::id()));
     let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
-    serde_json::to_writer(
-        &mut file,
-        &json!({
-            "harness": harness,
-            "executable": std::env::current_exe()
-                .ok()
-                .map(|path| path.to_string_lossy().into_owned()),
-            "argv": argv,
-            "shell_zero": std::env::var("THALA_FAKE_SHELL_ZERO").unwrap_or_default(),
-        }),
-    )
-    .map_err(invalid_data)
+    serde_json::to_writer(&mut file, &fake_invocation_record(argv, harness)).map_err(invalid_data)
+}
+
+fn fake_invocation_record(argv: &[String], harness: &str) -> Value {
+    let mut record = json!({
+        "harness": harness,
+        "executable": std::env::current_exe()
+            .ok()
+            .map(|path| path.to_string_lossy().into_owned()),
+        "argv": argv,
+        "shell_zero": std::env::var("THALA_FAKE_SHELL_ZERO").unwrap_or_default(),
+    });
+    if harness == "pi" {
+        let object = record.as_object_mut().unwrap();
+        object.insert(
+            "env".into(),
+            json!(std::env::vars().collect::<BTreeMap<_, _>>()),
+        );
+        if let Some(home) = std::env::var_os("HOME") {
+            let home = PathBuf::from(home);
+            object.insert("home_is_directory".into(), json!(home.is_dir()));
+            object.insert(
+                "home_is_empty".into(),
+                json!(fs::read_dir(&home).is_ok_and(|mut entries| entries.next().is_none())),
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                object.insert(
+                    "home_mode".into(),
+                    json!(fs::metadata(&home)
+                        .ok()
+                        .map(|metadata| metadata.permissions().mode() & 0o777)),
+                );
+            }
+        }
+    }
+    record
 }
 
 fn increment_counter(environment: &str) -> io::Result<()> {

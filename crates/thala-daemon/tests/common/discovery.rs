@@ -20,7 +20,13 @@ pub fn fake_discovery_environment(
     runtime: &TestRuntime,
     scenario: &Value,
 ) -> io::Result<BTreeMap<String, String>> {
-    let scenario = runtime.write_scenario(scenario)?;
+    let mut scenario = scenario.clone();
+    if let Some(object) = scenario.as_object_mut() {
+        object
+            .entry("harness_from_executable")
+            .or_insert(Value::Bool(true));
+    }
+    let scenario = runtime.write_scenario(&scenario)?;
     Ok(runtime
         .fake_harness_env("codex", &scenario)?
         .into_iter()
@@ -38,6 +44,7 @@ pub fn run_fake_discovery(
         runtime.harness_executables.clone(),
         fake_discovery_environment(runtime, scenario)?,
         runtime.paths.credential_source_home.clone(),
+        config.api_profiles.clone(),
         runtime.paths.state_dir.clone(),
         config.toolchain_executables,
         concurrency,

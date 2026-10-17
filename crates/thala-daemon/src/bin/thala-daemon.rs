@@ -1047,6 +1047,7 @@ fn queue_daemon_discovery(
         config.paths.credential_cache_dir.clone(),
         config.paths.job_tmp_root.clone(),
         config.discovery_uid,
+        config.api_profiles.clone(),
         config.paths.state_dir.clone(),
         config.toolchain_executables.clone(),
         config.discovery_concurrency,

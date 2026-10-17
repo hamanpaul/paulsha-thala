@@ -329,9 +329,18 @@ mod linux {
         let mut command = Command::new(daemon_path);
         command.env_clear().env("PATH", path).env("LANG", lang);
         command.env("THALA_CONFIG", config);
-        command
-            .env("THALA_RUNTIME_INSTANCE_ID", runtime_instance_id)
-            .spawn()
+        command.env("THALA_RUNTIME_INSTANCE_ID", runtime_instance_id);
+        for name in [
+            "THALA_CODEX_BIN",
+            "THALA_CLAUDE_BIN",
+            "THALA_AGY_BIN",
+            "THALA_PI_BIN",
+        ] {
+            if let Some(value) = std::env::var_os(name).filter(|value| !value.is_empty()) {
+                command.env(name, value);
+            }
+        }
+        command.spawn()
     }
 
     fn resolve_config_path(
@@ -703,6 +712,9 @@ mod linux {
     mod lifecycle_tests {
         use super::*;
         use std::sync::mpsc;
+        use std::sync::Mutex;
+
+        static ENVIRONMENT_LOCK: Mutex<()> = Mutex::new(());
 
         #[test]
         fn s17c_1_thala_init_backoff_then_unhealthy_stops_restart() {
@@ -1135,6 +1147,103 @@ mod linux {
             assert!(matches!(result, ChildAction::Terminated));
             assert_eq!(health.runtime_instance_id, "stable-instance");
             assert_eq!(child.try_wait().unwrap().unwrap().code(), Some(0));
+            fs::remove_dir_all(run_dir).unwrap();
+        }
+
+        #[test]
+        fn thala_init_forwards_only_nonempty_harness_executable_environment() {
+            use std::os::unix::fs::PermissionsExt;
+
+            let _environment_lock = ENVIRONMENT_LOCK.lock().unwrap();
+            let names = [
+                "PATH",
+                "LANG",
+                "THALA_CONFIG",
+                "THALA_CODEX_BIN",
+                "THALA_CLAUDE_BIN",
+                "THALA_AGY_BIN",
+                "THALA_PI_BIN",
+                "THALA_FAKE_SCENARIO",
+                "HOME",
+            ];
+            let previous = names
+                .iter()
+                .map(|name| (*name, std::env::var_os(name)))
+                .collect::<Vec<_>>();
+            struct RestoreEnvironment(Vec<(&'static str, Option<OsString>)>);
+            impl Drop for RestoreEnvironment {
+                fn drop(&mut self) {
+                    for (name, value) in self.0.drain(..) {
+                        if let Some(value) = value {
+                            std::env::set_var(name, value);
+                        } else {
+                            std::env::remove_var(name);
+                        }
+                    }
+                }
+            }
+            let _restore_environment = RestoreEnvironment(previous);
+
+            for (name, value) in [
+                ("PATH", "/test/bin"),
+                ("LANG", "C.UTF-8"),
+                ("THALA_CONFIG", "/tmp/wp8-daemon.json"),
+                ("THALA_CODEX_BIN", "/wp8/codex"),
+                ("THALA_CLAUDE_BIN", "/wp8/claude"),
+                ("THALA_AGY_BIN", "/wp8/agy"),
+                ("THALA_PI_BIN", "/wp8/pi"),
+                ("THALA_FAKE_SCENARIO", "should-not-pass"),
+                ("HOME", "/wp8/home"),
+            ] {
+                std::env::set_var(name, value);
+            }
+
+            let run_dir = temp_dir("executable-env");
+            let script = run_dir.join("daemon-probe");
+            fs::write(
+                &script,
+                "#!/bin/sh\n\
+                 set -eu\n\
+                 test \"$THALA_CODEX_BIN\" = /wp8/codex\n\
+                 test \"$THALA_CLAUDE_BIN\" = /wp8/claude\n\
+                 test \"$THALA_AGY_BIN\" = /wp8/agy\n\
+                 test \"$THALA_PI_BIN\" = /wp8/pi\n\
+                 test \"${THALA_FAKE_SCENARIO+x}\" != x\n\
+                 test \"${HOME+x}\" != x\n",
+            )
+            .unwrap();
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let mut child = spawn_daemon_at(
+                &script,
+                "wp8-test-instance",
+                Some(OsString::from("/tmp/wp8-daemon.json")),
+            )
+            .unwrap();
+            assert!(child.wait().unwrap().success());
+
+            std::env::set_var("THALA_PI_BIN", "");
+            fs::write(
+                &script,
+                "#!/bin/sh\n\
+                 set -eu\n\
+                 test \"$THALA_CODEX_BIN\" = /wp8/codex\n\
+                 test \"$THALA_CLAUDE_BIN\" = /wp8/claude\n\
+                 test \"$THALA_AGY_BIN\" = /wp8/agy\n\
+                 test \"${THALA_PI_BIN+x}\" != x\n\
+                 test \"${THALA_FAKE_SCENARIO+x}\" != x\n\
+                 test \"${HOME+x}\" != x\n",
+            )
+            .unwrap();
+
+            let mut child = spawn_daemon_at(
+                &script,
+                "wp8-test-instance",
+                Some(OsString::from("/tmp/wp8-daemon.json")),
+            )
+            .unwrap();
+            assert!(child.wait().unwrap().success());
+
             fs::remove_dir_all(run_dir).unwrap();
         }
 

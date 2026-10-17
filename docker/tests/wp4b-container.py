@@ -290,19 +290,19 @@ class Acceptance:
             (source / '.credentials.json').write_text(json.dumps({'fixture': nonce}))
             self.ctl('sync-creds', '--harness', 'claude', env=env)
             code = ('import pathlib,json,sqlite3\n'
-                    'assert json.loads(pathlib.Path("/run/thala/cred/claude/.credentials.json").read_text())["fixture"]==' + repr(nonce) + '\n'
+                    'assert json.loads(pathlib.Path("/run/thala/cred/.claude/.credentials.json").read_text())["fixture"]==' + repr(nonce) + '\n'
                     'c=sqlite3.connect("file:/state/state.db?mode=ro",uri=True)\n'
                     'rows=c.execute("SELECT body_json FROM snapshots WHERE kind=\'quota\' ORDER BY observed_seq DESC").fetchall()\n'
                     'record=next(json.loads(r[0])["quota"] for r in rows if json.loads(r[0])["quota"]["agent_model"]["harness"]=="claude")\n'
                     'assert record["credential_ok"]\n')
-            eventually(lambda: self.docker('exec', '-i', self.container, 'python3', '-', data=code, expected=None).returncode == 0, timeout=45)
+            eventually(lambda: self.docker('exec', '-i', '-u', '0', self.container, 'python3', '-', data=code, expected=None).returncode == 0, timeout=45)
         self.ctl('sync-creds', '--remove', 'claude', env=env)
-        code = ('import pathlib,json,sqlite3\nassert not pathlib.Path("/run/thala/cred/claude/.credentials.json").exists()\n'
+        code = ('import pathlib,json,sqlite3\nassert not pathlib.Path("/run/thala/cred/.claude/.credentials.json").exists()\n'
                 'c=sqlite3.connect("file:/state/state.db?mode=ro",uri=True)\n'
                 'rows=c.execute("SELECT body_json FROM snapshots WHERE kind=\'quota\' ORDER BY observed_seq DESC").fetchall()\n'
                 'record=next(json.loads(r[0])["quota"] for r in rows if json.loads(r[0])["quota"]["agent_model"]["harness"]=="claude")\n'
                 'assert not record["credential_ok"]\n')
-        eventually(lambda: self.docker('exec', '-i', self.container, 'python3', '-', data=code, expected=None).returncode == 0, timeout=45)
+        eventually(lambda: self.docker('exec', '-i', '-u', '0', self.container, 'python3', '-', data=code, expected=None).returncode == 0, timeout=45)
         assert parent.stat().st_ino == inode
         # Counterexample: replacing the mounted parent pins the container to the old inode.
         old = self.host / 'creds-old'

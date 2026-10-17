@@ -2202,9 +2202,28 @@ print(shm)
             .unwrap();
             assert_eq!(next_wrappers.len(), 1, "{doctor:?}");
             let leases = thala_store::facts::load_uid_leases(&connection, false).unwrap();
-            assert!(leases
-                .iter()
-                .any(|lease| lease.job != job.r#ref && lease.uid == 24100));
+            assert!(
+                leases
+                    .iter()
+                    .any(|lease| lease.job != job.r#ref && lease.uid == 24100),
+                "leases={:?}; next_wrappers.len()={}; next job stage/persona={:?}",
+                leases
+                    .iter()
+                    .map(|lease| (
+                        &lease.job.job,
+                        lease.job.attempt,
+                        lease.pool,
+                        lease.uid,
+                        lease.released_seq
+                    ))
+                    .collect::<Vec<_>>(),
+                next_wrappers.len(),
+                next_facts
+                    .jobs
+                    .iter()
+                    .find(|next_job| next_job.r#ref == next.r#ref)
+                    .map(|next_job| (&next_job.stage, next_job.persona))
+            );
             for child in next_wrappers {
                 common::wait_for_child(child, Duration::from_secs(20)).unwrap();
             }

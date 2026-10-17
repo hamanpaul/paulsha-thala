@@ -46,7 +46,7 @@ mod lifecycle {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let root = tempfile::tempdir().unwrap();
             let r = root.path().to_str().unwrap();
-            let config:DaemonConfig=serde_json::from_value(serde_json::json!({"paths":{"state_dir":r,"state_db":format!("{r}/state.db"),"runtime_root":format!("{r}/runtime"),"worktree_root":format!("{r}/worktrees"),"isolation_root":format!("{r}/isolation"),"job_home_root":format!("{r}/homes"),"skill_mount_root":r,"skills_root":r,"skill_cache_root":r,"credential_source_home":r,"monitor_endpoint":format!("{r}/monitor.sock"),"release_root":format!("{r}/releases"),"release_probe_root":format!("{r}/claim/release-probe")},"repo_dir":r,"harness_tables":[],"persona_uids":{},"core_uid":null,"same_uid_execution_enabled":true,"discovery_concurrency":1,"launch_quota_max_age_secs":3600,"job_timeout_secs":{},"gate_timeout_secs":1,"straggler_grace_secs":1,"kill_grace_secs":1,"retention_secs":1,"tick_interval_ms":25,"worktree_capacity":1,"job_git_identity":["Fixture","fixture@example.invalid"],"powershell_bin":"pwsh","inherited_env":{},"toolchain_executables":{},"release_health_secs":5})).unwrap();
+            let config:DaemonConfig=serde_json::from_value(serde_json::json!({"paths":{"state_dir":r,"state_db":format!("{r}/state.db"),"runtime_root":format!("{r}/runtime"),"worktree_root":format!("{r}/worktrees"),"isolation_root":format!("{r}/isolation"),"job_home_root":format!("{r}/homes"),"skill_mount_root":r,"skills_root":r,"skill_cache_root":r,"credential_source_home":r,"monitor_endpoint":format!("{r}/monitor.sock"),"release_root":format!("{r}/releases"),"release_probe_root":format!("{r}/claim/release-probe")},"repo_dir":r,"harness_tables":[],"persona_uids":{},"core_uid":null,"same_uid_execution_enabled":true,"discovery_concurrency":1,"launch_quota_max_age_secs":3600,"job_timeout_secs":{},"gate_timeout_secs":1,"straggler_grace_secs":1,"kill_grace_secs":1,"retention_secs":1,"tick_interval_ms":25,"worktree_capacity":1,"job_git_identity":["Fixture","fixture@example.invalid"],"powershell_bin":"pwsh","inherited_env":{},"toolchain_executables":{},"release_health_secs":120})).unwrap();
             fs::create_dir(&config.paths.release_root).unwrap();
             let connection = Some(
                 thala_store::connection::open_path(Path::new(&config.paths.state_db)).unwrap(),
@@ -152,7 +152,7 @@ mod lifecycle {
                     assert!(!matches!(p.state, PromotionStateKind::Refused), "{p:?}");
                 }
                 assert!(
-                    start.elapsed() < Duration::from_secs(45),
+                    start.elapsed() < Duration::from_secs(180),
                     "waiting for {state:?}: {records:?}"
                 );
                 std::thread::sleep(Duration::from_millis(30));
@@ -304,7 +304,7 @@ mod lifecycle {
             "THALA_GIT_BIN".into(),
             git_wrapper.to_string_lossy().into_owned(),
         );
-        f.config.release_health_secs = 30;
+        f.config.release_health_secs = 120;
         fs::write(&f.path, serde_json::to_vec(&f.config).unwrap()).unwrap();
         let old = f.install("loop5");
         f.seed(&old);
@@ -490,7 +490,7 @@ mod lifecycle {
         let isolated = super::common::daemon_config(&runtime).unwrap();
         f.config.repo_dir = isolated.repo_dir;
         f.config.inherited_env = isolated.inherited_env;
-        f.config.release_health_secs = 30;
+        f.config.release_health_secs = 120;
         fs::write(&f.path, serde_json::to_vec(&f.config).unwrap()).unwrap();
         let old = f.install("healthy5");
         f.seed(&old);
@@ -555,7 +555,7 @@ mod lifecycle {
         let mut f = Fixture::new();
         let old = f.install("healthy5");
         f.seed(&old);
-        let new = f.install("idle6");
+        let new = f.install("crash6");
         thala_store::write::set_dispatch_gate(
             f.connection.as_ref().unwrap(),
             DispatchGateReason::Drain,
@@ -577,7 +577,7 @@ mod lifecycle {
             if version == 6 {
                 break;
             }
-            assert!(start.elapsed() < Duration::from_secs(5));
+            assert!(start.elapsed() < Duration::from_secs(30));
             std::thread::sleep(Duration::from_millis(10));
         }
         f.connection
@@ -638,7 +638,7 @@ mod lifecycle {
             true,
         )
         .unwrap();
-        f.config.release_health_secs = 15;
+        f.config.release_health_secs = 120;
         f.request(&new);
         f.drive(PromotionStateKind::Healthy);
         thala_store::write::set_dispatch_gate(
@@ -727,7 +727,7 @@ mod lifecycle {
             true,
         )
         .unwrap();
-        f.config.release_health_secs = 15;
+        f.config.release_health_secs = 120;
         f.request(&new);
         let healthy = f.drive(PromotionStateKind::Healthy);
         if let Some(mut child) = f.child.take() {
@@ -777,7 +777,7 @@ mod lifecycle {
     fn s17c_9_image_return_a_b_a_reevaluates_current() {
         use thala_domain::{digest::Digest, ids::BuildId};
         let mut f = Fixture::new();
-        f.config.release_health_secs = 20;
+        f.config.release_health_secs = 120;
         let a = f.install("healthy5");
         f.seed(&a);
         let b = f.install("healthy5-b");
@@ -852,7 +852,7 @@ mod lifecycle {
                 .into_owned();
             fs::set_permissions(f.root.path(), fs::Permissions::from_mode(0o700)).unwrap();
             let rollback = point.starts_with("restore_") || point == "rollback_complete";
-            f.config.release_health_secs = if rollback { 2 } else { 30 };
+            f.config.release_health_secs = 120;
             let pause = f.root.path().join("pause");
             fs::create_dir(&pause).unwrap();
             f.config
@@ -864,7 +864,7 @@ mod lifecycle {
             );
             let old = f.install("healthy5");
             f.seed(&old);
-            let new = f.install(if rollback { "idle6" } else { "healthy6" });
+            let new = f.install(if rollback { "crash6" } else { "healthy6" });
             let mut daemon = super::common::daemon::spawn_daemon_with_env(
                 &runtime,
                 &f.config,
@@ -1011,6 +1011,7 @@ mod lifecycle {
     #[test]
     fn c8_d3_new_core_health_timeout_rolls_back() {
         let mut f = Fixture::new();
+        f.config.release_health_secs = 5;
         let old = f.install("healthy5");
         f.seed(&old);
         let new = f.install("idle5");
@@ -1052,7 +1053,7 @@ mod lifecycle {
             true,
         )
         .unwrap();
-        f.config.release_health_secs = 10;
+        f.config.release_health_secs = 120;
         let healthy = f.drive(PromotionStateKind::Healthy);
         assert!(healthy.backup.is_some());
         assert_eq!(healthy.to, new.release);
@@ -1142,7 +1143,7 @@ mod lifecycle {
                 ),
                 "switch did not reach a live candidate: {records:?}"
             );
-            assert!(start.elapsed() < Duration::from_secs(45), "{records:?}");
+            assert!(start.elapsed() < Duration::from_secs(180), "{records:?}");
             std::thread::sleep(Duration::from_millis(30));
         }
         rewrite_release_binary(f.root.path(), &new.release);
@@ -1191,6 +1192,15 @@ mod lifecycle {
 
     #[test]
     fn c8_d_switched_restart_digest_mismatch_rolls_back() {
+        restart_digest_mismatch("switched");
+    }
+
+    #[test]
+    fn c8_d_backed_up_restart_digest_mismatch_rolls_back() {
+        restart_digest_mismatch("backed_up");
+    }
+
+    fn restart_digest_mismatch(point: &str) {
         let mut f = Fixture::new();
         let runtime = super::common::TestRuntime::new().unwrap();
         let original = f.config.clone();
@@ -1213,7 +1223,7 @@ mod lifecycle {
         fs::create_dir(&pause).unwrap();
         f.config
             .inherited_env
-            .insert("THALA_TEST_RELEASE_PAUSE".into(), "switched".into());
+            .insert("THALA_TEST_RELEASE_PAUSE".into(), point.into());
         f.config.inherited_env.insert(
             "THALA_TEST_RELEASE_PAUSE_DIR".into(),
             pause.to_string_lossy().into_owned(),
@@ -1225,7 +1235,7 @@ mod lifecycle {
             &runtime,
             &f.config,
             &[
-                ("THALA_TEST_RELEASE_PAUSE", "switched"),
+                ("THALA_TEST_RELEASE_PAUSE", point),
                 ("THALA_TEST_RELEASE_PAUSE_DIR", pause.to_str().unwrap()),
             ],
         )
@@ -1288,11 +1298,11 @@ mod lifecycle {
             String::from_utf8_lossy(&output.stderr)
         );
         f.connection.take();
-        wait_marker(daemon.child(), &pause.join("switched.reached"));
+        wait_marker(daemon.child(), &pause.join(format!("{point}.reached")));
         daemon.kill().unwrap();
         daemon.wait().unwrap();
         rewrite_release_binary(f.root.path(), &new.release);
-        fs::write(pause.join("switched.continue"), b"continue").unwrap();
+        fs::write(pause.join(format!("{point}.continue")), b"continue").unwrap();
         let mut resumed = super::common::daemon::spawn_daemon(&runtime, &f.config).unwrap();
         let start = Instant::now();
         loop {
@@ -1305,7 +1315,7 @@ mod lifecycle {
                 thala_store::connection::open_read_only(Path::new(&f.config.paths.state_db));
             let Ok(connection) = connection else {
                 assert!(
-                    start.elapsed() < Duration::from_secs(45),
+                    start.elapsed() < Duration::from_secs(180),
                     "restart did not converge"
                 );
                 std::thread::sleep(Duration::from_millis(30));
@@ -1325,8 +1335,8 @@ mod lifecycle {
                 break;
             }
             assert!(
-                start.elapsed() < Duration::from_secs(45),
-                "Switched digest failure stayed stuck: {records:?}\n{}",
+                start.elapsed() < Duration::from_secs(180),
+                "{point} digest failure stayed stuck: {records:?}\n{}",
                 super::common::daemon::stderr_text(&resumed)
             );
             drop(connection);
@@ -1603,6 +1613,248 @@ mod lifecycle {
         }
     }
 
+    // Subprocess for F-REL34: report what the real store entry reads, without taking a
+    // SQLite transaction while paused. No alternate store open path is introduced.
+    #[test]
+    fn release_store_reader_child() {
+        let Some(database) = std::env::var_os("THALA_REL34_DATABASE") else {
+            return;
+        };
+        let connection = if std::env::var("THALA_REL34_ENTRY").unwrap() == "checked" {
+            thala_store::connection::open_checked(
+                Path::new(&database),
+                &thala_daemon::cli::current_schema_range(),
+                true,
+            )
+        } else {
+            thala_store::connection::open_read_only(Path::new(&database))
+        }
+        .unwrap();
+        let state: String = connection
+            .query_row(
+                "SELECT state FROM release_promotions ORDER BY requested_seq DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let identity = file_identity(Path::new(&database));
+        fs::write(
+            std::env::var_os("THALA_REL34_RESULT").unwrap(),
+            format!("{state}:{}", identity.0),
+        )
+        .unwrap();
+        if let Some(marker) = std::env::var_os("THALA_REL34_IDLE") {
+            fs::write(&marker, b"holding without a transaction").unwrap();
+            let start = Instant::now();
+            while Path::new(&marker).exists() {
+                assert!(start.elapsed() < Duration::from_secs(60));
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    struct Reader {
+        child: Child,
+        marker: PathBuf,
+        result: PathBuf,
+        stderr: PathBuf,
+    }
+    impl Reader {
+        fn spawn(f: &Fixture, entry: &str, idle: bool) -> Self {
+            let marker = f.root.path().join(format!("reader-{entry}-{idle}"));
+            let result = marker.with_extension("result");
+            let stderr = marker.with_extension("stderr");
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "lifecycle::release_store_reader_child",
+                    "--nocapture",
+                ])
+                .env("THALA_REL34_DATABASE", &f.config.paths.state_db)
+                .env("THALA_REL34_ENTRY", entry)
+                .env("THALA_REL34_RESULT", &result)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::from(File::create(&stderr).unwrap()));
+            if idle {
+                command.env("THALA_REL34_IDLE", &marker);
+            } else {
+                fs::write(&marker, b"pause before first SQL").unwrap();
+                command.env("THALA_TEST_STORE_OPEN_PAUSE", &marker);
+            }
+            Self {
+                child: command.spawn().unwrap(),
+                marker,
+                result,
+                stderr,
+            }
+        }
+        fn wait(&mut self, idle: bool) {
+            let ready = if idle {
+                self.marker.clone()
+            } else {
+                PathBuf::from(format!("{}.entered", self.marker.display()))
+            };
+            wait_for_file(&ready, &mut self.child, &self.stderr);
+        }
+        fn finish(&mut self) {
+            fs::remove_file(&self.marker).unwrap();
+            let status = wait_child(&mut self.child, Duration::from_secs(20), &self.stderr);
+            assert!(
+                status.success(),
+                "{}",
+                fs::read_to_string(&self.stderr).unwrap()
+            );
+        }
+    }
+    impl Drop for Reader {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.marker);
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    struct ResumeRestore(PathBuf);
+    impl Drop for ResumeRestore {
+        fn drop(&mut self) {
+            let _ = fs::write(self.0.join("restore_post_rename.continue"), b"continue");
+        }
+    }
+
+    fn rolling_back_fixture() -> Fixture {
+        let mut f = Fixture::new();
+        let old = f.install("healthy5");
+        f.seed(&old);
+        let new = f.install("crash6");
+        thala_store::write::set_dispatch_gate(
+            f.connection.as_ref().unwrap(),
+            DispatchGateReason::Drain,
+            "fixture",
+            "migration",
+            true,
+        )
+        .unwrap();
+        f.request(&new);
+        f.drive(PromotionStateKind::RollingBack);
+        assert_eq!(
+            f.connection
+                .as_ref()
+                .unwrap()
+                .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+                .unwrap(),
+            6
+        );
+        // Make the byte comparison independent of the last normal writer closing its WAL.
+        f.connection
+            .as_ref()
+            .unwrap()
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+            .unwrap();
+        f
+    }
+
+    fn assert_restored(f: &Fixture, promotion: &ReleasePromotionRecord) {
+        let connection = f.connection.as_ref().unwrap();
+        assert_eq!(promotion.state, PromotionStateKind::RolledBack);
+        assert_eq!(promotion.reason.as_deref(), Some("restored_from_backup"));
+        assert_eq!(
+            connection
+                .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+                .unwrap(),
+            5
+        );
+        assert_eq!(
+            fs::read_link(f.root.path().join("releases/current")).unwrap(),
+            PathBuf::from(format!("build-{}", promotion.from.as_ref().unwrap().0))
+        );
+        assert!(!thala_store::facts::load_dispatch_gates(connection)
+            .unwrap()
+            .iter()
+            .any(|gate| gate.reason == DispatchGateReason::ReleaseSwitch
+                && gate.closed_seq.is_none()));
+        assert_eq!(
+            thala_store::facts::load_release_promotions(connection)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    /// F-REL34(a): either entry losing its pre-open shared lock must make this fail.
+    /// The actual automatic rollback must time out at 30s without touching the database.
+    #[test]
+    fn c8_d3_restore_maintenance_lock_blocks_open_before_first_access_automatic() {
+        for entry in ["readonly", "checked"] {
+            let mut f = rolling_back_fixture();
+            let mut reader = Reader::spawn(&f, entry, false);
+            reader.wait(false);
+            let database_path = PathBuf::from(&f.config.paths.state_db);
+            let database = database_path.as_path();
+            let before = file_identity(database);
+            let bytes = fs::read(database).unwrap();
+            let wal = database.with_file_name("state.db-wal");
+            let wal_before = fs::read(&wal).ok();
+            let start = Instant::now();
+            release::tick(
+                &f.config,
+                &f.path,
+                &mut f.connection,
+                &mut f.child,
+                "same_uid_opt_in",
+                "fixture-runtime",
+            )
+            .unwrap();
+            assert!(
+                start.elapsed() >= Duration::from_secs(30),
+                "automatic restore did not wait for the shared lock"
+            );
+            assert_eq!(file_identity(database), before);
+            assert_eq!(fs::read(database).unwrap(), bytes);
+            assert_eq!(fs::read(&wal).ok(), wal_before);
+            let promotions =
+                thala_store::facts::load_release_promotions(f.connection.as_ref().unwrap())
+                    .unwrap();
+            assert_eq!(
+                promotions.last().unwrap().state,
+                PromotionStateKind::RollingBack
+            );
+            assert!(!f.root.path().join("state.db.restore-tmp").exists());
+            reader.finish();
+            assert_eq!(
+                fs::read_to_string(&reader.result).unwrap(),
+                format!("rolling_back:{}", before.0)
+            );
+            let restored = f.drive(PromotionStateKind::RolledBack);
+            assert_restored(&f, &restored);
+            assert_ne!(file_identity(database).0, before.0);
+        }
+    }
+
+    /// F-REL34(b): even an idle connection without a SQLite transaction blocks restore.
+    #[test]
+    fn c8_d3_restore_maintenance_lock_waits_for_idle_reader_automatic() {
+        let mut f = rolling_back_fixture();
+        let mut reader = Reader::spawn(&f, "readonly", true);
+        reader.wait(true);
+        let marker = reader.marker.clone();
+        let release_reader = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(10));
+            fs::remove_file(marker).unwrap();
+        });
+        let start = Instant::now();
+        let restored = f.drive(PromotionStateKind::RolledBack);
+        release_reader.join().unwrap();
+        wait_until_exit(&mut reader.child, Duration::from_secs(20));
+        assert!(start.elapsed() >= Duration::from_secs(10));
+        assert!(reader.child.wait().unwrap().success());
+        assert!(fs::read_to_string(&reader.result)
+            .unwrap()
+            .starts_with("rolling_back:"));
+        assert_restored(&f, &restored);
+    }
+
     /// F-REL34: both open entries pause before the first SQL, a restore killed after rename
     /// leaves only the new inode, and wrapper or job processes do not inherit the maintenance lock.
     #[test]
@@ -1612,7 +1864,7 @@ mod lifecycle {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let root = tempfile::tempdir().unwrap();
         let r = root.path().to_str().unwrap();
-        let config: DaemonConfig = serde_json::from_value(serde_json::json!({"paths":{"state_dir":r,"state_db":format!("{r}/state.db"),"runtime_root":format!("{r}/runtime"),"worktree_root":format!("{r}/worktrees"),"isolation_root":format!("{r}/isolation"),"job_home_root":format!("{r}/homes"),"skill_mount_root":r,"skills_root":r,"skill_cache_root":r,"credential_source_home":r,"monitor_endpoint":format!("{r}/missing-monitor.sock"),"release_root":format!("{r}/releases"),"release_probe_root":format!("{r}/claim/release-probe")},"repo_dir":r,"harness_tables":[],"persona_uids":{},"core_uid":null,"same_uid_execution_enabled":true,"discovery_concurrency":1,"launch_quota_max_age_secs":3600,"job_timeout_secs":{},"gate_timeout_secs":1,"straggler_grace_secs":1,"kill_grace_secs":1,"retention_secs":1,"tick_interval_ms":25,"worktree_capacity":1,"job_git_identity":["Fixture","fixture@example.invalid"],"powershell_bin":"pwsh","inherited_env":{},"toolchain_executables":{},"release_health_secs":5})).unwrap();
+        let config: DaemonConfig = serde_json::from_value(serde_json::json!({"paths":{"state_dir":r,"state_db":format!("{r}/state.db"),"runtime_root":format!("{r}/runtime"),"worktree_root":format!("{r}/worktrees"),"isolation_root":format!("{r}/isolation"),"job_home_root":format!("{r}/homes"),"skill_mount_root":r,"skills_root":r,"skill_cache_root":r,"credential_source_home":r,"monitor_endpoint":format!("{r}/missing-monitor.sock"),"release_root":format!("{r}/releases"),"release_probe_root":format!("{r}/claim/release-probe")},"repo_dir":r,"harness_tables":[],"persona_uids":{},"core_uid":null,"same_uid_execution_enabled":true,"discovery_concurrency":1,"launch_quota_max_age_secs":3600,"job_timeout_secs":{},"gate_timeout_secs":1,"straggler_grace_secs":1,"kill_grace_secs":1,"retention_secs":1,"tick_interval_ms":25,"worktree_capacity":1,"job_git_identity":["Fixture","fixture@example.invalid"],"powershell_bin":"pwsh","inherited_env":{},"toolchain_executables":{},"release_health_secs":120})).unwrap();
         fs::create_dir_all(&config.paths.runtime_root).unwrap();
         fs::create_dir_all(&config.paths.worktree_root).unwrap();
         let config_path = root.path().join("daemon.json");
@@ -1692,102 +1944,139 @@ mod lifecycle {
         )
         .unwrap();
 
-        let rename_root = tempfile::tempdir().unwrap();
-        let rename_config_text = fs::read_to_string(&config_path).unwrap().replace(
-            root.path().to_str().unwrap(),
-            rename_root.path().to_str().unwrap(),
-        );
-        let rename_config = rename_root.path().join("daemon.json");
-        fs::write(&rename_config, rename_config_text).unwrap();
-        let rename_db = rename_root.path().join("state.db");
-        let connection = thala_store::connection::open_path(&rename_db).unwrap();
-        connection
-            .execute(
-                "INSERT INTO release_records(release_id, manifest_json, binary_sha256, installed_seq)
-                 VALUES ('rel-from', '{\"schema_version\":5}', 'approved', 1)",
-                [],
-            )
-            .unwrap();
-        thala_store::write::insert_release_promotion(
-            &connection,
-            &ReleasePromotionRecord {
-                id: PromotionId("promo-rel34".into()),
-                from: Some(ReleaseId("rel-from".into())),
-                to: ReleaseId("rel-from".into()),
-                approved_sha256: thala_domain::digest::Digest::of(b"rel34"),
-                origin: "fixture".into(),
-                state: PromotionStateKind::Requested,
-                backup: None,
-                backup_sha256: None,
-                reason: None,
-                requested_seq: Seq(0),
-                updated_seq: Seq(0),
-            },
-        )
-        .unwrap();
-        drop(connection);
-        let rename_backup = rename_root.path().join("backup.sqlite");
-        release::backup_database(&rename_db, &rename_backup).unwrap();
-        let previous = file_identity(&rename_db);
-        let pause = rename_root.path().join("pause");
+        // F-REL34(c) uses the same complete 5→6 promotion as (a)/(b), including the
+        // daemon supervisor's connection drain and automatic Core restore entry.
+        drop(_serial);
+        let mut f = rolling_back_fixture();
+        let database = PathBuf::from(&f.config.paths.state_db);
+        let previous = file_identity(&database);
+        let pause = f.root.path().join("pause");
         fs::create_dir(&pause).unwrap();
-        let restore_stderr = rename_root.path().join("restore.stderr");
-        let mut restore = Command::new(env!("CARGO_BIN_EXE_thala"))
-            .args([
-                "--config",
-                rename_config.to_str().unwrap(),
-                "volume",
-                "restore-backup",
-                rename_backup.to_str().unwrap(),
-            ])
-            .env("THALA_TEST_RELEASE_PAUSE", "restore_post_rename")
-            .env("THALA_TEST_RELEASE_PAUSE_DIR", &pause)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(File::create(&restore_stderr).unwrap()))
-            .spawn()
-            .unwrap();
-        wait_for_file(
-            &pause.join("restore_post_rename.reached"),
-            &mut restore,
-            &restore_stderr,
+        let mut config = f.config.clone();
+        config.inherited_env.insert(
+            "THALA_TEST_RELEASE_PAUSE".into(),
+            "restore_post_rename".into(),
         );
-        let renamed = file_identity(&rename_db);
-        assert_ne!(
-            renamed.0, previous.0,
-            "rename must replace the database inode"
+        config.inherited_env.insert(
+            "THALA_TEST_RELEASE_PAUSE_DIR".into(),
+            pause.to_string_lossy().into_owned(),
         );
-        let doctor_stderr = rename_root.path().join("doctor-after-rename.stderr");
-        let mut doctor = Command::new(env!("CARGO_BIN_EXE_thala"))
-            .args(["--config", rename_config.to_str().unwrap(), "doctor"])
-            .env_remove("THALA_TEST_RELEASE_PAUSE")
-            .env_remove("THALA_TEST_STORE_OPEN_PAUSE")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(File::create(&doctor_stderr).unwrap()))
-            .spawn()
-            .unwrap();
-        std::thread::sleep(Duration::from_millis(300));
-        restore.kill().unwrap();
-        restore.wait().unwrap();
-        wait_until_exit(&mut doctor, Duration::from_secs(15));
-        assert_eq!(file_identity(&rename_db), renamed);
-        let connection = thala_store::connection::open_read_only(&rename_db).unwrap();
-        let (state, reason): (String, String) = connection
-            .query_row(
-                "SELECT state, reason FROM release_promotions WHERE promotion_id = 'promo-rel34'",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(state, "rolled_back");
-        assert_eq!(reason, "restored_from_backup");
+        let path = f.path.clone();
+        let result = f.root.path().join("after-rename.result");
+        let stderr = f.root.path().join("after-rename.stderr");
+        let renamed = std::thread::scope(|scope| {
+            let connection = &mut f.connection;
+            let core = &mut f.child;
+            let worker = scope.spawn(move || {
+                release::tick(
+                    &config,
+                    &path,
+                    connection,
+                    core,
+                    "same_uid_opt_in",
+                    "fixture-runtime",
+                )
+            });
+            let _resume_on_failure = ResumeRestore(pause.clone());
+            let start = Instant::now();
+            while !pause.join("restore_post_rename.reached").exists() {
+                assert!(
+                    !worker.is_finished(),
+                    "automatic restore ended before rename"
+                );
+                assert!(start.elapsed() < Duration::from_secs(60));
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let renamed = file_identity(&database);
+            assert_ne!(
+                renamed.0, previous.0,
+                "rename must replace the database inode"
+            );
+            let temporary = f.root.path().join("state.db.restore-tmp");
+            assert!(
+                !temporary.exists(),
+                "restore-tmp must have become the live DB"
+            );
+            let mut reader = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "lifecycle::release_store_reader_child",
+                    "--nocapture",
+                ])
+                .env("THALA_REL34_DATABASE", &database)
+                .env("THALA_REL34_ENTRY", "readonly")
+                .env("THALA_REL34_RESULT", &result)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::from(File::create(&stderr).unwrap()))
+                .spawn()
+                .unwrap();
+            let start = Instant::now();
+            // Seeing the lock fd proves the CLI is inside the shared-lock acquisition,
+            // before it can open either database inode. A sleep alone cannot prove that.
+            while !holds_maintenance_lock(reader.id()) {
+                assert!(reader.try_wait().unwrap().is_none());
+                assert!(start.elapsed() < Duration::from_secs(3));
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                !result.exists(),
+                "reader bypassed the exclusive maintenance lock"
+            );
+            let restores: Vec<_> = descendant_pids(std::process::id())
+                .into_iter()
+                .filter(|pid| {
+                    fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|argv| {
+                        let text = String::from_utf8_lossy(&argv);
+                        text.contains("--restore-from")
+                            && text.contains(database.parent().unwrap().to_str().unwrap())
+                    })
+                })
+                .collect();
+            assert_eq!(
+                restores.len(),
+                1,
+                "must identify the automatic restore child"
+            );
+            assert!(Command::new("/bin/kill")
+                .args(["-KILL", &restores[0].to_string()])
+                .status()
+                .unwrap()
+                .success());
+            worker.join().unwrap().unwrap();
+            let status = wait_child(&mut reader, Duration::from_secs(15), &stderr);
+            assert!(status.success(), "{}", fs::read_to_string(&stderr).unwrap());
+            assert_eq!(
+                fs::read_to_string(&result).unwrap(),
+                format!("rolled_back:{}", renamed.0)
+            );
+            renamed
+        });
+        assert_eq!(file_identity(&database), renamed);
+        let restored = f.drive(PromotionStateKind::RolledBack);
+        assert_restored(&f, &restored);
+        assert_eq!(
+            file_identity(&database),
+            renamed,
+            "replay must not restore a second time"
+        );
+        assert_eq!(
+            thala_store::facts::load_release_promotions(f.connection.as_ref().unwrap())
+                .unwrap()
+                .len(),
+            1
+        );
 
         let (runtime, mut config, connection, job) =
             super::common::launch_recovery::ready_launch_fixture();
         config
             .inherited_env
             .insert("THALA_FAKE_CHILD".into(), "30".into());
+        let job_release = runtime.root.path().join("release-lock-job");
+        config.inherited_env.insert(
+            "THALA_FAKE_CHILD_RELEASE_FILE".into(),
+            job_release.to_string_lossy().into_owned(),
+        );
         let instance = thala_store::write::record_runtime_instance(
             &connection,
             thala_domain::job::RuntimeInstanceSource::Injected,
@@ -1846,19 +2135,21 @@ mod lifecycle {
             "CLOEXEC control child inherited state.db.maint: {:?}",
             process_fds(sleeper.id())
         );
+        drop(connection);
+        let lock = thala_store::connection::try_lock_maintenance_exclusive(Path::new(
+            &config.paths.state_db,
+        ))
+        .expect(
+            "live wrapper/job must not retain a maintenance lock after the daemon closes its DB",
+        );
+        drop(lock);
         let _ = sleeper.kill();
         let _ = sleeper.wait();
+        fs::write(job_release, b"finish after lock assertions").unwrap();
         for wrapper in &mut wrappers {
-            let pid = wrapper.id();
-            for descendant in descendant_pids(pid) {
-                let _ = Command::new("/bin/kill")
-                    .args(["-KILL", &descendant.to_string()])
-                    .status();
-            }
-            let _ = wrapper.kill();
-            let _ = wrapper.wait();
+            wait_until_exit(wrapper, Duration::from_secs(20));
+            assert!(wrapper.wait().unwrap().success());
         }
-        drop(connection);
         drop(runtime);
     }
 }

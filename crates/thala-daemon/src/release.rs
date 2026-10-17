@@ -2178,6 +2178,8 @@ mod tests {
         );
     }
 
+    // M4 §9.8 F-REL30: Linux backup/restore lifecycle (Windows retains M3 behavior).
+    #[cfg(unix)]
     #[test]
     fn s17c_9_bundled_sqlite_vacuum_into_backup_is_reopenable() {
         let directory = tempfile::tempdir().unwrap();
@@ -2204,6 +2206,8 @@ mod tests {
         assert!(backup_database(&db, &backup).is_err());
     }
 
+    // M4 §9.8 F-REL34 is a Linux maintenance/rename fixture.
+    #[cfg(unix)]
     #[test]
     fn c8_d3_restore_maintenance_lock_blocks_open_before_first_access() {
         let directory = tempfile::tempdir().unwrap();
@@ -2223,6 +2227,8 @@ mod tests {
         assert_eq!(connection.query_row("SELECT count(*) FROM release_requests WHERE kind='manual_restore' AND outcome='done'", [], |r| r.get::<_, u32>(0)).unwrap(), 1);
     }
 
+    // M4 §12 F-CTL3: Linux/container manual restore.
+    #[cfg(unix)]
     #[test]
     fn s17c_9_manual_restore_refuses_unacknowledged_data_loss() {
         let directory = tempfile::tempdir().unwrap();
@@ -2392,6 +2398,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     fn notification_count(connection: &Connection, kind: &str) -> i64 {
         connection
             .query_row(
@@ -2402,6 +2409,7 @@ mod tests {
             .unwrap()
     }
 
+    #[cfg(unix)]
     #[test]
     fn restore_closes_release_switch_with_one_gate_notification() {
         let directory = tempfile::tempdir().unwrap();

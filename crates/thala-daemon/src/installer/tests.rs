@@ -871,6 +871,76 @@ fn c9_adapter_refuses_path_outside_declared_root_surface_symlinks() {
     }
 }
 
+// Completed and aborted journals do not bind the legacy root (WP12 low, WP4b).
+#[test]
+fn c9_completed_journal_skips_root_verification_and_does_not_fence() {
+    let (dir, _legacy, target, root) = setup();
+    let state = dir.path().join("installer");
+    fs::create_dir_all(&state).unwrap();
+    let identity = super::fixture::rooted::Root::open(&root)
+        .unwrap()
+        .identity(&root)
+        .unwrap();
+    let mut run = fresh_run();
+    run.step = InstallerStepKind::ReleaseLock;
+    run.target = Some(identity);
+    atomic_json(&state.join("journal.json"), &run).unwrap();
+    let before = fs::read(state.join("journal.json")).unwrap();
+    fs::rename(&root, dir.path().join("original")).unwrap();
+    fixture_init(&root).unwrap();
+    let current = FixtureLegacy::open(&root).unwrap();
+    let mut engine = engine(&state, &current, &target);
+    let result = engine.execute(true, false).unwrap();
+    assert_eq!(result.step, InstallerStepKind::ReleaseLock);
+    assert!(result.stopped.is_none());
+    assert_eq!(fs::read(state.join("journal.json")).unwrap(), before);
+    assert!(!root.join("fence").exists());
+    let other = dir.path().join("other");
+    fixture_init(&other).unwrap();
+    let other_before = digest(&other);
+    let dispatched = super::host::dispatch(
+        Command::Resume {
+            recover: true,
+            legacy_root: other.clone(),
+        },
+        &state,
+        &BTreeMap::new(),
+        dir.path(),
+    );
+    assert!(
+        !matches!(dispatched, Err(InstallerError::Journal(_))),
+        "completed journal must not refuse on root identity: {dispatched:?}"
+    );
+    assert_eq!(digest(&other), other_before);
+    assert!(!other.join("fence").exists());
+    assert_eq!(fs::read(state.join("journal.json")).unwrap(), before);
+}
+
+#[test]
+fn c9_aborted_journal_abort_skips_root_verification() {
+    let (dir, _legacy, target, root) = setup();
+    let state = dir.path().join("installer");
+    fs::create_dir_all(&state).unwrap();
+    let identity = super::fixture::rooted::Root::open(&root)
+        .unwrap()
+        .identity(&root)
+        .unwrap();
+    let mut run = fresh_run();
+    run.aborted = true;
+    run.stopped = Some(InstallerStopReason::SmokeFailed);
+    run.target = Some(identity);
+    atomic_json(&state.join("journal.json"), &run).unwrap();
+    let before = fs::read(state.join("journal.json")).unwrap();
+    fs::rename(&root, dir.path().join("original")).unwrap();
+    fixture_init(&root).unwrap();
+    let current = FixtureLegacy::open(&root).unwrap();
+    let engine = engine(&state, &current, &target);
+    let result = engine.abort().unwrap();
+    assert!(result.aborted);
+    assert_eq!(fs::read(state.join("journal.json")).unwrap(), before);
+    assert!(!root.join("fence").exists());
+}
+
 // F-C9-7/15/17: the same journal must never fence or abort a different legacy root.
 #[test]
 fn c9_resume_and_abort_refuse_a_different_legacy_root() {

@@ -268,7 +268,7 @@ impl Engine<'_> {
             .map_err(io_error)?;
             return Ok(fresh_run());
         }
-        if let Some(prior) = prior.as_ref().filter(|p| !p.aborted) {
+        if let Some(prior) = prior.as_ref().filter(|prior| journal_binds_root(prior)) {
             self.verify_target(prior)?;
         }
         let mut run = if let Some(prior) = prior.filter(|p| !p.aborted) {
@@ -571,6 +571,12 @@ impl Engine<'_> {
     }
     fn abort_locked(&self) -> Result<InstallerRunRecord, InstallerError> {
         let mut run: InstallerRunRecord = read_json(&self.state.join("journal.json"))?;
+        if !journal_binds_root(&run) {
+            if run.aborted {
+                return Ok(run);
+            }
+            return Err(InstallerError::Adapter("abort 只適用於 Stop".into()));
+        }
         self.verify_target(&run)?;
         if run.deletion_started {
             return Err(InstallerError::Adapter(
@@ -723,6 +729,10 @@ pub(super) fn dispatch(
 ) -> Result<u8, InstallerError> {
     dispatch_with_target(command, state, environment, current_dir, None)
 }
+fn journal_binds_root(run: &InstallerRunRecord) -> bool {
+    !(run.aborted || run.step == InstallerStepKind::ReleaseLock && run.stopped.is_none())
+}
+
 fn dispatch_with_target(
     command: Command,
     state: &Path,
@@ -787,7 +797,10 @@ fn dispatch_with_target(
             with_state_lock(&lock_state_path, |_| {
                 let journal = engine.state.join("journal.json");
                 if journal.try_exists().map_err(io_error)? {
-                    engine.verify_target(&read_json(&journal)?)?;
+                    let recorded: InstallerRunRecord = read_json(&journal)?;
+                    if journal_binds_root(&recorded) {
+                        engine.verify_target(&recorded)?;
+                    }
                 }
                 if target_override.is_none() && !dry {
                     target.require_contract()?;

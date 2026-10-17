@@ -1753,4 +1753,215 @@ mod periodic_scan_tests {
             first_digest
         );
     }
+
+    /// F-SK7：entry 只解一層；巢狀越界 symlink 留在世代內且不進 cache／job；懸空 entry 仍進清單。
+    #[cfg(unix)]
+    #[test]
+    fn s9_6_sync_skills_keeps_nested_symlink_boundary_and_invalid_entries() {
+        use std::os::unix::fs::symlink;
+        use std::process::Command;
+
+        let directory = tempfile::tempdir().unwrap();
+        let host = directory.path().join("host");
+        let source = directory.path().join("source");
+        let outside = directory.path().join("outside");
+        let bounded = outside.join("bounded-skill");
+        fs::create_dir_all(&bounded).unwrap();
+        fs::write(
+            bounded.join("SKILL.md"),
+            "---\nname: bounded\ndescription: stays inside\n---\nbounded-skill-body\n",
+        )
+        .unwrap();
+        symlink("SKILL.md", bounded.join("notes.md")).unwrap();
+
+        let canary = directory.path().join("canary-file");
+        let canary_bytes = b"CANARY-BYTES-F-SK7-9f3a";
+        fs::write(&canary, canary_bytes).unwrap();
+        let escaped = source.join("escaped");
+        fs::create_dir_all(escaped.join("nested")).unwrap();
+        fs::write(
+            escaped.join("SKILL.md"),
+            "---\nname: escaped\ndescription: nested links leave the skill\n---\n",
+        )
+        .unwrap();
+        // Link text is the path that remains outside the copied skill, not the source tree.
+        let copied_nested = host.join("skills/gen-1/escaped/nested");
+        symlink(
+            relative_to(&copied_nested, &canary),
+            escaped.join("nested/relative"),
+        )
+        .unwrap();
+        symlink(&canary, escaped.join("nested/absolute")).unwrap();
+        symlink(&bounded, source.join("bounded")).unwrap();
+        symlink(source.join("missing-target"), source.join("dangling")).unwrap();
+
+        let bin = directory.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let stub = bin.join("docker");
+        fs::write(&stub, "#!/bin/sh\nexit 1\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let ctl =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/container/thala-ctl");
+        let output = Command::new("bash")
+            .arg("-c")
+            .arg(
+                r#"thala_disk_free_bytes() { printf '%s\n' "$THALA_TEST_FREE_BYTES"; }
+export -f thala_disk_free_bytes
+exec "$THALA_TEST_CTL" sync-skills --src "$THALA_TEST_SRC"
+"#,
+            )
+            .arg("thala-ctl")
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("HOME", directory.path())
+            .env("THALA_TEST_CTL", &ctl)
+            .env("THALA_TEST_SRC", &source)
+            .env("THALA_TEST_FREE_BYTES", "300000000000")
+            .env("THALA_HOST_ROOT", &host)
+            .env("THALA_HOST_DISK_PATHS", "/tmp")
+            .env("THALA_HOST_DISK_CRITICAL_GIB", "0")
+            .env("THALA_HOST_DISK_HYSTERESIS_GIB", "0")
+            .env("THALA_CONTAINER", "wp4b-absent")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let skills = host.join("skills");
+        assert_eq!(
+            fs::read_link(skills.join("current")).unwrap(),
+            PathBuf::from("gen-1")
+        );
+        assert_eq!(fs::read(skills.join("gen-1/.complete")).unwrap(), b"ok\n");
+        assert_eq!(
+            fs::read_link(skills.join("gen-1/dangling")).unwrap(),
+            PathBuf::from(".missing/dangling")
+        );
+        assert!(
+            fs::symlink_metadata(skills.join("gen-1/escaped/nested/relative"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(
+            fs::symlink_metadata(skills.join("gen-1/escaped/nested/absolute"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        let cache = directory.path().join("cache");
+        let snapshot = scan_skill_root(&skills, &cache, Seq(1)).unwrap();
+        let bounded_entry = snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.name == "bounded")
+            .unwrap();
+        let direct = thala_domain::skill::validate_skill_directory(&inspect_skill_directory(
+            &bounded, "bounded",
+        ));
+        assert!(
+            matches!(bounded_entry.validation, SkillValidation::Valid),
+            "{:?}",
+            bounded_entry.validation
+        );
+        assert_eq!(bounded_entry.digest, direct.digest);
+        let escaped_entry = snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.name == "escaped")
+            .unwrap();
+        assert_eq!(
+            escaped_entry.validation,
+            SkillValidation::Invalid {
+                reason: thala_domain::skill::skill_invalid_text(
+                    thala_domain::skill::SkillInvalidReason::TargetOutsideRoot,
+                )
+                .to_owned(),
+            }
+        );
+        let dangling_entry = snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.name == "dangling")
+            .unwrap();
+        assert_eq!(
+            dangling_entry.validation,
+            SkillValidation::Invalid {
+                reason: thala_domain::skill::skill_invalid_text(
+                    thala_domain::skill::SkillInvalidReason::DanglingSymlink,
+                )
+                .to_owned(),
+            }
+        );
+
+        let mount = directory.path().join("job-skills");
+        let job = thala_domain::job::JobRef {
+            job: thala_domain::ids::JobId::from("f-sk7"),
+            attempt: 1,
+        };
+        materialize_skills(&cache, &skills, &mount, job, &snapshot).unwrap();
+        assert!(mount.join("bounded/SKILL.md").is_file());
+        assert!(!mount.join("escaped").exists());
+        assert!(!mount.join("dangling").exists());
+        assert!(!tree_contains_bytes(&skills.join("gen-1"), canary_bytes));
+        assert!(!tree_contains_bytes(&cache, canary_bytes));
+        assert!(
+            !tree_contains_bytes(&mount, canary_bytes),
+            "半邊：待 WP8：launch 掛載由編排者實跑；此斷言只檢查 materialize"
+        );
+    }
+
+    #[cfg(unix)]
+    fn relative_to(from_dir: &Path, target: &Path) -> PathBuf {
+        let from = from_dir.components().collect::<Vec<_>>();
+        let to = target.components().collect::<Vec<_>>();
+        let mut common = 0;
+        while common < from.len() && common < to.len() && from[common] == to[common] {
+            common += 1;
+        }
+        let mut relative = PathBuf::new();
+        for _ in common..from.len() {
+            relative.push("..");
+        }
+        for component in &to[common..] {
+            relative.push(component);
+        }
+        relative
+    }
+
+    #[cfg(unix)]
+    fn tree_contains_bytes(root: &Path, needle: &[u8]) -> bool {
+        fn walk(path: &Path, needle: &[u8]) -> bool {
+            let Ok(metadata) = fs::symlink_metadata(path) else {
+                return false;
+            };
+            if metadata.file_type().is_symlink() {
+                return false;
+            }
+            if metadata.is_file() {
+                return fs::read(path)
+                    .unwrap_or_default()
+                    .windows(needle.len())
+                    .any(|window| window == needle);
+            }
+            if metadata.is_dir() {
+                let Ok(entries) = fs::read_dir(path) else {
+                    return false;
+                };
+                return entries
+                    .filter_map(Result::ok)
+                    .any(|entry| walk(&entry.path(), needle));
+            }
+            false
+        }
+        walk(root, needle)
+    }
 }

@@ -21,7 +21,7 @@ fn initialize(root: &Path) {
         .unwrap()
         .success());
 }
-// CtlTarget refuses before fencing until WP4b's missing authority contracts are settled.
+// 找不到 thala-ctl 時必須在建立 fence 之前拒絕。
 // These process fixtures keep exercising the candidate Engine's lock/recovery/observation paths.
 fn installer(root: &Path, state: &Path, resume: bool) -> Command {
     let mut cmd = Command::new(std::env::current_exe().unwrap());
@@ -293,7 +293,11 @@ fn c9_installer_binary_refuses_missing_contract_before_fence() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(4));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("半邊：待 WP4b"));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("thala-ctl"),
+        "缺少 thala-ctl 必須在 fence 前拒絕：{stderr}"
+    );
     assert!(!root.join("fence").exists());
     assert!(!root.join("stop").exists());
     assert!(!state.join("journal.json").exists());

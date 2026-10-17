@@ -8,11 +8,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::config::{load_config, DaemonConfig};
 use clap::{Args, Parser, Subcommand};
 use rusqlite::OptionalExtension;
-use thala_domain::authorization::Authorization;
-use thala_domain::budget::{BudgetOwner, BudgetScope};
+use thala_domain::authorization::{ApiFallback, Authorization, IndependenceRequirement};
+use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
 use thala_domain::decision::{decision_for_answer, AnswerRecord, AnswerRequest, DecisionOrigin};
 use thala_domain::forge::{ForgeObjectKey, ForgeRefreshIntent, ForgeRefreshReason};
-use thala_domain::ids::{ClaimId, JobId, Seq};
+use thala_domain::ids::{AcceptanceCriterionId, BudgetId, ClaimId, JobId, Seq, SpecId};
 use thala_domain::job::{
     InspectOutcome, JobIsolation, JobRef, JobState, LaunchRecord, ProcessTreeRef, RuntimeEnvelope,
     RuntimeRecord,
@@ -23,6 +23,7 @@ use thala_domain::projection::{
 };
 use thala_domain::skill::SkillListSnapshot;
 use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
+use thala_domain::spec::{AcceptanceCriterion, JevTypedFields, Spec, VerificationKind};
 use thala_domain::workflow::{Workflow, WorkflowKind};
 use thala_store::connection::{Connection, StoreConnectionReceipt};
 
@@ -82,6 +83,15 @@ enum Commands {
         revise_authorization: Option<String>,
         #[arg(long, conflicts_with_all = ["revise_spec", "revise_authorization"], help = "installer 專用的冪等 smoke claim")]
         smoke: bool,
+        #[arg(
+            long,
+            value_name = "CLAIM",
+            requires = "smoke",
+            conflicts_with = "file",
+            conflicts_with_all = ["revise_spec", "revise_authorization"],
+            help = "內建固定 smoke 的 claim id；只在 --smoke 且沒有 --file 時使用"
+        )]
+        claim_id: Option<String>,
         #[command(flatten)]
         output: OutputOptions,
     },
@@ -118,6 +128,8 @@ enum Commands {
         confirm_absent: Option<String>,
         #[arg(long, value_name = "TEXT", help = "重查原因")]
         reason: Option<String>,
+        #[arg(long, help = "任一 doctor 明細以 error: 開頭即拒絕")]
+        strict: bool,
         #[command(flatten)]
         output: OutputOptions,
     },
@@ -165,6 +177,11 @@ pub(crate) enum CliError {
     DiscoveryUnavailable {
         detail: String,
     },
+    /// `thala health` 的 unhealthy（1）或 degraded（2）。`detail` 印到 stderr。
+    Health {
+        code: u8,
+        detail: &'static str,
+    },
 }
 
 impl CliError {
@@ -174,12 +191,14 @@ impl CliError {
             Self::Rejected(_) => 3,
             Self::DrainTimeout { .. } => 5,
             Self::Store | Self::Io | Self::IoAt { .. } | Self::DiscoveryUnavailable { .. } => 4,
+            Self::Health { code, .. } => *code,
         }
     }
 
     fn message(&self) -> &'static str {
         match self {
             Self::Input(message) | Self::Rejected(message) => message,
+            Self::Health { detail, .. } => detail,
             Self::DrainTimeout { .. } => "排空逾時",
             Self::Store => "資料庫操作失敗",
             Self::Io | Self::IoAt { .. } => "本機資料讀寫失敗",
@@ -308,6 +327,7 @@ fn handle_command(
             revise_spec,
             revise_authorization,
             smoke,
+            claim_id,
             output,
         } => submit(
             config,
@@ -315,6 +335,7 @@ fn handle_command(
             revise_spec,
             revise_authorization,
             smoke,
+            claim_id,
             output.text,
         ),
         Commands::Status { claim, output } => {
@@ -343,8 +364,12 @@ fn handle_command(
         Commands::Doctor {
             confirm_absent,
             reason,
+            strict,
             output,
         } => {
+            if strict && (confirm_absent.is_some() || reason.is_some()) {
+                return Err(CliError::Input("--strict 不可搭配 --confirm-absent"));
+            }
             if let Some(job) = confirm_absent {
                 let reason = reason.ok_or(CliError::Input("confirm-absent 需要 --reason"))?;
                 confirm_absent_job(config, &job, &reason, output.text, environment)
@@ -352,7 +377,13 @@ fn handle_command(
                 if reason.is_some() {
                     return Err(CliError::Input("--reason 只能搭配 --confirm-absent"));
                 }
+                if strict {
+                    reject_strict_doctor_file(config)?;
+                }
                 let mut doctor = doctor_view(config)?;
+                if strict && doctor_has_error_detail(&doctor.entries) {
+                    return Err(CliError::Rejected("doctor --strict 發現 error 項目"));
+                }
                 add_live_doctor_counts(config, &mut doctor)?;
                 if output.text {
                     Ok(render_doctor_text(&doctor))
@@ -402,14 +433,116 @@ fn handle_command(
     }
 }
 
+fn submit_builtin_smoke(
+    config: &DaemonConfig,
+    claim: &str,
+    text: bool,
+) -> Result<String, CliError> {
+    let record = builtin_smoke_record(config, claim)?;
+    if thala_domain::projection::validate_submit(&record).is_err()
+        || record.spec.validate().is_err()
+        || record.authorization.validate().is_err()
+        || record.budget.scope != BudgetScope::Claim
+        || !matches!(&record.budget.owner, BudgetOwner::Claim(owner) if owner == &record.claim)
+    {
+        return Err(CliError::Input(
+            "提交資料不符合 claim、spec、授權或 budget 規則",
+        ));
+    }
+    let workflow = built_in_workflow(&record.workflow)?;
+    let connection = open_checked_state(config)?;
+    thala_store::write::submit_smoke_claim(&connection, &record, &workflow)
+        .map_err(map_business_write_error)?;
+    if text {
+        Ok(format!("已提交 claim：{}", record.claim))
+    } else {
+        json_output(&serde_json::json!({
+            "claim": record.claim,
+            "訊息": "已提交",
+        }))
+    }
+}
+
+fn builtin_smoke_record(config: &DaemonConfig, claim: &str) -> Result<SubmitRecord, CliError> {
+    validate_claim_id(claim)?;
+    let claim_id = ClaimId::from(claim);
+    let repo = if config.repo_id.is_empty() {
+        "installer-smoke".to_owned()
+    } else {
+        config.repo_id.clone()
+    };
+    let budget = Budget::new(
+        BudgetId::from("installer-smoke"),
+        BudgetScope::Claim,
+        BudgetOwner::Claim(claim_id.clone()),
+        Units(1),
+    )
+    .map_err(|_| CliError::Input("內建 smoke budget 無效"))?;
+    Ok(SubmitRecord {
+        claim: claim_id,
+        issue: None,
+        repo,
+        target_branch: "main".to_owned(),
+        spec: Spec {
+            id: SpecId::from("installer-smoke"),
+            version: 1,
+            goal: "installer smoke".to_owned(),
+            scope: "installer".to_owned(),
+            non_goals: Vec::new(),
+            constraints: Vec::new(),
+            acceptance_criteria: vec![AcceptanceCriterion {
+                id: AcceptanceCriterionId::from("smoke-exits"),
+                statement: "smoke exits".to_owned(),
+                verification: VerificationKind::Review {
+                    independence: IndependenceRequirement::None,
+                },
+                gherkin: Vec::new(),
+            }],
+            derived_from: None,
+            jev_fields: JevTypedFields {
+                task_class: None,
+                sizing_inputs: None,
+                uncertainty: None,
+                candidate_context: None,
+                agent_model_context: Vec::new(),
+            },
+        },
+        authorization: Authorization {
+            version: 1,
+            allowed_agent_models: Vec::new(),
+            retry_limit: 2,
+            adversarial_review_limit: 8,
+            allowed_git_operations: BTreeSet::new(),
+            api_fallback: ApiFallback::Forbidden,
+            auto_adopt_judgment: BTreeMap::new(),
+            independence: IndependenceRequirement::None,
+            max_concurrent_jobs_global: 1,
+            max_concurrent_jobs_per_subscription: 1,
+            cancel_running_on_tighten: false,
+            require_plan_review_on_risk: false,
+            blocked_ask_after_secs: None,
+            same_uid_opt_in: false,
+        },
+        budget,
+        workflow: WorkflowKind::SatisfyUntilDone,
+    })
+}
+
 fn submit(
     config: &DaemonConfig,
     file: Option<PathBuf>,
     revise_spec_claim: Option<String>,
     revise_authorization_claim: Option<String>,
     smoke: bool,
+    claim_id: Option<String>,
     text: bool,
 ) -> Result<String, CliError> {
+    if smoke && file.is_none() {
+        let Some(claim_id) = claim_id else {
+            return Err(CliError::Input("submit --smoke 需要 --file 或 --claim-id"));
+        };
+        return submit_builtin_smoke(config, &claim_id, text);
+    }
     let file = file.ok_or(CliError::Input("submit 需要 --file"))?;
     match (revise_spec_claim, revise_authorization_claim) {
         (Some(claim), None) => return revise_spec(config, &claim, file, text),
@@ -694,6 +827,26 @@ fn status_fallback(
         }
         _ => Err(CliError::Store),
     }
+}
+
+fn doctor_has_error_detail(entries: &[DoctorEntry]) -> bool {
+    entries
+        .iter()
+        .any(|entry| entry.detail.starts_with("error:"))
+}
+
+fn reject_strict_doctor_file(config: &DaemonConfig) -> Result<(), CliError> {
+    let path = Path::new(&config.paths.state_dir).join("daemon-doctor.json");
+    if !path.is_file() {
+        return Ok(());
+    }
+    let bytes = fs::read(&path).map_err(|_| CliError::Io)?;
+    let entries: Vec<DoctorEntry> = serde_json::from_slice(&bytes)
+        .map_err(|_| CliError::Rejected("doctor --strict 無法讀取 daemon-doctor.json"))?;
+    if doctor_has_error_detail(&entries) {
+        return Err(CliError::Rejected("doctor --strict 發現 error 項目"));
+    }
+    Ok(())
 }
 
 fn doctor_view(config: &DaemonConfig) -> Result<DoctorView, CliError> {

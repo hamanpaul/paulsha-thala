@@ -4291,6 +4291,29 @@ pub fn complete_refresh_freshness(
     })
 }
 
+/// Complete a startup pass which did not obtain a start stamp. Its request check and write
+/// share the IMMEDIATE transaction, so a manual request arriving after a caller's read is kept.
+pub fn complete_refresh_freshness_without_start(
+    connection: &rusqlite::Connection,
+    kind: thala_domain::release::RefreshKind,
+    now_unix: u64,
+    error: Option<&str>,
+) -> Result<(), StoreError> {
+    immediate(connection, |tx| {
+        let tag = enum_tag(&kind)?;
+        let pending: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM refresh_freshness WHERE kind=?1
+               AND last_error='manual agent refresh requested')",
+            [&tag],
+            |row| row.get(0),
+        )?;
+        if !pending {
+            record_refresh_freshness_tx(tx, kind, now_unix, error)?;
+        }
+        Ok(())
+    })
+}
+
 /// Record a merge intent before target ref compare-and-swap; identical retries reuse it.
 pub fn record_merge_intent(
     connection: &rusqlite::Connection,

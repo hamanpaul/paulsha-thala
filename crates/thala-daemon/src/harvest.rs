@@ -184,7 +184,7 @@ fn harvest_job(
     if !confirmed_exit {
         return Ok(());
     }
-    if !crate::uid_lease::processes_cleared(connection, &job.r#ref)? {
+    if !crate::uid_lease::collection_allowed(connection, config, &job.r#ref)? {
         return Ok(());
     }
     if terminal_malformed {

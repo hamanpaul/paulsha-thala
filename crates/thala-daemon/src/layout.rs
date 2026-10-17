@@ -230,7 +230,13 @@ fn ensure_shared_objects(git_dir: &Path, core: (u32, u32)) -> io::Result<()> {
         Ok(metadata) if metadata.file_type().is_symlink() => {
             Err(layout_error(&objects, "is a symlink"))
         }
-        Ok(_) => validate_objects_tree(&objects, core),
+        Ok(metadata) => {
+            reject_shared_object_node(&objects, &metadata, core)?;
+            // Reconcile a mkdir/chown intent before the full tree check, just as for worktrees.
+            ensure_dir(&objects.join("pack"), Some(core), 0o755)?;
+            ensure_dir(&objects.join("info"), Some(core), 0o755)?;
+            validate_objects_tree(&objects, core)
+        }
     }
 }
 
@@ -279,10 +285,14 @@ fn reject_shared_object_node(
             ));
         }
         let mode = metadata.permissions().mode() & 0o7777;
-        if mode & 0o022 != 0 {
+        let expected = if metadata.is_dir() { 0o755 } else { 0o444 };
+        if !metadata.is_dir() && !metadata.is_file() {
+            return Err(layout_error(path, "is not a regular object or directory"));
+        }
+        if mode != expected {
             return Err(layout_error(
                 path,
-                &format!("mode is {mode:04o}; group and other write bits must be clear"),
+                &format!("object mode is {mode:04o}, expected {expected:04o}"),
             ));
         }
     }
@@ -481,6 +491,34 @@ fn layout_error(path: &Path, detail: &str) -> io::Error {
 
 #[cfg(all(test, unix))]
 mod tests {
+    #[test]
+    fn s11_6_missing_shared_pack_and_info_are_created() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("objects")).unwrap();
+        super::ensure_shared_objects(root.path(), owner()).unwrap();
+        assert!(root.path().join("objects/pack").is_dir());
+        assert!(root.path().join("objects/info").is_dir());
+    }
+    #[test]
+    fn s11_6_shared_objects_require_world_readable_immutable_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let git = root.path();
+        std::fs::create_dir(git.join("objects")).unwrap();
+        std::fs::write(git.join("objects/object"), b"object").unwrap();
+        std::fs::set_permissions(
+            git.join("objects/object"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        assert!(super::ensure_shared_objects(git, owner()).is_err());
+        std::fs::set_permissions(
+            git.join("objects/object"),
+            std::fs::Permissions::from_mode(0o444),
+        )
+        .unwrap();
+        super::ensure_shared_objects(git, owner()).unwrap();
+    }
     use super::{ensure_git_layout, validate_git_layout};
     use std::fs;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};

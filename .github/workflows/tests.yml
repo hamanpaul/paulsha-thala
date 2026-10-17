@@ -236,6 +236,8 @@ jobs:
         run: docker/build.sh --target ci-test --tag thala-ci-test:${GITHUB_SHA}
       - name: WP4a-1 image acceptance fixtures
         run: bash docker/tests/wp4a1.sh thala-ci-release:${GITHUB_SHA} thala-ci-test:${GITHUB_SHA}
+      - name: WP8 UID isolation and candidate-test fixtures
+        run: bash docker/tests/wp8.sh thala-ci-release:${GITHUB_SHA} thala-ci-test:${GITHUB_SHA}
 
   windows:
     runs-on: windows-latest

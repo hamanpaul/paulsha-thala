@@ -105,7 +105,7 @@ pub fn tick_runtime(connection: &Connection, config: &DaemonConfig) {
     if let Err(error) = crate::container::probe_tick(connection) {
         eprintln!("periodic container probe failed: {error}");
     }
-    if let Err(error) = crate::uid_lease::tick(connection) {
+    if let Err(error) = crate::uid_lease::tick(connection, config) {
         eprintln!("periodic UID lease reconciliation failed: {error}");
     }
 }

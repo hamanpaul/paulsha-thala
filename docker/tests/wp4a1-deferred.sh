@@ -79,6 +79,12 @@ if sys.argv[2] == 'yes':
         'THALA_FAKE_CHILD_SETSID': '1',
         'THALA_FAKE_DESCENDANT_READY': '/dev/shm/wp4a1-child.pid',
     })
+    # Explicit immutable test shim: job environments stay on the production whitelist.
+    shim = path.parent / 'wp8-codex'
+    shim.write_text("#!/bin/sh\nexport THALA_FAKE_SCENARIO=/claim/wp4a1-fixtures/scenario.json\nexport THALA_FAKE_CHILD_SETSID=1\nexport THALA_FAKE_DESCENDANT_READY=/dev/shm/wp4a1-child.pid\nexec /opt/harness/bin/codex \"$@\"\n")
+    shim.chmod(0o555)
+    config['inherited_env']['THALA_CODEX_BIN'] = '/etc/thala/wp8-codex'
+    config['harness_executables']['codex'] = '/etc/thala/wp8-codex'
 config['repo_dir'] = '/repo'
 path.write_text(json.dumps(config, indent=2, sort_keys=True) + '\n')
 PY
@@ -419,6 +425,8 @@ assert_live_launch_process() {
   docker exec -i -u 0 "$name" python3 - "$job_id" "$attempt" "$pid" "$start_time" <<'PY'
 import pathlib
 import sys
+import sqlite3
+import json
 
 job_id, attempt, pid, expected_start = sys.argv[1:]
 process = pathlib.Path('/proc') / pid
@@ -444,6 +452,12 @@ child_uid = int(next(line.split()[1] for line in child_status if line.startswith
 child_gid = int(next(line.split()[1] for line in child_status if line.startswith('Gid:')))
 groups = next(line for line in child_status if line.startswith('Groups:'))
 assert child_uid in builder_uids and child_uid != uid, (child_uid, uid, builder_uids)
+db = sqlite3.connect('/state/state.db')
+lease = db.execute('SELECT uid,gid FROM uid_leases WHERE job_id=? AND attempt=? AND released_seq IS NULL', (job_id,int(attempt))).fetchone()
+assert lease == (child_uid, child_gid), (lease, child_uid, child_gid)
+config = json.loads(pathlib.Path('/etc/thala/daemon.json').read_text())
+launch = json.loads((pathlib.Path(config['paths']['runtime_root']) / f'job-{job_id}@{attempt}' / 'launch.json').read_text())
+assert ('--thala-nonce=' + launch['nonce']).encode() in cmdline.split(b'\0'), 'wrapper nonce mismatch'
 assert child_gid == child_uid, (child_gid, child_uid)
 assert groups.split()[1:] == [], groups
 assert child.joinpath('cmdline').read_bytes(), f'/proc/{child_text}/cmdline is empty'
@@ -1256,6 +1270,8 @@ db.close()'
   wait_ready "$runtime_name"
   docker exec --user thala-core "$runtime_name" /opt/thala/bin/thala \
     --config /etc/thala/daemon.json intake open >/dev/null
+  docker exec --user thala-core "$runtime_name" /opt/thala/bin/thala \
+    --config /etc/thala/daemon.json refresh >/dev/null
   claim_before="$(volume_tree_digest "$release_image" "$claim_volume" /claim)"
   git_before="$(volume_tree_digest "$release_image" "$git_volume" /git)"
   repo_before="$(volume_tree_digest "$release_image" "$repo_volume" /repo)"
@@ -1308,19 +1324,16 @@ db.close()'
       --config /etc/thala/daemon.json refresh >/dev/null
     docker exec --user thala-core "$runtime_name" /opt/thala/bin/thala \
       --config /etc/thala/daemon.json submit --file /claim/wp4a1-fixtures/submit.json >/dev/null
-    left_ready=""
+    collected=0
     for _ in $(seq 1 180); do
-      left_ready="$(docker exec -u 0 "$runtime_name" python3 -c 'import sqlite3
+      collected="$(docker exec -u 0 "$runtime_name" python3 -c 'import sqlite3
 db=sqlite3.connect("/state/state.db", timeout=5)
-row=db.execute("SELECT state FROM jobs WHERE is_current=1 ORDER BY created_seq DESC LIMIT 1").fetchone()
-print(row[0] if row else "")' 2>/dev/null || true)"
-      [[ -n "$left_ready" && "$left_ready" != ready ]] && break
+row=db.execute("SELECT terminal_collected FROM jobs WHERE is_current=1 ORDER BY created_seq DESC LIMIT 1").fetchone()
+print(row[0] if row else 0)' 2>/dev/null || true)"
+      [[ "$collected" == 1 ]] && break
       sleep 1
     done
-    [[ -n "$left_ready" && "$left_ready" != ready ]] || {
-      echo 'F-VOL5(b) job did not leave ready' >&2
-      exit 1
-    }
+    [[ "$collected" == 1 ]] || { echo 'F-VOL5(b) job was not collected' >&2; exit 1; }
     claim_before="$(volume_tree_digest "$test_image" "$claim_volume" /claim)"
     git_before="$(volume_tree_digest "$test_image" "$git_volume" /git)"
     repo_before="$(volume_tree_digest "$test_image" "$repo_volume" /repo)"
@@ -1485,6 +1498,8 @@ if [[ "${WP8_READY:-0}" == 1 ]]; then
   docker exec --user thala-core "$runtime_name" /opt/thala/bin/thala \
     --config /etc/thala/daemon.json intake open >/dev/null
   docker exec --user thala-core "$runtime_name" /opt/thala/bin/thala \
+    --config /etc/thala/daemon.json refresh >/dev/null
+  docker exec --user thala-core "$runtime_name" /opt/thala/bin/thala \
     --config /etc/thala/daemon.json submit --file /claim/wp4a1-fixtures/submit.json >/dev/null
 
   child_pid=""
@@ -1555,7 +1570,9 @@ PY
   IFS='|' read -r _job_id _attempt wrapper_pid wrapper_start <<< "$launch_ref"
   [[ -n "${WP4A2_PROCESS_PROBE:-}" ]] || { echo 'F-C8B3 process probe is unset' >&2; exit 1; }
   docker cp "$WP4A2_PROCESS_PROBE" "$runtime_name:/tmp/wp4a2-process-probe"
-  docker exec -u 0 "$runtime_name" /tmp/wp4a2-process-probe "$wrapper_pid" "$wrapper_start" alive
+  leased_start="$(docker exec -u 0 "$runtime_name" python3 -c 'import pathlib,sys
+s=(pathlib.Path("/proc")/sys.argv[1]/"stat").read_text(); print(s[s.rfind(")")+2:].split()[19])' "$child_pid")"
+  docker exec -u 0 "$runtime_name" /tmp/wp4a2-process-probe "$child_pid" "$leased_start" alive
   mark_passed F-C8B3
 
   for restart in $(seq 1 10); do
@@ -1634,7 +1651,7 @@ for claim in ('wp4a1-img10-active', 'wp4a1-img10-blocked'):
     item['authorization']['max_concurrent_jobs_per_subscription'] = 2
     (destination / f'{claim}.json').write_text(json.dumps(item, indent=2) + '\n')
 (destination / 'scenario.json').write_text(
-    json.dumps({'paid_call': False, 'spawn_descendant_secs': 420, 'spawn_descendant_levels': 1, 'sleep_secs': 420}) + '\n'
+    json.dumps({'paid_call': False, 'spawn_descendant_secs': 420, 'spawn_descendant_levels': 1, 'sleep_secs': 420, 'git_actions': [['-c', 'alias.wp8-connect=!python3 /etc/thala/wp8-connect.py >/dev/null 2>&1 &', 'wp8-connect']]}) + '\n'
 )
 PY
   prepare_config "$release_image" "$config_dir" yes
@@ -1646,7 +1663,7 @@ import sys
 path = pathlib.Path(sys.argv[1])
 config = json.loads(path.read_text())
 config['docker_api_reachable_ack'] = False
-config['docker_probe_secs'] = 5
+config['docker_probe_secs'] = 10
 config['tick_interval_ms'] = 250
 config['uid_pools'] = {'builder': [[24100, 24100], [24101, 24101]]}
 path.write_text(json.dumps(config, indent=2, sort_keys=True) + '\n')
@@ -1655,6 +1672,9 @@ PY
   init_repo
   seed_claim_fixture "$fixture_dir"
   bridge_gateway="$(docker_bridge_gateway)"
+  cp "$repo_root/docker/tests/fixtures/wp8-connect.py" "$config_dir/wp8-connect.py"
+  printf '%s\n' "$bridge_gateway" > "$config_dir/wp8-gateway"
+  printf 'before\n' > "$config_dir/wp8-phase"
   start_runtime "thala-wp4a1-img10-$$" "$release_image" "$config_dir" "$credentials_dir" bridge
   runtime_name="$active_container"
   wait_ready "$runtime_name"
@@ -1664,6 +1684,8 @@ PY
   }
   docker exec --user thala-core "$runtime_name" /opt/thala/bin/thala \
     --config /etc/thala/daemon.json intake open >/dev/null
+  docker exec --user thala-core "$runtime_name" /opt/thala/bin/thala \
+    --config /etc/thala/daemon.json refresh >/dev/null
   docker exec --user thala-core "$runtime_name" /opt/thala/bin/thala \
     --config /etc/thala/daemon.json submit --file /claim/wp4a1-fixtures/wp4a1-img10-active.json >/dev/null
 
@@ -1693,7 +1715,43 @@ except OSError:
   child_active || { echo 'F-IMG10 initial fake job exited before the Docker API probe' >&2; exit 1; }
   assert_live_launch_process "$runtime_name" "$active_ref"
 
+  probe_stamp() {
+    docker exec -u 0 "$runtime_name" python3 -c 'import sqlite3
+row=sqlite3.connect("/state/state.db").execute("SELECT last_started_unix FROM refresh_freshness WHERE kind=?", ("docker_api_probe",)).fetchone()
+print(row[0] if row else 0)'
+  }
+  job_connected() {
+    docker exec -i -u 0 "$runtime_name" python3 - "$active_ref" "$1" <<'PYJOB'
+import json, pathlib, sqlite3, sys
+job, attempt, _, _ = sys.argv[1].split('|')
+config = json.loads(pathlib.Path('/etc/thala/daemon.json').read_text())
+launch = json.loads((pathlib.Path(config['paths']['runtime_root']) / f'job-{job}@{attempt}' / 'launch.json').read_text())
+lease = sqlite3.connect('/state/state.db').execute('SELECT uid FROM uid_leases WHERE job_id=? AND attempt=? AND released_seq IS NULL', (job,int(attempt))).fetchone()
+try:
+    records = [json.loads(line) for line in (pathlib.Path(launch['job_home']) / 'wp8-connections.jsonl').read_text().splitlines()]
+except OSError:
+    raise SystemExit(1)
+assert lease is not None
+raise SystemExit(0 if any(record['phase'] == sys.argv[2] and record['uid'] == lease[0] for record in records) else 1)
+PYJOB
+  }
+  # Open the endpoint just after a completed probe so the first connection is proven before
+  # the next detection, with no timing guess about the previous launch's probe schedule.
+  previous_probe="$(probe_stamp)"
+  for _ in $(seq 1 240); do
+    [[ "$(probe_stamp)" != "$previous_probe" ]] && break
+    sleep 0.1
+  done
+  [[ "$(probe_stamp)" != "$previous_probe" ]] || { echo 'F-IMG10 probe did not advance' >&2; exit 1; }
   start_docker_api_listener "$bridge_gateway" wp4a1-img10-api
+  connected=0
+  for _ in $(seq 1 50); do
+    if job_connected before; then connected=1; break; fi
+    sleep 0.05
+  done
+  [[ "$connected" == 1 && "$(docker_api_gate_is_open "$runtime_name")" == no ]] || {
+    echo 'F-IMG10 existing job did not connect before Docker API detection' >&2; exit 1;
+  }
   gate_state=no
   for _ in $(seq 1 300); do
     gate_state="$(docker_api_gate_is_open "$runtime_name" || true)"
@@ -1706,6 +1764,27 @@ except OSError:
     exit 1
   }
   wait_for_doctor_entries "$runtime_name" docker_api_reachable
+  printf 'after\n' > "$config_dir/wp8-phase"
+  connected=0
+  for _ in $(seq 1 100); do
+    if job_connected after; then connected=1; break; fi
+    sleep 0.05
+  done
+  [[ "$connected" == 1 ]] || { echo 'F-IMG10 existing job lost network access at the gate' >&2; exit 1; }
+  health_status=0
+  docker exec --user thala-core "$runtime_name" /opt/thala/bin/thala --config /etc/thala/daemon.json health \
+    > "$work_dir/wp8-img10-health.log" 2>&1 || health_status=$?
+  [[ "$health_status" == 1 ]] || { cat "$work_dir/wp8-img10-health.log" >&2; echo "F-IMG10 health returned $health_status, expected 1" >&2; exit 1; }
+  docker exec -i -u 0 "$runtime_name" python3 - <<'PYSECURITY'
+import json, pathlib, sqlite3, time
+entries=json.loads(pathlib.Path('/state/daemon-doctor.json').read_text())
+entry=next(item for item in entries if item['kind']=='docker_api_reachable')
+assert entry['detail'].startswith('error:'), entry
+assert 'drain --wait' in entry['detail'] and 'down --crash' in entry['detail'], entry
+row=sqlite3.connect('/state/state.db').execute("SELECT last_started_unix FROM refresh_freshness WHERE kind='docker_api_probe'").fetchone()
+assert row is not None and 0 <= time.time()-row[0] <= 20, row
+print('X3 未完成：取證期間 DockerApiReachable 已開啟，既有 job 在偵測前後仍可連線')
+PYSECURITY
   [[ "$(launched_job_ref "$runtime_name" wp4a1-img10-active)" == "$active_ref" ]] || {
     echo 'F-IMG10 existing launch record changed while DockerApiReachable was open' >&2
     exit 1
@@ -1777,12 +1856,12 @@ PY
   }
   sleep 0.5
   stop_docker_api_listener
-  sleep 5.2
+  sleep 10.2
   [[ "$(docker_api_gate_is_open "$runtime_name")" == yes ]] || {
     echo 'F-IMG10 closed DockerApiReachable after only one unavailable probe period' >&2
     exit 1
   }
-  sleep 5.2
+  sleep 10.2
   gate_state="$(docker_api_gate_is_open "$runtime_name")"
   [[ "$gate_state" == no ]] || {
     echo 'F-IMG10 did not close DockerApiReachable after two unavailable probe periods' >&2

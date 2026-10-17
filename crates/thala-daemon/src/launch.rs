@@ -520,8 +520,16 @@ fn isolate_unlaunched_preparation(
     job: &Job,
 ) -> io::Result<()> {
     let runtime_dir = runtime_directory(config, job);
-    let job_home = Path::new(&config.paths.job_home_root)
-        .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt));
+    let job_home = if job.agent_model == thala_domain::authorization::AgentModel::local_gate()
+        && config.deployment == crate::config::DeploymentKind::Container
+    {
+        Path::new(&config.paths.candidate_test_root)
+            .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt))
+            .join("home")
+    } else {
+        Path::new(&config.paths.job_home_root)
+            .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt))
+    };
     let skill_mount = Path::new(&config.paths.skill_mount_root)
         .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt));
     isolate_unlaunched(config, job, &[&runtime_dir, &job_home, &skill_mount])
@@ -553,8 +561,16 @@ fn launch_one(
         return Ok(());
     }
     let runtime_dir = runtime_directory(config, job);
-    let job_home = Path::new(&config.paths.job_home_root)
-        .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt));
+    let job_home = if job.agent_model == thala_domain::authorization::AgentModel::local_gate()
+        && config.deployment == crate::config::DeploymentKind::Container
+    {
+        Path::new(&config.paths.candidate_test_root)
+            .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt))
+            .join("home")
+    } else {
+        Path::new(&config.paths.job_home_root)
+            .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt))
+    };
     let skill_mount = Path::new(&config.paths.skill_mount_root)
         .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt));
     if path_exists_without_following(&job_home)? || path_exists_without_following(&skill_mount)? {
@@ -721,8 +737,16 @@ fn launch_one_inner(
     }
     let skill_list = skills.expect("successful launch recheck requires the pinned skill list");
     let runtime_dir = runtime_directory(config, job);
-    let job_home = Path::new(&config.paths.job_home_root)
-        .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt));
+    let job_home = if job.agent_model == thala_domain::authorization::AgentModel::local_gate()
+        && config.deployment == crate::config::DeploymentKind::Container
+    {
+        Path::new(&config.paths.candidate_test_root)
+            .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt))
+            .join("home")
+    } else {
+        Path::new(&config.paths.job_home_root)
+            .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt))
+    };
     let skill_mount = Path::new(&config.paths.skill_mount_root)
         .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt));
     let owner = if isolation == JobIsolation::UidSeparated {
@@ -1494,7 +1518,13 @@ pub(crate) fn container_job_environment(
     environment.insert("HOME".to_owned(), home.to_owned());
     environment.insert("USER".to_owned(), uid.to_string());
     environment.insert("LOGNAME".to_owned(), uid.to_string());
-    let tmp = Path::new(&config.paths.job_tmp_root).join(&key);
+    let tmp = if Path::new(home).starts_with(&config.paths.candidate_test_root) {
+        Path::new(&config.paths.candidate_test_root)
+            .join(&key)
+            .join("tmp")
+    } else {
+        Path::new(&config.paths.job_tmp_root).join(&key)
+    };
     environment.insert("TMPDIR".to_owned(), tmp.display().to_string());
     environment.insert("XDG_CONFIG_HOME".to_owned(), format!("{home}/.config"));
     environment.insert("XDG_CACHE_HOME".to_owned(), format!("{home}/.cache"));

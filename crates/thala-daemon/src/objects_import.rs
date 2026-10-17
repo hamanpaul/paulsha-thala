@@ -19,19 +19,20 @@ const OBJECT_DIRECTORY: &str = "GIT_OBJECT_DIRECTORY";
 const ALTERNATE_DIRECTORIES: &str = "GIT_ALTERNATE_OBJECT_DIRECTORIES";
 
 #[cfg(any(test, feature = "test-support"))]
-static SKIP_ATTEMPT_LSTAT: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+thread_local! {
+    static SKIP_ATTEMPT_LSTAT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// Test hook for F-ISO17: let a FIFO reach `pack-objects` so the timeout layer can be observed.
 #[cfg(any(test, feature = "test-support"))]
 pub fn test_skip_attempt_lstat(skip: bool) {
-    SKIP_ATTEMPT_LSTAT.store(skip, std::sync::atomic::Ordering::SeqCst);
+    SKIP_ATTEMPT_LSTAT.set(skip);
 }
 
 fn lstat_skipped() -> bool {
     #[cfg(any(test, feature = "test-support"))]
     {
-        SKIP_ATTEMPT_LSTAT.load(std::sync::atomic::Ordering::SeqCst)
+        SKIP_ATTEMPT_LSTAT.get()
     }
     #[cfg(not(any(test, feature = "test-support")))]
     {
@@ -52,6 +53,9 @@ pub fn import_attempt(
     job: &JobRef,
     launch: &LaunchRecord,
 ) -> io::Result<bool> {
+    if crate::uid_lease::active_lease_identity(connection, job)?.is_none() {
+        return Ok(true);
+    }
     let context = object_context(launch)?;
     if context.is_empty() {
         return Ok(true);
@@ -470,6 +474,11 @@ fn publish_quarantine_packs(quarantine: &Path, shared: &Path) -> io::Result<()> 
                 return Err(io::Error::other(format!("缺少 {}", from.display())));
             }
             let to = destination.join(format!("{stem}{suffix}"));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&from, fs::Permissions::from_mode(0o444))?;
+            }
             fs::rename(&from, &to)?;
             let file = File::open(&to)?;
             file.sync_all()?;
@@ -484,7 +493,7 @@ fn attempt_key(job: &JobRef) -> String {
     format!("{}@{}", job.job, job.attempt)
 }
 
-fn record_import_rejected(paths: &RuntimePaths, launch: &LaunchRecord, detail: &str) {
+pub(crate) fn record_import_rejected(paths: &RuntimePaths, launch: &LaunchRecord, detail: &str) {
     let path = Path::new(&paths.state_dir).join("daemon-doctor.json");
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
@@ -515,13 +524,36 @@ mod tests {
     use thala_domain::job::{JobIsolation, LaunchKind, Shell};
     use thala_domain::persona::Persona;
 
+    fn test_git() -> Command {
+        let mut command = Command::new("git");
+        for key in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_PREFIX",
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_NAMESPACE",
+            "GIT_CEILING_DIRECTORIES",
+            "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+            "GIT_REPLACE_REF_BASE",
+            "GIT_SEQUENCE_EDITOR",
+            "GIT_EDITOR",
+        ] {
+            command.env_remove(key);
+        }
+        command.env("GIT_CONFIG_NOSYSTEM", "1").env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        );
+        command
+    }
+
     fn git(repo: &Path, args: &[&str]) -> std::process::Output {
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(repo)
-            .args(args)
-            .output()
-            .unwrap();
+        let output = test_git().arg("-C").arg(repo).args(args).output().unwrap();
         assert!(
             output.status.success(),
             "git {args:?} failed: {}",
@@ -634,7 +666,7 @@ mod tests {
     fn commit_in_attempt(repo: &Path, worktree: &Path, attempt: &Path, shared: &Path, body: &str) {
         fs::create_dir_all(attempt).unwrap();
         fs::write(worktree.join("new.txt"), body.as_bytes()).unwrap();
-        let output = Command::new("git")
+        let output = test_git()
             .arg("-C")
             .arg(worktree)
             .env(OBJECT_DIRECTORY, attempt)
@@ -647,7 +679,7 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let output = Command::new("git")
+        let output = test_git()
             .arg("-C")
             .arg(worktree)
             .env(OBJECT_DIRECTORY, attempt)
@@ -708,11 +740,56 @@ mod tests {
         );
         let attempt = directory.path().join("attempt");
         fs::create_dir_all(attempt.join("info")).unwrap();
+        let victim = directory.path().join("victim");
+        fs::create_dir(&victim).unwrap();
+        let secret = input_object(
+            &repo,
+            &victim,
+            &shared,
+            &["hash-object", "-w", "--stdin"],
+            b"victim-private-canary",
+        );
+        let tree = input_object(
+            &repo,
+            &victim,
+            &shared,
+            &["mktree"],
+            format!("100644 blob {secret}\tsecret.txt\n").as_bytes(),
+        );
         fs::write(
-            attempt.join("info").join("alternates"),
-            shared.display().to_string(),
+            attempt.join("info/alternates"),
+            victim.display().to_string(),
         )
         .unwrap();
+        let forged = format!("tree {tree}\nparent {launch_commit}\nauthor Thala <test@example.invalid> 1 +0000\ncommitter Thala <test@example.invalid> 1 +0000\n\nforged attempt\n");
+        let commit = input_object(
+            &repo,
+            &attempt,
+            &shared,
+            &[
+                "hash-object",
+                "--literally",
+                "-t",
+                "commit",
+                "-w",
+                "--stdin",
+            ],
+            forged.as_bytes(),
+        );
+        let output = test_git()
+            .arg("-C")
+            .arg(&worktree)
+            .env(OBJECT_DIRECTORY, &attempt)
+            .env(ALTERNATE_DIRECTORIES, &shared)
+            .args(["update-ref", "HEAD", &commit])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let before = object_names(&shared);
         let connection = thala_store::connection::open_in_memory().unwrap();
         let job = seed_job(&connection);
         let mut launch = launch_for(job.clone(), &worktree, &attempt, &shared);
@@ -723,6 +800,29 @@ mod tests {
         assert!(!accepted);
         assert!(doctor_has_rejection(&paths));
         assert!(no_tmp_pack(&shared));
+        assert_eq!(object_names(&shared), before);
+        #[cfg(unix)]
+        for variant in ["object-link", "fanout-link", "unexpected"] {
+            fs::remove_dir_all(&attempt).unwrap();
+            fs::create_dir(&attempt).unwrap();
+            match variant {
+                "object-link" => {
+                    fs::create_dir(attempt.join("aa")).unwrap();
+                    std::os::unix::fs::symlink(
+                        victim.join(&secret[..2]).join(&secret[2..]),
+                        attempt.join("aa").join("b".repeat(38)),
+                    )
+                    .unwrap();
+                }
+                "fanout-link" => std::os::unix::fs::symlink(&victim, attempt.join("aa")).unwrap(),
+                _ => fs::write(attempt.join("unexpected"), b"reject").unwrap(),
+            }
+            assert!(
+                !import_attempt(&connection, &git_cli, &paths, 30, &job, &launch).unwrap(),
+                "{variant}"
+            );
+            assert_eq!(object_names(&shared), before);
+        }
     }
 
     #[test]
@@ -823,6 +923,68 @@ mod tests {
         assert!(!accepted, "a fifo pack must be rejected");
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
         assert!(doctor_has_rejection(&paths));
+        // Independently exercise the deadline layer with a referenced FIFO, bypassing only lstat.
+        fs::remove_dir_all(&attempt).unwrap();
+        commit_in_attempt(&repo, &worktree, &attempt, &shared, "fifo timeout\n");
+        let blob = test_git()
+            .arg("-C")
+            .arg(&worktree)
+            .env(OBJECT_DIRECTORY, &attempt)
+            .env(ALTERNATE_DIRECTORIES, &shared)
+            .args(["rev-parse", "HEAD:new.txt"])
+            .output()
+            .unwrap();
+        assert!(blob.status.success());
+        let blob = String::from_utf8(blob.stdout).unwrap();
+        let blob = blob.trim();
+        let object = attempt.join(&blob[..2]).join(&blob[2..]);
+        fs::remove_file(&object).unwrap();
+        assert!(Command::new("mkfifo")
+            .arg(&object)
+            .status()
+            .unwrap()
+            .success());
+        test_skip_attempt_lstat(true);
+        let started = std::time::Instant::now();
+        let imported = import_attempt(&connection, &git_cli, &paths, 1, &job, &launch);
+        test_skip_attempt_lstat(false);
+        assert!(!imported.unwrap());
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "FIFO escaped import deadline"
+        );
+        assert!(no_tmp_pack(&shared));
+    }
+
+    fn input_object(
+        repo: &Path,
+        attempt: &Path,
+        shared: &Path,
+        args: &[&str],
+        input: &[u8],
+    ) -> String {
+        use std::io::Write;
+        let mut child = test_git()
+            .arg("-C")
+            .arg(repo)
+            .env(OBJECT_DIRECTORY, attempt)
+            .env(ALTERNATE_DIRECTORIES, shared)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", repo.join("absent-config"))
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
     }
 
     fn corrupt_loose_object(attempt: &Path) -> bool {

@@ -1,9 +1,11 @@
 //! UID 租約（規格 §8.1）。容器模式才啟用；Local 部署維持 M3。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+#[cfg(any(test, feature = "test-support"))]
+use std::collections::BTreeSet;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -14,32 +16,36 @@ use thala_domain::projection::{DoctorEntry, DoctorKind};
 
 use crate::config::{DaemonConfig, DeploymentKind};
 
-static REMEMBERED_CONFIG: Mutex<Option<DaemonConfig>> = Mutex::new(None);
 static GRACE_STARTED: Mutex<BTreeMap<String, Instant>> = Mutex::new(BTreeMap::new());
 
 #[cfg(any(test, feature = "test-support"))]
-static FAKE_PIDS: Mutex<Option<Vec<u32>>> = Mutex::new(None);
-#[cfg(any(test, feature = "test-support"))]
-static UNKILLABLE_PIDS: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
+thread_local! {
+    static FAKE_PIDS: std::cell::RefCell<Option<Vec<u32>>> = const { std::cell::RefCell::new(None) };
+    static UNKILLABLE_PIDS: std::cell::RefCell<BTreeSet<u32>> = const { std::cell::RefCell::new(BTreeSet::new()) };
+}
 
-/// Remember the daemon config and, in container mode, create the attempt directories for a lease
-/// that `begin_launch_with_uid_pool` already wrote.
+/// In container mode, create the attempt directories for the durable launch transaction's lease.
 pub fn lease_apply(connection: &Connection, config: &DaemonConfig, job: &JobRef) -> io::Result<()> {
-    if let Ok(mut slot) = REMEMBERED_CONFIG.lock() {
-        *slot = Some(config.clone());
-    }
     if config.deployment != DeploymentKind::Container {
         return Ok(());
     }
     let Some((uid, gid)) = active_lease_identity(connection, job)? else {
-        return Ok(());
+        return Err(io::Error::other("container job has no active UID lease"));
     };
+    if !lease_identity_safe(config, uid, gid)
+        || ((current_uid() == Some(0) || fake_pid_override().is_some())
+            && !live_pids(uid)?.is_empty())
+    {
+        record_lease_held(config, job, "租約 UID 不安全或已有存活程序，拒絕啟動");
+        return Err(io::Error::other("leased UID is unavailable for launch"));
+    }
     let key = attempt_key(job);
     let attempt_objects = Path::new(&config.paths.attempt_objects_root).join(&key);
     fs::create_dir_all(&attempt_objects)?;
-    set_mode(&attempt_objects, 0o2750)?;
     let core_gid = config.core_uid.map(|(_, gid)| gid).unwrap_or(gid);
     best_effort_owner(&attempt_objects, uid, core_gid)?;
+    set_mode(&attempt_objects, 0o2750)?;
+    set_worktree_identity(connection, config, job, uid, core_gid)?;
     let home = Path::new(&config.paths.job_home_root).join(&key);
     if home.is_dir() {
         best_effort_owner(&home, uid, gid)?;
@@ -51,12 +57,16 @@ pub fn lease_apply(connection: &Connection, config: &DaemonConfig, job: &JobRef)
     best_effort_owner(&tmp, uid, gid)?;
     if lease_pool(connection, job)?.is_some_and(|pool| pool == UidPoolKind::CandidateTest) {
         let root = Path::new(&config.paths.candidate_test_root).join(&key);
+        fs::create_dir_all(&root)?;
+        best_effort_owner(&root, uid, gid)?;
+        set_mode(&root, 0o700)?;
         for name in ["home", "tmp", "state"] {
             let path = root.join(name);
             fs::create_dir_all(&path)?;
             set_mode(&path, 0o700)?;
             best_effort_owner(&path, uid, gid)?;
         }
+        write_job_gitconfig(config, &root.join("home"))?;
     }
     Ok(())
 }
@@ -78,70 +88,46 @@ pub fn processes_cleared(connection: &Connection, job: &JobRef) -> io::Result<bo
     })
 }
 
+pub(crate) fn collection_allowed(
+    connection: &Connection,
+    config: &DaemonConfig,
+    job: &JobRef,
+) -> io::Result<bool> {
+    if config.deployment == DeploymentKind::Container
+        && active_lease_identity(connection, job)?.is_none()
+    {
+        return Ok(false);
+    }
+    processes_cleared(connection, job)
+}
+
 /// 啟動序列第 8 步。重啟後重算未釋放租約；沒有退出列時不寫 processes_cleared_seq。
-pub fn reconcile(connection: &Connection) -> io::Result<()> {
-    tick(connection)
+pub fn reconcile(connection: &Connection, config: &DaemonConfig) -> io::Result<()> {
+    tick(connection, config)
 }
 
 /// 主迴圈的分層回收：退出列之後才 SIGKILL，歸零後才寫 cleared，收取且清理完成才釋放。
-pub fn tick(connection: &Connection) -> io::Result<()> {
-    let Some(config) = remembered_config() else {
-        return Ok(());
-    };
+pub fn tick(connection: &Connection, config: &DaemonConfig) -> io::Result<()> {
     if config.deployment != DeploymentKind::Container {
         return Ok(());
     }
     let leases = thala_store::facts::load_uid_leases(connection, false)
         .map_err(|error| io::Error::other(error.to_string()))?;
     for lease in leases {
-        recover_one(connection, &config, &lease)?;
+        recover_one(connection, config, &lease)?;
     }
-    crate::cred_grant::retry_revoke(connection, &config)?;
+    crate::cred_grant::retry_revoke(connection, config)?;
     Ok(())
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub fn remember_config_for_test(config: &DaemonConfig) {
-    if let Ok(mut slot) = REMEMBERED_CONFIG.lock() {
-        *slot = Some(config.clone());
-    }
-}
-
-#[cfg(any(test, feature = "test-support"))]
 pub fn test_set_live_pids(pids: Option<Vec<u32>>) {
-    if let Ok(mut slot) = FAKE_PIDS.lock() {
-        *slot = pids;
-    }
+    FAKE_PIDS.with_borrow_mut(|slot| *slot = pids);
 }
 
 #[cfg(any(test, feature = "test-support"))]
 pub fn test_set_unkillable_pids(pids: impl IntoIterator<Item = u32>) {
-    if let Ok(mut slot) = UNKILLABLE_PIDS.lock() {
-        *slot = pids.into_iter().collect();
-    }
-}
-
-fn remembered_config() -> Option<DaemonConfig> {
-    if let Ok(slot) = REMEMBERED_CONFIG.lock() {
-        if let Some(config) = slot.clone() {
-            return Some(config);
-        }
-    }
-    let path = config_path_from_process()?;
-    crate::config::load_config(&path).ok()
-}
-
-fn config_path_from_process() -> Option<PathBuf> {
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        if arg == "--config" {
-            return args.next().map(PathBuf::from);
-        }
-        if let Some(path) = arg.strip_prefix("--config=") {
-            return Some(PathBuf::from(path));
-        }
-    }
-    std::env::var_os("THALA_CONFIG").map(PathBuf::from)
+    UNKILLABLE_PIDS.with_borrow_mut(|slot| *slot = pids.into_iter().collect());
 }
 
 fn recover_one(
@@ -150,20 +136,24 @@ fn recover_one(
     lease: &thala_domain::job::UidLeaseRecord,
 ) -> io::Result<()> {
     let job = &lease.job;
+    if !lease_identity_safe(config, lease.uid, lease.gid) {
+        record_lease_held(config, job, "租約 UID 與受保護身分重疊，拒絕回收");
+        return Ok(());
+    }
     let tree_exit = tree_exit_recorded(connection, job)?;
-    let mut pids = live_pids(lease.uid);
+    let mut pids = live_pids(lease.uid)?;
     if !tree_exit || pids.is_empty() {
         clear_grace(job);
     } else if grace_elapsed(job, config.straggler_grace_secs) {
         kill_uid(lease.uid);
-        reap_children();
-        pids = live_pids(lease.uid);
+        pids = live_pids(lease.uid)?;
         if pids.is_empty() {
             clear_grace(job);
         }
     }
     if tree_exit && pids.is_empty() && lease.processes_cleared_seq.is_none() {
-        let _ = thala_store::write::mark_uid_processes_cleared(connection, job);
+        thala_store::write::mark_uid_processes_cleared(connection, job)
+            .map_err(io::Error::other)?;
     }
     if tree_exit && !pids.is_empty() {
         record_lease_held(
@@ -176,6 +166,13 @@ fn recover_one(
     if !tree_exit || !job_collected(connection, job)? || !processes_cleared(connection, job)? {
         return Ok(());
     }
+    crate::cred_grant::revoke(connection, config, job)?;
+    if !crate::cred_grant::revoked(connection, job)? {
+        record_lease_held(config, job, "憑證撤銷尚未完成");
+        return Ok(());
+    }
+    let (core_uid, core_gid) = config.core_uid.unwrap_or((lease.uid, lease.gid));
+    set_worktree_identity(connection, config, job, core_uid, core_gid)?;
     let key = attempt_key(job);
     remove_child(&Path::new(&config.paths.job_home_root).join(&key))?;
     remove_child(&Path::new(&config.paths.job_tmp_root).join(&key))?;
@@ -189,6 +186,100 @@ fn recover_one(
     }
     thala_store::write::release_uid_lease(connection, job, "cleanup complete")
         .map_err(|error| io::Error::other(error.to_string()))?;
+    Ok(())
+}
+
+fn lease_identity_safe(config: &DaemonConfig, uid: u32, gid: u32) -> bool {
+    uid != 0
+        && uid == gid
+        && ![
+            config.core_uid,
+            config.discovery_uid,
+            config.forge_uid,
+            config.release_probe_uid,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|(protected, _)| uid == protected)
+}
+
+fn set_worktree_identity(
+    connection: &Connection,
+    config: &DaemonConfig,
+    job: &JobRef,
+    uid: u32,
+    core_gid: u32,
+) -> io::Result<()> {
+    let path: Option<String> = connection
+        .query_row(
+            "SELECT path FROM worktrees WHERE job_id=?1 AND attempt=?2 AND deleted_seq IS NULL",
+            params![job.job.as_ref(), job.attempt],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(io::Error::other)?;
+    let Some(path) = path else { return Ok(()) };
+    let worktree = Path::new(&path);
+    let root = Path::new(&config.paths.worktree_root).canonicalize()?;
+    let canonical = match worktree.canonicalize() {
+        Ok(path) => path,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if canonical.parent() != Some(root.as_path())
+        || worktree.symlink_metadata()?.file_type().is_symlink()
+    {
+        return Err(io::Error::other(
+            "leased worktree is outside its registered root",
+        ));
+    }
+    // Before launch the pointer was created by the trusted worktree adapter. At cleanup never
+    // follow a job-rewritten pointer: find admin directories by their unique leased owner instead.
+    #[cfg(unix)]
+    let lease_uid = active_lease_identity(connection, job)?.map(|(uid, _)| uid);
+    let shared_admin = Path::new(&config.repo_dir).join(".git/worktrees");
+    if let Ok(entries) = fs::read_dir(&shared_admin) {
+        for entry in entries {
+            let _entry = entry?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let metadata = _entry.path().symlink_metadata()?;
+                let selected = Some(metadata.uid()) == lease_uid;
+                let pointer = fs::read_to_string(worktree.join(".git")).unwrap_or_default();
+                let launch_admin = pointer
+                    .trim()
+                    .strip_prefix("gitdir: ")
+                    .is_some_and(|path| Path::new(path) == _entry.path());
+                if metadata.is_dir() && (selected || (Some(uid) == lease_uid && launch_admin)) {
+                    own_private_tree(&_entry.path(), uid, core_gid)?;
+                }
+            }
+        }
+    }
+    own_private_tree(worktree, uid, core_gid)
+}
+
+fn own_private_tree(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() {
+        #[cfg(unix)]
+        std::os::unix::fs::lchown(path, Some(uid), Some(gid))?;
+        return Ok(());
+    }
+    best_effort_owner(path, uid, gid)?;
+    if metadata.is_dir() {
+        set_mode(path, 0o2750)?;
+        for entry in fs::read_dir(path)? {
+            own_private_tree(&entry?.path(), uid, gid)?;
+        }
+    } else {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            set_mode(path, (metadata.permissions().mode() & 0o700) | 0o440)?;
+        }
+    }
     Ok(())
 }
 
@@ -221,16 +312,17 @@ fn worktree_owned_by_uid(config: &DaemonConfig, uid: u32) -> bool {
     {
         use std::os::unix::fs::MetadataExt;
         let root = Path::new(&config.paths.worktree_root);
-        let Ok(entries) = fs::read_dir(root) else {
-            return false;
+        let entries = match fs::read_dir(root) {
+            Ok(entries) => entries,
+            Err(error) => return error.kind() != io::ErrorKind::NotFound,
         };
-        for entry in entries.flatten() {
-            if entry
-                .metadata()
-                .ok()
-                .is_some_and(|metadata| metadata.uid() == uid)
-            {
-                return true;
+        for entry in entries {
+            let metadata = entry.and_then(|entry| fs::symlink_metadata(entry.path()));
+            match metadata {
+                Ok(metadata) if metadata.uid() == uid => return true,
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => return true,
             }
         }
         false
@@ -243,71 +335,200 @@ fn worktree_owned_by_uid(config: &DaemonConfig, uid: u32) -> bool {
 }
 
 fn residual_count(uid: u32) -> u32 {
-    if current_uid() != Some(0) || fake_pid_override().is_some() {
+    if fake_pid_override().is_some() {
         return 0;
     }
-    let mut count = 0_u32;
-    let started = Instant::now();
-    for directory in ["/tmp", "/dev/shm", "/dev/mqueue"] {
-        count = count.saturating_add(count_owned(Path::new(directory), uid, started));
-        if count > 100_000 || started.elapsed() > Duration::from_secs(5) {
-            return u32::MAX;
-        }
+    if current_uid() != Some(0) {
+        return u32::MAX;
     }
-    count.saturating_add(sysv_ipc_count(uid))
+    let roots = [
+        Path::new("/tmp"),
+        Path::new("/dev/shm"),
+        Path::new("/dev/mqueue"),
+    ];
+    let started = Instant::now();
+    let visited = match cleanup_owned_paths(&roots, uid, 100_000, Duration::from_secs(5)) {
+        Ok(visited) => visited,
+        Err(_) => return u32::MAX,
+    };
+    if cleanup_sysv_ipc(uid, 100_000_usize.saturating_sub(visited), started).is_err() {
+        return u32::MAX;
+    }
+    0
 }
 
-fn count_owned(root: &Path, uid: u32, started: Instant) -> u32 {
+/// No symlink traversal, no mount traversal, and one combined entry/time budget.
+/// Errors keep the lease held; a successful pass has removed every owned entry encountered.
+fn cleanup_owned_paths(
+    roots: &[&Path],
+    uid: u32,
+    limit: usize,
+    timeout: Duration,
+) -> io::Result<usize> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let mut count = 0_u32;
-        let mut stack = vec![root.to_path_buf()];
-        while let Some(directory) = stack.pop() {
-            if count > 100_000 || started.elapsed() > Duration::from_secs(5) {
-                return u32::MAX;
-            }
-            let Ok(entries) = fs::read_dir(&directory) else {
-                continue;
+        let started = Instant::now();
+        let mut visited = 0;
+        for root in roots {
+            let root_metadata = match fs::symlink_metadata(root) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
             };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let Ok(metadata) = fs::symlink_metadata(&path) else {
-                    continue;
-                };
-                if metadata.uid() == uid {
-                    let _ = fs::remove_file(&path).or_else(|_| fs::remove_dir_all(&path));
-                    count = count.saturating_add(1);
+            if !root_metadata.is_dir() {
+                return Err(io::Error::other("residual root is not a real directory"));
+            }
+            let mut stack = vec![(root.to_path_buf(), false)];
+            while let Some((path, after_children)) = stack.pop() {
+                if started.elapsed() >= timeout || visited >= limit {
+                    return Err(io::Error::other(
+                        "UID residual scan exceeded its entry/time bound",
+                    ));
                 }
-                if metadata.file_type().is_dir() {
-                    stack.push(path);
+                let metadata = match fs::symlink_metadata(&path) {
+                    Ok(metadata) => metadata,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error),
+                };
+                if metadata.dev() != root_metadata.dev() {
+                    return Err(io::Error::other(
+                        "UID residual scan encountered a mount boundary",
+                    ));
+                }
+                if after_children {
+                    if path != *root && metadata.uid() == uid {
+                        fs::remove_dir(&path)?;
+                    }
+                    continue;
+                }
+                visited += 1;
+                if metadata.is_dir() {
+                    stack.push((path.clone(), true));
+                    for entry in fs::read_dir(&path)? {
+                        if started.elapsed() >= timeout || visited + stack.len() >= limit {
+                            return Err(io::Error::other(
+                                "UID residual scan exceeded its entry/time bound",
+                            ));
+                        }
+                        stack.push((entry?.path(), false));
+                    }
+                } else if metadata.uid() == uid {
+                    fs::remove_file(&path)?;
                 }
             }
         }
-        count
+        Ok(visited)
     }
     #[cfg(not(unix))]
     {
-        let _ = (root, uid, started);
-        0
+        let _ = (roots, uid, limit, timeout);
+        Err(io::Error::other("UID residual scan requires Linux"))
     }
 }
 
-fn sysv_ipc_count(uid: u32) -> u32 {
-    let output = std::process::Command::new("ipcs")
-        .args(["-m", "-q", "-s"])
-        .output();
-    let Ok(output) = output else {
-        return 0;
+#[cfg(any(target_os = "linux", test))]
+fn owned_ipc_ids(table: &str, id_column: &str, uid: u32) -> io::Result<Vec<u32>> {
+    let mut lines = table.lines();
+    let header = lines
+        .next()
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect::<Vec<_>>();
+    let owner = header.iter().position(|name| *name == "uid");
+    let id = header.iter().position(|name| *name == id_column);
+    let (Some(owner), Some(id)) = (owner, id) else {
+        return Err(io::Error::other("unrecognized SysV IPC table header"));
     };
-    if !output.status.success() {
-        return 0;
+    let mut ids = Vec::new();
+    for line in lines.filter(|line| !line.trim().is_empty()) {
+        let columns = line.split_whitespace().collect::<Vec<_>>();
+        let number = |index: usize| {
+            columns
+                .get(index)
+                .and_then(|value| value.parse::<u32>().ok())
+                .ok_or_else(|| io::Error::other("unreadable SysV IPC table row"))
+        };
+        if number(owner)? == uid {
+            ids.push(number(id)?);
+        }
     }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let uid_text = uid.to_string();
-    text.lines()
-        .filter(|line| line.split_whitespace().any(|field| field == uid_text))
-        .count() as u32
+    Ok(ids)
+}
+
+#[cfg(target_os = "linux")]
+fn read_ipc_table(
+    path: &Path,
+    remaining: &mut usize,
+    started: Instant,
+    timeout: Duration,
+) -> io::Result<String> {
+    use std::io::Read;
+    if started.elapsed() >= timeout {
+        return Err(io::Error::other(
+            "UID residual scan exceeded its time bound",
+        ));
+    }
+    const MAX_BYTES: u64 = 16 * 1024 * 1024;
+    let mut body = String::new();
+    fs::File::open(path)?
+        .take(MAX_BYTES + 1)
+        .read_to_string(&mut body)?;
+    let entries = body.lines().count().saturating_sub(1);
+    if body.len() as u64 > MAX_BYTES || entries > *remaining || started.elapsed() >= timeout {
+        return Err(io::Error::other(
+            "UID IPC scan exceeded its entry/time bound",
+        ));
+    }
+    *remaining -= entries;
+    Ok(body)
+}
+
+fn cleanup_sysv_ipc(uid: u32, remaining: usize, started: Instant) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    let mut remaining = remaining;
+    #[cfg(target_os = "linux")]
+    for (table, column, flag) in [
+        ("shm", "shmid", "-m"),
+        ("sem", "semid", "-s"),
+        ("msg", "msqid", "-q"),
+    ] {
+        let path = Path::new("/proc/sysvipc").join(table);
+        let ids = owned_ipc_ids(
+            &read_ipc_table(&path, &mut remaining, started, Duration::from_secs(5))?,
+            column,
+            uid,
+        )?;
+        if !ids.is_empty() {
+            crate::platform::unix::run_as_uid(uid, uid, || {
+                for id in &ids {
+                    if started.elapsed() >= Duration::from_secs(5) {
+                        return Err(io::Error::other("UID IPC cleanup exceeded its time bound"));
+                    }
+                    let status = std::process::Command::new("/usr/bin/ipcrm")
+                        .env_clear()
+                        .args([flag, &id.to_string()])
+                        .status()?;
+                    if !status.success() {
+                        return Err(io::Error::other("UID-owned SysV IPC removal failed"));
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        if !owned_ipc_ids(
+            &read_ipc_table(&path, &mut remaining, started, Duration::from_secs(5))?,
+            column,
+            uid,
+        )?
+        .is_empty()
+        {
+            return Err(io::Error::other("UID-owned SysV IPC remains"));
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (uid, remaining, started);
+    Ok(())
 }
 
 fn tree_exit_recorded(connection: &Connection, job: &JobRef) -> io::Result<bool> {
@@ -370,9 +591,9 @@ fn lease_pool(connection: &Connection, job: &JobRef) -> io::Result<Option<UidPoo
     .transpose()
 }
 
-fn live_pids(uid: u32) -> Vec<u32> {
+fn live_pids(uid: u32) -> io::Result<Vec<u32>> {
     if let Some(pids) = fake_pid_override() {
-        return pids;
+        return Ok(pids);
     }
     #[cfg(unix)]
     {
@@ -381,14 +602,14 @@ fn live_pids(uid: u32) -> Vec<u32> {
     #[cfg(not(unix))]
     {
         let _ = uid;
-        Vec::new()
+        Ok(Vec::new())
     }
 }
 
 fn fake_pid_override() -> Option<Vec<u32>> {
     #[cfg(any(test, feature = "test-support"))]
     {
-        FAKE_PIDS.lock().ok().and_then(|slot| slot.clone())
+        FAKE_PIDS.with_borrow(Clone::clone)
     }
     #[cfg(not(any(test, feature = "test-support")))]
     {
@@ -397,73 +618,95 @@ fn fake_pid_override() -> Option<Vec<u32>> {
 }
 
 #[cfg(unix)]
-fn scan_proc_uids(uid: u32) -> Vec<u32> {
+fn scan_proc_uids(uid: u32) -> io::Result<Vec<u32>> {
+    scan_proc_uids_at(Path::new("/proc"), uid)
+}
+
+#[cfg(unix)]
+fn scan_proc_uids_at(root: &Path, uid: u32) -> io::Result<Vec<u32>> {
     let mut pids = Vec::new();
-    let Ok(entries) = fs::read_dir("/proc") else {
-        return pids;
-    };
-    for entry in entries.flatten() {
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
         let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
             continue;
         };
-        let status = entry.path().join("status");
-        if status_uid(&status) == Some(uid) {
+        let text = match fs::read_to_string(entry.path().join("status")) {
+            Ok(text) => text,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let line = text
+            .lines()
+            .find(|line| line.starts_with("Uid:"))
+            .ok_or_else(|| io::Error::other("/proc status has no UID identity"))?;
+        let identities = line
+            .split_whitespace()
+            .skip(1)
+            .map(str::parse::<u32>)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(io::Error::other)?;
+        if identities.len() != 4 {
+            return Err(io::Error::other("/proc status has incomplete UID identity"));
+        }
+        if identities.contains(&uid) {
             pids.push(pid);
         }
     }
     pids.sort_unstable();
-    pids
-}
-
-#[cfg(unix)]
-fn status_uid(path: &Path) -> Option<u32> {
-    let text = fs::read_to_string(path).ok()?;
-    let line = text.lines().find(|line| line.starts_with("Uid:"))?;
-    line.split_whitespace().nth(1)?.parse().ok()
+    Ok(pids)
 }
 
 fn kill_uid(uid: u32) {
-    if uid == current_uid().unwrap_or(u32::MAX) {
-        return;
-    }
     #[cfg(any(test, feature = "test-support"))]
-    if FAKE_PIDS.lock().ok().is_some_and(|slot| slot.is_some()) {
-        let unkillable = UNKILLABLE_PIDS
-            .lock()
-            .ok()
-            .map(|slot| slot.clone())
-            .unwrap_or_default();
-        if let Ok(mut slot) = FAKE_PIDS.lock() {
-            if let Some(pids) = slot.as_mut() {
+    if fake_pid_override().is_some() {
+        let unkillable = UNKILLABLE_PIDS.with_borrow(Clone::clone);
+        FAKE_PIDS.with_borrow_mut(|slot| {
+            if let Some(pids) = slot {
                 pids.retain(|pid| unkillable.contains(pid));
             }
-        }
+        });
         return;
     }
-    if current_uid() != Some(0) {
-        return;
-    }
-    let _ = std::process::Command::new("pkill")
-        .args(["-KILL", "-u", &uid.to_string()])
-        .status();
+    kill_uid_processes(uid);
 }
 
-fn reap_children() {
+fn kill_uid_processes(uid: u32) {
     #[cfg(unix)]
     {
-        // A real kill may have reparented children onto this process when it is a subreaper.
-        // `(0, 0)` and `ECHILD` end the loop; the round cap stops a respawner from spinning.
-        for _ in 0..32 {
-            if reap_once_is_idle() {
-                break;
-            }
+        if current_uid() != Some(0) || uid == 0 {
+            return;
         }
+        let _ = crate::platform::unix::run_as_uid(0, 0, || {
+            // This child never owns the daemon's Git/discovery worker children. Orphaned job
+            // processes are adopted and waited for by the container's tini subreaper.
+            for _ in 0..10 {
+                let pids = scan_proc_uids(uid)?;
+                if pids.is_empty() {
+                    break;
+                }
+                let mut kill = std::process::Command::new("/bin/kill");
+                kill.env_clear().args(["-KILL", "--"]);
+                for pid in pids {
+                    kill.arg(pid.to_string());
+                }
+                let _ = kill.status()?;
+                reap_with_bound(crate::platform::unix::reap_one_child_is_idle);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(())
+        });
     }
+    #[cfg(not(unix))]
+    let _ = uid;
 }
 
 #[cfg(unix)]
-fn reap_once_is_idle() -> bool {
-    crate::platform::unix::reap_one_child_is_idle()
+fn reap_with_bound(mut idle: impl FnMut() -> bool) {
+    for _ in 0..32 {
+        if idle() {
+            break;
+        }
+    }
 }
 
 fn grace_elapsed(job: &JobRef, grace_secs: u64) -> bool {
@@ -519,6 +762,12 @@ fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
 }
 
 fn best_effort_owner(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
+    // Non-root unit fixtures exercise the filesystem protocol, not UID isolation.
+    // Real UID assertions live in the ignored CI root-mode integration tests.
+    #[cfg(test)]
+    if current_uid() != Some(0) {
+        return Ok(());
+    }
     #[cfg(unix)]
     {
         match crate::platform::unix::set_owner(path, uid, gid) {
@@ -582,6 +831,71 @@ fn claim_for(_config: &DaemonConfig, _job: &JobRef) -> Option<ClaimId> {
 mod tests {
     use super::*;
     use thala_domain::ids::JobId;
+
+    #[cfg(unix)]
+    #[test]
+    fn s11_6_residual_cleanup_counts_every_entry_and_fails_closed_at_limit() {
+        use std::os::unix::fs::MetadataExt;
+        let root = tempfile::tempdir().unwrap();
+        let uid = fs::metadata(root.path()).unwrap().uid();
+        for index in 0..3 {
+            fs::write(root.path().join(index.to_string()), b"residual").unwrap();
+        }
+        assert!(cleanup_owned_paths(&[root.path()], uid, 1, Duration::from_secs(5)).is_err());
+        cleanup_owned_paths(&[root.path()], uid, 100, Duration::from_secs(5)).unwrap();
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn s11_6_residual_cleanup_never_follows_symlinks() {
+        use std::os::unix::fs::{symlink, MetadataExt};
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("keep"), b"outside").unwrap();
+        symlink(outside.path(), root.path().join("link")).unwrap();
+        let uid = fs::metadata(root.path()).unwrap().uid();
+        cleanup_owned_paths(&[root.path()], uid, 100, Duration::from_secs(5)).unwrap();
+        assert!(outside.path().join("keep").is_file());
+        assert!(root.path().join("link").symlink_metadata().is_err());
+    }
+
+    #[test]
+    fn s11_6_sysv_ipc_selection_uses_owner_column_not_an_unrelated_number() {
+        let table = "key shmid perms size cpid lpid nattch uid gid cuid cgid\n0 88 644 24100 1 0 0 10 10 10 10\n0 99 644 4096 1 0 0 24100 24100 24100 24100\n";
+        assert_eq!(owned_ipc_ids(table, "shmid", 24100).unwrap(), vec![99]);
+        assert!(owned_ipc_ids("invalid header", "shmid", 24100).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn s11_6_sysv_scan_shares_the_entry_and_time_bound() {
+        let root = tempfile::tempdir().unwrap();
+        let table = root.path().join("ipc");
+        fs::write(&table, b"header\nentry one\nentry two\n").unwrap();
+        assert!(read_ipc_table(&table, &mut 1, Instant::now(), Duration::from_secs(5)).is_err());
+        assert!(read_ipc_table(&table, &mut 10, Instant::now(), Duration::ZERO).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn s11_6_unreadable_worktree_root_cannot_prove_cleanup() {
+        let root = tempfile::tempdir().unwrap();
+        let config = config_at(root.path());
+        fs::write(&config.paths.worktree_root, b"not a directory").unwrap();
+        assert!(worktree_owned_by_uid(&config, 39999));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn s11_6_proc_scan_checks_all_uid_columns_and_refuses_malformed_status() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("5")).unwrap();
+        fs::write(root.path().join("5/status"), b"Uid:\t1\t24100\t1\t1\n").unwrap();
+        assert_eq!(scan_proc_uids_at(root.path(), 24100).unwrap(), vec![5]);
+        fs::write(root.path().join("5/status"), b"incomplete status\n").unwrap();
+        assert!(scan_proc_uids_at(root.path(), 24100).is_err());
+    }
 
     fn config_at(root: &Path) -> DaemonConfig {
         let mut paths = crate::config::runtime_paths_from(root, root);
@@ -672,14 +986,86 @@ mod tests {
     }
 
     #[test]
+    fn s11_6_container_collection_requires_a_lease_even_when_it_is_missing() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = config_at(root.path());
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let job = JobRef {
+            job: "missing".into(),
+            attempt: 1,
+        };
+        assert!(!collection_allowed(&connection, &config, &job).unwrap());
+        config.deployment = DeploymentKind::Local;
+        assert!(collection_allowed(&connection, &config, &job).unwrap());
+    }
+
+    #[test]
+    fn s11_6_core_uid_lease_is_held_without_killing_or_releasing_core() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = config_at(directory.path());
+        config.core_uid = Some((39999, 39999));
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let job = seed(&connection, 1);
+        record_exit(&connection);
+        test_set_live_pids(Some(vec![]));
+        tick(&connection, &config).unwrap();
+        assert!(!processes_cleared(&connection, &job).unwrap());
+        assert_eq!(
+            thala_store::facts::load_uid_leases(&connection, false)
+                .unwrap()
+                .len(),
+            1
+        );
+        test_set_live_pids(None);
+    }
+
+    #[test]
+    fn s11_6_live_uid_at_launch_is_held_without_materialization() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = config_at(directory.path());
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let job = seed(&connection, 0);
+        test_set_live_pids(Some(vec![7]));
+        assert!(lease_apply(&connection, &config, &job).is_err());
+        assert!(!Path::new(&config.paths.attempt_objects_root)
+            .join("job-1@1")
+            .exists());
+        test_set_live_pids(None);
+    }
+
+    #[test]
+    fn s17d_1_candidate_home_tmp_and_gitconfig_are_attempt_private() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = config_at(directory.path());
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let job = seed(&connection, 0);
+        connection
+            .execute("UPDATE uid_leases SET pool='candidate_test'", [])
+            .unwrap();
+        lease_apply(&connection, &config, &job).unwrap();
+        let home = Path::new(&config.paths.candidate_test_root).join("job-1@1/home");
+        assert!(home.join(".gitconfig").is_file());
+        let env = crate::launch::container_job_environment(
+            &config,
+            &job,
+            &home.display().to_string(),
+            39999,
+        );
+        assert_eq!(
+            env["TMPDIR"],
+            home.parent().unwrap().join("tmp").display().to_string()
+        );
+        assert!(!env.contains_key("THALA_CONFIG"));
+    }
+
+    #[test]
     fn s11_6_uid_lease_reconciled_after_daemon_crash() {
         let directory = tempfile::tempdir().unwrap();
         let config = config_at(directory.path());
-        remember_config_for_test(&config);
         test_set_live_pids(None);
         let connection = thala_store::connection::open_in_memory().unwrap();
         let job = seed(&connection, 0);
-        reconcile(&connection).unwrap();
+        reconcile(&connection, &config).unwrap();
         assert!(!processes_cleared(&connection, &job).unwrap());
         let released: Option<i64> = connection
             .query_row(
@@ -695,14 +1081,13 @@ mod tests {
     fn s11_6_uid_reap_converges_with_respawner_and_bounded_rounds() {
         let directory = tempfile::tempdir().unwrap();
         let config = config_at(directory.path());
-        remember_config_for_test(&config);
         let connection = thala_store::connection::open_in_memory().unwrap();
         let job = seed(&connection, 1);
         record_exit(&connection);
         fs::create_dir_all(directory.path().join("homes").join("job-1@1")).unwrap();
         test_set_unkillable_pids([7]);
         test_set_live_pids(Some(vec![7]));
-        tick(&connection).unwrap();
+        tick(&connection, &config).unwrap();
         assert!(!processes_cleared(&connection, &job).unwrap());
         let doctor = fs::read(directory.path().join("state").join("daemon-doctor.json")).unwrap();
         let entries: Vec<DoctorEntry> = serde_json::from_slice(&doctor).unwrap();
@@ -712,7 +1097,7 @@ mod tests {
 
         test_set_unkillable_pids([]);
         test_set_live_pids(Some(vec![]));
-        tick(&connection).unwrap();
+        tick(&connection, &config).unwrap();
         assert!(processes_cleared(&connection, &job).unwrap());
         let released: Option<i64> = connection
             .query_row(
@@ -729,13 +1114,7 @@ mod tests {
     #[test]
     fn lease_apply_writes_gitconfig_and_attempt_directory() {
         let directory = tempfile::tempdir().unwrap();
-        let mut config = config_at(directory.path());
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let metadata = fs::metadata("/proc/self").unwrap();
-            config.core_uid = Some((metadata.uid(), metadata.gid()));
-        }
+        let config = config_at(directory.path());
         let connection = thala_store::connection::open_in_memory().unwrap();
         let job = seed(&connection, 0);
         #[cfg(unix)]
@@ -770,7 +1149,6 @@ mod tests {
     fn s11_6_reused_uid_cannot_alter_prior_attempt_objects() {
         let directory = tempfile::tempdir().unwrap();
         let config = config_at(directory.path());
-        remember_config_for_test(&config);
         test_set_live_pids(Some(Vec::new()));
         let connection = thala_store::connection::open_in_memory().unwrap();
         let job = seed(&connection, 1);
@@ -778,7 +1156,7 @@ mod tests {
         lease_apply(&connection, &config, &job).unwrap();
         let prior = directory.path().join("objects").join("job-1@1");
         fs::write(prior.join("MARKER"), b"prior-attempt").unwrap();
-        tick(&connection).unwrap();
+        tick(&connection, &config).unwrap();
         assert!(!prior.exists(), "released attempt objects must be removed");
 
         connection
@@ -804,5 +1182,25 @@ mod tests {
         assert!(!next.join("MARKER").exists());
         assert!(!prior.join("MARKER").exists());
         test_set_live_pids(None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn s11_6_uid_reaper_waits_are_bounded_and_stop_on_idle() {
+        let mut calls = 0;
+        super::reap_with_bound(|| {
+            calls += 1;
+            true
+        });
+        assert_eq!(calls, 1, "WNOHANG (0,0) must stop immediately");
+        calls = 0;
+        super::reap_with_bound(|| {
+            calls += 1;
+            false
+        });
+        assert_eq!(
+            calls, 32,
+            "continuously ready children must have a round bound"
+        );
     }
 }

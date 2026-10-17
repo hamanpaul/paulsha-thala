@@ -5,6 +5,32 @@ use thala_store::connection::open_in_memory;
 use thala_store::write::record_refresh_freshness;
 
 #[test]
+fn completion_without_a_start_stamp_keeps_a_new_manual_request() {
+    let connection = open_in_memory().unwrap();
+    record_refresh_freshness(
+        &connection,
+        RefreshKind::AgentDiscovery,
+        200,
+        Some("manual agent refresh requested"),
+    )
+    .unwrap();
+    for error in [None, Some("agent discovery running")] {
+        thala_store::write::complete_refresh_freshness_without_start(
+            &connection,
+            RefreshKind::AgentDiscovery,
+            250,
+            error,
+        )
+        .unwrap();
+        let (started, error): (i64, String) = connection.query_row(
+            "SELECT last_started_unix,last_error FROM refresh_freshness WHERE kind='agent_discovery'", [],
+            |row| Ok((row.get(0)?,row.get(1)?))).unwrap();
+        assert_eq!(started, 200);
+        assert_eq!(error, "manual agent refresh requested");
+    }
+}
+
+#[test]
 fn older_refresh_completion_keeps_a_newer_request() {
     let connection = open_in_memory().unwrap();
     record_refresh_freshness(

@@ -332,6 +332,11 @@ fn launch_validation_failures(
     config: &DaemonConfig,
 ) -> Vec<String> {
     let mut failures = Vec::new();
+    if config.deployment == crate::config::DeploymentKind::Container
+        && !container_uid_allowed(launch.isolation, launch.uid_gid, config.core_uid)
+    {
+        failures.push("UID separation is required for every container job".into());
+    }
     if let Some(detail) = wrapper_invocation_violation(
         launch.format_version,
         &launch.nonce,
@@ -356,6 +361,16 @@ fn launch_validation_failures(
         failures.push(format!("shell_program: {detail}"));
     }
     failures
+}
+
+fn container_uid_allowed(
+    isolation: thala_domain::job::JobIsolation,
+    identity: Option<(u32, u32)>,
+    core: Option<(u32, u32)>,
+) -> bool {
+    matches!((isolation, identity, core),
+        (thala_domain::job::JobIsolation::UidSeparated, Some((uid, gid)), Some((core_uid, _)))
+            if uid != 0 && uid != core_uid && gid == uid)
 }
 
 /// A Bash job on Windows must not run the WSL launcher from `System32`, which has no Git for
@@ -1414,7 +1429,11 @@ fn builder_head_for_measurement(
     git: &thala_git::cli::GitCli,
     worktree: &Path,
 ) -> io::Result<(Option<String>, Option<thala_domain::ids::CommitId>, bool)> {
-    let context = crate::objects_import::object_context(launch)?;
+    let context = if config.deployment == crate::config::DeploymentKind::Container {
+        crate::objects_import::object_context(launch)?
+    } else {
+        BTreeMap::new()
+    };
     let env = crate::objects_import::context_env(&context);
     if env.is_empty() {
         let head_branch = git
@@ -1432,7 +1451,13 @@ fn builder_head_for_measurement(
     }
     let timeout = Duration::from_secs(config.object_import_timeout_secs.max(1));
     if let Some(directory) = context.get("GIT_OBJECT_DIRECTORY") {
-        if crate::objects_import::validate_attempt_object_dir(Path::new(directory)).is_err() {
+        if let Err(error) = crate::objects_import::validate_attempt_object_dir(Path::new(directory))
+        {
+            crate::objects_import::record_import_rejected(
+                &config.paths,
+                launch,
+                &error.to_string(),
+            );
             return Ok((None, None, false));
         }
     }
@@ -1706,6 +1731,36 @@ fn invalid_data(message: impl Into<String>) -> io::Error {
 
 #[cfg(test)]
 mod launch_validation_tests {
+    #[test]
+    fn s11_6_container_wrapper_refuses_same_uid_or_privileged_identity() {
+        use thala_domain::job::JobIsolation::{SameUidOptIn, UidSeparated};
+        let core = Some((23003, 23003));
+        assert!(!super::container_uid_allowed(
+            SameUidOptIn,
+            Some((24100, 24100)),
+            core
+        ));
+        assert!(!super::container_uid_allowed(
+            UidSeparated,
+            Some((0, 0)),
+            core
+        ));
+        assert!(!super::container_uid_allowed(
+            UidSeparated,
+            Some((23003, 23003)),
+            core
+        ));
+        assert!(!super::container_uid_allowed(
+            UidSeparated,
+            Some((24100, 23003)),
+            core
+        ));
+        assert!(super::container_uid_allowed(
+            UidSeparated,
+            Some((24100, 24100)),
+            core
+        ));
+    }
     use super::{
         adopt_mechanically_observed_skills, empty_collected_facts, wrapper_invocation_valid,
     };

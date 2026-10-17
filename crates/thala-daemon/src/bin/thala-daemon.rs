@@ -344,7 +344,7 @@ fn run_daemon() -> io::Result<()> {
     thala_daemon::release::startup()?;
     thala_daemon::cred::sync_config(&config)?;
     thala_daemon::discovery::clear_stale_temporary_homes(Path::new(&config.paths.job_tmp_root))?;
-    thala_daemon::uid_lease::reconcile(&connection)?;
+    thala_daemon::uid_lease::reconcile(&connection, &config)?;
     thala_daemon::gates::load(&connection)?;
     let (instance_source, epoch) = runtime_epoch()?;
     let previous = load_runtime_instance(&connection).map_err(store_io)?;
@@ -2136,6 +2136,7 @@ fn rediscover_uncollected_jobs(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn drain_discovery(
     receivers: &mut Vec<std::sync::mpsc::Receiver<thala_domain::agent::DiscoveryRecord>>,
     completed: &mut VecDeque<thala_domain::agent::DiscoveryRecord>,
@@ -2307,7 +2308,7 @@ fn persist_discovery(
         )
         .map_err(store_io)?;
     } else {
-        thala_store::write::record_refresh_freshness(
+        thala_store::write::complete_refresh_freshness_without_start(
             connection,
             thala_domain::release::RefreshKind::AgentDiscovery,
             now,

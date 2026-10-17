@@ -7,8 +7,9 @@ use rusqlite::OptionalExtension;
 use thala_domain::agent::{
     gate_verdict_from_exit, BuildLocationFacts, DiscoverySignalKind, HarnessKind, LoginState,
 };
-use thala_domain::budget::Units;
-use thala_domain::budget::{LedgerEntry, LedgerKind, SettlementKey};
+use thala_domain::budget::{
+    LedgerEntry, LedgerKind, SettlementKey, Units, UsageRecord, UsageSourceKind,
+};
 use thala_domain::candidate::SubjectSurfaces;
 use thala_domain::candidate::{
     AcceptanceRecord, Candidate, CandidateChecks, CandidateIdentity, CandidateOrigin, Lineage,
@@ -25,6 +26,10 @@ use thala_domain::job::{
     JobStateKind, RediscoverFacts, RediscoverOutcome, RuntimeRecord, TerminalRecord,
 };
 use thala_domain::plan::{AcceptanceProducer, Plan, StageOutput};
+use thala_domain::resource::{
+    merge_quota_windows, QuotaSourceKind, QuotaWindowKind, QuotaWindowRecord,
+    SubscriptionAvailability,
+};
 use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
 use thala_domain::spec::VerificationKind;
 use thala_store::connection::Connection;
@@ -35,6 +40,7 @@ use crate::envelope_io::{read_json, read_limited_nofollow};
 use crate::platform::ProcessTreePort;
 
 const TERMINAL_LIMIT: usize = 16 * 1024 * 1024;
+const STDOUT_LIMIT: usize = 16 * 1024 * 1024;
 
 pub(crate) fn harvest_ready_jobs(
     connection: &Connection,
@@ -149,11 +155,12 @@ fn harvest_job(
             Err(_) => (None, true),
         },
     };
-    let facts = thala_store::facts::load_claim_facts_with_runtime(
+    let facts = thala_store::facts::load_claim_facts_with_runtime_and_quota_ttl(
         connection,
         &job.claim,
         runtime_instance_id,
         now,
+        config.weekly_quota_ttl_secs,
     )
     .map_err(store_error)?;
     let exits =
@@ -275,7 +282,29 @@ fn harvest_job(
     )?;
     let planner_plan = planner_plan_output(&facts, job, &result);
     let (settle, release) = settlement_entries(connection, job)?;
-    let quota = quota_after_job(&facts, &launch, terminal.as_ref(), &result, now);
+    // Core must never traverse job HOME (0700, owned by a different UID).
+    // Optional telemetry errors must not hold terminal collection or settlement hostage.
+    let stdout = compact_job_events(&runtime_dir.join("stdout.log"), runtime.launched_unix)
+        .unwrap_or_else(|error| {
+            eprintln!("job usage 觀測無法讀取：{error}");
+            Vec::new()
+        });
+    let usage = usage_from_stdout(
+        &job.agent_model.harness,
+        &job.r#ref,
+        &job.agent_model,
+        &stdout,
+    );
+    let quota = quota_after_job(
+        &facts,
+        &launch,
+        terminal.as_ref(),
+        &result,
+        now,
+        &stdout,
+        config.weekly_quota_ttl_secs,
+        runtime.launched_unix,
+    );
     let capability = matches!(launch.kind, thala_domain::job::LaunchKind::Harness)
         .then(|| {
             let current = facts.snapshots.get(&SnapshotKind::AgentCapability);
@@ -297,11 +326,12 @@ fn harvest_job(
         release,
         quota,
     };
-    thala_store::write::harvest_job_result_with_capability_before_commit_and_touched_paths(
+    thala_store::write::harvest_job_result_with_capability_before_commit_and_touched_paths_and_usage(
         connection,
         &record,
         capability.as_ref(),
         candidate_touched_paths,
+        usage.as_ref(),
         now,
         || crate::crash_point::crash_point(crate::crash_point::CrashPoint::CoreHarvestBeforeCommit),
     )
@@ -1236,14 +1266,34 @@ fn select_surfaces(
         .collect()
 }
 
+struct StdoutQuota<'a> {
+    launched_unix: u64,
+    rollout: &'a [QuotaWindowRecord],
+    harness: &'a str,
+    stdout: &'a [u8],
+    outcome: &'a JobOutcome,
+    markers: &'a BTreeSet<thala_domain::agent::FailureMarker>,
+    now: u64,
+    weekly_ttl_secs: u64,
+    retry_after_secs: Option<u64>,
+}
+
+#[allow(clippy::too_many_arguments)] // Collection time and launch lower bound have different semantics.
 fn quota_after_job(
     facts: &thala_domain::facts::ClaimFacts,
     launch: &thala_domain::job::LaunchRecord,
     terminal: Option<&TerminalRecord>,
     result: &JobResult,
     now: u64,
-) -> Option<thala_domain::resource::SubscriptionAvailability> {
+    stdout: &[u8],
+    weekly_ttl_secs: u64,
+    launched_unix: u64,
+) -> Option<SubscriptionAvailability> {
     if !matches!(launch.kind, thala_domain::job::LaunchKind::Harness) {
+        return None;
+    }
+    // pi 的額度不寫 Quota snapshot，即使 stdout 帶有訂閱事件或 job 以額度錯誤結束。
+    if launch.agent_model.harness == "pi" {
         return None;
     }
     let mut matches = facts
@@ -1260,29 +1310,845 @@ fn quota_after_job(
     let markers = terminal
         .map(|record| record.failure_markers.clone())
         .unwrap_or_default();
-    quota_from_observation(
+    quota_snapshot_after_stdout(
         previous,
-        &result.outcome,
-        &markers,
-        now,
-        terminal.and_then(|record| record.rate_limit_retry_after_secs),
+        &StdoutQuota {
+            harness: &launch.agent_model.harness,
+            stdout,
+            outcome: &result.outcome,
+            markers: &markers,
+            now,
+            weekly_ttl_secs,
+            retry_after_secs: terminal.and_then(|record| record.rate_limit_retry_after_secs),
+            launched_unix,
+            rollout: terminal.map_or(&[], |record| record.quota_windows.as_slice()),
+        },
     )
 }
 
+fn quota_snapshot_after_stdout(
+    previous: &SubscriptionAvailability,
+    observation: &StdoutQuota<'_>,
+) -> Option<SubscriptionAvailability> {
+    if observation.harness == "pi" {
+        return None;
+    }
+    let mut base = if observation.rollout.is_empty() {
+        previous.clone()
+    } else {
+        merge_quota_windows(
+            previous,
+            observation.rollout,
+            observation.now,
+            observation.weekly_ttl_secs,
+        )
+    };
+    let mut has_window = !observation.rollout.is_empty();
+    for value in json_values(observation.stdout) {
+        let reliable = event_time(&value).is_some();
+        for mut window in
+            quota_windows_from_event(observation.harness, &value, observation.launched_unix)
+        {
+            if window.used_pct.is_none() {
+                continue;
+            }
+            has_window = true;
+            if !reliable {
+                // No event clock: a concurrent job's launch time cannot order observations.
+                // Until the current reset/expiry, only deplete and retain its expiry anchor.
+                let current =
+                    merge_quota_windows(&base, &[], observation.now, observation.weekly_ttl_secs);
+                let (used, reset, observed) = match window.window {
+                    QuotaWindowKind::Weekly => (
+                        current.weekly_remaining_pct.map(|pct| 100 - pct),
+                        current.weekly_reset_unix,
+                        current.weekly_observed_unix,
+                    ),
+                    QuotaWindowKind::FiveHour => (
+                        current
+                            .five_hour_observed_unix
+                            .filter(|_| {
+                                current
+                                    .five_hour_reset_unix
+                                    .map_or(true, |reset| reset > observation.now)
+                            })
+                            .map(|_| if current.five_hour_exhausted { 100 } else { 0 }),
+                        current.five_hour_reset_unix,
+                        current.five_hour_observed_unix,
+                    ),
+                };
+                // Even after TTL expiry, an untimed event cannot be ordered by launch.
+                // Reuse the previous clock so depletion upgrades survive without renewing TTL.
+                window.observed_unix = observed
+                    .unwrap_or(window.observed_unix)
+                    .max(window.observed_unix);
+                if let Some(used) = used {
+                    if window
+                        .resets_at_unix
+                        .is_some_and(|reset| reset <= observation.now)
+                    {
+                        continue;
+                    }
+                    window.used_pct = Some(used.max(window.used_pct.unwrap()));
+                    window.resets_at_unix = reset;
+                    window.observed_unix = observed.unwrap_or(window.observed_unix);
+                }
+            }
+            base = merge_quota_windows(
+                &base,
+                &[window],
+                observation.now,
+                observation.weekly_ttl_secs,
+            );
+        }
+    }
+    match quota_from_observation(
+        &base,
+        observation.outcome,
+        observation.markers,
+        observation.now,
+        observation.retry_after_secs,
+        observation.weekly_ttl_secs,
+    ) {
+        Some(failed) => Some(failed),
+        None if has_window && base != *previous => Some(base),
+        None => None,
+    }
+}
+
+#[cfg(test)]
+fn read_job_stdout(runtime_dir: &Path) -> Vec<u8> {
+    compact_job_events(&runtime_dir.join("stdout.log"), 0).unwrap()
+}
+
+// Only bounded, relevant observations survive; the total log length is unrestricted.
+fn compact_job_events(path: &Path, fallback_time: u64) -> io::Result<Vec<u8>> {
+    let mut retained = BTreeMap::<String, (u64, serde_json::Value)>::new();
+    stream_job_events(path, |value| {
+        if !value.is_object() {
+            return;
+        }
+        let time = event_time(&value).unwrap_or(fallback_time);
+        for harness in ["codex", "claude", "pi"] {
+            let job = thala_domain::job::JobRef {
+                job: thala_domain::ids::JobId::from("observation"),
+                attempt: 1,
+            };
+            let model = thala_domain::authorization::AgentModel {
+                harness: harness.into(),
+                model: String::new(),
+            };
+            if usage_from_event(harness, &job, &model, &value).is_some() {
+                retained.insert(format!("usage:{harness}"), (time, value.clone()));
+            }
+            for window in quota_windows_from_event(harness, &value, fallback_time) {
+                // Preserve the strongest untimed observation separately from timed events.
+                // Launch time is a lower bound, not an event ordering key.
+                let reliable = event_time(&value).is_some();
+                let key = format!("{harness}:{:?}:{reliable}", window.window);
+                let rank = if reliable {
+                    time
+                } else {
+                    u64::from(window.used_pct.unwrap_or(0))
+                };
+                if retained.get(&key).map_or(true, |(old, _)| rank >= *old) {
+                    retained.insert(key, (rank, value.clone()));
+                }
+            }
+        }
+        if value.get("type").and_then(serde_json::Value::as_str) == Some("thread.started") {
+            if let Some(id) = value.get("thread_id").and_then(serde_json::Value::as_str) {
+                // Keep at most two identities: ambiguity is terminal for rollout attribution.
+                let key = format!("thread:{id}");
+                if retained
+                    .keys()
+                    .filter(|key| key.starts_with("thread:"))
+                    .count()
+                    < 2
+                {
+                    retained.insert(key, (time, value));
+                }
+            }
+        }
+    })?;
+    let mut bytes = Vec::new();
+    for (_, value) in retained.into_values() {
+        serde_json::to_writer(&mut bytes, &value)
+            .map_err(|error| invalid_data(&error.to_string()))?;
+        bytes.push(b'\n');
+    }
+    Ok(bytes)
+}
+
+/// Called only by the wrapper while it still has job HOME access.
+/// No transcript, identity, or credential bytes cross into the terminal observation.
+pub(crate) fn rollout_quota_windows(
+    runtime_dir: &Path,
+    launch: &thala_domain::job::LaunchRecord,
+    launched_unix: u64,
+) -> Vec<QuotaWindowRecord> {
+    if launch.agent_model.harness != "codex"
+        || !matches!(launch.kind, thala_domain::job::LaunchKind::Harness)
+    {
+        return Vec::new();
+    }
+    match read_job_output(runtime_dir, launch, launched_unix) {
+        Ok(bytes) => json_values(&bytes)
+            .iter()
+            .filter(|event| event_time(event).is_some())
+            .flat_map(|event| quota_windows_from_event("codex", event, launched_unix))
+            .collect(),
+        Err(error) => {
+            eprintln!("rollout quota 觀測無法讀取：{error}");
+            Vec::new()
+        }
+    }
+}
+
+fn read_job_output(
+    runtime_dir: &Path,
+    launch: &thala_domain::job::LaunchRecord,
+    launched_unix: u64,
+) -> io::Result<Vec<u8>> {
+    let mut stdout = compact_job_events(&runtime_dir.join("stdout.log"), launched_unix)?;
+    if launch.agent_model.harness != "codex" {
+        return Ok(stdout);
+    }
+    let ids: BTreeSet<_> = json_values(&stdout)
+        .iter()
+        .filter(|event| {
+            event.get("type").and_then(serde_json::Value::as_str) == Some("thread.started")
+        })
+        .filter_map(|event| {
+            event
+                .get("thread_id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect();
+    let Some(id) = ids.iter().next().filter(|_| ids.len() == 1) else {
+        return Ok(stdout);
+    };
+    if id.is_empty()
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Ok(stdout);
+    }
+    let home = launch
+        .env
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("CODEX_HOME"))
+        .map(|(_, value)| std::path::PathBuf::from(value))
+        .unwrap_or_else(|| Path::new(&launch.job_home).join(".codex"));
+    if !home.is_absolute() {
+        return Ok(stdout);
+    }
+    for ancestor in home.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        if let Ok(metadata) = fs::symlink_metadata(ancestor) {
+            if metadata.file_type().is_symlink() {
+                return Err(invalid_data("CODEX_HOME contains a symlink"));
+            }
+        }
+    }
+    let mut matching = Vec::new();
+    collect_job_rollouts(&home.join("sessions"), id, 0, &mut matching)?;
+    if matching.len() == 1 {
+        stdout.extend(compact_job_events(&matching[0], launched_unix)?);
+    }
+    Ok(stdout)
+}
+
+fn collect_job_rollouts(
+    directory: &Path,
+    id: &str,
+    depth: usize,
+    matching: &mut Vec<std::path::PathBuf>,
+) -> io::Result<()> {
+    if depth > 4 || matching.len() > 1 {
+        return Ok(());
+    }
+    match fs::symlink_metadata(directory) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+        Ok(_) => return Err(invalid_data("rollout directory is not a regular directory")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    }
+    let suffix = format!("-{id}.jsonl");
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            collect_job_rollouts(&entry.path(), id, depth + 1, matching)?;
+        } else if kind.is_file() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("rollout-") && name.ends_with(&suffix) {
+                matching.push(entry.path());
+            }
+        }
+        if matching.len() > 1 {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn stream_job_events(path: &Path, mut visit: impl FnMut(serde_json::Value)) -> io::Result<()> {
+    use std::io::BufRead;
+    let file = match open_job_stream(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(invalid_data("job output is not a regular file"));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if file.metadata()?.file_attributes() & 0x400 != 0 {
+            return Err(invalid_data("job output is a reparse point"));
+        }
+    }
+    let mut reader = io::BufReader::new(file);
+    let mut line = Vec::new();
+    let mut pending = Vec::new();
+    let mut oversized = false;
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            if !oversized && !line.is_empty() {
+                visit_job_line(&line, &mut pending, &mut visit);
+            }
+            break;
+        }
+        let newline = buf.iter().position(|b| *b == b'\n');
+        let count = newline.map_or(buf.len(), |i| i + 1);
+        if line.len().saturating_add(count) > STDOUT_LIMIT {
+            oversized = true;
+            line.clear();
+            pending.clear();
+        }
+        if !oversized {
+            line.extend_from_slice(&buf[..count]);
+        }
+        reader.consume(count);
+        if newline.is_some() {
+            if !oversized {
+                visit_job_line(&line, &mut pending, &mut visit);
+            }
+            line.clear();
+            oversized = false;
+        }
+    }
+    Ok(())
+}
+
+fn visit_job_line(line: &[u8], pending: &mut Vec<u8>, visit: &mut impl FnMut(serde_json::Value)) {
+    // A JSONL event or a new pretty response starts at column zero. Recover there after a
+    // truncated event; indented continuation lines may complete a bounded pretty response.
+    if line.first() == Some(&b'{') {
+        pending.clear();
+    }
+    if pending.len().saturating_add(line.len()) > STDOUT_LIMIT {
+        pending.clear();
+        return;
+    }
+    pending.extend_from_slice(line);
+    match serde_json::from_slice(pending) {
+        Ok(value) => {
+            visit(value);
+            pending.clear();
+        }
+        Err(error) if error.is_eof() => {}
+        Err(_) => pending.clear(),
+    }
+}
+
+fn open_job_stream(path: &Path) -> io::Result<fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut directory = fs::File::open(if path.is_absolute() { "/" } else { "." })?;
+        let components = path.components().collect::<Vec<_>>();
+        for (index, component) in components.iter().enumerate() {
+            let name = match component {
+                std::path::Component::Normal(name) => *name,
+                std::path::Component::RootDir => continue,
+                _ => return Err(invalid_data("job output path has a non-normal component")),
+            };
+            let last = index + 1 == components.len();
+            // /proc/self/fd anchors each lookup to the directory handle already held. Only
+            // that kernel-managed fd link is followed; O_NOFOLLOW rejects every job component.
+            let anchored = Path::new("/proc/self/fd")
+                .join(directory.as_raw_fd().to_string())
+                .join(name);
+            directory = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(
+                    libc::O_CLOEXEC
+                        | libc::O_NOFOLLOW
+                        | if last {
+                            libc::O_NONBLOCK
+                        } else {
+                            libc::O_DIRECTORY
+                        },
+                )
+                .open(anchored)?;
+        }
+        Ok(directory)
+    }
+    #[cfg(not(unix))]
+    {
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.custom_flags(0x0020_0000);
+        }
+        options.open(path)
+    }
+}
+
+// SP4 rollout timestamps are UTC RFC3339. Missing/unusable timestamps use launch time,
+// never harvest time, so delayed collection cannot refresh an old quota observation.
+fn event_time(value: &serde_json::Value) -> Option<u64> {
+    let value = value.get("timestamp")?;
+    unix_timestamp(value).or_else(|| utc_timestamp(value.as_str()?))
+}
+
+fn utc_timestamp(text: &str) -> Option<u64> {
+    let (date, time) = text.strip_suffix('Z')?.split_once('T')?;
+    let date = date
+        .split('-')
+        .map(str::parse::<u64>)
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    let time = time
+        .split('.')
+        .next()?
+        .split(':')
+        .map(str::parse::<u64>)
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    if date.len() != 3 || time.len() != 3 {
+        return None;
+    }
+    let (year, month, day) = (date[0], date[1], date[2]);
+    if !(1970..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || time[0] > 23
+        || time[1] > 59
+        || time[2] > 59
+    {
+        return None;
+    }
+    let leap = |y: u64| y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let mut months = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if leap(year) {
+        months[1] = 29;
+    }
+    if day == 0 || day > months[(month - 1) as usize] {
+        return None;
+    }
+    let days: u64 = (1970..year)
+        .map(|y| if leap(y) { 366 } else { 365 })
+        .sum::<u64>()
+        + months[..(month - 1) as usize].iter().sum::<u64>()
+        + day
+        - 1;
+    Some(days * 86400 + time[0] * 3600 + time[1] * 60 + time[2])
+}
+
+#[cfg(test)]
+fn quota_windows_from_stdout(
+    harness: &str,
+    bytes: &[u8],
+    observed_unix: u64,
+) -> Vec<QuotaWindowRecord> {
+    let mut windows = Vec::new();
+    for value in json_values(bytes) {
+        windows.extend(quota_windows_from_event(harness, &value, observed_unix));
+    }
+    windows
+}
+
+fn usage_from_stdout(
+    harness: &str,
+    job: &thala_domain::job::JobRef,
+    agent_model: &thala_domain::authorization::AgentModel,
+    bytes: &[u8],
+) -> Option<UsageRecord> {
+    let mut found = None;
+    for value in json_values(bytes) {
+        if let Some(usage) = usage_from_event(harness, job, agent_model, &value) {
+            found = Some(usage);
+        }
+    }
+    if found.is_none() {
+        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) {
+            found = usage_from_event(harness, job, agent_model, &value);
+        }
+    }
+    found
+}
+
+fn json_values(bytes: &[u8]) -> Vec<serde_json::Value> {
+    bytes
+        .split(|byte| *byte == b'\n')
+        .filter_map(|line| {
+            let line = trim_ascii(line);
+            if line.is_empty() {
+                None
+            } else {
+                serde_json::from_slice(line).ok()
+            }
+        })
+        .collect()
+}
+
+fn trim_ascii(bytes: &[u8]) -> &[u8] {
+    let start = bytes
+        .iter()
+        .position(|byte| !byte.is_ascii_whitespace())
+        .unwrap_or(bytes.len());
+    let end = bytes
+        .iter()
+        .rposition(|byte| !byte.is_ascii_whitespace())
+        .map_or(start, |index| index + 1);
+    &bytes[start..end]
+}
+
+fn quota_windows_from_event(
+    harness: &str,
+    value: &serde_json::Value,
+    observed_unix: u64,
+) -> Vec<QuotaWindowRecord> {
+    let observed_unix = event_time(value).unwrap_or(observed_unix);
+    match harness {
+        "claude" => claude_quota_windows(value, observed_unix),
+        "codex" => codex_quota_windows(value, observed_unix),
+        _ => Vec::new(),
+    }
+}
+
+fn claude_quota_windows(value: &serde_json::Value, observed_unix: u64) -> Vec<QuotaWindowRecord> {
+    let Some(event) = claude_rate_limit_event(value) else {
+        return Vec::new();
+    };
+    let Some(windows) = event.pointer("/rate_limit_info/unifiedWindows") else {
+        return Vec::new();
+    };
+    let mut records = Vec::new();
+    if let Some(window) = windows.get("seven_day") {
+        push_claude_window(&mut records, QuotaWindowKind::Weekly, window, observed_unix);
+    }
+    if let Some(window) = windows.get("five_hour") {
+        push_claude_window(
+            &mut records,
+            QuotaWindowKind::FiveHour,
+            window,
+            observed_unix,
+        );
+    }
+    records
+}
+
+fn claude_rate_limit_event(value: &serde_json::Value) -> Option<&serde_json::Value> {
+    if value.get("type").and_then(serde_json::Value::as_str) == Some("rate_limit_event") {
+        return Some(value);
+    }
+    let payload = value.get("payload")?;
+    (payload.get("type").and_then(serde_json::Value::as_str) == Some("rate_limit_event"))
+        .then_some(payload)
+}
+
+fn push_claude_window(
+    records: &mut Vec<QuotaWindowRecord>,
+    kind: QuotaWindowKind,
+    window: &serde_json::Value,
+    observed_unix: u64,
+) {
+    let Some(used_pct) = utilization_pct(window) else {
+        return;
+    };
+    records.push(QuotaWindowRecord {
+        window: kind,
+        used_pct: Some(used_pct),
+        resets_at_unix: window.get("resetsAt").and_then(unix_timestamp),
+        source: QuotaSourceKind::RealJobEvent,
+        observed_unix,
+    });
+}
+
+fn codex_quota_windows(value: &serde_json::Value, observed_unix: u64) -> Vec<QuotaWindowRecord> {
+    match named_codex_rate_limits(value) {
+        Some(Some(limits)) => codex_windows_from_limits(limits, observed_unix),
+        Some(None) => Vec::new(),
+        None => Vec::new(),
+    }
+}
+
+fn named_codex_rate_limits(value: &serde_json::Value) -> Option<Option<&serde_json::Value>> {
+    if value.get("type").and_then(serde_json::Value::as_str) == Some("token_count") {
+        return Some(object_field(value, "rate_limits"));
+    }
+    if value.get("type").and_then(serde_json::Value::as_str) == Some("event_msg") {
+        let payload = value.get("payload")?;
+        if payload.get("type").and_then(serde_json::Value::as_str) == Some("token_count") {
+            return Some(object_field(payload, "rate_limits"));
+        }
+    }
+    None
+}
+
+fn object_field<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    value.get(key).filter(|field| field.is_object())
+}
+
+fn codex_windows_from_limits(
+    limits: &serde_json::Value,
+    observed_unix: u64,
+) -> Vec<QuotaWindowRecord> {
+    let mut records = Vec::new();
+    for key in ["primary", "secondary"] {
+        let Some(window) = limits.get(key).filter(|value| value.is_object()) else {
+            continue;
+        };
+        let Some(kind) = codex_window_kind(window) else {
+            continue;
+        };
+        let Some(used_pct) = used_percent(window) else {
+            continue;
+        };
+        records.push(QuotaWindowRecord {
+            window: kind,
+            used_pct: Some(used_pct),
+            resets_at_unix: window.get("resets_at").and_then(unix_timestamp),
+            source: QuotaSourceKind::RealJobEvent,
+            observed_unix,
+        });
+    }
+    records
+}
+
+fn codex_window_kind(window: &serde_json::Value) -> Option<QuotaWindowKind> {
+    match nonneg_u64(window.get("window_minutes")?)? {
+        10_080 => Some(QuotaWindowKind::Weekly),
+        300 => Some(QuotaWindowKind::FiveHour),
+        _ => None,
+    }
+}
+
+fn utilization_pct(window: &serde_json::Value) -> Option<u8> {
+    let number = window.get("utilization")?.as_f64()?;
+    if !number.is_finite() || number < 0.0 {
+        return None;
+    }
+    percent_u8(number * 100.0)
+}
+
+fn used_percent(window: &serde_json::Value) -> Option<u8> {
+    percent_u8(window.get("used_percent")?.as_f64()?)
+}
+
+fn percent_u8(number: f64) -> Option<u8> {
+    if !number.is_finite() || number < 0.0 {
+        return None;
+    }
+    let rounded = number.round();
+    if !rounded.is_finite() {
+        return None;
+    }
+    Some(rounded.min(100.0) as u8)
+}
+
+fn unix_timestamp(value: &serde_json::Value) -> Option<u64> {
+    if let Some(number) = value.as_u64() {
+        return Some(number);
+    }
+    if let Some(number) = value.as_i64() {
+        return u64::try_from(number).ok();
+    }
+    if let Some(number) = value.as_f64() {
+        if number.is_finite() && number >= 0.0 && number <= u64::MAX as f64 {
+            return Some(number.trunc() as u64);
+        }
+        return None;
+    }
+    value.as_str().and_then(|text| text.parse().ok())
+}
+
+fn usage_from_event(
+    harness: &str,
+    job: &thala_domain::job::JobRef,
+    agent_model: &thala_domain::authorization::AgentModel,
+    value: &serde_json::Value,
+) -> Option<UsageRecord> {
+    let (source, usage) = match harness {
+        "pi" => (UsageSourceKind::ApiResponse, pi_usage(value)?),
+        "claude" => (
+            UsageSourceKind::HarnessEvents,
+            claude_or_codex_usage(value, "result", true)?,
+        ),
+        "codex" => (
+            UsageSourceKind::HarnessEvents,
+            claude_or_codex_usage(value, "turn.completed", false)?,
+        ),
+        _ => return None,
+    };
+    Some(UsageRecord {
+        job: job.clone(),
+        agent_model: agent_model.clone(),
+        source,
+        input_tokens: usage.0,
+        output_tokens: usage.1,
+        cache_read_tokens: usage.2,
+        cache_write_tokens: usage.3,
+        cost_micros: usage.4,
+    })
+}
+
+fn pi_usage(value: &serde_json::Value) -> Option<(u64, u64, u64, u64, Option<u64>)> {
+    let bytes = serde_json::to_vec(value).ok()?;
+    let (_, usage) = crate::agents::pi::parse_api_response(&bytes)?;
+    let (prompt, completion) = usage?;
+    Some((prompt, completion, 0, 0, None))
+}
+
+fn claude_or_codex_usage(
+    value: &serde_json::Value,
+    event_type: &str,
+    claude_cache: bool,
+) -> Option<(u64, u64, u64, u64, Option<u64>)> {
+    let event = typed_event(value, event_type)?;
+    let usage = event.get("usage")?;
+    let (input_key, output_key) = ("input_tokens", "output_tokens");
+    if usage.get(input_key).is_none() && usage.get(output_key).is_none() {
+        return None;
+    }
+    let input = token_field(usage, input_key)?;
+    let output = token_field(usage, output_key)?;
+    let (cache_read, cache_write) = if claude_cache {
+        (
+            token_field(usage, "cache_read_input_tokens")?,
+            token_field(usage, "cache_creation_input_tokens")?,
+        )
+    } else {
+        (0, 0)
+    };
+    Some((input, output, cache_read, cache_write, cost_micros(event)))
+}
+
+fn typed_event<'a>(
+    value: &'a serde_json::Value,
+    event_type: &str,
+) -> Option<&'a serde_json::Value> {
+    if value.get("type").and_then(serde_json::Value::as_str) == Some(event_type) {
+        return Some(value);
+    }
+    let payload = value.get("payload")?;
+    (payload.get("type").and_then(serde_json::Value::as_str) == Some(event_type)).then_some(payload)
+}
+
+fn token_field(usage: &serde_json::Value, key: &str) -> Option<u64> {
+    match usage.get(key) {
+        None => Some(0),
+        Some(value) => nonneg_u64(value),
+    }
+}
+
+fn nonneg_u64(value: &serde_json::Value) -> Option<u64> {
+    if let Some(number) = value.as_u64() {
+        return Some(number);
+    }
+    if let Some(number) = value.as_i64() {
+        return u64::try_from(number).ok();
+    }
+    let number = value.as_f64()?;
+    if number.is_finite() && number >= 0.0 && number.fract() == 0.0 && number <= u64::MAX as f64 {
+        Some(number as u64)
+    } else {
+        None
+    }
+}
+
+fn cost_micros(event: &serde_json::Value) -> Option<u64> {
+    let usd = event.get("total_cost_usd")?.as_f64()?;
+    if !usd.is_finite() || usd < 0.0 {
+        return None;
+    }
+    let micros = (usd * 1_000_000.0).round();
+    if !micros.is_finite() || micros > u64::MAX as f64 {
+        return None;
+    }
+    Some(micros as u64)
+}
+
 fn quota_from_observation(
-    previous: &thala_domain::resource::SubscriptionAvailability,
+    previous: &SubscriptionAvailability,
     outcome: &JobOutcome,
     markers: &BTreeSet<thala_domain::agent::FailureMarker>,
     observed_unix: u64,
     retry_after_secs: Option<u64>,
-) -> Option<thala_domain::resource::SubscriptionAvailability> {
-    thala_domain::agent::quota_after_job(
+    weekly_ttl_secs: u64,
+) -> Option<SubscriptionAvailability> {
+    use thala_domain::agent::FailureMarker;
+    // The M3 projection resets both windows. WP7 projects only the failed dimension.
+    let (window, used_pct) = match outcome {
+        JobOutcome::Failed(FailureClass::WeeklyQuotaExhausted) => (QuotaWindowKind::Weekly, 100),
+        JobOutcome::Failed(FailureClass::WeeklyQuotaLow) => (
+            QuotaWindowKind::Weekly,
+            previous
+                .weekly_remaining_pct
+                .map_or(91, |pct| (100 - pct).max(91)),
+        ),
+        JobOutcome::Failed(FailureClass::ModelUnavailable)
+            if markers.contains(&FailureMarker::FiveHourExhausted) =>
+        {
+            (QuotaWindowKind::FiveHour, 100)
+        }
+        JobOutcome::Failed(FailureClass::RateLimited)
+            if markers.contains(&FailureMarker::RateLimited) =>
+        {
+            let mut updated = merge_quota_windows(previous, &[], observed_unix, weekly_ttl_secs);
+            let retry = retry_after_secs.unwrap_or(3600);
+            updated.rate_limited_retry_after_secs = Some(retry);
+            updated.observed_unix = Some(observed_unix);
+            let deadline = observed_unix.saturating_add(retry);
+            updated.valid_until_unix = Some(
+                updated
+                    .valid_until_unix
+                    .map_or(deadline, |quota| quota.min(deadline)),
+            );
+            return Some(updated);
+        }
+        _ => return None,
+    };
+    let reset = match window {
+        QuotaWindowKind::Weekly => previous.weekly_reset_unix,
+        QuotaWindowKind::FiveHour => previous.five_hour_reset_unix,
+    }
+    .filter(|reset| *reset > observed_unix);
+    Some(merge_quota_windows(
         previous,
-        outcome,
-        markers,
+        &[QuotaWindowRecord {
+            window,
+            used_pct: Some(used_pct),
+            resets_at_unix: reset,
+            source: QuotaSourceKind::RealJobEvent,
+            observed_unix,
+        }],
         observed_unix,
-        retry_after_secs,
-    )
+        weekly_ttl_secs,
+    ))
 }
 
 fn invalid_data(message: &str) -> io::Error {
@@ -1609,6 +2475,7 @@ mod tests {
             &markers,
             1_000,
             Some(30),
+            21600,
         )
         .expect("rate-limit marker updates quota");
 
@@ -1734,6 +2601,7 @@ mod tests {
             timed_out: false,
             stragglers_killed: 0,
             rate_limit_retry_after_secs: None,
+            quota_windows: Vec::new(),
             observed_agent_model: None,
             payload: None,
             failure_markers: BTreeSet::new(),
@@ -2013,6 +2881,7 @@ mod tests {
             timed_out: false,
             stragglers_killed: 0,
             rate_limit_retry_after_secs: None,
+            quota_windows: Vec::new(),
             observed_agent_model: Some(model.clone()),
             payload: Some(serde_json::Value::Null),
             failure_markers: BTreeSet::new(),
@@ -2270,5 +3139,497 @@ mod tests {
         assert!(adopted.starts_with("core-plan-"));
         assert_eq!(decision_count, 1);
         assert_eq!(decision_origin, "core");
+    }
+
+    fn quota_base(harness: &str) -> thala_domain::resource::SubscriptionAvailability {
+        thala_domain::resource::SubscriptionAvailability {
+            subscription: harness.to_owned(),
+            agent_model: AgentModel {
+                harness: harness.to_owned(),
+                model: "m".into(),
+            },
+            weekly_remaining_pct: None,
+            five_hour_exhausted: false,
+            rate_limited_retry_after_secs: None,
+            credential_ok: true,
+            cli_present: true,
+            weekly_reset_unix: None,
+            five_hour_reset_unix: None,
+            observed_unix: None,
+            valid_until_unix: None,
+            weekly_observed_unix: None,
+            five_hour_observed_unix: None,
+        }
+    }
+
+    fn observe<'a>(
+        harness: &'a str,
+        stdout: &'a [u8],
+        outcome: &'a JobOutcome,
+        markers: &'a BTreeSet<thala_domain::agent::FailureMarker>,
+        now: u64,
+    ) -> StdoutQuota<'a> {
+        StdoutQuota {
+            launched_unix: now,
+            rollout: &[],
+            harness,
+            stdout,
+            outcome,
+            markers,
+            now,
+            weekly_ttl_secs: 21_600,
+            retry_after_secs: None,
+        }
+    }
+
+    #[test]
+    fn s17_2_real_job_quota_event_updates_snapshot() {
+        use thala_domain::resource::{decide_availability, AvailabilityDecision};
+        let now = 1_700_000_000;
+        let stdout = br#"{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"seven_day":{"utilization":0.93,"resetsAt":2000000000}}}}"#;
+        let outcome = JobOutcome::Completed {
+            payload: serde_json::json!({}),
+        };
+        let markers = BTreeSet::new();
+        let updated = quota_snapshot_after_stdout(
+            &quota_base("claude"),
+            &observe("claude", stdout, &outcome, &markers, now),
+        )
+        .expect("real job quota event writes a snapshot");
+        assert_eq!(updated.weekly_remaining_pct, Some(7));
+        assert_eq!(
+            decide_availability(&updated),
+            AvailabilityDecision::SkipToNext
+        );
+    }
+
+    #[test]
+    fn s17_2_claude_rate_limit_event_parser_table() {
+        let now = 1_700_000_000;
+        let cases = [
+            (
+                br#"{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"seven_day":{"utilization":0.5,"resetsAt":42},"five_hour":{"utilization":1.0,"resetsAt":"99"}}}}"#.as_slice(),
+                2,
+            ),
+            (
+                br#"{"payload":{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"seven_day":{"utilization":0.2}}}}}"#.as_slice(),
+                1,
+            ),
+            (
+                br#"{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"seven_day":{}}}}"#.as_slice(),
+                0,
+            ),
+            (
+                br#"{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"seven_day":{"utilization":"0.5"}}}}"#.as_slice(),
+                0,
+            ),
+            (
+                br#"{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"seven_day":{"utilization":-1}}}}"#.as_slice(),
+                0,
+            ),
+            (br#"not-json"#.as_slice(), 0),
+        ];
+        for (stdout, expected) in cases {
+            assert_eq!(
+                quota_windows_from_stdout("claude", stdout, now)
+                    .iter()
+                    .filter(|window| window.used_pct.is_some())
+                    .count(),
+                expected,
+                "{}",
+                String::from_utf8_lossy(stdout)
+            );
+        }
+        let outcome = JobOutcome::Completed {
+            payload: serde_json::json!({}),
+        };
+        let markers = BTreeSet::new();
+        assert!(quota_snapshot_after_stdout(
+            &quota_base("claude"),
+            &observe(
+                "claude",
+                br#"{"utilization":"bad"}"#,
+                &outcome,
+                &markers,
+                now
+            ),
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn s17_2_quota_unknown_codex_stays_available_until_real_quota_error() {
+        use thala_domain::job::FailureClass;
+        use thala_domain::resource::{decide_availability, AvailabilityDecision};
+        let now = 1_700_000_000;
+        let previous = quota_base("codex");
+        assert_eq!(
+            decide_availability(&previous),
+            AvailabilityDecision::AvailableQuotaUnknown
+        );
+        let completed = JobOutcome::Completed {
+            payload: serde_json::json!({}),
+        };
+        let markers = BTreeSet::new();
+        assert!(quota_snapshot_after_stdout(
+            &previous,
+            &observe(
+                "codex",
+                br#"{"type":"token_count","rate_limits":null}"#,
+                &completed,
+                &markers,
+                now
+            ),
+        )
+        .is_none());
+        let readable = br#"{"type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":20,"window_minutes":10080,"resets_at":1900000000},"secondary":null}}}"#;
+        let updated = quota_snapshot_after_stdout(
+            &previous,
+            &observe("codex", readable, &completed, &markers, now),
+        )
+        .unwrap();
+        assert_eq!(updated.weekly_remaining_pct, Some(80));
+        assert_eq!(
+            decide_availability(&updated),
+            AvailabilityDecision::Available
+        );
+        let failed = JobOutcome::Failed(FailureClass::WeeklyQuotaExhausted);
+        let exhausted =
+            quota_snapshot_after_stdout(&previous, &observe("codex", b"", &failed, &markers, now))
+                .unwrap();
+        assert_eq!(exhausted.weekly_remaining_pct, Some(0));
+        assert_eq!(
+            decide_availability(&exhausted),
+            AvailabilityDecision::SkipToNext
+        );
+    }
+
+    #[test]
+    fn s17_2_pi_job_does_not_write_quota_snapshot() {
+        use thala_domain::job::FailureClass;
+        let now = 1_700_000_000;
+        let stdout = br#"{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"seven_day":{"utilization":0.99}}}}"#;
+        let failed = JobOutcome::Failed(FailureClass::WeeklyQuotaExhausted);
+        let markers = BTreeSet::new();
+        assert!(quota_snapshot_after_stdout(
+            &quota_base("pi"),
+            &observe("pi", stdout, &failed, &markers, now),
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn s12_settle_overrun_never_fails_harvest() {
+        use thala_domain::budget::{usage_units, BudgetUnitKind, UsageSourceKind};
+        let job = JobRef {
+            job: JobId::from("pi-overrun"),
+            attempt: 1,
+        };
+        let model = AgentModel {
+            harness: "pi".into(),
+            model: "m".into(),
+        };
+        let stdout =
+            br#"{"usage":{"prompt_tokens":250000,"completion_tokens":0,"total_tokens":250000}}"#;
+        let usage = usage_from_stdout("pi", &job, &model, stdout).expect("pi usage");
+        assert_eq!(usage.source, UsageSourceKind::ApiResponse);
+        assert_eq!(usage.input_tokens, 250_000);
+        assert_eq!(
+            usage_units(BudgetUnitKind::KiloTokens, &usage),
+            Some(thala_domain::budget::Units(250))
+        );
+        let claude = br#"{"type":"result","usage":{"input_tokens":1,"output_tokens":2,"cache_read_input_tokens":3,"cache_creation_input_tokens":4},"total_cost_usd":1.5}"#;
+        let claude_usage = usage_from_stdout("claude", &job, &model, claude).unwrap();
+        assert_eq!(claude_usage.cache_read_tokens, 3);
+        assert_eq!(claude_usage.cache_write_tokens, 4);
+        assert_eq!(claude_usage.cost_micros, Some(1_500_000));
+        assert!(usage_from_stdout(
+            "codex",
+            &job,
+            &model,
+            br#"{"type":"turn.completed","usage":{}}"#
+        )
+        .is_none());
+    }
+    #[test]
+    fn s17_2_quota_reverse_harvest_preserves_event_time_and_ttl() {
+        let outcome = JobOutcome::Completed {
+            payload: serde_json::json!({}),
+        };
+        let markers = BTreeSet::new();
+        let older = br#"{"timestamp":1000,"type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":20,"window_minutes":10080,"resets_at":100000},"secondary":null}}}"#;
+        let newer = br#"{"timestamp":2000,"type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":95,"window_minutes":10080,"resets_at":100000},"secondary":null}}}"#;
+        let previous = quota_snapshot_after_stdout(
+            &quota_base("codex"),
+            &observe("codex", newer, &outcome, &markers, 3000),
+        )
+        .unwrap();
+        let updated = quota_snapshot_after_stdout(
+            &previous,
+            &observe("codex", older, &outcome, &markers, 4000),
+        )
+        .unwrap_or(previous);
+        assert_eq!(updated.weekly_remaining_pct, Some(5));
+        assert_eq!(updated.weekly_observed_unix, Some(2000));
+        let expired = quota_snapshot_after_stdout(
+            &quota_base("codex"),
+            &observe("codex", older, &outcome, &markers, 30000),
+        )
+        .unwrap();
+        assert_eq!(
+            expired.weekly_remaining_pct, None,
+            "late harvest cannot renew TTL"
+        );
+    }
+
+    #[test]
+    fn s17_2_claude_untimed_reverse_observations_never_raise_remaining_or_extend_ttl() {
+        let outcome = JobOutcome::Completed {
+            payload: serde_json::json!({}),
+        };
+        let markers = BTreeSet::new();
+        // Job A started at 1000, job B at 2000; B is collected first.
+        let event = |used, five| {
+            serde_json::to_vec(&serde_json::json!({
+                "type":"rate_limit_event", "rate_limit_info":{"unifiedWindows":{
+                    "seven_day":{"utilization":used,"resetsAt":100000},
+                    "five_hour":{"utilization":five,"resetsAt":10000}
+                }}
+            }))
+            .unwrap()
+        };
+        let b = event(0.35, 0.2);
+        let previous = quota_snapshot_after_stdout(
+            &quota_base("claude"),
+            &observe("claude", &b, &outcome, &markers, 2000),
+        )
+        .unwrap();
+        let a = event(0.95, 1.0);
+        let updated = quota_snapshot_after_stdout(
+            &previous,
+            &observe("claude", &a, &outcome, &markers, 1000),
+        )
+        .unwrap_or(previous);
+        assert_eq!(updated.weekly_remaining_pct, Some(5));
+        assert!(updated.five_hour_exhausted);
+        let later = event(0.1, 0.0);
+        let still = quota_snapshot_after_stdout(
+            &updated,
+            &observe("claude", &later, &outcome, &markers, 4000),
+        )
+        .unwrap_or(updated);
+        assert_eq!(still.weekly_remaining_pct, Some(5));
+        assert!(still.five_hour_exhausted);
+        assert_eq!(still.weekly_reset_unix, Some(100000));
+        assert_eq!(still.five_hour_reset_unix, Some(10000));
+        assert!(still.weekly_observed_unix.unwrap() <= 2000);
+        let at_reset = merge_quota_windows(&still, &[], 100000, 21600);
+        assert_eq!(at_reset.weekly_remaining_pct, None);
+        assert!(!at_reset.five_hour_exhausted);
+    }
+
+    #[test]
+    fn s17_2_configured_quota_ttl_persists_harvest_window() {
+        use thala_domain::snapshot::Snapshot;
+        use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
+        let outcome = JobOutcome::Completed {
+            payload: serde_json::json!({}),
+        };
+        let markers = BTreeSet::new();
+        let event = br#"{"timestamp":1000,"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"seven_day":{"utilization":0.35,"resetsAt":100000}}}}"#;
+        for (ttl, now, remaining) in [(3600, 5000, None), (50000, 30000, Some(65))] {
+            let connection = thala_store::connection::open_in_memory().unwrap();
+            let facts = ClaimFactsBuilder::new("harvest-ttl").build();
+            write_claim_facts_fixture(&connection, &facts).unwrap();
+            let mut observation = observe("claude", event, &outcome, &markers, 1000);
+            observation.weekly_ttl_secs = ttl;
+            let quota = quota_snapshot_after_stdout(&quota_base("claude"), &observation).unwrap();
+            assert_eq!(quota.valid_until_unix, Some(1000 + ttl));
+            thala_store::write::insert_snapshot(
+                &connection,
+                &Snapshot::new(SnapshotKind::Quota, Seq(1000), SnapshotBody::Quota(quota)).unwrap(),
+            )
+            .unwrap();
+            let reloaded = thala_store::facts::load_claim_facts_with_runtime_and_quota_ttl(
+                &connection,
+                &facts.claim.id,
+                "runtime",
+                now,
+                ttl,
+            )
+            .unwrap();
+            assert_eq!(
+                reloaded.resources.subscriptions[0].weekly_remaining_pct,
+                remaining
+            );
+        }
+    }
+
+    #[test]
+    fn s17_2_claude_untimed_depletion_after_previous_ttl_still_blocks() {
+        let outcome = JobOutcome::Completed {
+            payload: serde_json::json!({}),
+        };
+        let markers = BTreeSet::new();
+        let b = br#"{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"seven_day":{"utilization":0.35,"resetsAt":100000}}}}"#;
+        let previous = quota_snapshot_after_stdout(
+            &quota_base("claude"),
+            &observe("claude", b, &outcome, &markers, 2000),
+        )
+        .unwrap();
+        // B has expired by collection; A started earlier but carries a depletion upgrade.
+        let previous = merge_quota_windows(&previous, &[], 30000, 21600);
+        assert_eq!(previous.weekly_remaining_pct, None);
+        let a = br#"{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"seven_day":{"utilization":0.95,"resetsAt":100000}}}}"#;
+        let mut observation = observe("claude", a, &outcome, &markers, 30000);
+        observation.launched_unix = 1000;
+        let updated = quota_snapshot_after_stdout(&previous, &observation).unwrap_or(previous);
+        assert_eq!(updated.weekly_remaining_pct, Some(5));
+        assert_eq!(updated.weekly_reset_unix, Some(100000));
+        assert_eq!(updated.weekly_observed_unix, Some(2000));
+        assert_eq!(
+            merge_quota_windows(&updated, &[], 100000, 21600).weekly_remaining_pct,
+            None
+        );
+    }
+
+    #[test]
+    fn s17_2_terminal_failure_preserves_other_quota_windows() {
+        use thala_domain::agent::FailureMarker;
+        let completed = JobOutcome::Completed {
+            payload: serde_json::json!({}),
+        };
+        let empty = BTreeSet::new();
+        let both = br#"{"timestamp":2000,"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"seven_day":{"utilization":0.95,"resetsAt":100000},"five_hour":{"utilization":1.0,"resetsAt":10000}}}}"#;
+        let previous = quota_snapshot_after_stdout(
+            &quota_base("claude"),
+            &observe("claude", both, &completed, &empty, 3000),
+        )
+        .unwrap();
+        for (failure, marker) in [
+            (FailureClass::RateLimited, Some(FailureMarker::RateLimited)),
+            (FailureClass::WeeklyQuotaExhausted, None),
+            (
+                FailureClass::ModelUnavailable,
+                Some(FailureMarker::FiveHourExhausted),
+            ),
+        ] {
+            let outcome = JobOutcome::Failed(failure);
+            let markers = marker.into_iter().collect();
+            for (base, stdout) in [
+                (&previous, b"".as_slice()),
+                (&quota_base("claude"), both.as_slice()),
+            ] {
+                let mut observation = observe("claude", stdout, &outcome, &markers, 4000);
+                observation.retry_after_secs = Some(30);
+                let updated = quota_snapshot_after_stdout(base, &observation).unwrap();
+                assert!(
+                    updated.weekly_remaining_pct.is_some_and(|pct| pct <= 5),
+                    "{failure:?}: {updated:?}"
+                );
+                assert!(updated.five_hour_exhausted, "{failure:?}: {updated:?}");
+                assert_eq!(updated.weekly_reset_unix, Some(100000));
+                assert_eq!(updated.five_hour_reset_unix, Some(10000));
+                if failure == FailureClass::RateLimited {
+                    assert_eq!(updated.weekly_observed_unix, Some(2000));
+                    assert_eq!(updated.five_hour_observed_unix, Some(2000));
+                    assert_eq!(updated.rate_limited_retry_after_secs, Some(30));
+                }
+                let after_rpm = merge_quota_windows(&updated, &[], 4030, 21600);
+                assert!(after_rpm.weekly_remaining_pct.is_some_and(|pct| pct <= 5));
+                assert!(after_rpm.five_hour_exhausted);
+            }
+        }
+    }
+
+    #[test]
+    fn s17_2_claude_untimed_observation_keeps_existing_ttl_anchor() {
+        let outcome = JobOutcome::Completed {
+            payload: serde_json::json!({}),
+        };
+        let markers = BTreeSet::new();
+        let event = br#"{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"seven_day":{"utilization":0.35,"resetsAt":100000}}}}"#;
+        let previous = quota_snapshot_after_stdout(
+            &quota_base("claude"),
+            &observe("claude", event, &outcome, &markers, 1000),
+        )
+        .unwrap();
+        let later = quota_snapshot_after_stdout(
+            &previous,
+            &observe("claude", event, &outcome, &markers, 2000),
+        )
+        .unwrap_or(previous);
+        assert_eq!(later.weekly_observed_unix, Some(1000));
+        assert_eq!(later.valid_until_unix, Some(22600));
+        assert_eq!(
+            merge_quota_windows(&later, &[], 22600, 21600).weekly_remaining_pct,
+            None
+        );
+    }
+
+    #[test]
+    fn s12_usage_stream_keeps_pretty_response_after_oversized_event() {
+        use std::io::Write;
+        let root = tempfile::tempdir().unwrap();
+        let mut file = fs::File::create(root.path().join("stdout.log")).unwrap();
+        file.write_all(&vec![b'x'; 16 * 1024 * 1024 + 1]).unwrap();
+        writeln!(file).unwrap();
+        writeln!(file, "{{\"unterminated\":").unwrap();
+        writeln!(file,"{{\n  \"usage\": {{\n    \"prompt_tokens\": 1200,\n    \"completion_tokens\": 800,\n    \"total_tokens\": 2000\n  }}\n}}").unwrap();
+        drop(file);
+        let output = read_job_stdout(root.path());
+        let usage = usage_from_stdout(
+            "pi",
+            &JobRef {
+                job: JobId::from("pretty-response"),
+                attempt: 1,
+            },
+            &AgentModel {
+                harness: "pi".into(),
+                model: "m".into(),
+            },
+            &output,
+        )
+        .expect("bounded pretty response remains observable");
+        assert_eq!((usage.input_tokens, usage.output_tokens), (1200, 800));
+    }
+    #[test]
+    fn s12_settle_overrun_long_stdout_keeps_last_valid_usage() {
+        use std::io::Write;
+        let temp = tempfile::tempdir().unwrap();
+        let mut file = fs::File::create(temp.path().join("stdout.log")).unwrap();
+        for _ in 0..17000 {
+            writeln!(file, "{}", "x".repeat(1024)).unwrap();
+        }
+        writeln!(
+            file,
+            r#"{{"usage":{{"prompt_tokens":250000,"completion_tokens":0,"total_tokens":250000}}}}"#
+        )
+        .unwrap();
+        // A malformed later usage must not erase the last observable response.
+        writeln!(file, r#"{{"usage":{{}}}}"#).unwrap();
+        let bytes = read_job_stdout(temp.path());
+        let job = JobRef {
+            job: JobId::from("long-usage"),
+            attempt: 1,
+        };
+        let usage = usage_from_stdout(
+            "pi",
+            &job,
+            &AgentModel {
+                harness: "pi".into(),
+                model: "m".into(),
+            },
+            &bytes,
+        )
+        .expect("tail usage survives total log length");
+        assert_eq!(usage.input_tokens, 250000);
+    }
+
+    // These fixtures run the real harvest entry point and real SQLite transactions. No harness
+    // process or external endpoint is needed; a durable process-tree exit is already recorded.
+    #[cfg(unix)]
+    mod wp7_collection {
+        include!("../tests/common/m4_wp7.rs");
     }
 }

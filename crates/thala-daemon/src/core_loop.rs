@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use thala_domain::agent::{DiscoveryRecord, HarnessKind, LoginState};
-use thala_domain::budget::{pi_dispatchable_remaining, BudgetOwner, LedgerEntry, LedgerKind};
+use thala_domain::budget::{BudgetOwner, LedgerEntry, LedgerKind, Units};
 use thala_domain::candidate::{Candidate, CandidateIdentity, CandidateOrigin, Lineage};
 use thala_domain::decision::DecisionOrigin;
 use thala_domain::digest::Digest;
@@ -75,6 +75,7 @@ pub fn run_core(
         true,
     )
     .map_err(store_error)?;
+    fallback::ensure_configured_api_budgets(&connection, &config)?;
     let git =
         GitCli::open(&config.repo_dir).map_err(|error| io::Error::other(error.to_string()))?;
 
@@ -714,12 +715,18 @@ fn process_claim(
             },
         });
     }
-    let effective_step = NextStep::new(
+    let mut effective_step = NextStep::new(
         effective_actions[0].clone(),
         effective_actions[1..].to_vec(),
         step.diagnostics,
         step.trace,
     );
+    fallback::apply_selection(
+        &mut effective_step,
+        step.selection_traces,
+        config,
+        connection,
+    )?;
     if let Some(forge) = config.forge.as_ref() {
         forge_intent::request_for_claim(
             connection,
@@ -764,7 +771,15 @@ fn process_claim(
                 if thala_store::write::admit(connection, &facts, &effective_step, &requested)
                     .is_ok()
                 {
-                    if let Err(error) = dispatch_ready(connection, config, &facts, ready, now) {
+                    if let Err(error) = dispatch_ready_with_trace(
+                        connection,
+                        config,
+                        &facts,
+                        ready,
+                        now,
+                        effective_step.selection_traces.get(&ready.stage),
+                        Some(&view),
+                    ) {
                         eprintln!("Core dispatch failed for {}: {error}", claim);
                     }
                 }
@@ -1234,11 +1249,12 @@ fn load_claim_facts_for_tick(
     now: u64,
     config: &DaemonConfig,
 ) -> io::Result<ClaimFacts> {
-    let mut facts = match thala_store::facts::load_claim_facts_with_runtime(
+    let mut facts = match thala_store::facts::load_claim_facts_with_runtime_and_quota_ttl(
         connection,
         claim,
         runtime_instance_id,
         now,
+        config.weekly_quota_ttl_secs,
     ) {
         Ok(facts) => facts,
         Err(error) => {
@@ -1257,42 +1273,18 @@ fn load_claim_facts_for_tick(
                 "Core 在 facts 載入時發現無效 snapshot",
             )
             .map_err(store_error)?;
-            thala_store::facts::load_claim_facts_with_runtime(
+            thala_store::facts::load_claim_facts_with_runtime_and_quota_ttl(
                 connection,
                 claim,
                 runtime_instance_id,
                 now,
+                config.weekly_quota_ttl_secs,
             )
             .map_err(store_error)?
         }
     };
-    apply_api_budget_config(connection, &mut facts, config)?;
+    fallback::apply_api_budget_config(connection, &mut facts, config)?;
     Ok(facts)
-}
-
-fn apply_api_budget_config(
-    connection: &Connection,
-    facts: &mut ClaimFacts,
-    config: &DaemonConfig,
-) -> io::Result<()> {
-    let remaining = thala_store::facts::load_api_budget_remaining_by_profile(connection)
-        .map_err(store_error)?;
-    let dispatchable = api_budget_remaining_for_profiles(&remaining, &config.api_profiles);
-    facts.resources.api_budget_remaining = thala_domain::budget::Units(dispatchable);
-    Ok(())
-}
-
-fn api_budget_remaining_for_profiles(
-    remaining: &BTreeMap<String, thala_domain::budget::Units>,
-    profiles: &[thala_domain::agent::ApiProfileRecord],
-) -> u64 {
-    profiles.iter().fold(0_u64, |total, profile| {
-        let raw = remaining
-            .get(&profile.profile)
-            .copied()
-            .unwrap_or(thala_domain::budget::Units(0));
-        total.saturating_add(pi_dispatchable_remaining(raw, profile.reserve_units_per_job).0)
-    })
 }
 
 fn snapshot_id_from_invalid_data(message: &str) -> Option<String> {
@@ -1385,6 +1377,7 @@ fn core_generated_job_id(identity: &Digest) -> JobId {
     JobId::from(format!("j-{}", &identity[..16]))
 }
 
+#[cfg(test)]
 fn dispatch_ready(
     connection: &Connection,
     config: &DaemonConfig,
@@ -1392,7 +1385,25 @@ fn dispatch_ready(
     ready: &thala_domain::next_step::ReadyJob,
     now: u64,
 ) -> io::Result<()> {
+    let trace = fallback::selection_trace(config, facts, ready);
+    dispatch_ready_with_trace(connection, config, facts, ready, now, Some(&trace), None)
+}
+
+fn dispatch_ready_with_trace(
+    connection: &Connection,
+    config: &DaemonConfig,
+    facts: &ClaimFacts,
+    ready: &thala_domain::next_step::ReadyJob,
+    now: u64,
+    trace: Option<&thala_domain::resource::FallbackTrace>,
+    diagnostic: Option<&thala_domain::projection::DerivedViewRecord>,
+) -> io::Result<()> {
     if !crate::gates::dispatch_open(connection)? {
+        return Ok(());
+    }
+    if ready.agent_model.harness == "pi"
+        && !fallback::pi_dispatch_available(connection, config, &ready.agent_model)?
+    {
         return Ok(());
     }
     // Same resolution as the daemon's launch (m3-wp10-r2-rulings): a planning ReadyJob without a
@@ -1478,14 +1489,17 @@ fn dispatch_ready(
                 .iter()
                 .any(|model| model == &ready.agent_model.model)
     });
-    let outcome = thala_store::write::dispatch_job_with_api_budget_and_trace(
+    let outcome = thala_store::write::dispatch_job_with_reservations_and_trace_and_quota_ttl(
         connection,
         &record,
         config.worktree_capacity,
         now,
         api_profile.map(|profile| profile.profile.as_str()),
         api_profile.map(|profile| profile.reserve_units_per_job),
-        None,
+        trace.filter(|_| !facts.jobs.iter().any(|job| job.r#ref == job_ref)),
+        &config.quota_reservation_pct,
+        diagnostic,
+        config.weekly_quota_ttl_secs,
     )
     .map_err(store_error)?;
     if outcome == thala_store::write::DispatchOutcome::Dispatched {
@@ -4649,6 +4663,27 @@ mod tests {
             stage_contract_digest: stage.contract_digest(),
             estimated_units: Units(1),
         };
+        thala_store::write::persist_discovery_batch(
+            &connection,
+            &SnapshotBody::AgentCapability {
+                available: vec![ready.agent_model.clone()],
+                discovered: vec![DiscoveryRecord {
+                    harness: HarnessKind::Pi,
+                    cli_present: true,
+                    version: Some("fixture".into()),
+                    available_models: vec![ready.agent_model.model.clone()],
+                    login: LoginState::LoggedIn,
+                    quota_readable: false,
+                    skill_support: thala_domain::agent::SkillSupport::Unknown,
+                    signals: BTreeSet::new(),
+                    observed_unix: 1,
+                    login_failure_valid_until_unix: None,
+                }],
+            },
+            None,
+            1,
+        )
+        .unwrap();
         (connection, facts, config, ready)
     }
 
@@ -7031,6 +7066,731 @@ mod tests {
         assert_eq!(view.rendered.actions[0], "目前受阻：目前找不到合法的下一步");
         assert!(view.questions.is_empty());
     }
+
+    fn unavailable(harness: &str, model: &str) -> thala_domain::resource::SubscriptionAvailability {
+        thala_domain::resource::SubscriptionAvailability {
+            subscription: harness.to_owned(),
+            agent_model: AgentModel {
+                harness: harness.to_owned(),
+                model: model.to_owned(),
+            },
+            weekly_remaining_pct: Some(50),
+            five_hour_exhausted: false,
+            rate_limited_retry_after_secs: None,
+            credential_ok: false,
+            cli_present: true,
+            weekly_reset_unix: None,
+            five_hour_reset_unix: None,
+            observed_unix: None,
+            valid_until_unix: None,
+            weekly_observed_unix: None,
+            five_hour_observed_unix: None,
+        }
+    }
+
+    #[test]
+    fn s17_2_empty_subscription_candidates_enter_api_lane_with_guards_after_pi_discovery() {
+        use thala_domain::agent::SkillSupport;
+        use thala_domain::authorization::ApiFallback;
+        for (policy, limit, allowed) in [
+            (ApiFallback::Forbidden, 1000, false),
+            (ApiFallback::AllowedAfterSubscriptions, 0, false),
+            (ApiFallback::AllowedAfterSubscriptions, 1000, true),
+        ] {
+            let (connection, persisted, config, pi) = core_api_fixture("pi-discovery", 100, limit);
+            let codex = thala_testkit::builders::builder_model();
+            let discoveries = [
+                (HarnessKind::Codex, codex.clone(), LoginState::LoggedOut),
+                (
+                    HarnessKind::Pi,
+                    pi.agent_model.clone(),
+                    LoginState::LoggedIn,
+                ),
+            ]
+            .into_iter()
+            .map(|(harness, model, login)| DiscoveryRecord {
+                harness,
+                cli_present: true,
+                version: Some("fixture".into()),
+                available_models: vec![model.model],
+                login,
+                quota_readable: false,
+                skill_support: SkillSupport::Unknown,
+                signals: BTreeSet::new(),
+                observed_unix: 1000,
+                login_failure_valid_until_unix: None,
+            })
+            .collect();
+            thala_store::write::persist_discovery_batch(
+                &connection,
+                &SnapshotBody::AgentCapability {
+                    available: vec![codex.clone(), pi.agent_model.clone()],
+                    discovered: discoveries,
+                },
+                None,
+                1000,
+            )
+            .unwrap();
+            let mut facts = load_claim_facts_for_tick(
+                &connection,
+                &persisted.claim.id,
+                "runtime",
+                1001,
+                &config,
+            )
+            .unwrap();
+            facts.authorization.allowed_agent_models = vec![codex, pi.agent_model.clone()];
+            facts.authorization.api_fallback = policy;
+            assert!(facts
+                .resources
+                .subscriptions
+                .iter()
+                .all(|sub| sub.agent_model.harness != "pi"));
+            let (discovered, _) =
+                thala_store::facts::load_runtime_agent_observations(&connection).unwrap();
+            assert!(discovered
+                .iter()
+                .any(|record| record.harness == HarnessKind::Pi));
+            assert!(thala_store::facts::load_runtime_status(&connection, 1001)
+                .unwrap()
+                .agents
+                .iter()
+                .any(|agent| agent
+                    .discovery
+                    .as_ref()
+                    .is_some_and(|record| record.harness == HarnessKind::Pi)));
+            let git = thala_testkit::builders::facts_git_for_test(&facts);
+            let Derivation::Continue(step) =
+                thala_domain::next_step::derive_next_step(&facts, &git, &DeterministicFallback)
+            else {
+                panic!("open claim")
+            };
+            let ready: Vec<_> = step
+                .actions()
+                .iter()
+                .filter_map(|action| match action {
+                    NextAction::ReadyJob(ready) => Some(ready),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(!ready.is_empty(), allowed, "{policy:?}: {step:?}");
+            for ready in ready {
+                assert_eq!(ready.agent_model, pi.agent_model);
+            }
+        }
+    }
+
+    #[test]
+    fn s17_2_pi_unavailable_blocks_before_reserving() {
+        use thala_domain::agent::SkillSupport;
+        use thala_domain::authorization::ApiFallback;
+        for case in ["logged_out", "missing_cli", "invalid_profile"] {
+            let (connection, persisted, mut config, pi) = core_api_fixture(case, 100, 1000);
+            let codex = thala_testkit::builders::builder_model();
+            // An older successful discovery must not mask the newest failure.
+            for failed in [false, true] {
+                let discovered = [
+                    (HarnessKind::Codex, codex.clone()),
+                    (HarnessKind::Pi, pi.agent_model.clone()),
+                ]
+                .into_iter()
+                .map(|(harness, model)| DiscoveryRecord {
+                    harness,
+                    cli_present: !(failed && harness == HarnessKind::Pi && case == "missing_cli"),
+                    version: Some("fixture".into()),
+                    available_models: vec![model.model],
+                    login: if harness == HarnessKind::Codex || (failed && case == "logged_out") {
+                        LoginState::LoggedOut
+                    } else {
+                        LoginState::LoggedIn
+                    },
+                    quota_readable: false,
+                    skill_support: SkillSupport::Unknown,
+                    signals: BTreeSet::new(),
+                    observed_unix: if failed { 2000 } else { 1000 },
+                    login_failure_valid_until_unix: None,
+                })
+                .collect();
+                thala_store::write::persist_discovery_batch(
+                    &connection,
+                    &SnapshotBody::AgentCapability {
+                        available: vec![codex.clone(), pi.agent_model.clone()],
+                        discovered,
+                    },
+                    None,
+                    if failed { 2000 } else { 1000 },
+                )
+                .unwrap();
+            }
+            if case == "invalid_profile" {
+                config.api_profiles[0].models.clear();
+            }
+            let mut facts = load_claim_facts_for_tick(
+                &connection,
+                &persisted.claim.id,
+                "runtime",
+                2000,
+                &config,
+            )
+            .unwrap();
+            facts.authorization.allowed_agent_models = vec![codex, pi.agent_model.clone()];
+            facts.authorization.api_fallback = ApiFallback::AllowedAfterSubscriptions;
+            assert!(facts
+                .resources
+                .subscriptions
+                .iter()
+                .all(|sub| sub.agent_model.harness != "pi"));
+            let git = thala_testkit::builders::facts_git_for_test(&facts);
+            let Derivation::Continue(mut step) =
+                thala_domain::next_step::derive_next_step(&facts, &git, &DeterministicFallback)
+            else {
+                panic!("open claim")
+            };
+            let traces = std::mem::take(&mut step.selection_traces);
+            fallback::apply_selection(&mut step, traces, &config, &connection).unwrap();
+            let view =
+                thala_domain::projection::derived_view_for(&step, &facts, &facts.workflow, 2000);
+            thala_store::write::persist_derived_view(&connection, &view).unwrap();
+            for action in step.actions() {
+                if let NextAction::ReadyJob(ready) = action {
+                    dispatch_ready_with_trace(
+                        &connection,
+                        &config,
+                        &facts,
+                        ready,
+                        2000,
+                        step.selection_traces.get(&ready.stage),
+                        Some(&view),
+                    )
+                    .unwrap();
+                }
+            }
+            assert!(
+                step.actions().iter().any(|action| matches!(
+                    action,
+                    NextAction::Blocked {
+                        reason: BlockedReason::NoEligibleAgentModel
+                    }
+                )),
+                "{case}: {step:?}"
+            );
+            let trace = step.selection_traces.values().next().unwrap();
+            assert_eq!(trace.refusal.as_deref(), Some("pi 不可用"), "{case}");
+            assert!(trace.selected.is_none());
+            assert!(!trace.entered_api);
+            let counts: (i64, i64, i64, i64) = connection.query_row("SELECT (SELECT count(*) FROM jobs), (SELECT count(*) FROM budget_ledger WHERE kind='reserve'), (SELECT count(*) FROM job_api_reservations), (SELECT count(*) FROM subscription_reservations)", [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).unwrap();
+            assert_eq!(counts, (0, 0, 0, 0), "{case}");
+        }
+    }
+
+    #[test]
+    fn s17_2_configured_quota_ttl_survives_reload_and_dispatch() {
+        use thala_domain::resource::{
+            merge_quota_windows, QuotaSourceKind, QuotaWindowKind, QuotaWindowRecord,
+        };
+        for (ttl, now, remaining, expected_jobs) in
+            [(3600, 5000, None, 1), (50000, 30000, Some(65), 0)]
+        {
+            let (connection, persisted, mut config, mut ready) =
+                core_api_fixture("quota-ttl", 100, 1000);
+            config.weekly_quota_ttl_secs = ttl;
+            config
+                .quota_reservation_pct
+                .insert(thala_domain::persona::Persona::Builder, 60);
+            ready.agent_model = thala_testkit::builders::builder_model();
+            let mut previous = unavailable(&ready.agent_model.harness, &ready.agent_model.model);
+            previous.credential_ok = true;
+            let quota = merge_quota_windows(
+                &previous,
+                &[QuotaWindowRecord {
+                    window: QuotaWindowKind::Weekly,
+                    used_pct: Some(35),
+                    resets_at_unix: Some(100000),
+                    source: QuotaSourceKind::RealJobEvent,
+                    observed_unix: 1000,
+                }],
+                1000,
+                config.weekly_quota_ttl_secs,
+            );
+            assert_eq!(quota.valid_until_unix, Some(1000 + ttl));
+            thala_store::write::insert_snapshot(
+                &connection,
+                &thala_domain::snapshot::Snapshot::new(
+                    SnapshotKind::Quota,
+                    Seq(1000),
+                    SnapshotBody::Quota(quota),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let facts = load_claim_facts_for_tick(
+                &connection,
+                &persisted.claim.id,
+                "runtime",
+                now,
+                &config,
+            )
+            .unwrap();
+            let loaded = facts
+                .resources
+                .subscriptions
+                .iter()
+                .find(|sub| sub.agent_model == ready.agent_model)
+                .unwrap();
+            assert_eq!(loaded.weekly_remaining_pct, remaining, "TTL {ttl}");
+            // Also exercise the transaction recheck: a 60-point reservation is refused only
+            // while the 65% observation is still current (65 - 60 < 10).
+            dispatch_ready(&connection, &config, &facts, &ready, now).unwrap();
+            let jobs: i64 = connection
+                .query_row("SELECT count(*) FROM jobs", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(jobs, expected_jobs, "dispatch TTL {ttl}");
+        }
+    }
+
+    #[test]
+    fn s17_2_rpm_tpm_waits_not_pi_dispatch_and_claim_diagnostic() {
+        use thala_domain::authorization::ApiFallback;
+        let (connection, persisted, config, pi) = core_api_fixture("rpm-wait", 100, 1000);
+        let mut facts =
+            load_claim_facts_for_tick(&connection, &persisted.claim.id, "rpm-runtime", 10, &config)
+                .unwrap();
+        let codex = thala_testkit::builders::builder_model();
+        facts.authorization.allowed_agent_models = vec![codex.clone(), pi.agent_model.clone()];
+        facts.authorization.api_fallback = ApiFallback::AllowedAfterSubscriptions;
+        let mut quota = unavailable(&codex.harness, &codex.model);
+        quota.credential_ok = true;
+        quota.rate_limited_retry_after_secs = Some(30);
+        facts.resources.subscriptions = vec![quota];
+        let git = thala_testkit::builders::facts_git_for_test(&facts);
+        let Derivation::Continue(mut step) =
+            thala_domain::next_step::derive_next_step(&facts, &git, &DeterministicFallback)
+        else {
+            panic!("open claim")
+        };
+        assert!(
+            step.actions().iter().any(|action| matches!(
+                action,
+                NextAction::Waiting(
+                    thala_domain::next_step::WaitingCondition::RateLimitRetryAfter { .. }
+                )
+            )),
+            "{step:?}"
+        );
+        let traces = std::mem::take(&mut step.selection_traces);
+        fallback::apply_selection(&mut step, traces, &config, &connection).unwrap();
+        let view = thala_domain::projection::derived_view_for(&step, &facts, &facts.workflow, 10);
+        thala_store::write::persist_derived_view(&connection, &view).unwrap();
+        for action in step.actions() {
+            if let NextAction::ReadyJob(ready) = action {
+                dispatch_ready_with_trace(
+                    &connection,
+                    &config,
+                    &facts,
+                    ready,
+                    10,
+                    step.selection_traces.get(&ready.stage),
+                    Some(&view),
+                )
+                .unwrap();
+            }
+        }
+        let jobs: i64 = connection
+            .query_row("SELECT count(*) FROM jobs", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            jobs, 0,
+            "waiting creates neither alternative subscription nor pi job"
+        );
+        let stored = thala_store::facts::load_derived_view(&connection, &facts.claim.id)
+            .unwrap()
+            .unwrap();
+        let trace = stored.rendered.selection_traces.values().next().unwrap();
+        assert!(trace.selected.is_none());
+        assert!(!trace.entered_api);
+        assert_eq!(trace.api_estimate, Some(Units(100)));
+        let root = tempfile::tempdir().unwrap();
+        let reply = crate::monitor::server::query(
+            &connection,
+            &thala_domain::projection::MonitorQuery::Status {
+                claim: Some(facts.claim.id.clone()),
+            },
+            root.path(),
+            root.path(),
+        );
+        let thala_domain::projection::MonitorReply::Status(status) = reply else {
+            panic!("{reply:?}")
+        };
+        assert_eq!(status.claims[0].fallback.as_ref(), Some(trace));
+    }
+
+    #[test]
+    fn s17_1_five_hour_reset_survives_derivation_dispatch_status_and_inspect() {
+        use thala_domain::projection::{InspectTarget, InspectView, MonitorQuery, MonitorReply};
+        for weekly_reset in [Some(700000), None] {
+            let (connection, persisted, config, pi) =
+                core_api_fixture("five-hour-trace", 100, 1000);
+            let mut facts = load_claim_facts_for_tick(
+                &connection,
+                &persisted.claim.id,
+                "runtime",
+                1000,
+                &config,
+            )
+            .unwrap();
+            let codex = thala_testkit::builders::builder_model();
+            facts.authorization.allowed_agent_models = vec![codex.clone(), pi.agent_model];
+            facts.authorization.api_fallback =
+                thala_domain::authorization::ApiFallback::AllowedAfterSubscriptions;
+            let mut quota = unavailable(&codex.harness, &codex.model);
+            quota.credential_ok = true;
+            quota.weekly_remaining_pct = Some(65);
+            quota.five_hour_exhausted = true;
+            quota.weekly_reset_unix = weekly_reset;
+            quota.five_hour_reset_unix = Some(10000);
+            facts.resources.subscriptions = vec![quota];
+            let git = thala_testkit::builders::facts_git_for_test(&facts);
+            let Derivation::Continue(step) =
+                thala_domain::next_step::derive_next_step(&facts, &git, &DeterministicFallback)
+            else {
+                panic!("open claim")
+            };
+            let ready = step
+                .actions()
+                .iter()
+                .find_map(|action| match action {
+                    NextAction::ReadyJob(ready) => Some(ready),
+                    _ => None,
+                })
+                .unwrap();
+            let trace = &step.selection_traces[&ready.stage];
+            assert_eq!(trace.skipped[0].reset_unix, Some(10000));
+            let view =
+                thala_domain::projection::derived_view_for(&step, &facts, &facts.workflow, 1000);
+            dispatch_ready_with_trace(
+                &connection,
+                &config,
+                &facts,
+                ready,
+                1000,
+                Some(trace),
+                Some(&view),
+            )
+            .unwrap();
+            let job = thala_store::facts::load_jobs(&connection, &facts.claim.id)
+                .unwrap()
+                .remove(0);
+            let root = tempfile::tempdir().unwrap();
+            let status = crate::monitor::server::query(
+                &connection,
+                &MonitorQuery::Status {
+                    claim: Some(facts.claim.id.clone()),
+                },
+                root.path(),
+                root.path(),
+            );
+            let MonitorReply::Status(status) = status else {
+                panic!("{status:?}")
+            };
+            assert_eq!(
+                status.claims[0].fallback.as_ref().unwrap().skipped[0].reset_unix,
+                Some(10000)
+            );
+            let inspect = crate::monitor::server::query(
+                &connection,
+                &MonitorQuery::Inspect {
+                    claim: job.claim,
+                    target: InspectTarget::Job(job.r#ref),
+                },
+                root.path(),
+                root.path(),
+            );
+            let MonitorReply::Inspect(InspectView::Job {
+                trace: Some(trace), ..
+            }) = inspect
+            else {
+                panic!("{inspect:?}")
+            };
+            assert_eq!(trace.skipped[0].reset_unix, Some(10000));
+        }
+    }
+
+    #[test]
+    fn s17_2_pi_blocked_claim_keeps_same_derivation_refusal() {
+        let (connection, persisted, config, pi) =
+            core_api_fixture("pi-blocked-diagnostic", 101, 100);
+        let mut facts = load_claim_facts_for_tick(
+            &connection,
+            &persisted.claim.id,
+            "blocked-runtime",
+            10,
+            &config,
+        )
+        .unwrap();
+        facts.authorization.allowed_agent_models = vec![pi.agent_model];
+        facts.authorization.api_fallback =
+            thala_domain::authorization::ApiFallback::AllowedAfterSubscriptions;
+        let git = thala_testkit::builders::facts_git_for_test(&facts);
+        let Derivation::Continue(mut step) =
+            thala_domain::next_step::derive_next_step(&facts, &git, &DeterministicFallback)
+        else {
+            panic!("open claim")
+        };
+        assert!(
+            step.actions()
+                .iter()
+                .any(|action| matches!(action, NextAction::Blocked { .. })),
+            "{step:?}"
+        );
+        let traces = std::mem::take(&mut step.selection_traces);
+        fallback::apply_selection(&mut step, traces, &config, &connection).unwrap();
+        thala_store::write::persist_derived_view(
+            &connection,
+            &thala_domain::projection::derived_view_for(&step, &facts, &facts.workflow, 10),
+        )
+        .unwrap();
+        let stored = thala_store::facts::load_derived_view(&connection, &facts.claim.id)
+            .unwrap()
+            .unwrap();
+        let trace = stored.rendered.selection_traces.values().next().unwrap();
+        assert_eq!(trace.refusal.as_deref(), Some("API budget 不足"));
+        assert!(trace.selected.is_none());
+        assert!(!trace.entered_api);
+        let root = tempfile::tempdir().unwrap();
+        let reply = crate::monitor::server::query(
+            &connection,
+            &thala_domain::projection::MonitorQuery::Doctor,
+            root.path(),
+            root.path(),
+        );
+        let thala_domain::projection::MonitorReply::Doctor(view) = reply else {
+            panic!("{reply:?}")
+        };
+        assert!(view
+            .entries
+            .iter()
+            .any(|entry| entry.kind == thala_domain::projection::DoctorKind::ApiBudgetExhausted));
+    }
+    #[test]
+    fn s12a_core_dispatch_uses_configured_quota_reservation() {
+        let (connection, persisted, mut config, mut ready) =
+            core_api_fixture("custom-reserve", 100, 1000);
+        ready.agent_model = thala_testkit::builders::builder_model();
+        config
+            .quota_reservation_pct
+            .insert(thala_domain::persona::Persona::Builder, 20);
+        let mut quota = unavailable(&ready.agent_model.harness, &ready.agent_model.model);
+        quota.credential_ok = true;
+        quota.weekly_remaining_pct = Some(25);
+        quota.observed_unix = Some(10);
+        thala_store::write::insert_snapshot(
+            &connection,
+            &thala_domain::snapshot::Snapshot::new(
+                SnapshotKind::Quota,
+                Seq(10),
+                SnapshotBody::Quota(quota),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let facts =
+            load_claim_facts_for_tick(&connection, &persisted.claim.id, "runtime", 10, &config)
+                .unwrap();
+        dispatch_ready(&connection, &config, &facts, &ready, 10).unwrap();
+        let count: i64 = connection
+            .query_row("SELECT count(*) FROM jobs", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            count, 0,
+            "25 - configured 20 < 10: no dispatch or ledger reserve"
+        );
+        let count: i64 = connection
+            .query_row("SELECT count(*) FROM budget_ledger", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+        let trace = selection_trace(&config, &facts, &ready);
+        let mut diagnostic =
+            facts_unavailable_projection(facts.claim.id.clone(), facts.observed_seq, 10);
+        diagnostic.rendered.actions = vec![format!("啟動 job {}", ready.stage)];
+        diagnostic.rendered.action_attempts = vec![Some(ready.attempt)];
+        diagnostic
+            .rendered
+            .selection_traces
+            .insert(ready.stage.clone(), trace.clone());
+        dispatch_ready_with_trace(
+            &connection,
+            &config,
+            &facts,
+            &ready,
+            10,
+            Some(&trace),
+            Some(&diagnostic),
+        )
+        .unwrap();
+        let view = thala_store::facts::load_derived_view(&connection, &facts.claim.id)
+            .unwrap()
+            .expect("reservation refusal persists waiting diagnostic");
+        assert_eq!(view.rendered.actions, vec!["等待 agent 容量"]);
+        let trace = &view.rendered.selection_traces[&ready.stage];
+        assert!(trace.selected.is_none());
+        assert!(!trace.entered_api);
+    }
+    #[test]
+    fn s17_2_empty_subscription_set_dispatches_pi_within_api_budget() {
+        use thala_domain::authorization::ApiFallback;
+        use thala_domain::job::JobRef;
+        use thala_domain::resource::AvailabilityDecision;
+        use thala_store::facts::load_job_selection_trace;
+
+        let (connection, persisted, config, ready) = core_api_fixture("core-pi-fallback", 50, 100);
+        let mut facts = load_claim_facts_for_tick(
+            &connection,
+            &persisted.claim.id,
+            "core-pi-fallback-runtime",
+            10,
+            &config,
+        )
+        .unwrap();
+        let skipped = [
+            unavailable("claude", "opus"),
+            unavailable("claude", "sonnet"),
+            unavailable("codex", "gpt"),
+        ];
+        facts.authorization.api_fallback = ApiFallback::AllowedAfterSubscriptions;
+        facts.authorization.allowed_agent_models = skipped
+            .iter()
+            .map(|subscription| subscription.agent_model.clone())
+            .chain(std::iter::once(ready.agent_model.clone()))
+            .collect();
+        facts.resources.subscriptions = skipped.to_vec();
+        dispatch_ready(&connection, &config, &facts, &ready, 10).unwrap();
+        let job_id: String = connection
+            .query_row(
+                "SELECT job_id FROM jobs WHERE claim_id = 'core-pi-fallback'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let trace = load_job_selection_trace(
+            &connection,
+            &JobRef {
+                job: thala_domain::ids::JobId::from(job_id),
+                attempt: 1,
+            },
+        )
+        .unwrap()
+        .expect("dispatch records the fallback trace");
+        assert_eq!(trace.skipped.len(), 3);
+        assert!(trace
+            .skipped
+            .iter()
+            .all(|skip| skip.decision == AvailabilityDecision::UnavailableDoctor));
+        assert_eq!(trace.selected.as_ref(), Some(&ready.agent_model));
+        assert!(trace.entered_api);
+        assert_eq!(trace.refusal, None);
+        let reserves: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM budget_ledger WHERE kind = 'reserve'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(reserves, 2, "claim budget 與 API budget 各一筆 Reserve");
+        let api_rows: i64 = connection
+            .query_row("SELECT count(*) FROM job_api_reservations", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(api_rows, 1);
+    }
+
+    #[test]
+    fn s17_2_pi_refused_when_api_budget_insufficient() {
+        use thala_domain::authorization::ApiFallback;
+
+        let (connection, persisted, config, ready) = core_api_fixture("core-pi-refused", 101, 100);
+        let mut facts = load_claim_facts_for_tick(
+            &connection,
+            &persisted.claim.id,
+            "core-pi-refused-runtime",
+            10,
+            &config,
+        )
+        .unwrap();
+        assert_eq!(facts.resources.api_budget_remaining, Units(0));
+        facts.authorization.api_fallback = ApiFallback::AllowedAfterSubscriptions;
+        facts.authorization.allowed_agent_models = vec![ready.agent_model.clone()];
+        let trace = selection_trace(&config, &facts, &ready);
+        assert_eq!(trace.refusal.as_deref(), Some("API budget 不足"));
+        assert!(!trace.entered_api);
+        assert!(trace.selected.is_none());
+        dispatch_ready(&connection, &config, &facts, &ready, 10).unwrap();
+        let jobs: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM jobs WHERE claim_id = 'core-pi-refused'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(jobs, 0);
+    }
+
+    #[test]
+    fn s12_api_budget_created_from_config_versioned_skips_existing_id() {
+        let (connection, persisted, mut config, _) =
+            core_api_fixture("core-api-idempotent", 50, 100);
+        config.api_budget_limits.insert("p".into(), Units(5));
+        config.api_budget_limits.insert("q".into(), Units(80));
+        let mut extra = config.api_profiles[0].clone();
+        extra.profile = "q".into();
+        config.api_profiles.push(extra);
+        let mut skipped = config.api_profiles[0].clone();
+        skipped.profile = "zero".into();
+        skipped.budget_version = 0;
+        config.api_profiles.push(skipped);
+        config.api_budget_limits.insert("zero".into(), Units(9));
+        load_claim_facts_for_tick(
+            &connection,
+            &persisted.claim.id,
+            "core-api-idempotent-runtime",
+            10,
+            &config,
+        )
+        .unwrap();
+        let limits = connection
+            .query_row(
+                "SELECT
+                    (SELECT limit_units FROM budgets WHERE budget_id = 'api:pi:p:v1'),
+                    (SELECT limit_units FROM budgets WHERE budget_id = 'api:pi:q:v1'),
+                    (SELECT count(*) FROM budgets WHERE provider = 'pi:zero')",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(limits, (100, 80, 0));
+        load_claim_facts_for_tick(
+            &connection,
+            &persisted.claim.id,
+            "core-api-idempotent-runtime",
+            11,
+            &config,
+        )
+        .unwrap();
+        let q_rows: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM budgets WHERE budget_id = 'api:pi:q:v1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(q_rows, 1);
+    }
 }
 
 mod cleanup {
@@ -7538,3 +8298,190 @@ mod forge_intent_tests {
         );
     }
 }
+
+mod fallback {
+    use super::*;
+    use thala_domain::authorization::AgentModel;
+    use thala_domain::budget::{pi_dispatchable_remaining, Budget, BudgetScope};
+    pub(super) fn apply_selection(
+        step: &mut NextStep,
+        mut traces: BTreeMap<thala_domain::ids::StageId, thala_domain::resource::FallbackTrace>,
+        config: &DaemonConfig,
+        connection: &Connection,
+    ) -> io::Result<()> {
+        let pi_available = pi_available(connection, config, None)?;
+        for trace in traces.values_mut() {
+            if !pi_available && trace.refusal.as_deref() == Some("API budget 不足") {
+                trace.refusal = Some("pi 不可用".into());
+            }
+            let model = trace
+                .selected
+                .as_ref()
+                .or_else(|| trace.candidates.iter().find(|model| model.harness == "pi"));
+            trace.api_estimate = Some(model.map_or_else(
+                || {
+                    config
+                        .api_profiles
+                        .first()
+                        .map_or(Units(1), |profile| profile.reserve_units_per_job)
+                },
+                |model| api_dispatch_estimate(config, model),
+            ));
+        }
+        step.selection_traces = traces;
+        Ok(())
+    }
+
+    // Discovery is read from the latest non-isolated observation of each harness, rather
+    // than the latest AgentCapability snapshot, which may contain only another harness.
+    fn pi_available(
+        connection: &Connection,
+        config: &DaemonConfig,
+        model: Option<&AgentModel>,
+    ) -> io::Result<bool> {
+        let (discoveries, _) =
+            thala_store::facts::load_runtime_agent_observations(connection).map_err(store_error)?;
+        let Some(discovery) = discoveries
+            .iter()
+            .find(|record| record.harness == HarnessKind::Pi)
+            .filter(|record| record.cli_present && record.login == LoginState::LoggedIn)
+        else {
+            return Ok(false);
+        };
+        Ok(config.api_profiles.iter().any(|profile| {
+            thala_domain::agent::api_profile_login_state(profile, true) == LoginState::LoggedIn
+                && profile.models.iter().any(|candidate| {
+                    discovery.available_models.contains(candidate)
+                        && model.map_or(true, |model| {
+                            model.harness == "pi" && model.model == *candidate
+                        })
+                })
+        }))
+    }
+
+    pub(super) fn pi_dispatch_available(
+        connection: &Connection,
+        config: &DaemonConfig,
+        model: &AgentModel,
+    ) -> io::Result<bool> {
+        pi_available(connection, config, Some(model))
+    }
+
+    pub(super) fn apply_api_budget_config(
+        connection: &Connection,
+        facts: &mut ClaimFacts,
+        config: &DaemonConfig,
+    ) -> io::Result<()> {
+        ensure_configured_api_budgets(connection, config)?;
+        let remaining = thala_store::facts::load_api_budget_remaining_by_profile(connection)
+            .map_err(store_error)?;
+        let dispatchable = if pi_available(connection, config, None)? {
+            api_budget_remaining_for_profiles(&remaining, &config.api_profiles)
+        } else {
+            0
+        };
+        facts.resources.api_budget_remaining = thala_domain::budget::Units(dispatchable);
+        Ok(())
+    }
+
+    pub(super) fn ensure_configured_api_budgets(
+        connection: &Connection,
+        config: &DaemonConfig,
+    ) -> io::Result<()> {
+        use rusqlite::OptionalExtension;
+        for profile in &config.api_profiles {
+            if profile.budget_version == 0 || profile.profile.is_empty() {
+                continue;
+            }
+            let id = thala_domain::budget::api_budget_id(&profile.profile, profile.budget_version);
+            let exists: Option<i64> = connection
+                .query_row(
+                    "SELECT 1 FROM budgets WHERE budget_id = ?1",
+                    [id.as_ref()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(store_error)?;
+            if exists.is_some() {
+                continue;
+            }
+            let limit = config
+                .api_budget_limits
+                .get(&profile.profile)
+                .copied()
+                .unwrap_or(Units(0));
+            let budget = Budget::new(
+                id,
+                BudgetScope::Api,
+                BudgetOwner::Api {
+                    provider: thala_domain::budget::api_budget_provider(&profile.profile),
+                },
+                limit,
+            )
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+            match thala_store::write::insert_budget(connection, &budget) {
+                Ok(()) => {}
+                Err(thala_store::connection::StoreError::ReleaseSwitchInProgress) => {
+                    eprintln!("維護中，略過 API budget 建立：{}", profile.profile);
+                }
+                Err(error) => return Err(store_error(error)),
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn api_budget_remaining_for_profiles(
+        remaining: &BTreeMap<String, thala_domain::budget::Units>,
+        profiles: &[thala_domain::agent::ApiProfileRecord],
+    ) -> u64 {
+        profiles.iter().fold(0_u64, |total, profile| {
+            let raw = remaining
+                .get(&profile.profile)
+                .copied()
+                .unwrap_or(thala_domain::budget::Units(0));
+            total.saturating_add(pi_dispatchable_remaining(raw, profile.reserve_units_per_job).0)
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn selection_trace(
+        config: &DaemonConfig,
+        facts: &ClaimFacts,
+        ready: &thala_domain::next_step::ReadyJob,
+    ) -> thala_domain::resource::FallbackTrace {
+        let authorization = facts
+            .latest_authorization
+            .as_ref()
+            .unwrap_or(&facts.authorization);
+        thala_domain::resource::fallback_trace(
+            &authorization.allowed_agent_models,
+            &facts.resources,
+            authorization.api_fallback,
+            api_dispatch_estimate(config, &ready.agent_model),
+        )
+    }
+
+    pub(super) fn api_dispatch_estimate(
+        config: &DaemonConfig,
+        model: &thala_domain::authorization::AgentModel,
+    ) -> Units {
+        if model.harness == "pi" {
+            if let Some(profile) = config.api_profiles.iter().find(|profile| {
+                profile
+                    .models
+                    .iter()
+                    .any(|candidate| candidate == &model.model)
+            }) {
+                return profile.reserve_units_per_job;
+            }
+        }
+        config
+            .api_profiles
+            .first()
+            .map(|profile| profile.reserve_units_per_job)
+            .unwrap_or(Units(1))
+    }
+}
+
+#[cfg(test)]
+use fallback::{api_budget_remaining_for_profiles, selection_trace};

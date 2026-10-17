@@ -92,6 +92,15 @@ enum Commands {
         #[command(flatten)]
         output: OutputOptions,
     },
+    #[command(about = "讀取 job 的用量與派工選模紀錄")]
+    Inspect {
+        #[arg(long, value_name = "CLAIM")]
+        claim: String,
+        #[arg(value_name = "JOB@ATTEMPT")]
+        job: String,
+        #[command(flatten)]
+        output: OutputOptions,
+    },
     #[command(about = "回答目前開放的問題")]
     Decide {
         #[arg(long, value_name = "CLAIM", help = "claim id")]
@@ -329,6 +338,7 @@ fn handle_command(
                 json_output(&status)
             }
         }
+        Commands::Inspect { claim, job, output } => inspect_job(config, &claim, &job, output.text),
         Commands::Decide {
             claim,
             question,
@@ -653,6 +663,80 @@ fn cancel(
     }
 }
 
+pub(crate) fn inspect_job(
+    config: &DaemonConfig,
+    claim: &str,
+    job: &str,
+    text: bool,
+) -> Result<String, CliError> {
+    validate_claim_id(claim)?;
+    let (id, attempt) = job
+        .rsplit_once('@')
+        .ok_or(CliError::Input("job 格式應為 JOB@ATTEMPT"))?;
+    validate_claim_id(id)?;
+    let attempt: u32 = attempt
+        .parse()
+        .ok()
+        .filter(|attempt| *attempt > 0)
+        .ok_or(CliError::Input("attempt 必須為正整數"))?;
+    let query = MonitorQuery::Inspect {
+        claim: ClaimId::from(claim),
+        target: thala_domain::projection::InspectTarget::Job(JobRef {
+            job: JobId::from(id),
+            attempt,
+        }),
+    };
+    let request = MonitorRequest {
+        protocol: MonitorProtocolVersion(2),
+        query: query.clone(),
+    };
+    let reply = match crate::monitor::client::request(&config.paths.monitor_endpoint, &request) {
+        Ok(reply) => reply,
+        Err(_) => {
+            let connection =
+                thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
+                    .map_err(|_| CliError::Store)?;
+            crate::monitor::server::query(
+                &connection,
+                &query,
+                Path::new(&config.paths.state_dir),
+                Path::new(&config.paths.runtime_root),
+            )
+        }
+    };
+    match reply {
+        MonitorReply::Inspect(view) if text => Ok(render_inspect_text(&view)),
+        MonitorReply::Inspect(view) => json_output(&view),
+        MonitorReply::Error(MonitorError::NotFound) => Err(CliError::Rejected("找不到指定 job")),
+        _ => Err(CliError::Store),
+    }
+}
+
+fn render_inspect_text(view: &thala_domain::projection::InspectView) -> String {
+    let thala_domain::projection::InspectView::Job {
+        job, usage, trace, ..
+    } = view
+    else {
+        return String::new();
+    };
+    let mut lines = vec![format!("job {}@{}", job.r#ref.job, job.r#ref.attempt)];
+    if let Some(usage) = usage {
+        lines.push(format!(
+            "用量：input {}，output {}，cache read {}，cache write {}，來源 {:?}",
+            usage.input_tokens,
+            usage.output_tokens,
+            usage.cache_read_tokens,
+            usage.cache_write_tokens,
+            usage.source
+        ));
+    }
+    if let Some(cost) = usage.as_ref().and_then(|usage| usage.cost_micros) {
+        lines.push(format!("成本 microUSD {cost}"));
+    }
+    lines.extend(status_budget_lines(None, trace.as_ref()));
+    lines.join("\n")
+}
+
 fn status_view(config: &DaemonConfig, claim: Option<&ClaimId>) -> Result<StatusView, CliError> {
     let request = MonitorRequest {
         protocol: MonitorProtocolVersion(2),
@@ -674,6 +758,7 @@ fn status_fallback(
     config: &DaemonConfig,
     requested_claim: Option<&ClaimId>,
 ) -> Result<StatusView, CliError> {
+    crate::monitor::m4::api_budget::configure(config);
     let connection = thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
         .map_err(|_| CliError::Store)?;
     let request = MonitorQuery::Status {
@@ -704,6 +789,7 @@ fn doctor_view(config: &DaemonConfig) -> Result<DoctorView, CliError> {
     match crate::monitor::client::request(&config.paths.monitor_endpoint, &request) {
         Ok(MonitorReply::Doctor(view)) => Ok(view),
         _ => {
+            crate::monitor::m4::api_budget::configure(config);
             let connection =
                 thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
                     .map_err(|_| CliError::Store)?;
@@ -1322,6 +1408,66 @@ fn request_manual_forge_refresh(connection: &Connection) -> Result<usize, CliErr
     .map_err(map_business_write_error)
 }
 
+fn status_budget_lines(
+    cost: Option<&thala_domain::budget::CostView>,
+    fallback: Option<&thala_domain::resource::FallbackTrace>,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(cost) = cost {
+        lines.push(format!(
+            "成本：claim token {}，root token {}，不可觀測 job {}",
+            cost.claim_tokens, cost.root_tokens, cost.unobserved_jobs
+        ));
+    }
+    let Some(fallback) = fallback else {
+        return lines;
+    };
+    for (model, reason) in &fallback.excluded {
+        lines.push(format!("排除 {}/{}：{reason}", model.harness, model.model));
+    }
+    for skip in &fallback.skipped {
+        let weekly = skip
+            .effective_weekly_remaining_pct
+            .map_or_else(|| "未知".to_owned(), |pct| pct.to_string());
+        let reset = skip
+            .reset_unix
+            .map_or_else(|| "無".to_owned(), |reset| reset.to_string());
+        lines.push(format!(
+            "跳過 {}/{}（{}，{weekly}，{reset}）",
+            skip.agent_model.harness,
+            skip.agent_model.model,
+            availability_label(&skip.decision)
+        ));
+    }
+    if let Some(selected) = &fallback.selected {
+        lines.push(format!("選中 {}/{}", selected.harness, selected.model));
+    }
+    if let Some(remaining) = fallback.api_budget_remaining {
+        lines.push(format!("API 剩餘 {}", remaining.0));
+    }
+    if let Some(refusal) = &fallback.refusal {
+        lines.push(format!("拒絕：{refusal}"));
+    }
+    lines
+}
+
+fn availability_label(decision: &thala_domain::resource::AvailabilityDecision) -> String {
+    use thala_domain::resource::AvailabilityDecision;
+    match decision {
+        AvailabilityDecision::Available => "可用".to_owned(),
+        AvailabilityDecision::AvailableQuotaUnknown => "額度未知".to_owned(),
+        AvailabilityDecision::SkipToNext => "改選下一個".to_owned(),
+        AvailabilityDecision::TemporarilyUnavailable => "暫時不可用".to_owned(),
+        AvailabilityDecision::WaitingOnly {
+            retry_after_secs: Some(secs),
+        } => format!("等待 {secs} 秒"),
+        AvailabilityDecision::WaitingOnly {
+            retry_after_secs: None,
+        } => "等待".to_owned(),
+        AvailabilityDecision::UnavailableDoctor => "不可用".to_owned(),
+    }
+}
+
 fn render_status_text(status: &StatusView) -> String {
     let mut lines = vec!["工作狀態".to_owned()];
     if status.degraded {
@@ -1365,6 +1511,9 @@ fn render_status_text(status: &StatusView) -> String {
                 "  job {}@{} 拒絕啟動：{reasons}",
                 job.job, job.attempt
             ));
+        }
+        for line in status_budget_lines(claim.cost.as_ref(), claim.fallback.as_ref()) {
+            lines.push(format!("  {line}"));
         }
     }
     for agent in &status.runtime.agents {
@@ -1866,5 +2015,105 @@ mod wp3_drain_cli_entry_tests {
         assert_eq!(code, 5, "{stderr}");
         assert!(stderr.contains("排空逾時"));
         assert!(stderr.contains("drain-entry-job@1"), "{stderr}");
+    }
+
+    #[test]
+    fn s17_2_rpm_tpm_waits_not_pi() {
+        use thala_domain::authorization::AgentModel;
+        use thala_domain::budget::Units;
+        use thala_domain::resource::{AvailabilityDecision, FallbackSkipRecord, FallbackTrace};
+
+        let trace = FallbackTrace {
+            candidates: Vec::new(),
+            excluded: Vec::new(),
+            reason: None,
+            skipped: vec![FallbackSkipRecord {
+                agent_model: AgentModel {
+                    harness: "codex".into(),
+                    model: "gpt".into(),
+                },
+                subscription: "codex".into(),
+                decision: AvailabilityDecision::WaitingOnly {
+                    retry_after_secs: Some(30),
+                },
+                effective_weekly_remaining_pct: Some(40),
+                reset_unix: Some(99),
+            }],
+            selected: None,
+            entered_api: false,
+            api_budget_remaining: None,
+            api_estimate: Some(Units(1)),
+            refusal: None,
+        };
+        let lines = super::status_budget_lines(None, Some(&trace));
+        let text = lines.join("\n");
+        assert!(
+            text.contains("跳過 codex/gpt（等待 30 秒，40，99）"),
+            "{text}"
+        );
+        assert!(!text.contains("選中"), "{text}");
+        assert!(!trace.entered_api);
+    }
+
+    #[test]
+    fn s17_1_fallback_trace_explains_skip_and_pi_text() {
+        use thala_domain::authorization::AgentModel;
+        use thala_domain::budget::{CostView, Units};
+        use thala_domain::ids::ClaimId;
+        use thala_domain::resource::{AvailabilityDecision, FallbackSkipRecord, FallbackTrace};
+
+        let cost = CostView {
+            claim: ClaimId::from("claim"),
+            claim_tokens: 140,
+            root_tokens: 180,
+            claim_jobs_settled: Units(1),
+            api_settled: Units(0),
+            api_overrun: Units(0),
+            unobserved_jobs: 1,
+            cost_micros: None,
+        };
+        let trace = FallbackTrace {
+            candidates: Vec::new(),
+            excluded: Vec::new(),
+            reason: None,
+            skipped: vec![FallbackSkipRecord {
+                agent_model: AgentModel {
+                    harness: "claude".into(),
+                    model: "opus".into(),
+                },
+                subscription: "claude".into(),
+                decision: AvailabilityDecision::SkipToNext,
+                effective_weekly_remaining_pct: Some(7),
+                reset_unix: None,
+            }],
+            selected: Some(AgentModel {
+                harness: "pi".into(),
+                model: "model".into(),
+            }),
+            entered_api: true,
+            api_budget_remaining: Some(Units(100)),
+            api_estimate: Some(Units(50)),
+            refusal: None,
+        };
+        let text = super::status_budget_lines(Some(&cost), Some(&trace)).join("\n");
+        assert!(
+            text.contains("成本：claim token 140，root token 180，不可觀測 job 1"),
+            "{text}"
+        );
+        assert!(
+            text.contains("跳過 claude/opus（改選下一個，7，無）"),
+            "{text}"
+        );
+        assert!(text.contains("選中 pi/model"), "{text}");
+        assert!(text.contains("API 剩餘 100"), "{text}");
+    }
+}
+
+#[cfg(test)]
+mod wp7_inspect_tests {
+    use super::*;
+    #[test]
+    fn s17_1_inspect_job_cli_accepts_usage_trace_query() {
+        assert!(Cli::try_parse_from(["thala", "inspect", "--claim", "c", "j@1", "--text"]).is_ok());
     }
 }

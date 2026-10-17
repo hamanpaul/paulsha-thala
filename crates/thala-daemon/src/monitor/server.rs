@@ -681,6 +681,7 @@ fn query_with_snapshot_hooks(
         _ => query_in_snapshot(&transaction, request),
     };
     let reply = super::m4::forge::augment_status(reply, &transaction, state_dir);
+    let reply = super::m4::api_budget::augment_status(reply, &transaction, state_dir);
     if transaction.commit().is_err() {
         return MonitorReply::Error(MonitorError::Malformed);
     }
@@ -859,6 +860,8 @@ fn inspect(connection: &Connection, claim: &ClaimId, target: &InspectTarget) -> 
                 job,
                 runtime: None,
                 results,
+                usage: None,
+                trace: None,
             }
         }
         InspectTarget::Candidate(candidate_id) => {
@@ -1129,6 +1132,7 @@ mod tests {
             claim: claim.clone(),
             facts_seq: Seq(facts_seq as u64),
             rendered: NextStepView {
+                selection_traces: Default::default(),
                 actions: vec!["已保存的下一步".to_owned()],
                 action_attempts: vec![None],
             },

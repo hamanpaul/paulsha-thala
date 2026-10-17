@@ -971,7 +971,7 @@ mod lifecycle {
             loop {
                 assert!(
                     resumed.try_wait().unwrap().is_none(),
-                    "restart failed: {}",
+                    "restart failed at {point}: {}",
                     super::common::daemon::stderr_text(&resumed)
                 );
                 let c =

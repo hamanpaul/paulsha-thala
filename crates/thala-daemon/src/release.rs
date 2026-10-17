@@ -1353,13 +1353,25 @@ fn core_lock_free(config: &DaemonConfig) -> io::Result<bool> {
         Err(std::fs::TryLockError::Error(e)) => Err(e),
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CoreStop {
+    Stopped,
+    /// core.lock is held, but the recorded pid is already gone and no replacement identity
+    /// has been published. The caller retries; spawning a second Core would race the holder.
+    Unpublished,
+}
+
 #[cfg(target_os = "linux")]
 use crate::platform::unix::kill_release_process as kill_pid;
-fn stop_core(config: &DaemonConfig, core: &mut Option<Child>) -> io::Result<()> {
+fn stop_core(config: &DaemonConfig, core: &mut Option<Child>) -> io::Result<CoreStop> {
     let owned = match core.as_mut() {
         Some(child) => {
             if child.try_wait()?.is_none() {
-                Some((child.id(), crate::platform::process_start_time(child.id())?))
+                match crate::platform::process_start_time(child.id()) {
+                    Ok(start) => Some((child.id(), start)),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                    Err(error) => return Err(error),
+                }
             } else {
                 None
             }
@@ -1375,7 +1387,7 @@ fn stop_core(config: &DaemonConfig, core: &mut Option<Child>) -> io::Result<()> 
             }
             let _ = child.wait()?;
         }
-        return Ok(());
+        return Ok(CoreStop::Stopped);
     }
     let (pid, identity_start) = if let Some(identity) = owned {
         identity
@@ -1394,7 +1406,21 @@ fn stop_core(config: &DaemonConfig, core: &mut Option<Child>) -> io::Result<()> 
                 .ok_or_else(|| invalid("Core start time missing"))?,
         )
     };
-    if crate::platform::process_start_time(pid)? != identity_start {
+    let observed = match crate::platform::process_start_time(pid) {
+        Ok(start) => start,
+        // Migration commit and core-runtime.json are not the same instant. After a daemon
+        // crash the successor can hold core.lock before it replaces the previous pid.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(if core_lock_free(config)? {
+                core.take();
+                CoreStop::Stopped
+            } else {
+                CoreStop::Unpublished
+            });
+        }
+        Err(error) => return Err(error),
+    };
+    if observed != identity_start {
         return Err(invalid("Core process identity changed; refusing signal"));
     }
     #[cfg(unix)]
@@ -1408,18 +1434,23 @@ fn stop_core(config: &DaemonConfig, core: &mut Option<Child>) -> io::Result<()> 
         }
         if core_lock_free(config)? {
             core.take();
-            return Ok(());
+            return Ok(CoreStop::Stopped);
         }
         if start.elapsed() >= Duration::from_secs(30) {
             #[cfg(target_os = "linux")]
             {
-                if crate::platform::process_start_time(pid)? == identity_start {
-                    kill_pid(pid)?;
+                match crate::platform::process_start_time(pid) {
+                    Ok(observed) if observed == identity_start => kill_pid(pid)?,
+                    Ok(_) => {
+                        return Err(invalid("Core process identity changed; refusing signal"));
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
                 }
                 for _ in 0..100 {
                     if core_lock_free(config)? {
                         core.take();
-                        return Ok(());
+                        return Ok(CoreStop::Stopped);
                     }
                     thread::sleep(Duration::from_millis(10));
                 }
@@ -1617,29 +1648,38 @@ pub fn tick(
             let live_target = runtime
                 .as_ref()
                 .is_some_and(|r| runtime_matches(r, &target));
-            if !live_target {
-                stop_core(config, core)?;
-            }
-            if let Err(error) = switch_current(config, &p.to) {
-                advance(
-                    c,
-                    &p,
-                    PromotionEvent::CoreUnhealthy {
-                        detail: error.to_string(),
-                    },
-                    None,
-                    None,
-                )?;
-                return Ok(true);
-            }
-            if !live_target {
-                remove_if_exists(&Path::new(&config.paths.state_dir).join("core-tick.json"))?;
-                match spawn_release_core(config, path, isolation, instance) {
-                    Ok(child) => *core = Some(child),
-                    Err(_) => health.exits += 1,
+            let core_stopped = if live_target {
+                true
+            } else {
+                match stop_core(config, core)? {
+                    CoreStop::Stopped => true,
+                    // Recorded pid is gone while its successor still holds the lock.
+                    // Wait for the next tick to read the published identity (§9.4 replay).
+                    CoreStop::Unpublished => false,
                 }
+            };
+            if core_stopped {
+                if let Err(error) = switch_current(config, &p.to) {
+                    advance(
+                        c,
+                        &p,
+                        PromotionEvent::CoreUnhealthy {
+                            detail: error.to_string(),
+                        },
+                        None,
+                        None,
+                    )?;
+                    return Ok(true);
+                }
+                if !live_target {
+                    remove_if_exists(&Path::new(&config.paths.state_dir).join("core-tick.json"))?;
+                    match spawn_release_core(config, path, isolation, instance) {
+                        Ok(child) => *core = Some(child),
+                        Err(_) => health.exits += 1,
+                    }
+                }
+                health.spawned = true;
             }
-            health.spawned = true;
         }
         if let Some(child) = core.as_mut() {
             if child.try_wait()?.is_some() {
@@ -1702,7 +1742,9 @@ pub fn tick(
         return Ok(true);
     }
     if p.state == PromotionStateKind::RollingBack {
-        stop_core(config, core)?;
+        if stop_core(config, core)? == CoreStop::Unpublished {
+            return Ok(true);
+        }
         let from = p
             .from
             .as_ref()

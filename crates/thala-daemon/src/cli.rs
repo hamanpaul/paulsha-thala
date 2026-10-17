@@ -1187,6 +1187,7 @@ fn refresh_local_agent_snapshots(
         executables,
         config.inherited_env.clone(),
         config.paths.credential_source_home.clone(),
+        config.api_profiles.clone(),
         config.paths.state_dir.clone(),
         config.toolchain_executables.clone(),
         config.discovery_concurrency,

@@ -15,7 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use thala_domain::agent::{
-    DiscoveryRecord, FailureMarker, HarnessCommandKind, HarnessKind, SkillSupport,
+    ApiProfileRecord, DiscoveryRecord, FailureMarker, HarnessCommandKind, HarnessKind, SkillSupport,
 };
 #[cfg(feature = "test-support")]
 use thala_domain::agent::{DiscoverySignalKind, LoginState};
@@ -59,8 +59,13 @@ impl std::error::Error for AgentError {}
 /// Adapter boundary: translates a harness protocol and never schedules workflow work.
 pub trait AgentPort {
     fn harness(&self) -> HarnessKind;
-    fn discover(&self, table: &HarnessCommandTable, runner: &dyn CommandRunPort)
-        -> DiscoveryRecord;
+    fn discover(
+        &self,
+        table: &HarnessCommandTable,
+        runner: &dyn CommandRunPort,
+        api_profile: Option<&ApiProfileRecord>,
+        credential_home: &Path,
+    ) -> DiscoveryRecord;
     fn launch_argv(
         &self,
         launch: &LaunchRecord,
@@ -125,11 +130,59 @@ pub fn load_harness_command_table(path: impl AsRef<Path>) -> io::Result<HarnessC
 pub fn load_harness_command_tables(
     directory: impl AsRef<Path>,
 ) -> io::Result<Vec<HarnessCommandTable>> {
-    let mut tables = Vec::new();
-    for harness in ["codex", "claude", "agy"] {
-        tables.push(load_harness_command_table(
-            directory.as_ref().join(format!("{harness}.json")),
-        )?);
+    let mut paths = std::fs::read_dir(directory.as_ref())?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<io::Result<Vec<_>>>()?
+        .into_iter()
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+                && path.is_file()
+        })
+        .collect::<Vec<_>>();
+    paths.sort_by_key(|path| {
+        let name = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or_default();
+        let order = match name {
+            "codex" => 0,
+            "claude" => 1,
+            "agy" => 2,
+            "pi" => 3,
+            _ => 4,
+        };
+        (order, name.to_owned())
+    });
+
+    let mut tables = Vec::with_capacity(paths.len());
+    for path in paths {
+        let file_name = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid harness filename")
+            })?;
+        let expected = match file_name {
+            "codex" => HarnessKind::Codex,
+            "claude" => HarnessKind::Claude,
+            "agy" => HarnessKind::Agy,
+            "pi" => HarnessKind::Pi,
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unknown harness filename: {file_name}"),
+                ));
+            }
+        };
+        let table = load_harness_command_table(&path)?;
+        if table.harness != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("harness filename {file_name} does not match table identity"),
+            ));
+        }
+        tables.push(table);
     }
     Ok(tables)
 }
@@ -207,6 +260,7 @@ fn known_free_command_argv(
     // This is a closed set: a newly evidenced free command must update this table and its
     // command-table regression test together; editing JSON alone cannot authorize a spawn.
     let expected: &[&str] = match (harness, kind) {
+        (HarnessKind::Pi, HarnessCommandKind::Version) => &["--version"],
         (HarnessKind::Pi, _) => return false,
         (_, HarnessCommandKind::Version) => &["--version"],
         (HarnessKind::Codex, HarnessCommandKind::LoginStatus) => &["login", "status"],
@@ -279,10 +333,7 @@ pub fn adapter_for(
     fake_harness: bool,
     table: &HarnessCommandTable,
 ) -> Option<Box<dyn AgentPort>> {
-    if harness == HarnessKind::Pi
-        || table.harness != harness
-        || !harness_table_free_commands_valid(table)
-    {
+    if table.harness != harness || !harness_table_free_commands_valid(table) {
         return None;
     }
     #[cfg(feature = "test-support")]
@@ -304,6 +355,8 @@ impl AgentPort for HarnessAdapter {
         &self,
         table: &HarnessCommandTable,
         runner: &dyn CommandRunPort,
+        api_profile: Option<&ApiProfileRecord>,
+        credential_home: &Path,
     ) -> DiscoveryRecord {
         if table != &self.table {
             return crate::discovery::empty_discovery(self.table.harness);
@@ -312,7 +365,7 @@ impl AgentPort for HarnessAdapter {
             HarnessKind::Codex => codex::discover(table, runner),
             HarnessKind::Claude => claude::discover(table, runner),
             HarnessKind::Agy => agy::discover(table, runner),
-            HarnessKind::Pi => crate::discovery::empty_discovery(HarnessKind::Pi),
+            HarnessKind::Pi => pi::discover(table, runner, api_profile, credential_home),
         }
     }
 
@@ -325,9 +378,7 @@ impl AgentPort for HarnessAdapter {
             HarnessKind::Codex => codex::launch_argv(launch, prompt_file),
             HarnessKind::Claude => claude::launch_argv(launch, prompt_file),
             HarnessKind::Agy => agy::launch_argv(launch, prompt_file),
-            HarnessKind::Pi => Err(AgentError::UnsupportedOption(
-                "pi has no harness adapter".into(),
-            )),
+            HarnessKind::Pi => pi::launch_argv(launch, prompt_file),
         }
     }
 
@@ -357,14 +408,14 @@ impl AgentPort for HarnessAdapter {
                 stderr_path,
                 payload_path,
             ),
-            HarnessKind::Pi => CollectedFacts {
-                observed_agent_model: None,
-                payload: None,
-                failure_markers: BTreeSet::new(),
-                used_skills: Vec::new(),
-                skill_usage_reported: false,
-                rate_limit_retry_after_secs: None,
-            },
+            HarnessKind::Pi => pi::collect(
+                self.table.identity_pointer.as_deref(),
+                &self.table.markers,
+                &self.table.model_aliases,
+                stdout_path,
+                stderr_path,
+                payload_path,
+            ),
         };
         collected
     }
@@ -380,10 +431,16 @@ impl AgentPort for FakeAgentAdapter {
         &self,
         table: &HarnessCommandTable,
         runner: &dyn CommandRunPort,
+        api_profile: Option<&ApiProfileRecord>,
+        credential_home: &Path,
     ) -> DiscoveryRecord {
         if table != &self.0 {
             return crate::discovery::empty_discovery(self.0.harness);
         }
+        if table.harness == HarnessKind::Pi {
+            return pi::discover(table, runner, api_profile, credential_home);
+        }
+        let _ = (api_profile, credential_home);
         let mut signals = BTreeSet::new();
         let mut version = None;
         let mut cli_present = true;
@@ -462,6 +519,16 @@ impl AgentPort for FakeAgentAdapter {
     }
 
     fn collect(&self, stdout_path: &str, stderr_path: &str, payload_path: &str) -> CollectedFacts {
+        if self.0.harness == HarnessKind::Pi {
+            return pi::collect(
+                self.0.identity_pointer.as_deref(),
+                &self.0.markers,
+                &self.0.model_aliases,
+                stdout_path,
+                stderr_path,
+                payload_path,
+            );
+        }
         let stdout = read_small(stdout_path).unwrap_or_default();
         let stderr = read_small(stderr_path).unwrap_or_default();
         let payload_bytes = read_small(payload_path).ok();

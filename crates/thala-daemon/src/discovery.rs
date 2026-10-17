@@ -12,8 +12,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use thala_domain::agent::{
-    DiscoveryRecord, DiscoverySignalKind, FailureMarker, HarnessCommandKind, HarnessKind,
-    LoginState, SkillSupport,
+    ApiProfileRecord, DiscoveryRecord, DiscoverySignalKind, FailureMarker, HarnessCommandKind,
+    HarnessKind, LoginState, SkillSupport,
 };
 use thala_domain::authorization::AgentModel;
 use thala_domain::digest::Digest;
@@ -65,6 +65,7 @@ struct DiscoveryTask {
     credential_cache_dir: String,
     job_tmp_root: String,
     discovery_uid: Option<(u32, u32)>,
+    api_profiles: Vec<ApiProfileRecord>,
     toolchain_executables: BTreeMap<String, String>,
 }
 
@@ -85,11 +86,13 @@ struct DiscoveryPool {
 /// continue its daemon tick while a bounded number of workers run the free commands. The first
 /// request fixes the process-wide worker count; later requests reuse that pool even if their
 /// configured concurrency differs.
+#[allow(clippy::too_many_arguments)] // Keep the existing runner inputs explicit at the queue boundary.
 pub fn queue_discovery(
     tables: Vec<HarnessCommandTable>,
     executables: BTreeMap<HarnessKind, String>,
     environment: BTreeMap<String, String>,
     credential_source_home: String,
+    api_profiles: Vec<ApiProfileRecord>,
     state_dir: String,
     toolchain_executables: BTreeMap<String, String>,
     concurrency: u32,
@@ -103,6 +106,7 @@ pub fn queue_discovery(
         executables,
         environment,
         credential_source_home,
+        api_profiles,
         state_dir,
         toolchain_executables,
         concurrency,
@@ -123,11 +127,13 @@ pub fn queue_discovery(
 /// Queue one discovery pass per harness. When the discovery environment or the worker pool cannot be
 /// built, nothing is queued and the error text is returned, so the caller never mistakes a refused
 /// pass for an empty observation.
+#[allow(clippy::too_many_arguments)] // Queue context mirrors the caller's runtime configuration.
 pub fn try_queue_discovery(
     tables: Vec<HarnessCommandTable>,
     executables: BTreeMap<HarnessKind, String>,
     environment: BTreeMap<String, String>,
     credential_source_home: String,
+    api_profiles: Vec<ApiProfileRecord>,
     state_dir: String,
     toolchain_executables: BTreeMap<String, String>,
     concurrency: u32,
@@ -140,6 +146,7 @@ pub fn try_queue_discovery(
         credential_source_home,
         job_tmp_root.to_string_lossy().into_owned(),
         None,
+        api_profiles,
         state_dir,
         toolchain_executables,
         concurrency,
@@ -155,6 +162,7 @@ pub fn try_queue_discovery_with_cache(
     credential_cache_dir: String,
     job_tmp_root: String,
     discovery_uid: Option<(u32, u32)>,
+    api_profiles: Vec<ApiProfileRecord>,
     state_dir: String,
     toolchain_executables: BTreeMap<String, String>,
     concurrency: u32,
@@ -198,6 +206,7 @@ pub fn try_queue_discovery_with_cache(
             credential_cache_dir: credential_cache_dir.clone(),
             job_tmp_root: job_tmp_root.clone(),
             discovery_uid,
+            api_profiles: api_profiles.clone(),
             toolchain_executables: toolchain_executables.clone(),
         });
     }
@@ -414,7 +423,12 @@ fn run_discovery_task(task: DiscoveryTask) -> DiscoveryRecord {
         task.discovery_uid,
         task.toolchain_executables,
     );
-    let result = adapter.discover(&task.table, &runner);
+    let api_profile = if task.table.harness == HarnessKind::Pi {
+        task.api_profiles.first()
+    } else {
+        None
+    };
+    let result = adapter.discover(&task.table, &runner, api_profile, &temporary_home);
     let _ = fs::remove_dir_all(&temporary_home);
     result
 }
@@ -3543,6 +3557,7 @@ mod tests {
             credential_cache_dir: cache.to_string_lossy().into_owned(),
             job_tmp_root: temporary_root.to_string_lossy().into_owned(),
             discovery_uid: None,
+            api_profiles: Vec::new(),
             toolchain_executables: BTreeMap::new(),
         };
 
@@ -3569,6 +3584,7 @@ mod tests {
             credential_cache_dir: failed_cache.to_string_lossy().into_owned(),
             job_tmp_root: temporary_root.to_string_lossy().into_owned(),
             discovery_uid: None,
+            api_profiles: Vec::new(),
             toolchain_executables: BTreeMap::new(),
         });
         assert!(!failed.cli_present);
@@ -3625,7 +3641,7 @@ mod tests {
 
         let record = adapter_for(HarnessKind::Codex, false, &table)
             .unwrap()
-            .discover(&table, &runner);
+            .discover(&table, &runner, None, Path::new(""));
         assert!(!record.cli_present);
         assert_eq!(record.login, LoginState::Unknown);
     }

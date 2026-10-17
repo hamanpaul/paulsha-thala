@@ -319,6 +319,7 @@ fn s11_12_image_manifest_rejects_missing_and_wrong_version_entrypoints() {
             cache.to_string_lossy().into_owned(),
             root.path().join("tmp").to_string_lossy().into_owned(),
             None,
+            Vec::new(),
             root.path().to_string_lossy().into_owned(),
             BTreeMap::new(),
             1,

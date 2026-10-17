@@ -208,6 +208,7 @@ class Acceptance:
         self.owns_volumes = True
         self.ctl('up', '--fresh', '--installer-run', 'IMG7', env=env, expected=5)
         eventually(lambda: self.docker('exec', self.container, 'test', '-S', '/state/monitor.sock', expected=None).returncode == 0)
+        self.ctl('seed-repo', self.bundle)
         self.cli('health', expected=1)
         doctor = self.cli('doctor')
         assert 'docker' in doctor.lower() and ('reachable' in doctor.lower() or 'API' in doctor), doctor

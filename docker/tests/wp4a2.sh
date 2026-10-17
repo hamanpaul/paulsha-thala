@@ -110,6 +110,8 @@ process_probe="$helper_target/wp4a2-process-probe"
 export WP4A2_READY=1
 # WP5 merged: the container credential cache (F-CRED6) is now available.
 export WP5_READY=1
+# WP4b: host-ctl, health and doctor are now ready.
+export WP4B_READY=1
 export WP4A2_CUTPOINT_BUILTIN_DIR="$work_dir/builtin-test-cutpoint"
 export WP4A2_PROCESS_PROBE="$process_probe"
 bash "$script_dir/wp4a1-deferred.sh" "$release_image" "$test_image" "$work_dir"

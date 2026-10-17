@@ -113,7 +113,11 @@ pub(super) fn required_python() -> PathBuf {
 }
 
 pub(super) fn direct_rust_toolchain() -> io::Result<(PathBuf, PathBuf)> {
-    let cargo = PathBuf::from(env!("CARGO"));
+    // A host-built test executable can run inside the candidate image. Its
+    // runtime Cargo override names that image's toolchain, never the host HOME.
+    let cargo = std::env::var_os("CARGO")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO")));
     let canonical_cargo = fs::canonicalize(&cargo).unwrap_or_else(|_| cargo.clone());
     let is_rustup_proxy = canonical_cargo
         .file_stem()
@@ -726,6 +730,7 @@ fn wrapper_child_exit_marker_path(runtime_dir: &Path, child_pid: u32) -> PathBuf
 /// them only as detached `Child` handles, so a test can end while one is still running. Its
 /// `TestRuntime` must then not remove the runtime directory under it.
 struct SpawnedWrapperChild {
+    pid: u32,
     runtime_dir: PathBuf,
     exit_marker: PathBuf,
     parent_test: String,
@@ -742,6 +747,7 @@ pub(super) fn register_spawned_wrapper_child(child: &Child, launch_path: &Path) 
         return;
     };
     let record = SpawnedWrapperChild {
+        pid: child.id(),
         runtime_dir: runtime_dir.to_path_buf(),
         exit_marker: wrapper_child_exit_marker_path(runtime_dir, child.id()),
         parent_test: std::thread::current()
@@ -804,6 +810,19 @@ fn append_file(path: &Path, text: &str) -> io::Result<()> {
 
 #[test]
 fn ci_wrapper_child_runs_wrapper() {
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("THALA_WRAPPER_CHILD_DISABLE_SUBREAPER").is_some() {
+        use std::os::unix::process::CommandExt;
+        // Fault injection stays in the external helper: Rust unsafe code remains
+        // confined to the platform module, and production wrapper setup is unchanged.
+        let error = Command::new(required_python())
+            .args(["-c", "import ctypes,os,sys; assert ctypes.CDLL(None,use_errno=True).prctl(36,0,0,0,0)==0; os.environ.pop('THALA_WRAPPER_CHILD_DISABLE_SUBREAPER'); os.execv(sys.argv[1],sys.argv[1:])"])
+            .arg(std::env::current_exe().unwrap())
+            .args(std::env::args_os().skip(1))
+            .exec();
+        panic!("subreaper fault helper exec failed: {error}");
+    }
+
     let (Some(launch_path), Some(config_path)) = (
         std::env::var_os("THALA_WRAPPER_CHILD_LAUNCH"),
         std::env::var_os("THALA_WRAPPER_CHILD_CONFIG"),
@@ -2026,9 +2045,17 @@ pub fn poll_until(timeout: Duration, mut condition: impl FnMut() -> bool) -> boo
 }
 
 pub fn wait_for_child(mut child: Child, timeout: Duration) -> io::Result<std::process::ExitStatus> {
+    let child_pid = child.id();
+    let forget_reaped = || {
+        SPAWNED_WRAPPER_CHILDREN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|record| record.pid != child_pid);
+    };
     let started = Instant::now();
     loop {
         if let Some(status) = child.try_wait()? {
+            forget_reaped();
             return Ok(status);
         }
         if started.elapsed() >= timeout {
@@ -2036,6 +2063,7 @@ pub fn wait_for_child(mut child: Child, timeout: Duration) -> io::Result<std::pr
             let cleanup_deadline = Instant::now() + Duration::from_secs(2);
             loop {
                 if let Some(status) = child.try_wait()? {
+                    forget_reaped();
                     return Ok(status);
                 }
                 if Instant::now() >= cleanup_deadline {

@@ -1325,10 +1325,12 @@ db.close()'
     printf '{"paid_call":false,"spawn_descendant_secs":30,"spawn_descendant_levels":0,"sleep_secs":30}\n' > "$fixture_dir/scenario.json"
     prepare_config "$test_image" "$config_dir" yes
     init_repo
-    seed_claim_fixture "$fixture_dir"
     start_runtime "thala-wp4a2-vol5b-$$" "$test_image" "$config_dir" "$credentials_dir"
     runtime_name="$active_container"
     wait_ready "$runtime_name"
+    # Bootstrap the complete four-volume set before adding claim data. A nonempty
+    # unmarked /claim is correctly refused as a potentially mismatched volume.
+    seed_claim_fixture "$fixture_dir"
     docker exec --user thala-core "$runtime_name" /opt/thala/bin/thala \
       --config /etc/thala/daemon.json intake open >/dev/null
     docker exec --user thala-core "$runtime_name" /opt/thala/bin/thala \
@@ -1345,11 +1347,12 @@ print(row[0] if row else 0)' 2>/dev/null || true)"
       sleep 1
     done
     [[ "$collected" == 1 ]] || { echo 'F-VOL5(b) job was not collected' >&2; exit 1; }
+    docker stop --time 60 "$runtime_name" >/dev/null
+    cleanup_runtime
+    # Freeze the completed job artifacts before measuring the refusal baseline.
     claim_before="$(volume_tree_digest "$test_image" "$claim_volume" /claim)"
     git_before="$(volume_tree_digest "$test_image" "$git_volume" /git)"
     repo_before="$(volume_tree_digest "$test_image" "$repo_volume" /repo)"
-    docker stop --time 60 "$runtime_name" >/dev/null
-    cleanup_runtime
     docker run --rm --network none --user 0 --mount "type=volume,src=$state_volume,dst=/state" \
       --entrypoint /bin/sh "$test_image" -ec 'rm -f /state/state.db /state/state.db-wal /state/state.db-shm'
     if fvol5_output="$(run_daemon_once "$test_image" ci-wp4a2-vol5b 2>&1)"; then
@@ -1503,10 +1506,10 @@ if [[ "${WP8_READY:-0}" == 1 ]]; then
   prepare_config "$test_image" "$config_dir" yes
   prepare_initialized_volumes "$test_image" "$config_dir"
   init_repo
-  seed_claim_fixture "$fixture_dir"
   start_runtime "thala-wp4a1-init2-$$" "$test_image" "$config_dir" "$credentials_dir"
   runtime_name="$active_container"
   wait_ready "$runtime_name"
+  seed_claim_fixture "$fixture_dir"
   instance_before="$(docker exec -u 0 "$runtime_name" cat /run/thala/instance-id)"
   docker exec --user thala-core "$runtime_name" /opt/thala/bin/thala \
     --config /etc/thala/daemon.json intake open >/dev/null
@@ -1684,7 +1687,6 @@ path.write_text(json.dumps(config, indent=2, sort_keys=True) + '\n')
 PY
   prepare_initialized_volumes "$release_image" "$config_dir"
   init_repo
-  seed_claim_fixture "$fixture_dir"
   bridge_gateway="$(docker_bridge_gateway)"
   cp "$repo_root/docker/tests/fixtures/wp8-connect.py" "$config_dir/wp8-connect.py"
   printf '%s\n' "$bridge_gateway" > "$config_dir/wp8-gateway"
@@ -1692,6 +1694,7 @@ PY
   start_runtime "thala-wp4a1-img10-$$" "$release_image" "$config_dir" "$credentials_dir" bridge
   runtime_name="$active_container"
   wait_ready "$runtime_name"
+  seed_claim_fixture "$fixture_dir"
   [[ "$(docker_api_gate_is_open "$runtime_name")" == no ]] || {
     echo 'F-IMG10 DockerApiReachable was already open before the fake endpoint was started' >&2
     exit 1

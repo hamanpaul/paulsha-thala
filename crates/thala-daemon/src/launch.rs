@@ -779,7 +779,14 @@ fn launch_one_inner(
         ));
     }
     let runtime_owner = if isolation == JobIsolation::UidSeparated {
-        config.core_uid
+        config.core_uid.map(|(uid, gid)| {
+            if config.deployment == crate::config::DeploymentKind::Container {
+                // Baselines and launch inputs remain root-owned and Core-readable.
+                (0, gid)
+            } else {
+                (uid, gid)
+            }
+        })
     } else {
         None
     };

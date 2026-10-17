@@ -913,6 +913,11 @@ mod m4_wp8 {
         config.deployment = DeploymentKind::Container;
         config.same_uid_execution_enabled = false;
         config.straggler_grace_secs = 0;
+        // These fixtures report skill usage through the shipped harness protocol.
+        for table in &mut config.harness_tables {
+            table.skill_support = SkillSupport::MaterializedDirectory;
+            table.skill_usage_reporting = true;
+        }
         config
             .inherited_env
             .insert("PATH".into(), "/usr/local/bin:/usr/bin:/bin".into());
@@ -1090,7 +1095,13 @@ mod m4_wp8 {
         }];
         job.stage_contract_digest = stage.contract_digest();
         job.agent_model = thala_domain::authorization::AgentModel::local_gate();
-        job.input.expected_build = expected_build;
+        job.input.expected_build = expected_build.or_else(|| {
+            required.contains("runner=").then(|| {
+                thala_domain::ids::BuildId::of_integration_tree(
+                    &git.head_tree(&runtime.repo_dir).unwrap().unwrap(),
+                )
+            })
+        });
         facts
             .jobs
             .iter_mut()
@@ -1288,7 +1299,7 @@ finally:
         let job = ready_gate(
             &runtime,
             &connection,
-            "cargo test --offline",
+            "cargo test --offline --lib",
             &required,
             None,
         );
@@ -1313,6 +1324,13 @@ finally:
             .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
         let launch: thala_domain::job::LaunchRecord =
             thala_daemon::envelope_io::read_json(directory.join("launch.json")).unwrap();
+        assert!(launch.checkout_baseline_digest.is_some());
+        for name in ["launch.json", "daemon-config.json", "baseline.json"] {
+            let metadata = fs::metadata(directory.join(name)).unwrap();
+            assert_eq!(metadata.uid(), 0, "{name} must remain root-owned");
+            assert_eq!(metadata.gid(), common::TEST_CORE_GID, "{name}");
+            assert_eq!(metadata.mode() & 0o777, 0o640, "{name}");
+        }
         assert_eq!(launch.env["RUSTUP_HOME"], "/opt/rust/rustup");
         assert_eq!(
             launch.env["CARGO_HOME"],
@@ -1776,7 +1794,7 @@ print(shm)
             .clone();
         let mutation = match case {
             "corrupt" => {
-                r#"; object=$(git rev-parse HEAD:first.txt); prefix=$(printf %.2s "$object"); suffix=${object#??}; printf malformed > "$GIT_OBJECT_DIRECTORY/$prefix/$suffix""#
+                r#"; object=$(git rev-parse HEAD:first.txt); prefix=$(printf %.2s "$object"); suffix=${object#??}; chmod u+w "$GIT_OBJECT_DIRECTORY/$prefix/$suffix"; printf malformed > "$GIT_OBJECT_DIRECTORY/$prefix/$suffix""#
             }
             "preplant" => {
                 r#"; object=$(git rev-parse HEAD:README.md); prefix=$(printf %.2s "$object"); suffix=${object#??}; mkdir -p "$GIT_OBJECT_DIRECTORY/$prefix"; printf malformed > "$GIT_OBJECT_DIRECTORY/$prefix/$suffix""#
@@ -1850,7 +1868,20 @@ print(shm)
         let mut attacker = None;
         if case == "prep-attack" {
             // The first builder still owns the fixed persona UID while this attempt prepares.
-            seed(&connection, 1, 24100, "builder");
+            // Keep its claim/job facts valid: Core also reads this DB during collection.
+            let mut running = job.clone();
+            running.r#ref.job = "wp8-running-persona".into();
+            running.reservation = "wp8-running-persona-reservation".into();
+            running.current = false;
+            running.state = thala_domain::job::JobState::Terminal { collected: true };
+            thala_store::write::insert_job(&connection, &running).unwrap();
+            connection
+                .execute(
+                    "INSERT INTO uid_leases(lease_id,pool,uid,gid,job_id,attempt,leased_seq)
+                 VALUES('wp8-running-persona:1','builder',24100,24100,?1,1,4)",
+                    [running.r#ref.job.as_ref()],
+                )
+                .unwrap();
             config
                 .persona_uids
                 .insert(thala_domain::persona::Persona::Builder, (24100, 24100));
@@ -1903,6 +1934,14 @@ print(shm)
             }
             no_secret(Path::new(&config.paths.isolation_root));
         }
+        // The normal helper is a subreaper and captures setsid descendants. Inject
+        // loss of that containment for the terminal-present branch; the wrapper-dead
+        // branch below uses the normal production setup and kills it before terminal.
+        let process_tree = if case == "terminal-straggler" {
+            common::launch::TestProcessTree::without_subreaper()
+        } else {
+            common::launch::TestProcessTree::new()
+        };
         thala_daemon::launch::launch_ready_jobs(
             &config,
             &connection,
@@ -1911,7 +1950,7 @@ print(shm)
             &BTreeMap::from([(HarnessKind::Codex, discovery)]),
             &mut doctor,
             &mut wrappers,
-            &common::launch::TestProcessTree::new(),
+            &process_tree,
         )
         .unwrap();
         if let Some(attacker) = attacker {
@@ -1973,7 +2012,14 @@ print(shm)
                 assert!(status.success());
             }
             for child in wrappers {
-                common::wait_for_child(child, Duration::from_secs(20)).unwrap();
+                let status = common::wait_for_child(child, Duration::from_secs(20)).unwrap();
+                if case == "terminal-straggler" {
+                    assert!(
+                        status.success(),
+                        "wrapper failed: {status}; {}",
+                        common::wp7::runtime_directory_diagnostic(&directory)
+                    );
+                }
             }
             assert_eq!(
                 directory.join("terminal.json").exists(),
@@ -2255,7 +2301,17 @@ print(shm)
             )
             .unwrap();
         let accepted = !matches!(case, "corrupt" | "dangling");
-        assert_eq!(candidates > 0, accepted);
+        let result: (String, Option<String>, String) = connection.query_row(
+            "SELECT outcome,failure_class,acceptance FROM job_results WHERE job_id=?1 AND attempt=?2",
+            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
+        assert_eq!(
+            candidates > 0,
+            accepted,
+            "case={case}, result={result:?}; {}",
+            common::wp7::runtime_directory_diagnostic(&directory)
+        );
         assert_eq!(git.commit_object_exists(&commit).unwrap(), accepted);
         if !accepted {
             let failure: String = connection

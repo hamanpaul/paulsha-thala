@@ -428,9 +428,9 @@ fn cleanup_owned_paths(
                     Err(error) => return Err(error),
                 };
                 if metadata.dev() != root_metadata.dev() {
-                    return Err(io::Error::other(
-                        "UID residual scan encountered a mount boundary",
-                    ));
+                    // Match find -xdev: mounted build artifacts are outside this root's
+                    // writable filesystem. The other writable mounts have their own roots.
+                    continue;
                 }
                 if after_children {
                     if path != *root && metadata.uid() == uid {
@@ -906,6 +906,26 @@ mod tests {
         cleanup_owned_paths(&[root.path()], uid, 100, Duration::from_secs(5)).unwrap();
         assert!(outside.path().join("keep").is_file());
         assert!(root.path().join("link").symlink_metadata().is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn s11_6_residual_cleanup_skips_other_filesystems_like_find_xdev() {
+        use std::os::unix::fs::MetadataExt;
+
+        // /dev/pts is a different filesystem on ordinary Linux and in the CI container.
+        // An impossible owner makes this a read-only traversal, without mount/root privileges.
+        assert_ne!(
+            fs::metadata("/dev").unwrap().dev(),
+            fs::metadata("/dev/pts").unwrap().dev()
+        );
+        cleanup_owned_paths(
+            &[Path::new("/dev")],
+            u32::MAX,
+            100_000,
+            Duration::from_secs(5),
+        )
+        .expect("a separate mount must not hold every UID lease");
     }
 
     #[test]

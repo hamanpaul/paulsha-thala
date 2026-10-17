@@ -976,6 +976,17 @@ mod m4_wp8 {
             mode(Path::new(directory), 0o755);
         }
         mode(&runtime.fake_harness_dir, 0o755);
+        // Match container bootstrap: Core must create its private per-attempt quarantine
+        // inside an already Core-owned root, not inside the root-owned fixture directory.
+        let quarantine = Path::new(&config.paths.import_quarantine_root);
+        fs::create_dir_all(quarantine).unwrap();
+        thala_daemon::platform::unix::set_owner(
+            quarantine,
+            common::TEST_CORE_UID,
+            common::TEST_CORE_GID,
+        )
+        .unwrap();
+        mode(quarantine, 0o700);
         object_layout(&runtime.repo_dir.join(".git/objects"));
         mode(&runtime.repo_dir.join(".git/HEAD"), 0o644);
         // WP2 requires Core to create/migrate the DB before root can open its maintenance lock.
@@ -2309,7 +2320,9 @@ print(shm)
         assert_eq!(
             candidates > 0,
             accepted,
-            "case={case}, result={result:?}; {}",
+            "case={case}, result={result:?}; doctor={}; {}",
+            fs::read_to_string(Path::new(&config.paths.state_dir).join("daemon-doctor.json"))
+                .unwrap_or_default(),
             common::wp7::runtime_directory_diagnostic(&directory)
         );
         assert_eq!(git.commit_object_exists(&commit).unwrap(), accepted);

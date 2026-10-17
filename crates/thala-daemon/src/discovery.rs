@@ -65,6 +65,7 @@ struct DiscoveryTask {
     credential_cache_dir: String,
     job_tmp_root: String,
     discovery_uid: Option<(u32, u32)>,
+    credentials_required: bool,
     api_profiles: Vec<ApiProfileRecord>,
     toolchain_executables: BTreeMap<String, String>,
 }
@@ -167,6 +168,56 @@ pub fn try_queue_discovery_with_cache(
     toolchain_executables: BTreeMap<String, String>,
     concurrency: u32,
 ) -> Result<Receiver<DiscoveryRecord>, String> {
+    queue_discovery_with_cache(
+        tables,
+        executables,
+        environment,
+        credential_cache_dir,
+        job_tmp_root,
+        discovery_uid,
+        false,
+        api_profiles,
+        state_dir,
+        toolchain_executables,
+        concurrency,
+    )
+}
+
+/// Queue daemon discovery with an explicit deployment policy. Local discovery keeps M3 login
+/// semantics; container login requires the declared files in this pass's copied HOME.
+pub fn try_queue_discovery_for_config(
+    config: &crate::config::DaemonConfig,
+    tables: Vec<HarnessCommandTable>,
+) -> Result<Receiver<DiscoveryRecord>, String> {
+    queue_discovery_with_cache(
+        tables,
+        config.harness_executables.clone(),
+        config.inherited_env.clone(),
+        config.paths.credential_cache_dir.clone(),
+        config.paths.job_tmp_root.clone(),
+        config.discovery_uid,
+        config.deployment == crate::config::DeploymentKind::Container,
+        config.api_profiles.clone(),
+        config.paths.state_dir.clone(),
+        config.toolchain_executables.clone(),
+        config.discovery_concurrency,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn queue_discovery_with_cache(
+    tables: Vec<HarnessCommandTable>,
+    executables: BTreeMap<HarnessKind, String>,
+    environment: BTreeMap<String, String>,
+    credential_cache_dir: String,
+    job_tmp_root: String,
+    discovery_uid: Option<(u32, u32)>,
+    credentials_required: bool,
+    api_profiles: Vec<ApiProfileRecord>,
+    state_dir: String,
+    toolchain_executables: BTreeMap<String, String>,
+    concurrency: u32,
+) -> Result<Receiver<DiscoveryRecord>, String> {
     let (result_sender, result_receiver) = mpsc::channel::<DiscoveryRecord>();
     let mut seen = BTreeSet::new();
     let unique_tables = tables
@@ -206,6 +257,7 @@ pub fn try_queue_discovery_with_cache(
             credential_cache_dir: credential_cache_dir.clone(),
             job_tmp_root: job_tmp_root.clone(),
             discovery_uid,
+            credentials_required,
             api_profiles: api_profiles.clone(),
             toolchain_executables: toolchain_executables.clone(),
         });
@@ -428,7 +480,25 @@ fn run_discovery_task(task: DiscoveryTask) -> DiscoveryRecord {
     } else {
         None
     };
-    let result = adapter.discover(&task.table, &runner, api_profile, &temporary_home);
+    let credentials_missing = task.credentials_required
+        && !task.table.credential_files.is_empty()
+        && task.table.credential_files.iter().any(|file| {
+            !fs::symlink_metadata(temporary_home.join(file))
+                .is_ok_and(|metadata| metadata.is_file())
+        });
+    let mut result = adapter.discover(&task.table, &runner, api_profile, &temporary_home);
+    if credentials_missing
+        && matches!(result.harness, HarnessKind::Codex | HarnessKind::Claude)
+        && result.cli_present
+        && result.signals.contains(&DiscoverySignalKind::CliVersion)
+    {
+        // A completed version command proves the environment works. Missing declared
+        // credentials are a completed negative login observation, even when the harness's
+        // login command exits without parseable output. Bind this to the copied generation.
+        result.login = LoginState::LoggedOut;
+        result.signals.insert(DiscoverySignalKind::LoginStatus);
+        result.login_failure_valid_until_unix = Some(result.observed_unix.saturating_add(3600));
+    }
     let _ = fs::remove_dir_all(&temporary_home);
     result
 }
@@ -3522,6 +3592,105 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn s11_12_isolated_discovery_missing_credentials_complete_login_observation() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let directory = tempfile::tempdir().unwrap();
+        let owner = fs::metadata(directory.path()).unwrap();
+        let cache = directory.path().join("cache");
+        fs::create_dir(&cache).unwrap();
+        let executable = directory.path().join("free-discovery");
+        fs::write(
+            &executable,
+            b"#!/bin/sh\nif [ \"$1\" = --version ]; then echo fixture-version; exit 0; fi\nexit 23\n",
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut config: crate::config::DaemonConfig = serde_json::from_value(serde_json::json!({
+            "paths": crate::config::runtime_paths_from(directory.path(), directory.path()),
+            "repo_dir": directory.path(), "harness_tables": [], "persona_uids": {},
+            "core_uid": null, "same_uid_execution_enabled": false, "discovery_concurrency": 1,
+            "launch_quota_max_age_secs": 60, "job_timeout_secs": {}, "gate_timeout_secs": 60,
+            "straggler_grace_secs": 1, "kill_grace_secs": 1, "retention_secs": 60,
+            "tick_interval_ms": 10, "worktree_capacity": 1,
+            "job_git_identity": ["Test", "test@example.invalid"], "powershell_bin": "pwsh",
+            "inherited_env": {}, "toolchain_executables": {}
+        }))
+        .unwrap();
+        config.paths.credential_cache_dir = cache.to_string_lossy().into_owned();
+        config.paths.job_tmp_root = directory.path().join("tmp").to_string_lossy().into_owned();
+        // Exercise the real UID/home/process path using only this test's identity, even
+        // in Local mode: deployment policy must not be inferred from discovery_uid.
+        config.discovery_uid = Some((owner.uid(), owner.gid()));
+        for harness in ["codex", "claude"] {
+            let mut table = crate::agents::load_harness_command_table(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("harness")
+                    .join(format!("{harness}.json")),
+            )
+            .unwrap();
+            // Also cover a partially supplied source: every declared file is required.
+            table.credential_files.push("required-extra.json".into());
+            for (isolated, supplied, complete, expected) in [
+                (true, false, false, LoginState::LoggedOut),
+                (true, true, false, LoginState::LoggedOut),
+                (true, true, true, LoginState::Unknown),
+                (false, false, false, LoginState::Unknown),
+                (false, true, true, LoginState::Unknown),
+            ] {
+                let credential = cache.join(&table.credential_files[0]);
+                if supplied {
+                    fs::create_dir_all(credential.parent().unwrap()).unwrap();
+                    fs::write(&credential, b"fixture credential").unwrap();
+                } else if credential.exists() {
+                    fs::remove_file(&credential).unwrap();
+                }
+                let extra = cache.join("required-extra.json");
+                if complete {
+                    fs::write(&extra, b"extra credential").unwrap();
+                } else if extra.exists() {
+                    fs::remove_file(&extra).unwrap();
+                }
+                config.deployment = if isolated {
+                    crate::config::DeploymentKind::Container
+                } else {
+                    crate::config::DeploymentKind::Local
+                };
+                config
+                    .harness_executables
+                    .insert(table.harness, executable.to_string_lossy().into_owned());
+                let record = try_queue_discovery_for_config(&config, vec![table.clone()])
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+                assert!(record.cli_present);
+                assert_eq!(record.version.as_deref(), Some("fixture-version"));
+                assert_eq!(
+                    record.login, expected,
+                    "{harness}, isolated={isolated}, supplied={supplied}"
+                );
+                assert_eq!(
+                    record.signals.contains(&DiscoverySignalKind::LoginStatus),
+                    expected == LoginState::LoggedOut
+                );
+                if expected == LoginState::LoggedOut {
+                    assert!(
+                        !thala_domain::agent::availability_inputs(
+                            &record,
+                            harness,
+                            &table.models[0],
+                            None
+                        )
+                        .credential_ok
+                    );
+                    assert!(record.login_failure_valid_until_unix.is_some());
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn s11_12_discovery_temp_home_removed_after_task() {
         use std::os::unix::fs::{symlink, PermissionsExt};
 
@@ -3555,6 +3724,7 @@ mod tests {
             credential_cache_dir: cache.to_string_lossy().into_owned(),
             job_tmp_root: temporary_root.to_string_lossy().into_owned(),
             discovery_uid: None,
+            credentials_required: false,
             api_profiles: Vec::new(),
             toolchain_executables: BTreeMap::new(),
         };
@@ -3582,6 +3752,7 @@ mod tests {
             credential_cache_dir: failed_cache.to_string_lossy().into_owned(),
             job_tmp_root: temporary_root.to_string_lossy().into_owned(),
             discovery_uid: None,
+            credentials_required: false,
             api_profiles: Vec::new(),
             toolchain_executables: BTreeMap::new(),
         });

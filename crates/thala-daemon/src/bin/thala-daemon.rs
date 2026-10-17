@@ -1078,18 +1078,7 @@ fn queue_daemon_discovery(
             );
         }
     }
-    thala_daemon::discovery::try_queue_discovery_with_cache(
-        tables,
-        config.harness_executables.clone(),
-        config.inherited_env.clone(),
-        config.paths.credential_cache_dir.clone(),
-        config.paths.job_tmp_root.clone(),
-        config.discovery_uid,
-        config.api_profiles.clone(),
-        config.paths.state_dir.clone(),
-        config.toolchain_executables.clone(),
-        config.discovery_concurrency,
-    )
+    thala_daemon::discovery::try_queue_discovery_for_config(config, tables)
 }
 
 /// The Doctor entry for a refused discovery pass. The kind and text match the one `thala refresh`
@@ -2299,11 +2288,13 @@ fn persist_discovery(
     if manual_pending || thala_daemon::schedule::credential_discovery_pending() {
         return Ok(());
     }
-    let error = refresh_error.or(if completed {
-        None
+    let error = if completed {
+        refresh_error
     } else {
+        // Other harnesses may still carry the previous pass's error. Publishing it now
+        // makes a waiting CLI reject this pass before their new observations arrive.
         Some("agent discovery running")
-    });
+    };
     if let Some(started) = discovery_started_unix {
         thala_store::write::complete_refresh_freshness(
             connection,
@@ -3660,6 +3651,84 @@ esac
                     .credential_ok
             );
         }
+    }
+
+    #[test]
+    fn s11_12_partial_discovery_does_not_complete_refresh_with_stale_login_error() {
+        const CHILD: &str = "THALA_WP8_PARTIAL_REFRESH_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.env_clear().env(CHILD, "1").args([
+                "--exact",
+                "tests::s11_12_partial_discovery_does_not_complete_refresh_with_stale_login_error",
+                "--nocapture",
+            ]);
+            forward_windows_child_env(&mut child);
+            let output = child.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        use thala_domain::release::RefreshKind;
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        thala_store::write::begin_refresh_freshness(
+            &connection,
+            RefreshKind::AgentDiscovery,
+            100,
+            false,
+        )
+        .unwrap();
+        // Codex has completed this pass, but Claude's previous error is still in the
+        // worker's error map until its new result arrives. The CLI must keep waiting.
+        let records = BTreeMap::from([(
+            HarnessKind::Codex,
+            DiscoveryRecord {
+                harness: HarnessKind::Codex,
+                cli_present: true,
+                version: Some("fixture-version".into()),
+                available_models: vec!["codex".into()],
+                login: LoginState::LoggedOut,
+                quota_readable: false,
+                skill_support: SkillSupport::MaterializedDirectory,
+                signals: BTreeSet::from([
+                    DiscoverySignalKind::CliVersion,
+                    DiscoverySignalKind::LoginStatus,
+                ]),
+                observed_unix: 100,
+                login_failure_valid_until_unix: Some(3700),
+            },
+        )]);
+        let error = "discovery login observation did not complete";
+        super::persist_discovery(&records, &connection, Some(error), false, Some(100)).unwrap();
+        let row = thala_store::facts::load_refresh_freshness(&connection)
+            .unwrap()
+            .remove(0);
+        assert_eq!(row.last_error.as_deref(), Some("agent discovery running"));
+        assert!(row.last_ok_unix.is_none());
+        // An error from a completed pass remains a failure, never a false success.
+        super::persist_discovery(&records, &connection, Some(error), true, Some(100)).unwrap();
+        let row = thala_store::facts::load_refresh_freshness(&connection)
+            .unwrap()
+            .remove(0);
+        assert_eq!(row.last_error.as_deref(), Some(error));
+        assert!(row.last_ok_unix.is_none());
+        thala_store::write::begin_refresh_freshness(
+            &connection,
+            RefreshKind::AgentDiscovery,
+            101,
+            false,
+        )
+        .unwrap();
+        super::persist_discovery(&records, &connection, None, true, Some(101)).unwrap();
+        let row = thala_store::facts::load_refresh_freshness(&connection)
+            .unwrap()
+            .remove(0);
+        assert!(row.last_error.is_none());
+        assert!(row.last_ok_unix.is_some());
     }
 
     #[test]

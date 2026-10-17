@@ -2264,7 +2264,7 @@ fn persist_discovery(
     use thala_domain::snapshot::SnapshotBody;
 
     let discovered = records.values().cloned().collect::<Vec<DiscoveryRecord>>();
-    let available = discovered
+    let available: Vec<AgentModel> = discovered
         .iter()
         .filter(|record| record.cli_present && record.login != LoginState::LoggedOut)
         .flat_map(|record| {
@@ -2277,16 +2277,62 @@ fn persist_discovery(
         .into_iter()
         .collect();
     let now = unix_now();
+    let (_, quotas) =
+        thala_store::facts::load_runtime_agent_observations(connection).map_err(store_io)?;
+    let mut updated_quotas = Vec::new();
+    for quota in &quotas {
+        let Some(discovery) = records
+            .values()
+            .find(|record| harness_name(record.harness) == quota.agent_model.harness)
+        else {
+            continue;
+        };
+        if let Some(updated) = thala_domain::agent::merge_quota_observation(
+            Some(quota),
+            Some(quota.clone()),
+            discovery,
+            now,
+        ) {
+            updated_quotas.push(updated);
+        }
+    }
+    for discovery in records.values() {
+        if !quotas
+            .iter()
+            .any(|quota| quota.agent_model.harness == harness_name(discovery.harness))
+        {
+            for model in &discovery.available_models {
+                updated_quotas.push(thala_domain::agent::availability_inputs(
+                    discovery,
+                    harness_name(discovery.harness),
+                    model,
+                    None,
+                ));
+            }
+        }
+    }
     thala_store::write::persist_discovery_batch(
         connection,
         &SnapshotBody::AgentCapability {
-            available,
-            discovered,
+            available: available.clone(),
+            discovered: discovered.clone(),
         },
-        None,
+        updated_quotas.first(),
         now,
     )
     .map_err(store_io)?;
+    for extra in updated_quotas.iter().skip(1) {
+        thala_store::write::persist_discovery_batch(
+            connection,
+            &SnapshotBody::AgentCapability {
+                available: available.clone(),
+                discovered: discovered.clone(),
+            },
+            Some(extra),
+            now,
+        )
+        .map_err(store_io)?;
+    }
     // An older in-flight pass must not acknowledge a manual request before the scheduler has
     // consumed it and synchronized credentials. A batch is fresh only after all harnesses finish.
     let manual_pending = thala_store::facts::load_refresh_freshness(connection)

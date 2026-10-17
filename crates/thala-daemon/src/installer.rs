@@ -92,3 +92,17 @@ pub fn run_cli(
         }
     }
 }
+
+#[cfg(all(test, unix, not(feature = "test-support")))]
+#[test]
+fn c9_installer_kill_point_is_test_support_only() {
+    let mut environment = std::collections::BTreeMap::new();
+    environment.insert("THALA_INSTALLER_KILL_POINT".to_owned(), "fence".to_owned());
+    environment.insert("THALA_INSTALLER_KILL_SEQ".to_owned(), "1".to_owned());
+    let code = run_cli(
+        vec!["thala-installer".into(), "not-a-command".into()],
+        environment,
+        std::path::PathBuf::from("."),
+    );
+    assert_eq!(code, 2);
+}

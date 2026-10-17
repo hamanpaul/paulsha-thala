@@ -257,3 +257,41 @@ impl Root {
         self.directory.sync_all().map_err(error)
     }
 }
+
+#[cfg(test)]
+mod in_directory_surface {
+    use super::*;
+
+    fn root_with_workspace() -> (tempfile::TempDir, Root) {
+        let dir = tempfile::tempdir().unwrap();
+        // create() 會 mkdir 最終元件；tempdir 已存在，改走 open。
+        let root = Root::open(dir.path()).unwrap();
+        root.mkdir("workspace").unwrap();
+        (dir, root)
+    }
+
+    // F-C9-11：目錄內的 symlink 與 hardlink 也必須被 validate 擋下，外部 sentinel 不變。
+    #[test]
+    fn c9_adapter_refuses_in_directory_symlink_and_hardlink() {
+        for kind in ["symlink", "hardlink"] {
+            let (dir, root) = root_with_workspace();
+            let outside = dir.path().join("outside");
+            fs::create_dir(&outside).unwrap();
+            fs::write(outside.join("sentinel"), b"outside bytes").unwrap();
+            let leak = dir.path().join("workspace/leak");
+            if kind == "symlink" {
+                std::os::unix::fs::symlink(outside.join("sentinel"), &leak).unwrap();
+            } else {
+                fs::hard_link(outside.join("sentinel"), &leak).unwrap();
+            }
+            assert!(
+                matches!(root.entries("workspace"), Err(InstallerError::OutsideRoot)),
+                "{kind}"
+            );
+            assert_eq!(
+                fs::read(outside.join("sentinel")).unwrap(),
+                b"outside bytes"
+            );
+        }
+    }
+}

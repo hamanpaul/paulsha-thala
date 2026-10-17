@@ -1,4 +1,4 @@
-//! Command mapping for WP4b. State/closure verification stays fail-closed until that boundary exists.
+//! Host `thala-ctl` mapping for install, health, doctor, and the fixed smoke claim.
 use super::*;
 use std::process::Command;
 
@@ -26,23 +26,85 @@ impl CtlTarget {
         })
     }
     pub(super) fn require_contract(&self) -> Result<(), InstallerError> {
-        Err(InstallerError::Adapter("半邊：待 WP4b；尚缺權威 claims 列舉、done 與 reject 查詢、內建 smoke 固定 claim id 輸入契約；在 legacy fence／stop／delete 前拒絕".into()))
+        let volume = self.help(&["volume-key", "--help"])?;
+        if !volume.contains("volume_set=") {
+            return Err(InstallerError::Adapter(
+                "thala-ctl volume-key 缺少 volume_set= 契約".into(),
+            ));
+        }
+        let exec_help = self.help(&["exec", "--help"])?;
+        if !exec_help.contains("admin claims") || !exec_help.contains("submit --smoke --claim-id") {
+            return Err(InstallerError::Adapter(
+                "thala-ctl exec 缺少 claims 或 smoke claim id 契約".into(),
+            ));
+        }
+        Ok(())
     }
-    fn command(&self, args: &[&str]) -> Result<String, InstallerError> {
-        let output = Command::new(&self.ctl)
+    fn spawn(&self, args: &[&str]) -> Result<std::process::Output, InstallerError> {
+        Command::new(&self.ctl)
             .args(args)
             .output()
-            .map_err(|e| InstallerError::Adapter(format!("thala-ctl：{e}")))?;
+            .map_err(|error| InstallerError::Adapter(format!("thala-ctl：{error}")))
+    }
+    fn help(&self, args: &[&str]) -> Result<String, InstallerError> {
+        let output = self.spawn(args)?;
+        if !output.status.success() {
+            return Err(InstallerError::Adapter(format!(
+                "thala-ctl {}：退出 {:?}",
+                args.first().copied().unwrap_or(""),
+                output.status.code()
+            )));
+        }
+        let mut text = String::from_utf8(output.stdout)
+            .map_err(|error| InstallerError::Adapter(error.to_string()))?;
+        text.push_str(&String::from_utf8_lossy(&output.stderr));
+        Ok(text)
+    }
+    fn command(&self, args: &[&str]) -> Result<String, InstallerError> {
+        let output = self.spawn(args)?;
         if !output.status.success() {
             return Err(InstallerError::Adapter(format!(
                 "thala-ctl {}：退出 {:?}；{}",
-                args.first().unwrap_or(&""),
+                args.first().copied().unwrap_or(""),
                 output.status.code(),
                 String::from_utf8_lossy(&output.stderr)
             )));
         }
-        String::from_utf8(output.stdout).map_err(|e| InstallerError::Adapter(e.to_string()))
+        String::from_utf8(output.stdout).map_err(|error| InstallerError::Adapter(error.to_string()))
     }
+    fn claims(&self) -> Result<Vec<ClaimClosure>, InstallerError> {
+        let output = self.command(&["exec", "admin", "claims"])?;
+        let json = output
+            .find('[')
+            .map(|index| &output[index..])
+            .unwrap_or(output.as_str());
+        let rows: Vec<serde_json::Value> = serde_json::from_str(json)
+            .map_err(|error| InstallerError::Adapter(error.to_string()))?;
+        let mut seen = std::collections::BTreeSet::new();
+        rows.into_iter()
+            .map(|row| {
+                if row.get("closure").is_none() {
+                    return Err(InstallerError::Adapter("claims 缺少 closure".into()));
+                }
+                let claim: ClaimClosure = serde_json::from_value(row)
+                    .map_err(|error| InstallerError::Adapter(error.to_string()))?;
+                if claim.id.is_empty()
+                    || !seen.insert(claim.id.clone())
+                    || !matches!(claim.closure.as_deref(), None | Some("done" | "reject"))
+                {
+                    return Err(InstallerError::Adapter("claims 非權威格式".into()));
+                }
+                Ok(claim)
+            })
+            .collect()
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClaimClosure {
+    id: String,
+    closure: Option<String>,
 }
 impl InstallTargetPort for CtlTarget {
     fn install(&self, progress: &InstallProgressRecord) -> Result<VolumeSetKey, InstallerError> {
@@ -70,9 +132,7 @@ impl InstallTargetPort for CtlTarget {
             .split_whitespace()
             .find_map(|p| p.strip_prefix("volume_set="))
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                InstallerError::Adapter("半邊：待 WP4b 定義 volume-key 輸出契約".into())
-            })?;
+            .ok_or_else(|| InstallerError::Adapter("volume-key 輸出缺少 volume_set=".into()))?;
         Ok(VolumeSetKey(key.into()))
     }
     fn seed_repo(&self) -> Result<(), InstallerError> {
@@ -91,26 +151,120 @@ impl InstallTargetPort for CtlTarget {
     }
     fn doctor_clean(&self) -> Result<bool, InstallerError> {
         self.require_contract()?;
-        self.command(&["exec", "doctor", "--strict"])?;
-        Ok(true)
+        let output = self.spawn(&["exec", "doctor", "--strict"])?;
+        match output.status.code() {
+            Some(0) => {}
+            Some(3) => return Ok(false),
+            Some(code) => {
+                return Err(InstallerError::Adapter(format!(
+                    "doctor --strict 退出 {code}"
+                )))
+            }
+            None => return Err(InstallerError::Adapter("doctor --strict 被訊號中斷".into())),
+        }
+        let claims = self.claims()?;
+        if claims.is_empty() {
+            return Ok(true);
+        }
+        let run: InstallerRunRecord = read_json(&self.state.join("journal.json"))?;
+        if let Some(progress) = run.install_progress.as_ref() {
+            if progress.smoke_submitted {
+                if let Some(id) = progress.smoke_claim.as_ref() {
+                    if claims.len() == 1 && claims[0].id == id.as_ref() {
+                        let closure = claims[0].closure.as_deref();
+                        if closure.is_none() || closure == Some("done") {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(false)
     }
     fn health(&self) -> Result<bool, InstallerError> {
-        self.command(&["health"])?;
-        Ok(true)
+        let output = self.spawn(&["health"])?;
+        match output.status.code() {
+            Some(0) => Ok(true),
+            Some(_) => Ok(false),
+            None => Err(InstallerError::Adapter("health 被訊號中斷".into())),
+        }
     }
-    fn submit_smoke(&self, _progress: &InstallProgressRecord) -> Result<(), InstallerError> {
-        // StatusView.closed cannot distinguish done from reject. No new CLI or wire fields are invented here.
-        Err(InstallerError::Adapter(
-            "半邊：待 WP4b；需內建固定 smoke spec 與固定 claim id 的輸入契約".into(),
-        ))
+    fn submit_smoke(&self, progress: &InstallProgressRecord) -> Result<(), InstallerError> {
+        let id = progress
+            .smoke_claim
+            .as_ref()
+            .ok_or_else(|| InstallerError::Adapter("smoke claim id 未設定".into()))?;
+        self.command(&["exec", "submit", "--smoke", "--claim-id", id.as_ref()])?;
+        Ok(())
     }
-    fn smoke_done(&self, _progress: &InstallProgressRecord) -> Result<bool, InstallerError> {
-        Err(InstallerError::Adapter(
-            "半邊：待 WP4b 與權威 done 查詢契約".into(),
-        ))
+    fn smoke_done(&self, progress: &InstallProgressRecord) -> Result<bool, InstallerError> {
+        let id = progress
+            .smoke_claim
+            .as_ref()
+            .ok_or_else(|| InstallerError::Adapter("smoke claim id 未設定".into()))?;
+        let claims = self.claims()?;
+        if claims
+            .iter()
+            .any(|claim| claim.id == id.as_ref() && claim.closure.as_deref() == Some("reject"))
+        {
+            return Err(InstallerError::Adapter("smoke claim 已 reject".into()));
+        }
+        Ok(claims
+            .iter()
+            .any(|claim| claim.id == id.as_ref() && claim.closure.as_deref() == Some("done")))
     }
     fn enable_intake(&self) -> Result<(), InstallerError> {
         self.command(&["exec", "intake", "open"])?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn c9_ctl_target_done_reject_and_invalid_authority() {
+        let root = tempfile::tempdir().unwrap();
+        let ctl = root.path().join("ctl");
+        std::fs::write(
+            &ctl,
+            "#!/bin/sh\nprintf 'OK\\n'\ncat \"${0%/*}/claims.json\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&ctl, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let target = CtlTarget {
+            ctl,
+            state: root.path().into(),
+        };
+        let progress = InstallProgressRecord {
+            installer_run_label: "run".into(),
+            container_started: true,
+            volume_set_key: None,
+            repo_seeded: true,
+            healthy: true,
+            smoke_claim: Some(ClaimId::from("smoke-fixed")),
+            smoke_submitted: true,
+            smoke_done: false,
+        };
+        let set = |text| std::fs::write(root.path().join("claims.json"), text).unwrap();
+        set(r#"[{"id":"smoke-fixed","closure":"done"}]"#);
+        assert!(target.smoke_done(&progress).unwrap());
+        set(r#"[{"id":"smoke-fixed","closure":null}]"#);
+        assert!(!target.smoke_done(&progress).unwrap());
+        set(r#"[{"id":"smoke-fixed","closure":"reject"}]"#);
+        assert!(
+            target.smoke_done(&progress).is_err(),
+            "reject must stop instead of waiting 1800s"
+        );
+        for text in [
+            r#"[{"id":"smoke-fixed"}]"#,
+            r#"[{"id":"smoke-fixed","closure":"other"}]"#,
+            r#"[{"id":"smoke-fixed","closure":"done"},{"id":"smoke-fixed","closure":null}]"#,
+        ] {
+            set(text);
+            assert!(target.claims().is_err(), "invalid authority {text}");
+        }
     }
 }

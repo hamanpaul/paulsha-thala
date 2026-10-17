@@ -181,32 +181,47 @@ fn connections_drained(database: &Path, timeout: Duration) -> bool {
 
 /// VACUUM INTO never overwrites an existing backup. Only a new partial output is removed on error.
 pub fn backup_database(database: &Path, backup: &Path) -> io::Result<Digest> {
-    if backup.try_exists()? {
-        return Err(invalid("backup already exists"));
+    match fs::symlink_metadata(backup) {
+        Ok(_) => return Err(invalid("backup already exists")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
     }
-    if let Some(parent) = backup.parent() {
-        fs::create_dir_all(parent)?;
-        mode(parent, 0o700)?;
-    }
+    let parent = backup
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    mode(parent, 0o700)?;
     let connection =
         thala_store::connection::open_checked(database, &crate::cli::current_schema_range(), true)
             .map_err(store)?;
+    // Each invocation owns only this private directory. Publishing a hard link is atomic and
+    // refuses any existing destination, even if another process finished after our first check.
+    let staging = parent.join(format!(".backup-{}", random()?));
+    let directory = fs::DirBuilder::new();
+    #[cfg(unix)]
+    let directory = {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut directory = directory;
+        directory.mode(0o700);
+        directory
+    };
+    directory.create(&staging)?;
+    let temporary = staging.join("backup.sqlite");
     let result = (|| {
+        pause("backup_before_vacuum")?;
         connection
-            .execute("VACUUM INTO ?1", [backup.to_string_lossy().as_ref()])
+            .execute("VACUUM INTO ?1", [temporary.to_string_lossy().as_ref()])
             .map_err(store)?;
-        mode(backup, 0o600)?;
-        File::open(backup)?.sync_all()?;
-        sync_dir(
-            backup
-                .parent()
-                .ok_or_else(|| invalid("backup has no parent"))?,
-        )?;
-        sha256(backup)
+        mode(&temporary, 0o600)?;
+        File::open(&temporary)?.sync_all()?;
+        let digest = sha256(&temporary)?;
+        fs::hard_link(&temporary, backup)?;
+        sync_dir(parent)?;
+        Ok(digest)
     })();
-    if result.is_err() {
-        let _ = remove_if_exists(backup);
-    }
+    // Never unlink `backup` here: a competing successful call may own that path.
+    let _ = fs::remove_dir_all(&staging);
     result
 }
 
@@ -1338,12 +1353,23 @@ fn runtime_matches(runtime: &serde_json::Value, manifest: &ReleaseManifestRecord
     true
 }
 fn core_lock_free(config: &DaemonConfig) -> io::Result<bool> {
+    let path = Path::new(&config.paths.state_dir).join("core.lock");
+    #[cfg(unix)]
+    let file = crate::platform::unix::open_release_core_lock(
+        &path,
+        if config.deployment == DeploymentKind::Container {
+            config.core_uid
+        } else {
+            None
+        },
+    )?;
+    #[cfg(not(unix))]
     let file = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(Path::new(&config.paths.state_dir).join("core.lock"))?;
+        .open(path)?;
     #[allow(clippy::incompatible_msrv)]
     let free = file.try_lock();
     match free {
@@ -2399,6 +2425,61 @@ mod tests {
             !alive,
             "an owned Core not yet holding core.lock survived rollback stop"
         );
+    }
+
+    #[cfg(unix)]
+    fn core_lock_config(directory: &Path) -> DaemonConfig {
+        let root = directory.to_str().unwrap();
+        serde_json::from_value(serde_json::json!({"paths":{"state_dir":root,"state_db":format!("{root}/state.db"),"runtime_root":root,"worktree_root":root,"isolation_root":root,"job_home_root":root,"skill_mount_root":root,"skills_root":root,"skill_cache_root":root,"credential_source_home":root,"monitor_endpoint":root},"repo_dir":root,"harness_tables":[],"persona_uids":{},"core_uid":null,"same_uid_execution_enabled":true,"discovery_concurrency":1,"launch_quota_max_age_secs":1,"job_timeout_secs":{},"gate_timeout_secs":1,"straggler_grace_secs":1,"kill_grace_secs":1,"retention_secs":1,"tick_interval_ms":1,"worktree_capacity":1,"job_git_identity":["Fixture","fixture@example.invalid"],"powershell_bin":"pwsh","inherited_env":{},"toolchain_executables":{}})).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn c8_d_core_lock_probe_refuses_symlink_and_nonregular_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = core_lock_config(directory.path());
+        config.paths.state_dir = directory.path().to_string_lossy().into_owned();
+        let lock = directory.path().join("core.lock");
+        let target = directory.path().join("target");
+        fs::write(&target, b"must remain unchanged").unwrap();
+        let before = fs::metadata(&target).unwrap().permissions();
+        std::os::unix::fs::symlink(&target, &lock).unwrap();
+        assert!(core_lock_free(&config).is_err(), "symlink was accepted");
+        assert_eq!(fs::read(&target).unwrap(), b"must remain unchanged");
+        assert_eq!(fs::metadata(&target).unwrap().permissions(), before);
+        fs::remove_file(&lock).unwrap();
+        assert!(Command::new("mkfifo")
+            .arg(&lock)
+            .status()
+            .unwrap()
+            .success());
+        assert!(core_lock_free(&config).is_err(), "FIFO was accepted");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn c8_d_core_lock_probe_sets_private_mode_and_keeps_lock_inode() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = core_lock_config(directory.path());
+        config.paths.state_dir = directory.path().to_string_lossy().into_owned();
+        let lock = directory.path().join("core.lock");
+        fs::write(&lock, b"diagnostic").unwrap();
+        fs::set_permissions(&lock, fs::Permissions::from_mode(0o644)).unwrap();
+        let held = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock)
+            .unwrap();
+        #[allow(clippy::incompatible_msrv)]
+        held.try_lock().unwrap();
+        let inode = held.metadata().unwrap().ino();
+        assert!(!core_lock_free(&config).unwrap());
+        assert_eq!(fs::metadata(&lock).unwrap().ino(), inode);
+        assert_eq!(fs::metadata(&lock).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(fs::read(&lock).unwrap(), b"diagnostic");
+        drop(held);
+        assert!(core_lock_free(&config).unwrap());
     }
 
     // M4 §9.8 F-REL30: Linux backup/restore lifecycle (Windows retains M3 behavior).

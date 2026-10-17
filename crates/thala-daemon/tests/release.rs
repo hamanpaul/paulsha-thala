@@ -159,6 +159,157 @@ mod lifecycle {
             }
         }
     }
+    /// F-REL30: B passes the absent-target check, then A completes before B runs VACUUM.
+    #[test]
+    fn s17c_9_bundled_sqlite_vacuum_into_concurrent_backup_preserves_winner() {
+        let mut f = Fixture::new();
+        let pause = f.root.path().join("backup-pause");
+        fs::create_dir(&pause).unwrap();
+        let backup = f.root.path().join("backups/shared.sqlite");
+        f.child = Some(
+            Command::new(env!("CARGO_BIN_EXE_thala-core"))
+                .arg("--config")
+                .arg(&f.path)
+                .arg("--backup-to")
+                .arg(&backup)
+                .env("THALA_TEST_RELEASE_PAUSE", "backup_before_vacuum")
+                .env("THALA_TEST_RELEASE_PAUSE_DIR", &pause)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let start = Instant::now();
+        while !pause.join("backup_before_vacuum.reached").exists() {
+            assert!(f.child.as_mut().unwrap().try_wait().unwrap().is_none());
+            assert!(
+                start.elapsed() < Duration::from_secs(15),
+                "backup did not pause"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let winner = Command::new(env!("CARGO_BIN_EXE_thala-core"))
+            .arg("--config")
+            .arg(&f.path)
+            .arg("--backup-to")
+            .arg(&backup)
+            .output()
+            .unwrap();
+        assert!(
+            winner.status.success(),
+            "{}",
+            String::from_utf8_lossy(&winner.stderr)
+        );
+        let digest = release::sha256(&backup).unwrap();
+        let bytes = fs::read(&backup).unwrap();
+        fs::write(pause.join("backup_before_vacuum.continue"), b"continue").unwrap();
+        let start = Instant::now();
+        let status = loop {
+            if let Some(status) = f.child.as_mut().unwrap().try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(15),
+                "backup did not finish"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(
+            !status.success(),
+            "the second backup must not overwrite the first"
+        );
+        assert_eq!(
+            release::sha256(&backup).unwrap(),
+            digest,
+            "loser deleted the completed backup"
+        );
+        assert_eq!(fs::read(&backup).unwrap(), bytes);
+        let copy = thala_store::connection::open_read_only(&backup).unwrap();
+        assert_eq!(
+            copy.pragma_query_value(None, "integrity_check", |r| r.get::<_, String>(0))
+                .unwrap(),
+            "ok"
+        );
+        assert!(!fs::read_dir(backup.parent().unwrap())
+            .unwrap()
+            .any(|entry| entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".backup-")));
+    }
+
+    /// F-REL33: initialized image A crashes before its first Core; image B owns the next spawn.
+    /// Run the UID assertion through release/accept-core-lock.sh in the root ci-test container.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn s17c_9_image_upgrade_before_first_core_uses_core_owned_lock() {
+        use thala_daemon::config::DeploymentKind;
+        use thala_domain::{digest::Digest, ids::BuildId};
+        let separated =
+            thala_daemon::platform::unix::is_root() && Path::new("/.dockerenv").exists();
+        if !separated {
+            eprintln!("UID separation DEFERRED: root ci-test container required; exercising same-UID lifecycle here");
+        }
+        let mut f = Fixture::new();
+        let a = f.install("healthy5");
+        f.seed(&a);
+        let b = f.install("healthy5-b");
+        let c = f.connection.as_ref().unwrap();
+        release::consider_fixture_image(c, &f.config, &a, BuildId(Digest([1; 32]))).unwrap();
+        release::consider_fixture_image(c, &f.config, &b, BuildId(Digest([2; 32]))).unwrap();
+        assert!(release::owns_core(c).unwrap());
+        assert!(!f.root.path().join("core.lock").exists());
+
+        // Only the fixture state is re-owned. The root supervisor retains the release tree.
+        let owner = fs::metadata(f.root.path()).unwrap();
+        let (uid, gid) = if separated {
+            (23000, 23000)
+        } else {
+            (owner.uid(), owner.gid())
+        };
+        f.config.deployment = if separated {
+            DeploymentKind::Container
+        } else {
+            DeploymentKind::Local
+        };
+        f.config.core_uid = Some((uid, gid));
+        fs::write(&f.path, serde_json::to_vec(&f.config).unwrap()).unwrap();
+        f.connection.take();
+        for name in ["state.db", "state.db.maint"] {
+            thala_daemon::platform::unix::set_owner(&f.root.path().join(name), uid, gid).unwrap();
+        }
+        thala_daemon::platform::unix::set_owner(f.root.path(), uid, gid).unwrap();
+        f.connection =
+            Some(thala_store::connection::open_path(Path::new(&f.config.paths.state_db)).unwrap());
+        f.drive(PromotionStateKind::Healthy);
+        let lock = fs::symlink_metadata(f.root.path().join("core.lock")).unwrap();
+        assert!(lock.is_file());
+        assert_eq!(
+            (lock.uid(), lock.gid(), lock.mode() & 0o777),
+            (uid, gid, 0o600)
+        );
+        let runtime = fs::metadata(f.root.path().join("core-runtime.json")).unwrap();
+        assert_eq!(
+            runtime.uid(),
+            uid,
+            "Core really ran under its configured UID"
+        );
+        if separated {
+            assert_ne!(
+                runtime.uid(),
+                owner.uid(),
+                "UID separation was not exercised"
+            );
+        }
+        let promotion = thala_store::facts::load_release_promotions(f.connection.as_ref().unwrap())
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(promotion.to, b.release);
+        assert_eq!(promotion.state, PromotionStateKind::Healthy);
+    }
+
     #[test]
     fn c8_d3_release_switch_pauses_git_effects_rollback_converges() {
         use thala_domain::candidate::{CandidateIdentity, Surface};

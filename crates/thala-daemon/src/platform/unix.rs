@@ -1165,6 +1165,36 @@ pub fn set_open_file_owner_and_mode(
 }
 
 // Release syscalls stay behind safe platform entry points (M4 WP11 r3).
+/// Apply the daemon Core-spawn lock contract to the release supervisor's probes as well.
+/// O_NONBLOCK lets us reject a FIFO without waiting for its other endpoint. All validation
+/// and ownership changes use the opened descriptor; the lock inode is never replaced.
+pub(crate) fn open_release_core_lock(
+    path: &Path,
+    owner: Option<(u32, u32)>,
+) -> io::Result<fs::File> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "core.lock is not a regular file",
+        ));
+    }
+    if let Some((uid, gid)) = owner {
+        set_open_file_owner_and_mode(&file, uid, gid, 0o600)?;
+    } else {
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
+}
+
 #[cfg(target_os = "linux")]
 fn release_error(detail: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, detail.to_string())

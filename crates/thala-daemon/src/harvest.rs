@@ -7,8 +7,9 @@ use rusqlite::OptionalExtension;
 use thala_domain::agent::{
     gate_verdict_from_exit, BuildLocationFacts, DiscoverySignalKind, HarnessKind, LoginState,
 };
-use thala_domain::budget::Units;
-use thala_domain::budget::{LedgerEntry, LedgerKind, SettlementKey};
+use thala_domain::budget::{
+    LedgerEntry, LedgerKind, SettlementKey, Units, UsageRecord, UsageSourceKind,
+};
 use thala_domain::candidate::SubjectSurfaces;
 use thala_domain::candidate::{
     AcceptanceRecord, Candidate, CandidateChecks, CandidateIdentity, CandidateOrigin, Lineage,
@@ -25,6 +26,10 @@ use thala_domain::job::{
     JobStateKind, RediscoverFacts, RediscoverOutcome, RuntimeRecord, TerminalRecord,
 };
 use thala_domain::plan::{AcceptanceProducer, Plan, StageOutput};
+use thala_domain::resource::{
+    merge_quota_windows, QuotaSourceKind, QuotaWindowKind, QuotaWindowRecord,
+    SubscriptionAvailability,
+};
 use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
 use thala_domain::spec::VerificationKind;
 use thala_store::connection::Connection;
@@ -35,6 +40,7 @@ use crate::envelope_io::{read_json, read_limited_nofollow};
 use crate::platform::ProcessTreePort;
 
 const TERMINAL_LIMIT: usize = 16 * 1024 * 1024;
+const STDOUT_LIMIT: usize = 16 * 1024 * 1024;
 
 pub(crate) fn harvest_ready_jobs(
     connection: &Connection,
@@ -275,7 +281,22 @@ fn harvest_job(
     )?;
     let planner_plan = planner_plan_output(&facts, job, &result);
     let (settle, release) = settlement_entries(connection, job)?;
-    let quota = quota_after_job(&facts, &launch, terminal.as_ref(), &result, now);
+    let stdout = read_job_stdout(&runtime_dir);
+    let usage = usage_from_stdout(
+        &job.agent_model.harness,
+        &job.r#ref,
+        &job.agent_model,
+        &stdout,
+    );
+    let quota = quota_after_job(
+        &facts,
+        &launch,
+        terminal.as_ref(),
+        &result,
+        now,
+        &stdout,
+        config.weekly_quota_ttl_secs,
+    );
     let capability = matches!(launch.kind, thala_domain::job::LaunchKind::Harness)
         .then(|| {
             let current = facts.snapshots.get(&SnapshotKind::AgentCapability);
@@ -297,11 +318,12 @@ fn harvest_job(
         release,
         quota,
     };
-    thala_store::write::harvest_job_result_with_capability_before_commit_and_touched_paths(
+    thala_store::write::harvest_job_result_with_capability_before_commit_and_touched_paths_and_usage(
         connection,
         &record,
         capability.as_ref(),
         candidate_touched_paths,
+        usage.as_ref(),
         now,
         || crate::crash_point::crash_point(crate::crash_point::CrashPoint::CoreHarvestBeforeCommit),
     )
@@ -1236,14 +1258,30 @@ fn select_surfaces(
         .collect()
 }
 
+struct StdoutQuota<'a> {
+    harness: &'a str,
+    stdout: &'a [u8],
+    outcome: &'a JobOutcome,
+    markers: &'a BTreeSet<thala_domain::agent::FailureMarker>,
+    now: u64,
+    weekly_ttl_secs: u64,
+    retry_after_secs: Option<u64>,
+}
+
 fn quota_after_job(
     facts: &thala_domain::facts::ClaimFacts,
     launch: &thala_domain::job::LaunchRecord,
     terminal: Option<&TerminalRecord>,
     result: &JobResult,
     now: u64,
-) -> Option<thala_domain::resource::SubscriptionAvailability> {
+    stdout: &[u8],
+    weekly_ttl_secs: u64,
+) -> Option<SubscriptionAvailability> {
     if !matches!(launch.kind, thala_domain::job::LaunchKind::Harness) {
+        return None;
+    }
+    // pi 的額度不寫 Quota snapshot，即使 stdout 帶有訂閱事件或 job 以額度錯誤結束。
+    if launch.agent_model.harness == "pi" {
         return None;
     }
     let mut matches = facts
@@ -1260,13 +1298,404 @@ fn quota_after_job(
     let markers = terminal
         .map(|record| record.failure_markers.clone())
         .unwrap_or_default();
-    quota_from_observation(
+    quota_snapshot_after_stdout(
         previous,
-        &result.outcome,
-        &markers,
-        now,
-        terminal.and_then(|record| record.rate_limit_retry_after_secs),
+        &StdoutQuota {
+            harness: &launch.agent_model.harness,
+            stdout,
+            outcome: &result.outcome,
+            markers: &markers,
+            now,
+            weekly_ttl_secs,
+            retry_after_secs: terminal.and_then(|record| record.rate_limit_retry_after_secs),
+        },
     )
+}
+
+fn quota_snapshot_after_stdout(
+    previous: &SubscriptionAvailability,
+    observation: &StdoutQuota<'_>,
+) -> Option<SubscriptionAvailability> {
+    if observation.harness == "pi" {
+        return None;
+    }
+    let windows =
+        quota_windows_from_stdout(observation.harness, observation.stdout, observation.now);
+    let has_window = windows.iter().any(|window| window.used_pct.is_some());
+    // 沒有新窗時不要 merge：載入路徑會依 TTL 過期，收取當下不該把尚未到期的觀測清掉。
+    let base = if has_window {
+        merge_quota_windows(
+            previous,
+            &windows,
+            observation.now,
+            observation.weekly_ttl_secs,
+        )
+    } else {
+        previous.clone()
+    };
+    match quota_from_observation(
+        &base,
+        observation.outcome,
+        observation.markers,
+        observation.now,
+        observation.retry_after_secs,
+    ) {
+        Some(failed) => Some(failed),
+        None if has_window && base != *previous => Some(base),
+        None => None,
+    }
+}
+
+fn read_job_stdout(runtime_dir: &Path) -> Vec<u8> {
+    match read_limited_nofollow(&runtime_dir.join("stdout.log"), STDOUT_LIMIT) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => {
+            eprintln!("忽略無法讀取的 stdout.log：{error}");
+            Vec::new()
+        }
+    }
+}
+
+fn quota_windows_from_stdout(
+    harness: &str,
+    bytes: &[u8],
+    observed_unix: u64,
+) -> Vec<QuotaWindowRecord> {
+    let mut windows = Vec::new();
+    for value in json_values(bytes) {
+        windows.extend(quota_windows_from_event(harness, &value, observed_unix));
+    }
+    windows
+}
+
+fn usage_from_stdout(
+    harness: &str,
+    job: &thala_domain::job::JobRef,
+    agent_model: &thala_domain::authorization::AgentModel,
+    bytes: &[u8],
+) -> Option<UsageRecord> {
+    let mut found = None;
+    for value in json_values(bytes) {
+        if let Some(usage) = usage_from_event(harness, job, agent_model, &value) {
+            found = Some(usage);
+        }
+    }
+    if found.is_none() {
+        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) {
+            found = usage_from_event(harness, job, agent_model, &value);
+        }
+    }
+    found
+}
+
+fn json_values(bytes: &[u8]) -> Vec<serde_json::Value> {
+    bytes
+        .split(|byte| *byte == b'\n')
+        .filter_map(|line| {
+            let line = trim_ascii(line);
+            if line.is_empty() {
+                None
+            } else {
+                serde_json::from_slice(line).ok()
+            }
+        })
+        .collect()
+}
+
+fn trim_ascii(bytes: &[u8]) -> &[u8] {
+    let start = bytes
+        .iter()
+        .position(|byte| !byte.is_ascii_whitespace())
+        .unwrap_or(bytes.len());
+    let end = bytes
+        .iter()
+        .rposition(|byte| !byte.is_ascii_whitespace())
+        .map_or(start, |index| index + 1);
+    &bytes[start..end]
+}
+
+fn quota_windows_from_event(
+    harness: &str,
+    value: &serde_json::Value,
+    observed_unix: u64,
+) -> Vec<QuotaWindowRecord> {
+    match harness {
+        "claude" => claude_quota_windows(value, observed_unix),
+        "codex" => codex_quota_windows(value, observed_unix),
+        _ => Vec::new(),
+    }
+}
+
+fn claude_quota_windows(value: &serde_json::Value, observed_unix: u64) -> Vec<QuotaWindowRecord> {
+    let Some(event) = claude_rate_limit_event(value) else {
+        return Vec::new();
+    };
+    let Some(windows) = event.pointer("/rate_limit_info/unifiedWindows") else {
+        return Vec::new();
+    };
+    let mut records = Vec::new();
+    if let Some(window) = windows.get("seven_day") {
+        push_claude_window(&mut records, QuotaWindowKind::Weekly, window, observed_unix);
+    }
+    if let Some(window) = windows.get("five_hour") {
+        push_claude_window(
+            &mut records,
+            QuotaWindowKind::FiveHour,
+            window,
+            observed_unix,
+        );
+    }
+    records
+}
+
+fn claude_rate_limit_event(value: &serde_json::Value) -> Option<&serde_json::Value> {
+    if value.get("type").and_then(serde_json::Value::as_str) == Some("rate_limit_event") {
+        return Some(value);
+    }
+    let payload = value.get("payload")?;
+    (payload.get("type").and_then(serde_json::Value::as_str) == Some("rate_limit_event"))
+        .then_some(payload)
+}
+
+fn push_claude_window(
+    records: &mut Vec<QuotaWindowRecord>,
+    kind: QuotaWindowKind,
+    window: &serde_json::Value,
+    observed_unix: u64,
+) {
+    let Some(used_pct) = utilization_pct(window) else {
+        return;
+    };
+    records.push(QuotaWindowRecord {
+        window: kind,
+        used_pct: Some(used_pct),
+        resets_at_unix: window.get("resetsAt").and_then(unix_timestamp),
+        source: QuotaSourceKind::RealJobEvent,
+        observed_unix,
+    });
+}
+
+fn codex_quota_windows(value: &serde_json::Value, observed_unix: u64) -> Vec<QuotaWindowRecord> {
+    match named_codex_rate_limits(value) {
+        Some(Some(limits)) => codex_windows_from_limits(limits, observed_unix),
+        Some(None) => Vec::new(),
+        None => find_rate_limits(value)
+            .map(|limits| codex_windows_from_limits(limits, observed_unix))
+            .unwrap_or_default(),
+    }
+}
+
+fn named_codex_rate_limits(value: &serde_json::Value) -> Option<Option<&serde_json::Value>> {
+    if value.get("type").and_then(serde_json::Value::as_str) == Some("token_count") {
+        return Some(object_field(value, "rate_limits"));
+    }
+    if value.get("type").and_then(serde_json::Value::as_str) == Some("event_msg") {
+        let payload = value.get("payload")?;
+        if payload.get("type").and_then(serde_json::Value::as_str) == Some("token_count") {
+            return Some(object_field(payload, "rate_limits"));
+        }
+    }
+    None
+}
+
+fn object_field<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    value.get(key).filter(|field| field.is_object())
+}
+
+fn find_rate_limits(value: &serde_json::Value) -> Option<&serde_json::Value> {
+    if let Some(limits) = object_field(value, "rate_limits") {
+        if limits.get("primary").is_some() || limits.get("secondary").is_some() {
+            return Some(limits);
+        }
+    }
+    match value {
+        serde_json::Value::Object(map) => map
+            .iter()
+            .filter(|(key, _)| key.as_str() != "rate_limits")
+            .find_map(|(_, child)| find_rate_limits(child)),
+        serde_json::Value::Array(items) => items.iter().find_map(find_rate_limits),
+        _ => None,
+    }
+}
+
+fn codex_windows_from_limits(
+    limits: &serde_json::Value,
+    observed_unix: u64,
+) -> Vec<QuotaWindowRecord> {
+    let mut records = Vec::new();
+    for key in ["primary", "secondary"] {
+        let Some(window) = limits.get(key).filter(|value| value.is_object()) else {
+            continue;
+        };
+        let Some(kind) = codex_window_kind(window) else {
+            continue;
+        };
+        let Some(used_pct) = used_percent(window) else {
+            continue;
+        };
+        records.push(QuotaWindowRecord {
+            window: kind,
+            used_pct: Some(used_pct),
+            resets_at_unix: window.get("resets_at").and_then(unix_timestamp),
+            source: QuotaSourceKind::RealJobEvent,
+            observed_unix,
+        });
+    }
+    records
+}
+
+fn codex_window_kind(window: &serde_json::Value) -> Option<QuotaWindowKind> {
+    match nonneg_u64(window.get("window_minutes")?)? {
+        10_080 => Some(QuotaWindowKind::Weekly),
+        300 => Some(QuotaWindowKind::FiveHour),
+        _ => None,
+    }
+}
+
+fn utilization_pct(window: &serde_json::Value) -> Option<u8> {
+    let number = window.get("utilization")?.as_f64()?;
+    if !number.is_finite() || number < 0.0 {
+        return None;
+    }
+    percent_u8(number * 100.0)
+}
+
+fn used_percent(window: &serde_json::Value) -> Option<u8> {
+    percent_u8(window.get("used_percent")?.as_f64()?)
+}
+
+fn percent_u8(number: f64) -> Option<u8> {
+    if !number.is_finite() || number < 0.0 {
+        return None;
+    }
+    let rounded = number.round();
+    if !rounded.is_finite() {
+        return None;
+    }
+    Some(rounded.min(100.0) as u8)
+}
+
+fn unix_timestamp(value: &serde_json::Value) -> Option<u64> {
+    if let Some(number) = value.as_u64() {
+        return Some(number);
+    }
+    if let Some(number) = value.as_i64() {
+        return u64::try_from(number).ok();
+    }
+    if let Some(number) = value.as_f64() {
+        if number.is_finite() && number >= 0.0 && number <= u64::MAX as f64 {
+            return Some(number.trunc() as u64);
+        }
+        return None;
+    }
+    value.as_str().and_then(|text| text.parse().ok())
+}
+
+fn usage_from_event(
+    harness: &str,
+    job: &thala_domain::job::JobRef,
+    agent_model: &thala_domain::authorization::AgentModel,
+    value: &serde_json::Value,
+) -> Option<UsageRecord> {
+    let (source, usage) = match harness {
+        "pi" => (UsageSourceKind::ApiResponse, pi_usage(value)?),
+        "claude" => (
+            UsageSourceKind::HarnessEvents,
+            claude_or_codex_usage(value, "result", true)?,
+        ),
+        "codex" => (
+            UsageSourceKind::HarnessEvents,
+            claude_or_codex_usage(value, "turn.completed", false)?,
+        ),
+        _ => return None,
+    };
+    Some(UsageRecord {
+        job: job.clone(),
+        agent_model: agent_model.clone(),
+        source,
+        input_tokens: usage.0,
+        output_tokens: usage.1,
+        cache_read_tokens: usage.2,
+        cache_write_tokens: usage.3,
+        cost_micros: usage.4,
+    })
+}
+
+fn pi_usage(value: &serde_json::Value) -> Option<(u64, u64, u64, u64, Option<u64>)> {
+    let bytes = serde_json::to_vec(value).ok()?;
+    let (_, usage) = crate::agents::pi::parse_api_response(&bytes)?;
+    let (prompt, completion) = usage?;
+    Some((prompt, completion, 0, 0, None))
+}
+
+fn claude_or_codex_usage(
+    value: &serde_json::Value,
+    event_type: &str,
+    claude_cache: bool,
+) -> Option<(u64, u64, u64, u64, Option<u64>)> {
+    let event = typed_event(value, event_type)?;
+    let usage = event.get("usage")?;
+    let (input_key, output_key) = ("input_tokens", "output_tokens");
+    if usage.get(input_key).is_none() && usage.get(output_key).is_none() {
+        return None;
+    }
+    let input = token_field(usage, input_key)?;
+    let output = token_field(usage, output_key)?;
+    let (cache_read, cache_write) = if claude_cache {
+        (
+            token_field(usage, "cache_read_input_tokens")?,
+            token_field(usage, "cache_creation_input_tokens")?,
+        )
+    } else {
+        (0, 0)
+    };
+    Some((input, output, cache_read, cache_write, cost_micros(event)))
+}
+
+fn typed_event<'a>(
+    value: &'a serde_json::Value,
+    event_type: &str,
+) -> Option<&'a serde_json::Value> {
+    if value.get("type").and_then(serde_json::Value::as_str) == Some(event_type) {
+        return Some(value);
+    }
+    let payload = value.get("payload")?;
+    (payload.get("type").and_then(serde_json::Value::as_str) == Some(event_type)).then_some(payload)
+}
+
+fn token_field(usage: &serde_json::Value, key: &str) -> Option<u64> {
+    match usage.get(key) {
+        None => Some(0),
+        Some(value) => nonneg_u64(value),
+    }
+}
+
+fn nonneg_u64(value: &serde_json::Value) -> Option<u64> {
+    if let Some(number) = value.as_u64() {
+        return Some(number);
+    }
+    if let Some(number) = value.as_i64() {
+        return u64::try_from(number).ok();
+    }
+    let number = value.as_f64()?;
+    if number.is_finite() && number >= 0.0 && number.fract() == 0.0 && number <= u64::MAX as f64 {
+        Some(number as u64)
+    } else {
+        None
+    }
+}
+
+fn cost_micros(event: &serde_json::Value) -> Option<u64> {
+    let usd = event.get("total_cost_usd")?.as_f64()?;
+    if !usd.is_finite() || usd < 0.0 {
+        return None;
+    }
+    let micros = (usd * 1_000_000.0).round();
+    if !micros.is_finite() || micros > u64::MAX as f64 {
+        return None;
+    }
+    Some(micros as u64)
 }
 
 fn quota_from_observation(
@@ -2270,5 +2699,214 @@ mod tests {
         assert!(adopted.starts_with("core-plan-"));
         assert_eq!(decision_count, 1);
         assert_eq!(decision_origin, "core");
+    }
+
+    fn quota_base(harness: &str) -> thala_domain::resource::SubscriptionAvailability {
+        thala_domain::resource::SubscriptionAvailability {
+            subscription: harness.to_owned(),
+            agent_model: AgentModel {
+                harness: harness.to_owned(),
+                model: "m".into(),
+            },
+            weekly_remaining_pct: None,
+            five_hour_exhausted: false,
+            rate_limited_retry_after_secs: None,
+            credential_ok: true,
+            cli_present: true,
+            weekly_reset_unix: None,
+            five_hour_reset_unix: None,
+            observed_unix: None,
+            valid_until_unix: None,
+            weekly_observed_unix: None,
+            five_hour_observed_unix: None,
+        }
+    }
+
+    fn observe<'a>(
+        harness: &'a str,
+        stdout: &'a [u8],
+        outcome: &'a JobOutcome,
+        markers: &'a BTreeSet<thala_domain::agent::FailureMarker>,
+        now: u64,
+    ) -> StdoutQuota<'a> {
+        StdoutQuota {
+            harness,
+            stdout,
+            outcome,
+            markers,
+            now,
+            weekly_ttl_secs: 21_600,
+            retry_after_secs: None,
+        }
+    }
+
+    #[test]
+    fn s17_2_real_job_quota_event_updates_snapshot() {
+        use thala_domain::resource::{decide_availability, AvailabilityDecision};
+        let now = 1_700_000_000;
+        let stdout = br#"{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"seven_day":{"utilization":0.93,"resetsAt":2000000000}}}}"#;
+        let outcome = JobOutcome::Completed {
+            payload: serde_json::json!({}),
+        };
+        let markers = BTreeSet::new();
+        let updated = quota_snapshot_after_stdout(
+            &quota_base("claude"),
+            &observe("claude", stdout, &outcome, &markers, now),
+        )
+        .expect("real job quota event writes a snapshot");
+        assert_eq!(updated.weekly_remaining_pct, Some(7));
+        assert_eq!(
+            decide_availability(&updated),
+            AvailabilityDecision::SkipToNext
+        );
+    }
+
+    #[test]
+    fn s17_2_claude_rate_limit_event_parser_table() {
+        let now = 1_700_000_000;
+        let cases = [
+            (
+                br#"{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"seven_day":{"utilization":0.5,"resetsAt":42},"five_hour":{"utilization":1.0,"resetsAt":"99"}}}}"#.as_slice(),
+                2,
+            ),
+            (
+                br#"{"payload":{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"seven_day":{"utilization":0.2}}}}}"#.as_slice(),
+                1,
+            ),
+            (
+                br#"{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"seven_day":{}}}}"#.as_slice(),
+                0,
+            ),
+            (
+                br#"{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"seven_day":{"utilization":"0.5"}}}}"#.as_slice(),
+                0,
+            ),
+            (
+                br#"{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"seven_day":{"utilization":-1}}}}"#.as_slice(),
+                0,
+            ),
+            (br#"not-json"#.as_slice(), 0),
+        ];
+        for (stdout, expected) in cases {
+            assert_eq!(
+                quota_windows_from_stdout("claude", stdout, now)
+                    .iter()
+                    .filter(|window| window.used_pct.is_some())
+                    .count(),
+                expected,
+                "{}",
+                String::from_utf8_lossy(stdout)
+            );
+        }
+        let outcome = JobOutcome::Completed {
+            payload: serde_json::json!({}),
+        };
+        let markers = BTreeSet::new();
+        assert!(quota_snapshot_after_stdout(
+            &quota_base("claude"),
+            &observe(
+                "claude",
+                br#"{"utilization":"bad"}"#,
+                &outcome,
+                &markers,
+                now
+            ),
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn s17_2_quota_unknown_codex_stays_available_until_real_quota_error() {
+        use thala_domain::job::FailureClass;
+        use thala_domain::resource::{decide_availability, AvailabilityDecision};
+        let now = 1_700_000_000;
+        let previous = quota_base("codex");
+        assert_eq!(
+            decide_availability(&previous),
+            AvailabilityDecision::AvailableQuotaUnknown
+        );
+        let completed = JobOutcome::Completed {
+            payload: serde_json::json!({}),
+        };
+        let markers = BTreeSet::new();
+        assert!(quota_snapshot_after_stdout(
+            &previous,
+            &observe(
+                "codex",
+                br#"{"type":"token_count","rate_limits":null}"#,
+                &completed,
+                &markers,
+                now
+            ),
+        )
+        .is_none());
+        let readable = br#"{"type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":20,"window_minutes":10080,"resets_at":1900000000},"secondary":null}}}"#;
+        let updated = quota_snapshot_after_stdout(
+            &previous,
+            &observe("codex", readable, &completed, &markers, now),
+        )
+        .unwrap();
+        assert_eq!(updated.weekly_remaining_pct, Some(80));
+        assert_eq!(
+            decide_availability(&updated),
+            AvailabilityDecision::Available
+        );
+        let failed = JobOutcome::Failed(FailureClass::WeeklyQuotaExhausted);
+        let exhausted =
+            quota_snapshot_after_stdout(&previous, &observe("codex", b"", &failed, &markers, now))
+                .unwrap();
+        assert_eq!(exhausted.weekly_remaining_pct, Some(0));
+        assert_eq!(
+            decide_availability(&exhausted),
+            AvailabilityDecision::SkipToNext
+        );
+    }
+
+    #[test]
+    fn s17_2_pi_job_does_not_write_quota_snapshot() {
+        use thala_domain::job::FailureClass;
+        let now = 1_700_000_000;
+        let stdout = br#"{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"seven_day":{"utilization":0.99}}}}"#;
+        let failed = JobOutcome::Failed(FailureClass::WeeklyQuotaExhausted);
+        let markers = BTreeSet::new();
+        assert!(quota_snapshot_after_stdout(
+            &quota_base("pi"),
+            &observe("pi", stdout, &failed, &markers, now),
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn s12_settle_overrun_never_fails_harvest() {
+        use thala_domain::budget::{usage_units, BudgetUnitKind, UsageSourceKind};
+        let job = JobRef {
+            job: JobId::from("pi-overrun"),
+            attempt: 1,
+        };
+        let model = AgentModel {
+            harness: "pi".into(),
+            model: "m".into(),
+        };
+        let stdout =
+            br#"{"usage":{"prompt_tokens":250000,"completion_tokens":0,"total_tokens":250000}}"#;
+        let usage = usage_from_stdout("pi", &job, &model, stdout).expect("pi usage");
+        assert_eq!(usage.source, UsageSourceKind::ApiResponse);
+        assert_eq!(usage.input_tokens, 250_000);
+        assert_eq!(
+            usage_units(BudgetUnitKind::KiloTokens, &usage),
+            Some(thala_domain::budget::Units(250))
+        );
+        let claude = br#"{"type":"result","usage":{"input_tokens":1,"output_tokens":2,"cache_read_input_tokens":3,"cache_creation_input_tokens":4},"total_cost_usd":1.5}"#;
+        let claude_usage = usage_from_stdout("claude", &job, &model, claude).unwrap();
+        assert_eq!(claude_usage.cache_read_tokens, 3);
+        assert_eq!(claude_usage.cache_write_tokens, 4);
+        assert_eq!(claude_usage.cost_micros, Some(1_500_000));
+        assert!(usage_from_stdout(
+            "codex",
+            &job,
+            &model,
+            br#"{"type":"turn.completed","usage":{}}"#
+        )
+        .is_none());
     }
 }

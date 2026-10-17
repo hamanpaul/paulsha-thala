@@ -681,6 +681,7 @@ fn query_with_snapshot_hooks(
         _ => query_in_snapshot(&transaction, request),
     };
     let reply = super::m4::forge::augment_status(reply, &transaction, state_dir);
+    let reply = super::m4::api_budget::augment_status(reply, &transaction, state_dir);
     if transaction.commit().is_err() {
         return MonitorReply::Error(MonitorError::Malformed);
     }

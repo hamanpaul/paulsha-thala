@@ -936,6 +936,7 @@ fn run_periodic_discovery(
                 &mut records,
                 &mut errors,
                 &connection,
+                config,
             );
             due.extend(thala_daemon::schedule::tick(
                 &connection,
@@ -2098,6 +2099,7 @@ fn drain_discovery(
     records: &mut BTreeMap<thala_domain::agent::HarnessKind, thala_domain::agent::DiscoveryRecord>,
     errors: &mut BTreeMap<thala_domain::agent::HarnessKind, String>,
     connection: &rusqlite::Connection,
+    config: &DaemonConfig,
 ) -> io::Result<()> {
     let mut index = 0;
     while index < receivers.len() {
@@ -2125,6 +2127,15 @@ fn drain_discovery(
             .collect::<BTreeMap<_, _>>();
         let (mut merged, refresh_error) =
             merge_daemon_discovery(durable.get(&record.harness), record.clone(), unix_now());
+        if refresh_error.is_some()
+            && thala_daemon::schedule::credential_source_missing(config, merged.harness)
+        {
+            merged.login = thala_domain::agent::LoginState::LoggedOut;
+            merged.observed_unix = record.observed_unix;
+            merged.login_failure_valid_until_unix = Some(record.observed_unix.saturating_add(3600));
+            record.login = merged.login;
+            record.login_failure_valid_until_unix = merged.login_failure_valid_until_unix;
+        }
         if thala_daemon::schedule::credential_revoked(merged.harness) {
             merged.login = thala_domain::agent::LoginState::LoggedOut;
             merged.observed_unix = record.observed_unix;
@@ -2883,6 +2894,7 @@ mod tests {
                     &mut records,
                     &mut errors,
                     &connection,
+                    &config,
                 )
                 .unwrap();
                 assert!(
@@ -3109,6 +3121,7 @@ esac
                 &mut records,
                 &mut errors,
                 &connection,
+                &config,
             )
             .unwrap();
             pending.is_empty()
@@ -3140,6 +3153,7 @@ esac
                 &mut records,
                 &mut errors,
                 &connection,
+                &config,
             )
             .unwrap();
             pending.is_empty()
@@ -3196,6 +3210,7 @@ esac
                     &mut records,
                     &mut errors,
                     &connection,
+                    &config,
                 )
                 .unwrap();
                 pending.is_empty()
@@ -3277,6 +3292,7 @@ esac
                     &mut records,
                     &mut errors,
                     &connection,
+                    &config,
                 )
                 .unwrap();
                 pending.is_empty()
@@ -3400,6 +3416,10 @@ esac
     fn s11_12_stuck_harness_completed_reread_does_not_repeat_before_launch() {
         let _schedule_guard = DISCOVERY_SCHEDULE_TEST_LOCK.lock().unwrap();
         let directory = tempfile::tempdir().unwrap();
+        let config = periodic_config(directory.path());
+        let auth = directory.path().join("source/.codex/auth.json");
+        std::fs::create_dir_all(auth.parent().unwrap()).unwrap();
+        std::fs::write(&auth, b"{}").unwrap();
         let connection =
             thala_store::connection::open_path(&directory.path().join("state.db")).unwrap();
         let previous = DiscoveryRecord {
@@ -3441,6 +3461,7 @@ esac
             &mut records,
             &mut errors,
             &connection,
+            &config,
         )
         .unwrap();
         assert!(pending.is_empty());

@@ -84,6 +84,11 @@ fn ensure_container_layout(config: &DaemonConfig, core: (u32, u32)) -> io::Resul
     }
 
     ensure_git_layout(Path::new(&config.repo_dir), core)?;
+    ensure_dir(
+        Path::new(&config.paths.import_quarantine_root),
+        core_owner,
+        0o700,
+    )?;
     Ok(())
 }
 
@@ -113,6 +118,7 @@ fn ensure_git_layout(repo: &Path, core: (u32, u32)) -> io::Result<()> {
     }
 
     validate_git_layout(&git_dir, core, true)?;
+    ensure_shared_objects(&git_dir, core)?;
     let worktrees = git_dir.join("worktrees");
     ensure_dir(&worktrees, Some(core), 0o755)?;
     let placeholder = worktrees.join(".keep");
@@ -182,6 +188,76 @@ fn validate_git_component(path: &Path, directory: bool, core: (u32, u32)) -> io:
                 "is not a regular file"
             },
         ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if metadata.uid() != core.0 || metadata.gid() != core.1 {
+            return Err(layout_error(
+                path,
+                &format!(
+                    "owner is {}:{}, expected {}:{}",
+                    metadata.uid(),
+                    metadata.gid(),
+                    core.0,
+                    core.1
+                ),
+            ));
+        }
+        let mode = metadata.permissions().mode() & 0o7777;
+        if mode & 0o022 != 0 {
+            return Err(layout_error(
+                path,
+                &format!("mode is {mode:04o}; group and other write bits must be clear"),
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = core;
+    Ok(())
+}
+
+fn ensure_shared_objects(git_dir: &Path, core: (u32, u32)) -> io::Result<()> {
+    let objects = git_dir.join("objects");
+    match fs::symlink_metadata(&objects) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            ensure_dir(&objects, Some(core), 0o755)?;
+            ensure_dir(&objects.join("pack"), Some(core), 0o755)?;
+            ensure_dir(&objects.join("info"), Some(core), 0o755)?;
+            Ok(())
+        }
+        Err(error) => Err(error),
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            Err(layout_error(&objects, "is a symlink"))
+        }
+        Ok(_) => validate_objects_tree(&objects, core),
+    }
+}
+
+fn validate_objects_tree(root: &Path, core: (u32, u32)) -> io::Result<()> {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(directory) = stack.pop() {
+        let metadata = fs::symlink_metadata(&directory)?;
+        reject_shared_object_node(&directory, &metadata, core)?;
+        if !metadata.file_type().is_dir() {
+            continue;
+        }
+        for entry in fs::read_dir(&directory)? {
+            let entry = entry?;
+            let path = entry.path();
+            let metadata = fs::symlink_metadata(&path)?;
+            reject_shared_object_node(&path, &metadata, core)?;
+            if metadata.file_type().is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn reject_shared_object_node(path: &Path, metadata: &fs::Metadata, core: (u32, u32)) -> io::Result<()> {
+    if metadata.file_type().is_symlink() {
+        return Err(layout_error(path, "is a symlink"));
     }
     #[cfg(unix)]
     {

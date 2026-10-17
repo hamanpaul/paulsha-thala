@@ -50,6 +50,15 @@ pub fn credential_discovery_pending() -> bool {
 }
 
 /// Confirmed source/cache revocation remains authoritative even if a free login command fails.
+/// A harness with declared credential files and a missing source cannot stay logged in.
+pub fn credential_source_missing(config: &DaemonConfig, harness: HarnessKind) -> bool {
+    config.harness_tables.iter().any(|table| {
+        table.harness == harness
+            && !table.credential_files.is_empty()
+            && !crate::cred::missing_config_source_files(config, &table.credential_files).is_empty()
+    })
+}
+
 pub fn credential_revoked(harness: HarnessKind) -> bool {
     SCHEDULE_STATE
         .get_or_init(|| Mutex::new(ScheduleState::default()))
@@ -183,15 +192,14 @@ fn tick_state(context: TickContext<'_>, state: &mut ScheduleState) -> io::Result
                     .credential_discovery
                     .extend(config.harness_tables.iter().map(|table| table.harness));
             }
-            if changed || config.deployment == crate::config::DeploymentKind::Container {
-                for table in &config.harness_tables {
-                    if crate::cred::missing_config_source_files(config, &table.credential_files)
+            for table in &config.harness_tables {
+                if table.credential_files.is_empty()
+                    || crate::cred::missing_config_source_files(config, &table.credential_files)
                         .is_empty()
-                    {
-                        state.revoked_credentials.remove(&table.harness);
-                    } else {
-                        state.revoked_credentials.insert(table.harness);
-                    }
+                {
+                    state.revoked_credentials.remove(&table.harness);
+                } else {
+                    state.revoked_credentials.insert(table.harness);
                 }
             }
             state.credential_source = Some(fingerprint);

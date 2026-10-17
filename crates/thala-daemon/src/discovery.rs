@@ -700,69 +700,30 @@ pub(crate) fn mechanically_observed_skills(
     if !matches!(harness, HarnessKind::Codex | HarnessKind::Claude) {
         return None;
     }
-    let targets = materialized_skills
-        .iter()
-        .map(|(name, digest)| {
-            let target_path = skill_mount.join(name).join("SKILL.md");
-            (
-                parse_normalized_skill_path(&target_path.to_string_lossy()),
-                name.clone(),
-                *digest,
-            )
-        })
-        .collect::<Vec<_>>();
+    let targets = skill_observation_targets(skill_mount, materialized_skills);
     let mut observed = BTreeSet::new();
     let mut claude_reads = BTreeMap::new();
     let mut observed_stream = false;
     let mut unparsed_command = false;
     for line in stdout.split(|byte| *byte == b'\n') {
-        if line.is_empty() {
-            continue;
-        }
-        let Ok(event) = serde_json::from_slice::<serde_json::Value>(line) else {
-            continue;
-        };
-        match harness {
-            HarnessKind::Codex => {
-                observed_stream |= is_codex_stream_event(&event);
-                if let Some(command) = completed_codex_command(&event) {
-                    match codex_command_read_paths(command, 0) {
-                        Some(paths) => {
-                            let parsed_paths = paths
-                                .iter()
-                                .map(|p| parse_normalized_skill_path(p))
-                                .collect::<Vec<_>>();
-                            for (target, name, _) in &targets {
-                                if parsed_paths.iter().any(|candidate| {
-                                    normalized_skill_paths_match(candidate, target)
-                                }) {
-                                    observed.insert(name.clone());
-                                }
-                            }
-                        }
-                        None => unparsed_command = true,
-                    }
-                }
-            }
-            HarnessKind::Claude => {
-                observed_stream |= is_claude_stream_event(&event);
-                record_claude_read_requests(&event, &targets, &mut claude_reads);
-                record_completed_claude_reads(&event, &claude_reads, &mut observed);
-            }
-            HarnessKind::Agy | HarnessKind::Pi => return None,
+        if !observe_skill_line(
+            harness,
+            line,
+            &targets,
+            &mut observed,
+            &mut claude_reads,
+            &mut observed_stream,
+            &mut unparsed_command,
+        ) {
+            return None;
         }
     }
-    if unparsed_command {
-        eprintln!("skill usage mechanical observation is incomplete: unparsed codex command");
-    }
-    (observed_stream && (!unparsed_command || !observed.is_empty())).then(|| {
-        let skills = materialized_skills
-            .iter()
-            .filter(|(name, _)| observed.contains(name))
-            .cloned()
-            .collect();
-        (skills, !unparsed_command)
-    })
+    finish_skill_observation(
+        materialized_skills,
+        &observed,
+        observed_stream,
+        unparsed_command,
+    )
 }
 
 /// A syntactically valid arbitrary JSON value is not evidence that the harness stream was
@@ -806,9 +767,153 @@ fn completed_codex_command(event: &serde_json::Value) -> Option<&str> {
     item.get("command").and_then(serde_json::Value::as_str)
 }
 
+pub(crate) fn mechanically_observed_skills_from_path(
+    harness: HarnessKind,
+    stdout_path: &Path,
+    skill_mount: &Path,
+    materialized_skills: &[(String, Digest)],
+) -> Option<(Vec<(String, Digest)>, bool)> {
+    if !matches!(harness, HarnessKind::Codex | HarnessKind::Claude) {
+        return None;
+    }
+    let targets = skill_observation_targets(skill_mount, materialized_skills);
+    let file = open_protocol_stream(stdout_path).ok()?;
+    let mut reader = io::BufReader::new(file);
+    let mut line = Vec::new();
+    let mut observed = BTreeSet::new();
+    let mut claude_reads = BTreeMap::new();
+    let mut observed_stream = false;
+    let mut unparsed_command = false;
+    loop {
+        line.clear();
+        match read_bounded_line(&mut reader, &mut line, HARNESS_JSONL_LINE_LIMIT) {
+            Ok(false) => break,
+            Ok(true) => {
+                let body = line.strip_suffix(b"\n").unwrap_or(line.as_slice());
+                let body = body.strip_suffix(b"\r").unwrap_or(body);
+                if !observe_skill_line(
+                    harness,
+                    body,
+                    &targets,
+                    &mut observed,
+                    &mut claude_reads,
+                    &mut observed_stream,
+                    &mut unparsed_command,
+                ) {
+                    return None;
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+    finish_skill_observation(
+        materialized_skills,
+        &observed,
+        observed_stream,
+        unparsed_command,
+    )
+}
+
+fn skill_observation_targets(
+    skill_mount: &Path,
+    materialized_skills: &[(String, Digest)],
+) -> Vec<(PathBuf, String, Digest)> {
+    materialized_skills
+        .iter()
+        .map(|(name, digest)| (skill_mount.join(name).join("SKILL.md"), name.clone(), *digest))
+        .collect()
+}
+
+fn observe_skill_line(
+    harness: HarnessKind,
+    line: &[u8],
+    targets: &[(PathBuf, String, Digest)],
+    observed: &mut BTreeSet<String>,
+    claude_reads: &mut BTreeMap<String, String>,
+    observed_stream: &mut bool,
+    unparsed_command: &mut bool,
+) -> bool {
+    if line.is_empty() {
+        return true;
+    }
+    let Ok(event) = serde_json::from_slice::<serde_json::Value>(line) else {
+        return true;
+    };
+    match harness {
+        HarnessKind::Codex => {
+            *observed_stream |= is_codex_stream_event(&event);
+            if let Some(command) = completed_codex_command(&event) {
+                match codex_command_read_paths(command, 0) {
+                    Some(paths) => {
+                        for (target, name, _) in targets {
+                            if paths
+                                .iter()
+                                .any(|candidate| skill_read_matches(candidate, target))
+                            {
+                                observed.insert(name.clone());
+                            }
+                        }
+                    }
+                    None => *unparsed_command = true,
+                }
+            }
+        }
+        HarnessKind::Claude => {
+            *observed_stream |= is_claude_stream_event(&event);
+            record_claude_read_requests(&event, targets, claude_reads);
+            record_completed_claude_reads(&event, claude_reads, observed);
+        }
+        HarnessKind::Agy | HarnessKind::Pi => return false,
+    }
+    true
+}
+
+fn finish_skill_observation(
+    materialized_skills: &[(String, Digest)],
+    observed: &BTreeSet<String>,
+    observed_stream: bool,
+    unparsed_command: bool,
+) -> Option<(Vec<(String, Digest)>, bool)> {
+    if unparsed_command {
+        eprintln!("skill usage mechanical observation is incomplete: unparsed codex command");
+    }
+    (observed_stream && (!unparsed_command || !observed.is_empty())).then(|| {
+        let skills = materialized_skills
+            .iter()
+            .filter(|(name, _)| observed.contains(name))
+            .cloned()
+            .collect();
+        (skills, !unparsed_command)
+    })
+}
+
+fn skill_read_matches(candidate: &str, target: &Path) -> bool {
+    let parsed_candidate = parse_normalized_skill_path(candidate);
+    let parsed_target = parse_normalized_skill_path(&target.to_string_lossy());
+    if normalized_skill_paths_match(&parsed_candidate, &parsed_target) {
+        return true;
+    }
+    let Some(mount) = target.parent().and_then(|parent| parent.parent()) else {
+        return false;
+    };
+    let candidate_path = Path::new(candidate);
+    let resolved = if candidate_path.is_absolute() {
+        candidate_path.to_path_buf()
+    } else {
+        mount.join(candidate_path)
+    };
+    if !resolved.exists() || !target.exists() {
+        return false;
+    }
+    match (fs::canonicalize(&resolved), fs::canonicalize(target)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
+}
+
 fn record_claude_read_requests(
     event: &serde_json::Value,
-    targets: &[(NormalizedSkillPath, String, Digest)],
+    targets: &[(PathBuf, String, Digest)],
     reads: &mut BTreeMap<String, String>,
 ) {
     for content in event
@@ -832,10 +937,9 @@ fn record_claude_read_requests(
         ) else {
             continue;
         };
-        let parsed_path = parse_normalized_skill_path(path);
         if let Some((_, name, _)) = targets
             .iter()
-            .find(|(target, _, _)| normalized_skill_paths_match(&parsed_path, target))
+            .find(|(target, _, _)| skill_read_matches(path, target))
         {
             reads.insert(id.to_owned(), name.clone());
         }

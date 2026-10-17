@@ -142,7 +142,14 @@ init_repo() {
   volumes+=("$repo_volume")
   docker run --rm --network none --user 0 --mount "type=volume,src=$repo_volume,dst=/repo" \
     --entrypoint /bin/sh "$release_image" -ec \
-    'chown -R 23003:23003 /repo; runuser -u thala-core -- git -C /repo init -q; mkdir -p /repo/.git/logs; chown -R 23003:23003 /repo/.git'
+    'chown -R 23003:23003 /repo
+     runuser -u thala-core -- git -C /repo init -q
+     runuser -u thala-core -- git -C /repo checkout -q -b main
+     runuser -u thala-core -- git -C /repo config user.email thala@example.invalid
+     runuser -u thala-core -- git -C /repo config user.name thala
+     runuser -u thala-core -- sh -c "echo seed > /repo/README && git -C /repo add README && git -C /repo commit -q -m init"
+     mkdir -p /repo/.git/logs
+     chown -R 23003:23003 /repo/.git'
 }
 
 seed_claim_fixture() {
@@ -429,10 +436,25 @@ for line in pathlib.Path('/usr/share/thala/uids.env').read_text().splitlines():
         values[key] = value
 builder_uids = {int(value) for value in values['THALA_BUILDER_UIDS'].split()}
 assert actual_start == expected_start, (pid, actual_start, expected_start)
-assert uid in builder_uids, (uid, builder_uids)
+assert uid == 0, (pid, uid)
+child_text = pathlib.Path('/dev/shm/wp4a1-child.pid').read_text().strip()
+child = pathlib.Path('/proc') / child_text
+child_status = child.joinpath('status').read_text().splitlines()
+child_uid = int(next(line.split()[1] for line in child_status if line.startswith('Uid:')))
+child_gid = int(next(line.split()[1] for line in child_status if line.startswith('Gid:')))
+groups = next(line for line in child_status if line.startswith('Groups:'))
+assert child_uid in builder_uids and child_uid != uid, (child_uid, uid, builder_uids)
+assert child_gid == child_uid, (child_gid, child_uid)
+assert groups.split()[1:] == [], groups
+assert child.joinpath('cmdline').read_bytes(), f'/proc/{child_text}/cmdline is empty'
 assert cmdline, f'/proc/{pid}/cmdline is empty'
-print(f'launch record {job_id}@{attempt} has live PID {pid} with start time {actual_start} and builder UID {uid}')
+print(f'launch record {job_id}@{attempt} wrapper {pid} is root; child {child_text} UID {child_uid}')
 PY
+  if [[ "${WP8_READY:-0}" == 1 ]]; then
+    [[ -n "${WP4A2_PROCESS_PROBE:-}" ]] || { echo 'F-IMG10 process probe is unset' >&2; exit 1; }
+    docker cp "$WP4A2_PROCESS_PROBE" "$name:/tmp/wp4a2-process-probe"
+    docker exec -u 0 "$name" /tmp/wp4a2-process-probe "$pid" "$start_time" alive
+  fi
 }
 
 wait_ready() {
@@ -1266,6 +1288,70 @@ db.close()'
   }
   mark_passed F-VOL5
   cleanup_runtime
+  if [[ "${WP8_READY:-0}" == 1 ]]; then
+    new_volumes wp4a2-vol5b
+    fixture_dir="$work_dir/wp4a2-vol5b-fixtures"
+    config_dir="$work_dir/wp4a2-vol5b-config"
+    credentials_dir="$work_dir/wp4a2-vol5b-credentials"
+    mkdir -p "$fixture_dir" "$credentials_dir"
+    cp "$repo_root/docker/tests/fixtures/wp4a1-init2-submit.json" "$fixture_dir/submit.json"
+    printf '{"paid_call":false,"spawn_descendant_secs":30,"spawn_descendant_levels":0,"sleep_secs":30}\n' > "$fixture_dir/scenario.json"
+    prepare_config "$test_image" "$config_dir" yes
+    init_repo
+    seed_claim_fixture "$fixture_dir"
+    start_runtime "thala-wp4a2-vol5b-$$" "$test_image" "$config_dir" "$credentials_dir"
+    runtime_name="$active_container"
+    wait_ready "$runtime_name"
+    docker exec --user thala-core "$runtime_name" /opt/thala/bin/thala \
+      --config /etc/thala/daemon.json intake open >/dev/null
+    docker exec --user thala-core "$runtime_name" /opt/thala/bin/thala \
+      --config /etc/thala/daemon.json refresh >/dev/null
+    docker exec --user thala-core "$runtime_name" /opt/thala/bin/thala \
+      --config /etc/thala/daemon.json submit --file /claim/wp4a1-fixtures/submit.json >/dev/null
+    left_ready=""
+    for _ in $(seq 1 180); do
+      left_ready="$(docker exec -u 0 "$runtime_name" python3 -c 'import sqlite3
+db=sqlite3.connect("/state/state.db", timeout=5)
+row=db.execute("SELECT state FROM jobs WHERE is_current=1 ORDER BY created_seq DESC LIMIT 1").fetchone()
+print(row[0] if row else "")' 2>/dev/null || true)"
+      [[ -n "$left_ready" && "$left_ready" != ready ]] && break
+      sleep 1
+    done
+    [[ -n "$left_ready" && "$left_ready" != ready ]] || {
+      echo 'F-VOL5(b) job did not leave ready' >&2
+      exit 1
+    }
+    claim_before="$(volume_tree_digest "$test_image" "$claim_volume" /claim)"
+    git_before="$(volume_tree_digest "$test_image" "$git_volume" /git)"
+    repo_before="$(volume_tree_digest "$test_image" "$repo_volume" /repo)"
+    docker stop --time 60 "$runtime_name" >/dev/null
+    cleanup_runtime
+    docker run --rm --network none --user 0 --mount "type=volume,src=$state_volume,dst=/state" \
+      --entrypoint /bin/sh "$test_image" -ec 'rm -f /state/state.db /state/state.db-wal /state/state.db-shm'
+    if fvol5_output="$(run_daemon_once "$test_image" ci-wp4a2-vol5b 2>&1)"; then
+      echo 'F-VOL5(b) expected complete-volume DB loss refusal' >&2
+      exit 1
+    fi
+    [[ "$fvol5_output" == *'初始化已完成但 state.db 不存在'* && "$fvol5_output" == *'restore-backup'* ]] || {
+      printf '%s\n' "$fvol5_output" >&2
+      echo 'F-VOL5(b) refusal omitted the restore-backup recovery instruction' >&2
+      exit 1
+    }
+    [[ "$(volume_tree_digest "$test_image" "$claim_volume" /claim)" == "$claim_before" ]] || {
+      echo 'F-VOL5(b) refusal changed /claim bytes' >&2
+      exit 1
+    }
+    [[ "$(volume_tree_digest "$test_image" "$git_volume" /git)" == "$git_before" ]] || {
+      echo 'F-VOL5(b) refusal changed /git bytes' >&2
+      exit 1
+    }
+    [[ "$(volume_tree_digest "$test_image" "$repo_volume" /repo)" == "$repo_before" ]] || {
+      echo 'F-VOL5(b) refusal changed the repository bytes' >&2
+      exit 1
+    }
+    mark_passed 'F-VOL5(b)'
+    cleanup_runtime
+  fi
 else
   mark_deferred 'F-VOL1, F-VOL3, F-VOL4, F-VOL5, F-INIT3 complete topology' WP4a-2
 fi
@@ -1464,6 +1550,12 @@ assert uid in lease_uids, (uid, lease_uids)
 assert cmdline, f'/proc/{pid}/cmdline is empty'
 print(f'leased UID {uid}: stat/status/cmdline readable')
 PY
+  launch_ref="$(launched_job_ref "$runtime_name" wp4a1-init2)"
+  [[ -n "$launch_ref" ]] || { echo 'F-C8B3 launched job has no wrapper pid' >&2; exit 1; }
+  IFS='|' read -r _job_id _attempt wrapper_pid wrapper_start <<< "$launch_ref"
+  [[ -n "${WP4A2_PROCESS_PROBE:-}" ]] || { echo 'F-C8B3 process probe is unset' >&2; exit 1; }
+  docker cp "$WP4A2_PROCESS_PROBE" "$runtime_name:/tmp/wp4a2-process-probe"
+  docker exec -u 0 "$runtime_name" /tmp/wp4a2-process-probe "$wrapper_pid" "$wrapper_start" alive
   mark_passed F-C8B3
 
   for restart in $(seq 1 10); do

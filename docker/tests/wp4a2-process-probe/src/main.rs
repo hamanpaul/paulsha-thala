@@ -8,8 +8,8 @@ use thala_domain::ids::JobId;
 
 fn main() {
     let arguments = std::env::args().collect::<Vec<_>>();
-    if arguments.len() != 3 {
-        eprintln!("usage: wp4a2-process-probe PID OLD_START_TIME");
+    if arguments.len() != 3 && arguments.len() != 4 {
+        eprintln!("usage: wp4a2-process-probe PID START_TIME [foreign|alive]");
         std::process::exit(2);
     }
     let pid = arguments[1]
@@ -38,9 +38,17 @@ fn main() {
     };
     let process_tree = thala_daemon::platform::unix::process_tree_port(BTreeMap::new());
     let outcome = thala_daemon::rediscover::inspect_runtime(&process_tree, &runtime);
-    if outcome != InspectOutcome::ForeignProcess {
-        eprintln!("expected ForeignProcess from production process probe, got {outcome:?}");
+    let expected = match arguments.get(3).map(String::as_str) {
+        None | Some("foreign") => InspectOutcome::ForeignProcess,
+        Some("alive") => InspectOutcome::Alive,
+        Some(other) => {
+            eprintln!("unknown probe expectation {other}");
+            std::process::exit(2);
+        }
+    };
+    if outcome != expected {
+        eprintln!("expected {expected:?} from production process probe, got {outcome:?}");
         std::process::exit(1);
     }
-    println!("F-C8C3 product process probe: {outcome:?}");
+    println!("product process probe: {outcome:?}");
 }

@@ -4255,7 +4255,8 @@ fn record_refresh_freshness_tx(
            last_ok_unix = CASE WHEN excluded.last_error IS NULL
                                THEN excluded.last_started_unix
                                ELSE refresh_freshness.last_ok_unix END,
-           last_error = excluded.last_error",
+           last_error = excluded.last_error
+         WHERE excluded.last_started_unix >= COALESCE(refresh_freshness.last_started_unix, 0)",
         params![kind, now_unix, error],
     )?;
     Ok(())

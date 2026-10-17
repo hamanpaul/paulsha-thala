@@ -160,6 +160,397 @@ mod lifecycle {
         }
     }
     #[test]
+    fn c8_d3_release_switch_pauses_git_effects_rollback_converges() {
+        use thala_domain::candidate::{CandidateIdentity, Surface};
+        use thala_domain::decision::{Decision, DecisionKind, FinalApproval};
+        use thala_domain::evidence::{EvidenceProducer, EvidenceSubject};
+        use thala_domain::git_operation::{ExpectedResult, GitOperation, GitOperationKind};
+        use thala_domain::ids::{
+            AcceptanceCriterionId, ClaimId, DecisionId, EvidenceId, OperationId,
+        };
+        use thala_domain::ports::GitOperationPort;
+        use thala_domain::ship_candidate::{MergeStrategy, ShipCandidate, TargetTip};
+        use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
+        use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
+
+        let mut f = Fixture::new();
+        let mut git = thala_git::fixture::RepoFixture::init(false);
+        let target = git.cli.resolve_ref("refs/heads/main").unwrap().unwrap();
+        let source = git.commit_file("release.txt", b"release fixture\n", "candidate");
+        git.branch("source", &source);
+        git.branch("main", &target);
+        let identity = git
+            .cli
+            .candidate_identity_of(&ClaimId::from("wp11"), &source, &target)
+            .unwrap();
+        let mut facts = ClaimFactsBuilder::new("wp11")
+            .accepted_candidate_identity(identity)
+            .queue_position(0, &[])
+            .build();
+        facts.merge_queue.current_tip = target.clone();
+        facts
+            .gate_sources
+            .values_mut()
+            .for_each(|tip| *tip = target.clone());
+        let tip = TargetTip {
+            repo: facts.claim.repo.clone(),
+            branch: facts.claim.target_branch.clone(),
+            commit: target.clone(),
+        };
+        facts.snapshots.insert(
+            SnapshotKind::GitTargetTip,
+            Snapshot::new(
+                SnapshotKind::GitTargetTip,
+                Seq(100),
+                SnapshotBody::GitTargetTip(tip.clone()),
+            )
+            .unwrap(),
+        );
+        let (tree, conflict) = git
+            .cli
+            .form_ship_candidate_preview_with_conflicts(&source, &target)
+            .unwrap();
+        let ship = ShipCandidate::new(
+            facts.claim.id.clone(),
+            facts.candidates[0].id.clone(),
+            tip.clone(),
+            MergeStrategy::MergeCommit,
+            tree.clone(),
+            conflict,
+            Seq(101),
+        );
+        let mut form = GitOperation {
+            id: OperationId::from("wp11-form"),
+            claim: facts.claim.id.clone(),
+            kind: GitOperationKind::FormShipCandidate,
+            expected_source: Some(source),
+            expected_target: Some(tip),
+            strategy: Some(ship.strategy),
+            expected_result: Some(ExpectedResult::ResultTree(tree)),
+            ship_candidate: Some(ship.id.clone()),
+            candidate: Some(ship.source.clone()),
+            child_candidate: None,
+            requested_seq: Seq(101),
+            result: None,
+        };
+        form.result = Some(git.cli.execute(&form).unwrap());
+        facts.git_operations.push(form);
+        let mut evidence = facts.evidence[0].clone();
+        evidence.id = EvidenceId::from("wp11-integration");
+        evidence.subject = EvidenceSubject::ShipCandidate(ship.id.clone());
+        evidence.producer = EvidenceProducer::Gate {
+            identity: facts
+                .gates
+                .iter()
+                .find(|gate| gate.evidence_surfaces.contains(&Surface::IntegrationTree))
+                .unwrap()
+                .identity(),
+        };
+        evidence.criteria = [AcceptanceCriterionId::from("AC-3")].into();
+        evidence.required_surfaces = ship
+            .surfaces(&facts.candidates[0], facts.spec.content_digest())
+            .surfaces;
+        evidence.origin.job = "wp11-integration-job".into();
+        facts.evidence.push(evidence);
+        let CandidateIdentity::Git { work_diff, .. } = &facts.candidates[0].identity else {
+            unreachable!()
+        };
+        facts.decisions.push(Decision {
+            id: DecisionId::from("wp11-approval"),
+            claim: Some(facts.claim.id.clone()),
+            seq: Seq(102),
+            kind: DecisionKind::FinalApproval(FinalApproval {
+                work_diff: work_diff.clone(),
+                spec_version: facts.spec.version,
+                source_candidate: facts.candidates[0].id.clone(),
+                ship_candidate_id: Some(ship.id.clone()),
+            }),
+        });
+        facts.ship_candidates.push(ship.clone());
+        let ready = thala_domain::next_step::derive_next_step(
+            &facts,
+            &git.cli,
+            &thala_domain::ports::DeterministicFallback,
+        );
+        assert!(
+            matches!(&ready, thala_domain::next_step::Derivation::Continue(step)
+            if step.actions().iter().any(|action| matches!(action,
+                thala_domain::next_step::NextAction::GitOperation(
+                    thala_domain::next_step::GitOperationIntent::Merge(_))))),
+            "fixture must already derive Merge before promotion: {ready:?}"
+        );
+        write_claim_facts_fixture(f.connection.as_ref().unwrap(), &facts).unwrap();
+        assert!(!thala_store::facts::load_claim_facts(
+            f.connection.as_ref().unwrap(),
+            &facts.claim.id
+        )
+        .unwrap()
+        .git_operations
+        .iter()
+        .any(|operation| operation.kind == GitOperationKind::Merge));
+        let reference = format!("refs/thala/ship/{}/{}", facts.claim.id, ship.id);
+        let planned = git.cli.resolve_ref(&reference).unwrap().unwrap();
+        f.config.repo_dir = git.dir.path().to_string_lossy().into_owned();
+        f.config.repo_id = facts.claim.repo.to_string();
+        let runtime = super::common::TestRuntime::new().unwrap();
+        let isolated = super::common::daemon_config(&runtime).unwrap();
+        f.config.inherited_env = isolated.inherited_env;
+        let cas_log = f.root.path().join("merge-cas.log");
+        let git_wrapper = f.root.path().join("trace-git");
+        let quote = |value: &str| format!("'{}'", value.replace('\'', "'\\''"));
+        fs::write(&git_wrapper, format!("#!/bin/sh\ncase \"$*\" in *'update-ref --no-deref refs/heads/main '*) printf '%s\\n' \"$*\" >> {};; esac\nexec {} \"$@\"\n", quote(cas_log.to_str().unwrap()), quote(&isolated.toolchain_executables["git"]))).unwrap();
+        fs::set_permissions(&git_wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+        f.config.inherited_env.insert(
+            "THALA_GIT_BIN".into(),
+            git_wrapper.to_string_lossy().into_owned(),
+        );
+        f.config.release_health_secs = 30;
+        fs::write(&f.path, serde_json::to_vec(&f.config).unwrap()).unwrap();
+        let old = f.install("loop5");
+        f.seed(&old);
+        let new = f.install("loop6");
+        thala_store::write::set_dispatch_gate(
+            f.connection.as_ref().unwrap(),
+            DispatchGateReason::Drain,
+            "operator",
+            "release",
+            true,
+        )
+        .unwrap();
+        f.request(&new);
+        let switched = f.drive(PromotionStateKind::Switched);
+        let start = Instant::now();
+        while !f.root.path().join("core-tick.json").exists() {
+            assert!(
+                f.child.as_mut().unwrap().try_wait().unwrap().is_none(),
+                "migrated Core exited"
+            );
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "migrated Core did not tick"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let connection = f.connection.as_ref().unwrap();
+        assert_eq!(
+            connection
+                .pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
+                .unwrap(),
+            6
+        );
+        assert_eq!(
+            git.cli.resolve_ref("refs/heads/main").unwrap(),
+            Some(target.clone())
+        );
+        assert_eq!(
+            git.cli.resolve_ref(&reference).unwrap(),
+            Some(planned.clone())
+        );
+        assert_eq!(
+            connection
+                .query_row("SELECT count(*) FROM merge_intents", [], |r| r
+                    .get::<_, u32>(0))
+                .unwrap(),
+            0
+        );
+        assert!(
+            !cas_log.exists(),
+            "execute(Merge) must not reach CAS during ReleaseSwitch"
+        );
+        assert!(thala_store::facts::load_ship_refs(connection, false)
+            .unwrap()
+            .iter()
+            .all(|reference| reference.recycled_seq.is_none()));
+        {
+            use thala_daemon::config::ForgeAccessRecord;
+            use thala_daemon::github::{ForgeError, ForgeFetchRecord, ForgePort};
+            use thala_domain::forge::{ForgeObjectKey, ForgeRefreshIntent, ForgeRefreshReason};
+            struct NoForge;
+            impl ForgePort for NoForge {
+                fn fetch(
+                    &self,
+                    _: &ForgeObjectKey,
+                    _: Option<&str>,
+                ) -> Result<ForgeFetchRecord, ForgeError> {
+                    panic!("ReleaseSwitch allowed a forge call");
+                }
+            }
+            thala_store::write::request_forge_refresh(
+                connection,
+                &ForgeRefreshIntent {
+                    key: ForgeObjectKey("pr:fixture/repo#1".into()),
+                    reason: ForgeRefreshReason::Manual,
+                    claim: None,
+                    requested_seq: Seq(0),
+                },
+            )
+            .unwrap();
+            thala_daemon::github::service_pending(
+                connection,
+                &ForgeAccessRecord {
+                    repo_slug: "fixture/repo".into(),
+                    token_file: "fixture-token".into(),
+                    hourly_request_limit: 10,
+                    periodic_secs: 60,
+                },
+                1,
+                &NoForge,
+            )
+            .unwrap();
+            assert_eq!(
+                thala_store::facts::load_forge_refresh_requests(connection, true)
+                    .unwrap()
+                    .len(),
+                1,
+                "forge request must remain pending"
+            );
+        }
+        assert!(
+            !thala_store::facts::load_claim_facts(connection, &facts.claim.id)
+                .unwrap()
+                .git_operations
+                .iter()
+                .any(|operation| operation.kind == GitOperationKind::Merge)
+        );
+        // No supervisor health samples were accepted. Expire its deadline to exercise the
+        // actual rollback/restore path while the schema-6 Core is ticking behind the gate.
+        std::thread::sleep(Duration::from_secs(1));
+        f.config.release_health_secs = 1;
+        let rolled_back = f.drive(PromotionStateKind::RolledBack);
+        assert_eq!(rolled_back.id, switched.id);
+        assert_eq!(
+            f.connection
+                .as_ref()
+                .unwrap()
+                .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+                .unwrap(),
+            5
+        );
+        let start = Instant::now();
+        loop {
+            let current = thala_store::facts::load_claim_facts(
+                f.connection.as_ref().unwrap(),
+                &facts.claim.id,
+            )
+            .unwrap();
+            if current.claim.closure.is_some() {
+                assert!(matches!(
+                    current.claim.closure,
+                    Some(thala_domain::closure::Closure::Done(_))
+                ));
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(15),
+                "rollback Core did not finish: {current:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            git.cli.resolve_ref("refs/heads/main").unwrap(),
+            Some(planned)
+        );
+        assert_eq!(
+            fs::read_to_string(cas_log).unwrap().lines().count(),
+            1,
+            "execute(Merge) must issue exactly one CAS after rollback"
+        );
+        let connection = f.connection.as_ref().unwrap();
+        assert_eq!(
+            connection
+                .query_row("SELECT count(*) FROM merge_intents", [], |r| r
+                    .get::<_, u32>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            connection
+                .query_row(
+                    "SELECT count(*) FROM git_operations WHERE kind='merge'",
+                    [],
+                    |r| r.get::<_, u32>(0)
+                )
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            connection
+                .query_row("SELECT count(*) FROM merge_queue", [], |r| r
+                    .get::<_, u32>(0))
+                .unwrap(),
+            0,
+            "HeadMerged removes the single queue entry"
+        );
+    }
+
+    #[test]
+    fn c8_d3_registered_migration_real_core_reopens_committed_schema() {
+        let mut f = Fixture::new();
+        let runtime = super::common::TestRuntime::new().unwrap();
+        let isolated = super::common::daemon_config(&runtime).unwrap();
+        f.config.repo_dir = isolated.repo_dir;
+        f.config.inherited_env = isolated.inherited_env;
+        f.config.release_health_secs = 30;
+        fs::write(&f.path, serde_json::to_vec(&f.config).unwrap()).unwrap();
+        let old = f.install("healthy5");
+        f.seed(&old);
+        let new = f.install("healthy6");
+        thala_store::write::set_dispatch_gate(
+            f.connection.as_ref().unwrap(),
+            DispatchGateReason::Drain,
+            "operator",
+            "release",
+            true,
+        )
+        .unwrap();
+        f.request(&new);
+        f.drive(PromotionStateKind::Healthy);
+        let mut fixture_core = f.child.take().unwrap();
+        fixture_core.kill().unwrap();
+        fixture_core.wait().unwrap();
+        let version: u32 = f
+            .connection
+            .as_ref()
+            .unwrap()
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 6, "the promotion committed the fixture migration");
+        for name in ["core-runtime.json", "core-tick.json"] {
+            fs::remove_file(f.root.path().join(name)).unwrap();
+        }
+        let log = f.root.path().join("real-core-stderr.log");
+        f.child = Some(
+            Command::new(env!("CARGO_BIN_EXE_thala-core"))
+                .env_clear()
+                .envs(&f.config.inherited_env)
+                .arg("--config")
+                .arg(&f.path)
+                .args([
+                    "--isolation",
+                    "same_uid_opt_in",
+                    "--runtime-instance",
+                    "fixture-runtime",
+                ])
+                .stderr(fs::File::create(&log).unwrap())
+                .spawn()
+                .unwrap(),
+        );
+        let start = Instant::now();
+        while !f.root.path().join("core-tick.json").exists() {
+            assert!(
+                f.child.as_mut().unwrap().try_wait().unwrap().is_none(),
+                "real Core rejected committed schema 6: {}",
+                fs::read_to_string(&log).unwrap()
+            );
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "real Core did not tick"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
     fn c8_d3_committed_migration_unhealthy_core_restores_backup_bytes() {
         let mut f = Fixture::new();
         let old = f.install("healthy5");

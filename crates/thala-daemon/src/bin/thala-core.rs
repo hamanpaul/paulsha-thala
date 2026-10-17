@@ -10,6 +10,18 @@ fn main() -> ExitCode {
         print_build_info();
         return ExitCode::SUCCESS;
     }
+    if let Err(error) = std::env::current_exe().and_then(thala_daemon::release::set_executable) {
+        eprintln!("thala-core failed: {error}");
+        return ExitCode::FAILURE;
+    }
+    #[cfg(feature = "test-support")]
+    if let Err(error) = thala_daemon::release::arm_pause(
+        std::env::var("THALA_TEST_RELEASE_PAUSE").ok(),
+        std::env::var_os("THALA_TEST_RELEASE_PAUSE_DIR").map(PathBuf::from),
+    ) {
+        eprintln!("thala-core failed: {error}");
+        return ExitCode::FAILURE;
+    }
     if std::env::args().nth(1).as_deref() == Some("--release-manifest") {
         return match thala_daemon::release::executable_manifest()
             .and_then(|manifest| serde_json::to_string(&manifest).map_err(std::io::Error::other))

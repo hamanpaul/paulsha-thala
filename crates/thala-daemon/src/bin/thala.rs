@@ -1,6 +1,14 @@
 use std::collections::BTreeMap;
 
 fn main() {
+    #[cfg(feature = "test-support")]
+    if let Err(error) = thala_daemon::release::arm_pause(
+        std::env::var("THALA_TEST_RELEASE_PAUSE").ok(),
+        std::env::var_os("THALA_TEST_RELEASE_PAUSE_DIR").map(std::path::PathBuf::from),
+    ) {
+        eprintln!("{error}");
+        std::process::exit(2);
+    }
     let mut arguments = std::env::args_os().skip(1);
     let first_argument = arguments.next();
     if first_argument.as_deref() == Some(std::ffi::OsStr::new("--build-info")) {

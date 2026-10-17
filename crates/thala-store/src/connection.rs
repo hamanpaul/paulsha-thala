@@ -203,8 +203,34 @@ pub fn open_for_migration(
     guard: Option<&str>,
     seed: Option<&dyn Fn(&rusqlite::Transaction<'_>) -> Result<(), StoreError>>,
 ) -> Result<StoreConnectionReceipt, StoreError> {
+    open_migration(path, guard, seed, MIGRATIONS)
+}
+
+/// M4 release-fixture entry: registers schema 6 without changing the schema-5 initialization
+/// or migration contracts. The caller supplies the full release guard in the same transaction.
+#[cfg(feature = "test-support")]
+pub fn open_for_fixture_migration(
+    path: &Path,
+    guard: &str,
+    seed: &dyn Fn(&rusqlite::Transaction<'_>) -> Result<(), StoreError>,
+) -> Result<StoreConnectionReceipt, StoreError> {
+    open_migration(
+        path,
+        Some(guard),
+        Some(seed),
+        &crate::migrate::registered_migrations(),
+    )
+}
+
+#[allow(clippy::type_complexity)]
+fn open_migration(
+    path: &Path,
+    guard: Option<&str>,
+    seed: Option<&dyn Fn(&rusqlite::Transaction<'_>) -> Result<(), StoreError>>,
+    migrations: &[(u32, &str)],
+) -> Result<StoreConnectionReceipt, StoreError> {
     let maintenance_lock = lock_maintenance_shared(path)?;
-    let max_known = MIGRATIONS
+    let max_known = migrations
         .iter()
         .map(|(version, _)| *version)
         .max()
@@ -270,7 +296,7 @@ pub fn open_for_migration(
     };
 
     let mut connection = connection;
-    migrate_with(&mut connection, MIGRATIONS, Some(&guard_and_seed))?;
+    migrate_with(&mut connection, migrations, Some(&guard_and_seed))?;
     assert_foreign_keys_enabled(&connection)?;
     Ok(StoreConnectionReceipt {
         connection,

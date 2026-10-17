@@ -281,7 +281,7 @@ fn ensure_reopen_ready(
     config: &DaemonConfig,
     connection: &rusqlite::Connection,
 ) -> Result<(), CliError> {
-    if !crate::release::current_compatible() {
+    if !crate::release::current_compatible(config) {
         return Err(CliError::Rejected("現役 release 與目前 daemon 不相容"));
     }
     let current = thala_store::facts::load_runtime_instance(connection)

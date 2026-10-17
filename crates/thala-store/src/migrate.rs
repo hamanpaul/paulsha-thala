@@ -16,6 +16,20 @@ pub const MIGRATIONS: &[(u32, &str)] = &[
     (5, include_str!("../migrations/0005_m4.sql")),
 ];
 
+/// Migrations registered in this binary, including the M4 release fixture only in test-support.
+/// Ordinary initialization and legacy fixtures still use `MIGRATIONS` (schema 5); schema 6 is
+/// applied only by the guarded release migration entry.
+pub fn registered_migrations() -> Vec<(u32, &'static str)> {
+    #[cfg(feature = "test-support")]
+    let fixtures: &[(u32, &str)] = &[(
+        6,
+        "INSERT INTO schema_compat(version,min_reader,min_writer) VALUES (6,6,6);",
+    )];
+    #[cfg(not(feature = "test-support"))]
+    let fixtures: &[(u32, &str)] = &[];
+    MIGRATIONS.iter().chain(fixtures).copied().collect()
+}
+
 /// 套用 [`MIGRATIONS`] 到目前的版本。
 pub fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
     migrate_with(conn, MIGRATIONS, None)

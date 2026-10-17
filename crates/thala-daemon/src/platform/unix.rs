@@ -1164,6 +1164,169 @@ pub fn set_open_file_owner_and_mode(
     Ok(())
 }
 
+// Release syscalls stay behind safe platform entry points (M4 WP11 r3).
+#[cfg(target_os = "linux")]
+fn release_error(detail: impl std::fmt::Display) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, detail.to_string())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn open_release_source(root: &Path, source: &Path) -> io::Result<fs::File> {
+    use std::ffi::CString;
+    use std::fs::{File, OpenOptions};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let relative = source
+        .strip_prefix(root)
+        .map_err(|_| release_error("UnsafeSource: outside claim root"))?;
+    if relative
+        .components()
+        .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        || relative.as_os_str().is_empty()
+    {
+        return Err(release_error("UnsafeSource: invalid relative path"));
+    }
+    let root = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(root)?;
+    let name = CString::new(relative.as_os_str().as_bytes()).map_err(release_error)?;
+    #[repr(C)]
+    struct OpenHow {
+        flags: u64,
+        mode: u64,
+        resolve: u64,
+    }
+    let how = OpenHow {
+        flags: (libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK) as u64,
+        mode: 0,
+        resolve: 0x01 | 0x02 | 0x04 | 0x08,
+    };
+    // SAFETY: root is a live directory fd, name is NUL terminated, and OpenHow has Linux ABI layout.
+    let descriptor = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            root.as_raw_fd(),
+            name.as_ptr(),
+            &how,
+            std::mem::size_of::<OpenHow>(),
+        )
+    };
+    let file = if descriptor >= 0 {
+        // SAFETY: syscall returned a fresh owned file descriptor.
+        unsafe { File::from_raw_fd(descriptor as i32) }
+    } else {
+        let error = io::Error::last_os_error();
+        if !matches!(
+            error.raw_os_error(),
+            Some(libc::ENOSYS) | Some(libc::EINVAL)
+        ) {
+            return Err(release_error(format!("UnsafeSource: {error}")));
+        }
+        let device = root.metadata()?.dev();
+        let components = relative.components().collect::<Vec<_>>();
+        let mut directory = root;
+        let mut result = None;
+        for (index, component) in components.iter().enumerate() {
+            let name = CString::new(component.as_os_str().as_bytes()).map_err(release_error)?;
+            let flags = libc::O_RDONLY
+                | libc::O_CLOEXEC
+                | libc::O_NOFOLLOW
+                | libc::O_NONBLOCK
+                | if index + 1 < components.len() {
+                    libc::O_DIRECTORY
+                } else {
+                    0
+                };
+            // SAFETY: parent fd is live; O_NOFOLLOW rejects symlinks in every component.
+            let fd = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), flags) };
+            if fd < 0 {
+                return Err(release_error(format!(
+                    "UnsafeSource: {}",
+                    io::Error::last_os_error()
+                )));
+            }
+            // SAFETY: openat returned a fresh owned descriptor.
+            let next = unsafe { File::from_raw_fd(fd) };
+            if next.metadata()?.dev() != device {
+                return Err(release_error("UnsafeSource: crossed filesystem"));
+            }
+            if index + 1 == components.len() {
+                result = Some(next);
+            } else {
+                directory = next;
+            }
+        }
+        result.ok_or_else(|| release_error("UnsafeSource: empty path"))?
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.nlink() != 1 || metadata.len() > 512 * 1024 * 1024 {
+        return Err(release_error(
+            "UnsafeSource: not a single-link regular file <=512 MiB",
+        ));
+    }
+    Ok(file)
+}
+#[cfg(target_os = "linux")]
+pub(crate) fn configure_release_probe(command: &mut Command, uid: u32, gid: u32) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: only async-signal-safe syscalls are used between fork and exec. No allocations,
+    // locks or Rust runtime callbacks are performed in the child.
+    unsafe {
+        command.pre_exec(move || {
+            for (resource, limit) in [
+                (libc::RLIMIT_CPU, 5),
+                (libc::RLIMIT_AS, 1024 * 1024 * 1024),
+                (libc::RLIMIT_NPROC, 32),
+                (libc::RLIMIT_FSIZE, 1024 * 1024),
+            ] {
+                let limits = libc::rlimit {
+                    rlim_cur: limit,
+                    rlim_max: limit,
+                };
+                if libc::setrlimit(resource, &limits) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            if libc::setgroups(0, std::ptr::null()) != 0
+                || libc::setgid(gid) != 0
+                || libc::setuid(uid) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn release_probe_nonblocking(stdout: &std::process::ChildStdout) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: stdout owns a live descriptor; F_GETFL only reads its status flags.
+    let flags = unsafe { libc::fcntl(stdout.as_raw_fd(), libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the live descriptor's status flags are preserved except for O_NONBLOCK.
+    if unsafe { libc::fcntl(stdout.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn kill_release_process(pid: u32) -> io::Result<()> {
+    // SAFETY: kill has no pointer arguments. ESRCH means the process has already exited.
+    if unsafe { libc::kill(pid as i32, libc::SIGKILL) } != 0 {
+        let e = io::Error::last_os_error();
+        if e.raw_os_error() != Some(libc::ESRCH) {
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod process_entry_tests {
     use super::{

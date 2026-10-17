@@ -162,6 +162,14 @@ fn main() -> ExitCode {
         eprintln!("daemon error: {error}");
         return ExitCode::FAILURE;
     }
+    #[cfg(feature = "test-support")]
+    if let Err(error) = thala_daemon::release::arm_pause(
+        std::env::var("THALA_TEST_RELEASE_PAUSE").ok(),
+        std::env::var_os("THALA_TEST_RELEASE_PAUSE_DIR").map(PathBuf::from),
+    ) {
+        eprintln!("daemon error: {error}");
+        return ExitCode::FAILURE;
+    }
     let result = match std::env::args().nth(1).as_deref() {
         Some("job-wrapper") => run_wrapper_command(),
         _ => run_daemon(),

@@ -22,6 +22,37 @@ use thala_store::{facts, write};
 pub const DAEMON_PROTOCOL: u32 = 1;
 pub const MONITOR_WIRE: u32 = 2;
 
+static EXECUTABLE: OnceLock<PathBuf> = OnceLock::new();
+
+/// Bin main injects the executing path; library code never reads process environment.
+pub fn set_executable(path: PathBuf) -> io::Result<()> {
+    EXECUTABLE
+        .set(path)
+        .map_err(|_| invalid("release executable already initialized"))
+}
+
+fn executable() -> io::Result<&'static Path> {
+    EXECUTABLE
+        .get()
+        .map(PathBuf::as_path)
+        .ok_or_else(|| invalid("release executable must be injected by bin main"))
+}
+
+#[cfg(feature = "test-support")]
+static RELEASE_PAUSE: OnceLock<(String, PathBuf)> = OnceLock::new();
+
+/// Bin main supplies the optional test handshake, following the crash-point injection contract.
+#[cfg(feature = "test-support")]
+pub fn arm_pause(point: Option<String>, directory: Option<PathBuf>) -> io::Result<()> {
+    if let Some(point) = point {
+        let directory = directory.ok_or_else(|| invalid("release pause requires directory"))?;
+        RELEASE_PAUSE
+            .set((point, directory))
+            .map_err(|_| invalid("release pause already armed"))?;
+    }
+    Ok(())
+}
+
 fn invalid(detail: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, detail.into())
 }
@@ -471,13 +502,12 @@ pub fn restore_database(
 fn pause(_point: &str) -> io::Result<()> {
     #[cfg(feature = "test-support")]
     {
-        if std::env::var("THALA_TEST_RELEASE_PAUSE").ok().as_deref() == Some(_point) {
-            let directory = std::env::var_os("THALA_TEST_RELEASE_PAUSE_DIR")
-                .ok_or_else(|| invalid("release pause requires directory"))?;
-            let path = PathBuf::from(directory);
-            fs::write(path.join(format!("{_point}.reached")), b"reached")?;
-            while !path.join(format!("{_point}.continue")).exists() {
-                thread::sleep(Duration::from_millis(10));
+        if let Some((point, directory)) = RELEASE_PAUSE.get() {
+            if point == _point {
+                fs::write(directory.join(format!("{_point}.reached")), b"reached")?;
+                while !directory.join(format!("{_point}.continue")).exists() {
+                    thread::sleep(Duration::from_millis(10));
+                }
             }
         }
     }
@@ -485,103 +515,7 @@ fn pause(_point: &str) -> io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-#[allow(unsafe_code)]
-fn open_source(root: &Path, source: &Path) -> io::Result<File> {
-    use std::ffi::CString;
-    use std::os::fd::{AsRawFd, FromRawFd};
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    let relative = source
-        .strip_prefix(root)
-        .map_err(|_| invalid("UnsafeSource: outside claim root"))?;
-    if relative
-        .components()
-        .any(|c| !matches!(c, std::path::Component::Normal(_)))
-        || relative.as_os_str().is_empty()
-    {
-        return Err(invalid("UnsafeSource: invalid relative path"));
-    }
-    let root = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(root)?;
-    let name = CString::new(relative.as_os_str().as_bytes()).map_err(store)?;
-    #[repr(C)]
-    struct OpenHow {
-        flags: u64,
-        mode: u64,
-        resolve: u64,
-    }
-    let how = OpenHow {
-        flags: (libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK) as u64,
-        mode: 0,
-        resolve: 0x01 | 0x02 | 0x04 | 0x08,
-    };
-    // SAFETY: root is a live directory fd, name is NUL terminated, and OpenHow has Linux ABI layout.
-    let descriptor = unsafe {
-        libc::syscall(
-            libc::SYS_openat2,
-            root.as_raw_fd(),
-            name.as_ptr(),
-            &how,
-            std::mem::size_of::<OpenHow>(),
-        )
-    };
-    let file = if descriptor >= 0 {
-        // SAFETY: syscall returned a fresh owned file descriptor.
-        unsafe { File::from_raw_fd(descriptor as i32) }
-    } else {
-        let error = io::Error::last_os_error();
-        if !matches!(
-            error.raw_os_error(),
-            Some(libc::ENOSYS) | Some(libc::EINVAL)
-        ) {
-            return Err(invalid(format!("UnsafeSource: {error}")));
-        }
-        let device = root.metadata()?.dev();
-        let components = relative.components().collect::<Vec<_>>();
-        let mut directory = root;
-        let mut result = None;
-        for (index, component) in components.iter().enumerate() {
-            let name = CString::new(component.as_os_str().as_bytes()).map_err(store)?;
-            let flags = libc::O_RDONLY
-                | libc::O_CLOEXEC
-                | libc::O_NOFOLLOW
-                | libc::O_NONBLOCK
-                | if index + 1 < components.len() {
-                    libc::O_DIRECTORY
-                } else {
-                    0
-                };
-            // SAFETY: parent fd is live; O_NOFOLLOW rejects symlinks in every component.
-            let fd = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), flags) };
-            if fd < 0 {
-                return Err(invalid(format!(
-                    "UnsafeSource: {}",
-                    io::Error::last_os_error()
-                )));
-            }
-            // SAFETY: openat returned a fresh owned descriptor.
-            let next = unsafe { File::from_raw_fd(fd) };
-            if next.metadata()?.dev() != device {
-                return Err(invalid("UnsafeSource: crossed filesystem"));
-            }
-            if index + 1 == components.len() {
-                result = Some(next);
-            } else {
-                directory = next;
-            }
-        }
-        result.ok_or_else(|| invalid("UnsafeSource: empty path"))?
-    };
-    let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.nlink() != 1 || metadata.len() > 512 * 1024 * 1024 {
-        return Err(invalid(
-            "UnsafeSource: not a single-link regular file <=512 MiB",
-        ));
-    }
-    Ok(file)
-}
+use crate::platform::unix::open_release_source as open_source;
 #[cfg(not(target_os = "linux"))]
 fn open_source(_root: &Path, _source: &Path) -> io::Result<File> {
     Err(io::Error::new(
@@ -592,7 +526,7 @@ fn open_source(_root: &Path, _source: &Path) -> io::Result<File> {
 
 /// The manifest describes the executing binary, never a workspace or installed sibling.
 pub fn executable_manifest() -> io::Result<ReleaseManifestRecord> {
-    let digest = sha256(&std::env::current_exe()?)?;
+    let digest = sha256(executable()?)?;
     let source_tree = option_env!("THALA_BUILD_SOURCE_TREE")
         .filter(|s| *s != "unknown")
         .map(|tree| {
@@ -607,7 +541,9 @@ pub fn executable_manifest() -> io::Result<ReleaseManifestRecord> {
         release: ReleaseId(digest.to_string()[..16].to_owned()),
         source_tree,
         binary_sha256: digest,
-        schema_version: thala_store::migrate::MIGRATIONS.last().map_or(0, |m| m.0),
+        schema_version: thala_store::migrate::registered_migrations()
+            .last()
+            .map_or(0, |m| m.0),
         daemon_protocol: DAEMON_PROTOCOL,
         monitor_wire: MONITOR_WIRE,
         envelope_format: 1,
@@ -682,9 +618,7 @@ fn reap_probe(_uid: u32) -> io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-#[allow(unsafe_code)]
 fn probe(config: &DaemonConfig, binary: &Path, request: Seq) -> io::Result<ReleaseManifestRecord> {
-    use std::os::unix::process::CommandExt;
     let (uid, gid) = config
         .release_probe_uid
         .ok_or_else(|| invalid("Probe: release_probe_uid required"))?;
@@ -726,44 +660,16 @@ fn probe(config: &DaemonConfig, binary: &Path, request: Seq) -> io::Result<Relea
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        // SAFETY: only async-signal-safe syscalls are used between fork and exec. No allocations,
-        // locks or Rust runtime callbacks are performed in the child.
-        unsafe {
-            command.pre_exec(move || {
-                for (resource, limit) in [
-                    (libc::RLIMIT_CPU, 5),
-                    (libc::RLIMIT_AS, 1024 * 1024 * 1024),
-                    (libc::RLIMIT_NPROC, 32),
-                    (libc::RLIMIT_FSIZE, 1024 * 1024),
-                ] {
-                    let limits = libc::rlimit {
-                        rlim_cur: limit,
-                        rlim_max: limit,
-                    };
-                    if libc::setrlimit(resource, &limits) != 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                }
-                if libc::setgroups(0, std::ptr::null()) != 0
-                    || libc::setgid(gid) != 0
-                    || libc::setuid(uid) != 0
-                {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        crate::platform::unix::configure_release_probe(&mut command, uid, gid);
         let mut child = command.spawn()?;
         let mut stdout = child
             .stdout
             .take()
             .ok_or_else(|| invalid("Probe: stdout missing"))?;
-        use std::os::fd::AsRawFd;
-        // SAFETY: stdout's owned fd is live; F_SETFL only changes descriptor flags.
-        if unsafe { libc::fcntl(stdout.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
+        if let Err(error) = crate::platform::unix::release_probe_nonblocking(&stdout) {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(io::Error::last_os_error());
+            return Err(error);
         }
         let start = Instant::now();
         let timeout = Duration::from_secs(config.release_probe_timeout_secs.min(10));
@@ -1300,30 +1206,18 @@ pub fn process_requests(connection: &Connection, config: &DaemonConfig) -> io::R
     Ok(())
 }
 
-pub fn current_compatible() -> bool {
-    let args = std::env::args().collect::<Vec<_>>();
-    let path = args
-        .windows(2)
-        .find(|p| p[0] == "--config")
-        .map(|p| PathBuf::from(&p[1]))
-        .or_else(|| std::env::var_os("THALA_CONFIG").map(PathBuf::from));
-    let Some(path) = path else {
-        return true;
-    };
-    let Ok(config) = crate::config::load_config(path) else {
-        return false;
-    };
+pub fn current_compatible(config: &DaemonConfig) -> bool {
     if config.deployment == DeploymentKind::Local {
         return true;
     }
     let check = (|| {
         let connection = thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
             .map_err(store)?;
-        let id = current(&config)?.ok_or_else(|| invalid("no current release"))?;
+        let id = current(config)?.ok_or_else(|| invalid("no current release"))?;
         Ok::<_, io::Error>(
             release_compat(
-                &manifest(&config, &id)?,
-                &runtime_facts(&connection, &config)?,
+                &manifest(config, &id)?,
+                &runtime_facts(&connection, config)?,
             ) == ReleaseCompatVerdict::HotSwitch,
         )
     })();
@@ -1332,7 +1226,7 @@ pub fn current_compatible() -> bool {
 
 pub fn core_build() -> io::Result<Option<BuildId>> {
     // The manifest is supplied by the daemon only for managed releases. Local keeps M3 identity.
-    let path = std::env::current_exe()?
+    let path = executable()?
         .parent()
         .ok_or_else(|| invalid("Core executable parent missing"))?
         .join("manifest.json");
@@ -1340,7 +1234,7 @@ pub fn core_build() -> io::Result<Option<BuildId>> {
         return Ok(None);
     }
     let m: ReleaseManifestRecord = serde_json::from_slice(&fs::read(path)?).map_err(store)?;
-    if sha256(&std::env::current_exe()?)? != m.binary_sha256 {
+    if sha256(executable()?)? != m.binary_sha256 {
         return Err(invalid("Core build identity digest mismatch"));
     }
     Ok(m.source_tree)
@@ -1460,17 +1354,7 @@ fn core_lock_free(config: &DaemonConfig) -> io::Result<bool> {
     }
 }
 #[cfg(target_os = "linux")]
-#[allow(unsafe_code)]
-fn kill_pid(pid: u32) -> io::Result<()> {
-    // SAFETY: kill has no pointer arguments. ESRCH means the process has already exited.
-    if unsafe { libc::kill(pid as i32, libc::SIGKILL) } != 0 {
-        let e = io::Error::last_os_error();
-        if e.raw_os_error() != Some(libc::ESRCH) {
-            return Err(e);
-        }
-    }
-    Ok(())
-}
+use crate::platform::unix::kill_release_process as kill_pid;
 fn stop_core(config: &DaemonConfig, core: &mut Option<Child>) -> io::Result<()> {
     let owned = match core.as_mut() {
         Some(child) => {
@@ -1876,12 +1760,7 @@ pub fn tick(
 }
 
 pub fn daemon_schema_range() -> SchemaRangeRecord {
-    let mut range = crate::cli::current_schema_range();
-    if cfg!(feature = "test-support") {
-        range.readable_max = 6;
-        range.writable_max = 6;
-    }
-    range
+    crate::cli::current_schema_range()
 }
 fn validate_restored_owner(config: &DaemonConfig) -> io::Result<()> {
     #[cfg(target_os = "linux")]
@@ -2000,44 +1879,30 @@ pub fn allow_migration(config: &DaemonConfig, id: &str) -> io::Result<()> {
     migration_guard(&connection, config, id).map_err(store)?;
     drop(connection);
     #[cfg(feature = "test-support")]
+    let mode = fixture_mode()?;
+    let seed = |tx: &rusqlite::Transaction<'_>| {
+        migration_guard(tx, config, id)?;
+        #[cfg(feature = "test-support")]
+        if mode.as_deref() == Some("fail6") {
+            return Err(StoreError::InvalidData("fixture migration failure".into()));
+        }
+        Ok(())
+    };
+    #[cfg(feature = "test-support")]
     if manifest.schema_version == 6 {
-        let mut connection = thala_store::connection::open_checked(
-            database,
-            &crate::cli::current_schema_range(),
-            true,
-        )
-        .map_err(store)?;
-        let mut migrations = thala_store::migrate::MIGRATIONS.to_vec();
-        migrations.push((6,"INSERT INTO schema_compat(version,min_reader,min_writer) VALUES (6,6,6); PRAGMA user_version=6;"));
-        let mode = fixture_mode()?;
-        thala_store::migrate::migrate_with(
-            &mut connection,
-            &migrations,
-            Some(&|tx| {
-                migration_guard(tx, config, id)?;
-                if mode.as_deref() == Some("fail6") {
-                    return Err(StoreError::InvalidData("fixture migration failure".into()));
-                }
-                Ok(())
-            }),
-        )
-        .map_err(store)?;
+        thala_store::connection::open_for_fixture_migration(database, id, &seed).map_err(store)?;
         pause("migration_committed")?;
         return Ok(());
     }
-    thala_store::connection::open_for_migration(
-        database,
-        Some(id),
-        Some(&|tx| migration_guard(tx, config, id)),
-    )
-    .map_err(store)?;
+    thala_store::connection::open_for_migration(database, Some(id), Some(&seed)).map_err(store)?;
+    pause("migration_committed")?;
     Ok(())
 }
 
 #[cfg(feature = "test-support")]
 fn fixture_mode() -> io::Result<Option<String>> {
     use std::io::{Seek, SeekFrom};
-    let mut file = File::open(std::env::current_exe()?)?;
+    let mut file = File::open(executable()?)?;
     let size = file.metadata()?.len();
     file.seek(SeekFrom::Start(size.saturating_sub(128)))?;
     let mut tail = String::new();
@@ -2063,6 +1928,8 @@ pub fn write_fixture_release(source: &Path, destination: &Path, fixture: &str) -
             | "idle6"
             | "crash6"
             | "fail6"
+            | "loop5"
+            | "loop6"
     ) {
         return Err(invalid("unknown release fixture"));
     }
@@ -2078,6 +1945,10 @@ pub fn run_fixture(config: &DaemonConfig, instance: &str) -> io::Result<bool> {
     let Some(fixture) = fixture_mode()? else {
         return Ok(false);
     };
+    if fixture.starts_with("loop") {
+        // These releases use the actual Core loop, including execute(Merge) and HeadMerged.
+        return Ok(false);
+    }
     if fixture.starts_with("crash") {
         return Err(invalid("fixture Core crash"));
     }

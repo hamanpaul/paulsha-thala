@@ -1586,11 +1586,14 @@ fn open_checked_state(config: &DaemonConfig) -> Result<StoreConnectionReceipt, C
 }
 
 pub fn current_schema_range() -> thala_domain::release::SchemaRangeRecord {
+    let latest = thala_store::migrate::registered_migrations()
+        .last()
+        .map_or(0, |migration| migration.0);
     thala_domain::release::SchemaRangeRecord {
         readable_min: 5,
-        readable_max: 5,
+        readable_max: latest,
         writable_min: 5,
-        writable_max: 5,
+        writable_max: latest,
         migrates_to: None,
     }
 }
@@ -1700,7 +1703,10 @@ mod wp13_render_tests {
 
     #[test]
     fn s17c_10_current_schema_range_tracks_latest_migration() {
-        let latest = thala_store::migrate::MIGRATIONS.last().unwrap().0;
+        let latest = thala_store::migrate::registered_migrations()
+            .last()
+            .unwrap()
+            .0;
         let range = current_schema_range();
         assert_eq!(range.readable_max, latest);
         assert_eq!(range.writable_max, latest);

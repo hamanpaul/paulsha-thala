@@ -85,3 +85,7 @@ docker run --rm --network none --read-only --user 23003:23003 \
       "$executable" "$test_name" --exact --test-threads=1
     done
   '
+
+# The WP4a-2 driver supplies the candidate process-port probe and enables WP8_READY=1.
+# This is part of WP8 acceptance: F-VOL5(b), F-INIT2, F-C8B3 and F-IMG10 must actually run.
+bash "$repo_root/docker/tests/wp4a2.sh" "$release_image" "$test_image"

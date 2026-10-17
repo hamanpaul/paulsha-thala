@@ -35,6 +35,10 @@ cleanup_runtime() {
 }
 
 cleanup() {
+  local status=$?
+  if (( status != 0 )) && [[ -n "$active_container" ]]; then
+    dump_runtime_diagnostics "$active_container" || true
+  fi
   stop_docker_api_listener
   cleanup_runtime
   if ((${#volumes[@]})); then docker volume rm "${volumes[@]}" >/dev/null 2>&1 || true; fi
@@ -437,6 +441,62 @@ launched_job_ref() {
 db=sqlite3.connect("/state/state.db", timeout=5)
 row=db.execute("SELECT job_id,attempt,pid,process_start_time FROM jobs WHERE claim_id=? AND is_current=1 AND state=\"launched\" AND launch_pending_seq IS NOT NULL AND runtime_instance_id IS NOT NULL AND pid IS NOT NULL AND process_start_time IS NOT NULL ORDER BY created_seq DESC LIMIT 1", (sys.argv[1],)).fetchone()
 if row: print("|".join(map(str,row)))' "$claim" 2>/dev/null || true
+}
+
+collected_job_ref() {
+  local name="$1" claim="$2"
+  # Core may have made the next job current before this host polls again. Acceptance
+  # concerns a durable, actually launched attempt, including §8.1's collection gate.
+  docker exec -u 0 "$name" python3 -c 'import sqlite3,sys
+db=sqlite3.connect("file:/state/state.db?mode=ro", uri=True, timeout=5)
+row=db.execute("""SELECT j.job_id,j.attempt FROM jobs j
+JOIN uid_leases l ON l.job_id=j.job_id AND l.attempt=j.attempt
+JOIN process_tree_exits e ON e.job_id=j.job_id AND e.attempt=j.attempt
+WHERE j.claim_id=? AND j.terminal_collected=1 AND l.processes_cleared_seq IS NOT NULL
+AND j.pid IS NOT NULL AND j.process_start_time IS NOT NULL AND j.runtime_instance_id IS NOT NULL
+ORDER BY j.created_seq LIMIT 1""", (sys.argv[1],)).fetchone()
+if row: print(f"{row[0]}|{row[1]}")' "$claim"
+}
+
+dump_runtime_diagnostics() {
+  local name="$1"
+  echo "container acceptance failure: $name" >&2
+  docker logs "$name" >&2 || true
+  docker exec -i -u 0 "$name" python3 - <<'PY' >&2 || true
+import json
+import pathlib
+import sqlite3
+
+try:
+    db = sqlite3.connect('file:/state/state.db?mode=ro', uri=True, timeout=5)
+    db.row_factory = sqlite3.Row
+    queries = {
+        'jobs': 'SELECT job_id,attempt,claim_id,stage_id,persona,state,is_current,terminal_collected,launch_pending_seq,pid,process_start_time,runtime_instance_id FROM jobs ORDER BY created_seq',
+        'uid_leases': 'SELECT * FROM uid_leases ORDER BY leased_seq',
+        'process_tree_exits': 'SELECT * FROM process_tree_exits',
+        'job_results': 'SELECT job_id,attempt,outcome,failure_class,acceptance FROM job_results',
+        'launch_refusals': 'SELECT * FROM launch_refusals',
+        'dispatch_gates': 'SELECT * FROM dispatch_gates',
+    }
+    for table, query in queries.items():
+        try:
+            print(table + ': ' + json.dumps([dict(row) for row in db.execute(query)]))
+        except sqlite3.Error as error:
+            print(f'{table}: {error}')
+    config = json.loads(pathlib.Path('/etc/thala/daemon.json').read_text())
+    runtime_root = pathlib.Path(config['paths']['runtime_root'])
+    for row in db.execute('SELECT job_id,attempt FROM jobs'):
+        root = runtime_root / f'job-{row["job_id"]}@{row["attempt"]}'
+        print(str(root) + ': ' + json.dumps({name: (root / name).is_file()
+              for name in ('launch.json', 'runtime.json', 'terminal.json')}))
+except (OSError, ValueError, sqlite3.Error) as error:
+    print(f'runtime diagnostics: {error}')
+doctor = pathlib.Path('/state/daemon-doctor.json')
+try:
+    print('doctor: ' + doctor.read_text())
+except OSError as error:
+    print(f'doctor: {error}')
+PY
 }
 
 assert_live_launch_process() {
@@ -1347,16 +1407,14 @@ db.close()'
       --config /etc/thala/daemon.json refresh >/dev/null
     docker exec --user thala-core "$runtime_name" /opt/thala/bin/thala \
       --config /etc/thala/daemon.json submit --file /claim/wp4a1-fixtures/submit.json >/dev/null
-    collected=0
+    collected_ref=""
     for _ in $(seq 1 180); do
-      collected="$(docker exec -u 0 "$runtime_name" python3 -c 'import sqlite3
-db=sqlite3.connect("/state/state.db", timeout=5)
-row=db.execute("SELECT terminal_collected FROM jobs WHERE is_current=1 ORDER BY created_seq DESC LIMIT 1").fetchone()
-print(row[0] if row else 0)' 2>/dev/null || true)"
-      [[ "$collected" == 1 ]] && break
+      collected_ref="$(collected_job_ref "$runtime_name" wp4a1-init2 2>/dev/null || true)"
+      [[ -n "$collected_ref" ]] && break
       sleep 1
     done
-    [[ "$collected" == 1 ]] || { echo 'F-VOL5(b) job was not collected' >&2; exit 1; }
+    [[ -n "$collected_ref" ]] || { echo 'F-VOL5(b) job was not collected' >&2; exit 1; }
+    echo "F-VOL5(b) collected leased attempt with process exit and UID clearance: $collected_ref"
     docker stop --time 60 "$runtime_name" >/dev/null
     cleanup_runtime
     # Freeze the completed job artifacts before measuring the refusal baseline.
@@ -1374,6 +1432,8 @@ print(row[0] if row else 0)' 2>/dev/null || true)"
       echo 'F-VOL5(b) refusal omitted the restore-backup recovery instruction' >&2
       exit 1
     }
+    docker run --rm --network none --user 0 --mount "type=volume,src=$state_volume,dst=/state" \
+      --entrypoint /bin/sh "$test_image" -ec 'test ! -e /state/state.db && test ! -e /state/state.db-wal && test ! -e /state/state.db-shm'
     [[ "$(volume_tree_digest "$test_image" "$claim_volume" /claim)" == "$claim_before" ]] || {
       echo 'F-VOL5(b) refusal changed /claim bytes' >&2
       exit 1
@@ -2013,3 +2073,15 @@ mark_deferred 'M3 container reruns' WP14
 printf 'WP4a-1 deferred fixture summary: passed=%s deferred=%s\n' "${#passed[@]}" "${#deferred[@]}"
 printf 'passed: %s\n' "${passed[*]:-(none)}"
 printf 'deferred: %s\n' "${deferred[*]:-(none)}"
+
+# Once WP8 is enabled these four fixtures are mandatory. A future branch or readiness
+# regression must fail acceptance instead of quietly moving one back to DEFERRED.
+if [[ "${WP8_READY:-0}" == 1 ]]; then
+  for required in 'F-VOL5(b)' F-INIT2 F-C8B3 F-IMG10; do
+    found=0
+    for fixture in "${passed[@]}"; do
+      if [[ "$fixture" == "$required" ]]; then found=1; break; fi
+    done
+    (( found == 1 )) || { echo "WP8 required container fixture did not pass: $required" >&2; exit 1; }
+  done
+fi

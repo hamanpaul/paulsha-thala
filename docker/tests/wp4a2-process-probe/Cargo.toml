@@ -1,0 +1,11 @@
+[package]
+name = "wp4a2-process-probe"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+thala-daemon = { path = "../../../crates/thala-daemon" }
+thala-domain = { path = "../../../crates/thala-domain" }

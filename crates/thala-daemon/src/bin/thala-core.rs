@@ -3,6 +3,7 @@ use std::process::ExitCode;
 
 use thala_daemon::config::load_config;
 use thala_domain::job::JobIsolation;
+use thala_domain::release::VolumeSetKey;
 
 fn main() -> ExitCode {
     if std::env::args().nth(1).as_deref() == Some("--build-info") {
@@ -45,10 +46,22 @@ fn print_build_info() {
 }
 
 fn run() -> std::io::Result<()> {
-    let (config_path, isolation, runtime_instance_id) = parse_args()?;
+    let arguments = parse_args()?;
     arm_core_crash_point_from_environment();
     #[cfg(feature = "test-support")]
     arm_core_pause_from_environment()?;
+    let (config_path, isolation, runtime_instance_id) = match arguments {
+        CoreArguments::Init { config_path, key } => {
+            let config = load_config(config_path)?;
+            config.validate()?;
+            return thala_daemon::db::initialize(&config, &key);
+        }
+        CoreArguments::Run {
+            config_path,
+            isolation,
+            runtime_instance_id,
+        } => (config_path, isolation, runtime_instance_id),
+    };
     let config = load_config(config_path)?;
     #[cfg(feature = "test-support")]
     let config = {
@@ -111,29 +124,86 @@ fn parse_core_crash_point(name: &str) -> Option<thala_daemon::crash_point::Crash
         "core_candidate_accepted_before_ref_intent" => {
             Some(C::CoreCandidateAcceptedBeforeRefIntent)
         }
+        "core_init_before_commit" => Some(C::CoreInitBeforeCommit),
         _ => None,
     }
 }
 
-fn parse_args() -> std::io::Result<(PathBuf, String, String)> {
-    let mut args = std::env::args().skip(1);
+enum CoreArguments {
+    Init {
+        config_path: PathBuf,
+        key: VolumeSetKey,
+    },
+    Run {
+        config_path: PathBuf,
+        isolation: String,
+        runtime_instance_id: String,
+    },
+}
+
+fn parse_args() -> std::io::Result<CoreArguments> {
+    parse_args_from(
+        std::env::args().skip(1),
+        std::env::var_os("THALA_CONFIG").map(PathBuf::from),
+    )
+}
+
+fn parse_args_from(
+    arguments: impl IntoIterator<Item = String>,
+    config_from_environment: Option<PathBuf>,
+) -> std::io::Result<CoreArguments> {
+    let mut args = arguments.into_iter();
     let mut config = None;
     let mut isolation = None;
     let mut runtime_instance = None;
+    let mut initialize = false;
+    let mut volume_set_key = None;
     while let Some(argument) = args.next() {
-        let value = args
-            .next()
-            .ok_or_else(|| invalid_input(format!("missing value after {argument}")))?;
         match argument.as_str() {
-            "--config" => config = Some(PathBuf::from(value)),
-            "--isolation" => isolation = Some(value),
-            "--runtime-instance" => runtime_instance = Some(value),
+            "--init" => initialize = true,
+            "--config" | "--isolation" | "--runtime-instance" | "--volume-set-key" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| invalid_input(format!("missing value after {argument}")))?;
+                match argument.as_str() {
+                    "--config" => config = Some(PathBuf::from(value)),
+                    "--isolation" => isolation = Some(value),
+                    "--runtime-instance" => runtime_instance = Some(value),
+                    "--volume-set-key" => volume_set_key = Some(value),
+                    _ => unreachable!(),
+                }
+            }
             _ => return Err(invalid_input(format!("unknown argument {argument:?}"))),
         }
     }
     let config = config
-        .or_else(|| std::env::var_os("THALA_CONFIG").map(PathBuf::from))
+        .or(config_from_environment)
         .ok_or_else(|| invalid_input("--config or THALA_CONFIG is required"))?;
+    if initialize {
+        if isolation.is_some() || runtime_instance.is_some() {
+            return Err(invalid_input(
+                "--init cannot be combined with --isolation or --runtime-instance",
+            ));
+        }
+        let key = volume_set_key
+            .ok_or_else(|| invalid_input("--volume-set-key is required with --init"))?;
+        if key.len() != 32
+            || !key
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(invalid_input(
+                "--volume-set-key must be 32 lowercase hexadecimal characters",
+            ));
+        }
+        return Ok(CoreArguments::Init {
+            config_path: config,
+            key: VolumeSetKey(key),
+        });
+    }
+    if volume_set_key.is_some() {
+        return Err(invalid_input("--volume-set-key requires --init"));
+    }
     let isolation = isolation.ok_or_else(|| invalid_input("--isolation is required"))?;
     if !matches!(
         isolation.as_str(),
@@ -144,7 +214,11 @@ fn parse_args() -> std::io::Result<(PathBuf, String, String)> {
     let runtime_instance = runtime_instance
         .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| invalid_input("--runtime-instance is required"))?;
-    Ok((config, isolation, runtime_instance))
+    Ok(CoreArguments::Run {
+        config_path: config,
+        isolation,
+        runtime_instance_id: runtime_instance,
+    })
 }
 
 fn invalid_input(message: impl Into<String>) -> std::io::Error {
@@ -153,7 +227,8 @@ fn invalid_input(message: impl Into<String>) -> std::io::Error {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_core_crash_point;
+    use super::{parse_args_from, parse_core_crash_point, CoreArguments};
+    use std::path::Path;
     use thala_daemon::crash_point::CrashPoint;
 
     #[test]
@@ -166,5 +241,43 @@ mod tests {
             parse_core_crash_point("core_candidate_accepted_before_ref_intent"),
             Some(CrashPoint::CoreCandidateAcceptedBeforeRefIntent)
         );
+    }
+
+    #[test]
+    fn wp4a2_core_init_accepts_volume_set_key() {
+        assert_eq!(
+            parse_core_crash_point("core_init_before_commit"),
+            Some(CrashPoint::CoreInitBeforeCommit)
+        );
+    }
+
+    #[test]
+    fn s17c_2_thala_core_accepts_atomic_init_arguments() {
+        let parsed = parse_args_from(
+            [
+                "--config".to_owned(),
+                "daemon.json".to_owned(),
+                "--init".to_owned(),
+                "--volume-set-key".to_owned(),
+                "00112233445566778899aabbccddeeff".to_owned(),
+            ],
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            parsed,
+            CoreArguments::Init { config_path, key }
+                if config_path.as_path() == Path::new("daemon.json")
+                    && key.0 == "00112233445566778899aabbccddeeff"
+        ));
+        assert!(parse_args_from(
+            [
+                "--init".to_owned(),
+                "--config".to_owned(),
+                "daemon.json".to_owned()
+            ],
+            None,
+        )
+        .is_err());
     }
 }

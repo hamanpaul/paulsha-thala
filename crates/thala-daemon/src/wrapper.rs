@@ -220,6 +220,22 @@ pub fn run_wrapper(
                     .join("payload.json")
                     .to_string_lossy(),
             );
+            let mechanically_observed = table.skill_usage_reporting.then(|| {
+                fs::read(&stdout_path).ok().and_then(|stdout| {
+                    crate::discovery::mechanically_observed_skills(
+                        harness,
+                        &stdout,
+                        Path::new(&launch.skill_mount),
+                        &launch.materialized_skills,
+                    )
+                })
+            });
+            adopt_mechanically_observed_skills(
+                &mut collected,
+                harness,
+                mechanically_observed.flatten(),
+                table.skill_usage_reporting,
+            );
             if payload_is_unparseable(&Path::new(&launch.job_home).join("payload.json"), &launch) {
                 collected
                     .failure_markers
@@ -1588,6 +1604,45 @@ fn empty_collected_facts() -> CollectedFacts {
     }
 }
 
+fn adopt_mechanically_observed_skills(
+    collected: &mut CollectedFacts,
+    harness: HarnessKind,
+    mechanically_observed: Option<(Vec<(String, Digest)>, bool)>,
+    skill_usage_reporting: bool,
+) {
+    if !skill_usage_reporting {
+        return;
+    }
+    let Some((mechanically_observed, complete)) = mechanically_observed else {
+        return;
+    };
+    if collected.used_skills != mechanically_observed {
+        eprintln!(
+            "skill usage self-report differs from mechanically observed {} event",
+            match harness {
+                HarnessKind::Codex => "codex",
+                HarnessKind::Claude => "claude",
+                HarnessKind::Agy | HarnessKind::Pi => "unreachable",
+            }
+        );
+    }
+    if complete {
+        collected.used_skills = mechanically_observed;
+    } else {
+        // Unknown commands cannot disprove other names' auxiliary self-reports. For names with
+        // proved reads, the mechanically observed digest is authoritative even on a partial pass.
+        collected.used_skills.retain(|(name, _)| {
+            !mechanically_observed
+                .iter()
+                .any(|(observed_name, _)| observed_name == name)
+        });
+        collected.used_skills.extend(mechanically_observed);
+        collected.used_skills.sort();
+        collected.used_skills.dedup();
+    }
+    collected.skill_usage_reported = true;
+}
+
 fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1604,8 +1659,215 @@ fn invalid_data(message: impl Into<String>) -> io::Error {
 
 #[cfg(test)]
 mod launch_validation_tests {
-    use super::wrapper_invocation_valid;
+    use super::{
+        adopt_mechanically_observed_skills, empty_collected_facts, wrapper_invocation_valid,
+    };
     use std::path::Path;
+    use thala_domain::agent::HarnessKind;
+    use thala_domain::digest::Digest;
+
+    #[test]
+    fn s9_6_mechanical_skill_usage_multifile_shell_reads_satisfy_required_skills() {
+        use std::collections::BTreeSet;
+        use thala_domain::job::{JobOutcome, LaunchRecord, RuntimeRecord};
+        let skills = vec![
+            ("a".to_owned(), Digest::of(&"a")),
+            ("b".to_owned(), Digest::of(&"b")),
+        ];
+        let digest = Digest::of(&"fixture");
+        let launch: LaunchRecord = serde_json::from_value(serde_json::json!({
+            "format_version":1,"job":{"job":"job","attempt":1},"claim":"claim","stage":"stage","persona":"builder",
+            "kind":"harness","agent_model":{"harness":"codex","model":"fixture"},"shell":"bash","shell_program":"bash",
+            "stage_contract_digest":digest,"input_manifest_digest":digest,"skill_list_digest":digest,"materialized_skills":skills,
+            "skill_mount":"/skills","runtime_instance_id":"instance","nonce":"nonce","isolation":"same_uid_opt_in",
+            "worktree_path":null,"job_home":"/fixture/home","argv":[],"env":{},"uid_gid":null,"timeout_secs":1,
+            "launch_commit":null,"worktrees_before":[],"seed_digests":{},"checkout_baseline_digest":null
+        })).unwrap();
+        let runtime: RuntimeRecord = serde_json::from_value(serde_json::json!({
+            "format_version":1,"job":launch.job,"envelope":{"runtime_instance_id":"instance","pid":1,"process_start_time":1,"process_group_id":1,"nonce":"nonce"},
+            "resolved_agent_model":launch.agent_model,"process_tree":{"process_group":{"pgid":1}},"isolation":"same_uid_opt_in","launched_unix":1
+        })).unwrap();
+        for command in [
+            "cat /skills/a/SKILL.md /skills/b/SKILL.md",
+            "/bin/bash -lc 'cat /skills/a/SKILL.md /skills/b/SKILL.md'",
+            "/bin/sh -c \"cat -- '/skills/a/SKILL.md' '/skills/b/SKILL.md'\"",
+        ] {
+            let event = serde_json::to_vec(&serde_json::json!({"type":"item.completed","item":{"type":"command_execution","command":command,"exit_code":0,"status":"completed"}})).unwrap();
+            let mut collected = empty_collected_facts();
+            collected.skill_usage_reported = true;
+            // Deliberately different from the actual reads, to exercise the wrapper override.
+            collected.used_skills = vec![skills[0].clone()];
+            adopt_mechanically_observed_skills(
+                &mut collected,
+                HarnessKind::Codex,
+                crate::discovery::mechanically_observed_skills(
+                    HarnessKind::Codex,
+                    &event,
+                    Path::new("/skills"),
+                    &skills,
+                ),
+                true,
+            );
+            assert_eq!(collected.used_skills, skills, "{command}");
+            let mut terminal = super::config_invalid_terminal(&launch);
+            terminal.exit_code = Some(0);
+            terminal.failure_markers.clear();
+            terminal.observed_agent_model = Some(launch.agent_model.clone());
+            terminal.used_skills = collected.used_skills;
+            terminal.skill_usage_reported = collected.skill_usage_reported;
+            terminal.skills_after = skills.clone();
+            let result = thala_domain::agent::job_result_from_terminal(
+                &launch,
+                &runtime,
+                Some(&terminal),
+                None,
+                &skills.iter().map(|(_, digest)| *digest).collect(),
+                true,
+                &[],
+                &BTreeSet::new(),
+                thala_domain::ids::Seq(1),
+            );
+            assert!(
+                matches!(result.outcome, JobOutcome::Completed { .. }),
+                "{command}: {:?}",
+                result.outcome
+            );
+        }
+
+        // F-SK6: unknown commands before or after a proven read cannot erase it and make
+        // an otherwise successful result violate the required-skill contract.
+        for (commands, self_reported) in [
+            (
+                ["cat /skills/a/SKILL.md /skills/b/SKILL.md", "git status"],
+                vec![],
+            ),
+            (
+                ["git status", "cat /skills/a/SKILL.md /skills/b/SKILL.md"],
+                vec![],
+            ),
+            // An unparsed reader supplies no negative proof about b. Retain that auxiliary
+            // self-report while adding the proven read of a.
+            (
+                ["cat /skills/a/SKILL.md", "python3 read_skills.py"],
+                vec![skills[1].clone()],
+            ),
+            // Incomplete observation still proves a's digest. A conflicting self-report for
+            // that same name must not make the completed job OutputInvalid.
+            (
+                ["cat /skills/a/SKILL.md", "git status"],
+                vec![
+                    ("a".to_owned(), Digest::of(&"wrong self-reported digest")),
+                    skills[1].clone(),
+                ],
+            ),
+        ] {
+            let events = commands
+                .map(|command| {
+                    serde_json::json!({
+                        "type":"item.completed", "item":{
+                            "type":"command_execution", "command":command,
+                            "exit_code":0, "status":"completed"
+                        }
+                    })
+                    .to_string()
+                })
+                .join("\n");
+            let mut collected = empty_collected_facts();
+            collected.skill_usage_reported = true;
+            collected.used_skills = self_reported;
+            adopt_mechanically_observed_skills(
+                &mut collected,
+                HarnessKind::Codex,
+                crate::discovery::mechanically_observed_skills(
+                    HarnessKind::Codex,
+                    events.as_bytes(),
+                    Path::new("/skills"),
+                    &skills,
+                ),
+                true,
+            );
+            assert_eq!(collected.used_skills, skills);
+            let mut terminal = super::config_invalid_terminal(&launch);
+            terminal.exit_code = Some(0);
+            terminal.failure_markers.clear();
+            terminal.observed_agent_model = Some(launch.agent_model.clone());
+            terminal.used_skills = collected.used_skills;
+            terminal.skill_usage_reported = collected.skill_usage_reported;
+            terminal.skills_after = skills.clone();
+            let result = thala_domain::agent::job_result_from_terminal(
+                &launch,
+                &runtime,
+                Some(&terminal),
+                None,
+                &skills.iter().map(|(_, digest)| *digest).collect(),
+                true,
+                &[],
+                &BTreeSet::new(),
+                thala_domain::ids::Seq(1),
+            );
+            assert!(
+                matches!(result.outcome, JobOutcome::Completed { .. }),
+                "{:?}",
+                result.outcome
+            );
+        }
+    }
+
+    #[test]
+    fn s9_6_mechanical_skill_usage_unparsed_command_keeps_self_report() {
+        let skills = vec![("required".to_owned(), Digest::of(&"required"))];
+        let mut collected = empty_collected_facts();
+        collected.used_skills = skills.clone();
+        collected.skill_usage_reported = true;
+        let event = br#"{"type":"item.completed","item":{"type":"command_execution","command":"python3 read_skills.py /skills/required/SKILL.md","exit_code":0}}"#;
+        adopt_mechanically_observed_skills(
+            &mut collected,
+            HarnessKind::Codex,
+            crate::discovery::mechanically_observed_skills(
+                HarnessKind::Codex,
+                event,
+                Path::new("/skills"),
+                &skills,
+            ),
+            true,
+        );
+        assert_eq!(collected.used_skills, skills);
+    }
+
+    #[test]
+    fn s9_6_successful_empty_mechanical_observation_overrides_self_report() {
+        let mut collected = empty_collected_facts();
+        collected.used_skills = vec![("required".to_owned(), Digest::of(&"required"))];
+        collected.skill_usage_reported = true;
+
+        adopt_mechanically_observed_skills(
+            &mut collected,
+            HarnessKind::Codex,
+            Some((Vec::new(), true)),
+            true,
+        );
+
+        assert!(collected.used_skills.is_empty());
+        assert!(collected.skill_usage_reported);
+    }
+
+    #[test]
+    fn s9_6_mechanical_observation_does_not_enable_undeclared_skill_reporting() {
+        let mut collected = empty_collected_facts();
+
+        adopt_mechanically_observed_skills(
+            &mut collected,
+            HarnessKind::Claude,
+            Some((Vec::new(), true)),
+            false,
+        );
+
+        assert!(collected.used_skills.is_empty());
+        assert!(
+            !collected.skill_usage_reported,
+            "a stream event cannot make a harness report a capability its table does not declare"
+        );
+    }
 
     #[test]
     fn wrapper_invocation_requires_known_version_and_matching_unique_nonce() {

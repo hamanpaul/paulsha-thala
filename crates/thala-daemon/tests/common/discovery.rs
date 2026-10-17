@@ -44,7 +44,6 @@ pub fn run_fake_discovery(
         runtime.harness_executables.clone(),
         fake_discovery_environment(runtime, scenario)?,
         runtime.paths.credential_source_home.clone(),
-        config.paths.credential_source_dir.clone(),
         config.api_profiles.clone(),
         runtime.paths.state_dir.clone(),
         config.toolchain_executables,

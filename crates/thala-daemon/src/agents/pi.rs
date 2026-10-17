@@ -19,14 +19,13 @@ pub(super) fn discover(
     table: &HarnessCommandTable,
     runner: &dyn CommandRunPort,
     profile: Option<&ApiProfileRecord>,
-    credential_source_dir: &Path,
+    credential_home: &Path,
 ) -> DiscoveryRecord {
     let mut record =
         crate::discovery::discover_for_harness(HarnessKind::Pi, table, runner, |_| None);
     if let Some(profile) = profile {
         record.available_models = profile.models.clone();
-        record.login =
-            api_profile_login_state(profile, key_file_present(profile, credential_source_dir));
+        record.login = api_profile_login_state(profile, key_file_present(profile, credential_home));
     }
     record
 }
@@ -123,7 +122,7 @@ fn selected_model(stdout_path: &str) -> Option<SelectedAgentModel> {
     })
 }
 
-fn key_file_present(profile: &ApiProfileRecord, credential_source_dir: &Path) -> bool {
+fn key_file_present(profile: &ApiProfileRecord, credential_home: &Path) -> bool {
     let relative = Path::new(&profile.key_file);
     if relative.as_os_str().is_empty()
         || relative.is_absolute()
@@ -133,10 +132,10 @@ fn key_file_present(profile: &ApiProfileRecord, credential_source_dir: &Path) ->
     {
         return false;
     }
-    let Some(source) = credential_source_dir.canonicalize().ok() else {
+    let Some(source) = credential_home.canonicalize().ok() else {
         return false;
     };
-    let Some(key_file) = credential_source_dir.join(relative).canonicalize().ok() else {
+    let Some(key_file) = credential_home.join(relative).canonicalize().ok() else {
         return false;
     };
     key_file.starts_with(source) && fs::metadata(key_file).is_ok_and(|metadata| metadata.is_file())

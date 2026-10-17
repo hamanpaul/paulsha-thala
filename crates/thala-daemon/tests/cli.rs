@@ -2449,3 +2449,23 @@ fn wp13_decide_stale_conflict_scope_question_writes_no_request() {
     let after = wp13_answer_request_rows(&config, fixture.claim.as_ref());
     assert_eq!(after, before, "stale rejection writes no answer request");
 }
+
+#[test]
+fn s11_12_container_refresh_agents_requires_daemon_and_never_executes_in_cli() {
+    let runtime = common::TestRuntime::new().unwrap();
+    let mut config = common::cli::config(&runtime).unwrap();
+    common::cli::configure_fake_discovery(
+        &runtime,
+        &mut config,
+        &serde_json::json!({"paid_call": true}),
+    )
+    .unwrap();
+    config.deployment = thala_daemon::config::DeploymentKind::Container;
+    let output = common::cli::run(&runtime, &config, &["refresh", "--agents", "--json"]).unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(4),
+        "CLI ran discovery without a daemon: {output:?}"
+    );
+    assert!(common::discovery::argv_log(&runtime).unwrap().is_empty());
+}

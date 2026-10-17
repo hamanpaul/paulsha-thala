@@ -26,6 +26,11 @@ name = "thala-fake-harness"
 path = "src/bin/thala-fake-harness.rs"
 required-features = ["test-support"]
 
+[[bin]]
+name = "thala-fake-gh"
+path = "src/bin/thala-fake-gh.rs"
+required-features = ["test-support"]
+
 [features]
 default = []
 test-support = ["thala-store/test-support"]

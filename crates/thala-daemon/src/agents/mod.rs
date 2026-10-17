@@ -64,7 +64,7 @@ pub trait AgentPort {
         table: &HarnessCommandTable,
         runner: &dyn CommandRunPort,
         api_profile: Option<&ApiProfileRecord>,
-        credential_source_dir: &Path,
+        credential_home: &Path,
     ) -> DiscoveryRecord;
     fn launch_argv(
         &self,
@@ -356,7 +356,7 @@ impl AgentPort for HarnessAdapter {
         table: &HarnessCommandTable,
         runner: &dyn CommandRunPort,
         api_profile: Option<&ApiProfileRecord>,
-        credential_source_dir: &Path,
+        credential_home: &Path,
     ) -> DiscoveryRecord {
         if table != &self.table {
             return crate::discovery::empty_discovery(self.table.harness);
@@ -365,7 +365,7 @@ impl AgentPort for HarnessAdapter {
             HarnessKind::Codex => codex::discover(table, runner),
             HarnessKind::Claude => claude::discover(table, runner),
             HarnessKind::Agy => agy::discover(table, runner),
-            HarnessKind::Pi => pi::discover(table, runner, api_profile, credential_source_dir),
+            HarnessKind::Pi => pi::discover(table, runner, api_profile, credential_home),
         }
     }
 
@@ -432,15 +432,15 @@ impl AgentPort for FakeAgentAdapter {
         table: &HarnessCommandTable,
         runner: &dyn CommandRunPort,
         api_profile: Option<&ApiProfileRecord>,
-        credential_source_dir: &Path,
+        credential_home: &Path,
     ) -> DiscoveryRecord {
         if table != &self.0 {
             return crate::discovery::empty_discovery(self.0.harness);
         }
         if table.harness == HarnessKind::Pi {
-            return pi::discover(table, runner, api_profile, credential_source_dir);
+            return pi::discover(table, runner, api_profile, credential_home);
         }
-        let _ = (api_profile, credential_source_dir);
+        let _ = (api_profile, credential_home);
         let mut signals = BTreeSet::new();
         let mut version = None;
         let mut cli_present = true;

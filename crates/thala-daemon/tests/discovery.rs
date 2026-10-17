@@ -176,13 +176,13 @@ fn s17_1_pi_key_never_in_launch_json_or_sqlite() {
         .find(|entry| entry["harness"] == "pi")
         .expect("fake pi received its free version command");
     assert_eq!(pi_invocation["argv"], json!(["--version"]));
-    // m4-wp5-r1-rulings (a): retain this assertion when merging WP5's runner and cleanup.
+    // m4-wp6-wp5merge-rulings (b): HOME contains only the declared credential copies.
     let home = pi_invocation["env"]["HOME"].as_str().unwrap();
     assert_ne!(home, fixture.config.paths.credential_source_home);
     assert_ne!(home, fixture.config.paths.credential_source_dir);
     assert_eq!(pi_invocation["env"]["USERPROFILE"], home);
     assert_eq!(pi_invocation["home_is_directory"], true);
-    assert_eq!(pi_invocation["home_is_empty"], true);
+    assert_eq!(pi_invocation["home_is_empty"], false);
     assert_eq!(pi_invocation["home_mode"], 0o700);
     assert!(
         !std::path::Path::new(home).exists(),
@@ -248,6 +248,103 @@ fn s11_12_pi_discover_six_fields_no_network() {
     ));
 }
 
+#[test]
+fn s11_12_pi_discover_six_fields_no_network_from_disposable_cached_home() {
+    // F-PI1 / F-PI7 adapter path without a monitor socket. Omitting the shipped key from
+    // credential_files, passing the source directory, or dropping profile context makes it red.
+    let _lock = common::discovery::DISCOVERY_TEST_LOCK.lock().unwrap();
+    let runtime = TestRuntime::new().unwrap();
+    let mut config = common::daemon_config(&runtime).unwrap();
+    config
+        .harness_tables
+        .retain(|table| table.harness == HarnessKind::Pi);
+    let source = std::path::Path::new(&config.paths.credential_source_dir);
+    fs::create_dir_all(source.join("pi")).unwrap();
+    let secret = b"pi-cached-discovery-fixture-secret";
+    let key = source.join("pi/pi.key");
+    fs::write(&key, secret).unwrap();
+    config.api_profiles = vec![ApiProfileRecord {
+        profile: "fixture".into(),
+        endpoint: ApiEndpointKind::LiteLlm,
+        base_url: "http://127.0.0.1:1/v1".into(),
+        models: vec!["fake-gpt".into()],
+        key_file: "pi/pi.key".into(),
+        unit_kind: BudgetUnitKind::KiloTokens,
+        reserve_units_per_job: Units(10),
+        budget_version: 1,
+    }];
+    let scenario = runtime
+        .write_scenario(&json!({
+            "paid_call": false,
+            "discovery_log_per_invocation": true,
+            "discovery_log_dir": runtime.root.path().join("discovery-argv"),
+        }))
+        .unwrap();
+    common::launch::add_fake_harness_environment(
+        &mut config,
+        runtime.fake_harness_env("pi", &scenario).unwrap(),
+    );
+    thala_daemon::cred::sync_config(&config).unwrap();
+    let discover = || {
+        thala_daemon::discovery::try_queue_discovery_with_cache(
+            config.harness_tables.clone(),
+            config.harness_executables.clone(),
+            config.inherited_env.clone(),
+            config.paths.credential_cache_dir.clone(),
+            config.paths.job_tmp_root.clone(),
+            None,
+            config.api_profiles.clone(),
+            config.paths.state_dir.clone(),
+            config.toolchain_executables.clone(),
+            1,
+        )
+        .unwrap()
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap()
+    };
+    for expected in [
+        LoginState::LoggedIn,
+        LoginState::LoggedIn,
+        LoginState::LoggedOut,
+    ] {
+        let record = discover();
+        assert!(record.cli_present);
+        assert_eq!(record.version.as_deref(), Some("pi fake 0.1.0"));
+        assert_eq!(record.available_models, vec!["fake-gpt"]);
+        assert_eq!(record.login, expected);
+        assert!(!record.quota_readable);
+        assert_eq!(record.skill_support, SkillSupport::Unknown);
+        assert_eq!(fs::read_dir(&config.paths.job_tmp_root).unwrap().count(), 0);
+        if key.exists() {
+            // A cache copy remains valid even when its host source disappears mid-pass.
+            fs::remove_file(&key).unwrap();
+        } else {
+            thala_daemon::cred::sync_config(&config).unwrap();
+        }
+    }
+    let invocations = argv_log(&runtime).unwrap();
+    assert_eq!(invocations.len(), 3);
+    let mut homes = BTreeSet::new();
+    for (invocation, empty) in invocations.iter().zip([false, false, true]) {
+        let home = invocation["env"]["HOME"].as_str().unwrap();
+        assert!(homes.insert(home));
+        assert_ne!(home, config.paths.credential_source_dir);
+        assert_ne!(home, config.paths.credential_cache_dir);
+        assert_eq!(invocation["env"]["USERPROFILE"], home);
+        assert_eq!(invocation["argv"], json!(["--version"]));
+        assert_eq!(invocation["home_is_directory"], true);
+        assert_eq!(invocation["home_is_empty"], empty);
+        #[cfg(unix)]
+        assert_eq!(invocation["home_mode"], 0o700);
+        assert!(!std::path::Path::new(home).exists());
+    }
+    assert!(!serde_json::to_vec(&invocations)
+        .unwrap()
+        .windows(secret.len())
+        .any(|bytes| bytes == secret));
+    assert_eq!(paid_call_count(&runtime).unwrap(), 0);
+}
+
 struct PiDiscoveryFixture {
     _daemon: common::daemon::DaemonProcess,
     #[cfg(target_os = "linux")]
@@ -263,7 +360,8 @@ fn start_formal_pi_discovery(key: Option<&[u8]>, base_url: &str) -> PiDiscoveryF
     let credential_source = runtime.root.path().join("credential-source");
     fs::create_dir_all(&credential_source).unwrap();
     if let Some(key) = key {
-        fs::write(credential_source.join("pi.key"), key).unwrap();
+        fs::create_dir_all(credential_source.join("pi")).unwrap();
+        fs::write(credential_source.join("pi/pi.key"), key).unwrap();
     }
 
     let profile = ApiProfileRecord {
@@ -271,7 +369,7 @@ fn start_formal_pi_discovery(key: Option<&[u8]>, base_url: &str) -> PiDiscoveryF
         endpoint: ApiEndpointKind::LiteLlm,
         base_url: base_url.into(),
         models: vec!["fake-gpt".into()],
-        key_file: "pi.key".into(),
+        key_file: "pi/pi.key".into(),
         unit_kind: BudgetUnitKind::KiloTokens,
         reserve_units_per_job: Units(10),
         budget_version: 1,
@@ -1112,7 +1210,6 @@ fn s11_12_discovery_pool_is_bounded_and_reuses_its_first_concurrency() {
         runtime.harness_executables.clone(),
         environment.clone(),
         runtime.paths.credential_source_home.clone(),
-        runtime.paths.credential_source_dir.clone(),
         Vec::new(),
         runtime.paths.state_dir.clone(),
         toolchain_executables.clone(),
@@ -1123,7 +1220,6 @@ fn s11_12_discovery_pool_is_bounded_and_reuses_its_first_concurrency() {
         runtime.harness_executables.clone(),
         environment,
         runtime.paths.credential_source_home.clone(),
-        runtime.paths.credential_source_dir.clone(),
         Vec::new(),
         runtime.paths.state_dir.clone(),
         toolchain_executables,
@@ -1440,7 +1536,6 @@ fn s11_12_discovery_repeated_requests_are_coalesced_and_all_waiters_complete() {
             runtime.harness_executables.clone(),
             environment.clone(),
             runtime.paths.credential_source_home.clone(),
-            runtime.paths.credential_source_dir.clone(),
             Vec::new(),
             runtime.paths.state_dir.clone(),
             toolchain_executables.clone(),
@@ -1854,7 +1949,6 @@ fn s17_2_missing_cli_unavailable_doctor_other_harness_continues() {
         )
         .unwrap(),
         runtime.paths.credential_source_home.clone(),
-        runtime.paths.credential_source_dir.clone(),
         config.api_profiles.clone(),
         runtime.paths.state_dir.clone(),
         config.toolchain_executables,

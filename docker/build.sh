@@ -51,8 +51,8 @@ if [[ "$snapshot_day" < "$base_day" ]]; then
   exit 2
 fi
 if git -C "$repo_root" rev-parse --verify HEAD >/dev/null 2>&1; then
-  if [[ -z "$(git -C "$repo_root" status --porcelain --untracked-files=normal 2>/dev/null || true)" ]]; then
-    source_tree="$(git -C "$repo_root" rev-parse HEAD)"
+  if source_status="$(git -C "$repo_root" status --porcelain --untracked-files=normal)" && [[ -z "$source_status" ]]; then
+    source_tree="$(git -C "$repo_root" rev-parse 'HEAD^{tree}')"
   fi
 fi
 if [[ -n "$requested_source_tree" && "$source_tree" != unknown && "$requested_source_tree" != "$source_tree" ]]; then

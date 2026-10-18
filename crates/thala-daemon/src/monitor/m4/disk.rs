@@ -5,8 +5,8 @@
 
 use thala_domain::projection::{DoctorView, RuntimeStatusView};
 
-/// Doctor：填 `volumes`、`worktree_bytes`、`thala_refs`，暫存 ref 計數納入 ship ref，並補上 daemon 的
-/// 行程內 doctor 項目（磁碟水位、`refs/thala` 殘留、retention 失敗、儲存故障；已出現者不重複）。
+/// Doctor：填 `volumes`、`worktree_bytes`、`thala_refs`，暫存 ref 計數納入 ship ref。磁碟、retention 與
+/// 儲存故障的 doctor 項目由 daemon 寫進 `daemon-doctor.json`，monitor 讀檔時併入。
 pub fn augment_doctor(view: &mut DoctorView) {
     crate::disk::fill_doctor_view(view);
 }

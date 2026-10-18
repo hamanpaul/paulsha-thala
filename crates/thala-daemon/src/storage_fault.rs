@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use thala_domain::projection::{DoctorEntry, DoctorKind};
 use thala_store::connection::StoreError;
@@ -173,7 +174,6 @@ fn sqlite_code_in_message(message: &str) -> Option<&'static str> {
 struct Latch {
     fault: Option<StorageFaultRecord>,
     probe_successes: u32,
-    retry_at_unix: u64,
 }
 
 impl Latch {
@@ -181,7 +181,6 @@ impl Latch {
         Self {
             fault: None,
             probe_successes: 0,
-            retry_at_unix: 0,
         }
     }
 
@@ -189,7 +188,7 @@ impl Latch {
         self.fault.is_some()
     }
 
-    /// 記一次儲存類失敗：觸發或延長閂、重算退避、歸零連續探測成功數。
+    /// 記一次儲存類失敗：觸發或延長閂（連續失敗數決定下一次退避）、歸零連續探測成功數。
     fn record_failure(
         &mut self,
         writer: &str,
@@ -214,15 +213,9 @@ impl Latch {
                 consecutive_failures: 1,
             },
         };
-        self.retry_at_unix = now_unix.saturating_add(backoff_secs(record.consecutive_failures));
         self.probe_successes = 0;
         self.fault = Some(record.clone());
         record
-    }
-
-    /// 閂未觸發時恆可執行；觸發後只在退避到期時可重試一次。
-    fn retry_due(&self, now_unix: u64) -> bool {
-        !self.tripped() || now_unix >= self.retry_at_unix
     }
 
     /// 記一次探測成功；回傳本次是否解除閂。
@@ -243,21 +236,19 @@ impl Latch {
 static LATCH: Mutex<Latch> = Mutex::new(Latch::new());
 static LAST_PROBE: Mutex<Option<Instant>> = Mutex::new(None);
 
-fn with_latch<T>(action: impl FnOnce(&mut Latch) -> T) -> T {
-    let mut latch = LATCH
+fn lock(latch: &Mutex<Latch>) -> std::sync::MutexGuard<'_, Latch> {
+    latch
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    action(&mut latch)
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn with_latch<T>(action: impl FnOnce(&mut Latch) -> T) -> T {
+    action(&mut lock(&LATCH))
 }
 
 /// 本行程的閂是否允許 launch（閂觸發期間一律停止新 launch）。
 pub fn launch_allowed() -> bool {
     with_latch(|latch| !latch.tripped())
-}
-
-/// 收取、派工與狀態寫入此刻是否可以執行（閂觸發期間依退避排程）。
-pub fn retry_due(now_unix: u64) -> bool {
-    with_latch(|latch| latch.retry_due(now_unix))
 }
 
 /// 目前的故障紀錄（閂未觸發時為 `None`）。
@@ -280,31 +271,6 @@ fn fault_doctor_entry(record: &StorageFaultRecord) -> DoctorEntry {
             record.errno_class, record.detail, record.consecutive_failures, record.first_unix
         ),
     }
-}
-
-/// 回報一次寫入失敗。錯誤屬儲存類時觸發或延長閂並寫故障檔，回傳 `true`；否則不動作、回傳 `false`。
-pub fn report_failure(
-    writer: &str,
-    error: &io::Error,
-    fault_path: Option<&Path>,
-    now_unix: u64,
-) -> bool {
-    let Some(class) = classify_io(error) else {
-        return false;
-    };
-    let record =
-        with_latch(|latch| latch.record_failure(writer, class, &error.to_string(), now_unix));
-    persist_record(fault_path, &record);
-    true
-}
-
-/// 回報一次成功的重試或探測；連續成功達門檻時解除閂並刪除故障檔，回傳是否解除。
-pub fn report_success(fault_path: Option<&Path>) -> bool {
-    let cleared = with_latch(Latch::record_probe_success);
-    if cleared {
-        remove_record(fault_path);
-    }
-    cleared
 }
 
 /// 讀故障檔；不存在回 `Ok(None)`。
@@ -336,7 +302,7 @@ pub fn probe_directories(config: &DaemonConfig) -> Vec<PathBuf> {
 /// SQLite busy），不計入連續成功也不觸發閂。
 pub fn probe_storage(
     directories: &[PathBuf],
-    state_db: &Path,
+    connection: &Connection,
 ) -> Result<(), (Option<&'static str>, String)> {
     for directory in directories {
         probe_directory(directory).map_err(|error| {
@@ -346,9 +312,9 @@ pub fn probe_storage(
             )
         })?;
     }
-    probe_sqlite(state_db).map_err(|error| {
+    probe_sqlite(connection).map_err(|error| {
         (
-            classify_store(&error),
+            classify_sqlite(&error),
             format!("SQLite 寫入探測失敗：{error}"),
         )
     })
@@ -372,11 +338,13 @@ fn probe_directory(directory: &Path) -> io::Result<()> {
     result.and(removed)
 }
 
-fn probe_sqlite(state_db: &Path) -> Result<(), StoreError> {
-    let connection =
-        thala_store::connection::open_checked(state_db, &crate::cli::current_schema_range(), true)?;
-    connection.execute_batch("BEGIN IMMEDIATE; ROLLBACK;")?;
-    Ok(())
+/// `BEGIN IMMEDIATE; ROLLBACK`：取得寫入鎖（會碰到 journal／WAL 的寫入）而不留下任何列。
+fn probe_sqlite(connection: &Connection) -> rusqlite::Result<()> {
+    let result = connection.execute_batch("BEGIN IMMEDIATE; ROLLBACK;");
+    if result.is_err() && !connection.is_autocommit() {
+        let _ = connection.execute_batch("ROLLBACK;");
+    }
+    result
 }
 
 /// 依探測結果更新閂（純邏輯＋故障檔）；回傳本次是否解除閂。
@@ -430,17 +398,10 @@ fn remove_record(fault_path: Option<&Path>) {
     }
 }
 
-/// 主迴圈經 `schedule::tick` 呼叫（WP0b 凍結的無參數掛點）。使用 `disk::install` 安裝的設定；
-/// 未安裝時不動作。
-pub fn probe_tick() -> io::Result<()> {
-    match crate::disk::installed_config() {
-        Some(config) => probe_tick_with(config),
-        None => Ok(()),
-    }
-}
-
-/// 以明確設定執行一次到期的寫入探測（每 `storage_probe_secs` 一次）。探測錯誤只記錄，不向上傳。
-pub fn probe_tick_with(config: &DaemonConfig) -> io::Result<()> {
+/// daemon 主迴圈經 `schedule::tick` 以 daemon 的連線與設定呼叫：每 `storage_probe_secs` 做一次寫入探測
+/// （state 區、claim 區各「建立暫存檔＋fsync＋刪除」，SQLite `BEGIN IMMEDIATE; ROLLBACK`）。探測錯誤只
+/// 記錄，不向上傳。
+pub fn probe_tick(connection: &Connection, config: &DaemonConfig) -> io::Result<()> {
     let interval = Duration::from_secs(config.storage_probe_secs.max(1));
     let now = Instant::now();
     {
@@ -452,14 +413,67 @@ pub fn probe_tick_with(config: &DaemonConfig) -> io::Result<()> {
         }
         *last = Some(now);
     }
-    let outcome = probe_storage(
-        &probe_directories(config),
-        Path::new(&config.paths.state_db),
-    );
+    let outcome = probe_storage(&probe_directories(config), connection);
     let path = fault_path(config);
     with_latch(|latch| apply_probe_outcome(latch, outcome, "daemon", path.as_deref(), unix_now()));
     Ok(())
 }
+
+/// Core 端（`core_loop.rs` 檔尾子模組）：回報一次 tick 的結果。儲存類錯誤觸發或延長本行程的閂並寫
+/// 故障檔，然後在這裡等到退避到期（1、2、4…上限 60 秒；`stop` 回真時提早返回），所以下一個 tick 不會
+/// 立刻重試；成功的 tick 計入連續成功數，連續 2 次即解除閂。非儲存類錯誤不動作。
+pub fn observe_tick(
+    writer: &str,
+    result: &io::Result<()>,
+    fault_path: Option<&Path>,
+    stop: &dyn Fn() -> bool,
+) {
+    observe_tick_in(
+        &LATCH,
+        writer,
+        result,
+        fault_path,
+        stop,
+        BACKOFF_POLL_INTERVAL,
+    );
+}
+
+fn observe_tick_in(
+    latch: &Mutex<Latch>,
+    writer: &str,
+    result: &io::Result<()>,
+    fault_path: Option<&Path>,
+    stop: &dyn Fn() -> bool,
+    poll: Duration,
+) {
+    match result {
+        Ok(()) => {
+            if lock(latch).record_probe_success() {
+                remove_record(fault_path);
+            }
+        }
+        Err(error) => {
+            let Some(class) = classify_io(error) else {
+                return;
+            };
+            let record = lock(latch).record_failure(writer, class, &error.to_string(), unix_now());
+            persist_record(fault_path, &record);
+            // 以單調時鐘等滿這次的退避秒數，下一個 tick 才重試。
+            let deadline =
+                Instant::now() + Duration::from_secs(backoff_secs(record.consecutive_failures));
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() || stop() {
+                    return;
+                }
+                std::thread::sleep(remaining.min(poll));
+            }
+        }
+    }
+}
+
+/// 退避期間的停止檢查間隔。
+const BACKOFF_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 fn unix_now() -> u64 {
     SystemTime::now()
@@ -541,21 +555,21 @@ mod tests {
             (1..=8).map(backoff_secs).collect::<Vec<_>>(),
             vec![1, 2, 4, 8, 16, 32, 60, 60]
         );
+        // The Core retries only after each backoff: the first attempt plus every retry that starts
+        // within the 60-second fault window.
         let mut latch = Latch::default();
-        let start = 1_000;
-        latch.record_failure("daemon", "eio", "harvest", start);
-        let mut attempts = 1;
-        for now in start..start + 60 {
-            if latch.retry_due(now) {
-                attempts += 1;
-                latch.record_failure("daemon", "eio", "harvest retry", now);
-            }
+        let mut now = 0_u64;
+        let mut attempts = 0;
+        while now < 60 {
+            attempts += 1;
+            let record = latch.record_failure("core", "eio", "harvest", now);
+            now += backoff_secs(record.consecutive_failures);
         }
         assert!(
             attempts <= 7,
             "{attempts} attempts within 60 seconds is a retry storm"
         );
-        assert!(!latch.retry_due(start + 1), "no per-tick retries");
+        assert_eq!(latch.fault.unwrap().consecutive_failures, attempts);
     }
 
     #[test]
@@ -621,8 +635,88 @@ mod tests {
             220
         ));
         assert!(!latch.tripped());
-        assert!(latch.retry_due(220));
         assert!(read_record(&path).unwrap().is_none(), "fault file removed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn s17f_5_core_tick_storage_error_backs_off_before_the_next_tick() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("storage-fault.json");
+        let latch = Mutex::new(Latch::new());
+        let never = || false;
+
+        // A non-storage tick error leaves the latch alone and returns at once.
+        observe_tick_in(
+            &latch,
+            "core",
+            &Err(io::Error::other("claim facts unavailable")),
+            Some(&path),
+            &never,
+            Duration::from_millis(5),
+        );
+        assert!(!lock(&latch).tripped());
+        assert!(!path.exists());
+
+        // A storage error (here only its Display survives, as in core_loop's store_error) trips the
+        // latch, writes the fault file, and holds the Core loop until the 1-second backoff expires.
+        let started = Instant::now();
+        let erased = io::Error::other(io::Error::from_raw_os_error(libc::EROFS).to_string());
+        observe_tick_in(
+            &latch,
+            "core",
+            &Err(erased),
+            Some(&path),
+            &never,
+            Duration::from_millis(5),
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(900),
+            "the next tick waits for the backoff instead of retrying at once"
+        );
+        let record = read_record(&path)
+            .unwrap()
+            .expect("fault file written by the Core");
+        assert_eq!(
+            (record.writer.as_str(), record.errno_class.as_str()),
+            ("core", "erofs")
+        );
+        assert!(lock(&latch).tripped());
+
+        // A stop request ends the wait early.
+        let started = Instant::now();
+        let stop = || true;
+        observe_tick_in(
+            &latch,
+            "core",
+            &Err(io::Error::from_raw_os_error(libc::EIO)),
+            Some(&path),
+            &stop,
+            Duration::from_millis(5),
+        );
+        assert!(started.elapsed() < Duration::from_millis(900));
+        assert_eq!(read_record(&path).unwrap().unwrap().consecutive_failures, 2);
+
+        // Two successful ticks in a row clear the latch and remove the fault file.
+        observe_tick_in(
+            &latch,
+            "core",
+            &Ok(()),
+            Some(&path),
+            &never,
+            Duration::from_millis(5),
+        );
+        assert!(lock(&latch).tripped());
+        observe_tick_in(
+            &latch,
+            "core",
+            &Ok(()),
+            Some(&path),
+            &never,
+            Duration::from_millis(5),
+        );
+        assert!(!lock(&latch).tripped());
+        assert!(!path.exists());
     }
 
     #[test]
@@ -632,10 +726,13 @@ mod tests {
         let claim = temporary.path().join("claim");
         fs::create_dir_all(&state).unwrap();
         fs::create_dir_all(&claim).unwrap();
-        let database = state.join("state.db");
-        drop(thala_store::connection::open_path(&database).unwrap());
+        let database = thala_store::connection::open_path(&state.join("state.db")).unwrap();
 
         probe_storage(&[state.clone(), claim.clone()], &database).expect("healthy storage");
+        assert!(
+            database.is_autocommit(),
+            "the SQLite probe leaves no open transaction"
+        );
         assert!(!state.join(PROBE_FILE_NAME).exists());
         assert!(!claim.join(PROBE_FILE_NAME).exists());
 

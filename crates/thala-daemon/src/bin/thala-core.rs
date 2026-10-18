@@ -9,13 +9,15 @@ fn main() -> ExitCode {
         print_build_info();
         return ExitCode::SUCCESS;
     }
-    match run() {
+    let code = match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("thala-core failed: {error}");
             ExitCode::FAILURE
         }
-    }
+    };
+    thala_daemon::retention::finish_log_file();
+    code
 }
 
 #[cfg(feature = "test-support")]
@@ -45,11 +47,14 @@ fn print_build_info() {
 }
 
 fn run() -> std::io::Result<()> {
-    let (config_path, isolation, runtime_instance_id) = parse_args()?;
+    let (config_path, isolation, runtime_instance_id, log_file) = parse_args()?;
     arm_core_crash_point_from_environment();
     #[cfg(feature = "test-support")]
     arm_core_pause_from_environment()?;
     let config = load_config(config_path)?;
+    if let Some(log_file) = log_file {
+        thala_daemon::retention::install_log_file(&log_file, config.log_file_max_bytes)?;
+    }
     #[cfg(feature = "test-support")]
     let config = {
         let mut config = config;
@@ -115,11 +120,12 @@ fn parse_core_crash_point(name: &str) -> Option<thala_daemon::crash_point::Crash
     }
 }
 
-fn parse_args() -> std::io::Result<(PathBuf, String, String)> {
+fn parse_args() -> std::io::Result<(PathBuf, String, String, Option<PathBuf>)> {
     let mut args = std::env::args().skip(1);
     let mut config = None;
     let mut isolation = None;
     let mut runtime_instance = None;
+    let mut log_file = None;
     while let Some(argument) = args.next() {
         let value = args
             .next()
@@ -128,6 +134,7 @@ fn parse_args() -> std::io::Result<(PathBuf, String, String)> {
             "--config" => config = Some(PathBuf::from(value)),
             "--isolation" => isolation = Some(value),
             "--runtime-instance" => runtime_instance = Some(value),
+            "--log-file" => log_file = Some(PathBuf::from(value)),
             _ => return Err(invalid_input(format!("unknown argument {argument:?}"))),
         }
     }
@@ -144,7 +151,7 @@ fn parse_args() -> std::io::Result<(PathBuf, String, String)> {
     let runtime_instance = runtime_instance
         .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| invalid_input("--runtime-instance is required"))?;
-    Ok((config, isolation, runtime_instance))
+    Ok((config, isolation, runtime_instance, log_file))
 }
 
 fn invalid_input(message: impl Into<String>) -> std::io::Error {

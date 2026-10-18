@@ -1,7 +1,8 @@
 //! M4 CLI 子命令 `retention`（規格 §11.3；WP13）：唯讀預覽 daemon 下一輪 retention 會清理的項目。
 //!
 //! 規格沒有定義此子命令的旗標與行為；本實作不刪除任何東西、不寫 DB，只以唯讀連線執行同一套判定，
-//! 列出每一類可清理的路徑（daemon 才是唯一的刪除者）。通知 compaction 屬 Core，不在預覽內。
+//! 列出每一類可清理的路徑（daemon 才是唯一的刪除者）。通知 compaction 依 daemon 記憶體內的訂閱
+//! cursor 判定，只在 daemon 執行，不在預覽內。
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

@@ -162,13 +162,15 @@ fn main() -> ExitCode {
         Some("job-wrapper") => run_wrapper_command(),
         _ => run_daemon(),
     };
-    match result {
+    let code = match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("daemon error: {error}");
             ExitCode::FAILURE
         }
-    }
+    };
+    thala_daemon::retention::finish_log_file();
+    code
 }
 
 #[cfg(feature = "test-support")]
@@ -238,6 +240,9 @@ fn run_wrapper_command() -> io::Result<()> {
 fn run_daemon() -> io::Result<()> {
     let config_path = config_path_from_args()?;
     let mut config = load_config(&config_path)?;
+    if let Some(log_file) = log_file_from_args() {
+        thala_daemon::retention::install_log_file(&log_file, config.log_file_max_bytes)?;
+    }
     config.paths.monitor_endpoint = normalize_monitor_endpoint(
         &config.paths.state_dir,
         &config.paths.monitor_endpoint,
@@ -610,6 +615,7 @@ fn run_daemon() -> io::Result<()> {
             }
         }
         doctor_entries.extend(discovery_refusal.iter().cloned());
+        doctor_entries.extend(thala_daemon::disk::doctor_entries());
         write_daemon_doctor(
             &config.paths.state_dir,
             &doctor_entries,
@@ -618,7 +624,7 @@ fn run_daemon() -> io::Result<()> {
         if shutdown_requested() {
             break;
         }
-        thala_daemon::schedule::tick(&connection)?;
+        thala_daemon::schedule::tick(&connection, &config)?;
         thala_daemon::release::process_requests(&connection)?;
         thread::sleep(deadlines.loop_interval);
     }
@@ -821,6 +827,10 @@ fn config_path_from_args() -> io::Result<PathBuf> {
             if result.is_none() {
                 return Err(invalid_input("--config requires a path"));
             }
+        } else if arg == "--log-file" {
+            if args.next().is_none() {
+                return Err(invalid_input("--log-file requires a path"));
+            }
         } else {
             return Err(invalid_input("unknown daemon argument"));
         }
@@ -828,6 +838,17 @@ fn config_path_from_args() -> io::Result<PathBuf> {
     result
         .or_else(|| std::env::var_os("THALA_CONFIG").map(PathBuf::from))
         .ok_or_else(|| invalid_input("DaemonConfig is required through --config or THALA_CONFIG"))
+}
+
+/// `--log-file <path>`（§3.9、§11.3）：stderr 同時寫入該檔，依 `log_file_max_bytes` 輪替成 `.1`。
+fn log_file_from_args() -> Option<PathBuf> {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--log-file" {
+            return args.next().map(PathBuf::from);
+        }
+    }
+    None
 }
 
 fn process_environment() -> BTreeMap<String, String> {

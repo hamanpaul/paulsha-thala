@@ -5,27 +5,39 @@
 //! 永不向上傳、不中止 tick；`DiskCritical` 時提高執行頻率（[`RETENTION_INTERVAL_DISK_CRITICAL`]）。
 //!
 //! 本模組負責 runtime 目錄、Local 部署的 job HOME／TMPDIR、skill mount、skill cache entry、
-//! `/state/backups`、release 目錄與 log 輪替；通知 compaction 在 Core（`core_loop::compaction`）；
-//! 容器模式的 job HOME、TMPDIR、candidate-test 目錄由 UID 租約釋放前清理（WP8，§8.1），不在此處理；
-//! candidate ref 不回收（I4）；ship ref 由 worktree 對帳回收（§10.4）。
+//! `/state/backups`、release 目錄、通知 compaction 與 `--log-file` 的寫入與輪替。通知 compaction 在
+//! daemon 端執行（m4-g4-r1-rulings (d)）：monitor server 以 [`SubscriptionCursor`] 在記憶體登錄目前連線
+//! 訂閱的 cursor（不持久化），其最小值即保護起點。容器模式的 job HOME、TMPDIR、candidate-test 目錄由
+//! UID 租約釋放前清理（WP8，§8.1），不在此處理；candidate ref 不回收（I4）；ship ref 由 worktree 對帳
+//! 回收（§10.4）。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fmt::Display;
 use std::fs;
-use std::io;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::sync::Mutex;
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension};
 use thala_domain::digest::Digest;
 use thala_domain::ids::JobId;
 use thala_domain::job::JobRef;
-use thala_domain::projection::{DoctorEntry, DoctorKind};
+use thala_domain::projection::{DoctorEntry, DoctorKind, MonitorCursor};
 use thala_domain::release::PromotionStateKind;
 
 use crate::config::{DaemonConfig, DeploymentKind};
+
+#[cfg(unix)]
+#[path = "platform/unix_log.rs"]
+mod unix_log;
+#[cfg(windows)]
+#[path = "platform/windows_log.rs"]
+mod windows_log;
 
 /// 一般情況的 retention 週期。
 pub const RETENTION_INTERVAL: Duration = Duration::from_secs(300);
@@ -37,6 +49,10 @@ pub const LOCAL_JOB_DIRECTORY_GRACE_SECS: u64 = 3_600;
 pub const SKILL_CACHE_UNREFERENCED_SECS: u64 = 30 * 86_400;
 /// 除 current、前一個與進行中 promotion 引用者之外保留的最近 release 數（§11.3）。
 pub const RELEASE_KEEP_RECENT: usize = 3;
+/// 通知的保留期（§11.3：7 天）。
+pub const NOTIFICATION_RETENTION_SECS: u64 = 7 * 86_400;
+/// 行程結束時等待 `--log-file` 轉接執行緒寫完剩餘輸出的上限。
+const LOG_FILE_FINISH_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// retention 對象的類別（CLI 預覽與 doctor 說明用）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -604,42 +620,207 @@ fn run_due(now: Instant) -> bool {
     })
 }
 
-/// 主迴圈經 `schedule::tick` 呼叫（WP0b 凍結的無參數掛點）。使用 `disk::install` 安裝的設定；未安裝時
-/// 不動作。錯誤只記錄、不向上傳。
-pub fn tick() -> io::Result<()> {
-    let Some(config) = crate::disk::installed_config() else {
-        return Ok(());
-    };
-    if !run_due(Instant::now()) {
-        return Ok(());
-    }
-    match crate::disk::open_state(config) {
-        Ok(connection) => tick_with(&connection, config),
-        Err(error) => {
-            eprintln!(
-                "{} warn retention could not open the state database: {error}",
-                unix_now()
-            );
-            Ok(())
-        }
-    }
-}
-
-/// 以明確的連線與設定執行一次到期的 retention（一般每 300 秒；`DiskCritical` 時每 30 秒）。
-pub fn tick_with(connection: &Connection, config: &DaemonConfig) -> io::Result<()> {
+/// daemon 主迴圈經 `schedule::tick` 呼叫：到期時（一般每 300 秒；`DiskCritical` 時每 30 秒）執行一次
+/// retention 與通知 compaction。錯誤只記錄成 doctor `RetentionFailed`、不向上傳，tick 不中止。
+pub fn tick(connection: &Connection, config: &DaemonConfig) -> io::Result<()> {
     let now = Instant::now();
     if !run_due(now) {
         return Ok(());
     }
     with_state(|state| state.last_run = Some(now));
-    let entries = run_pass(connection, config, unix_now(), &mut |_, path| {
+    let now_unix = unix_now();
+    let mut entries = run_pass(connection, config, now_unix, &mut |_, path| {
         remove_path(path)
     });
+    if let Err(error) = compact_notifications(connection, protection_start(), now_unix) {
+        entries.push(DoctorEntry {
+            kind: DoctorKind::RetentionFailed,
+            claim: None,
+            job: None,
+            detail: format!("通知 compaction：{error}"),
+        });
+    }
     for entry in &entries {
-        eprintln!("{} warn RetentionFailed {}", unix_now(), entry.detail);
+        eprintln!("{now_unix} warn RetentionFailed {}", entry.detail);
     }
     with_state(|state| state.entries = entries);
     Ok(())
+}
+
+/// 通知 compaction（§11.3）：刪除 seq 小於保護起點（`protect_from`；`None`＝沒有有效訂閱）且超過
+/// [`NOTIFICATION_RETENTION_SECS`] 的通知。過期 cursor 由 `events_after` 回 `CursorExpired`（M3 規則）。
+pub(crate) fn compact_notifications(
+    connection: &Connection,
+    protect_from: Option<MonitorCursor>,
+    now_unix: u64,
+) -> Result<usize, thala_store::connection::StoreError> {
+    thala_store::write::compact_notifications(
+        connection,
+        protect_from,
+        now_unix.saturating_sub(NOTIFICATION_RETENTION_SECS),
+    )
+}
+
+static SUBSCRIPTIONS: Mutex<BTreeMap<u64, MonitorCursor>> = Mutex::new(BTreeMap::new());
+static NEXT_SUBSCRIPTION: AtomicU64 = AtomicU64::new(0);
+
+fn with_subscriptions<T>(action: impl FnOnce(&mut BTreeMap<u64, MonitorCursor>) -> T) -> T {
+    let mut subscriptions = SUBSCRIPTIONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    action(&mut subscriptions)
+}
+
+/// monitor 一條訂閱連線在記憶體登錄的 cursor（m4-g4-r1-rulings (d)；不持久化、不新增表或檔案格式）。
+/// 訂閱推進時以 [`SubscriptionCursor::advance`] 更新；drop（連線結束）即登出。
+pub(crate) struct SubscriptionCursor {
+    id: u64,
+}
+
+impl SubscriptionCursor {
+    pub(crate) fn register(cursor: MonitorCursor) -> Self {
+        let id = NEXT_SUBSCRIPTION.fetch_add(1, Ordering::Relaxed);
+        with_subscriptions(|subscriptions| subscriptions.insert(id, cursor));
+        Self { id }
+    }
+
+    pub(crate) fn advance(&self, cursor: MonitorCursor) {
+        with_subscriptions(|subscriptions| subscriptions.insert(self.id, cursor));
+    }
+}
+
+impl Drop for SubscriptionCursor {
+    fn drop(&mut self) {
+        with_subscriptions(|subscriptions| subscriptions.remove(&self.id));
+    }
+}
+
+/// 通知 compaction 的保護起點：目前全部有效訂閱 cursor 的最小值；沒有訂閱時為 `None`。
+pub(crate) fn protection_start() -> Option<MonitorCursor> {
+    with_subscriptions(|subscriptions| subscriptions.values().min().copied())
+}
+
+#[allow(clippy::incompatible_msrv)]
+struct LogFileTee {
+    original: Option<fs::File>,
+    writer: Option<io::PipeWriter>,
+    finished: mpsc::Receiver<()>,
+}
+
+static LOG_FILE: Mutex<Option<LogFileTee>> = Mutex::new(None);
+
+/// `--log-file`（§3.9、§11.3）：本行程之後寫到 stderr 的內容照常寫 stderr（docker json-file 輪替），
+/// 同時附加到 `path`；檔案超過 `max_bytes` 時輪替成 `<檔名>.1`（只留一份）。由 daemon 與 Core 的
+/// `main` 在載入設定後呼叫一次；結束前呼叫 [`finish_log_file`] 寫完剩餘輸出。
+#[allow(clippy::incompatible_msrv)]
+pub fn install_log_file(path: &Path, max_bytes: u64) -> io::Result<()> {
+    let mut slot = LOG_FILE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if slot.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "--log-file is already installed",
+        ));
+    }
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)?;
+    }
+    // 先確認檔案可寫，錯誤直接回給呼叫端（而不是在轉接執行緒裡默默失敗）。
+    drop(open_log_file(path)?);
+    let (reader, writer) = io::pipe()?;
+    #[cfg(unix)]
+    let original = {
+        use std::os::fd::AsFd;
+        unix_log::redirect_stderr(writer.as_fd())?
+    };
+    #[cfg(windows)]
+    let original = {
+        use std::os::windows::io::AsHandle;
+        windows_log::redirect_stderr(writer.as_handle())?
+    };
+    let echo = original.try_clone()?;
+    let (done, finished) = mpsc::channel();
+    let log_path = path.to_path_buf();
+    thread::Builder::new()
+        .name("thala-log-file".to_owned())
+        .spawn(move || {
+            copy_log_stream(reader, echo, &log_path, max_bytes);
+            let _ = done.send(());
+        })?;
+    *slot = Some(LogFileTee {
+        original: Some(original),
+        writer: Some(writer),
+        finished,
+    });
+    Ok(())
+}
+
+/// 還原 stderr 並等待 `--log-file` 轉接執行緒寫完剩餘輸出（最多 [`LOG_FILE_FINISH_TIMEOUT`]；子行程
+/// 仍持有轉接管線時不無限等待）。未安裝時不動作。
+pub fn finish_log_file() {
+    let Some(mut tee) = LOG_FILE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
+    else {
+        return;
+    };
+    if let Some(original) = tee.original.take() {
+        #[cfg(unix)]
+        let restored = {
+            use std::os::fd::AsFd;
+            unix_log::replace_stderr(original.as_fd())
+        };
+        #[cfg(windows)]
+        let restored = {
+            use std::os::windows::io::AsHandle;
+            windows_log::replace_stderr(original.as_handle())
+        };
+        if restored.is_err() {
+            return;
+        }
+        // Windows 的 SetStdHandle 不複製 handle：還原後的 stderr 必須保持開啟到行程結束。
+        std::mem::forget(original);
+    }
+    drop(tee.writer.take());
+    let _ = tee.finished.recv_timeout(LOG_FILE_FINISH_TIMEOUT);
+}
+
+fn open_log_file(path: &Path) -> io::Result<fs::File> {
+    fs::OpenOptions::new().create(true).append(true).open(path)
+}
+
+/// 把 `reader` 的內容逐段寫到 `echo`（原本的 stderr）與 `path`；每段寫完後檢查是否超過 `max_bytes`，
+/// 超過即輪替並重新開檔。任一端寫入失敗都不中止另一端；log 檔開不了時下一段再試。
+fn copy_log_stream(mut reader: impl Read, mut echo: impl Write, path: &Path, max_bytes: u64) {
+    let mut file = open_log_file(path).ok();
+    let mut buffer = [0_u8; 8192];
+    loop {
+        let read = match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        let chunk = &buffer[..read];
+        let _ = echo.write_all(chunk);
+        if file.is_none() {
+            file = open_log_file(path).ok();
+        }
+        if let Some(open) = file.as_mut() {
+            if open.write_all(chunk).is_err() {
+                file = None;
+            }
+        }
+        if rotate_log_file(path, max_bytes).unwrap_or(false) {
+            file = open_log_file(path).ok();
+        }
+    }
+    let _ = echo.flush();
 }
 
 /// 最近一輪的 doctor `RetentionFailed` 項目（下一輪重試成功即消失）。
@@ -1118,6 +1299,135 @@ mod tests {
             fs::read_dir(temporary.path()).unwrap().count(),
             1,
             "no second-generation file"
+        );
+    }
+
+    #[allow(clippy::incompatible_msrv)]
+    #[test]
+    fn s17f_retention_log_file_tee_copies_stderr_and_rotates() {
+        let temporary = tempfile::tempdir().unwrap();
+        let log = temporary.path().join("core.log");
+        let (reader, mut writer) = io::pipe().unwrap();
+        let chunk = vec![b'x'; 40];
+        let copier = {
+            let log = log.clone();
+            thread::spawn(move || {
+                let mut echoed = Vec::new();
+                copy_log_stream(reader, &mut echoed, &log, 100);
+                echoed
+            })
+        };
+        for _ in 0..3 {
+            writer.write_all(&chunk).unwrap();
+            writer.flush().unwrap();
+            // Let each write arrive as its own chunk so the rotation point is deterministic.
+            thread::sleep(Duration::from_millis(50));
+        }
+        drop(writer);
+        let echoed = copier.join().unwrap();
+        assert_eq!(echoed.len(), 120, "every byte still reaches stderr");
+        let rotated = temporary.path().join("core.log.1");
+        assert_eq!(
+            fs::metadata(&rotated).unwrap().len(),
+            120,
+            "the file rotates once it passes the limit"
+        );
+        assert!(
+            !log.exists() || fs::metadata(&log).unwrap().len() == 0,
+            "a fresh log file starts after rotation"
+        );
+
+        // An unwritable log path never stops the stderr echo.
+        let (reader, mut writer) = io::pipe().unwrap();
+        writer.write_all(b"still echoed\n").unwrap();
+        drop(writer);
+        let mut echoed = Vec::new();
+        copy_log_stream(
+            reader,
+            &mut echoed,
+            &temporary.path().join("missing/dir/core.log"),
+            100,
+        );
+        assert_eq!(echoed, b"still echoed\n");
+    }
+
+    fn seed_notifications(connection: &Connection, count: i64, created_at_core: i64) {
+        for _ in 0..count {
+            connection
+                .execute(
+                    "INSERT INTO notifications(claim_id, kind, cursor_seq, event_id, created_at_core)
+                     VALUES (NULL, 'claim_submitted', 1,
+                       'compaction-' || (SELECT count(*) FROM notifications), ?1)",
+                    [created_at_core],
+                )
+                .unwrap();
+        }
+    }
+
+    fn notification_sequences(connection: &Connection) -> Vec<i64> {
+        let mut statement = connection
+            .prepare("SELECT notification_seq FROM notifications ORDER BY notification_seq")
+            .unwrap();
+        let rows = statement.query_map([], |row| row.get(0)).unwrap();
+        rows.map(Result::unwrap).collect()
+    }
+
+    #[test]
+    fn s15_notification_compaction_respects_active_cursor() {
+        let connection = open_in_memory().unwrap();
+        let now = 100 * DAY;
+        let old = i64::try_from(now - NOTIFICATION_RETENTION_SECS - 60).unwrap();
+        let recent = i64::try_from(now - 60).unwrap();
+        seed_notifications(&connection, 90, old); // seq 1..=90：過保留期
+        seed_notifications(&connection, 5, recent); // seq 91..=95：未過保留期
+        seed_notifications(&connection, 20, old); // seq 96..=115：過保留期，cursor 之後的不得刪
+        seed_notifications(&connection, 1, recent); // seq 116
+
+        // Two live subscriptions in the monitor's in-memory registry; the protection start is the
+        // smaller cursor. A finished subscription no longer protects anything.
+        let ahead = SubscriptionCursor::register(MonitorCursor(5));
+        let behind = SubscriptionCursor::register(MonitorCursor(100));
+        ahead.advance(MonitorCursor(120));
+        let finished = SubscriptionCursor::register(MonitorCursor(1));
+        drop(finished);
+        let protect = with_subscriptions(|subscriptions| {
+            [ahead.id, behind.id]
+                .iter()
+                .filter_map(|id| subscriptions.get(id).copied())
+                .min()
+        });
+        assert_eq!(protect, Some(MonitorCursor(100)));
+        assert!(protection_start().is_some_and(|start| start <= MonitorCursor(100)));
+
+        let deleted = compact_notifications(&connection, protect, now).unwrap();
+        let mut expected = (91..=95).collect::<Vec<i64>>();
+        expected.extend(100..=116);
+        assert_eq!(notification_sequences(&connection), expected);
+        assert_eq!(
+            deleted,
+            90 + 4,
+            "only rows below the cursor and past retention go"
+        );
+
+        // The active cursor still replays every later event; an older cursor must re-query.
+        let (events, _) =
+            thala_store::facts::events_after(&connection, MonitorCursor(100), 100).unwrap();
+        assert_eq!(
+            events.first().map(|event| event.cursor),
+            Some(MonitorCursor(101))
+        );
+        assert_eq!(events.len(), 16);
+        assert!(matches!(
+            thala_store::facts::events_after(&connection, MonitorCursor(50), 10),
+            Err(thala_domain::projection::MonitorError::CursorExpired { .. })
+        ));
+
+        // Without any active subscription only the retention period applies.
+        drop((ahead, behind));
+        compact_notifications(&connection, None, now).unwrap();
+        assert_eq!(
+            notification_sequences(&connection),
+            vec![91, 92, 93, 94, 95, 116]
         );
     }
 

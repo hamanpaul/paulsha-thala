@@ -7177,6 +7177,28 @@ pub fn insert_notification(
     })
 }
 
+/// 通知 compaction（m4 §11.3；m4-g4-r1-rulings (d)）：刪除 `notification_seq` 小於保護起點
+/// `protect_from`（daemon 內 monitor 目前連線訂閱 cursor 的最小值；`None`＝沒有有效訂閱，只依保留期）
+/// 且 `created_at_core` 早於 `created_before_unix` 的通知。`created_at_core` 為 NULL 者無法判定年齡，保留。
+/// 通知是提示而非 authority（V7）；被刪掉的 cursor 之後由 `events_after` 回 `CursorExpired`（M3 規則）。
+/// 回傳刪除的列數。
+pub fn compact_notifications(
+    connection: &rusqlite::Connection,
+    protect_from: Option<MonitorCursor>,
+    created_before_unix: u64,
+) -> Result<usize, StoreError> {
+    let cutoff = sqlite_units(created_before_unix, "notification retention cutoff")?;
+    let bound = protect_from.map(|cursor| cursor.0);
+    immediate(connection, |tx| {
+        Ok(tx.execute(
+            "DELETE FROM notifications
+             WHERE created_at_core IS NOT NULL AND created_at_core < ?1
+               AND (?2 IS NULL OR notification_seq < ?2)",
+            params![cutoff, bound],
+        )?)
+    })
+}
+
 pub(crate) fn insert_notification_tx(
     tx: &Transaction<'_>,
     claim: Option<&ClaimId>,

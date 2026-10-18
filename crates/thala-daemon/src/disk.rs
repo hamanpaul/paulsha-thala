@@ -6,15 +6,15 @@
 //!   之間只報 doctor `DiskWarn`。
 //! - doctor 欄位：每 300 秒在背景執行緒計算 `volumes`（含 Thala 各區大小）、`worktree_bytes`（有上限的
 //!   走訪：最多 200 萬個 inode 或 10 秒，超過回 `None` 並附原因）與 `thala_refs`。
-//! - daemon 主迴圈經 `schedule::tick` 呼叫 WP0b 凍結的無參數掛點 [`tick`]；掛點拿不到設定與連線，
-//!   因此由 [`install`] 在啟動時安裝設定（retention 與儲存故障閂共用），或由呼叫端直接用 [`tick_with`]。
+//! - daemon 主迴圈經 `schedule::tick` 以 daemon 的連線與設定呼叫 [`tick`]（m4-g4-r2-rulings (e)）；
+//!   daemon-doctor 輸出以 [`doctor_entries`] 彙整本模組、retention 與儲存故障閂的行程內項目。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -45,31 +45,7 @@ const REF_PREFIX: &str = "refs/thala/";
 const CANDIDATE_PREFIX: &str = "refs/thala/candidates";
 const SHIP_PREFIX: &str = "refs/thala/ship";
 
-static INSTALLED: OnceLock<DaemonConfig> = OnceLock::new();
 static STATE: Mutex<DiskState> = Mutex::new(DiskState::new());
-
-/// 安裝 WP13 daemon 端掛點（[`tick`]、`retention::tick`、`storage_fault::probe_tick`）共用的設定。
-/// 只有第一次呼叫生效；未安裝時三個掛點都不動作。
-pub fn install(config: &DaemonConfig) {
-    let _ = INSTALLED.set(config.clone());
-}
-
-/// 已安裝的設定（見 [`install`]）。
-pub(crate) fn installed_config() -> Option<&'static DaemonConfig> {
-    INSTALLED.get()
-}
-
-/// 以設定開本行程的寫入連線（不 migrate；§9.7）。
-pub(crate) fn open_state(
-    config: &DaemonConfig,
-) -> io::Result<thala_store::connection::StoreConnectionReceipt> {
-    thala_store::connection::open_checked(
-        Path::new(&config.paths.state_db),
-        &crate::cli::current_schema_range(),
-        true,
-    )
-    .map_err(|error| io::Error::other(error.to_string()))
-}
 
 /// 有上限的目錄走訪：回傳一般檔案大小總和（不跟隨 symlink）。超過 inode 或時間上限時回 `Err(原因)`。
 /// 根目錄不存在視為 0；走訪中消失或不可讀的子目錄略過。
@@ -190,7 +166,7 @@ pub fn statvfs_bytes(path: &Path) -> io::Result<(u64, u64)> {
 }
 
 /// 一個 Thala 區的大小：`(所在 volume, 區名, bytes)`；bytes 為 `None` 表示走訪超過上限。
-pub(crate) type AreaBytes = (VolumeKind, String, Option<u64>);
+type AreaBytes = (VolumeKind, String, Option<u64>);
 
 /// 量測全部 volume。`walk_areas` 為假時只取 `statvfs`（`thala_bytes` 為 `None`）；量不到的 volume
 /// （路徑不存在等）略過。
@@ -598,30 +574,9 @@ fn with_state<T>(action: impl FnOnce(&mut DiskState) -> T) -> T {
     action(&mut state)
 }
 
-/// 主迴圈經 `schedule::tick` 呼叫（WP0b 凍結的無參數掛點）。使用 [`install`] 安裝的設定，只在有到期
-/// 工作時開連線；未安裝時不動作。錯誤只記錄、不向上傳（磁碟量測不得讓 daemon 主迴圈中止）。
-pub fn tick() -> io::Result<()> {
-    let Some(config) = installed_config() else {
-        return Ok(());
-    };
-    if !with_state(|state| state.advance(config, Instant::now())) {
-        return Ok(());
-    }
-    match open_state(config) {
-        Ok(connection) => tick_with(&connection, config),
-        Err(error) => {
-            eprintln!(
-                "{} warn disk tick could not open the state database: {error}",
-                unix_now()
-            );
-            Ok(())
-        }
-    }
-}
-
-/// 以明確的連線與設定執行一次到期的磁碟工作：收背景量測結果、到期時啟動新的背景量測、到期時判定水位
-/// 並開關 `DiskCritical` gate。錯誤只記錄、不向上傳。
-pub fn tick_with(connection: &Connection, config: &DaemonConfig) -> io::Result<()> {
+/// daemon 主迴圈經 `schedule::tick` 呼叫：收背景量測結果、到期時啟動新的背景量測（每 300 秒）、到期時
+/// 判定水位並開關 `DiskCritical` gate（每 30 秒）。錯誤只記錄、不向上傳（磁碟量測不得讓主迴圈中止）。
+pub fn tick(connection: &Connection, config: &DaemonConfig) -> io::Result<()> {
     let now = Instant::now();
     with_state(|state| {
         state.advance(config, now);
@@ -749,8 +704,8 @@ pub(crate) fn latest_report() -> Option<DiskReport> {
     with_state(|state| state.report.clone())
 }
 
-/// daemon 的行程內 doctor 項目（磁碟水位、`refs/thala` 殘留、retention 失敗、儲存故障）。供主迴圈併入
-/// `daemon-doctor.json`，與 `container::doctor_entry()` 同一用法。
+/// daemon 的行程內 doctor 項目（磁碟水位、`refs/thala` 殘留、retention 失敗、儲存故障）。daemon 主迴圈
+/// 併入 `daemon-doctor.json`（m4-g4-r2-rulings (e)，與 `container::doctor_entry()` 並列）。
 pub fn doctor_entries() -> Vec<DoctorEntry> {
     let mut entries = Vec::new();
     if let Some(report) = latest_report() {
@@ -763,18 +718,13 @@ pub fn doctor_entries() -> Vec<DoctorEntry> {
 }
 
 /// 把最新的磁碟報告填進 doctor view：`volumes`、`worktree_bytes`、`thala_refs`，暫存 ref 計數納入 ship
-/// ref（§11.2），並補上尚未出現的行程內 doctor 項目。
+/// ref（§11.2）。doctor 項目已經由 `daemon-doctor.json` 進入 view，這裡不重複加入。
 pub(crate) fn fill_doctor_view(view: &mut DoctorView) {
     if let Some(report) = latest_report() {
         view.volumes = report.volumes;
         view.worktree_bytes = report.worktree_bytes;
         view.thala_refs = report.refs.records;
         view.temporary_refs = view.temporary_refs.saturating_add(report.refs.ship_refs);
-    }
-    for entry in doctor_entries() {
-        if !view.entries.contains(&entry) {
-            view.entries.push(entry);
-        }
     }
 }
 
@@ -1183,7 +1133,14 @@ mod tests {
             })
         });
         fill_doctor_view(&mut view);
+        let daemon_entries = doctor_entries();
         with_state(|state| state.report = None);
+        assert!(
+            daemon_entries
+                .iter()
+                .any(|entry| entry.kind == DoctorKind::ThalaRefResidual),
+            "daemon-doctor.json carries the residue entries"
+        );
         assert_eq!(
             view.temporary_refs,
             base_temporary + 2,
@@ -1191,10 +1148,6 @@ mod tests {
         );
         assert_eq!(view.thala_refs, inventory.records);
         assert_eq!(view.worktree_bytes, Some(7));
-        assert!(view
-            .entries
-            .iter()
-            .any(|entry| entry.kind == DoctorKind::ThalaRefResidual));
     }
 
     #[cfg(unix)]

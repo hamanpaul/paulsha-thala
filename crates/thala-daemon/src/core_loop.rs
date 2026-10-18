@@ -144,6 +144,7 @@ fn run_loop(
             &mut git,
             &mut target_tips,
         );
+        storage_fault_wiring::observe_tick(&tick, &config);
         if let Err(error) = tick {
             eprintln!("Core tick failed: {error}");
         }
@@ -5449,158 +5450,21 @@ mod cleanup {
 #[cfg(feature = "test-support")]
 pub use cleanup::run_for_test as cleanup_for_test;
 
-/// WP13 檔尾子模組：通知 compaction（規格 §11.3、L2768）。Core 主迴圈（WP9 擁有）以
-/// [`compaction::run_if_due`] 每 [`compaction::COMPACTION_INTERVAL`] 執行一次。
-pub mod compaction {
-    use std::io;
-    use std::sync::Mutex;
-    use std::time::{Duration, Instant};
-
-    use rusqlite::{params, Connection};
-    use thala_domain::projection::MonitorCursor;
-
-    /// 通知的保留期（§11.3：7 天）。
-    pub const NOTIFICATION_RETENTION_SECS: u64 = 7 * 86_400;
-    /// compaction 的執行週期。
-    pub const COMPACTION_INTERVAL: Duration = Duration::from_secs(300);
-
-    static LAST_RUN: Mutex<Option<Instant>> = Mutex::new(None);
-
-    /// 刪除 `notification_seq` 小於全部有效 cursor 的最小值、且 `created_at_core` 早於保留期的通知；
-    /// 沒有有效 cursor 時只依保留期。`created_at_core` 為 NULL（M3 之前寫入）者無法判定年齡，保留。
-    /// 刪除後，早於最舊列的 cursor 由 `events_after` 回 `CursorExpired`（M3 規則），consumer 重新查詢。
-    /// 回傳刪除的列數。
-    pub fn compact_notifications(
-        connection: &Connection,
-        active_cursors: &[MonitorCursor],
-        now_unix: u64,
-        retention_secs: u64,
-    ) -> io::Result<usize> {
-        let cutoff = i64::try_from(now_unix.saturating_sub(retention_secs)).unwrap_or(i64::MAX);
-        let bound = active_cursors.iter().map(|cursor| cursor.0).min();
-        connection
-            .execute(
-                "DELETE FROM notifications
-                 WHERE created_at_core IS NOT NULL AND created_at_core < ?1
-                   AND (?2 IS NULL OR notification_seq < ?2)",
-                params![cutoff, bound],
-            )
-            .map_err(|error| io::Error::other(error.to_string()))
-    }
-
-    /// 到期時執行一次 compaction（Core 沒有持久化的訂閱 cursor 註冊，只依保留期）。未到期回 `Ok(0)`。
-    pub fn run_if_due(connection: &Connection, now_unix: u64) -> io::Result<usize> {
-        let now = Instant::now();
-        {
-            let mut last = LAST_RUN
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if last.is_some_and(|previous| now.duration_since(previous) < COMPACTION_INTERVAL) {
-                return Ok(0);
-            }
-            *last = Some(now);
-        }
-        compact_notifications(connection, &[], now_unix, NOTIFICATION_RETENTION_SECS)
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-        use thala_domain::projection::MonitorError;
-
-        fn seed(connection: &Connection, count: i64, created_at_core: i64) {
-            for _ in 0..count {
-                connection
-                    .execute(
-                        "INSERT INTO notifications(claim_id, kind, cursor_seq, event_id, created_at_core)
-                         VALUES (NULL, 'claim_submitted', 1,
-                           'compaction-' || (SELECT count(*) FROM notifications), ?1)",
-                        [created_at_core],
-                    )
-                    .unwrap();
-            }
-        }
-
-        fn sequences(connection: &Connection) -> Vec<i64> {
-            let mut statement = connection
-                .prepare("SELECT notification_seq FROM notifications ORDER BY notification_seq")
-                .unwrap();
-            let rows = statement.query_map([], |row| row.get(0)).unwrap();
-            rows.map(Result::unwrap).collect()
-        }
-
-        #[test]
-        fn s15_notification_compaction_respects_active_cursor() {
-            let connection = thala_store::connection::open_in_memory().unwrap();
-            let now = 100 * 86_400_u64;
-            let old = i64::try_from(now - NOTIFICATION_RETENTION_SECS - 60).unwrap();
-            let recent = i64::try_from(now - 60).unwrap();
-            seed(&connection, 90, old); // seq 1..=90：過保留期
-            seed(&connection, 5, recent); // seq 91..=95：未過保留期
-            seed(&connection, 20, old); // seq 96..=115：過保留期，但在有效 cursor 之後的部分不得刪
-            seed(&connection, 1, recent); // seq 116
-
-            let deleted = compact_notifications(
-                &connection,
-                &[MonitorCursor(120), MonitorCursor(100)],
-                now,
-                NOTIFICATION_RETENTION_SECS,
-            )
-            .unwrap();
-            let remaining = sequences(&connection);
-            let mut expected = (91..=95).collect::<Vec<i64>>();
-            expected.extend(100..=116);
-            assert_eq!(remaining, expected);
-            assert_eq!(
-                deleted,
-                90 + 4,
-                "only rows below the cursor and past retention go"
-            );
-
-            // The active cursor still replays every later event; an older cursor must re-query.
-            let (events, _) =
-                thala_store::facts::events_after(&connection, MonitorCursor(100), 100).unwrap();
-            assert_eq!(
-                events.first().map(|event| event.cursor),
-                Some(MonitorCursor(101))
-            );
-            assert_eq!(events.len(), 16);
-            assert!(matches!(
-                thala_store::facts::events_after(&connection, MonitorCursor(50), 10),
-                Err(MonitorError::CursorExpired { .. })
-            ));
-
-            // Without any active cursor only the retention period applies.
-            compact_notifications(&connection, &[], now, NOTIFICATION_RETENTION_SECS).unwrap();
-            assert_eq!(sequences(&connection), vec![91, 92, 93, 94, 95, 116]);
-        }
-    }
-}
-
-/// WP13 檔尾子模組：Core 端的儲存故障閂接線（規格 §11.2）。Core 主迴圈（WP9 擁有）在每次 tick 前以
-/// [`storage_fault_wiring::tick_allowed`] 判斷是否依退避略過收取、派工與狀態寫入，tick 後以
-/// [`storage_fault_wiring::observe_tick`] 回報結果；Core 不做寫入探測（探測屬 daemon），以連續 2 次成功的
-/// tick 解除自己的行程內閂。
+/// WP13 檔尾子模組：Core 端的儲存故障閂接線（規格 §11.2；m4-g4-r1-rulings (d)）。Core 主迴圈（WP9 擁有）
+/// 在 tick 錯誤處理處以一行呼叫 [`storage_fault_wiring::observe_tick`]：儲存類錯誤觸發 Core 的行程內閂、
+/// 寫故障檔（容器模式），並在此等到退避到期才回到主迴圈，所以收取、派工與狀態寫入不會每個 tick 重試；
+/// 成功的 tick 計入連續成功數，連續 2 次即解除閂（Core 不做寫入探測，探測屬 daemon）。通知 compaction
+/// 依同一裁決改在 daemon 端（`retention::tick`），本檔不再有 compaction 子模組。
 pub mod storage_fault_wiring {
     use std::io;
 
     use crate::config::DaemonConfig;
 
-    /// 閂未觸發，或退避已到期時回 `true`。
-    pub fn tick_allowed(now_unix: u64) -> bool {
-        crate::storage_fault::retry_due(now_unix)
-    }
-
-    /// 回報一次 tick 的結果：儲存類錯誤觸發或延長閂並寫故障檔（容器模式）；成功計入連續成功數。
-    pub fn observe_tick(result: &io::Result<()>, config: &DaemonConfig, now_unix: u64) {
+    /// 回報一次 Core tick 的結果（見模組說明）；等待退避期間仍觀察停止請求。
+    pub fn observe_tick(result: &io::Result<()>, config: &DaemonConfig) {
         let path = crate::storage_fault::fault_path(config);
-        match result {
-            Ok(()) => {
-                crate::storage_fault::report_success(path.as_deref());
-            }
-            Err(error) => {
-                crate::storage_fault::report_failure("core", error, path.as_deref(), now_unix);
-            }
-        }
+        crate::storage_fault::observe_tick("core", result, path.as_deref(), &|| {
+            super::stop_requested(&config.paths.state_dir)
+        });
     }
 }

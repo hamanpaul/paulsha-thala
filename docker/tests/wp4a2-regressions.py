@@ -34,14 +34,17 @@ class DriverTests(unittest.TestCase):
         import sqlite3
         source = SCRIPT.split('assert_live_launch_process() {', 1)[1].split(
             "<<'PY'\n", 1)[1].split('\nPY\n', 1)[0]
-        for persona, uid, accepted in [('planner', 24000, True), ('builder', 24100, True),
-                                        ('reviewer', 24200, True), ('planner', 24100, False)]:
-            with self.subTest(persona=persona, uid=uid), tempfile.TemporaryDirectory() as directory:
+        for persona, uid, lease_uid, parent, accepted in [
+                ('planner', 24000, 24000, 42, True), ('builder', 24100, 24100, 42, True),
+                ('reviewer', 24200, 24200, 42, True), ('planner', 24100, 24100, 42, False),
+                ('planner', 24000, 24001, 42, False), ('planner', 24000, 24000, 1, False)]:
+            with self.subTest(persona=persona, uid=uid, lease_uid=lease_uid, parent=parent), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 for pid, user in [(42, 0), (43, uid)]:
                     process = root / 'proc' / str(pid)
                     process.mkdir(parents=True)
-                    (process / 'stat').write_text(f'{pid} (fixture) ' + ' '.join(['S'] + ['0'] * 18 + ['100']))
+                    (process / 'stat').write_text(f'{pid} (fixture) ' + ' '.join(
+                        ['S', str(parent if pid == 43 else 0)] + ['0'] * 17 + ['100']))
                     (process / 'status').write_text(f'Uid:\t{user}\nGid:\t{user}\nGroups:\t\n')
                     (process / 'cmdline').write_bytes(b'fixture\0--thala-nonce=nonce\0')
                 (root / 'wp4a1-child.pid').write_text('43')
@@ -50,7 +53,7 @@ class DriverTests(unittest.TestCase):
                     db.executescript('CREATE TABLE jobs(job_id,attempt,persona);'
                                      'CREATE TABLE uid_leases(job_id,attempt,pool,uid,gid,released_seq);')
                     db.execute('INSERT INTO jobs VALUES(?,?,?)', ('job', 1, persona))
-                    db.execute('INSERT INTO uid_leases VALUES(?,?,?,?,?,NULL)', ('job', 1, persona, uid, uid))
+                    db.execute('INSERT INTO uid_leases VALUES(?,?,?,?,?,NULL)', ('job', 1, persona, lease_uid, lease_uid))
                 (root / 'daemon.json').write_text(json.dumps({'paths': {'runtime_root': directory}}))
                 runtime = root / 'job-job@1'
                 runtime.mkdir()

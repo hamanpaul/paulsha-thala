@@ -510,7 +510,7 @@ PY
 }
 
 assert_live_launch_process() {
-  local name="$1" launch_ref="$2" job_id attempt pid start_time
+  local name="$1" launch_ref="$2" job_id attempt pid start_time runtime_path
   IFS='|' read -r job_id attempt pid start_time <<< "$launch_ref"
   docker exec -i -u 0 "$name" python3 - "$job_id" "$attempt" "$pid" "$start_time" <<'PY'
 import pathlib
@@ -551,13 +551,23 @@ launch = json.loads((pathlib.Path(config['paths']['runtime_root']) / f'job-{job_
 assert ('--thala-nonce=' + launch['nonce']).encode() in cmdline.split(b'\0'), 'wrapper nonce mismatch'
 assert child_gid == child_uid, (child_gid, child_uid)
 assert groups.split()[1:] == [], groups
+ancestor = int(child_text)
+seen = set()
+while ancestor != int(pid) and ancestor > 1 and ancestor not in seen:
+    seen.add(ancestor)
+    ancestor_stat = (pathlib.Path('/proc') / str(ancestor) / 'stat').read_text()
+    ancestor = int(ancestor_stat[ancestor_stat.rfind(')') + 2:].split()[1])
+assert ancestor == int(pid), (child_text, pid, seen)
 assert child.joinpath('cmdline').read_bytes(), f'/proc/{child_text}/cmdline is empty'
 assert cmdline, f'/proc/{pid}/cmdline is empty'
 print(f'launch record {job_id}@{attempt} wrapper {pid} is root; child {child_text} UID {child_uid}')
 PY
   if [[ "${WP8_READY:-0}" == 1 ]]; then
     [[ -n "${WP4A2_PROCESS_PROBE:-}" ]] || { echo 'F-IMG10 process probe is unset' >&2; exit 1; }
-    docker exec -u 0 "$name" /opt/wp4a2/process-probe "$pid" "$start_time" alive
+    runtime_path="$(docker exec -u 0 "$name" python3 -c 'import json,pathlib,sys
+config=json.loads(pathlib.Path("/etc/thala/daemon.json").read_text())
+print(pathlib.Path(config["paths"]["runtime_root"]) / f"job-{sys.argv[1]}@{sys.argv[2]}" / "runtime.json")' "$job_id" "$attempt")"
+    docker exec -u 0 "$name" /opt/wp4a2/process-probe "$pid" "$start_time" alive "$runtime_path"
   fi
 }
 
@@ -1697,11 +1707,10 @@ print(f'leased UID {uid}: stat/status/cmdline readable')
 PY
   launch_ref="$(launched_job_ref "$runtime_name" wp4a1-init2)"
   [[ -n "$launch_ref" ]] || { echo 'F-C8B3 launched job has no wrapper pid' >&2; exit 1; }
-  IFS='|' read -r _job_id _attempt wrapper_pid wrapper_start <<< "$launch_ref"
-  [[ -n "${WP4A2_PROCESS_PROBE:-}" ]] || { echo 'F-C8B3 process probe is unset' >&2; exit 1; }
-  leased_start="$(docker exec -u 0 "$runtime_name" python3 -c 'import pathlib,sys
-s=(pathlib.Path("/proc")/sys.argv[1]/"stat").read_text(); print(s[s.rfind(")")+2:].split()[19])' "$child_pid")"
-  docker exec -u 0 "$runtime_name" /opt/wp4a2/process-probe "$child_pid" "$leased_start" alive
+  # The process port accepts a wrapper RuntimeRecord, not a fabricated envelope
+  # for a setsid descendant. Verify the child's active UID lease as well as the
+  # root wrapper identity, then inspect that job through the production port.
+  assert_live_launch_process "$runtime_name" "$launch_ref"
   mark_passed F-C8B3
 
   for restart in $(seq 1 10); do

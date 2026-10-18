@@ -98,6 +98,9 @@ docker run --rm --network none --user 0 --read-only \
     mkdir -p /tmp/cargo
     cp -a /opt/rust/cargo/registry /tmp/cargo/registry
     chmod -R u+w /tmp/cargo
+    CARGO_HOME=/tmp/cargo cargo test --offline --locked --release \
+      --manifest-path /workspace/docker/tests/wp4a2-process-probe/Cargo.toml \
+      --target-dir /tmp/process-probe-target
     CARGO_HOME=/tmp/cargo cargo build --offline --locked --release \
       --manifest-path /workspace/docker/tests/wp4a2-process-probe/Cargo.toml \
       --target-dir /tmp/process-probe-target

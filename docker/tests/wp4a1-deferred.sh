@@ -590,15 +590,21 @@ wait_ready() {
 
 daemon_pid() {
   docker exec -u 0 "$1" python3 -c 'import pathlib
-for entry in pathlib.Path("/proc").iterdir():
+proc = pathlib.Path("/proc")
+for entry in proc.iterdir():
     if not entry.name.isdigit(): continue
     try:
-        cmd = (entry / "cmdline").read_bytes()
-    except OSError:
+        argv = (entry / "cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+        # thala-init spawns daemon mode without arguments. job-wrapper and
+        # --build-info use the same executable; forked measurements inherit argv.
+        if argv != [b"/opt/thala/bin/thala-daemon"]: continue
+        status = (entry / "status").read_text().splitlines()
+        parent = int(next(line.split()[1] for line in status if line.startswith("PPid:")))
+        if (proc / str(parent) / "comm").read_text().strip() != "thala-init": continue
+    except (OSError, ValueError, StopIteration):
         continue
-    if cmd.split(b"\0", 1)[0] == b"/opt/thala/bin/thala-daemon":
-        print(entry.name)
-        break'
+    print(entry.name)
+    break'
 }
 
 process_snapshot() {
@@ -720,16 +726,21 @@ wait_new_daemon() {
 }
 
 wait_health() {
-  local name="$1" wanted_state="$2" minimum_starts="$3" attempt
+  local name="$1" wanted_state="$2" minimum_starts="$3" expected_restarts="${4:-}" attempt
   for attempt in $(seq 1 900); do
     if docker exec -u 0 "$name" python3 -c 'import json,sys
 health=json.load(open("/run/thala/init-health.json"))
-raise SystemExit(0 if health["state"] == sys.argv[1] and health["daemon_starts"] >= int(sys.argv[2]) else 1)' \
-      "$wanted_state" "$minimum_starts" >/dev/null 2>&1; then return 0; fi
+matches = (health["state"] == sys.argv[1] and health["daemon_starts"] >= int(sys.argv[2])
+           and (not sys.argv[3] or health["window_restarts"] == int(sys.argv[3])))
+raise SystemExit(0 if matches else 1)' \
+      "$wanted_state" "$minimum_starts" "$expected_restarts" >/dev/null 2>&1; then return 0; fi
     sleep 0.1
   done
-  docker logs "$name" >&2 || true
-  echo "$name init-health.json did not reach state=$wanted_state daemon_starts>=$minimum_starts" >&2
+  echo "$name actual init-health.json:" >&2
+  docker exec -u 0 "$name" cat /run/thala/init-health.json >&2 || true
+  echo "$name last 50 thala-init/daemon log lines:" >&2
+  docker logs --tail 50 "$name" >&2 || true
+  echo "$name init-health.json did not reach state=$wanted_state daemon_starts>=$minimum_starts window_restarts=${expected_restarts:-any}" >&2
   return 1
 }
 
@@ -1715,11 +1726,14 @@ PY
 
   for restart in $(seq 1 10); do
     old_pid="$(daemon_pid "$runtime_name")"
+    [[ "$old_pid" =~ ^[1-9][0-9]*$ ]] || { echo 'F-INIT2 supervised daemon PID is absent' >&2; exit 1; }
+    echo "F-INIT2 kill $restart/10: supervised daemon pid=$old_pid" >&2
+    docker exec -u 0 "$runtime_name" cat /run/thala/init-health.json >&2
     docker exec -u 0 "$runtime_name" /bin/kill -9 "$old_pid"
     if (( restart < 10 )); then
       wait_new_daemon "$runtime_name" "$old_pid"
     else
-      wait_health "$runtime_name" restarts_exhausted 10
+      wait_health "$runtime_name" restarts_exhausted 10 9
     fi
   done
   child_active || { echo 'F-INIT2 setsid job died while the real daemon exhausted restarts' >&2; exit 1; }
@@ -1728,7 +1742,7 @@ PY
     exit 1
   }
   docker kill --signal HUP "$runtime_name" >/dev/null
-  wait_health "$runtime_name" running 11
+  wait_health "$runtime_name" running 11 0
   [[ "$(docker exec -u 0 "$runtime_name" cat /run/thala/instance-id)" == "$instance_before" ]] || {
     echo 'F-INIT2 runtime instance changed after exhausted-state SIGHUP' >&2
     exit 1
@@ -1740,7 +1754,7 @@ print(db.execute("SELECT terminal_collected FROM jobs WHERE job_id=? AND attempt
   [[ "$collected" == 0 ]] || { echo 'F-INIT2 collected the job while its escaped child was alive' >&2; exit 1; }
 
   docker kill --signal HUP "$runtime_name" >/dev/null
-  wait_health "$runtime_name" running 12
+  wait_health "$runtime_name" running 12 0
   child_active || { echo 'F-INIT2 setsid job died during normal daemon reload' >&2; exit 1; }
   [[ "$(docker exec -u 0 "$runtime_name" cat /run/thala/instance-id)" == "$instance_before" ]] || {
     echo 'F-INIT2 runtime instance changed during normal daemon reload' >&2

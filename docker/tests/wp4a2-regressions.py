@@ -15,6 +15,76 @@ SCRIPT = Path(__file__).with_name('wp4a1-deferred.sh').read_text()
 
 
 class DriverTests(unittest.TestCase):
+    def test_f_init2_daemon_pid_excludes_wrappers_and_orphaned_measurements(self):
+        helper = 'daemon_pid() {' + SCRIPT.split('daemon_pid() {', 1)[1].split(
+            '\nprocess_snapshot()', 1)[0]
+        for live_daemon, decoy in ((live, index) for live in (True, False) for index in range(4)):
+            with self.subTest(live_daemon=live_daemon, decoy=decoy), tempfile.TemporaryDirectory() as directory:
+                proc = Path(directory) / 'proc'
+                # job-wrapper shares argv[0] with the daemon; forked measurements even
+                # share the whole argv. After SIGKILL both can outlive the supervised PID.
+                decoys = [
+                    (9, 1, 'thala-daemon', ['/opt/thala/bin/thala-daemon', 'job-wrapper']),
+                    (10, 7, 'thala-daemon', ['/opt/thala/bin/thala-daemon', '--build-info']),
+                    (11, 1, 'thala-daemon', ['/opt/thala/bin/thala-daemon']),
+                    (12, 7, 'thala-daemon', ['/opt/thala/bin/thala-daemon', 'job-wrapper']),
+                ]
+                processes = [
+                    (1, 0, 'tini', ['/usr/bin/tini']),
+                    (7, 1, 'thala-init', ['/opt/thala/bin/thala-init']),
+                    decoys[decoy],
+                ]
+                if live_daemon:
+                    processes.append((20, 7, 'thala-daemon', ['/opt/thala/bin/thala-daemon']))
+                for pid, parent, comm, argv in processes:
+                    entry = proc / str(pid)
+                    entry.mkdir(parents=True)
+                    (entry / 'status').write_text(f'State:\tS (sleeping)\nPPid:\t{parent}\nUid:\t0\t0\t0\t0\n')
+                    (entry / 'comm').write_text(comm + '\n')
+                    (entry / 'cmdline').write_bytes(b'\0'.join(arg.encode() for arg in argv) + b'\0')
+                actual = helper.replace('pathlib.Path("/proc")', f'pathlib.Path({json.dumps(str(proc))})')
+                program = '''set -eu
+docker() { shift 4; "$@"; }
+''' + actual + '\ndaemon_pid container\n'
+                result = subprocess.run(['bash', '-c', program], text=True, capture_output=True, timeout=2)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), '20' if live_daemon else '')
+
+    def test_f_init2_wait_health_requires_reset_counters_and_dumps_timeout_evidence(self):
+        helper = 'wait_health() {' + SCRIPT.split('wait_health() {', 1)[1].split('\n}\n', 1)[0] + '\n}\n'
+        for state, starts, restarts, accepted in [
+                ('backoff', 10, 9, False), ('running', 11, 9, False),
+                ('running', 11, 0, True), ('running', 10, 0, False)]:
+            with self.subTest(state=state, starts=starts, restarts=restarts), tempfile.TemporaryDirectory() as directory:
+                health = Path(directory) / 'init-health.json'
+                contents = json.dumps({'state': state, 'daemon_starts': starts,
+                                       'window_restarts': restarts, 'last_exit': 'signal 9'}) + '\n'
+                health.write_text(contents)
+                actual = helper.replace('/run/thala/init-health.json', str(health))
+                program = '''set -eu
+seq() { echo 1; }
+sleep() { :; }
+docker() {
+  if [[ "$1" == exec ]]; then shift 4; "$@";
+  elif [[ "$1" == logs ]]; then
+    # Docker owns the --tail option at this external boundary.
+    if [[ "$2" == --tail && "$3" == 50 ]]; then first=21; else first=1; fi
+    for ((line=first; line<=70; line++)); do echo "init-log-$line"; done
+  else return 2; fi
+}
+''' + actual + '\nwait_health container running 11 0\n'
+                result = subprocess.run(['bash', '-c', program], text=True, capture_output=True, timeout=2)
+                if accepted:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout + result.stderr, '')
+                else:
+                    self.assertNotEqual(result.returncode, 0, 'accepted health before SIGHUP reset or restart')
+                    self.assertIn(contents, result.stderr, 'missing actual init-health.json')
+                    self.assertIn('init-log-21\n', result.stderr)
+                    self.assertIn('init-log-70\n', result.stderr)
+                    self.assertNotIn('init-log-20\n', result.stderr)
+                    self.assertIn('window_restarts=0', result.stderr)
+
     def test_f_img10_keeps_all_configured_uid_pools(self):
         marker = "config['docker_api_reachable_ack'] = False"
         source = ("import json,pathlib,sys\npath = pathlib.Path(sys.argv[1])\n"

@@ -30,6 +30,21 @@ def wrapper(name: str, version: str) -> str:
         version_output = f"printf '%s (Claude Code)\\n' {rendered_version}"
     else:
         version_output = f"printf '%s %s\\n' {shlex.quote(name)} {rendered_version}"
+    claude_auth = ""
+    if name == "claude":
+        claude_auth = """if [ "${1-}" = "auth" ] && [ "${2-}" = "status" ]; then
+  if [ -n "${THALA_FAKE_SCENARIO:-}" ] && [ -f "${THALA_FAKE_SCENARIO}" ]; then
+    export THALA_FAKE_AS="$name"
+    exec /opt/harness/libexec/thala-fake-harness "$@"
+  fi
+  if [ -f "${HOME:-}/.claude/.credentials.json" ]; then
+    printf '{"loggedIn": true}\\n'
+  else
+    printf '{"loggedIn": false}\\n'
+  fi
+  exit 0
+fi
+"""
     return f"""#!/bin/sh
 set -eu
 name={shlex.quote(name)}
@@ -37,7 +52,7 @@ if [ "${{1-}}" = "--version" ]; then
   {version_output}
   exit 0
 fi
-export THALA_FAKE_AS="$name"
+{claude_auth}export THALA_FAKE_AS="$name"
 exec /opt/harness/libexec/thala-fake-harness "$@"
 """
 

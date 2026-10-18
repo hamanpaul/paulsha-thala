@@ -981,7 +981,7 @@ fn launch_one_inner(
         return Ok(());
     }
     // 儲存故障閂（§11.2、m4-g4-r1-rulings (d)）觸發期間不 launch，走與 gate 拒絕相同的「不 launch」路徑。
-    if !crate::storage_fault::launch_allowed()
+    if !crate::storage_fault::launch_allowed(config)
         || !thala_store::write::begin_launch(connection, &job.r#ref, isolation).map_err(store_io)?
     {
         isolate_unlaunched(config, job, &[&runtime_dir, &job_home, &skill_mount])?;

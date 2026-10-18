@@ -581,13 +581,14 @@ pub fn tick(connection: &Connection, config: &DaemonConfig) -> io::Result<()> {
     with_state(|state| {
         state.advance(config, now);
         if let Some(sample) = state.finished.take() {
-            apply_sample(state, connection, sample, unix_now());
+            apply_sample(state, connection, config, sample, unix_now());
         }
         if due(state.last_watermark, WATERMARK_INTERVAL, now) {
             state.last_watermark = Some(now);
             let volumes = sample_volumes(config, false);
             if let Err(error) = apply_watermarks(state, connection, &config.disk, volumes) {
                 eprintln!("{} warn disk watermark update failed: {error}", unix_now());
+                let _ = crate::storage_fault::daemon_result(Err::<(), _>(error), config);
             }
         }
     });
@@ -615,6 +616,7 @@ fn spawn_sample(config: DaemonConfig) -> Option<Receiver<SampleReport>> {
 fn apply_sample(
     state: &mut DiskState,
     connection: &Connection,
+    config: &DaemonConfig,
     sample: SampleReport,
     now_unix: u64,
 ) {
@@ -644,6 +646,10 @@ fn apply_sample(
         freshness_error.as_deref(),
     ) {
         eprintln!("{now_unix} warn disk sample freshness write failed: {error}");
+        let _ = crate::storage_fault::daemon_result(
+            Err::<(), _>(io::Error::other(error.to_string())),
+            config,
+        );
     }
 }
 
@@ -1003,7 +1009,7 @@ mod tests {
         assert_eq!(sample.worktree_bytes, Ok(123));
         assert!(sample.refs.is_err(), "this fixture has no repository");
 
-        apply_sample(&mut state, &connection, sample, 500);
+        apply_sample(&mut state, &connection, &config, sample, 500);
         let report = state.report.as_ref().unwrap();
         assert_eq!(report.worktree_bytes, Some(123));
         assert!(report

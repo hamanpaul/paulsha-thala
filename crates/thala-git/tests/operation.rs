@@ -609,7 +609,6 @@ fn git_unimplemented_operations_are_rejected_not_unknown() {
     let mut fixture = RepoFixture::init(false);
     fixture.commit_file("base.txt", b"base\n", "base");
     for kind in [
-        GitOperationKind::Merge,
         GitOperationKind::CreatePullRequest,
         GitOperationKind::CloseIssue,
         GitOperationKind::Archive,

@@ -589,11 +589,13 @@ pub(crate) fn remove_path(path: &Path) -> io::Result<()> {
 struct RetentionState {
     last_run: Option<Instant>,
     entries: Vec<DoctorEntry>,
+    worker: Option<mpsc::Receiver<Vec<DoctorEntry>>>,
 }
 
 static STATE: Mutex<RetentionState> = Mutex::new(RetentionState {
     last_run: None,
     entries: Vec::new(),
+    worker: None,
 });
 
 fn with_state<T>(action: impl FnOnce(&mut RetentionState) -> T) -> T {
@@ -611,40 +613,85 @@ fn current_interval() -> Duration {
     }
 }
 
-fn run_due(now: Instant) -> bool {
-    let interval = current_interval();
-    with_state(|state| {
-        state
-            .last_run
-            .map_or(true, |previous| now.duration_since(previous) >= interval)
-    })
+/// Queue retention on a dedicated worker. Its own connection is held only during the pass;
+/// the daemon keeps polling and previous doctor failures stay visible until the retry finishes.
+pub fn tick(_connection: &Connection, config: &DaemonConfig) -> io::Result<()> {
+    let config = config.clone();
+    tick_with_work(Instant::now(), move || {
+        let mut entries = Vec::new();
+        let outcome = (|| -> io::Result<()> {
+            let connection = thala_store::connection::open_checked(
+                Path::new(&config.paths.state_db),
+                &crate::cli::current_schema_range(),
+                true,
+            )
+            .map_err(|error| io::Error::other(error.to_string()))?;
+            entries = run_pass(&connection, &config, unix_now(), &mut |_, path| {
+                remove_path(path)
+            });
+            compact_notifications(&connection, protection_start(), unix_now())
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            Ok(())
+        })();
+        if let Err(error) = &outcome {
+            entries.push(retention_error(format!("retention：{error}")));
+        }
+        let _ = crate::storage_fault::daemon_result(outcome, &config);
+        entries
+    });
+    Ok(())
 }
 
-/// daemon 主迴圈經 `schedule::tick` 呼叫：到期時（一般每 300 秒；`DiskCritical` 時每 30 秒）執行一次
-/// retention 與通知 compaction。錯誤只記錄成 doctor `RetentionFailed`、不向上傳，tick 不中止。
-pub fn tick(connection: &Connection, config: &DaemonConfig) -> io::Result<()> {
-    let now = Instant::now();
-    if !run_due(now) {
-        return Ok(());
+fn retention_error(detail: String) -> DoctorEntry {
+    DoctorEntry {
+        kind: DoctorKind::RetentionFailed,
+        claim: None,
+        job: None,
+        detail,
     }
-    with_state(|state| state.last_run = Some(now));
-    let now_unix = unix_now();
-    let mut entries = run_pass(connection, config, now_unix, &mut |_, path| {
-        remove_path(path)
+}
+
+fn tick_with_work(now: Instant, work: impl FnOnce() -> Vec<DoctorEntry> + Send + 'static) {
+    let interval = current_interval();
+    with_state(|state| {
+        if let Some(receiver) = &state.worker {
+            match receiver.try_recv() {
+                Ok(entries) => {
+                    state.entries = entries;
+                    state.worker = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    state.entries = vec![retention_error("retention worker stopped".into())];
+                    state.worker = None;
+                }
+            }
+        }
+        if state
+            .last_run
+            .is_some_and(|previous| now.saturating_duration_since(previous) < interval)
+        {
+            return;
+        }
+        let (sender, receiver) = mpsc::channel();
+        match thread::Builder::new()
+            .name("thala-retention".into())
+            .spawn(move || {
+                let entries = work();
+                for entry in &entries {
+                    eprintln!("{} warn RetentionFailed {}", unix_now(), entry.detail);
+                }
+                let _ = sender.send(entries);
+            }) {
+            Ok(_) => {
+                state.last_run = Some(now);
+                state.worker = Some(receiver);
+            }
+            Err(error) => {
+                state.entries = vec![retention_error(format!("retention worker：{error}"))]
+            }
+        }
     });
-    if let Err(error) = compact_notifications(connection, protection_start(), now_unix) {
-        entries.push(DoctorEntry {
-            kind: DoctorKind::RetentionFailed,
-            claim: None,
-            job: None,
-            detail: format!("通知 compaction：{error}"),
-        });
-    }
-    for entry in &entries {
-        eprintln!("{now_unix} warn RetentionFailed {}", entry.detail);
-    }
-    with_state(|state| state.entries = entries);
-    Ok(())
 }
 
 /// 通知 compaction（§11.3）：刪除 seq 小於保護起點（`protect_from`；`None`＝沒有有效訂閱）且超過
@@ -708,6 +755,32 @@ struct LogFileTee {
 }
 
 static LOG_FILE: Mutex<Option<LogFileTee>> = Mutex::new(None);
+
+/// Core writes its own log and inherits the original stderr, never the daemon tee pipe.
+pub fn configure_core_log(
+    command: &mut std::process::Command,
+    config: &DaemonConfig,
+) -> io::Result<()> {
+    let slot = LOG_FILE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(original) = slot.as_ref().and_then(|tee| tee.original.as_ref()) {
+        configure_core_log_to(command, config, original)?;
+    }
+    Ok(())
+}
+
+fn configure_core_log_to(
+    command: &mut std::process::Command,
+    config: &DaemonConfig,
+    original: &fs::File,
+) -> io::Result<()> {
+    command
+        .arg("--log-file")
+        .arg(Path::new(&config.paths.state_dir).join("core.log"));
+    command.stderr(std::process::Stdio::from(original.try_clone()?));
+    Ok(())
+}
 
 /// `--log-file`（§3.9、§11.3）：本行程之後寫到 stderr 的內容照常寫 stderr（docker json-file 輪替），
 /// 同時附加到 `path`；檔案超過 `max_bytes` 時輪替成 `<檔名>.1`（只留一份）。由 daemon 與 Core 的
@@ -1039,31 +1112,79 @@ mod tests {
     fn s17f_retention_failure_reports_and_retries() {
         let fixture = Fixture::new();
         fixture.job("job-locked", true, true);
+        fixture.job("job-z-removable", true, true);
         let locked = fixture.directory("mounts/job-locked@1");
-        let mut attempts = 0;
-        let failures = run_pass(
-            &fixture.connection,
-            &fixture.config,
-            unix_now(),
-            &mut |_, path| {
-                assert_eq!(path, locked.as_path());
-                attempts += 1;
-                Err(io::Error::from(io::ErrorKind::PermissionDenied))
-            },
+        let removable = fixture.directory("mounts/job-z-removable@1");
+        fs::create_dir_all(&fixture.config.paths.state_dir).unwrap();
+        fixture
+            .connection
+            .execute("VACUUM INTO ?1", [&fixture.config.paths.state_db])
+            .unwrap();
+        let config = fixture.config.clone();
+        let failed_path = locked.clone();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let now = Instant::now();
+        tick_with_work(now, move || {
+            let connection =
+                thala_store::connection::open_read_only(Path::new(&config.paths.state_db)).unwrap();
+            run_pass(&connection, &config, unix_now(), &mut |_, path| {
+                if path == failed_path {
+                    started_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    Err(io::ErrorKind::PermissionDenied.into())
+                } else {
+                    remove_path(path)
+                }
+            })
+        });
+        assert!(
+            now.elapsed() < Duration::from_millis(200),
+            "retention must not block tick"
         );
-        assert_eq!(attempts, 1);
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // While deletion is pending, polling tick must return without waiting for it.
+        tick_with_work(now, || panic!("one retention worker at a time"));
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while doctor_entries().is_empty() && Instant::now() < deadline {
+            tick_with_work(now, || panic!("must respect the retention interval"));
+            thread::yield_now();
+        }
+        let failures = doctor_entries();
         assert_eq!(failures.len(), 1, "{failures:?}");
         assert_eq!(failures[0].kind, DoctorKind::RetentionFailed);
         assert_eq!(
             failures[0].job.as_ref().map(|job| job.job.as_ref()),
             Some("job-locked")
         );
-        assert!(locked.exists(), "the pass finished without aborting");
+        assert!(locked.exists());
+        assert!(
+            !removable.exists(),
+            "failure of the first target must not stop the second deletion"
+        );
 
-        // The next pass retries the same target and clears the failure once it succeeds.
-        let (failures, removed) = fixture.run(unix_now());
-        assert!(failures.is_empty());
-        assert_eq!(removed, vec![(Category::SkillMount, locked.clone())]);
+        let config = fixture.config.clone();
+        let next = now + RETENTION_INTERVAL;
+        tick_with_work(next, move || {
+            let connection =
+                thala_store::connection::open_read_only(Path::new(&config.paths.state_db)).unwrap();
+            run_pass(&connection, &config, unix_now(), &mut |_, path| {
+                remove_path(path)
+            })
+        });
+        assert!(
+            !doctor_entries().is_empty(),
+            "previous failures remain until retry completes"
+        );
+        while !doctor_entries().is_empty() && Instant::now() < deadline {
+            tick_with_work(next, || panic!("must not start a duplicate retry"));
+            thread::yield_now();
+        }
+        assert!(
+            doctor_entries().is_empty(),
+            "successful retry clears doctor entries"
+        );
         assert!(!locked.exists());
     }
 
@@ -1303,6 +1424,29 @@ mod tests {
     }
 
     #[allow(clippy::incompatible_msrv)]
+    #[cfg(unix)]
+    #[test]
+    fn s17f_log_file_core_uses_original_stderr_and_its_own_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = test_config(directory.path());
+        let stderr_path = directory.path().join("original-stderr");
+        let original = fs::File::create(&stderr_path).unwrap();
+        let mut command = std::process::Command::new("sh");
+        command.args(["-c", "printf '%s' \"$*\"; printf core-stderr >&2", "core"]);
+        configure_core_log_to(&mut command, &config, &original).unwrap();
+        let output = command.output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!("--log-file {}/core.log", config.paths.state_dir)
+        );
+        assert!(
+            output.stderr.is_empty(),
+            "Core stderr must not use the daemon pipe"
+        );
+        assert_eq!(fs::read(&stderr_path).unwrap(), b"core-stderr");
+    }
+
     #[test]
     fn s17f_retention_log_file_tee_copies_stderr_and_rotates() {
         let temporary = tempfile::tempdir().unwrap();

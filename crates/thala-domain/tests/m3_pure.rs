@@ -237,6 +237,7 @@ fn terminal(launch: &LaunchRecord) -> thala_domain::job::TerminalRecord {
         timed_out: false,
         stragglers_killed: 0,
         rate_limit_retry_after_secs: None,
+        quota_windows: Vec::new(),
         observed_agent_model: matches!(launch.kind, LaunchKind::Harness)
             .then(|| launch.agent_model.clone()),
         payload: None,

@@ -391,7 +391,7 @@ fn close_dispatch_gate_origin_tx(
     Ok(true)
 }
 
-pub(crate) fn set_dispatch_gate_tx(
+pub fn set_dispatch_gate_tx(
     tx: &Transaction<'_>,
     reason: thala_domain::release::DispatchGateReason,
     origin: &str,
@@ -2969,6 +2969,60 @@ pub fn dispatch_job_with_api_budget_and_trace(
     api_reserve_per_job: Option<thala_domain::budget::Units>,
     selection_trace: Option<&thala_domain::resource::FallbackTrace>,
 ) -> Result<DispatchOutcome, StoreError> {
+    dispatch_job_with_reservations_and_trace(
+        connection,
+        record,
+        worktree_capacity,
+        now,
+        api_profile,
+        api_reserve_per_job,
+        selection_trace,
+        &std::collections::BTreeMap::new(),
+        None,
+    )
+}
+
+/// WP7 dispatch: configured subscription reservation and claim diagnostic share the transaction.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_job_with_reservations_and_trace(
+    connection: &rusqlite::Connection,
+    record: &DispatchRecord,
+    worktree_capacity: u32,
+    now: u64,
+    api_profile: Option<&str>,
+    api_reserve_per_job: Option<thala_domain::budget::Units>,
+    selection_trace: Option<&thala_domain::resource::FallbackTrace>,
+    quota_reservation_pct: &std::collections::BTreeMap<thala_domain::persona::Persona, u8>,
+    diagnostic: Option<&DerivedViewRecord>,
+) -> Result<DispatchOutcome, StoreError> {
+    dispatch_job_with_reservations_and_trace_and_quota_ttl(
+        connection,
+        record,
+        worktree_capacity,
+        now,
+        api_profile,
+        api_reserve_per_job,
+        selection_trace,
+        quota_reservation_pct,
+        diagnostic,
+        21_600,
+    )
+}
+
+/// WP7 dispatch with the same weekly TTL as harvest and runtime facts.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_job_with_reservations_and_trace_and_quota_ttl(
+    connection: &rusqlite::Connection,
+    record: &DispatchRecord,
+    worktree_capacity: u32,
+    now: u64,
+    api_profile: Option<&str>,
+    api_reserve_per_job: Option<thala_domain::budget::Units>,
+    selection_trace: Option<&thala_domain::resource::FallbackTrace>,
+    quota_reservation_pct: &std::collections::BTreeMap<thala_domain::persona::Persona, u8>,
+    diagnostic: Option<&DerivedViewRecord>,
+    weekly_quota_ttl_secs: u64,
+) -> Result<DispatchOutcome, StoreError> {
     immediate(connection, |tx| {
         let existing_claim: Option<String> = tx
             .query_row(
@@ -3054,8 +3108,13 @@ pub fn dispatch_job_with_api_budget_and_trace(
                     .as_ref()
                     .unwrap_or(&facts.authorization),
                 now,
+                quota_reservation_pct.get(&record.job.persona).copied(),
+                weekly_quota_ttl_secs,
             )?
             else {
+                if let Some(diagnostic) = diagnostic {
+                    persist_subscription_wait_tx(tx, diagnostic, &record.job)?;
+                }
                 return Ok(DispatchOutcome::CapacityFull);
             };
             Some(reservation)
@@ -3183,6 +3242,13 @@ pub fn dispatch_job_with_api_budget_and_trace(
             )?;
         }
 
+        if let Some(diagnostic) = diagnostic {
+            if diagnostic.claim != record.job.claim {
+                return Err(StoreError::InvalidData("claim diagnostic 不符".into()));
+            }
+            persist_derived_view_tx(tx, diagnostic)?;
+        }
+
         if let Some(trace) = selection_trace {
             insert_job_selection_trace_tx(tx, &record.job.r#ref, trace)?;
         }
@@ -3245,11 +3311,39 @@ pub fn record_job_selection_trace(
     })
 }
 
+fn persist_subscription_wait_tx(
+    tx: &Transaction<'_>,
+    diagnostic: &DerivedViewRecord,
+    job: &Job,
+) -> Result<(), StoreError> {
+    if diagnostic.claim != job.claim {
+        return Err(StoreError::InvalidData("claim diagnostic 不符".into()));
+    }
+    let mut waiting = diagnostic.clone();
+    for (index, action) in waiting.rendered.actions.iter_mut().enumerate() {
+        if *action == format!("啟動 job {}", job.stage) {
+            *action = "等待 agent 容量".to_owned();
+            if let Some(attempt) = waiting.rendered.action_attempts.get_mut(index) {
+                *attempt = None;
+            }
+        }
+    }
+    if let Some(trace) = waiting.rendered.selection_traces.get_mut(&job.stage) {
+        trace.selected = None;
+        trace.entered_api = false;
+        trace.refusal = Some("每訂閱 slot 或預留額度不足".into());
+    }
+    persist_derived_view_tx(tx, &waiting)?;
+    Ok(())
+}
+
 fn subscription_reservation_for_job(
     tx: &Transaction<'_>,
     job: &Job,
     authorization: &Authorization,
     now_unix: u64,
+    configured_quota_pct: Option<u8>,
+    weekly_quota_ttl_secs: u64,
 ) -> Result<Option<(String, u8)>, StoreError> {
     let subscription = job.agent_model.harness.clone();
     let mut statement = tx.prepare(
@@ -3281,7 +3375,9 @@ fn subscription_reservation_for_job(
     let observed = quotas
         .iter()
         .find(|quota| quota.subscription == subscription && quota.agent_model == job.agent_model)
-        .map(|quota| thala_domain::resource::merge_quota_windows(quota, &[], now_unix, 21_600))
+        .map(|quota| {
+            thala_domain::resource::merge_quota_windows(quota, &[], now_unix, weekly_quota_ttl_secs)
+        })
         .unwrap_or_else(|| thala_domain::resource::SubscriptionAvailability {
             subscription: subscription.clone(),
             agent_model: job.agent_model.clone(),
@@ -3297,11 +3393,11 @@ fn subscription_reservation_for_job(
             weekly_observed_unix: None,
             five_hour_observed_unix: None,
         });
-    let quota_pct = match job.persona {
+    let quota_pct = configured_quota_pct.unwrap_or(match job.persona {
         thala_domain::persona::Persona::Planner => 2,
         thala_domain::persona::Persona::Builder => 5,
         thala_domain::persona::Persona::Reviewer => 3,
-    };
+    });
     match thala_domain::resource::subscription_reservation_ok(
         &subscription,
         &active,
@@ -4046,6 +4142,85 @@ pub fn insert_release_promotion(
     })
 }
 
+fn manifest_schema_version(
+    tx: &Transaction<'_>,
+    release_id: &str,
+) -> Result<Option<i64>, StoreError> {
+    let raw: Option<String> = tx
+        .query_row(
+            "SELECT manifest_json FROM release_records WHERE release_id = ?1",
+            [release_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Ok(None);
+    };
+    Ok(value
+        .get("schema_version")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|version| i64::try_from(version).ok()))
+}
+
+/// A switch needs a backup only if the live database must migrate to the target schema.
+/// The previous pointer may still name a newer release after restore (D-31, adv2).
+/// Unknown target schemas fail closed; a backup never authorizes schema downgrade.
+fn switch_requires_backup(
+    tx: &Transaction<'_>,
+    current: &thala_domain::release::ReleasePromotionRecord,
+) -> Result<bool, StoreError> {
+    let to_schema = manifest_schema_version(tx, current.to.0.as_str())?;
+    let user_version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if to_schema.is_some_and(|schema| schema < user_version) {
+        return Err(StoreError::InvalidData(
+            "CurrentSwitched 不得將現役 DB schema 降版".into(),
+        ));
+    }
+    Ok(to_schema.map_or(true, |schema| schema > user_version))
+}
+
+fn image_adoption_id(origin: &str, promotion_id: &str) -> Option<String> {
+    if origin != "image-builtin" {
+        return None;
+    }
+    let hex = promotion_id.strip_prefix("image-")?.get(..64)?;
+    let digest: Digest = serde_json::from_value(serde_json::Value::String(hex.to_owned())).ok()?;
+    Some(digest.to_string())
+}
+
+fn close_terminal_release_gates(
+    tx: &Transaction<'_>,
+    state: thala_domain::release::PromotionStateKind,
+) -> Result<(), StoreError> {
+    use thala_domain::release::PromotionStateKind;
+    if !matches!(
+        state,
+        PromotionStateKind::Healthy | PromotionStateKind::RolledBack | PromotionStateKind::Refused
+    ) {
+        return Ok(());
+    }
+    set_dispatch_gate_tx(
+        tx,
+        thala_domain::release::DispatchGateReason::ReleaseSwitch,
+        "release",
+        "promotion_terminal",
+        false,
+    )?;
+    if state == PromotionStateKind::Healthy {
+        set_dispatch_gate_tx(
+            tx,
+            thala_domain::release::DispatchGateReason::Drain,
+            "release",
+            "promotion_terminal",
+            false,
+        )?;
+    }
+    Ok(())
+}
+
 /// Apply a promotion event through the domain transition function and persist the next state.
 pub fn advance_release_promotion(
     connection: &rusqlite::Connection,
@@ -4100,8 +4275,6 @@ pub fn advance_release_promotion(
                 ));
             }
         }
-        let updated_seq = allocate_seq(tx)?;
-        next.updated_seq = Seq(updated_seq as u64);
         if let Some(digest) = backup_sha256 {
             if next.backup.is_none() {
                 return Err(StoreError::InvalidData(
@@ -4110,17 +4283,21 @@ pub fn advance_release_promotion(
             }
             next.backup_sha256 = Some(*digest);
         }
-        if next.state == thala_domain::release::PromotionStateKind::Switched
-            && (next
+        if next.state == thala_domain::release::PromotionStateKind::Switched {
+            let requires_backup = switch_requires_backup(tx, &current)?;
+            let missing_backup = next
                 .backup
                 .as_deref()
                 .map_or(true, |path| path.trim().is_empty())
-                || next.backup_sha256.is_none())
-        {
-            return Err(StoreError::InvalidData(
-                "CurrentSwitched 需要有效的 backup path 與 backup_sha256".into(),
-            ));
+                || next.backup_sha256.is_none();
+            if missing_backup && requires_backup {
+                return Err(StoreError::InvalidData(
+                    "CurrentSwitched 需要有效的 backup path 與 backup_sha256".into(),
+                ));
+            }
         }
+        let updated_seq = allocate_seq(tx)?;
+        next.updated_seq = Seq(updated_seq as u64);
         tx.execute(
             "UPDATE release_promotions SET state = ?1, backup_path = ?2,
                backup_sha256 = coalesce(backup_sha256, ?3), reason = ?4, updated_seq = ?5
@@ -4134,6 +4311,30 @@ pub fn advance_release_promotion(
                 id.0,
             ],
         )?;
+        insert_notification_tx(
+            tx,
+            None,
+            NotificationKind::ReleaseChanged,
+            Seq(updated_seq as u64),
+            current_unix_seconds(),
+        )?;
+        close_terminal_release_gates(tx, next.state)?;
+        if next.state == thala_domain::release::PromotionStateKind::Healthy {
+            if let Some(image) = image_adoption_id(current.origin.as_str(), current.id.0.as_str()) {
+                let exists: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM image_adoptions WHERE promotion_id = ?1)",
+                    [current.id.0.as_str()],
+                    |row| row.get(0),
+                )?;
+                if !exists {
+                    tx.execute(
+                        "INSERT INTO image_adoptions(adopted_seq, image_build_id, release_id, promotion_id)
+                         VALUES (?1, ?2, ?3, ?4)",
+                        params![updated_seq, image, current.to.0, current.id.0],
+                    )?;
+                }
+            }
+        }
         Ok((next, outcome))
     })
 }
@@ -4570,113 +4771,241 @@ pub fn record_forge_api_response(
         return Err(StoreError::InvalidData("forge API window 不可為 0".into()));
     }
     immediate(connection, |tx| {
-        let start = sqlite_units(request_window_start_unix, "forge request window")?;
-        let now = sqlite_units(now_unix, "forge API response time")?;
-        let window = sqlite_units(window_secs, "forge API window")?;
-        let current_start = (now / window) * window;
-        let row: (i64, i64, Option<i64>, i64, i64, i64) = tx.query_row(
-            "SELECT requests, not_modified, backoff_until_unix, consecutive_failures,
-                        rate_limited, window_start_unix
-                 FROM forge_api_windows WHERE window_start_unix = ?1",
-            [start],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                ))
-            },
-        )?;
-        let carrier: Option<(i64, i64, Option<i64>, i64)> = if current_start == start {
-            None
-        } else {
-            let current = tx
-                .query_row(
-                    "SELECT window_start_unix, requests, backoff_until_unix,
-                            consecutive_failures
-                 FROM forge_api_windows WHERE window_start_unix = ?1",
-                    [current_start],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-                )
-                .optional()?;
-            match current {
-                Some(current) => Some(current),
-                None => tx
-                    .query_row(
-                        "SELECT window_start_unix, requests, backoff_until_unix,
-                                consecutive_failures
-                         FROM forge_api_windows ORDER BY window_start_unix DESC LIMIT 1",
-                        [],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-                    )
-                    .optional()?,
-            }
-        };
-        let (facts_start, facts_requests, facts_backoff, facts_failures) = carrier
-            .as_ref()
-            .map_or((row.5, row.0, row.2, row.3), |carrier| {
-                (carrier.0, carrier.1, carrier.2, carrier.3)
-            });
-        let facts = thala_domain::forge::ExternalApiBudgetFacts {
-            window_start_unix: u64::try_from(facts_start)
-                .map_err(|_| StoreError::InvalidData("forge window start 為負值".into()))?,
-            window_secs,
+        record_forge_api_response_tx(
+            tx,
+            request_window_start_unix,
+            now_unix,
             limit_requests,
-            used_requests: u32::try_from(facts_requests)
-                .map_err(|_| StoreError::InvalidData("forge request count 超出 u32".into()))?,
-            backoff_until_unix: facts_backoff
-                .map(|value| {
-                    u64::try_from(value)
-                        .map_err(|_| StoreError::InvalidData("forge backoff 為負值".into()))
-                })
-                .transpose()?,
-            consecutive_failures: u32::try_from(facts_failures)
-                .map_err(|_| StoreError::InvalidData("forge failure count 超出 u32".into()))?,
+            window_secs,
+            response,
+        )
+    })
+}
+
+/// Commit a forge response as one replay-safe transaction. The request charge is deliberately
+/// excluded: callers must have committed [`reserve_forge_api_request`] before spawning `gh`.
+/// A repeated completion after a process crash is therefore safe even when its deterministic
+/// snapshot id already exists.
+#[allow(clippy::too_many_arguments)]
+pub fn record_forge_response(
+    connection: &rusqlite::Connection,
+    key: &thala_domain::forge::ForgeObjectKey,
+    requested_seq: Seq,
+    request_window_start_unix: u64,
+    completed_unix: u64,
+    limit_requests: u32,
+    window_secs: u64,
+    response: &thala_domain::forge::ForgeResponseKind,
+    etag: Option<&str>,
+    snapshot: Option<&Snapshot>,
+    preserve_cached_snapshot: bool,
+) -> Result<(), StoreError> {
+    if window_secs == 0 {
+        return Err(StoreError::InvalidData("forge API window 不可為 0".into()));
+    }
+    immediate(connection, |tx| {
+        let snapshot_id = if let Some(snapshot) = snapshot {
+            let (kind, freshness) = snapshot_tags(snapshot);
+            let body_digest = match &snapshot.body {
+                SnapshotBody::SkillList(list) => list.list_digest(),
+                body => Digest::of(body),
+            };
+            let inserted = tx.execute(
+                "INSERT OR IGNORE INTO snapshots(snapshot_id, kind, observed_seq, freshness_class, body_json, body_digest)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    snapshot.id.as_ref(),
+                    kind,
+                    sqlite_seq(snapshot.observed_seq)?,
+                    freshness,
+                    json(&snapshot.body)?,
+                    body_digest.to_string(),
+                ],
+            )?;
+            if inserted == 1 {
+                bump_sequence(tx, snapshot.observed_seq)?;
+            }
+            Some(snapshot.id.as_ref())
+        } else {
+            None
         };
-        let next = thala_domain::forge::forge_budget_after(&facts, response, now_unix);
-        let not_modified = row.1
-            + i64::from(matches!(
-                response,
-                thala_domain::forge::ForgeResponseKind::NotModified
-            ));
-        let rate_limited = row.4
-            + i64::from(matches!(
-                response,
-                thala_domain::forge::ForgeResponseKind::Forbidden { .. }
-                    | thala_domain::forge::ForgeResponseKind::TooManyRequests { .. }
-            ));
+
+        record_forge_api_response_tx(
+            tx,
+            request_window_start_unix,
+            completed_unix,
+            limit_requests,
+            window_secs,
+            response,
+        )?;
         tx.execute(
-            "UPDATE forge_api_windows SET not_modified = ?1, rate_limited = ?2,
-               backoff_until_unix = ?3, consecutive_failures = ?4
-             WHERE window_start_unix = ?5",
+            "INSERT INTO forge_etags(object_key, etag, last_response, fetched_unix, snapshot_id)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(object_key) DO UPDATE SET
+               etag = excluded.etag,
+               last_response = excluded.last_response,
+               fetched_unix = excluded.fetched_unix,
+               snapshot_id = CASE WHEN ?6 THEN forge_etags.snapshot_id ELSE excluded.snapshot_id END",
             params![
-                not_modified,
-                rate_limited,
-                next.backoff_until_unix
-                    .map(|value| sqlite_units(value, "forge backoff time"))
-                    .transpose()?,
-                next.consecutive_failures,
-                start,
+                key.0,
+                etag,
+                serde_json::to_string(response)?,
+                sqlite_units(completed_unix, "forge ETag time")?,
+                snapshot_id,
+                preserve_cached_snapshot,
             ],
         )?;
-        if let Some((carrier_start, _, _, _)) = carrier.filter(|carrier| carrier.0 != start) {
+        let can_serve = !matches!(
+            response,
+            thala_domain::forge::ForgeResponseKind::Transport
+                | thala_domain::forge::ForgeResponseKind::Forbidden { .. }
+                | thala_domain::forge::ForgeResponseKind::TooManyRequests { .. }
+        ) && (!matches!(
+            response,
+            thala_domain::forge::ForgeResponseKind::NotModified
+        ) || preserve_cached_snapshot);
+        if can_serve {
             tx.execute(
-                "UPDATE forge_api_windows SET backoff_until_unix = ?1,
-                   consecutive_failures = ?2 WHERE window_start_unix = ?3",
+                "UPDATE forge_refresh_requests SET served_seq = ?1, outcome = ?2
+                 WHERE object_key = ?3 AND requested_seq = ?4 AND served_seq IS NULL",
                 params![
-                    next.backoff_until_unix
-                        .map(|value| sqlite_units(value, "forge backoff time"))
-                        .transpose()?,
-                    next.consecutive_failures,
-                    carrier_start,
+                    sqlite_seq(requested_seq)?,
+                    forge_response_name(response),
+                    key.0,
+                    sqlite_seq(requested_seq)?,
                 ],
             )?;
         }
         Ok(())
     })
+}
+
+fn forge_response_name(response: &thala_domain::forge::ForgeResponseKind) -> &'static str {
+    match response {
+        thala_domain::forge::ForgeResponseKind::Fresh => "fresh",
+        thala_domain::forge::ForgeResponseKind::NotModified => "not_modified",
+        thala_domain::forge::ForgeResponseKind::Forbidden { .. } => "forbidden",
+        thala_domain::forge::ForgeResponseKind::TooManyRequests { .. } => "too_many_requests",
+        thala_domain::forge::ForgeResponseKind::NotFound => "not_found",
+        thala_domain::forge::ForgeResponseKind::Malformed => "malformed",
+        thala_domain::forge::ForgeResponseKind::Transport => "transport",
+    }
+}
+
+fn record_forge_api_response_tx(
+    tx: &Transaction<'_>,
+    request_window_start_unix: u64,
+    now_unix: u64,
+    limit_requests: u32,
+    window_secs: u64,
+    response: &thala_domain::forge::ForgeResponseKind,
+) -> Result<(), StoreError> {
+    let start = sqlite_units(request_window_start_unix, "forge request window")?;
+    let now = sqlite_units(now_unix, "forge API response time")?;
+    let window = sqlite_units(window_secs, "forge API window")?;
+    let current_start = (now / window) * window;
+    let row: (i64, i64, Option<i64>, i64, i64, i64) = tx.query_row(
+        "SELECT requests, not_modified, backoff_until_unix, consecutive_failures,
+                    rate_limited, window_start_unix
+             FROM forge_api_windows WHERE window_start_unix = ?1",
+        [start],
+        |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            ))
+        },
+    )?;
+    let carrier: Option<(i64, i64, Option<i64>, i64)> = if current_start == start {
+        None
+    } else {
+        let current = tx
+            .query_row(
+                "SELECT window_start_unix, requests, backoff_until_unix,
+                        consecutive_failures
+                 FROM forge_api_windows WHERE window_start_unix = ?1",
+                [current_start],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        match current {
+            Some(current) => Some(current),
+            None => tx
+                .query_row(
+                    "SELECT window_start_unix, requests, backoff_until_unix,
+                            consecutive_failures
+                     FROM forge_api_windows ORDER BY window_start_unix DESC LIMIT 1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .optional()?,
+        }
+    };
+    let (facts_start, facts_requests, facts_backoff, facts_failures) = carrier
+        .as_ref()
+        .map_or((row.5, row.0, row.2, row.3), |carrier| {
+            (carrier.0, carrier.1, carrier.2, carrier.3)
+        });
+    let facts = thala_domain::forge::ExternalApiBudgetFacts {
+        window_start_unix: u64::try_from(facts_start)
+            .map_err(|_| StoreError::InvalidData("forge window start 為負值".into()))?,
+        window_secs,
+        limit_requests,
+        used_requests: u32::try_from(facts_requests)
+            .map_err(|_| StoreError::InvalidData("forge request count 超出 u32".into()))?,
+        backoff_until_unix: facts_backoff
+            .map(|value| {
+                u64::try_from(value)
+                    .map_err(|_| StoreError::InvalidData("forge backoff 為負值".into()))
+            })
+            .transpose()?,
+        consecutive_failures: u32::try_from(facts_failures)
+            .map_err(|_| StoreError::InvalidData("forge failure count 超出 u32".into()))?,
+    };
+    let next = thala_domain::forge::forge_budget_after(&facts, response, now_unix);
+    let not_modified = row.1
+        + i64::from(matches!(
+            response,
+            thala_domain::forge::ForgeResponseKind::NotModified
+        ));
+    let rate_limited = row.4
+        + i64::from(matches!(
+            response,
+            thala_domain::forge::ForgeResponseKind::Forbidden { .. }
+                | thala_domain::forge::ForgeResponseKind::TooManyRequests { .. }
+        ));
+    tx.execute(
+        "UPDATE forge_api_windows SET not_modified = ?1, rate_limited = ?2,
+           backoff_until_unix = ?3, consecutive_failures = ?4
+         WHERE window_start_unix = ?5",
+        params![
+            not_modified,
+            rate_limited,
+            next.backoff_until_unix
+                .map(|value| sqlite_units(value, "forge backoff time"))
+                .transpose()?,
+            next.consecutive_failures,
+            start,
+        ],
+    )?;
+    if let Some((carrier_start, _, _, _)) = carrier.filter(|carrier| carrier.0 != start) {
+        tx.execute(
+            "UPDATE forge_api_windows SET backoff_until_unix = ?1,
+               consecutive_failures = ?2 WHERE window_start_unix = ?3",
+            params![
+                next.backoff_until_unix
+                    .map(|value| sqlite_units(value, "forge backoff time"))
+                    .transpose()?,
+                next.consecutive_failures,
+                carrier_start,
+            ],
+        )?;
+    }
+    Ok(())
 }
 
 /// Clear a spawn-pending marker only after the daemon has established that no process started.
@@ -5998,7 +6327,7 @@ pub fn record_git_operation_result_with_ship_candidate(
     })
 }
 
-/// Persist a successful FormShipCandidate result, its ShipCandidate, and its durable ref record
+/// Persist a successful or conflicting FormShipCandidate result, its ShipCandidate, and ref record
 /// in one transaction so a crash cannot leave only one of the two facts.
 pub fn record_git_operation_result_with_ship_candidate_and_ref(
     connection: &rusqlite::Connection,
@@ -6013,9 +6342,16 @@ pub fn record_git_operation_result_with_ship_candidate_and_ref(
                 "ShipRef 必須綁定同一個 ShipCandidate".into(),
             ));
         }
-        if !matches!(result, GitOperationResult::Succeeded { .. }) {
+        if !matches!(
+            result,
+            GitOperationResult::Succeeded { .. }
+                | GitOperationResult::Failed {
+                    failure: thala_domain::git_operation::GitOperationFailure::Conflict,
+                    ..
+                }
+        ) {
             return Err(StoreError::InvalidData(
-                "只有成功的 FormShipCandidate 可建立 ship ref".into(),
+                "只有成功或衝突的 FormShipCandidate 可建立 ship ref".into(),
             ));
         }
         record_git_operation_result_with_ship_candidate_tx(
@@ -7572,42 +7908,47 @@ pub fn persist_derived_view(
     connection: &rusqlite::Connection,
     record: &DerivedViewRecord,
 ) -> Result<bool, StoreError> {
-    immediate(connection, |tx| {
-        let rendered_digest = Digest::of(&record.rendered).to_string();
-        let previous: Option<String> = tx
-            .query_row(
-                "SELECT rendered_digest FROM derived_views WHERE claim_id = ?1",
-                [record.claim.as_ref()],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let changed = previous.as_deref() != Some(rendered_digest.as_str());
-        tx.execute(
-            "INSERT INTO derived_views(claim_id, facts_seq, view_json, rendered_digest, derived_unix)
+    immediate(connection, |tx| persist_derived_view_tx(tx, record))
+}
+
+fn persist_derived_view_tx(
+    tx: &Transaction<'_>,
+    record: &DerivedViewRecord,
+) -> Result<bool, StoreError> {
+    let rendered_digest = Digest::of(&record.rendered).to_string();
+    let previous: Option<String> = tx
+        .query_row(
+            "SELECT rendered_digest FROM derived_views WHERE claim_id = ?1",
+            [record.claim.as_ref()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let changed = previous.as_deref() != Some(rendered_digest.as_str());
+    tx.execute(
+        "INSERT INTO derived_views(claim_id, facts_seq, view_json, rendered_digest, derived_unix)
              VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(claim_id) DO UPDATE SET facts_seq = excluded.facts_seq,
                view_json = excluded.view_json, rendered_digest = excluded.rendered_digest,
                derived_unix = excluded.derived_unix",
-            params![
-                record.claim.as_ref(),
-                sqlite_seq(record.facts_seq)?,
-                json(record)?,
-                rendered_digest,
-                i64::try_from(record.derived_unix)
-                    .map_err(|_| StoreError::InvalidData("derived view 時間超出範圍".into()))?,
-            ],
+        params![
+            record.claim.as_ref(),
+            sqlite_seq(record.facts_seq)?,
+            json(record)?,
+            rendered_digest,
+            i64::try_from(record.derived_unix)
+                .map_err(|_| StoreError::InvalidData("derived view 時間超出範圍".into()))?,
+        ],
+    )?;
+    if changed {
+        insert_notification_tx(
+            tx,
+            Some(&record.claim),
+            NotificationKind::NextStepChanged,
+            current_facts_seq(tx)?,
+            record.derived_unix,
         )?;
-        if changed {
-            insert_notification_tx(
-                tx,
-                Some(&record.claim),
-                NotificationKind::NextStepChanged,
-                current_facts_seq(tx)?,
-                record.derived_unix,
-            )?;
-        }
-        Ok(changed)
-    })
+    }
+    Ok(changed)
 }
 
 /// Insert a snapshot only when the latest non-isolated body for its key differs.
@@ -7745,4 +8086,254 @@ fn insert_snapshot_if_changed_tx(
         now_unix,
     )?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod release_promotion_backup_tests {
+    use super::*;
+    use thala_domain::digest::Digest;
+    use thala_domain::ids::Seq;
+    use thala_domain::release::{
+        DispatchGateReason, PromotionEvent, PromotionId, PromotionStateKind, ReleaseId,
+        ReleasePromotionRecord,
+    };
+
+    fn database() -> rusqlite::Connection {
+        crate::connection::open_in_memory().unwrap()
+    }
+
+    fn release(connection: &rusqlite::Connection, id: &str, schema: u32) {
+        connection
+            .execute(
+                "INSERT INTO release_records(release_id, manifest_json, binary_sha256, installed_seq)
+                 VALUES (?1, ?2, 'approved', 1)",
+                params![id, format!(r#"{{"schema_version":{schema}}}"#)],
+            )
+            .unwrap();
+    }
+
+    fn requested(id: &str, from: Option<&str>, to: &str) -> ReleasePromotionRecord {
+        ReleasePromotionRecord {
+            id: PromotionId(id.into()),
+            from: from.map(|release| ReleaseId(release.into())),
+            to: ReleaseId(to.into()),
+            approved_sha256: Digest::of(b"approved"),
+            origin: "test".into(),
+            state: PromotionStateKind::Requested,
+            backup: None,
+            backup_sha256: None,
+            reason: None,
+            requested_seq: Seq(0),
+            updated_seq: Seq(0),
+        }
+    }
+
+    fn facts_seq(connection: &rusqlite::Connection) -> i64 {
+        connection
+            .query_row(
+                "SELECT next FROM sequence WHERE name = 'facts'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    fn state_of(connection: &rusqlite::Connection, id: &str) -> String {
+        connection
+            .query_row(
+                "SELECT state FROM release_promotions WHERE promotion_id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    fn gate_notifications(connection: &rusqlite::Connection) -> i64 {
+        connection
+            .query_row(
+                "SELECT count(*) FROM notifications WHERE kind = 'dispatch_gate_changed'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn same_schema_switch_does_not_require_backup() {
+        let connection = database();
+        release(&connection, "from-5", 5);
+        release(&connection, "to-5", 5);
+        release(&connection, "first-5", 5);
+        let promotion = insert_release_promotion(
+            &connection,
+            &requested("same-schema", Some("from-5"), "to-5"),
+        )
+        .unwrap();
+        let (switched, _) = advance_release_promotion(
+            &connection,
+            &promotion.id,
+            &PromotionEvent::CurrentSwitched,
+            None,
+        )
+        .unwrap();
+        assert_eq!(switched.state, PromotionStateKind::Switched);
+        assert!(switched.backup.is_none());
+        assert!(switched.backup_sha256.is_none());
+
+        let first =
+            insert_release_promotion(&connection, &requested("first-adopt", None, "first-5"))
+                .unwrap();
+        assert_eq!(
+            advance_release_promotion(
+                &connection,
+                &first.id,
+                &PromotionEvent::CurrentSwitched,
+                None
+            )
+            .unwrap()
+            .0
+            .state,
+            PromotionStateKind::Switched
+        );
+    }
+
+    #[test]
+    fn migration_switch_without_backup_is_rejected_and_keeps_sequence() {
+        let connection = database();
+        release(&connection, "from-5", 5);
+        release(&connection, "to-6", 6);
+        release(&connection, "ahead-6", 6);
+        let migration = insert_release_promotion(
+            &connection,
+            &requested("needs-backup", Some("from-5"), "to-6"),
+        )
+        .unwrap();
+        let before = facts_seq(&connection);
+        assert!(advance_release_promotion(
+            &connection,
+            &migration.id,
+            &PromotionEvent::CurrentSwitched,
+            None,
+        )
+        .is_err());
+        assert_eq!(state_of(&connection, "needs-backup"), "requested");
+        assert_eq!(facts_seq(&connection), before);
+
+        let ahead = insert_release_promotion(
+            &connection,
+            &requested("target-ahead", Some("ahead-6"), "to-6"),
+        )
+        .unwrap();
+        assert!(advance_release_promotion(
+            &connection,
+            &ahead.id,
+            &PromotionEvent::CurrentSwitched,
+            None,
+        )
+        .is_err());
+        assert_eq!(state_of(&connection, "target-ahead"), "requested");
+
+        let digest = Digest::of(b"verified backup");
+        advance_release_promotion(
+            &connection,
+            &migration.id,
+            &PromotionEvent::BackupWritten {
+                path: "backups/migration.sqlite".into(),
+            },
+            Some(&digest),
+        )
+        .unwrap();
+        let (switched, _) = advance_release_promotion(
+            &connection,
+            &migration.id,
+            &PromotionEvent::CurrentSwitched,
+            None,
+        )
+        .unwrap();
+        assert_eq!(switched.state, PromotionStateKind::Switched);
+        assert_eq!(switched.backup_sha256, Some(digest));
+    }
+
+    #[test]
+    fn terminal_gate_close_notifies_once_and_replay_is_idempotent() {
+        let connection = database();
+        release(&connection, "from-5", 5);
+        release(&connection, "to-5", 5);
+        let image = "ab".repeat(32);
+        let promotion = ReleasePromotionRecord {
+            id: PromotionId(format!("image-{image}-once")),
+            origin: "image-builtin".into(),
+            ..requested("unused", Some("from-5"), "to-5")
+        };
+        let promotion = insert_release_promotion(&connection, &promotion).unwrap();
+        set_dispatch_gate(
+            &connection,
+            DispatchGateReason::ReleaseSwitch,
+            "test",
+            "open",
+            true,
+        )
+        .unwrap();
+        set_dispatch_gate(&connection, DispatchGateReason::Drain, "test", "open", true).unwrap();
+        let opened = gate_notifications(&connection);
+        advance_release_promotion(
+            &connection,
+            &promotion.id,
+            &PromotionEvent::CurrentSwitched,
+            None,
+        )
+        .unwrap();
+        assert_eq!(gate_notifications(&connection), opened);
+        advance_release_promotion(
+            &connection,
+            &promotion.id,
+            &PromotionEvent::CoreHealthy { build: None },
+            None,
+        )
+        .unwrap();
+        assert_eq!(gate_notifications(&connection), opened + 2);
+        assert_eq!(
+            connection
+                .query_row(
+                    "SELECT count(*) FROM dispatch_gates WHERE closed_seq IS NULL
+                     AND reason IN ('release_switch', 'drain')",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            connection
+                .query_row(
+                    "SELECT count(*) FROM image_adoptions WHERE promotion_id = ?1",
+                    [promotion.id.0.as_str()],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap(),
+            1
+        );
+        advance_release_promotion(
+            &connection,
+            &promotion.id,
+            &PromotionEvent::CoreHealthy { build: None },
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            gate_notifications(&connection),
+            opened + 2,
+            "replaying CoreHealthy must not emit another DispatchGateChanged"
+        );
+        assert_eq!(
+            connection
+                .query_row(
+                    "SELECT count(*) FROM image_adoptions WHERE promotion_id = ?1",
+                    [promotion.id.0.as_str()],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap(),
+            1
+        );
+    }
 }

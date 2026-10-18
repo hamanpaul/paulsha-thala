@@ -2751,6 +2751,7 @@ fn s11_7_adopt_after_job_already_finished() {
         timed_out: false,
         stragglers_killed: 0,
         rate_limit_retry_after_secs: None,
+        quota_windows: Vec::new(),
         observed_agent_model: Some(job.agent_model.clone()),
         payload: None,
         failure_markers: Default::default(),

@@ -1525,6 +1525,15 @@ fn reconcile_worktrees(
                 continue;
             }
         };
+        if present && !crate::gates::git_effects_open(connection)? {
+            doctor.push(worktree_doctor(
+                DoctorKind::WorktreeKept,
+                Some(record.intent.claim.clone()),
+                Some(record.intent.job.clone()),
+                format!("ReleaseSwitch: worktree retained: {}", path.display()),
+            ));
+            continue;
+        }
         if present {
             crate::crash_point::crash_point(
                 crate::crash_point::CrashPoint::WorktreeAfterDeletedBeforeRemove,
@@ -1563,7 +1572,7 @@ fn reconcile_worktrees(
     }
 
     let latest = git.worktree_list().map_err(git_io)?;
-    if !isolation_blocked {
+    if !isolation_blocked && crate::gates::git_effects_open(connection)? {
         let unsafe_prunable = latest
             .iter()
             .filter(|record| record.prunable)
@@ -2038,17 +2047,136 @@ fn cleanup_closed_claim_refs(
             ));
         }
         let temporary_prefix = format!("refs/thala/ship/{claim}/");
-        for (reference, _) in git.for_each_ref(&temporary_prefix).map_err(git_io)? {
-            if !crate::gates::git_effects_open(connection)? {
+        let live = git
+            .for_each_ref(&temporary_prefix)
+            .map_err(git_io)?
+            .into_iter()
+            .collect::<BTreeMap<_, _>>();
+        let registered = thala_store::facts::load_ship_refs(connection, false).map_err(store_io)?;
+        let claim_id = thala_domain::ids::ClaimId::from(claim.clone());
+        let ships =
+            thala_store::facts::load_ship_candidates(connection, &claim_id).map_err(store_io)?;
+        let mut references = live
+            .keys()
+            .map(|reference| (reference.clone(), None))
+            .collect::<BTreeMap<_, _>>();
+        for record in registered
+            .iter()
+            .filter(|record| record.claim == claim_id && record.recycled_seq.is_none())
+        {
+            references.insert(record.reference.clone(), Some((record.clone(), false)));
+        }
+        // Pre-0005 operations have no registration. Include their canonical ref even when
+        // absent, so a crash after Git deletion and before the atomic backfill can recover.
+        for ship in ships {
+            if registered
+                .iter()
+                .any(|record| record.ship_candidate == ship.id)
+            {
                 continue;
             }
-            if let Err(error) = delete_ref_if_present(git, &reference) {
+            let reference = format!("{temporary_prefix}{}", ship.id);
+            references.insert(
+                reference.clone(),
+                Some((
+                    thala_domain::ship_candidate::ShipRefRecord {
+                        ship_candidate: ship.id,
+                        claim: claim_id.clone(),
+                        reference,
+                        created_seq: ship.created_seq,
+                        recycled_seq: None,
+                    },
+                    true,
+                )),
+            );
+        }
+        for (reference, record) in references {
+            if !crate::gates::git_effects_open(connection)? {
                 doctor.push(worktree_doctor(
                     DoctorKind::TemporaryRefResidual,
-                    Some(thala_domain::ids::ClaimId::from(claim.clone())),
+                    Some(claim_id.clone()),
+                    None,
+                    format!("{reference}: ReleaseSwitch 期間只報告，暫停回收"),
+                ));
+                continue;
+            }
+            // Closing the claim authorizes cleanup of its entire temporary prefix.
+            // A legacy ref without a candidate cannot satisfy ship_refs' foreign key,
+            // but must still be removed by the M3 cleanup contract.
+            let deletion = match live.get(&reference) {
+                Some(expected) => git
+                    .run_with_timeout(
+                        ["update-ref", "-d", &reference, expected.as_ref()],
+                        Duration::from_secs(10),
+                    )
+                    .map(|_| ())
+                    .map_err(git_io),
+                None => delete_ref_if_present(git, &reference),
+            };
+            if let Err(error) = deletion {
+                doctor.push(worktree_doctor(
+                    DoctorKind::TemporaryRefResidual,
+                    Some(claim_id.clone()),
                     None,
                     format!("{reference}: {error}"),
                 ));
+                continue;
+            }
+            let Some((record, existing)) = record else {
+                // Orphan refs have no candidate for ship_refs' FK. The r9 ruling
+                // keeps prefix cleanup and records the deletion in its report and
+                // doctor entries instead of inventing a candidate or schema.
+                let deleted_unix = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let detail =
+                    format!("孤兒 ship ref 已刪除：{reference}；deleted_unix={deleted_unix}");
+                eprintln!("{detail}");
+                doctor.push(worktree_doctor(
+                    DoctorKind::TemporaryRefResidual,
+                    Some(claim_id.clone()),
+                    None,
+                    detail,
+                ));
+                continue;
+            };
+            // Git I/O stays outside the store transaction. Backfill and recycling share
+            // one commit; the immutable M3 candidate also recovers a rolled-back insert.
+            // A bookkeeping failure must not prevent deletion of the remaining refs.
+            let bookkeeping = (|| -> io::Result<()> {
+                let transaction = rusqlite::Transaction::new_unchecked(
+                    connection,
+                    rusqlite::TransactionBehavior::Immediate,
+                )
+                .map_err(sql_io)?;
+                let seq = thala_store::seq::next_seq(&transaction).map_err(store_io)?;
+                if existing {
+                    transaction.execute(
+                        "INSERT INTO ship_refs(ship_candidate_id, claim_id, ref_name, created_seq) VALUES (?1, ?2, ?3, ?4)",
+                        rusqlite::params![record.ship_candidate.as_ref(), record.claim.as_ref(), &record.reference, record.created_seq.0],
+                    ).map_err(sql_io)?;
+                }
+                transaction.execute(
+                    "UPDATE ship_refs SET recycled_seq = ?1 WHERE ship_candidate_id = ?2 AND recycled_seq IS NULL",
+                    rusqlite::params![seq, record.ship_candidate.as_ref()],
+                ).map_err(sql_io)?;
+                transaction.commit().map_err(sql_io)
+            })();
+            if let Err(error) = bookkeeping {
+                doctor.push(worktree_doctor(
+                    DoctorKind::TemporaryRefResidual,
+                    Some(claim_id.clone()),
+                    None,
+                    format!("{reference}: 回收記帳失敗，下一輪重試：{error}"),
+                ));
+                continue;
+            }
+            if existing {
+                eprintln!(
+                    "ship ref 回收來源：既有 ref {reference}（created_seq={}）",
+                    record.created_seq.0
+                );
             }
         }
     }

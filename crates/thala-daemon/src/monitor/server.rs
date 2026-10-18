@@ -28,8 +28,9 @@ const SUBSCRIBE_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const SUBSCRIBE_STOP_SLICE: Duration = Duration::from_millis(50);
 const EVENT_PAGE_SIZE: u32 = 1000;
 
-/// M4 維護旗標（§9.5 第 (0) 步、§13.6 第 32 列；與全域 stop 分離）。WP0b：預設關閉，未設時行為與 M3 相同。
+/// M4 維護旗標（§9.5 第 (0) 步、§13.6 第 32 列；與全域 stop 分離）。未設時行為與 M3 相同。
 static MAINTENANCE: AtomicBool = AtomicBool::new(false);
+static MAINTENANCE_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
 
 /// 設定或解除維護旗標。WP11 在回退還原開始時設起、還原程序結束後解除。
 pub fn set_maintenance(active: bool) {
@@ -41,9 +42,15 @@ pub fn maintenance_active() -> bool {
     MAINTENANCE.load(Ordering::Acquire)
 }
 
-/// 等待既有服務執行緒結束（連線數歸零）。WP0b：恆回 true；實作屬 WP11。
+/// 等待既有服務執行緒結束並釋放各自的資料庫連線（連線數歸零）。
 pub fn wait_for_connections_drained(timeout: Duration) -> bool {
-    let _ = timeout;
+    let start = Instant::now();
+    while MAINTENANCE_CONNECTIONS.load(Ordering::Acquire) != 0 {
+        if start.elapsed() >= timeout {
+            return false;
+        }
+        thread::sleep(IO_POLL_INTERVAL);
+    }
     true
 }
 
@@ -169,6 +176,9 @@ pub(crate) fn spawn_connection<C: MonitorConnection>(
     active_connections: Arc<AtomicUsize>,
     limits: ServeLimits,
 ) -> Option<thread::JoinHandle<()>> {
+    if maintenance_active() {
+        return None;
+    }
     let mut active = active_connections.load(Ordering::Acquire);
     loop {
         if active >= limits.max_connections {
@@ -189,6 +199,14 @@ pub(crate) fn spawn_connection<C: MonitorConnection>(
         .name("thala-monitor-connection".to_owned())
         .spawn(move || {
             let _slot = ConnectionSlot(worker_connections);
+            MAINTENANCE_CONNECTIONS.fetch_add(1, Ordering::AcqRel);
+            struct MaintenanceSlot;
+            impl Drop for MaintenanceSlot {
+                fn drop(&mut self) {
+                    MAINTENANCE_CONNECTIONS.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+            let _maintenance_slot = MaintenanceSlot;
             let _ = serve_connection(
                 connection,
                 &state_db,
@@ -225,6 +243,7 @@ fn serve_connection<C: MonitorConnection>(
     if maintenance_active() {
         return Ok(());
     }
+    let _registration = crate::release::register_connection(Path::new(state_db))?;
     let database =
         thala_store::connection::open_read_only(Path::new(state_db)).map_err(store_io_error)?;
     let mut reader = BufReader::new(connection);
@@ -257,7 +276,7 @@ fn serve_connection<C: MonitorConnection>(
                 continue;
             }
         };
-        if stop.load(Ordering::Acquire) {
+        if stop.load(Ordering::Acquire) || maintenance_active() {
             return Ok(());
         }
         if request.protocol != SUPPORTED_PROTOCOL {
@@ -285,7 +304,7 @@ fn serve_connection<C: MonitorConnection>(
         if !write_reply(reader.get_mut(), &reply, &stop, limits)? {
             return Ok(());
         }
-        if stop.load(Ordering::Acquire) {
+        if stop.load(Ordering::Acquire) || maintenance_active() {
             return Ok(());
         }
     }
@@ -328,7 +347,7 @@ fn read_json_line_with_timeout_hook<R: BufRead>(
         let available = match reader.fill_buf() {
             Ok(available) => available,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                if stop.load(Ordering::Acquire) {
+                if stop.load(Ordering::Acquire) || maintenance_active() {
                     return Ok(None);
                 }
                 if last_activity.elapsed() >= idle_timeout {
@@ -411,7 +430,7 @@ fn write_reply_until_with_stop_and_hook<W: Write>(
     max_json_line: usize,
     mut set_deadline: impl FnMut(&mut W, Instant),
 ) -> io::Result<bool> {
-    if stop.is_some_and(|stop| stop.load(Ordering::Acquire)) {
+    if stop.is_some_and(|stop| stop.load(Ordering::Acquire)) || maintenance_active() {
         return Ok(false);
     }
     let mut line = serde_json::to_vec(reply).map_err(io::Error::other)?;
@@ -429,7 +448,7 @@ fn write_reply_until_with_stop_and_hook<W: Write>(
         return Ok(false);
     }
     loop {
-        if stop.is_some_and(|stop| stop.load(Ordering::Acquire)) {
+        if stop.is_some_and(|stop| stop.load(Ordering::Acquire)) || maintenance_active() {
             return Ok(false);
         }
         if Instant::now() >= deadline {
@@ -477,7 +496,7 @@ fn write_all_until_deadline_with_hook<W: Write>(
     mut set_deadline: impl FnMut(&mut W, Instant),
 ) -> io::Result<bool> {
     while !bytes.is_empty() {
-        if stop.is_some_and(|stop| stop.load(Ordering::Acquire)) {
+        if stop.is_some_and(|stop| stop.load(Ordering::Acquire)) || maintenance_active() {
             return Ok(false);
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -509,7 +528,7 @@ fn subscribe<C: MonitorConnection>(
 ) -> io::Result<()> {
     let registered = crate::retention::SubscriptionCursor::register(cursor);
     loop {
-        if stop.load(Ordering::Acquire) {
+        if stop.load(Ordering::Acquire) || maintenance_active() {
             return Ok(());
         }
         let (events, _) = match events_after_snapshot(connection, cursor, EVENT_PAGE_SIZE) {
@@ -526,7 +545,7 @@ fn subscribe<C: MonitorConnection>(
         };
         let page_is_empty = events.is_empty();
         for event in events {
-            if stop.load(Ordering::Acquire) {
+            if stop.load(Ordering::Acquire) || maintenance_active() {
                 return Ok(());
             }
             let event_cursor = event.cursor;
@@ -550,7 +569,7 @@ fn subscribe<C: MonitorConnection>(
 fn sleep_observing_stop(duration: Duration, stop: &AtomicBool) {
     let deadline = Instant::now() + duration;
     loop {
-        if stop.load(Ordering::Acquire) {
+        if stop.load(Ordering::Acquire) || maintenance_active() {
             return;
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -682,6 +701,10 @@ fn query_with_snapshot_hooks(
         }
         _ => query_in_snapshot(&transaction, request),
     };
+    let reply = super::m4::forge::augment_status(reply, &transaction, state_dir);
+    let reply = super::m4::api_budget::augment_status(reply, &transaction, state_dir);
+    let reply = super::m4::gates::augment_status(reply, &transaction);
+    let reply = super::m4::release::augment_status(reply, &transaction);
     if transaction.commit().is_err() {
         return MonitorReply::Error(MonitorError::Malformed);
     }
@@ -860,6 +883,8 @@ fn inspect(connection: &Connection, claim: &ClaimId, target: &InspectTarget) -> 
                 job,
                 runtime: None,
                 results,
+                usage: None,
+                trace: None,
             }
         }
         InspectTarget::Candidate(candidate_id) => {
@@ -1136,6 +1161,7 @@ mod tests {
             claim: claim.clone(),
             facts_seq: Seq(facts_seq as u64),
             rendered: NextStepView {
+                selection_traces: Default::default(),
                 actions: vec!["已保存的下一步".to_owned()],
                 action_attempts: vec![None],
             },

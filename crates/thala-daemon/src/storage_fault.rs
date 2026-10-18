@@ -174,6 +174,7 @@ fn sqlite_code_in_message(message: &str) -> Option<&'static str> {
 struct Latch {
     fault: Option<StorageFaultRecord>,
     probe_successes: u32,
+    retry_at: Option<Instant>,
 }
 
 impl Latch {
@@ -181,11 +182,16 @@ impl Latch {
         Self {
             fault: None,
             probe_successes: 0,
+            retry_at: None,
         }
     }
 
     fn tripped(&self) -> bool {
         self.fault.is_some()
+    }
+
+    fn writes_allowed_at(&self, now: Instant) -> bool {
+        self.retry_at.map_or(true, |deadline| now >= deadline)
     }
 
     /// 記一次儲存類失敗：觸發或延長閂（連續失敗數決定下一次退避）、歸零連續探測成功數。
@@ -214,6 +220,8 @@ impl Latch {
             },
         };
         self.probe_successes = 0;
+        self.retry_at =
+            Some(Instant::now() + Duration::from_secs(backoff_secs(record.consecutive_failures)));
         self.fault = Some(record.clone());
         record
     }
@@ -247,8 +255,68 @@ fn with_latch<T>(action: impl FnOnce(&mut Latch) -> T) -> T {
 }
 
 /// 本行程的閂是否允許 launch（閂觸發期間一律停止新 launch）。
-pub fn launch_allowed() -> bool {
-    with_latch(|latch| !latch.tripped())
+pub fn launch_allowed(config: &DaemonConfig) -> bool {
+    let path = fault_path(config);
+    with_latch(|latch| {
+        import_fault(latch, path.as_deref());
+        !latch.tripped()
+    })
+}
+
+// A Core fault must close the daemon latch before its next launch, without waiting for a probe.
+fn import_fault(latch: &mut Latch, path: Option<&Path>) {
+    let Some(Ok(Some(record))) = path.map(read_record) else {
+        return;
+    };
+    if latch.fault.as_ref() == Some(&record) {
+        return;
+    }
+    if latch
+        .fault
+        .as_ref()
+        .is_some_and(|current| current.last_unix > record.last_unix)
+    {
+        return;
+    }
+    latch.retry_at =
+        Some(Instant::now() + Duration::from_secs(backoff_secs(record.consecutive_failures)));
+    latch.fault = Some(record);
+    latch.probe_successes = 0;
+}
+
+/// Nonblocking daemon backoff: keep polling health/probes while deferring state writes.
+pub fn writes_allowed(config: &DaemonConfig) -> bool {
+    let path = fault_path(config);
+    with_latch(|latch| {
+        import_fault(latch, path.as_deref());
+        latch.writes_allowed_at(Instant::now())
+    })
+}
+
+/// Observe daemon writes without sleeping. Storage failures are retried after the backoff;
+/// other failures preserve the caller's existing error handling.
+pub fn daemon_result<T>(result: io::Result<T>, config: &DaemonConfig) -> io::Result<Option<T>> {
+    let path = fault_path(config);
+    if observe_daemon_in(&LATCH, &result, path.as_deref()) {
+        return Ok(None);
+    }
+    result.map(Some)
+}
+
+fn observe_daemon_in<T>(latch: &Mutex<Latch>, result: &io::Result<T>, path: Option<&Path>) -> bool {
+    let Err(error) = result else {
+        return false;
+    };
+    let Some(class) = classify_io(error) else {
+        return false;
+    };
+    let record = {
+        let mut latch = lock(latch);
+        import_fault(&mut latch, path);
+        latch.record_failure("daemon", class, &error.to_string(), unix_now())
+    };
+    persist_record(path, &record);
+    true
 }
 
 /// 目前的故障紀錄（閂未觸發時為 `None`）。
@@ -369,6 +437,7 @@ fn apply_probe_outcome(
             false
         }
         Err((None, detail)) => {
+            latch.probe_successes = 0;
             eprintln!("{now_unix} warn storage probe failed without a storage error: {detail}");
             false
         }
@@ -402,6 +471,8 @@ fn remove_record(fault_path: Option<&Path>) {
 /// （state 區、claim 區各「建立暫存檔＋fsync＋刪除」，SQLite `BEGIN IMMEDIATE; ROLLBACK`）。探測錯誤只
 /// 記錄，不向上傳。
 pub fn probe_tick(connection: &Connection, config: &DaemonConfig) -> io::Result<()> {
+    let path = fault_path(config);
+    with_latch(|latch| import_fault(latch, path.as_deref()));
     let interval = Duration::from_secs(config.storage_probe_secs.max(1));
     let now = Instant::now();
     {
@@ -484,6 +555,58 @@ fn unix_now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn s17f_5_storage_eio_erofs_pauses_launch_without_retry_storm_daemon() {
+        let latch = Mutex::new(Latch::new());
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("storage-fault.json");
+        let failed = Err::<(), _>(io::Error::other("disk I/O error"));
+        let started = Instant::now();
+        observe_daemon_in(&latch, &failed, Some(&path));
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "daemon must not sleep"
+        );
+        let state = lock(&latch);
+        assert!(state.tripped());
+        assert!(!state.writes_allowed_at(started));
+        assert!(state.writes_allowed_at(started + Duration::from_secs(2)));
+        drop(state);
+        assert_eq!(read_record(&path).unwrap().unwrap().writer, "daemon");
+    }
+
+    #[test]
+    fn s17f_5_storage_fault_core_file_blocks_daemon_until_two_probes() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("storage-fault.json");
+        let mut core = Latch::new();
+        let record = core.record_failure("core", "sqlite_full", "harvest", 100);
+        persist_record(Some(&path), &record);
+        let mut daemon = Latch::new();
+        import_fault(&mut daemon, Some(&path));
+        assert!(
+            daemon.tripped(),
+            "daemon must notice Core's fault before launch"
+        );
+        assert!(!apply_probe_outcome(
+            &mut daemon,
+            Ok(()),
+            "daemon",
+            Some(&path),
+            130
+        ));
+        import_fault(&mut daemon, Some(&path));
+        assert!(apply_probe_outcome(
+            &mut daemon,
+            Ok(()),
+            "daemon",
+            Some(&path),
+            160
+        ));
+        assert!(!daemon.tripped());
+        assert!(!path.exists());
+    }
 
     #[cfg(unix)]
     #[test]

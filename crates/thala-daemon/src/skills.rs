@@ -12,7 +12,7 @@ use thala_domain::job::{JobRef, LaunchRefusal};
 use thala_domain::projection::{DoctorEntry, DoctorKind};
 use thala_domain::skill::{
     skill_content_digest, validate_skill_directory, MaterializationReceipt, SkillDirectoryFacts,
-    SkillFileFacts, SkillListEntry, SkillListSnapshot, SkillValidation,
+    SkillFileFacts, SkillListEntry, SkillListSnapshot, SkillSourceRecord, SkillValidation,
 };
 use unicode_normalization::UnicodeNormalization;
 
@@ -45,13 +45,17 @@ pub fn scan_skill_root(
     scanned_seq: Seq,
 ) -> io::Result<SkillListSnapshot> {
     let root = fs::canonicalize(skills_root)?;
+    let (scan_root, source) = generation_scan_root(&root)?;
     fs::create_dir_all(skill_cache_root)?;
-    let mut children = fs::read_dir(&root)?.collect::<Result<Vec<_>, _>>()?;
+    let mut children = fs::read_dir(&scan_root)?.collect::<Result<Vec<_>, _>>()?;
     children.sort_by_key(|entry| entry.file_name());
 
     let mut entries = Vec::with_capacity(children.len());
     for child in children {
         let name = child.file_name();
+        if name == ".complete" {
+            continue;
+        }
         let Some(name) = name.to_str() else {
             let mut facts = empty_facts(name.to_string_lossy().into_owned());
             facts.unreadable = true;
@@ -66,8 +70,73 @@ pub fn scan_skill_root(
     Ok(SkillListSnapshot {
         entries,
         scanned_seq,
-        source: None,
+        source,
     })
+}
+
+/// Whether the current skill generation is complete enough to adopt. Plain local roots have no
+/// generation link and remain valid; a `current` link must satisfy the same marker checks as the
+/// scanner before Core is allowed to replace its last completed snapshot.
+pub fn skill_generation_complete(skills_root: &Path) -> bool {
+    fs::canonicalize(skills_root)
+        .and_then(|root| generation_scan_root(&root).map(|_| ()))
+        .is_ok()
+}
+
+/// Resolve a completed generation when the stable skill root has a `current` link. A plain root
+/// remains supported for local deployments and existing M3 fixtures.
+fn generation_scan_root(root: &Path) -> io::Result<(PathBuf, Option<SkillSourceRecord>)> {
+    let current = root.join("current");
+    let target = match fs::read_link(&current) {
+        Ok(target) => target,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok((root.to_path_buf(), None))
+        }
+        Err(error) => return Err(error),
+    };
+    if target.is_absolute()
+        || target.components().count() != 1
+        || !target
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+    {
+        return Err(invalid_data(
+            "skill current link must name one relative generation",
+        ));
+    }
+    let generation = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| name.starts_with("gen-") && name.len() > "gen-".len())
+        .ok_or_else(|| invalid_data("skill current link must name a gen-* directory"))?
+        .to_owned();
+    let generation_root = fs::canonicalize(root.join(&target))?;
+    if generation_root.parent() != Some(root) {
+        return Err(invalid_data(
+            "skill current generation escaped the stable root",
+        ));
+    }
+    let complete = generation_root.join(".complete");
+    let metadata = fs::symlink_metadata(&complete).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            invalid_data("skill generation has no complete marker")
+        } else {
+            error
+        }
+    })?;
+    if !metadata.file_type().is_file() {
+        return Err(invalid_data(
+            "skill generation complete marker is not a regular file",
+        ));
+    }
+    let (bytes, _) = read_file_nofollow(&complete)?;
+    Ok((
+        generation_root,
+        Some(SkillSourceRecord {
+            generation,
+            complete_marker: Some(Digest::of(&bytes)),
+        }),
+    ))
 }
 
 /// Populate a content-addressed cache from the scanned file list and hash the copied bytes again.
@@ -1568,4 +1637,331 @@ fn set_owner(path: &Path, owner: Option<(u32, u32)>) -> io::Result<()> {
 
 fn invalid_data(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+#[cfg(test)]
+mod periodic_scan_tests {
+    #[cfg(unix)]
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn s9_6_periodic_scan_new_skill_visible_to_next_job() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("skills");
+        let generation = root.join("gen-7");
+        let skill = generation.join("periodic-skill");
+        fs::create_dir_all(&skill).unwrap();
+        fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: periodic-skill\ndescription: periodic scan\n---\n",
+        )
+        .unwrap();
+        fs::write(generation.join(".complete"), b"generation-seven").unwrap();
+        symlink("gen-7", root.join("current")).unwrap();
+
+        let snapshot = scan_skill_root(&root, &directory.path().join("cache"), Seq(7)).unwrap();
+
+        assert_eq!(snapshot.entries.len(), 1);
+        assert_eq!(snapshot.entries[0].name, "periodic-skill");
+        assert_eq!(
+            snapshot.source,
+            Some(thala_domain::skill::SkillSourceRecord {
+                generation: "gen-7".into(),
+                complete_marker: Some(Digest::of(&b"generation-seven")),
+            })
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn s9_6_incomplete_generation_not_adopted() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("skills");
+        fs::create_dir_all(root.join("gen-8/incomplete-skill")).unwrap();
+        fs::write(
+            root.join("gen-8/incomplete-skill/SKILL.md"),
+            "---\nname: incomplete-skill\ndescription: must not be adopted\n---\n",
+        )
+        .unwrap();
+        symlink("gen-8", root.join("current")).unwrap();
+
+        let error = scan_skill_root(&root, &directory.path().join("cache"), Seq(8)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(!skill_generation_complete(&root));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn s9_6_updated_skill_next_job_new_digest_previous_job_reproducible() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("skills");
+        let cache = directory.path().join("cache");
+        let first = root.join("gen-1/reproducible-skill");
+        fs::create_dir_all(&first).unwrap();
+        fs::write(
+            first.join("SKILL.md"),
+            "---\nname: reproducible-skill\ndescription: first generation\n---\n",
+        )
+        .unwrap();
+        fs::write(root.join("gen-1/.complete"), b"first").unwrap();
+        symlink("gen-1", root.join("current")).unwrap();
+
+        let first_snapshot = scan_skill_root(&root, &cache, Seq(1)).unwrap();
+        let first_digest = first_snapshot.entries[0].digest;
+        assert!(cache.join(first_digest.to_string()).is_dir());
+
+        let second = root.join("gen-2/reproducible-skill");
+        fs::create_dir_all(&second).unwrap();
+        fs::write(
+            second.join("SKILL.md"),
+            "---\nname: reproducible-skill\ndescription: second generation\n---\n",
+        )
+        .unwrap();
+        fs::write(root.join("gen-2/.complete"), b"second").unwrap();
+        fs::remove_file(root.join("current")).unwrap();
+        symlink("gen-2", root.join("current")).unwrap();
+
+        let second_snapshot = scan_skill_root(&root, &cache, Seq(2)).unwrap();
+        let second_digest = second_snapshot.entries[0].digest;
+        assert_ne!(first_digest, second_digest);
+        assert!(cache.join(first_digest.to_string()).is_dir());
+        assert!(cache.join(second_digest.to_string()).is_dir());
+
+        // Reproduce the pinned first job after its source generation has gone away.
+        fs::remove_dir_all(root.join("gen-1")).unwrap();
+        let mount = directory.path().join("job-a-skills");
+        let job = thala_domain::job::JobRef {
+            job: thala_domain::ids::JobId::from("wp5-job-a"),
+            attempt: 1,
+        };
+        materialize_skills(&cache, &root, &mount, job, &first_snapshot).unwrap();
+        assert_eq!(
+            fs::read_to_string(mount.join("reproducible-skill/SKILL.md")).unwrap(),
+            "---\nname: reproducible-skill\ndescription: first generation\n---\n"
+        );
+        let facts =
+            inspect_skill_directory(&mount.join("reproducible-skill"), "reproducible-skill");
+        assert_eq!(
+            thala_domain::skill::validate_skill_directory(&facts).digest,
+            first_digest
+        );
+    }
+
+    /// F-SK7：entry 只解一層；巢狀越界 symlink 留在世代內且不進 cache／job；懸空 entry 仍進清單。
+    #[cfg(unix)]
+    #[test]
+    fn s9_6_sync_skills_keeps_nested_symlink_boundary_and_invalid_entries() {
+        use std::os::unix::fs::symlink;
+        use std::process::Command;
+
+        let directory = tempfile::tempdir().unwrap();
+        let host = directory.path().join("host");
+        let source = directory.path().join("source");
+        let outside = directory.path().join("outside");
+        let bounded = outside.join("bounded-skill");
+        fs::create_dir_all(&bounded).unwrap();
+        fs::write(
+            bounded.join("SKILL.md"),
+            "---\nname: bounded\ndescription: stays inside\n---\nbounded-skill-body\n",
+        )
+        .unwrap();
+        symlink("SKILL.md", bounded.join("notes.md")).unwrap();
+
+        let canary = directory.path().join("canary-file");
+        let canary_bytes = b"CANARY-BYTES-F-SK7-9f3a";
+        fs::write(&canary, canary_bytes).unwrap();
+        let escaped = source.join("escaped");
+        fs::create_dir_all(escaped.join("nested")).unwrap();
+        fs::write(
+            escaped.join("SKILL.md"),
+            "---\nname: escaped\ndescription: nested links leave the skill\n---\n",
+        )
+        .unwrap();
+        // Link text is the path that remains outside the copied skill, not the source tree.
+        let copied_nested = host.join("skills/gen-1/escaped/nested");
+        symlink(
+            relative_to(&copied_nested, &canary),
+            escaped.join("nested/relative"),
+        )
+        .unwrap();
+        symlink(&canary, escaped.join("nested/absolute")).unwrap();
+        symlink(&bounded, source.join("bounded")).unwrap();
+        symlink(source.join("missing-target"), source.join("dangling")).unwrap();
+
+        let bin = directory.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let stub = bin.join("docker");
+        fs::write(&stub, "#!/bin/sh\nexit 1\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let ctl =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/container/thala-ctl");
+        let output = Command::new("bash")
+            .arg("-c")
+            .arg(
+                r#"thala_disk_free_bytes() { printf '%s\n' "$THALA_TEST_FREE_BYTES"; }
+export -f thala_disk_free_bytes
+exec "$THALA_TEST_CTL" sync-skills --src "$THALA_TEST_SRC"
+"#,
+            )
+            .arg("thala-ctl")
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("HOME", directory.path())
+            .env("THALA_TEST_CTL", &ctl)
+            .env("THALA_TEST_SRC", &source)
+            .env("THALA_TEST_FREE_BYTES", "300000000000")
+            .env("THALA_HOST_ROOT", &host)
+            .env("THALA_HOST_DISK_PATHS", "/tmp")
+            .env("THALA_HOST_DISK_CRITICAL_GIB", "0")
+            .env("THALA_HOST_DISK_HYSTERESIS_GIB", "0")
+            .env("THALA_CONTAINER", "wp4b-absent")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let skills = host.join("skills");
+        assert_eq!(
+            fs::read_link(skills.join("current")).unwrap(),
+            PathBuf::from("gen-1")
+        );
+        assert_eq!(fs::read(skills.join("gen-1/.complete")).unwrap(), b"ok\n");
+        assert_eq!(
+            fs::read_link(skills.join("gen-1/dangling")).unwrap(),
+            PathBuf::from(".missing/dangling")
+        );
+        assert!(
+            fs::symlink_metadata(skills.join("gen-1/escaped/nested/relative"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(
+            fs::symlink_metadata(skills.join("gen-1/escaped/nested/absolute"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        let cache = directory.path().join("cache");
+        let snapshot = scan_skill_root(&skills, &cache, Seq(1)).unwrap();
+        let bounded_entry = snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.name == "bounded")
+            .unwrap();
+        let direct = thala_domain::skill::validate_skill_directory(&inspect_skill_directory(
+            &bounded, "bounded",
+        ));
+        assert!(
+            matches!(bounded_entry.validation, SkillValidation::Valid),
+            "{:?}",
+            bounded_entry.validation
+        );
+        assert_eq!(bounded_entry.digest, direct.digest);
+        let escaped_entry = snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.name == "escaped")
+            .unwrap();
+        assert_eq!(
+            escaped_entry.validation,
+            SkillValidation::Invalid {
+                reason: thala_domain::skill::skill_invalid_text(
+                    thala_domain::skill::SkillInvalidReason::TargetOutsideRoot,
+                )
+                .to_owned(),
+            }
+        );
+        let dangling_entry = snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.name == "dangling")
+            .unwrap();
+        assert_eq!(
+            dangling_entry.validation,
+            SkillValidation::Invalid {
+                reason: thala_domain::skill::skill_invalid_text(
+                    thala_domain::skill::SkillInvalidReason::DanglingSymlink,
+                )
+                .to_owned(),
+            }
+        );
+
+        let mount = directory.path().join("job-skills");
+        let job = thala_domain::job::JobRef {
+            job: thala_domain::ids::JobId::from("f-sk7"),
+            attempt: 1,
+        };
+        materialize_skills(&cache, &skills, &mount, job, &snapshot).unwrap();
+        assert!(mount.join("bounded/SKILL.md").is_file());
+        assert!(!mount.join("escaped").exists());
+        assert!(!mount.join("dangling").exists());
+        assert!(!tree_contains_bytes(&skills.join("gen-1"), canary_bytes));
+        assert!(!tree_contains_bytes(&cache, canary_bytes));
+        assert!(
+            !tree_contains_bytes(&mount, canary_bytes),
+            "半邊：待 WP8：launch 掛載由編排者實跑；此斷言只檢查 materialize"
+        );
+    }
+
+    #[cfg(unix)]
+    fn relative_to(from_dir: &Path, target: &Path) -> PathBuf {
+        let from = from_dir.components().collect::<Vec<_>>();
+        let to = target.components().collect::<Vec<_>>();
+        let mut common = 0;
+        while common < from.len() && common < to.len() && from[common] == to[common] {
+            common += 1;
+        }
+        let mut relative = PathBuf::new();
+        for _ in common..from.len() {
+            relative.push("..");
+        }
+        for component in &to[common..] {
+            relative.push(component);
+        }
+        relative
+    }
+
+    #[cfg(unix)]
+    fn tree_contains_bytes(root: &Path, needle: &[u8]) -> bool {
+        fn walk(path: &Path, needle: &[u8]) -> bool {
+            let Ok(metadata) = fs::symlink_metadata(path) else {
+                return false;
+            };
+            if metadata.file_type().is_symlink() {
+                return false;
+            }
+            if metadata.is_file() {
+                return fs::read(path)
+                    .unwrap_or_default()
+                    .windows(needle.len())
+                    .any(|window| window == needle);
+            }
+            if metadata.is_dir() {
+                let Ok(entries) = fs::read_dir(path) else {
+                    return false;
+                };
+                return entries
+                    .filter_map(Result::ok)
+                    .any(|entry| walk(&entry.path(), needle));
+            }
+            false
+        }
+        walk(root, needle)
+    }
 }

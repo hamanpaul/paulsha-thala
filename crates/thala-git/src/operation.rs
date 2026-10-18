@@ -3,9 +3,10 @@ use std::ffi::OsString;
 
 use thala_domain::git_operation::{
     ExpectedResult, GitOperation, GitOperationFailure, GitOperationKind, GitOperationResult,
-    ResyncReceipt,
+    MergeReceipt, OutcomeUnknown, ResyncReceipt,
 };
 use thala_domain::ids::{CandidateId, CommitId, TreeId};
+use thala_domain::merge_queue::MergeIntentRecord;
 use thala_domain::ports::{GitHistoryPort, GitOperationPort};
 use thala_domain::ship_candidate::{ConflictHunk, ConflictInfo, MergeStrategy};
 
@@ -23,8 +24,8 @@ impl GitOperationPort for GitCli {
             GitOperationKind::DeleteBranch => self.delete_branch(operation),
             GitOperationKind::Resync => self.resync(operation),
             GitOperationKind::FormShipCandidate => self.form_ship_candidate(operation),
-            GitOperationKind::Merge
-            | GitOperationKind::CreatePullRequest
+            GitOperationKind::Merge => self.execute_merge_with_intent(operation, None, |_| Ok(())),
+            GitOperationKind::CreatePullRequest
             | GitOperationKind::CloseIssue
             | GitOperationKind::Archive => Ok(failed(
                 operation,
@@ -36,6 +37,154 @@ impl GitOperationPort for GitCli {
 }
 
 impl GitCli {
+    /// Execute the local Merge after the caller durably records its intent. On recovery the
+    /// supplied intent is authoritative even if the ship ref has disappeared or changed.
+    /// The callback runs outside any Git ref lock and must commit before returning success.
+    pub fn execute_merge_with_intent(
+        &self,
+        operation: &GitOperation,
+        intent: Option<&MergeIntentRecord>,
+        persist_intent: impl FnOnce(&MergeIntentRecord) -> Result<(), OutcomeUnknown>,
+    ) -> Result<GitOperationResult, OutcomeUnknown> {
+        let (
+            Some(source),
+            Some(target),
+            Some(strategy),
+            Some(ship),
+            Some(ExpectedResult::ResultTree(expected_tree)),
+        ) = (
+            operation.expected_source.as_ref(),
+            operation.expected_target.as_ref(),
+            operation.strategy,
+            operation.ship_candidate.as_ref(),
+            operation.expected_result.as_ref(),
+        )
+        else {
+            return Ok(failed(
+                operation,
+                "m4-invalid-operation",
+                "Merge 缺少完整的 ship 綁定",
+            ));
+        };
+        if operation.kind != GitOperationKind::Merge {
+            return Ok(failed(
+                operation,
+                "m4-invalid-operation",
+                "Merge 執行者只接受 Merge",
+            ));
+        }
+        let planned = match intent {
+            Some(intent) => intent.clone(),
+            None => {
+                let reference = format!("refs/thala/ship/{}/{}", operation.claim, ship);
+                let Some(commit) = self.ref_target(&reference).map_err(|_| OutcomeUnknown)? else {
+                    return Ok(GitOperationResult::Failed {
+                        failure: GitOperationFailure::ExpectedSourceMissing,
+                        completed_seq: operation.requested_seq,
+                    });
+                };
+                MergeIntentRecord {
+                    operation: operation.id.clone(),
+                    planned_commit: commit,
+                    planned_tree: expected_tree.clone(),
+                    expected_old: target.commit.clone(),
+                    strategy,
+                    created_seq: operation.requested_seq,
+                }
+            }
+        };
+        let parents = match strategy {
+            MergeStrategy::MergeCommit => vec![target.commit.clone(), source.clone()],
+            MergeStrategy::Squash | MergeStrategy::Rebase => vec![target.commit.clone()],
+        };
+        if planned.operation != operation.id
+            || planned.expected_old != target.commit
+            || planned.strategy != strategy
+            || &planned.planned_tree != expected_tree
+        {
+            return Ok(failed(
+                operation,
+                "ship-ref-mismatch",
+                "ship ref 的 tree 或 parent topology 與核准的 ship 綁定不符",
+            ));
+        }
+        // Read failures (including unavailable/shallow parents) are not proof of a
+        // mismatch. A previous CAS may already have succeeded with its result lost;
+        // keep that operation pending until Git can provide the validation facts.
+        let tree = self
+            .tree_id_of(&planned.planned_commit)
+            .map_err(|_| OutcomeUnknown)?;
+        let actual_parents = self
+            .parents(&planned.planned_commit)
+            .ok_or(OutcomeUnknown)?;
+        if &tree != expected_tree || actual_parents != parents {
+            return Ok(failed(
+                operation,
+                "ship-ref-mismatch",
+                "ship ref 的 tree 或 parent topology 與核准的 ship 綁定不符",
+            ));
+        }
+        persist_intent(&planned)?;
+        let reference = format!("refs/heads/{}", target.branch);
+        let in_history = || -> Result<bool, OutcomeUnknown> {
+            let output = self
+                .run_raw([
+                    "merge-base",
+                    "--is-ancestor",
+                    planned.planned_commit.as_ref(),
+                    &reference,
+                ])
+                .map_err(|_| OutcomeUnknown)?;
+            match output.status.code() {
+                Some(0) => Ok(true),
+                Some(1) => Ok(false),
+                _ => Err(OutcomeUnknown),
+            }
+        };
+        let success = || {
+            let mut result = succeeded(operation, None, None);
+            if let GitOperationResult::Succeeded { receipt, .. } = &mut result {
+                *receipt = Some(MergeReceipt {
+                    commit: planned.planned_commit.clone(),
+                    tree: planned.planned_tree.clone(),
+                    strategy_used: planned.strategy,
+                });
+            }
+            result
+        };
+        if in_history()? {
+            return Ok(success());
+        }
+        match self.update_ref_cas(
+            &reference,
+            &planned.planned_commit,
+            Some(&planned.expected_old),
+        ) {
+            Ok(true) => Ok(success()),
+            Ok(false) => {
+                // Another writer may have advanced past our commit after the CAS observation.
+                if in_history()? {
+                    return Ok(success());
+                }
+                let actual = self
+                    .ref_target(&reference)
+                    .map_err(|_| OutcomeUnknown)?
+                    .unwrap_or_else(|| CommitId::from(""));
+                Ok(GitOperationResult::Failed {
+                    failure: GitOperationFailure::ExpectedTargetMismatch { actual },
+                    completed_seq: operation.requested_seq,
+                })
+            }
+            Err(_) => {
+                if in_history()? {
+                    Ok(success())
+                } else {
+                    Err(OutcomeUnknown)
+                }
+            }
+        }
+    }
+
     /// Check whether a commit object is readable without touching refs or worktrees.
     /// `Ok(false)` is reserved for Git's missing-object response; other Git failures stay errors.
     pub fn commit_object_exists(
@@ -1065,6 +1214,321 @@ mod tests {
                 .expect("commit id is UTF-8")
                 .trim(),
         )
+    }
+
+    // F-MQ1..5: real local refs, object trees and parent topology. Returning the M2
+    // placeholder, skipping CAS, or merging a different tree must make these red.
+    fn local_merge_fixture(
+        strategy: MergeStrategy,
+    ) -> (crate::fixture::RepoFixture, GitOperation, CommitId) {
+        use thala_domain::ids::{BranchName, ClaimId, OperationId, RepoId, Seq, ShipCandidateId};
+        use thala_domain::ship_candidate::TargetTip;
+        let mut fixture = crate::fixture::RepoFixture::init(false);
+        let target = fixture.cli.ref_target("refs/heads/main").unwrap().unwrap();
+        let source = fixture.commit_file("change.txt", b"tested change\n", "source");
+        fixture.branch("source", &source);
+        fixture.branch("main", &target);
+        let tree = fixture
+            .cli
+            .form_ship_candidate_preview(&source, &target)
+            .unwrap()
+            .unwrap();
+        let mut op = GitOperation {
+            id: OperationId::from("form"),
+            claim: ClaimId::from("merge-claim"),
+            kind: GitOperationKind::FormShipCandidate,
+            expected_source: Some(source),
+            expected_target: Some(TargetTip {
+                repo: RepoId::from("repo"),
+                branch: BranchName::from("main"),
+                commit: target,
+            }),
+            strategy: Some(strategy),
+            expected_result: Some(ExpectedResult::ResultTree(tree)),
+            ship_candidate: Some(ShipCandidateId::from("tested-ship")),
+            candidate: None,
+            child_candidate: None,
+            requested_seq: Seq(10),
+            result: None,
+        };
+        assert!(matches!(
+            fixture.cli.execute(&op).unwrap(),
+            GitOperationResult::Succeeded { .. }
+        ));
+        let planned = fixture
+            .cli
+            .ref_target("refs/thala/ship/merge-claim/tested-ship")
+            .unwrap()
+            .unwrap();
+        op.id = OperationId::from("merge");
+        op.kind = GitOperationKind::Merge;
+        (fixture, op, planned)
+    }
+
+    #[test]
+    fn c7_c_live_strategy_parity_merged_tree_equals_tested() {
+        for strategy in [
+            MergeStrategy::MergeCommit,
+            MergeStrategy::Squash,
+            MergeStrategy::Rebase,
+        ] {
+            let (mut fixture, operation, planned) = local_merge_fixture(strategy);
+            let result = fixture.cli.execute(&operation).unwrap();
+            let GitOperationResult::Succeeded {
+                receipt: Some(receipt),
+                ..
+            } = result
+            else {
+                panic!("Merge must return a receipt: {result:?}")
+            };
+            assert_eq!(receipt.commit, planned);
+            assert_eq!(receipt.tree, fixture.cli.tree_of(&planned).unwrap());
+            assert_eq!(receipt.strategy_used, strategy);
+            assert_eq!(
+                fixture.cli.ref_target("refs/heads/main").unwrap(),
+                Some(planned)
+            );
+        }
+    }
+
+    #[test]
+    fn c7_b_live_target_moves_after_approval_cas_fails_and_rebinds() {
+        let (mut fixture, operation, planned) = local_merge_fixture(MergeStrategy::MergeCommit);
+        let target = operation.expected_target.as_ref().unwrap();
+        let moved = fixture
+            .cli
+            .commit_tree(
+                &fixture.cli.tree_of(&target.commit).unwrap(),
+                std::slice::from_ref(&target.commit),
+                "external target advance",
+            )
+            .unwrap()
+            .unwrap();
+        fixture.branch("main", &moved);
+        assert!(
+            matches!(fixture.cli.execute(&operation).unwrap(), GitOperationResult::Failed {
+            failure: GitOperationFailure::ExpectedTargetMismatch { actual }, ..
+        } if actual == moved)
+        );
+        assert_eq!(
+            fixture.cli.ref_target("refs/heads/main").unwrap(),
+            Some(moved)
+        );
+        assert!(!fixture.cli.commit_is_ancestor(&planned, &target.commit));
+    }
+
+    #[test]
+    fn s7_merge_ship_ref_missing_tree_or_topology_mismatch_never_updates_target() {
+        for case in ["missing", "tree", "parents"] {
+            let (mut fixture, operation, _) = local_merge_fixture(MergeStrategy::MergeCommit);
+            let target = &operation.expected_target.as_ref().unwrap().commit;
+            let reference = "refs/thala/ship/merge-claim/tested-ship";
+            if case == "missing" {
+                fixture.cli.run(["update-ref", "-d", reference]).unwrap();
+            } else {
+                let tree = if case == "tree" {
+                    fixture.cli.tree_of(target).unwrap()
+                } else {
+                    fixture
+                        .cli
+                        .tree_of(operation.expected_source.as_ref().unwrap())
+                        .unwrap()
+                };
+                let parents = if case == "parents" {
+                    vec![target.clone()]
+                } else {
+                    vec![
+                        target.clone(),
+                        operation.expected_source.as_ref().unwrap().clone(),
+                    ]
+                };
+                let replacement = fixture
+                    .cli
+                    .commit_tree(&tree, &parents, "invalid ship")
+                    .unwrap()
+                    .unwrap();
+                fixture.branch("unused", &replacement);
+                fixture
+                    .cli
+                    .run(["update-ref", reference, replacement.as_ref()])
+                    .unwrap();
+            }
+            let result = fixture.cli.execute(&operation).unwrap();
+            if case == "missing" {
+                assert!(matches!(
+                    result,
+                    GitOperationResult::Failed {
+                        failure: GitOperationFailure::ExpectedSourceMissing,
+                        ..
+                    }
+                ));
+            } else {
+                assert!(
+                    matches!(result, GitOperationResult::Failed { failure: GitOperationFailure::ProviderRejected { code, .. }, .. } if code == "ship-ref-mismatch")
+                );
+            }
+            assert_eq!(
+                fixture.cli.ref_target("refs/heads/main").unwrap().as_ref(),
+                Some(target)
+            );
+        }
+    }
+
+    fn local_ship(operation: &GitOperation) -> thala_domain::ship_candidate::ShipCandidate {
+        let Some(ExpectedResult::ResultTree(tree)) = &operation.expected_result else {
+            panic!("fixture tree")
+        };
+        thala_domain::ship_candidate::ShipCandidate::new(
+            operation.claim.clone(),
+            CandidateId::from("source"),
+            operation.expected_target.clone().unwrap(),
+            operation.strategy.unwrap(),
+            tree.clone(),
+            None,
+            operation.requested_seq,
+        )
+    }
+
+    #[test]
+    fn v8_r1_live_external_advance_after_merge_still_done() {
+        let (mut fixture, mut operation, planned) = local_merge_fixture(MergeStrategy::MergeCommit);
+        operation.result = Some(fixture.cli.execute(&operation).unwrap());
+        let advanced = fixture
+            .cli
+            .commit_tree(
+                &fixture.cli.tree_of(&planned).unwrap(),
+                std::slice::from_ref(&planned),
+                "after merge",
+            )
+            .unwrap()
+            .unwrap();
+        fixture.branch("main", &advanced);
+        assert_eq!(
+            thala_domain::git_operation::reconcile_merge(
+                &operation,
+                &local_ship(&operation),
+                &fixture.cli
+            ),
+            thala_domain::git_operation::MergeReconciliation::Done {
+                merge_commit: planned
+            }
+        );
+    }
+
+    #[test]
+    fn v8_r2_live_receipt_lost_recovered_without_remerge() {
+        let (mut fixture, operation, planned) = local_merge_fixture(MergeStrategy::MergeCommit);
+        assert!(matches!(
+            fixture.cli.execute(&operation).unwrap(),
+            GitOperationResult::Succeeded { .. }
+        ));
+        fixture
+            .cli
+            .run([
+                "update-ref",
+                "-d",
+                "refs/thala/ship/merge-claim/tested-ship",
+            ])
+            .unwrap();
+        assert_eq!(
+            thala_domain::git_operation::reconcile_merge(
+                &operation,
+                &local_ship(&operation),
+                &fixture.cli
+            ),
+            thala_domain::git_operation::MergeReconciliation::ReceiptMissingRecovered {
+                merge_commit: planned
+            }
+        );
+    }
+
+    #[test]
+    fn v8_live_tree_mismatch_never_done() {
+        let (fixture, mut operation, _) = local_merge_fixture(MergeStrategy::MergeCommit);
+        let target = operation.expected_target.as_ref().unwrap();
+        let wrong_tree = fixture.cli.tree_of(&target.commit).unwrap();
+        let wrong = fixture
+            .cli
+            .commit_tree(
+                &wrong_tree,
+                &[
+                    target.commit.clone(),
+                    operation.expected_source.clone().unwrap(),
+                ],
+                "wrong tree",
+            )
+            .unwrap()
+            .unwrap();
+        fixture.branch("main", &wrong);
+        operation.result = Some(GitOperationResult::Succeeded {
+            receipt: Some(MergeReceipt {
+                commit: wrong,
+                tree: wrong_tree.clone(),
+                strategy_used: MergeStrategy::MergeCommit,
+            }),
+            ship_candidate: None,
+            pr_number: None,
+            resync: None,
+            archive: None,
+            completed_seq: operation.requested_seq,
+        });
+        assert!(
+            matches!(thala_domain::git_operation::reconcile_merge(&operation, &local_ship(&operation), &fixture.cli), thala_domain::git_operation::MergeReconciliation::TreeMismatch { actual, .. } if actual == wrong_tree)
+        );
+    }
+
+    #[test]
+    fn s7_merge_intent_reused_after_kill_before_cas() {
+        for after_cas in [false, true] {
+            let (fixture, operation, planned) = local_merge_fixture(MergeStrategy::MergeCommit);
+            let mut saved = None;
+            let first = fixture
+                .cli
+                .execute_merge_with_intent(&operation, None, |intent| {
+                    saved = Some(intent.clone());
+                    if after_cas {
+                        Ok(())
+                    } else {
+                        Err(OutcomeUnknown)
+                    }
+                });
+            if after_cas {
+                assert!(matches!(
+                    first.unwrap(),
+                    GitOperationResult::Succeeded { .. }
+                ));
+            } else {
+                assert_eq!(first, Err(OutcomeUnknown));
+                assert_eq!(
+                    fixture.cli.ref_target("refs/heads/main").unwrap(),
+                    Some(operation.expected_target.as_ref().unwrap().commit.clone())
+                );
+            }
+            fixture
+                .cli
+                .run([
+                    "update-ref",
+                    "-d",
+                    "refs/thala/ship/merge-claim/tested-ship",
+                ])
+                .unwrap();
+            let intent = saved.unwrap();
+            assert_eq!(intent.planned_commit, planned);
+            let second = fixture
+                .cli
+                .execute_merge_with_intent(&operation, Some(&intent), |reused| {
+                    assert_eq!(reused, &intent);
+                    Ok(())
+                })
+                .unwrap();
+            assert!(
+                matches!(second, GitOperationResult::Succeeded { receipt: Some(receipt), .. } if receipt.commit == planned)
+            );
+            assert_eq!(
+                fixture.cli.ref_target("refs/heads/main").unwrap(),
+                Some(planned)
+            );
+        }
     }
 
     #[test]

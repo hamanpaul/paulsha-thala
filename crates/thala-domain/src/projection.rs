@@ -26,6 +26,10 @@ pub struct NextStepView {
     pub actions: Vec<String>,
     #[serde(default)]
     pub action_attempts: Vec<Option<u32>>,
+    /// Claim-level selection diagnostics from the same derivation; never recomputed by monitor.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub selection_traces:
+        std::collections::BTreeMap<crate::ids::StageId, crate::resource::FallbackTrace>,
 }
 
 pub type RequestedAction = Result<Box<NextAction>, NonEmptyString>;
@@ -108,6 +112,7 @@ pub enum WorkflowProgress {
 pub fn next_step_view(step: &NextStep) -> NextStepView {
     NextStepView {
         actions: step.actions().iter().map(action_label).collect(),
+        selection_traces: step.selection_traces.clone(),
         action_attempts: step
             .actions()
             .iter()
@@ -356,6 +361,10 @@ pub enum InspectView {
         job: Job,
         runtime: Option<RuntimeRecord>,
         results: Vec<JobResult>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<crate::budget::UsageRecord>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trace: Option<crate::resource::FallbackTrace>,
     },
     Candidate(serde_json::Value),
     Evidence(serde_json::Value),

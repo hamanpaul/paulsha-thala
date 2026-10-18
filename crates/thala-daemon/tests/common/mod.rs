@@ -41,6 +41,11 @@ pub(super) const TEST_CORE_GID: u32 = 23_003;
 
 /// Prepare the isolated test database before a real Core, daemon, or CLI opens it through
 /// `open_checked`. Production startup deliberately does not create or migrate the database.
+///
+/// `open_path` applies only production `MIGRATIONS` (schema 5). A release fixture may already
+/// have committed schema 6; reopening that file through `open_path` reports it as newer than
+/// the binary. Versions above the production maximum are accepted when this binary's registered
+/// migrations already include them, using that derived range and without migrating again.
 pub(super) fn initialize_test_store(config: &thala_daemon::config::DaemonConfig) -> io::Result<()> {
     let database = Path::new(&config.paths.state_db);
     if let Some(parent) = database
@@ -48,6 +53,23 @@ pub(super) fn initialize_test_store(config: &thala_daemon::config::DaemonConfig)
         .filter(|parent| !parent.as_os_str().is_empty())
     {
         fs::create_dir_all(parent)?;
+    }
+    if fs::symlink_metadata(database).is_ok_and(|metadata| metadata.is_file()) {
+        if let Ok(existing) = thala_store::connection::open_read_only(database) {
+            let version: u32 = existing
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            drop(existing);
+            let production_max = thala_store::migrate::MIGRATIONS
+                .last()
+                .map_or(0, |(migration_version, _)| *migration_version);
+            if version > production_max {
+                let range = thala_daemon::cli::current_schema_range();
+                let _receipt = thala_store::connection::open_checked(database, &range, false)
+                    .map_err(|error| io::Error::other(error.to_string()))?;
+                return Ok(());
+            }
+        }
     }
     let _receipt = thala_store::connection::open_path(database)
         .map_err(|error| io::Error::other(error.to_string()))?;
@@ -986,6 +1008,9 @@ impl TestRuntime {
         let skill_mounts = root_path.join("skill-mounts");
         let skills = root_path.join("skills");
         let skill_cache = root_path.join("skill-cache");
+        let credential_source = root_path.join("credential-source");
+        let credential_cache = root_path.join("credential-cache");
+        let job_tmp = root_path.join("job-tmp");
         let repo_dir = root_path.join("repo");
         let fake_harness_dir = root_path.join("fake-bin");
         let empty_git_config = root_path.join("empty.gitconfig");
@@ -1012,6 +1037,9 @@ impl TestRuntime {
             &skill_mounts,
             &skills,
             &skill_cache,
+            &credential_source,
+            &credential_cache,
+            &job_tmp,
             &repo_dir,
             &fake_harness_dir,
             &xdg_config_dir,
@@ -1022,7 +1050,7 @@ impl TestRuntime {
         }
         let fake_harness_binary = PathBuf::from(env!("CARGO_BIN_EXE_thala-fake-harness"));
         let fake_harness_suffix = if cfg!(windows) { ".exe" } else { "" };
-        for harness in ["codex", "claude", "agy"] {
+        for harness in ["codex", "claude", "agy", "pi"] {
             let destination = fake_harness_dir.join(format!("{harness}{fake_harness_suffix}"));
             fs::copy(&fake_harness_binary, &destination).map_err(|error| {
                 Self::test_runtime_io_error(
@@ -1085,10 +1113,10 @@ impl TestRuntime {
             credential_source_home: home.to_string_lossy().into_owned(),
             monitor_endpoint,
             release_root: "/releases".into(),
-            credential_source_dir: "/run/thala-cred-src".into(),
-            credential_cache_dir: "/run/thala/cred".into(),
+            credential_source_dir: credential_source.to_string_lossy().into_owned(),
+            credential_cache_dir: credential_cache.to_string_lossy().into_owned(),
             candidate_test_root: "/claim/candidate-test".into(),
-            job_tmp_root: "/claim/tmp".into(),
+            job_tmp_root: job_tmp.to_string_lossy().into_owned(),
             attempt_objects_root: "/claim/attempt-objects".into(),
             release_probe_root: "/claim/release-probe".into(),
             import_quarantine_root: "/git/.thala-import".into(),
@@ -1395,7 +1423,10 @@ pub(super) fn daemon_config(
         ]),
         weekly_quota_ttl_secs: 21_600,
         forge: None,
-        disk: thala_daemon::config::DiskWatermarkRecord::default(),
+        disk: thala_daemon::config::DiskWatermarkRecord {
+            critical_bytes: 1024 * 1024,
+            ..Default::default()
+        },
         release_health_secs: 120,
         backup_keep: 3,
         log_file_max_bytes: 50 * 1024 * 1024,

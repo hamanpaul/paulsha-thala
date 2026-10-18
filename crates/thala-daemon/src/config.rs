@@ -454,8 +454,25 @@ fn canonical_executable(path: &Path) -> io::Result<PathBuf> {
 
 /// Load a JSON configuration without expanding or reading environment variables.
 pub fn load_config(path: impl AsRef<Path>) -> io::Result<DaemonConfig> {
-    let config: DaemonConfig = serde_json::from_reader(File::open(path)?)
+    let mut config: DaemonConfig = serde_json::from_reader(File::open(path)?)
         .map_err(|error| invalid_config(error.to_string()))?;
+    if config.deployment == DeploymentKind::Local {
+        if config.paths.credential_source_dir == default_credential_source_dir() {
+            config.paths.credential_source_dir = config.paths.credential_source_home.clone();
+        }
+        if config.paths.credential_cache_dir == default_credential_cache_dir() {
+            config.paths.credential_cache_dir = Path::new(&config.paths.state_dir)
+                .join("cred-cache")
+                .to_string_lossy()
+                .into_owned();
+        }
+        if config.paths.job_tmp_root == default_job_tmp_root() {
+            config.paths.job_tmp_root = Path::new(&config.paths.state_dir)
+                .join("tmp")
+                .to_string_lossy()
+                .into_owned();
+        }
+    }
     config.validate()?;
     Ok(config)
 }

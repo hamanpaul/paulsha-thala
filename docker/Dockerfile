@@ -25,7 +25,7 @@ WORKDIR /workspace
 COPY . .
 RUN THALA_BUILD_SOURCE_TREE="$THALA_BUILD_SOURCE_TREE" cargo build --release --locked \
       -p thala-init --bin thala-init \
-      -p thala-daemon --bin thala-daemon --bin thala-core --bin thala
+      -p thala-daemon --bin thala-daemon --bin thala-core --bin thala --bin thala-installer
 
 # This stage is deliberately separate: its test-support binaries never enter
 # prod or ci-release. ci-release only copies the fake harness executable.
@@ -36,7 +36,7 @@ COPY . .
 ENV CARGO_TARGET_DIR=/workspace/target/test-support
 RUN THALA_BUILD_SOURCE_TREE="$THALA_BUILD_SOURCE_TREE" cargo build --release --locked \
       -p thala-daemon --features test-support \
-      --bin thala-daemon --bin thala-core --bin thala --bin thala-fake-harness
+      --bin thala-daemon --bin thala-core --bin thala --bin thala-installer --bin thala-fake-harness
 
 FROM ubuntu:${UBUNTU_VERSION}@${UBUNTU_DIGEST} AS runtime-base
 ARG UBUNTU_SNAPSHOT
@@ -92,8 +92,56 @@ COPY docker/ci-fake-gh /usr/share/thala/ci-fake-gh
 COPY crates/thala-daemon/harness/codex.json /usr/share/thala/harness/codex.json
 COPY crates/thala-daemon/harness/claude.json /usr/share/thala/harness/claude.json
 COPY crates/thala-daemon/harness/agy.json /usr/share/thala/harness/agy.json
+RUN <<'SH'
+mkdir -p /usr/local/libexec
+cat > /usr/local/libexec/thala-builtin-release.py <<'PY'
+import hashlib
+import json
+import pathlib
+import re
+import subprocess
+import sys
+
+root = pathlib.Path(sys.argv[1])
+binary = root / 'bin/thala-core'
+info = json.loads(subprocess.check_output([str(binary), '--build-info']))
+digest = hashlib.sha256(binary.read_bytes()).hexdigest()
+source = info['source_tree']
+# M2 BuildId::of_candidate(Git { tree, .. }) hashes canonical JSON ["git-tree", tree].
+# The build entry supplies HEAD^{tree} only for a clean worktree (M4 r6 ruling).
+if source in ('', 'unknown'):
+    source_tree = None  # Local development metadata only; seeding refuses it.
+elif re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', source):
+    source_tree = hashlib.sha256(json.dumps(['git-tree', source], separators=(',', ':')).encode()).hexdigest()
+else:
+    raise SystemExit(f'cannot compute BuildId from invalid Git tree {source!r}')
+# M4 spec sections 4.6/9.2: daemon protocol is the Core protocol (1), independently
+# of the CLI/monitor SUPPORTED_PROTOCOL (2). These are image build constants.
+manifest = dict(format_version=1, release=digest[:16], source_tree=source_tree,
+                binary_sha256=digest, schema_version=5, daemon_protocol=1,
+                monitor_wire=2, envelope_format=1, terminal_contract=1,
+                stage_contract=1, build_flavor=info['build_flavor'])
+digests = {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+           for path in sorted((root / 'bin').iterdir()) if path.is_file()}
+identity = dict(source_tree=source, binaries=digests,
+                harness_versions=json.loads((root / 'harness-versions.json').read_text()))
+build_id = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+builtin = root / 'builtin-release'
+builtin.mkdir()
+(builtin / 'manifest.json').write_text(json.dumps(manifest, sort_keys=True) + '\n')
+(builtin / 'image-build-id').write_text(build_id + '\n')
+for path in builtin.iterdir():
+    path.chmod(0o444)
+builtin.chmod(0o555)
+PY
+chmod 0444 /usr/local/libexec/thala-builtin-release.py
+SH
 RUN set -eux; \
     chmod -R a-w /opt/rust/rustup /opt/rust/cargo; \
+    # The base image ships `ubuntu` at UID/GID 1000, the most common host owner of credential
+    # sources; §3.4 requires no container UID to match that owner (F-CRED5), so drop it.
+    if getent passwd ubuntu >/dev/null; then userdel --remove ubuntu; fi; \
+    if getent group ubuntu >/dev/null; then groupdel ubuntu; fi; \
     THALA_CORE_UID="$(python3 /usr/share/thala/create-accounts.py --print-core-uid)"; \
     python3 /usr/share/thala/create-accounts.py; \
     chown "${THALA_CORE_UID}:${THALA_CORE_UID}" /state; chmod 0700 /state; \
@@ -103,6 +151,9 @@ RUN set -eux; \
     chmod 0444 /opt/thala/daemon.default.json /usr/share/thala/uids.env /usr/share/thala/versions.env; \
     chmod 0555 /usr/share/thala/ci-fake-gh; \
     chmod -R a-w /usr/share/thala
+
+# thala health: 0 healthy, 2 degraded (Docker still healthy), 1 unhealthy.
+HEALTHCHECK --interval=30s --timeout=10s --start-period=120s --retries=3 CMD ["/bin/sh", "-c", "if [ -f /etc/thala/daemon.json ]; then export THALA_CONFIG=/etc/thala/daemon.json; else export THALA_CONFIG=/opt/thala/daemon.default.json; fi; thala health --quiet; status=$?; case $status in 0|2) exit 0;; *) exit 1;; esac"]
 
 FROM runtime-base AS real-harness
 COPY docker/harness/package.json docker/harness/package-lock.json /opt/harness/
@@ -139,14 +190,15 @@ COPY --from=builder /workspace/target/release/thala-init /opt/thala/bin/thala-in
 COPY --from=builder /workspace/target/release/thala-daemon /opt/thala/bin/thala-daemon
 COPY --from=builder /workspace/target/release/thala-core /opt/thala/bin/thala-core
 COPY --from=builder /workspace/target/release/thala /opt/thala/bin/thala
+COPY --from=builder /workspace/target/release/thala-installer /opt/thala/bin/thala-installer
 COPY --from=real-harness /opt/harness /opt/harness
 COPY --from=real-tools /usr/local/bin/gh /usr/local/bin/gh
 COPY --from=real-tools /opt/harness/bin/agy /opt/harness/bin/agy
 COPY --from=real-tools /opt/harness/bin/pi /opt/harness/bin/pi
 RUN set -eux; \
     test -x /opt/thala/bin/thala-installer || { echo 'prod image requires thala-installer from WP12' >&2; exit 1; }; \
-    test -f /opt/thala/builtin-release/manifest.json || { echo 'prod image requires the built-in release manifest from WP11/WP4a-2' >&2; exit 1; }; \
     python3 /usr/share/thala/generate-harness-versions.py --versions-env /usr/share/thala/versions.env --bin-dir /opt/harness/bin --output /opt/thala/harness-versions.json; \
+    python3 /usr/local/libexec/thala-builtin-release.py /opt/thala; \
     chmod 0555 /opt/thala/bin/* /opt/harness/bin/*; \
     chmod 0444 /opt/thala/harness-versions.json; \
     chmod -R a-w /opt/thala /opt/harness
@@ -162,12 +214,14 @@ COPY --from=builder /workspace/target/release/thala-init /opt/thala/bin/thala-in
 COPY --from=builder /workspace/target/release/thala-daemon /opt/thala/bin/thala-daemon
 COPY --from=builder /workspace/target/release/thala-core /opt/thala/bin/thala-core
 COPY --from=builder /workspace/target/release/thala /opt/thala/bin/thala
+COPY --from=builder /workspace/target/release/thala-installer /opt/thala/bin/thala-installer
 COPY --from=test-builder /workspace/target/test-support/release/thala-fake-harness /opt/harness/libexec/thala-fake-harness
 RUN set -eux; \
     python3 /usr/share/thala/generate-ci-harness-wrappers.py --versions-env /usr/share/thala/versions.env --bin-dir /opt/harness/bin; \
     ln -s /usr/share/thala/ci-fake-gh /opt/harness/bin/gh; \
     chmod 0555 /opt/thala/bin/* /opt/harness/libexec/*; \
     python3 /usr/share/thala/generate-harness-versions.py --versions-env /usr/share/thala/versions.env --bin-dir /opt/harness/bin --output /opt/thala/harness-versions.json; \
+    python3 /usr/local/libexec/thala-builtin-release.py /opt/thala; \
     chmod 0444 /opt/thala/harness-versions.json; \
     chmod -R a-w /opt/thala /opt/harness
 ENTRYPOINT ["/usr/bin/tini", "-s", "--", "/opt/thala/bin/thala-init"]
@@ -182,12 +236,14 @@ COPY --from=builder /workspace/target/release/thala-init /opt/thala/bin/thala-in
 COPY --from=test-builder /workspace/target/test-support/release/thala-daemon /opt/thala/bin/thala-daemon
 COPY --from=test-builder /workspace/target/test-support/release/thala-core /opt/thala/bin/thala-core
 COPY --from=test-builder /workspace/target/test-support/release/thala /opt/thala/bin/thala
+COPY --from=test-builder /workspace/target/test-support/release/thala-installer /opt/thala/bin/thala-installer
 COPY --from=test-builder /workspace/target/test-support/release/thala-fake-harness /opt/harness/libexec/thala-fake-harness
 RUN set -eux; \
     python3 /usr/share/thala/generate-ci-harness-wrappers.py --versions-env /usr/share/thala/versions.env --bin-dir /opt/harness/bin; \
     ln -s /usr/share/thala/ci-fake-gh /opt/harness/bin/gh; \
     chmod 0555 /opt/thala/bin/* /opt/harness/libexec/*; \
     python3 /usr/share/thala/generate-harness-versions.py --versions-env /usr/share/thala/versions.env --bin-dir /opt/harness/bin --output /opt/thala/harness-versions.json; \
+    python3 /usr/local/libexec/thala-builtin-release.py /opt/thala; \
     chmod 0444 /opt/thala/harness-versions.json; \
     chmod -R a-w /opt/thala /opt/harness
 ENTRYPOINT ["/usr/bin/tini", "-s", "--", "/opt/thala/bin/thala-init"]

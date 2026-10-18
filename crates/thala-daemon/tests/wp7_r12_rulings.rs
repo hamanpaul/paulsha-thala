@@ -692,6 +692,7 @@ impl ProcessTreePort for TerminalOnlyTree {
             timed_out: false,
             stragglers_killed: 0,
             rate_limit_retry_after_secs: None,
+            quota_windows: Vec::new(),
             observed_agent_model: None,
             payload: None,
             failure_markers: BTreeSet::new(),

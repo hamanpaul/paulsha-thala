@@ -174,13 +174,15 @@ fn main() -> ExitCode {
         Some("job-wrapper") => run_wrapper_command(),
         _ => run_daemon(),
     };
-    match result {
+    let code = match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("daemon error: {error}");
             ExitCode::FAILURE
         }
-    }
+    };
+    thala_daemon::retention::finish_log_file();
+    code
 }
 
 #[cfg(feature = "test-support")]
@@ -250,6 +252,9 @@ fn run_wrapper_command() -> io::Result<()> {
 fn run_daemon() -> io::Result<()> {
     let config_path = config_path_from_args()?;
     let mut config = load_config(&config_path)?;
+    if let Some(log_file) = log_file_from_args() {
+        thala_daemon::retention::install_log_file(&log_file, config.log_file_max_bytes)?;
+    }
     config.paths.monitor_endpoint = normalize_monitor_endpoint(
         &config.paths.state_dir,
         &config.paths.monitor_endpoint,
@@ -517,166 +522,179 @@ fn run_daemon() -> io::Result<()> {
         {
             break;
         }
-        let release_owns_core = thala_daemon::release::tick(
-            &config,
-            &config_path,
-            &mut owned_connection,
-            &mut core,
-            trust_mode.argument(),
-            &ready.runtime_instance_id,
-        )?;
-        let connection = owned_connection
-            .as_ref()
-            .ok_or_else(|| invalid_data("daemon maintenance connection missing"))?;
-        if !thala_daemon::gates::git_effects_open(connection)? {
+        if let Some(connection) = owned_connection.as_ref() {
+            thala_daemon::schedule::tick_runtime(connection, &config);
+        }
+        if !thala_daemon::storage_fault::writes_allowed(&config) {
             thread::sleep(deadlines.loop_interval);
             continue;
         }
-        let mut doctor_entries = Vec::new();
-        if let Some((records, doctor)) = periodic_discovery.poll()? {
-            discovery_records = records;
-            discovery_doctor = doctor;
-        }
-        doctor_entries.extend(discovery_doctor.iter().cloned());
-        doctor_entries.extend(thala_daemon::release::doctor_entry(connection)?);
-        let (observed_source, observed_epoch) = runtime_epoch()?;
-        if runtime_instance.source != observed_source || runtime_instance.epoch != observed_epoch {
-            launch_enabled = false;
-            if old_instance_jobs_exited(&config, connection, &observed_epoch, &mut doctor_entries)?
-            {
-                runtime_instance = record_runtime_instance(
-                    connection,
-                    observed_source,
-                    &observed_epoch,
-                    unix_now(),
-                )
-                .map_err(store_io)?;
-                ready.runtime_instance_id = runtime_instance.runtime_instance_id.clone();
-                thala_daemon::envelope_io::write_json_atomic(&ready_path, &ready)?;
-                launch_enabled = isolation_ready;
-            }
-        } else if !launch_enabled && isolation_ready {
-            launch_enabled = true;
-        }
-        let epoch_gate_closed =
-            runtime_instance.source != observed_source || runtime_instance.epoch != observed_epoch;
-        doctor_entries.extend(thala_daemon::worktree::worktree_reconcile(
-            &config,
-            connection,
-            unix_now(),
-        ));
-        rediscover_uncollected_jobs(
-            &config,
-            connection,
-            &runtime_instance.runtime_instance_id,
-            epoch_gate_closed,
-            &mut doctor_entries,
-        )?;
-        rediscover_orphan_runtime_directories(
-            &config,
-            connection,
-            &mut isolated_orphans,
-            &mut doctor_entries,
-        )?;
-        #[cfg(unix)]
-        let process_tree =
-            thala_daemon::platform::unix::process_tree_port(config.inherited_env.clone());
-        #[cfg(windows)]
-        let process_tree =
-            thala_daemon::platform::windows::process_tree_port(config.inherited_env.clone());
-        thala_daemon::launch::rediscover_ready_jobs(
-            &config,
-            connection,
-            &runtime_instance.runtime_instance_id,
-            &mut doctor_entries,
-            &process_tree,
-        )?;
-        reap_wrapper_children(&mut wrapper_children)?;
-        if let Some(child) = core.as_mut().filter(|_| !release_owns_core) {
-            if child.try_wait()?.is_some() {
-                core = None;
-                let exited_at = std::time::Instant::now();
-                let lifetime = core_started_at
-                    .take()
-                    .map_or(Duration::ZERO, |started| exited_at.duration_since(started));
-                if lifetime >= deadlines.core_restart_window {
-                    fast_death_count = 0;
-                } else {
-                    fast_death_count = fast_death_count.saturating_add(1);
-                }
-                if fast_death_count >= 10 {
-                    core_restarts_exhausted = true;
-                    next_core_restart_at = None;
-                    eprintln!("{} error CoreRestartsExhausted", unix_now());
-                } else {
-                    let multiplier = 1_u32 << fast_death_count.saturating_sub(1).min(6);
-                    let delay = deadlines
-                        .core_restart_initial_backoff
-                        .saturating_mul(multiplier)
-                        .min(deadlines.core_restart_max_backoff);
-                    next_core_restart_at = Some(exited_at + delay);
-                }
-            }
-        }
-        if core.is_some() {
-            reconcile_core_identity(&config, trust_mode, &mut core_lock_observation)?;
-        }
-        if core.is_none()
-            && !release_owns_core
-            && !core_restarts_exhausted
-            && next_core_restart_at
-                .map_or(true, |restart_at| std::time::Instant::now() >= restart_at)
-        {
-            core = ensure_core(
+        let tick = (|| -> io::Result<()> {
+            let release_owns_core = thala_daemon::release::tick(
                 &config,
                 &config_path,
-                trust_mode,
+                &mut owned_connection,
+                &mut core,
+                trust_mode.argument(),
                 &ready.runtime_instance_id,
-                &mut core_lock_observation,
             )?;
-            core_started_at = core.as_ref().map(|_| std::time::Instant::now());
-            if core.is_some() {
-                next_core_restart_at = None;
+            let connection = owned_connection
+                .as_ref()
+                .ok_or_else(|| invalid_data("daemon maintenance connection missing"))?;
+            if !thala_daemon::gates::git_effects_open(connection)? {
+                return Ok(());
             }
-        }
-        if core_restarts_exhausted {
-            doctor_entries.push(thala_domain::projection::DoctorEntry {
-                kind: thala_domain::projection::DoctorKind::CoreRestartsExhausted,
-                claim: None,
-                job: None,
-                detail: "Core exceeded the restart limit".to_owned(),
-            });
-        }
-        if !launch_enabled {
-            // The old runtime identity remains authoritative while the epoch gate is closed.
-        } else if let Some(isolation) = trust_mode.isolation() {
-            let refresh = thala_daemon::launch::launch_ready_jobs_with_runtime_timeout(
+            let mut doctor_entries = Vec::new();
+            if let Some((records, doctor)) = periodic_discovery.poll()? {
+                discovery_records = records;
+                discovery_doctor = doctor;
+            }
+            doctor_entries.extend(discovery_doctor.iter().cloned());
+            doctor_entries.extend(thala_daemon::release::doctor_entry(connection)?);
+            let (observed_source, observed_epoch) = runtime_epoch()?;
+            if runtime_instance.source != observed_source
+                || runtime_instance.epoch != observed_epoch
+            {
+                launch_enabled = false;
+                if old_instance_jobs_exited(
+                    &config,
+                    connection,
+                    &observed_epoch,
+                    &mut doctor_entries,
+                )? {
+                    runtime_instance = record_runtime_instance(
+                        connection,
+                        observed_source,
+                        &observed_epoch,
+                        unix_now(),
+                    )
+                    .map_err(store_io)?;
+                    ready.runtime_instance_id = runtime_instance.runtime_instance_id.clone();
+                    thala_daemon::envelope_io::write_json_atomic(&ready_path, &ready)?;
+                    launch_enabled = isolation_ready;
+                }
+            } else if !launch_enabled && isolation_ready {
+                launch_enabled = true;
+            }
+            let epoch_gate_closed = runtime_instance.source != observed_source
+                || runtime_instance.epoch != observed_epoch;
+            doctor_entries.extend(thala_daemon::worktree::worktree_reconcile(
+                &config,
+                connection,
+                unix_now(),
+            ));
+            rediscover_uncollected_jobs(
                 &config,
                 connection,
                 &runtime_instance.runtime_instance_id,
-                Some(isolation),
-                &discovery_records,
+                epoch_gate_closed,
                 &mut doctor_entries,
-                &mut wrapper_children,
-                &process_tree,
-                deadlines.runtime_record_timeout,
             )?;
-            periodic_discovery.request(refresh);
-        }
-        doctor_entries.extend(thala_daemon::github::doctor_entry(
-            connection,
-            &config,
-            unix_now(),
-        ));
-        write_daemon_doctor(
-            &config.paths.state_dir,
-            &doctor_entries,
-            thala_daemon::container::doctor_entry(),
-        )?;
-        if shutdown_requested() {
-            break;
-        }
-        thala_daemon::schedule::tick_runtime(connection, &config);
+            rediscover_orphan_runtime_directories(
+                &config,
+                connection,
+                &mut isolated_orphans,
+                &mut doctor_entries,
+            )?;
+            #[cfg(unix)]
+            let process_tree =
+                thala_daemon::platform::unix::process_tree_port(config.inherited_env.clone());
+            #[cfg(windows)]
+            let process_tree =
+                thala_daemon::platform::windows::process_tree_port(config.inherited_env.clone());
+            thala_daemon::launch::rediscover_ready_jobs(
+                &config,
+                connection,
+                &runtime_instance.runtime_instance_id,
+                &mut doctor_entries,
+                &process_tree,
+            )?;
+            reap_wrapper_children(&mut wrapper_children)?;
+            if let Some(child) = core.as_mut().filter(|_| !release_owns_core) {
+                if child.try_wait()?.is_some() {
+                    core = None;
+                    let exited_at = std::time::Instant::now();
+                    let lifetime = core_started_at
+                        .take()
+                        .map_or(Duration::ZERO, |started| exited_at.duration_since(started));
+                    if lifetime >= deadlines.core_restart_window {
+                        fast_death_count = 0;
+                    } else {
+                        fast_death_count = fast_death_count.saturating_add(1);
+                    }
+                    if fast_death_count >= 10 {
+                        core_restarts_exhausted = true;
+                        next_core_restart_at = None;
+                        eprintln!("{} error CoreRestartsExhausted", unix_now());
+                    } else {
+                        let multiplier = 1_u32 << fast_death_count.saturating_sub(1).min(6);
+                        let delay = deadlines
+                            .core_restart_initial_backoff
+                            .saturating_mul(multiplier)
+                            .min(deadlines.core_restart_max_backoff);
+                        next_core_restart_at = Some(exited_at + delay);
+                    }
+                }
+            }
+            if core.is_some() {
+                reconcile_core_identity(&config, trust_mode, &mut core_lock_observation)?;
+            }
+            if core.is_none()
+                && !release_owns_core
+                && !core_restarts_exhausted
+                && next_core_restart_at
+                    .map_or(true, |restart_at| std::time::Instant::now() >= restart_at)
+            {
+                core = ensure_core(
+                    &config,
+                    &config_path,
+                    trust_mode,
+                    &ready.runtime_instance_id,
+                    &mut core_lock_observation,
+                )?;
+                core_started_at = core.as_ref().map(|_| std::time::Instant::now());
+                if core.is_some() {
+                    next_core_restart_at = None;
+                }
+            }
+            if core_restarts_exhausted {
+                doctor_entries.push(thala_domain::projection::DoctorEntry {
+                    kind: thala_domain::projection::DoctorKind::CoreRestartsExhausted,
+                    claim: None,
+                    job: None,
+                    detail: "Core exceeded the restart limit".to_owned(),
+                });
+            }
+            if !launch_enabled {
+                // The old runtime identity remains authoritative while the epoch gate is closed.
+            } else if let Some(isolation) = trust_mode.isolation() {
+                let refresh = thala_daemon::launch::launch_ready_jobs_with_runtime_timeout(
+                    &config,
+                    connection,
+                    &runtime_instance.runtime_instance_id,
+                    Some(isolation),
+                    &discovery_records,
+                    &mut doctor_entries,
+                    &mut wrapper_children,
+                    &process_tree,
+                    deadlines.runtime_record_timeout,
+                )?;
+                periodic_discovery.request(refresh);
+            }
+            doctor_entries.extend(thala_daemon::disk::doctor_entries());
+            doctor_entries.extend(thala_daemon::github::doctor_entry(
+                connection,
+                &config,
+                unix_now(),
+            ));
+            write_daemon_doctor(
+                &config.paths.state_dir,
+                &doctor_entries,
+                thala_daemon::container::doctor_entry(),
+            )?;
+            Ok(())
+        })();
+        thala_daemon::storage_fault::daemon_result(tick, &config)?;
         thread::sleep(deadlines.loop_interval);
     }
 
@@ -1185,6 +1203,10 @@ fn config_path_from_args() -> io::Result<PathBuf> {
             if result.is_none() {
                 return Err(invalid_input("--config requires a path"));
             }
+        } else if arg == "--log-file" {
+            if args.next().is_none() {
+                return Err(invalid_input("--log-file requires a path"));
+            }
         } else {
             return Err(invalid_input("unknown daemon argument"));
         }
@@ -1192,6 +1214,17 @@ fn config_path_from_args() -> io::Result<PathBuf> {
     result
         .or_else(|| std::env::var_os("THALA_CONFIG").map(PathBuf::from))
         .ok_or_else(|| invalid_input("DaemonConfig is required through --config or THALA_CONFIG"))
+}
+
+/// `--log-file <path>`（§3.9、§11.3）：stderr 同時寫入該檔，依 `log_file_max_bytes` 輪替成 `.1`。
+fn log_file_from_args() -> Option<PathBuf> {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--log-file" {
+            return args.next().map(PathBuf::from);
+        }
+    }
+    None
 }
 
 fn process_environment() -> BTreeMap<String, String> {
@@ -2678,6 +2711,7 @@ fn spawn_core(
             &thala_daemon::release::DAEMON_PROTOCOL.to_string(),
         ]);
     }
+    thala_daemon::retention::configure_core_log(&mut command, config)?;
     for (key, value) in &config.inherited_env {
         command.env(key, value);
     }

@@ -106,8 +106,9 @@ fn classify_runtime(
         return Ok(HealthClass::Unhealthy("DockerApiReachable gate 未關閉"));
     }
     let fault_age = read_storage_fault(&run_dir.join("storage-fault.json"), now_unix)?;
-    if fault_age.is_some_and(|age| age > STORAGE_FAULT_UNHEALTHY_SECS) {
-        return Ok(HealthClass::Unhealthy("儲存故障閂超過 60 秒"));
+    let fault_health = storage_fault_health(fault_age);
+    if matches!(fault_health, HealthClass::Unhealthy(_)) {
+        return Ok(fault_health);
     }
 
     if !monitor_replied(config) {
@@ -124,8 +125,8 @@ fn classify_runtime(
     if refresh_overdue(config, &refresh, now_unix, started_unix) {
         return Ok(HealthClass::Degraded("刷新逾期"));
     }
-    if fault_age.is_some() {
-        return Ok(HealthClass::Degraded("儲存故障閂在 60 秒以內"));
+    if matches!(fault_health, HealthClass::Degraded(_)) {
+        return Ok(fault_health);
     }
     if doctor
         .iter()
@@ -134,6 +135,16 @@ fn classify_runtime(
         return Ok(HealthClass::Degraded("doctor 有 ApiBudgetExhausted"));
     }
     Ok(HealthClass::Healthy)
+}
+
+fn storage_fault_health(age: Option<u64>) -> HealthClass {
+    match age {
+        Some(age) if age > STORAGE_FAULT_UNHEALTHY_SECS => {
+            HealthClass::Unhealthy("儲存故障閂超過 60 秒")
+        }
+        Some(_) => HealthClass::Degraded("儲存故障閂在 60 秒以內"),
+        None => HealthClass::Healthy,
+    }
 }
 
 fn run_dir(environment: &BTreeMap<String, String>) -> PathBuf {
@@ -511,6 +522,21 @@ mod tests {
             &environment(delayed.path()),
         );
         assert!(matches!(not_ready, Err(CliError::Health { code: 1, .. })));
+    }
+
+    #[test]
+    fn s17f_5_storage_eio_erofs_health_exit_codes_at_sixty_seconds() {
+        assert_eq!(storage_fault_health(None), HealthClass::Healthy);
+        for age in [0, 1, 60] {
+            assert_eq!(
+                storage_fault_health(Some(age)),
+                HealthClass::Degraded("儲存故障閂在 60 秒以內")
+            );
+        }
+        assert_eq!(
+            storage_fault_health(Some(61)),
+            HealthClass::Unhealthy("儲存故障閂超過 60 秒")
+        );
     }
 
     #[test]

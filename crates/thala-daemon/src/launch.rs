@@ -1108,6 +1108,16 @@ fn launch_one_inner(
             }
         }
     }
+    // 儲存故障閂（§11.2、m4-g4-r1-rulings (d)）觸發期間不 launch，走與 gate 拒絕相同的「不 launch」路徑。
+    if !crate::storage_fault::launch_allowed(config) {
+        isolate_unlaunched(
+            connection,
+            config,
+            job,
+            &[&runtime_dir, &job_home, &skill_mount],
+        )?;
+        return Ok(());
+    }
     let started = if config.deployment == crate::config::DeploymentKind::Container {
         let local_gate = job.agent_model == thala_domain::authorization::AgentModel::local_gate();
         let pool_kind = thala_domain::job::uid_pool_for(job.persona, local_gate);

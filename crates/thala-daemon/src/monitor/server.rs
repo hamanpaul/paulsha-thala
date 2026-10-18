@@ -526,6 +526,7 @@ fn subscribe<C: MonitorConnection>(
     stop: &AtomicBool,
     limits: ServeLimits,
 ) -> io::Result<()> {
+    let registered = crate::retention::SubscriptionCursor::register(cursor);
     loop {
         if stop.load(Ordering::Acquire) || maintenance_active() {
             return Ok(());
@@ -552,6 +553,7 @@ fn subscribe<C: MonitorConnection>(
                 return Ok(());
             }
             cursor = event_cursor;
+            registered.advance(cursor);
         }
         if !reader.get_mut().peer_is_open()? {
             return Ok(());
@@ -939,7 +941,10 @@ fn runtime_status(connection: &Connection) -> MonitorReply {
 fn runtime_status_view(
     connection: &Connection,
 ) -> Result<RuntimeStatusView, thala_store::connection::StoreError> {
-    facts::load_runtime_status(connection, current_unix_seconds())
+    let mut view = facts::load_runtime_status(connection, current_unix_seconds())?;
+    super::m4::refresh::augment_runtime_status(&mut view, connection)?;
+    super::m4::disk::augment_runtime_status(&mut view);
+    Ok(view)
 }
 
 #[derive(serde::Deserialize)]
@@ -1034,7 +1039,10 @@ fn augment_runtime_status(view: &mut RuntimeStatusView, state_dir: &Path) {
 
 fn doctor(connection: &Connection) -> MonitorReply {
     match facts::load_doctor_facts(connection) {
-        Ok(view) => MonitorReply::Doctor(view),
+        Ok(mut view) => {
+            super::m4::disk::augment_doctor(&mut view);
+            MonitorReply::Doctor(view)
+        }
         Err(_) => MonitorReply::Error(MonitorError::Malformed),
     }
 }

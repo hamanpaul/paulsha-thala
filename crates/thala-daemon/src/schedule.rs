@@ -155,23 +155,32 @@ struct TickContext<'a> {
 /// Keep the other work packages' runtime hooks on the daemon loop, including the forge drain
 /// before release request processing. WP5's I/O runs separately in its periodic worker.
 pub fn tick_runtime(connection: &Connection, config: &DaemonConfig) {
+    if let Err(error) = crate::storage_fault::probe_tick(connection, config) {
+        eprintln!("periodic storage probe failed: {error}");
+        let _ = crate::storage_fault::daemon_result(Err::<(), _>(error), config);
+    }
+    if !crate::storage_fault::writes_allowed(config) {
+        return;
+    }
     if let Err(error) = crate::github::tick_background(config) {
         eprintln!("periodic GitHub refresh failed: {error}");
+        let _ = crate::storage_fault::daemon_result(Err::<(), _>(error), config);
     }
-    if let Err(error) = crate::disk::tick() {
+    if let Err(error) = crate::disk::tick(connection, config) {
         eprintln!("periodic disk sample failed: {error}");
+        let _ = crate::storage_fault::daemon_result(Err::<(), _>(error), config);
     }
-    if let Err(error) = crate::retention::tick() {
+    if let Err(error) = crate::retention::tick(connection, config) {
         eprintln!("periodic retention failed: {error}");
-    }
-    if let Err(error) = crate::storage_fault::probe_tick() {
-        eprintln!("periodic storage probe failed: {error}");
+        let _ = crate::storage_fault::daemon_result(Err::<(), _>(error), config);
     }
     if let Err(error) = crate::container::probe_tick(connection) {
         eprintln!("periodic container probe failed: {error}");
+        let _ = crate::storage_fault::daemon_result(Err::<(), _>(error), config);
     }
     if let Err(error) = crate::uid_lease::tick(connection, config) {
         eprintln!("periodic UID lease reconciliation failed: {error}");
+        let _ = crate::storage_fault::daemon_result(Err::<(), _>(error), config);
     }
 }
 

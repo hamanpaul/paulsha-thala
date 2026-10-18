@@ -155,6 +155,7 @@ fn run_loop(
             &mut git,
             &mut target_tips,
         );
+        storage_fault_wiring::observe_tick(&tick, &config);
         if let Err(error) = tick {
             eprintln!("Core tick failed: {error}");
         }
@@ -8167,6 +8168,24 @@ mod periodic_skill_scan {
 #[cfg(feature = "test-support")]
 pub use cleanup::run_for_test as cleanup_for_test;
 
+/// WP13 檔尾子模組：Core 端的儲存故障閂接線（規格 §11.2；m4-g4-r1-rulings (d)）。Core 主迴圈（WP9 擁有）
+/// 在 tick 錯誤處理處以一行呼叫 [`storage_fault_wiring::observe_tick`]：儲存類錯誤觸發 Core 的行程內閂、
+/// 寫故障檔（容器模式），並在此等到退避到期才回到主迴圈，所以收取、派工與狀態寫入不會每個 tick 重試；
+/// 成功的 tick 計入連續成功數，連續 2 次即解除閂（Core 不做寫入探測，探測屬 daemon）。通知 compaction
+/// 依同一裁決改在 daemon 端（`retention::tick`），本檔不再有 compaction 子模組。
+pub mod storage_fault_wiring {
+    use std::io;
+
+    use crate::config::DaemonConfig;
+
+    /// 回報一次 Core tick 的結果（見模組說明）；等待退避期間仍觀察停止請求。
+    pub fn observe_tick(result: &io::Result<()>, config: &DaemonConfig) {
+        let path = crate::storage_fault::fault_path(config);
+        crate::storage_fault::observe_tick("core", result, path.as_deref(), &|| {
+            super::stop_requested(&config.paths.state_dir)
+        });
+    }
+}
 /// WP10's Core-side half of forge refresh. The main Core reconciliation owner invokes this module
 /// after it has derived a trace; this package deliberately keeps the integration at the file tail
 /// so it does not alter WP9's loop ownership.

@@ -1423,7 +1423,10 @@ pub(super) fn daemon_config(
         ]),
         weekly_quota_ttl_secs: 21_600,
         forge: None,
-        disk: thala_daemon::config::DiskWatermarkRecord::default(),
+        disk: thala_daemon::config::DiskWatermarkRecord {
+            critical_bytes: 1024 * 1024,
+            ..Default::default()
+        },
         release_health_secs: 120,
         backup_keep: 3,
         log_file_max_bytes: 50 * 1024 * 1024,

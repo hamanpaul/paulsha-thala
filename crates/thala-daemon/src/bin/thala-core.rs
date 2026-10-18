@@ -36,13 +36,15 @@ fn main() -> ExitCode {
             }
         };
     }
-    match run() {
+    let code = match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("thala-core failed: {error}");
             ExitCode::FAILURE
         }
-    }
+    };
+    thala_daemon::retention::finish_log_file();
+    code
 }
 
 #[cfg(feature = "test-support")]
@@ -76,7 +78,7 @@ fn run() -> std::io::Result<()> {
     arm_core_crash_point_from_environment();
     #[cfg(feature = "test-support")]
     arm_core_pause_from_environment()?;
-    let (config_path, isolation, runtime_instance_id) = match arguments {
+    let (config_path, isolation, runtime_instance_id, log_file) = match arguments {
         CoreArguments::Init { config_path, key } => {
             let config = load_config(config_path)?;
             config.validate()?;
@@ -118,16 +120,20 @@ fn run() -> std::io::Result<()> {
             isolation,
             runtime_instance_id,
             allow_migration,
+            log_file,
         } => {
             if let Some(promotion) = allow_migration {
                 let config = load_config(&config_path)?;
                 config.validate()?;
                 thala_daemon::release::allow_migration(&config, &promotion)?;
             }
-            (config_path, isolation, runtime_instance_id)
+            (config_path, isolation, runtime_instance_id, log_file)
         }
     };
     let config = load_config(config_path)?;
+    if let Some(path) = log_file {
+        thala_daemon::retention::install_log_file(&path, config.log_file_max_bytes)?;
+    }
     #[cfg(feature = "test-support")]
     let config = {
         let mut config = config;
@@ -217,6 +223,7 @@ enum CoreArguments {
         isolation: String,
         runtime_instance_id: String,
         allow_migration: Option<String>,
+        log_file: Option<PathBuf>,
     },
 }
 
@@ -242,12 +249,13 @@ fn parse_args_from(
     let mut promotion = None;
     let mut migration = None;
     let mut protocol = None;
+    let mut log_file = None;
     while let Some(argument) = args.next() {
         match argument.as_str() {
             "--init" => initialize = true,
             "--config" | "--isolation" | "--runtime-instance" | "--volume-set-key"
             | "--backup-to" | "--restore-from" | "--promotion" | "--allow-migration"
-            | "--daemon-protocol" => {
+            | "--daemon-protocol" | "--log-file" => {
                 let value = args
                     .next()
                     .ok_or_else(|| invalid_input(format!("missing value after {argument}")))?;
@@ -257,6 +265,7 @@ fn parse_args_from(
                     "--promotion" => promotion = Some(value),
                     "--allow-migration" => migration = Some(value),
                     "--daemon-protocol" => protocol = Some(value),
+                    "--log-file" => log_file = Some(PathBuf::from(value)),
                     "--config" => config = Some(PathBuf::from(value)),
                     "--isolation" => isolation = Some(value),
                     "--runtime-instance" => runtime_instance = Some(value),
@@ -348,6 +357,7 @@ fn parse_args_from(
         isolation,
         runtime_instance_id: runtime_instance,
         allow_migration: migration,
+        log_file,
     })
 }
 
@@ -360,6 +370,32 @@ mod tests {
     use super::{parse_args_from, parse_core_crash_point, CoreArguments};
     use std::path::Path;
     use thala_daemon::crash_point::CrashPoint;
+
+    #[test]
+    fn s17f_log_file_coexists_with_release_run_flags() {
+        let parsed = parse_args_from(
+            [
+                "--config",
+                "fixture.json",
+                "--isolation",
+                "same_uid_opt_in",
+                "--runtime-instance",
+                "fixture",
+                "--allow-migration",
+                "promotion-1",
+                "--daemon-protocol",
+                "1",
+                "--log-file",
+                "core.log",
+            ]
+            .map(str::to_owned),
+            None,
+        );
+        assert!(
+            parsed.is_ok(),
+            "--log-file must coexist with WP11 run arguments"
+        );
+    }
 
     #[test]
     fn c8_d3_core_accepts_guarded_maintenance_entry_points() {

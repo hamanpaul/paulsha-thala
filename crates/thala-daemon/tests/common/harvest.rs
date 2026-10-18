@@ -505,6 +505,7 @@ impl CoreHarvestFixture {
             timed_out: false,
             stragglers_killed: 0,
             rate_limit_retry_after_secs: None,
+            quota_windows: Vec::new(),
             observed_agent_model: (!gate_job).then_some(model),
             payload: Some(serde_json::json!({"findings": []})),
             failure_markers: BTreeSet::new(),

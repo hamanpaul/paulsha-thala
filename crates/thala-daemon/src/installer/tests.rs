@@ -871,6 +871,76 @@ fn c9_adapter_refuses_path_outside_declared_root_surface_symlinks() {
     }
 }
 
+// Completed and aborted journals do not bind the legacy root (WP12 low, WP4b).
+#[test]
+fn c9_completed_journal_skips_root_verification_and_does_not_fence() {
+    let (dir, _legacy, target, root) = setup();
+    let state = dir.path().join("installer");
+    fs::create_dir_all(&state).unwrap();
+    let identity = super::fixture::rooted::Root::open(&root)
+        .unwrap()
+        .identity(&root)
+        .unwrap();
+    let mut run = fresh_run();
+    run.step = InstallerStepKind::ReleaseLock;
+    run.target = Some(identity);
+    atomic_json(&state.join("journal.json"), &run).unwrap();
+    let before = fs::read(state.join("journal.json")).unwrap();
+    fs::rename(&root, dir.path().join("original")).unwrap();
+    fixture_init(&root).unwrap();
+    let current = FixtureLegacy::open(&root).unwrap();
+    let mut engine = engine(&state, &current, &target);
+    let result = engine.execute(true, false).unwrap();
+    assert_eq!(result.step, InstallerStepKind::ReleaseLock);
+    assert!(result.stopped.is_none());
+    assert_eq!(fs::read(state.join("journal.json")).unwrap(), before);
+    assert!(!root.join("fence").exists());
+    let other = dir.path().join("other");
+    fixture_init(&other).unwrap();
+    let other_before = digest(&other);
+    let dispatched = super::host::dispatch(
+        Command::Resume {
+            recover: true,
+            legacy_root: other.clone(),
+        },
+        &state,
+        &BTreeMap::new(),
+        dir.path(),
+    );
+    assert!(
+        !matches!(dispatched, Err(InstallerError::Journal(_))),
+        "completed journal must not refuse on root identity: {dispatched:?}"
+    );
+    assert_eq!(digest(&other), other_before);
+    assert!(!other.join("fence").exists());
+    assert_eq!(fs::read(state.join("journal.json")).unwrap(), before);
+}
+
+#[test]
+fn c9_aborted_journal_abort_skips_root_verification() {
+    let (dir, _legacy, target, root) = setup();
+    let state = dir.path().join("installer");
+    fs::create_dir_all(&state).unwrap();
+    let identity = super::fixture::rooted::Root::open(&root)
+        .unwrap()
+        .identity(&root)
+        .unwrap();
+    let mut run = fresh_run();
+    run.aborted = true;
+    run.stopped = Some(InstallerStopReason::SmokeFailed);
+    run.target = Some(identity);
+    atomic_json(&state.join("journal.json"), &run).unwrap();
+    let before = fs::read(state.join("journal.json")).unwrap();
+    fs::rename(&root, dir.path().join("original")).unwrap();
+    fixture_init(&root).unwrap();
+    let current = FixtureLegacy::open(&root).unwrap();
+    let engine = engine(&state, &current, &target);
+    let result = engine.abort().unwrap();
+    assert!(result.aborted);
+    assert_eq!(fs::read(state.join("journal.json")).unwrap(), before);
+    assert!(!root.join("fence").exists());
+}
+
 // F-C9-7/15/17: the same journal must never fence or abort a different legacy root.
 #[test]
 fn c9_resume_and_abort_refuse_a_different_legacy_root() {
@@ -1043,6 +1113,66 @@ fn c9_doctor_clean_checks_fixture_claim_authority() {
             assert!(checked.stopped.is_none());
         } else {
             assert_eq!(checked.stopped, Some(InstallerStopReason::DoctorFailed));
+        }
+    }
+}
+
+// F-C9-7/15: a terminal retry must work after the entire root has gone away.
+#[test]
+fn c9_terminal_dispatch_does_not_require_existing_legacy_root() {
+    for aborted in [false, true] {
+        let (dir, _legacy, _target, root) = setup();
+        let state = dir.path().join("installer");
+        fs::create_dir_all(&state).unwrap();
+        let mut run = fresh_run();
+        run.aborted = aborted;
+        run.step = InstallerStepKind::ReleaseLock;
+        atomic_json(&state.join("journal.json"), &run).unwrap();
+        let before = fs::read(state.join("journal.json")).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        let command = if aborted {
+            Command::Abort {
+                legacy_root: root.clone(),
+            }
+        } else {
+            Command::Resume {
+                recover: true,
+                legacy_root: root.clone(),
+            }
+        };
+        let result = super::host::dispatch(command, &state, &BTreeMap::new(), dir.path());
+        assert!(matches!(result, Ok(0)), "terminal retry: {result:?}");
+        assert!(!root.exists());
+        assert_eq!(fs::read(state.join("journal.json")).unwrap(), before);
+    }
+}
+
+// F-C9-11: links inside an otherwise valid surface must not mutate outside bytes.
+#[test]
+fn c9_adapter_refuses_internal_symlink_and_hardlink() {
+    for hardlink in [false, true] {
+        for surface in ["writer", "intake", "control"] {
+            let (dir, _legacy, _target, root) = setup();
+            let sentinel = dir.path().join("sentinel");
+            fs::write(&sentinel, b"outside bytes").unwrap();
+            let target = if surface == "writer" {
+                root.join("workspace/writer")
+            } else {
+                root.join("state/authority.json")
+            };
+            if target.exists() {
+                fs::remove_file(&target).unwrap();
+            }
+            if hardlink {
+                fs::hard_link(&sentinel, &target).unwrap();
+            } else {
+                std::os::unix::fs::symlink(&sentinel, &target).unwrap();
+            }
+            assert!(matches!(
+                fixture_mutate(&root, surface, false),
+                Err(InstallerError::OutsideRoot)
+            ));
+            assert_eq!(fs::read(&sentinel).unwrap(), b"outside bytes");
         }
     }
 }

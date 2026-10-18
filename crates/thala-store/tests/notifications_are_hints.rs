@@ -81,6 +81,7 @@ fn v7_delete_notifications_leaves_query_unchanged_m3() {
             claim: facts.claim.id.clone(),
             facts_seq: Seq(1),
             rendered: NextStepView {
+                selection_traces: Default::default(),
                 actions: vec!["loader fixture".into()],
                 action_attempts: vec![None],
             },

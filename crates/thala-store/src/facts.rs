@@ -1145,13 +1145,30 @@ pub fn load_claim_facts_with_runtime(
     instance: &str,
     now_unix: u64,
 ) -> Result<ClaimFacts, StoreError> {
+    load_claim_facts_with_runtime_and_quota_ttl(connection, id, instance, now_unix, 21_600)
+}
+
+/// Load runtime facts using the configured weekly observation TTL (WP7).
+pub fn load_claim_facts_with_runtime_and_quota_ttl(
+    connection: &Connection,
+    id: &ClaimId,
+    instance: &str,
+    now_unix: u64,
+    weekly_quota_ttl_secs: u64,
+) -> Result<ClaimFacts, StoreError> {
     if instance.is_empty() {
         return Err(StoreError::InvalidData(
             "current runtime instance 不可為空".into(),
         ));
     }
     let transaction = connection.unchecked_transaction()?;
-    let facts = load_claim_facts_with_runtime_in_transaction(&transaction, id, instance, now_unix)?;
+    let facts = load_claim_facts_with_runtime_and_quota_ttl_in_transaction(
+        &transaction,
+        id,
+        instance,
+        now_unix,
+        weekly_quota_ttl_secs,
+    )?;
     transaction.commit()?;
     Ok(facts)
 }
@@ -1163,6 +1180,18 @@ pub(crate) fn load_claim_facts_with_runtime_in_transaction(
     id: &ClaimId,
     instance: &str,
     now_unix: u64,
+) -> Result<ClaimFacts, StoreError> {
+    load_claim_facts_with_runtime_and_quota_ttl_in_transaction(
+        connection, id, instance, now_unix, 21_600,
+    )
+}
+
+fn load_claim_facts_with_runtime_and_quota_ttl_in_transaction(
+    connection: &Connection,
+    id: &ClaimId,
+    instance: &str,
+    now_unix: u64,
+    weekly_quota_ttl_secs: u64,
 ) -> Result<ClaimFacts, StoreError> {
     if instance.is_empty() {
         return Err(StoreError::InvalidData(
@@ -1208,7 +1237,14 @@ pub(crate) fn load_claim_facts_with_runtime_in_transaction(
         *count = count.saturating_add(pending.saturating_sub(own_count));
     }
     facts.resources.running_jobs_per_subscription = per_subscription;
-    facts.resources.subscriptions = load_runtime_subscriptions(connection, now_unix)?;
+    facts.resources.subscriptions =
+        load_runtime_subscriptions(connection, now_unix, weekly_quota_ttl_secs)?;
+    // pi discovery remains visible to monitor/capability consumers, but cannot authorize
+    // a paid dispatch through M1's alternative-subscription branch.
+    facts
+        .resources
+        .subscriptions
+        .retain(|availability| availability.agent_model.harness != "pi");
     Ok(facts)
 }
 
@@ -1332,6 +1368,7 @@ pub fn load_runtime_agent_observations(
 fn load_runtime_subscriptions(
     connection: &Connection,
     now_unix: u64,
+    weekly_quota_ttl_secs: u64,
 ) -> Result<Vec<SubscriptionAvailability>, StoreError> {
     let discoveries = load_runtime_discoveries(connection, now_unix)?;
     let mut statement = connection.prepare(
@@ -1367,7 +1404,7 @@ fn load_runtime_subscriptions(
             let legacy_valid_until = stored.valid_until_unix;
             let has_window_observations =
                 stored.weekly_observed_unix.is_some() || stored.five_hour_observed_unix.is_some();
-            let mut stored = merge_quota_windows(&stored, &[], now_unix, 21_600);
+            let mut stored = merge_quota_windows(&stored, &[], now_unix, weekly_quota_ttl_secs);
             if legacy_valid_until.is_some_and(|expires_at| now_unix >= expires_at) {
                 stored.rate_limited_retry_after_secs = None;
             }
@@ -1758,7 +1795,7 @@ pub fn load_runtime_status(
     now_unix: u64,
 ) -> Result<RuntimeStatusView, StoreError> {
     let discoveries = load_runtime_discoveries(connection, now_unix)?;
-    let agents = load_runtime_subscriptions(connection, now_unix)?
+    let agents = load_runtime_subscriptions(connection, now_unix, 21_600)?
         .into_iter()
         .map(|availability| {
             let discovery = discoveries

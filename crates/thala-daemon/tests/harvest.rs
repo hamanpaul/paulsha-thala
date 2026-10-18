@@ -302,6 +302,7 @@ fn s11_3_harvest_waits_for_live_wrapper_after_terminal_is_published() {
         timed_out: false,
         stragglers_killed: 0,
         rate_limit_retry_after_secs: None,
+        quota_windows: Vec::new(),
         observed_agent_model: Some(job.agent_model.clone()),
         payload: Some(serde_json::json!({"findings": []})),
         failure_markers: BTreeSet::new(),

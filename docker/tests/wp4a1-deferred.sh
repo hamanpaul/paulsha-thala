@@ -2132,7 +2132,110 @@ else
   mark_deferred F-CRED6 WP5
 fi
 
-mark_deferred 'F-IMG7, F-INIT6' WP4b
+if [[ "${WP4B_READY:-0}" == 1 && "${WP4A2_READY:-0}" == 1 ]]; then
+  # F-INIT6: health reports unhealthy on exhausted or no ready, degraded on drain gate
+  new_volumes wp4a1-init6
+  init6_config_dir="$work_dir/wp4a1-init6-config"
+  init6_credentials_dir="$work_dir/wp4a1-init6-credentials"
+  mkdir -p "$init6_credentials_dir"
+  prepare_config "$release_image" "$init6_config_dir" no
+  prepare_initialized_volumes "$release_image" "$init6_config_dir"
+  init_repo
+  start_runtime "thala-wp4a1-init6-$$" "$release_image" "$init6_config_dir" "$init6_credentials_dir"
+  init6_runtime="$active_container"
+  wait_ready "$init6_runtime"
+
+  # Case 1: restarts_exhausted -> health exits 1
+  init6_original="$(docker exec -u 0 "$init6_runtime" python3 -c 'import base64,pathlib; print(base64.b64encode(pathlib.Path("/run/thala/init-health.json").read_bytes()).decode())')"
+  docker exec -u 0 "$init6_runtime" python3 -c 'import json,pathlib; p=pathlib.Path("/run/thala/init-health.json"); d=json.loads(p.read_text()); d["state"]="restarts_exhausted"; p.write_text(json.dumps(d))'
+  init6_code=0
+  docker exec "$init6_runtime" /opt/thala/bin/thala health >/dev/null 2>&1 || init6_code=$?
+  [[ "$init6_code" == 1 ]] || { echo "F-INIT6 restarts_exhausted expected exit 1, got $init6_code" >&2; exit 1; }
+  docker exec -u 0 "$init6_runtime" python3 -c 'import base64,pathlib,sys; pathlib.Path("/run/thala/init-health.json").write_bytes(base64.b64decode(sys.argv[1]))' "$init6_original"
+
+  # Case 2: delayed ready -> health exits 1
+  docker exec -u 0 "$init6_runtime" python3 -c 'import pathlib,os,time; p=pathlib.Path("/run/thala/instance-id"); os.utime(p,(time.time()-121,time.time()-121)); pathlib.Path("/state/daemon-ready.json").rename("/state/ready-held")'
+  init6_code=0
+  docker exec "$init6_runtime" /opt/thala/bin/thala health >/dev/null 2>&1 || init6_code=$?
+  docker exec -u 0 "$init6_runtime" python3 -c 'import pathlib,os; pathlib.Path("/state/ready-held").rename("/state/daemon-ready.json"); os.utime("/run/thala/instance-id",None)'
+  [[ "$init6_code" == 1 ]] || { echo "F-INIT6 delayed ready expected exit 1, got $init6_code" >&2; exit 1; }
+
+  # Case 3: Drain gate -> health exits 2 (degraded)
+  docker exec --user thala-core "$init6_runtime" sh -c 'if [ -f /etc/thala/daemon.json ]; then export THALA_CONFIG=/etc/thala/daemon.json; else export THALA_CONFIG=/opt/thala/daemon.default.json; fi; exec /opt/thala/bin/thala drain --reason operator' >/dev/null
+  init6_code=0
+  docker exec "$init6_runtime" /opt/thala/bin/thala health >/dev/null 2>&1 || init6_code=$?
+  [[ "$init6_code" == 2 ]] || { echo "F-INIT6 drain gate expected exit 2, got $init6_code" >&2; exit 1; }
+  docker exec --user thala-core "$init6_runtime" sh -c 'if [ -f /etc/thala/daemon.json ]; then export THALA_CONFIG=/etc/thala/daemon.json; else export THALA_CONFIG=/opt/thala/daemon.default.json; fi; exec /opt/thala/bin/thala drain --reopen' >/dev/null
+  docker exec "$init6_runtime" /opt/thala/bin/thala health >/dev/null || { echo "F-INIT6 reopen drain failed" >&2; exit 1; }
+
+  mark_passed F-INIT6
+  cleanup_runtime
+
+  # F-IMG7: preflight / daemon refusal on reachable Docker TCP unless acknowledged
+  bridge_gateway="$(docker_bridge_gateway)"
+  start_docker_api_listener "$bridge_gateway" wp4a1-img7-api
+
+  # Case 1: Preflight check on host refuses with exit 3
+  preflight_code=0
+  THALA_IMAGE="$release_image" THALA_DOCKER_NETWORK=bridge \
+    bash "$repo_root/scripts/container/thala-ctl" preflight >/dev/null 2>&1 || preflight_code=$?
+  [[ "$preflight_code" == 3 ]] || { echo "F-IMG7 preflight expected exit 3, got $preflight_code" >&2; exit 1; }
+
+  # Case 2: Daemon refusal without ack
+  img7_config_dir="$work_dir/wp4a1-img7-refuse-config"
+  mkdir -p "$img7_config_dir"
+  prepare_config "$release_image" "$img7_config_dir" no
+  python3 - "$img7_config_dir/daemon.json" <<'PY'
+import json, pathlib, sys
+path = pathlib.Path(sys.argv[1])
+config = json.loads(path.read_text())
+config['docker_api_reachable_ack'] = False
+path.write_text(json.dumps(config, indent=2, sort_keys=True) + '\n')
+PY
+  daemon_exit=0
+  docker run --rm --network bridge --read-only \
+    --security-opt=no-new-privileges --cap-drop=ALL \
+    --cap-add=DAC_OVERRIDE --cap-add=SETUID --cap-add=SETGID \
+    --cap-add=CHOWN --cap-add=FOWNER --cap-add=KILL \
+    --tmpfs /run/thala:rw,nosuid,nodev,mode=0755 \
+    --tmpfs /tmp:rw,nosuid,nodev,mode=1777 \
+    --mount "type=bind,src=$img7_config_dir,dst=/etc/thala,readonly" \
+    --env THALA_RUNTIME_INSTANCE_ID=wp4a1-img7-refusal \
+    --entrypoint /opt/thala/bin/thala-daemon "$release_image" --config /etc/thala/daemon.json >/dev/null 2>&1 || daemon_exit=$?
+  [[ "$daemon_exit" != 0 ]] || { echo "F-IMG7 daemon expected refusal, got 0" >&2; exit 1; }
+
+  # Case 3: Daemon start with ack -> doctor error DockerApiReachable -> thala health exit 1
+  new_volumes wp4a1-img7-ack
+  img7_ack_config_dir="$work_dir/wp4a1-img7-ack-config"
+  img7_ack_credentials_dir="$work_dir/wp4a1-img7-ack-credentials"
+  mkdir -p "$img7_ack_credentials_dir"
+  prepare_config "$release_image" "$img7_ack_config_dir" no
+  python3 - "$img7_ack_config_dir/daemon.json" <<'PY'
+import json, pathlib, sys
+path = pathlib.Path(sys.argv[1])
+config = json.loads(path.read_text())
+config['docker_api_reachable_ack'] = True
+config['docker_probe_secs'] = 1
+config['tick_interval_ms'] = 250
+path.write_text(json.dumps(config, indent=2, sort_keys=True) + '\n')
+PY
+  prepare_initialized_volumes "$release_image" "$img7_ack_config_dir"
+  init_repo
+  start_runtime "thala-wp4a1-img7-ack-$$" "$release_image" "$img7_ack_config_dir" "$img7_ack_credentials_dir" bridge
+  img7_ack_runtime="$active_container"
+  wait_ready "$img7_ack_runtime"
+  wait_for_doctor_entries "$img7_ack_runtime" docker_api_reachable
+
+  exit_code=0
+  docker exec "$img7_ack_runtime" /opt/thala/bin/thala health >/dev/null 2>&1 || exit_code=$?
+  [[ "$exit_code" == 1 ]] || { echo "F-IMG7 ack mode expected health exit 1, got $exit_code" >&2; exit 1; }
+
+  mark_passed F-IMG7
+  stop_docker_api_listener
+  cleanup_runtime
+else
+  mark_deferred 'F-IMG7, F-INIT6' WP4b
+fi
 mark_deferred 'M3 container reruns' WP14
 
 printf 'WP4a-1 deferred fixture summary: passed=%s deferred=%s\n' "${#passed[@]}" "${#deferred[@]}"

@@ -232,6 +232,9 @@ fn m4_wp3_cost_view_and_selection_trace_use_persisted_usage() {
     };
     record_job_usage(&connection, &usage, record.reserve.amount, Units(0)).unwrap();
     let trace = FallbackTrace {
+        candidates: Vec::new(),
+        excluded: Vec::new(),
+        reason: None,
         skipped: Vec::new(),
         selected: Some(record.job.agent_model.clone()),
         entered_api: false,

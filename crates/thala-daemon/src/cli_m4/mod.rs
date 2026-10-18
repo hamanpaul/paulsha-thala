@@ -40,9 +40,9 @@ pub(crate) enum M4Command {
     Retention(retention::RetentionArgs),
     #[command(about = "forge 狀態（尚未實作）", hide = true)]
     Forge(forge::ForgeArgs),
-    #[command(about = "容器健康判定（尚未實作）", hide = true)]
+    #[command(about = "容器健康判定")]
     Health(health::HealthArgs),
-    #[command(about = "管理性檢查與修復（尚未實作）", hide = true)]
+    #[command(about = "管理性檢查與修復")]
     Admin(admin::AdminArgs),
     #[command(about = "volume 身分與還原（尚未實作）", hide = true)]
     Volume(volume::VolumeArgs),

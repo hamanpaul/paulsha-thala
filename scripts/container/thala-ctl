@@ -1,35 +1,93 @@
 #!/usr/bin/env bash
-# thala-ctl：host 端容器操作入口（規格 §3.5）。WP0b 骨架：所有子命令回「尚未實作」並以非零退出。
+# thala-ctl：host 端容器操作入口（規格 §3.5）。
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+THALA_CTL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=thala-ctl.d/common.sh
-. "$SCRIPT_DIR/thala-ctl.d/common.sh"
+. "$THALA_CTL_DIR/thala-ctl.d/common.sh"
+for thala_ctl_file in "$THALA_CTL_DIR"/thala-ctl.d/*.sh; do
+  thala_ctl_base="$(basename "$thala_ctl_file")"
+  if [[ "$thala_ctl_base" == "common.sh" ]]; then
+    continue
+  fi
+  # shellcheck disable=SC1090
+  . "$thala_ctl_file"
+done
+unset thala_ctl_file thala_ctl_base
 
-usage() {
-  cat <<'USAGE'
-用法：thala-ctl <子命令> [參數]
-子命令（尚未實作）：build preflight up down restart reload init-reset exec exec-root
-  health logs sync-creds sync-skills seed-repo volume-key disk-guard doctor
-USAGE
+thala_ctl_load_env
+
+thala_ctl_main_help() {
+  cat <<'EOF'
+OK thala-ctl <子命令>
+子命令：build preflight up down restart reload init-reset exec exec-root health logs sync-creds sync-skills seed-repo volume-key disk-guard doctor replace restore-backup upgrade-image rollback-image
+EOF
+}
+
+thala_ctl_wp11_stub() {
+  local cmd="$1"
+  shift || true
+  if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
+    printf 'OK %s（WP11；此工作樹尚未提供腳本）\n' "$cmd"
+    exit 0
+  fi
+  printf 'FAILED %s（WP11；此工作樹尚未提供腳本）\n' "$cmd"
+  exit 2
 }
 
 main() {
   local cmd="${1:-help}"
   shift || true
   case "$cmd" in
-    help|-h|--help)
-      usage
-      ;;
-    build|preflight|up|down|restart|reload|init-reset|exec|exec-root|health|logs|sync-creds|sync-skills|seed-repo|volume-key|disk-guard|doctor)
-      not_implemented "$cmd"
+    help|-h|--help) thala_ctl_main_help ;;
+    build) thala_ctl_build "$@" ;;
+    preflight) thala_ctl_preflight "$@" ;;
+    up) thala_ctl_up "$@" ;;
+    down) thala_ctl_down "$@" ;;
+    restart) thala_ctl_restart "$@" ;;
+    reload) thala_ctl_reload "$@" ;;
+    init-reset) thala_ctl_init_reset "$@" ;;
+    exec) thala_ctl_exec "$@" ;;
+    exec-root) thala_ctl_exec_root "$@" ;;
+    health) thala_ctl_health "$@" ;;
+    logs) thala_ctl_logs "$@" ;;
+    sync-creds) thala_ctl_sync_creds "$@" ;;
+    sync-skills) thala_ctl_sync_skills "$@" ;;
+    seed-repo) thala_ctl_seed_repo "$@" ;;
+    volume-key) thala_ctl_volume_key "$@" ;;
+    disk-guard) thala_ctl_disk_guard "$@" ;;
+    doctor) thala_ctl_doctor "$@" ;;
+    replace) thala_ctl_replace "$@" ;;
+    restore-backup|upgrade-image|rollback-image)
+      if declare -F "thala_ctl_${cmd//-/_}" >/dev/null 2>&1; then
+        "thala_ctl_${cmd//-/_}" "$@"
+      else
+        thala_ctl_wp11_stub "$cmd" "$@"
+      fi
       ;;
     *)
-      echo "thala-ctl: 未知子命令：$cmd" >&2
-      usage >&2
-      return 2
+      printf 'FAILED 未知子命令：%s\n' "$cmd"
+      exit 2
       ;;
   esac
 }
 
-main "$@"
+# Every entry point emits a verdict first, including unhandled Docker exits 1/125.
+thala_ctl_output=""
+thala_ctl_status=0
+set +e
+thala_ctl_output="$(set -e; main "$@" 2>&1)"
+thala_ctl_status=$?
+set -e
+case "$thala_ctl_status" in 0|2|3|4|5) ;; *) thala_ctl_status=4;; esac
+case "$thala_ctl_status:${thala_ctl_output%%$'\n'*}" in
+  0:OK*|3:REFUSED*|[245]:FAILED*) ;;
+  *)
+    case "$thala_ctl_status" in
+      0) printf 'OK 命令完成\n';;
+      3) printf 'REFUSED 安全檢查拒絕\n';;
+      *) printf 'FAILED 命令失敗（退出碼 %s）\n' "$thala_ctl_status";;
+    esac;;
+esac
+printf '%s\n' "$thala_ctl_output"
+exit "$thala_ctl_status"

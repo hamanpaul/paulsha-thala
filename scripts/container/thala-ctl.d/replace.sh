@@ -16,7 +16,7 @@ thala_ctl_replace() {
     return 3
   fi
   export THALA_INSTALLER_STATE="${THALA_INSTALLER_STATE:-$THALA_HOST_ROOT/installer}"
-  export THALA_CTL="${THALA_CTL:-$THALA_HOST_ROOT/bin/thala-ctl}"
+  export THALA_CTL="${THALA_CTL:-${THALA_CTL_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}/thala-ctl}"
   local installer_output installer_status=0
   case "${1:-}" in
     run|resume|abort|status) installer_output=$("$installer_path" "$@" 2>&1) || installer_status=$? ;;

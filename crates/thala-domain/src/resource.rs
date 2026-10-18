@@ -99,6 +99,12 @@ pub struct FallbackSkipRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FallbackTrace {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<AgentModel>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded: Vec<(AgentModel, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<crate::next_step::ProduceReason>,
     pub skipped: Vec<FallbackSkipRecord>,
     pub selected: Option<AgentModel>,
     pub entered_api: bool,
@@ -315,6 +321,9 @@ pub fn fallback_trace(
     estimate: Units,
 ) -> FallbackTrace {
     let mut trace = FallbackTrace {
+        candidates: order.to_vec(),
+        excluded: Vec::new(),
+        reason: None,
         skipped: Vec::new(),
         selected: None,
         entered_api: false,
@@ -353,9 +362,14 @@ pub fn fallback_trace(
                     trace.skipped.push(FallbackSkipRecord {
                         agent_model: agent_model.clone(),
                         subscription: subscription.subscription.clone(),
+                        reset_unix: match decision {
+                            AvailabilityDecision::TemporarilyUnavailable => {
+                                subscription.five_hour_reset_unix
+                            }
+                            _ => subscription.weekly_reset_unix,
+                        },
                         decision,
                         effective_weekly_remaining_pct: subscription.weekly_remaining_pct,
-                        reset_unix: subscription.weekly_reset_unix,
                     });
                     return trace;
                 }
@@ -366,9 +380,14 @@ pub fn fallback_trace(
             trace.skipped.push(FallbackSkipRecord {
                 agent_model: agent_model.clone(),
                 subscription: subscription.subscription.clone(),
+                reset_unix: match decision {
+                    AvailabilityDecision::TemporarilyUnavailable => {
+                        subscription.five_hour_reset_unix
+                    }
+                    _ => subscription.weekly_reset_unix,
+                },
                 decision,
                 effective_weekly_remaining_pct: subscription.weekly_remaining_pct,
-                reset_unix: subscription.weekly_reset_unix,
             });
         } else {
             // M1 derivation treats an absent snapshot as available; this trace must match it.

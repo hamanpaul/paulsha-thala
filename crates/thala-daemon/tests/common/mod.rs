@@ -41,6 +41,11 @@ pub(super) const TEST_CORE_GID: u32 = 23_003;
 
 /// Prepare the isolated test database before a real Core, daemon, or CLI opens it through
 /// `open_checked`. Production startup deliberately does not create or migrate the database.
+///
+/// `open_path` applies only production `MIGRATIONS` (schema 5). A release fixture may already
+/// have committed schema 6; reopening that file through `open_path` reports it as newer than
+/// the binary. Versions above the production maximum are accepted when this binary's registered
+/// migrations already include them, using that derived range and without migrating again.
 pub(super) fn initialize_test_store(config: &thala_daemon::config::DaemonConfig) -> io::Result<()> {
     let database = Path::new(&config.paths.state_db);
     if let Some(parent) = database
@@ -48,6 +53,23 @@ pub(super) fn initialize_test_store(config: &thala_daemon::config::DaemonConfig)
         .filter(|parent| !parent.as_os_str().is_empty())
     {
         fs::create_dir_all(parent)?;
+    }
+    if fs::symlink_metadata(database).is_ok_and(|metadata| metadata.is_file()) {
+        if let Ok(existing) = thala_store::connection::open_read_only(database) {
+            let version: u32 = existing
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            drop(existing);
+            let production_max = thala_store::migrate::MIGRATIONS
+                .last()
+                .map_or(0, |(migration_version, _)| *migration_version);
+            if version > production_max {
+                let range = thala_daemon::cli::current_schema_range();
+                let _receipt = thala_store::connection::open_checked(database, &range, false)
+                    .map_err(|error| io::Error::other(error.to_string()))?;
+                return Ok(());
+            }
+        }
     }
     let _receipt = thala_store::connection::open_path(database)
         .map_err(|error| io::Error::other(error.to_string()))?;

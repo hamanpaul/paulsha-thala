@@ -20,6 +20,8 @@ pub(crate) struct VolumeArgs {
 
 #[derive(Debug, Subcommand)]
 enum VolumeCommand {
+    #[command(name = "restore-backup")]
+    Restore(super::restore::RestoreArgs),
     Adopt {
         #[arg(long, value_name = "VOLUME", required = true)]
         discard: String,
@@ -33,6 +35,7 @@ pub(crate) fn run(
     _environment: &BTreeMap<String, String>,
 ) -> Result<String, CliError> {
     match &args.command {
+        VolumeCommand::Restore(args) => super::restore::run_volume(args, config, _environment),
         VolumeCommand::Adopt { discard } => {
             if !matches!(discard.as_str(), "state" | "git" | "claim" | "releases") {
                 return Err(CliError::Input(

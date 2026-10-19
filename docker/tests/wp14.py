@@ -810,20 +810,35 @@ def c6_finished(runtime):
                     lease = next(row for row in data['uid_leases']
                                  if (row['job_id'], row['attempt']) == (job['job_id'], job['attempt']))
                     assert lease['pool'] == 'candidate_test', lease
+            view = next((row for row in data['derived_views'] if row['claim_id'] == claim), None)
+            if not view:
+                return None
+            actions = json.loads(view['view_json'])['rendered']['actions']
+            # These jobs finish before the main agent approves a ship candidate.
+            # Neither claim needs to close to prove executor failure isolation.
+            if any(action.startswith('目前受阻：') for action in actions) or not any(
+                    action == '等待 merge queue 輪次' or
+                    action.startswith('請主 agent 核准 ship candidate ') for action in actions):
+                return None
         if runtime.case == 'F-C6S3':
             view = next((row for row in data['derived_views'] if row['claim_id'] == 'wp14-main'), None)
-            # Exact M3 F-C6-1 rendered contract, not merely a nonempty projection.
-            if not view or json.loads(view['view_json'])['rendered']['actions'] != [
-                    '目前受阻：沒有可用的 agent model',
-                    '請主 agent 處理阻塞：沒有可用的 agent model']:
+            # ExecutorConfig routes to JobRecoveryBlocked, not NoEligibleAgentModel.
+            if not view or '目前受阻：job recovery 受阻' not in json.loads(
+                    view['view_json'])['rendered']['actions']:
                 return None
         return data
-    data = runtime.wait_for('C6 independent claims finish after executor failure', completed)
+    data = runtime.wait_for('C6 independent jobs complete and views advance after executor failure', completed)
     assert data['paid'] == 0
     main_jobs = [row for row in data['jobs'] if row['claim_id'] == 'wp14-main'
                  and row['stage_id'] == 'build']
     if runtime.case == 'F-C6S3':
         assert len(main_jobs) == 1, ('executor config error must not retry', main_jobs)
+        job = main_jobs[0]
+        results = [row for row in data['job_results']
+                   if (row['job_id'], row['attempt']) == (job['job_id'], job['attempt'])]
+        assert len(results) == 1 and (results[0]['outcome'], results[0]['failure_class'],
+                                     results[0]['acceptance']) == (
+                                         'failed', 'executor_config', 'applied'), results
 
 
 def lifecycle(driver, case):

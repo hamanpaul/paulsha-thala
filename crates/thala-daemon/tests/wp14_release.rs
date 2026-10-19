@@ -1,6 +1,7 @@
 #![cfg(all(target_os = "linux", feature = "test-support"))]
 
 mod common;
+mod wp14_common;
 
 use std::{
     fs,
@@ -79,38 +80,7 @@ fn c8_d_container_hot_switch_verifies_executable_as_core_uid() {
     config.deployment = thala_daemon::config::DeploymentKind::Container;
     let path = runtime.root.path().join("daemon.json");
     fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
-    fs::set_permissions(runtime.root.path(), fs::Permissions::from_mode(0o755)).unwrap();
-    thala_daemon::platform::unix::set_owner(Path::new(&config.paths.state_dir), 23003, 23003)
-        .unwrap();
-    fs::set_permissions(&config.paths.state_dir, fs::Permissions::from_mode(0o700)).unwrap();
-    // D-25: the Core principal creates both the database and its maintenance
-    // lock. Root must not create the initial lock, even in a fixture.
-    // Host root-mode may build below a private home; copy the executable into
-    // the traversable fixture root before switching UID.
-    let initializer = runtime.root.path().join("thala-core-init");
-    fs::copy(env!("CARGO_BIN_EXE_thala-core"), &initializer).unwrap();
-    fs::set_permissions(&initializer, fs::Permissions::from_mode(0o555)).unwrap();
-    use std::os::unix::process::CommandExt;
-    let output = Command::new(&initializer)
-        .env_clear()
-        .arg("--config")
-        .arg(&path)
-        .args([
-            "--init",
-            "--volume-set-key",
-            "14141414141414141414141414141414",
-        ])
-        .uid(23003)
-        .gid(23003)
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "Core initialization: {output:?}");
-    for file in [
-        config.paths.state_db.clone(),
-        format!("{}.maint", config.paths.state_db),
-    ] {
-        assert_eq!(fs::metadata(file).unwrap().uid(), 23003);
-    }
+    wp14_common::initialize_store_as_core(&runtime, &config, &path);
     let mut connection =
         Some(thala_store::connection::open_path(Path::new(&config.paths.state_db)).unwrap());
     let mut manifests = Vec::new();

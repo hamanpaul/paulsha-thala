@@ -12,6 +12,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from io import StringIO
+from types import SimpleNamespace
 from unittest.mock import patch
 
 
@@ -343,6 +344,82 @@ else:
                 (after, exit_row, {**lease, 'processes_cleared_seq': 31})):
             with self.subTest(after=bad_after, lease=bad_lease), self.assertRaises(AssertionError):
                 driver.confirm_retry(before, bad_after, bad_exit, bad_lease)
+
+
+class C6Tests(unittest.TestCase):
+    def observation(self):
+        jobs = [dict(job_id=claim + '-job', claim_id=claim, stage_id=stage,
+                     attempt=1, terminal_collected=1, agent_harness=harness)
+                for claim, stage, harness in (('wp14-main', 'build', 'codex'),
+                                              ('wp14-b', 'unit-gate', 'local'),
+                                              ('wp14-c', 'review', 'claude'))]
+        results = [dict(job_id=job['job_id'], attempt=1, acceptance='applied',
+                        outcome='failed' if index == 0 else 'completed',
+                        failure_class='executor_config' if index == 0 else None)
+                   for index, job in enumerate(jobs)]
+        views = [dict(claim_id=claim, view_json=json.dumps(dict(
+            closed=False, rendered=dict(actions=actions)))) for claim, actions in (
+                ('wp14-main', ['目前受阻：job recovery 受阻',
+                               '請主 agent 處理阻塞：job recovery 受阻']),
+                ('wp14-b', ['等待 merge queue 輪次']),
+                ('wp14-c', ['請主 agent 核准 ship candidate wp14-c-ship']))]
+        return dict(jobs=jobs, job_results=results, derived_views=views, paid=0,
+                    uid_leases=[dict(job_id='wp14-b-job', attempt=1, pool='candidate_test')])
+
+    def check_observation(self, data, case='F-C6S3'):
+        def poll_once(description, probe):
+            result = probe()
+            self.assertIsNotNone(result, description)
+            return result
+        runtime = SimpleNamespace(case=case, observe=lambda: data, wait_for=poll_once)
+        load_driver().c6_finished(runtime)
+
+    def test_executor_config_blocks_only_a_while_b_c_jobs_finish_without_claim_closure(self):
+        self.check_observation(self.observation())
+
+    def test_c6_rejects_incomplete_failed_or_unapplied_independent_jobs(self):
+        for index in (1, 2):
+            for field, value in (('terminal_collected', 0), ('outcome', 'failed'),
+                                 ('acceptance', 'history_only')):
+                data = self.observation()
+                table = 'jobs' if field == 'terminal_collected' else 'job_results'
+                data[table][index][field] = value
+                with self.subTest(claim=index, field=field), self.assertRaises(AssertionError):
+                    self.check_observation(data)
+
+    def test_c6_requires_b_c_views_to_advance_without_a_block(self):
+        for index in (1, 2):
+            for actions in ([], ['等待執行中的 job'], ['目前受阻：job recovery 受阻'],
+                            ['等待 merge queue 輪次', '目前受阻：沒有可用的 agent model']):
+                data = self.observation()
+                data['derived_views'][index]['view_json'] = json.dumps(
+                    dict(closed=False, rendered=dict(actions=actions)))
+                with self.subTest(claim=index, actions=actions), self.assertRaises(AssertionError):
+                    self.check_observation(data)
+            data = self.observation()
+            del data['derived_views'][index]
+            with self.subTest(claim=index, missing=True), self.assertRaises(AssertionError):
+                self.check_observation(data)
+
+    def test_c6_rejects_wrong_failure_class_model_block_or_executor_retry(self):
+        data = self.observation()
+        data['job_results'][0]['failure_class'] = 'timeout'
+        with self.assertRaises(AssertionError):
+            self.check_observation(data)
+        data = self.observation()
+        data['derived_views'][0]['view_json'] = json.dumps(dict(rendered=dict(actions=[
+            '目前受阻：沒有可用的 agent model', '請主 agent 處理阻塞：沒有可用的 agent model'])))
+        with self.assertRaises(AssertionError):
+            self.check_observation(data)
+        data = self.observation()
+        data['jobs'].append({**data['jobs'][0], 'attempt': 2})
+        with self.assertRaises(AssertionError):
+            self.check_observation(data)
+
+    def test_c6_timeout_keeps_the_same_independent_progress_requirement(self):
+        data = self.observation()
+        data['job_results'][0]['failure_class'] = 'timeout'
+        self.check_observation(data, 'F-C6S5')
 
 
 @unittest.skipUnless(os.name == 'posix', 'host thala-ctl requires bash on Linux')

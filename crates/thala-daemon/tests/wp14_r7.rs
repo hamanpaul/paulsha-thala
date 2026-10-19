@@ -1,6 +1,8 @@
 #![cfg(feature = "test-support")]
 
 mod common;
+#[cfg(target_os = "linux")]
+mod wp14_common;
 
 use std::{collections::BTreeSet, fs, path::Path};
 use thala_domain::{
@@ -155,7 +157,6 @@ fn s17c_10_root_daemon_report_is_readable_by_strict_core_cli_after_every_replace
     assert!(thala_daemon::platform::unix::is_root());
     let runtime = common::TestRuntime::new().unwrap();
     let config = common::cli::config(&runtime).unwrap();
-    common::initialize_test_store(&config).unwrap();
     let config_path = common::cli::write_config(&runtime, &config).unwrap();
     let uid = 23003;
     assert!(Command::new("chown")
@@ -164,9 +165,8 @@ fn s17c_10_root_daemon_report_is_readable_by_strict_core_cli_after_every_replace
         .status()
         .unwrap()
         .success());
-    fs::set_permissions(runtime.root.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    wp14_common::initialize_store_as_core(&runtime, &config, &config_path);
     let state = Path::new(&config.paths.state_dir);
-    fs::set_permissions(state, fs::Permissions::from_mode(0o700)).unwrap();
     let report = state.join("daemon-doctor.json");
     // Use a traversable copy also when host Cargo lives below a private HOME.
     let executable = runtime.root.path().join("thala-cli");

@@ -24,6 +24,42 @@ pub fn write_json_atomic(path: impl AsRef<Path>, value: &impl Serialize) -> io::
     result
 }
 
+/// Publish the daemon report for the state directory's owner (the Core UID in
+/// a container). Set ownership before rename so strict CLI readers never see a
+/// root-owned 0640 report, including on subsequent atomic replacements.
+pub fn write_doctor_entries(
+    state_dir: &Path,
+    entries: &[thala_domain::projection::DoctorEntry],
+) -> io::Result<()> {
+    let path = state_dir.join("daemon-doctor.json");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let temporary = write_json_temporary(&path, &entries)?;
+        let result = (|| {
+            let owner = fs::metadata(state_dir)?;
+            let file = OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&temporary)?;
+            crate::platform::unix::set_open_file_owner_and_mode(
+                &file,
+                owner.uid(),
+                owner.gid(),
+                0o640,
+            )?;
+            file.sync_all()?;
+            rename_json_temporary(&temporary, &path)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        result
+    }
+    #[cfg(not(unix))]
+    write_json_atomic(&path, &entries)
+}
+
 /// Writes the document to a temporary beside `path` and returns the temporary's path. The caller
 /// renames it onto `path`. A failed write removes its own temporary.
 pub fn write_json_temporary(path: impl AsRef<Path>, value: &impl Serialize) -> io::Result<PathBuf> {

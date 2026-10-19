@@ -867,7 +867,8 @@ fn record_lease_held(config: &DaemonConfig, job: &JobRef, detail: &str) {
     };
     if !entries.contains(&entry) {
         entries.push(entry);
-        let _ = crate::envelope_io::write_json_atomic(&path, &entries);
+        let _ =
+            crate::envelope_io::write_doctor_entries(Path::new(&config.paths.state_dir), &entries);
     }
 }
 

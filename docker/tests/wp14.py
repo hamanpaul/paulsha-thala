@@ -32,7 +32,7 @@ LIVE = ('c4_1302_live_target_dir_inside_worktree_gives_build_id',
         'c4_1302_live_shared_target_dir_is_history_only',
         'c4_1302_live_ship_candidate_uses_temp_ref_integration_tree',
         'c4_1302_live_installed_binary_on_path_is_history_only')
-TEST_TARGETS = (*SUITES, 'harvest_1302', 'wp14_candidate', 'wp14_release')
+TEST_TARGETS = (*SUITES, 'harvest_1302', 'wp14_candidate', 'wp14_release', 'wp14_r7')
 # This existing UID fixture clones a Command without its stdout redirection;
 # its one libtest wrapper child therefore prints into the parent's stdout.
 # Keep an explicit invocation manifest, rather than accepting arbitrary summaries.
@@ -170,6 +170,7 @@ def inside_repo_inputs(repo, case):
         " assert time.monotonic() < deadline, 'C6 fixture release timed out'\n"
         " time.sleep(.02)\n") if case in ('F-C6S3', 'F-C6S5') else ''
     (repo / 'gate.py').write_text(
+        "import sys\nsys.dont_write_bytecode = True\n"
         "from pathlib import Path\nimport time, wp9_candidate\n" + waiting +
         "assert Path('wp9-output.txt').read_text().strip() == wp9_candidate.EXPECTED\n")
     for short in ('main', 'cancel', 'b', 'c'):
@@ -278,7 +279,7 @@ def inside_prepare(case):
 
 
 def inside_observe():
-    tables = ('jobs', 'job_results', 'plans', 'decisions', 'gates', 'launch_refusals',
+    tables = ('jobs', 'job_results', 'plans', 'decisions', 'gates', 'launch_refusals', 'worktrees',
               'process_tree_exits', 'uid_leases', 'runtime_instances',
               'release_records', 'release_promotions', 'image_adoptions', 'dispatch_gates',
               'derived_views', 'evidence')
@@ -1026,6 +1027,9 @@ def host(release, test):
         driver.build_images()
         driver.execute_case('F-REL1-root-regression', lambda: driver.suite_case(
             'wp14_release', 'root', image=driver.m3_suite), image=driver.m3_suite, flavor='ci-test')
+        for selection in ('ordinary', 'root'):
+            driver.execute_case('WP14-r7-' + selection, lambda selection=selection: driver.suite_case(
+                'wp14_r7', selection, image=driver.m3_suite), image=driver.m3_suite, flavor='ci-test')
         for case in ('F-C8B1', 'F-C8A1', 'F-C8C1', 'F-C8C2', 'F-DR4', 'F-REL1',
                      'F-C6S3', 'F-C6S5'):
             driver.execute_case(case, lambda case=case: lifecycle(driver, case))

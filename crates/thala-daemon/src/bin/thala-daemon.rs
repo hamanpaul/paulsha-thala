@@ -844,10 +844,9 @@ fn write_daemon_doctor(
     entries: &[thala_domain::projection::DoctorEntry],
     container_entry: Option<thala_domain::projection::DoctorEntry>,
 ) -> io::Result<()> {
-    let path = Path::new(state_dir).join("daemon-doctor.json");
     let mut output = entries.to_vec();
     merge_container_doctor_entry(&mut output, container_entry);
-    thala_daemon::envelope_io::write_json_atomic(&path, &output)
+    thala_daemon::envelope_io::write_doctor_entries(Path::new(state_dir), &output)
 }
 
 fn merge_container_doctor_entry(

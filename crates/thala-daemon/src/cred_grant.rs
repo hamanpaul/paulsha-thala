@@ -507,7 +507,7 @@ fn record_doctor(
     };
     if !entries.contains(&entry) {
         entries.push(entry);
-        crate::envelope_io::write_json_atomic(&path, &entries)?;
+        crate::envelope_io::write_doctor_entries(Path::new(&config.paths.state_dir), &entries)?;
     }
     Ok(())
 }

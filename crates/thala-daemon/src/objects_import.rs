@@ -511,7 +511,7 @@ pub(crate) fn record_import_rejected(paths: &RuntimePaths, launch: &LaunchRecord
     if !entries.contains(&entry) {
         entries.push(entry);
     }
-    let _ = crate::envelope_io::write_json_atomic(&path, &entries);
+    let _ = crate::envelope_io::write_doctor_entries(Path::new(&paths.state_dir), &entries);
 }
 
 #[cfg(test)]

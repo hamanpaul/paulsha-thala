@@ -216,11 +216,21 @@ fn harvest_job(
         .iter()
         .map(|path| comparable_worktree_path(path))
         .collect();
-    let registered_worktrees: BTreeSet<String> = facts
-        .worktrees
-        .iter()
-        .map(|worktree| comparable_worktree_path(&worktree.intent.path))
-        .collect();
+    // The wrapper's repository-wide observation includes worktrees from other
+    // claims created after launch. Keep historical registrations too: another
+    // job may have been collected and cleaned up since this terminal was written.
+    let registered_worktrees: BTreeSet<String> = {
+        let mut statement = connection
+            .prepare("SELECT path FROM worktrees")
+            .map_err(store_error)?;
+        let paths = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(store_error)?;
+        paths
+            .map(|path| path.map(|path| comparable_worktree_path(&path)))
+            .collect::<Result<_, _>>()
+            .map_err(store_error)?
+    };
     let mut result = if terminal_malformed {
         invalid_output_result(&launch, &runtime)
     } else {
@@ -236,6 +246,29 @@ fn harvest_job(
             Seq(0),
         )
     };
+    if matches!(
+        result.outcome,
+        JobOutcome::Failed(FailureClass::BranchMutation)
+    ) {
+        if let Some(check) = terminal
+            .as_ref()
+            .and_then(|terminal| terminal.workspace_check.as_ref())
+        {
+            let unregistered: Vec<_> = check
+                .worktrees_after
+                .iter()
+                .filter(|path| {
+                    !comparable_launch.worktrees_before.contains(*path)
+                        && !registered_worktrees.contains(*path)
+                })
+                .collect();
+            eprintln!(
+                "Core diagnostic: branch_mutation {}@{}: HEAD branch={:?}, expected branch={:?}, HEAD commit={:?}, launch commit={:?}, descends={}, unregistered worktrees={unregistered:?}",
+                job.r#ref.job, job.r#ref.attempt, check.head_branch, check.registered_branch,
+                check.head_commit, launch.launch_commit, check.head_descends_from_launch,
+            );
+        }
+    }
     if let Some(error) = unregistered_worktrees_error {
         eprintln!(
             "Core diagnostic: unregistered worktree observation unavailable for {}@{}: {error}",

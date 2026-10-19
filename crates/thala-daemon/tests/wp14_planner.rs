@@ -281,6 +281,58 @@ fn now() -> u64 {
 }
 
 #[test]
+fn c8_a_container_planner_projection_precedes_harvest_without_retry() {
+    let mut fixture = Planner::new();
+    fixture
+        .connection
+        .execute(
+            "DELETE FROM derived_views WHERE claim_id=?1",
+            [fixture.plan.claim.as_ref()],
+        )
+        .unwrap();
+    let pause = fixture.runtime.root.path().join("pause-before-harvest");
+    fs::write(&pause, b"hold collection after claim projection").unwrap();
+    fixture.config.inherited_env.insert(
+        "THALA_TEST_CORE_PAUSE_BEFORE_HARVEST".into(),
+        pause.to_string_lossy().into_owned(),
+    );
+    let mut core =
+        common::core_loop::spawn_core(&fixture.runtime, &fixture.config, &fixture.instance)
+            .unwrap();
+    core.wait_for_runtime_identity().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let view = loop {
+        if let Some(view) =
+            thala_store::facts::load_derived_view(&fixture.connection, &fixture.plan.claim).unwrap()
+        {
+            break view;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "claim projection must progress before harvest: {}",
+            core.stderr_diagnostics()
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert!(!fixture.adopted(), "collection remains paused");
+    let jobs = thala_store::facts::load_jobs(&fixture.connection, &fixture.plan.claim).unwrap();
+    assert_eq!(
+        jobs.len(),
+        1,
+        "an exited planner must be collected before retry"
+    );
+    assert!(matches!(
+        jobs[0].state,
+        thala_domain::job::JobState::Launched(_)
+    ));
+    assert_eq!(view.rendered.actions, vec!["等待執行中的 job"]);
+    core.request_stop().unwrap();
+    assert!(core.wait().unwrap().success());
+    fs::remove_file(pause).unwrap();
+    fixture.assert_adopted();
+}
+
+#[test]
 fn c8_a_container_planner_harvest_adopts_once_before_fault_injection() {
     Planner::new().assert_adopted();
 }

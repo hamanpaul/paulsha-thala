@@ -370,6 +370,18 @@ fn run_tick(
         if let Err(error) = bootstrap_gates(connection, git, &claim.id) {
             eprintln!("gate bootstrap failed for {}: {error}", claim.id);
         }
+        if let Err(error) = process_claim(
+            connection,
+            config,
+            runtime_instance_id,
+            isolation,
+            git,
+            &claim.id,
+            now,
+        ) {
+            // A malformed claim must not stop other claims from progressing this tick.
+            eprintln!("Core could not reconcile claim {}: {error}", claim.id);
+        }
     }
     if stop_requested(&config.paths.state_dir) {
         return Ok(());
@@ -403,29 +415,15 @@ fn run_tick(
         &process_tree,
         now,
     )?;
-    // Collect terminal results before deriving new work. A confirmed-exited
-    // planner otherwise looks retryable for one tick before its plan is adopted.
+    cleanup::run(connection, config, runtime_instance_id, now)?;
     for claim in &open_claims {
         if stop_requested(&config.paths.state_dir) {
             return Ok(());
         }
-        if !config.repo_id.is_empty() && claim.repo.as_ref() != config.repo_id {
-            continue;
-        }
-        if let Err(error) = process_claim(
-            connection,
-            config,
-            runtime_instance_id,
-            isolation,
-            git,
-            &claim.id,
-            now,
-        ) {
-            // A malformed claim must not stop other claims from progressing this tick.
-            eprintln!("Core could not reconcile claim {}: {error}", claim.id);
+        if let Err(error) = crate::harvest::resume_planner_adoptions(connection, git, &claim.id) {
+            persist_planner_adoption_failure_view(connection, &claim.id, now, &error)?;
         }
     }
-    cleanup::run(connection, config, runtime_instance_id, now)?;
     Ok(())
 }
 
@@ -907,6 +905,39 @@ fn derive_core_step_with_gate(
     let Derivation::Continue(step) = &initial else {
         return initial;
     };
+    // Exit evidence allows retries in the domain, but a planner's successful
+    // result may still be awaiting this tick's harvest and plan adoption. Keep
+    // only that stage waiting until collection; do not reorder the tick phases.
+    let mut actions = step.actions().to_vec();
+    let mut awaiting_collection = false;
+    for action in &mut actions {
+        if let NextAction::ReadyJob(ready) = action {
+            if let Some(job) = facts.jobs.iter().find(|job| {
+                job.current
+                    && job.persona == thala_domain::persona::Persona::Planner
+                    && job.stage == ready.stage
+                    && matches!(
+                        job.state,
+                        JobState::Launched(_) | JobState::Terminal { collected: false }
+                    )
+            }) {
+                *action = NextAction::Waiting(
+                    thala_domain::next_step::WaitingCondition::RunningJob(job.r#ref.clone()),
+                );
+                awaiting_collection = true;
+            }
+        }
+    }
+    if awaiting_collection {
+        let mut waiting = NextStep::new(
+            actions[0].clone(),
+            actions[1..].to_vec(),
+            step.diagnostics.clone(),
+            step.trace.clone(),
+        );
+        waiting.selection_traces = step.selection_traces.clone();
+        return Derivation::Continue(waiting);
+    }
     if let Some(name) = broken_required_skill_name(facts) {
         return Derivation::Continue(NextStep::new(
             NextAction::Blocked {

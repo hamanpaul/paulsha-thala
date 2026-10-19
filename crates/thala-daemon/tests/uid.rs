@@ -47,6 +47,110 @@ fn test_runtime_never_points_at_real_home() {
 
 #[cfg(unix)]
 #[test]
+fn s11_6_wrapper_measurement_uses_separate_tmpdir_from_job() {
+    check_wrapper_measurement_tmpdir(false);
+}
+
+#[cfg(unix)]
+fn check_wrapper_measurement_tmpdir(root_mode: bool) {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let runtime = if root_mode {
+        common::TestRuntime::new_root_mode().unwrap()
+    } else {
+        common::TestRuntime::new().unwrap()
+    };
+    let mut config = common::daemon_config(&runtime).unwrap();
+    let tmp = runtime.root.path().join("private-job-tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    let mode = if root_mode { 0o700 } else { 0o500 };
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode)).unwrap();
+    if root_mode {
+        thala_daemon::platform::unix::set_owner(&tmp, common::TEST_JOB_UID, common::TEST_JOB_GID)
+            .unwrap();
+    }
+    let mut launch = common::gate_launch(&runtime, "printf '%s' \"$TMPDIR\"");
+    if root_mode {
+        launch.isolation = thala_domain::job::JobIsolation::UidSeparated;
+        launch.uid_gid = Some((common::TEST_JOB_UID, common::TEST_JOB_GID));
+        launch.persona = thala_domain::persona::Persona::Reviewer;
+    }
+    launch
+        .env
+        .insert("TMPDIR".into(), tmp.display().to_string());
+    // Even an ambient daemon TMPDIR may be root-private. Neither source may
+    // redirect the Core measurement into a directory it cannot write.
+    config
+        .inherited_env
+        .insert("TMPDIR".into(), tmp.display().to_string());
+    let git = thala_git::cli::GitCli::open(&runtime.repo_dir).unwrap();
+    let baseline = git.tracked_file_baseline(&runtime.repo_dir).unwrap();
+    launch.worktree_path = Some(runtime.repo_dir.display().to_string());
+    launch.launch_commit = git.head_commit(&runtime.repo_dir).unwrap();
+    launch.checkout_baseline_digest = Some(thala_domain::digest::Digest::of(&baseline));
+    let directory = Path::new(&runtime.paths.runtime_root).join("separate-measurement-tmp");
+    let path = common::write_launch(&directory, &launch).unwrap();
+    if root_mode {
+        write_root_mode_baseline(&directory, &baseline).unwrap();
+    } else {
+        thala_daemon::envelope_io::write_json_atomic(directory.join("baseline.json"), &baseline)
+            .unwrap();
+    }
+    let config_path = directory.join("daemon-config.json");
+    std::fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+    let mut child = thala_daemon::platform::unix::spawn_wrapper_with_executable(
+        Path::new(env!("CARGO_BIN_EXE_thala-daemon")),
+        path.to_str().unwrap(),
+        config_path.to_str().unwrap(),
+        &launch,
+        &config.inherited_env,
+    )
+    .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "wrapper did not exit: {}",
+                common::wp7::runtime_directory_diagnostic(&directory)
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    assert!(
+        status.success(),
+        "{}",
+        common::wp7::runtime_directory_diagnostic(&directory)
+    );
+    let terminal: thala_domain::job::TerminalRecord =
+        thala_daemon::envelope_io::read_json(directory.join("terminal.json")).unwrap();
+    let diagnostic = std::fs::read_to_string(directory.join("stderr.log")).unwrap();
+    assert_eq!(terminal.exit_code, Some(0), "{diagnostic}");
+    assert_eq!(
+        std::fs::read_to_string(directory.join("stdout.log")).unwrap(),
+        tmp.display().to_string(),
+        "the job must retain its private TMPDIR"
+    );
+    let location = terminal.build_location.unwrap();
+    assert!(location.measured_with_isolated_git, "{diagnostic}");
+    assert!(location.worktree_fresh_at_launch, "{diagnostic}");
+    assert!(location.tracked_matches_baseline, "{diagnostic}");
+    assert!(terminal.workspace_check.is_some(), "{diagnostic}");
+    assert!(diagnostic.is_empty(), "{diagnostic}");
+    let metadata = std::fs::metadata(&tmp).unwrap();
+    assert_eq!(metadata.permissions().mode() & 0o777, mode);
+    if root_mode {
+        assert_eq!(metadata.uid(), common::TEST_JOB_UID);
+    }
+    std::fs::set_permissions(tmp, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
 fn s11_6_wrapper_records_worktree_measurement_failure_reason() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -1234,6 +1338,12 @@ mod m4_wp8 {
     use thala_domain::agent::{DiscoveryRecord, HarnessKind, LoginState, SkillSupport};
     use thala_domain::job::{JobIsolation, JobRef, TerminalRecord, UidPoolKind};
     use thala_store::connection::StoreConnectionReceipt;
+
+    #[test]
+    #[ignore = "requires root and CI UID pools; production wrapper with job-private TMPDIR"]
+    fn s11_6_core_measurement_cannot_inherit_job_private_tmpdir() {
+        super::check_wrapper_measurement_tmpdir(true);
+    }
 
     fn mode(path: &Path, value: u32) {
         fs::set_permissions(path, fs::Permissions::from_mode(value)).unwrap();

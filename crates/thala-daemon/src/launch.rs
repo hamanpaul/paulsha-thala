@@ -1692,6 +1692,12 @@ pub fn wrapper_process_environment(
         environment.retain(|existing, _| !existing.eq_ignore_ascii_case(key));
         environment.insert(key.clone(), value.clone());
     }
+    // Unix wrappers fork Core-UID Git measurements. The job's 0700 TMPDIR
+    // (or an ambient root-private TMPDIR) is not writable by Core. Let the
+    // wrapper use the system temporary directory; child jobs still receive
+    // their private TMPDIR from LaunchRecord.env in configure_child.
+    #[cfg(unix)]
+    environment.remove("TMPDIR");
     environment
 }
 

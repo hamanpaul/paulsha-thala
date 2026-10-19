@@ -88,7 +88,7 @@ if [ "${1-}" = exec ]; then
   export THALA_FAKE_DEBUG=1
   export THALA_FAKE_SCENARIO=/claim/wp4a1-fixtures/scenario.json
   export THALA_FAKE_CHILD_SETSID=1
-  export THALA_FAKE_DESCENDANT_READY=/dev/shm/wp4a1-child.pid
+  export THALA_FAKE_DESCENDANT_READY="/dev/shm/wp4a1-child-${THALA_JOB}.pid"
 fi
 exec /opt/harness/bin/codex "$@"
 ''')
@@ -528,6 +528,13 @@ except OSError as error:
 PY
 }
 
+launched_job_child_pid() {
+  local name="$1" launch_ref="$2" job_id attempt
+  IFS='|' read -r job_id attempt _ <<< "$launch_ref"
+  [[ -n "$job_id" && -n "$attempt" ]] || return 0
+  docker exec -u 0 "$name" cat "/dev/shm/wp4a1-child-${job_id}@${attempt}.pid" 2>/dev/null || true
+}
+
 assert_live_launch_process() {
   local name="$1" launch_ref="$2" job_id attempt pid start_time runtime_path
   IFS='|' read -r job_id attempt pid start_time <<< "$launch_ref"
@@ -553,7 +560,7 @@ for line in pathlib.Path('/usr/share/thala/uids.env').read_text().splitlines():
         values[key] = value
 assert actual_start == expected_start, (pid, actual_start, expected_start)
 assert uid == 0, (pid, uid)
-child_text = pathlib.Path('/dev/shm/wp4a1-child.pid').read_text().strip()
+child_text = pathlib.Path(f'/dev/shm/wp4a1-child-{job_id}@{attempt}.pid').read_text().strip()
 child = pathlib.Path('/proc') / child_text
 child_status = child.joinpath('status').read_text().splitlines()
 child_uid = int(next(line.split()[1] for line in child_status if line.startswith('Uid:')))
@@ -566,6 +573,7 @@ assert child_uid in pool_uids and child_uid != uid, (persona, child_uid, uid, po
 lease = db.execute('SELECT pool,uid,gid FROM uid_leases WHERE job_id=? AND attempt=? AND released_seq IS NULL', (job_id,int(attempt))).fetchone()
 assert lease == (persona, child_uid, child_gid), (lease, persona, child_uid, child_gid)
 config = json.loads(pathlib.Path('/etc/thala/daemon.json').read_text())
+assert [child_uid, child_gid] in config['uid_pools'][persona], (lease, config['uid_pools'][persona])
 launch = json.loads((pathlib.Path(config['paths']['runtime_root']) / f'job-{job_id}@{attempt}' / 'launch.json').read_text())
 assert ('--thala-nonce=' + launch['nonce']).encode() in cmdline.split(b'\0'), 'wrapper nonce mismatch'
 assert child_gid == child_uid, (child_gid, child_uid)
@@ -1640,7 +1648,8 @@ if [[ "${WP8_READY:-0}" == 1 ]]; then
 
   child_pid=""
   for _ in $(seq 1 180); do
-    child_pid="$(docker exec -u 0 "$runtime_name" cat /dev/shm/wp4a1-child.pid 2>/dev/null || true)"
+    initial_ref="$(launched_job_ref "$runtime_name" wp4a1-init2)"
+    child_pid="$(launched_job_child_pid "$runtime_name" "$initial_ref")"
     if [[ "$child_pid" =~ ^[0-9]+$ ]]; then break; fi
     sleep 1
   done
@@ -1864,7 +1873,7 @@ PY
   child_pid=""
   for _ in $(seq 1 180); do
     active_ref="$(launched_job_ref "$runtime_name" wp4a1-img10-active)"
-    child_pid="$(docker exec -u 0 "$runtime_name" cat /dev/shm/wp4a1-child.pid 2>/dev/null || true)"
+    child_pid="$(launched_job_child_pid "$runtime_name" "$active_ref")"
     if [[ -n "$active_ref" && "$child_pid" =~ ^[0-9]+$ ]]; then break; fi
     sleep 0.25
   done
@@ -2064,7 +2073,19 @@ row=db.execute('SELECT stage_id FROM jobs WHERE job_id=? AND attempt=?',
                (sys.argv[1],int(sys.argv[2]))).fetchone()
 assert row == (sys.argv[3],), row
 PY
+  blocked_child_pid=""
+  for _ in $(seq 1 180); do
+    blocked_child_pid="$(launched_job_child_pid "$runtime_name" "$blocked_ref")"
+    [[ "$blocked_child_pid" =~ ^[0-9]+$ ]] && break
+    sleep 0.25
+  done
+  [[ "$blocked_child_pid" =~ ^[0-9]+$ ]] || {
+    dump_runtime_diagnostics "$runtime_name" || true
+    echo 'F-IMG10 recovered wrapper did not start its own harness descendant' >&2
+    exit 1
+  }
   assert_live_launch_process "$runtime_name" "$blocked_ref"
+  child_active || { echo 'F-IMG10 recovery affected the existing job process' >&2; exit 1; }
   echo "F-IMG10 recovered launch record and live process: $blocked_ref"
   cleanup_runtime
 

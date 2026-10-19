@@ -253,6 +253,7 @@ docker() {
             "<<'PY'\n", 1)[1].split('\nPY\n', 1)[0]
         for persona, uid, lease_uid, parent, accepted in [
                 ('planner', 24000, 24000, 42, True), ('builder', 24100, 24100, 42, True),
+                ('planner', 24001, 24001, 42, True),
                 ('reviewer', 24200, 24200, 42, True), ('planner', 24100, 24100, 42, False),
                 ('planner', 24000, 24001, 42, False), ('planner', 24000, 24000, 1, False)]:
             with self.subTest(persona=persona, uid=uid, lease_uid=lease_uid, parent=parent), tempfile.TemporaryDirectory() as directory:
@@ -264,20 +265,25 @@ docker() {
                         ['S', str(parent if pid == 43 else 0)] + ['0'] * 17 + ['100']))
                     (process / 'status').write_text(f'Uid:\t{user}\nGid:\t{user}\nGroups:\t\n')
                     (process / 'cmdline').write_bytes(b'fixture\0--thala-nonce=nonce\0')
-                (root / 'wp4a1-child.pid').write_text('43')
-                (root / 'uids.env').write_text('THALA_PLANNER_UIDS=24000\nTHALA_BUILDER_UIDS=24100\nTHALA_REVIEWER_UIDS=24200\nTHALA_CANDIDATE_TEST_UIDS=24300\n')
+                (root / 'wp4a1-child-job@1.pid').write_text('43')
+                # A concurrent launch must never be mistaken for this job's child.
+                (root / 'wp4a1-child.pid').write_text('99')
+                (root / 'uids.env').write_text('THALA_PLANNER_UIDS=24000 24001\nTHALA_BUILDER_UIDS=24100\nTHALA_REVIEWER_UIDS=24200\nTHALA_CANDIDATE_TEST_UIDS=24300\n')
                 with sqlite3.connect(root / 'state.db') as db:
                     db.executescript('CREATE TABLE jobs(job_id,attempt,persona);'
                                      'CREATE TABLE uid_leases(job_id,attempt,pool,uid,gid,released_seq);')
                     db.execute('INSERT INTO jobs VALUES(?,?,?)', ('job', 1, persona))
                     db.execute('INSERT INTO uid_leases VALUES(?,?,?,?,?,NULL)', ('job', 1, persona, lease_uid, lease_uid))
-                (root / 'daemon.json').write_text(json.dumps({'paths': {'runtime_root': directory}}))
+                (root / 'daemon.json').write_text(json.dumps({
+                    'paths': {'runtime_root': directory},
+                    'uid_pools': {'planner': [[24000, 24000], [24001, 24001]],
+                                  'builder': [[24100, 24100]], 'reviewer': [[24200, 24200]]}}))
                 runtime = root / 'job-job@1'
                 runtime.mkdir()
                 (runtime / 'launch.json').write_text(json.dumps({'nonce': 'nonce'}))
                 actual_source = source.replace("pathlib.Path('/proc')", f'pathlib.Path({str(root / "proc")!r})')
-                for old, new in [('/dev/shm/wp4a1-child.pid', 'wp4a1-child.pid'),
-                                 ('/usr/share/thala/uids.env', 'uids.env'),
+                actual_source = actual_source.replace('/dev/shm/', directory + '/')
+                for old, new in [('/usr/share/thala/uids.env', 'uids.env'),
                                  ('/state/state.db', 'state.db'), ('/etc/thala/daemon.json', 'daemon.json')]:
                     actual_source = actual_source.replace(old, str(root / new))
                 result = subprocess.run(['python3', '-c', actual_source, 'job', '1', '42', '100'],
@@ -472,16 +478,21 @@ docker() { printf '{"inherited_env":{},"harness_executables":{}}'; }
             probe = root / 'probe'
             probe.write_text('''#!/usr/bin/env python3
 import json, os, sys
+from pathlib import Path
 keys = ('THALA_FAKE_SCENARIO', 'THALA_FAKE_CHILD_SETSID', 'THALA_FAKE_DESCENDANT_READY')
+if 'THALA_FAKE_DESCENDANT_READY' in os.environ:
+    Path(os.environ['THALA_FAKE_DESCENDANT_READY']).write_text(os.environ['THALA_JOB'])
 print(json.dumps({key: os.environ[key] for key in keys if key in os.environ}))
 ''')
             probe.chmod(0o755)
             shim = root / 'wp8-codex'
             shim.chmod(0o755)
-            shim.write_text(shim.read_text().replace('/opt/harness/bin/codex', str(probe)))
+            shim.write_text(shim.read_text().replace('/opt/harness/bin/codex', str(probe)).replace(
+                '/dev/shm/', directory + '/'))
             # Even an ambient stale job scenario must not infect free probes.
             environment = {**os.environ, 'THALA_FAKE_SCENARIO': 'sleep-420.json',
-                           'THALA_FAKE_CHILD_SETSID': '1', 'THALA_FAKE_DESCENDANT_READY': 'wrong-pid'}
+                           'THALA_FAKE_CHILD_SETSID': '1', 'THALA_FAKE_DESCENDANT_READY': 'wrong-pid',
+                           'THALA_JOB': 'first@1'}
             for argv in (['--version'], ['login', 'status']):
                 observed = subprocess.run([str(shim), *argv], env=environment, text=True,
                                           capture_output=True, check=True, timeout=2)
@@ -491,7 +502,15 @@ print(json.dumps({key: os.environ[key] for key in keys if key in os.environ}))
             self.assertEqual(json.loads(launched.stdout), {
                 'THALA_FAKE_SCENARIO': '/claim/wp4a1-fixtures/scenario.json',
                 'THALA_FAKE_CHILD_SETSID': '1',
-                'THALA_FAKE_DESCENDANT_READY': '/dev/shm/wp4a1-child.pid'})
+                'THALA_FAKE_DESCENDANT_READY': str(root / 'wp4a1-child-first@1.pid')})
+            first_marker = root / 'wp4a1-child-first@1.pid'
+            first_marker.chmod(0o444)
+            environment['THALA_JOB'] = 'second@2'
+            second = subprocess.run([str(shim), 'exec', '--json'], env=environment,
+                                    text=True, capture_output=True, timeout=2)
+            self.assertEqual(second.returncode, 0, second.stderr)
+            self.assertEqual(first_marker.read_text(), 'first@1')
+            self.assertEqual((root / 'wp4a1-child-second@2.pid').read_text(), 'second@2')
 
     def test_wp8_start_runtime_selects_the_job_shim_in_daemon_environment(self):
         start = 'start_runtime() {' + SCRIPT.split('start_runtime() {', 1)[1].split('\ndocker_bridge_gateway()', 1)[0]

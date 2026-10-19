@@ -6,6 +6,159 @@ mod common;
 use std::path::Path;
 use std::path::PathBuf;
 
+#[cfg(unix)]
+mod m4_wp8_gate_diagnostics {
+    use super::common;
+    use std::path::{Path, PathBuf};
+    use thala_domain::agent::GateRunnerKind;
+    use thala_domain::job::LaunchKind;
+
+    fn fixture() -> (
+        common::TestRuntime,
+        thala_daemon::config::DaemonConfig,
+        thala_domain::job::LaunchRecord,
+        PathBuf,
+    ) {
+        let runtime = common::TestRuntime::new().unwrap();
+        std::fs::write(runtime.repo_dir.join("smoke_pkg.py"), "VALUE = 17\n").unwrap();
+        std::fs::write(
+            runtime.repo_dir.join("smoke.py"),
+            "import smoke_pkg\nassert smoke_pkg.VALUE == 17\n",
+        )
+        .unwrap();
+        runtime.git_fixture(&["add", "."]).unwrap();
+        runtime
+            .git_fixture(&["commit", "-qm", "gate diagnostic fixture"])
+            .unwrap();
+        let git = thala_git::cli::GitCli::open(&runtime.repo_dir).unwrap();
+        let baseline = git.tracked_file_baseline(&runtime.repo_dir).unwrap();
+        let mut launch = common::gate_launch(&runtime, "smoke.py");
+        launch.kind = LaunchKind::Gate {
+            gate: thala_domain::gate::GateIdentity(thala_domain::digest::Digest::of(&"diagnostic")),
+            command: "smoke.py".into(),
+            required_environment:
+                "runner=worktree-exec\npackage=smoke_pkg\nAPI_TOKEN=fixture-secret".into(),
+            runner: Some(GateRunnerKind::WorktreeExec),
+        };
+        launch.worktree_path = Some(runtime.repo_dir.display().to_string());
+        launch.launch_commit = git.head_commit(&runtime.repo_dir).unwrap();
+        launch.checkout_baseline_digest = Some(thala_domain::digest::Digest::of(&baseline));
+        let directory = Path::new(&runtime.paths.runtime_root).join("gate-diagnostics");
+        std::fs::create_dir_all(&directory).unwrap();
+        thala_daemon::envelope_io::write_json_atomic(directory.join("baseline.json"), &baseline)
+            .unwrap();
+        let config = common::daemon_config(&runtime).unwrap();
+        (runtime, config, launch, directory)
+    }
+
+    #[test]
+    fn c9_gate_runner_rejections_and_io_errors_write_stderr() {
+        for case in [
+            "python",
+            "cargo",
+            "command",
+            "baseline",
+            "entry",
+            "spawn",
+            "environment",
+        ] {
+            let (runtime, mut config, mut launch, directory) = fixture();
+            let expected = match case {
+                "python" => {
+                    config.toolchain_executables.remove("python3");
+                    "python3"
+                }
+                "cargo" => {
+                    config.toolchain_executables.remove("cargo");
+                    if let LaunchKind::Gate {
+                        command, runner, ..
+                    } = &mut launch.kind
+                    {
+                        *command = "cargo test --tests".into();
+                        *runner = Some(GateRunnerKind::CargoTest);
+                    }
+                    "cargo"
+                }
+                "command" => {
+                    if let LaunchKind::Gate { command, .. } = &mut launch.kind {
+                        *command = "smoke.py;true".into();
+                    }
+                    "command"
+                }
+                "baseline" => {
+                    std::fs::write(runtime.repo_dir.join("smoke.py"), "raise SystemExit(0)")
+                        .unwrap();
+                    "baseline"
+                }
+                "entry" => {
+                    std::fs::remove_file(runtime.repo_dir.join("smoke.py")).unwrap();
+                    "No such file"
+                }
+                "spawn" => {
+                    config.toolchain_executables.insert(
+                        "python3".into(),
+                        runtime
+                            .root
+                            .path()
+                            .join("missing-python")
+                            .display()
+                            .to_string(),
+                    );
+                    "No such file"
+                }
+                "environment" => {
+                    if let LaunchKind::Gate {
+                        required_environment,
+                        ..
+                    } = &mut launch.kind
+                    {
+                        *required_environment = "HOME=fixture-secret".into();
+                    }
+                    "HOME"
+                }
+                _ => unreachable!(),
+            };
+            let result = common::run_gate(&launch, &config, &directory);
+            assert!(
+                result.as_ref().map_or(true, |value| value.0 == Some(101)),
+                "{case}: {result:?}"
+            );
+            let stderr = std::fs::read_to_string(directory.join("stderr.log")).unwrap();
+            assert!(
+                stderr.contains(expected),
+                "{case} lost its failure reason: {stderr}"
+            );
+            assert!(
+                !stderr.contains("fixture-secret"),
+                "{case} logged an environment secret"
+            );
+        }
+    }
+
+    #[test]
+    fn c9_gate_runner_silent_process_failure_writes_exit_and_cwd() {
+        let (runtime, config, mut launch, directory) = fixture();
+        std::fs::write(
+            runtime.repo_dir.join("smoke.py"),
+            "import smoke_pkg\nraise SystemExit(101)\n",
+        )
+        .unwrap();
+        let git = thala_git::cli::GitCli::open(&runtime.repo_dir).unwrap();
+        let baseline = git.tracked_file_baseline(&runtime.repo_dir).unwrap();
+        launch.checkout_baseline_digest = Some(thala_domain::digest::Digest::of(&baseline));
+        thala_daemon::envelope_io::write_json_atomic(directory.join("baseline.json"), &baseline)
+            .unwrap();
+        let result = common::run_gate(&launch, &config, &directory).unwrap();
+        assert_eq!(result.0, Some(101));
+        let stderr = std::fs::read_to_string(directory.join("stderr.log")).unwrap();
+        assert!(
+            stderr.contains("101") && stderr.contains(&runtime.repo_dir.display().to_string()),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("fixture-secret"));
+    }
+}
+
 /// Root-mode fixtures write `baseline.json` as root, but the measurement that
 /// reads it runs as the Core UID (`run_as_uid(core_uid, core_gid)`). Apply the
 /// runtime-file contract the wrapper uses for its own outputs (owner root,
@@ -3122,6 +3275,7 @@ print(shm)
             .env("WP8_FAKE_HARNESS", env!("CARGO_BIN_EXE_thala-fake-harness"))
             .args([
                 script.to_str().unwrap(),
+                "DriverTests.test_c9_image_config_supplies_worktree_exec_python",
                 "DriverTests.test_wp4b_smoke_shims_deliver_scenario_and_preserve_argv",
             ])
             .output()

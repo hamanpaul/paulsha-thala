@@ -76,6 +76,7 @@ def main() -> int:
             "cargo": "/opt/rust/cargo/bin/cargo",
             "rustc": "/opt/rust/cargo/bin/rustc",
             "git": "/usr/bin/git",
+            "python3": "/usr/bin/python3",
             "node": "/opt/node/bin/node",
         },
         "deployment": "container",

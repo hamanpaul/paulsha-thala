@@ -15,6 +15,22 @@ SCRIPT = Path(__file__).with_name('wp4a1-deferred.sh').read_text()
 
 
 class DriverTests(unittest.TestCase):
+    def test_c9_image_config_supplies_worktree_exec_python(self):
+        repo = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / 'daemon.json'
+            subprocess.run(['python3', repo / 'docker/generate-default-config.py',
+                            repo / 'crates/thala-daemon/harness', output], check=True, capture_output=True)
+            config = json.loads(output.read_text())
+            python = config['toolchain_executables'].get('python3')
+            self.assertIsNotNone(python, 'WorktreeExec refuses the shipped config with exit 101')
+            self.assertTrue(Path(python).is_absolute())
+            result = subprocess.run([python, '-B', '-c', 'print("candidate gate executable")'],
+                                    env={'HOME': directory, 'PATH': '/usr/bin:/bin'},
+                                    capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), 'candidate gate executable')
+
     def test_f_img10_observes_ready_derivation_before_dispatch_creates_a_job(self):
         import sqlite3
         helper = 'ready_job_ref() {' + SCRIPT.split('ready_job_ref() {', 1)[1].split(

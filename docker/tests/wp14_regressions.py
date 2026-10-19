@@ -170,42 +170,6 @@ class EvidenceTests(unittest.TestCase):
         with self.assertRaises(AssertionError):
             self.finish_runtime(data).finish(job)
 
-    def test_runtime_base_mismatch_fails_before_building_derivative_images(self):
-        driver = load_driver()
-        runner = object.__new__(driver.Driver)
-        runner.release_tag, runner.test_tag = 'thala-ci-release', 'thala-ci-test'
-        runner.inspect_image = lambda tag, flavor: (tag, {})
-        left = dict(passwd='uid1', group='gid1', packages='packages1',
-                    opt_layout={'daemon.default.json': 'sha1',
-                                'node/bin/node': [0o755, 0, 0, ['file', 'sha-node']],
-                                'rust/cargo/bin/rustc': [0o755, 0, 0, ['file', 'sha-rustc']]},
-                    scripts='scripts1', entrypoint='init1')
-        right = copy.deepcopy(left)
-        runner.once = lambda image, *args, **kwargs: SimpleNamespace(
-            stdout=json.dumps(left if image == runner.release_tag else right))
-        with redirect_stdout(StringIO()) as output:
-            runner.verify_runtime_base()
-        self.assertIn('PASS runtime-base', output.getvalue())
-        for field in left:
-            right = {**left, field: 'different'}
-            with self.subTest(field=field), self.assertRaisesRegex(AssertionError, field):
-                runner.verify_runtime_base()
-        # Counter-examples: replacing rustc or node in ci-test must fail
-        for tool in ('rust/cargo/bin/rustc', 'node/bin/node'):
-            tampered = copy.deepcopy(left)
-            tampered['opt_layout'][tool] = [0o755, 0, 0, ['file', 'tampered-sha']]
-            with self.subTest(tampered_tool=tool), self.assertRaisesRegex(AssertionError, 'runtime-base mismatch'):
-                driver.check_runtime_base_proof(left, tampered)
-        for missing in ('node', 'rust'):
-            missing_tool = copy.deepcopy(left)
-            missing_tool['opt_layout'] = {k: v for k, v in missing_tool['opt_layout'].items()
-                                          if not k.startswith(missing + '/')}
-            with self.subTest(missing_toolchain=missing), self.assertRaisesRegex(AssertionError, f'missing {missing} toolchain'):
-                driver.check_runtime_base_proof(missing_tool, missing_tool)
-        right = {}
-        with self.assertRaisesRegex(AssertionError, 'incomplete runtime-base proof'):
-            runner.verify_runtime_base()
-
     def test_planning_must_be_adopted_once_before_fault_injection(self):
         driver = load_driver()
         job = dict(job_id='planning-job', claim_id='wp14-main', stage_id='planning',
@@ -519,6 +483,126 @@ else:
                 driver.confirm_retry(before, bad_after, bad_exit, bad_lease)
 
 
+class SourceBindingTests(unittest.TestCase):
+    def setUp(self):
+        self.work = tempfile.TemporaryDirectory(prefix='thala-wp14-source-')
+        self.addCleanup(self.work.cleanup)
+        self.root = Path(self.work.name)
+        self.env = dict(PATH=os.environ['PATH'], HOME=str(self.root),
+                        GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull)
+        self.driver = load_driver()
+        for args in (('init', '-q'), ('-c', 'user.name=Fixture', '-c',
+                                     'user.email=fixture@example.invalid',
+                                     'commit', '-q', '--allow-empty', '-m', 'fixture')):
+            self.driver.run(['git', '-C', self.root, *args], env=self.env)
+        self.tree = self.driver.run(['git', '-C', self.root, 'rev-parse', 'HEAD^{tree}'],
+                                    env=self.env).stdout.strip()
+        self.runner = object.__new__(self.driver.Driver)
+        self.runner.root, self.runner.env = self.root, self.env
+        self.runner.release_tag, self.runner.test_tag = 'thala-ci-release', 'thala-ci-test'
+        self.labels = {tag: {'org.opencontainers.image.revision': self.tree}
+                       for tag in (self.runner.release_tag, self.runner.test_tag)}
+        self.runner.inspect_image = lambda tag, flavor: (tag, self.labels[tag])
+        self.proof = dict(passwd='same', group='same', packages='same',
+                          opt_layout={key: [0o755, 0, 0, ['file', key]]
+                                      for key in ('node/bin/node', 'rust/bin/rustc')},
+                          scripts='same', entrypoint='same')
+        self.builds = {(tag, name): self.tree for tag in self.labels
+                       for name in ('thala-core', 'thala-daemon')}
+        self.calls = []
+
+        def once(image, *args, **kwargs):
+            self.calls.append((image, args))
+            value = (dict(source_tree=self.builds[image, Path(args[0]).name])
+                     if args[-1] == '--build-info' else self.proof)
+            return SimpleNamespace(stdout=json.dumps(value))
+        self.runner.once = once
+
+    def test_runtime_base_mismatch_fails_before_building_derivative_images(self):
+        driver, runner = self.driver, self.runner
+        left = dict(passwd='uid1', group='gid1', packages='packages1',
+                    opt_layout={'daemon.default.json': 'sha1',
+                                'node/bin/node': [0o755, 0, 0, ['file', 'sha-node']],
+                                'rust/cargo/bin/rustc': [0o755, 0, 0, ['file', 'sha-rustc']]},
+                    scripts='scripts1', entrypoint='init1')
+        right = copy.deepcopy(left)
+        runner.once = lambda image, *args, **kwargs: SimpleNamespace(
+            stdout=json.dumps(dict(source_tree=self.tree) if args[-1] == '--build-info'
+                              else left if image == runner.release_tag else right))
+        with redirect_stdout(StringIO()) as output:
+            runner.verify_runtime_base()
+        self.assertIn('PASS runtime-base', output.getvalue())
+        for field in left:
+            right = {**left, field: 'different'}
+            with self.subTest(field=field), self.assertRaisesRegex(AssertionError, field):
+                runner.verify_runtime_base()
+        # Counter-examples: replacing rustc or node in ci-test must fail
+        for tool in ('rust/cargo/bin/rustc', 'node/bin/node'):
+            tampered = copy.deepcopy(left)
+            tampered['opt_layout'][tool] = [0o755, 0, 0, ['file', 'tampered-sha']]
+            with self.subTest(tampered_tool=tool), self.assertRaisesRegex(AssertionError, 'runtime-base mismatch'):
+                driver.check_runtime_base_proof(left, tampered)
+        for missing in ('node', 'rust'):
+            missing_tool = copy.deepcopy(left)
+            missing_tool['opt_layout'] = {k: v for k, v in missing_tool['opt_layout'].items()
+                                          if not k.startswith(missing + '/')}
+            with self.subTest(missing_toolchain=missing), self.assertRaisesRegex(AssertionError, f'missing {missing} toolchain'):
+                driver.check_runtime_base_proof(missing_tool, missing_tool)
+        right = {}
+        with self.assertRaisesRegex(AssertionError, 'incomplete runtime-base proof'):
+            runner.verify_runtime_base()
+
+    def test_wp14_rejects_old_image_source_label_before_derivative_build(self):
+        for tag in self.labels:
+            with self.subTest(image=tag):
+                self.labels[tag]['org.opencontainers.image.revision'] = 'f' * 40
+                with self.assertRaisesRegex(AssertionError, 'source tree mismatch'):
+                    self.runner.verify_runtime_base()
+                self.labels[tag]['org.opencontainers.image.revision'] = self.tree
+
+    def test_wp14_rejects_dirty_worktree_before_inspecting_images(self):
+        (self.root / 'untracked-source.rs').write_text('// not the reviewed tree\n')
+        self.runner.inspect_image = lambda *_: self.fail('dirty source reached image inspection')
+        with self.assertRaisesRegex(AssertionError, 'clean worktree'):
+            self.runner.verify_runtime_base()
+        self.assertEqual(self.calls, [])
+
+    def test_wp14_rejects_mislabeled_shipping_binary_source(self):
+        for key in self.builds:
+            with self.subTest(image_binary=key):
+                self.builds[key] = 'e' * 40
+                with self.assertRaisesRegex(AssertionError, 'build-info source tree mismatch'):
+                    self.runner.verify_runtime_base()
+                self.builds[key] = self.tree
+
+    def test_wp14_test_compilation_uses_verified_source_tree(self):
+        with redirect_stdout(StringIO()):
+            self.runner.verify_runtime_base()
+        self.assertEqual(self.runner.source_tree, self.tree)
+        self.assertEqual({(image, Path(args[0]).name) for image, args in self.calls
+                          if args[-1] == '--build-info'}, set(self.builds))
+        # The compiler identity must still come from Git if labels are replaced
+        # after verification. Intercept Docker at its unavailable build boundary.
+        self.runner.labels = {'org.opencontainers.image.revision': 'f' * 40}
+        for name in ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml'):
+            (self.root / name).write_text('fixture input')
+        for name in ('crates', 'docs', 'scripts', 'docker'):
+            (self.root / name).mkdir()
+        self.runner.work = self.root / 'build'
+        self.runner.work.mkdir()
+        self.runner.prefix, self.runner.images = 'thala-wp14-source', []
+
+        def docker(*args, **kwargs):
+            if args[0] == 'build':
+                recipe = (self.runner.work / 'suite.Dockerfile').read_text()
+                self.assertIn('THALA_BUILD_SOURCE_TREE=' + self.tree + '\n', recipe)
+                self.assertNotIn('THALA_BUILD_SOURCE_TREE=' + 'f' * 40, recipe)
+                raise OSError('fixture build boundary')
+        self.runner.dock = docker
+        with self.assertRaisesRegex(OSError, 'fixture build boundary'):
+            self.runner.build_images()
+
+
 class C6Tests(unittest.TestCase):
     def observation(self):
         jobs = [dict(job_id=claim + '-job', claim_id=claim, stage_id=stage,
@@ -674,7 +758,9 @@ esac
         self.assertLess(trace.index('exec drain --reason upgrade --wait --timeout 120'),
                         next(i for i, value in enumerate(trace) if value.startswith('docker stop ')))
 
-    def test_s17c_10_image_upgrade_doctor_failure_preserves_drain(self):
+    def test_s17c_10_image_upgrade_doctor_failure_reports_errors_without_reopen(self):
+        # Gate persistence after real Healthy promotion is checked in wp14_upgrade.rs.
+        # This shell boundary test checks script sequencing and diagnostics only.
         result, trace = self.run_upgrade(fail_doctor=True)
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn('exec doctor --strict', trace)

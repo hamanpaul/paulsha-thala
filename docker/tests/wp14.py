@@ -33,7 +33,7 @@ LIVE = ('c4_1302_live_target_dir_inside_worktree_gives_build_id',
         'c4_1302_live_shared_target_dir_is_history_only',
         'c4_1302_live_ship_candidate_uses_temp_ref_integration_tree',
         'c4_1302_live_installed_binary_on_path_is_history_only')
-TEST_TARGETS = (*SUITES, 'harvest_1302', 'wp14_candidate', 'wp14_release', 'wp14_r7')
+TEST_TARGETS = (*SUITES, 'harvest_1302', 'wp14_candidate', 'wp14_release', 'wp14_r7', 'wp14_upgrade')
 # This existing UID fixture clones a Command without its stdout redirection;
 # its one libtest wrapper child therefore prints into the parent's stdout.
 # Keep an explicit invocation manifest, rather than accepting arbitrary summaries.
@@ -513,8 +513,25 @@ class Driver:
         return record['Id'], record['Config']['Labels']
 
     def verify_runtime_base(self):
+        # Match docker/build.sh: only a clean HEAD tree can identify these
+        # sources. Do not let an input image choose the identity of test code.
+        status = run(['git', '-C', self.root, 'status', '--porcelain',
+                      '--untracked-files=normal'], env=self.env).stdout
+        assert not status, 'WP14 requires a clean worktree; commit the reviewed changes before building images'
+        self.source_tree = run(['git', '-C', self.root, 'rev-parse', 'HEAD^{tree}'],
+                               env=self.env).stdout.strip()
+        assert re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', self.source_tree), self.source_tree
         self.release, self.labels = self.inspect_image(self.release_tag, 'ci-release')
-        self.test, _ = self.inspect_image(self.test_tag, 'ci-test')
+        self.test, test_labels = self.inspect_image(self.test_tag, 'ci-test')
+        for image, labels in ((self.release, self.labels), (self.test, test_labels)):
+            assert labels.get('org.opencontainers.image.revision') == self.source_tree, (
+                'image source tree mismatch', image, self.source_tree, labels)
+        for image in (self.release, self.test):
+            for binary in ('thala-core', 'thala-daemon'):
+                info = json.loads(self.once(image, '/opt/thala/bin/' + binary, '--build-info').stdout)
+                assert info.get('source_tree') == self.source_tree, (
+                    'build-info source tree mismatch', image, binary, self.source_tree, info)
+        print('PASS input images and shipping binaries source_tree=' + self.source_tree, flush=True)
         # Equivalent-content proof on the pinned input images, before derivatives
         # add M3 accounts or replace executables. builtin-release contains the
         # deliberately different release/test-support manifests, not base files.
@@ -589,7 +606,7 @@ print(json.dumps(dict(
             else:
                 shutil.copy2(source, context / name)
         cargo_args = ' '.join('--test ' + name for name in TEST_TARGETS)
-        source_tree = self.labels['org.opencontainers.image.revision']
+        source_tree = self.source_tree
         assert re.fullmatch('[0-9a-f]{40}|[0-9a-f]{64}', source_tree), source_tree
         suite_file = self.work / 'suite.Dockerfile'
         suite_file.write_text(f'''FROM {base_tag} AS build
@@ -1308,6 +1325,8 @@ def host(release, test):
         driver.build_images()
         driver.execute_case('F-REL1-root-regression', lambda: driver.suite_case(
             'wp14_release', 'root', image=driver.m3_suite), image=driver.m3_suite, flavor='ci-test')
+        driver.execute_case('F-DR4-doctor-failure-regression', lambda: driver.suite_case(
+            'wp14_upgrade', image=driver.m3_suite), image=driver.m3_suite, flavor='ci-test')
         for selection in ('ordinary', 'root'):
             driver.execute_case('WP14-r7-' + selection, lambda selection=selection: driver.suite_case(
                 'wp14_r7', selection, image=driver.m3_suite), image=driver.m3_suite, flavor='ci-test')

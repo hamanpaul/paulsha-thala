@@ -15,6 +15,26 @@ SCRIPT = Path(__file__).with_name('wp4a1-deferred.sh').read_text()
 
 
 class DriverTests(unittest.TestCase):
+    def test_wp8_counts_summary_without_accepting_missing_failed_or_ignored_tests(self):
+        script = Path(__file__).with_name('wp8.sh').read_text()
+        check = script.split('\n    cat /tmp/wp8.log\n', 1)[1].split("\n  '\n", 1)[0]
+        diagnostics = ''.join(f'test m4_wp8::fixture_{n} ... diagnostic interleaved\nok\n'
+                              for n in range(21))
+        for summary, accepted in [
+                ('test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out;', True),
+                ('test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out;', False),
+                ('test result: FAILED. 20 passed; 1 failed; 0 ignored; 0 measured; 9 filtered out;', False),
+                ('test result: ok. 20 passed; 0 failed; 1 ignored; 0 measured; 9 filtered out;', False),
+                ('test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out;\n'
+                 'test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out;', False),
+                ('', False)]:
+            with self.subTest(summary=summary), tempfile.TemporaryDirectory() as directory:
+                log = Path(directory) / 'wp8.log'
+                log.write_text(diagnostics + '\n' + summary + '\n')
+                result = subprocess.run(['bash', '-ec', 'expected=21\n' + check.replace('/tmp/wp8.log', str(log))],
+                                        text=True, capture_output=True, timeout=2)
+                self.assertEqual(result.returncode == 0, accepted, result.stdout + result.stderr)
+
     def test_f_init2_daemon_pid_excludes_wrappers_and_orphaned_measurements(self):
         helper = 'daemon_pid() {' + SCRIPT.split('daemon_pid() {', 1)[1].split(
             '\nprocess_snapshot()', 1)[0]

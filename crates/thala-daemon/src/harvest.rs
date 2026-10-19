@@ -284,11 +284,11 @@ fn harvest_job(
     let (settle, release) = settlement_entries(connection, job)?;
     // Core must never traverse job HOME (0700, owned by a different UID).
     // Optional telemetry errors must not hold terminal collection or settlement hostage.
-    let stdout = compact_job_events(&runtime_dir.join("stdout.log"), runtime.launched_unix)
-        .unwrap_or_else(|error| {
-            eprintln!("job usage 觀測無法讀取：{error}");
-            Vec::new()
-        });
+    let (stdout, stdout_error) =
+        match compact_job_events(&runtime_dir.join("stdout.log"), runtime.launched_unix) {
+            Ok(stdout) => (stdout, None),
+            Err(error) => (Vec::new(), Some(error)),
+        };
     let usage = usage_from_stdout(
         &job.agent_model.harness,
         &job.r#ref,
@@ -336,6 +336,21 @@ fn harvest_job(
         || crate::crash_point::crash_point(crate::crash_point::CrashPoint::CoreHarvestBeforeCommit),
     )
     .map_err(store_error)?;
+    // Only the successful collector diagnoses an optional read failure. Retried transactions
+    // cannot repeat it, and Core's existing log keeps diagnostics out of libtest's result lines.
+    if let Some(error) = stdout_error {
+        let _ = (|| -> io::Result<()> {
+            use std::io::Write;
+            let path = Path::new(&config.paths.state_dir).join("core.log");
+            crate::retention::rotate_log_file(&path, config.log_file_max_bytes)?;
+            let mut log = crate::envelope_io::append_log(path)?;
+            writeln!(
+                log,
+                "job usage 觀測無法讀取：{}@{}: {error}",
+                job.r#ref.job, job.r#ref.attempt
+            )
+        })();
+    }
     crate::cred_grant::revoke(connection, config, &job.r#ref)?;
     if let Some(plan) = planner_plan {
         if let Err(error) = adopt_planner_plan(connection, &facts, plan, git) {
@@ -3929,5 +3944,22 @@ mod tests {
     #[cfg(unix)]
     mod wp7_collection {
         include!("../tests/common/m4_wp7.rs");
+
+        #[test]
+        fn s11_6_unreadable_stdout_is_diagnosed_once_without_blocking_harvest() {
+            let (root, connection, config, job, _) = fixture("codex");
+            let stdout = root.path().join("job-wp7-collect@1/stdout.log");
+            fs::create_dir(&stdout).unwrap();
+            collect(&connection, &config, &job, 3000);
+            let path = root.path().join("core.log");
+            let diagnostic =
+                fs::read_to_string(&path).expect("Core records the actual read failure");
+            assert_eq!(diagnostic.matches("job usage 觀測無法讀取").count(), 1);
+            assert!(diagnostic.contains("wp7-collect@1"));
+            let git = thala_git::cli::GitCli::open(root.path()).unwrap();
+            let port = crate::platform::unix::process_tree_port(BTreeMap::new());
+            harvest_ready_jobs(&connection, &config, "wp7-runtime", &git, &port, 3001).unwrap();
+            assert_eq!(fs::read_to_string(path).unwrap(), diagnostic);
+        }
     }
 }

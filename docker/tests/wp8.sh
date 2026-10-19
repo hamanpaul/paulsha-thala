@@ -64,9 +64,17 @@ PY
       exit 1
     }
     cat /tmp/wp8.log
-    actual=$(grep -c "^test m4_wp8::.* \.\.\. ok$" /tmp/wp8.log)
-    [[ "$actual" == "$expected" ]]
-    echo "WP8 ci-release root fixtures: $actual/$expected"
+    WP8_EXPECTED="$expected" python3 - /tmp/wp8.log <<"PY_RESULTS"
+import os, pathlib, re, sys
+expected = int(os.environ["WP8_EXPECTED"])
+summaries = re.findall(
+    r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; \d+ filtered out;",
+    pathlib.Path(sys.argv[1]).read_text(), re.MULTILINE)
+assert len(summaries) == 1, f"WP8 expected one libtest summary, got {summaries}"
+status, passed, failed, ignored, measured = summaries[0]
+assert status == "ok" and (int(passed), int(failed), int(ignored), int(measured)) == (expected, 0, 0, 0), summaries[0]
+print(f"WP8 ci-release root fixtures: {passed}/{expected}")
+PY_RESULTS
   '
 
 # Ordinary Linux fixtures execute grants -> wrapper -> fake harness, with actual argv/env

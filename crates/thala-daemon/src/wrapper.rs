@@ -105,6 +105,10 @@ pub fn run_wrapper(
     let stderr_path = runtime_dir.join("stderr.log");
     let mut stdout_log = crate::envelope_io::append_log(&stdout_path)?;
     let mut stderr_log = crate::envelope_io::append_log(&stderr_path)?;
+    // open(0640) is filtered by the inherited umask (0077 in the container).
+    // Apply the runtime contract explicitly before handing writable fds to the job.
+    set_runtime_permissions(&stdout_path, runtime_dir, &launch, config)?;
+    set_runtime_permissions(&stderr_path, runtime_dir, &launch, config)?;
     let (worktree_fresh_at_launch, launch_measurement_diagnostic) =
         measure_worktree_fresh_at_launch(&launch, config);
     if let Some(diagnostic) = launch_measurement_diagnostic {

@@ -2079,6 +2079,70 @@ print(shm)
         builder_roundtrip("spawn-fail");
     }
 
+    fn builder_claim_facts(
+        claim: &str,
+        head: &thala_domain::ids::CommitId,
+    ) -> thala_domain::facts::ClaimFacts {
+        let mut facts = thala_testkit::builders::ClaimFactsBuilder::new(claim).build();
+        facts
+            .gate_sources
+            .values_mut()
+            .for_each(|source| *source = head.clone());
+        facts
+    }
+
+    #[test]
+    fn x2_builder_roundtrip_adopted_plan_has_live_gate_sources() {
+        use thala_domain::gate::GateRecord;
+        use thala_domain::ids::Seq;
+        use thala_domain::ports::GitHistoryPort;
+        use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
+
+        let runtime = common::TestRuntime::new().unwrap();
+        let git = thala_git::cli::GitCli::open(&runtime.repo_dir).unwrap();
+        let head = git.head_commit(&runtime.repo_dir).unwrap().unwrap();
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let first = builder_claim_facts("wp8-builder", &head);
+        thala_testkit::builders::write_claim_facts_fixture(&connection, &first).unwrap();
+        // Both claims share the gate table. The first must remain valid while Core
+        // collects it, or it can enqueue a Planner before the next Builder launch.
+        for claim in ["wp8-builder", "wp8-next"] {
+            let mut facts = builder_claim_facts(claim, &head);
+            // Re-inserting an identical gate does not replace its immutable source.
+            // Checking only the next claim's in-memory head would hide stale T0 rows.
+            for gate in &facts.gates {
+                thala_store::write::insert_gate(
+                    &connection,
+                    &GateRecord {
+                        gate: gate.clone(),
+                        source_commit: facts.gate_sources[&gate.identity()].clone(),
+                        content_digest: thala_domain::digest::Digest::of(gate),
+                        created_seq: Seq(100),
+                    },
+                )
+                .unwrap();
+            }
+            facts.gate_sources = thala_store::facts::load_claim_facts(&connection, &first.claim.id)
+                .unwrap()
+                .gate_sources;
+            let SnapshotBody::SkillList(skills) = &facts.snapshots[&SnapshotKind::SkillList].body
+            else {
+                panic!("fixture skill list missing");
+            };
+            let result = thala_domain::plan::validate_plan_against_gates(
+                facts.plan.as_ref().unwrap(),
+                None,
+                &facts.gates,
+                &facts.gate_sources,
+                &|source| git.contains(&facts.claim.repo, &facts.claim.target_branch, source),
+                skills,
+                &facts.spec,
+                &facts.workflow,
+            );
+            assert!(result.is_ok(), "{claim}: {result:?}");
+        }
+    }
+
     fn builder_roundtrip(
         case: &str,
     ) -> (
@@ -2089,7 +2153,9 @@ print(shm)
     ) {
         use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
         let (runtime, mut config, connection) = setup();
-        let mut facts = thala_testkit::builders::ClaimFactsBuilder::new("wp8-builder").build();
+        let git = thala_git::cli::GitCli::open(&runtime.repo_dir).unwrap();
+        let head = git.head_commit(&runtime.repo_dir).unwrap().unwrap();
+        let mut facts = builder_claim_facts("wp8-builder", &head);
         let model = facts
             .authorization
             .allowed_agent_models
@@ -2140,8 +2206,6 @@ print(shm)
         config
             .inherited_env
             .insert("THALA_FAKE_AS".into(), "codex".into());
-        let git = thala_git::cli::GitCli::open(&runtime.repo_dir).unwrap();
-        let head = git.head_commit(&runtime.repo_dir).unwrap().unwrap();
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -2399,14 +2463,14 @@ print(shm)
             assert!(!collected, "harvest passed live leased UID");
             let count: i64 = connection
                 .query_row(
-                    "SELECT count(*) FROM jobs WHERE stage_id=?1 AND claim_id=?2",
-                    rusqlite::params![job.stage.as_ref(), job.claim.as_ref()],
+                    "SELECT count(*) FROM jobs WHERE claim_id=?1",
+                    [job.claim.as_ref()],
                     |row| row.get(0),
                 )
                 .unwrap();
             assert_eq!(
                 count, 1,
-                "next attempt appeared while escaped UID was alive"
+                "a new job appeared while escaped UID was alive (including an invalid-plan Planner)"
             );
             config.straggler_grace_secs = 0;
             let deadline = Instant::now() + Duration::from_secs(10);
@@ -2446,14 +2510,7 @@ print(shm)
             config
                 .uid_pools
                 .insert(UidPoolKind::Builder, vec![(24100, 24100)]);
-            let mut next_facts =
-                thala_testkit::builders::ClaimFactsBuilder::new("wp8-next").build();
-            // Keep the adopted plan valid against this fixture repo so Core's next Ready job is
-            // the Builder stage, rather than the Planner stage for stale gate sources.
-            next_facts
-                .gate_sources
-                .values_mut()
-                .for_each(|source| *source = head.clone());
+            let mut next_facts = builder_claim_facts("wp8-next", &head);
             let next_discovery = DiscoveryRecord {
                 harness: HarnessKind::Codex,
                 cli_present: true,
@@ -2504,9 +2561,9 @@ print(shm)
             assert_eq!(next_wrappers.len(), 1, "{doctor:?}");
             let leases = thala_store::facts::load_uid_leases(&connection, false).unwrap();
             assert!(
-                leases
-                    .iter()
-                    .any(|lease| lease.job != job.r#ref && lease.uid == 24100),
+                leases.iter().any(|lease| lease.job == next.r#ref
+                    && lease.pool == UidPoolKind::Builder
+                    && lease.uid == 24100),
                 "leases={:?}; next_wrappers.len()={}; next job stage/persona={:?}",
                 leases
                     .iter()

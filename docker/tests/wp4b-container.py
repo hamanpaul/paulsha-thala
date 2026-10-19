@@ -105,6 +105,31 @@ class Acceptance:
     def gates(self):
         return self.db('SELECT reason, origin FROM dispatch_gates WHERE closed_seq IS NULL ORDER BY reason')
 
+    def claim_diagnostics(self, claim):
+        # Preserve the original failure even if part of the diagnostic is unavailable.
+        claim_literal = "'" + claim.replace("'", "''") + "'"
+        for table in ('claims', 'plans', 'derived_views', 'jobs', 'job_results', 'launch_refusals'):
+            try:
+                if table in ('job_results', 'launch_refusals'):
+                    query = (f'SELECT * FROM {table} WHERE job_id IN '
+                             f'(SELECT job_id FROM jobs WHERE claim_id={claim_literal})')
+                else:
+                    query = f'SELECT * FROM {table} WHERE claim_id={claim_literal}'
+                print(table, self.db(query), file=sys.stderr)
+            except Exception as error:
+                print(table, error, file=sys.stderr)
+        try:
+            print('dispatch_gates', self.gates(), file=sys.stderr)
+            print(self.py('import pathlib\nr=pathlib.Path("/claim/runtime")\n'
+                          'for p in sorted(r.glob("job-*/*")):\n'
+                          ' if p.name in ("stderr.log","wrapper.stderr.log","terminal.json"):\n'
+                          '  try:\n'
+                          '   with p.open("rb") as f:\n'
+                          '    f.seek(0,2);f.seek(max(0,f.tell()-8192));print(p,f.read().decode(errors="replace"))\n'
+                          '  except OSError as e: print(p,e)\n'), file=sys.stderr)
+        except Exception as error:
+            print('runtime diagnostics', error, file=sys.stderr)
+
     def snapshot_volumes(self):
         return sorted(self.docker('volume', 'ls', '-q').stdout.splitlines())
 
@@ -399,12 +424,19 @@ class Acceptance:
         path, cfg = self.config()
         cfg.update(repo_id='installer-smoke', tick_interval_ms=100, discovery_interval_secs=1,
                    credential_poll_secs=1, skill_scan_interval_secs=1, retention_secs=0)
-        cfg['paths']['skills_root'] = '/claim/wp4b/skills'
+        # A daemon reload preserves the running Core and its original /skills/current
+        # setting. Publish an empty completed generation at that stable bind instead
+        # of changing only the new daemon's config after F-INIT6 removed its generation.
+        skills = self.host / 'skills'
+        generation = skills / 'gen-smoke'
+        generation.mkdir(exist_ok=True)
+        (generation / '.complete').write_text('ok\n')
+        (skills / 'current').unlink(missing_ok=True)
+        (skills / 'current').symlink_to(generation.name)
         for harness in ('codex', 'claude', 'agy'):
             cfg['harness_executables'][harness] = '/claim/wp4b/' + harness
         path.write_text(json.dumps(cfg))
         self.py('import pathlib,json,os\nr=pathlib.Path("/claim/wp4b");r.mkdir(exist_ok=True);r.chmod(0o755)\n'
-                '(r/"skills").mkdir(exist_ok=True);(r/"skills").chmod(0o755)\n'
                 '(r/"fake").mkdir(exist_ok=True);(r/"fake").chmod(0o1777)\n'
                 '(r/"fake/sequence").write_text("0");(r/"fake/sequence").chmod(0o666)\n'
                 '(r/"scenario.json").write_text(' + repr(json.dumps(scenario)) + ');(r/"scenario.json").chmod(0o444)\n'
@@ -439,7 +471,11 @@ class Acceptance:
                         self.cli('decide', '--claim', 'smoke-fixed', '--question', str(index), '--answer', '/tmp/approve.json')
                         approved = True
             return False
-        eventually(done, timeout=180)
+        try:
+            eventually(done, timeout=180)
+        except Exception:
+            self.claim_diagnostics('smoke-fixed')
+            raise
         assert approved, 'the normal final approval authority must be exercised'
         assert ['intake_closed', 'installer'] in self.gates() or any(row[0] == 'intake_closed' for row in self.gates())
         assert self.db("SELECT count(*) FROM claims") == [[1]]

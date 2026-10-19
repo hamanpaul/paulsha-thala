@@ -481,6 +481,9 @@ try:
     db = sqlite3.connect('file:/state/state.db?mode=ro', uri=True, timeout=5)
     db.row_factory = sqlite3.Row
     queries = {
+        'claims': 'SELECT * FROM claims ORDER BY created_seq',
+        'plans': 'SELECT * FROM plans ORDER BY created_seq',
+        'derived_views': 'SELECT * FROM derived_views',
         'jobs': 'SELECT job_id,attempt,claim_id,stage_id,persona,state,is_current,terminal_collected,launch_pending_seq,pid,process_start_time,runtime_instance_id FROM jobs ORDER BY created_seq',
         'uid_leases': 'SELECT * FROM uid_leases ORDER BY leased_seq',
         'process_tree_exits': 'SELECT * FROM process_tree_exits',
@@ -499,6 +502,14 @@ try:
         root = runtime_root / f'job-{row["job_id"]}@{row["attempt"]}'
         print(str(root) + ': ' + json.dumps({name: (root / name).is_file()
               for name in ('launch.json', 'runtime.json', 'terminal.json')}))
+        for name in ('wrapper.stderr.log', 'stderr.log'):
+            try:
+                with (root / name).open('rb') as stream:
+                    stream.seek(0, 2)
+                    stream.seek(max(0, stream.tell() - 8192))
+                    print(f'{root / name}: {stream.read().decode(errors="replace")}')
+            except OSError as error:
+                print(f'{root / name}: {error}')
 except (OSError, ValueError, sqlite3.Error) as error:
     print(f'runtime diagnostics: {error}')
 doctor = pathlib.Path('/state/daemon-doctor.json')

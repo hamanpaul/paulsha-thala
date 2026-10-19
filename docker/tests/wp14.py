@@ -1,0 +1,967 @@
+#!/usr/bin/env python3
+"""WP14a fake container acceptance; no result seeding or production credentials.
+
+host: pins both input images, builds test-only derivatives, drives real
+Docker/CLI transitions and prints every failure before removing owned resources.
+inside: prepares temporary input, observes SQLite read-only, and runs image tests.
+No Docker executable/socket is installed or mounted inside a container.
+"""
+
+import collections
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+CORE = 23003
+CONFIG = '/etc/thala/daemon.json'
+FIXTURE = Path('/claim/wp14')
+SUITES = ('c5', 'c6', 'c8', 'lifecycle', 'uid', 'uid_daemon', 'trust',
+          'skills', 'monitor', 'worktree')
+LIVE = ('c4_1302_live_target_dir_inside_worktree_gives_build_id',
+        'c4_1302_live_shared_target_dir_is_history_only',
+        'c4_1302_live_ship_candidate_uses_temp_ref_integration_tree',
+        'c4_1302_live_installed_binary_on_path_is_history_only')
+TEST_TARGETS = (*SUITES, 'harvest_1302', 'wp14_candidate')
+FIXTURES = {
+    'F-C8B1': 'c8_b_container_daemon_sigkill_instance_pid_generation_unchanged',
+    'F-C8A1': 'c8_a_container_core_kill_reattaches_same_generation',
+    'F-C8C1': 'c8_c_container_recreate_new_instance_attempt_after_confirmed_absent',
+    'F-C8C2': 'c8_c_finished_before_stop_collected_not_retried',
+    'F-DR4': 's17c_10_image_upgrade_full_flow',
+    'F-CT6': 'c4_1302_container_parity_candidate_binary_executed',
+    'F-REL1': 'c8_d_container_hot_switch_running_job_same_generation',
+    'F-C6S3': 'c6_subset_executor_config_corruption_in_container',
+    'F-C6S5': 'c6_subset_timeout_classified_in_container',
+    'F-X1a': 'c5_container_suite_fake_harness',
+}
+
+
+def run(args, *, env=None, timeout=120, check=True, **kwargs):
+    result = subprocess.run([str(arg) for arg in args], env=env, timeout=timeout,
+                            text=True, capture_output=True, **kwargs)
+    if check and result.returncode:
+        raise AssertionError(f'command failed ({result.returncode}): {shlex.join(map(str, args))}'
+                             f'\n{result.stdout}\n{result.stderr}')
+    return result
+
+
+def wait_for(description, probe, timeout=120):
+    deadline = time.monotonic() + timeout
+    while True:
+        value = probe()
+        if value:
+            return value
+        assert time.monotonic() < deadline, f'timed out: {description}'
+        time.sleep(0.1)
+
+
+def check_libtest(expected, output):
+    """Fail closed on filtering, ignored bodies, duplicate/missing test results."""
+    assert expected and len(expected) == len(set(expected)), expected
+    summaries = re.findall(
+        r'^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; '
+        r'(\d+) measured; (\d+) filtered out;', output, re.MULTILINE)
+    assert len(summaries) == 1, ('missing/duplicate libtest summary', summaries)
+    status, passed, failed, ignored, measured, filtered = summaries[0]
+    assert status == 'ok' and (int(passed), int(failed), int(ignored), int(measured)) == (
+        len(expected), 0, 0, 0), summaries[0]
+    observed = re.findall(r'^test (\S+) \.\.\. ok$', output, re.MULTILINE)
+    assert collections.Counter(observed) == collections.Counter(expected), (
+        'test body missing or substituted', expected, observed, filtered)
+
+
+def same_job(before, after):
+    for key in ('job_id', 'attempt', 'generation', 'runtime_instance_id',
+                'pid', 'process_start_time', 'nonce'):
+        assert before[key] == after[key], (key, before, after)
+
+
+def confirm_retry(before, after, exit_row, lease):
+    assert before['runtime_instance_id'] != after['runtime_instance_id'], (before, after)
+    assert before['job_id'] == after['job_id'] and after['attempt'] == before['attempt'] + 1
+    assert exit_row['reason'] == 'runtime_instance_changed', exit_row
+    # Other UIDs in the pool may be leased before old-directory cleanup finishes;
+    # the required boundary is confirmed absence and UID zero before retry.
+    cleared = lease['processes_cleared_seq']
+    assert cleared is not None and cleared < after['created_seq'], (lease, after)
+    assert exit_row['observed_seq'] < after['created_seq'], (exit_row, after)
+
+
+def write_json(path, value, mode=0o644):
+    path = Path(path)
+    path.write_text(json.dumps(value, sort_keys=True, indent=2) + '\n')
+    path.chmod(mode)
+
+
+def core(*args, check=True):
+    return run(args, check=check, user=CORE, group=CORE, extra_groups=[], env={
+        'PATH': '/opt/harness/bin:/opt/node/bin:/opt/rust/cargo/bin:/opt/thala/bin:/usr/bin:/bin',
+        'HOME': str(FIXTURE / 'home'), 'LANG': 'C.UTF-8', 'THALA_CONFIG': CONFIG,
+        'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': '/dev/null',
+        'RUSTUP_HOME': '/opt/rust/rustup',
+    })
+
+
+def inside_c6_inputs(repo, control):
+    """Three simultaneous claims; B's local gate/C's Claude review outlive A's fault."""
+    source = Path('/wp14/source/docker/tests/fixtures')
+    gates = repo / '.thala/gates'
+    gates.mkdir(parents=True)
+    for name in ('unit', 'integration'):
+        shutil.copy2(source / ('wp9-gate-' + name + '.json'), gates / (name + '.json'))
+    (repo / 'wp9_candidate.py').write_text("EXPECTED = 'WP9 candidate'\n")
+    (repo / 'gate.py').write_text(
+        "from pathlib import Path\nimport time, wp9_candidate\n"
+        "deadline = time.monotonic() + 120\n"
+        "while not Path('/claim/wp14/control/c6-release').exists():\n"
+        " assert time.monotonic() < deadline, 'C6 fixture release timed out'\n"
+        " time.sleep(.02)\n"
+        "assert Path('wp9-output.txt').read_text().strip() == wp9_candidate.EXPECTED\n")
+    for short in ('b', 'c'):
+        claim = 'wp14-' + short
+        submit = json.loads((source / 'wp9-submit.json').read_text())
+        submit['claim'] = claim
+        submit['spec']['id'] = 'spec-' + claim
+        submit['spec']['goal'] = 'WP14_' + short.upper() + ' independent execution'
+        submit['authorization']['max_concurrent_jobs_per_subscription'] = 4
+        submit['authorization']['independence'] = 'none'
+        submit['budget']['id'] = 'budget-' + claim
+        submit['budget']['owner']['claim'] = claim
+        write_json(FIXTURE / (short + '-submit.json'), submit)
+        plan = json.loads((source / 'wp9-plan.json').read_text())
+        plan['claim'], plan['id'] = claim, 'plan-' + claim
+        sequence = control / ('sequence-' + short)
+        sequence.write_text('0')
+        sequence.chmod(0o666)
+        write_json(FIXTURE / (short + '-scenario.json'), {
+            'harness_from_executable': True, 'paid_call': False,
+            'model': 'gpt-6-luna', 'codex_rollout_models': ['gpt-6-luna'],
+            'codex_thread_id': claim, 'claude_assistant_identity': True,
+            'launch_sequence_state': str(sequence),
+            'launch_sequence': [
+                {'status': 'success', 'payload': plan},
+                {'status': 'success', 'payload': {}, 'write_file': 'wp9-output.txt',
+                 'write_content': 'WP9 candidate\n',
+                 'git_actions': [['add', 'wp9-output.txt'], ['commit', '-m', 'C6 candidate']]},
+                {'status': 'success', 'model': 'claude-haiku-5-5', 'payload': {'findings': []},
+                 'write_file': None, 'git_actions': [],
+                 'wait_for_release_file': str(control / 'c6-release'), 'wait_timeout_ms': 120000},
+            ],
+        })
+    for path in repo.rglob('*'):
+        if '.git' not in path.parts:
+            os.chown(path, CORE, CORE)
+    Path('/etc/thala/wp14-select.py').write_text(
+        'import os, sys\n'
+        'body = sys.stdin.buffer.read()\n'
+        'for short in ("b", "c"):\n'
+        ' if ("WP14_" + short.upper()).encode() in body:\n'
+        '  os.environ["THALA_FAKE_SCENARIO"] = "/claim/wp14/" + short + "-scenario.json"\n'
+        '  break\n'
+        'os.execv("/opt/harness/bin/" + sys.argv[1], [sys.argv[1], *sys.argv[2:]])\n')
+
+
+def inside_prepare(case):
+    """Only input files and Core --init; jobs/results/evidence are never inserted."""
+    for name in ('thala-init', 'thala-daemon', 'thala-core', 'thala'):
+        assert json.loads(run(['/opt/thala/bin/' + name, '--build-info']).stdout)[
+            'build_flavor'] == 'release', name
+    FIXTURE.mkdir(mode=0o755)
+    os.chown(FIXTURE, CORE, CORE)
+    home = FIXTURE / 'home'
+    home.mkdir(mode=0o700)
+    os.chown(home, CORE, CORE)
+    control = FIXTURE / 'control'
+    control.mkdir(mode=0o1777)
+    control.chmod(0o1777)
+    for name in ('paid', 'exec'):
+        (control / name).write_text('0')
+        (control / name).chmod(0o666)
+    skills = Path('/skills/gen-0')
+    skills.mkdir()
+    (skills / '.complete').touch()
+    skills_owner = Path('/skills').stat().st_uid
+    os.chown(skills, skills_owner, skills_owner)
+    os.chown(skills / '.complete', skills_owner, skills_owner)
+    Path('/skills/current').symlink_to('gen-0')
+    config = json.loads(Path('/opt/thala/daemon.default.json').read_text())
+    config.update(repo_id='repo', tick_interval_ms=100, retention_secs=3600,
+                  kill_grace_secs=1, straggler_grace_secs=2)
+    # Test timeouts do not alter result classification or retry expectations.
+    config['job_timeout_secs'] = dict(planner=180, builder=180, reviewer=180)
+    if case == 'F-C6S5':
+        config['job_timeout_secs']['planner'] = 1
+    for name in ('codex', 'claude'):
+        # Discovery uses the image's default free scenario. Only launch loads
+        # controls, after the production environment whitelist has run.
+        shim = Path('/etc/thala') / ('wp14-' + name)
+        condition = '[ "${1-}" = exec ]' if name == 'codex' else '[ "${1-}" = -p ]'
+        shim.write_text('#!/bin/sh\nset -eu\nunset THALA_FAKE_SCENARIO\n'
+                        f'if {condition}; then\n'
+                        f' export THALA_FAKE_SCENARIO={FIXTURE}/{name}.json\n'
+                        f' export THALA_FAKE_PAID_COUNT={control}/paid\n'
+                        f' export THALA_FAKE_EXEC_COUNT={control}/exec\n'
+                        ' printf "WP14 before stdout\\n"\n'
+                        ' printf "WP14 before stderr\\n" >&2\n'
+                        f' if [ -f /etc/thala/wp14-select.py ]; then exec python3 /etc/thala/wp14-select.py {name} "$@"; fi\nfi\n'
+                        f'exec /opt/harness/bin/{name} "$@"\n')
+        shim.chmod(0o555)
+        config['harness_executables'][name] = str(shim)
+        config['inherited_env']['THALA_' + name.upper() + '_BIN'] = str(shim)
+    write_json(CONFIG, config)
+    credentials = Path('/run/thala-cred-src')
+    credential_owner = credentials.stat().st_uid
+    container_uids = {int(line.split(':')[2]) for line in Path('/etc/passwd').read_text().splitlines()}
+    file_owner = credential_owner if credential_owner not in container_uids else 65530
+    assert file_owner not in container_uids, 'fake credential owner must be absent from image'
+    credentials.chmod(0o700)
+    for relative in ('codex/auth.json', 'claude/.credentials.json'):
+        target = credentials / relative
+        target.parent.mkdir(mode=0o700, exist_ok=True)
+        write_json(target, {'fixture': 'wp14-fake-only'}, 0o600)
+        os.chown(target.parent, credential_owner, credential_owner)
+        os.chown(target, file_owner, file_owner)
+    repo = Path('/git/repo')
+    repo.mkdir(mode=0o755)
+    os.chown(repo, CORE, CORE)
+    core('/usr/bin/git', '-C', repo, 'init', '-q', '-b', 'main')
+    core('/usr/bin/git', '-C', repo, 'config', 'user.name', 'Thala fixture')
+    core('/usr/bin/git', '-C', repo, 'config', 'user.email', 'fixture@example.invalid')
+    (repo / 'input.txt').write_text('WP14 temporary fixture\n')
+    os.chown(repo / 'input.txt', CORE, CORE)
+    if case in ('F-C6S3', 'F-C6S5'):
+        inside_c6_inputs(repo, control)
+    core('/usr/bin/git', '-C', repo, 'add', '.')
+    core('/usr/bin/git', '-C', repo, 'commit', '-q', '-m', 'WP14 fixture input')
+    for name in ('worktrees', 'logs'):
+        path = repo / '.git' / name
+        path.mkdir(exist_ok=True)
+        os.chown(path, CORE, CORE)
+    source = Path('/wp14/source/docker/tests/fixtures/wp4a1-init2-submit.json')
+    submit = json.loads(source.read_text())
+    submit['claim'] = 'wp14-main'
+    submit['spec']['id'] = 'spec-wp14-main'
+    submit['authorization']['retry_limit'] = 2
+    if case in ('F-C6S3', 'F-C6S5'):
+        submit['authorization']['max_concurrent_jobs_global'] = 8
+        submit['authorization']['max_concurrent_jobs_per_subscription'] = 4
+    if case == 'F-C6S5':
+        submit['authorization']['retry_limit'] = 1
+    submit['budget']['id'] = 'budget-wp14-main'
+    submit['budget']['owner']['claim'] = 'wp14-main'
+    # A planner result is deliberately not a valid plan: it remains collected
+    # history without creating unrelated build jobs after the lifecycle probe.
+    scenario = dict(paid_call=False, model='gpt-6-luna', codex_rollout_models=['gpt-6-luna'],
+                    codex_thread_id='wp14-main', status='success', payload={},
+                    stdout='WP14 stdout complete\n', stderr='WP14 stderr complete\n',
+                    wait_for_release_file=str(control / 'release'), wait_timeout_ms=180000)
+    if case == 'F-C6S3':
+        scenario.update(stderr='config invalid', exit_code=101)
+    if case == 'F-C6S5':
+        scenario.pop('wait_for_release_file')
+        scenario['sleep_ms'] = 3000
+    write_json(FIXTURE / 'submit.json', submit)
+    write_json(FIXTURE / 'codex.json', scenario)
+    write_json(FIXTURE / 'claude.json', dict(paid_call=False, model='claude-haiku-5-5',
+                                          claude_assistant_identity=True, payload={}))
+    key = uuid.uuid4().hex
+    for name in ('state', 'git', 'claim', 'releases'):
+        root = Path('/') / name
+        if name == 'state':
+            os.chown(root, CORE, CORE)
+            root.chmod(0o700)
+        write_json(root / 'volume-set.json', dict(key=key, state='initializing',
+                                               created_unix=int(time.time())))
+        if name == 'state':
+            os.chown(root / 'volume-set.json', CORE, CORE)
+            (root / 'volume-set.json').chmod(0o600)
+    core('/opt/thala/bin/thala-core', '--config', CONFIG, '--init', '--volume-set-key', key)
+
+
+def inside_observe():
+    connection = sqlite3.connect('file:/state/state.db?mode=ro', uri=True, timeout=5)
+    connection.row_factory = sqlite3.Row
+    tables = ('jobs', 'job_results', 'process_tree_exits', 'uid_leases', 'runtime_instances',
+              'release_records', 'release_promotions', 'image_adoptions', 'dispatch_gates',
+              'derived_views', 'evidence')
+    data = {name: [dict(row) for row in connection.execute('SELECT * FROM ' + name)]
+            for name in tables}
+    data['counts'] = {name: connection.execute('SELECT count(*) FROM ' + name).fetchone()[0]
+                      for name in ('claims', 'candidates', 'evidence', 'budget_ledger')}
+    for name in ('daemon-ready', 'core-runtime', 'core-tick', 'daemon-doctor'):
+        path = Path('/state') / (name + '.json')
+        data[name] = json.loads(path.read_text()) if path.is_file() else None
+    data['instance'] = Path('/run/thala/instance-id').read_text().strip()
+    data['current'] = os.readlink('/releases/current')
+    data['builtin'] = json.loads(Path('/opt/thala/builtin-release/manifest.json').read_text())
+    data['paid'] = int((FIXTURE / 'control/paid').read_text())
+    data['logs'] = {}
+    for row in data['jobs']:
+        directory = Path('/claim/runtime') / f"job-{row['job_id']}@{row['attempt']}"
+        entry = {}
+        for name in ('launch.json', 'runtime.json', 'terminal.json'):
+            path = directory / name
+            entry[name] = json.loads(path.read_text()) if path.exists() else None
+        for name in ('stdout.log', 'stderr.log'):
+            path = directory / name
+            entry[name] = path.read_text(errors='replace')[-8192:] if path.is_file() else None
+        data['logs'][f"{row['job_id']}@{row['attempt']}"] = entry
+    print(json.dumps(data))
+
+
+def inside_cancel_input():
+    submit = json.loads((FIXTURE / 'submit.json').read_text())
+    submit['claim'] = 'wp14-cancel'
+    submit['spec']['id'] = 'spec-wp14-cancel'
+    submit['budget']['id'] = 'budget-wp14-cancel'
+    submit['budget']['owner']['claim'] = 'wp14-cancel'
+    (FIXTURE / 'control/release').unlink()
+    write_json(FIXTURE / 'cancel-submit.json', submit)
+
+
+def test_names(executable, *filters, required=True):
+    listing = run([executable, *filters, '--list']).stdout
+    names = [line.removesuffix(': test') for line in listing.splitlines() if line.endswith(': test')]
+    assert names or not required, ('empty test suite', executable, filters, listing)
+    return names
+
+
+def inside_suite(suite, selection='ordinary'):
+    manifest = json.loads(Path('/wp14/artifacts.json').read_text())
+    executable = manifest[suite]
+    filters = ['c4_1302_live_'] if selection == 'live' else (
+        ['c4_1302_container_parity_candidate_binary_executed'] if selection == 'candidate' else [])
+    if selection in ('live', 'candidate'):
+        assert os.getuid() == 24300, ('parity must execute as candidate-test UID', os.getuid())
+    expected = test_names(executable, *filters)
+    ignored = test_names(executable, '--ignored', required=False)
+    if selection == 'live':
+        assert set(LIVE) <= set(expected), ('missing named live fixture', expected)
+    elif selection == 'candidate':
+        assert expected == ['c4_1302_container_parity_candidate_binary_executed'], expected
+    elif selection == 'root':
+        expected, filters = ignored, ['--ignored']
+    else:
+        expected = [name for name in expected if name not in ignored]
+        filters = [arg for name in ignored for arg in ('--skip', name)]
+    assert expected, ('empty selected suite', suite, selection)
+    output = run([executable, *filters, '--test-threads=1',
+                  '--format', 'pretty'], timeout=1800, check=False)
+    print(output.stdout, end='')
+    print(output.stderr, end='', file=sys.stderr)
+    assert output.returncode == 0, f'{suite}: libtest exited {output.returncode}'
+    check_libtest(expected, output.stdout)
+    print(f'WP14 verified test bodies {suite}: {len(expected)}/{len(expected)}', flush=True)
+
+
+def stage_artifacts():
+    artifacts = {}
+    destination = Path('/wp14/tests')
+    destination.mkdir()
+    for line in Path('/wp14/artifacts.jsonl').read_text().splitlines():
+        record = json.loads(line)
+        if record.get('reason') != 'compiler-artifact' or not record.get('executable'):
+            continue
+        name = record['target']['name']
+        if name in TEST_TARGETS and record['profile']['test']:
+            target = destination / name
+            shutil.copy2(record['executable'], target)
+            artifacts[name] = str(target)
+    assert set(artifacts) == set(TEST_TARGETS), artifacts
+    write_json('/wp14/artifacts.json', artifacts)
+    # Keep the compile-time CARGO_BIN_EXE paths, but execute exactly the shipped
+    # release binaries there. Test-support stays confined to the test driver/fake.
+    keep = ('thala', 'thala-core', 'thala-daemon', 'thala-installer', 'thala-fake-harness')
+    temporary = Path('/wp14/bin')
+    temporary.mkdir()
+    for name in keep:
+        source = Path('/opt/thala/bin') / name if name != 'thala-fake-harness' else Path(
+            '/wp14/target/debug/thala-fake-harness')
+        shutil.copy2(source, temporary / name)
+    shutil.rmtree('/wp14/target')
+    Path('/wp14/target/debug').mkdir(parents=True)
+    for name in keep:
+        shutil.move(temporary / name, Path('/wp14/target/debug') / name)
+
+
+def image_name(value):
+    assert re.fullmatch(r'thala-(?:ci|wp14)-[a-zA-Z0-9_.:-]+', value), (
+        'WP14 accepts only thala-ci-* / thala-wp14-* image names', value)
+    return value
+
+
+class Driver:
+    def __init__(self, release, test, root):
+        self.root = root
+        self.release_tag, self.test_tag = image_name(release), image_name(test)
+        self.work = Path(tempfile.mkdtemp(prefix='thala-wp14-'))
+        self.prefix = 'thala-wp14-' + uuid.uuid4().hex[:12]
+        self.containers, self.volumes, self.images = [], [], []
+        self.results = []
+        self.docker = shutil.which('docker')
+        assert self.docker, 'Docker is required for WP14 acceptance'
+        self.env = {key: value for key, value in os.environ.items()
+                    if key in ('PATH', 'DOCKER_HOST', 'DOCKER_CONTEXT', 'XDG_RUNTIME_DIR')}
+        self.env.update(HOME=str(self.work), LANG='C.UTF-8', PYTHONDONTWRITEBYTECODE='1')
+
+    def dock(self, *args, **kwargs):
+        return run([self.docker, *args], env=self.env, **kwargs)
+
+    def inspect_image(self, tag, flavor):
+        record = json.loads(self.dock('image', 'inspect', tag).stdout)[0]
+        assert record['Config']['Labels']['thala.flavor'] == flavor, record['Config']['Labels']
+        print(f'IMAGE image={tag} id={record["Id"]} flavor={flavor} '
+              f'labels={json.dumps(record["Config"]["Labels"], sort_keys=True)}', flush=True)
+        return record['Id'], record['Config']['Labels']
+
+    def once(self, image, *args, mounts=(), user='0', timeout=120):
+        name = self.prefix + '-once-' + uuid.uuid4().hex[:8]
+        self.containers.append(name)
+        return self.dock('run', '--rm', '--name', name, '--network', 'none', '--read-only',
+                         '--user', user, '--cap-drop=ALL', '--cap-add=DAC_OVERRIDE',
+                         '--cap-add=SETUID', '--cap-add=SETGID', '--cap-add=CHOWN',
+                         '--cap-add=FOWNER', '--cap-add=KILL', '--security-opt=no-new-privileges',
+                         '--tmpfs', '/tmp:rw,exec,nosuid,nodev,mode=1777',
+                         *mounts, '--entrypoint', args[0], image, *args[1:], timeout=timeout)
+
+    def build_images(self):
+        self.release, self.labels = self.inspect_image(self.release_tag, 'ci-release')
+        self.test, _ = self.inspect_image(self.test_tag, 'ci-test')
+        base_tag = self.prefix + '-base'
+        self.images.append(base_tag)
+        self.dock('tag', self.release, base_tag)
+        context = self.work / 'source'
+        context.mkdir()
+        # Explicit source allowlist: never copy .git, HOME, dot-config, or secrets.
+        for name in ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'crates',
+                     'docs', 'scripts', 'docker'):
+            source = self.root / name
+            if source.is_dir():
+                shutil.copytree(source, context / name, symlinks=True,
+                                ignore=shutil.ignore_patterns('target', '__pycache__', '.git'))
+            else:
+                shutil.copy2(source, context / name)
+        cargo_args = ' '.join('--test ' + name for name in TEST_TARGETS)
+        source_tree = self.labels['org.opencontainers.image.revision']
+        assert re.fullmatch('[0-9a-f]{40}|[0-9a-f]{64}', source_tree), source_tree
+        suite_file = self.work / 'suite.Dockerfile'
+        suite_file.write_text(f'''FROM {base_tag} AS build
+USER root
+WORKDIR /wp14/source
+COPY . .
+ENV CARGO_HOME=/tmp/cargo CARGO_TARGET_DIR=/wp14/target CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 THALA_BUILD_SOURCE_TREE={source_tree}
+RUN mkdir -p /tmp/cargo && cp -a /opt/rust/cargo/registry /tmp/cargo/registry && chmod -R u+w /tmp/cargo && cargo test --locked -p thala-daemon --features test-support {cargo_args} --no-run --message-format=json > /wp14/artifacts.jsonl
+RUN python3 docker/tests/wp14.py stage-artifacts
+FROM {base_tag}
+COPY --from=build /wp14 /wp14
+RUN groupadd --gid 23001 thala-m3-a && useradd --uid 23001 --gid 23001 --no-create-home thala-m3-a && groupadd --gid 23002 thala-m3-b && useradd --uid 23002 --gid 23002 --no-create-home thala-m3-b && groupadd --gid 23004 thala-m3-jobs
+''')
+        self.suite = self.prefix + '-suite'
+        self.images.append(self.suite)
+        # Cargo.lock pins test dependencies; a release-only builder cache need
+        # not contain dev-dependencies. Only this build step may fetch crates.
+        # Every test execution and production runtime uses --network none.
+        result = self.dock('build', '--network', 'default', '-t', self.suite,
+                           '-f', suite_file, context, timeout=1800)
+        print(result.stdout + result.stderr, flush=True)
+        self.suite, _ = self.inspect_image(self.suite, 'ci-release')
+        # A real second release with different compiled source identity; no test
+        # hooks, script wrappers, manifest patching, or schema changes.
+        source = context / 'crates/thala-daemon/src/bin/thala-core.rs'
+        with source.open('a') as target:
+            target.write('\n// WP14 compatible second release fixture.\n')
+        git_env = dict(self.env, GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null')
+        run(['git', 'init', '-q', context], env=git_env)
+        run(['git', '-C', context, 'add', '--', 'Cargo.toml', 'Cargo.lock',
+             'rust-toolchain.toml', 'crates', 'docs', 'scripts', 'docker'], env=git_env)
+        tree = run(['git', '-C', context, 'write-tree'], env=git_env).stdout.strip()
+        self.candidate_tree = tree
+        shutil.rmtree(context / '.git')
+        candidate_file = self.work / 'candidate.Dockerfile'
+        candidate_file.write_text(f'''FROM {base_tag} AS build
+USER root
+WORKDIR /wp14/source
+COPY . .
+ENV CARGO_HOME=/tmp/cargo CARGO_TARGET_DIR=/tmp/target THALA_BUILD_SOURCE_TREE={tree}
+RUN mkdir -p /tmp/cargo && cp -a /opt/rust/cargo/registry /tmp/cargo/registry && chmod -R u+w /tmp/cargo && cargo build --offline --release --locked -p thala-daemon --bin thala-core
+FROM {base_tag}
+LABEL org.opencontainers.image.revision="{tree}"
+COPY --from=build /tmp/target/release/thala-core /opt/thala/bin/thala-core
+RUN chmod 0555 /opt/thala/bin/thala-core && rm -rf /opt/thala/builtin-release && python3 /usr/local/libexec/thala-builtin-release.py /opt/thala
+''')
+        self.candidate_tag = self.prefix + '-candidate'
+        self.images.append(self.candidate_tag)
+        result = self.dock('build', '--network', 'none', '-t', self.candidate_tag,
+                           '-f', candidate_file, context, timeout=1800)
+        print(result.stdout + result.stderr, flush=True)
+        self.candidate, _ = self.inspect_image(self.candidate_tag, 'ci-release')
+        # Extract artifact bytes to a temporary host file for release install.
+        artifact = self.once(self.candidate, '/usr/bin/base64', '-w0', '/opt/thala/bin/thala-core')
+        import base64
+        self.candidate_path = self.work / 'thala-core'
+        self.candidate_path.write_bytes(base64.b64decode(artifact.stdout, validate=True))
+        self.candidate_path.chmod(0o555)
+        self.candidate_sha = hashlib.sha256(self.candidate_path.read_bytes()).hexdigest()
+        info = json.loads(self.once(self.candidate, '/opt/thala/bin/thala-core', '--release-manifest').stdout)
+        assert info['binary_sha256'] == self.candidate_sha and info['build_flavor'] == 'release', info
+        self.candidate_manifest = info
+
+    def execute_case(self, label, function, image=None):
+        try:
+            function()
+            self.results.append((label, True))
+            print(f'PASS {label} {FIXTURES.get(label, label)} '
+                  f'image_id={image or self.release} flavor=ci-release', flush=True)
+        except (AssertionError, OSError, subprocess.SubprocessError, ValueError) as error:
+            self.results.append((label, False))
+            print(f'FAIL {label} {FIXTURES.get(label, label)}: {error}', flush=True)
+
+    def suite_case(self, suite, selection='ordinary', user='23003:23003'):
+        result = self.once(self.suite, '/usr/bin/tini', '-s', '--', 'python3', '/wp14/source/docker/tests/wp14.py',
+                           'suite', suite, selection, user=user, timeout=1800)
+        print(result.stdout + result.stderr, flush=True)
+
+    def close(self):
+        errors = []
+        for path in self.work.glob('*/docker-trace.jsonl'):
+            for line in path.read_text().splitlines():
+                args = json.loads(line)
+                if args and args[0] == 'run' and '--name' in args:
+                    name = args[args.index('--name') + 1]
+                    assert name.startswith(self.prefix + '-'), name
+                    self.containers.append(name)
+        for name in reversed(list(dict.fromkeys(self.containers))):
+            result = self.dock('rm', '-f', name, check=False)
+            if result.returncode and 'No such container' not in result.stderr:
+                errors.append(result.stderr)
+        for volume in reversed(self.volumes):
+            result = self.dock('volume', 'rm', volume, check=False)
+            if result.returncode:
+                errors.append(result.stderr)
+        for image in reversed(self.images):
+            result = self.dock('image', 'rm', image, check=False)
+            if result.returncode and 'No such image' not in result.stderr:
+                errors.append(result.stderr)
+        shutil.rmtree(self.work)
+        assert not errors, ('WP14 cleanup failed', errors)
+
+
+class Runtime:
+    def __init__(self, driver, case):
+        self.driver, self.case = driver, case
+        self.name = driver.prefix + '-' + case.lower()
+        self.host = driver.work / case
+        for name in ('config', 'creds', 'skills'):
+            (self.host / name).mkdir(parents=True)
+        shutil.copy2(driver.root / 'docker/tests/wp14.py', self.host / 'config/wp14-observe.py')
+        self.volumes = {kind: driver.prefix + '-' + case.lower() + '-' + kind
+                        for kind in ('state', 'git', 'claim', 'releases')}
+        self.label = driver.prefix + '-' + case.lower()
+        for volume in self.volumes.values():
+            driver.dock('volume', 'create', '--label', 'thala.installer-run=' + self.label, volume)
+            driver.volumes.append(volume)
+        self.mounts = []
+        for kind, volume in self.volumes.items():
+            self.mounts.extend(['--mount', f'type=volume,src={volume},dst=/{kind}'])
+        for directory, destination in (('config', '/etc/thala'), ('creds', '/run/thala-cred-src'),
+                                       ('skills', '/skills')):
+            self.mounts.extend(['--mount', f'type=bind,src={self.host / directory},dst={destination}'])
+        try:
+            driver.once(driver.suite, 'python3', '/wp14/source/docker/tests/wp14.py',
+                        'prepare', case, mounts=self.mounts)
+            self.start()
+        except (AssertionError, OSError, subprocess.SubprocessError):
+            self.diagnostics()
+            raise
+
+    def start(self, image=None):
+        driver = self.driver
+        image = image or driver.release
+        driver.containers.append(self.name)
+        mounts = [arg + ',readonly' if arg.startswith('type=bind,') else arg for arg in self.mounts]
+        driver.dock('run', '-d', '--name', self.name, '--label', 'thala.installer-run=' + self.label,
+                    '--network', 'none', '--read-only', '--cap-drop=ALL',
+                    '--cap-add=DAC_OVERRIDE', '--cap-add=SETUID', '--cap-add=SETGID',
+                    '--cap-add=CHOWN', '--cap-add=FOWNER', '--cap-add=KILL',
+                    '--security-opt=no-new-privileges', '--pids-limit', '4096',
+                    '--tmpfs', '/run/thala:rw,nosuid,nodev,mode=0755',
+                    '--tmpfs', '/tmp:rw,exec,nosuid,nodev,mode=1777',
+                    *mounts, '--env', 'THALA_CONFIG=' + CONFIG, image)
+        self.ready()
+
+    def exec(self, *args, user='0', check=True, timeout=120):
+        return self.driver.dock('exec', '--user', user, self.name, *args, check=check, timeout=timeout)
+
+    def cli(self, *args, check=True):
+        return self.exec('/opt/thala/bin/thala', '--config', CONFIG, *args,
+                         user=f'{CORE}:{CORE}', check=check)
+
+    def ready(self):
+        def probe():
+            result = self.exec('test', '-s', '/state/daemon-ready.json', check=False)
+            if result.returncode:
+                return None
+            health = self.cli('health', '--quiet', check=False)
+            assert health.returncode in (0, 1, 2), health.stderr
+            return health.returncode == 0
+        wait_for('healthy real daemon ' + self.case, probe)
+
+    def observe(self):
+        return json.loads(self.exec('python3', '/etc/thala/wp14-observe.py', 'observe').stdout)
+
+    def submit(self):
+        self.cli('intake', 'open')
+        self.cli('submit', '--file', str(FIXTURE / 'submit.json'))
+        job = wait_for('launched job ' + self.case, self.launched)
+        def started():
+            data = self.observe()
+            logs = data['logs'][f"{job['job_id']}@{job['attempt']}"]
+            return all(logs[stream + '.log'] and 'WP14 before ' + stream in logs[stream + '.log']
+                       for stream in ('stdout', 'stderr'))
+        wait_for('job produced both streams before injection', started)
+        return job
+
+    def launched(self, claim='wp14-main'):
+        rows = self.observe()['jobs']
+        return next((row for row in reversed(rows)
+                     if row['claim_id'] == claim and row['state'] == 'launched'), None)
+
+    def release_job(self):
+        self.exec('touch', str(FIXTURE / 'control/release'))
+
+    def collected(self, job):
+        data = self.observe()
+        row = next((row for row in data['jobs']
+                    if (row['job_id'], row['attempt']) == (job['job_id'], job['attempt'])), None)
+        return data if row and row['terminal_collected'] else None
+
+    def finish(self, before, outcome='completed', same=True):
+        self.release_job()
+        data = wait_for('durable collection ' + self.case, lambda: self.collected(before))
+        jobs = [row for row in data['jobs'] if row['job_id'] == before['job_id']]
+        assert len(jobs) == before['attempt'], ('unexpected retry', jobs)
+        after = next(row for row in jobs if row['attempt'] == before['attempt'])
+        if same:
+            same_job(before, after)
+        results = [row for row in data['job_results'] if row['job_id'] == before['job_id']
+                   and row['attempt'] == before['attempt']]
+        assert len(results) == 1 and results[0]['outcome'] == outcome, results
+        assert data['paid'] == 0, data['paid']
+        if outcome == 'completed':
+            logs = data['logs'][f"{before['job_id']}@{before['attempt']}"]
+            assert logs['terminal.json']['exit_code'] == 0, logs
+            for stream in ('stdout', 'stderr'):
+                assert 'WP14 before ' + stream in logs[stream + '.log'], logs
+                assert 'WP14 ' + stream + ' complete' in logs[stream + '.log'], logs
+        return data, results[0]
+
+    def diagnostics(self):
+        logs = self.driver.dock('logs', '--tail', '120', self.name, check=False)
+        print(logs.stdout + logs.stderr, flush=True)
+        for arguments in (('/opt/thala/bin/thala', '--config', CONFIG, 'doctor', '--json'),
+                          ('cat', '/run/thala/init-health.json')):
+            result = self.exec(*arguments, check=False)
+            print(result.stdout + result.stderr, flush=True)
+        result = self.exec('python3', '/etc/thala/wp14-observe.py', 'observe', check=False)
+        print(result.stdout + result.stderr, flush=True)
+
+
+def c6_ready(runtime):
+    runtime.cli('intake', 'open')
+    for short in ('b', 'c'):
+        runtime.cli('submit', '--file', str(FIXTURE / (short + '-submit.json')))
+    def simultaneous():
+        data = runtime.observe()
+        b = any(row['claim_id'] == 'wp14-b' and row['stage_id'] == 'unit-gate'
+                and row['state'] == 'launched' for row in data['jobs'])
+        c = any(row['claim_id'] == 'wp14-c' and row['stage_id'] == 'review'
+                and row['agent_harness'] == 'claude' and row['state'] == 'launched'
+                for row in data['jobs'])
+        return b and c
+    wait_for('C6 independent local gate B and Claude review C are running', simultaneous)
+
+
+def c6_finished(runtime):
+    def completed():
+        data = runtime.observe()
+        for claim, stage in (('wp14-b', 'unit-gate'), ('wp14-c', 'review')):
+            jobs = [row for row in data['jobs'] if row['claim_id'] == claim and row['stage_id'] == stage]
+            if not jobs or not all(row['terminal_collected'] for row in jobs):
+                return None
+            for job in jobs:
+                results = [row for row in data['job_results']
+                           if (row['job_id'], row['attempt']) == (job['job_id'], job['attempt'])]
+                assert len(results) == 1 and results[0]['outcome'] == 'completed', (job, results)
+                assert results[0]['acceptance'] == 'applied', results
+                if claim == 'wp14-b':
+                    lease = next(row for row in data['uid_leases']
+                                 if (row['job_id'], row['attempt']) == (job['job_id'], job['attempt']))
+                    assert lease['pool'] == 'candidate_test', lease
+        if runtime.case == 'F-C6S3':
+            view = next((row for row in data['derived_views'] if row['claim_id'] == 'wp14-main'), None)
+            # Exact M3 F-C6-1 rendered contract, not merely a nonempty projection.
+            if not view or json.loads(view['view_json'])['rendered']['actions'] != [
+                    '目前受阻：沒有可用的 agent model',
+                    '請主 agent 處理阻塞：沒有可用的 agent model']:
+                return None
+        return data
+    data = wait_for('C6 independent claims finish after executor failure', completed)
+    assert data['paid'] == 0
+    main_jobs = [row for row in data['jobs'] if row['claim_id'] == 'wp14-main']
+    if runtime.case == 'F-C6S3':
+        assert len(main_jobs) == 1, ('executor config error must not retry', main_jobs)
+
+
+def lifecycle(driver, case):
+    runtime = Runtime(driver, case)
+    try:
+        if case in ('F-C6S3', 'F-C6S5'):
+            c6_ready(runtime)
+        before = runtime.submit()
+        initial = runtime.observe()
+        if case in ('F-C8A1', 'F-C8B1'):
+            identity = 'daemon-ready' if case == 'F-C8B1' else 'core-runtime'
+            key = 'daemon_pid' if case == 'F-C8B1' else 'pid'
+            old_pid = initial[identity][key]
+            runtime.exec('/bin/kill', '-KILL', str(old_pid))
+            def restarted():
+                data = runtime.observe()
+                current = data[identity]
+                return data if current and current[key] != old_pid else None
+            current = wait_for('replacement ' + identity, restarted)
+            runtime.ready()
+            assert current['instance'] == initial['instance']
+            same_job(before, runtime.launched())
+            # The real CLI inspect path must remain usable after rediscovery.
+            inspected = runtime.cli('inspect', '--claim', 'wp14-main',
+                                    f"{before['job_id']}@{before['attempt']}")
+            assert inspected.stdout.strip(), inspected.stderr
+            probe = runtime.cli('doctor', '--confirm-absent',
+                                f"{before['job_id']}@{before['attempt']}",
+                                '--reason', 'WP14 live rediscovery probe', check=False)
+            assert probe.returncode == 3 and '程序樹仍存活' in probe.stderr, probe
+            runtime.finish(before)
+            if case == 'F-C8B1':
+                # A separate job proves that the replacement daemon's cancel
+                # and collect paths work, without cancelling the identity probe.
+                runtime.exec('python3', '/etc/thala/wp14-observe.py', 'cancel-input')
+                runtime.cli('submit', '--file', str(FIXTURE / 'cancel-submit.json'))
+                cancel_job = wait_for('job for replacement daemon cancel',
+                                      lambda: runtime.launched('wp14-cancel'))
+                runtime.cli('cancel', 'wp14-cancel', '--reason', 'WP14 replacement daemon cancel')
+                wait_for('replacement daemon cancelled and collected job',
+                         lambda: runtime.collected(cancel_job))
+        elif case == 'F-C8C1':
+            driver.dock('rm', '-f', runtime.name)
+            runtime.start()
+            after = wait_for('new attempt after confirmed absence', runtime.launched)
+            data = runtime.observe()
+            assert initial['instance'] != data['instance']
+            exit_row = next(row for row in data['process_tree_exits']
+                            if (row['job_id'], row['attempt']) == (before['job_id'], before['attempt']))
+            lease = next(row for row in data['uid_leases']
+                         if (row['job_id'], row['attempt']) == (before['job_id'], before['attempt']))
+            confirm_retry(before, after, exit_row, lease)
+            for table, count in initial['counts'].items():
+                assert data['counts'][table] >= count, (table, count, data['counts'])
+            runtime.finish(after)
+        elif case == 'F-C8C2':
+            # Freeze Core only, ensuring terminal exists and has NOT already
+            # been collected before the stop boundary. No durable facts are seeded.
+            runtime.exec('/bin/kill', '-STOP', str(initial['core-runtime']['pid']))
+            runtime.release_job()
+            def terminal_written():
+                data = runtime.observe()
+                entry = data['logs'][f"{before['job_id']}@{before['attempt']}"]
+                return data if entry['terminal.json'] else None
+            terminal_data = wait_for('terminal before container stop', terminal_written)
+            assert not runtime.collected(before), 'Core collected before controlled stop'
+            driver.dock('stop', '-t', '1', runtime.name)
+            driver.dock('rm', runtime.name)
+            runtime.start()
+            data, result = runtime.finish(before, same=False)
+            assert data['instance'] != terminal_data['instance']
+            assert result['failure_class'] is None, result
+        elif case == 'F-REL1':
+            # Copy the candidate through a transient volume container; production
+            # rootfs stays read-only and install traverses the real release probe.
+            driver.once(driver.release, 'sh', '-ec',
+                        'cp /candidate /claim/wp14/thala-core; chmod 0555 /claim/wp14/thala-core',
+                        mounts=['--mount', f'type=volume,src={runtime.volumes["claim"]},dst=/claim',
+                                '--mount', f'type=bind,src={driver.candidate_path},dst=/candidate,readonly'])
+            manifest = driver.candidate_manifest
+            assert manifest['binary_sha256'] != initial['builtin']['binary_sha256']
+            assert manifest['source_tree'] != initial['builtin']['source_tree']
+            runtime.cli('release', 'install', '--from', str(FIXTURE / 'thala-core'),
+                        '--expect-source-tree', driver.candidate_tree)
+            wait_for('candidate installed', lambda: any(
+                row['binary_sha256'] == driver.candidate_sha for row in runtime.observe()['release_records']))
+            runtime.cli('release', 'promote', manifest['release'], '--approve-sha256', driver.candidate_sha)
+            def healthy():
+                data = runtime.observe()
+                return data if any(row['to_release'] == manifest['release'] and row['state'] == 'healthy'
+                                   for row in data['release_promotions']) else None
+            current = wait_for('healthy hot release', healthy, timeout=180)
+            assert current['instance'] == initial['instance']
+            assert current['core-runtime']['pid'] != initial['core-runtime']['pid']
+            assert current['core-runtime']['build'] == manifest['source_tree'], current['core-runtime']
+            assert current['current'] != initial['current']
+            same_job(before, runtime.launched())
+            runtime.finish(before)
+        elif case in ('F-C6S3', 'F-C6S5'):
+            _, result = runtime.finish(before, outcome='failed')
+            expected = 'executor_config' if case == 'F-C6S3' else 'timeout'
+            assert result['failure_class'] == expected and result['acceptance'] == 'applied', result
+            runtime.exec('touch', str(FIXTURE / 'control/c6-release'))
+            c6_finished(runtime)
+            runtime.cli('status', '--claim', 'wp14-main')
+        elif case == 'F-DR4':
+            image_upgrade(driver, runtime, before, initial)
+    finally:
+        runtime.diagnostics()
+        driver.dock('rm', '-f', runtime.name, check=False)
+
+
+def image_upgrade(driver, runtime, before, initial):
+    # Route the unmodified host CLI through a Docker adapter that only namespaces
+    # its four fixed volume names and names its temporary containers. All calls
+    # reach the real daemon; trace records are observations, never fake replies.
+    adapter = driver.work / 'bin'
+    adapter.mkdir(exist_ok=True)
+    wrapper = adapter / 'docker'
+    wrapper.write_text('#!/usr/bin/env python3\nimport os,sys\nsys.path.insert(0, '
+                       + repr(str(driver.root / 'docker/tests')) + ')\n'
+                       'import wp14\nwp14.ctl_docker()\n')
+    wrapper.chmod(0o755)
+    env = dict(driver.env, PATH=str(adapter) + ':' + driver.env['PATH'],
+               THALA_HOST_ROOT=str(runtime.host), THALA_CONTAINER=runtime.name,
+               THALA_IMAGE=driver.release_tag, THALA_DOCKER_NETWORK='none',
+               THALA_HOST_DISK_PATHS=str(driver.work), WP14_DOCKER=driver.docker,
+               WP14_VOLUMES=json.dumps(runtime.volumes), WP14_PREFIX=driver.prefix,
+               WP14_TRACE=str(runtime.host / 'docker-trace.jsonl'))
+    ctl = driver.root / 'scripts/container/thala-ctl'
+    log = runtime.host / 'upgrade.log'
+    with log.open('w') as output:
+        process = subprocess.Popen([str(ctl), 'upgrade-image', driver.candidate_tag],
+                                   env=env, stdout=output, stderr=subprocess.STDOUT)
+        try:
+            def drain_open():
+                assert process.poll() is None, log.read_text()
+                data = runtime.observe()
+                return data if any(row['reason'] == 'drain' and row['closed_seq'] is None
+                                   for row in data['dispatch_gates']) else None
+            wait_for('J8 persistent drain while job is alive', drain_open)
+            same_job(before, runtime.launched())
+            runtime.finish(before)
+            result = process.wait(timeout=240)
+            assert result == 0, log.read_text()
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                process.wait(timeout=10)
+    print(log.read_text(), flush=True)
+    runtime.ready()
+    data = runtime.observe()
+    assert data['instance'] != initial['instance']
+    assert len([row for row in data['jobs'] if row['job_id'] == before['job_id']]) == 1
+    assert data['builtin']['binary_sha256'] == driver.candidate_sha
+    assert any(row['state'] == 'healthy' and row['to_release'] == data['builtin']['release']
+               for row in data['release_promotions']), data['release_promotions']
+    assert not any(row['reason'] in ('drain', 'release_switch') and row['closed_seq'] is None
+                   for row in data['dispatch_gates']), data['dispatch_gates']
+    state = json.loads((runtime.host / 'image-upgrade.json').read_text())
+    assert state['previous_image'] == driver.release and state['image'] == driver.candidate_tag, state
+    for table, count in initial['counts'].items():
+        assert data['counts'][table] >= count, (table, count, data['counts'])
+    trace = [json.loads(line) for line in (runtime.host / 'docker-trace.jsonl').read_text().splitlines()]
+    stop_index = next(i for i, args in enumerate(trace) if args[0] == 'stop')
+    assert any(args[0] == 'exec' and 'drain' in args for args in trace[:stop_index]), trace
+    assert any(args[0] == 'exec' and '--strict' in args for args in trace[stop_index:]), trace
+    runtime.cli('doctor', '--strict')
+
+
+def ctl_docker():
+    args = sys.argv[1:]
+    volumes = json.loads(os.environ['WP14_VOLUMES'])
+    translated = []
+    for arg in args:
+        for key, name in volumes.items():
+            if arg == 'thala-' + key:
+                arg = name
+            arg = arg.replace('src=thala-' + key + ',', 'src=' + name + ',')
+        translated.append(arg)
+    if translated and translated[0] == 'run' and '--name' not in translated:
+        translated[1:1] = ['--name', os.environ['WP14_PREFIX'] + '-ctl-' + uuid.uuid4().hex[:8]]
+    assert not any(arg in ('--privileged', '--pid=host', '--network=host') for arg in translated)
+    with open(os.environ['WP14_TRACE'], 'a') as trace:
+        trace.write(json.dumps(translated) + '\n')
+    os.execv(os.environ['WP14_DOCKER'], [os.environ['WP14_DOCKER'], *translated])
+
+
+def host(release, test):
+    root = Path(__file__).resolve().parents[2]
+    driver = Driver(release, test, root)
+    # KeyboardInterrupt still executes cleanup. No global signal handlers survive.
+    previous = signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
+    try:
+        driver.dock('info')  # Missing Docker is an explicit nonzero prerequisite failure.
+        driver.build_images()
+        for case in ('F-C8B1', 'F-C8A1', 'F-C8C1', 'F-C8C2', 'F-DR4', 'F-REL1',
+                     'F-C6S3', 'F-C6S5'):
+            driver.execute_case(case, lambda case=case: lifecycle(driver, case))
+        def parity():
+            driver.suite_case('harvest_1302', 'live', '24300:24300')
+            driver.suite_case('wp14_candidate', 'candidate', '24300:24300')
+        driver.execute_case('F-CT6', parity, image=driver.suite)
+        for suite in SUITES:
+            label = 'F-X1a' if suite == 'c5' else 'M3-' + suite
+            # Root and normal UID runs cover both M3 conditional root bodies and
+            # the ordinary host comparison; all ignored bodies execute explicitly.
+            driver.execute_case(label, lambda suite=suite: driver.suite_case(suite), image=driver.suite)
+            if suite in ('uid', 'uid_daemon', 'trust', 'skills', 'monitor', 'worktree'):
+                driver.execute_case('M3-' + suite + '-root', lambda suite=suite: driver.suite_case(suite, 'root', user='0'), image=driver.suite)
+        for fixture, reason in (
+                ('F-X0a', 'prod image acceptance belongs to the next subpackage'),
+                ('F-X1b F-X4a F-X6a F-Q5 F-B7 F-CRED7',
+                 'real credentials/harnesses belong to the next subpackage')):
+            print(f'DEFERRED {fixture}: {reason}', flush=True)
+        failed = [name for name, passed in driver.results if not passed]
+        print(f'WP14 passed={len(driver.results) - len(failed)} failed={len(failed)} '
+              f'failed_cases={json.dumps(failed)}', flush=True)
+        return 1 if failed else 0
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+        driver.close()
+
+
+if __name__ == '__main__':
+    try:
+        mode = sys.argv[1]
+        if mode == 'host':
+            sys.exit(host(*sys.argv[2:]))
+        elif mode == 'prepare':
+            inside_prepare(sys.argv[2])
+        elif mode == 'observe':
+            inside_observe()
+        elif mode == 'cancel-input':
+            inside_cancel_input()
+        elif mode == 'suite':
+            inside_suite(*sys.argv[2:])
+        elif mode == 'stage-artifacts':
+            stage_artifacts()
+        else:
+            raise AssertionError('unknown WP14 mode ' + mode)
+    except (AssertionError, OSError, subprocess.SubprocessError, ValueError) as failure:
+        print(f'FAIL WP14: {failure}', file=sys.stderr, flush=True)
+        sys.exit(1)

@@ -9,6 +9,15 @@ import subprocess
 import sys
 
 
+def gate_inputs(source):
+    gates = {name: json.loads((source / ('wp9-gate-' + name + '.json')).read_text())
+             for name in ('unit', 'integration')}
+    # Ship gates must name their implementation; otherwise live bootstrap rejects
+    # the definition and every planner output pins an unresolved integration gate.
+    gates['integration']['implementation_paths'] = ['gate.py', 'wp9_candidate.py']
+    return gates
+
+
 def inputs(source, short):
     claim = 'wp14-' + short
     submit = json.loads((source / 'wp9-submit.json').read_text())
@@ -41,6 +50,9 @@ def scenario(prompt, harness, fixture, case):
                   stdout='WP14 stdout complete\n', stderr='WP14 stderr complete\n')
     if persona == 'planner':
         result['payload'] = json.loads((fixture / (short + '-plan.json')).read_text())
+    elif persona == 'builder':
+        result.update(write_file='wp9-output.txt', write_content='WP9 candidate\n',
+                      git_actions=[['add', 'wp9-output.txt'], ['commit', '-m', 'WP14 candidate']])
         if short in ('main', 'cancel'):
             result.update(wait_for_release_file=str(fixture / 'control/release'),
                           wait_timeout_ms=180000)
@@ -49,9 +61,6 @@ def scenario(prompt, harness, fixture, case):
             elif case == 'F-C6S5':
                 result.pop('wait_for_release_file')
                 result['sleep_ms'] = 3000
-    elif persona == 'builder':
-        result.update(write_file='wp9-output.txt', write_content='WP9 candidate\n',
-                      git_actions=[['add', 'wp9-output.txt'], ['commit', '-m', 'WP14 candidate']])
     else:
         result['payload'] = {'findings': []}
         if short == 'c' and case in ('F-C6S3', 'F-C6S5'):
@@ -85,6 +94,8 @@ def launch(harness, case, fixture, executable, args):
 if __name__ == '__main__':
     if sys.argv[1] == 'inputs':
         print(json.dumps(inputs(Path(sys.argv[2]), sys.argv[3])))
+    elif sys.argv[1] == 'gates':
+        print(json.dumps(gate_inputs(Path(sys.argv[2]))))
     else:
         assert sys.argv[1] == 'launch', sys.argv
         sys.exit(launch(sys.argv[2], sys.argv[3], Path(sys.argv[4]), sys.argv[5], sys.argv[6:]))

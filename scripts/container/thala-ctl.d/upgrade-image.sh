@@ -63,7 +63,15 @@ PY
   docker stop -t 60 "${THALA_CONTAINER:-thala-runtime}" >/dev/null || { echo 'FAILED 停止容器失敗'; return 4; }
   docker rm "${THALA_CONTAINER:-thala-runtime}" >/dev/null || { echo 'FAILED 移除已停止容器失敗'; return 4; }
   output=$(THALA_IMAGE="$image" "$ctl" up --resume-fresh --installer-run "$run_label" 2>&1) || { rc=$?; echo "FAILED 新 image 啟動失敗；備份=$backup"; printf '%s\n' "$output"; return "$rc"; }
-  output=$("$ctl" exec doctor --strict 2>&1) || { rc=$?; echo "FAILED 新 image doctor 檢查未通過；備份=$backup"; printf '%s\n' "$output"; return "$rc"; }
+  output=$("$ctl" exec doctor --strict 2>&1) || {
+    rc=$?
+    echo "FAILED 新 image doctor 檢查未通過；備份=$backup" >&2
+    printf '%s\n' "$output" >&2
+    # Strict can fail before rendering its report. Fetch the read-only doctor
+    # view separately; this exposes kind/detail, never credential file contents.
+    "$ctl" exec doctor --json >&2 || true
+    return "$rc"
+  }
   output=$("$ctl" exec drain --reopen 2>&1) || { rc=$?; echo "FAILED 新 image 尚未通過重開檢查；備份=$backup"; printf '%s\n' "$output"; return "$rc"; }
   if [[ "$force" == true ]]; then echo "OK image=$image；--force 以 C8-C 語意處理執行中 job；備份=$backup"; else echo "OK image=$image；備份=$backup"; fi
   printf '%s\n%s\n' "$metadata" "$versions"

@@ -32,7 +32,7 @@ LIVE = ('c4_1302_live_target_dir_inside_worktree_gives_build_id',
         'c4_1302_live_shared_target_dir_is_history_only',
         'c4_1302_live_ship_candidate_uses_temp_ref_integration_tree',
         'c4_1302_live_installed_binary_on_path_is_history_only')
-TEST_TARGETS = (*SUITES, 'harvest_1302', 'wp14_candidate')
+TEST_TARGETS = (*SUITES, 'harvest_1302', 'wp14_candidate', 'wp14_release')
 # This existing UID fixture clones a Command without its stdout redirection;
 # its one libtest wrapper child therefore prints into the parent's stdout.
 # Keep an explicit invocation manifest, rather than accepting arbitrary summaries.
@@ -115,6 +115,20 @@ def same_job(before, after):
         assert before[key] == after[key], (key, before, after)
 
 
+def check_planning(data, claim):
+    jobs = [row for row in data['jobs']
+            if row['claim_id'] == claim and row['stage_id'] == 'planning']
+    results = [row for row in data['job_results']
+               if any(row['job_id'] == job['job_id'] for job in jobs)]
+    plans = [row for row in data['plans'] if row['claim_id'] == claim]
+    assert (len(jobs) == 1 and jobs[0]['attempt'] == 1 and jobs[0]['terminal_collected']
+            and len(results) == 1 and results[0]['outcome'] == 'completed'
+            and results[0]['acceptance'] == 'applied'
+            and len(plans) == 1 and plans[0]['adopted_decision_id']), (
+                'planning must complete and be adopted once before injection', jobs, results, plans,
+                data.get('core.log'), data.get('daemon-doctor'))
+
+
 def confirm_retry(before, after, exit_row, lease):
     assert before['runtime_instance_id'] != after['runtime_instance_id'], (before, after)
     assert before['job_id'] == after['job_id'] and after['attempt'] == before['attempt'] + 1
@@ -143,12 +157,12 @@ def core(*args, check=True):
 
 def inside_repo_inputs(repo, case):
     """Use the known WP9 plan, gates and closing operations for every workload."""
-    from wp14_harness import inputs
+    from wp14_harness import gate_inputs, inputs
     source = Path('/wp14/source/docker/tests/fixtures')
     gates = repo / '.thala/gates'
     gates.mkdir(parents=True)
-    for name in ('unit', 'integration'):
-        shutil.copy2(source / ('wp9-gate-' + name + '.json'), gates / (name + '.json'))
+    for name, gate in gate_inputs(source).items():
+        write_json(gates / (name + '.json'), gate)
     (repo / 'wp9_candidate.py').write_text("EXPECTED = 'WP9 candidate'\n")
     waiting = (
         "deadline = time.monotonic() + 180\n"
@@ -189,7 +203,7 @@ def inside_configure(case):
     # Test timeouts do not alter result classification or retry expectations.
     config['job_timeout_secs'] = dict(planner=180, builder=180, reviewer=180)
     if case == 'F-C6S5':
-        config['job_timeout_secs']['planner'] = 1
+        config['job_timeout_secs']['builder'] = 1
     for name in ('codex', 'claude'):
         # Discovery uses the image's default free scenario. Only launch loads
         # controls, after the production environment whitelist has run.
@@ -264,7 +278,8 @@ def inside_prepare(case):
 
 
 def inside_observe():
-    tables = ('jobs', 'job_results', 'process_tree_exits', 'uid_leases', 'runtime_instances',
+    tables = ('jobs', 'job_results', 'plans', 'decisions', 'gates', 'launch_refusals',
+              'process_tree_exits', 'uid_leases', 'runtime_instances',
               'release_records', 'release_promotions', 'image_adoptions', 'dispatch_gates',
               'derived_views', 'evidence')
     counts = ('claims', 'candidates', 'evidence', 'budget_ledger')
@@ -411,6 +426,14 @@ def stage_artifacts():
         shutil.move(temporary / name, Path('/wp14/target/debug') / name)
 
 
+def own_test_artifacts(root=None):
+    # M3 current_owner() reads current_exe metadata. Match host Cargo's ownership
+    # so ordinary tests never request chown to root. Product binaries stay intact.
+    root = Path('/wp14') if root is None else root
+    for path in json.loads((root / 'artifacts.json').read_text()).values():
+        os.chown(Path(path), 40000, 40000)
+
+
 def use_shipped_binaries(root=None, shipped=None):
     root = Path('/wp14') if root is None else root
     shipped = Path('/opt/thala/bin') if shipped is None else shipped
@@ -493,10 +516,10 @@ RUN mkdir -p /tmp/cargo && cp -a /opt/rust/cargo/registry /tmp/cargo/registry &&
 RUN python3 docker/tests/wp14.py stage-artifacts
 FROM {test_base_tag} AS m3-suite
 COPY --from=build /wp14 /wp14
-RUN groupadd --gid 23004 thala-m3-jobs && useradd --uid 23001 --gid 23004 --no-create-home thala-m3-a && useradd --uid 23002 --gid 23004 --no-create-home thala-m3-b
+RUN groupadd --gid 23004 thala-m3-jobs && useradd --uid 23001 --gid 23004 --no-create-home thala-m3-a && useradd --uid 23002 --gid 23004 --no-create-home thala-m3-b && python3 /wp14/source/docker/tests/wp14.py own-test-artifacts
 FROM {base_tag} AS release-suite
 COPY --from=build /wp14 /wp14
-RUN python3 /wp14/source/docker/tests/wp14.py use-shipped-binaries
+RUN python3 /wp14/source/docker/tests/wp14.py use-shipped-binaries && python3 /wp14/source/docker/tests/wp14.py own-test-artifacts
 ''')
         self.suite = self.prefix + '-suite'
         self.images.append(self.suite)
@@ -552,6 +575,10 @@ RUN chmod 0555 /opt/thala/bin/thala-core && rm -rf /opt/thala/builtin-release &&
         self.candidate_sha = hashlib.sha256(self.candidate_path.read_bytes()).hexdigest()
         info = json.loads(self.once(self.candidate, '/opt/thala/bin/thala-core', '--release-manifest').stdout)
         assert info['binary_sha256'] == self.candidate_sha and info['build_flavor'] == 'release', info
+        build = json.loads(self.once(self.candidate, '/opt/thala/bin/thala-core', '--build-info').stdout)
+        assert build['source_tree'] == tree, ('candidate compiled source identity', tree, build)
+        expected = hashlib.sha256(json.dumps(['git-tree', tree], separators=(',', ':')).encode()).hexdigest()
+        assert info['source_tree'] == expected, ('candidate manifest BuildId', info, build)
         self.candidate_manifest = info
 
     def execute_case(self, label, function, image=None, flavor='ci-release'):
@@ -693,6 +720,7 @@ class Runtime:
         self.cli('intake', 'open')
         self.cli('submit', '--file', str(FIXTURE / 'submit.json'))
         job = self.wait_for('launched job ' + self.case, self.launched)
+        check_planning(self.observe(), 'wp14-main')
         def started():
             data = self.observe()
             logs = data['logs'][f"{job['job_id']}@{job['attempt']}"]
@@ -704,7 +732,8 @@ class Runtime:
     def launched(self, claim='wp14-main'):
         rows = self.observe()['jobs']
         return next((row for row in reversed(rows)
-                     if row['claim_id'] == claim and row['state'] == 'launched'), None)
+                     if row['claim_id'] == claim and row['stage_id'] == 'build'
+                     and row['state'] == 'launched'), None)
 
     def release_job(self):
         self.exec('touch', str(FIXTURE / 'control/release'))
@@ -760,6 +789,8 @@ def c6_ready(runtime):
                 for row in data['jobs'])
         return b and c
     runtime.wait_for('C6 independent local gate B and Claude review C are running', simultaneous)
+    for short in ('b', 'c'):
+        check_planning(runtime.observe(), 'wp14-' + short)
 
 
 def c6_finished(runtime):
@@ -788,7 +819,8 @@ def c6_finished(runtime):
         return data
     data = runtime.wait_for('C6 independent claims finish after executor failure', completed)
     assert data['paid'] == 0
-    main_jobs = [row for row in data['jobs'] if row['claim_id'] == 'wp14-main']
+    main_jobs = [row for row in data['jobs'] if row['claim_id'] == 'wp14-main'
+                 and row['stage_id'] == 'build']
     if runtime.case == 'F-C6S3':
         assert len(main_jobs) == 1, ('executor config error must not retry', main_jobs)
 
@@ -882,7 +914,7 @@ def lifecycle(driver, case):
                 data = runtime.observe()
                 return data if any(row['to_release'] == manifest['release'] and row['state'] == 'healthy'
                                    for row in data['release_promotions']) else None
-            current = wait_for('healthy hot release', healthy, timeout=180)
+            current = runtime.wait_for('healthy hot release', healthy, timeout=180)
             assert current['instance'] == initial['instance']
             assert current['core-runtime']['pid'] != initial['core-runtime']['pid']
             assert current['core-runtime']['build'] == manifest['source_tree'], current['core-runtime']
@@ -935,7 +967,7 @@ def image_upgrade(driver, runtime, before, initial):
             same_job(before, runtime.launched())
             runtime.finish(before)
             result = process.wait(timeout=240)
-            assert result == 0, log.read_text()
+            assert result == 0, log.read_text() + '\nWP14 diagnostics: ' + json.dumps(runtime.observe(), sort_keys=True)
         finally:
             if process.poll() is None:
                 process.terminate()
@@ -992,6 +1024,8 @@ def host(release, test):
     try:
         driver.dock('info')  # Missing Docker is an explicit nonzero prerequisite failure.
         driver.build_images()
+        driver.execute_case('F-REL1-root-regression', lambda: driver.suite_case(
+            'wp14_release', 'root', image=driver.m3_suite), image=driver.m3_suite, flavor='ci-test')
         for case in ('F-C8B1', 'F-C8A1', 'F-C8C1', 'F-C8C2', 'F-DR4', 'F-REL1',
                      'F-C6S3', 'F-C6S5'):
             driver.execute_case(case, lambda case=case: lifecycle(driver, case))
@@ -1044,6 +1078,8 @@ if __name__ == '__main__':
             stage_artifacts()
         elif mode == 'use-shipped-binaries':
             use_shipped_binaries()
+        elif mode == 'own-test-artifacts':
+            own_test_artifacts()
         else:
             raise AssertionError('unknown WP14 mode ' + mode)
     except (AssertionError, OSError, subprocess.SubprocessError, ValueError) as failure:

@@ -32,6 +32,44 @@ def load_harness():
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_planning_must_be_adopted_once_before_fault_injection(self):
+        driver = load_driver()
+        job = dict(job_id='planning-job', claim_id='wp14-main', stage_id='planning',
+                   attempt=1, terminal_collected=1)
+        result = dict(job_id='planning-job', attempt=1, outcome='completed', acceptance='applied')
+        plan = dict(claim_id='wp14-main', adopted_decision_id='core-plan-1')
+        data = dict(jobs=[job], job_results=[result], plans=[plan],
+                    **{'core.log': 'gate definition rejected'})
+        driver.check_planning(data, 'wp14-main')
+        for field, value in (('jobs', [job, {**job, 'attempt': 2}]),
+                             ('job_results', [result, result]),
+                             ('plans', [{**plan, 'adopted_decision_id': None}])):
+            with self.subTest(field=field), self.assertRaisesRegex(AssertionError, 'gate definition rejected'):
+                driver.check_planning({**data, field: value}, 'wp14-main')
+
+    def test_wp14_ship_gate_declares_its_real_implementation_paths(self):
+        gates = load_harness().gate_inputs(Path(__file__).parent / 'fixtures')
+        self.assertTrue(gates['integration']['ship_required'])
+        self.assertEqual(gates['integration']['implementation_paths'],
+                         ['gate.py', 'wp9_candidate.py'])
+
+    @unittest.skipUnless(os.name == 'posix', 'Unix binary ownership')
+    def test_m3_artifacts_belong_to_the_ordinary_test_principal(self):
+        driver = load_driver()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tests = root / 'tests'
+            tests.mkdir()
+            binaries = [tests / name for name in driver.TEST_TARGETS]
+            for binary in binaries:
+                binary.write_text('test artifact')
+            (root / 'artifacts.json').write_text(json.dumps(
+                {name: str(tests / name) for name in driver.TEST_TARGETS}))
+            with patch.object(driver.os, 'chown') as chown:
+                driver.own_test_artifacts(root)
+            self.assertEqual([call.args for call in chown.call_args_list],
+                             [(binary, 40000, 40000) for binary in binaries])
+
     def test_fake_jobs_report_skills_and_select_contract_payload_by_prompt_stage(self):
         harness = load_harness()
         source = Path(__file__).parent / 'fixtures'
@@ -59,10 +97,10 @@ class EvidenceTests(unittest.TestCase):
                                          str(root / 'control/c6-release'))
                     if short == 'b' and persona == 'planner':
                         self.assertNotIn('wait_for_release_file', scenario)
-                    if short == 'main' and persona == 'planner':
+                    if short == 'main' and persona == 'builder':
                         self.assertEqual(scenario['stderr'], 'config invalid\n')
                         self.assertEqual(scenario['exit_code'], 101)
-            timeout = harness.scenario('\n# Goal\nWP14_MAIN execution\n# Stage\npersona: planner\nstage: planning\n',
+            timeout = harness.scenario('\n# Goal\nWP14_MAIN execution\n# Stage\npersona: builder\nstage: build\n',
                                        'codex', root, 'F-C6S5')
             self.assertEqual(timeout['sleep_ms'], 3000)
             self.assertNotIn('wait_for_release_file', timeout)
@@ -195,7 +233,7 @@ class EvidenceTests(unittest.TestCase):
                     return shipped
                 return path
             remove_tree = driver.shutil.rmtree
-            with patch.object(driver, 'Path', staged_path), \
+            with patch.object(driver.os, 'chown'), patch.object(driver, 'Path', staged_path), \
                     patch.object(driver.shutil, 'rmtree', lambda path: remove_tree(staged_path(path))):
                 driver.stage_artifacts()
             for name in ('thala-core', 'thala-daemon'):
@@ -339,7 +377,12 @@ up)
   thala_ctl_ok() { echo "OK $*"; }
   thala_ctl_up "$@";;
 exec)
-  if [[ "$*" == *'doctor --strict'* && "$FAIL_DOCTOR" == 1 ]]; then exit 3; fi
+  if [[ "$*" == *'doctor --strict'* && "$FAIL_DOCTOR" == 1 ]]; then
+    echo 'FAILED doctor'; exit 3
+  fi
+  if [[ "$*" == *'doctor --json'* ]]; then
+    echo '{"entries":[{"kind":"release_rolled_back","detail":"Core health timeout or build mismatch"}]}'; exit 0
+  fi
   echo OK;;
 *) echo OK;;
 esac
@@ -386,6 +429,8 @@ esac
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn('exec doctor --strict', trace)
         self.assertNotIn('exec drain --reopen', trace)
+        self.assertIn('release_rolled_back', result.stderr)
+        self.assertIn('Core health timeout or build mismatch', result.stderr)
 
     def test_s17c_10_image_upgrade_rejects_missing_contract_labels_before_stop(self):
         result, trace = self.run_upgrade(bad_labels=True)

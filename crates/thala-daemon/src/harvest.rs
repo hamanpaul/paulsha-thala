@@ -80,8 +80,9 @@ pub(crate) fn resume_planner_adoptions(
     connection: &Connection,
     git: &thala_git::cli::GitCli,
     claim: &thala_domain::ids::ClaimId,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     let facts = thala_store::facts::load_claim_facts(connection, claim).map_err(store_error)?;
+    let mut changed = false;
     for job in &facts.jobs {
         if job.persona != thala_domain::persona::Persona::Planner
             || !matches!(
@@ -113,8 +114,9 @@ pub(crate) fn resume_planner_adoptions(
             continue;
         }
         adopt_planner_plan(connection, &facts, plan, git).map_err(store_error)?;
+        changed = true;
     }
-    Ok(())
+    Ok(changed)
 }
 
 fn harvest_job(
@@ -353,12 +355,9 @@ fn harvest_job(
     }
     crate::cred_grant::revoke(connection, config, &job.r#ref)?;
     if let Some(plan) = planner_plan {
-        if let Err(error) = adopt_planner_plan(connection, &facts, plan, git) {
-            eprintln!(
-                "Core could not adopt planner output for {}: {error}",
-                job.claim
-            );
-        }
+        // A committed harvest is replayed by resume_planner_adoptions. Propagate
+        // adoption errors; Core must persist a blocked view before deriving again.
+        adopt_planner_plan(connection, &facts, plan, git).map_err(store_error)?;
     }
     Ok(())
 }
@@ -742,16 +741,18 @@ fn adopt_planner_plan(
         },
         seq: Seq(next_seq),
     };
-    let existing_decision: Option<String> = connection
+    let existing_decision: Option<(Option<String>, String)> = connection
         .query_row(
-            "SELECT content_json FROM decisions WHERE decision_id = ?1 AND claim_id = ?2",
-            rusqlite::params![decision.id.as_ref(), plan.claim.as_ref()],
-            |row| row.get(0),
+            "SELECT claim_id, content_json FROM decisions WHERE decision_id = ?1",
+            [decision.id.as_ref()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    if let Some(content) = existing_decision {
-        let existing: Decision = serde_json::from_str(&content)?;
-        if existing.claim != decision.claim || existing.kind != decision.kind {
+    if let Some((claim, content)) = existing_decision {
+        // insert_decision stores only the externally tagged kind in content_json;
+        // the claim belongs to the relational column, not to that JSON document.
+        let existing: DecisionKind = serde_json::from_str(&content)?;
+        if claim.as_deref() != Some(plan.claim.as_ref()) || existing != decision.kind {
             return Err(thala_store::connection::StoreError::InvalidData(
                 "planner adoption decision id 已存在但內容不一致".into(),
             ));

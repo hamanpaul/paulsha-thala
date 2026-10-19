@@ -370,24 +370,6 @@ fn run_tick(
         if let Err(error) = bootstrap_gates(connection, git, &claim.id) {
             eprintln!("gate bootstrap failed for {}: {error}", claim.id);
         }
-        if let Err(error) = crate::harvest::resume_planner_adoptions(connection, git, &claim.id) {
-            eprintln!(
-                "Core could not resume planner adoption for {}: {error}",
-                claim.id
-            );
-        }
-        if let Err(error) = process_claim(
-            connection,
-            config,
-            runtime_instance_id,
-            isolation,
-            git,
-            &claim.id,
-            now,
-        ) {
-            // A malformed claim must not stop other claims from progressing this tick.
-            eprintln!("Core could not reconcile claim {}: {error}", claim.id);
-        }
     }
     if stop_requested(&config.paths.state_dir) {
         return Ok(());
@@ -421,18 +403,29 @@ fn run_tick(
         &process_tree,
         now,
     )?;
-    cleanup::run(connection, config, runtime_instance_id, now)?;
+    // Collect terminal results before deriving new work. A confirmed-exited
+    // planner otherwise looks retryable for one tick before its plan is adopted.
     for claim in &open_claims {
         if stop_requested(&config.paths.state_dir) {
             return Ok(());
         }
-        if let Err(error) = crate::harvest::resume_planner_adoptions(connection, git, &claim.id) {
-            eprintln!(
-                "Core could not resume planner adoption for {}: {error}",
-                claim.id
-            );
+        if !config.repo_id.is_empty() && claim.repo.as_ref() != config.repo_id {
+            continue;
+        }
+        if let Err(error) = process_claim(
+            connection,
+            config,
+            runtime_instance_id,
+            isolation,
+            git,
+            &claim.id,
+            now,
+        ) {
+            // A malformed claim must not stop other claims from progressing this tick.
+            eprintln!("Core could not reconcile claim {}: {error}", claim.id);
         }
     }
+    cleanup::run(connection, config, runtime_instance_id, now)?;
     Ok(())
 }
 
@@ -593,6 +586,25 @@ fn process_claim(
                 return Ok(());
             }
         };
+    // The facts loader must first isolate malformed snapshots. An adoption
+    // read error must not bypass that existing recovery path (C6).
+    let adopted = match crate::harvest::resume_planner_adoptions(connection, git, claim) {
+        Ok(adopted) => adopted,
+        Err(error) => {
+            persist_planner_adoption_failure_view(connection, claim, now, &error)?;
+            return Ok(());
+        }
+    };
+    if adopted {
+        facts = match load_claim_facts_for_tick(connection, claim, runtime_instance_id, now, config)
+        {
+            Ok(facts) => facts,
+            Err(error) => {
+                persist_facts_unavailable_view(connection, claim, now, &error)?;
+                return Ok(());
+            }
+        };
+    }
     let git_reconciliation_path =
         Path::new(&config.paths.state_dir).join("core-git-operation-reconciliation.json");
     if reconcile_pending_git_operations_with_state(
@@ -1242,6 +1254,22 @@ fn persist_facts_unavailable_view(
         current_facts_seq(connection).unwrap_or(Seq(0)),
         now,
     );
+    thala_store::write::persist_derived_view(connection, &view).map_err(store_error)?;
+    Ok(())
+}
+
+fn persist_planner_adoption_failure_view(
+    connection: &Connection,
+    claim: &thala_domain::ids::ClaimId,
+    now: u64,
+    error: &io::Error,
+) -> io::Result<()> {
+    let message = format!("目前受阻：planner plan 採納失敗：{error}");
+    eprintln!("claim {claim}：{message}");
+    let mut view = facts_unavailable_projection(claim.clone(), current_facts_seq(connection)?, now);
+    // Reuse the existing fail-closed projection and store format. The rendered
+    // action carries the actual cause so status/monitor can expose the failure.
+    view.rendered.actions = vec![message];
     thala_store::write::persist_derived_view(connection, &view).map_err(store_error)?;
     Ok(())
 }

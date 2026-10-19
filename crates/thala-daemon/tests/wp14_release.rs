@@ -42,7 +42,28 @@ fn c8_d_container_hot_switch_verifies_executable_as_core_uid() {
         16,
     )
     .unwrap();
-    assert_eq!(capabilities & (1 << 19), 0, "must not grant SYS_PTRACE");
+    if capabilities & (1 << 19) != 0 {
+        // Host root may have SYS_PTRACE. Re-run this exact body with it removed,
+        // so the host --ignored subset exercises the same /proc denial as Docker.
+        let output = Command::new("setpriv")
+            .args([
+                "--bounding-set=-sys_ptrace",
+                "--inh-caps=-sys_ptrace",
+                "--ambient-caps=-sys_ptrace",
+                "--",
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "c8_d_container_hot_switch_verifies_executable_as_core_uid",
+                "--ignored",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        return;
+    }
     let runtime = common::TestRuntime::new().unwrap();
     let mut config = common::daemon_config(&runtime).unwrap();
     config.paths.release_root = runtime
@@ -59,15 +80,37 @@ fn c8_d_container_hot_switch_verifies_executable_as_core_uid() {
     let path = runtime.root.path().join("daemon.json");
     fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
     fs::set_permissions(runtime.root.path(), fs::Permissions::from_mode(0o755)).unwrap();
-    common::initialize_test_store(&config).unwrap();
-    for name in ["state.db", "state.db.maint", "state.db-wal", "state.db-shm"] {
-        let file = Path::new(&config.paths.state_dir).join(name);
-        if file.exists() {
-            thala_daemon::platform::unix::set_owner(&file, 23003, 23003).unwrap();
-        }
-    }
     thala_daemon::platform::unix::set_owner(Path::new(&config.paths.state_dir), 23003, 23003)
         .unwrap();
+    fs::set_permissions(&config.paths.state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    // D-25: the Core principal creates both the database and its maintenance
+    // lock. Root must not create the initial lock, even in a fixture.
+    // Host root-mode may build below a private home; copy the executable into
+    // the traversable fixture root before switching UID.
+    let initializer = runtime.root.path().join("thala-core-init");
+    fs::copy(env!("CARGO_BIN_EXE_thala-core"), &initializer).unwrap();
+    fs::set_permissions(&initializer, fs::Permissions::from_mode(0o555)).unwrap();
+    use std::os::unix::process::CommandExt;
+    let output = Command::new(&initializer)
+        .env_clear()
+        .arg("--config")
+        .arg(&path)
+        .args([
+            "--init",
+            "--volume-set-key",
+            "14141414141414141414141414141414",
+        ])
+        .uid(23003)
+        .gid(23003)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "Core initialization: {output:?}");
+    for file in [
+        config.paths.state_db.clone(),
+        format!("{}.maint", config.paths.state_db),
+    ] {
+        assert_eq!(fs::metadata(file).unwrap().uid(), 23003);
+    }
     let mut connection =
         Some(thala_store::connection::open_path(Path::new(&config.paths.state_db)).unwrap());
     let mut manifests = Vec::new();

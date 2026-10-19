@@ -23,7 +23,93 @@ def load_driver():
     return module
 
 
+def load_harness():
+    path = Path(__file__).with_name('wp14_harness.py')
+    spec = importlib.util.spec_from_file_location('wp14_harness', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 class EvidenceTests(unittest.TestCase):
+    def test_fake_jobs_report_skills_and_select_contract_payload_by_prompt_stage(self):
+        harness = load_harness()
+        source = Path(__file__).parent / 'fixtures'
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for short in ('main', 'b', 'c', 'cancel'):
+                submit, plan = harness.inputs(source, short)
+                (root / (short + '-plan.json')).write_text(json.dumps(plan))
+                self.assertEqual([model['harness'] for model in
+                                  submit['authorization']['allowed_agent_models']],
+                                 ['codex'] if short in ('main', 'cancel') else ['codex', 'claude'])
+                self.assertEqual(submit['claim'], plan['claim'])
+                self.assertEqual(plan['required_closing_operations'],
+                                 ['create_candidate_ref', 'delete_branch'])
+                for persona in ('planner', 'builder', 'reviewer'):
+                    prompt = f'\n# Goal\nWP14_{short.upper()} execution\n# Stage\npersona: {persona}\nstage: test\n'
+                    scenario = harness.scenario(prompt, 'claude' if persona == 'reviewer' else 'codex',
+                                                root, 'F-C6S3')
+                    self.assertTrue(scenario['skill_usage_reported'])
+                    self.assertEqual(scenario['used_skills'], [])
+                    if persona == 'planner':
+                        self.assertEqual(scenario['payload'], plan)
+                    if short == 'c' and persona == 'reviewer':
+                        self.assertEqual(scenario['wait_for_release_file'],
+                                         str(root / 'control/c6-release'))
+                    if short == 'b' and persona == 'planner':
+                        self.assertNotIn('wait_for_release_file', scenario)
+                    if short == 'main' and persona == 'planner':
+                        self.assertEqual(scenario['stderr'], 'config invalid\n')
+                        self.assertEqual(scenario['exit_code'], 101)
+            timeout = harness.scenario('\n# Goal\nWP14_MAIN execution\n# Stage\npersona: planner\nstage: planning\n',
+                                       'codex', root, 'F-C6S5')
+            self.assertEqual(timeout['sleep_ms'], 3000)
+            self.assertNotIn('wait_for_release_file', timeout)
+            with self.assertRaisesRegex(AssertionError, 'WP14 goal'):
+                harness.scenario('unknown input', 'codex', root, 'F-C8A1')
+
+    def test_m3_ordinary_uses_non_pool_uid_and_root_only_runs_ignored(self):
+        driver = load_driver()
+        runner = object.__new__(driver.Driver)
+        runner.suite = 'release-suite'
+        calls = []
+        runner.once = lambda *args, **kwargs: (
+            calls.append((args, kwargs)) or subprocess.CompletedProcess(args, 0, '', ''))
+        with redirect_stdout(StringIO()):
+            runner.suite_case('c5')
+            runner.suite_case('uid', 'root')
+        self.assertEqual(calls[0][1]['user'], '40000:40000')
+        self.assertEqual(calls[1][1]['user'], '0:0')
+
+    def test_lifecycle_boot_passes_harness_paths_to_daemon_process_environment(self):
+        driver = load_driver()
+        runtime = object.__new__(driver.Runtime)
+        runtime.name, runtime.label, runtime.mounts = 'thala-wp14-probe', 'probe', []
+        runtime.ready = lambda: None
+        runner = object.__new__(driver.Driver)
+        runner.release, runner.containers = 'thala-ci-release', []
+        calls = []
+        runner.dock = lambda *args: calls.append(args)
+        runtime.driver = runner
+        runtime.start()
+        for harness in ('codex', 'claude'):
+            self.assertIn('THALA_' + harness.upper() + '_BIN=/etc/thala/wp14-' + harness,
+                          calls[0])
+
+    def test_failed_lifecycle_probe_reports_contract_mismatch_and_streams(self):
+        driver = load_driver()
+        runtime = object.__new__(driver.Runtime)
+        data = {'job_results': [{'failure_class': 'contract_violation',
+                                'mismatch_json': '{"reason":"skills missing"}'}],
+                'core.log': 'Core adoption failed', 'logs': {'job@1': {
+                    'stderr.log': 'wrapper diagnostic'}}}
+        runtime.observe = lambda: data
+        with self.assertRaisesRegex(AssertionError, 'skills missing') as raised:
+            runtime.wait_for('before injection', lambda: False, timeout=0)
+        self.assertIn('Core adoption failed', str(raised.exception))
+        self.assertIn('wrapper diagnostic', str(raised.exception))
+
     def test_uid_nested_helper_summary_is_checked_as_separate_known_invocation(self):
         driver = load_driver()
         parent = 's11_6_wrapper_logs_follow_core_readable_runtime_permissions'
@@ -147,18 +233,24 @@ else:
             executable.chmod(0o755)
             manifest = root / 'artifacts.json'
             manifest.write_text(json.dumps({'uid': str(executable)}))
+            passwd = root / 'passwd'
+            passwd.write_text('root:x:0:0::/:/bin/sh\nthala-core:x:23003:23003::/state:/bin/sh\n')
             output = StringIO()
             home = root / 'home'
             home.mkdir()
             original = Path.cwd()
             def suite_path(path):
-                return manifest if str(path) == '/wp14/artifacts.json' else Path(path)
+                if str(path) == '/wp14/artifacts.json':
+                    return manifest
+                return passwd if str(path) == '/etc/passwd' else Path(path)
             try:
                 os.chdir(root)
                 with redirect_stdout(output), patch.dict(os.environ, HOME=str(home)), \
                         patch.object(driver, 'Path', suite_path):
                     for selection in ('ordinary', 'root'):
-                        driver.inside_suite('uid', selection)
+                        with patch.object(driver.os, 'getuid', return_value=(
+                                40000 if selection == 'ordinary' else 0), create=True):
+                            driver.inside_suite('uid', selection)
             finally:
                 os.chdir(original)
             self.assertEqual(output.getvalue().count('WP14 verified test bodies uid:'), 2)

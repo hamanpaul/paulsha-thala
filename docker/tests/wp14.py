@@ -141,63 +141,32 @@ def core(*args, check=True):
     })
 
 
-def inside_c6_inputs(repo, control):
-    """Three simultaneous claims; B's local gate/C's Claude review outlive A's fault."""
+def inside_repo_inputs(repo, case):
+    """Use the known WP9 plan, gates and closing operations for every workload."""
+    from wp14_harness import inputs
     source = Path('/wp14/source/docker/tests/fixtures')
     gates = repo / '.thala/gates'
     gates.mkdir(parents=True)
     for name in ('unit', 'integration'):
         shutil.copy2(source / ('wp9-gate-' + name + '.json'), gates / (name + '.json'))
     (repo / 'wp9_candidate.py').write_text("EXPECTED = 'WP9 candidate'\n")
-    (repo / 'gate.py').write_text(
-        "from pathlib import Path\nimport time, wp9_candidate\n"
-        "deadline = time.monotonic() + 120\n"
+    waiting = (
+        "deadline = time.monotonic() + 180\n"
         "while not Path('/claim/wp14/control/c6-release').exists():\n"
         " assert time.monotonic() < deadline, 'C6 fixture release timed out'\n"
-        " time.sleep(.02)\n"
+        " time.sleep(.02)\n") if case in ('F-C6S3', 'F-C6S5') else ''
+    (repo / 'gate.py').write_text(
+        "from pathlib import Path\nimport time, wp9_candidate\n" + waiting +
         "assert Path('wp9-output.txt').read_text().strip() == wp9_candidate.EXPECTED\n")
-    for short in ('b', 'c'):
-        claim = 'wp14-' + short
-        submit = json.loads((source / 'wp9-submit.json').read_text())
-        submit['claim'] = claim
-        submit['spec']['id'] = 'spec-' + claim
-        submit['spec']['goal'] = 'WP14_' + short.upper() + ' independent execution'
-        submit['authorization']['max_concurrent_jobs_per_subscription'] = 4
-        submit['authorization']['independence'] = 'none'
-        submit['budget']['id'] = 'budget-' + claim
-        submit['budget']['owner']['claim'] = claim
+    for short in ('main', 'cancel', 'b', 'c'):
+        submit, plan = inputs(source, short)
+        if case == 'F-C6S5' and short == 'main':
+            submit['authorization']['retry_limit'] = 1
         write_json(FIXTURE / (short + '-submit.json'), submit)
-        plan = json.loads((source / 'wp9-plan.json').read_text())
-        plan['claim'], plan['id'] = claim, 'plan-' + claim
-        sequence = control / ('sequence-' + short)
-        sequence.write_text('0')
-        sequence.chmod(0o666)
-        write_json(FIXTURE / (short + '-scenario.json'), {
-            'harness_from_executable': True, 'paid_call': False,
-            'model': 'gpt-6-luna', 'codex_rollout_models': ['gpt-6-luna'],
-            'codex_thread_id': claim, 'claude_assistant_identity': True,
-            'launch_sequence_state': str(sequence),
-            'launch_sequence': [
-                {'status': 'success', 'payload': plan},
-                {'status': 'success', 'payload': {}, 'write_file': 'wp9-output.txt',
-                 'write_content': 'WP9 candidate\n',
-                 'git_actions': [['add', 'wp9-output.txt'], ['commit', '-m', 'C6 candidate']]},
-                {'status': 'success', 'model': 'claude-haiku-5-5', 'payload': {'findings': []},
-                 'write_file': None, 'git_actions': [],
-                 'wait_for_release_file': str(control / 'c6-release'), 'wait_timeout_ms': 120000},
-            ],
-        })
+        write_json(FIXTURE / (short + '-plan.json'), plan)
     for path in repo.rglob('*'):
         if '.git' not in path.parts:
             os.chown(path, CORE, CORE)
-    Path('/etc/thala/wp14-select.py').write_text(
-        'import os, sys\n'
-        'body = sys.stdin.buffer.read()\n'
-        'for short in ("b", "c"):\n'
-        ' if ("WP14_" + short.upper()).encode() in body:\n'
-        '  os.environ["THALA_FAKE_SCENARIO"] = "/claim/wp14/" + short + "-scenario.json"\n'
-        '  break\n'
-        'os.execv("/opt/harness/bin/" + sys.argv[1], [sys.argv[1], *sys.argv[2:]])\n')
 
 
 def inside_configure(case):
@@ -206,16 +175,17 @@ def inside_configure(case):
         assert json.loads(run(['/opt/thala/bin/' + name, '--build-info']).stdout)[
             'build_flavor'] == 'release', name
     control = FIXTURE / 'control'
-    skills = Path('/skills/gen-0')
+    skills = Path('/skills/gen-smoke')
     skills.mkdir()
     (skills / '.complete').touch()
     skills_owner = Path('/skills').stat().st_uid
     os.chown(skills, skills_owner, skills_owner)
     os.chown(skills / '.complete', skills_owner, skills_owner)
-    Path('/skills/current').symlink_to('gen-0')
+    Path('/skills/current').symlink_to('gen-smoke')
     config = json.loads(Path('/opt/thala/daemon.default.json').read_text())
     config.update(repo_id='repo', tick_interval_ms=100, retention_secs=3600,
-                  kill_grace_secs=1, straggler_grace_secs=2)
+                  kill_grace_secs=1, straggler_grace_secs=2,
+                  discovery_interval_secs=1, credential_poll_secs=1, skill_scan_interval_secs=1)
     # Test timeouts do not alter result classification or retry expectations.
     config['job_timeout_secs'] = dict(planner=180, builder=180, reviewer=180)
     if case == 'F-C6S5':
@@ -227,12 +197,12 @@ def inside_configure(case):
         condition = '[ "${1-}" = exec ]' if name == 'codex' else '[ "${1-}" = -p ]'
         shim.write_text('#!/bin/sh\nset -eu\nunset THALA_FAKE_SCENARIO\n'
                         f'if {condition}; then\n'
-                        f' export THALA_FAKE_SCENARIO={FIXTURE}/{name}.json\n'
+                        ' export THALA_FAKE_DEBUG=1\n'
                         f' export THALA_FAKE_PAID_COUNT={control}/paid\n'
                         f' export THALA_FAKE_EXEC_COUNT={control}/exec\n'
                         ' printf "WP14 before stdout\\n"\n'
                         ' printf "WP14 before stderr\\n" >&2\n'
-                        f' if [ -f /etc/thala/wp14-select.py ]; then exec python3 /etc/thala/wp14-select.py {name} "$@"; fi\nfi\n'
+                        f' exec python3 /etc/thala/wp14-harness.py launch {name} {case} {FIXTURE} /opt/harness/bin/{name} "$@"\nfi\n'
                         f'exec /opt/harness/bin/{name} "$@"\n')
         shim.chmod(0o555)
         config['harness_executables'][name] = str(shim)
@@ -283,41 +253,14 @@ def inside_prepare(case):
     core('/usr/bin/git', '-C', repo, 'config', 'user.email', 'fixture@example.invalid')
     (repo / 'input.txt').write_text('WP14 temporary fixture\n')
     os.chown(repo / 'input.txt', CORE, CORE)
-    if case in ('F-C6S3', 'F-C6S5'):
-        inside_c6_inputs(repo, control)
+    inside_repo_inputs(repo, case)
     core('/usr/bin/git', '-C', repo, 'add', '.')
     core('/usr/bin/git', '-C', repo, 'commit', '-q', '-m', 'WP14 fixture input')
     for name in ('worktrees', 'logs'):
         path = repo / '.git' / name
         path.mkdir(exist_ok=True)
         os.chown(path, CORE, CORE)
-    source = Path('/wp14/source/docker/tests/fixtures/wp4a1-init2-submit.json')
-    submit = json.loads(source.read_text())
-    submit['claim'] = 'wp14-main'
-    submit['spec']['id'] = 'spec-wp14-main'
-    submit['authorization']['retry_limit'] = 2
-    if case in ('F-C6S3', 'F-C6S5'):
-        submit['authorization']['max_concurrent_jobs_global'] = 8
-        submit['authorization']['max_concurrent_jobs_per_subscription'] = 4
-    if case == 'F-C6S5':
-        submit['authorization']['retry_limit'] = 1
-    submit['budget']['id'] = 'budget-wp14-main'
-    submit['budget']['owner']['claim'] = 'wp14-main'
-    # A planner result is deliberately not a valid plan: it remains collected
-    # history without creating unrelated build jobs after the lifecycle probe.
-    scenario = dict(paid_call=False, model='gpt-6-luna', codex_rollout_models=['gpt-6-luna'],
-                    codex_thread_id='wp14-main', status='success', payload={},
-                    stdout='WP14 stdout complete\n', stderr='WP14 stderr complete\n',
-                    wait_for_release_file=str(control / 'release'), wait_timeout_ms=180000)
-    if case == 'F-C6S3':
-        scenario.update(stderr='config invalid', exit_code=101)
-    if case == 'F-C6S5':
-        scenario.pop('wait_for_release_file')
-        scenario['sleep_ms'] = 3000
-    write_json(FIXTURE / 'submit.json', submit)
-    write_json(FIXTURE / 'codex.json', scenario)
-    write_json(FIXTURE / 'claude.json', dict(paid_call=False, model='claude-haiku-5-5',
-                                          claude_assistant_identity=True, payload={}))
+    shutil.copy2(FIXTURE / 'main-submit.json', FIXTURE / 'submit.json')
 
 
 def inside_observe():
@@ -327,6 +270,7 @@ def inside_observe():
     counts = ('claims', 'candidates', 'evidence', 'budget_ledger')
     data = {name: [] for name in tables}
     data['counts'] = {}
+    data['quota'] = {}
     if Path('/state/state.db').is_file():
         with sqlite3.connect('file:/state/state.db?mode=ro', uri=True, timeout=5) as connection:
             connection.row_factory = sqlite3.Row
@@ -336,6 +280,17 @@ def inside_observe():
                          for name in tables if name in present})
             data['counts'] = {name: connection.execute('SELECT count(*) FROM ' + name).fetchone()[0]
                               for name in counts if name in present}
+            if 'snapshots' in present:
+                for (body,) in connection.execute(
+                        "SELECT body_json FROM snapshots WHERE kind='quota' ORDER BY observed_seq DESC"):
+                    quota = json.loads(body)['quota']
+                    data['quota'].setdefault(quota['agent_model']['harness'], quota)
+    data['credential_cache_ready'] = all(
+        (Path('/run/thala/cred') / cached).is_file()
+        and (Path('/run/thala/cred') / cached).read_bytes()
+        == (Path('/run/thala-cred-src') / source).read_bytes()
+        for source, cached in (('codex/auth.json', '.codex/auth.json'),
+                               ('claude/.credentials.json', '.claude/.credentials.json')))
     for name in ('daemon-ready', 'core-runtime', 'core-tick', 'daemon-doctor'):
         path = Path('/state') / (name + '.json')
         data[name] = json.loads(path.read_text()) if path.is_file() else None
@@ -346,6 +301,8 @@ def inside_observe():
     data['builtin'] = json.loads(Path('/opt/thala/builtin-release/manifest.json').read_text())
     paid = FIXTURE / 'control/paid'
     data['paid'] = int(paid.read_text()) if paid.is_file() else None
+    core_log = Path('/state/core.log')
+    data['core.log'] = core_log.read_text(errors='replace')[-16384:] if core_log.is_file() else None
     data['logs'] = {}
     for row in data['jobs']:
         directory = Path('/claim/runtime') / f"job-{row['job_id']}@{row['attempt']}"
@@ -353,7 +310,7 @@ def inside_observe():
         for name in ('launch.json', 'runtime.json', 'terminal.json'):
             path = directory / name
             entry[name] = json.loads(path.read_text()) if path.exists() else None
-        for name in ('stdout.log', 'stderr.log'):
+        for name in ('stdout.log', 'stderr.log', 'wrapper.stderr.log'):
             path = directory / name
             entry[name] = path.read_text(errors='replace')[-8192:] if path.is_file() else None
         data['logs'][f"{row['job_id']}@{row['attempt']}"] = entry
@@ -361,13 +318,8 @@ def inside_observe():
 
 
 def inside_cancel_input():
-    submit = json.loads((FIXTURE / 'submit.json').read_text())
-    submit['claim'] = 'wp14-cancel'
-    submit['spec']['id'] = 'spec-wp14-cancel'
-    submit['budget']['id'] = 'budget-wp14-cancel'
-    submit['budget']['owner']['claim'] = 'wp14-cancel'
+    # The cancel claim has its own valid planner payload, selected from its goal.
     (FIXTURE / 'control/release').unlink()
-    write_json(FIXTURE / 'cancel-submit.json', submit)
 
 
 def test_names(executable, *filters, required=True):
@@ -378,6 +330,12 @@ def test_names(executable, *filters, required=True):
 
 
 def inside_suite(suite, selection='ordinary'):
+    if selection == 'ordinary':
+        assert os.getuid() == 40000, ('ordinary tests require a non-pool UID', os.getuid())
+        image_uids = {int(line.split(':')[2]) for line in Path('/etc/passwd').read_text().splitlines()}
+        assert 40000 not in image_uids, 'ordinary UID must not be an image service/pool account'
+    elif selection == 'root':
+        assert os.getuid() == 0, ('ignored root tests require root', os.getuid())
     manifest = json.loads(Path('/wp14/artifacts.json').read_text())
     executable = manifest[suite]
     filters = ['c4_1302_live_'] if selection == 'live' else (
@@ -606,7 +564,8 @@ RUN chmod 0555 /opt/thala/bin/thala-core && rm -rf /opt/thala/builtin-release &&
             self.results.append((label, False))
             print(f'FAIL {label} {FIXTURES.get(label, label)}: {error}', flush=True)
 
-    def suite_case(self, suite, selection='ordinary', user='0', image=None):
+    def suite_case(self, suite, selection='ordinary', user=None, image=None):
+        user = user or ('0:0' if selection == 'root' else '40000:40000')
         result = self.once(image or self.suite, '/usr/bin/tini', '-s', '--', 'python3', '/wp14/source/docker/tests/wp14.py',
                            'suite', suite, selection, user=user, timeout=1800)
         print(result.stdout + result.stderr, flush=True)
@@ -644,6 +603,7 @@ class Runtime:
         for name in ('config', 'creds', 'skills'):
             (self.host / name).mkdir(parents=True)
         shutil.copy2(driver.root / 'docker/tests/wp14.py', self.host / 'config/wp14-observe.py')
+        shutil.copy2(driver.root / 'docker/tests/wp14_harness.py', self.host / 'config/wp14-harness.py')
         self.volumes = {kind: driver.prefix + '-' + case.lower() + '-' + kind
                         for kind in ('state', 'git', 'claim', 'releases')}
         self.label = driver.prefix + '-' + case.lower()
@@ -684,7 +644,9 @@ class Runtime:
                     '--security-opt=no-new-privileges', '--pids-limit', '4096',
                     '--tmpfs', '/run/thala:rw,nosuid,nodev,mode=0755',
                     '--tmpfs', '/tmp:rw,exec,nosuid,nodev,mode=1777',
-                    *mounts, '--env', 'THALA_CONFIG=' + CONFIG, image)
+                    *mounts, '--env', 'THALA_CONFIG=' + CONFIG,
+                    '--env', 'THALA_CODEX_BIN=/etc/thala/wp14-codex',
+                    '--env', 'THALA_CLAUDE_BIN=/etc/thala/wp14-claude', image)
         self.ready()
 
     def exec(self, *args, user='0', check=True, timeout=120):
@@ -710,16 +672,33 @@ class Runtime:
     def observe(self):
         return json.loads(self.exec('python3', '/etc/thala/wp14-observe.py', 'observe').stdout)
 
+    def wait_for(self, description, probe, timeout=120):
+        try:
+            return wait_for(description, probe, timeout)
+        except AssertionError as error:
+            # Includes mismatch_json, exact stderr, terminal facts and Core log.
+            raise AssertionError(f'{error}\nWP14 diagnostics: '
+                                 + json.dumps(self.observe(), sort_keys=True)) from error
+
+    def credentials_ready(self):
+        def discovered():
+            data = self.observe()
+            return data['credential_cache_ready'] and all(
+                data['quota'].get(name, {}).get('credential_ok')
+                and data['quota'][name]['cli_present'] for name in ('codex', 'claude'))
+        self.wait_for('fake credentials cached and both harnesses discovered', discovered, timeout=45)
+
     def submit(self):
+        self.credentials_ready()
         self.cli('intake', 'open')
         self.cli('submit', '--file', str(FIXTURE / 'submit.json'))
-        job = wait_for('launched job ' + self.case, self.launched)
+        job = self.wait_for('launched job ' + self.case, self.launched)
         def started():
             data = self.observe()
             logs = data['logs'][f"{job['job_id']}@{job['attempt']}"]
             return all(logs[stream + '.log'] and 'WP14 before ' + stream in logs[stream + '.log']
                        for stream in ('stdout', 'stderr'))
-        wait_for('job produced both streams before injection', started)
+        self.wait_for('job produced both streams before injection', started)
         return job
 
     def launched(self, claim='wp14-main'):
@@ -738,7 +717,7 @@ class Runtime:
 
     def finish(self, before, outcome='completed', same=True):
         self.release_job()
-        data = wait_for('durable collection ' + self.case, lambda: self.collected(before))
+        data = self.wait_for('durable collection ' + self.case, lambda: self.collected(before))
         jobs = [row for row in data['jobs'] if row['job_id'] == before['job_id']]
         assert len(jobs) == before['attempt'], ('unexpected retry', jobs)
         after = next(row for row in jobs if row['attempt'] == before['attempt'])
@@ -768,6 +747,7 @@ class Runtime:
 
 
 def c6_ready(runtime):
+    runtime.credentials_ready()
     runtime.cli('intake', 'open')
     for short in ('b', 'c'):
         runtime.cli('submit', '--file', str(FIXTURE / (short + '-submit.json')))
@@ -779,7 +759,7 @@ def c6_ready(runtime):
                 and row['agent_harness'] == 'claude' and row['state'] == 'launched'
                 for row in data['jobs'])
         return b and c
-    wait_for('C6 independent local gate B and Claude review C are running', simultaneous)
+    runtime.wait_for('C6 independent local gate B and Claude review C are running', simultaneous)
 
 
 def c6_finished(runtime):
@@ -806,7 +786,7 @@ def c6_finished(runtime):
                     '請主 agent 處理阻塞：沒有可用的 agent model']:
                 return None
         return data
-    data = wait_for('C6 independent claims finish after executor failure', completed)
+    data = runtime.wait_for('C6 independent claims finish after executor failure', completed)
     assert data['paid'] == 0
     main_jobs = [row for row in data['jobs'] if row['claim_id'] == 'wp14-main']
     if runtime.case == 'F-C6S3':
@@ -993,6 +973,11 @@ def ctl_docker():
         translated.append(arg)
     if translated and translated[0] == 'run' and '--name' not in translated:
         translated[1:1] = ['--name', os.environ['WP14_PREFIX'] + '-ctl-' + uuid.uuid4().hex[:8]]
+    if translated and translated[0] == 'run':
+        # Keep the fixture harness resolution identical after thala-ctl recreates
+        # the container. These paths are in the existing fixture config mount.
+        translated[1:1] = ['--env', 'THALA_CODEX_BIN=/etc/thala/wp14-codex',
+                           '--env', 'THALA_CLAUDE_BIN=/etc/thala/wp14-claude']
     assert not any(arg in ('--privileged', '--pid=host', '--network=host') for arg in translated)
     with open(os.environ['WP14_TRACE'], 'a') as trace:
         trace.write(json.dumps(translated) + '\n')

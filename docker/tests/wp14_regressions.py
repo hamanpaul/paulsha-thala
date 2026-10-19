@@ -69,6 +69,20 @@ class EvidenceTests(unittest.TestCase):
             with self.subTest(changed=changed), self.assertRaises(AssertionError):
                 driver.check_candidate_execution(bad, job, measured)
 
+    def test_rel1_requires_target_build_path_and_approved_sha_by_core_uid(self):
+        driver = load_driver()
+        approved_sha = 'a' * 64
+        expected_path = '/releases/build-1234567890abcdef/thala-core'
+        core_exe = dict(path=expected_path, sha256=approved_sha, uid=driver.CORE)
+        driver.check_rel1_core_execution(core_exe, expected_path, approved_sha)
+        for changed in ('path', 'sha256', 'uid'):
+            bad = copy.deepcopy(core_exe)
+            if changed == 'path': bad['path'] = '/releases/wrong/thala-core'
+            if changed == 'sha256': bad['sha256'] = 'b' * 64
+            if changed == 'uid': bad['uid'] = 0
+            with self.subTest(changed=changed), self.assertRaises(AssertionError):
+                driver.check_rel1_core_execution(bad, expected_path, approved_sha)
+
     def finish_observation(self):
         job = dict(job_id='build-job', claim_id='wp14-main', stage_id='build', attempt=1,
                    generation=1, runtime_instance_id='instance', pid=41,
@@ -162,7 +176,10 @@ class EvidenceTests(unittest.TestCase):
         runner.release_tag, runner.test_tag = 'thala-ci-release', 'thala-ci-test'
         runner.inspect_image = lambda tag, flavor: (tag, {})
         left = dict(passwd='uid1', group='gid1', packages='packages1',
-                    opt_layout={'daemon.default.json': 'sha1'}, scripts='scripts1', entrypoint='init1')
+                    opt_layout={'daemon.default.json': 'sha1',
+                                'node/bin/node': [0o755, 0, 0, ['file', 'sha-node']],
+                                'rust/cargo/bin/rustc': [0o755, 0, 0, ['file', 'sha-rustc']]},
+                    scripts='scripts1', entrypoint='init1')
         right = copy.deepcopy(left)
         runner.once = lambda image, *args, **kwargs: SimpleNamespace(
             stdout=json.dumps(left if image == runner.release_tag else right))
@@ -173,6 +190,18 @@ class EvidenceTests(unittest.TestCase):
             right = {**left, field: 'different'}
             with self.subTest(field=field), self.assertRaisesRegex(AssertionError, field):
                 runner.verify_runtime_base()
+        # Counter-examples: replacing rustc or node in ci-test must fail
+        for tool in ('rust/cargo/bin/rustc', 'node/bin/node'):
+            tampered = copy.deepcopy(left)
+            tampered['opt_layout'][tool] = [0o755, 0, 0, ['file', 'tampered-sha']]
+            with self.subTest(tampered_tool=tool), self.assertRaisesRegex(AssertionError, 'runtime-base mismatch'):
+                driver.check_runtime_base_proof(left, tampered)
+        for missing in ('node', 'rust'):
+            missing_tool = copy.deepcopy(left)
+            missing_tool['opt_layout'] = {k: v for k, v in missing_tool['opt_layout'].items()
+                                          if not k.startswith(missing + '/')}
+            with self.subTest(missing_toolchain=missing), self.assertRaisesRegex(AssertionError, f'missing {missing} toolchain'):
+                driver.check_runtime_base_proof(missing_tool, missing_tool)
         right = {}
         with self.assertRaisesRegex(AssertionError, 'incomplete runtime-base proof'):
             runner.verify_runtime_base()

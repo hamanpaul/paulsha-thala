@@ -8,6 +8,7 @@ No Docker executable/socket is installed or mounted inside a container.
 """
 
 import collections
+import copy
 import hashlib
 import json
 import os
@@ -476,6 +477,17 @@ def image_name(value):
     return value
 
 
+def check_runtime_base_proof(release, test):
+    required = {'passwd', 'group', 'packages', 'opt_layout', 'scripts', 'entrypoint'}
+    assert release.keys() == test.keys() == required, ('incomplete runtime-base proof', release, test)
+    for toolchain in ('node', 'rust'):
+        assert any(key.startswith(toolchain + '/') for key in release['opt_layout']), (
+            f'missing {toolchain} toolchain in runtime-base proof', release['opt_layout'].keys())
+    differences = {key: {'ci-release': release.get(key), 'ci-test': test.get(key)}
+                   for key in release.keys() | test.keys() if release.get(key) != test.get(key)}
+    assert not differences, ('runtime-base mismatch', differences)
+
+
 class Driver:
     def __init__(self, release, test, root):
         self.root = root
@@ -524,7 +536,7 @@ def tree(root, excluded=()):
 print(json.dumps(dict(
     passwd=sha(pathlib.Path('/etc/passwd')), group=sha(pathlib.Path('/etc/group')),
     packages=subprocess.check_output(['dpkg-query', '-W', '-f=${Package} ${Version} ${Architecture}\n'], text=True),
-    opt_layout=tree(pathlib.Path('/opt/thala'), ('bin', 'builtin-release')),
+    opt_layout=tree(pathlib.Path('/opt'), ('thala/bin', 'thala/builtin-release')),
     scripts=tree(pathlib.Path('/usr/share/thala')),
     entrypoint={name: sha(pathlib.Path(name)) for name in
                 ('/usr/bin/tini', '/opt/thala/bin/thala-init')}
@@ -532,14 +544,20 @@ print(json.dumps(dict(
 '''
         release = json.loads(self.once(self.release, 'python3', '-c', script).stdout)
         test = json.loads(self.once(self.test, 'python3', '-c', script).stdout)
-        required = {'passwd', 'group', 'packages', 'opt_layout', 'scripts', 'entrypoint'}
-        assert release.keys() == test.keys() == required, ('incomplete runtime-base proof', release, test)
-        differences = {key: {'ci-release': release.get(key), 'ci-test': test.get(key)}
-                       for key in release.keys() | test.keys() if release.get(key) != test.get(key)}
-        assert not differences, ('runtime-base mismatch', differences)
+        check_runtime_base_proof(release, test)
+        for path_suffix in ('rustc', 'node'):
+            target_key = next((k for k in test['opt_layout'] if k.endswith('/' + path_suffix) or k == path_suffix), None)
+            assert target_key, f'toolchain binary {path_suffix} not found in opt_layout'
+            tampered_test = copy.deepcopy(test)
+            tampered_test['opt_layout'][target_key] = [0o755, 0, 0, ['file', '0' * 64]]
+            try:
+                check_runtime_base_proof(release, tampered_test)
+                raise AssertionError(f'verify_runtime_base failed to reject tampered {path_suffix}')
+            except AssertionError as error:
+                assert f'verify_runtime_base failed to reject tampered {path_suffix}' not in str(error)
         digest = hashlib.sha256(json.dumps(release, sort_keys=True).encode()).hexdigest()
         print('PASS runtime-base equivalent-content sha256=' + digest
-              + ' basis=passwd,group,dpkg-packages,opt-thala-layout,base-scripts,tini,thala-init'
+              + ' basis=passwd,group,dpkg-packages,opt-layout,base-scripts,tini,thala-init'
               + ' excluded=variant-bin,builtin-release', flush=True)
 
     def once(self, image, *args, mounts=(), user='0', timeout=120):
@@ -914,6 +932,12 @@ def check_candidate_execution(data, job, measurement):
     assert job['expected_build_id'] == expected, (candidate, job, result)
 
 
+def check_rel1_core_execution(core_exe, expected_path, approved_sha):
+    assert core_exe['uid'] == CORE, core_exe
+    assert core_exe['path'] == expected_path, (core_exe, expected_path)
+    assert core_exe['sha256'] == approved_sha, (core_exe, approved_sha)
+
+
 def candidate_parity(driver):
     runtime = Runtime(driver, 'F-CT6')
     try:
@@ -1129,6 +1153,30 @@ def lifecycle(driver, case):
             assert current['core-runtime']['pid'] != initial['core-runtime']['pid']
             assert current['core-runtime']['build'] == manifest['source_tree'], current['core-runtime']
             assert current['current'] != initial['current']
+            core_pid = current['core-runtime']['pid']
+            expected_exe = str(Path('/releases') / current['current'] / 'thala-core')
+            proc_script = r'''
+import hashlib, json, os, pathlib, sys
+pid = sys.argv[1]
+exe = '/proc/' + pid + '/exe'
+target = os.readlink(exe)
+digest = hashlib.sha256(pathlib.Path(exe).read_bytes()).hexdigest()
+print(json.dumps(dict(path=target, sha256=digest, uid=os.getuid())))
+'''
+            core_exe = json.loads(runtime.exec(
+                'python3', '-c', proc_script, str(core_pid), user=f'{CORE}:{CORE}').stdout)
+            check_rel1_core_execution(core_exe, expected_exe, driver.candidate_sha)
+            for bad_path in ('/opt/thala/bin/thala-core', '/releases/wrong/thala-core'):
+                try:
+                    check_rel1_core_execution({**core_exe, 'path': bad_path}, expected_exe, driver.candidate_sha)
+                    raise AssertionError('F-REL1 accepted wrong executable path')
+                except AssertionError as error:
+                    assert 'F-REL1 accepted wrong executable path' not in str(error)
+            try:
+                check_rel1_core_execution({**core_exe, 'sha256': '0' * 64}, expected_exe, driver.candidate_sha)
+                raise AssertionError('F-REL1 accepted wrong executable digest')
+            except AssertionError as error:
+                assert 'F-REL1 accepted wrong executable digest' not in str(error)
             same_job(before, runtime.launched())
             runtime.finish(before)
         elif case in ('F-C6S3', 'F-C6S5'):

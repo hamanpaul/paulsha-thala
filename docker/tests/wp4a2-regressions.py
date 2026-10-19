@@ -115,6 +115,11 @@ class DriverTests(unittest.TestCase):
             self.assertIn('"thread_id":"wp4b-smoke"', result.stdout)
             payload = json.loads((home / 'payload.json').read_text())
             self.assertEqual(payload['id'], 'installer-smoke-plan')
+            # C9 has one workspace slot. A completed builder cannot release it
+            # until Core preserves its output through a candidate ref. Clearing
+            # these operations deadlocks review behind the retained worktree.
+            self.assertIn('create_candidate_ref', payload['required_closing_operations'])
+            self.assertIn('delete_branch', payload['required_closing_operations'])
             self.assertTrue(payload['skill_usage_reported'], 'shipped tables require a usage report')
             self.assertEqual((fixture / 'fake/sequence').read_text(), '1')
             repo = root / 'repo'

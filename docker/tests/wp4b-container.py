@@ -108,9 +108,10 @@ class Acceptance:
     def claim_diagnostics(self, claim):
         # Preserve the original failure even if part of the diagnostic is unavailable.
         claim_literal = "'" + claim.replace("'", "''") + "'"
-        for table in ('claims', 'plans', 'derived_views', 'jobs', 'job_results', 'launch_refusals'):
+        for table in ('claims', 'plans', 'derived_views', 'jobs', 'job_results', 'launch_refusals',
+                      'worktrees', 'uid_leases', 'candidate_refs'):
             try:
-                if table in ('job_results', 'launch_refusals'):
+                if table in ('job_results', 'launch_refusals', 'uid_leases'):
                     query = (f'SELECT * FROM {table} WHERE job_id IN '
                              f'(SELECT job_id FROM jobs WHERE claim_id={claim_literal})')
                 else:
@@ -408,7 +409,10 @@ class Acceptance:
         # Read-only fixture workload: planner, empty commit candidate, gate, review, local merge.
         # Final approval remains the normal CLI authority (no direct closure writes).
         plan = json.loads((REPO / 'docker/tests/fixtures/wp9-plan.json').read_text())
-        plan.update(id='installer-smoke-plan', claim='smoke-fixed', required_closing_operations=[])
+        # Preserve candidate-ref creation and branch cleanup from the source plan.
+        # The built-in smoke permits one workspace: without the ref, cleanup must
+        # retain the builder's output and review can never acquire that workspace.
+        plan.update(id='installer-smoke-plan', claim='smoke-fixed')
         plan['stages'] = [stage for stage in plan['stages'] if stage['id'] != 'integration-gate']
         plan['gate_pins'] = [pin for pin in plan['gate_pins'] if pin['gate'] != 'integration']
         plan['acceptance_mapping'].pop('AC-3')
@@ -472,6 +476,23 @@ class Acceptance:
         eventually(lambda: self.cli('health', expected=None) == 'healthy\n')
 
     def submit_smoke(self):
+        # Health does not imply that discovery has finished. F-CTL6 removed the
+        # Claude credential earlier; require the new generation and both free
+        # login observations before dispatching the independent review workload.
+        self.py('from pathlib import Path\n'
+                'for source, cached in [("codex/auth.json", ".codex/auth.json"), '
+                '("claude/.credentials.json", ".claude/.credentials.json")]:\n'
+                ' a=Path("/run/thala-cred-src")/source;b=Path("/run/thala/cred")/cached\n'
+                ' assert a.is_file() and b.is_file() and a.read_bytes()==b.read_bytes(), source\n')
+        def credentials_ready():
+            rows = self.db("SELECT body_json FROM snapshots WHERE kind='quota' ORDER BY observed_seq DESC")
+            latest = {}
+            for (body,) in rows:
+                quota = json.loads(body)['quota']
+                latest.setdefault(quota['agent_model']['harness'], quota)
+            return all(latest.get(name, {}).get('credential_ok')
+                       and latest[name]['cli_present'] for name in ('codex', 'claude'))
+        eventually(credentials_ready, timeout=45)
         self.ctl('exec', 'submit', '--smoke', '--claim-id', 'smoke-fixed')
 
     def smoke_done(self):
@@ -503,6 +524,18 @@ class Acceptance:
         assert ['intake_closed', 'installer'] in self.gates() or any(row[0] == 'intake_closed' for row in self.gates())
         assert self.db("SELECT count(*) FROM claims") == [[1]]
         assert self.db("SELECT count(*) FROM jobs WHERE agent_harness='pi'") == [[0]]
+        # One workspace means the completed builder must be preserved and
+        # reclaimed before the independently selected reviewer is dispatched.
+        assert self.db("SELECT count(*) FROM candidate_refs r JOIN candidates c "
+                       "ON c.candidate_id=r.candidate_id JOIN jobs j "
+                       "ON j.job_id=c.accepted_job_id AND j.attempt=c.accepted_attempt "
+                       "WHERE j.claim_id='smoke-fixed' AND j.stage_id='build'") == [[1]]
+        assert self.db("SELECT count(*) FROM worktrees w JOIN jobs b "
+                       "ON b.job_id=w.job_id AND b.attempt=w.attempt JOIN jobs r "
+                       "ON r.claim_id=b.claim_id AND r.stage_id='review' "
+                       "WHERE b.claim_id='smoke-fixed' AND b.stage_id='build' "
+                       "AND w.deleted_seq < r.created_seq "
+                       "AND (b.agent_harness != r.agent_harness OR b.agent_model != r.agent_model)") == [[1]]
         after_tree = self.docker('exec', '--user', 'thala-core', self.container,
                                  'git', '-C', '/git/repo', 'rev-parse', 'main^{tree}').stdout
         assert before_tree == after_tree, 'verify-only smoke modified repository content'

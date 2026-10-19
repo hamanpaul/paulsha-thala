@@ -439,10 +439,18 @@ print("yes" if db.execute("SELECT 1 FROM dispatch_gates WHERE reason=? AND close
 
 ready_job_ref() {
   local name="$1" claim="$2"
-  docker exec -u 0 "$name" python3 -c 'import sqlite3,sys
+  # A closed dispatch gate prevents job insertion. Observe the persisted ReadyJob
+  # derivation (stage/attempt), then verify the actual launch after recovery.
+  docker exec -u 0 "$name" python3 -c 'import json,sqlite3,sys
 db=sqlite3.connect("/state/state.db", timeout=5)
-row=db.execute("SELECT job_id,attempt FROM jobs WHERE claim_id=? AND is_current=1 AND state=\"ready\" AND launch_pending_seq IS NULL AND runtime_instance_id IS NULL AND pid IS NULL ORDER BY created_seq DESC LIMIT 1", (sys.argv[1],)).fetchone()
-if row: print(f"{row[0]}|{row[1]}")' "$claim" 2>/dev/null || true
+row=db.execute("SELECT view_json FROM derived_views WHERE claim_id=?", (sys.argv[1],)).fetchone()
+if row:
+    view=json.loads(row[0]); rendered=view["rendered"]
+    actions=rendered["actions"]; attempts=rendered["action_attempts"]
+    ready=[(action.removeprefix("啟動 job "), attempt) for action,attempt in zip(actions,attempts)
+           if action.startswith("啟動 job ") and isinstance(attempt,int) and attempt>0]
+    if not view["closed"] and len(actions)==len(attempts) and len(ready)==1:
+        print(f"{ready[0][0]}|{ready[0][1]}")' "$claim" 2>/dev/null || true
 }
 
 launched_job_ref() {
@@ -1967,25 +1975,26 @@ PYSECURITY
     echo 'F-IMG10 second claim did not become Ready before checking the DockerApiReachable gate' >&2
     exit 1
   }
-  IFS='|' read -r blocked_job_id blocked_attempt <<< "$blocked_ready_ref"
-  docker exec -i -u 0 "$runtime_name" python3 - "$blocked_job_id" "$blocked_attempt" <<'PY'
+  IFS='|' read -r blocked_stage blocked_attempt <<< "$blocked_ready_ref"
+  docker exec -i -u 0 "$runtime_name" python3 - wp4a1-img10-blocked <<'PY'
 import json
 import sqlite3
 import sys
 
 db = sqlite3.connect('/state/state.db', timeout=5)
-row = db.execute(
-    'SELECT refusals_json FROM launch_refusals WHERE job_id=? AND attempt=?',
-    (sys.argv[1], int(sys.argv[2])),
-).fetchone()
-assert row is None or json.loads(row[0]) == [], row
+rows = db.execute(
+    'SELECT r.refusals_json FROM launch_refusals r JOIN jobs j USING(job_id,attempt) WHERE j.claim_id=?',
+    (sys.argv[1],),
+).fetchall()
+assert all(json.loads(row[0]) == [] for row in rows), rows
+assert db.execute('SELECT count(*) FROM jobs WHERE claim_id=?', (sys.argv[1],)).fetchone()[0] == 0
 print('F-IMG10 waiting job has no recorded launch refusals')
 PY
   [[ -z "$(launched_job_ref "$runtime_name" wp4a1-img10-blocked)" ]] || {
     echo 'F-IMG10 launched the second job before the DockerApiReachable recovery check' >&2
     exit 1
   }
-  echo "F-IMG10 second job is Ready with two configured builder UIDs and two authorization slots: $blocked_ready_ref"
+  echo "F-IMG10 second claim derives ReadyJob with configured UID pools and two authorization slots: $blocked_ready_ref"
   for _ in $(seq 1 2); do
     sleep 5.1
     [[ "$(docker_api_gate_is_open "$runtime_name")" == yes ]] || {
@@ -2046,6 +2055,15 @@ PY
     echo 'F-IMG10 did not launch the waiting job after two unavailable probe periods' >&2
     exit 1
   }
+  IFS='|' read -r blocked_job_id launched_attempt _ <<< "$blocked_ref"
+  [[ "$launched_attempt" == "$blocked_attempt" ]] || { echo 'F-IMG10 recovery changed the ReadyJob attempt' >&2; exit 1; }
+  docker exec -i -u 0 "$runtime_name" python3 - "$blocked_job_id" "$blocked_attempt" "$blocked_stage" <<'PY'
+import sqlite3,sys
+db=sqlite3.connect('/state/state.db', timeout=5)
+row=db.execute('SELECT stage_id FROM jobs WHERE job_id=? AND attempt=?',
+               (sys.argv[1],int(sys.argv[2]))).fetchone()
+assert row == (sys.argv[3],), row
+PY
   assert_live_launch_process "$runtime_name" "$blocked_ref"
   echo "F-IMG10 recovered launch record and live process: $blocked_ref"
   cleanup_runtime

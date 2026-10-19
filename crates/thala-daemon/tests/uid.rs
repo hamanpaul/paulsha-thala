@@ -2987,9 +2987,32 @@ print(shm)
                 "DriverTests.test_wp8_job_scenario_never_reaches_free_discovery_commands",
                 "DriverTests.test_wp8_start_runtime_selects_the_job_shim_in_daemon_environment",
                 "DriverTests.test_f_img10_keeps_all_configured_uid_pools",
+                "DriverTests.test_f_img10_observes_ready_derivation_before_dispatch_creates_a_job",
                 "DriverTests.test_f_img10_checks_the_launched_jobs_pool_instead_of_builder_only",
                 "DriverTests.test_f_init2_daemon_pid_excludes_wrappers_and_orphaned_measurements",
                 "DriverTests.test_f_init2_wait_health_requires_reset_counters_and_dumps_timeout_evidence",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn s11_6_container_smoke_shims_preserve_launch_argv() {
+        let script =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docker/tests/wp4a2-regressions.py");
+        let output = Command::new("python3")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .env("WP8_FAKE_HARNESS", env!("CARGO_BIN_EXE_thala-fake-harness"))
+            .args([
+                script.to_str().unwrap(),
+                "DriverTests.test_wp4b_smoke_shims_deliver_scenario_and_preserve_argv",
             ])
             .output()
             .unwrap();
@@ -3149,7 +3172,13 @@ print(shm)
         let usage = thala_store::facts::load_job_usage(&connection, &job.r#ref)
             .unwrap()
             .expect("Core harvest reads usage from wrapper stdout");
-        assert_eq!((usage.input_tokens, usage.output_tokens), (1200, 800));
+        assert_eq!(
+            (usage.input_tokens, usage.output_tokens),
+            (1200, 800),
+            "{}; Core log: {:?}",
+            common::wp7::runtime_directory_diagnostic(&directory),
+            fs::read_to_string(Path::new(&config.paths.state_dir).join("core.log"))
+        );
         assert!(!fs::read_to_string(diagnostic)
             .unwrap()
             .contains("Permission denied"));

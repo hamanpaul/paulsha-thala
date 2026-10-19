@@ -1690,7 +1690,15 @@ fn open_job_stream(path: &Path) -> io::Result<fs::File> {
     {
         use std::os::fd::AsRawFd;
         use std::os::unix::fs::OpenOptionsExt;
-        let mut directory = fs::File::open(if path.is_absolute() { "/" } else { "." })?;
+        // Anchoring a lookup requires search permission, not directory listing.
+        // Core crosses root-owned 0711 parents in UID-separated deployments.
+        let directory_flags = libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_DIRECTORY;
+        #[cfg(target_os = "linux")]
+        let directory_flags = directory_flags | libc::O_PATH;
+        let mut directory = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(directory_flags)
+            .open(if path.is_absolute() { "/" } else { "." })?;
         let components = path.components().collect::<Vec<_>>();
         for (index, component) in components.iter().enumerate() {
             let name = match component {
@@ -1706,15 +1714,11 @@ fn open_job_stream(path: &Path) -> io::Result<fs::File> {
                 .join(name);
             directory = fs::OpenOptions::new()
                 .read(true)
-                .custom_flags(
-                    libc::O_CLOEXEC
-                        | libc::O_NOFOLLOW
-                        | if last {
-                            libc::O_NONBLOCK
-                        } else {
-                            libc::O_DIRECTORY
-                        },
-                )
+                .custom_flags(if last {
+                    libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK
+                } else {
+                    directory_flags
+                })
                 .open(anchored)?;
         }
         Ok(directory)
@@ -3878,6 +3882,64 @@ mod tests {
             merge_quota_windows(&later, &[], 22600, 21600).weekly_remaining_pct,
             None
         );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn s11_6_usage_reads_log_through_search_only_parent() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("search-only");
+        fs::create_dir(&parent).unwrap();
+        let path = parent.join("stdout.log");
+        fs::write(&path, b"{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":1200,\"output_tokens\":800}}\n").unwrap();
+        // Root-mode fixtures have a root-owned 0711 ancestor: Core can search it,
+        // but cannot list it. Owner execute-only reproduces that boundary without root.
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o100)).unwrap();
+        assert!(
+            fs::read(&path).is_ok(),
+            "ordinary pathname lookup needs only search permission"
+        );
+        let output = compact_job_events(&path, 0);
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        let output = output.expect("Core must read logs through searchable ancestors");
+        let usage = usage_from_stdout(
+            "codex",
+            &JobRef {
+                job: JobId::from("search-only"),
+                attempt: 1,
+            },
+            &AgentModel {
+                harness: "codex".into(),
+                model: "gpt-6-luna".into(),
+            },
+            &output,
+        )
+        .expect("Core must retain the actual job usage");
+        assert_eq!((usage.input_tokens, usage.output_tokens), (1200, 800));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn s11_6_usage_rejects_symlink_in_log_or_parent() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let real = root.path().join("real");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("stdout.log"), b"{}\n").unwrap();
+        symlink(&real, root.path().join("linked-parent")).unwrap();
+        symlink(real.join("stdout.log"), root.path().join("linked-log")).unwrap();
+        for path in [
+            root.path().join("linked-parent/stdout.log"),
+            root.path().join("linked-log"),
+            real,
+        ] {
+            assert!(
+                compact_job_events(&path, 0).is_err(),
+                "unsafe job log: {}",
+                path.display()
+            );
+        }
     }
 
     #[test]

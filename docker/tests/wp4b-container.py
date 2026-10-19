@@ -122,6 +122,11 @@ class Acceptance:
             print('dispatch_gates', self.gates(), file=sys.stderr)
             print(self.py('import pathlib\nr=pathlib.Path("/claim/runtime")\n'
                           'for p in sorted(r.glob("job-*/*")):\n'
+                          ' if p.name == "stdout.log":\n'
+                          '  try:\n'
+                          '   s=p.stat();print(p,"size",s.st_size,"uid",s.st_uid,"gid",s.st_gid,"mode",oct(s.st_mode & 0o777))\n'
+                          '   with p.open("rb") as f: print(f.read(2048).decode(errors="replace"))\n'
+                          '  except OSError as e: print(p,e)\n'
                           ' if p.name in ("stderr.log","wrapper.stderr.log","terminal.json"):\n'
                           '  try:\n'
                           '   with p.open("rb") as f:\n'
@@ -409,6 +414,7 @@ class Acceptance:
         plan['acceptance_mapping'].pop('AC-3')
         scenario = {'paid_call': False, 'login_status': 'Logged in', 'claude_login_status': '{"loggedIn":true}',
                     'harness_from_executable': True, 'claude_assistant_identity': True,
+                    'skill_usage_reported': True, 'used_skills': [],
                     'codex_quota_output': 'available', 'claude_quota_output': 'available',
                     'codex_rollout_models': ['gpt-6-luna'], 'codex_thread_id': 'wp4b-smoke',
                     'launch_sequence_state': '/claim/wp4b/fake/sequence',
@@ -424,9 +430,7 @@ class Acceptance:
         path, cfg = self.config()
         cfg.update(repo_id='installer-smoke', tick_interval_ms=100, discovery_interval_secs=1,
                    credential_poll_secs=1, skill_scan_interval_secs=1, retention_secs=0)
-        # A daemon reload preserves the running Core and its original /skills/current
-        # setting. Publish an empty completed generation at that stable bind instead
-        # of changing only the new daemon's config after F-INIT6 removed its generation.
+        # Keep the stable skills bind valid after F-INIT6 removed its generation.
         skills = self.host / 'skills'
         generation = skills / 'gen-smoke'
         generation.mkdir(exist_ok=True)
@@ -441,12 +445,31 @@ class Acceptance:
                 '(r/"fake/sequence").write_text("0");(r/"fake/sequence").chmod(0o666)\n'
                 '(r/"scenario.json").write_text(' + repr(json.dumps(scenario)) + ');(r/"scenario.json").chmod(0o444)\n'
                 'for name in ("codex","claude","agy"):\n'
-                ' p=r/name;p.write_text("#!/bin/sh\\nexport THALA_FAKE_SCENARIO=/claim/wp4b/scenario.json\\nexec /opt/harness/bin/"+name+" \\\"$@\\\"\\n");p.chmod(0o555)\n')
+                ' p=r/name;p.write_text("#!/bin/sh\\nexport THALA_FAKE_DEBUG=1\\nexport THALA_FAKE_SCENARIO=/claim/wp4b/scenario.json\\nexec /opt/harness/bin/"+name+" \\\"$@\\\"\\n");p.chmod(0o555)\n')
         for harness, file in [('codex', 'auth.json'), ('claude', '.credentials.json')]:
             destination = self.host / 'creds' / harness
             destination.mkdir(exist_ok=True)
             (destination / file).write_text('{"fixture":true}')
-        self.reload_wait()
+        # Startup resolves harness executables from the process environment, replacing
+        # harness_executables in the config. Give thala-init the shim paths at container
+        # creation so both discovery and launches use the scenario-aware fake binaries.
+        self.docker('stop', '-t', '60', self.container)
+        self.docker('rm', self.container)
+        args = ['run', '-d', '--name', self.container, '--network', self.network,
+                '--read-only', '--cap-drop=ALL', '--security-opt', 'no-new-privileges',
+                '--tmpfs', '/run/thala:rw,mode=0755', '--tmpfs', '/tmp:rw,exec,mode=1777',
+                '-e', 'THALA_CONFIG=/etc/thala/daemon.json',
+                '--label', 'thala.installer-run=R1']
+        args += ['--cap-add=' + cap for cap in ('DAC_OVERRIDE', 'SETUID', 'SETGID', 'CHOWN', 'FOWNER', 'KILL')]
+        for harness in ('codex', 'claude', 'agy'):
+            args += ['-e', 'THALA_' + harness.upper() + '_BIN=/claim/wp4b/' + harness]
+        for name in VOLUMES:
+            args += ['--mount', 'type=volume,src=' + name + ',dst=/' + name.removeprefix('thala-')]
+        for source, target in [('config', '/etc/thala'), ('creds', '/run/thala-cred-src'), ('skills', '/skills')]:
+            args += ['--mount', f'type=bind,src={self.host / source},dst={target},readonly']
+        args += [self.env['THALA_IMAGE']]
+        self.docker(*args)
+        eventually(lambda: self.cli('health', expected=None) == 'healthy\n')
 
     def submit_smoke(self):
         self.ctl('exec', 'submit', '--smoke', '--claim-id', 'smoke-fixed')
@@ -579,6 +602,8 @@ class Acceptance:
                 '-e', 'THALA_TEST_PAUSE_AT=' + pause, '-e', 'THALA_TEST_PAUSE_DIR=/claim/wp4b/pause',
                 '--label', 'thala.installer-run=R1']
         args += ['--cap-add=' + cap for cap in ('DAC_OVERRIDE', 'SETUID', 'SETGID', 'CHOWN', 'FOWNER', 'KILL')]
+        for harness in ('codex', 'claude', 'agy'):
+            args += ['-e', 'THALA_' + harness.upper() + '_BIN=/claim/wp4b/' + harness]
         for name in VOLUMES:
             args += ['--mount', 'type=volume,src=' + name + ',dst=/' + name.removeprefix('thala-')]
         for source, target in [('config', '/etc/thala'), ('creds', '/run/thala-cred-src'), ('skills', '/skills')]:

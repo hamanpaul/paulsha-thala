@@ -15,6 +15,133 @@ SCRIPT = Path(__file__).with_name('wp4a1-deferred.sh').read_text()
 
 
 class DriverTests(unittest.TestCase):
+    def test_f_img10_observes_ready_derivation_before_dispatch_creates_a_job(self):
+        import sqlite3
+        helper = 'ready_job_ref() {' + SCRIPT.split('ready_job_ref() {', 1)[1].split(
+            '\nlaunched_job_ref()', 1)[0]
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = Path(directory) / 'state.db'
+            with sqlite3.connect(db_path) as db:
+                db.executescript('CREATE TABLE derived_views(claim_id,view_json);'
+                                 'CREATE TABLE jobs(job_id,attempt,claim_id,is_current,state,'
+                                 'launch_pending_seq,runtime_instance_id,pid,created_seq);')
+                # dispatch_ready checks the gate before inserting a job. A genuine
+                # ReadyJob is still visible in the persisted derivation.
+                view = {'closed': False, 'rendered': {'actions': ['啟動 job planning'],
+                                                    'action_attempts': [1]}}
+                db.execute('INSERT INTO derived_views VALUES(?,?)', ('waiting', json.dumps(view)))
+            source = helper.replace('/state/state.db', str(db_path))
+            program = 'docker() { shift 4; "$@"; }\n' + source + '\nready_job_ref container waiting\n'
+            result = subprocess.run(['bash', '-ec', program], text=True, capture_output=True, timeout=2)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), 'planning|1')
+            for rendered in [
+                    {'actions': ['等待 job planning'], 'action_attempts': [None]},
+                    {'actions': ['啟動 job planning'], 'action_attempts': []},
+                    {'actions': ['啟動 job planning'], 'action_attempts': [None]}]:
+                with sqlite3.connect(db_path) as db:
+                    db.execute('UPDATE derived_views SET view_json=?',
+                               (json.dumps({'closed': False, 'rendered': rendered}),))
+                result = subprocess.run(['bash', '-ec', program], text=True, capture_output=True, timeout=2)
+                self.assertEqual(result.stdout.strip(), '', 'non-Ready derivation accepted')
+
+    def test_wp4b_smoke_shims_deliver_scenario_and_preserve_argv(self):
+        import importlib.util
+        import shutil
+        spec = importlib.util.spec_from_file_location(
+            'wp4b_fixture', Path(__file__).with_name('wp4b-container.py'))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fake = root / 'bin'
+            fake.mkdir()
+            for name in ('codex', 'claude', 'agy'):
+                shutil.copy(os.environ['WP8_FAKE_HARNESS'], fake / name)
+            suite = module.Acceptance.__new__(module.Acceptance)
+            suite.host = root / 'host'
+            for name in ('skills', 'creds', 'config'):
+                (suite.host / name).mkdir(parents=True)
+            config = suite.host / 'config/daemon.json'
+            config.write_text('{"harness_executables":{}}')
+            suite.config = lambda: (config, json.loads(config.read_text()))
+            suite.reload_wait = lambda: None
+            fixture = root / 'fixture'
+            suite.container = 'fixture-container'
+            suite.network = 'fixture-network'
+            suite.env = {'THALA_IMAGE': 'fixture-release'}
+            suite.cli = lambda *args, **kwargs: 'healthy\n'
+            environment = {}
+
+            def docker_boundary(*args):
+                if args[0] == 'run':
+                    for index, value in enumerate(args[:-1]):
+                        if value in ('-e', '--env'):
+                            key, contents = args[index + 1].split('=', 1)
+                            environment[key] = contents.replace('/claim/wp4b', str(fixture))
+
+            suite.docker = docker_boundary
+
+            def local_container_python(code):
+                # Relocate only container paths; execute the driver's real generated code.
+                code = code.replace('/claim/wp4b', str(fixture))
+                code = code.replace('/opt/harness/bin', str(fake))
+                exec(compile(code, 'prepare-smoke', 'exec'), {})
+
+            suite.py = local_container_python
+            suite.prepare_smoke()
+            for harness in ('codex', 'claude', 'agy'):
+                self.assertEqual(environment['THALA_' + harness.upper() + '_BIN'],
+                                 str(fixture / harness))
+            home = root / 'job-home'
+            home.mkdir()
+            argv_log = root / 'argv.jsonl'
+            env = {'PATH': str(fake) + ':/usr/bin:/bin', 'HOME': str(home), 'THALA_JOB': 'fixture@1',
+                   'THALA_FAKE_ARGV_LOG': str(argv_log)}
+            # Daemon startup resolves from executable_env or PATH, overriding the
+            # config's harness_executables. A reload cannot change its inherited env.
+            executable = environment.get('THALA_CODEX_BIN', shutil.which('codex', path=env['PATH']))
+            version = subprocess.run([executable, '--version'], env=env,
+                                     text=True, capture_output=True, timeout=5)
+            self.assertEqual(version.returncode, 0, version.stderr)
+            self.assertEqual((fixture / 'fake/sequence').read_text(), '0')
+            args = ['exec', '-m', 'gpt-6-luna', 'prompt with spaces']
+            result = subprocess.run([executable, *args], env=env,
+                                    text=True, capture_output=True, timeout=5)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('THALA_FAKE_SCENARIO=present', result.stderr)
+            records = [json.loads(line) for line in argv_log.read_text().splitlines()]
+            self.assertEqual(records[-1]['argv'], args)
+            self.assertIn('"thread_id":"wp4b-smoke"', result.stdout)
+            payload = json.loads((home / 'payload.json').read_text())
+            self.assertEqual(payload['id'], 'installer-smoke-plan')
+            self.assertTrue(payload['skill_usage_reported'], 'shipped tables require a usage report')
+            self.assertEqual((fixture / 'fake/sequence').read_text(), '1')
+            repo = root / 'repo'
+            repo.mkdir()
+            env.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null')
+            for args in (['init', '-q', '-b', 'main'], ['config', 'user.name', 'fixture'],
+                         ['config', 'user.email', 'fixture@example.invalid'],
+                         ['commit', '--allow-empty', '-qm', 'initial']):
+                subprocess.run(['git', '-C', repo, *args], env=env, check=True,
+                               capture_output=True, timeout=5)
+            builder = subprocess.run([executable, 'exec', '-m', 'gpt-6-luna'], env=env,
+                                     cwd=repo, text=True, capture_output=True, timeout=5)
+            self.assertEqual(builder.returncode, 0, builder.stderr)
+            self.assertEqual((fixture / 'fake/sequence').read_text(), '2')
+            self.assertEqual(subprocess.check_output(
+                ['git', '-C', repo, 'rev-list', '--count', 'HEAD'], env=env, text=True).strip(), '2')
+            reviewer = subprocess.run([environment['THALA_CLAUDE_BIN'], '-p', '--model', 'claude-haiku-5-5'],
+                                      env=env, cwd=repo, text=True, capture_output=True, timeout=5)
+            self.assertEqual(reviewer.returncode, 0, reviewer.stderr)
+            payload = json.loads((home / 'payload.json').read_text())
+            self.assertEqual(payload['findings'], [])
+            self.assertEqual(payload['observed_agent_model'],
+                             {'harness': 'claude', 'model': 'claude-haiku-5-5'})
+            self.assertTrue(payload['skill_usage_reported'])
+            self.assertIn('"type":"assistant"', reviewer.stdout)
+            self.assertEqual((fixture / 'fake/sequence').read_text(), '3')
+
     def test_wp8_counts_summary_without_accepting_missing_failed_or_ignored_tests(self):
         script = Path(__file__).with_name('wp8.sh').read_text()
         check = script.split('\n    cat /tmp/wp8.log\n', 1)[1].split("\n  '\n", 1)[0]

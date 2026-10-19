@@ -393,3 +393,70 @@ fn c8_a_container_planner_harvest_interrupted_adoption_blocks_then_resumes() {
     fixture.assert_adopted();
     fixture.assert_adopted();
 }
+
+#[test]
+fn c8_c_container_planner_already_adopted_plan_content_conflict_stays_blocked() {
+    already_adopted_plan_conflict(false);
+}
+
+#[test]
+fn c8_c_container_planner_already_adopted_plan_cross_claim_conflict_stays_blocked() {
+    already_adopted_plan_conflict(true);
+}
+
+#[test]
+fn c8_c_container_planner_already_adopted_plan_other_decision_stays_blocked() {
+    let fixture = Planner::new();
+    thala_store::write::insert_plan(&fixture.connection, &fixture.plan).unwrap();
+    let mut decision = fixture.decision();
+    decision.id = DecisionId::from("another-adoption");
+    thala_store::write::insert_decision(&fixture.connection, &decision).unwrap();
+    thala_store::write::adopt_plan(
+        &fixture.connection,
+        &fixture.plan.id,
+        fixture.plan.revision,
+        &decision.id,
+        &|_| true,
+    )
+    .unwrap();
+    fixture.assert_blocked("另一個 decision");
+    fixture.assert_blocked("另一個 decision");
+}
+
+fn already_adopted_plan_conflict(cross_claim: bool) {
+    let fixture = Planner::new();
+    let mut old = fixture.plan.clone();
+    if cross_claim {
+        let input = common::cli::write_submit(&fixture.runtime, "wp14-other", true).unwrap();
+        let submit: SubmitRecord = serde_json::from_slice(&fs::read(input).unwrap()).unwrap();
+        let workflow =
+            thala_store::facts::load_claim_facts(&fixture.connection, &fixture.plan.claim)
+                .unwrap()
+                .workflow;
+        thala_store::write::submit_claim(&fixture.connection, &submit, &workflow).unwrap();
+        old.claim = submit.claim;
+    } else {
+        old.stages.swap(1, 2);
+    }
+    thala_store::write::insert_plan(&fixture.connection, &old).unwrap();
+    let mut decision = fixture.decision();
+    decision.claim = Some(old.claim.clone());
+    thala_store::write::insert_decision(&fixture.connection, &decision).unwrap();
+    thala_store::write::adopt_plan(
+        &fixture.connection,
+        &old.id,
+        old.revision,
+        &decision.id,
+        &|_| true,
+    )
+    .unwrap();
+    for _ in 0..2 {
+        fixture.core_until(|view| {
+            let rendered = serde_json::to_string(&view.rendered).unwrap();
+            rendered.contains("目前受阻")
+                && rendered.contains("planner plan 採納失敗")
+                && rendered.contains("內容不一致")
+        });
+        fixture.assert_collected_once();
+    }
+}

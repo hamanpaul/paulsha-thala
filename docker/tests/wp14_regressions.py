@@ -33,6 +33,150 @@ def load_harness():
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_ct6_requires_shipped_wrapper_applied_core_result_and_measured_artifact(self):
+        driver = load_driver()
+        tree = 'a' * 40
+        byte_sha = 'b' * 64
+        actual = driver.hashlib.sha256(json.dumps(['git-tree', tree], separators=(',', ':')).encode()).hexdigest()
+        digest = driver.hashlib.sha256(json.dumps(['raw', byte_sha], separators=(',', ':')).encode()).hexdigest()
+        job = dict(job_id='gate', attempt=1, expected_build_id=actual)
+        measurement = dict(path='target/debug/deps/candidate', sha256=byte_sha,
+                           wrapper_sha256='shipped-daemon', shipped_sha256='shipped-daemon',
+                           uid=24300, pid=42, wrapper_exe='/opt/thala/bin/thala-daemon')
+        result = dict(job_id='gate', attempt=1, outcome='completed', acceptance='applied',
+                      mismatch_json=None, binding_json=json.dumps(dict(actual_build=actual)))
+        terminal = dict(exit_code=0, timed_out=False, build_location=dict(
+            gate_build_succeeded=True, artifacts_verified=True, executed_artifacts=[dict(
+                path=measurement['path'], digest=digest, unchanged_after_run=True)]))
+        launch = dict(uid_gid=[24300, 24300], kind=dict(gate=dict(runner='cargo_test')))
+        data = dict(job_results=[result], uid_leases=[dict(job_id='gate', attempt=1,
+                    pool='candidate_test', uid=24300)], evidence=[dict(origin_job_id='gate',
+                    origin_attempt=1, accepted=1, verdict='pass', subject_kind='candidate',
+                    subject_id='candidate')], candidates=[dict(candidate_id='candidate',
+                    tree_id=tree, accepted_seq=10)], logs={'gate@1': {
+                        'launch.json': launch, 'terminal.json': terminal,
+                        'stdout.log': 'WP14 candidate binary executed'}})
+        driver.check_candidate_execution(data, job, measurement)
+        for changed in ('acceptance', 'artifact', 'wrapper', 'marker', 'evidence', 'actual', 'uid'):
+            bad, measured = copy.deepcopy(data), copy.deepcopy(measurement)
+            if changed == 'acceptance': bad['job_results'][0]['acceptance'] = 'history_only'
+            if changed == 'artifact': measured['sha256'] = 'c' * 64
+            if changed == 'wrapper': measured['wrapper_sha256'] = 'test-support-daemon'
+            if changed == 'marker': bad['logs']['gate@1']['stdout.log'] = ''
+            if changed == 'evidence': bad['evidence'][0]['accepted'] = 0
+            if changed == 'actual': bad['job_results'][0]['binding_json'] = '{"actual_build":null}'
+            if changed == 'uid': measured['uid'] = 23003
+            with self.subTest(changed=changed), self.assertRaises(AssertionError):
+                driver.check_candidate_execution(bad, job, measured)
+
+    def finish_observation(self):
+        job = dict(job_id='build-job', claim_id='wp14-main', stage_id='build', attempt=1,
+                   generation=1, runtime_instance_id='instance', pid=41,
+                   process_start_time=42, nonce='n', terminal_collected=1)
+        result = dict(job_id='build-job', attempt=1, outcome='completed',
+                      acceptance='applied', mismatch_json=None, result_seq=20)
+        data = dict(jobs=[job], job_results=[result], paid=0, candidates=[dict(
+            claim_id='wp14-main', accepted_job_id='build-job', accepted_attempt=1, accepted_seq=21)],
+            derived_views=[dict(claim_id='wp14-main', facts_seq=22, view_json=json.dumps(dict(
+                rendered=dict(actions=['請主 agent 核准 ship candidate wp14-main-ship']))))],
+            **{'core-tick': {'tick_unix': 1}},
+            logs={'build-job@1': {'terminal.json': {'exit_code': 0},
+                                'stdout.log': 'WP14 before stdout\nWP14 stdout complete',
+                                'stderr.log': 'WP14 before stderr\nWP14 stderr complete'}})
+        return job, data
+
+    def finish_runtime(self, data):
+        driver = load_driver()
+        runtime = object.__new__(driver.Runtime)
+        runtime.case = 'F-C8A1'
+        runtime.release_job = lambda: None
+        def observe():
+            data['core-tick']['tick_unix'] += 1
+            return copy.deepcopy(data)
+        runtime.observe = observe
+        def poll(description, probe, **kwargs):
+            value = probe()
+            self.assertIsNotNone(value, description)
+            return value
+        runtime.wait_for = poll
+        return runtime
+
+    def test_c8_finish_requires_no_retry_through_a_later_core_tick(self):
+        job, data = self.finish_observation()
+        runtime = self.finish_runtime(data)
+        runtime.finish(job)
+        reads = 0
+        observe = runtime.observe
+        def delayed_retry():
+            nonlocal reads
+            reads += 1
+            value = observe()
+            if reads >= 3:
+                value['jobs'].append({**job, 'attempt': 2})
+            return value
+        runtime.observe = delayed_retry
+        with self.assertRaisesRegex(AssertionError, 'unexpected retry after collection'):
+            runtime.finish(job)
+
+    def test_c8_finish_accepts_next_stage_ready_while_upgrade_drain_holds_launch(self):
+        job, data = self.finish_observation()
+        data['derived_views'][0]['view_json'] = json.dumps(dict(rendered=dict(
+            actions=['啟動 job unit-gate'])))
+        self.finish_runtime(data).finish(job)
+
+    def test_upgrade_stop_boundary_requires_applied_collection_without_retry(self):
+        driver = load_driver()
+        job, data = self.finish_observation()
+        driver.check_upgrade_collection(data, job)
+        for changed in ('uncollected', 'history_only', 'mismatch', 'retry'):
+            bad = copy.deepcopy(data)
+            if changed == 'uncollected': bad['jobs'][0]['terminal_collected'] = 0
+            if changed == 'history_only': bad['job_results'][0]['acceptance'] = 'history_only'
+            if changed == 'mismatch': bad['job_results'][0]['mismatch_json'] = '["build_id"]'
+            if changed == 'retry': bad['jobs'].append({**job, 'attempt': 2})
+            with self.subTest(changed=changed), self.assertRaises(AssertionError):
+                driver.check_upgrade_collection(bad, job)
+
+    def test_c8_finish_rejects_history_only_or_binding_mismatch(self):
+        for field, value in (('acceptance', 'history_only'),
+                             ('mismatch_json', '["build_id"]')):
+            job, data = self.finish_observation()
+            data['job_results'][0][field] = value
+            with self.subTest(field=field), self.assertRaises(AssertionError):
+                self.finish_runtime(data).finish(job)
+
+    def test_c8_finish_waits_for_candidate_adoption_and_stage_progress(self):
+        for missing in ('candidates', 'derived_views'):
+            job, data = self.finish_observation()
+            data[missing] = []
+            with self.subTest(missing=missing), self.assertRaises(AssertionError):
+                self.finish_runtime(data).finish(job)
+        job, data = self.finish_observation()
+        data['derived_views'][0]['view_json'] = json.dumps(dict(rendered=dict(actions=['啟動 job build'])))
+        with self.assertRaises(AssertionError):
+            self.finish_runtime(data).finish(job)
+
+    def test_runtime_base_mismatch_fails_before_building_derivative_images(self):
+        driver = load_driver()
+        runner = object.__new__(driver.Driver)
+        runner.release_tag, runner.test_tag = 'thala-ci-release', 'thala-ci-test'
+        runner.inspect_image = lambda tag, flavor: (tag, {})
+        left = dict(passwd='uid1', group='gid1', packages='packages1',
+                    opt_layout={'daemon.default.json': 'sha1'}, scripts='scripts1', entrypoint='init1')
+        right = copy.deepcopy(left)
+        runner.once = lambda image, *args, **kwargs: SimpleNamespace(
+            stdout=json.dumps(left if image == runner.release_tag else right))
+        with redirect_stdout(StringIO()) as output:
+            runner.verify_runtime_base()
+        self.assertIn('PASS runtime-base', output.getvalue())
+        for field in left:
+            right = {**left, field: 'different'}
+            with self.subTest(field=field), self.assertRaisesRegex(AssertionError, field):
+                runner.verify_runtime_base()
+        right = {}
+        with self.assertRaisesRegex(AssertionError, 'incomplete runtime-base proof'):
+            runner.verify_runtime_base()
+
     def test_planning_must_be_adopted_once_before_fault_injection(self):
         driver = load_driver()
         job = dict(job_id='planning-job', claim_id='wp14-main', stage_id='planning',

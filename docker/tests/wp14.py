@@ -162,6 +162,10 @@ def inside_repo_inputs(repo, case):
     gates = repo / '.thala/gates'
     gates.mkdir(parents=True)
     for name, gate in gate_inputs(source).items():
+        if case == 'F-CT6' and name == 'unit':
+            gate.update(how_to_execute='cargo test --offline --lib -- --nocapture',
+                        required_environment='runner=cargo-test',
+                        implementation_paths=['Cargo.toml', 'src/lib.rs'])
         write_json(gates / (name + '.json'), gate)
     (repo / 'wp9_candidate.py').write_text("EXPECTED = 'WP9 candidate'\n")
     waiting = (
@@ -173,6 +177,28 @@ def inside_repo_inputs(repo, case):
         "import sys\nsys.dont_write_bytecode = True\n"
         "from pathlib import Path\nimport time, wp9_candidate\n" + waiting +
         "assert Path('wp9-output.txt').read_text().strip() == wp9_candidate.EXPECTED\n")
+    if case == 'F-CT6':
+        (repo / 'src').mkdir()
+        (repo / '.gitignore').write_text('/target/\n')
+        (repo / 'Cargo.toml').write_text(
+            '[package]\nname="wp14-candidate"\nversion="0.1.0"\nedition="2021"\n')
+        (repo / 'src/lib.rs').write_text(r'''
+#[test]
+fn candidate_runs() {
+    use std::{fs, thread, time::{Duration, Instant}};
+    assert_eq!(include_str!("../wp9-output.txt").trim(), "WP9 candidate");
+    let executable = std::env::current_exe().unwrap();
+    let path = executable.strip_prefix(std::env::current_dir().unwrap()).unwrap();
+    fs::write("target/wp14-executed.json", format!(
+        "{{\"path\":\"{}\",\"pid\":{}}}", path.display(), std::process::id())).unwrap();
+    println!("WP14 candidate binary executed");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !std::path::Path::new("/claim/wp14/control/ct6-release").exists() {
+        assert!(Instant::now() < deadline, "WP14 candidate measurement timed out");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+''')
     for short in ('main', 'cancel', 'b', 'c'):
         submit, plan = inputs(source, short)
         if case == 'F-C6S5' and short == 'main':
@@ -282,7 +308,7 @@ def inside_observe():
     tables = ('jobs', 'job_results', 'plans', 'decisions', 'gates', 'launch_refusals', 'worktrees',
               'process_tree_exits', 'uid_leases', 'runtime_instances',
               'release_records', 'release_promotions', 'image_adoptions', 'dispatch_gates',
-              'derived_views', 'evidence')
+              'derived_views', 'evidence', 'candidates')
     counts = ('claims', 'candidates', 'evidence', 'budget_ledger')
     data = {name: [] for name in tables}
     data['counts'] = {}
@@ -474,6 +500,48 @@ class Driver:
               f'labels={json.dumps(record["Config"]["Labels"], sort_keys=True)}', flush=True)
         return record['Id'], record['Config']['Labels']
 
+    def verify_runtime_base(self):
+        self.release, self.labels = self.inspect_image(self.release_tag, 'ci-release')
+        self.test, _ = self.inspect_image(self.test_tag, 'ci-test')
+        # Equivalent-content proof on the pinned input images, before derivatives
+        # add M3 accounts or replace executables. builtin-release contains the
+        # deliberately different release/test-support manifests, not base files.
+        script = r'''
+import hashlib, json, os, pathlib, stat, subprocess
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+def tree(root, excluded=()):
+    result = {}
+    for path in [root, *sorted(root.rglob('*'))]:
+        relative = str(path.relative_to(root))
+        if any(relative == name or relative.startswith(name + '/') for name in excluded):
+            continue
+        info = path.lstat()
+        result[relative] = [stat.S_IMODE(info.st_mode), info.st_uid, info.st_gid,
+                            ['link', os.readlink(path)] if path.is_symlink() else
+                            ['file', sha(path)] if path.is_file() else ['directory']]
+    return result
+print(json.dumps(dict(
+    passwd=sha(pathlib.Path('/etc/passwd')), group=sha(pathlib.Path('/etc/group')),
+    packages=subprocess.check_output(['dpkg-query', '-W', '-f=${Package} ${Version} ${Architecture}\n'], text=True),
+    opt_layout=tree(pathlib.Path('/opt/thala'), ('bin', 'builtin-release')),
+    scripts=tree(pathlib.Path('/usr/share/thala')),
+    entrypoint={name: sha(pathlib.Path(name)) for name in
+                ('/usr/bin/tini', '/opt/thala/bin/thala-init')}
+), sort_keys=True))
+'''
+        release = json.loads(self.once(self.release, 'python3', '-c', script).stdout)
+        test = json.loads(self.once(self.test, 'python3', '-c', script).stdout)
+        required = {'passwd', 'group', 'packages', 'opt_layout', 'scripts', 'entrypoint'}
+        assert release.keys() == test.keys() == required, ('incomplete runtime-base proof', release, test)
+        differences = {key: {'ci-release': release.get(key), 'ci-test': test.get(key)}
+                       for key in release.keys() | test.keys() if release.get(key) != test.get(key)}
+        assert not differences, ('runtime-base mismatch', differences)
+        digest = hashlib.sha256(json.dumps(release, sort_keys=True).encode()).hexdigest()
+        print('PASS runtime-base equivalent-content sha256=' + digest
+              + ' basis=passwd,group,dpkg-packages,opt-thala-layout,base-scripts,tini,thala-init'
+              + ' excluded=variant-bin,builtin-release', flush=True)
+
     def once(self, image, *args, mounts=(), user='0', timeout=120):
         name = self.prefix + '-once-' + uuid.uuid4().hex[:8]
         self.containers.append(name)
@@ -485,8 +553,6 @@ class Driver:
                          *mounts, '--entrypoint', args[0], image, *args[1:], timeout=timeout)
 
     def build_images(self):
-        self.release, self.labels = self.inspect_image(self.release_tag, 'ci-release')
-        self.test, _ = self.inspect_image(self.test_tag, 'ci-test')
         base_tag = self.prefix + '-base'
         self.images.append(base_tag)
         self.dock('tag', self.release, base_tag)
@@ -756,6 +822,8 @@ class Runtime:
         results = [row for row in data['job_results'] if row['job_id'] == before['job_id']
                    and row['attempt'] == before['attempt']]
         assert len(results) == 1 and results[0]['outcome'] == outcome, results
+        assert results[0]['acceptance'] == 'applied', results
+        assert not json.loads(results[0]['mismatch_json'] or '[]'), results
         assert data['paid'] == 0, data['paid']
         if outcome == 'completed':
             logs = data['logs'][f"{before['job_id']}@{before['attempt']}"]
@@ -763,6 +831,39 @@ class Runtime:
             for stream in ('stdout', 'stderr'):
                 assert 'WP14 before ' + stream in logs[stream + '.log'], logs
                 assert 'WP14 ' + stream + ' complete' in logs[stream + '.log'], logs
+            result_seq = results[0]['result_seq']
+            def advanced():
+                observed = self.observe()
+                attempts = [row for row in observed['jobs'] if row['job_id'] == before['job_id']]
+                assert len(attempts) == before['attempt'], ('unexpected retry after collection', attempts)
+                accepted = any(row['claim_id'] == before['claim_id']
+                               and row['accepted_job_id'] == before['job_id']
+                               and row['accepted_attempt'] == before['attempt']
+                               and row['accepted_seq'] is not None for row in observed['candidates'])
+                view = next((row for row in observed['derived_views']
+                             if row['claim_id'] == before['claim_id'] and row['facts_seq'] >= result_seq), None)
+                if not accepted or not view or not observed.get('core-tick'):
+                    return None
+                actions = json.loads(view['view_json'])['rendered']['actions']
+                # A drain may keep the next stage Ready until image replacement.
+                # Prove build advanced without requiring downstream jobs to finish.
+                next_stages = ('unit-gate', 'review', 'integration-gate')
+                downstream = any(row['claim_id'] == before['claim_id']
+                                 and row['stage_id'] in next_stages
+                                 and row['created_seq'] > result_seq for row in observed['jobs'])
+                progressed = downstream or any(action == '等待 merge queue 輪次' or
+                                              action.startswith('請主 agent 核准 ship candidate ') or
+                                              action in ['啟動 job ' + stage for stage in next_stages]
+                                              for action in actions)
+                return observed if progressed and not any(
+                                           action.startswith('目前受阻：') or action == '啟動 job build'
+                                           for action in actions) else None
+            data = self.wait_for('claim adopted build and advanced without retry ' + self.case, advanced)
+            adopted_tick = data['core-tick']['tick_unix']
+            def later_tick():
+                observed = advanced()
+                return observed if observed and observed['core-tick']['tick_unix'] > adopted_tick else None
+            data = self.wait_for('later Core tick without retry ' + self.case, later_tick)
         return data, results[0]
 
     def diagnostics(self):
@@ -774,6 +875,99 @@ class Runtime:
             print(result.stdout + result.stderr, flush=True)
         result = self.exec('python3', '/etc/thala/wp14-observe.py', 'observe', check=False)
         print(result.stdout + result.stderr, flush=True)
+
+
+def check_candidate_execution(data, job, measurement):
+    results = [row for row in data['job_results']
+               if (row['job_id'], row['attempt']) == (job['job_id'], job['attempt'])]
+    assert len(results) == 1, results
+    result = results[0]
+    assert (result['outcome'], result['acceptance']) == ('completed', 'applied'), result
+    assert not json.loads(result['mismatch_json'] or '[]'), result
+    assert json.loads(result['binding_json'])['actual_build'] == job['expected_build_id'] \
+        and job['expected_build_id'], result
+    logs = data['logs'][f"{job['job_id']}@{job['attempt']}"]
+    launch, terminal = logs['launch.json'], logs['terminal.json']
+    assert launch['kind']['gate']['runner'] == 'cargo_test', launch
+    assert terminal['exit_code'] == 0 and not terminal['timed_out'], terminal
+    lease = next(row for row in data['uid_leases']
+                 if (row['job_id'], row['attempt']) == (job['job_id'], job['attempt']))
+    assert lease['pool'] == 'candidate_test' and measurement['uid'] == lease['uid'] \
+        == launch['uid_gid'][0], (lease, launch, measurement)
+    assert measurement['wrapper_exe'] == '/opt/thala/bin/thala-daemon' \
+        and measurement['wrapper_sha256'] == measurement['shipped_sha256'], measurement
+    location = terminal['build_location']
+    assert location['gate_build_succeeded'] and location['artifacts_verified'], location
+    artifacts = location['executed_artifacts']
+    digest = hashlib.sha256(json.dumps(['raw', measurement['sha256']], separators=(',', ':')).encode()).hexdigest()
+    assert len(artifacts) == 1 and artifacts[0]['path'] == measurement['path'] \
+        and artifacts[0]['digest'] == digest and artifacts[0]['unchanged_after_run'], (artifacts, measurement)
+    assert 'WP14 candidate binary executed' in logs['stdout.log'], logs
+    evidence = [row for row in data['evidence'] if row['origin_job_id'] == job['job_id']
+                and row['origin_attempt'] == job['attempt'] and row['accepted']
+                and row['verdict'] == 'pass' and row['subject_kind'] == 'candidate']
+    assert len(evidence) == 1, data['evidence']
+    candidate = next(row for row in data['candidates']
+                     if row['candidate_id'] == evidence[0]['subject_id'])
+    assert candidate['accepted_seq'] is not None, candidate
+    expected = hashlib.sha256(json.dumps(['git-tree', candidate['tree_id']], separators=(',', ':')).encode()).hexdigest()
+    assert job['expected_build_id'] == expected, (candidate, job, result)
+
+
+def candidate_parity(driver):
+    runtime = Runtime(driver, 'F-CT6')
+    try:
+        builder = runtime.submit()
+        runtime.release_job()
+        def executing():
+            data = runtime.observe()
+            gate = next((row for row in data['jobs'] if row['claim_id'] == 'wp14-main'
+                         and row['stage_id'] == 'unit-gate' and row['state'] == 'launched'), None)
+            if not gate:
+                return None
+            launch = data['logs'][f"{gate['job_id']}@{gate['attempt']}"]['launch.json']
+            if not launch:
+                return None
+            uid, gid = launch['uid_gid']
+            worktree = launch['worktree_path']
+            marker = runtime.exec('cat', worktree + '/target/wp14-executed.json',
+                                  user=f'{uid}:{gid}', check=False)
+            if marker.returncode:
+                return None
+            measured = json.loads(marker.stdout)
+            assert measured['path'].startswith('target/'), measured
+            path = worktree + '/' + measured['path']
+            # Measure the running test executable and the actual wrapper process,
+            # independently of the runner's eventual terminal/digest report.
+            script = r'''
+import hashlib, json, os, pathlib, sys
+def sha(path): return hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
+path, pid = sys.argv[1:]
+assert os.readlink('/proc/' + pid + '/exe') == path
+print(json.dumps(dict(sha256=sha(path), uid=os.getuid())))
+'''
+            observed = runtime.exec('python3', '-c', script, path, str(measured['pid']),
+                                    user=f'{uid}:{gid}')
+            measured.update(json.loads(observed.stdout))
+            # The wrapper remains root and launches the test with its lease UID.
+            # Measure each /proc executable as its own principal (no ptrace cap).
+            wrapper_script = r'''
+import hashlib, json, os, pathlib, sys
+def sha(path): return hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
+path = '/proc/' + sys.argv[1] + '/exe'
+print(json.dumps(dict(wrapper_sha256=sha(path), wrapper_exe=os.readlink(path),
+    shipped_sha256=sha('/opt/thala/bin/thala-daemon'))))
+'''
+            measured.update(json.loads(runtime.exec('python3', '-c', wrapper_script, str(gate['pid'])).stdout))
+            return gate, measured
+        gate, measured = runtime.wait_for('shipped CargoTest runner executing candidate-test binary', executing)
+        runtime.exec('touch', str(FIXTURE / 'control/ct6-release'))
+        runtime.finish(builder)
+        data = runtime.wait_for('shipped Core collected CargoTest result', lambda: runtime.collected(gate))
+        check_candidate_execution(data, gate, measured)
+    finally:
+        runtime.diagnostics()
+        driver.dock('rm', '-f', runtime.name, check=False)
 
 
 def c6_ready(runtime):
@@ -967,6 +1161,8 @@ def image_upgrade(driver, runtime, before, initial):
                THALA_IMAGE=driver.release_tag, THALA_DOCKER_NETWORK='none',
                THALA_HOST_DISK_PATHS=str(driver.work), WP14_DOCKER=driver.docker,
                WP14_VOLUMES=json.dumps(runtime.volumes), WP14_PREFIX=driver.prefix,
+               WP14_UPGRADE_JOB=json.dumps(before),
+               WP14_BEFORE_STOP=str(runtime.host / 'before-stop.json'),
                WP14_TRACE=str(runtime.host / 'docker-trace.jsonl'))
     ctl = driver.root / 'scripts/container/thala-ctl'
     log = runtime.host / 'upgrade.log'
@@ -981,7 +1177,7 @@ def image_upgrade(driver, runtime, before, initial):
                                    for row in data['dispatch_gates']) else None
             wait_for('J8 persistent drain while job is alive', drain_open)
             same_job(before, runtime.launched())
-            runtime.finish(before)
+            runtime.release_job()
             result = process.wait(timeout=240)
             assert result == 0, log.read_text() + '\nWP14 diagnostics: ' + json.dumps(runtime.observe(), sort_keys=True)
         finally:
@@ -990,7 +1186,10 @@ def image_upgrade(driver, runtime, before, initial):
                 process.wait(timeout=10)
     print(log.read_text(), flush=True)
     runtime.ready()
-    data = runtime.observe()
+    # The adapter records the real old Core's collection at the stop boundary;
+    # stage advancement is checked after drain reopens on the new image.
+    check_upgrade_collection(json.loads((runtime.host / 'before-stop.json').read_text()), before)
+    data, _ = runtime.finish(before)
     assert data['instance'] != initial['instance']
     assert len([row for row in data['jobs'] if row['job_id'] == before['job_id']]) == 1
     assert data['builtin']['binary_sha256'] == driver.candidate_sha
@@ -1007,6 +1206,16 @@ def image_upgrade(driver, runtime, before, initial):
     assert any(args[0] == 'exec' and 'drain' in args for args in trace[:stop_index]), trace
     assert any(args[0] == 'exec' and '--strict' in args for args in trace[stop_index:]), trace
     runtime.cli('doctor', '--strict')
+
+
+def check_upgrade_collection(data, before):
+    jobs = [row for row in data['jobs'] if row['job_id'] == before['job_id']]
+    assert len(jobs) == before['attempt'], ('upgrade retried job', jobs)
+    assert next(row for row in jobs if row['attempt'] == before['attempt'])['terminal_collected'], jobs
+    results = [row for row in data['job_results']
+               if (row['job_id'], row['attempt']) == (before['job_id'], before['attempt'])]
+    assert len(results) == 1 and (results[0]['outcome'], results[0]['acceptance']) \
+        == ('completed', 'applied') and not json.loads(results[0]['mismatch_json'] or '[]'), results
 
 
 def ctl_docker():
@@ -1027,6 +1236,14 @@ def ctl_docker():
         translated[1:1] = ['--env', 'THALA_CODEX_BIN=/etc/thala/wp14-codex',
                            '--env', 'THALA_CLAUDE_BIN=/etc/thala/wp14-claude']
     assert not any(arg in ('--privileged', '--pid=host', '--network=host') for arg in translated)
+    if translated and translated[0] == 'stop' and os.environ['THALA_CONTAINER'] in translated[1:]:
+        # Observe before forwarding the real stop, so a fast upgrade cannot race
+        # the host's polling of the old container. No state or reply is seeded.
+        data = json.loads(run([os.environ['WP14_DOCKER'], 'exec', '--user', '0',
+                              os.environ['THALA_CONTAINER'], 'python3',
+                              '/etc/thala/wp14-observe.py', 'observe']).stdout)
+        check_upgrade_collection(data, json.loads(os.environ['WP14_UPGRADE_JOB']))
+        write_json(os.environ['WP14_BEFORE_STOP'], data)
     with open(os.environ['WP14_TRACE'], 'a') as trace:
         trace.write(json.dumps(translated) + '\n')
     os.execv(os.environ['WP14_DOCKER'], [os.environ['WP14_DOCKER'], *translated])
@@ -1039,6 +1256,7 @@ def host(release, test):
     previous = signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
     try:
         driver.dock('info')  # Missing Docker is an explicit nonzero prerequisite failure.
+        driver.verify_runtime_base()
         driver.build_images()
         driver.execute_case('F-REL1-root-regression', lambda: driver.suite_case(
             'wp14_release', 'root', image=driver.m3_suite), image=driver.m3_suite, flavor='ci-test')
@@ -1051,7 +1269,8 @@ def host(release, test):
         def parity():
             driver.suite_case('harvest_1302', 'live', '24300:24300')
             driver.suite_case('wp14_candidate', 'candidate', '24300:24300')
-        driver.execute_case('F-CT6', parity, image=driver.suite)
+            candidate_parity(driver)
+        driver.execute_case('F-CT6', parity, image=driver.release)
         for suite in SUITES:
             label = 'F-X1a' if suite == 'c5' else 'M3-' + suite
             # C5 validates the release executables. M3's passive Core, crash

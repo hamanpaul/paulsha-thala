@@ -110,11 +110,10 @@ pub(crate) fn resume_planner_adoptions(
             )
             .optional()
             .map_err(store_error)?;
-        if matches!(adopted, Some(Some(_))) {
-            continue;
-        }
+        // Even a completed adoption must match the planner's full output and
+        // the persisted decision. A conflicting revision stays visibly blocked.
         adopt_planner_plan(connection, &facts, plan, git).map_err(store_error)?;
-        changed = true;
+        changed |= !matches!(adopted, Some(Some(_)));
     }
     Ok(changed)
 }
@@ -217,20 +216,9 @@ fn harvest_job(
         .map(|path| comparable_worktree_path(path))
         .collect();
     // The wrapper's repository-wide observation includes worktrees from other
-    // claims created after launch. Keep historical registrations too: another
-    // job may have been collected and cleaned up since this terminal was written.
-    let registered_worktrees: BTreeSet<String> = {
-        let mut statement = connection
-            .prepare("SELECT path FROM worktrees")
-            .map_err(store_error)?;
-        let paths = statement
-            .query_map([], |row| row.get::<_, String>(0))
-            .map_err(store_error)?;
-        paths
-            .map(|path| path.map(|path| comparable_worktree_path(&path)))
-            .collect::<Result<_, _>>()
-            .map_err(store_error)?
-    };
+    // claims created after launch, including ones cleaned up after observation.
+    // Registrations already deleted before launch cannot authorize a recreated path.
+    let registered_worktrees = registered_worktrees_for_job(connection, &job.r#ref)?;
     let mut result = if terminal_malformed {
         invalid_output_result(&launch, &runtime)
     } else {
@@ -691,6 +679,34 @@ fn git_io(error: thala_git::cli::GitCliError) -> io::Error {
     io::Error::other(error)
 }
 
+fn registered_worktrees_for_job(
+    connection: &Connection,
+    job: &thala_domain::job::JobRef,
+) -> io::Result<BTreeSet<String>> {
+    // launch_pending_seq precedes spawn and remains on the launched row. Direct
+    // launches use the durable ledger Bind instead of the earlier Ready creation.
+    // Without either boundary, only still-live registrations are authoritative.
+    // Exit observation bounds the terminal interval even if collection is delayed.
+    let mut statement = connection.prepare(
+        "SELECT w.path FROM worktrees w JOIN jobs j ON j.job_id = ?1 AND j.attempt = ?2
+         WHERE (w.deleted_seq IS NULL OR w.deleted_seq > COALESCE(j.launch_pending_seq,
+               (SELECT MIN(seq) FROM budget_ledger
+                WHERE job_id = j.job_id AND attempt = j.attempt AND kind = 'bind')))
+           AND w.created_seq <= COALESCE(
+               (SELECT observed_seq FROM process_tree_exits WHERE job_id = j.job_id AND attempt = j.attempt),
+               (SELECT next - 1 FROM sequence WHERE name = 'facts'))"
+    ).map_err(store_error)?;
+    let paths = statement
+        .query_map(rusqlite::params![job.job.as_ref(), job.attempt], |row| {
+            row.get::<_, String>(0)
+        })
+        .map_err(store_error)?;
+    paths
+        .map(|path| path.map(|path| comparable_worktree_path(&path)))
+        .collect::<Result<_, _>>()
+        .map_err(store_error)
+}
+
 fn planner_plan_output(
     facts: &thala_domain::facts::ClaimFacts,
     job: &Job,
@@ -732,16 +748,16 @@ fn adopt_planner_plan(
         })
         .max_by_key(|evidence| facts.evidence_seq.get(&evidence.id).map_or(0, |seq| seq.0))
         .map(|evidence| evidence.id.clone());
-    let existing_plan: Option<String> = connection
+    let existing_plan: Option<(String, String)> = connection
         .query_row(
-            "SELECT content_json FROM plans WHERE plan_id = ?1 AND revision = ?2",
+            "SELECT claim_id, content_json FROM plans WHERE plan_id = ?1 AND revision = ?2",
             rusqlite::params![plan.id.as_ref(), plan.revision],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    if let Some(content) = existing_plan {
+    if let Some((claim, content)) = existing_plan {
         let existing: Plan = serde_json::from_str(&content)?;
-        if existing != plan {
+        if claim != plan.claim.as_ref() || existing != plan {
             return Err(thala_store::connection::StoreError::InvalidData(
                 "planner plan id/revision 已存在但內容不一致".into(),
             ));
@@ -2224,6 +2240,127 @@ mod tests {
     use thala_domain::job::JobRef;
     use thala_domain::persona::Persona;
     use thala_domain::workflow::WorkflowKind;
+
+    #[test]
+    fn c6_subset_historical_worktree_recreated_after_launch_is_not_registered() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection.execute_batch("
+            CREATE TABLE jobs(job_id TEXT, attempt INTEGER, created_seq INTEGER, launch_pending_seq INTEGER);
+            CREATE TABLE process_tree_exits(job_id TEXT, attempt INTEGER, observed_seq INTEGER);
+            CREATE TABLE budget_ledger(job_id TEXT, attempt INTEGER, kind TEXT, seq INTEGER);
+            CREATE TABLE sequence(name TEXT, next INTEGER);
+            CREATE TABLE worktrees(path TEXT, created_seq INTEGER, deleted_seq INTEGER);
+            INSERT INTO jobs VALUES('current', 1, 10, 20);
+            INSERT INTO process_tree_exits VALUES('current', 1, 30);
+            INSERT INTO budget_ledger VALUES('current', 1, 'bind', 20);
+            INSERT INTO sequence VALUES('facts', 100);
+            INSERT INTO worktrees VALUES('historical-recreated', 2, 15);
+            INSERT INTO worktrees VALUES('deleted-while-ready', 11, 19);
+            INSERT INTO worktrees VALUES('overlapping', 12, NULL);
+            INSERT INTO worktrees VALUES('cleaned-after-observation', 22, 35);
+            INSERT INTO worktrees VALUES('cleaned-during-job', 21, 25);
+            INSERT INTO worktrees VALUES('created-after-observation', 31, NULL);
+        ").unwrap();
+        let job = JobRef {
+            job: JobId::from("current"),
+            attempt: 1,
+        };
+        let registered = registered_worktrees_for_job(&connection, &job).unwrap();
+        assert!(
+            !registered.contains("historical-recreated"),
+            "{registered:?}"
+        );
+        assert!(
+            !registered.contains("deleted-while-ready"),
+            "{registered:?}"
+        );
+        assert!(
+            !registered.contains("created-after-observation"),
+            "{registered:?}"
+        );
+        for path in [
+            "overlapping",
+            "cleaned-after-observation",
+            "cleaned-during-job",
+        ] {
+            assert!(registered.contains(path), "{registered:?}");
+        }
+        connection
+            .execute("UPDATE jobs SET launch_pending_seq = NULL", [])
+            .unwrap();
+        assert_eq!(
+            registered_worktrees_for_job(&connection, &job).unwrap(),
+            registered,
+            "a direct launch must use its Bind boundary, not Ready creation"
+        );
+        // The path was absent in launch's observation, then recreated by this
+        // job. Feed the same terminal facts through the real domain classifier.
+        use thala_domain::job::{
+            JobIsolation, LaunchKind, LaunchRecord, Shell, WorkspaceCheckFacts,
+        };
+        let launch = LaunchRecord {
+            format_version: 1,
+            job: job.clone(),
+            claim: ClaimId::from("current-claim"),
+            stage: thala_domain::ids::StageId::from("unit-gate"),
+            persona: Persona::Reviewer,
+            kind: LaunchKind::Harness,
+            agent_model: AgentModel {
+                harness: "codex".into(),
+                model: "fixture".into(),
+            },
+            shell: Shell::Bash,
+            shell_program: "bash".into(),
+            stage_contract_digest: Digest::of(&"stage"),
+            input_manifest_digest: Digest::of(&"input"),
+            skill_list_digest: Digest::of(&"skills"),
+            materialized_skills: Vec::new(),
+            skill_mount: "skills".into(),
+            runtime_instance_id: "instance".into(),
+            nonce: "nonce".into(),
+            isolation: JobIsolation::SameUidOptIn,
+            worktree_path: None,
+            job_home: "home".into(),
+            argv: Vec::new(),
+            env: BTreeMap::new(),
+            uid_gid: None,
+            timeout_secs: 60,
+            launch_commit: None,
+            worktrees_before: BTreeSet::new(),
+            seed_digests: BTreeMap::new(),
+            checkout_baseline_digest: None,
+            build_input: None,
+        };
+        let check = WorkspaceCheckFacts {
+            head_branch: None,
+            head_commit: None,
+            head_descends_from_launch: true,
+            registered_branch: None,
+            worktrees_after: BTreeSet::from(["historical-recreated".into()]),
+            seed_digests_after: BTreeMap::new(),
+        };
+        assert_eq!(
+            thala_domain::agent::workspace_violation(&launch, Some(&check), &registered),
+            Some(FailureClass::BranchMutation)
+        );
+        connection
+            .execute(
+                "INSERT INTO worktrees VALUES('historical-recreated', 23, NULL)",
+                [],
+            )
+            .unwrap();
+        assert!(registered_worktrees_for_job(&connection, &job)
+            .unwrap()
+            .contains("historical-recreated"));
+        assert_eq!(
+            thala_domain::agent::workspace_violation(
+                &launch,
+                Some(&check),
+                &registered_worktrees_for_job(&connection, &job).unwrap()
+            ),
+            None
+        );
+    }
 
     #[test]
     fn m3_wp10_r12_conflict_builder_output_is_accepted_with_conflict_resolution_lineage() {

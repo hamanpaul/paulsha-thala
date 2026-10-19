@@ -436,7 +436,7 @@ pub fn split_cargo_test_args(command: &str) -> Result<(Vec<String>, Vec<String>)
             build.extend([word.clone(), value.clone()]);
             index += 1;
         } else {
-            return Err(format!("unsupported CargoTest build argument: {word}"));
+            return Err("unsupported CargoTest build argument".into());
         }
         index += 1;
     }
@@ -487,7 +487,7 @@ pub fn split_cargo_test_args(command: &str) -> Result<(Vec<String>, Vec<String>)
         } else if ["--color=auto", "--color=always", "--color=never"].contains(&word.as_str()) {
             test.push(word.clone());
         } else {
-            return Err(format!("unsupported CargoTest test argument: {word}"));
+            return Err("unsupported CargoTest test argument".into());
         }
         index += 1;
     }

@@ -61,6 +61,8 @@ mod m4_wp8_gate_diagnostics {
             "entry",
             "spawn",
             "environment",
+            "cargo-build-secret",
+            "cargo-test-secret",
         ] {
             let (runtime, mut config, mut launch, directory) = fixture();
             let expected = match case {
@@ -116,6 +118,30 @@ mod m4_wp8_gate_diagnostics {
                     }
                     "HOME"
                 }
+                "cargo-build-secret" => {
+                    if let LaunchKind::Gate {
+                        command, runner, ..
+                    } = &mut launch.kind
+                    {
+                        *command =
+                            "cargo test --tests --config=registries.private.token=fixture-secret"
+                                .into();
+                        *runner = Some(GateRunnerKind::CargoTest);
+                    }
+                    "unsupported CargoTest build argument"
+                }
+                "cargo-test-secret" => {
+                    if let LaunchKind::Gate {
+                        command, runner, ..
+                    } = &mut launch.kind
+                    {
+                        *command =
+                            "cargo test --tests -- --config=registries.private.token=fixture-secret"
+                                .into();
+                        *runner = Some(GateRunnerKind::CargoTest);
+                    }
+                    "unsupported CargoTest test argument"
+                }
                 _ => unreachable!(),
             };
             let result = common::run_gate(&launch, &config, &directory);
@@ -130,9 +156,26 @@ mod m4_wp8_gate_diagnostics {
             );
             assert!(
                 !stderr.contains("fixture-secret"),
-                "{case} logged an environment secret"
+                "{case} logged a secret: {stderr}"
             );
         }
+    }
+
+    #[test]
+    fn c9_split_cargo_test_args_secret_rejection_omits_untrusted_words() {
+        let err = thala_daemon::gate_runner::split_cargo_test_args(
+            "cargo test --tests --config=registries.private.token=fixture-secret",
+        )
+        .unwrap_err();
+        assert_eq!(err, "unsupported CargoTest build argument");
+        assert!(!err.contains("fixture-secret"));
+
+        let err = thala_daemon::gate_runner::split_cargo_test_args(
+            "cargo test --tests -- --config=registries.private.token=fixture-secret",
+        )
+        .unwrap_err();
+        assert_eq!(err, "unsupported CargoTest test argument");
+        assert!(!err.contains("fixture-secret"));
     }
 
     #[test]

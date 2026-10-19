@@ -957,7 +957,7 @@ fn reject_strict_doctor_file(config: &DaemonConfig) -> Result<(), CliError> {
     if !path.is_file() {
         return Ok(());
     }
-    let bytes = fs::read(&path).map_err(|_| CliError::Io)?;
+    let bytes = fs::read(&path).map_err(io_at("讀取 daemon-doctor.json"))?;
     let entries: Vec<DoctorEntry> = serde_json::from_slice(&bytes)
         .map_err(|_| CliError::Rejected("doctor --strict 無法讀取 daemon-doctor.json"))?;
     if doctor_has_error_detail(&entries) {
@@ -1545,7 +1545,8 @@ fn record_discovery_unavailable(config: &DaemonConfig, detail: &str) -> Result<(
     if !entries.contains(&entry) {
         entries.push(entry);
     }
-    crate::envelope_io::write_json_atomic(&path, &entries).map_err(|_| CliError::Io)
+    crate::envelope_io::write_doctor_entries(Path::new(&config.paths.state_dir), &entries)
+        .map_err(io_at("寫入 daemon-doctor.json"))
 }
 
 fn refresh_skill_snapshot(

@@ -1355,7 +1355,13 @@ fn spawn_release_core(
     crate::core_loop::clear_stale_stop_flag(&config.paths.state_dir)?;
     command.spawn()
 }
-fn runtime_matches(runtime: &serde_json::Value, manifest: &ReleaseManifestRecord) -> bool {
+fn runtime_matches(
+    config: &DaemonConfig,
+    runtime: &serde_json::Value,
+    manifest: &ReleaseManifestRecord,
+) -> bool {
+    #[cfg(not(target_os = "linux"))]
+    let _ = config;
     let Some(pid) = runtime["pid"].as_u64().and_then(|p| u32::try_from(p).ok()) else {
         return false;
     };
@@ -1372,7 +1378,21 @@ fn runtime_matches(runtime: &serde_json::Value, manifest: &ReleaseManifestRecord
     }
     #[cfg(target_os = "linux")]
     {
-        if sha256(&PathBuf::from(format!("/proc/{pid}/exe"))).ok() != Some(manifest.binary_sha256) {
+        let executable = PathBuf::from(format!("/proc/{pid}/exe"));
+        // /proc/PID/exe uses a ptrace access check: the container's root daemon
+        // has DAC_OVERRIDE but intentionally lacks SYS_PTRACE. Measure as the
+        // Core UID, retaining the exact live-executable digest check.
+        let digest = if config.deployment == DeploymentKind::Container {
+            config
+                .core_uid
+                .ok_or_else(|| invalid("container Core UID missing"))
+                .and_then(|(uid, gid)| {
+                    crate::platform::unix::run_as_uid(uid, gid, || sha256(&executable))
+                })
+        } else {
+            sha256(&executable)
+        };
+        if digest.ok() != Some(manifest.binary_sha256) {
             return false;
         }
     }
@@ -1703,7 +1723,7 @@ pub fn tick(
             };
             let live_target = runtime
                 .as_ref()
-                .is_some_and(|r| runtime_matches(r, &target));
+                .is_some_and(|r| runtime_matches(config, r, &target));
             let core_stopped = if live_target {
                 true
             } else {
@@ -1778,7 +1798,7 @@ pub fn tick(
         let instance = runtime.as_ref().and_then(|r| {
             if !lock_held
                 || candidate.binary_sha256 != p.approved_sha256
-                || !runtime_matches(r, &candidate)
+                || !runtime_matches(config, r, &candidate)
             {
                 return None;
             }

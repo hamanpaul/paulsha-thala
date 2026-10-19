@@ -133,6 +133,41 @@ fn c9_delete_requires_post_shutdown_scan() {
     );
 }
 
+#[test]
+fn c9_pre_establish_writer_write_blocks_delete_until_stopped() {
+    let initial = ReplacementFence::default();
+    let events_refused = [
+        FenceEvent::StopLegacy,
+        FenceEvent::AuthorityScan,
+        FenceEvent::WriterWrite {
+            writer: "writer-a".into(),
+        },
+        FenceEvent::Establish,
+        FenceEvent::RequestDestructiveDelete,
+    ];
+    let mut state = initial.clone();
+    let mut last_outcome = None;
+    for event in &events_refused {
+        let (next, outcome) = fence_apply(&state, event);
+        state = next;
+        last_outcome = Some(outcome);
+    }
+    assert_eq!(
+        last_outcome,
+        Some(FenceOutcome::DeleteRefused(DeleteRefusal::WritersAlive))
+    );
+
+    let (next, stopped_outcome) = fence_apply(
+        &state,
+        &FenceEvent::WriterStopped {
+            writer: "writer-a".into(),
+        },
+    );
+    assert_eq!(stopped_outcome, FenceOutcome::Stopped);
+    let (_next, delete_outcome) = fence_apply(&next, &FenceEvent::RequestDestructiveDelete);
+    assert_eq!(delete_outcome, FenceOutcome::DeleteAllowed);
+}
+
 proptest! {
     #![proptest_config(ProptestConfig {
         cases: 512,
@@ -267,6 +302,14 @@ fn event_alphabet() -> [FenceEvent; 13] {
 }
 
 fn delete_allowed_by_sequence(initial: &ReplacementFence, events: &[FenceEvent]) -> bool {
+    let current_state = monitor_state(initial, events);
+    let currently_clean = current_state.legacy_claims.is_empty()
+        && current_state.pending_attempts == 0
+        && current_state.unreconciled_git_ops == 0
+        && current_state.live_writers.is_empty();
+    if !currently_clean {
+        return false;
+    }
     if !events
         .iter()
         .any(|event| matches!(event, FenceEvent::Establish))

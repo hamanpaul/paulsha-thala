@@ -5,7 +5,8 @@ thala_ctl_upgrade_image() {
     echo 'OK upgrade-image <tag> [--force]：drain、備份、替換 image，保留回退資訊'
     return 0
   fi
-  local image="${1:-}" force=false previous backup output rc=0 ctl directory
+  local image="${1:-}" force=false previous backup output rc=0 ctl directory run_label
+  local labels metadata old_versions new_versions versions
   [[ $# -gt 0 ]] && shift
   if [[ "${1:-}" == --force ]]; then force=true; shift; fi
   if [[ $# -ne 0 || -z "$image" || "$image" == -* || -z "${THALA_HOST_ROOT:-}" ]]; then
@@ -15,6 +16,32 @@ thala_ctl_upgrade_image() {
   output=$("$ctl" disk-guard 2>&1) || { rc=$?; echo 'REFUSED host 磁碟檢查未通過'; printf '%s\n' "$output"; return "$rc"; }
   output=$(THALA_IMAGE="$image" "$ctl" preflight 2>&1) || { rc=$?; echo 'REFUSED 新 image preflight 未通過'; printf '%s\n' "$output"; return "$rc"; }
   previous=$(docker inspect --format '{{.Config.Image}}' "${THALA_CONTAINER:-thala-runtime}") || { echo 'FAILED 無法讀取前一 image'; return 4; }
+  run_label=$(docker inspect --format '{{ index .Config.Labels "thala.installer-run" }}' "${THALA_CONTAINER:-thala-runtime}") || { echo 'FAILED 無法讀取 volume 歸屬'; return 4; }
+  [[ -n "$run_label" && "$run_label" != '<no value>' ]] || { echo 'REFUSED 容器缺少 installer-run label'; return 3; }
+  labels=$(docker image inspect --format '{{json .Config.Labels}}' "$image") || { echo 'FAILED 無法讀取新 image label'; return 4; }
+  metadata=$(python3 - "$labels" <<'PY_LABELS'
+import json, re, sys
+labels = json.loads(sys.argv[1])
+source = labels.get('org.opencontainers.image.revision', '')
+assert re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', source), 'source tree label 缺少或無效'
+assert labels.get('thala.flavor') in ('prod', 'ci-release'), '只接受 prod 或 ci-release image'
+for key in ('thala.daemon-protocol', 'thala.monitor-wire'):
+    assert re.fullmatch(r'[1-9][0-9]*', labels.get(key, '')), key + ' label 缺少或無效'
+schema = re.fullmatch(r'([0-9]+)\.\.=([0-9]+)', labels.get('thala.schema-range', ''))
+assert schema and int(schema[1]) <= int(schema[2]), 'schema range label 缺少或無效'
+print('image labels=' + json.dumps(labels, sort_keys=True))
+PY_LABELS
+) || { echo 'REFUSED 新 image 契約 label 不完整或無效'; return 3; }
+  old_versions=$(docker run --rm --network none --read-only --entrypoint /bin/cat "$previous" /opt/thala/harness-versions.json) || { echo 'FAILED 無法讀取前一 image harness 版本'; return 4; }
+  new_versions=$(docker run --rm --network none --read-only --entrypoint /bin/cat "$image" /opt/thala/harness-versions.json) || { echo 'FAILED 無法讀取新 image harness 版本'; return 4; }
+  versions=$(python3 - "$old_versions" "$new_versions" <<'PY_VERSIONS'
+import json, sys
+previous, current = map(json.loads, sys.argv[1:])
+assert isinstance(previous, dict) and isinstance(current, dict), 'harness 版本表無效'
+print('harness versions previous=' + json.dumps(previous, sort_keys=True))
+print('harness versions current=' + json.dumps(current, sort_keys=True))
+PY_VERSIONS
+) || { echo 'REFUSED image harness 版本表無效'; return 3; }
   if [[ "$force" == false ]]; then
     output=$("$ctl" exec drain --reason upgrade --wait --timeout "${THALA_DRAIN_TIMEOUT:-120}" 2>&1) || { rc=$?; echo 'REFUSED 排空未完成；未停止容器'; printf '%s\n' "$output"; return "$rc"; }
   fi
@@ -35,8 +62,19 @@ fd = os.open(os.path.dirname(path), os.O_RDONLY); os.fsync(fd); os.close(fd)
 PY
   docker stop -t 60 "${THALA_CONTAINER:-thala-runtime}" >/dev/null || { echo 'FAILED 停止容器失敗'; return 4; }
   docker rm "${THALA_CONTAINER:-thala-runtime}" >/dev/null || { echo 'FAILED 移除已停止容器失敗'; return 4; }
-  output=$(THALA_IMAGE="$image" "$ctl" up 2>&1) || { rc=$?; echo "FAILED 新 image 啟動失敗；備份=$backup"; printf '%s\n' "$output"; return "$rc"; }
+  output=$(THALA_IMAGE="$image" "$ctl" up --resume-fresh --installer-run "$run_label" 2>&1) || { rc=$?; echo "FAILED 新 image 啟動失敗；備份=$backup"; printf '%s\n' "$output"; return "$rc"; }
+  output=$("$ctl" exec doctor --strict 2>&1) || {
+    rc=$?
+    echo "FAILED 新 image doctor 檢查未通過；備份=$backup" >&2
+    printf '%s\n' "$output" >&2
+    # Strict can fail before rendering its report. Fetch the read-only doctor
+    # view separately; this exposes kind/detail, never credential file contents.
+    "$ctl" exec doctor --json >&2 || true
+    return "$rc"
+  }
+  output=$("$ctl" exec drain --reopen 2>&1) || { rc=$?; echo "FAILED 新 image 尚未通過重開檢查；備份=$backup"; printf '%s\n' "$output"; return "$rc"; }
   if [[ "$force" == true ]]; then echo "OK image=$image；--force 以 C8-C 語意處理執行中 job；備份=$backup"; else echo "OK image=$image；備份=$backup"; fi
+  printf '%s\n%s\n' "$metadata" "$versions"
   printf '%s\n' "$output"
 }
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

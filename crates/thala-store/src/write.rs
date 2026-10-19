@@ -4210,13 +4210,23 @@ fn close_terminal_release_gates(
         false,
     )?;
     if state == PromotionStateKind::Healthy {
-        set_dispatch_gate_tx(
-            tx,
-            thala_domain::release::DispatchGateReason::Drain,
-            "release",
-            "promotion_terminal",
-            false,
-        )?;
+        // J8 keeps dispatch blocked through doctor --strict. Only the host's
+        // subsequent drain --reopen may close an upgrade Drain gate.
+        let origin: Option<String> = tx
+            .query_row(
+                "SELECT origin FROM dispatch_gates
+                 WHERE reason = 'drain' AND origin <> 'upgrade' AND closed_seq IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(origin) = origin {
+            close_dispatch_gate_origin_tx(
+                tx,
+                thala_domain::release::DispatchGateReason::Drain,
+                &origin,
+            )?;
+        }
     }
     Ok(())
 }
@@ -8338,6 +8348,64 @@ mod release_promotion_backup_tests {
         .unwrap();
         assert_eq!(switched.state, PromotionStateKind::Switched);
         assert_eq!(switched.backup_sha256, Some(digest));
+    }
+
+    #[test]
+    fn healthy_promotion_preserves_upgrade_drain_but_closes_other_origins() {
+        for origin in ["upgrade", "operator", "release", "down", "test"] {
+            let connection = database();
+            release(&connection, "from-5", 5);
+            release(&connection, "to-5", 5);
+            let promotion = insert_release_promotion(
+                &connection,
+                &requested("healthy-drain", Some("from-5"), "to-5"),
+            )
+            .unwrap();
+            set_dispatch_gate(&connection, DispatchGateReason::Drain, origin, "open", true)
+                .unwrap();
+            set_dispatch_gate(
+                &connection,
+                DispatchGateReason::ReleaseSwitch,
+                "release",
+                "open",
+                true,
+            )
+            .unwrap();
+            for event in [
+                PromotionEvent::CurrentSwitched,
+                PromotionEvent::CoreHealthy { build: None },
+            ] {
+                advance_release_promotion(&connection, &promotion.id, &event, None).unwrap();
+            }
+            assert_eq!(state_of(&connection, "healthy-drain"), "healthy");
+            let gates = crate::facts::load_dispatch_gates(&connection).unwrap();
+            assert!(gates
+                .iter()
+                .all(|gate| gate.reason != DispatchGateReason::ReleaseSwitch
+                    || gate.closed_seq.is_some()));
+            assert_eq!(
+                gates
+                    .iter()
+                    .any(|gate| gate.reason == DispatchGateReason::Drain
+                        && gate.closed_seq.is_none()),
+                origin == "upgrade",
+                "Healthy must preserve only the upgrade Drain: {origin}: {gates:?}"
+            );
+            // Terminal replay must also leave the upgrade gate untouched.
+            let notifications = gate_notifications(&connection);
+            advance_release_promotion(
+                &connection,
+                &promotion.id,
+                &PromotionEvent::CoreHealthy { build: None },
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                crate::facts::load_dispatch_gates(&connection).unwrap(),
+                gates
+            );
+            assert_eq!(gate_notifications(&connection), notifications);
+        }
     }
 
     #[test]

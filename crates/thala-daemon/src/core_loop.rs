@@ -370,12 +370,6 @@ fn run_tick(
         if let Err(error) = bootstrap_gates(connection, git, &claim.id) {
             eprintln!("gate bootstrap failed for {}: {error}", claim.id);
         }
-        if let Err(error) = crate::harvest::resume_planner_adoptions(connection, git, &claim.id) {
-            eprintln!(
-                "Core could not resume planner adoption for {}: {error}",
-                claim.id
-            );
-        }
         if let Err(error) = process_claim(
             connection,
             config,
@@ -427,10 +421,7 @@ fn run_tick(
             return Ok(());
         }
         if let Err(error) = crate::harvest::resume_planner_adoptions(connection, git, &claim.id) {
-            eprintln!(
-                "Core could not resume planner adoption for {}: {error}",
-                claim.id
-            );
+            persist_planner_adoption_failure_view(connection, &claim.id, now, &error)?;
         }
     }
     Ok(())
@@ -593,6 +584,25 @@ fn process_claim(
                 return Ok(());
             }
         };
+    // The facts loader must first isolate malformed snapshots. An adoption
+    // read error must not bypass that existing recovery path (C6).
+    let adopted = match crate::harvest::resume_planner_adoptions(connection, git, claim) {
+        Ok(adopted) => adopted,
+        Err(error) => {
+            persist_planner_adoption_failure_view(connection, claim, now, &error)?;
+            return Ok(());
+        }
+    };
+    if adopted {
+        facts = match load_claim_facts_for_tick(connection, claim, runtime_instance_id, now, config)
+        {
+            Ok(facts) => facts,
+            Err(error) => {
+                persist_facts_unavailable_view(connection, claim, now, &error)?;
+                return Ok(());
+            }
+        };
+    }
     let git_reconciliation_path =
         Path::new(&config.paths.state_dir).join("core-git-operation-reconciliation.json");
     if reconcile_pending_git_operations_with_state(
@@ -895,6 +905,39 @@ fn derive_core_step_with_gate(
     let Derivation::Continue(step) = &initial else {
         return initial;
     };
+    // Exit evidence allows retries in the domain, but a planner's successful
+    // result may still be awaiting this tick's harvest and plan adoption. Keep
+    // only that stage waiting until collection; do not reorder the tick phases.
+    let mut actions = step.actions().to_vec();
+    let mut awaiting_collection = false;
+    for action in &mut actions {
+        if let NextAction::ReadyJob(ready) = action {
+            if let Some(job) = facts.jobs.iter().find(|job| {
+                job.current
+                    && job.persona == thala_domain::persona::Persona::Planner
+                    && job.stage == ready.stage
+                    && matches!(
+                        job.state,
+                        JobState::Launched(_) | JobState::Terminal { collected: false }
+                    )
+            }) {
+                *action = NextAction::Waiting(
+                    thala_domain::next_step::WaitingCondition::RunningJob(job.r#ref.clone()),
+                );
+                awaiting_collection = true;
+            }
+        }
+    }
+    if awaiting_collection {
+        let mut waiting = NextStep::new(
+            actions[0].clone(),
+            actions[1..].to_vec(),
+            step.diagnostics.clone(),
+            step.trace.clone(),
+        );
+        waiting.selection_traces = step.selection_traces.clone();
+        return Derivation::Continue(waiting);
+    }
     if let Some(name) = broken_required_skill_name(facts) {
         return Derivation::Continue(NextStep::new(
             NextAction::Blocked {
@@ -1242,6 +1285,22 @@ fn persist_facts_unavailable_view(
         current_facts_seq(connection).unwrap_or(Seq(0)),
         now,
     );
+    thala_store::write::persist_derived_view(connection, &view).map_err(store_error)?;
+    Ok(())
+}
+
+fn persist_planner_adoption_failure_view(
+    connection: &Connection,
+    claim: &thala_domain::ids::ClaimId,
+    now: u64,
+    error: &io::Error,
+) -> io::Result<()> {
+    let message = format!("目前受阻：planner plan 採納失敗：{error}");
+    eprintln!("claim {claim}：{message}");
+    let mut view = facts_unavailable_projection(claim.clone(), current_facts_seq(connection)?, now);
+    // Reuse the existing fail-closed projection and store format. The rendered
+    // action carries the actual cause so status/monitor can expose the failure.
+    view.rendered.actions = vec![message];
     thala_store::write::persist_derived_view(connection, &view).map_err(store_error)?;
     Ok(())
 }

@@ -28,6 +28,10 @@ use crate::agents::{
 static DISCOVERY_POOL: OnceLock<Result<Arc<DiscoveryPool>, String>> = OnceLock::new();
 const HARNESS_JSONL_LINE_LIMIT: usize = 16 * 1024 * 1024;
 static DISCOVERY_HOME_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+// Diagnostics accompany the existing DiscoveryRecord without extending its wire/store contract.
+// Keep the record itself as the key so an old completion cannot borrow another pass's error.
+static DISCOVERY_COMMAND_DIAGNOSTICS: Mutex<VecDeque<(DiscoveryRecord, String)>> =
+    Mutex::new(VecDeque::new());
 #[cfg(windows)]
 static NEXT_DISCOVERY_JOB_OBJECT: AtomicU64 = AtomicU64::new(0);
 
@@ -65,6 +69,7 @@ struct DiscoveryTask {
     credential_cache_dir: String,
     job_tmp_root: String,
     discovery_uid: Option<(u32, u32)>,
+    credentials_required: bool,
     api_profiles: Vec<ApiProfileRecord>,
     toolchain_executables: BTreeMap<String, String>,
 }
@@ -167,6 +172,56 @@ pub fn try_queue_discovery_with_cache(
     toolchain_executables: BTreeMap<String, String>,
     concurrency: u32,
 ) -> Result<Receiver<DiscoveryRecord>, String> {
+    queue_discovery_with_cache(
+        tables,
+        executables,
+        environment,
+        credential_cache_dir,
+        job_tmp_root,
+        discovery_uid,
+        false,
+        api_profiles,
+        state_dir,
+        toolchain_executables,
+        concurrency,
+    )
+}
+
+/// Queue daemon discovery with an explicit deployment policy. Local discovery keeps M3 login
+/// semantics; container login requires the declared files in this pass's copied HOME.
+pub fn try_queue_discovery_for_config(
+    config: &crate::config::DaemonConfig,
+    tables: Vec<HarnessCommandTable>,
+) -> Result<Receiver<DiscoveryRecord>, String> {
+    queue_discovery_with_cache(
+        tables,
+        config.harness_executables.clone(),
+        config.inherited_env.clone(),
+        config.paths.credential_cache_dir.clone(),
+        config.paths.job_tmp_root.clone(),
+        config.discovery_uid,
+        config.deployment == crate::config::DeploymentKind::Container,
+        config.api_profiles.clone(),
+        config.paths.state_dir.clone(),
+        config.toolchain_executables.clone(),
+        config.discovery_concurrency,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn queue_discovery_with_cache(
+    tables: Vec<HarnessCommandTable>,
+    executables: BTreeMap<HarnessKind, String>,
+    environment: BTreeMap<String, String>,
+    credential_cache_dir: String,
+    job_tmp_root: String,
+    discovery_uid: Option<(u32, u32)>,
+    credentials_required: bool,
+    api_profiles: Vec<ApiProfileRecord>,
+    state_dir: String,
+    toolchain_executables: BTreeMap<String, String>,
+    concurrency: u32,
+) -> Result<Receiver<DiscoveryRecord>, String> {
     let (result_sender, result_receiver) = mpsc::channel::<DiscoveryRecord>();
     let mut seen = BTreeSet::new();
     let unique_tables = tables
@@ -206,6 +261,7 @@ pub fn try_queue_discovery_with_cache(
             credential_cache_dir: credential_cache_dir.clone(),
             job_tmp_root: job_tmp_root.clone(),
             discovery_uid,
+            credentials_required,
             api_profiles: api_profiles.clone(),
             toolchain_executables: toolchain_executables.clone(),
         });
@@ -226,6 +282,7 @@ struct ScopedCommandRunner {
     discovery_home: String,
     discovery_uid: Option<(u32, u32)>,
     toolchain_executables: BTreeMap<String, String>,
+    outcomes: Mutex<BTreeMap<Vec<String>, CommandOutcome>>,
 }
 
 impl ScopedCommandRunner {
@@ -252,6 +309,7 @@ impl ScopedCommandRunner {
             discovery_home,
             discovery_uid,
             toolchain_executables,
+            outcomes: Mutex::new(BTreeMap::new()),
         }
     }
 }
@@ -264,6 +322,25 @@ impl CommandRunPort for ScopedCommandRunner {
         _environment: &BTreeMap<String, String>,
         timeout_secs: u64,
     ) -> CommandOutcome {
+        let outcome = self.run_checked(program, argv, timeout_secs);
+        self.outcomes
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(
+                argv.to_vec(),
+                CommandOutcome {
+                    exit_code: outcome.exit_code,
+                    stdout: Vec::new(),
+                    stderr: outcome.stderr.clone(),
+                    not_found: outcome.not_found,
+                },
+            );
+        outcome
+    }
+}
+
+impl ScopedCommandRunner {
+    fn run_checked(&self, program: &str, argv: &[String], timeout_secs: u64) -> CommandOutcome {
         if program != self.executable_env || !self.allowed_commands.contains(argv) {
             return CommandOutcome {
                 exit_code: None,
@@ -410,9 +487,20 @@ fn run_discovery_task(task: DiscoveryTask) -> DiscoveryRecord {
         Ok(home) => home,
         Err(error) => {
             eprintln!("discovery temporary HOME setup failed: {error}");
-            return empty_discovery(task.table.harness);
+            let record = empty_discovery(task.table.harness);
+            remember_command_diagnostics(
+                &record,
+                format!(
+                    "harness={} HOME setup failed: {error}; {}; job_tmp_root={}",
+                    harness_name(record.harness),
+                    discovery_identity(task.discovery_uid),
+                    task.job_tmp_root
+                ),
+            );
+            return record;
         }
     };
+    let secrets = discovery_credential_values(&temporary_home, &task.table.credential_files);
     let runner = ScopedCommandRunner::new(
         task.table.harness,
         task.table.executable_env.clone(),
@@ -428,9 +516,164 @@ fn run_discovery_task(task: DiscoveryTask) -> DiscoveryRecord {
     } else {
         None
     };
-    let result = adapter.discover(&task.table, &runner, api_profile, &temporary_home);
+    let credentials_missing = task.credentials_required
+        && !task.table.credential_files.is_empty()
+        && task.table.credential_files.iter().any(|file| {
+            !fs::symlink_metadata(temporary_home.join(file))
+                .is_ok_and(|metadata| metadata.is_file())
+        });
+    let mut result = adapter.discover(&task.table, &runner, api_profile, &temporary_home);
+    if credentials_missing
+        && matches!(result.harness, HarnessKind::Codex | HarnessKind::Claude)
+        && result.cli_present
+        && result.signals.contains(&DiscoverySignalKind::CliVersion)
+    {
+        // A completed version command proves the environment works. Missing declared
+        // credentials are a completed negative login observation, even when the harness's
+        // login command exits without parseable output. Bind this to the copied generation.
+        result.login = LoginState::LoggedOut;
+        result.signals.insert(DiscoverySignalKind::LoginStatus);
+        result.login_failure_valid_until_unix = Some(result.observed_unix.saturating_add(3600));
+    }
+    let outcomes = runner
+        .outcomes
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut diagnostics = Vec::new();
+    for (kind, label, signal) in [
+        (
+            HarnessCommandKind::Version,
+            "version",
+            DiscoverySignalKind::CliVersion,
+        ),
+        (
+            HarnessCommandKind::LoginStatus,
+            "login_status",
+            DiscoverySignalKind::LoginStatus,
+        ),
+    ] {
+        let Some(outcome) = task
+            .table
+            .commands
+            .get(&kind)
+            .and_then(|argv| outcomes.get(argv))
+        else {
+            continue;
+        };
+        if outcome.exit_code == Some(0) && result.signals.contains(&signal) {
+            continue;
+        }
+        let mut stderr = String::from_utf8_lossy(&outcome.stderr).into_owned();
+        for secret in &secrets {
+            stderr = stderr.replace(secret, "<redacted>");
+        }
+        let stderr = stderr.chars().take(400).collect::<String>();
+        let exit = outcome.exit_code.map_or_else(
+            || "none (unfinished or signalled)".into(),
+            |code| code.to_string(),
+        );
+        diagnostics.push(format!(
+            "harness={} {label} exit_code={exit} not_found={} stderr={stderr:?}; {}; HOME={}; parent={}",
+            harness_name(result.harness), outcome.not_found, discovery_identity(task.discovery_uid),
+            temporary_home.display(), discovery_parent_detail(&temporary_home)
+        ));
+    }
+    remember_command_diagnostics(&result, diagnostics.join("; "));
     let _ = fs::remove_dir_all(&temporary_home);
     result
+}
+
+/// Bounded, credential-redacted diagnostics for this exact free-command observation.
+/// The daemon puts them in its existing doctor detail and refresh error fields.
+pub fn command_diagnostics(record: &DiscoveryRecord) -> Option<String> {
+    DISCOVERY_COMMAND_DIAGNOSTICS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .iter()
+        .rev()
+        .find(|(observed, _)| observed == record)
+        .map(|(_, detail)| detail.clone())
+}
+
+fn remember_command_diagnostics(record: &DiscoveryRecord, detail: String) {
+    let mut diagnostics = DISCOVERY_COMMAND_DIAGNOSTICS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    // Latest observation wins when identical records complete within the same clock second.
+    diagnostics.retain(|(observed, _)| observed != record);
+    if !detail.is_empty() {
+        diagnostics.push_back((record.clone(), detail));
+    }
+    while diagnostics.len() > 64 {
+        diagnostics.pop_front();
+    }
+}
+
+fn discovery_identity(owner: Option<(u32, u32)>) -> String {
+    #[cfg(unix)]
+    {
+        let (uid, gid) = owner.unwrap_or_else(crate::platform::unix::current_uid_gid);
+        format!("uid={uid} gid={gid}")
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = owner;
+        "uid=process gid=process".into()
+    }
+}
+
+fn discovery_parent_detail(home: &Path) -> String {
+    let Some(parent) = home.parent() else {
+        return "absent".into();
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match fs::metadata(parent) {
+            Ok(metadata) => format!(
+                "{} uid={} gid={} mode={:04o}",
+                parent.display(),
+                metadata.uid(),
+                metadata.gid(),
+                metadata.mode() & 0o7777
+            ),
+            Err(error) => format!("{}: {error}", parent.display()),
+        }
+    }
+    #[cfg(not(unix))]
+    parent.display().to_string()
+}
+
+fn discovery_credential_values(home: &Path, files: &[String]) -> Vec<String> {
+    fn strings(value: &serde_json::Value, secrets: &mut Vec<String>) {
+        match value {
+            serde_json::Value::String(value) if !value.is_empty() => secrets.push(value.clone()),
+            serde_json::Value::Array(values) => {
+                values.iter().for_each(|value| strings(value, secrets))
+            }
+            serde_json::Value::Object(values) => {
+                values.values().for_each(|value| strings(value, secrets))
+            }
+            _ => {}
+        }
+    }
+    let mut secrets = Vec::new();
+    for file in files {
+        if let Ok(bytes) =
+            crate::envelope_io::read_limited_nofollow(&home.join(file), 4 * 1024 * 1024)
+        {
+            if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                strings(&json, &mut secrets);
+            }
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            if !text.is_empty() {
+                secrets.push(text);
+            }
+        }
+    }
+    secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+    secrets.dedup();
+    secrets
 }
 
 fn prepare_discovery_home(task: &DiscoveryTask) -> io::Result<PathBuf> {
@@ -705,6 +948,10 @@ fn normalized_skill_paths_match(
 /// Prefer completed harness events that prove a read of a materialized SKILL.md over payload
 /// self-report. The bool indicates whether the observation is complete. `None` means the stream
 /// could not be observed; only a complete empty observation proves no materialized skill was read.
+///
+/// Production reads the harness log through [`mechanically_observed_skills_from_path`]. This
+/// in-memory entry exists for unit tests that already hold a bounded buffer.
+#[cfg(test)]
 pub(crate) fn mechanically_observed_skills(
     harness: HarnessKind,
     stdout: &[u8],
@@ -714,69 +961,31 @@ pub(crate) fn mechanically_observed_skills(
     if !matches!(harness, HarnessKind::Codex | HarnessKind::Claude) {
         return None;
     }
-    let targets = materialized_skills
-        .iter()
-        .map(|(name, digest)| {
-            let target_path = skill_mount.join(name).join("SKILL.md");
-            (
-                parse_normalized_skill_path(&target_path.to_string_lossy()),
-                name.clone(),
-                *digest,
-            )
-        })
-        .collect::<Vec<_>>();
+    let targets = skill_observation_targets(skill_mount, materialized_skills);
     let mut observed = BTreeSet::new();
     let mut claude_reads = BTreeMap::new();
     let mut observed_stream = false;
     let mut unparsed_command = false;
     for line in stdout.split(|byte| *byte == b'\n') {
-        if line.is_empty() {
-            continue;
-        }
-        let Ok(event) = serde_json::from_slice::<serde_json::Value>(line) else {
-            continue;
-        };
-        match harness {
-            HarnessKind::Codex => {
-                observed_stream |= is_codex_stream_event(&event);
-                if let Some(command) = completed_codex_command(&event) {
-                    match codex_command_read_paths(command, 0) {
-                        Some(paths) => {
-                            let parsed_paths = paths
-                                .iter()
-                                .map(|p| parse_normalized_skill_path(p))
-                                .collect::<Vec<_>>();
-                            for (target, name, _) in &targets {
-                                if parsed_paths.iter().any(|candidate| {
-                                    normalized_skill_paths_match(candidate, target)
-                                }) {
-                                    observed.insert(name.clone());
-                                }
-                            }
-                        }
-                        None => unparsed_command = true,
-                    }
-                }
-            }
-            HarnessKind::Claude => {
-                observed_stream |= is_claude_stream_event(&event);
-                record_claude_read_requests(&event, &targets, &mut claude_reads);
-                record_completed_claude_reads(&event, &claude_reads, &mut observed);
-            }
-            HarnessKind::Agy | HarnessKind::Pi => return None,
+        if !observe_skill_line(
+            harness,
+            line,
+            &targets,
+            &mut observed,
+            &mut claude_reads,
+            &mut observed_stream,
+            &mut unparsed_command,
+            None,
+        ) {
+            return None;
         }
     }
-    if unparsed_command {
-        eprintln!("skill usage mechanical observation is incomplete: unparsed codex command");
-    }
-    (observed_stream && (!unparsed_command || !observed.is_empty())).then(|| {
-        let skills = materialized_skills
-            .iter()
-            .filter(|(name, _)| observed.contains(name))
-            .cloned()
-            .collect();
-        (skills, !unparsed_command)
-    })
+    finish_skill_observation(
+        materialized_skills,
+        &observed,
+        observed_stream,
+        unparsed_command,
+    )
 }
 
 /// A syntactically valid arbitrary JSON value is not evidence that the harness stream was
@@ -820,10 +1029,172 @@ fn completed_codex_command(event: &serde_json::Value) -> Option<&str> {
     item.get("command").and_then(serde_json::Value::as_str)
 }
 
+pub(crate) fn mechanically_observed_skills_from_path(
+    harness: HarnessKind,
+    stdout_path: &Path,
+    skill_mount: &Path,
+    materialized_skills: &[(String, Digest)],
+    cwd: Option<&Path>,
+) -> Option<(Vec<(String, Digest)>, bool)> {
+    if !matches!(harness, HarnessKind::Codex | HarnessKind::Claude) {
+        return None;
+    }
+    let targets = skill_observation_targets(skill_mount, materialized_skills);
+    let file = open_protocol_stream(stdout_path).ok()?;
+    let mut reader = io::BufReader::new(file);
+    let mut line = Vec::new();
+    let mut observed = BTreeSet::new();
+    let mut claude_reads = BTreeMap::new();
+    let mut observed_stream = false;
+    let mut unparsed_command = false;
+    loop {
+        line.clear();
+        match read_bounded_line(&mut reader, &mut line, HARNESS_JSONL_LINE_LIMIT) {
+            Ok(false) => break,
+            Ok(true) => {
+                let body = line.strip_suffix(b"\n").unwrap_or(line.as_slice());
+                let body = body.strip_suffix(b"\r").unwrap_or(body);
+                if !observe_skill_line(
+                    harness,
+                    body,
+                    &targets,
+                    &mut observed,
+                    &mut claude_reads,
+                    &mut observed_stream,
+                    &mut unparsed_command,
+                    cwd,
+                ) {
+                    return None;
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+    finish_skill_observation(
+        materialized_skills,
+        &observed,
+        observed_stream,
+        unparsed_command,
+    )
+}
+
+fn skill_observation_targets(
+    skill_mount: &Path,
+    materialized_skills: &[(String, Digest)],
+) -> Vec<(PathBuf, String, Digest)> {
+    materialized_skills
+        .iter()
+        .map(|(name, digest)| {
+            (
+                skill_mount.join(name).join("SKILL.md"),
+                name.clone(),
+                *digest,
+            )
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn observe_skill_line(
+    harness: HarnessKind,
+    line: &[u8],
+    targets: &[(PathBuf, String, Digest)],
+    observed: &mut BTreeSet<String>,
+    claude_reads: &mut BTreeMap<String, String>,
+    observed_stream: &mut bool,
+    unparsed_command: &mut bool,
+    cwd: Option<&Path>,
+) -> bool {
+    if line.is_empty() {
+        return true;
+    }
+    let Ok(event) = serde_json::from_slice::<serde_json::Value>(line) else {
+        return true;
+    };
+    let cwd = event
+        .pointer("/item/cwd")
+        .or_else(|| event.get("cwd"))
+        .and_then(serde_json::Value::as_str)
+        .map(Path::new)
+        .or(cwd);
+    match harness {
+        HarnessKind::Codex => {
+            *observed_stream |= is_codex_stream_event(&event);
+            if let Some(command) = completed_codex_command(&event) {
+                match codex_command_read_paths(command, 0) {
+                    Some(paths) => {
+                        for (target, name, _) in targets {
+                            for candidate in &paths {
+                                match skill_read_matches(candidate, target, cwd) {
+                                    Some(true) => {
+                                        observed.insert(name.clone());
+                                    }
+                                    None => *unparsed_command = true,
+                                    Some(false) => {}
+                                }
+                            }
+                        }
+                    }
+                    None => *unparsed_command = true,
+                }
+            }
+        }
+        HarnessKind::Claude => {
+            *observed_stream |= is_claude_stream_event(&event);
+            record_claude_read_requests(&event, targets, claude_reads, cwd, unparsed_command);
+            record_completed_claude_reads(&event, claude_reads, observed);
+        }
+        HarnessKind::Agy | HarnessKind::Pi => return false,
+    }
+    true
+}
+
+fn finish_skill_observation(
+    materialized_skills: &[(String, Digest)],
+    observed: &BTreeSet<String>,
+    observed_stream: bool,
+    unparsed_command: bool,
+) -> Option<(Vec<(String, Digest)>, bool)> {
+    if unparsed_command {
+        eprintln!("skill usage mechanical observation is incomplete: unparsed codex command");
+    }
+    (observed_stream && (!unparsed_command || !observed.is_empty())).then(|| {
+        let skills = materialized_skills
+            .iter()
+            .filter(|(name, _)| observed.contains(name))
+            .cloned()
+            .collect();
+        (skills, !unparsed_command)
+    })
+}
+
+fn skill_read_matches(candidate: &str, target: &Path, cwd: Option<&Path>) -> Option<bool> {
+    let parsed_candidate = parse_normalized_skill_path(candidate);
+    let parsed_target = parse_normalized_skill_path(&target.to_string_lossy());
+    if parsed_candidate.is_rooted && normalized_skill_paths_match(&parsed_candidate, &parsed_target)
+    {
+        return Some(true);
+    }
+    let candidate_path = Path::new(candidate);
+    let resolved = if candidate_path.is_absolute() {
+        candidate_path.to_path_buf()
+    } else {
+        let cwd = cwd.filter(|cwd| cwd.is_absolute())?;
+        cwd.join(candidate_path)
+    };
+    match (fs::canonicalize(resolved), fs::canonicalize(target)) {
+        (Ok(left), Ok(right)) => Some(left == right),
+        _ if parsed_candidate.is_rooted => Some(false),
+        _ => None,
+    }
+}
+
 fn record_claude_read_requests(
     event: &serde_json::Value,
-    targets: &[(NormalizedSkillPath, String, Digest)],
+    targets: &[(PathBuf, String, Digest)],
     reads: &mut BTreeMap<String, String>,
+    cwd: Option<&Path>,
+    incomplete: &mut bool,
 ) {
     for content in event
         .get("message")
@@ -846,12 +1217,14 @@ fn record_claude_read_requests(
         ) else {
             continue;
         };
-        let parsed_path = parse_normalized_skill_path(path);
-        if let Some((_, name, _)) = targets
-            .iter()
-            .find(|(target, _, _)| normalized_skill_paths_match(&parsed_path, target))
-        {
-            reads.insert(id.to_owned(), name.clone());
+        for (target, name, _) in targets {
+            match skill_read_matches(path, target, cwd) {
+                Some(true) => {
+                    reads.insert(id.to_owned(), name.clone());
+                }
+                None => *incomplete = true,
+                Some(false) => {}
+            }
         }
     }
 }
@@ -3291,6 +3664,204 @@ mod tests {
         }
     }
 
+    #[test]
+    fn s9_6_relative_suffix_is_not_proof_of_materialized_skill_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("skills/periodic-skill/SKILL.md");
+        let other = directory.path().join("worktree/periodic-skill/SKILL.md");
+        for path in [&target, &other] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, path.to_string_lossy().as_bytes()).unwrap();
+        }
+        let event = serde_json::to_vec(&serde_json::json!({
+            "type":"item.completed", "item":{"type":"command_execution",
+            "command":"cat periodic-skill/SKILL.md", "cwd": other.parent().unwrap().parent().unwrap(),
+            "exit_code":0,"status":"completed"}
+        })).unwrap();
+        let skills = vec![("periodic-skill".to_owned(), Digest::of(&"periodic"))];
+        let result = mechanically_observed_skills(
+            HarnessKind::Codex,
+            &event,
+            target.parent().unwrap().parent().unwrap(),
+            &skills,
+        );
+        assert_eq!(result, Some((Vec::new(), true)));
+    }
+
+    #[test]
+    fn s9_6_relative_skill_read_is_not_judged_unused() {
+        let directory = tempfile::tempdir().unwrap();
+        let mount = directory.path().join("skills");
+        fs::create_dir_all(mount.join("periodic-skill")).unwrap();
+        fs::write(mount.join("periodic-skill/SKILL.md"), b"skill").unwrap();
+        let skills = vec![("periodic-skill".to_owned(), Digest::of(&"periodic"))];
+        let event = serde_json::to_vec(&serde_json::json!({
+            "type":"item.completed", "item":{"type":"command_execution",
+            "command":"cat periodic-skill/SKILL.md", "cwd":mount,
+            "exit_code":0,"status":"completed"}
+        }))
+        .unwrap();
+        assert_eq!(
+            mechanically_observed_skills(HarnessKind::Codex, &event, &mount, &skills),
+            Some((skills.clone(), true))
+        );
+        let log = directory.path().join("stdout.log");
+        fs::write(&log, &event).unwrap();
+        assert_eq!(
+            mechanically_observed_skills_from_path(
+                HarnessKind::Codex,
+                &log,
+                &mount,
+                &skills,
+                Some(&mount)
+            ),
+            Some((skills, true))
+        );
+        let unknown = serde_json::to_vec(&serde_json::json!({
+            "type":"item.completed", "item":{"type":"command_execution",
+            "command":"cat periodic-skill/SKILL.md", "exit_code":0,"status":"completed"}
+        }))
+        .unwrap();
+        assert_eq!(
+            mechanically_observed_skills(HarnessKind::Codex, &unknown, &mount, &[]),
+            Some((Vec::new(), true))
+        );
+        let skills = vec![("periodic-skill".to_owned(), Digest::of(&"periodic"))];
+        assert_eq!(
+            mechanically_observed_skills(HarnessKind::Codex, &unknown, &mount, &skills),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn s9_6_symlink_skill_read_is_not_judged_unused() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let mount = directory.path().join("skills");
+        let skill = mount.join("periodic-skill");
+        fs::create_dir_all(&skill).unwrap();
+        fs::write(skill.join("SKILL.md"), b"# skill").unwrap();
+        let alias = directory.path().join("alias");
+        symlink(&skill, &alias).unwrap();
+        let command = format!("cat {}/SKILL.md", alias.display());
+        let event = serde_json::to_vec(&serde_json::json!({
+            "type": "item.completed",
+            "item": {
+                "type": "command_execution",
+                "command": command,
+                "exit_code": 0,
+                "status": "completed"
+            }
+        }))
+        .unwrap();
+        let skills = vec![("periodic-skill".to_owned(), Digest::of(&"periodic"))];
+        assert_eq!(
+            mechanically_observed_skills(HarnessKind::Codex, &event, &mount, &skills),
+            Some((skills, true))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn s11_12_isolated_discovery_missing_credentials_complete_login_observation() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let directory = tempfile::tempdir().unwrap();
+        let owner = fs::metadata(directory.path()).unwrap();
+        let cache = directory.path().join("cache");
+        fs::create_dir(&cache).unwrap();
+        let executable = directory.path().join("free-discovery");
+        fs::write(
+            &executable,
+            b"#!/bin/sh\nif [ \"$1\" = --version ]; then echo fixture-version; exit 0; fi\nexit 23\n",
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut config: crate::config::DaemonConfig = serde_json::from_value(serde_json::json!({
+            "paths": crate::config::runtime_paths_from(directory.path(), directory.path()),
+            "repo_dir": directory.path(), "harness_tables": [], "persona_uids": {},
+            "core_uid": null, "same_uid_execution_enabled": false, "discovery_concurrency": 1,
+            "launch_quota_max_age_secs": 60, "job_timeout_secs": {}, "gate_timeout_secs": 60,
+            "straggler_grace_secs": 1, "kill_grace_secs": 1, "retention_secs": 60,
+            "tick_interval_ms": 10, "worktree_capacity": 1,
+            "job_git_identity": ["Test", "test@example.invalid"], "powershell_bin": "pwsh",
+            "inherited_env": {}, "toolchain_executables": {}
+        }))
+        .unwrap();
+        config.paths.credential_cache_dir = cache.to_string_lossy().into_owned();
+        config.paths.job_tmp_root = directory.path().join("tmp").to_string_lossy().into_owned();
+        // Exercise the real UID/home/process path using only this test's identity, even
+        // in Local mode: deployment policy must not be inferred from discovery_uid.
+        config.discovery_uid = Some((owner.uid(), owner.gid()));
+        for harness in ["codex", "claude"] {
+            let mut table = crate::agents::load_harness_command_table(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("harness")
+                    .join(format!("{harness}.json")),
+            )
+            .unwrap();
+            // Also cover a partially supplied source: every declared file is required.
+            table.credential_files.push("required-extra.json".into());
+            for (isolated, supplied, complete, expected) in [
+                (true, false, false, LoginState::LoggedOut),
+                (true, true, false, LoginState::LoggedOut),
+                (true, true, true, LoginState::Unknown),
+                (false, false, false, LoginState::Unknown),
+                (false, true, true, LoginState::Unknown),
+            ] {
+                let credential = cache.join(&table.credential_files[0]);
+                if supplied {
+                    fs::create_dir_all(credential.parent().unwrap()).unwrap();
+                    fs::write(&credential, b"fixture credential").unwrap();
+                } else if credential.exists() {
+                    fs::remove_file(&credential).unwrap();
+                }
+                let extra = cache.join("required-extra.json");
+                if complete {
+                    fs::write(&extra, b"extra credential").unwrap();
+                } else if extra.exists() {
+                    fs::remove_file(&extra).unwrap();
+                }
+                config.deployment = if isolated {
+                    crate::config::DeploymentKind::Container
+                } else {
+                    crate::config::DeploymentKind::Local
+                };
+                config
+                    .harness_executables
+                    .insert(table.harness, executable.to_string_lossy().into_owned());
+                let record = try_queue_discovery_for_config(&config, vec![table.clone()])
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+                assert!(record.cli_present);
+                assert_eq!(record.version.as_deref(), Some("fixture-version"));
+                assert_eq!(
+                    record.login, expected,
+                    "{harness}, isolated={isolated}, supplied={supplied}"
+                );
+                assert_eq!(
+                    record.signals.contains(&DiscoverySignalKind::LoginStatus),
+                    expected == LoginState::LoggedOut
+                );
+                if expected == LoginState::LoggedOut {
+                    assert!(
+                        !thala_domain::agent::availability_inputs(
+                            &record,
+                            harness,
+                            &table.models[0],
+                            None
+                        )
+                        .credential_ok
+                    );
+                    assert!(record.login_failure_valid_until_unix.is_some());
+                }
+            }
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn s11_12_discovery_temp_home_removed_after_task() {
@@ -3326,6 +3897,7 @@ mod tests {
             credential_cache_dir: cache.to_string_lossy().into_owned(),
             job_tmp_root: temporary_root.to_string_lossy().into_owned(),
             discovery_uid: None,
+            credentials_required: false,
             api_profiles: Vec::new(),
             toolchain_executables: BTreeMap::new(),
         };
@@ -3353,6 +3925,7 @@ mod tests {
             credential_cache_dir: failed_cache.to_string_lossy().into_owned(),
             job_tmp_root: temporary_root.to_string_lossy().into_owned(),
             discovery_uid: None,
+            credentials_required: false,
             api_profiles: Vec::new(),
             toolchain_executables: BTreeMap::new(),
         });

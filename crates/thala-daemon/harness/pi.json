@@ -20,6 +20,7 @@
   "identity_pointer": "openai_response:/model",
   "skill_support": "unknown",
   "skill_usage_reporting": false,
+  "env_passthrough": ["NO_COLOR", "CI"],
   "credential_files": ["pi/pi.key"],
   "dispatch_enabled": false
 }

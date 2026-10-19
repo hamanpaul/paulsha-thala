@@ -278,6 +278,45 @@ pub fn install_session_leader(command: &mut Command) {
     }
 }
 
+/// Drop a container job to `uid`/`gid` and clear supplementary groups.
+///
+/// `CommandExt::uid`/`gid` do not clear supplementary groups, and `groups()` is
+/// still unstable. The child therefore runs the same `setgroups(0, NULL)`,
+/// `setgid`, `setuid` sequence as `run_as_uid`. The existing call at the
+/// measurement path is left unchanged.
+pub fn apply_container_job_credentials(command: &mut Command, uid: u32, gid: u32) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: the closure runs in the forked child before exec. It calls only
+    // async-signal-safe credential calls and does not allocate. A count of zero
+    // means the null group list is not read. The same sequence is the container
+    // job drop; `run_as_uid`'s call is a different function and is not edited.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::setgroups(0, std::ptr::null()) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::setgid(gid) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::setuid(uid) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+/// Reap one child of this process without blocking.
+///
+/// `true` means no child was ready (`0`) or this process has no children (`ECHILD`).
+pub fn reap_one_child_is_idle() -> bool {
+    let mut status = 0;
+    // SAFETY: `status` is a writable int that outlives the call. `waitpid(-1, WNOHANG)`
+    // reaps one child of this process or reports that none is ready.
+    let pid = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
+    pid <= 0
+}
+
 #[cfg(feature = "test-support")]
 pub fn session_member_count(session_id: u32) -> io::Result<usize> {
     Ok(tree_members(session_id, session_id)?.len())

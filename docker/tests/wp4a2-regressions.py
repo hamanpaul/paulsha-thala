@@ -15,6 +15,540 @@ SCRIPT = Path(__file__).with_name('wp4a1-deferred.sh').read_text()
 
 
 class DriverTests(unittest.TestCase):
+    def test_c9_image_config_supplies_worktree_exec_python(self):
+        repo = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / 'daemon.json'
+            subprocess.run(['python3', repo / 'docker/generate-default-config.py',
+                            repo / 'crates/thala-daemon/harness', output], check=True, capture_output=True)
+            config = json.loads(output.read_text())
+            python = config['toolchain_executables'].get('python3')
+            self.assertIsNotNone(python, 'WorktreeExec refuses the shipped config with exit 101')
+            self.assertTrue(Path(python).is_absolute())
+            result = subprocess.run([python, '-B', '-c', 'print("candidate gate executable")'],
+                                    env={'HOME': directory, 'PATH': '/usr/bin:/bin'},
+                                    capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), 'candidate gate executable')
+
+    def test_f_img10_observes_ready_derivation_before_dispatch_creates_a_job(self):
+        import sqlite3
+        helper = 'ready_job_ref() {' + SCRIPT.split('ready_job_ref() {', 1)[1].split(
+            '\nlaunched_job_ref()', 1)[0]
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = Path(directory) / 'state.db'
+            with sqlite3.connect(db_path) as db:
+                db.executescript('CREATE TABLE derived_views(claim_id,view_json);'
+                                 'CREATE TABLE jobs(job_id,attempt,claim_id,is_current,state,'
+                                 'launch_pending_seq,runtime_instance_id,pid,created_seq);')
+                # dispatch_ready checks the gate before inserting a job. A genuine
+                # ReadyJob is still visible in the persisted derivation.
+                view = {'closed': False, 'rendered': {'actions': ['啟動 job planning'],
+                                                    'action_attempts': [1]}}
+                db.execute('INSERT INTO derived_views VALUES(?,?)', ('waiting', json.dumps(view)))
+            source = helper.replace('/state/state.db', str(db_path))
+            program = 'docker() { shift 4; "$@"; }\n' + source + '\nready_job_ref container waiting\n'
+            result = subprocess.run(['bash', '-ec', program], text=True, capture_output=True, timeout=2)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), 'planning|1')
+            for rendered in [
+                    {'actions': ['等待 job planning'], 'action_attempts': [None]},
+                    {'actions': ['啟動 job planning'], 'action_attempts': []},
+                    {'actions': ['啟動 job planning'], 'action_attempts': [None]}]:
+                with sqlite3.connect(db_path) as db:
+                    db.execute('UPDATE derived_views SET view_json=?',
+                               (json.dumps({'closed': False, 'rendered': rendered}),))
+                result = subprocess.run(['bash', '-ec', program], text=True, capture_output=True, timeout=2)
+                self.assertEqual(result.stdout.strip(), '', 'non-Ready derivation accepted')
+
+    def test_wp4b_smoke_shims_deliver_scenario_and_preserve_argv(self):
+        import importlib.util
+        import shutil
+        spec = importlib.util.spec_from_file_location(
+            'wp4b_fixture', Path(__file__).with_name('wp4b-container.py'))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fake = root / 'bin'
+            fake.mkdir()
+            for name in ('codex', 'claude', 'agy'):
+                shutil.copy(os.environ['WP8_FAKE_HARNESS'], fake / name)
+            suite = module.Acceptance.__new__(module.Acceptance)
+            suite.host = root / 'host'
+            for name in ('skills', 'creds', 'config'):
+                (suite.host / name).mkdir(parents=True)
+            config = suite.host / 'config/daemon.json'
+            config.write_text('{"harness_executables":{}}')
+            suite.config = lambda: (config, json.loads(config.read_text()))
+            suite.reload_wait = lambda: None
+            fixture = root / 'fixture'
+            suite.container = 'fixture-container'
+            suite.network = 'fixture-network'
+            suite.env = {'THALA_IMAGE': 'fixture-release'}
+            suite.cli = lambda *args, **kwargs: 'healthy\n'
+            environment = {}
+
+            def docker_boundary(*args):
+                if args[0] == 'run':
+                    for index, value in enumerate(args[:-1]):
+                        if value in ('-e', '--env'):
+                            key, contents = args[index + 1].split('=', 1)
+                            environment[key] = contents.replace('/claim/wp4b', str(fixture))
+
+            suite.docker = docker_boundary
+
+            def local_container_python(code):
+                # Relocate only container paths; execute the driver's real generated code.
+                code = code.replace('/claim/wp4b', str(fixture))
+                code = code.replace('/opt/harness/bin', str(fake))
+                exec(compile(code, 'prepare-smoke', 'exec'), {})
+
+            suite.py = local_container_python
+            suite.prepare_smoke()
+            for harness in ('codex', 'claude', 'agy'):
+                self.assertEqual(environment['THALA_' + harness.upper() + '_BIN'],
+                                 str(fixture / harness))
+            home = root / 'job-home'
+            home.mkdir()
+            argv_log = root / 'argv.jsonl'
+            env = {'PATH': str(fake) + ':/usr/bin:/bin', 'HOME': str(home), 'THALA_JOB': 'fixture@1',
+                   'THALA_FAKE_ARGV_LOG': str(argv_log)}
+            # Daemon startup resolves from executable_env or PATH, overriding the
+            # config's harness_executables. A reload cannot change its inherited env.
+            executable = environment.get('THALA_CODEX_BIN', shutil.which('codex', path=env['PATH']))
+            version = subprocess.run([executable, '--version'], env=env,
+                                     text=True, capture_output=True, timeout=5)
+            self.assertEqual(version.returncode, 0, version.stderr)
+            self.assertEqual((fixture / 'fake/sequence').read_text(), '0')
+            args = ['exec', '-m', 'gpt-6-luna', 'prompt with spaces']
+            result = subprocess.run([executable, *args], env=env,
+                                    text=True, capture_output=True, timeout=5)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('THALA_FAKE_SCENARIO=present', result.stderr)
+            records = [json.loads(line) for line in argv_log.read_text().splitlines()]
+            self.assertEqual(records[-1]['argv'], args)
+            self.assertIn('"thread_id":"wp4b-smoke"', result.stdout)
+            payload = json.loads((home / 'payload.json').read_text())
+            self.assertEqual(payload['id'], 'installer-smoke-plan')
+            # C9 has one workspace slot. A completed builder cannot release it
+            # until Core preserves its output through a candidate ref. Clearing
+            # these operations deadlocks review behind the retained worktree.
+            self.assertIn('create_candidate_ref', payload['required_closing_operations'])
+            self.assertIn('delete_branch', payload['required_closing_operations'])
+            self.assertTrue(payload['skill_usage_reported'], 'shipped tables require a usage report')
+            self.assertEqual((fixture / 'fake/sequence').read_text(), '1')
+            repo = root / 'repo'
+            repo.mkdir()
+            env.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null')
+            for args in (['init', '-q', '-b', 'main'], ['config', 'user.name', 'fixture'],
+                         ['config', 'user.email', 'fixture@example.invalid'],
+                         ['commit', '--allow-empty', '-qm', 'initial']):
+                subprocess.run(['git', '-C', repo, *args], env=env, check=True,
+                               capture_output=True, timeout=5)
+            builder = subprocess.run([executable, 'exec', '-m', 'gpt-6-luna'], env=env,
+                                     cwd=repo, text=True, capture_output=True, timeout=5)
+            self.assertEqual(builder.returncode, 0, builder.stderr)
+            self.assertEqual((fixture / 'fake/sequence').read_text(), '2')
+            self.assertEqual(subprocess.check_output(
+                ['git', '-C', repo, 'rev-list', '--count', 'HEAD'], env=env, text=True).strip(), '2')
+            reviewer = subprocess.run([environment['THALA_CLAUDE_BIN'], '-p', '--model', 'claude-haiku-5-5'],
+                                      env=env, cwd=repo, text=True, capture_output=True, timeout=5)
+            self.assertEqual(reviewer.returncode, 0, reviewer.stderr)
+            payload = json.loads((home / 'payload.json').read_text())
+            self.assertEqual(payload['findings'], [])
+            self.assertEqual(payload['observed_agent_model'],
+                             {'harness': 'claude', 'model': 'claude-haiku-5-5'})
+            self.assertTrue(payload['skill_usage_reported'])
+            self.assertIn('"type":"assistant"', reviewer.stdout)
+            self.assertEqual((fixture / 'fake/sequence').read_text(), '3')
+
+    def test_wp8_counts_summary_without_accepting_missing_failed_or_ignored_tests(self):
+        script = Path(__file__).with_name('wp8.sh').read_text()
+        check = script.split('\n    cat /tmp/wp8.log\n', 1)[1].split("\n  '\n", 1)[0]
+        diagnostics = ''.join(f'test m4_wp8::fixture_{n} ... diagnostic interleaved\nok\n'
+                              for n in range(21))
+        for summary, accepted in [
+                ('test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out;', True),
+                ('test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out;', False),
+                ('test result: FAILED. 20 passed; 1 failed; 0 ignored; 0 measured; 9 filtered out;', False),
+                ('test result: ok. 20 passed; 0 failed; 1 ignored; 0 measured; 9 filtered out;', False),
+                ('test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out;\n'
+                 'test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out;', False),
+                ('', False)]:
+            with self.subTest(summary=summary), tempfile.TemporaryDirectory() as directory:
+                log = Path(directory) / 'wp8.log'
+                log.write_text(diagnostics + '\n' + summary + '\n')
+                result = subprocess.run(['bash', '-ec', 'expected=21\n' + check.replace('/tmp/wp8.log', str(log))],
+                                        text=True, capture_output=True, timeout=2)
+                self.assertEqual(result.returncode == 0, accepted, result.stdout + result.stderr)
+
+    def test_f_init2_daemon_pid_excludes_wrappers_and_orphaned_measurements(self):
+        helper = 'daemon_pid() {' + SCRIPT.split('daemon_pid() {', 1)[1].split(
+            '\nprocess_snapshot()', 1)[0]
+        for live_daemon, decoy in ((live, index) for live in (True, False) for index in range(4)):
+            with self.subTest(live_daemon=live_daemon, decoy=decoy), tempfile.TemporaryDirectory() as directory:
+                proc = Path(directory) / 'proc'
+                # job-wrapper shares argv[0] with the daemon; forked measurements even
+                # share the whole argv. After SIGKILL both can outlive the supervised PID.
+                decoys = [
+                    (9, 1, 'thala-daemon', ['/opt/thala/bin/thala-daemon', 'job-wrapper']),
+                    (10, 7, 'thala-daemon', ['/opt/thala/bin/thala-daemon', '--build-info']),
+                    (11, 1, 'thala-daemon', ['/opt/thala/bin/thala-daemon']),
+                    (12, 7, 'thala-daemon', ['/opt/thala/bin/thala-daemon', 'job-wrapper']),
+                ]
+                processes = [
+                    (1, 0, 'tini', ['/usr/bin/tini']),
+                    (7, 1, 'thala-init', ['/opt/thala/bin/thala-init']),
+                    decoys[decoy],
+                ]
+                if live_daemon:
+                    processes.append((20, 7, 'thala-daemon', ['/opt/thala/bin/thala-daemon']))
+                for pid, parent, comm, argv in processes:
+                    entry = proc / str(pid)
+                    entry.mkdir(parents=True)
+                    (entry / 'status').write_text(f'State:\tS (sleeping)\nPPid:\t{parent}\nUid:\t0\t0\t0\t0\n')
+                    (entry / 'comm').write_text(comm + '\n')
+                    (entry / 'cmdline').write_bytes(b'\0'.join(arg.encode() for arg in argv) + b'\0')
+                actual = helper.replace('pathlib.Path("/proc")', f'pathlib.Path({json.dumps(str(proc))})')
+                program = '''set -eu
+docker() { shift 4; "$@"; }
+''' + actual + '\ndaemon_pid container\n'
+                result = subprocess.run(['bash', '-c', program], text=True, capture_output=True, timeout=2)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), '20' if live_daemon else '')
+
+    def test_f_init2_wait_health_requires_reset_counters_and_dumps_timeout_evidence(self):
+        helper = 'wait_health() {' + SCRIPT.split('wait_health() {', 1)[1].split('\n}\n', 1)[0] + '\n}\n'
+        for state, starts, restarts, accepted in [
+                ('backoff', 10, 9, False), ('running', 11, 9, False),
+                ('running', 11, 0, True), ('running', 10, 0, False)]:
+            with self.subTest(state=state, starts=starts, restarts=restarts), tempfile.TemporaryDirectory() as directory:
+                health = Path(directory) / 'init-health.json'
+                contents = json.dumps({'state': state, 'daemon_starts': starts,
+                                       'window_restarts': restarts, 'last_exit': 'signal 9'}) + '\n'
+                health.write_text(contents)
+                actual = helper.replace('/run/thala/init-health.json', str(health))
+                program = '''set -eu
+seq() { echo 1; }
+sleep() { :; }
+docker() {
+  if [[ "$1" == exec ]]; then shift 4; "$@";
+  elif [[ "$1" == logs ]]; then
+    # Docker owns the --tail option at this external boundary.
+    if [[ "$2" == --tail && "$3" == 50 ]]; then first=21; else first=1; fi
+    for ((line=first; line<=70; line++)); do echo "init-log-$line"; done
+  else return 2; fi
+}
+''' + actual + '\nwait_health container running 11 0\n'
+                result = subprocess.run(['bash', '-c', program], text=True, capture_output=True, timeout=2)
+                if accepted:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout + result.stderr, '')
+                else:
+                    self.assertNotEqual(result.returncode, 0, 'accepted health before SIGHUP reset or restart')
+                    self.assertIn(contents, result.stderr, 'missing actual init-health.json')
+                    self.assertIn('init-log-21\n', result.stderr)
+                    self.assertIn('init-log-70\n', result.stderr)
+                    self.assertNotIn('init-log-20\n', result.stderr)
+                    self.assertIn('window_restarts=0', result.stderr)
+
+    def test_f_img10_keeps_all_configured_uid_pools(self):
+        marker = "config['docker_api_reachable_ack'] = False"
+        source = ("import json,pathlib,sys\npath = pathlib.Path(sys.argv[1])\n"
+                  "config = json.loads(path.read_text())\n" + marker
+                  + SCRIPT.split(marker, 1)[1].split("\nPY\n", 1)[0])
+        pools = {'planner': [[24000, 24000]], 'builder': [[24100, 24100], [24101, 24101]],
+                 'reviewer': [[24200, 24200]], 'candidate_test': [[24300, 24300]]}
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / 'daemon.json'
+            config.write_text(json.dumps({'uid_pools': pools}))
+            result = subprocess.run(['python3', '-c', source, str(config)],
+                                    text=True, capture_output=True, timeout=2)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(config.read_text())['uid_pools'], pools)
+
+    def test_f_img10_checks_the_launched_jobs_pool_instead_of_builder_only(self):
+        import sqlite3
+        source = SCRIPT.split('assert_live_launch_process() {', 1)[1].split(
+            "<<'PY'\n", 1)[1].split('\nPY\n', 1)[0]
+        for persona, uid, lease_uid, parent, accepted in [
+                ('planner', 24000, 24000, 42, True), ('builder', 24100, 24100, 42, True),
+                ('planner', 24001, 24001, 42, True),
+                ('reviewer', 24200, 24200, 42, True), ('planner', 24100, 24100, 42, False),
+                ('planner', 24000, 24001, 42, False), ('planner', 24000, 24000, 1, False)]:
+            with self.subTest(persona=persona, uid=uid, lease_uid=lease_uid, parent=parent), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                for pid, user in [(42, 0), (43, uid)]:
+                    process = root / 'proc' / str(pid)
+                    process.mkdir(parents=True)
+                    (process / 'stat').write_text(f'{pid} (fixture) ' + ' '.join(
+                        ['S', str(parent if pid == 43 else 0)] + ['0'] * 17 + ['100']))
+                    (process / 'status').write_text(f'Uid:\t{user}\nGid:\t{user}\nGroups:\t\n')
+                    (process / 'cmdline').write_bytes(b'fixture\0--thala-nonce=nonce\0')
+                (root / 'wp4a1-child-job@1.pid').write_text('43')
+                # A concurrent launch must never be mistaken for this job's child.
+                (root / 'wp4a1-child.pid').write_text('99')
+                (root / 'uids.env').write_text('THALA_PLANNER_UIDS=24000 24001\nTHALA_BUILDER_UIDS=24100\nTHALA_REVIEWER_UIDS=24200\nTHALA_CANDIDATE_TEST_UIDS=24300\n')
+                with sqlite3.connect(root / 'state.db') as db:
+                    db.executescript('CREATE TABLE jobs(job_id,attempt,persona);'
+                                     'CREATE TABLE uid_leases(job_id,attempt,pool,uid,gid,released_seq);')
+                    db.execute('INSERT INTO jobs VALUES(?,?,?)', ('job', 1, persona))
+                    db.execute('INSERT INTO uid_leases VALUES(?,?,?,?,?,NULL)', ('job', 1, persona, lease_uid, lease_uid))
+                (root / 'daemon.json').write_text(json.dumps({
+                    'paths': {'runtime_root': directory},
+                    'uid_pools': {'planner': [[24000, 24000], [24001, 24001]],
+                                  'builder': [[24100, 24100]], 'reviewer': [[24200, 24200]]}}))
+                runtime = root / 'job-job@1'
+                runtime.mkdir()
+                (runtime / 'launch.json').write_text(json.dumps({'nonce': 'nonce'}))
+                actual_source = source.replace("pathlib.Path('/proc')", f'pathlib.Path({str(root / "proc")!r})')
+                actual_source = actual_source.replace('/dev/shm/', directory + '/')
+                for old, new in [('/usr/share/thala/uids.env', 'uids.env'),
+                                 ('/state/state.db', 'state.db'), ('/etc/thala/daemon.json', 'daemon.json')]:
+                    actual_source = actual_source.replace(old, str(root / new))
+                result = subprocess.run(['python3', '-c', actual_source, 'job', '1', '42', '100'],
+                                        text=True, capture_output=True, timeout=2)
+                if accepted:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                else:
+                    self.assertNotEqual(result.returncode, 0, 'wrong persona pool was accepted')
+
+    def test_wp8_entrypoint_runs_the_deferred_container_acceptance_driver(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            # Docker/build are external boundaries here; the WP8 entrypoint itself runs.
+            commands = {
+                'docker': '''#!/bin/sh
+if [ "$1" = inspect ]; then
+  case "$*" in *release) echo ci-release;; *test) echo ci-test;; esac
+fi
+''',
+                'cargo': '''#!/usr/bin/env python3
+import json, os
+print(json.dumps({'reason':'compiler-artifact','target':{'name':'uid'},
+                  'executable':os.environ['CARGO_TARGET_DIR']+'/uid'}))
+''',
+                'bash': '''#!/bin/sh
+printf '%s\\n' "$@" > "$CAPTURE"
+exit "${CARRYOVER_STATUS:-0}"
+''',
+            }
+            for name, source in commands.items():
+                (root / name).write_text(source)
+                (root / name).chmod(0o755)
+            entry = Path(__file__).with_name('wp8.sh').resolve()
+            result = subprocess.run(['/bin/bash', str(entry), 'release', 'test'],
+                env={**os.environ, 'PATH': str(root) + os.pathsep + os.environ['PATH'],
+                     'CAPTURE': str(root / 'carryover')}, text=True, capture_output=True, timeout=5)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((root / 'carryover').exists(),
+                            'WP8 exited successfully without running F-INIT2/F-C8B3/F-IMG10/F-VOL5(b)')
+            self.assertEqual((root / 'carryover').read_text().splitlines(),
+                             [str(entry.with_name('wp4a2.sh')), 'release', 'test'])
+            failed = subprocess.run(['/bin/bash', str(entry), 'release', 'test'],
+                env={**os.environ, 'PATH': str(root) + os.pathsep + os.environ['PATH'],
+                     'CAPTURE': str(root / 'carryover'), 'CARRYOVER_STATUS': '7'},
+                text=True, capture_output=True, timeout=5)
+            self.assertEqual(failed.returncode, 7, 'WP8 swallowed a container acceptance failure')
+
+    def test_wp8_enabled_summary_requires_each_container_fixture(self):
+        guard = 'if [[ "${WP8_READY:-0}" == 1 ]]; then' + SCRIPT.rsplit(
+            '\nif [[ "${WP8_READY:-0}" == 1 ]]; then', 1)[1]
+        required = ['F-VOL5(b)', 'F-INIT2', 'F-C8B3', 'F-IMG10']
+        for missing in [None, *required]:
+            with self.subTest(missing=missing):
+                passed = ' '.join("'" + name + "'" for name in required if name != missing)
+                result = subprocess.run(['bash', '-c', 'set -eu\npassed=(' + passed + ')\n' + guard],
+                    env={**os.environ, 'WP8_READY': '1'}, text=True, capture_output=True, timeout=2)
+                if missing is None:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(missing, result.stderr)
+
+    def test_failed_driver_prints_runtime_diagnostics_before_cleanup(self):
+        import sqlite3
+        cleanup = 'cleanup() {' + SCRIPT.split('cleanup() {', 1)[1].split('\ntrap cleanup EXIT', 1)[0]
+        dump = 'dump_runtime_diagnostics() {' + SCRIPT.split(
+            'dump_runtime_diagnostics() {', 1)[1].split('\nassert_live_launch_process()', 1)[0]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with sqlite3.connect(root / 'state.db') as db:
+                db.executescript('''CREATE TABLE jobs(job_id,attempt,claim_id,stage_id,persona,state,
+                    is_current,terminal_collected,launch_pending_seq,pid,process_start_time,
+                    runtime_instance_id,created_seq,input_manifest_json);
+                    INSERT INTO jobs VALUES('stuck',1,'claim','build','builder','launched',1,0,1,
+                        42,100,'instance',1,'CREDENTIAL_CANARY');
+                    CREATE TABLE uid_leases(job_id,attempt,uid,processes_cleared_seq,leased_seq);
+                    INSERT INTO uid_leases VALUES('stuck',1,24100,NULL,1);''')
+            (root / 'daemon.json').write_text(json.dumps({'paths': {'runtime_root': directory}}))
+            (root / 'daemon-doctor.json').write_text('[{"kind":"uid_lease_held"}]')
+            runtime = root / 'job-stuck@1'
+            runtime.mkdir()
+            (runtime / 'launch.json').write_text('CREDENTIAL_CANARY')
+            docker = root / 'docker'
+            docker.write_text('''#!/usr/bin/env python3
+import os, sys
+from pathlib import Path
+if sys.argv[1] == 'logs':
+    print('daemon failure evidence')
+elif sys.argv[1] == 'exec':
+    code = sys.stdin.read()
+    for name, prefix in [('state.db','/state/'),('daemon.json','/etc/thala/'),('daemon-doctor.json','/state/')]:
+        code = code.replace(prefix + name, str(Path(os.environ['FIXTURE_ROOT']) / name))
+    exec(compile(code, 'runtime-diagnostics', 'exec'))
+''')
+            docker.chmod(0o755)
+            program = '''set -eu
+active_container=runtime
+volumes=()
+stop_docker_api_listener() { :; }
+cleanup_runtime() { touch "$FIXTURE_ROOT/cleaned"; }
+''' + cleanup + '\n' + dump + '\ntrap cleanup EXIT\nfalse\n'
+            result = subprocess.run(['bash', '-c', program],
+                env={**os.environ, 'PATH': str(root) + os.pathsep + os.environ['PATH'],
+                     'FIXTURE_ROOT': directory}, text=True, capture_output=True, timeout=5)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            for evidence in ('daemon failure evidence', '"job_id": "stuck"', '"uid": 24100',
+                             '"processes_cleared_seq": null', '"kind":"uid_lease_held"',
+                             '"launch.json": true', '"terminal.json": false'):
+                self.assertIn(evidence, result.stderr)
+            self.assertNotIn('CREDENTIAL_CANARY', result.stdout + result.stderr)
+            self.assertTrue((root / 'cleaned').exists())
+
+    def test_f_vol5b_requires_a_collected_launched_attempt_with_uid_clearance(self):
+        import sqlite3
+        # Run the real driver's wait against a real SQLite history. Core may already have
+        # superseded the collected attempt before the host's next polling interval.
+        branch = '    new_volumes wp4a2-vol5b' + SCRIPT.split(
+            '    new_volumes wp4a2-vol5b', 1)[1].split(
+            '    docker stop --time 60 "$runtime_name"', 1)[0]
+        helper = ''
+        if '\ncollected_job_ref() {' in SCRIPT:
+            helper = 'collected_job_ref() {' + SCRIPT.split(
+                '\ncollected_job_ref() {', 1)[1].split('\n}\n', 1)[0] + '\n}\n'
+        for case in ('advanced', 'uncleared', 'no_exit', 'not_launched', 'other_claim'):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                with sqlite3.connect(root / 'state.db') as db:
+                    db.executescript('''
+                        CREATE TABLE jobs(job_id TEXT, attempt INTEGER, claim_id TEXT,
+                            state TEXT, is_current INTEGER, terminal_collected INTEGER,
+                            created_seq INTEGER, pid INTEGER, process_start_time INTEGER,
+                            runtime_instance_id TEXT);
+                        CREATE TABLE uid_leases(job_id TEXT, attempt INTEGER,
+                            uid INTEGER, gid INTEGER, processes_cleared_seq INTEGER);
+                        CREATE TABLE process_tree_exits(job_id TEXT, attempt INTEGER);
+                        INSERT INTO jobs VALUES('first',1,'wp4a1-init2','terminal',0,1,1,42,100,'instance');
+                        INSERT INTO jobs VALUES('next',2,'wp4a1-init2','ready',1,0,2,NULL,NULL,NULL);
+                        INSERT INTO uid_leases VALUES('first',1,24100,24100,10);
+                        INSERT INTO process_tree_exits VALUES('first',1);
+                    ''')
+                    if case == 'uncleared':
+                        db.execute('UPDATE uid_leases SET processes_cleared_seq=NULL')
+                    elif case == 'no_exit':
+                        db.execute('DELETE FROM process_tree_exits')
+                    elif case == 'not_launched':
+                        db.execute('UPDATE jobs SET pid=NULL,process_start_time=NULL,runtime_instance_id=NULL')
+                    elif case == 'other_claim':
+                        db.execute("UPDATE jobs SET claim_id='unrelated'")
+                program = r'''set -eu
+test_image=test release_image=release
+new_volumes() { :; }
+prepare_job_credentials() { :; }
+prepare_config() { :; }
+init_repo() { :; }
+start_runtime() { active_container=runtime; }
+wait_ready() { :; }
+seed_claim_fixture() { :; }
+dump_runtime_diagnostics() { echo 'diagnostics requested' >&2; }
+sleep() { :; }
+seq() { echo 1; }
+docker() {
+  if [[ "$1" == exec && "$*" == *'python3 -c'* ]]; then
+    shift 4
+    [[ "$1" == python3 && "$2" == -c ]]
+    code="${3//\/state\/state.db/$FIXTURE_DB}"
+    python3 -c "$code" "${@:4}"
+  fi
+}
+''' + helper + branch
+                result = subprocess.run(['bash', '-c', program], text=True, capture_output=True,
+                    env={**os.environ, 'work_dir': directory, 'FIXTURE_DB': str(root / 'state.db'),
+                         'repo_root': str(Path(__file__).resolve().parents[2])}, timeout=5)
+                if case == 'advanced':
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn('first|1', result.stdout)
+                else:
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertIn('job was not collected', result.stderr)
+
+    def test_wp8_job_scenario_never_reaches_free_discovery_commands(self):
+        prepare = 'prepare_config() {' + SCRIPT.split('prepare_config() {', 1)[1].split('\nrun_daemon_once()', 1)[0]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            program = '''set -eu
+docker() { printf '{"inherited_env":{},"harness_executables":{}}'; }
+''' + prepare + '\nprepare_config release "$CONFIG" yes\n'
+            result = subprocess.run(['bash', '-c', program], text=True, capture_output=True,
+                                    env={**os.environ, 'CONFIG': directory})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            config = json.loads((root / 'daemon.json').read_text())
+            self.assertFalse(any(key.startswith('THALA_FAKE_') for key in config['inherited_env']))
+            probe = root / 'probe'
+            probe.write_text('''#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+keys = ('THALA_FAKE_SCENARIO', 'THALA_FAKE_CHILD_SETSID', 'THALA_FAKE_DESCENDANT_READY')
+if 'THALA_FAKE_DESCENDANT_READY' in os.environ:
+    Path(os.environ['THALA_FAKE_DESCENDANT_READY']).write_text(os.environ['THALA_JOB'])
+print(json.dumps({key: os.environ[key] for key in keys if key in os.environ}))
+''')
+            probe.chmod(0o755)
+            shim = root / 'wp8-codex'
+            shim.chmod(0o755)
+            shim.write_text(shim.read_text().replace('/opt/harness/bin/codex', str(probe)).replace(
+                '/dev/shm/', directory + '/'))
+            # Even an ambient stale job scenario must not infect free probes.
+            environment = {**os.environ, 'THALA_FAKE_SCENARIO': 'sleep-420.json',
+                           'THALA_FAKE_CHILD_SETSID': '1', 'THALA_FAKE_DESCENDANT_READY': 'wrong-pid',
+                           'THALA_JOB': 'first@1'}
+            for argv in (['--version'], ['login', 'status']):
+                observed = subprocess.run([str(shim), *argv], env=environment, text=True,
+                                          capture_output=True, check=True, timeout=2)
+                self.assertEqual(json.loads(observed.stdout), {})
+            launched = subprocess.run([str(shim), 'exec', '--json'], env=environment,
+                                      text=True, capture_output=True, check=True, timeout=2)
+            self.assertEqual(json.loads(launched.stdout), {
+                'THALA_FAKE_SCENARIO': '/claim/wp4a1-fixtures/scenario.json',
+                'THALA_FAKE_CHILD_SETSID': '1',
+                'THALA_FAKE_DESCENDANT_READY': str(root / 'wp4a1-child-first@1.pid')})
+            first_marker = root / 'wp4a1-child-first@1.pid'
+            first_marker.chmod(0o444)
+            environment['THALA_JOB'] = 'second@2'
+            second = subprocess.run([str(shim), 'exec', '--json'], env=environment,
+                                    text=True, capture_output=True, timeout=2)
+            self.assertEqual(second.returncode, 0, second.stderr)
+            self.assertEqual(first_marker.read_text(), 'first@1')
+            self.assertEqual((root / 'wp4a1-child-second@2.pid').read_text(), 'second@2')
+
+    def test_wp8_start_runtime_selects_the_job_shim_in_daemon_environment(self):
+        start = 'start_runtime() {' + SCRIPT.split('start_runtime() {', 1)[1].split('\ndocker_bridge_gateway()', 1)[0]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'wp8-codex').write_text('#!/bin/sh\n')
+            program = '''set -eu
+state_volume=state git_volume=git claim_volume=claim releases_volume=releases repo_volume=''
+cleanup_runtime() { :; }
+docker() { printf '%s\\n' "$@" > "$CAPTURE"; }
+''' + start + '\nstart_runtime runtime release "$CONFIG" /credentials\n'
+            result = subprocess.run(['bash', '-c', program], text=True, capture_output=True,
+                                    env={**os.environ, 'CONFIG': directory, 'CAPTURE': str(root / 'argv')})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            arguments = (root / 'argv').read_text().splitlines()
+            self.assertIn('THALA_CODEX_BIN=/etc/thala/wp8-codex', arguments)
+
     def test_f_vol3_adopt_verifier_accepts_preserved_db_and_rejects_changed_identity(self):
         import sqlite3
         source = 'import hashlib,json,pathlib,sqlite3,sys\n' + SCRIPT.split(

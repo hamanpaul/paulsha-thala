@@ -93,6 +93,8 @@ pub struct HarnessCommandTable {
     pub skill_support: SkillSupport,
     pub skill_usage_reporting: bool,
     pub credential_files: Vec<String>,
+    #[serde(default)]
+    pub env_passthrough: Vec<String>,
     pub dispatch_enabled: bool,
 }
 

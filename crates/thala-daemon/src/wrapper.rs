@@ -105,6 +105,10 @@ pub fn run_wrapper(
     let stderr_path = runtime_dir.join("stderr.log");
     let mut stdout_log = crate::envelope_io::append_log(&stdout_path)?;
     let mut stderr_log = crate::envelope_io::append_log(&stderr_path)?;
+    // open(0640) is filtered by the inherited umask (0077 in the container).
+    // Apply the runtime contract explicitly before handing writable fds to the job.
+    set_runtime_permissions(&stdout_path, runtime_dir, &launch, config)?;
+    set_runtime_permissions(&stderr_path, runtime_dir, &launch, config)?;
     let (worktree_fresh_at_launch, launch_measurement_diagnostic) =
         measure_worktree_fresh_at_launch(&launch, config);
     if let Some(diagnostic) = launch_measurement_diagnostic {
@@ -221,14 +225,15 @@ pub fn run_wrapper(
                     .to_string_lossy(),
             );
             let mechanically_observed = table.skill_usage_reporting.then(|| {
-                fs::read(&stdout_path).ok().and_then(|stdout| {
-                    crate::discovery::mechanically_observed_skills(
-                        harness,
-                        &stdout,
-                        Path::new(&launch.skill_mount),
-                        &launch.materialized_skills,
-                    )
-                })
+                crate::discovery::mechanically_observed_skills_from_path(
+                    harness,
+                    &stdout_path,
+                    Path::new(&launch.skill_mount),
+                    &launch.materialized_skills,
+                    Some(Path::new(
+                        launch.worktree_path.as_deref().unwrap_or(&launch.job_home),
+                    )),
+                )
             });
             adopt_mechanically_observed_skills(
                 &mut collected,
@@ -339,6 +344,11 @@ fn launch_validation_failures(
     config: &DaemonConfig,
 ) -> Vec<String> {
     let mut failures = Vec::new();
+    if config.deployment == crate::config::DeploymentKind::Container
+        && !container_uid_allowed(launch.isolation, launch.uid_gid, config.core_uid)
+    {
+        failures.push("UID separation is required for every container job".into());
+    }
     if let Some(detail) = wrapper_invocation_violation(
         launch.format_version,
         &launch.nonce,
@@ -363,6 +373,16 @@ fn launch_validation_failures(
         failures.push(format!("shell_program: {detail}"));
     }
     failures
+}
+
+fn container_uid_allowed(
+    isolation: thala_domain::job::JobIsolation,
+    identity: Option<(u32, u32)>,
+    core: Option<(u32, u32)>,
+) -> bool {
+    matches!((isolation, identity, core),
+        (thala_domain::job::JobIsolation::UidSeparated, Some((uid, gid)), Some((core_uid, _)))
+            if uid != 0 && uid != core_uid && gid == uid)
 }
 
 /// A Bash job on Windows must not run the WSL launcher from `System32`, which has no Git for
@@ -903,11 +923,17 @@ pub(crate) fn configure_job_environment(
     if let Some((uid, gid)) = launch.uid_gid {
         #[cfg(unix)]
         {
-            use std::os::unix::process::CommandExt;
-            command.uid(uid).gid(gid);
+            if config.deployment == crate::config::DeploymentKind::Container {
+                // Container jobs clear supplementary groups. Local keeps the jobs
+                // group so M3 tests can still write shared objects.
+                crate::platform::unix::apply_container_job_credentials(command, uid, gid);
+            } else {
+                use std::os::unix::process::CommandExt;
+                command.uid(uid).gid(gid);
+            }
         }
         #[cfg(not(unix))]
-        let _ = (uid, gid);
+        let _ = (uid, gid, config);
     }
     Ok(())
 }
@@ -934,7 +960,9 @@ fn job_environment_values(
     }
     let home = path_for_environment(Path::new(&launch.job_home))?;
     insert_environment_value(&mut environment, "HOME", home.clone());
-    insert_environment_value(&mut environment, "USERPROFILE", home);
+    if config.deployment != crate::config::DeploymentKind::Container {
+        insert_environment_value(&mut environment, "USERPROFILE", home);
+    }
     insert_environment_value(
         &mut environment,
         "CARGO_HOME",
@@ -989,7 +1017,9 @@ fn job_environment_values(
             }
         }
     }
-    if launch.worktree_path.is_some() {
+    if launch.worktree_path.is_some()
+        && config.deployment != crate::config::DeploymentKind::Container
+    {
         insert_environment_value(
             &mut environment,
             "CARGO_TARGET_DIR",
@@ -998,11 +1028,13 @@ fn job_environment_values(
             )?,
         );
     }
-    insert_environment_value(
-        &mut environment,
-        "PATH",
-        prepare_toolchain_bin(launch, config)?,
-    );
+    if config.deployment != crate::config::DeploymentKind::Container {
+        insert_environment_value(
+            &mut environment,
+            "PATH",
+            prepare_toolchain_bin(launch, config)?,
+        );
+    }
     for (key, value) in extra_environment {
         #[cfg(windows)]
         if is_windows_reserved_environment_key(key) {
@@ -1322,14 +1354,15 @@ fn measure_worktree_as_current_uid(
         None
     };
     let mut failures = BTreeSet::new();
-    let workspace_check = match measure_workspace_check(launch, &git, &worktree, runtime_dir) {
-        Ok(check) => Some(check),
-        Err(error) => {
-            diagnostics.push(format!("workspace check measurement failed: {error}"));
-            failures.insert(FailureMarker::OutputUnparseable);
-            None
-        }
-    };
+    let workspace_check =
+        match measure_workspace_check(launch, config, &git, &worktree, runtime_dir) {
+            Ok(check) => Some(check),
+            Err(error) => {
+                diagnostics.push(format!("workspace check measurement failed: {error}"));
+                failures.insert(FailureMarker::OutputUnparseable);
+                None
+            }
+        };
     Ok((build_location, workspace_check, failures, diagnostics))
 }
 
@@ -1403,8 +1436,64 @@ where
     operation()
 }
 
-fn measure_workspace_check(
+fn builder_head_for_measurement(
     launch: &LaunchRecord,
+    config: &DaemonConfig,
+    git: &thala_git::cli::GitCli,
+    worktree: &Path,
+) -> io::Result<(Option<String>, Option<thala_domain::ids::CommitId>, bool)> {
+    let context = if config.deployment == crate::config::DeploymentKind::Container {
+        crate::objects_import::object_context(launch)?
+    } else {
+        BTreeMap::new()
+    };
+    let env = crate::objects_import::context_env(&context);
+    if env.is_empty() {
+        let head_branch = git
+            .head_branch(worktree)
+            .map_err(|error| invalid_data(error.to_string()))?;
+        let head_commit = git
+            .head_commit(worktree)
+            .map_err(|error| invalid_data(error.to_string()))?;
+        let descends = launch
+            .launch_commit
+            .as_ref()
+            .zip(head_commit.as_ref())
+            .is_some_and(|(ancestor, head)| git.commit_is_ancestor(ancestor, head));
+        return Ok((head_branch, head_commit, descends));
+    }
+    let timeout = Duration::from_secs(config.object_import_timeout_secs.max(1));
+    if let Some(directory) = context.get("GIT_OBJECT_DIRECTORY") {
+        if let Err(error) = crate::objects_import::validate_attempt_object_dir(Path::new(directory))
+        {
+            crate::objects_import::record_import_rejected(
+                &config.paths,
+                launch,
+                &error.to_string(),
+            );
+            return Ok((None, None, false));
+        }
+    }
+    let head_commit = match git.head_commit_with_context(worktree, &env, timeout) {
+        Ok(commit) => commit,
+        Err(_) => return Ok((None, None, false)),
+    };
+    let descends = match (launch.launch_commit.as_ref(), head_commit.as_ref()) {
+        (Some(ancestor), Some(head)) => {
+            match git.commit_is_ancestor_with_context(ancestor, head, &env, timeout) {
+                Ok(descends) => descends,
+                Err(_) => return Ok((None, None, false)),
+            }
+        }
+        _ => false,
+    };
+    let head_branch = git.head_branch(worktree).ok().flatten();
+    Ok((head_branch, head_commit, descends))
+}
+
+pub(crate) fn measure_workspace_check(
+    launch: &LaunchRecord,
+    config: &DaemonConfig,
     git: &thala_git::cli::GitCli,
     worktree: &Path,
     runtime_dir: &Path,
@@ -1423,18 +1512,8 @@ fn measure_workspace_check(
     }
     let seed_digests_after = measure_seed_digests(launch)?;
     if launch.persona == Persona::Builder {
-        let _object_context = crate::objects_import::object_context(launch)?;
-        let head_branch = git
-            .head_branch(worktree)
-            .map_err(|error| invalid_data(error.to_string()))?;
-        let head_commit = git
-            .head_commit(worktree)
-            .map_err(|error| invalid_data(error.to_string()))?;
-        let head_descends_from_launch = launch
-            .launch_commit
-            .as_ref()
-            .zip(head_commit.as_ref())
-            .is_some_and(|(launch, head)| git.commit_is_ancestor(launch, head));
+        let (head_branch, head_commit, head_descends_from_launch) =
+            builder_head_for_measurement(launch, config, git, worktree)?;
         Ok(WorkspaceCheckFacts {
             head_branch,
             head_commit,
@@ -1665,6 +1744,36 @@ fn invalid_data(message: impl Into<String>) -> io::Error {
 
 #[cfg(test)]
 mod launch_validation_tests {
+    #[test]
+    fn s11_6_container_wrapper_refuses_same_uid_or_privileged_identity() {
+        use thala_domain::job::JobIsolation::{SameUidOptIn, UidSeparated};
+        let core = Some((23003, 23003));
+        assert!(!super::container_uid_allowed(
+            SameUidOptIn,
+            Some((24100, 24100)),
+            core
+        ));
+        assert!(!super::container_uid_allowed(
+            UidSeparated,
+            Some((0, 0)),
+            core
+        ));
+        assert!(!super::container_uid_allowed(
+            UidSeparated,
+            Some((23003, 23003)),
+            core
+        ));
+        assert!(!super::container_uid_allowed(
+            UidSeparated,
+            Some((24100, 23003)),
+            core
+        ));
+        assert!(super::container_uid_allowed(
+            UidSeparated,
+            Some((24100, 24100)),
+            core
+        ));
+    }
     use super::{
         adopt_mechanically_observed_skills, empty_collected_facts, wrapper_invocation_valid,
     };
@@ -1905,5 +2014,164 @@ mod launch_validation_tests {
             "--thala-nonce=nonce-1".to_owned(),
         ];
         assert!(wrapper_invocation_valid(1, "nonce-1", launch, &full));
+    }
+
+    #[test]
+    fn s11_6_job_env_is_whitelist_only() {
+        use std::collections::BTreeSet;
+        use thala_domain::ids::{JobId, StageId};
+        use thala_domain::job::{JobIsolation, JobRef, LaunchKind, LaunchRecord, Shell};
+        use thala_domain::persona::Persona;
+
+        let root = tempfile::tempdir().unwrap();
+        let mut paths = crate::config::runtime_paths_from(root.path(), root.path());
+        paths.job_tmp_root = root.path().join("tmp").display().to_string();
+        paths.attempt_objects_root = root.path().join("attempt-objects").display().to_string();
+        let mut config = serde_json::from_value::<crate::config::DaemonConfig>(serde_json::json!({
+            "paths": paths,
+            "repo_dir": root.path().join("repo"),
+            "harness_tables": [],
+            "persona_uids": {},
+            "core_uid": null,
+            "same_uid_execution_enabled": false,
+            "discovery_concurrency": 1,
+            "launch_quota_max_age_secs": 60,
+            "job_timeout_secs": {},
+            "gate_timeout_secs": 60,
+            "straggler_grace_secs": 0,
+            "kill_grace_secs": 1,
+            "retention_secs": 60,
+            "tick_interval_ms": 10,
+            "worktree_capacity": 2,
+            "job_git_identity": ["thala", "thala@example.invalid"],
+            "powershell_bin": "pwsh",
+            "inherited_env": {
+                "PATH": "/usr/bin:/bin",
+                "SECRET_X": "nope",
+                "THALA_CONFIG": "/etc/thala/daemon.json",
+                "LANG": "C",
+                "LC_ALL": "C",
+                "TZ": "UTC"
+            },
+            "toolchain_executables": {},
+            "deployment": "container"
+        }))
+        .unwrap();
+        config.paths = paths;
+        let job = JobRef {
+            job: JobId::from("job-1"),
+            attempt: 1,
+        };
+        let digest = Digest::of(&"env");
+        let launch = LaunchRecord {
+            format_version: 1,
+            job: job.clone(),
+            claim: thala_domain::ids::ClaimId::from("claim-1"),
+            stage: StageId::from("stage-1"),
+            persona: Persona::Builder,
+            kind: LaunchKind::Harness,
+            agent_model: thala_domain::authorization::AgentModel {
+                harness: "codex".into(),
+                model: "model-x".into(),
+            },
+            shell: Shell::Bash,
+            shell_program: "/bin/sh".into(),
+            stage_contract_digest: digest,
+            input_manifest_digest: digest,
+            skill_list_digest: digest,
+            materialized_skills: Vec::new(),
+            skill_mount: "/skills".into(),
+            runtime_instance_id: "runtime".into(),
+            nonce: "nonce".into(),
+            isolation: JobIsolation::UidSeparated,
+            worktree_path: Some(root.path().join("work").display().to_string()),
+            job_home: root.path().join("home").display().to_string(),
+            argv: Vec::new(),
+            env: crate::launch::container_job_environment(
+                &config,
+                &job,
+                &root.path().join("home").display().to_string(),
+                24000,
+            ),
+            uid_gid: Some((24000, 24000)),
+            timeout_secs: 30,
+            launch_commit: None,
+            worktrees_before: BTreeSet::new(),
+            seed_digests: std::collections::BTreeMap::new(),
+            checkout_baseline_digest: None,
+            build_input: None,
+        };
+        let environment = super::job_environment_values(&launch, &config, &[]).unwrap();
+        assert!(!environment.contains_key("SECRET_X"));
+        assert!(!environment.contains_key("THALA_CONFIG"));
+        assert!(!environment.contains_key("USERPROFILE"));
+        assert!(!environment.contains_key("CARGO_TARGET_DIR"));
+        let expected = BTreeSet::from([
+            "PATH",
+            "LANG",
+            "LC_ALL",
+            "TZ",
+            "TERM",
+            "HOME",
+            "USER",
+            "LOGNAME",
+            "TMPDIR",
+            "XDG_CONFIG_HOME",
+            "XDG_CACHE_HOME",
+            "XDG_DATA_HOME",
+            "XDG_STATE_HOME",
+            "CARGO_HOME",
+            "RUSTUP_HOME",
+            "GIT_CONFIG_NOSYSTEM",
+            "GIT_CONFIG_GLOBAL",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "THALA_JOB",
+            "THALA_SKILLS_DIR",
+            "PYTHONDONTWRITEBYTECODE",
+        ]);
+        let actual = environment
+            .keys()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(actual, expected);
+        assert_eq!(environment.get("USER").map(String::as_str), Some("24000"));
+        assert_eq!(
+            environment.get("RUSTUP_HOME").map(String::as_str),
+            Some("/opt/rust/rustup")
+        );
+        let mut table: crate::agents::HarnessCommandTable =
+            serde_json::from_str(include_str!("../harness/codex.json")).unwrap();
+        // Exercise the table's actual decoding contract as well as the whitelist.
+        let mut value = serde_json::to_value(&table).unwrap();
+        value["env_passthrough"] = serde_json::json!([
+            "NO_COLOR",
+            "THALA_CONFIG",
+            "HOME",
+            "RUSTUP_HOME",
+            "SECRET_X",
+            "LD_PRELOAD"
+        ]);
+        table = serde_json::from_value(value).unwrap();
+        config.harness_tables.push(table);
+        config.inherited_env.insert("NO_COLOR".into(), "1".into());
+        config
+            .inherited_env
+            .insert("LD_PRELOAD".into(), "malicious.so".into());
+        let passthrough =
+            crate::launch::container_job_environment(&config, &job, &launch.job_home, 24000);
+        assert_eq!(passthrough.get("NO_COLOR").map(String::as_str), Some("1"));
+        for blocked in ["SECRET_X", "THALA_CONFIG", "LD_PRELOAD"] {
+            assert!(!passthrough.contains_key(blocked));
+        }
+        assert_eq!(passthrough["HOME"], launch.job_home);
+        assert_eq!(passthrough["RUSTUP_HOME"], "/opt/rust/rustup");
+        assert_eq!(
+            environment.get("THALA_JOB").map(String::as_str),
+            Some("job-1@1")
+        );
+        assert!(environment
+            .get("GIT_OBJECT_DIRECTORY")
+            .is_some_and(|value| value.ends_with("job-1@1")));
     }
 }

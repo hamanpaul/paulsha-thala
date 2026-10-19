@@ -26,6 +26,7 @@
   "identity_pointer": null,
   "skill_support": "unknown",
   "skill_usage_reporting": false,
+  "env_passthrough": ["NO_COLOR", "CI"],
   "credential_files": [],
   "dispatch_enabled": false
 }

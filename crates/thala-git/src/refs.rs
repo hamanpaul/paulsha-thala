@@ -191,6 +191,29 @@ impl GitCli {
         ])
         .is_ok_and(|output| output.status.success())
     }
+
+    /// Ancestor check with object-directory environment and a deadline.
+    /// Timeout is `Err`. A completed non-zero status is `Ok(false)`.
+    pub fn commit_is_ancestor_with_context(
+        &self,
+        ancestor: &CommitId,
+        descendant: &CommitId,
+        extra_env: &[(&str, std::ffi::OsString)],
+        timeout: std::time::Duration,
+    ) -> Result<bool, GitCliError> {
+        let output = self.run_with_timeout_env(
+            [
+                std::ffi::OsString::from("merge-base"),
+                std::ffi::OsString::from("--is-ancestor"),
+                ancestor.as_ref().into(),
+                descendant.as_ref().into(),
+            ],
+            timeout,
+            extra_env,
+            false,
+        )?;
+        Ok(output.status.success())
+    }
 }
 
 fn validate_full_ref(reference: &str) -> Result<(), GitCliError> {

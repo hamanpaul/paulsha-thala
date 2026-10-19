@@ -105,6 +105,37 @@ class Acceptance:
     def gates(self):
         return self.db('SELECT reason, origin FROM dispatch_gates WHERE closed_seq IS NULL ORDER BY reason')
 
+    def claim_diagnostics(self, claim):
+        # Preserve the original failure even if part of the diagnostic is unavailable.
+        claim_literal = "'" + claim.replace("'", "''") + "'"
+        for table in ('claims', 'plans', 'derived_views', 'jobs', 'job_results', 'launch_refusals',
+                      'worktrees', 'uid_leases', 'candidate_refs'):
+            try:
+                if table in ('job_results', 'launch_refusals', 'uid_leases'):
+                    query = (f'SELECT * FROM {table} WHERE job_id IN '
+                             f'(SELECT job_id FROM jobs WHERE claim_id={claim_literal})')
+                else:
+                    query = f'SELECT * FROM {table} WHERE claim_id={claim_literal}'
+                print(table, self.db(query), file=sys.stderr)
+            except Exception as error:
+                print(table, error, file=sys.stderr)
+        try:
+            print('dispatch_gates', self.gates(), file=sys.stderr)
+            print(self.py('import pathlib\nr=pathlib.Path("/claim/runtime")\n'
+                          'for p in sorted(r.glob("job-*/*")):\n'
+                          ' if p.name == "stdout.log":\n'
+                          '  try:\n'
+                          '   s=p.stat();print(p,"size",s.st_size,"uid",s.st_uid,"gid",s.st_gid,"mode",oct(s.st_mode & 0o777))\n'
+                          '   with p.open("rb") as f: print(f.read(2048).decode(errors="replace"))\n'
+                          '  except OSError as e: print(p,e)\n'
+                          ' if p.name in ("stderr.log","wrapper.stderr.log","terminal.json"):\n'
+                          '  try:\n'
+                          '   with p.open("rb") as f:\n'
+                          '    f.seek(0,2);f.seek(max(0,f.tell()-8192));print(p,f.read().decode(errors="replace"))\n'
+                          '  except OSError as e: print(p,e)\n'), file=sys.stderr)
+        except Exception as error:
+            print('runtime diagnostics', error, file=sys.stderr)
+
     def snapshot_volumes(self):
         return sorted(self.docker('volume', 'ls', '-q').stdout.splitlines())
 
@@ -378,12 +409,16 @@ class Acceptance:
         # Read-only fixture workload: planner, empty commit candidate, gate, review, local merge.
         # Final approval remains the normal CLI authority (no direct closure writes).
         plan = json.loads((REPO / 'docker/tests/fixtures/wp9-plan.json').read_text())
-        plan.update(id='installer-smoke-plan', claim='smoke-fixed', required_closing_operations=[])
+        # Preserve candidate-ref creation and branch cleanup from the source plan.
+        # The built-in smoke permits one workspace: without the ref, cleanup must
+        # retain the builder's output and review can never acquire that workspace.
+        plan.update(id='installer-smoke-plan', claim='smoke-fixed')
         plan['stages'] = [stage for stage in plan['stages'] if stage['id'] != 'integration-gate']
         plan['gate_pins'] = [pin for pin in plan['gate_pins'] if pin['gate'] != 'integration']
         plan['acceptance_mapping'].pop('AC-3')
         scenario = {'paid_call': False, 'login_status': 'Logged in', 'claude_login_status': '{"loggedIn":true}',
                     'harness_from_executable': True, 'claude_assistant_identity': True,
+                    'skill_usage_reported': True, 'used_skills': [],
                     'codex_quota_output': 'available', 'claude_quota_output': 'available',
                     'codex_rollout_models': ['gpt-6-luna'], 'codex_thread_id': 'wp4b-smoke',
                     'launch_sequence_state': '/claim/wp4b/fake/sequence',
@@ -399,24 +434,65 @@ class Acceptance:
         path, cfg = self.config()
         cfg.update(repo_id='installer-smoke', tick_interval_ms=100, discovery_interval_secs=1,
                    credential_poll_secs=1, skill_scan_interval_secs=1, retention_secs=0)
-        cfg['paths']['skills_root'] = '/claim/wp4b/skills'
+        # Keep the stable skills bind valid after F-INIT6 removed its generation.
+        skills = self.host / 'skills'
+        generation = skills / 'gen-smoke'
+        generation.mkdir(exist_ok=True)
+        (generation / '.complete').write_text('ok\n')
+        (skills / 'current').unlink(missing_ok=True)
+        (skills / 'current').symlink_to(generation.name)
         for harness in ('codex', 'claude', 'agy'):
             cfg['harness_executables'][harness] = '/claim/wp4b/' + harness
         path.write_text(json.dumps(cfg))
         self.py('import pathlib,json,os\nr=pathlib.Path("/claim/wp4b");r.mkdir(exist_ok=True);r.chmod(0o755)\n'
-                '(r/"skills").mkdir(exist_ok=True);(r/"skills").chmod(0o755)\n'
                 '(r/"fake").mkdir(exist_ok=True);(r/"fake").chmod(0o1777)\n'
                 '(r/"fake/sequence").write_text("0");(r/"fake/sequence").chmod(0o666)\n'
                 '(r/"scenario.json").write_text(' + repr(json.dumps(scenario)) + ');(r/"scenario.json").chmod(0o444)\n'
                 'for name in ("codex","claude","agy"):\n'
-                ' p=r/name;p.write_text("#!/bin/sh\\nexport THALA_FAKE_SCENARIO=/claim/wp4b/scenario.json\\nexec /opt/harness/bin/"+name+" \\\"$@\\\"\\n");p.chmod(0o555)\n')
+                ' p=r/name;p.write_text("#!/bin/sh\\nexport THALA_FAKE_DEBUG=1\\nexport THALA_FAKE_SCENARIO=/claim/wp4b/scenario.json\\nexec /opt/harness/bin/"+name+" \\\"$@\\\"\\n");p.chmod(0o555)\n')
         for harness, file in [('codex', 'auth.json'), ('claude', '.credentials.json')]:
             destination = self.host / 'creds' / harness
             destination.mkdir(exist_ok=True)
             (destination / file).write_text('{"fixture":true}')
-        self.reload_wait()
+        # Startup resolves harness executables from the process environment, replacing
+        # harness_executables in the config. Give thala-init the shim paths at container
+        # creation so both discovery and launches use the scenario-aware fake binaries.
+        self.docker('stop', '-t', '60', self.container)
+        self.docker('rm', self.container)
+        args = ['run', '-d', '--name', self.container, '--network', self.network,
+                '--read-only', '--cap-drop=ALL', '--security-opt', 'no-new-privileges',
+                '--tmpfs', '/run/thala:rw,mode=0755', '--tmpfs', '/tmp:rw,exec,mode=1777',
+                '-e', 'THALA_CONFIG=/etc/thala/daemon.json',
+                '--label', 'thala.installer-run=R1']
+        args += ['--cap-add=' + cap for cap in ('DAC_OVERRIDE', 'SETUID', 'SETGID', 'CHOWN', 'FOWNER', 'KILL')]
+        for harness in ('codex', 'claude', 'agy'):
+            args += ['-e', 'THALA_' + harness.upper() + '_BIN=/claim/wp4b/' + harness]
+        for name in VOLUMES:
+            args += ['--mount', 'type=volume,src=' + name + ',dst=/' + name.removeprefix('thala-')]
+        for source, target in [('config', '/etc/thala'), ('creds', '/run/thala-cred-src'), ('skills', '/skills')]:
+            args += ['--mount', f'type=bind,src={self.host / source},dst={target},readonly']
+        args += [self.env['THALA_IMAGE']]
+        self.docker(*args)
+        eventually(lambda: self.cli('health', expected=None) == 'healthy\n')
 
     def submit_smoke(self):
+        # Health does not imply that discovery has finished. F-CTL6 removed the
+        # Claude credential earlier; require the new generation and both free
+        # login observations before dispatching the independent review workload.
+        self.py('from pathlib import Path\n'
+                'for source, cached in [("codex/auth.json", ".codex/auth.json"), '
+                '("claude/.credentials.json", ".claude/.credentials.json")]:\n'
+                ' a=Path("/run/thala-cred-src")/source;b=Path("/run/thala/cred")/cached\n'
+                ' assert a.is_file() and b.is_file() and a.read_bytes()==b.read_bytes(), source\n')
+        def credentials_ready():
+            rows = self.db("SELECT body_json FROM snapshots WHERE kind='quota' ORDER BY observed_seq DESC")
+            latest = {}
+            for (body,) in rows:
+                quota = json.loads(body)['quota']
+                latest.setdefault(quota['agent_model']['harness'], quota)
+            return all(latest.get(name, {}).get('credential_ok')
+                       and latest[name]['cli_present'] for name in ('codex', 'claude'))
+        eventually(credentials_ready, timeout=45)
         self.ctl('exec', 'submit', '--smoke', '--claim-id', 'smoke-fixed')
 
     def smoke_done(self):
@@ -439,11 +515,27 @@ class Acceptance:
                         self.cli('decide', '--claim', 'smoke-fixed', '--question', str(index), '--answer', '/tmp/approve.json')
                         approved = True
             return False
-        eventually(done, timeout=180)
+        try:
+            eventually(done, timeout=180)
+        except Exception:
+            self.claim_diagnostics('smoke-fixed')
+            raise
         assert approved, 'the normal final approval authority must be exercised'
         assert ['intake_closed', 'installer'] in self.gates() or any(row[0] == 'intake_closed' for row in self.gates())
         assert self.db("SELECT count(*) FROM claims") == [[1]]
         assert self.db("SELECT count(*) FROM jobs WHERE agent_harness='pi'") == [[0]]
+        # One workspace means the completed builder must be preserved and
+        # reclaimed before the independently selected reviewer is dispatched.
+        assert self.db("SELECT count(*) FROM candidate_refs r JOIN candidates c "
+                       "ON c.candidate_id=r.candidate_id JOIN jobs j "
+                       "ON j.job_id=c.accepted_job_id AND j.attempt=c.accepted_attempt "
+                       "WHERE j.claim_id='smoke-fixed' AND j.stage_id='build'") == [[1]]
+        assert self.db("SELECT count(*) FROM worktrees w JOIN jobs b "
+                       "ON b.job_id=w.job_id AND b.attempt=w.attempt JOIN jobs r "
+                       "ON r.claim_id=b.claim_id AND r.stage_id='review' "
+                       "WHERE b.claim_id='smoke-fixed' AND b.stage_id='build' "
+                       "AND w.deleted_seq < r.created_seq "
+                       "AND (b.agent_harness != r.agent_harness OR b.agent_model != r.agent_model)") == [[1]]
         after_tree = self.docker('exec', '--user', 'thala-core', self.container,
                                  'git', '-C', '/git/repo', 'rev-parse', 'main^{tree}').stdout
         assert before_tree == after_tree, 'verify-only smoke modified repository content'
@@ -543,6 +635,8 @@ class Acceptance:
                 '-e', 'THALA_TEST_PAUSE_AT=' + pause, '-e', 'THALA_TEST_PAUSE_DIR=/claim/wp4b/pause',
                 '--label', 'thala.installer-run=R1']
         args += ['--cap-add=' + cap for cap in ('DAC_OVERRIDE', 'SETUID', 'SETGID', 'CHOWN', 'FOWNER', 'KILL')]
+        for harness in ('codex', 'claude', 'agy'):
+            args += ['-e', 'THALA_' + harness.upper() + '_BIN=/claim/wp4b/' + harness]
         for name in VOLUMES:
             args += ['--mount', 'type=volume,src=' + name + ',dst=/' + name.removeprefix('thala-')]
         for source, target in [('config', '/etc/thala'), ('creds', '/run/thala-cred-src'), ('skills', '/skills')]:

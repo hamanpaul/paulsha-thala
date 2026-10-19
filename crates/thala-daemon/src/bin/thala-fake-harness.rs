@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 fn main() -> ExitCode {
+    emit_startup_debug();
     match run() {
         Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
         Err(error) => {
@@ -16,6 +17,34 @@ fn main() -> ExitCode {
             ExitCode::from(70)
         }
     }
+}
+
+fn emit_startup_debug() {
+    if std::env::var_os("THALA_FAKE_DEBUG").is_none() {
+        return;
+    }
+
+    let argv = std::env::args().collect::<Vec<_>>();
+    let scenario = std::env::var_os("THALA_FAKE_SCENARIO");
+    let scenario_path = scenario
+        .as_ref()
+        .map(|value| PathBuf::from(value).display().to_string())
+        .unwrap_or_else(|| "<unset>".to_owned());
+    let presence = |name| {
+        if std::env::var_os(name).is_some() {
+            "present"
+        } else {
+            "absent"
+        }
+    };
+
+    eprintln!(
+        "thala-fake-harness debug: argv={argv:?} THALA_FAKE_SCENARIO={} path={scenario_path} THALA_JOB={} THALA_FAKE_AS={} HOME={}",
+        presence("THALA_FAKE_SCENARIO"),
+        presence("THALA_JOB"),
+        presence("THALA_FAKE_AS"),
+        presence("HOME"),
+    );
 }
 
 fn run() -> io::Result<i32> {

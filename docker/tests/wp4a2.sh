@@ -98,6 +98,9 @@ docker run --rm --network none --user 0 --read-only \
     mkdir -p /tmp/cargo
     cp -a /opt/rust/cargo/registry /tmp/cargo/registry
     chmod -R u+w /tmp/cargo
+    CARGO_HOME=/tmp/cargo cargo test --offline --locked --release \
+      --manifest-path /workspace/docker/tests/wp4a2-process-probe/Cargo.toml \
+      --target-dir /tmp/process-probe-target
     CARGO_HOME=/tmp/cargo cargo build --offline --locked --release \
       --manifest-path /workspace/docker/tests/wp4a2-process-probe/Cargo.toml \
       --target-dir /tmp/process-probe-target
@@ -110,6 +113,8 @@ process_probe="$helper_target/wp4a2-process-probe"
 export WP4A2_READY=1
 # WP5 merged: the container credential cache (F-CRED6) is now available.
 export WP5_READY=1
+export WP3_READY=1
+export WP8_READY=1
 # WP4b: host-ctl, health and doctor are now ready.
 export WP4B_READY=1
 export WP4A2_CUTPOINT_BUILTIN_DIR="$work_dir/builtin-test-cutpoint"

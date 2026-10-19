@@ -191,7 +191,7 @@ fn harvest_job(
     if !confirmed_exit {
         return Ok(());
     }
-    if !crate::uid_lease::processes_cleared(connection, &job.r#ref)? {
+    if !crate::uid_lease::collection_allowed(connection, config, &job.r#ref)? {
         return Ok(());
     }
     if terminal_malformed {
@@ -284,11 +284,11 @@ fn harvest_job(
     let (settle, release) = settlement_entries(connection, job)?;
     // Core must never traverse job HOME (0700, owned by a different UID).
     // Optional telemetry errors must not hold terminal collection or settlement hostage.
-    let stdout = compact_job_events(&runtime_dir.join("stdout.log"), runtime.launched_unix)
-        .unwrap_or_else(|error| {
-            eprintln!("job usage 觀測無法讀取：{error}");
-            Vec::new()
-        });
+    let (stdout, stdout_error) =
+        match compact_job_events(&runtime_dir.join("stdout.log"), runtime.launched_unix) {
+            Ok(stdout) => (stdout, None),
+            Err(error) => (Vec::new(), Some(error)),
+        };
     let usage = usage_from_stdout(
         &job.agent_model.harness,
         &job.r#ref,
@@ -336,6 +336,21 @@ fn harvest_job(
         || crate::crash_point::crash_point(crate::crash_point::CrashPoint::CoreHarvestBeforeCommit),
     )
     .map_err(store_error)?;
+    // Only the successful collector diagnoses an optional read failure. Retried transactions
+    // cannot repeat it, and Core's existing log keeps diagnostics out of libtest's result lines.
+    if let Some(error) = stdout_error {
+        let _ = (|| -> io::Result<()> {
+            use std::io::Write;
+            let path = Path::new(&config.paths.state_dir).join("core.log");
+            crate::retention::rotate_log_file(&path, config.log_file_max_bytes)?;
+            let mut log = crate::envelope_io::append_log(path)?;
+            writeln!(
+                log,
+                "job usage 觀測無法讀取：{}@{}: {error}",
+                job.r#ref.job, job.r#ref.attempt
+            )
+        })();
+    }
     crate::cred_grant::revoke(connection, config, &job.r#ref)?;
     if let Some(plan) = planner_plan {
         if let Err(error) = adopt_planner_plan(connection, &facts, plan, git) {
@@ -1675,7 +1690,15 @@ fn open_job_stream(path: &Path) -> io::Result<fs::File> {
     {
         use std::os::fd::AsRawFd;
         use std::os::unix::fs::OpenOptionsExt;
-        let mut directory = fs::File::open(if path.is_absolute() { "/" } else { "." })?;
+        // Anchoring a lookup requires search permission, not directory listing.
+        // Core crosses root-owned 0711 parents in UID-separated deployments.
+        let directory_flags = libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_DIRECTORY;
+        #[cfg(target_os = "linux")]
+        let directory_flags = directory_flags | libc::O_PATH;
+        let mut directory = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(directory_flags)
+            .open(if path.is_absolute() { "/" } else { "." })?;
         let components = path.components().collect::<Vec<_>>();
         for (index, component) in components.iter().enumerate() {
             let name = match component {
@@ -1691,15 +1714,11 @@ fn open_job_stream(path: &Path) -> io::Result<fs::File> {
                 .join(name);
             directory = fs::OpenOptions::new()
                 .read(true)
-                .custom_flags(
-                    libc::O_CLOEXEC
-                        | libc::O_NOFOLLOW
-                        | if last {
-                            libc::O_NONBLOCK
-                        } else {
-                            libc::O_DIRECTORY
-                        },
-                )
+                .custom_flags(if last {
+                    libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK
+                } else {
+                    directory_flags
+                })
                 .open(anchored)?;
         }
         Ok(directory)
@@ -3141,6 +3160,304 @@ mod tests {
         assert_eq!(decision_origin, "core");
     }
 
+    #[test]
+    fn s11_6_builder_commit_accepted_through_wrapper_and_harvest_in_container_mode() {
+        use std::process::Command;
+        use thala_domain::ids::{BranchName, CommitId, ReservationId, StageId, WorktreeId};
+        use thala_domain::job::{
+            InputManifest, JobIsolation, JobOutcome, JobResult, JobResultBinding, JobState,
+            LaunchKind, LaunchRecord, RuntimeEnvelope, Shell, TerminalRecord,
+        };
+        use thala_domain::worktree::{WorktreeEvent, WorktreeIntent, WorktreeRecord};
+        use thala_git::cli::GitCli;
+        use thala_testkit::builders::ClaimFactsBuilder;
+
+        fn git(repo: &std::path::Path, args: &[&str]) -> std::process::Output {
+            let output = Command::new("git")
+                .arg("-C")
+                .arg(repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            output
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let repo = directory.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["config", "user.email", "thala@example.invalid"]);
+        git(&repo, &["config", "user.name", "thala"]);
+        fs::write(repo.join("README"), b"seed\n").unwrap();
+        git(&repo, &["add", "README"]);
+        git(&repo, &["commit", "-q", "-m", "seed"]);
+        let launch_commit = CommitId::from(
+            String::from_utf8(git(&repo, &["rev-parse", "HEAD"]).stdout)
+                .unwrap()
+                .trim(),
+        );
+        let shared = repo.join(".git").join("objects");
+        let worktree = directory.path().join("work");
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                worktree.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+        let attempt = directory.path().join("attempt");
+        fs::create_dir_all(&attempt).unwrap();
+        let commit = |args: &[&str]| {
+            let output = Command::new("git")
+                .arg("-C")
+                .arg(&worktree)
+                .env("GIT_OBJECT_DIRECTORY", &attempt)
+                .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &shared)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            output
+        };
+        fs::write(worktree.join("new.txt"), b"published\n").unwrap();
+        commit(&["add", "new.txt"]);
+        commit(&["commit", "-q", "-m", "attempt"]);
+        let head = CommitId::from(
+            String::from_utf8(commit(&["rev-parse", "HEAD"]).stdout)
+                .unwrap()
+                .trim(),
+        );
+        assert_ne!(head, launch_commit);
+
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "INSERT INTO specs(spec_id, version, content_json, content_digest, created_seq)
+                   VALUES ('spec-1', 1, '{}', 'd-spec', 1);
+                 INSERT INTO workflows(workflow_identity, kind, version, definition_json)
+                   VALUES ('wf-1', 'classify_children', 1, '{}');
+                 INSERT INTO claims(claim_id, root_claim_id, parent_claim_id, issue_ref, repo,
+                                    target_branch, spec_id, spec_version, workflow_identity,
+                                    authorization_version, created_seq)
+                   VALUES ('claim-1', 'claim-1', NULL, NULL, 'org/repo', 'main', 'spec-1', 1,
+                           'wf-1', 1, 2);
+                 INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness,
+                                  agent_model, shell, stage_contract_digest, input_manifest_digest,
+                                  input_manifest_json, skill_list_digest, reservation_id,
+                                  generation, state, is_current, terminal_collected, created_seq)
+                   VALUES ('job-1', 1, 'claim-1', 'stage-1', 'builder', 'codex', 'model-x', 'bash',
+                           'd-stage', 'd-manifest', '{}', 'd-skills', 'res-1', 0, 'launched', 1, 0,
+                           3);
+                 INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq)
+                   VALUES ('job-1:1', 'builder', 39999, 39999, 'job-1', 1, 4);",
+            )
+            .unwrap();
+        let job_ref = JobRef {
+            job: JobId::from("job-1"),
+            attempt: 1,
+        };
+        thala_store::write::mark_uid_processes_cleared(&connection, &job_ref).unwrap();
+
+        let digest = Digest::of(&"iso19");
+        let mut env = BTreeMap::new();
+        env.insert(
+            "GIT_OBJECT_DIRECTORY".to_owned(),
+            attempt.display().to_string(),
+        );
+        env.insert(
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES".to_owned(),
+            shared.display().to_string(),
+        );
+        let worktree_text = worktree.display().to_string();
+        let launch = LaunchRecord {
+            format_version: 1,
+            job: job_ref.clone(),
+            claim: ClaimId::from("claim-1"),
+            stage: StageId::from("stage-1"),
+            persona: Persona::Builder,
+            kind: LaunchKind::Harness,
+            agent_model: AgentModel {
+                harness: "codex".into(),
+                model: "model-x".into(),
+            },
+            shell: Shell::Bash,
+            shell_program: "/bin/sh".into(),
+            stage_contract_digest: digest,
+            input_manifest_digest: digest,
+            skill_list_digest: digest,
+            materialized_skills: Vec::new(),
+            skill_mount: "/skills".into(),
+            runtime_instance_id: "runtime".into(),
+            nonce: "nonce".into(),
+            isolation: JobIsolation::UidSeparated,
+            worktree_path: Some(worktree_text.clone()),
+            job_home: directory.path().join("home").display().to_string(),
+            argv: Vec::new(),
+            env,
+            uid_gid: Some((39999, 39999)),
+            timeout_secs: 30,
+            launch_commit: Some(launch_commit.clone()),
+            worktrees_before: BTreeSet::new(),
+            seed_digests: BTreeMap::new(),
+            checkout_baseline_digest: None,
+            build_input: None,
+        };
+        let mut paths = crate::config::runtime_paths_from(directory.path(), directory.path());
+        paths.import_quarantine_root = directory.path().join("quarantine").display().to_string();
+        paths.state_dir = directory.path().join("state").display().to_string();
+        let mut config = serde_json::from_value::<crate::config::DaemonConfig>(serde_json::json!({
+            "paths": paths,
+            "repo_dir": repo,
+            "harness_tables": [],
+            "persona_uids": {},
+            "core_uid": null,
+            "same_uid_execution_enabled": false,
+            "discovery_concurrency": 1,
+            "launch_quota_max_age_secs": 60,
+            "job_timeout_secs": {},
+            "gate_timeout_secs": 60,
+            "straggler_grace_secs": 0,
+            "kill_grace_secs": 1,
+            "retention_secs": 60,
+            "tick_interval_ms": 10,
+            "worktree_capacity": 2,
+            "job_git_identity": ["thala", "thala@example.invalid"],
+            "powershell_bin": "pwsh",
+            "inherited_env": {},
+            "toolchain_executables": {},
+            "deployment": "container"
+        }))
+        .unwrap();
+        config.paths = paths;
+        let git_cli = GitCli::open(&repo).unwrap();
+        let check = crate::wrapper::measure_workspace_check(
+            &launch,
+            &config,
+            &git_cli,
+            &worktree,
+            directory.path(),
+        )
+        .unwrap();
+        assert_eq!(check.head_commit.as_ref(), Some(&head));
+        assert!(check.head_descends_from_launch);
+        assert_eq!(check.head_branch, check.registered_branch);
+
+        let envelope = RuntimeEnvelope {
+            runtime_instance_id: "runtime".into(),
+            pid: 1,
+            process_start_time: 1,
+            process_group_id: 1,
+            nonce: "nonce".into(),
+        };
+        let input = InputManifest {
+            skill_list_digest: digest,
+            required_skill_digests: BTreeSet::new(),
+            seed_inputs: BTreeMap::new(),
+            candidate_input: None,
+            ship_candidate_input: None,
+            memory_bundle: None,
+            expected_build: None,
+        };
+        let job = Job {
+            r#ref: job_ref.clone(),
+            claim: ClaimId::from("claim-1"),
+            stage: StageId::from("stage-1"),
+            persona: Persona::Builder,
+            agent_model: launch.agent_model.clone(),
+            shell: Shell::Bash,
+            stage_contract_digest: digest,
+            input: input.clone(),
+            reservation: ReservationId::from("res-1"),
+            generation: 0,
+            state: JobState::Terminal { collected: true },
+            last_runtime_envelope: Some(envelope.clone()),
+            current: true,
+        };
+        let mut result = JobResult {
+            binding: JobResultBinding {
+                job: job_ref.clone(),
+                stage_contract_digest: digest,
+                input_manifest_digest: input.digest(),
+                runtime_instance_id: envelope.runtime_instance_id,
+                resolved_agent_model: job.agent_model.clone(),
+                actual_build: None,
+            },
+            outcome: JobOutcome::Completed {
+                payload: serde_json::json!({}),
+            },
+            used_skills: Vec::new(),
+            result_seq: Seq(9),
+            terminal_exit: Some(0),
+        };
+        let terminal = TerminalRecord {
+            format_version: 1,
+            job: job_ref.clone(),
+            runtime_instance_id: "runtime".into(),
+            nonce: "nonce".into(),
+            exit_code: Some(0),
+            timed_out: false,
+            stragglers_killed: 0,
+            rate_limit_retry_after_secs: None,
+            quota_windows: Vec::new(),
+            observed_agent_model: Some(job.agent_model.clone()),
+            payload: None,
+            failure_markers: BTreeSet::new(),
+            used_skills: Vec::new(),
+            skill_usage_reported: false,
+            skills_after: Vec::new(),
+            build_location: None,
+            workspace_check: Some(check),
+        };
+        let mut facts = ClaimFactsBuilder::development_m3().build();
+        facts.worktrees.push(WorktreeRecord {
+            intent: WorktreeIntent {
+                id: WorktreeId("job-1@1".into()),
+                job: job_ref,
+                claim: job.claim.clone(),
+                path: worktree_text,
+                branch: Some(BranchName("thala/iso19".into())),
+                temp_ref: None,
+            },
+            events: vec![(Seq(1), WorktreeEvent::Intended)],
+        });
+        let (candidate, touched) = builder_candidate_at_harvest(
+            &connection,
+            &git_cli,
+            &config.paths,
+            30,
+            &facts,
+            &job,
+            &launch,
+            Some(&terminal),
+            &mut result,
+        )
+        .unwrap();
+        assert!(
+            matches!(result.outcome, JobOutcome::Completed { .. }),
+            "harvest rejected the builder commit: {:?}",
+            result.outcome
+        );
+        assert!(candidate.is_some());
+        assert!(touched.is_some_and(|paths| paths.contains("new.txt")));
+        assert_eq!(
+            git_cli.head_commit(&worktree).unwrap().as_ref(),
+            Some(&head),
+            "the imported commit must be visible from the shared object store"
+        );
+    }
+
     fn quota_base(harness: &str) -> thala_domain::resource::SubscriptionAvailability {
         thala_domain::resource::SubscriptionAvailability {
             subscription: harness.to_owned(),
@@ -3568,6 +3885,64 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn s11_6_usage_reads_log_through_search_only_parent() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("search-only");
+        fs::create_dir(&parent).unwrap();
+        let path = parent.join("stdout.log");
+        fs::write(&path, b"{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":1200,\"output_tokens\":800}}\n").unwrap();
+        // Root-mode fixtures have a root-owned 0711 ancestor: Core can search it,
+        // but cannot list it. Owner execute-only reproduces that boundary without root.
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o100)).unwrap();
+        assert!(
+            fs::read(&path).is_ok(),
+            "ordinary pathname lookup needs only search permission"
+        );
+        let output = compact_job_events(&path, 0);
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        let output = output.expect("Core must read logs through searchable ancestors");
+        let usage = usage_from_stdout(
+            "codex",
+            &JobRef {
+                job: JobId::from("search-only"),
+                attempt: 1,
+            },
+            &AgentModel {
+                harness: "codex".into(),
+                model: "gpt-6-luna".into(),
+            },
+            &output,
+        )
+        .expect("Core must retain the actual job usage");
+        assert_eq!((usage.input_tokens, usage.output_tokens), (1200, 800));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn s11_6_usage_rejects_symlink_in_log_or_parent() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let real = root.path().join("real");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("stdout.log"), b"{}\n").unwrap();
+        symlink(&real, root.path().join("linked-parent")).unwrap();
+        symlink(real.join("stdout.log"), root.path().join("linked-log")).unwrap();
+        for path in [
+            root.path().join("linked-parent/stdout.log"),
+            root.path().join("linked-log"),
+            real,
+        ] {
+            assert!(
+                compact_job_events(&path, 0).is_err(),
+                "unsafe job log: {}",
+                path.display()
+            );
+        }
+    }
+
+    #[test]
     fn s12_usage_stream_keeps_pretty_response_after_oversized_event() {
         use std::io::Write;
         let root = tempfile::tempdir().unwrap();
@@ -3631,5 +4006,22 @@ mod tests {
     #[cfg(unix)]
     mod wp7_collection {
         include!("../tests/common/m4_wp7.rs");
+
+        #[test]
+        fn s11_6_unreadable_stdout_is_diagnosed_once_without_blocking_harvest() {
+            let (root, connection, config, job, _) = fixture("codex");
+            let stdout = root.path().join("job-wp7-collect@1/stdout.log");
+            fs::create_dir(&stdout).unwrap();
+            collect(&connection, &config, &job, 3000);
+            let path = root.path().join("core.log");
+            let diagnostic =
+                fs::read_to_string(&path).expect("Core records the actual read failure");
+            assert_eq!(diagnostic.matches("job usage 觀測無法讀取").count(), 1);
+            assert!(diagnostic.contains("wp7-collect@1"));
+            let git = thala_git::cli::GitCli::open(root.path()).unwrap();
+            let port = crate::platform::unix::process_tree_port(BTreeMap::new());
+            harvest_ready_jobs(&connection, &config, "wp7-runtime", &git, &port, 3001).unwrap();
+            assert_eq!(fs::read_to_string(path).unwrap(), diagnostic);
+        }
     }
 }

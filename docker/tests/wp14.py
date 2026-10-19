@@ -33,6 +33,13 @@ LIVE = ('c4_1302_live_target_dir_inside_worktree_gives_build_id',
         'c4_1302_live_ship_candidate_uses_temp_ref_integration_tree',
         'c4_1302_live_installed_binary_on_path_is_history_only')
 TEST_TARGETS = (*SUITES, 'harvest_1302', 'wp14_candidate')
+# This existing UID fixture clones a Command without its stdout redirection;
+# its one libtest wrapper child therefore prints into the parent's stdout.
+# Keep an explicit invocation manifest, rather than accepting arbitrary summaries.
+NESTED_INVOCATIONS = {
+    'uid': {'s11_6_wrapper_logs_follow_core_readable_runtime_permissions':
+            ('common::ci_wrapper_child_runs_wrapper',)},
+}
 FIXTURES = {
     'F-C8B1': 'c8_b_container_daemon_sigkill_instance_pid_generation_unchanged',
     'F-C8A1': 'c8_a_container_core_kill_reattaches_same_generation',
@@ -79,6 +86,27 @@ def check_libtest(expected, output):
     observed = re.findall(r'^test (\S+) \.\.\. ok$', output, re.MULTILINE)
     assert collections.Counter(observed) == collections.Counter(expected), (
         'test body missing or substituted', expected, observed, filtered)
+
+
+def check_libtest_invocation(expected, output, result_log, total, children=()):
+    """Validate exactly the declared invocations and the parent's own result file."""
+    summaries = list(re.finditer(r'^test result: .*$', output, re.MULTILINE))
+    assert len(summaries) == 1 + len(children), ('missing/duplicate libtest summary', summaries)
+    for names, summary in zip(children, summaries[:-1]):
+        starts = list(re.finditer(r'^running \d+ tests?$', output[:summary.start()], re.MULTILINE))
+        assert starts, 'nested libtest start missing'
+        check_libtest(names, output[starts[-1].start():summary.end()])
+        filtered = re.search(r'; (\d+) filtered out;', summary.group())
+        assert filtered and int(filtered[1]) == total - len(names), summary.group()
+    # --logfile is written by this libtest process alone. Child output can
+    # interrupt pretty lines, so use the actual logfile statuses for body names.
+    records = [line.split(' ', 1) for line in result_log.splitlines()]
+    assert records and all(len(record) == 2 and record[0] == 'ok' for record in records), records
+    body = '\n'.join(f'test {name} ... {status}' for status, name in records)
+    parent = summaries[-1].group()
+    check_libtest(expected, body + '\n' + parent)
+    filtered = re.search(r'; (\d+) filtered out;', parent)
+    assert filtered and int(filtered[1]) == total - len(expected), parent
 
 
 def same_job(before, after):
@@ -172,22 +200,12 @@ def inside_c6_inputs(repo, control):
         'os.execv("/opt/harness/bin/" + sys.argv[1], [sys.argv[1], *sys.argv[2:]])\n')
 
 
-def inside_prepare(case):
-    """Only input files and Core --init; jobs/results/evidence are never inserted."""
+def inside_configure(case):
+    """Configure external inputs while all four persistent volumes are still empty."""
     for name in ('thala-init', 'thala-daemon', 'thala-core', 'thala'):
         assert json.loads(run(['/opt/thala/bin/' + name, '--build-info']).stdout)[
             'build_flavor'] == 'release', name
-    FIXTURE.mkdir(mode=0o755)
-    os.chown(FIXTURE, CORE, CORE)
-    home = FIXTURE / 'home'
-    home.mkdir(mode=0o700)
-    os.chown(home, CORE, CORE)
     control = FIXTURE / 'control'
-    control.mkdir(mode=0o1777)
-    control.chmod(0o1777)
-    for name in ('paid', 'exec'):
-        (control / name).write_text('0')
-        (control / name).chmod(0o666)
     skills = Path('/skills/gen-0')
     skills.mkdir()
     (skills / '.complete').touch()
@@ -232,6 +250,31 @@ def inside_prepare(case):
         write_json(target, {'fixture': 'wp14-fake-only'}, 0o600)
         os.chown(target.parent, credential_owner, credential_owner)
         os.chown(target, file_owner, file_owner)
+
+
+def inside_prepare(case):
+    """Seed fixture inputs only after the real entrypoint completed fresh initialization."""
+    markers = [json.loads((Path('/') / name / 'volume-set.json').read_text())
+               for name in ('state', 'git', 'claim', 'releases')]
+    assert all(marker['format_version'] == 1 and marker['state'] == 'complete'
+               for marker in markers), markers
+    assert len({marker['key'] for marker in markers}) == 1, markers
+    assert Path('/releases/current/thala-core').is_file(), 'builtin release was not seeded'
+    with sqlite3.connect('file:/state/state.db?mode=ro', uri=True) as connection:
+        assert connection.execute('SELECT volume_set_key FROM volume_identity').fetchall() == [
+            (markers[0]['key'],)], markers
+        assert connection.execute('PRAGMA user_version').fetchone()[0] == 5
+    FIXTURE.mkdir(mode=0o755)
+    os.chown(FIXTURE, CORE, CORE)
+    home = FIXTURE / 'home'
+    home.mkdir(mode=0o700)
+    os.chown(home, CORE, CORE)
+    control = FIXTURE / 'control'
+    control.mkdir(mode=0o1777)
+    control.chmod(0o1777)
+    for name in ('paid', 'exec'):
+        (control / name).write_text('0')
+        (control / name).chmod(0o666)
     repo = Path('/git/repo')
     repo.mkdir(mode=0o755)
     os.chown(repo, CORE, CORE)
@@ -275,37 +318,34 @@ def inside_prepare(case):
     write_json(FIXTURE / 'codex.json', scenario)
     write_json(FIXTURE / 'claude.json', dict(paid_call=False, model='claude-haiku-5-5',
                                           claude_assistant_identity=True, payload={}))
-    key = uuid.uuid4().hex
-    for name in ('state', 'git', 'claim', 'releases'):
-        root = Path('/') / name
-        if name == 'state':
-            os.chown(root, CORE, CORE)
-            root.chmod(0o700)
-        write_json(root / 'volume-set.json', dict(key=key, state='initializing',
-                                               created_unix=int(time.time())))
-        if name == 'state':
-            os.chown(root / 'volume-set.json', CORE, CORE)
-            (root / 'volume-set.json').chmod(0o600)
-    core('/opt/thala/bin/thala-core', '--config', CONFIG, '--init', '--volume-set-key', key)
 
 
 def inside_observe():
-    connection = sqlite3.connect('file:/state/state.db?mode=ro', uri=True, timeout=5)
-    connection.row_factory = sqlite3.Row
     tables = ('jobs', 'job_results', 'process_tree_exits', 'uid_leases', 'runtime_instances',
               'release_records', 'release_promotions', 'image_adoptions', 'dispatch_gates',
               'derived_views', 'evidence')
-    data = {name: [dict(row) for row in connection.execute('SELECT * FROM ' + name)]
-            for name in tables}
-    data['counts'] = {name: connection.execute('SELECT count(*) FROM ' + name).fetchone()[0]
-                      for name in ('claims', 'candidates', 'evidence', 'budget_ledger')}
+    counts = ('claims', 'candidates', 'evidence', 'budget_ledger')
+    data = {name: [] for name in tables}
+    data['counts'] = {}
+    if Path('/state/state.db').is_file():
+        with sqlite3.connect('file:/state/state.db?mode=ro', uri=True, timeout=5) as connection:
+            connection.row_factory = sqlite3.Row
+            present = {row[0] for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")}
+            data.update({name: [dict(row) for row in connection.execute('SELECT * FROM ' + name)]
+                         for name in tables if name in present})
+            data['counts'] = {name: connection.execute('SELECT count(*) FROM ' + name).fetchone()[0]
+                              for name in counts if name in present}
     for name in ('daemon-ready', 'core-runtime', 'core-tick', 'daemon-doctor'):
         path = Path('/state') / (name + '.json')
         data[name] = json.loads(path.read_text()) if path.is_file() else None
-    data['instance'] = Path('/run/thala/instance-id').read_text().strip()
-    data['current'] = os.readlink('/releases/current')
+    instance = Path('/run/thala/instance-id')
+    data['instance'] = instance.read_text().strip() if instance.is_file() else None
+    current = Path('/releases/current')
+    data['current'] = os.readlink(current) if current.is_symlink() else None
     data['builtin'] = json.loads(Path('/opt/thala/builtin-release/manifest.json').read_text())
-    data['paid'] = int((FIXTURE / 'control/paid').read_text())
+    paid = FIXTURE / 'control/paid'
+    data['paid'] = int(paid.read_text()) if paid.is_file() else None
     data['logs'] = {}
     for row in data['jobs']:
         directory = Path('/claim/runtime') / f"job-{row['job_id']}@{row['attempt']}"
@@ -344,7 +384,8 @@ def inside_suite(suite, selection='ordinary'):
         ['c4_1302_container_parity_candidate_binary_executed'] if selection == 'candidate' else [])
     if selection in ('live', 'candidate'):
         assert os.getuid() == 24300, ('parity must execute as candidate-test UID', os.getuid())
-    expected = test_names(executable, *filters)
+    all_names = test_names(executable)
+    expected = test_names(executable, *filters) if filters else all_names
     ignored = test_names(executable, '--ignored', required=False)
     if selection == 'live':
         assert set(LIVE) <= set(expected), ('missing named live fixture', expected)
@@ -356,12 +397,29 @@ def inside_suite(suite, selection='ordinary'):
         expected = [name for name in expected if name not in ignored]
         filters = [arg for name in ignored for arg in ('--skip', name)]
     assert expected, ('empty selected suite', suite, selection)
-    output = run([executable, *filters, '--test-threads=1',
-                  '--format', 'pretty'], timeout=1800, check=False)
+    # M3 includes relative-root fixtures and child UIDs. / is read-only and a
+    # root-only temporary cwd cannot be traversed after setuid. Keep cwd 0755,
+    # HOME private, and every libtest invocation's output/summary independent.
+    with tempfile.TemporaryDirectory(prefix='thala-wp14-suite-') as directory:
+        work = Path(directory)
+        work.chmod(0o755)
+        home = work / 'home'
+        home.mkdir(mode=0o700)
+        cargo_home = work / 'cargo'
+        cargo_home.mkdir()
+        env = dict(os.environ, HOME=str(home), CARGO_HOME=str(cargo_home),
+                   GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null')
+        result_log = work / 'libtest.log'
+        output = run([executable, *filters, '--test-threads=1',
+                      '--format', 'pretty', '--logfile', result_log],
+                     env=env, cwd=work, timeout=1800, check=False)
+        own_results = result_log.read_text() if result_log.is_file() else ''
     print(output.stdout, end='')
     print(output.stderr, end='', file=sys.stderr)
     assert output.returncode == 0, f'{suite}: libtest exited {output.returncode}'
-    check_libtest(expected, output.stdout)
+    children = [NESTED_INVOCATIONS[suite][name] for name in expected
+                if name in NESTED_INVOCATIONS.get(suite, {})]
+    check_libtest_invocation(expected, output.stdout, own_results, len(all_names), children)
     print(f'WP14 verified test bodies {suite}: {len(expected)}/{len(expected)}', flush=True)
 
 
@@ -380,19 +438,28 @@ def stage_artifacts():
             artifacts[name] = str(target)
     assert set(artifacts) == set(TEST_TARGETS), artifacts
     write_json('/wp14/artifacts.json', artifacts)
-    # Keep the compile-time CARGO_BIN_EXE paths, but execute exactly the shipped
-    # release binaries there. Test-support stays confined to the test driver/fake.
+    # M3 tests depend on daemon/Core test-support barriers. Preserve the binaries
+    # compiled with these tests at their exact CARGO_BIN_EXE paths. Only the
+    # separate release-acceptance image substitutes shipped release binaries.
     keep = ('thala', 'thala-core', 'thala-daemon', 'thala-installer', 'thala-fake-harness')
     temporary = Path('/wp14/bin')
     temporary.mkdir()
     for name in keep:
-        source = Path('/opt/thala/bin') / name if name != 'thala-fake-harness' else Path(
-            '/wp14/target/debug/thala-fake-harness')
+        source = Path('/wp14/target/debug') / name
         shutil.copy2(source, temporary / name)
     shutil.rmtree('/wp14/target')
     Path('/wp14/target/debug').mkdir(parents=True)
     for name in keep:
         shutil.move(temporary / name, Path('/wp14/target/debug') / name)
+
+
+def use_shipped_binaries(root=None, shipped=None):
+    root = Path('/wp14') if root is None else root
+    shipped = Path('/opt/thala/bin') if shipped is None else shipped
+    for name in ('thala', 'thala-core', 'thala-daemon', 'thala-installer'):
+        target = root / 'target/debug' / name
+        target.unlink()
+        shutil.copy2(shipped / name, target)
 
 
 def image_name(value):
@@ -441,6 +508,9 @@ class Driver:
         base_tag = self.prefix + '-base'
         self.images.append(base_tag)
         self.dock('tag', self.release, base_tag)
+        test_base_tag = self.prefix + '-test-base'
+        self.images.append(test_base_tag)
+        self.dock('tag', self.test, test_base_tag)
         context = self.work / 'source'
         context.mkdir()
         # Explicit source allowlist: never copy .git, HOME, dot-config, or secrets.
@@ -463,19 +533,28 @@ COPY . .
 ENV CARGO_HOME=/tmp/cargo CARGO_TARGET_DIR=/wp14/target CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 THALA_BUILD_SOURCE_TREE={source_tree}
 RUN mkdir -p /tmp/cargo && cp -a /opt/rust/cargo/registry /tmp/cargo/registry && chmod -R u+w /tmp/cargo && cargo test --locked -p thala-daemon --features test-support {cargo_args} --no-run --message-format=json > /wp14/artifacts.jsonl
 RUN python3 docker/tests/wp14.py stage-artifacts
-FROM {base_tag}
+FROM {test_base_tag} AS m3-suite
 COPY --from=build /wp14 /wp14
-RUN groupadd --gid 23001 thala-m3-a && useradd --uid 23001 --gid 23001 --no-create-home thala-m3-a && groupadd --gid 23002 thala-m3-b && useradd --uid 23002 --gid 23002 --no-create-home thala-m3-b && groupadd --gid 23004 thala-m3-jobs
+RUN groupadd --gid 23004 thala-m3-jobs && useradd --uid 23001 --gid 23004 --no-create-home thala-m3-a && useradd --uid 23002 --gid 23004 --no-create-home thala-m3-b
+FROM {base_tag} AS release-suite
+COPY --from=build /wp14 /wp14
+RUN python3 /wp14/source/docker/tests/wp14.py use-shipped-binaries
 ''')
         self.suite = self.prefix + '-suite'
         self.images.append(self.suite)
         # Cargo.lock pins test dependencies; a release-only builder cache need
         # not contain dev-dependencies. Only this build step may fetch crates.
         # Every test execution and production runtime uses --network none.
-        result = self.dock('build', '--network', 'default', '-t', self.suite,
+        result = self.dock('build', '--network', 'default', '--target', 'release-suite', '-t', self.suite,
                            '-f', suite_file, context, timeout=1800)
         print(result.stdout + result.stderr, flush=True)
         self.suite, _ = self.inspect_image(self.suite, 'ci-release')
+        self.m3_suite = self.prefix + '-m3-suite'
+        self.images.append(self.m3_suite)
+        result = self.dock('build', '--network', 'default', '--target', 'm3-suite', '-t', self.m3_suite,
+                           '-f', suite_file, context, timeout=1800)
+        print(result.stdout + result.stderr, flush=True)
+        self.m3_suite, _ = self.inspect_image(self.m3_suite, 'ci-test')
         # A real second release with different compiled source identity; no test
         # hooks, script wrappers, manifest patching, or schema changes.
         source = context / 'crates/thala-daemon/src/bin/thala-core.rs'
@@ -517,18 +596,18 @@ RUN chmod 0555 /opt/thala/bin/thala-core && rm -rf /opt/thala/builtin-release &&
         assert info['binary_sha256'] == self.candidate_sha and info['build_flavor'] == 'release', info
         self.candidate_manifest = info
 
-    def execute_case(self, label, function, image=None):
+    def execute_case(self, label, function, image=None, flavor='ci-release'):
         try:
             function()
             self.results.append((label, True))
             print(f'PASS {label} {FIXTURES.get(label, label)} '
-                  f'image_id={image or self.release} flavor=ci-release', flush=True)
+                  f'image_id={image or self.release} flavor={flavor}', flush=True)
         except (AssertionError, OSError, subprocess.SubprocessError, ValueError) as error:
             self.results.append((label, False))
             print(f'FAIL {label} {FIXTURES.get(label, label)}: {error}', flush=True)
 
-    def suite_case(self, suite, selection='ordinary', user='23003:23003'):
-        result = self.once(self.suite, '/usr/bin/tini', '-s', '--', 'python3', '/wp14/source/docker/tests/wp14.py',
+    def suite_case(self, suite, selection='ordinary', user='0', image=None):
+        result = self.once(image or self.suite, '/usr/bin/tini', '-s', '--', 'python3', '/wp14/source/docker/tests/wp14.py',
                            'suite', suite, selection, user=user, timeout=1800)
         print(result.stdout + result.stderr, flush=True)
 
@@ -579,6 +658,14 @@ class Runtime:
             self.mounts.extend(['--mount', f'type=bind,src={self.host / directory},dst={destination}'])
         try:
             driver.once(driver.suite, 'python3', '/wp14/source/docker/tests/wp14.py',
+                        'configure', case, mounts=self.mounts)
+            # Run the image entrypoint on truly empty volumes, as J2 requires.
+            # The product owns VolumeSetRecord serialization, Core --init, and
+            # builtin release seeding. Seed the repository only after this boot.
+            self.start()
+            driver.dock('stop', '-t', '55', self.name)
+            driver.dock('rm', self.name)
+            driver.once(driver.suite, 'python3', '/wp14/source/docker/tests/wp14.py',
                         'prepare', case, mounts=self.mounts)
             self.start()
         except (AssertionError, OSError, subprocess.SubprocessError):
@@ -611,6 +698,9 @@ class Runtime:
         def probe():
             result = self.exec('test', '-s', '/state/daemon-ready.json', check=False)
             if result.returncode:
+                return None
+            release = self.exec('test', '-x', '/releases/current/thala-core', check=False)
+            if release.returncode:
                 return None
             health = self.cli('health', '--quiet', check=False)
             assert health.returncode in (0, 1, 2), health.stderr
@@ -926,11 +1016,16 @@ def host(release, test):
         driver.execute_case('F-CT6', parity, image=driver.suite)
         for suite in SUITES:
             label = 'F-X1a' if suite == 'c5' else 'M3-' + suite
-            # Root and normal UID runs cover both M3 conditional root bodies and
-            # the ordinary host comparison; all ignored bodies execute explicitly.
-            driver.execute_case(label, lambda suite=suite: driver.suite_case(suite), image=driver.suite)
+            # C5 validates the release executables. M3's passive Core, crash
+            # barriers and shortened restart deadlines require test-support;
+            # execute those on ci-test, without changing any Rust expectation.
+            image = driver.suite if suite == 'c5' else driver.m3_suite
+            flavor = 'ci-release' if suite == 'c5' else 'ci-test'
+            driver.execute_case(label, lambda suite=suite, image=image: driver.suite_case(
+                suite, image=image), image=image, flavor=flavor)
             if suite in ('uid', 'uid_daemon', 'trust', 'skills', 'monitor', 'worktree'):
-                driver.execute_case('M3-' + suite + '-root', lambda suite=suite: driver.suite_case(suite, 'root', user='0'), image=driver.suite)
+                driver.execute_case('M3-' + suite + '-root', lambda suite=suite: driver.suite_case(
+                    suite, 'root', image=driver.m3_suite), image=driver.m3_suite, flavor='ci-test')
         for fixture, reason in (
                 ('F-X0a', 'prod image acceptance belongs to the next subpackage'),
                 ('F-X1b F-X4a F-X6a F-Q5 F-B7 F-CRED7',
@@ -950,6 +1045,8 @@ if __name__ == '__main__':
         mode = sys.argv[1]
         if mode == 'host':
             sys.exit(host(*sys.argv[2:]))
+        elif mode == 'configure':
+            inside_configure(sys.argv[2])
         elif mode == 'prepare':
             inside_prepare(sys.argv[2])
         elif mode == 'observe':
@@ -960,6 +1057,8 @@ if __name__ == '__main__':
             inside_suite(*sys.argv[2:])
         elif mode == 'stage-artifacts':
             stage_artifacts()
+        elif mode == 'use-shipped-binaries':
+            use_shipped_binaries()
         else:
             raise AssertionError('unknown WP14 mode ' + mode)
     except (AssertionError, OSError, subprocess.SubprocessError, ValueError) as failure:

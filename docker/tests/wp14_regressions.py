@@ -7,8 +7,12 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sqlite3
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
+from unittest.mock import patch
 
 
 def load_driver():
@@ -20,6 +24,150 @@ def load_driver():
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_uid_nested_helper_summary_is_checked_as_separate_known_invocation(self):
+        driver = load_driver()
+        parent = 's11_6_wrapper_logs_follow_core_readable_runtime_permissions'
+        child = 'common::ci_wrapper_child_runs_wrapper'
+        # Real libtest output: the child bypasses Rust's thread-local capture,
+        # breaking the parent's pretty result line. Its logfile remains intact.
+        output = (f'\nrunning 1 test\ntest {parent} ... \nrunning 1 test\n'
+                  f'test {child} ... ok\n\n'
+                  'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out;\n'
+                  '\nok\n\n'
+                  'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out;\n')
+        log = 'ok ' + parent + '\n'
+        driver.check_libtest_invocation([parent], output, log, 51, [(child,)])
+        for bad_output, bad_log, children in (
+                (output + output, log, [(child,)]),
+                (output, log, []),
+                (output.replace(child, 'unrelated'), log, [(child,)]),
+                (output.replace('50 filtered', '49 filtered'), log, [(child,)]),
+                (output, 'ok unrelated\n', [(child,)]),
+                (output, log + log, [(child,)]),
+                (output, '', [(child,)])):
+            with self.subTest(output=bad_output, log=bad_log), self.assertRaises(AssertionError):
+                driver.check_libtest_invocation([parent], bad_output, bad_log, 51, children)
+
+    def test_c8_bootstrap_diagnostics_survive_missing_current_release(self):
+        driver = load_driver()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ('state', 'run/thala', 'opt/thala/builtin-release', 'claim/wp14/control'):
+                (root / name).mkdir(parents=True)
+            (root / 'run/thala/instance-id').write_text('bootstrap-instance')
+            (root / 'opt/thala/builtin-release/manifest.json').write_text('{}')
+            (root / 'claim/wp14/control/paid').write_text('0')
+            with sqlite3.connect(root / 'state/state.db') as connection:
+                for name in ('jobs', 'job_results', 'process_tree_exits', 'uid_leases',
+                             'runtime_instances', 'release_records', 'release_promotions',
+                             'image_adoptions', 'dispatch_gates', 'derived_views', 'evidence',
+                             'claims', 'candidates', 'budget_ledger'):
+                    connection.execute('CREATE TABLE ' + name + ' (id TEXT)')
+            connect = sqlite3.connect
+            def observed_path(path):
+                return root / str(path).lstrip('/')
+            def observed_connect(database, **kwargs):
+                return connect(database.replace('file:/state/', 'file:' + str(root / 'state') + '/'),
+                               **kwargs)
+            output = StringIO()
+            with patch.object(driver, 'Path', observed_path), \
+                    patch.object(driver, 'FIXTURE', root / 'claim/wp14'), \
+                    patch.object(driver.sqlite3, 'connect', observed_connect), redirect_stdout(output):
+                driver.inside_observe()
+            data = json.loads(output.getvalue())
+            self.assertIsNone(data['current'])
+            self.assertIsNone(data['daemon-ready'])
+            self.assertEqual(data['instance'], 'bootstrap-instance')
+            self.assertEqual(data['jobs'], [])
+
+    def test_m3_staging_keeps_test_support_core_and_daemon_hooks(self):
+        driver = load_driver()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            compiled = root / 'target/debug'
+            compiled.mkdir(parents=True)
+            shipped = root / 'shipped'
+            shipped.mkdir()
+            records = []
+            for name in driver.TEST_TARGETS:
+                executable = compiled / (name + '-test')
+                executable.write_text('test body')
+                records.append(dict(reason='compiler-artifact', executable=str(executable),
+                                    target=dict(name=name), profile=dict(test=True)))
+            for name in ('thala', 'thala-core', 'thala-daemon', 'thala-installer',
+                         'thala-fake-harness'):
+                for path, flavor in ((compiled / name, 'test_support'),
+                                     (shipped / name, 'release')):
+                    path.write_text('#!/bin/sh\nprintf \'{"build_flavor":"' + flavor + '"}\\n\'\n')
+                    path.chmod(0o755)
+            (root / 'artifacts.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in records))
+            def staged_path(path):
+                path = Path(path)
+                if path.is_relative_to('/wp14'):
+                    return root / path.relative_to('/wp14')
+                if path == Path('/opt/thala/bin'):
+                    return shipped
+                return path
+            remove_tree = driver.shutil.rmtree
+            with patch.object(driver, 'Path', staged_path), \
+                    patch.object(driver.shutil, 'rmtree', lambda path: remove_tree(staged_path(path))):
+                driver.stage_artifacts()
+            for name in ('thala-core', 'thala-daemon'):
+                result = driver.run([compiled / name, '--build-info'])
+                self.assertEqual(json.loads(result.stdout)['build_flavor'], 'test_support')
+            # Release acceptance must still execute the shipped binaries.
+            driver.use_shipped_binaries(root=root, shipped=shipped)
+            for name in ('thala-core', 'thala-daemon'):
+                result = driver.run([compiled / name, '--build-info'])
+                self.assertEqual(json.loads(result.stdout)['build_flavor'], 'release')
+
+    def test_m3_uid_invocations_validate_each_summary_and_have_writable_cwd_home(self):
+        driver = load_driver()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            executable = root / 'libtest'
+            executable.write_text('''#!/usr/bin/python3
+import os, pathlib, sys
+ordinary = ['ordinary_body']
+ignored = ['root_body', 'other_root_body']
+selected = ignored if '--ignored' in sys.argv else ordinary
+if '--list' in sys.argv:
+    if '--ignored' not in sys.argv: selected = ordinary + ignored
+    print(''.join(name + ': test\\n' for name in selected), end='')
+else:
+    pathlib.Path('cwd-probe').write_text('writable')
+    pathlib.Path(os.environ['HOME'], 'home-probe').write_text('isolated')
+    if '--skip' not in sys.argv and '--ignored' not in sys.argv: selected += ignored
+    if '--logfile' in sys.argv:
+        pathlib.Path(sys.argv[sys.argv.index('--logfile') + 1]).write_text(
+            ''.join('ok ' + name + '\\n' for name in selected))
+    print(''.join('test ' + name + ' ... ok\\n' for name in selected), end='')
+    print(f'test result: ok. {len(selected)} passed; 0 failed; 0 ignored; 0 measured; {3 - len(selected)} filtered out;')
+''')
+            executable.chmod(0o755)
+            manifest = root / 'artifacts.json'
+            manifest.write_text(json.dumps({'uid': str(executable)}))
+            output = StringIO()
+            home = root / 'home'
+            home.mkdir()
+            original = Path.cwd()
+            def suite_path(path):
+                return manifest if str(path) == '/wp14/artifacts.json' else Path(path)
+            try:
+                os.chdir(root)
+                with redirect_stdout(output), patch.dict(os.environ, HOME=str(home)), \
+                        patch.object(driver, 'Path', suite_path):
+                    for selection in ('ordinary', 'root'):
+                        driver.inside_suite('uid', selection)
+            finally:
+                os.chdir(original)
+            self.assertEqual(output.getvalue().count('WP14 verified test bodies uid:'), 2)
+            self.assertFalse((root / 'cwd-probe').exists())
+            # Combined output is still invalid as evidence for a single invocation.
+            with self.assertRaisesRegex(AssertionError, 'missing/duplicate'):
+                driver.check_libtest(['ordinary_body', 'root_body', 'other_root_body'],
+                                     output.getvalue())
+
     def test_missing_driver_is_not_acceptance(self):
         self.assertTrue(Path(__file__).with_name('wp14.py').is_file(),
                         'WP14 executable driver has not been implemented')

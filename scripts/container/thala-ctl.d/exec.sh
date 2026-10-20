@@ -1,6 +1,6 @@
 thala_ctl_exec() {
   if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
-    printf 'OK exec <thala 參數>：可執行 admin claims 與 submit --smoke --claim-id\n'
+    printf 'OK exec <thala 參數>：可執行 status --runtime、admin claims 與 submit --smoke --claim-id\n'
     return 0
   fi
   if (($# == 0)); then

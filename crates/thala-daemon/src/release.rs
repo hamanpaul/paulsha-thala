@@ -914,7 +914,7 @@ fn switch_current(config: &DaemonConfig, id: &ReleaseId) -> io::Result<()> {
     sync_dir(root)
 }
 
-fn runtime_facts(
+pub(crate) fn runtime_facts(
     connection: &Connection,
     config: &DaemonConfig,
 ) -> io::Result<RuntimeContractFacts> {
@@ -1080,8 +1080,15 @@ fn consider_image(
     if same {
         if let Some(id) = &selected {
             let m = manifest(config, id)?;
-            if release_compat(&m, &runtime_facts(connection, config)?)
-                == ReleaseCompatVerdict::HotSwitch
+            // A restored DB can predate this filesystem release even when both
+            // binaries have the same schema. Only a registered manifest can be spawned.
+            let registered = facts::load_release_manifests(connection)
+                .map_err(store)?
+                .into_iter()
+                .any(|stored| stored == m);
+            if registered
+                && release_compat(&m, &runtime_facts(connection, config)?)
+                    == ReleaseCompatVerdict::HotSwitch
             {
                 return Ok(());
             }
@@ -1157,6 +1164,22 @@ pub fn process_requests(connection: &Connection, config: &DaemonConfig) -> io::R
                         None,
                     )?;
                     return Err(invalid("approved_sha256_mismatch"));
+                }
+                let verdict = release_compat(&actual, &runtime_facts(connection, config)?);
+                if matches!(
+                    verdict,
+                    ReleaseCompatVerdict::RequiresImageUpgrade(_)
+                        | ReleaseCompatVerdict::Refused(_)
+                ) {
+                    advance(
+                        connection,
+                        &p,
+                        PromotionEvent::CompatEvaluated(verdict.clone()),
+                        None,
+                    )?;
+                    return Err(invalid(format!(
+                        "release incompatible: {verdict:?}; 請走 J8 image 升級"
+                    )));
                 }
                 Ok(p.id.0)
             }

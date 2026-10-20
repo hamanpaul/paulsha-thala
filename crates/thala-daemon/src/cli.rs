@@ -97,8 +97,15 @@ enum Commands {
     },
     #[command(about = "讀取 status")]
     Status {
-        #[arg(long, value_name = "CLAIM", help = "只讀取指定 claim")]
+        #[arg(
+            long,
+            value_name = "CLAIM",
+            conflicts_with = "runtime",
+            help = "只讀取指定 claim"
+        )]
         claim: Option<String>,
+        #[arg(long, help = "讀取 runtime instance、Core 程序、release 與派工閘門")]
+        runtime: bool,
         #[command(flatten)]
         output: OutputOptions,
     },
@@ -347,12 +354,36 @@ fn handle_command(
             claim_id,
             output.text,
         ),
-        Commands::Status { claim, output } => {
+        Commands::Status {
+            claim,
+            runtime,
+            output,
+        } => {
             if let Some(claim) = claim.as_deref() {
                 validate_claim_id(claim)?;
             }
             let claim = claim.map(ClaimId::from);
             let status = status_view(config, claim.as_ref())?;
+            if runtime {
+                let core = crate::envelope_io::read_runtime_document(
+                    &Path::new(&config.paths.state_dir).join("core-runtime.json"),
+                )
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+                if output.text {
+                    return Ok(format!(
+                        "{}\nCore：{}\ngates：{}\nrelease：{}",
+                        render_status_text(&status),
+                        core.map_or_else(|| "未知".to_owned(), |v| v.to_string()),
+                        json_output(&status.runtime.gates)?,
+                        json_output(&status.runtime.release)?
+                    ));
+                }
+                let mut view =
+                    serde_json::to_value(&status.runtime).map_err(|_| CliError::Store)?;
+                view["core"] = core.unwrap_or(serde_json::Value::Null);
+                return json_output(&view);
+            }
             if output.text {
                 Ok(render_status_text(&status))
             } else {

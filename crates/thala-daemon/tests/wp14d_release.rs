@@ -1,0 +1,286 @@
+//! WP14d J8/J9 regressions, real isolated DB/CLI and production promotion driver.
+#![cfg(all(unix, feature = "test-support"))]
+mod common;
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    process::{Child, Command},
+    time::{Duration, Instant},
+};
+use thala_daemon::release;
+use thala_domain::{digest::Digest, ids::BuildId, release::*};
+
+struct Fixture {
+    runtime: common::TestRuntime,
+    config: thala_daemon::config::DaemonConfig,
+    child: Option<Child>,
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        for entry in fs::read_dir(&self.config.paths.release_root)
+            .unwrap()
+            .flatten()
+        {
+            if entry.file_type().unwrap().is_dir() {
+                fs::set_permissions(entry.path(), fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+    }
+}
+impl Fixture {
+    fn new() -> Self {
+        let runtime = common::TestRuntime::new().unwrap();
+        let mut config = common::cli::config(&runtime).unwrap();
+        config.paths.release_root = runtime
+            .root
+            .path()
+            .join("releases")
+            .to_str()
+            .unwrap()
+            .into();
+        config.release_health_secs = 120;
+        fs::create_dir_all(&config.paths.release_root).unwrap();
+        drop(thala_store::connection::open_path(Path::new(&config.paths.state_db)).unwrap());
+        Self {
+            runtime,
+            config,
+            child: None,
+        }
+    }
+    fn install(&self, mode: &str) -> ReleaseManifestRecord {
+        let binary = self.runtime.root.path().join(mode);
+        release::write_fixture_release(Path::new(env!("CARGO_BIN_EXE_thala-core")), &binary, mode)
+            .unwrap();
+        let out = Command::new(&binary)
+            .arg("--release-manifest")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let m: ReleaseManifestRecord = serde_json::from_slice(&out.stdout).unwrap();
+        let dir = Path::new(&self.config.paths.release_root).join(format!("build-{}", m.release.0));
+        fs::create_dir(&dir).unwrap();
+        fs::copy(binary, dir.join("thala-core")).unwrap();
+        fs::write(dir.join("manifest.json"), serde_json::to_vec(&m).unwrap()).unwrap();
+        fs::set_permissions(dir.join("thala-core"), fs::Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(dir.join("manifest.json"), fs::Permissions::from_mode(0o444)).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let c = thala_store::connection::open_path(Path::new(&self.config.paths.state_db)).unwrap();
+        thala_store::write::record_release_manifest(&c, &m).unwrap();
+        m
+    }
+    fn cli(&self, args: &[&str]) -> std::process::Output {
+        common::cli::run(&self.runtime, &self.config, args).unwrap()
+    }
+}
+#[test]
+fn s17c_9_j9_installed_status_shows_compatibility_before_promote() {
+    let f = Fixture::new();
+    let a = f.install("healthy5");
+    std::os::unix::fs::symlink(
+        format!("build-{}", a.release.0),
+        Path::new(&f.config.paths.release_root).join("current"),
+    )
+    .unwrap();
+    let mut b = a.clone();
+    b.release = ReleaseId("abcdef0123456789".into());
+    b.daemon_protocol += 1;
+    let c = thala_store::connection::open_path(Path::new(&f.config.paths.state_db)).unwrap();
+    thala_store::write::record_release_manifest(&c, &b).unwrap();
+    let mut needs_drain = a.clone();
+    needs_drain.release = ReleaseId("1234567890abcdef".into());
+    needs_drain.stage_contract += 1;
+    thala_store::write::record_release_manifest(&c, &needs_drain).unwrap();
+    let out = f.cli(&["release", "status"]);
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("hot_switch")
+            && text.contains("drain_then_switch")
+            && text.contains("requires_image_upgrade")
+            && text.contains(&b.release.0),
+        "{text}"
+    );
+}
+#[test]
+fn s17c_9_j9_promote_incompatible_release_refuses_synchronously_and_points_to_j8() {
+    let f = Fixture::new();
+    let mut m = f.install("healthy5");
+    m.release = ReleaseId("abcdef0123456789".into());
+    m.daemon_protocol += 1;
+    let c = thala_store::connection::open_path(Path::new(&f.config.paths.state_db)).unwrap();
+    thala_store::write::record_release_manifest(&c, &m).unwrap();
+    let out = f.cli(&[
+        "release",
+        "promote",
+        &m.release.0,
+        "--approve-sha256",
+        &m.binary_sha256.to_string(),
+    ]);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("J8"),
+        "{out:?}"
+    );
+    assert!(thala_store::facts::load_release_requests(&c, false)
+        .unwrap()
+        .is_empty());
+}
+#[test]
+fn s17c_9_j8_runtime_status_flag_exposes_runtime_and_release() {
+    let f = Fixture::new();
+    fs::write(
+        Path::new(&f.config.paths.state_dir).join("daemon-ready.json"),
+        r#"{"runtime_instance_id":"wp14d-runtime","isolation":"same_uid_opt_in"}"#,
+    )
+    .unwrap();
+    fs::write(Path::new(&f.config.paths.state_dir).join("core-runtime.json"), r#"{"pid":4321,"process_start_time":1234,"nonce":"wp14d-core","runtime_instance_id":"wp14d-runtime"}"#).unwrap();
+    let out = f.cli(&["status", "--runtime"]);
+    assert!(out.status.success(), "{out:?}");
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(value["runtime_instance_id"], "wp14d-runtime");
+    assert_eq!(value["core"]["pid"], 4321);
+    assert!(value.get("gates").is_some() && value.get("release").is_some());
+}
+#[test]
+fn s17c_9_j9_release_help_describes_implemented_commands() {
+    let out = Command::new(env!("CARGO_BIN_EXE_thala"))
+        .args(["release", "--help"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(!text.contains("尚未實作"), "{text}");
+    assert!(text.contains("promote") && text.contains("status"));
+}
+#[test]
+fn s17c_9_j8_restored_database_unregistered_current_readopts_builtin_and_becomes_healthy() {
+    let mut f = Fixture::new();
+    let a = f.install("healthy5");
+    let image = BuildId(Digest([1; 32]));
+    let c = thala_store::connection::open_path(Path::new(&f.config.paths.state_db)).unwrap();
+    thala_store::write::record_image_adoption(&c, &image, &a.release, None).unwrap();
+    let backup = f.runtime.root.path().join("before.sqlite");
+    // The pre-upgrade snapshot has A only; filesystem still has B after restoration.
+    drop(c);
+    release::backup_database(Path::new(&f.config.paths.state_db), &backup).unwrap();
+    let b = f.install("healthy5-b");
+    release::restore_database(
+        Path::new(&f.config.paths.state_db),
+        &backup,
+        None,
+        true,
+        "wp14d",
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        format!("build-{}", b.release.0),
+        Path::new(&f.config.paths.release_root).join("current"),
+    )
+    .unwrap();
+    let mut c =
+        Some(thala_store::connection::open_path(Path::new(&f.config.paths.state_db)).unwrap());
+    release::consider_fixture_image(c.as_ref().unwrap(), &f.config, &a, image).unwrap();
+    assert!(
+        release::owns_core(c.as_ref().unwrap()).unwrap(),
+        "unregistered current must enter adoption rather than spawn"
+    );
+    let path = f.runtime.root.path().join("daemon.json");
+    fs::write(&path, serde_json::to_vec(&f.config).unwrap()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(180);
+    loop {
+        let result = release::tick(
+            &f.config,
+            &path,
+            &mut c,
+            &mut f.child,
+            "same_uid_opt_in",
+            "wp14d-runtime",
+        );
+        assert!(
+            result.is_ok(),
+            "{result:?}; promotions={:?}; runtime={:?}; current={:?}",
+            thala_store::facts::load_release_promotions(c.as_ref().unwrap()).unwrap(),
+            fs::read_to_string(Path::new(&f.config.paths.state_dir).join("core-runtime.json")),
+            fs::read_link(Path::new(&f.config.paths.release_root).join("current"))
+        );
+        let ps = thala_store::facts::load_release_promotions(c.as_ref().unwrap()).unwrap();
+        if ps
+            .last()
+            .is_some_and(|p| p.state == PromotionStateKind::Healthy)
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{ps:?}");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(
+        fs::read_link(Path::new(&f.config.paths.release_root).join("current")).unwrap(),
+        std::path::PathBuf::from(format!("build-{}", a.release.0))
+    );
+    release::validate_current_for_spawn(&f.config).unwrap();
+}
+
+#[test]
+fn s17c_9_j9_accepted_promote_reports_pending_judgment() {
+    let f = Fixture::new();
+    let m = f.install("healthy5");
+    let worker_config = f.config.clone();
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(move || {
+            let c = thala_store::connection::open_path(Path::new(&worker_config.paths.state_db))
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if !thala_store::facts::load_release_requests(&c, true)
+                    .unwrap()
+                    .is_empty()
+                {
+                    release::process_requests(&c, &worker_config).unwrap();
+                    break;
+                }
+                assert!(Instant::now() < deadline, "CLI did not enqueue promotion");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let out = f.cli(&[
+            "release",
+            "promote",
+            &m.release.0,
+            "--approve-sha256",
+            &m.binary_sha256.to_string(),
+        ]);
+        worker.join().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("待判定，看 release status"),
+            "{out:?}"
+        );
+    });
+}
+
+#[test]
+fn s17c_9_j9_invalid_approval_is_usage_error_even_when_release_is_incompatible() {
+    let f = Fixture::new();
+    let mut m = f.install("healthy5");
+    m.release = ReleaseId("abcdef0123456789".into());
+    m.daemon_protocol += 1;
+    let c = thala_store::connection::open_path(Path::new(&f.config.paths.state_db)).unwrap();
+    thala_store::write::record_release_manifest(&c, &m).unwrap();
+    let out = f.cli(&[
+        "release",
+        "promote",
+        &m.release.0,
+        "--approve-sha256",
+        "invalid",
+    ]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(thala_store::facts::load_release_requests(&c, false)
+        .unwrap()
+        .is_empty());
+}

@@ -37,6 +37,23 @@ if [[ "$target" == prod && "$test_support" == 1 ]]; then
   exit 2
 fi
 
+absent_list=()
+if [[ "$target" == prod ]]; then
+  case "${THALA_AGY_URL:+url}:${THALA_AGY_SHA256:+sha}" in
+    url:sha) ;;
+    :) absent_list+=(agy) ;;
+    *) echo "prod requires both THALA_AGY_URL and THALA_AGY_SHA256, or neither" >&2; exit 1 ;;
+  esac
+  case "${THALA_PI_URL:+url}:${THALA_PI_SHA256:+sha}" in
+    url:sha) ;;
+    :) absent_list+=(pi) ;;
+    *) echo "prod requires both THALA_PI_URL and THALA_PI_SHA256, or neither" >&2; exit 1 ;;
+  esac
+fi
+harness_absent=$(IFS=,; echo "${absent_list[*]}")
+
+
+
 # This file is repository-controlled shell assignments only.
 # shellcheck disable=SC1091
 source "$script_dir/versions.env"
@@ -64,6 +81,8 @@ if [[ "$target" == prod && "$source_tree" == unknown ]]; then
   exit 3
 fi
 
+
+
 build_args=(
   --build-arg "UBUNTU_VERSION=$UBUNTU_VERSION"
   --build-arg "UBUNTU_DIGEST=$UBUNTU_DIGEST"
@@ -83,6 +102,8 @@ build_args=(
   --build-arg "THALA_BUILD_SOURCE_TREE=$source_tree"
   --build-arg "THALA_FAKE_HARNESSES=$([[ "$target" == prod ]] && printf 0 || printf 1)"
   --build-arg "THALA_TEST_SUPPORT=$test_support"
+  --build-arg "THALA_HARNESS_ABSENT=$harness_absent"
+  --label "thala.harness-absent=$harness_absent"
 )
 for variable in THALA_AGY_URL THALA_AGY_SHA256 THALA_PI_URL THALA_PI_SHA256; do
   if [[ -n "${!variable:-}" ]]; then build_args+=(--build-arg "$variable=${!variable}"); fi

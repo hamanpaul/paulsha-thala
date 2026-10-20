@@ -45,6 +45,11 @@ def check_image(record, flavor, source_tree):
     assert labels.get('org.opencontainers.image.revision') == source_tree, (
         'image source tree mismatch', source_tree, labels)
     assert record['Id'], 'missing image id'
+    if flavor == 'prod':
+        assert 'thala.harness-absent' in labels, ('missing thala.harness-absent label', labels)
+        absent = labels.get('thala.harness-absent', '')
+        absent_set = set(absent.split(',')) if absent else set()
+        assert absent_set <= {'agy', 'pi'}, ('unauthorized absent harness', absent_set)
 
 
 def check_sha256(prod, release):
@@ -67,8 +72,14 @@ def check_cancel_collection(results, requests):
     assert requests == [('claim_rejected',)], requests
 
 
-def check_versions(manifest, actual, lock):
-    assert set(manifest) == set(actual) == {'codex', 'claude', 'agy', 'pi'}, (manifest, actual)
+def check_versions(manifest, actual, lock, absent=()):
+    absent_set = set(absent) if isinstance(absent, (list, tuple, set)) else (set(absent.split(',')) if absent else set())
+    assert absent_set <= {'agy', 'pi'}, ('only agy and pi may be absent', absent_set)
+    expected_present = {'codex', 'claude', 'agy', 'pi'} - absent_set
+    assert set(manifest) == expected_present, (
+        'harness-versions manifest mismatch with absent label', set(manifest), expected_present, absent_set)
+    assert set(actual) == expected_present, (
+        'actual binaries mismatch with absent label', set(actual), expected_present, absent_set)
     assert manifest == actual and all(manifest.values()), ('harness version drift', manifest, actual)
     packages = lock['packages']
     dependencies = packages['']['dependencies']
@@ -128,6 +139,7 @@ class Driver(wp14.Driver):
             if key == 'prod':
                 self.release, self.labels = record['Id'], labels
                 self.prod_entrypoint = record['Config']['Entrypoint']
+                self.harness_absent = labels.get('thala.harness-absent', '')
             else:
                 self.test = record['Id']
         check_sha256(self.evidence['prod']['sha256'], self.evidence['ci_release']['sha256'])
@@ -136,14 +148,18 @@ class Driver(wp14.Driver):
     def source_mounts(self):
         return ['--mount', f'type=bind,src={self.root / "docker/tests"},dst=/wp14b,readonly']
 
-    def once(self, image, *args, mounts=(), user='0', timeout=120, check=True):
+    def once(self, image, *args, mounts=(), user='0', env=(), timeout=120, check=True):
         name = self.prefix + '-once-' + uuid.uuid4().hex[:8]
         self.containers.append(name)
+        extra_env = list(env)
+        if hasattr(self, 'harness_absent') and self.harness_absent:
+            extra_env.extend(['--env', 'THALA_HARNESS_ABSENT=' + self.harness_absent])
         return self.dock('run', '--rm', '--name', name, '--network', 'none', '--read-only',
                          '--user', user, '--cap-drop=ALL', '--cap-add=DAC_OVERRIDE',
                          '--cap-add=SETUID', '--cap-add=SETGID', '--cap-add=CHOWN',
                          '--cap-add=FOWNER', '--cap-add=KILL', '--security-opt=no-new-privileges',
                          '--tmpfs', '/tmp:rw,exec,nosuid,nodev,mode=1777',
+                         *extra_env,
                          *mounts, '--entrypoint', args[0], image, *args[1:], timeout=timeout, check=check)
 
     def build_images(self):
@@ -165,6 +181,9 @@ ENV CARGO_HOME=/tmp/cargo CARGO_TARGET_DIR=/wp14/target CARGO_INCREMENTAL=0 CARG
 RUN mkdir -p /tmp/cargo && cp -a /opt/rust/cargo/registry /tmp/cargo/registry && chmod -R u+w /tmp/cargo && cargo test --locked -p thala-daemon --features test-support --test uid --test wp14b --no-run --message-format=json > /wp14/artifacts.jsonl
 RUN python3 docker/tests/wp14b.py stage-artifacts
 FROM {base}
+ARG THALA_HARNESS_ABSENT="{self.harness_absent}"
+LABEL thala.flavor="prod"
+LABEL thala.harness-absent="{self.harness_absent}"
 COPY --from=build /wp14 /wp14
 RUN python3 /wp14/source/docker/tests/wp14.py use-shipped-binaries && python3 /wp14/source/docker/tests/wp14.py own-test-artifacts
 ''')

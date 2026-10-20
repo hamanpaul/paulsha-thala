@@ -45,8 +45,20 @@ def inside_check(fixture):
                      '/opt/thala/bin/thala-core', '/opt/thala/bin/thala-daemon',
                      '/opt/thala/bin/thala-init', '/opt/thala/bin/thala-installer'):
             assert os.access(path, os.X_OK), path
-        for name in ('git', 'gh', 'codex', 'claude', 'agy', 'pi'):
+        absent_env = os.environ.get('THALA_HARNESS_ABSENT', '')
+        absent = set(absent_env.split(',')) if absent_env else set()
+        assert absent <= {'agy', 'pi'}, ('unauthorized absent harness', absent)
+        for name in ('git', 'gh', 'codex', 'claude'):
             assert shutil.which(name), ('required executable absent', name)
+        for name in absent:
+            assert not Path(f'/opt/harness/bin/{name}').exists(), (
+                f'declared absent harness binary exists: {name}')
+            assert shutil.which(name) is None, (
+                f'declared absent harness executable found on PATH: {name}')
+        for name in ({'agy', 'pi'} - absent):
+            assert shutil.which(name), ('required executable absent', name)
+            assert os.access(f'/opt/harness/bin/{name}', os.X_OK), (
+                f'harness binary not executable: {name}')
         version = wp14.run(['git', '--version']).stdout
         match = re.search(r'git version (\d+)\.(\d+)', version)
         assert match and tuple(map(int, match.groups())) >= (2, 38), version
@@ -65,11 +77,16 @@ def inside_check(fixture):
             assert result.returncode == 0
     elif fixture == 'F-IMG4':
         from wp14b import check_versions
+        absent_env = os.environ.get('THALA_HARNESS_ABSENT', '')
+        absent = set(absent_env.split(',')) if absent_env else set()
         manifest = json.loads(Path('/opt/thala/harness-versions.json').read_text())
-        actual = {name: wp14.run(['/opt/harness/bin/' + name, '--version']).stdout.strip()
-                  for name in ('codex', 'claude', 'agy', 'pi')}
-        check_versions(manifest, actual, json.loads(Path('/wp14b/package-lock.json').read_text()))
-        print(json.dumps({'manifest': manifest, 'actual': actual}, sort_keys=True))
+        actual = {}
+        for name in ('codex', 'claude', 'agy', 'pi'):
+            bin_path = Path('/opt/harness/bin/' + name)
+            if bin_path.exists():
+                actual[name] = wp14.run([str(bin_path), '--version']).stdout.strip()
+        check_versions(manifest, actual, json.loads(Path('/wp14b/package-lock.json').read_text()), absent=absent)
+        print(json.dumps({'manifest': manifest, 'actual': actual, 'absent': sorted(absent)}, sort_keys=True))
     elif fixture == 'F-IMG5':
         status = Path('/proc/self/status').read_text()
         assert int(next(line.split(':')[1] for line in status.splitlines()
@@ -319,12 +336,16 @@ class Runtime(wp14.Runtime):
         driver = self.driver
         driver.containers.append(self.name)
         mounts = [arg + ',readonly' if arg.startswith('type=bind,') else arg for arg in self.mounts]
+        extra_env = []
+        if hasattr(driver, 'harness_absent') and driver.harness_absent:
+            extra_env = ['--env', 'THALA_HARNESS_ABSENT=' + driver.harness_absent]
         driver.dock('run', '-d', '--name', self.name, '--network', 'none', '--read-only',
                     '--cap-drop=ALL', '--cap-add=DAC_OVERRIDE', '--cap-add=SETUID', '--cap-add=SETGID',
                     '--cap-add=CHOWN', '--cap-add=FOWNER', '--cap-add=KILL',
                     '--security-opt=no-new-privileges', '--pids-limit', '4096',
                     '--tmpfs', '/run/thala:rw,nosuid,nodev,mode=0755',
                     '--tmpfs', '/tmp:rw,exec,nosuid,nodev,mode=1777',
+                    *extra_env,
                     *mounts, '--env', 'THALA_CONFIG=' + CONFIG,
                     image or (driver.suite if self.case == 'F-C8B3' else driver.release))
         self.ready()
@@ -535,7 +556,8 @@ with sqlite3.connect('file:/state/state.db?mode=ro',uri=True) as db:
     return body.get('agent_capability', body) if body else None
 
 
-def check_snapshot(body, tables, versions, profiles):
+def check_snapshot(body, tables, versions, profiles, absent=()):
+    absent_set = set(absent) if isinstance(absent, (list, tuple, set)) else (set(absent.split(',')) if absent else set())
     assert body and len(body['discovered']) == len(tables) == 4, body
     records = {row['harness']: row for row in body['discovered']}
     assert set(records) == {'codex', 'claude', 'agy', 'pi'}, records
@@ -543,9 +565,14 @@ def check_snapshot(body, tables, versions, profiles):
         name = table['harness']
         record = records[name]
         models = profiles[0]['models'] if name == 'pi' and profiles else table['models']
-        assert record['cli_present'] and record['version'] == versions[name], record
-        assert record['available_models'] == models, record
-        assert record['login'] == ('unknown' if name == 'agy' else 'logged_out'), record
+        if name in absent_set:
+            assert record['cli_present'] is False, (name, record)
+            assert record['version'] is None, (name, record)
+            assert record['login'] in ('unknown', 'logged_out'), record
+        else:
+            assert record['cli_present'] and record['version'] == versions[name], (name, record)
+            assert record['available_models'] == models, record
+            assert record['login'] == ('unknown' if name == 'agy' else 'logged_out'), record
         assert record['quota_readable'] is False and record['skill_support'] == table['skill_support'], record
 
 
@@ -593,7 +620,8 @@ def execute_fixture(driver, fixture):
             body = runtime.wait_for('four current harness discovery records', lambda:
                 (body if body and len(body['discovered']) == 4 else None)
                 if (body := snapshot(runtime)) else None, timeout=60)
-            check_snapshot(body, config['harness_tables'], versions, config.get('api_profiles', []))
+            check_snapshot(body, config['harness_tables'], versions, config.get('api_profiles', []),
+                           absent=getattr(driver, 'harness_absent', ''))
         else:
             raise AssertionError(('unimplemented prod fixture', fixture))
     finally:

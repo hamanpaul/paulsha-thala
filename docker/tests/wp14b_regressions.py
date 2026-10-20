@@ -963,14 +963,27 @@ class ProdRerunRound8Tests(unittest.TestCase):
         import wp14b_cases
         self.assertTrue(hasattr(wp14b_cases, 'check_gate_preparation'), 'preparation oracle missing')
         preparation = dict(stage='unit-gate', persona='reviewer', expected_build=None,
-                           acceptance_mapping={'AC-1': {'stage': 'unit-gate'}})
+                           acceptance_mapping={'AC-1': {'stage': 'unit-gate'}},
+                           retry_limit=2)
         wp14b_cases.check_gate_preparation('F-C8C1', preparation)
         for changes in ({'stage': 'build', 'persona': 'builder',
                          'acceptance_mapping': {'AC-1': {'stage': 'build'}}},
                         {'persona': 'builder'}, {'expected_build': 'pinned-tree'},
-                        {'acceptance_mapping': {'AC-1': {'stage': 'build'}}}):
+                        {'acceptance_mapping': {'AC-1': {'stage': 'build'}}},
+                        {'retry_limit': 1}):
             with self.subTest(changes=changes), self.assertRaises(AssertionError):
                 wp14b_cases.check_gate_preparation('F-C8C1', dict(preparation, **changes))
+
+    def test_configuration_repo_matches_fixture_claim_repo(self):
+        import wp14b_cases
+        cfg = wp14b_cases.configuration({}, 'F-C8C1')
+        self.assertEqual(cfg['repo_id'], 'repo')
+
+    def test_observe_sql_includes_authorizations_table(self):
+        import inspect, wp14b_cases
+        source = inspect.getsource(wp14b_cases.inside_observe)
+        self.assertIn('authorization', source)
+        self.assertIn('SELECT claim_id, version, content_json FROM authorization', source)
 
 
 if __name__ == '__main__':

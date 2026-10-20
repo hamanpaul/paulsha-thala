@@ -52,6 +52,7 @@ def inside_observe():
     with sqlite3.connect('file:' + config['paths']['state_db'] + '?mode=ro', uri=True) as db:
         db.row_factory = sqlite3.Row
         data['job_cancel_requests'] = [dict(row) for row in db.execute('SELECT * FROM job_cancel_requests')]
+        data['authorizations'] = [dict(row) for row in db.execute('SELECT claim_id, version, content_json FROM authorization')]
     print(json.dumps(extend_observation(data, config)))
 
 
@@ -202,12 +203,12 @@ def check_release_installer(installer='/opt/thala/bin/thala-installer'):
 
 def configuration(default, case):
     config = json.loads(json.dumps(default))
-    config.update(repo_id='org/repo', tick_interval_ms=100, gate_timeout_secs=600,
+    config.update(repo_id='repo', tick_interval_ms=100, gate_timeout_secs=600,
                   straggler_grace_secs=2, kill_grace_secs=1, discovery_interval_secs=2,
                   credential_poll_secs=2, release_health_secs=20)
     # Discovery keeps the real free commands; every harness dispatch is closed.
     # Local worktree-exec gates are independent of these switches.
-    for table in config['harness_tables']:
+    for table in config.get('harness_tables', []):
         table['dispatch_enabled'] = False
     if case.startswith('F-ISO14-'):
         # Worktree-exec always uses CandidateTest (§8.6). Exercise the image's
@@ -336,6 +337,7 @@ def check_gate_preparation(case, preparation):
     if case == 'F-C8C1':
         assert (preparation['stage'], preparation['persona']) == ('unit-gate', 'reviewer'), preparation
         assert preparation['acceptance_mapping'] == {'AC-1': {'stage': 'unit-gate'}}, preparation
+        assert preparation.get('retry_limit', 2) == 2, preparation
     assert preparation['expected_build'] is None or case == 'F-CT7', preparation
 
 
@@ -518,6 +520,7 @@ class Runtime(wp14.Runtime):
         logs = self.driver.dock('logs', '--tail', '120', self.name, check=False)
         print(logs.stdout + logs.stderr, flush=True)
         for arguments in (('/opt/thala/bin/thala', '--config', CONFIG, 'doctor', '--json'),
+                          ('/opt/thala/bin/thala', '--config', CONFIG, 'status', '--json'),
                           ('cat', '/run/thala/init-health.json'),
                           ('python3', '/wp14b/wp14b_cases.py', 'observe')):
             result = self.exec(*arguments, check=False)
@@ -526,6 +529,11 @@ class Runtime(wp14.Runtime):
     def fail_with_diagnostics(self, error):
         try:
             data = self.observe()
+            try:
+                status = self.cli('status', '--json', check=False)
+                data['status_cli'] = json.loads(status.stdout) if status.returncode == 0 else status.stderr
+            except Exception as status_error:
+                data['status_cli_error'] = str(status_error)
         except Exception as diagnostic_error:
             data = {'observation_error': str(diagnostic_error)}
         raise AssertionError(f'{error}\nWP14b diagnostics: '

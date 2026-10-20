@@ -425,6 +425,7 @@ fn gate_input_facts(
         plan::{GatePin, StageInput, StageOutput},
     };
     let mut facts = thala_testkit::builders::ClaimFactsBuilder::new("wp14b").build();
+    facts.authorization.retry_limit = 2;
     // This discovery only satisfies the generic input builder in its scratch
     // database. The actual job below is local_gate, needs no harness or login,
     // and no logged-in fact is created.

@@ -17,8 +17,35 @@ use thala_domain::{
     },
 };
 
-fn gate_input_facts(head: CommitId, command: String, required: String) -> ClaimFacts {
+fn gate_input_facts(
+    repo_id: Option<&str>,
+    head: CommitId,
+    command: String,
+    required: String,
+) -> ClaimFacts {
     let mut facts = thala_testkit::builders::ClaimFactsBuilder::new("wp14b").build();
+    facts.authorization.retry_limit = 2;
+    facts.authorization.same_uid_opt_in = true;
+    let repo_id = if let Some(repo) = repo_id {
+        if repo.is_empty() {
+            thala_domain::ids::RepoId::from("repo")
+        } else {
+            thala_domain::ids::RepoId::from(repo)
+        }
+    } else {
+        thala_domain::ids::RepoId::from("repo")
+    };
+    facts.claim.repo = repo_id.clone();
+    facts.merge_queue.current_tip = head.clone();
+    if let Some(snapshot) = facts
+        .snapshots
+        .get_mut(&thala_domain::snapshot::SnapshotKind::GitTargetTip)
+    {
+        if let thala_domain::snapshot::SnapshotBody::GitTargetTip(tip) = &mut snapshot.body {
+            tip.repo = repo_id;
+            tip.commit = head.clone();
+        }
+    }
     let scratch = thala_store::connection::open_in_memory().unwrap();
     let mut job = common::launch::install_ready_builder_fixture(
         &scratch,
@@ -109,13 +136,11 @@ fn gate_input_facts(head: CommitId, command: String, required: String) -> ClaimF
     facts
 }
 
-#[test]
-fn wp14b_prepare_gate_input() {
-    let Ok(command) = std::env::var("THALA_WP14B_GATE_COMMAND") else {
-        return;
-    };
-    let required = std::env::var("THALA_WP14B_GATE_ENV").unwrap();
-    let config = thala_daemon::config::load_config("/etc/thala/daemon.json").unwrap();
+pub fn prepare_c8c1_claim_input(
+    config: &thala_daemon::config::DaemonConfig,
+    command: String,
+    required: String,
+) -> ClaimFacts {
     let connection = thala_store::connection::open_checked(
         Path::new(&config.paths.state_db),
         &thala_daemon::cli::current_schema_range(),
@@ -134,11 +159,20 @@ fn wp14b_prepare_gate_input() {
         .head_commit(Path::new(&config.repo_dir))
         .unwrap()
         .unwrap();
-    let stored = thala_testkit::builders::write_claim_facts_fixture(
-        &connection,
-        &gate_input_facts(head, command, required),
-    )
-    .unwrap();
+    let facts = gate_input_facts(Some(&config.repo_id), head, command, required);
+    let stored = thala_testkit::builders::write_claim_facts_fixture(&connection, &facts).unwrap();
+    assert_eq!(stored.authorization.retry_limit, 2);
+    stored
+}
+
+#[test]
+fn wp14b_prepare_gate_input() {
+    let Ok(command) = std::env::var("THALA_WP14B_GATE_COMMAND") else {
+        return;
+    };
+    let required = std::env::var("THALA_WP14B_GATE_ENV").unwrap();
+    let config = thala_daemon::config::load_config("/etc/thala/daemon.json").unwrap();
+    let stored = prepare_c8c1_claim_input(&config, command, required);
     println!(
         "PREPARATION {}",
         serde_json::json!({
@@ -147,6 +181,8 @@ fn wp14b_prepare_gate_input() {
             "job": stored.jobs[0].r#ref,
             "expected_build": stored.jobs[0].input.expected_build,
             "acceptance_mapping": stored.plan.as_ref().unwrap().acceptance_mapping,
+            "authorization_version": stored.authorization.version,
+            "retry_limit": stored.authorization.retry_limit,
         })
     );
 }
@@ -178,14 +214,13 @@ fn c8_c_container_recreate_new_instance_attempt_after_confirmed_absent() {
         .git_fixture(&["commit", "-qm", "F-C8C1 gate inputs"])
         .unwrap();
     common::initialize_test_store(&config).unwrap();
-    let connection = common::launch::open_test_store(&runtime).unwrap();
-    let mut facts = gate_input_facts(
-        common::worktree::checkout(&runtime),
+    let stored = prepare_c8c1_claim_input(
+        &config,
         "check.py".into(),
         "runner=worktree-exec\npackage=fixture_pkg".into(),
     );
-    facts.authorization.same_uid_opt_in = true;
-    let job = facts.jobs[0].clone();
+    let job = stored.jobs[0].clone();
+    assert_eq!(stored.authorization.retry_limit, 2);
     assert_eq!(
         job.stage.as_ref(),
         "unit-gate",
@@ -194,7 +229,7 @@ fn c8_c_container_recreate_new_instance_attempt_after_confirmed_absent() {
     assert_eq!(job.persona, thala_domain::persona::Persona::Reviewer);
     assert_eq!(job.agent_model, AgentModel::local_gate());
     assert!(job.input.candidate_input.is_none() && job.input.expected_build.is_none());
-    thala_testkit::builders::write_claim_facts_fixture(&connection, &facts).unwrap();
+    let connection = common::launch::open_test_store(&runtime).unwrap();
     // Launch real WorktreeExec so harvest sees its real worktree/launch commit.
     // The old FactsGit-only regression omitted the Builder candidate-harvest path.
     let process_tree = common::launch::TestProcessTree::new();

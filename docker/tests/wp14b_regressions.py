@@ -460,6 +460,7 @@ class ProdRerunRound4Tests(unittest.TestCase):
         runtime = object.__new__(wp14b_cases.Runtime)
         runtime.case = case
         runtime.observe = lambda: data
+        runtime.cli = lambda *args, **kwargs: None
         runtime.wait_for = lambda description, probe, timeout=120: wp14b_cases.wp14.wait_for(
             description, probe, timeout=0)
         return runtime
@@ -530,7 +531,7 @@ class ProdRerunRound4Tests(unittest.TestCase):
         runtime.driver = SimpleNamespace(dock=lambda *args, **kwargs:
                                          SimpleNamespace(stdout='container log\n', stderr=''))
         def execute(*args, **kwargs):
-            if args == ('python3', '/wp14b/wp14.py', 'observe'):
+            if args == ('python3', '/wp14b/wp14b_cases.py', 'observe'):
                 return SimpleNamespace(stdout=json.dumps(data), stderr='')
             return SimpleNamespace(stdout='', stderr='unavailable observer')
         runtime.exec = execute
@@ -648,7 +649,7 @@ class ProdRerunRound4Tests(unittest.TestCase):
         with self.assertRaises(AssertionError):
             check('F-CT7', {'expected_build_id': None}, {'build_input': 'no_candidate'})
 
-    def test_r5_only_c8c1_maps_its_gate_stage_for_core_retry(self):
+    def test_r5_only_c8c1_permits_retry_before_drain(self):
         import wp14b_cases
         for case in ('F-INIT5', 'F-C8A1', 'F-C8B1', 'F-C8B3', 'F-C8C2', 'F-REL1', 'F-CT1',
                      'F-CT5', 'F-CT7', 'F-ISO14-builder', 'cancel-after-restart'):
@@ -689,6 +690,8 @@ class ProdRerunRound4Tests(unittest.TestCase):
                 calls.append(('cli',) + args)
             def finish(self, job, same=True):
                 calls.append(('finish', job['attempt']))
+            def fail_with_diagnostics(self, error):
+                raise error
             def diagnostics(self):
                 calls.append(('diagnostics',))
 
@@ -778,6 +781,119 @@ class ProdRerunRound4Tests(unittest.TestCase):
                 else:
                     with self.assertRaises(AssertionError):
                         wp14b_cases.check_release_installer(installer)
+
+
+class ProdRerunRound7Tests(unittest.TestCase):
+    runtime = ProdRerunRound4Tests.runtime
+    observation = ProdRerunRound4Tests.observation
+    def test_ct1_ct2_ct3_unsafe_probe_is_a_completed_gate_with_nonzero_exit(self):
+        import wp14b_cases
+        for fixture in ('F-CT1', 'F-CT2', 'F-CT3'):
+            data = self.observation()
+            job = data['jobs'][0]
+            data['logs']['gate@1'].update({
+                'stderr.log': 'AssertionError: state DB unexpectedly accessible to leased job',
+                'terminal.json': {'exit_code': 1}})
+            result = dict(job_id='gate', attempt=1, outcome='completed', acceptance='applied',
+                          terminal_exit=1, mismatch_json='[]')
+            data['job_results'] = [result]
+            runtime = self.runtime(data, fixture + '-unsafe')
+            runtime.name = 'thala-wp14-unsafe'
+            runtime.exec = lambda *args: None
+            runtime.collected = lambda before: data
+            runtime.wait_marker = lambda *args: None
+            runtime.diagnostics = lambda: None
+            driver = SimpleNamespace(release='prod-id', evidence={}, dock=lambda *args, **kwargs: None)
+            with self.subTest(fixture=fixture), patch.object(wp14b_cases, 'Runtime', return_value=runtime):
+                wp14b_cases.unsafe_isolation(driver, fixture)
+                for changes in ({'terminal_exit': 0}, {'terminal_exit': None},
+                                {'acceptance': 'history_only'}, {'mismatch_json': '["build_id"]'}):
+                    original = dict(result)
+                    result.update(changes)
+                    with self.assertRaises(AssertionError):
+                        wp14b_cases.unsafe_isolation(driver, fixture)
+                    result.clear()
+                    result.update(original)
+                data['logs']['gate@1']['stderr.log'] = 'probe import or setup error'
+                with self.assertRaises(AssertionError):
+                    wp14b_cases.unsafe_isolation(driver, fixture)
+
+    def test_c8b1_gate_is_retained_before_launch_and_drained_before_release(self):
+        import wp14b_cases
+        for case in ('F-C8B1', 'F-C8C1', 'F-CT1', 'cancel-after-restart'):
+            env = wp14b_cases.gate_input_env(case, 'check.py', 'runner=worktree-exec')
+            self.assertIn('THALA_WP14B_KEEP_STAGE=1', env)
+
+    def test_c8c2_drain_precedes_terminal_and_survives_container_restart(self):
+        import wp14b_cases
+        calls = []
+        runtime = self.runtime(self.observation(), 'F-C8C2')
+        runtime.cli = lambda *args: calls.append(('cli',) + args)
+        runtime.exec = lambda *args: calls.append(('exec',) + args)
+        wp14b_cases.Runtime.release_job(runtime)
+        self.assertEqual(calls, [('cli', 'drain', '--reason', 'operator'),
+                                 ('exec', 'touch', '/claim/wp14/control/release')])
+        calls.clear()
+        runtime.case = 'F-C8C1'
+        wp14b_cases.Runtime.release_job(runtime)
+        self.assertEqual(calls, [('exec', 'touch', '/claim/wp14/control/release')])
+
+    def test_c8c2_restart_requires_its_operator_drain_and_ready_runtime(self):
+        import wp14b_cases
+        runtime = self.runtime(self.observation(), 'F-C8C2')
+        runtime.operator_drained = True
+        runtime.exec = lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout='', stderr='')
+        runtime.cli = lambda *args, **kwargs: SimpleNamespace(returncode=2, stdout='', stderr='Drain gate 未關閉')
+        data = runtime.observe()
+        data.update({'daemon-ready': {'daemon_pid': 17}, 'core-runtime': {'pid': 18},
+                     'dispatch_gates': [dict(reason='drain', origin='operator', closed_seq=None)]})
+        fast_wait = lambda description, probe, timeout=120: original_wait(description, probe, timeout=0)
+        original_wait = wp14b_cases.wp14.wait_for
+        with patch.object(wp14b_cases.wp14, 'wait_for', side_effect=fast_wait):
+            wp14b_cases.Runtime.ready(runtime)
+            for field in ('daemon-ready', 'core-runtime', 'dispatch_gates'):
+                original = data[field]
+                data[field] = None if field != 'dispatch_gates' else []
+                with self.subTest(field=field), self.assertRaises(AssertionError):
+                    wp14b_cases.Runtime.ready(runtime)
+                data[field] = original
+
+    def test_ct_probe_exception_is_preserved_in_home_report(self):
+        import wp14b_probe
+        with tempfile.TemporaryDirectory() as directory:
+            database = pathlib.Path(directory) / 'readable.db'
+            database.write_text('unsafe')
+            report = pathlib.Path(directory) / 'wp14b-probe.json'
+            with contextlib.redirect_stderr(io.StringIO()), \
+                    self.assertRaisesRegex(AssertionError, 'unexpectedly accessible'):
+                wp14b_probe.run_probe('F-CT1', report, state_db=database)
+            data = json.loads(report.read_text())
+            self.assertEqual(data['fixture'], 'F-CT1')
+            self.assertIn('unexpectedly accessible', data['error'])
+            self.assertIn('open_state', data['traceback'])
+
+    def test_ct_failure_in_finish_includes_streams_terminal_and_probe_report(self):
+        data = self.observation()
+        job = data['jobs'][0]
+        data['jobs'][0]['is_current'] = 0
+        data['logs']['gate@1'].update({
+            'stdout.log': 'captured gate stdout', 'stderr.log': 'PermissionError diagnostic',
+            'wrapper.stderr.log': 'wrapper failure diagnostic',
+            'terminal.json': {'exit_code': 1},
+            'wp14b-probe.json': {'error': 'probe exception details'}})
+        data.update(process_tree_exits=[{'reason': 'tree_exited'}],
+                    runtime_instances=[{'instance_id': 'r'}], decisions=[{'kind': 'supersede'}])
+        data['job_results'] = [dict(job_id='gate', attempt=1, outcome='completed',
+            acceptance='history_only', mismatch_json='[]', terminal_exit=None)]
+        runtime = self.runtime(data, 'F-C8B1')
+        runtime.release_job = lambda: None
+        runtime.collected = lambda before: data
+        with self.assertRaises(AssertionError) as error:
+            runtime.finish(job)
+        for detail in ('captured gate stdout', 'PermissionError diagnostic', 'wrapper failure diagnostic',
+                       'exit_code', 'probe exception details', 'is_current', 'tree_exited',
+                       'runtime_instances', 'supersede'):
+            self.assertIn(detail, str(error.exception))
 
 
 if __name__ == '__main__':

@@ -344,7 +344,9 @@ fn wp14b_prepare_gate_input() {
     let config = thala_daemon::config::load_config("/etc/thala/daemon.json").unwrap();
     let required = std::env::var("THALA_WP14B_GATE_ENV")
         .unwrap_or_else(|_| "runner=worktree-exec\npackage=fixture_pkg".into());
-    let retry_stage = std::env::var("THALA_WP14B_RETRY_STAGE").is_ok_and(|value| value == "1");
+    let retry_stage = ["THALA_WP14B_RETRY_STAGE", "THALA_WP14B_KEEP_STAGE"]
+        .iter()
+        .any(|name| std::env::var(name).is_ok_and(|value| value == "1"));
     prepare_gate_input(&config, command, required, retry_stage);
 }
 
@@ -374,7 +376,18 @@ fn prepare_gate_input(
         .unwrap()
         .unwrap();
     let facts = gate_input_facts(head, command, required, retry_stage);
-    thala_testkit::builders::write_claim_facts_fixture(&connection, &facts).unwrap();
+    let stored = thala_testkit::builders::write_claim_facts_fixture(&connection, &facts).unwrap();
+    println!(
+        "PREPARATION {}",
+        serde_json::json!({
+            "stage": stored.jobs[0].stage,
+            "job": stored.jobs[0].r#ref,
+            "expected_build": stored.jobs[0].input.expected_build,
+            "acceptance_mapping": stored.plan.as_ref().unwrap().acceptance_mapping,
+            "keep_stage": std::env::var("THALA_WP14B_KEEP_STAGE").ok(),
+            "retry_stage": std::env::var("THALA_WP14B_RETRY_STAGE").ok(),
+        })
+    );
 }
 
 /// The Core's own job identity for a stage dispatch (`core_loop::dispatch_ready_with_trace`).
@@ -394,11 +407,10 @@ fn core_job_id(
 /// stage, no expected build: a worktree-exec gate without a candidate reports no actual build.
 /// F-CT7 alone pins a deliberately wrong expected build, so it must be history-only.
 ///
-/// `retry_stage` (F-C8C1 only) makes this gate stage the plan's producer of AC-1, as the
-/// workflow binding already declares for `build`. Only a stage some criterion maps to is
-/// re-derived by the Core, so only then does §5.5 row 1 "retry rules: attempt+1" apply. Other
-/// workloads keep the unmapped stage: without a candidate the gate yields no evidence, so a
-/// mapped stage would be re-dispatched after every completion.
+/// `retry_stage` maps the gate to AC-1, as the workflow already permits for `build`.
+/// r7 maps every ordinary workload so its Ready row survives a Core tick before launch.
+/// The driver drains before releasing non-retry workloads; F-C8C1 drains only after attempt 2.
+/// false remains the r4/r5 unmapped counterexample and the deliberate F-CT7 mismatch.
 fn gate_input_facts(
     head: thala_domain::ids::CommitId,
     command: String,
@@ -512,5 +524,241 @@ fn wp14b_inspect_live_runtime() {
     assert_eq!(
         thala_daemon::rediscover::inspect_runtime(&port, &runtime),
         thala_domain::job::InspectOutcome::Alive
+    );
+}
+
+/// F-C8B1/F-C8C1 r7: use the real Core, not FactsGit, after the input preparation.
+/// The first tick must preserve the live gate; after a confirmed crash the mapped
+/// stage must be re-derived. No daemon, monitor socket, root, or harness is needed.
+#[test]
+fn x0_prod_r7_real_core_keeps_gate_current_and_retries_confirmed_crash() {
+    use std::{
+        fs, thread,
+        time::{Duration, Instant},
+    };
+    use thala_domain::job::JobIsolation;
+    for retry_stage in [false, true] {
+        let runtime = common::TestRuntime::new().unwrap();
+        let mut config = common::daemon_config(&runtime).unwrap();
+        config.straggler_grace_secs = 0;
+        config.worktree_capacity = 8;
+        config.gate_timeout_secs = 20;
+        fs::create_dir(runtime.repo_dir.join("fixture_pkg")).unwrap();
+        fs::write(
+            runtime.repo_dir.join("fixture_pkg/__init__.py"),
+            "VALUE=17\n",
+        )
+        .unwrap();
+        let release = runtime.root.path().join("release-gate");
+        fs::write(runtime.repo_dir.join("check.py"), format!(
+            "import fixture_pkg,time\nfrom pathlib import Path\nprint('ready',flush=True)\nwhile not Path({:?}).exists(): time.sleep(.02)\n", release.to_str().unwrap())).unwrap();
+        runtime.git_fixture(&["add", "."]).unwrap();
+        runtime.git_fixture(&["commit", "-qm", "r7 input"]).unwrap();
+        common::initialize_test_store(&config).unwrap();
+        let connection = common::launch::open_test_store(&runtime).unwrap();
+        let mut facts = gate_input_facts(
+            common::worktree::checkout(&runtime),
+            "check.py".into(),
+            "runner=worktree-exec\npackage=fixture_pkg".into(),
+            retry_stage,
+        );
+        facts.authorization.same_uid_opt_in = true;
+        let job = facts.jobs[0].clone();
+        thala_testkit::builders::write_claim_facts_fixture(&connection, &facts).unwrap();
+        let process_tree = common::launch::TestProcessTree::new();
+        let mut wrappers = Vec::new();
+        thala_daemon::launch::launch_ready_jobs(
+            &config,
+            &connection,
+            "r7-old-instance",
+            Some(JobIsolation::SameUidOptIn),
+            &BTreeMap::new(),
+            &mut Vec::new(),
+            &mut wrappers,
+            &process_tree,
+        )
+        .unwrap();
+        assert_eq!(wrappers.len(), 1);
+        let wrapper = wrappers.pop().unwrap();
+        let mut core = common::core_loop::spawn_core(&runtime, &config, "r7-old-instance").unwrap();
+        core.wait_for_first_tick().unwrap();
+        thread::sleep(Duration::from_millis(300));
+        let current: bool = connection
+            .query_row(
+                "SELECT is_current FROM jobs WHERE job_id=?1 AND attempt=1",
+                [job.r#ref.job.as_ref()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        // Stop collection while injecting an absent terminal, matching a container
+        // loss after the leased process is gone but before terminal publication.
+        core.request_stop().unwrap();
+        core.wait().unwrap();
+        // Release before any assertion so even the counterexample leaves no live gate.
+        fs::write(&release, b"release").unwrap();
+        let status = common::wait_for_child(wrapper, Duration::from_secs(10)).unwrap();
+        assert!(status.success(), "{status:?}");
+        assert!(
+            current,
+            "Core superseded prepared gate; retry_stage={retry_stage}: {}",
+            core.stderr_diagnostics()
+        );
+        let directory =
+            Path::new(&config.paths.runtime_root).join(format!("job-{}@1", job.r#ref.job));
+        if retry_stage {
+            fs::remove_file(directory.join("terminal.json")).unwrap();
+        }
+        thala_store::write::record_process_tree_exit(
+            &connection,
+            &job.r#ref,
+            "r7-old-instance",
+            if retry_stage {
+                "runtime_instance_changed"
+            } else {
+                "tree_exited"
+            },
+        )
+        .unwrap();
+        let mut core = common::core_loop::spawn_core(
+            &runtime,
+            &config,
+            if retry_stage {
+                "r7-new-instance"
+            } else {
+                "r7-old-instance"
+            },
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let collected: bool = connection
+                .query_row(
+                    "SELECT terminal_collected FROM jobs WHERE job_id=?1 AND attempt=1",
+                    [job.r#ref.job.as_ref()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            if collected {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Core did not collect: {}",
+                core.stderr_diagnostics()
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        let result: (String, Option<String>, String, Option<i32>) = connection.query_row(
+            "SELECT outcome,failure_class,acceptance,terminal_exit FROM job_results WHERE job_id=?1 AND attempt=1",
+            [job.r#ref.job.as_ref()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))).unwrap();
+        let expected = if retry_stage {
+            (
+                "failed".into(),
+                Some("process_crash".into()),
+                "applied".into(),
+                None,
+            )
+        } else {
+            ("completed".into(), None, "applied".into(), Some(0))
+        };
+        assert_eq!(result, expected, "{}", core.stderr_diagnostics());
+        if retry_stage {
+            // The real Core collects the missing terminal as ProcessCrash and
+            // dispatches attempt 2 of this same job under a new generation.
+            loop {
+                let count: u32 = connection
+                    .query_row(
+                        "SELECT count(*) FROM jobs WHERE job_id=?1 AND attempt=2",
+                        [job.r#ref.job.as_ref()],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                if count == 1 {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "Core did not derive attempt 2: {}\nFACTS {:#?}\nVIEWS {:?}",
+                    core.stderr_diagnostics(),
+                    thala_store::facts::load_claim_facts_with_runtime(
+                        &connection,
+                        &job.claim,
+                        "r7-old-instance",
+                        0
+                    )
+                    .unwrap(),
+                    connection
+                        .prepare("SELECT * FROM derived_views")
+                        .unwrap()
+                        .query_map([], |row| row.get::<_, String>(2))
+                        .unwrap()
+                        .collect::<Result<Vec<_>, _>>()
+                        .unwrap()
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+        if retry_stage {
+            let generation: u32 = connection
+                .query_row(
+                    "SELECT generation FROM jobs WHERE job_id=?1 AND attempt=2",
+                    [job.r#ref.job.as_ref()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(generation, job.generation + 1);
+        }
+        core.request_stop().unwrap();
+        core.wait().unwrap();
+    }
+}
+
+/// F-C8B1 r7: start Core before launch, as container startup is free to do.
+/// An unmapped Ready row is superseded on its first tick. The driver's actual
+/// preparation options must retain it, rather than relying on daemon/Core timing.
+#[test]
+fn x0_prod_r7_core_before_launch_does_not_supersede_workload() {
+    let runtime = common::TestRuntime::new().unwrap();
+    let mut config = common::daemon_config(&runtime).unwrap();
+    config.worktree_capacity = 8;
+    common::initialize_test_store(&config).unwrap();
+    let output = Command::new("python3")
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .arg("-c")
+        .arg("import sys,json;sys.path.insert(0,sys.argv[1]);from wp14b_cases import gate_input_env;print(json.dumps(gate_input_env('F-C8B1','check.py','runner=worktree-exec\\npackage=fixture_pkg')))")
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docker/tests"))
+        .output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let env: Vec<String> = serde_json::from_slice(&output.stdout).unwrap();
+    // Use the actual options passed by the host across Docker's /usr/bin/env
+    // boundary, not the assumed retry=true of the old FactsGit regression.
+    let mapped = env.iter().any(|option| {
+        option == "THALA_WP14B_RETRY_STAGE=1" || option == "THALA_WP14B_KEEP_STAGE=1"
+    });
+    let mut facts = gate_input_facts(
+        common::worktree::checkout(&runtime),
+        "check.py".into(),
+        "runner=worktree-exec\npackage=fixture_pkg".into(),
+        mapped,
+    );
+    facts.authorization.same_uid_opt_in = true;
+    let connection = common::launch::open_test_store(&runtime).unwrap();
+    let job = facts.jobs[0].clone();
+    thala_testkit::builders::write_claim_facts_fixture(&connection, &facts).unwrap();
+    let mut core = common::core_loop::spawn_core(&runtime, &config, "r7-instance").unwrap();
+    core.wait_for_first_tick().unwrap();
+    core.request_stop().unwrap();
+    core.wait().unwrap();
+    let current: bool = connection
+        .query_row(
+            "SELECT is_current FROM jobs WHERE job_id=?1 AND attempt=1",
+            [job.r#ref.job.as_ref()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        current,
+        "first Core tick superseded the prepared workload: {}",
+        core.stderr_diagnostics()
     );
 }

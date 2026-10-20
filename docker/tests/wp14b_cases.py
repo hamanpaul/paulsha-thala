@@ -1,5 +1,7 @@
 """WP14b prod fixture bodies. Inputs may be prepared; results are observed only."""
 import errno
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -15,6 +17,42 @@ import time
 import wp14
 
 CORE, CONFIG, FIXTURE = wp14.CORE, wp14.CONFIG, wp14.FIXTURE
+
+
+def extend_observation(data, config):
+    """WP14b-only diagnostics; keep the WP14a observer's output unchanged."""
+    paths = config['paths']
+    data['acceptance_mapping'] = {row['plan_id']: json.loads(row['content_json'])['acceptance_mapping']
+                                  for row in data.get('plans', [])}
+    for row in data['jobs']:
+        key = f"{row['job_id']}@{row['attempt']}"
+        entry = data['logs'][key]
+        runtime = Path(paths['runtime_root']) / ('job-' + key)
+        files = {name: runtime / name for name in (
+            'stdout.log', 'stderr.log', 'wrapper.stderr.log', 'terminal.json', 'gate-artifacts.json')}
+        files['wp14b-probe.json'] = Path(paths['candidate_test_root']) / key / 'home/wp14b-probe.json'
+        for name, path in files.items():
+            try:
+                raw = path.read_text(errors='replace')
+                entry[name] = json.loads(raw) if name.endswith('.json') else raw
+            except (OSError, ValueError) as error:
+                # Explicitly retain missing/cleaned HOME and invalid JSON reasons.
+                # Existing fields keep their null contract for terminal polling.
+                entry.setdefault('diagnostic_errors', {})[name] = str(error)
+                entry.setdefault(name, None)
+    return data
+
+
+def inside_observe():
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output):
+        wp14.inside_observe()
+    data = json.loads(output.getvalue())
+    config = json.loads(Path(CONFIG).read_text())
+    with sqlite3.connect('file:' + config['paths']['state_db'] + '?mode=ro', uri=True) as db:
+        db.row_factory = sqlite3.Row
+        data['job_cancel_requests'] = [dict(row) for row in db.execute('SELECT * FROM job_cancel_requests')]
+    print(json.dumps(extend_observation(data, config)))
 
 
 def inside_check(fixture):
@@ -221,13 +259,13 @@ assert fixture_pkg.VALUE == 17
         probe_case = 'F-ISO14' if case.startswith('F-ISO14-') else probe_case
         # The real helper is checked out beside this entry, and runs in the
         # product bootstrap's process after the shipping wrapper drops UID/GID.
-        script += ("from wp14b_probe import probe\n"
+        script += ("from wp14b_probe import run_probe\n"
                    "print('WP14 probe ready',file=sys.stderr,flush=True)\n"
                    "deadline=time.monotonic()+480\n"
                    f"while not Path({str(control / 'probe')!r}).exists():\n"
                    "    assert time.monotonic()<deadline,'probe barrier timed out'\n"
                    "    time.sleep(.02)\n"
-                   f"Path(os.environ['HOME'],'wp14b-probe.json').write_text(json.dumps(probe({probe_case!r})))\n")
+                   f"run_probe({probe_case!r}, Path(os.environ['HOME'],'wp14b-probe.json'))\n")
     script += f'''
 print('WP14 before stdout',flush=True)
 print('WP14 before stderr',file=sys.stderr,flush=True)
@@ -279,8 +317,10 @@ def prepare(case):
 
 
 def gate_input_env(case, command, required):
-    """Inputs for wp14b_prepare_gate_input; only F-C8C1 maps its gate stage to AC-1."""
+    """Retain Ready through the first Core tick; F-C8C1 alone permits a retry."""
     env = ['THALA_WP14B_GATE_COMMAND=' + command, 'THALA_WP14B_GATE_ENV=' + required]
+    if case != 'F-CT7':
+        env.append('THALA_WP14B_KEEP_STAGE=1')
     if case == 'F-C8C1':
         # §5.5 row 1 requires the retry rules' attempt+1; the Core only re-derives a
         # stage an acceptance criterion maps to (wp14b.rs gate_input_facts).
@@ -386,6 +426,15 @@ class Runtime(wp14.Runtime):
                 '/wp14/tests/wp14b', '--exact', 'wp14b_prepare_gate_input', '--nocapture',
                 mounts=self.mounts, user=f'{CORE}:{CORE}')
             wp14.check_libtest(['wp14b_prepare_gate_input'], result.stdout)
+            print(result.stdout + result.stderr, flush=True)
+            preparation = json.loads(next(line.removeprefix('PREPARATION ') for line in
+                result.stdout.splitlines() if line.startswith('PREPARATION ')))
+            if case != 'F-CT7':
+                assert preparation['acceptance_mapping']['AC-1'] == {'stage': preparation['stage']}, preparation
+            if case == 'F-C8C1':
+                assert preparation['retry_stage'] == '1', ('retry option did not reach preparation', preparation)
+            assert preparation['expected_build'] is None or case == 'F-CT7', preparation
+            driver.evidence.setdefault('preparations', {})[case] = preparation
         if workload or case in ('F-IMG8', 'F-SNAP6'):
             self.start()
 
@@ -394,7 +443,7 @@ class Runtime(wp14.Runtime):
                                 action, *args, mounts=self.mounts)
 
     def observe(self):
-        return json.loads(self.exec('python3', '/wp14b/wp14.py', 'observe').stdout)
+        return json.loads(self.exec('python3', '/wp14b/wp14b_cases.py', 'observe').stdout)
 
     def start(self, image=None):
         driver = self.driver
@@ -418,6 +467,23 @@ class Runtime(wp14.Runtime):
     def stop(self):
         self.driver.dock('stop', '-t', '55', self.name)
         self.driver.dock('rm', self.name)
+
+    def ready(self):
+        if not getattr(self, 'operator_drained', False):
+            return super().ready()
+        # F-C8C2 restarts with the Drain we deliberately persisted before its
+        # terminal. A ready but drained daemon reports degraded (2), per §5.3.
+        # Require that specific gate and both runtime records, never any exit 2.
+        def probe():
+            data = self.observe()
+            if not data['daemon-ready'] or not data['core-runtime']:
+                return False
+            if not any(row['reason'] == 'drain' and row['origin'] == 'operator'
+                       and row['closed_seq'] is None for row in data['dispatch_gates']):
+                return False
+            health = self.cli('health', check=False)
+            return health.returncode == 2 and 'Drain gate 未關閉' in health.stderr
+        return self.wait_for('ready daemon with the fixture operator Drain', probe)
 
     def launched(self, claim='wp14b', *, after_attempt=0):
         data = self.observe()
@@ -446,9 +512,17 @@ class Runtime(wp14.Runtime):
         print(logs.stdout + logs.stderr, flush=True)
         for arguments in (('/opt/thala/bin/thala', '--config', CONFIG, 'doctor', '--json'),
                           ('cat', '/run/thala/init-health.json'),
-                          ('python3', '/wp14b/wp14.py', 'observe')):
+                          ('python3', '/wp14b/wp14b_cases.py', 'observe')):
             result = self.exec(*arguments, check=False)
             print(result.stdout + result.stderr, flush=True)
+
+    def fail_with_diagnostics(self, error):
+        try:
+            data = self.observe()
+        except Exception as diagnostic_error:
+            data = {'observation_error': str(diagnostic_error)}
+        raise AssertionError(f'{error}\nWP14b diagnostics: '
+                             + json.dumps(data, sort_keys=True)) from error
 
     def submit(self):
         job = self.wait_for('worktree-exec gate launched', self.launched)
@@ -458,6 +532,21 @@ class Runtime(wp14.Runtime):
         return job
 
     def finish(self, before, same=True):
+        try:
+            return self.finish_observed(before, same)
+        except AssertionError as error:
+            self.fail_with_diagnostics(error)
+
+    def release_job(self):
+        if self.case != 'F-C8C1':
+            # Mapped no-candidate gates yield no evidence. Stop new dispatch
+            # before releasing this attempt (§5.7), retaining its collection.
+            # F-C8C1 keeps the r5 sequence: drain only after attempt 2 is live.
+            self.cli('drain', '--reason', 'operator')
+            self.operator_drained = True
+        super().release_job()
+
+    def finish_observed(self, before, same=True):
         self.release_job()
         data = self.wait_for('worktree-exec gate collected', lambda: self.collected(before))
         jobs = [row for row in data['jobs'] if row['job_id'] == before['job_id']]
@@ -618,6 +707,8 @@ print(json.dumps(found))
             runtime.finish(before)
         else:
             raise AssertionError(('unknown lifecycle fixture', case))
+    except Exception as error:
+        runtime.fail_with_diagnostics(error)
     finally:
         runtime.diagnostics()
         driver.dock('rm', '-f', runtime.name, check=False)
@@ -641,7 +732,10 @@ def cancel_after_daemon_restart(driver):
             "(sys.argv[1],int(sys.argv[2]))).fetchall()))", job['job_id'], str(job['attempt'])).stdout)
         from wp14b import check_cancel_collection
         check_cancel_collection(results, [tuple(row) for row in requests])
+    except Exception as error:
+        runtime.fail_with_diagnostics(error)
     finally:
+        runtime.diagnostics()
         driver.dock('rm', '-f', runtime.name, check=False)
 
 
@@ -853,6 +947,8 @@ assert pathlib.Path('/releases/current/thala-core').is_file()
                 'fixture': fixture, 'image_id': driver.release, 'flavor': 'prod',
                 'account_range': pool or 'candidate_test', 'lease': lease, 'probe': report})
             runtime.finish(before)
+        except Exception as error:
+            runtime.fail_with_diagnostics(error)
         finally:
             runtime.diagnostics()
             driver.dock('rm', '-f', runtime.name, check=False)
@@ -871,6 +967,7 @@ def unsafe_isolation(driver, fixture):
     runtime = Runtime(driver, fixture + '-unsafe', workload=True)
     try:
         before = probe_ready(runtime)
+        runtime.cli('drain', '--reason', 'operator')
         if fixture == 'F-CT1':
             runtime.exec('chmod', '0755', '/state')
             runtime.exec('chmod', '0644', '/state/state.db')
@@ -885,11 +982,18 @@ def unsafe_isolation(driver, fixture):
                       (row['job_id'], row['attempt']) == (before['job_id'], before['attempt']))
         logs = data['logs'][f"{before['job_id']}@{before['attempt']}"]
         check_gate_binding(fixture, before, logs['launch.json'])
-        assert result['outcome'] == 'failed', result
+        # M2 §9.2: a gate that runs and exits nonzero is Completed with a Fail
+        # verdict, not JobOutcome::Failed. This is the deliberate unsafe-resource
+        # counterexample; the normal run still requires the actual EACCES probes.
+        assert result['outcome'] == 'completed' and result['acceptance'] == 'applied', data
+        assert not json.loads(result['mismatch_json'] or '[]'), data
+        assert result['terminal_exit'] == 1 and logs['terminal.json']['exit_code'] == 1, data
         assert 'unexpectedly accessible to leased job' in logs['stderr.log'], logs
         driver.evidence.setdefault('live_probes', []).append({
             'fixture': fixture, 'image_id': driver.release, 'flavor': 'prod',
             'counterexample': 'unsafe product-created resource', 'result': result})
+    except Exception as error:
+        runtime.fail_with_diagnostics(error)
     finally:
         runtime.diagnostics()
         driver.dock('rm', '-f', runtime.name, check=False)
@@ -930,7 +1034,9 @@ def preflight(driver):
 if __name__ == '__main__':
     import sys
     action = sys.argv[1]
-    if action == 'check':
+    if action == 'observe':
+        inside_observe()
+    elif action == 'check':
         inside_check(sys.argv[2])
     elif action == 'configure':
         configure(sys.argv[2])

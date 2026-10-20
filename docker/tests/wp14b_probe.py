@@ -4,9 +4,30 @@ These functions never create a replacement state DB/socket/release layout or
 change permissions. The host regression tests feed deliberately unsafe resources.
 """
 import errno
+import json
 import os
 from pathlib import Path
 import socket
+import sys
+import traceback
+
+
+def run_probe(case, report_path, **paths):
+    """Preserve probe errors in HOME before propagating them to the real gate."""
+    try:
+        result = probe(case, **paths)
+    except Exception as error:
+        result = {
+            'fixture': case, 'uid': os.getuid(), 'pid': os.getpid(),
+            'error': type(error).__name__ + ': ' + str(error),
+            'traceback': traceback.format_exc()}
+        Path(report_path).write_text(json.dumps(result))
+        print('WP14 probe result ' + json.dumps(result), file=sys.stderr, flush=True)
+        raise
+    Path(report_path).write_text(json.dumps(result))
+    # Daemon may clean HOME immediately after collection; retain the report in
+    # the durable job stream as well, including deliberate unsafe counterexamples.
+    print('WP14 probe result ' + json.dumps(result), file=sys.stderr, flush=True)
 
 
 def denied(label, operation):

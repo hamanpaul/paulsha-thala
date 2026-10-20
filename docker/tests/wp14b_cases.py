@@ -321,11 +321,22 @@ def gate_input_env(case, command, required):
     env = ['THALA_WP14B_GATE_COMMAND=' + command, 'THALA_WP14B_GATE_ENV=' + required]
     if case != 'F-CT7':
         env.append('THALA_WP14B_KEEP_STAGE=1')
-    if case == 'F-C8C1':
-        # §5.5 row 1 requires the retry rules' attempt+1; the Core only re-derives a
-        # stage an acceptance criterion maps to (wp14b.rs gate_input_facts).
-        env.append('THALA_WP14B_RETRY_STAGE=1')
     return env
+
+
+def gate_input_program(case):
+    # F-C8C1 uses the plan's unit-gate (Reviewer), so crash harvest follows the
+    # gate retry rules instead of Builder candidate retention. Keep other inputs.
+    return '/wp14/tests/wp14b_c8c1' if case == 'F-C8C1' else '/wp14/tests/wp14b'
+
+
+def check_gate_preparation(case, preparation):
+    if case != 'F-CT7':
+        assert preparation['acceptance_mapping']['AC-1'] == {'stage': preparation['stage']}, preparation
+    if case == 'F-C8C1':
+        assert (preparation['stage'], preparation['persona']) == ('unit-gate', 'reviewer'), preparation
+        assert preparation['acceptance_mapping'] == {'AC-1': {'stage': 'unit-gate'}}, preparation
+    assert preparation['expected_build'] is None or case == 'F-CT7', preparation
 
 
 def check_gate_binding(case, job, launch):
@@ -423,17 +434,13 @@ class Runtime(wp14.Runtime):
                 command = 'command -v thala; thala --help'
                 required = ''
             result = driver.once(driver.suite, '/usr/bin/env', *gate_input_env(case, command, required),
-                '/wp14/tests/wp14b', '--exact', 'wp14b_prepare_gate_input', '--nocapture',
+                gate_input_program(case), '--exact', 'wp14b_prepare_gate_input', '--nocapture',
                 mounts=self.mounts, user=f'{CORE}:{CORE}')
             wp14.check_libtest(['wp14b_prepare_gate_input'], result.stdout)
             print(result.stdout + result.stderr, flush=True)
             preparation = json.loads(next(line.removeprefix('PREPARATION ') for line in
                 result.stdout.splitlines() if line.startswith('PREPARATION ')))
-            if case != 'F-CT7':
-                assert preparation['acceptance_mapping']['AC-1'] == {'stage': preparation['stage']}, preparation
-            if case == 'F-C8C1':
-                assert preparation['retry_stage'] == '1', ('retry option did not reach preparation', preparation)
-            assert preparation['expected_build'] is None or case == 'F-CT7', preparation
+            check_gate_preparation(case, preparation)
             driver.evidence.setdefault('preparations', {})[case] = preparation
         if workload or case in ('F-IMG8', 'F-SNAP6'):
             self.start()
@@ -650,7 +657,7 @@ print(json.dumps(found))
             wp14.confirm_retry(before, after, exit_row, lease)
             for table, count in initial['counts'].items():
                 assert data['counts'][table] >= count, (table, count, data['counts'])
-            # The gate has no candidate, so it yields no evidence and AC-1 stays open: the
+            # The unit-gate has no candidate, so it yields no evidence and AC-1 stays open: the
             # Core would derive the stage again after this attempt completes. Close dispatch
             # first (running jobs continue and are collected) so that finish() can check
             # that the retried attempt completes without another attempt.
@@ -721,17 +728,20 @@ def cancel_after_daemon_restart(driver):
         pid = runtime.observe()['daemon-ready']['daemon_pid']
         runtime.exec('/bin/kill', '-KILL', str(pid))
         runtime.wait_for('daemon restart for cancel', lambda:
-            runtime.observe()['daemon-ready']['daemon_pid'] != pid)
+            (runtime.observe()['daemon-ready'] or {}).get('daemon_pid') not in (None, pid))
         runtime.ready()
         runtime.cli('cancel', 'wp14b', '--reason', 'WP14b replacement daemon cancel')
         data = runtime.wait_for('replacement daemon collects cancel', lambda: runtime.collected(job))
-        results = [row for row in data['job_results'] if row['job_id'] == job['job_id']]
+        results = [row for row in data['job_results']
+                   if (row['job_id'], row['attempt']) == (job['job_id'], job['attempt'])]
         requests = json.loads(runtime.exec('python3', '-c',
             "import json,sqlite3,sys; db=sqlite3.connect('file:/state/state.db?mode=ro',uri=True); "
             "print(json.dumps(db.execute('SELECT reason_kind FROM job_cancel_requests WHERE job_id=? AND attempt=?',"
             "(sys.argv[1],int(sys.argv[2]))).fetchall()))", job['job_id'], str(job['attempt'])).stdout)
         from wp14b import check_cancel_collection
         check_cancel_collection(results, [tuple(row) for row in requests])
+        assert not [row for row in data['evidence'] if row.get('origin_job_id') == job['job_id']
+                    and row.get('accepted')], data['evidence']
     except Exception as error:
         runtime.fail_with_diagnostics(error)
     finally:

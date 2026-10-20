@@ -270,13 +270,13 @@ class ProdRerunTests(unittest.TestCase):
         with self.assertRaises(AssertionError):
             driver.check_versions(manifest, manifest, changed)
 
-    def test_c8b1_cancel_collection_uses_existing_failed_outcome_contract(self):
+    def test_c8b1_cancel_collection_uses_existing_history_only_outcome_contract(self):
         driver = self.driver()
         self.assertTrue(hasattr(driver, 'check_cancel_collection'), 'cancel collection oracle missing')
-        driver.check_cancel_collection([{'outcome': 'failed'}], [('claim_rejected',)])
+        driver.check_cancel_collection([{'outcome': 'failed', 'acceptance': 'history_only'}], [('claim_rejected',)])
         for results, requests in (([], [('claim_rejected',)]),
                                   ([{'outcome': 'completed'}], [('claim_rejected',)]),
-                                  ([{'outcome': 'failed'}], [])):
+                                  ([{'outcome': 'failed', 'acceptance': 'history_only'}], [])):
             with self.assertRaises(AssertionError):
                 driver.check_cancel_collection(results, requests)
 
@@ -657,7 +657,8 @@ class ProdRerunRound4Tests(unittest.TestCase):
                 env = wp14b_cases.gate_input_env(case, 'check.py', 'runner=worktree-exec')
                 self.assertFalse(any(item.startswith('THALA_WP14B_RETRY_STAGE=') for item in env), env)
         env = wp14b_cases.gate_input_env('F-C8C1', 'check.py', 'runner=worktree-exec')
-        self.assertIn('THALA_WP14B_RETRY_STAGE=1', env)
+        self.assertFalse(any(item.startswith('THALA_WP14B_RETRY_STAGE=') for item in env), env)
+        self.assertEqual(wp14b_cases.gate_input_program('F-C8C1'), '/wp14/tests/wp14b_c8c1')
         self.assertIn('THALA_WP14B_GATE_COMMAND=check.py', env)
 
     def test_r5_c8c1_closes_dispatch_before_finishing_the_retried_attempt(self):
@@ -894,6 +895,82 @@ class ProdRerunRound7Tests(unittest.TestCase):
                        'exit_code', 'probe exception details', 'is_current', 'tree_exited',
                        'runtime_instances', 'supersede'):
             self.assertIn(detail, str(error.exception))
+
+
+class ProdRerunRound8Tests(unittest.TestCase):
+    def test_c8b1_cancelled_claim_collection_is_history_only_even_if_completed(self):
+        import wp14b
+        for outcome in ('completed', 'failed'):
+            result = dict(outcome=outcome, acceptance='history_only', terminal_exit=None,
+                          mismatch_json='[]')
+            with self.subTest(outcome=outcome):
+                wp14b.check_cancel_collection([result], [('claim_rejected',)])
+                for changes in ({'acceptance': 'applied'}, {'outcome': 'cancelled'}):
+                    with self.assertRaises(AssertionError):
+                        wp14b.check_cancel_collection([dict(result, **changes)], [('claim_rejected',)])
+                for results, requests in (([], [('claim_rejected',)]),
+                                          ([result, result], [('claim_rejected',)]),
+                                          ([result], []), ([result], [('stale_attempt',)])):
+                    with self.assertRaises(AssertionError):
+                        wp14b.check_cancel_collection(results, requests)
+
+    def test_c8b1_cancel_branch_collects_history_without_normal_finish_or_release(self):
+        import wp14b_cases
+        job = dict(job_id='cancel-gate', attempt=1)
+        result = dict(job, outcome='completed', acceptance='history_only', terminal_exit=None)
+        data = {'daemon-ready': {'daemon_pid': 17}, 'job_results': [result], 'evidence': []}
+        calls = []
+        runtime = object.__new__(wp14b_cases.Runtime)
+        runtime.name = 'thala-wp14-cancel'
+        runtime.submit = lambda: job
+        runtime.observe = lambda: data
+        runtime.collected = lambda before: data if before == job else None
+        runtime.ready = lambda: calls.append(('ready',))
+        runtime.cli = lambda *args: calls.append(('cli',) + args)
+        runtime.wait_for = lambda _, probe: probe()
+        runtime.finish = lambda *args: self.fail('cancelled claim must not use normal applied completion')
+        runtime.release_job = lambda: self.fail('cancel branch must observe cancellation, not release the gate')
+        runtime.diagnostics = lambda: None
+        runtime.fail_with_diagnostics = lambda error: (_ for _ in ()).throw(error)
+        def execute(*args):
+            calls.append(('exec',) + args)
+            if args[0] == '/bin/kill':
+                data['daemon-ready']['daemon_pid'] = 18
+            return SimpleNamespace(stdout='[["claim_rejected"]]')
+        runtime.exec = execute
+        driver = SimpleNamespace(dock=lambda *args, **kwargs: calls.append(('dock',) + args))
+        with patch.object(wp14b_cases, 'Runtime', return_value=runtime):
+            wp14b_cases.cancel_after_daemon_restart(driver)
+            self.assertLess(calls.index(('ready',)), calls.index(
+                ('cli', 'cancel', 'wp14b', '--reason', 'WP14b replacement daemon cancel')))
+            result['acceptance'] = 'applied'
+            with self.assertRaises(AssertionError):
+                wp14b_cases.cancel_after_daemon_restart(driver)
+            result['acceptance'] = 'history_only'
+            data['evidence'] = [{'origin_job_id': job['job_id'], 'accepted': True}]
+            with self.assertRaises(AssertionError):
+                wp14b_cases.cancel_after_daemon_restart(driver)
+
+    def test_c8c1_uses_a_dedicated_real_gate_preparation_without_build_retry_remap(self):
+        import wp14b_cases
+        env = wp14b_cases.gate_input_env('F-C8C1', 'check.py', 'runner=worktree-exec')
+        self.assertFalse(any(item.startswith('THALA_WP14B_RETRY_STAGE=') for item in env), env)
+        self.assertEqual(wp14b_cases.gate_input_program('F-C8C1'), '/wp14/tests/wp14b_c8c1')
+        for case in ('F-C8B1', 'F-C8C2', 'F-CT1', 'F-CT7'):
+            self.assertEqual(wp14b_cases.gate_input_program(case), '/wp14/tests/wp14b')
+
+    def test_c8c1_preparation_rejects_builder_stage_and_accepts_unit_gate(self):
+        import wp14b_cases
+        self.assertTrue(hasattr(wp14b_cases, 'check_gate_preparation'), 'preparation oracle missing')
+        preparation = dict(stage='unit-gate', persona='reviewer', expected_build=None,
+                           acceptance_mapping={'AC-1': {'stage': 'unit-gate'}})
+        wp14b_cases.check_gate_preparation('F-C8C1', preparation)
+        for changes in ({'stage': 'build', 'persona': 'builder',
+                         'acceptance_mapping': {'AC-1': {'stage': 'build'}}},
+                        {'persona': 'builder'}, {'expected_build': 'pinned-tree'},
+                        {'acceptance_mapping': {'AC-1': {'stage': 'build'}}}):
+            with self.subTest(changes=changes), self.assertRaises(AssertionError):
+                wp14b_cases.check_gate_preparation('F-C8C1', dict(preparation, **changes))
 
 
 if __name__ == '__main__':

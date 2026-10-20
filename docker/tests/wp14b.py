@@ -62,8 +62,10 @@ def check_results(rows):
 
 def check_cancel_collection(results, requests):
     # JobOutcome has Completed and Failed; cancellation is a durable request,
-    # not a third result variant (M1/M3 job_cancel_requests contract).
-    assert len(results) == 1 and results[0]['outcome'] == 'failed', results
+    # not a third result variant (M1/M3 job_cancel_requests contract). A rejected
+    # claim's result is history-only, including a terminal collected as Completed.
+    assert len(results) == 1 and results[0]['outcome'] in ('completed', 'failed'), results
+    assert results[0].get('acceptance') == 'history_only', results
     assert requests == [('claim_rejected',)], requests
 
 
@@ -174,7 +176,7 @@ USER root
 WORKDIR /wp14/source
 COPY . .
 ENV PYTHONDONTWRITEBYTECODE=1 CARGO_HOME=/tmp/cargo CARGO_TARGET_DIR=/wp14/target CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 THALA_BUILD_SOURCE_TREE={self.source_tree}
-RUN mkdir -p /tmp/cargo && cp -a /opt/rust/cargo/registry /tmp/cargo/registry && chmod -R u+w /tmp/cargo && cargo test --locked -p thala-daemon --features test-support --test uid --test wp14b --no-run --message-format=json > /wp14/artifacts.jsonl
+RUN mkdir -p /tmp/cargo && cp -a /opt/rust/cargo/registry /tmp/cargo/registry && chmod -R u+w /tmp/cargo && cargo test --locked -p thala-daemon --features test-support --test uid --test wp14b --test wp14b_c8c1 --no-run --message-format=json > /wp14/artifacts.jsonl
 RUN python3 docker/tests/wp14b.py stage-artifacts
 FROM {base}
 ENV PYTHONDONTWRITEBYTECODE=1
@@ -267,7 +269,7 @@ COPY --from=build /tmp/target/release/thala-core /wp14b-candidate/thala-core
 
 
 def stage_artifacts():
-    targets = ('uid', 'wp14b')
+    targets = ('uid', 'wp14b', 'wp14b_c8c1')
     paths = {}
     Path('/wp14/tests').mkdir()
     for line in Path('/wp14/artifacts.jsonl').read_text().splitlines():

@@ -183,6 +183,10 @@ pub fn retry_revoke(connection: &Connection, config: &DaemonConfig) -> io::Resul
     Ok(())
 }
 
+/// Anthropic workspace ID for tokens not scoped to a workspace; the pi wrapper turns it into
+/// the `anthropic-workspace-id` header.
+const PI_WORKSPACE_ID_FILE: &str = "pi/workspace-id";
+
 fn grant_files(config: &DaemonConfig, harness: HarnessKind) -> Vec<String> {
     let mut files = config
         .harness_tables
@@ -195,6 +199,15 @@ fn grant_files(config: &DaemonConfig, harness: HarnessKind) -> Vec<String> {
             if !profile.key_file.trim().is_empty() {
                 files.push(profile.key_file.clone());
             }
+        }
+        // m4-wp14-vendor-r1-rulings (6): optional, granted only when the source provides it, so
+        // workspace-scoped keys do not produce a CredentialNotCopied doctor entry.
+        if read_cache_bytes(config, PI_WORKSPACE_ID_FILE)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            files.push(PI_WORKSPACE_ID_FILE.to_owned());
         }
     }
     files.sort();
@@ -572,8 +585,9 @@ mod tests {
     use thala_domain::ids::JobId;
     use thala_domain::job::JobRef;
 
-    use super::materialize;
+    use super::{grant_files, materialize, PI_WORKSPACE_ID_FILE};
     use crate::config::DaemonConfig;
+    use thala_domain::agent::HarnessKind;
 
     const SECRET: &[u8] = b"pi-key-bytes-not-for-launch-or-sqlite";
 
@@ -669,6 +683,23 @@ mod tests {
             attempt: 1,
         };
         (directory, config, connection, job)
+    }
+
+    #[test]
+    fn m4_vendor_pi_workspace_id_is_granted_only_when_synced() {
+        let (directory, config, connection, job) = fixture();
+        let root = directory.path();
+        assert_eq!(grant_files(&config, HarnessKind::Pi), ["pi/key"]);
+        materialize(&connection, &config, &job).unwrap();
+        assert!(!root.join("homes/job-1@1/pi/workspace-id").exists());
+
+        let cache = Path::new(&config.paths.credential_cache_dir).join(PI_WORKSPACE_ID_FILE);
+        fs::write(&cache, b"wrkspc_fixture\n").unwrap();
+        assert_eq!(
+            grant_files(&config, HarnessKind::Pi),
+            ["pi/key", "pi/workspace-id"]
+        );
+        assert!(grant_files(&config, HarnessKind::Codex).is_empty());
     }
 
     #[test]

@@ -62,6 +62,13 @@ thala_ctl_sync_creds() {
     [pi]=".pi/key"
     [forge]=".forge/token"
   )
+  # 選用的附加檔：pi 的 Anthropic workspace ID（token 未綁 workspace 時需要；不是密鑰，但同樣只經此目錄交付）。
+  declare -A extra_primary=(
+    [pi]="pi/workspace-id"
+  )
+  declare -A extra_alternate=(
+    [pi]=".pi/workspace-id"
+  )
   local name dest
   if [[ -n "$remove" ]]; then
     if [[ "$remove" == "agy" ]]; then
@@ -76,6 +83,13 @@ thala_ctl_sync_creds() {
     [[ ! -L "$dest" && ( ! -e "$dest" || -f "$dest" ) ]] || thala_ctl_refused "憑證目的地不是一般檔"
     if [[ -e "$dest" || -L "$dest" ]]; then
       unlink -- "$dest"
+    fi
+    if [[ -n "${extra_primary[$remove]:-}" ]]; then
+      dest="$dest_root/${extra_primary[$remove]}"
+      [[ ! -L "$dest" && ( ! -e "$dest" || -f "$dest" ) ]] || thala_ctl_refused "憑證目的地不是一般檔"
+      if [[ -e "$dest" ]]; then
+        unlink -- "$dest"
+      fi
     fi
     thala_ctl_ok "removed=${remove}"
     return 0
@@ -92,6 +106,12 @@ thala_ctl_sync_creds() {
       thala_ctl_usage "未知 harness $name"
     fi
     local src
+    if [[ -n "${extra_primary[$name]:-}" ]]; then
+      src="$(thala_ctl_cred_source "${extra_primary[$name]}" "${extra_alternate[$name]}" "$THALA_CREDENTIAL_SOURCE")"
+      if [[ -n "$src" ]]; then
+        thala_ctl_cred_copy "$src" "$dest_root/${extra_primary[$name]}"
+      fi
+    fi
     src="$(thala_ctl_cred_source "${primary[$name]}" "${alternate[$name]}" "$THALA_CREDENTIAL_SOURCE")"
     if [[ -z "$src" ]]; then
       continue

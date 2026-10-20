@@ -101,6 +101,8 @@ def main() -> int:
             {
                 "profile": PI_PROFILE,
                 "endpoint": "anthropic",
+                # Recorded only: pi always calls the official Anthropic endpoint (M4 supports
+                # no other endpoint; m4-wp14-vendor-r1-rulings (3)).
                 "base_url": "https://api.anthropic.com",
                 "models": ["claude-haiku-5-5"],
                 "key_file": "pi/key",

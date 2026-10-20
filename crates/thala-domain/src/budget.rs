@@ -362,11 +362,19 @@ pub fn root_cost(
 }
 
 /// Converts observable API token counts to whole kilo tokens, rounding upward.
+///
+/// m4-wp14-vendor-r1-rulings (2): input, output, cache write and cache read each count as one
+/// token. The pi API budget limit is priced at the most expensive token, so every billed token
+/// (cache tokens are cheaper, never free) must count for the limit to bound spend.
 pub fn usage_units(unit: BudgetUnitKind, usage: &UsageRecord) -> Option<Units> {
     if unit != BudgetUnitKind::KiloTokens || usage.source == UsageSourceKind::Unobservable {
         return None;
     }
-    let tokens = usage.input_tokens.saturating_add(usage.output_tokens);
+    let tokens = usage
+        .input_tokens
+        .saturating_add(usage.output_tokens)
+        .saturating_add(usage.cache_write_tokens)
+        .saturating_add(usage.cache_read_tokens);
     let kilo_tokens = tokens / 1_000 + u64::from(tokens % 1_000 != 0);
     Some(Units(kilo_tokens))
 }

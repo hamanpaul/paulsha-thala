@@ -107,9 +107,17 @@ fn usage(source: UsageSourceKind, input: u64, output: u64) -> UsageRecord {
         source,
         input_tokens: input,
         output_tokens: output,
-        cache_read_tokens: 900_000,
-        cache_write_tokens: 700_000,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
         cost_micros: None,
+    }
+}
+
+fn usage_with_cache(input: u64, output: u64, cache_write: u64, cache_read: u64) -> UsageRecord {
+    UsageRecord {
+        cache_write_tokens: cache_write,
+        cache_read_tokens: cache_read,
+        ..usage(UsageSourceKind::ApiResponse, input, output)
     }
 }
 
@@ -265,7 +273,7 @@ proptest! {
 }
 
 #[test]
-fn usage_units_uses_input_and_output_tokens_with_ceiling() {
+fn usage_units_counts_input_output_and_both_cache_kinds_with_ceiling() {
     let rows = [
         (0, 0, Some(Units(0))),
         (999, 0, Some(Units(1))),
@@ -281,6 +289,28 @@ fn usage_units_uses_input_and_output_tokens_with_ceiling() {
             expected
         );
     }
+    // m4-wp14-vendor-r1-rulings (2): cache write and cache read each count one token.
+    for (input, output, cache_write, cache_read, expected) in [
+        (0, 0, 700_000, 0, Units(700)),
+        (0, 0, 0, 900_000, Units(900)),
+        (100_000, 20_000, 700_000, 900_000, Units(1720)),
+        (1, 0, 0, 1_000, Units(2)),
+    ] {
+        assert_eq!(
+            usage_units(
+                BudgetUnitKind::KiloTokens,
+                &usage_with_cache(input, output, cache_write, cache_read)
+            ),
+            Some(expected)
+        );
+    }
+    assert_eq!(
+        usage_units(
+            BudgetUnitKind::KiloTokens,
+            &usage_with_cache(u64::MAX, 1, 1, 1)
+        ),
+        Some(Units(u64::MAX / 1_000 + 1))
+    );
     assert_eq!(
         usage_units(
             BudgetUnitKind::JobUnits,

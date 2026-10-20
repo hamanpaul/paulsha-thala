@@ -1024,6 +1024,68 @@ fn s12_api_harvest_recomputes_pre_recorded_overrun_and_is_idempotent() {
     );
 }
 
+/// m4-wp14-vendor-r1-rulings (2): cache write and cache read tokens count toward the pi API
+/// budget (one token each), so a cache-heavy job settles and overruns like any other usage.
+#[test]
+fn m4_vendor_api_usage_units_count_cache_write_and_read_tokens() {
+    let (connection, facts, claim_budget) = seeded_m3(4);
+    insert_budget(&connection, &api_budget("p", 1, 200)).unwrap();
+    let record = pi_dispatch_record(&facts, &claim_budget, "api-usage-cache");
+    dispatch_job_with_api_budget(&connection, &record, 8, 10, Some("p"), Some(Units(100))).unwrap();
+    let harvest = launched_record(
+        &connection,
+        &record,
+        &claim_budget,
+        "runtime-api-usage-cache",
+        10,
+        0,
+    );
+    let usage = UsageRecord {
+        job: record.job.r#ref.clone(),
+        agent_model: record.job.agent_model.clone(),
+        source: UsageSourceKind::ApiResponse,
+        input_tokens: 9_500,
+        output_tokens: 500,
+        cache_read_tokens: 100_000,
+        cache_write_tokens: 140_000,
+        cost_micros: None,
+    };
+
+    // input+output alone (10 kilo tokens) would settle 10 and release 90: rejected.
+    assert!(matches!(
+        record_job_usage(&connection, &usage, Units(10), Units(0)),
+        Err(thala_store::connection::StoreError::InvalidData(_))
+    ));
+    record_job_usage(&connection, &usage, Units(100), Units(150)).unwrap();
+    assert!(matches!(
+        harvest_job_result_with_usage(&connection, &harvest, Some(&usage), 20).unwrap(),
+        HarvestOutcome::Collected(_)
+    ));
+    let api_settlement: Vec<(String, i64)> = connection
+        .prepare(
+            "SELECT kind, amount FROM budget_ledger
+             WHERE budget_id = 'api:pi:p:v1' AND reservation_id = 'api:api-usage-cache:1'
+               AND kind IN ('usage', 'settle', 'release') ORDER BY seq",
+        )
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        api_settlement,
+        vec![
+            ("usage".into(), 250),
+            ("settle".into(), 100),
+            ("release".into(), 0),
+        ]
+    );
+    assert_eq!(
+        thala_store::facts::load_api_budget_remaining_by_profile(&connection).unwrap()["p"],
+        Units(0)
+    );
+}
+
 #[test]
 fn s12_non_api_usage_rejects_settlement_that_disagrees_with_job_units_reservation() {
     let (connection, facts, budget) = seeded_m3(4);

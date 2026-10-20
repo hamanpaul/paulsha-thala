@@ -367,6 +367,16 @@ fn vendor_dockerfile_verifies_agy_file_and_installs_pi_from_lock() {
 /// Runs the shipped pi wrapper with its exec target replaced by a probe that reports only
 /// whether the token is set and equals the expected fixture value (never the value itself).
 fn run_pi_wrapper(home: &Path, extra_env: &[(&str, &str)]) -> String {
+    let output = run_pi_wrapper_output(home, extra_env);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+fn run_pi_wrapper_output(home: &Path, extra_env: &[(&str, &str)]) -> Output {
     let temp = home.parent().unwrap();
     let probe = temp.join("pi-probe");
     std::fs::write(
@@ -400,13 +410,125 @@ fn run_pi_wrapper(home: &Path, extra_env: &[(&str, &str)]) -> String {
     for (key, value) in extra_env {
         command.env(key, value);
     }
-    let output = command.output().unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+    command.output().unwrap()
+}
+
+#[test]
+fn vendor_pi_wrapper_writes_workspace_header_only_from_a_valid_granted_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    std::fs::create_dir_all(home.join("pi")).unwrap();
+    let models = home.join(".pi/agent/models.json");
+
+    // No workspace file: no header, no models.json.
+    assert_eq!(
+        run_pi_wrapper(&home, &[]),
+        "token=unset offline=1 args=--mode json"
     );
-    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    assert!(!models.exists());
+
+    std::fs::write(home.join("pi/workspace-id"), b"wrkspc_01Fixture_id-2\r\n").unwrap();
+    run_pi_wrapper(&home, &[]);
+    let written: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&models).unwrap()).unwrap();
+    assert_eq!(
+        written,
+        serde_json::json!({"providers": {"anthropic": {"headers": {
+            "anthropic-workspace-id": "wrkspc_01Fixture_id-2"
+        }}}})
+    );
+    assert_eq!(
+        std::fs::metadata(&models).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    // PI_CODING_AGENT_DIR moves pi's config directory; the header follows it.
+    let agent_dir = temp.path().join("agent-dir");
+    run_pi_wrapper(
+        &home,
+        &[("PI_CODING_AGENT_DIR", agent_dir.to_str().unwrap())],
+    );
+    assert!(agent_dir.join("models.json").is_file());
+
+    // Invalid content or a non-regular file is a configuration error: pi never runs.
+    for bad in [
+        &b"default"[..],
+        b"",
+        b"wrkspc_",
+        b"wrkspc_abc\"}",
+        b"wrkspc_abc def",
+        b"wrkspc_abc\nwrkspc_def",
+        b"wrkspc_abc\r\r\n",
+    ] {
+        std::fs::write(home.join("pi/workspace-id"), bad).unwrap();
+        let output = run_pi_wrapper_output(&home, &[]);
+        assert_eq!(output.status.code(), Some(78), "{bad:?}");
+        assert!(output.stdout.is_empty(), "pi must not run for {bad:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("config invalid"),
+            "{bad:?}"
+        );
+    }
+    std::fs::remove_file(home.join("pi/workspace-id")).unwrap();
+    let elsewhere = temp.path().join("workspace-elsewhere");
+    std::fs::write(&elsewhere, b"wrkspc_fixture").unwrap();
+    std::os::unix::fs::symlink(&elsewhere, home.join("pi/workspace-id")).unwrap();
+    let output = run_pi_wrapper_output(&home, &[]);
+    assert_eq!(output.status.code(), Some(78));
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn vendor_sync_creds_delivers_optional_pi_workspace_id_and_removes_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let host = temp.path().join("host");
+    let source = temp.path().join("source");
+    std::fs::create_dir_all(host.join("creds")).unwrap();
+    std::fs::create_dir_all(source.join("pi")).unwrap();
+    std::fs::write(source.join("pi/key"), b"fixture-key").unwrap();
+    let ctl = |args: &[&str]| {
+        let output = Command::new("bash")
+            .arg(repo_root().join("scripts/container/thala-ctl"))
+            .args(args)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", temp.path())
+            .env("THALA_HOST_ROOT", &host)
+            .env("THALA_CREDENTIAL_SOURCE", &source)
+            .env("THALA_CONTAINER", "thala-ci-vendor-none")
+            .env("THALA_HOST_DISK_PATHS", temp.path())
+            .env("THALA_HOST_DISK_CRITICAL_GIB", "0")
+            .env("THALA_HOST_DISK_HYSTERESIS_GIB", "0")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    let creds = host.join("creds");
+
+    ctl(&["sync-creds", "--harness", "pi"]);
+    assert_eq!(std::fs::read(creds.join("pi/key")).unwrap(), b"fixture-key");
+    assert!(
+        !creds.join("pi/workspace-id").exists(),
+        "the workspace ID is optional"
+    );
+
+    std::fs::write(source.join("pi/workspace-id"), b"wrkspc_fixture\n").unwrap();
+    ctl(&["sync-creds", "--harness", "pi"]);
+    let delivered = creds.join("pi/workspace-id");
+    assert_eq!(std::fs::read(&delivered).unwrap(), b"wrkspc_fixture\n");
+    assert_eq!(
+        std::fs::metadata(&delivered).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    ctl(&["sync-creds", "--remove", "pi"]);
+    assert!(!creds.join("pi/key").exists());
+    assert!(!delivered.exists());
 }
 
 #[test]

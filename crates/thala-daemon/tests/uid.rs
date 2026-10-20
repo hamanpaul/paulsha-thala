@@ -3767,7 +3767,7 @@ mod m4_wp8_credentials {
         for (kind, tag, relative) in [
             (HarnessKind::Codex, "codex", ".codex/auth.json"),
             (HarnessKind::Claude, "claude", ".claude/.credentials.json"),
-            (HarnessKind::Pi, "pi", "pi/pi.key"),
+            (HarnessKind::Pi, "pi", "pi/key"),
         ] {
             credential_job(kind, tag, relative);
         }
@@ -3775,6 +3775,6 @@ mod m4_wp8_credentials {
 
     #[test]
     fn s17_1_pi_key_never_in_launch_json_or_sqlite() {
-        credential_job(HarnessKind::Pi, "pi", "pi/pi.key");
+        credential_job(HarnessKind::Pi, "pi", "pi/key");
     }
 }

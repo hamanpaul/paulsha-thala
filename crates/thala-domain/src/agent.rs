@@ -70,6 +70,8 @@ pub enum LoginState {
 pub enum ApiEndpointKind {
     AzureOpenAi,
     LiteLlm,
+    /// Anthropic Messages API（pi 的 `--provider anthropic`；m4-wp14-vendor-rulings）。
+    Anthropic,
 }
 
 /// pi 的 API profile；不含任何 secret。`key_file` 是憑證來源目錄下的相對路徑。

@@ -1767,3 +1767,19 @@ proptest! {
         prop_assert!(matches!(volume_set_verdict(&records, &empty_volumes(), Some(1), Some(&other)), VolumeSetVerdict::Refuse { .. }), "database identity mismatch must refuse");
     }
 }
+
+#[test]
+fn m4_vendor_api_endpoint_anthropic_round_trips_as_snake_case() {
+    let mut record = profile();
+    record.endpoint = ApiEndpointKind::Anthropic;
+    let value = serde_json::to_value(&record).unwrap();
+    assert_eq!(value["endpoint"], "anthropic");
+    assert_eq!(
+        serde_json::from_value::<ApiProfileRecord>(value).unwrap(),
+        record
+    );
+    assert_eq!(
+        thala_domain::agent::api_profile_login_state(&record, true),
+        LoginState::LoggedIn
+    );
+}

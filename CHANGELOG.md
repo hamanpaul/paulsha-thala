@@ -7,6 +7,7 @@
 ## [Unreleased]
 
 ### Added
+- M4 本機 prod image 內含 agy（本機檔來源 `THALA_AGY_FILE`，sha256 核對）與 pi（npm lock 安裝、Anthropic `claude-haiku-5-5` 測試 profile、API budget 72,000 kilo_tokens）；詳見 `changelog.d/m4-core.md`。
 - M4 WP0a 骨架：`docs/m4-spec.md` 暫定版納入 naming lint；`rust-toolchain.toml` 鎖 1.96.1；CI container job 骨架（只 build）與 `docker/Dockerfile` 佔位；`code_paths` 加 `docker/**`、`scripts/container/**`。
 - astra 對抗審查修正：V1 `recursive_triggers`、V8 對帳綁 parent、live tip、evidence 最新一筆判定、`HeadMerged` 身分、全域並行統計。
 - 建立 `paulsha-thala` repo 骨架：conventions 1.0.17、Rust CI（Linux fmt/clippy/test＋Windows runner）、計畫 v0.3.10 與 M1 規格放在 `docs/`。

@@ -1547,6 +1547,7 @@ fn read_job_stdout(runtime_dir: &Path) -> Vec<u8> {
 // Only bounded, relevant observations survive; the total log length is unrestricted.
 fn compact_job_events(path: &Path, fallback_time: u64) -> io::Result<Vec<u8>> {
     let mut retained = BTreeMap::<String, (u64, serde_json::Value)>::new();
+    let mut pi_usage_events = 0_u64;
     stream_job_events(path, |value| {
         if !value.is_object() {
             return;
@@ -1561,7 +1562,17 @@ fn compact_job_events(path: &Path, fallback_time: u64) -> io::Result<Vec<u8>> {
                 harness: harness.into(),
                 model: String::new(),
             };
-            if usage_from_event(harness, &job, &model, &value).is_some() {
+            if harness == "pi" {
+                // pi 每次 API 呼叫各有一則 usage 事件；job usage 是總和，所以全部保留
+                // （含欄位不合法者，讓總和判為不可觀測而不是少算）。
+                if crate::agents::pi::is_usage_event(&value) {
+                    retained.insert(
+                        format!("usage:pi:{pi_usage_events:020}"),
+                        (time, value.clone()),
+                    );
+                    pi_usage_events = pi_usage_events.saturating_add(1);
+                }
+            } else if usage_from_event(harness, &job, &model, &value).is_some() {
                 retained.insert(format!("usage:{harness}"), (time, value.clone()));
             }
             for window in quota_windows_from_event(harness, &value, fallback_time) {
@@ -1913,6 +1924,19 @@ fn usage_from_stdout(
     agent_model: &thala_domain::authorization::AgentModel,
     bytes: &[u8],
 ) -> Option<UsageRecord> {
+    if harness == "pi" {
+        let usage = crate::agents::pi::sum_usage(&json_values(bytes))?;
+        return Some(UsageRecord {
+            job: job.clone(),
+            agent_model: agent_model.clone(),
+            source: UsageSourceKind::ApiResponse,
+            input_tokens: usage.input,
+            output_tokens: usage.output,
+            cache_read_tokens: usage.cache_read,
+            cache_write_tokens: usage.cache_write,
+            cost_micros: None,
+        });
+    }
     let mut found = None;
     for value in json_values(bytes) {
         if let Some(usage) = usage_from_event(harness, job, agent_model, &value) {
@@ -2143,11 +2167,16 @@ fn usage_from_event(
     })
 }
 
+/// 單一 pi usage 事件；job 層的總和由 `usage_from_stdout` 以 `pi::sum_usage` 計算。
 fn pi_usage(value: &serde_json::Value) -> Option<(u64, u64, u64, u64, Option<u64>)> {
-    let bytes = serde_json::to_vec(value).ok()?;
-    let (_, usage) = crate::agents::pi::parse_api_response(&bytes)?;
-    let (prompt, completion) = usage?;
-    Some((prompt, completion, 0, 0, None))
+    let usage = crate::agents::pi::parse_usage_event(value)?;
+    Some((
+        usage.input,
+        usage.output,
+        usage.cache_read,
+        usage.cache_write,
+        None,
+    ))
 }
 
 fn claude_or_codex_usage(
@@ -3955,8 +3984,7 @@ mod tests {
             harness: "pi".into(),
             model: "m".into(),
         };
-        let stdout =
-            br#"{"usage":{"prompt_tokens":250000,"completion_tokens":0,"total_tokens":250000}}"#;
+        let stdout = br#"{"type":"message_end","message":{"role":"assistant","model":"m","usage":{"input":250000,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":250000}}}"#;
         let usage = usage_from_stdout("pi", &job, &model, stdout).expect("pi usage");
         assert_eq!(usage.source, UsageSourceKind::ApiResponse);
         assert_eq!(usage.input_tokens, 250_000);
@@ -4252,14 +4280,14 @@ mod tests {
     }
 
     #[test]
-    fn s12_usage_stream_keeps_pretty_response_after_oversized_event() {
+    fn s12_usage_stream_keeps_pi_event_after_oversized_line() {
         use std::io::Write;
         let root = tempfile::tempdir().unwrap();
         let mut file = fs::File::create(root.path().join("stdout.log")).unwrap();
         file.write_all(&vec![b'x'; 16 * 1024 * 1024 + 1]).unwrap();
         writeln!(file).unwrap();
         writeln!(file, "{{\"unterminated\":").unwrap();
-        writeln!(file,"{{\n  \"usage\": {{\n    \"prompt_tokens\": 1200,\n    \"completion_tokens\": 800,\n    \"total_tokens\": 2000\n  }}\n}}").unwrap();
+        writeln!(file, r#"{{"type":"message_end","message":{{"role":"assistant","model":"m","usage":{{"input":1200,"output":800,"cacheRead":0,"cacheWrite":0,"totalTokens":2000}}}}}}"#).unwrap();
         drop(file);
         let output = read_job_stdout(root.path());
         let usage = usage_from_stdout(
@@ -4274,40 +4302,47 @@ mod tests {
             },
             &output,
         )
-        .expect("bounded pretty response remains observable");
+        .expect("pi usage after an oversized line remains observable");
         assert_eq!((usage.input_tokens, usage.output_tokens), (1200, 800));
     }
     #[test]
-    fn s12_settle_overrun_long_stdout_keeps_last_valid_usage() {
+    fn s12_settle_overrun_long_stdout_sums_every_pi_usage_event() {
         use std::io::Write;
+        let event = |input: u64, output: u64| {
+            format!(
+                r#"{{"type":"message_end","message":{{"role":"assistant","model":"m","usage":{{"input":{input},"output":{output},"cacheRead":0,"cacheWrite":0,"totalTokens":{}}}}}}}"#,
+                input + output
+            )
+        };
         let temp = tempfile::tempdir().unwrap();
         let mut file = fs::File::create(temp.path().join("stdout.log")).unwrap();
+        writeln!(file, "{}", event(100_000, 0)).unwrap();
         for _ in 0..17000 {
             writeln!(file, "{}", "x".repeat(1024)).unwrap();
         }
-        writeln!(
-            file,
-            r#"{{"usage":{{"prompt_tokens":250000,"completion_tokens":0,"total_tokens":250000}}}}"#
-        )
-        .unwrap();
-        // A malformed later usage must not erase the last observable response.
-        writeln!(file, r#"{{"usage":{{}}}}"#).unwrap();
+        writeln!(file, "{}", event(150_000, 0)).unwrap();
         let bytes = read_job_stdout(temp.path());
         let job = JobRef {
             job: JobId::from("long-usage"),
             attempt: 1,
         };
-        let usage = usage_from_stdout(
-            "pi",
-            &job,
-            &AgentModel {
-                harness: "pi".into(),
-                model: "m".into(),
-            },
-            &bytes,
+        let model = AgentModel {
+            harness: "pi".into(),
+            model: "m".into(),
+        };
+        let usage = usage_from_stdout("pi", &job, &model, &bytes)
+            .expect("every pi API call survives total log length");
+        assert_eq!(usage.input_tokens, 250_000);
+
+        // A malformed later usage makes the total unknowable: unobservable, never undercounted.
+        writeln!(
+            file,
+            r#"{{"type":"message_end","message":{{"role":"assistant","model":"m","usage":{{}}}}}}"#
         )
-        .expect("tail usage survives total log length");
-        assert_eq!(usage.input_tokens, 250000);
+        .unwrap();
+        drop(file);
+        let bytes = read_job_stdout(temp.path());
+        assert!(usage_from_stdout("pi", &job, &model, &bytes).is_none());
     }
 
     // These fixtures run the real harvest entry point and real SQLite transactions. No harness

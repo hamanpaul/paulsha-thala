@@ -462,7 +462,7 @@ fn s12_settle_overrun_long_stdout_harvest_and_inspect_real_rows() {
     for _ in 0..17000 {
         writeln!(log, "{}", "x".repeat(1024)).unwrap();
     }
-    writeln!(log,r#"{{"model":"m","usage":{{"prompt_tokens":250000,"completion_tokens":0,"total_tokens":250000}}}}"#).unwrap();
+    writeln!(log,r#"{{"type":"message_end","message":{{"role":"assistant","model":"m","usage":{{"input":250000,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":250000}}}}}}"#).unwrap();
     drop(log);
     collect(&connection, &config, &job, 2000);
     let row: (i64, i64) = connection

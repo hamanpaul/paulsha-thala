@@ -286,7 +286,11 @@ pub fn ensure_worktree_created(
         append_worktree_event(connection, &intent.id, &WorktreeEvent::Created).map_err(store_io)?;
     }
 
-    if job.input.expected_build.is_none() {
+    // Local gate runners verify executed artifacts against the checkout even
+    // without a candidate/expected build (M4 prod workloads, F-X0a).
+    if job.input.expected_build.is_none()
+        && job.agent_model != thala_domain::authorization::AgentModel::local_gate()
+    {
         return Ok(None);
     }
     let baseline = match git.tracked_file_baseline(&target) {

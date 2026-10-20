@@ -83,6 +83,112 @@ fn x0_prod_workload_has_only_a_local_worktree_exec_gate() {
     );
 }
 
+/// F-X0a r6: exercise the real launch preparation and wrapper -> run_gate path.
+/// Removing expected_build must not suppress the checkout baseline required by
+/// WorktreeExec. Both the ordinary workload and F-C8C1 use the Core's job id.
+#[test]
+fn x0_prod_core_job_gate_launch_prepares_baseline_and_runs() {
+    use std::{fs, time::Duration};
+    use thala_domain::agent::BuildInputKind;
+    use thala_domain::job::{JobIsolation, LaunchRecord, TerminalRecord};
+
+    for retry_stage in [false, true] {
+        let runtime = common::TestRuntime::new().unwrap();
+        let mut config = common::daemon_config(&runtime).unwrap();
+        config.gate_timeout_secs = 10;
+        fs::create_dir(runtime.repo_dir.join("fixture_pkg")).unwrap();
+        fs::write(
+            runtime.repo_dir.join("fixture_pkg/__init__.py"),
+            "VALUE = 17\n",
+        )
+        .unwrap();
+        fs::write(
+            runtime.repo_dir.join("check.py"),
+            "import fixture_pkg,sys\nassert fixture_pkg.VALUE == 17\nprint('WP14 stdout complete',flush=True)\nprint('WP14 stderr complete',file=sys.stderr,flush=True)\n",
+        )
+        .unwrap();
+        runtime.git_fixture(&["add", "."]).unwrap();
+        runtime
+            .git_fixture(&["commit", "-qm", "WP14b gate inputs"])
+            .unwrap();
+        common::initialize_test_store(&config).unwrap();
+        let connection = common::launch::open_test_store(&runtime).unwrap();
+        let mut facts = gate_input_facts(
+            common::worktree::checkout(&runtime),
+            "check.py".into(),
+            "runner=worktree-exec\npackage=fixture_pkg".into(),
+            retry_stage,
+        );
+        // Host regression only: no root/UID accounts are required. Container
+        // acceptance keeps UID separation and the same gate input preparation.
+        facts.authorization.same_uid_opt_in = true;
+        let job = facts.jobs[0].clone();
+        assert!(job.r#ref.job.as_ref().starts_with("j-"));
+        assert_eq!(job.input.expected_build, None);
+        thala_testkit::builders::write_claim_facts_fixture(&connection, &facts).unwrap();
+
+        let process_tree = common::launch::TestProcessTree::new();
+        let mut doctor = Vec::new();
+        let mut wrappers = Vec::new();
+        thala_daemon::launch::launch_ready_jobs(
+            &config,
+            &connection,
+            "wp14b-host-instance",
+            Some(JobIsolation::SameUidOptIn),
+            &BTreeMap::new(),
+            &mut doctor,
+            &mut wrappers,
+            &process_tree,
+        )
+        .unwrap();
+        assert_eq!(process_tree.spawn_count(), 1, "{doctor:?}");
+        assert_eq!(wrappers.len(), 1);
+        let status =
+            common::wait_for_child(wrappers.pop().unwrap(), Duration::from_secs(20)).unwrap();
+        let directory = Path::new(&config.paths.runtime_root)
+            .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+        let stderr = fs::read_to_string(directory.join("stderr.log")).unwrap();
+        assert!(
+            directory.join("baseline.json").is_file(),
+            "launch omitted {}: {stderr}",
+            directory.join("baseline.json").display()
+        );
+        assert!(status.success(), "{status:?}: {stderr}");
+        let terminal: TerminalRecord =
+            thala_daemon::envelope_io::read_json(directory.join("terminal.json")).unwrap();
+        assert_eq!(terminal.exit_code, Some(0), "{terminal:?}: {stderr}");
+        assert!(stderr.contains("WP14 stderr complete"), "{stderr}");
+        assert!(fs::read_to_string(directory.join("stdout.log"))
+            .unwrap()
+            .contains("WP14 stdout complete"));
+
+        let launch: LaunchRecord =
+            thala_daemon::envelope_io::read_json(directory.join("launch.json")).unwrap();
+        assert_eq!(launch.job, job.r#ref);
+        assert_eq!(launch.build_input, Some(BuildInputKind::NoCandidate));
+        let worktree = Path::new(&config.paths.worktree_root)
+            .join("wp14b")
+            .join(job.r#ref.job.as_ref())
+            .join("1");
+        assert_eq!(launch.worktree_path.as_deref(), worktree.to_str());
+        assert!(worktree.join("check.py").is_file());
+        let baseline: Vec<thala_domain::job::TrackedFileBaseline> =
+            thala_daemon::envelope_io::read_json(directory.join("baseline.json")).unwrap();
+        assert_eq!(
+            launch.checkout_baseline_digest,
+            Some(thala_domain::digest::Digest::of(&baseline))
+        );
+        let artifacts: serde_json::Value =
+            thala_daemon::envelope_io::read_json(directory.join("gate-artifacts.json")).unwrap();
+        assert_eq!(artifacts["artifacts_verified"], true, "{artifacts}");
+        assert_eq!(artifacts["executed_artifacts"][0]["path"], "check.py");
+        assert_eq!(
+            artifacts["observation"]["packages"]["fixture_pkg"],
+            worktree.join("fixture_pkg/__init__.py").to_str().unwrap()
+        );
+    }
+}
+
 /// r5 finding 2 (F-C8C1): the attempt whose tree was confirmed absent gets a ProcessCrash result
 /// with no actual build (`job_result_from_terminal` without terminal). It must be applied and
 /// re-derived by the Core as attempt 2 of the same job, as a local gate (§5.5 row 1).

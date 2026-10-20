@@ -1,0 +1,632 @@
+#!/usr/bin/env python3
+"""WP14c: host-only real jobs on an immutable, source-pinned prod image.
+
+No build, credential reads, direct AI invocation, or result injection. The only
+credential delivery is thala-ctl sync-creds. Raw subprocess output is captured,
+scanned and never printed. Container output is scanned before projection; all
+owned containers, volumes, and delivered credential copies are removed in finally.
+Four one-job claim budgets bound cost; this driver never retries a real job.
+"""
+import collections
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+FIXTURES = {
+    'F-X4a': ('x4_real_four_harness_discover_evidence', ('codex', 'claude', 'pi')),
+    'F-X1b': ('c5_container_real_codex_claude_observed_equals_selected', ('codex', 'claude')),
+    'F-Q5': ('x5_real_quota_change_reflected_container', ('claude',)),
+    'F-X6a': ('s9_6_container_new_skill_visible_real_job', ()),
+    'F-CRED7': ('x5_real_credential_removal_container', ('claude',)),
+    'F-B7': ('x7_real_pi_fallback_evidence', ('pi',)),
+}
+CREDENTIALS = {'codex': '.codex/auth.json', 'claude': '.claude/.credentials.json', 'pi': 'pi/key'}
+MODEL = {'codex': 'gpt-6-luna', 'claude': 'claude-haiku-5-5', 'pi': 'claude-haiku-5-5'}
+TOKEN = re.compile(rb'(?i)(sk-ant-|sk-proj-|sk-[a-z0-9_-]{16,}|\bbearer\b|'
+                   rb'access[_-]?token|refresh[_-]?token|authorization\s*[:=]|'
+                   rb'(?:api[_-]?key|auth[_-]?token|client[_-]?secret)\s*["\x27]?\s*[:=]|'
+                   rb'"(?:api_key|apikey|id_token)"\s*:|eyJ[a-zA-Z0-9_-]{12,}\.[a-zA-Z0-9_-]+\.)')
+CONFIG = '/etc/thala/daemon.json'
+PROBE = '/wp14c/wp14c_probe.py'
+
+
+class Failure(Exception):
+    """Only fixed driver diagnostics belong in this exception (never raw data)."""
+
+
+def require(value, reason):
+    if not value:
+        raise Failure(reason)
+
+
+def token_hit(raw):
+    return bool(TOKEN.search(raw))
+
+
+def credential_inventory(source):
+    # Existence only. Never read bytes, fall back to HOME, or enumerate host config.
+    return {h: relative for h, relative in CREDENTIALS.items()
+            if source is None or not (source / relative).is_file()}
+
+
+def case(rows, fixture, missing, body):
+    name, needs = FIXTURES[fixture]
+    if fixture == 'F-X6a':
+        needs = () if any(h not in missing for h in ('codex', 'claude')) else ('codex', 'claude')
+    absent = [missing[h] for h in needs if h in missing]
+    row = {'fixture': fixture, 'name': name, 'result': 'DEFERRED' if absent else 'FAIL'}
+    if absent:
+        row['missing'] = absent
+        row['reason'] = 'credential source unset or required file missing'
+    else:
+        try:
+            row['details'] = body()
+            row['result'] = 'PASS'
+        except Exception as error:
+            # subprocess/JSON/OSError strings can contain credential bytes/paths.
+            row['reason'] = str(error) if isinstance(error, Failure) else type(error).__name__
+    rows.append(row)
+
+
+def overall(rows, leaked):
+    if leaked or not rows or any(row['result'] == 'FAIL' for row in rows):
+        return 'FAIL'
+    return 'DEFERRED' if any(row['result'] == 'DEFERRED' for row in rows) else 'PASS'
+
+
+class JobLimit:
+    def __init__(self):
+        self.submitted = 0
+        self.seen = set()
+
+    def reserve(self):
+        require(self.submitted < 6, 'real job submission limit exceeded')
+        self.submitted += 1
+
+    def observe(self, rows):
+        self.seen.update((r['job_id'], r['attempt']) for r in rows)
+        require(len(self.seen) <= 6, 'real job attempt limit exceeded')
+
+
+def check_image(record, source_tree):
+    labels = record['Config'].get('Labels') or {}
+    require(labels.get('thala.flavor') == 'prod', 'input is not prod')
+    require(labels.get('org.opencontainers.image.revision') == source_tree, 'image source tree mismatch')
+    require(labels.get('thala.harness-absent') == '', 'prod must contain all four harnesses')
+    require(re.fullmatch(r'sha256:[0-9a-f]{64}', record['Id']), 'invalid immutable image id')
+    require(record['Config'].get('Entrypoint') == [
+        '/usr/bin/tini', '-s', '--', '/opt/thala/bin/thala-init'], 'unexpected prod entrypoint')
+
+
+def check_discover(data, manifest, config):
+    records = data['discovered']
+    require(collections.Counter(r['harness'] for r in records) == collections.Counter(
+        ('codex', 'claude', 'agy', 'pi')), 'discover must include exactly four harnesses')
+    tables = {t['harness']: t for t in config['harness_tables']}
+    for record in records:
+        h = record['harness']
+        expected_models = config['api_profiles'][0]['models'] if h == 'pi' else tables[h]['models']
+        require(record['cli_present'] and record['version'] == manifest[h], 'discover installation/version mismatch')
+        require(record['available_models'] == expected_models, 'discover model declarations mismatch')
+        require(record['login'] == ('unknown' if h == 'agy' else 'logged_in'), 'discover login mismatch')
+        require(record['quota_readable'] is False, 'discover quota readability mismatch')
+        require(record['skill_support'] == tables[h]['skill_support'], 'discover skill support mismatch')
+    require(tables['agy']['dispatch_enabled'] is False, 'agy dispatch must remain disabled')
+    return {'discovered': records}
+
+
+def check_planning(record, require_skills):
+    job, result = record['job'], record['result']
+    launch, runtime, terminal = (record[k] for k in ('launch', 'runtime', 'terminal'))
+    selected = {'harness': job['agent_harness'], 'model': job['agent_model']}
+    require(job['stage_id'] == 'planning' and job['persona'] == 'planner'
+            and job['attempt'] == 1 and job['terminal_collected'], 'planning job not collected once')
+    require(result['outcome'] == 'completed' and result['acceptance'] == 'applied'
+            and not json.loads(result['mismatch_json'] or '[]') and record['adopted'], 'planning result not adopted')
+    require(terminal['exit_code'] == 0 and not terminal['timed_out'], 'harness exited unsuccessfully')
+    require(launch['agent_model'] == selected == terminal['observed_agent_model'], 'C5 observed model mismatch')
+    require(launch['isolation'] == runtime['isolation'] == 'uid_separated'
+            and launch['uid_gid'][0] == record['lease_uid']
+            and record['lease_uid'] not in (0, record['core_uid']), 'job lacks UID separation')
+    pinned = sorted([e['name'], e['digest']] for e in record['pinned']['entries'] if e['validation'] == 'valid')
+    require(launch['skill_list_digest'] == record['pinned']['body_digest']
+            and sorted(launch['materialized_skills']) == sorted(terminal['skills_after']) == pinned,
+            'pinned/materialized skill mismatch')
+    if require_skills:
+        used = terminal['used_skills']
+        require(pinned and terminal['skill_usage_reported'] and used
+                and all(pair in pinned for pair in used)
+                and sorted(used) == sorted(json.loads(result['used_skills_json']))
+                and all(pair[0] in record['skill_reads'] for pair in used), 'skill usage evidence incomplete')
+    return {'job': job['job_id'], 'attempt': job['attempt'], 'harness': job['agent_harness'],
+            'selected': selected['model'], 'observed': terminal['observed_agent_model']['model'],
+            'launched_unix': runtime['launched_unix'], 'isolation': launch['isolation'],
+            'skill_list_digest': launch['skill_list_digest'], 'pinned': pinned,
+            'materialized': len(launch['materialized_skills']), 'used': terminal['used_skills'],
+            'usage': record.get('usage')}
+
+
+def check_quota(events, quota, launched):
+    windows = {}
+    for event in events:
+        if event.get('type') == 'rate_limit_event':
+            for key, value in event.get('rate_limit_info', {}).get('unifiedWindows', {}).items():
+                if key in ('seven_day', 'five_hour'):
+                    windows[key] = value
+    require(set(windows) == {'seven_day', 'five_hour'}, 'real quota event lacks weekly or 5h window')
+    for kind, field in (('seven_day', 'weekly'), ('five_hour', 'five_hour')):
+        value = windows[kind]
+        used = value.get('utilization')
+        require(isinstance(used, (int, float)) and math.isfinite(used) and used >= 0,
+                'quota event utilization invalid')
+        pct = min(100, math.floor(used * 100 + .5))
+        require(quota.get(field + '_observed_unix', 0) >= launched, 'quota observation predates real job')
+        require(value.get('resetsAt') is not None
+                and quota.get(field + '_reset_unix') == int(value['resetsAt']), 'quota reset mismatch')
+        require(quota.get('weekly_remaining_pct') == 100 - pct if field == 'weekly'
+                else quota.get('five_hour_exhausted') == (pct >= 100), 'quota event/snapshot mismatch')
+    return {'windows': windows, 'snapshot': quota}
+
+
+def check_new_skill(before, after, probe):
+    old, new = before['launch'], after['launch']
+    require(old['skill_list_digest'] != new['skill_list_digest'], 'new skill digest unchanged')
+    require(len(new['materialized_skills']) == len(old['materialized_skills']) + 1
+            and all(pair in new['materialized_skills'] for pair in old['materialized_skills'])
+            and probe in [p[0] for p in new['materialized_skills']]
+            and probe in [e['name'] for e in after['pinned']['entries'] if e['validation'] == 'valid']
+            and sorted(new['materialized_skills']) == sorted(after['terminal']['skills_after']),
+            'next real job lacks exactly one additional materialized skill')
+
+
+def check_pi(data):
+    usage, trace = data['usage'], data['trace']
+    require(data['selected'] == {'harness': 'pi', 'model': 'claude-haiku-5-5'}, 'fallback did not select pi Haiku')
+    require(usage['source'] == 'api_response', 'pi usage is not API response usage')
+    totals = [0, 0, 0, 0]
+    count = 0
+    for event in data['events']:
+        message = event.get('message', {})
+        if event.get('type') != 'message_end' or message.get('role') not in ('assistant', 'toolResult'):
+            continue
+        if message.get('role') == 'toolResult' and message.get('usage') is None:
+            continue
+        raw = message.get('usage', {})
+        values = [raw.get(k) for k in ('input', 'output', 'cacheRead', 'cacheWrite')]
+        require(all(type(v) is int and v >= 0 for v in values)
+                and raw.get('totalTokens') == sum(values), 'native pi usage invalid')
+        totals = [a + b for a, b in zip(totals, values)]
+        count += 1
+    require(count and sum(totals) > 0 and totals == [usage[k] for k in (
+        'input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens')], 'pi native/store usage mismatch')
+    require(trace.get('selected') == data['selected'] and trace.get('entered_api') is True
+            and trace.get('api_budget_remaining', 0) >= trace.get('api_estimate', 0) > 0
+            and trace.get('refusal') is None and trace.get('reason') is not None
+            and trace.get('candidates') and all(k in trace for k in ('skipped',)), 'FallbackTrace incomplete')
+    # The product trace contains the authorization candidates and the decision
+    # for each skipped subscription; do not accept a naked entered_api boolean.
+    explained = {s['subscription'] for s in trace['skipped']}
+    explained.update(pair[0]['harness'] for pair in trace.get('excluded', []))
+    # With only pi authorized, an empty subscription set is the specified API
+    # lane (§7.2 D-23). In that case the config itself must prove all three
+    # subscriptions disabled; do not invent quota failures or trace entries.
+    disabled = data.get('dispatch_enabled') == {'codex': False, 'claude': False, 'agy': False, 'pi': True}
+    require({'codex', 'claude', 'agy'} <= explained or (
+        disabled and trace['candidates'] == [data['selected']] and not trace['skipped']
+        and not trace.get('excluded')), 'FallbackTrace missing subscription explanations')
+    ledger = [r for r in data['ledger'] if r['reservation_id'] == data['reservation']['reservation_id']]
+    by_kind = {k: [r for r in ledger if r['kind'] == k] for k in ('reserve', 'bind', 'usage', 'settle')}
+    require(all(len(rows) == 1 for rows in by_kind.values()), 'API budget reserve/bind/usage/settle incomplete')
+    expected = min(math.ceil(sum(totals) / 1000), by_kind['reserve'][0]['amount'])
+    require(usage['settled_units'] == by_kind['settle'][0]['amount'] == expected
+            and by_kind['usage'][0]['amount'] == math.ceil(sum(totals) / 1000), 'API settle amount mismatch')
+
+
+def emit(evidence, sensitive_paths=()):
+    raw = json.dumps(evidence, sort_keys=True)
+    if token_hit(raw.encode()) or any(p and p in raw for p in sensitive_paths):
+        evidence = {'result': 'FAIL', 'fixtures': [], 'errors': ['output disclosure suppressed']}
+    for row in evidence['fixtures']:
+        print(row['result'] + ' ' + row['fixture'] + ' ' + json.dumps(row, sort_keys=True), flush=True)
+    print('EVIDENCE ' + json.dumps(evidence, sort_keys=True), flush=True)
+    return int(evidence['result'] == 'FAIL')
+
+
+def wait_for(description, probe, timeout=120):
+    deadline = time.monotonic() + timeout
+    while True:
+        result = probe()
+        if result:
+            return result
+        require(time.monotonic() < deadline, 'timeout: ' + description)
+        time.sleep(.5)
+
+
+class Driver:
+    def __init__(self, image, root, source):
+        require(not image.startswith('-'), 'invalid image argument')
+        self.image_arg, self.root, self.source = image, root, source
+        self.work = Path(tempfile.mkdtemp(prefix='thala-wp14-'))
+        self.prefix = 'thala-wp14-' + uuid.uuid4().hex[:12]
+        self.containers, self.volumes, self.outputs = [], [], []
+        self.running, self.leaked, self.jobs = False, False, JobLimit()
+        self.scan_complete = False
+        self.env = {k: v for k, v in os.environ.items() if k in (
+            'PATH', 'DOCKER_HOST', 'DOCKER_CONTEXT', 'XDG_RUNTIME_DIR')}
+        self.env.update(HOME=str(self.work), LANG='C.UTF-8', PYTHONDONTWRITEBYTECODE='1')
+        self.host_root = self.work / 'host'
+        for name in ('config', 'creds', 'skills', 'skill-source'):
+            (self.host_root / name).mkdir(parents=True)
+        self.records, self.job_errors = {}, {}
+        self.observed_jobs, self.observed_records = [], {}
+        self.evidence = {'prod': {}, 'fixtures': [], 'errors': []}
+
+    def run(self, args, *, env=None, timeout=120, check=True):
+        try:
+            result = subprocess.run([str(a) for a in args], env=env or self.env,
+                                    capture_output=True, timeout=timeout)
+        except subprocess.TimeoutExpired as error:
+            for raw in (error.stdout, error.stderr):
+                if raw:
+                    self.outputs.append(raw)
+                    self.leaked |= token_hit(raw)
+            raise Failure('command timed out; raw output suppressed') from None
+        self.outputs.extend((result.stdout, result.stderr))
+        hit = token_hit(result.stdout) or token_hit(result.stderr)
+        self.leaked |= hit
+        require(not hit, 'output secret scan failed; raw output suppressed')
+        require(not check or result.returncode == 0, 'command failed; raw output suppressed')
+        return result
+
+    def dock(self, *args, **kwargs):
+        return self.run(['docker', *args], **kwargs)
+
+    def once(self, *args, mounts=()):
+        name = self.prefix + '-once-' + uuid.uuid4().hex[:8]
+        self.containers.append(name)
+        return self.dock('run', '--rm', '--name', name, '--network', 'none',
+                         *self.security(), '--env', 'PYTHONDONTWRITEBYTECODE=1',
+                         '--tmpfs', '/tmp:rw,exec,nosuid,nodev,mode=1777',
+                         '--mount', f'type=bind,src={self.root / "docker/tests"},dst=/wp14c,readonly',
+                         *mounts, '--entrypoint', args[0], self.image, *args[1:])
+
+    @staticmethod
+    def security():
+        return ['--read-only', '--cap-drop=ALL', '--cap-add=DAC_OVERRIDE', '--cap-add=SETUID',
+                '--cap-add=SETGID', '--cap-add=CHOWN', '--cap-add=FOWNER', '--cap-add=KILL',
+                '--security-opt=no-new-privileges', '--pids-limit', '4096']
+
+    def verify(self):
+        require(shutil.which('docker'), 'Docker executable unavailable')
+        require(not self.run(['git', '-C', self.root, 'status', '--porcelain',
+                              '--untracked-files=normal']).stdout, 'clean committed worktree required')
+        tree = self.run(['git', '-C', self.root, 'rev-parse', 'HEAD^{tree}']).stdout.decode().strip()
+        image = json.loads(self.dock('image', 'inspect', self.image_arg).stdout)[0]
+        check_image(image, tree)
+        self.image = image['Id']
+        self.evidence.update(source_tree=tree, prod={'image_id': self.image, 'labels': image['Config']['Labels']})
+        data = json.loads(self.once('python3', PROBE, 'inventory').stdout)
+        require(all(info['source_tree'] == tree and info['build_flavor'] == 'release'
+                    for info in data['build_info'].values()), 'shipping binary build identity mismatch')
+        self.manifest, self.config = data['versions'], data['config']
+        self.core_uid = self.config['core_uid'][0]
+        require(self.config['deployment'] == 'container' and not self.config['same_uid_execution_enabled'],
+                'prod config lacks UID separation')
+        self.evidence['prod']['build_info'] = data['build_info']
+        self.evidence['prod']['harness_versions'] = self.manifest
+
+    def ctl(self, *args):
+        env = dict(self.env, THALA_HOST_ROOT=str(self.host_root), THALA_CONTAINER=self.name,
+                   THALA_HOST_DISK_PATHS=str(self.work))
+        if self.source is not None:
+            env['THALA_CREDENTIAL_SOURCE'] = str(self.source)
+        return self.run(['bash', self.root / 'scripts/container/thala-ctl', *args], env=env)
+
+    def setup(self, missing):
+        self.name = self.prefix + '-runtime'
+        self.mounts = []
+        for kind in ('state', 'git', 'claim', 'releases'):
+            volume = self.prefix + '-' + kind
+            self.volumes.append(volume)
+            self.dock('volume', 'create', volume)
+            self.mounts.extend(['--mount', f'type=volume,src={volume},dst=/{kind}'])
+        for directory, target in (('config', '/etc/thala'), ('skills', '/skills'), ('creds', '/run/thala-cred-src')):
+            self.mounts.extend(['--mount', f'type=bind,src={self.host_root / directory},dst={target},readonly'])
+        self.mounts.extend(['--mount', f'type=bind,src={self.root / "docker/tests"},dst=/wp14c,readonly'])
+        self.config.update(repo_id='repo', tick_interval_ms=200, skill_scan_interval_secs=2,
+                           credential_poll_secs=2, discovery_interval_secs=600)
+        # Actual deadlines remain product configuration, not wrapper substitutions.
+        self.config['job_timeout_secs'] = dict(planner=180, builder=180, reviewer=180)
+        self.write_config()
+        self.add_skill('wp14c-baseline')
+        self.ctl('sync-skills', '--src', str(self.host_root / 'skill-source'))
+        for h in CREDENTIALS:
+            if h not in missing:
+                self.ctl('sync-creds', '--harness', h)
+        self.start()
+        self.stop()
+        self.once('python3', PROBE, 'prepare', mounts=self.mounts)
+        self.start()
+        self.cli('intake', 'open')
+
+    def write_config(self):
+        path = self.host_root / 'config/daemon.json'
+        path.write_text(json.dumps(self.config))
+        path.chmod(0o644)
+
+    def add_skill(self, name):
+        target = self.host_root / 'skill-source' / name
+        target.mkdir()
+        (target / 'SKILL.md').write_text('---\nname: ' + name + '\ndescription: WP14c tiny planning probe.\n---\n'
+                                       'Read this file. Write only the requested plan; finish with OK.\n')
+
+    def start(self):
+        self.containers.append(self.name)
+        self.dock('run', '-d', '--name', self.name, '--network', 'bridge', *self.security(),
+                  '--tmpfs', '/run/thala:rw,nosuid,nodev,mode=0755',
+                  '--tmpfs', '/tmp:rw,exec,nosuid,nodev,mode=1777',
+                  '--env', 'PYTHONDONTWRITEBYTECODE=1', '--env', 'THALA_CONFIG=' + CONFIG,
+                  *self.mounts, self.image)
+        self.running = True
+        wait_for('healthy prod daemon', lambda: self.cli('health', '--quiet', check=False).returncode == 0)
+
+    def stop(self):
+        self.dock('stop', '-t', '30', self.name)
+        self.running = False
+        self.dock('logs', self.name)
+        self.dock('rm', self.name)
+
+    def exec(self, *args, user='0', **kwargs):
+        return self.dock('exec', '--user', user, self.name, *args, **kwargs)
+
+    def cli(self, *args, **kwargs):
+        return self.exec('/opt/thala/bin/thala', '--config', CONFIG, *args,
+                         user=f'{self.core_uid}:{self.core_uid}', **kwargs)
+
+    def observe(self):
+        data = json.loads(self.exec('python3', PROBE, 'observe').stdout)
+        self.leaked |= not data['scan_clean']
+        require(not self.leaked, 'container output secret scan failed')
+        self.jobs.observe(data['jobs'])
+        self.observed_jobs = data['jobs']
+        self.observed_records.update(data['records'])
+        return data
+
+    def ensure_job(self, key, harness):
+        if key in self.job_errors:
+            raise Failure('earlier real job failed; no automatic retry')
+        if key not in self.records:
+            self.jobs.reserve()
+            # Record the attempt before submit, so an ambiguous timeout cannot resubmit.
+            self.job_errors[key] = True
+            wait_for('credential login', lambda: any(r['harness'] == harness and r['login'] == 'logged_in'
+                     for r in self.observe()['discovered']), 45)
+            self.exec('python3', PROBE, 'submit-input', key, harness)
+            self.cli('submit', '--file', '/claim/wp14c/' + key + '.json')
+            def collected():
+                observed = self.observe()
+                jobs = [j for j in observed['jobs'] if j['claim_id'] == 'wp14c-' + key]
+                require(len(jobs) <= 1, 'one-job claim budget violated')
+                if not jobs or not jobs[0]['terminal_collected']:
+                    return None
+                record = observed['records'].get(jobs[0]['job_id'] + '@1')
+                # Planner collection and plan adoption are separate durable
+                # transitions. Wait for adoption rather than failing in between.
+                if record and (record['result']['outcome'] != 'completed' or record['adopted']):
+                    return record
+                return None
+            record = wait_for('real planning collection ' + key, collected, 240)
+            require(record['job']['agent_harness'] == harness and record['job']['agent_model'] == MODEL[harness],
+                    'real job differs from authorized model')
+            # No further claim can advance: one budget unit is consumed by planning.
+            check_planning(record, require_skills=harness != 'pi')
+            self.records[key] = record
+            del self.job_errors[key]
+        return self.records[key]
+
+    def discover(self):
+        data = wait_for('four harness login discovery', lambda: (lambda d: d if len(d['discovered']) == 4
+            and all(r['login'] == ('unknown' if r['harness'] == 'agy' else 'logged_in')
+                    for r in d['discovered']) else None)(self.observe()), 45)
+        return check_discover(data, self.manifest, self.config)
+
+    def planning(self):
+        jobs, tables = [], {}
+        # Try both once even if the other harness failed; retain per-harness
+        # evidence instead of losing a successful codex job to a claude error.
+        errors = []
+        for h in ('codex', 'claude'):
+            table = next(t for t in self.config['harness_tables'] if t['harness'] == h)
+            try:
+                require(table['skill_support'] == 'materialized_directory'
+                        and table['skill_usage_reporting'] is True, 'shipping skill capability mismatch')
+                jobs.append(check_planning(self.ensure_job(h, h), True))
+                tables[h] = {k: table[k] for k in ('skill_support', 'skill_usage_reporting', 'launch_argv')}
+            except Failure as error:
+                errors.append(h + ': ' + str(error))
+        require(not errors, '; '.join(errors))
+        status = json.loads(self.cli('status', '--json').stdout)['runtime']
+        require(status['isolation'] == 'uid_separated' and status['skills'] is not None,
+                'status lacks UID-separated skill inventory')
+        require(status['skills']['list_digest'] == jobs[-1]['skill_list_digest']
+                and sorted(status['skills']['valid']) == jobs[-1]['pinned'], 'status skill list differs from pinned list')
+        require(all(any(a['agent_model']['harness'] == h and (a.get('discovery') or {}).get('login') == 'logged_in'
+                        for a in status['agents']) for h in ('codex', 'claude')), 'status lacks logged-in harnesses')
+        return {'jobs': jobs, 'shipping_tables': tables,
+                'status': {'isolation': status['isolation'], 'skills': status['skills']}}
+
+    def quota(self):
+        record = self.ensure_job('claude', 'claude')
+        return check_quota(record['events'], self.observe()['quota']['claude'], record['runtime']['launched_unix'])
+
+    def new_skill(self, missing):
+        h = next(h for h in ('codex', 'claude') if h not in missing)
+        before = self.ensure_job(h, h)
+        before_data = self.observe()
+        count = len(before_data['jobs'])
+        self.add_skill('wp14c-probe')
+        self.ctl('sync-skills', '--src', str(self.host_root / 'skill-source'))
+        def scanned():
+            data = self.observe()
+            require(len(data['jobs']) == count, 'unexpected job during periodic skill scan')
+            return data if any(e['name'] == 'wp14c-probe' and e['validation'] == 'valid'
+                               for e in data['skills'].get('entries', [])) else None
+        # No refresh, submit, ReadyJob or daemon restart between sync and this observation.
+        fresh = wait_for('periodic skill scan without job launch', scanned, 15)
+        after = self.ensure_job('probe', h)
+        require(after['launch']['skill_list_digest'] == fresh['skills']['body_digest'],
+                'next job did not pin the periodically observed snapshot')
+        check_new_skill(before, after, 'wp14c-probe')
+        return {'before': check_planning(before, True), 'after': check_planning(after, True),
+                'periodic_source': fresh['skills'].get('source')}
+
+    def remove_credential(self):
+        delivered = self.host_root / 'creds/claude/.credentials.json'
+        require(delivered.is_file(), 'claude credential was not delivered')
+        wait_for('claude logged in before removal', lambda: any(r['harness'] == 'claude' and r['login'] == 'logged_in'
+                 for r in self.observe()['discovered']), 45)
+        count = len(self.observe()['jobs'])
+        start = time.monotonic()
+        self.ctl('sync-creds', '--remove', 'claude')
+        require(not delivered.exists(), 'claude credential removal did not unlink the copy')
+        def removed():
+            data = self.observe()
+            require(len(data['jobs']) == count, 'unexpected job during credential removal')
+            record = next((r for r in data['discovered'] if r['harness'] == 'claude'), None)
+            return data if record and record['login'] != 'logged_in' and data['quota'].get(
+                'claude', {}).get('credential_ok') is False else None
+        data = wait_for('credential removal snapshot', removed, max(.1, 30 - (time.monotonic() - start)))
+        elapsed = time.monotonic() - start
+        require(elapsed <= 30, 'credential removal exceeded 30 seconds')
+        return {'elapsed_secs': round(elapsed, 3), 'quota': data['quota']['claude']}
+
+    def pi(self):
+        self.stop()
+        for table in self.config['harness_tables']:
+            table['dispatch_enabled'] = table['harness'] == 'pi'
+        self.write_config()
+        self.start()
+        record = self.ensure_job('pi', 'pi')
+        check_pi(record['pi'])
+        return {'job': check_planning(record, False), 'fallback': record['pi']['trace'],
+                'dispatch_enabled': record['pi']['dispatch_enabled'],
+                'usage': record['pi']['usage'], 'api_budget_limits': self.config['api_budget_limits']}
+
+    def close(self):
+        errors = []
+        self.scan_complete = not self.volumes
+        # Stop all writers before the final scan. docker logs is captured as well.
+        if self.running:
+            for args in (('stop', '-t', '30', self.name), ('logs', self.name)):
+                try:
+                    self.dock(*args)
+                except Exception:
+                    errors.append('stop/log capture failed')
+            self.running = False
+        if self.volumes:
+            try:
+                scanned = json.loads(self.once('python3', PROBE, 'scan', mounts=self.mounts).stdout)
+                self.leaked |= not scanned['scan_clean']
+                self.scan_complete = True
+            except Exception:
+                errors.append('final output scan incomplete')
+        # Delete delivered sources first, even if the Docker transport is gone.
+        # Each cleanup is independent: a scan hit or transport error cannot stop
+        # removal of the remaining resources. Native error strings stay private.
+        try:
+            shutil.rmtree(self.host_root / 'creds')
+        except OSError:
+            errors.append('delivered credential cleanup failed')
+        deletions = [('rm', '-f', name) for name in reversed(list(dict.fromkeys(self.containers)))]
+        deletions += [('volume', 'rm', name) for name in reversed(self.volumes)]
+        try:
+            for args in deletions:
+                try:
+                    result = subprocess.run(['docker', *args], env=self.env, capture_output=True, timeout=30)
+                    self.outputs.extend((result.stdout, result.stderr))
+                    if result.returncode and b'No such container' not in result.stderr:
+                        errors.append('owned resource cleanup failed')
+                except (OSError, subprocess.SubprocessError) as error:
+                    if isinstance(error, subprocess.TimeoutExpired):
+                        self.outputs.extend(raw for raw in (error.stdout, error.stderr) if raw)
+                    errors.append('owned resource cleanup transport failed')
+        finally:
+            self.leaked |= any(token_hit(raw) for raw in self.outputs)
+            shutil.rmtree(self.work)
+        require(not errors, '; '.join(errors))
+
+
+def host(image):
+    source_text = os.environ.get('THALA_WP14C_CRED_SOURCE')
+    driver = None
+    evidence = {'prod': {}, 'fixtures': [], 'errors': []}
+    def interrupted(signum, frame):
+        raise KeyboardInterrupt()
+    handlers = {s: signal.signal(s, interrupted) for s in (signal.SIGTERM, signal.SIGINT)}
+    try:
+        source = Path(source_text).absolute() if source_text else None
+        missing = credential_inventory(source)
+        driver = Driver(image, Path(__file__).resolve().parents[2], source)
+        evidence = driver.evidence
+        driver.verify()
+        if len(missing) != 3:
+            driver.setup(missing)
+        bodies = {'F-X4a': driver.discover, 'F-X1b': driver.planning, 'F-Q5': driver.quota,
+                  'F-X6a': lambda: driver.new_skill(missing), 'F-CRED7': driver.remove_credential,
+                  'F-B7': driver.pi}
+        for fixture in FIXTURES:
+            case(evidence['fixtures'], fixture, missing, bodies[fixture])
+    except (Exception, KeyboardInterrupt) as error:
+        evidence['errors'].append(str(error) if isinstance(error, Failure) else type(error).__name__)
+    finally:
+        # A second signal must not interrupt credential/resource removal.
+        for s in handlers:
+            signal.signal(s, signal.SIG_IGN)
+        if driver is not None:
+            try:
+                driver.close()
+                evidence['cleanup'] = 'PASS'
+            except Exception as error:
+                evidence['cleanup'] = 'FAIL'
+                evidence['errors'].append(str(error) if isinstance(error, Failure) else type(error).__name__)
+        for s, previous in handlers.items():
+            signal.signal(s, previous)
+        observed = {r['fixture'] for r in evidence['fixtures']}
+        for fixture in FIXTURES:
+            if fixture not in observed:
+                evidence['fixtures'].append({'fixture': fixture, 'name': FIXTURES[fixture][0],
+                                             'result': 'FAIL', 'reason': 'prerequisite failed; not run'})
+        require(len(evidence['fixtures']) == 6, 'fixture inventory mismatch')
+        evidence['jobs_submitted'] = driver.jobs.submitted if driver else 0
+        evidence['job_attempts_observed'] = len(driver.jobs.seen) if driver else 0
+        evidence['jobs'] = []
+        if driver:
+            for row in evidence['fixtures']:
+                row.update(image_id=evidence['prod'].get('image_id'), flavor='prod')
+            for job in driver.observed_jobs:
+                ref = job['job_id'] + '@' + str(job['attempt'])
+                record = driver.observed_records.get(ref, {})
+                evidence['jobs'].append({'job': job['job_id'], 'attempt': job['attempt'],
+                    'harness': job['agent_harness'], 'selected': job['agent_model'],
+                    'observed': record.get('terminal', {}).get('observed_agent_model'),
+                    'outcome': record.get('result', {}).get('outcome'),
+                    'failure_class': record.get('result', {}).get('failure_class'),
+                    'launched_unix': record.get('runtime', {}).get('launched_unix'), 'usage': record.get('usage')})
+            evidence['output_scan'] = 'PASS' if driver.scan_complete and not driver.leaked else 'FAIL'
+        evidence['result'] = overall(evidence['fixtures'], bool(evidence['errors']) or bool(driver and driver.leaked))
+        return emit(evidence, [source_text])
+
+
+if __name__ == '__main__':
+    if len(sys.argv) != 3 or sys.argv[1] != 'host':
+        raise SystemExit(2)
+    raise SystemExit(host(sys.argv[2]))

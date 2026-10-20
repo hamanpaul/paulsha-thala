@@ -1,0 +1,277 @@
+#!/usr/bin/env python3
+"""Container-side WP14c input preparation and read-only observation.
+
+Never run this on the host. No AI CLI is called here: all jobs enter through
+the real thala submit command. SQLite is opened mode=ro, including during setup.
+"""
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import stat
+import subprocess
+import sys
+
+import wp14c as contract
+
+FIXTURE = Path('/claim/wp14c')
+SOURCE = Path(__file__).parent
+
+
+def read_json(path):
+    path = Path(path)
+    return json.loads(path.read_text()) if path.is_file() else None
+
+
+def config():
+    return read_json(contract.CONFIG)
+
+
+def inventory():
+    builds = {}
+    for name in ('thala', 'thala-core', 'thala-daemon', 'thala-init', 'thala-installer'):
+        output = subprocess.run(['/opt/thala/bin/' + name, '--build-info'],
+                                check=True, capture_output=True)
+        contract.require(not contract.token_hit(output.stdout + output.stderr), 'build output scan failed')
+        builds[name] = json.loads(output.stdout)
+    print(json.dumps({'config': read_json('/opt/thala/daemon.default.json'), 'build_info': builds,
+                      'versions': read_json('/opt/thala/harness-versions.json')}))
+
+
+def prepare():
+    cfg = config()
+    uid, gid = cfg['core_uid']
+    FIXTURE.mkdir(mode=0o755)
+    os.chown(FIXTURE, uid, gid)
+    repo = Path(cfg['repo_dir'])
+    repo.mkdir(mode=0o755, exist_ok=True)
+    os.chown(repo, uid, gid)
+    env = {'PATH': cfg['inherited_env']['PATH'], 'HOME': str(FIXTURE),
+           'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': '/dev/null'}
+    def git(*args):
+        result = subprocess.run(['/usr/bin/git', '-C', str(repo), *args], env=env,
+                                user=uid, group=gid, extra_groups=[], capture_output=True)
+        contract.require(result.returncode == 0, 'fixture repo initialization failed')
+    git('init', '-q', '-b', 'main')
+    git('config', 'user.name', 'Thala fixture')
+    git('config', 'user.email', 'fixture@example.invalid')
+    (repo / 'input.txt').write_text('WP14c temporary planning repository\n')
+    gates = repo / '.thala/gates'
+    gates.mkdir(parents=True)
+    for name in ('unit', 'integration'):
+        gate = read_json(SOURCE / 'fixtures' / ('wp9-gate-' + name + '.json'))
+        gate.update(how_to_execute='python3 gate.py', implementation_paths=['gate.py'])
+        (gates / (name + '.json')).write_text(json.dumps(gate))
+    (repo / 'gate.py').write_text('raise SystemExit(0)\n')
+    for path in repo.rglob('*'):
+        os.chown(path, uid, gid)
+    git('add', '.')
+    git('commit', '-qm', 'WP14c temporary fixture')
+    for name in ('worktrees', 'logs'):
+        path = repo / '.git' / name
+        path.mkdir(exist_ok=True)
+        os.chown(path, uid, gid)
+
+
+def scan_files(roots):
+    """Scan all output bytes with overlap; never return a matching value/path.
+
+    Credential inputs/grants are deliberately excluded, not read for comparison.
+    Files reached by symlink are not followed. Runtime manifests, CLI sessions,
+    stdout/stderr, SQLite and its sidecars are outputs and are scanned in full.
+    """
+    clean = True
+    for root in roots:
+        for directory, dirs, files in os.walk(root, followlinks=False):
+            dirs[:] = [d for d in dirs if not (Path(directory) / d).is_symlink()]
+            for name in files:
+                path = Path(directory) / name
+                if any(path.as_posix().endswith('/' + suffix) for suffix in (
+                    '.codex/auth.json', '.claude/.credentials.json', 'pi/key', 'pi/workspace-id')):
+                    continue
+                try:
+                    if not stat.S_ISREG(path.lstat().st_mode):
+                        continue
+                    with path.open('rb') as stream:
+                        previous = b''
+                        while True:
+                            chunk = stream.read(65536)
+                            if not chunk:
+                                break
+                            clean &= not contract.token_hit(previous + chunk)
+                            previous = chunk[-1024:]
+                except FileNotFoundError:
+                    # Live scans can race deletion; final scan runs after stop.
+                    continue
+    return bool(clean)
+
+
+def scan():
+    return {'scan_clean': scan_files(('/state', '/claim'))}
+
+
+def events(path):
+    result = []
+    if path.is_file():
+        for line in path.read_text(errors='replace').splitlines():
+            try:
+                value = json.loads(line)
+                if isinstance(value, dict):
+                    result.append(value)
+            except ValueError:
+                pass
+    return result
+
+
+def skill_reads(raw_events, launch):
+    commands, reads, successes = [], {}, set()
+    for value in raw_events:
+        item = value.get('item', {})
+        if value.get('type') == 'item.completed' and item.get('type') == 'command_execution' \
+                and item.get('exit_code') == 0:
+            command = item.get('command', '')
+            if re.search(r'\b(cat|head|sed|less|more)\b', command):
+                commands.append(command)
+        for block in value.get('message', {}).get('content', []) if isinstance(
+                value.get('message', {}).get('content'), list) else []:
+            if block.get('type') == 'tool_use' and block.get('name') == 'Read':
+                reads[block['id']] = block.get('input', {}).get('file_path', '')
+            if block.get('type') == 'tool_result' and not block.get('is_error', False):
+                successes.add(block.get('tool_use_id'))
+    commands.extend(path for key, path in reads.items() if key in successes)
+    return sorted(name for name, _ in launch['materialized_skills'] if any(
+        str(Path(launch['skill_mount']) / name / 'SKILL.md') in command for command in commands))
+
+
+def native_events(raw):
+    """Only quota/usage fields escape the container; tool text never does."""
+    result = []
+    for event in raw:
+        value = event.get('payload', event)
+        if isinstance(value, dict) and value.get('type') == 'rate_limit_event':
+            windows = value.get('rate_limit_info', {}).get('unifiedWindows', {})
+            result.append({'type': 'rate_limit_event', 'rate_limit_info': {'unifiedWindows': {
+                k: {f: v[f] for f in ('utilization', 'resetsAt') if f in v}
+                for k, v in windows.items() if k in ('seven_day', 'five_hour') and isinstance(v, dict)}}})
+        if event.get('type') == 'message_end':
+            message = event.get('message', {})
+            if message.get('role') in ('assistant', 'toolResult'):
+                result.append({'type': 'message_end', 'message': {k: message[k] for k in (
+                    'role', 'model', 'responseModel', 'usage') if k in message}})
+    return result
+
+
+def observe():
+    data = scan()
+    if not data['scan_clean']:
+        return data
+    cfg = config()
+    with sqlite3.connect('file:/state/state.db?mode=ro', uri=True, timeout=5) as db:
+        db.row_factory = sqlite3.Row
+        def rows(table):
+            return [dict(r) for r in db.execute('SELECT * FROM ' + table)]
+        data.update(jobs=rows('jobs'), records={}, discovered=[], quota={}, skills={})
+        snapshots = list(db.execute('SELECT * FROM snapshots WHERE snapshot_id NOT IN '
+            '(SELECT snapshot_id FROM isolated_snapshots) ORDER BY observed_seq DESC'))
+        discoveries = {}
+        pinned = {}
+        for snapshot in snapshots:
+            body = json.loads(snapshot['body_json'])
+            if snapshot['kind'] == 'agent_capability':
+                for record in body['agent_capability'].get('discovered', []):
+                    discoveries.setdefault(record['harness'], record)
+            if snapshot['kind'] == 'quota':
+                quota = body['quota']
+                data['quota'].setdefault(quota['agent_model']['harness'], quota)
+            if snapshot['kind'] == 'skill_list':
+                skill = dict(body['skill_list'], body_digest=snapshot['body_digest'])
+                pinned.setdefault(snapshot['body_digest'], skill)
+                if not data['skills']:
+                    data['skills'] = skill
+        data['discovered'] = [discoveries[h] for h in sorted(discoveries)]
+        results, usage, leases, plans = (rows(t) for t in ('job_results', 'job_usage', 'uid_leases', 'plans'))
+        reservations, traces, ledger = (rows(t) for t in ('job_api_reservations', 'job_selection_traces', 'budget_ledger'))
+        for job in data['jobs']:
+            directory = Path(cfg['paths']['runtime_root']) / f"job-{job['job_id']}@{job['attempt']}"
+            launch = read_json(directory / 'launch.json')
+            runtime = read_json(directory / 'runtime.json')
+            terminal = read_json(directory / 'terminal.json')
+            result = next((r for r in results if (r['job_id'], r['attempt']) == (job['job_id'], job['attempt'])), None)
+            if not all((launch, runtime, terminal, result)):
+                continue
+            raw = events(directory / 'stdout.log')
+            ref = (job['job_id'], job['attempt'])
+            def matching(values):
+                return next((r for r in values if (r['job_id'], r['attempt']) == ref), None)
+            observed_usage = matching(usage)
+            record = {'job': job, 'result': {k: result[k] for k in (
+                'outcome', 'acceptance', 'mismatch_json', 'used_skills_json', 'failure_class')},
+                'launch': {k: launch[k] for k in ('agent_model', 'isolation', 'uid_gid',
+                    'materialized_skills', 'skill_list_digest')},
+                'runtime': {k: runtime[k] for k in ('isolation', 'launched_unix')},
+                'terminal': {k: terminal[k] for k in ('observed_agent_model', 'exit_code', 'timed_out',
+                    'skill_usage_reported', 'used_skills', 'skills_after')},
+                'pinned': pinned[job['skill_list_digest']], 'events': native_events(raw),
+                'core_uid': cfg['core_uid'][0], 'lease_uid': (matching(leases) or {}).get('uid'),
+                'adopted': any(p['claim_id'] == job['claim_id'] and p['adopted_decision_id'] for p in plans),
+                'usage': observed_usage, 'skill_reads': skill_reads(raw, launch)}
+            if job['agent_harness'] == 'pi':
+                trace = matching(traces)
+                record['pi'] = {'selected': launch['agent_model'], 'usage': observed_usage,
+                    'events': record['events'], 'reservation': matching(reservations),
+                    'ledger': [r for r in ledger if (r['job_id'], r['attempt']) == ref],
+                    'trace': json.loads(trace['trace_json']) if trace else {},
+                    'dispatch_enabled': {t['harness']: t['dispatch_enabled'] for t in cfg['harness_tables']}}
+            data['records'][job['job_id'] + '@' + str(job['attempt'])] = record
+    return data
+
+
+def submit_input(key, harness):
+    contract.require(key in ('codex', 'claude', 'probe', 'pi') and harness in contract.MODEL,
+                     'invalid fixture job')
+    observed = observe()
+    contract.require(observed['scan_clean'], 'output secret scan failed')
+    claim = 'wp14c-' + key
+    value = read_json(SOURCE / 'fixtures/wp9-submit.json')
+    value.update(claim=claim)
+    auth = value['authorization']
+    auth.update(allowed_agent_models=[{'harness': harness, 'model': contract.MODEL[harness]}],
+                api_fallback='allowed_after_subscriptions' if harness == 'pi' else 'forbidden',
+                retry_limit=1, independence='none', max_concurrent_jobs_global=1,
+                max_concurrent_jobs_per_subscription=1)
+    # Exactly one job unit. A successful planner settles the entire budget;
+    # a failed planner cannot retry (retry_limit=1). No builder is authorized by funds.
+    value['budget'].update(id='budget-' + claim, owner={'claim': claim}, limit=1)
+    plan = read_json(SOURCE / 'fixtures/wp9-plan.json')
+    plan.update(claim=claim, id='plan-' + claim, skill_list_digest=observed['skills']['body_digest'])
+    value['spec'].update(id='spec-' + claim, scope='temporary fixture plan only')
+    report = '' if harness == 'pi' else (
+        ' Also add skill_usage_reported=true and used_skills for wp14c-baseline, using its digest above.')
+    value['spec']['goal'] = ('Read wp14c-baseline/SKILL.md from the Skills directory above. '
+        'Write exactly this JSON to the Output file.' + report + ' Do no other work; final reply OK.\n'
+        + json.dumps(plan, separators=(',', ':')))
+    target = FIXTURE / (key + '.json')
+    target.write_text(json.dumps(value))
+    os.chown(target, *config()['core_uid'])
+    target.chmod(0o600)
+
+
+if __name__ == '__main__':
+    try:
+        action = sys.argv[1]
+        if action == 'inventory':
+            inventory()
+        elif action == 'prepare':
+            prepare()
+        elif action == 'submit-input':
+            submit_input(*sys.argv[2:])
+        elif action in ('observe', 'scan'):
+            print(json.dumps(observe() if action == 'observe' else scan(), sort_keys=True))
+        else:
+            raise contract.Failure('unknown probe action')
+    except Exception as error:
+        # Native exception text and tracebacks may contain secrets. Host prints
+        # only a fixed phase failure; the raw output never reaches the operator.
+        print('FAIL WP14c container probe ' + type(error).__name__, file=sys.stderr)
+        raise SystemExit(1)

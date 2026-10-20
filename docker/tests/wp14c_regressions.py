@@ -1,0 +1,350 @@
+#!/usr/bin/env python3
+"""WP14c host regressions: temporary synthetic inputs, no Docker/AI/credentials."""
+import contextlib
+import copy
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+import sys
+from unittest.mock import patch
+
+
+class RealHarnessTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        path = Path(__file__).with_name('wp14c.py')
+        cls.module = None
+        if path.is_file():
+            spec = importlib.util.spec_from_file_location('wp14c', path)
+            cls.module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(cls.module)
+
+    def driver(self):
+        self.assertIsNotNone(self.module, 'WP14c real harness driver is missing')
+        return self.module
+
+    def test_x4_real_four_harness_discover_evidence_missing_credentials_deferred(self):
+        m = self.driver()
+        with tempfile.TemporaryDirectory() as directory:
+            missing = m.credential_inventory(Path(directory))
+            rows = []
+            m.case(rows, 'F-X4a', missing, lambda: self.fail('must not run'))
+            self.assertEqual(rows[0]['result'], 'DEFERRED')
+            self.assertEqual(set(rows[0]['missing']),
+                             {'.codex/auth.json', '.claude/.credentials.json', 'pi/key'})
+            self.assertEqual(m.overall(rows, False), 'DEFERRED')
+
+    def test_partial_credentials_only_defer_dependent_cases(self):
+        m = self.driver()
+        rows = []
+        missing = {'codex': '.codex/auth.json', 'pi': 'pi/key'}
+        m.case(rows, 'F-X1b', missing, lambda: self.fail('must not run'))
+        m.case(rows, 'F-Q5', missing, lambda: {'job': 'claude-job'})
+        self.assertEqual([r['result'] for r in rows], ['DEFERRED', 'PASS'])
+
+    def test_executed_failure_never_becomes_deferred(self):
+        m = self.driver()
+        def fail():
+            raise OSError('private-source-path-and-content')
+        rows = []
+        m.case(rows, 'F-X1b', {}, fail)
+        self.assertEqual(rows[0]['result'], 'FAIL')
+        self.assertEqual(m.overall(rows, False), 'FAIL')
+        self.assertNotIn('private-source', json.dumps(rows))
+
+    def test_token_scan_hit_fails_and_never_echoes_content(self):
+        m = self.driver()
+        for value in ('sk-ant-synthetic-value', 'Bearer synthetic',
+                      '"access_token":"synthetic"', 'refresh_token=synthetic',
+                      'Authorization: synthetic', 'sk-proj-abcdefghijklmnop',
+                      'ANTHROPIC_AUTH_TOKEN=synthetic', 'api_key=synthetic'):
+            with self.subTest(value=value):
+                self.assertTrue(m.token_hit(value.encode()))
+                self.assertEqual(m.overall([{'result': 'PASS'}], True), 'FAIL')
+        self.assertFalse(m.token_hit(b'{"input_tokens":12,"output_tokens":2}'))
+
+    def test_job_limit_refuses_seventh_before_submission_and_counts_attempts(self):
+        m = self.driver()
+        limit = m.JobLimit()
+        for _ in range(6):
+            limit.reserve()
+        with self.assertRaises(m.Failure):
+            limit.reserve()
+        with self.assertRaises(m.Failure):
+            limit.observe([{'job_id': 'same', 'attempt': i} for i in range(1, 8)])
+
+    def test_final_output_suppresses_credential_paths_and_content(self):
+        m = self.driver()
+        output = io.StringIO()
+        evidence = {'result': 'PASS', 'fixtures': [], 'errors': [],
+                    'unexpected': '/private/credential-source secret-body'}
+        with contextlib.redirect_stdout(output):
+            status = m.emit(evidence, ['/private/credential-source'])
+        self.assertEqual(status, 1)
+        self.assertNotIn('/private/credential-source', output.getvalue())
+        self.assertNotIn('secret-body', output.getvalue())
+        self.assertEqual(output.getvalue().count('EVIDENCE '), 1)
+
+    def test_image_tree_and_prod_flavor_are_required(self):
+        m = self.driver()
+        labels = {'thala.flavor': 'prod', 'thala.source-tree': 'a' * 40,
+                  'thala.harness-absent': ''}
+        # WP14b pins org.opencontainers.image.revision, not a tag or host hash fragment.
+        labels['org.opencontainers.image.revision'] = 'a' * 40
+        image = {'Id': 'sha256:' + 'b' * 64, 'Config': {
+            'Labels': labels, 'Entrypoint': ['/usr/bin/tini', '-s', '--', '/opt/thala/bin/thala-init']}}
+        m.check_image(image, 'a' * 40)
+        for key, value in (('thala.flavor', 'ci-release'),
+                           ('org.opencontainers.image.revision', 'c' * 40),
+                           ('thala.harness-absent', 'pi')):
+            bad = copy.deepcopy(image)
+            bad['Config']['Labels'][key] = value
+            with self.assertRaises((m.Failure, AssertionError)):
+                m.check_image(bad, 'a' * 40)
+
+    def planning(self):
+        return {'job': {'job_id': 'j1', 'attempt': 1, 'stage_id': 'planning',
+                        'persona': 'planner', 'agent_harness': 'codex',
+                        'agent_model': 'gpt-6-luna', 'terminal_collected': 1},
+                'result': {'outcome': 'completed', 'acceptance': 'applied',
+                           'mismatch_json': '[]', 'used_skills_json': '[["baseline","d1"]]'},
+                'launch': {'isolation': 'uid_separated', 'uid_gid': [23100, 23100],
+                           'agent_model': {'harness': 'codex', 'model': 'gpt-6-luna'},
+                           'skill_list_digest': 'list1', 'materialized_skills': [['baseline', 'd1']]},
+                'runtime': {'isolation': 'uid_separated', 'launched_unix': 1700000000},
+                'terminal': {'exit_code': 0, 'timed_out': False,
+                             'observed_agent_model': {'harness': 'codex', 'model': 'gpt-6-luna'},
+                             'skills_after': [['baseline', 'd1']],
+                             'used_skills': [['baseline', 'd1']], 'skill_usage_reported': True},
+                'pinned': {'body_digest': 'list1', 'entries': [
+                    {'name': 'baseline', 'digest': 'd1', 'validation': 'valid'}]},
+                'skill_reads': ['baseline'], 'core_uid': 23003,
+                'lease_uid': 23100, 'adopted': True}
+
+    def test_c5_container_real_codex_claude_observed_equals_selected(self):
+        m = self.driver()
+        m.check_planning(self.planning(), require_skills=True)
+        for field, value in (('observed_agent_model', {'harness': 'codex', 'model': 'wrong'}),
+                             ('skills_after', []), ('skill_usage_reported', False)):
+            bad = self.planning()
+            bad['terminal'][field] = value
+            with self.assertRaises(m.Failure):
+                m.check_planning(bad, require_skills=True)
+        bad = self.planning()
+        bad['launch']['uid_gid'] = [23003, 23003]
+        with self.assertRaises(m.Failure):
+            m.check_planning(bad, require_skills=True)
+
+    def test_x5_real_quota_change_reflected_container_requires_both_windows(self):
+        m = self.driver()
+        events = [{'type': 'rate_limit_event', 'rate_limit_info': {'unifiedWindows': {
+            'seven_day': {'utilization': .25, 'resetsAt': 2000000000},
+            'five_hour': {'utilization': .5, 'resetsAt': 1900000000}}}}]
+        quota = {'weekly_remaining_pct': 75, 'five_hour_exhausted': False,
+                 'weekly_reset_unix': 2000000000, 'five_hour_reset_unix': 1900000000,
+                 'weekly_observed_unix': 1700000001, 'five_hour_observed_unix': 1700000001}
+        m.check_quota(events, quota, 1700000000)
+        with self.assertRaises(m.Failure):
+            m.check_quota([], quota, 1700000000)
+        bad = dict(quota, weekly_remaining_pct=100)
+        with self.assertRaises(m.Failure):
+            m.check_quota(events, bad, 1700000000)
+
+    def test_s9_6_container_new_skill_visible_real_job_requires_one_extra(self):
+        m = self.driver()
+        before = self.planning()
+        after = copy.deepcopy(before)
+        after['launch']['materialized_skills'].append(['probe', 'd2'])
+        after['pinned']['entries'].append({'name': 'probe', 'digest': 'd2', 'validation': 'valid'})
+        after['terminal']['skills_after'].append(['probe', 'd2'])
+        after['launch']['skill_list_digest'] = after['pinned']['body_digest'] = 'list2'
+        m.check_new_skill(before, after, 'probe')
+        with self.assertRaises(m.Failure):
+            m.check_new_skill(before, before, 'probe')
+
+    def test_x7_real_pi_fallback_evidence_requires_native_usage_and_settle(self):
+        m = self.driver()
+        selected = {'harness': 'pi', 'model': 'claude-haiku-5-5'}
+        data = {'selected': selected, 'usage': {
+            'source': 'api_response', 'input_tokens': 20, 'output_tokens': 5,
+            'cache_read_tokens': 0, 'cache_write_tokens': 0, 'settled_units': 1},
+            'events': [{'type': 'message_end', 'message': {'role': 'assistant',
+                'model': 'claude-haiku-5-5', 'usage': {
+                    'input': 20, 'output': 5, 'cacheRead': 0, 'cacheWrite': 0, 'totalTokens': 25}}}],
+            'trace': {'candidates': [selected], 'excluded': [], 'skipped': [
+                {'subscription': h, 'decision': 'unavailable_doctor'} for h in ('codex', 'claude', 'agy')],
+                'selected': selected, 'entered_api': True, 'api_budget_remaining': 200,
+                'api_estimate': 200, 'refusal': None, 'reason': 'missing_plan'},
+            'reservation': {'reservation_id': 'r1'},
+            'ledger': [{'kind': 'reserve', 'reservation_id': 'r1', 'amount': 200},
+                       {'kind': 'bind', 'reservation_id': 'r1', 'amount': 200},
+                       {'kind': 'usage', 'reservation_id': 'r1', 'amount': 1},
+                       {'kind': 'settle', 'reservation_id': 'r1', 'amount': 1}]}
+        m.check_pi(data)
+        configured = copy.deepcopy(data)
+        configured['dispatch_enabled'] = {'codex': False, 'claude': False, 'agy': False, 'pi': True}
+        configured['trace']['skipped'] = []
+        m.check_pi(configured)
+        configured['dispatch_enabled']['codex'] = True
+        with self.assertRaises(m.Failure):
+            m.check_pi(configured)
+        for field, value in (('events', []), ('ledger', []), ('trace', {})):
+            bad = copy.deepcopy(data)
+            bad[field] = value
+            with self.assertRaises(m.Failure):
+                m.check_pi(bad)
+
+    def test_subprocess_disclosure_is_captured_and_suppressed(self):
+        m = self.driver()
+        driver = m.Driver('prod', Path(__file__).resolve().parents[2], None)
+        try:
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+                with self.assertRaises(m.Failure):
+                    driver.run([sys.executable, '-c', 'print("sk-ant-synthetic-test-value")'])
+            self.assertEqual(output.getvalue(), '')
+            self.assertTrue(driver.leaked)
+            # A previous hit must not prevent subsequent cleanup commands.
+            self.assertEqual(driver.run([sys.executable, '-c', 'print("clean")']).returncode, 0)
+        finally:
+            driver.close()
+
+    def test_driver_environment_never_inherits_host_credentials(self):
+        m = self.driver()
+        with patch.dict('os.environ', {'ANTHROPIC_AUTH_TOKEN': 'synthetic-private',
+                        'THALA_HOST_ENV': '/synthetic/private-env',
+                        'THALA_CREDENTIAL_SOURCE': '/synthetic/wrong-source'}):
+            driver = m.Driver('prod', Path(__file__).resolve().parents[2], None)
+        try:
+            self.assertNotIn('ANTHROPIC_AUTH_TOKEN', driver.env)
+            self.assertNotIn('THALA_HOST_ENV', driver.env)
+            self.assertNotIn('THALA_CREDENTIAL_SOURCE', driver.env)
+            driver.name = driver.prefix + '-runtime'
+            with patch.object(driver, 'run') as run:
+                driver.ctl('sync-creds', '--remove', 'claude')
+            self.assertEqual(run.call_args.kwargs['env']['THALA_CONTAINER'], driver.name)
+        finally:
+            driver.close()
+
+    def test_scan_full_output_including_token_split_across_blocks(self):
+        m = self.driver()
+        import wp14c_probe
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'stdout.log').write_bytes(b'x' * 65534 + b'sk-ant-synthetic')
+            self.assertFalse(wp14c_probe.scan_files([root]))
+            (root / 'stdout.log').write_bytes(b'{"input_tokens":12}')
+            self.assertTrue(wp14c_probe.scan_files([root]))
+
+    def test_x4_discover_missing_harness_or_six_field_drift_fails(self):
+        m = self.driver()
+        names = ('codex', 'claude', 'agy', 'pi')
+        config = {'harness_tables': [{'harness': h, 'models': [] if h == 'agy' else ['m'],
+                    'skill_support': 'unknown', 'dispatch_enabled': h != 'agy'} for h in names],
+                  'api_profiles': [{'models': ['m']}]}
+        data = {'discovered': [{'harness': h, 'cli_present': True, 'version': '1.0',
+            'available_models': [] if h == 'agy' else ['m'], 'skill_support': 'unknown',
+            'login': 'unknown' if h == 'agy' else 'logged_in', 'quota_readable': False} for h in names]}
+        manifest = {h: '1.0' for h in names}
+        m.check_discover(data, manifest, config)
+        missing = copy.deepcopy(data)
+        missing['discovered'].pop()
+        with self.assertRaises(m.Failure):
+            m.check_discover(missing, manifest, config)
+        for field, value in (('version', '9.0'), ('cli_present', False), ('available_models', []),
+                             ('login', 'logged_out'), ('quota_readable', True),
+                             ('skill_support', 'unsupported')):
+            bad = copy.deepcopy(data)
+            bad['discovered'][0][field] = value
+            with self.subTest(field=field), self.assertRaises(m.Failure):
+                m.check_discover(bad, manifest, config)
+
+    def test_missing_all_credentials_emit_six_deferred_and_no_setup_or_jobs(self):
+        m = self.driver()
+        driver = m.Driver('prod', Path(__file__).resolve().parents[2], None)
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.dict('os.environ', {'THALA_WP14C_CRED_SOURCE': directory}), \
+                patch.object(m, 'Driver', return_value=driver), \
+                patch.object(driver, 'verify'), patch.object(driver, 'setup') as setup, \
+                contextlib.redirect_stdout(output):
+            status = m.host('prod')
+        self.assertEqual(status, 0)
+        setup.assert_not_called()
+        evidence = json.loads(output.getvalue().split('EVIDENCE ')[1])
+        self.assertEqual(evidence['result'], 'DEFERRED')
+        self.assertEqual(evidence['jobs_submitted'], 0)
+        self.assertEqual({r['fixture'] for r in evidence['fixtures']},
+                         {'F-X4a', 'F-X1b', 'F-Q5', 'F-CRED7', 'F-X6a', 'F-B7'})
+        self.assertTrue(all(r['result'] == 'DEFERRED' for r in evidence['fixtures']))
+        self.assertNotIn('PASS ', output.getvalue())
+
+    def test_x5_real_credential_removal_container_enforces_thirty_seconds(self):
+        m = self.driver()
+        for elapsed, passes in ((2, True), (31, False)):
+            with tempfile.TemporaryDirectory() as directory:
+                delivered = Path(directory) / 'creds/claude/.credentials.json'
+                delivered.parent.mkdir(parents=True)
+                delivered.write_text('inert fixture')
+                driver = object.__new__(m.Driver)
+                driver.host_root = Path(directory)
+                driver.observe = lambda: {'jobs': [], 'discovered': [
+                    {'harness': 'claude', 'login': 'logged_in' if delivered.exists() else 'logged_out'}],
+                    'quota': {'claude': {'credential_ok': delivered.exists()}}}
+                def ctl(*args):
+                    self.assertEqual(args, ('sync-creds', '--remove', 'claude'))
+                    delivered.unlink()
+                driver.ctl = ctl
+                with patch.object(m.time, 'monotonic', side_effect=[0, 0, elapsed, elapsed, elapsed]):
+                    if passes:
+                        self.assertEqual(driver.remove_credential()['elapsed_secs'], 2)
+                    else:
+                        with self.assertRaises(m.Failure):
+                            driver.remove_credential()
+
+    def test_generated_submits_have_one_job_budgets_and_no_retry(self):
+        self.driver()
+        import wp14c_probe as probe
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(probe, 'FIXTURE', Path(directory)), \
+                patch.object(probe, 'config', return_value={'core_uid': [os.getuid(), os.getgid()]}), \
+                patch.object(probe, 'observe', return_value={'scan_clean': True, 'skills': {'body_digest': 'd1'}}):
+            for key, harness in (('codex', 'codex'), ('claude', 'claude'), ('probe', 'codex'), ('pi', 'pi')):
+                probe.submit_input(key, harness)
+                value = json.loads((Path(directory) / (key + '.json')).read_text())
+                self.assertEqual(value['budget']['limit'], 1)
+                self.assertEqual(value['authorization']['retry_limit'], 1)
+                self.assertEqual(value['authorization']['max_concurrent_jobs_global'], 1)
+                self.assertEqual([a['harness'] for a in value['authorization']['allowed_agent_models']], [harness])
+                self.assertEqual(value['authorization']['api_fallback'],
+                                 'allowed_after_subscriptions' if harness == 'pi' else 'forbidden')
+
+    def test_no_native_tool_text_in_output_projection(self):
+        self.driver()
+        import wp14c_probe as probe
+        result = probe.native_events([{'type': 'assistant', 'message': {'content': 'private tool text'}},
+            {'type': 'message_end', 'message': {'role': 'assistant', 'content': 'private answer text',
+             'model': 'claude-haiku-5-5', 'usage': {'input': 1}}}])
+        self.assertNotIn('private', json.dumps(result))
+
+    def test_cleanup_removes_delivered_copies_when_docker_disappears(self):
+        m = self.driver()
+        driver = m.Driver('prod', Path(__file__).resolve().parents[2], None)
+        (driver.host_root / 'creds' / 'synthetic').write_text('inert fixture')
+        driver.containers.append(driver.prefix + '-gone')
+        try:
+            with patch.object(m.subprocess, 'run', side_effect=OSError('transport unavailable')):
+                with self.assertRaises(Exception):
+                    driver.close()
+            self.assertFalse(driver.work.exists(), 'delivered credential copies survived cleanup failure')
+        finally:
+            if driver.work.exists():
+                __import__('shutil').rmtree(driver.work)
+
+
+if __name__ == '__main__':
+    unittest.main()

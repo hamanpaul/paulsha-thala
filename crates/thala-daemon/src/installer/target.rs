@@ -52,44 +52,81 @@ impl CtlTarget {
         args: &[&str],
         timeout: Duration,
     ) -> Result<std::process::Output, InstallerError> {
-        let mut child = Command::new(&self.ctl)
+        let mut command = Command::new(&self.ctl);
+        command
             .args(args)
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        let mut child = command
             .spawn()
             .map_err(|error| InstallerError::Adapter(format!("thala-ctl：{error}")))?;
-        let start = std::time::Instant::now();
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| InstallerError::Adapter("thala-ctl stdout 不可用".into()))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| InstallerError::Adapter("thala-ctl stderr 不可用".into()))?;
+
+        let stdout_reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let mut s = stdout;
+            let _ = s.read_to_end(&mut buf);
+            buf
+        });
+        let stderr_reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let mut s = stderr;
+            let _ = s.read_to_end(&mut buf);
+            buf
+        });
+
+        let deadline = std::time::Instant::now() + timeout;
+        let mut child_status = None;
         loop {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    let mut stdout = Vec::new();
-                    let mut stderr = Vec::new();
-                    if let Some(mut out) = child.stdout.take() {
-                        let _ = out.read_to_end(&mut stdout);
-                    }
-                    if let Some(mut err) = child.stderr.take() {
-                        let _ = err.read_to_end(&mut stderr);
-                    }
+            if child_status.is_none() {
+                if let Some(status) = child
+                    .try_wait()
+                    .map_err(|error| InstallerError::Adapter(format!("thala-ctl：{error}")))?
+                {
+                    child_status = Some(status);
+                }
+            }
+
+            if let Some(status) = child_status {
+                if stdout_reader.is_finished() && stderr_reader.is_finished() {
+                    let stdout = stdout_reader
+                        .join()
+                        .map_err(|_| InstallerError::Adapter("stdout 讀取失敗".into()))?;
+                    let stderr = stderr_reader
+                        .join()
+                        .map_err(|_| InstallerError::Adapter("stderr 讀取失敗".into()))?;
                     return Ok(std::process::Output {
                         status,
                         stdout,
                         stderr,
                     });
                 }
-                Ok(None) => {
-                    if start.elapsed() >= timeout {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(InstallerError::Adapter("thala-ctl 查詢逾時".into()));
-                    }
-                    std::thread::sleep(Duration::from_millis(10).min(timeout));
-                }
-                Err(error) => {
+            }
+
+            if std::time::Instant::now() >= deadline {
+                if child_status.is_none() {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(InstallerError::Adapter(format!("thala-ctl：{error}")));
                 }
+                reap_descendants(&child);
+                drop(stdout_reader);
+                drop(stderr_reader);
+                return Err(InstallerError::Adapter("thala-ctl 查詢逾時".into()));
             }
+
+            std::thread::sleep(Duration::from_millis(10).min(timeout));
         }
     }
     fn help(&self, args: &[&str]) -> Result<String, InstallerError> {
@@ -288,6 +325,34 @@ impl InstallTargetPort for CtlTarget {
     fn enable_intake(&self) -> Result<(), InstallerError> {
         self.command(&["exec", "intake", "open"])?;
         Ok(())
+    }
+}
+
+fn reap_descendants(child: &std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id();
+        let _ = std::process::Command::new("/bin/kill")
+            .args(["-s", "KILL", "--", &format!("-{pid}")])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .or_else(|_| {
+                std::process::Command::new("kill")
+                    .args(["-s", "KILL", "--", &format!("-{pid}")])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+            });
+    }
+    #[cfg(windows)]
+    {
+        let pid = child.id();
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
     }
 }
 

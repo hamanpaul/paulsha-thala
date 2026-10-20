@@ -40,7 +40,7 @@ PY
     fi
     docker stop -t 60 "${THALA_CONTAINER:-thala-runtime}" >/dev/null || { echo 'FAILED 停止容器失敗'; return 4; }
   elif [[ "$running" != false ]]; then echo 'REFUSED 容器狀態未知'; return 3; fi
-  output=$(THALA_IMAGE="$image" bash "$(dirname "${BASH_SOURCE[0]}")/restore-backup.sh" "$backup" "${accept[@]}" 2>&1) || { rc=$?; echo 'REFUSED 還原未完成；保留已停止的容器'; printf '%s\n' "$output"; return "$rc"; }
+  output=$(THALA_IMAGE="$image" USER=upgrade bash "$(dirname "${BASH_SOURCE[0]}")/restore-backup.sh" "$backup" "${accept[@]}" 2>&1) || { rc=$?; echo 'REFUSED 還原未完成；保留已停止的容器'; printf '%s\n' "$output"; return "$rc"; }
   # Keep the original stopped container until the replacement is healthy.
   docker rename "$container" "$previous_container" || { echo 'FAILED 保留原容器失敗'; return 4; }
   output=$(THALA_IMAGE="$image" "$ctl" up --resume-fresh --installer-run "$run_label" --expect-volume-key "$volume_key" 2>&1) || {

@@ -18,7 +18,7 @@ thala_ctl_restore_backup() {
   # Only the state volume is mounted. No /releases/current edits and no promotion id.
   output=$(docker run --rm --network none --read-only --user thala-core \
     --mount "type=volume,src=${THALA_STATE_VOLUME:-thala-state},dst=/state" \
-    -e THALA_CONFIG=/etc/thala/daemon.json --entrypoint /opt/thala/bin/thala \
+    -e THALA_CONFIG=/etc/thala/daemon.json -e USER="${USER:-operator}" --entrypoint /opt/thala/bin/thala \
     "$THALA_IMAGE" volume restore-backup "/state/backups/$backup" "${accept[@]}" 2>&1) || rc=$?
   case "$rc" in
     0) echo 'OK 備份已還原' ;;

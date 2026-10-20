@@ -12,6 +12,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import time
 
 import wp14c as contract
 
@@ -185,7 +186,8 @@ def observe():
                 quota = body['quota']
                 data['quota'].setdefault(quota['agent_model']['harness'], quota)
             if snapshot['kind'] == 'skill_list':
-                skill = dict(body['skill_list'], body_digest=snapshot['body_digest'])
+                skill_data = body.get('skill_list', body) if isinstance(body, dict) else {}
+                skill = dict(skill_data, body_digest=snapshot['body_digest'])
                 pinned.setdefault(snapshot['body_digest'], skill)
                 if not data['skills']:
                     data['skills'] = skill
@@ -212,7 +214,7 @@ def observe():
                 'runtime': {k: runtime[k] for k in ('isolation', 'launched_unix')},
                 'terminal': {k: terminal[k] for k in ('observed_agent_model', 'exit_code', 'timed_out',
                     'skill_usage_reported', 'used_skills', 'skills_after')},
-                'pinned': pinned[job['skill_list_digest']], 'events': native_events(raw),
+                'pinned': pinned.get(job['skill_list_digest'], {}), 'events': native_events(raw),
                 'core_uid': cfg['core_uid'][0], 'lease_uid': (matching(leases) or {}).get('uid'),
                 'adopted': any(p['claim_id'] == job['claim_id'] and p['adopted_decision_id'] for p in plans),
                 'usage': observed_usage, 'skill_reads': skill_reads(raw, launch)}
@@ -227,10 +229,30 @@ def observe():
     return data
 
 
-def submit_input(key, harness):
+def wait_for_skill_digest(timeout_secs=30, poll_secs=0.2, observe_fn=None):
+    if observe_fn is None:
+        observe_fn = observe
+    deadline = time.monotonic() + timeout_secs
+    while True:
+        observed = observe_fn()
+        contract.require(observed.get('scan_clean', True), 'output secret scan failed')
+        skills = observed.get('skills')
+        if isinstance(skills, dict) and skills.get('body_digest'):
+            return skills['body_digest'], observed
+        if time.monotonic() >= deadline:
+            raise KeyError('body_digest')
+        time.sleep(poll_secs)
+
+
+def submit_input(key, harness, timeout_secs=30, observe_fn=None):
+    if isinstance(timeout_secs, str):
+        try:
+            timeout_secs = float(timeout_secs)
+        except ValueError:
+            timeout_secs = 30
     contract.require(key in ('codex', 'claude', 'probe', 'pi') and harness in contract.MODEL,
                      'invalid fixture job')
-    observed = observe()
+    body_digest, observed = wait_for_skill_digest(timeout_secs=timeout_secs, observe_fn=observe_fn)
     contract.require(observed['scan_clean'], 'output secret scan failed')
     claim = 'wp14c-' + key
     value = read_json(SOURCE / 'fixtures/wp9-submit.json')
@@ -244,7 +266,7 @@ def submit_input(key, harness):
     # a failed planner cannot retry (retry_limit=1). No builder is authorized by funds.
     value['budget'].update(id='budget-' + claim, owner={'claim': claim}, limit=1)
     plan = read_json(SOURCE / 'fixtures/wp9-plan.json')
-    plan.update(claim=claim, id='plan-' + claim, skill_list_digest=observed['skills']['body_digest'])
+    plan.update(claim=claim, id='plan-' + claim, skill_list_digest=body_digest)
     value['spec'].update(id='spec-' + claim, scope='temporary fixture plan only')
     report = '' if harness == 'pi' else (
         ' Also add skill_usage_reported=true and used_skills for wp14c-baseline, using its digest above.')
@@ -257,15 +279,19 @@ def submit_input(key, harness):
     target.chmod(0o600)
 
 
-if __name__ == '__main__':
+def main(argv=None):
+    if argv is None:
+        argv = sys.argv[1:]
     try:
-        action = sys.argv[1]
+        if not argv:
+            raise contract.Failure('missing probe action')
+        action = argv[0]
         if action == 'inventory':
             inventory()
         elif action == 'prepare':
             prepare()
         elif action == 'submit-input':
-            submit_input(*sys.argv[2:])
+            submit_input(*argv[1:])
         elif action in ('observe', 'scan'):
             print(json.dumps(observe() if action == 'observe' else scan(), sort_keys=True))
         else:
@@ -273,5 +299,14 @@ if __name__ == '__main__':
     except Exception as error:
         # Native exception text and tracebacks may contain secrets. Host prints
         # only a fixed phase failure; the raw output never reaches the operator.
-        print('FAIL WP14c container probe ' + type(error).__name__, file=sys.stderr)
+        detail = ''
+        if isinstance(error, (KeyError, IndexError)) and error.args:
+            target = str(error.args[0])
+            if not contract.token_hit(target.encode('utf-8', errors='replace')):
+                detail = ' ' + repr(target)
+        print('FAIL WP14c container probe ' + type(error).__name__ + detail, file=sys.stderr)
         raise SystemExit(1)
+
+
+if __name__ == '__main__':
+    main()

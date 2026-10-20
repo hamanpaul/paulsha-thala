@@ -508,8 +508,13 @@ class Driver:
             self.jobs.reserve()
             # Record the attempt before submit, so an ambiguous timeout cannot resubmit.
             self.job_errors[key] = True
-            wait_for('credential login', lambda: any(r['harness'] == harness and r['login'] == 'logged_in'
-                     for r in self.observe()['discovered']), 45)
+            def ready():
+                data = self.observe()
+                login_ok = any(r['harness'] == harness and r['login'] == 'logged_in'
+                               for r in data['discovered'])
+                skills_ok = bool(data.get('skills', {}).get('body_digest'))
+                return login_ok and skills_ok
+            wait_for('credential login and skill list snapshot', ready, 45)
             self.exec('python3', PROBE, 'submit-input', key, harness)
             self.cli('submit', '--file', '/claim/wp14c/' + key + '.json')
             def collected():

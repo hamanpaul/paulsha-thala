@@ -324,6 +324,106 @@ class RealHarnessTests(unittest.TestCase):
                 self.assertEqual(value['authorization']['api_fallback'],
                                  'allowed_after_subscriptions' if harness == 'pi' else 'forbidden')
 
+    def test_submit_input_waits_for_snapshot_and_succeeds_when_it_appears(self):
+        self.driver()
+        import wp14c_probe as probe
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(probe, 'FIXTURE', Path(directory)), \
+                patch.object(probe, 'config', return_value={'core_uid': [os.getuid(), os.getgid()]}), \
+                patch.object(probe, 'observe', side_effect=[
+                    {'scan_clean': True, 'skills': {}},
+                    {'scan_clean': True, 'skills': {}},
+                    {'scan_clean': True, 'skills': {'body_digest': 'd-delayed'}}
+                ]):
+            probe.submit_input('codex', 'codex', timeout_secs=2)
+            value = json.loads((Path(directory) / 'codex.json').read_text())
+            goal = value['spec']['goal']
+            self.assertIn('"skill_list_digest":"d-delayed"', goal)
+
+    def test_submit_input_raises_key_error_when_snapshot_never_appears(self):
+        self.driver()
+        import wp14c_probe as probe
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(probe, 'FIXTURE', Path(directory)), \
+                patch.object(probe, 'config', return_value={'core_uid': [os.getuid(), os.getgid()]}), \
+                patch.object(probe, 'observe', return_value={'scan_clean': True, 'skills': {}}):
+            with self.assertRaises(KeyError) as cm:
+                probe.submit_input('codex', 'codex', timeout_secs=0.01)
+            self.assertEqual(cm.exception.args[0], 'body_digest')
+
+    def test_probe_top_level_exception_diagnostics(self):
+        import wp14c_probe as probe
+
+        # 1. KeyError outputs missing key name
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit):
+            with patch.object(probe, 'submit_input', side_effect=KeyError('body_digest')):
+                probe.main(['submit-input', 'codex', 'codex'])
+        self.assertIn("FAIL WP14c container probe KeyError 'body_digest'", stderr.getvalue())
+
+        # 2. IndexError outputs index
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit):
+            with patch.object(probe, 'submit_input', side_effect=IndexError(0)):
+                probe.main(['submit-input', 'codex', 'codex'])
+        self.assertIn("FAIL WP14c container probe IndexError '0'", stderr.getvalue())
+
+        # 3. Secret token in exception is suppressed
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit):
+            with patch.object(probe, 'submit_input', side_effect=KeyError('sk-ant-secret-token')):
+                probe.main(['submit-input', 'codex', 'codex'])
+        self.assertIn("FAIL WP14c container probe KeyError", stderr.getvalue())
+        self.assertNotIn("sk-ant-", stderr.getvalue())
+
+        # 4. Non-key errors output exception type name only
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit):
+            probe.main(['unknown-action'])
+        self.assertIn("FAIL WP14c container probe Failure", stderr.getvalue())
+
+    def test_observe_skill_list_shape_and_empty_snapshot(self):
+        import sqlite3
+        import wp14c_probe as probe
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = Path(directory) / 'state.db'
+            with sqlite3.connect(db_path) as db:
+                db.execute('CREATE TABLE snapshots (snapshot_id TEXT PRIMARY KEY, kind TEXT, observed_seq INTEGER, freshness_class TEXT, body_json TEXT, body_digest TEXT)')
+                db.execute('CREATE TABLE isolated_snapshots (snapshot_id TEXT)')
+                db.execute('CREATE TABLE jobs (job_id TEXT, attempt INTEGER, claim_id TEXT, agent_harness TEXT, agent_model TEXT, terminal_collected INTEGER, skill_list_digest TEXT)')
+                db.execute('CREATE TABLE job_results (job_id TEXT, attempt INTEGER, outcome TEXT, acceptance TEXT, mismatch_json TEXT, used_skills_json TEXT, failure_class TEXT)')
+                db.execute('CREATE TABLE job_usage (job_id TEXT, attempt INTEGER, source TEXT, input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, cache_write_tokens INTEGER, settled_units INTEGER)')
+                db.execute('CREATE TABLE uid_leases (job_id TEXT, attempt INTEGER, uid INTEGER)')
+                db.execute('CREATE TABLE plans (claim_id TEXT, adopted_decision_id TEXT)')
+                db.execute('CREATE TABLE job_api_reservations (job_id TEXT, attempt INTEGER, reservation_id TEXT)')
+                db.execute('CREATE TABLE job_selection_traces (job_id TEXT, attempt INTEGER, trace_json TEXT)')
+                db.execute('CREATE TABLE budget_ledger (job_id TEXT, attempt INTEGER, kind TEXT, reservation_id TEXT, amount INTEGER)')
+
+            real_connect = sqlite3.connect
+            with patch.object(probe, 'scan', return_value={'scan_clean': True}), \
+                    patch.object(probe, 'config', return_value={'paths': {'runtime_root': directory}, 'core_uid': [1000, 1000], 'harness_tables': []}), \
+                    patch.object(probe.sqlite3, 'connect', side_effect=lambda *a, **kw: real_connect(db_path)):
+                # Case 1: No skill_list snapshot
+                obs1 = probe.observe()
+                self.assertEqual(obs1['skills'], {})
+
+                # Case 2: skill_list snapshot with nested skill_list field
+                with sqlite3.connect(db_path) as db:
+                    db.execute("INSERT INTO snapshots VALUES ('s1', 'skill_list', 1, 'correctness', ?, 'd-nested')",
+                               (json.dumps({'skill_list': {'entries': [{'name': 'sk1'}], 'scanned_seq': 1}}),))
+                obs2 = probe.observe()
+                self.assertEqual(obs2['skills']['body_digest'], 'd-nested')
+                self.assertEqual(obs2['skills']['entries'], [{'name': 'sk1'}])
+
+                # Case 3: skill_list snapshot with direct entries field
+                with sqlite3.connect(db_path) as db:
+                    db.execute("DELETE FROM snapshots")
+                    db.execute("INSERT INTO snapshots VALUES ('s2', 'skill_list', 2, 'correctness', ?, 'd-direct')",
+                               (json.dumps({'entries': [{'name': 'sk2'}], 'scanned_seq': 2}),))
+                obs3 = probe.observe()
+                self.assertEqual(obs3['skills']['body_digest'], 'd-direct')
+                self.assertEqual(obs3['skills']['entries'], [{'name': 'sk2'}])
+
     def test_no_native_tool_text_in_output_projection(self):
         self.driver()
         import wp14c_probe as probe

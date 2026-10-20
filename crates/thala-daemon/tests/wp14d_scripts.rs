@@ -66,7 +66,8 @@ elif args[0]=='up':
 elif args[:4]==['exec','drain','--reason','upgrade']: pass
 elif args[:3]==['exec','doctor','--strict']:
     if os.environ.get('FAIL')=='doctor': print('FAILED strict'); sys.exit(3)
-elif args[:3]==['exec','drain','--reopen']: pass
+elif args[:3]==['exec','drain','--reopen']:
+    if os.environ.get('FAIL')=='reopen': print('FAILED reopen'); sys.exit(4)
 else: print('unexpected ctl '+str(args)); sys.exit(9)
 print('OK inner')
 "#;
@@ -144,12 +145,37 @@ fn s17c_9_j8_rollback_preflight_or_missing_label_never_removes_container() {
     }
 }
 #[test]
-fn s17c_9_j8_rollback_strict_failure_keeps_gate_closed() {
+fn s17c_9_j8_rollback_strict_failure_keeps_gate_closed_and_preserves_original_container() {
     let (root, out) = rollback("doctor", "rb-j8");
     assert!(!out.status.success());
     let calls = fs::read_to_string(root.path().join("calls")).unwrap();
     assert!(calls.contains("ctl exec doctor --strict"), "{calls}");
     assert!(!calls.contains("--reopen"));
+    assert!(calls.contains("docker stop"));
+    assert!(!calls.contains("docker rm thala-runtime-rollback-previous"));
+    let prev = root.path().join("thala-runtime-rollback-previous");
+    assert!(
+        prev.exists(),
+        "rollback-previous container must be preserved"
+    );
+    assert_eq!(fs::read_to_string(&prev).unwrap(), "original");
+    assert!(combined(&out).contains("rollback-previous"));
+}
+#[test]
+fn s17c_9_j8_rollback_reopen_failure_stops_replacement_and_preserves_original_container() {
+    let (root, out) = rollback("reopen", "rb-j8");
+    assert!(!out.status.success());
+    let calls = fs::read_to_string(root.path().join("calls")).unwrap();
+    assert!(calls.contains("ctl exec drain --reopen"), "{calls}");
+    assert!(calls.contains("docker stop"));
+    assert!(!calls.contains("docker rm thala-runtime-rollback-previous"));
+    let prev = root.path().join("thala-runtime-rollback-previous");
+    assert!(
+        prev.exists(),
+        "rollback-previous container must be preserved"
+    );
+    assert_eq!(fs::read_to_string(&prev).unwrap(), "original");
+    assert!(combined(&out).contains("rollback-previous"));
 }
 #[test]
 fn c9_j11_replace_has_one_truthful_conclusion_for_each_action() {

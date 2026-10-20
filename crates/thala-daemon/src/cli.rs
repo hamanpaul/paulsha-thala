@@ -5,6 +5,8 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
+
 use crate::config::{load_config, DaemonConfig};
 use clap::{Args, Parser, Subcommand};
 use rusqlite::OptionalExtension;
@@ -365,23 +367,31 @@ fn handle_command(
             let claim = claim.map(ClaimId::from);
             let status = status_view(config, claim.as_ref())?;
             if runtime {
-                let core = crate::envelope_io::read_runtime_document(
-                    &Path::new(&config.paths.state_dir).join("core-runtime.json"),
+                let core_path = Path::new(&config.paths.state_dir).join("core-runtime.json");
+                let core = crate::envelope_io::read_limited_nofollow(
+                    &core_path,
+                    crate::envelope_io::MAX_ENVELOPE_BYTES,
                 )
                 .ok()
-                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+                .and_then(|bytes| serde_json::from_slice::<CoreRuntimeDocument>(&bytes).ok());
                 if output.text {
                     return Ok(format!(
                         "{}\nCore：{}\ngates：{}\nrelease：{}",
                         render_status_text(&status),
-                        core.map_or_else(|| "未知".to_owned(), |v| v.to_string()),
+                        core.as_ref().map_or_else(
+                            || "未知".to_owned(),
+                            |v| serde_json::to_string(v).unwrap_or_else(|_| "未知".to_owned())
+                        ),
                         json_output(&status.runtime.gates)?,
                         json_output(&status.runtime.release)?
                     ));
                 }
                 let mut view =
                     serde_json::to_value(&status.runtime).map_err(|_| CliError::Store)?;
-                view["core"] = core.unwrap_or(serde_json::Value::Null);
+                view["core"] = core
+                    .as_ref()
+                    .and_then(|c| serde_json::to_value(c).ok())
+                    .unwrap_or(serde_json::Value::Null);
                 return json_output(&view);
             }
             if output.text {
@@ -931,6 +941,20 @@ fn render_inspect_text(view: &thala_domain::projection::InspectView) -> String {
     }
     lines.extend(status_budget_lines(None, trace.as_ref()));
     lines.join("\n")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CoreRuntimeDocument {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    build: Option<thala_domain::ids::BuildId>,
+    pid: u32,
+    process_start_time: u64,
+    nonce: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    runtime_instance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    process_group_id: Option<u64>,
 }
 
 fn status_view(config: &DaemonConfig, claim: Option<&ClaimId>) -> Result<StatusView, CliError> {

@@ -51,9 +51,21 @@ PY
     docker rename "$previous_container" "$container" || { echo '原容器名稱還原失敗；請檢查 rollback-previous 容器'; return 4; }
     return "$rc"
   }
+  output=$("$ctl" exec doctor --strict 2>&1) || {
+    rc=$?
+    docker stop -t 60 "$container" >/dev/null 2>&1 || true
+    echo "FAILED 舊 image doctor 檢查未通過；已停止替換容器，原容器保留為 $previous_container（可重試，或以 docker rm -f $container && docker rename $previous_container $container 復原）"
+    printf '%s\n' "$output"
+    return "$rc"
+  }
+  output=$("$ctl" exec drain --reopen 2>&1) || {
+    rc=$?
+    docker stop -t 60 "$container" >/dev/null 2>&1 || true
+    echo "FAILED 舊 image 尚未通過重開檢查；已停止替換容器，原容器保留為 $previous_container（可重試，或以 docker rm -f $container && docker rename $previous_container $container 復原）"
+    printf '%s\n' "$output"
+    return "$rc"
+  }
   docker rm "$previous_container" >/dev/null || { echo 'FAILED 清除已停止原容器失敗'; return 4; }
-  output=$("$ctl" exec doctor --strict 2>&1) || { rc=$?; echo 'FAILED 舊 image doctor 檢查未通過；閘門保持關閉'; printf '%s\n' "$output"; return "$rc"; }
-  output=$("$ctl" exec drain --reopen 2>&1) || { rc=$?; echo 'FAILED 舊 image 尚未通過重開檢查'; printf '%s\n' "$output"; return "$rc"; }
   if [[ "$force" == true ]]; then echo "OK image=$image；--force 以 C8-C 語意處理執行中 job"; else echo "OK image=$image"; fi
   printf '%s\n' "$output"
 }

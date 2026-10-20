@@ -514,7 +514,8 @@ impl Engine<'_> {
                             }
                             // Include query time in the deadline; a late success is still
                             // a timeout, and no sleep or further poll follows expiry.
-                            let ready = self.target.smoke_done(&progress)?;
+                            let remaining = deadline.saturating_sub((self.now)());
+                            let ready = self.target.smoke_done_timeout(&progress, remaining)?;
                             let now = (self.now)();
                             if now > deadline {
                                 break;
@@ -864,9 +865,9 @@ fn dispatch_with_target(
 
 #[cfg(feature = "test-support")]
 #[path = "target.rs"]
-mod target;
+pub(super) mod target;
 #[cfg(feature = "test-support")]
-use target::CtlTarget;
+pub(super) use target::CtlTarget;
 #[cfg(feature = "test-support")]
 pub fn run_fake_legacy(arguments: Vec<OsString>, current_dir: PathBuf, executable: PathBuf) -> u8 {
     super::fixture::run(arguments, current_dir, executable)

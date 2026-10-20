@@ -147,6 +147,64 @@ fn s17c_9_j8_runtime_status_flag_exposes_runtime_and_release() {
     assert!(value.get("gates").is_some() && value.get("release").is_some());
 }
 #[test]
+fn s17c_9_j8_runtime_status_rejects_symlink_and_untrusted_fields_without_leaking() {
+    let f = Fixture::new();
+    fs::write(
+        Path::new(&f.config.paths.state_dir).join("daemon-ready.json"),
+        r#"{"runtime_instance_id":"wp14d-runtime","isolation":"same_uid_opt_in"}"#,
+    )
+    .unwrap();
+    // 1. External sensitive JSON target outside state dir
+    let sensitive_dir = tempfile::tempdir().unwrap();
+    let sensitive_file = sensitive_dir.path().join("external_secret.json");
+    fs::write(
+        &sensitive_file,
+        r#"{"secret_token":"SUPER_SECRET_LEAK_TOKEN_12345","admin":true}"#,
+    )
+    .unwrap();
+
+    let core_runtime_path = Path::new(&f.config.paths.state_dir).join("core-runtime.json");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&sensitive_file, &core_runtime_path).unwrap();
+
+        // JSON mode must refuse to follow symlink and not leak contents
+        let out = f.cli(&["status", "--runtime"]);
+        assert!(out.status.success(), "{out:?}");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !text.contains("SUPER_SECRET_LEAK_TOKEN_12345"),
+            "must not leak secret: {text}"
+        );
+        let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(value["core"], serde_json::Value::Null);
+
+        // Text mode must also refuse to follow symlink and not leak contents
+        let out_text = f.cli(&["status", "--runtime", "--text"]);
+        assert!(out_text.status.success(), "{out_text:?}");
+        let text_content = String::from_utf8_lossy(&out_text.stdout);
+        assert!(
+            !text_content.contains("SUPER_SECRET_LEAK_TOKEN_12345"),
+            "text mode must not leak: {text_content}"
+        );
+        assert!(text_content.contains("Core：未知"), "{text_content}");
+
+        fs::remove_file(&core_runtime_path).unwrap();
+    }
+
+    // 2. Regular file with untrusted extra fields must also be rejected by strict schema
+    fs::write(&core_runtime_path, r#"{"pid":4321,"process_start_time":1234,"nonce":"wp14d-core","secret_field":"UNTRUSTED_INJECTED"}"#).unwrap();
+    let out = f.cli(&["status", "--runtime"]);
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !text.contains("UNTRUSTED_INJECTED"),
+        "must not leak untrusted field: {text}"
+    );
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(value["core"], serde_json::Value::Null);
+}
+#[test]
 fn s17c_9_j9_release_help_describes_implemented_commands() {
     let out = Command::new(env!("CARGO_BIN_EXE_thala"))
         .args(["release", "--help"])

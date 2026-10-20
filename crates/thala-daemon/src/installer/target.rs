@@ -1,13 +1,14 @@
 //! Host `thala-ctl` mapping for install, health, doctor, and the fixed smoke claim.
 use super::*;
+use std::io::Read;
 use std::process::Command;
 
-pub(super) struct CtlTarget {
+pub(crate) struct CtlTarget {
     ctl: PathBuf,
     state: PathBuf,
 }
 impl CtlTarget {
-    pub(super) fn from_environment(
+    pub(crate) fn from_environment(
         state: &Path,
         environment: &BTreeMap<String, String>,
     ) -> Result<Self, InstallerError> {
@@ -46,6 +47,51 @@ impl CtlTarget {
             .output()
             .map_err(|error| InstallerError::Adapter(format!("thala-ctl：{error}")))
     }
+    fn spawn_timeout(
+        &self,
+        args: &[&str],
+        timeout: Duration,
+    ) -> Result<std::process::Output, InstallerError> {
+        let mut child = Command::new(&self.ctl)
+            .args(args)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|error| InstallerError::Adapter(format!("thala-ctl：{error}")))?;
+        let start = std::time::Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    let mut stdout = Vec::new();
+                    let mut stderr = Vec::new();
+                    if let Some(mut out) = child.stdout.take() {
+                        let _ = out.read_to_end(&mut stdout);
+                    }
+                    if let Some(mut err) = child.stderr.take() {
+                        let _ = err.read_to_end(&mut stderr);
+                    }
+                    return Ok(std::process::Output {
+                        status,
+                        stdout,
+                        stderr,
+                    });
+                }
+                Ok(None) => {
+                    if start.elapsed() >= timeout {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(InstallerError::Adapter("thala-ctl 查詢逾時".into()));
+                    }
+                    std::thread::sleep(Duration::from_millis(10).min(timeout));
+                }
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(InstallerError::Adapter(format!("thala-ctl：{error}")));
+                }
+            }
+        }
+    }
     fn help(&self, args: &[&str]) -> Result<String, InstallerError> {
         let output = self.spawn(args)?;
         if !output.status.success() {
@@ -72,12 +118,31 @@ impl CtlTarget {
         }
         String::from_utf8(output.stdout).map_err(|error| InstallerError::Adapter(error.to_string()))
     }
+    fn command_timeout(&self, args: &[&str], timeout: Duration) -> Result<String, InstallerError> {
+        let output = self.spawn_timeout(args, timeout)?;
+        if !output.status.success() {
+            return Err(InstallerError::Adapter(format!(
+                "thala-ctl {}：退出 {:?}；{}",
+                args.first().copied().unwrap_or(""),
+                output.status.code(),
+                String::from_utf8_lossy(&output.stderr)
+            )));
+        }
+        String::from_utf8(output.stdout).map_err(|error| InstallerError::Adapter(error.to_string()))
+    }
     fn claims(&self) -> Result<Vec<ClaimClosure>, InstallerError> {
         let output = self.command(&["exec", "admin", "claims"])?;
+        Self::parse_claims(&output)
+    }
+    fn claims_timeout(&self, timeout: Duration) -> Result<Vec<ClaimClosure>, InstallerError> {
+        let output = self.command_timeout(&["exec", "admin", "claims"], timeout)?;
+        Self::parse_claims(&output)
+    }
+    fn parse_claims(output: &str) -> Result<Vec<ClaimClosure>, InstallerError> {
         let json = output
             .find('[')
             .map(|index| &output[index..])
-            .unwrap_or(output.as_str());
+            .unwrap_or(output);
         let rows: Vec<serde_json::Value> = serde_json::from_str(json)
             .map_err(|error| InstallerError::Adapter(error.to_string()))?;
         let mut seen = std::collections::BTreeSet::new();
@@ -198,11 +263,18 @@ impl InstallTargetPort for CtlTarget {
         Ok(())
     }
     fn smoke_done(&self, progress: &InstallProgressRecord) -> Result<bool, InstallerError> {
+        self.smoke_done_timeout(progress, Duration::from_secs(1800))
+    }
+    fn smoke_done_timeout(
+        &self,
+        progress: &InstallProgressRecord,
+        timeout: Duration,
+    ) -> Result<bool, InstallerError> {
         let id = progress
             .smoke_claim
             .as_ref()
             .ok_or_else(|| InstallerError::Adapter("smoke claim id 未設定".into()))?;
-        let claims = self.claims()?;
+        let claims = self.claims_timeout(timeout)?;
         if claims
             .iter()
             .any(|claim| claim.id == id.as_ref() && claim.closure.as_deref() == Some("reject"))
@@ -266,5 +338,37 @@ mod tests {
             set(text);
             assert!(target.claims().is_err(), "invalid authority {text}");
         }
+    }
+
+    #[test]
+    fn c9_ctl_target_smoke_query_timeout_terminates_subprocess() {
+        let root = tempfile::tempdir().unwrap();
+        let ctl = root.path().join("ctl");
+        std::fs::write(&ctl, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&ctl, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let target = CtlTarget {
+            ctl,
+            state: root.path().into(),
+        };
+        let progress = InstallProgressRecord {
+            installer_run_label: "run".into(),
+            container_started: true,
+            volume_set_key: None,
+            repo_seeded: true,
+            healthy: true,
+            smoke_claim: Some(ClaimId::from("smoke-fixed")),
+            smoke_submitted: true,
+            smoke_done: false,
+        };
+        let start = std::time::Instant::now();
+        let result = target.smoke_done_timeout(&progress, Duration::from_millis(50));
+        let elapsed = start.elapsed();
+        assert!(result.is_err());
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "query must not block indefinitely: {elapsed:?}"
+        );
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("逾時"), "{err}");
     }
 }

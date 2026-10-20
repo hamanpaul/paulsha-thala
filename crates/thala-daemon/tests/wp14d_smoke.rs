@@ -119,4 +119,113 @@ mod installer {
             assert!(journal.install_progress.unwrap().smoke_submitted);
         }
     }
+    struct TimeoutTarget<'a> {
+        inner: &'a host::CtlTarget,
+        query_timeout: Duration,
+    }
+    impl InstallTargetPort for TimeoutTarget<'_> {
+        fn install(&self, p: &InstallProgressRecord) -> Result<VolumeSetKey, InstallerError> {
+            self.inner.install(p)
+        }
+        fn seed_repo(&self) -> Result<(), InstallerError> {
+            self.inner.seed_repo()
+        }
+        fn initialize_clean_state(&self) -> Result<(), InstallerError> {
+            self.inner.initialize_clean_state()
+        }
+        fn doctor_clean(&self) -> Result<bool, InstallerError> {
+            self.inner.doctor_clean()
+        }
+        fn health(&self) -> Result<bool, InstallerError> {
+            self.inner.health()
+        }
+        fn submit_smoke(&self, p: &InstallProgressRecord) -> Result<(), InstallerError> {
+            self.inner.submit_smoke(p)
+        }
+        fn smoke_done(&self, p: &InstallProgressRecord) -> Result<bool, InstallerError> {
+            self.inner.smoke_done(p)
+        }
+        fn smoke_done_timeout(
+            &self,
+            p: &InstallProgressRecord,
+            remaining: Duration,
+        ) -> Result<bool, InstallerError> {
+            self.inner
+                .smoke_done_timeout(p, remaining.min(self.query_timeout))
+        }
+        fn enable_intake(&self) -> Result<(), InstallerError> {
+            self.inner.enable_intake()
+        }
+    }
+
+    #[test]
+    fn c9_j11_smoke_unresponsive_query_terminates_and_records_smoke_failed() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy_root = root.path().join("legacy");
+        fixture_init(&legacy_root).unwrap();
+        let legacy = FixtureLegacy::open(&legacy_root).unwrap();
+        let ctl = root.path().join("ctl");
+        std::fs::write(
+            &ctl,
+            "#!/bin/sh\nif [ \"$1\" = \"exec\" ] && [ \"$2\" = \"submit\" ]; then exit 0; fi\nexec sleep 30\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&ctl, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
+        let state = root.path().join("installer");
+        let raw_target = host::CtlTarget::from_environment(
+            &state,
+            &[("THALA_CTL".to_string(), ctl.to_str().unwrap().to_string())]
+                .into_iter()
+                .collect(),
+        )
+        .unwrap();
+        let target = TimeoutTarget {
+            inner: &raw_target,
+            query_timeout: Duration::from_millis(50),
+        };
+        let mut diagnostic = Vec::new();
+        CLOCK.set(Duration::ZERO);
+        let mut engine = Engine {
+            state: state.clone(),
+            legacy_identity: fixture::rooted::Root::open(&legacy_root)
+                .unwrap()
+                .identity(&legacy_root)
+                .unwrap(),
+            legacy_root,
+            legacy: &legacy,
+            target: &target,
+            sleep,
+            now,
+            kill_seq: None,
+            kill_point: None,
+            out: Box::new(&mut diagnostic),
+        };
+        let mut run = fresh_run();
+        run.step = InstallerStepKind::ProductionSmoke;
+        run.target = Some(engine.legacy_identity.clone());
+        run.install_progress = Some(InstallProgressRecord {
+            installer_run_label: "wp14d".into(),
+            volume_set_key: Some(VolumeSetKey("wp14d".into())),
+            container_started: true,
+            repo_seeded: true,
+            healthy: true,
+            smoke_claim: Some(ClaimId("smoke-wp14d".into())),
+            smoke_submitted: false,
+            smoke_done: false,
+        });
+        let stopped = engine.drive(run).unwrap();
+        drop(engine);
+        let diagnostic = String::from_utf8(diagnostic).unwrap();
+        assert!(diagnostic.contains("Thala smoke"), "{diagnostic}");
+        assert_eq!(stopped.stopped, Some(InstallerStopReason::SmokeFailed));
+        let progress = stopped.install_progress.unwrap();
+        assert!(
+            progress.smoke_submitted,
+            "smoke submission must be preserved"
+        );
+        assert!(!progress.smoke_done);
+        let journal: InstallerRunRecord = read_json(&state.join("journal.json")).unwrap();
+        assert!(journal.install_progress.unwrap().smoke_submitted);
+    }
 }

@@ -338,6 +338,8 @@ def check_gate_preparation(case, preparation):
         assert (preparation['stage'], preparation['persona']) == ('unit-gate', 'reviewer'), preparation
         assert preparation['acceptance_mapping'] == {'AC-1': {'stage': 'unit-gate'}}, preparation
         assert preparation.get('retry_limit', 2) == 2, preparation
+    else:
+        assert preparation.get('retry_limit', 1) == 1, preparation
     assert preparation['expected_build'] is None or case == 'F-CT7', preparation
 
 

@@ -974,6 +974,21 @@ class ProdRerunRound8Tests(unittest.TestCase):
             with self.subTest(changes=changes), self.assertRaises(AssertionError):
                 wp14b_cases.check_gate_preparation('F-C8C1', dict(preparation, **changes))
 
+    def test_non_c8c1_gate_preparation_keeps_the_default_retry_limit(self):
+        import wp14b_cases
+        self.assertTrue(hasattr(wp14b_cases, 'check_gate_preparation'), 'preparation oracle missing')
+        for case in ('F-C8B1', 'F-C8C2', 'F-CT1', 'F-CT7'):
+            preparation = dict(stage='unit-gate', persona='reviewer', expected_build=None,
+                               acceptance_mapping={'AC-1': {'stage': 'unit-gate'}}, retry_limit=1)
+            with self.subTest(case=case):
+                wp14b_cases.check_gate_preparation(case, preparation)
+                with self.assertRaises(AssertionError):
+                    wp14b_cases.check_gate_preparation(case, dict(preparation, retry_limit=2))
+
+        rust_source = (pathlib.Path(__file__).resolve().parents[2] /
+                       'crates/thala-daemon/tests/wp14b.rs').read_text()
+        self.assertIn('"retry_limit": stored.authorization.retry_limit', rust_source)
+
     def test_configuration_repo_matches_fixture_claim_repo(self):
         import wp14b_cases
         cfg = wp14b_cases.configuration({}, 'F-C8C1')

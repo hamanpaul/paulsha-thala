@@ -207,13 +207,18 @@ fn x0_prod_c8c1_confirmed_absent_gate_is_retried_as_same_job() {
             .merge_queue
             .current_tip;
         // Round-trip through the store writer the preparation uses, then reload.
-        let mut facts = thala_testkit::builders::persist_claim_facts_for_test(&gate_input_facts(
+        let mut facts = gate_input_facts(
             head,
             "check.py".into(),
             "runner=worktree-exec\npackage=fixture_pkg".into(),
             retry_stage,
-        ))
-        .unwrap();
+        );
+        if retry_stage {
+            // This pure Core fixture represents F-C8C1. Ordinary prepared gates
+            // retain retry_limit=1; the container driver uses wp14b_c8c1.rs.
+            facts.authorization.retry_limit = 2;
+        }
+        let mut facts = thala_testkit::builders::persist_claim_facts_for_test(&facts).unwrap();
         let job = facts.jobs.iter_mut().next().unwrap();
         if pin_expected_build {
             job.input.expected_build = Some(thala_domain::ids::BuildId(
@@ -384,6 +389,7 @@ fn prepare_gate_input(
             "job": stored.jobs[0].r#ref,
             "expected_build": stored.jobs[0].input.expected_build,
             "acceptance_mapping": stored.plan.as_ref().unwrap().acceptance_mapping,
+            "retry_limit": stored.authorization.retry_limit,
             "keep_stage": std::env::var("THALA_WP14B_KEEP_STAGE").ok(),
             "retry_stage": std::env::var("THALA_WP14B_RETRY_STAGE").ok(),
         })
@@ -425,7 +431,7 @@ fn gate_input_facts(
         plan::{GatePin, StageInput, StageOutput},
     };
     let mut facts = thala_testkit::builders::ClaimFactsBuilder::new("wp14b").build();
-    facts.authorization.retry_limit = 2;
+    facts.authorization.retry_limit = 1;
     // This discovery only satisfies the generic input builder in its scratch
     // database. The actual job below is local_gate, needs no harness or login,
     // and no logged-in fact is created.
@@ -529,10 +535,10 @@ fn wp14b_inspect_live_runtime() {
 }
 
 /// F-C8B1/F-C8C1 r7: use the real Core, not FactsGit, after the input preparation.
-/// The first tick must preserve the live gate; after a confirmed crash the mapped
-/// stage must be re-derived. No daemon, monitor socket, root, or harness is needed.
+/// The first tick preserves the live gate; confirmed crashes are collected under the
+/// ordinary retry limit. C8C1's retry limit is exercised by its dedicated fixture.
 #[test]
-fn x0_prod_r7_real_core_keeps_gate_current_and_retries_confirmed_crash() {
+fn x0_prod_r7_real_core_keeps_gate_current_and_collects_confirmed_crash() {
     use std::{
         fs, thread,
         time::{Duration, Instant},
@@ -663,52 +669,14 @@ fn x0_prod_r7_real_core_keeps_gate_current_and_retries_confirmed_crash() {
             ("completed".into(), None, "applied".into(), Some(0))
         };
         assert_eq!(result, expected, "{}", core.stderr_diagnostics());
-        if retry_stage {
-            // The real Core collects the missing terminal as ProcessCrash and
-            // dispatches attempt 2 of this same job under a new generation.
-            loop {
-                let count: u32 = connection
-                    .query_row(
-                        "SELECT count(*) FROM jobs WHERE job_id=?1 AND attempt=2",
-                        [job.r#ref.job.as_ref()],
-                        |row| row.get(0),
-                    )
-                    .unwrap();
-                if count == 1 {
-                    break;
-                }
-                assert!(
-                    Instant::now() < deadline,
-                    "Core did not derive attempt 2: {}\nFACTS {:#?}\nVIEWS {:?}",
-                    core.stderr_diagnostics(),
-                    thala_store::facts::load_claim_facts_with_runtime(
-                        &connection,
-                        &job.claim,
-                        "r7-old-instance",
-                        0
-                    )
-                    .unwrap(),
-                    connection
-                        .prepare("SELECT * FROM derived_views")
-                        .unwrap()
-                        .query_map([], |row| row.get::<_, String>(2))
-                        .unwrap()
-                        .collect::<Result<Vec<_>, _>>()
-                        .unwrap()
-                );
-                thread::sleep(Duration::from_millis(20));
-            }
-        }
-        if retry_stage {
-            let generation: u32 = connection
-                .query_row(
-                    "SELECT generation FROM jobs WHERE job_id=?1 AND attempt=2",
-                    [job.r#ref.job.as_ref()],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert_eq!(generation, job.generation + 1);
-        }
+        let attempts: u32 = connection
+            .query_row(
+                "SELECT count(*) FROM jobs WHERE job_id=?1",
+                [job.r#ref.job.as_ref()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(attempts, 1, "ordinary WP14b gates use retry_limit=1");
         core.request_stop().unwrap();
         core.wait().unwrap();
     }

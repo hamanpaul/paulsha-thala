@@ -109,7 +109,7 @@ fn s17c_1_versions_env_pins_requested_toolchain_and_harness_versions() {
         ),
         ("CODEX_VERSION", "0.162.1"),
         ("CLAUDE_VERSION", "2.1.300"),
-        ("AGY_VERSION", "1.4.2"),
+        ("AGY_VERSION", "1.4.3"),
         ("PI_VERSION", "1.3.0"),
         ("GH_VERSION", "2.101.0"),
         (
@@ -247,7 +247,7 @@ fn s17c_1_fake_harness_wrappers_are_physical_and_keep_identity_without_ambient_e
     for (name, expected) in [
         ("codex", "codex-cli 0.162.1"),
         ("claude", "2.1.300 (Claude Code)"),
-        ("agy", "agy 1.4.2"),
+        ("agy", "agy 1.4.3"),
         ("pi", "pi 1.3.0"),
     ] {
         let path = bin_dir.join(name);

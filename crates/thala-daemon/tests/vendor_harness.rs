@@ -142,7 +142,7 @@ fn stderr(run: &BuildRun) -> String {
 #[test]
 fn vendor_agy_file_source_feeds_verified_copy_through_build_context() {
     let fixture = BuildScriptFixture::new();
-    let agy = fixture.vendor_file("agy-host", b"#!/bin/sh\necho 1.4.2\n");
+    let agy = fixture.vendor_file("agy-host", b"#!/bin/sh\necho 1.4.3\n");
     let digest = sha256_hex(&agy);
 
     let run = fixture.run(
@@ -187,7 +187,7 @@ fn vendor_agy_file_source_feeds_verified_copy_through_build_context() {
 #[test]
 fn vendor_agy_file_sha256_mismatch_is_refused_before_docker() {
     let fixture = BuildScriptFixture::new();
-    let agy = fixture.vendor_file("agy-host", b"#!/bin/sh\necho 1.4.2\n");
+    let agy = fixture.vendor_file("agy-host", b"#!/bin/sh\necho 1.4.3\n");
     let wrong = "0".repeat(64);
 
     let run = fixture.run(

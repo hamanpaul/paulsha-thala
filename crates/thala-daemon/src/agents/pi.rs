@@ -1,4 +1,9 @@
-//! pi harness（規格 §7.1）。WP0b：空模組；實作屬 WP1（match）與 WP6。
+//! pi harness（規格 §7.1；m4-wp14-vendor-rulings）。
+//!
+//! 真實 pi CLI（npm `@earendil-works/pi-coding-agent`）以 `--mode json` 輸出 JSONL 事件流：
+//! 每則完成的 assistant 訊息以 `{"type":"message_end","message":{"role":"assistant",...}}`
+//! 出現，帶 `provider`、`model`（必要時 `responseModel`）與
+//! `usage{input,output,cacheRead,cacheWrite,totalTokens}`。身分與 usage 都只取自這些事件。
 
 use std::fs;
 use std::path::{Component, Path};
@@ -12,7 +17,9 @@ use thala_domain::job::LaunchRecord;
 
 use super::{AgentError, CollectedFacts, CommandRunPort, HarnessCommandTable};
 
-const API_RESPONSE_LIMIT: u64 = 16 * 1024 * 1024;
+/// 出貨表 `identity_pointer`：assistant `message_end` 的 `/message/model`
+/// （API 回應模型不同時 pi 另記 `responseModel`，以它為準）。
+pub(crate) const PI_IDENTITY_POINTER: &str = "message_end:/message/model";
 const LAUNCH_RECORD_LIMIT: u64 = 1024 * 1024;
 
 pub(super) fn discover(
@@ -47,35 +54,25 @@ pub(super) fn collect(
 ) -> CollectedFacts {
     let mut collected = crate::discovery::collect_for_harness(
         HarnessKind::Pi,
-        None,
+        identity_pointer,
         markers,
         model_aliases,
         stdout_path,
         stderr_path,
         payload_path,
     );
-    if identity_pointer != Some("openai_response:/model") {
+    if identity_pointer != Some(PI_IDENTITY_POINTER) {
+        collected.observed_agent_model = None;
         collected
             .failure_markers
             .insert(FailureMarker::OutputUnparseable);
         return collected;
     }
-    let Some(stdout) = read_bounded(stdout_path, API_RESPONSE_LIMIT) else {
+    let Some(observed) = collected.observed_agent_model.clone() else {
         collected
             .failure_markers
             .insert(FailureMarker::OutputUnparseable);
         return collected;
-    };
-    let Some((Some(model), _usage)) = parse_api_response(&stdout) else {
-        collected
-            .failure_markers
-            .insert(FailureMarker::OutputUnparseable);
-        return collected;
-    };
-
-    let observed = SelectedAgentModel {
-        harness: "pi".into(),
-        model,
     };
     if selected_model(stdout_path).map_or(true, |selected| {
         !c5_model_matches(&selected, &observed, model_aliases)
@@ -84,31 +81,91 @@ pub(super) fn collect(
             .failure_markers
             .insert(FailureMarker::OptionIgnored);
     }
-    collected.observed_agent_model = Some(observed);
     collected
 }
 
-/// Parse identity and usage independently. A valid usage observation remains available when the
-/// response omits `model`; C5 still rejects that response as unobservable identity.
-/// Token counts remain unavailable when the response omits or contradicts `total_tokens`.
-#[allow(clippy::type_complexity)] // Identity and usage are independent optional observations.
-pub(crate) fn parse_api_response(bytes: &[u8]) -> Option<(Option<String>, Option<(u64, u64)>)> {
-    let response = serde_json::from_slice::<serde_json::Value>(bytes).ok()?;
-    let model = response
-        .get("model")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|model| !model.is_empty())
-        .map(str::to_owned);
-    let usage = response.get("usage").and_then(parse_api_usage);
-    Some((model, usage))
+/// 一則 assistant 訊息的實際模型：`responseModel`（API 回應與請求不同時才有）優先，否則 `model`。
+pub(crate) fn observed_model_of_message(message: &serde_json::Value) -> Option<String> {
+    ["responseModel", "model"].into_iter().find_map(|key| {
+        message
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .map(str::to_owned)
+    })
 }
 
-fn parse_api_usage(usage: &serde_json::Value) -> Option<(u64, u64)> {
-    let prompt = usage.get("prompt_tokens")?.as_u64()?;
-    let completion = usage.get("completion_tokens")?.as_u64()?;
-    let total = usage.get("total_tokens")?.as_u64()?;
-    (prompt.checked_add(completion) == Some(total)).then_some((prompt, completion))
+/// pi 一次 API 呼叫回報的 token 計數（`usage.input/output/cacheRead/cacheWrite`）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PiUsage {
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+}
+
+impl PiUsage {
+    pub(crate) fn checked_add(self, other: Self) -> Option<Self> {
+        Some(Self {
+            input: self.input.checked_add(other.input)?,
+            output: self.output.checked_add(other.output)?,
+            cache_read: self.cache_read.checked_add(other.cache_read)?,
+            cache_write: self.cache_write.checked_add(other.cache_write)?,
+        })
+    }
+}
+
+/// 帶計費 usage 的 pi 事件：`message_end` 的 assistant 訊息，或帶 `usage` 的 toolResult
+/// （巢狀呼叫）。job 的 usage＝所有這類事件的總和；任一筆欄位不合法則整個 job 不可觀測。
+pub(crate) fn is_usage_event(event: &serde_json::Value) -> bool {
+    if event.get("type").and_then(serde_json::Value::as_str) != Some("message_end") {
+        return false;
+    }
+    let Some(message) = event.get("message") else {
+        return false;
+    };
+    match message.get("role").and_then(serde_json::Value::as_str) {
+        Some("assistant") => true,
+        Some("toolResult") => message.get("usage").is_some_and(|usage| !usage.is_null()),
+        _ => false,
+    }
+}
+
+/// 解析單一 usage 事件；`totalTokens` 必須等於四項總和，否則視為不可觀測。
+pub(crate) fn parse_usage_event(event: &serde_json::Value) -> Option<PiUsage> {
+    if !is_usage_event(event) {
+        return None;
+    }
+    let usage = event.pointer("/message/usage")?;
+    let field = |key: &str| usage.get(key)?.as_u64();
+    let parsed = PiUsage {
+        input: field("input")?,
+        output: field("output")?,
+        cache_read: field("cacheRead")?,
+        cache_write: field("cacheWrite")?,
+    };
+    let total = parsed
+        .input
+        .checked_add(parsed.output)?
+        .checked_add(parsed.cache_read)?
+        .checked_add(parsed.cache_write)?;
+    (field("totalTokens")? == total).then_some(parsed)
+}
+
+/// 整段 pi JSONL 的 usage 總和。沒有任何 usage 事件或任一筆不合法 → None（不可觀測）。
+pub(crate) fn sum_usage<'a>(
+    events: impl IntoIterator<Item = &'a serde_json::Value>,
+) -> Option<PiUsage> {
+    let mut total: Option<PiUsage> = None;
+    for event in events {
+        if !is_usage_event(event) {
+            continue;
+        }
+        let usage = parse_usage_event(event)?;
+        total = Some(total.unwrap_or_default().checked_add(usage)?);
+    }
+    total
 }
 
 fn selected_model(stdout_path: &str) -> Option<SelectedAgentModel> {
@@ -151,7 +208,7 @@ fn read_bounded(path: impl AsRef<Path>, limit: u64) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{collect, discover, parse_api_response};
+    use super::{collect, discover, parse_usage_event, sum_usage, PiUsage, PI_IDENTITY_POINTER};
     use crate::agents::{CommandOutcome, CommandRunPort};
     use std::collections::BTreeMap;
     use std::net::TcpListener;
@@ -182,26 +239,63 @@ mod tests {
             self.0.fetch_add(1, Ordering::SeqCst);
             CommandOutcome {
                 exit_code: Some(0),
-                stdout: b"pi fake 1.0".to_vec(),
+                stdout: b"1.3.0".to_vec(),
                 stderr: Vec::new(),
                 not_found: false,
             }
         }
     }
 
+    fn assistant_end(model: Option<&str>, usage: serde_json::Value) -> serde_json::Value {
+        let mut message = serde_json::json!({
+            "role": "assistant",
+            "content": [{"type": "text", "text": "OK"}],
+            "api": "anthropic-messages",
+            "provider": "anthropic",
+            "usage": usage,
+            "stopReason": "stop"
+        });
+        if let Some(model) = model {
+            message["model"] = model.into();
+        }
+        serde_json::json!({"type": "message_end", "message": message})
+    }
+
+    fn usage(input: u64, output: u64, cache_read: u64, cache_write: u64) -> serde_json::Value {
+        serde_json::json!({
+            "input": input,
+            "output": output,
+            "cacheRead": cache_read,
+            "cacheWrite": cache_write,
+            "totalTokens": input + output + cache_read + cache_write,
+            "cost": {"total": 0}
+        })
+    }
+
+    fn jsonl(events: &[serde_json::Value]) -> Vec<u8> {
+        let mut bytes = br#"{"type":"session","version":3,"id":"fixture"}"#.to_vec();
+        bytes.push(b'\n');
+        for event in events {
+            bytes.extend(serde_json::to_vec(event).unwrap());
+            bytes.push(b'\n');
+        }
+        bytes
+    }
+
     #[test]
     fn pi_adapter_discovers_declared_profile_without_network() {
         let source = tempfile::tempdir().unwrap();
-        let key_file = source.path().join("pi.key");
+        std::fs::create_dir_all(source.path().join("pi")).unwrap();
+        let key_file = source.path().join("pi/key");
         std::fs::write(&key_file, b"fixture-only-secret").unwrap();
         let endpoint = TcpListener::bind("127.0.0.1:0").unwrap();
         endpoint.set_nonblocking(true).unwrap();
         let profile = ApiProfileRecord {
             profile: "fixture".into(),
-            endpoint: ApiEndpointKind::LiteLlm,
-            base_url: format!("http://{}/v1", endpoint.local_addr().unwrap()),
-            models: vec!["fake-gpt".into()],
-            key_file: "pi.key".into(),
+            endpoint: ApiEndpointKind::Anthropic,
+            base_url: format!("http://{}", endpoint.local_addr().unwrap()),
+            models: vec!["claude-haiku-5-5".into()],
+            key_file: "pi/key".into(),
             unit_kind: BudgetUnitKind::KiloTokens,
             reserve_units_per_job: Units(10),
             budget_version: 1,
@@ -211,14 +305,15 @@ mod tests {
             "/harness/pi.json"
         ))
         .unwrap();
+        assert_eq!(table.credential_files, vec!["pi/key".to_owned()]);
         let runner = VersionRunner(AtomicUsize::new(0));
 
         let record = discover(&table, &runner, Some(&profile), source.path());
 
         assert_eq!(record.harness, thala_domain::agent::HarnessKind::Pi);
         assert!(record.cli_present);
-        assert_eq!(record.version.as_deref(), Some("pi fake 1.0"));
-        assert_eq!(record.available_models, vec!["fake-gpt"]);
+        assert_eq!(record.version.as_deref(), Some("1.3.0"));
+        assert_eq!(record.available_models, vec!["claude-haiku-5-5"]);
         assert_eq!(record.login, LoginState::LoggedIn);
         assert!(!record.quota_readable);
         assert_eq!(
@@ -242,13 +337,42 @@ mod tests {
     }
 
     #[test]
+    fn pi_shipped_table_targets_real_cli_json_mode_with_anthropic_provider() {
+        let table = crate::agents::load_harness_command_table(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/harness/pi.json"
+        ))
+        .unwrap();
+        assert_eq!(
+            table.launch_argv,
+            [
+                "--mode",
+                "json",
+                "--provider",
+                "anthropic",
+                "--model",
+                "{model}",
+                "--no-session"
+            ]
+        );
+        // dispatch 表不得把 prompt 放進 argv；wrapper 一律以 stdin 交付 prompt。
+        assert!(!table
+            .launch_argv
+            .iter()
+            .any(|part| part.contains("{prompt}")));
+        assert_eq!(table.identity_pointer.as_deref(), Some(PI_IDENTITY_POINTER));
+        assert!(!table.dispatch_enabled);
+        assert!(crate::agents::harness_table_free_commands_valid(&table));
+    }
+
+    #[test]
     fn c5_pi_observed_model_equals_selected_fake() {
         let directory = tempfile::tempdir().unwrap();
         let runtime = directory.path().join("runtime");
         std::fs::create_dir_all(&runtime).unwrap();
         std::fs::write(
             runtime.join("launch.json"),
-            br#"{"agent_model":{"harness":"pi","model":"fake-gpt"}}"#,
+            br#"{"agent_model":{"harness":"pi","model":"claude-haiku-5-5"}}"#,
         )
         .unwrap();
         std::fs::write(directory.path().join("stderr"), b"").unwrap();
@@ -259,19 +383,10 @@ mod tests {
         .unwrap();
         let stdout = runtime.join("stdout");
 
-        let run = |model: Option<&str>| {
-            let response = match model {
-                Some(model) => serde_json::json!({
-                    "model": model,
-                    "usage": {"prompt_tokens": 1200, "completion_tokens": 300, "total_tokens": 1500}
-                }),
-                None => serde_json::json!({
-                    "usage": {"prompt_tokens": 1200, "completion_tokens": 300, "total_tokens": 1500}
-                }),
-            };
-            std::fs::write(&stdout, serde_json::to_vec(&response).unwrap()).unwrap();
+        let run = |events: &[serde_json::Value]| {
+            std::fs::write(&stdout, jsonl(events)).unwrap();
             collect(
-                Some("openai_response:/model"),
+                Some(PI_IDENTITY_POINTER),
                 &[],
                 &[],
                 stdout.to_str().unwrap(),
@@ -280,23 +395,19 @@ mod tests {
             )
         };
 
-        let matching = run(Some("fake-gpt"));
+        let matching = run(&[assistant_end(Some("claude-haiku-5-5"), usage(12, 2, 0, 0))]);
         assert_eq!(
             matching.observed_agent_model,
             Some(AgentModel {
                 harness: "pi".into(),
-                model: "fake-gpt".into(),
+                model: "claude-haiku-5-5".into(),
             })
         );
         assert!(!matching
             .failure_markers
             .contains(&FailureMarker::OptionIgnored));
-        assert_eq!(
-            parse_api_response(&std::fs::read(&stdout).unwrap()),
-            Some((Some("fake-gpt".into()), Some((1200, 300))))
-        );
 
-        let mismatch = run(Some("other-model"));
+        let mismatch = run(&[assistant_end(Some("other-model"), usage(1, 1, 0, 0))]);
         assert_eq!(
             classify_failure(&HarnessFailureFacts {
                 exit_code: Some(0),
@@ -307,22 +418,132 @@ mod tests {
             Some(FailureClass::ContractViolation)
         );
 
-        let missing = run(None);
+        // responseModel 記錄 API 實際回應的模型，與請求不同時以它為準。
+        let mut redirected = assistant_end(Some("claude-haiku-5-5"), usage(1, 1, 0, 0));
+        redirected["message"]["responseModel"] = "claude-sonnet-5-5".into();
+        let redirected = run(&[redirected]);
+        assert_eq!(
+            redirected
+                .observed_agent_model
+                .as_ref()
+                .map(|model| model.model.as_str()),
+            Some("claude-sonnet-5-5")
+        );
+        assert!(redirected
+            .failure_markers
+            .contains(&FailureMarker::OptionIgnored));
+
+        // 兩則 assistant 訊息模型不一致：身分不可觀測，不是 silent success。
+        let split = run(&[
+            assistant_end(Some("claude-haiku-5-5"), usage(1, 1, 0, 0)),
+            assistant_end(Some("other-model"), usage(1, 1, 0, 0)),
+        ]);
+        assert_eq!(split.observed_agent_model, None);
+        assert!(split
+            .failure_markers
+            .contains(&FailureMarker::OutputUnparseable));
+
+        let missing = run(&[assistant_end(None, usage(1, 1, 0, 0))]);
         assert_eq!(missing.observed_agent_model, None);
         assert!(missing
+            .failure_markers
+            .contains(&FailureMarker::OutputUnparseable));
+
+        // 舊的 OpenAI 相容單一物件不再被當成 pi 的回應。
+        std::fs::write(
+            &stdout,
+            br#"{"model":"claude-haiku-5-5","usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#,
+        )
+        .unwrap();
+        let legacy = collect(
+            Some(PI_IDENTITY_POINTER),
+            &[],
+            &[],
+            stdout.to_str().unwrap(),
+            directory.path().join("stderr").to_str().unwrap(),
+            directory.path().join("payload.json").to_str().unwrap(),
+        );
+        assert_eq!(legacy.observed_agent_model, None);
+        assert!(legacy
             .failure_markers
             .contains(&FailureMarker::OutputUnparseable));
     }
 
     #[test]
+    fn c5_pi_error_message_maps_to_shipped_markers() {
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = directory.path().join("runtime");
+        std::fs::create_dir_all(&runtime).unwrap();
+        std::fs::write(
+            runtime.join("launch.json"),
+            br#"{"agent_model":{"harness":"pi","model":"claude-haiku-5-5"}}"#,
+        )
+        .unwrap();
+        std::fs::write(directory.path().join("stderr"), b"").unwrap();
+        std::fs::write(directory.path().join("payload.json"), b"{}").unwrap();
+        let mut failed = assistant_end(Some("claude-haiku-5-5"), usage(0, 0, 0, 0));
+        failed["message"]["stopReason"] = "error".into();
+        failed["message"]["errorMessage"] =
+            r#"401 {"type":"error","error":{"type":"authentication_error"}}"#.into();
+        std::fs::write(runtime.join("stdout"), jsonl(&[failed])).unwrap();
+        let table = crate::agents::load_harness_command_table(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/harness/pi.json"
+        ))
+        .unwrap();
+
+        let collected = collect(
+            table.identity_pointer.as_deref(),
+            &table.markers,
+            &table.model_aliases,
+            runtime.join("stdout").to_str().unwrap(),
+            directory.path().join("stderr").to_str().unwrap(),
+            directory.path().join("payload.json").to_str().unwrap(),
+        );
+
+        assert!(collected
+            .failure_markers
+            .contains(&FailureMarker::AuthRequired));
+    }
+
+    #[test]
+    fn c5_pi_usage_sums_every_api_call_and_keeps_cache_tokens_separate() {
+        let mut nested = serde_json::json!({
+            "type": "message_end",
+            "message": {"role": "toolResult", "toolCallId": "t", "toolName": "agent",
+                        "content": [], "isError": false, "usage": usage(100, 10, 0, 0)}
+        });
+        let events = vec![
+            serde_json::json!({"type": "message_end", "message": {"role": "user", "content": "hi"}}),
+            assistant_end(Some("claude-haiku-5-5"), usage(1200, 300, 50, 25)),
+            nested.clone(),
+            assistant_end(Some("claude-haiku-5-5"), usage(800, 200, 1000, 0)),
+            serde_json::json!({"type": "message_update", "usage": usage(9, 9, 9, 9)}),
+        ];
+        assert_eq!(
+            sum_usage(&events),
+            Some(PiUsage {
+                input: 2100,
+                output: 510,
+                cache_read: 1050,
+                cache_write: 25,
+            })
+        );
+
+        // 任一筆 usage 不合法 → 整個 job 不可觀測（settle 全額預留）。
+        nested["message"]["usage"]["totalTokens"] = 1.into();
+        let mut invalid = events.clone();
+        invalid[2] = nested;
+        assert_eq!(sum_usage(&invalid), None);
+        assert_eq!(sum_usage(&events[..1]), None);
+    }
+
+    #[test]
     fn c5_pi_missing_model_keeps_usage_but_identity_is_not_observable() {
-        let response =
-            br#"{"usage":{"prompt_tokens":250000,"completion_tokens":0,"total_tokens":250000}}"#;
-        let parsed = parse_api_response(response)
+        let event = assistant_end(None, usage(250_000, 0, 0, 0));
+        let parsed = parse_usage_event(&event)
             .expect("valid usage must remain observable when model identity is absent");
-        assert_eq!(parsed.0, None);
-        let (input_tokens, output_tokens) = parsed.1.unwrap();
-        assert_eq!((input_tokens, output_tokens), (250000, 0));
+        assert_eq!((parsed.input, parsed.output), (250_000, 0));
 
         let usage = UsageRecord {
             job: JobRef {
@@ -331,13 +552,13 @@ mod tests {
             },
             agent_model: AgentModel {
                 harness: "pi".into(),
-                model: "fake-gpt".into(),
+                model: "claude-haiku-5-5".into(),
             },
             source: UsageSourceKind::ApiResponse,
-            input_tokens,
-            output_tokens,
-            cache_read_tokens: 0,
-            cache_write_tokens: 0,
+            input_tokens: parsed.input,
+            output_tokens: parsed.output,
+            cache_read_tokens: parsed.cache_read,
+            cache_write_tokens: parsed.cache_write,
             cost_micros: None,
         };
         let settlement = settlement_for(BudgetUnitKind::KiloTokens, Units(100), Some(&usage));
@@ -348,73 +569,51 @@ mod tests {
     }
 
     #[test]
-    fn c5_pi_usage_rejects_inconsistent_total_tokens() {
-        let response = br#"{"model":"fake-gpt","usage":{"prompt_tokens":1200,"completion_tokens":300,"total_tokens":1499}}"#;
-        let parsed = parse_api_response(response).expect("identity remains observable");
-
-        assert_eq!(parsed.0.as_deref(), Some("fake-gpt"));
-        assert_eq!(parsed.1, None);
-    }
-
-    #[test]
     fn c5_pi_invalid_usage_settles_full_reservation_zero_usage_releases_it() {
-        for usage in [
-            None,
-            Some(serde_json::json!({})),
-            Some(serde_json::Value::Null),
-            Some(serde_json::json!({"prompt_tokens": 1200, "completion_tokens": 300})),
-            Some(
-                serde_json::json!({"prompt_tokens": 1200, "completion_tokens": 300, "total_tokens": "bad"}),
-            ),
-            Some(
-                serde_json::json!({"prompt_tokens": null, "completion_tokens": 300, "total_tokens": 300}),
-            ),
-            Some(
-                serde_json::json!({"prompt_tokens": 1200, "completion_tokens": 300, "total_tokens": 1499}),
-            ),
-            Some(
-                serde_json::json!({"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}),
-            ),
+        for usage_value in [
+            serde_json::json!(null),
+            serde_json::json!({}),
+            serde_json::json!({"input": 1200, "output": 300, "cacheRead": 0, "cacheWrite": 0}),
+            serde_json::json!({"input": 1200, "output": 300, "cacheRead": 0, "cacheWrite": 0, "totalTokens": "bad"}),
+            serde_json::json!({"input": null, "output": 300, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 300}),
+            serde_json::json!({"input": 1200, "output": 300, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 1499}),
+            serde_json::json!({"prompt_tokens": 1200, "completion_tokens": 300, "total_tokens": 1500}),
+            usage(0, 0, 0, 0),
         ] {
-            let mut response = serde_json::json!({"model": "fake-gpt"});
-            if let Some(usage) = usage {
-                response["usage"] = usage;
-            }
-            let (_, tokens) = parse_api_response(&serde_json::to_vec(&response).unwrap()).unwrap();
-            let zero = response["usage"]
-                == serde_json::json!({
-                    "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0
-                });
-            assert_eq!(tokens, zero.then_some((0, 0)), "{response}");
-            let usage = tokens.map(|(input_tokens, output_tokens)| UsageRecord {
+            let event = assistant_end(Some("claude-haiku-5-5"), usage_value.clone());
+            let tokens = sum_usage([&event]);
+            let zero = usage_value == usage(0, 0, 0, 0);
+            assert_eq!(tokens, zero.then(PiUsage::default), "{usage_value}");
+            let record = tokens.map(|tokens| UsageRecord {
                 job: JobRef {
                     job: JobId("pi-job".into()),
                     attempt: 1,
                 },
                 agent_model: AgentModel {
                     harness: "pi".into(),
-                    model: "fake-gpt".into(),
+                    model: "claude-haiku-5-5".into(),
                 },
                 source: UsageSourceKind::ApiResponse,
-                input_tokens,
-                output_tokens,
-                cache_read_tokens: 0,
-                cache_write_tokens: 0,
+                input_tokens: tokens.input,
+                output_tokens: tokens.output,
+                cache_read_tokens: tokens.cache_read,
+                cache_write_tokens: tokens.cache_write,
                 cost_micros: None,
             });
-            let settlement = settlement_for(BudgetUnitKind::KiloTokens, Units(100), usage.as_ref());
-            assert_eq!(settlement.usage, zero.then_some(Units(0)), "{response}");
+            let settlement =
+                settlement_for(BudgetUnitKind::KiloTokens, Units(100), record.as_ref());
+            assert_eq!(settlement.usage, zero.then_some(Units(0)), "{usage_value}");
             assert_eq!(
                 settlement.settle,
                 Units(if zero { 0 } else { 100 }),
-                "{response}"
+                "{usage_value}"
             );
             assert_eq!(
                 settlement.release,
                 Units(if zero { 100 } else { 0 }),
-                "{response}"
+                "{usage_value}"
             );
-            assert_eq!(settlement.overrun, Units(0), "{response}");
+            assert_eq!(settlement.overrun, Units(0), "{usage_value}");
         }
     }
 
@@ -423,27 +622,36 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let runtime = directory.path().join("runtime");
         std::fs::create_dir_all(&runtime).unwrap();
-        std::fs::write(runtime.join("stdout"), br#"{"model":"fake-gpt"}"#).unwrap();
+        std::fs::write(
+            runtime.join("stdout"),
+            jsonl(&[assistant_end(Some("claude-haiku-5-5"), usage(1, 1, 0, 0))]),
+        )
+        .unwrap();
         std::fs::write(
             runtime.join("launch.json"),
-            br#"{"agent_model":{"harness":"pi","model":"fake-gpt"}}"#,
+            br#"{"agent_model":{"harness":"pi","model":"claude-haiku-5-5"}}"#,
         )
         .unwrap();
         std::fs::write(directory.path().join("stderr"), b"").unwrap();
         std::fs::write(directory.path().join("payload.json"), br#"{}"#).unwrap();
 
-        let collected = collect(
-            Some("assistant:/message/model"),
-            &[],
-            &[],
-            runtime.join("stdout").to_str().unwrap(),
-            directory.path().join("stderr").to_str().unwrap(),
-            directory.path().join("payload.json").to_str().unwrap(),
-        );
+        for pointer in ["assistant:/message/model", "openai_response:/model"] {
+            let collected = collect(
+                Some(pointer),
+                &[],
+                &[],
+                runtime.join("stdout").to_str().unwrap(),
+                directory.path().join("stderr").to_str().unwrap(),
+                directory.path().join("payload.json").to_str().unwrap(),
+            );
 
-        assert_eq!(collected.observed_agent_model, None);
-        assert!(collected
-            .failure_markers
-            .contains(&FailureMarker::OutputUnparseable));
+            assert_eq!(collected.observed_agent_model, None, "{pointer}");
+            assert!(
+                collected
+                    .failure_markers
+                    .contains(&FailureMarker::OutputUnparseable),
+                "{pointer}"
+            );
+        }
     }
 }

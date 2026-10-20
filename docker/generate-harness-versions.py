@@ -36,7 +36,9 @@ def main() -> int:
     ):
         bin_path = args.bin_dir / name
         if not bin_path.exists():
-            if name in ("codex", "claude"):
+            # agy is the only optional harness: O-02 vendor file absent (thala.harness-absent).
+            # pi is installed from docker/harness/package-lock.json like codex and claude.
+            if name != "agy":
                 raise SystemExit(f"required harness binary missing: {bin_path}")
             continue
         completed = subprocess.run(

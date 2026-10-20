@@ -342,13 +342,27 @@ fn run() -> io::Result<i32> {
                         .map(|pair| pair[1].as_str())
                 })
                 .unwrap_or("fake-gpt");
-            let mut response = json!({"model": model});
+            // Mirrors the real pi `--mode json` JSONL stream: identity and usage come only from
+            // the completed assistant `message_end` event.
+            let mut message = json!({
+                "role": "assistant",
+                "content": [{"type": "text", "text": "fake"}],
+                "api": "anthropic-messages",
+                "provider": "anthropic",
+                "model": model,
+                "stopReason": "stop"
+            });
             if scenario.get("pi_omit_usage").and_then(Value::as_bool) != Some(true) {
-                response["usage"] = scenario.get("pi_usage").cloned().unwrap_or_else(
-                    || json!({"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}),
-                );
+                message["usage"] = scenario.get("pi_usage").cloned().unwrap_or_else(|| {
+                    json!({"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0})
+                });
             }
-            println!("{response}");
+            println!(
+                "{}",
+                json!({"type": "session", "version": 3, "id": "fake-pi"})
+            );
+            println!("{}", json!({"type": "message_end", "message": message}));
+            println!("{}", json!({"type": "agent_settled", "aborted": false}));
         } else if let Some(model) =
             scenario_value_for_harness(&scenario, "model_by_harness", &harness, "model")
                 .and_then(Value::as_str)

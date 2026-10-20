@@ -109,7 +109,8 @@ fn s17c_1_versions_env_pins_requested_toolchain_and_harness_versions() {
         ),
         ("CODEX_VERSION", "0.162.1"),
         ("CLAUDE_VERSION", "2.1.300"),
-        ("AGY_VERSION", "1.3.5"),
+        ("AGY_VERSION", "1.4.2"),
+        ("PI_VERSION", "1.3.0"),
         ("GH_VERSION", "2.101.0"),
         (
             "GH_LINUX_AMD64_SHA256",
@@ -153,6 +154,7 @@ fn s17c_1_dockerfile_arg_defaults_match_versions_env() {
         "CODEX_VERSION",
         "CLAUDE_VERSION",
         "AGY_VERSION",
+        "PI_VERSION",
         "GH_VERSION",
         "GH_LINUX_AMD64_SHA256",
         "GIT_MIN_VERSION",
@@ -192,7 +194,7 @@ fn s17c_1_generated_default_config_keeps_rustup_home_in_job_environment() {
     ));
     let harness_dir = temp.join("harness");
     std::fs::create_dir_all(&harness_dir).unwrap();
-    for name in ["codex", "claude", "agy"] {
+    for name in ["codex", "claude", "agy", "pi"] {
         std::fs::write(harness_dir.join(format!("{name}.json")), "{}\n").unwrap();
     }
     let output = temp.join("daemon.json");
@@ -245,8 +247,8 @@ fn s17c_1_fake_harness_wrappers_are_physical_and_keep_identity_without_ambient_e
     for (name, expected) in [
         ("codex", "codex-cli 0.162.1"),
         ("claude", "2.1.300 (Claude Code)"),
-        ("agy", "agy 1.3.5"),
-        ("pi", "pi unknown"),
+        ("agy", "agy 1.4.2"),
+        ("pi", "pi 1.3.0"),
     ] {
         let path = bin_dir.join(name);
         let metadata = std::fs::symlink_metadata(&path).expect("generated harness wrapper");

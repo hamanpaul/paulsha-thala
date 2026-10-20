@@ -2267,6 +2267,9 @@ struct ProtocolFacts {
     claude_main_event_seen: bool,
     claude_identity_invalid: bool,
     generic_model: Option<String>,
+    pi_model: Option<String>,
+    pi_assistant_seen: bool,
+    pi_identity_invalid: bool,
     failure_markers: BTreeSet<FailureMarker>,
     rate_limit_retry_after_secs: Option<u64>,
 }
@@ -2401,8 +2404,36 @@ fn record_protocol_event(
                     identity_pointer.and_then(|pointer| generic_model_from_event(event, pointer));
             }
         }
-        HarnessKind::Pi => {}
+        HarnessKind::Pi => {
+            let Some(message) = pi_assistant_message_end(event) else {
+                return;
+            };
+            facts.pi_assistant_seen = true;
+            let Some(candidate) = crate::agents::pi::observed_model_of_message(message) else {
+                facts.pi_identity_invalid = true;
+                return;
+            };
+            if facts
+                .pi_model
+                .as_deref()
+                .is_some_and(|previous| previous != candidate)
+            {
+                facts.pi_identity_invalid = true;
+            } else {
+                facts.pi_model = Some(candidate);
+            }
+        }
     }
+}
+
+/// pi JSON mode：`message_end` 事件中 role＝assistant 的完成訊息是權威的模型與 usage 來源。
+fn pi_assistant_message_end(event: &serde_json::Value) -> Option<&serde_json::Value> {
+    if event.get("type").and_then(serde_json::Value::as_str) != Some("message_end") {
+        return None;
+    }
+    let message = event.get("message")?;
+    (message.get("role").and_then(serde_json::Value::as_str) == Some("assistant"))
+        .then_some(message)
 }
 
 fn generic_model_from_event(event: &serde_json::Value, identity_pointer: &str) -> Option<String> {
@@ -2452,7 +2483,15 @@ fn observed_model_from_protocol(
             facts.claude_model.clone()?
         }
         HarnessKind::Agy => facts.generic_model.clone()?,
-        HarnessKind::Pi => return None,
+        HarnessKind::Pi => {
+            if identity_pointer != crate::agents::pi::PI_IDENTITY_POINTER
+                || !facts.pi_assistant_seen
+                || facts.pi_identity_invalid
+            {
+                return None;
+            }
+            facts.pi_model.clone()?
+        }
     };
     Some(AgentModel {
         harness: harness_name(harness).into(),
@@ -2654,7 +2693,17 @@ fn structured_error_texts(harness: HarnessKind, event: &serde_json::Value) -> Ve
             .collect()
         }
         HarnessKind::Agy => Vec::new(),
-        HarnessKind::Pi => Vec::new(),
+        HarnessKind::Pi => pi_assistant_message_end(event)
+            .filter(|message| {
+                message
+                    .get("stopReason")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("error")
+            })
+            .and_then(|message| message.get("errorMessage"))
+            .and_then(json_value_as_error_text)
+            .into_iter()
+            .collect(),
     }
 }
 

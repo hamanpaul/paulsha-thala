@@ -305,12 +305,6 @@ class ProdRerunTests(unittest.TestCase):
             ({'THALA_AGY_URL': '', 'THALA_AGY_SHA256': 'a' * 64,
               'THALA_PI_URL': '', 'THALA_PI_SHA256': ''},
              'prod requires both THALA_AGY_URL and THALA_AGY_SHA256, or neither'),
-            ({'THALA_AGY_URL': '', 'THALA_AGY_SHA256': '',
-              'THALA_PI_URL': 'https://example.invalid/pi', 'THALA_PI_SHA256': ''},
-             'prod requires both THALA_PI_URL and THALA_PI_SHA256, or neither'),
-            ({'THALA_AGY_URL': '', 'THALA_AGY_SHA256': '',
-              'THALA_PI_URL': '', 'THALA_PI_SHA256': 'b' * 64},
-             'prod requires both THALA_PI_URL and THALA_PI_SHA256, or neither'),
         ):
             env = dict(base_env, **bad_env)
             result = subprocess.run(
@@ -319,6 +313,17 @@ class ProdRerunTests(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 1, f"expected exit 1 for {bad_env}, got {result.returncode}")
             self.assertIn(expected_msg, result.stderr)
+        # m4-wp14-vendor-rulings: pi is installed from docker/harness/package-lock.json;
+        # the retired URL inputs are refused outright instead of meaning "absent".
+        for bad_env in ({'THALA_PI_URL': 'https://example.invalid/pi', 'THALA_PI_SHA256': ''},
+                        {'THALA_PI_URL': '', 'THALA_PI_SHA256': 'b' * 64}):
+            env = dict(base_env, THALA_AGY_URL='', THALA_AGY_SHA256='', **bad_env)
+            result = subprocess.run(
+                ['bash', str(root / 'docker/build.sh'), '--target', 'prod', '--tag', 'thala-test:reject'],
+                capture_output=True, text=True, env=env, cwd=str(root)
+            )
+            self.assertEqual(result.returncode, 2, f"expected exit 2 for {bad_env}, got {result.returncode}")
+            self.assertIn('THALA_PI_URL/THALA_PI_SHA256 are retired', result.stderr)
 
     def test_check_versions_absent_label_matches_manifest_and_actual_binaries(self):
         driver = self.driver()
@@ -415,7 +420,8 @@ class ProdRerunTests(unittest.TestCase):
             versions_env.write_text('CODEX_VERSION=0.162.1\nCLAUDE_VERSION=2.1.300\nAGY_VERSION=1.3.5\nPI_VERSION=0.1.0\n')
             bin_dir = tmppath / 'bin'
             bin_dir.mkdir()
-            for name, ver in (('codex', 'codex-cli 0.162.1'), ('claude', '2.1.300 (Claude Code)')):
+            for name, ver in (('codex', 'codex-cli 0.162.1'), ('claude', '2.1.300 (Claude Code)'),
+                              ('pi', '0.1.0')):
                 script = bin_dir / name
                 script.write_text(f'#!/bin/sh\necho "{ver}"\n')
                 script.chmod(0o755)
@@ -431,9 +437,9 @@ class ProdRerunTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             import json
             data = json.loads(output_json.read_text())
-            self.assertEqual(set(data.keys()), {'codex', 'claude'})
+            # Only agy may be absent (O-02 vendor file); pi is locked like codex and claude.
+            self.assertEqual(set(data.keys()), {'codex', 'claude', 'pi'})
             self.assertNotIn('agy', data)
-            self.assertNotIn('pi', data)
 
             # If required codex binary is missing -> FAIL
             (bin_dir / 'codex').unlink()

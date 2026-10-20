@@ -1001,5 +1001,92 @@ class ProdRerunRound8Tests(unittest.TestCase):
         self.assertIn('SELECT claim_id, version, content_json FROM authorization', source)
 
 
+class ProdRerunRound11Tests(unittest.TestCase):
+    def test_ct7_preparation_keeps_the_stage_core_will_dispatch(self):
+        import wp14b_cases
+        env = wp14b_cases.gate_input_env('F-CT7', 'command -v thala; thala --help', '')
+        self.assertIn('THALA_WP14B_KEEP_STAGE=1', env)
+        config = wp14b_cases.configuration({'inherited_env': {'PATH': '/usr/bin:/bin'}}, 'F-CT7')
+        self.assertEqual(config['inherited_env']['PATH'], '/opt/thala/bin:bin:/usr/bin:/bin')
+        preparation = dict(stage='build', persona='builder', expected_build='wrong',
+                           acceptance_mapping={'AC-1': {'stage': 'build'}}, retry_limit=1)
+        wp14b_cases.check_gate_preparation('F-CT7', preparation)
+        with self.assertRaises(AssertionError):
+            wp14b_cases.check_gate_preparation('F-CT7', dict(
+                preparation, acceptance_mapping={'AC-1': {'stage': 'unit-gate'}}))
+
+    def test_ct7_starts_the_pinned_job_before_resuming_core(self):
+        import wp14b_cases
+        for failure in (None, 'prepare', 'launch', 'drain', 'job', 'stage', 'build', 'unpinned', 'extra'):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
+                calls = []
+                preparation = dict(stage='build', persona='builder', expected_build='wrong',
+                    job={'job': 'job-launch-e2e', 'attempt': 1},
+                    acceptance_mapping={'AC-1': {'stage': 'build'}}, retry_limit=1)
+                job = dict(job_id='job-launch-e2e', attempt=1, stage_id='build',
+                           expected_build_id='wrong', state='launched', is_current=1)
+                data = {'jobs': [job], 'logs': {'job-launch-e2e@1': {
+                    'launch.json': {'build_input': 'no_candidate'}}}}
+                if failure in ('job', 'stage', 'build'):
+                    job[{'job': 'job_id', 'stage': 'stage_id', 'build': 'expected_build_id'}[failure]] = 'substitute'
+                elif failure == 'unpinned':
+                    preparation['expected_build'] = job['expected_build_id'] = None
+                elif failure == 'extra':
+                    data['jobs'].append(dict(job, job_id='substitute'))
+                driver = SimpleNamespace(prefix='thala-wp14-r11', work=pathlib.Path(directory),
+                    volumes=[], evidence={}, suite='suite', source_mounts=lambda: [],
+                    dock=lambda *args, **kwargs: None)
+
+                def once(*args, **kwargs):
+                    calls.append('prepare')
+                    self.assertIn('pause', calls, 'Core must be paused before inserting the faulty manifest')
+                    if failure == 'prepare':
+                        raise RuntimeError('prepare failed')
+                    return SimpleNamespace(stdout='PREPARATION ' + json.dumps(preparation), stderr='')
+                driver.once = once
+
+                def execute(runtime, *args, **kwargs):
+                    if args == ('python3', '/wp14b/wp14b_cases.py', 'pause-core', wp14b_cases.CONFIG):
+                        calls.append('pause')
+                        return SimpleNamespace(stdout='123\n')
+                    self.assertEqual(args, ('/bin/kill', '-CONT', '123'))
+                    calls.append('resume')
+
+                def observe(self):
+                    calls.append('launch')
+                    if failure == 'launch':
+                        raise RuntimeError('launch failed')
+                    return data
+
+                def cli(*args):
+                    calls.append('drain')
+                    if failure == 'drain':
+                        raise RuntimeError('drain failed')
+
+                with patch.object(wp14b_cases.Runtime, 'start', lambda self: calls.append('start')), \
+                     patch.object(wp14b_cases.Runtime, 'stop', lambda self: calls.append('stop')), \
+                     patch.object(wp14b_cases.Runtime, 'helper', lambda *args: None), \
+                     patch.object(wp14b_cases.Runtime, 'exec', execute), \
+                     patch.object(wp14b_cases.Runtime, 'cli', cli), \
+                     patch.object(wp14b_cases.Runtime, 'observe', observe), \
+                     patch.object(wp14b_cases.Runtime, 'wait_for', lambda self, _, probe: probe()), \
+                     patch.object(wp14b_cases.wp14, 'check_libtest', lambda *args: None), \
+                     contextlib.redirect_stdout(io.StringIO()):
+                    if failure in ('job', 'stage', 'build', 'unpinned', 'extra'):
+                        with self.assertRaises(AssertionError):
+                            wp14b_cases.Runtime(driver, 'F-CT7', workload=True)
+                        self.assertNotIn('drain', calls)
+                    elif failure:
+                        with self.assertRaisesRegex(RuntimeError, failure + '.*failed'):
+                            wp14b_cases.Runtime(driver, 'F-CT7', workload=True)
+                    else:
+                        wp14b_cases.Runtime(driver, 'F-CT7', workload=True)
+                        self.assertLess(calls.index('prepare'), calls.index('launch'))
+                        self.assertLess(calls.index('launch'), calls.index('drain'))
+                        self.assertLess(calls.index('drain'), calls.index('resume'))
+                        self.assertEqual(calls.count('start'), 2)
+                self.assertEqual(calls[-1], 'resume', 'failure must not leave Core stopped')
+
+
 if __name__ == '__main__':
     unittest.main()

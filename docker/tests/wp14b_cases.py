@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import signal
 import socket
 import sqlite3
 import stat
@@ -220,7 +221,7 @@ def configuration(default, case):
             config['uid_pools'][pool], config['uid_pools']['candidate_test'])
     if case == 'F-CT7':
         config['inherited_env']['PATH'] = (
-            '/opt/thala/bin:/claim/worktrees/wp14b/job-launch-e2e/1/bin:'
+            '/opt/thala/bin:bin:'  # The shell runs in this attempt's actual worktree.
             + config['inherited_env']['PATH'])
     if case in ('F-IMG2', 'F-IMG4', 'F-IMG8', 'F-SNAP6'):
         # §4.2/§6.3: pi needs a valid declared profile to distinguish missing
@@ -318,11 +319,9 @@ def prepare(case):
 
 
 def gate_input_env(case, command, required):
-    """Retain Ready through the first Core tick; F-C8C1 alone permits a retry."""
-    env = ['THALA_WP14B_GATE_COMMAND=' + command, 'THALA_WP14B_GATE_ENV=' + required]
-    if case != 'F-CT7':
-        env.append('THALA_WP14B_KEEP_STAGE=1')
-    return env
+    """Map the workload to the Core's first stage; only F-C8C1 permits a retry."""
+    return ['THALA_WP14B_GATE_COMMAND=' + command, 'THALA_WP14B_GATE_ENV=' + required,
+            'THALA_WP14B_KEEP_STAGE=1']
 
 
 def gate_input_program(case):
@@ -332,8 +331,7 @@ def gate_input_program(case):
 
 
 def check_gate_preparation(case, preparation):
-    if case != 'F-CT7':
-        assert preparation['acceptance_mapping']['AC-1'] == {'stage': preparation['stage']}, preparation
+    assert preparation['acceptance_mapping']['AC-1'] == {'stage': preparation['stage']}, preparation
     if case == 'F-C8C1':
         assert (preparation['stage'], preparation['persona']) == ('unit-gate', 'reviewer'), preparation
         assert preparation['acceptance_mapping'] == {'AC-1': {'stage': 'unit-gate'}}, preparation
@@ -406,6 +404,32 @@ finally:
 '''
 
 
+def pause_core(config_path):
+    """F-CT7 fault injection: pause derivation without freezing a SQLite writer.
+
+    A Spec-only Ready manifest with an intentionally wrong expected_build is
+    correctly superseded by reconciliation. Let the shipping daemon launch it
+    first, then resume the shipping Core to exercise harvest's mismatch check.
+    """
+    config = json.loads(Path(config_path).read_text())
+    identity = json.loads((Path(config['paths']['state_dir']) / 'core-runtime.json').read_text())
+    pid = identity['pid']
+    with sqlite3.connect('file:' + config['paths']['state_db'] + '?mode=rw', uri=True, timeout=10) as db:
+        db.execute('BEGIN IMMEDIATE')
+        try:
+            os.kill(pid, signal.SIGSTOP)
+            deadline = time.monotonic() + 10
+            while not re.search(r'^State:\s+T\b', Path(f'/proc/{pid}/status').read_text(), re.M):
+                assert time.monotonic() < deadline, 'Core did not stop for F-CT7 injection'
+                time.sleep(.01)
+        except BaseException:
+            os.kill(pid, signal.SIGCONT)
+            raise
+        finally:
+            db.rollback()
+    return pid
+
+
 class Runtime(wp14.Runtime):
     def __init__(self, driver, case, workload=False):
         self.driver, self.case = driver, case
@@ -437,17 +461,53 @@ class Runtime(wp14.Runtime):
             if case == 'F-CT7':
                 command = 'command -v thala; thala --help'
                 required = ''
-            result = driver.once(driver.suite, '/usr/bin/env', *gate_input_env(case, command, required),
-                gate_input_program(case), '--exact', 'wp14b_prepare_gate_input', '--nocapture',
-                mounts=self.mounts, user=f'{CORE}:{CORE}')
-            wp14.check_libtest(['wp14b_prepare_gate_input'], result.stdout)
-            print(result.stdout + result.stderr, flush=True)
-            preparation = json.loads(next(line.removeprefix('PREPARATION ') for line in
-                result.stdout.splitlines() if line.startswith('PREPARATION ')))
-            check_gate_preparation(case, preparation)
-            driver.evidence.setdefault('preparations', {})[case] = preparation
-        if workload or case in ('F-IMG8', 'F-SNAP6'):
+            barrier = self.ct7_launch_before_core() if case == 'F-CT7' else contextlib.nullcontext()
+            with barrier:
+                result = driver.once(driver.suite, '/usr/bin/env', *gate_input_env(case, command, required),
+                    gate_input_program(case), '--exact', 'wp14b_prepare_gate_input', '--nocapture',
+                    mounts=self.mounts, user=f'{CORE}:{CORE}')
+                wp14.check_libtest(['wp14b_prepare_gate_input'], result.stdout)
+                print(result.stdout + result.stderr, flush=True)
+                preparation = json.loads(next(line.removeprefix('PREPARATION ') for line in
+                    result.stdout.splitlines() if line.startswith('PREPARATION ')))
+                check_gate_preparation(case, preparation)
+                driver.evidence.setdefault('preparations', {})[case] = preparation
+        if (workload and case != 'F-CT7') or case in ('F-IMG8', 'F-SNAP6'):
             self.start()
+
+    @contextlib.contextmanager
+    def ct7_launch_before_core(self):
+        # Start with no claim, so pausing Core cannot hide a different job. The
+        # daemon, wrapper and all /opt/thala executables remain the prod originals.
+        self.start()
+        pid = int(self.exec('python3', '/wp14b/wp14b_cases.py', 'pause-core', CONFIG,
+                            user=f'{CORE}:{CORE}').stdout)
+        try:
+            yield
+            preparation = self.driver.evidence['preparations'][self.case]
+
+            def pinned_launch():
+                data = self.observe()
+                assert len(data['jobs']) == 1, ('F-CT7 job was replaced', data)
+                job = data['jobs'][0]
+                assert (job['job_id'], job['attempt']) == (
+                    preparation['job']['job'], preparation['job']['attempt']), (preparation, job)
+                assert job['stage_id'] == preparation['stage'], (preparation, job)
+                assert job['expected_build_id'] == preparation['expected_build'], (preparation, job)
+                launch = data['logs'][f"{job['job_id']}@{job['attempt']}"]['launch.json']
+                if job['state'] != 'launched' or not launch:
+                    return None
+                check_gate_binding('F-CT7', job, launch)
+                return data
+
+            self.wait_for('F-CT7 pinned gate launched before Core derivation', pinned_launch)
+            # Collection may legitimately request another stage after rejecting
+            # the bad build. Stop new dispatch before resuming collection, just
+            # as finish() drains the other one-shot no-candidate workloads.
+            self.cli('drain', '--reason', 'operator')
+            self.operator_drained = True
+        finally:
+            self.exec('/bin/kill', '-CONT', str(pid))
 
     def helper(self, action, *args):
         return self.driver.once(self.driver.release, 'python3', '/wp14b/wp14b_cases.py',
@@ -604,7 +664,10 @@ def lifecycle(driver, case):
     try:
         if case == 'F-CT7':
             # This gate can finish before host polling sees Launched.
-            before = runtime.wait_for('installed CLI attempt', lambda: next(iter(runtime.observe()['jobs']), None))
+            prepared = driver.evidence['preparations'][case]['job']
+            before = runtime.wait_for('installed CLI attempt', lambda: next((
+                row for row in runtime.observe()['jobs'] if (row['job_id'], row['attempt']) == (
+                    prepared['job'], prepared['attempt'])), None))
         else:
             before = runtime.submit()
         initial = runtime.observe()
@@ -1062,6 +1125,8 @@ if __name__ == '__main__':
         configure(sys.argv[2])
     elif action == 'prepare':
         prepare(sys.argv[2])
+    elif action == 'pause-core':
+        print(pause_core(sys.argv[2]))
     elif action == 'snapshot':
         with sqlite3.connect('file:/state/state.db?mode=ro', uri=True) as connection:
             print(json.dumps(read_snapshot(connection)))

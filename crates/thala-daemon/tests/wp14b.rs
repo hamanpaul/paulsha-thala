@@ -416,7 +416,8 @@ fn core_job_id(
 /// `retry_stage` maps the gate to AC-1, as the workflow already permits for `build`.
 /// r7 maps every ordinary workload so its Ready row survives a Core tick before launch.
 /// The driver drains before releasing non-retry workloads; F-C8C1 drains only after attempt 2.
-/// false remains the r4/r5 unmapped counterexample and the deliberate F-CT7 mismatch.
+/// false remains the r4/r5 unmapped counterexample. F-CT7 is also mapped, but its
+/// deliberately wrong manifest requires the driver's explicit launch-before-Core barrier.
 fn gate_input_facts(
     head: thala_domain::ids::CommitId,
     command: String,
@@ -475,10 +476,7 @@ fn gate_input_facts(
     job.stage_contract_digest = stage.contract_digest();
     let stage_id = stage.id.clone();
     job.agent_model = AgentModel::local_gate();
-    if !required.is_empty() {
-        // F-CT7 keeps the fixture id: its PATH names this attempt's worktree bin directory.
-        job.r#ref.job = core_job_id(&job.claim, &job.stage, job.stage_contract_digest);
-    }
+    job.r#ref.job = core_job_id(&job.claim, &job.stage, job.stage_contract_digest);
     job.input.expected_build = required.is_empty().then(|| {
         BuildId(thala_domain::digest::Digest::of(
             &"deliberately-wrong-candidate",
@@ -729,5 +727,200 @@ fn x0_prod_r7_core_before_launch_does_not_supersede_workload() {
         current,
         "first Core tick superseded the prepared workload: {}",
         core.stderr_diagnostics()
+    );
+}
+
+/// F-CT7: use the driver's actual inputs and pause helper, then the real launcher,
+/// wrapper and Core. A wrong Spec-only manifest must reach harvest, not be replaced
+/// by an unpinned job during Ready reconciliation. No daemon/socket/root is needed.
+#[test]
+fn c4_1302_container_build_id_mismatch_is_test_target_mismatch() {
+    use std::{
+        fs, thread,
+        time::{Duration, Instant},
+    };
+    use thala_domain::{
+        job::JobIsolation,
+        next_step::{Derivation, NextAction},
+    };
+    let runtime = common::TestRuntime::new().unwrap();
+    let mut config = common::daemon_config(&runtime).unwrap();
+    config.repo_id = "repo".into(); // Match prod r9+, so the Core really processes this claim.
+    config.worktree_capacity = 8;
+    let installed = runtime.root.path().join("installed");
+    fs::create_dir(&installed).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_thala"), installed.join("thala")).unwrap();
+    fs::create_dir(runtime.repo_dir.join("bin")).unwrap();
+    fs::copy(
+        env!("CARGO_BIN_EXE_thala"),
+        runtime.repo_dir.join("bin/thala"),
+    )
+    .unwrap();
+    runtime.git_fixture(&["add", "."]).unwrap();
+    runtime
+        .git_fixture(&["commit", "-qm", "F-CT7 candidate CLI input"])
+        .unwrap();
+    config.inherited_env.insert(
+        "PATH".into(),
+        format!(
+            "{}:bin:{}",
+            installed.display(),
+            config.inherited_env["PATH"]
+        ),
+    );
+    common::initialize_test_store(&config).unwrap();
+    let connection = common::launch::open_test_store(&runtime).unwrap();
+    let mut core = common::core_loop::spawn_core(&runtime, &config, "r11-instance").unwrap();
+    core.wait_for_first_tick().unwrap();
+    let tests = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docker/tests");
+    let output = Command::new("python3")
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .args(["-c", "import sys,json;sys.path.insert(0,sys.argv[1]);from wp14b_cases import pause_core,gate_input_env;print(json.dumps(dict(pid=pause_core(sys.argv[2]),env=gate_input_env('F-CT7','command -v thala; thala --help',''))))", tests])
+        .arg(runtime.root.path().join("core-loop-test-config.json"))
+        .output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let barrier: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(barrier["pid"], core.id());
+    let mapped = barrier["env"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|option| option == "THALA_WP14B_KEEP_STAGE=1");
+    // Local wrappers replace PATH with their private toolchain directory. Adapt
+    // the two temporary paths explicitly; prod uses its configured /opt PATH.
+    let command = format!(
+        "PATH='{}':\"$PWD/bin:$PATH\"; command -v thala; thala --help",
+        installed.display()
+    );
+    let mut facts = gate_input_facts(
+        common::worktree::checkout(&runtime),
+        command,
+        String::new(),
+        mapped,
+    );
+    facts.authorization.same_uid_opt_in = true; // Host only; prod retains UID separation.
+    let job = facts.jobs[0].clone();
+    let candidate_bin = Path::new(&config.paths.worktree_root)
+        .join("wp14b")
+        .join(job.r#ref.job.as_ref())
+        .join("1/bin");
+    let stored = thala_testkit::builders::write_claim_facts_fixture(&connection, &facts).unwrap();
+    let neutral = thala_domain::job::capacity_neutral_facts(&stored);
+    let git = thala_testkit::builders::facts_git_for_test(&neutral);
+    let Derivation::Continue(next) = thala_domain::next_step::derive_next_step(
+        &neutral,
+        &git,
+        &thala_domain::ports::DeterministicFallback,
+    ) else {
+        panic!("F-CT7 unexpectedly closed before launch")
+    };
+    let ready = next
+        .actions()
+        .iter()
+        .find_map(|action| match action {
+            NextAction::ReadyJob(ready) => Some(ready),
+            _ => None,
+        })
+        .expect("F-CT7 has no first gate dispatch");
+    assert_eq!(
+        ready.stage, job.stage,
+        "Core would dispatch a different stage"
+    );
+    assert_eq!(ready.agent_model, job.agent_model);
+    assert_eq!(ready.stage_contract_digest, job.stage_contract_digest);
+    assert_eq!(
+        job.r#ref.job,
+        core_job_id(&job.claim, &ready.stage, ready.stage_contract_digest),
+        "F-CT7 must pin the same job identity the Core would dispatch first"
+    );
+    assert!(job.input.expected_build.is_some());
+    // The deliberate fault differs from the Core's normal Spec-only manifest.
+    // KEEP_STAGE alone cannot preserve this Ready row; launch must precede resume.
+    assert!(!thala_domain::job::ready_binding_eq(&job, ready));
+    let mut wrappers = Vec::new();
+    let mut doctor = Vec::new();
+    thala_daemon::launch::launch_ready_jobs(
+        &config,
+        &connection,
+        "r11-instance",
+        Some(JobIsolation::SameUidOptIn),
+        &BTreeMap::new(),
+        &mut doctor,
+        &mut wrappers,
+        &common::launch::TestProcessTree::new(),
+    )
+    .unwrap();
+    assert_eq!(wrappers.len(), 1, "{doctor:?}");
+    common::wait_for_child(wrappers.pop().unwrap(), Duration::from_secs(20)).unwrap();
+    let directory = Path::new(&config.paths.runtime_root).join(format!("job-{}@1", job.r#ref.job));
+    assert!(
+        candidate_bin.join("thala").is_file(),
+        "candidate must also exist on PATH"
+    );
+    let launch: thala_domain::job::LaunchRecord =
+        thala_daemon::envelope_io::read_json(directory.join("launch.json")).unwrap();
+    assert_eq!(launch.job, job.r#ref);
+    assert!(
+        fs::read_to_string(directory.join("stdout.log"))
+            .unwrap()
+            .contains(installed.join("thala").to_str().unwrap()),
+        "{}",
+        fs::read_to_string(directory.join("wrapper.stdout.log")).unwrap()
+    );
+    thala_store::write::set_dispatch_gate(
+        &connection,
+        thala_domain::release::DispatchGateReason::Drain,
+        "operator",
+        "F-CT7 one-shot gate",
+        true,
+    )
+    .unwrap();
+    assert!(Command::new("/bin/kill")
+        .args(["-CONT", &core.id().to_string()])
+        .status()
+        .unwrap()
+        .success());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let collected: bool = connection
+            .query_row(
+                "SELECT terminal_collected FROM jobs WHERE job_id=?1 AND attempt=1",
+                [job.r#ref.job.as_ref()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        if collected {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{}", core.stderr_diagnostics());
+        thread::sleep(Duration::from_millis(20));
+    }
+    core.request_stop().unwrap();
+    core.wait().unwrap();
+    let (acceptance, mismatch): (String, String) = connection
+        .query_row(
+            "SELECT acceptance,mismatch_json FROM job_results WHERE job_id=?1 AND attempt=1",
+            [job.r#ref.job.as_ref()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(acceptance, "history_only");
+    assert!(mismatch.contains("build_id"), "{mismatch}");
+    assert_eq!(
+        connection
+            .query_row("SELECT count(*) FROM jobs", [], |row| row.get::<_, u32>(0))
+            .unwrap(),
+        1,
+        "Core must collect the pinned job, never dispatch an unpinned substitute"
+    );
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT count(*) FROM evidence WHERE accepted=1",
+                [],
+                |row| row.get::<_, u32>(0)
+            )
+            .unwrap(),
+        0
     );
 }

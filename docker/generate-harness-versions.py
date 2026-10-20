@@ -34,8 +34,15 @@ def main() -> int:
         ("agy", "AGY_VERSION"),
         ("pi", "PI_VERSION"),
     ):
+        bin_path = args.bin_dir / name
+        if not bin_path.exists():
+            # agy is the only optional harness: O-02 vendor file absent (thala.harness-absent).
+            # pi is installed from docker/harness/package-lock.json like codex and claude.
+            if name != "agy":
+                raise SystemExit(f"required harness binary missing: {bin_path}")
+            continue
         completed = subprocess.run(
-            [str(args.bin_dir / name), "--version"],
+            [str(bin_path), "--version"],
             check=False,
             capture_output=True,
             text=True,

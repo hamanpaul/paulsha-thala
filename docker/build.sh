@@ -14,8 +14,11 @@ usage() {
 usage: docker/build.sh --target prod|ci-release|ci-test --tag IMAGE [--test-support]
 
 Builds one M4 image flavor with the versions locked in docker/versions.env.
-Optional prod vendor inputs are read from THALA_AGY_URL, THALA_AGY_SHA256,
-THALA_PI_URL, and THALA_PI_SHA256.
+Optional prod vendor input (O-02 agy), read from the environment:
+  THALA_AGY_FILE + THALA_AGY_SHA256   local executable (e.g. the owner's installed agy)
+  THALA_AGY_URL  + THALA_AGY_SHA256   download
+The sha256 is always verified; with neither source the image omits agy and records it in
+the thala.harness-absent label. pi is installed from docker/harness/package-lock.json.
 USAGE
 }
 
@@ -36,6 +39,51 @@ if [[ "$target" == prod && "$test_support" == 1 ]]; then
   echo "prod cannot enable test-support" >&2
   exit 2
 fi
+
+if [[ -n "${THALA_PI_URL:-}${THALA_PI_SHA256:-}" ]]; then
+  echo "THALA_PI_URL/THALA_PI_SHA256 are retired: pi is installed from docker/harness/package-lock.json" >&2
+  exit 2
+fi
+vendor_context=""
+cleanup_vendor_context() {
+  if [[ -n "$vendor_context" ]]; then rm -rf -- "$vendor_context"; fi
+}
+trap cleanup_vendor_context EXIT
+absent_list=()
+if [[ -n "${THALA_AGY_FILE:-}" ]]; then
+  if [[ "$target" != prod ]]; then
+    echo "THALA_AGY_FILE is a prod-only input; CI images use the fake agy" >&2
+    exit 2
+  fi
+  if [[ -n "${THALA_AGY_URL:-}" ]]; then
+    echo "THALA_AGY_FILE and THALA_AGY_URL are mutually exclusive" >&2
+    exit 2
+  fi
+  if [[ ! "${THALA_AGY_SHA256:-}" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "THALA_AGY_FILE requires THALA_AGY_SHA256 (64 lowercase hex digits)" >&2
+    exit 2
+  fi
+  agy_file="$(readlink -f -- "$THALA_AGY_FILE" || true)"
+  if [[ -z "$agy_file" || ! -f "$agy_file" ]]; then
+    echo "THALA_AGY_FILE is not a regular file: $THALA_AGY_FILE" >&2
+    exit 2
+  fi
+  vendor_context="$(mktemp -d "${TMPDIR:-/tmp}/thala-vendor.XXXXXX")"
+  cp -- "$agy_file" "$vendor_context/agy"
+  # Verify the copy that enters the build context, not the source path that could change.
+  agy_actual="$(sha256sum -- "$vendor_context/agy")"
+  if [[ "${agy_actual%% *}" != "$THALA_AGY_SHA256" ]]; then
+    echo "THALA_AGY_FILE sha256 does not match THALA_AGY_SHA256; refusing to build" >&2
+    exit 2
+  fi
+elif [[ "$target" == prod ]]; then
+  case "${THALA_AGY_URL:+url}:${THALA_AGY_SHA256:+sha}" in
+    url:sha) ;;
+    :) absent_list+=(agy) ;;
+    *) echo "prod requires both THALA_AGY_URL and THALA_AGY_SHA256, or neither" >&2; exit 1 ;;
+  esac
+fi
+harness_absent=$(IFS=,; echo "${absent_list[*]}")
 
 # This file is repository-controlled shell assignments only.
 # shellcheck disable=SC1091
@@ -77,16 +125,22 @@ build_args=(
   --build-arg "CODEX_VERSION=$CODEX_VERSION"
   --build-arg "CLAUDE_VERSION=$CLAUDE_VERSION"
   --build-arg "AGY_VERSION=$AGY_VERSION"
+  --build-arg "PI_VERSION=$PI_VERSION"
   --build-arg "GH_VERSION=$GH_VERSION"
   --build-arg "GH_LINUX_AMD64_SHA256=$GH_LINUX_AMD64_SHA256"
   --build-arg "GIT_MIN_VERSION=$GIT_MIN_VERSION"
   --build-arg "THALA_BUILD_SOURCE_TREE=$source_tree"
   --build-arg "THALA_FAKE_HARNESSES=$([[ "$target" == prod ]] && printf 0 || printf 1)"
   --build-arg "THALA_TEST_SUPPORT=$test_support"
+  --build-arg "THALA_HARNESS_ABSENT=$harness_absent"
+  --label "thala.harness-absent=$harness_absent"
 )
-for variable in THALA_AGY_URL THALA_AGY_SHA256 THALA_PI_URL THALA_PI_SHA256; do
+for variable in THALA_AGY_URL THALA_AGY_SHA256; do
   if [[ -n "${!variable:-}" ]]; then build_args+=(--build-arg "$variable=${!variable}"); fi
 done
+if [[ -n "$vendor_context" ]]; then
+  build_args+=(--build-context "thala-vendor=$vendor_context")
+fi
 
 docker build --platform linux/amd64 --file "$script_dir/Dockerfile" --target "$target" --tag "$tag" \
   "${build_args[@]}" "$repo_root"

@@ -780,7 +780,7 @@ mod tests {
         fs::create_dir_all(source.join("pi")).unwrap();
         fs::write(source.join("codex/auth.json"), b"codex-secret").unwrap();
         fs::write(source.join("claude/.credentials.json"), b"claude-secret").unwrap();
-        fs::write(source.join("pi/pi.key"), b"pi-secret").unwrap();
+        fs::write(source.join("pi/key"), b"pi-secret").unwrap();
         crate::cred::sync_config(&config).unwrap();
         let cache = Path::new(&config.paths.credential_cache_dir);
         assert_eq!(

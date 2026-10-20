@@ -11,13 +11,18 @@ ARG NODE_VERSION=22.20.0
 ARG NODE_LINUX_X64_SHA256=00bbd05e306ea68b6e13e17360d0e2f680b493ef95f2fea1c4296ff7437530bc
 ARG CODEX_VERSION=0.162.1
 ARG CLAUDE_VERSION=2.1.300
-ARG AGY_VERSION=1.3.5
+ARG AGY_VERSION=1.4.3
+ARG PI_VERSION=1.3.0
 ARG GH_VERSION=2.101.0
 ARG GH_LINUX_AMD64_SHA256=9bca2d1c16825f109907a23307628a2f0698fbf99662b73a5cf0b020293072b8
 ARG GIT_MIN_VERSION=2.38
 ARG THALA_BUILD_SOURCE_TREE=unknown
 ARG THALA_FAKE_HARNESSES=0
 ARG THALA_TEST_SUPPORT=0
+
+# Local vendor files (O-02 agy from the owner's host). Empty by default; docker/build.sh
+# replaces this stage with `--build-context thala-vendor=<dir>` when THALA_AGY_FILE is set.
+FROM scratch AS thala-vendor
 
 FROM rust:${RUST_VERSION}-bookworm@${RUST_DIGEST} AS builder
 ARG THALA_BUILD_SOURCE_TREE
@@ -47,6 +52,7 @@ ARG RUST_VERSION
 ARG CODEX_VERSION
 ARG CLAUDE_VERSION
 ARG AGY_VERSION
+ARG PI_VERSION
 ARG GH_VERSION
 ARG GIT_MIN_VERSION
 ARG THALA_BUILD_SOURCE_TREE
@@ -92,6 +98,7 @@ COPY docker/ci-fake-gh /usr/share/thala/ci-fake-gh
 COPY crates/thala-daemon/harness/codex.json /usr/share/thala/harness/codex.json
 COPY crates/thala-daemon/harness/claude.json /usr/share/thala/harness/claude.json
 COPY crates/thala-daemon/harness/agy.json /usr/share/thala/harness/agy.json
+COPY crates/thala-daemon/harness/pi.json /usr/share/thala/harness/pi.json
 RUN <<'SH'
 mkdir -p /usr/local/libexec
 cat > /usr/local/libexec/thala-builtin-release.py <<'PY'
@@ -157,6 +164,8 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=120s --retries=3 CMD ["/
 
 FROM runtime-base AS real-harness
 COPY docker/harness/package.json docker/harness/package-lock.json /opt/harness/
+# pi is a physical wrapper (not an npm .bin symlink): it hands the granted key file to pi.
+COPY --chmod=0555 docker/harness/pi-wrapper.sh /opt/harness/bin/pi
 RUN cd /opt/harness && npm ci --omit=optional --no-audit --no-fund && \
     ln -sf ../node_modules/.bin/codex /opt/harness/bin/codex && \
     ln -sf ../node_modules/.bin/claude /opt/harness/bin/claude
@@ -166,25 +175,36 @@ ARG GH_VERSION
 ARG GH_LINUX_AMD64_SHA256
 ARG THALA_AGY_URL=
 ARG THALA_AGY_SHA256=
-ARG THALA_PI_URL=
-ARG THALA_PI_SHA256=
+COPY --from=thala-vendor / /tmp/thala-vendor/
 RUN set -eux; \
     curl --fail --location --silent --show-error "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_amd64.tar.gz" --output /tmp/gh.tar.gz; \
     printf '%s  %s\n' "$GH_LINUX_AMD64_SHA256" /tmp/gh.tar.gz | sha256sum --check --status; \
     tar -xzf /tmp/gh.tar.gz --strip-components=2 -C /usr/local/bin "gh_${GH_VERSION}_linux_amd64/bin/gh"; \
     rm /tmp/gh.tar.gz; \
-    test -n "$THALA_AGY_URL" && test -n "$THALA_AGY_SHA256" || { echo 'prod requires O-02 THALA_AGY_URL and THALA_AGY_SHA256' >&2; exit 1; }; \
-    test -n "$THALA_PI_URL" && test -n "$THALA_PI_SHA256" || { echo 'prod requires O-01 THALA_PI_URL and THALA_PI_SHA256' >&2; exit 1; }; \
-    curl --fail --location --silent --show-error "$THALA_AGY_URL" --output /opt/harness/bin/agy; \
-    printf '%s  %s\n' "$THALA_AGY_SHA256" /opt/harness/bin/agy | sha256sum --check --status; \
-    curl --fail --location --silent --show-error "$THALA_PI_URL" --output /opt/harness/bin/pi; \
-    printf '%s  %s\n' "$THALA_PI_SHA256" /opt/harness/bin/pi | sha256sum --check --status; \
-    chmod 0555 /usr/local/bin/gh /opt/harness/bin/agy /opt/harness/bin/pi
+    chmod 0555 /usr/local/bin/gh; \
+    mkdir -p /opt/harness-extra; \
+    if [ -e /tmp/thala-vendor/agy ]; then \
+      test -z "$THALA_AGY_URL" && test -n "$THALA_AGY_SHA256" || { echo 'THALA_AGY_FILE requires THALA_AGY_SHA256 and excludes THALA_AGY_URL' >&2; exit 1; }; \
+      printf '%s  %s\n' "$THALA_AGY_SHA256" /tmp/thala-vendor/agy | sha256sum --check --status; \
+      install -m 0555 /tmp/thala-vendor/agy /opt/harness-extra/agy; \
+    else \
+      case "${THALA_AGY_URL:+url}:${THALA_AGY_SHA256:+sha}" in \
+        url:sha) \
+          curl --fail --location --silent --show-error "$THALA_AGY_URL" --output /opt/harness-extra/agy; \
+          printf '%s  %s\n' "$THALA_AGY_SHA256" /opt/harness-extra/agy | sha256sum --check --status; \
+          chmod 0555 /opt/harness-extra/agy ;; \
+        :) ;; \
+        *) echo 'prod requires both THALA_AGY_URL and THALA_AGY_SHA256, or neither' >&2; exit 1 ;; \
+      esac; \
+    fi; \
+    rm -rf /tmp/thala-vendor
 
 FROM runtime-base AS prod
 ARG THALA_FAKE_HARNESSES
 ARG THALA_TEST_SUPPORT
+ARG THALA_HARNESS_ABSENT=""
 LABEL thala.flavor="prod"
+LABEL thala.harness-absent="${THALA_HARNESS_ABSENT}"
 RUN test "$THALA_FAKE_HARNESSES" = 0 && test "$THALA_TEST_SUPPORT" = 0
 COPY --from=builder /workspace/target/release/thala-init /opt/thala/bin/thala-init
 COPY --from=builder /workspace/target/release/thala-daemon /opt/thala/bin/thala-daemon
@@ -193,8 +213,7 @@ COPY --from=builder /workspace/target/release/thala /opt/thala/bin/thala
 COPY --from=builder /workspace/target/release/thala-installer /opt/thala/bin/thala-installer
 COPY --from=real-harness /opt/harness /opt/harness
 COPY --from=real-tools /usr/local/bin/gh /usr/local/bin/gh
-COPY --from=real-tools /opt/harness/bin/agy /opt/harness/bin/agy
-COPY --from=real-tools /opt/harness/bin/pi /opt/harness/bin/pi
+COPY --from=real-tools /opt/harness-extra/. /opt/harness/bin/
 RUN set -eux; \
     test -x /opt/thala/bin/thala-installer || { echo 'prod image requires thala-installer from WP12' >&2; exit 1; }; \
     python3 /usr/share/thala/generate-harness-versions.py --versions-env /usr/share/thala/versions.env --bin-dir /opt/harness/bin --output /opt/thala/harness-versions.json; \
@@ -209,6 +228,7 @@ FROM runtime-base AS ci-release
 ARG THALA_FAKE_HARNESSES
 ARG THALA_TEST_SUPPORT
 LABEL thala.flavor="ci-release"
+LABEL thala.harness-absent=""
 RUN test "$THALA_FAKE_HARNESSES" = 1 && test "$THALA_TEST_SUPPORT" = 0
 COPY --from=builder /workspace/target/release/thala-init /opt/thala/bin/thala-init
 COPY --from=builder /workspace/target/release/thala-daemon /opt/thala/bin/thala-daemon
@@ -231,6 +251,7 @@ FROM runtime-base AS ci-test
 ARG THALA_FAKE_HARNESSES
 ARG THALA_TEST_SUPPORT
 LABEL thala.flavor="ci-test"
+LABEL thala.harness-absent=""
 RUN test "$THALA_FAKE_HARNESSES" = 1 && test "$THALA_TEST_SUPPORT" = 1
 COPY --from=builder /workspace/target/release/thala-init /opt/thala/bin/thala-init
 COPY --from=test-builder /workspace/target/test-support/release/thala-daemon /opt/thala/bin/thala-daemon

@@ -48,7 +48,7 @@ fn s11_12_shipped_harness_tables_free_commands_disjoint_from_launch() {
     assert!(!pi.dispatch_enabled);
     assert_eq!(
         pi.identity_pointer.as_deref(),
-        Some("openai_response:/model")
+        Some("message_end:/message/model")
     );
 
     for (index, mut table) in tables.into_iter().enumerate() {
@@ -99,24 +99,47 @@ fn s11_12_shipped_harness_tables_free_commands_disjoint_from_launch() {
     }
 }
 
-#[test]
-fn s11_12_fake_pi_emits_openai_compatible_usage() {
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_thala-fake-harness"))
-        .env_clear()
-        .env("THALA_FAKE_AS", "pi")
-        .arg("--model")
-        .arg("fake-gpt")
-        .arg("--prompt-file")
-        .arg("ignored-prompt")
-        .output()
-        .expect("run the test-support fake harness");
-
+/// The fake pi mirrors the real `pi --mode json` stream; returns its assistant `message_end`.
+fn fake_pi_assistant_message(scenario: Option<&std::path::Path>) -> serde_json::Value {
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_thala-fake-harness"));
+    command.env_clear().env("THALA_FAKE_AS", "pi").args([
+        "--mode",
+        "json",
+        "--provider",
+        "anthropic",
+        "--model",
+        "fake-gpt",
+        "--no-session",
+    ]);
+    if let Some(scenario) = scenario {
+        command.env("THALA_FAKE_SCENARIO", scenario);
+    }
+    let output = command.output().expect("run the test-support fake harness");
     assert!(output.status.success());
-    let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(response["model"], "fake-gpt");
-    assert_eq!(response["usage"]["prompt_tokens"].as_u64(), Some(0));
-    assert_eq!(response["usage"]["completion_tokens"].as_u64(), Some(0));
-    assert_eq!(response["usage"]["total_tokens"].as_u64(), Some(0));
+    let events = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(events.first().unwrap()["type"], "session");
+    let ends = events
+        .iter()
+        .filter(|event| event["type"] == "message_end")
+        .collect::<Vec<_>>();
+    assert_eq!(ends.len(), 1);
+    assert_eq!(ends[0]["message"]["role"], "assistant");
+    assert_eq!(ends[0]["message"]["provider"], "anthropic");
+    ends[0]["message"].clone()
+}
+
+#[test]
+fn s11_12_fake_pi_emits_pi_json_event_stream() {
+    let message = fake_pi_assistant_message(None);
+    assert_eq!(message["model"], "fake-gpt");
+    assert_eq!(
+        message["usage"],
+        json!({"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0})
+    );
 }
 
 #[test]
@@ -126,39 +149,23 @@ fn s11_12_fake_pi_preserves_explicit_usage_and_can_omit_usage() {
     for usage in [
         json!({}),
         json!(null),
-        json!({"prompt_tokens": 1200, "completion_tokens": 300, "total_tokens": "bad"}),
-        json!({"prompt_tokens": 1200, "completion_tokens": 300}),
-        json!({"prompt_tokens": null, "completion_tokens": 300, "total_tokens": 300}),
-        json!({"prompt_tokens": 1200, "completion_tokens": 300, "total_tokens": 1499}),
-        json!({"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}),
-        json!({"prompt_tokens": 1200, "completion_tokens": 300, "total_tokens": 1500}),
+        json!({"input": 1200, "output": 300, "cacheRead": 0, "cacheWrite": 0, "totalTokens": "bad"}),
+        json!({"input": 1200, "output": 300, "cacheRead": 0, "cacheWrite": 0}),
+        json!({"input": null, "output": 300, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 300}),
+        json!({"input": 1200, "output": 300, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 1499}),
+        json!({"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0}),
+        json!({"input": 1200, "output": 300, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 1500}),
     ] {
         fs::write(&scenario_path, json!({"pi_usage": usage}).to_string()).unwrap();
-        let output = std::process::Command::new(env!("CARGO_BIN_EXE_thala-fake-harness"))
-            .env_clear()
-            .env("THALA_FAKE_AS", "pi")
-            .env("THALA_FAKE_SCENARIO", &scenario_path)
-            .args(["--model", "fake-gpt", "--prompt-file", "ignored-prompt"])
-            .output()
-            .unwrap();
-        assert!(output.status.success());
-        let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(response["model"], "fake-gpt");
-        assert_eq!(response.get("usage"), Some(&usage));
+        let message = fake_pi_assistant_message(Some(&scenario_path));
+        assert_eq!(message["model"], "fake-gpt");
+        assert_eq!(message.get("usage"), Some(&usage));
     }
 
     fs::write(&scenario_path, br#"{"pi_omit_usage":true}"#).unwrap();
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_thala-fake-harness"))
-        .env_clear()
-        .env("THALA_FAKE_AS", "pi")
-        .env("THALA_FAKE_SCENARIO", &scenario_path)
-        .args(["--model", "fake-gpt", "--prompt-file", "ignored-prompt"])
-        .output()
-        .unwrap();
-    assert!(output.status.success());
-    let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(response["model"], "fake-gpt");
-    assert!(response.get("usage").is_none());
+    let message = fake_pi_assistant_message(Some(&scenario_path));
+    assert_eq!(message["model"], "fake-gpt");
+    assert!(message.get("usage").is_none());
 }
 
 #[cfg(target_os = "linux")]
@@ -261,14 +268,14 @@ fn s11_12_pi_discover_six_fields_no_network_from_disposable_cached_home() {
     let source = std::path::Path::new(&config.paths.credential_source_dir);
     fs::create_dir_all(source.join("pi")).unwrap();
     let secret = b"pi-cached-discovery-fixture-secret";
-    let key = source.join("pi/pi.key");
+    let key = source.join("pi/key");
     fs::write(&key, secret).unwrap();
     config.api_profiles = vec![ApiProfileRecord {
         profile: "fixture".into(),
         endpoint: ApiEndpointKind::LiteLlm,
         base_url: "http://127.0.0.1:1/v1".into(),
         models: vec!["fake-gpt".into()],
-        key_file: "pi/pi.key".into(),
+        key_file: "pi/key".into(),
         unit_kind: BudgetUnitKind::KiloTokens,
         reserve_units_per_job: Units(10),
         budget_version: 1,
@@ -361,7 +368,7 @@ fn start_formal_pi_discovery(key: Option<&[u8]>, base_url: &str) -> PiDiscoveryF
     fs::create_dir_all(&credential_source).unwrap();
     if let Some(key) = key {
         fs::create_dir_all(credential_source.join("pi")).unwrap();
-        fs::write(credential_source.join("pi/pi.key"), key).unwrap();
+        fs::write(credential_source.join("pi/key"), key).unwrap();
     }
 
     let profile = ApiProfileRecord {
@@ -369,7 +376,7 @@ fn start_formal_pi_discovery(key: Option<&[u8]>, base_url: &str) -> PiDiscoveryF
         endpoint: ApiEndpointKind::LiteLlm,
         base_url: base_url.into(),
         models: vec!["fake-gpt".into()],
-        key_file: "pi/pi.key".into(),
+        key_file: "pi/key".into(),
         unit_kind: BudgetUnitKind::KiloTokens,
         reserve_units_per_job: Units(10),
         budget_version: 1,

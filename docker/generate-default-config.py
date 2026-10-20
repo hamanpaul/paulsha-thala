@@ -5,6 +5,11 @@ import json
 import pathlib
 import sys
 
+# The single M4 pi API profile (provider Anthropic, model claude-haiku-5-5 for testing).
+PI_PROFILE = "anthropic"
+PI_API_BUDGET_KILO_TOKENS = 72000
+PI_RESERVE_KILO_TOKENS_PER_JOB = 200
+
 
 def main() -> int:
     if len(sys.argv) != 3:
@@ -26,7 +31,7 @@ def main() -> int:
     }
     harness_tables = [
         json.loads((harness_dir / f"{name}.json").read_text(encoding="utf-8"))
-        for name in ("codex", "claude", "agy")
+        for name in ("codex", "claude", "agy", "pi")
     ]
     config = {
         "paths": {
@@ -86,7 +91,26 @@ def main() -> int:
         "credential_poll_secs": 30,
         "discovery_uid": uid_pairs["THALA_DISCOVERY_UID"][0],
         "forge_uid": uid_pairs["THALA_FORGE_UID"][0],
-        "api_budget_limits": {},
+        # pi API budget (T-23 unit: kilo_tokens), m4-wp14-vendor-rulings: the owner set
+        # USD 200 per month. Converted at Haiku 5.5's highest per-token price (output above a
+        # 100K prompt, USD 2.50 per million tokens) times the 1.1 inference_geo multiplier:
+        # 200 / 2.75 = 72.7M tokens, rounded down to 72,000 kilo_tokens so it cannot overspend.
+        # The owner may raise it later (docs/runbook/j2.md).
+        "api_budget_limits": {PI_PROFILE: PI_API_BUDGET_KILO_TOKENS},
+        "api_profiles": [
+            {
+                "profile": PI_PROFILE,
+                "endpoint": "anthropic",
+                # Recorded only: pi always calls the official Anthropic endpoint (M4 supports
+                # no other endpoint; m4-wp14-vendor-r1-rulings (3)).
+                "base_url": "https://api.anthropic.com",
+                "models": ["claude-haiku-5-5"],
+                "key_file": "pi/key",
+                "unit_kind": "kilo_tokens",
+                "reserve_units_per_job": PI_RESERVE_KILO_TOKENS_PER_JOB,
+                "budget_version": 1,
+            }
+        ],
         "docker_api_reachable_ack": False,
         "docker_probe_secs": 300,
         "release_probe_uid": uid_pairs["THALA_RELEASE_PROBE_UID"][0],

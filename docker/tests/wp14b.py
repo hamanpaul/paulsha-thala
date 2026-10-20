@@ -14,7 +14,6 @@ from pathlib import Path
 import re
 import shutil
 import signal
-import subprocess
 import sys
 import tempfile
 import uuid
@@ -27,10 +26,6 @@ REQUIRED = ('F-INIT4', 'F-INIT5', 'F-IMG1', 'F-IMG2', 'F-IMG3', 'F-IMG4',
             'F-CT1', 'F-CT2', 'F-CT3', 'F-CT5', 'F-CT7',
             'F-ISO4', 'F-ISO12', 'F-ISO14', 'F-SNAP6')
 ROOT_TESTS = {
-    'F-CT1': 'm4_wp8::s17d_1_candidate_test_cannot_read_state_db',
-    'F-CT2': 'm4_wp8::s17d_1_candidate_test_cannot_connect_monitor_socket',
-    'F-CT3': 'm4_wp8::s17d_1_candidate_test_cannot_modify_releases_current',
-    'F-ISO14': 'm4_wp8::s11_6_lease_process_groups_exclude_core_and_shared_groups',
     'F-ISO4': 'm4_wp8::s11_6_job_cannot_write_shared_objects_and_commits_land_in_attempt_dir',
     'F-ISO12': 'm4_wp8::s11_6_reused_uid_cannot_alter_prior_attempt_objects',
 }
@@ -146,12 +141,13 @@ class Driver(wp14.Driver):
         print('PASS input identity and every shipping sha256', flush=True)
 
     def source_mounts(self):
-        return ['--mount', f'type=bind,src={self.root / "docker/tests"},dst=/wp14b,readonly']
+        return ['--mount', f'type=bind,src={self.root / "docker/tests"},dst=/wp14b,readonly',
+                '--mount', f'type=bind,src={self.root / "docker/harness"},dst=/wp14b-input,readonly']
 
     def once(self, image, *args, mounts=(), user='0', env=(), timeout=120, check=True):
         name = self.prefix + '-once-' + uuid.uuid4().hex[:8]
         self.containers.append(name)
-        extra_env = list(env)
+        extra_env = ['--env', 'PYTHONDONTWRITEBYTECODE=1', *env]
         if hasattr(self, 'harness_absent') and self.harness_absent:
             extra_env.extend(['--env', 'THALA_HARNESS_ABSENT=' + self.harness_absent])
         return self.dock('run', '--rm', '--name', name, '--network', 'none', '--read-only',
@@ -177,10 +173,11 @@ class Driver(wp14.Driver):
 USER root
 WORKDIR /wp14/source
 COPY . .
-ENV CARGO_HOME=/tmp/cargo CARGO_TARGET_DIR=/wp14/target CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 THALA_BUILD_SOURCE_TREE={self.source_tree}
+ENV PYTHONDONTWRITEBYTECODE=1 CARGO_HOME=/tmp/cargo CARGO_TARGET_DIR=/wp14/target CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 THALA_BUILD_SOURCE_TREE={self.source_tree}
 RUN mkdir -p /tmp/cargo && cp -a /opt/rust/cargo/registry /tmp/cargo/registry && chmod -R u+w /tmp/cargo && cargo test --locked -p thala-daemon --features test-support --test uid --test wp14b --no-run --message-format=json > /wp14/artifacts.jsonl
 RUN python3 docker/tests/wp14b.py stage-artifacts
 FROM {base}
+ENV PYTHONDONTWRITEBYTECODE=1
 ARG THALA_HARNESS_ABSENT="{self.harness_absent}"
 LABEL thala.flavor="prod"
 LABEL thala.harness-absent="{self.harness_absent}"
@@ -222,7 +219,7 @@ RUN python3 /wp14/source/docker/tests/wp14.py use-shipped-binaries && python3 /w
         dockerfile.write_text(f'''FROM {self.prefix}-prod-base AS build
 WORKDIR /source
 COPY . .
-ENV CARGO_HOME=/tmp/cargo CARGO_TARGET_DIR=/tmp/target THALA_BUILD_SOURCE_TREE={self.candidate_tree}
+ENV PYTHONDONTWRITEBYTECODE=1 CARGO_HOME=/tmp/cargo CARGO_TARGET_DIR=/tmp/target THALA_BUILD_SOURCE_TREE={self.candidate_tree}
 RUN mkdir -p /tmp/cargo && cp -a /opt/rust/cargo/registry /tmp/cargo/registry && chmod -R u+w /tmp/cargo && cargo build --offline --release --locked -p thala-daemon --bin thala-core
 FROM {self.prefix}-prod-base
 COPY --from=build /tmp/target/release/thala-core /wp14b-candidate/thala-core
@@ -258,8 +255,8 @@ COPY --from=build /tmp/target/release/thala-core /wp14b-candidate/thala-core
         try:
             function()
             row['result'] = 'PASS'
-        except (AssertionError, OSError, subprocess.SubprocessError, ValueError, KeyError) as error:
-            row['reason'] = str(error)
+        except Exception as error:
+            row['reason'] = type(error).__name__ + ': ' + str(error)
         self.evidence['fixtures'].append(row)
         print(row['result'] + ' ' + fixture + ' ' + json.dumps(row, sort_keys=True), flush=True)
 
@@ -326,7 +323,9 @@ def ctl_docker():
 def host(prod, release):
     driver = None
     evidence = {'prod': {}, 'ci_release': {}, 'fixtures': [], 'errors': []}
-    failed = False
+    # Success is earned only after every required body and owned-resource cleanup.
+    failed = True
+    fixtures_complete = cleanup_complete = False
     def interrupted(signum, frame):
         raise KeyboardInterrupt('WP14b interrupted by signal ' + str(signum))
     previous = signal.signal(signal.SIGTERM, interrupted)
@@ -342,15 +341,16 @@ def host(prod, release):
                 driver.case(fixture, lambda f=fixture: execute_fixture(driver, f),
                             driver.suite if fixture == 'F-C8B3' else driver.release)
         check_results(driver.evidence['fixtures'])
-    except (AssertionError, OSError, subprocess.SubprocessError, ValueError, KeyError, KeyboardInterrupt) as error:
-        failed = True
-        evidence['errors'].append(str(error))
+        fixtures_complete = True
+    except (Exception, KeyboardInterrupt) as error:
+        evidence['errors'].append(type(error).__name__ + ': ' + str(error))
         print('FAIL F-X0a ' + str(error), flush=True)
     finally:
         try:
             if driver is not None:
                 driver.close()
-        except (AssertionError, OSError, subprocess.SubprocessError) as error:
+            cleanup_complete = True
+        except (Exception, KeyboardInterrupt) as error:
             failed = True
             evidence['errors'].append('cleanup: ' + str(error))
             print('FAIL cleanup: ' + str(error), flush=True)
@@ -362,6 +362,12 @@ def host(prod, release):
                     'image_id': evidence['prod'].get('image_id'),
                     'flavor': evidence['prod'].get('labels', {}).get('thala.flavor'),
                     'reason': 'not run: prerequisites failed'})
+        try:
+            check_results(evidence['fixtures'])
+        except Exception as error:
+            failed = True
+            evidence['errors'].append(type(error).__name__ + ': ' + str(error))
+        failed = not (fixtures_complete and cleanup_complete) or bool(evidence['errors'])
         evidence['result'] = 'FAIL' if failed else 'PASS'
         if not failed:
             print('PASS F-X0a x0_prod_image_rerun_evidence image_id='

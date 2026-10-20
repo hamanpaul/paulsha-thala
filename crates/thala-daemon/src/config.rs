@@ -348,7 +348,14 @@ pub fn resolve_harness_executables(
         .map(|(_, value)| value.as_str())
         .unwrap_or(".COM;.EXE;.BAT;.CMD");
     let mut executables = BTreeMap::new();
+    let mut configured = std::collections::BTreeSet::new();
     for table in harness_tables {
+        if !configured.insert(table.harness) {
+            return Err(invalid_config(format!(
+                "duplicate executable configuration for {:?}",
+                table.harness
+            )));
+        }
         let default = match table.harness {
             HarnessKind::Codex => "codex",
             HarnessKind::Claude => "claude",
@@ -361,16 +368,15 @@ pub fn resolve_harness_executables(
             .map(|(_, value)| value.as_str())
             .filter(|value| !value.trim().is_empty())
             .unwrap_or(default);
-        let resolved = resolve_executable(requested, path, path_ext)?;
-        if executables
-            .insert(table.harness, resolved.to_string_lossy().into_owned())
-            .is_some()
-        {
-            return Err(invalid_config(format!(
-                "duplicate executable configuration for {:?}",
-                table.harness
-            )));
-        }
+        let resolved = match resolve_executable(requested, path, path_ext) {
+            Ok(resolved) => resolved,
+            // FM-09 / m4-wp14b-rulings (b): discovery interprets a missing
+            // entry as cli_present=false. Other harnesses and local gates keep
+            // running; malformed paths and other I/O errors still refuse startup.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        executables.insert(table.harness, resolved.to_string_lossy().into_owned());
     }
     Ok(executables)
 }

@@ -85,7 +85,7 @@ def inside_check(fixture):
             bin_path = Path('/opt/harness/bin/' + name)
             if bin_path.exists():
                 actual[name] = wp14.run([str(bin_path), '--version']).stdout.strip()
-        check_versions(manifest, actual, json.loads(Path('/wp14b/package-lock.json').read_text()), absent=absent)
+        check_versions(manifest, actual, json.loads(Path('/wp14b-input/package-lock.json').read_text()), absent=absent)
         print(json.dumps({'manifest': manifest, 'actual': actual, 'absent': sorted(absent)}, sort_keys=True))
     elif fixture == 'F-IMG5':
         status = Path('/proc/self/status').read_text()
@@ -163,6 +163,14 @@ def configuration(default, case):
     # Local worktree-exec gates are independent of these switches.
     for table in config['harness_tables']:
         table['dispatch_enabled'] = False
+    if case.startswith('F-ISO14-'):
+        # Worktree-exec always uses CandidateTest (§8.6). Exercise the image's
+        # four account ranges through the real daemon/lease/wrapper path without
+        # dispatching any harness. Swap whole configured pools, keeping them
+        # disjoint; record both original range and effective lease in evidence.
+        pool = case.removeprefix('F-ISO14-')
+        config['uid_pools']['candidate_test'], config['uid_pools'][pool] = (
+            config['uid_pools'][pool], config['uid_pools']['candidate_test'])
     if case == 'F-CT7':
         config['inherited_env']['PATH'] = (
             '/opt/thala/bin:/claim/worktrees/wp14b/job-launch-e2e/1/bin:'
@@ -229,6 +237,20 @@ print('WP14 stderr complete',file=sys.stderr,flush=True)
             shutil.copy2('/opt/thala/bin/' + name, repo / 'bin' / name)
     if case == 'F-CT5':
         script = CANDIDATE_DAEMON_SCRIPT
+    probe_case = case.removesuffix('-unsafe')
+    if probe_case in ('F-CT1', 'F-CT2', 'F-CT3') or case.startswith('F-ISO14-'):
+        probe_case = 'F-ISO14' if case.startswith('F-ISO14-') else probe_case
+        shutil.copy2('/wp14b/wp14b_probe.py', repo / 'wp14b_probe.py')
+        # Probe runs in the gate itself, after the shipping wrapper dropped UID
+        # and groups. No host-side setuid substitute can satisfy this assertion.
+        script = ("from wp14b_probe import probe\nimport os,json,time\nfrom pathlib import Path\n"
+                  "print('WP14 probe ready',flush=True)\n"
+                  "deadline=time.monotonic()+120\n"
+                  "while not Path('/claim/wp14/control/probe').exists():\n"
+                  "    assert time.monotonic()<deadline,'probe barrier timed out'\n"
+                  "    time.sleep(.02)\n"
+                  f"Path(os.environ['HOME'],'wp14b-probe.json').write_text(json.dumps(probe({probe_case!r})))\n"
+                  + script)
     (repo / 'check.py').write_text(script)
     for path in repo.rglob('*'):
         if '.git' not in path.parts:
@@ -295,9 +317,6 @@ class Runtime(wp14.Runtime):
         self.host.mkdir()
         for directory in ('config', 'skills', 'creds'):
             (self.host / directory).mkdir()
-        for source, target in (('wp14.py', 'wp14-observe.py'), ('wp14.py', 'wp14.py'),
-                               ('wp14b_cases.py', 'wp14b_cases.py')):
-            shutil.copy2(driver.root / 'docker/tests' / source, self.host / 'config' / target)
         self.label = self.name
         self.volumes, self.mounts = {}, []
         for kind in ('state', 'git', 'claim', 'releases'):
@@ -309,6 +328,7 @@ class Runtime(wp14.Runtime):
         for directory, destination in (('config', '/etc/thala'), ('skills', '/skills'),
                                         ('creds', '/run/thala-cred-src')):
             self.mounts.extend(['--mount', f'type=bind,src={self.host / directory},dst={destination}'])
+        self.mounts.extend(driver.source_mounts())
         self.helper('configure', case)
         self.start()
         if workload or case in ('F-IMG8', 'F-SNAP6'):
@@ -329,16 +349,20 @@ class Runtime(wp14.Runtime):
             self.start()
 
     def helper(self, action, *args):
-        return self.driver.once(self.driver.release, 'python3', '/etc/thala/wp14b_cases.py',
+        return self.driver.once(self.driver.release, 'python3', '/wp14b/wp14b_cases.py',
                                 action, *args, mounts=self.mounts)
+
+    def observe(self):
+        return json.loads(self.exec('python3', '/wp14b/wp14.py', 'observe').stdout)
 
     def start(self, image=None):
         driver = self.driver
         driver.containers.append(self.name)
-        mounts = [arg + ',readonly' if arg.startswith('type=bind,') else arg for arg in self.mounts]
-        extra_env = []
+        mounts = [arg + ',readonly' if arg.startswith('type=bind,') and 'readonly' not in arg.split(',')
+                  else arg for arg in self.mounts]
+        extra_env = ['--env', 'PYTHONDONTWRITEBYTECODE=1']
         if hasattr(driver, 'harness_absent') and driver.harness_absent:
-            extra_env = ['--env', 'THALA_HARNESS_ABSENT=' + driver.harness_absent]
+            extra_env += ['--env', 'THALA_HARNESS_ABSENT=' + driver.harness_absent]
         driver.dock('run', '-d', '--name', self.name, '--network', 'none', '--read-only',
                     '--cap-drop=ALL', '--cap-add=DAC_OVERRIDE', '--cap-add=SETUID', '--cap-add=SETGID',
                     '--cap-add=CHOWN', '--cap-add=FOWNER', '--cap-add=KILL',
@@ -481,9 +505,9 @@ print(json.dumps(found))
             assert data['instance'] != initial['instance']
         elif case == 'F-REL1':
             driver.once(driver.release, 'sh', '-ec',
-                        'cp /candidate /claim/wp14/thala-core; chmod 0555 /claim/wp14/thala-core',
+                        'cp /wp14b-candidate-input/thala-core /claim/wp14/thala-core; chmod 0555 /claim/wp14/thala-core',
                         mounts=['--mount', f'type=volume,src={runtime.volumes["claim"]},dst=/claim',
-                                '--mount', f'type=bind,src={driver.candidate_path},dst=/candidate,readonly'])
+                                '--mount', f'type=bind,src={driver.candidate_path.parent},dst=/wp14b-candidate-input,readonly'])
             manifest = driver.candidate_manifest
             assert manifest['source_tree'] != initial['builtin']['source_tree']
             runtime.cli('release', 'install', '--from', str(FIXTURE / 'thala-core'),
@@ -578,8 +602,7 @@ def check_snapshot(body, tables, versions, profiles, absent=()):
 
 def execute_fixture(driver, fixture):
     if fixture.startswith('F-IMG') and fixture != 'F-IMG8':
-        mounts = driver.source_mounts() + ['--mount',
-            f'type=bind,src={driver.root / "docker/harness/package-lock.json"},dst=/wp14b/package-lock.json,readonly']
+        mounts = driver.source_mounts()
         result = driver.once(driver.release, 'python3', '/wp14b/wp14b_cases.py', 'check', fixture, mounts=mounts)
         print(result.stdout, end='', flush=True)
         if fixture == 'F-IMG1':
@@ -594,6 +617,11 @@ def execute_fixture(driver, fixture):
             assert record['HostConfig']['PidMode'] != 'host'
             assert record['HostConfig']['NetworkMode'] == 'none'
             driver.dock('rm', '-f', runtime.name)
+        if fixture in ('F-IMG2', 'F-IMG4'):
+            discover_image(driver, fixture)
+        return
+    if fixture in ('F-CT1', 'F-CT2', 'F-CT3', 'F-ISO14'):
+        live_isolation(driver, fixture)
         return
     if fixture in ('F-INIT5', 'F-C8A1', 'F-C8B1', 'F-C8B3', 'F-C8C1', 'F-C8C2',
                    'F-REL1', 'F-CT5', 'F-CT7'):
@@ -603,17 +631,17 @@ def execute_fixture(driver, fixture):
     try:
         if fixture == 'F-INIT4':
             assert driver.prod_entrypoint == ['/usr/bin/tini', '-s', '--', '/opt/thala/bin/thala-init']
-            processes = json.loads(runtime.exec('python3', '/etc/thala/wp14b_cases.py', 'check', 'topology').stdout)
+            processes = json.loads(runtime.exec('python3', '/wp14b/wp14b_cases.py', 'check', 'topology').stdout)
             assert processes['tini'][0] == 1 and processes['thala-init'][1] == 1, processes
             assert processes['thala-daemon'][1] == processes['thala-init'][0] != 1, processes
         elif fixture == 'F-VOL3':
-            runtime.exec('python3', '/etc/thala/wp14b_cases.py', 'check', 'F-VOL3')
+            runtime.exec('python3', '/wp14b/wp14b_cases.py', 'check', 'F-VOL3')
             volume_mismatch(driver, runtime)
         elif fixture == 'F-VOL1':
             volume_mismatch(driver, runtime)
         elif fixture in ('F-IMG8', 'F-SNAP6'):
             if fixture == 'F-IMG8':
-                runtime.exec('python3', '/etc/thala/wp14b_cases.py', 'check', fixture)
+                runtime.exec('python3', '/wp14b/wp14b_cases.py', 'check', fixture)
             config = json.loads(runtime.exec('cat', CONFIG).stdout)
             versions = json.loads(runtime.exec('cat', '/opt/thala/harness-versions.json').stdout)
             runtime.cli('refresh', '--agents', '--json')
@@ -625,6 +653,108 @@ def execute_fixture(driver, fixture):
         else:
             raise AssertionError(('unimplemented prod fixture', fixture))
     finally:
+        driver.dock('rm', '-f', runtime.name, check=False)
+
+
+def discover_image(driver, fixture):
+    runtime = Runtime(driver, fixture)
+    try:
+        runtime.cli('refresh', '--agents', '--json')
+        body = runtime.wait_for('discovery reflects image binaries', lambda:
+            (body if body and len(body['discovered']) == 4 else None)
+            if (body := snapshot(runtime)) else None, timeout=60)
+        check_image_discovery(body, getattr(driver, 'harness_absent', ''))
+    finally:
+        driver.dock('rm', '-f', runtime.name, check=False)
+
+
+def check_image_discovery(body, absent):
+    absent = set(filter(None, absent.split(',')))
+    assert len(body['discovered']) == 4, body
+    assert {record['harness'] for record in body['discovered']} == {'codex', 'claude', 'agy', 'pi'}, body
+    for record in body['discovered']:
+        if record['harness'] in absent:
+            assert record['cli_present'] is False and record['version'] is None, record
+        else:
+            assert record['cli_present'] is True and record['version'], record
+
+
+def live_isolation(driver, fixture):
+    pools = ('planner', 'builder', 'reviewer', 'candidate_test') if fixture == 'F-ISO14' else (None,)
+    for pool in pools:
+        case = fixture + '-' + pool if pool else fixture
+        runtime = Runtime(driver, case, workload=True)
+        try:
+            before = probe_ready(runtime)
+            # Confirm these are existing product resources before an EACCES on
+            # their parent directory can conceal a missing/wrong target path.
+            runtime.exec('python3', '-c', '''import json,pathlib
+config=json.loads(pathlib.Path('/etc/thala/daemon.json').read_text())
+assert config['paths']['state_db']=='/state/state.db'
+assert config['paths']['monitor_endpoint']=='/state/monitor.sock'
+assert pathlib.Path('/state/state.db').is_file()
+assert pathlib.Path('/state/monitor.sock').is_socket()
+assert pathlib.Path('/releases/current').is_symlink()
+assert pathlib.Path('/releases/current/thala-core').is_file()
+''')
+            runtime.exec('touch', '/claim/wp14/control/probe')
+            before = runtime.submit()
+            config = json.loads(runtime.exec('cat', CONFIG).stdout)
+            home = (Path(config['paths']['candidate_test_root'])
+                    / f"{before['job_id']}@{before['attempt']}" / 'home')
+            report = json.loads(runtime.exec('cat', str(home / 'wp14b-probe.json')).stdout)
+            data = runtime.observe()
+            lease = next(row for row in data['uid_leases'] if
+                         (row['job_id'], row['attempt']) == (before['job_id'], before['attempt']))
+            assert report['fixture'] == fixture and report['uid'] == lease['uid'], (report, lease)
+            assert lease['pool'] == 'candidate_test' and lease['released_seq'] is None, lease
+            assert [lease['uid'], lease['gid']] in config['uid_pools']['candidate_test'], (lease, config['uid_pools'])
+            if fixture == 'F-ISO14':
+                from wp14b_probe import check_groups
+                check_groups(report['status'], lease['uid'])
+            driver.evidence.setdefault('live_probes', []).append({
+                'fixture': fixture, 'image_id': driver.release, 'flavor': 'prod',
+                'account_range': pool or 'candidate_test', 'lease': lease, 'probe': report})
+            runtime.finish(before)
+        finally:
+            runtime.diagnostics()
+            driver.dock('rm', '-f', runtime.name, check=False)
+    if fixture in ('F-CT1', 'F-CT2', 'F-CT3'):
+        unsafe_isolation(driver, fixture)
+
+
+def probe_ready(runtime):
+    job = runtime.wait_for('leased isolation gate launched', runtime.launched)
+    runtime.wait_for('leased gate at permission probe barrier', lambda:
+        'WP14 probe ready' in (runtime.observe()['logs'][f"{job['job_id']}@{job['attempt']}"]['stdout.log'] or ''))
+    return job
+
+
+def unsafe_isolation(driver, fixture):
+    """Make the *product-created* resource unsafe; the same leased probe must go red."""
+    runtime = Runtime(driver, fixture + '-unsafe', workload=True)
+    try:
+        before = probe_ready(runtime)
+        if fixture == 'F-CT1':
+            runtime.exec('chmod', '0755', '/state')
+            runtime.exec('chmod', '0644', '/state/state.db')
+        elif fixture == 'F-CT2':
+            runtime.exec('chmod', '0755', '/state')
+            runtime.exec('chmod', '0777', '/state/monitor.sock')
+        else:
+            runtime.exec('chmod', '0777', '/releases')
+        runtime.exec('touch', '/claim/wp14/control/probe')
+        data = runtime.wait_for('unsafe production resource rejected by probe', lambda: runtime.collected(before))
+        result = next(row for row in data['job_results'] if
+                      (row['job_id'], row['attempt']) == (before['job_id'], before['attempt']))
+        logs = data['logs'][f"{before['job_id']}@{before['attempt']}"]
+        assert result['outcome'] == 'failed', result
+        assert 'unexpectedly accessible to leased job' in logs['stderr.log'], logs
+        driver.evidence.setdefault('live_probes', []).append({
+            'fixture': fixture, 'image_id': driver.release, 'flavor': 'prod',
+            'counterexample': 'unsafe product-created resource', 'result': result})
+    finally:
+        runtime.diagnostics()
         driver.dock('rm', '-f', runtime.name, check=False)
 
 

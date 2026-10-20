@@ -4,6 +4,12 @@ import copy
 import importlib.util
 import pathlib
 import unittest
+import contextlib
+import io
+import json
+import tempfile
+from types import SimpleNamespace
+from unittest.mock import patch
 
 # Independently transcribed from m4-spec §12.3; do not derive the oracle from
 # the driver's list, or deleting a required fixture could silently pass.
@@ -27,6 +33,172 @@ class ProdRerunTests(unittest.TestCase):
     def driver(self):
         self.assertIsNotNone(self.module, 'F-X0a prod driver is missing')
         return self.module
+
+    def host_driver(self):
+        driver = object.__new__(self.driver().Driver)
+        driver.release = 'prod-id'
+        driver.suite = 'suite-id'
+        driver.evidence = {'prod': {'image_id': 'prod-id'}, 'ci_release': {},
+                           'fixtures': [], 'errors': []}
+        driver.verify_inputs = lambda: None
+        driver.build_images = lambda: None
+        driver.root_test = lambda name: None
+        driver.close = lambda: None
+        return driver
+
+    def run_host(self, driver, execute):
+        output = io.StringIO()
+        with patch.object(self.driver(), 'Driver', return_value=driver), \
+                patch.object(self.driver(), 'execute_fixture', side_effect=execute), \
+                contextlib.redirect_stdout(output):
+            status = self.driver().host('prod', 'release')
+        evidence = json.loads(next(line.removeprefix('EVIDENCE ') for line in
+                                   output.getvalue().splitlines() if line.startswith('EVIDENCE ')))
+        return status, evidence, output.getvalue()
+
+    def test_x0_type_error_same_job_never_reports_pass(self):
+        import wp14
+        driver = self.host_driver()
+        before = dict(job_id='gate', attempt=1, generation=1, runtime_instance_id='r',
+                      pid=17, process_start_time=19, nonce='n')
+        status, evidence, output = self.run_host(driver, lambda *_: wp14.same_job(before, None))
+        self.assertEqual(status, 1)
+        self.assertEqual(evidence['result'], 'FAIL')
+        self.assertNotIn('PASS F-X0a', output)
+        self.assertTrue(evidence['errors'])
+        self.assertEqual(len(evidence['fixtures']), 26)
+        self.assertTrue(any(row['result'] == 'FAIL' for row in evidence['fixtures']))
+
+    def test_x0_unexpected_prerequisite_and_cleanup_exceptions_emit_failed_evidence(self):
+        for phase in ('verify_inputs', 'close'):
+            driver = self.host_driver()
+            def broken():
+                raise TypeError('unexpected ' + phase)
+            setattr(driver, phase, broken)
+            with self.subTest(phase=phase):
+                status, evidence, output = self.run_host(driver, lambda *_: None)
+                self.assertEqual(status, 1)
+                self.assertEqual(evidence['result'], 'FAIL')
+                self.assertTrue(evidence['errors'])
+                self.assertNotIn('PASS F-X0a', output)
+
+    def test_x0_success_requires_complete_results_and_cleanup(self):
+        status, evidence, output = self.run_host(self.host_driver(), lambda *_: None)
+        self.assertEqual(status, 0)
+        self.assertEqual(evidence['result'], 'PASS')
+        self.assertIn('PASS F-X0a', output)
+        self.driver().check_results(evidence['fixtures'])
+
+    def test_img_docker_mounts_are_readonly_directories_and_disable_bytecode(self):
+        import wp14b_cases
+        driver = self.host_driver()
+        driver.root = pathlib.Path(__file__).resolve().parents[2]
+        driver.prefix = 'thala-wp14-regression'
+        driver.containers = []
+        calls = []
+        driver.dock = lambda *args, **kw: (calls.append(args) or SimpleNamespace(stdout=''))
+        with patch.object(wp14b_cases, 'discover_image'):
+            wp14b_cases.execute_fixture(driver, 'F-IMG4')
+        args = calls[0]
+        self.assertIn('PYTHONDONTWRITEBYTECODE=1', args)
+        for index, value in enumerate(args):
+            if value == '--mount':
+                mount = dict(part.split('=', 1) for part in args[index + 1].split(',') if '=' in part)
+                if mount['type'] == 'bind':
+                    self.assertTrue(pathlib.Path(mount['src']).is_dir(), args)
+                    self.assertIn('readonly', args[index + 1].split(','))
+
+    def test_ct_prod_fixtures_are_executed_on_real_runtime(self):
+        # Routing a real-resource fixture to uid's self-built layout must fail.
+        import wp14b_cases
+        for name in ('F-CT1', 'F-CT2', 'F-CT3', 'F-ISO14'):
+            with self.subTest(fixture=name):
+                self.assertNotIn(name, self.driver().ROOT_TESTS)
+                with patch.object(wp14b_cases, 'Runtime', side_effect=RuntimeError('prod runtime reached')):
+                    with self.assertRaisesRegex(RuntimeError, 'prod runtime reached'):
+                        wp14b_cases.execute_fixture(self.host_driver(), name)
+
+    def test_ct_permission_probe_rejects_readable_real_resource(self):
+        # The same probe used inside the leased gate must reject an accessible DB.
+        import wp14b_probe
+        with tempfile.TemporaryDirectory() as directory:
+            database = pathlib.Path(directory) / 'state.db'
+            database.write_bytes(b'production state')
+            with self.assertRaisesRegex(AssertionError, 'state'):
+                wp14b_probe.probe('F-CT1', state_db=database)
+
+    def test_ct_permission_probe_rejects_connectable_real_socket(self):
+        import wp14b_probe
+        # Transport is the only substitute: pure host regressions also run in
+        # sandboxes that forbid socket(). The real probe must reject a successful
+        # connect, and must not confuse a missing endpoint with access denial.
+        with patch.object(wp14b_probe.socket, 'socket') as transport:
+            connection = transport.return_value.__enter__.return_value
+            connection.connect.return_value = None
+            with self.assertRaisesRegex(AssertionError, 'socket'):
+                wp14b_probe.probe('F-CT2')
+            connection.connect.side_effect = FileNotFoundError(2, 'missing')
+            with self.assertRaises(AssertionError):
+                wp14b_probe.probe('F-CT2')
+            connection.connect.side_effect = PermissionError(13, 'denied')
+            self.assertEqual(wp14b_probe.probe('F-CT2')['socket_errno'], 13)
+
+    def test_iso14_rejects_shared_groups_and_wrong_primary_gid(self):
+        import wp14b_probe
+        valid = 'Uid:\t24300\t24300\t24300\t24300\nGid:\t24300\t24300\t24300\t24300\nGroups:\t\n'
+        wp14b_probe.check_groups(valid, 24300)
+        for bad in (valid.replace('Groups:\t', 'Groups:\t23003'),
+                    valid.replace('Gid:\t24300', 'Gid:\t23003')):
+            with self.assertRaises(AssertionError):
+                wp14b_probe.check_groups(bad, 24300)
+
+    def test_img_discovery_requires_each_absent_harness_record(self):
+        import wp14b_cases
+        self.assertTrue(hasattr(wp14b_cases, 'check_image_discovery'), 'image discovery oracle missing')
+        body = {'discovered': [
+            {'harness': 'codex', 'cli_present': True, 'version': 'codex-cli 0.162.1'},
+            {'harness': 'claude', 'cli_present': True, 'version': '2.1.300'},
+            {'harness': 'agy', 'cli_present': False, 'version': None},
+            {'harness': 'pi', 'cli_present': False, 'version': None}]}
+        wp14b_cases.check_image_discovery(body, 'agy,pi')
+        bad = copy.deepcopy(body)
+        bad['discovered'][2] = dict(body['discovered'][0])
+        with self.assertRaises(AssertionError):
+            wp14b_cases.check_image_discovery(bad, 'agy,pi')
+        bad = copy.deepcopy(body)
+        bad['discovered'][2]['cli_present'] = True
+        with self.assertRaises(AssertionError):
+            wp14b_cases.check_image_discovery(bad, 'agy,pi')
+
+    def test_runtime_sources_stay_readonly_and_disable_bytecode(self):
+        import wp14b_cases
+        driver = self.host_driver()
+        driver.prefix = 'thala-wp14-regression'
+        driver.root = pathlib.Path(__file__).resolve().parents[2]
+        driver.containers = []
+        calls = []
+        driver.dock = lambda *args, **kwargs: calls.append(args)
+        runtime = object.__new__(wp14b_cases.Runtime)
+        runtime.driver, runtime.case, runtime.name = driver, 'F-CT1', 'thala-wp14-regression-ct1'
+        runtime.mounts = driver.source_mounts()
+        runtime.ready = lambda: None
+        runtime.start()
+        args = calls[0]
+        self.assertIn('PYTHONDONTWRITEBYTECODE=1', args)
+        for index, arg in enumerate(args):
+            if arg == '--mount':
+                self.assertEqual(args[index + 1].split(',').count('readonly'), 1)
+
+    def test_ct_permission_probe_rejects_writable_release(self):
+        import wp14b_probe
+        with tempfile.TemporaryDirectory() as directory:
+            releases = pathlib.Path(directory)
+            build = releases / 'build-prod'
+            build.mkdir()
+            (build / 'thala-core').write_bytes(b'production core')
+            (releases / 'current').symlink_to(build.name)
+            with self.assertRaisesRegex(AssertionError, 'release'):
+                wp14b_probe.probe('F-CT3', releases=releases)
 
     def test_x0_sha256_mismatch_fails_for_every_shipping_path(self):
         driver = self.driver()

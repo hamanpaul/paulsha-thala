@@ -467,9 +467,10 @@ class ProdRerunRound4Tests(unittest.TestCase):
     def observation(self):
         job = dict(job_id='gate', claim_id='wp14b', attempt=1, generation=1,
                    runtime_instance_id='r', pid=17, process_start_time=19,
-                   nonce='n', state='launched')
+                   nonce='n', state='launched', expected_build_id=None)
         logs = {'stdout.log': '', 'stderr.log': 'WP14 before stderr\n',
-                'terminal.json': None, 'wrapper.stderr.log': ''}
+                'terminal.json': None, 'wrapper.stderr.log': '',
+                'launch.json': {'build_input': 'no_candidate'}}
         return {'jobs': [job], 'logs': {'gate@1': logs}, 'job_results': []}
 
     def test_c8a1_live_barrier_uses_stderr_before_stdout_capture_is_published(self):
@@ -610,6 +611,98 @@ class ProdRerunRound4Tests(unittest.TestCase):
             with self.subTest(field=field, bad=bad), self.assertRaises(AssertionError):
                 runtime.finish(job)
             logs[field] = original
+
+    def test_r5_no_candidate_gate_with_expected_build_is_rejected_by_the_driver(self):
+        import wp14b_cases
+        data = self.observation()
+        job = data['jobs'][0]
+        logs = data['logs']['gate@1']
+        logs.update({'stdout.log': 'WP14 before stdout\nWP14 stdout complete\n',
+                     'stderr.log': 'WP14 before stderr\nWP14 stderr complete\n',
+                     'terminal.json': {'exit_code': 0}})
+        # Even an (impossible) applied result must not pass with the r4 binding.
+        data['job_results'] = [dict(job_id='gate', attempt=1, outcome='completed',
+                                    acceptance='applied', mismatch_json='[]')]
+        runtime = self.runtime(data)
+        runtime.release_job = lambda: None
+        runtime.collected = lambda before: data
+        job['expected_build_id'] = 'pinned-tree'
+        with self.assertRaises(AssertionError) as error:
+            runtime.finish(job)
+        self.assertIn('no_candidate gate pins an expected build', str(error.exception))
+        job['expected_build_id'] = None
+        runtime.finish(job)
+        check = wp14b_cases.check_gate_binding
+        for case in ('F-INIT5', 'F-C8A1', 'F-C8B1', 'F-C8B3', 'F-C8C1', 'F-C8C2', 'F-REL1',
+                     'F-CT1', 'F-CT2', 'F-CT3', 'F-CT5', 'F-ISO14'):
+            with self.subTest(case=case):
+                check(case, {'expected_build_id': None}, {'build_input': 'no_candidate'})
+                with self.assertRaises(AssertionError):
+                    check(case, {'expected_build_id': 'x'}, {'build_input': 'no_candidate'})
+                with self.assertRaises(AssertionError):
+                    check(case, {'expected_build_id': None}, None)
+                with self.assertRaises(AssertionError):
+                    check(case, {'expected_build_id': None}, {'build_input': 'current_candidate'})
+        # F-CT7 is the deliberate history-only counterexample and must stay pinned.
+        check('F-CT7', {'expected_build_id': 'wrong'}, {'build_input': 'no_candidate'})
+        with self.assertRaises(AssertionError):
+            check('F-CT7', {'expected_build_id': None}, {'build_input': 'no_candidate'})
+
+    def test_r5_only_c8c1_maps_its_gate_stage_for_core_retry(self):
+        import wp14b_cases
+        for case in ('F-INIT5', 'F-C8A1', 'F-C8B1', 'F-C8B3', 'F-C8C2', 'F-REL1', 'F-CT1',
+                     'F-CT5', 'F-CT7', 'F-ISO14-builder', 'cancel-after-restart'):
+            with self.subTest(case=case):
+                env = wp14b_cases.gate_input_env(case, 'check.py', 'runner=worktree-exec')
+                self.assertFalse(any(item.startswith('THALA_WP14B_RETRY_STAGE=') for item in env), env)
+        env = wp14b_cases.gate_input_env('F-C8C1', 'check.py', 'runner=worktree-exec')
+        self.assertIn('THALA_WP14B_RETRY_STAGE=1', env)
+        self.assertIn('THALA_WP14B_GATE_COMMAND=check.py', env)
+
+    def test_r5_c8c1_closes_dispatch_before_finishing_the_retried_attempt(self):
+        import wp14b_cases
+        calls = []
+        before = dict(job_id='j', claim_id='wp14b', attempt=1, runtime_instance_id='r1')
+        after = dict(job_id='j', claim_id='wp14b', attempt=2, runtime_instance_id='r2',
+                     created_seq=10)
+        data = {'counts': {'claims': 1}, 'instance': 'i2',
+                'process_tree_exits': [dict(job_id='j', attempt=1, reason='runtime_instance_changed',
+                                            observed_seq=6)],
+                'uid_leases': [dict(job_id='j', attempt=1, processes_cleared_seq=5)]}
+
+        class Fake:
+            name = 'thala-wp14-f-c8c1'
+            def __init__(self, driver, case, workload=False):
+                calls.append(('init', case, workload))
+            def submit(self):
+                return before
+            def observe(self):
+                return data
+            def start(self):
+                calls.append(('start',))
+            def wait_for(self, description, probe, timeout=120):
+                return probe()
+            def launched(self, claim='wp14b', *, after_attempt=0):
+                calls.append(('launched', after_attempt))
+                return after
+            def cli(self, *args, **kwargs):
+                calls.append(('cli',) + args)
+            def finish(self, job, same=True):
+                calls.append(('finish', job['attempt']))
+            def diagnostics(self):
+                calls.append(('diagnostics',))
+
+        driver = SimpleNamespace(dock=lambda *args, **kwargs: calls.append(('dock',) + args))
+        with patch.object(wp14b_cases, 'Runtime', Fake):
+            wp14b_cases.lifecycle(driver, 'F-C8C1')
+        self.assertIn(('launched', 1), calls)
+        drain = calls.index(('cli', 'drain', '--reason', 'operator'))
+        self.assertLess(calls.index(('dock', 'rm', '-f', Fake.name)), drain)
+        self.assertLess(drain, calls.index(('finish', 2)))
+        # A retry that is not a new runtime instance must still fail.
+        after['runtime_instance_id'] = 'r1'
+        with patch.object(wp14b_cases, 'Runtime', Fake), self.assertRaises(AssertionError):
+            wp14b_cases.lifecycle(driver, 'F-C8C1')
 
     def test_img_snapshot_combines_split_records_and_excludes_isolated_snapshots(self):
         import wp14b_cases

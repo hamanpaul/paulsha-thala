@@ -278,6 +278,32 @@ def prepare(case):
         os.chown(path, CORE, CORE)
 
 
+def gate_input_env(case, command, required):
+    """Inputs for wp14b_prepare_gate_input; only F-C8C1 maps its gate stage to AC-1."""
+    env = ['THALA_WP14B_GATE_COMMAND=' + command, 'THALA_WP14B_GATE_ENV=' + required]
+    if case == 'F-C8C1':
+        # §5.5 row 1 requires the retry rules' attempt+1; the Core only re-derives a
+        # stage an acceptance criterion maps to (wp14b.rs gate_input_facts).
+        env.append('THALA_WP14B_RETRY_STAGE=1')
+    return env
+
+
+def check_gate_binding(case, job, launch):
+    """Reject a gate whose binding can never be applied, before judging acceptance.
+
+    A worktree-exec gate without a candidate input reports no actual build
+    (thala-domain actual_build_from_location), so a pinned expected build makes
+    every result history-only. Only F-CT7 pins a deliberately wrong one.
+    """
+    assert launch, ('gate launch record missing', case, job)
+    assert launch.get('build_input') == 'no_candidate', ('WP14b gates have no candidate input', case, launch)
+    expected = job.get('expected_build_id')
+    if case == 'F-CT7':
+        assert expected, ('F-CT7 must pin the wrong expected build', job)
+    else:
+        assert expected is None, ('no_candidate gate pins an expected build', case, job, launch)
+
+
 CANDIDATE_DAEMON_SCRIPT = r'''import fixture_pkg,json,os,pathlib,subprocess,sys,time
 assert fixture_pkg.VALUE == 17
 state=pathlib.Path(os.environ['HOME']).parent/'state'
@@ -356,8 +382,7 @@ class Runtime(wp14.Runtime):
             if case == 'F-CT7':
                 command = 'command -v thala; thala --help'
                 required = ''
-            result = driver.once(driver.suite, '/usr/bin/env',
-                'THALA_WP14B_GATE_COMMAND=' + command, 'THALA_WP14B_GATE_ENV=' + required,
+            result = driver.once(driver.suite, '/usr/bin/env', *gate_input_env(case, command, required),
                 '/wp14/tests/wp14b', '--exact', 'wp14b_prepare_gate_input', '--nocapture',
                 mounts=self.mounts, user=f'{CORE}:{CORE}')
             wp14.check_libtest(['wp14b_prepare_gate_input'], result.stdout)
@@ -445,6 +470,8 @@ class Runtime(wp14.Runtime):
                    and row['attempt'] == before['attempt']]
         assert len(results) == 1, results
         result = results[0]
+        check_gate_binding(self.case, after,
+                           data['logs'][f"{before['job_id']}@{before['attempt']}"]['launch.json'])
         if self.case == 'F-CT7':
             logs = data['logs'][f"{before['job_id']}@{before['attempt']}"]
             assert '/opt/thala/bin/thala' in logs['stdout.log'], logs
@@ -534,6 +561,11 @@ print(json.dumps(found))
             wp14.confirm_retry(before, after, exit_row, lease)
             for table, count in initial['counts'].items():
                 assert data['counts'][table] >= count, (table, count, data['counts'])
+            # The gate has no candidate, so it yields no evidence and AC-1 stays open: the
+            # Core would derive the stage again after this attempt completes. Close dispatch
+            # first (running jobs continue and are collected) so that finish() can check
+            # that the retried attempt completes without another attempt.
+            runtime.cli('drain', '--reason', 'operator')
             runtime.finish(after)
         elif case == 'F-C8C2':
             runtime.exec('/bin/kill', '-STOP', str(initial['core-runtime']['pid']))
@@ -852,6 +884,7 @@ def unsafe_isolation(driver, fixture):
         result = next(row for row in data['job_results'] if
                       (row['job_id'], row['attempt']) == (before['job_id'], before['attempt']))
         logs = data['logs'][f"{before['job_id']}@{before['attempt']}"]
+        check_gate_binding(fixture, before, logs['launch.json'])
         assert result['outcome'] == 'failed', result
         assert 'unexpectedly accessible to leased job' in logs['stderr.log'], logs
         driver.evidence.setdefault('live_probes', []).append({

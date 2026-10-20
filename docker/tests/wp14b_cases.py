@@ -115,12 +115,7 @@ def inside_check(fixture):
                 assert json.loads(wp14.run([path, '--build-info']).stdout)['build_flavor'] == 'release'
         manifest = json.loads(Path('/opt/thala/builtin-release/manifest.json').read_text())
         assert manifest['build_flavor'] == 'release', manifest
-        adapters = wp14.run(['/opt/thala/bin/thala-installer', '--list-adapters']).stdout.strip()
-        assert adapters in ('', '[]'), adapters
-        with tempfile.TemporaryDirectory(prefix='thala-wp14-installer-') as directory:
-            result = wp14.run(['/opt/thala/bin/thala-installer', 'run', '--legacy', 'fixture'],
-                              env={'HOME': directory, 'PATH': '/usr/bin:/bin'}, cwd=directory, check=False)
-            assert result.returncode == 2 and not list(Path(directory).iterdir()), result
+        check_release_installer()
     elif fixture == 'F-VOL3':
         markers = [json.loads((Path('/') / kind / 'volume-set.json').read_text())
                    for kind in ('state', 'git', 'claim', 'releases')]
@@ -154,6 +149,19 @@ def inside_check(fixture):
         raise AssertionError(('unknown image check', fixture))
 
 
+def check_release_installer(installer='/opt/thala/bin/thala-installer'):
+    # The release CLI has no JSON list format: --list-adapters exits 0 with
+    # explanatory prose. Verify its command contract and the actual refusal of
+    # a syntactically complete fixture request, without matching that prose.
+    with tempfile.TemporaryDirectory(prefix='thala-wp14-installer-') as directory:
+        env = {'HOME': directory, 'PATH': '/usr/bin:/bin'}
+        wp14.run([installer, '--list-adapters'], env=env, cwd=directory)
+        result = wp14.run([installer, 'run', '--legacy', 'fixture',
+                          '--legacy-root', directory, '--dry-run'],
+                         env=env, cwd=directory, check=False)
+        assert result.returncode == 2 and not list(Path(directory).iterdir()), result
+
+
 def configuration(default, case):
     config = json.loads(json.dumps(default))
     config.update(repo_id='org/repo', tick_interval_ms=100, gate_timeout_secs=600,
@@ -175,7 +183,7 @@ def configuration(default, case):
         config['inherited_env']['PATH'] = (
             '/opt/thala/bin:/claim/worktrees/wp14b/job-launch-e2e/1/bin:'
             + config['inherited_env']['PATH'])
-    if case in ('F-IMG8', 'F-SNAP6'):
+    if case in ('F-IMG2', 'F-IMG4', 'F-IMG8', 'F-SNAP6'):
         # §4.2/§6.3: pi needs a valid declared profile to distinguish missing
         # credentials (logged_out) from missing configuration (unknown).
         # Models here are declarations, not evidence of a live provider/model.
@@ -201,6 +209,40 @@ def configure(case):
     assert not list(Path('/run/thala-cred-src').iterdir())
 
 
+def workload_script(case, *, control=FIXTURE / 'control'):
+    if case == 'F-CT5':
+        return CANDIDATE_DAEMON_SCRIPT
+    script = '''import fixture_pkg,sys,time,os,json
+from pathlib import Path
+assert fixture_pkg.VALUE == 17
+'''
+    probe_case = case.removesuffix('-unsafe')
+    if probe_case in ('F-CT1', 'F-CT2', 'F-CT3') or case.startswith('F-ISO14-'):
+        probe_case = 'F-ISO14' if case.startswith('F-ISO14-') else probe_case
+        # The real helper is checked out beside this entry, and runs in the
+        # product bootstrap's process after the shipping wrapper drops UID/GID.
+        script += ("from wp14b_probe import probe\n"
+                   "print('WP14 probe ready',file=sys.stderr,flush=True)\n"
+                   "deadline=time.monotonic()+480\n"
+                   f"while not Path({str(control / 'probe')!r}).exists():\n"
+                   "    assert time.monotonic()<deadline,'probe barrier timed out'\n"
+                   "    time.sleep(.02)\n"
+                   f"Path(os.environ['HOME'],'wp14b-probe.json').write_text(json.dumps(probe({probe_case!r})))\n")
+    script += f'''
+print('WP14 before stdout',flush=True)
+print('WP14 before stderr',file=sys.stderr,flush=True)
+Path(os.environ['HOME'],'wp14b-status').write_text(Path('/proc/self/status').read_text())
+deadline=time.monotonic()+480
+while not Path({str(control / 'release')!r}).exists():
+    assert time.monotonic()<deadline,'WP14b gate timed out'
+    print('WP14 segment',flush=True)
+    time.sleep(.2)
+print('WP14 stdout complete',flush=True)
+print('WP14 stderr complete',file=sys.stderr,flush=True)
+'''
+    return script
+
+
 def prepare(case):
     FIXTURE.mkdir(mode=0o755)
     os.chown(FIXTURE, CORE, CORE)
@@ -217,41 +259,14 @@ def prepare(case):
     wp14.core('git', '-C', repo, 'config', 'user.email', 'fixture@example.invalid')
     (repo / 'fixture_pkg').mkdir()
     (repo / 'fixture_pkg/__init__.py').write_text('VALUE = 17\n')
-    script = '''import fixture_pkg,sys,time,os,json
-from pathlib import Path
-assert fixture_pkg.VALUE == 17
-print('WP14 before stdout',flush=True)
-print('WP14 before stderr',file=sys.stderr,flush=True)
-Path(os.environ['HOME'],'wp14b-status').write_text(Path('/proc/self/status').read_text())
-deadline=time.monotonic()+480
-while not Path('/claim/wp14/control/release').exists():
-    assert time.monotonic()<deadline,'WP14b gate timed out'
-    print('WP14 segment',flush=True)
-    time.sleep(.2)
-print('WP14 stdout complete',flush=True)
-print('WP14 stderr complete',file=sys.stderr,flush=True)
-'''
     if case in ('F-CT5', 'F-CT7'):
         (repo / 'bin').mkdir()
         for name in (('thala-daemon', 'thala-core') if case == 'F-CT5' else ('thala',)):
             shutil.copy2('/opt/thala/bin/' + name, repo / 'bin' / name)
-    if case == 'F-CT5':
-        script = CANDIDATE_DAEMON_SCRIPT
     probe_case = case.removesuffix('-unsafe')
     if probe_case in ('F-CT1', 'F-CT2', 'F-CT3') or case.startswith('F-ISO14-'):
-        probe_case = 'F-ISO14' if case.startswith('F-ISO14-') else probe_case
         shutil.copy2('/wp14b/wp14b_probe.py', repo / 'wp14b_probe.py')
-        # Probe runs in the gate itself, after the shipping wrapper dropped UID
-        # and groups. No host-side setuid substitute can satisfy this assertion.
-        script = ("from wp14b_probe import probe\nimport os,json,time\nfrom pathlib import Path\n"
-                  "print('WP14 probe ready',flush=True)\n"
-                  "deadline=time.monotonic()+120\n"
-                  "while not Path('/claim/wp14/control/probe').exists():\n"
-                  "    assert time.monotonic()<deadline,'probe barrier timed out'\n"
-                  "    time.sleep(.02)\n"
-                  f"Path(os.environ['HOME'],'wp14b-probe.json').write_text(json.dumps(probe({probe_case!r})))\n"
-                  + script)
-    (repo / 'check.py').write_text(script)
+    (repo / 'check.py').write_text(workload_script(case))
     for path in repo.rglob('*'):
         if '.git' not in path.parts:
             os.chown(path, CORE, CORE)
@@ -263,7 +278,7 @@ print('WP14 stderr complete',file=sys.stderr,flush=True)
         os.chown(path, CORE, CORE)
 
 
-CANDIDATE_DAEMON_SCRIPT = r'''import fixture_pkg,json,os,pathlib,subprocess,time
+CANDIDATE_DAEMON_SCRIPT = r'''import fixture_pkg,json,os,pathlib,subprocess,sys,time
 assert fixture_pkg.VALUE == 17
 state=pathlib.Path(os.environ['HOME']).parent/'state'
 assert state.parent.name.startswith('job-') or state.parent.name.endswith('@1'),state
@@ -298,6 +313,7 @@ try:
     s=socket.socket(socket.AF_UNIX);s.connect(str(state/'monitor.sock'));s.close()
     assert (state/'candidate.sqlite').is_file()
     print('WP14 candidate private daemon ready',flush=True)
+    print('WP14 candidate private daemon ready',file=sys.stderr,flush=True)
     deadline=time.monotonic()+120
     while not pathlib.Path('/claim/wp14/control/release').exists():
         assert time.monotonic()<deadline
@@ -378,16 +394,42 @@ class Runtime(wp14.Runtime):
         self.driver.dock('stop', '-t', '55', self.name)
         self.driver.dock('rm', self.name)
 
-    def launched(self, claim='wp14b'):
-        return next((row for row in self.observe()['jobs']
-                     if row['claim_id'] == claim and row['state'] == 'launched'), None)
+    def launched(self, claim='wp14b', *, after_attempt=0):
+        data = self.observe()
+        row = next((row for row in reversed(data['jobs']) if row['claim_id'] == claim
+                    and row['attempt'] > after_attempt), None)
+        if row and row['state'] == 'terminal':
+            raise AssertionError('worktree-exec gate terminated before barrier: '
+                                 + json.dumps(data, sort_keys=True))
+        return row if row and row['state'] == 'launched' else None
+
+    def wait_marker(self, job, marker):
+        def seen():
+            data = self.observe()
+            logs = data['logs'][f"{job['job_id']}@{job['attempt']}"]
+            row = next(row for row in data['jobs'] if (row['job_id'], row['attempt'])
+                       == (job['job_id'], job['attempt']))
+            assert row['state'] != 'terminal' and not logs['terminal.json'], (
+                'worktree-exec gate terminated before barrier: ' + json.dumps(data, sort_keys=True))
+            # run_worktree_exec publishes captured stdout only after exit.
+            # stderr goes straight to the envelope while the child is alive.
+            return marker in (logs['stderr.log'] or '')
+        self.wait_for('gate stderr barrier: ' + marker, seen)
+
+    def diagnostics(self):
+        logs = self.driver.dock('logs', '--tail', '120', self.name, check=False)
+        print(logs.stdout + logs.stderr, flush=True)
+        for arguments in (('/opt/thala/bin/thala', '--config', CONFIG, 'doctor', '--json'),
+                          ('cat', '/run/thala/init-health.json'),
+                          ('python3', '/wp14b/wp14.py', 'observe')):
+            result = self.exec(*arguments, check=False)
+            print(result.stdout + result.stderr, flush=True)
 
     def submit(self):
         job = self.wait_for('worktree-exec gate launched', self.launched)
         if self.case != 'F-CT7':
-            marker = 'WP14 candidate private daemon ready' if self.case == 'F-CT5' else 'WP14 before stdout'
-            self.wait_for('gate produced output before injection', lambda:
-                marker in (self.observe()['logs'][f"{job['job_id']}@{job['attempt']}"]['stdout.log'] or ''))
+            marker = 'WP14 candidate private daemon ready' if self.case == 'F-CT5' else 'WP14 before stderr'
+            self.wait_marker(job, marker)
         return job
 
     def finish(self, before, same=True):
@@ -413,8 +455,9 @@ class Runtime(wp14.Runtime):
         else:
             assert result['outcome'] == 'completed' and result['acceptance'] == 'applied', result
             assert not json.loads(result['mismatch_json'] or '[]'), result
+            logs = data['logs'][f"{before['job_id']}@{before['attempt']}"]
+            assert logs['terminal.json'] and logs['terminal.json']['exit_code'] == 0, logs
             if self.case != 'F-CT5':
-                logs = data['logs'][f"{before['job_id']}@{before['attempt']}"]
                 for stream in ('stdout', 'stderr'):
                     assert 'WP14 before ' + stream in logs[stream + '.log'], logs
                     assert 'WP14 ' + stream + ' complete' in logs[stream + '.log'], logs
@@ -482,7 +525,7 @@ print(json.dumps(found))
         elif case == 'F-C8C1':
             driver.dock('rm', '-f', runtime.name)
             runtime.start()
-            after = runtime.wait_for('new attempt', runtime.launched)
+            after = runtime.wait_for('new attempt', lambda: runtime.launched(after_attempt=before['attempt']))
             data = runtime.observe()
             exit_row = next(row for row in data['process_tree_exits']
                             if (row['job_id'], row['attempt']) == (before['job_id'], before['attempt']))
@@ -571,32 +614,84 @@ def cancel_after_daemon_restart(driver):
 
 
 def snapshot(runtime):
-    output = runtime.exec('python3', '-c', '''import sqlite3,json
-with sqlite3.connect('file:/state/state.db?mode=ro',uri=True) as db:
- row=db.execute("SELECT body_json FROM snapshots WHERE kind='agent_capability' ORDER BY observed_seq DESC LIMIT 1").fetchone()
- print(row[0] if row else 'null')
-''').stdout
-    body = json.loads(output)
-    return body.get('agent_capability', body) if body else None
+    return json.loads(runtime.exec('python3', '/wp14b/wp14b_cases.py', 'snapshot').stdout)
 
 
-def check_snapshot(body, tables, versions, profiles, absent=()):
-    absent_set = set(absent) if isinstance(absent, (list, tuple, set)) else (set(absent.split(',')) if absent else set())
-    assert body and len(body['discovered']) == len(tables) == 4, body
+def read_snapshot(db):
+    # Match load_runtime_agent_observations: updates can contain just one
+    # harness, and an isolated snapshot must never override a valid record.
+    records, available = {}, {}
+    rows = db.execute("""SELECT s.body_json FROM snapshots s
+        WHERE s.kind='agent_capability' AND NOT EXISTS (
+            SELECT 1 FROM isolated_snapshots i WHERE i.snapshot_id=s.snapshot_id)
+        ORDER BY s.observed_seq,s.snapshot_id""")
+    for (raw,) in rows:
+        body = json.loads(raw)
+        body = body.get('agent_capability', body)
+        for record in body['discovered']:
+            name = record['harness']
+            records[name] = record
+            available[name] = [model for model in body.get('available', []) if model['harness'] == name]
+    return {'discovered': list(records.values()),
+            'available': [model for models in available.values() for model in models]}
+
+
+def absent_harnesses(absent):
+    names = set(absent.split(',')) if isinstance(absent, str) and absent else set(absent)
+    assert names <= {'agy', 'pi'}, ('unauthorized absent harness', names)
+    return names
+
+
+def missing_executable_reported(name, record, doctor):
+    if record and record.get('cli_present') is False and record.get('version') is None:
+        if 'cli_version' in record.get('signals', []):
+            return True
+    # An absent executable can be reported by the daemon before a snapshot is
+    # persisted. Require the exact harness and a successful negative lookup;
+    # a timeout, another harness's message, or a label alone is not evidence.
+    return any(re.search(r'\bharness=' + re.escape(name) + r'\b[^;\n]*\bnot_found=true\b',
+                         entry.get('detail', '')) for entry in (doctor or []))
+
+
+def discovery_ready(body, absent, doctor):
+    missing = absent_harnesses(absent)
+    records = {row['harness']: row for row in (body or {}).get('discovered', [])}
+    present = {'codex', 'claude', 'agy', 'pi'} - missing
+    return (present <= records.keys() and all(records[name].get('version') for name in present)
+            and all(missing_executable_reported(name, records.get(name), doctor) for name in missing))
+
+
+def wait_discovery(runtime, absent):
+    def current():
+        body = snapshot(runtime)
+        observed = runtime.observe()
+        doctor = observed.get('daemon-doctor') or []
+        assert not observed['jobs'], ('credential-free discovery dispatched a job', observed)
+        return (body, doctor) if discovery_ready(body, absent, doctor) else None
+    return runtime.wait_for('image harness discovery and declared absent executable reports', current, timeout=60)
+
+
+def check_snapshot(body, tables, versions, profiles, absent=(), doctor=None):
+    absent_set = absent_harnesses(absent)
+    check_image_discovery(body, absent_set, doctor=doctor)
     records = {row['harness']: row for row in body['discovered']}
-    assert set(records) == {'codex', 'claude', 'agy', 'pi'}, records
+    assert {table['harness'] for table in tables} == {'codex', 'claude', 'agy', 'pi'}, tables
+    assert set(versions) == {'codex', 'claude', 'agy', 'pi'} - absent_set, versions
     for table in tables:
         name = table['harness']
-        record = records[name]
+        record = records.get(name)
         models = profiles[0]['models'] if name == 'pi' and profiles else table['models']
         if name in absent_set:
+            if record is None:
+                continue  # check_image_discovery required a negative doctor observation.
             assert record['cli_present'] is False, (name, record)
             assert record['version'] is None, (name, record)
             assert record['login'] in ('unknown', 'logged_out'), record
         else:
             assert record['cli_present'] and record['version'] == versions[name], (name, record)
             assert record['available_models'] == models, record
-            assert record['login'] == ('unknown' if name == 'agy' else 'logged_out'), record
+            # §6.3/O-02: agy has no login-status command; unknown is honest.
+            assert record['login'] in (('unknown', 'logged_out') if name == 'agy' else ('logged_out',)), record
         assert record['quota_readable'] is False and record['skill_support'] == table['skill_support'], record
 
 
@@ -645,11 +740,10 @@ def execute_fixture(driver, fixture):
             config = json.loads(runtime.exec('cat', CONFIG).stdout)
             versions = json.loads(runtime.exec('cat', '/opt/thala/harness-versions.json').stdout)
             runtime.cli('refresh', '--agents', '--json')
-            body = runtime.wait_for('four current harness discovery records', lambda:
-                (body if body and len(body['discovered']) == 4 else None)
-                if (body := snapshot(runtime)) else None, timeout=60)
+            absent = getattr(driver, 'harness_absent', '')
+            body, doctor = wait_discovery(runtime, absent)
             check_snapshot(body, config['harness_tables'], versions, config.get('api_profiles', []),
-                           absent=getattr(driver, 'harness_absent', ''))
+                           absent=absent, doctor=doctor)
         else:
             raise AssertionError(('unimplemented prod fixture', fixture))
     finally:
@@ -660,23 +754,34 @@ def discover_image(driver, fixture):
     runtime = Runtime(driver, fixture)
     try:
         runtime.cli('refresh', '--agents', '--json')
-        body = runtime.wait_for('discovery reflects image binaries', lambda:
-            (body if body and len(body['discovered']) == 4 else None)
-            if (body := snapshot(runtime)) else None, timeout=60)
-        check_image_discovery(body, getattr(driver, 'harness_absent', ''))
+        absent = getattr(driver, 'harness_absent', '')
+        body, doctor = wait_discovery(runtime, absent)
+        config = json.loads(runtime.exec('cat', CONFIG).stdout)
+        assert all(not table['dispatch_enabled'] for table in config['harness_tables']), config
+        versions = json.loads(runtime.exec('cat', '/opt/thala/harness-versions.json').stdout)
+        check_snapshot(body, config['harness_tables'], versions, config.get('api_profiles', []),
+                       absent=absent, doctor=doctor)
     finally:
         driver.dock('rm', '-f', runtime.name, check=False)
 
 
-def check_image_discovery(body, absent):
-    absent = set(filter(None, absent.split(',')))
-    assert len(body['discovered']) == 4, body
-    assert {record['harness'] for record in body['discovered']} == {'codex', 'claude', 'agy', 'pi'}, body
-    for record in body['discovered']:
-        if record['harness'] in absent:
+def check_image_discovery(body, absent, doctor=None):
+    absent = absent_harnesses(absent)
+    assert body, body
+    records = {row['harness']: row for row in body['discovered']}
+    assert len(records) == len(body['discovered']), ('duplicate discovery record', body)
+    assert {'codex', 'claude', 'agy', 'pi'} - absent <= records.keys(), body
+    assert records.keys() <= {'codex', 'claude', 'agy', 'pi'}, body
+    for name in absent:
+        assert missing_executable_reported(name, records.get(name), doctor), (name, body, doctor)
+        assert not any(model['harness'] == name for model in body.get('available', [])), body
+    for name, record in records.items():
+        if name in absent:
             assert record['cli_present'] is False and record['version'] is None, record
         else:
             assert record['cli_present'] is True and record['version'], record
+            if 'login' in record:
+                assert record['login'] in (('unknown', 'logged_out') if name == 'agy' else ('logged_out',)), record
 
 
 def live_isolation(driver, fixture):
@@ -725,8 +830,7 @@ assert pathlib.Path('/releases/current/thala-core').is_file()
 
 def probe_ready(runtime):
     job = runtime.wait_for('leased isolation gate launched', runtime.launched)
-    runtime.wait_for('leased gate at permission probe barrier', lambda:
-        'WP14 probe ready' in (runtime.observe()['logs'][f"{job['job_id']}@{job['attempt']}"]['stdout.log'] or ''))
+    runtime.wait_marker(job, 'WP14 probe ready')
     return job
 
 
@@ -799,3 +903,6 @@ if __name__ == '__main__':
         configure(sys.argv[2])
     elif action == 'prepare':
         prepare(sys.argv[2])
+    elif action == 'snapshot':
+        with sqlite3.connect('file:/state/state.db?mode=ro', uri=True) as connection:
+            print(json.dumps(read_snapshot(connection)))

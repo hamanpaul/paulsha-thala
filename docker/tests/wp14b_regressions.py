@@ -7,6 +7,12 @@ import unittest
 import contextlib
 import io
 import json
+import os
+import select
+import shutil
+import sqlite3
+import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -158,8 +164,8 @@ class ProdRerunTests(unittest.TestCase):
         body = {'discovered': [
             {'harness': 'codex', 'cli_present': True, 'version': 'codex-cli 0.162.1'},
             {'harness': 'claude', 'cli_present': True, 'version': '2.1.300'},
-            {'harness': 'agy', 'cli_present': False, 'version': None},
-            {'harness': 'pi', 'cli_present': False, 'version': None}]}
+            {'harness': 'agy', 'cli_present': False, 'version': None, 'signals': ['cli_version']},
+            {'harness': 'pi', 'cli_present': False, 'version': None, 'signals': ['cli_version']}]}
         wp14b_cases.check_image_discovery(body, 'agy,pi')
         bad = copy.deepcopy(body)
         bad['discovered'][2] = dict(body['discovered'][0])
@@ -378,9 +384,11 @@ class ProdRerunTests(unittest.TestCase):
             {'harness': 'claude', 'cli_present': True, 'version': '2.1.300 (Claude Code)',
              'available_models': ['claude'], 'login': 'logged_out', 'quota_readable': False, 'skill_support': 'unknown'},
             {'harness': 'agy', 'cli_present': False, 'version': None,
-             'available_models': ['agy'], 'login': 'unknown', 'quota_readable': False, 'skill_support': 'unknown'},
+             'available_models': ['agy'], 'login': 'unknown', 'quota_readable': False, 'skill_support': 'unknown',
+             'signals': ['cli_version']},
             {'harness': 'pi', 'cli_present': False, 'version': None,
-             'available_models': ['wp14b-fixture'], 'login': 'logged_out', 'quota_readable': False, 'skill_support': 'unknown'},
+             'available_models': ['wp14b-fixture'], 'login': 'logged_out', 'quota_readable': False, 'skill_support': 'unknown',
+             'signals': ['cli_version']},
         ]}
         wp14b_cases.check_snapshot(body, tables, versions, profiles, absent='agy,pi')
 
@@ -438,6 +446,239 @@ class ProdRerunTests(unittest.TestCase):
             )
             self.assertNotEqual(result_bad.returncode, 0)
 
+
+
+class ProdRerunRound4Tests(unittest.TestCase):
+    def runtime(self, data, case='F-C8A1'):
+        import wp14b_cases
+        runtime = object.__new__(wp14b_cases.Runtime)
+        runtime.case = case
+        runtime.observe = lambda: data
+        runtime.wait_for = lambda description, probe, timeout=120: wp14b_cases.wp14.wait_for(
+            description, probe, timeout=0)
+        return runtime
+
+    def observation(self):
+        job = dict(job_id='gate', claim_id='wp14b', attempt=1, generation=1,
+                   runtime_instance_id='r', pid=17, process_start_time=19,
+                   nonce='n', state='launched')
+        logs = {'stdout.log': '', 'stderr.log': 'WP14 before stderr\n',
+                'terminal.json': None, 'wrapper.stderr.log': ''}
+        return {'jobs': [job], 'logs': {'gate@1': logs}, 'job_results': []}
+
+    def test_c8a1_live_barrier_uses_stderr_before_stdout_capture_is_published(self):
+        for case in ('F-C8A1', 'F-CT5'):
+            with self.subTest(case=case):
+                data = self.observation()
+                if case == 'F-CT5':
+                    data['logs']['gate@1']['stderr.log'] = 'WP14 candidate private daemon ready\n'
+                self.assertEqual(self.runtime(data, case).submit(), data['jobs'][0])
+
+    def test_ct1_terminal_before_launch_fails_immediately_with_all_job_diagnostics(self):
+        data = self.observation()
+        data['jobs'][0]['state'] = 'terminal'
+        data['logs']['gate@1'].update({
+            'stdout.log': 'captured stdout', 'stderr.log': 'ModuleNotFoundError: probe',
+            'terminal.json': {'exit_code': 1}, 'wrapper.stderr.log': 'wrapper diagnostic'})
+        data['decisions'] = [{'reason': 'candidate_not_retained'}]
+        with self.assertRaises(AssertionError) as error:
+            self.runtime(data, 'F-CT1').launched()
+        for diagnostic in ('captured stdout', 'ModuleNotFoundError', 'exit_code',
+                           'wrapper diagnostic', 'candidate_not_retained'):
+            self.assertIn(diagnostic, str(error.exception))
+        self.assertNotIn('timed out', str(error.exception))
+
+    def test_c8c1_intentional_retry_waits_past_the_previous_terminal_attempt(self):
+        data = self.observation()
+        data['jobs'][0]['state'] = 'terminal'
+        runtime = self.runtime(data, 'F-C8C1')
+        try:
+            self.assertIsNone(runtime.launched(after_attempt=1))
+        except TypeError as error:
+            self.fail('intentional retry cannot wait past its old terminal attempt: ' + str(error))
+        data['jobs'].append(dict(data['jobs'][0], attempt=2, state='launched'))
+        self.assertEqual(runtime.launched(after_attempt=1)['attempt'], 2)
+        data['jobs'][-1]['state'] = 'terminal'
+        with self.assertRaises(AssertionError):
+            runtime.launched(after_attempt=1)
+
+    def test_ct1_terminal_at_probe_barrier_fails_without_waiting_for_timeout(self):
+        import wp14b_cases
+        data = self.observation()
+        runtime = self.runtime(data, 'F-CT1')
+        runtime.launched = lambda: data['jobs'][0]
+        data['jobs'][0]['state'] = 'terminal'
+        data['logs']['gate@1']['stderr.log'] = 'probe failed before barrier'
+        with self.assertRaises(AssertionError) as error:
+            wp14b_cases.probe_ready(runtime)
+        self.assertIn('probe failed before barrier', str(error.exception))
+        self.assertNotIn('timed out', str(error.exception))
+
+    def test_ct1_diagnostics_read_the_mounted_observer_and_include_job_streams(self):
+        data = self.observation()
+        data['logs']['gate@1'].update({'stdout.log': 'gate stdout', 'stderr.log': 'probe failure',
+            'terminal.json': {'exit_code': 1}, 'wrapper.stderr.log': 'wrapper failure'})
+        runtime = self.runtime(data, 'F-CT1')
+        runtime.name = 'thala-wp14-diagnostics'
+        runtime.driver = SimpleNamespace(dock=lambda *args, **kwargs:
+                                         SimpleNamespace(stdout='container log\n', stderr=''))
+        def execute(*args, **kwargs):
+            if args == ('python3', '/wp14b/wp14.py', 'observe'):
+                return SimpleNamespace(stdout=json.dumps(data), stderr='')
+            return SimpleNamespace(stdout='', stderr='unavailable observer')
+        runtime.exec = execute
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            runtime.diagnostics()
+        for diagnostic in ('container log', 'gate stdout', 'probe failure', 'exit_code', 'wrapper failure'):
+            self.assertIn(diagnostic, output.getvalue())
+
+    def test_ct1_probe_imports_and_waits_inside_gate_with_captured_stdout(self):
+        import wp14b_cases
+        self.assertTrue(hasattr(wp14b_cases, 'workload_script'), 'gate workload generator missing')
+        # Use the real product bootstrap: the probe must import in its entry
+        # process, before the host opens the barrier, without a Python child.
+        root = pathlib.Path(__file__).resolve().parents[2]
+        source = (root / 'crates/thala-daemon/src/gate_runner.rs').read_text()
+        bootstrap = source.split('const WORKTREE_BOOTSTRAP: &str = r#"', 1)[1].split('"#;', 1)[0]
+        for case in ('F-C8A1', 'F-CT1', 'F-CT2', 'F-CT3', 'F-ISO14-builder'):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                work = pathlib.Path(directory)
+                control = work / 'control'
+                control.mkdir()
+                (work / 'fixture_pkg').mkdir()
+                (work / 'fixture_pkg/__init__.py').write_text('VALUE = 17\n')
+                shutil.copy2(root / 'docker/tests/wp14b_probe.py', work / 'wp14b_probe.py')
+                entry = work / 'check.py'
+                entry.write_text(wp14b_cases.workload_script(case, control=control))
+                with tempfile.TemporaryFile() as capture, tempfile.TemporaryFile() as evidence:
+                    env = {'PATH': '/usr/bin:/bin', 'HOME': directory,
+                           'THALA_GATE_WORKTREE': directory,
+                           'THALA_GATE_PACKAGES': '["fixture_pkg"]',
+                           'THALA_GATE_EVIDENCE_FD': str(evidence.fileno())}
+                    process = subprocess.Popen([sys.executable, '-B', '-c', bootstrap, str(entry)],
+                        cwd=work, env=env, stdout=capture, stderr=subprocess.PIPE,
+                        pass_fds=(evidence.fileno(),))
+                    try:
+                        ready, _, _ = select.select([process.stderr], [], [], 5)
+                        self.assertTrue(ready, 'gate exited or never reached its stderr barrier')
+                        line = process.stderr.readline().decode()
+                        self.assertIn('WP14 before stderr' if case == 'F-C8A1' else 'WP14 probe ready', line)
+                        self.assertIsNone(process.poll(), line)
+                        if case == 'F-C8A1':
+                            (control / 'release').touch()
+                            _, stderr = process.communicate(timeout=5)
+                            self.assertEqual(process.returncode, 0, stderr.decode())
+                            capture.seek(0)
+                            stdout = capture.read().decode()
+                            self.assertIn('WP14 before stdout', stdout)
+                            self.assertIn('WP14 stdout complete', stdout)
+                            self.assertIn('WP14 stderr complete', stderr.decode())
+                            evidence.seek(0)
+                            facts = json.load(evidence)
+                            self.assertFalse(facts['python_child_spawned'])
+                            self.assertEqual(facts['packages']['fixture_pkg'],
+                                             str(work / 'fixture_pkg/__init__.py'))
+                    finally:
+                        if process.poll() is None:
+                            process.terminate()
+                        process.communicate(timeout=5)
+
+    def test_c8a1_completion_still_requires_both_streams_and_successful_terminal(self):
+        data = self.observation()
+        job = data['jobs'][0]
+        logs = data['logs']['gate@1']
+        logs.update({'stdout.log': 'WP14 before stdout\nWP14 stdout complete\n',
+                     'stderr.log': 'WP14 before stderr\nWP14 stderr complete\n',
+                     'terminal.json': {'exit_code': 0}})
+        data['job_results'] = [dict(job_id='gate', attempt=1, outcome='completed',
+                                    acceptance='applied', mismatch_json='[]')]
+        runtime = self.runtime(data)
+        runtime.release_job = lambda: None
+        runtime.collected = lambda before: data
+        runtime.finish(job)
+        for field, bad in (('stdout.log', ''), ('stderr.log', ''),
+                           ('terminal.json', None), ('terminal.json', {'exit_code': 1})):
+            original = logs[field]
+            logs[field] = bad
+            with self.subTest(field=field, bad=bad), self.assertRaises(AssertionError):
+                runtime.finish(job)
+            logs[field] = original
+
+    def test_img_snapshot_combines_split_records_and_excludes_isolated_snapshots(self):
+        import wp14b_cases
+        self.assertTrue(hasattr(wp14b_cases, 'read_snapshot'), 'snapshot reader missing')
+        with sqlite3.connect(':memory:') as db:
+            db.executescript('CREATE TABLE snapshots(snapshot_id TEXT, kind TEXT, observed_seq INTEGER, body_json TEXT);'
+                             'CREATE TABLE isolated_snapshots(snapshot_id TEXT);')
+            for seq, name, version in ((1, 'codex', 'old'), (2, 'claude', 'claude-version'),
+                                       (3, 'codex', 'codex-version'), (4, 'codex', 'isolated')):
+                body = {'agent_capability': {'available': [], 'discovered': [
+                    dict(harness=name, cli_present=True, version=version)]}}
+                db.execute('INSERT INTO snapshots VALUES (?, ?, ?, ?)',
+                           (str(seq), 'agent_capability', seq, json.dumps(body)))
+            db.execute("INSERT INTO isolated_snapshots VALUES ('4')")
+            body = wp14b_cases.read_snapshot(db)
+            self.assertEqual({row['harness']: row['version'] for row in body['discovered']},
+                             {'codex': 'codex-version', 'claude': 'claude-version'})
+
+    def test_img2_img4_snap6_discovery_uses_absent_label_and_negative_doctor_evidence(self):
+        import wp14b_cases
+        self.assertTrue(hasattr(wp14b_cases, 'discovery_ready'), 'label-driven discovery barrier missing')
+        body = {'available': [], 'discovered': [
+            dict(harness='codex', cli_present=True, version='codex-cli 0.162.1', login='logged_out'),
+            dict(harness='claude', cli_present=True, version='2.1.300 (Claude Code)', login='logged_out')]}
+        doctor = [{'kind': 'discovery_unavailable', 'detail':
+                   f'harness={name} version exit_code=none not_found=true stderr=""'}
+                  for name in ('agy', 'pi')]
+        self.assertTrue(wp14b_cases.discovery_ready(body, 'agy,pi', doctor))
+        wp14b_cases.check_image_discovery(body, 'agy,pi', doctor=doctor)
+        tables = [dict(harness=name, models=[name], skill_support='unknown')
+                  for name in ('codex', 'claude', 'agy', 'pi')]
+        versions = {'codex': 'codex-cli 0.162.1', 'claude': '2.1.300 (Claude Code)'}
+        for record in body['discovered']:
+            record.update(available_models=[record['harness']], quota_readable=False, skill_support='unknown')
+        wp14b_cases.check_snapshot(body, tables, versions, [], absent='agy,pi', doctor=doctor)
+        with self.assertRaises(AssertionError):
+            wp14b_cases.check_snapshot(body, tables, dict(versions, codex='wrong'), [],
+                                      absent='agy,pi', doctor=doctor)
+        self.assertFalse(wp14b_cases.discovery_ready(body, 'agy,pi', doctor[:1]))
+        self.assertFalse(wp14b_cases.discovery_ready(body, '', doctor))
+        with self.assertRaises(AssertionError):
+            wp14b_cases.check_image_discovery(body, 'agy,pi', doctor=doctor[:1])
+        bad = copy.deepcopy(body)
+        bad['discovered'].append(dict(harness='agy', cli_present=True, version='agy 1.3.5'))
+        with self.assertRaises(AssertionError):
+            wp14b_cases.check_image_discovery(bad, 'agy,pi', doctor=doctor)
+        bad = copy.deepcopy(body)
+        bad['available'] = [{'harness': 'pi', 'model': 'forbidden'}]
+        with self.assertRaises(AssertionError):
+            wp14b_cases.check_image_discovery(bad, 'agy,pi', doctor=doctor)
+        for detail in ('harness=agy version not_found=false',
+                       'harness=pi version not_found=true',
+                       'harness=agy timed out; harness=pi version not_found=true'):
+            self.assertFalse(wp14b_cases.discovery_ready(body, 'agy,pi', [{'detail': detail}]))
+        for name, version in (('agy', 'agy 1.3.5'), ('pi', 'pi 0.1.0')):
+            body['discovered'].append(dict(harness=name, cli_present=True, version=version,
+                login='unknown' if name == 'agy' else 'logged_out'))
+        self.assertTrue(wp14b_cases.discovery_ready(body, '', []))
+        wp14b_cases.check_image_discovery(body, '', doctor=[])
+
+    def test_img9_release_installer_uses_exit_codes_and_checks_zero_side_effects(self):
+        import wp14b_cases
+        self.assertTrue(hasattr(wp14b_cases, 'check_release_installer'), 'installer check missing')
+        with tempfile.TemporaryDirectory() as directory:
+            installer = pathlib.Path(directory) / 'installer'
+            for extra, okay in (('exit 2', True), ('exit 0', False),
+                                ('touch side-effect; exit 2', False)):
+                installer.write_text('#!/bin/sh\nif [ "$1" = --list-adapters ]; then\n'
+                    '  echo "M4 無正式 legacy adapter（M6）"; exit 0\nfi\n' + extra + '\n')
+                installer.chmod(0o755)
+                if okay:
+                    wp14b_cases.check_release_installer(installer)
+                else:
+                    with self.assertRaises(AssertionError):
+                        wp14b_cases.check_release_installer(installer)
 
 
 if __name__ == '__main__':

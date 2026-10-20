@@ -39,6 +39,74 @@ CONFIG = '/etc/thala/daemon.json'
 PROBE = '/wp14c/wp14c_probe.py'
 
 
+def mount_dst(spec):
+    """Extract destination path from a Docker --mount parameter specification."""
+    for part in spec.split(','):
+        for prefix in ('dst=', 'target=', 'destination='):
+            if part.startswith(prefix):
+                return part[len(prefix):]
+    return None
+
+
+def deduplicate_mounts(*mount_lists):
+    """Combine and deduplicate --mount parameter sequences by destination.
+    Preserves order; only the first appearance of each destination is kept.
+    """
+    combined = []
+    seen = set()
+    for ml in mount_lists:
+        it = iter(ml)
+        for item in it:
+            if item == '--mount':
+                spec = next(it, None)
+                if spec is None:
+                    combined.append(item)
+                    break
+                dst = mount_dst(spec)
+                if dst is not None:
+                    if dst in seen:
+                        continue
+                    seen.add(dst)
+                combined.extend(['--mount', spec])
+            else:
+                combined.append(item)
+    return combined
+
+
+def extract_subcommand(args):
+    """Extract clean command/subcommand identifiers without arguments or path contents."""
+    str_args = [str(a) for a in args]
+    if not str_args:
+        return 'unknown'
+    for i, a in enumerate(str_args):
+        if Path(a).name == 'thala-ctl':
+            sub = 'thala-ctl'
+            for next_arg in str_args[i + 1:]:
+                if not next_arg.startswith('-'):
+                    sub = f'thala-ctl {next_arg}'
+                    break
+            return sub
+    if str_args[0] == 'docker':
+        if len(str_args) > 1:
+            c1 = str_args[1]
+            if c1 in ('volume', 'image', 'container', 'network', 'system') and len(str_args) > 2:
+                c2 = str_args[2]
+                if not c2.startswith('-'):
+                    return f'docker {c1} {c2}'
+            return f'docker {c1}'
+        return 'docker'
+    if str_args[0] == 'git':
+        it = iter(str_args[1:])
+        for a in it:
+            if a == '-C':
+                next(it, None)
+                continue
+            if not a.startswith('-'):
+                return f'git {a}'
+        return 'git'
+    return Path(str_args[0]).name
+
+
 class Failure(Exception):
     """Only fixed driver diagnostics belong in this exception (never raw data)."""
 
@@ -260,6 +328,8 @@ class Driver:
         self.containers, self.volumes, self.outputs = [], [], []
         self.running, self.leaked, self.jobs = False, False, JobLimit()
         self.scan_complete = False
+        self.cleanup_errors = []
+        self.step = 'init'
         self.env = {k: v for k, v in os.environ.items() if k in (
             'PATH', 'DOCKER_HOST', 'DOCKER_CONTEXT', 'XDG_RUNTIME_DIR')}
         self.env.update(HOME=str(self.work), LANG='C.UTF-8', PYTHONDONTWRITEBYTECODE='1')
@@ -270,7 +340,9 @@ class Driver:
         self.observed_jobs, self.observed_records = [], {}
         self.evidence = {'prod': {}, 'fixtures': [], 'errors': []}
 
-    def run(self, args, *, env=None, timeout=120, check=True):
+    def run(self, args, *, env=None, timeout=120, check=True, step=None):
+        step_name = step or getattr(self, 'step', 'driver')
+        subcmd = extract_subcommand(args)
         try:
             result = subprocess.run([str(a) for a in args], env=env or self.env,
                                     capture_output=True, timeout=timeout)
@@ -279,25 +351,51 @@ class Driver:
                 if raw:
                     self.outputs.append(raw)
                     self.leaked |= token_hit(raw)
-            raise Failure('command timed out; raw output suppressed') from None
+            raise Failure(f'{step_name} {subcmd} timed out; raw output suppressed') from None
         self.outputs.extend((result.stdout, result.stderr))
         hit = token_hit(result.stdout) or token_hit(result.stderr)
         self.leaked |= hit
-        require(not hit, 'output secret scan failed; raw output suppressed')
-        require(not check or result.returncode == 0, 'command failed; raw output suppressed')
+        require(not hit, f'{step_name} {subcmd} output secret scan failed; raw output suppressed')
+        if check and result.returncode != 0:
+            tail_lines = ''
+            if not hit and result.stderr:
+                decoded = result.stderr.decode('utf-8', errors='replace').strip()
+                if decoded:
+                    lines = decoded.splitlines()
+                    tail = lines[-20:] if len(lines) > 20 else lines
+                    candidate = '\n'.join(tail).strip()
+                    if candidate and not token_hit(candidate.encode('utf-8')):
+                        tail_lines = candidate
+            msg = f'{step_name} {subcmd} exit code {result.returncode}'
+            if tail_lines:
+                msg = f'{msg}: {tail_lines}'
+            raise Failure(msg)
         return result
 
     def dock(self, *args, **kwargs):
         return self.run(['docker', *args], **kwargs)
 
-    def once(self, *args, mounts=()):
+    def once_argv(self, *args, mounts=()):
         name = self.prefix + '-once-' + uuid.uuid4().hex[:8]
         self.containers.append(name)
-        return self.dock('run', '--rm', '--name', name, '--network', 'none',
-                         *self.security(), '--env', 'PYTHONDONTWRITEBYTECODE=1',
-                         '--tmpfs', '/tmp:rw,exec,nosuid,nodev,mode=1777',
-                         '--mount', f'type=bind,src={self.root / "docker/tests"},dst=/wp14c,readonly',
-                         *mounts, '--entrypoint', args[0], self.image, *args[1:])
+        mounts_list = list(mounts)
+        has_wp14c = any(
+            mount_dst(mounts_list[i + 1]) == '/wp14c'
+            for i in range(len(mounts_list) - 1)
+            if mounts_list[i] == '--mount'
+        ) if '--mount' in mounts_list else False
+        base = [] if has_wp14c else [
+            '--mount', f'type=bind,src={self.root / "docker/tests"},dst=/wp14c,readonly'
+        ]
+        all_mounts = deduplicate_mounts(base, mounts_list)
+        return ['docker', 'run', '--rm', '--name', name, '--network', 'none',
+                *self.security(), '--env', 'PYTHONDONTWRITEBYTECODE=1',
+                '--tmpfs', '/tmp:rw,exec,nosuid,nodev,mode=1777',
+                *all_mounts, '--entrypoint', args[0], self.image, *args[1:]]
+
+    def once(self, *args, mounts=(), **kwargs):
+        argv = self.once_argv(*args, mounts=mounts)
+        return self.run(argv, **kwargs)
 
     @staticmethod
     def security():
@@ -306,6 +404,7 @@ class Driver:
                 '--security-opt=no-new-privileges', '--pids-limit', '4096']
 
     def verify(self):
+        self.step = 'verify'
         require(shutil.which('docker'), 'Docker executable unavailable')
         require(not self.run(['git', '-C', self.root, 'status', '--porcelain',
                               '--untracked-files=normal']).stdout, 'clean committed worktree required')
@@ -332,6 +431,7 @@ class Driver:
         return self.run(['bash', self.root / 'scripts/container/thala-ctl', *args], env=env)
 
     def setup(self, missing):
+        self.step = 'setup'
         self.name = self.prefix + '-runtime'
         self.mounts = []
         for kind in ('state', 'git', 'claim', 'releases'):
@@ -434,12 +534,14 @@ class Driver:
         return self.records[key]
 
     def discover(self):
+        self.step = 'discover'
         data = wait_for('four harness login discovery', lambda: (lambda d: d if len(d['discovered']) == 4
             and all(r['login'] == ('unknown' if r['harness'] == 'agy' else 'logged_in')
                     for r in d['discovered']) else None)(self.observe()), 45)
         return check_discover(data, self.manifest, self.config)
 
     def planning(self):
+        self.step = 'planning'
         jobs, tables = [], {}
         # Try both once even if the other harness failed; retain per-harness
         # evidence instead of losing a successful codex job to a claude error.
@@ -465,10 +567,12 @@ class Driver:
                 'status': {'isolation': status['isolation'], 'skills': status['skills']}}
 
     def quota(self):
+        self.step = 'quota'
         record = self.ensure_job('claude', 'claude')
         return check_quota(record['events'], self.observe()['quota']['claude'], record['runtime']['launched_unix'])
 
     def new_skill(self, missing):
+        self.step = 'new_skill'
         h = next(h for h in ('codex', 'claude') if h not in missing)
         before = self.ensure_job(h, h)
         before_data = self.observe()
@@ -490,6 +594,7 @@ class Driver:
                 'periodic_source': fresh['skills'].get('source')}
 
     def remove_credential(self):
+        self.step = 'remove_credential'
         delivered = self.host_root / 'creds/claude/.credentials.json'
         require(delivered.is_file(), 'claude credential was not delivered')
         wait_for('claude logged in before removal', lambda: any(r['harness'] == 'claude' and r['login'] == 'logged_in'
@@ -510,6 +615,7 @@ class Driver:
         return {'elapsed_secs': round(elapsed, 3), 'quota': data['quota']['claude']}
 
     def pi(self):
+        self.step = 'pi'
         self.stop()
         for table in self.config['harness_tables']:
             table['dispatch_enabled'] = table['harness'] == 'pi'
@@ -523,6 +629,7 @@ class Driver:
 
     def close(self):
         errors = []
+        self.step = 'cleanup'
         self.scan_complete = not self.volumes
         # Stop all writers before the final scan. docker logs is captured as well.
         if self.running:
@@ -530,15 +637,17 @@ class Driver:
                 try:
                     self.dock(*args)
                 except Exception:
-                    errors.append('stop/log capture failed')
+                    sub = extract_subcommand(['docker', *args])
+                    errors.append(f'container {sub} failed for {self.name}')
             self.running = False
         if self.volumes:
             try:
                 scanned = json.loads(self.once('python3', PROBE, 'scan', mounts=self.mounts).stdout)
                 self.leaked |= not scanned['scan_clean']
                 self.scan_complete = True
-            except Exception:
-                errors.append('final output scan incomplete')
+            except Exception as e:
+                detail = str(e) if isinstance(e, Failure) else type(e).__name__
+                errors.append(f'final output scan incomplete ({detail})')
         # Delete delivered sources first, even if the Docker transport is gone.
         # Each cleanup is independent: a scan hit or transport error cannot stop
         # removal of the remaining resources. Native error strings stay private.
@@ -553,15 +662,21 @@ class Driver:
                 try:
                     result = subprocess.run(['docker', *args], env=self.env, capture_output=True, timeout=30)
                     self.outputs.extend((result.stdout, result.stderr))
-                    if result.returncode and b'No such container' not in result.stderr:
-                        errors.append('owned resource cleanup failed')
+                    if result.returncode and b'No such container' not in result.stderr and b'no such volume' not in result.stderr.lower():
+                        item = ('container ' + args[2]) if args[0] == 'rm' else ('volume ' + args[2])
+                        errors.append(f'owned resource cleanup failed: {item} (exit code {result.returncode})')
                 except (OSError, subprocess.SubprocessError) as error:
                     if isinstance(error, subprocess.TimeoutExpired):
                         self.outputs.extend(raw for raw in (error.stdout, error.stderr) if raw)
-                    errors.append('owned resource cleanup transport failed')
+                    item = ('container ' + args[2]) if args[0] == 'rm' else ('volume ' + args[2])
+                    errors.append(f'owned resource cleanup transport failed: {item}')
         finally:
             self.leaked |= any(token_hit(raw) for raw in self.outputs)
-            shutil.rmtree(self.work)
+            try:
+                shutil.rmtree(self.work)
+            except OSError:
+                errors.append('work directory removal failed')
+        self.cleanup_errors = list(errors)
         require(not errors, '; '.join(errors))
 
 
@@ -597,7 +712,12 @@ def host(image):
                 evidence['cleanup'] = 'PASS'
             except Exception as error:
                 evidence['cleanup'] = 'FAIL'
-                evidence['errors'].append(str(error) if isinstance(error, Failure) else type(error).__name__)
+                cleanup_items = getattr(driver, 'cleanup_errors', None) or [str(error)]
+                evidence['cleanup_errors'] = cleanup_items
+                evidence['cleanup_pending'] = cleanup_items
+                msg = 'cleanup: ' + '; '.join(cleanup_items)
+                if msg not in evidence['errors']:
+                    evidence['errors'].append(msg)
         for s, previous in handlers.items():
             signal.signal(s, previous)
         observed = {r['fixture'] for r in evidence['fixtures']}

@@ -10,6 +10,7 @@ from pathlib import Path
 import tempfile
 import unittest
 import sys
+import subprocess
 from unittest.mock import patch
 
 
@@ -344,6 +345,163 @@ class RealHarnessTests(unittest.TestCase):
         finally:
             if driver.work.exists():
                 __import__('shutil').rmtree(driver.work)
+
+    def test_docker_argv_mount_destinations_unique_with_self_mounts(self):
+        m = self.driver()
+        driver = m.Driver('prod', Path(__file__).resolve().parents[2], None)
+        driver.image = 'sha256:' + '0' * 64
+        try:
+            # Simulate driver.setup mounts
+            driver.mounts = [
+                '--mount', 'type=volume,src=v-state,dst=/state',
+                '--mount', 'type=volume,src=v-git,dst=/git',
+                '--mount', 'type=volume,src=v-claim,dst=/claim',
+                '--mount', 'type=volume,src=v-rel,dst=/releases',
+                '--mount', f'type=bind,src={driver.host_root / "config"},dst=/etc/thala,readonly',
+                '--mount', f'type=bind,src={driver.host_root / "skills"},dst=/skills,readonly',
+                '--mount', f'type=bind,src={driver.host_root / "creds"},dst=/run/thala-cred-src,readonly',
+                '--mount', f'type=bind,src={driver.root / "docker/tests"},dst=/wp14c,readonly',
+            ]
+            # When mounts=driver.mounts is passed (e.g. setup prepare or close scan)
+            argv = driver.once_argv('python3', m.PROBE, 'prepare', mounts=driver.mounts)
+            mount_specs = [argv[i + 1] for i in range(len(argv) - 1) if argv[i] == '--mount']
+            dsts = [m.mount_dst(s) for s in mount_specs]
+            self.assertEqual(len(dsts), len(set(dsts)), 'duplicate mount destination found in argv')
+            self.assertEqual(dsts.count('/wp14c'), 1, '/wp14c destination must appear exactly once')
+            self.assertIn('/state', dsts)
+            self.assertIn('/wp14c', dsts)
+
+            # When mounts=() is passed (e.g. verify inventory)
+            argv_empty = driver.once_argv('python3', m.PROBE, 'inventory')
+            specs_empty = [argv_empty[i + 1] for i in range(len(argv_empty) - 1) if argv_empty[i] == '--mount']
+            dsts_empty = [m.mount_dst(s) for s in specs_empty]
+            self.assertEqual(len(dsts_empty), len(set(dsts_empty)))
+            self.assertEqual(dsts_empty, ['/wp14c'])
+
+            # Redundant mounts with duplicate destinations are pruned
+            duplicate_mounts = [
+                '--mount', 'type=bind,src=/tmp/dir1,dst=/shared,readonly',
+                '--mount', 'type=bind,src=/tmp/dir2,dst=/shared,readonly',
+            ]
+            combined = m.deduplicate_mounts(duplicate_mounts)
+            self.assertEqual(combined, ['--mount', 'type=bind,src=/tmp/dir1,dst=/shared,readonly'])
+        finally:
+            driver.close()
+
+    def test_extract_subcommand_safeguards_all_arguments_and_paths(self):
+        m = self.driver()
+        cases = [
+            (['docker', 'run', '--rm', '-d', '--name', 'private-name', 'private-image:tag'], 'docker run'),
+            (['docker', 'volume', 'create', 'private-vol'], 'docker volume create'),
+            (['docker', 'volume', 'rm', 'private-vol'], 'docker volume rm'),
+            (['docker', 'image', 'inspect', 'private-img'], 'docker image inspect'),
+            (['docker', 'exec', '--user', '0', 'cname', '/opt/thala/bin/thala', 'status'], 'docker exec'),
+            (['docker', 'stop', '-t', '30', 'cname'], 'docker stop'),
+            (['docker', 'logs', 'cname'], 'docker logs'),
+            (['bash', '/home/user/repo/scripts/container/thala-ctl', 'sync-skills', '--src', '/secret/path'], 'thala-ctl sync-skills'),
+            (['bash', '/home/user/repo/scripts/container/thala-ctl', 'sync-creds', '--harness', 'claude'], 'thala-ctl sync-creds'),
+            (['bash', '/home/user/repo/scripts/container/thala-ctl', '--version'], 'thala-ctl'),
+            (['git', '-C', '/private/repo', 'status', '--porcelain'], 'git status'),
+            (['git', '-C', '/private/repo', 'rev-parse', 'HEAD^{tree}'], 'git rev-parse'),
+        ]
+        for cmd, expected in cases:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(m.extract_subcommand(cmd), expected)
+                self.assertNotIn('private', m.extract_subcommand(cmd))
+                self.assertNotIn('secret', m.extract_subcommand(cmd))
+
+    def test_command_failure_diagnostics_includes_step_subcmd_exit_code_and_stderr(self):
+        m = self.driver()
+        driver = m.Driver('prod', Path(__file__).resolve().parents[2], None)
+        driver.step = 'setup'
+        try:
+            # Create a 25-line stderr to check that exactly the last 20 lines are attached
+            stderr_lines = [f'line {i}' for i in range(1, 26)]
+            stderr_lines.append('Duplicate mount point: /wp14c')
+            fake_stderr = '\n'.join(stderr_lines).encode('utf-8')
+            mock_proc = subprocess.CompletedProcess(
+                args=['docker', 'run', '--rm', '--name', 'test'],
+                returncode=125,
+                stdout=b'',
+                stderr=fake_stderr,
+            )
+            with patch.object(m.subprocess, 'run', return_value=mock_proc):
+                with self.assertRaises(m.Failure) as cm:
+                    driver.run(['docker', 'run', '--rm', '--name', 'test'])
+                msg = str(cm.exception)
+                self.assertIn('setup docker run exit code 125', msg)
+                self.assertIn('Duplicate mount point: /wp14c', msg)
+                self.assertIn('line 25', msg)
+                self.assertNotIn('line 1\n', msg, 'must only attach the last 20 lines')
+        finally:
+            driver.close()
+
+    def test_command_failure_token_hit_never_attaches_stderr(self):
+        m = self.driver()
+        driver = m.Driver('prod', Path(__file__).resolve().parents[2], None)
+        driver.step = 'setup'
+        try:
+            mock_proc = subprocess.CompletedProcess(
+                args=['docker', 'run', '--rm'],
+                returncode=1,
+                stdout=b'',
+                stderr=b'Error: invalid auth with sk-ant-secret-value-never-echo',
+            )
+            with patch.object(m.subprocess, 'run', return_value=mock_proc):
+                with self.assertRaises(m.Failure) as cm:
+                    driver.run(['docker', 'run', '--rm'])
+                msg = str(cm.exception)
+                self.assertNotIn('sk-ant-', msg)
+                self.assertNotIn('secret-value', msg)
+                self.assertTrue(driver.leaked)
+        finally:
+            driver.close()
+
+    def test_cleanup_failure_records_incomplete_items_in_evidence(self):
+        m = self.driver()
+        driver = m.Driver('prod', Path(__file__).resolve().parents[2], None)
+        driver.containers.append('thala-wp14-fake-cont')
+        driver.volumes.append('thala-wp14-fake-vol')
+        try:
+            # Simulate docker rm failing
+            fail_proc = subprocess.CompletedProcess(
+                args=['docker', 'rm', '-f', 'thala-wp14-fake-cont'],
+                returncode=1,
+                stdout=b'',
+                stderr=b'Error: cannot remove container',
+            )
+            with patch.object(m.subprocess, 'run', return_value=fail_proc):
+                with self.assertRaises(m.Failure):
+                    driver.close()
+            self.assertTrue(driver.cleanup_errors)
+            self.assertTrue(any('container thala-wp14-fake-cont' in err for err in driver.cleanup_errors))
+            self.assertTrue(any('volume thala-wp14-fake-vol' in err for err in driver.cleanup_errors))
+        finally:
+            if driver.work.exists():
+                __import__('shutil').rmtree(driver.work)
+
+    def test_host_cleanup_failure_evidence_records_items(self):
+        m = self.driver()
+        driver = m.Driver('prod', Path(__file__).resolve().parents[2], None)
+        driver.containers.append('thala-wp14-fake-cont')
+        output = io.StringIO()
+        fail_proc = subprocess.CompletedProcess(
+            args=['docker', 'rm', '-f', 'thala-wp14-fake-cont'],
+            returncode=1,
+            stdout=b'',
+            stderr=b'Error: cannot remove container',
+        )
+        with patch.object(m, 'Driver', return_value=driver), \
+                patch.object(driver, 'verify'), \
+                patch.object(driver, 'setup'), \
+                patch.object(m.subprocess, 'run', return_value=fail_proc), \
+                contextlib.redirect_stdout(output):
+            status = m.host('prod')
+        self.assertEqual(status, 1)
+        evidence = json.loads(output.getvalue().split('EVIDENCE ')[1])
+        self.assertEqual(evidence['cleanup'], 'FAIL')
+        self.assertTrue(evidence['cleanup_errors'])
+        self.assertTrue(any('container thala-wp14-fake-cont' in item for item in evidence['cleanup_errors']))
 
 
 if __name__ == '__main__':

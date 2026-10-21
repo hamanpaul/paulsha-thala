@@ -60,6 +60,23 @@ def check_results(rows):
                for row in rows), ('required prod fixture did not pass on prod', rows)
 
 
+def check_x3_probe(rows):
+    """M4 §1.3 X3 evidence: the docker API probe ran, and its gate never opened.
+
+    Probe success is shown by a non-null last_ok_unix in at least one case (a short
+    case may end before the first completed probe); the gate must be absent from
+    every case, closed rows included. Fail closed on missing or unreadable rows.
+    """
+    assert rows, 'X3 docker_api_probe evidence is missing: no case recorded refresh_freshness'
+    unreadable = [row.get('case') for row in rows if row.get('error')]
+    assert not unreadable, ('X3 docker_api_probe evidence unreadable in case', unreadable)
+    opened = {row['case']: row['docker_api_reachable_gate_rows'] for row in rows
+              if row.get('docker_api_reachable_gate_rows') != 0}
+    assert not opened, ('X3 incomplete: DockerApiReachable gate rows during evidence', opened)
+    assert any(row.get('last_ok_unix') is not None for row in rows), (
+        'X3 docker_api_probe never succeeded: no case has last_ok_unix', [row['case'] for row in rows])
+
+
 def check_cancel_collection(results, requests):
     # JobOutcome has Completed and Failed; cancellation is a durable request,
     # not a third result variant (M1/M3 job_cancel_requests contract). A rejected
@@ -109,7 +126,9 @@ class Driver(wp14.Driver):
     def __init__(self, prod, release, root):
         assert shutil.which('docker'), 'Docker is required for WP14b acceptance'
         super().__init__(prod, release, root)
-        self.evidence = {'prod': {}, 'ci_release': {}, 'fixtures': [], 'errors': []}
+        self.evidence = {'prod': {}, 'ci_release': {}, 'fixtures': [], 'errors': [],
+                         'x3_docker_api_probe': []}
+        self.x3_wait_pending = True
 
     def verify_inputs(self):
         status = wp14.run(['git', '-C', self.root, 'status', '--porcelain',
@@ -324,7 +343,8 @@ def ctl_docker():
 
 def host(prod, release):
     driver = None
-    evidence = {'prod': {}, 'ci_release': {}, 'fixtures': [], 'errors': []}
+    evidence = {'prod': {}, 'ci_release': {}, 'fixtures': [], 'errors': [],
+                'x3_docker_api_probe': []}
     # Success is earned only after every required body and owned-resource cleanup.
     failed = True
     fixtures_complete = cleanup_complete = False
@@ -343,6 +363,7 @@ def host(prod, release):
                 driver.case(fixture, lambda f=fixture: execute_fixture(driver, f),
                             driver.suite if fixture == 'F-C8B3' else driver.release)
         check_results(driver.evidence['fixtures'])
+        check_x3_probe(driver.evidence.get('x3_docker_api_probe', []))
         fixtures_complete = True
     except (Exception, KeyboardInterrupt) as error:
         evidence['errors'].append(type(error).__name__ + ': ' + str(error))

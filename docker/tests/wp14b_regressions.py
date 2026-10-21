@@ -26,6 +26,143 @@ SPEC_PROD = ('F-INIT4', 'F-INIT5', 'F-IMG1', 'F-IMG2', 'F-IMG3', 'F-IMG4',
              'F-ISO4', 'F-ISO12', 'F-ISO14', 'F-SNAP6')
 
 
+X3_OK_ROW = {'case': 'F-INIT4', 'image_id': 'prod-id', 'refresh_row_present': True,
+             'last_started_unix': 1700000300, 'last_ok_unix': 1700000300,
+             'last_error_empty': True, 'docker_api_reachable_gate_rows': 0}
+
+
+class X3ProbeEvidenceTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, str(pathlib.Path(__file__).parent))
+        import wp14b, wp14b_cases
+        cls.wp14b, cls.cases = wp14b, wp14b_cases
+
+    def row(self, **changes):
+        return dict(X3_OK_ROW, **changes)
+
+    def test_probe_succeeded_and_no_gate_passes_even_if_other_cases_never_probed(self):
+        short = self.row(case='F-IMG1', last_started_unix=None, last_ok_unix=None,
+                         refresh_row_present=False)
+        self.wp14b.check_x3_probe([short, self.row()])
+
+    def test_gate_ever_opened_fails_even_when_closed_again(self):
+        with self.assertRaisesRegex(AssertionError, 'gate rows'):
+            self.wp14b.check_x3_probe([self.row(), self.row(case='F-CT1', docker_api_reachable_gate_rows=1)])
+
+    def test_probe_never_succeeded_fails(self):
+        with self.assertRaisesRegex(AssertionError, 'never succeeded'):
+            self.wp14b.check_x3_probe([self.row(last_ok_unix=None)])
+
+    def test_missing_or_unreadable_evidence_fails_closed(self):
+        with self.assertRaisesRegex(AssertionError, 'missing'):
+            self.wp14b.check_x3_probe([])
+        with self.assertRaisesRegex(AssertionError, 'unreadable'):
+            self.wp14b.check_x3_probe([self.row(), {'case': 'F-VOL1', 'error': 'gone'}])
+
+    def test_host_reports_x3_failure_as_f_x0a_fail_with_reason(self):
+        helper = ProdRerunTests('test_x0_success_requires_complete_results_and_cleanup')
+        helper.setUpClass()
+        for rows, reason in (([], 'missing'), ([X3_OK_ROW | {'docker_api_reachable_gate_rows': 2}], 'gate rows'),
+                             ([X3_OK_ROW | {'last_ok_unix': None}], 'never succeeded')):
+            driver = helper.host_driver()
+            driver.evidence['x3_docker_api_probe'] = rows
+            status, evidence, output = helper.run_host(driver, lambda *_: None)
+            self.assertEqual(status, 1)
+            self.assertEqual(evidence['result'], 'FAIL')
+            self.assertNotIn('PASS F-X0a', output)
+            self.assertIn(reason, ' '.join(evidence['errors']))
+            self.assertEqual(evidence['x3_docker_api_probe'], rows)
+
+    def test_in_container_reader_counts_closed_gate_rows_and_rejects_symlink(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / 'state.db'
+            db = sqlite3.connect(path)
+            db.executescript('''CREATE TABLE refresh_freshness(kind TEXT PRIMARY KEY, last_started_unix INTEGER,
+                last_ok_unix INTEGER, last_error TEXT);
+                CREATE TABLE dispatch_gates(gate_id TEXT, reason TEXT, origin TEXT, detail TEXT,
+                opened_seq INTEGER, closed_seq INTEGER);
+                INSERT INTO dispatch_gates VALUES('a','drain','operator','',1,NULL);''')
+            db.commit()
+
+            def read(target=path):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    self.cases.x3_probe_state(str(target))
+                return json.loads(out.getvalue())
+            self.assertEqual(read(), {'refresh_row_present': False, 'last_started_unix': None,
+                                      'last_ok_unix': None, 'last_error_empty': True,
+                                      'docker_api_reachable_gate_rows': 0})
+            db.executescript('''INSERT INTO refresh_freshness VALUES('docker_api_probe',5,5,NULL);
+                INSERT INTO dispatch_gates VALUES('b','docker_api_reachable','daemon','',2,3);''')
+            db.commit()
+            got = read()
+            self.assertEqual((got['last_started_unix'], got['last_ok_unix'], got['last_error_empty'],
+                              got['docker_api_reachable_gate_rows']), (5, 5, True, 1))
+            link = pathlib.Path(directory) / 'link.db'
+            link.symlink_to(path)
+            with self.assertRaises(AssertionError):
+                read(link)
+            db.close()
+
+    def fake_runtime(self, states, case='F-INIT4'):
+        cases = self.cases
+        driver = SimpleNamespace(evidence={'x3_docker_api_probe': []}, release='prod-id',
+                                 suite='suite-id', x3_wait_pending=True)
+        runtime = object.__new__(cases.Runtime)
+        runtime.driver, runtime.case = driver, case
+        queue = list(states)
+
+        def read():
+            item = queue.pop(0) if len(queue) > 1 else queue[0]
+            if isinstance(item, Exception):
+                raise item
+            return dict(item)
+        runtime.x3_read = read
+        runtime.exec = lambda *a, **k: SimpleNamespace(stdout='{"docker_probe_secs": 300}')
+        return runtime, driver
+
+    def test_collect_waits_once_for_first_probe_then_records_it(self):
+        none = {'refresh_row_present': False, 'last_started_unix': None, 'last_ok_unix': None,
+                'last_error_empty': True, 'docker_api_reachable_gate_rows': 0}
+        done = dict(none, refresh_row_present=True, last_started_unix=9, last_ok_unix=9)
+        runtime, driver = self.fake_runtime([none, none, done])
+        with patch.object(self.cases.time, 'sleep') as sleep:
+            runtime.collect_x3()
+        self.assertEqual(sleep.call_count, 2)
+        self.assertEqual(driver.evidence['x3_docker_api_probe'][0]['last_ok_unix'], 9)
+        self.assertEqual(driver.evidence['x3_docker_api_probe'][0]['image_id'], 'prod-id')
+        self.assertFalse(driver.x3_wait_pending)
+
+    def test_wait_is_bounded_and_not_repeated(self):
+        none = {'refresh_row_present': False, 'last_started_unix': None, 'last_ok_unix': None,
+                'last_error_empty': True, 'docker_api_reachable_gate_rows': 0}
+        runtime, driver = self.fake_runtime([none])
+        clock = iter([0, 1, 10 ** 6, 10 ** 6])
+        with patch.object(self.cases.time, 'sleep'), \
+                patch.object(self.cases.time, 'monotonic', side_effect=lambda: next(clock)):
+            runtime.collect_x3()
+        self.assertIsNone(driver.evidence['x3_docker_api_probe'][0]['last_ok_unix'])
+        with patch.object(self.cases.time, 'sleep') as sleep:
+            runtime.case = 'F-CT1'
+            runtime.collect_x3()
+        sleep.assert_not_called()
+
+    def test_later_read_failure_keeps_earlier_good_record(self):
+        good = {'refresh_row_present': True, 'last_started_unix': 1, 'last_ok_unix': 1,
+                'last_error_empty': True, 'docker_api_reachable_gate_rows': 0}
+        runtime, driver = self.fake_runtime([good])
+        runtime.collect_x3()
+        runtime.x3_read = lambda: (_ for _ in ()).throw(RuntimeError('container gone'))
+        runtime.collect_x3(wait=False)
+        rows = driver.evidence['x3_docker_api_probe']
+        self.assertEqual(len(rows), 1)
+        self.assertNotIn('error', rows[0])
+        runtime.case = 'F-VOL1'
+        runtime.collect_x3(wait=False)
+        self.assertIn('container gone', driver.evidence['x3_docker_api_probe'][1]['error'])
+
+
 class ProdRerunTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -45,7 +182,8 @@ class ProdRerunTests(unittest.TestCase):
         driver.release = 'prod-id'
         driver.suite = 'suite-id'
         driver.evidence = {'prod': {'image_id': 'prod-id'}, 'ci_release': {},
-                           'fixtures': [], 'errors': []}
+                           'fixtures': [], 'errors': [],
+                           'x3_docker_api_probe': [X3_OK_ROW]}
         driver.verify_inputs = lambda: None
         driver.build_images = lambda: None
         driver.root_test = lambda name: None

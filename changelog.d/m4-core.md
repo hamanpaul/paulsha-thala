@@ -5,6 +5,7 @@
 
 ### Fixed
 
+- X3 取證與 release probe 競態（`m4-x3-probe-evidence`）：F-X0a prod 重跑新增 `refresh_freshness(docker_api_probe)` 與 DockerApiReachable gate 歷史的取證並納入判定；`reap_probe` 遇程序在列舉 `/proc` 與讀取之間結束（ESRCH）不再使 `release install` 被拒。
 - M4 收尾不穩定測試處理（`m4-flaky-carryover`）：修正 `c8_d3_registered_migration_real_core_reopens_committed_schema` 基線必敗（skills 掃描誤含 state／release 產物）；s17f_4、s17f_5、m3_wp7_r14、periodic restore、crashloop、release-switch、installer、OS lock、gh timeout、discovery、objects_import、C9 oracle 等測試改為事件或條件等待，上限由設定值推導並以錯誤實作驗證不弱化；thala-store 連線與 release restore 在 fork／dup 描述元仍存活時正確釋放維護鎖。
 - M4 runbook 實跑修正（`m4-wp14d-runbook`）：`thala-ctl rollback-image` 先完成所有前提檢查再移除容器，舊 image 起不來時恢復原容器為 running 並以 Docker HEALTHCHECK 驗收（Drain 保持關閉、首行 FAILED 附人工步驟）；還原備份後 current 指向未登記 release 時舊 image 改採內建 release；`release promote` 可同步判定不相容時回 REFUSED（退出 3）並提示 J8；新增 `thala exec status --runtime`（唯讀、不跟隨 symlink）；installer 第 15 步 smoke 1800 秒單調截止涵蓋 submit；upgrade／rollback 的 doctor error 一律 FAILED（退出 4）；thala-ctl 所有子命令首行為唯一結論，stdout 與 stderr 分開擷取、內層輸出縮排附後。J8、J9、J11 runbook 依四輪實跑更新。
 - 真實 harness 實跑揭露的產品缺陷：容器 `/claim/skill-cache` 改為 Core UID 擁有（修正前 Core 寫不進快取、skill_list snapshot 永不產生；既有 root 擁有的空快取目錄於啟動時移交）；planner 採納失敗（payload 缺漏、非物件、Plan 解析失敗、claim 不符）寫 `JobUndetermined` doctor 並保持 claim 受阻；codex 出貨表加 `--add-dir {home}`，容器內建設定改用 `--sandbox danger-full-access`（容器禁止非特權 user namespace，codex 內建 bwrap sandbox 無法運作）。

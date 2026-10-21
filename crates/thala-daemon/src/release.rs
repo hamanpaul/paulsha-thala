@@ -650,12 +650,23 @@ pub fn executable_manifest() -> io::Result<ReleaseManifestRecord> {
     Ok(manifest)
 }
 
+/// A process may exit between listing `/proc` and reading its entry; Linux reports that as
+/// ENOENT or ESRCH, which means "already gone" rather than a probe failure.
+#[cfg(target_os = "linux")]
+fn proc_entry_disappeared(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
+}
+
 #[cfg(target_os = "linux")]
 fn reap_probe(uid: u32) -> io::Result<()> {
     for _ in 0..20 {
         let mut pids = Vec::new();
         for entry in fs::read_dir("/proc")? {
-            let entry = entry?;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) if proc_entry_disappeared(&e) => continue,
+                Err(e) => return Err(e),
+            };
             let Some(pid) = entry
                 .file_name()
                 .to_str()
@@ -679,7 +690,7 @@ fn reap_probe(uid: u32) -> io::Result<()> {
                         pids.push(pid);
                     }
                 }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) if proc_entry_disappeared(&e) => {}
                 Err(e) => return Err(e),
             }
         }
@@ -2351,6 +2362,24 @@ mod tests {
     use std::fs;
     #[cfg(unix)]
     use std::path::Path;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reap_probe_skips_vanished_proc_entries_but_keeps_other_errors() {
+        // ESRCH (process exited mid-scan) and ENOENT are skipped; EACCES must still fail closed.
+        assert!(proc_entry_disappeared(&io::Error::from_raw_os_error(
+            libc::ESRCH
+        )));
+        assert!(proc_entry_disappeared(&io::Error::from(
+            io::ErrorKind::NotFound
+        )));
+        assert!(!proc_entry_disappeared(&io::Error::from_raw_os_error(
+            libc::EACCES
+        )));
+        assert!(!proc_entry_disappeared(&io::Error::from(
+            io::ErrorKind::PermissionDenied
+        )));
+    }
 
     #[test]
     fn c8_d_switch_backup_requirement_uses_live_database_schema() {

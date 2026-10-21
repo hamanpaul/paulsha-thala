@@ -57,6 +57,25 @@ def inside_observe():
     print(json.dumps(extend_observation(data, config)))
 
 
+def x3_probe_state(path='/state/state.db'):
+    """Read-only X3 facts from the container's state DB (M4 §1.3).
+
+    Never follows a symlink, and emits only counts and timestamps (no credentials).
+    """
+    info = os.lstat(path)
+    assert stat.S_ISREG(info.st_mode), ('state.db is not a regular file', path)
+    with sqlite3.connect('file:' + path + '?mode=ro', uri=True, timeout=10) as db:
+        row = db.execute("SELECT last_started_unix, last_ok_unix, last_error FROM refresh_freshness "
+                         "WHERE kind = 'docker_api_probe'").fetchone()
+        gates = db.execute("SELECT COUNT(*) FROM dispatch_gates "
+                           "WHERE reason = 'docker_api_reachable'").fetchone()[0]
+    print(json.dumps({'refresh_row_present': row is not None,
+                      'last_started_unix': row[0] if row else None,
+                      'last_ok_unix': row[1] if row else None,
+                      'last_error_empty': (not row[2]) if row else True,
+                      'docker_api_reachable_gate_rows': gates}))
+
+
 def inside_check(fixture):
     if fixture == 'F-IMG1':
         assert shutil.which('docker') is None
@@ -430,6 +449,27 @@ def pause_core(config_path):
     return pid
 
 
+X3_WAIT_MARGIN_SECS = 90
+
+
+def upsert_x3(evidence, record, keep_good=False):
+    rows = evidence.setdefault('x3_docker_api_probe', [])
+    for index, old in enumerate(rows):
+        if old['case'] == record['case']:
+            if not (keep_good and not old.get('error')):
+                rows[index] = record
+            return
+    rows.append(record)
+
+
+def retire(driver, runtime, check=False):
+    """Collect X3 evidence (when the runtime supports it), then remove the container."""
+    collect = getattr(runtime, 'collect_x3', None)
+    if collect is not None:
+        collect()
+    driver.dock('rm', '-f', runtime.name, check=check)
+
+
 class Runtime(wp14.Runtime):
     def __init__(self, driver, case, workload=False):
         self.driver, self.case = driver, case
@@ -535,7 +575,45 @@ class Runtime(wp14.Runtime):
                     image or (driver.suite if self.case == 'F-C8B3' else driver.release))
         self.ready()
 
+    def x3_read(self):
+        return json.loads(self.exec('python3', '/wp14b/wp14b_cases.py', 'x3-probe').stdout)
+
+    def collect_x3(self, wait=True):
+        """Record X3 evidence before the container goes away. Never raises.
+
+        The daemon writes refresh_freshness(docker_api_probe) only when a completed
+        probe changes the gate (unreachable needs two completed probes, so the first
+        row appears about docker_probe_secs after start). A short case may end first,
+        so the first case that reaches here waits once, bounded, for that row; the
+        F-X0a verdict needs only one case with a non-null last_ok_unix.
+        """
+        driver = getattr(self, 'driver', None)
+        if driver is None or not hasattr(driver, 'evidence'):
+            return
+        try:
+            state = self.x3_read()
+            if wait and getattr(driver, 'x3_wait_pending', False) and state['last_ok_unix'] is None:
+                driver.x3_wait_pending = False
+                try:
+                    secs = int(json.loads(self.exec('cat', CONFIG).stdout).get('docker_probe_secs', 300))
+                except Exception:
+                    secs = 300
+                deadline = time.monotonic() + secs + X3_WAIT_MARGIN_SECS
+                while state['last_ok_unix'] is None and time.monotonic() < deadline:
+                    time.sleep(5)
+                    state = self.x3_read()
+            elif state['last_ok_unix'] is not None:
+                driver.x3_wait_pending = False
+            image = driver.suite if self.case == 'F-C8B3' else driver.release
+            upsert_x3(driver.evidence, dict(case=self.case, image_id=image, **state))
+        except Exception as error:
+            # Keep an earlier successful read; a later failure (container already gone)
+            # must not erase it. A case with no read at all is recorded as unreadable.
+            upsert_x3(driver.evidence, dict(case=self.case, error=type(error).__name__ + ': ' + str(error)[:300]),
+                      keep_good=True)
+
     def stop(self):
+        self.collect_x3(wait=False)
         self.driver.dock('stop', '-t', '55', self.name)
         self.driver.dock('rm', self.name)
 
@@ -791,7 +869,7 @@ print(json.dumps(found))
         runtime.fail_with_diagnostics(error)
     finally:
         runtime.diagnostics()
-        driver.dock('rm', '-f', runtime.name, check=False)
+        retire(driver, runtime)
 
 
 def cancel_after_daemon_restart(driver):
@@ -819,7 +897,7 @@ def cancel_after_daemon_restart(driver):
         runtime.fail_with_diagnostics(error)
     finally:
         runtime.diagnostics()
-        driver.dock('rm', '-f', runtime.name, check=False)
+        retire(driver, runtime)
 
 
 def snapshot(runtime):
@@ -912,7 +990,7 @@ def execute_fixture(driver, fixture):
         if fixture == 'F-IMG1':
             preflight(driver)
             runtime = Runtime(driver, fixture)
-            driver.dock('rm', '-f', runtime.name)
+            retire(driver, runtime, check=True)
         if fixture == 'F-IMG5':
             runtime = Runtime(driver, fixture)
             record = json.loads(driver.dock('inspect', runtime.name).stdout)[0]
@@ -920,7 +998,7 @@ def execute_fixture(driver, fixture):
             assert record['HostConfig']['ReadonlyRootfs'] is True
             assert record['HostConfig']['PidMode'] != 'host'
             assert record['HostConfig']['NetworkMode'] == 'none'
-            driver.dock('rm', '-f', runtime.name)
+            retire(driver, runtime, check=True)
         if fixture in ('F-IMG2', 'F-IMG4'):
             discover_image(driver, fixture)
         return
@@ -956,7 +1034,7 @@ def execute_fixture(driver, fixture):
         else:
             raise AssertionError(('unimplemented prod fixture', fixture))
     finally:
-        driver.dock('rm', '-f', runtime.name, check=False)
+        retire(driver, runtime)
 
 
 def discover_image(driver, fixture):
@@ -971,7 +1049,7 @@ def discover_image(driver, fixture):
         check_snapshot(body, config['harness_tables'], versions, config.get('api_profiles', []),
                        absent=absent, doctor=doctor)
     finally:
-        driver.dock('rm', '-f', runtime.name, check=False)
+        retire(driver, runtime)
 
 
 def check_image_discovery(body, absent, doctor=None):
@@ -1034,7 +1112,7 @@ assert pathlib.Path('/releases/current/thala-core').is_file()
             runtime.fail_with_diagnostics(error)
         finally:
             runtime.diagnostics()
-            driver.dock('rm', '-f', runtime.name, check=False)
+            retire(driver, runtime)
     if fixture in ('F-CT1', 'F-CT2', 'F-CT3'):
         unsafe_isolation(driver, fixture)
 
@@ -1079,7 +1157,7 @@ def unsafe_isolation(driver, fixture):
         runtime.fail_with_diagnostics(error)
     finally:
         runtime.diagnostics()
-        driver.dock('rm', '-f', runtime.name, check=False)
+        retire(driver, runtime)
 
 
 def volume_mismatch(driver, runtime):
@@ -1121,6 +1199,8 @@ if __name__ == '__main__':
         inside_observe()
     elif action == 'check':
         inside_check(sys.argv[2])
+    elif action == 'x3-probe':
+        x3_probe_state()
     elif action == 'configure':
         configure(sys.argv[2])
     elif action == 'prepare':

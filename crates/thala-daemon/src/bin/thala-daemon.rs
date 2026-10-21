@@ -4462,6 +4462,10 @@ esac
             fs::write(&lock_path, bytes).unwrap();
             let acquired = acquire_daemon_lock(state.path())
                 .expect("an available lock is acquired without writing identity bytes");
+            // A concurrent fork can retain this open-file description until exec.
+            let inherited = acquired.try_clone().unwrap();
+            #[allow(clippy::incompatible_msrv)]
+            acquired.unlock().unwrap();
             drop(acquired);
             assert_eq!(fs::read(&lock_path).unwrap(), bytes);
 
@@ -4470,7 +4474,10 @@ esac
             let error = acquire_daemon_lock(state.path())
                 .expect_err("an OS-locked file cannot be taken over from its contents");
             assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
+            #[allow(clippy::incompatible_msrv)]
+            holder.unlock().unwrap();
             drop(holder);
+            drop(inherited);
             assert_eq!(fs::read(&lock_path).unwrap(), bytes);
         }
     }

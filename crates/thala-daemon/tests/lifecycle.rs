@@ -51,7 +51,7 @@ fn wait_for_ready(
     runtime: &common::TestRuntime,
 ) -> serde_json::Value {
     let path = std::path::Path::new(&runtime.paths.state_dir).join("daemon-ready.json");
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut progress = ProgressWait::new();
     loop {
         if let Ok(bytes) = fs::read(&path) {
             let ready: serde_json::Value =
@@ -68,11 +68,7 @@ fn wait_for_ready(
                 common::wp7::runtime_directory_diagnostic(Path::new(&runtime.paths.state_dir))
             );
         }
-        assert!(
-            Instant::now() < deadline,
-            "daemon did not become ready; {}",
-            common::wp7::runtime_directory_diagnostic(Path::new(&runtime.paths.state_dir))
-        );
+        progress.check(runtime, daemon, "daemon did not publish its own readiness");
         thread::sleep(Duration::from_millis(20));
     }
 }
@@ -143,21 +139,19 @@ fn s11_12_daemon_startup_inventory_and_launch_quota_reread() {
     // Discovery runs one harness command at a time (discovery_concurrency = 1), and each fake
     // harness is a fresh Windows process. The loop returns as soon as the inventory is complete, so
     // this bound only matters when the runner is slow.
-    let startup_deadline = Instant::now() + Duration::from_secs(60);
-    let startup_logs = loop {
-        let logs = common::discovery::argv_log(&runtime).unwrap();
-        if has_startup_inventory(&logs) {
-            break logs;
-        }
-        assert!(
-            Instant::now() < startup_deadline,
-            "daemon did not inventory every configured harness: {logs:?}\n{}\n{}\ndaemon stderr:\n{}",
-            common::wp7::harness_executable_diagnostic(&config.harness_executables),
-            discovery_store_diagnostic(&runtime),
-            common::daemon::stderr_text(&daemon.0)
-        );
-        thread::sleep(Duration::from_millis(20));
-    };
+    let startup_logs = wait_with_progress(
+        "daemon inventorying all configured harnesses",
+        Duration::from_secs(30),
+        Duration::from_secs(120),
+        || {
+            let logs = common::discovery::argv_log(&runtime).unwrap();
+            (
+                has_startup_inventory(&logs).then_some(logs),
+                discovery_progress(&runtime),
+            )
+        },
+        || discovery_wait_diagnostic(&runtime, &daemon.0),
+    );
 
     // Let the inventory age past the launch freshness bound before a Ready job appears. Launch
     // compares whole wall-clock seconds with the observation the daemon persisted, so the wait
@@ -590,18 +584,30 @@ fn launch_fixture_with_report(
 }
 
 fn wait_for_runtime_file(runtime: &common::TestRuntime, job: &thala_domain::job::Job) {
-    let path = Path::new(&runtime.paths.runtime_root)
-        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt))
-        .join("runtime.json");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !path.is_file() {
-        assert!(
-            Instant::now() < deadline,
-            "wrapper did not write runtime.json; {}",
-            common::wp7::launch_tree_diagnostic(&runtime.paths, Some(&job.r#ref))
-        );
-        thread::sleep(Duration::from_millis(10));
-    }
+    let directory = Path::new(&runtime.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    let record = wait_with_progress(
+        "wrapper publishing runtime.json",
+        Duration::from_secs(30),
+        Duration::from_secs(120),
+        || {
+            let record = thala_daemon::envelope_io::read_json::<thala_domain::job::RuntimeRecord>(
+                directory.join("runtime.json"),
+            )
+            .ok();
+            let progress = fs::read_dir(&directory).ok().map(|entries| {
+                let mut entries = entries
+                    .filter_map(Result::ok)
+                    .map(|entry| (entry.file_name(), entry.metadata().ok().map(|m| m.len())))
+                    .collect::<Vec<_>>();
+                entries.sort();
+                entries
+            });
+            (record, progress)
+        },
+        || common::wp7::launch_tree_diagnostic(&runtime.paths, Some(&job.r#ref)),
+    );
+    assert_eq!(record.job, job.r#ref);
 }
 
 fn remove_stale_unix_monitor_endpoint(config: &thala_daemon::config::DaemonConfig) {
@@ -611,17 +617,6 @@ fn remove_stale_unix_monitor_endpoint(config: &thala_daemon::config::DaemonConfi
     }
     #[cfg(windows)]
     let _ = config;
-}
-
-fn configure_harness_sleep(config: &thala_daemon::config::DaemonConfig, milliseconds: u64) {
-    let scenario = config
-        .inherited_env
-        .get("THALA_FAKE_SCENARIO")
-        .expect("fixture must point at the fake harness scenario");
-    let mut value: serde_json::Value =
-        serde_json::from_slice(&fs::read(scenario).unwrap()).unwrap();
-    value["sleep_ms"] = serde_json::json!(milliseconds);
-    fs::write(scenario, serde_json::to_vec(&value).unwrap()).unwrap();
 }
 
 /// Holds the fake job until the test writes the returned release file. The timeout only bounds a
@@ -638,7 +633,9 @@ fn configure_job_release_gate(
     let mut value: serde_json::Value =
         serde_json::from_slice(&fs::read(scenario).unwrap()).unwrap();
     value["wait_for_release_file"] = serde_json::json!(release);
-    value["wait_timeout_ms"] = serde_json::json!(60_000);
+    // This is only orphan cleanup. It must outlast two 120-second readiness watchdogs so a
+    // successful but slow restart cannot end the job before the liveness assertion.
+    value["wait_timeout_ms"] = serde_json::json!(300_000);
     fs::write(scenario, serde_json::to_vec(&value).unwrap()).unwrap();
     release
 }
@@ -706,17 +703,6 @@ fn wait_for_fake_harness_start(config: &thala_daemon::config::DaemonConfig) {
         );
         thread::sleep(Duration::from_millis(10));
     }
-}
-
-fn clear_scenario_delay_after_job_start(config: &thala_daemon::config::DaemonConfig) {
-    let scenario = config
-        .inherited_env
-        .get("THALA_FAKE_SCENARIO")
-        .expect("fixture must point at the fake harness scenario");
-    let mut value: serde_json::Value =
-        serde_json::from_slice(&fs::read(scenario).unwrap()).unwrap();
-    value.as_object_mut().unwrap().remove("sleep_ms");
-    fs::write(scenario, serde_json::to_vec(&value).unwrap()).unwrap();
 }
 
 #[test]
@@ -1297,7 +1283,7 @@ fn c8_b_daemon_sigkill_rediscovers_by_durable_identity() {
     let (runtime, mut config, connection, job) = common::launch_recovery::ready_launch_fixture();
     // The Core is the passive stub: a real Core would derive and harvest this job itself.
     let passive = PassiveCore::new(&runtime);
-    configure_harness_sleep(&config, 10_000);
+    let release = configure_job_release_gate(&runtime, &config);
     #[cfg(unix)]
     let process_tree = common::launch_recovery::RealBinaryWrapperTree::new(&config);
     #[cfg(windows)]
@@ -1355,6 +1341,7 @@ fn c8_b_daemon_sigkill_rediscovers_by_durable_identity() {
         )
         .unwrap());
 
+    fs::write(&release, b"restart verified; job may finish").unwrap();
     wrappers.0[0].wait().unwrap();
     let terminal: thala_domain::job::TerminalRecord =
         thala_daemon::envelope_io::read_json(runtime_dir.join("terminal.json")).unwrap();
@@ -1402,7 +1389,7 @@ fn c8_b_daemon_sigkill_rediscovers_by_durable_identity() {
 #[test]
 fn c8_b_job_exit_while_daemon_down_is_collected() {
     let (runtime, mut config, connection, job) = common::launch_recovery::ready_launch_fixture();
-    configure_harness_sleep(&config, 100);
+    let release = configure_job_release_gate(&runtime, &config);
     #[cfg(unix)]
     let process_tree = common::launch_recovery::RealBinaryWrapperTree::new(&config);
     #[cfg(windows)]
@@ -1416,6 +1403,7 @@ fn c8_b_job_exit_while_daemon_down_is_collected() {
         &process_tree,
     ));
     wait_for_runtime_file(&runtime, &job);
+    fs::write(&release, b"daemon is down; job may finish").unwrap();
     wrappers.0.remove(0).wait().unwrap();
     disable_background_discovery(&mut config);
     let runtime_dir = Path::new(&config.paths.runtime_root)
@@ -1465,7 +1453,7 @@ fn c8_b_new_daemon_can_inspect_cancel_collect_without_being_parent() {
     let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
     // The Core is the passive stub: a real Core would derive and harvest this job itself.
     let passive = PassiveCore::new(&runtime);
-    configure_harness_sleep(&config, 10_000);
+    let _release = configure_job_release_gate(&runtime, &config);
     #[cfg(unix)]
     let process_tree = common::launch_recovery::RealBinaryWrapperTree::new(&config);
     #[cfg(windows)]
@@ -1502,7 +1490,6 @@ fn c8_b_new_daemon_can_inspect_cancel_collect_without_being_parent() {
     };
     thala_store::write::request_job_cancel(&connection, &intent).unwrap();
     thala_daemon::envelope_io::write_json_atomic(runtime_dir.join("cancel.json"), &intent).unwrap();
-    clear_scenario_delay_after_job_start(&config);
 
     let stub_env = passive_core_env(&passive, &common::daemon::FAST_CORE_RESTART_ENV);
     let mut restarted =
@@ -1560,7 +1547,7 @@ fn s11_2_windows_job_object_survives_daemon_exit_and_reopens_by_name() {
     use thala_domain::job::{CancelIntent, CancelReason, ProcessTreeRef};
 
     let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
-    configure_harness_sleep(&config, 10_000);
+    let _release = configure_job_release_gate(&runtime, &config);
     let process_tree = common::launch_recovery::RealBinaryWrapperTree::new(&config);
     let runtime_instance_id = prepare_test_runtime_instance(&connection);
     let (launched, launch_report) = launch_fixture_with_report(
@@ -1721,7 +1708,7 @@ fn s11_cancel_after_daemon_restart_uses_durable_identity() {
 
     let (runtime, mut config, connection, job) = common::launch_recovery::ready_launch_fixture();
     config.tick_interval_ms = 30_000;
-    configure_harness_sleep(&config, 10_000);
+    let _release = configure_job_release_gate(&runtime, &config);
     #[cfg(unix)]
     let process_tree = common::launch_recovery::RealBinaryWrapperTree::new(&config);
     #[cfg(windows)]
@@ -1760,7 +1747,6 @@ fn s11_cancel_after_daemon_restart_uses_durable_identity() {
     first.0.wait().unwrap();
     #[cfg(unix)]
     remove_stale_unix_monitor_endpoint(&config);
-    clear_scenario_delay_after_job_start(&config);
     config.tick_interval_ms = 10;
 
     let mut restarted = RunningDaemon(
@@ -2655,7 +2641,7 @@ fn windows_s11_2_second_ctrl_break_exits_immediately() {
 
 fn s11_2_second_shutdown_signal_exits_immediately() {
     let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
-    configure_harness_sleep(&config, 5_000);
+    let _release = configure_job_release_gate(&runtime, &config);
     #[cfg(unix)]
     let process_tree = common::launch_recovery::RealBinaryWrapperTree::new(&config);
     #[cfg(windows)]

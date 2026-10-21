@@ -18,6 +18,44 @@ use thala_domain::plan::{Stage, StageInput};
 use thala_domain::projection::DoctorKind;
 use thala_git::cli::GitCli;
 
+#[cfg(debug_assertions)]
+static DELETED_PAUSE_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Owns the process-wide Deleted pause hook for one test. Dropping it (normal return, assertion
+/// failure, watchdog timeout or panic) releases a paused writer and clears a still-armed hook,
+/// so one failing test can never leave "already armed" behind for the next one.
+#[cfg(debug_assertions)]
+struct DeletedPauseHook {
+    worktree: thala_domain::ids::WorktreeId,
+    release: PathBuf,
+}
+
+#[cfg(debug_assertions)]
+impl DeletedPauseHook {
+    fn arm(
+        worktree: thala_domain::ids::WorktreeId,
+        marker: PathBuf,
+        release: PathBuf,
+    ) -> Result<Self, String> {
+        thala_store::write::arm_worktree_deleted_pause_for_test(
+            worktree.clone(),
+            marker,
+            release.clone(),
+        )?;
+        Ok(Self { worktree, release })
+    }
+}
+
+#[cfg(debug_assertions)]
+impl Drop for DeletedPauseHook {
+    fn drop(&mut self) {
+        // Release first so a writer already paused on this hook can finish, then clear a hook
+        // that nobody consumed.
+        let _ = fs::write(&self.release, b"release");
+        thala_store::write::disarm_worktree_deleted_pause_for_test(&self.worktree);
+    }
+}
+
 fn event_kinds(
     connection: &rusqlite::Connection,
     id: &thala_domain::ids::WorktreeId,
@@ -2154,7 +2192,103 @@ fn s17f_4_deleted_append_rechecks_output_retention_after_concurrent_acceptance()
 
 #[cfg(debug_assertions)]
 #[test]
+fn s17f_4_deleted_pause_is_not_consumed_by_an_unrelated_fixture() {
+    let _serial = DELETED_PAUSE_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (_owner_runtime, owner_config, owner_connection, owner_job) =
+        common::worktree_cleanup::ready_builder_fixture();
+    let mut owner_wrappers = common::core_loop::launch_fake_ready_job(
+        &owner_config,
+        &owner_connection,
+        "ri-wp12b-cleanup",
+        &owner_job,
+    )
+    .unwrap();
+    assert!(owner_wrappers.remove(0).wait().unwrap().success());
+    let (runtime, config, connection, job) = common::worktree_cleanup::ready_builder_fixture();
+    let mut wrappers =
+        common::core_loop::launch_fake_ready_job(&config, &connection, "ri-wp12b-cleanup", &job)
+            .unwrap();
+    assert!(wrappers.remove(0).wait().unwrap().success());
+    let worktree = thala_store::facts::load_claim_facts(&connection, &job.claim)
+        .unwrap()
+        .worktrees
+        .pop()
+        .unwrap();
+    let marker = runtime.root.path().join("unrelated.paused");
+    let release = runtime.root.path().join("unrelated.release");
+    let owner_id = thala_domain::ids::WorktreeId(format!(
+        "{}@{}",
+        owner_job.r#ref.job, owner_job.r#ref.attempt
+    ));
+    let hook = DeletedPauseHook::arm(owner_id.clone(), marker.clone(), release.clone()).unwrap();
+    let thread = std::thread::spawn(move || {
+        thala_store::write::append_worktree_deleted_if_deletable(
+            &connection,
+            &worktree.intent.id,
+            1_800_000_052,
+        )
+    });
+    // Event-driven: the unrelated writer either finishes (correct) or hits the pause marker
+    // (regression). The long deadline only bounds a runaway; scheduling delay cannot fail it.
+    let settled = common::poll_until(Duration::from_secs(60), || {
+        thread.is_finished() || marker.exists()
+    });
+    let consumed = marker.exists();
+    // Release and clear the one-shot hook on every path (also if an assertion below panics).
+    drop(hook);
+    let completed = thread.join().unwrap().is_ok();
+    assert!(
+        settled && completed && !consumed,
+        "an unrelated database consumed the cleanup pause for {owner_id:?}"
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn s17f_4_deleted_pause_hook_guard_clears_unconsumed_hook_on_every_branch() {
+    let _serial = DELETED_PAUSE_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let directory = tempfile::tempdir().unwrap();
+    let id = thala_domain::ids::WorktreeId("guard-job@1".into());
+    let marker = directory.path().join("guard.paused");
+    let release = directory.path().join("guard.release");
+    // Timeout branch: the owner call is skipped, so nothing ever consumes the hook.
+    let hook = DeletedPauseHook::arm(id.clone(), marker.clone(), release.clone()).unwrap();
+    assert!(
+        thala_store::write::arm_worktree_deleted_pause_for_test(
+            id.clone(),
+            marker.clone(),
+            release.clone()
+        )
+        .is_err(),
+        "an armed hook must reject a second arm (precondition of the leak)"
+    );
+    drop(hook);
+    assert!(release.is_file(), "the guard releases a paused writer");
+    // Panic branch: the guard clears the hook while unwinding.
+    let (panic_id, panic_marker, panic_release) = (id.clone(), marker.clone(), release.clone());
+    let panicking = std::panic::catch_unwind(move || {
+        let _hook = DeletedPauseHook::arm(panic_id, panic_marker, panic_release)
+            .expect("the timeout branch left the hook armed");
+        panic!("simulated assertion failure while armed");
+    });
+    assert!(panicking.is_err());
+    // Both branches left no armed hook behind: arming again succeeds.
+    let next = DeletedPauseHook::arm(id, marker, release)
+        .expect("a later test must be able to arm after an unconsumed or panicking one");
+    drop(next);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[allow(unsafe_code)] // SQLite trace callback is test-only; lifetime is guarded below.
 fn s17f_4_deleted_append_keeps_recheck_and_write_in_one_immediate_transaction() {
+    let _serial = DELETED_PAUSE_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     use thala_domain::candidate::{
         AcceptanceRecord, Candidate, CandidateChecks, CandidateIdentity, CandidateOrigin,
         CandidateRefRecord, Lineage,
@@ -2365,19 +2499,8 @@ fn s17f_4_deleted_append_keeps_recheck_and_write_in_one_immediate_transaction() 
     fs::create_dir_all(&pause_dir).unwrap();
     let marker = pause_dir.join("checked.paused");
     let release = pause_dir.join("checked.release");
-    thala_store::write::arm_worktree_deleted_pause_for_test(
-        worktree.intent.id.clone(),
-        marker.clone(),
-        release.clone(),
-    )
-    .unwrap();
-    struct ReleaseOnDrop(PathBuf);
-    impl Drop for ReleaseOnDrop {
-        fn drop(&mut self) {
-            let _ = fs::write(&self.0, b"release");
-        }
-    }
-    let _release_on_drop = ReleaseOnDrop(release.clone());
+    let _pause_hook =
+        DeletedPauseHook::arm(worktree.intent.id.clone(), marker.clone(), release.clone()).unwrap();
 
     let worktree_id = worktree.intent.id.clone();
     let delete_thread = std::thread::spawn(move || {
@@ -2414,15 +2537,62 @@ fn s17f_4_deleted_append_keeps_recheck_and_write_in_one_immediate_transaction() 
         "a second writer cannot begin while the cleanup recheck is paused; got {competing_begin:?}"
     );
 
-    second_connection
-        .busy_timeout(std::time::Duration::from_millis(u64::from(
-            thala_store::connection::BUSY_TIMEOUT_MS,
-        )))
-        .unwrap();
+    // Observe the actual dispatch's first SQLite BUSY, not a scheduler delay.
+    // The store retries a zero-timeout BEGIN and exposes its thread-local busy
+    // count. SQLite's next statement trace runs on that same dispatch thread.
+    struct BusySignal<'a> {
+        connection: &'a rusqlite::Connection,
+        sender: Box<std::sync::mpsc::SyncSender<()>>,
+    }
+    impl Drop for BusySignal<'_> {
+        fn drop(&mut self) {
+            // SAFETY: this connection is exclusively used by this thread. Remove
+            // the callback before its boxed context is dropped, also on unwind.
+            unsafe {
+                rusqlite::ffi::sqlite3_trace_v2(
+                    self.connection.handle(),
+                    0,
+                    None,
+                    std::ptr::null_mut(),
+                );
+            }
+        }
+    }
+    unsafe extern "C" fn notify_busy(
+        _: std::ffi::c_uint,
+        context: *mut std::ffi::c_void,
+        _: *mut std::ffi::c_void,
+        _: *mut std::ffi::c_void,
+    ) -> std::ffi::c_int {
+        if thala_store::write::thread_tx_trace_for_test().busy_waits > 0 {
+            // SAFETY: BusySignal owns this context for the callback's lifetime.
+            let sender = unsafe { &*context.cast::<std::sync::mpsc::SyncSender<()>>() };
+            let _ = sender.try_send(());
+        }
+        0
+    }
+    let (busy_tx, busy_rx) = std::sync::mpsc::sync_channel(1);
     let dispatch_finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let dispatch_finished_on_thread = std::sync::Arc::clone(&dispatch_finished);
     let worker_capacity = config.worktree_capacity.max(8);
     let dispatch_thread = std::thread::spawn(move || {
+        let signal = BusySignal {
+            connection: &second_connection,
+            sender: Box::new(busy_tx),
+        };
+        // SAFETY: the boxed sender is stable and the guard unregisters the
+        // callback before the context or connection can be destroyed.
+        let registered = unsafe {
+            rusqlite::ffi::sqlite3_trace_v2(
+                second_connection.handle(),
+                rusqlite::ffi::SQLITE_TRACE_STMT as u32,
+                Some(notify_busy),
+                (&*signal.sender as *const std::sync::mpsc::SyncSender<()>)
+                    .cast_mut()
+                    .cast(),
+            )
+        };
+        assert_eq!(registered, rusqlite::ffi::SQLITE_OK);
         let outcome = thala_store::write::dispatch_job(
             &second_connection,
             &late_dispatch,
@@ -2431,10 +2601,12 @@ fn s17f_4_deleted_append_keeps_recheck_and_write_in_one_immediate_transaction() 
         );
         dispatch_finished_on_thread.store(true, std::sync::atomic::Ordering::SeqCst);
         let trace = thala_store::write::thread_tx_trace_for_test();
+        drop(signal);
         (second_connection, outcome, trace)
     });
-    // 讓第二連線的 dispatch 有時間抵達寫鎖；它必須仍在等待，尚未完成派工。
-    std::thread::sleep(Duration::from_millis(300));
+    busy_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("late dispatch did not reach SQLite BUSY while cleanup was paused");
     assert!(
         !dispatch_finished.load(std::sync::atomic::Ordering::SeqCst),
         "the late dispatch must wait on the write lock while cleanup holds it"

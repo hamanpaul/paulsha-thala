@@ -852,15 +852,24 @@ fn c9_adapter_refuses_path_outside_declared_root_surface_symlinks() {
             fs::remove_dir(root.join(format!("runtime/{surface}"))).unwrap();
             std::os::unix::fs::symlink(&outside, root.join(format!("runtime/{surface}"))).unwrap();
             legacy.establish_fence().unwrap();
-            let stop_root = root.clone();
-            let stopper = std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(200));
-                fs::write(stop_root.join("stop"), b"true").unwrap();
+            let process_root = root.clone();
+            let (result_tx, result_rx) = std::sync::mpsc::channel();
+            let process = std::thread::spawn(move || {
+                result_tx
+                    .send(super::fixture::process_loop(
+                        &process_root,
+                        true,
+                        Path::new("/bin/true"),
+                    ))
+                    .unwrap();
             });
-            let result = super::fixture::process_loop(&root, true, Path::new("/bin/true"));
-            stopper.join().unwrap();
+            // Wait for the refused traversal. A fixed stop delay could win before
+            // the supervisor reached the symlink, returning an unrelated Ok(()).
+            let result = result_rx.recv_timeout(Duration::from_secs(30));
+            fs::write(root.join("stop"), b"true").unwrap();
+            process.join().unwrap();
             assert!(
-                matches!(result, Err(InstallerError::OutsideRoot)),
+                matches!(result, Ok(Err(InstallerError::OutsideRoot))),
                 "{surface}: {result:?}"
             );
         }

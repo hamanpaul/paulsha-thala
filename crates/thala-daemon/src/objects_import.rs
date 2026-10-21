@@ -915,14 +915,60 @@ mod tests {
         let connection = thala_store::connection::open_in_memory().unwrap();
         let job = seed_job(&connection);
         let mut launch = launch_for(job.clone(), &worktree, &attempt, &shared);
-        launch.launch_commit = Some(launch_commit);
+        launch.launch_commit = Some(launch_commit.clone());
         let git_cli = GitCli::open(&repo).unwrap();
         let paths = paths_for(directory.path());
-        let started = std::time::Instant::now();
-        let accepted = import_attempt(&connection, &git_cli, &paths, 2, &job, &launch).unwrap();
+        let lstat_timeout = Duration::from_secs(600);
+        let diagnostic_path = Path::new(&paths.state_dir).join("daemon-doctor.json");
+        let lstat_root = directory.path().to_path_buf();
+        let lstat_repo = repo.clone();
+        let lstat_worktree = worktree.clone();
+        let lstat_attempt = attempt.clone();
+        let lstat_shared = shared.clone();
+        let lstat_launch_commit = launch_commit.clone();
+        let (finished, outcome) = std::sync::mpsc::channel();
+        let import = std::thread::spawn(move || {
+            let connection = thala_store::connection::open_in_memory().unwrap();
+            let job = seed_job(&connection);
+            let mut launch =
+                launch_for(job.clone(), &lstat_worktree, &lstat_attempt, &lstat_shared);
+            launch.launch_commit = Some(lstat_launch_commit);
+            let git_cli = GitCli::open(&lstat_repo).unwrap();
+            let paths = paths_for(&lstat_root);
+            let accepted = import_attempt(
+                &connection,
+                &git_cli,
+                &paths,
+                lstat_timeout.as_secs(),
+                &job,
+                &launch,
+            );
+            finished.send(accepted).unwrap();
+        });
+        let accepted = match outcome.recv_timeout(Duration::from_secs(60)) {
+            Ok(accepted) => {
+                import.join().unwrap();
+                accepted.unwrap()
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!(
+                "lstat path waited for the configured timeout instead of rejecting immediately"
+            ),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                import.join().unwrap();
+                panic!("lstat import worker exited without returning a result")
+            }
+        };
         assert!(!accepted, "a fifo pack must be rejected");
-        assert!(started.elapsed() < std::time::Duration::from_secs(2));
         assert!(doctor_has_rejection(&paths));
+        // Correct validation rejects the FIFO before any Git command reads it. If that check
+        // regresses, the 600 s import timeout would wait on the FIFO; the 60 s watchdog bounds
+        // the test without making a loaded host's scheduling delay the rejection oracle.
+        let diagnostic = fs::read_to_string(diagnostic_path).unwrap();
+        assert!(
+            diagnostic.contains("不是一般檔")
+                && diagnostic.contains(&fifo.to_string_lossy().to_string()),
+            "the FIFO must be rejected by lstat, not by command timeout: {diagnostic}"
+        );
         // Independently exercise the deadline layer with a referenced FIFO, bypassing only lstat.
         fs::remove_dir_all(&attempt).unwrap();
         commit_in_attempt(&repo, &worktree, &attempt, &shared, "fifo timeout\n");
@@ -944,14 +990,65 @@ mod tests {
             .status()
             .unwrap()
             .success());
-        test_skip_attempt_lstat(true);
-        let started = std::time::Instant::now();
-        let imported = import_attempt(&connection, &git_cli, &paths, 1, &job, &launch);
-        test_skip_attempt_lstat(false);
+        let (finished, outcome) = std::sync::mpsc::channel();
+        let diagnostic_path = Path::new(&paths.state_dir).join("daemon-doctor.json");
+        let configured_timeout = Duration::from_secs(1);
+        let import = std::thread::spawn(move || {
+            // The lstat bypass is thread-local: it cannot leak to other tests, even on panic.
+            test_skip_attempt_lstat(true);
+            // Both instants are stamped in the import thread itself, so neither the observer's
+            // scheduling nor the time a short-lived Git child is visible in /proc can affect
+            // the measurement.
+            let import_started = std::time::Instant::now();
+            let imported = import_attempt(
+                &connection,
+                &git_cli,
+                &paths,
+                configured_timeout.as_secs(),
+                &job,
+                &launch,
+            );
+            let finished_at = std::time::Instant::now();
+            test_skip_attempt_lstat(false);
+            finished
+                .send((imported, import_started, finished_at))
+                .unwrap();
+        });
+        // The 30-second watchdog only bounds a regressed import that never applies a deadline.
+        let result = outcome.recv_timeout(Duration::from_secs(30));
+        if result.is_err() {
+            // Unblock a regressed reader before joining; no detached blocked Git child leaks.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                let _ = fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&object);
+            }
+        }
+        import.join().unwrap();
+        let (imported, import_started, finished_at) =
+            result.expect("FIFO import did not finish before watchdog");
         assert!(!imported.unwrap());
+        // Derived bound, equal to the original absolute 4 s for the configured 1 s:
+        // configured timeout x 3 + 1 s. It covers the whole import (the fast pre-pack Git
+        // commands, the configured pipeline deadline, kill/reap and the doctor write), so an
+        // implementation that ignores the configured 1 s (for example a fixed 10 s or 12 s
+        // deadline) cannot finish inside it under any scheduling.
+        let allowed = configured_timeout * 3 + Duration::from_secs(1);
+        let elapsed = finished_at.saturating_duration_since(import_started);
         assert!(
-            started.elapsed() < Duration::from_secs(4),
-            "FIFO escaped import deadline"
+            elapsed <= allowed,
+            "FIFO escaped the configured {configured_timeout:?} import deadline: {elapsed:?} > {allowed:?}"
+        );
+        // The product's own record of the deadline it applied must be the configured one, and
+        // the reason must be the deadline (not an unrelated Git failure): this also proves
+        // pack-objects reached the FIFO and stayed blocked on it until the deadline.
+        let diagnostic = fs::read_to_string(diagnostic_path).unwrap();
+        assert!(
+            diagnostic.contains("pack-objects | index-pack: timed out after 1000 ms"),
+            "FIFO rejection must be the configured 1000 ms command timeout: {diagnostic}"
         );
         assert!(no_tmp_pack(&shared));
     }

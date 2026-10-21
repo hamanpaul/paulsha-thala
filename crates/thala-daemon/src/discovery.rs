@@ -1509,6 +1509,26 @@ fn toolchain_contains(toolchain_executables: &BTreeMap<String, String>, name: &s
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    // Per-thread injection keeps parallel discovery tests isolated, including during panic.
+    static TEST_DISCOVERY_CLOCK: std::cell::RefCell<Option<(Instant, Arc<AtomicU64>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn fake_parent_was_replaced(
+    fake_parent_pid: u32,
+    read_child_status: impl FnOnce() -> io::Result<String>,
+) -> io::Result<bool> {
+    let status = read_child_status()?;
+    let child_parent_pid = status
+        .lines()
+        .find_map(|line| line.strip_prefix("PPid:")?.trim().parse::<u32>().ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "child status has no PPid"))?;
+    Ok(child_parent_pid != fake_parent_pid)
+}
+
 fn run_discovery_process_as(
     executable: &str,
     argv: &[String],
@@ -1516,7 +1536,40 @@ fn run_discovery_process_as(
     timeout_secs: u64,
     discovery_uid: Option<(u32, u32)>,
 ) -> CommandOutcome {
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
+    #[cfg(test)]
+    let now = || {
+        TEST_DISCOVERY_CLOCK.with(|clock| {
+            clock
+                .borrow()
+                .as_ref()
+                .map_or_else(Instant::now, |(start, elapsed)| {
+                    *start + Duration::from_millis(elapsed.load(Ordering::SeqCst))
+                })
+        })
+    };
+    #[cfg(not(test))]
+    let now = Instant::now;
+    run_discovery_process_as_with_clock(
+        executable,
+        argv,
+        environment,
+        timeout_secs,
+        discovery_uid,
+        now,
+    )
+}
+
+// Keep all command/pipe deadline checks on the same monotonic clock. Tests can advance it
+// independently of process and test-thread scheduling; cleanup still uses real watchdogs.
+fn run_discovery_process_as_with_clock(
+    executable: &str,
+    argv: &[String],
+    environment: &BTreeMap<String, String>,
+    timeout_secs: u64,
+    discovery_uid: Option<(u32, u32)>,
+    now: impl Fn() -> Instant,
+) -> CommandOutcome {
+    let deadline = now() + Duration::from_secs(timeout_secs.max(1));
     #[cfg(windows)]
     let (program, process_argv) = match windows_command_program(executable, argv, environment) {
         Ok(command) => command,
@@ -1664,7 +1717,7 @@ fn run_discovery_process_as(
                 exited = true;
                 break;
             }
-            Ok(None) if Instant::now() < deadline => {
+            Ok(None) if now() < deadline => {
                 thread::sleep(Duration::from_millis(10));
             }
             Ok(None) => {
@@ -1679,8 +1732,8 @@ fn run_discovery_process_as(
     }
     let mut stdout = None;
     let mut stderr = None;
-    while Instant::now() < deadline && (stdout.is_none() || stderr.is_none()) {
-        let remaining = deadline.saturating_duration_since(Instant::now());
+    while now() < deadline && (stdout.is_none() || stderr.is_none()) {
+        let remaining = deadline.saturating_duration_since(now());
         let wait = remaining.min(Duration::from_millis(20));
         if stdout.is_none() {
             if let Ok(bytes) = stdout_receiver.recv_timeout(wait) {
@@ -2892,6 +2945,23 @@ fn harness_name(harness: HarnessKind) -> &'static str {
 mod tests {
     use super::*;
     use std::fs;
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn inherited_pipe_parent_probe_propagates_proc_permission_denied() {
+        let result = fake_parent_was_replaced(41, || {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "simulated /proc status access denial",
+            ))
+        });
+        assert_eq!(
+            result
+                .expect_err("a /proc read failure must remain a diagnostic error")
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
     #[cfg(all(target_os = "linux", feature = "test-support"))]
     use std::time::{Duration, Instant};
 
@@ -4258,6 +4328,33 @@ mod tests {
     #[cfg(all(target_os = "linux", feature = "test-support"))]
     #[test]
     fn linux_discovery_timeout_bounds_pipe_readers_after_parent_exits() {
+        /// Every exit path (assertion, panic, watchdog) releases the inherited-pipe holder and
+        /// joins the runner, so no pipe holder or runner thread outlives this test.
+        struct ReleaseAndJoin {
+            release_path: PathBuf,
+            clock: Arc<AtomicU64>,
+            runner: Option<thread::JoinHandle<()>>,
+        }
+        impl ReleaseAndJoin {
+            fn finish(mut self) -> thread::Result<()> {
+                self.release();
+                self.runner.take().map_or(Ok(()), thread::JoinHandle::join)
+            }
+            fn release(&self) {
+                // Expire any still-running command deadline, then free the pipe holder.
+                self.clock.store(u64::from(u32::MAX), Ordering::SeqCst);
+                let _ = fs::write(&self.release_path, b"release");
+            }
+        }
+        impl Drop for ReleaseAndJoin {
+            fn drop(&mut self) {
+                if let Some(runner) = self.runner.take() {
+                    self.release();
+                    let _ = runner.join();
+                }
+            }
+        }
+
         let directory = tempfile::tempdir().unwrap();
         let current = Path::new("/proc/self/exe").canonicalize().unwrap();
         let fake = current
@@ -4272,13 +4369,18 @@ mod tests {
         );
         let scenario_path = directory.path().join("scenario.json");
         let child_pid_path = directory.path().join("inherited-pipe-child.pid");
+        let marker_directory = directory.path().join("discovery-markers");
         let release_path = directory.path().join("release-inherited-pipe-child");
+        // The fake harness names its discovery marker `<harness>-<command>-<pid>.started`;
+        // the name appears atomically, so the fake parent PID is known without a wrapper
+        // script (a freshly written executable risks ETXTBSY) or a partially written file.
         fs::write(
             &scenario_path,
             serde_json::json!({
-                "spawn_inherited_pipe_child_secs": 30,
+                "spawn_inherited_pipe_child_secs": 300,
                 "inherited_pipe_child_pid_file": child_pid_path,
-                "inherited_pipe_child_release_file": release_path
+                "inherited_pipe_child_release_file": release_path,
+                "discovery_marker_dir": marker_directory
             })
             .to_string(),
         )
@@ -4290,6 +4392,10 @@ mod tests {
                 scenario_path.to_string_lossy().into_owned(),
             ),
         ]);
+        let configured_timeout = Duration::from_secs(1);
+        let started = Instant::now();
+        let clock = Arc::new(AtomicU64::new(0));
+        let runner_clock = clock.clone();
         let runner = ScopedCommandRunner::new(
             HarnessKind::Codex,
             "THALA_CODEX_BIN".into(),
@@ -4302,32 +4408,103 @@ mod tests {
         );
         let (sender, receiver) = mpsc::channel();
         let runner_thread = thread::spawn(move || {
+            struct ResetClock;
+            impl Drop for ResetClock {
+                fn drop(&mut self) {
+                    TEST_DISCOVERY_CLOCK.with(|clock| {
+                        clock.replace(None);
+                    });
+                }
+            }
+            TEST_DISCOVERY_CLOCK.with(|clock| {
+                clock.replace(Some((started, runner_clock)));
+            });
+            let _reset = ResetClock;
             let outcome = runner.run(
                 "THALA_CODEX_BIN",
                 &["--version".into()],
                 &BTreeMap::new(),
-                1,
+                configured_timeout.as_secs(),
             );
             let _ = sender.send(outcome);
         });
+        let cleanup = ReleaseAndJoin {
+            release_path: release_path.clone(),
+            clock: clock.clone(),
+            runner: Some(runner_thread),
+        };
 
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !child_pid_path.is_file() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(10));
+        // `fs::write` creates the PID file before writing it: an empty or partial PID is
+        // still pending, not an error. Only real I/O errors (for example /proc access) fail.
+        let read_pid = |path: &Path| -> io::Result<Option<u32>> {
+            match fs::read_to_string(path) {
+                Ok(text) => Ok(text.trim().parse::<u32>().ok()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error),
+            }
+        };
+        let fake_parent_pid = || -> io::Result<Option<u32>> {
+            let entries = match fs::read_dir(&marker_directory) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            for entry in entries {
+                let name = entry?.file_name();
+                let pid = name
+                    .to_str()
+                    .and_then(|name| name.strip_suffix(".started"))
+                    .and_then(|stem| stem.rsplit('-').next())
+                    .and_then(|pid| pid.parse::<u32>().ok());
+                if pid.is_some() {
+                    return Ok(pid);
+                }
+            }
+            Ok(None)
+        };
+        let parent_has_exited = || -> io::Result<bool> {
+            let Some(child_pid) = read_pid(&child_pid_path)? else {
+                return Ok(false);
+            };
+            let Some(fake_parent_pid) = fake_parent_pid()? else {
+                return Ok(false);
+            };
+            fake_parent_was_replaced(fake_parent_pid, || {
+                fs::read_to_string(format!("/proc/{child_pid}/status"))
+            })
+        };
+        // Bounded wait for the event "fake parent exited while its child holds the pipes".
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut pipe_child_started = false;
+        while Instant::now() < deadline {
+            match parent_has_exited() {
+                Ok(true) => {
+                    pipe_child_started = true;
+                    break;
+                }
+                Ok(false) => thread::sleep(Duration::from_millis(10)),
+                Err(error) => panic!("could not verify inherited-pipe parent exit: {error}"),
+            }
         }
         assert!(
-            child_pid_path.is_file(),
-            "fake harness did not create inherited-pipe child"
+            pipe_child_started,
+            "fake parent did not exit leaving an inherited-pipe child within 30 s: child pid {:?}, markers {:?}",
+            fs::read_to_string(&child_pid_path).ok(),
+            fs::read_dir(&marker_directory)
+                .map(|entries| entries.flatten().map(|entry| entry.file_name()).collect::<Vec<_>>())
+                .ok()
         );
-        let finished = receiver.recv_timeout(Duration::from_secs(3));
-        if finished.is_err() {
-            fs::write(&release_path, b"release").unwrap();
-        }
-        runner_thread.join().unwrap();
-        assert!(
-            finished.is_ok(),
-            "discovery output readers outlived their command deadline"
-        );
+        // Advance exactly to the configured deadline, then require timeout before releasing
+        // the pipe holder. A fixed 10-second deadline cannot expire on this clock: it either
+        // hits the watchdog or returns success after release, both of which fail this test.
+        // The real 30-second watchdog bounds scheduling/cleanup only, not the deadline oracle.
+        clock.store(configured_timeout.as_millis() as u64, Ordering::SeqCst);
+        let finished = receiver.recv_timeout(Duration::from_secs(30));
+        cleanup.finish().unwrap();
+        let outcome = finished.unwrap_or_else(|error| {
+            panic!("discovery did not time out at {configured_timeout:?} before pipe-holder release: {error}")
+        });
+        assert_eq!(outcome.exit_code, None, "command must time out");
     }
 
     #[cfg(all(target_os = "linux", feature = "test-support"))]

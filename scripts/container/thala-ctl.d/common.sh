@@ -5,6 +5,17 @@ thala_ctl_failed() { printf 'FAILED %s\n' "$*"; exit 4; }
 thala_ctl_timeout() { printf 'FAILED %s\n' "$*"; exit 5; }
 thala_ctl_usage() { printf 'FAILED %s\n' "$*"; exit 2; }
 
+# Image transitions report nested commands as diagnostics, then one final verdict.
+thala_ctl_image_result() {
+  local status="$1" detail="$2" diagnostic verdict
+  shift 2
+  for diagnostic in "$@"; do
+    [[ -z "$diagnostic" ]] || printf '%s\n' "$diagnostic" | sed 's/^/  /'
+  done
+  case "$status" in 0) verdict=OK;; 3) verdict=REFUSED;; *) verdict=FAILED;; esac
+  printf '%s %s\n' "$verdict" "$detail"
+}
+
 thala_ctl_load_env() {
   if [[ -n "${THALA_HOST_ENV:-}" ]]; then
     set -a

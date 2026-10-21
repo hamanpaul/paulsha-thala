@@ -349,10 +349,22 @@ def check_pi(data):
         and not trace.get('excluded')), 'FallbackTrace missing subscription explanations')
     ledger = [r for r in data['ledger'] if r['reservation_id'] == data['reservation']['reservation_id']]
     by_kind = {k: [r for r in ledger if r['kind'] == k] for k in ('reserve', 'bind', 'usage', 'settle')}
-    require(all(len(rows) == 1 for rows in by_kind.values()), 'API budget reserve/bind/usage/settle incomplete')
+    # 0005 job_api_reservations has identity/profile columns, no mutable
+    # status columns. Its lifecycle state is the associated ledger (§7.5).
+    kinds = [r['kind'] for r in ledger]
+    details = {'api_budget': {
+        'kind_counts': dict(dict.fromkeys(('estimate', 'reserve', 'bind', 'usage', 'settle', 'release'), 0),
+                            **collections.Counter(kinds)), 'kinds': kinds,
+        'reservation': {k: data['reservation'][k] for k in (
+            'job_id', 'attempt', 'budget_id', 'reservation_id', 'profile') if k in data['reservation']},
+        'state': {k: k in kinds for k in ('bind', 'usage', 'settle', 'release')},
+    }}
+    if not all(len(rows) == 1 for rows in by_kind.values()):
+        raise DetailedFailure('API budget reserve/bind/usage/settle incomplete', redact_tokens(details))
     expected = min(math.ceil(sum(totals) / 1000), by_kind['reserve'][0]['amount'])
-    require(usage['settled_units'] == by_kind['settle'][0]['amount'] == expected
-            and by_kind['usage'][0]['amount'] == math.ceil(sum(totals) / 1000), 'API settle amount mismatch')
+    if not (usage['settled_units'] == by_kind['settle'][0]['amount'] == expected
+            and by_kind['usage'][0]['amount'] == math.ceil(sum(totals) / 1000)):
+        raise DetailedFailure('API settle amount mismatch', redact_tokens(details))
 
 
 # Fixed neutral codes allowed in output_scan_hits (see wp14c_probe.PATTERN_LABELS and

@@ -99,7 +99,7 @@ pub(crate) fn resume_planner_adoptions(
         else {
             continue;
         };
-        let Some(plan) = planner_plan_output(&facts, job, result) else {
+        let Some(plan) = planner_plan_output(&facts.claim.id, job, result)? else {
             continue;
         };
         let adopted: Option<Option<String>> = connection
@@ -336,7 +336,7 @@ fn harvest_job(
         terminal.as_ref(),
         &mut result,
     )?;
-    let planner_plan = planner_plan_output(&facts, job, &result);
+    let planner_plan = planner_plan_output(&facts.claim.id, job, &result);
     let (settle, release) = settlement_entries(connection, job)?;
     // Core must never traverse job HOME (0700, owned by a different UID).
     // Optional telemetry errors must not hold terminal collection or settlement hostage.
@@ -408,7 +408,7 @@ fn harvest_job(
         })();
     }
     crate::cred_grant::revoke(connection, config, &job.r#ref)?;
-    if let Some(plan) = planner_plan {
+    if let Some(plan) = planner_plan? {
         // A committed harvest is replayed by resume_planner_adoptions. Propagate
         // adoption errors; Core must persist a blocked view before deriving again.
         adopt_planner_plan(connection, &facts, plan, git).map_err(store_error)?;
@@ -766,23 +766,77 @@ where
 }
 
 fn planner_plan_output(
-    facts: &thala_domain::facts::ClaimFacts,
+    claim: &thala_domain::ids::ClaimId,
     job: &Job,
     result: &JobResult,
-) -> Option<Plan> {
+) -> io::Result<Option<Plan>> {
     if job.persona != thala_domain::persona::Persona::Planner
         || !matches!(
             thala_domain::agent::harvest_acceptance(job, result),
             thala_domain::job::ResultAcceptance::Applied
         )
     {
-        return None;
+        return Ok(None);
     }
     let JobOutcome::Completed { payload } = &result.outcome else {
-        return None;
+        return Ok(None);
     };
-    let plan = serde_json::from_value::<Plan>(payload.clone()).ok()?;
-    (plan.claim == facts.claim.id && plan.claim == job.claim).then_some(plan)
+    // Never include payload bytes or serde's error text: either may contain
+    // credentials from an untrusted harness. Keep collection/settlement intact;
+    // the caller reports this error only after the harvest has committed.
+    let invalid = |reason| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "planner job {}@{}: {reason}",
+                job.r#ref.job, job.r#ref.attempt
+            ),
+        )
+    };
+    if payload.is_null() {
+        return Err(invalid("payload_missing"));
+    }
+    if !payload.is_object() {
+        return Err(invalid("payload_not_object"));
+    }
+    let plan = serde_json::from_value::<Plan>(payload.clone())
+        .map_err(|_| invalid("plan_parse_failed"))?;
+    if &plan.claim != claim || plan.claim != job.claim {
+        return Err(invalid("plan_claim_mismatch"));
+    }
+    Ok(Some(plan))
+}
+
+/// Reconstruct the diagnostic from durable results; no extra file or DB format,
+/// and no dependence on whether Core reached the post-harvest reporting tick.
+pub(crate) fn planner_output_doctor_entries(
+    connection: &Connection,
+) -> io::Result<Vec<thala_domain::projection::DoctorEntry>> {
+    let mut entries = Vec::new();
+    for claim in thala_store::facts::load_open_claims(connection).map_err(store_error)? {
+        let jobs = thala_store::facts::load_jobs(connection, &claim.id).map_err(store_error)?;
+        let results =
+            thala_store::facts::load_job_results(connection, &claim.id).map_err(store_error)?;
+        for job in &jobs {
+            if !matches!(
+                job.state,
+                thala_domain::job::JobState::Terminal { collected: true }
+            ) {
+                continue;
+            }
+            if let Some(result) = results.iter().find(|r| r.binding.job == job.r#ref) {
+                if let Err(error) = planner_plan_output(&claim.id, job, result) {
+                    entries.push(thala_domain::projection::DoctorEntry {
+                        kind: thala_domain::projection::DoctorKind::JobUndetermined,
+                        claim: Some(claim.id.clone()),
+                        job: Some(job.r#ref.clone()),
+                        detail: format!("error: planner plan 採納失敗；{error}；需主 agent 處理"),
+                    });
+                }
+            }
+        }
+    }
+    Ok(entries)
 }
 
 fn adopt_planner_plan(
@@ -3449,7 +3503,11 @@ mod tests {
             .iter()
             .find(|result| result.binding.job == persisted_job.r#ref)
             .unwrap();
-        assert!(planner_plan_output(&persisted, persisted_job, persisted_result).is_some());
+        assert!(
+            planner_plan_output(&persisted.claim.id, persisted_job, persisted_result)
+                .unwrap()
+                .is_some()
+        );
         connection
             .execute_batch(
                 "CREATE TRIGGER interrupt_wp10_planner_decision

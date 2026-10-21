@@ -449,9 +449,14 @@ def observe():
                 'usage': observed_usage, 'skill_reads': skill_reads(raw, launch)}
             if job['agent_harness'] == 'pi':
                 trace = matching(traces)
+                reservation = matching(reservations)
                 record['pi'] = {'selected': launch['agent_model'], 'usage': observed_usage,
-                    'events': record['events'], 'reservation': matching(reservations),
-                    'ledger': [r for r in ledger if (r['job_id'], r['attempt']) == ref],
+                    'events': record['events'], 'reservation': reservation,
+                    # Estimate/Reserve/Release deliberately have no job binding (§7.5).
+                    # Follow the API reservation, not job_id (which also mixes claim budget rows).
+                    'ledger': [r for r in ledger if reservation
+                               and r['reservation_id'] == reservation['reservation_id']
+                               and r['budget_id'] == reservation['budget_id']],
                     'trace': json.loads(trace['trace_json']) if trace else {},
                     'dispatch_enabled': {t['harness']: t['dispatch_enabled'] for t in cfg['harness_tables']}}
             data['records'][job['job_id'] + '@' + str(job['attempt'])] = record

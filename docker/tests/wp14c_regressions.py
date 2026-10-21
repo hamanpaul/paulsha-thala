@@ -186,6 +186,30 @@ class RealHarnessTests(unittest.TestCase):
                        {'kind': 'usage', 'reservation_id': 'r1', 'amount': 1},
                        {'kind': 'settle', 'reservation_id': 'r1', 'amount': 1}]}
         m.check_pi(data)
+        for kind in ('reserve', 'bind', 'usage', 'settle'):
+            bad = copy.deepcopy(data)
+            bad['ledger'].append(next(r.copy() for r in bad['ledger'] if r['kind'] == kind))
+            with self.assertRaises(m.Failure) as failure:
+                m.check_pi(bad)
+            self.assertIsInstance(failure.exception, m.DetailedFailure)
+            details = failure.exception.details
+            self.assertEqual(details['api_budget']['kind_counts'][kind], 2)
+            self.assertEqual(details['api_budget']['kinds'], [r['kind'] for r in bad['ledger']])
+            self.assertEqual(details['api_budget']['reservation'], {'reservation_id': 'r1'})
+        for kind in ('reserve', 'bind', 'usage', 'settle'):
+            bad = copy.deepcopy(data)
+            bad['ledger'] = [r for r in bad['ledger'] if r['kind'] != kind]
+            with self.assertRaises(m.Failure) as failure:
+                m.check_pi(bad)
+            self.assertIsInstance(failure.exception, m.DetailedFailure)
+            counts = failure.exception.details['api_budget']['kind_counts']
+            self.assertIn(kind, counts)
+            self.assertEqual(counts[kind], 0)
+        bad = copy.deepcopy(data)
+        bad['usage']['settled_units'] = 2
+        with self.assertRaises(m.Failure) as failure:
+            m.check_pi(bad)
+        self.assertIsInstance(failure.exception, m.DetailedFailure)
         configured = copy.deepcopy(data)
         configured['dispatch_enabled'] = {'codex': False, 'claude': False, 'agy': False, 'pi': True}
         configured['trace']['skipped'] = []
@@ -198,6 +222,52 @@ class RealHarnessTests(unittest.TestCase):
             bad[field] = value
             with self.assertRaises(m.Failure):
                 m.check_pi(bad)
+
+    def test_x7_probe_keeps_unbound_reserve_and_release_by_reservation(self):
+        import sqlite3
+        import wp14c_probe as probe
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'state.db'
+            with sqlite3.connect(path) as db:
+                for statement in (
+                    'CREATE TABLE snapshots (snapshot_id TEXT, kind TEXT, observed_seq INTEGER)',
+                    'CREATE TABLE isolated_snapshots (snapshot_id TEXT)',
+                    'CREATE TABLE jobs (job_id TEXT, attempt INTEGER, claim_id TEXT, agent_harness TEXT, skill_list_digest TEXT)',
+                    'CREATE TABLE job_results (job_id TEXT, attempt INTEGER, outcome TEXT, acceptance TEXT, mismatch_json TEXT, used_skills_json TEXT, failure_class TEXT)',
+                    'CREATE TABLE job_usage (job_id TEXT, attempt INTEGER)',
+                    'CREATE TABLE uid_leases (job_id TEXT, attempt INTEGER, uid INTEGER)',
+                    'CREATE TABLE plans (claim_id TEXT, adopted_decision_id TEXT)',
+                    'CREATE TABLE job_api_reservations (job_id TEXT, attempt INTEGER, reservation_id TEXT, budget_id TEXT, profile TEXT)',
+                    'CREATE TABLE job_selection_traces (job_id TEXT, attempt INTEGER, trace_json TEXT)',
+                    'CREATE TABLE budget_ledger (job_id TEXT, attempt INTEGER, reservation_id TEXT, budget_id TEXT, kind TEXT, amount INTEGER)',
+                ):
+                    db.execute(statement)
+                db.execute("INSERT INTO jobs VALUES ('j1', 1, 'c1', 'pi', 's1')")
+                db.execute("INSERT INTO job_results VALUES ('j1', 1, 'completed', 'applied', '[]', '[]', NULL)")
+                db.execute("INSERT INTO job_api_reservations VALUES ('j1', 1, 'r1', 'b1', 'anthropic')")
+                for kind in ('estimate', 'reserve', 'bind', 'usage', 'settle', 'release'):
+                    bound = kind in ('bind', 'usage', 'settle')
+                    db.execute('INSERT INTO budget_ledger VALUES (?, ?, ?, ?, ?, ?)',
+                               ('j1' if bound else None, 1 if bound else None, 'r1', 'b1', kind, 1))
+                db.execute("INSERT INTO budget_ledger VALUES ('j1', 1, 'claim-reservation', 'claim-budget', 'settle', 1)")
+            record = dict(self.planning()['launch'], **self.planning()['runtime'], **self.planning()['terminal'])
+            real_connect = sqlite3.connect
+            with patch.object(probe, 'scan', return_value={'scan_clean': True}), \
+                    patch.object(probe, 'config', return_value={'paths': {'runtime_root': directory}, 'core_uid': [1000, 1000], 'harness_tables': []}), \
+                    patch.object(probe.sqlite3, 'connect', side_effect=lambda *a, **kw: real_connect(path)), \
+                    patch.object(probe, 'read_json', return_value=record):
+                data = probe.observe()['records']['j1@1']['pi']
+            self.assertEqual([r['kind'] for r in data['ledger']],
+                             ['estimate', 'reserve', 'bind', 'usage', 'settle', 'release'])
+
+    def test_codex_image_default_grants_job_home_write_access(self):
+        root = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / 'daemon.json'
+            subprocess.run([sys.executable, str(root / 'docker/generate-default-config.py'),
+                            str(root / 'crates/thala-daemon/harness'), str(output)], check=True)
+            table = next(t for t in json.loads(output.read_text())['harness_tables'] if t['harness'] == 'codex')
+            self.assertIn(['--add-dir', '{home}'], [table['launch_argv'][i:i+2] for i in range(len(table['launch_argv'])-1)])
 
     def test_subprocess_disclosure_is_captured_and_suppressed(self):
         m = self.driver()

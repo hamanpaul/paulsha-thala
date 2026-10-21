@@ -156,6 +156,9 @@ fn c9_pre_establish_writer_write_blocks_delete_until_stopped() {
         last_outcome,
         Some(FenceOutcome::DeleteRefused(DeleteRefusal::WritersAlive))
     );
+    // Exercise the property oracle with the same fixed counterexample. A clean
+    // scan before this pre-fence write cannot authorize deleting a live writer.
+    assert!(!delete_allowed_by_sequence(&initial, &events_refused[..4]));
 
     let (next, stopped_outcome) = fence_apply(
         &state,
@@ -166,6 +169,11 @@ fn c9_pre_establish_writer_write_blocks_delete_until_stopped() {
     assert_eq!(stopped_outcome, FenceOutcome::Stopped);
     let (_next, delete_outcome) = fence_apply(&next, &FenceEvent::RequestDestructiveDelete);
     assert_eq!(delete_outcome, FenceOutcome::DeleteAllowed);
+    let mut settled = events_refused[..4].to_vec();
+    settled.push(FenceEvent::WriterStopped {
+        writer: "writer-a".into(),
+    });
+    assert!(delete_allowed_by_sequence(&initial, &settled));
 }
 
 proptest! {

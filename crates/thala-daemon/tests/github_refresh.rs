@@ -233,7 +233,6 @@ fn x8_manual_forge_refresh_writes_only_a_manual_request() {
 fn x8_slow_forge_does_not_delay_unrelated_ready_launch() {
     use std::collections::BTreeMap;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    use std::time::Instant;
 
     use thala_domain::agent::HarnessKind;
     use thala_domain::job::JobIsolation;
@@ -243,9 +242,18 @@ fn x8_slow_forge_does_not_delay_unrelated_ready_launch() {
     let fake_gh_directory = runtime.root.path().join("slow-gh-bin");
     std::fs::create_dir(&fake_gh_directory).expect("create isolated gh PATH directory");
     let script = fake_gh_directory.join("gh");
+    let entered = runtime.root.path().join("forge-entered");
+    let release = runtime.root.path().join("forge-release");
+    struct ReleaseOnDrop(std::path::PathBuf);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::write(&self.0, b"release");
+        }
+    }
+    let _release_on_drop = ReleaseOnDrop(release.clone());
     std::fs::write(
         &script,
-        "#!/bin/sh\n/bin/sleep 5\nprintf 'HTTP/1.1 200 OK\\r\\n\\r\\n{}'\n",
+        format!("#!/bin/sh\necho $$ > '{}'\nwhile [ ! -f '{}' ]; do /bin/sleep 0.02; done\nprintf 'HTTP/1.1 200 OK\\r\\n\\r\\n{{}}'\n", entered.display(), release.display()),
     )
     .expect("write slow forge fixture");
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
@@ -288,8 +296,24 @@ fn x8_slow_forge_does_not_delay_unrelated_ready_launch() {
     )
     .expect("request slow forge work");
 
-    let started = Instant::now();
     thala_daemon::github::tick_background(&config).expect("schedule background forge worker");
+    let mut blocked_process = None;
+    assert!(
+        common::poll_until(Duration::from_secs(15), || {
+            blocked_process = std::fs::read_to_string(&entered)
+                .ok()
+                .filter(|text| text.ends_with('\n'))
+                .and_then(|text| text.trim().parse::<u32>().ok())
+                .and_then(|pid| {
+                    thala_daemon::platform::process_start_time(pid)
+                        .ok()
+                        .map(|start| (pid, start))
+                });
+            blocked_process.is_some()
+        }),
+        "background forge did not enter its controlled wait"
+    );
+    let (pid, process_start) = blocked_process.unwrap();
     let facts = thala_store::facts::load_claim_facts(&connection, &job.claim)
         .expect("load unrelated ready claim");
     let discovery = facts
@@ -322,8 +346,13 @@ fn x8_slow_forge_does_not_delay_unrelated_ready_launch() {
         "unrelated Ready job must launch once: {doctor:?}"
     );
     assert!(
-        started.elapsed() < Duration::from_secs(3),
-        "the Ready launch waited for the five-second forge response"
+        !release.exists(),
+        "forge must still await release after Ready launch"
+    );
+    assert_eq!(
+        thala_daemon::platform::process_start_time(pid).ok(),
+        Some(process_start),
+        "the Ready launch outlived the blocked forge subprocess"
     );
     assert!(
         thala_store::facts::load_forge_refresh_requests(&connection, true)
@@ -332,6 +361,7 @@ fn x8_slow_forge_does_not_delay_unrelated_ready_launch() {
             .any(|request| request.key == ForgeObjectKey("provider:github".into())),
         "forge remains in flight while the unrelated job has already launched"
     );
+    std::fs::write(&release, b"release").unwrap();
     for mut wrapper in wrappers {
         assert!(wrapper
             .wait()

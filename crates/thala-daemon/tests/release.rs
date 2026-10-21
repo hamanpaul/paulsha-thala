@@ -46,8 +46,15 @@ mod lifecycle {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let root = tempfile::tempdir().unwrap();
             let r = root.path().to_str().unwrap();
-            let config:DaemonConfig=serde_json::from_value(serde_json::json!({"paths":{"state_dir":r,"state_db":format!("{r}/state.db"),"runtime_root":format!("{r}/runtime"),"worktree_root":format!("{r}/worktrees"),"isolation_root":format!("{r}/isolation"),"job_home_root":format!("{r}/homes"),"skill_mount_root":r,"skills_root":r,"skill_cache_root":r,"credential_source_home":r,"monitor_endpoint":format!("{r}/monitor.sock"),"release_root":format!("{r}/releases"),"release_probe_root":format!("{r}/claim/release-probe")},"repo_dir":r,"harness_tables":[],"persona_uids":{},"core_uid":null,"same_uid_execution_enabled":true,"discovery_concurrency":1,"launch_quota_max_age_secs":3600,"job_timeout_secs":{},"gate_timeout_secs":1,"straggler_grace_secs":1,"kill_grace_secs":1,"retention_secs":1,"tick_interval_ms":25,"worktree_capacity":1,"job_git_identity":["Fixture","fixture@example.invalid"],"powershell_bin":"pwsh","inherited_env":{},"toolchain_executables":{},"release_health_secs":120})).unwrap();
+            let config:DaemonConfig=serde_json::from_value(serde_json::json!({"paths":{"state_dir":r,"state_db":format!("{r}/state.db"),"runtime_root":format!("{r}/runtime"),"worktree_root":format!("{r}/worktrees"),"isolation_root":format!("{r}/isolation"),"job_home_root":format!("{r}/homes"),"skill_mount_root":format!("{r}/skill-mounts"),"skills_root":format!("{r}/skills"),"skill_cache_root":format!("{r}/skill-cache"),"credential_source_home":r,"monitor_endpoint":format!("{r}/monitor.sock"),"release_root":format!("{r}/releases"),"release_probe_root":format!("{r}/claim/release-probe")},"repo_dir":r,"harness_tables":[],"persona_uids":{},"core_uid":null,"same_uid_execution_enabled":true,"discovery_concurrency":1,"launch_quota_max_age_secs":3600,"job_timeout_secs":{},"gate_timeout_secs":1,"straggler_grace_secs":1,"kill_grace_secs":1,"retention_secs":1,"tick_interval_ms":25,"worktree_capacity":1,"job_git_identity":["Fixture","fixture@example.invalid"],"powershell_bin":"pwsh","inherited_env":{},"toolchain_executables":{},"release_health_secs":120})).unwrap();
             fs::create_dir(&config.paths.release_root).unwrap();
+            for path in [
+                &config.paths.skill_mount_root,
+                &config.paths.skills_root,
+                &config.paths.skill_cache_root,
+            ] {
+                fs::create_dir(path).unwrap();
+            }
             let connection = Some(
                 thala_store::connection::open_path(Path::new(&config.paths.state_db)).unwrap(),
             );
@@ -130,6 +137,37 @@ mod lifecycle {
             )
             .unwrap();
         }
+        fn wait_for_core_tick(&mut self, phase: &str) {
+            let started = Instant::now();
+            let state = Path::new(&self.config.paths.state_dir);
+            loop {
+                let identity = fs::read(state.join("core-runtime.json"))
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+                let tick = fs::read(state.join("core-tick.json"))
+                    .ok()
+                    .and_then(|bytes| {
+                        serde_json::from_slice::<thala_domain::projection::TickStatsView>(&bytes)
+                            .ok()
+                    });
+                let child = self.child.as_mut().expect("Core was spawned");
+                let status = child.try_wait().unwrap();
+                assert!(
+                    status.is_none() && started.elapsed() < Duration::from_secs(60),
+                    "{phase}: status={status:?}, identity={identity:?}, tick={tick:?}, stderr={}",
+                    fs::read_to_string(self.root.path().join("real-core-stderr.log"))
+                        .unwrap_or_default()
+                );
+                if identity
+                    .as_ref()
+                    .is_some_and(|identity| identity["pid"] == child.id())
+                    && tick.is_some()
+                {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
         fn drive(&mut self, state: PromotionStateKind) -> ReleasePromotionRecord {
             let start = Instant::now();
             loop {
@@ -159,6 +197,26 @@ mod lifecycle {
             }
         }
     }
+    #[test]
+    fn c8_d3_release_fixture_skills_do_not_include_runtime_artifacts() {
+        let f = Fixture::new();
+        fs::write(
+            f.root.path().join("releases/runtime-artifact"),
+            b"not a skill",
+        )
+        .unwrap();
+        let skills = thala_daemon::skills::scan_skill_root(
+            Path::new(&f.config.paths.skills_root),
+            Path::new(&f.config.paths.skill_cache_root),
+            Seq(1),
+        )
+        .unwrap();
+        assert!(
+            skills.entries.is_empty(),
+            "release artifacts were scanned as skills: {skills:?}"
+        );
+    }
+
     /// F-REL30: B passes the absent-target check, then A completes before B runs VACUUM.
     #[test]
     fn s17c_9_bundled_sqlite_vacuum_into_concurrent_backup_preserves_winner() {
@@ -470,18 +528,7 @@ mod lifecycle {
         .unwrap();
         f.request(&new);
         let switched = f.drive(PromotionStateKind::Switched);
-        let start = Instant::now();
-        while !f.root.path().join("core-tick.json").exists() {
-            assert!(
-                f.child.as_mut().unwrap().try_wait().unwrap().is_none(),
-                "migrated Core exited"
-            );
-            assert!(
-                start.elapsed() < Duration::from_secs(20),
-                "migrated Core did not tick"
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        f.wait_for_core_tick("migrated Core behind ReleaseSwitch");
         let connection = f.connection.as_ref().unwrap();
         assert_eq!(
             connection
@@ -686,19 +733,7 @@ mod lifecycle {
                 .spawn()
                 .unwrap(),
         );
-        let start = Instant::now();
-        while !f.root.path().join("core-tick.json").exists() {
-            assert!(
-                f.child.as_mut().unwrap().try_wait().unwrap().is_none(),
-                "real Core rejected committed schema 6: {}",
-                fs::read_to_string(&log).unwrap()
-            );
-            assert!(
-                start.elapsed() < Duration::from_secs(10),
-                "real Core did not tick"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        f.wait_for_core_tick("real Core reopening committed schema 6");
     }
 
     #[test]
@@ -1486,6 +1521,8 @@ mod lifecycle {
         let started = Instant::now();
         let mut instances = std::collections::BTreeMap::new();
         let mut verified_backup = None;
+        let mut last_progress = Instant::now();
+        let mut previous_progress = None;
         loop {
             release::tick(
                 &f.config,
@@ -1544,9 +1581,22 @@ mod lifecycle {
             assert!(gates
                 .iter()
                 .any(|g| g.reason == DispatchGateReason::ReleaseSwitch && g.closed_seq.is_none()));
+            // Backup, migration and three independently verified executables can
+            // consume the old 30-second total before the third process even starts.
+            // Bound lack of progress between state/process/exit-ack events instead.
+            let progress = (
+                promotion.state,
+                f.child.as_ref().map(Child::id),
+                instances.values().filter(|seen| **seen >= 2).count(),
+            );
+            if previous_progress != Some(progress) {
+                last_progress = Instant::now();
+                previous_progress = Some(progress);
+            }
             assert!(
-                started.elapsed() < Duration::from_secs(30),
-                "crashloop did not roll back: {promotion:?}"
+                last_progress.elapsed() < Duration::from_secs(60)
+                    && started.elapsed() < Duration::from_secs(240),
+                "crashloop stopped progressing: {promotion:?}; progress={progress:?}; instances={instances:?}; gates={gates:?}"
             );
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -2407,7 +2457,7 @@ mod lifecycle {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let root = tempfile::tempdir().unwrap();
         let r = root.path().to_str().unwrap();
-        let config: DaemonConfig = serde_json::from_value(serde_json::json!({"paths":{"state_dir":r,"state_db":format!("{r}/state.db"),"runtime_root":format!("{r}/runtime"),"worktree_root":format!("{r}/worktrees"),"isolation_root":format!("{r}/isolation"),"job_home_root":format!("{r}/homes"),"skill_mount_root":r,"skills_root":r,"skill_cache_root":r,"credential_source_home":r,"monitor_endpoint":format!("{r}/missing-monitor.sock"),"release_root":format!("{r}/releases"),"release_probe_root":format!("{r}/claim/release-probe")},"repo_dir":r,"harness_tables":[],"persona_uids":{},"core_uid":null,"same_uid_execution_enabled":true,"discovery_concurrency":1,"launch_quota_max_age_secs":3600,"job_timeout_secs":{},"gate_timeout_secs":1,"straggler_grace_secs":1,"kill_grace_secs":1,"retention_secs":1,"tick_interval_ms":25,"worktree_capacity":1,"job_git_identity":["Fixture","fixture@example.invalid"],"powershell_bin":"pwsh","inherited_env":{},"toolchain_executables":{},"release_health_secs":120})).unwrap();
+        let config: DaemonConfig = serde_json::from_value(serde_json::json!({"paths":{"state_dir":r,"state_db":format!("{r}/state.db"),"runtime_root":format!("{r}/runtime"),"worktree_root":format!("{r}/worktrees"),"isolation_root":format!("{r}/isolation"),"job_home_root":format!("{r}/homes"),"skill_mount_root":format!("{r}/skill-mounts"),"skills_root":format!("{r}/skills"),"skill_cache_root":format!("{r}/skill-cache"),"credential_source_home":r,"monitor_endpoint":format!("{r}/missing-monitor.sock"),"release_root":format!("{r}/releases"),"release_probe_root":format!("{r}/claim/release-probe")},"repo_dir":r,"harness_tables":[],"persona_uids":{},"core_uid":null,"same_uid_execution_enabled":true,"discovery_concurrency":1,"launch_quota_max_age_secs":3600,"job_timeout_secs":{},"gate_timeout_secs":1,"straggler_grace_secs":1,"kill_grace_secs":1,"retention_secs":1,"tick_interval_ms":25,"worktree_capacity":1,"job_git_identity":["Fixture","fixture@example.invalid"],"powershell_bin":"pwsh","inherited_env":{},"toolchain_executables":{},"release_health_secs":120})).unwrap();
         fs::create_dir_all(&config.paths.runtime_root).unwrap();
         fs::create_dir_all(&config.paths.worktree_root).unwrap();
         let config_path = root.path().join("daemon.json");

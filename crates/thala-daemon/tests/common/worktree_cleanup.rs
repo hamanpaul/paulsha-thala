@@ -537,7 +537,12 @@ fn install_ready_builder_fixture_with_seed_inputs(
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "codex model is not allowed"))?;
     let job = Job {
         r#ref: JobRef {
-            job: JobId::from("job-launch-e2e"),
+            // The Deleted pause hook is process-wide and keyed by WorktreeId. Each
+            // isolated database must therefore have its own job/attempt identity.
+            job: JobId::from(format!(
+                "job-launch-e2e-{}",
+                thala_domain::digest::Digest::of(connection.path().unwrap().as_bytes())
+            )),
             attempt: 1,
         },
         claim: facts.claim.id.clone(),

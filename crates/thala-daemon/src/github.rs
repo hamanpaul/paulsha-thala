@@ -2113,43 +2113,51 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn x8_gh_timeout_kills_the_child_and_leaves_the_worker_recoverable() {
-        use std::os::unix::fs::PermissionsExt;
-        use std::process::Stdio;
-        use std::time::{Duration, Instant};
+        use std::process::{Command, Stdio};
+        use std::time::Duration;
 
-        use super::GhCli;
+        use super::{parse_gh_response, GhCli};
 
-        let directory = tempfile::tempdir().unwrap();
-        let script = directory.path().join("slow-gh");
-        // The child keeps waiting even if the test process is descheduled for longer than
-        // the timeout. A short sleep could finish first and return a malformed response.
-        std::fs::write(&script, "#!/bin/sh\nIFS= read -r release\n").unwrap();
-        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&script, permissions).unwrap();
-        let mut port = GhCli::for_test(script.clone(), "unit-test-token".into(), BTreeMap::new());
+        // Execute the installed interpreter with an in-memory script. No freshly
+        // written executable can be inherited writable by another test's fork.
+        let shell = |script: &str| {
+            use std::os::unix::process::CommandExt;
+            let mut command = Command::new("/bin/sh");
+            command
+                .args(["-c", script])
+                .env_clear()
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .process_group(0);
+            command
+        };
+        let mut port = GhCli::for_test("/bin/sh".into(), "unit-test-token".into(), BTreeMap::new());
         port.timeout = Duration::from_secs(1);
         let key = ForgeObjectKey("provider:github".into());
-        let mut command = port.command_for(&key, None).unwrap();
-        // output_with_timeout owns ChildStdin until it reaps the child. Nothing writes to
-        // this pipe, so the shell's built-in read cannot finish or leave a sleeping helper.
+        let mut command = shell("IFS= read -r release");
+        // output_with_timeout owns the write end until the child is reaped, so
+        // read cannot finish even if this test thread is descheduled.
         command.stdin(Stdio::piped());
-
-        let started = Instant::now();
-        let error = port.output_with_timeout(command).unwrap_err();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let error = port.output_with_timeout(command).unwrap_err();
+            let output = port
+                .output_with_timeout(shell("printf 'HTTP/1.1 200 OK\\r\\n\\r\\n{}'"))
+                .unwrap();
+            done_tx
+                .send((
+                    error,
+                    parse_gh_response(&key, &output.stdout, output.status.success()),
+                ))
+                .unwrap();
+        });
+        let (error, recovered) = done_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("forge worker did not complete timeout and recovery");
+        worker.join().unwrap();
         assert!(matches!(error, ForgeError::Timeout), "{error:?}");
-        assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "the scheduler must recover from a stuck gh subprocess promptly"
-        );
-
-        std::fs::write(
-            &script,
-            "#!/bin/sh\nprintf 'HTTP/1.1 200 OK\\r\\n\\r\\n{}'\n",
-        )
-        .unwrap();
         assert_eq!(
-            port.fetch(&key, None).unwrap().response,
+            recovered.unwrap().response,
             ForgeResponseKind::Fresh,
             "the same worker must serve a normal request after timing out"
         );

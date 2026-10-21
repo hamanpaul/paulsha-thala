@@ -558,22 +558,40 @@ mod tests {
 
     #[test]
     fn s17f_5_storage_eio_erofs_pauses_launch_without_retry_storm_daemon() {
-        let latch = Mutex::new(Latch::new());
         let temporary = tempfile::tempdir().unwrap();
         let path = temporary.path().join("storage-fault.json");
-        let failed = Err::<(), _>(io::Error::other("disk I/O error"));
-        let started = Instant::now();
-        observe_daemon_in(&latch, &failed, Some(&path));
-        assert!(
-            started.elapsed() < Duration::from_millis(200),
-            "daemon must not sleep"
-        );
+        let worker_path = path.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let latch = Mutex::new(Latch::new());
+            // Sleeping through these backoffs would take 423 seconds. Completion is
+            // an event; the deadline only bounds a broken implementation, not fsync.
+            for detail in ["disk I/O error", "attempt to write a readonly database"] {
+                for _ in 0..6 {
+                    let failed = Err::<(), _>(io::Error::other(detail));
+                    assert!(observe_daemon_in(&latch, &failed, Some(&worker_path)));
+                }
+            }
+            done_tx.send(latch).unwrap();
+        });
+        let latch = done_rx
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap_or_else(|error| {
+                panic!(
+                    "daemon slept through storage backoff: {error}; fault={:?}",
+                    read_record(&path)
+                );
+            });
+        worker.join().unwrap();
         let state = lock(&latch);
         assert!(state.tripped());
-        assert!(!state.writes_allowed_at(started));
-        assert!(state.writes_allowed_at(started + Duration::from_secs(2)));
+        let retry_at = state.retry_at.expect("storage fault schedules backoff");
+        assert!(!state.writes_allowed_at(retry_at - Duration::from_nanos(1)));
+        assert!(state.writes_allowed_at(retry_at));
         drop(state);
-        assert_eq!(read_record(&path).unwrap().unwrap().writer, "daemon");
+        let record = read_record(&path).unwrap().unwrap();
+        assert_eq!(record.writer, "daemon");
+        assert_eq!(record.consecutive_failures, 12);
     }
 
     #[test]

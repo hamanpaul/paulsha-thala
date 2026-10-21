@@ -839,9 +839,9 @@ class RealHarnessTests(unittest.TestCase):
             (['docker', 'exec', '--user', '0', 'cname', '/opt/thala/bin/thala', 'status'], 'docker exec'),
             (['docker', 'stop', '-t', '30', 'cname'], 'docker stop'),
             (['docker', 'logs', 'cname'], 'docker logs'),
-            (['bash', '/home/user/repo/scripts/container/thala-ctl', 'sync-skills', '--src', '/secret/path'], 'thala-ctl sync-skills'),
-            (['bash', '/home/user/repo/scripts/container/thala-ctl', 'sync-creds', '--harness', 'claude'], 'thala-ctl sync-creds'),
-            (['bash', '/home/user/repo/scripts/container/thala-ctl', '--version'], 'thala-ctl'),
+            (['bash', '/opt/example/repo/scripts/container/thala-ctl', 'sync-skills', '--src', '/secret/path'], 'thala-ctl sync-skills'),
+            (['bash', '/opt/example/repo/scripts/container/thala-ctl', 'sync-creds', '--harness', 'claude'], 'thala-ctl sync-creds'),
+            (['bash', '/opt/example/repo/scripts/container/thala-ctl', '--version'], 'thala-ctl'),
             (['git', '-C', '/private/repo', 'status', '--porcelain'], 'git status'),
             (['git', '-C', '/private/repo', 'rev-parse', 'HEAD^{tree}'], 'git rev-parse'),
         ]

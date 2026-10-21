@@ -5,4 +5,3 @@
 ### Fixed
 
 - WP14b prod image 重跑：缺少 harness 執行檔時 daemon 將該 harness 標為 unavailable 而不再中止；no-candidate 的 worktree-exec gate 在未 pin expected build 時仍寫入 checkout baseline；prod image 在 agy／pi 缺席時仍可建置並標記 `thala.harness-absent`。新增 `docker/tests/wp14b.sh`，在 prod image 上實跑 F-X0a 清單並比對 prod 與 ci-release 出貨二進位。
-- WP14c 實機：容器 layout 原把 `/claim/skill-cache` 建成 root:root 0755，Core UID 無法寫入而永遠不產生 skill_list snapshot（違反 spec §6.5）。現改為 Core UID 擁有（0755，job 唯讀）；修正前建立的 volume 中 root:root 0755 的既有 skill-cache 會在啟動時被安全移交給 Core（僅限該目錄本身，不跟隨 symlink、不動內容）。

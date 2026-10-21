@@ -1003,7 +1003,7 @@ class RealHarnessTests(unittest.TestCase):
                 'or API key (set in env)')
         clean, hits = self._scan_log(text)
         self.assertTrue(clean, hits)
-        for placeholder in ('<token>', '...'):
+        for placeholder in ('fco_...', '...'):
             self.assertTrue(self._scan_log('use Authorization: Bearer ' + placeholder)[0])
         # Same wording outside runtime stdout/stderr, or without a placeholder, still leaks.
         import wp14c_probe
@@ -1016,8 +1016,17 @@ class RealHarnessTests(unittest.TestCase):
             self.assertEqual(sorted(h['path'] for h in hits), ['claim/other.log', 'claim/runtime/job-j1@1/stderr.txt'])
         for bad in ('OAuth access token (Authorization: Bearer abc123)', 'access_token leaked',
                     'Authorization: Basic x', 'Bearer fco_...x', 'Bearer ...abcdef0123456789',
-                    'Bearer resource_metadata=1 and Bearer abc'):
+                    'Bearer resource_metadata=1 and Bearer abc', 'Bearer <token>'):
             self.assertFalse(self._scan_log(bad)[0], bad)
+
+    def test_runtime_angle_brackets_cannot_hide_unseen_token_patterns(self):
+        self.driver()
+        for name in ('stdout.log', 'stderr.log'):
+            clean, hits = self._scan_log(
+                'Authorization: Bearer <sk-ant-synthetic-secret-0001>', name=name)
+            self.assertFalse(clean)
+            self.assertEqual(hits[0]['labels'], ['T01', 'T03', 'T04', 'T07'])
+            self.assertNotIn('synthetic-secret', json.dumps(hits))
 
     def test_opaque_bearer_value_is_a_leak(self):
         self.driver()
@@ -1264,7 +1273,8 @@ class RealHarnessTests(unittest.TestCase):
             (root / 'runtime' / (opaque + '.log')).write_text('data ' + opaque)
             clean, hits = wp14c_probe.scan_detail([root], cred_values=[opaque.encode()])
         self.assertFalse(clean)
-        self.assertEqual([(h['path'], h['kind']) for h in hits], [('<redacted-path>', 'value')])
+        self.assertEqual([(h['path'], h['kind']) for h in hits],
+                         [('<redacted-path>', 'path'), ('<redacted-path>', 'value')])
         self.assertNotIn(opaque, json.dumps(hits))
         driver = m.Driver('prod', Path(__file__).resolve().parents[2], None)
         driver.note_scan({'scan_clean': False, 'scan_hits': hits})
@@ -1316,7 +1326,149 @@ class RealHarnessTests(unittest.TestCase):
             link.symlink_to(target)
             wp14c_probe.remember_values(link, [b'abcdefabcdefabcdef'])
             self.assertEqual(target.read_text(), '')
-        self.assertEqual(str(wp14c_probe.SEEN_VALUES), '/run/thala/wp14c-seen-values')
+
+    def test_path_only_leaks_in_empty_files_and_directories_fail_and_are_redacted(self):
+        m = self.driver()
+        import wp14c_probe
+        opaque = 'opaque-path-only-synthetic-001'
+        for location in ('file', 'directory', 'ancestor'):
+            for value, labels in ((opaque, []), ('sk-ant-synthetic-secret-0001', ['T01', 'T03'])):
+                with self.subTest(location=location, labels=labels), tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory) / 'claim'
+                    base = root / 'worktrees/w1'
+                    base.mkdir(parents=True)
+                    path = base / value
+                    if location == 'file':
+                        path.touch()
+                    else:
+                        path.mkdir()
+                        if location == 'ancestor':
+                            (path / 'empty').touch()
+                    clean, hits = wp14c_probe.scan_detail([root], cred_values=[opaque.encode()])
+                    self.assertFalse(clean)
+                    self.assertEqual(hits, [{'path': '<redacted-path>', 'kind': 'path', 'labels': labels}])
+                    driver = m.Driver('prod', Path(__file__).resolve().parents[2], None)
+                    try:
+                        driver.note_scan({'scan_clean': clean, 'scan_hits': hits})
+                        self.assertTrue(driver.leaked)
+                        self.assertEqual(driver.scan_hits, hits)
+                        output = io.StringIO()
+                        with contextlib.redirect_stdout(output):
+                            status = m.emit({'result': 'FAIL', 'fixtures': [],
+                                             'output_scan_hits': driver.scan_hits})
+                        self.assertEqual(status, 1)
+                        self.assertNotIn(value, output.getvalue())
+                        self.assertFalse(m.token_hit(output.getvalue().encode()))
+                    finally:
+                        __import__('shutil').rmtree(driver.work)
+
+    def test_seen_file_exemption_is_exact_and_state_volume_scan_stays_clean(self):
+        self.driver()
+        import wp14c_probe
+        # This value also occurs in its own hex encoding: the accumulator must
+        # be excluded, while every other file remains subject to value scanning.
+        secret = b'3' * 24
+        with tempfile.TemporaryDirectory() as directory:
+            state, claim = (Path(directory) / name for name in ('state', 'claim'))
+            state.mkdir()
+            grant = claim / 'job-homes/j1@1/.codex/auth.json'
+            grant.parent.mkdir(parents=True)
+            grant.write_text(json.dumps({'tokens': {'access_token': secret.decode()}}))
+            seen = state / '.wp14c-seen-values'
+            clean, hits = wp14c_probe.scan_detail([state, claim], cred_values=[], seen_path=seen)
+            self.assertTrue(clean, hits)
+            self.assertEqual(seen.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(seen.stat().st_uid, os.geteuid())
+            self.assertEqual(seen.read_bytes(), secret.hex().encode() + b'\n')
+            for relative in ('.wp14c-seen-values-copy', 'nested/.wp14c-seen-values'):
+                path = state / relative
+                path.parent.mkdir(exist_ok=True)
+                path.write_bytes(secret)
+                clean, hits = wp14c_probe.scan_detail([state, claim], cred_values=[], seen_path=seen)
+                self.assertFalse(clean)
+                self.assertEqual(hits, [{'path': 'state/' + relative, 'kind': 'value', 'labels': []}])
+                path.unlink()
+
+    def test_close_fresh_process_retains_refreshed_values_across_pi_runtime_rebuild(self):
+        m = self.driver()
+        import wp14c_probe
+        import shutil
+        real_run = subprocess.run
+        # Each invocation represents a separate container process. Map volumes
+        # by the driver's real --mount argv; tmpfs belongs to the container name.
+        child = ('import json, sys; from pathlib import Path; import wp14c_probe as p; '
+                 'p.SEEN_VALUES=Path(sys.argv[3]); detail=p.scan_detail; '
+                 'p.scan_detail=lambda roots, **kw: detail(sys.argv[1:3], cred_values=[], **kw); '
+                 'print(json.dumps(p.scan()))')
+        for rebuild in (False, True):
+            with self.subTest(pi_rebuild=rebuild), tempfile.TemporaryDirectory() as directory:
+                base = Path(directory)
+                state, claim = (base / name for name in ('state', 'claim'))
+                state.mkdir()
+                refreshed = 'opaque-refreshed-synthetic-r14-001'
+                grant = claim / 'job-homes/j1@1/pi/key'
+                grant.parent.mkdir(parents=True)
+                grant.write_text(refreshed)
+                driver = m.Driver('prod', Path(__file__).resolve().parents[2], None)
+                driver.name = driver.prefix + '-runtime'
+                driver.image = 'sha256:synthetic'
+                driver.running = True
+                driver.containers = [driver.name]
+                driver.volumes = [driver.prefix + '-state', driver.prefix + '-claim']
+                volume_paths = dict(zip(driver.volumes, (state, claim)))
+                driver.mounts = [arg for volume, target in zip(driver.volumes, ('/state', '/claim'))
+                                 for arg in ('--mount', f'type=volume,src={volume},dst={target}')]
+                driver.config = {'harness_tables': [{'harness': h, 'dispatch_enabled': h != 'pi'}
+                                                   for h in ('codex', 'claude', 'agy', 'pi')]}
+
+                def scan_process(name, mounts):
+                    mapped = {}
+                    for index, arg in enumerate(mounts[:-1]):
+                        if arg == '--mount':
+                            spec = dict(item.split('=', 1) for item in mounts[index + 1].split(',')
+                                        if '=' in item)
+                            if spec.get('type') == 'volume':
+                                mapped[spec['dst']] = volume_paths[spec['src']]
+                    seen_parts = wp14c_probe.SEEN_VALUES.parts
+                    seen_root = mapped.get('/' + seen_parts[1], base / name / seen_parts[1])
+                    seen = seen_root.joinpath(*seen_parts[2:])
+                    return real_run([sys.executable, '-B', '-c', child, str(mapped['/state']),
+                                     str(mapped['/claim']), str(seen)], cwd=Path(__file__).parent,
+                                    capture_output=True, check=True)
+
+                def docker_boundary(argv, **kwargs):
+                    self.assertEqual(argv[0], 'docker')
+                    if argv[1] == 'run' and '--rm' in argv:
+                        self.assertEqual(argv[-2:], [m.PROBE, 'scan'])
+                        return scan_process(argv[argv.index('--name') + 1], argv)
+                    if argv[1] in ('stop', 'rm'):
+                        shutil.rmtree(base / driver.name, ignore_errors=True)
+                    return subprocess.CompletedProcess(argv, 0, b'', b'')
+
+                try:
+                    observed = json.loads(scan_process(driver.name, driver.mounts).stdout)
+                    self.assertTrue(observed['scan_clean'], observed.get('scan_hits'))
+                    shutil.rmtree(claim / 'job-homes')
+                    with patch.object(m.subprocess, 'run', side_effect=docker_boundary), \
+                            patch.object(m, 'wait_for', return_value=True), \
+                            patch.object(driver, 'ensure_job', side_effect=m.Failure('stop before paid job')):
+                        if rebuild:
+                            with self.assertRaisesRegex(m.Failure, 'stop before paid job'):
+                                driver.pi()
+                        # Leak only after the final live observation, HOME removal
+                        # and optional runtime replacement; close must still catch it.
+                        log = claim / 'runtime/j1@1/stderr.log'
+                        log.parent.mkdir(parents=True)
+                        log.write_text(refreshed)
+                        driver.close()
+                    self.assertTrue(driver.scan_complete)
+                    self.assertTrue(driver.leaked)
+                    self.assertEqual(driver.scan_hits, [{'path': 'claim/runtime/j1@1/stderr.log',
+                                                        'kind': 'value', 'labels': []}])
+                    self.assertNotIn(refreshed, json.dumps(driver.scan_hits))
+                    self.assertFalse(any(refreshed.encode() in raw for raw in driver.outputs))
+                finally:
+                    shutil.rmtree(driver.work, ignore_errors=True)
 
     def test_credential_inventory_accepts_both_source_layouts(self):
         m = self.driver()

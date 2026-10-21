@@ -576,7 +576,7 @@ class Driver:
             for hit in data.get('scan_hits', []):
                 safe = {'path': str(hit.get('path', '')), 'kind': str(hit.get('kind', '')),
                         'labels': sorted(str(x) for x in hit.get('labels', []) if str(x) in SCAN_LABELS)}
-                if token_hit(safe['path'].encode()) or safe['kind'] not in ('pattern', 'value'):
+                if token_hit(safe['path'].encode()) or safe['kind'] not in ('pattern', 'value', 'path'):
                     safe['path'] = '<redacted-path>'
                 if safe not in self.scan_hits and len(self.scan_hits) < 50:
                     self.scan_hits.append(safe)

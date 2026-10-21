@@ -105,7 +105,7 @@ VENDOR_CACHE = (
 # PROTOCOL_LOG: runtime stdout/stderr of a job only. Harness CLIs print remote
 # MCP plugin errors there: a WWW-Authenticate style challenge
 # ("Bearer resource_metadata=...", "realm=", "error=") or a vendor message with
-# an explicit placeholder ("Authorization: Bearer fco_...", "<token>", "...").
+# a fixed placeholder ("Authorization: Bearer fco_...", "...").
 # These are protocol/vendor text, not secrets. Reason this exception is safe:
 # the byte-wise value comparison already covers every known token (credential
 # sources plus the current job HOME credential files, including tokens refreshed
@@ -115,7 +115,7 @@ VENDOR_CACHE = (
 # removal still count as a pattern hit.
 PROTOCOL_LOG = re.compile(r'^runtime/[^/]+/(?:stdout|stderr)\.log$')
 _PLACEHOLDER = (r'(?:resource_metadata=|realm=|error=|fco_\.\.\.(?![A-Za-z0-9_-])|'
-                r'<[^<>\s]{0,40}>|\.\.\.(?![A-Za-z0-9_-]))')
+                r'\.\.\.(?![A-Za-z0-9_-]))')
 # The vendor sentence "OAuth access token (Authorization: Bearer fco_...)":
 # access token (T05) and authorization (T07) are exempt only when they form
 # this placeholder phrase directly in front of the Bearer placeholder.
@@ -251,9 +251,10 @@ JOB_HOME_CREDENTIAL_FILES = ('.codex/auth.json', '.claude/.credentials.json', 'p
 CREDENTIAL_GRANT = re.compile(
     r'^job-homes/[^/]+/(?:\.codex/auth\.json|\.claude/\.credentials\.json|pi/key|pi/workspace-id)$')
 # Container-only accumulation of every job HOME secret value ever seen, so a
-# refreshed token stays comparable after the HOME is deleted. Root 0600 on the
-# container tmpfs; never copied out and never written to evidence.
-SEEN_VALUES = Path('/run/thala/wp14c-seen-values')
+# refreshed token stays comparable after HOME deletion and runtime replacement.
+# Root 0600 on the shared state volume, including in the final scan container;
+# hex only, never copied out or written to evidence, deleted with the volume.
+SEEN_VALUES = Path('/state/.wp14c-seen-values')
 REDACTED_PATH = '<redacted-path>'
 
 
@@ -336,8 +337,8 @@ def scan_detail(roots, cred_values=None, seen_path=None):
 
     scan_hits entries are {"path", "kind", "labels"} with the path relative to
     the root and prefixed by the root directory name. They never contain file
-    content or credential values; a path that itself looks like a token is
-    replaced by "<redacted-path>".
+    content or credential values; a file or directory path that itself matches
+    a token pattern or credential value records a redacted kind="path" hit.
 
     Credential inputs/grants are deliberately excluded (their own files are
     not scanned). Files reached by symlink are not followed. Runtime manifests,
@@ -354,18 +355,25 @@ def scan_detail(roots, cred_values=None, seen_path=None):
     hits = {}
     for root in roots:
         for directory, dirs, files in os.walk(root, followlinks=False):
-            dirs[:] = [d for d in dirs if not (Path(directory) / d).is_symlink()]
-            for name in files:
+            for name in dirs + files:
                 path = Path(directory) / name
+                # Exclude only the exact private accumulator, never same-name
+                # files in other directories or neighboring copies.
+                if seen_path is not None and path == Path(seen_path):
+                    continue
                 relative = path.relative_to(root).as_posix()
+                shown = Path(root).name + '/' + relative
+                shown_bytes = shown.encode('utf-8', errors='replace')
+                labels = pattern_labels(shown_bytes)
+                if labels or any(v in shown_bytes for v in values):
+                    shown = REDACTED_PATH
+                    hits.setdefault((shown, 'path'), set()).update(labels)
+                if name in dirs:
+                    continue
                 if CREDENTIAL_GRANT.match(relative) and not path.is_symlink():
                     continue
                 pattern_scan = not any(rule.match(relative) for rule in VENDOR_CACHE)
                 protocol_log = bool(PROTOCOL_LOG.match(relative))
-                shown = Path(root).name + '/' + relative
-                shown_bytes = shown.encode('utf-8', errors='replace')
-                if contract.token_hit(shown_bytes) or any(v in shown_bytes for v in values):
-                    shown = REDACTED_PATH
                 try:
                     if not stat.S_ISREG(path.lstat().st_mode):
                         continue
@@ -387,6 +395,7 @@ def scan_detail(roots, cred_values=None, seen_path=None):
                 except FileNotFoundError:
                     # Live scans can race deletion; final scan runs after stop.
                     continue
+            dirs[:] = [d for d in dirs if not (Path(directory) / d).is_symlink()]
     listing = [{'path': p, 'kind': k, 'labels': sorted(l)} for (p, k), l in sorted(hits.items())]
     return not hits, listing[:MAX_HITS]
 

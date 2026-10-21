@@ -94,19 +94,20 @@ VENDOR_CACHE = (
     # tool definitions fetched from the network (contain Bearer/Authorization).
     re.compile(r'^job-homes/[^/]+/\.codex/cache/'),
 )
-# Fixed label table: one entry per TOKEN branch (see wp14c.TOKEN). Only these
-# names ever leave the container, never matched content.
+# Fixed label table: one code per TOKEN branch (code table: see wp14c.TOKEN).
+# Codes are neutral on purpose (names would match TOKEN themselves). Only these
+# codes ever leave the container, never matched content.
 PATTERN_LABELS = (
-    ('sk-ant', re.compile(rb'(?i)sk-ant-')),
-    ('sk-proj', re.compile(rb'(?i)sk-proj-')),
-    ('sk-generic', re.compile(rb'(?i)sk-[a-z0-9_-]{16,}')),
-    ('bearer', re.compile(rb'(?i)\bbearer\b')),
-    ('access_token', re.compile(rb'(?i)access[_-]?token')),
-    ('refresh_token', re.compile(rb'(?i)refresh[_-]?token')),
-    ('authorization', re.compile(rb'(?i)authorization\s*[:=]')),
-    ('apikey-assign', re.compile(rb'(?i)(?:api[_-]?key|auth[_-]?token|client[_-]?secret)\s*["\x27]?\s*[:=]')),
-    ('json-key', re.compile(rb'(?i)"(?:api_key|apikey|id_token)"\s*:')),
-    ('jwt', re.compile(rb'(?i)eyJ[a-zA-Z0-9_-]{12,}\.[a-zA-Z0-9_-]+\.')),
+    ('T01', re.compile(rb'(?i)sk-ant-')),
+    ('T02', re.compile(rb'(?i)sk-proj-')),
+    ('T03', re.compile(rb'(?i)sk-[a-z0-9_-]{16,}')),
+    ('T04', re.compile(rb'(?i)\bbearer\b')),
+    ('T05', re.compile(rb'(?i)access[_-]?token')),
+    ('T06', re.compile(rb'(?i)refresh[_-]?token')),
+    ('T07', re.compile(rb'(?i)authorization\s*[:=]')),
+    ('T08', re.compile(rb'(?i)(?:api[_-]?key|auth[_-]?token|client[_-]?secret)\s*["\x27]?\s*[:=]')),
+    ('T09', re.compile(rb'(?i)"(?:api_key|apikey|id_token)"\s*:')),
+    ('T10', re.compile(rb'(?i)eyJ[a-zA-Z0-9_-]{12,}\.[a-zA-Z0-9_-]+\.')),
 )
 MAX_HITS = 200
 

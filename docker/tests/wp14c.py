@@ -31,6 +31,12 @@ FIXTURES = {
 }
 CREDENTIALS = {'codex': '.codex/auth.json', 'claude': '.claude/.credentials.json', 'pi': 'pi/key'}
 MODEL = {'codex': 'gpt-6-luna', 'claude': 'claude-haiku-5-5', 'pi': 'claude-haiku-5-5'}
+# Code <-> TOKEN branch table (codes T01..T10 are the only scan labels that leave
+# the container; their names would match TOKEN, so the table lives only here):
+#   T01 sk-ant-          T02 sk-proj-        T03 sk-<16+ chars>   T04 bearer
+#   T05 access token     T06 refresh token   T07 authorization header
+#   T08 api-key/auth-token/client-secret assignment
+#   T09 JSON key api_key/apikey/id_token     T10 JWT-like eyJ... value
 TOKEN = re.compile(rb'(?i)(sk-ant-|sk-proj-|sk-[a-z0-9_-]{16,}|\bbearer\b|'
                    rb'access[_-]?token|refresh[_-]?token|authorization\s*[:=]|'
                    rb'(?:api[_-]?key|auth[_-]?token|client[_-]?secret)\s*["\x27]?\s*[:=]|'
@@ -299,17 +305,13 @@ def check_pi(data):
             and by_kind['usage'][0]['amount'] == math.ceil(sum(totals) / 1000), 'API settle amount mismatch')
 
 
-# Fixed pattern-class names allowed in output_scan_hits (see wp14c_probe.PATTERN_LABELS).
-# The names themselves look like TOKEN patterns ("bearer"), so emit() scans the
-# evidence without that field; note_scan() restricts it to this table and
-# token-checks each path, so no content or value can reach it.
-SCAN_LABELS = frozenset(('sk-ant', 'sk-proj', 'sk-generic', 'bearer', 'access_token', 'refresh_token',
-                         'authorization', 'apikey-assign', 'json-key', 'jwt'))
+# Fixed neutral codes allowed in output_scan_hits (see wp14c_probe.PATTERN_LABELS and
+# the table at TOKEN); they never match TOKEN, so no scan exemption is needed.
+SCAN_LABELS = frozenset('T%02d' % i for i in range(1, 11))
 
 
 def emit(evidence, sensitive_paths=()):
-    checked = {k: v for k, v in evidence.items() if k != 'output_scan_hits'}
-    raw = json.dumps(checked, sort_keys=True)
+    raw = json.dumps(evidence, sort_keys=True)
     if token_hit(raw.encode()) or any(p and p in raw for p in sensitive_paths):
         evidence = {'result': 'FAIL', 'fixtures': [], 'errors': ['output disclosure suppressed']}
     for row in evidence['fixtures']:

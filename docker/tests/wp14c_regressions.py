@@ -861,17 +861,16 @@ class RealHarnessTests(unittest.TestCase):
             self.assertNotIn('sk-ant-abcdef', dumped)
             by_path = {(h['path'], h['kind']): h['labels'] for h in hits}
             self.assertEqual(by_path[('claim/a.log', 'pattern')],
-                             ['apikey-assign', 'authorization', 'bearer'])
+                             ['T04', 'T07', 'T08'])
             self.assertEqual(by_path[('claim/b.log', 'value')], [])
             self.assertIn(('<redacted-path>', 'pattern'), by_path)
-            self.assertEqual(by_path[('<redacted-path>', 'pattern')], ['jwt', 'json-key'] if False else
-                             sorted(['jwt', 'json-key']))
+            self.assertEqual(by_path[('<redacted-path>', 'pattern')], ['T09', 'T10'])
         with patch.object(wp14c_probe, 'scan_detail', return_value=(True, [])):
             self.assertEqual(wp14c_probe.scan(), {'scan_clean': True})
 
     def test_evidence_has_output_scan_hits_only_on_failure(self):
         m = self.driver()
-        hits = [{'path': 'claim/job-homes/j@1/out.md', 'kind': 'pattern', 'labels': ['bearer']}]
+        hits = [{'path': 'claim/job-homes/j@1/out.md', 'kind': 'pattern', 'labels': ['T04']}]
         results = {}
         for leaked in (False, True):
             driver = m.Driver('prod', Path(__file__).resolve().parents[2], None)
@@ -892,7 +891,7 @@ class RealHarnessTests(unittest.TestCase):
         m = self.driver()
         driver = m.Driver('prod', Path(__file__).resolve().parents[2], None)
         data = {'scan_clean': False, 'scan_hits': [
-            {'path': 'state/f%d' % i, 'kind': 'pattern', 'labels': ['bearer']} for i in range(80)]
+            {'path': 'state/f%d' % i, 'kind': 'pattern', 'labels': ['T04']} for i in range(80)]
             + [{'path': 'claim/sk-ant-abcdefgh', 'kind': 'value', 'labels': []}]}
         driver.note_scan(data)
         driver.note_scan(data)
@@ -903,6 +902,66 @@ class RealHarnessTests(unittest.TestCase):
         self.assertEqual(clean.scan_hits, [])
         for d in (driver, clean):
             __import__('shutil').rmtree(d.work, ignore_errors=True)
+
+
+    def _all_label_hits(self):
+        import wp14c_probe
+        samples = ['sk-ant-x', 'sk-proj-x', 'sk-' + 'a' * 20, 'Bearer x', 'access_token', 'refresh-token',
+                   'authorization: x', 'api_key=1', '"id_token": 1', 'eyJabcdefghijkl.mno.']
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / 'claim'
+            root.mkdir()
+            for index, text in enumerate(samples):
+                (root / ('f%d.log' % index)).write_text(text)
+            clean, hits = wp14c_probe.scan_detail([root], cred_values=[])
+        self.assertFalse(clean)
+        self.assertEqual(sorted({l for h in hits for l in h['labels']}), ['T%02d' % i for i in range(1, 11)])
+        return hits
+
+    def test_probe_scan_and_observe_json_with_hits_pass_token_hit(self):
+        m = self.driver()
+        import wp14c_probe
+        hits = self._all_label_hits()
+        with patch.object(wp14c_probe, 'scan_detail', return_value=(False, hits)):
+            scanned = wp14c_probe.scan()
+            observed = wp14c_probe.observe()
+        for data in (scanned, observed):
+            self.assertFalse(data['scan_clean'])
+            self.assertFalse(m.token_hit(json.dumps(data).encode()))
+            self.assertFalse(wp14c_probe.contract.token_hit(json.dumps(data).encode()))
+
+    def test_driver_run_and_cleanup_final_scan_not_suppressed_by_hit_labels(self):
+        m = self.driver()
+        hits = self._all_label_hits()
+        payload = json.dumps({'scan_clean': False, 'scan_hits': hits}).encode()
+        done = subprocess.CompletedProcess([], 0, payload, b'')
+        driver = m.Driver('prod', Path(__file__).resolve().parents[2], None)
+        try:
+            driver.volumes = ['thala-wp14-test']
+            driver.mounts = []
+            driver.image = 'sha256:synthetic'
+            with patch.object(m.subprocess, 'run', return_value=done):
+                driver.close()
+            self.assertEqual(driver.cleanup_errors, [])
+            self.assertTrue(driver.scan_complete)
+            self.assertTrue(driver.leaked)
+            self.assertEqual({l for h in driver.scan_hits for l in h['labels']}, set(m.SCAN_LABELS) & {l for h in hits for l in h['labels']})
+            self.assertFalse(any(m.token_hit(raw) for raw in driver.outputs))
+        finally:
+            __import__('shutil').rmtree(driver.work, ignore_errors=True)
+
+    def test_evidence_with_output_scan_hits_passes_emit_without_exemption(self):
+        m = self.driver()
+        hits = [{'path': 'claim/x.log', 'kind': 'pattern', 'labels': sorted(m.SCAN_LABELS)}]
+        evidence = {'result': 'FAIL', 'fixtures': [], 'output_scan': 'FAIL', 'output_scan_hits': hits}
+        self.assertFalse(m.token_hit(json.dumps(evidence, sort_keys=True).encode()))
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            m.emit(evidence)
+        text = output.getvalue()
+        self.assertNotIn('suppressed', text)
+        self.assertEqual(json.loads(text.split('EVIDENCE ')[1])['output_scan_hits'], hits)
+        self.assertFalse(any(m.token_hit(label.encode()) for label in m.SCAN_LABELS))
 
 
 if __name__ == '__main__':

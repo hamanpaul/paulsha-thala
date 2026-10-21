@@ -2125,52 +2125,76 @@ mod tests {
         ));
     }
 
+    /// A `gh` stand-in that never execs a freshly written file (which another test's fork
+    /// could still hold writable, failing spawn with ETXTBSY): the executable is the installed
+    /// bash, and the fake behaviour is a data file bash sources through `BASH_ENV` before it
+    /// would look at the `api --include …` arguments. `body` must end by exiting.
+    #[cfg(unix)]
+    fn bash_fake_gh(directory: &std::path::Path, body: &str) -> super::GhCli {
+        let script = directory.join("fake-gh.bash");
+        std::fs::write(&script, body).unwrap();
+        super::GhCli::for_test(
+            "/bin/bash".into(),
+            "unit-test-token".into(),
+            BTreeMap::from([("BASH_ENV".into(), script.into_os_string())]),
+        )
+    }
+
     #[cfg(unix)]
     #[test]
     fn x8_gh_timeout_kills_the_child_and_leaves_the_worker_recoverable() {
         use std::process::{Command, Stdio};
-        use std::time::Duration;
+        use std::time::{Duration, Instant};
 
-        use super::{parse_gh_response, GhCli};
-
-        // Execute the installed interpreter with an in-memory script. No freshly
-        // written executable can be inherited writable by another test's fork.
-        let shell = |script: &str| {
-            use std::os::unix::process::CommandExt;
-            let mut command = Command::new("/bin/sh");
-            command
-                .args(["-c", script])
-                .env_clear()
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .process_group(0);
-            command
-        };
-        let mut port = GhCli::for_test("/bin/sh".into(), "unit-test-token".into(), BTreeMap::new());
-        port.timeout = Duration::from_secs(1);
+        let directory = tempfile::tempdir().unwrap();
+        let configured_timeout = Duration::from_secs(1);
+        let mut port = bash_fake_gh(
+            directory.path(),
+            "printf 'HTTP/1.1 200 OK\\r\\n\\r\\n{}'\nexit 0\n",
+        );
+        port.timeout = configured_timeout;
         let key = ForgeObjectKey("provider:github".into());
-        let mut command = shell("IFS= read -r release");
+        // The stuck child runs the installed interpreter with an in-memory script.
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "IFS= read -r release"])
+            .env_clear()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
         // output_with_timeout owns the write end until the child is reaped, so
         // read cannot finish even if this test thread is descheduled.
         command.stdin(Stdio::piped());
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
+            // Measured in the worker around the call itself, so neither the watchdog
+            // receiver nor the recovery request is included.
+            let started = Instant::now();
             let error = port.output_with_timeout(command).unwrap_err();
-            let output = port
-                .output_with_timeout(shell("printf 'HTTP/1.1 200 OK\\r\\n\\r\\n{}'"))
-                .unwrap();
+            let timed_out_after = started.elapsed();
             done_tx
-                .send((
-                    error,
-                    parse_gh_response(&key, &output.stdout, output.status.success()),
-                ))
+                .send((error, timed_out_after, port.fetch(&key, None)))
                 .unwrap();
         });
-        let (error, recovered) = done_rx
+        // The watchdog only bounds a runaway worker; it is not the deadline oracle.
+        let (error, timed_out_after, recovered) = done_rx
             .recv_timeout(Duration::from_secs(30))
             .expect("forge worker did not complete timeout and recovery");
         worker.join().unwrap();
         assert!(matches!(error, ForgeError::Timeout), "{error:?}");
+        // Bound derived from the configured timeout: 2 x timeout + 3 s for spawn, kill, reap
+        // and scheduling (5 s for the configured 1 s; the original absolute bound was 10 s).
+        // An implementation that ignores the configured timeout (for example a fixed 10 s or
+        // 12 s deadline) cannot time out before this bound.
+        let allowed = configured_timeout * 2 + Duration::from_secs(3);
+        assert!(
+            timed_out_after <= allowed,
+            "the scheduler must recover from a stuck gh subprocess within the configured \
+             {configured_timeout:?} deadline: {timed_out_after:?} > {allowed:?}"
+        );
         assert_eq!(
             recovered.unwrap().response,
             ForgeResponseKind::Fresh,
@@ -2181,28 +2205,39 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn x8_gh_large_response_is_drained_before_waiting_for_exit() {
-        use std::os::unix::fs::PermissionsExt;
-        use std::time::Duration;
-
-        use super::GhCli;
+        use std::time::{Duration, Instant};
 
         let directory = tempfile::tempdir().unwrap();
-        let script = directory.path().join("large-response-gh");
-        std::fs::write(
-            &script,
-            "#!/bin/sh\nprintf 'HTTP/1.1 200 OK\\r\\n\\r\\n'\nhead -c 131072 /dev/zero | tr '\\000' ' '\nprintf '{}'\n",
-        )
-        .unwrap();
-        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&script, permissions).unwrap();
-        let mut port = GhCli::for_test(script, "unit-test-token".into(), BTreeMap::new());
-        port.timeout = Duration::from_secs(2);
+        // 128 KiB body (twice the Linux pipe capacity) produced with shell built-ins only, so
+        // no helper processes' start-up adds to the measurement.
+        let mut port = bash_fake_gh(
+            directory.path(),
+            "printf 'HTTP/1.1 200 OK\\r\\n\\r\\n'\n\
+             chunk='                                                                '\n\
+             chunk=\"$chunk$chunk$chunk$chunk$chunk$chunk$chunk$chunk\"\n\
+             chunk=\"$chunk$chunk$chunk$chunk$chunk$chunk$chunk$chunk\"\n\
+             for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32; do printf '%s' \"$chunk\"; done\n\
+             printf '{}'\n\
+             exit 0\n",
+        );
+        let configured_timeout = Duration::from_secs(2);
+        port.timeout = configured_timeout;
 
+        let started = Instant::now();
         let response = port
             .fetch(&ForgeObjectKey("provider:github".into()), None)
             .expect("a response larger than the pipe capacity is drained while gh is running");
+        let elapsed = started.elapsed();
         assert_eq!(response.response, ForgeResponseKind::Fresh);
+        // Not blocking: the original bound, half the configured timeout (1 s for 2 s). Pipes are
+        // drained while the child runs, so the call takes milliseconds; an implementation that
+        // waits for exit before draining times out, and one that blocks the response for an
+        // extra 1.2 s (or more) exceeds this bound even though it stays inside the timeout.
+        let allowed = configured_timeout / 2;
+        assert!(
+            elapsed < allowed,
+            "large gh response was not drained promptly: {elapsed:?} >= {allowed:?}"
+        );
     }
 
     #[cfg(unix)]

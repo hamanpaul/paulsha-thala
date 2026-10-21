@@ -4328,6 +4328,33 @@ mod tests {
     #[cfg(all(target_os = "linux", feature = "test-support"))]
     #[test]
     fn linux_discovery_timeout_bounds_pipe_readers_after_parent_exits() {
+        /// Every exit path (assertion, panic, watchdog) releases the inherited-pipe holder and
+        /// joins the runner, so no pipe holder or runner thread outlives this test.
+        struct ReleaseAndJoin {
+            release_path: PathBuf,
+            clock: Arc<AtomicU64>,
+            runner: Option<thread::JoinHandle<()>>,
+        }
+        impl ReleaseAndJoin {
+            fn finish(mut self) -> thread::Result<()> {
+                self.release();
+                self.runner.take().map_or(Ok(()), thread::JoinHandle::join)
+            }
+            fn release(&self) {
+                // Expire any still-running command deadline, then free the pipe holder.
+                self.clock.store(u64::from(u32::MAX), Ordering::SeqCst);
+                let _ = fs::write(&self.release_path, b"release");
+            }
+        }
+        impl Drop for ReleaseAndJoin {
+            fn drop(&mut self) {
+                if let Some(runner) = self.runner.take() {
+                    self.release();
+                    let _ = runner.join();
+                }
+            }
+        }
+
         let directory = tempfile::tempdir().unwrap();
         let current = Path::new("/proc/self/exe").canonicalize().unwrap();
         let fake = current
@@ -4342,24 +4369,18 @@ mod tests {
         );
         let scenario_path = directory.path().join("scenario.json");
         let child_pid_path = directory.path().join("inherited-pipe-child.pid");
-        let parent_pid_path = directory.path().join("fake-parent.pid");
+        let marker_directory = directory.path().join("discovery-markers");
         let release_path = directory.path().join("release-inherited-pipe-child");
-        let wrapper_path = directory.path().join("fake-harness-wrapper.sh");
-        fs::write(
-            &wrapper_path,
-            "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"$THALA_FAKE_PARENT_PID_FILE\"\nexec \"$THALA_FAKE_BINARY\" \"$@\"\n",
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        let mut wrapper_permissions = fs::metadata(&wrapper_path).unwrap().permissions();
-        wrapper_permissions.set_mode(0o755);
-        fs::set_permissions(&wrapper_path, wrapper_permissions).unwrap();
+        // The fake harness names its discovery marker `<harness>-<command>-<pid>.started`;
+        // the name appears atomically, so the fake parent PID is known without a wrapper
+        // script (a freshly written executable risks ETXTBSY) or a partially written file.
         fs::write(
             &scenario_path,
             serde_json::json!({
                 "spawn_inherited_pipe_child_secs": 300,
                 "inherited_pipe_child_pid_file": child_pid_path,
-                "inherited_pipe_child_release_file": release_path
+                "inherited_pipe_child_release_file": release_path,
+                "discovery_marker_dir": marker_directory
             })
             .to_string(),
         )
@@ -4370,23 +4391,15 @@ mod tests {
                 "THALA_FAKE_SCENARIO".into(),
                 scenario_path.to_string_lossy().into_owned(),
             ),
-            (
-                "THALA_FAKE_PARENT_PID_FILE".into(),
-                parent_pid_path.to_string_lossy().into_owned(),
-            ),
-            (
-                "THALA_FAKE_BINARY".into(),
-                fake.to_string_lossy().into_owned(),
-            ),
         ]);
         let configured_timeout = Duration::from_secs(1);
         let started = Instant::now();
-        let clock = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let clock = Arc::new(AtomicU64::new(0));
         let runner_clock = clock.clone();
         let runner = ScopedCommandRunner::new(
             HarnessKind::Codex,
             "THALA_CODEX_BIN".into(),
-            Some(wrapper_path.to_string_lossy().into_owned()),
+            Some(fake.to_string_lossy().into_owned()),
             BTreeSet::from([vec!["--version".into()]]),
             environment,
             directory.path().join("home").to_string_lossy().into_owned(),
@@ -4415,30 +4428,53 @@ mod tests {
             );
             let _ = sender.send(outcome);
         });
+        let cleanup = ReleaseAndJoin {
+            release_path: release_path.clone(),
+            clock: clock.clone(),
+            runner: Some(runner_thread),
+        };
 
-        let deadline = Instant::now() + Duration::from_secs(30);
+        // `fs::write` creates the PID file before writing it: an empty or partial PID is
+        // still pending, not an error. Only real I/O errors (for example /proc access) fail.
         let read_pid = |path: &Path| -> io::Result<Option<u32>> {
             match fs::read_to_string(path) {
-                Ok(text) => text
-                    .trim()
-                    .parse::<u32>()
-                    .map(Some)
-                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error)),
+                Ok(text) => Ok(text.trim().parse::<u32>().ok()),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
                 Err(error) => Err(error),
             }
+        };
+        let fake_parent_pid = || -> io::Result<Option<u32>> {
+            let entries = match fs::read_dir(&marker_directory) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            for entry in entries {
+                let name = entry?.file_name();
+                let pid = name
+                    .to_str()
+                    .and_then(|name| name.strip_suffix(".started"))
+                    .and_then(|stem| stem.rsplit('-').next())
+                    .and_then(|pid| pid.parse::<u32>().ok());
+                if pid.is_some() {
+                    return Ok(pid);
+                }
+            }
+            Ok(None)
         };
         let parent_has_exited = || -> io::Result<bool> {
             let Some(child_pid) = read_pid(&child_pid_path)? else {
                 return Ok(false);
             };
-            let Some(fake_parent_pid) = read_pid(&parent_pid_path)? else {
+            let Some(fake_parent_pid) = fake_parent_pid()? else {
                 return Ok(false);
             };
             fake_parent_was_replaced(fake_parent_pid, || {
                 fs::read_to_string(format!("/proc/{child_pid}/status"))
             })
         };
+        // Bounded wait for the event "fake parent exited while its child holds the pipes".
+        let deadline = Instant::now() + Duration::from_secs(30);
         let mut pipe_child_started = false;
         while Instant::now() < deadline {
             match parent_has_exited() {
@@ -4450,18 +4486,21 @@ mod tests {
                 Err(error) => panic!("could not verify inherited-pipe parent exit: {error}"),
             }
         }
+        assert!(
+            pipe_child_started,
+            "fake parent did not exit leaving an inherited-pipe child within 30 s: child pid {:?}, markers {:?}",
+            fs::read_to_string(&child_pid_path).ok(),
+            fs::read_dir(&marker_directory)
+                .map(|entries| entries.flatten().map(|entry| entry.file_name()).collect::<Vec<_>>())
+                .ok()
+        );
         // Advance exactly to the configured deadline, then require timeout before releasing
         // the pipe holder. A fixed 10-second deadline cannot expire on this clock: it either
         // hits the watchdog or returns success after release, both of which fail this test.
         // The real 30-second watchdog bounds scheduling/cleanup only, not the deadline oracle.
         clock.store(configured_timeout.as_millis() as u64, Ordering::SeqCst);
         let finished = receiver.recv_timeout(Duration::from_secs(30));
-        fs::write(&release_path, b"release").unwrap();
-        runner_thread.join().unwrap();
-        assert!(
-            pipe_child_started,
-            "fake parent did not exit leaving an inherited-pipe child"
-        );
+        cleanup.finish().unwrap();
         let outcome = finished.unwrap_or_else(|error| {
             panic!("discovery did not time out at {configured_timeout:?} before pipe-holder release: {error}")
         });

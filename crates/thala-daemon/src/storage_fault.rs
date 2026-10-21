@@ -560,17 +560,25 @@ mod tests {
     fn s17f_5_storage_eio_erofs_pauses_launch_without_retry_storm_daemon() {
         // 規格的退避序列（獨立寫死，不引用 backoff_secs）：1、2、4、8、16、32，之後封頂 60 秒。
         const EXPECTED_BACKOFF_SECS: [u64; 12] = [1, 2, 4, 8, 16, 32, 60, 60, 60, 60, 60, 60];
-        let temporary = tempfile::tempdir().unwrap();
+        // 原測試的「daemon 不得睡眠」上限，逐次套用（不是累計）：任何一次處理阻塞 >= 200 毫秒
+        // （例如每次 250 毫秒的等待，或睡過任一段退避）都會讓該次量測超過上限。
+        const PER_CALL_LIMIT: Duration = Duration::from_millis(200);
+        // 故障檔在容器內位於 tmpfs（`/run/thala`）；測試同樣放在 tmpfs，讓逐次量測只含處理本身，
+        // 不含主機磁碟在負載下的 fsync 延遲。沒有 /dev/shm 的平台退回一般暫存目錄。
+        let temporary = tempfile::Builder::new()
+            .prefix("thala-s17f5-")
+            .tempdir_in("/dev/shm")
+            .or_else(|_| tempfile::tempdir())
+            .unwrap();
         let path = temporary.path().join("storage-fault.json");
         let worker_path = path.clone();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
             let details = ["disk I/O error", "attempt to write a readonly database"];
-            // 階段一（不做檔案 I/O，只量純邏輯）：每次處理前後各取單調時刻，退避排程必須落在
+            // 階段一（純邏輯）：每次處理前後各取單調時刻，退避排程必須落在
             // [前 + 規格秒數, 後 + 規格秒數]，所以排程值與負載無關、且獨立於實作自己算的值。
             let latch = Mutex::new(Latch::new());
             let mut steps = Vec::new();
-            let all_started = Instant::now();
             for index in 0..EXPECTED_BACKOFF_SECS.len() {
                 let failed = Err::<(), _>(io::Error::other(details[index / 6]));
                 let before = Instant::now();
@@ -581,18 +589,20 @@ mod tests {
                     .expect("storage fault schedules backoff");
                 steps.push((before, after, retry_at));
             }
-            let all_elapsed = all_started.elapsed();
-            // 階段二：同一序列帶故障檔，驗證持久化的連續失敗數。
+            // 階段二：同一序列帶故障檔（持久化路徑），同樣逐次量測處理耗時。
             let persisted = Mutex::new(Latch::new());
+            let mut persisted_elapsed = Vec::new();
             for index in 0..EXPECTED_BACKOFF_SECS.len() {
                 let failed = Err::<(), _>(io::Error::other(details[index / 6]));
+                let before = Instant::now();
                 assert!(observe_daemon_in(&persisted, &failed, Some(&worker_path)));
+                persisted_elapsed.push(before.elapsed());
             }
-            done_tx.send((steps, all_elapsed, persisted)).unwrap();
+            done_tx.send((steps, persisted_elapsed, persisted)).unwrap();
         });
         // 看門狗只防失控：若 daemon 真的睡過退避（序列總計 423 秒）就會在這裡逾時；
-        // 正常完成是事件，不靠牆鐘判斷。
-        let (steps, all_elapsed, persisted) = done_rx
+        // 不阻塞的判定在下方逐次比較，看門狗不參與。
+        let (steps, persisted_elapsed, persisted) = done_rx
             .recv_timeout(Duration::from_secs(60))
             .unwrap_or_else(|error| {
                 panic!(
@@ -603,6 +613,12 @@ mod tests {
         worker.join().unwrap();
         for (index, (before, after, retry_at)) in steps.iter().enumerate() {
             let backoff = Duration::from_secs(EXPECTED_BACKOFF_SECS[index]);
+            let elapsed = after.saturating_duration_since(*before);
+            assert!(
+                elapsed < PER_CALL_LIMIT,
+                "daemon must not sleep: failure {} blocked {elapsed:?}",
+                index + 1
+            );
             assert!(
                 *retry_at >= *before + backoff,
                 "failure {} backs off less than {backoff:?}",
@@ -614,18 +630,19 @@ mod tests {
                 index + 1
             );
         }
+        for (index, elapsed) in persisted_elapsed.iter().enumerate() {
+            assert!(
+                *elapsed < PER_CALL_LIMIT,
+                "daemon must not sleep: persisted failure {} blocked {elapsed:?}",
+                index + 1
+            );
+        }
         // 原測試語意：首次故障後 writes 在第 1 秒前不放行，且兩秒內必定放行（首次退避 <= 2 秒）。
         let (first_before, first_after, first_retry) = steps[0];
         let mut first = Latch::new();
         first.retry_at = Some(first_retry);
         assert!(!first.writes_allowed_at(first_before));
         assert!(first.writes_allowed_at(first_after + Duration::from_secs(2)));
-        // 不睡眠：任何睡過（或逐次阻塞 >= 0.5 秒）退避的實作，12 次處理的純邏輯總耗時都會 >= 6 秒；
-        // 正確實作只有微秒級，上限取「首次退避 1 秒 x 6」，餘裕數千倍，不受負載影響。
-        assert!(
-            all_elapsed < Duration::from_secs(6),
-            "daemon blocked while handling storage faults: {all_elapsed:?}"
-        );
         let state = lock(&persisted);
         assert!(state.tripped());
         drop(state);

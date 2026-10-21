@@ -795,12 +795,12 @@ class RealHarnessTests(unittest.TestCase):
                 self.assertNotIn('private', m.extract_subcommand(cmd))
                 self.assertNotIn('secret', m.extract_subcommand(cmd))
 
-    def test_command_failure_diagnostics_includes_step_subcmd_exit_code_and_stderr(self):
+    def test_command_failure_diagnostics_has_step_subcmd_exit_code_without_raw_stderr(self):
         m = self.driver()
         driver = m.Driver('prod', Path(__file__).resolve().parents[2], None)
         driver.step = 'setup'
         try:
-            # Create a 25-line stderr to check that exactly the last 20 lines are attached
+            # Raw stderr must never be attached to the failure message.
             stderr_lines = [f'line {i}' for i in range(1, 26)]
             stderr_lines.append('Duplicate mount point: /wp14c')
             fake_stderr = '\n'.join(stderr_lines).encode('utf-8')
@@ -815,9 +815,8 @@ class RealHarnessTests(unittest.TestCase):
                     driver.run(['docker', 'run', '--rm', '--name', 'test'])
                 msg = str(cm.exception)
                 self.assertIn('setup docker run exit code 125', msg)
-                self.assertIn('Duplicate mount point: /wp14c', msg)
-                self.assertIn('line 25', msg)
-                self.assertNotIn('line 1\n', msg, 'must only attach the last 20 lines')
+                self.assertNotIn('Duplicate mount point', msg)
+                self.assertNotIn('line 25', msg)
         finally:
             driver.close()
 
@@ -1324,7 +1323,8 @@ class RealHarnessTests(unittest.TestCase):
             target.write_text('')
             link = Path(directory) / 'link'
             link.symlink_to(target)
-            wp14c_probe.remember_values(link, [b'abcdefabcdefabcdef'])
+            with self.assertRaises(wp14c_probe.SeenValuesError):
+                wp14c_probe.remember_values(link, [b'abcdefabcdefabcdef'])
             self.assertEqual(target.read_text(), '')
 
     def test_path_only_leaks_in_empty_files_and_directories_fail_and_are_redacted(self):
@@ -1487,6 +1487,133 @@ class RealHarnessTests(unittest.TestCase):
             (Path(directory) / 'claude').mkdir()
             (Path(directory) / 'claude/.credentials.json').write_text('x')
             self.assertEqual(set(m.credential_inventory(Path(directory))), {'codex', 'pi'})
+
+    def test_source_value_survives_source_removal_and_home_revocation(self):
+        """F-CRED7 shape: value seen only in the source, source removed, log later shows it."""
+        self.driver()
+        import wp14c_probe
+        opaque = b'opaque-source-only-synthetic-0007'
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / 'claim'
+            log = root / 'runtime/job-j1@1/stderr.log'
+            log.parent.mkdir(parents=True)
+            log.write_text('clean text')
+            seen = Path(directory) / 'state/.wp14c-seen-values'
+            self.assertTrue(wp14c_probe.scan_detail([root], cred_values=[opaque], seen_path=seen)[0])
+            # Source removed (cred_values now empty), no job HOME grant exists.
+            log.write_text('failed with ' + opaque.decode())
+            self.assertTrue(wp14c_probe.scan_detail([root], cred_values=[])[0])  # control: no memory
+            clean, hits = wp14c_probe.scan_detail([root], cred_values=[], seen_path=seen)
+            self.assertFalse(clean)
+            self.assertEqual([h['kind'] for h in hits], ['value'])
+            self.assertNotIn(opaque.decode(), json.dumps(hits))
+
+    def test_seen_values_failures_make_scan_incomplete_with_error_class_only(self):
+        self.driver()
+        import errno
+        import wp14c_probe
+        opaque = b'opaque-enospc-synthetic-0008'
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / 'claim'
+            root.mkdir()
+            (root / 'a.log').write_text('clean')
+            seen = Path(directory) / 'state/.wp14c-seen-values'
+            # ENOSPC while writing the accumulator.
+            with patch.object(wp14c_probe.os, 'write', side_effect=OSError(errno.ENOSPC, 'no space ' + opaque.decode())):
+                clean, hits = wp14c_probe.scan_detail([root], cred_values=[opaque], seen_path=seen)
+            self.assertFalse(clean)
+            self.assertEqual(hits, [{'path': '<seen-values>', 'kind': 'incomplete', 'labels': [],
+                                     'error': 'write:ENOSPC'}])
+            self.assertNotIn(opaque.decode(), json.dumps(hits))
+            # Short writes are completed, not truncated.
+            seen.unlink(missing_ok=True)
+            real_write = os.write
+            with patch.object(wp14c_probe.os, 'write', side_effect=lambda fd, b: real_write(fd, bytes(b)[:3])):
+                self.assertTrue(wp14c_probe.scan_detail([root], cred_values=[opaque], seen_path=seen)[0])
+            self.assertEqual(seen.read_bytes(), opaque.hex().encode() + b'\n')
+            # Existing accumulator unreadable (EACCES): incomplete, never the empty set.
+            real_open = os.open
+            def deny(path, flags, *args):
+                if str(path) == str(seen):
+                    raise OSError(errno.EACCES, 'denied')
+                return real_open(path, flags, *args)
+            with patch.object(wp14c_probe.os, 'open', side_effect=deny):
+                clean, hits = wp14c_probe.scan_detail([root], cred_values=[], seen_path=seen)
+            self.assertFalse(clean)
+            self.assertEqual(hits[-1]['error'], 'read:EACCES')
+            # Creation failure (EACCES on the directory) is also incomplete.
+            with patch.object(wp14c_probe.Path, 'mkdir', side_effect=PermissionError(errno.EACCES, 'denied')):
+                clean, hits = wp14c_probe.scan_detail([root], cred_values=[b'x' * 20],
+                                                      seen_path=Path(directory) / 'other/.seen')
+            self.assertFalse(clean)
+            self.assertEqual(hits[-1]['error'], 'create:EACCES')
+            # Malformed accumulator content is incomplete as well.
+            seen.write_bytes(b'not-hex\n')
+            self.assertFalse(wp14c_probe.scan_detail([root], cred_values=[], seen_path=seen)[0])
+            # The driver keeps only the validated error class.
+            m = self.driver()
+            driver = m.Driver('prod', Path(__file__).resolve().parents[2], None)
+            try:
+                driver.note_scan({'scan_clean': False, 'scan_hits': [
+                    {'path': '<seen-values>', 'kind': 'incomplete', 'labels': [], 'error': 'write:ENOSPC'},
+                    {'path': '<seen-values>', 'kind': 'incomplete', 'labels': [], 'error': opaque.decode()}]})
+                self.assertEqual([h['error'] for h in driver.scan_hits], ['write:ENOSPC', 'invalid'])
+            finally:
+                driver.close()
+
+    def _source_with(self, directory, value):
+        source = Path(directory) / 'src'
+        (source / '.claude').mkdir(parents=True)
+        (source / '.claude/.credentials.json').write_text(
+            json.dumps({'claudeAiOauth': {'accessToken': value, 'refreshToken': 'r' * 20}}))
+        return source
+
+    def test_host_captured_success_output_with_opaque_value_is_leaked(self):
+        m = self.driver()
+        opaque = 'opaque-host-logs-synthetic-0009'
+        with tempfile.TemporaryDirectory() as directory:
+            driver = m.Driver('prod', Path(__file__).resolve().parents[2], self._source_with(directory, opaque))
+            try:
+                ok = subprocess.CompletedProcess(args=['docker', 'logs', 'x'], returncode=0,
+                                                 stdout=('line ' + opaque).encode(), stderr=b'')
+                with patch.object(m.subprocess, 'run', return_value=ok):
+                    with self.assertRaises(m.Failure) as cm:
+                        driver.run(['docker', 'logs', 'x'])
+                self.assertTrue(driver.leaked)
+                self.assertNotIn(opaque, str(cm.exception))
+                # cleanup output is compared too
+                driver.leaked = False
+                driver.outputs.append(opaque.encode())
+                driver.close()
+                self.assertTrue(driver.leaked)
+            finally:
+                if driver.work.exists():
+                    __import__('shutil').rmtree(driver.work)
+                m._HOST_VALUES[:] = []
+
+    def test_host_failure_stderr_with_opaque_value_never_reaches_evidence(self):
+        m = self.driver()
+        opaque = 'opaque-host-stderr-synthetic-0010'
+        with tempfile.TemporaryDirectory() as directory:
+            driver = m.Driver('prod', Path(__file__).resolve().parents[2], self._source_with(directory, opaque))
+            try:
+                bad = subprocess.CompletedProcess(args=['docker', 'x'], returncode=3, stdout=b'',
+                                                  stderr=('boom ' + opaque).encode())
+                with patch.object(m.subprocess, 'run', return_value=bad):
+                    with self.assertRaises(m.Failure) as cm:
+                        driver.run(['docker', 'x'])
+                self.assertNotIn(opaque, str(cm.exception))
+                # Even a value that reached evidence through another route is suppressed.
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    status = m.emit({'result': 'PASS', 'fixtures': [], 'errors': ['x ' + opaque]})
+                self.assertEqual(status, 1)
+                self.assertNotIn(opaque, out.getvalue())
+                self.assertIn('output disclosure suppressed', out.getvalue())
+            finally:
+                if driver.work.exists():
+                    __import__('shutil').rmtree(driver.work)
+                m._HOST_VALUES[:] = []
 
 
 if __name__ == '__main__':

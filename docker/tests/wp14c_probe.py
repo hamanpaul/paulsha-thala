@@ -4,6 +4,7 @@
 Never run this on the host. No AI CLI is called here: all jobs enter through
 the real thala submit command. SQLite is opened mode=ro, including during setup.
 """
+import errno
 import json
 import os
 from pathlib import Path
@@ -258,20 +259,34 @@ SEEN_VALUES = Path('/state/.wp14c-seen-values')
 REDACTED_PATH = '<redacted-path>'
 
 
+class SeenValuesError(Exception):
+    """Accumulator failure; the message is an error class only, never a value."""
+
+
+def _error_class(error):
+    code = getattr(error, 'errno', None)
+    name = errno.errorcode.get(code) if isinstance(code, int) else None
+    return name or type(error).__name__
+
+
 def load_seen_values(path):
+    """Read the accumulator. Only a missing file is the empty set; every other
+    failure (open, type, read, malformed line) raises SeenValuesError."""
     if path is None:
         return []
     try:
         fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW)
-    except OSError:
+    except FileNotFoundError:
         return []
+    except OSError as error:
+        raise SeenValuesError('read:' + _error_class(error)) from None
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return []
+            raise SeenValuesError('read:not_regular')
         with os.fdopen(fd, 'rb', closefd=False) as stream:
             data = stream.read()
-    except OSError:
-        return []
+    except OSError as error:
+        raise SeenValuesError('read:' + _error_class(error)) from None
     finally:
         os.close(fd)
     result = set()
@@ -279,12 +294,18 @@ def load_seen_values(path):
         try:
             result.add(bytes.fromhex(line.decode('ascii')))
         except ValueError:
-            pass
+            raise SeenValuesError('read:malformed') from None
+    if data and not data.endswith(b'\n'):
+        raise SeenValuesError('read:truncated')
     return sorted(result)
 
 
 def remember_values(path, values):
-    """Append new values (hex lines) to the 0600 file; never follow a symlink."""
+    """Append new values (hex lines) to the 0600 file; never follow a symlink.
+
+    Any failure to create, verify or completely write raises SeenValuesError
+    (error class only); a short write is continued until complete.
+    """
     if path is None or not values:
         return
     known = set(load_seen_values(path))
@@ -294,16 +315,21 @@ def remember_values(path, values):
     try:
         Path(path).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         fd = os.open(str(path), os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    except OSError:
-        return
+    except OSError as error:
+        raise SeenValuesError('create:' + _error_class(error)) from None
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
-            return
+            raise SeenValuesError('write:not_owned_regular')
         os.fchmod(fd, 0o600)
-        os.write(fd, b''.join(v.hex().encode('ascii') + b'\n' for v in fresh))
-    except OSError:
-        pass
+        payload = memoryview(b''.join(v.hex().encode('ascii') + b'\n' for v in fresh))
+        while payload:
+            written = os.write(fd, payload)
+            if written <= 0:
+                raise SeenValuesError('write:short')
+            payload = payload[written:]
+    except OSError as error:
+        raise SeenValuesError('write:' + _error_class(error)) from None
     finally:
         os.close(fd)
 
@@ -349,8 +375,16 @@ def scan_detail(roots, cred_values=None, seen_path=None):
     """
     values = credential_values() if cred_values is None else list(cred_values)
     current = job_home_values(roots)
-    remember_values(seen_path, current)
-    values = sorted(set(values) | set(current) | set(load_seen_values(seen_path)))
+    incomplete = None
+    seen = []
+    try:
+        # Monotonic union of source values and job HOME values: a value seen
+        # once stays comparable after its source or HOME is gone.
+        remember_values(seen_path, sorted(set(values) | set(current)))
+        seen = load_seen_values(seen_path)
+    except SeenValuesError as error:
+        incomplete = str(error)
+    values = sorted(set(values) | set(current) | set(seen))
     overlap = max([1024] + [len(v) for v in values])
     hits = {}
     for root in roots:
@@ -397,7 +431,11 @@ def scan_detail(roots, cred_values=None, seen_path=None):
                     continue
             dirs[:] = [d for d in dirs if not (Path(directory) / d).is_symlink()]
     listing = [{'path': p, 'kind': k, 'labels': sorted(l)} for (p, k), l in sorted(hits.items())]
-    return not hits, listing[:MAX_HITS]
+    listing = listing[:MAX_HITS]
+    if incomplete is not None:
+        # Scan is incomplete, never clean; only an error class leaves here.
+        listing.append({'path': '<seen-values>', 'kind': 'incomplete', 'labels': [], 'error': incomplete})
+    return not hits and incomplete is None, listing
 
 
 def scan_files(roots, cred_values=None):

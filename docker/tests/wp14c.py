@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """WP14c: host-only real jobs on an immutable, source-pinned prod image.
 
-No build, credential reads, direct AI invocation, or result injection. The only
+No build, direct AI invocation, credential reads other than the in-memory
+value comparison set (never printed or written), or result injection. The only
 credential delivery is thala-ctl sync-creds. Raw subprocess output is captured,
 scanned and never printed. Container output is scanned before projection; all
 owned containers, volumes, and delivered credential copies are removed in finally.
@@ -172,8 +173,29 @@ def require(value, reason):
         raise Failure(reason)
 
 
+# Real credential values read in memory from THALA_WP14C_CRED_SOURCE with the
+# probe's field whitelist. Never printed, written, or put in evidence.
+_HOST_VALUES = []
+
+
+def load_host_values(source):
+    """Credential values (bytes) of the source tree, kept only in this process."""
+    if source is None:
+        return []
+    try:
+        import wp14c_probe
+        return list(wp14c_probe.credential_values([str(source)]))
+    except Exception:
+        # Fail closed is handled by the caller: an unreadable source is not
+        # silently treated as "no values" for a source that exists.
+        raise Failure('credential value load failed')
+
+
 def token_hit(raw):
-    return bool(TOKEN.search(raw))
+    """TOKEN pattern or any known real credential value in the captured bytes."""
+    if TOKEN.search(raw):
+        return True
+    return any(v in raw for v in _HOST_VALUES)
 
 
 def credential_inventory(source):
@@ -377,7 +399,7 @@ SCAN_LABELS = frozenset('T%02d' % i for i in range(1, 11))
 
 def emit(evidence, sensitive_paths=()):
     raw = json.dumps(evidence, sort_keys=True)
-    if token_hit(raw.encode()) or any(p and p in raw for p in sensitive_paths):
+    if token_hit(raw.encode('utf-8', errors='replace')) or any(p and p in raw for p in sensitive_paths):
         evidence = {'result': 'FAIL', 'fixtures': [], 'errors': ['output disclosure suppressed']}
     for row in evidence['fixtures']:
         print(row['result'] + ' ' + row['fixture'] + ' ' + json.dumps(row, sort_keys=True), flush=True)
@@ -399,6 +421,7 @@ class Driver:
     def __init__(self, image, root, source):
         require(not image.startswith('-'), 'invalid image argument')
         self.image_arg, self.root, self.source = image, root, source
+        _HOST_VALUES[:] = load_host_values(source)
         self.work = Path(tempfile.mkdtemp(prefix='thala-wp14-'))
         self.prefix = 'thala-wp14-' + uuid.uuid4().hex[:12]
         self.containers, self.volumes, self.outputs = [], [], []
@@ -434,19 +457,8 @@ class Driver:
         self.leaked |= hit
         require(not hit, f'{step_name} {subcmd} output secret scan failed; raw output suppressed')
         if check and result.returncode != 0:
-            tail_lines = ''
-            if not hit and result.stderr:
-                decoded = result.stderr.decode('utf-8', errors='replace').strip()
-                if decoded:
-                    lines = decoded.splitlines()
-                    tail = lines[-20:] if len(lines) > 20 else lines
-                    candidate = '\n'.join(tail).strip()
-                    if candidate and not token_hit(candidate.encode('utf-8')):
-                        tail_lines = candidate
-            msg = f'{step_name} {subcmd} exit code {result.returncode}'
-            if tail_lines:
-                msg = f'{msg}: {tail_lines}'
-            raise Failure(msg)
+            # Fixed diagnostics only: raw stderr never enters a Failure message.
+            raise Failure(f'{step_name} {subcmd} exit code {result.returncode}')
         return result
 
     def dock(self, *args, **kwargs):
@@ -576,8 +588,11 @@ class Driver:
             for hit in data.get('scan_hits', []):
                 safe = {'path': str(hit.get('path', '')), 'kind': str(hit.get('kind', '')),
                         'labels': sorted(str(x) for x in hit.get('labels', []) if str(x) in SCAN_LABELS)}
-                if token_hit(safe['path'].encode()) or safe['kind'] not in ('pattern', 'value', 'path'):
+                if token_hit(safe['path'].encode()) or safe['kind'] not in ('pattern', 'value', 'path', 'incomplete'):
                     safe['path'] = '<redacted-path>'
+                if safe['kind'] == 'incomplete':
+                    code = str(hit.get('error', ''))
+                    safe['error'] = code if re.fullmatch(r'(?:read|create|write):[A-Za-z0-9_]{1,24}', code) else 'invalid'
                 if safe not in self.scan_hits and len(self.scan_hits) < 50:
                     self.scan_hits.append(safe)
 

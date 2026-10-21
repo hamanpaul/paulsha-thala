@@ -551,18 +551,23 @@ mod tests {
         let cache = root.path().join("cache");
         fs::create_dir(&cache).unwrap();
         fs::set_permissions(&cache, fs::Permissions::from_mode(0o755)).unwrap();
-        // Not root-owned (unless the test runs as root): left for validation to judge.
+        // Not root-owned: left for validation to judge. Under root the
+        // directory is root-owned and is legitimately handed to the Core UID.
         let before = fs::metadata(&cache).unwrap().uid();
         super::repair_root_owned_directory(&cache, (12345, 12345), 0o755).unwrap();
+        let after_repair = fs::metadata(&cache).unwrap().uid();
         if before != 0 {
-            assert_eq!(fs::metadata(&cache).unwrap().uid(), before);
+            assert_eq!(after_repair, before);
+        } else {
+            assert_eq!(after_repair, 12345);
         }
-        // A missing path and a symlink are never touched.
+        // A missing path and a symlink are never touched: the target keeps the
+        // owner it has after the first repair.
         super::repair_root_owned_directory(&root.path().join("missing"), (1, 1), 0o755).unwrap();
         let link = root.path().join("link");
         std::os::unix::fs::symlink(&cache, &link).unwrap();
         super::repair_root_owned_directory(&link, (12345, 12345), 0o755).unwrap();
-        assert_eq!(fs::metadata(&cache).unwrap().uid(), before);
+        assert_eq!(fs::metadata(&cache).unwrap().uid(), after_repair);
     }
 
     use super::{ensure_git_layout, validate_git_layout};

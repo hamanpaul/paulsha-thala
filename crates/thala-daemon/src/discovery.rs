@@ -1516,6 +1516,19 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(all(test, target_os = "linux"))]
+fn fake_parent_was_replaced(
+    fake_parent_pid: u32,
+    read_child_status: impl FnOnce() -> io::Result<String>,
+) -> io::Result<bool> {
+    let status = read_child_status()?;
+    let child_parent_pid = status
+        .lines()
+        .find_map(|line| line.strip_prefix("PPid:")?.trim().parse::<u32>().ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "child status has no PPid"))?;
+    Ok(child_parent_pid != fake_parent_pid)
+}
+
 fn run_discovery_process_as(
     executable: &str,
     argv: &[String],
@@ -2932,6 +2945,23 @@ fn harness_name(harness: HarnessKind) -> &'static str {
 mod tests {
     use super::*;
     use std::fs;
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn inherited_pipe_parent_probe_propagates_proc_permission_denied() {
+        let result = fake_parent_was_replaced(41, || {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "simulated /proc status access denial",
+            ))
+        });
+        assert_eq!(
+            result
+                .expect_err("a /proc read failure must remain a diagnostic error")
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
     #[cfg(all(target_os = "linux", feature = "test-support"))]
     use std::time::{Duration, Instant};
 
@@ -4312,7 +4342,18 @@ mod tests {
         );
         let scenario_path = directory.path().join("scenario.json");
         let child_pid_path = directory.path().join("inherited-pipe-child.pid");
+        let parent_pid_path = directory.path().join("fake-parent.pid");
         let release_path = directory.path().join("release-inherited-pipe-child");
+        let wrapper_path = directory.path().join("fake-harness-wrapper.sh");
+        fs::write(
+            &wrapper_path,
+            "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"$THALA_FAKE_PARENT_PID_FILE\"\nexec \"$THALA_FAKE_BINARY\" \"$@\"\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let mut wrapper_permissions = fs::metadata(&wrapper_path).unwrap().permissions();
+        wrapper_permissions.set_mode(0o755);
+        fs::set_permissions(&wrapper_path, wrapper_permissions).unwrap();
         fs::write(
             &scenario_path,
             serde_json::json!({
@@ -4329,6 +4370,14 @@ mod tests {
                 "THALA_FAKE_SCENARIO".into(),
                 scenario_path.to_string_lossy().into_owned(),
             ),
+            (
+                "THALA_FAKE_PARENT_PID_FILE".into(),
+                parent_pid_path.to_string_lossy().into_owned(),
+            ),
+            (
+                "THALA_FAKE_BINARY".into(),
+                fake.to_string_lossy().into_owned(),
+            ),
         ]);
         let configured_timeout = Duration::from_secs(1);
         let started = Instant::now();
@@ -4337,7 +4386,7 @@ mod tests {
         let runner = ScopedCommandRunner::new(
             HarnessKind::Codex,
             "THALA_CODEX_BIN".into(),
-            Some(fake.to_string_lossy().into_owned()),
+            Some(wrapper_path.to_string_lossy().into_owned()),
             BTreeSet::from([vec!["--version".into()]]),
             environment,
             directory.path().join("home").to_string_lossy().into_owned(),
@@ -4368,34 +4417,39 @@ mod tests {
         });
 
         let deadline = Instant::now() + Duration::from_secs(30);
-        let parent_has_exited = || {
-            let Some(pid) = fs::read_to_string(&child_pid_path)
-                .ok()
-                .and_then(|text| text.trim().parse::<u32>().ok())
-            else {
-                return false;
-            };
-            let Some(parent) = fs::read_to_string(format!("/proc/{pid}/status"))
-                .ok()
-                .and_then(|status| {
-                    status
-                        .lines()
-                        .find_map(|line| line.strip_prefix("PPid:")?.trim().parse::<u32>().ok())
-                })
-            else {
-                return false;
-            };
-            match fs::read_link(format!("/proc/{parent}/exe")) {
-                Ok(executable) => executable != fake,
-                Err(error) => error.kind() == io::ErrorKind::NotFound, // exited/zombie parent
+        let read_pid = |path: &Path| -> io::Result<Option<u32>> {
+            match fs::read_to_string(path) {
+                Ok(text) => text
+                    .trim()
+                    .parse::<u32>()
+                    .map(Some)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error),
             }
         };
-        while !parent_has_exited() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(10));
+        let parent_has_exited = || -> io::Result<bool> {
+            let Some(child_pid) = read_pid(&child_pid_path)? else {
+                return Ok(false);
+            };
+            let Some(fake_parent_pid) = read_pid(&parent_pid_path)? else {
+                return Ok(false);
+            };
+            fake_parent_was_replaced(fake_parent_pid, || {
+                fs::read_to_string(format!("/proc/{child_pid}/status"))
+            })
+        };
+        let mut pipe_child_started = false;
+        while Instant::now() < deadline {
+            match parent_has_exited() {
+                Ok(true) => {
+                    pipe_child_started = true;
+                    break;
+                }
+                Ok(false) => thread::sleep(Duration::from_millis(10)),
+                Err(error) => panic!("could not verify inherited-pipe parent exit: {error}"),
+            }
         }
-        // Do not expire the clock while the direct child is still running: that would test
-        // killing the parent instead of the inherited-pipe path after its normal exit.
-        let pipe_child_started = parent_has_exited();
         // Advance exactly to the configured deadline, then require timeout before releasing
         // the pipe holder. A fixed 10-second deadline cannot expire on this clock: it either
         // hits the watchdog or returns success after release, both of which fail this test.

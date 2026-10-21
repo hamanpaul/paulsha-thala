@@ -46,8 +46,22 @@ PY
   output=$(THALA_IMAGE="$image" "$ctl" up --resume-fresh --installer-run "$run_label" --expect-volume-key "$volume_key" 2>&1) || {
     rc=$?
     docker rm -f "$container" >/dev/null 2>&1 || true
-    docker rename "$previous_container" "$container" || { thala_ctl_image_result 4 '原容器名稱還原失敗；請檢查 rollback-previous 容器' "$output"; return 4; }
-    thala_ctl_image_result "$rc" '舊 image 啟動失敗；還原原容器名稱，保持停止與閘門關閉' "$output"
+    docker rename "$previous_container" "$container" || { thala_ctl_image_result 4 "舊 image 啟動失敗，且原容器名稱還原失敗；人工步驟：docker rm -f $container; docker rename $previous_container $container; docker start $container" "$output"; return 4; }
+    # Restore the original container to running and wait until it is healthy.
+    local deadline=$((SECONDS + ${THALA_RESTORE_HEALTH_TIMEOUT:-120})) restored=false health=""
+    if docker start "$container" >/dev/null 2>&1; then
+      while :; do
+        if health=$("$ctl" health 2>&1); then restored=true; break; fi
+        (( SECONDS < deadline )) || break
+        sleep "${THALA_RESTORE_HEALTH_POLL:-2}"
+      done
+    fi
+    if [[ "$restored" == true ]]; then
+      thala_ctl_image_result "$rc" '舊 image 啟動失敗；原容器已恢復為執行中且 healthy（Drain 閘門仍關閉，需 thala-ctl exec drain --reopen）' "$output" "$health"
+    else
+      thala_ctl_image_result 4 "舊 image 啟動失敗，且原容器未能恢復為 healthy；人工步驟：docker start $container；thala-ctl health；確認後 thala-ctl exec drain --reopen" "$output" "$health"
+      return 4
+    fi
     return "$rc"
   }
   output=$("$ctl" exec doctor --strict 2>&1) || {

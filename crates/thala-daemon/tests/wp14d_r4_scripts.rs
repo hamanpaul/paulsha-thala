@@ -22,6 +22,9 @@ elif a[0]=='image':
         'thala.daemon-protocol':'1', 'thala.monitor-wire':'2', 'thala.schema-range':'5..=5'}))
 elif a[0]=='volume': print('r4-run')
 elif a[0]=='stop': (root/'stopped').touch()
+elif a[0]=='start':
+    if os.environ.get('START_FAIL'): sys.exit(1)
+    (root/'stopped').unlink(missing_ok=True)
 elif a[0]=='rm': (root/a[-1]).unlink(missing_ok=True)
 elif a[0]=='rename': (root/a[1]).rename(root/a[2])
 elif a[0]=='exec':
@@ -40,6 +43,8 @@ from pathlib import Path
 root=Path(os.environ['THALA_HOST_ROOT']); a=sys.argv[1:]
 with open(root/'calls','a') as f: f.write(' '.join(a)+'\n')
 key=a[0]
+if key=='health' and os.environ.get('HEALTH_FAIL'):
+    print('FAILED not healthy'); sys.exit(4)
 if a[:3]==['exec','doctor','--strict']: key='doctor'
 elif a[:3]==['exec','doctor','--json']:
     print('OK doctor report'); print('{"entries":[{"kind":"fixture-error"}]}'); sys.exit(0)
@@ -58,6 +63,16 @@ fn run(
     failure: &str,
     rc: i32,
     dispatcher: bool,
+) -> (tempfile::TempDir, std::process::Output) {
+    run_with(command, failure, rc, dispatcher, &[])
+}
+
+fn run_with(
+    command: &str,
+    failure: &str,
+    rc: i32,
+    dispatcher: bool,
+    extra: &[(&str, &str)],
 ) -> (tempfile::TempDir, std::process::Output) {
     let root = tempfile::tempdir().unwrap();
     executable(&root.path().join("docker"), DOCKER);
@@ -94,6 +109,9 @@ fn run(
         .env("THALA_CONTAINER", "thala-runtime")
         .env("FAIL", failure)
         .env("FAIL_RC", rc.to_string())
+        .env("THALA_RESTORE_HEALTH_TIMEOUT", "1")
+        .env("THALA_RESTORE_HEALTH_POLL", "1")
+        .envs(extra.iter().copied())
         .env_remove("THALA_HOST_ENV")
         .output()
         .unwrap();
@@ -119,9 +137,9 @@ fn assert_conclusion(output: &std::process::Output, rc: i32, verdict: &str) {
     assert_eq!(conclusions.len(), 1, "stdout={stdout}\nstderr={stderr}");
     assert!(conclusions[0].starts_with(verdict), "{stdout}");
     assert_eq!(
-        stdout.lines().last(),
+        stdout.lines().next(),
         conclusions.first().copied(),
-        "{stdout}"
+        "conclusion must be the first stdout line: {stdout}"
     );
     assert!(
         !stderr.lines().any(|line| ["OK ", "FAILED ", "REFUSED "]
@@ -132,7 +150,7 @@ fn assert_conclusion(output: &std::process::Output, rc: i32, verdict: &str) {
 }
 
 #[test]
-fn s17c_9_j8_image_commands_have_one_final_conclusion_for_success_failure_and_refusal() {
+fn s17c_9_j8_image_commands_have_one_first_line_conclusion_for_success_failure_and_refusal() {
     for command in ["upgrade-image", "rollback-image"] {
         for dispatcher in [false, true] {
             for (failure, rc, verdict) in [
@@ -182,11 +200,48 @@ fn s17c_9_j8_upgrade_doctor_failure_reports_old_tag_and_retry_on_stdout_without_
 }
 
 #[test]
-fn s17c_9_j8_image_backup_and_restore_failures_keep_one_final_conclusion() {
+fn s17c_9_j8_image_backup_and_restore_failures_keep_one_first_line_conclusion() {
     for dispatcher in [false, true] {
         let (_, output) = run("upgrade-image", "backup", 4, dispatcher);
         assert_conclusion(&output, 4, "FAILED ");
         let (_, output) = run("rollback-image", "restore", 3, dispatcher);
         assert_conclusion(&output, 3, "REFUSED ");
+    }
+}
+
+fn running(root: &Path) -> bool {
+    !root.join("stopped").exists()
+}
+
+#[test]
+fn s17c_9_j8_rollback_failed_new_start_restores_original_container_running_and_healthy() {
+    for dispatcher in [false, true] {
+        let (root, output) = run("rollback-image", "up", 4, dispatcher);
+        assert_conclusion(&output, 4, "FAILED ");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("healthy"), "{stdout}");
+        assert_eq!(
+            fs::read_to_string(root.path().join("thala-runtime")).unwrap(),
+            "original"
+        );
+        assert!(running(root.path()), "original container left stopped");
+        let calls = fs::read_to_string(root.path().join("calls")).unwrap();
+        assert!(calls.lines().any(|l| l == "health"), "{calls}");
+    }
+}
+
+#[test]
+fn s17c_9_j8_rollback_restore_failure_reports_failed_first_line_with_manual_steps() {
+    for dispatcher in [false, true] {
+        for extra in [("HEALTH_FAIL", "1"), ("START_FAIL", "1")] {
+            let (_root, output) = run_with("rollback-image", "up", 3, dispatcher, &[extra]);
+            assert_conclusion(&output, 4, "FAILED ");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let first = stdout.lines().next().unwrap();
+            assert!(
+                first.contains("docker start") && first.contains("人工"),
+                "{stdout}"
+            );
+        }
     }
 }

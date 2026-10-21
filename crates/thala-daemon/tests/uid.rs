@@ -2369,6 +2369,63 @@ print(shm)
         assert!(error.contains("refs") && error.contains("write"), "{error}");
     }
 
+    fn core_scan_skill_list(config: &DaemonConfig, runtime: &common::TestRuntime) {
+        let skills = runtime.root.path().join("wp14c-skills");
+        fs::create_dir_all(&skills).unwrap();
+        mode(&skills, 0o755);
+        mode(runtime.root.path(), 0o755);
+        let cache = config.paths.skill_cache_root.clone();
+        let scanned = run_as(common::TEST_CORE_UID, || {
+            thala_daemon::skills::scan_skill_root(
+                &skills,
+                Path::new(&cache),
+                thala_domain::ids::Seq(1),
+            )
+            .map(|_| true)
+        });
+        assert!(scanned, "Core UID must be able to write the skill cache");
+    }
+
+    #[test]
+    #[ignore = "requires root and CI UID pools"]
+    fn wp14c_container_skill_cache_is_core_owned_and_core_can_scan() {
+        let (runtime, config, _connection) = setup();
+        let cache = Path::new(&config.paths.skill_cache_root);
+        if cache.exists() {
+            fs::remove_dir_all(cache).unwrap();
+        }
+        thala_daemon::layout::ensure_missing(&config).unwrap();
+        let metadata = fs::metadata(cache).unwrap();
+        assert_eq!(metadata.uid(), common::TEST_CORE_UID);
+        assert_eq!(metadata.permissions().mode() & 0o7777, 0o755);
+        core_scan_skill_list(&config, &runtime);
+    }
+
+    #[test]
+    #[ignore = "requires root and CI UID pools"]
+    fn wp14c_container_existing_root_owned_skill_cache_is_repaired() {
+        let (runtime, config, _connection) = setup();
+        let cache = Path::new(&config.paths.skill_cache_root);
+        fs::create_dir_all(cache).unwrap();
+        mode(cache, 0o755);
+        assert!(Command::new("chown")
+            .args(["0:0"])
+            .arg(cache)
+            .status()
+            .unwrap()
+            .success());
+        thala_daemon::layout::ensure_missing(&config).unwrap();
+        assert_eq!(fs::metadata(cache).unwrap().uid(), common::TEST_CORE_UID);
+        core_scan_skill_list(&config, &runtime);
+        // A symlinked cache is never followed or repaired.
+        let target = runtime.root.path().join("elsewhere");
+        fs::create_dir_all(&target).unwrap();
+        fs::remove_dir_all(cache).unwrap();
+        std::os::unix::fs::symlink(&target, cache).unwrap();
+        assert!(thala_daemon::layout::ensure_missing(&config).is_err());
+        assert_eq!(fs::metadata(&target).unwrap().uid(), 0);
+    }
+
     #[test]
     #[ignore = "requires root and CI UID pools"]
     fn s11_6_uid_lease_not_reused_while_process_with_uid_alive() {

@@ -505,7 +505,6 @@ class Driver:
         if key in self.job_errors:
             raise Failure('earlier real job failed; no automatic retry')
         if key not in self.records:
-            self.jobs.reserve()
             # Record the attempt before submit, so an ambiguous timeout cannot resubmit.
             self.job_errors[key] = True
             def ready():
@@ -515,6 +514,8 @@ class Driver:
                 skills_ok = bool(data.get('skills', {}).get('body_digest'))
                 return login_ok and skills_ok
             wait_for('credential login and skill list snapshot', ready, 45)
+            # Count only a job that is really about to be submitted.
+            self.jobs.reserve()
             self.exec('python3', PROBE, 'submit-input', key, harness)
             self.cli('submit', '--file', '/claim/wp14c/' + key + '.json')
             def collected():

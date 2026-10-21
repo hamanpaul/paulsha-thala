@@ -74,7 +74,6 @@ fn ensure_container_layout(config: &DaemonConfig, core: (u32, u32)) -> io::Resul
         &config.paths.isolation_root,
         &config.paths.job_home_root,
         &config.paths.skill_mount_root,
-        &config.paths.skill_cache_root,
         &config.paths.candidate_test_root,
         &config.paths.job_tmp_root,
         &config.paths.attempt_objects_root,
@@ -83,12 +82,39 @@ fn ensure_container_layout(config: &DaemonConfig, core: (u32, u32)) -> io::Resul
         ensure_dir(Path::new(path), root_owner, 0o755)?;
     }
 
+    // Spec 6.5: the skill cache is written by the Core UID and only read by jobs.
+    repair_root_owned_directory(Path::new(&config.paths.skill_cache_root), core, 0o755)?;
+    ensure_dir(Path::new(&config.paths.skill_cache_root), core_owner, 0o755)?;
+
     ensure_git_layout(Path::new(&config.repo_dir), core)?;
     ensure_dir(
         Path::new(&config.paths.import_quarantine_root),
         core_owner,
         0o700,
     )?;
+    Ok(())
+}
+
+/// A volume created before the skill cache became Core-owned holds a root:root
+/// directory. Hand over exactly that directory (never a symlink, never its
+/// contents) when it is a real directory with the expected mode.
+fn repair_root_owned_directory(path: &Path, core: (u32, u32), mode: u32) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let Ok(metadata) = fs::symlink_metadata(path) else {
+            return Ok(());
+        };
+        if metadata.file_type().is_dir()
+            && metadata.uid() == 0
+            && metadata.gid() == 0
+            && metadata.permissions().mode() & 0o7777 == mode
+        {
+            set_owner(path, core.0, core.1)?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (path, core, mode);
     Ok(())
 }
 
@@ -519,6 +545,26 @@ mod tests {
         .unwrap();
         super::ensure_shared_objects(git, owner()).unwrap();
     }
+    #[test]
+    fn wp14c_repair_ignores_directories_not_owned_by_root_and_symlinks() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        fs::create_dir(&cache).unwrap();
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o755)).unwrap();
+        // Not root-owned (unless the test runs as root): left for validation to judge.
+        let before = fs::metadata(&cache).unwrap().uid();
+        super::repair_root_owned_directory(&cache, (12345, 12345), 0o755).unwrap();
+        if before != 0 {
+            assert_eq!(fs::metadata(&cache).unwrap().uid(), before);
+        }
+        // A missing path and a symlink are never touched.
+        super::repair_root_owned_directory(&root.path().join("missing"), (1, 1), 0o755).unwrap();
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&cache, &link).unwrap();
+        super::repair_root_owned_directory(&link, (12345, 12345), 0o755).unwrap();
+        assert_eq!(fs::metadata(&cache).unwrap().uid(), before);
+    }
+
     use super::{ensure_git_layout, validate_git_layout};
     use std::fs;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};

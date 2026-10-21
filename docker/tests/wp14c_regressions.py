@@ -284,6 +284,38 @@ class RealHarnessTests(unittest.TestCase):
         self.assertTrue(all(r['result'] == 'DEFERRED' for r in evidence['fixtures']))
         self.assertNotIn('PASS ', output.getvalue())
 
+    def test_job_is_reserved_only_when_actually_submitted(self):
+        m = self.driver()
+        driver = object.__new__(m.Driver)
+        driver.records, driver.job_errors = {}, {}
+        driver.jobs = m.JobLimit()
+        driver.observe = lambda: {'discovered': [], 'skills': {}}
+        driver.exec = lambda *args, **kwargs: self.fail('must not submit before snapshots are ready')
+        driver.cli = driver.exec
+        with patch.object(m, 'wait_for', side_effect=m.Failure('timeout: snapshot')):
+            with self.assertRaises(m.Failure):
+                driver.ensure_job('codex', 'codex')
+        self.assertEqual(driver.jobs.submitted, 0)
+        # The attempt marker stays, so a timeout never resubmits.
+        with self.assertRaises(m.Failure):
+            driver.ensure_job('codex', 'codex')
+        self.assertEqual(driver.jobs.submitted, 0)
+
+        sent = []
+        driver = object.__new__(m.Driver)
+        driver.records, driver.job_errors = {}, {}
+        driver.jobs = m.JobLimit()
+        driver.exec = lambda *args, **kwargs: sent.append('input')
+        def cli(*args):
+            sent.append('submit')
+            raise m.Failure('stop after submit')
+        driver.cli = cli
+        with patch.object(m, 'wait_for', return_value=True):
+            with self.assertRaises(m.Failure):
+                driver.ensure_job('claude', 'claude')
+        self.assertEqual(sent, ['input', 'submit'])
+        self.assertEqual(driver.jobs.submitted, 1)
+
     def test_x5_real_credential_removal_container_enforces_thirty_seconds(self):
         m = self.driver()
         for elapsed, passes in ((2, True), (31, False)):

@@ -57,6 +57,21 @@ pub const IMMUTABLE_TRIGGERS: &[&str] = &[
     "candidate_refs_identity_immutable",
     "candidate_refs_no_delete",
     "evidence_requires_applied_gate_result",
+    "runtime_instances_immutable",
+    "runtime_instances_no_delete",
+    "process_tree_exits_immutable",
+    "process_tree_exits_no_delete",
+    "job_cancel_requests_immutable",
+    "job_cancel_requests_no_delete",
+    "answer_requests_outcome_once",
+    "answer_requests_no_delete",
+    "isolated_snapshots_immutable",
+    "isolated_snapshots_no_delete",
+    "jobs_state_forward_only",
+    "jobs_runtime_written_once",
+    "jobs_launch_pending_only_while_ready",
+    "jobs_generation_immutable",
+    "jobs_terminal_collected_requires_result",
 ];
 
 /// BEFORE INSERT 守護 trigger。
@@ -74,4 +89,9 @@ pub const INSERT_GUARD_TRIGGERS: &[&str] = &[
     "worktree_events_deleted_requires_builder_disposition",
     "decisions_candidate_not_retained_requires_unaccepted",
     "evidence_insert_requires_applied_gate_result",
+    "process_tree_exits_requires_launched",
+    "worktree_cleanup_failures_requires_deleted",
+    "decisions_origin_known",
+    "git_operations_child_candidate_only_for_resync",
+    "notifications_kind_known",
 ];

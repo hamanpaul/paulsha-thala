@@ -1,8 +1,9 @@
+use crate::agent::BuildInputKind;
 use crate::authorization::AgentModel;
 use crate::digest::Digest;
 use crate::ids::CandidateId;
 use crate::ids::{
-    BuildId, ClaimId, DomainError, JobId, ReservationId, Seq, ShipCandidateId, StageId,
+    BuildId, ClaimId, CommitId, DomainError, JobId, ReservationId, Seq, ShipCandidateId, StageId,
 };
 use crate::persona::Persona;
 use crate::plan::{resolve_required_skills, Stage};
@@ -21,6 +22,8 @@ pub struct JobRef {
 #[serde(rename_all = "snake_case")]
 pub enum Shell {
     Bash,
+    // The jobs.shell CHECK in 0001_init.sql accepts the tag "powershell", not "power_shell".
+    #[serde(rename = "powershell")]
     PowerShell,
 }
 
@@ -87,12 +90,65 @@ pub fn stage_required_skill_digests(
         .collect())
 }
 
+/// M3 preserves explicit pins while retiring digests that were resolved from names at adoption.
+/// As with `stage_required_skill_digests`, unresolved names are returned as a domain error.
+pub fn stage_required_skill_digests_with_adopted(
+    stage: &Stage,
+    latest: &SkillListSnapshot,
+    adopted: Option<&SkillListSnapshot>,
+) -> Result<BTreeSet<Digest>, DomainError> {
+    if adopted.is_none() {
+        return stage_required_skill_digests(stage, latest);
+    }
+    let resolved = resolve_required_skills(&stage.required_skill_names, latest)?;
+    let current_names: BTreeSet<Digest> = stage
+        .required_skill_names
+        .iter()
+        .filter_map(|name| {
+            latest
+                .entries
+                .iter()
+                .find(|entry| {
+                    &entry.name == name
+                        && matches!(entry.validation, crate::skill::SkillValidation::Valid)
+                })
+                .map(|entry| entry.digest)
+        })
+        .collect();
+    let adopted_name_digests: BTreeSet<Digest> = adopted
+        .into_iter()
+        .flat_map(|list| {
+            list.entries
+                .iter()
+                .filter(|entry| stage.required_skill_names.contains(&entry.name))
+                .map(|entry| entry.digest)
+        })
+        .collect();
+    Ok(stage
+        .required_skill_digests
+        .iter()
+        .copied()
+        .filter(|digest| !adopted_name_digests.contains(digest))
+        .chain(current_names)
+        .chain(resolved)
+        .collect())
+}
+
 pub fn input_manifest_covers_stage(
     manifest: &InputManifest,
     stage: &Stage,
     list: &SkillListSnapshot,
 ) -> Result<(), DomainError> {
-    for digest in &stage_required_skill_digests(stage, list)? {
+    input_manifest_covers_stage_with_adopted(manifest, stage, list, None)
+}
+
+pub(crate) fn input_manifest_covers_stage_with_adopted(
+    manifest: &InputManifest,
+    stage: &Stage,
+    list: &SkillListSnapshot,
+    adopted: Option<&SkillListSnapshot>,
+) -> Result<(), DomainError> {
+    for digest in &stage_required_skill_digests_with_adopted(stage, list, adopted)? {
         if !manifest.required_skill_digests.contains(digest) {
             let name = list
                 .entries
@@ -403,6 +459,688 @@ pub struct LaunchRecheck {
     pub pinned_snapshots_present: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProcessTreeRef {
+    ProcessGroup { pgid: u64 },
+    JobObject { name: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaunchKind {
+    Harness,
+    Gate {
+        gate: crate::gate::GateIdentity,
+        command: String,
+        required_environment: String,
+        runner: Option<crate::agent::GateRunnerKind>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+/// Process isolation boundary for local gate and harness launches.
+pub enum JobIsolation {
+    /// The job runs under a UID separated from Core and the user's session.
+    UidSeparated,
+    /// The job shares Core's UID and is permitted only by explicit authorization opt-in.
+    SameUidOptIn,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LaunchRecord {
+    pub format_version: u32,
+    pub job: JobRef,
+    pub claim: ClaimId,
+    pub stage: StageId,
+    pub persona: Persona,
+    pub kind: LaunchKind,
+    pub agent_model: AgentModel,
+    pub shell: Shell,
+    pub shell_program: String,
+    pub stage_contract_digest: Digest,
+    pub input_manifest_digest: Digest,
+    pub skill_list_digest: Digest,
+    pub materialized_skills: Vec<(String, Digest)>,
+    pub skill_mount: String,
+    pub runtime_instance_id: String,
+    pub nonce: String,
+    pub isolation: JobIsolation,
+    pub worktree_path: Option<String>,
+    pub job_home: String,
+    pub argv: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub uid_gid: Option<(u32, u32)>,
+    pub timeout_secs: u64,
+    pub launch_commit: Option<CommitId>,
+    pub worktrees_before: BTreeSet<String>,
+    pub seed_digests: BTreeMap<String, Digest>,
+    pub checkout_baseline_digest: Option<Digest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_input: Option<BuildInputKind>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeRecord {
+    pub format_version: u32,
+    pub job: JobRef,
+    pub envelope: RuntimeEnvelope,
+    pub resolved_agent_model: AgentModel,
+    pub process_tree: ProcessTreeRef,
+    pub isolation: JobIsolation,
+    pub launched_unix: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalRecord {
+    pub format_version: u32,
+    pub job: JobRef,
+    pub runtime_instance_id: String,
+    pub nonce: String,
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub stragglers_killed: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit_retry_after_secs: Option<u64>,
+    pub observed_agent_model: Option<AgentModel>,
+    pub payload: Option<serde_json::Value>,
+    pub failure_markers: BTreeSet<crate::agent::FailureMarker>,
+    pub used_skills: Vec<(String, Digest)>,
+    pub skill_usage_reported: bool,
+    pub skills_after: Vec<(String, Digest)>,
+    pub build_location: Option<crate::agent::BuildLocationFacts>,
+    pub workspace_check: Option<WorkspaceCheckFacts>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrackedFileBaseline {
+    pub path: String,
+    pub mode: u32,
+    pub digest: Digest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceCheckFacts {
+    pub head_branch: Option<String>,
+    pub head_commit: Option<CommitId>,
+    pub head_descends_from_launch: bool,
+    pub registered_branch: Option<String>,
+    pub worktrees_after: BTreeSet<String>,
+    pub seed_digests_after: BTreeMap<String, Digest>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessFacts {
+    pub readable: bool,
+    pub leader_present: bool,
+    pub leader_start_time_matches: Option<bool>,
+    pub nonce_matches: Option<bool>,
+    pub tree_member_count: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InspectOutcome {
+    Alive,
+    Exited,
+    ForeignProcess,
+    Unreadable,
+}
+
+pub fn inspect_outcome(facts: &ProcessFacts) -> InspectOutcome {
+    if !facts.readable {
+        return InspectOutcome::Unreadable;
+    }
+    if !facts.leader_present {
+        return match facts.tree_member_count {
+            Some(0) => InspectOutcome::Exited,
+            Some(_) => InspectOutcome::Alive,
+            None => InspectOutcome::Unreadable,
+        };
+    }
+    match facts.leader_start_time_matches {
+        None => InspectOutcome::Unreadable,
+        Some(false) => match facts.tree_member_count {
+            Some(0) => InspectOutcome::ForeignProcess,
+            Some(_) => InspectOutcome::Alive,
+            None => InspectOutcome::Unreadable,
+        },
+        Some(true) => match facts.nonce_matches {
+            None => InspectOutcome::Unreadable,
+            Some(true) => InspectOutcome::Alive,
+            Some(false) => match facts.tree_member_count {
+                Some(0) => InspectOutcome::ForeignProcess,
+                Some(_) => InspectOutcome::Alive,
+                None => InspectOutcome::Unreadable,
+            },
+        },
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobStateKind {
+    Ready,
+    Launched,
+    Terminal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RediscoverFacts {
+    pub job: JobRef,
+    pub sqlite_state: Option<JobStateKind>,
+    pub runtime_dir_present: bool,
+    pub launch_present: bool,
+    pub runtime: Option<RuntimeRecord>,
+    pub sqlite_envelope: Option<RuntimeEnvelope>,
+    pub terminal_present: bool,
+    pub terminal_parseable: bool,
+    pub inspect: Option<InspectOutcome>,
+    pub nonce_process_found: Option<bool>,
+    pub current_runtime_instance_id: String,
+    pub cancel_requested: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RediscoverOutcome {
+    Reattach,
+    Adopt(RuntimeEnvelope),
+    Harvestable,
+    ExitedWithoutTerminal,
+    ConfirmedAbsent,
+    AbandonUnlaunched,
+    KeepForDoctor,
+    NoAction,
+}
+
+pub fn rediscover_decision(f: &RediscoverFacts) -> RediscoverOutcome {
+    use InspectOutcome as I;
+    use JobStateKind as S;
+    use RediscoverOutcome as O;
+    if f.sqlite_state == Some(S::Terminal) {
+        return O::NoAction;
+    }
+    let Some(state) = f.sqlite_state else {
+        return O::KeepForDoctor;
+    };
+    if state == S::Ready && f.runtime.is_none() {
+        if !f.launch_present {
+            return if f.runtime_dir_present {
+                O::AbandonUnlaunched
+            } else {
+                O::NoAction
+            };
+        }
+        return match f.nonce_process_found {
+            Some(false) => O::AbandonUnlaunched,
+            Some(true) | None => O::KeepForDoctor,
+        };
+    }
+    if state == S::Launched && f.runtime.is_none() && f.sqlite_envelope.is_none() {
+        return O::KeepForDoctor;
+    }
+    // Ready rows are reconciled from runtime.json only. The SQLite envelope is
+    // a recovery fallback for a Launched row whose runtime file is missing.
+    let envelope = f.runtime.as_ref().map(|r| &r.envelope).or_else(|| {
+        (state == S::Launched)
+            .then_some(f.sqlite_envelope.as_ref())
+            .flatten()
+    });
+    let instance = f
+        .runtime
+        .as_ref()
+        .map(|r| r.envelope.runtime_instance_id.as_str())
+        .or_else(|| envelope.map(|e| e.runtime_instance_id.as_str()));
+    let same_instance = instance == Some(f.current_runtime_instance_id.as_str());
+    let inspect = f.inspect.unwrap_or(I::Unreadable);
+    match inspect {
+        I::Alive => {
+            if !same_instance {
+                return O::KeepForDoctor;
+            }
+            if state == S::Ready {
+                return envelope.cloned().map(O::Adopt).unwrap_or(O::KeepForDoctor);
+            }
+            O::Reattach
+        }
+        I::Unreadable => O::KeepForDoctor,
+        I::Exited | I::ForeignProcess => {
+            if !same_instance {
+                return if state == S::Launched {
+                    O::ConfirmedAbsent
+                } else {
+                    O::AbandonUnlaunched
+                };
+            }
+            if state == S::Ready {
+                return envelope.cloned().map(O::Adopt).unwrap_or(O::KeepForDoctor);
+            }
+            if f.terminal_present && f.terminal_parseable {
+                O::Harvestable
+            } else {
+                O::ExitedWithoutTerminal
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeInstanceSource {
+    Injected,
+    BootEpoch,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeInstanceRecord {
+    pub runtime_instance_id: String,
+    pub source: RuntimeInstanceSource,
+    pub epoch: String,
+    pub created_unix: u64,
+}
+
+pub fn runtime_instance_for(
+    prev: Option<&RuntimeInstanceRecord>,
+    source: RuntimeInstanceSource,
+    epoch: &str,
+    now_unix: u64,
+) -> (RuntimeInstanceRecord, bool) {
+    if let Some(prev) = prev.filter(|p| p.source == source && p.epoch == epoch) {
+        return (prev.clone(), false);
+    }
+    let hash = Digest::of(&(source, epoch)).to_string();
+    (
+        RuntimeInstanceRecord {
+            runtime_instance_id: format!("ri-{}", &hash[..16]),
+            source,
+            epoch: epoch.into(),
+            created_unix: now_unix,
+        },
+        true,
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CancelReason {
+    ClaimRejected,
+    Timeout,
+    AuthorizationTightened,
+    StaleAttempt,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CancelIntent {
+    pub job: JobRef,
+    pub reason: CancelReason,
+    pub detail: crate::ids::NonEmptyString,
+    pub origin: crate::decision::DecisionOrigin,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SlotUsage {
+    pub pending_ready_global: u32,
+    pub pending_ready_per_subscription: BTreeMap<String, u32>,
+    pub launched_global: u32,
+    pub launched_per_subscription: BTreeMap<String, u32>,
+    pub live_worktrees: u32,
+    pub reserved_worktrees: u32,
+}
+
+pub fn dispatch_capacity_ok(
+    usage: &SlotUsage,
+    harness: Option<&str>,
+    needs_worktree: bool,
+    auth: &crate::authorization::Authorization,
+    worktree_capacity: u32,
+) -> bool {
+    if usage
+        .pending_ready_global
+        .saturating_add(usage.launched_global)
+        .saturating_add(1)
+        > auth.max_concurrent_jobs_global
+    {
+        return false;
+    }
+    if let Some(harness) = harness {
+        let used = usage
+            .pending_ready_per_subscription
+            .get(harness)
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(
+                usage
+                    .launched_per_subscription
+                    .get(harness)
+                    .copied()
+                    .unwrap_or(0),
+            );
+        if used.saturating_add(1) > auth.max_concurrent_jobs_per_subscription {
+            return false;
+        }
+    }
+    !needs_worktree
+        || usage
+            .live_worktrees
+            .saturating_add(usage.reserved_worktrees)
+            .saturating_add(1)
+            <= worktree_capacity
+}
+
+pub fn launch_capacity_ok(
+    usage: &SlotUsage,
+    job: &Job,
+    needs_worktree: bool,
+    own_worktree_created: bool,
+    auth: &crate::authorization::Authorization,
+    worktree_capacity: u32,
+) -> bool {
+    if usage.launched_global.saturating_add(1) > auth.max_concurrent_jobs_global {
+        return false;
+    }
+    if job.agent_model != AgentModel::local_gate() {
+        let harness = &job.agent_model.harness;
+        if usage
+            .launched_per_subscription
+            .get(harness)
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(1)
+            > auth.max_concurrent_jobs_per_subscription
+        {
+            return false;
+        }
+    }
+    !needs_worktree
+        || own_worktree_created
+        || usage.live_worktrees.saturating_add(1) <= worktree_capacity
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PendingReadyOutcome {
+    pub dispatch: Vec<crate::next_step::ReadyJob>,
+    pub keep_pending: Vec<JobRef>,
+    pub supersede: Vec<JobRef>,
+    pub held: Vec<(StageId, DispatchHoldReason)>,
+    pub effective_actions: Vec<crate::next_step::NextAction>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+/// An unresolved launch record holds dispatch for its stage until it is cleared or exit evidence arrives.
+pub enum DispatchHoldReason {
+    ExitUnconfirmed(JobRef),
+}
+
+pub fn stage_dispatch_holds(
+    facts: &crate::facts::ClaimFacts,
+) -> BTreeMap<StageId, DispatchHoldReason> {
+    let mut holds = BTreeMap::new();
+    for job in &facts.jobs {
+        let unconfirmed = match &job.state {
+            JobState::Launched(envelope) => {
+                !facts.exited_process_trees.contains(&job.r#ref)
+                    && !matches!(
+                        liveness(envelope, &facts.current_runtime_instance_id),
+                        Liveness::Impossible(_)
+                    )
+            }
+            JobState::Ready => facts.launch_pending_jobs.contains(&job.r#ref),
+            JobState::Terminal { .. } => false,
+        };
+        if !unconfirmed {
+            continue;
+        }
+        holds
+            .entry(job.stage.clone())
+            .and_modify(|reason| match reason {
+                DispatchHoldReason::ExitUnconfirmed(existing) => {
+                    if job.r#ref < *existing {
+                        *existing = job.r#ref.clone();
+                    }
+                }
+            })
+            .or_insert_with(|| DispatchHoldReason::ExitUnconfirmed(job.r#ref.clone()));
+    }
+    holds
+}
+
+pub fn ready_binding_eq(job: &Job, ready: &crate::next_step::ReadyJob) -> bool {
+    job.stage == ready.stage
+        && job.persona == ready.persona
+        && job.agent_model == ready.agent_model
+        && job.stage_contract_digest == ready.stage_contract_digest
+        && job.input == ready.input
+}
+
+pub fn reconcile_pending_ready(
+    facts: &crate::facts::ClaimFacts,
+    actions: &[crate::next_step::NextAction],
+    binding_actions: &[crate::next_step::NextAction],
+) -> PendingReadyOutcome {
+    use crate::next_step::{NextAction as A, WaitingCondition as W};
+    let holds = stage_dispatch_holds(facts);
+    let action_conflicts = duplicate_ready_stage_conflicts(actions);
+    let binding_conflicts = duplicate_ready_stage_conflicts(binding_actions);
+    let normalized_actions = deduplicate_ready_actions(actions, &action_conflicts);
+    let mut dispatch = Vec::new();
+    let mut keep_pending = Vec::new();
+    let mut supersede = Vec::new();
+    let mut held = Vec::new();
+    let mut ready_jobs: Vec<_> = facts
+        .jobs
+        .iter()
+        .filter(|j| j.current && j.state == JobState::Ready)
+        .collect();
+    ready_jobs.sort_by(|left, right| {
+        left.stage
+            .cmp(&right.stage)
+            .then_with(|| left.r#ref.attempt.cmp(&right.r#ref.attempt))
+            .then_with(|| left.r#ref.cmp(&right.r#ref))
+    });
+    let mut kept_stages = BTreeSet::new();
+    for job in &ready_jobs {
+        let has_actual_ready = actions
+            .iter()
+            .any(|action| matches!(action, A::ReadyJob(ready) if ready.stage == job.stage));
+        let actual_ready = actions.iter().find_map(|action| match action {
+            A::ReadyJob(ready) if ready.stage == job.stage => Some(ready),
+            _ => None,
+        });
+        let neutral_ready = (!binding_conflicts.contains(&job.stage))
+            .then(|| {
+                binding_actions.iter().find_map(|action| match action {
+                    A::ReadyJob(ready) if ready.stage == job.stage => Some(ready),
+                    _ => None,
+                })
+            })
+            .flatten();
+        let candidate = if has_actual_ready {
+            (!action_conflicts.contains(&job.stage))
+                .then_some(actual_ready)
+                .flatten()
+        } else {
+            neutral_ready
+        };
+        if candidate.is_some_and(|ready| ready_binding_eq(job, ready))
+            && kept_stages.insert(job.stage.clone())
+        {
+            keep_pending.push(job.r#ref.clone());
+        } else {
+            supersede.push(job.r#ref.clone());
+        }
+    }
+    let mut effective_actions = normalized_actions;
+    let actions_to_apply = effective_actions.clone();
+    for action in &actions_to_apply {
+        let A::ReadyJob(ready) = action else { continue };
+        if let Some(job) = ready_jobs
+            .iter()
+            .find(|j| j.stage == ready.stage && keep_pending.contains(&j.r#ref))
+        {
+            if let Some(actual) = actions.iter().find_map(|action| match action {
+                A::ReadyJob(actual) if actual.stage == job.stage => Some(actual),
+                _ => None,
+            }) {
+                for effective in &mut effective_actions {
+                    if let A::ReadyJob(current) = effective {
+                        if current.stage == ready.stage {
+                            *current = actual.clone();
+                            current.attempt = job.r#ref.attempt;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if let Some((stage, reason)) = holds.get_key_value(&ready.stage) {
+            if !held.iter().any(|(held_stage, _)| held_stage == stage) {
+                held.push((stage.clone(), reason.clone()));
+            }
+            for effective in &mut effective_actions {
+                if matches!(effective, A::ReadyJob(x) if x.stage == ready.stage) {
+                    *effective = A::Waiting(W::RunningJob(match reason {
+                        DispatchHoldReason::ExitUnconfirmed(r) => r.clone(),
+                    }));
+                }
+            }
+            continue;
+        }
+        dispatch.push(ready.clone());
+    }
+    PendingReadyOutcome {
+        dispatch,
+        keep_pending,
+        supersede,
+        held,
+        effective_actions,
+    }
+}
+
+fn ready_action_same_binding(
+    left: &crate::next_step::ReadyJob,
+    right: &crate::next_step::ReadyJob,
+) -> bool {
+    left.stage == right.stage
+        && left.persona == right.persona
+        && left.agent_model == right.agent_model
+        && left.input == right.input
+        && left.stage_contract_digest == right.stage_contract_digest
+}
+
+fn duplicate_ready_stage_conflicts(actions: &[crate::next_step::NextAction]) -> BTreeSet<StageId> {
+    use crate::next_step::NextAction::ReadyJob;
+    let mut first_by_stage = BTreeMap::<StageId, &crate::next_step::ReadyJob>::new();
+    let mut conflicts = BTreeSet::new();
+    for ready in actions.iter().filter_map(|action| match action {
+        ReadyJob(ready) => Some(ready),
+        _ => None,
+    }) {
+        if let Some(first) = first_by_stage.get(&ready.stage) {
+            if !ready_action_same_binding(first, ready) {
+                conflicts.insert(ready.stage.clone());
+            }
+        } else {
+            first_by_stage.insert(ready.stage.clone(), ready);
+        }
+    }
+    conflicts
+}
+
+fn deduplicate_ready_actions(
+    actions: &[crate::next_step::NextAction],
+    conflicts: &BTreeSet<StageId>,
+) -> Vec<crate::next_step::NextAction> {
+    use crate::next_step::NextAction::ReadyJob;
+    use crate::next_step::{BlockedReason, Diagnostic, NextAction};
+    let mut selected = BTreeMap::<StageId, (usize, u32, u64)>::new();
+    let mut first_conflicting_action = BTreeMap::<StageId, usize>::new();
+    for (index, action) in actions.iter().enumerate() {
+        let ReadyJob(ready) = action else { continue };
+        if conflicts.contains(&ready.stage) {
+            first_conflicting_action
+                .entry(ready.stage.clone())
+                .or_insert(index);
+            continue;
+        }
+        let candidate = (index, ready.attempt, ready.estimated_units.0);
+        selected
+            .entry(ready.stage.clone())
+            .and_modify(|current| {
+                if (candidate.1, candidate.2) < (current.1, current.2) {
+                    *current = candidate;
+                }
+            })
+            .or_insert(candidate);
+    }
+    actions
+        .iter()
+        .enumerate()
+        .filter_map(|(index, action)| match action {
+            ReadyJob(ready) if conflicts.contains(&ready.stage) => (first_conflicting_action
+                .get(&ready.stage)
+                == Some(&index))
+            .then(|| NextAction::Blocked {
+                reason: BlockedReason::NoLegalPath {
+                    diagnostics: vec![Diagnostic::ResourcePolicy(format!(
+                        "同一 stage 推導出兩個綁定不同的 job：{}",
+                        ready.stage
+                    ))],
+                },
+            }),
+            ReadyJob(ready) => selected
+                .get(&ready.stage)
+                .is_some_and(|(selected_index, _, _)| selected_index == &index)
+                .then(|| action.clone()),
+            _ => Some(action.clone()),
+        })
+        .collect()
+}
+
+pub fn capacity_neutral_facts(facts: &crate::facts::ClaimFacts) -> crate::facts::ClaimFacts {
+    let mut neutral = facts.clone();
+    neutral.resources.running_jobs_global = 0;
+    neutral.resources.running_jobs_per_subscription.clear();
+    neutral.resources.workspace_capacity = neutral.resources.workspace_capacity.max(1);
+
+    // Neutralize only transient capacity and quota observations while binding
+    // a current Ready job. Its ledger reservation and all hard availability facts
+    // remain part of the derived decision.
+    let pending_models = neutral
+        .jobs
+        .iter()
+        .filter(|job| job.current && job.state == JobState::Ready)
+        .map(|job| job.agent_model.clone())
+        .collect::<BTreeSet<_>>();
+    for availability in &mut neutral.resources.subscriptions {
+        if pending_models.contains(&availability.agent_model) {
+            if matches!(availability.weekly_remaining_pct, Some(pct) if pct < 10) {
+                availability.weekly_remaining_pct = None;
+            }
+            availability.five_hour_exhausted = false;
+            availability.rate_limited_retry_after_secs = None;
+            availability.weekly_reset_unix = None;
+            availability.five_hour_reset_unix = None;
+            availability.observed_unix = None;
+            availability.valid_until_unix = None;
+        }
+    }
+    neutral
+}
+
 impl LaunchRecheck {
     pub fn may_launch(&self) -> Result<(), Vec<LaunchRefusal>> {
         let mut refusal = Vec::new();
@@ -707,6 +1445,24 @@ mod tests {
             FailureClass::Capacity.recovery(),
             Recovery::Wait(WaitKind::AgentCapacity)
         );
+    }
+
+    #[test]
+    fn shell_serializes_to_the_jobs_table_tags() {
+        assert_eq!(serde_json::to_string(&Shell::Bash).unwrap(), "\"bash\"");
+        assert_eq!(
+            serde_json::to_string(&Shell::PowerShell).unwrap(),
+            "\"powershell\""
+        );
+        assert_eq!(
+            serde_json::from_str::<Shell>("\"bash\"").unwrap(),
+            Shell::Bash
+        );
+        assert_eq!(
+            serde_json::from_str::<Shell>("\"powershell\"").unwrap(),
+            Shell::PowerShell
+        );
+        assert!(serde_json::from_str::<Shell>("\"power_shell\"").is_err());
     }
 }
 #[cfg(test)]

@@ -1,0 +1,38 @@
+### Added
+
+- M3 Bootstrap Execution 已合併工作包 WP0～WP13（`feature/m3-core`，尚未出關）：新增 `thala-daemon`，包含 daemon 啟動序列與單例鎖、`runtime.lock`（runtime_root 單 daemon 獨佔）、runtime instance 閘門、job envelope 五檔與 wrapper、Linux process group 與 Windows Job Object 第一備援、受信任 gate runner（#1302）、launch／rediscover／cancel、skill 掃描與 job HOME materialization、Codex／Claude 命令表與 discovery（agy 只 discover、不派工）、monitor 查詢（Unix socket／Named Pipe）、worktree 建立與登記。
+- `thala-store` 新增 migration 0004（M3 additive 表與 trigger、寫入者分工、facts 載入）；`thala-git` 新增 worktree、refs 與 `commit_is_ancestor`、`resync_preview`、`update_ref_cas` 等 adapter 方法；`thala-domain` 新增 agent 型別與 M3 純函式（rediscover、pending Ready、stage 派工禁止、skill pinning）。
+- 已合併：CLI 與 doctor（WP13，`m3-wp13-merge`，合併 commit `235c88f`）。M3 出關條件尚未全數完成（E4 與 E8 未完成，見 `docs/m3-exit-report.md`）。
+- `thala status` 不自行推導，與 Core 降級路徑共用組裝。
+- `thala decide` 形狀預檢失敗退出碼 3 且不寫列；原樣帶問題所綁解決候選 R。
+- `thala refresh` 只執行命令表內的免費命令（argv 日誌驗證）。
+- `thala doctor` live 計數排除 canonical 主 checkout。
+- 盤點環境建構失敗不吞錯：refresh 退出碼 4「盤點環境不可用」，daemon 定期盤點保留上次快照。
+- C5 身分來源：codex 的 observed model 改取 harness 寫入的 rollout 檔（經 stdout 的 `thread.started.thread_id` 連結），claude 改用 `stream-json` 的 `assistant` 事件；payload 自報 model 忽略（待 owner 覆核）。
+- Prompt 經 stdin 交付（codex 以 `-`、claude 無 prompt 參數）；`dispatch_enabled` 的命令表不得含 `{prompt}`。
+- `within_allowed_scope` 在 M3 恆為 true；範圍保證來自收取時檢查、gate 與 reviewer stage。
+- Builder-first 推導：SatisfyUntilDone 或 CrossValidation、無 candidate 且有 Missing 驗收標準時，builder 為產出者；`CandidateNotRetained` 計為 builder 的一次失敗，每個 job 至多計一次 retry。
+- Store 寫入遇 busy 採無進度期限（連續 120 秒無任何提交才回 BUSY，總上限 600 秒）；已於 WP10 合併生效。
+- root 執行但 git 布局不合格時退回同 UID 模式，doctor 寫 `UidSeparationUnavailable`（未指出具體原因）。
+- 原子寫入暫存檔命名為 `<name>.<pid>.<seq>.tmp`；crash 留下的暫存檔不自動清除、不被讀取。
+- 候選輸入的 worktree 以 candidate live ref 解析出的 commit checkout；解析失敗計入三次上限。
+- 已收取但無退出列的 launched job，由 daemon 補寫 `tree_exited`（同 instance）或 `runtime_instance_changed`（跨 epoch）。
+- worktree add 與候選解析的三次上限為 process 全域計數，daemon 重啟才重置。
+- `git_operations.ship_candidate_id` pending 期間為 NULL，ID 由 immutable 請求欄位決定性重建（M3 已知限制）。
+- 無 sidecar 的 legacy pending git 操作寬限自首次觀察起算；寬限為 Core 固定 120 秒，無設定欄位。
+- worktree 刪除條件 (4) 的參照掃描排除已收取 job 的輸入（`m3-wp12b-r9-rulings` (a)）。
+- Core 迴圈與收取（WP10）：衝突處理先建立 `refs/thala/ship/<ship_candidate_id>` 指向來源候選，builder 以此 ref 為 worktree 輸入；衝突 hunk 取真正的衝突區段，非文字衝突先判定型別再進 marker 解析。
+- 問答綁定解決候選 R：`ConflictScopeNeedsApproval` 的回答綁定 R，R 變更後舊 Approve 不再重綁到新 R，需以新 R 重新提問。
+- Core 可中斷停止：收到停止訊號後完成當前交易再退出（Windows 以 `core-stop` 旗標檔）；Git 子行程期間仍不可中斷（已知限制）。
+- 閘門涵蓋已收取 job：epoch 閘門不再對已收取但無退出列的 job 放行。
+- Windows 身分檔讀者以 share mode 開啟，替換 Core 時不再讀到殘留的身分檔或 tick 檔。
+- thala-git 的 EPIPE 不遮蔽子行程的錯誤。
+- worktree 刪除的 `Deleted` 事件與四條件複查同一交易（`append_worktree_deleted_if_deletable`），條件不成立即不刪除。
+- 已收取（`Terminal { collected: true }`）的 job 不算 worktree 的 candidate 參照，store 的跨 claim SQL 同步排除。
+- Windows 的 `Shell::Bash` 只接受工具目錄解析出的 bash，不使用 `System32\bash.exe`；找不到則 `config_invalid` 並寫 doctor。
+- daemon spawn Core 前清除殘留 `core-stop` 旗標。
+- 收取時觀測檔不可讀或損壞即 fail-closed（`Failed(BranchMutation)`），不再視為無觀測。
+- E8 第 4 項 Thala usage 已交付：薄 skill `thala-usage`（canonical store 登記、固定副本與 digest 已驗；2026-10-15 Linux 實機驗收完成）。
+- E4 真實 harness 證據完成（2026-10-15，Linux 實機；codex 與 claude 各一組真實 job，skill 經掛載目錄交付並回報使用）。
+- 出貨表更新：codex、claude 的 `skill_support`＝`materialized_directory`、`skill_usage_reporting`＝`true`；`launch_argv` 加權限旗標（codex `--sandbox workspace-write`；claude `--permission-mode acceptEdits --add-dir {skills}`）。
+- Core 每 tick 清除已結案 claim 的無法讀 tip 狀態（`TargetTipWatch.unreadable`）。

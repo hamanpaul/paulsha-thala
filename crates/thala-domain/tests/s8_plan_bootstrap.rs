@@ -564,6 +564,7 @@ fn s8_m2_gate_classification_uses_pinned_revision_only() {
             work_diff,
             spec_version: facts.spec.version,
             source_candidate: source.id.clone(),
+            ship_candidate_id: None,
         }),
         seq: thala_domain::ids::Seq(facts.observed_seq.0 + 2),
     });

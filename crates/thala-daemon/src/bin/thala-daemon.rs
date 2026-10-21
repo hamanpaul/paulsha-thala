@@ -1,0 +1,2441 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+use std::fs::{self, File, OpenOptions};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use thala_daemon::config::{load_config, resolve_harness_executables, DaemonConfig};
+use thala_daemon::platform::ProcessTreePort;
+use thala_domain::digest::Digest;
+use thala_domain::job::{JobIsolation, RuntimeInstanceSource};
+use thala_domain::projection::{
+    MonitorProtocolVersion, MonitorQuery, MonitorReply, MonitorRequest,
+};
+use thala_store::facts::{
+    load_launched_jobs_awaiting_exit, load_launched_jobs_without_exit, load_runtime_instance,
+};
+use thala_store::write::record_runtime_instance;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrustMode {
+    UidSeparated,
+    SameUidOptIn,
+    Observe,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DaemonDeadlines {
+    runtime_record_timeout: Duration,
+    core_restart_window: Duration,
+    core_restart_initial_backoff: Duration,
+    core_restart_max_backoff: Duration,
+    loop_interval: Duration,
+}
+
+impl DaemonDeadlines {
+    fn production(tick_interval_ms: u64) -> Self {
+        Self {
+            runtime_record_timeout: Duration::from_secs(10),
+            core_restart_window: Duration::from_secs(30),
+            core_restart_initial_backoff: Duration::from_secs(1),
+            core_restart_max_backoff: Duration::from_secs(60),
+            loop_interval: Duration::from_millis(tick_interval_ms.max(10)),
+        }
+    }
+
+    fn for_config(config: &DaemonConfig) -> io::Result<Self> {
+        let deadlines = Self::production(config.tick_interval_ms);
+        #[cfg(feature = "test-support")]
+        let deadlines = {
+            let mut deadlines = deadlines;
+            deadlines.runtime_record_timeout = test_deadline(
+                "THALA_TEST_RUNTIME_JSON_TIMEOUT_MS",
+                deadlines.runtime_record_timeout,
+            )?;
+            deadlines.core_restart_window = test_deadline(
+                "THALA_TEST_CORE_RESTART_WINDOW_MS",
+                deadlines.core_restart_window,
+            )?;
+            deadlines.core_restart_initial_backoff = test_deadline(
+                "THALA_TEST_CORE_RESTART_INITIAL_BACKOFF_MS",
+                deadlines.core_restart_initial_backoff,
+            )?;
+            deadlines.core_restart_max_backoff = test_deadline(
+                "THALA_TEST_CORE_RESTART_MAX_BACKOFF_MS",
+                deadlines.core_restart_max_backoff,
+            )?;
+            deadlines.loop_interval = test_deadline(
+                "THALA_TEST_DAEMON_TICK_INTERVAL_MS",
+                deadlines.loop_interval,
+            )?;
+            if deadlines.core_restart_max_backoff < deadlines.core_restart_initial_backoff {
+                return Err(invalid_input(
+                    "test Core restart max backoff must be at least its initial backoff",
+                ));
+            }
+            deadlines
+        };
+        Ok(deadlines)
+    }
+}
+
+#[cfg(feature = "test-support")]
+fn test_deadline(name: &str, production: Duration) -> io::Result<Duration> {
+    match std::env::var(name) {
+        Ok(value) => {
+            let millis = value.parse::<u64>().map_err(|_| {
+                invalid_input(format!(
+                    "{name} must be a positive integer number of milliseconds"
+                ))
+            })?;
+            if millis == 0 {
+                return Err(invalid_input(format!("{name} must be greater than zero")));
+            }
+            Ok(Duration::from_millis(millis))
+        }
+        Err(std::env::VarError::NotPresent) => Ok(production),
+        Err(error) => Err(invalid_input(format!("cannot read {name}: {error}"))),
+    }
+}
+
+impl TrustMode {
+    fn isolation(self) -> Option<JobIsolation> {
+        match self {
+            Self::UidSeparated => Some(JobIsolation::UidSeparated),
+            Self::SameUidOptIn => Some(JobIsolation::SameUidOptIn),
+            Self::Observe => None,
+        }
+    }
+
+    fn argument(self) -> &'static str {
+        match self {
+            Self::UidSeparated => "uid_separated",
+            Self::SameUidOptIn => "same_uid_opt_in",
+            Self::Observe => "observe",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProcessIdentity {
+    pid: u32,
+    process_start_time: u64,
+    nonce: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    runtime_instance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    process_group_id: Option<u64>,
+}
+
+#[derive(Serialize)]
+#[serde(deny_unknown_fields)]
+struct DaemonReady {
+    runtime_instance_id: String,
+    daemon_pid: u32,
+    daemon_start_unix: u64,
+    monitor_endpoint: String,
+    isolation: Option<JobIsolation>,
+}
+
+fn main() -> ExitCode {
+    if let Err(error) = arm_crash_point_from_environment() {
+        eprintln!("daemon error: {error}");
+        return ExitCode::FAILURE;
+    }
+    #[cfg(feature = "test-support")]
+    if let Err(error) = arm_pause_from_environment() {
+        eprintln!("daemon error: {error}");
+        return ExitCode::FAILURE;
+    }
+    let result = match std::env::args().nth(1).as_deref() {
+        Some("job-wrapper") => run_wrapper_command(),
+        _ => run_daemon(),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("daemon error: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_wrapper_command() -> io::Result<()> {
+    let args = std::env::args().skip(2).collect::<Vec<_>>();
+    let mut launch = None;
+    let mut config = None;
+    let mut nonce = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--launch" | "--config" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| invalid_input("option value missing"))?;
+                if args[index] == "--launch" {
+                    launch = Some(PathBuf::from(value));
+                } else {
+                    config = Some(PathBuf::from(value));
+                }
+                index += 2;
+            }
+            value if value.starts_with("--thala-nonce=") => {
+                nonce = Some(value.trim_start_matches("--thala-nonce=").to_owned());
+                index += 1;
+            }
+            _ => return Err(invalid_input("unknown job-wrapper argument")),
+        }
+    }
+    let launch = launch.ok_or_else(|| invalid_input("--launch is required"))?;
+    let config_path = config.ok_or_else(|| invalid_input("--config is required"))?;
+    if nonce.is_none() {
+        return Err(invalid_input("--thala-nonce is required"));
+    }
+    let settings = load_config(config_path)?;
+    let mut process_args = vec!["job-wrapper".to_owned()];
+    process_args.extend(args);
+    thala_daemon::wrapper::run_wrapper(launch, &settings, &process_args)?;
+    Ok(())
+}
+
+fn run_daemon() -> io::Result<()> {
+    let config_path = config_path_from_args()?;
+    let mut config = load_config(&config_path)?;
+    config.paths.monitor_endpoint = normalize_monitor_endpoint(
+        &config.paths.state_dir,
+        &config.paths.monitor_endpoint,
+        cfg!(windows),
+    );
+    let environment = process_environment();
+    let executables = resolve_harness_executables(&config.harness_tables, &environment)?;
+    let config = DaemonConfig {
+        harness_executables: executables,
+        ..config
+    };
+    let deadlines = DaemonDeadlines::for_config(&config)?;
+
+    ensure_state_directory(Path::new(&config.paths.state_dir))?;
+    let _lock = acquire_daemon_lock(Path::new(&config.paths.state_dir))?;
+    let _runtime_lock = acquire_runtime_lock(Path::new(&config.paths.runtime_root))?;
+    let ready_cleanup_path = Path::new(&config.paths.state_dir).join("daemon-ready.json");
+    #[cfg(unix)]
+    thala_daemon::platform::unix::install_daemon_shutdown_handlers(&ready_cleanup_path)?;
+    #[cfg(windows)]
+    thala_daemon::platform::windows::install_daemon_shutdown_handler(&ready_cleanup_path)?;
+    let (trust_mode, isolation_ready) = trust_mode(&config);
+    if trust_mode == TrustMode::Observe {
+        eprintln!("{} warn 多 UID 未啟用，未派工", unix_now());
+    }
+    check_database_ownership(&config, trust_mode)?;
+    let connection =
+        thala_store::connection::open_path(Path::new(&config.paths.state_db)).map_err(store_io)?;
+    ensure_db_sidecar_ownership(&config, trust_mode)?;
+    let mut startup_doctor_entries = Vec::new();
+
+    let (instance_source, epoch) = runtime_epoch()?;
+    let previous = load_runtime_instance(&connection).map_err(store_io)?;
+    let mut runtime_instance = previous.clone();
+    let mut launch_enabled = isolation_ready;
+    let mut isolated_orphans = Vec::new();
+    if previous.as_ref().map_or(true, |record| {
+        record.source != instance_source || record.epoch != epoch
+    }) {
+        if previous.is_some()
+            && !old_instance_jobs_exited(&config, &connection, &epoch, &mut startup_doctor_entries)?
+        {
+            launch_enabled = false;
+            eprintln!(
+                "{} warn 舊 runtime process 尚未確認結束，保留原 runtime instance",
+                unix_now()
+            );
+        } else {
+            runtime_instance = Some(
+                record_runtime_instance(&connection, instance_source, &epoch, unix_now())
+                    .map_err(store_io)?,
+            );
+        }
+    }
+    let mut runtime_instance =
+        runtime_instance.ok_or_else(|| invalid_data("runtime instance is unavailable"))?;
+    let epoch_gate_closed =
+        runtime_instance.source != instance_source || runtime_instance.epoch != epoch;
+
+    startup_doctor_entries.extend(thala_daemon::worktree::worktree_reconcile(
+        &config,
+        &connection,
+        unix_now(),
+    ));
+
+    rediscover_uncollected_jobs(
+        &config,
+        &connection,
+        &runtime_instance.runtime_instance_id,
+        epoch_gate_closed,
+        &mut startup_doctor_entries,
+    )?;
+    rediscover_orphan_runtime_directories(
+        &config,
+        &connection,
+        &mut isolated_orphans,
+        &mut startup_doctor_entries,
+    )?;
+    #[cfg(unix)]
+    let startup_process_tree =
+        thala_daemon::platform::unix::process_tree_port(config.inherited_env.clone());
+    #[cfg(windows)]
+    let startup_process_tree =
+        thala_daemon::platform::windows::process_tree_port(config.inherited_env.clone());
+    thala_daemon::launch::rediscover_ready_jobs(
+        &config,
+        &connection,
+        &runtime_instance.runtime_instance_id,
+        &mut startup_doctor_entries,
+        &startup_process_tree,
+    )?;
+    // Discovery is deliberately queued before the monitor and does not block startup. A refused pass
+    // queues nothing, keeps the previous availability snapshot, and stays in Doctor until a later
+    // pass is accepted.
+    let mut discovery_refusal: Option<thala_domain::projection::DoctorEntry> = None;
+    let mut discovery_receivers = Vec::new();
+    let mut pending_discovery = BTreeSet::new();
+    match queue_daemon_discovery(&config, config.harness_tables.clone()) {
+        Ok(receiver) => {
+            discovery_receivers.push(receiver);
+            pending_discovery = config
+                .harness_tables
+                .iter()
+                .map(|table| table.harness)
+                .collect::<BTreeSet<_>>();
+        }
+        Err(detail) => discovery_refusal = Some(discovery_unavailable_entry(&detail)),
+    }
+    startup_doctor_entries.extend(discovery_refusal.iter().cloned());
+    write_daemon_doctor(&config.paths.state_dir, &startup_doctor_entries)?;
+
+    let mut discovery_records = BTreeMap::new();
+    let mut wrapper_children = Vec::new();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let monitor_config = config.clone();
+    let monitor_stop = Arc::clone(&stop);
+    let mut monitor = Some(
+        thread::Builder::new()
+            .name("thala-monitor".to_owned())
+            .spawn(move || {
+                thala_daemon::monitor::server::serve(
+                    &monitor_config.paths.monitor_endpoint,
+                    &monitor_config.paths.state_db,
+                    &monitor_config.paths.state_dir,
+                    &monitor_config.paths.runtime_root,
+                    monitor_config.core_uid,
+                    monitor_stop,
+                )
+            })?,
+    );
+    wait_for_monitor(&config.paths.monitor_endpoint, &mut monitor)?;
+
+    let mut core_lock_observation = None;
+    let mut core = ensure_core(
+        &config,
+        &config_path,
+        trust_mode,
+        &runtime_instance.runtime_instance_id,
+        &mut core_lock_observation,
+    )?;
+    let mut ready = DaemonReady {
+        runtime_instance_id: runtime_instance.runtime_instance_id.clone(),
+        daemon_pid: std::process::id(),
+        daemon_start_unix: unix_now(),
+        monitor_endpoint: config.paths.monitor_endpoint.clone(),
+        isolation: trust_mode.isolation(),
+    };
+    let ready_path = write_daemon_ready(&config.paths.state_dir, &ready)?;
+    thala_daemon::monitor::client::request(
+        &config.paths.monitor_endpoint,
+        &MonitorRequest {
+            protocol: MonitorProtocolVersion(1),
+            query: MonitorQuery::RuntimeStatus,
+        },
+    )
+    .and_then(|reply| match reply {
+        MonitorReply::RuntimeStatus(status)
+            if status.runtime_instance_id.as_deref()
+                == Some(ready.runtime_instance_id.as_str()) =>
+        {
+            Ok(())
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "monitor ready-file round trip failed",
+        )),
+    })?;
+
+    let mut fast_death_count = 0_u32;
+    let mut core_started_at = core.as_ref().map(|_| std::time::Instant::now());
+    let mut core_restarts_exhausted = false;
+    let mut next_core_restart_at = None;
+    loop {
+        if shutdown_requested() {
+            break;
+        }
+        if monitor
+            .as_ref()
+            .is_some_and(thread::JoinHandle::is_finished)
+        {
+            break;
+        }
+        let mut doctor_entries = Vec::new();
+        let (observed_source, observed_epoch) = runtime_epoch()?;
+        if runtime_instance.source != observed_source || runtime_instance.epoch != observed_epoch {
+            launch_enabled = false;
+            if old_instance_jobs_exited(&config, &connection, &observed_epoch, &mut doctor_entries)?
+            {
+                runtime_instance = record_runtime_instance(
+                    &connection,
+                    observed_source,
+                    &observed_epoch,
+                    unix_now(),
+                )
+                .map_err(store_io)?;
+                ready.runtime_instance_id = runtime_instance.runtime_instance_id.clone();
+                thala_daemon::envelope_io::write_json_atomic(&ready_path, &ready)?;
+                launch_enabled = isolation_ready;
+            }
+        } else if !launch_enabled && isolation_ready {
+            launch_enabled = true;
+        }
+        let epoch_gate_closed =
+            runtime_instance.source != observed_source || runtime_instance.epoch != observed_epoch;
+        doctor_entries.extend(thala_daemon::worktree::worktree_reconcile(
+            &config,
+            &connection,
+            unix_now(),
+        ));
+        rediscover_uncollected_jobs(
+            &config,
+            &connection,
+            &runtime_instance.runtime_instance_id,
+            epoch_gate_closed,
+            &mut doctor_entries,
+        )?;
+        rediscover_orphan_runtime_directories(
+            &config,
+            &connection,
+            &mut isolated_orphans,
+            &mut doctor_entries,
+        )?;
+        #[cfg(unix)]
+        let process_tree =
+            thala_daemon::platform::unix::process_tree_port(config.inherited_env.clone());
+        #[cfg(windows)]
+        let process_tree =
+            thala_daemon::platform::windows::process_tree_port(config.inherited_env.clone());
+        thala_daemon::launch::rediscover_ready_jobs(
+            &config,
+            &connection,
+            &runtime_instance.runtime_instance_id,
+            &mut doctor_entries,
+            &process_tree,
+        )?;
+        drain_discovery(
+            &mut discovery_receivers,
+            &mut pending_discovery,
+            &mut discovery_records,
+            &connection,
+        )?;
+        reap_wrapper_children(&mut wrapper_children)?;
+        if let Some(child) = core.as_mut() {
+            if child.try_wait()?.is_some() {
+                core = None;
+                let exited_at = std::time::Instant::now();
+                let lifetime = core_started_at
+                    .take()
+                    .map_or(Duration::ZERO, |started| exited_at.duration_since(started));
+                if lifetime >= deadlines.core_restart_window {
+                    fast_death_count = 0;
+                } else {
+                    fast_death_count = fast_death_count.saturating_add(1);
+                }
+                if fast_death_count >= 10 {
+                    core_restarts_exhausted = true;
+                    next_core_restart_at = None;
+                    eprintln!("{} error CoreRestartsExhausted", unix_now());
+                } else {
+                    let multiplier = 1_u32 << fast_death_count.saturating_sub(1).min(6);
+                    let delay = deadlines
+                        .core_restart_initial_backoff
+                        .saturating_mul(multiplier)
+                        .min(deadlines.core_restart_max_backoff);
+                    next_core_restart_at = Some(exited_at + delay);
+                }
+            }
+        }
+        if core.is_some() {
+            reconcile_core_identity(&config, trust_mode, &mut core_lock_observation)?;
+        }
+        if core.is_none()
+            && !core_restarts_exhausted
+            && next_core_restart_at
+                .map_or(true, |restart_at| std::time::Instant::now() >= restart_at)
+        {
+            core = ensure_core(
+                &config,
+                &config_path,
+                trust_mode,
+                &ready.runtime_instance_id,
+                &mut core_lock_observation,
+            )?;
+            core_started_at = core.as_ref().map(|_| std::time::Instant::now());
+            if core.is_some() {
+                next_core_restart_at = None;
+            }
+        }
+        if core_restarts_exhausted {
+            doctor_entries.push(thala_domain::projection::DoctorEntry {
+                kind: thala_domain::projection::DoctorKind::CoreRestartsExhausted,
+                claim: None,
+                job: None,
+                detail: "Core exceeded the restart limit".to_owned(),
+            });
+        }
+        if !launch_enabled {
+            // The old runtime identity remains authoritative while the epoch gate is closed.
+        } else if let Some(isolation) = trust_mode.isolation() {
+            let refresh = thala_daemon::launch::launch_ready_jobs_with_runtime_timeout(
+                &config,
+                &connection,
+                &runtime_instance.runtime_instance_id,
+                Some(isolation),
+                &discovery_records,
+                &mut doctor_entries,
+                &mut wrapper_children,
+                &process_tree,
+                deadlines.runtime_record_timeout,
+            )?;
+            for harness in refresh {
+                if !pending_discovery.insert(harness) {
+                    continue;
+                }
+                let Some(table) = config
+                    .harness_tables
+                    .iter()
+                    .find(|table| table.harness == harness)
+                else {
+                    pending_discovery.remove(&harness);
+                    continue;
+                };
+                match queue_daemon_discovery(&config, vec![table.clone()]) {
+                    Ok(receiver) => {
+                        discovery_refusal = None;
+                        discovery_receivers.push(receiver);
+                    }
+                    Err(detail) => {
+                        // Refused: nothing is queued, so the next tick asks again.
+                        pending_discovery.remove(&harness);
+                        discovery_refusal = Some(discovery_unavailable_entry(&detail));
+                    }
+                }
+            }
+        }
+        doctor_entries.extend(discovery_refusal.iter().cloned());
+        write_daemon_doctor(&config.paths.state_dir, &doctor_entries)?;
+        if shutdown_requested() {
+            break;
+        }
+        thread::sleep(deadlines.loop_interval);
+    }
+
+    #[cfg(feature = "test-support")]
+    wait_for_test_main_shutdown_barrier()?;
+    stop.store(true, Ordering::Release);
+    let _ = fs::remove_file(&ready_path);
+    notify_core_shutdown(&config, trust_mode, core.as_mut(), deadlines.loop_interval)?;
+    if let Some(child) = core.as_mut() {
+        let _ = child.wait();
+    }
+    if let Some(monitor) = monitor {
+        monitor
+            .join()
+            .map_err(|_| io::Error::other("monitor thread panicked"))??;
+    }
+    Ok(())
+}
+
+fn shutdown_requested() -> bool {
+    #[cfg(unix)]
+    {
+        thala_daemon::platform::unix::shutdown_requested()
+    }
+    #[cfg(windows)]
+    {
+        thala_daemon::platform::windows::shutdown_requested()
+    }
+}
+
+#[cfg(feature = "test-support")]
+fn wait_for_test_main_shutdown_barrier() -> io::Result<()> {
+    let Some(release_path) = std::env::var_os("THALA_TEST_HOLD_MAIN_SHUTDOWN") else {
+        return Ok(());
+    };
+    if let Some(marker) = std::env::var_os("THALA_TEST_MAIN_SHUTDOWN_MARKER") {
+        fs::write(marker, b"entered")?;
+    }
+    let release_path = PathBuf::from(release_path);
+    while !release_path.exists() {
+        thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
+}
+
+/// Linux shutdown (m3-wp7-r6-rulings, applied by m3-wp7-r11-rulings (c)): the Core is signalled once
+/// its identity is known, and shutdown returns only after core.lock is released. A Core that holds
+/// the lock without a readable identity is retried on every poll; a second signal still exits at once
+/// through the handler installed by `install_daemon_shutdown_handlers`.
+#[cfg(unix)]
+fn notify_core_shutdown(
+    config: &DaemonConfig,
+    trust: TrustMode,
+    core: Option<&mut std::process::Child>,
+    poll: Duration,
+) -> io::Result<()> {
+    let runtime_path = Path::new(&config.paths.state_dir).join("core-runtime.json");
+    let mut signalled = None;
+    if let Some(child) = core {
+        thala_daemon::platform::unix::send_sigterm(child.id())?;
+        signalled = Some(child.id());
+    }
+    let mut announced = false;
+    loop {
+        let probe = open_core_lock_file(config, trust)?;
+        if try_lock(&probe)? {
+            return Ok(());
+        }
+        drop(probe);
+        if !announced {
+            eprintln!(
+                "{} info Core lock held at shutdown; waiting for the Core to release it",
+                unix_now()
+            );
+            announced = true;
+        }
+        if let Ok(identity) = read_process_identity(&runtime_path) {
+            if process_identity_alive(&identity) && signalled != Some(identity.pid) {
+                thala_daemon::platform::unix::send_sigterm(identity.pid)?;
+                signalled = Some(identity.pid);
+            }
+        }
+        thread::sleep(poll);
+    }
+}
+
+#[cfg(windows)]
+fn notify_core_shutdown(
+    config: &DaemonConfig,
+    _trust: TrustMode,
+    core: Option<&mut std::process::Child>,
+    _poll: Duration,
+) -> io::Result<()> {
+    let _ = core;
+    thala_daemon::platform::windows::write_core_stop_flag(Path::new(&config.paths.state_dir))
+}
+
+#[cfg(unix)]
+fn ensure_state_directory(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => validate_state_directory(path, &metadata),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700).create(path)?;
+            let metadata = fs::symlink_metadata(path)?;
+            validate_state_directory(path, &metadata)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(unix)]
+fn validate_state_directory(path: &Path, metadata: &fs::Metadata) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    if !metadata.file_type().is_dir() {
+        return Err(permission_denied(format!(
+            "state directory {} is not a real directory",
+            path.display()
+        )));
+    }
+    let mode = metadata.permissions().mode() & 0o7777;
+    if mode & 0o077 != 0 {
+        return Err(permission_denied(format!(
+            "state directory {} has permissions {mode:04o}; group and other bits must be zero",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn ensure_state_directory(path: &Path) -> io::Result<()> {
+    fs::create_dir_all(path)
+}
+
+fn write_daemon_ready(state_dir: &str, ready: &DaemonReady) -> io::Result<PathBuf> {
+    let path = Path::new(state_dir).join("daemon-ready.json");
+    thala_daemon::envelope_io::write_json_atomic(&path, ready)?;
+    Ok(path)
+}
+
+fn write_daemon_doctor(
+    state_dir: &str,
+    entries: &[thala_domain::projection::DoctorEntry],
+) -> io::Result<()> {
+    let path = Path::new(state_dir).join("daemon-doctor.json");
+    thala_daemon::envelope_io::write_json_atomic(&path, &entries)
+}
+
+/// Queue discovery for `tables` through the refusal-aware entry point. `Err` carries the refusal
+/// detail; nothing was queued and no availability snapshot is to be written from this pass.
+fn queue_daemon_discovery(
+    config: &DaemonConfig,
+    tables: Vec<thala_daemon::agents::HarnessCommandTable>,
+) -> Result<std::sync::mpsc::Receiver<thala_domain::agent::DiscoveryRecord>, String> {
+    thala_daemon::discovery::try_queue_discovery(
+        tables,
+        config.harness_executables.clone(),
+        config.inherited_env.clone(),
+        config.paths.credential_source_home.clone(),
+        config.paths.state_dir.clone(),
+        config.toolchain_executables.clone(),
+        config.discovery_concurrency,
+    )
+}
+
+/// The Doctor entry for a refused discovery pass. The kind and text match the one `thala refresh`
+/// writes, so both paths report the same condition.
+fn discovery_unavailable_entry(detail: &str) -> thala_domain::projection::DoctorEntry {
+    thala_domain::projection::DoctorEntry {
+        kind: thala_domain::projection::DoctorKind::AgentUnavailable,
+        claim: None,
+        job: None,
+        detail: format!("盤點環境不可用：{detail}"),
+    }
+}
+
+fn config_path_from_args() -> io::Result<PathBuf> {
+    let mut args = std::env::args().skip(1);
+    let mut result = None;
+    while let Some(arg) = args.next() {
+        if arg == "--config" {
+            result = args.next().map(PathBuf::from);
+            if result.is_none() {
+                return Err(invalid_input("--config requires a path"));
+            }
+        } else {
+            return Err(invalid_input("unknown daemon argument"));
+        }
+    }
+    result
+        .or_else(|| std::env::var_os("THALA_CONFIG").map(PathBuf::from))
+        .ok_or_else(|| invalid_input("DaemonConfig is required through --config or THALA_CONFIG"))
+}
+
+fn process_environment() -> BTreeMap<String, String> {
+    std::env::vars().collect()
+}
+
+fn acquire_daemon_lock(state_dir: &Path) -> io::Result<File> {
+    let path = state_dir.join("daemon.lock");
+    let file = open_lock_file(&path)?;
+    if !try_lock(&file)? {
+        return Err(io::Error::new(
+            io::ErrorKind::AddrInUse,
+            "daemon.lock is held by another daemon",
+        ));
+    }
+    Ok(file)
+}
+
+/// m3-wp7-r14-rulings: one daemon owns a runtime_root. The lock is taken after daemon.lock and before any
+/// runtime_root scan or launch, and the file is held until the process exits, like daemon.lock. The file
+/// is never written or read. A missing runtime_root is created with the same call that launch uses.
+fn acquire_runtime_lock(runtime_root: &Path) -> io::Result<File> {
+    fs::create_dir_all(runtime_root)?;
+    let file = open_lock_file(&runtime_root.join("runtime.lock"))?;
+    if !try_lock(&file)? {
+        return Err(io::Error::new(
+            io::ErrorKind::AddrInUse,
+            format!(
+                "runtime_root {} is already used by another daemon (runtime.lock is held)",
+                runtime_root.display()
+            ),
+        ));
+    }
+    Ok(file)
+}
+
+/// Opens a lock file without following a symlink on Unix, so a root daemon never opens (or creates
+/// through) a link planted in the state directory; see `open_core_lock_at` for core.lock.
+fn open_lock_file(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    options.open(path)
+}
+
+/// Opens core.lock for the daemon's probes and Core spawns. In UID-separated mode the daemon, as root,
+/// creates the file, so the same descriptor is re-owned to the Core UID with mode 0600 before any lock
+/// attempt (m3-wp7-r11-rulings (b)). The file is never deleted or recreated, and daemon.lock stays
+/// daemon-owned. On Unix a symlink at core.lock fails the open, so no other file is re-owned through it.
+fn open_core_lock_file(config: &DaemonConfig, trust: TrustMode) -> io::Result<File> {
+    let path = Path::new(&config.paths.state_dir).join("core.lock");
+    #[cfg(unix)]
+    {
+        let owner = if trust == TrustMode::UidSeparated {
+            Some(
+                config
+                    .core_uid
+                    .ok_or_else(|| invalid_data("core_uid is required in UID-separated mode"))?,
+            )
+        } else {
+            None
+        };
+        open_core_lock_at(&path, owner)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = trust;
+        open_lock_file(&path)
+    }
+}
+
+/// Opens the core.lock at `path` on Unix. O_NOFOLLOW makes a symlink at `path` fail the open. With an owner
+/// (UID-separated mode), the same descriptor must be a regular file before it is re-owned. Any other file
+/// type is refused, and its owner and mode are left unchanged.
+#[cfg(unix)]
+fn open_core_lock_at(path: &Path, owner: Option<(u32, u32)>) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    if let Some((uid, gid)) = owner {
+        if !file.metadata()?.is_file() {
+            eprintln!(
+                "{} error core.lock is not a regular file; its owner was not changed",
+                unix_now()
+            );
+            return Err(permission_denied("core.lock is not a regular file"));
+        }
+        thala_daemon::platform::unix::set_open_file_owner_and_mode(&file, uid, gid, 0o600)?;
+    }
+    Ok(file)
+}
+
+// WP7 ruling m3-wp7-r5 (a) requires File::try_lock, stabilized in Rust 1.89;
+// the workspace's declared rust-version remains 1.80 and is outside this package's scope.
+#[allow(clippy::incompatible_msrv)]
+fn try_lock(file: &File) -> io::Result<bool> {
+    match file.try_lock() {
+        Ok(()) => Ok(true),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(false),
+        Err(std::fs::TryLockError::Error(error)) => Err(error),
+    }
+}
+
+fn process_identity_alive(identity: &ProcessIdentity) -> bool {
+    process_start_time(identity.pid).is_ok_and(|start| start == identity.process_start_time)
+}
+
+fn trust_mode(config: &DaemonConfig) -> (TrustMode, bool) {
+    #[cfg(target_os = "linux")]
+    if thala_daemon::platform::unix::is_root()
+        && config.core_uid.is_some()
+        && !config.persona_uids.is_empty()
+        && root_git_layout_valid(config)
+    {
+        return (TrustMode::UidSeparated, true);
+    }
+    if config.same_uid_execution_enabled {
+        (TrustMode::SameUidOptIn, true)
+    } else {
+        (TrustMode::Observe, false)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn root_git_layout_valid(config: &DaemonConfig) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Some((core_uid, _)) = config.core_uid else {
+        return false;
+    };
+    let git = Path::new(&config.repo_dir).join(".git");
+    let Ok(git_metadata) = fs::symlink_metadata(&git) else {
+        return false;
+    };
+    if !git_metadata.is_dir() || git_metadata.uid() != core_uid {
+        return false;
+    }
+    ["config", "refs", "worktrees", "hooks", "info", "logs"]
+        .iter()
+        .all(|relative| {
+            fs::symlink_metadata(git.join(relative))
+                .is_ok_and(|metadata| metadata.uid() == core_uid && metadata.mode() & 0o022 == 0)
+        })
+}
+
+fn check_database_ownership(config: &DaemonConfig, trust: TrustMode) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    let root_config_requires_core_ownership = thala_daemon::platform::unix::is_root()
+        && config.core_uid.is_some()
+        && !config.persona_uids.is_empty();
+    #[cfg(not(target_os = "linux"))]
+    let root_config_requires_core_ownership = false;
+    if trust != TrustMode::UidSeparated && !root_config_requires_core_ownership {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Some((core_uid, _)) = config.core_uid else {
+            return Err(invalid_data("core_uid is required in UID-separated mode"));
+        };
+        match fs::symlink_metadata(&config.paths.state_db) {
+            Ok(metadata) if !metadata.file_type().is_file() => {
+                Err(permission_denied("state database is not a regular file"))
+            }
+            Ok(metadata) if metadata.uid() != core_uid => Err(permission_denied(
+                "state database owner does not match Core UID",
+            )),
+            Ok(_) => {
+                for suffix in ["-wal", "-shm", "-journal"] {
+                    let path = PathBuf::from(format!("{}{}", config.paths.state_db, suffix));
+                    match fs::symlink_metadata(&path) {
+                        Ok(metadata) if !metadata.file_type().is_file() => {
+                            return Err(permission_denied(
+                                "state database sidecar is not a regular file",
+                            ));
+                        }
+                        Ok(_) => {}
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                Ok(())
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Err(permission_denied(
+                "state database must be initialized by Core before daemon startup",
+            )),
+            Err(error) => Err(error),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = config;
+        Err(permission_denied(
+            "UID-separated mode is unavailable on this platform",
+        ))
+    }
+}
+
+#[cfg(unix)]
+fn ensure_db_sidecar_ownership(config: &DaemonConfig, trust: TrustMode) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    if trust != TrustMode::UidSeparated {
+        return Ok(());
+    }
+    let (uid, gid) = config
+        .core_uid
+        .ok_or_else(|| invalid_data("core_uid is required"))?;
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let path = PathBuf::from(format!("{}{}", config.paths.state_db, suffix));
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if !metadata.file_type().is_file() {
+            return Err(permission_denied(
+                "state database sidecar is not a regular file",
+            ));
+        }
+        if metadata.uid() != uid {
+            thala_daemon::platform::unix::set_owner(&path, uid, gid)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn ensure_db_sidecar_ownership(_config: &DaemonConfig, _trust: TrustMode) -> io::Result<()> {
+    Ok(())
+}
+
+/// Test-only pause (m3-wp10 round 15). While the file named by `THALA_TEST_DAEMON_EPOCH_GATE_PAUSE`
+/// exists, a gate pass that is blocked holds here before it returns, so a test can move a blocked job
+/// to collected before the next pass scans. The pass writes `<path>.entered` when it starts holding.
+/// The hold is bounded so a failing test cannot hang the daemon forever.
+#[cfg(feature = "test-support")]
+fn pause_epoch_gate_before_retry() {
+    let Some(path) = std::env::var_os("THALA_TEST_DAEMON_EPOCH_GATE_PAUSE") else {
+        return;
+    };
+    let path = PathBuf::from(path);
+    let entered = {
+        let mut name = path.clone().into_os_string();
+        name.push(".entered");
+        PathBuf::from(name)
+    };
+    let started = std::time::Instant::now();
+    while path.exists() && started.elapsed() < Duration::from_secs(30) {
+        let _ = fs::write(&entered, b"entered");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn runtime_epoch() -> io::Result<(RuntimeInstanceSource, String)> {
+    #[cfg(feature = "test-support")]
+    if let Some(path) = std::env::var_os("THALA_TEST_RUNTIME_EPOCH_FILE") {
+        let epoch = fs::read_to_string(path)?.trim().to_owned();
+        if epoch.is_empty() {
+            return Err(invalid_data("test runtime epoch file is empty"));
+        }
+        return Ok((RuntimeInstanceSource::Injected, epoch));
+    }
+    runtime_epoch_from(
+        std::env::var_os("THALA_RUNTIME_INSTANCE_ID"),
+        read_boot_epoch,
+    )
+}
+
+fn runtime_epoch_from(
+    injected: Option<OsString>,
+    read_boot_epoch: impl FnOnce() -> io::Result<String>,
+) -> io::Result<(RuntimeInstanceSource, String)> {
+    if let Some(value) = injected {
+        let value = value.to_string_lossy().trim().to_owned();
+        if value.is_empty() {
+            return Err(invalid_input("THALA_RUNTIME_INSTANCE_ID must not be empty"));
+        }
+        return Ok((RuntimeInstanceSource::Injected, value));
+    }
+    let epoch = read_boot_epoch()?.trim().to_owned();
+    if epoch.is_empty() {
+        return Err(invalid_data("boot epoch is empty"));
+    }
+    Ok((RuntimeInstanceSource::BootEpoch, epoch))
+}
+
+fn read_boot_epoch() -> io::Result<String> {
+    #[cfg(target_os = "linux")]
+    let epoch = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
+    #[cfg(windows)]
+    let epoch = thala_daemon::platform::windows_job::read_boot_id()?.to_string();
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let epoch = return Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "boot epoch is unsupported on this platform",
+    ));
+    Ok(epoch)
+}
+
+/// Epoch gate (§6.1.1 step 4, §6.8). Before a new runtime instance is recorded, every launched job of
+/// the previous instance and every Ready job adopted under it must be confirmed absent. Each launched job
+/// is probed in turn, and a confirmed-absent one gets its exit row (`runtime_instance_changed`) at once
+/// (m3-wp7-r13-rulings (b)). A live or unreadable job keeps the gate closed, but the other jobs are still
+/// probed, so a dead job is never held back by another one. The new runtime instance is recorded only
+/// after every launched job has its exit row and no Ready job is unconfirmed. A closed gate writes no new
+/// id, launches nothing, and is retried on the next tick.
+fn old_instance_jobs_exited(
+    config: &DaemonConfig,
+    connection: &rusqlite::Connection,
+    _new_epoch: &str,
+    doctor_entries: &mut Vec<thala_domain::projection::DoctorEntry>,
+) -> io::Result<bool> {
+    use thala_domain::job::{
+        inspect_outcome, InspectOutcome, JobRef, JobState, ProcessTreeRef, RuntimeEnvelope,
+        RuntimeRecord,
+    };
+    let current = load_runtime_instance(connection)
+        .map_err(store_io)?
+        .map(|record| record.runtime_instance_id)
+        .unwrap_or_default();
+    // m3-wp7-r11-rulings (a): before a new runtime instance is written, the Ready rows are reconciled
+    // under the previous instance. A row whose runtime.json names that instance is adopted (table 6-2
+    // #8) instead of being abandoned as unlaunched (#12) once the epoch has changed.
+    #[cfg(unix)]
+    let adoption_tree =
+        thala_daemon::platform::unix::process_tree_port(config.inherited_env.clone());
+    #[cfg(windows)]
+    let adoption_tree =
+        thala_daemon::platform::windows::process_tree_port(config.inherited_env.clone());
+    thala_daemon::launch::rediscover_ready_jobs(
+        config,
+        connection,
+        &current,
+        doctor_entries,
+        &adoption_tree,
+    )?;
+    // m3-wp10 round 15: the set is every launched job with no exit row, whether or not Core has
+    // collected it. Harvest can move a job that was blocked on an earlier pass to `terminal`
+    // (`terminal_collected = 1`) before the next pass. An uncollected-only set would then drop it
+    // and open the gate without its exit row.
+    let jobs = load_launched_jobs_awaiting_exit(connection).map_err(store_io)?;
+    let mut launched_blocked = false;
+    for job in jobs {
+        let envelope = match &job.state {
+            JobState::Launched(envelope) => envelope,
+            JobState::Terminal { collected: true } => match job.last_runtime_envelope.as_ref() {
+                Some(envelope) => envelope,
+                None => {
+                    doctor_entries.push(undetermined_job(
+                        &job.claim,
+                        &job.r#ref,
+                        "collected job has no runtime identity during runtime instance change",
+                    ));
+                    launched_blocked = true;
+                    continue;
+                }
+            },
+            JobState::Ready | JobState::Terminal { collected: false } => continue,
+        };
+        let directory = Path::new(&config.paths.runtime_root)
+            .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+        let stored =
+            thala_daemon::envelope_io::read_json::<RuntimeRecord>(directory.join("runtime.json"))
+                .ok();
+        let runtime = if let Some(runtime) = stored {
+            runtime
+        } else {
+            let Ok(launch) = thala_daemon::envelope_io::read_json::<thala_domain::job::LaunchRecord>(
+                directory.join("launch.json"),
+            ) else {
+                // m3-wp10 round 16: a collected job has no tree to probe without its records. Collection
+                // already confirmed the tree gone (Harvestable, exit row, or liveness Impossible), so the
+                // gate records the exit from the collection state instead of waiting forever.
+                if matches!(job.state, JobState::Terminal { collected: true })
+                    && envelope.runtime_instance_id == current
+                {
+                    doctor_entries.push(undetermined_job(
+                        &job.claim,
+                        &job.r#ref,
+                        "collected job's runtime and launch records are missing; exit recorded from collection state",
+                    ));
+                    thala_daemon::rediscover::record_exit_from_collection(
+                        connection,
+                        &job.r#ref,
+                        &envelope.runtime_instance_id,
+                    )?;
+                    continue;
+                }
+                doctor_entries.push(undetermined_job(
+                    &job.claim,
+                    &job.r#ref,
+                    "launch identity is unavailable during runtime instance change",
+                ));
+                launched_blocked = true;
+                continue;
+            };
+            #[cfg(unix)]
+            let process_tree = ProcessTreeRef::ProcessGroup {
+                pgid: envelope.process_group_id,
+            };
+            #[cfg(windows)]
+            let process_tree = ProcessTreeRef::JobObject {
+                name: thala_daemon::platform::windows::job_object_name(&launch),
+            };
+            RuntimeRecord {
+                format_version: 1,
+                job: job.r#ref.clone(),
+                envelope: RuntimeEnvelope { ..envelope.clone() },
+                resolved_agent_model: job.agent_model.clone(),
+                process_tree,
+                isolation: launch.isolation,
+                launched_unix: 0,
+            }
+        };
+        if runtime.job != job.r#ref
+            || runtime.envelope.nonce != envelope.nonce
+            || runtime.envelope.runtime_instance_id != envelope.runtime_instance_id
+        {
+            doctor_entries.push(undetermined_job(
+                &job.claim,
+                &job.r#ref,
+                "runtime identity does not match the launched job during instance change",
+            ));
+            launched_blocked = true;
+            continue;
+        }
+        if runtime.envelope.runtime_instance_id == current {
+            #[cfg(unix)]
+            let process_facts =
+                thala_daemon::platform::unix::process_tree_port(config.inherited_env.clone())
+                    .probe(&runtime);
+            #[cfg(windows)]
+            let process_facts =
+                thala_daemon::platform::windows::process_tree_port(config.inherited_env.clone())
+                    .probe(&runtime);
+            match inspect_outcome(&process_facts) {
+                InspectOutcome::Exited | InspectOutcome::ForeignProcess => {
+                    // m3-wp7-r13-rulings (b): a confirmed-absent tree is recorded at once. The caller records
+                    // the new instance only when this function returns true, after every row is written.
+                    thala_daemon::rediscover::record_confirmed_exit(
+                        connection,
+                        &job.r#ref,
+                        &runtime,
+                        InspectOutcome::Exited,
+                        "runtime_instance_changed",
+                    )
+                    .map_err(store_io)?;
+                }
+                InspectOutcome::Alive | InspectOutcome::Unreadable => {
+                    doctor_entries.push(undetermined_job(
+                        &job.claim,
+                        &job.r#ref,
+                        "previous runtime instance has an unconfirmed process tree",
+                    ));
+                    launched_blocked = true;
+                }
+            }
+        }
+    }
+    if launched_blocked {
+        #[cfg(feature = "test-support")]
+        pause_epoch_gate_before_retry();
+        return Ok(false);
+    }
+
+    // Ready jobs can own a process too when the daemon crashed after spawn but
+    // before recording the Launched transition. Include those launch windows
+    // in the same epoch gate rather than switching under an uncollected tree.
+    let ready_jobs = {
+        let mut statement = connection
+            .prepare(
+                "SELECT job_id, attempt, claim_id, launch_pending_seq IS NOT NULL
+             FROM jobs WHERE state = 'ready' ORDER BY job_id, attempt",
+            )
+            .map_err(store_io)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, u32>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, bool>(3)?,
+                ))
+            })
+            .map_err(store_io)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(store_io)?
+    };
+    for (job, attempt, claim, launch_pending) in ready_jobs {
+        let job_ref = JobRef {
+            job: thala_domain::ids::JobId::from(job),
+            attempt,
+        };
+        let claim = thala_domain::ids::ClaimId::from(claim);
+        let directory = Path::new(&config.paths.runtime_root)
+            .join(format!("job-{}@{}", job_ref.job, job_ref.attempt));
+        if !launch_pending && !directory.exists() {
+            continue;
+        }
+        let launch = thala_daemon::envelope_io::read_json::<thala_domain::job::LaunchRecord>(
+            directory.join("launch.json"),
+        )
+        .ok();
+        let runtime =
+            thala_daemon::envelope_io::read_json::<RuntimeRecord>(directory.join("runtime.json"))
+                .ok();
+        let outcome = if let Some(runtime) = runtime.as_ref() {
+            if runtime.job != job_ref {
+                None
+            } else {
+                #[cfg(unix)]
+                let facts =
+                    thala_daemon::platform::unix::process_tree_port(config.inherited_env.clone())
+                        .probe(runtime);
+                #[cfg(windows)]
+                let facts = thala_daemon::platform::windows::process_tree_port(
+                    config.inherited_env.clone(),
+                )
+                .probe(runtime);
+                Some(inspect_outcome(&facts))
+            }
+        } else if let Some(launch) = launch.as_ref().filter(|launch| launch.job == job_ref) {
+            #[cfg(unix)]
+            let process_tree =
+                thala_daemon::platform::unix::process_tree_port(config.inherited_env.clone());
+            #[cfg(windows)]
+            let process_tree =
+                thala_daemon::platform::windows::process_tree_port(config.inherited_env.clone());
+            process_tree
+                .nonce_process_exists(&launch.nonce, launch)
+                .map(|exists| {
+                    if exists {
+                        InspectOutcome::Alive
+                    } else {
+                        InspectOutcome::Exited
+                    }
+                })
+        } else {
+            None
+        };
+        match outcome {
+            Some(InspectOutcome::Exited | InspectOutcome::ForeignProcess) => {}
+            Some(InspectOutcome::Alive) | Some(InspectOutcome::Unreadable) | None => {
+                doctor_entries.push(undetermined_job(
+                    &claim,
+                    &job_ref,
+                    "Ready launch process is unconfirmed during runtime instance change",
+                ));
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn undetermined_job(
+    claim: &thala_domain::ids::ClaimId,
+    job: &thala_domain::job::JobRef,
+    detail: &str,
+) -> thala_domain::projection::DoctorEntry {
+    thala_domain::projection::DoctorEntry {
+        kind: thala_domain::projection::DoctorKind::JobUndetermined,
+        claim: Some(claim.clone()),
+        job: Some(job.clone()),
+        detail: detail.to_owned(),
+    }
+}
+
+/// The job reference named by a runtime directory `job-<job id>@<attempt>`.
+fn runtime_directory_job(name: &str) -> Option<thala_domain::job::JobRef> {
+    let (job, attempt) = name.strip_prefix("job-")?.rsplit_once('@')?;
+    Some(thala_domain::job::JobRef {
+        job: thala_domain::ids::JobId::from(job.to_owned()),
+        attempt: attempt.parse().ok()?,
+    })
+}
+
+fn orphan_runtime_entry(
+    job: &thala_domain::job::JobRef,
+    detail: &str,
+) -> thala_domain::projection::DoctorEntry {
+    thala_domain::projection::DoctorEntry {
+        kind: thala_domain::projection::DoctorKind::JobUndetermined,
+        claim: None,
+        job: Some(job.clone()),
+        detail: detail.to_owned(),
+    }
+}
+
+/// Runtime directories named `job-<id>@<attempt>` that have no jobs row (§6.1.1 step 5; table 6-2 #2
+/// and #3). A live or unreadable process tree named by runtime.json keeps the directory for Doctor:
+/// nothing is killed or moved. Without runtime.json, launch.json names the nonce to scan
+/// (m3-wp7-r13-rulings (a)): a live or unreadable scan keeps the directory, and a confirmed-absent one
+/// moves it. A directory with neither file never spawned a wrapper, so it is moved. Neither case writes
+/// SQLite. Runs at startup and on every tick.
+/// `isolated` keeps the entries of directories moved during this daemon's life, because the doctor
+/// snapshot is rewritten on every tick and a moved directory is no longer found by the scan.
+fn rediscover_orphan_runtime_directories(
+    config: &DaemonConfig,
+    connection: &rusqlite::Connection,
+    isolated: &mut Vec<thala_domain::projection::DoctorEntry>,
+    doctor_entries: &mut Vec<thala_domain::projection::DoctorEntry>,
+) -> io::Result<()> {
+    use thala_domain::job::{InspectOutcome, RuntimeRecord};
+
+    let entries = match fs::read_dir(&config.paths.runtime_root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            doctor_entries.extend(isolated.iter().cloned());
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
+    #[cfg(unix)]
+    let process_tree =
+        thala_daemon::platform::unix::process_tree_port(config.inherited_env.clone());
+    #[cfg(windows)]
+    let process_tree =
+        thala_daemon::platform::windows::process_tree_port(config.inherited_env.clone());
+    for entry in entries {
+        let entry = entry?;
+        let Some(job) = entry.file_name().to_str().and_then(runtime_directory_job) else {
+            continue;
+        };
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let has_row: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM jobs WHERE job_id = ?1 AND attempt = ?2)",
+                rusqlite::params![job.job.as_ref(), job.attempt],
+                |row| row.get(0),
+            )
+            .map_err(store_io)?;
+        if has_row {
+            continue;
+        }
+        let directory = entry.path();
+        let verdict = match thala_daemon::envelope_io::read_json::<RuntimeRecord>(
+            directory.join("runtime.json"),
+        ) {
+            Ok(runtime) if runtime.job != job => Err("runtime.json names another job"),
+            Ok(runtime) => {
+                match thala_daemon::rediscover::inspect_runtime(&process_tree, &runtime) {
+                    InspectOutcome::Exited | InspectOutcome::ForeignProcess => Ok(()),
+                    InspectOutcome::Alive => Err("runtime.json names a live process tree"),
+                    InspectOutcome::Unreadable => Err("runtime.json process tree is unreadable"),
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                orphan_launch_verdict(&process_tree, &job, &directory)
+            }
+            Err(_) => Err("runtime.json is unreadable"),
+        };
+        match verdict {
+            Ok(()) => {
+                match thala_daemon::launch::isolate_orphan_runtime_directory(
+                    config, &job, &directory,
+                ) {
+                    Ok(()) => {
+                        eprintln!(
+                            "{} warn orphan runtime directory isolated {}@{}",
+                            unix_now(),
+                            job.job,
+                            job.attempt
+                        );
+                        isolated.push(orphan_runtime_entry(
+                            &job,
+                            "runtime directory without a jobs row was isolated after its process tree was confirmed absent",
+                        ));
+                    }
+                    Err(error) => doctor_entries.push(orphan_runtime_entry(
+                        &job,
+                        &format!(
+                            "runtime directory without a jobs row could not be isolated: {error}"
+                        ),
+                    )),
+                }
+            }
+            Err(reason) => doctor_entries.push(orphan_runtime_entry(
+                &job,
+                &format!("runtime directory without a jobs row is kept: {reason}"),
+            )),
+        }
+    }
+    doctor_entries.extend(isolated.iter().cloned());
+    Ok(())
+}
+
+/// m3-wp7-r13-rulings (a): without runtime.json, the directory is judged by launch.json, which is written
+/// before the wrapper is spawned, so its nonce names the wrapper to scan for. Only a confirmed absence
+/// lets the directory move. A live match or an unreadable scan keeps it for Doctor, and nothing is killed.
+/// Without launch.json the directory never spawned a wrapper.
+fn orphan_launch_verdict(
+    process_tree: &dyn ProcessTreePort,
+    job: &thala_domain::job::JobRef,
+    directory: &Path,
+) -> Result<(), &'static str> {
+    let launch = match thala_daemon::envelope_io::read_json::<thala_domain::job::LaunchRecord>(
+        directory.join("launch.json"),
+    ) {
+        Ok(launch) => launch,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err("launch.json is unreadable"),
+    };
+    if launch.job != *job {
+        return Err("launch.json names another job");
+    }
+    match process_tree.nonce_process_exists(&launch.nonce, &launch) {
+        Some(false) => Ok(()),
+        Some(true) => Err("launch.json nonce matches a live wrapper process"),
+        None => Err("launch.json nonce scan is unreadable"),
+    }
+}
+
+fn rediscover_uncollected_jobs(
+    config: &DaemonConfig,
+    connection: &rusqlite::Connection,
+    current_instance: &str,
+    epoch_gate_closed: bool,
+    doctor_entries: &mut Vec<thala_domain::projection::DoctorEntry>,
+) -> io::Result<()> {
+    use rusqlite::OptionalExtension;
+    use thala_domain::decision::DecisionOrigin;
+    use thala_domain::ids::NonEmptyString;
+    use thala_domain::job::{
+        rediscover_decision, CancelIntent, CancelReason, JobState, JobStateKind, ProcessTreeRef,
+        RediscoverFacts, RediscoverOutcome, RuntimeEnvelope, RuntimeRecord, TerminalRecord,
+    };
+
+    // m3-wp12b-r6-rulings (b): a collected job (`terminal`, `terminal_collected = 1`) gets the same exit
+    // record as an uncollected one, whichever of Core and the daemon comes first. Only its runtime.json
+    // is trusted; the launch.json fallback, cancellation, and doctor entries apply to uncollected rows.
+    let jobs = load_launched_jobs_without_exit(connection).map_err(store_io)?;
+    for job in jobs {
+        let collected = matches!(job.state, JobState::Terminal { collected: true });
+        let envelope = match &job.state {
+            JobState::Launched(envelope) => envelope,
+            JobState::Terminal { collected: true } => match job.last_runtime_envelope.as_ref() {
+                Some(envelope) => envelope,
+                None => continue,
+            },
+            JobState::Ready | JobState::Terminal { collected: false } => continue,
+        };
+        let runtime_dir = Path::new(&config.paths.runtime_root)
+            .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+        let launch_path = runtime_dir.join("launch.json");
+        let launch =
+            thala_daemon::envelope_io::read_json::<thala_domain::job::LaunchRecord>(&launch_path)
+                .ok();
+        let runtime_path = runtime_dir.join("runtime.json");
+        let runtime = thala_daemon::envelope_io::read_json::<RuntimeRecord>(&runtime_path)
+            .ok()
+            .filter(|record| {
+                record.job == job.r#ref
+                    && record.envelope == *envelope
+                    && record.resolved_agent_model == job.agent_model
+                    && launch.as_ref().map_or(true, |launch| {
+                        thala_daemon::launch::validate_runtime_identity(launch, record).is_ok()
+                    })
+            })
+            .or_else(|| {
+                if collected {
+                    return None;
+                }
+                let launch = launch.as_ref()?;
+                if launch.job != job.r#ref
+                    || launch.nonce != envelope.nonce
+                    || launch.runtime_instance_id != envelope.runtime_instance_id
+                {
+                    return None;
+                }
+                #[cfg(unix)]
+                let process_tree = ProcessTreeRef::ProcessGroup {
+                    pgid: envelope.process_group_id,
+                };
+                #[cfg(windows)]
+                let process_tree = ProcessTreeRef::JobObject {
+                    name: thala_daemon::platform::windows::job_object_name(launch),
+                };
+                Some(RuntimeRecord {
+                    format_version: 1,
+                    job: job.r#ref.clone(),
+                    envelope: RuntimeEnvelope { ..envelope.clone() },
+                    resolved_agent_model: job.agent_model.clone(),
+                    process_tree,
+                    isolation: launch.isolation,
+                    launched_unix: 0,
+                })
+            });
+        if collected && runtime.is_none() {
+            // runtime.json is gone or does not match the job: there is no tree to probe, so the row is skipped.
+            continue;
+        }
+        let inspect = runtime.as_ref().map(|record| {
+            #[cfg(unix)]
+            let process_tree =
+                thala_daemon::platform::unix::process_tree_port(config.inherited_env.clone());
+            #[cfg(windows)]
+            let process_tree =
+                thala_daemon::platform::windows::process_tree_port(config.inherited_env.clone());
+            thala_daemon::rediscover::inspect_runtime(&process_tree, record)
+        });
+
+        let cancel_path = runtime_dir.join("cancel.json");
+        let cancel_request = if collected {
+            None
+        } else {
+            connection
+                .query_row(
+                    "SELECT reason_kind, detail, origin FROM job_cancel_requests
+                     WHERE job_id = ?1 AND attempt = ?2",
+                    rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(store_io)?
+        };
+        if let Some((reason, detail, origin)) = cancel_request {
+            let reason = serde_json::from_value::<CancelReason>(serde_json::Value::String(reason))
+                .map_err(|error| invalid_data(error.to_string()))?;
+            let origin =
+                serde_json::from_value::<DecisionOrigin>(serde_json::Value::String(origin))
+                    .map_err(|error| invalid_data(error.to_string()))?;
+            let intent = CancelIntent {
+                job: job.r#ref.clone(),
+                reason,
+                detail: NonEmptyString::new(&detail)
+                    .map_err(|error| invalid_data(error.to_string()))?,
+                origin,
+            };
+            #[cfg(unix)]
+            let process_tree =
+                thala_daemon::platform::unix::process_tree_port(config.inherited_env.clone());
+            #[cfg(windows)]
+            let process_tree =
+                thala_daemon::platform::windows::process_tree_port(config.inherited_env.clone());
+            let cancel_result = if let Some(record) = &runtime {
+                let table = config.harness_tables.iter().find(|table| {
+                    harness_name(table.harness) == record.resolved_agent_model.harness
+                });
+                let fake_harness = launch.as_ref().is_some_and(|launch| {
+                    launch
+                        .env
+                        .get("THALA_FAKE_AS")
+                        .is_some_and(|value| value == &record.resolved_agent_model.harness)
+                });
+                thala_daemon::cancel::cancel_process_tree(
+                    &runtime_dir,
+                    record,
+                    &intent,
+                    table,
+                    fake_harness,
+                    &process_tree,
+                    config.kill_grace_secs,
+                )
+                .map(|_| ())
+            } else if let Some(launch) = &launch {
+                thala_daemon::cancel::cancel_unlaunched_by_nonce(
+                    &runtime_dir,
+                    launch,
+                    &intent,
+                    &process_tree,
+                    config.kill_grace_secs,
+                )
+            } else {
+                Err(thala_daemon::platform::LaunchError::Platform(
+                    "durable cancel request has no launch identity".to_owned(),
+                ))
+            };
+            if let Err(error) = cancel_result {
+                eprintln!("{} warn job cancel remains pending: {error}", unix_now());
+            }
+        }
+
+        let terminal_path = runtime_dir.join("terminal.json");
+        let terminal_present = terminal_path.exists();
+        let terminal_parseable =
+            thala_daemon::envelope_io::read_json::<TerminalRecord>(&terminal_path)
+                .ok()
+                .is_some_and(|terminal| {
+                    terminal.job == job.r#ref
+                        && terminal.runtime_instance_id == envelope.runtime_instance_id
+                        && runtime
+                            .as_ref()
+                            .is_some_and(|record| terminal.nonce == record.envelope.nonce)
+                });
+        // A collected job is decided as launched: the process-tree decision does not depend on whether
+        // Core has harvested it (`rediscover_decision` returns NoAction for `Terminal`).
+        let facts = RediscoverFacts {
+            job: job.r#ref.clone(),
+            sqlite_state: Some(JobStateKind::Launched),
+            runtime_dir_present: runtime_dir.is_dir(),
+            launch_present: launch_path.is_file(),
+            runtime,
+            sqlite_envelope: Some(envelope.clone()),
+            terminal_present,
+            terminal_parseable,
+            inspect,
+            nonce_process_found: None,
+            current_runtime_instance_id: current_instance.to_owned(),
+            cancel_requested: cancel_path.is_file(),
+        };
+        let outcome = rediscover_decision(&facts);
+        if outcome == RediscoverOutcome::KeepForDoctor && !collected {
+            eprintln!(
+                "{} warn JobUndetermined {}@{}",
+                unix_now(),
+                job.r#ref.job,
+                job.r#ref.attempt
+            );
+        }
+        // For a collected job only a confirmed exit is written; any other outcome is retried silently.
+        let writes_exit = matches!(
+            outcome,
+            RediscoverOutcome::Harvestable
+                | RediscoverOutcome::ExitedWithoutTerminal
+                | RediscoverOutcome::ConfirmedAbsent
+        );
+        // m3-wp7-r12-rulings (d): while the epoch gate is closed, a dead launch of the current (previous)
+        // instance is left to the gate, which records it as runtime_instance_changed. Recording
+        // tree_exited here would fix the reason first, and the gate's row would never take effect.
+        let same_instance_runtime = facts
+            .runtime
+            .as_ref()
+            .is_some_and(|record| record.envelope.runtime_instance_id == current_instance);
+        let defer_exit_record = epoch_gate_closed
+            && same_instance_runtime
+            && matches!(
+                outcome,
+                RediscoverOutcome::Harvestable | RediscoverOutcome::ExitedWithoutTerminal
+            );
+        if !defer_exit_record && (writes_exit || !collected) {
+            thala_daemon::rediscover::record_outcome(
+                connection,
+                &job.claim,
+                &job.r#ref,
+                facts.runtime.as_ref(),
+                outcome.clone(),
+                facts.inspect,
+                current_instance,
+                doctor_entries,
+            )
+            .map_err(store_io)?;
+        }
+        match outcome {
+            RediscoverOutcome::Reattach => {}
+            RediscoverOutcome::Adopt(_) | RediscoverOutcome::AbandonUnlaunched => {
+                // A launched SQLite row cannot be adopted as a Ready job or abandoned.
+                eprintln!(
+                    "{} warn invalid rediscovery state {}@{}",
+                    unix_now(),
+                    job.r#ref.job,
+                    job.r#ref.attempt
+                );
+            }
+            RediscoverOutcome::Harvestable
+            | RediscoverOutcome::ExitedWithoutTerminal
+            | RediscoverOutcome::ConfirmedAbsent
+            | RediscoverOutcome::KeepForDoctor => {}
+            RediscoverOutcome::NoAction => {}
+        }
+    }
+    Ok(())
+}
+
+fn drain_discovery(
+    receivers: &mut Vec<std::sync::mpsc::Receiver<thala_domain::agent::DiscoveryRecord>>,
+    pending: &mut BTreeSet<thala_domain::agent::HarnessKind>,
+    records: &mut BTreeMap<thala_domain::agent::HarnessKind, thala_domain::agent::DiscoveryRecord>,
+    connection: &rusqlite::Connection,
+) -> io::Result<()> {
+    let mut index = 0;
+    while index < receivers.len() {
+        match receivers[index].try_recv() {
+            Ok(record) => {
+                pending.remove(&record.harness);
+                records.insert(record.harness, record);
+                persist_discovery(records, connection)?;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => index += 1,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                receivers.swap_remove(index);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn persist_discovery(
+    records: &BTreeMap<thala_domain::agent::HarnessKind, thala_domain::agent::DiscoveryRecord>,
+    connection: &rusqlite::Connection,
+) -> io::Result<()> {
+    use thala_domain::agent::{DiscoveryRecord, LoginState};
+    use thala_domain::authorization::AgentModel;
+    use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
+
+    let discovered = records.values().cloned().collect::<Vec<DiscoveryRecord>>();
+    let available = discovered
+        .iter()
+        .filter(|record| record.cli_present && record.login != LoginState::LoggedOut)
+        .flat_map(|record| {
+            record.available_models.iter().map(|model| AgentModel {
+                harness: harness_name(record.harness).to_owned(),
+                model: model.clone(),
+            })
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    thala_store::write::insert_snapshot_if_changed(
+        connection,
+        SnapshotKind::AgentCapability,
+        SnapshotBody::AgentCapability {
+            available,
+            discovered,
+        },
+        unix_now(),
+    )
+    .map_err(store_io)?;
+    Ok(())
+}
+
+fn reap_wrapper_children(children: &mut Vec<std::process::Child>) -> io::Result<()> {
+    let mut index = 0;
+    while index < children.len() {
+        if children[index].try_wait()?.is_some() {
+            let mut child = children.swap_remove(index);
+            child.wait()?;
+        } else {
+            index += 1;
+        }
+    }
+    Ok(())
+}
+
+fn harness_name(harness: thala_domain::agent::HarnessKind) -> &'static str {
+    match harness {
+        thala_domain::agent::HarnessKind::Codex => "codex",
+        thala_domain::agent::HarnessKind::Claude => "claude",
+        thala_domain::agent::HarnessKind::Agy => "agy",
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CoreLockObservation {
+    Available,
+    HeldIdentified {
+        pid: u32,
+        process_start_time: u64,
+        alive: bool,
+    },
+    HeldUnidentified,
+}
+
+fn should_log_core_lock_transition(
+    previous: &mut Option<CoreLockObservation>,
+    current: CoreLockObservation,
+) -> bool {
+    let changed = *previous != Some(current);
+    let was_locked =
+        previous.is_some_and(|observation| observation != CoreLockObservation::Available);
+    let is_locked = current != CoreLockObservation::Available;
+    *previous = Some(current);
+    changed && (was_locked || is_locked)
+}
+
+fn note_core_lock_available(previous: &mut Option<CoreLockObservation>) {
+    if should_log_core_lock_transition(previous, CoreLockObservation::Available) {
+        eprintln!(
+            "{} info Core lock released; supervision resumes",
+            unix_now()
+        );
+    }
+}
+
+fn ensure_core(
+    config: &DaemonConfig,
+    config_path: &Path,
+    trust: TrustMode,
+    instance: &str,
+    observation: &mut Option<CoreLockObservation>,
+) -> io::Result<Option<std::process::Child>> {
+    let core_lock = open_core_lock_file(config, trust)?;
+    if !try_lock(&core_lock)? {
+        log_locked_core_identity(config, observation);
+        // The OS lock is authoritative. An absent or invalid runtime identity
+        // leaves the live Core unidentified; never start a second one.
+        return Ok(None);
+    }
+    note_core_lock_available(observation);
+    drop(core_lock);
+    spawn_core(config, config_path, trust, instance).map(Some)
+}
+
+fn reconcile_core_identity(
+    config: &DaemonConfig,
+    trust: TrustMode,
+    observation: &mut Option<CoreLockObservation>,
+) -> io::Result<()> {
+    let probe = open_core_lock_file(config, trust)?;
+    if try_lock(&probe)? {
+        note_core_lock_available(observation);
+        return Ok(());
+    }
+    log_locked_core_identity(config, observation);
+    Ok(())
+}
+
+fn log_locked_core_identity(config: &DaemonConfig, observation: &mut Option<CoreLockObservation>) {
+    let runtime_path = Path::new(&config.paths.state_dir).join("core-runtime.json");
+    match read_process_identity(&runtime_path) {
+        Ok(identity) if process_identity_alive(&identity) => {
+            let current = CoreLockObservation::HeldIdentified {
+                pid: identity.pid,
+                process_start_time: identity.process_start_time,
+                alive: true,
+            };
+            if should_log_core_lock_transition(observation, current) {
+                eprintln!(
+                    "{} info Core lock held by pid={} start_time={}",
+                    unix_now(),
+                    identity.pid,
+                    identity.process_start_time
+                );
+            }
+        }
+        Ok(identity) => {
+            let current = CoreLockObservation::HeldIdentified {
+                pid: identity.pid,
+                process_start_time: identity.process_start_time,
+                alive: false,
+            };
+            if should_log_core_lock_transition(observation, current) {
+                eprintln!(
+                    "{} warn Core lock held but runtime identity is not live (pid={}, start_time={}); retrying",
+                    unix_now(), identity.pid, identity.process_start_time
+                );
+            }
+        }
+        Err(error) => {
+            if should_log_core_lock_transition(observation, CoreLockObservation::HeldUnidentified) {
+                eprintln!(
+                    "{} warn Core lock held but runtime identity is unavailable at {}: {error}; retrying",
+                    unix_now(), runtime_path.display()
+                );
+            }
+        }
+    }
+}
+
+fn monitor_endpoint_for_windows(state_dir: &str) -> String {
+    let digest = Digest::of(&state_dir).to_string();
+    format!(r"\\.\pipe\thala-monitor-{}", &digest[..8])
+}
+
+fn normalize_monitor_endpoint(state_dir: &str, configured: &str, windows: bool) -> String {
+    if !windows {
+        return configured.to_owned();
+    }
+    if configured.starts_with("\\\\.\\pipe\\") {
+        configured.to_owned()
+    } else {
+        monitor_endpoint_for_windows(state_dir)
+    }
+}
+
+fn read_process_identity(path: &Path) -> io::Result<ProcessIdentity> {
+    let bytes = thala_daemon::envelope_io::read_runtime_document(path)?;
+    serde_json::from_slice(&bytes).map_err(|error| invalid_data(error.to_string()))
+}
+
+fn spawn_core(
+    config: &DaemonConfig,
+    config_path: &Path,
+    trust: TrustMode,
+    instance: &str,
+) -> io::Result<std::process::Child> {
+    let current = std::env::current_exe()?;
+    let production_core = current.with_file_name(if cfg!(windows) {
+        "thala-core.exe"
+    } else {
+        "thala-core"
+    });
+    #[cfg(feature = "test-support")]
+    let test_core = std::env::var_os("THALA_TEST_CORE_STUB_EXECUTABLE").map(PathBuf::from);
+    #[cfg(not(feature = "test-support"))]
+    let test_core: Option<PathBuf> = None;
+    let mut command = Command::new(test_core.as_ref().unwrap_or(&production_core));
+    command.env_clear();
+    if test_core.is_some() {
+        command.args(["--exact", "c8_core_lock_stub_process_child", "--nocapture"]);
+        let core_lock_path = Path::new(&config.paths.state_dir).join("core.lock");
+        command.env("THALA_TEST_CORE_LOCK_PATH", core_lock_path);
+        command.env(
+            "THALA_TEST_CORE_RUNTIME_PATH",
+            Path::new(&config.paths.state_dir).join("core-runtime.json"),
+        );
+        command.env("THALA_TEST_CORE_RUNTIME_INSTANCE", instance);
+        #[cfg(feature = "test-support")]
+        for key in [
+            "THALA_TEST_CORE_STUB_STOP_PATH",
+            "THALA_TEST_CORE_STUB_SPAWN_COUNT_PATH",
+        ] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+    } else {
+        command.args([
+            "--config",
+            &config_path.to_string_lossy(),
+            "--isolation",
+            trust.argument(),
+            "--runtime-instance",
+            instance,
+        ]);
+    }
+    for (key, value) in &config.inherited_env {
+        command.env(key, value);
+    }
+    command.env("THALA_CONFIG", config_path);
+    #[cfg(unix)]
+    if trust == TrustMode::UidSeparated {
+        use std::os::unix::process::CommandExt;
+        let (uid, gid) = config
+            .core_uid
+            .ok_or_else(|| invalid_data("core_uid is required"))?;
+        command.uid(uid).gid(gid);
+    }
+    // A core-stop flag left by an earlier Core generation would make the new Core exit right after it
+    // publishes its identity (Windows stop protocol), so the daemon clears it before every spawn.
+    if thala_daemon::core_loop::clear_stale_stop_flag(&config.paths.state_dir)? {
+        eprintln!(
+            "{} info removed stale core-stop flag before spawning Core",
+            unix_now()
+        );
+    }
+    // The real Core publishes core-runtime.json itself after it takes core.lock; the daemon only
+    // reads that identity (m3-wp10-int-rulings (b)). Test Core stubs publish their own file too.
+    command.spawn()
+}
+
+fn wait_for_monitor(
+    endpoint: &str,
+    monitor: &mut Option<thread::JoinHandle<io::Result<()>>>,
+) -> io::Result<()> {
+    let request = MonitorRequest {
+        protocol: MonitorProtocolVersion(1),
+        query: MonitorQuery::RuntimeStatus,
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(MonitorReply::RuntimeStatus(_)) =
+            thala_daemon::monitor::client::request(endpoint, &request)
+        {
+            return Ok(());
+        }
+        if monitor
+            .as_ref()
+            .is_some_and(thread::JoinHandle::is_finished)
+        {
+            let monitor = monitor.take().expect("finished monitor handle is present");
+            let server = monitor
+                .join()
+                .map_err(|_| io::Error::other(format!("monitor thread panicked at {endpoint}")))?;
+            return match server {
+                Err(error) => Err(io::Error::new(
+                    error.kind(),
+                    format!("monitor endpoint {endpoint}: {error}"),
+                )),
+                Ok(()) => Err(io::Error::other(format!(
+                    "monitor endpoint {endpoint}: server exited before becoming ready"
+                ))),
+            };
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("monitor endpoint {endpoint} did not become ready"),
+            ));
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(unix)]
+fn process_start_time(pid: u32) -> io::Result<u64> {
+    thala_daemon::platform::process_start_time(pid)
+}
+
+#[cfg(windows)]
+fn process_start_time(pid: u32) -> io::Result<u64> {
+    thala_daemon::platform::process_start_time(pid)
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn arm_crash_point_from_environment() -> io::Result<()> {
+    let configured =
+        std::env::var("THALA_CRASH_POINT").or_else(|_| std::env::var("THALA_TEST_CRASH_AT"));
+    let Ok(configured) = configured else {
+        thala_daemon::crash_point::arm(None);
+        return Ok(());
+    };
+    let name = serde_json::from_str::<String>(&configured).unwrap_or(configured);
+    let point =
+        parse_crash_point(&name).ok_or_else(|| invalid_input("unknown THALA_CRASH_POINT value"))?;
+    thala_daemon::crash_point::arm(Some(point));
+    Ok(())
+}
+
+#[cfg(feature = "test-support")]
+fn arm_pause_from_environment() -> io::Result<()> {
+    let Some(name) = std::env::var_os("THALA_TEST_PAUSE_AT") else {
+        return Ok(());
+    };
+    let point = serde_json::from_value::<thala_daemon::crash_point::CrashPoint>(
+        serde_json::Value::String(name.to_string_lossy().into_owned()),
+    )
+    .map_err(|_| invalid_input("unknown THALA_TEST_PAUSE_AT value"))?;
+    let directory = std::env::var_os("THALA_TEST_PAUSE_DIR").ok_or_else(|| {
+        invalid_input("THALA_TEST_PAUSE_DIR is required with THALA_TEST_PAUSE_AT")
+    })?;
+    thala_daemon::crash_point::arm_pause(point, PathBuf::from(directory));
+    Ok(())
+}
+
+fn parse_crash_point(name: &str) -> Option<thala_daemon::crash_point::CrashPoint> {
+    use thala_daemon::crash_point::CrashPoint as C;
+    Some(match name {
+        "launch_after_runtime_dir_created" => C::LaunchAfterRuntimeDirCreated,
+        "launch_after_job_home_created" => C::LaunchAfterJobHomeCreated,
+        "launch_after_skills_materialized" => C::LaunchAfterSkillsMaterialized,
+        "launch_after_launch_pending_recorded" => C::LaunchAfterLaunchPendingRecorded,
+        "worktree_after_intent" => C::WorktreeAfterIntent,
+        "worktree_after_add" => C::WorktreeAfterAdd,
+        "launch_after_launch_json" => C::LaunchAfterLaunchJson,
+        "launch_after_spawn" => C::LaunchAfterSpawn,
+        "wrapper_runtime_tmp_written" => C::WrapperRuntimeTmpWritten,
+        "wrapper_after_runtime_json" => C::WrapperAfterRuntimeJson,
+        "launch_after_runtime_observed_before_sqlite" => C::LaunchAfterRuntimeObservedBeforeSqlite,
+        "wrapper_terminal_tmp_written" => C::WrapperTerminalTmpWritten,
+        "launch_after_sqlite_launch" => C::LaunchAfterSqliteLaunch,
+        "core_harvest_before_commit" => C::CoreHarvestBeforeCommit,
+        "git_after_ref_update_before_result" => C::GitAfterRefUpdateBeforeResult,
+        "core_candidate_accepted_before_ref_intent" => C::CoreCandidateAcceptedBeforeRefIntent,
+        "worktree_after_ref_persisted_before_deleted" => C::WorktreeAfterRefPersistedBeforeDeleted,
+        "worktree_after_deleted_before_remove" => C::WorktreeAfterDeletedBeforeRemove,
+        "core_dispatch_after_commit" => C::CoreDispatchAfterCommit,
+        _ => return None,
+    })
+}
+fn invalid_input(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message.into())
+}
+fn invalid_data(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+fn permission_denied(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, message.into())
+}
+fn store_io(error: impl std::fmt::Display) -> io::Error {
+    io::Error::other(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        acquire_daemon_lock, monitor_endpoint_for_windows, normalize_monitor_endpoint,
+        open_lock_file, parse_crash_point, runtime_epoch_from, should_log_core_lock_transition,
+        try_lock, write_daemon_ready, CoreLockObservation, DaemonDeadlines, DaemonReady,
+    };
+    use std::ffi::OsString;
+    use std::fs;
+    use thala_daemon::crash_point::CrashPoint;
+    use thala_domain::digest::Digest;
+    use thala_domain::job::{runtime_instance_for, JobIsolation, RuntimeInstanceSource};
+
+    #[test]
+    fn monitor_endpoint_uses_state_directory_digest_prefix() {
+        let state_dir = r"C:\thala\state";
+        let digest = Digest::of(&state_dir).to_string();
+        assert_eq!(
+            monitor_endpoint_for_windows(state_dir),
+            format!(r"\\.\pipe\thala-monitor-{}", &digest[..8])
+        );
+        assert_eq!(
+            normalize_monitor_endpoint(state_dir, r"C:\thala\state\monitor.sock", true),
+            monitor_endpoint_for_windows(state_dir)
+        );
+        assert_eq!(
+            normalize_monitor_endpoint(state_dir, r"\\.\pipe\custom-monitor", true),
+            r"\\.\pipe\custom-monitor"
+        );
+        assert_eq!(
+            normalize_monitor_endpoint(state_dir, r"C:\thala\state\monitor.sock", false),
+            r"C:\thala\state\monitor.sock"
+        );
+    }
+
+    #[test]
+    fn core_lock_diagnostic_logs_only_observation_changes() {
+        let mut previous = None;
+        let first = CoreLockObservation::HeldIdentified {
+            pid: 41,
+            process_start_time: 92,
+            alive: true,
+        };
+        assert!(should_log_core_lock_transition(&mut previous, first));
+        assert!(!should_log_core_lock_transition(&mut previous, first));
+        assert!(should_log_core_lock_transition(
+            &mut previous,
+            CoreLockObservation::HeldIdentified {
+                pid: 42,
+                process_start_time: 93,
+                alive: true,
+            }
+        ));
+        assert!(should_log_core_lock_transition(
+            &mut previous,
+            CoreLockObservation::Available
+        ));
+        assert!(!should_log_core_lock_transition(
+            &mut previous,
+            CoreLockObservation::Available
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn core_lock_symlink_is_refused_and_its_target_keeps_owner_and_mode() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let state = tempfile::tempdir().unwrap();
+        let target = state.path().join("other-file");
+        fs::write(&target, b"not the lock").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+        let before = fs::metadata(&target).unwrap();
+        let core_lock = state.path().join("core.lock");
+        std::os::unix::fs::symlink(&target, &core_lock).unwrap();
+
+        // The owner is the test's own, so the owner change that would follow the link succeeds without root.
+        let error = super::open_core_lock_at(&core_lock, Some((before.uid(), before.gid())))
+            .expect_err("a symlinked core.lock must not be opened");
+        assert_eq!(error.raw_os_error(), Some(libc::ELOOP), "{error}");
+        assert!(
+            fs::symlink_metadata(&core_lock)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the symlink must stay in place"
+        );
+        let after = fs::metadata(&target).unwrap();
+        assert_eq!(after.permissions().mode() & 0o777, 0o644);
+        assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()));
+        assert_eq!(fs::read(&target).unwrap(), b"not the lock");
+    }
+
+    #[test]
+    fn m3_wp7_os_lock_ignores_empty_and_partial_diagnostic_contents() {
+        let state = tempfile::tempdir().unwrap();
+        let lock_path = state.path().join("daemon.lock");
+        for bytes in [b"".as_slice(), b"{ half-written".as_slice()] {
+            fs::write(&lock_path, bytes).unwrap();
+            let acquired = acquire_daemon_lock(state.path())
+                .expect("an available lock is acquired without writing identity bytes");
+            drop(acquired);
+            assert_eq!(fs::read(&lock_path).unwrap(), bytes);
+
+            let holder = open_lock_file(&lock_path).unwrap();
+            assert!(try_lock(&holder).unwrap());
+            let error = acquire_daemon_lock(state.path())
+                .expect_err("an OS-locked file cannot be taken over from its contents");
+            assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
+            drop(holder);
+            assert_eq!(fs::read(&lock_path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn m3_wp7_concurrent_daemon_lock_acquisition_has_one_winner() {
+        let state = tempfile::tempdir().unwrap();
+        let path = state.path().to_owned();
+        let start = std::sync::Arc::new(std::sync::Barrier::new(3));
+        let finish = std::sync::Arc::new(std::sync::Barrier::new(3));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let workers = (0..2)
+            .map(|_| {
+                let path = path.clone();
+                let start = std::sync::Arc::clone(&start);
+                let finish = std::sync::Arc::clone(&finish);
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    start.wait();
+                    let lock = acquire_daemon_lock(&path);
+                    tx.send(lock.is_ok()).unwrap();
+                    finish.wait();
+                    drop(lock);
+                })
+            })
+            .collect::<Vec<_>>();
+        start.wait();
+        let winners = [rx.recv().unwrap(), rx.recv().unwrap()]
+            .into_iter()
+            .filter(|won| *won)
+            .count();
+        finish.wait();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        assert_eq!(
+            winners, 1,
+            "the creation window is serialized by the OS lock"
+        );
+    }
+
+    #[test]
+    fn s11_7_daemon_deadlines_pin_production_timeout_and_backoff_values() {
+        let deadlines = DaemonDeadlines::production(25);
+        assert_eq!(
+            deadlines.runtime_record_timeout,
+            std::time::Duration::from_secs(10)
+        );
+        assert_eq!(
+            deadlines.core_restart_window,
+            std::time::Duration::from_secs(30)
+        );
+        assert_eq!(
+            deadlines.core_restart_initial_backoff,
+            std::time::Duration::from_secs(1)
+        );
+        assert_eq!(
+            deadlines.core_restart_max_backoff,
+            std::time::Duration::from_secs(60)
+        );
+        assert_eq!(
+            deadlines.loop_interval,
+            std::time::Duration::from_millis(25)
+        );
+        assert_eq!(
+            DaemonDeadlines::production(1).loop_interval,
+            std::time::Duration::from_millis(10),
+            "production loop keeps its 10 ms lower bound"
+        );
+    }
+
+    #[test]
+    fn s17c_8_injected_runtime_instance_overrides_boot_epoch() {
+        let boot_epoch_read = std::cell::Cell::new(false);
+        let (source, epoch) = runtime_epoch_from(Some(OsString::from("ri-wp7-test")), || {
+            boot_epoch_read.set(true);
+            Ok("boot-epoch".to_owned())
+        })
+        .unwrap();
+        assert_eq!(source, RuntimeInstanceSource::Injected);
+        assert_eq!(epoch, "ri-wp7-test");
+        assert!(
+            !boot_epoch_read.get(),
+            "injected epoch must take precedence"
+        );
+
+        let (injected, _) = runtime_instance_for(None, source, &epoch, 1);
+        let (boot, _) =
+            runtime_instance_for(None, RuntimeInstanceSource::BootEpoch, "boot-epoch", 1);
+        assert_ne!(injected.runtime_instance_id, boot.runtime_instance_id);
+        assert_eq!(injected.epoch, "ri-wp7-test");
+    }
+
+    #[test]
+    fn crash_point_arming_maps_launch_and_wrapper_failpoints() {
+        let mappings = [
+            (
+                "launch_after_runtime_dir_created",
+                CrashPoint::LaunchAfterRuntimeDirCreated,
+            ),
+            (
+                "launch_after_job_home_created",
+                CrashPoint::LaunchAfterJobHomeCreated,
+            ),
+            (
+                "launch_after_skills_materialized",
+                CrashPoint::LaunchAfterSkillsMaterialized,
+            ),
+            (
+                "launch_after_launch_pending_recorded",
+                CrashPoint::LaunchAfterLaunchPendingRecorded,
+            ),
+            ("worktree_after_intent", CrashPoint::WorktreeAfterIntent),
+            ("worktree_after_add", CrashPoint::WorktreeAfterAdd),
+            (
+                "launch_after_launch_json",
+                CrashPoint::LaunchAfterLaunchJson,
+            ),
+            ("launch_after_spawn", CrashPoint::LaunchAfterSpawn),
+            (
+                "wrapper_runtime_tmp_written",
+                CrashPoint::WrapperRuntimeTmpWritten,
+            ),
+            (
+                "wrapper_after_runtime_json",
+                CrashPoint::WrapperAfterRuntimeJson,
+            ),
+            (
+                "launch_after_runtime_observed_before_sqlite",
+                CrashPoint::LaunchAfterRuntimeObservedBeforeSqlite,
+            ),
+            (
+                "wrapper_terminal_tmp_written",
+                CrashPoint::WrapperTerminalTmpWritten,
+            ),
+            (
+                "launch_after_sqlite_launch",
+                CrashPoint::LaunchAfterSqliteLaunch,
+            ),
+            (
+                "core_harvest_before_commit",
+                CrashPoint::CoreHarvestBeforeCommit,
+            ),
+            (
+                "git_after_ref_update_before_result",
+                CrashPoint::GitAfterRefUpdateBeforeResult,
+            ),
+            (
+                "core_candidate_accepted_before_ref_intent",
+                CrashPoint::CoreCandidateAcceptedBeforeRefIntent,
+            ),
+            (
+                "worktree_after_ref_persisted_before_deleted",
+                CrashPoint::WorktreeAfterRefPersistedBeforeDeleted,
+            ),
+            (
+                "worktree_after_deleted_before_remove",
+                CrashPoint::WorktreeAfterDeletedBeforeRemove,
+            ),
+            (
+                "core_dispatch_after_commit",
+                CrashPoint::CoreDispatchAfterCommit,
+            ),
+        ];
+        for (name, point) in mappings {
+            assert_eq!(parse_crash_point(name), Some(point), "{name}");
+        }
+        assert_eq!(parse_crash_point("not_a_crash_point"), None);
+    }
+
+    #[test]
+    fn daemon_ready_writer_uses_fixed_fields_and_null_for_observe_mode() {
+        let root = tempfile::tempdir().unwrap();
+        let ready = DaemonReady {
+            runtime_instance_id: "ri-observe".into(),
+            daemon_pid: 19,
+            daemon_start_unix: 23,
+            monitor_endpoint: "monitor.sock".into(),
+            isolation: None,
+        };
+
+        let path = write_daemon_ready(root.path().to_str().unwrap(), &ready).unwrap();
+        let stored: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        let fields = stored.as_object().unwrap();
+        assert_eq!(fields.len(), 5);
+        assert_eq!(fields["runtime_instance_id"], "ri-observe");
+        assert_eq!(fields["daemon_pid"], 19);
+        assert_eq!(fields["daemon_start_unix"], 23);
+        assert_eq!(fields["monitor_endpoint"], "monitor.sock");
+        assert!(fields["isolation"].is_null());
+
+        let separated = DaemonReady {
+            isolation: Some(JobIsolation::UidSeparated),
+            ..ready
+        };
+        let path = write_daemon_ready(root.path().to_str().unwrap(), &separated).unwrap();
+        let stored: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(stored["isolation"], "uid_separated");
+    }
+}

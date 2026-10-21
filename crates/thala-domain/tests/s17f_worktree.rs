@@ -99,6 +99,7 @@ fn add_candidate_ref(facts: &mut ClaimFacts) -> CandidateRefRecord {
         expected_result: Some(ExpectedResult::ResultTree(TreeId::from("tree-candidate"))),
         ship_candidate: None,
         candidate: Some(reference.candidate.clone()),
+        child_candidate: None,
         requested_seq: Seq(490),
         result: Some(GitOperationResult::Succeeded {
             receipt: None,
@@ -439,6 +440,8 @@ fn m2_adv_29_conflict_resolution_output_uses_accepted_by_job_identity() {
     };
     current.persona = Persona::Reviewer;
     current.current = true;
+    // WP12b r9 (a)：已收取（Terminal collected）的 job 不再參照候選；此處須為未收取的 current job。
+    current.state = thala_domain::job::JobState::Ready;
     current.input.candidate_input = Some(candidate.id.clone());
     current.input.ship_candidate_input = None;
     facts.jobs.push(current);
@@ -516,6 +519,13 @@ fn m2_adv_16_current_candidate_ship_and_child_inputs_keep_worktree() {
     else {
         panic!("fixture candidate comes from a builder job")
     };
+    // WP12b r9 (a)：builder fixture 為 Terminal collected；此測試驗證未收取 job 的參照，故設為 Ready。
+    facts
+        .jobs
+        .iter_mut()
+        .find(|job| job.r#ref == *job_ref)
+        .unwrap()
+        .state = thala_domain::job::JobState::Ready;
     let mut record = created_record();
     record.intent.job = job_ref.clone();
     record.intent.id = WorktreeId(format!("{}@{}", job_ref.job, job_ref.attempt));
@@ -839,6 +849,7 @@ fn s17f_remove_requires_candidate_ref_result_persisted() {
         expected_result: Some(ExpectedResult::ResultTree(TreeId::from("tree-candidate"))),
         ship_candidate: None,
         candidate: Some(candidate.id.clone()),
+        child_candidate: None,
         requested_seq: Seq(490),
         result: None,
     };
@@ -1094,7 +1105,13 @@ fn s17f_worktree_intent_is_registered_before_create_and_builder_owned() {
         "/tmp/worktrees",
     );
     assert_eq!(intent.branch, Some(BranchName::from("thala/claim/build/2")));
-    assert_eq!(intent.path, "/tmp/worktrees/claim/builder/2");
+    // m3-wp7-r8-rulings (a): the intent path is joined per component, so the expected value
+    // uses the platform separator (identical to the old string on Unix).
+    let expected_path = std::path::Path::new("/tmp/worktrees")
+        .join("claim")
+        .join("builder")
+        .join("2");
+    assert_eq!(intent.path, expected_path.to_string_lossy());
     let intended = WorktreeRecord {
         intent: intent.clone(),
         events: Vec::new(),
@@ -1104,6 +1121,64 @@ fn s17f_worktree_intent_is_registered_before_create_and_builder_owned() {
     assert!(!intended.is_created());
     let created = intended.apply(Seq(2), WorktreeEvent::Created).unwrap();
     assert!(created.is_created());
+}
+
+fn m3_wp7_r8_builder_stage() -> Stage {
+    Stage {
+        id: StageId::from("build"),
+        persona: Persona::Builder,
+        inputs: vec![StageInput::Spec],
+        outputs: vec![StageOutput::Candidate],
+        required_skill_digests: BTreeSet::new(),
+        required_skill_names: BTreeSet::new(),
+    }
+}
+
+// domain 純函式的 purity lint 禁止 src 內出現平台 cfg，因此平台相關的路徑測試放在 integration test。
+#[cfg(unix)]
+#[test]
+fn m3_wp7_r8_worktree_intent_path_keeps_linux_string_layout() {
+    let job = JobRef {
+        job: "builder".into(),
+        attempt: 2,
+    };
+    for (root, expected) in [
+        ("/tmp/worktrees", "/tmp/worktrees/claim/builder/2"),
+        ("/tmp/worktrees/", "/tmp/worktrees/claim/builder/2"),
+        ("/", "/claim/builder/2"),
+    ] {
+        let intent = worktree_intent_for(
+            &job,
+            &m3_wp7_r8_builder_stage(),
+            &ClaimId::from("claim"),
+            None,
+            root,
+        );
+        assert_eq!(intent.path, expected, "worktree root {root:?}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn m3_wp7_r8_worktree_intent_path_uses_only_backslashes_on_windows() {
+    let job = JobRef {
+        job: "builder".into(),
+        attempt: 2,
+    };
+    for root in ["C:\\thala\\worktrees", "C:\\thala\\worktrees\\"] {
+        let intent = worktree_intent_for(
+            &job,
+            &m3_wp7_r8_builder_stage(),
+            &ClaimId::from("claim"),
+            None,
+            root,
+        );
+        assert_eq!(
+            intent.path, "C:\\thala\\worktrees\\claim\\builder\\2",
+            "worktree root {root:?}"
+        );
+        assert!(!intent.path.contains('/'), "{}", intent.path);
+    }
 }
 
 #[test]
@@ -1146,6 +1221,7 @@ fn s17f_7_simgit_gc_matches_rules() {
         expected_result: Some(ExpectedResult::ResultTree(TreeId::from("candidate-tree"))),
         ship_candidate: None,
         candidate: Some(thala_domain::ids::CandidateId::from("candidate")),
+        child_candidate: None,
         requested_seq: Seq(1),
         result: None,
     };
@@ -1165,6 +1241,7 @@ fn s17f_7_simgit_gc_matches_rules() {
         expected_result: Some(ExpectedResult::ResultTree(TreeId::from("other-root-tree"))),
         ship_candidate: None,
         candidate: Some(thala_domain::ids::CandidateId::from("other-root")),
+        child_candidate: None,
         requested_seq: Seq(2),
         result: None,
     };
@@ -1186,6 +1263,7 @@ fn s17f_7_simgit_gc_matches_rules() {
         expected_result: None,
         ship_candidate: None,
         candidate: Some(thala_domain::ids::CandidateId::from("other-root")),
+        child_candidate: None,
         requested_seq: Seq(3),
         result: None,
     };
@@ -1210,6 +1288,7 @@ fn s17f_7_simgit_gc_matches_rules() {
         expected_result: None,
         ship_candidate: None,
         candidate: Some(thala_domain::ids::CandidateId::from("candidate")),
+        child_candidate: None,
         requested_seq: Seq(5),
         result: None,
     };

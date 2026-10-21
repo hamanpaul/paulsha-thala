@@ -67,6 +67,8 @@ pub struct GitOperation {
     pub ship_candidate: Option<ShipCandidateId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate: Option<CandidateId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_candidate: Option<CandidateId>,
     pub requested_seq: Seq,
     pub result: Option<GitOperationResult>,
 }
@@ -83,6 +85,7 @@ impl GitOperation {
             expected_result: Some(binding.expected_result().clone()),
             ship_candidate: Some(binding.ship_candidate().clone()),
             candidate: None,
+            child_candidate: None,
             requested_seq: seq,
             result: None,
         }
@@ -462,6 +465,7 @@ mod tests {
             expected_result: Some(ExpectedResult::ResultTree(TreeId::from("tested-tree"))),
             ship_candidate: Some(ShipCandidateId::from("ship")),
             candidate: None,
+            child_candidate: None,
             requested_seq: Seq(2),
             result,
         }

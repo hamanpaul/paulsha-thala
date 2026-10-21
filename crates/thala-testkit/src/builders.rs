@@ -551,6 +551,7 @@ fn authorization() -> Authorization {
         cancel_running_on_tighten: false,
         require_plan_review_on_risk: false,
         blocked_ask_after_secs: None,
+        same_uid_opt_in: false,
     }
 }
 
@@ -656,6 +657,9 @@ fn scaffold(claim: &str) -> ClaimFacts {
         worktrees: Vec::new(),
         candidate_refs: Vec::new(),
         cleanup_candidate_references: BTreeSet::new(),
+        exited_process_trees: BTreeSet::new(),
+        launch_pending_jobs: BTreeSet::new(),
+        adopted_skill_list: None,
     }
 }
 
@@ -684,6 +688,7 @@ pub struct ClaimFactsBuilder {
     candidate_count: u64,
     evidence_count: u64,
     gate_records: BTreeMap<GateIdentity, GateRecord>,
+    review_evidence_exclude_base: bool,
 }
 
 impl ClaimFactsBuilder {
@@ -694,6 +699,7 @@ impl ClaimFactsBuilder {
             candidate_count: 0,
             evidence_count: 0,
             gate_records: BTreeMap::new(),
+            review_evidence_exclude_base: false,
         };
         builder.facts.merge_queue = MergeQueueView {
             position: Some(0),
@@ -797,6 +803,45 @@ impl ClaimFactsBuilder {
         builder
     }
 
+    /// M3 development scenario with review evidence surfaces `{WorkDiff, Spec}`.
+    pub fn development_m3() -> Self {
+        let mut builder = Self::development_m2();
+        builder = builder.with_same_uid_opt_in(true);
+        builder.review_evidence_exclude_base = true;
+        for evidence in &mut builder.facts.evidence {
+            if matches!(&evidence.producer, EvidenceProducer::Reviewer { .. }) {
+                evidence.required_surfaces.remove(&Surface::Base);
+            }
+        }
+        builder
+    }
+
+    pub fn with_exited_process_tree(mut self, job: JobRef) -> Self {
+        self.facts.exited_process_trees.insert(job);
+        self
+    }
+
+    pub fn with_adopted_skill_list(mut self, list: SkillListSnapshot) -> Self {
+        self.facts.adopted_skill_list = Some(list);
+        self
+    }
+
+    pub fn with_pending_ready_job(mut self, job: Job) -> Self {
+        debug_assert!(matches!(job.state, JobState::Ready));
+        self.facts.jobs.push(job);
+        self
+    }
+
+    pub fn with_launch_pending_job(mut self, job: JobRef) -> Self {
+        self.facts.launch_pending_jobs.insert(job);
+        self
+    }
+
+    pub fn with_same_uid_opt_in(mut self, enabled: bool) -> Self {
+        self.facts.authorization.same_uid_opt_in = enabled;
+        self
+    }
+
     pub fn with_gate_record(mut self, record: GateRecord) -> Self {
         let identity = record.gate.identity();
         if let Some(existing) = self
@@ -840,14 +885,19 @@ impl ClaimFactsBuilder {
     }
 
     /// 加入一個已採信的 Git candidate（tree／base 決定 identity），並附上 AC-1、AC-2 的 Pass evidence。
-    pub fn accepted_candidate(mut self, tree: &str, base: &str) -> Self {
-        self.candidate_count += 1;
-        let claim = self.facts.claim.id.clone();
+    pub fn accepted_candidate(self, tree: &str, base: &str) -> Self {
         let identity = CandidateIdentity::Git {
             tree: TreeId::from(tree),
             base: CommitId::from(base),
             work_diff: WorkDiffId::from(format!("wd-{tree}")),
         };
+        self.accepted_candidate_identity(identity)
+    }
+
+    /// 加入一個已採信的 candidate，identity 由呼叫端給定（例如由真實 commit 推得的 tree／base／work diff）。
+    pub fn accepted_candidate_identity(mut self, identity: CandidateIdentity) -> Self {
+        self.candidate_count += 1;
+        let claim = self.facts.claim.id.clone();
         let lineage = Lineage {
             parent: None,
             origin: CandidateOrigin::JobOutput(JobRef {
@@ -1011,13 +1061,17 @@ impl ClaimFactsBuilder {
             EvidenceProducer::Reviewer { round: 1 }
         };
         let persona = Persona::Reviewer;
+        let mut required_surfaces = surfaces.clone();
+        if kind == "review" && self.review_evidence_exclude_base {
+            required_surfaces.remove(&Surface::Base);
+        }
         let evidence = Evidence {
             id: EvidenceId::from(format!("ev-{}-{}", kind, self.evidence_count)),
             claim: self.facts.claim.id.clone(),
             subject: EvidenceSubject::Candidate(candidate.clone()),
             producer,
             criteria: BTreeSet::from([criterion_id(criterion)]),
-            required_surfaces: surfaces.clone(),
+            required_surfaces,
             verdict: EvidenceVerdict::Pass,
             origin: JobRef {
                 job: JobId::from(format!("job-{kind}-{}", self.evidence_count)),
@@ -1711,6 +1765,46 @@ mod tests {
     }
 
     #[test]
+    fn wp6_dev_03_m3_review_surfaces_exclude_base() {
+        let facts = ClaimFactsBuilder::development_m3()
+            .accepted_candidate("m3-review-surfaces", "T0")
+            .build();
+        let review_evidence = facts
+            .evidence
+            .iter()
+            .filter(|evidence| matches!(&evidence.producer, EvidenceProducer::Reviewer { .. }))
+            .collect::<Vec<_>>();
+        assert!(!review_evidence.is_empty());
+        assert!(review_evidence.iter().all(|evidence| {
+            evidence
+                .required_surfaces
+                .keys()
+                .cloned()
+                .collect::<BTreeSet<_>>()
+                == BTreeSet::from([Surface::WorkDiff, Surface::Spec])
+        }));
+    }
+
+    #[test]
+    fn development_m3_same_uid_opt_in_is_explicit_and_builder_configurable() {
+        let default = ClaimFactsBuilder::development_m2().build();
+        assert!(!default.authorization.same_uid_opt_in);
+
+        let opted_in = ClaimFactsBuilder::development_m2()
+            .with_same_uid_opt_in(true)
+            .build();
+        assert!(opted_in.authorization.same_uid_opt_in);
+
+        let development = ClaimFactsBuilder::development_m3().build();
+        assert!(development.authorization.same_uid_opt_in);
+
+        let opted_out = ClaimFactsBuilder::development_m3()
+            .with_same_uid_opt_in(false)
+            .build();
+        assert!(!opted_out.authorization.same_uid_opt_in);
+    }
+
+    #[test]
     fn development_m2_builder_additive_fact_setters_are_applied() {
         let seed = ClaimFactsBuilder::t0();
         let gate = seed.gates[0].clone();
@@ -1906,6 +2000,7 @@ mod tests {
             expected_result: None,
             ship_candidate: None,
             candidate: None,
+            child_candidate: None,
             requested_seq: Seq(facts.observed_seq.0 + 1),
             result: None,
         });
@@ -2170,6 +2265,18 @@ mod tests {
 
     fn stage_failure_facts(failure: FailureClass) -> ClaimFacts {
         let mut facts = ClaimFactsBuilder::scenario_a();
+        let stage_id = if matches!(
+            failure.recovery(),
+            thala_domain::job::Recovery::Retry
+                | thala_domain::job::Recovery::Reassign
+                | thala_domain::job::Recovery::Semantic
+                | thala_domain::job::Recovery::Wait(_)
+        ) || failure == FailureClass::Auth
+        {
+            "review"
+        } else {
+            "unit-gate"
+        };
         if failure == FailureClass::RateLimited {
             facts
                 .resources
@@ -2182,12 +2289,21 @@ mod tests {
                     rate_limited_retry_after_secs: Some(30),
                     credential_ok: true,
                     cli_present: true,
+
+                    weekly_reset_unix: None,
+                    five_hour_reset_unix: None,
+                    observed_unix: None,
+                    valid_until_unix: None,
                 });
         }
         facts.evidence.retain(|evidence| {
             !evidence
                 .criteria
-                .contains(&AcceptanceCriterionId::from("AC-1"))
+                .contains(&AcceptanceCriterionId::from(if stage_id == "review" {
+                    "AC-2"
+                } else {
+                    "AC-1"
+                }))
         });
         add_claim_budget(&mut facts, 10);
         facts.authorization.allowed_agent_models.push(AgentModel {
@@ -2200,7 +2316,7 @@ mod tests {
             .unwrap()
             .stages
             .iter()
-            .find(|stage| stage.id == StageId::from("unit-gate"))
+            .find(|stage| stage.id == StageId::from(stage_id))
             .unwrap()
             .clone();
         let input = InputManifest {
@@ -2224,12 +2340,17 @@ mod tests {
             process_group_id: 100,
             nonce: "failed-attempt".into(),
         };
+        let agent_model = if stage_id == "unit-gate" {
+            AgentModel::local_gate()
+        } else {
+            reviewer_model()
+        };
         facts.jobs.push(Job {
             r#ref: job_ref.clone(),
             claim: facts.claim.id.clone(),
             stage: stage.id.clone(),
             persona: stage.persona,
-            agent_model: reviewer_model(),
+            agent_model: agent_model.clone(),
             shell: Shell::Bash,
             stage_contract_digest: stage.contract_digest(),
             input: input.clone(),
@@ -2245,7 +2366,7 @@ mod tests {
                 stage_contract_digest: stage.contract_digest(),
                 input_manifest_digest: input.digest(),
                 runtime_instance_id: envelope.runtime_instance_id,
-                resolved_agent_model: reviewer_model(),
+                resolved_agent_model: agent_model,
 
                 actual_build: None,
             },
@@ -2479,6 +2600,7 @@ mod tests {
                 work_diff,
                 spec_version: facts.spec.version,
                 source_candidate: source.id.clone(),
+                ship_candidate_id: None,
             }),
             seq: Seq(facts.observed_seq.0 + 1),
         });
@@ -2499,6 +2621,7 @@ mod tests {
             expected_result: Some(ExpectedResult::ResultTree(ship.result_tree.clone())),
             ship_candidate: Some(ship_id.clone()),
             candidate: None,
+            child_candidate: None,
             requested_seq: Seq(facts.observed_seq.0 + 2),
             result: Some(GitOperationResult::Succeeded {
                 receipt: Some(MergeReceipt {
@@ -2525,6 +2648,7 @@ mod tests {
                 expected_result: None,
                 ship_candidate: Some(ship_id.clone()),
                 candidate: None,
+                child_candidate: None,
                 requested_seq: Seq(facts.observed_seq.0 + 4),
                 result: Some(GitOperationResult::Succeeded {
                     receipt: None,
@@ -2623,6 +2747,7 @@ mod tests {
                     expected_result: Some(ExpectedResult::ResultTree(TreeId::from("result-c7-b"))),
                     ship_candidate: Some(ship_id),
                     candidate: None,
+                    child_candidate: None,
                     requested_seq: Seq(facts.observed_seq.0),
                     result: Some(GitOperationResult::Failed {
                         failure: GitOperationFailure::ExpectedTargetMismatch {
@@ -2655,6 +2780,7 @@ mod tests {
                     expected_result: Some(ExpectedResult::ResultTree(TreeId::from("result-v8-r2"))),
                     ship_candidate: Some(ship_id),
                     candidate: None,
+                    child_candidate: None,
                     requested_seq: Seq(facts.observed_seq.0),
                     result: None,
                 });
@@ -2823,6 +2949,7 @@ mod tests {
             ))),
             ship_candidate: Some(ship_id),
             candidate: None,
+            child_candidate: None,
             requested_seq: Seq(facts.observed_seq.0),
             result: Some(GitOperationResult::Failed {
                 failure: GitOperationFailure::ExpectedTargetMismatch {
@@ -2873,6 +3000,7 @@ mod tests {
             ))),
             ship_candidate: Some(ship_id),
             candidate: None,
+            child_candidate: None,
             requested_seq: Seq(facts.observed_seq.0),
             result: Some(GitOperationResult::Failed {
                 failure: GitOperationFailure::ExpectedTargetMismatch {
@@ -2919,6 +3047,7 @@ mod tests {
             ))),
             ship_candidate: Some(ship_id),
             candidate: None,
+            child_candidate: None,
             requested_seq: Seq(facts.observed_seq.0),
             result: None,
         });
@@ -3050,6 +3179,7 @@ mod tests {
             expected_result: Some(ExpectedResult::ResultTree(ship.result_tree.clone())),
             ship_candidate: Some(ship.id.clone()),
             candidate: None,
+            child_candidate: None,
             requested_seq: Seq(failed_at.0 + 1),
             result: Some(GitOperationResult::Succeeded {
                 receipt: None,
@@ -3099,7 +3229,7 @@ mod tests {
         facts.evidence.retain(|evidence| {
             !evidence
                 .criteria
-                .contains(&AcceptanceCriterionId::from("AC-1"))
+                .contains(&AcceptanceCriterionId::from("AC-2"))
         });
         facts.authorization.allowed_agent_models.clear();
         facts.blocked_deadline_passed = false;
@@ -3137,7 +3267,7 @@ mod tests {
         facts.evidence.retain(|evidence| {
             !evidence
                 .criteria
-                .contains(&AcceptanceCriterionId::from("AC-1"))
+                .contains(&AcceptanceCriterionId::from("AC-2"))
         });
         add_claim_budget(&mut facts, 10);
         let initial = continue_step("identify selected model", &facts);
@@ -3158,6 +3288,11 @@ mod tests {
             rate_limited_retry_after_secs: None,
             credential_ok: true,
             cli_present: true,
+
+            weekly_reset_unix: None,
+            five_hour_reset_unix: None,
+            observed_unix: None,
+            valid_until_unix: None,
         }];
 
         facts.blocked_deadline_passed = false;
@@ -3195,7 +3330,7 @@ mod tests {
         facts.evidence.retain(|evidence| {
             !evidence
                 .criteria
-                .contains(&AcceptanceCriterionId::from("AC-1"))
+                .contains(&AcceptanceCriterionId::from("AC-2"))
         });
         add_claim_budget(&mut facts, 10);
         facts.resources.subscriptions = vec![SubscriptionAvailability {
@@ -3206,6 +3341,11 @@ mod tests {
             rate_limited_retry_after_secs: Some(30),
             credential_ok: true,
             cli_present: true,
+
+            weekly_reset_unix: None,
+            five_hour_reset_unix: None,
+            observed_unix: None,
+            valid_until_unix: None,
         }];
         let waiting = continue_step("rate limit snapshot", &facts);
         assert!(waiting.actions().iter().any(|action| matches!(
@@ -3238,12 +3378,12 @@ mod tests {
                 stage,
                 reason: ProduceReason::Retry,
                 ..
-            } if stage == &StageId::from("unit-gate")
+            } if stage == &StageId::from("review")
         )));
         assert!(retry.actions().iter().any(|action| matches!(
             action,
             NextAction::ReadyJob(job)
-                if job.stage == StageId::from("unit-gate") && job.attempt == 2
+                if job.stage == StageId::from("review") && job.attempt == 2
         )));
 
         let reassign = continue_step(
@@ -3256,12 +3396,12 @@ mod tests {
                 stage,
                 reason: ProduceReason::Reassign,
                 ..
-            } if stage == &StageId::from("unit-gate")
+            } if stage == &StageId::from("review")
         )));
         assert!(reassign.actions().iter().any(|action| matches!(
             action,
             NextAction::ReadyJob(job)
-                if job.stage == StageId::from("unit-gate")
+                if job.stage == StageId::from("review")
                     && job.agent_model.model == "sonnet"
         )));
 
@@ -3279,13 +3419,13 @@ mod tests {
         let capacity_facts = {
             let mut facts = stage_failure_facts(FailureClass::Capacity);
             facts.resources.running_jobs_global = facts.authorization.max_concurrent_jobs_global;
-            let review_stage = facts
+            let build_stage = facts
                 .plan
                 .as_ref()
                 .unwrap()
                 .stages
                 .iter()
-                .find(|stage| stage.id == StageId::from("review"))
+                .find(|stage| stage.id == StageId::from("build"))
                 .unwrap()
                 .clone();
             for index in 0..facts.authorization.max_concurrent_jobs_global {
@@ -3301,9 +3441,9 @@ mod tests {
                     job: JobId::from(format!("capacity-running-{index}")),
                     attempt: 1,
                 };
-                job.stage = review_stage.id.clone();
-                job.persona = review_stage.persona;
-                job.stage_contract_digest = review_stage.contract_digest();
+                job.stage = build_stage.id.clone();
+                job.persona = build_stage.persona;
+                job.stage_contract_digest = build_stage.contract_digest();
                 job.reservation = ReservationId::from(format!("capacity-reservation-{index}"));
                 job.state = JobState::Launched(envelope.clone());
                 job.last_runtime_envelope = Some(envelope);
@@ -3349,7 +3489,7 @@ mod tests {
         let step = continue_step("cleared rate limit", &facts);
         assert!(step.actions().iter().any(|action| matches!(
             action,
-            NextAction::ReadyJob(job) if job.stage == StageId::from("unit-gate")
+            NextAction::ReadyJob(job) if job.stage == StageId::from("review")
         )));
         assert!(!step.actions().iter().any(|action| matches!(
             action,
@@ -3440,7 +3580,7 @@ mod tests {
                         stage,
                         agent_model,
                         ..
-                    } if stage == &StageId::from("unit-gate") => Some(agent_model),
+                    } if stage == &StageId::from("review") => Some(agent_model),
                     _ => None,
                 });
             assert_eq!(authorized, Some(&previous_model), "failure={failure:?}");
@@ -3454,7 +3594,7 @@ mod tests {
         let step = continue_step("rate-limited job without subscription mapping", &facts);
         assert!(step.actions().iter().any(|action| matches!(
             action,
-            NextAction::ReadyJob(job) if job.stage == StageId::from("unit-gate")
+            NextAction::ReadyJob(job) if job.stage == StageId::from("review")
         )));
         assert!(!step.actions().iter().any(|action| matches!(
             action,
@@ -3521,6 +3661,7 @@ mod tests {
                 expected_result: None,
                 ship_candidate: None,
                 candidate: None,
+                child_candidate: None,
                 requested_seq: Seq(completed.observed_seq.0 + 10),
                 result: Some(GitOperationResult::Succeeded {
                     receipt: None,
@@ -3736,6 +3877,7 @@ mod tests {
                 work_diff: work_diff.clone(),
                 spec_version: facts.spec.version,
                 source_candidate: parent.id.clone(),
+                ship_candidate_id: None,
             }),
             seq: Seq(facts.observed_seq.0 + 2),
         });
@@ -3873,7 +4015,7 @@ mod tests {
         let fallback = continue_step("scope judgment unavailable", &facts);
         assert!(fallback.actions().iter().any(|action| matches!(
             action,
-            NextAction::AskMainAgent(Question::ConflictScopeNeedsApproval(_))
+            NextAction::AskMainAgent(Question::ConflictScopeNeedsApproval { .. })
         )));
         assert_eq!(fallback.trace.judgments.len(), 1);
         assert!(fallback.trace.derived_approval.is_none());
@@ -3967,6 +4109,7 @@ mod tests {
                 work_diff,
                 spec_version: facts.spec.version,
                 source_candidate: parent.id.clone(),
+                ship_candidate_id: None,
             }),
             seq: Seq(facts.observed_seq.0 + 1),
         });
@@ -4399,7 +4542,7 @@ mod tests {
         facts.evidence.retain(|evidence| {
             !evidence
                 .criteria
-                .contains(&AcceptanceCriterionId::from("AC-1"))
+                .contains(&AcceptanceCriterionId::from("AC-2"))
         });
         add_claim_budget(&mut facts, 10);
         let before = continue_step("before authorization tighten", &facts);
@@ -4433,7 +4576,7 @@ mod tests {
         facts.evidence.retain(|evidence| {
             !evidence
                 .criteria
-                .contains(&AcceptanceCriterionId::from("AC-1"))
+                .contains(&AcceptanceCriterionId::from("AC-2"))
         });
         add_claim_budget(&mut facts, 10);
         facts.authorization.independence = IndependenceRequirement::None;
@@ -4681,6 +4824,7 @@ mod tests {
                 expected_result: None,
                 ship_candidate: None,
                 candidate: None,
+                child_candidate: None,
                 requested_seq: Seq(facts.observed_seq.0 + seq),
                 result: None,
             });
@@ -4734,6 +4878,7 @@ mod tests {
                 seq: Seq(facts.observed_seq.0 + 40 + index as u64),
             });
         }
+
         let mut newer_gate = facts.gates[0].clone();
         newer_gate.revision = thala_domain::ids::GateRevision(newer_gate.revision.0 + 1);
         newer_gate.how_to_execute.push_str(" --revision-2");

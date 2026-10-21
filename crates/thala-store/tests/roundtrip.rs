@@ -169,6 +169,7 @@ fn roundtrips_all_nine_decision_kinds() {
             work_diff,
             spec_version: facts.spec.version,
             source_candidate: source.id.clone(),
+            ship_candidate_id: None,
         }),
         seq: Seq(200),
     };
@@ -360,6 +361,11 @@ fn roundtrips_all_six_snapshot_kinds() {
                 rate_limited_retry_after_secs: None,
                 credential_ok: true,
                 cli_present: true,
+
+                weekly_reset_unix: None,
+                five_hour_reset_unix: None,
+                observed_unix: None,
+                valid_until_unix: None,
             }),
         )
         .unwrap(),
@@ -368,6 +374,8 @@ fn roundtrips_all_six_snapshot_kinds() {
             Seq(303),
             SnapshotBody::AgentCapability {
                 available: vec![builder_model()],
+
+                discovered: Vec::new(),
             },
         )
         .unwrap(),
@@ -590,6 +598,7 @@ fn roundtrips_all_git_operation_kinds_and_budget_ledger_kinds() {
                 expected_result,
                 ship_candidate: (kind == GitOperationKind::Merge).then(|| ship.id.clone()),
                 candidate,
+                child_candidate: None,
                 requested_seq: Seq(200 + index as u64),
                 result: None,
             }

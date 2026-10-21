@@ -41,6 +41,7 @@ fn ship_operation(
         expected_result: Some(ExpectedResult::ResultTree(TreeId::from("pending"))),
         ship_candidate: Some(ship_candidate.clone()),
         candidate: None,
+        child_candidate: None,
         requested_seq: Seq(4),
         result: None,
     }

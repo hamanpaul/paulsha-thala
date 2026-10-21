@@ -1,6 +1,7 @@
 mod common;
 
 use common::{assert_paths, continue_step, ensure_claim_budget, fixture};
+use proptest::prelude::*;
 use std::collections::BTreeSet;
 use thala_domain::decision::{Decision, DecisionKind, FinalApproval};
 use thala_domain::digest::Digest;
@@ -13,7 +14,8 @@ use thala_domain::ids::{
     StageId, TreeId,
 };
 use thala_domain::job::{
-    input_manifest_covers_stage, stage_required_skill_digests, InputManifest, JobRef,
+    input_manifest_covers_stage, stage_required_skill_digests,
+    stage_required_skill_digests_with_adopted, InputManifest, JobRef,
 };
 use thala_domain::next_step::{BlockedReason, GitOperationIntent, NextAction};
 use thala_domain::persona::Persona;
@@ -401,6 +403,7 @@ fn s9_5_ship_gate_evidence_is_authority_not_skill() {
             work_diff,
             spec_version: authorized.spec.version,
             source_candidate: source.id,
+            ship_candidate_id: None,
         }),
         seq: Seq(authorized.observed_seq.0 + 1),
     });
@@ -1246,4 +1249,244 @@ fn development_ship_gate_evidence(
         accepted: true,
     };
     Evidence::new(evidence, Persona::Reviewer).expect("gate pass fixture evidence is valid")
+}
+
+proptest! {
+    #[test]
+    fn s9_m3_without_adopted_list_matches_m2_behavior(
+        required_digest_mask in any::<u8>(),
+        required_name_mask in any::<u8>(),
+        present_mask in any::<u8>(),
+        invalid_mask in any::<u8>(),
+    ) {
+        let digests = [Digest::of("skill-alpha"), Digest::of("skill-beta"), Digest::of("explicit-pin")];
+        let names = ["alpha", "beta"];
+        let mut entries = Vec::new();
+        for index in 0..2 {
+            if present_mask & (1 << index) != 0 {
+                entries.push(SkillListEntry {
+                    name: names[index].into(),
+                    description: format!("skill {}", names[index]),
+                    digest: digests[index],
+                    validation: if invalid_mask & (1 << index) != 0 {
+                        SkillValidation::Invalid {
+                            reason: "invalid fixture".into(),
+                        }
+                    } else {
+                        SkillValidation::Valid
+                    },
+                });
+            }
+        }
+        let list = SkillListSnapshot {
+            entries,
+            scanned_seq: Seq(1),
+        };
+        let stage = thala_domain::plan::Stage {
+            id: StageId::from("review"),
+            persona: Persona::Reviewer,
+            inputs: vec![thala_domain::plan::StageInput::Spec],
+            outputs: vec![thala_domain::plan::StageOutput::Review],
+            required_skill_digests: (0..3)
+                .filter(|index| required_digest_mask & (1 << index) != 0)
+                .map(|index| digests[index])
+                .collect(),
+            required_skill_names: (0..2)
+                .filter(|index| required_name_mask & (1 << index) != 0)
+                .map(|index| names[index].into())
+                .collect(),
+        };
+
+        prop_assert_eq!(
+            stage_required_skill_digests_with_adopted(&stage, &list, None),
+            stage_required_skill_digests(&stage, &list),
+        );
+    }
+}
+
+#[test]
+fn s9_m3_name_resolution_retires_old_digest_with_adopted_list() {
+    let old_digest = Digest::of("skill-x-v1");
+    let new_digest = Digest::of("skill-x-v2");
+    let old = SkillListSnapshot {
+        entries: vec![SkillListEntry {
+            name: "x".into(),
+            description: "old".into(),
+            digest: old_digest,
+            validation: SkillValidation::Valid,
+        }],
+        scanned_seq: Seq(1),
+    };
+    let latest = SkillListSnapshot {
+        entries: vec![
+            SkillListEntry {
+                name: "x".into(),
+                description: "new".into(),
+                digest: new_digest,
+                validation: SkillValidation::Valid,
+            },
+            SkillListEntry {
+                name: "x-old".into(),
+                description: "stale backup with a mismatched name".into(),
+                digest: old_digest,
+                validation: SkillValidation::Invalid {
+                    reason: "名稱與目錄不一致".into(),
+                },
+            },
+        ],
+        scanned_seq: Seq(2),
+    };
+    let stage = thala_domain::plan::Stage {
+        id: StageId::from("review"),
+        persona: Persona::Reviewer,
+        inputs: vec![thala_domain::plan::StageInput::Spec],
+        outputs: vec![thala_domain::plan::StageOutput::Review],
+        required_skill_digests: BTreeSet::from([old_digest]),
+        required_skill_names: BTreeSet::from(["x".into()]),
+    };
+    let required = stage_required_skill_digests_with_adopted(&stage, &latest, Some(&old)).unwrap();
+    assert_eq!(required, BTreeSet::from([new_digest]));
+    let manifest = InputManifest {
+        skill_list_digest: latest.list_digest(),
+        required_skill_digests: required,
+        seed_inputs: Default::default(),
+        candidate_input: None,
+        ship_candidate_input: None,
+        memory_bundle: None,
+        expected_build: None,
+    };
+    assert!(InputManifest::new(manifest, &latest).is_ok());
+
+    let explicit_digest = Digest::of("independent-explicit-pin");
+    let mut latest_with_explicit = latest.clone();
+    latest_with_explicit.entries.push(SkillListEntry {
+        name: "explicit-skill".into(),
+        description: "independently pinned".into(),
+        digest: explicit_digest,
+        validation: SkillValidation::Valid,
+    });
+    let stage_with_explicit = thala_domain::plan::Stage {
+        required_skill_digests: BTreeSet::from([old_digest, explicit_digest]),
+        ..stage
+    };
+    let required = stage_required_skill_digests_with_adopted(
+        &stage_with_explicit,
+        &latest_with_explicit,
+        Some(&old),
+    )
+    .unwrap();
+    assert_eq!(required, BTreeSet::from([new_digest, explicit_digest]));
+    let manifest = InputManifest {
+        skill_list_digest: latest_with_explicit.list_digest(),
+        required_skill_digests: required,
+        seed_inputs: Default::default(),
+        candidate_input: None,
+        ship_candidate_input: None,
+        memory_bundle: None,
+        expected_build: None,
+    };
+    assert!(InputManifest::new(manifest, &latest_with_explicit).is_ok());
+}
+
+#[test]
+fn s9_m3_explicit_pin_removed_fails_closed() {
+    let old_named = Digest::of("skill-x-v1");
+    let new_named = Digest::of("skill-x-v2");
+    let explicit = Digest::of("explicit-pin-not-in-list");
+    let adopted = SkillListSnapshot {
+        entries: vec![SkillListEntry {
+            name: "x".into(),
+            description: "old".into(),
+            digest: old_named,
+            validation: SkillValidation::Valid,
+        }],
+        scanned_seq: Seq(1),
+    };
+    let latest = SkillListSnapshot {
+        entries: vec![SkillListEntry {
+            name: "x".into(),
+            description: "new".into(),
+            digest: new_named,
+            validation: SkillValidation::Valid,
+        }],
+        scanned_seq: Seq(2),
+    };
+    let stage = thala_domain::plan::Stage {
+        id: StageId::from("review"),
+        persona: Persona::Reviewer,
+        inputs: vec![thala_domain::plan::StageInput::Spec],
+        outputs: vec![thala_domain::plan::StageOutput::Review],
+        required_skill_digests: BTreeSet::from([old_named, explicit]),
+        required_skill_names: BTreeSet::from(["x".into()]),
+    };
+    let required =
+        stage_required_skill_digests_with_adopted(&stage, &latest, Some(&adopted)).unwrap();
+    assert_eq!(required, BTreeSet::from([new_named, explicit]));
+    let manifest = InputManifest {
+        skill_list_digest: latest.list_digest(),
+        required_skill_digests: required,
+        seed_inputs: Default::default(),
+        candidate_input: None,
+        ship_candidate_input: None,
+        memory_bundle: None,
+        expected_build: None,
+    };
+    assert!(matches!(
+        InputManifest::new(manifest, &latest),
+        Err(DomainError::RequiredSkillMissing { .. })
+    ));
+}
+
+#[test]
+fn s9_wp1_r9_non_required_adopted_digest_is_preserved() {
+    let x_v1 = Digest::of("x-v1");
+    let x_v2 = Digest::of("x-v2");
+    let b_db = Digest::of("b-db");
+    let adopted = SkillListSnapshot {
+        entries: vec![
+            SkillListEntry {
+                name: "x".into(),
+                description: "adopted x".into(),
+                digest: x_v1,
+                validation: SkillValidation::Valid,
+            },
+            SkillListEntry {
+                name: "b".into(),
+                description: "adopted b".into(),
+                digest: b_db,
+                validation: SkillValidation::Valid,
+            },
+        ],
+        scanned_seq: Seq(1),
+    };
+    let latest = SkillListSnapshot {
+        entries: vec![
+            SkillListEntry {
+                name: "x".into(),
+                description: "latest x".into(),
+                digest: x_v2,
+                validation: SkillValidation::Valid,
+            },
+            SkillListEntry {
+                name: "b".into(),
+                description: "latest b".into(),
+                digest: b_db,
+                validation: SkillValidation::Valid,
+            },
+        ],
+        scanned_seq: Seq(2),
+    };
+    let stage = thala_domain::plan::Stage {
+        id: StageId::from("review"),
+        persona: Persona::Reviewer,
+        inputs: vec![thala_domain::plan::StageInput::Spec],
+        outputs: vec![thala_domain::plan::StageOutput::Review],
+        required_skill_names: BTreeSet::from(["x".into()]),
+        required_skill_digests: BTreeSet::from([x_v1, b_db]),
+    };
+
+    assert_eq!(
+        stage_required_skill_digests_with_adopted(&stage, &latest, Some(&adopted)).unwrap(),
+        BTreeSet::from([x_v2, b_db]),
+    );
 }

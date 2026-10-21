@@ -1,16 +1,21 @@
 //! 純讀取投影：畫面 actions 與 workflow 進度，不新增或持久化狀態。
 
-use crate::authorization::IndependenceRequirement;
+use crate::agent::DiscoveryRecord;
+use crate::authorization::{AgentModel, Authorization, IndependenceRequirement};
+use crate::budget::Budget;
 use crate::candidate::CandidateOrigin;
 use crate::decision::DecisionKind;
+use crate::digest::Digest;
 use crate::evidence::{Evidence, EvidenceProducer, EvidenceSubject, EvidenceVerdict};
 use crate::facts::ClaimFacts;
-use crate::ids::CandidateId;
-use crate::ids::NonEmptyString;
+use crate::ids::{CandidateId, ClaimId, DomainError, EvidenceId, NonEmptyString, Seq};
+use crate::job::{Job, JobIsolation, JobRef, JobResult, LaunchRefusal, RuntimeRecord};
 use crate::next_step::{
     self, BlockedReason, CriterionVerdict, GitOperationIntent, NextAction, NextStep, Question,
     WaitingCondition,
 };
+use crate::resource::AvailabilityDecision;
+use crate::spec::Spec;
 use crate::workflow::{ComparisonSchedule, KindParams, Workflow, WorkflowKind};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -19,6 +24,8 @@ use std::fmt;
 #[serde(deny_unknown_fields)]
 pub struct NextStepView {
     pub actions: Vec<String>,
+    #[serde(default)]
+    pub action_attempts: Vec<Option<u32>>,
 }
 
 pub type RequestedAction = Result<Box<NextAction>, NonEmptyString>;
@@ -101,6 +108,14 @@ pub enum WorkflowProgress {
 pub fn next_step_view(step: &NextStep) -> NextStepView {
     NextStepView {
         actions: step.actions().iter().map(action_label).collect(),
+        action_attempts: step
+            .actions()
+            .iter()
+            .map(|action| match action {
+                NextAction::ReadyJob(ready) => Some(ready.attempt),
+                _ => None,
+            })
+            .collect(),
     }
 }
 
@@ -245,6 +260,327 @@ pub fn workflow_progress_with_trace(
     workflow_progress(workflow, facts)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct MonitorProtocolVersion(pub u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct MonitorCursor(pub i64);
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DerivedViewRecord {
+    pub claim: ClaimId,
+    pub facts_seq: Seq,
+    pub rendered: NextStepView,
+    pub questions: Vec<Question>,
+    pub progress: WorkflowProgress,
+    pub closed: bool,
+    pub derived_unix: u64,
+}
+
+pub fn derived_view_for(
+    step: &NextStep,
+    facts: &ClaimFacts,
+    workflow: &Workflow,
+    derived_unix: u64,
+) -> DerivedViewRecord {
+    let questions = step
+        .actions()
+        .iter()
+        .filter_map(|action| match action {
+            NextAction::AskMainAgent(question) => Some(question.clone()),
+            _ => None,
+        })
+        .collect();
+    DerivedViewRecord {
+        claim: facts.claim.id.clone(),
+        facts_seq: facts.observed_seq,
+        rendered: next_step_view(step),
+        questions,
+        progress: workflow_progress_with_trace(workflow, facts, &step.trace),
+        closed: facts.claim.closure.is_some(),
+        derived_unix,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InspectTarget {
+    Job(JobRef),
+    Candidate(CandidateId),
+    Evidence(EvidenceId),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "query", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MonitorQuery {
+    Status {
+        claim: Option<ClaimId>,
+    },
+    Inspect {
+        claim: ClaimId,
+        target: InspectTarget,
+    },
+    NextStep {
+        claim: ClaimId,
+    },
+    DecisionQueue,
+    WorkflowProgress {
+        claim: ClaimId,
+    },
+    Events {
+        after: MonitorCursor,
+        limit: u32,
+    },
+    Subscribe {
+        after: MonitorCursor,
+    },
+    RuntimeStatus,
+    Doctor,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MonitorRequest {
+    pub protocol: MonitorProtocolVersion,
+    pub query: MonitorQuery,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
+pub enum InspectView {
+    Job {
+        job: Job,
+        runtime: Option<RuntimeRecord>,
+        results: Vec<JobResult>,
+    },
+    Candidate(serde_json::Value),
+    Evidence(serde_json::Value),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClaimStatusView {
+    pub claim: ClaimId,
+    pub closed: bool,
+    pub rendered: NextStepView,
+    pub facts_seq: Seq,
+    pub view_stale: bool,
+    pub derived_unix: u64,
+    pub running_jobs: Vec<JobRef>,
+    pub pending_launch: Vec<JobRef>,
+    pub launch_refusals: Vec<(JobRef, Vec<LaunchRefusal>)>,
+    pub pending_answers: u32,
+    pub recent_answer_outcomes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentStatusView {
+    pub agent_model: AgentModel,
+    pub subscription: String,
+    pub decision: AvailabilityDecision,
+    pub label: String,
+    pub verified: bool,
+    pub discovery: Option<DiscoveryRecord>,
+    pub observed_unix: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SkillStatusView {
+    pub list_digest: Digest,
+    pub valid: Vec<(String, Digest)>,
+    pub invalid: Vec<(String, String)>,
+    pub scanned_unix: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TickStatsView {
+    pub last_tick_ms: u64,
+    pub slowest_claim_ms: u64,
+    pub open_claims: u32,
+    pub live_jobs: u32,
+    pub live_worktrees: u32,
+    pub tick_unix: u64,
+    /// 連續耗時 > 5 s 的 tick 數（tick ≤ 5 s 歸零）；Doctor 在 >= 3 時回 TickSlow（§14.6 m3-wp11-r6-rulings (c)）。
+    #[serde(default)]
+    pub slow_tick_streak: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeStatusView {
+    pub runtime_instance_id: Option<String>,
+    pub isolation: Option<JobIsolation>,
+    pub agents: Vec<AgentStatusView>,
+    pub skills: Option<SkillStatusView>,
+    pub tick: Option<TickStatsView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StatusView {
+    pub claims: Vec<ClaimStatusView>,
+    pub runtime: RuntimeStatusView,
+    pub degraded: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DoctorKind {
+    SkillInvalid,
+    AgentUnavailable,
+    WorktreeKept,
+    WorktreeIsolated,
+    WorktreeCleanupFailed,
+    WorktreeAddFailed,
+    LocalBranchResidual,
+    TemporaryRefResidual,
+    CandidateRefCount,
+    UidSeparationUnavailable,
+    CredentialNotCopied,
+    SharedArtifactDir,
+    JobUndetermined,
+    CoreRestartsExhausted,
+    TickSlow,
+    SnapshotIsolated,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DoctorEntry {
+    pub kind: DoctorKind,
+    pub claim: Option<ClaimId>,
+    pub job: Option<JobRef>,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DoctorView {
+    pub orphan_worktrees: u32,
+    pub residual_local_branches: u32,
+    pub temporary_refs: u32,
+    pub candidate_refs: u32,
+    pub entries: Vec<DoctorEntry>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationKind {
+    WorktreeNotRegistered,
+    WorktreeCleanupFailed,
+    ClaimSubmitted,
+    NextStepChanged,
+    JobDispatched,
+    LaunchRefused,
+    JobLaunched,
+    JobTerminalCollected,
+    JobCancelRequested,
+    DecisionRecorded,
+    ClaimClosed,
+    SnapshotChanged,
+    RuntimeInstanceChanged,
+    AnswerRequested,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NotificationRecord {
+    pub cursor: MonitorCursor,
+    pub event_id: String,
+    pub claim: Option<ClaimId>,
+    pub kind: NotificationKind,
+    pub facts_seq: Seq,
+    pub created_at_core: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MonitorError {
+    ProtocolMismatch { supported: MonitorProtocolVersion },
+    CursorExpired { oldest: MonitorCursor },
+    NotFound,
+    Malformed,
+    ViewUnavailable { claim: ClaimId, reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
+pub enum MonitorReply {
+    Status(StatusView),
+    Inspect(InspectView),
+    NextStep(DerivedViewRecord),
+    DecisionQueue(Vec<(ClaimId, Question)>),
+    WorkflowProgress(WorkflowProgress),
+    Events {
+        events: Vec<NotificationRecord>,
+        next: MonitorCursor,
+    },
+    Event(NotificationRecord),
+    RuntimeStatus(RuntimeStatusView),
+    Doctor(DoctorView),
+    Error(MonitorError),
+}
+
+pub fn notification_event_id(
+    kind: NotificationKind,
+    claim: Option<ClaimId>,
+    facts_seq: Seq,
+    ordinal: u32,
+    prev_cursor: MonitorCursor,
+) -> String {
+    let digest = Digest::of(&(kind, claim, facts_seq, ordinal, prev_cursor)).to_string();
+    digest[..32].to_owned()
+}
+
+pub fn events_page_is_gapless(after: MonitorCursor, events: &[NotificationRecord]) -> bool {
+    let mut cursor = after;
+    for event in events {
+        if event.cursor <= cursor {
+            return false;
+        }
+        cursor = event.cursor;
+    }
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubmitRecord {
+    pub claim: ClaimId,
+    pub issue: Option<String>,
+    pub repo: String,
+    pub target_branch: String,
+    pub spec: Spec,
+    pub authorization: Authorization,
+    pub budget: Budget,
+    pub workflow: WorkflowKind,
+}
+
+pub fn validate_submit(record: &SubmitRecord) -> Result<(), DomainError> {
+    let claim_id = record.claim.as_ref();
+    if claim_id.is_empty()
+        || claim_id.len() > 128
+        || claim_id.starts_with('.')
+        || !claim_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    {
+        return Err(DomainError::EmptyString);
+    }
+    if record.spec.acceptance_criteria.is_empty() {
+        return Err(DomainError::EmptyString);
+    }
+    Ok(())
+}
+
 fn latest_current_selection(facts: &ClaimFacts) -> Option<CandidateId> {
     let candidates = next_step::current_candidate_ids_from_facts(facts);
     facts
@@ -357,7 +693,7 @@ fn action_label(action: &NextAction) -> String {
     }
 }
 
-fn blocked_label(reason: &BlockedReason) -> String {
+pub(crate) fn blocked_label(reason: &BlockedReason) -> String {
     match reason {
         BlockedReason::SpecContradiction(_) => "spec 定義需要釐清".into(),
         BlockedReason::DefinitionUnresolved(_) => "spec 定義尚未解決".into(),
@@ -384,7 +720,12 @@ fn question_label(question: &Question) -> String {
             format!("請主 agent 處理阻塞：{}", blocked_label(reason))
         }
         Question::FinalApproval(id) => format!("請主 agent 核准 ship candidate {id}"),
-        Question::ConflictScopeNeedsApproval(id) => format!("請主 agent 核准衝突範圍 {id}"),
+        Question::ConflictScopeNeedsApproval {
+            ship_candidate_id,
+            resolution_candidate,
+        } => {
+            format!("請主 agent 核准衝突範圍 {ship_candidate_id} 的解決候選 {resolution_candidate}")
+        }
         Question::RejectOrAdjustAuthorization(kind) => {
             format!(
                 "請主 agent 拒絕或調整 git 操作授權：{}",
@@ -789,5 +1130,54 @@ mod wp5_projection_tests {
         };
         assert_eq!(after_satisfied, 2);
         assert_eq!(after_total, before_total);
+    }
+}
+
+#[cfg(test)]
+mod wp13_submit_claim_id_tests {
+    use super::{validate_submit, SubmitRecord};
+    use crate::budget::{Budget, BudgetOwner, BudgetScope, Units};
+    use crate::ids::{BudgetId, ClaimId};
+    use crate::workflow::WorkflowKind;
+    use thala_testkit::builders::ClaimFactsBuilder;
+
+    fn record(claim: &str) -> SubmitRecord {
+        let facts = ClaimFactsBuilder::new("submit-claim-id-template").build();
+        let spec = serde_json::from_value(serde_json::to_value(facts.spec).unwrap()).unwrap();
+        let authorization =
+            serde_json::from_value(serde_json::to_value(facts.authorization).unwrap()).unwrap();
+        SubmitRecord {
+            claim: ClaimId::from(claim),
+            issue: None,
+            repo: facts.claim.repo.as_ref().to_owned(),
+            target_branch: facts.claim.target_branch.as_ref().to_owned(),
+            spec,
+            authorization,
+            budget: Budget::new(
+                BudgetId::from("budget-submit-claim-id"),
+                BudgetScope::Claim,
+                BudgetOwner::Claim(ClaimId::from(claim)),
+                Units(100),
+            )
+            .unwrap(),
+            workflow: WorkflowKind::SatisfyUntilDone,
+        }
+    }
+
+    #[test]
+    fn m3_wp7_r9_submit_claim_id_accepts_only_the_safe_ascii_boundary() {
+        for claim in ["a", "A9._-", &"a".repeat(128)] {
+            assert!(
+                validate_submit(&record(claim)).is_ok(),
+                "accepted ID: {claim:?}"
+            );
+        }
+        for claim in ["", ".a", "../outside", "a/b", "a b", "é"] {
+            assert!(
+                validate_submit(&record(claim)).is_err(),
+                "rejected ID: {claim:?}"
+            );
+        }
+        assert!(validate_submit(&record(&"a".repeat(129))).is_err());
     }
 }

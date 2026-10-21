@@ -1,0 +1,31 @@
+{
+  "harness": "claude",
+  "subscription": "claude",
+  "executable_env": "THALA_CLAUDE_BIN",
+  "commands": {
+    "version": ["--version"],
+    "login_status": ["auth", "status"]
+  },
+  "markers": [
+    ["rate limited", "rate_limited"],
+    ["rate_limit_exceeded", "rate_limited"],
+    ["weekly quota exhausted", "weekly_quota_exhausted"],
+    ["weekly quota low", "weekly_quota_low"],
+    ["five-hour quota exhausted", "five_hour_exhausted"],
+    ["authentication required", "auth_required"],
+    ["auth required", "auth_required"],
+    ["sandbox denied", "sandbox_denied"],
+    ["config invalid", "config_invalid"],
+    ["model unavailable", "model_unavailable"],
+    ["output unparseable", "output_unparseable"],
+    ["capacity unavailable", "capacity_unavailable"]
+  ],
+  "models": ["claude-haiku-5-5", "claude-sonnet-5-5"],
+  "model_aliases": [],
+  "launch_argv": ["-p", "--model", "{model}", "--output-format", "stream-json", "--verbose", "--permission-mode", "acceptEdits", "--add-dir", "{skills}"],
+  "identity_pointer": "assistant:/message/model",
+  "skill_support": "materialized_directory",
+  "skill_usage_reporting": true,
+  "credential_files": [".claude/.credentials.json"],
+  "dispatch_enabled": true
+}

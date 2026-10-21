@@ -4,7 +4,7 @@
 //! 1. `PRAGMA foreign_keys = ON`（per-connection，不持久化，交易內無效）
 //! 2. `PRAGMA recursive_triggers = ON`（讓 REPLACE 的隱含 DELETE 觸發歷史保護）
 //! 3. 檔案時 `PRAGMA journal_mode = WAL`（用 `pragma_update_and_check`，它會回傳一列）
-//! 4. `PRAGMA busy_timeout = 5000`
+//! 4. `PRAGMA busy_timeout = 5000`（Windows 雙寫者遇到飢餓時由 BEGIN 重試延長等待）
 //! 5. 斷言 `foreign_keys=1`、`recursive_triggers=1`、`legacy_alter_table=0`
 //! 6. 套用 migration（migration 交易外暫關 FK，結束後恢復為 1）
 //! 7. 再斷言 migration 後 `foreign_keys=1`
@@ -13,12 +13,13 @@
 //! 路徑只出現在 [`open_path`]；測試一律 in-memory 或 tempfile。
 
 use std::path::Path;
+use std::time::Duration;
 
 pub use rusqlite::Connection;
 
 use crate::migrate::migrate;
 
-/// `PRAGMA busy_timeout`（毫秒）。
+/// `PRAGMA busy_timeout`（毫秒）；Windows 的排程粒度會放大雙寫入者飢餓，由 BEGIN 重試處理。
 pub const BUSY_TIMEOUT_MS: u32 = 5000;
 
 /// store 層錯誤。
@@ -33,6 +34,9 @@ pub enum StoreError {
     /// 連線契約違反：開啟後 `PRAGMA recursive_triggers` 不是 1。
     #[error("連線契約違反：recursive_triggers 未啟用")]
     RecursiveTriggersDisabled,
+    /// Root mode refused a state database whose owner does not match the configured Core UID.
+    #[error("state database owner 與 Core UID 不符")]
+    StateOwnershipMismatch,
     /// 指定版本的 migration 執行失敗（整批已 rollback）。
     #[error("migration {version} 失敗：{source}")]
     Migration {
@@ -80,6 +84,27 @@ pub fn open_path(path: &Path) -> Result<Connection, StoreError> {
     configure(&conn, true)?;
     migrate(&mut conn)?;
     assert_foreign_keys_enabled(&conn)?;
+    Ok(conn)
+}
+
+/// Open an existing database without migration or write access for monitor reads.
+pub fn open_read_only(path: &Path) -> Result<Connection, StoreError> {
+    let conn = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(Duration::from_millis(u64::from(BUSY_TIMEOUT_MS)))?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    conn.pragma_update(None, "recursive_triggers", "ON")?;
+    let fk: i64 = conn.pragma_query_value(None, "foreign_keys", |row| row.get(0))?;
+    if fk != 1 {
+        return Err(StoreError::ForeignKeysDisabled);
+    }
+    let recursive: i64 = conn.pragma_query_value(None, "recursive_triggers", |row| row.get(0))?;
+    if recursive != 1 {
+        return Err(StoreError::RecursiveTriggersDisabled);
+    }
+    conn.pragma_update(None, "query_only", "ON")?;
     Ok(conn)
 }
 

@@ -13,6 +13,10 @@ permissions:
 
 env:
   PROPTEST_CASES: "512"
+  # Linux runner 曾因 incremental 快取與 test-support 測試執行檔把磁碟吃滿（windows cross-check 時 ENOSPC）。
+  CARGO_INCREMENTAL: "0"
+  # test-support 的 39 個測試執行檔含完整 debuginfo 時連結期就把 runner 磁碟吃滿（ld SIGBUS）；行號表足以讀 panic 位置。
+  CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
 
 jobs:
   linux:
@@ -40,6 +44,7 @@ jobs:
           rustup toolchain install stable --profile minimal --component rustfmt --component clippy
           rustup default stable
           rustup target add x86_64-pc-windows-gnu
+          echo "RUSTUP_HOME=$(rustup show home)" >> "$GITHUB_ENV"
       - name: Install mingw (windows cross-check 需要 rusqlite bundled 的 C 編譯器)
         run: |
           sudo apt-get update
@@ -48,14 +53,166 @@ jobs:
         run: cargo fmt --all -- --check
       - name: clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: daemon test-support clippy
+        run: cargo clippy -p thala-daemon --features test-support --all-targets -- -D warnings
       - name: test
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
+      - name: daemon test-support and Linux test execution count
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test -p thala-daemon --features test-support --no-fail-fast -- --format pretty 2>&1 | tee daemon-test-support.log
+          count=$(grep -Ec '^test (linux_|windows_).* \.\.\. ok$' daemon-test-support.log || true)
+          if (( count == 0 )); then
+            echo "No linux_ tests were executed"
+            exit 1
+          fi
+          echo "Executed platform tests: $count"
+      - name: root-mode uid tests
+        # One test at a time with a per-executable timeout, so a hung test is named in its log.
+        timeout-minutes: 60
+        shell: bash
+        run: |
+          set -uo pipefail
+          if ! cargo test -p thala-daemon --features test-support --no-run --message-format=json 2>cargo-test-build.stderr > /tmp/thala-test-artifacts.jsonl; then
+            cat cargo-test-build.stderr
+            cat /tmp/thala-test-artifacts.jsonl
+            exit 1
+          fi
+          uid_exe="$(jq -rs '[.[] | select(.reason == "compiler-artifact" and .target.name == "uid" and (.target.kind | index("test"))) | .executable] | first // empty' /tmp/thala-test-artifacts.jsonl)"
+          uid_daemon_exe="$(jq -rs '[.[] | select(.reason == "compiler-artifact" and .target.name == "uid_daemon" and (.target.kind | index("test"))) | .executable] | first // empty' /tmp/thala-test-artifacts.jsonl)"
+          trust_exe="$(jq -rs '[.[] | select(.reason == "compiler-artifact" and .target.name == "trust" and (.target.kind | index("test"))) | .executable] | first // empty' /tmp/thala-test-artifacts.jsonl)"
+          worktree_exe="$(jq -rs '[.[] | select(.reason == "compiler-artifact" and .target.name == "worktree" and (.target.kind | index("test"))) | .executable] | first // empty' /tmp/thala-test-artifacts.jsonl)"
+          skills_exe="$(jq -rs '[.[] | select(.reason == "compiler-artifact" and .target.name == "skills" and (.target.kind | index("test"))) | .executable] | first // empty' /tmp/thala-test-artifacts.jsonl)"
+          monitor_exe="$(jq -rs '[.[] | select(.reason == "compiler-artifact" and .target.name == "monitor" and (.target.kind | index("test"))) | .executable] | first // empty' /tmp/thala-test-artifacts.jsonl)"
+          if [[ -z "$uid_exe" || ! -x "$uid_exe" || -z "$uid_daemon_exe" || ! -x "$uid_daemon_exe" || -z "$trust_exe" || ! -x "$trust_exe" || -z "$worktree_exe" || ! -x "$worktree_exe" || -z "$skills_exe" || ! -x "$skills_exe" || -z "$monitor_exe" || ! -x "$monitor_exe" ]]; then
+            echo "Could not locate all root-mode integration-test executables (uid, uid_daemon, trust, worktree, skills, and monitor)"
+            cat cargo-test-build.stderr
+            exit 1
+          fi
+          sudo groupadd --gid 23003 thala-test-core
+          sudo groupadd --gid 23004 thala-test-jobs
+          sudo useradd --uid 23001 --gid 23004 --no-create-home --shell /usr/sbin/nologin thala-test-builder
+          sudo useradd --uid 23002 --gid 23004 --no-create-home --shell /usr/sbin/nologin thala-test-reviewer
+          sudo useradd --uid 23003 --gid 23003 --no-create-home --shell /usr/sbin/nologin thala-test-core
+          uid_list_status=0
+          "$uid_exe" --ignored --list > root-uid.list 2>&1 || uid_list_status=$?
+          cat root-uid.list
+          uid_expected=$(grep -Ec ': test$' root-uid.list || true)
+          uid_daemon_list_status=0
+          "$uid_daemon_exe" --ignored --list > root-uid-daemon.list 2>&1 || uid_daemon_list_status=$?
+          cat root-uid-daemon.list
+          uid_daemon_expected=$(grep -Ec ': test$' root-uid-daemon.list || true)
+          trust_list_status=0
+          "$trust_exe" --ignored --list > root-trust.list 2>&1 || trust_list_status=$?
+          cat root-trust.list
+          trust_expected=$(grep -Ec ': test$' root-trust.list || true)
+          worktree_list_status=0
+          "$worktree_exe" --ignored --list > root-worktree.list 2>&1 || worktree_list_status=$?
+          cat root-worktree.list
+          monitor_list_status=0
+          "$monitor_exe" --ignored --list > root-monitor.list 2>&1 || monitor_list_status=$?
+          cat root-monitor.list
+          worktree_expected=$(grep -Ec ': test$' root-worktree.list || true)
+          monitor_expected=$(grep -Ec ': test$' root-monitor.list || true)
+          skills_list_status=0
+          "$skills_exe" --ignored --list > root-skills.list 2>&1 || skills_list_status=$?
+          cat root-skills.list
+          skills_expected=$(grep -Ec ': test$' root-skills.list || true)
+          if (( uid_list_status != 0 || uid_daemon_list_status != 0 || trust_list_status != 0 || worktree_list_status != 0 || skills_list_status != 0 || monitor_list_status != 0 || uid_expected == 0 || uid_daemon_expected == 0 || trust_expected == 0 || worktree_expected == 0 || skills_expected == 0 || monitor_expected == 0 )); then
+            echo "Could not enumerate ignored root-mode tests (uid status=$uid_list_status count=$uid_expected; uid_daemon status=$uid_daemon_list_status count=$uid_daemon_expected; trust status=$trust_list_status count=$trust_expected; worktree status=$worktree_list_status count=$worktree_expected; skills status=$skills_list_status count=$skills_expected; monitor status=$monitor_list_status count=$monitor_expected)"
+            cat root-uid.list root-uid-daemon.list root-trust.list root-worktree.list root-skills.list root-monitor.list
+            exit 1
+          fi
+
+          # Root-mode jobs execute Cargo from the runner's rustup toolchain.
+          # Let the isolated persona UID traverse /home/runner to reach it.
+          sudo chmod o+x "$HOME"
+          uid_status=0
+          timeout --kill-after=30 900 sudo env -u SUDO_UID -u SUDO_GID -u SUDO_USER RUSTUP_HOME="$RUSTUP_HOME" "$uid_exe" --ignored --format pretty --test-threads=1 > root-uid.log 2>&1 || uid_status=$?
+          uid_daemon_status=0
+          timeout --kill-after=30 900 sudo env -u SUDO_UID -u SUDO_GID -u SUDO_USER RUSTUP_HOME="$RUSTUP_HOME" "$uid_daemon_exe" --ignored --format pretty --test-threads=1 > root-uid-daemon.log 2>&1 || uid_daemon_status=$?
+          trust_status=0
+          timeout --kill-after=30 900 sudo env -u SUDO_UID -u SUDO_GID -u SUDO_USER RUSTUP_HOME="$RUSTUP_HOME" "$trust_exe" --ignored --format pretty --test-threads=1 > root-trust.log 2>&1 || trust_status=$?
+          worktree_status=0
+          timeout --kill-after=30 900 sudo env -u SUDO_UID -u SUDO_GID -u SUDO_USER RUSTUP_HOME="$RUSTUP_HOME" "$worktree_exe" --ignored --format pretty --test-threads=1 > root-worktree.log 2>&1 || worktree_status=$?
+          skills_status=0
+          timeout --kill-after=30 900 sudo env -u SUDO_UID -u SUDO_GID -u SUDO_USER RUSTUP_HOME="$RUSTUP_HOME" "$skills_exe" --ignored --format pretty --test-threads=1 > root-skills.log 2>&1 || skills_status=$?
+          monitor_status=0
+          timeout --kill-after=30 900 sudo env -u SUDO_UID -u SUDO_GID -u SUDO_USER RUSTUP_HOME="$RUSTUP_HOME" "$monitor_exe" --ignored --format pretty --test-threads=1 > root-monitor.log 2>&1 || monitor_status=$?
+          cat root-uid.log
+          cat root-uid-daemon.log
+          cat root-trust.log
+          cat root-worktree.log
+          cat root-skills.log
+          cat root-monitor.log
+          count_listed_results() {
+            local list_file="$1"
+            local log_file="$2"
+            local count=0
+            local test_name
+            while IFS= read -r test_name; do
+              if grep -Fxq "test $test_name ... ok" "$log_file" || \
+                 grep -Fxq "test $test_name ... FAILED" "$log_file"; then
+                count=$((count + 1))
+              fi
+            done < <(sed -n 's/: test$//p' "$list_file")
+            printf '%s\n' "$count"
+          }
+          uid_count=$(count_listed_results root-uid.list root-uid.log)
+          uid_daemon_count=$(count_listed_results root-uid-daemon.list root-uid-daemon.log)
+          trust_count=$(count_listed_results root-trust.list root-trust.log)
+          worktree_count=$(count_listed_results root-worktree.list root-worktree.log)
+          skills_count=$(count_listed_results root-skills.list root-skills.log)
+          monitor_count=$(count_listed_results root-monitor.list root-monitor.log)
+          if (( uid_count != uid_expected || uid_daemon_count != uid_daemon_expected || trust_count != trust_expected || worktree_count != worktree_expected || skills_count != skills_expected || monitor_count != monitor_expected )); then
+            echo "Root-mode execution count mismatch: uid $uid_count/$uid_expected, uid_daemon $uid_daemon_count/$uid_daemon_expected, trust $trust_count/$trust_expected, worktree $worktree_count/$worktree_expected, skills $skills_count/$skills_expected, monitor $monitor_count/$monitor_expected"
+            exit 1
+          fi
+          if (( uid_status != 0 || uid_daemon_status != 0 || trust_status != 0 || worktree_status != 0 || skills_status != 0 || monitor_status != 0 )); then
+            echo "Root-mode tests failed: uid exit=$uid_status, uid_daemon exit=$uid_daemon_status, trust exit=$trust_status, worktree exit=$worktree_status, skills exit=$skills_status, monitor exit=$monitor_status"
+            exit 1
+          fi
+          echo "Executed root-mode tests: $uid_count+$uid_daemon_count+$trust_count+$worktree_count+$skills_count+$monitor_count=$((uid_count + uid_daemon_count + trust_count + worktree_count + skills_count + monitor_count)) (matches --ignored --list)"
+      - name: crash points compile out without test-support
+        shell: bash
+        run: |
+          cargo build -p thala-daemon --release --target-dir target/no-test-support
+          cargo test -p thala-daemon --release --no-default-features --lib crash_point::ci_crash_point_compiled_out_without_test_support -- --exact
+          cargo test -p thala-daemon --features test-support --test envelope ci_crash_point_enabled_aborts_child_process -- --exact
+          cargo test -p thala-daemon --features test-support --test envelope ci_crash_point_uses_snake_case_wire_name -- --exact
+      - name: free Linux build artifacts before the Windows cross-checks
+        # Linux 測試已跑完；cross-check 用獨立的 target/x86_64-pc-windows-gnu，刪掉 host 的 debug 產物避免 runner 磁碟耗盡。
+        run: |
+          df -h /
+          du -sh target/debug target/no-test-support 2>/dev/null || true
+          rm -rf target/debug target/no-test-support
+          df -h /
       - name: windows cross-check
         run: cargo check --workspace --all-targets --target x86_64-pc-windows-gnu
-      - name: thala-domain 禁字依賴檢查（純領域不得依賴 rusqlite／tokio／rand／chrono／thala-git）
+      - name: daemon test-support Windows cross-check
+        run: cargo check -p thala-daemon --features test-support --all-targets --target x86_64-pc-windows-gnu
+      - name: windows-target clippy
+        run: cargo clippy -p thala-daemon --target x86_64-pc-windows-gnu --all-targets -- -D warnings
+      - name: daemon test-support Windows-target clippy
+        run: cargo clippy -p thala-daemon --features test-support --all-targets --target x86_64-pc-windows-gnu -- -D warnings
+      - name: thala-domain 禁字依賴檢查
         run: |
-          if cargo tree -p thala-domain -e normal | grep -E "rusqlite|tokio|rand|chrono|thala-git"; then
+          domain_tree=$(cargo tree -p thala-domain -e normal --target all) || exit $?
+          if grep -E "rusqlite|tokio|rand|chrono|thala-git|thala-store|thala-daemon" <<<"$domain_tree"; then
             echo "thala-domain 出現禁用依賴"
+            exit 1
+          fi
+          direct_tree=$(cargo tree -p thala-domain -e normal --depth 1 --prefix none --target all) || exit $?
+          if grep -E '^(libc|windows-sys|getrandom) v' <<<"$direct_tree"; then
+            echo "thala-domain 出現禁用的平台直接依賴"
+            exit 1
+          fi
+      - name: thala-daemon production tree 不啟用 fixtures
+        run: |
+          daemon_tree=$(cargo tree -p thala-daemon -e normal,features --target all) || exit $?
+          if grep -F 'thala-store feature "fixtures"' <<<"$daemon_tree"; then
+            echo "thala-daemon production dependency tree 啟用了 fixtures"
             exit 1
           fi
 
@@ -83,5 +240,32 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
+      - name: PowerShell 版本 (>= 7.4)
+        shell: pwsh
+        run: |
+          $version = $PSVersionTable.PSVersion
+          Write-Host "PowerShell $version"
+          if ($version -lt [Version]"7.4") {
+            throw "需要 PowerShell >= 7.4，實際為 $version"
+          }
+      - name: thala-daemon production tree 不啟用 fixtures
+        shell: pwsh
+        run: |
+          $tree = cargo tree -p thala-daemon -e normal,features --target all
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($tree -match 'thala-store feature "fixtures"') {
+            throw "thala-daemon production dependency tree 啟用了 fixtures"
+          }
       - name: test
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
+      - name: daemon test-support and Windows test execution count
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test -p thala-daemon --features test-support --no-fail-fast -- --format pretty 2>&1 | tee daemon-test-support.log
+          count=$(grep -Ec '^test (linux_|windows_).* \.\.\. ok$' daemon-test-support.log || true)
+          if (( count == 0 )); then
+            echo "No windows_ tests were executed"
+            exit 1
+          fi
+          echo "Executed platform tests: $count"

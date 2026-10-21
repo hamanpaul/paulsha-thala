@@ -1,0 +1,238 @@
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+
+pub const MAX_ENVELOPE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Distinguishes the temporaries of every write this process makes, even when writers share a
+/// target concurrently.
+static TEMPORARY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+const TEMPORARY_NAME_ATTEMPTS: usize = 16;
+
+/// Atomically replace a JSON document after syncing its temporary file.
+pub fn write_json_atomic(path: impl AsRef<Path>, value: &impl Serialize) -> io::Result<()> {
+    let path = path.as_ref();
+    let temporary = write_json_temporary(path, value)?;
+    let result = rename_json_temporary(&temporary, path);
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+/// Writes the document to a temporary beside `path` and returns the temporary's path. The caller
+/// renames it onto `path`. A failed write removes its own temporary.
+pub fn write_json_temporary(path: impl AsRef<Path>, value: &impl Serialize) -> io::Result<PathBuf> {
+    let path = path.as_ref();
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let bytes = serde_json::to_vec(value).map_err(invalid_data)?;
+    remove_stale_temporary_file(&legacy_temporary_path(path))?;
+    let (temporary, mut file) = create_unique_temporary_file(path)?;
+    let written = file.write_all(&bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = written {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
+    Ok(temporary)
+}
+
+/// Creates a temporary whose name no concurrent writer shares. `create_new` refuses any name that
+/// is already taken, so a collision with another writer retries under the next sequence number.
+fn create_unique_temporary_file(path: &Path) -> io::Result<(PathBuf, File)> {
+    for _ in 0..TEMPORARY_NAME_ATTEMPTS {
+        let sequence = TEMPORARY_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let temporary = temporary_path(path, std::process::id(), sequence);
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options
+                .mode(0o640)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        }
+        match options.open(&temporary) {
+            Ok(file) => return Ok((temporary, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "no unused temporary name for the atomic write",
+    ))
+}
+
+/// Whether a failed `MoveFileExW` replacement is worth retrying on Windows. ACCESS_DENIED (5)
+/// is what a replacement reports while another replacement or deletion of the same target is in
+/// flight; SHARING_VIOLATION (32) and LOCK_VIOLATION (33) are a reader or scanner holding a file
+/// open. Other codes are not transient and fail at once.
+pub fn is_transient_replace_error(code: i32) -> bool {
+    matches!(code, 5 | 32 | 33)
+}
+
+pub fn rename_json_temporary(temporary: &Path, target: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        crate::platform::windows::replace_file_atomic(temporary, target)?;
+        Ok(())
+    }
+    #[cfg(unix)]
+    {
+        fs::rename(temporary, target)?;
+        let parent = target
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        File::open(parent)?.sync_all()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        fs::rename(temporary, target)?;
+        let parent = target
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        File::open(parent)?.sync_all()
+    }
+}
+
+fn remove_stale_temporary_file(path: &Path) -> io::Result<()> {
+    match open_nofollow(path) {
+        Ok(file) => {
+            if !file.metadata()?.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "temporary runtime output is not a regular file",
+                ));
+            }
+            drop(file);
+            fs::remove_file(path)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Reads a runtime document that Core replaces atomically. On Windows the read shares delete access
+/// so an open reader never blocks Core's rename; Unix keeps the plain read it always used.
+pub fn read_runtime_document(path: &Path) -> io::Result<Vec<u8>> {
+    #[cfg(windows)]
+    {
+        read_limited_nofollow(path, MAX_ENVELOPE_BYTES)
+    }
+    #[cfg(not(windows))]
+    {
+        fs::read(path)
+    }
+}
+
+pub fn read_json<T: DeserializeOwned>(path: impl AsRef<Path>) -> io::Result<T> {
+    let bytes = read_limited_nofollow(path.as_ref(), MAX_ENVELOPE_BYTES)?;
+    serde_json::from_slice(&bytes).map_err(invalid_data)
+}
+
+pub fn read_limited_nofollow(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+    let file = open_nofollow(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > limit as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "runtime input is not a regular file within the size limit",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "runtime input exceeds the size limit",
+        ));
+    }
+    Ok(bytes)
+}
+
+pub fn append_log(path: impl AsRef<Path>) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o640);
+    }
+    options.open(path)
+}
+
+/// `<name>.<pid>.<sequence>.tmp` beside the target. The process id and the process-wide sequence
+/// make the name distinct per write; `create_new` still arbitrates any collision across processes.
+fn temporary_path(path: &Path, process: u32, sequence: u64) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(format!(".{process}.{sequence}.tmp"));
+    PathBuf::from(name)
+}
+
+/// `<name>.tmp`, the fixed name older writers used. Nothing creates it now; the next write removes
+/// a leftover from a writer that crashed before this change.
+fn legacy_temporary_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".tmp");
+    PathBuf::from(name)
+}
+
+#[cfg(unix)]
+fn open_nofollow(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+}
+
+#[cfg(windows)]
+fn open_nofollow(path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_SHARE_READ: u32 = 0x1;
+    const FILE_SHARE_WRITE: u32 = 0x2;
+    const FILE_SHARE_DELETE: u32 = 0x4;
+    // Without FILE_SHARE_DELETE, a reader that is open when Core renames a new document onto the
+    // path makes the rename fail with a sharing violation (see platform::windows::replace_file_atomic).
+    let file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    use std::os::windows::fs::MetadataExt;
+    if file.metadata()?.file_attributes() & 0x400 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "runtime input is a reparse point",
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_nofollow(path: &Path) -> io::Result<File> {
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "runtime input is a symlink",
+        ));
+    }
+    File::open(path)
+}
+
+fn invalid_data(error: impl std::fmt::Display) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, error.to_string())
+}

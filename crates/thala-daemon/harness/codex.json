@@ -1,0 +1,33 @@
+{
+  "harness": "codex",
+  "subscription": "codex",
+  "executable_env": "THALA_CODEX_BIN",
+  "commands": {
+    "version": ["--version"],
+    "login_status": ["login", "status"]
+  },
+  "markers": [
+    ["rate limited", "rate_limited"],
+    ["rate_limit_exceeded", "rate_limited"],
+    ["sandbox panic", "sandbox_denied"],
+    ["400", "config_invalid"],
+    ["weekly quota exhausted", "weekly_quota_exhausted"],
+    ["weekly quota low", "weekly_quota_low"],
+    ["five-hour quota exhausted", "five_hour_exhausted"],
+    ["authentication required", "auth_required"],
+    ["auth required", "auth_required"],
+    ["sandbox denied", "sandbox_denied"],
+    ["config invalid", "config_invalid"],
+    ["model unavailable", "model_unavailable"],
+    ["output unparseable", "output_unparseable"],
+    ["capacity unavailable", "capacity_unavailable"]
+  ],
+  "models": ["gpt-6-luna", "gpt-6-astra"],
+  "model_aliases": [],
+  "launch_argv": ["exec", "--json", "-m", "{model}", "--skip-git-repo-check", "--sandbox", "workspace-write", "-"],
+  "identity_pointer": "codex-rollout:turn_context.payload.model",
+  "skill_support": "materialized_directory",
+  "skill_usage_reporting": true,
+  "credential_files": [".codex/auth.json"],
+  "dispatch_enabled": true
+}

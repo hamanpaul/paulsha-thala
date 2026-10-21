@@ -11,6 +11,16 @@ pub struct AgentModel {
     pub model: String,
 }
 
+impl AgentModel {
+    /// Reserved identity for local gate stages, which do not invoke a harness.
+    pub fn local_gate() -> Self {
+        Self {
+            harness: "local".into(),
+            model: "gate".into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Authorization {
@@ -27,6 +37,8 @@ pub struct Authorization {
     pub cancel_running_on_tighten: bool,
     pub require_plan_review_on_risk: bool,
     pub blocked_ask_after_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub same_uid_opt_in: bool,
 }
 
 impl Authorization {
@@ -80,6 +92,7 @@ mod tests {
             cancel_running_on_tighten: false,
             require_plan_review_on_risk: false,
             blocked_ask_after_secs: None,
+            same_uid_opt_in: false,
         }
     }
 
@@ -118,5 +131,61 @@ mod tests {
         let decoded: Authorization = serde_json::from_value(encoded).unwrap();
         assert_eq!(decoded.allowed_agent_models, vec![first.clone(), first]);
         assert_eq!(decoded.validate(), Err(DomainError::DuplicateAgentModel));
+    }
+
+    #[test]
+    fn authorization_same_uid_opt_in_default_false_digest_unchanged() {
+        #[derive(Serialize)]
+        struct LegacyAuthorization<'a> {
+            version: u32,
+            allowed_agent_models: &'a [AgentModel],
+            retry_limit: u32,
+            adversarial_review_limit: u32,
+            allowed_git_operations: &'a BTreeSet<GitOperationKind>,
+            api_fallback: ApiFallback,
+            auto_adopt_judgment: &'a BTreeMap<JudgmentPoint, QualificationKey>,
+            independence: IndependenceRequirement,
+            max_concurrent_jobs_global: u32,
+            max_concurrent_jobs_per_subscription: u32,
+            cancel_running_on_tighten: bool,
+            require_plan_review_on_risk: bool,
+            blocked_ask_after_secs: Option<u64>,
+        }
+
+        let auth = authorization(vec![model("codex", "model-a")]);
+        let legacy = LegacyAuthorization {
+            version: auth.version,
+            allowed_agent_models: &auth.allowed_agent_models,
+            retry_limit: auth.retry_limit,
+            adversarial_review_limit: auth.adversarial_review_limit,
+            allowed_git_operations: &auth.allowed_git_operations,
+            api_fallback: auth.api_fallback,
+            auto_adopt_judgment: &auth.auto_adopt_judgment,
+            independence: auth.independence,
+            max_concurrent_jobs_global: auth.max_concurrent_jobs_global,
+            max_concurrent_jobs_per_subscription: auth.max_concurrent_jobs_per_subscription,
+            cancel_running_on_tighten: auth.cancel_running_on_tighten,
+            require_plan_review_on_risk: auth.require_plan_review_on_risk,
+            blocked_ask_after_secs: auth.blocked_ask_after_secs,
+        };
+        assert!(!auth.same_uid_opt_in);
+        assert_eq!(
+            serde_json::to_vec(&auth).unwrap(),
+            serde_json::to_vec(&legacy).unwrap(),
+            "false opt-in preserves the previous canonical JSON bytes"
+        );
+        assert_eq!(auth.content_digest(), Digest::of(&legacy));
+        let json = serde_json::to_value(&auth).unwrap();
+        assert!(json.get("same_uid_opt_in").is_none());
+        let decoded: Authorization = serde_json::from_value(json.clone()).unwrap();
+        assert!(!decoded.same_uid_opt_in);
+
+        let mut opted_in = decoded;
+        opted_in.same_uid_opt_in = true;
+        let opted_in_json = serde_json::to_value(&opted_in).unwrap();
+        assert_eq!(opted_in_json["same_uid_opt_in"], true);
+        let round_trip: Authorization = serde_json::from_value(opted_in_json).unwrap();
+        assert!(round_trip.same_uid_opt_in);
+        assert_ne!(round_trip.content_digest(), auth.content_digest());
     }
 }

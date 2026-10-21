@@ -11,6 +11,7 @@ use crate::persona::Persona;
 use crate::plan::{Stage, StageInput};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -31,13 +32,20 @@ pub fn worktree_intent_for(
     root: &str,
 ) -> WorktreeIntent {
     let id = WorktreeId(format!("{}@{}", job.job, job.attempt));
-    let path = format!(
-        "{}/{}/{}/{}",
-        root.trim_end_matches('/'),
-        claim,
-        job.job,
-        job.attempt
-    );
+    // 逐段 `Path::join` 組路徑，分隔符由平台決定（Windows 不混用 `/`）。去掉尾端 `/` 後若為空
+    // （原字串拼接的 root 為 "" 或 "/"），以 "/" 為底，避免 `Path::new("")` 變成相對路徑。
+    let trimmed_root = root.trim_end_matches('/');
+    let base = if trimmed_root.is_empty() {
+        "/"
+    } else {
+        trimmed_root
+    };
+    let path = Path::new(base)
+        .join(claim.to_string())
+        .join(job.job.to_string())
+        .join(job.attempt.to_string())
+        .to_string_lossy()
+        .into_owned();
     let branch = (stage.persona == Persona::Builder)
         .then(|| BranchName(format!("thala/{}/{}/{}", claim, stage.id, job.attempt)));
     let temp_ref = stage
@@ -192,7 +200,12 @@ pub fn worktree_condition(facts: &ClaimFacts, record: &WorktreeRecord) -> Worktr
         .any(|candidate| facts.cleanup_candidate_references.contains(candidate));
     let not_referenced = !referenced_by_another_claim
         && !facts.jobs.iter().any(|current| {
+            // 依 m3-wp12b-r9-rulings (a)：已收取的 job 已消費其輸入，候選由 ref 保存，不再參照 builder worktree。
             current.current
+                && !matches!(
+                    &current.state,
+                    crate::job::JobState::Terminal { collected: true }
+                )
                 && (current
                     .input
                     .candidate_input
@@ -223,6 +236,16 @@ pub fn worktree_condition(facts: &ClaimFacts, record: &WorktreeRecord) -> Worktr
         output_preserved,
         not_referenced,
     }
+}
+
+/// Extends the original worktree condition with durable process-tree exit records.
+pub fn worktree_condition_with_exit(
+    facts: &ClaimFacts,
+    record: &WorktreeRecord,
+) -> WorktreeCondition {
+    let mut condition = worktree_condition(facts, record);
+    condition.process_exited |= facts.exited_process_trees.contains(&record.intent.job);
+    condition
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

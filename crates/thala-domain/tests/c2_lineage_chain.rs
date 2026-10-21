@@ -163,6 +163,7 @@ fn add_source_candidate_ref(facts: &mut ClaimFacts, source_commit: &CommitId) {
         expected_result: Some(ExpectedResult::ResultTree(tree.clone())),
         ship_candidate: None,
         candidate: Some(candidate.clone()),
+        child_candidate: None,
         requested_seq: Seq(facts.observed_seq.0 + 1),
         result: Some(GitOperationResult::Succeeded {
             receipt: None,
@@ -224,6 +225,7 @@ fn add_resync_result(
         expected_result: None,
         ship_candidate: None,
         candidate: None,
+        child_candidate: None,
         requested_seq: Seq(facts.observed_seq.0 + 9),
         result: Some(GitOperationResult::Succeeded {
             receipt: None,
@@ -756,6 +758,7 @@ fn c2_1356_review_reused_by_lineage_integration_not() {
         work_diff: parent_work_diff,
         spec_version: facts.spec.version,
         source_candidate: parent_id.clone(),
+        ship_candidate_id: None,
     };
     facts.decisions.push(Decision {
         id: DecisionId::from("c2-1356-final-approval"),
@@ -915,6 +918,7 @@ fn c2_1356_imported_false_claim_rejected_on_both_paths() {
         work_diff: work_diff.clone(),
         spec_version: imported_facts.spec.version,
         source_candidate: original.id.clone(),
+        ship_candidate_id: None,
     };
     imported_facts.decisions.push(Decision {
         id: DecisionId::from("c2-1356-imported-final-approval"),

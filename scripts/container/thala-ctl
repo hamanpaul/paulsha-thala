@@ -80,6 +80,13 @@ thala_ctl_output="$(set -e; main "$@" 2>&1)"
 thala_ctl_status=$?
 set -e
 case "$thala_ctl_status" in 0|2|3|4|5) ;; *) thala_ctl_status=4;; esac
+# 頂層 help 是含可解析子命令清單的直接回應，不屬於包裝後的內層輸出。
+case "${1:-help}" in
+  help|-h|--help)
+    printf '%s\n' "$thala_ctl_output"
+    exit "$thala_ctl_status"
+    ;;
+esac
 # Image transitions: sole verdict is the first line, inner output indented below.
 case "${1:-}" in
   upgrade-image|rollback-image)
@@ -99,13 +106,11 @@ case "$thala_ctl_status:${thala_ctl_output%%$'\n'*}" in
   0:OK*|3:REFUSED*|[245]:FAILED*)
     # Wrapped inner commands (exec, ...) may echo their own verdict: keep only
     # the first line as the verdict and indent the rest (m4-wp14d-r4-rulings (a)).
-    if [[ "$(printf '%s\n' "$thala_ctl_output" | grep -c -E '^(OK|REFUSED|FAILED)( |$)')" -gt 1 ]]; then
-      printf '%s\n' "${thala_ctl_output%%$'\n'*}"
-      if [[ "$thala_ctl_output" == *$'\n'* ]]; then
-        printf '%s\n' "${thala_ctl_output#*$'\n'}" | sed -e '/^$/!s/^/  /'
-      fi
-      exit "$thala_ctl_status"
-    fi ;;
+    printf '%s\n' "${thala_ctl_output%%$'\n'*}"
+    if [[ "$thala_ctl_output" == *$'\n'* ]]; then
+      printf '%s\n' "${thala_ctl_output#*$'\n'}" | sed -e '/^$/!s/^/  /'
+    fi
+    exit "$thala_ctl_status" ;;
   *)
     case "$thala_ctl_status" in
       0) printf 'OK 命令完成\n';;

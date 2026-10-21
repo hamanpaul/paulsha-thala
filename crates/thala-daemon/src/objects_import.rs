@@ -915,33 +915,55 @@ mod tests {
         let connection = thala_store::connection::open_in_memory().unwrap();
         let job = seed_job(&connection);
         let mut launch = launch_for(job.clone(), &worktree, &attempt, &shared);
-        launch.launch_commit = Some(launch_commit);
+        launch.launch_commit = Some(launch_commit.clone());
         let git_cli = GitCli::open(&repo).unwrap();
         let paths = paths_for(directory.path());
-        let lstat_timeout = Duration::from_secs(2);
-        let lstat_started = std::time::Instant::now();
-        let accepted = import_attempt(
-            &connection,
-            &git_cli,
-            &paths,
-            lstat_timeout.as_secs(),
-            &job,
-            &launch,
-        )
-        .unwrap();
-        let lstat_elapsed = lstat_started.elapsed();
+        let lstat_timeout = Duration::from_secs(600);
+        let diagnostic_path = Path::new(&paths.state_dir).join("daemon-doctor.json");
+        let lstat_root = directory.path().to_path_buf();
+        let lstat_repo = repo.clone();
+        let lstat_worktree = worktree.clone();
+        let lstat_attempt = attempt.clone();
+        let lstat_shared = shared.clone();
+        let lstat_launch_commit = launch_commit.clone();
+        let (finished, outcome) = std::sync::mpsc::channel();
+        let import = std::thread::spawn(move || {
+            let connection = thala_store::connection::open_in_memory().unwrap();
+            let job = seed_job(&connection);
+            let mut launch =
+                launch_for(job.clone(), &lstat_worktree, &lstat_attempt, &lstat_shared);
+            launch.launch_commit = Some(lstat_launch_commit);
+            let git_cli = GitCli::open(&lstat_repo).unwrap();
+            let paths = paths_for(&lstat_root);
+            let accepted = import_attempt(
+                &connection,
+                &git_cli,
+                &paths,
+                lstat_timeout.as_secs(),
+                &job,
+                &launch,
+            );
+            finished.send(accepted).unwrap();
+        });
+        let accepted = match outcome.recv_timeout(Duration::from_secs(60)) {
+            Ok(accepted) => {
+                import.join().unwrap();
+                accepted.unwrap()
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!(
+                "lstat path waited for the configured timeout instead of rejecting immediately"
+            ),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                import.join().unwrap();
+                panic!("lstat import worker exited without returning a result")
+            }
+        };
         assert!(!accepted, "a fifo pack must be rejected");
         assert!(doctor_has_rejection(&paths));
-        // The lstat path must reject before reading the FIFO. Retain a bound derived from
-        // the configured 2 s timeout (2x + 3 s scheduling/doctor headroom), and distinguish
-        // immediate validation rejection from a command that waited for its timeout.
-        let lstat_allowed = lstat_timeout * 2 + Duration::from_secs(3);
-        assert!(
-            lstat_elapsed <= lstat_allowed,
-            "lstat rejection exceeded {lstat_allowed:?}: {lstat_elapsed:?}"
-        );
-        let diagnostic =
-            fs::read_to_string(Path::new(&paths.state_dir).join("daemon-doctor.json")).unwrap();
+        // Correct validation rejects the FIFO before any Git command reads it. If that check
+        // regresses, the 600 s import timeout would wait on the FIFO; the 60 s watchdog bounds
+        // the test without making a loaded host's scheduling delay the rejection oracle.
+        let diagnostic = fs::read_to_string(diagnostic_path).unwrap();
         assert!(
             diagnostic.contains("不是一般檔")
                 && diagnostic.contains(&fifo.to_string_lossy().to_string()),

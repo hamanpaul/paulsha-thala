@@ -918,9 +918,35 @@ mod tests {
         launch.launch_commit = Some(launch_commit);
         let git_cli = GitCli::open(&repo).unwrap();
         let paths = paths_for(directory.path());
-        let accepted = import_attempt(&connection, &git_cli, &paths, 2, &job, &launch).unwrap();
+        let lstat_timeout = Duration::from_secs(2);
+        let lstat_started = std::time::Instant::now();
+        let accepted = import_attempt(
+            &connection,
+            &git_cli,
+            &paths,
+            lstat_timeout.as_secs(),
+            &job,
+            &launch,
+        )
+        .unwrap();
+        let lstat_elapsed = lstat_started.elapsed();
         assert!(!accepted, "a fifo pack must be rejected");
         assert!(doctor_has_rejection(&paths));
+        // The lstat path must reject before reading the FIFO. Retain a bound derived from
+        // the configured 2 s timeout (2x + 3 s scheduling/doctor headroom), and distinguish
+        // immediate validation rejection from a command that waited for its timeout.
+        let lstat_allowed = lstat_timeout * 2 + Duration::from_secs(3);
+        assert!(
+            lstat_elapsed <= lstat_allowed,
+            "lstat rejection exceeded {lstat_allowed:?}: {lstat_elapsed:?}"
+        );
+        let diagnostic =
+            fs::read_to_string(Path::new(&paths.state_dir).join("daemon-doctor.json")).unwrap();
+        assert!(
+            diagnostic.contains("不是一般檔")
+                && diagnostic.contains(&fifo.to_string_lossy().to_string()),
+            "the FIFO must be rejected by lstat, not by command timeout: {diagnostic}"
+        );
         // Independently exercise the deadline layer with a referenced FIFO, bypassing only lstat.
         fs::remove_dir_all(&attempt).unwrap();
         commit_in_attempt(&repo, &worktree, &attempt, &shared, "fifo timeout\n");

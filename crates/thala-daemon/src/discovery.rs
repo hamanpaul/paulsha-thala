@@ -1509,6 +1509,13 @@ fn toolchain_contains(toolchain_executables: &BTreeMap<String, String>, name: &s
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    // Per-thread injection keeps parallel discovery tests isolated, including during panic.
+    static TEST_DISCOVERY_CLOCK: std::cell::RefCell<Option<(Instant, Arc<AtomicU64>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 fn run_discovery_process_as(
     executable: &str,
     argv: &[String],
@@ -1516,7 +1523,40 @@ fn run_discovery_process_as(
     timeout_secs: u64,
     discovery_uid: Option<(u32, u32)>,
 ) -> CommandOutcome {
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
+    #[cfg(test)]
+    let now = || {
+        TEST_DISCOVERY_CLOCK.with(|clock| {
+            clock
+                .borrow()
+                .as_ref()
+                .map_or_else(Instant::now, |(start, elapsed)| {
+                    *start + Duration::from_millis(elapsed.load(Ordering::SeqCst))
+                })
+        })
+    };
+    #[cfg(not(test))]
+    let now = Instant::now;
+    run_discovery_process_as_with_clock(
+        executable,
+        argv,
+        environment,
+        timeout_secs,
+        discovery_uid,
+        now,
+    )
+}
+
+// Keep all command/pipe deadline checks on the same monotonic clock. Tests can advance it
+// independently of process and test-thread scheduling; cleanup still uses real watchdogs.
+fn run_discovery_process_as_with_clock(
+    executable: &str,
+    argv: &[String],
+    environment: &BTreeMap<String, String>,
+    timeout_secs: u64,
+    discovery_uid: Option<(u32, u32)>,
+    now: impl Fn() -> Instant,
+) -> CommandOutcome {
+    let deadline = now() + Duration::from_secs(timeout_secs.max(1));
     #[cfg(windows)]
     let (program, process_argv) = match windows_command_program(executable, argv, environment) {
         Ok(command) => command,
@@ -1664,7 +1704,7 @@ fn run_discovery_process_as(
                 exited = true;
                 break;
             }
-            Ok(None) if Instant::now() < deadline => {
+            Ok(None) if now() < deadline => {
                 thread::sleep(Duration::from_millis(10));
             }
             Ok(None) => {
@@ -1679,8 +1719,8 @@ fn run_discovery_process_as(
     }
     let mut stdout = None;
     let mut stderr = None;
-    while Instant::now() < deadline && (stdout.is_none() || stderr.is_none()) {
-        let remaining = deadline.saturating_duration_since(Instant::now());
+    while now() < deadline && (stdout.is_none() || stderr.is_none()) {
+        let remaining = deadline.saturating_duration_since(now());
         let wait = remaining.min(Duration::from_millis(20));
         if stdout.is_none() {
             if let Ok(bytes) = stdout_receiver.recv_timeout(wait) {
@@ -4290,6 +4330,10 @@ mod tests {
                 scenario_path.to_string_lossy().into_owned(),
             ),
         ]);
+        let configured_timeout = Duration::from_secs(1);
+        let started = Instant::now();
+        let clock = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let runner_clock = clock.clone();
         let runner = ScopedCommandRunner::new(
             HarnessKind::Codex,
             "THALA_CODEX_BIN".into(),
@@ -4302,48 +4346,72 @@ mod tests {
         );
         let (sender, receiver) = mpsc::channel();
         let runner_thread = thread::spawn(move || {
+            struct ResetClock;
+            impl Drop for ResetClock {
+                fn drop(&mut self) {
+                    TEST_DISCOVERY_CLOCK.with(|clock| {
+                        clock.replace(None);
+                    });
+                }
+            }
+            TEST_DISCOVERY_CLOCK.with(|clock| {
+                clock.replace(Some((started, runner_clock)));
+            });
+            let _reset = ResetClock;
             let outcome = runner.run(
                 "THALA_CODEX_BIN",
                 &["--version".into()],
                 &BTreeMap::new(),
-                1,
+                configured_timeout.as_secs(),
             );
-            // Stamp completion inside the runner thread so receiver scheduling cannot inflate it.
-            let _ = sender.send((outcome, Instant::now()));
+            let _ = sender.send(outcome);
         });
 
         let deadline = Instant::now() + Duration::from_secs(30);
-        while !child_pid_path.is_file() && Instant::now() < deadline {
+        let parent_has_exited = || {
+            let Some(pid) = fs::read_to_string(&child_pid_path)
+                .ok()
+                .and_then(|text| text.trim().parse::<u32>().ok())
+            else {
+                return false;
+            };
+            let Some(parent) = fs::read_to_string(format!("/proc/{pid}/status"))
+                .ok()
+                .and_then(|status| {
+                    status
+                        .lines()
+                        .find_map(|line| line.strip_prefix("PPid:")?.trim().parse::<u32>().ok())
+                })
+            else {
+                return false;
+            };
+            match fs::read_link(format!("/proc/{parent}/exe")) {
+                Ok(executable) => executable != fake,
+                Err(error) => error.kind() == io::ErrorKind::NotFound, // exited/zombie parent
+            }
+        };
+        while !parent_has_exited() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));
         }
-        assert!(
-            child_pid_path.is_file(),
-            "fake harness did not create inherited-pipe child"
-        );
-        // The pid file is written by the fake parent right before it exits, i.e. inside the
-        // runner's configured one-second window, so `pipes_held_since` is within milliseconds
-        // of the runner's own start. The descendant keeps the pipes open for 300 seconds, so
-        // only the configured deadline can end the run. The 30-second watchdog merely bounds
-        // a runaway; the real assertion is the derived bound below.
-        let pipes_held_since = Instant::now();
-        let configured_timeout = Duration::from_secs(1);
+        // Do not expire the clock while the direct child is still running: that would test
+        // killing the parent instead of the inherited-pipe path after its normal exit.
+        let pipe_child_started = parent_has_exited();
+        // Advance exactly to the configured deadline, then require timeout before releasing
+        // the pipe holder. A fixed 10-second deadline cannot expire on this clock: it either
+        // hits the watchdog or returns success after release, both of which fail this test.
+        // The real 30-second watchdog bounds scheduling/cleanup only, not the deadline oracle.
+        clock.store(configured_timeout.as_millis() as u64, Ordering::SeqCst);
         let finished = receiver.recv_timeout(Duration::from_secs(30));
         fs::write(&release_path, b"release").unwrap();
         runner_thread.join().unwrap();
-        let (outcome, finished_at) = finished.unwrap_or_else(|error| {
-            panic!("discovery output readers did not finish before pipe-holder release: {error}")
+        assert!(
+            pipe_child_started,
+            "fake parent did not exit leaving an inherited-pipe child"
+        );
+        let outcome = finished.unwrap_or_else(|error| {
+            panic!("discovery did not time out at {configured_timeout:?} before pipe-holder release: {error}")
         });
         assert_eq!(outcome.exit_code, None, "command must time out");
-        // Bound = configured timeout x 2 + 3 s of kill/join/scheduling headroom (5 s total; the
-        // original wall-clock bound was 3 s). An implementation that ignores the configured
-        // one-second deadline (fixed 10 s, or waits for the pipe holder) finishes later than
-        // this and fails; load only moves the headroom, never the 10 s or 300 s alternatives.
-        let allowed = configured_timeout * 2 + Duration::from_secs(3);
-        let elapsed = finished_at.saturating_duration_since(pipes_held_since);
-        assert!(
-            elapsed <= allowed,
-            "discovery output readers outlived the configured {configured_timeout:?} deadline: {elapsed:?} > {allowed:?}"
-        );
     }
 
     #[cfg(all(target_os = "linux", feature = "test-support"))]

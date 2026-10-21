@@ -1121,6 +1121,60 @@ mod lifecycle {
         restore_with_periodic_workers(false);
     }
 
+    // A poll is pending while restore/SQLite maintenance prevents a readable snapshot.
+    // Each poll owns a fresh connection so it never pins the old DB between observations.
+    fn observe_release_promotions(
+        database: &Path,
+    ) -> Result<Option<(Vec<ReleasePromotionRecord>, u32)>, thala_store::connection::StoreError>
+    {
+        let observation = (|| {
+            let connection = thala_store::connection::open_read_only(database)?;
+            // open_read_only already uses the product's BUSY_TIMEOUT_MS. The restore may
+            // still be transitioning its journal when that wait expires under host load.
+            let records = thala_store::facts::load_release_promotions(&connection)?;
+            let version = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+            Ok((records, version))
+        })();
+        match observation {
+            Err(thala_store::connection::StoreError::MaintenanceInProgress) => Ok(None),
+            Err(thala_store::connection::StoreError::Sqlite(rusqlite::Error::SqliteFailure(
+                error,
+                _,
+            ))) if error.code == rusqlite::ErrorCode::DatabaseBusy => Ok(None),
+            result => result.map(Some),
+        }
+    }
+
+    #[test]
+    fn c8_d3_automatic_restore_observer_waits_for_sqlite_lock_and_releases_connection() {
+        let mut f = Fixture::new();
+        f.connection.take();
+        let database = Path::new(&f.config.paths.state_db);
+        let writer = rusqlite::Connection::open(database).unwrap();
+        writer
+            .pragma_update(None, "journal_mode", "DELETE")
+            .unwrap();
+        writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        assert!(
+            observe_release_promotions(database).unwrap().is_none(),
+            "an exclusive SQLite writer means the observation is still pending"
+        );
+        writer.execute_batch("ROLLBACK").unwrap();
+        drop(writer);
+        assert!(observe_release_promotions(database)
+            .unwrap()
+            .unwrap()
+            .0
+            .is_empty());
+        let exclusive = thala_store::connection::try_lock_maintenance_exclusive(database)
+            .expect("the pending and successful observations must release their shared lock");
+        drop(exclusive);
+        assert!(
+            observe_release_promotions(&f.root.path().join("missing.db")).is_err(),
+            "unrelated errors must still fail the observation"
+        );
+    }
+
     /// F-REL34 / F-CTL3: use real daemon threads and reopen each reader across DB replacement.
     fn restore_with_periodic_workers(automatic: bool) {
         let mut f = Fixture::new();
@@ -1220,23 +1274,21 @@ mod lifecycle {
                     "daemon exited: {}",
                     super::common::daemon::stderr_text(daemon.child())
                 );
-                let connection = match thala_store::connection::open_read_only(Path::new(
-                    &f.config.paths.state_db,
-                )) {
-                    Ok(connection) => connection,
-                    Err(thala_store::connection::StoreError::MaintenanceInProgress) => {
-                        // A restore owns the exclusive lock while replacing the DB. This observer
-                        // waits for a readable snapshot; it must not mistake maintenance for failure.
-                        assert!(
-                            start.elapsed() < Duration::from_secs(60),
-                            "restore never released maintenance lock:\n{}",
-                            super::common::daemon::stderr_text(daemon.child())
-                        );
-                        continue;
-                    }
-                    Err(error) => panic!("cannot observe restore: {error}"),
-                };
-                let records = thala_store::facts::load_release_promotions(&connection).unwrap();
+                // Busy/maintenance is a pending observation within the SAME 60-second
+                // restore deadline. Every poll drops its reader, including on DatabaseBusy;
+                // a leaked product lock still fails with diagnostics instead of being hidden.
+                let records = observe_release_promotions(Path::new(&f.config.paths.state_db))
+                    .unwrap_or_else(|error| panic!("cannot observe restore: {error}"));
+                if records.is_none() {
+                    assert!(
+                        start.elapsed() < Duration::from_secs(60),
+                        "restore never became readable (SQLite busy or maintenance):\n{}",
+                        super::common::daemon::stderr_text(daemon.child())
+                    );
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+                let (records, version) = records.unwrap();
                 if records
                     .last()
                     .is_some_and(|p| p.state == PromotionStateKind::RolledBack)
@@ -1245,17 +1297,10 @@ mod lifecycle {
                         records.last().unwrap().reason.as_deref(),
                         Some("restored_from_backup")
                     );
-                    assert_eq!(
-                        connection
-                            .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
-                            .unwrap(),
-                        5
-                    );
+                    assert_eq!(version, 5);
                     break;
                 }
-                // The observer is not a worker to drain: release its shared maintenance lock
-                // before sleeping so the restore child can take the exclusive lock.
-                drop(connection);
+                // observe_release_promotions already released its shared maintenance lock.
                 assert!(
                     start.elapsed() < Duration::from_secs(60),
                     "restore blocked by worker: {records:?}\n{}",

@@ -1152,6 +1152,63 @@ class RealHarnessTests(unittest.TestCase):
             self.assertFalse(m.token_hit(json.dumps(data).encode()))
             self.assertFalse(wp14c_probe.contract.token_hit(json.dumps(data).encode()))
 
+    def test_probe_main_suppresses_accumulated_values_and_host_marks_output_leaked(self):
+        m = self.driver()
+        import wp14c_probe
+        observed_value = b'synthetic-accumulated-secret-0004'
+        observed = {'records': {'job': observed_value.decode()}}
+        sources = (
+            ('credential source', 'credential_values'),
+            ('seen values', 'load_seen_values'),
+            ('current job HOME', 'job_home_values'),
+        )
+        for source_name, provider in sources:
+            with self.subTest(source=source_name):
+                output = io.StringIO()
+                providers = {
+                    'credential_values': [],
+                    'load_seen_values': [],
+                    'job_home_values': [],
+                }
+                providers[provider] = [observed_value]
+                with patch.object(wp14c_probe, 'observe', return_value=observed), \
+                        patch.object(wp14c_probe, 'credential_values', return_value=providers['credential_values']), \
+                        patch.object(wp14c_probe, 'load_seen_values', return_value=providers['load_seen_values']), \
+                        patch.object(wp14c_probe, 'job_home_values', return_value=providers['job_home_values']), \
+                        contextlib.redirect_stdout(output):
+                    wp14c_probe.main(['observe'])
+
+                rendered = output.getvalue()
+                self.assertNotIn(observed_value.decode(), rendered)
+                marker = json.loads(rendered)
+                self.assertFalse(marker['scan_clean'])
+                self.assertEqual(marker['scan_hits'], [{
+                    'path': '<probe-output>', 'kind': 'value', 'labels': []}])
+                driver = object.__new__(m.Driver)
+                driver.leaked = False
+                driver.scan_hits = []
+                driver.note_scan(marker)
+                self.assertTrue(driver.leaked)
+                self.assertEqual(driver.scan_hits[0]['kind'], 'value')
+
+    def test_probe_main_marks_output_scan_incomplete_when_value_read_fails(self):
+        self.driver()
+        import wp14c_probe
+        observed_value = 'synthetic-observed-secret-0005'
+        output = io.StringIO()
+        with patch.object(wp14c_probe, 'observe', return_value={'value': observed_value}), \
+                patch.object(wp14c_probe, 'credential_values', return_value=[]), \
+                patch.object(wp14c_probe, 'load_seen_values',
+                             side_effect=wp14c_probe.SeenValuesError('read:EACCES')), \
+                patch.object(wp14c_probe, 'job_home_values', return_value=[]), \
+                contextlib.redirect_stdout(output):
+            wp14c_probe.main(['observe'])
+        self.assertNotIn(observed_value, output.getvalue())
+        marker = json.loads(output.getvalue())
+        self.assertFalse(marker['scan_clean'])
+        self.assertEqual(marker['scan_hits'], [{
+            'path': '<probe-output>', 'kind': 'incomplete', 'labels': []}])
+
     def test_driver_run_and_cleanup_final_scan_not_suppressed_by_hit_labels(self):
         m = self.driver()
         hits = self._all_label_hits()

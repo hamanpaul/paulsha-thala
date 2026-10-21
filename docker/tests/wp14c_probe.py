@@ -719,7 +719,22 @@ def main(argv=None):
                              'invalid fixture job')
             print(json.dumps(collection_state('wp14c-' + argv[1]), sort_keys=True))
         elif action in ('observe', 'scan'):
-            print(json.dumps(observe() if action == 'observe' else scan(), sort_keys=True))
+            rendered = json.dumps(observe() if action == 'observe' else scan(), sort_keys=True)
+            try:
+                output_values = set(credential_values())
+                output_values.update(load_seen_values(SEEN_VALUES))
+                output_values.update(job_home_values(('/state', '/claim')))
+                rendered_bytes = rendered.encode('utf-8', errors='replace')
+                leak_kind = ('value' if any(value and value in rendered_bytes
+                                            for value in output_values) else None)
+            except Exception:
+                leak_kind = 'incomplete'
+            if leak_kind is None:
+                print(rendered)
+            else:
+                marker = {'scan_clean': False, 'scan_hits': [{
+                    'path': '<probe-output>', 'kind': leak_kind, 'labels': []}]}
+                print(json.dumps(marker))
         else:
             raise contract.Failure('unknown probe action')
     except Exception as error:

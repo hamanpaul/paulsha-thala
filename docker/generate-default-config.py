@@ -10,6 +10,25 @@ PI_PROFILE = "anthropic"
 PI_API_BUDGET_KILO_TOKENS = 72000
 PI_RESERVE_KILO_TOKENS_PER_JOB = 200
 
+# m4-wp14c-codex-sandbox-rulings: the container (cap-drop=ALL, no-new-privileges) cannot create
+# the user namespace codex's bubblewrap-based workspace-write sandbox needs, so every shell
+# command fails. The image-owned container config therefore launches codex with
+# danger-full-access and relies on Thala's outer isolation. The shipped table (used by local
+# deployments) keeps workspace-write; no container security setting is relaxed.
+CODEX_CONTAINER_SANDBOX = "danger-full-access"
+
+
+def container_harness_table(table):
+    """Return the container-deployment view of a shipped harness table."""
+    if table.get("harness") != "codex":
+        return table
+    argv = list(table["launch_argv"])
+    index = argv.index("--sandbox")
+    if argv[index + 1] != "workspace-write":
+        raise SystemExit("codex launch_argv no longer carries --sandbox workspace-write")
+    argv[index + 1] = CODEX_CONTAINER_SANDBOX
+    return {**table, "launch_argv": argv}
+
 
 def main() -> int:
     if len(sys.argv) != 3:
@@ -30,7 +49,7 @@ def main() -> int:
         for name in ("planner", "builder", "reviewer", "candidate_test")
     }
     harness_tables = [
-        json.loads((harness_dir / f"{name}.json").read_text(encoding="utf-8"))
+        container_harness_table(json.loads((harness_dir / f"{name}.json").read_text(encoding="utf-8")))
         for name in ("codex", "claude", "agy", "pi")
     ]
     config = {

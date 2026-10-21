@@ -85,7 +85,7 @@ target/debug/thala-daemon --config "$HOME/.config/thala/daemon.json"
 }
 ```
 
-- `harness_tables`（出貨表）：codex、claude 的 `skill_support` 為 `materialized_directory`、`skill_usage_reporting` 為 `true`（E4 實機 2026-10-15 查明）。`launch_argv` 含實跑必要的權限旗標：codex `--sandbox workspace-write`；claude `--permission-mode acceptEdits --add-dir {skills}`（`{skills}` 為 job 的 skill 掛載目錄）。無這些旗標時 harness 無法寫入 `payload.json`。agy 不派工，表不變。
+- `harness_tables`（出貨表）：codex、claude 的 `skill_support` 為 `materialized_directory`、`skill_usage_reporting` 為 `true`（E4 實機 2026-10-15 查明）。`launch_argv` 含實跑必要的權限旗標：codex `--sandbox workspace-write`（local 部署；容器內建預設設定由 `docker/generate-default-config.py` 覆寫為 `--sandbox danger-full-access`，因容器 cap-drop=ALL 無法建立 codex 內建 sandbox 所需的 user namespace，改依 Thala 外層隔離）；claude `--permission-mode acceptEdits --add-dir {skills}`（`{skills}` 為 job 的 skill 掛載目錄）。無這些旗標時 harness 無法寫入 `payload.json`。agy 不派工，表不變。
 - `same_uid_execution_enabled`：`false` 時 daemon 只觀察、不派工。設為 `true` 後，還需每個 claim 的授權明確 opt-in（`same_uid_opt_in`），兩者皆為真才派工（§6.9.2）。
 - `persona_uids`、`core_uid`：Linux root 的 UID 分離模式才需要；留空時不進入該模式。
 - 數值：`job_timeout_secs`（planner 900、builder 3600、reviewer 1800）、`gate_timeout_secs`（3600）、`worktree_capacity`（預設 8）與 `tick_interval_ms`（預設 1000）依規格；其餘數值為示例。

@@ -4276,7 +4276,7 @@ mod tests {
         fs::write(
             &scenario_path,
             serde_json::json!({
-                "spawn_inherited_pipe_child_secs": 30,
+                "spawn_inherited_pipe_child_secs": 300,
                 "inherited_pipe_child_pid_file": child_pid_path,
                 "inherited_pipe_child_release_file": release_path
             })
@@ -4311,7 +4311,7 @@ mod tests {
             let _ = sender.send(outcome);
         });
 
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while !child_pid_path.is_file() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));
         }
@@ -4319,15 +4319,16 @@ mod tests {
             child_pid_path.is_file(),
             "fake harness did not create inherited-pipe child"
         );
-        let finished = receiver.recv_timeout(Duration::from_secs(3));
-        if finished.is_err() {
-            fs::write(&release_path, b"release").unwrap();
-        }
+        // The event must arrive while the descendant still holds the pipes. This watchdog
+        // bounds a broken test; the runner still enforces its original one-second deadline.
+        let finished = receiver.recv_timeout(Duration::from_secs(30));
+        fs::write(&release_path, b"release").unwrap();
         runner_thread.join().unwrap();
         assert!(
             finished.is_ok(),
-            "discovery output readers outlived their command deadline"
+            "discovery output readers did not finish before pipe-holder release: {finished:?}"
         );
+        assert_eq!(finished.unwrap().exit_code, None, "command must time out");
     }
 
     #[cfg(all(target_os = "linux", feature = "test-support"))]

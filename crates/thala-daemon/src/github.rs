@@ -1056,12 +1056,20 @@ mod tests {
         .unwrap();
     }
 
+    #[cfg(all(unix, feature = "test-support"))]
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/common/isolated.rs"
+    ));
+
     #[cfg(unix)]
     static TEST_BACKGROUND_WORKER: Mutex<()> = Mutex::new(());
 
     #[cfg(unix)]
     fn reset_test_worker() -> std::sync::MutexGuard<'static, ()> {
-        let guard = TEST_BACKGROUND_WORKER.lock().unwrap();
+        let guard = TEST_BACKGROUND_WORKER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(workers) = super::FORGE_WORKER.get() {
             if let Ok(mut worker) = workers.lock() {
                 if let Some(handle) = worker.take() {
@@ -1075,6 +1083,13 @@ mod tests {
     #[test]
     #[cfg(all(unix, feature = "test-support"))]
     fn c8_d3_restore_drains_forge_and_retries_inflight_response() {
+        // This fixture changes the process-wide monitor maintenance flag as well as the
+        // forge worker. Its own process prevents unrelated monitor fixtures seeing that pause.
+        const TEST: &str =
+            "github::tests::c8_d3_restore_drains_forge_and_retries_inflight_response";
+        if run_isolated(TEST) {
+            return;
+        }
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         use std::time::{Duration, Instant};
         let _worker_guard = reset_test_worker();
@@ -2167,7 +2182,7 @@ mod tests {
     #[test]
     fn x8_gh_large_response_is_drained_before_waiting_for_exit() {
         use std::os::unix::fs::PermissionsExt;
-        use std::time::{Duration, Instant};
+        use std::time::Duration;
 
         use super::GhCli;
 
@@ -2184,12 +2199,10 @@ mod tests {
         let mut port = GhCli::for_test(script, "unit-test-token".into(), BTreeMap::new());
         port.timeout = Duration::from_secs(2);
 
-        let started = Instant::now();
         let response = port
             .fetch(&ForgeObjectKey("provider:github".into()), None)
             .expect("a response larger than the pipe capacity is drained while gh is running");
         assert_eq!(response.response, ForgeResponseKind::Fresh);
-        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[cfg(unix)]

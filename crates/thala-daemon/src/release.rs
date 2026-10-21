@@ -251,10 +251,33 @@ pub fn backup_database(database: &Path, backup: &Path) -> io::Result<Digest> {
     result
 }
 
-fn lock_restore(database: &Path, start: Instant, timeout: Duration) -> io::Result<File> {
+struct MaintenanceLockReceipt(File);
+
+impl std::ops::Deref for MaintenanceLockReceipt {
+    type Target = File;
+
+    fn deref(&self) -> &File {
+        &self.0
+    }
+}
+
+impl Drop for MaintenanceLockReceipt {
+    #[allow(clippy::incompatible_msrv)] // Workspace pins the std file-lock API.
+    fn drop(&mut self) {
+        // A concurrent fork may still hold a duplicate fd. End this restore's critical
+        // section explicitly, including error exits, before any checked reopen.
+        let _ = self.0.unlock();
+    }
+}
+
+fn lock_restore(
+    database: &Path,
+    start: Instant,
+    timeout: Duration,
+) -> io::Result<MaintenanceLockReceipt> {
     loop {
         match thala_store::connection::try_lock_maintenance_exclusive(database) {
-            Ok(lock) => return Ok(lock),
+            Ok(lock) => return Ok(MaintenanceLockReceipt(lock)),
             Err(StoreError::MaintenanceInProgress) if start.elapsed() < timeout => thread::sleep(
                 Duration::from_millis(100).min(timeout.saturating_sub(start.elapsed())),
             ),
@@ -2524,8 +2547,14 @@ mod tests {
         assert_eq!(fs::metadata(&lock).unwrap().ino(), inode);
         assert_eq!(fs::metadata(&lock).unwrap().mode() & 0o777, 0o600);
         assert_eq!(fs::read(&lock).unwrap(), b"diagnostic");
+        // Another test can fork between acquisition and drop. Explicitly release this fixture's
+        // lock while preserving the duplicate fd as a deterministic version of that interleaving.
+        let inherited = held.try_clone().unwrap();
+        #[allow(clippy::incompatible_msrv)]
+        held.unlock().unwrap();
         drop(held);
         assert!(core_lock_free(&config).unwrap());
+        drop(inherited);
     }
 
     // M4 §9.8 F-REL30: Linux backup/restore lifecycle (Windows retains M3 behavior).
@@ -2554,6 +2583,23 @@ mod tests {
             "fixture-volume"
         );
         assert!(backup_database(&db, &backup).is_err());
+    }
+
+    // M4 §9.8 F-REL34 is a Linux maintenance/rename fixture.
+    #[cfg(unix)]
+    #[test]
+    fn c8_d3_finished_restore_releases_inherited_maintenance_descriptor() {
+        let directory = tempfile::tempdir().unwrap();
+        let db = directory.path().join("state.db");
+        drop(thala_store::connection::open_path(&db).unwrap());
+        let lock = lock_restore(&db, Instant::now(), Duration::ZERO).unwrap();
+        let inherited = lock.try_clone().unwrap();
+        assert!(thala_store::connection::try_lock_maintenance_exclusive(&db).is_err());
+        drop(lock);
+        let connection = thala_store::connection::open_read_only(&db)
+            .expect("finished restore must release its lock before reopening the DB");
+        assert_eq!(counts(&connection).unwrap().0, 5);
+        drop(inherited);
     }
 
     // M4 §9.8 F-REL34 is a Linux maintenance/rename fixture.

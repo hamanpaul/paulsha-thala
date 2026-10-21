@@ -1220,9 +1220,22 @@ mod lifecycle {
                     "daemon exited: {}",
                     super::common::daemon::stderr_text(daemon.child())
                 );
-                let connection =
-                    thala_store::connection::open_read_only(Path::new(&f.config.paths.state_db))
-                        .unwrap();
+                let connection = match thala_store::connection::open_read_only(Path::new(
+                    &f.config.paths.state_db,
+                )) {
+                    Ok(connection) => connection,
+                    Err(thala_store::connection::StoreError::MaintenanceInProgress) => {
+                        // A restore owns the exclusive lock while replacing the DB. This observer
+                        // waits for a readable snapshot; it must not mistake maintenance for failure.
+                        assert!(
+                            start.elapsed() < Duration::from_secs(60),
+                            "restore never released maintenance lock:\n{}",
+                            super::common::daemon::stderr_text(daemon.child())
+                        );
+                        continue;
+                    }
+                    Err(error) => panic!("cannot observe restore: {error}"),
+                };
                 let records = thala_store::facts::load_release_promotions(&connection).unwrap();
                 if records
                     .last()
@@ -1240,6 +1253,9 @@ mod lifecycle {
                     );
                     break;
                 }
+                // The observer is not a worker to drain: release its shared maintenance lock
+                // before sleeping so the restore child can take the exclusive lock.
+                drop(connection);
                 assert!(
                     start.elapsed() < Duration::from_secs(60),
                     "restore blocked by worker: {records:?}\n{}",

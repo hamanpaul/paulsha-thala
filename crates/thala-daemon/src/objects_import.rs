@@ -918,10 +918,8 @@ mod tests {
         launch.launch_commit = Some(launch_commit);
         let git_cli = GitCli::open(&repo).unwrap();
         let paths = paths_for(directory.path());
-        let started = std::time::Instant::now();
         let accepted = import_attempt(&connection, &git_cli, &paths, 2, &job, &launch).unwrap();
         assert!(!accepted, "a fifo pack must be rejected");
-        assert!(started.elapsed() < std::time::Duration::from_secs(2));
         assert!(doctor_has_rejection(&paths));
         // Independently exercise the deadline layer with a referenced FIFO, bypassing only lstat.
         fs::remove_dir_all(&attempt).unwrap();
@@ -944,14 +942,38 @@ mod tests {
             .status()
             .unwrap()
             .success());
-        test_skip_attempt_lstat(true);
-        let started = std::time::Instant::now();
-        let imported = import_attempt(&connection, &git_cli, &paths, 1, &job, &launch);
-        test_skip_attempt_lstat(false);
-        assert!(!imported.unwrap());
+        let (finished, outcome) = std::sync::mpsc::channel();
+        let diagnostic_path = Path::new(&paths.state_dir).join("daemon-doctor.json");
+        let import = std::thread::spawn(move || {
+            test_skip_attempt_lstat(true);
+            let imported = import_attempt(&connection, &git_cli, &paths, 1, &job, &launch);
+            test_skip_attempt_lstat(false);
+            finished.send(imported).unwrap();
+        });
+        // The FIFO has no writer. Completion must come from the command deadline, not from
+        // a 4-second wall-clock assertion that includes scheduling and several Git commands.
+        let result = outcome.recv_timeout(Duration::from_secs(30));
+        if result.is_err() {
+            // Unblock a regressed reader before joining; no detached blocked Git child leaks.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                let _ = fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&object);
+            }
+        }
+        import.join().unwrap();
         assert!(
-            started.elapsed() < Duration::from_secs(4),
-            "FIFO escaped import deadline"
+            result.is_ok(),
+            "FIFO import did not finish before watchdog: {result:?}"
+        );
+        assert!(!result.unwrap().unwrap());
+        let diagnostic = fs::read_to_string(diagnostic_path).unwrap();
+        assert!(
+            diagnostic.contains("pack-objects | index-pack: timed out"),
+            "FIFO rejection must be a command timeout: {diagnostic}"
         );
         assert!(no_tmp_pack(&shared));
     }

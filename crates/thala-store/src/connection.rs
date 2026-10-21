@@ -103,10 +103,10 @@ pub enum StoreError {
 
 /// SQLite 連線與維護共享鎖的生命週期憑據。
 ///
-/// 欄位順序確保先關閉 SQLite，再釋放共享鎖。
+/// Drop 先關閉 SQLite，再明確釋放共享鎖（含 fork 繼承描述元的情況）。
 #[derive(Debug)]
 pub struct StoreConnectionReceipt {
-    connection: Connection,
+    connection: Option<Connection>,
     maintenance_lock: File,
 }
 
@@ -114,20 +114,23 @@ impl Deref for StoreConnectionReceipt {
     type Target = Connection;
 
     fn deref(&self) -> &Self::Target {
-        &self.connection
+        self.connection.as_ref().expect("live store connection")
     }
 }
 
 impl DerefMut for StoreConnectionReceipt {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.connection
+        self.connection.as_mut().expect("live store connection")
     }
 }
 
 impl Drop for StoreConnectionReceipt {
+    #[allow(clippy::incompatible_msrv)] // Workspace pins the std file-lock API.
     fn drop(&mut self) {
-        // Keep the lock field observably live through the connection's drop.
-        let _ = &self.maintenance_lock;
+        // Close SQLite before releasing its protection. close(fd) alone is insufficient when
+        // another thread forked: that child can still own the same open-file description.
+        drop(self.connection.take());
+        let _ = self.maintenance_lock.unlock();
     }
 }
 
@@ -188,7 +191,7 @@ pub fn open_checked(
         connection.pragma_update(None, "query_only", "ON")?;
     }
     Ok(StoreConnectionReceipt {
-        connection,
+        connection: Some(connection),
         maintenance_lock,
     })
 }
@@ -336,7 +339,7 @@ fn open_migration(
     )?;
     assert_foreign_keys_enabled(&connection)?;
     Ok(StoreConnectionReceipt {
-        connection,
+        connection: Some(connection),
         maintenance_lock,
     })
 }
@@ -399,7 +402,7 @@ pub fn open_path(path: &Path) -> Result<StoreConnectionReceipt, StoreError> {
     migrate(&mut conn)?;
     assert_foreign_keys_enabled(&conn)?;
     Ok(StoreConnectionReceipt {
-        connection: conn,
+        connection: Some(conn),
         maintenance_lock,
     })
 }
@@ -425,7 +428,7 @@ pub fn open_read_only(path: &Path) -> Result<StoreConnectionReceipt, StoreError>
     }
     conn.pragma_update(None, "query_only", "ON")?;
     Ok(StoreConnectionReceipt {
-        connection: conn,
+        connection: Some(conn),
         maintenance_lock,
     })
 }
@@ -685,6 +688,21 @@ fn assert_foreign_keys_enabled(conn: &Connection) -> Result<(), StoreError> {
 #[cfg(test)]
 mod tests {
     use super::effective_uid_from_status;
+
+    #[test]
+    fn c8_d3_closed_connection_releases_inherited_maintenance_descriptor() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("state.db");
+        let connection = super::open_path(&database).unwrap();
+        // dup and fork share the same open-file description. A drained worker must release
+        // its lock even while a concurrently forked child has not reached exec yet.
+        let inherited = connection.maintenance_lock.try_clone().unwrap();
+        drop(connection);
+        let exclusive = super::try_lock_maintenance_exclusive(&database)
+            .expect("a closed worker connection must not leave an inherited shared lock");
+        drop(inherited);
+        drop(exclusive);
+    }
 
     #[test]
     fn effective_uid_parser_uses_the_second_uid_column() {

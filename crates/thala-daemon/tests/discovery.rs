@@ -259,7 +259,9 @@ fn s11_12_pi_discover_six_fields_no_network() {
 fn s11_12_pi_discover_six_fields_no_network_from_disposable_cached_home() {
     // F-PI1 / F-PI7 adapter path without a monitor socket. Omitting the shipped key from
     // credential_files, passing the source directory, or dropping profile context makes it red.
-    let _lock = common::discovery::DISCOVERY_TEST_LOCK.lock().unwrap();
+    let _lock = common::discovery::DISCOVERY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let runtime = TestRuntime::new().unwrap();
     let mut config = common::daemon_config(&runtime).unwrap();
     config
@@ -921,7 +923,9 @@ fn s11_12_claude_collector_streams_stdout_over_four_mib() {
 
 #[test]
 fn s11_12_fake_codex_login_status_reads_stderr_and_login_exit_code() {
-    let _guard = common::discovery::DISCOVERY_TEST_LOCK.lock().unwrap();
+    let _guard = common::discovery::DISCOVERY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let runtime = TestRuntime::new().unwrap();
     for (scenario, expected) in [
         (
@@ -1107,7 +1111,9 @@ fn s11_12_table_outside_command_refused() {
 
 #[test]
 fn s11_12_zero_paid_calls_argv_subset_of_command_table() {
-    let _guard = common::discovery::DISCOVERY_TEST_LOCK.lock().unwrap();
+    let _guard = common::discovery::DISCOVERY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let runtime = TestRuntime::new().unwrap();
     let tables = harness_tables().unwrap();
     let discovery_log = runtime.root.path().join("discovery-argv");
@@ -1155,7 +1161,9 @@ fn s11_12_zero_paid_calls_argv_subset_of_command_table() {
 
 #[test]
 fn s11_12_discover_reports_six_fields_per_harness() {
-    let _guard = common::discovery::DISCOVERY_TEST_LOCK.lock().unwrap();
+    let _guard = common::discovery::DISCOVERY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let runtime = TestRuntime::new().unwrap();
     let records = run_fake_discovery(
         &runtime,
@@ -1200,7 +1208,9 @@ fn s11_12_discover_reports_six_fields_per_harness() {
 
 #[test]
 fn s11_12_discovery_pool_is_bounded_and_reuses_its_first_concurrency() {
-    let _guard = common::discovery::DISCOVERY_TEST_LOCK.lock().unwrap();
+    let _guard = common::discovery::DISCOVERY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let runtime = TestRuntime::new().unwrap();
     let gate = runtime.root.path().join("discovery-gate");
     let scenario = json!({
@@ -1457,7 +1467,9 @@ fn c5_claude_subagent_and_conflicting_main_models_are_unobservable() {
 
 #[test]
 fn s17_2_logged_out_discovery_expires_and_merges_safely() {
-    let _guard = common::discovery::DISCOVERY_TEST_LOCK.lock().unwrap();
+    let _guard = common::discovery::DISCOVERY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let runtime = TestRuntime::new().unwrap();
     let logged_out_records = run_fake_discovery(
         &runtime,
@@ -1517,7 +1529,9 @@ fn s17_2_logged_out_discovery_expires_and_merges_safely() {
 
 #[test]
 fn s11_12_discovery_repeated_requests_are_coalesced_and_all_waiters_complete() {
-    let _guard = common::discovery::DISCOVERY_TEST_LOCK.lock().unwrap();
+    let _guard = common::discovery::DISCOVERY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let runtime = TestRuntime::new().unwrap();
     let gate = runtime.root.path().join("coalesced-discovery-gate");
     let log_dir = runtime.root.path().join("coalesced-discovery-log");
@@ -1598,7 +1612,9 @@ fn collect_protocol_fixture(
 
 #[test]
 fn s9_1_discover_skill_support_gates_eligibility() {
-    let _guard = common::discovery::DISCOVERY_TEST_LOCK.lock().unwrap();
+    let _guard = common::discovery::DISCOVERY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let runtime = TestRuntime::new().unwrap();
     let records = run_fake_discovery(&runtime, &json!({}), 2).unwrap();
     let tables = harness_tables().unwrap();
@@ -1922,7 +1938,9 @@ fn s17_2_unknown_login_resolved_by_real_job_result() {
 
 #[test]
 fn s17_2_missing_cli_unavailable_doctor_other_harness_continues() {
-    let _guard = common::discovery::DISCOVERY_TEST_LOCK.lock().unwrap();
+    let _guard = common::discovery::DISCOVERY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let missing = discovery_record(HarnessKind::Codex, LoginState::Unknown, false, 100);
     assert_eq!(
         decide_availability(&availability_inputs(&missing, "codex", "gpt-6-luna", None)),

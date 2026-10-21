@@ -106,8 +106,8 @@ M4 以單一 Docker 容器部署（`tini` → `thala-init` → `thala-daemon` �
 | 退出碼 | 首行結論字首 | 語意 |
 |---|---|---|
 | `0` | `OK` | 操作完成 |
-| `2` | `FAILED` | 用法或參數錯誤、缺少必要環境變數、installer build flavor 不符 |
-| `3` | `REFUSED` | 安全檢查或前置條件拒絕（如磁碟低於門檻、工作樹不乾淨、Drain 未關閉之 degraded health、release 不相容、備份還原未帶 `--accept-loss`） |
+| `2` | `FAILED` | 用法或參數錯誤、缺少必要環境變數；`replace` 遇 installer 退出 2 時回報「installer 用法或 build flavor 不符」 |
+| `3` | `REFUSED` | 安全檢查或前置條件拒絕（如磁碟低於門檻、工作樹不乾淨、`build` 發現 image source 或 installer flavor／source 不符、Drain 未關閉之 degraded health、release 不相容、備份還原未帶 `--accept-loss`） |
 | `4` | `FAILED` | Docker 或容器內命令執行失敗（含升級後 `doctor --strict` 發現 error） |
 | `5` | `FAILED` | 等待逾時（如 `drain --wait` 逾時、等待容器 healthy 逾時） |
 
@@ -115,14 +115,14 @@ M4 以單一 Docker 容器部署（`tini` → `thala-init` → `thala-daemon` �
 |---|---|
 | `build` | `thala-ctl build [--tag <T>]`：檢查乾淨工作樹與 vendor sha256、建置 image，並抽出同版本 `$THALA_HOST_ROOT/bin/thala-installer`。 |
 | `preflight` | `thala-ctl preflight`：探測容器內 docker API 不可達、`/proc` 無 `hidepid`、`CapEff` 為六項最小集且無 docker socket。 |
-| `up` | `thala-ctl up --fresh｜--resume-fresh [--installer-run <ID>] [--expect-volume-key <KEY>]`：檢查 9p／disk-guard／preflight 後啟動長駐容器並等待 healthy。 |
+| `up` | `thala-ctl up --fresh｜--resume-fresh [--intake-closed] [--installer-run <ID>] [--expect-volume-key <KEY>]`：檢查 9p／disk-guard／preflight 後啟動長駐容器並等待 healthy。 |
 | `down` | `thala-ctl down [--crash]`：先開 `Drain` gate（origin＝`down`），確認 active job 歸零（或 `--crash` 強制）後 `docker stop`。 |
-| `restart` | `thala-ctl restart`：執行 `down` 後再以 `--resume-fresh` 啟動。 |
+| `restart` | `thala-ctl restart [--crash]`：執行 `down`（`--crash` 傳給 `down`）後再以 `--resume-fresh` 啟動。 |
 | `reload` | `thala-ctl reload`：先於容器內執行 `thala admin check-config`，通過後對容器送 `SIGHUP` 重載設定（不中斷執行中 job）。 |
 | `init-reset` | `thala-ctl init-reset`：直接對容器送 `SIGHUP` 重置 `thala-init` 的 `restarts_exhausted` 狀態。 |
 | `exec` | `thala-ctl exec <thala 參數...>`：以 `thala-core` UID 在容器內執行 `thala` CLI（另支援 `status --runtime`、`admin claims`、`submit --smoke --claim-id <ID>`）。 |
-| `exec-root` | `thala-ctl exec-root admin init-layout --repair`：以 root 執行白名單管理命令（僅允許 `admin init-layout --repair`）。 |
-| `health` | `thala-ctl health`：結合 `docker inspect` 與容器內 `thala health`（0 為 `OK`、1 為 `FAILED`/4、2 為 `REFUSED`/3）。 |
+| `exec-root` | `thala-ctl exec-root <thala 參數...>`：以 root 執行白名單管理命令，僅放行 `admin init-layout --repair` 與 `volume adopt ...`，其餘 REFUSED（退出碼 3）。 |
+| `health` | `thala-ctl health`：結合 `docker inspect` 與容器內 `thala health`（額外參數如 `--quiet` 轉交給 `thala health`）；容器內退出碼 0 且 inspect 為 healthy 回 `OK`，1 或 inspect unhealthy 回 `FAILED`/4，2 回 `REFUSED`/3。 |
 | `logs` | `thala-ctl logs [--since <DURATION>]`：擷取容器日誌。 |
 | `sync-creds` | `thala-ctl sync-creds [--harness <codex\|claude\|pi\|agy\|forge>] [--remove <H>]`：在穩定父目錄下以同目錄暫存檔＋`mv -fT` 原子同步或移除憑證。 |
 | `sync-skills` | `thala-ctl sync-skills [--src <DIR>]`：同步 skills 至 `gen-<n>`（entry 層只解一層參照、寫 `.complete`），以 `mv -T` 原子切換 `current` 相對連結並保留最近 3 代。 |
@@ -132,7 +132,7 @@ M4 以單一 Docker 容器部署（`tini` → `thala-init` → `thala-daemon` �
 | `doctor` | `thala-ctl doctor`：先跑 `disk-guard`，再合併容器內 `thala doctor`、`docker system df` 與 host 各監看路徑可用量。 |
 | `upgrade-image` | `thala-ctl upgrade-image <tag> [--force]`：預檢新 image → `drain --wait` → 備份 DB → 替換容器 → 內建 release 採用 → `doctor --strict` → `drain --reopen`。 |
 | `rollback-image` | `thala-ctl rollback-image <old-tag> [--accept-loss] [--force]`：drain → 手動還原升級前備份 → 替換回舊 image → `doctor --strict` → `drain --reopen`（失敗時保留或自動恢復原容器）。 |
-| `restore-backup` | `thala-ctl restore-backup <備份檔名> [--accept-loss]`：確認容器已停止後，以一次性容器執行 `thala volume restore-backup`。 |
+| `restore-backup` | `thala-ctl restore-backup <備份檔名> [--accept-loss]`：備份檔名須為 `/state/backups` 下的 `.sqlite` 檔；確認容器已停止後，以一次性容器執行 `thala volume restore-backup`。 |
 | `replace` | `thala-ctl replace [run\|resume --recover\|abort\|status] --legacy fixture --legacy-root <DIR> [--dry-run]`：包裝 host 端 `thala-installer` 執行 C9 十七步取代流程。 |
 
 #### 操作者旅程 Runbook（J1～J12）
@@ -149,22 +149,24 @@ M4 以單一 Docker 容器部署（`tini` → `thala-init` → `thala-daemon` �
 |---|---|---|
 | `submit` | 提交 claim 或修訂 spec／授權 | `--file <PATH>`（SubmitRecord JSON）、`--revise-spec <CLAIM>`、`--revise-authorization <CLAIM>`、`--smoke`、`--claim-id <CLAIM_ID>`（`--claim-id` 需搭配 `--smoke`） |
 | `status` | 讀取 status | `--claim <CLAIM>`、`--runtime`（輸出 runtime instance、Core 身分、gates、release 等執行期狀態；與 `--claim` 互斥） |
-| `inspect` | 讀取單一 job 的選模、嘗試與執行紀錄 | `--claim <CLAIM>`、`--job <JOB>` |
+| `inspect` | 讀取 job 的用量與派工選模紀錄 | `--claim <CLAIM>`（必填）、位置參數 `<JOB@ATTEMPT>`（必填） |
 | `decide` | 回答目前開放的問題 | `--claim <CLAIM>`、`--question <INDEX>`、`--answer <PATH>`（AnswerRecord JSON）；三者皆必填 |
 | `cancel` | 結案並要求 daemon 取消執行中的 job | `<CLAIM>`（必填）、`--reason <TEXT>`（必填） |
 | `doctor` | 檢查持久狀態與本機資源 | `--confirm-absent <JOB@ATTEMPT>`（只重查程序樹，不寫入資料）、`--reason <TEXT>`、`--strict`（任一項目為 error 時以退出碼 3 拒絕；不可搭配 `--confirm-absent`） |
-| `refresh` | 立即更新 agent、skill 清單或請求刷新 forge | `--agents`、`--skills`、`--forge` |
-| `events` | 從指定通知序號之後串流事件 | `--after <SEQ>`（預設 0）、`--follow` |
+| `refresh` | 立即更新 agent 或 skill 清單 | `--agents`（更新 agent 觀測）、`--skills`（更新 skill 清單）、`--forge`（建立 GitHub forge 手動刷新請求） |
 | `drain` | 派工排空閘門管理 | `thala drain [--reason <upgrade\|release\|operator\|host-disk\|down>] [--wait [--timeout <SECS>]]`、`thala drain --reopen [--reason <REASON>]`、`thala drain status` |
 | `intake` | 開放新 claim 收件（關閉 `IntakeClosed` gate） | `thala intake open` |
-| `release` | release 安裝、相容判定與採用管理 | `release install --from <PATH> [--expect-source-tree <HEX>]`、`release promote <RELEASE_ID> --approve-sha256 <HEX>`、`release status` |
+| `release` | release 安裝、相容判定與採用管理 | `release install --from <PATH> [--expect-source-tree <HEX>]`、`release promote <RELEASE_ID> --approve-sha256 <HEX>`（必填）、`release rollback`、`release adopt-image`、`release status`（唯讀） |
 | `budget` | API 預算建立與升版 | `budget api create --profile <PROFILE> --limit <KILO_TOKENS>` |
 | `retention` | 保留期預覽與清理狀態 | `thala retention`（唯讀預覽下一輪可清理項目） |
-| `forge` | GitHub 刷新視窗與狀態查詢 | `thala forge` |
-| `health` | 容器 HEALTHCHECK 與 host 健康檢查入口 | `thala health`（退出碼 0 healthy、1 unhealthy、2 degraded） |
+| `forge` | 顯示 forge 的本機持久狀態（不觸發外部 refresh） | `thala forge`（無參數） |
+| `health` | 容器 HEALTHCHECK 與 host 健康檢查入口 | `thala health [--quiet]`（`--quiet` 供 docker HEALTHCHECK 使用；退出碼 0 healthy、1 unhealthy、2 degraded） |
 | `admin` | 設定檔檢查與 root 布局修復 | `admin check-config`、`admin init-layout --repair`、`admin claims` |
-| `volume` | volume 組配認領與停機備份還原 | `volume adopt --confirm-foreign`、`volume restore-backup --from <PATH> [--accept-loss]` |
-| `restore` | 停機狀態下還原升級前 SQLite 備份 | `restore --from <PATH> [--accept-loss]` |
+| `volume` | volume 認領與停機備份還原 | `volume adopt --discard <VOLUME>`（必填，值限 `state`、`git`、`claim`、`releases`；僅適用 container deployment）、`volume restore-backup <BACKUP> [--accept-loss]`（`<BACKUP>` 為位置參數） |
+| `restore` | 僅為導引：一律回錯誤「請使用 thala volume restore-backup」（退出碼 2），不執行還原 | 參數 `<BACKUP> [--accept-loss]` 被接受但不使用；實際還原請用 `volume restore-backup` |
+| `setup` | 尚未實作的 stub，執行回「尚未實作」（退出碼 2） | 無 |
+
+`setup`、`drain`、`intake`、`budget`、`retention`、`forge`、`volume`、`restore` 在 clap 定義中標為 `hide = true`，不出現在 `thala --help` 的子命令列表，但仍可直接呼叫（`setup` 除外，仍是 stub）。`thala` 退出碼：2 為輸入錯誤、3 為拒絕、4 為資料庫或本機讀寫失敗、5 為 `drain --wait` 逾時；`health` 另用 1（unhealthy）與 2（degraded）。事件串流不是 CLI 子命令，屬 monitor 協定查詢（`MonitorQuery::Events`）。
 
 `retry_limit`（authorization 欄）為允許的 attempt 總數（含首次）；0 表示該 stage 不可執行（不得派工）。
 

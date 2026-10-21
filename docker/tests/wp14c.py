@@ -179,16 +179,38 @@ _HOST_VALUES = []
 
 
 def load_host_values(source):
-    """Credential values (bytes) of the source tree, kept only in this process."""
+    """Read only sync-creds credential files; keep selected values in memory."""
     if source is None:
         return []
-    try:
-        import wp14c_probe
-        return list(wp14c_probe.credential_values([str(source)]))
-    except Exception:
-        # Fail closed is handled by the caller: an unreadable source is not
-        # silently treated as "no values" for a source that exists.
-        raise Failure('credential value load failed')
+    import stat
+    import wp14c_probe
+
+    source = Path(source)
+    values = set()
+    for harness, relative in CREDENTIALS.items():
+        candidates = (relative,) + CREDENTIAL_ALTERNATES[harness]
+        if harness == 'pi' and '.pi/key' not in candidates:
+            candidates += ('.pi/key',)
+        for candidate in candidates:
+            path = source / candidate
+            try:
+                mode = path.lstat().st_mode
+            except FileNotFoundError:
+                continue
+            except OSError as error:
+                raise Failure(f'{harness} credential value load failed ({type(error).__name__})') from None
+            if not stat.S_ISREG(mode):
+                continue
+            try:
+                # _file_values intentionally treats I/O errors as an empty result
+                # for in-container scans, so verify readability before using it.
+                path.read_bytes()
+                for value in wp14c_probe._file_values(path):
+                    wp14c_probe._add_value(values, value)
+            except Exception as error:
+                raise Failure(f'{harness} credential value load failed ({type(error).__name__})') from None
+            break
+    return sorted(values)
 
 
 def token_hit(raw):

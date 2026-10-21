@@ -394,6 +394,62 @@ class RealHarnessTests(unittest.TestCase):
             self.assertIs(out, False)
             self.assertEqual(json.dumps(out), 'false')
 
+    def test_load_host_values_reads_only_first_whitelisted_regular_credential_files(self):
+        m = self.driver()
+        import wp14c_probe
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory)
+            linked = source / 'linked-credential.json'
+            linked.write_text(json.dumps({'access_token': 'symlink-target-secret-value-12345'}))
+            codex_primary = source / '.codex' / 'auth.json'
+            codex_primary.parent.mkdir()
+            codex_primary.symlink_to(linked)
+            codex_alternate = source / 'codex' / 'auth.json'
+            codex_alternate.parent.mkdir()
+            codex_alternate.write_text(json.dumps({'access_token': 'codex-alternate-secret-value-12345'}))
+            claude_primary = source / '.claude' / '.credentials.json'
+            claude_primary.parent.mkdir()
+            claude_primary.write_text(json.dumps({'claudeAiOauth': {
+                'accessToken': 'claude-primary-secret-value-12345'}}))
+            pi_alternate = source / '.pi' / 'key'
+            pi_alternate.parent.mkdir()
+            pi_alternate.write_text('pi-alternate-secret-value-12345')
+
+            ordinary_text = 'ordinary-root-file-content-12345'
+            nested_secret = 'nested-unrelated-secret-value-12345'
+            (source / 'notes.txt').write_text(ordinary_text)
+            nested = source / 'unrelated' / 'nested.json'
+            nested.parent.mkdir()
+            nested.write_text(json.dumps({'access_token': nested_secret}))
+
+            previous = list(m._HOST_VALUES)
+            try:
+                m._HOST_VALUES[:] = m.load_host_values(source)
+                values = set(m._HOST_VALUES)
+                self.assertIn(b'codex-alternate-secret-value-12345', values)
+                self.assertIn(b'claude-primary-secret-value-12345', values)
+                self.assertIn(b'pi-alternate-secret-value-12345', values)
+                self.assertNotIn(b'symlink-target-secret-value-12345', values)
+                self.assertNotIn(ordinary_text.encode(), values)
+                self.assertNotIn(nested_secret.encode(), values)
+                self.assertFalse(m.token_hit(ordinary_text.encode()))
+                self.assertFalse(m.token_hit(nested_secret.encode()))
+            finally:
+                m._HOST_VALUES[:] = previous
+
+    def test_load_host_values_fails_closed_when_whitelisted_file_cannot_be_read(self):
+        m = self.driver()
+        import wp14c_probe
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / '.codex' / 'auth.json'
+            path.parent.mkdir()
+            path.write_text('{"tokens":{"access_token":"synthetic-value"}}')
+            with patch.object(wp14c_probe, '_file_values', side_effect=PermissionError()):
+                with self.assertRaises(m.Failure) as raised:
+                    m.load_host_values(Path(directory))
+            self.assertEqual(str(raised.exception),
+                             'codex credential value load failed (PermissionError)')
+
     def test_known_credential_json_ignores_account_metadata_but_scans_secret_values(self):
         self.driver()
         import wp14c_probe

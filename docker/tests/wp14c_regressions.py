@@ -1052,5 +1052,105 @@ class RealHarnessTests(unittest.TestCase):
         self.assertFalse(any(m.token_hit(label.encode()) for label in m.SCAN_LABELS))
 
 
+    def test_node_compile_cache_skips_pattern_scan_but_not_value_match(self):
+        self.driver()
+        import wp14c_probe
+        fake = [b'synthetic-credential-value-0003']
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / 'claim'
+            cache = root / 'tmp/j-1@1/node-compile-cache/v22-x64/7742e546'
+            cache.parent.mkdir(parents=True)
+            cache.write_bytes(b'\x00Bearer refresh_token access_token authorization: x')
+            self.assertTrue(wp14c_probe.scan_files([root], cred_values=fake))
+            cache.write_bytes(b'junk ' + fake[0])
+            clean, hits = wp14c_probe.scan_detail([root], cred_values=fake)
+            self.assertFalse(clean)
+            self.assertEqual([h['kind'] for h in hits], ['value'])
+            cache.unlink()
+            # Exact prefix only: other tmp locations and other names still hit.
+            for rel in ('tmp/j-1@1/other/x', 'tmp/j-1@1/sub/node-compile-cache/x',
+                        'tmp/node-compile-cache/x', 'job-homes/j1@1/tmp/j/node-compile-cache/x'):
+                path = root / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text('Bearer abc')
+                self.assertFalse(wp14c_probe.scan_files([root], cred_values=[]), rel)
+                path.unlink()
+
+    def _collection_db(self, directory, adopted):
+        import sqlite3
+        db = Path(directory) / 'state.db'
+        with sqlite3.connect(db) as c:
+            c.executescript(
+                "CREATE TABLE jobs(job_id,attempt,claim_id,state,terminal_collected,is_current);"
+                "CREATE TABLE job_results(job_id,attempt,result_seq,outcome,payload_json,failure_class,"
+                "used_skills_json,acceptance,mismatch_json);"
+                "CREATE TABLE plans(plan_id,revision,claim_id,adopted_decision_id);"
+                "CREATE TABLE decisions(decision_id,claim_id,kind,created_seq);"
+                "CREATE TABLE judgements(judgment_id,claim_id,point,outcome,ask_reason,created_seq);")
+            c.execute("INSERT INTO jobs VALUES('j1',1,'wp14c-codex','terminal',1,1)")
+            payload = {'id': 'plan-wp14c-codex', 'claim': 'wp14c-codex', 'revision': 2,
+                       'tasks': 'SECRET PLAN BODY', 'extra_key': 1, 'another': 2}
+            c.execute("INSERT INTO job_results VALUES('j1',1,1,'completed',?,NULL,'[]','applied','[]')",
+                      (json.dumps(payload),))
+            c.execute("INSERT INTO plans VALUES('plan-wp14c-codex',2,'wp14c-codex',?)",
+                      ('d1' if adopted else None,))
+            c.execute("INSERT INTO decisions VALUES('d1','wp14c-codex','plan_adopted',1)")
+            c.execute("INSERT INTO judgements VALUES('x','wp14c-codex','failure_classification',"
+                      "'ask_main_agent','not_qualified',1)")
+        return db
+
+    def test_collection_state_probe_is_safe_and_reports_plan_shape(self):
+        self.driver()
+        import wp14c_probe
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Path(directory) / 'codex.json'
+            expected = {'id': 'plan-wp14c-codex', 'claim': 'wp14c-codex', 'revision': 2, 'tasks': 'SECRET PLAN BODY'}
+            fixture.write_text(json.dumps({'spec': {'goal': 'do it\n' + json.dumps(expected)}}))
+            state = wp14c_probe.collection_state(
+                'wp14c-codex', self._collection_db(directory, False), fixture)
+        job = state['jobs'][0]
+        self.assertEqual((job['job_id'], job['attempt'], job['state'], job['terminal_collected']),
+                         ('j1', 1, 'terminal', True))
+        result = job['results'][0]
+        self.assertEqual((result['outcome'], result['acceptance'], result['failure_class']),
+                         ('completed', 'applied', None))
+        self.assertEqual(result['payload_unknown_key_count'], 2)
+        self.assertTrue(result['payload_claim_matches'])
+        self.assertIn('claim', result['payload_keys_present'])
+        self.assertIn('stages', result['payload_keys_missing'])
+        self.assertTrue(result['payload_equals_expected']['tasks'])
+        self.assertEqual(state['plans'], [{'plan_id': 'plan-wp14c-codex', 'revision': 2, 'adopted': False}])
+        self.assertEqual(state['decisions'], ['plan_adopted'])
+        self.assertEqual(state['judgements'][0]['ask_reason'], 'not_qualified')
+        dumped = json.dumps(state)
+        for forbidden in ('SECRET PLAN BODY', 'extra_key', 'another'):
+            self.assertNotIn(forbidden, dumped)
+
+    def test_collection_timeout_row_carries_redacted_collection_state(self):
+        m = self.driver()
+        state = {'claim': 'wp14c-codex', 'jobs': [{'job_id': 'j1'}], 'plans': []}
+        doctor = [{'kind': 'job_undetermined', 'claim': 'wp14c-codex', 'job': None, 'detail': 'fine'},
+                  {'kind': 'agent_unavailable', 'claim': None, 'job': {'job': 'j1', 'attempt': 1},
+                   'detail': 'Bearer abcdef authorization: x'},
+                  {'kind': 'disk_warn', 'claim': 'other', 'job': None, 'detail': 'unrelated'}]
+        diag = m.collection_diagnostics(state, doctor)
+        self.assertEqual([e['kind'] for e in diag['doctor']], ['job_undetermined', 'agent_unavailable'])
+        self.assertEqual(diag['doctor'][1]['detail'], '<redacted>')
+        self.assertFalse(m.token_hit(json.dumps(diag).encode()))
+        rows = []
+        def body():
+            raise m.DetailedFailure('timeout: real planning collection codex', {'collection_state': {'codex': diag}})
+        m.case(rows, 'F-X1b', {}, body)
+        self.assertEqual(rows[0]['result'], 'FAIL')
+        self.assertEqual(rows[0]['reason'], 'timeout: real planning collection codex')
+        self.assertEqual(rows[0]['details']['collection_state']['codex']['claim'], 'wp14c-codex')
+
+    def test_collection_wait_covers_planner_job_timeout_plus_margin(self):
+        m = self.driver()
+        self.assertEqual(m.PLANNER_JOB_TIMEOUT_SECS, 180)
+        self.assertGreaterEqual(m.COLLECTION_WAIT_SECS, m.PLANNER_JOB_TIMEOUT_SECS + 60)
+        self.assertLessEqual(m.COLLECTION_WAIT_SECS, 2 * m.PLANNER_JOB_TIMEOUT_SECS)
+
+
 if __name__ == '__main__':
     unittest.main()

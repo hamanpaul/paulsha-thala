@@ -41,6 +41,13 @@ TOKEN = re.compile(rb'(?i)(sk-ant-|sk-proj-|sk-[a-z0-9_-]{16,}|\bbearer\b|'
                    rb'access[_-]?token|refresh[_-]?token|authorization\s*[:=]|'
                    rb'(?:api[_-]?key|auth[_-]?token|client[_-]?secret)\s*["\x27]?\s*[:=]|'
                    rb'"(?:api_key|apikey|id_token)"\s*:|eyJ[a-zA-Z0-9_-]{12,}\.[a-zA-Z0-9_-]+\.)')
+# Planner job_timeout_secs (also written to the daemon config in setup()).
+# The collection wait must cover launch scheduling + the whole job timeout +
+# stragglers reaping, terminal collection and the separate plan adoption tick;
+# 120 s of margin is that bounded allowance (derived, not open-ended).
+PLANNER_JOB_TIMEOUT_SECS = 180
+COLLECTION_MARGIN_SECS = 120
+COLLECTION_WAIT_SECS = PLANNER_JOB_TIMEOUT_SECS + COLLECTION_MARGIN_SECS
 CONFIG = '/etc/thala/daemon.json'
 PROBE = '/wp14c/wp14c_probe.py'
 
@@ -117,6 +124,47 @@ class Failure(Exception):
     """Only fixed driver diagnostics belong in this exception (never raw data)."""
 
 
+class DetailedFailure(Failure):
+    """A Failure that also carries safe structured details for the fixture row."""
+
+    def __init__(self, reason, details):
+        super().__init__(reason)
+        self.details = details
+
+
+def redact_tokens(value):
+    """Recursively mask any string that matches the TOKEN pattern."""
+    if isinstance(value, str):
+        return '<redacted>' if token_hit(value.encode('utf-8', errors='replace')) else value
+    if isinstance(value, dict):
+        return {redact_tokens(k) if isinstance(k, str) else k: redact_tokens(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [redact_tokens(v) for v in value]
+    return value
+
+
+def related_doctor_entries(doctor, claim, job_ids):
+    """Doctor entries about this claim/job: kind and token-masked detail only."""
+    entries = doctor.get('entries', []) if isinstance(doctor, dict) else doctor
+    related = []
+    for entry in entries if isinstance(entries, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        job = entry.get('job')
+        job_id = job.get('job') if isinstance(job, dict) else job
+        if entry.get('claim') == claim or (job_id and job_id in job_ids):
+            kind = entry.get('kind')
+            related.append({'kind': redact_tokens(kind) if isinstance(kind, str) else None,
+                            'detail': redact_tokens(str(entry.get('detail', ''))[:300])})
+    return related[:20]
+
+
+def collection_diagnostics(state, doctor):
+    """details.collection_state: probe DB facts plus claim/job related doctor entries."""
+    job_ids = {j.get('job_id') for j in state.get('jobs', [])}
+    return redact_tokens(dict(state, doctor=related_doctor_entries(doctor, state.get('claim'), job_ids)))
+
+
 def require(value, reason):
     if not value:
         raise Failure(reason)
@@ -146,6 +194,8 @@ def case(rows, fixture, missing, body):
             row['details'] = body()
             row['result'] = 'PASS'
         except Exception as error:
+            if isinstance(error, DetailedFailure):
+                row['details'] = error.details
             # subprocess/JSON/OSError strings can contain credential bytes/paths.
             row['reason'] = str(error) if isinstance(error, Failure) else type(error).__name__
     rows.append(row)
@@ -457,7 +507,7 @@ class Driver:
         self.config.update(repo_id='repo', tick_interval_ms=200, skill_scan_interval_secs=2,
                            credential_poll_secs=2, discovery_interval_secs=600)
         # Actual deadlines remain product configuration, not wrapper substitutions.
-        self.config['job_timeout_secs'] = dict(planner=180, builder=180, reviewer=180)
+        self.config['job_timeout_secs'] = dict(planner=PLANNER_JOB_TIMEOUT_SECS, builder=180, reviewer=180)
         self.write_config()
         self.add_skill('wp14c-baseline')
         self.ctl('sync-skills', '--src', str(self.host_root / 'skill-source'))
@@ -554,7 +604,10 @@ class Driver:
                 if record and (record['result']['outcome'] != 'completed' or record['adopted']):
                     return record
                 return None
-            record = wait_for('real planning collection ' + key, collected, 240)
+            try:
+                record = wait_for('real planning collection ' + key, collected, COLLECTION_WAIT_SECS)
+            except Failure as error:
+                raise DetailedFailure(str(error), {'collection_state': {key: self.collection_state(key)}})
             require(record['job']['agent_harness'] == harness and record['job']['agent_model'] == MODEL[harness],
                     'real job differs from authorized model')
             # No further claim can advance: one budget unit is consumed by planning.
@@ -562,6 +615,18 @@ class Driver:
             self.records[key] = record
             del self.job_errors[key]
         return self.records[key]
+
+    def collection_state(self, key):
+        """Best-effort safe diagnostics after a collection timeout (never raises)."""
+        try:
+            state = json.loads(self.exec('python3', PROBE, 'collection-state', key).stdout)
+            try:
+                doctor = json.loads(self.cli('doctor', '--json', check=False).stdout)
+            except Exception:
+                doctor = []
+            return collection_diagnostics(state, doctor)
+        except Exception as error:
+            return {'unavailable': type(error).__name__}
 
     def discover(self):
         self.step = 'discover'
@@ -575,7 +640,7 @@ class Driver:
         jobs, tables = [], {}
         # Try both once even if the other harness failed; retain per-harness
         # evidence instead of losing a successful codex job to a claude error.
-        errors = []
+        errors, states = [], {}
         for h in ('codex', 'claude'):
             table = next(t for t in self.config['harness_tables'] if t['harness'] == h)
             try:
@@ -585,7 +650,9 @@ class Driver:
                 tables[h] = {k: table[k] for k in ('skill_support', 'skill_usage_reporting', 'launch_argv')}
             except Failure as error:
                 errors.append(h + ': ' + str(error))
-        require(not errors, '; '.join(errors))
+                states.update(getattr(error, 'details', {}).get('collection_state', {}))
+        if errors:
+            raise DetailedFailure('; '.join(errors), {'collection_state': states} if states else {})
         status = json.loads(self.cli('status', '--json').stdout)['runtime']
         require(status['isolation'] == 'uid_separated' and status['skills'] is not None,
                 'status lacks UID-separated skill inventory')

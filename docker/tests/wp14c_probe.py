@@ -97,6 +97,10 @@ VENDOR_CACHE = (
     # HOME (SKILL.md/.mjs/.py of google-drive, hugging-face, sites, ...). Their
     # documentation text mentions Bearer/access token/authorization.
     re.compile(r'^job-homes/[^/]+/\.codex/plugins/cache/'),
+    # pi CLI: Node.js V8 bytecode cache (NODE_COMPILE_CACHE) under the job tmp,
+    # derived from the vendor JS (its text mentions bearer/refresh token).
+    # Value comparison against real credentials still applies.
+    re.compile(r'^tmp/[^/]+/node-compile-cache/'),
 )
 # PROTOCOL_LOG: runtime stdout/stderr of a job only. Harness CLIs print remote
 # MCP plugin errors there: a WWW-Authenticate style challenge
@@ -454,6 +458,85 @@ def observe():
     return data
 
 
+# Top-level key names of thala_domain::plan::Plan (deny_unknown_fields). Only
+# these names may be echoed by collection_state; other keys are only counted.
+PLAN_KEYS = ('id', 'claim', 'revision', 'spec_version', 'workflow', 'stages', 'gate_pins',
+             'acceptance_mapping', 'merge_strategy', 'required_closing_operations', 'tasks',
+             'planning_risk', 'skill_list_digest')
+_CODE = re.compile(r'^[a-z][a-z0-9_]{0,63}$')
+
+
+def _code(value):
+    """Fixed enum-like code only (never free text)."""
+    return value if isinstance(value, str) and _CODE.match(value) else None
+
+
+def expected_plan(claim, fixture_path=None):
+    """The plan JSON this fixture asked the harness to write (last line of spec.goal)."""
+    try:
+        path = fixture_path or FIXTURE / (claim.removeprefix('wp14c-') + '.json')
+        goal = json.loads(Path(path).read_text())['spec']['goal']
+        value = json.loads(goal.rsplit('\n', 1)[1])
+        return value if isinstance(value, dict) else None
+    except (OSError, ValueError, KeyError, IndexError):
+        return None
+
+
+def collection_state(claim, db_path='/state/state.db', fixture_path=None):
+    """Safe diagnostics for a planner claim that is not collected/adopted.
+
+    Emits ids, enum codes, booleans and counts only: no plan text, no harness
+    output, no free-form reasons. The plan payload is described by which Plan
+    top-level key names are present/missing and how many keys are unknown,
+    which is what Plan's deny_unknown_fields adoption parse depends on.
+    """
+    expected = expected_plan(claim, fixture_path)
+    with sqlite3.connect('file:' + str(db_path) + '?mode=ro', uri=True, timeout=5) as db:
+        db.row_factory = sqlite3.Row
+        def query(sql, *args):
+            return [dict(r) for r in db.execute(sql, args)]
+        state = {'claim': claim, 'jobs': [], 'plans': [], 'decisions': [], 'judgements': []}
+        for job in query('SELECT job_id, attempt, state, terminal_collected, is_current FROM jobs '
+                         'WHERE claim_id = ? ORDER BY attempt', claim):
+            entry = {k: job[k] for k in ('job_id', 'attempt', 'state')}
+            entry['terminal_collected'] = bool(job['terminal_collected'])
+            entry['is_current'] = bool(job['is_current'])
+            entry['results'] = []
+            for result in query('SELECT outcome, failure_class, acceptance, payload_json, mismatch_json '
+                                'FROM job_results WHERE job_id = ? AND attempt = ? ORDER BY result_seq',
+                                job['job_id'], job['attempt']):
+                shape = {'outcome': _code(result['outcome']), 'failure_class': _code(result['failure_class']),
+                         'acceptance': _code(result['acceptance']),
+                         'mismatch': bool(json.loads(result['mismatch_json'] or '[]'))}
+                try:
+                    payload = json.loads(result['payload_json']) if result['payload_json'] else None
+                except ValueError:
+                    payload = None
+                if isinstance(payload, dict):
+                    shape.update(payload_keys_present=[k for k in PLAN_KEYS if k in payload],
+                                 payload_keys_missing=[k for k in PLAN_KEYS if k not in payload],
+                                 payload_unknown_key_count=len([k for k in payload if k not in PLAN_KEYS]),
+                                 payload_claim_matches=payload.get('claim') == claim,
+                                 # Booleans only: does each Plan field equal what was asked for?
+                                 # Adoption rejects a plan whose id/revision exists with other content.
+                                 payload_equals_expected=None if expected is None else
+                                 {k: payload.get(k) == expected.get(k) for k in PLAN_KEYS})
+                else:
+                    shape['payload_is_object'] = False
+                entry['results'].append(shape)
+            state['jobs'].append(entry)
+        for plan in query('SELECT plan_id, revision, adopted_decision_id FROM plans '
+                          'WHERE claim_id = ? ORDER BY revision', claim):
+            state['plans'].append({'plan_id': plan['plan_id'], 'revision': plan['revision'],
+                                   'adopted': bool(plan['adopted_decision_id'])})
+        state['decisions'] = [_code(r['kind']) for r in query(
+            'SELECT kind FROM decisions WHERE claim_id = ? ORDER BY created_seq', claim)]
+        state['judgements'] = [{'point': _code(r['point']), 'outcome': _code(r['outcome']),
+                                'ask_reason': _code(r['ask_reason'])} for r in query(
+            'SELECT point, outcome, ask_reason FROM judgements WHERE claim_id = ? ORDER BY created_seq', claim)]
+    return state
+
+
 def wait_for_skill_digest(timeout_secs=30, poll_secs=0.2, observe_fn=None):
     if observe_fn is None:
         observe_fn = observe
@@ -517,6 +600,10 @@ def main(argv=None):
             prepare()
         elif action == 'submit-input':
             submit_input(*argv[1:])
+        elif action == 'collection-state':
+            contract.require(len(argv) == 2 and argv[1] in ('codex', 'claude', 'probe', 'pi'),
+                             'invalid fixture job')
+            print(json.dumps(collection_state('wp14c-' + argv[1]), sort_keys=True))
         elif action in ('observe', 'scan'):
             print(json.dumps(observe() if action == 'observe' else scan(), sort_keys=True))
         else:

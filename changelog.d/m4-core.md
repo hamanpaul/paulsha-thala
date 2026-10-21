@@ -4,4 +4,5 @@
 
 ### Fixed
 
+- M4 收尾不穩定測試處理（`m4-flaky-carryover`）：修正 `c8_d3_registered_migration_real_core_reopens_committed_schema` 基線必敗（skills 掃描誤含 state／release 產物）；s17f_4、s17f_5、m3_wp7_r14、periodic restore、crashloop、release-switch、installer、OS lock、gh timeout、discovery、objects_import、C9 oracle 等測試改為事件或條件等待，上限由設定值推導並以錯誤實作驗證不弱化；thala-store 連線與 release restore 在 fork／dup 描述元仍存活時正確釋放維護鎖。
 - WP14b prod image 重跑：缺少 harness 執行檔時 daemon 將該 harness 標為 unavailable 而不再中止；no-candidate 的 worktree-exec gate 在未 pin expected build 時仍寫入 checkout baseline；prod image 在 agy／pi 缺席時仍可建置並標記 `thala.harness-absent`。新增 `docker/tests/wp14b.sh`，在 prod image 上實跑 F-X0a 清單並比對 prod 與 ci-release 出貨二進位。

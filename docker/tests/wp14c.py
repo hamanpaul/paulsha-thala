@@ -30,6 +30,8 @@ FIXTURES = {
     'F-B7': ('x7_real_pi_fallback_evidence', ('pi',)),
 }
 CREDENTIALS = {'codex': '.codex/auth.json', 'claude': '.claude/.credentials.json', 'pi': 'pi/key'}
+# Same primary/alternate source layouts as thala-ctl sync-creds (primary first).
+CREDENTIAL_ALTERNATES = {'codex': ('codex/auth.json',), 'claude': ('claude/.credentials.json',), 'pi': ()}
 MODEL = {'codex': 'gpt-6-luna', 'claude': 'claude-haiku-5-5', 'pi': 'claude-haiku-5-5'}
 # Code <-> TOKEN branch table (codes T01..T10 are the only scan labels that leave
 # the container; their names would match TOKEN, so the table lives only here):
@@ -177,7 +179,8 @@ def token_hit(raw):
 def credential_inventory(source):
     # Existence only. Never read bytes, fall back to HOME, or enumerate host config.
     return {h: relative for h, relative in CREDENTIALS.items()
-            if source is None or not (source / relative).is_file()}
+            if source is None or not any((source / candidate).is_file()
+                                         for candidate in (relative,) + CREDENTIAL_ALTERNATES[h])}
 
 
 def case(rows, fixture, missing, body):

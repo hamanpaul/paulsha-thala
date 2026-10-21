@@ -244,7 +244,67 @@ def credential_values(cred_dirs=CRED_DIRS):
     return sorted(found)
 
 
-JOB_HOME_CREDENTIAL_FILES = ('.codex/auth.json', '.claude/.credentials.json')
+JOB_HOME_CREDENTIAL_FILES = ('.codex/auth.json', '.claude/.credentials.json', 'pi/key')
+# The only places a credential grant may live: job HOME root, exact relative
+# path from the scan root. The same file name anywhere else (worktrees,
+# runtime, nested directories) is ordinary output and is fully scanned.
+CREDENTIAL_GRANT = re.compile(
+    r'^job-homes/[^/]+/(?:\.codex/auth\.json|\.claude/\.credentials\.json|pi/key|pi/workspace-id)$')
+# Container-only accumulation of every job HOME secret value ever seen, so a
+# refreshed token stays comparable after the HOME is deleted. Root 0600 on the
+# container tmpfs; never copied out and never written to evidence.
+SEEN_VALUES = Path('/run/thala/wp14c-seen-values')
+REDACTED_PATH = '<redacted-path>'
+
+
+def load_seen_values(path):
+    if path is None:
+        return []
+    try:
+        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return []
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return []
+        with os.fdopen(fd, 'rb', closefd=False) as stream:
+            data = stream.read()
+    except OSError:
+        return []
+    finally:
+        os.close(fd)
+    result = set()
+    for line in data.splitlines():
+        try:
+            result.add(bytes.fromhex(line.decode('ascii')))
+        except ValueError:
+            pass
+    return sorted(result)
+
+
+def remember_values(path, values):
+    """Append new values (hex lines) to the 0600 file; never follow a symlink."""
+    if path is None or not values:
+        return
+    known = set(load_seen_values(path))
+    fresh = [v for v in values if v not in known]
+    if not fresh:
+        return
+    try:
+        Path(path).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd = os.open(str(path), os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    except OSError:
+        return
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+            return
+        os.fchmod(fd, 0o600)
+        os.write(fd, b''.join(v.hex().encode('ascii') + b'\n' for v in fresh))
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
 
 
 def job_home_values(roots):
@@ -271,7 +331,7 @@ def job_home_values(roots):
     return sorted(found)
 
 
-def scan_detail(roots, cred_values=None):
+def scan_detail(roots, cred_values=None, seen_path=None):
     """Scan all output bytes with overlap; return (clean, scan_hits).
 
     scan_hits entries are {"path", "kind", "labels"} with the path relative to
@@ -287,7 +347,9 @@ def scan_detail(roots, cred_values=None):
     compared byte-wise with the real credential values; any hit is unclean.
     """
     values = credential_values() if cred_values is None else list(cred_values)
-    values = sorted(set(values) | set(job_home_values(roots)))
+    current = job_home_values(roots)
+    remember_values(seen_path, current)
+    values = sorted(set(values) | set(current) | set(load_seen_values(seen_path)))
     overlap = max([1024] + [len(v) for v in values])
     hits = {}
     for root in roots:
@@ -295,15 +357,15 @@ def scan_detail(roots, cred_values=None):
             dirs[:] = [d for d in dirs if not (Path(directory) / d).is_symlink()]
             for name in files:
                 path = Path(directory) / name
-                if any(path.as_posix().endswith('/' + suffix) for suffix in (
-                    '.codex/auth.json', '.claude/.credentials.json', 'pi/key', 'pi/workspace-id')):
-                    continue
                 relative = path.relative_to(root).as_posix()
+                if CREDENTIAL_GRANT.match(relative) and not path.is_symlink():
+                    continue
                 pattern_scan = not any(rule.match(relative) for rule in VENDOR_CACHE)
                 protocol_log = bool(PROTOCOL_LOG.match(relative))
                 shown = Path(root).name + '/' + relative
-                if contract.token_hit(shown.encode('utf-8', errors='replace')):
-                    shown = '<redacted-path>'
+                shown_bytes = shown.encode('utf-8', errors='replace')
+                if contract.token_hit(shown_bytes) or any(v in shown_bytes for v in values):
+                    shown = REDACTED_PATH
                 try:
                     if not stat.S_ISREG(path.lstat().st_mode):
                         continue
@@ -334,7 +396,7 @@ def scan_files(roots, cred_values=None):
 
 
 def scan():
-    clean, hits = scan_detail(('/state', '/claim'))
+    clean, hits = scan_detail(('/state', '/claim'), seen_path=SEEN_VALUES)
     data = {'scan_clean': clean}
     if not clean:
         data['scan_hits'] = hits

@@ -1221,6 +1221,121 @@ class RealHarnessTests(unittest.TestCase):
         self.assertGreaterEqual(m.COLLECTION_WAIT_SECS, m.PLANNER_JOB_TIMEOUT_SECS + 60)
         self.assertLessEqual(m.COLLECTION_WAIT_SECS, 2 * m.PLANNER_JOB_TIMEOUT_SECS)
 
+    def test_same_name_credential_files_outside_job_home_root_are_leaks(self):
+        self.driver()
+        import wp14c_probe
+        fake = [b'synthetic-credential-value-r13a']
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / 'claim'
+            for rel in ('worktrees/w1/pi/key', 'worktrees/w1/.codex/auth.json',
+                        'job-homes/j1@1/sub/.claude/.credentials.json',
+                        'runtime/job-j1@1/pi/workspace-id', 'nested/job-homes/j1@1/pi/key'):
+                path = root / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text('x ' + fake[0].decode())
+            clean, hits = wp14c_probe.scan_detail([root], cred_values=fake)
+            self.assertFalse(clean)
+            self.assertEqual(len(hits), 5)
+            self.assertTrue(all(h['kind'] == 'value' for h in hits))
+            # Pattern text at a non-grant same-name path is a pattern hit too.
+            for rel in list((root).rglob('*')):
+                if rel.is_file():
+                    rel.write_text('Bearer abc')
+            clean, hits = wp14c_probe.scan_detail([root], cred_values=[])
+            self.assertEqual(len(hits), 5)
+            # Exact grant locations (regular files) are the only exclusion.
+            grant = Path(directory) / 'claim2/job-homes/j1@1'
+            for rel in ('.codex/auth.json', '.claude/.credentials.json', 'pi/key', 'pi/workspace-id'):
+                (grant / rel).parent.mkdir(parents=True, exist_ok=True)
+                (grant / rel).write_text('Bearer abc ' + fake[0].decode())
+            self.assertTrue(wp14c_probe.scan_files([Path(directory) / 'claim2'], cred_values=fake))
+            # A symlink at a grant location is not followed.
+            (grant / 'pi/key').unlink()
+            (grant / 'pi/key').symlink_to(root / 'worktrees/w1/pi/key')
+            self.assertTrue(wp14c_probe.scan_files([Path(directory) / 'claim2'], cred_values=fake))
+
+    def test_opaque_credential_value_in_file_name_is_never_in_hit_paths(self):
+        m = self.driver()
+        import wp14c_probe
+        opaque = 'opaquecredvalue-r13b-0001'
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / 'claim'
+            (root / 'runtime').mkdir(parents=True)
+            (root / 'runtime' / (opaque + '.log')).write_text('data ' + opaque)
+            clean, hits = wp14c_probe.scan_detail([root], cred_values=[opaque.encode()])
+        self.assertFalse(clean)
+        self.assertEqual([(h['path'], h['kind']) for h in hits], [('<redacted-path>', 'value')])
+        self.assertNotIn(opaque, json.dumps(hits))
+        driver = m.Driver('prod', Path(__file__).resolve().parents[2], None)
+        driver.note_scan({'scan_clean': False, 'scan_hits': hits})
+        evidence = {'result': 'FAIL', 'fixtures': [], 'output_scan_hits': driver.scan_hits}
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            m.emit(evidence, sensitive_paths=(opaque,))
+        self.assertNotIn(opaque, output.getvalue())
+        self.assertIn('<redacted-path>', output.getvalue())
+        # Host side: a leaking path is redacted even if the probe did not.
+        driver.scan_hits = []
+        driver.note_scan({'scan_clean': False, 'scan_hits': [
+            {'path': 'claim/sk-ant-abcdefgh', 'kind': 'value', 'labels': []}]})
+        self.assertEqual(driver.scan_hits[0]['path'], '<redacted-path>')
+        __import__('shutil').rmtree(driver.work, ignore_errors=True)
+
+    def test_refreshed_value_survives_job_home_deletion_via_seen_file(self):
+        self.driver()
+        import wp14c_probe
+        import shutil
+        refreshed = 'refreshed-after-home-delete-0003'
+        home = {'.codex/auth.json': json.dumps({'tokens': {'access_token': refreshed,
+                                                             'refresh_token': 'r' * 20, 'id_token': 'i' * 20}})}
+        with tempfile.TemporaryDirectory() as directory:
+            seen = Path(directory) / 'run/wp14c-seen-values'
+            root = Path(directory) / 'claim'
+            for rel, body in home.items():
+                path = root / 'job-homes/j1@1' / rel
+                path.parent.mkdir(parents=True)
+                path.write_text(body)
+            log = root / 'runtime/job-j1@1/stderr.log'
+            log.parent.mkdir(parents=True)
+            log.write_text('clean text')
+            self.assertTrue(wp14c_probe.scan_detail([root], cred_values=[], seen_path=seen)[0])
+            self.assertEqual(seen.stat().st_mode & 0o777, 0o600)
+            self.assertIn(refreshed.encode().hex().encode(), seen.read_bytes())
+            # HOME is revoked and deleted; the log later carries the refreshed value.
+            shutil.rmtree(root / 'job-homes')
+            log.write_text('failed with ' + refreshed)
+            self.assertTrue(wp14c_probe.scan_detail([root], cred_values=[])[0])
+            clean, hits = wp14c_probe.scan_detail([root], cred_values=[], seen_path=seen)
+            self.assertFalse(clean)
+            self.assertEqual([h['kind'] for h in hits], ['value'])
+            self.assertNotIn(refreshed, json.dumps(hits))
+            # A symlinked seen file is never written through.
+            target = Path(directory) / 'target'
+            target.write_text('')
+            link = Path(directory) / 'link'
+            link.symlink_to(target)
+            wp14c_probe.remember_values(link, [b'abcdefabcdefabcdef'])
+            self.assertEqual(target.read_text(), '')
+        self.assertEqual(str(wp14c_probe.SEEN_VALUES), '/run/thala/wp14c-seen-values')
+
+    def test_credential_inventory_accepts_both_source_layouts(self):
+        m = self.driver()
+        layouts = {
+            'canonical': ('codex/auth.json', 'claude/.credentials.json', 'pi/key'),
+            'dotted': ('.codex/auth.json', '.claude/.credentials.json', 'pi/key'),
+            'mixed': ('.codex/auth.json', 'claude/.credentials.json', 'pi/key'),
+        }
+        for name, files in layouts.items():
+            with tempfile.TemporaryDirectory() as directory:
+                for rel in files:
+                    (Path(directory) / rel).parent.mkdir(parents=True, exist_ok=True)
+                    (Path(directory) / rel).write_text('x')
+                self.assertEqual(m.credential_inventory(Path(directory)), {}, name)
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / 'claude').mkdir()
+            (Path(directory) / 'claude/.credentials.json').write_text('x')
+            self.assertEqual(set(m.credential_inventory(Path(directory))), {'codex', 'pi'})
+
 
 if __name__ == '__main__':
     unittest.main()

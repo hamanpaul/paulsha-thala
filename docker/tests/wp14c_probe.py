@@ -85,24 +85,69 @@ MIN_CRED_VALUE = 12
 # skips the pattern scan: every excluded file is still byte-compared against
 # the real credential values, so a leaked credential there is still caught.
 VENDOR_STATIC = re.compile(r'^job-homes/[^/]+/\.codex/skills/\.system/')
+CODEX_MODELS_CACHE = re.compile(r'^job-homes/[^/]+/\.codex/models_cache\.json$')
+SECRET_FIELD = re.compile(r'(?:token|secret|password|api[_-]?key)', re.IGNORECASE)
+SECRET_FIELD_EXCLUSION = re.compile(r'(?:id|expires|type|scope|uuid)$', re.IGNORECASE)
+CLAUDE_FIELD_EXCLUSION = re.compile(r'(?:id|expires|scope|type)', re.IGNORECASE)
 
 
-def _json_leaves(value):
+def _json_string_leaves(value, key=None):
     if isinstance(value, str):
-        yield value
+        yield key, value
     elif isinstance(value, dict):
-        for item in value.values():
-            yield from _json_leaves(item)
+        for child_key, item in value.items():
+            yield from _json_string_leaves(item, str(child_key))
     elif isinstance(value, list):
         for item in value:
-            yield from _json_leaves(item)
+            yield from _json_string_leaves(item, key)
+
+
+def _json_credential_strings(path, value):
+    """Select credential fields without treating account metadata as secrets."""
+    parts = Path(path).parts
+    codex_auth = len(parts) >= 2 and parts[-2:] == ('.codex', 'auth.json')
+    claude_auth = len(parts) >= 2 and parts[-2:] == ('.claude', '.credentials.json')
+
+    if (codex_auth and isinstance(value, dict)
+            and (isinstance(value.get('tokens'), dict) or 'OPENAI_API_KEY' in value)):
+        tokens = value.get('tokens')
+        if isinstance(tokens, dict):
+            for key in ('access_token', 'refresh_token', 'id_token'):
+                item = tokens.get(key)
+                if isinstance(item, str):
+                    yield item
+        api_key = value.get('OPENAI_API_KEY')
+        if isinstance(api_key, str):
+            yield api_key
+        return
+
+    if claude_auth and isinstance(value, dict):
+        oauth = value.get('claudeAiOauth')
+        if isinstance(oauth, dict):
+            for key in ('accessToken', 'refreshToken'):
+                item = oauth.get(key)
+                if isinstance(item, str):
+                    yield item
+            for key, item in oauth.items():
+                name = str(key)
+                if (isinstance(item, str) and SECRET_FIELD.search(name)
+                        and not CLAUDE_FIELD_EXCLUSION.search(name)):
+                    yield item
+            return
+
+    for key, item in _json_string_leaves(value):
+        if (key is not None and SECRET_FIELD.search(key)
+                and not SECRET_FIELD_EXCLUSION.search(key)):
+            yield item
 
 
 def credential_values(cred_dirs=CRED_DIRS):
     """Real credential values (bytes, len >= 12), read as root in the container.
 
-    JSON files contribute their string leaves; other files contribute their
-    stripped content and each stripped line. Values never leave this process.
+    Known Codex and Claude JSON files contribute only credential fields;
+    unknown JSON structures use secret-like field names. Plain-text credential
+    files contribute the complete content and individual lines. Values never
+    leave this process.
     """
     found = set()
     def add(text):
@@ -124,11 +169,13 @@ def credential_values(cred_dirs=CRED_DIRS):
                 except OSError:
                     continue
                 try:
-                    leaves = list(_json_leaves(json.loads(text)))
+                    values = list(_json_credential_strings(path, json.loads(text)))
                 except ValueError:
-                    leaves = [text] + text.splitlines()
-                for leaf in leaves:
-                    add(leaf)
+                    values = [text] + text.splitlines()
+                if path.parts[-2:] == ('pi', 'workspace-id'):
+                    values = []
+                for value in values:
+                    add(value)
     return sorted(found)
 
 
@@ -153,7 +200,9 @@ def scan_files(roots, cred_values=None):
                 if any(path.as_posix().endswith('/' + suffix) for suffix in (
                     '.codex/auth.json', '.claude/.credentials.json', 'pi/key', 'pi/workspace-id')):
                     continue
-                pattern_scan = not VENDOR_STATIC.match(path.relative_to(root).as_posix())
+                relative = path.relative_to(root).as_posix()
+                pattern_scan = not (VENDOR_STATIC.match(relative)
+                                    or CODEX_MODELS_CACHE.fullmatch(relative))
                 try:
                     if not stat.S_ISREG(path.lstat().st_mode):
                         continue

@@ -286,17 +286,36 @@ class RealHarnessTests(unittest.TestCase):
             (home / '.system').symlink_to(outside)
             self.assertTrue(wp14c_probe.scan_files([root / 'job-homes'], cred_values=[]))
 
-    def test_credential_values_from_json_and_text_never_printed(self):
+    def test_credential_values_use_secret_keys_for_unknown_json_and_full_text(self):
         self.driver()
         import wp14c_probe
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / 'a.json').write_text(json.dumps({'k': 'json-leaf-value-12345', 'n': 5,
-                'short': 'tiny', 'nest': ['list-leaf-value-67890']}))
+            (root / 'unknown.json').write_text(json.dumps({
+                'access_token': 'unknown-access-secret-12345',
+                'api_key_short': 'tiny',
+                'nested': {'client_secret': 'unknown-client-secret-12345',
+                           'apiKey': 'unknown-api-key-secret-12345',
+                           'password': 'unknown-password-secret-12345',
+                           'account_id': 'account-identifier-12345',
+                           'expiresAt': '2030-01-01T00:00:00Z',
+                           'resource_type': 'subscription-type-12345',
+                           'token_id': 'token-identifier-12345',
+                           'allowed_scope': 'scope-identifier-12345',
+                           'tenant_uuid': 'uuid-identifier-12345'},
+                'email': 'person@example.invalid'}))
             (root / 'key').write_text('plain-text-key-abcdef\n')
             values = wp14c_probe.credential_values([directory])
-            self.assertEqual(set(values), {b'json-leaf-value-12345', b'list-leaf-value-67890',
-                                           b'plain-text-key-abcdef'})
+            self.assertTrue({b'unknown-access-secret-12345',
+                             b'unknown-client-secret-12345',
+                             b'unknown-api-key-secret-12345',
+                             b'unknown-password-secret-12345',
+                             b'plain-text-key-abcdef'} <= set(values))
+            for non_secret in (b'account-identifier-12345', b'2030-01-01T00:00:00Z',
+                               b'subscription-type-12345', b'token-identifier-12345',
+                               b'scope-identifier-12345', b'uuid-identifier-12345',
+                               b'person@example.invalid', b'tiny'):
+                self.assertNotIn(non_secret, values)
             with patch.object(wp14c_probe, 'credential_values', return_value=values):
                 scan_dir = root / 'scan'
                 scan_dir.mkdir()
@@ -304,6 +323,105 @@ class RealHarnessTests(unittest.TestCase):
                 out = wp14c_probe.scan_files([scan_dir])
             self.assertIs(out, False)
             self.assertEqual(json.dumps(out), 'false')
+
+    def test_known_credential_json_ignores_account_metadata_but_scans_secret_values(self):
+        self.driver()
+        import wp14c_probe
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory)
+            codex = source / '.codex' / 'auth.json'
+            codex.parent.mkdir()
+            codex_access = 'codex-access-secret-value-12345"tail'
+            codex.write_text(json.dumps({
+                'tokens': {
+                    'access_token': codex_access,
+                    'refresh_token': 'codex-refresh-secret-value-12345',
+                    'id_token': 'codex-id-secret-value-12345',
+                    'account_id': 'codex-account-identifier-12345',
+                    'email': 'codex-person@example.invalid',
+                    'expires_at': '2030-01-01T00:00:00Z'},
+                'OPENAI_API_KEY': 'openai-api-secret-value-12345'}))
+            claude = source / '.claude' / '.credentials.json'
+            claude.parent.mkdir()
+            claude.write_text(json.dumps({'claudeAiOauth': {
+                'accessToken': 'claude-access-secret-value-12345',
+                'refreshToken': 'claude-refresh-secret-value-12345',
+                'apiKey': 'claude-extra-api-secret-value-12345',
+                'accountId': 'claude-account-identifier-12345',
+                'email': 'claude-person@example.invalid',
+                'expiresAt': '2030-01-01T00:00:00Z',
+                'tokenId': 'claude-token-identifier-12345',
+                'scope': 'claude-scope-identifier-12345'}}))
+            pi_key = source / 'pi' / 'key'
+            pi_key.parent.mkdir()
+            pi_key.write_text('pi-key-secret-material-12345')
+            forge = source / '.config' / 'gh' / 'hosts.yml'
+            forge.parent.mkdir(parents=True)
+            forge.write_text('github.com:\n  oauth_token: forge-token-secret-material-12345\n')
+
+            values = wp14c_probe.credential_values([source])
+            value_set = set(values)
+            expected = {
+                codex_access.encode(),
+                b'codex-refresh-secret-value-12345',
+                b'codex-id-secret-value-12345',
+                b'openai-api-secret-value-12345',
+                b'claude-access-secret-value-12345',
+                b'claude-refresh-secret-value-12345',
+                b'claude-extra-api-secret-value-12345',
+                b'pi-key-secret-material-12345',
+                b'github.com:\n  oauth_token: forge-token-secret-material-12345',
+            }
+            self.assertTrue(expected <= value_set)
+            for non_secret in (b'codex-account-identifier-12345',
+                               b'codex-person@example.invalid', b'2030-01-01T00:00:00Z',
+                               b'claude-account-identifier-12345',
+                               b'claude-person@example.invalid',
+                               b'claude-token-identifier-12345',
+                               b'claude-scope-identifier-12345'):
+                self.assertNotIn(non_secret, value_set)
+            escaped = json.dumps(codex_access)[1:-1].encode()
+            self.assertIn(escaped, value_set)
+
+            output = source / 'output'
+            output.mkdir()
+            captured = output / 'capture.json'
+            for metadata in (b'codex-account-identifier-12345',
+                             b'codex-person@example.invalid',
+                             b'2030-01-01T00:00:00Z'):
+                captured.write_bytes(metadata)
+                self.assertTrue(wp14c_probe.scan_files([output], cred_values=values))
+            for secret in (codex_access.encode(),
+                           b'claude-refresh-secret-value-12345',
+                           b'pi-key-secret-material-12345'):
+                captured.write_bytes(secret)
+                self.assertFalse(wp14c_probe.scan_files([output], cred_values=values))
+
+    def test_models_cache_pattern_exemption_is_exact_and_still_compares_values(self):
+        self.driver()
+        import wp14c_probe
+        fake = [b'credential-value-should-still-match-12345']
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            exact = root / 'job-homes/j1@1/.codex/models_cache.json'
+            exact.parent.mkdir(parents=True)
+            exact.write_text('{"description":"authorization: static cache metadata"}')
+            self.assertTrue(self.driver().token_hit(exact.read_bytes()))
+            self.assertTrue(wp14c_probe.scan_files([root], cred_values=fake))
+            exact.write_text(fake[0].decode())
+            self.assertFalse(wp14c_probe.scan_files([root], cred_values=fake))
+
+            exact.unlink()
+            for relative in (
+                'job-homes/j1@1/.codex/models_cache.json.bak',
+                'job-homes/j1@1/child/.codex/models_cache.json',
+                'nested/job-homes/j1@1/.codex/models_cache.json'):
+                path = root / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text('{"description":"authorization: must remain scanned"}')
+                self.assertTrue(self.driver().token_hit(path.read_bytes()))
+                self.assertFalse(wp14c_probe.scan_files([root], cred_values=fake), relative)
+                path.unlink()
 
     def test_x4_discover_missing_harness_or_six_field_drift_fails(self):
         m = self.driver()
@@ -582,7 +700,8 @@ class RealHarnessTests(unittest.TestCase):
             combined = m.deduplicate_mounts(duplicate_mounts)
             self.assertEqual(combined, ['--mount', 'type=bind,src=/tmp/dir1,dst=/shared,readonly'])
         finally:
-            driver.close()
+            with patch.object(m.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, b'', b'')):
+                driver.close()
 
     def test_extract_subcommand_safeguards_all_arguments_and_paths(self):
         m = self.driver()

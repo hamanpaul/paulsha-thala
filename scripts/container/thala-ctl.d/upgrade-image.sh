@@ -69,7 +69,9 @@ PY
     # view separately; this exposes kind/detail, never credential file contents.
     report=$("$ctl" exec doctor --json 2>&1) || true
     printf '%s\n' "$report" | sed 's/^/  /' >&2
-    thala_ctl_image_result "$rc" "新 image doctor 檢查未通過；備份=$backup；下一步：thala-ctl rollback-image $previous --accept-loss，或修正後重試 thala-ctl upgrade-image $image" "$output"
+    # doctor errors (including thala exit 3) are container-command failures: FAILED/4, never REFUSED.
+    rc=4
+    thala_ctl_image_result 4 "新 image doctor 檢查未通過；備份=$backup；下一步：thala-ctl rollback-image $previous --accept-loss，或修正後重試 thala-ctl upgrade-image $image" "$output"
     return "$rc"
   }
   output=$("$ctl" exec drain --reopen 2>&1) || { rc=$?; thala_ctl_image_result "$rc" "新 image 尚未通過重開檢查；備份=$backup" "$output"; return "$rc"; }

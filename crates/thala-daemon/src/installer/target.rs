@@ -299,6 +299,21 @@ impl InstallTargetPort for CtlTarget {
         self.command(&["exec", "submit", "--smoke", "--claim-id", id.as_ref()])?;
         Ok(())
     }
+    fn submit_smoke_timeout(
+        &self,
+        progress: &InstallProgressRecord,
+        timeout: Duration,
+    ) -> Result<(), InstallerError> {
+        let id = progress
+            .smoke_claim
+            .as_ref()
+            .ok_or_else(|| InstallerError::Adapter("smoke claim id 未設定".into()))?;
+        self.command_timeout(
+            &["exec", "submit", "--smoke", "--claim-id", id.as_ref()],
+            timeout,
+        )?;
+        Ok(())
+    }
     fn smoke_done(&self, progress: &InstallProgressRecord) -> Result<bool, InstallerError> {
         self.smoke_done_timeout(progress, Duration::from_secs(1800))
     }

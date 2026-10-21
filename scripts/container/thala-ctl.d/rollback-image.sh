@@ -47,19 +47,24 @@ PY
     rc=$?
     docker rm -f "$container" >/dev/null 2>&1 || true
     docker rename "$previous_container" "$container" || { thala_ctl_image_result 4 "舊 image 啟動失敗，且原容器名稱還原失敗；人工步驟：docker rm -f $container; docker rename $previous_container $container; docker start $container" "$output"; return 4; }
-    # Restore the original container to running and wait until it is healthy.
+    # Restore the original container to running and wait for the Docker HEALTHCHECK
+    # (it accepts a daemon degraded by the Drain gate; host `health` does not).
+    # The Drain gate is deliberately left closed.
     local deadline=$((SECONDS + ${THALA_RESTORE_HEALTH_TIMEOUT:-120})) restored=false health=""
     if docker start "$container" >/dev/null 2>&1; then
       while :; do
-        if health=$("$ctl" health 2>&1); then restored=true; break; fi
+        health=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$container" 2>/dev/null || true)
+        if [[ "$health" == healthy ]]; then restored=true; break; fi
         (( SECONDS < deadline )) || break
         sleep "${THALA_RESTORE_HEALTH_POLL:-2}"
       done
     fi
+    # Rollback did not complete: the verdict is always FAILED (never REFUSED).
+    (( rc != 3 )) || rc=4
     if [[ "$restored" == true ]]; then
-      thala_ctl_image_result "$rc" '舊 image 啟動失敗；原容器已恢復為執行中且 healthy（Drain 閘門仍關閉，需 thala-ctl exec drain --reopen）' "$output" "$health"
+      thala_ctl_image_result 4 '舊 image 啟動失敗，rollback 未完成；原容器已恢復為執行中且 Docker health 為 healthy，Drain 閘門仍關閉；人工步驟：thala-ctl exec doctor --strict，確認後 thala-ctl exec drain --reopen' "$output" "docker health=$health"
     else
-      thala_ctl_image_result 4 "舊 image 啟動失敗，且原容器未能恢復為 healthy；人工步驟：docker start $container；thala-ctl health；確認後 thala-ctl exec drain --reopen" "$output" "$health"
+      thala_ctl_image_result 4 "舊 image 啟動失敗，且原容器未能恢復為 healthy；人工步驟：docker start $container；docker inspect 確認 State.Health.Status；thala-ctl exec doctor --strict；確認後 thala-ctl exec drain --reopen" "$output" "docker health=$health"
       return 4
     fi
     return "$rc"
@@ -67,7 +72,9 @@ PY
   output=$("$ctl" exec doctor --strict 2>&1) || {
     rc=$?
     docker stop -t 60 "$container" >/dev/null 2>&1 || true
-    thala_ctl_image_result "$rc" "舊 image doctor 檢查未通過；已停止替換容器，原容器保留為 $previous_container（可重試，或以 docker rm -f $container && docker rename $previous_container $container 復原）" "$output"
+    # doctor errors (including thala exit 3) are container-command failures: FAILED/4.
+    rc=4
+    thala_ctl_image_result 4 "舊 image doctor 檢查未通過；已停止替換容器，原容器保留為 $previous_container（可重試，或以 docker rm -f $container && docker rename $previous_container $container 復原）" "$output"
     return "$rc"
   }
   output=$("$ctl" exec drain --reopen 2>&1) || {

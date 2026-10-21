@@ -3,6 +3,7 @@ use clap::{Parser, Subcommand};
 use serde::{de::DeserializeOwned, Serialize};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+const SMOKE_DEADLINE_SECONDS: u64 = 1800;
 pub(super) use std::fs::{self, File, OpenOptions};
 pub(super) use std::io::{self, Read, Seek, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -498,15 +499,19 @@ impl Engine<'_> {
                         self.save(&mut run)?;
                     }
                     self.crash("15_after_claim_id");
+                    // One monotonic deadline for the whole step, started before submission.
+                    let deadline = (self.now)() + Duration::from_secs(SMOKE_DEADLINE_SECONDS);
                     if !progress.smoke_submitted {
-                        self.target.submit_smoke(&progress)?;
+                        self.target.submit_smoke_timeout(
+                            &progress,
+                            deadline.saturating_sub((self.now)()),
+                        )?;
                         self.crash("15_after_submit_before_journal");
                         progress.smoke_submitted = true;
                         run.install_progress = Some(progress.clone());
                         self.save(&mut run)?;
                     }
                     if !progress.smoke_done {
-                        let deadline = (self.now)() + Duration::from_secs(1800);
                         let mut done = false;
                         loop {
                             if (self.now)() > deadline {

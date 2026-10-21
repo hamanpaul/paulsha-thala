@@ -142,6 +142,14 @@ mod installer {
         fn submit_smoke(&self, p: &InstallProgressRecord) -> Result<(), InstallerError> {
             self.inner.submit_smoke(p)
         }
+        fn submit_smoke_timeout(
+            &self,
+            p: &InstallProgressRecord,
+            remaining: Duration,
+        ) -> Result<(), InstallerError> {
+            self.inner
+                .submit_smoke_timeout(p, remaining.min(self.query_timeout))
+        }
         fn smoke_done(&self, p: &InstallProgressRecord) -> Result<bool, InstallerError> {
             self.inner.smoke_done(p)
         }
@@ -227,5 +235,175 @@ mod installer {
         assert!(!progress.smoke_done);
         let journal: InstallerRunRecord = read_json(&state.join("journal.json")).unwrap();
         assert!(journal.install_progress.unwrap().smoke_submitted);
+    }
+
+    /// Submission that outlives the 1800s deadline (virtual clock) is SmokeFailed and never polls.
+    struct SlowSubmit {
+        polls: Cell<u32>,
+        seen_timeout: Cell<Option<Duration>>,
+    }
+    impl InstallTargetPort for SlowSubmit {
+        fn install(&self, _: &InstallProgressRecord) -> Result<VolumeSetKey, InstallerError> {
+            unreachable!()
+        }
+        fn seed_repo(&self) -> Result<(), InstallerError> {
+            unreachable!()
+        }
+        fn initialize_clean_state(&self) -> Result<(), InstallerError> {
+            unreachable!()
+        }
+        fn doctor_clean(&self) -> Result<bool, InstallerError> {
+            unreachable!()
+        }
+        fn health(&self) -> Result<bool, InstallerError> {
+            unreachable!()
+        }
+        fn submit_smoke(&self, _: &InstallProgressRecord) -> Result<(), InstallerError> {
+            sleep(Duration::from_secs(1900));
+            Ok(())
+        }
+        fn submit_smoke_timeout(
+            &self,
+            p: &InstallProgressRecord,
+            remaining: Duration,
+        ) -> Result<(), InstallerError> {
+            self.seen_timeout.set(Some(remaining));
+            self.submit_smoke(p)
+        }
+        fn smoke_done(&self, _: &InstallProgressRecord) -> Result<bool, InstallerError> {
+            self.polls.set(self.polls.get() + 1);
+            Ok(true)
+        }
+        fn enable_intake(&self) -> Result<(), InstallerError> {
+            panic!("timeout must keep intake closed")
+        }
+    }
+
+    #[test]
+    fn c9_j11_smoke_submit_counts_against_deadline_and_records_smoke_failed() {
+        CLOCK.set(Duration::ZERO);
+        let root = tempfile::tempdir().unwrap();
+        let legacy_root = root.path().join("legacy");
+        fixture_init(&legacy_root).unwrap();
+        let legacy = FixtureLegacy::open(&legacy_root).unwrap();
+        let target = SlowSubmit {
+            polls: Cell::new(0),
+            seen_timeout: Cell::new(None),
+        };
+        let state = root.path().join("installer");
+        let mut diagnostic = Vec::new();
+        let mut engine = Engine {
+            state: state.clone(),
+            legacy_identity: fixture::rooted::Root::open(&legacy_root)
+                .unwrap()
+                .identity(&legacy_root)
+                .unwrap(),
+            legacy_root,
+            legacy: &legacy,
+            target: &target,
+            sleep,
+            now,
+            kill_seq: None,
+            kill_point: None,
+            out: Box::new(&mut diagnostic),
+        };
+        let mut run = fresh_run();
+        run.step = InstallerStepKind::ProductionSmoke;
+        run.target = Some(engine.legacy_identity.clone());
+        run.install_progress = Some(InstallProgressRecord {
+            installer_run_label: "wp14d".into(),
+            volume_set_key: Some(VolumeSetKey("wp14d".into())),
+            container_started: true,
+            repo_seeded: true,
+            healthy: true,
+            smoke_claim: Some(ClaimId("smoke-wp14d".into())),
+            smoke_submitted: false,
+            smoke_done: false,
+        });
+        let stopped = engine.drive(run).unwrap();
+        drop(engine);
+        assert_eq!(
+            target.seen_timeout.get(),
+            Some(Duration::from_secs(1800)),
+            "submission must receive the full remaining deadline"
+        );
+        assert_eq!(stopped.stopped, Some(InstallerStopReason::SmokeFailed));
+        assert_eq!(target.polls.get(), 0, "no poll after the deadline expired");
+        let progress = stopped.install_progress.unwrap();
+        assert!(progress.smoke_submitted && !progress.smoke_done);
+        assert_eq!(progress.smoke_claim, Some(ClaimId("smoke-wp14d".into())));
+        let diagnostic = String::from_utf8(diagnostic).unwrap();
+        assert!(diagnostic.contains("Thala smoke"), "{diagnostic}");
+    }
+
+    #[test]
+    fn c9_j11_smoke_blocked_submit_process_is_terminated_and_records_smoke_failed() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy_root = root.path().join("legacy");
+        fixture_init(&legacy_root).unwrap();
+        let legacy = FixtureLegacy::open(&legacy_root).unwrap();
+        let ctl = root.path().join("ctl");
+        std::fs::write(&ctl, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&ctl, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
+        let state = root.path().join("installer");
+        let raw_target = host::CtlTarget::from_environment(
+            &state,
+            &[("THALA_CTL".to_string(), ctl.to_str().unwrap().to_string())]
+                .into_iter()
+                .collect(),
+        )
+        .unwrap();
+        let target = TimeoutTarget {
+            inner: &raw_target,
+            query_timeout: Duration::from_millis(50),
+        };
+        let mut diagnostic = Vec::new();
+        CLOCK.set(Duration::ZERO);
+        let mut engine = Engine {
+            state: state.clone(),
+            legacy_identity: fixture::rooted::Root::open(&legacy_root)
+                .unwrap()
+                .identity(&legacy_root)
+                .unwrap(),
+            legacy_root,
+            legacy: &legacy,
+            target: &target,
+            sleep,
+            now,
+            kill_seq: None,
+            kill_point: None,
+            out: Box::new(&mut diagnostic),
+        };
+        let mut run = fresh_run();
+        run.step = InstallerStepKind::ProductionSmoke;
+        run.target = Some(engine.legacy_identity.clone());
+        run.install_progress = Some(InstallProgressRecord {
+            installer_run_label: "wp14d".into(),
+            volume_set_key: Some(VolumeSetKey("wp14d".into())),
+            container_started: true,
+            repo_seeded: true,
+            healthy: true,
+            smoke_claim: Some(ClaimId("smoke-wp14d".into())),
+            smoke_submitted: false,
+            smoke_done: false,
+        });
+        let start = std::time::Instant::now();
+        let stopped = engine.drive(run).unwrap();
+        drop(engine);
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "blocked submit must be bounded: {:?}",
+            start.elapsed()
+        );
+        assert_eq!(stopped.stopped, Some(InstallerStopReason::SmokeFailed));
+        let progress = stopped.install_progress.unwrap();
+        assert!(
+            !progress.smoke_submitted,
+            "unconfirmed submit is retried idempotently"
+        );
+        assert_eq!(progress.smoke_claim, Some(ClaimId("smoke-wp14d".into())));
+        let diagnostic = String::from_utf8(diagnostic).unwrap();
+        assert!(diagnostic.contains("Thala smoke"), "{diagnostic}");
     }
 }

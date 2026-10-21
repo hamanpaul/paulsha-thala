@@ -24,6 +24,13 @@ pub trait InstallTargetPort {
     fn doctor_clean(&self) -> Result<bool, InstallerError>;
     fn health(&self) -> Result<bool, InstallerError>;
     fn submit_smoke(&self, progress: &InstallProgressRecord) -> Result<(), InstallerError>;
+    fn submit_smoke_timeout(
+        &self,
+        progress: &InstallProgressRecord,
+        _timeout: std::time::Duration,
+    ) -> Result<(), InstallerError> {
+        self.submit_smoke(progress)
+    }
     fn smoke_done(&self, progress: &InstallProgressRecord) -> Result<bool, InstallerError>;
     fn smoke_done_timeout(
         &self,

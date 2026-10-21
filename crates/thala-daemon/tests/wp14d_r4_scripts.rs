@@ -15,6 +15,7 @@ if a[0]=='inspect':
     if '--format' not in a: sys.exit(0 if (root/a[-1]).exists() else 1)
     fmt=a[a.index('--format')+1]
     if 'installer-run' in fmt: print('r4-run')
+    elif 'Health' in fmt: print('unhealthy' if os.environ.get('HEALTH_FAIL') else 'healthy')
     elif 'Running' in fmt: print('false' if (root/'stopped').exists() else 'true')
     else: print('old:image')
 elif a[0]=='image':
@@ -43,8 +44,9 @@ from pathlib import Path
 root=Path(os.environ['THALA_HOST_ROOT']); a=sys.argv[1:]
 with open(root/'calls','a') as f: f.write(' '.join(a)+'\n')
 key=a[0]
-if key=='health' and os.environ.get('HEALTH_FAIL'):
-    print('FAILED not healthy'); sys.exit(4)
+if key=='health':
+    # Host health is degraded (exit 2) whenever the Drain gate is closed.
+    print('degraded: drain gate closed'); sys.exit(2)
 if a[:3]==['exec','doctor','--strict']: key='doctor'
 elif a[:3]==['exec','doctor','--json']:
     print('OK doctor report'); print('{"entries":[{"kind":"fixture-error"}]}'); sys.exit(0)
@@ -157,7 +159,6 @@ fn s17c_9_j8_image_commands_have_one_first_line_conclusion_for_success_failure_a
                 ("", 0, "OK "),
                 ("doctor", 2, "FAILED "),
                 ("doctor", 4, "FAILED "),
-                ("doctor", 3, "REFUSED "),
                 ("preflight", 3, "REFUSED "),
                 ("preflight", 4, "FAILED "),
                 ("reopen", 4, "FAILED "),
@@ -165,12 +166,27 @@ fn s17c_9_j8_image_commands_have_one_first_line_conclusion_for_success_failure_a
                 ("up", 5, "FAILED "),
             ] {
                 let (_root, output) = run(command, failure, rc, dispatcher);
-                assert_conclusion(&output, rc, verdict);
+                // doctor errors are container-command failures: always exit 4 (r5 b).
+                let expected = if failure == "doctor" { 4 } else { rc };
+                assert_conclusion(&output, expected, verdict);
                 assert!(
                     String::from_utf8_lossy(&output.stdout).contains("diagnostic-tail"),
                     "{output:?}"
                 );
             }
+        }
+    }
+}
+
+/// r5 (b): thala exits 3 for doctor --strict errors; both image commands still report FAILED/4.
+#[test]
+fn s17c_9_j8_doctor_error_exit_3_is_failed_with_exit_4_not_refused() {
+    for command in ["upgrade-image", "rollback-image"] {
+        for dispatcher in [false, true] {
+            let (root, output) = run(command, "doctor", 3, dispatcher);
+            assert_conclusion(&output, 4, "FAILED ");
+            let calls = fs::read_to_string(root.path().join("calls")).unwrap();
+            assert!(!calls.contains("drain --reopen"), "{calls}");
         }
     }
 }
@@ -226,7 +242,7 @@ fn s17c_9_j8_rollback_failed_new_start_restores_original_container_running_and_h
         );
         assert!(running(root.path()), "original container left stopped");
         let calls = fs::read_to_string(root.path().join("calls")).unwrap();
-        assert!(calls.lines().any(|l| l == "health"), "{calls}");
+        assert!(!calls.contains("drain --reopen"), "{calls}");
     }
 }
 
@@ -243,5 +259,35 @@ fn s17c_9_j8_rollback_restore_failure_reports_failed_first_line_with_manual_step
                 "{stdout}"
             );
         }
+    }
+}
+
+/// r5 (a): the host `thala-ctl health` is degraded (exit 2) because the Drain gate stays closed,
+/// yet Docker HEALTHCHECK is healthy: restoration succeeds without reopening the gate.
+#[test]
+fn s17c_9_j8_rollback_restore_accepts_docker_healthy_while_host_health_is_degraded() {
+    for dispatcher in [false, true] {
+        let (root, output) = run("rollback-image", "up", 4, dispatcher);
+        assert_conclusion(&output, 4, "FAILED ");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let first = stdout.lines().next().unwrap();
+        assert!(
+            first.contains("doctor --strict") && first.contains("exec drain --reopen"),
+            "{stdout}"
+        );
+        assert!(
+            first.contains("healthy") && first.contains("Drain"),
+            "{stdout}"
+        );
+        assert!(running(root.path()));
+        let calls = fs::read_to_string(root.path().join("calls")).unwrap();
+        assert!(
+            !calls.lines().any(|l| l == "health"),
+            "host health used: {calls}"
+        );
+        assert!(
+            !calls.contains("drain --reopen"),
+            "gate opened early: {calls}"
+        );
     }
 }

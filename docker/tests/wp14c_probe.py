@@ -246,11 +246,15 @@ def credential_values(cred_dirs=CRED_DIRS):
 
 
 JOB_HOME_CREDENTIAL_FILES = ('.codex/auth.json', '.claude/.credentials.json', 'pi/key')
-# The only places a credential grant may live: job HOME root, exact relative
-# path from the scan root. The same file name anywhere else (worktrees,
-# runtime, nested directories) is ordinary output and is fully scanned.
+# The only places a credential grant may live: job HOME root and the discovery
+# temporary HOME, each at an exact relative path. Discovery homes are under
+# /claim/tmp/discovery-<seq>/ (m4-spec.md §6.2 L2297; F-SNAP9 §6.7 L2346), and
+# their files are removed when the task ends. The same file name anywhere else
+# (including /state/tmp, worktrees, runtime, or nested directories) is ordinary
+# output and is fully scanned.
 CREDENTIAL_GRANT = re.compile(
-    r'^job-homes/[^/]+/(?:\.codex/auth\.json|\.claude/\.credentials\.json|pi/key|pi/workspace-id)$')
+    r'^(?:job-homes/[^/]+/(?:\.codex/auth\.json|\.claude/\.credentials\.json|pi/key|pi/workspace-id)|'
+    r'tmp/discovery-[0-9]+/(?:\.codex/auth\.json|\.claude/\.credentials\.json|pi/key|pi/workspace-id))$')
 # Container-only accumulation of every job HOME secret value ever seen, so a
 # refreshed token stays comparable after HOME deletion and runtime replacement.
 # Root 0600 on the shared state volume, including in the final scan container;
@@ -358,7 +362,7 @@ def job_home_values(roots):
     return sorted(found)
 
 
-def scan_detail(roots, cred_values=None, seen_path=None):
+def scan_detail(roots, cred_values=None, seen_path=None, final=False):
     """Scan all output bytes with overlap; return (clean, scan_hits).
 
     scan_hits entries are {"path", "kind", "labels"} with the path relative to
@@ -367,7 +371,10 @@ def scan_detail(roots, cred_values=None, seen_path=None):
     a token pattern or credential value records a redacted kind="path" hit.
 
     Credential inputs/grants are deliberately excluded (their own files are
-    not scanned). Files reached by symlink are not followed. Runtime manifests,
+    not scanned). Discovery grants apply only under the /claim scan root. With
+    final=True, any remaining discovery-* entry directly under /claim/tmp is
+    reported as a path hit, as F-SNAP9 requires the temporary HOME to be gone.
+    Files reached by symlink are not followed. Runtime manifests,
     CLI sessions, stdout/stderr, SQLite and its sidecars are outputs and are
     scanned in full for TOKEN patterns, except VENDOR_CACHE paths, which skip
     only the pattern scan. Every scanned file, excluded or not, is also
@@ -404,7 +411,10 @@ def scan_detail(roots, cred_values=None, seen_path=None):
                     hits.setdefault((shown, 'path'), set()).update(labels)
                 if name in dirs:
                     continue
-                if CREDENTIAL_GRANT.match(relative) and not path.is_symlink():
+                discovery_grant = relative.startswith('tmp/discovery-')
+                grant_root = not discovery_grant or Path(root).name == 'claim'
+                if (CREDENTIAL_GRANT.match(relative) and grant_root
+                        and not path.is_symlink()):
                     continue
                 pattern_scan = not any(rule.match(relative) for rule in VENDOR_CACHE)
                 protocol_log = bool(PROTOCOL_LOG.match(relative))
@@ -430,6 +440,22 @@ def scan_detail(roots, cred_values=None, seen_path=None):
                     # Live scans can race deletion; final scan runs after stop.
                     continue
             dirs[:] = [d for d in dirs if not (Path(directory) / d).is_symlink()]
+    if final:
+        for root in roots:
+            root_path = Path(root)
+            if root_path.name != 'claim':
+                continue
+            temporary = root_path / 'tmp'
+            try:
+                remaining = any(entry.name.startswith('discovery-') and entry.is_dir()
+                                for entry in temporary.iterdir())
+            except FileNotFoundError:
+                remaining = False
+            except OSError as error:
+                incomplete = incomplete or ('read:' + _error_class(error))
+                remaining = False
+            if remaining:
+                hits.setdefault(('claim/tmp/discovery-*', 'path'), set())
     listing = [{'path': p, 'kind': k, 'labels': sorted(l)} for (p, k), l in sorted(hits.items())]
     listing = listing[:MAX_HITS]
     if incomplete is not None:
@@ -442,8 +468,8 @@ def scan_files(roots, cred_values=None):
     return scan_detail(roots, cred_values)[0]
 
 
-def scan():
-    clean, hits = scan_detail(('/state', '/claim'), seen_path=SEEN_VALUES)
+def scan(final=False):
+    clean, hits = scan_detail(('/state', '/claim'), seen_path=SEEN_VALUES, final=final)
     data = {'scan_clean': clean}
     if not clean:
         data['scan_hits'] = hits
@@ -718,8 +744,14 @@ def main(argv=None):
             contract.require(len(argv) == 2 and argv[1] in ('codex', 'claude', 'probe', 'pi'),
                              'invalid fixture job')
             print(json.dumps(collection_state('wp14c-' + argv[1]), sort_keys=True))
-        elif action in ('observe', 'scan'):
-            rendered = json.dumps(observe() if action == 'observe' else scan(), sort_keys=True)
+        elif action in ('observe', 'scan', 'scan-final'):
+            if action == 'observe':
+                data = observe()
+            elif action == 'scan-final':
+                data = scan(final=True)
+            else:
+                data = scan()
+            rendered = json.dumps(data, sort_keys=True)
             try:
                 output_values = set(credential_values())
                 output_values.update(load_seen_values(SEEN_VALUES))

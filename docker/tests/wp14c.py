@@ -791,7 +791,7 @@ class Driver:
             self.running = False
         if self.volumes:
             try:
-                scanned = json.loads(self.once('python3', PROBE, 'scan', mounts=self.mounts).stdout)
+                scanned = json.loads(self.once('python3', PROBE, 'scan-final', mounts=self.mounts).stdout)
                 self.note_scan(scanned)
                 self.scan_complete = True
             except Exception as e:

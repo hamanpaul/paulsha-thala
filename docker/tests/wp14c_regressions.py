@@ -993,6 +993,66 @@ class RealHarnessTests(unittest.TestCase):
         with patch.object(wp14c_probe, 'scan_detail', return_value=(True, [])):
             self.assertEqual(wp14c_probe.scan(), {'scan_clean': True})
 
+    def test_discovery_credential_grant_is_exact_during_live_scan(self):
+        self.driver()
+        import wp14c_probe
+        secret = b'synthetic-discovery-token-12345'
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / 'claim'
+            credential = root / 'tmp/discovery-3/.codex/auth.json'
+            credential.parent.mkdir(parents=True)
+            credential.write_bytes(b'{"access_token":"' + secret + b'"}')
+            clean, hits = wp14c_probe.scan_detail([root], cred_values=[secret])
+            self.assertTrue(clean)
+            self.assertEqual(hits, [])
+
+            other = credential.parent.parent / 'other.txt'
+            other.write_bytes(b'access_token=' + secret)
+            clean, hits = wp14c_probe.scan_detail([root], cred_values=[secret])
+            self.assertFalse(clean)
+            self.assertEqual({(hit['path'], hit['kind']) for hit in hits}, {
+                ('claim/tmp/discovery-3/other.txt', 'pattern'),
+                ('claim/tmp/discovery-3/other.txt', 'value'),
+            })
+
+            state = root.parent / 'state'
+            state_credential = state / 'tmp/discovery-3/.codex/auth.json'
+            state_credential.parent.mkdir(parents=True)
+            state_credential.write_bytes(b'{"access_token":"' + secret + b'"}')
+            clean, hits = wp14c_probe.scan_detail([state], cred_values=[secret])
+            self.assertFalse(clean)
+            self.assertEqual({hit['kind'] for hit in hits}, {'pattern', 'value'})
+
+    def test_final_scan_rejects_residual_discovery_home(self):
+        self.driver()
+        import wp14c_probe
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / 'claim'
+            discovery = root / 'tmp/discovery-3'
+            discovery.mkdir(parents=True)
+            clean, hits = wp14c_probe.scan_detail([root], cred_values=[], final=True)
+            self.assertFalse(clean)
+            self.assertEqual(hits, [{
+                'path': 'claim/tmp/discovery-*', 'kind': 'path', 'labels': []}])
+
+            discovery.rmdir()
+            clean, hits = wp14c_probe.scan_detail([root], cred_values=[], final=True)
+            self.assertTrue(clean)
+            self.assertEqual(hits, [])
+
+    def test_probe_scan_final_action_enables_final_scan(self):
+        self.driver()
+        import wp14c_probe
+        output = io.StringIO()
+        with patch.object(wp14c_probe, 'scan', return_value={'scan_clean': True}) as scan, \
+                patch.object(wp14c_probe, 'credential_values', return_value=[]), \
+                patch.object(wp14c_probe, 'load_seen_values', return_value=[]), \
+                patch.object(wp14c_probe, 'job_home_values', return_value=[]), \
+                contextlib.redirect_stdout(output):
+            wp14c_probe.main(['scan-final'])
+        scan.assert_called_once_with(final=True)
+        self.assertEqual(json.loads(output.getvalue()), {'scan_clean': True})
+
     def test_evidence_has_output_scan_hits_only_on_failure(self):
         m = self.driver()
         hits = [{'path': 'claim/job-homes/j@1/out.md', 'kind': 'pattern', 'labels': ['T04']}]
@@ -1512,7 +1572,7 @@ class RealHarnessTests(unittest.TestCase):
         child = ('import json, sys; from pathlib import Path; import wp14c_probe as p; '
                  'p.SEEN_VALUES=Path(sys.argv[3]); detail=p.scan_detail; '
                  'p.scan_detail=lambda roots, **kw: detail(sys.argv[1:3], cred_values=[], **kw); '
-                 'print(json.dumps(p.scan()))')
+                 'print(json.dumps(p.scan(final=True)))')
         for rebuild in (False, True):
             with self.subTest(pi_rebuild=rebuild), tempfile.TemporaryDirectory() as directory:
                 base = Path(directory)
@@ -1552,7 +1612,7 @@ class RealHarnessTests(unittest.TestCase):
                 def docker_boundary(argv, **kwargs):
                     self.assertEqual(argv[0], 'docker')
                     if argv[1] == 'run' and '--rm' in argv:
-                        self.assertEqual(argv[-2:], [m.PROBE, 'scan'])
+                        self.assertEqual(argv[-2:], [m.PROBE, 'scan-final'])
                         return scan_process(argv[argv.index('--name') + 1], argv)
                     if argv[1] in ('stop', 'rm'):
                         shutil.rmtree(base / driver.name, ignore_errors=True)

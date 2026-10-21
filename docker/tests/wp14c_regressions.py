@@ -819,5 +819,91 @@ class RealHarnessTests(unittest.TestCase):
         self.assertTrue(any('container thala-wp14-fake-cont' in item for item in evidence['cleanup_errors']))
 
 
+    def test_codex_cache_tree_skips_pattern_scan_but_not_value_match(self):
+        self.driver()
+        import wp14c_probe
+        fake = [b'synthetic-credential-value-0002']
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cache = root / 'job-homes/j1@1/.codex/cache/codex_apps_tools/abc.json'
+            cache.parent.mkdir(parents=True)
+            cache.write_text('{"d":"Bearer x authorization: y api_key=z"}')
+            self.assertTrue(wp14c_probe.scan_files([root], cred_values=fake))
+            cache.write_text('note ' + fake[0].decode())
+            clean, hits = wp14c_probe.scan_detail([root], cred_values=fake)
+            self.assertFalse(clean)
+            self.assertEqual([h['kind'] for h in hits], ['value'])
+            cache.unlink()
+            # Same text outside the exact cache prefix is still a pattern hit.
+            for rel in ('job-homes/j1@1/cache/x.json', 'job-homes/j1@1/.codex/cachex/x.json',
+                        'job-homes/j1@1/sub/.codex/cache/x.json'):
+                path = root / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text('Bearer abc')
+                self.assertFalse(wp14c_probe.scan_files([root], cred_values=[]), rel)
+                path.unlink()
+
+    def test_scan_hits_have_labels_only_and_redact_token_paths(self):
+        self.driver()
+        import wp14c_probe
+        secret = 'ZZSECRETCONTENT9876'
+        fake = [secret.encode()]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / 'claim'
+            root.mkdir()
+            (root / 'a.log').write_text('Bearer ' + secret + ' authorization: x api_key=1')
+            (root / 'b.log').write_text('value ' + secret)
+            (root / 'sk-ant-abcdef.log').write_text('eyJabcdefghijkl.mno. "id_token": 1')
+            clean, hits = wp14c_probe.scan_detail([root], cred_values=fake)
+            self.assertFalse(clean)
+            dumped = json.dumps(hits)
+            self.assertNotIn(secret, dumped)
+            self.assertNotIn('sk-ant-abcdef', dumped)
+            by_path = {(h['path'], h['kind']): h['labels'] for h in hits}
+            self.assertEqual(by_path[('claim/a.log', 'pattern')],
+                             ['apikey-assign', 'authorization', 'bearer'])
+            self.assertEqual(by_path[('claim/b.log', 'value')], [])
+            self.assertIn(('<redacted-path>', 'pattern'), by_path)
+            self.assertEqual(by_path[('<redacted-path>', 'pattern')], ['jwt', 'json-key'] if False else
+                             sorted(['jwt', 'json-key']))
+        with patch.object(wp14c_probe, 'scan_detail', return_value=(True, [])):
+            self.assertEqual(wp14c_probe.scan(), {'scan_clean': True})
+
+    def test_evidence_has_output_scan_hits_only_on_failure(self):
+        m = self.driver()
+        hits = [{'path': 'claim/job-homes/j@1/out.md', 'kind': 'pattern', 'labels': ['bearer']}]
+        results = {}
+        for leaked in (False, True):
+            driver = m.Driver('prod', Path(__file__).resolve().parents[2], None)
+            driver.scan_hits = list(hits)
+            driver.leaked = leaked
+            output = io.StringIO()
+            with patch.object(m, 'Driver', return_value=driver), \
+                    patch.object(driver, 'verify'), patch.object(driver, 'setup'), \
+                    contextlib.redirect_stdout(output):
+                m.host('prod')
+            results[leaked] = json.loads(output.getvalue().split('EVIDENCE ')[1])
+        self.assertEqual(results[False]['output_scan'], 'PASS')
+        self.assertNotIn('output_scan_hits', results[False])
+        self.assertEqual(results[True]['output_scan'], 'FAIL')
+        self.assertEqual(results[True]['output_scan_hits'], hits)
+
+    def test_note_scan_saves_hits_before_failure_and_caps(self):
+        m = self.driver()
+        driver = m.Driver('prod', Path(__file__).resolve().parents[2], None)
+        data = {'scan_clean': False, 'scan_hits': [
+            {'path': 'state/f%d' % i, 'kind': 'pattern', 'labels': ['bearer']} for i in range(80)]
+            + [{'path': 'claim/sk-ant-abcdefgh', 'kind': 'value', 'labels': []}]}
+        driver.note_scan(data)
+        driver.note_scan(data)
+        self.assertTrue(driver.leaked)
+        self.assertEqual(len(driver.scan_hits), 50)
+        clean = m.Driver('prod', Path(__file__).resolve().parents[2], None)
+        clean.note_scan({'scan_clean': True, 'scan_hits': data['scan_hits']})
+        self.assertEqual(clean.scan_hits, [])
+        for d in (driver, clean):
+            __import__('shutil').rmtree(d.work, ignore_errors=True)
+
+
 if __name__ == '__main__':
     unittest.main()

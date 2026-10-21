@@ -299,8 +299,17 @@ def check_pi(data):
             and by_kind['usage'][0]['amount'] == math.ceil(sum(totals) / 1000), 'API settle amount mismatch')
 
 
+# Fixed pattern-class names allowed in output_scan_hits (see wp14c_probe.PATTERN_LABELS).
+# The names themselves look like TOKEN patterns ("bearer"), so emit() scans the
+# evidence without that field; note_scan() restricts it to this table and
+# token-checks each path, so no content or value can reach it.
+SCAN_LABELS = frozenset(('sk-ant', 'sk-proj', 'sk-generic', 'bearer', 'access_token', 'refresh_token',
+                         'authorization', 'apikey-assign', 'json-key', 'jwt'))
+
+
 def emit(evidence, sensitive_paths=()):
-    raw = json.dumps(evidence, sort_keys=True)
+    checked = {k: v for k, v in evidence.items() if k != 'output_scan_hits'}
+    raw = json.dumps(checked, sort_keys=True)
     if token_hit(raw.encode()) or any(p and p in raw for p in sensitive_paths):
         evidence = {'result': 'FAIL', 'fixtures': [], 'errors': ['output disclosure suppressed']}
     for row in evidence['fixtures']:
@@ -328,6 +337,7 @@ class Driver:
         self.containers, self.volumes, self.outputs = [], [], []
         self.running, self.leaked, self.jobs = False, False, JobLimit()
         self.scan_complete = False
+        self.scan_hits = []
         self.cleanup_errors = []
         self.step = 'init'
         self.env = {k: v for k, v in os.environ.items() if k in (
@@ -492,9 +502,21 @@ class Driver:
         return self.exec('/opt/thala/bin/thala', '--config', CONFIG, *args,
                          user=f'{self.core_uid}:{self.core_uid}', **kwargs)
 
+    def note_scan(self, data):
+        """Keep safe hit lists (paths and fixed labels only) before any require."""
+        self.leaked |= not data['scan_clean']
+        if not data['scan_clean']:
+            for hit in data.get('scan_hits', []):
+                safe = {'path': str(hit.get('path', '')), 'kind': str(hit.get('kind', '')),
+                        'labels': sorted(str(x) for x in hit.get('labels', []) if str(x) in SCAN_LABELS)}
+                if token_hit(safe['path'].encode()) or safe['kind'] not in ('pattern', 'value'):
+                    safe['path'] = '<redacted-path>'
+                if safe not in self.scan_hits and len(self.scan_hits) < 50:
+                    self.scan_hits.append(safe)
+
     def observe(self):
         data = json.loads(self.exec('python3', PROBE, 'observe').stdout)
-        self.leaked |= not data['scan_clean']
+        self.note_scan(data)
         require(not self.leaked, 'container output secret scan failed')
         self.jobs.observe(data['jobs'])
         self.observed_jobs = data['jobs']
@@ -649,7 +671,7 @@ class Driver:
         if self.volumes:
             try:
                 scanned = json.loads(self.once('python3', PROBE, 'scan', mounts=self.mounts).stdout)
-                self.leaked |= not scanned['scan_clean']
+                self.note_scan(scanned)
                 self.scan_complete = True
             except Exception as e:
                 detail = str(e) if isinstance(e, Failure) else type(e).__name__
@@ -748,6 +770,8 @@ def host(image):
                     'failure_class': record.get('result', {}).get('failure_class'),
                     'launched_unix': record.get('runtime', {}).get('launched_unix'), 'usage': record.get('usage')})
             evidence['output_scan'] = 'PASS' if driver.scan_complete and not driver.leaked else 'FAIL'
+            if evidence['output_scan'] == 'FAIL' and driver.scan_hits:
+                evidence['output_scan_hits'] = driver.scan_hits
         evidence['result'] = overall(evidence['fixtures'], bool(evidence['errors']) or bool(driver and driver.leaked))
         return emit(evidence, [source_text])
 

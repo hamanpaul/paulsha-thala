@@ -77,15 +77,44 @@ def prepare():
 
 CRED_DIRS = ('/run/thala-cred-src', '/run/thala/cred')
 MIN_CRED_VALUE = 12
-# Static vendor content that the codex CLI installs by itself into a job HOME.
-# It is documentation text (e.g. "authorization:" in an API guide) and would
-# trip the TOKEN pattern scan. Exclusion is by exact path relative to the scan
-# root (job-homes/<job>/.codex/skills/.system/), never by name anywhere, and
-# symlinks are never followed. A job that fabricates such a directory only
-# skips the pattern scan: every excluded file is still byte-compared against
-# the real credential values, so a leaked credential there is still caught.
-VENDOR_STATIC = re.compile(r'^job-homes/[^/]+/\.codex/skills/\.system/')
-CODEX_MODELS_CACHE = re.compile(r'^job-homes/[^/]+/\.codex/models_cache\.json$')
+# VENDOR_CACHE: static vendor content that a harness CLI fetches from the
+# network or installs by itself into a job HOME. It is API documentation or
+# tool-definition text (e.g. "authorization:", "Bearer", "api_key=") and would
+# trip the TOKEN pattern scan. Rules match the exact path relative to the scan
+# root, never a name anywhere, and symlinks are never followed. A job that
+# fabricates such a path only skips the pattern scan: every excluded file is
+# still byte-compared against the real credential values, so a leaked
+# credential there is still caught.
+VENDOR_CACHE = (
+    # codex CLI: system skills installed into the job HOME (documentation text).
+    re.compile(r'^job-homes/[^/]+/\.codex/skills/\.system/'),
+    # codex CLI: model list fetched from the network.
+    re.compile(r'^job-homes/[^/]+/\.codex/models_cache\.json$'),
+    # codex CLI: whole cache tree, e.g. cache/codex_apps_tools/<sha>.json, the
+    # tool definitions fetched from the network (contain Bearer/Authorization).
+    re.compile(r'^job-homes/[^/]+/\.codex/cache/'),
+)
+# Fixed label table: one entry per TOKEN branch (see wp14c.TOKEN). Only these
+# names ever leave the container, never matched content.
+PATTERN_LABELS = (
+    ('sk-ant', re.compile(rb'(?i)sk-ant-')),
+    ('sk-proj', re.compile(rb'(?i)sk-proj-')),
+    ('sk-generic', re.compile(rb'(?i)sk-[a-z0-9_-]{16,}')),
+    ('bearer', re.compile(rb'(?i)\bbearer\b')),
+    ('access_token', re.compile(rb'(?i)access[_-]?token')),
+    ('refresh_token', re.compile(rb'(?i)refresh[_-]?token')),
+    ('authorization', re.compile(rb'(?i)authorization\s*[:=]')),
+    ('apikey-assign', re.compile(rb'(?i)(?:api[_-]?key|auth[_-]?token|client[_-]?secret)\s*["\x27]?\s*[:=]')),
+    ('json-key', re.compile(rb'(?i)"(?:api_key|apikey|id_token)"\s*:')),
+    ('jwt', re.compile(rb'(?i)eyJ[a-zA-Z0-9_-]{12,}\.[a-zA-Z0-9_-]+\.')),
+)
+MAX_HITS = 200
+
+
+def pattern_labels(window):
+    return [name for name, rx in PATTERN_LABELS if rx.search(window)]
+
+
 SECRET_FIELD = re.compile(r'(?:token|secret|password|api[_-]?key)', re.IGNORECASE)
 SECRET_FIELD_EXCLUSION = re.compile(r'(?:id|expires|type|scope|uuid)$', re.IGNORECASE)
 CLAUDE_FIELD_EXCLUSION = re.compile(r'(?:id|expires|scope|type)', re.IGNORECASE)
@@ -179,19 +208,24 @@ def credential_values(cred_dirs=CRED_DIRS):
     return sorted(found)
 
 
-def scan_files(roots, cred_values=None):
-    """Scan all output bytes with overlap; never return a matching value/path.
+def scan_detail(roots, cred_values=None):
+    """Scan all output bytes with overlap; return (clean, scan_hits).
+
+    scan_hits entries are {"path", "kind", "labels"} with the path relative to
+    the root and prefixed by the root directory name. They never contain file
+    content or credential values; a path that itself looks like a token is
+    replaced by "<redacted-path>".
 
     Credential inputs/grants are deliberately excluded (their own files are
     not scanned). Files reached by symlink are not followed. Runtime manifests,
     CLI sessions, stdout/stderr, SQLite and its sidecars are outputs and are
-    scanned in full for TOKEN patterns, except VENDOR_STATIC paths, which skip
+    scanned in full for TOKEN patterns, except VENDOR_CACHE paths, which skip
     only the pattern scan. Every scanned file, excluded or not, is also
     compared byte-wise with the real credential values; any hit is unclean.
     """
     values = credential_values() if cred_values is None else list(cred_values)
     overlap = max([1024] + [len(v) for v in values])
-    clean = True
+    hits = {}
     for root in roots:
         for directory, dirs, files in os.walk(root, followlinks=False):
             dirs[:] = [d for d in dirs if not (Path(directory) / d).is_symlink()]
@@ -201,8 +235,10 @@ def scan_files(roots, cred_values=None):
                     '.codex/auth.json', '.claude/.credentials.json', 'pi/key', 'pi/workspace-id')):
                     continue
                 relative = path.relative_to(root).as_posix()
-                pattern_scan = not (VENDOR_STATIC.match(relative)
-                                    or CODEX_MODELS_CACHE.fullmatch(relative))
+                pattern_scan = not any(rule.match(relative) for rule in VENDOR_CACHE)
+                shown = Path(root).name + '/' + relative
+                if contract.token_hit(shown.encode('utf-8', errors='replace')):
+                    shown = '<redacted-path>'
                 try:
                     if not stat.S_ISREG(path.lstat().st_mode):
                         continue
@@ -214,17 +250,28 @@ def scan_files(roots, cred_values=None):
                                 break
                             window = previous + chunk
                             if pattern_scan:
-                                clean &= not contract.token_hit(window)
-                            clean &= not any(v in window for v in values)
+                                for label in pattern_labels(window):
+                                    hits.setdefault((shown, 'pattern'), set()).add(label)
+                            if any(v in window for v in values):
+                                hits.setdefault((shown, 'value'), set())
                             previous = window[-overlap:]
                 except FileNotFoundError:
                     # Live scans can race deletion; final scan runs after stop.
                     continue
-    return bool(clean)
+    listing = [{'path': p, 'kind': k, 'labels': sorted(l)} for (p, k), l in sorted(hits.items())]
+    return not hits, listing[:MAX_HITS]
+
+
+def scan_files(roots, cred_values=None):
+    return scan_detail(roots, cred_values)[0]
 
 
 def scan():
-    return {'scan_clean': scan_files(('/state', '/claim'))}
+    clean, hits = scan_detail(('/state', '/claim'))
+    data = {'scan_clean': clean}
+    if not clean:
+        data['scan_hits'] = hits
+    return data
 
 
 def events(path):

@@ -90,20 +90,83 @@ target/debug/thala-daemon --config "$HOME/.config/thala/daemon.json"
 - `persona_uids`、`core_uid`：Linux root 的 UID 分離模式才需要；留空時不進入該模式。
 - 數值：`job_timeout_secs`（planner 900、builder 3600、reviewer 1800）、`gate_timeout_secs`（3600）、`worktree_capacity`（預設 8）與 `tick_interval_ms`（預設 1000）依規格；其餘數值為示例。
 
+### 容器部署（M4）
+
+M4 以單一 Docker 容器部署（`tini` → `thala-init` → `thala-daemon` → `thala-core`），host 端統一透過 `scripts/container/thala-ctl` 操作（見 `docs/m4-spec.md` §1.6、§3.5 與 `docs/m4-exit-report.md`）。
+
+#### 需求與環境變數
+- Linux／WSL2 主機與 Docker Engine（容器不掛載 `docker.sock`、不開 `--privileged`，以 `--cap-drop=ALL` 加上六項最小 capability 執行）。
+- `THALA_HOST_ROOT`：host 端工作根目錄（底下放置 `creds/`、`skills/`、`config/daemon.json`、`bin/thala-installer`、`installer/`；不得位於 WSL2 9p／drvfs 掛載點）。
+- `THALA_IMAGE`：容器 image tag（建置預設 target 為 `prod`）。
+
+#### `thala-ctl` 子命令與退出碼
+
+`thala-ctl` 所有子命令的 stdout **第一行皆為唯一結論**（以 `OK`、`REFUSED` 或 `FAILED` 開頭），內層子命令輸出與診斷一律以兩格縮排附在後面。
+
+| 退出碼 | 首行結論字首 | 語意 |
+|---|---|---|
+| `0` | `OK` | 操作完成 |
+| `2` | `FAILED` | 用法或參數錯誤、缺少必要環境變數、installer build flavor 不符 |
+| `3` | `REFUSED` | 安全檢查或前置條件拒絕（如磁碟低於門檻、工作樹不乾淨、Drain 未關閉之 degraded health、release 不相容、備份還原未帶 `--accept-loss`） |
+| `4` | `FAILED` | Docker 或容器內命令執行失敗（含升級後 `doctor --strict` 發現 error） |
+| `5` | `FAILED` | 等待逾時（如 `drain --wait` 逾時、等待容器 healthy 逾時） |
+
+| `thala-ctl` 子命令 | 用法與說明 |
+|---|---|
+| `build` | `thala-ctl build [--tag <T>]`：檢查乾淨工作樹與 vendor sha256、建置 image，並抽出同版本 `$THALA_HOST_ROOT/bin/thala-installer`。 |
+| `preflight` | `thala-ctl preflight`：探測容器內 docker API 不可達、`/proc` 無 `hidepid`、`CapEff` 為六項最小集且無 docker socket。 |
+| `up` | `thala-ctl up --fresh｜--resume-fresh [--installer-run <ID>] [--expect-volume-key <KEY>]`：檢查 9p／disk-guard／preflight 後啟動長駐容器並等待 healthy。 |
+| `down` | `thala-ctl down [--crash]`：先開 `Drain` gate（origin＝`down`），確認 active job 歸零（或 `--crash` 強制）後 `docker stop`。 |
+| `restart` | `thala-ctl restart`：執行 `down` 後再以 `--resume-fresh` 啟動。 |
+| `reload` | `thala-ctl reload`：先於容器內執行 `thala admin check-config`，通過後對容器送 `SIGHUP` 重載設定（不中斷執行中 job）。 |
+| `init-reset` | `thala-ctl init-reset`：直接對容器送 `SIGHUP` 重置 `thala-init` 的 `restarts_exhausted` 狀態。 |
+| `exec` | `thala-ctl exec <thala 參數...>`：以 `thala-core` UID 在容器內執行 `thala` CLI（另支援 `status --runtime`、`admin claims`、`submit --smoke --claim-id <ID>`）。 |
+| `exec-root` | `thala-ctl exec-root admin init-layout --repair`：以 root 執行白名單管理命令（僅允許 `admin init-layout --repair`）。 |
+| `health` | `thala-ctl health`：結合 `docker inspect` 與容器內 `thala health`（0 為 `OK`、1 為 `FAILED`/4、2 為 `REFUSED`/3）。 |
+| `logs` | `thala-ctl logs [--since <DURATION>]`：擷取容器日誌。 |
+| `sync-creds` | `thala-ctl sync-creds [--harness <codex\|claude\|pi\|agy\|forge>] [--remove <H>]`：在穩定父目錄下以同目錄暫存檔＋`mv -fT` 原子同步或移除憑證。 |
+| `sync-skills` | `thala-ctl sync-skills [--src <DIR>]`：同步 skills 至 `gen-<n>`（entry 層只解一層參照、寫 `.complete`），以 `mv -T` 原子切換 `current` 相對連結並保留最近 3 代。 |
+| `seed-repo` | `thala-ctl seed-repo <url\|bundle> [--if-same]`：以一次性容器在 `/git` volume 內 clone 受管 repo 並設定 Core UID 擁有權與唯讀 objects。 |
+| `volume-key` | `thala-ctl volume-key`：讀取 `/git/volume-set.json` 的 `VolumeSetKey` 與 `state`。 |
+| `disk-guard` | `thala-ctl disk-guard`：檢查 host 磁碟可用量，低於門檻時開啟 `HostDiskLow` gate 並拒絕操作；恢復至門檻加滯後值時自動解除該 gate。 |
+| `doctor` | `thala-ctl doctor`：先跑 `disk-guard`，再合併容器內 `thala doctor`、`docker system df` 與 host 各監看路徑可用量。 |
+| `upgrade-image` | `thala-ctl upgrade-image <tag> [--force]`：預檢新 image → `drain --wait` → 備份 DB → 替換容器 → 內建 release 採用 → `doctor --strict` → `drain --reopen`。 |
+| `rollback-image` | `thala-ctl rollback-image <old-tag> [--accept-loss] [--force]`：drain → 手動還原升級前備份 → 替換回舊 image → `doctor --strict` → `drain --reopen`（失敗時保留或自動恢復原容器）。 |
+| `restore-backup` | `thala-ctl restore-backup <備份檔名> [--accept-loss]`：確認容器已停止後，以一次性容器執行 `thala volume restore-backup`。 |
+| `replace` | `thala-ctl replace [run\|resume --recover\|abort\|status] --legacy fixture --legacy-root <DIR> [--dry-run]`：包裝 host 端 `thala-installer` 執行 C9 十七步取代流程。 |
+
+#### 操作者旅程 Runbook（J1～J12）
+逐步命令、成功訊號、失敗回復與實跑紀錄見 `docs/runbook/`：
+- [J1 建置 image](docs/runbook/j1.md)、[J2 首次啟動](docs/runbook/j2.md)、[J3 憑證](docs/runbook/j3.md)、[J4 skills](docs/runbook/j4.md)
+- [J5 日常](docs/runbook/j5.md)、[J6 監看](docs/runbook/j6.md)、[J7 doctor 與磁碟](docs/runbook/j7.md)、[J8 image 升級](docs/runbook/j8.md)
+- [J9 Core hot release](docs/runbook/j9.md)、[J10 設定變更](docs/runbook/j10.md)、[J11 C9 取代](docs/runbook/j11.md)、[J12 故障排除](docs/runbook/j12.md)
+
 ### thala 子命令
 
-全域選項為 `--config <PATH>`（或 `THALA_CONFIG`，`--config` 優先）。`--json`（預設）與 `--text` 是各子命令各自的選項，不是全域選項。各子命令的 `--help` 顯示完整說明。下表依 `crates/thala-daemon/src/cli.rs` 的 clap 定義核對（2026-10-14，WP13 合併後，`235c88f`；與 `thala <子命令> --help` 實際輸出逐項比對）。
+全域選項為 `--config <PATH>`（或 `THALA_CONFIG`，`--config` 優先）。`--json`（預設）與 `--text` 是各子命令各自的選項，不是全域選項。各子命令的 `--help` 顯示完整說明。下表依 `crates/thala-daemon/src/cli.rs` 與 `crates/thala-daemon/src/cli_m4/` 的 clap 定義核對（R-16 CLI help 同步）。
 
-| 子命令 | 說明 | 主要參數 |
+| 子命令 | 說明 | 主要參數與子命令 |
 |---|---|---|
-| `submit` | 提交 claim 或修訂 spec／授權 | `--file <PATH>`（SubmitRecord JSON）、`--revise-spec <CLAIM>`、`--revise-authorization <CLAIM>` |
-
-`retry_limit`（authorization 欄）為允許的 attempt 總數（含首次）；0 表示該 stage 不可執行（不得派工）。
-| `status` | 讀取 status | `--claim <CLAIM>` |
+| `submit` | 提交 claim 或修訂 spec／授權 | `--file <PATH>`（SubmitRecord JSON）、`--revise-spec <CLAIM>`、`--revise-authorization <CLAIM>`、`--smoke`、`--claim-id <CLAIM_ID>`（`--claim-id` 需搭配 `--smoke`） |
+| `status` | 讀取 status | `--claim <CLAIM>`、`--runtime`（輸出 runtime instance、Core 身分、gates、release 等執行期狀態；與 `--claim` 互斥） |
+| `inspect` | 讀取單一 job 的選模、嘗試與執行紀錄 | `--claim <CLAIM>`、`--job <JOB>` |
 | `decide` | 回答目前開放的問題 | `--claim <CLAIM>`、`--question <INDEX>`、`--answer <PATH>`（AnswerRecord JSON）；三者皆必填 |
 | `cancel` | 結案並要求 daemon 取消執行中的 job | `<CLAIM>`（必填）、`--reason <TEXT>`（必填） |
-| `doctor` | 檢查持久狀態與本機資源 | `--confirm-absent <JOB@ATTEMPT>`（只重查程序樹，不寫入資料）、`--reason <TEXT>` |
-| `refresh` | 立即更新 agent 或 skill 清單 | `--agents`、`--skills` |
+| `doctor` | 檢查持久狀態與本機資源 | `--confirm-absent <JOB@ATTEMPT>`（只重查程序樹，不寫入資料）、`--reason <TEXT>`、`--strict`（任一項目為 error 時以退出碼 3 拒絕；不可搭配 `--confirm-absent`） |
+| `refresh` | 立即更新 agent、skill 清單或請求刷新 forge | `--agents`、`--skills`、`--forge` |
+| `events` | 從指定通知序號之後串流事件 | `--after <SEQ>`（預設 0）、`--follow` |
+| `drain` | 派工排空閘門管理 | `thala drain [--reason <upgrade\|release\|operator\|host-disk\|down>] [--wait [--timeout <SECS>]]`、`thala drain --reopen [--reason <REASON>]`、`thala drain status` |
+| `intake` | 開放新 claim 收件（關閉 `IntakeClosed` gate） | `thala intake open` |
+| `release` | release 安裝、相容判定與採用管理 | `release install --from <PATH> [--expect-source-tree <HEX>]`、`release promote <RELEASE_ID> --approve-sha256 <HEX>`、`release status` |
+| `budget` | API 預算建立與升版 | `budget api create --profile <PROFILE> --limit <KILO_TOKENS>` |
+| `retention` | 保留期預覽與清理狀態 | `thala retention`（唯讀預覽下一輪可清理項目） |
+| `forge` | GitHub 刷新視窗與狀態查詢 | `thala forge` |
+| `health` | 容器 HEALTHCHECK 與 host 健康檢查入口 | `thala health`（退出碼 0 healthy、1 unhealthy、2 degraded） |
+| `admin` | 設定檔檢查與 root 布局修復 | `admin check-config`、`admin init-layout --repair`、`admin claims` |
+| `volume` | volume 組配認領與停機備份還原 | `volume adopt --confirm-foreign`、`volume restore-backup --from <PATH> [--accept-loss]` |
+| `restore` | 停機狀態下還原升級前 SQLite 備份 | `restore --from <PATH> [--accept-loss]` |
+
+`retry_limit`（authorization 欄）為允許的 attempt 總數（含首次）；0 表示該 stage 不可執行（不得派工）。
 
 ### 測試
 
@@ -114,13 +177,17 @@ cargo test -p thala-domain --test naming_lint
 ```
 
 - `--features test-support` 會編譯 `thala-fake-harness` 並啟用測試注入點。
-- root 模式測試標為 `#[ignore]`（共 23 處），由 CI 的 root 步驟以 sudo 與 persona UID 執行；一般使用者的本機執行不會跑到這些測試。
+- root 模式測試標為 `#[ignore]`，由 CI 的 root 步驟或編排者本機以 root 與池帳號 UID 執行；一般使用者的本機執行不會跑到這些測試。
 - 測試一律使用暫存目錄與空的 global git config，不讀寫使用者的設定或真實 `$HOME` 狀態。
 - `THALA_FAKE_*`、`THALA_TEST_*` 與 `THALA_CRASH_POINT` 是測試注入用變數，正式環境不得設定。真流程 fixture 必須在 scenario 設定 `exec_count_dir`（該 key 已於 WP12b 合併），不依賴 fake harness 的全域 `THALA_FAKE_EXEC_COUNT` 退路；後者在多 job 共計時會誤判重跑。
 
 ### 已知限制
 
-- M3 判定出關（Linux 實機；Windows 真 harness 與容器內實跑屬 M4，見 `docs/m3-exit-report.md`）。E4 已於 2026-10-15 以 Linux 實機 job 取得證據（codex、claude 各一組）。
+- M4 已完成 Linux 容器實機出關驗證（見 `docs/m4-exit-report.md`）：
+  - **W-1 Windows 真 harness 未實跑**：Windows 主機上的真實 codex／claude 實跑本輪未執行，列為 **M6 前置條件**（Windows 交叉編譯與 CI 測試維持全綠）。
+  - **J11 smoke 需真實憑證**：C9 installer 第 15 步內建 smoke claim 需要可派工的 harness 與憑證；在無憑證的 prod 實跑中會於 1800 秒單調時鐘截止後停在 `SmokeFailed`（`IntakeClosed` 保持開啟）。
+  - **X7 只支援 Anthropic 官方端點**：pi fallback 在 M4 只支援 Anthropic 官方 API（`api.anthropic.com`），不傳遞自訂 `base_url`，Azure／LiteLLM 等非官方端點屬 M5。
+  - **容器 codex 使用 `danger-full-access`**：容器以 `--cap-drop=ALL`、`no-new-privileges` 執行，非特權 user namespace 不可用，容器部署下 codex 使用 `--sandbox danger-full-access`（隔離依賴容器、每 job 租約 UID、唯讀 `/skills`、隔離 worktree 與 `0700` job HOME；local 部署仍為 `workspace-write`）。
 - store 寫入遇 busy 採無進度期限：連續 120 秒無任何提交才回 BUSY，總上限 600 秒（規格 §5.4）（WP10 已合併，實作即此行為）。
 - `runtime_root` 由 `runtime.lock` 限定單一 daemon。
 - root 執行但 git 布局不合格時退回同 UID 模式，doctor 寫 `UidSeparationUnavailable`，但未指出具體原因。

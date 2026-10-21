@@ -241,6 +241,70 @@ class RealHarnessTests(unittest.TestCase):
             (root / 'stdout.log').write_bytes(b'{"input_tokens":12}')
             self.assertTrue(wp14c_probe.scan_files([root]))
 
+    def test_scan_vendor_static_excluded_from_pattern_but_not_value_match(self):
+        self.driver()
+        import wp14c_probe
+        fake = [b'synthetic-credential-value-0001']
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            system = root / 'job-homes/j1@1/.codex/skills/.system/openai-docs'
+            system.mkdir(parents=True)
+            doc = system / 'guide.md'
+            doc.write_text('send header authorization: <value> to the API\n')
+            self.assertTrue(wp14c_probe.scan_files([root], cred_values=fake))
+            # Real credential value inside .system is still a leak.
+            doc.write_text('note ' + fake[0].decode() + ' end\n')
+            self.assertFalse(wp14c_probe.scan_files([root], cred_values=fake))
+            # Value split across read blocks is also caught.
+            doc.write_bytes(b'x' * 65530 + fake[0])
+            self.assertFalse(wp14c_probe.scan_files([root], cred_values=fake))
+            doc.unlink()
+            # Any other output file with the value is a leak.
+            (root / 'stdout.log').write_text(fake[0].decode())
+            self.assertFalse(wp14c_probe.scan_files([root], cred_values=fake))
+            (root / 'stdout.log').write_text('clean')
+            self.assertTrue(wp14c_probe.scan_files([root], cred_values=fake))
+
+    def test_scan_token_pattern_still_flagged_outside_exact_vendor_prefix(self):
+        self.driver()
+        import wp14c_probe
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for rel in ('job-homes/j1@1/out.md', 'job-homes/j1@1/.codex/skills/other/x.md',
+                        'job-homes/j1@1/sub/.codex/skills/.system/x.md', 'x/job-homes/j1@1/.codex/skills/.system/x.md'):
+                path = root / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text('authorization: abc\n')
+                self.assertFalse(wp14c_probe.scan_files([root], cred_values=[]), rel)
+                path.unlink()
+            # Symlinked .system directory is never followed (scan stays inside the root).
+            outside = root / 'outside'
+            outside.mkdir()
+            (outside / 'x.md').write_text('authorization: abc\n')
+            home = root / 'job-homes/j2@1/.codex/skills'
+            home.mkdir(parents=True)
+            (home / '.system').symlink_to(outside)
+            self.assertTrue(wp14c_probe.scan_files([root / 'job-homes'], cred_values=[]))
+
+    def test_credential_values_from_json_and_text_never_printed(self):
+        self.driver()
+        import wp14c_probe
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'a.json').write_text(json.dumps({'k': 'json-leaf-value-12345', 'n': 5,
+                'short': 'tiny', 'nest': ['list-leaf-value-67890']}))
+            (root / 'key').write_text('plain-text-key-abcdef\n')
+            values = wp14c_probe.credential_values([directory])
+            self.assertEqual(set(values), {b'json-leaf-value-12345', b'list-leaf-value-67890',
+                                           b'plain-text-key-abcdef'})
+            with patch.object(wp14c_probe, 'credential_values', return_value=values):
+                scan_dir = root / 'scan'
+                scan_dir.mkdir()
+                (scan_dir / 'o.log').write_text('prefix plain-text-key-abcdef')
+                out = wp14c_probe.scan_files([scan_dir])
+            self.assertIs(out, False)
+            self.assertEqual(json.dumps(out), 'false')
+
     def test_x4_discover_missing_harness_or_six_field_drift_fails(self):
         m = self.driver()
         names = ('codex', 'claude', 'agy', 'pi')

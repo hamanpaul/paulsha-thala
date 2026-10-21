@@ -75,13 +75,75 @@ def prepare():
         os.chown(path, uid, gid)
 
 
-def scan_files(roots):
+CRED_DIRS = ('/run/thala-cred-src', '/run/thala/cred')
+MIN_CRED_VALUE = 12
+# Static vendor content that the codex CLI installs by itself into a job HOME.
+# It is documentation text (e.g. "authorization:" in an API guide) and would
+# trip the TOKEN pattern scan. Exclusion is by exact path relative to the scan
+# root (job-homes/<job>/.codex/skills/.system/), never by name anywhere, and
+# symlinks are never followed. A job that fabricates such a directory only
+# skips the pattern scan: every excluded file is still byte-compared against
+# the real credential values, so a leaked credential there is still caught.
+VENDOR_STATIC = re.compile(r'^job-homes/[^/]+/\.codex/skills/\.system/')
+
+
+def _json_leaves(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _json_leaves(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _json_leaves(item)
+
+
+def credential_values(cred_dirs=CRED_DIRS):
+    """Real credential values (bytes, len >= 12), read as root in the container.
+
+    JSON files contribute their string leaves; other files contribute their
+    stripped content and each stripped line. Values never leave this process.
+    """
+    found = set()
+    def add(text):
+        text = text.strip()
+        if len(text) >= MIN_CRED_VALUE:
+            found.add(text.encode('utf-8', errors='replace'))
+            escaped = json.dumps(text)[1:-1]
+            if escaped != text:
+                found.add(escaped.encode('utf-8', errors='replace'))
+    for root in cred_dirs:
+        for directory, dirs, files in os.walk(root, followlinks=False):
+            dirs[:] = [d for d in dirs if not (Path(directory) / d).is_symlink()]
+            for name in files:
+                path = Path(directory) / name
+                try:
+                    if not stat.S_ISREG(path.lstat().st_mode):
+                        continue
+                    text = path.read_bytes().decode('utf-8', errors='replace')
+                except OSError:
+                    continue
+                try:
+                    leaves = list(_json_leaves(json.loads(text)))
+                except ValueError:
+                    leaves = [text] + text.splitlines()
+                for leaf in leaves:
+                    add(leaf)
+    return sorted(found)
+
+
+def scan_files(roots, cred_values=None):
     """Scan all output bytes with overlap; never return a matching value/path.
 
-    Credential inputs/grants are deliberately excluded, not read for comparison.
-    Files reached by symlink are not followed. Runtime manifests, CLI sessions,
-    stdout/stderr, SQLite and its sidecars are outputs and are scanned in full.
+    Credential inputs/grants are deliberately excluded (their own files are
+    not scanned). Files reached by symlink are not followed. Runtime manifests,
+    CLI sessions, stdout/stderr, SQLite and its sidecars are outputs and are
+    scanned in full for TOKEN patterns, except VENDOR_STATIC paths, which skip
+    only the pattern scan. Every scanned file, excluded or not, is also
+    compared byte-wise with the real credential values; any hit is unclean.
     """
+    values = credential_values() if cred_values is None else list(cred_values)
+    overlap = max([1024] + [len(v) for v in values])
     clean = True
     for root in roots:
         for directory, dirs, files in os.walk(root, followlinks=False):
@@ -91,6 +153,7 @@ def scan_files(roots):
                 if any(path.as_posix().endswith('/' + suffix) for suffix in (
                     '.codex/auth.json', '.claude/.credentials.json', 'pi/key', 'pi/workspace-id')):
                     continue
+                pattern_scan = not VENDOR_STATIC.match(path.relative_to(root).as_posix())
                 try:
                     if not stat.S_ISREG(path.lstat().st_mode):
                         continue
@@ -100,8 +163,11 @@ def scan_files(roots):
                             chunk = stream.read(65536)
                             if not chunk:
                                 break
-                            clean &= not contract.token_hit(previous + chunk)
-                            previous = chunk[-1024:]
+                            window = previous + chunk
+                            if pattern_scan:
+                                clean &= not contract.token_hit(window)
+                            clean &= not any(v in window for v in values)
+                            previous = window[-overlap:]
                 except FileNotFoundError:
                     # Live scans can race deletion; final scan runs after stop.
                     continue

@@ -8,3 +8,4 @@
 # 編排者產生的實作者提示檔（不得提交，含本機路徑）
 .claude-prompt-*.md
 .codex-prompt-*.md
+__pycache__/

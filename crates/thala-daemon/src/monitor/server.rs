@@ -1058,6 +1058,10 @@ fn augment_runtime_status(view: &mut RuntimeStatusView, state_dir: &Path) {
 fn doctor(connection: &Connection) -> MonitorReply {
     match facts::load_doctor_facts(connection) {
         Ok(mut view) => {
+            match crate::harvest::planner_output_doctor_entries(connection) {
+                Ok(entries) => view.entries.extend(entries),
+                Err(_) => return MonitorReply::Error(MonitorError::Malformed),
+            }
             super::m4::disk::augment_doctor(&mut view);
             MonitorReply::Doctor(view)
         }

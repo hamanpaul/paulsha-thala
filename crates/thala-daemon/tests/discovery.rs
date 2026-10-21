@@ -1023,6 +1023,8 @@ fn s8_2_dispatch_launch_argv_excludes_prompt_content_and_prompt_path() {
                 "--skip-git-repo-check",
                 "--sandbox",
                 "workspace-write",
+                "--add-dir",
+                launch.job_home.as_str(),
                 "-",
             ],
             HarnessKind::Claude => vec![

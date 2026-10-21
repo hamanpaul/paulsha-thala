@@ -7,7 +7,9 @@ use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thala_domain::digest::Digest;
 use thala_domain::ids::{BuildId, Seq};
-use thala_domain::release::{ReleaseId, ReleaseRequestKind, ReleaseRequestRecord};
+use thala_domain::release::{
+    release_compat, ReleaseCompatVerdict, ReleaseId, ReleaseRequestKind, ReleaseRequestRecord,
+};
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct ReleaseArgs {
@@ -55,7 +57,23 @@ pub(crate) fn run(
     .map_err(|_| CliError::Store)?;
     if matches!(args.command, ReleaseCommand::Status) {
         let status = crate::monitor::m4::release::load(&connection).map_err(|_| CliError::Store)?;
-        return serde_json::to_string_pretty(&status).map_err(|_| CliError::Store);
+        let runtime =
+            crate::release::runtime_facts(&connection, config).map_err(|_| CliError::Store)?;
+        let installed = thala_store::facts::load_release_manifests(&connection)
+            .map_err(|_| CliError::Store)?
+            .into_iter()
+            .map(|m| {
+                serde_json::json!({
+                    "release": m.release,
+                    "sha256": m.binary_sha256,
+                    "compatibility": release_compat(&m, &runtime),
+                })
+            })
+            .collect::<Vec<_>>();
+        // CLI-only presentation; the monitor's ReleaseStatusView wire contract is unchanged.
+        let mut view = serde_json::to_value(status).map_err(|_| CliError::Store)?;
+        view["installed"] = installed.into();
+        return serde_json::to_string_pretty(&view).map_err(|_| CliError::Store);
     }
     let mut request = ReleaseRequestRecord {
         kind: ReleaseRequestKind::Install,
@@ -95,11 +113,27 @@ pub(crate) fn run(
             approve_sha256,
         } => {
             request.kind = ReleaseRequestKind::Promote;
-            request.release = Some(parse_release(release)?);
+            let id = parse_release(release)?;
             request.approved_sha256 = Some(
                 serde_json::from_value::<Digest>(serde_json::Value::String(approve_sha256.clone()))
                     .map_err(|_| CliError::Input("--approve-sha256 必須為 64 hex"))?,
             );
+            let manifest = thala_store::facts::load_release_manifests(&connection)
+                .map_err(|_| CliError::Store)?
+                .into_iter()
+                .find(|m| m.release == id)
+                .ok_or(CliError::Rejected("release 尚未安裝"))?;
+            let runtime =
+                crate::release::runtime_facts(&connection, config).map_err(|_| CliError::Store)?;
+            let verdict = release_compat(&manifest, &runtime);
+            if matches!(
+                verdict,
+                ReleaseCompatVerdict::RequiresImageUpgrade(_) | ReleaseCompatVerdict::Refused(_)
+            ) {
+                eprintln!("REFUSED {verdict:?}；請走 J8 image 升級");
+                return Err(CliError::Rejected("release 不相容；請走 J8 image 升級"));
+            }
+            request.release = Some(id);
         }
         ReleaseCommand::Rollback => request.kind = ReleaseRequestKind::Rollback,
         ReleaseCommand::AdoptImage => request.kind = ReleaseRequestKind::AdoptImage,
@@ -128,7 +162,12 @@ pub(crate) fn run(
             .map_err(|_| CliError::Store)?;
         match result {
             Some((Some(outcome), detail)) if outcome == "done" => {
-                return Ok(detail.unwrap_or_else(|| "release 請求已完成".into()))
+                let detail = detail.unwrap_or_else(|| "release 請求已完成".into());
+                return Ok(if request.kind == ReleaseRequestKind::Promote {
+                    format!("{detail}；待判定，看 release status")
+                } else {
+                    detail
+                });
             }
             Some((Some(_), detail)) => {
                 if let Some(detail) = detail {

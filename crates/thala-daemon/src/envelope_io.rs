@@ -159,17 +159,9 @@ fn remove_stale_temporary_file(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Reads a runtime document that Core replaces atomically. On Windows the read shares delete access
-/// so an open reader never blocks Core's rename; Unix keeps the plain read it always used.
+/// Reads a runtime document that Core replaces atomically.
 pub fn read_runtime_document(path: &Path) -> io::Result<Vec<u8>> {
-    #[cfg(windows)]
-    {
-        read_limited_nofollow(path, MAX_ENVELOPE_BYTES)
-    }
-    #[cfg(not(windows))]
-    {
-        fs::read(path)
-    }
+    read_limited_nofollow(path, MAX_ENVELOPE_BYTES)
 }
 
 pub fn read_json<T: DeserializeOwned>(path: impl AsRef<Path>) -> io::Result<T> {

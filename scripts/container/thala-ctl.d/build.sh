@@ -29,7 +29,7 @@ thala_ctl_build() {
   tree="$(git -C "$repo_root" rev-parse 'HEAD^{tree}')"
   local build_out="" release revision flavor image_id
   build_out="$(THALA_BUILD_SOURCE_TREE="$tree" "$repo_root/docker/build.sh" --target "$target" --tag "$tag" 2>&1)" \
-    || thala_ctl_failed "image build 失敗"
+    || { printf 'FAILED image build 失敗\n'; printf '%s\n' "$build_out" | tail -60; return 4; }
   image_id="$(docker image inspect --format '{{.Id}}' "$tag")" || thala_ctl_failed "image inspect 失敗"
   revision="$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$image_id")" \
     || thala_ctl_failed "image inspect 失敗"

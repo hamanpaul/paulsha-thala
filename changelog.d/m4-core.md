@@ -5,4 +5,5 @@
 ### Fixed
 
 - M4 收尾不穩定測試處理（`m4-flaky-carryover`）：修正 `c8_d3_registered_migration_real_core_reopens_committed_schema` 基線必敗（skills 掃描誤含 state／release 產物）；s17f_4、s17f_5、m3_wp7_r14、periodic restore、crashloop、release-switch、installer、OS lock、gh timeout、discovery、objects_import、C9 oracle 等測試改為事件或條件等待，上限由設定值推導並以錯誤實作驗證不弱化；thala-store 連線與 release restore 在 fork／dup 描述元仍存活時正確釋放維護鎖。
+- M4 runbook 實跑修正（`m4-wp14d-runbook`）：`thala-ctl rollback-image` 先完成所有前提檢查再移除容器，舊 image 起不來時恢復原容器為 running 並以 Docker HEALTHCHECK 驗收（Drain 保持關閉、首行 FAILED 附人工步驟）；還原備份後 current 指向未登記 release 時舊 image 改採內建 release；`release promote` 可同步判定不相容時回 REFUSED（退出 3）並提示 J8；新增 `thala exec status --runtime`（唯讀、不跟隨 symlink）；installer 第 15 步 smoke 1800 秒單調截止涵蓋 submit；upgrade／rollback 的 doctor error 一律 FAILED（退出 4）；thala-ctl 所有子命令首行為唯一結論，stdout 與 stderr 分開擷取、內層輸出縮排附後。J8、J9、J11 runbook 依四輪實跑更新。
 - WP14b prod image 重跑：缺少 harness 執行檔時 daemon 將該 harness 標為 unavailable 而不再中止；no-candidate 的 worktree-exec gate 在未 pin expected build 時仍寫入 checkout baseline；prod image 在 agy／pi 缺席時仍可建置並標記 `thala.harness-absent`。新增 `docker/tests/wp14b.sh`，在 prod image 上實跑 F-X0a 清單並比對 prod 與 ci-release 出貨二進位。

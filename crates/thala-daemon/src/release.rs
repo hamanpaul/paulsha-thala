@@ -490,6 +490,16 @@ pub fn restore_database(
                 tx.execute("UPDATE release_promotions SET state='rolled_back',reason='restored_from_backup',updated_seq=?1 WHERE state IN ('requested','waiting_drain','backed_up','switched','rolling_back')",[seq]).map_err(store)?;
                 let payload = serde_json::json!({"backup":backup.file_name().map(|s|s.to_string_lossy()),"backup_sha256":backup_digest,"accept_loss":accept_loss,"current":live.map(|c|serde_json::json!({"schema":c.0,"seq":c.1,"claims":c.2})).unwrap_or_else(||serde_json::json!(if existing {"unreadable"} else {"absent"})),"saved":{"schema":saved.0,"seq":saved.1,"claims":saved.2}});
                 tx.execute("INSERT INTO release_requests(request_seq,kind,payload_json,origin,requested_unix,processed_unix,outcome) VALUES (?1,'manual_restore',?2,?3,?4,?4,'done')",params![seq,payload.to_string(),origin,now()]).map_err(store)?;
+                if origin == "upgrade" || origin == "operator" {
+                    write::set_dispatch_gate_tx(
+                        &tx,
+                        DispatchGateReason::Drain,
+                        "upgrade",
+                        "restored_from_backup",
+                        true,
+                    )
+                    .map_err(store)?;
+                }
             }
             write::set_dispatch_gate_tx(
                 &tx,
@@ -937,7 +947,7 @@ fn switch_current(config: &DaemonConfig, id: &ReleaseId) -> io::Result<()> {
     sync_dir(root)
 }
 
-fn runtime_facts(
+pub(crate) fn runtime_facts(
     connection: &Connection,
     config: &DaemonConfig,
 ) -> io::Result<RuntimeContractFacts> {
@@ -1103,8 +1113,15 @@ fn consider_image(
     if same {
         if let Some(id) = &selected {
             let m = manifest(config, id)?;
-            if release_compat(&m, &runtime_facts(connection, config)?)
-                == ReleaseCompatVerdict::HotSwitch
+            // A restored DB can predate this filesystem release even when both
+            // binaries have the same schema. Only a registered manifest can be spawned.
+            let registered = facts::load_release_manifests(connection)
+                .map_err(store)?
+                .into_iter()
+                .any(|stored| stored == m);
+            if registered
+                && release_compat(&m, &runtime_facts(connection, config)?)
+                    == ReleaseCompatVerdict::HotSwitch
             {
                 return Ok(());
             }
@@ -1180,6 +1197,22 @@ pub fn process_requests(connection: &Connection, config: &DaemonConfig) -> io::R
                         None,
                     )?;
                     return Err(invalid("approved_sha256_mismatch"));
+                }
+                let verdict = release_compat(&actual, &runtime_facts(connection, config)?);
+                if matches!(
+                    verdict,
+                    ReleaseCompatVerdict::RequiresImageUpgrade(_)
+                        | ReleaseCompatVerdict::Refused(_)
+                ) {
+                    advance(
+                        connection,
+                        &p,
+                        PromotionEvent::CompatEvaluated(verdict.clone()),
+                        None,
+                    )?;
+                    return Err(invalid(format!(
+                        "release incompatible: {verdict:?}; 請走 J8 image 升級"
+                    )));
                 }
                 Ok(p.id.0)
             }

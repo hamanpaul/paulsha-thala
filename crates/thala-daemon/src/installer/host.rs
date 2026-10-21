@@ -3,6 +3,7 @@ use clap::{Parser, Subcommand};
 use serde::{de::DeserializeOwned, Serialize};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+const SMOKE_DEADLINE_SECONDS: u64 = 1800;
 pub(super) use std::fs::{self, File, OpenOptions};
 pub(super) use std::io::{self, Read, Seek, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -161,6 +162,11 @@ pub(super) fn step_number(step: InstallerStepKind) -> u8 {
     step as u8 + 1
 }
 
+fn monotonic_now() -> Duration {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed()
+}
+
 pub(super) struct Engine<'a> {
     pub(super) state: PathBuf,
     pub(super) legacy_root: PathBuf,
@@ -168,6 +174,7 @@ pub(super) struct Engine<'a> {
     pub(super) legacy: &'a dyn LegacyAdapterPort,
     pub(super) target: &'a dyn InstallTargetPort,
     pub(super) sleep: fn(Duration),
+    pub(super) now: fn() -> Duration,
     pub(super) kill_seq: Option<u64>,
     pub(super) kill_point: Option<String>,
     pub(super) out: Box<dyn Write + 'a>,
@@ -492,8 +499,13 @@ impl Engine<'_> {
                         self.save(&mut run)?;
                     }
                     self.crash("15_after_claim_id");
+                    // One monotonic deadline for the whole step, started before submission.
+                    let deadline = (self.now)() + Duration::from_secs(SMOKE_DEADLINE_SECONDS);
                     if !progress.smoke_submitted {
-                        self.target.submit_smoke(&progress)?;
+                        self.target.submit_smoke_timeout(
+                            &progress,
+                            deadline.saturating_sub((self.now)()),
+                        )?;
                         self.crash("15_after_submit_before_journal");
                         progress.smoke_submitted = true;
                         run.install_progress = Some(progress.clone());
@@ -501,18 +513,31 @@ impl Engine<'_> {
                     }
                     if !progress.smoke_done {
                         let mut done = false;
-                        for elapsed in 0..=1800 {
-                            if self.target.smoke_done(&progress)? {
+                        loop {
+                            if (self.now)() > deadline {
+                                break;
+                            }
+                            // Include query time in the deadline; a late success is still
+                            // a timeout, and no sleep or further poll follows expiry.
+                            let remaining = deadline.saturating_sub((self.now)());
+                            let ready = self.target.smoke_done_timeout(&progress, remaining)?;
+                            let now = (self.now)();
+                            if now > deadline {
+                                break;
+                            }
+                            if ready {
                                 done = true;
                                 break;
                             }
-                            if elapsed < 1800 {
-                                (self.sleep)(Duration::from_secs(1));
+                            let remaining = deadline.saturating_sub(now);
+                            if remaining.is_zero() {
+                                break;
                             }
+                            (self.sleep)(remaining.min(Duration::from_secs(1)));
                         }
                         if !done {
                             return Err(InstallerError::Adapter(
-                                "smoke 等待 done 逾時（1800 秒）".into(),
+                                "等待 done 逾時（1800 秒）".into(),
                             ));
                         }
                         self.crash("15_after_done_before_journal");
@@ -543,8 +568,14 @@ impl Engine<'_> {
                 if matches!(error, InstallerError::Journal(_)) {
                     return Err(error);
                 }
-                writeln!(self.out, "診斷：{error}").map_err(io_error)?;
-                self.failed(run, &error.to_string())
+                let detail = match (&error, run.step) {
+                    (InstallerError::Adapter(detail), InstallerStepKind::ProductionSmoke) => {
+                        format!("Thala smoke：{detail}")
+                    }
+                    _ => error.to_string(),
+                };
+                writeln!(self.out, "診斷：{detail}").map_err(io_error)?;
+                self.failed(run, &detail)
             }
         }
     }
@@ -800,6 +831,7 @@ fn dispatch_with_target(
                 legacy: &legacy,
                 target: target_override.unwrap_or(&target),
                 sleep: std::thread::sleep,
+                now: monotonic_now,
                 kill_seq: environment
                     .get("THALA_INSTALLER_KILL_SEQ")
                     .and_then(|s| s.parse().ok()),
@@ -838,9 +870,9 @@ fn dispatch_with_target(
 
 #[cfg(feature = "test-support")]
 #[path = "target.rs"]
-mod target;
+pub(super) mod target;
 #[cfg(feature = "test-support")]
-use target::CtlTarget;
+pub(super) use target::CtlTarget;
 #[cfg(feature = "test-support")]
 pub fn run_fake_legacy(arguments: Vec<OsString>, current_dir: PathBuf, executable: PathBuf) -> u8 {
     super::fixture::run(arguments, current_dir, executable)

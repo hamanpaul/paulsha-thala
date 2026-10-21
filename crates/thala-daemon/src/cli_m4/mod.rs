@@ -32,7 +32,7 @@ pub(crate) enum M4Command {
     Drain(drain::DrainArgs),
     #[command(about = "開放或關閉 intake（尚未實作）", hide = true)]
     Intake(intake::IntakeArgs),
-    #[command(about = "release 管理（尚未實作）", hide = true)]
+    #[command(about = "release 安裝、相容判定與採用管理")]
     Release(release::ReleaseArgs),
     #[command(about = "API budget 管理（尚未實作）", hide = true)]
     Budget(budget::BudgetArgs),

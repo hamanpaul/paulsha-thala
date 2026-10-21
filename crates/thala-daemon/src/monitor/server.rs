@@ -948,28 +948,43 @@ fn runtime_status_view(
 }
 
 #[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
 struct DaemonReadyStatus {
-    runtime_instance_id: String,
+    #[serde(default)]
+    runtime_instance_id: Option<String>,
+    #[serde(default)]
+    monitor_wire: Option<u32>,
+    #[serde(default)]
+    daemon_pid: Option<u32>,
+    #[serde(default)]
+    daemon_start_unix: Option<u64>,
+    #[serde(default)]
+    monitor_endpoint: Option<String>,
     #[serde(default)]
     isolation: Option<JobIsolation>,
 }
 
 fn read_daemon_ready(state_dir: &Path) -> (Option<String>, Option<JobIsolation>) {
-    let Ok(bytes) = fs::read(state_dir.join("daemon-ready.json")) else {
+    let Ok(bytes) = crate::envelope_io::read_limited_nofollow(
+        &state_dir.join("daemon-ready.json"),
+        crate::envelope_io::MAX_ENVELOPE_BYTES,
+    ) else {
         return (None, None);
     };
     let Ok(ready) = serde_json::from_slice::<DaemonReadyStatus>(&bytes) else {
         return (None, None);
     };
-    if ready.runtime_instance_id.trim().is_empty() {
-        return (None, None);
-    }
-    (Some(ready.runtime_instance_id), ready.isolation)
+    let runtime_instance_id = ready.runtime_instance_id.filter(|id| !id.trim().is_empty());
+    (runtime_instance_id, ready.isolation)
 }
 
 fn read_tick_stats(state_dir: &Path) -> Option<TickStatsView> {
-    let bytes =
-        crate::envelope_io::read_runtime_document(&state_dir.join("core-tick.json")).ok()?;
+    let bytes = crate::envelope_io::read_limited_nofollow(
+        &state_dir.join("core-tick.json"),
+        crate::envelope_io::MAX_ENVELOPE_BYTES,
+    )
+    .ok()?;
     serde_json::from_slice(&bytes).ok()
 }
 
@@ -996,7 +1011,10 @@ fn augment_runtime_files(
             *runtime = load_job_runtime(runtime_root, job_ref);
         }
         (MonitorReply::Doctor(view), MonitorQuery::Doctor) => {
-            if let Ok(bytes) = fs::read(state_dir.join("daemon-doctor.json")) {
+            if let Ok(bytes) = crate::envelope_io::read_limited_nofollow(
+                &state_dir.join("daemon-doctor.json"),
+                crate::envelope_io::MAX_ENVELOPE_BYTES,
+            ) {
                 if let Ok(entries) = serde_json::from_slice::<Vec<DoctorEntry>>(&bytes) {
                     view.entries.extend(entries);
                 }

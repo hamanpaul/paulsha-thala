@@ -2,7 +2,13 @@ use super::*;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 
-fn fast_sleep(_: Duration) {}
+thread_local! { static CLOCK: Cell<Duration> = const { Cell::new(Duration::ZERO) }; }
+fn fast_now() -> Duration {
+    CLOCK.get()
+}
+fn fast_sleep(duration: Duration) {
+    CLOCK.set(CLOCK.get() + duration);
+}
 
 struct Target {
     key: VolumeSetKey,
@@ -163,6 +169,7 @@ fn engine<'a>(state: &Path, legacy: &'a dyn LegacyAdapterPort, target: &'a Targe
         legacy,
         target,
         sleep: fast_sleep,
+        now: fast_now,
         kill_seq: None,
         kill_point: None,
         out: Box::new(io::sink()),

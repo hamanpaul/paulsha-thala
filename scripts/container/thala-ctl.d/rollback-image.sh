@@ -5,9 +5,9 @@ thala_ctl_rollback_image() {
     echo 'OK rollback-image <tag> [--accept-loss] [--force]：drain、手動還原升級前備份、替換 image'
     return 0
   fi
-  local image="${1:-}" accept=() force=false output rc=0 backup ctl running
+  local image="${1:-}" accept=() force=false output rc=0 backup ctl running run_label volume_key volume previous_container container
   [[ $# -gt 0 ]] && shift
-  while [[ $# -gt 0 ]]; do case "$1" in --accept-loss) accept=(--accept-loss);; --force) force=true;; *) echo 'REFUSED 未知旗標'; return 2;; esac; shift; done
+  while [[ $# -gt 0 ]]; do case "$1" in --accept-loss) accept=(--accept-loss);; --force) force=true;; *) echo 'FAILED 未知旗標'; return 2;; esac; shift; done
   if [[ -z "$image" || "$image" == -* || -z "${THALA_HOST_ROOT:-}" || ! -f "$THALA_HOST_ROOT/image-upgrade.json" ]]; then echo 'REFUSED 需要 image tag 與升級前的 host 狀態檔'; return 3; fi
   backup=$(python3 - "$THALA_HOST_ROOT/image-upgrade.json" "$image" <<'PY'
 import json, sys
@@ -17,20 +17,81 @@ print(state['backup'])
 PY
   ) || { echo 'REFUSED 舊 image 與備份紀錄不符'; return 3; }
   ctl="${THALA_CTL:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/thala-ctl}"
+  container="${THALA_CONTAINER:-thala-runtime}"
+  previous_container="$container-rollback-previous"
+  # Resolve every resume prerequisite before stopping/restoring/removing anything.
+  run_label=$(docker inspect --format '{{ index .Config.Labels "thala.installer-run" }}' "$container") || { echo 'FAILED 無法讀取 volume 歸屬'; return 4; }
+  [[ -n "$run_label" && "$run_label" != '<no value>' ]] || { echo 'REFUSED 容器缺少 installer-run label'; return 3; }
+  docker image inspect "$image" >/dev/null || { echo 'FAILED 舊 image 不存在'; return 4; }
+  output=$(THALA_IMAGE="$image" "$ctl" preflight 2>&1) || { rc=$?; thala_ctl_image_result "$rc" '舊 image preflight 未通過' "$output"; return "$rc"; }
+  output=$("$ctl" disk-guard 2>&1) || { rc=$?; thala_ctl_image_result "$rc" 'host 磁碟檢查未通過' "$output"; return "$rc"; }
+  for volume in "${THALA_STATE_VOLUME:-thala-state}" thala-git thala-claim thala-releases; do
+    output=$(docker volume inspect --format '{{ index .Labels "thala.installer-run" }}' "$volume") || { echo 'REFUSED rollback 所需 volume 不存在'; return 3; }
+    [[ "$output" == "$run_label" ]] || { echo 'REFUSED volume installer-run label 不符'; return 3; }
+  done
+  output=$(THALA_IMAGE="$image" "$ctl" volume-key 2>&1) || { rc=$?; thala_ctl_image_result "$rc" '無法讀取 volume-set key' "$output"; return "$rc"; }
+  volume_key=$(printf '%s\n' "$output" | sed -n 's/^OK volume_set=\([^ ]*\) state=complete$/\1/p')
+  [[ -n "$volume_key" ]] || { echo 'REFUSED volume-set 尚未完成或 key 無效'; return 3; }
+  if docker inspect "$previous_container" >/dev/null 2>&1; then echo 'REFUSED 前次 rollback 保留容器仍存在'; return 3; fi
   running=$(docker inspect --format '{{.State.Running}}' "${THALA_CONTAINER:-thala-runtime}") || { echo 'FAILED 無法確認容器狀態'; return 4; }
   if [[ "$running" == true ]]; then
     if [[ "$force" == false ]]; then
-      output=$("$ctl" exec drain --reason upgrade --wait --timeout "${THALA_DRAIN_TIMEOUT:-120}" 2>&1) || { rc=$?; echo 'REFUSED 排空未完成；未停止容器'; printf '%s\n' "$output"; return "$rc"; }
+      output=$("$ctl" exec drain --reason upgrade --wait --timeout "${THALA_DRAIN_TIMEOUT:-120}" 2>&1) || { rc=$?; thala_ctl_image_result "$rc" '排空未完成；未停止容器' "$output"; return "$rc"; }
     fi
     docker stop -t 60 "${THALA_CONTAINER:-thala-runtime}" >/dev/null || { echo 'FAILED 停止容器失敗'; return 4; }
   elif [[ "$running" != false ]]; then echo 'REFUSED 容器狀態未知'; return 3; fi
-  output=$(THALA_IMAGE="$image" bash "$(dirname "${BASH_SOURCE[0]}")/restore-backup.sh" "$backup" "${accept[@]}" 2>&1) || { rc=$?; echo 'REFUSED 還原未完成；保留已停止的容器'; printf '%s\n' "$output"; return "$rc"; }
-  docker rm "${THALA_CONTAINER:-thala-runtime}" >/dev/null || { echo 'FAILED 移除已停止容器失敗'; return 4; }
-  output=$(THALA_IMAGE="$image" "$ctl" up 2>&1) || { rc=$?; echo 'FAILED 舊 image 啟動失敗'; printf '%s\n' "$output"; return "$rc"; }
-  if [[ "$force" == true ]]; then echo "OK image=$image；--force 以 C8-C 語意處理執行中 job"; else echo "OK image=$image"; fi
-  printf '%s\n' "$output"
+  output=$(THALA_IMAGE="$image" USER=upgrade bash "$(dirname "${BASH_SOURCE[0]}")/restore-backup.sh" "$backup" "${accept[@]}" 2>&1) || { rc=$?; thala_ctl_image_result "$rc" '還原未完成；保留已停止的容器' "$output"; return "$rc"; }
+  # Keep the original stopped container until the replacement is healthy.
+  docker rename "$container" "$previous_container" || { echo 'FAILED 保留原容器失敗'; return 4; }
+  output=$(THALA_IMAGE="$image" "$ctl" up --resume-fresh --installer-run "$run_label" --expect-volume-key "$volume_key" 2>&1) || {
+    rc=$?
+    docker rm -f "$container" >/dev/null 2>&1 || true
+    docker rename "$previous_container" "$container" || { thala_ctl_image_result 4 "舊 image 啟動失敗，且原容器名稱還原失敗；人工步驟：docker rm -f $container; docker rename $previous_container $container; docker start $container" "$output"; return 4; }
+    # Restore the original container to running and wait for the Docker HEALTHCHECK
+    # (it accepts a daemon degraded by the Drain gate; host `health` does not).
+    # The Drain gate is deliberately left closed.
+    local deadline=$((SECONDS + ${THALA_RESTORE_HEALTH_TIMEOUT:-120})) restored=false health=""
+    if docker start "$container" >/dev/null 2>&1; then
+      while :; do
+        health=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$container" 2>/dev/null || true)
+        if [[ "$health" == healthy ]]; then restored=true; break; fi
+        (( SECONDS < deadline )) || break
+        sleep "${THALA_RESTORE_HEALTH_POLL:-2}"
+      done
+    fi
+    # Rollback did not complete: the verdict is always FAILED (never REFUSED).
+    (( rc != 3 )) || rc=4
+    if [[ "$restored" == true ]]; then
+      thala_ctl_image_result 4 '舊 image 啟動失敗，rollback 未完成；原容器已恢復為執行中且 Docker health 為 healthy，Drain 閘門仍關閉；人工步驟：thala-ctl exec doctor --strict，確認後 thala-ctl exec drain --reopen' "$output" "docker health=$health"
+    else
+      thala_ctl_image_result 4 "舊 image 啟動失敗，且原容器未能恢復為 healthy；人工步驟：docker start $container；docker inspect 確認 State.Health.Status；thala-ctl exec doctor --strict；確認後 thala-ctl exec drain --reopen" "$output" "docker health=$health"
+      return 4
+    fi
+    return "$rc"
+  }
+  output=$("$ctl" exec doctor --strict 2>&1) || {
+    rc=$?
+    docker stop -t 60 "$container" >/dev/null 2>&1 || true
+    # doctor errors (including thala exit 3) are container-command failures: FAILED/4.
+    rc=4
+    thala_ctl_image_result 4 "舊 image doctor 檢查未通過；已停止替換容器，原容器保留為 $previous_container（可重試，或以 docker rm -f $container && docker rename $previous_container $container 復原）" "$output"
+    return "$rc"
+  }
+  output=$("$ctl" exec drain --reopen 2>&1) || {
+    rc=$?
+    docker stop -t 60 "$container" >/dev/null 2>&1 || true
+    thala_ctl_image_result "$rc" "舊 image 尚未通過重開檢查；已停止替換容器，原容器保留為 $previous_container（可重試，或以 docker rm -f $container && docker rename $previous_container $container 復原）" "$output"
+    return "$rc"
+  }
+  docker rm "$previous_container" >/dev/null || { echo 'FAILED 清除已停止原容器失敗'; return 4; }
+  if [[ "$force" == true ]]; then
+    thala_ctl_image_result 0 "image=$image；--force 以 C8-C 語意處理執行中 job" "$output"
+  else
+    thala_ctl_image_result 0 "image=$image" "$output"
+  fi
 }
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  . "$(dirname "${BASH_SOURCE[0]}")/common.sh"
   [[ -z "${THALA_HOST_ENV:-}" ]] || . "$THALA_HOST_ENV"
   thala_ctl_rollback_image "$@"
 fi

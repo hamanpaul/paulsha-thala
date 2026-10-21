@@ -41,7 +41,14 @@ pub(crate) fn load(
         });
     Ok(ReleaseStatusView {
         current,
-        previous: last.and_then(|p| p.from.clone()),
+        previous: last.and_then(|p| {
+            // After rollback, `from` is current again; retain the withdrawn release.
+            if p.state == PromotionStateKind::RolledBack {
+                Some(p.to.clone())
+            } else {
+                p.from.clone()
+            }
+        }),
         current_sha256_prefix: digest,
         schema_version: connection.pragma_query_value(None, "user_version", |r| r.get(0))?,
         monitor_wire: crate::release::MONITOR_WIRE,

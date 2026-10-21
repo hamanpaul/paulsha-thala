@@ -7,7 +7,7 @@
 ### 判定總覽
 - **出關條件 X1～X9**：9 項全部判定為**已交付**（見 §1）。其中 X7 依 owner 2026-10-20／10-21 裁決（`m4-wp14-vendor-rulings`）改以 Anthropic 官方 API（`claude-haiku-5-5`，每月 200 美元換算 72,000 `kilo_tokens`）交付與實證，M4 只支援 Anthropic 官方端點（計畫原文寫「pi Azure／LiteLLM fallback」，此偏差已記於 §1 與 §7）；X8 在無真實 GitHub token（O-06）下依 §1.3 備註與 §1.5 矩陣以 fake `gh`（`thala-fake-gh`）完整證明。
 - **非阻擋項 W-1（Windows 真 harness，§1.7）**：**未完成，列為 M6 前置條件**（W-1 不是 M4 出關條件，不影響 X1～X9 判定）。
-- **分支與合併**：`feature/m4-core` 依序合併 WP0a～WP14b（`31cd955` 為 WP14b 合併）、`m4-flaky-carryover`（`01fcb6a`）、`m4-wp14d-runbook`（`a764626`）、`m4-wp14c-real-harness`（合併後由編排者補 sha）。每次合併後本機 preflight-ci 全綠（policy、fmt、clippy、tests、windows-check、windows-target-clippy、domain-deps）。GitHub CI 依 owner 政策（2026-10-17）只在 feature 完成開 PR 時執行。
+- **分支與合併**：`feature/m4-core` 依序合併 WP0a～WP14b（`31cd955` 為 WP14b 合併）、`m4-flaky-carryover`（`01fcb6a`）、`m4-wp14d-runbook`（`a764626`）、`m4-wp14c-real-harness`（`4480368`；另 `61945a7` 修正 wp14c 回歸測試假路徑以通過 R-21）。每次合併後本機 preflight-ci 全綠（policy、fmt、clippy、tests、windows-check、windows-target-clippy、domain-deps）。GitHub CI 依 owner 政策（2026-10-17）只在 feature 完成開 PR 時執行。
 
 ---
 
@@ -130,7 +130,7 @@
 
 ## 7. Owner 知悉事項
 
-1. **M3 PR #5 狀態**：`feature/m3-core` → `main` 之 PR #5 已開啟且 GitHub CI 全綠，待 owner 決定 merge。
+1. **M3 PR #5 狀態**：`feature/m3-core` → `main` 之 PR #5 已於 2026-10-21 經 owner 指示 merge（merge commit `ea9680b`），M3 正式併入 main。
 2. **W-1（Windows 真 harness，§1.7）**：本輪未執行，依規格 §1.5 與 §1.7 明列為 **M6 前置條件**。
 3. **WP14c r18 驅動待補跑**：產品於 r12、r13 已取得兩次 6/6 PASS 實證；r18 強化密鑰掃描驅動後實跑時遇 codex 週額度耗盡（`output_scan` PASS），待 codex 額度重置後補跑完整 r18 驅動（列為出關後待補證據，不影響 X1～X9 判定）。
 4. **X7 端點與規格偏差**：依 owner 10-20／10-21 裁決（`m4-wp14-vendor-rulings`），pi 改用 Anthropic 官方 API（`claude-haiku-5-5`，每月 200 美元換算硬上限 `72,000 kilo_tokens`，`usage_units` 計入 `input + output + cache_write + cache_read`）；M4 只支援 Anthropic 官方端點（`api.anthropic.com`），不支援計畫原文寫的 Azure／LiteLLM 端點（非官方端點移交 M5）。
@@ -147,10 +147,10 @@
    - 8 張真實 claim、同 repo 3+ claim 並行實跑、C7-A／B／C 真實 claim 實跑。
    - JEV sizing／usage／model selection／cost shadow、first-review quality、direct-subagent matched benchmark（normalized cost ≤ 1.5×）、十類故障注入量測。
    - M4 凍結於 `thala-model-eval/v1` 的模型等級統計工具，在 M5 改由 Thala 自身調度重評。
-2. **GitHub 真實整合與遠端 Merge 裁決（O-05、O-06、O-21）**：
-   - M5 開跑前須裁決真實 merge 路徑（`CreatePullRequest`、遠端 push、`CloseIssue`），並提供真實 GitHub token（O-06）完成 X8 真實依賴者與 provider API budget 實跑。
-3. **pi 非官方端點支援（`m4-wp14-vendor-r1-rulings (3)`）**：
-   - M4 的 pi wrapper 只連 Anthropic 官方端點（未將 profile `base_url` 傳給 pi）；Azure／LiteLLM 等非官方端點支援交 M5。
+2. **GitHub 真實整合與 merge 路徑（O-05、O-06、O-21）**：
+   - owner 已於 2026-10-21 裁決（M5 `m5-owner-2`）：M5 的 Thala 只在容器受管 repo 本機 merge，merge commit 由主 agent 原樣推上 GitHub；GitHub token 只給唯讀（conditional refresh 用）；不實作 `CreatePullRequest`／遠端 push。M5 需提供唯讀 token（O-06）完成 X8 真實依賴者與 provider API budget 實跑。
+3. **pi 其他 provider 支援（`m4-wp14-vendor-r1-rulings (3)`）**：
+   - M4 的 pi wrapper 只連 Anthropic 官方端點（未將 profile `base_url` 傳給 pi）。owner 已於 2026-10-21 裁決（M5 `m5-owner-3`）M5 試跑模型為 pi＋`gemini-4-argon`（Google Vertex）、Claude Haiku 與 GitHub Copilot `gpt-5.4`，因此 M5 需擴充 pi 的 Google provider 並新增 copilot harness（copilot 本月 owner 帳號停用非互動模式，屬試跑前置條件）。
 4. **codex 遠端 plugin 停用（§5 第 3 項）**：
    - 在容器／job HOME 的 codex 設定中停用 `openai-curated-remote` 等遠端 plugin 與第三方 MCP 自動連線。
 5. **Runbook 與工作包遺留觀察項**：
@@ -173,4 +173,4 @@
   - `cargo test -p thala-daemon --features test-support --no-fail-fast` 全綠。
 - **合併與 CI 紀錄**：
   - `feature/m4-core` 於 WP0a～WP14b（`31cd955`）、`m4-flaky-carryover`（`01fcb6a`）、`m4-wp14d-runbook`（`a764626`）、`m4-wp14c-real-harness` 各次合併後，本機 preflight-ci 皆全綠。
-  - 最終 `feature/m4-core` PR 的 GitHub CI run URL 與 `m4-wp14c-real-harness`／WP15 合併 commit SHA 由編排者於開立 PR 時補入。
+  - `m4-wp14c-real-harness` 合併 commit 為 `4480368`（其後 `61945a7` 修正 R-21，preflight `PREFLIGHT_PASS 61945a7`）；最終 `feature/m4-core` PR 的 GitHub CI run 結果記錄於該 PR，GitHub CI 全綠為本報告判定生效前提。

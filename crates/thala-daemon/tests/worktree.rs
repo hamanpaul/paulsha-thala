@@ -21,6 +21,41 @@ use thala_git::cli::GitCli;
 #[cfg(debug_assertions)]
 static DELETED_PAUSE_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Owns the process-wide Deleted pause hook for one test. Dropping it (normal return, assertion
+/// failure, watchdog timeout or panic) releases a paused writer and clears a still-armed hook,
+/// so one failing test can never leave "already armed" behind for the next one.
+#[cfg(debug_assertions)]
+struct DeletedPauseHook {
+    worktree: thala_domain::ids::WorktreeId,
+    release: PathBuf,
+}
+
+#[cfg(debug_assertions)]
+impl DeletedPauseHook {
+    fn arm(
+        worktree: thala_domain::ids::WorktreeId,
+        marker: PathBuf,
+        release: PathBuf,
+    ) -> Result<Self, String> {
+        thala_store::write::arm_worktree_deleted_pause_for_test(
+            worktree.clone(),
+            marker,
+            release.clone(),
+        )?;
+        Ok(Self { worktree, release })
+    }
+}
+
+#[cfg(debug_assertions)]
+impl Drop for DeletedPauseHook {
+    fn drop(&mut self) {
+        // Release first so a writer already paused on this hook can finish, then clear a hook
+        // that nobody consumed.
+        let _ = fs::write(&self.release, b"release");
+        thala_store::write::disarm_worktree_deleted_pause_for_test(&self.worktree);
+    }
+}
+
 fn event_kinds(
     connection: &rusqlite::Connection,
     id: &thala_domain::ids::WorktreeId,
@@ -2187,12 +2222,7 @@ fn s17f_4_deleted_pause_is_not_consumed_by_an_unrelated_fixture() {
         "{}@{}",
         owner_job.r#ref.job, owner_job.r#ref.attempt
     ));
-    thala_store::write::arm_worktree_deleted_pause_for_test(
-        owner_id.clone(),
-        marker.clone(),
-        release.clone(),
-    )
-    .unwrap();
+    let hook = DeletedPauseHook::arm(owner_id.clone(), marker.clone(), release.clone()).unwrap();
     let thread = std::thread::spawn(move || {
         thala_store::write::append_worktree_deleted_if_deletable(
             &connection,
@@ -2200,23 +2230,56 @@ fn s17f_4_deleted_pause_is_not_consumed_by_an_unrelated_fixture() {
             1_800_000_052,
         )
     });
-    let completed = common::poll_until(Duration::from_secs(5), || thread.is_finished());
+    // Event-driven: the unrelated writer either finishes (correct) or hits the pause marker
+    // (regression). The long deadline only bounds a runaway; scheduling delay cannot fail it.
+    let settled = common::poll_until(Duration::from_secs(60), || {
+        thread.is_finished() || marker.exists()
+    });
     let consumed = marker.exists();
-    // Always release and consume the one-shot hook, including on the red path.
-    fs::write(&release, b"release").unwrap();
-    thread.join().unwrap().unwrap();
-    if completed {
-        thala_store::write::append_worktree_deleted_if_deletable(
-            &owner_connection,
-            &owner_id,
-            1_800_000_052,
-        )
-        .unwrap();
-    }
+    // Release and clear the one-shot hook on every path (also if an assertion below panics).
+    drop(hook);
+    let completed = thread.join().unwrap().is_ok();
     assert!(
-        completed && !consumed,
+        settled && completed && !consumed,
         "an unrelated database consumed the cleanup pause for {owner_id:?}"
     );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn s17f_4_deleted_pause_hook_guard_clears_unconsumed_hook_on_every_branch() {
+    let _serial = DELETED_PAUSE_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let directory = tempfile::tempdir().unwrap();
+    let id = thala_domain::ids::WorktreeId("guard-job@1".into());
+    let marker = directory.path().join("guard.paused");
+    let release = directory.path().join("guard.release");
+    // Timeout branch: the owner call is skipped, so nothing ever consumes the hook.
+    let hook = DeletedPauseHook::arm(id.clone(), marker.clone(), release.clone()).unwrap();
+    assert!(
+        thala_store::write::arm_worktree_deleted_pause_for_test(
+            id.clone(),
+            marker.clone(),
+            release.clone()
+        )
+        .is_err(),
+        "an armed hook must reject a second arm (precondition of the leak)"
+    );
+    drop(hook);
+    assert!(release.is_file(), "the guard releases a paused writer");
+    // Panic branch: the guard clears the hook while unwinding.
+    let (panic_id, panic_marker, panic_release) = (id.clone(), marker.clone(), release.clone());
+    let panicking = std::panic::catch_unwind(move || {
+        let _hook = DeletedPauseHook::arm(panic_id, panic_marker, panic_release)
+            .expect("the timeout branch left the hook armed");
+        panic!("simulated assertion failure while armed");
+    });
+    assert!(panicking.is_err());
+    // Both branches left no armed hook behind: arming again succeeds.
+    let next = DeletedPauseHook::arm(id, marker, release)
+        .expect("a later test must be able to arm after an unconsumed or panicking one");
+    drop(next);
 }
 
 #[cfg(debug_assertions)]
@@ -2436,19 +2499,8 @@ fn s17f_4_deleted_append_keeps_recheck_and_write_in_one_immediate_transaction() 
     fs::create_dir_all(&pause_dir).unwrap();
     let marker = pause_dir.join("checked.paused");
     let release = pause_dir.join("checked.release");
-    thala_store::write::arm_worktree_deleted_pause_for_test(
-        worktree.intent.id.clone(),
-        marker.clone(),
-        release.clone(),
-    )
-    .unwrap();
-    struct ReleaseOnDrop(PathBuf);
-    impl Drop for ReleaseOnDrop {
-        fn drop(&mut self) {
-            let _ = fs::write(&self.0, b"release");
-        }
-    }
-    let _release_on_drop = ReleaseOnDrop(release.clone());
+    let _pause_hook =
+        DeletedPauseHook::arm(worktree.intent.id.clone(), marker.clone(), release.clone()).unwrap();
 
     let worktree_id = worktree.intent.id.clone();
     let delete_thread = std::thread::spawn(move || {

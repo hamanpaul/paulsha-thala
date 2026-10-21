@@ -558,24 +558,42 @@ mod tests {
 
     #[test]
     fn s17f_5_storage_eio_erofs_pauses_launch_without_retry_storm_daemon() {
+        // 規格的退避序列（獨立寫死，不引用 backoff_secs）：1、2、4、8、16、32，之後封頂 60 秒。
+        const EXPECTED_BACKOFF_SECS: [u64; 12] = [1, 2, 4, 8, 16, 32, 60, 60, 60, 60, 60, 60];
         let temporary = tempfile::tempdir().unwrap();
         let path = temporary.path().join("storage-fault.json");
         let worker_path = path.clone();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
+            let details = ["disk I/O error", "attempt to write a readonly database"];
+            // 階段一（不做檔案 I/O，只量純邏輯）：每次處理前後各取單調時刻，退避排程必須落在
+            // [前 + 規格秒數, 後 + 規格秒數]，所以排程值與負載無關、且獨立於實作自己算的值。
             let latch = Mutex::new(Latch::new());
-            // Sleeping through these backoffs would take 423 seconds. Completion is
-            // an event; the deadline only bounds a broken implementation, not fsync.
-            for detail in ["disk I/O error", "attempt to write a readonly database"] {
-                for _ in 0..6 {
-                    let failed = Err::<(), _>(io::Error::other(detail));
-                    assert!(observe_daemon_in(&latch, &failed, Some(&worker_path)));
-                }
+            let mut steps = Vec::new();
+            let all_started = Instant::now();
+            for index in 0..EXPECTED_BACKOFF_SECS.len() {
+                let failed = Err::<(), _>(io::Error::other(details[index / 6]));
+                let before = Instant::now();
+                assert!(observe_daemon_in(&latch, &failed, None));
+                let after = Instant::now();
+                let retry_at = lock(&latch)
+                    .retry_at
+                    .expect("storage fault schedules backoff");
+                steps.push((before, after, retry_at));
             }
-            done_tx.send(latch).unwrap();
+            let all_elapsed = all_started.elapsed();
+            // 階段二：同一序列帶故障檔，驗證持久化的連續失敗數。
+            let persisted = Mutex::new(Latch::new());
+            for index in 0..EXPECTED_BACKOFF_SECS.len() {
+                let failed = Err::<(), _>(io::Error::other(details[index / 6]));
+                assert!(observe_daemon_in(&persisted, &failed, Some(&worker_path)));
+            }
+            done_tx.send((steps, all_elapsed, persisted)).unwrap();
         });
-        let latch = done_rx
-            .recv_timeout(Duration::from_secs(30))
+        // 看門狗只防失控：若 daemon 真的睡過退避（序列總計 423 秒）就會在這裡逾時；
+        // 正常完成是事件，不靠牆鐘判斷。
+        let (steps, all_elapsed, persisted) = done_rx
+            .recv_timeout(Duration::from_secs(60))
             .unwrap_or_else(|error| {
                 panic!(
                     "daemon slept through storage backoff: {error}; fault={:?}",
@@ -583,11 +601,33 @@ mod tests {
                 );
             });
         worker.join().unwrap();
-        let state = lock(&latch);
+        for (index, (before, after, retry_at)) in steps.iter().enumerate() {
+            let backoff = Duration::from_secs(EXPECTED_BACKOFF_SECS[index]);
+            assert!(
+                *retry_at >= *before + backoff,
+                "failure {} backs off less than {backoff:?}",
+                index + 1
+            );
+            assert!(
+                *retry_at <= *after + backoff,
+                "failure {} backs off more than {backoff:?}",
+                index + 1
+            );
+        }
+        // 原測試語意：首次故障後 writes 在第 1 秒前不放行，且兩秒內必定放行（首次退避 <= 2 秒）。
+        let (first_before, first_after, first_retry) = steps[0];
+        let mut first = Latch::new();
+        first.retry_at = Some(first_retry);
+        assert!(!first.writes_allowed_at(first_before));
+        assert!(first.writes_allowed_at(first_after + Duration::from_secs(2)));
+        // 不睡眠：任何睡過（或逐次阻塞 >= 0.5 秒）退避的實作，12 次處理的純邏輯總耗時都會 >= 6 秒；
+        // 正確實作只有微秒級，上限取「首次退避 1 秒 x 6」，餘裕數千倍，不受負載影響。
+        assert!(
+            all_elapsed < Duration::from_secs(6),
+            "daemon blocked while handling storage faults: {all_elapsed:?}"
+        );
+        let state = lock(&persisted);
         assert!(state.tripped());
-        let retry_at = state.retry_at.expect("storage fault schedules backoff");
-        assert!(!state.writes_allowed_at(retry_at - Duration::from_nanos(1)));
-        assert!(state.writes_allowed_at(retry_at));
         drop(state);
         let record = read_record(&path).unwrap().unwrap();
         assert_eq!(record.writer, "daemon");

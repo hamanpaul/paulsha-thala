@@ -944,15 +944,40 @@ mod tests {
             .success());
         let (finished, outcome) = std::sync::mpsc::channel();
         let diagnostic_path = Path::new(&paths.state_dir).join("daemon-doctor.json");
+        let configured_timeout = Duration::from_secs(1);
         let import = std::thread::spawn(move || {
             test_skip_attempt_lstat(true);
-            let imported = import_attempt(&connection, &git_cli, &paths, 1, &job, &launch);
+            let imported = import_attempt(
+                &connection,
+                &git_cli,
+                &paths,
+                configured_timeout.as_secs(),
+                &job,
+                &launch,
+            );
             test_skip_attempt_lstat(false);
-            finished.send(imported).unwrap();
+            // Stamp completion in the import thread so receiver scheduling cannot inflate it.
+            finished
+                .send((imported, std::time::Instant::now()))
+                .unwrap();
         });
-        // The FIFO has no writer. Completion must come from the command deadline, not from
-        // a 4-second wall-clock assertion that includes scheduling and several Git commands.
-        let result = outcome.recv_timeout(Duration::from_secs(30));
+        // Start synchronisation: the FIFO has no writer, so the deadline only starts counting
+        // once `pack-objects` is running and blocked on it. Wait for that event (not for a
+        // wall-clock guess) so the several earlier, fast Git commands under load cannot eat
+        // the budget being asserted. The 30-second watchdog only bounds a runaway.
+        let watchdog = std::time::Instant::now() + Duration::from_secs(30);
+        let mut pack_started = None;
+        while pack_started.is_none() && std::time::Instant::now() < watchdog {
+            if pack_objects_running_for(&attempt) {
+                pack_started = Some(std::time::Instant::now());
+            } else if let Ok(early) = outcome.try_recv() {
+                panic!("import finished before pack-objects blocked on the FIFO: {early:?}");
+            } else {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        let result =
+            outcome.recv_timeout(watchdog.saturating_duration_since(std::time::Instant::now()));
         if result.is_err() {
             // Unblock a regressed reader before joining; no detached blocked Git child leaks.
             #[cfg(unix)]
@@ -965,17 +990,52 @@ mod tests {
             }
         }
         import.join().unwrap();
+        let pack_started = pack_started.expect("pack-objects never blocked on the FIFO");
+        let (imported, finished_at) = result.expect("FIFO import did not finish before watchdog");
+        assert!(!imported.unwrap());
+        // Derived bound: configured timeout x 2 + 3 s of kill/join/diagnostic/scheduling
+        // headroom (the original absolute bound was 4 s for a 1 s setting). It is measured from
+        // the moment pack-objects blocked, so an implementation that ignores the configured
+        // 1 s (for example a fixed 10 s) finishes after 10 s and fails regardless of load.
+        let allowed = configured_timeout * 2 + Duration::from_secs(3);
+        let elapsed = finished_at.saturating_duration_since(pack_started);
         assert!(
-            result.is_ok(),
-            "FIFO import did not finish before watchdog: {result:?}"
+            elapsed <= allowed,
+            "FIFO escaped the configured {configured_timeout:?} import deadline: {elapsed:?} > {allowed:?}"
         );
-        assert!(!result.unwrap().unwrap());
+        // The product's own record of the deadline it applied must be the configured one, and
+        // the reason must be the deadline (not an unrelated Git failure).
         let diagnostic = fs::read_to_string(diagnostic_path).unwrap();
         assert!(
-            diagnostic.contains("pack-objects | index-pack: timed out"),
-            "FIFO rejection must be a command timeout: {diagnostic}"
+            diagnostic.contains("pack-objects | index-pack: timed out after 1000 ms"),
+            "FIFO rejection must be the configured 1000 ms command timeout: {diagnostic}"
         );
         assert!(no_tmp_pack(&shared));
+    }
+
+    /// True while a `git pack-objects` process reads from `attempt` (Linux `/proc` scan).
+    fn pack_objects_running_for(attempt: &Path) -> bool {
+        let wanted = format!("GIT_OBJECT_DIRECTORY={}", attempt.display());
+        let Ok(entries) = fs::read_dir("/proc") else {
+            return false;
+        };
+        entries.flatten().any(|entry| {
+            let process = entry.path();
+            let Ok(command) = fs::read(process.join("cmdline")) else {
+                return false;
+            };
+            if !command
+                .split(|byte| *byte == 0)
+                .any(|argument| argument == b"pack-objects")
+            {
+                return false;
+            }
+            fs::read(process.join("environ")).is_ok_and(|environment| {
+                environment
+                    .split(|byte| *byte == 0)
+                    .any(|variable| variable == wanted.as_bytes())
+            })
+        })
     }
 
     fn input_object(

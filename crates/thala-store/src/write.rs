@@ -2178,6 +2178,26 @@ pub fn arm_worktree_deleted_pause_for_test(
     Ok(())
 }
 
+/// Clear the one-shot pause if it is still armed for `worktree`; returns whether it was cleared.
+/// Test isolation: a hook that was armed but never consumed must not leak into later tests.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn disarm_worktree_deleted_pause_for_test(worktree: &WorktreeId) -> bool {
+    let pause = WORKTREE_DELETED_TEST_PAUSE.get_or_init(|| std::sync::Mutex::new(None));
+    let mut pause = pause
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if pause
+        .as_ref()
+        .is_some_and(|(worktree_id, _, _)| worktree_id == &worktree.0)
+    {
+        *pause = None;
+        true
+    } else {
+        false
+    }
+}
+
 #[cfg(debug_assertions)]
 fn pause_worktree_deleted_after_check_for_test(
     worktree: &WorktreeId,

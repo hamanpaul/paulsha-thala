@@ -4308,7 +4308,8 @@ mod tests {
                 &BTreeMap::new(),
                 1,
             );
-            let _ = sender.send(outcome);
+            // Stamp completion inside the runner thread so receiver scheduling cannot inflate it.
+            let _ = sender.send((outcome, Instant::now()));
         });
 
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -4319,16 +4320,30 @@ mod tests {
             child_pid_path.is_file(),
             "fake harness did not create inherited-pipe child"
         );
-        // The event must arrive while the descendant still holds the pipes. This watchdog
-        // bounds a broken test; the runner still enforces its original one-second deadline.
+        // The pid file is written by the fake parent right before it exits, i.e. inside the
+        // runner's configured one-second window, so `pipes_held_since` is within milliseconds
+        // of the runner's own start. The descendant keeps the pipes open for 300 seconds, so
+        // only the configured deadline can end the run. The 30-second watchdog merely bounds
+        // a runaway; the real assertion is the derived bound below.
+        let pipes_held_since = Instant::now();
+        let configured_timeout = Duration::from_secs(1);
         let finished = receiver.recv_timeout(Duration::from_secs(30));
         fs::write(&release_path, b"release").unwrap();
         runner_thread.join().unwrap();
+        let (outcome, finished_at) = finished.unwrap_or_else(|error| {
+            panic!("discovery output readers did not finish before pipe-holder release: {error}")
+        });
+        assert_eq!(outcome.exit_code, None, "command must time out");
+        // Bound = configured timeout x 2 + 3 s of kill/join/scheduling headroom (5 s total; the
+        // original wall-clock bound was 3 s). An implementation that ignores the configured
+        // one-second deadline (fixed 10 s, or waits for the pipe holder) finishes later than
+        // this and fails; load only moves the headroom, never the 10 s or 300 s alternatives.
+        let allowed = configured_timeout * 2 + Duration::from_secs(3);
+        let elapsed = finished_at.saturating_duration_since(pipes_held_since);
         assert!(
-            finished.is_ok(),
-            "discovery output readers did not finish before pipe-holder release: {finished:?}"
+            elapsed <= allowed,
+            "discovery output readers outlived the configured {configured_timeout:?} deadline: {elapsed:?} > {allowed:?}"
         );
-        assert_eq!(finished.unwrap().exit_code, None, "command must time out");
     }
 
     #[cfg(all(target_os = "linux", feature = "test-support"))]

@@ -96,7 +96,16 @@ case "${1:-}" in
     ;;
 esac
 case "$thala_ctl_status:${thala_ctl_output%%$'\n'*}" in
-  0:OK*|3:REFUSED*|[245]:FAILED*) ;;
+  0:OK*|3:REFUSED*|[245]:FAILED*)
+    # Wrapped inner commands (exec, ...) may echo their own verdict: keep only
+    # the first line as the verdict and indent the rest (m4-wp14d-r4-rulings (a)).
+    if [[ "$(printf '%s\n' "$thala_ctl_output" | grep -c -E '^(OK|REFUSED|FAILED)( |$)')" -gt 1 ]]; then
+      printf '%s\n' "${thala_ctl_output%%$'\n'*}"
+      if [[ "$thala_ctl_output" == *$'\n'* ]]; then
+        printf '%s\n' "${thala_ctl_output#*$'\n'}" | sed -e '/^$/!s/^/  /'
+      fi
+      exit "$thala_ctl_status"
+    fi ;;
   *)
     case "$thala_ctl_status" in
       0) printf 'OK 命令完成\n';;

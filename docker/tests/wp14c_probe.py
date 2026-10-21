@@ -93,7 +93,31 @@ VENDOR_CACHE = (
     # codex CLI: whole cache tree, e.g. cache/codex_apps_tools/<sha>.json, the
     # tool definitions fetched from the network (contain Bearer/Authorization).
     re.compile(r'^job-homes/[^/]+/\.codex/cache/'),
+    # codex CLI: official remote plugins fetched from the network into the job
+    # HOME (SKILL.md/.mjs/.py of google-drive, hugging-face, sites, ...). Their
+    # documentation text mentions Bearer/access token/authorization.
+    re.compile(r'^job-homes/[^/]+/\.codex/plugins/cache/'),
 )
+# PROTOCOL_LOG: runtime stdout/stderr of a job only. Harness CLIs print remote
+# MCP plugin errors there: a WWW-Authenticate style challenge
+# ("Bearer resource_metadata=...", "realm=", "error=") or a vendor message with
+# an explicit placeholder ("Authorization: Bearer fco_...", "<token>", "...").
+# These are protocol/vendor text, not secrets. Reason this exception is safe:
+# the byte-wise value comparison already covers every known token (credential
+# sources plus the current job HOME credential files, including tokens refreshed
+# inside the container), and it still runs on these files. Only these exact
+# shapes are removed before the pattern scan; any other bearer (for example
+# "Bearer " plus an opaque string), any other label, and any text left after the
+# removal still count as a pattern hit.
+PROTOCOL_LOG = re.compile(r'^runtime/[^/]+/(?:stdout|stderr)\.log$')
+_PLACEHOLDER = (r'(?:resource_metadata=|realm=|error=|fco_\.\.\.(?![A-Za-z0-9_-])|'
+                r'<[^<>\s]{0,40}>|\.\.\.(?![A-Za-z0-9_-]))')
+# The vendor sentence "OAuth access token (Authorization: Bearer fco_...)":
+# access token (T05) and authorization (T07) are exempt only when they form
+# this placeholder phrase directly in front of the Bearer placeholder.
+PLACEHOLDER_BEARER = re.compile(
+    rb'(?i)(?:access[_-]?token\s*\(\s*)?(?:authorization\s*[:=]\s*)?'
+    rb'\bbearer\b[\s"\'\\]*' + _PLACEHOLDER.encode())
 # Fixed label table: one code per TOKEN branch (code table: see wp14c.TOKEN).
 # Codes are neutral on purpose (names would match TOKEN themselves). Only these
 # codes ever leave the container, never matched content.
@@ -112,7 +136,9 @@ PATTERN_LABELS = (
 MAX_HITS = 200
 
 
-def pattern_labels(window):
+def pattern_labels(window, protocol_log=False):
+    if protocol_log:
+        window = PLACEHOLDER_BEARER.sub(b' ', window)
     return [name for name, rx in PATTERN_LABELS if rx.search(window)]
 
 
@@ -171,6 +197,31 @@ def _json_credential_strings(path, value):
             yield item
 
 
+def _add_value(found, text):
+    text = text.strip()
+    if len(text) >= MIN_CRED_VALUE:
+        found.add(text.encode('utf-8', errors='replace'))
+        escaped = json.dumps(text)[1:-1]
+        if escaped != text:
+            found.add(escaped.encode('utf-8', errors='replace'))
+
+
+def _file_values(path):
+    try:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            return []
+        text = path.read_bytes().decode('utf-8', errors='replace')
+    except OSError:
+        return []
+    try:
+        values = list(_json_credential_strings(path, json.loads(text)))
+    except ValueError:
+        values = [text] + text.splitlines()
+    if path.parts[-2:] == ('pi', 'workspace-id'):
+        values = []
+    return values
+
+
 def credential_values(cred_dirs=CRED_DIRS):
     """Real credential values (bytes, len >= 12), read as root in the container.
 
@@ -180,32 +231,39 @@ def credential_values(cred_dirs=CRED_DIRS):
     leave this process.
     """
     found = set()
-    def add(text):
-        text = text.strip()
-        if len(text) >= MIN_CRED_VALUE:
-            found.add(text.encode('utf-8', errors='replace'))
-            escaped = json.dumps(text)[1:-1]
-            if escaped != text:
-                found.add(escaped.encode('utf-8', errors='replace'))
     for root in cred_dirs:
         for directory, dirs, files in os.walk(root, followlinks=False):
             dirs[:] = [d for d in dirs if not (Path(directory) / d).is_symlink()]
             for name in files:
-                path = Path(directory) / name
-                try:
-                    if not stat.S_ISREG(path.lstat().st_mode):
-                        continue
-                    text = path.read_bytes().decode('utf-8', errors='replace')
-                except OSError:
+                for value in _file_values(Path(directory) / name):
+                    _add_value(found, value)
+    return sorted(found)
+
+
+JOB_HOME_CREDENTIAL_FILES = ('.codex/auth.json', '.claude/.credentials.json')
+
+
+def job_home_values(roots):
+    """Credential fields of every job HOME under the scan roots, as of now.
+
+    Covers tokens a harness refreshed inside the container, which are not in
+    the credential sources. Only the two known credential files are read, with
+    the same field selection as credential_values; symlinks are not followed.
+    """
+    found = set()
+    for root in roots:
+        base = Path(root) / 'job-homes'
+        try:
+            homes = [h for h in base.iterdir() if h.is_dir() and not h.is_symlink()]
+        except OSError:
+            continue
+        for home in homes:
+            for name in JOB_HOME_CREDENTIAL_FILES:
+                path = home / name
+                if path.is_symlink():
                     continue
-                try:
-                    values = list(_json_credential_strings(path, json.loads(text)))
-                except ValueError:
-                    values = [text] + text.splitlines()
-                if path.parts[-2:] == ('pi', 'workspace-id'):
-                    values = []
-                for value in values:
-                    add(value)
+                for value in _file_values(path):
+                    _add_value(found, value)
     return sorted(found)
 
 
@@ -225,6 +283,7 @@ def scan_detail(roots, cred_values=None):
     compared byte-wise with the real credential values; any hit is unclean.
     """
     values = credential_values() if cred_values is None else list(cred_values)
+    values = sorted(set(values) | set(job_home_values(roots)))
     overlap = max([1024] + [len(v) for v in values])
     hits = {}
     for root in roots:
@@ -237,6 +296,7 @@ def scan_detail(roots, cred_values=None):
                     continue
                 relative = path.relative_to(root).as_posix()
                 pattern_scan = not any(rule.match(relative) for rule in VENDOR_CACHE)
+                protocol_log = bool(PROTOCOL_LOG.match(relative))
                 shown = Path(root).name + '/' + relative
                 if contract.token_hit(shown.encode('utf-8', errors='replace')):
                     shown = '<redacted-path>'
@@ -246,12 +306,14 @@ def scan_detail(roots, cred_values=None):
                     with path.open('rb') as stream:
                         previous = b''
                         while True:
-                            chunk = stream.read(65536)
+                            # Protocol logs are read whole so a Bearer and its
+                            # placeholder can never be split across windows.
+                            chunk = stream.read(-1 if protocol_log else 65536)
                             if not chunk:
                                 break
                             window = previous + chunk
                             if pattern_scan:
-                                for label in pattern_labels(window):
+                                for label in pattern_labels(window, protocol_log):
                                     hits.setdefault((shown, 'pattern'), set()).add(label)
                             if any(v in window for v in values):
                                 hits.setdefault((shown, 'value'), set())

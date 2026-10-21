@@ -904,6 +904,94 @@ class RealHarnessTests(unittest.TestCase):
             __import__('shutil').rmtree(d.work, ignore_errors=True)
 
 
+    def _scan_log(self, text, fake=(), name='stderr.log', home_files=None):
+        import wp14c_probe
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / 'claim'
+            log = root / 'runtime' / 'job-j1@1' / name
+            log.parent.mkdir(parents=True)
+            log.write_text(text)
+            for rel, body in (home_files or {}).items():
+                path = root / 'job-homes/j1@1' / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(body)
+            return wp14c_probe.scan_detail([root], cred_values=list(fake))
+
+    def test_protocol_challenge_in_runtime_log_is_not_a_leak(self):
+        self.driver()
+        text = ('fatal: Transport channel closed, when \\"Bearer resource_metadata=\\"'
+                'https://x.example/.well-known/oauth\\", realm=\\"mcp\\", error=\\"invalid_token\\"')
+        for name in ('stderr.log', 'stdout.log'):
+            clean, hits = self._scan_log(text, name=name)
+            self.assertTrue(clean, hits)
+        clean, hits = self._scan_log('WWW-Authenticate: Bearer realm="x"')
+        self.assertTrue(clean, hits)
+
+    def test_vendor_placeholder_sentence_is_not_a_leak(self):
+        self.driver()
+        text = ('Firecrawl credentials required: OAuth access token (Authorization: Bearer fco_...) '
+                'or API key (set in env)')
+        clean, hits = self._scan_log(text)
+        self.assertTrue(clean, hits)
+        for placeholder in ('<token>', '...'):
+            self.assertTrue(self._scan_log('use Authorization: Bearer ' + placeholder)[0])
+        # Same wording outside runtime stdout/stderr, or without a placeholder, still leaks.
+        import wp14c_probe
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / 'claim'
+            (root / 'runtime/job-j1@1').mkdir(parents=True)
+            (root / 'other.log').write_text(text)
+            (root / 'runtime/job-j1@1/stderr.txt').write_text(text)
+            clean, hits = wp14c_probe.scan_detail([root], cred_values=[])
+            self.assertEqual(sorted(h['path'] for h in hits), ['claim/other.log', 'claim/runtime/job-j1@1/stderr.txt'])
+        for bad in ('OAuth access token (Authorization: Bearer abc123)', 'access_token leaked',
+                    'Authorization: Basic x', 'Bearer fco_...x', 'Bearer ...abcdef0123456789',
+                    'Bearer resource_metadata=1 and Bearer abc'):
+            self.assertFalse(self._scan_log(bad)[0], bad)
+
+    def test_opaque_bearer_value_is_a_leak(self):
+        self.driver()
+        opaque = 'Q' * 40
+        for text in ('Authorization: Bearer ' + opaque, 'Bearer ' + opaque,
+                     'Bearer resource_metadata=1; Bearer ' + opaque):
+            clean, hits = self._scan_log(text)
+            self.assertFalse(clean, text)
+            self.assertIn('T04', hits[0]['labels'])
+            self.assertNotIn(opaque, json.dumps(hits))
+
+    def test_refreshed_job_home_token_in_stderr_is_a_leak(self):
+        self.driver()
+        refreshed = 'refreshed-token-not-in-source-0001'
+        home = {'.codex/auth.json': json.dumps({'tokens': {'access_token': refreshed, 'refresh_token': 'r' * 20,
+                                                             'id_token': 'i' * 20}}),
+                '.claude/.credentials.json': json.dumps({'claudeAiOauth': {'accessToken': 'claude-new-token-0002'}})}
+        clean, hits = self._scan_log('request failed for ' + refreshed, home_files=home)
+        self.assertFalse(clean)
+        self.assertEqual([(h['kind'], h['path']) for h in hits], [('value', 'claim/runtime/job-j1@1/stderr.log')])
+        self.assertNotIn(refreshed, json.dumps(hits))
+        self.assertFalse(self._scan_log('retry for claude-new-token-0002', home_files=home)[0])
+        self.assertTrue(self._scan_log('nothing here', home_files=home)[0])
+
+    def test_codex_plugin_cache_skips_pattern_scan_but_not_value_scan(self):
+        self.driver()
+        import wp14c_probe
+        fake = [b'synthetic-credential-value-0003']
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / 'claim'
+            plugin = root / 'job-homes/j1@1/.codex/plugins/cache/openai-curated-remote/drive/SKILL.md'
+            plugin.parent.mkdir(parents=True)
+            plugin.write_text('Authorization: Bearer <token>; access_token refresh_token')
+            self.assertTrue(wp14c_probe.scan_files([root], cred_values=fake))
+            plugin.write_text('leak ' + fake[0].decode())
+            clean, hits = wp14c_probe.scan_detail([root], cred_values=fake)
+            self.assertFalse(clean)
+            self.assertEqual([h['kind'] for h in hits], ['value'])
+            plugin.unlink()
+            other = root / 'job-homes/j1@1/.codex/plugins/other/SKILL.md'
+            other.parent.mkdir(parents=True)
+            other.write_text('Bearer abc')
+            self.assertFalse(wp14c_probe.scan_files([root], cred_values=[]))
+
     def _all_label_hits(self):
         import wp14c_probe
         samples = ['sk-ant-x', 'sk-proj-x', 'sk-' + 'a' * 20, 'Bearer x', 'access_token', 'refresh-token',

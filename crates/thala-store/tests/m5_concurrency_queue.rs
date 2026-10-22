@@ -49,9 +49,22 @@ fn install(
     global: u32,
     per_subscription: u32,
 ) -> (ClaimFacts, Budget) {
+    install_with_model(conn, name, global, per_subscription, None)
+}
+
+fn install_with_model(
+    conn: &Connection,
+    name: &str,
+    global: u32,
+    per_subscription: u32,
+    model: Option<&thala_domain::authorization::AgentModel>,
+) -> (ClaimFacts, Budget) {
     let mut facts = ClaimFactsBuilder::new(name).build();
     facts.authorization.max_concurrent_jobs_global = global;
     facts.authorization.max_concurrent_jobs_per_subscription = per_subscription;
+    if let Some(model) = model {
+        facts.authorization.allowed_agent_models = vec![model.clone()];
+    }
     let budget = Budget::new(
         BudgetId::from(format!("{name}-budget")),
         BudgetScope::Claim,
@@ -83,6 +96,17 @@ fn record(facts: &ClaimFacts, budget: &Budget, job: &str) -> DispatchRecord {
     dispatch_record(facts, budget, &format!("{}-{job}", facts.claim.id), 1)
 }
 
+fn record_with_model(
+    facts: &ClaimFacts,
+    budget: &Budget,
+    job: &str,
+    model: &thala_domain::authorization::AgentModel,
+) -> DispatchRecord {
+    let mut record = record(facts, budget, job);
+    record.job.agent_model = model.clone();
+    record
+}
+
 fn dispatch(conn: &Connection, record: &DispatchRecord) -> DispatchOutcome {
     dispatch_job(conn, record, WORKTREE_CAPACITY, 10).unwrap()
 }
@@ -104,26 +128,49 @@ fn slot_jobs(conn: &Connection) -> u32 {
 
 /// 三處判定：store 派工交易之外的兩處——`dispatch_capacity_within`（以同一 facts 的實際上限）與
 /// next_step 資源段（builder stage 是否推出 ReadyJob）。回傳 (within 允許, next_step 允許)。
-fn domain_sites(conn: &Connection, facts: &ClaimFacts) -> (bool, bool) {
+fn domain_sites(
+    conn: &Connection,
+    facts: &ClaimFacts,
+    model: &thala_domain::authorization::AgentModel,
+    limits: Option<&thala_domain::resource::ConcurrencyLimitRecord>,
+) -> (bool, bool) {
     // Core 推導用的同一載入路徑（含 runtime 的占用計數）。
-    let loaded =
+    let mut loaded =
         facts::load_claim_facts_with_runtime(conn, &facts.claim.id, "runtime", 10).unwrap();
+    if let Some(limits) = limits {
+        loaded.resources.concurrency_limits = Some(limits.clone());
+        if !limits.per_provider.is_empty() {
+            // Match daemon::apply_with_limits: the store cannot resolve pi profiles, but codex and
+            // claude provider occupancy comes directly from the store slot usage.
+            let usage = facts::load_slot_usage(conn).unwrap();
+            loaded.resources.running_jobs_per_provider = usage.pending_ready_per_provider;
+            for (provider, count) in usage.launched_per_provider {
+                let running = loaded
+                    .resources
+                    .running_jobs_per_provider
+                    .entry(provider)
+                    .or_default();
+                *running = running.saturating_add(count);
+            }
+        }
+    }
     let auth = loaded
         .latest_authorization
         .as_ref()
         .unwrap_or(&loaded.authorization);
+    let provider = thala_domain::measurement::provider_of(model, &[]);
     let (global, per_subscription, per_provider) =
         thala_domain::measurement::effective_concurrency_limit(
             &[auth],
             loaded.resources.concurrency_limits.as_ref(),
-            Some("codex"),
-            None,
+            Some(model.harness.as_str()),
+            provider,
         );
     let usage = facts::load_slot_usage(conn).unwrap();
     let within = thala_domain::measurement::dispatch_capacity_within(
         &usage,
-        Some("codex"),
-        None,
+        Some(model.harness.as_str()),
+        provider,
         true,
         global,
         per_subscription,
@@ -138,7 +185,8 @@ fn domain_sites(conn: &Connection, facts: &ClaimFacts) -> (bool, bool) {
     };
     let ready = step.actions().iter().any(|action| {
         matches!(action, NextAction::ReadyJob(ready)
-            if ready.stage == thala_domain::ids::StageId::from("build"))
+            if ready.stage == thala_domain::ids::StageId::from("build")
+                && ready.agent_model == *model)
     });
     let waiting = step
         .actions()
@@ -203,7 +251,8 @@ fn s12a_three_sites_agree_store_domain_next_step() {
                 DispatchOutcome::Dispatched
             );
         }
-        let (within, next_step) = domain_sites(&conn, &b);
+        let model = thala_testkit::builders::builder_model();
+        let (within, next_step) = domain_sites(&conn, &b, &model, None);
         let store = dispatch(&conn, &record(&b, &b_budget, "probe")) == DispatchOutcome::Dispatched;
         assert_eq!(
             (store, within, next_step),
@@ -213,6 +262,56 @@ fn s12a_three_sites_agree_store_domain_next_step() {
         let expected = a_jobs < a_global.min(b_global) && a_jobs < a_per_sub;
         assert_eq!(store, expected, "a_jobs={a_jobs} a_global={a_global}");
     }
+
+    // F-LIM2 per_provider：codex／claude 各一組，三處共用設定上限與同一批 provider 用量。
+    // pi 依 §14.6 的 provider/profile 偏差只驗 daemon 側，不納入 store/domain 這組比較。
+    let scenarios = [
+        (
+            thala_domain::authorization::AgentModel {
+                harness: "codex".into(),
+                model: "gpt-6-luna".into(),
+            },
+            thala_domain::trial::ProviderKind::OpenAi,
+        ),
+        (
+            thala_domain::authorization::AgentModel {
+                harness: "claude".into(),
+                model: "haiku".into(),
+            },
+            thala_domain::trial::ProviderKind::Anthropic,
+        ),
+    ];
+    let mut provider_outcomes = Vec::new();
+    for (model, provider) in scenarios {
+        let conn = open_in_memory().unwrap();
+        let (active, active_budget) = install_with_model(&conn, "lim2-provider-active", 9, 9, Some(&model));
+        let (candidate, candidate_budget) =
+            install_with_model(&conn, "lim2-provider-candidate", 9, 9, Some(&model));
+        assert_eq!(
+            dispatch(
+                &conn,
+                &record_with_model(&active, &active_budget, "active", &model)
+            ),
+            DispatchOutcome::Dispatched
+        );
+        let limits = thala_domain::resource::ConcurrencyLimitRecord {
+            global: 9,
+            default_per_subscription: 9,
+            per_subscription: BTreeMap::new(),
+            per_provider: BTreeMap::from([(provider, 1)]),
+        };
+        let (within, next_step) = domain_sites(&conn, &candidate, &model, Some(&limits));
+        let store = dispatch(
+            &conn,
+            &record_with_model(&candidate, &candidate_budget, "probe", &model),
+        ) == DispatchOutcome::Dispatched;
+        provider_outcomes.push((model.harness, store, within, next_step));
+    }
+    assert_eq!(
+        provider_outcomes,
+        vec![("codex".to_owned(), false, false, false), ("claude".to_owned(), false, false, false)],
+        "per_provider 上限滿額時 store、domain 與 next_step 應一致拒絕派工"
+    );
 }
 
 /// 決定性 PRNG（xorshift64*），避免為測試引入新依賴。

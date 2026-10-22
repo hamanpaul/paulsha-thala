@@ -1144,7 +1144,7 @@ fn observe_skill_line(
             record_claude_read_requests(&event, targets, claude_reads, cwd, unparsed_command);
             record_completed_claude_reads(&event, claude_reads, observed);
         }
-        HarnessKind::Agy | HarnessKind::Pi => return false,
+        HarnessKind::Agy | HarnessKind::Pi | HarnessKind::Copilot => return false,
     }
     true
 }
@@ -2453,6 +2453,8 @@ fn record_protocol_event(
                 }
             }
         }
+        // M5 骨架（WP1）：copilot 協定解析由 WP11 交付；在此之前不收任何協定事實（拒絕分支）。
+        HarnessKind::Copilot => {}
         HarnessKind::Agy => {
             if facts.generic_model.is_none() {
                 facts.generic_model =
@@ -2538,6 +2540,8 @@ fn observed_model_from_protocol(
             facts.claude_model.clone()?
         }
         HarnessKind::Agy => facts.generic_model.clone()?,
+        // M5 骨架（WP1）：copilot 實際 model 尚不可觀測 → None（C5 拒收；WP11 交付）。
+        HarnessKind::Copilot => return None,
         HarnessKind::Pi => {
             if identity_pointer != crate::agents::pi::PI_IDENTITY_POINTER
                 || !facts.pi_assistant_seen
@@ -2747,7 +2751,7 @@ fn structured_error_texts(harness: HarnessKind, event: &serde_json::Value) -> Ve
             .filter_map(json_value_as_error_text)
             .collect()
         }
-        HarnessKind::Agy => Vec::new(),
+        HarnessKind::Agy | HarnessKind::Copilot => Vec::new(),
         HarnessKind::Pi => pi_assistant_message_end(event)
             .filter(|message| {
                 message
@@ -2940,6 +2944,7 @@ fn harness_name(harness: HarnessKind) -> &'static str {
         HarnessKind::Claude => "claude",
         HarnessKind::Agy => "agy",
         HarnessKind::Pi => "pi",
+        HarnessKind::Copilot => "copilot",
     }
 }
 

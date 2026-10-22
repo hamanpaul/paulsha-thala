@@ -1346,6 +1346,7 @@ fn resolve_fake_harness_executables(
             thala_domain::agent::HarnessKind::Codex => "codex",
             thala_domain::agent::HarnessKind::Claude => "claude",
             thala_domain::agent::HarnessKind::Agy => "agy",
+            thala_domain::agent::HarnessKind::Copilot => "copilot",
         };
         environment.insert(
             table.executable_env.clone(),

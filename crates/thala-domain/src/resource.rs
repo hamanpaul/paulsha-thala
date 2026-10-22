@@ -111,6 +111,9 @@ pub struct FallbackTrace {
     pub api_budget_remaining: Option<Units>,
     pub api_estimate: Option<Units>,
     pub refusal: Option<String>,
+    /// M5 additive（§4.10）：tier 選模紀錄。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<crate::capability::TierSelectionTrace>,
 }
 
 pub fn decide_availability(obs: &SubscriptionAvailability) -> AvailabilityDecision {
@@ -141,6 +144,15 @@ pub struct ResourceFacts {
     pub workspace_capacity: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subscription_reservations: Vec<SubscriptionReservationRecord>,
+    /// M5 additive（§4.6）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concurrency_limits: Option<ConcurrencyLimitRecord>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub running_jobs_per_provider: BTreeMap<crate::trial::ProviderKind, u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capability_tiers: Option<crate::capability::CapabilityTierSetRecord>, // §4.10
+    #[serde(default)]
+    pub reviewer_tier_rule: crate::capability::ReviewerTierRuleKind, // §4.10；預設 Disabled（M4 相容）
 }
 
 /// Merges the newest weekly and five-hour observations into the current availability.
@@ -330,6 +342,7 @@ pub fn fallback_trace(
         api_budget_remaining: Some(resources.api_budget_remaining),
         api_estimate: Some(estimate),
         refusal: None,
+        tier: None,
     };
 
     for agent_model in order {
@@ -397,6 +410,18 @@ pub fn fallback_trace(
     }
 
     trace
+}
+
+/// daemon 設定的硬上限（C-1；r2：Q-B7 (b)、Q-E9）。實際上限＝min(本設定, 所有 active claim 授權的最小值)。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConcurrencyLimitRecord {
+    pub global: u32,                   // 暫定 3（Q-A10 (b)）
+    pub default_per_subscription: u32, // 暫定 3
+    #[serde(default)]
+    pub per_subscription: BTreeMap<String, u32>, // 鍵＝HarnessCommandTable.subscription
+    #[serde(default)]
+    pub per_provider: BTreeMap<crate::trial::ProviderKind, u32>, // 暫定 google_vertex 2、anthropic 3（S-08）
 }
 
 #[cfg(test)]

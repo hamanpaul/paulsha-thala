@@ -1482,6 +1482,7 @@ fn harness_name(harness: HarnessKind) -> &'static str {
         HarnessKind::Claude => "claude",
         HarnessKind::Agy => "agy",
         HarnessKind::Pi => "pi",
+        HarnessKind::Copilot => "copilot",
     }
 }
 
@@ -2176,6 +2177,7 @@ pub(crate) fn load_claim_facts_in_transaction(
         exited_process_trees: BTreeSet::new(),
         launch_pending_jobs: BTreeSet::new(),
         adopted_skill_list: None,
+        child_spawns: Vec::new(),
     })
 }
 
@@ -2717,6 +2719,10 @@ fn load_resources(
             .max_concurrent_jobs_global
             .saturating_sub(active_worktrees),
         subscription_reservations,
+        concurrency_limits: None,
+        running_jobs_per_provider: Default::default(),
+        capability_tiers: None,
+        reviewer_tier_rule: Default::default(),
     })
 }
 

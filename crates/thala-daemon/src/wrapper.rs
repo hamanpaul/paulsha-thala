@@ -174,6 +174,7 @@ pub fn run_wrapper(
                         HarnessKind::Claude => "claude",
                         HarnessKind::Agy => "agy",
                         HarnessKind::Pi => "pi",
+                        HarnessKind::Copilot => "copilot",
                     }
             });
             let Some(adapter) = crate::agents::adapter_for(harness, fake_harness, table) else {
@@ -1707,7 +1708,7 @@ fn adopt_mechanically_observed_skills(
             match harness {
                 HarnessKind::Codex => "codex",
                 HarnessKind::Claude => "claude",
-                HarnessKind::Agy | HarnessKind::Pi => "unreachable",
+                HarnessKind::Agy | HarnessKind::Pi | HarnessKind::Copilot => "unreachable",
             }
         );
     }

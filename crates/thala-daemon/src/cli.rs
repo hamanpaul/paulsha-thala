@@ -608,6 +608,8 @@ fn builtin_smoke_record(config: &DaemonConfig, claim: &str) -> Result<SubmitReco
             require_plan_review_on_risk: false,
             blocked_ask_after_secs: None,
             same_uid_opt_in: false,
+            measurement_freeze: None,
+            child_claim_allowance: None,
         },
         budget,
         workflow: WorkflowKind::SatisfyUntilDone,
@@ -1497,6 +1499,7 @@ fn refresh_local_agent_snapshots(
         HarnessKind::Claude => "claude",
         HarnessKind::Agy => "agy",
         HarnessKind::Pi => "pi",
+        HarnessKind::Copilot => "copilot",
     };
 
     let tables = config.harness_tables.clone();
@@ -1906,6 +1909,25 @@ fn doctor_kind_label(kind: DoctorKind) -> &'static str {
         DoctorKind::ApiBudgetExhausted => "API 預算耗盡",
         DoctorKind::StorageFault => "儲存故障",
         DoctorKind::ObjectImportRejected => "Git object 匯入遭拒",
+        DoctorKind::ShadowWriteFailed => "shadow 輸入寫入失敗",
+        DoctorKind::TierSetRejected => "tier 表遭拒",
+        DoctorKind::HarnessConfigWriteFailed => "harness 設定檔寫入失敗",
+        DoctorKind::BreakGlassRecorded => "break-glass 尚未登記 follow-up issue",
+        DoctorKind::StateWitnessMismatch => "state witness 不符",
+        DoctorKind::TrialSuspended => "試跑包絡暫停中",
+        DoctorKind::IsolationLeak => "隔離探針發現洩漏或殘留",
+        DoctorKind::UnexpectedEgress => "白名單外連線",
+        DoctorKind::ProbeResultRejected => "探針輸出不合 schema",
+        DoctorKind::MutationUnattested => "可變表有未經 store API 的寫入",
+        DoctorKind::TriggerSetDrift => "觸發器集合不符",
+        DoctorKind::WorktreeChangedBeforeHarvest => "harvest 前 worktree 被改",
+        DoctorKind::OpsReceiptMismatch => "已簽收的 ops 紀錄被改寫",
+        DoctorKind::FollowUpIssueUnverified => "follow-up issue 未通過讀回",
+        DoctorKind::ChildClaimRefused => "子 claim 無法建立或未完成",
+        DoctorKind::JudgmentProviderDegraded => "判斷提供者降級",
+        DoctorKind::ChildHoldPending => "子 claim hold 尚未結算",
+        DoctorKind::JudgmentProxyRefused => "判斷提供者代理拒絕連線",
+        DoctorKind::ShadowPayloadRefused => "shadow 外送內容遭拒",
     }
 }
 
@@ -2294,6 +2316,7 @@ mod wp3_drain_cli_entry_tests {
             api_budget_remaining: None,
             api_estimate: Some(Units(1)),
             refusal: None,
+            tier: None,
         };
         let lines = super::status_budget_lines(None, Some(&trace));
         let text = lines.join("\n");
@@ -2344,6 +2367,7 @@ mod wp3_drain_cli_entry_tests {
             api_budget_remaining: Some(Units(100)),
             api_estimate: Some(Units(50)),
             refusal: None,
+            tier: None,
         };
         let text = super::status_budget_lines(Some(&cost), Some(&trace)).join("\n");
         assert!(

@@ -494,6 +494,26 @@ pub enum DoctorKind {
     ApiBudgetExhausted,
     StorageFault,
     ObjectImportRejected,
+    // ---- M5 additive（規格 §4.9）----
+    ShadowWriteFailed,
+    TierSetRejected,
+    HarnessConfigWriteFailed,
+    BreakGlassRecorded,
+    StateWitnessMismatch,
+    TrialSuspended,
+    IsolationLeak,
+    UnexpectedEgress,
+    ProbeResultRejected,
+    MutationUnattested,
+    TriggerSetDrift,
+    WorktreeChangedBeforeHarvest,
+    OpsReceiptMismatch,
+    FollowUpIssueUnverified,
+    ChildClaimRefused,
+    JudgmentProviderDegraded,
+    ChildHoldPending,
+    JudgmentProxyRefused,
+    ShadowPayloadRefused,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -793,6 +813,7 @@ fn action_label(action: &NextAction) -> String {
         NextAction::Blocked { reason } => format!("目前受阻：{}", blocked_label(reason)),
         NextAction::AskMainAgent(question) => question_label(question),
         NextAction::GitOperation(intent) => git_intent_label(intent),
+        NextAction::CreateChildClaim(intent) => format!("建立子 claim {}", intent.child),
     }
 }
 
@@ -813,6 +834,7 @@ pub(crate) fn blocked_label(reason: &BlockedReason) -> String {
         BlockedReason::RequiredSkillInvalid { name } => format!("必要 skill {name} 無效"),
         BlockedReason::RequiredSkillMissing { name } => format!("缺少必要 skill {name}"),
         BlockedReason::NoLegalPath { .. } => "目前找不到合法的下一步".into(),
+        BlockedReason::ChildClaim { name, .. } => format!("子 claim {name} 無法建立或未完成"),
     }
 }
 
@@ -1283,4 +1305,17 @@ mod wp13_submit_claim_id_tests {
         }
         assert!(validate_submit(&record(&"a".repeat(129))).is_err());
     }
+}
+
+// ---- M5 提交位置（規格 §4.3；S-15；不改 SubmitRecord；WP1）----
+
+/// 提交位置：由 `thala submit` 的 --lane／--spec-input 帶入；store 在同一交易寫 claim_lanes、claim_spec_inputs。
+/// r4（m5-owner-13）：子 claim 只由 Core 經 NextAction::CreateChildClaim 建立；`deny_unknown_fields` 使帶 parent 的舊檔案被拒。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubmitPlacementRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane: Option<String>, // lane_id
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spec_inputs: Vec<ClaimId>, // A→B：已 done 的 coverage（research）claim
 }

@@ -552,6 +552,8 @@ fn authorization() -> Authorization {
         require_plan_review_on_risk: false,
         blocked_ask_after_secs: None,
         same_uid_opt_in: false,
+        measurement_freeze: None,
+        child_claim_allowance: None,
     }
 }
 
@@ -649,6 +651,10 @@ fn scaffold(claim: &str) -> ClaimFacts {
             running_jobs_per_subscription: BTreeMap::new(),
             workspace_capacity: 2,
             subscription_reservations: Vec::new(),
+            concurrency_limits: None,
+            running_jobs_per_provider: Default::default(),
+            capability_tiers: None,
+            reviewer_tier_rule: Default::default(),
         },
         blocked_deadline_passed: false,
         current_runtime_instance_id: RUNTIME_INSTANCE.to_owned(),
@@ -662,6 +668,7 @@ fn scaffold(claim: &str) -> ClaimFacts {
         exited_process_trees: BTreeSet::new(),
         launch_pending_jobs: BTreeSet::new(),
         adopted_skill_list: None,
+        child_spawns: Vec::new(),
     }
 }
 

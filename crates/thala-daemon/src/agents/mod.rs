@@ -99,6 +99,21 @@ pub struct HarnessCommandTable {
     pub dispatch_enabled: bool,
 }
 
+/// M5（規格 §4.12；S-31）出貨表 additive：job 設定檔。daemon 以 root 寫入 root 擁有、0444 的檔案，
+/// 置於租約 UID 無法替換的 root 擁有目錄，並以 env_pointer 指定的環境變數讓 harness 讀取；
+/// env_pointer 與檔內鍵名以 SP1 結論為準。內容不得含 secret、不得引用 host 設定。
+/// WP1 只交付型別；`HarnessCommandTable.config_files` 與寫入歸 WP10。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HarnessConfigFileRecord {
+    pub path: String, // 設定根目錄下相對路徑；禁止絕對路徑、".."
+    pub contents: String,
+    #[serde(default)]
+    pub env_pointer: Option<String>, // 指向設定根目錄的環境變數名（SP1）
+    #[serde(default)]
+    pub deployments: Vec<crate::config::DeploymentKind>, // 空＝所有部署；codex 只列 Container
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CommandOutcome {
@@ -265,6 +280,8 @@ fn known_free_command_argv(
     let expected: &[&str] = match (harness, kind) {
         (HarnessKind::Pi, HarnessCommandKind::Version) => &["--version"],
         (HarnessKind::Pi, _) => return false,
+        // M5 骨架（WP1）：copilot 的免費命令由 WP11 定稿；在此之前一律拒絕。
+        (HarnessKind::Copilot, _) => return false,
         (_, HarnessCommandKind::Version) => &["--version"],
         (HarnessKind::Codex, HarnessCommandKind::LoginStatus) => &["login", "status"],
         (HarnessKind::Claude, HarnessCommandKind::LoginStatus) => &["auth", "status"],
@@ -369,6 +386,8 @@ impl AgentPort for HarnessAdapter {
             HarnessKind::Claude => claude::discover(table, runner),
             HarnessKind::Agy => agy::discover(table, runner),
             HarnessKind::Pi => pi::discover(table, runner, api_profile, credential_home),
+            // M5 骨架（WP1）：copilot adapter 由 WP11 交付；在此之前回報未探索。
+            HarnessKind::Copilot => crate::discovery::empty_discovery(HarnessKind::Copilot),
         }
     }
 
@@ -382,6 +401,10 @@ impl AgentPort for HarnessAdapter {
             HarnessKind::Claude => claude::launch_argv(launch, prompt_file),
             HarnessKind::Agy => agy::launch_argv(launch, prompt_file),
             HarnessKind::Pi => pi::launch_argv(launch, prompt_file),
+            // M5 骨架（WP1）：copilot launch 由 WP11 交付；在此之前拒絕。
+            HarnessKind::Copilot => Err(AgentError::UnsupportedOption(
+                "copilot harness adapter is not implemented".into(),
+            )),
         }
     }
 
@@ -419,6 +442,15 @@ impl AgentPort for HarnessAdapter {
                 stderr_path,
                 payload_path,
             ),
+            // M5 骨架（WP1）：copilot 收取由 WP11 交付；在此之前不觀測任何事實（model 不可觀測 → C5 拒收）。
+            HarnessKind::Copilot => CollectedFacts {
+                observed_agent_model: None,
+                payload: None,
+                failure_markers: BTreeSet::new(),
+                used_skills: Vec::new(),
+                skill_usage_reported: false,
+                rate_limit_retry_after_secs: None,
+            },
         };
         collected
     }

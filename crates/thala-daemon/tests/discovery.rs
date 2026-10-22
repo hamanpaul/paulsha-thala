@@ -281,6 +281,7 @@ fn s11_12_pi_discover_six_fields_no_network_from_disposable_cached_home() {
         unit_kind: BudgetUnitKind::KiloTokens,
         reserve_units_per_job: Units(10),
         budget_version: 1,
+        provider_env: Default::default(),
     }];
     let scenario = runtime
         .write_scenario(&json!({
@@ -398,6 +399,7 @@ fn start_formal_pi_discovery(key: Option<&[u8]>, base_url: &str) -> PiDiscoveryF
         unit_kind: BudgetUnitKind::KiloTokens,
         reserve_units_per_job: Units(10),
         budget_version: 1,
+        provider_env: Default::default(),
     };
     let mut config = common::daemon_config(&runtime).unwrap();
     config.tick_interval_ms = 10;
@@ -708,6 +710,9 @@ fn s8_1_each_free_command_uses_ten_seconds_and_timeout_results_stay_unknown() {
             table.commands.values().cloned().collect::<BTreeSet<_>>()
         );
         match table.harness {
+            HarnessKind::Copilot => {
+                unreachable!("copilot 出貨表由 WP11 交付；M5 骨架尚無此 harness")
+            }
             HarnessKind::Pi => {
                 assert_eq!(record.version.as_deref(), Some("fake-cli 1.0"));
                 assert_eq!(record.login, LoginState::Unknown);
@@ -1030,6 +1035,9 @@ fn s8_2_dispatch_launch_argv_excludes_prompt_content_and_prompt_path() {
             .to_string_lossy()
             .into_owned();
         let expected = match table.harness {
+            HarnessKind::Copilot => {
+                unreachable!("copilot 出貨表由 WP11 交付；M5 骨架尚無此 harness")
+            }
             HarnessKind::Pi => vec!["--model", model, "--prompt-file", prompt_file.as_str()],
             HarnessKind::Codex => vec![
                 "exec",
@@ -1209,6 +1217,9 @@ fn s11_12_discover_reports_six_fields_per_harness() {
         assert!(!record.quota_readable);
         assert!(record.signals.contains(&DiscoverySignalKind::CliVersion));
         match record.harness {
+            HarnessKind::Copilot => {
+                unreachable!("copilot 出貨表由 WP11 交付；M5 骨架尚無此 harness")
+            }
             HarnessKind::Pi => {
                 assert_eq!(record.login, LoginState::Unknown);
                 assert!(record.available_models.is_empty());
@@ -2339,6 +2350,7 @@ fn write_discovery_snapshot(
 
 fn harness_name(harness: HarnessKind) -> &'static str {
     match harness {
+        HarnessKind::Copilot => "copilot",
         HarnessKind::Pi => "pi",
         HarnessKind::Codex => "codex",
         HarnessKind::Claude => "claude",
@@ -2350,6 +2362,9 @@ fn harness_name(harness: HarnessKind) -> &'static str {
 fn e4_shipped_codex_and_claude_declare_materialized_skills_and_permission_flags() {
     for table in harness_tables().unwrap() {
         match table.harness {
+            HarnessKind::Copilot => {
+                unreachable!("copilot 出貨表由 WP11 交付；M5 骨架尚無此 harness")
+            }
             HarnessKind::Pi => {
                 assert_eq!(table.skill_support, SkillSupport::Unknown);
                 assert!(!table.dispatch_enabled);

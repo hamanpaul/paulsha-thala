@@ -27,6 +27,7 @@ pub enum HarnessKind {
     Claude,
     Agy,
     Pi,
+    Copilot, // M5 additive（m5-owner-3）
 }
 
 impl HarnessKind {
@@ -36,6 +37,7 @@ impl HarnessKind {
             Self::Claude => "claude",
             Self::Agy => "agy",
             Self::Pi => "pi",
+            Self::Copilot => "copilot",
         }
     }
 }
@@ -72,6 +74,7 @@ pub enum ApiEndpointKind {
     LiteLlm,
     /// Anthropic Messages API（pi 的 `--provider anthropic`；m4-wp14-vendor-rulings）。
     Anthropic,
+    GoogleVertex, // M5 additive（m5-owner-3：pi 跑 gemini-4-argon）
 }
 
 /// pi 的 API profile；不含任何 secret。`key_file` 是憑證來源目錄下的相對路徑。
@@ -86,6 +89,43 @@ pub struct ApiProfileRecord {
     pub unit_kind: BudgetUnitKind,
     pub reserve_units_per_job: Units,
     pub budget_version: u32,
+    /// M5 additive：非 secret 的 provider 環境變數（project、location 等）；鍵必須在 provider_env_allowed(endpoint) 內，
+    /// 白名單內容以 SP2 結論為準；值不得含換行。key 一律走 key_file。
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub provider_env: std::collections::BTreeMap<String, String>,
+}
+
+/// pi 的 --provider 值；None＝此端點 pi 不支援（設定載入拒絕）。
+/// GoogleVertex 的實際字串以 SP2 對 pi 1.3.0 離線套件的結論為準（不寫死）：SP2 定稿前回 None（fail-closed）。
+pub fn pi_provider_flag(endpoint: ApiEndpointKind) -> Option<&'static str> {
+    match endpoint {
+        ApiEndpointKind::Anthropic => Some("anthropic"),
+        ApiEndpointKind::AzureOpenAi | ApiEndpointKind::LiteLlm | ApiEndpointKind::GoogleVertex => {
+            None
+        }
+    }
+}
+
+/// provider_env 的鍵白名單；內容以 SP2 結論為準，定稿前一律為空（任何 provider_env 鍵皆拒絕）。
+pub fn provider_env_allowed(endpoint: ApiEndpointKind) -> &'static [&'static str] {
+    match endpoint {
+        ApiEndpointKind::AzureOpenAi
+        | ApiEndpointKind::LiteLlm
+        | ApiEndpointKind::Anthropic
+        | ApiEndpointKind::GoogleVertex => &[],
+    }
+}
+
+/// 依選定 model 找唯一 profile；同一 model 出現在兩個以上 profile → None（設定載入時即拒絕）。
+pub fn api_profile_for_model<'a>(
+    profiles: &'a [ApiProfileRecord],
+    model: &str,
+) -> Option<&'a ApiProfileRecord> {
+    let mut matching = profiles
+        .iter()
+        .filter(|profile| profile.models.iter().any(|candidate| candidate == model));
+    let first = matching.next()?;
+    matching.next().is_none().then_some(first)
 }
 
 /// pi 的登入狀態純判定；不讀 key 內容、不連網。
@@ -919,4 +959,92 @@ pub fn cancel_targets(
         .collect::<Vec<_>>();
     targets.sort();
     targets
+}
+
+#[cfg(test)]
+mod m5_agent_tests {
+    use super::*;
+
+    fn profile(name: &str, endpoint: ApiEndpointKind, models: &[&str]) -> ApiProfileRecord {
+        ApiProfileRecord {
+            profile: name.into(),
+            endpoint,
+            base_url: "https://example.invalid".into(),
+            models: models.iter().map(|model| (*model).to_owned()).collect(),
+            key_file: format!("pi/{name}"),
+            unit_kind: BudgetUnitKind::KiloTokens,
+            reserve_units_per_job: Units(10),
+            budget_version: 1,
+            provider_env: std::collections::BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn m5_copilot_and_vertex_variants_serialize_snake_case() {
+        assert_eq!(
+            serde_json::to_value(HarnessKind::Copilot).unwrap(),
+            "copilot"
+        );
+        assert_eq!(
+            serde_json::to_value(ApiEndpointKind::GoogleVertex).unwrap(),
+            "google_vertex"
+        );
+        assert_eq!(HarnessKind::Copilot.as_str(), "copilot");
+    }
+
+    #[test]
+    fn m5_provider_env_is_additive_and_digest_neutral() {
+        let record = profile("vertex", ApiEndpointKind::Anthropic, &["m"]);
+        let json = serde_json::to_value(&record).unwrap();
+        assert!(
+            json.get("provider_env").is_none(),
+            "空 provider_env 不序列化"
+        );
+        assert_eq!(
+            serde_json::from_value::<ApiProfileRecord>(json).unwrap(),
+            record
+        );
+    }
+
+    #[test]
+    fn m5_pi_provider_flag_and_env_allowlist_fail_closed_until_sp2() {
+        assert_eq!(
+            pi_provider_flag(ApiEndpointKind::Anthropic),
+            Some("anthropic")
+        );
+        assert_eq!(pi_provider_flag(ApiEndpointKind::AzureOpenAi), None);
+        assert_eq!(pi_provider_flag(ApiEndpointKind::LiteLlm), None);
+        assert_eq!(
+            pi_provider_flag(ApiEndpointKind::GoogleVertex),
+            None,
+            "SP2 定稿前不寫死"
+        );
+        for endpoint in [
+            ApiEndpointKind::AzureOpenAi,
+            ApiEndpointKind::LiteLlm,
+            ApiEndpointKind::Anthropic,
+            ApiEndpointKind::GoogleVertex,
+        ] {
+            assert!(provider_env_allowed(endpoint).is_empty());
+        }
+    }
+
+    #[test]
+    fn m5_api_profile_for_model_requires_unique_profile() {
+        let profiles = vec![
+            profile("vertex", ApiEndpointKind::GoogleVertex, &["gemini-4-argon"]),
+            profile(
+                "anthropic",
+                ApiEndpointKind::Anthropic,
+                &["claude-haiku-5-5", "shared"],
+            ),
+            profile("other", ApiEndpointKind::Anthropic, &["shared"]),
+        ];
+        assert_eq!(
+            api_profile_for_model(&profiles, "gemini-4-argon").map(|p| p.profile.as_str()),
+            Some("vertex")
+        );
+        assert_eq!(api_profile_for_model(&profiles, "shared"), None);
+        assert_eq!(api_profile_for_model(&profiles, "missing"), None);
+    }
 }

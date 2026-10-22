@@ -1589,6 +1589,7 @@ fn x8_c6_gate_and_claude_review_complete_during_forge_backoff_without_monitor() 
                         thala_domain::agent::HarnessKind::Claude => "claude",
                         thala_domain::agent::HarnessKind::Agy => "agy",
                         thala_domain::agent::HarnessKind::Pi => "pi",
+                        thala_domain::agent::HarnessKind::Copilot => "copilot",
                     }
                     .into(),
                     model: model.clone(),

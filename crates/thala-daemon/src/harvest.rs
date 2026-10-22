@@ -2448,7 +2448,7 @@ mod tests {
     use thala_domain::authorization::AgentModel;
     use thala_domain::candidate::CandidateOrigin;
     use thala_domain::evidence::{EvidenceProducer, EvidenceSubject, EvidenceVerdict, Provenance};
-    use thala_domain::evidence::{FindingDisposition, QualityCaptureKind, QualityMissingReason};
+    use thala_domain::evidence::{QualityCaptureKind, QualityMissingReason};
     use thala_domain::ids::ReservationId;
     use thala_domain::ids::{CandidateId, ClaimId, JobId, StageId};
     use thala_domain::job::JobRef;
@@ -4508,7 +4508,7 @@ mod tests {
     fn reviewer_scenario(
         claim_id: &str,
         payload: serde_json::Value,
-    ) -> (Job, LaunchRecord, JobResult, Evidence) {
+    ) -> (Job, LaunchRecord, JobResult) {
         let claim = ClaimId::from(claim_id);
         let job_ref = JobRef {
             job: JobId::from("job-rq-scenario"),
@@ -4587,52 +4587,92 @@ mod tests {
             "terminal_exit": 0
         }))
         .expect("valid result");
-        let evidence = Evidence {
-            id: EvidenceId::from("e-rq-scenario"),
-            claim: claim.clone(),
-            subject: EvidenceSubject::CandidatePair {
-                left: CandidateId::from("candidate-a"),
-                right: CandidateId::from("candidate-b"),
-            },
-            producer: EvidenceProducer::Reviewer { round: 1 },
-            criteria: BTreeSet::new(),
-            required_surfaces: BTreeMap::new(),
-            verdict: EvidenceVerdict::Fail {
-                findings: vec![Finding {
-                    id: "review-finding".into(),
-                    disposition: FindingDisposition::Repair,
-                }],
-            },
-            origin: job_ref,
-            provenance: Provenance {
-                agent_model: model,
-                persona: Persona::Reviewer,
-                workflow_kind: WorkflowKind::SatisfyUntilDone,
-                candidate_origin: None,
-            },
-            freshness: None,
-            accepted: true,
-        };
-        (job, launch, result, evidence)
+        (job, launch, result)
+    }
+
+    /// Build a valid reviewer evidence source for the quality fixtures. The candidate origin points
+    /// at a builder job which is intentionally absent from `facts.jobs`, so its quality builder is
+    /// correctly unresolved (`None`).
+    fn reviewer_facts(job: &mut Job, launch: &mut LaunchRecord) -> thala_domain::facts::ClaimFacts {
+        use thala_domain::plan::StageOutput;
+        use thala_testkit::builders::ClaimFactsBuilder;
+
+        let mut facts = ClaimFactsBuilder::development_m3()
+            .accepted_candidate("tree-rq", "T0")
+            .build();
+        let candidate = facts
+            .candidates
+            .first()
+            .expect("reviewer fixture has a candidate")
+            .id
+            .clone();
+        let stage = facts
+            .plan
+            .as_ref()
+            .and_then(|plan| {
+                plan.stages.iter().find(|stage| {
+                    stage.persona == Persona::Reviewer
+                        && stage.outputs.contains(&StageOutput::Review)
+                })
+            })
+            .expect("development fixture has a reviewer stage")
+            .clone();
+
+        job.claim = facts.claim.id.clone();
+        job.input.candidate_input = Some(candidate);
+        job.stage = stage.id.clone();
+        job.stage_contract_digest = stage.contract_digest();
+        launch.claim = job.claim.clone();
+        launch.stage = job.stage.clone();
+        launch.stage_contract_digest = job.stage_contract_digest;
+        launch.input_manifest_digest = Digest::of(&job.input);
+        facts.jobs.clear();
+        facts
     }
 
     #[test]
-    fn r23_findings_without_quality_keeps_verdict_and_records_missing_absent() {
-        // 共同：payload 有 findings 但無 quality → verdict 與 M4 同（findings 驅動、非 quality），
-        // 且 harvest 寫入 review_quality 列 capture=missing, reason=absent。
-        let (job, launch, result, evidence) = reviewer_scenario(
+    fn r23_missing_quality_keeps_verdict_unchanged() {
+        // 共同（F-RQ1）：相同 findings 分別搭配有 quality 與無 quality 的 payload；兩者皆經
+        // 真實 build_evidence 推導 verdict，避免用手工預設的 verdict 形成同義反覆斷言。
+        let (mut job, mut launch, result_without_quality) = reviewer_scenario(
             "claim-r23",
             serde_json::json!({
-                "verdict": "pass",
                 "findings": [{"id": "finding-1", "disposition": "repair"}]
             }),
         );
+        let facts = reviewer_facts(&mut job, &mut launch);
+        let mut result_with_quality = result_without_quality.clone();
+        let JobOutcome::Completed { payload } = &mut result_with_quality.outcome else {
+            panic!("reviewer scenario completes with a payload");
+        };
+        payload["quality"] = serde_json::json!({
+            "correctness": 5,
+            "maintainability": 4,
+            "scope_discipline": 3,
+            "test_change_quality": 2
+        });
+
+        let evidence_without_quality =
+            build_evidence(&facts, &job, &launch, &result_without_quality)
+                .expect("findings produce reviewer evidence without quality");
+        let evidence_with_quality = build_evidence(&facts, &job, &launch, &result_with_quality)
+            .expect("findings produce reviewer evidence with quality");
+        assert_eq!(
+            evidence_without_quality.verdict, evidence_with_quality.verdict,
+            "quality must not change the findings-derived verdict"
+        );
+        assert!(matches!(
+            &evidence_without_quality.verdict,
+            EvidenceVerdict::Fail { findings }
+                if findings.len() == 1 && findings[0].id == "finding-1"
+        ));
+
         let record = build_reviewer_quality_record(
-            &[],
+            &facts.jobs,
             &job,
             &launch,
-            &result,
-            &evidence,
+            &result_without_quality,
+            &evidence_without_quality,
             "m5-review-quality-r1",
         )
         .expect("harvest records a review_quality row even without quality");
@@ -4644,9 +4684,28 @@ mod tests {
         );
         assert_eq!(record.builder, None);
         assert_eq!(record.prompt_revision, "m5-review-quality-r1");
-        // 共同：quality 解析不改變 verdict；evidence 仍是 findings 驅動的 Fail。
-        assert!(
-            matches!(evidence.verdict, EvidenceVerdict::Fail { ref findings } if findings.len() == 1)
+
+        // 沒有 findings 的 payload 仍產生 Pass evidence；quality 缺漏不讓 harvest 回傳 None。
+        let (mut pass_job, mut pass_launch, pass_result) =
+            reviewer_scenario("claim-r23-pass", serde_json::json!({ "findings": [] }));
+        let pass_facts = reviewer_facts(&mut pass_job, &mut pass_launch);
+        let pass_evidence = build_evidence(&pass_facts, &pass_job, &pass_launch, &pass_result)
+            .expect("reviewer payload without findings still produces evidence");
+        assert_eq!(pass_evidence.verdict, EvidenceVerdict::Pass);
+        let pass_record = build_reviewer_quality_record(
+            &pass_facts.jobs,
+            &pass_job,
+            &pass_launch,
+            &pass_result,
+            &pass_evidence,
+            "m5-review-quality-r1",
+        )
+        .expect("missing quality does not make harvest omit its quality record");
+        assert_eq!(
+            pass_record.capture,
+            QualityCaptureKind::Missing {
+                reason: QualityMissingReason::Absent
+            }
         );
     }
 
@@ -4658,6 +4717,7 @@ mod tests {
             (
                 "malformed-non-integer",
                 serde_json::json!({
+                    "findings": [],
                     "quality": {"correctness": "high", "maintainability": 2, "scope_discipline": 3, "test_change_quality": 1}
                 }),
                 true,
@@ -4665,6 +4725,7 @@ mod tests {
             (
                 "out-of-range",
                 serde_json::json!({
+                    "findings": [],
                     "quality": {"correctness": 6, "maintainability": 2, "scope_discipline": 3, "test_change_quality": 1}
                 }),
                 true,
@@ -4672,6 +4733,7 @@ mod tests {
             (
                 "incomplete-three-dims",
                 serde_json::json!({
+                    "findings": [],
                     "quality": {"correctness": 5, "maintainability": 4, "scope_discipline": 3}
                 }),
                 true,
@@ -4680,16 +4742,20 @@ mod tests {
             (
                 "reported-four-dims",
                 serde_json::json!({
+                    "findings": [],
                     "quality": {"correctness": 5, "maintainability": 4, "scope_discipline": 3, "test_change_quality": 1}
                 }),
                 false,
             ),
         ];
         for (name, payload, is_missing) in cases {
-            let (job, launch, result, evidence) =
+            let (mut job, mut launch, result) =
                 reviewer_scenario(&format!("claim-{name}"), payload.clone());
+            let facts = reviewer_facts(&mut job, &mut launch);
+            let evidence = build_evidence(&facts, &job, &launch, &result)
+                .unwrap_or_else(|| panic!("{name}: reviewer evidence must not fail"));
             let record = build_reviewer_quality_record(
-                &[],
+                &facts.jobs,
                 &job,
                 &launch,
                 &result,

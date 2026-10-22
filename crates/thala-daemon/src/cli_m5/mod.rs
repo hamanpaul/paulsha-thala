@@ -10,6 +10,7 @@ use crate::cli::CliError;
 use crate::config::DaemonConfig;
 
 mod trial;
+mod trial_freeze;
 
 /// stub 子命令的回覆文字（與 `cli_m4::NOT_IMPLEMENTED` 相同）。
 pub(crate) const NOT_IMPLEMENTED: &str = "尚未實作";

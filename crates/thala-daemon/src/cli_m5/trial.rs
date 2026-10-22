@@ -247,8 +247,8 @@ fn preflight(_config: &DaemonConfig, _format: Option<&str>) -> Result<String, Cl
     Err(not_implemented())
 }
 
-fn freeze_install(_config: &DaemonConfig, _file: &Path) -> Result<String, CliError> {
-    Err(not_implemented())
+fn freeze_install(config: &DaemonConfig, file: &Path) -> Result<String, CliError> {
+    super::trial_freeze::install(config, file)
 }
 
 fn freeze_status(_config: &DaemonConfig) -> Result<String, CliError> {

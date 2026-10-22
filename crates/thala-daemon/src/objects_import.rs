@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::fs::{self, File};
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -480,13 +480,36 @@ fn publish_quarantine_packs(quarantine: &Path, shared: &Path) -> io::Result<()> 
                 fs::set_permissions(&from, fs::Permissions::from_mode(0o444))?;
             }
             fs::rename(&from, &to)?;
-            let file = File::open(&to)?;
-            file.sync_all()?;
+            sync_published_file(&to)?;
         }
     }
-    let directory = File::open(&destination)?;
-    directory.sync_all()?;
+    sync_published_directory(&destination)?;
     Ok(())
+}
+
+/// fsync a published pack file. Unix opens the (0o444) file read-only; on Windows
+/// `FlushFileBuffers` needs write access, so the handle must be opened for writing there.
+fn sync_published_file(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    let file = fs::File::open(path)?;
+    #[cfg(not(unix))]
+    let file = fs::OpenOptions::new().write(true).open(path)?;
+    file.sync_all()
+}
+
+/// fsync the destination directory so the renames are durable. Windows cannot open a directory
+/// through `File::open` (it needs `FILE_FLAG_BACKUP_SEMANTICS`, so the call fails with
+/// "Access is denied") and has no directory fsync; NTFS journals the renames itself.
+fn sync_published_directory(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        fs::File::open(path)?.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
 }
 
 fn attempt_key(job: &JobRef) -> String {
@@ -888,6 +911,9 @@ mod tests {
         assert!(no_tmp_pack(&shared));
     }
 
+    // FIFO (mkfifo) exists only on Unix; the attempt-directory import is a UID-separated Linux
+    // container mechanism (docs/m4-spec.md §8.5, F-ISO17 platform "Linux root、容器").
+    #[cfg(unix)]
     #[test]
     fn s11_6_import_fifo_bounded_by_timeout_and_rejected() {
         let directory = tempfile::tempdir().unwrap();
@@ -1102,6 +1128,14 @@ mod tests {
                         use std::os::unix::fs::PermissionsExt;
                         let mut permissions = fs::metadata(object.path()).unwrap().permissions();
                         permissions.set_mode(0o644);
+                        fs::set_permissions(object.path(), permissions).unwrap();
+                    }
+                    // Git writes loose objects read-only; Windows refuses to overwrite them.
+                    #[cfg(windows)]
+                    {
+                        let mut permissions = fs::metadata(object.path()).unwrap().permissions();
+                        #[allow(clippy::permissions_set_readonly_false)]
+                        permissions.set_readonly(false);
                         fs::set_permissions(object.path(), permissions).unwrap();
                     }
                     fs::write(object.path(), b"not-a-git-object").unwrap();

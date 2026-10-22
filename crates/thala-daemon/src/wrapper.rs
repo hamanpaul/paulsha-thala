@@ -2016,6 +2016,11 @@ mod launch_validation_tests {
         assert!(wrapper_invocation_valid(1, "nonce-1", launch, &full));
     }
 
+    // The whitelist under test is the UID-separated container job environment (HOME, USER=uid,
+    // /opt/rust/rustup...; docs/m4-spec.md §3.6 / §8.1, container deployment is Linux only). On
+    // Windows `validate_launch_environment` rightly rejects HOME as a reserved key, which is
+    // asserted by exit_fidelity.rs windows_s11_6_case_insensitive_reserved_environment_overrides_are_config_invalid.
+    #[cfg(target_os = "linux")]
     #[test]
     fn s11_6_job_env_is_whitelist_only() {
         use std::collections::BTreeSet;

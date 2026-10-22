@@ -3694,6 +3694,20 @@ CREATE TEMP TRIGGER IF NOT EXISTS <t>_mutation_attest_delete AFTER DELETE ON mai
 
 合計 43＋32＋15＋8＋2＋1＋1＋8＋1＋1＋1＋1＋1＋1＝116（r5：42＋…＝115；Record、Kind、View、Verdict、Condition、Key、Error、Reason、Trace、Receipt、Intent、Port、Outcome、Ref；r4：39＋31＋15＋8＋2＋1＋1＋3＋1＋1＋1＋1＝104）。機械核對方式：抽取本稿所有 fenced code block 的 `pub struct|enum|trait`（r6：132 處、131 個不重複名稱；r5：130 處、129 個不重複名稱；r4：118 處、117 個；`Authorization` 在 §4.2 與 §4.3a 各重述一次），扣除已在 `EXACT_WHITELIST` 的重述型別（r6：15 個＝r3 的 9 個＋r4 的 `ClaimFacts`、`NextAction`、`BlockedReason`、`Producer`＋r5 的 `LedgerKind`＋r6 的 `ForgeFetchRecord`；r5：14 個），餘 116 個（r5：115；r4：104）逐一套 `check_rust_name` 規則（黑名單整名比對 → 後綴白名單且長於後綴）；另以 `grep -rE 'pub (struct|enum|trait) <名>'` 確認 crates 內無同名型別。r2 新增名稱的散文不含 `BLACKLIST` 詞（ASCII 詞邊界比對；`Worktree…` 等複合詞不構成詞邊界）。r3 新增 3 名以同一規則比對：皆以白名單後綴（`Kind`／`Record`）結尾且長於後綴、非黑名單整名；r3 全文以 `BLACKLIST` 的 ASCII 詞邊界比對，命中數與 r2 相同（新增文字 0 命中）。**r4**：新增 12 名以同一規則機械比對（`naming.rs:499 SUFFIX_WHITELIST`、`:877 BLACKLIST` 於 `e5a90d9` 讀出）：皆以白名單後綴（`Record`／`Kind`／`View`／`Verdict`／`Reason`／`Intent`／`Port`）結尾且長於後綴、非黑名單整名、不在 `naming.rs` 任何清單；`grep -rE 'pub (struct|enum|trait) <名>' crates` 皆 0 筆。r4 刻意避開黑名單詞：授權許可的型別名用 `Allowance`、來源變體用 `ParentAllowance`（不用含黑名單整詞的名稱），散文以「政策」「提案」表述計畫用語；r4 散文的黑名單詞比對結果見 §0.10 末段。
 
+### 4.15a 實作期契約追補（2026-10-23，編排者裁決；細節見各包 spec gap 紀錄）
+
+既有型別 additive 欄位（不新增型別）：`EgressSampleRecord.uid: Option<u32>`（0006 `egress_samples.uid` 可空欄）、`SlotUsage.pending_ready_per_provider`／`launched_per_provider: BTreeMap<ProviderKind, u32>`、`DaemonConfig.concurrency_limits: Option<ConcurrencyLimitRecord>`、`RuntimeStatusView` 並行度欄、`HarvestRecord` quality 欄；store 派工入口加 `configured_limits: Option<&ConcurrencyLimitRecord>` 參數（§8.2 第 3 點三處同一輸入）。
+
+新型別（copilot「owner 本月停用」等不可用原因；WP11 用，m5-contract-plus2 交付）：
+
+```rust
+// thala-domain agent.rs
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnavailableReasonKind { OwnerDisabled, NotInstalled, LoginRequired, Other }
+// DiscoveryRecord 加：#[serde(default, skip_serializing_if = "Option::is_none")] pub unavailable_reason: Option<UnavailableReasonKind>
+```
+
 ### 4.16 定稿清單
 
 **新 pub 型別（116 個：thala-domain 114、thala-daemon 2；r5 +11、r6 +1 皆在 thala-domain；WP1 交付，`JudgmentProviderPort` 由 WP14 交付；`EXACT_WHITELIST` 由規格抽取重生）**：

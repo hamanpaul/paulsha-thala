@@ -25,6 +25,7 @@ pub mod merge;
 pub mod monitor;
 pub mod objects_import;
 pub mod platform;
+mod probe_wire;
 pub mod rediscover;
 pub mod release;
 pub mod release_seed;

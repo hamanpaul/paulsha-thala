@@ -716,8 +716,22 @@ mod linux {
 
         static ENVIRONMENT_LOCK: Mutex<()> = Mutex::new(());
 
+        /// `spawn_daemon_at` copies PATH, LANG and the THALA_*_BIN variables from the process
+        /// environment, and `thala_init_forwards_only_nonempty_harness_executable_environment`
+        /// replaces them process-wide (PATH=/test/bin). A fixture daemon spawned meanwhile by a
+        /// concurrent test loses `setsid`, `wc` and `rm` from its PATH. Every test that can spawn
+        /// a daemon therefore holds this lock until its daemons and supervisor are gone. A test
+        /// that panicked while holding it only poisons the lock; the environment itself is
+        /// restored by that test's drop guard, so the next test proceeds.
+        fn environment_lock() -> std::sync::MutexGuard<'static, ()> {
+            ENVIRONMENT_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+
         #[test]
         fn s17c_1_thala_init_backoff_then_unhealthy_stops_restart() {
+            let _environment_lock = environment_lock();
             let run_dir = temp_dir("init-backoff");
             let health = HealthState {
                 runtime_instance_id: "ci-test-instance".to_owned(),
@@ -847,6 +861,7 @@ mod linux {
 
         #[test]
         fn s17c_1_sighup_resets_unhealthy_and_keeps_jobs() {
+            let _environment_lock = environment_lock();
             let run_dir = temp_dir("init-unhealthy-reload");
             let job_pid_file = run_dir.join("setsid-job.pid");
             let daemon_path = fixture_daemon(&run_dir, "fake-daemon-sighup-restarts.sh");
@@ -919,6 +934,7 @@ mod linux {
 
         #[test]
         fn s17c_1_supervisor_forwarded_term_keeps_detached_job_alive() {
+            let _environment_lock = environment_lock();
             let run_dir = temp_dir("init-term-jobs");
             let ready_path = run_dir.join("daemon-ready");
             let job_pid_path = run_dir.join("setsid-job.pid");
@@ -981,6 +997,7 @@ mod linux {
 
         #[test]
         fn s17c_1_two_sigterm_during_reload_exit_without_waiting_for_daemon() {
+            let _environment_lock = environment_lock();
             let run_dir = temp_dir("init-reload-double-term");
             let ready_path = run_dir.join("daemon-ready");
             let daemon_path = fixture_daemon(&run_dir, "fake-daemon-reload-term.sh");
@@ -1058,6 +1075,7 @@ mod linux {
 
         #[test]
         fn s17c_1_first_sigterm_during_reload_finishes_gracefully() {
+            let _environment_lock = environment_lock();
             let run_dir = temp_dir("init-reload-term");
             let ready_path = run_dir.join("daemon-ready");
             let daemon_path = fixture_daemon(&run_dir, "fake-daemon-reload-term.sh");
@@ -1103,7 +1121,7 @@ mod linux {
 
         #[test]
         fn thala_init_forwards_only_nonempty_harness_executable_environment() {
-            let _environment_lock = ENVIRONMENT_LOCK.lock().unwrap();
+            let _environment_lock = environment_lock();
             let names = [
                 "PATH",
                 "LANG",

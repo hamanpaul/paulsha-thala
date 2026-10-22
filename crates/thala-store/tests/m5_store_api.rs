@@ -1191,10 +1191,7 @@ fn m5_mut8_attest_helper_covers_every_writable_open_path() {
                 let rest = rest
                     .trim_start_matches("\npub fn ")
                     .trim_start_matches("\nfn ");
-                rest.split(|c: char| c == '(' || c == '<')
-                    .next()
-                    .unwrap()
-                    .to_owned()
+                rest.split(['(', '<']).next().unwrap().to_owned()
             })
             .unwrap();
         functions.push(function);

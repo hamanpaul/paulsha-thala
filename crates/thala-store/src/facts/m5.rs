@@ -40,6 +40,27 @@ use thala_domain::trial::{
 
 use crate::connection::StoreError;
 
+/// 單一授權：版本號與內容（`latest_authorization` 的回傳形狀，§4.13 同步清單 7）。
+type AuthorizedVersion = (u32, thala_domain::authorization::Authorization);
+
+/// lane 列形狀：`lane_row` 解構、`lane_from_row` 消费的欄位元組（§4.13 同步清單 7）。
+type LaneFields = (
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    String,
+    (i64, i64),
+    Option<i64>,
+);
+
+/// 單一場 suspend 區段：`(span_id, cause, started_unix, ended_unix)`（§4.5）。
+type SuspensionSpan = (String, SuspensionCauseKind, u64, Option<u64>);
+
+/// 單一 repo 內每張根 claim 的 job 區段集合（`load_parallel_windows` 的中間形狀）。
+type RepoClaimJobs = BTreeMap<ClaimId, Vec<(u64, u64, JobRef)>>;
+
 /// enum 的 snake_case 標籤（`serde_json::Value::String`）。
 macro_rules! tag {
     ($value:expr $(,)?) => {
@@ -84,7 +105,7 @@ pub(crate) fn claim_row(connection: &Connection, claim: &ClaimId) -> Result<Clai
 pub(crate) fn latest_authorization(
     connection: &Connection,
     claim: &ClaimId,
-) -> Result<Option<(u32, thala_domain::authorization::Authorization)>, StoreError> {
+) -> Result<Option<AuthorizedVersion>, StoreError> {
     let row: Option<(u32, String)> = connection
         .query_row(
             "SELECT version, content_json FROM authorization WHERE claim_id = ?1
@@ -99,10 +120,13 @@ pub(crate) fn latest_authorization(
 
 // ---- 凍結、lane、issue 事件 ----
 
+/// 單一行凍結列：`(內容, installed_unix, installed_seq, superseded_reason)`（§4.5）。
+type MeasurementFreezeRow = (MeasurementFreezeRecord, u64, Seq, Option<String>);
+
 /// 全部凍結列：(內容, installed_unix, installed_seq, superseded_reason)；superseded_reason 為 None＝active。
 pub fn load_measurement_freezes(
     connection: &Connection,
-) -> Result<Vec<(MeasurementFreezeRecord, u64, Seq, Option<String>)>, StoreError> {
+) -> Result<Vec<MeasurementFreezeRow>, StoreError> {
     let mut statement = connection.prepare(
         "SELECT content_json, installed_unix, installed_seq, superseded_reason
          FROM measurement_freezes ORDER BY installed_seq, freeze_digest",
@@ -147,16 +171,8 @@ pub fn load_active_measurement_freeze(
     .transpose()
 }
 
-fn lane_from_row(
-    lane_id: String,
-    freeze: String,
-    kind: String,
-    reason: String,
-    scenario: Option<String>,
-    signoff: String,
-    opened: (i64, i64),
-    closed: Option<i64>,
-) -> Result<MeasurementLaneRecord, StoreError> {
+fn lane_from_row(fields: LaneFields) -> Result<MeasurementLaneRecord, StoreError> {
+    let (lane_id, freeze, kind, reason, scenario, signoff, opened, closed) = fields;
     Ok(MeasurementLaneRecord {
         lane_id,
         freeze: untag!(&freeze)?,
@@ -175,19 +191,7 @@ fn lane_from_row(
 const LANE_COLUMNS: &str =
     "lane_id, freeze_digest, kind, reason, scenario, signoff, opened_unix, opened_seq, closed_unix";
 
-#[allow(clippy::type_complexity)]
-fn lane_row(
-    row: &rusqlite::Row<'_>,
-) -> rusqlite::Result<(
-    String,
-    String,
-    String,
-    String,
-    Option<String>,
-    String,
-    (i64, i64),
-    Option<i64>,
-)> {
+fn lane_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LaneFields> {
     Ok((
         row.get(0)?,
         row.get(1)?,
@@ -212,7 +216,7 @@ pub fn load_measurement_lane(
             lane_row,
         )
         .optional()?;
-    row.map(|(a, b, c, d, e, f, g, h)| lane_from_row(a, b, c, d, e, f, g, h))
+    row.map(|(a, b, c, d, e, f, g, h)| lane_from_row((a, b, c, d, e, f, g, h)))
         .transpose()
 }
 
@@ -230,7 +234,7 @@ pub fn load_measurement_lanes(
     rows.into_iter()
         .map(|(a, b, c, d, e, f, g, h)| {
             let usage = lane_root_claims(connection, &a)?;
-            Ok((lane_from_row(a, b, c, d, e, f, g, h)?, usage))
+            Ok((lane_from_row((a, b, c, d, e, f, g, h))?, usage))
         })
         .collect()
 }
@@ -389,7 +393,7 @@ fn approval_wait_spans(
 pub fn load_suspension_spans(
     connection: &Connection,
     freeze: &Digest,
-) -> Result<Vec<(String, SuspensionCauseKind, u64, Option<u64>)>, StoreError> {
+) -> Result<Vec<SuspensionSpan>, StoreError> {
     let mut statement = connection.prepare(
         "SELECT span_id, cause, started_unix, ended_unix FROM suspension_spans
          WHERE freeze_digest = ?1 ORDER BY started_unix, span_id",
@@ -1894,7 +1898,7 @@ pub fn load_parallel_windows(
     now_unix: u64,
 ) -> Result<Vec<ParallelWindowView>, StoreError> {
     let intervals = job_intervals(connection, now_unix)?;
-    let mut by_repo: BTreeMap<String, BTreeMap<ClaimId, Vec<(u64, u64, JobRef)>>> = BTreeMap::new();
+    let mut by_repo: BTreeMap<String, RepoClaimJobs> = BTreeMap::new();
     for (root, job, start, end) in intervals {
         let repo: String = connection.query_row(
             "SELECT repo FROM claims WHERE claim_id = ?1",

@@ -3675,19 +3675,22 @@ fn sqlite_seq_from_record(seq: Seq) -> Result<i64, StoreError> {
 
 // ---- §4.13 同步清單 10、§10.3 第 5 點：judgment provider／shadow 的讀取（WP3）----
 
+/// shadow 查詢列形狀：`shadow_input_from_row` 的入參（§4.13 同步清單 10）。
+type ShadowInputRow = (
+    String,
+    String,
+    Option<String>,
+    Option<u32>,
+    String,
+    String,
+    String,
+    String,
+    i64,
+    i64,
+);
+
 fn shadow_input_from_row(
-    row: (
-        String,
-        String,
-        Option<String>,
-        Option<u32>,
-        String,
-        String,
-        String,
-        String,
-        i64,
-        i64,
-    ),
+    row: ShadowInputRow,
 ) -> Result<thala_domain::capability::ShadowInputRecord, StoreError> {
     let (id, claim, job, attempt, request, digest_text, actual, revision, unix, recorded) = row;
     Ok(thala_domain::capability::ShadowInputRecord {

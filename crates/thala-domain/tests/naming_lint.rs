@@ -21,6 +21,7 @@ const MARKDOWN_FILES: &[&str] = &[
     "docs/m2-spec.md",
     "docs/m3-spec.md",
     "docs/m4-spec.md",
+    "docs/m5-spec.md",
     "README.md",
 ];
 
@@ -485,7 +486,13 @@ fn markdown_docs_pass_naming_lint() {
 fn spec_type_names() -> Vec<String> {
     let re = pub_type_regex();
     let mut names = Vec::new();
-    for spec in ["m1-spec.md", "m2-spec.md", "m3-spec.md", "m4-spec.md"] {
+    for spec in [
+        "m1-spec.md",
+        "m2-spec.md",
+        "m3-spec.md",
+        "m4-spec.md",
+        "m5-spec.md",
+    ] {
         let text =
             normalize(&fs::read_to_string(repo_root().join("docs").join(spec)).expect("read spec"));
         let mut in_fence = false;
@@ -740,5 +747,29 @@ fn domain_sources_do_not_use_platform_apis() {
     assert!(
         violations.is_empty(),
         "純領域原始碼不得呼叫平台 API: {violations:#?}"
+    );
+}
+
+/// F-NAM1（規格 §12.2）：naming lint 必須涵蓋 `docs/m5-spec.md`。
+#[test]
+fn naming_lint_covers_m5_spec() {
+    assert!(
+        MARKDOWN_FILES.contains(&"docs/m5-spec.md"),
+        "MARKDOWN_FILES 必須含 docs/m5-spec.md"
+    );
+    let text =
+        fs::read_to_string(repo_root().join("docs").join("m5-spec.md")).expect("read M5 spec");
+    assert!(
+        scan_markdown("docs/m5-spec.md", &text).is_empty(),
+        "M5 規格散文不得含黑名單詞"
+    );
+    assert!(
+        spec_type_names().contains(&"ChildClaimSpawnRecord".to_owned()),
+        "spec_type_names 必須抽取 m5-spec 的 code block 型別"
+    );
+    assert_eq!(
+        spec_type_names(),
+        EXACT_WHITELIST,
+        "EXACT_WHITELIST 必須等於抽取結果（含 m5-spec）"
     );
 }

@@ -119,6 +119,8 @@ fn apply_migrations(
             }
             tx.pragma_update(None, "user_version", version)?;
         }
+        // §13.4「TEMP 稽核觸發器」：migration 迴圈後、seed 前（WP0 佔位，WP3 實作）。
+        crate::connection::install_mutation_attest(tx)?;
         if let Some(seed) = seed {
             seed(tx)?;
             let violations = foreign_key_violations(tx)?;

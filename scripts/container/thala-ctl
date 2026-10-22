@@ -38,6 +38,7 @@ thala_ctl_wp11_stub() {
 main() {
   local cmd="${1:-help}"
   shift || true
+  thala_ctl_ops_hook "$cmd" "$@"
   case "$cmd" in
     help|-h|--help) thala_ctl_main_help ;;
     build) thala_ctl_build "$@" ;;

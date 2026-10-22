@@ -489,12 +489,31 @@ fn publish_quarantine_packs(quarantine: &Path, shared: &Path) -> io::Result<()> 
 
 /// fsync a published pack file. Unix opens the (0o444) file read-only; on Windows
 /// `FlushFileBuffers` needs write access, so the handle must be opened for writing there.
+/// Git for Windows writes packs with the read-only attribute, which refuses a write handle:
+/// clear it for the fsync and restore it afterwards.
 fn sync_published_file(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
-    let file = fs::File::open(path)?;
+    {
+        fs::File::open(path)?.sync_all()
+    }
     #[cfg(not(unix))]
-    let file = fs::OpenOptions::new().write(true).open(path)?;
-    file.sync_all()
+    {
+        let original = fs::metadata(path)?.permissions();
+        if original.readonly() {
+            let mut writable = original.clone();
+            #[allow(clippy::permissions_set_readonly_false)]
+            writable.set_readonly(false);
+            fs::set_permissions(path, writable)?;
+        }
+        let synced = fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .and_then(|file| file.sync_all());
+        if original.readonly() {
+            fs::set_permissions(path, original)?;
+        }
+        synced
+    }
 }
 
 /// fsync the destination directory so the renames are durable. Windows cannot open a directory

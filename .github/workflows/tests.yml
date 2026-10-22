@@ -235,10 +235,22 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - name: Free runner disk space
+        # The daemon opens its disk_critical gate below 10 GB free (docs/m4-spec.md D-9); a stock
+        # ubuntu-latest runner has about 1 GB left after both images are built, which makes the
+        # fixtures see a launch pause. Remove preinstalled toolchains this job never uses. The
+        # product threshold and the fixture expectations stay unchanged.
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo docker system prune -af || true
+          df -h
       - name: Build ci-release image
         run: docker/build.sh --target ci-release --tag thala-ci-release:${GITHUB_SHA}
       - name: Build ci-test image
         run: docker/build.sh --target ci-test --tag thala-ci-test:${GITHUB_SHA}
+      - name: Disk space before acceptance fixtures
+        run: df -h
       - name: WP4a-1 image acceptance fixtures
         run: bash docker/tests/wp4a1.sh thala-ci-release:${GITHUB_SHA} thala-ci-test:${GITHUB_SHA}
       - name: WP8 UID isolation and candidate-test fixtures

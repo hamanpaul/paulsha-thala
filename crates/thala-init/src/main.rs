@@ -848,22 +848,8 @@ mod linux {
         #[test]
         fn s17c_1_sighup_resets_unhealthy_and_keeps_jobs() {
             let run_dir = temp_dir("init-unhealthy-reload");
-            let starts_file = run_dir.join("daemon-starts");
             let job_pid_file = run_dir.join("setsid-job.pid");
-            let daemon_path = run_dir.join("fake-daemon");
-            fs::write(
-                &daemon_path,
-                format!(
-                    "#!/bin/sh\ntrap 'exit 0' TERM\nprintf x >> '{}'\nif [ ! -f '{}' ]; then setsid /bin/sleep 60 & echo $! > '{}'; fi\ncount=$(wc -c < '{}')\n[ \"$count\" -lt 11 ] || exec /bin/sleep 2\nexit 1\n",
-                    starts_file.display(),
-                    job_pid_file.display(),
-                    job_pid_file.display(),
-                    starts_file.display()
-                ),
-            )
-            .unwrap();
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&daemon_path, fs::Permissions::from_mode(0o755)).unwrap();
+            let daemon_path = fixture_daemon(&run_dir, "fake-daemon-sighup-restarts.sh");
 
             let health = HealthState {
                 runtime_instance_id: "f-init2-instance".to_owned(),
@@ -933,23 +919,10 @@ mod linux {
 
         #[test]
         fn s17c_1_supervisor_forwarded_term_keeps_detached_job_alive() {
-            use std::os::unix::fs::PermissionsExt;
-
             let run_dir = temp_dir("init-term-jobs");
-            let daemon_path = run_dir.join("fake-daemon");
             let ready_path = run_dir.join("daemon-ready");
             let job_pid_path = run_dir.join("setsid-job.pid");
-            fs::write(
-                &daemon_path,
-                format!(
-                    "#!/bin/sh\ntrap 'rm -f \"{}\"; exit 0' TERM\nsetsid /bin/sleep 60 &\necho $! > '{}'\nprintf ready > '{}'\nwhile :; do /bin/sleep 0.01; done\n",
-                    ready_path.display(),
-                    job_pid_path.display(),
-                    ready_path.display()
-                ),
-            )
-            .unwrap();
-            fs::set_permissions(&daemon_path, fs::Permissions::from_mode(0o755)).unwrap();
+            let daemon_path = fixture_daemon(&run_dir, "fake-daemon-detached-job.sh");
 
             let health = HealthState {
                 runtime_instance_id: "f-init3-instance".to_owned(),
@@ -1008,20 +981,9 @@ mod linux {
 
         #[test]
         fn s17c_1_two_sigterm_during_reload_exit_without_waiting_for_daemon() {
-            use std::os::unix::fs::PermissionsExt;
-
             let run_dir = temp_dir("init-reload-double-term");
-            let daemon_path = run_dir.join("fake-daemon");
             let ready_path = run_dir.join("daemon-ready");
-            fs::write(
-                &daemon_path,
-                format!(
-                    "#!/bin/sh\ntrap '/bin/sleep 0.5; exit 0' TERM\nprintf ready > '{}'\nwhile :; do /bin/sleep 0.01; done\n",
-                    ready_path.display()
-                ),
-            )
-            .unwrap();
-            fs::set_permissions(&daemon_path, fs::Permissions::from_mode(0o755)).unwrap();
+            let daemon_path = fixture_daemon(&run_dir, "fake-daemon-reload-term.sh");
             let mut child = spawn_daemon_at(
                 &daemon_path,
                 "double-term-instance",
@@ -1096,20 +1058,9 @@ mod linux {
 
         #[test]
         fn s17c_1_first_sigterm_during_reload_finishes_gracefully() {
-            use std::os::unix::fs::PermissionsExt;
-
             let run_dir = temp_dir("init-reload-term");
-            let daemon_path = run_dir.join("fake-daemon");
             let ready_path = run_dir.join("daemon-ready");
-            fs::write(
-                &daemon_path,
-                format!(
-                    "#!/bin/sh\ntrap '/bin/sleep 0.5; exit 0' TERM\nprintf ready > '{}'\nwhile :; do /bin/sleep 0.01; done\n",
-                    ready_path.display()
-                ),
-            )
-            .unwrap();
-            fs::set_permissions(&daemon_path, fs::Permissions::from_mode(0o755)).unwrap();
+            let daemon_path = fixture_daemon(&run_dir, "fake-daemon-reload-term.sh");
             let mut child = spawn_daemon_at(
                 &daemon_path,
                 "stable-instance",
@@ -1152,8 +1103,6 @@ mod linux {
 
         #[test]
         fn thala_init_forwards_only_nonempty_harness_executable_environment() {
-            use std::os::unix::fs::PermissionsExt;
-
             let _environment_lock = ENVIRONMENT_LOCK.lock().unwrap();
             let names = [
                 "PATH",
@@ -1199,20 +1148,7 @@ mod linux {
             }
 
             let run_dir = temp_dir("executable-env");
-            let script = run_dir.join("daemon-probe");
-            fs::write(
-                &script,
-                "#!/bin/sh\n\
-                 set -eu\n\
-                 test \"$THALA_CODEX_BIN\" = /wp8/codex\n\
-                 test \"$THALA_CLAUDE_BIN\" = /wp8/claude\n\
-                 test \"$THALA_AGY_BIN\" = /wp8/agy\n\
-                 test \"$THALA_PI_BIN\" = /wp8/pi\n\
-                 test \"${THALA_FAKE_SCENARIO+x}\" != x\n\
-                 test \"${HOME+x}\" != x\n",
-            )
-            .unwrap();
-            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+            let script = fixture_daemon(&run_dir, "fake-daemon-env-all.sh");
 
             let mut child = spawn_daemon_at(
                 &script,
@@ -1223,18 +1159,7 @@ mod linux {
             assert!(child.wait().unwrap().success());
 
             std::env::set_var("THALA_PI_BIN", "");
-            fs::write(
-                &script,
-                "#!/bin/sh\n\
-                 set -eu\n\
-                 test \"$THALA_CODEX_BIN\" = /wp8/codex\n\
-                 test \"$THALA_CLAUDE_BIN\" = /wp8/claude\n\
-                 test \"$THALA_AGY_BIN\" = /wp8/agy\n\
-                 test \"${THALA_PI_BIN+x}\" != x\n\
-                 test \"${THALA_FAKE_SCENARIO+x}\" != x\n\
-                 test \"${HOME+x}\" != x\n",
-            )
-            .unwrap();
+            let script = fixture_daemon(&run_dir, "fake-daemon-env-no-pi.sh");
 
             let mut child = spawn_daemon_at(
                 &script,
@@ -1245,6 +1170,21 @@ mod linux {
             assert!(child.wait().unwrap().success());
 
             fs::remove_dir_all(run_dir).unwrap();
+        }
+
+        /// Links a committed fixture script into `run_dir` and returns the link. Tests must not
+        /// write an executable and exec it right away: another test thread forking while the
+        /// writer fd is open makes that exec fail with ETXTBSY. The symlink keeps `$0` inside
+        /// `run_dir` (fixtures keep their state files next to it) and the exec target is a file
+        /// no test ever opens for writing.
+        fn fixture_daemon(run_dir: &std::path::Path, fixture: &str) -> std::path::PathBuf {
+            let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests")
+                .join("fixtures")
+                .join(fixture);
+            let link = run_dir.join(fixture);
+            std::os::unix::fs::symlink(source, &link).unwrap();
+            link
         }
 
         fn temp_dir(label: &str) -> std::path::PathBuf {

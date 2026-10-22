@@ -1176,7 +1176,9 @@ fn skill_read_matches(candidate: &str, target: &Path, cwd: Option<&Path>) -> Opt
         return Some(true);
     }
     let candidate_path = Path::new(candidate);
-    let resolved = if candidate_path.is_absolute() {
+    // A rooted path without a drive ("/skills/x") is not `is_absolute()` on Windows, but it is
+    // not cwd-relative either: resolve it as-is, exactly like an absolute path on Unix.
+    let resolved = if candidate_path.is_absolute() || parsed_candidate.is_rooted {
         candidate_path.to_path_buf()
     } else {
         let cwd = cwd.filter(|cwd| cwd.is_absolute())?;

@@ -102,6 +102,10 @@ fn apply_migrations(
                 max_known,
             });
         }
+        // §4.13 開檔點表：`before ≥ 6` 時另於 prelude 前 `install(false)`，讓 0007 起 migration 對受稽核表的 DML 也成對。
+        if current >= 6 {
+            crate::connection::install_mutation_attest(tx, false)?;
+        }
         if let Some(prelude) = prelude {
             prelude(tx)?;
         }
@@ -120,10 +124,16 @@ fn apply_migrations(
             }
             tx.pragma_update(None, "user_version", version)?;
         }
-        // §13.4「TEMP 稽核觸發器」：migration 迴圈後、seed 前（WP0 佔位，WP3 實作）。
-        crate::connection::install_mutation_attest(tx)?;
+        // §13.4「TEMP 稽核觸發器」：migration 迴圈後、seed 前。schema < 6（只套到 0005 的測試清單）時
+        // main 尚無 mutation_audit，只能以 require_all=false 略過；schema ≥ 6 一律要求 84 個全裝。
+        let migrated: u32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        crate::connection::install_mutation_attest(tx, migrated >= 6)?;
         if let Some(seed) = seed {
+            // 初始化 seed（例：寫 dispatch_gates、volume_identity）由 daemon 以原生 SQL 寫入 witness 表；
+            // 本交易持有寫鎖，seed 前後的筆數差＝seed 本身的插入，於同交易合併補記（§4.13 同步清單 6）。
+            let before = crate::write::witness_table_counts(tx)?;
             seed(tx)?;
+            crate::write::witness_record_count_delta(tx, &before)?;
             let violations = foreign_key_violations(tx)?;
             if violations != 0 {
                 let version: u32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;

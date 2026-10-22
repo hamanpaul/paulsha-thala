@@ -4069,6 +4069,16 @@ mod tests {
                     .execute_batch(&format!("DROP TRIGGER {trigger}"))
                     .unwrap();
             }
+            // M5 WP3：store 連線另有 TEMP 稽核觸發器（install_mutation_attest），同樣屬 0006 產物。
+            for table in thala_store::immutability::MUTATION_ATTEST_TABLES {
+                for op in ["insert", "update", "delete"] {
+                    connection
+                        .execute_batch(&format!(
+                            "DROP TRIGGER IF EXISTS temp.{table}_mutation_attest_{op}"
+                        ))
+                        .unwrap();
+                }
+            }
             let m5_tables = m5_sql
                 .lines()
                 .filter_map(|line| line.strip_prefix("CREATE TABLE "))

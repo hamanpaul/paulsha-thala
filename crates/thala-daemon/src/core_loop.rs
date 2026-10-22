@@ -757,7 +757,10 @@ fn process_claim(
     let view =
         thala_domain::projection::derived_view_for(&effective_step, &facts, &facts.workflow, now);
     thala_store::write::persist_derived_view(connection, &view).map_err(store_error)?;
-    m5_approval_wait_record();
+    if let Err(error) = m5_approval_wait_record(connection, &facts.claim.id, &effective_step, now) {
+        // 量測紀錄失敗不擋 Core 推進（下一 tick 重試；缺列由報表判 Unmeasurable）。
+        eprintln!("Core approval wait record failed for {claim}: {error}");
+    }
 
     // EnqueueMergeQueue is rendered as Waiting. It still needs admission: otherwise
     // a fresh claim waits forever for a queue entry that no job/Git action will write.
@@ -782,7 +785,6 @@ fn process_claim(
         if stop_requested(&config.paths.state_dir) {
             return Ok(());
         }
-        m5_child_claim_dispatch();
         match action {
             NextAction::ReadyJob(ready) => {
                 if kept_stages.contains(&ready.stage) {
@@ -821,6 +823,11 @@ fn process_claim(
                     ) {
                         eprintln!("Core Git operation failed for {}: {error}", claim);
                     }
+                }
+            }
+            NextAction::CreateChildClaim(intent) => {
+                if let Err(error) = m5_child_claim_dispatch(connection, &facts, intent) {
+                    eprintln!("Core child claim dispatch failed for {}: {error}", claim);
                 }
             }
             _ => {}
@@ -906,10 +913,23 @@ fn m5_judgment_proxy_lifecycle(_config: &DaemonConfig) {}
 fn m5_shadow_worker_lifecycle(_config: &DaemonConfig) {}
 
 /// §13.4「approval wait 寫入」：推導下一步後（WP7 實作）。
-fn m5_approval_wait_record() {}
+fn m5_approval_wait_record(
+    connection: &Connection,
+    claim: &thala_domain::ids::ClaimId,
+    step: &NextStep,
+    now: u64,
+) -> io::Result<()> {
+    m5_concurrency::record_approval_waits(connection, claim, step, now)
+}
 
-/// §13.4「CreateChildClaim 分派」：與 GitOperation 同層（WP16 實作；WP1 變體到位後可改為 match arm）。
-fn m5_child_claim_dispatch() {}
+/// §13.4「CreateChildClaim 分派」：與 GitOperation 同層的 match arm（WP7 預留空函式，WP16 實作）。
+fn m5_child_claim_dispatch(
+    _connection: &Connection,
+    _facts: &ClaimFacts,
+    _intent: &thala_domain::child_claim::ChildClaimIntent,
+) -> io::Result<()> {
+    Ok(())
+}
 
 /// §13.4「派工後 shadow 呼叫」：CoreDispatchAfterCommit 之後（WP14 實作）。
 fn m5_shadow_after_dispatch() {}
@@ -1377,6 +1397,7 @@ fn load_claim_facts_for_tick(
         }
     };
     fallback::apply_api_budget_config(connection, &mut facts, config)?;
+    m5_concurrency::apply(connection, &mut facts, config)?;
     Ok(facts)
 }
 
@@ -1497,6 +1518,9 @@ fn dispatch_ready_with_trace(
     if ready.agent_model.harness == "pi"
         && !fallback::pi_dispatch_available(connection, config, &ready.agent_model)?
     {
+        return Ok(());
+    }
+    if m5_concurrency::provider_capacity_full(facts, &ready.agent_model, &config.api_profiles) {
         return Ok(());
     }
     // Same resolution as the daemon's launch (m3-wp10-r2-rulings): a planning ReadyJob without a
@@ -3660,7 +3684,7 @@ mod tests {
         }
     }
 
-    fn m4_fixture_config(
+    pub(super) fn m4_fixture_config(
         fixture: &thala_git::fixture::RepoFixture,
         facts: &ClaimFacts,
     ) -> DaemonConfig {
@@ -8629,3 +8653,193 @@ mod fallback {
 
 #[cfg(test)]
 use fallback::{api_budget_remaining_for_profiles, selection_trace};
+
+/// M5 WP7（§8.2、§5.6 第 2 點）：實際並行上限的 facts 收斂、派工前 per_provider 把關與 approval wait。
+mod m5_concurrency {
+    use std::collections::BTreeMap;
+    use std::io;
+
+    use thala_domain::agent::ApiProfileRecord;
+    use thala_domain::authorization::AgentModel;
+    use thala_domain::facts::ClaimFacts;
+    use thala_domain::ids::ClaimId;
+    use thala_domain::next_step::{NextAction, NextStep, Question};
+    use thala_domain::resource::ConcurrencyLimitRecord;
+    use thala_domain::trial::ProviderKind;
+    use thala_store::connection::Connection;
+
+    use super::store_error;
+    use crate::config::DaemonConfig;
+
+    /// 設定的硬上限（§4.11 `DaemonConfig.concurrency_limits`）。該欄的 config.rs 變更不在 WP7 的
+    /// §13.5 授權列，未加入前一律 None（M4 相容：只取 active claim 授權最小值）；此處是唯一切換點。
+    pub(super) fn configured_limits(_config: &DaemonConfig) -> Option<ConcurrencyLimitRecord> {
+        None
+    }
+
+    /// 載入 facts 後把設定的硬上限併入 `ResourceFacts.concurrency_limits`（store 已先算好其他 active
+    /// claim 授權的最小值，§8.2 第 3 點的「由 store 先算好」），並在設定了 per_provider 時補
+    /// `running_jobs_per_provider`（provider 需 profile 表判定，store 無法計算）。
+    pub(super) fn apply(
+        connection: &Connection,
+        facts: &mut ClaimFacts,
+        config: &DaemonConfig,
+    ) -> io::Result<()> {
+        apply_with_limits(
+            connection,
+            facts,
+            &config.api_profiles,
+            configured_limits(config).as_ref(),
+        )
+    }
+
+    pub(super) fn apply_with_limits(
+        connection: &Connection,
+        facts: &mut ClaimFacts,
+        profiles: &[ApiProfileRecord],
+        limits: Option<&ConcurrencyLimitRecord>,
+    ) -> io::Result<()> {
+        let Some(limits) = limits else {
+            return Ok(());
+        };
+        facts.resources.concurrency_limits = Some(fold_limits(
+            limits,
+            facts.resources.concurrency_limits.as_ref(),
+        ));
+        if !limits.per_provider.is_empty() {
+            facts.resources.running_jobs_per_provider =
+                running_per_provider(connection, &facts.claim.id, profiles)?;
+        }
+        Ok(())
+    }
+
+    /// 設定與 store 算好的 active 授權最小值逐維取最小值（min 冪等；各判定點再與自己的授權取一次）。
+    pub(super) fn fold_limits(
+        limits: &ConcurrencyLimitRecord,
+        active: Option<&ConcurrencyLimitRecord>,
+    ) -> ConcurrencyLimitRecord {
+        let Some(active) = active else {
+            return limits.clone();
+        };
+        ConcurrencyLimitRecord {
+            global: limits.global.min(active.global),
+            default_per_subscription: limits
+                .default_per_subscription
+                .min(active.default_per_subscription),
+            per_subscription: limits
+                .per_subscription
+                .iter()
+                .map(|(name, limit)| {
+                    (
+                        name.clone(),
+                        (*limit).min(
+                            active
+                                .per_subscription
+                                .get(name)
+                                .copied()
+                                .unwrap_or(active.default_per_subscription),
+                        ),
+                    )
+                })
+                .collect(),
+            per_provider: limits.per_provider.clone(),
+        }
+    }
+
+    /// 其他 claim 的 current Ready 與所有 launched 未收取 job，依 provider 計數（本 claim 的 Ready 會重新
+    /// 推導，不計；與 `running_jobs_global` 同口徑）。
+    fn running_per_provider(
+        connection: &Connection,
+        claim: &ClaimId,
+        profiles: &[ApiProfileRecord],
+    ) -> io::Result<BTreeMap<ProviderKind, u32>> {
+        let mut statement = connection
+            .prepare(
+                "SELECT agent_harness, agent_model FROM jobs
+                 WHERE (state = 'ready' AND is_current = 1 AND claim_id <> ?1)
+                    OR (state = 'launched' AND terminal_collected = 0)",
+            )
+            .map_err(store_error)?;
+        let rows = statement
+            .query_map([claim.as_ref()], |row| {
+                Ok(AgentModel {
+                    harness: row.get(0)?,
+                    model: row.get(1)?,
+                })
+            })
+            .map_err(store_error)?;
+        let mut counts = BTreeMap::new();
+        for row in rows {
+            let model = row.map_err(store_error)?;
+            if let Some(provider) = thala_domain::measurement::provider_of(&model, profiles) {
+                *counts.entry(provider).or_insert(0_u32) += 1;
+            }
+        }
+        Ok(counts)
+    }
+
+    /// 派工前 per_provider 把關（F-LIM6）：domain 推導不知道 pi profile 的 endpoint，pi 的 provider 由
+    /// daemon 依 profile 表判定；額滿則本 tick 不派（延後），其他 provider 不受影響。
+    pub(super) fn provider_capacity_full(
+        facts: &ClaimFacts,
+        model: &AgentModel,
+        profiles: &[ApiProfileRecord],
+    ) -> bool {
+        let Some(provider) = thala_domain::measurement::provider_of(model, profiles) else {
+            return false;
+        };
+        let (_, _, Some(limit)) = thala_domain::measurement::effective_concurrency_limit(
+            &[&facts.authorization],
+            facts.resources.concurrency_limits.as_ref(),
+            Some(model.harness.as_str()),
+            Some(provider),
+        ) else {
+            return false;
+        };
+        facts
+            .resources
+            .running_jobs_per_provider
+            .get(&provider)
+            .copied()
+            .unwrap_or(0)
+            >= limit
+    }
+
+    /// §5.6 第 2 點：推導出 `Question::FinalApproval(ship)` 且 (claim, ship) 尚無列 → 寫入。
+    /// 先讀再寫：已有列時不開寫交易（不配置 seq、不推動 data_version）。
+    pub(super) fn record_approval_waits(
+        connection: &Connection,
+        claim: &ClaimId,
+        step: &NextStep,
+        now: u64,
+    ) -> io::Result<()> {
+        let ships = step
+            .actions()
+            .iter()
+            .filter_map(|action| match action {
+                NextAction::AskMainAgent(Question::FinalApproval(ship)) => Some(ship),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if ships.is_empty() {
+            return Ok(());
+        }
+        let existing =
+            thala_store::facts::load_approval_waits(connection, claim).map_err(store_error)?;
+        for ship in ships {
+            if existing.iter().any(|wait| &wait.ship_candidate == ship) {
+                continue;
+            }
+            thala_store::write::record_approval_wait(connection, claim, ship, now)
+                .map_err(store_error)?;
+        }
+        Ok(())
+    }
+}
+
+/// M5 WP7 daemon 級 fixture（§12.2：F-CLK5、F-LIM6／F-LIM7 的 daemon 半邊、F-PAR3、F-PAR4、
+/// F-QUE1～F-QUE3、F-P4-1、F-P4-2、F-C7R1）。本體在 `tests/m5_wp7/core_loop_tests.rs`：其中模擬
+/// daemon 啟動 job 的步驟會呼叫 runtime writer，而 Core 原始碼受 runtime writer 文字 lint 管轄。
+#[cfg(test)]
+#[path = "../tests/m5_wp7/core_loop_tests.rs"]
+mod m5_wp7_tests;

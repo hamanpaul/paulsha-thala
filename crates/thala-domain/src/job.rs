@@ -915,8 +915,15 @@ pub struct SlotUsage {
     pub reserved_worktrees: u32,
 }
 
-// ---- M5 掛點（規格 §13.4「實際上限」；WP0 預留空函式，WP7 實作）----
-fn m5_actual_limit_hook() {}
+// ---- M5 掛點（規格 §13.4「實際上限」；WP7 實作）----
+/// §8.2 第 3 點：既有兩函式委派 M5 的 `*_within`，limits=None、只帶本 claim 授權（F-LIM5：
+/// 與 M1～M4 的判定逐格等價）。跨 claim 的 active 授權最小值由 store 派工交易與 next_step 資源段處理。
+fn m5_actual_limit_hook(
+    auth: &crate::authorization::Authorization,
+    harness: Option<&str>,
+) -> (u32, Option<u32>, Option<u32>) {
+    crate::measurement::effective_concurrency_limit(&[auth], None, harness, None)
+}
 
 pub fn dispatch_capacity_ok(
     usage: &SlotUsage,
@@ -925,38 +932,17 @@ pub fn dispatch_capacity_ok(
     auth: &crate::authorization::Authorization,
     worktree_capacity: u32,
 ) -> bool {
-    m5_actual_limit_hook();
-    if usage
-        .pending_ready_global
-        .saturating_add(usage.launched_global)
-        .saturating_add(1)
-        > auth.max_concurrent_jobs_global
-    {
-        return false;
-    }
-    if let Some(harness) = harness {
-        let used = usage
-            .pending_ready_per_subscription
-            .get(harness)
-            .copied()
-            .unwrap_or(0)
-            .saturating_add(
-                usage
-                    .launched_per_subscription
-                    .get(harness)
-                    .copied()
-                    .unwrap_or(0),
-            );
-        if used.saturating_add(1) > auth.max_concurrent_jobs_per_subscription {
-            return false;
-        }
-    }
-    !needs_worktree
-        || usage
-            .live_worktrees
-            .saturating_add(usage.reserved_worktrees)
-            .saturating_add(1)
-            <= worktree_capacity
+    let (global, per_subscription, per_provider) = m5_actual_limit_hook(auth, harness);
+    crate::measurement::dispatch_capacity_within(
+        usage,
+        harness,
+        None,
+        needs_worktree,
+        global,
+        per_subscription,
+        per_provider,
+        worktree_capacity,
+    )
 }
 
 pub fn launch_capacity_ok(
@@ -967,26 +953,20 @@ pub fn launch_capacity_ok(
     auth: &crate::authorization::Authorization,
     worktree_capacity: u32,
 ) -> bool {
-    m5_actual_limit_hook();
-    if usage.launched_global.saturating_add(1) > auth.max_concurrent_jobs_global {
-        return false;
-    }
-    if job.agent_model != AgentModel::local_gate() {
-        let harness = &job.agent_model.harness;
-        if usage
-            .launched_per_subscription
-            .get(harness)
-            .copied()
-            .unwrap_or(0)
-            .saturating_add(1)
-            > auth.max_concurrent_jobs_per_subscription
-        {
-            return false;
-        }
-    }
-    !needs_worktree
-        || own_worktree_created
-        || usage.live_worktrees.saturating_add(1) <= worktree_capacity
+    let harness =
+        (job.agent_model != AgentModel::local_gate()).then_some(job.agent_model.harness.as_str());
+    let (global, per_subscription, per_provider) = m5_actual_limit_hook(auth, harness);
+    crate::measurement::launch_capacity_within(
+        usage,
+        job,
+        None,
+        needs_worktree,
+        own_worktree_created,
+        global,
+        per_subscription,
+        per_provider,
+        worktree_capacity,
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

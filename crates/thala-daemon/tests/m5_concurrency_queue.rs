@@ -1,0 +1,333 @@
+#![cfg(feature = "test-support")]
+//! M5 WP7（`m5-concurrency-queue`）需要真程序的 fixture（規格 §12.2）：
+//! - F-RSV3（§8.3 第 2 點）：Core 在 reserve 與 settle 之間被 kill（crash point
+//!   `CoreDispatchAfterCommit`、`CoreHarvestBeforeCommit`）後重啟，不得 double settle、重複預留或孤兒預留。
+//! - F-PAR1（§8.1）：三張 claim 的 builder 同時以 fake harness 啟動，worktree、job home、runtime 與
+//!   輸入路徑兩兩不相交。
+
+mod common;
+
+#[cfg(unix)]
+mod unix {
+    use std::fs;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use thala_domain::job::JobRef;
+
+    use super::common;
+
+    const INSTANCE: &str = "ri-wp12b-cleanup";
+
+    fn ledger_counts(connection: &rusqlite::Connection, reservation: &str) -> Vec<(String, i64)> {
+        connection
+            .prepare(
+                "SELECT kind, count(*) FROM budget_ledger WHERE reservation_id = ?1
+                 GROUP BY kind ORDER BY kind",
+            )
+            .unwrap()
+            .query_map([reservation], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    fn assert_audit_clean(connection: &rusqlite::Connection, now: u64) {
+        let audit = thala_store::facts::load_reservation_audit(connection, now).unwrap();
+        for view in &audit {
+            assert!(view.double_settled.is_empty(), "double settle：{view:?}");
+            assert!(view.orphan_reservations.is_empty(), "孤兒預留：{view:?}");
+            assert!(view.budgets_over_limit.is_empty(), "超支：{view:?}");
+        }
+    }
+
+    fn now_unix() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    }
+
+    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !done() {
+            assert!(Instant::now() < deadline, "{what} 逾時");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Core 在派工交易提交後、回到迴圈前被 kill：重啟後不得再派一次同 stage、預留恰好一次。
+    fn dispatch_cut() {
+        let (runtime, mut config, connection, job) =
+            common::worktree_cleanup::ready_builder_fixture();
+        // 讓 Core 自己重新派工（舊的 Ready 列由 Core 推導取代）。
+        thala_store::write::supersede_ready_job(&connection, &job.r#ref, now_unix()).unwrap();
+        config.inherited_env.insert(
+            "THALA_TEST_CRASH_AT".into(),
+            "core_dispatch_after_commit".into(),
+        );
+        let mut crashing = common::core_loop::spawn_core(&runtime, &config, INSTANCE)
+            .expect("spawn Core with dispatch crash point");
+        let status = crashing.wait().unwrap();
+        assert!(!status.success(), "Core 必須在派工提交後中止");
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&status),
+            Some(libc::SIGABRT)
+        );
+        let dispatched = || -> Vec<(String, u32, String)> {
+            connection
+                .prepare(
+                    "SELECT job_id, attempt, reservation_id FROM jobs
+                     WHERE claim_id = ?1 AND stage_id = ?2 AND state = 'ready' AND is_current = 1",
+                )
+                .unwrap()
+                .query_map(
+                    rusqlite::params![job.claim.as_ref(), job.stage.as_ref()],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        let before = dispatched();
+        assert_eq!(before.len(), 1, "crash 前的派工交易已提交：{before:?}");
+        assert_eq!(
+            ledger_counts(&connection, &before[0].2),
+            vec![("estimate".into(), 1), ("reserve".into(), 1)],
+            "slot 與預留同交易提交"
+        );
+
+        config.inherited_env.remove("THALA_TEST_CRASH_AT");
+        common::worktree_cleanup::terminate_recorded_core(&runtime).unwrap();
+        let mut replacement =
+            common::core_loop::spawn_core(&runtime, &config, INSTANCE).expect("restart Core");
+        replacement.wait_for_runtime_identity().unwrap();
+        let tick = std::path::Path::new(&config.paths.state_dir).join("core-tick.json");
+        let _ = fs::remove_file(&tick);
+        wait_until("重啟後的 Core tick", || tick.is_file());
+        let _ = fs::remove_file(&tick);
+        wait_until("重啟後的第二個 Core tick", || tick.is_file());
+        replacement.request_stop().unwrap();
+        assert!(replacement.wait().unwrap().success());
+
+        let after = dispatched();
+        assert_eq!(after, before, "重啟不得重複派工");
+        assert_eq!(
+            ledger_counts(&connection, &after[0].2),
+            vec![("estimate".into(), 1), ("reserve".into(), 1)],
+            "重啟不得重複預留"
+        );
+        assert_audit_clean(&connection, now_unix());
+    }
+
+    /// Core 在 harvest 交易提交前被 kill：交易回滾；重啟後恰好一筆 Settle／Release。
+    fn harvest_cut() {
+        let (runtime, mut config, connection, job) =
+            common::worktree_cleanup::ready_builder_fixture();
+        let scenario_path = config
+            .inherited_env
+            .get("THALA_FAKE_SCENARIO")
+            .expect("fixture has a fake harness scenario")
+            .clone();
+        let mut scenario: serde_json::Value =
+            serde_json::from_slice(&fs::read(&scenario_path).unwrap()).unwrap();
+        scenario["model"] = serde_json::json!(job.agent_model.model);
+        fs::write(&scenario_path, serde_json::to_vec(&scenario).unwrap()).unwrap();
+        let mut wrappers =
+            common::core_loop::launch_fake_ready_job(&config, &connection, INSTANCE, &job)
+                .expect("launch fake harness");
+        assert_eq!(wrappers.len(), 1);
+        let mut wrapper = wrappers.remove(0);
+        config.inherited_env.insert(
+            "THALA_TEST_CRASH_AT".into(),
+            "core_harvest_before_commit".into(),
+        );
+        let mut crashing = common::core_loop::spawn_core(&runtime, &config, INSTANCE)
+            .expect("spawn Core with harvest crash point");
+        crashing.wait_for_runtime_identity().unwrap();
+        assert!(wrapper.wait().unwrap().success());
+        let status = crashing.wait().unwrap();
+        assert!(!status.success(), "Core 必須在 harvest 交易內中止");
+        let settles = |connection: &rusqlite::Connection, job: &JobRef| -> i64 {
+            connection
+                .query_row(
+                    "SELECT count(*) FROM budget_ledger l JOIN jobs j ON j.reservation_id = l.reservation_id
+                     WHERE j.job_id = ?1 AND j.attempt = ?2 AND l.kind = 'settle'",
+                    rusqlite::params![job.job.as_ref(), job.attempt],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(
+            settles(&connection, &job.r#ref),
+            0,
+            "中止的 harvest 必須回滾"
+        );
+
+        config.inherited_env.remove("THALA_TEST_CRASH_AT");
+        let mut replacement =
+            common::core_loop::spawn_core(&runtime, &config, INSTANCE).expect("restart Core");
+        replacement.wait_for_runtime_identity().unwrap();
+        wait_until("重啟後 harvest 收取", || {
+            connection
+                .query_row(
+                    "SELECT terminal_collected FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+                    rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap_or(false)
+        });
+        replacement.request_stop().unwrap();
+        assert!(replacement.wait().unwrap().success());
+        let counts = ledger_counts(&connection, job.reservation.as_ref());
+        for (kind, count) in &counts {
+            assert_eq!(*count, 1, "ledger {kind} 重複：{counts:?}");
+        }
+        assert!(
+            counts.iter().any(|(kind, _)| kind == "settle")
+                || counts.iter().any(|(kind, _)| kind == "release"),
+            "收斂後預留必須結算：{counts:?}"
+        );
+        assert_audit_clean(&connection, now_unix());
+    }
+
+    #[test]
+    fn s12a_core_kill_between_reserve_and_settle_converges() {
+        dispatch_cut();
+        harvest_cut();
+    }
+
+    /// `a` 等於 `b` 或位於 `b` 之下（含反向）即相交。
+    fn overlaps(a: &std::path::Path, b: &std::path::Path) -> bool {
+        a.starts_with(b) || b.starts_with(a)
+    }
+
+    #[test]
+    fn s12a_three_claims_distinct_worktree_home_input_paths() {
+        use std::collections::BTreeMap;
+        use std::path::PathBuf;
+        use thala_domain::agent::HarnessKind;
+        use thala_domain::job::{JobIsolation, LaunchRecord};
+        use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
+        use thala_testkit::builders::ClaimFactsBuilder;
+
+        let (runtime, mut config, connection, first) =
+            common::launch_recovery::ready_launch_fixture();
+        config.worktree_capacity = 8;
+        let facts = thala_store::facts::load_claim_facts(&connection, &first.claim).unwrap();
+        let mut widened = facts.authorization.clone();
+        widened.version += 1;
+        widened.max_concurrent_jobs_global = 8;
+        widened.max_concurrent_jobs_per_subscription = 8;
+        thala_store::write::insert_authorization_version(
+            &connection,
+            &first.claim,
+            widened.version,
+            &widened,
+        )
+        .unwrap();
+        let discovery = facts
+            .snapshots
+            .get(&SnapshotKind::AgentCapability)
+            .and_then(|snapshot| match &snapshot.body {
+                SnapshotBody::AgentCapability { discovered, .. } => discovered
+                    .iter()
+                    .find(|record| record.harness == HarnessKind::Codex)
+                    .cloned(),
+                _ => None,
+            })
+            .expect("fixture has a Codex discovery record");
+        let head = thala_git::cli::GitCli::open(&runtime.repo_dir)
+            .unwrap()
+            .head_commit(&runtime.repo_dir)
+            .unwrap()
+            .unwrap();
+        let mut jobs = vec![first.r#ref.clone()];
+        for name in ["par1-b", "par1-c"] {
+            let mut other = ClaimFactsBuilder::new(&format!("claim-{name}")).build();
+            other.authorization.max_concurrent_jobs_global = 8;
+            other.authorization.max_concurrent_jobs_per_subscription = 8;
+            let job = common::wp7::install_ready_builder_claim(
+                &connection,
+                &mut other,
+                &format!("job-{name}"),
+                &format!("reservation-{name}"),
+                &format!("budget-{name}"),
+                head.clone(),
+                discovery.clone(),
+                8,
+                None,
+            )
+            .unwrap();
+            jobs.push(job.r#ref);
+        }
+        let instance = thala_store::write::record_runtime_instance(
+            &connection,
+            thala_domain::job::RuntimeInstanceSource::Injected,
+            "ri-wp7-par1",
+            now_unix(),
+        )
+        .unwrap()
+        .runtime_instance_id;
+        let process_tree = common::launch_recovery::RealBinaryWrapperTree::new(&config);
+        let mut wrappers = Vec::new();
+        thala_daemon::launch::launch_ready_jobs(
+            &config,
+            &connection,
+            &instance,
+            Some(JobIsolation::SameUidOptIn),
+            &BTreeMap::from([(HarnessKind::Codex, discovery)]),
+            &mut Vec::new(),
+            &mut wrappers,
+            &process_tree,
+        )
+        .unwrap();
+        assert_eq!(wrappers.len(), 3, "三張 claim 的 builder 必須同時啟動");
+        for wrapper in &mut wrappers {
+            assert!(wrapper.wait().unwrap().success());
+        }
+        // 每個 job 的路徑集合：runtime 目錄、job home、worktree，以及 env 中位於受管根目錄下的路徑
+        //（輸入、暫存、HOME 等逐 attempt 物化處）。
+        let managed_roots = [
+            PathBuf::from(&config.paths.runtime_root),
+            PathBuf::from(&config.paths.worktree_root),
+        ];
+        let mut per_job: Vec<(JobRef, Vec<PathBuf>)> = Vec::new();
+        for job in &jobs {
+            let directory = PathBuf::from(&config.paths.runtime_root)
+                .join(format!("job-{}@{}", job.job, job.attempt));
+            let launch: LaunchRecord =
+                serde_json::from_slice(&fs::read(directory.join("launch.json")).unwrap()).unwrap();
+            assert_eq!(&launch.job, job);
+            let mut paths = vec![directory, PathBuf::from(&launch.job_home)];
+            paths.extend(launch.worktree_path.iter().map(PathBuf::from));
+            paths.extend(
+                launch
+                    .env
+                    .values()
+                    .map(PathBuf::from)
+                    .filter(|path| managed_roots.iter().any(|root| path.starts_with(root)))
+                    .filter(|path| !managed_roots.iter().any(|root| path == root)),
+            );
+            assert!(
+                launch.worktree_path.is_some(),
+                "builder 必須有自己的 worktree"
+            );
+            per_job.push((job.clone(), paths));
+        }
+        for (index, (left_job, left)) in per_job.iter().enumerate() {
+            for (right_job, right) in per_job.iter().skip(index + 1) {
+                for a in left {
+                    for b in right {
+                        assert!(
+                            !overlaps(a, b),
+                            "{left_job:?} 與 {right_job:?} 的路徑相交：{} ／ {}",
+                            a.display(),
+                            b.display()
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

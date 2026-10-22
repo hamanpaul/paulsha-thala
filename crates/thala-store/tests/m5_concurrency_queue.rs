@@ -1,0 +1,645 @@
+//! M5 WP7（`m5-concurrency-queue`）的 store 層 fixture（規格 §12.2；§13.2 WP7 列；§8.2～§8.4）。
+//!
+//! 上限三處判定（store 派工交易、`*_within` 容量函式、next_step 資源段）、混合授權的派工順序無關、
+//! 並行派工與並行 harvest 的預留對帳、並行時段的隔離違規認證。daemon 端（設定上限、per_provider、
+//! approval wait、queue／P4／C7）在 `thala-daemon/src/core_loop.rs` 檔尾的 WP7 測試模組。
+
+mod common;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Barrier};
+
+use common::m3::dispatch_record;
+use rusqlite::params;
+use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, LedgerEntry, LedgerKind, Units};
+use thala_domain::digest::Digest;
+use thala_domain::facts::ClaimFacts;
+use thala_domain::ids::{BudgetId, BuildId, JobId, LedgerEntryId, Seq};
+use thala_domain::intervention::{
+    counted_intervention_kinds, JobCheckpointKind, WorktreeDigestRecord,
+};
+use thala_domain::job::{
+    JobIsolation, JobOutcome, JobRef, JobResult, JobResultBinding, RuntimeEnvelope,
+};
+use thala_domain::measurement::{
+    LaneKind, MeasurementFreezeRecord, RouteVersionKind, StatDefinitionKind, SuspensionClockKind,
+    WallClockPolicyKind, TAXONOMY_REVISION,
+};
+use thala_domain::next_step::{Derivation, NextAction, WaitingCondition};
+use thala_domain::ports::DeterministicFallback;
+use thala_domain::trial::{
+    EnvelopeLimitKind, HarnessEnvelopeRecord, IsolationProbeRecord, TrialEnvelopeRecord,
+};
+use thala_store::connection::{open_in_memory, Connection};
+use thala_store::facts;
+use thala_store::write::{
+    self, begin_launch, dispatch_job, harvest_job_result_with_usage, launch_job, DispatchOutcome,
+    DispatchRecord, HarvestOutcome, HarvestRecord,
+};
+use thala_testkit::builders::{facts_git_for_test, write_claim_facts_fixture, ClaimFactsBuilder};
+
+// ---- 共用 ----
+
+const WORKTREE_CAPACITY: u32 = 64;
+
+/// 一張可派工的 claim（scaffold plan 有 build stage）與它自己的 claim budget。
+fn install(
+    conn: &Connection,
+    name: &str,
+    global: u32,
+    per_subscription: u32,
+) -> (ClaimFacts, Budget) {
+    let mut facts = ClaimFactsBuilder::new(name).build();
+    facts.authorization.max_concurrent_jobs_global = global;
+    facts.authorization.max_concurrent_jobs_per_subscription = per_subscription;
+    let budget = Budget::new(
+        BudgetId::from(format!("{name}-budget")),
+        BudgetScope::Claim,
+        BudgetOwner::Claim(facts.claim.id.clone()),
+        Units(10_000),
+    )
+    .unwrap();
+    facts.budgets.push(budget.clone());
+    let shared: i64 = conn
+        .query_row("SELECT count(*) FROM snapshots", [], |row| row.get(0))
+        .unwrap();
+    if shared > 0 {
+        // snapshot 是全域事實（target tip、agent 能力、skill 清單）；第一張 claim 已寫入同一批內容，
+        // 後續 claim 以不同觀測 seq 重寫同內容，避免 snapshot_id 碰撞。
+        for (offset, snapshot) in facts.snapshots.values_mut().enumerate() {
+            *snapshot = thala_domain::snapshot::Snapshot::new(
+                snapshot.kind,
+                Seq(snapshot.observed_seq.0 + 100 * shared as u64 + offset as u64),
+                snapshot.body.clone(),
+            )
+            .unwrap();
+        }
+    }
+    write_claim_facts_fixture(conn, &facts).unwrap();
+    (facts, budget)
+}
+
+fn record(facts: &ClaimFacts, budget: &Budget, job: &str) -> DispatchRecord {
+    dispatch_record(facts, budget, &format!("{}-{job}", facts.claim.id), 1)
+}
+
+fn dispatch(conn: &Connection, record: &DispatchRecord) -> DispatchOutcome {
+    dispatch_job(conn, record, WORKTREE_CAPACITY, 10).unwrap()
+}
+
+/// 讓 job 不再占 slot（current Ready 被取代 = 該 claim 不再 active）。
+fn retire(conn: &Connection, record: &DispatchRecord) {
+    write::supersede_ready_job(conn, &record.job.r#ref, 11).unwrap();
+}
+
+fn slot_jobs(conn: &Connection) -> u32 {
+    conn.query_row(
+        "SELECT count(*) FROM jobs WHERE (state = 'ready' AND is_current = 1)
+           OR (state = 'launched' AND terminal_collected = 0)",
+        [],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+/// 三處判定：store 派工交易之外的兩處——`dispatch_capacity_within`（以同一 facts 的實際上限）與
+/// next_step 資源段（builder stage 是否推出 ReadyJob）。回傳 (within 允許, next_step 允許)。
+fn domain_sites(conn: &Connection, facts: &ClaimFacts) -> (bool, bool) {
+    // Core 推導用的同一載入路徑（含 runtime 的占用計數）。
+    let loaded =
+        facts::load_claim_facts_with_runtime(conn, &facts.claim.id, "runtime", 10).unwrap();
+    let auth = loaded
+        .latest_authorization
+        .as_ref()
+        .unwrap_or(&loaded.authorization);
+    let (global, per_subscription, per_provider) =
+        thala_domain::measurement::effective_concurrency_limit(
+            &[auth],
+            loaded.resources.concurrency_limits.as_ref(),
+            Some("codex"),
+            None,
+        );
+    let usage = facts::load_slot_usage(conn).unwrap();
+    let within = thala_domain::measurement::dispatch_capacity_within(
+        &usage,
+        Some("codex"),
+        None,
+        true,
+        global,
+        per_subscription,
+        per_provider,
+        WORKTREE_CAPACITY,
+    );
+    let git = facts_git_for_test(&loaded);
+    let Derivation::Continue(step) =
+        thala_domain::next_step::derive_next_step(&loaded, &git, &DeterministicFallback)
+    else {
+        panic!("claim 應仍開啟");
+    };
+    let ready = step.actions().iter().any(|action| {
+        matches!(action, NextAction::ReadyJob(ready)
+            if ready.stage == thala_domain::ids::StageId::from("build"))
+    });
+    let waiting = step
+        .actions()
+        .iter()
+        .any(|action| matches!(action, NextAction::Waiting(WaitingCondition::AgentCapacity)));
+    assert_ne!(
+        ready,
+        waiting,
+        "builder stage 只能是派工或等容量：{:?}",
+        step.actions()
+    );
+    (within, ready)
+}
+
+// ---- F-LIM7、F-LIM2、F-LIM3（§8.2；I-CC1）----
+
+#[test]
+fn s12a_looser_claim_cannot_exceed_stricter_active_claim_limit() {
+    // store 半邊（domain 半邊在 measurement.rs；設定 3 的那一維在 daemon 的 WP7 測試模組）：
+    // A 授權全域 2、B 授權 5。A 運行中 B 派第 3 個 job → 不派；A 不再 active 後 B 可再派。
+    let conn = open_in_memory().unwrap();
+    let (a, a_budget) = install(&conn, "lim7-a", 2, 5);
+    let (b, b_budget) = install(&conn, "lim7-b", 5, 5);
+    let a1 = record(&a, &a_budget, "1");
+    let a2 = record(&a, &a_budget, "2");
+    assert_eq!(dispatch(&conn, &a1), DispatchOutcome::Dispatched);
+    assert_eq!(dispatch(&conn, &a2), DispatchOutcome::Dispatched);
+    let b1 = record(&b, &b_budget, "1");
+    assert_eq!(
+        dispatch(&conn, &b1),
+        DispatchOutcome::CapacityFull,
+        "較寬鬆的 B 不得把總數推過 active 的 A 的上限 2"
+    );
+    assert_eq!(slot_jobs(&conn), 2);
+    retire(&conn, &a1);
+    retire(&conn, &a2);
+    assert_eq!(dispatch(&conn, &b1), DispatchOutcome::Dispatched);
+    let b2 = record(&b, &b_budget, "2");
+    let b3 = record(&b, &b_budget, "3");
+    assert_eq!(dispatch(&conn, &b2), DispatchOutcome::Dispatched);
+    assert_eq!(dispatch(&conn, &b3), DispatchOutcome::Dispatched);
+    assert_eq!(slot_jobs(&conn), 3);
+}
+
+#[test]
+fn s12a_three_sites_agree_store_domain_next_step() {
+    // 同一份 facts：store 派工交易、`dispatch_capacity_within`、next_step 資源段給出同一結果。
+    for (a_jobs, b_global, a_global, a_per_sub) in [
+        (0, 5, 2, 5), // 無其他 active job：三處都可派
+        (1, 5, 2, 5), // A 占 1、A 上限 2：可派（總數 2 ≤ 2）
+        (2, 5, 2, 5), // A 占 2：三處都不可派（全域）
+        (1, 5, 5, 1), // A 的逐訂閱上限 1 已滿：三處都不可派（per_subscription）
+        (2, 1, 5, 5), // B 自己的上限 1：三處都不可派
+        (2, 9, 9, 9), // 都寬鬆：可派
+    ] {
+        let conn = open_in_memory().unwrap();
+        let (a, a_budget) = install(&conn, "lim2-a", a_global, a_per_sub);
+        let (b, b_budget) = install(&conn, "lim2-b", b_global, 9);
+        for index in 0..a_jobs {
+            assert_eq!(
+                dispatch(&conn, &record(&a, &a_budget, &index.to_string())),
+                DispatchOutcome::Dispatched
+            );
+        }
+        let (within, next_step) = domain_sites(&conn, &b);
+        let store = dispatch(&conn, &record(&b, &b_budget, "probe")) == DispatchOutcome::Dispatched;
+        assert_eq!(
+            (store, within, next_step),
+            (store, store, store),
+            "三處判定不一致：a_jobs={a_jobs} b_global={b_global} a_global={a_global} a_per_sub={a_per_sub}"
+        );
+        let expected = a_jobs < a_global.min(b_global) && a_jobs < a_per_sub;
+        assert_eq!(store, expected, "a_jobs={a_jobs} a_global={a_global}");
+    }
+}
+
+/// 決定性 PRNG（xorshift64*），避免為測試引入新依賴。
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+    fn below(&mut self, bound: u64) -> u64 {
+        self.next() % bound
+    }
+}
+
+#[test]
+fn s12a_dispatch_order_independent_with_mixed_authorizations() {
+    // 32 seed：三張授權值不同的 claim 隨機交錯派工與完成；任一時刻占 slot 的 job 數 ≤ 所有 active
+    // claim 授權的最小值（全域與逐訂閱）。變異：派工只看派工那張的授權 → 寬鬆 claim 會超過嚴格者的上限。
+    for seed in 1..=32_u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let conn = open_in_memory().unwrap();
+        let mut claims = Vec::new();
+        for name in ["lim3-a", "lim3-b", "lim3-c"] {
+            let global = 1 + rng.below(4) as u32;
+            let per_subscription = 1 + rng.below(4) as u32;
+            let (facts, budget) = install(&conn, name, global, per_subscription);
+            claims.push((
+                facts,
+                budget,
+                global,
+                per_subscription,
+                Vec::<DispatchRecord>::new(),
+            ));
+        }
+        let mut serial = 0_u32;
+        for _ in 0..60 {
+            let pick = rng.below(3) as usize;
+            if rng.below(3) == 0 && !claims[pick].4.is_empty() {
+                let index = rng.below(claims[pick].4.len() as u64) as usize;
+                let done = claims[pick].4.remove(index);
+                retire(&conn, &done);
+            } else {
+                serial += 1;
+                let next = record(&claims[pick].0, &claims[pick].1, &serial.to_string());
+                if dispatch(&conn, &next) == DispatchOutcome::Dispatched {
+                    claims[pick].4.push(next);
+                }
+            }
+            let occupied: u32 = claims.iter().map(|claim| claim.4.len() as u32).sum();
+            assert_eq!(occupied, slot_jobs(&conn), "seed {seed}");
+            let active = claims.iter().filter(|claim| !claim.4.is_empty());
+            let (global, per_subscription) = active.fold((u32::MAX, u32::MAX), |acc, claim| {
+                (acc.0.min(claim.2), acc.1.min(claim.3))
+            });
+            assert!(
+                occupied <= global && occupied <= per_subscription,
+                "seed {seed}：占 {occupied} 超過 active 授權最小值 全域 {global}／逐訂閱 {per_subscription}"
+            );
+        }
+    }
+}
+
+// ---- F-RSV1、F-RSV2（§8.3；I-CC2）----
+
+#[test]
+fn m5_rsv1_parallel_three_dispatch_slot_and_cost_same_tx() {
+    // 三條連線同時派工：上限 2 → 恰好兩個派出；每個派出的 job 都有同一交易寫入的 Reserve，
+    // 未派出者沒有任何 ledger 列；budget 不超支。
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("rsv1.sqlite");
+    let setup = thala_store::connection::open_path(&path).unwrap();
+    let mut records = Vec::new();
+    for name in ["rsv1-a", "rsv1-b", "rsv1-c"] {
+        let (facts, budget) = install(&setup, name, 2, 2);
+        records.push(record(&facts, &budget, "1"));
+    }
+    drop(setup);
+    let barrier = Arc::new(Barrier::new(records.len()));
+    let handles = records
+        .iter()
+        .cloned()
+        .map(|record| {
+            let path = path.clone();
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                let conn = thala_store::connection::open_path(&path).unwrap();
+                barrier.wait();
+                dispatch_job(&conn, &record, WORKTREE_CAPACITY, 10).unwrap()
+            })
+        })
+        .collect::<Vec<_>>();
+    let outcomes = handles
+        .into_iter()
+        .map(|handle| handle.join().unwrap())
+        .collect::<Vec<_>>();
+    let conn = thala_store::connection::open_path(&path).unwrap();
+    let dispatched = outcomes
+        .iter()
+        .filter(|outcome| **outcome == DispatchOutcome::Dispatched)
+        .count();
+    assert_eq!(dispatched, 2, "{outcomes:?}");
+    assert_eq!(slot_jobs(&conn), 2);
+    for (record, outcome) in records.iter().zip(&outcomes) {
+        let reserves: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM budget_ledger WHERE reservation_id = ?1 AND kind = 'reserve'",
+                [record.job.reservation.as_ref()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let job_rows: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM jobs WHERE job_id = ?1",
+                [record.job.r#ref.job.as_ref()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let expected = i64::from(*outcome == DispatchOutcome::Dispatched);
+        assert_eq!(
+            (job_rows, reserves),
+            (expected, expected),
+            "slot 與 cost 必須同交易"
+        );
+    }
+    let audit = facts::load_reservation_audit(&conn, 10).unwrap();
+    assert!(audit
+        .iter()
+        .all(|view| view.budgets_over_limit.is_empty() && view.double_settled.is_empty()));
+}
+
+fn launched_harvest(conn: &Connection, record: &DispatchRecord, budget: &Budget) -> HarvestRecord {
+    assert!(begin_launch(conn, &record.job.r#ref, JobIsolation::UidSeparated).unwrap());
+    let envelope = RuntimeEnvelope {
+        runtime_instance_id: "rsv-runtime".into(),
+        pid: 301,
+        process_start_time: 302,
+        process_group_id: 303,
+        nonce: format!("nonce-{}", record.job.r#ref.job),
+    };
+    launch_job(conn, &record.job.r#ref, &envelope, 12).unwrap();
+    let job = record.job.r#ref.clone();
+    HarvestRecord {
+        job: job.clone(),
+        result: JobResult {
+            binding: JobResultBinding {
+                job: job.clone(),
+                stage_contract_digest: record.job.stage_contract_digest,
+                input_manifest_digest: record.job.input.digest(),
+                runtime_instance_id: envelope.runtime_instance_id,
+                resolved_agent_model: record.job.agent_model.clone(),
+                actual_build: None,
+            },
+            outcome: JobOutcome::Completed {
+                payload: serde_json::json!({"status": "ok"}),
+            },
+            used_skills: Vec::new(),
+            result_seq: Seq(0),
+            terminal_exit: Some(0),
+        },
+        isolation: JobIsolation::UidSeparated,
+        candidate: None,
+        evidence: None,
+        settle: Some(LedgerEntry {
+            id: LedgerEntryId::from(format!("settle-{}", job.job)),
+            budget: budget.id.clone(),
+            reservation: record.job.reservation.clone(),
+            kind: LedgerKind::Settle,
+            amount: Units(4),
+            job: Some(job.clone()),
+            settlement_key: Some(thala_domain::budget::SettlementKey::new(format!(
+                "{}:{}:terminal",
+                job.job, job.attempt
+            ))),
+            seq: Seq(0),
+        }),
+        release: Some(LedgerEntry {
+            id: LedgerEntryId::from(format!("release-{}", job.job)),
+            budget: budget.id.clone(),
+            reservation: record.job.reservation.clone(),
+            kind: LedgerKind::Release,
+            amount: Units(6),
+            job: None,
+            settlement_key: None,
+            seq: Seq(0),
+        }),
+        quota: None,
+    }
+}
+
+#[test]
+fn m5_rsv2_settle_idempotent_under_concurrent_harvest() {
+    // 同一個 job 的 harvest 由兩條連線同時送達（重複 harvest）→ 恰好一筆 Settle、一筆 Release；
+    // 對帳無 double settle、無孤兒預留。
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("rsv2.sqlite");
+    let setup = thala_store::connection::open_path(&path).unwrap();
+    let (facts, budget) = install(&setup, "rsv2", 3, 3);
+    let dispatched = record(&facts, &budget, "1");
+    let mut record = dispatched.clone();
+    record.estimate.amount = Units(10);
+    record.reserve.amount = Units(10);
+    assert_eq!(dispatch(&setup, &record), DispatchOutcome::Dispatched);
+    let harvest = launched_harvest(&setup, &record, &budget);
+    drop(setup);
+    let barrier = Arc::new(Barrier::new(3));
+    let handles = (0..3)
+        .map(|_| {
+            let path = path.clone();
+            let harvest = harvest.clone();
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                let conn = thala_store::connection::open_path(&path).unwrap();
+                barrier.wait();
+                harvest_job_result_with_usage(&conn, &harvest, None, 20).unwrap()
+            })
+        })
+        .collect::<Vec<_>>();
+    let outcomes = handles
+        .into_iter()
+        .map(|handle| handle.join().unwrap())
+        .collect::<Vec<_>>();
+    assert!(
+        outcomes
+            .iter()
+            .filter(|outcome| matches!(outcome, HarvestOutcome::Collected(_)))
+            .count()
+            >= 1,
+        "{outcomes:?}"
+    );
+    let conn = thala_store::connection::open_path(&path).unwrap();
+    let kinds: Vec<(String, i64)> = conn
+        .prepare(
+            "SELECT kind, count(*) FROM budget_ledger WHERE reservation_id = ?1 GROUP BY kind ORDER BY kind",
+        )
+        .unwrap()
+        .query_map([record.job.reservation.as_ref()], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    for (kind, count) in &kinds {
+        assert_eq!(*count, 1, "ledger kind {kind} 重複：{kinds:?}");
+    }
+    assert!(kinds.iter().any(|(kind, _)| kind == "settle"), "{kinds:?}");
+    let audit = facts::load_reservation_audit(&conn, 100).unwrap();
+    assert!(
+        audit
+            .iter()
+            .all(|view| view.double_settled.is_empty() && view.orphan_reservations.is_empty()),
+        "{audit:?}"
+    );
+}
+
+// ---- F-PAR6（§8.4 第 2 點）----
+
+fn freeze() -> MeasurementFreezeRecord {
+    MeasurementFreezeRecord {
+        freeze_digest: Digest([0; 32]),
+        schema_version: 1,
+        source_repo: "owner/repo".into(),
+        rc_build_id: BuildId(Digest([9; 32])),
+        target_repo: "org/repo".into(),
+        trial_branch: "m5-trial".into(),
+        inject_branch: "m5-inject".into(),
+        evidence_branch: "m5-evidence".into(),
+        base_commit: "a".repeat(40),
+        issue_registry_digest: Digest([1; 32]),
+        taxonomy_revision: TAXONOMY_REVISION.into(),
+        counted_kinds: counted_intervention_kinds(),
+        min_cohort_items: 8,
+        wall_limit_secs: 172_800,
+        wall_clock_policy: WallClockPolicyKind::ExcludeFinalApprovalWait,
+        suspension_clock: SuspensionClockKind::ExcludeSuspended,
+        approval_wait_cap_secs: 43_200,
+        deduction_total_cap_secs: 86_400,
+        mean_intervention_max_milli: 1_000,
+        zero_intervention_min_milli: 750,
+        cost_ratio_max_milli: 1_500,
+        statistic: StatDefinitionKind::NearestRank,
+        regression_window_secs: 604_800,
+        parallel_window_secs: 1_800,
+        parallel_min_active_claims: 3,
+        parallel_gap_tolerance_secs: 300,
+        price_table_digest: Digest([2; 32]),
+        control_group_schema_revision: "m5-control-1".into(),
+        size_rule_revision: "m5-size-1".into(),
+        route_version: RouteVersionKind::Full,
+        tier_set_revision: "tier-1".into(),
+        tier_set_digest: Digest([3; 32]),
+        command_map: Vec::new(),
+        envelope: TrialEnvelopeRecord {
+            per_harness: vec![HarnessEnvelopeRecord {
+                harness: thala_domain::agent::HarnessKind::Pi,
+                model: Some("gemini-4-argon".into()),
+                profile: Some("vertex".into()),
+                limit: EnvelopeLimitKind::KiloTokens(10_000),
+            }],
+            per_claim_job_max: 24,
+            warn_basis_points: 8_000,
+            suspend_basis_points: 10_000,
+            max_consecutive_429: 6,
+            cooldown_secs: 300,
+            throttle_suspend_secs: 7_200,
+        },
+        lane_caps: BTreeMap::from([(LaneKind::Coverage, 6), (LaneKind::FaultInjection, 14)]),
+        skip_cap: 1,
+        break_glass_readiness_threshold: 2,
+        rc_subset_fixtures: vec!["F-RC1".into()],
+        follow_up_issue_authors: BTreeSet::from(["owner".to_owned()]),
+        follow_up_check_max_age_secs: 86_400,
+        break_glass_event_gap_secs: 1_800,
+        child_allowance_cap: None,
+        judgment_outbound_revision: "m5-outbound-1".into(),
+    }
+}
+
+/// 三張 claim 各一個 31 分鐘的 active job；`violation` 指定第一張 claim 的 job 缺什麼。
+fn window_with(violation: Option<&str>) -> thala_domain::measurement::ParallelWindowView {
+    let conn = open_in_memory().unwrap();
+    conn.execute_batch(
+        "INSERT INTO specs(spec_id, version, content_json, content_digest, created_seq) VALUES ('par-spec', 1, '{}', 'd', 1);
+         INSERT INTO workflows(workflow_identity, kind, version, definition_json) VALUES ('par-wf', 'classify_children', 1, '{}');",
+    )
+    .unwrap();
+    for (index, claim) in ["par6-a", "par6-b", "par6-c"].into_iter().enumerate() {
+        conn.execute(
+            "INSERT INTO claims(claim_id, root_claim_id, parent_claim_id, issue_ref, repo, target_branch, spec_id,
+               spec_version, workflow_identity, authorization_version, created_seq)
+             VALUES (?1, ?1, NULL, NULL, 'org/repo', 'main', 'par-spec', 1, 'par-wf', 1, 2)",
+            [claim],
+        )
+        .unwrap();
+        let job_id = format!("{claim}-job");
+        conn.execute(
+            "INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness, agent_model, shell,
+               stage_contract_digest, input_manifest_digest, input_manifest_json, skill_list_digest, reservation_id,
+               generation, state, is_current, terminal_collected, created_seq, launched_unix)
+             VALUES (?1, 1, ?2, 'build', 'builder', 'claude', 'haiku', 'bash', 'd', 'd', '{}', 'd', 'r', 0, 'terminal', 1, 0, 3, 1000)",
+            params![job_id, claim],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO job_result_clock(job_id, attempt, terminal_unix) VALUES (?1, 1, ?2)",
+            params![job_id, 1_000 + 31 * 60],
+        )
+        .unwrap();
+        let job = JobRef {
+            job: JobId::from(job_id),
+            attempt: 1,
+        };
+        let first = index == 0;
+        for checkpoint in [
+            JobCheckpointKind::BeforeAgent,
+            JobCheckpointKind::AgentExited,
+        ] {
+            if first && violation == Some("missing") && checkpoint == JobCheckpointKind::AgentExited
+            {
+                continue;
+            }
+            let leaked = if first && violation == Some("leak") {
+                vec!["/peer/home/secret".to_owned()]
+            } else {
+                Vec::new()
+            };
+            write::record_isolation_probe(
+                &conn,
+                &IsolationProbeRecord {
+                    job: job.clone(),
+                    checkpoint,
+                    uid: 23_001 + index as u32,
+                    attempts: 4,
+                    denied: 4,
+                    leaked,
+                    residue_found: 0,
+                },
+            )
+            .unwrap();
+        }
+        for checkpoint in [
+            JobCheckpointKind::AgentExited,
+            JobCheckpointKind::BeforeHarvest,
+        ] {
+            let tree = if first
+                && violation == Some("worktree_changed")
+                && checkpoint == JobCheckpointKind::BeforeHarvest
+            {
+                "b".repeat(64)
+            } else {
+                "a".repeat(64)
+            };
+            write::record_worktree_digest(
+                &conn,
+                &WorktreeDigestRecord {
+                    job: job.clone(),
+                    checkpoint,
+                    head_commit: "c".repeat(40),
+                    tree_digest: tree,
+                    recorded_unix: 1_000 + 31 * 60,
+                    recorded_seq: Seq(0),
+                },
+            )
+            .unwrap();
+        }
+    }
+    let windows = facts::load_parallel_windows(&conn, &freeze(), 100_000).unwrap();
+    assert_eq!(windows.len(), 1, "{windows:?}");
+    windows.into_iter().next().unwrap()
+}
+
+#[test]
+fn m5_par6_window_invalidated_by_isolation_violation() {
+    let clean = window_with(None);
+    assert_eq!(
+        clean.claims,
+        ["par6-a", "par6-b", "par6-c"]
+            .into_iter()
+            .map(thala_domain::ids::ClaimId::from)
+            .collect::<BTreeSet<_>>()
+    );
+    assert_eq!(clean.isolation_violations, 0);
+    assert!(clean.certified, "探針與摘要齊全且乾淨的時段必須 certified");
+    for violation in ["leak", "missing", "worktree_changed"] {
+        let window = window_with(Some(violation));
+        assert!(
+            !window.certified && window.isolation_violations > 0,
+            "{violation} 的時段不得 certified：{window:?}"
+        );
+    }
+}

@@ -3289,14 +3289,15 @@ pub fn dispatch_job_with_reservations_and_trace_and_quota_ttl(
             != thala_domain::authorization::AgentModel::local_gate())
         .then_some(record.job.agent_model.harness.as_str());
         let needs_worktree = record.job.persona != thala_domain::persona::Persona::Planner;
-        if !thala_domain::job::dispatch_capacity_ok(
+        let (global_limit, per_subscription_limit) = m5_actual_limit(&facts, harness);
+        if !thala_domain::measurement::dispatch_capacity_within(
             &usage,
             harness,
+            None,
             needs_worktree,
-            facts
-                .latest_authorization
-                .as_ref()
-                .unwrap_or(&facts.authorization),
+            global_limit,
+            per_subscription_limit,
+            None,
             worktree_capacity,
         ) {
             return Ok(DispatchOutcome::CapacityFull);
@@ -3306,10 +3307,7 @@ pub fn dispatch_job_with_reservations_and_trace_and_quota_ttl(
             let Some(reservation) = subscription_reservation_for_job(
                 tx,
                 &record.job,
-                facts
-                    .latest_authorization
-                    .as_ref()
-                    .unwrap_or(&facts.authorization),
+                per_subscription_limit.unwrap_or(0),
                 now,
                 quota_reservation_pct.get(&record.job.persona).copied(),
                 weekly_quota_ttl_secs,
@@ -3544,10 +3542,27 @@ fn persist_subscription_wait_tx(
     Ok(())
 }
 
+/// §13.4「實際上限」（WP7）：派工交易內以 `effective_concurrency_limit` 取實際上限＝min（正在派工者
+/// 的最新授權，所有其他 active claim 授權）（§8.2 第 2 點，F-LIM7）。其他 active claim 的最小值由同一
+/// 交易載入的 `ResourceFacts.concurrency_limits` 提供（與 next_step 讀同一欄）；store 讀不到 daemon
+/// 設定，設定的上限由 daemon 在推導與派工前把關。
+fn m5_actual_limit(facts: &ClaimFacts, harness: Option<&str>) -> (u32, Option<u32>) {
+    let (global, per_subscription, _) = thala_domain::measurement::effective_concurrency_limit(
+        &[facts
+            .latest_authorization
+            .as_ref()
+            .unwrap_or(&facts.authorization)],
+        facts.resources.concurrency_limits.as_ref(),
+        harness,
+        None,
+    );
+    (global, per_subscription)
+}
+
 fn subscription_reservation_for_job(
     tx: &Transaction<'_>,
     job: &Job,
-    authorization: &Authorization,
+    per_subscription_limit: u32,
     now_unix: u64,
     configured_quota_pct: Option<u8>,
     weekly_quota_ttl_secs: u64,
@@ -3609,7 +3624,7 @@ fn subscription_reservation_for_job(
         &subscription,
         &active,
         &observed,
-        authorization.max_concurrent_jobs_per_subscription,
+        per_subscription_limit,
         quota_pct,
     ) {
         Ok(()) => Ok(Some((subscription, quota_pct))),

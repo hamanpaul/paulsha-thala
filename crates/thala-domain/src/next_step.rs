@@ -6043,8 +6043,23 @@ fn m5_child_claim_producers_hook() {}
 /// §13.4「tier 過濾」：模型獨立性判定之前（WP12 實作）。
 fn m5_tier_filter_hook() {}
 
-/// §13.4「實際上限」：資源段（WP7 實作）。
-fn m5_actual_limit_hook() {}
+/// §13.4「實際上限」：資源段（WP7 實作）。§8.2：實際上限＝min（設定，所有 active claim 授權最小值），
+/// 逐維計算。`ResourceFacts.concurrency_limits` 由 daemon 以設定與其他 active claim 授權的最小值收斂好，
+/// 本 claim 的授權在此再取一次最小值；None 時只看本 claim 授權（M1～M4 行為）。pi 的 provider 需要
+/// profile 表才能判定，domain 只判 harness 已決定 provider 者；pi 的 per_provider 由 daemon 派工前把關。
+fn m5_actual_limit_hook(
+    facts: &ClaimFacts,
+    model: &AgentModel,
+) -> (u32, Option<u32>, Option<(crate::trial::ProviderKind, u32)>) {
+    let provider = crate::measurement::provider_of(model, &[]);
+    let (global, per_subscription, per_provider) = crate::measurement::effective_concurrency_limit(
+        &[&facts.authorization],
+        facts.resources.concurrency_limits.as_ref(),
+        Some(model.harness.as_str()),
+        provider,
+    );
+    (global, per_subscription, provider.zip(per_provider))
+}
 
 fn producers_for_criterion(
     facts: &ClaimFacts,
@@ -7057,19 +7072,33 @@ fn candidate_depends_on_contract_violation(
 }
 
 fn resource_capacity_wait(facts: &ClaimFacts, model: &AgentModel) -> Option<WaitingCondition> {
-    m5_actual_limit_hook();
-    if facts.resources.running_jobs_global >= facts.authorization.max_concurrent_jobs_global {
+    let (global, per_subscription, per_provider) = m5_actual_limit_hook(facts, model);
+    if facts.resources.running_jobs_global >= global {
         return Some(WaitingCondition::AgentCapacity);
     }
-    if facts
-        .resources
-        .running_jobs_per_subscription
-        .get(&model.harness)
-        .copied()
-        .unwrap_or(0)
-        >= facts.authorization.max_concurrent_jobs_per_subscription
-    {
-        return Some(WaitingCondition::AgentCapacity);
+    if let Some(limit) = per_subscription {
+        if facts
+            .resources
+            .running_jobs_per_subscription
+            .get(&model.harness)
+            .copied()
+            .unwrap_or(0)
+            >= limit
+        {
+            return Some(WaitingCondition::AgentCapacity);
+        }
+    }
+    if let Some((provider, limit)) = per_provider {
+        if facts
+            .resources
+            .running_jobs_per_provider
+            .get(&provider)
+            .copied()
+            .unwrap_or(0)
+            >= limit
+        {
+            return Some(WaitingCondition::AgentCapacity);
+        }
     }
     (facts.resources.workspace_capacity == 0).then_some(WaitingCondition::WorkspaceCapacity)
 }

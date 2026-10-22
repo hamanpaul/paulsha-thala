@@ -2158,7 +2158,12 @@ pub(crate) fn load_claim_facts_in_transaction(
     let worktrees = load_worktrees(connection, id)?;
     let candidate_refs = load_candidate_refs(connection, id)?;
     let cleanup_candidate_references = load_cleanup_candidate_references(connection, id, &claim)?;
-    let resources = load_resources(connection, &authorization)?;
+    let mut resources = load_resources(connection, &authorization)?;
+    resources.concurrency_limits = active_concurrency_limits(
+        connection,
+        id,
+        [Some(&authorization), latest_authorization.as_ref()],
+    )?;
     let blocked_deadline_passed = authorization.blocked_ask_after_secs.is_none();
     // The schema has no daemon runtime authority. The empty value marks this external fact as
     // unavailable; adapters with the current runtime id supply it alongside the loaded facts.
@@ -2683,6 +2688,63 @@ fn load_candidate_refs(
         })
     })
     .collect()
+}
+
+/// §8.2 第 2～3 點（WP7「由 store 先算好」，§14.6 待記）：其他 active claim（占 slot：current Ready
+/// 或 launched 未收取）最新授權的逐維最小值。各判定點再以自己的授權經 `effective_concurrency_limit`
+/// 取最小值，即 min（本 claim，所有其他 active claim）。沒有其他 active claim、或它們都不比本 claim
+/// 任一授權版本更嚴時為 None：各判定點只看本 claim 授權，M1～M4 的 facts 逐欄不變。
+fn active_concurrency_limits(
+    connection: &Connection,
+    claim: &ClaimId,
+    own: [Option<&Authorization>; 2],
+) -> Result<Option<thala_domain::resource::ConcurrencyLimitRecord>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT a.content_json FROM authorization a
+         WHERE a.claim_id <> ?1
+           AND a.version = (SELECT max(b.version) FROM authorization b WHERE b.claim_id = a.claim_id)
+           AND a.claim_id IN (SELECT j.claim_id FROM jobs j
+             WHERE (j.state = 'ready' AND j.is_current = 1)
+                OR (j.state = 'launched' AND j.terminal_collected = 0))",
+    )?;
+    let others = statement
+        .query_map([claim.as_ref()], |row| row.get::<_, String>(0))?
+        .map(|row| decode::<Authorization>(&row?))
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(statement);
+    let (Some(global), Some(per_subscription)) = (
+        others
+            .iter()
+            .map(|auth| auth.max_concurrent_jobs_global)
+            .min(),
+        others
+            .iter()
+            .map(|auth| auth.max_concurrent_jobs_per_subscription)
+            .min(),
+    ) else {
+        return Ok(None);
+    };
+    let own = own.into_iter().flatten().collect::<Vec<_>>();
+    let own_global = own
+        .iter()
+        .map(|auth| auth.max_concurrent_jobs_global)
+        .max()
+        .unwrap_or(0);
+    let own_per_subscription = own
+        .iter()
+        .map(|auth| auth.max_concurrent_jobs_per_subscription)
+        .max()
+        .unwrap_or(0);
+    Ok(
+        (global < own_global || per_subscription < own_per_subscription).then(|| {
+            thala_domain::resource::ConcurrencyLimitRecord {
+                global,
+                default_per_subscription: per_subscription,
+                per_subscription: BTreeMap::new(),
+                per_provider: BTreeMap::new(),
+            }
+        }),
+    )
 }
 
 fn load_resources(

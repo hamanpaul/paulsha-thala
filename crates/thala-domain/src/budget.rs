@@ -273,7 +273,8 @@ pub fn ledger_apply(
         Some(LedgerKind::HoldSettle) => {
             next.kind == LedgerKind::HoldRelease
                 && next.settlement_key.is_none()
-                && next.amount.0 == held - hold_settled
+                // 歷史損毀（HoldSettle 大於 Hold）時不得 panic／wrap：以 checked_sub fail-closed。
+                && held.checked_sub(hold_settled) == Some(next.amount.0)
         }
         Some(LedgerKind::HoldRelease) => false,
     };
@@ -545,6 +546,14 @@ pub fn hold_settlement_for(
     }
     if own.iter().any(|entry| entry.kind == LedgerKind::HoldSettle) {
         return Err(HoldSettlementRefusalReason::HoldAlreadySettled);
+    }
+    // 呼叫端漏傳子樹（例如空切片）時不得把 hold 全額退回：hold 對應的子 claim 必須在 subtree_claims 內。
+    if let Some(child) = hold.0.strip_prefix(HOLD_RESERVATION_PREFIX) {
+        if !subtree_claims.iter().any(|(claim, _)| claim.0 == child) {
+            return Err(HoldSettlementRefusalReason::SubtreeOpen {
+                claim: ClaimId(child.to_owned()),
+            });
+        }
     }
     if let Some((claim, _)) = subtree_claims.iter().find(|(_, closed)| !closed) {
         return Err(HoldSettlementRefusalReason::SubtreeOpen {
@@ -1466,6 +1475,57 @@ mod tests {
             job,
             key.map(SettlementKey::new),
         )
+    }
+
+    #[test]
+    fn m5_bud1_corrupt_history_hold_release_does_not_panic() {
+        // 歷史損毀（HoldSettle 大於 Hold）時 HoldRelease 檢查不得 panic／wrap（WP1 審查 low #1）。
+        let budget = claim_budget(100);
+        let history = vec![
+            entry_for(1, "budget", &hold_id(), LedgerKind::Hold, 10, None, None),
+            entry_for(
+                2,
+                "budget",
+                &hold_id(),
+                LedgerKind::HoldSettle,
+                20,
+                None,
+                hold_key(),
+            ),
+        ];
+        let next = entry_for(
+            3,
+            "budget",
+            &hold_id(),
+            LedgerKind::HoldRelease,
+            0,
+            None,
+            None,
+        );
+        assert_eq!(
+            ledger_apply(&budget, &history, &next),
+            Err(LedgerError::InvalidTransition)
+        );
+    }
+
+    #[test]
+    fn m5_bud5_hold_settlement_refuses_when_child_missing_from_subtree() {
+        // 呼叫端漏傳子樹時不得把 hold 全額退回（WP1 審查 low #2）。
+        let hold = hold_reservation_id(&child());
+        let parent = vec![entry_for(
+            1,
+            "budget",
+            &hold.0,
+            LedgerKind::Hold,
+            40,
+            None,
+            None,
+        )];
+        let budgets = vec![child_budget(40)];
+        assert_eq!(
+            hold_settlement_for(&hold, &parent, &[], &budgets, &[]),
+            Err(HoldSettlementRefusalReason::SubtreeOpen { claim: child() })
+        );
     }
 
     #[test]

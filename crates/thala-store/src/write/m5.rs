@@ -801,8 +801,8 @@ pub fn record_egress_samples(
         let mut total = 0;
         for sample in samples {
             total += tx.execute(
-                "INSERT INTO egress_samples(job_id, attempt, proto, socket_state, observed_unix_ms, remote_addr)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO egress_samples(job_id, attempt, proto, socket_state, observed_unix_ms, remote_addr, uid)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![
                     sample.job.as_ref().map(|job| job.job.as_ref()),
                     sample.job.as_ref().map(|job| job.attempt),
@@ -810,6 +810,7 @@ pub fn record_egress_samples(
                     sample.socket_state,
                     unix(sample.observed_unix_ms, "observed_unix_ms")?,
                     sample.remote_addr,
+                    sample.uid,
                 ],
             )?;
         }

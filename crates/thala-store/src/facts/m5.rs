@@ -58,6 +58,10 @@ type LaneFields = (
 /// 單一場 suspend 區段：`(span_id, cause, started_unix, ended_unix)`（§4.5）。
 type SuspensionSpan = (String, SuspensionCauseKind, u64, Option<u64>);
 
+/// 試跑自身用量：(harness, api profile) → 凍結後開始之 job 的 `UsageRecord`（`trial_job_usage_since_freeze` 的回傳形狀）。
+type TrialUsageByHarness =
+    BTreeMap<(String, Option<String>), Vec<thala_domain::budget::UsageRecord>>;
+
 /// 單一 repo 內每張根 claim 的 job 區段集合（`load_parallel_windows` 的中間形狀）。
 type RepoClaimJobs = BTreeMap<ClaimId, Vec<(u64, u64, JobRef)>>;
 
@@ -1018,7 +1022,7 @@ pub fn load_isolation_probes(
 /// 全部外連樣本（依 sample_id）。
 pub fn load_egress_samples(connection: &Connection) -> Result<Vec<EgressSampleRecord>, StoreError> {
     let mut statement = connection.prepare(
-        "SELECT job_id, attempt, proto, socket_state, observed_unix_ms, remote_addr
+        "SELECT job_id, attempt, proto, socket_state, observed_unix_ms, remote_addr, uid
          FROM egress_samples ORDER BY sample_id",
     )?;
     let rows = statement.query_map([], |row| {
@@ -1029,10 +1033,11 @@ pub fn load_egress_samples(connection: &Connection) -> Result<Vec<EgressSampleRe
             row.get::<_, String>(3)?,
             row.get::<_, i64>(4)?,
             row.get::<_, String>(5)?,
+            row.get::<_, Option<u32>>(6)?,
         ))
     })?;
     rows.map(|row| {
-        let (job, attempt, proto, state, observed, remote) = row?;
+        let (job, attempt, proto, state, observed, remote, uid) = row?;
         Ok(EgressSampleRecord {
             job: match (job, attempt) {
                 (Some(job), Some(attempt)) => Some(JobRef {
@@ -1045,9 +1050,82 @@ pub fn load_egress_samples(connection: &Connection) -> Result<Vec<EgressSampleRe
             socket_state: state,
             observed_unix_ms: unsigned(observed, "observed_unix_ms")?,
             remote_addr: remote,
+            uid,
         })
     })
     .collect()
+}
+
+/// m5-contract-plus（§6.4 第 3 點；F-AUD4／F-AUD10）：以 `decision_clock.op_id` 對到 `decisions`，回傳該 decision 的
+/// kind；找不到（含 op_id 為 NULL 的 decision）→ None。同一 op_id 對到多筆時取 `created_seq` 最早者。唯讀。
+pub fn decision_kind_for_op_id(
+    connection: &Connection,
+    op_id: &str,
+) -> Result<Option<thala_domain::decision::DecisionKind>, StoreError> {
+    let row: Option<(String, String)> = connection
+        .query_row(
+            "SELECT d.kind, d.content_json FROM decision_clock k JOIN decisions d USING(decision_id)
+             WHERE k.op_id = ?1 ORDER BY d.created_seq, d.decision_id LIMIT 1",
+            [op_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    row.map(|(kind, content)| {
+        // 與 `load_decisions` 同一解碼：reject 只存 payload，其餘存完整 DecisionKind。
+        if kind == "reject" {
+            let payload: serde_json::Value = serde_json::from_str(&content)?;
+            Ok(serde_json::from_value(
+                serde_json::json!({ "reject": payload }),
+            )?)
+        } else {
+            Ok(serde_json::from_str(&content)?)
+        }
+    })
+    .transpose()
+}
+
+/// m5-contract-plus（§9.6 第 4 點，r2 finding 19）：凍結安裝之後開始（`jobs.created_seq` > `installed_seq`）的 job 的
+/// `job_usage`，依 (harness, api profile) 分組；profile 取 `job_api_reservations.profile`（訂閱型 harness 為 None）。
+/// 未知凍結 → `InvalidData`（不得回空用量）；尚無 usage 的 job 不列入。唯讀。
+pub fn trial_job_usage_since_freeze(
+    connection: &Connection,
+    freeze: &Digest,
+) -> Result<TrialUsageByHarness, StoreError> {
+    let installed_seq: i64 = connection
+        .query_row(
+            "SELECT installed_seq FROM measurement_freezes WHERE freeze_digest = ?1",
+            [freeze.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| StoreError::InvalidData(format!("凍結不存在：{freeze}")))?;
+    let mut statement = connection.prepare(
+        "SELECT u.job_id, u.attempt, r.profile FROM job_usage u JOIN jobs j USING(job_id, attempt)
+         LEFT JOIN job_api_reservations r USING(job_id, attempt)
+         WHERE j.created_seq > ?1 ORDER BY j.created_seq, u.job_id, u.attempt",
+    )?;
+    let rows = statement.query_map([installed_seq], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, u32>(1)?,
+            row.get::<_, Option<String>>(2)?,
+        ))
+    })?;
+    let mut grouped: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for row in rows {
+        let (job, attempt, profile) = row?;
+        let job = JobRef {
+            job: JobId::from(job),
+            attempt,
+        };
+        let record = super::load_job_usage(connection, &job)?
+            .ok_or_else(|| StoreError::InvalidData(format!("job_usage 讀取不一致：{}", job.job)))?;
+        grouped
+            .entry((record.agent_model.harness.clone(), profile))
+            .or_default()
+            .push(record);
+    }
+    Ok(grouped)
 }
 
 /// 全部 provider 限流事件。

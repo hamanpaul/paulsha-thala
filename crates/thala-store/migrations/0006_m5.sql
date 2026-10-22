@@ -462,6 +462,7 @@ CREATE TABLE egress_samples (
   socket_state TEXT NOT NULL,
   observed_unix_ms INTEGER NOT NULL,
   remote_addr TEXT NOT NULL,
+  uid INTEGER CHECK (uid IS NULL OR uid >= 0),
   CHECK ((job_id IS NULL) = (attempt IS NULL)),
   FOREIGN KEY (job_id, attempt) REFERENCES jobs(job_id, attempt)
 );

@@ -284,7 +284,8 @@ fn s12a_three_sites_agree_store_domain_next_step() {
     let mut provider_outcomes = Vec::new();
     for (model, provider) in scenarios {
         let conn = open_in_memory().unwrap();
-        let (active, active_budget) = install_with_model(&conn, "lim2-provider-active", 9, 9, Some(&model));
+        let (active, active_budget) =
+            install_with_model(&conn, "lim2-provider-active", 9, 9, Some(&model));
         let (candidate, candidate_budget) =
             install_with_model(&conn, "lim2-provider-candidate", 9, 9, Some(&model));
         assert_eq!(
@@ -309,7 +310,10 @@ fn s12a_three_sites_agree_store_domain_next_step() {
     }
     assert_eq!(
         provider_outcomes,
-        vec![("codex".to_owned(), false, false, false), ("claude".to_owned(), false, false, false)],
+        vec![
+            ("codex".to_owned(), false, false, false),
+            ("claude".to_owned(), false, false, false)
+        ],
         "per_provider 上限滿額時 store、domain 與 next_step 應一致拒絕派工"
     );
 }

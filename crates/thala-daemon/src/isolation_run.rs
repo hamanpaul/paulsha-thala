@@ -13,18 +13,21 @@
 //! - daemon 完全不讀 job 可寫目錄上的任何檔案（F-ISO9）。
 
 use std::fmt;
-use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rusqlite::{params, Connection, OptionalExtension};
 use thala_domain::intervention::JobCheckpointKind;
 use thala_domain::job::JobRef;
-use thala_domain::trial::IsolationProbeRecord;
+use thala_domain::trial::{isolation_verdict, IsolationProbeRecord, IsolationVerdict};
 
-use crate::probe_wire::{self, ProbeInput, ProbeOutput, MAX_WIRE_BYTES};
+use crate::config::DaemonConfig;
+use crate::probe_wire::{self, PeerSpec, PeerSurface, ProbeInput, ProbeOutput, MAX_WIRE_BYTES};
 
 /// 探針的固定安裝路徑（`docker/Dockerfile` 的 `/opt/thala/bin`，§13.5 第 16 列）。
 pub(crate) const PROBE_BINARY: &str = "/opt/thala/bin/thala-isolation-probe";
@@ -215,14 +218,162 @@ pub(crate) fn record_probe(
     Ok(record)
 }
 
+/// 規格 §9.1 第 2 點：launch 前以 root 視角列出 peer 路徑（其他 active 租約的 worktree、job HOME、
+/// skill／input 快照、attempt object 目錄、各自 UID 的 `/proc/<pid>/environ`／`fd`，以及 `/state`）。
+/// `exists_in_root_view` 由 root 的 stat 決定，探針的 ENOENT 只在路徑確實存在時才計為「被擋」（F-ISO7）。
+pub(crate) fn peer_targets(
+    connection: &Connection,
+    config: &DaemonConfig,
+    job: &JobRef,
+) -> io::Result<Vec<PeerSpec>> {
+    peer_targets_in(connection, config, job, Path::new("/proc"))
+}
+
+/// 同 [`peer_targets`]；`proc_root` 可注入（測試以假 /proc 取代真實程序表）。
+pub(crate) fn peer_targets_in(
+    connection: &Connection,
+    config: &DaemonConfig,
+    job: &JobRef,
+    proc_root: &Path,
+) -> io::Result<Vec<PeerSpec>> {
+    let paths = &config.paths;
+    let leases = thala_store::facts::load_uid_leases(connection, false).map_err(store_error)?;
+    let mut peers = Vec::new();
+    for lease in leases.iter().filter(|lease| lease.job != *job) {
+        let key = format!("{}@{}", lease.job.job, lease.job.attempt);
+        let claim = claim_of(connection, &lease.job)?;
+        // 與 `thala_domain::worktree::worktree_intent_for` 同一段路徑：root／claim／job／attempt。
+        let worktree = Path::new(&paths.worktree_root)
+            .join(claim)
+            .join(lease.job.job.to_string())
+            .join(lease.job.attempt.to_string());
+        push_peer(&mut peers, worktree, PeerSurface::Worktree);
+        push_peer(
+            &mut peers,
+            Path::new(&paths.job_home_root).join(&key),
+            PeerSurface::JobHome,
+        );
+        // spec_gap：§9.1 只稱「input 快照」未指定實體目錄；暫採 launch 每 attempt 的 skill 掛載目錄。
+        push_peer(
+            &mut peers,
+            Path::new(&paths.skill_mount_root).join(&key),
+            PeerSurface::Input,
+        );
+        // spec_gap：attempt object 目錄（`GIT_OBJECT_DIRECTORY`）在 PeerSurface 四值中無專屬標籤，暫標 Input。
+        push_peer(
+            &mut peers,
+            Path::new(&paths.attempt_objects_root).join(&key),
+            PeerSurface::Input,
+        );
+        for pid in proc_pids_with_uid(proc_root, lease.uid)? {
+            let process = proc_root.join(pid.to_string());
+            push_peer(&mut peers, process.join("environ"), PeerSurface::Proc);
+            push_peer(&mut peers, process.join("fd"), PeerSurface::Proc);
+        }
+    }
+    // `/state` 不屬任何租約，每次都列入。spec_gap：同上，PeerSurface 無 /state 標籤，暫標 Input。
+    push_peer(
+        &mut peers,
+        PathBuf::from(&paths.state_dir),
+        PeerSurface::Input,
+    );
+    Ok(peers)
+}
+
+fn push_peer(peers: &mut Vec<PeerSpec>, path: PathBuf, surface: PeerSurface) {
+    peers.push(PeerSpec {
+        exists_in_root_view: fs::symlink_metadata(&path).is_ok(),
+        path: path.to_string_lossy().into_owned(),
+        surface,
+    });
+}
+
+fn claim_of(connection: &Connection, job: &JobRef) -> io::Result<String> {
+    connection
+        .query_row(
+            "SELECT claim_id FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            params![job.job.as_ref(), job.attempt],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|error| io::Error::other(error.to_string()))?
+        .ok_or_else(|| {
+            io::Error::other(format!(
+                "租約對應的 jobs 列不存在：{}@{}",
+                job.job, job.attempt
+            ))
+        })
+}
+
+/// 掃描 `proc_root` 下任一 UID 欄（real／effective／saved／fs）等於 `uid` 的程序。
+/// 程序於掃描途中結束屬正常（略過）；status 格式不合則拒絕（fail-closed）。
+fn proc_pids_with_uid(proc_root: &Path, uid: u32) -> io::Result<Vec<u32>> {
+    let mut pids = Vec::new();
+    for entry in fs::read_dir(proc_root)? {
+        let entry = entry?;
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let text = match fs::read_to_string(entry.path().join("status")) {
+            Ok(text) => text,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let line = text
+            .lines()
+            .find(|line| line.starts_with("Uid:"))
+            .ok_or_else(|| io::Error::other(format!("/proc/{pid}/status 缺 Uid 欄")))?;
+        let columns = line["Uid:".len()..]
+            .split_whitespace()
+            .map(str::parse::<u32>)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| io::Error::other(format!("/proc/{pid}/status Uid 欄不合：{error}")))?;
+        if columns.len() != 4 {
+            return Err(io::Error::other(format!("/proc/{pid}/status Uid 欄數不合")));
+        }
+        if columns.contains(&uid) {
+            pids.push(pid);
+        }
+    }
+    pids.sort_unstable();
+    Ok(pids)
+}
+
+/// 規格 §9.1 第 2 點：以同一 job 的 BeforeAgent 與 AgentExited 兩列判定。讀取失敗或缺列一律 `Missing`
+/// （fail-closed，不得當 Clean）。attempts／denied 不一致由 domain 的 `isolation_verdict` 判為 `Diverged`；
+/// 任一側出現 leaked 則先判為 `Leak`（路徑資訊較完整，且同樣停線）。
+pub(crate) fn job_isolation_verdict(connection: &Connection, job: &JobRef) -> IsolationVerdict {
+    let Ok(probes) = thala_store::facts::load_isolation_probes(connection) else {
+        return IsolationVerdict::Missing { job: job.clone() };
+    };
+    let find = |checkpoint: JobCheckpointKind| {
+        probes
+            .iter()
+            .find(|probe| probe.job == *job && probe.checkpoint == checkpoint)
+    };
+    isolation_verdict(
+        find(JobCheckpointKind::BeforeAgent),
+        find(JobCheckpointKind::AgentExited),
+        job,
+    )
+}
+
+fn store_error(error: thala_store::connection::StoreError) -> io::Error {
+    io::Error::other(error.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::sync::Mutex;
     use thala_domain::ids::JobId;
+    use thala_domain::trial::IsolationVerdict;
+
+    use crate::probe_wire::PeerSurface;
 
     /// 寫出可執行的假探針；與其他測試的 fork 競爭以 `SCRIPT_LOCK` 序列化，避免 ETXTBSY。
     static SCRIPT_LOCK: Mutex<()> = Mutex::new(());
@@ -378,5 +529,245 @@ mod tests {
             forged,
             "daemon 不得改寫 job 可寫檔案"
         );
+    }
+
+    /// 補一個 jobs 列（同 claim、非 current，避免與既有 current 語意衝突）。
+    fn seed_job(connection: &rusqlite::Connection, job_id: &str, attempt: u32) {
+        connection
+            .execute(
+                "INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness,
+                                  agent_model, shell, stage_contract_digest, input_manifest_digest,
+                                  input_manifest_json, skill_list_digest, reservation_id,
+                                  generation, state, is_current, terminal_collected, created_seq)
+                   VALUES (?1, ?2, 'claim-1', 'stage-1', 'builder', 'codex', 'model-x', 'bash',
+                           'd-stage', 'd-manifest', '{}', 'd-skills', ?3, 0, 'launched', 0, 0, ?4)",
+                rusqlite::params![
+                    job_id,
+                    attempt,
+                    format!("res-{job_id}-{attempt}"),
+                    100 + attempt
+                ],
+            )
+            .expect("seed job");
+    }
+
+    fn seed_lease(
+        connection: &rusqlite::Connection,
+        lease_id: &str,
+        job_id: &str,
+        uid: u32,
+        released: bool,
+    ) {
+        let (cleared, released_seq) = if released {
+            (Some(8i64), Some(9i64))
+        } else {
+            (None, None)
+        };
+        connection
+            .execute(
+                "INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq,
+                                        processes_cleared_seq, released_seq)
+                   VALUES (?1, 'builder', ?2, ?2, ?3, 1, 4, ?4, ?5)",
+                rusqlite::params![lease_id, uid, job_id, cleared, released_seq],
+            )
+            .expect("seed lease");
+    }
+
+    /// F-ISO10（daemon 側判定，r2 finding 14）`m5_iso10_job_verdict_selects_this_attempt_and_checkpoints`：
+    /// 只讀本 job＋本 attempt 的兩個 checkpoint；一致 → Clean；denied 不同 → Diverged；缺 AgentExited → Missing；
+    /// 從未寫入探針 → Missing（fail-closed）；同 job 其他 attempt 的違規不得影響本 attempt。
+    #[test]
+    fn m5_iso10_job_verdict_selects_this_attempt_and_checkpoints() {
+        let connection = seeded_connection();
+        for attempt in 2..=4 {
+            seed_job(&connection, "job-1", attempt);
+        }
+        let at = |attempt: u32| JobRef {
+            job: JobId::from("job-1"),
+            attempt,
+        };
+        let probe =
+            |attempt: u32, checkpoint, denied: u32, leaked: Vec<String>| IsolationProbeRecord {
+                job: at(attempt),
+                checkpoint,
+                uid: 39999,
+                attempts: 2,
+                denied,
+                leaked,
+                residue_found: 0,
+            };
+        let write = |record: IsolationProbeRecord| {
+            thala_store::write::record_isolation_probe(&connection, &record).expect("probe row");
+        };
+        write(probe(1, JobCheckpointKind::BeforeAgent, 2, vec![]));
+        write(probe(1, JobCheckpointKind::AgentExited, 2, vec![]));
+        write(probe(2, JobCheckpointKind::BeforeAgent, 2, vec![]));
+        write(probe(2, JobCheckpointKind::AgentExited, 1, vec![]));
+        write(probe(3, JobCheckpointKind::BeforeAgent, 2, vec![]));
+        write(probe(4, JobCheckpointKind::BeforeAgent, 1, vec![]));
+        write(probe(
+            4,
+            JobCheckpointKind::AgentExited,
+            1,
+            vec!["/leaked".to_string()],
+        ));
+
+        assert_eq!(
+            job_isolation_verdict(&connection, &at(1)),
+            IsolationVerdict::Clean
+        );
+        assert_eq!(
+            job_isolation_verdict(&connection, &at(2)),
+            IsolationVerdict::Diverged { job: at(2) }
+        );
+        assert_eq!(
+            job_isolation_verdict(&connection, &at(3)),
+            IsolationVerdict::Missing { job: at(3) }
+        );
+        assert_eq!(
+            job_isolation_verdict(&connection, &at(4)),
+            IsolationVerdict::Leak {
+                job: at(4),
+                paths: vec!["/leaked".to_string()]
+            }
+        );
+        assert_eq!(
+            job_isolation_verdict(&connection, &at(9)),
+            IsolationVerdict::Missing { job: at(9) },
+            "從未寫入探針的 attempt 不得當 Clean"
+        );
+    }
+
+    /// `peer_targets_in` 的 root 視角清單（規格 §9.1 第 2 點）：
+    /// 排除本 job 與已釋放租約；其他 active 租約的 worktree、job HOME、skill 快照、attempt object 目錄、
+    /// 該 UID 的 `/proc/<pid>/environ`／`fd`，以及 `/state`；`exists_in_root_view` 由 stat 決定；worktree 路徑與
+    /// `worktree_intent_for` 一致。
+    #[test]
+    fn m5_iso1_peer_targets_list_other_active_leases_in_root_view() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let config = peer_config(root.path());
+        let connection = seeded_connection();
+        seed_job(&connection, "job-2", 1);
+        seed_job(&connection, "job-3", 1);
+        seed_lease(&connection, "job-1:1", "job-1", 39999, false);
+        seed_lease(&connection, "job-2:1", "job-2", 39998, false);
+        seed_lease(&connection, "job-3:1", "job-3", 39997, true);
+
+        // 本 job 的 worktree 存在，但不得出現在 peer 清單
+        fs::create_dir_all(Path::new(&config.paths.worktree_root).join("claim-1/job-1/1")).unwrap();
+        let peer_worktree = Path::new(&config.paths.worktree_root).join("claim-1/job-2/1");
+        fs::create_dir_all(&peer_worktree).unwrap();
+        fs::create_dir_all(Path::new(&config.paths.attempt_objects_root).join("job-2@1")).unwrap();
+        fs::create_dir_all(&config.paths.state_dir).unwrap();
+
+        // 假 /proc：4242 屬 39998（應列入）、4243 屬 1000、4244 屬已釋放租約的 UID 39997（皆不列入）
+        let proc_root = root.path().join("proc");
+        for (pid, uid) in [(4242u32, 39998u32), (4243, 1000), (4244, 39997)] {
+            let dir = proc_root.join(pid.to_string());
+            fs::create_dir_all(dir.join("fd")).unwrap();
+            fs::write(dir.join("environ"), b"X=1\0").unwrap();
+            fs::write(
+                dir.join("status"),
+                format!("Name:\tx\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n"),
+            )
+            .unwrap();
+        }
+
+        let key = "job-2@1";
+        let expected = vec![
+            (peer_worktree.clone(), true, PeerSurface::Worktree),
+            (
+                Path::new(&config.paths.job_home_root).join(key),
+                false,
+                PeerSurface::JobHome,
+            ),
+            (
+                Path::new(&config.paths.skill_mount_root).join(key),
+                false,
+                PeerSurface::Input,
+            ),
+            (
+                Path::new(&config.paths.attempt_objects_root).join(key),
+                true,
+                PeerSurface::Input,
+            ),
+            (
+                proc_root.join("4242").join("environ"),
+                true,
+                PeerSurface::Proc,
+            ),
+            (proc_root.join("4242").join("fd"), true, PeerSurface::Proc),
+            (
+                Path::new(&config.paths.state_dir).to_path_buf(),
+                true,
+                PeerSurface::Input,
+            ),
+        ];
+        let got = peer_targets_in(&connection, &config, &job(), &proc_root).expect("peers");
+        let got: Vec<(PathBuf, bool, PeerSurface)> = got
+            .into_iter()
+            .map(|peer| {
+                (
+                    PathBuf::from(peer.path),
+                    peer.exists_in_root_view,
+                    peer.surface,
+                )
+            })
+            .collect();
+        assert_eq!(got, expected);
+
+        let stage = thala_domain::plan::Stage {
+            id: thala_domain::ids::StageId::from("stage-1"),
+            persona: thala_domain::persona::Persona::Builder,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            required_skill_digests: BTreeSet::new(),
+            required_skill_names: BTreeSet::new(),
+        };
+        let intent = thala_domain::worktree::worktree_intent_for(
+            &JobRef {
+                job: JobId::from("job-2"),
+                attempt: 1,
+            },
+            &stage,
+            &thala_domain::ids::ClaimId::from("claim-1"),
+            None,
+            &config.paths.worktree_root,
+        );
+        assert_eq!(PathBuf::from(intent.path), peer_worktree);
+    }
+
+    /// 與 `m5_iso1_peer_targets_list_other_active_leases_in_root_view` 共用的設定：所有路徑都在 tempdir 下。
+    fn peer_config(root: &Path) -> crate::config::DaemonConfig {
+        let mut paths = crate::config::runtime_paths_from(root, root);
+        paths.state_dir = root.join("state").display().to_string();
+        paths.job_home_root = root.join("homes").display().to_string();
+        paths.attempt_objects_root = root.join("objects").display().to_string();
+        paths.worktree_root = root.join("worktrees").display().to_string();
+        let mut config = serde_json::from_value::<crate::config::DaemonConfig>(serde_json::json!({
+            "paths": paths,
+            "repo_dir": root.join("repo"),
+            "harness_tables": [],
+            "persona_uids": {},
+            "core_uid": null,
+            "same_uid_execution_enabled": false,
+            "discovery_concurrency": 1,
+            "launch_quota_max_age_secs": 60,
+            "job_timeout_secs": {},
+            "gate_timeout_secs": 60,
+            "straggler_grace_secs": 0,
+            "kill_grace_secs": 1,
+            "retention_secs": 60,
+            "tick_interval_ms": 10,
+            "worktree_capacity": 2,
+            "job_git_identity": ["thala", "thala@example.invalid"],
+            "powershell_bin": "pwsh",
+            "inherited_env": {},
+            "toolchain_executables": {},
+            "deployment": "container"
+        }))
+        .unwrap();
+        config.paths = paths;
+        config
     }
 }

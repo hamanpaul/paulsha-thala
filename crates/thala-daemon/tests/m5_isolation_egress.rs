@@ -223,6 +223,86 @@ fn m5_iso9_probe_result_via_pipe_not_job_writable_file() {
     );
 }
 
+// F-ISO10（Linux 層判定）`m5_iso10_post_agent_recheck_matches_pre_agent`（r2，finding 14）：
+// 以 store 直接寫假探針列，經 store 讀回後以 domain 判定：兩個 checkpoint 一致 → Clean；denied 不同
+// → Diverged；缺 AgentExited → Missing。daemon 端「依 job／attempt／checkpoint 選列」由
+// `isolation_run.rs` 的單元測試覆蓋（該模組為 pub(crate)，整合測試不可達）。
+#[test]
+fn m5_iso10_post_agent_recheck_matches_pre_agent() {
+    use thala_domain::ids::JobId;
+    use thala_domain::intervention::JobCheckpointKind;
+    use thala_domain::job::JobRef;
+    use thala_domain::trial::{isolation_verdict, IsolationProbeRecord, IsolationVerdict};
+
+    let connection = thala_store::connection::open_in_memory().expect("store");
+    connection
+        .execute_batch(
+            "INSERT INTO specs(spec_id, version, content_json, content_digest, created_seq)
+               VALUES ('spec-1', 1, '{}', 'd-spec', 1);
+             INSERT INTO workflows(workflow_identity, kind, version, definition_json)
+               VALUES ('wf-1', 'classify_children', 1, '{}');
+             INSERT INTO claims(claim_id, root_claim_id, parent_claim_id, issue_ref, repo,
+                                target_branch, spec_id, spec_version, workflow_identity,
+                                authorization_version, created_seq)
+               VALUES ('claim-1', 'claim-1', NULL, NULL, 'org/repo', 'main', 'spec-1', 1,
+                       'wf-1', 1, 2);",
+        )
+        .expect("seed claim");
+    for attempt in 1..=3u32 {
+        connection
+            .execute(
+                "INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness,
+                                  agent_model, shell, stage_contract_digest, input_manifest_digest,
+                                  input_manifest_json, skill_list_digest, reservation_id,
+                                  generation, state, is_current, terminal_collected, created_seq)
+                   VALUES ('job-1', ?1, 'claim-1', 'stage-1', 'builder', 'codex', 'model-x', 'bash',
+                           'd-stage', 'd-manifest', '{}', 'd-skills', ?2, 0, 'launched', 0, 0, ?3)",
+                rusqlite::params![attempt, format!("res-{attempt}"), 10 + attempt],
+            )
+            .expect("seed job");
+    }
+
+    let job = |attempt: u32| JobRef {
+        job: JobId::from("job-1"),
+        attempt,
+    };
+    let probe = |attempt: u32, checkpoint: JobCheckpointKind, denied: u32| IsolationProbeRecord {
+        job: job(attempt),
+        checkpoint,
+        uid: 39999,
+        attempts: 2,
+        denied,
+        leaked: Vec::new(),
+        residue_found: 0,
+    };
+    // attempt 1：兩次一致；attempt 2：AgentExited 的 denied 變少；attempt 3：缺 AgentExited。
+    for record in [
+        probe(1, JobCheckpointKind::BeforeAgent, 2),
+        probe(1, JobCheckpointKind::AgentExited, 2),
+        probe(2, JobCheckpointKind::BeforeAgent, 2),
+        probe(2, JobCheckpointKind::AgentExited, 1),
+        probe(3, JobCheckpointKind::BeforeAgent, 2),
+    ] {
+        thala_store::write::record_isolation_probe(&connection, &record).expect("probe row");
+    }
+
+    let rows = thala_store::facts::load_isolation_probes(&connection).expect("load probes");
+    let find = |attempt: u32, checkpoint: JobCheckpointKind| {
+        rows.iter()
+            .find(|row| row.job == job(attempt) && row.checkpoint == checkpoint)
+    };
+    let verdict = |attempt: u32| {
+        isolation_verdict(
+            find(attempt, JobCheckpointKind::BeforeAgent),
+            find(attempt, JobCheckpointKind::AgentExited),
+            &job(attempt),
+        )
+    };
+    assert_eq!(verdict(1), IsolationVerdict::Clean);
+    assert_eq!(verdict(2), IsolationVerdict::Diverged { job: job(2) });
+    assert_eq!(verdict(3), IsolationVerdict::Missing { job: job(3) });
+}
+
 fn names(dir: &Path) -> Vec<String> {
     let mut v: Vec<String> = fs::read_dir(dir)
         .unwrap()

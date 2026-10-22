@@ -17,7 +17,7 @@ policy_version: 1.0.17
 - 名詞政策（計畫 §21A P1）：對外文件、CLI、log、錯誤訊息只用統一名稱（claim、spec、驗收標準、plan、stage、gate、evidence、candidate、job、budget、準備、判斷、下一步、授權、snapshot、daemon、ship candidate、git 操作）；Rust 識別字用它們的英文直譯（`Claim`、`Spec`、`AcceptanceCriterion`、`Plan`、`Stage`、`Gate`、`Evidence`、`Candidate`、`Job`、`Budget`、`Preparation`、`Judgment`、`NextStep`、`Authorization`、`Snapshot`、`ShipCandidate`、`GitOperation`），不得再造另一套內部名（WorkSpec、PolicyGrant、ArtifactRevision 之類一律禁止）。
 - 不變式 V1～V8 與 merge gate C1～C9 是測試，不是文件：沒有對應測試的功能不算完成；測試必須測候選版本本身（#1302），不得讀寫使用者真實設定或 `$HOME` 下的真實狀態。
 - 工具鏈：Rust stable（2021 edition）、`rusqlite`（不用 ORM）；`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test` 必須全綠；`cargo check --target x86_64-pc-windows-gnu` 必須通過（雙平台契約）。
-- 模型分工（owner 10-08 裁決）：builder 用 Codex `gpt-6-luna`（effort xhigh）或 Claude Haiku；reviewer 用 Claude Sonnet；對抗審查用 Codex `gpt-6-astra`。
+- 模型分工（owner 10-08 裁決；2026-10-16 `m4-adversary-model` 更新）：builder 依 JEV 路由（Codex `gpt-6-luna`／`gpt-6.1-sol`、agy／Claude Haiku 等，額度逼近上限時進 luna 模式拆分子任務）；reviewer 用 Claude Sonnet（或 agy／`gemini-4-argon`／Claude 退路）；對抗審查用 Codex `gpt-6.1-sol`。
 - 每個工作包在各自 worktree（`../paulsha-thala-worktrees/<pkg>`）實作，合併後立即刪除 worktree 與分支，不留孤兒（計畫 §17F）。
 
 ## 動工前

@@ -7,6 +7,7 @@
 ## [Unreleased]
 
 ### Added
+- M4 容器化自我開發與真實環境出關（`feature/m4-core`）：完成單一 Docker 容器部署（`thala-init`、volume 組配與憑證／skill 世代同步）、host 端 `thala-ctl` 與 M4 `thala` 子命令、Core hot release 與 C8-D 自動回退／備份還原、C9 `thala-installer` 十七步取代、quota／API budget 與 pi fallback、本機 CAS merge 與 GitHub conditional refresh、逐 attempt UID 隔離與真實 harness 容器實機驗證（詳見 `docs/m4-exit-report.md` 與 `changelog.d/m4-core.md`）。
 - M4 本機 prod image 內含 agy（本機檔來源 `THALA_AGY_FILE`，sha256 核對）與 pi（npm lock 安裝、Anthropic `claude-haiku-5-5` 測試 profile、API budget 72,000 kilo_tokens）；詳見 `changelog.d/m4-core.md`。
 - M4 WP0a 骨架：`docs/m4-spec.md` 暫定版納入 naming lint；`rust-toolchain.toml` 鎖 1.96.1；CI container job 骨架（只 build）與 `docker/Dockerfile` 佔位；`code_paths` 加 `docker/**`、`scripts/container/**`。
 - astra 對抗審查修正：V1 `recursive_triggers`、V8 對帳綁 parent、live tip、evidence 最新一筆判定、`HeadMerged` 身分、全域並行統計。

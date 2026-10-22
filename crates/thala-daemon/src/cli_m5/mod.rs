@@ -9,6 +9,8 @@ use std::collections::BTreeMap;
 use crate::cli::CliError;
 use crate::config::DaemonConfig;
 
+mod trial;
+
 /// stub 子命令的回覆文字（與 `cli_m4::NOT_IMPLEMENTED` 相同）。
 pub(crate) const NOT_IMPLEMENTED: &str = "尚未實作";
 
@@ -22,11 +24,8 @@ pub(crate) struct StubArgs {
 /// M5 新增的頂層子命令（§4.14）。各變體在實作時改為包一個子檔的參數型別。
 #[derive(Debug, clap::Subcommand)]
 pub(crate) enum M5Command {
-    #[command(
-        about = "試跑 preflight、freeze、lane、issue、envelope（尚未實作）",
-        hide = true
-    )]
-    Trial(StubArgs),
+    #[command(about = "試跑 preflight、freeze、lane、issue、envelope（尚未實作）")]
+    Trial(trial::TrialArgs),
     #[command(about = "介入紀錄與 follow-up（尚未實作）", hide = true)]
     Intervene(StubArgs),
     #[command(about = "試跑報表與定稿（尚未實作）", hide = true)]
@@ -46,7 +45,12 @@ impl M5Command {
         config: &DaemonConfig,
         environment: &BTreeMap<String, String>,
     ) -> Result<String, CliError> {
-        let _ = (config, environment);
-        Err(CliError::Input(NOT_IMPLEMENTED))
+        match self {
+            Self::Trial(args) => trial::run(args, config, environment),
+            Self::Intervene(_) | Self::Report(_) | Self::Shadow(_) | Self::Ops(_) | Self::M5(_) => {
+                let _ = (config, environment);
+                Err(CliError::Input(NOT_IMPLEMENTED))
+            }
+        }
     }
 }

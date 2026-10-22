@@ -323,18 +323,16 @@ fn harvest_job(
     // M5 first-review quality（§10.4）：每份 reviewer evidence 配一列 review_quality。quality 解析
     // 永不失敗（parse_quality_block 一律回 Missing），寫入與 harvest 同一步驟（由 harvest 交易之外
     // 的獨立交易寫入，見下方）；不影響 verdict。只在 harvest 實際收取時寫，避免重放時重寫（F-RQ5）。
-    let quality_record = evidence
-        .as_ref()
-        .and_then(|evidence| {
-            build_reviewer_quality_record(
-                &facts.jobs,
-                job,
-                &launch,
-                &result,
-                evidence,
-                &config.quality_prompt_revision,
-            )
-        });
+    let quality_record = evidence.as_ref().and_then(|evidence| {
+        build_reviewer_quality_record(
+            &facts.jobs,
+            job,
+            &launch,
+            &result,
+            evidence,
+            &config.quality_prompt_revision,
+        )
+    });
     // D-27：builder 的 harvest 會匯入 attempt 物件（寫共用 store）並可能更新 builder ref，都是 git 效果；
     // 閘門關閉時本輪不收取此 job，稍後重試（與 processes_cleared 為 false 的提前返回相同）。
     if job.persona == thala_domain::persona::Persona::Builder

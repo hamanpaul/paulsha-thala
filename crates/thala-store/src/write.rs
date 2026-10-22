@@ -3288,16 +3288,15 @@ pub fn dispatch_job_with_reservations_and_trace_and_quota_ttl(
         let harness = (record.job.agent_model
             != thala_domain::authorization::AgentModel::local_gate())
         .then_some(record.job.agent_model.harness.as_str());
+        let provider = harness.and_then(crate::facts::store_provider_of_harness);
         let needs_worktree = record.job.persona != thala_domain::persona::Persona::Planner;
-        let (global_limit, per_subscription_limit) = m5_actual_limit(&facts, harness);
-        if !thala_domain::measurement::dispatch_capacity_within(
+        let (_, per_subscription_limit, _) = m5_actual_limit(&facts, harness, provider);
+        if !dispatch_capacity_ok_tx(
             &usage,
+            &facts,
             harness,
-            None,
+            provider,
             needs_worktree,
-            global_limit,
-            per_subscription_limit,
-            None,
             worktree_capacity,
         ) {
             return Ok(DispatchOutcome::CapacityFull);
@@ -3546,17 +3545,43 @@ fn persist_subscription_wait_tx(
 /// 的最新授權，所有其他 active claim 授權）（§8.2 第 2 點，F-LIM7）。其他 active claim 的最小值由同一
 /// 交易載入的 `ResourceFacts.concurrency_limits` 提供（與 next_step 讀同一欄）；store 讀不到 daemon
 /// 設定，設定的上限由 daemon 在推導與派工前把關。
-fn m5_actual_limit(facts: &ClaimFacts, harness: Option<&str>) -> (u32, Option<u32>) {
-    let (global, per_subscription, _) = thala_domain::measurement::effective_concurrency_limit(
+fn m5_actual_limit(
+    facts: &ClaimFacts,
+    harness: Option<&str>,
+    provider: Option<thala_domain::trial::ProviderKind>,
+) -> (u32, Option<u32>, Option<u32>) {
+    thala_domain::measurement::effective_concurrency_limit(
         &[facts
             .latest_authorization
             .as_ref()
             .unwrap_or(&facts.authorization)],
         facts.resources.concurrency_limits.as_ref(),
         harness,
-        None,
-    );
-    (global, per_subscription)
+        provider,
+    )
+}
+
+/// 派工交易的容量判定（§8.2 第 3 點，三處判定之一）：實際上限與 `dispatch_capacity_within` 同一路徑，
+/// 含 per_provider（以該 job 的 provider 計數）。
+fn dispatch_capacity_ok_tx(
+    usage: &thala_domain::job::SlotUsage,
+    facts: &ClaimFacts,
+    harness: Option<&str>,
+    provider: Option<thala_domain::trial::ProviderKind>,
+    needs_worktree: bool,
+    worktree_capacity: u32,
+) -> bool {
+    let (global, per_subscription, per_provider) = m5_actual_limit(facts, harness, provider);
+    thala_domain::measurement::dispatch_capacity_within(
+        usage,
+        harness,
+        provider,
+        needs_worktree,
+        global,
+        per_subscription,
+        per_provider,
+        worktree_capacity,
+    )
 }
 
 fn subscription_reservation_for_job(
@@ -9076,5 +9101,92 @@ mod release_promotion_backup_tests {
                 .unwrap(),
             1
         );
+    }
+}
+
+#[cfg(test)]
+mod m5_wp7_provider_tests {
+    use super::*;
+    use thala_domain::job::SlotUsage;
+    use thala_domain::resource::ConcurrencyLimitRecord;
+    use thala_domain::trial::ProviderKind;
+    use thala_testkit::builders::ClaimFactsBuilder;
+
+    fn facts_with(per_provider: &[(ProviderKind, u32)]) -> ClaimFacts {
+        let mut facts = ClaimFactsBuilder::development_m3().build();
+        facts.authorization.max_concurrent_jobs_global = 9;
+        facts.authorization.max_concurrent_jobs_per_subscription = 9;
+        facts.resources.concurrency_limits = Some(ConcurrencyLimitRecord {
+            global: 9,
+            default_per_subscription: 9,
+            per_subscription: BTreeMap::new(),
+            per_provider: per_provider.iter().copied().collect(),
+        });
+        facts
+    }
+
+    fn usage_per_provider(pending: &[(ProviderKind, u32)]) -> SlotUsage {
+        SlotUsage {
+            pending_ready_global: pending.iter().map(|(_, count)| count).sum(),
+            pending_ready_per_provider: pending.iter().copied().collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn s12a_store_dispatch_refuses_codex_job_at_per_provider_limit() {
+        // F-LIM6 store 半邊：OpenAi 上限 2、已有兩個 codex pending → 第 3 個 codex 不派；
+        // Anthropic 的 claude job 不受影響；pi（store 不計 provider）不受影響。
+        let facts = facts_with(&[(ProviderKind::OpenAi, 2)]);
+        let full = usage_per_provider(&[(ProviderKind::OpenAi, 2)]);
+        assert!(!dispatch_capacity_ok_tx(
+            &full,
+            &facts,
+            Some("codex"),
+            Some(ProviderKind::OpenAi),
+            true,
+            64
+        ));
+        assert!(dispatch_capacity_ok_tx(
+            &full,
+            &facts,
+            Some("claude"),
+            Some(ProviderKind::Anthropic),
+            true,
+            64
+        ));
+        assert!(dispatch_capacity_ok_tx(
+            &full,
+            &facts,
+            Some("pi"),
+            None,
+            true,
+            64
+        ));
+        // 只佔一個 OpenAi 名額：仍可派（1 + 1 ≤ 2）。
+        let one = usage_per_provider(&[(ProviderKind::OpenAi, 1)]);
+        assert!(dispatch_capacity_ok_tx(
+            &one,
+            &facts,
+            Some("codex"),
+            Some(ProviderKind::OpenAi),
+            true,
+            64
+        ));
+    }
+
+    #[test]
+    fn s12a_store_dispatch_without_configured_per_provider_is_m4_compatible() {
+        // 未設定 per_provider（M4 相容）：同樣的用量不因 provider 而拒絕。
+        let facts = facts_with(&[]);
+        let full = usage_per_provider(&[(ProviderKind::OpenAi, 5)]);
+        assert!(dispatch_capacity_ok_tx(
+            &full,
+            &facts,
+            Some("codex"),
+            Some(ProviderKind::OpenAi),
+            true,
+            64
+        ));
     }
 }

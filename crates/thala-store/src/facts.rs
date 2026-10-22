@@ -1297,14 +1297,43 @@ pub fn load_slot_usage(connection: &Connection) -> Result<SlotUsage, StoreError>
     )?;
     Ok(SlotUsage {
         pending_ready_global,
+        pending_ready_per_provider: provider_counts(&pending_ready_per_subscription),
         pending_ready_per_subscription,
         launched_global,
+        launched_per_provider: provider_counts(&launched_per_subscription),
         launched_per_subscription,
         live_worktrees: checked_count(live_worktrees, "live worktree")?,
         reserved_worktrees: checked_count(reserved_worktrees, "reserved worktree")?,
-        // per-provider 計數由後續子任務於 store 端填入；本子任務僅補編譯所需的預設值。
-        ..Default::default()
     })
+}
+
+/// §8.2 第 3 點（WP7）：store 端由 harness 對應 provider，與 `thala_domain::measurement::provider_of`
+/// 的 claude／codex／copilot 分支一致。pi 依 profile endpoint 判定，store 無 profile 表，不計入
+/// （由 daemon 派工前把關，`core_loop` 的 `provider_capacity_full`）。
+pub(crate) fn store_provider_of_harness(
+    harness: &str,
+) -> Option<thala_domain::trial::ProviderKind> {
+    use thala_domain::trial::ProviderKind;
+    match harness {
+        "claude" => Some(ProviderKind::Anthropic),
+        "codex" => Some(ProviderKind::OpenAi),
+        "copilot" => Some(ProviderKind::Copilot),
+        _ => None,
+    }
+}
+
+/// 由逐 harness 計數彙總為逐 provider 計數（不計入的 harness 略過）。
+fn provider_counts(
+    per_subscription: &BTreeMap<String, u32>,
+) -> BTreeMap<thala_domain::trial::ProviderKind, u32> {
+    let mut counts = BTreeMap::new();
+    for (harness, count) in per_subscription {
+        if let Some(provider) = store_provider_of_harness(harness) {
+            let entry: &mut u32 = counts.entry(provider).or_insert(0);
+            *entry = entry.saturating_add(*count);
+        }
+    }
+    counts
 }
 
 fn count_job_groups(

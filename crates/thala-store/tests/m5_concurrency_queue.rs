@@ -277,6 +277,51 @@ fn s12a_dispatch_order_independent_with_mixed_authorizations() {
     }
 }
 
+// ---- per-provider 用量計數（§8.2 第 3 點；F-LIM6 store 半邊）----
+
+#[test]
+fn s12a_slot_usage_counts_per_provider_by_harness() {
+    // codex 的 pending 計入 OpenAi、claude 的 pending 計入 Anthropic；pi 不計入 store 側（daemon 把關）。
+    // 用量與全域、逐訂閱計數同一 SQL 謂詞（current Ready 與 launched 未收取）。
+    let conn = open_in_memory().unwrap();
+    let (codex, codex_budget) = install(&conn, "pp-codex", 9, 9);
+    let (claude, claude_budget) = install(&conn, "pp-claude", 9, 9);
+    let codex1 = record(&codex, &codex_budget, "1");
+    let codex2 = record(&codex, &codex_budget, "2");
+    let mut claude1 = record(&claude, &claude_budget, "1");
+    claude1.job.agent_model = thala_domain::authorization::AgentModel {
+        harness: "claude".into(),
+        model: "claude-haiku-5-5".into(),
+    };
+    assert_eq!(dispatch(&conn, &codex1), DispatchOutcome::Dispatched);
+    assert_eq!(dispatch(&conn, &codex2), DispatchOutcome::Dispatched);
+    assert_eq!(dispatch(&conn, &claude1), DispatchOutcome::Dispatched);
+    let usage = facts::load_slot_usage(&conn).unwrap();
+    assert_eq!(usage.pending_ready_global, 3);
+    assert_eq!(
+        usage.pending_ready_per_provider,
+        BTreeMap::from([
+            (thala_domain::trial::ProviderKind::OpenAi, 2),
+            (thala_domain::trial::ProviderKind::Anthropic, 1),
+        ])
+    );
+    assert!(usage.launched_per_provider.is_empty());
+    // 已 launch 的 codex job 改計入 launched_per_provider，pending 扣除。
+    launched_harvest(&conn, &codex1, &codex_budget);
+    let usage = facts::load_slot_usage(&conn).unwrap();
+    assert_eq!(
+        usage.launched_per_provider,
+        BTreeMap::from([(thala_domain::trial::ProviderKind::OpenAi, 1)])
+    );
+    assert_eq!(
+        usage.pending_ready_per_provider,
+        BTreeMap::from([
+            (thala_domain::trial::ProviderKind::OpenAi, 1),
+            (thala_domain::trial::ProviderKind::Anthropic, 1),
+        ])
+    );
+}
+
 // ---- F-RSV1、F-RSV2（§8.3；I-CC2）----
 
 #[test]

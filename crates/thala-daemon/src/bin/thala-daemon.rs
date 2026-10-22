@@ -2521,6 +2521,7 @@ fn harness_name(harness: thala_domain::agent::HarnessKind) -> &'static str {
         thala_domain::agent::HarnessKind::Claude => "claude",
         thala_domain::agent::HarnessKind::Agy => "agy",
         thala_domain::agent::HarnessKind::Pi => "pi",
+        thala_domain::agent::HarnessKind::Copilot => "copilot",
     }
 }
 

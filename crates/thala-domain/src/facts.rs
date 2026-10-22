@@ -76,6 +76,9 @@ pub struct ClaimFacts {
     pub launch_pending_jobs: BTreeSet<crate::job::JobRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adopted_skill_list: Option<crate::skill::SkillListSnapshot>,
+    /// M5 additive（§4.3a）：store 由 child_claim_spawns 讀出。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub child_spawns: Vec<crate::child_claim::ChildClaimSpawnRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -239,6 +242,8 @@ pub(crate) mod tests {
                 require_plan_review_on_risk: false,
                 blocked_ask_after_secs: None,
                 same_uid_opt_in: false,
+                measurement_freeze: None,
+                child_claim_allowance: None,
             },
             authorization_latest_version: 1,
             latest_authorization: None,
@@ -271,6 +276,10 @@ pub(crate) mod tests {
                 running_jobs_per_subscription: BTreeMap::new(),
                 workspace_capacity: 0,
                 subscription_reservations: Vec::new(),
+                concurrency_limits: None,
+                running_jobs_per_provider: Default::default(),
+                capability_tiers: None,
+                reviewer_tier_rule: Default::default(),
             },
             blocked_deadline_passed: false,
             current_runtime_instance_id: "runtime".into(),
@@ -285,6 +294,7 @@ pub(crate) mod tests {
             exited_process_trees: BTreeSet::new(),
             launch_pending_jobs: BTreeSet::new(),
             adopted_skill_list: None,
+            child_spawns: Vec::new(),
         }
     }
 

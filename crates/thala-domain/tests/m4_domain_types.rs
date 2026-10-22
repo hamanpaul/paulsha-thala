@@ -91,6 +91,7 @@ fn profile() -> ApiProfileRecord {
         unit_kind: BudgetUnitKind::KiloTokens,
         reserve_units_per_job: Units(100),
         budget_version: 1,
+        provider_env: Default::default(),
     }
 }
 
@@ -443,6 +444,10 @@ fn resources(subscriptions: Vec<SubscriptionAvailability>, api_remaining: u64) -
         running_jobs_per_subscription: BTreeMap::new(),
         workspace_capacity: 1,
         subscription_reservations: Vec::new(),
+        concurrency_limits: None,
+        running_jobs_per_provider: Default::default(),
+        capability_tiers: None,
+        reviewer_tier_rule: Default::default(),
     }
 }
 

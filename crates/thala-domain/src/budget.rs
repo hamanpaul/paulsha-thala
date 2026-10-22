@@ -152,6 +152,12 @@ pub enum LedgerKind {
     Usage,
     Settle,
     Release,
+    /// r5：hold 類 reservation 的起點；只能記在 claim-scope budget；無 job、無 settlement_key；amount > 0。
+    Hold,
+    /// r5：子樹全部終態後，把子樹 settle 合計轉成本 budget 的已結算；無 job；settlement_key 必為 "hold-settle:<child>"。
+    HoldSettle,
+    /// r5：退回 held − hold_settled（可為 0）；無 job、無 key；hold 類終態。
+    HoldRelease,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -214,7 +220,9 @@ pub fn ledger_apply(
         }
     }
 
-    if (next.kind == LedgerKind::Settle) != next.settlement_key.is_some() {
+    if matches!(next.kind, LedgerKind::Settle | LedgerKind::HoldSettle)
+        != next.settlement_key.is_some()
+    {
         return Err(LedgerError::InvalidTransition);
     }
 
@@ -227,8 +235,26 @@ pub fn ledger_apply(
     }
 
     let last = reservation.iter().max_by_key(|entry| entry.seq.0);
+    let hold_child = next
+        .reservation
+        .0
+        .strip_prefix(HOLD_RESERVATION_PREFIX)
+        .filter(|child| !child.is_empty());
+    // r5（§4.3b）：hold 類 reservation 的 held／已 HoldSettle 金額；兩者各恰一筆由轉移表保證。
+    let held = sum_reservation(&reservation, LedgerKind::Hold);
+    let hold_settled = sum_reservation(&reservation, LedgerKind::HoldSettle);
     let valid_transition = match last.map(|entry| entry.kind) {
-        None => next.kind == LedgerKind::Estimate,
+        None if next.kind == LedgerKind::Hold => {
+            budget.scope == BudgetScope::Claim
+                && hold_child.is_some()
+                && next.job.is_none()
+                && next.settlement_key.is_none()
+                && next.amount.0 > 0
+        }
+        None => {
+            next.kind == LedgerKind::Estimate
+                && !next.reservation.0.starts_with(HOLD_RESERVATION_PREFIX)
+        }
         Some(LedgerKind::Estimate) => next.kind == LedgerKind::Reserve,
         Some(LedgerKind::Reserve) => next.kind == LedgerKind::Bind,
         Some(LedgerKind::Bind | LedgerKind::Usage) => {
@@ -236,6 +262,20 @@ pub fn ledger_apply(
         }
         Some(LedgerKind::Settle) => next.kind == LedgerKind::Release,
         Some(LedgerKind::Release) => false,
+        Some(LedgerKind::Hold) => {
+            next.kind == LedgerKind::HoldSettle
+                && hold_child.is_some_and(|child| {
+                    next.settlement_key.as_ref()
+                        == Some(&hold_settlement_key(&ClaimId(child.to_owned())))
+                })
+                && next.amount.0 <= held
+        }
+        Some(LedgerKind::HoldSettle) => {
+            next.kind == LedgerKind::HoldRelease
+                && next.settlement_key.is_none()
+                && next.amount.0 == held - hold_settled
+        }
+        Some(LedgerKind::HoldRelease) => false,
     };
     if !valid_transition {
         return Err(LedgerError::InvalidTransition);
@@ -245,6 +285,13 @@ pub fn ledger_apply(
         next.kind,
         LedgerKind::Bind | LedgerKind::Usage | LedgerKind::Settle
     ) && next.job.is_none()
+    {
+        return Err(LedgerError::InvalidTransition);
+    }
+    if matches!(
+        next.kind,
+        LedgerKind::Hold | LedgerKind::HoldSettle | LedgerKind::HoldRelease
+    ) && next.job.is_some()
     {
         return Err(LedgerError::InvalidTransition);
     }
@@ -287,6 +334,13 @@ pub fn ledger_apply(
     Ok(())
 }
 
+fn sum_reservation(reservation: &[&LedgerEntry], kind: LedgerKind) -> u64 {
+    reservation
+        .iter()
+        .filter(|entry| entry.kind == kind)
+        .fold(0_u64, |sum, entry| sum.saturating_add(entry.amount.0))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Balance {
@@ -315,6 +369,12 @@ pub fn balance(budget: &Budget, history: &[LedgerEntry]) -> Balance {
             }
             LedgerKind::Release => reserved = reserved.saturating_sub(entry.amount.0),
             LedgerKind::Estimate | LedgerKind::Bind | LedgerKind::Usage => {}
+            LedgerKind::Hold => reserved = reserved.saturating_add(entry.amount.0),
+            LedgerKind::HoldSettle => {
+                reserved = reserved.saturating_sub(entry.amount.0);
+                settled = settled.saturating_add(entry.amount.0);
+            }
+            LedgerKind::HoldRelease => reserved = reserved.saturating_sub(entry.amount.0),
         }
     }
 
@@ -434,6 +494,100 @@ pub fn pi_dispatchable_remaining(profile_remaining: Units, reserve_per_job: Unit
     } else {
         profile_remaining
     }
+}
+
+/// r5：Core 檢查點的結算金額（hold_settlement_for 的 Ok）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HoldSettlementOutcome {
+    pub held: Units,
+    pub settle: Units,
+    pub release: Units,
+}
+
+/// r5：檢查點拒絕結算的原因（純函式結果；Core 下一 tick 重判，不是錯誤）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HoldSettlementRefusalReason {
+    HoldMissing,
+    HoldAlreadySettled,
+    SubtreeOpen { claim: ClaimId },
+    SubtreeReservationOpen { reservation: ReservationId },
+    SettledExceedsHold { settled: Units, held: Units },
+}
+
+pub const HOLD_RESERVATION_PREFIX: &str = "hold:";
+
+/// "hold:<child>"；job 類 reservation 的 id 不得以此前綴開頭（ledger_apply 檢查）。
+pub fn hold_reservation_id(child: &ClaimId) -> ReservationId {
+    ReservationId(format!("{HOLD_RESERVATION_PREFIX}{child}"))
+}
+
+/// "hold-settle:<child>"。
+pub fn hold_settlement_key(child: &ClaimId) -> SettlementKey {
+    SettlementKey::new(format!("hold-settle:{child}"))
+}
+
+/// r5 Core 檢查點（純函式）。全部終態才回 Ok。
+pub fn hold_settlement_for(
+    hold: &ReservationId,
+    parent_history: &[LedgerEntry],
+    subtree_claims: &[(ClaimId, bool)],
+    subtree_budgets: &[Budget],
+    subtree_history: &[LedgerEntry],
+) -> Result<HoldSettlementOutcome, HoldSettlementRefusalReason> {
+    let own: Vec<_> = parent_history
+        .iter()
+        .filter(|entry| &entry.reservation == hold)
+        .collect();
+    if !own.iter().any(|entry| entry.kind == LedgerKind::Hold) {
+        return Err(HoldSettlementRefusalReason::HoldMissing);
+    }
+    if own.iter().any(|entry| entry.kind == LedgerKind::HoldSettle) {
+        return Err(HoldSettlementRefusalReason::HoldAlreadySettled);
+    }
+    if let Some((claim, _)) = subtree_claims.iter().find(|(_, closed)| !closed) {
+        return Err(HoldSettlementRefusalReason::SubtreeOpen {
+            claim: claim.clone(),
+        });
+    }
+    let budget_ids: BTreeSet<_> = subtree_budgets.iter().map(|budget| &budget.id).collect();
+    let subtree: Vec<_> = subtree_history
+        .iter()
+        .filter(|entry| budget_ids.contains(&entry.budget))
+        .collect();
+    let mut last_by_reservation = std::collections::BTreeMap::new();
+    for entry in &subtree {
+        last_by_reservation
+            .entry(&entry.reservation)
+            .and_modify(|last: &mut &LedgerEntry| {
+                if entry.seq.0 >= last.seq.0 {
+                    *last = entry;
+                }
+            })
+            .or_insert(*entry);
+    }
+    if let Some((reservation, _)) = last_by_reservation
+        .iter()
+        .find(|(_, last)| last.kind != LedgerKind::Release)
+    {
+        return Err(HoldSettlementRefusalReason::SubtreeReservationOpen {
+            reservation: (*reservation).clone(),
+        });
+    }
+    let held = sum_reservation(&own, LedgerKind::Hold);
+    let settle = sum_reservation(&subtree, LedgerKind::Settle);
+    if settle > held {
+        return Err(HoldSettlementRefusalReason::SettledExceedsHold {
+            settled: Units(settle),
+            held: Units(held),
+        });
+    }
+    Ok(HoldSettlementOutcome {
+        held: Units(held),
+        settle: Units(settle),
+        release: Units(held - settle),
+    })
 }
 
 #[cfg(test)]
@@ -831,6 +985,642 @@ mod tests {
         assert_eq!(
             root_cost(&ClaimId("root".to_owned()), &claims, &budgets, &ledger),
             Units(7)
+        );
+    }
+
+    // ---- M5 WP1：hold 類 reservation（規格 §4.3b；F-BUD1～F-BUD5、F-BUD10）----
+
+    const ALL_KINDS: [LedgerKind; 9] = [
+        LedgerKind::Estimate,
+        LedgerKind::Reserve,
+        LedgerKind::Bind,
+        LedgerKind::Usage,
+        LedgerKind::Settle,
+        LedgerKind::Release,
+        LedgerKind::Hold,
+        LedgerKind::HoldSettle,
+        LedgerKind::HoldRelease,
+    ];
+
+    fn child() -> ClaimId {
+        ClaimId("child".to_owned())
+    }
+
+    fn hold_id() -> String {
+        hold_reservation_id(&child()).0
+    }
+
+    fn hold_key() -> Option<SettlementKey> {
+        Some(hold_settlement_key(&child()))
+    }
+
+    /// 最後一筆為 `last` 的同一 reservation 歷史；`None` 為空歷史。
+    fn history_ending_with(last: Option<LedgerKind>) -> Vec<LedgerEntry> {
+        let job_chain = [
+            entry(1, LedgerKind::Estimate, 10, None, None),
+            entry(2, LedgerKind::Reserve, 10, None, None),
+            entry(3, LedgerKind::Bind, 10, Some(job()), None),
+            entry(4, LedgerKind::Usage, 4, Some(job()), None),
+            entry(
+                5,
+                LedgerKind::Settle,
+                4,
+                Some(job()),
+                Some(SettlementKey::new("job:1:terminal")),
+            ),
+            entry(6, LedgerKind::Release, 6, None, None),
+        ];
+        let hold_chain = [
+            entry_for(1, "budget", &hold_id(), LedgerKind::Hold, 40, None, None),
+            entry_for(
+                2,
+                "budget",
+                &hold_id(),
+                LedgerKind::HoldSettle,
+                15,
+                None,
+                hold_key(),
+            ),
+            entry_for(
+                3,
+                "budget",
+                &hold_id(),
+                LedgerKind::HoldRelease,
+                25,
+                None,
+                None,
+            ),
+        ];
+        match last {
+            None => Vec::new(),
+            Some(kind) => {
+                if let Some(index) = job_chain.iter().position(|entry| entry.kind == kind) {
+                    job_chain[..=index].to_vec()
+                } else {
+                    let index = hold_chain
+                        .iter()
+                        .position(|entry| entry.kind == kind)
+                        .unwrap();
+                    hold_chain[..=index].to_vec()
+                }
+            }
+        }
+    }
+
+    fn sum_kind(history: &[LedgerEntry], kind: LedgerKind) -> u64 {
+        history
+            .iter()
+            .filter(|entry| entry.kind == kind)
+            .map(|entry| entry.amount.0)
+            .sum()
+    }
+
+    /// 每種 kind 的「形狀正確」下一筆（金額依歷史算出正確值，只讓轉移本身決定結果）。
+    fn well_formed_next(history: &[LedgerEntry], kind: LedgerKind) -> LedgerEntry {
+        let hold_class = matches!(
+            kind,
+            LedgerKind::Hold | LedgerKind::HoldSettle | LedgerKind::HoldRelease
+        );
+        let reservation = history.last().map_or_else(
+            || {
+                if hold_class {
+                    hold_id()
+                } else {
+                    "reservation".to_owned()
+                }
+            },
+            |entry| entry.reservation.0.clone(),
+        );
+        let (amount, job, key) = match kind {
+            LedgerKind::Estimate | LedgerKind::Reserve => (10, None, None),
+            LedgerKind::Bind => (10, Some(job()), None),
+            LedgerKind::Usage => (1, Some(job()), None),
+            LedgerKind::Settle => (1, Some(job()), Some(SettlementKey::new("job:1:next"))),
+            LedgerKind::Release => (
+                sum_kind(history, LedgerKind::Reserve)
+                    .saturating_sub(sum_kind(history, LedgerKind::Settle)),
+                None,
+                None,
+            ),
+            LedgerKind::Hold => (40, None, None),
+            LedgerKind::HoldSettle => (15, None, hold_key()),
+            LedgerKind::HoldRelease => (
+                sum_kind(history, LedgerKind::Hold)
+                    .saturating_sub(sum_kind(history, LedgerKind::HoldSettle)),
+                None,
+                None,
+            ),
+        };
+        entry_for(100, "budget", &reservation, kind, amount, job, key)
+    }
+
+    #[test]
+    fn m5_bud1_hold_transition_table() {
+        let allowed: BTreeSet<(Option<LedgerKind>, LedgerKind)> = [
+            (None, LedgerKind::Estimate),
+            (None, LedgerKind::Hold),
+            (Some(LedgerKind::Estimate), LedgerKind::Reserve),
+            (Some(LedgerKind::Reserve), LedgerKind::Bind),
+            (Some(LedgerKind::Bind), LedgerKind::Usage),
+            (Some(LedgerKind::Bind), LedgerKind::Settle),
+            (Some(LedgerKind::Usage), LedgerKind::Usage),
+            (Some(LedgerKind::Usage), LedgerKind::Settle),
+            (Some(LedgerKind::Settle), LedgerKind::Release),
+            (Some(LedgerKind::Hold), LedgerKind::HoldSettle),
+            (Some(LedgerKind::HoldSettle), LedgerKind::HoldRelease),
+        ]
+        .into_iter()
+        .collect();
+        let budget = claim_budget(100);
+        let rows = std::iter::once(None).chain(ALL_KINDS.iter().copied().map(Some));
+        let mut cells = 0;
+        for last in rows {
+            let history = history_ending_with(last);
+            for next_kind in ALL_KINDS {
+                let next = well_formed_next(&history, next_kind);
+                let result = ledger_apply(&budget, &history, &next);
+                if allowed.contains(&(last, next_kind)) {
+                    assert_eq!(result, Ok(()), "{last:?} -> {next_kind:?}");
+                } else {
+                    // 重送已用過的 hold-settle key 由既有檢查先回 DuplicateSettlement；兩者皆為拒絕。
+                    assert!(
+                        matches!(
+                            result,
+                            Err(LedgerError::InvalidTransition | LedgerError::DuplicateSettlement)
+                        ),
+                        "{last:?} -> {next_kind:?}: {result:?}"
+                    );
+                }
+                cells += 1;
+            }
+        }
+        assert_eq!(cells, 90, "10×9 轉移矩陣逐格");
+    }
+
+    #[test]
+    fn m5_bud1_hold_entry_shape_constraints() {
+        let budget = claim_budget(100);
+        let invalid = |budget: &Budget, history: &[LedgerEntry], next: LedgerEntry| {
+            assert_eq!(
+                ledger_apply(budget, history, &next),
+                Err(LedgerError::InvalidTransition),
+                "{next:?}"
+            );
+        };
+        let hold = |amount, job, key| {
+            entry_for(1, "budget", &hold_id(), LedgerKind::Hold, amount, job, key)
+        };
+
+        // Hold：非 claim scope、帶 job、帶 key、金額 0、id 非 hold:、hold: 後無 child。
+        let round = Budget::new(
+            BudgetId("budget".to_owned()),
+            BudgetScope::Round,
+            BudgetOwner::Round {
+                claim: ClaimId("claim".to_owned()),
+                round: 1,
+            },
+            Units(100),
+        )
+        .unwrap();
+        invalid(&round, &[], hold(40, None, None));
+        invalid(&budget, &[], hold(40, Some(job()), None));
+        invalid(&budget, &[], hold(40, None, hold_key()));
+        invalid(&budget, &[], hold(0, None, None));
+        invalid(
+            &budget,
+            &[],
+            entry_for(1, "budget", "reservation", LedgerKind::Hold, 40, None, None),
+        );
+        invalid(
+            &budget,
+            &[],
+            entry_for(1, "budget", "hold:", LedgerKind::Hold, 40, None, None),
+        );
+        assert_eq!(ledger_apply(&budget, &[], &hold(40, None, None)), Ok(()));
+
+        // Estimate 不得使用 hold: 前綴。
+        invalid(
+            &budget,
+            &[],
+            entry_for(
+                1,
+                "budget",
+                &hold_id(),
+                LedgerKind::Estimate,
+                10,
+                None,
+                None,
+            ),
+        );
+
+        // HoldSettle：缺 key、key 不對、帶 job、金額 > held；key 重複 → 拒。
+        let held = vec![hold(40, None, None)];
+        let settle = |amount, job, key| {
+            entry_for(
+                2,
+                "budget",
+                &hold_id(),
+                LedgerKind::HoldSettle,
+                amount,
+                job,
+                key,
+            )
+        };
+        invalid(&budget, &held, settle(15, None, None));
+        invalid(
+            &budget,
+            &held,
+            settle(15, None, Some(SettlementKey::new("hold-settle:other"))),
+        );
+        invalid(&budget, &held, settle(15, Some(job()), hold_key()));
+        invalid(&budget, &held, settle(41, None, hold_key()));
+        let mut reused = held.clone();
+        reused.push(entry_for(
+            9,
+            "budget",
+            "elsewhere",
+            LedgerKind::Settle,
+            1,
+            Some(job()),
+            hold_key(),
+        ));
+        assert!(ledger_apply(&budget, &reused, &settle(15, None, hold_key())).is_err());
+        assert_eq!(
+            ledger_apply(&budget, &held, &settle(40, None, hold_key())),
+            Ok(())
+        );
+
+        // HoldRelease：帶 key 或 job → 拒。
+        let mut settled = held.clone();
+        settled.push(settle(15, None, hold_key()));
+        let release = |amount, job, key| {
+            entry_for(
+                3,
+                "budget",
+                &hold_id(),
+                LedgerKind::HoldRelease,
+                amount,
+                job,
+                key,
+            )
+        };
+        invalid(&budget, &settled, release(25, Some(job()), None));
+        invalid(
+            &budget,
+            &settled,
+            release(25, None, Some(SettlementKey::new("hold-release:child"))),
+        );
+        assert_eq!(
+            ledger_apply(&budget, &settled, &release(25, None, None)),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn m5_bud2_hold_counts_in_overspend_and_balance() {
+        let budget = claim_budget(100);
+        let hold_a = hold_reservation_id(&ClaimId("a".to_owned())).0;
+        let hold_b = hold_reservation_id(&ClaimId("b".to_owned())).0;
+        let mut history = vec![
+            entry_for(1, "budget", "job-res", LedgerKind::Estimate, 30, None, None),
+            entry_for(2, "budget", "job-res", LedgerKind::Reserve, 30, None, None),
+        ];
+        let first = entry_for(3, "budget", &hold_a, LedgerKind::Hold, 40, None, None);
+        assert_eq!(ledger_apply(&budget, &history, &first), Ok(()));
+        history.push(first);
+        let second = entry_for(4, "budget", &hold_b, LedgerKind::Hold, 40, None, None);
+        assert_eq!(
+            ledger_apply(&budget, &history, &second),
+            Err(LedgerError::Overspend)
+        );
+        assert_eq!(balance(&budget, &history).remaining, Units(30));
+
+        let settle = entry_for(
+            5,
+            "budget",
+            &hold_a,
+            LedgerKind::HoldSettle,
+            15,
+            None,
+            Some(hold_settlement_key(&ClaimId("a".to_owned()))),
+        );
+        assert_eq!(ledger_apply(&budget, &history, &settle), Ok(()));
+        history.push(settle);
+        let release = entry_for(
+            6,
+            "budget",
+            &hold_a,
+            LedgerKind::HoldRelease,
+            25,
+            None,
+            None,
+        );
+        assert_eq!(ledger_apply(&budget, &history, &release), Ok(()));
+        history.push(release);
+        assert_eq!(
+            balance(&budget, &history),
+            Balance {
+                limit: Units(100),
+                reserved: Units(30),
+                settled: Units(15),
+                remaining: Units(55),
+            }
+        );
+
+        // budget 恰好用滿時，HoldSettle／HoldRelease 不改 committed，永不觸發 Overspend。
+        let full = claim_budget(70);
+        let mut at_limit = vec![
+            entry_for(1, "budget", "job-res", LedgerKind::Estimate, 30, None, None),
+            entry_for(2, "budget", "job-res", LedgerKind::Reserve, 30, None, None),
+            entry_for(3, "budget", &hold_a, LedgerKind::Hold, 40, None, None),
+        ];
+        let settle_all = entry_for(
+            4,
+            "budget",
+            &hold_a,
+            LedgerKind::HoldSettle,
+            40,
+            None,
+            Some(hold_settlement_key(&ClaimId("a".to_owned()))),
+        );
+        assert_eq!(ledger_apply(&full, &at_limit, &settle_all), Ok(()));
+        at_limit.push(settle_all);
+        let release_zero = entry_for(5, "budget", &hold_a, LedgerKind::HoldRelease, 0, None, None);
+        assert_eq!(ledger_apply(&full, &at_limit, &release_zero), Ok(()));
+    }
+
+    #[test]
+    fn m5_bud3_root_cost_excludes_hold_settle() {
+        let workflow = crate::workflow::test_satisfy_until_done().identity();
+        let make_claim = |id: &str, parent: Option<&str>| Claim {
+            id: ClaimId(id.to_owned()),
+            issue: None,
+            root: ClaimId("root".to_owned()),
+            parent: parent.map(|id| ClaimId(id.to_owned())),
+            repo: crate::ids::RepoId("repo".to_owned()),
+            target_branch: crate::ids::BranchName("main".to_owned()),
+            spec: crate::ids::SpecVersionRef {
+                spec_id: crate::ids::SpecId("spec".to_owned()),
+                version: 1,
+            },
+            authorization_version: 1,
+            workflow: workflow.clone(),
+            closure: None,
+        };
+        let claims = vec![make_claim("root", None), make_claim("root~c", Some("root"))];
+        let budgets = vec![
+            Budget::new(
+                BudgetId("root-budget".to_owned()),
+                BudgetScope::Claim,
+                BudgetOwner::Claim(ClaimId("root".to_owned())),
+                Units(100),
+            )
+            .unwrap(),
+            Budget::new(
+                BudgetId("child-budget".to_owned()),
+                BudgetScope::Claim,
+                BudgetOwner::Claim(ClaimId("root~c".to_owned())),
+                Units(40),
+            )
+            .unwrap(),
+        ];
+        let child_claim = ClaimId("root~c".to_owned());
+        let ledger = vec![
+            entry_for(1, "root-budget", "r", LedgerKind::Settle, 10, None, None),
+            entry_for(2, "child-budget", "c", LedgerKind::Settle, 15, None, None),
+            entry_for(
+                3,
+                "root-budget",
+                &hold_reservation_id(&child_claim).0,
+                LedgerKind::HoldSettle,
+                15,
+                None,
+                Some(hold_settlement_key(&child_claim)),
+            ),
+        ];
+        assert_eq!(
+            root_cost(&ClaimId("root".to_owned()), &claims, &budgets, &ledger),
+            Units(25)
+        );
+    }
+
+    #[test]
+    fn m5_bud4_existing_ledger_kind_serialization_unchanged() {
+        let names: Vec<_> = ALL_KINDS
+            .iter()
+            .map(|kind| serde_json::to_value(kind).unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "estimate",
+                "reserve",
+                "bind",
+                "usage",
+                "settle",
+                "release",
+                "hold",
+                "hold_settle",
+                "hold_release",
+            ]
+            .map(serde_json::Value::from)
+        );
+        assert_eq!(
+            hold_reservation_id(&child()),
+            ReservationId("hold:child".to_owned())
+        );
+        assert_eq!(hold_settlement_key(&child()).as_str(), "hold-settle:child");
+        assert!(hold_reservation_id(&child())
+            .0
+            .starts_with(HOLD_RESERVATION_PREFIX));
+    }
+
+    fn child_budget(limit: u64) -> Budget {
+        Budget::new(
+            BudgetId("child-budget".to_owned()),
+            BudgetScope::Claim,
+            BudgetOwner::Claim(child()),
+            Units(limit),
+        )
+        .unwrap()
+    }
+
+    fn child_entry(
+        n: u64,
+        reservation: &str,
+        kind: LedgerKind,
+        amount: u64,
+        key: Option<&str>,
+    ) -> LedgerEntry {
+        let job = matches!(
+            kind,
+            LedgerKind::Bind | LedgerKind::Usage | LedgerKind::Settle
+        )
+        .then(job);
+        entry_for(
+            n,
+            "child-budget",
+            reservation,
+            kind,
+            amount,
+            job,
+            key.map(SettlementKey::new),
+        )
+    }
+
+    #[test]
+    fn m5_bud5_hold_settlement_waits_for_subtree() {
+        let hold = hold_reservation_id(&child());
+        let parent = vec![entry_for(
+            1,
+            "budget",
+            &hold.0,
+            LedgerKind::Hold,
+            40,
+            None,
+            None,
+        )];
+        let budgets = vec![child_budget(40)];
+        let finished = vec![
+            child_entry(1, "r1", LedgerKind::Estimate, 10, None),
+            child_entry(2, "r1", LedgerKind::Reserve, 10, None),
+            child_entry(3, "r1", LedgerKind::Bind, 10, None),
+            child_entry(4, "r1", LedgerKind::Settle, 6, Some("j:1:terminal")),
+            child_entry(5, "r1", LedgerKind::Release, 4, None),
+            child_entry(6, "r2", LedgerKind::Estimate, 5, None),
+            child_entry(7, "r2", LedgerKind::Reserve, 5, None),
+            child_entry(8, "r2", LedgerKind::Bind, 5, None),
+            child_entry(9, "r2", LedgerKind::Settle, 5, Some("j:2:terminal")),
+            child_entry(10, "r2", LedgerKind::Release, 0, None),
+        ];
+
+        assert_eq!(
+            hold_settlement_for(&hold, &parent, &[(child(), false)], &budgets, &finished),
+            Err(HoldSettlementRefusalReason::SubtreeOpen { claim: child() })
+        );
+        for open_tail in [
+            vec![child_entry(11, "r3", LedgerKind::Estimate, 3, None)],
+            vec![
+                child_entry(11, "r3", LedgerKind::Estimate, 3, None),
+                child_entry(12, "r3", LedgerKind::Reserve, 3, None),
+            ],
+            vec![
+                child_entry(11, "r3", LedgerKind::Estimate, 3, None),
+                child_entry(12, "r3", LedgerKind::Reserve, 3, None),
+                child_entry(13, "r3", LedgerKind::Bind, 3, None),
+            ],
+        ] {
+            let mut history = finished.clone();
+            history.extend(open_tail);
+            assert_eq!(
+                hold_settlement_for(&hold, &parent, &[(child(), true)], &budgets, &history),
+                Err(HoldSettlementRefusalReason::SubtreeReservationOpen {
+                    reservation: ReservationId("r3".to_owned()),
+                })
+            );
+        }
+        assert_eq!(
+            hold_settlement_for(&hold, &parent, &[(child(), true)], &budgets, &finished),
+            Ok(HoldSettlementOutcome {
+                held: Units(40),
+                settle: Units(11),
+                release: Units(29),
+            })
+        );
+
+        let mut already = parent.clone();
+        already.push(entry_for(
+            2,
+            "budget",
+            &hold.0,
+            LedgerKind::HoldSettle,
+            11,
+            None,
+            Some(hold_settlement_key(&child())),
+        ));
+        assert_eq!(
+            hold_settlement_for(&hold, &already, &[(child(), true)], &budgets, &finished),
+            Err(HoldSettlementRefusalReason::HoldAlreadySettled)
+        );
+        assert_eq!(
+            hold_settlement_for(&hold, &[], &[(child(), true)], &budgets, &finished),
+            Err(HoldSettlementRefusalReason::HoldMissing)
+        );
+
+        let forged = vec![
+            child_entry(1, "r1", LedgerKind::Estimate, 50, None),
+            child_entry(2, "r1", LedgerKind::Reserve, 50, None),
+            child_entry(3, "r1", LedgerKind::Bind, 50, None),
+            child_entry(4, "r1", LedgerKind::Settle, 50, Some("j:1:terminal")),
+            child_entry(5, "r1", LedgerKind::Release, 0, None),
+        ];
+        assert_eq!(
+            hold_settlement_for(&hold, &parent, &[(child(), true)], &budgets, &forged),
+            Err(HoldSettlementRefusalReason::SettledExceedsHold {
+                settled: Units(50),
+                held: Units(40),
+            })
+        );
+    }
+
+    #[test]
+    fn m5_bud10_hold_release_amount_formula() {
+        let budget = claim_budget(100);
+        let with_settle = |settled: u64| {
+            vec![
+                entry_for(1, "budget", &hold_id(), LedgerKind::Hold, 40, None, None),
+                entry_for(
+                    2,
+                    "budget",
+                    &hold_id(),
+                    LedgerKind::HoldSettle,
+                    settled,
+                    None,
+                    hold_key(),
+                ),
+            ]
+        };
+        let release = |amount| {
+            entry_for(
+                3,
+                "budget",
+                &hold_id(),
+                LedgerKind::HoldRelease,
+                amount,
+                None,
+                None,
+            )
+        };
+        let history = with_settle(15);
+        assert_eq!(ledger_apply(&budget, &history, &release(25)), Ok(()));
+        for wrong in [0, 24, 26, 40] {
+            assert_eq!(
+                ledger_apply(&budget, &history, &release(wrong)),
+                Err(LedgerError::InvalidTransition),
+                "HoldRelease {wrong}"
+            );
+        }
+        let zero = with_settle(0);
+        assert_eq!(ledger_apply(&budget, &zero, &release(40)), Ok(()));
+        for wrong in [0, 39] {
+            assert_eq!(
+                ledger_apply(&budget, &zero, &release(wrong)),
+                Err(LedgerError::InvalidTransition)
+            );
+        }
+        let held_only = &with_settle(0)[..1];
+        let over = entry_for(
+            2,
+            "budget",
+            &hold_id(),
+            LedgerKind::HoldSettle,
+            41,
+            None,
+            hold_key(),
+        );
+        assert_eq!(
+            ledger_apply(&budget, held_only, &over),
+            Err(LedgerError::InvalidTransition)
         );
     }
 }

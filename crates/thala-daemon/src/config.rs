@@ -361,6 +361,7 @@ pub fn resolve_harness_executables(
             HarnessKind::Claude => "claude",
             HarnessKind::Agy => "agy",
             HarnessKind::Pi => "pi",
+            HarnessKind::Copilot => "copilot",
         };
         let requested = environment
             .iter()

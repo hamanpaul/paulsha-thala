@@ -1701,6 +1701,7 @@ pub enum NextAction {
     Blocked { reason: BlockedReason },
     AskMainAgent(Question),
     GitOperation(GitOperationIntent),
+    CreateChildClaim(crate::child_claim::ChildClaimIntent), // M5 additive（§4.3a）；產生由 WP16 接線
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1750,15 +1751,28 @@ pub enum BlockedReason {
     DefinitionUnresolved(Vec<DefinitionProblem>),
     JobRecoveryBlocked(FailureClass),
     InputManifestUnavailable,
-    AdversarialReviewExhausted { rounds: u32 },
+    AdversarialReviewExhausted {
+        rounds: u32,
+    },
     RetryExhausted(StageId),
     AuthorizationInsufficient(crate::git_operation::GitOperationKind),
     NoEligibleAgentModel,
     BudgetExhausted(BudgetScope),
     MergeResultMismatch(MergeReconciliation),
-    RequiredSkillInvalid { name: String },
-    RequiredSkillMissing { name: String },
-    NoLegalPath { diagnostics: Vec<Diagnostic> },
+    RequiredSkillInvalid {
+        name: String,
+    },
+    RequiredSkillMissing {
+        name: String,
+    },
+    NoLegalPath {
+        diagnostics: Vec<Diagnostic>,
+    },
+    // M5 additive（§4.3a；§1.3 的唯一例外）：子 claim 無法建立或失敗。
+    ChildClaim {
+        name: ChildName,
+        reason: crate::child_claim::ChildClaimRefusalReason,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1978,6 +1992,7 @@ pub enum Producer {
     Git(GitOperationIntent),
     EnqueueMergeQueue,
     Close(DoneRecord),
+    CreateChild(ChildName), // M5 additive（§4.3a）；轉換時呼叫 child_spawn_evaluation（WP16）
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -5083,6 +5098,11 @@ pub(crate) fn apply_authorization(
             Producer::Ask(question) => kept.push(AuthorizedProducer::Ask(question)),
             Producer::EnqueueMergeQueue => kept.push(AuthorizedProducer::EnqueueMergeQueue),
             Producer::Close(record) => kept.push(AuthorizedProducer::Close(record)),
+            // M5 骨架（WP1）：尚無任何路徑產生 CreateChild；WP16 以 child_spawn_evaluation 轉成
+            // NextAction::CreateChildClaim／Blocked(ChildClaim)。在此之前維持 M1 的核准問題。
+            Producer::CreateChild(name) => {
+                kept.push(AuthorizedProducer::Ask(Question::ApproveChildClaim(name)))
+            }
         }
     }
     Authorized {
@@ -7136,6 +7156,7 @@ mod wp7_tests {
                 BlockedReason::RequiredSkillInvalid { .. } => "required_skill_invalid",
                 BlockedReason::RequiredSkillMissing { .. } => "required_skill_missing",
                 BlockedReason::NoLegalPath { .. } => "no_legal_path",
+                BlockedReason::ChildClaim { .. } => "child_claim",
             }
         }
 

@@ -299,6 +299,7 @@ mod tests {
             unit_kind: BudgetUnitKind::KiloTokens,
             reserve_units_per_job: Units(10),
             budget_version: 1,
+            provider_env: Default::default(),
         };
         let table = crate::agents::load_harness_command_table(concat!(
             env!("CARGO_MANIFEST_DIR"),

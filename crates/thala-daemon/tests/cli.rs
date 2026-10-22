@@ -1333,6 +1333,7 @@ fn harness_name_for_test(harness: thala_domain::agent::HarnessKind) -> &'static 
         thala_domain::agent::HarnessKind::Codex => "codex",
         thala_domain::agent::HarnessKind::Claude => "claude",
         thala_domain::agent::HarnessKind::Agy => "agy",
+        thala_domain::agent::HarnessKind::Copilot => "copilot",
     }
 }
 

@@ -25,6 +25,7 @@ pub fn cancel_runtime(
         HarnessKind::Claude => "claude",
         HarnessKind::Agy => "agy",
         HarnessKind::Pi => "pi",
+        HarnessKind::Copilot => "copilot",
     };
     if expected_harness != runtime.resolved_agent_model.harness {
         return Err(LaunchError::Platform(

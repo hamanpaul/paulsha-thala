@@ -523,3 +523,180 @@ mod tests {
 #[cfg(test)]
 #[path = "m2_domain_type_tests/evidence.rs"]
 mod m2_evidence_wp1_tests;
+
+// ---- M5 first-review quality（規格 §4.11、§10.4；WP1）----
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QualityDimensionKind {
+    Correctness,
+    Maintainability,
+    ScopeDiscipline,
+    TestChangeQuality,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QualityMissingReason {
+    Absent,     // payload 沒有 quality 鍵
+    Malformed,  // 不是物件、鍵不認得、值不是整數
+    OutOfRange, // 分數不在 1..=5
+    Incomplete, // 四維缺任一
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QualityCaptureKind {
+    Reported {
+        scores: BTreeMap<QualityDimensionKind, u8>,
+    }, // 四維齊全且 1..=5
+    Missing {
+        reason: QualityMissingReason,
+    },
+}
+
+/// 每份 reviewer evidence 一列（harvest 同交易）；「第一份被接受」由查詢決定（S-24）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewQualityRecord {
+    pub evidence: EvidenceId,
+    pub claim: ClaimId,
+    pub stage: crate::ids::StageId,
+    pub reviewer: AgentModel,
+    pub builder: Option<AgentModel>, // 受審 candidate 的 origin job 的 agent＋model；查不到為 None
+    pub capture: QualityCaptureKind,
+    pub prompt_revision: String, // build_prompt 的 quality 指示版本（S-25）
+    pub recorded_seq: Seq,
+}
+
+/// model evidence（L1499）：依 builder agent＋model 彙總每個 (claim, stage) 第一份被接受的 review。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelEvidenceView {
+    pub builder: AgentModel,
+    pub first_reviews: u32,
+    pub reported: u32,
+    pub missing: u32,
+    pub first_review_pass: u32,
+    pub score_sums: BTreeMap<QualityDimensionKind, u32>, // 只計 Reported
+}
+
+/// 純解析：從 reviewer payload 的 "quality" 鍵取值；任何錯誤都回 Missing，永遠不回 Err。
+pub fn parse_quality_block(payload: &serde_json::Value) -> QualityCaptureKind {
+    let missing = |reason| QualityCaptureKind::Missing { reason };
+    let Some(quality) = payload.get("quality") else {
+        return missing(QualityMissingReason::Absent);
+    };
+    let Some(object) = quality.as_object() else {
+        return missing(QualityMissingReason::Malformed);
+    };
+    let mut parsed = Vec::with_capacity(object.len());
+    for (key, value) in object {
+        let Ok(dimension) =
+            serde_json::from_value::<QualityDimensionKind>(serde_json::Value::String(key.clone()))
+        else {
+            return missing(QualityMissingReason::Malformed);
+        };
+        let score = match value {
+            serde_json::Value::Number(number) if number.is_i64() || number.is_u64() => {
+                number.as_i64()
+            }
+            _ => return missing(QualityMissingReason::Malformed),
+        };
+        parsed.push((dimension, score));
+    }
+    let mut scores = BTreeMap::new();
+    for (dimension, score) in parsed {
+        match score.and_then(|score| u8::try_from(score).ok()) {
+            Some(score @ 1..=5) => {
+                scores.insert(dimension, score);
+            }
+            _ => return missing(QualityMissingReason::OutOfRange),
+        }
+    }
+    if scores.len() != 4 {
+        return missing(QualityMissingReason::Incomplete);
+    }
+    QualityCaptureKind::Reported { scores }
+}
+
+#[cfg(test)]
+mod m5_quality_tests {
+    use super::*;
+
+    fn payload(quality: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({"findings": [], "verdict": "pass", "quality": quality})
+    }
+
+    #[test]
+    fn r23_out_of_range_score_recorded_as_missing() {
+        let full = serde_json::json!({
+            "correctness": 5,
+            "maintainability": 4,
+            "scope_discipline": 3,
+            "test_change_quality": 1
+        });
+        assert_eq!(
+            parse_quality_block(&payload(full.clone())),
+            QualityCaptureKind::Reported {
+                scores: BTreeMap::from([
+                    (QualityDimensionKind::Correctness, 5),
+                    (QualityDimensionKind::Maintainability, 4),
+                    (QualityDimensionKind::ScopeDiscipline, 3),
+                    (QualityDimensionKind::TestChangeQuality, 1),
+                ]),
+            }
+        );
+        let missing = |reason| QualityCaptureKind::Missing { reason };
+        let with = |key: &str, value: serde_json::Value| {
+            let mut quality = full.clone();
+            quality[key] = value;
+            payload(quality)
+        };
+        assert_eq!(
+            parse_quality_block(&with("correctness", 0.into())),
+            missing(QualityMissingReason::OutOfRange)
+        );
+        assert_eq!(
+            parse_quality_block(&with("correctness", 6.into())),
+            missing(QualityMissingReason::OutOfRange)
+        );
+        assert_eq!(
+            parse_quality_block(&with("correctness", (-1).into())),
+            missing(QualityMissingReason::OutOfRange)
+        );
+        assert_eq!(
+            parse_quality_block(&with("correctness", "5".into())),
+            missing(QualityMissingReason::Malformed)
+        );
+        assert_eq!(
+            parse_quality_block(&with("correctness", 4.5.into())),
+            missing(QualityMissingReason::Malformed)
+        );
+        assert_eq!(
+            parse_quality_block(&with("style", 3.into())),
+            missing(QualityMissingReason::Malformed)
+        );
+        let mut incomplete = full.clone();
+        incomplete
+            .as_object_mut()
+            .unwrap()
+            .remove("test_change_quality");
+        assert_eq!(
+            parse_quality_block(&payload(incomplete)),
+            missing(QualityMissingReason::Incomplete)
+        );
+        assert_eq!(
+            parse_quality_block(&payload(serde_json::json!([1, 2]))),
+            missing(QualityMissingReason::Malformed)
+        );
+        assert_eq!(
+            parse_quality_block(&serde_json::json!({"findings": []})),
+            missing(QualityMissingReason::Absent)
+        );
+        assert_eq!(
+            parse_quality_block(&serde_json::json!("text")),
+            missing(QualityMissingReason::Absent)
+        );
+    }
+}

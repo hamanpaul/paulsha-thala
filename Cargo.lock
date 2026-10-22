@@ -708,13 +708,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "thala-init"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "thala-store"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "rusqlite",
  "serde_json",
  "tempfile",
  "thala-domain",
+ "thala-store",
  "thala-testkit",
  "thiserror",
 ]

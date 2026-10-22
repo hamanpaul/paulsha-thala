@@ -13,22 +13,56 @@ pub const MIGRATIONS: &[(u32, &str)] = &[
     (2, include_str!("../migrations/0002_m2.sql")),
     (3, include_str!("../migrations/0003_m2_evidence_guards.sql")),
     (4, include_str!("../migrations/0004_m3.sql")),
+    (5, include_str!("../migrations/0005_m4.sql")),
 ];
+
+/// Migrations registered in this binary, including the M4 release fixture only in test-support.
+/// Ordinary initialization and legacy fixtures still use `MIGRATIONS` (schema 5); schema 6 is
+/// applied only by the guarded release migration entry.
+pub fn registered_migrations() -> Vec<(u32, &'static str)> {
+    #[cfg(feature = "test-support")]
+    let fixtures: &[(u32, &str)] = &[(
+        6,
+        "INSERT INTO schema_compat(version,min_reader,min_writer) VALUES (6,6,6);",
+    )];
+    #[cfg(not(feature = "test-support"))]
+    let fixtures: &[(u32, &str)] = &[];
+    MIGRATIONS.iter().chain(fixtures).copied().collect()
+}
 
 /// 套用 [`MIGRATIONS`] 到目前的版本。
 pub fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
-    migrate_with(conn, MIGRATIONS)
+    migrate_with(conn, MIGRATIONS, None)
 }
 
-/// 以指定的 migration 清單套用（測試注入 broken migration 用）。
+/// 以指定的 migration 清單套用；可在同一交易提交前執行 seed 或 guard。
 ///
 /// `migrations` 必須依版本號遞增；版本號 ≤ 目前 `user_version` 的檔案略過。
-pub fn migrate_with(conn: &mut Connection, migrations: &[(u32, &str)]) -> Result<(), StoreError> {
+/// `seed` 在交易內、所有 migration 之後執行一次，即使沒有新 migration 也會執行；失敗或留下外鍵違反時，
+/// migrations 與 seed 一併 rollback。`--init` 只接受尚未初始化的資料庫，因此其 seed 必定與 0001～0005 同交易。
+#[allow(clippy::type_complexity)]
+pub fn migrate_with(
+    conn: &mut Connection,
+    migrations: &[(u32, &str)],
+    seed: Option<&dyn Fn(&Transaction<'_>) -> Result<(), StoreError>>,
+) -> Result<(), StoreError> {
+    migrate_with_hooks(conn, migrations, None, seed)
+}
+
+/// Same transaction as [`migrate_with`]. `prelude` runs after the version check and before any
+/// migration SQL, so a release guard can still see the source `user_version`.
+#[allow(clippy::type_complexity)]
+pub fn migrate_with_hooks(
+    conn: &mut Connection,
+    migrations: &[(u32, &str)],
+    prelude: Option<&dyn Fn(&Transaction<'_>) -> Result<(), StoreError>>,
+    seed: Option<&dyn Fn(&Transaction<'_>) -> Result<(), StoreError>>,
+) -> Result<(), StoreError> {
     let foreign_keys_before: i64 =
         conn.pragma_query_value(None, "foreign_keys", |row| row.get(0))?;
     conn.pragma_update(None, "foreign_keys", "OFF")?;
 
-    if let Err(error) = apply_migrations(conn, migrations) {
+    if let Err(error) = apply_migrations(conn, migrations, prelude, seed) {
         let value = if foreign_keys_before == 0 {
             "OFF"
         } else {
@@ -47,9 +81,29 @@ pub fn migrate_with(conn: &mut Connection, migrations: &[(u32, &str)]) -> Result
     Ok(())
 }
 
-fn apply_migrations(conn: &mut Connection, migrations: &[(u32, &str)]) -> Result<(), StoreError> {
+#[allow(clippy::type_complexity)]
+fn apply_migrations(
+    conn: &mut Connection,
+    migrations: &[(u32, &str)],
+    prelude: Option<&dyn Fn(&Transaction<'_>) -> Result<(), StoreError>>,
+    seed: Option<&dyn Fn(&Transaction<'_>) -> Result<(), StoreError>>,
+) -> Result<(), StoreError> {
     crate::write::with_immediate_retry(conn, |tx| {
         let current: u32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        let max_known = migrations
+            .iter()
+            .map(|(version, _)| *version)
+            .max()
+            .unwrap_or(0);
+        if current > max_known {
+            return Err(StoreError::SchemaNewerThanBinary {
+                db: current,
+                max_known,
+            });
+        }
+        if let Some(prelude) = prelude {
+            prelude(tx)?;
+        }
         for &(version, sql) in migrations {
             if version <= current {
                 continue;
@@ -64,6 +118,17 @@ fn apply_migrations(conn: &mut Connection, migrations: &[(u32, &str)]) -> Result
                 });
             }
             tx.pragma_update(None, "user_version", version)?;
+        }
+        if let Some(seed) = seed {
+            seed(tx)?;
+            let violations = foreign_key_violations(tx)?;
+            if violations != 0 {
+                let version: u32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+                return Err(StoreError::ForeignKeyCheck {
+                    version,
+                    violations,
+                });
+            }
         }
         Ok(())
     })

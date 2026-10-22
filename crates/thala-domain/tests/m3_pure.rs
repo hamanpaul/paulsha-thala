@@ -125,6 +125,8 @@ fn availability() -> SubscriptionAvailability {
         five_hour_reset_unix: None,
         observed_unix: Some(100),
         valid_until_unix: None,
+        weekly_observed_unix: None,
+        five_hour_observed_unix: None,
     }
 }
 
@@ -235,6 +237,7 @@ fn terminal(launch: &LaunchRecord) -> thala_domain::job::TerminalRecord {
         timed_out: false,
         stragglers_killed: 0,
         rate_limit_retry_after_secs: None,
+        quota_windows: Vec::new(),
         observed_agent_model: matches!(launch.kind, LaunchKind::Harness)
             .then(|| launch.agent_model.clone()),
         payload: None,
@@ -823,6 +826,8 @@ fn s17_2_observation_valid_until_table() {
         five_hour_reset_unix: Some(300),
         observed_unix: Some(100),
         valid_until_unix: Some(130),
+        weekly_observed_unix: None,
+        five_hour_observed_unix: None,
     };
     let expired = effective_availability(&simultaneous_failures, 130);
     assert_eq!(expired.weekly_remaining_pct, None);

@@ -136,6 +136,47 @@ impl GitCli {
         parse_resolved_id(output, "rev-parse HEAD commit").map(|value| value.map(CommitId::from))
     }
 
+    /// Resolve `HEAD^{commit}` with caller-supplied object-directory environment and a deadline.
+    /// Exit 1 is `Ok(None)`. A timeout is `Err`.
+    pub fn head_commit_with_context(
+        &self,
+        worktree: &Path,
+        extra_env: &[(&str, OsString)],
+        timeout: std::time::Duration,
+    ) -> Result<Option<CommitId>, GitCliError> {
+        self.resolve_commit_with_context(Some(worktree), "HEAD^{commit}", extra_env, timeout)
+    }
+
+    /// Resolve one revision. `worktree` adds `-C` and `safe.directory` for that checkout.
+    pub fn resolve_commit_with_context(
+        &self,
+        worktree: Option<&Path>,
+        revision: &str,
+        extra_env: &[(&str, OsString)],
+        timeout: std::time::Duration,
+    ) -> Result<Option<CommitId>, GitCliError> {
+        let mut args = Vec::new();
+        if let Some(worktree) = worktree {
+            let worktree = worktree.canonicalize().map_err(|error| {
+                GitCliError::Parse(format!(
+                    "cannot resolve worktree {}: {error}",
+                    worktree.display()
+                ))
+            })?;
+            let worktree_path = git_path(&worktree);
+            args.push(OsString::from("-c"));
+            args.push(OsString::from(format!("safe.directory={worktree_path}")));
+            args.push(OsString::from("-C"));
+            args.push(OsString::from(worktree_path));
+        }
+        args.push(OsString::from("rev-parse"));
+        args.push(OsString::from("--verify"));
+        args.push(OsString::from("--quiet"));
+        args.push(OsString::from(revision));
+        let output = self.run_with_timeout_env(args, timeout, extra_env, false)?;
+        parse_resolved_id(output, "rev-parse").map(|value| value.map(CommitId::from))
+    }
+
     /// Return all untracked and ignored paths, sorted and de-duplicated.
     pub fn worktree_untracked_or_ignored(
         &self,

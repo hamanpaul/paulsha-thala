@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 
 use crate::agents::HarnessCommandTable;
 use serde::{Deserialize, Serialize};
-use thala_domain::agent::HarnessKind;
-use thala_domain::job::LaunchRecord;
+use thala_domain::agent::{ApiProfileRecord, HarnessKind};
+use thala_domain::budget::Units;
+use thala_domain::job::{LaunchRecord, UidPoolKind};
 use thala_domain::persona::Persona;
 
 /// All daemon paths are supplied by the caller; library code never consults HOME.
@@ -24,6 +25,86 @@ pub struct RuntimePaths {
     pub skill_cache_root: String,
     pub credential_source_home: String,
     pub monitor_endpoint: String,
+    // M4 additive（§4.11；容器路徑，Local 部署不使用；缺欄即採預設值）。
+    #[serde(default = "default_release_root")]
+    pub release_root: String,
+    #[serde(default = "default_credential_source_dir")]
+    pub credential_source_dir: String,
+    #[serde(default = "default_credential_cache_dir")]
+    pub credential_cache_dir: String,
+    #[serde(default = "default_candidate_test_root")]
+    pub candidate_test_root: String,
+    #[serde(default = "default_job_tmp_root")]
+    pub job_tmp_root: String,
+    #[serde(default = "default_attempt_objects_root")]
+    pub attempt_objects_root: String,
+    #[serde(default = "default_release_probe_root")]
+    pub release_probe_root: String,
+    #[serde(default = "default_import_quarantine_root")]
+    pub import_quarantine_root: String,
+}
+
+fn default_release_root() -> String {
+    "/releases".into()
+}
+fn default_credential_source_dir() -> String {
+    "/run/thala-cred-src".into()
+}
+fn default_credential_cache_dir() -> String {
+    "/run/thala/cred".into()
+}
+fn default_candidate_test_root() -> String {
+    "/claim/candidate-test".into()
+}
+fn default_job_tmp_root() -> String {
+    "/claim/tmp".into()
+}
+fn default_attempt_objects_root() -> String {
+    "/claim/attempt-objects".into()
+}
+fn default_release_probe_root() -> String {
+    "/claim/release-probe".into()
+}
+fn default_import_quarantine_root() -> String {
+    "/git/.thala-import".into()
+}
+
+/// §4.11：部署種類。`Local` 為 M3 行為；`Container` 禁止退回同 UID（D-8）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeploymentKind {
+    #[default]
+    Local,
+    Container,
+}
+
+/// §4.11：forge（GitHub）存取設定。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForgeAccessRecord {
+    pub repo_slug: String,         // owner/repo
+    pub token_file: String,        // 憑證來源目錄下相對路徑
+    pub hourly_request_limit: u32, // O-06
+    pub periodic_secs: u64,
+}
+
+/// §4.11：磁碟水位設定（O-19）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiskWatermarkRecord {
+    pub warn_bytes: u64,              // O-19 預設 100 GiB
+    pub critical_bytes: u64,          // 預設 10 GiB
+    pub critical_pauses_launch: bool, // 預設 true；false＝只告警（O-19，評審三 blocker J3-C3）
+}
+
+impl Default for DiskWatermarkRecord {
+    fn default() -> Self {
+        Self {
+            warn_bytes: 100 * 1024 * 1024 * 1024,
+            critical_bytes: 10 * 1024 * 1024 * 1024,
+            critical_pauses_launch: true,
+        }
+    }
 }
 
 /// Fully injected daemon settings. Environment discovery belongs to bin main.
@@ -52,6 +133,98 @@ pub struct DaemonConfig {
     pub powershell_bin: String,
     pub inherited_env: BTreeMap<String, String>,
     pub toolchain_executables: BTreeMap<String, String>,
+    // M4 additive（§4.11 的 DaemonConfig additive 清單）。每個欄位都有 serde 預設值，
+    // 既有設定檔不需修改即可載入（`deny_unknown_fields` 下仍須逐欄宣告）。
+    #[serde(default)]
+    pub deployment: DeploymentKind,
+    #[serde(default)]
+    pub repo_id: String,
+    #[serde(default = "default_discovery_interval_secs")]
+    pub discovery_interval_secs: u64,
+    #[serde(default = "default_skill_scan_interval_secs")]
+    pub skill_scan_interval_secs: u64,
+    #[serde(default = "default_credential_poll_secs")]
+    pub credential_poll_secs: u64,
+    #[serde(default)]
+    pub discovery_uid: Option<(u32, u32)>,
+    #[serde(default)]
+    pub forge_uid: Option<(u32, u32)>,
+    #[serde(default)]
+    pub api_budget_limits: BTreeMap<String, Units>,
+    #[serde(default)]
+    pub docker_api_reachable_ack: bool,
+    #[serde(default = "default_docker_probe_secs")]
+    pub docker_probe_secs: u64,
+    #[serde(default = "default_release_probe_uid")]
+    pub release_probe_uid: Option<(u32, u32)>,
+    #[serde(default = "default_release_probe_timeout_secs")]
+    pub release_probe_timeout_secs: u64,
+    #[serde(default = "default_storage_probe_secs")]
+    pub storage_probe_secs: u64,
+    #[serde(default = "default_quota_reservation_pct")]
+    pub quota_reservation_pct: BTreeMap<Persona, u8>,
+    #[serde(default = "default_weekly_quota_ttl_secs")]
+    pub weekly_quota_ttl_secs: u64,
+    #[serde(default)]
+    pub forge: Option<ForgeAccessRecord>,
+    #[serde(default)]
+    pub disk: DiskWatermarkRecord,
+    #[serde(default = "default_release_health_secs")]
+    pub release_health_secs: u64,
+    #[serde(default = "default_backup_keep")]
+    pub backup_keep: u32,
+    #[serde(default = "default_log_file_max_bytes")]
+    pub log_file_max_bytes: u64,
+    #[serde(default = "default_object_import_timeout_secs")]
+    pub object_import_timeout_secs: u64,
+    #[serde(default)]
+    pub uid_pools: BTreeMap<UidPoolKind, Vec<(u32, u32)>>,
+    #[serde(default)]
+    pub api_profiles: Vec<ApiProfileRecord>,
+}
+
+fn default_discovery_interval_secs() -> u64 {
+    600
+}
+fn default_skill_scan_interval_secs() -> u64 {
+    60
+}
+fn default_credential_poll_secs() -> u64 {
+    30
+}
+fn default_docker_probe_secs() -> u64 {
+    300
+}
+fn default_release_probe_uid() -> Option<(u32, u32)> {
+    Some((23012, 23012))
+}
+fn default_release_probe_timeout_secs() -> u64 {
+    10
+}
+fn default_storage_probe_secs() -> u64 {
+    30
+}
+fn default_quota_reservation_pct() -> BTreeMap<Persona, u8> {
+    BTreeMap::from([
+        (Persona::Planner, 2),
+        (Persona::Builder, 5),
+        (Persona::Reviewer, 3),
+    ])
+}
+fn default_weekly_quota_ttl_secs() -> u64 {
+    21_600
+}
+fn default_release_health_secs() -> u64 {
+    120
+}
+fn default_backup_keep() -> u32 {
+    3
+}
+fn default_log_file_max_bytes() -> u64 {
+    50 * 1024 * 1024
+}
+fn default_object_import_timeout_secs() -> u64 {
+    120
 }
 
 impl RuntimePaths {
@@ -175,11 +348,19 @@ pub fn resolve_harness_executables(
         .map(|(_, value)| value.as_str())
         .unwrap_or(".COM;.EXE;.BAT;.CMD");
     let mut executables = BTreeMap::new();
+    let mut configured = std::collections::BTreeSet::new();
     for table in harness_tables {
+        if !configured.insert(table.harness) {
+            return Err(invalid_config(format!(
+                "duplicate executable configuration for {:?}",
+                table.harness
+            )));
+        }
         let default = match table.harness {
             HarnessKind::Codex => "codex",
             HarnessKind::Claude => "claude",
             HarnessKind::Agy => "agy",
+            HarnessKind::Pi => "pi",
         };
         let requested = environment
             .iter()
@@ -187,16 +368,15 @@ pub fn resolve_harness_executables(
             .map(|(_, value)| value.as_str())
             .filter(|value| !value.trim().is_empty())
             .unwrap_or(default);
-        let resolved = resolve_executable(requested, path, path_ext)?;
-        if executables
-            .insert(table.harness, resolved.to_string_lossy().into_owned())
-            .is_some()
-        {
-            return Err(invalid_config(format!(
-                "duplicate executable configuration for {:?}",
-                table.harness
-            )));
-        }
+        let resolved = match resolve_executable(requested, path, path_ext) {
+            Ok(resolved) => resolved,
+            // FM-09 / m4-wp14b-rulings (b): discovery interprets a missing
+            // entry as cli_present=false. Other harnesses and local gates keep
+            // running; malformed paths and other I/O errors still refuse startup.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        executables.insert(table.harness, resolved.to_string_lossy().into_owned());
     }
     Ok(executables)
 }
@@ -280,8 +460,25 @@ fn canonical_executable(path: &Path) -> io::Result<PathBuf> {
 
 /// Load a JSON configuration without expanding or reading environment variables.
 pub fn load_config(path: impl AsRef<Path>) -> io::Result<DaemonConfig> {
-    let config: DaemonConfig = serde_json::from_reader(File::open(path)?)
+    let mut config: DaemonConfig = serde_json::from_reader(File::open(path)?)
         .map_err(|error| invalid_config(error.to_string()))?;
+    if config.deployment == DeploymentKind::Local {
+        if config.paths.credential_source_dir == default_credential_source_dir() {
+            config.paths.credential_source_dir = config.paths.credential_source_home.clone();
+        }
+        if config.paths.credential_cache_dir == default_credential_cache_dir() {
+            config.paths.credential_cache_dir = Path::new(&config.paths.state_dir)
+                .join("cred-cache")
+                .to_string_lossy()
+                .into_owned();
+        }
+        if config.paths.job_tmp_root == default_job_tmp_root() {
+            config.paths.job_tmp_root = Path::new(&config.paths.state_dir)
+                .join("tmp")
+                .to_string_lossy()
+                .into_owned();
+        }
+    }
     config.validate()?;
     Ok(config)
 }
@@ -307,6 +504,14 @@ pub fn runtime_paths_from(home: &Path, data_root: &Path) -> RuntimePaths {
             .join("state/monitor.sock")
             .to_string_lossy()
             .into_owned(),
+        release_root: default_release_root(),
+        credential_source_dir: default_credential_source_dir(),
+        credential_cache_dir: default_credential_cache_dir(),
+        candidate_test_root: default_candidate_test_root(),
+        job_tmp_root: default_job_tmp_root(),
+        attempt_objects_root: default_attempt_objects_root(),
+        release_probe_root: default_release_probe_root(),
+        import_quarantine_root: default_import_quarantine_root(),
     }
 }
 

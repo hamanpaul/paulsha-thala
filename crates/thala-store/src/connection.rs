@@ -12,12 +12,18 @@
 //! 所有寫入 API 一律 `BEGIN IMMEDIATE`（WAL 下避免 `BUSY_SNAPSHOT`），由各寫入函式負責。
 //! 路徑只出現在 [`open_path`]；測試一律 in-memory 或 tempfile。
 
-use std::path::Path;
-use std::time::Duration;
+use std::fs::{self, File, OpenOptions};
+use std::io;
+use std::ops::{Deref, DerefMut};
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant};
 
 pub use rusqlite::Connection;
 
-use crate::migrate::migrate;
+use crate::migrate::{migrate, MIGRATIONS};
+use rusqlite::OptionalExtension;
+use thala_domain::release::{schema_open_verdict, SchemaOpenVerdict, SchemaRangeRecord};
 
 /// `PRAGMA busy_timeout`（毫秒）；Windows 的排程粒度會放大雙寫入者飢餓，由 BEGIN 重試處理。
 pub const BUSY_TIMEOUT_MS: u32 = 5000;
@@ -37,6 +43,32 @@ pub enum StoreError {
     /// Root mode refused a state database whose owner does not match the configured Core UID.
     #[error("state database owner 與 Core UID 不符")]
     StateOwnershipMismatch,
+    /// 執行中的 binary 不認得資料庫 schema 版本。
+    #[error("資料庫 schema 較新：db={db}, binary_max={max_known}")]
+    SchemaNewerThanBinary { db: u32, max_known: u32 },
+    /// 資料庫 schema 需要由 Core 升級，或目前 binary 不可寫入。
+    #[error("資料庫 schema 需要 migration：db={db}, required={required}")]
+    SchemaNeedsMigration { db: u32, required: u32 },
+    /// 維護排他鎖仍由還原程序持有。
+    #[error("資料庫維護進行中")]
+    MaintenanceInProgress,
+    /// 維護鎖檔無效或不可安全建立。
+    #[error("資料庫維護鎖無效：{0}")]
+    MaintenanceLockInvalid(String),
+    /// CLI intake is closed by the durable dispatch gate.
+    #[error("目前不收新 claim")]
+    IntakeClosed,
+    /// Business writes are frozen while a release switch is in progress.
+    #[error("維護中")]
+    ReleaseSwitchInProgress,
+    /// A UID pool has no unleased identity available for this launch.
+    #[error("UID pool exhausted: {pool:?}")]
+    UidPoolExhausted {
+        pool: thala_domain::job::UidPoolKind,
+    },
+    /// A subscription cannot accept another slot or quota reservation.
+    #[error("subscription reservation rejected: {0}")]
+    SubscriptionReservation(thala_domain::resource::SubscriptionReservationError),
     /// 指定版本的 migration 執行失敗（整批已 rollback）。
     #[error("migration {version} 失敗：{source}")]
     Migration {
@@ -69,6 +101,39 @@ pub enum StoreError {
     },
 }
 
+/// SQLite 連線與維護共享鎖的生命週期憑據。
+///
+/// Drop 先關閉 SQLite，再明確釋放共享鎖（含 fork 繼承描述元的情況）。
+#[derive(Debug)]
+pub struct StoreConnectionReceipt {
+    connection: Option<Connection>,
+    maintenance_lock: File,
+}
+
+impl Deref for StoreConnectionReceipt {
+    type Target = Connection;
+
+    fn deref(&self) -> &Self::Target {
+        self.connection.as_ref().expect("live store connection")
+    }
+}
+
+impl DerefMut for StoreConnectionReceipt {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.connection.as_mut().expect("live store connection")
+    }
+}
+
+impl Drop for StoreConnectionReceipt {
+    #[allow(clippy::incompatible_msrv)] // Workspace pins the std file-lock API.
+    fn drop(&mut self) {
+        // Close SQLite before releasing its protection. close(fd) alone is insufficient when
+        // another thread forked: that child can still own the same open-file description.
+        drop(self.connection.take());
+        let _ = self.maintenance_lock.unlock();
+    }
+}
+
 /// 開啟 in-memory 資料庫，套用連線契約與全部 migration。
 pub fn open_in_memory() -> Result<Connection, StoreError> {
     let mut conn = Connection::open_in_memory()?;
@@ -78,21 +143,278 @@ pub fn open_in_memory() -> Result<Connection, StoreError> {
     Ok(conn)
 }
 
+/// 開啟既有資料庫並檢查編譯期 schema 相容範圍；此入口不執行 migration。
+pub fn open_checked(
+    path: &Path,
+    range: &SchemaRangeRecord,
+    want_write: bool,
+) -> Result<StoreConnectionReceipt, StoreError> {
+    let maintenance_lock = lock_maintenance_shared(path)?;
+    let flags = if want_write {
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+    } else {
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+    };
+    let connection = Connection::open_with_flags(path, flags)?;
+    test_support_pause_after_open()?;
+    configure_checked(&connection)?;
+
+    let db_version: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let compat = if db_version > range.readable_max {
+        schema_compat(&connection, db_version)?
+    } else {
+        None
+    };
+    match schema_open_verdict(range, db_version, compat) {
+        SchemaOpenVerdict::TooNew { db, max_known } => {
+            return Err(StoreError::SchemaNewerThanBinary { db, max_known });
+        }
+        SchemaOpenVerdict::NeedsMigration { db, target } => {
+            return Err(StoreError::SchemaNeedsMigration {
+                db,
+                required: target,
+            });
+        }
+        SchemaOpenVerdict::ReadOnly if want_write => {
+            return Err(StoreError::SchemaNeedsMigration {
+                db: db_version,
+                required: range.writable_min,
+            });
+        }
+        SchemaOpenVerdict::ReadWrite | SchemaOpenVerdict::ReadOnly => {}
+    }
+
+    if want_write {
+        let _mode: String =
+            connection.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
+    } else {
+        connection.pragma_update(None, "query_only", "ON")?;
+    }
+    Ok(StoreConnectionReceipt {
+        connection: Some(connection),
+        maintenance_lock,
+    })
+}
+
+/// 只供 Core 初始化或經 Switched promotion 啟動時升級 schema。
+///
+/// `guard` 為 None 時只接受尚未初始化的資料庫；有 promotion id 時，該 promotion
+/// 必須在 migration 交易內仍處於 `switched`。初始化資料由 `seed` 在同一交易提交前寫入。
+#[allow(clippy::type_complexity)]
+pub fn open_for_migration(
+    path: &Path,
+    guard: Option<&str>,
+    seed: Option<&dyn Fn(&rusqlite::Transaction<'_>) -> Result<(), StoreError>>,
+) -> Result<StoreConnectionReceipt, StoreError> {
+    open_migration(path, guard, None, seed, MIGRATIONS)
+}
+
+/// Same as [`open_for_migration`], with a check that runs inside the migration transaction
+/// before any schema SQL. The post-migration `seed` still runs after `user_version` advances.
+#[allow(clippy::type_complexity)]
+pub fn open_for_migration_with_prelude(
+    path: &Path,
+    guard: Option<&str>,
+    prelude: &dyn Fn(&rusqlite::Transaction<'_>) -> Result<(), StoreError>,
+    seed: Option<&dyn Fn(&rusqlite::Transaction<'_>) -> Result<(), StoreError>>,
+) -> Result<StoreConnectionReceipt, StoreError> {
+    open_migration(path, guard, Some(prelude), seed, MIGRATIONS)
+}
+
+/// M4 release-fixture entry: registers schema 6 without changing the schema-5 initialization
+/// or migration contracts. The caller supplies the full release guard in the same transaction.
+#[cfg(feature = "test-support")]
+pub fn open_for_fixture_migration(
+    path: &Path,
+    guard: &str,
+    seed: &dyn Fn(&rusqlite::Transaction<'_>) -> Result<(), StoreError>,
+) -> Result<StoreConnectionReceipt, StoreError> {
+    open_migration(
+        path,
+        Some(guard),
+        None,
+        Some(seed),
+        &crate::migrate::registered_migrations(),
+    )
+}
+
+/// Fixture migration whose prelude sees the pre-upgrade `user_version` in the same transaction.
+#[cfg(feature = "test-support")]
+#[allow(clippy::type_complexity)]
+pub fn open_for_fixture_migration_with_prelude(
+    path: &Path,
+    guard: &str,
+    prelude: &dyn Fn(&rusqlite::Transaction<'_>) -> Result<(), StoreError>,
+    seed: &dyn Fn(&rusqlite::Transaction<'_>) -> Result<(), StoreError>,
+) -> Result<StoreConnectionReceipt, StoreError> {
+    open_migration(
+        path,
+        Some(guard),
+        Some(prelude),
+        Some(seed),
+        &crate::migrate::registered_migrations(),
+    )
+}
+
+#[allow(clippy::type_complexity)]
+fn open_migration(
+    path: &Path,
+    guard: Option<&str>,
+    prelude: Option<&dyn Fn(&rusqlite::Transaction<'_>) -> Result<(), StoreError>>,
+    seed: Option<&dyn Fn(&rusqlite::Transaction<'_>) -> Result<(), StoreError>>,
+    migrations: &[(u32, &str)],
+) -> Result<StoreConnectionReceipt, StoreError> {
+    let maintenance_lock = lock_maintenance_shared(path)?;
+    let max_known = migrations
+        .iter()
+        .map(|(version, _)| *version)
+        .max()
+        .unwrap_or(0);
+    let database_exists = match fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => {
+            return Err(StoreError::InvalidData(format!(
+                "無法檢查資料庫路徑：{error}"
+            )))
+        }
+    };
+    if !database_exists && guard.is_some() {
+        return Err(StoreError::SchemaNeedsMigration {
+            db: 0,
+            required: max_known,
+        });
+    }
+
+    let mut flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    if !database_exists {
+        flags |= rusqlite::OpenFlags::SQLITE_OPEN_CREATE;
+    }
+    let connection = Connection::open_with_flags(path, flags)?;
+    test_support_pause_after_open()?;
+    let before: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if before > max_known {
+        return Err(StoreError::SchemaNewerThanBinary {
+            db: before,
+            max_known,
+        });
+    }
+    if guard.is_none() && before != 0 {
+        return Err(StoreError::SchemaNeedsMigration {
+            db: before,
+            required: max_known,
+        });
+    }
+    configure(&connection, true)?;
+
+    let guard_and_seed = |tx: &rusqlite::Transaction<'_>| -> Result<(), StoreError> {
+        if let Some(promotion_id) = guard {
+            let state: Option<String> = tx
+                .query_row(
+                    "SELECT state FROM release_promotions WHERE promotion_id = ?1",
+                    [promotion_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if state.as_deref() != Some("switched") {
+                return Err(StoreError::SchemaNeedsMigration {
+                    db: before,
+                    required: max_known,
+                });
+            }
+        }
+        if let Some(seed) = seed {
+            seed(tx)?;
+        }
+        Ok(())
+    };
+
+    let mut connection = connection;
+    crate::migrate::migrate_with_hooks(
+        &mut connection,
+        migrations,
+        prelude,
+        Some(&guard_and_seed),
+    )?;
+    assert_foreign_keys_enabled(&connection)?;
+    Ok(StoreConnectionReceipt {
+        connection: Some(connection),
+        maintenance_lock,
+    })
+}
+
+/// 嘗試取得 `<db>.maint` 的非阻塞維護排他鎖。
+// M4 §9.7 requires std file locking; the pinned toolchain is newer than the workspace MSRV.
+#[allow(clippy::incompatible_msrv)]
+pub fn try_lock_maintenance_exclusive(path: &Path) -> Result<File, StoreError> {
+    let lock = open_maintenance_lock(path)?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(std::fs::TryLockError::WouldBlock) => Err(StoreError::MaintenanceInProgress),
+        Err(std::fs::TryLockError::Error(error)) => {
+            Err(StoreError::MaintenanceLockInvalid(error.to_string()))
+        }
+    }
+}
+
+/// 以已持有的 `<db>.maint` 排他鎖開啟原始資料庫，不做 schema 檢查或另取共享鎖。
+pub fn open_for_restore(path: &Path, lock: &File) -> Result<Connection, StoreError> {
+    #[cfg(not(unix))]
+    {
+        let _ = (path, lock);
+        Err(StoreError::MaintenanceLockInvalid(
+            "此平台無法驗證維護鎖描述元的檔案身分".to_owned(),
+        ))
+    }
+    #[cfg(unix)]
+    {
+        let lock_path = maintenance_path(path);
+        let path_metadata = fs::symlink_metadata(&lock_path)
+            .map_err(|error| StoreError::MaintenanceLockInvalid(error.to_string()))?;
+        let lock_metadata = lock
+            .metadata()
+            .map_err(|error| StoreError::MaintenanceLockInvalid(error.to_string()))?;
+        if path_metadata.file_type().is_symlink()
+            || !path_metadata.file_type().is_file()
+            || !same_file(&path_metadata, &lock_metadata)
+        {
+            return Err(StoreError::MaintenanceLockInvalid(
+                "描述元不是此資料庫的維護鎖".to_owned(),
+            ));
+        }
+        let connection = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        test_support_pause_after_open()?;
+        Ok(connection)
+    }
+}
+
 /// 開啟（或建立）檔案資料庫，套用連線契約（含 WAL）與全部 migration。
-pub fn open_path(path: &Path) -> Result<Connection, StoreError> {
+#[cfg(any(test, feature = "test-support"))]
+pub fn open_path(path: &Path) -> Result<StoreConnectionReceipt, StoreError> {
+    let maintenance_lock = lock_maintenance_shared(path)?;
     let mut conn = Connection::open(path)?;
+    test_support_pause_after_open()?;
     configure(&conn, true)?;
     migrate(&mut conn)?;
     assert_foreign_keys_enabled(&conn)?;
-    Ok(conn)
+    Ok(StoreConnectionReceipt {
+        connection: Some(conn),
+        maintenance_lock,
+    })
 }
 
 /// Open an existing database without migration or write access for monitor reads.
-pub fn open_read_only(path: &Path) -> Result<Connection, StoreError> {
+pub fn open_read_only(path: &Path) -> Result<StoreConnectionReceipt, StoreError> {
+    let maintenance_lock = lock_maintenance_shared(path)?;
     let conn = Connection::open_with_flags(
         path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
+    test_support_pause_after_open()?;
     conn.busy_timeout(Duration::from_millis(u64::from(BUSY_TIMEOUT_MS)))?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     conn.pragma_update(None, "recursive_triggers", "ON")?;
@@ -105,7 +427,227 @@ pub fn open_read_only(path: &Path) -> Result<Connection, StoreError> {
         return Err(StoreError::RecursiveTriggersDisabled);
     }
     conn.pragma_update(None, "query_only", "ON")?;
-    Ok(conn)
+    Ok(StoreConnectionReceipt {
+        connection: Some(conn),
+        maintenance_lock,
+    })
+}
+
+#[cfg(feature = "test-support")]
+fn test_support_pause_after_open() -> Result<(), StoreError> {
+    let Some(marker) = std::env::var_os("THALA_TEST_STORE_OPEN_PAUSE") else {
+        return Ok(());
+    };
+    let marker = PathBuf::from(marker);
+    let entered = PathBuf::from(format!("{}.entered", marker.display()));
+    fs::write(&entered, b"opened")
+        .map_err(|error| StoreError::InvalidData(format!("test-support pause marker: {error}")))?;
+    let started = Instant::now();
+    while marker.exists() && started.elapsed() < Duration::from_secs(60) {
+        thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "test-support"))]
+fn test_support_pause_after_open() -> Result<(), StoreError> {
+    Ok(())
+}
+
+fn configure_checked(conn: &Connection) -> Result<(), StoreError> {
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    conn.pragma_update(None, "recursive_triggers", "ON")?;
+    conn.pragma_update(None, "busy_timeout", BUSY_TIMEOUT_MS)?;
+    let fk: i64 = conn.pragma_query_value(None, "foreign_keys", |row| row.get(0))?;
+    if fk != 1 {
+        return Err(StoreError::ForeignKeysDisabled);
+    }
+    let recursive: i64 = conn.pragma_query_value(None, "recursive_triggers", |row| row.get(0))?;
+    if recursive != 1 {
+        return Err(StoreError::RecursiveTriggersDisabled);
+    }
+    let legacy_alter_table: i64 =
+        conn.pragma_query_value(None, "legacy_alter_table", |row| row.get(0))?;
+    if legacy_alter_table != 0 {
+        return Err(StoreError::InvalidData(
+            "連線契約違反：legacy_alter_table 必須為 0".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn schema_compat(conn: &Connection, version: u32) -> Result<Option<(u32, u32)>, StoreError> {
+    let table_exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_compat')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !table_exists {
+        return Ok(None);
+    }
+    conn.query_row(
+        "SELECT min_reader, min_writer FROM schema_compat WHERE version = ?1",
+        [version],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .optional()
+    .map_err(StoreError::from)
+}
+
+fn maintenance_path(path: &Path) -> PathBuf {
+    let mut lock_path = path.as_os_str().to_os_string();
+    lock_path.push(".maint");
+    PathBuf::from(lock_path)
+}
+
+// M4 §9.7 requires std file locking; the pinned toolchain is newer than the workspace MSRV.
+#[allow(clippy::incompatible_msrv)]
+fn lock_maintenance_shared(path: &Path) -> Result<File, StoreError> {
+    let lock = open_maintenance_lock(path)?;
+    let started = Instant::now();
+    loop {
+        match lock.try_lock_shared() {
+            Ok(()) => return Ok(lock),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if started.elapsed() >= Duration::from_millis(u64::from(BUSY_TIMEOUT_MS)) {
+                    return Err(StoreError::MaintenanceInProgress);
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(StoreError::MaintenanceLockInvalid(error.to_string()));
+            }
+        }
+    }
+}
+
+fn open_maintenance_lock(database: &Path) -> Result<File, StoreError> {
+    let lock_path = maintenance_path(database);
+    let database_metadata = fs::metadata(database).ok();
+    #[cfg(target_os = "linux")]
+    let is_root = effective_uid().map_err(lock_file_error)? == 0;
+    #[cfg(not(target_os = "linux"))]
+    let is_root = false;
+
+    if is_root && database_metadata.is_none() {
+        return Err(StoreError::MaintenanceLockInvalid(
+            "root 不可在 state database 不存在時建立維護鎖".to_owned(),
+        ));
+    }
+
+    let (lock, _created) = match open_lock_file(&lock_path, true) {
+        Ok(file) => (file, true),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (
+            open_lock_file(&lock_path, false).map_err(lock_file_error)?,
+            false,
+        ),
+        Err(error) => return Err(lock_file_error(error)),
+    };
+    let metadata = lock.metadata().map_err(lock_file_error)?;
+    let path_metadata = fs::symlink_metadata(&lock_path).map_err(lock_file_error)?;
+    if !metadata.file_type().is_file()
+        || path_metadata.file_type().is_symlink()
+        || !path_metadata.file_type().is_file()
+        || !same_file(&metadata, &path_metadata)
+    {
+        return Err(StoreError::MaintenanceLockInvalid(
+            "鎖檔必須是未連結的一般檔案".to_owned(),
+        ));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if _created {
+            if let Some(database_metadata) = &database_metadata {
+                if is_root {
+                    let raw_fd = std::os::fd::AsRawFd::as_raw_fd(&lock);
+                    let descriptor_path = PathBuf::from(format!("/proc/self/fd/{raw_fd}"));
+                    std::os::unix::fs::chown(
+                        descriptor_path,
+                        Some(database_metadata.uid()),
+                        Some(database_metadata.gid()),
+                    )
+                    .map_err(lock_file_error)?;
+                }
+            }
+            lock.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(lock_file_error)?;
+        }
+        let metadata = lock.metadata().map_err(lock_file_error)?;
+        if let Some(database_metadata) = &database_metadata {
+            if (metadata.uid(), metadata.gid())
+                != (database_metadata.uid(), database_metadata.gid())
+            {
+                return Err(StoreError::MaintenanceLockInvalid(
+                    "鎖檔 owner 必須與 state database 相同".to_owned(),
+                ));
+            }
+        }
+        if metadata.permissions().mode() & 0o7777 != 0o600 {
+            return Err(StoreError::MaintenanceLockInvalid(
+                "鎖檔權限必須為 0600".to_owned(),
+            ));
+        }
+    }
+    Ok(lock)
+}
+
+fn open_lock_file(path: &Path, create_new: bool) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    if create_new {
+        options.create_new(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x00200000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    options.open(path)
+}
+
+fn lock_file_error(error: io::Error) -> StoreError {
+    StoreError::MaintenanceLockInvalid(error.to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn effective_uid() -> io::Result<u32> {
+    let status = fs::read_to_string("/proc/self/status")?;
+    effective_uid_from_status(&status).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "無法從 /proc/self/status 的 Uid 行解析 euid",
+        )
+    })
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn effective_uid_from_status(status: &str) -> Option<u32> {
+    status.lines().find_map(|line| {
+        let values = line
+            .strip_prefix("Uid:")?
+            .split_whitespace()
+            .collect::<Vec<_>>();
+        values.get(1)?.parse().ok()
+    })
+}
+
+#[cfg(unix)]
+fn same_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    left.dev() == right.dev() && left.ino() == right.ino()
+}
+
+#[cfg(not(unix))]
+fn same_file(_left: &fs::Metadata, _right: &fs::Metadata) -> bool {
+    true
 }
 
 fn configure(conn: &Connection, file_backed: bool) -> Result<(), StoreError> {
@@ -141,4 +683,44 @@ fn assert_foreign_keys_enabled(conn: &Connection) -> Result<(), StoreError> {
         return Err(StoreError::ForeignKeysDisabled);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::effective_uid_from_status;
+
+    #[test]
+    fn c8_d3_closed_connection_releases_inherited_maintenance_descriptor() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("state.db");
+        let connection = super::open_path(&database).unwrap();
+        // dup and fork share the same open-file description. A drained worker must release
+        // its lock even while a concurrently forked child has not reached exec yet.
+        let inherited = connection.maintenance_lock.try_clone().unwrap();
+        drop(connection);
+        let exclusive = super::try_lock_maintenance_exclusive(&database)
+            .expect("a closed worker connection must not leave an inherited shared lock");
+        drop(inherited);
+        drop(exclusive);
+    }
+
+    #[test]
+    fn effective_uid_parser_uses_the_second_uid_column() {
+        let status = "Name:\ttest\nUid:\t1000\t0\t0\t0\nGid:\t1000\t1000\t1000\t1000\n";
+        assert_eq!(effective_uid_from_status(status), Some(0));
+        assert_eq!(
+            effective_uid_from_status("Uid:\t1000\t1000\t1000\t1000\n"),
+            Some(1000)
+        );
+    }
+
+    #[test]
+    fn effective_uid_parser_rejects_missing_or_malformed_uid_lines() {
+        assert_eq!(effective_uid_from_status("Name:\ttest\n"), None);
+        assert_eq!(effective_uid_from_status("Uid:\t1000\n"), None);
+        assert_eq!(
+            effective_uid_from_status("Uid:\t1000\troot\t1000\t1000"),
+            None
+        );
+    }
 }

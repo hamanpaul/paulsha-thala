@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -8,6 +9,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 fn main() -> ExitCode {
+    emit_startup_debug();
     match run() {
         Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
         Err(error) => {
@@ -15,6 +17,34 @@ fn main() -> ExitCode {
             ExitCode::from(70)
         }
     }
+}
+
+fn emit_startup_debug() {
+    if std::env::var_os("THALA_FAKE_DEBUG").is_none() {
+        return;
+    }
+
+    let argv = std::env::args().collect::<Vec<_>>();
+    let scenario = std::env::var_os("THALA_FAKE_SCENARIO");
+    let scenario_path = scenario
+        .as_ref()
+        .map(|value| PathBuf::from(value).display().to_string())
+        .unwrap_or_else(|| "<unset>".to_owned());
+    let presence = |name| {
+        if std::env::var_os(name).is_some() {
+            "present"
+        } else {
+            "absent"
+        }
+    };
+
+    eprintln!(
+        "thala-fake-harness debug: argv={argv:?} THALA_FAKE_SCENARIO={} path={scenario_path} THALA_JOB={} THALA_FAKE_AS={} HOME={}",
+        presence("THALA_FAKE_SCENARIO"),
+        presence("THALA_JOB"),
+        presence("THALA_FAKE_AS"),
+        presence("HOME"),
+    );
 }
 
 fn run() -> io::Result<i32> {
@@ -299,7 +329,41 @@ fn run() -> io::Result<i32> {
             println!("{output}");
         }
     } else {
-        if let Some(model) =
+        if harness == "pi" {
+            let model = scenario
+                .get("pi_response_model")
+                .or_else(|| {
+                    scenario_value_for_harness(&scenario, "model_by_harness", &harness, "model")
+                })
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    argv.windows(2)
+                        .find(|pair| pair[0] == "--model")
+                        .map(|pair| pair[1].as_str())
+                })
+                .unwrap_or("fake-gpt");
+            // Mirrors the real pi `--mode json` JSONL stream: identity and usage come only from
+            // the completed assistant `message_end` event.
+            let mut message = json!({
+                "role": "assistant",
+                "content": [{"type": "text", "text": "fake"}],
+                "api": "anthropic-messages",
+                "provider": "anthropic",
+                "model": model,
+                "stopReason": "stop"
+            });
+            if scenario.get("pi_omit_usage").and_then(Value::as_bool) != Some(true) {
+                message["usage"] = scenario.get("pi_usage").cloned().unwrap_or_else(|| {
+                    json!({"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0})
+                });
+            }
+            println!(
+                "{}",
+                json!({"type": "session", "version": 3, "id": "fake-pi"})
+            );
+            println!("{}", json!({"type": "message_end", "message": message}));
+            println!("{}", json!({"type": "agent_settled", "aborted": false}));
+        } else if let Some(model) =
             scenario_value_for_harness(&scenario, "model_by_harness", &harness, "model")
                 .and_then(Value::as_str)
         {
@@ -328,7 +392,7 @@ fn run() -> io::Result<i32> {
         if let Some(output) = scenario.get("stdout").and_then(Value::as_str) {
             print!("{output}");
             io::stdout().flush()?;
-        } else {
+        } else if harness != "pi" {
             println!("{}", json!({"fake_harness": harness, "argv": argv}));
         }
     }
@@ -618,7 +682,7 @@ fn selected_harness(scenario: &Value) -> String {
             path.file_stem()
                 .map(|name| name.to_string_lossy().into_owned())
         })
-        .filter(|harness| matches!(harness.as_str(), "codex" | "claude" | "agy"))
+        .filter(|harness| matches!(harness.as_str(), "codex" | "claude" | "agy" | "pi"))
         .unwrap_or_else(configured)
 }
 
@@ -700,6 +764,7 @@ fn is_launch_invocation(harness: &str, argv: &[String]) -> bool {
         "claude" | "agy" => argv
             .iter()
             .any(|argument| argument == "-p" || argument == "--print"),
+        "pi" => argv.first().is_some_and(|argument| argument != "--version"),
         _ => false,
     }
 }
@@ -785,18 +850,8 @@ fn append_argv_log(argv: &[String], harness: &str) -> io::Result<()> {
         return Ok(());
     };
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    serde_json::to_writer(
-        &mut file,
-        &json!({
-            "harness": harness,
-            "executable": std::env::current_exe()
-                .ok()
-                .map(|path| path.to_string_lossy().into_owned()),
-            "argv": argv,
-            "shell_zero": std::env::var("THALA_FAKE_SHELL_ZERO").unwrap_or_default(),
-        }),
-    )
-    .map_err(invalid_data)?;
+    serde_json::to_writer(&mut file, &fake_invocation_record(argv, harness))
+        .map_err(invalid_data)?;
     file.write_all(b"\n")
 }
 
@@ -814,18 +869,44 @@ fn append_discovery_argv_log(argv: &[String], harness: &str, scenario: &Value) -
     fs::create_dir_all(&directory)?;
     let path = directory.join(format!("{harness}-{}.json", std::process::id()));
     let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
-    serde_json::to_writer(
-        &mut file,
-        &json!({
-            "harness": harness,
-            "executable": std::env::current_exe()
-                .ok()
-                .map(|path| path.to_string_lossy().into_owned()),
-            "argv": argv,
-            "shell_zero": std::env::var("THALA_FAKE_SHELL_ZERO").unwrap_or_default(),
-        }),
-    )
-    .map_err(invalid_data)
+    serde_json::to_writer(&mut file, &fake_invocation_record(argv, harness)).map_err(invalid_data)
+}
+
+fn fake_invocation_record(argv: &[String], harness: &str) -> Value {
+    let mut record = json!({
+        "harness": harness,
+        "executable": std::env::current_exe()
+            .ok()
+            .map(|path| path.to_string_lossy().into_owned()),
+        "argv": argv,
+        "shell_zero": std::env::var("THALA_FAKE_SHELL_ZERO").unwrap_or_default(),
+    });
+    if harness == "pi" {
+        let object = record.as_object_mut().unwrap();
+        object.insert(
+            "env".into(),
+            json!(std::env::vars().collect::<BTreeMap<_, _>>()),
+        );
+        if let Some(home) = std::env::var_os("HOME") {
+            let home = PathBuf::from(home);
+            object.insert("home_is_directory".into(), json!(home.is_dir()));
+            object.insert(
+                "home_is_empty".into(),
+                json!(fs::read_dir(&home).is_ok_and(|mut entries| entries.next().is_none())),
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                object.insert(
+                    "home_mode".into(),
+                    json!(fs::metadata(&home)
+                        .ok()
+                        .map(|metadata| metadata.permissions().mode() & 0o777)),
+                );
+            }
+        }
+    }
+    record
 }
 
 fn increment_counter(environment: &str) -> io::Result<()> {

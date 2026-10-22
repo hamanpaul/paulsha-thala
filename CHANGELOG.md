@@ -7,8 +7,14 @@
 ## [Unreleased]
 
 ### Added
+- M4 容器化自我開發與真實環境出關（`feature/m4-core`）：完成單一 Docker 容器部署（`thala-init`、volume 組配與憑證／skill 世代同步）、host 端 `thala-ctl` 與 M4 `thala` 子命令、Core hot release 與 C8-D 自動回退／備份還原、C9 `thala-installer` 十七步取代、quota／API budget 與 pi fallback、本機 CAS merge 與 GitHub conditional refresh、逐 attempt UID 隔離與真實 harness 容器實機驗證（詳見 `docs/m4-exit-report.md` 與 `changelog.d/m4-core.md`）。
+- M4 本機 prod image 內含 agy（本機檔來源 `THALA_AGY_FILE`，sha256 核對）與 pi（npm lock 安裝、Anthropic `claude-haiku-5-5` 測試 profile、API budget 72,000 kilo_tokens）；詳見 `changelog.d/m4-core.md`。
+- M4 WP0a 骨架：`docs/m4-spec.md` 暫定版納入 naming lint；`rust-toolchain.toml` 鎖 1.96.1；CI container job 骨架（只 build）與 `docker/Dockerfile` 佔位；`code_paths` 加 `docker/**`、`scripts/container/**`。
 - astra 對抗審查修正：V1 `recursive_triggers`、V8 對帳綁 parent、live tip、evidence 最新一筆判定、`HeadMerged` 身分、全域並行統計。
 - 建立 `paulsha-thala` repo 骨架：conventions 1.0.17、Rust CI（Linux fmt/clippy/test＋Windows runner）、計畫 v0.3.10 與 M1 規格放在 `docs/`。
 - 完成 M1 核心交付：`thala-domain`、`thala-store`、`thala-testkit` 三個 crate；V1～V8、SQLite append-only store、typed workflow、下一步推導、C1／C3／C7／C9 fixtures、失效矩陣與 Linux／Windows 雙平台 gates。M1 目前是 library，尚未提供使用者 CLI 或 daemon。
 - M2 核心（候選 surface、gate 權威、C2＋#501、C4、#1302、worktree schema、`thala-git`）：規格 `docs/m2-spec.md` 定稿並與實作對齊（§13.8 偏差表）；`thala-git` 以系統 git CLI 實作，最低 git 2.38。
 - M3 Bootstrap Execution（`feature/m3-core`，尚未出關）：WP0～WP13 已合併（`thala-daemon` 的 daemon、wrapper、process tree、gate runner、skill 掃描、三 harness 命令表與 discovery、monitor、worktree 建立與清理、Core 迴圈、`thala` CLI 與 doctor；migration 0004）；E4 與 E8 未完成，見 `docs/m3-exit-report.md`。
+- M4 PR #6 GitHub CI 修正（`m4-ci-fix`）：Windows 上有根無磁碟代號的 skill 路徑（`/skills/x`）改以絕對路徑判定，mechanical skill 觀測不再誤標 unparsed；pack 發佈的 fsync 在 Windows 以寫入模式開檔（唯讀屬性暫時解除再恢復），目錄不 fsync；FIFO、容器 job 環境白名單、wp14 容器驅動等 Linux／Unix 專屬測試加平台限定並註明規格依據；thala-init 寫完即 exec 的 5 個 lifecycle 測試改用事先提交的 fixture 腳本，消除 ETXTBSY；container CI job 建 image 前釋放 runner 磁碟。
+- M4 PR #6 第二輪 CI 修正（`m4-ci-fix2`）：`s17f_5` 持久化路徑的單次處理上限放寬為 900 毫秒（Windows runner 無 /dev/shm，故障檔落實體磁碟 fsync），最短退避 1 秒仍可分辨 daemon 是否睡過退避。
+- M4 PR #6 第三輪 CI 修正（`m4-ci-fix3`）：Windows 整合測試四項——`capacity` c6 依 m3-spec §12（平台 Linux、非出關 smoke）限定 Linux；pi discovery 測試改依執行順序比對（Windows PID 不遞增）；c4 #1302 parity 在 Windows 比對前正規化 worktree 路徑；c5 容器 image 預設設定測試限定 Linux（設定只供容器內 daemon 讀取）。

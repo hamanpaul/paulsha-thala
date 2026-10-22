@@ -71,7 +71,7 @@ impl Drop for RunningWrappers {
 struct CandidateFixture {
     runtime: common::TestRuntime,
     config: thala_daemon::config::DaemonConfig,
-    connection: thala_store::connection::Connection,
+    connection: thala_store::connection::StoreConnectionReceipt,
     job: Job,
     discovery: DiscoveryRecord,
     worktree: PathBuf,
@@ -614,7 +614,7 @@ fn wait_for_ready(daemon: &mut Child, runtime: &common::TestRuntime) {
 struct CollectedLaunch {
     runtime: common::TestRuntime,
     config: thala_daemon::config::DaemonConfig,
-    connection: thala_store::connection::Connection,
+    connection: thala_store::connection::StoreConnectionReceipt,
     job: Job,
     instance_id: String,
 }
@@ -693,6 +693,7 @@ fn collected_absent_launch(epoch: &str, with_runtime_json: bool) -> CollectedLau
             timed_out: false,
             stragglers_killed: 0,
             rate_limit_retry_after_secs: None,
+            quota_windows: Vec::new(),
             observed_agent_model: None,
             payload: None,
             failure_markers: BTreeSet::new(),

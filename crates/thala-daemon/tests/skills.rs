@@ -151,6 +151,7 @@ fn s9_6_1_status_skill_list_equals_directory() {
         thala_domain::skill::SkillListSnapshot {
             entries: snapshot.entries.clone(),
             scanned_seq: Seq(999),
+            source: None,
         }
         .list_digest()
     );

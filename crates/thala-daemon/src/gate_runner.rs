@@ -436,7 +436,7 @@ pub fn split_cargo_test_args(command: &str) -> Result<(Vec<String>, Vec<String>)
             build.extend([word.clone(), value.clone()]);
             index += 1;
         } else {
-            return Err(format!("unsupported CargoTest build argument: {word}"));
+            return Err("unsupported CargoTest build argument".into());
         }
         index += 1;
     }
@@ -487,7 +487,7 @@ pub fn split_cargo_test_args(command: &str) -> Result<(Vec<String>, Vec<String>)
         } else if ["--color=auto", "--color=always", "--color=never"].contains(&word.as_str()) {
             test.push(word.clone());
         } else {
-            return Err(format!("unsupported CargoTest test argument: {word}"));
+            return Err("unsupported CargoTest test argument".into());
         }
         index += 1;
     }
@@ -497,6 +497,35 @@ pub fn split_cargo_test_args(command: &str) -> Result<(Vec<String>, Vec<String>)
 /// Run the trusted runner portion of a gate. The result keeps timeout status
 /// separate from a process that exited due to a signal.
 pub fn run_gate(
+    launch: &LaunchRecord,
+    config: &DaemonConfig,
+    runtime_dir: &Path,
+    stdout_log: &mut File,
+    stderr_log: &mut File,
+) -> io::Result<GateRunResult> {
+    let result = run_gate_inner(launch, config, runtime_dir, stdout_log, stderr_log);
+    // Log runner errors as well as child stderr: a rejected command or a missing
+    // tool never spawns a process that could explain the failure on its own.
+    match &result {
+        Err(error) => gate_diagnostic(stderr_log, format_args!("runner failed: {error}"))?,
+        Ok((exit, timed_out, _, build, verified, _))
+            if *exit != Some(0) || *timed_out || *verified == Some(false) =>
+        {
+            gate_diagnostic(
+                stderr_log,
+                format_args!(
+                    "runner result: exit={exit:?} timed_out={timed_out} build={build:?} artifacts_verified={verified:?}; cwd={} uid_gid={:?}",
+                    launch.worktree_path.as_deref().unwrap_or("<none>"),
+                    launch.uid_gid,
+                ),
+            )?;
+        }
+        _ => {}
+    }
+    result
+}
+
+fn run_gate_inner(
     launch: &LaunchRecord,
     config: &DaemonConfig,
     runtime_dir: &Path,
@@ -628,12 +657,23 @@ fn run_cargo_test(
 ) -> io::Result<GateRunResult> {
     let (build_args, test_args) = match split_cargo_test_args(command_text) {
         Ok(parts) => parts,
-        Err(_) => return Ok((Some(101), false, None, None, Some(false), 0)),
+        Err(error) => {
+            gate_diagnostic(
+                stderr_log,
+                format_args!("CargoTest command rejected: {error}"),
+            )?;
+            return Ok((Some(101), false, None, None, Some(false), 0));
+        }
     };
     let Some(cargo) = config.toolchain_executables.get("cargo") else {
+        gate_diagnostic(stderr_log, "CargoTest requires toolchain_executables.cargo")?;
         return Ok((Some(101), false, None, None, Some(false), 0));
     };
     if !Path::new(cargo).is_absolute() {
+        gate_diagnostic(
+            stderr_log,
+            "CargoTest requires an absolute cargo executable path",
+        )?;
         return Ok((Some(101), false, None, None, Some(false), 0));
     }
     let worktree = launch
@@ -699,6 +739,9 @@ fn run_cargo_test(
     }
     let success = !timed_out && build_exit == Some(0) && build_finished == Some(true);
     if !success {
+        gate_diagnostic(stderr_log, format_args!(
+            "CargoTest build failed: exit={build_exit:?} timed_out={timed_out} build-finished={build_finished:?}"
+        ))?;
         crate::envelope_io::write_json_atomic(
             runtime_dir.join("gate-artifacts.json"),
             &Vec::<ExecutedArtifact>::new(),
@@ -730,7 +773,11 @@ fn run_cargo_test(
     for executable in executables {
         let canonical = match executable.canonicalize() {
             Ok(canonical) => canonical,
-            Err(_) => {
+            Err(error) => {
+                gate_diagnostic(
+                    stderr_log,
+                    format_args!("CargoTest artifact could not be resolved: {error}"),
+                )?;
                 crate::envelope_io::write_json_atomic(
                     runtime_dir.join("gate-artifacts.json"),
                     &artifacts,
@@ -746,6 +793,10 @@ fn run_cargo_test(
             }
         };
         if !canonical_path_is_within(&canonical, &target_root) {
+            gate_diagnostic(
+                stderr_log,
+                "CargoTest artifact is outside the worktree target directory",
+            )?;
             crate::envelope_io::write_json_atomic(
                 runtime_dir.join("gate-artifacts.json"),
                 &artifacts,
@@ -765,6 +816,10 @@ fn run_cargo_test(
             .iter()
             .any(|entry| same_relative_path(&entry.path, &relative_text))
         {
+            gate_diagnostic(
+                stderr_log,
+                "CargoTest artifact overwrote a tracked baseline file",
+            )?;
             return Ok((
                 Some(101),
                 false,
@@ -776,7 +831,11 @@ fn run_cargo_test(
         }
         let bytes = match crate::envelope_io::read_limited_nofollow(&canonical, 512 * 1024 * 1024) {
             Ok(bytes) => bytes,
-            Err(_) => {
+            Err(error) => {
+                gate_diagnostic(
+                    stderr_log,
+                    format_args!("CargoTest artifact could not be read: {error}"),
+                )?;
                 crate::envelope_io::write_json_atomic(
                     runtime_dir.join("gate-artifacts.json"),
                     &artifacts,
@@ -798,6 +857,7 @@ fn run_cargo_test(
         });
     }
     if artifacts.is_empty() {
+        gate_diagnostic(stderr_log, "CargoTest build produced no test executables")?;
         crate::envelope_io::write_json_atomic(runtime_dir.join("gate-artifacts.json"), &artifacts)?;
         return Ok((
             Some(101),
@@ -822,6 +882,10 @@ fn run_cargo_test(
             .symlink_metadata()
             .is_ok_and(|metadata| metadata.file_type().is_file())
         {
+            gate_diagnostic(
+                stderr_log,
+                "CargoTest test executable is missing or is not a regular file",
+            )?;
             artifact.unchanged_after_run = false;
             final_exit = Some(101);
             break;
@@ -895,6 +959,10 @@ fn run_worktree_exec(
             })
         })
     {
+        gate_diagnostic(
+            stderr_log,
+            "WorktreeExec command is empty or contains shell syntax",
+        )?;
         return Ok((Some(101), false, None, None, Some(false), 0));
     }
     let worktree = launch
@@ -904,29 +972,50 @@ fn run_worktree_exec(
     let root = PathBuf::from(worktree).canonicalize()?;
     let entry = PathBuf::from(&argv[0]);
     if entry.is_absolute() {
+        gate_diagnostic(
+            stderr_log,
+            "WorktreeExec entry must be relative to the worktree",
+        )?;
         return Ok((Some(101), false, None, None, Some(false), 0));
     }
     let entry_path = root.join(&entry).canonicalize()?;
     if !canonical_path_is_within(&entry_path, &root) || !entry_path.is_file() {
+        gate_diagnostic(
+            stderr_log,
+            "WorktreeExec entry is outside the worktree or is not a regular file",
+        )?;
         return Ok((Some(101), false, None, None, Some(false), 0));
     }
     let baseline = read_baseline(runtime_dir, launch)?;
     let Some(relative) = canonical_relative_path(&entry_path, &root) else {
+        gate_diagnostic(
+            stderr_log,
+            "WorktreeExec entry has no relative worktree path",
+        )?;
         return Ok((Some(101), false, None, None, Some(false), 0));
     };
     let Some(baseline_entry) = baseline
         .iter()
         .find(|item| same_relative_path(&item.path, &relative))
     else {
+        gate_diagnostic(
+            stderr_log,
+            "WorktreeExec entry is absent from the checkout baseline",
+        )?;
         return Ok((Some(101), false, None, None, Some(false), 0));
     };
     let bytes = crate::envelope_io::read_limited_nofollow(&entry_path, 64 * 1024 * 1024)?;
     if thala_git::worktree::raw_bytes_digest(&bytes) != baseline_entry.digest || packages.is_empty()
     {
+        gate_diagnostic(stderr_log, "WorktreeExec entry differs from the checkout baseline or package declarations are empty")?;
         return Ok((Some(101), false, None, None, Some(false), 0));
     }
     argv.remove(0);
     let Some(python) = config.toolchain_executables.get("python3") else {
+        gate_diagnostic(
+            stderr_log,
+            "WorktreeExec requires toolchain_executables.python3",
+        )?;
         return Ok((Some(101), false, None, None, Some(false), 0));
     };
     let (evidence_read, evidence_write, evidence_handle) = crate::platform::create_evidence_pipe()?;
@@ -964,6 +1053,10 @@ fn run_worktree_exec(
     stdout_log.write_all(&output)?;
     let evidence = reader.join().unwrap_or_default();
     if evidence.is_empty() || evidence.len() > MAX_EVIDENCE_BYTES {
+        gate_diagnostic(
+            stderr_log,
+            "WorktreeExec evidence is missing or exceeds one MiB",
+        )?;
         crate::envelope_io::write_json_atomic(
             runtime_dir.join("gate-artifacts.json"),
             &serde_json::json!({"diagnostic":"missing or oversized evidence"}),
@@ -980,6 +1073,10 @@ fn run_worktree_exec(
     let mut observation: serde_json::Value = match serde_json::from_slice(&evidence) {
         Ok(value) => value,
         Err(error) => {
+            gate_diagnostic(
+                stderr_log,
+                format_args!("WorktreeExec evidence is invalid JSON: {error}"),
+            )?;
             crate::envelope_io::write_json_atomic(
                 runtime_dir.join("gate-artifacts.json"),
                 &serde_json::json!({"diagnostic":error.to_string()}),
@@ -1025,6 +1122,11 @@ fn run_worktree_exec(
         unchanged_after_run: unchanged,
     };
     let verified = packages_loaded && no_python_child && unchanged;
+    if !verified {
+        gate_diagnostic(stderr_log, format_args!(
+            "WorktreeExec verification failed: packages_loaded={packages_loaded} no_python_child={no_python_child} entry_unchanged={unchanged}"
+        ))?;
+    }
     crate::envelope_io::write_json_atomic(
         runtime_dir.join("gate-artifacts.json"),
         &serde_json::json!({
@@ -1132,6 +1234,19 @@ fn run_capture(
     };
     let stragglers_killed =
         crate::platform::reap_current_tree_stragglers(launch, straggler_grace_secs)?;
+    if timed_out || !status.is_some_and(|status| status.success()) {
+        gate_diagnostic(
+            stderr_log,
+            format_args!(
+                "process failed: executable={} cwd={} status={status:?} timed_out={timed_out}",
+                Path::new(command.get_program()).display(),
+                command
+                    .get_current_dir()
+                    .unwrap_or_else(|| Path::new("."))
+                    .display(),
+            ),
+        )?;
+    }
     capture.sync_all()?;
     drop(capture);
     let output = crate::envelope_io::read_limited_nofollow(&capture_path, MAX_CAPTURE_BYTES);
@@ -1142,6 +1257,11 @@ fn run_capture(
         output?,
         stragglers_killed,
     ))
+}
+
+fn gate_diagnostic(stderr_log: &mut File, message: impl std::fmt::Display) -> io::Result<()> {
+    writeln!(stderr_log, "[thala gate] {message}")?;
+    stderr_log.flush()
 }
 
 fn create_capture_file(runtime_dir: &Path) -> io::Result<(PathBuf, File)> {

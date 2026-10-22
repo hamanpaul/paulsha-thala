@@ -1,0 +1,879 @@
+use super::*;
+use clap::{Parser, Subcommand};
+use serde::{de::DeserializeOwned, Serialize};
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+const SMOKE_DEADLINE_SECONDS: u64 = 1800;
+pub(super) use std::fs::{self, File, OpenOptions};
+pub(super) use std::io::{self, Read, Seek, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+pub(super) use std::path::{Path, PathBuf};
+pub(super) use std::time::{Duration, SystemTime, UNIX_EPOCH};
+pub(super) use thala_domain::ids::ClaimId;
+pub(super) use thala_domain::replacement_fence::{
+    installer_next, InstallerLockRecord, InstallerRunId, InstallerRunRecord, InstallerStepEvent,
+    InstallerStepKind, InstallerStopReason, ReplacementFence,
+};
+
+pub(super) fn io_error(error: impl std::fmt::Display) -> InstallerError {
+    InstallerError::Journal(error.to_string())
+}
+pub(super) fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+pub(super) fn nonce() -> String {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).expect("OS random source");
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Reject symlinks in every existing path component before opening or deleting anything.
+pub(super) fn checked_path(path: &Path) -> Result<PathBuf, InstallerError> {
+    if !path.is_absolute() {
+        return Err(InstallerError::OutsideRoot);
+    }
+    let path = path.to_path_buf();
+    let mut at = PathBuf::new();
+    for component in path.components() {
+        if matches!(component, std::path::Component::ParentDir) {
+            return Err(InstallerError::OutsideRoot);
+        }
+        at.push(component);
+        match fs::symlink_metadata(&at) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(InstallerError::OutsideRoot)
+            }
+            Ok(_) => (),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(io_error(error)),
+        }
+    }
+    Ok(path)
+}
+pub(super) fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T, InstallerError> {
+    checked_path(path)?;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(io_error)?;
+    if !file.metadata().map_err(io_error)?.is_file() {
+        return Err(InstallerError::OutsideRoot);
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(io_error)?;
+    serde_json::from_slice(&bytes).map_err(io_error)
+}
+pub(super) fn atomic_json(path: &Path, value: &impl Serialize) -> Result<(), InstallerError> {
+    checked_path(path)?;
+    let parent = path.parent().ok_or(InstallerError::OutsideRoot)?;
+    fs::create_dir_all(parent).map_err(io_error)?;
+    let temporary = parent.join(format!(".installer-{}.tmp", nonce()));
+    let result = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)
+            .map_err(io_error)?;
+        serde_json::to_writer_pretty(&mut file, value).map_err(io_error)?;
+        file.write_all(b"\n").map_err(io_error)?;
+        file.sync_all().map_err(io_error)?;
+        fs::rename(&temporary, path).map_err(io_error)?;
+        File::open(parent)
+            .and_then(|file| file.sync_all())
+            .map_err(io_error)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    result
+}
+#[allow(clippy::incompatible_msrv)] // Workspace pins Rust 1.96.1, matching existing Core/store locks.
+pub(super) fn lock_state(state: &Path) -> Result<File, InstallerError> {
+    checked_path(state)?;
+    fs::create_dir_all(state).map_err(io_error)?;
+    let path = state.join("installer.lock");
+    checked_path(&path)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+        .map_err(io_error)?;
+    if !file.metadata().map_err(io_error)?.is_file() {
+        return Err(InstallerError::OutsideRoot);
+    }
+    file.try_lock().map_err(|_| InstallerError::LockHeld)?;
+    let opened = file.metadata().map_err(io_error)?;
+    let linked = fs::symlink_metadata(&path).map_err(io_error)?;
+    if opened.ino() != linked.ino()
+        || opened.dev() != linked.dev()
+        || linked.file_type().is_symlink()
+    {
+        return Err(InstallerError::OutsideRoot);
+    }
+    Ok(file)
+}
+#[allow(clippy::incompatible_msrv)] // Workspace pins the std flock API.
+pub(super) fn with_state_lock<T>(
+    state: &Path,
+    action: impl FnOnce(&File) -> Result<T, InstallerError>,
+) -> Result<T, InstallerError> {
+    let lock = lock_state(state)?;
+    let result = action(&lock);
+    // A concurrent fork may retain a duplicate descriptor even after this scope closes its fd.
+    // Explicit unlock releases this completed scope's open-file-description lock in that case.
+    lock.unlock().map_err(io_error)?;
+    result
+}
+fn start_ticks(pid: u32) -> Option<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(19)?
+        .parse()
+        .ok()
+}
+pub(super) fn fresh_run() -> InstallerRunRecord {
+    InstallerRunRecord {
+        id: InstallerRunId(format!("{}-{}", unix_now(), nonce())),
+        step: InstallerStepKind::AcquireLock,
+        fence: ReplacementFence::default(),
+        first_scan: None,
+        post_shutdown_scan: None,
+        stopped: None,
+        deletion_started: false,
+        recovered_from: None,
+        install_progress: None,
+        aborted: false,
+        target: None,
+        journal_seq: 0,
+    }
+}
+pub(super) fn step_number(step: InstallerStepKind) -> u8 {
+    step as u8 + 1
+}
+
+fn monotonic_now() -> Duration {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed()
+}
+
+pub(super) struct Engine<'a> {
+    pub(super) state: PathBuf,
+    pub(super) legacy_root: PathBuf,
+    pub(super) legacy_identity: thala_domain::replacement_fence::InstallerTargetRecord,
+    pub(super) legacy: &'a dyn LegacyAdapterPort,
+    pub(super) target: &'a dyn InstallTargetPort,
+    pub(super) sleep: fn(Duration),
+    pub(super) now: fn() -> Duration,
+    pub(super) kill_seq: Option<u64>,
+    pub(super) kill_point: Option<String>,
+    pub(super) out: Box<dyn Write + 'a>,
+}
+impl Engine<'_> {
+    fn crash(&self, point: &str) {
+        if self.kill_point.as_deref() == Some(point) {
+            std::process::abort();
+        }
+    }
+    pub(super) fn save(&self, run: &mut InstallerRunRecord) -> Result<(), InstallerError> {
+        run.journal_seq = run
+            .journal_seq
+            .checked_add(1)
+            .ok_or_else(|| io_error("journal seq overflow"))?;
+        atomic_json(&self.state.join("journal.json"), run)?;
+        // Only the test-support binary has crash injection. The journal is durable before it can fire.
+        if self.kill_seq == Some(run.journal_seq) {
+            std::process::abort();
+        }
+        Ok(())
+    }
+    pub(super) fn write_lock_record(&self, run: &InstallerRunRecord) -> Result<(), InstallerError> {
+        let record = InstallerLockRecord {
+            run: run.id.clone(),
+            pid: std::process::id(),
+            start_time_ticks: start_ticks(std::process::id())
+                .ok_or_else(|| io_error("/proc 不可讀"))?,
+            nonce: nonce(),
+        };
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(self.state.join("installer.lock"))
+            .map_err(io_error)?;
+        file.set_len(0).map_err(io_error)?;
+        file.rewind().map_err(io_error)?;
+        serde_json::to_writer(&mut file, &record).map_err(io_error)?;
+        file.sync_all().map_err(io_error)
+    }
+    fn event(
+        &self,
+        run: InstallerRunRecord,
+        event: InstallerStepEvent,
+    ) -> Result<InstallerRunRecord, InstallerError> {
+        let (mut run, _) = installer_next(&run, &event);
+        self.save(&mut run)?;
+        Ok(run)
+    }
+    pub(super) fn failed(
+        &self,
+        run: InstallerRunRecord,
+        detail: &str,
+    ) -> Result<InstallerRunRecord, InstallerError> {
+        let failing_step = run.step;
+        let mut run = self.event(
+            run,
+            InstallerStepEvent::StepFailed {
+                detail: detail.into(),
+            },
+        )?;
+        if step_number(failing_step) <= 7 {
+            run.step = InstallerStepKind::StopIfAnyFailed;
+            self.save(&mut run)?;
+        }
+        Ok(run)
+    }
+    #[cfg(test)]
+    pub(super) fn execute(
+        &mut self,
+        recover: bool,
+        dry_run: bool,
+    ) -> Result<InstallerRunRecord, InstallerError> {
+        let state = self.state.clone();
+        with_state_lock(&state, |_| self.execute_locked(recover, dry_run))
+    }
+    fn execute_locked(
+        &mut self,
+        recover: bool,
+        dry_run: bool,
+    ) -> Result<InstallerRunRecord, InstallerError> {
+        let journal = self.state.join("journal.json");
+        let prior = if journal.try_exists().map_err(io_error)? {
+            Some(read_json::<InstallerRunRecord>(&journal)?)
+        } else {
+            None
+        };
+        if dry_run {
+            let scan = self.legacy.authority_scan()?;
+            let restart = self.legacy.writers_can_restart()?;
+            writeln!(
+                self.out,
+                "OK dry-run：{}",
+                serde_json::json!({"scan":scan,"restart_sources":restart})
+            )
+            .map_err(io_error)?;
+            return Ok(fresh_run());
+        }
+        if let Some(prior) = prior.as_ref().filter(|prior| journal_binds_root(prior)) {
+            self.verify_target(prior)?;
+        }
+        let mut run = if let Some(prior) = prior.filter(|p| !p.aborted) {
+            if prior.step == InstallerStepKind::ReleaseLock && prior.stopped.is_none() {
+                return Ok(prior);
+            }
+            if !recover {
+                // The OS lock is free but an unfinished run is durable. Never silently take over.
+                let holder: InstallerLockRecord = read_json(&self.state.join("installer.lock"))?;
+                let reason = if start_ticks(holder.pid) == Some(holder.start_time_ticks) {
+                    InstallerStopReason::LockHeld
+                } else {
+                    InstallerStopReason::LockHolderDead {
+                        run: prior.id.clone(),
+                    }
+                };
+                let mut refused = prior;
+                refused.stopped = Some(reason);
+                self.save(&mut refused)?;
+                return Ok(refused);
+            }
+            let mut next = fresh_run();
+            next.target = prior.target;
+            next.recovered_from = Some(prior.id);
+            next.deletion_started = prior.deletion_started;
+            next.install_progress = prior.install_progress;
+            next.journal_seq = prior.journal_seq;
+            if next.deletion_started {
+                // Only durable verification of step 11 permits skipping legacy fencing/scanning.
+                if step_number(prior.step) >= 12 {
+                    next.step = prior.step;
+                    next.fence = prior.fence;
+                    next.post_shutdown_scan = prior.post_shutdown_scan;
+                    next.first_scan = prior.first_scan;
+                    self.save(&mut next)?;
+                    self.write_lock_record(&next)?;
+                    if !self.legacy.verify_absent()? {
+                        next.stopped = Some(InstallerStopReason::AbsenceNotVerified);
+                        self.save(&mut next)?;
+                        return Ok(next);
+                    }
+                    return self.drive(next);
+                }
+                // Partial deletion: discard ALL old safety observations. Re-run steps 2..9 first.
+                next.step = InstallerStepKind::EstablishFence;
+            } else {
+                next.step = InstallerStepKind::EstablishFence;
+            }
+            next
+        } else {
+            fresh_run()
+        };
+        run.target = Some(self.current_target()?);
+        self.save(&mut run)?;
+        self.write_lock_record(&run)?;
+        self.drive(run)
+    }
+    pub(super) fn drive(
+        &mut self,
+        mut run: InstallerRunRecord,
+    ) -> Result<InstallerRunRecord, InstallerError> {
+        loop {
+            let before = run.step;
+            run = self.step(run)?;
+            if let Some(reason) = &run.stopped {
+                writeln!(
+                    self.out,
+                    "[{}/17] {before:?} Stopped({reason:?})",
+                    step_number(before)
+                )
+                .map_err(io_error)?;
+                let message = if run.deletion_started {
+                    "刪除已開始；請修正後 resume --recover"
+                } else {
+                    "資料已保留；請修正後 resume --recover 或 abort"
+                };
+                writeln!(self.out, "REFUSED {message}").map_err(io_error)?;
+                return Ok(run);
+            }
+            writeln!(self.out, "[{}/17] {before:?} Done", step_number(before)).map_err(io_error)?;
+            if before == InstallerStepKind::ReleaseLock {
+                return Ok(run);
+            }
+        }
+    }
+    pub(super) fn step(
+        &mut self,
+        mut run: InstallerRunRecord,
+    ) -> Result<InstallerRunRecord, InstallerError> {
+        if run.step == InstallerStepKind::AcquireLock && run.target.is_none() {
+            run.target = Some(self.current_target()?);
+        }
+        self.verify_target(&run)?;
+        self.save(&mut run)?; // durable intent before every external effect
+        let result: Result<InstallerStepEvent, InstallerError> = (|| {
+            use InstallerStepEvent as E;
+            use InstallerStepKind as S;
+            Ok(match run.step {
+                S::AcquireLock => {
+                    run.first_scan = Some(self.legacy.authority_scan()?);
+                    self.save(&mut run)?;
+                    E::LockAcquired
+                }
+                S::EstablishFence => {
+                    self.legacy.establish_fence()?;
+                    E::FenceEstablished
+                }
+                S::VerifyFenceEffective => {
+                    let probes = self.legacy.probe_surfaces()?;
+                    if probes.is_empty() {
+                        return Err(InstallerError::Adapter("沒有 intake surface".into()));
+                    }
+                    for (surface, rejected) in probes {
+                        run = self.event(run.clone(), E::FenceProbe { surface, rejected })?;
+                        if run.stopped.is_some() {
+                            return Ok(E::StepSucceeded);
+                        }
+                    }
+                    E::StepSucceeded
+                }
+                S::StopLegacy => {
+                    self.legacy.stop_and_disable()?;
+                    E::LegacyStopped
+                }
+                S::AwaitShutdownAck => E::ShutdownAcked {
+                    acknowledged: self.legacy.shutdown_acknowledged(30)?,
+                },
+                S::AuthorityScan => E::Scanned(self.legacy.authority_scan()?),
+                S::VerifyZero | S::StopIfAnyFailed => E::StepSucceeded,
+                S::VerifyNoAutoRestart => {
+                    if let Some(reason) = observe_restart(self.legacy, &mut self.sleep)? {
+                        let writer = match reason {
+                            InstallerStopReason::WriterCanRestart { writer } => writer,
+                            _ => unreachable!(),
+                        };
+                        E::AutoRestartProbe {
+                            writer,
+                            can_restart: true,
+                        }
+                    } else {
+                        E::StepSucceeded
+                    }
+                }
+                S::RemoveLegacy => {
+                    self.legacy.remove_all()?;
+                    E::RemovalProgress { finished: true }
+                }
+                S::VerifyAbsent => E::AbsenceVerified {
+                    absent: self.legacy.verify_absent()?,
+                },
+                S::InstallThala => {
+                    if run.install_progress.is_none() {
+                        run.install_progress = Some(InstallProgressRecord {
+                            installer_run_label: run.id.0.clone(),
+                            container_started: false,
+                            volume_set_key: None,
+                            repo_seeded: false,
+                            healthy: false,
+                            smoke_claim: None,
+                            smoke_submitted: false,
+                            smoke_done: false,
+                        });
+                        self.save(&mut run)?;
+                    }
+                    let mut progress = run.install_progress.clone().expect("created above");
+                    // Revalidate ownership/key even when container_started was already journaled.
+                    let key = self.target.install(&progress)?;
+                    self.crash("12a_after_start_before_journal");
+                    if progress
+                        .volume_set_key
+                        .as_ref()
+                        .is_some_and(|prior| prior != &key)
+                    {
+                        return Err(InstallerError::Adapter("volume-set key 改變".into()));
+                    }
+                    progress.container_started = true;
+                    progress.volume_set_key = Some(key);
+                    run.install_progress = Some(progress.clone());
+                    self.save(&mut run)?;
+                    if !progress.repo_seeded {
+                        self.target.seed_repo()?;
+                        progress.repo_seeded = true;
+                        run.install_progress = Some(progress.clone());
+                        self.save(&mut run)?;
+                    }
+                    self.crash("12b_after_seed");
+                    if !progress.healthy {
+                        self.crash("12c_before_health");
+                        if !self.target.health()? {
+                            return Err(InstallerError::Adapter("health 失敗".into()));
+                        }
+                        progress.healthy = true;
+                        run.install_progress = Some(progress);
+                        self.save(&mut run)?;
+                    }
+                    E::StepSucceeded
+                }
+                S::InitializeSqlite => {
+                    self.target.initialize_clean_state()?;
+                    self.crash("13_after_initialize");
+                    E::StepSucceeded
+                }
+                S::Doctor => {
+                    if self.target.doctor_clean()? {
+                        E::StepSucceeded
+                    } else {
+                        E::StepFailed {
+                            detail: "doctor".into(),
+                        }
+                    }
+                }
+                S::ProductionSmoke => {
+                    let mut progress = run
+                        .install_progress
+                        .clone()
+                        .ok_or_else(|| InstallerError::Adapter("缺少 install progress".into()))?;
+                    if progress.smoke_claim.is_none() {
+                        progress.smoke_claim =
+                            Some(ClaimId(format!("smoke-{}", progress.installer_run_label)));
+                        run.install_progress = Some(progress.clone());
+                        self.save(&mut run)?;
+                    }
+                    self.crash("15_after_claim_id");
+                    // One monotonic deadline for the whole step, started before submission.
+                    let deadline = (self.now)() + Duration::from_secs(SMOKE_DEADLINE_SECONDS);
+                    if !progress.smoke_submitted {
+                        self.target.submit_smoke_timeout(
+                            &progress,
+                            deadline.saturating_sub((self.now)()),
+                        )?;
+                        self.crash("15_after_submit_before_journal");
+                        progress.smoke_submitted = true;
+                        run.install_progress = Some(progress.clone());
+                        self.save(&mut run)?;
+                    }
+                    if !progress.smoke_done {
+                        let mut done = false;
+                        loop {
+                            if (self.now)() > deadline {
+                                break;
+                            }
+                            // Include query time in the deadline; a late success is still
+                            // a timeout, and no sleep or further poll follows expiry.
+                            let remaining = deadline.saturating_sub((self.now)());
+                            let ready = self.target.smoke_done_timeout(&progress, remaining)?;
+                            let now = (self.now)();
+                            if now > deadline {
+                                break;
+                            }
+                            if ready {
+                                done = true;
+                                break;
+                            }
+                            let remaining = deadline.saturating_sub(now);
+                            if remaining.is_zero() {
+                                break;
+                            }
+                            (self.sleep)(remaining.min(Duration::from_secs(1)));
+                        }
+                        if !done {
+                            return Err(InstallerError::Adapter(
+                                "等待 done 逾時（1800 秒）".into(),
+                            ));
+                        }
+                        self.crash("15_after_done_before_journal");
+                        progress.smoke_done = true;
+                        run.install_progress = Some(progress);
+                        self.save(&mut run)?;
+                    }
+                    E::StepSucceeded
+                }
+                S::EnableThala => {
+                    self.target.enable_intake()?;
+                    E::StepSucceeded
+                }
+                S::ReleaseLock => E::StepSucceeded,
+            })
+        })();
+        match result {
+            Ok(event) => {
+                let mut next = self.event(run, event)?;
+                if next.stopped.is_some() && step_number(next.step) <= 7 {
+                    next.step = InstallerStepKind::StopIfAnyFailed;
+                    self.save(&mut next)?;
+                }
+                Ok(next)
+            }
+            Err(error) => {
+                // A failed journal write is never converted to a recoverable step outcome.
+                if matches!(error, InstallerError::Journal(_)) {
+                    return Err(error);
+                }
+                let detail = match (&error, run.step) {
+                    (InstallerError::Adapter(detail), InstallerStepKind::ProductionSmoke) => {
+                        format!("Thala smoke：{detail}")
+                    }
+                    _ => error.to_string(),
+                };
+                writeln!(self.out, "診斷：{detail}").map_err(io_error)?;
+                self.failed(run, &detail)
+            }
+        }
+    }
+    pub(super) fn current_target(
+        &self,
+    ) -> Result<thala_domain::replacement_fence::InstallerTargetRecord, InstallerError> {
+        let root = fs::canonicalize(checked_path(&self.legacy_root)?).map_err(io_error)?;
+        let current = super::fixture::rooted::Root::open(&root)?.identity(&root)?;
+        if current != self.legacy_identity {
+            return Err(InstallerError::Journal("legacy 根目錄已被替換".into()));
+        }
+        Ok(current)
+    }
+    fn verify_target(&self, run: &InstallerRunRecord) -> Result<(), InstallerError> {
+        if run.target.as_ref() != Some(&self.current_target()?) {
+            return Err(InstallerError::Journal(
+                "legacy adapter fixture 的根目錄身分與原 run 不符或未記錄".into(),
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(test)]
+    pub(super) fn abort(&self) -> Result<InstallerRunRecord, InstallerError> {
+        with_state_lock(&self.state, |_| self.abort_locked())
+    }
+    fn abort_locked(&self) -> Result<InstallerRunRecord, InstallerError> {
+        let mut run: InstallerRunRecord = read_json(&self.state.join("journal.json"))?;
+        if !journal_binds_root(&run) {
+            if run.aborted {
+                return Ok(run);
+            }
+            return Err(InstallerError::Adapter("abort 只適用於 Stop".into()));
+        }
+        self.verify_target(&run)?;
+        if run.deletion_started {
+            return Err(InstallerError::Adapter(
+                "刪除已開始，只能 resume --recover".into(),
+            ));
+        }
+        if run.aborted {
+            return Ok(run);
+        }
+        if run.stopped.is_none() {
+            return Err(InstallerError::Adapter("abort 只適用於 Stop".into()));
+        }
+        self.save(&mut run)?;
+        self.legacy.lift_fence_and_reenable()?;
+        run.aborted = true;
+        self.save(&mut run)?;
+        Ok(run)
+    }
+}
+
+pub(super) fn observe_restart(
+    legacy: &dyn LegacyAdapterPort,
+    sleep: &mut dyn FnMut(Duration),
+) -> Result<Option<InstallerStopReason>, InstallerError> {
+    let window = legacy.restart_period_secs().saturating_mul(2).max(30);
+    for tick in 0..=window.saturating_mul(10) {
+        for (writer, can_restart) in legacy.writers_can_restart()? {
+            if can_restart {
+                return Ok(Some(InstallerStopReason::WriterCanRestart { writer }));
+            }
+        }
+        if tick < window.saturating_mul(10) {
+            sleep(Duration::from_millis(100));
+        }
+    }
+    Ok(None)
+}
+
+#[derive(Parser)]
+#[command(name = "thala-installer", about = "C9 host installer（M4 僅 fixture）")]
+struct Cli {
+    #[arg(long)]
+    list_adapters: bool,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+#[derive(Subcommand)]
+pub(super) enum Command {
+    Run {
+        #[arg(long)]
+        legacy: String,
+        #[arg(long)]
+        legacy_root: PathBuf,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    Resume {
+        #[arg(long, required = true)]
+        recover: bool,
+        #[arg(long)]
+        legacy_root: PathBuf,
+    },
+    Abort {
+        #[arg(long)]
+        legacy_root: PathBuf,
+    },
+    Status,
+}
+
+/// Entry point shared by the host executable and its process fixtures.
+pub fn run_cli(
+    arguments: Vec<OsString>,
+    environment: BTreeMap<String, String>,
+    current_dir: PathBuf,
+) -> u8 {
+    run_cli_inner(arguments, environment, current_dir, None)
+}
+
+/// Test-support process harness: exercises the candidate engine with an injected target port.
+/// The installed executable always uses CtlTarget and its prerequisite check.
+pub fn run_fixture_cli(
+    arguments: Vec<OsString>,
+    environment: BTreeMap<String, String>,
+    current_dir: PathBuf,
+    target: &dyn InstallTargetPort,
+) -> u8 {
+    run_cli_inner(arguments, environment, current_dir, Some(target))
+}
+fn run_cli_inner(
+    arguments: Vec<OsString>,
+    environment: BTreeMap<String, String>,
+    current_dir: PathBuf,
+    target: Option<&dyn InstallTargetPort>,
+) -> u8 {
+    if arguments.get(1).and_then(|s| s.to_str()) == Some("--build-info") {
+        println!(
+            "{}",
+            serde_json::json!({"build_flavor": if cfg!(feature="test-support") { "test_support" } else { "release" },
+            "source_tree": option_env!("THALA_BUILD_SOURCE_TREE").unwrap_or("unknown")})
+        );
+        return 0;
+    }
+    let cli = Cli::parse_from(arguments);
+    if cli.list_adapters {
+        println!(
+            "{}",
+            if cfg!(feature = "test-support") {
+                "fixture"
+            } else {
+                "M4 無正式 legacy adapter（M6）"
+            }
+        );
+        return 0;
+    }
+    let Some(command) = cli.command else {
+        eprintln!("缺少子命令");
+        return 2;
+    };
+    if !cfg!(feature = "test-support") && !matches!(command, Command::Status) {
+        eprintln!("M4 無正式 legacy adapter（M6）");
+        return 2;
+    }
+    let Some(state) = environment.get("THALA_INSTALLER_STATE").map(PathBuf::from) else {
+        eprintln!("缺少 THALA_INSTALLER_STATE");
+        return 2;
+    };
+    let state = if state.is_absolute() {
+        state
+    } else {
+        current_dir.join(state)
+    };
+    match dispatch_with_target(command, &state, &environment, &current_dir, target) {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("REFUSED {error}");
+            if matches!(error, InstallerError::LockHeld) {
+                3
+            } else {
+                4
+            }
+        }
+    }
+}
+#[cfg(test)]
+pub(super) fn dispatch(
+    command: Command,
+    state: &Path,
+    environment: &BTreeMap<String, String>,
+    current_dir: &Path,
+) -> Result<u8, InstallerError> {
+    dispatch_with_target(command, state, environment, current_dir, None)
+}
+fn journal_binds_root(run: &InstallerRunRecord) -> bool {
+    !(run.aborted || run.step == InstallerStepKind::ReleaseLock && run.stopped.is_none())
+}
+
+fn dispatch_with_target(
+    command: Command,
+    state: &Path,
+    environment: &BTreeMap<String, String>,
+    current_dir: &Path,
+    target_override: Option<&dyn InstallTargetPort>,
+) -> Result<u8, InstallerError> {
+    if matches!(command, Command::Status) {
+        let run: InstallerRunRecord = read_json(&state.join("journal.json"))?;
+        println!("{}", serde_json::to_string_pretty(&run).map_err(io_error)?);
+        return Ok(0);
+    }
+    #[cfg(feature = "test-support")]
+    {
+        let (root, recover, dry, abort) = match command {
+            Command::Run {
+                legacy,
+                legacy_root,
+                dry_run,
+            } => {
+                if legacy != "fixture" {
+                    return Err(InstallerError::Adapter("M4 只接受 fixture".into()));
+                }
+                (legacy_root, false, dry_run, false)
+            }
+            Command::Resume {
+                recover,
+                legacy_root,
+            } => (legacy_root, recover, false, false),
+            Command::Abort { legacy_root } => (legacy_root, false, false, true),
+            Command::Status => unreachable!(),
+        };
+        let root = if root.is_absolute() {
+            root
+        } else {
+            current_dir.join(root)
+        };
+        let state = checked_path(state)?;
+        // Read terminal state under the lock before touching the legacy root. A completed
+        // resume or repeated abort remains valid even after that root was removed.
+        let result = with_state_lock(&state, |_| {
+            let journal = state.join("journal.json");
+            if journal.try_exists().map_err(io_error)? {
+                let recorded: InstallerRunRecord = read_json(&journal)?;
+                if !journal_binds_root(&recorded) {
+                    if abort && recorded.aborted || !abort && !recorded.aborted {
+                        return Ok(recorded);
+                    }
+                    if abort {
+                        return Err(InstallerError::Adapter("abort 只適用於 Stop".into()));
+                    }
+                }
+            }
+            let root = fs::canonicalize(checked_path(&root)?).map_err(io_error)?;
+            if root.starts_with(&state) || state.starts_with(&root) {
+                return Err(InstallerError::OutsideRoot);
+            }
+            let legacy = FixtureLegacy::open(&root)?;
+            let target = CtlTarget::from_environment(&state, environment)?;
+            let mut engine = Engine {
+                state: state.clone(),
+                legacy_identity: legacy.identity(&root)?,
+                legacy_root: root,
+                legacy: &legacy,
+                target: target_override.unwrap_or(&target),
+                sleep: std::thread::sleep,
+                now: monotonic_now,
+                kill_seq: environment
+                    .get("THALA_INSTALLER_KILL_SEQ")
+                    .and_then(|s| s.parse().ok()),
+                kill_point: environment.get("THALA_INSTALLER_KILL_POINT").cloned(),
+                out: Box::new(io::stdout()),
+            };
+            if abort {
+                engine.abort_locked()
+            } else {
+                if journal.try_exists().map_err(io_error)? {
+                    let recorded: InstallerRunRecord = read_json(&journal)?;
+                    if journal_binds_root(&recorded) {
+                        engine.verify_target(&recorded)?;
+                    }
+                }
+                if target_override.is_none() && !dry {
+                    target.require_contract()?;
+                }
+                engine.execute_locked(recover, dry)
+            }
+        })?;
+        Ok(if result.stopped.is_some() && !result.aborted {
+            3
+        } else {
+            0
+        })
+    }
+    #[cfg(not(feature = "test-support"))]
+    {
+        let _ = state;
+        Err(InstallerError::Adapter(
+            "M4 無正式 legacy adapter（M6）".into(),
+        ))
+    }
+}
+
+#[cfg(feature = "test-support")]
+#[path = "target.rs"]
+pub(super) mod target;
+#[cfg(feature = "test-support")]
+pub(super) use target::CtlTarget;
+#[cfg(feature = "test-support")]
+pub fn run_fake_legacy(arguments: Vec<OsString>, current_dir: PathBuf, executable: PathBuf) -> u8 {
+    super::fixture::run(arguments, current_dir, executable)
+}

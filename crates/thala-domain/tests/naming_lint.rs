@@ -3,7 +3,7 @@
 //! - Rust：掃 `crates/*/src/**/*.rs`（排除 `thala-domain/src/naming.rs`）的 `pub struct|pub enum|pub trait` 名稱（thala-testkit 只查黑名單），
 //!   名稱必須在 `UNIFIED_NAMES` 的 Rust 識別字欄、`EXACT_WHITELIST`，或以 `SUFFIX_WHITELIST` 結尾；
 //!   黑名單名稱（整名比對）一律失敗。
-//! - Markdown：掃 `docs/m1-spec.md`、`docs/m2-spec.md`、`docs/m3-spec.md`、`README.md` 的非 code-fence 行（`CLAUDE.md` 由 paulsha-conventions 管理、不掃），跳過表格列、
+//! - Markdown：掃 `docs/m1-spec.md`、`docs/m2-spec.md`、`docs/m3-spec.md`、`docs/m4-spec.md`、`README.md` 的非 code-fence 行（`CLAUDE.md` 由 paulsha-conventions 管理、不掃），跳過表格列、
 //!   含「黑名單／禁止／禁用／不得」的行，以及前一行為 `<!-- naming-lint: allow -->` 的行。
 //!   讀檔先把 `\r\n` 正規化為 `\n`。
 
@@ -20,6 +20,7 @@ const MARKDOWN_FILES: &[&str] = &[
     "docs/m1-spec.md",
     "docs/m2-spec.md",
     "docs/m3-spec.md",
+    "docs/m4-spec.md",
     "README.md",
 ];
 
@@ -484,7 +485,7 @@ fn markdown_docs_pass_naming_lint() {
 fn spec_type_names() -> Vec<String> {
     let re = pub_type_regex();
     let mut names = Vec::new();
-    for spec in ["m1-spec.md", "m2-spec.md", "m3-spec.md"] {
+    for spec in ["m1-spec.md", "m2-spec.md", "m3-spec.md", "m4-spec.md"] {
         let text =
             normalize(&fs::read_to_string(repo_root().join("docs").join(spec)).expect("read spec"));
         let mut in_fence = false;

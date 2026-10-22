@@ -1,3 +1,5 @@
+use crate::ids::ClaimId;
+use crate::release::VolumeSetKey;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -66,6 +68,355 @@ pub enum DeleteRefusal {
     AttemptsPending,
     GitOpsUnreconciled,
     WritersAlive,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct InstallerRunId(pub String);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstallerStepKind {
+    AcquireLock,
+    EstablishFence,
+    VerifyFenceEffective,
+    StopLegacy,
+    AwaitShutdownAck,
+    AuthorityScan,
+    VerifyZero,
+    StopIfAnyFailed,
+    VerifyNoAutoRestart,
+    RemoveLegacy,
+    VerifyAbsent,
+    InstallThala,
+    InitializeSqlite,
+    Doctor,
+    ProductionSmoke,
+    EnableThala,
+    ReleaseLock,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LegacyScanRecord {
+    pub non_terminal_claims: Vec<String>,
+    pub active_attempts: u32,
+    pub pending_effects: u32,
+    pub live_writers: Vec<String>,
+    pub scanned_unix: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstallerStopReason {
+    LockHeld,
+    LockHolderDead { run: InstallerRunId },
+    FenceIneffective { surface: String },
+    ShutdownNotAcknowledged,
+    NonTerminalClaims,
+    ActiveAttempts,
+    PendingEffects,
+    LiveWriters,
+    WriterCanRestart { writer: String },
+    AbsenceNotVerified,
+    InstallFailed,
+    DoctorFailed,
+    SmokeFailed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstallProgressRecord {
+    pub installer_run_label: String,
+    pub container_started: bool,
+    pub volume_set_key: Option<VolumeSetKey>,
+    pub repo_seeded: bool,
+    pub healthy: bool,
+    pub smoke_claim: Option<ClaimId>,
+    pub smoke_submitted: bool,
+    pub smoke_done: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstallerRunRecord {
+    pub id: InstallerRunId,
+    pub step: InstallerStepKind,
+    pub fence: ReplacementFence,
+    pub first_scan: Option<LegacyScanRecord>,
+    pub post_shutdown_scan: Option<LegacyScanRecord>,
+    pub stopped: Option<InstallerStopReason>,
+    pub deletion_started: bool,
+    pub recovered_from: Option<InstallerRunId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_progress: Option<InstallProgressRecord>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub aborted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<InstallerTargetRecord>,
+    pub journal_seq: u64,
+}
+
+/// Legacy root bound to a run before any legacy side effect (§4.9).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstallerTargetRecord {
+    pub root: String,
+    pub device: u64,
+    pub inode: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstallerLockRecord {
+    pub run: InstallerRunId,
+    pub pid: u32,
+    pub start_time_ticks: u64,
+    pub nonce: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstallerStepEvent {
+    LockAcquired,
+    LockBusy,
+    FenceEstablished,
+    FenceProbe { surface: String, rejected: bool },
+    LegacyStopped,
+    ShutdownAcked { acknowledged: bool },
+    Scanned(LegacyScanRecord),
+    AutoRestartProbe { writer: String, can_restart: bool },
+    RemovalProgress { finished: bool },
+    AbsenceVerified { absent: bool },
+    StepSucceeded,
+    StepFailed { detail: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstallerStepOutcome {
+    Advance(InstallerStepKind),
+    Stop(InstallerStopReason),
+    Done,
+}
+
+pub fn installer_next(
+    run: &InstallerRunRecord,
+    event: &InstallerStepEvent,
+) -> (InstallerRunRecord, InstallerStepOutcome) {
+    let mut next = run.clone();
+    if let Some(reason) = &run.stopped {
+        return (next, InstallerStepOutcome::Stop(reason.clone()));
+    }
+    let mut advance = |step| {
+        next.step = step;
+        next.journal_seq = next.journal_seq.saturating_add(1);
+        InstallerStepOutcome::Advance(step)
+    };
+    let outcome = match (run.step, event) {
+        (_, InstallerStepEvent::Scanned(scan))
+            if run.fence.state == FenceState::NotEstablished
+                && !run.fence.legacy_stopped
+                && run.first_scan.is_none() =>
+        {
+            next.first_scan = Some(scan.clone());
+            advance(run.step)
+        }
+        (InstallerStepKind::AcquireLock, InstallerStepEvent::LockBusy) => {
+            stop_installer(&mut next, InstallerStopReason::LockHeld)
+        }
+        (InstallerStepKind::AcquireLock, InstallerStepEvent::LockAcquired) => {
+            advance(InstallerStepKind::EstablishFence)
+        }
+        (InstallerStepKind::EstablishFence, InstallerStepEvent::FenceEstablished) => {
+            let (fence, _) = fence_apply(&run.fence, &FenceEvent::Establish);
+            next.fence = fence;
+            advance(InstallerStepKind::VerifyFenceEffective)
+        }
+        (InstallerStepKind::VerifyFenceEffective, InstallerStepEvent::StepSucceeded) => {
+            advance(InstallerStepKind::StopLegacy)
+        }
+        (
+            InstallerStepKind::VerifyFenceEffective,
+            InstallerStepEvent::FenceProbe { surface, rejected },
+        ) => {
+            if !rejected {
+                stop_installer(
+                    &mut next,
+                    InstallerStopReason::FenceIneffective {
+                        surface: surface.clone(),
+                    },
+                )
+            } else {
+                InstallerStepOutcome::Advance(run.step)
+            }
+        }
+        (InstallerStepKind::StopLegacy, InstallerStepEvent::LegacyStopped) => {
+            let (fence, _) = fence_apply(&run.fence, &FenceEvent::StopLegacy);
+            next.fence = fence;
+            advance(InstallerStepKind::AwaitShutdownAck)
+        }
+        (
+            InstallerStepKind::AwaitShutdownAck,
+            InstallerStepEvent::ShutdownAcked { acknowledged: true },
+        ) => advance(InstallerStepKind::AuthorityScan),
+        (
+            InstallerStepKind::AwaitShutdownAck,
+            InstallerStepEvent::ShutdownAcked {
+                acknowledged: false,
+            },
+        ) => stop_installer(&mut next, InstallerStopReason::ShutdownNotAcknowledged),
+        (InstallerStepKind::AuthorityScan, InstallerStepEvent::Scanned(scan)) => {
+            next.post_shutdown_scan = Some(scan.clone());
+            next.fence.pending_attempts = scan.active_attempts;
+            next.fence.unreconciled_git_ops = scan.pending_effects;
+            next.fence.live_writers = scan.live_writers.iter().cloned().collect();
+            next.fence.legacy_claims.retain(|_, terminal| *terminal);
+            for claim in &scan.non_terminal_claims {
+                next.fence.legacy_claims.insert(claim.clone(), false);
+            }
+            let (fence, _) = fence_apply(&next.fence, &FenceEvent::AuthorityScan);
+            next.fence = fence;
+            advance(InstallerStepKind::VerifyZero)
+        }
+        (InstallerStepKind::VerifyZero, InstallerStepEvent::StepSucceeded) => {
+            advance(InstallerStepKind::StopIfAnyFailed)
+        }
+        (InstallerStepKind::StopIfAnyFailed, InstallerStepEvent::StepSucceeded) => {
+            if let Some(reason) = next.post_shutdown_scan.as_ref().and_then(scan_stop_reason) {
+                stop_installer(&mut next, reason)
+            } else {
+                advance(InstallerStepKind::VerifyNoAutoRestart)
+            }
+        }
+        (
+            InstallerStepKind::VerifyNoAutoRestart,
+            InstallerStepEvent::AutoRestartProbe {
+                writer,
+                can_restart: true,
+            },
+        ) => stop_installer(
+            &mut next,
+            InstallerStopReason::WriterCanRestart {
+                writer: writer.clone(),
+            },
+        ),
+        (
+            InstallerStepKind::VerifyNoAutoRestart,
+            InstallerStepEvent::AutoRestartProbe {
+                can_restart: false, ..
+            },
+        ) => InstallerStepOutcome::Advance(run.step),
+        (InstallerStepKind::VerifyNoAutoRestart, InstallerStepEvent::StepSucceeded) => {
+            let (fence, result) = fence_apply(&run.fence, &FenceEvent::RequestDestructiveDelete);
+            next.fence = fence;
+            if result == FenceOutcome::DeleteAllowed {
+                next.deletion_started = true;
+                advance(InstallerStepKind::RemoveLegacy)
+            } else {
+                stop_installer(&mut next, InstallerStopReason::AbsenceNotVerified)
+            }
+        }
+        (InstallerStepKind::RemoveLegacy, InstallerStepEvent::RemovalProgress { finished }) => {
+            next.deletion_started = true;
+            if *finished {
+                advance(InstallerStepKind::VerifyAbsent)
+            } else {
+                InstallerStepOutcome::Advance(run.step)
+            }
+        }
+        (InstallerStepKind::VerifyAbsent, InstallerStepEvent::AbsenceVerified { absent: true }) => {
+            advance(InstallerStepKind::InstallThala)
+        }
+        (
+            InstallerStepKind::VerifyAbsent,
+            InstallerStepEvent::AbsenceVerified { absent: false },
+        ) => stop_installer(&mut next, InstallerStopReason::AbsenceNotVerified),
+        (InstallerStepKind::InstallThala, InstallerStepEvent::StepSucceeded) => {
+            if next
+                .install_progress
+                .as_ref()
+                .is_some_and(install_progress_complete)
+            {
+                advance(InstallerStepKind::InitializeSqlite)
+            } else {
+                stop_installer(&mut next, InstallerStopReason::InstallFailed)
+            }
+        }
+        (InstallerStepKind::InitializeSqlite, InstallerStepEvent::StepSucceeded) => {
+            advance(InstallerStepKind::Doctor)
+        }
+        (InstallerStepKind::Doctor, InstallerStepEvent::StepSucceeded) => {
+            advance(InstallerStepKind::ProductionSmoke)
+        }
+        (InstallerStepKind::ProductionSmoke, InstallerStepEvent::StepSucceeded) => {
+            if next
+                .install_progress
+                .as_ref()
+                .is_some_and(|p| p.smoke_submitted && p.smoke_done)
+            {
+                advance(InstallerStepKind::EnableThala)
+            } else {
+                stop_installer(&mut next, InstallerStopReason::SmokeFailed)
+            }
+        }
+        (InstallerStepKind::EnableThala, InstallerStepEvent::StepSucceeded) => {
+            advance(InstallerStepKind::ReleaseLock)
+        }
+        (InstallerStepKind::ReleaseLock, InstallerStepEvent::StepSucceeded) => {
+            next.step = InstallerStepKind::ReleaseLock;
+            next.journal_seq = next.journal_seq.saturating_add(1);
+            InstallerStepOutcome::Done
+        }
+        (step, InstallerStepEvent::StepFailed { detail: _ }) => {
+            let reason = match step {
+                InstallerStepKind::Doctor => InstallerStopReason::DoctorFailed,
+                InstallerStepKind::InstallThala | InstallerStepKind::InitializeSqlite => {
+                    InstallerStopReason::InstallFailed
+                }
+                InstallerStepKind::ProductionSmoke => InstallerStopReason::SmokeFailed,
+                InstallerStepKind::VerifyFenceEffective => InstallerStopReason::FenceIneffective {
+                    surface: "unknown".into(),
+                },
+                InstallerStepKind::AwaitShutdownAck => InstallerStopReason::ShutdownNotAcknowledged,
+                InstallerStepKind::VerifyAbsent => InstallerStopReason::AbsenceNotVerified,
+                _ => InstallerStopReason::AbsenceNotVerified,
+            };
+            stop_installer(&mut next, reason)
+        }
+        _ => InstallerStepOutcome::Advance(run.step),
+    };
+    (next, outcome)
+}
+
+fn stop_installer(
+    run: &mut InstallerRunRecord,
+    reason: InstallerStopReason,
+) -> InstallerStepOutcome {
+    run.stopped = Some(reason.clone());
+    run.journal_seq = run.journal_seq.saturating_add(1);
+    InstallerStepOutcome::Stop(reason)
+}
+
+fn scan_stop_reason(scan: &LegacyScanRecord) -> Option<InstallerStopReason> {
+    if !scan.non_terminal_claims.is_empty() {
+        Some(InstallerStopReason::NonTerminalClaims)
+    } else if scan.active_attempts > 0 {
+        Some(InstallerStopReason::ActiveAttempts)
+    } else if scan.pending_effects > 0 {
+        Some(InstallerStopReason::PendingEffects)
+    } else if !scan.live_writers.is_empty() {
+        Some(InstallerStopReason::LiveWriters)
+    } else {
+        None
+    }
+}
+
+fn install_progress_complete(progress: &InstallProgressRecord) -> bool {
+    progress.container_started
+        && progress.volume_set_key.is_some()
+        && progress.repo_seeded
+        && progress.healthy
 }
 
 pub fn fence_apply(

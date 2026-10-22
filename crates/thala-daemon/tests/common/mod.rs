@@ -39,6 +39,43 @@ pub(super) const TEST_JOB_GID: u32 = 23_004;
 pub(super) const TEST_CORE_UID: u32 = 23_003;
 pub(super) const TEST_CORE_GID: u32 = 23_003;
 
+/// Prepare the isolated test database before a real Core, daemon, or CLI opens it through
+/// `open_checked`. Production startup deliberately does not create or migrate the database.
+///
+/// `open_path` applies only production `MIGRATIONS` (schema 5). A release fixture may already
+/// have committed schema 6; reopening that file through `open_path` reports it as newer than
+/// the binary. Versions above the production maximum are accepted when this binary's registered
+/// migrations already include them, using that derived range and without migrating again.
+pub(super) fn initialize_test_store(config: &thala_daemon::config::DaemonConfig) -> io::Result<()> {
+    let database = Path::new(&config.paths.state_db);
+    if let Some(parent) = database
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)?;
+    }
+    if fs::symlink_metadata(database).is_ok_and(|metadata| metadata.is_file()) {
+        if let Ok(existing) = thala_store::connection::open_read_only(database) {
+            let version: u32 = existing
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            drop(existing);
+            let production_max = thala_store::migrate::MIGRATIONS
+                .last()
+                .map_or(0, |(migration_version, _)| *migration_version);
+            if version > production_max {
+                let range = thala_daemon::cli::current_schema_range();
+                let _receipt = thala_store::connection::open_checked(database, &range, false)
+                    .map_err(|error| io::Error::other(error.to_string()))?;
+                return Ok(());
+            }
+        }
+    }
+    let _receipt = thala_store::connection::open_path(database)
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    Ok(())
+}
+
 pub struct TestRuntime {
     pub root: TempDir,
     pub paths: RuntimePaths,
@@ -98,7 +135,11 @@ pub(super) fn required_python() -> PathBuf {
 }
 
 pub(super) fn direct_rust_toolchain() -> io::Result<(PathBuf, PathBuf)> {
-    let cargo = PathBuf::from(env!("CARGO"));
+    // A host-built test executable can run inside the candidate image. Its
+    // runtime Cargo override names that image's toolchain, never the host HOME.
+    let cargo = std::env::var_os("CARGO")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO")));
     let canonical_cargo = fs::canonicalize(&cargo).unwrap_or_else(|_| cargo.clone());
     let is_rustup_proxy = canonical_cargo
         .file_stem()
@@ -711,6 +752,7 @@ fn wrapper_child_exit_marker_path(runtime_dir: &Path, child_pid: u32) -> PathBuf
 /// them only as detached `Child` handles, so a test can end while one is still running. Its
 /// `TestRuntime` must then not remove the runtime directory under it.
 struct SpawnedWrapperChild {
+    pid: u32,
     runtime_dir: PathBuf,
     exit_marker: PathBuf,
     parent_test: String,
@@ -727,6 +769,7 @@ pub(super) fn register_spawned_wrapper_child(child: &Child, launch_path: &Path) 
         return;
     };
     let record = SpawnedWrapperChild {
+        pid: child.id(),
         runtime_dir: runtime_dir.to_path_buf(),
         exit_marker: wrapper_child_exit_marker_path(runtime_dir, child.id()),
         parent_test: std::thread::current()
@@ -789,6 +832,19 @@ fn append_file(path: &Path, text: &str) -> io::Result<()> {
 
 #[test]
 fn ci_wrapper_child_runs_wrapper() {
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("THALA_WRAPPER_CHILD_DISABLE_SUBREAPER").is_some() {
+        use std::os::unix::process::CommandExt;
+        // Fault injection stays in the external helper: Rust unsafe code remains
+        // confined to the platform module, and production wrapper setup is unchanged.
+        let error = Command::new(required_python())
+            .args(["-c", "import ctypes,os,sys; assert ctypes.CDLL(None,use_errno=True).prctl(36,0,0,0,0)==0; os.environ.pop('THALA_WRAPPER_CHILD_DISABLE_SUBREAPER'); os.execv(sys.argv[1],sys.argv[1:])"])
+            .arg(std::env::current_exe().unwrap())
+            .args(std::env::args_os().skip(1))
+            .exec();
+        panic!("subreaper fault helper exec failed: {error}");
+    }
+
     let (Some(launch_path), Some(config_path)) = (
         std::env::var_os("THALA_WRAPPER_CHILD_LAUNCH"),
         std::env::var_os("THALA_WRAPPER_CHILD_CONFIG"),
@@ -971,6 +1027,9 @@ impl TestRuntime {
         let skill_mounts = root_path.join("skill-mounts");
         let skills = root_path.join("skills");
         let skill_cache = root_path.join("skill-cache");
+        let credential_source = root_path.join("credential-source");
+        let credential_cache = root_path.join("credential-cache");
+        let job_tmp = root_path.join("job-tmp");
         let repo_dir = root_path.join("repo");
         let fake_harness_dir = root_path.join("fake-bin");
         let empty_git_config = root_path.join("empty.gitconfig");
@@ -997,6 +1056,9 @@ impl TestRuntime {
             &skill_mounts,
             &skills,
             &skill_cache,
+            &credential_source,
+            &credential_cache,
+            &job_tmp,
             &repo_dir,
             &fake_harness_dir,
             &xdg_config_dir,
@@ -1007,7 +1069,7 @@ impl TestRuntime {
         }
         let fake_harness_binary = PathBuf::from(env!("CARGO_BIN_EXE_thala-fake-harness"));
         let fake_harness_suffix = if cfg!(windows) { ".exe" } else { "" };
-        for harness in ["codex", "claude", "agy"] {
+        for harness in ["codex", "claude", "agy", "pi"] {
             let destination = fake_harness_dir.join(format!("{harness}{fake_harness_suffix}"));
             fs::copy(&fake_harness_binary, &destination).map_err(|error| {
                 Self::test_runtime_io_error(
@@ -1069,6 +1131,14 @@ impl TestRuntime {
             skill_cache_root: skill_cache.to_string_lossy().into_owned(),
             credential_source_home: home.to_string_lossy().into_owned(),
             monitor_endpoint,
+            release_root: "/releases".into(),
+            credential_source_dir: credential_source.to_string_lossy().into_owned(),
+            credential_cache_dir: credential_cache.to_string_lossy().into_owned(),
+            candidate_test_root: "/claim/candidate-test".into(),
+            job_tmp_root: job_tmp.to_string_lossy().into_owned(),
+            attempt_objects_root: "/claim/attempt-objects".into(),
+            release_probe_root: "/claim/release-probe".into(),
+            import_quarantine_root: "/git/.thala-import".into(),
         };
 
         if root_mode {
@@ -1272,6 +1342,7 @@ fn resolve_fake_harness_executables(
     )]);
     for table in &tables {
         let name = match table.harness {
+            thala_domain::agent::HarnessKind::Pi => "pi",
             thala_domain::agent::HarnessKind::Codex => "codex",
             thala_domain::agent::HarnessKind::Claude => "claude",
             thala_domain::agent::HarnessKind::Agy => "agy",
@@ -1351,6 +1422,36 @@ pub(super) fn daemon_config(
             }
             tools
         },
+        deployment: thala_daemon::config::DeploymentKind::Local,
+        repo_id: String::new(),
+        discovery_interval_secs: 600,
+        skill_scan_interval_secs: 60,
+        credential_poll_secs: 30,
+        discovery_uid: None,
+        forge_uid: None,
+        api_budget_limits: BTreeMap::new(),
+        docker_api_reachable_ack: false,
+        docker_probe_secs: 300,
+        release_probe_uid: Some((23012, 23012)),
+        release_probe_timeout_secs: 10,
+        storage_probe_secs: 30,
+        quota_reservation_pct: BTreeMap::from([
+            (Persona::Planner, 2),
+            (Persona::Builder, 5),
+            (Persona::Reviewer, 3),
+        ]),
+        weekly_quota_ttl_secs: 21_600,
+        forge: None,
+        disk: thala_daemon::config::DiskWatermarkRecord {
+            critical_bytes: 1024 * 1024,
+            ..Default::default()
+        },
+        release_health_secs: 120,
+        backup_keep: 3,
+        log_file_max_bytes: 50 * 1024 * 1024,
+        object_import_timeout_secs: 120,
+        uid_pools: BTreeMap::new(),
+        api_profiles: Vec::new(),
     })
 }
 
@@ -1969,9 +2070,17 @@ pub fn poll_until(timeout: Duration, mut condition: impl FnMut() -> bool) -> boo
 }
 
 pub fn wait_for_child(mut child: Child, timeout: Duration) -> io::Result<std::process::ExitStatus> {
+    let child_pid = child.id();
+    let forget_reaped = || {
+        SPAWNED_WRAPPER_CHILDREN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|record| record.pid != child_pid);
+    };
     let started = Instant::now();
     loop {
         if let Some(status) = child.try_wait()? {
+            forget_reaped();
             return Ok(status);
         }
         if started.elapsed() >= timeout {
@@ -1979,6 +2088,7 @@ pub fn wait_for_child(mut child: Child, timeout: Duration) -> io::Result<std::pr
             let cleanup_deadline = Instant::now() + Duration::from_secs(2);
             loop {
                 if let Some(status) = child.try_wait()? {
+                    forget_reaped();
                     return Ok(status);
                 }
                 if Instant::now() >= cleanup_deadline {

@@ -11,6 +11,8 @@ use thala_domain::job::{LaunchRecord, ProcessFacts, RuntimeRecord};
 /// Test-only wrapper launcher: the child is the test binary's existing wrapper entry point.
 pub struct TestProcessTree {
     spawn_count: AtomicUsize,
+    #[cfg(target_os = "linux")]
+    subreaper: bool,
     #[cfg(windows)]
     job_handles: Mutex<Vec<std::os::windows::io::OwnedHandle>>,
 }
@@ -19,6 +21,8 @@ impl TestProcessTree {
     pub fn new() -> Self {
         Self {
             spawn_count: AtomicUsize::new(0),
+            #[cfg(target_os = "linux")]
+            subreaper: true,
             #[cfg(windows)]
             job_handles: Mutex::new(Vec::new()),
         }
@@ -26,6 +30,16 @@ impl TestProcessTree {
 
     pub fn spawn_count(&self) -> usize {
         self.spawn_count.load(Ordering::Relaxed)
+    }
+
+    /// Inject an escaped session outside the helper's descendant tree. Production wrappers
+    /// retain their subreaper; WP8 uses this fault only to exercise Harvestable with a live UID.
+    #[cfg(target_os = "linux")]
+    pub fn without_subreaper() -> Self {
+        Self {
+            subreaper: false,
+            ..Self::new()
+        }
     }
 }
 
@@ -54,6 +68,10 @@ impl ProcessTreePort for TestProcessTree {
             Path::new(config_path),
         )
         .map_err(|error| LaunchError::Spawn(error.to_string()))?;
+        #[cfg(target_os = "linux")]
+        if !self.subreaper {
+            command.env("THALA_WRAPPER_CHILD_DISABLE_SUBREAPER", "1");
+        }
         let child = command
             .spawn()
             .map_err(|error| LaunchError::Spawn(error.to_string()))?;
@@ -130,7 +148,7 @@ pub fn add_fake_harness_environment(
 
 pub fn open_test_store(
     runtime: &super::TestRuntime,
-) -> io::Result<thala_store::connection::Connection> {
+) -> io::Result<thala_store::connection::StoreConnectionReceipt> {
     thala_store::connection::open_path(Path::new(&runtime.paths.state_db))
         .map_err(|error| io::Error::other(error.to_string()))
 }

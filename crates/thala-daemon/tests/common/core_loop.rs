@@ -207,6 +207,7 @@ fn spawn_core_keeping_markers(
     config: &DaemonConfig,
     instance: &str,
 ) -> io::Result<CoreProcess> {
+    super::initialize_test_store(config)?;
     static NEXT_STDERR_LOG: AtomicU64 = AtomicU64::new(0);
     let config_path = runtime.root.path().join("core-loop-test-config.json");
     fs::write(&config_path, serde_json::to_vec(config)?)?;

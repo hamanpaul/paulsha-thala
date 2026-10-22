@@ -22,10 +22,12 @@ pub enum CrashPoint {
     LaunchAfterSqliteLaunch,
     CoreHarvestBeforeCommit,
     GitAfterRefUpdateBeforeResult,
+    GitMergeAfterIntentBeforeCas,
     CoreCandidateAcceptedBeforeRefIntent,
     WorktreeAfterRefPersistedBeforeDeleted,
     WorktreeAfterDeletedBeforeRemove,
     CoreDispatchAfterCommit,
+    CoreInitBeforeCommit,
 }
 
 static ARMED: OnceLock<Option<CrashPoint>> = OnceLock::new();

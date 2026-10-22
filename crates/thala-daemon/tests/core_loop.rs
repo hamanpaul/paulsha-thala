@@ -11,6 +11,8 @@ use thala_domain::agent::{DiscoveryRecord, HarnessKind, LoginState, SkillSupport
 use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
 use thala_domain::ids::{BudgetId, Seq};
 use thala_domain::job::{JobIsolation, RuntimeInstanceSource};
+#[cfg(unix)]
+use thala_domain::release::DispatchGateReason;
 use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
 
 #[cfg(target_os = "linux")]
@@ -568,10 +570,24 @@ fn m3_wp10_core_reinventories_expired_login_failure_and_updates_doctor_status() 
             .expect("build fake Codex environment"),
     );
 
-    let mut core = common::core_loop::spawn_core(&runtime, &config, "ri-wp10-expired-discovery")
-        .expect("spawn real Core");
+    // WP5 moved secret-bearing rediscovery to the daemon. Keep the M3 assertion at its
+    // Core-visible status boundary: the daemon tick must persist the new observation before the
+    // doctor projection is read.
+    // Keep ownership of the real Core child so the original successful-exit assertion remains
+    // executable. The daemon finds its existing lock and only owns secret-bearing discovery.
+    let instance = thala_store::write::record_runtime_instance(
+        &connection,
+        RuntimeInstanceSource::Injected,
+        "ri-wp7-test",
+        now,
+    )
+    .expect("record shared runtime instance");
+    let mut core = common::core_loop::spawn_core(&runtime, &config, &instance.runtime_instance_id)
+        .expect("spawn real Core owned by the fixture");
     core.wait_for_runtime_identity()
-        .expect("Core publishes runtime identity");
+        .expect("Core holds its lock before daemon startup");
+    let mut daemon =
+        common::daemon::spawn_daemon(&runtime, &config).expect("spawn daemon beside the live Core");
 
     let deadline = Instant::now() + Duration::from_secs(10);
     let refreshed = loop {
@@ -592,8 +608,8 @@ fn m3_wp10_core_reinventories_expired_login_failure_and_updates_doctor_status() 
         }
         assert!(
             Instant::now() < deadline,
-            "Core did not consume the expired discovery result\n{}",
-            core.stderr_diagnostics()
+            "Core did not consume the daemon-refreshed discovery result\n{}",
+            common::daemon::core_restart_diagnostic(&mut daemon, &runtime)
         );
         thread::sleep(Duration::from_millis(10));
     };
@@ -612,8 +628,9 @@ fn m3_wp10_core_reinventories_expired_login_failure_and_updates_doctor_status() 
         refreshed.decision,
         thala_domain::resource::AvailabilityDecision::UnavailableDoctor
     );
-
-    core.request_stop().expect("stop Core");
+    daemon.kill().expect("stop daemon supervision");
+    daemon.wait().expect("daemon exits");
+    core.request_stop().expect("request Core shutdown");
     assert!(core.wait().expect("Core shutdown").success());
 }
 
@@ -674,6 +691,8 @@ fn s17_2_real_job_quota_error_marks_exhausted() {
             five_hour_reset_unix: None,
             observed_unix: None,
             valid_until_unix: None,
+            weekly_observed_unix: None,
+            five_hour_observed_unix: None,
         },
         SubscriptionAvailability {
             subscription: "alternate".into(),
@@ -687,6 +706,8 @@ fn s17_2_real_job_quota_error_marks_exhausted() {
             five_hour_reset_unix: None,
             observed_unix: None,
             valid_until_unix: None,
+            weekly_observed_unix: None,
+            five_hour_observed_unix: None,
         },
     ];
     let observed_unix = SystemTime::now()
@@ -1645,6 +1666,7 @@ fn m3_wp10_r16_real_core_rejects_stale_conflict_approval_after_harvesting_new_re
         (thala_domain::agent::HarnessKind::Claude, "fake-claude"),
     ] {
         let harness_name = match harness {
+            thala_domain::agent::HarnessKind::Pi => "pi",
             thala_domain::agent::HarnessKind::Codex => "codex",
             thala_domain::agent::HarnessKind::Claude => "claude",
             thala_domain::agent::HarnessKind::Agy => "agy",
@@ -5358,6 +5380,8 @@ fn s12_reserve_not_duplicated_on_refused_launch() {
                 five_hour_reset_unix: None,
                 observed_unix: Some(observed_unix),
                 valid_until_unix: Some(observed_unix.saturating_add(3600)),
+                weekly_observed_unix: None,
+                five_hour_observed_unix: None,
             }),
         )
         .expect("quota snapshot identity")
@@ -5491,7 +5515,7 @@ fn core_loop_open_claim_fixture(
     claim_id: &str,
 ) -> (
     thala_daemon::config::DaemonConfig,
-    thala_store::connection::Connection,
+    thala_store::connection::StoreConnectionReceipt,
     thala_domain::ids::ClaimId,
 ) {
     core_loop_open_claim_fixture_with(runtime, claim_id, |_| {})
@@ -5505,7 +5529,7 @@ fn core_loop_open_claim_fixture_with(
     customize: impl FnOnce(&mut thala_domain::facts::ClaimFacts),
 ) -> (
     thala_daemon::config::DaemonConfig,
-    thala_store::connection::Connection,
+    thala_store::connection::StoreConnectionReceipt,
     thala_domain::ids::ClaimId,
 ) {
     let config = common::daemon_config(runtime).expect("injected daemon config");
@@ -6173,6 +6197,93 @@ fn run_one_real_core_tick(
 }
 
 #[cfg(unix)]
+#[test]
+fn s17c_10_core_tick_reconciles_stale_down_gate_without_ready_jobs() {
+    let runtime = common::TestRuntime::new().expect("isolated Core runtime");
+    let mut config = common::daemon_config(&runtime).expect("injected daemon config");
+    config.tick_interval_ms = 1_000;
+    let connection = common::launch::open_test_store(&runtime).expect("open empty fixture store");
+    let previous = thala_store::write::record_runtime_instance(
+        &connection,
+        RuntimeInstanceSource::Injected,
+        "stale-down-gate-epoch",
+        1_800_000_000,
+    )
+    .expect("record previous runtime identity");
+    let current = thala_store::write::record_runtime_instance(
+        &connection,
+        RuntimeInstanceSource::Injected,
+        "current-down-gate-epoch",
+        1_800_000_001,
+    )
+    .expect("record current runtime identity");
+    assert_ne!(previous.runtime_instance_id, current.runtime_instance_id);
+
+    let mut core = common::core_loop::spawn_core(&runtime, &config, &current.runtime_instance_id)
+        .expect("spawn real Core");
+    core.wait_for_runtime_identity()
+        .expect("Core publishes runtime identity");
+    core.wait_for_first_tick()
+        .expect("Core completes first tick");
+    let tick_path = Path::new(&config.paths.state_dir).join("core-tick.json");
+    let first_tick = fs::metadata(&tick_path)
+        .and_then(|metadata| metadata.modified())
+        .expect("first Core tick timestamp");
+
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT count(*) FROM jobs WHERE state = 'ready'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+        0,
+        "fixture has no ReadyJob"
+    );
+    thala_store::write::set_dispatch_gate(
+        &connection,
+        DispatchGateReason::Drain,
+        "down",
+        &format!(
+            "reason=down;runtime_instance_id={}",
+            previous.runtime_instance_id
+        ),
+        true,
+    )
+    .expect("reopen stale down gate after startup reconciliation");
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT count(*) FROM dispatch_gates
+                 WHERE reason = 'drain' AND origin = 'down' AND closed_seq IS NULL",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+        1,
+        "the stale down gate is reopened before the next tick"
+    );
+
+    wait_for_core_tick_after(&tick_path, Some(first_tick));
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT count(*) FROM dispatch_gates
+                 WHERE reason = 'drain' AND origin = 'down' AND closed_seq IS NULL",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+        0,
+        "the next tick closes the stale down gate even without ReadyJob"
+    );
+
+    core.request_stop().expect("request Core stop");
+    assert!(core.wait().expect("Core shutdown").success());
+}
+
+#[cfg(unix)]
 fn head_of_fixture_repository(runtime: &common::TestRuntime) -> thala_domain::ids::CommitId {
     thala_git::cli::GitCli::open(&runtime.repo_dir)
         .expect("open fixture repository")
@@ -6418,4 +6529,79 @@ fn s7_1_target_tip_rows_do_not_flip_between_claims_on_different_branches() {
         claim_target_tip_snapshot_commit(&connection, &main_claim),
         head
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn s9_6_periodic_scan_new_skill_visible_to_next_job() {
+    use rusqlite::OptionalExtension;
+    use std::os::unix::fs::symlink;
+    let runtime = common::TestRuntime::new().unwrap();
+    let (mut config, connection, claim) =
+        core_loop_open_claim_fixture(&runtime, "wp5-periodic-skill");
+    config.skill_scan_interval_secs = 1;
+    config.tick_interval_ms = 10;
+    let root = Path::new(&config.paths.skills_root);
+    common::skills::create_skill(&root.join("gen-1"), "initial-skill").unwrap();
+    fs::write(root.join("gen-1/.complete"), b"empty").unwrap();
+    symlink("gen-1", root.join("current")).unwrap();
+    thala_daemon::gates::set_gate(&connection, "Drain", true).unwrap();
+    thala_store::write::record_runtime_instance(
+        &connection,
+        RuntimeInstanceSource::Injected,
+        "ri-wp5-skill",
+        1_800_000_000,
+    )
+    .unwrap();
+    let mut core = common::core_loop::spawn_core(&runtime, &config, "ri-wp5-skill").unwrap();
+    core.wait_for_runtime_identity().unwrap();
+    let list = || {
+        let id: Option<String> = connection.query_row("SELECT snapshot_id FROM snapshots WHERE kind='skill_list' ORDER BY observed_seq DESC LIMIT 1", [], |row| row.get(0)).optional().unwrap();
+        id.and_then(|id| {
+            match thala_store::facts::load_snapshot(
+                &connection,
+                &thala_domain::ids::SnapshotId::from(id),
+            )
+            .unwrap()
+            .body
+            {
+                SnapshotBody::SkillList(list) => Some(list),
+                _ => None,
+            }
+        })
+    };
+    assert!(common::poll_until(Duration::from_secs(10), || list()
+        .is_some_and(|list| list
+            .source
+            .is_some_and(|source| source.generation == "gen-1"))));
+    assert!(thala_store::facts::load_jobs(&connection, &claim)
+        .unwrap()
+        .is_empty());
+    common::skills::create_skill(&root.join("gen-2"), "periodic-new").unwrap();
+    fs::write(root.join("gen-2/.complete"), b"second").unwrap();
+    symlink("gen-2", root.join("current.next")).unwrap();
+    let started = Instant::now();
+    fs::rename(root.join("current.next"), root.join("current")).unwrap();
+    assert!(common::poll_until(Duration::from_secs(5), || list()
+        .is_some_and(|list| list
+            .entries
+            .iter()
+            .any(|entry| entry.name == "periodic-new"))));
+    assert!(started.elapsed() < Duration::from_secs(config.skill_scan_interval_secs + 4));
+    let list = list().unwrap();
+    assert!(
+        thala_store::facts::load_jobs(&connection, &claim)
+            .unwrap()
+            .is_empty(),
+        "scan depended on a Ready action"
+    );
+    thala_daemon::gates::set_gate(&connection, "Drain", false).unwrap();
+    assert!(common::poll_until(Duration::from_secs(10), || {
+        thala_store::facts::load_jobs(&connection, &claim)
+            .unwrap()
+            .iter()
+            .any(|job| job.current && job.input.skill_list_digest == list.list_digest())
+    }));
+    core.request_stop().unwrap();
+    assert!(core.wait().unwrap().success());
 }

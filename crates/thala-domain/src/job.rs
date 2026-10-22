@@ -18,6 +18,119 @@ pub struct JobRef {
     pub attempt: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct UidLeaseId(pub String);
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct CredentialGrantId(pub String);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UidPoolKind {
+    Planner,
+    Builder,
+    Reviewer,
+    CandidateTest,
+}
+
+pub fn uid_pool_for(persona: Persona, local_gate: bool) -> UidPoolKind {
+    if local_gate {
+        UidPoolKind::CandidateTest
+    } else {
+        match persona {
+            Persona::Planner => UidPoolKind::Planner,
+            Persona::Builder => UidPoolKind::Builder,
+            Persona::Reviewer => UidPoolKind::Reviewer,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UidLeaseRecord {
+    pub id: UidLeaseId,
+    pub pool: UidPoolKind,
+    pub uid: u32,
+    pub gid: u32,
+    pub job: JobRef,
+    pub leased_seq: Seq,
+    pub processes_cleared_seq: Option<Seq>,
+    pub released_seq: Option<Seq>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UidLeaseFacts {
+    pub collected: bool,
+    pub tree_exit_recorded: bool,
+    pub live_pids_with_uid: Vec<u32>,
+    pub home_removed: bool,
+    pub tmpdir_removed: bool,
+    pub candidate_test_removed: bool,
+    pub worktree_released: bool,
+    pub attempt_objects_removed: bool,
+    pub residual_files_with_uid: u32,
+    pub residual_ipc_with_uid: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UidReleaseCondition {
+    Releasable,
+    NotCollected,
+    TreeExitMissing,
+    ProcessesRemain { pids: Vec<u32> },
+    CleanupPending,
+}
+
+pub fn uid_release_condition(facts: &UidLeaseFacts) -> UidReleaseCondition {
+    if !facts.tree_exit_recorded {
+        return UidReleaseCondition::TreeExitMissing;
+    }
+    if !facts.live_pids_with_uid.is_empty() {
+        return UidReleaseCondition::ProcessesRemain {
+            pids: facts.live_pids_with_uid.clone(),
+        };
+    }
+    if !facts.collected {
+        return UidReleaseCondition::NotCollected;
+    }
+    if !facts.home_removed
+        || !facts.tmpdir_removed
+        || !facts.candidate_test_removed
+        || !facts.worktree_released
+        || !facts.attempt_objects_removed
+        || facts.residual_files_with_uid != 0
+        || facts.residual_ipc_with_uid != 0
+    {
+        UidReleaseCondition::CleanupPending
+    } else {
+        UidReleaseCondition::Releasable
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialGrantStateKind {
+    Intended,
+    Materialized,
+    Revoked,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CredentialGrantRecord {
+    pub id: CredentialGrantId,
+    pub job: JobRef,
+    pub harness: crate::agent::HarnessKind,
+    pub files: Vec<String>,
+    pub state: CredentialGrantStateKind,
+    pub refreshed_in_attempt: Option<bool>,
+    pub seq: Seq,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Shell {
@@ -546,6 +659,9 @@ pub struct TerminalRecord {
     pub stragglers_killed: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_limit_retry_after_secs: Option<u64>,
+    /// Sanitized rollout quota observations collected by the job UID (M4 WP7 adv2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quota_windows: Vec<crate::resource::QuotaWindowRecord>,
     pub observed_agent_model: Option<AgentModel>,
     pub payload: Option<serde_json::Value>,
     pub failure_markers: BTreeSet<crate::agent::FailureMarker>,
@@ -1188,6 +1304,7 @@ mod tests {
                 validation,
             }],
             scanned_seq: Seq(1),
+            source: None,
         }
     }
     fn manifest(required: BTreeSet<Digest>) -> InputManifest {

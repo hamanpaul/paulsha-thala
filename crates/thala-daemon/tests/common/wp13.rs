@@ -14,6 +14,7 @@ pub fn run_cli_with_env(
     args: &[&str],
     extra_env: &[(&str, &str)],
 ) -> io::Result<Output> {
+    super::initialize_test_store(config)?;
     let config_path = super::cli::write_config(runtime, config)?;
     let mut command = Command::new(env!("CARGO_BIN_EXE_thala"));
     command
@@ -95,7 +96,7 @@ pub fn assert_pending_ready_status_actions_admitted(
 pub fn pending_ready_projection_fixture() -> (
     super::TestRuntime,
     thala_daemon::config::DaemonConfig,
-    thala_store::connection::Connection,
+    thala_store::connection::StoreConnectionReceipt,
     Job,
 ) {
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -318,12 +319,23 @@ fn assert_status_actions_admitted_with_pending_rewrite(
             },
         });
     }
-    let effective = NextStep::new(
+    let mut effective = NextStep::new(
         effective_actions[0].clone(),
         effective_actions[1..].to_vec(),
         step.diagnostics,
         step.trace,
     );
+    effective.selection_traces = step.selection_traces;
+    for trace in effective.selection_traces.values_mut() {
+        trace.api_estimate = Some(
+            config
+                .api_profiles
+                .first()
+                .map_or(thala_domain::budget::Units(1), |profile| {
+                    profile.reserve_units_per_job
+                }),
+        );
+    }
     let expected = next_step_view(&effective);
     let persisted_attempts = persisted_projection["action_attempts"]
         .as_array()

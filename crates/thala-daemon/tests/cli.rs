@@ -344,7 +344,7 @@ fn s7_status_uses_monitor_snapshot_without_discovery() {
     let before = client::request(
         &config.paths.monitor_endpoint,
         &MonitorRequest {
-            protocol: MonitorProtocolVersion(1),
+            protocol: MonitorProtocolVersion(2),
             query: MonitorQuery::Status { claim: None },
         },
     )
@@ -873,6 +873,8 @@ fn s7_status_reports_stale_view_instead_of_deriving() {
             five_hour_reset_unix: None,
             observed_unix: Some(observed_unix),
             valid_until_unix: None,
+            weekly_observed_unix: None,
+            five_hour_observed_unix: None,
         }),
         observed_unix,
     )
@@ -1252,6 +1254,8 @@ fn s11_12_status_agents_equal_availability_table() {
                         || weekly.is_some_and(|value| value < 10)
                         || retry_after.is_some())
                     .then_some(now.saturating_add(600)),
+                    weekly_observed_unix: None,
+                    five_hour_observed_unix: None,
                 };
                 thala_store::write::insert_snapshot_if_changed(
                     &connection,
@@ -1307,6 +1311,8 @@ fn s11_12_status_agents_equal_availability_table() {
                     || weekly.is_some_and(|value| value < 10)
                     || retry_after.is_some())
                 .then_some(now.saturating_add(600)),
+                weekly_observed_unix: None,
+                five_hour_observed_unix: None,
             });
             assert_eq!(serde_json::to_value(decision).unwrap(), agent["decision"]);
         }
@@ -1323,6 +1329,7 @@ fn s11_12_status_agents_equal_availability_table() {
 
 fn harness_name_for_test(harness: thala_domain::agent::HarnessKind) -> &'static str {
     match harness {
+        thala_domain::agent::HarnessKind::Pi => "pi",
         thala_domain::agent::HarnessKind::Codex => "codex",
         thala_domain::agent::HarnessKind::Claude => "claude",
         thala_domain::agent::HarnessKind::Agy => "agy",
@@ -2441,4 +2448,24 @@ fn wp13_decide_stale_conflict_scope_question_writes_no_request() {
     assert_eq!(stale.status.code(), Some(3), "stale question is rejected");
     let after = wp13_answer_request_rows(&config, fixture.claim.as_ref());
     assert_eq!(after, before, "stale rejection writes no answer request");
+}
+
+#[test]
+fn s11_12_container_refresh_agents_requires_daemon_and_never_executes_in_cli() {
+    let runtime = common::TestRuntime::new().unwrap();
+    let mut config = common::cli::config(&runtime).unwrap();
+    common::cli::configure_fake_discovery(
+        &runtime,
+        &mut config,
+        &serde_json::json!({"paid_call": true}),
+    )
+    .unwrap();
+    config.deployment = thala_daemon::config::DeploymentKind::Container;
+    let output = common::cli::run(&runtime, &config, &["refresh", "--agents", "--json"]).unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(4),
+        "CLI ran discovery without a daemon: {output:?}"
+    );
+    assert!(common::discovery::argv_log(&runtime).unwrap().is_empty());
 }

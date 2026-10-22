@@ -118,7 +118,7 @@ fn wait_for_doctor_entry(
         if let Ok(MonitorReply::Doctor(doctor)) = thala_daemon::monitor::client::request(
             &config.paths.monitor_endpoint,
             &MonitorRequest {
-                protocol: MonitorProtocolVersion(1),
+                protocol: MonitorProtocolVersion(2),
                 query: MonitorQuery::Doctor,
             },
         ) {
@@ -168,8 +168,12 @@ fn runtime_lock_is_held(config: &DaemonConfig) -> bool {
         Err(error) => panic!("cannot open {}: {error}", path.display()),
     };
     match file.try_lock() {
-        // The probe's own lock is released when `file` is dropped at the end of this function.
-        Ok(()) => false,
+        Ok(()) => {
+            // A concurrent fork may briefly inherit this description. Release the probe
+            // explicitly so it cannot make the next daemon appear to have a competitor.
+            file.unlock().unwrap();
+            false
+        }
         Err(fs::TryLockError::WouldBlock) => true,
         Err(fs::TryLockError::Error(error)) => {
             panic!("probe of {} failed: {error}", path.display())
@@ -219,6 +223,26 @@ fn m3_wp7_r14_second_daemon_is_refused_before_it_scans_a_used_runtime_root() {
         "the first daemon must hold runtime.lock"
     );
 
+    // Keep the owner alive with its lock, but freeze its own filesystem writes.
+    // Its storage probe creates/removes .thala-storage-probe in runtime_root;
+    // comparing two live directory listings can otherwise blame the refused daemon.
+    assert!(std::process::Command::new("kill")
+        .args(["-STOP", &first.0.id().to_string()])
+        .status()
+        .unwrap()
+        .success());
+    let owner_status = format!("/proc/{}/status", first.0.id());
+    assert!(
+        common::poll_until(DEADLINE, || {
+            fs::read_to_string(&owner_status).is_ok_and(|status| {
+                status
+                    .lines()
+                    .any(|line| line.starts_with("State:") && line.contains("T (stopped)"))
+            })
+        }),
+        "first daemon did not stop: {:?}",
+        fs::read_to_string(&owner_status)
+    );
     let names_before = runtime_root_names(&first_config);
     let mut second = RunningDaemon(common::daemon::spawn_daemon(&runtime, &second_config).unwrap());
     let status = wait_for_exit(&mut second.0);

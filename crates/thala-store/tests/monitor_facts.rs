@@ -29,6 +29,7 @@ fn derived_view(
         claim,
         facts_seq: Seq(facts_seq),
         rendered: NextStepView {
+            selection_traces: Default::default(),
             actions: actions.iter().map(|value| (*value).to_owned()).collect(),
             action_attempts: vec![None; actions.len()],
         },

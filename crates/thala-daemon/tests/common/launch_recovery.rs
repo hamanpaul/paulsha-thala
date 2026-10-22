@@ -90,7 +90,7 @@ impl ProcessTreePort for RecoveryProcessTree {
 pub fn pending_ready_launch_fixture() -> (
     TestRuntime,
     thala_daemon::config::DaemonConfig,
-    thala_store::connection::Connection,
+    thala_store::connection::StoreConnectionReceipt,
     thala_domain::job::Job,
 ) {
     build_ready_launch_fixture(true)
@@ -99,7 +99,7 @@ pub fn pending_ready_launch_fixture() -> (
 pub fn ready_launch_fixture() -> (
     TestRuntime,
     thala_daemon::config::DaemonConfig,
-    thala_store::connection::Connection,
+    thala_store::connection::StoreConnectionReceipt,
     thala_domain::job::Job,
 ) {
     build_ready_launch_fixture(false)
@@ -112,7 +112,7 @@ pub fn ready_launch_fixture() -> (
 pub fn ready_launch_fixture_with_valid_gates() -> (
     TestRuntime,
     thala_daemon::config::DaemonConfig,
-    thala_store::connection::Connection,
+    thala_store::connection::StoreConnectionReceipt,
     thala_domain::job::Job,
 ) {
     build_ready_launch_fixture_with(false, true)
@@ -652,7 +652,7 @@ fn build_ready_launch_fixture(
 ) -> (
     TestRuntime,
     thala_daemon::config::DaemonConfig,
-    thala_store::connection::Connection,
+    thala_store::connection::StoreConnectionReceipt,
     thala_domain::job::Job,
 ) {
     build_ready_launch_fixture_with(mark_pending, false)
@@ -664,7 +664,7 @@ fn build_ready_launch_fixture_with(
 ) -> (
     TestRuntime,
     thala_daemon::config::DaemonConfig,
-    thala_store::connection::Connection,
+    thala_store::connection::StoreConnectionReceipt,
     thala_domain::job::Job,
 ) {
     let runtime = TestRuntime::new().unwrap();

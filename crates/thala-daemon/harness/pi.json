@@ -1,0 +1,29 @@
+{
+  "harness": "pi",
+  "subscription": "pi",
+  "executable_env": "THALA_PI_BIN",
+  "commands": {
+    "version": ["--version"]
+  },
+  "markers": [
+    ["rate limited", "rate_limited"],
+    ["rate_limit_exceeded", "rate_limited"],
+    ["rate_limit_error", "rate_limited"],
+    ["authentication_error", "auth_required"],
+    ["authentication required", "auth_required"],
+    ["auth required", "auth_required"],
+    ["overloaded_error", "capacity_unavailable"],
+    ["config invalid", "config_invalid"],
+    ["model unavailable", "model_unavailable"],
+    ["output unparseable", "output_unparseable"]
+  ],
+  "models": [],
+  "model_aliases": [],
+  "launch_argv": ["--mode", "json", "--provider", "anthropic", "--model", "{model}", "--no-session"],
+  "identity_pointer": "message_end:/message/model",
+  "skill_support": "unknown",
+  "skill_usage_reporting": false,
+  "env_passthrough": ["NO_COLOR", "CI"],
+  "credential_files": ["pi/key"],
+  "dispatch_enabled": false
+}

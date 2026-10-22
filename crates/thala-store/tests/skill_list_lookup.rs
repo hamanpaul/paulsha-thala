@@ -65,6 +65,7 @@ fn skill_list_history_readable_after_new_scan() {
             validation: thala_domain::skill::SkillValidation::Valid,
         }],
         scanned_seq: thala_domain::ids::Seq(200),
+        source: None,
     };
     let new_snapshot = Snapshot::new(
         SnapshotKind::SkillList,

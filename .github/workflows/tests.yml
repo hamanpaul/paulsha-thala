@@ -11,6 +11,11 @@ on:
 permissions:
   contents: read
 
+# 同一分支或 PR 有新的推送時取消仍在跑的舊 run（Actions 計費；10-17 起改批次 push）。
+concurrency:
+  group: tests-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 env:
   PROPTEST_CASES: "512"
   # Linux runner 曾因 incremental 快取與 test-support 測試執行檔把磁碟吃滿（windows cross-check 時 ENOSPC）。
@@ -41,9 +46,11 @@ jobs:
           fi
       - name: Setup Rust
         run: |
-          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
-          rustup default stable
-          rustup target add x86_64-pc-windows-gnu
+          # 依 rust-toolchain.toml 鎖定版本安裝（明確版本，不依賴 rustup 讀檔行為）；不得使用 stable。
+          rustup toolchain install 1.96.1 --profile minimal --component rustfmt --component clippy --target x86_64-pc-windows-gnu
+          want="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+          got="$(rustc --version | cut -d' ' -f2)"
+          test "$want" = "1.96.1" && test "$got" = "$want" || { echo "toolchain 不一致：toolchain 檔 $want、rustc $got"; exit 1; }
           echo "RUSTUP_HOME=$(rustup show home)" >> "$GITHUB_ENV"
       - name: Install mingw (windows cross-check 需要 rusqlite bundled 的 C 編譯器)
         run: |
@@ -95,6 +102,11 @@ jobs:
           sudo useradd --uid 23001 --gid 23004 --no-create-home --shell /usr/sbin/nologin thala-test-builder
           sudo useradd --uid 23002 --gid 23004 --no-create-home --shell /usr/sbin/nologin thala-test-reviewer
           sudo useradd --uid 23003 --gid 23003 --no-create-home --shell /usr/sbin/nologin thala-test-core
+          # M4 容器模式的池帳號（§3.4 CI root-mode 對應）：每個 UID 帶同號私有群組，不加入任何輔助群組。
+          for uid in 23010 23011 23012 24000 24001 24100 24101 24200 24201 24300 24301; do
+            sudo groupadd --gid "$uid" "thala-test-$uid"
+            sudo useradd --uid "$uid" --gid "$uid" --no-create-home --shell /usr/sbin/nologin "thala-test-$uid"
+          done
           uid_list_status=0
           "$uid_exe" --ignored --list > root-uid.list 2>&1 || uid_list_status=$?
           cat root-uid.list
@@ -126,7 +138,7 @@ jobs:
           fi
 
           # Root-mode jobs execute Cargo from the runner's rustup toolchain.
-          # Let the isolated persona UID traverse /home/runner to reach it.
+          # Let the isolated persona UID traverse the runner home directory to reach it.
           sudo chmod o+x "$HOME"
           uid_status=0
           timeout --kill-after=30 900 sudo env -u SUDO_UID -u SUDO_GID -u SUDO_USER RUSTUP_HOME="$RUSTUP_HOME" "$uid_exe" --ignored --format pretty --test-threads=1 > root-uid.log 2>&1 || uid_status=$?
@@ -216,6 +228,34 @@ jobs:
             exit 1
           fi
 
+  container:
+    # M4 container job: build both image flavors and run the WP4a-1 image fixtures.
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - name: Free runner disk space
+        # The daemon opens its disk_critical gate below 10 GB free (docs/m4-spec.md D-9); a stock
+        # ubuntu-latest runner has about 1 GB left after both images are built, which makes the
+        # fixtures see a launch pause. Remove preinstalled toolchains this job never uses. The
+        # product threshold and the fixture expectations stay unchanged.
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo docker system prune -af || true
+          df -h
+      - name: Build ci-release image
+        run: docker/build.sh --target ci-release --tag thala-ci-release:${GITHUB_SHA}
+      - name: Build ci-test image
+        run: docker/build.sh --target ci-test --tag thala-ci-test:${GITHUB_SHA}
+      - name: Disk space before acceptance fixtures
+        run: df -h
+      - name: WP4a-1 image acceptance fixtures
+        run: bash docker/tests/wp4a1.sh thala-ci-release:${GITHUB_SHA} thala-ci-test:${GITHUB_SHA}
+      - name: WP8 UID isolation and candidate-test fixtures
+        run: bash docker/tests/wp8.sh thala-ci-release:${GITHUB_SHA} thala-ci-test:${GITHUB_SHA}
+
   windows:
     runs-on: windows-latest
     steps:
@@ -237,9 +277,13 @@ jobs:
             exit 1
           fi
       - name: Setup Rust
+        shell: pwsh
         run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
+          # 依 rust-toolchain.toml 鎖定版本安裝（明確版本）；不得使用 stable。
+          rustup toolchain install 1.96.1 --profile minimal --component rustfmt --component clippy --target x86_64-pc-windows-gnu
+          $want = (Select-String -Path rust-toolchain.toml -Pattern '^channel = "(.*)"').Matches[0].Groups[1].Value
+          $got = (rustc --version).Split(' ')[1]
+          if ($want -ne "1.96.1" -or $got -ne $want) { throw "toolchain 不一致：toolchain 檔 $want、rustc $got" }
       - name: PowerShell 版本 (>= 7.4)
         shell: pwsh
         run: |

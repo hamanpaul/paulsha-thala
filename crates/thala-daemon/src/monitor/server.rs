@@ -16,7 +16,7 @@ use thala_domain::projection::{
 };
 use thala_store::facts;
 
-const SUPPORTED_PROTOCOL: MonitorProtocolVersion = MonitorProtocolVersion(1);
+const SUPPORTED_PROTOCOL: MonitorProtocolVersion = MonitorProtocolVersion(2);
 const MAX_JSON_LINE: usize = 4 * 1024 * 1024;
 const MAX_CONNECTIONS: usize = 32;
 const REQUEST_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -27,6 +27,32 @@ const SUBSCRIBE_POLL_INTERVAL: Duration = Duration::from_millis(200);
 /// slices, so a long injected poll interval cannot delay shutdown (m3-wp7-r12-rulings (b)).
 const SUBSCRIBE_STOP_SLICE: Duration = Duration::from_millis(50);
 const EVENT_PAGE_SIZE: u32 = 1000;
+
+/// M4 維護旗標（§9.5 第 (0) 步、§13.6 第 32 列；與全域 stop 分離）。未設時行為與 M3 相同。
+static MAINTENANCE: AtomicBool = AtomicBool::new(false);
+static MAINTENANCE_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
+
+/// 設定或解除維護旗標。WP11 在回退還原開始時設起、還原程序結束後解除。
+pub fn set_maintenance(active: bool) {
+    MAINTENANCE.store(active, Ordering::Release);
+}
+
+/// 維護旗標是否設起；設起時新連線不開 DB、立即關閉。
+pub fn maintenance_active() -> bool {
+    MAINTENANCE.load(Ordering::Acquire)
+}
+
+/// 等待既有服務執行緒結束並釋放各自的資料庫連線（連線數歸零）。
+pub fn wait_for_connections_drained(timeout: Duration) -> bool {
+    let start = Instant::now();
+    while MAINTENANCE_CONNECTIONS.load(Ordering::Acquire) != 0 {
+        if start.elapsed() >= timeout {
+            return false;
+        }
+        thread::sleep(IO_POLL_INTERVAL);
+    }
+    true
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct ServeLimits {
@@ -150,6 +176,9 @@ pub(crate) fn spawn_connection<C: MonitorConnection>(
     active_connections: Arc<AtomicUsize>,
     limits: ServeLimits,
 ) -> Option<thread::JoinHandle<()>> {
+    if maintenance_active() {
+        return None;
+    }
     let mut active = active_connections.load(Ordering::Acquire);
     loop {
         if active >= limits.max_connections {
@@ -170,6 +199,14 @@ pub(crate) fn spawn_connection<C: MonitorConnection>(
         .name("thala-monitor-connection".to_owned())
         .spawn(move || {
             let _slot = ConnectionSlot(worker_connections);
+            MAINTENANCE_CONNECTIONS.fetch_add(1, Ordering::AcqRel);
+            struct MaintenanceSlot;
+            impl Drop for MaintenanceSlot {
+                fn drop(&mut self) {
+                    MAINTENANCE_CONNECTIONS.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+            let _maintenance_slot = MaintenanceSlot;
             let _ = serve_connection(
                 connection,
                 &state_db,
@@ -203,6 +240,10 @@ fn serve_connection<C: MonitorConnection>(
     stop: Arc<AtomicBool>,
     limits: ServeLimits,
 ) -> io::Result<()> {
+    if maintenance_active() {
+        return Ok(());
+    }
+    let _registration = crate::release::register_connection(Path::new(state_db))?;
     let database =
         thala_store::connection::open_read_only(Path::new(state_db)).map_err(store_io_error)?;
     let mut reader = BufReader::new(connection);
@@ -235,7 +276,7 @@ fn serve_connection<C: MonitorConnection>(
                 continue;
             }
         };
-        if stop.load(Ordering::Acquire) {
+        if stop.load(Ordering::Acquire) || maintenance_active() {
             return Ok(());
         }
         if request.protocol != SUPPORTED_PROTOCOL {
@@ -263,7 +304,7 @@ fn serve_connection<C: MonitorConnection>(
         if !write_reply(reader.get_mut(), &reply, &stop, limits)? {
             return Ok(());
         }
-        if stop.load(Ordering::Acquire) {
+        if stop.load(Ordering::Acquire) || maintenance_active() {
             return Ok(());
         }
     }
@@ -306,7 +347,7 @@ fn read_json_line_with_timeout_hook<R: BufRead>(
         let available = match reader.fill_buf() {
             Ok(available) => available,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                if stop.load(Ordering::Acquire) {
+                if stop.load(Ordering::Acquire) || maintenance_active() {
                     return Ok(None);
                 }
                 if last_activity.elapsed() >= idle_timeout {
@@ -389,7 +430,7 @@ fn write_reply_until_with_stop_and_hook<W: Write>(
     max_json_line: usize,
     mut set_deadline: impl FnMut(&mut W, Instant),
 ) -> io::Result<bool> {
-    if stop.is_some_and(|stop| stop.load(Ordering::Acquire)) {
+    if stop.is_some_and(|stop| stop.load(Ordering::Acquire)) || maintenance_active() {
         return Ok(false);
     }
     let mut line = serde_json::to_vec(reply).map_err(io::Error::other)?;
@@ -407,7 +448,7 @@ fn write_reply_until_with_stop_and_hook<W: Write>(
         return Ok(false);
     }
     loop {
-        if stop.is_some_and(|stop| stop.load(Ordering::Acquire)) {
+        if stop.is_some_and(|stop| stop.load(Ordering::Acquire)) || maintenance_active() {
             return Ok(false);
         }
         if Instant::now() >= deadline {
@@ -455,7 +496,7 @@ fn write_all_until_deadline_with_hook<W: Write>(
     mut set_deadline: impl FnMut(&mut W, Instant),
 ) -> io::Result<bool> {
     while !bytes.is_empty() {
-        if stop.is_some_and(|stop| stop.load(Ordering::Acquire)) {
+        if stop.is_some_and(|stop| stop.load(Ordering::Acquire)) || maintenance_active() {
             return Ok(false);
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -485,8 +526,9 @@ fn subscribe<C: MonitorConnection>(
     stop: &AtomicBool,
     limits: ServeLimits,
 ) -> io::Result<()> {
+    let registered = crate::retention::SubscriptionCursor::register(cursor);
     loop {
-        if stop.load(Ordering::Acquire) {
+        if stop.load(Ordering::Acquire) || maintenance_active() {
             return Ok(());
         }
         let (events, _) = match events_after_snapshot(connection, cursor, EVENT_PAGE_SIZE) {
@@ -503,7 +545,7 @@ fn subscribe<C: MonitorConnection>(
         };
         let page_is_empty = events.is_empty();
         for event in events {
-            if stop.load(Ordering::Acquire) {
+            if stop.load(Ordering::Acquire) || maintenance_active() {
                 return Ok(());
             }
             let event_cursor = event.cursor;
@@ -511,6 +553,7 @@ fn subscribe<C: MonitorConnection>(
                 return Ok(());
             }
             cursor = event_cursor;
+            registered.advance(cursor);
         }
         if !reader.get_mut().peer_is_open()? {
             return Ok(());
@@ -526,7 +569,7 @@ fn subscribe<C: MonitorConnection>(
 fn sleep_observing_stop(duration: Duration, stop: &AtomicBool) {
     let deadline = Instant::now() + duration;
     loop {
-        if stop.load(Ordering::Acquire) {
+        if stop.load(Ordering::Acquire) || maintenance_active() {
             return;
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -658,6 +701,10 @@ fn query_with_snapshot_hooks(
         }
         _ => query_in_snapshot(&transaction, request),
     };
+    let reply = super::m4::forge::augment_status(reply, &transaction, state_dir);
+    let reply = super::m4::api_budget::augment_status(reply, &transaction, state_dir);
+    let reply = super::m4::gates::augment_status(reply, &transaction);
+    let reply = super::m4::release::augment_status(reply, &transaction);
     if transaction.commit().is_err() {
         return MonitorReply::Error(MonitorError::Malformed);
     }
@@ -810,6 +857,8 @@ fn claim_status(
         launch_refusals,
         pending_answers,
         recent_answer_outcomes,
+        fallback: None,
+        cost: None,
     })
 }
 
@@ -834,6 +883,8 @@ fn inspect(connection: &Connection, claim: &ClaimId, target: &InspectTarget) -> 
                 job,
                 runtime: None,
                 results,
+                usage: None,
+                trace: None,
             }
         }
         InspectTarget::Candidate(candidate_id) => {
@@ -890,32 +941,50 @@ fn runtime_status(connection: &Connection) -> MonitorReply {
 fn runtime_status_view(
     connection: &Connection,
 ) -> Result<RuntimeStatusView, thala_store::connection::StoreError> {
-    facts::load_runtime_status(connection, current_unix_seconds())
+    let mut view = facts::load_runtime_status(connection, current_unix_seconds())?;
+    super::m4::refresh::augment_runtime_status(&mut view, connection)?;
+    super::m4::disk::augment_runtime_status(&mut view);
+    Ok(view)
 }
 
 #[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
 struct DaemonReadyStatus {
-    runtime_instance_id: String,
+    #[serde(default)]
+    runtime_instance_id: Option<String>,
+    #[serde(default)]
+    monitor_wire: Option<u32>,
+    #[serde(default)]
+    daemon_pid: Option<u32>,
+    #[serde(default)]
+    daemon_start_unix: Option<u64>,
+    #[serde(default)]
+    monitor_endpoint: Option<String>,
     #[serde(default)]
     isolation: Option<JobIsolation>,
 }
 
 fn read_daemon_ready(state_dir: &Path) -> (Option<String>, Option<JobIsolation>) {
-    let Ok(bytes) = fs::read(state_dir.join("daemon-ready.json")) else {
+    let Ok(bytes) = crate::envelope_io::read_limited_nofollow(
+        &state_dir.join("daemon-ready.json"),
+        crate::envelope_io::MAX_ENVELOPE_BYTES,
+    ) else {
         return (None, None);
     };
     let Ok(ready) = serde_json::from_slice::<DaemonReadyStatus>(&bytes) else {
         return (None, None);
     };
-    if ready.runtime_instance_id.trim().is_empty() {
-        return (None, None);
-    }
-    (Some(ready.runtime_instance_id), ready.isolation)
+    let runtime_instance_id = ready.runtime_instance_id.filter(|id| !id.trim().is_empty());
+    (runtime_instance_id, ready.isolation)
 }
 
 fn read_tick_stats(state_dir: &Path) -> Option<TickStatsView> {
-    let bytes =
-        crate::envelope_io::read_runtime_document(&state_dir.join("core-tick.json")).ok()?;
+    let bytes = crate::envelope_io::read_limited_nofollow(
+        &state_dir.join("core-tick.json"),
+        crate::envelope_io::MAX_ENVELOPE_BYTES,
+    )
+    .ok()?;
     serde_json::from_slice(&bytes).ok()
 }
 
@@ -942,7 +1011,10 @@ fn augment_runtime_files(
             *runtime = load_job_runtime(runtime_root, job_ref);
         }
         (MonitorReply::Doctor(view), MonitorQuery::Doctor) => {
-            if let Ok(bytes) = fs::read(state_dir.join("daemon-doctor.json")) {
+            if let Ok(bytes) = crate::envelope_io::read_limited_nofollow(
+                &state_dir.join("daemon-doctor.json"),
+                crate::envelope_io::MAX_ENVELOPE_BYTES,
+            ) {
                 if let Ok(entries) = serde_json::from_slice::<Vec<DoctorEntry>>(&bytes) {
                     view.entries.extend(entries);
                 }
@@ -985,7 +1057,14 @@ fn augment_runtime_status(view: &mut RuntimeStatusView, state_dir: &Path) {
 
 fn doctor(connection: &Connection) -> MonitorReply {
     match facts::load_doctor_facts(connection) {
-        Ok(view) => MonitorReply::Doctor(view),
+        Ok(mut view) => {
+            match crate::harvest::planner_output_doctor_entries(connection) {
+                Ok(entries) => view.entries.extend(entries),
+                Err(_) => return MonitorReply::Error(MonitorError::Malformed),
+            }
+            super::m4::disk::augment_doctor(&mut view);
+            MonitorReply::Doctor(view)
+        }
         Err(_) => MonitorReply::Error(MonitorError::Malformed),
     }
 }
@@ -1077,11 +1156,16 @@ mod tests {
         DerivedViewRecord, DoctorEntry, DoctorKind, MonitorCursor, MonitorQuery, MonitorReply,
         NextStepView, WorkflowProgress,
     };
-    use thala_store::connection::{open_path, open_read_only, Connection};
+    use thala_store::connection::{open_path, open_read_only, StoreConnectionReceipt};
     use thala_store::write::persist_derived_view;
     use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
 
-    fn fixture() -> (tempfile::TempDir, Connection, ClaimId, DerivedViewRecord) {
+    fn fixture() -> (
+        tempfile::TempDir,
+        StoreConnectionReceipt,
+        ClaimId,
+        DerivedViewRecord,
+    ) {
         let root = tempfile::tempdir().expect("create monitor test state root");
         let database =
             open_path(&root.path().join("state.sqlite")).expect("create monitor test database");
@@ -1099,6 +1183,7 @@ mod tests {
             claim: claim.clone(),
             facts_seq: Seq(facts_seq as u64),
             rendered: NextStepView {
+                selection_traces: Default::default(),
                 actions: vec!["已保存的下一步".to_owned()],
                 action_attempts: vec![None],
             },

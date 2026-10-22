@@ -194,6 +194,7 @@ fn c6_malformed_snapshot_is_not_persisted_and_projection_survives() {
                 validation: SkillValidation::Valid,
             }],
             scanned_seq: Seq(100),
+            source: None,
         }),
         1_800_000_001,
     )
@@ -457,6 +458,8 @@ fn c6_missing_cli_marks_doctor_other_harness_continues() {
                 cli_present,
                 observed_unix: Some(observed_unix),
                 valid_until_unix,
+                weekly_observed_unix: None,
+                five_hour_observed_unix: None,
             }),
             observed_unix,
         )
@@ -565,6 +568,7 @@ fn c6_malformed_global_snapshot_quarantined_all_claims_keep_next_step() {
                 validation: SkillValidation::Valid,
             }],
             scanned_seq: Seq(100),
+            source: None,
         }),
         1_800_000_001,
     )

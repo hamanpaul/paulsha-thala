@@ -1,4 +1,6 @@
-use crate::ids::{BranchName, ClaimId, CommitId, RepoId, Seq};
+use crate::git_operation::MergeReconciliation;
+use crate::ids::{BranchName, ClaimId, CommitId, OperationId, RepoId, Seq, TreeId};
+use crate::ship_candidate::MergeStrategy;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,6 +81,39 @@ pub struct MergeQueueView {
     pub is_head: bool,
     pub ahead: Vec<ClaimId>,
     pub current_tip: CommitId,
+}
+
+/// Merge 的意圖紀錄：CAS 之前在獨立交易寫入；重做時沿用、不重算（D-15）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MergeIntentRecord {
+    pub operation: OperationId,
+    pub planned_commit: CommitId,
+    pub planned_tree: TreeId,
+    pub expected_old: CommitId,
+    pub strategy: MergeStrategy,
+    pub created_seq: Seq,
+}
+
+pub fn queue_event_after_merge(
+    view: &MergeQueueView,
+    claim: &ClaimId,
+    ready_seq: Seq,
+    reconciliation: &MergeReconciliation,
+) -> Option<MergeQueueEvent> {
+    if view.position != Some(0) || !view.is_head {
+        return None;
+    }
+
+    match reconciliation {
+        MergeReconciliation::Done { .. } | MergeReconciliation::ReceiptMissingRecovered { .. } => {
+            Some(MergeQueueEvent::HeadMerged {
+                claim: claim.clone(),
+                ready_seq,
+            })
+        }
+        _ => None,
+    }
 }
 
 impl MergeQueue {

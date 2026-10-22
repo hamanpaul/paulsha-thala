@@ -1,0 +1,297 @@
+//! Fixture I/O anchored to open directory descriptors. No user component is followed as a symlink.
+//! /proc/self/fd is the trusted descriptor namespace on the Linux C9 host, not a fixture path.
+use super::*;
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Component, Path, PathBuf};
+
+pub(in crate::installer) struct Root {
+    directory: File,
+    device: u64,
+}
+fn error(e: std::io::Error) -> InstallerError {
+    if matches!(
+        e.raw_os_error(),
+        Some(libc::ELOOP | libc::ENOTDIR | libc::EXDEV)
+    ) {
+        InstallerError::OutsideRoot
+    } else {
+        InstallerError::Adapter(e.to_string())
+    }
+}
+fn anchor(file: &File) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+fn directory(path: &Path) -> Result<File, InstallerError> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(error)
+}
+impl Root {
+    pub(in crate::installer) fn open(path: &Path) -> Result<Self, InstallerError> {
+        if !path.is_absolute() {
+            return Err(InstallerError::OutsideRoot);
+        }
+        let mut file = directory(Path::new("/"))?;
+        for component in path.components() {
+            match component {
+                Component::RootDir => (),
+                Component::Normal(name) => file = directory(&anchor(&file).join(name))?,
+                _ => return Err(InstallerError::OutsideRoot),
+            }
+        }
+        let device = file.metadata().map_err(error)?.dev();
+        Ok(Self {
+            directory: file,
+            device,
+        })
+    }
+    pub(super) fn create(path: &Path) -> Result<Self, InstallerError> {
+        let parent = Self::open(path.parent().ok_or(InstallerError::OutsideRoot)?)?;
+        let name = path.file_name().ok_or(InstallerError::OutsideRoot)?;
+        let path = anchor(&parent.directory).join(name);
+        fs::create_dir(&path).map_err(error)?;
+        let directory = directory(&path)?;
+        let device = directory.metadata().map_err(error)?.dev();
+        Ok(Self { directory, device })
+    }
+    pub(super) fn mkdir(&self, path: &str) -> Result<(), InstallerError> {
+        let (parent, name) = self.parent(Path::new(path))?;
+        fs::create_dir(anchor(&parent).join(name)).map_err(error)
+    }
+    pub(in crate::installer) fn identity(
+        &self,
+        path: &Path,
+    ) -> Result<thala_domain::replacement_fence::InstallerTargetRecord, InstallerError> {
+        let metadata = self.directory.metadata().map_err(error)?;
+        Ok(thala_domain::replacement_fence::InstallerTargetRecord {
+            root: path.to_str().ok_or(InstallerError::OutsideRoot)?.into(),
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        })
+    }
+    fn parent(&self, path: &Path) -> Result<(File, OsString), InstallerError> {
+        let mut names = Vec::new();
+        for component in path.components() {
+            if let Component::Normal(name) = component {
+                names.push(name);
+            } else {
+                return Err(InstallerError::OutsideRoot);
+            }
+        }
+        let name = names.pop().ok_or(InstallerError::OutsideRoot)?.to_owned();
+        let mut parent = self.directory.try_clone().map_err(error)?;
+        for name in names {
+            parent = directory(&anchor(&parent).join(name))?;
+            self.validate(&parent.metadata().map_err(error)?)?;
+        }
+        Ok((parent, name))
+    }
+    fn validate(&self, m: &fs::Metadata) -> Result<(), InstallerError> {
+        if m.dev() != self.device
+            || m.file_type().is_symlink()
+            || !(m.is_file() || m.is_dir())
+            || (m.is_file() && m.nlink() != 1)
+        {
+            return Err(InstallerError::OutsideRoot);
+        }
+        Ok(())
+    }
+    fn file(&self, path: &Path, write: bool) -> Result<File, InstallerError> {
+        let (parent, name) = self.parent(path)?;
+        let file = OpenOptions::new()
+            .read(!write)
+            .write(write)
+            .create(write)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(anchor(&parent).join(name))
+            .map_err(error)?;
+        let m = file.metadata().map_err(error)?;
+        self.validate(&m)?;
+        if !m.is_file() {
+            return Err(InstallerError::OutsideRoot);
+        }
+        Ok(file)
+    }
+    pub(super) fn lock(&self, path: &str) -> Result<File, InstallerError> {
+        let file = self.file(Path::new(path), true)?;
+        #[allow(clippy::incompatible_msrv)]
+        file.lock().map_err(error)?;
+        // The cooperating fixture uses this same anchored lock for fence + mutation.
+        let (parent, name) = self.parent(Path::new(path))?;
+        let m = fs::symlink_metadata(anchor(&parent).join(name)).map_err(error)?;
+        let opened = file.metadata().map_err(error)?;
+        self.validate(&m)?;
+        if m.ino() != opened.ino() || m.dev() != opened.dev() {
+            return Err(InstallerError::OutsideRoot);
+        }
+        Ok(file)
+    }
+    pub(super) fn exists(&self, path: &str) -> Result<bool, InstallerError> {
+        let mut current = self.directory.try_clone().map_err(error)?;
+        let mut components = Path::new(path).components().peekable();
+        while let Some(component) = components.next() {
+            let Component::Normal(name) = component else {
+                return Err(InstallerError::OutsideRoot);
+            };
+            let path = anchor(&current).join(name);
+            let metadata = match fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(e) => return Err(error(e)),
+            };
+            self.validate(&metadata)?;
+            if components.peek().is_some() {
+                current = directory(&path)?;
+            }
+        }
+        Ok(true)
+    }
+    pub(super) fn read_json<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+    ) -> Result<T, InstallerError> {
+        let mut bytes = Vec::new();
+        self.file(Path::new(path), false)?
+            .read_to_end(&mut bytes)
+            .map_err(error)?;
+        serde_json::from_slice(&bytes).map_err(|e| InstallerError::Adapter(e.to_string()))
+    }
+    pub(super) fn write(&self, path: &str, bytes: &[u8]) -> Result<(), InstallerError> {
+        let mut file = self.file(Path::new(path), true)?;
+        file.set_len(0).map_err(error)?;
+        file.write_all(bytes).map_err(error)?;
+        file.sync_all().map_err(error)
+    }
+    pub(super) fn json(
+        &self,
+        path: &str,
+        value: &impl serde::Serialize,
+    ) -> Result<(), InstallerError> {
+        let (parent, name) = self.parent(Path::new(path))?;
+        if let Ok(m) = fs::symlink_metadata(anchor(&parent).join(&name)) {
+            self.validate(&m)?;
+        }
+        let temp = format!(".installer-{}.tmp", super::host::nonce());
+        let temp_path = anchor(&parent).join(&temp);
+        let result = (|| {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&temp_path)
+                .map_err(error)?;
+            serde_json::to_writer_pretty(&mut file, value)
+                .map_err(|e| InstallerError::Adapter(e.to_string()))?;
+            file.write_all(b"\n").map_err(error)?;
+            file.sync_all().map_err(error)?;
+            fs::rename(&temp_path, anchor(&parent).join(name)).map_err(error)?;
+            parent.sync_all().map_err(error)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(temp_path);
+        }
+        result
+    }
+    pub(super) fn unlink(&self, path: &str) -> Result<(), InstallerError> {
+        if !self.exists(path)? {
+            return Ok(());
+        }
+        let (parent, name) = self.parent(Path::new(path))?;
+        fs::remove_file(anchor(&parent).join(name)).map_err(error)?;
+        parent.sync_all().map_err(error)
+    }
+    fn dir(&self, path: &Path) -> Result<File, InstallerError> {
+        let (parent, name) = self.parent(path)?;
+        let file = directory(&anchor(&parent).join(name))?;
+        self.validate(&file.metadata().map_err(error)?)?;
+        Ok(file)
+    }
+    pub(super) fn entries(&self, path: &str) -> Result<Vec<OsString>, InstallerError> {
+        let file = self.dir(Path::new(path))?;
+        fs::read_dir(anchor(&file))
+            .map_err(error)?
+            .map(|entry| {
+                let entry = entry.map_err(error)?;
+                self.validate(&fs::symlink_metadata(entry.path()).map_err(error)?)?;
+                Ok(entry.file_name())
+            })
+            .collect()
+    }
+    fn walk(&self, parent: &File, name: &OsStr, remove: bool) -> Result<(), InstallerError> {
+        let path = anchor(parent).join(name);
+        let m = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(error(e)),
+        };
+        self.validate(&m)?;
+        if m.is_dir() {
+            let child = directory(&path)?;
+            self.validate(&child.metadata().map_err(error)?)?;
+            for entry in fs::read_dir(anchor(&child)).map_err(error)? {
+                self.walk(&child, &entry.map_err(error)?.file_name(), remove)?;
+            }
+            if remove {
+                fs::remove_dir(&path).map_err(error)?;
+            }
+        } else if remove {
+            fs::remove_file(&path).map_err(error)?;
+        }
+        Ok(())
+    }
+    pub(super) fn remove_parts(&self, parts: &[&str]) -> Result<(), InstallerError> {
+        for remove in [false, true] {
+            for name in parts {
+                self.walk(&self.directory, OsStr::new(name), remove)?;
+            }
+        }
+        self.directory.sync_all().map_err(error)
+    }
+}
+
+#[cfg(test)]
+mod in_directory_surface {
+    use super::*;
+
+    fn root_with_workspace() -> (tempfile::TempDir, Root) {
+        let dir = tempfile::tempdir().unwrap();
+        // create() 會 mkdir 最終元件；tempdir 已存在，改走 open。
+        let root = Root::open(dir.path()).unwrap();
+        root.mkdir("workspace").unwrap();
+        (dir, root)
+    }
+
+    // F-C9-11：目錄內的 symlink 與 hardlink 也必須被 validate 擋下，外部 sentinel 不變。
+    #[test]
+    fn c9_adapter_refuses_in_directory_symlink_and_hardlink() {
+        for kind in ["symlink", "hardlink"] {
+            let (dir, root) = root_with_workspace();
+            let outside = dir.path().join("outside");
+            fs::create_dir(&outside).unwrap();
+            fs::write(outside.join("sentinel"), b"outside bytes").unwrap();
+            let leak = dir.path().join("workspace/leak");
+            if kind == "symlink" {
+                std::os::unix::fs::symlink(outside.join("sentinel"), &leak).unwrap();
+            } else {
+                fs::hard_link(outside.join("sentinel"), &leak).unwrap();
+            }
+            assert!(
+                matches!(root.entries("workspace"), Err(InstallerError::OutsideRoot)),
+                "{kind}"
+            );
+            assert_eq!(
+                fs::read(outside.join("sentinel")).unwrap(),
+                b"outside bytes"
+            );
+        }
+    }
+}

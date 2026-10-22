@@ -71,7 +71,7 @@ pub fn core_restart_diagnostic(daemon: &mut Child, runtime: &TestRuntime) -> Str
     let monitor = match thala_daemon::monitor::client::request(
         &runtime.paths.monitor_endpoint,
         &MonitorRequest {
-            protocol: MonitorProtocolVersion(1),
+            protocol: MonitorProtocolVersion(2),
             query: MonitorQuery::RuntimeStatus,
         },
     ) {
@@ -147,8 +147,7 @@ pub fn spawn_daemon_with_env(
 ) -> io::Result<DaemonProcess> {
     // The database this daemon opens. It is not always the runtime's default one: a second daemon with its
     // own state_db must not open the first daemon's database.
-    let _connection = thala_store::connection::open_path(Path::new(&config.paths.state_db))
-        .map_err(|error| io::Error::other(error.to_string()))?;
+    common::initialize_test_store(config)?;
     // One file per spawn: a second daemon on the same runtime must not overwrite the first one's config.
     let sequence = CONFIG_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let config_path = runtime

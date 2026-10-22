@@ -469,6 +469,7 @@ fn skill_list_rescan_refreshes_freshness_without_new_snapshot_or_hint() {
             validation: SkillValidation::Valid,
         }],
         scanned_seq: Seq(scanned_seq),
+        source: None,
     };
     let digest = make_list(0).list_digest().to_string();
     assert!(insert_snapshot_if_changed(
@@ -609,6 +610,8 @@ fn newer_discovery_login_state_overrides_old_quota_credentials() {
         five_hour_reset_unix: None,
         observed_unix: Some(100),
         valid_until_unix: Some(500),
+        weekly_observed_unix: None,
+        five_hour_observed_unix: None,
     };
     let expired_discovery = DiscoveryRecord {
         harness: HarnessKind::Codex,
@@ -678,6 +681,8 @@ fn f_a13_expired_login_quota_moves_from_waiting_to_unknown_after_reload() {
         five_hour_reset_unix: None,
         observed_unix: Some(100),
         valid_until_unix: Some(200),
+        weekly_observed_unix: None,
+        five_hour_observed_unix: None,
     };
     insert_snapshot_if_changed(
         &connection,
@@ -724,6 +729,8 @@ fn quota_snapshot_identity_includes_agent_model() {
             five_hour_reset_unix: None,
             observed_unix: Some(observed),
             valid_until_unix: Some(500),
+            weekly_observed_unix: None,
+            five_hour_observed_unix: None,
         })
     };
     let a = quota("gpt-6-luna", 100);
@@ -769,6 +776,7 @@ fn quota_snapshot_identity_includes_agent_model() {
             validation: SkillValidation::Valid,
         }],
         scanned_seq: Seq(1),
+        source: None,
     });
     let skills_digest = match &skills {
         SnapshotBody::SkillList(list) => list.list_digest().to_string(),
@@ -835,6 +843,8 @@ fn quota_snapshot_dedup_keeps_different_subscriptions_for_the_same_model() {
             five_hour_reset_unix: None,
             observed_unix: Some(observed),
             valid_until_unix: Some(500),
+            weekly_observed_unix: None,
+            five_hour_observed_unix: None,
         })
     };
     let primary = quota("codex-primary", 100);
@@ -881,6 +891,8 @@ fn isolated_quota_snapshot_does_not_block_same_value_rescan_or_advance_skill_fre
         five_hour_reset_unix: None,
         observed_unix: Some(100),
         valid_until_unix: Some(500),
+        weekly_observed_unix: None,
+        five_hour_observed_unix: None,
     };
     let body = SnapshotBody::Quota(quota);
     assert!(
@@ -935,6 +947,8 @@ fn s17_2_valid_rate_limit_survives_unreadable_quota_through_persisted_snapshot()
         five_hour_reset_unix: None,
         observed_unix: Some(100),
         valid_until_unix: Some(400),
+        weekly_observed_unix: None,
+        five_hour_observed_unix: None,
     };
     insert_snapshot_if_changed(
         &connection,

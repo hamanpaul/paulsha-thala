@@ -106,7 +106,7 @@ fn wait_for_doctor_entry(
         if let Ok(MonitorReply::Doctor(doctor)) = thala_daemon::monitor::client::request(
             &config.paths.monitor_endpoint,
             &MonitorRequest {
-                protocol: MonitorProtocolVersion(1),
+                protocol: MonitorProtocolVersion(2),
                 query: MonitorQuery::Doctor,
             },
         ) {
@@ -692,6 +692,7 @@ impl ProcessTreePort for TerminalOnlyTree {
             timed_out: false,
             stragglers_killed: 0,
             rate_limit_retry_after_secs: None,
+            quota_windows: Vec::new(),
             observed_agent_model: None,
             payload: None,
             failure_markers: BTreeSet::new(),

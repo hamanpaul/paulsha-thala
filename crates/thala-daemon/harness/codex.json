@@ -24,10 +24,11 @@
   ],
   "models": ["gpt-6-luna", "gpt-6-astra"],
   "model_aliases": [],
-  "launch_argv": ["exec", "--json", "-m", "{model}", "--skip-git-repo-check", "--sandbox", "workspace-write", "-"],
+  "launch_argv": ["exec", "--json", "-m", "{model}", "--skip-git-repo-check", "--sandbox", "workspace-write", "--add-dir", "{home}", "-"],
   "identity_pointer": "codex-rollout:turn_context.payload.model",
   "skill_support": "materialized_directory",
   "skill_usage_reporting": true,
+  "env_passthrough": ["NO_COLOR", "CI"],
   "credential_files": [".codex/auth.json"],
   "dispatch_enabled": true
 }

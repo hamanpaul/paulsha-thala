@@ -255,6 +255,8 @@ fn c3_1306_live_recoverable_failures_never_block() {
             five_hour_reset_unix: None,
             observed_unix: None,
             valid_until_unix: None,
+            weekly_observed_unix: None,
+            five_hour_observed_unix: None,
         },
         SubscriptionAvailability {
             subscription: "alternate".into(),
@@ -268,6 +270,8 @@ fn c3_1306_live_recoverable_failures_never_block() {
             five_hour_reset_unix: None,
             observed_unix: None,
             valid_until_unix: None,
+            weekly_observed_unix: None,
+            five_hour_observed_unix: None,
         },
     ];
 
@@ -411,7 +415,7 @@ fn adopt_fixture_plan(
 fn c3_1307_ready_fixture() -> (
     common::TestRuntime,
     thala_daemon::config::DaemonConfig,
-    thala_store::connection::Connection,
+    thala_store::connection::StoreConnectionReceipt,
     thala_domain::job::Job,
 ) {
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -635,7 +639,7 @@ fn c3_1307_long_job_does_not_block_control_plane() {
     let reply = thala_daemon::monitor::client::request(
         &config.paths.monitor_endpoint,
         &MonitorRequest {
-            protocol: MonitorProtocolVersion(1),
+            protocol: MonitorProtocolVersion(2),
             query: MonitorQuery::Status {
                 claim: Some(second_job.claim.clone()),
             },

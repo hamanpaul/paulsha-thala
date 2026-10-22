@@ -5,6 +5,7 @@ members = [
     "crates/thala-store",
     "crates/thala-testkit",
     "crates/thala-daemon",
+    "crates/thala-init",
 ]
 resolver = "2"
 

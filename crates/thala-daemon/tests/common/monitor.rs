@@ -21,7 +21,7 @@ use thala_domain::projection::{
 };
 use thala_domain::skill::{SkillListEntry, SkillValidation};
 use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
-use thala_store::connection::{open_path, Connection};
+use thala_store::connection::{open_path, StoreConnectionReceipt};
 use thala_store::write::persist_derived_view;
 use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
 
@@ -43,12 +43,23 @@ pub struct Fixture {
 impl Fixture {
     pub fn new() -> Self {
         let runtime = TestRuntime::new().expect("create isolated test runtime");
+        fs::File::create_new(runtime_db(&runtime))
+            .expect("pre-create fixture state database before open_path");
         Self::with_runtime(runtime)
     }
 
     #[cfg(unix)]
     pub fn new_root_mode() -> Self {
         let runtime = TestRuntime::new_root_mode().expect("create isolated root-mode runtime");
+        let database = runtime_db(&runtime);
+        fs::File::create_new(database)
+            .expect("pre-create root-mode fixture state database before open_path");
+        std::os::unix::fs::chown(
+            database,
+            Some(super::TEST_CORE_UID),
+            Some(super::TEST_CORE_GID),
+        )
+        .expect("assign root-mode fixture database to Core UID");
         Self::with_runtime(runtime)
     }
 
@@ -187,7 +198,7 @@ impl Fixture {
         (claim, view)
     }
 
-    pub fn open_database(&self) -> Connection {
+    pub fn open_database(&self) -> StoreConnectionReceipt {
         open_path(runtime_db(&self.runtime)).expect("open fixture state database")
     }
 
@@ -246,6 +257,7 @@ pub fn derived_view(claim: ClaimId, facts_seq: u64) -> DerivedViewRecord {
         claim,
         facts_seq: Seq(facts_seq),
         rendered: NextStepView {
+            selection_traces: Default::default(),
             actions: vec!["等候下一步".to_owned()],
             action_attempts: vec![None],
         },
@@ -263,7 +275,7 @@ pub fn derived_view(claim: ClaimId, facts_seq: u64) -> DerivedViewRecord {
 
 pub fn request(endpoint: &str, query: MonitorQuery) -> MonitorReply {
     let request = MonitorRequest {
-        protocol: MonitorProtocolVersion(1),
+        protocol: MonitorProtocolVersion(2),
         query,
     };
     thala_daemon::monitor::client::request(endpoint, &request).expect("monitor request")
@@ -377,7 +389,7 @@ impl RunningServer {
                 match thala_daemon::monitor::client::request(
                     &endpoint,
                     &MonitorRequest {
-                        protocol: MonitorProtocolVersion(1),
+                        protocol: MonitorProtocolVersion(2),
                         query: MonitorQuery::Events {
                             after: MonitorCursor(0),
                             limit: 0,

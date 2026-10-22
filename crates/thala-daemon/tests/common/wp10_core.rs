@@ -87,7 +87,7 @@ pub fn request(endpoint: &str, query: MonitorQuery) -> io::Result<MonitorReply> 
     thala_daemon::monitor::client::request(
         endpoint,
         &MonitorRequest {
-            protocol: MonitorProtocolVersion(1),
+            protocol: MonitorProtocolVersion(2),
             query,
         },
     )
@@ -170,7 +170,7 @@ pub fn collect_with_real_core_capturing_stderr(
 pub struct ReadyLocalGateFixture {
     pub runtime: super::TestRuntime,
     pub config: thala_daemon::config::DaemonConfig,
-    pub connection: thala_store::connection::Connection,
+    pub connection: thala_store::connection::StoreConnectionReceipt,
     pub job: thala_domain::job::Job,
     pub gate_command: String,
 }

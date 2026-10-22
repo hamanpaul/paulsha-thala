@@ -90,8 +90,27 @@ impl GitCli {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
+        self.run_with_timeout_env(args, timeout, &[], true)
+    }
+
+    /// Deadline-bounded Git command with extra environment applied after isolation stripping.
+    ///
+    /// `require_success` false returns a non-zero status as `Ok`, so exit 1 can mean "no such
+    /// object" (`rev-parse`) or "not an ancestor" (`merge-base --is-ancestor`). A timeout is
+    /// still `Err`.
+    pub fn run_with_timeout_env<I, S>(
+        &self,
+        args: I,
+        timeout: Duration,
+        extra_env: &[(&str, OsString)],
+        require_success: bool,
+    ) -> Result<Output, GitCliError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
         let args = collect_args(args);
-        let (mut command, _global_config) = self.command(&args, &[])?;
+        let (mut command, _global_config) = self.command(&args, extra_env)?;
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -250,7 +269,7 @@ impl GitCli {
                         stdout,
                         stderr,
                     };
-                    return if output.status.success() {
+                    return if !require_success || output.status.success() {
                         Ok(output)
                     } else {
                         Err(self.command_error(args, &output.stderr))
@@ -448,7 +467,7 @@ where
 
 /// 終止逾時的 git 子程序。Unix 上先以外部 `/bin/kill` 終止整個 process group（涵蓋 filter 等
 /// 衍生子程序）；找不到 kill 時退化為只終止 git 本身。
-fn terminate_timed_child(child: &mut std::process::Child) {
+pub(crate) fn terminate_timed_child(child: &mut std::process::Child) {
     #[cfg(unix)]
     {
         let process_group = format!("-{}", child.id());

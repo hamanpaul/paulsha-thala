@@ -6,6 +6,202 @@ mod common;
 use std::path::Path;
 use std::path::PathBuf;
 
+#[cfg(unix)]
+mod m4_wp8_gate_diagnostics {
+    use super::common;
+    use std::path::{Path, PathBuf};
+    use thala_domain::agent::GateRunnerKind;
+    use thala_domain::job::LaunchKind;
+
+    fn fixture() -> (
+        common::TestRuntime,
+        thala_daemon::config::DaemonConfig,
+        thala_domain::job::LaunchRecord,
+        PathBuf,
+    ) {
+        let runtime = common::TestRuntime::new().unwrap();
+        std::fs::write(runtime.repo_dir.join("smoke_pkg.py"), "VALUE = 17\n").unwrap();
+        std::fs::write(
+            runtime.repo_dir.join("smoke.py"),
+            "import smoke_pkg\nassert smoke_pkg.VALUE == 17\n",
+        )
+        .unwrap();
+        runtime.git_fixture(&["add", "."]).unwrap();
+        runtime
+            .git_fixture(&["commit", "-qm", "gate diagnostic fixture"])
+            .unwrap();
+        let git = thala_git::cli::GitCli::open(&runtime.repo_dir).unwrap();
+        let baseline = git.tracked_file_baseline(&runtime.repo_dir).unwrap();
+        let mut launch = common::gate_launch(&runtime, "smoke.py");
+        launch.kind = LaunchKind::Gate {
+            gate: thala_domain::gate::GateIdentity(thala_domain::digest::Digest::of(&"diagnostic")),
+            command: "smoke.py".into(),
+            required_environment:
+                "runner=worktree-exec\npackage=smoke_pkg\nAPI_TOKEN=fixture-secret".into(),
+            runner: Some(GateRunnerKind::WorktreeExec),
+        };
+        launch.worktree_path = Some(runtime.repo_dir.display().to_string());
+        launch.launch_commit = git.head_commit(&runtime.repo_dir).unwrap();
+        launch.checkout_baseline_digest = Some(thala_domain::digest::Digest::of(&baseline));
+        let directory = Path::new(&runtime.paths.runtime_root).join("gate-diagnostics");
+        std::fs::create_dir_all(&directory).unwrap();
+        thala_daemon::envelope_io::write_json_atomic(directory.join("baseline.json"), &baseline)
+            .unwrap();
+        let config = common::daemon_config(&runtime).unwrap();
+        (runtime, config, launch, directory)
+    }
+
+    #[test]
+    fn c9_gate_runner_rejections_and_io_errors_write_stderr() {
+        for case in [
+            "python",
+            "cargo",
+            "command",
+            "baseline",
+            "entry",
+            "spawn",
+            "environment",
+            "cargo-build-secret",
+            "cargo-test-secret",
+        ] {
+            let (runtime, mut config, mut launch, directory) = fixture();
+            let expected = match case {
+                "python" => {
+                    config.toolchain_executables.remove("python3");
+                    "python3"
+                }
+                "cargo" => {
+                    config.toolchain_executables.remove("cargo");
+                    if let LaunchKind::Gate {
+                        command, runner, ..
+                    } = &mut launch.kind
+                    {
+                        *command = "cargo test --tests".into();
+                        *runner = Some(GateRunnerKind::CargoTest);
+                    }
+                    "cargo"
+                }
+                "command" => {
+                    if let LaunchKind::Gate { command, .. } = &mut launch.kind {
+                        *command = "smoke.py;true".into();
+                    }
+                    "command"
+                }
+                "baseline" => {
+                    std::fs::write(runtime.repo_dir.join("smoke.py"), "raise SystemExit(0)")
+                        .unwrap();
+                    "baseline"
+                }
+                "entry" => {
+                    std::fs::remove_file(runtime.repo_dir.join("smoke.py")).unwrap();
+                    "No such file"
+                }
+                "spawn" => {
+                    config.toolchain_executables.insert(
+                        "python3".into(),
+                        runtime
+                            .root
+                            .path()
+                            .join("missing-python")
+                            .display()
+                            .to_string(),
+                    );
+                    "No such file"
+                }
+                "environment" => {
+                    if let LaunchKind::Gate {
+                        required_environment,
+                        ..
+                    } = &mut launch.kind
+                    {
+                        *required_environment = "HOME=fixture-secret".into();
+                    }
+                    "HOME"
+                }
+                "cargo-build-secret" => {
+                    if let LaunchKind::Gate {
+                        command, runner, ..
+                    } = &mut launch.kind
+                    {
+                        *command =
+                            "cargo test --tests --config=registries.private.token=fixture-secret"
+                                .into();
+                        *runner = Some(GateRunnerKind::CargoTest);
+                    }
+                    "unsupported CargoTest build argument"
+                }
+                "cargo-test-secret" => {
+                    if let LaunchKind::Gate {
+                        command, runner, ..
+                    } = &mut launch.kind
+                    {
+                        *command =
+                            "cargo test --tests -- --config=registries.private.token=fixture-secret"
+                                .into();
+                        *runner = Some(GateRunnerKind::CargoTest);
+                    }
+                    "unsupported CargoTest test argument"
+                }
+                _ => unreachable!(),
+            };
+            let result = common::run_gate(&launch, &config, &directory);
+            assert!(
+                result.as_ref().map_or(true, |value| value.0 == Some(101)),
+                "{case}: {result:?}"
+            );
+            let stderr = std::fs::read_to_string(directory.join("stderr.log")).unwrap();
+            assert!(
+                stderr.contains(expected),
+                "{case} lost its failure reason: {stderr}"
+            );
+            assert!(
+                !stderr.contains("fixture-secret"),
+                "{case} logged a secret: {stderr}"
+            );
+        }
+    }
+
+    #[test]
+    fn c9_split_cargo_test_args_secret_rejection_omits_untrusted_words() {
+        let err = thala_daemon::gate_runner::split_cargo_test_args(
+            "cargo test --tests --config=registries.private.token=fixture-secret",
+        )
+        .unwrap_err();
+        assert_eq!(err, "unsupported CargoTest build argument");
+        assert!(!err.contains("fixture-secret"));
+
+        let err = thala_daemon::gate_runner::split_cargo_test_args(
+            "cargo test --tests -- --config=registries.private.token=fixture-secret",
+        )
+        .unwrap_err();
+        assert_eq!(err, "unsupported CargoTest test argument");
+        assert!(!err.contains("fixture-secret"));
+    }
+
+    #[test]
+    fn c9_gate_runner_silent_process_failure_writes_exit_and_cwd() {
+        let (runtime, config, mut launch, directory) = fixture();
+        std::fs::write(
+            runtime.repo_dir.join("smoke.py"),
+            "import smoke_pkg\nraise SystemExit(101)\n",
+        )
+        .unwrap();
+        let git = thala_git::cli::GitCli::open(&runtime.repo_dir).unwrap();
+        let baseline = git.tracked_file_baseline(&runtime.repo_dir).unwrap();
+        launch.checkout_baseline_digest = Some(thala_domain::digest::Digest::of(&baseline));
+        thala_daemon::envelope_io::write_json_atomic(directory.join("baseline.json"), &baseline)
+            .unwrap();
+        let result = common::run_gate(&launch, &config, &directory).unwrap();
+        assert_eq!(result.0, Some(101));
+        let stderr = std::fs::read_to_string(directory.join("stderr.log")).unwrap();
+        assert!(
+            stderr.contains("101") && stderr.contains(&runtime.repo_dir.display().to_string()),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("fixture-secret"));
+    }
+}
+
 /// Root-mode fixtures write `baseline.json` as root, but the measurement that
 /// reads it runs as the Core UID (`run_as_uid(core_uid, core_gid)`). Apply the
 /// runtime-file contract the wrapper uses for its own outputs (owner root,
@@ -43,6 +239,110 @@ fn test_runtime_never_points_at_real_home() {
     ] {
         assert!(PathBuf::from(path).starts_with(runtime.root.path()));
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn s11_6_wrapper_measurement_uses_separate_tmpdir_from_job() {
+    check_wrapper_measurement_tmpdir(false);
+}
+
+#[cfg(unix)]
+fn check_wrapper_measurement_tmpdir(root_mode: bool) {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let runtime = if root_mode {
+        common::TestRuntime::new_root_mode().unwrap()
+    } else {
+        common::TestRuntime::new().unwrap()
+    };
+    let mut config = common::daemon_config(&runtime).unwrap();
+    let tmp = runtime.root.path().join("private-job-tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    let mode = if root_mode { 0o700 } else { 0o500 };
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode)).unwrap();
+    if root_mode {
+        thala_daemon::platform::unix::set_owner(&tmp, common::TEST_JOB_UID, common::TEST_JOB_GID)
+            .unwrap();
+    }
+    let mut launch = common::gate_launch(&runtime, "printf '%s' \"$TMPDIR\"");
+    if root_mode {
+        launch.isolation = thala_domain::job::JobIsolation::UidSeparated;
+        launch.uid_gid = Some((common::TEST_JOB_UID, common::TEST_JOB_GID));
+        launch.persona = thala_domain::persona::Persona::Reviewer;
+    }
+    launch
+        .env
+        .insert("TMPDIR".into(), tmp.display().to_string());
+    // Even an ambient daemon TMPDIR may be root-private. Neither source may
+    // redirect the Core measurement into a directory it cannot write.
+    config
+        .inherited_env
+        .insert("TMPDIR".into(), tmp.display().to_string());
+    let git = thala_git::cli::GitCli::open(&runtime.repo_dir).unwrap();
+    let baseline = git.tracked_file_baseline(&runtime.repo_dir).unwrap();
+    launch.worktree_path = Some(runtime.repo_dir.display().to_string());
+    launch.launch_commit = git.head_commit(&runtime.repo_dir).unwrap();
+    launch.checkout_baseline_digest = Some(thala_domain::digest::Digest::of(&baseline));
+    let directory = Path::new(&runtime.paths.runtime_root).join("separate-measurement-tmp");
+    let path = common::write_launch(&directory, &launch).unwrap();
+    if root_mode {
+        write_root_mode_baseline(&directory, &baseline).unwrap();
+    } else {
+        thala_daemon::envelope_io::write_json_atomic(directory.join("baseline.json"), &baseline)
+            .unwrap();
+    }
+    let config_path = directory.join("daemon-config.json");
+    std::fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+    let mut child = thala_daemon::platform::unix::spawn_wrapper_with_executable(
+        Path::new(env!("CARGO_BIN_EXE_thala-daemon")),
+        path.to_str().unwrap(),
+        config_path.to_str().unwrap(),
+        &launch,
+        &config.inherited_env,
+    )
+    .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "wrapper did not exit: {}",
+                common::wp7::runtime_directory_diagnostic(&directory)
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    assert!(
+        status.success(),
+        "{}",
+        common::wp7::runtime_directory_diagnostic(&directory)
+    );
+    let terminal: thala_domain::job::TerminalRecord =
+        thala_daemon::envelope_io::read_json(directory.join("terminal.json")).unwrap();
+    let diagnostic = std::fs::read_to_string(directory.join("stderr.log")).unwrap();
+    assert_eq!(terminal.exit_code, Some(0), "{diagnostic}");
+    assert_eq!(
+        std::fs::read_to_string(directory.join("stdout.log")).unwrap(),
+        tmp.display().to_string(),
+        "the job must retain its private TMPDIR"
+    );
+    let location = terminal.build_location.unwrap();
+    assert!(location.measured_with_isolated_git, "{diagnostic}");
+    assert!(location.worktree_fresh_at_launch, "{diagnostic}");
+    assert!(location.tracked_matches_baseline, "{diagnostic}");
+    assert!(terminal.workspace_check.is_some(), "{diagnostic}");
+    assert!(diagnostic.is_empty(), "{diagnostic}");
+    let metadata = std::fs::metadata(&tmp).unwrap();
+    assert_eq!(metadata.permissions().mode() & 0o777, mode);
+    if root_mode {
+        assert_eq!(metadata.uid(), common::TEST_JOB_UID);
+    }
+    std::fs::set_permissions(tmp, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 
 #[cfg(unix)]
@@ -104,6 +404,59 @@ fn s11_6_wrapper_records_worktree_measurement_failure_reason() {
         diagnostics.contains("injected Git measurement failure"),
         "missing underlying Git error: {diagnostics}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn s11_6_wrapper_logs_follow_core_readable_runtime_permissions() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let runtime = common::TestRuntime::new().unwrap();
+    let directory = Path::new(&runtime.paths.runtime_root).join("core-readable-logs");
+    let mut launch = common::gate_launch(
+        &runtime,
+        "printf planner-output; printf usage-diagnostic >&2",
+    );
+    let identity = thala_daemon::platform::unix::current_uid_gid();
+    launch.isolation = thala_domain::job::JobIsolation::UidSeparated;
+    launch.uid_gid = Some(identity);
+    let mut config = common::daemon_config(&runtime).unwrap();
+    config.core_uid = Some(identity);
+    let path = common::write_launch(&directory, &launch).unwrap();
+    let config_path = directory.join("daemon-config.json");
+    std::fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+    let command = common::wrapper_child_command(&path, &launch, &config, &config_path).unwrap();
+    // Change only the child umask; changing the test process would race other tests.
+    let mut masked = std::process::Command::new("/bin/sh");
+    masked
+        .args(["-c", "umask 077; exec \"$@\"", "wp8-umask"])
+        .arg(command.get_program())
+        .args(command.get_args())
+        .env_clear()
+        .envs(
+            command
+                .get_envs()
+                .filter_map(|(key, value)| value.map(|value| (key, value))),
+        );
+    thala_daemon::platform::unix::install_session_leader(&mut masked);
+    assert!(masked.status().unwrap().success());
+    let terminal: thala_domain::job::TerminalRecord =
+        thala_daemon::envelope_io::read_json(directory.join("terminal.json")).unwrap();
+    assert_eq!(terminal.exit_code, Some(0));
+    for (name, contents) in [
+        ("stdout.log", "planner-output"),
+        ("stderr.log", "usage-diagnostic"),
+    ] {
+        let path = directory.join(name);
+        let metadata = std::fs::metadata(&path).unwrap();
+        assert_eq!(metadata.gid(), identity.1);
+        assert_eq!(
+            metadata.permissions().mode() & 0o777,
+            0o640,
+            "{name} must be Core-readable, with only the wrapper holding write access"
+        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), contents);
+    }
 }
 
 #[cfg(unix)]
@@ -221,6 +574,301 @@ fn s11_6_linux_uid_mapping_is_applied_when_root() {
         common::TEST_CORE_UID,
         common::TEST_CORE_GID
     ));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires root and the CI persona users"]
+fn s11_6_uid_separated_codex_quota_collection() {
+    check_codex_quota_collection(true);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn s17_2_codex_quota_collection_through_core() {
+    check_codex_quota_collection(false);
+}
+
+#[cfg(target_os = "linux")]
+fn quota_collection_as_core<T>(
+    root_mode: bool,
+    operation: impl FnOnce() -> std::io::Result<T>,
+) -> std::io::Result<T>
+where
+    T: serde::Serialize + serde::de::DeserializeOwned,
+{
+    if root_mode {
+        thala_daemon::platform::unix::run_as_uid(
+            common::TEST_CORE_UID,
+            common::TEST_CORE_GID,
+            operation,
+        )
+    } else {
+        operation()
+    }
+}
+
+/// F-Q1 / WP7 adv2: same Core collection assertions with and without UID separation.
+#[cfg(target_os = "linux")]
+fn check_codex_quota_collection(root_mode: bool) {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fs;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+    use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, LedgerEntry, LedgerKind, Units};
+    use thala_domain::ids::{BudgetId, LedgerEntryId, ReservationId, Seq};
+    use thala_domain::job::{
+        InputManifest, Job, JobIsolation, JobState, LaunchKind, RuntimeRecord,
+    };
+    use thala_domain::persona::Persona;
+    use thala_store::write::{self, DispatchRecord};
+
+    let runtime = if root_mode {
+        common::TestRuntime::new_root_mode()
+    } else {
+        common::TestRuntime::new()
+    }
+    .unwrap();
+    let config = common::daemon_config(&runtime).unwrap();
+    let scenario = runtime.write_scenario(&serde_json::json!({"stdout":"{\"type\":\"thread.started\",\"thread_id\":\"quota-thread\"}\n"})).unwrap();
+    let mut launch = common::launch_record(
+        &runtime,
+        LaunchKind::Harness,
+        vec!["exec".into(), "-m".into(), "gpt-6-luna".into()],
+        runtime
+            .fake_harness_env("codex", &scenario)
+            .unwrap()
+            .into_iter()
+            .collect(),
+        root_mode.then_some((common::TEST_JOB_UID, common::TEST_JOB_GID)),
+    );
+    let isolation = if root_mode {
+        JobIsolation::UidSeparated
+    } else {
+        JobIsolation::SameUidOptIn
+    };
+    launch.isolation = isolation;
+    let facts = thala_testkit::builders::ClaimFactsBuilder::new("wp7-uid-quota").build();
+    let stage = facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .stages
+        .iter()
+        .find(|stage| stage.persona == Persona::Reviewer)
+        .unwrap();
+    let input = InputManifest {
+        skill_list_digest: facts.plan.as_ref().unwrap().skill_list_digest,
+        required_skill_digests: BTreeSet::new(),
+        seed_inputs: BTreeMap::new(),
+        candidate_input: None,
+        ship_candidate_input: None,
+        memory_bundle: None,
+        expected_build: None,
+    };
+    launch.claim = facts.claim.id.clone();
+    launch.stage = stage.id.clone();
+    launch.persona = Persona::Reviewer;
+    launch.stage_contract_digest = stage.contract_digest();
+    launch.input_manifest_digest = input.digest();
+    launch.skill_list_digest = input.skill_list_digest;
+    let job = Job {
+        r#ref: launch.job.clone(),
+        claim: launch.claim.clone(),
+        stage: launch.stage.clone(),
+        persona: launch.persona,
+        agent_model: launch.agent_model.clone(),
+        shell: launch.shell,
+        stage_contract_digest: launch.stage_contract_digest,
+        input,
+        reservation: ReservationId::from("wp7-uid-reservation"),
+        generation: 0,
+        state: JobState::Ready,
+        last_runtime_envelope: None,
+        current: true,
+    };
+    let database = Path::new(&config.paths.state_db).to_path_buf();
+    quota_collection_as_core(root_mode, || {
+        let connection =
+            thala_store::connection::open_path(&database).map_err(std::io::Error::other)?;
+        thala_testkit::builders::write_claim_facts_fixture(&connection, &facts)
+            .map_err(std::io::Error::other)?;
+        let quota = serde_json::from_value(serde_json::json!({
+            "subscription":"codex", "agent_model":launch.agent_model,
+            "weekly_remaining_pct":null, "five_hour_exhausted":false,
+            "rate_limited_retry_after_secs":null, "credential_ok":true, "cli_present":true
+        }))
+        .unwrap();
+        write::insert_snapshot(
+            &connection,
+            &thala_domain::snapshot::Snapshot::new(
+                thala_domain::snapshot::SnapshotKind::Quota,
+                Seq(1000),
+                thala_domain::snapshot::SnapshotBody::Quota(quota),
+            )
+            .unwrap(),
+        )
+        .map_err(std::io::Error::other)?;
+        let budget = Budget::new(
+            BudgetId::from("wp7-uid-budget"),
+            BudgetScope::Claim,
+            BudgetOwner::Claim(job.claim.clone()),
+            Units(100),
+        )
+        .unwrap();
+        write::insert_budget(&connection, &budget).map_err(std::io::Error::other)?;
+        let entry = |kind| LedgerEntry {
+            id: LedgerEntryId::from(format!("uid-{kind:?}")),
+            budget: budget.id.clone(),
+            reservation: job.reservation.clone(),
+            kind,
+            amount: Units(1),
+            job: None,
+            settlement_key: None,
+            seq: Seq(0),
+        };
+        assert_eq!(
+            write::dispatch_job(
+                &connection,
+                &DispatchRecord {
+                    job: job.clone(),
+                    estimate: entry(LedgerKind::Estimate),
+                    reserve: entry(LedgerKind::Reserve)
+                },
+                8,
+                1000
+            )
+            .unwrap(),
+            write::DispatchOutcome::Dispatched
+        );
+        write::begin_launch(&connection, &job.r#ref, isolation).map_err(std::io::Error::other)?;
+        Ok(())
+    })
+    .unwrap();
+    let sessions = Path::new(&launch.job_home).join(".codex/sessions/2026/10/17");
+    fs::create_dir_all(&sessions).unwrap();
+    fs::write(sessions.join("rollout-fixture-quota-thread.jsonl"), br#"{"timestamp":1792022400,"type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":95,"window_minutes":10080,"resets_at":1999999999},"secondary":null}}}"#).unwrap();
+    if root_mode {
+        let home_metadata = fs::metadata(&launch.job_home).unwrap();
+        assert_eq!(home_metadata.uid(), common::TEST_JOB_UID);
+        assert_eq!(home_metadata.mode() & 0o777, 0o700);
+        assert!(!common::access_as_uid(
+            Path::new(&launch.job_home),
+            "-r",
+            common::TEST_CORE_UID,
+            common::TEST_CORE_GID
+        ));
+    }
+    let dir = Path::new(&config.paths.runtime_root).join(format!("job-{}@1", job.r#ref.job));
+    let path = common::write_launch(&dir, &launch).unwrap();
+    if root_mode {
+        // The real launch writer is Core. This fixture writes as root, so its 0640
+        // launch.json must explicitly grant Core its production read access.
+        thala_daemon::platform::unix::set_owner(
+            &path,
+            fs::metadata(&path).unwrap().uid(),
+            common::TEST_CORE_GID,
+        )
+        .unwrap();
+        common::assert_access_as_uid(&path, "-r", common::TEST_CORE_UID, common::TEST_CORE_GID);
+    }
+    let terminal = common::run_wrapper(&path, &config).unwrap();
+    assert_eq!(terminal.quota_windows[0].used_pct, Some(95));
+    if root_mode {
+        common::assert_access_as_uid(
+            &dir.join("terminal.json"),
+            "-r",
+            common::TEST_CORE_UID,
+            common::TEST_CORE_GID,
+        );
+    }
+    let record: RuntimeRecord =
+        thala_daemon::envelope_io::read_json(dir.join("runtime.json")).unwrap();
+    quota_collection_as_core(root_mode, || {
+        let connection =
+            thala_store::connection::open_path(&database).map_err(std::io::Error::other)?;
+        write::launch_job(
+            &connection,
+            &job.r#ref,
+            &record.envelope,
+            record.launched_unix,
+        )
+        .map_err(std::io::Error::other)?;
+        write::record_process_tree_exit(
+            &connection,
+            &job.r#ref,
+            &launch.runtime_instance_id,
+            "tree_exited",
+        )
+        .map_err(std::io::Error::other)?;
+        Ok(())
+    })
+    .unwrap();
+    let config_path = runtime.root.path().join("quota-core.json");
+    fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+    fs::set_permissions(&config_path, fs::Permissions::from_mode(0o644)).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_thala-core"));
+    command
+        .args([
+            "--config",
+            config_path.to_str().unwrap(),
+            "--runtime-instance",
+            &launch.runtime_instance_id,
+            "--isolation",
+            if root_mode {
+                "uid_separated"
+            } else {
+                "same_uid_opt_in"
+            },
+        ])
+        .env_clear()
+        .envs(&config.inherited_env)
+        .current_dir(&runtime.repo_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
+    if root_mode {
+        command
+            .uid(common::TEST_CORE_UID)
+            .gid(common::TEST_CORE_GID);
+    }
+    common::add_git_to_command_path(&mut command);
+    let _core = common::daemon::DaemonProcess::new(
+        common::daemon::spawn_with_stderr_log(&mut command, &runtime).unwrap(),
+        Path::new(&config.paths.state_dir),
+    );
+    let (quota, usage_present, released, settled) = quota_collection_as_core(root_mode, || {
+        let connection = thala_store::connection::open_read_only(&database).map_err(std::io::Error::other)?;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let collected: bool = connection.query_row("SELECT terminal_collected FROM jobs WHERE job_id=?1 AND attempt=1", [job.r#ref.job.as_ref()], |row| row.get(0)).unwrap();
+            if collected { break; }
+            if Instant::now() >= deadline { return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "Core failed collection")); }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let quota = thala_store::facts::load_runtime_agent_observations(&connection).unwrap().1;
+        let usage_present = thala_store::facts::load_job_usage(&connection, &job.r#ref).map_err(std::io::Error::other)?.is_some();
+        let released: bool = connection.query_row("SELECT released_seq IS NOT NULL FROM subscription_reservations WHERE job_id=?1 AND attempt=1", [job.r#ref.job.as_ref()], |row| row.get(0)).unwrap();
+        let settled: i64 = connection.query_row("SELECT amount FROM budget_ledger WHERE reservation_id='wp7-uid-reservation' AND kind='settle'", [], |row| row.get(0)).unwrap();
+        Ok((quota, usage_present, released, settled))
+    }).unwrap();
+    // Assertions stay in the parent so a failed assertion cannot become an empty UID pipe.
+    assert!(
+        quota
+            .iter()
+            .any(|sub| sub.agent_model == job.agent_model && sub.weekly_remaining_pct == Some(5)),
+        "{quota:?}"
+    );
+    assert!(usage_present);
+    assert!(released);
+    assert_eq!(settled, 1);
+    if root_mode {
+        assert_eq!(
+            fs::metadata(&launch.job_home).unwrap().mode() & 0o777,
+            0o700
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -870,4 +1518,2320 @@ fn windows_s11_6_non_root_runs_same_uid_with_diagnostic() {
         &facts,
     );
     assert!(observed.readable, "same-UID inspection became unreadable");
+}
+
+// M4 WP8: these are enumerated and executed by the existing uid executable in CI's root step.
+#[cfg(target_os = "linux")]
+mod m4_wp8 {
+    use super::common;
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    use thala_daemon::config::{DaemonConfig, DeploymentKind};
+    use thala_domain::agent::{DiscoveryRecord, HarnessKind, LoginState, SkillSupport};
+    use thala_domain::job::{JobIsolation, JobRef, TerminalRecord, UidPoolKind};
+    use thala_store::connection::StoreConnectionReceipt;
+
+    #[test]
+    #[ignore = "requires root and CI UID pools; production wrapper with job-private TMPDIR"]
+    fn s11_6_core_measurement_cannot_inherit_job_private_tmpdir() {
+        super::check_wrapper_measurement_tmpdir(true);
+    }
+
+    fn mode(path: &Path, value: u32) {
+        fs::set_permissions(path, fs::Permissions::from_mode(value)).unwrap();
+    }
+
+    fn object_layout(path: &Path) {
+        let metadata = fs::symlink_metadata(path).unwrap();
+        thala_daemon::platform::unix::set_owner(path, common::TEST_CORE_UID, common::TEST_CORE_GID)
+            .unwrap();
+        mode(path, if metadata.is_dir() { 0o755 } else { 0o444 });
+        if metadata.is_dir() {
+            for entry in fs::read_dir(path).unwrap() {
+                object_layout(&entry.unwrap().path());
+            }
+        }
+    }
+
+    fn setup() -> (common::TestRuntime, DaemonConfig, StoreConnectionReceipt) {
+        assert!(
+            thala_daemon::platform::unix::is_root(),
+            "run through CI root-mode step"
+        );
+        let runtime = common::TestRuntime::new_root_mode().unwrap();
+        let mut config = common::daemon_config(&runtime).unwrap();
+        config.deployment = DeploymentKind::Container;
+        config.same_uid_execution_enabled = false;
+        config.straggler_grace_secs = 0;
+        // These fixtures report skill usage through the shipped harness protocol.
+        for table in &mut config.harness_tables {
+            table.skill_support = SkillSupport::MaterializedDirectory;
+            table.skill_usage_reporting = true;
+        }
+        config
+            .inherited_env
+            .insert("PATH".into(), "/usr/local/bin:/usr/bin:/bin".into());
+        config.paths.attempt_objects_root = runtime
+            .root
+            .path()
+            .join("attempt-objects")
+            .display()
+            .to_string();
+        config.paths.candidate_test_root = runtime
+            .root
+            .path()
+            .join("candidate-test")
+            .display()
+            .to_string();
+        config.paths.job_tmp_root = runtime.root.path().join("job-tmp").display().to_string();
+        config.paths.import_quarantine_root =
+            runtime.root.path().join("quarantine").display().to_string();
+        config.paths.credential_cache_dir =
+            runtime.root.path().join("cred-cache").display().to_string();
+        config.paths.credential_source_dir = runtime
+            .root
+            .path()
+            .join("cred-source")
+            .display()
+            .to_string();
+        config.paths.release_root = runtime.root.path().join("releases").display().to_string();
+        config.paths.release_probe_root = runtime
+            .root
+            .path()
+            .join("release-probe")
+            .display()
+            .to_string();
+        config.uid_pools = BTreeMap::from([
+            (UidPoolKind::Planner, vec![(24000, 24000), (24001, 24001)]),
+            (UidPoolKind::Builder, vec![(24100, 24100), (24101, 24101)]),
+            (UidPoolKind::Reviewer, vec![(24200, 24200), (24201, 24201)]),
+            (
+                UidPoolKind::CandidateTest,
+                vec![(24300, 24300), (24301, 24301)],
+            ),
+        ]);
+        for directory in [
+            &config.paths.runtime_root,
+            &config.paths.worktree_root,
+            &config.paths.isolation_root,
+            &config.paths.job_home_root,
+            &config.paths.skill_mount_root,
+            &config.paths.skill_cache_root,
+            &config.paths.attempt_objects_root,
+            &config.paths.job_tmp_root,
+            &config.paths.candidate_test_root,
+        ] {
+            fs::create_dir_all(directory).unwrap();
+            thala_daemon::platform::unix::set_owner(Path::new(directory), 0, 0).unwrap();
+            mode(Path::new(directory), 0o755);
+        }
+        mode(&runtime.fake_harness_dir, 0o755);
+        // Match container bootstrap: Core must create its private per-attempt quarantine
+        // inside an already Core-owned root, not inside the root-owned fixture directory.
+        let quarantine = Path::new(&config.paths.import_quarantine_root);
+        fs::create_dir_all(quarantine).unwrap();
+        thala_daemon::platform::unix::set_owner(
+            quarantine,
+            common::TEST_CORE_UID,
+            common::TEST_CORE_GID,
+        )
+        .unwrap();
+        mode(quarantine, 0o700);
+        object_layout(&runtime.repo_dir.join(".git/objects"));
+        mode(&runtime.repo_dir.join(".git/HEAD"), 0o644);
+        // WP2 requires Core to create/migrate the DB before root can open its maintenance lock.
+        thala_daemon::platform::unix::run_as_uid(
+            common::TEST_CORE_UID,
+            common::TEST_CORE_GID,
+            || {
+                let _connection =
+                    thala_store::connection::open_path(Path::new(&config.paths.state_db))
+                        .map_err(std::io::Error::other)?;
+                Ok(())
+            },
+        )
+        .unwrap();
+        let connection = common::launch::open_test_store(&runtime).unwrap();
+        for suffix in ["", "-wal", "-shm", ".maint"] {
+            let path = std::path::PathBuf::from(format!("{}{suffix}", config.paths.state_db));
+            if path.exists() {
+                thala_daemon::platform::unix::set_owner(
+                    &path,
+                    common::TEST_CORE_UID,
+                    common::TEST_CORE_GID,
+                )
+                .unwrap();
+            }
+        }
+        (runtime, config, connection)
+    }
+
+    fn seed(connection: &rusqlite::Connection, attempt: u32, uid: u32, pool: &str) -> JobRef {
+        connection.execute_batch("INSERT OR IGNORE INTO specs(spec_id,version,content_json,content_digest,created_seq)
+            VALUES('wp8-spec',1,'{}','spec',1);
+            INSERT OR IGNORE INTO workflows(workflow_identity,kind,version,definition_json)
+            VALUES('wp8-workflow','classify_children',1,'{}');
+            INSERT OR IGNORE INTO claims(claim_id,root_claim_id,repo,target_branch,spec_id,spec_version,
+                workflow_identity,authorization_version,created_seq)
+            VALUES('wp8','wp8','org/repo','main','wp8-spec',1,'wp8-workflow',1,2);").unwrap();
+        connection.execute("INSERT INTO jobs(job_id,attempt,claim_id,stage_id,persona,agent_harness,agent_model,
+            shell,stage_contract_digest,input_manifest_digest,input_manifest_json,skill_list_digest,
+            reservation_id,generation,state,is_current,terminal_collected,created_seq,runtime_instance_id)
+            VALUES('wp8',?1,'wp8','build','builder','codex','model','bash','stage','input','{}','skills',?2,
+                0,'terminal',0,1,3,'wp8-runtime')", rusqlite::params![attempt, format!("reservation-{attempt}")]).unwrap();
+        connection
+            .execute(
+                "INSERT INTO uid_leases(lease_id,pool,uid,gid,job_id,attempt,leased_seq)
+            VALUES(?1,?2,?3,?3,'wp8',?4,4)",
+                rusqlite::params![format!("wp8:{attempt}"), pool, uid, attempt],
+            )
+            .unwrap();
+        connection.execute("INSERT INTO process_tree_exits(job_id,attempt,runtime_instance_id,origin,reason,observed_seq)
+            VALUES('wp8',?1,'wp8-runtime','daemon','tree_exited',5)", [attempt]).unwrap();
+        JobRef {
+            job: "wp8".into(),
+            attempt,
+        }
+    }
+
+    fn run_as(uid: u32, operation: impl FnOnce() -> std::io::Result<bool>) -> bool {
+        thala_daemon::platform::unix::run_as_uid(uid, uid, operation).unwrap()
+    }
+
+    fn ready_gate(
+        runtime: &common::TestRuntime,
+        connection: &rusqlite::Connection,
+        command: &str,
+        required: &str,
+        expected_build: Option<thala_domain::ids::BuildId>,
+    ) -> thala_domain::job::Job {
+        use thala_domain::plan::{GatePin, StageOutput};
+        let mut facts = thala_testkit::builders::ClaimFactsBuilder::new("wp8-gate").build();
+        let model = facts
+            .authorization
+            .allowed_agent_models
+            .iter()
+            .find(|model| model.harness == "codex")
+            .unwrap()
+            .model
+            .clone();
+        let discovery = DiscoveryRecord {
+            harness: HarnessKind::Codex,
+            cli_present: true,
+            version: Some("fake".into()),
+            available_models: vec![model],
+            login: LoginState::LoggedIn,
+            quota_readable: false,
+            skill_support: SkillSupport::MaterializedDirectory,
+            signals: Default::default(),
+            observed_unix: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+            login_failure_valid_until_unix: None,
+        };
+        let git = thala_git::cli::GitCli::open(&runtime.repo_dir).unwrap();
+        let head = git.head_commit(&runtime.repo_dir).unwrap().unwrap();
+        let scratch = thala_store::connection::open_in_memory().unwrap();
+        let mut job = common::launch::install_ready_builder_fixture(
+            &scratch,
+            &mut facts,
+            head.clone(),
+            discovery,
+            None,
+        )
+        .unwrap();
+        let gate: thala_domain::gate::Gate = serde_json::from_value(serde_json::json!({
+            "id":"wp8-gate", "revision":1, "how_to_execute":command,
+            "required_environment":required, "evidence_surfaces":["work_diff"] }))
+        .unwrap();
+        let plan = facts.plan.as_mut().unwrap();
+        let stage = plan
+            .stages
+            .iter_mut()
+            .find(|stage| stage.id == job.stage)
+            .unwrap();
+        stage.outputs = vec![StageOutput::Evidence {
+            gate: gate.id.clone(),
+        }];
+        job.stage_contract_digest = stage.contract_digest();
+        job.agent_model = thala_domain::authorization::AgentModel::local_gate();
+        job.input.expected_build = expected_build.or_else(|| {
+            required.contains("runner=").then(|| {
+                thala_domain::ids::BuildId::of_integration_tree(
+                    &git.head_tree(&runtime.repo_dir).unwrap().unwrap(),
+                )
+            })
+        });
+        facts
+            .jobs
+            .iter_mut()
+            .find(|stored| stored.r#ref == job.r#ref)
+            .map(|stored| *stored = job.clone())
+            .unwrap();
+        plan.gate_pins.push(GatePin {
+            gate: gate.id.clone(),
+            revision: gate.revision,
+        });
+        facts.gate_sources.insert(gate.identity(), head);
+        facts.gates.push(gate);
+        thala_testkit::builders::write_claim_facts_fixture(connection, &facts).unwrap();
+        job
+    }
+
+    #[test]
+    #[ignore = "requires root, CI UID pools, and Unix sockets"]
+    fn s17d_1_candidate_daemon_uses_isolated_state_and_socket() {
+        let (runtime, mut config, connection) = setup();
+        fs::create_dir_all(runtime.repo_dir.join("fixture_pkg")).unwrap();
+        fs::write(
+            runtime.repo_dir.join("fixture_pkg/__init__.py"),
+            "VALUE=17\n",
+        )
+        .unwrap();
+        fs::create_dir_all(runtime.repo_dir.join("bin")).unwrap();
+        for (name, source) in [
+            ("thala-daemon", env!("CARGO_BIN_EXE_thala-daemon")),
+            ("thala-core", env!("CARGO_BIN_EXE_thala-core")),
+        ] {
+            let target = runtime.repo_dir.join("bin").join(name);
+            fs::copy(source, &target).unwrap();
+            mode(&target, 0o755);
+        }
+        for (kind, name) in [
+            (HarnessKind::Codex, "codex"),
+            (HarnessKind::Claude, "claude"),
+            (HarnessKind::Pi, "pi"),
+            (HarnessKind::Agy, "agy"),
+        ] {
+            let target = runtime.repo_dir.join("bin").join(name);
+            fs::copy(&runtime.harness_executables[&kind], &target).unwrap();
+            mode(&target, 0o755);
+        }
+        fs::write(runtime.repo_dir.join("check.py"), r#"import fixture_pkg,json,os,pathlib,subprocess,time
+assert fixture_pkg.VALUE == 17
+state=pathlib.Path(os.environ['HOME']).parent/'state'
+config=json.loads(pathlib.Path('candidate-template.json').read_text())
+for name in config['paths']:
+    config['paths'][name]=str(state/name)
+config['paths']['state_dir']=str(state)
+config['paths']['state_db']=str(state/'candidate.sqlite')
+config['paths']['monitor_endpoint']=str(state/'monitor.sock')
+config['repo_dir']=str(pathlib.Path.cwd())
+config['harness_executables']={name:str(pathlib.Path('bin',name).resolve()) for name in ['codex','claude','pi','agy']}
+config['inherited_env']={'PATH':'/usr/bin:/bin','LANG':'C.UTF-8'}
+config['deployment']='local'
+config['core_uid']=None
+config['persona_uids']={}
+config['same_uid_execution_enabled']=True
+config['discovery_uid']=None
+path=state/'candidate.json'
+path.write_text(json.dumps(config))
+log=open(state/'candidate.log','wb')
+env=dict(os.environ)
+for name in ['codex','claude','pi','agy']:env['THALA_'+name.upper()+'_BIN']=str(pathlib.Path('bin',name).resolve())
+p=subprocess.Popen([str(pathlib.Path('bin/thala-daemon').resolve()),'--config',str(path)],stdout=log,stderr=log,env=env)
+try:
+    deadline=time.monotonic()+20
+    while not (state/'monitor.sock').exists():
+        assert p.poll() is None,(state/'candidate.log').read_text()
+        assert time.monotonic()<deadline,(state/'candidate.log').read_text()
+        time.sleep(.02)
+    import socket
+    s=socket.socket(socket.AF_UNIX)
+    s.connect(str(state/'monitor.sock'))
+    s.close()
+    assert (state/'candidate.sqlite').exists()
+    (state/'verified').write_text('private daemon ready')
+finally:
+    p.terminate()
+    try:p.wait(timeout=10)
+    except subprocess.TimeoutExpired:p.kill();p.wait()
+"#).unwrap();
+        fs::write(
+            runtime.repo_dir.join("candidate-template.json"),
+            serde_json::to_vec(&config).unwrap(),
+        )
+        .unwrap();
+        runtime.git_fixture(&["add", "."]).unwrap();
+        runtime
+            .git_fixture(&["commit", "-q", "-m", "candidate daemon probe"])
+            .unwrap();
+        object_layout(&runtime.repo_dir.join(".git/objects"));
+        let job = ready_gate(
+            &runtime,
+            &connection,
+            "check.py",
+            "runner=worktree-exec\npackage=fixture_pkg",
+            None,
+        );
+        let before: (i64, i64) = connection
+            .query_row(
+                "SELECT (SELECT count(*) FROM jobs),(SELECT count(*) FROM claims)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        config.gate_timeout_secs = 60;
+        let mut wrappers = Vec::new();
+        let mut doctor = Vec::new();
+        thala_daemon::launch::launch_ready_jobs(
+            &config,
+            &connection,
+            "wp8-runtime",
+            Some(JobIsolation::UidSeparated),
+            &BTreeMap::new(),
+            &mut doctor,
+            &mut wrappers,
+            &common::launch::TestProcessTree::new(),
+        )
+        .unwrap();
+        assert_eq!(wrappers.len(), 1, "{doctor:?}");
+        for child in wrappers {
+            common::wait_for_child(child, Duration::from_secs(60)).unwrap();
+        }
+        let directory = Path::new(&config.paths.runtime_root)
+            .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+        let terminal: TerminalRecord =
+            thala_daemon::envelope_io::read_json(directory.join("terminal.json")).unwrap();
+        assert_eq!(
+            terminal.exit_code,
+            Some(0),
+            "{}",
+            common::wp7::runtime_directory_diagnostic(&directory)
+        );
+        let private = Path::new(&config.paths.candidate_test_root)
+            .join(format!("{}@{}/state", job.r#ref.job, job.r#ref.attempt));
+        assert!(private.join("verified").is_file());
+        assert!(private.join("candidate.sqlite").is_file());
+        assert_eq!(fs::metadata(&private).unwrap().uid(), 24300);
+        let after: (i64, i64) = connection
+            .query_row(
+                "SELECT (SELECT count(*) FROM jobs),(SELECT count(*) FROM claims)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(before, after);
+        assert!(
+            thala_store::facts::load_credential_grants(&connection, Some(&job.r#ref))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    #[ignore = "requires root and CI UID pools; image run uses the shipped rustup proxies"]
+    fn s11_6_container_job_environment_builds_with_image_toolchain() {
+        let (runtime, mut config, connection) = setup();
+        fs::create_dir_all(runtime.repo_dir.join("src")).unwrap();
+        fs::write(
+            runtime.repo_dir.join("Cargo.toml"),
+            "[package]\nname=\"wp8-candidate\"\nversion=\"0.1.0\"\nedition=\"2021\"\n[workspace]\n",
+        )
+        .unwrap();
+        fs::write(
+            runtime.repo_dir.join("src/lib.rs"),
+            "#[test] fn candidate_runs() { assert_eq!(2+2,4); }\n",
+        )
+        .unwrap();
+        runtime.git_fixture(&["add", "."]).unwrap();
+        runtime
+            .git_fixture(&["commit", "-q", "-m", "candidate toolchain probe"])
+            .unwrap();
+        object_layout(&runtime.repo_dir.join(".git/objects"));
+        let required = if Path::new("/opt/rust/rustup").is_dir() {
+            config
+                .toolchain_executables
+                .insert("cargo".into(), "/opt/rust/cargo/bin/cargo".into());
+            config
+                .inherited_env
+                .insert("PATH".into(), "/opt/rust/cargo/bin:/usr/bin:/bin".into());
+            "runner=cargo-test".to_owned()
+        } else {
+            // Host CI has no image at /opt. Its direct compiler still checks the formal
+            // job environment; the container run above additionally exercises rustup's lookup.
+            let (cargo, rustc) = common::direct_rust_toolchain().unwrap();
+            config
+                .toolchain_executables
+                .insert("cargo".into(), cargo.display().to_string());
+            format!("runner=cargo-test\nRUSTC={}", rustc.display())
+        };
+        let job = ready_gate(
+            &runtime,
+            &connection,
+            "cargo test --offline --lib",
+            &required,
+            None,
+        );
+        let mut wrappers = Vec::new();
+        let mut doctor = Vec::new();
+        thala_daemon::launch::launch_ready_jobs(
+            &config,
+            &connection,
+            "wp8-runtime",
+            Some(JobIsolation::UidSeparated),
+            &BTreeMap::new(),
+            &mut doctor,
+            &mut wrappers,
+            &common::launch::TestProcessTree::new(),
+        )
+        .unwrap();
+        assert_eq!(wrappers.len(), 1, "{doctor:?}");
+        for child in wrappers {
+            common::wait_for_child(child, Duration::from_secs(120)).unwrap();
+        }
+        let directory = Path::new(&config.paths.runtime_root)
+            .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+        let launch: thala_domain::job::LaunchRecord =
+            thala_daemon::envelope_io::read_json(directory.join("launch.json")).unwrap();
+        assert!(launch.checkout_baseline_digest.is_some());
+        for name in ["launch.json", "daemon-config.json", "baseline.json"] {
+            let metadata = fs::metadata(directory.join(name)).unwrap();
+            assert_eq!(metadata.uid(), 0, "{name} must remain root-owned");
+            assert_eq!(metadata.gid(), common::TEST_CORE_GID, "{name}");
+            assert_eq!(metadata.mode() & 0o777, 0o640, "{name}");
+        }
+        assert_eq!(launch.env["RUSTUP_HOME"], "/opt/rust/rustup");
+        assert_eq!(
+            launch.env["CARGO_HOME"],
+            format!("{}/.cargo", launch.job_home)
+        );
+        let terminal: TerminalRecord =
+            thala_daemon::envelope_io::read_json(directory.join("terminal.json")).unwrap();
+        assert_eq!(
+            terminal.exit_code,
+            Some(0),
+            "{}",
+            common::wp7::runtime_directory_diagnostic(&directory)
+        );
+        assert!(fs::read_to_string(directory.join("stdout.log"))
+            .unwrap()
+            .contains("candidate_runs"));
+    }
+
+    #[test]
+    #[ignore = "requires root and CI UID pools"]
+    fn c4_1302_container_build_id_mismatch_is_test_target_mismatch() {
+        let (runtime, mut config, connection) = setup();
+        let installed = runtime.root.path().join("installed");
+        fs::create_dir(&installed).unwrap();
+        mode(&installed, 0o755);
+        fs::copy(env!("CARGO_BIN_EXE_thala"), installed.join("thala")).unwrap();
+        mode(&installed.join("thala"), 0o755);
+        fs::create_dir_all(runtime.repo_dir.join("bin")).unwrap();
+        fs::copy(
+            env!("CARGO_BIN_EXE_thala"),
+            runtime.repo_dir.join("bin/thala"),
+        )
+        .unwrap();
+        mode(&runtime.repo_dir.join("bin/thala"), 0o755);
+        runtime.git_fixture(&["add", "."]).unwrap();
+        runtime
+            .git_fixture(&[
+                "commit",
+                "-q",
+                "-m",
+                "candidate CLI alongside installed CLI",
+            ])
+            .unwrap();
+        object_layout(&runtime.repo_dir.join(".git/objects"));
+        let candidate_bin =
+            Path::new(&config.paths.worktree_root).join("wp8-gate/job-launch-e2e/1/bin");
+        config.inherited_env.insert(
+            "PATH".into(),
+            format!(
+                "{}:{}:/usr/bin:/bin",
+                installed.display(),
+                candidate_bin.display()
+            ),
+        );
+        let expected =
+            thala_domain::ids::BuildId(thala_domain::digest::Digest::of(&"candidate-tree"));
+        let job = ready_gate(
+            &runtime,
+            &connection,
+            "command -v thala > \"$HOME/resolved-thala\"; thala --help >/dev/null; printf ran > \"$HOME/installed-ran\"",
+            "",
+            Some(expected),
+        );
+        let mut wrappers = Vec::new();
+        let mut doctor = Vec::new();
+        thala_daemon::launch::launch_ready_jobs(
+            &config,
+            &connection,
+            "wp8-runtime",
+            Some(JobIsolation::UidSeparated),
+            &BTreeMap::new(),
+            &mut doctor,
+            &mut wrappers,
+            &common::launch::TestProcessTree::new(),
+        )
+        .unwrap();
+        assert_eq!(wrappers.len(), 1, "{doctor:?}");
+        for child in wrappers {
+            common::wait_for_child(child, Duration::from_secs(20)).unwrap();
+        }
+        let directory = Path::new(&config.paths.runtime_root)
+            .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+        let launch: thala_domain::job::LaunchRecord =
+            thala_daemon::envelope_io::read_json(directory.join("launch.json")).unwrap();
+        let runtime_record: thala_domain::job::RuntimeRecord =
+            thala_daemon::envelope_io::read_json(directory.join("runtime.json")).unwrap();
+        let terminal: TerminalRecord =
+            thala_daemon::envelope_io::read_json(directory.join("terminal.json")).unwrap();
+        assert_eq!(
+            terminal.exit_code,
+            Some(0),
+            "{}",
+            common::wp7::runtime_directory_diagnostic(&directory)
+        );
+        assert!(Path::new(&launch.job_home).join("installed-ran").is_file());
+        assert_eq!(
+            fs::read_to_string(Path::new(&launch.job_home).join("resolved-thala"))
+                .unwrap()
+                .trim(),
+            installed.join("thala").to_str().unwrap()
+        );
+        assert!(candidate_bin.join("thala").is_file());
+        let result = thala_domain::agent::job_result_from_terminal(
+            &launch,
+            &runtime_record,
+            Some(&terminal),
+            None,
+            &job.input.required_skill_digests,
+            true,
+            &[],
+            &launch.worktrees_before,
+            thala_domain::ids::Seq(0),
+        );
+        assert!(result.binding.actual_build.is_none());
+        assert!(
+            matches!(thala_domain::agent::harvest_acceptance(&job,&result),thala_domain::job::ResultAcceptance::HistoryOnly(ref mismatches) if mismatches.contains(&thala_domain::job::BindingMismatch::BuildId))
+        );
+    }
+
+    #[test]
+    #[ignore = "requires root and CI UID pools"]
+    fn s11_6_two_builder_attempts_get_distinct_uids_and_cannot_read_each_other() {
+        let (_runtime, config, connection) = setup();
+        let first = seed(&connection, 1, 24100, "builder");
+        let second = seed(&connection, 2, 24101, "builder");
+        for job in [&first, &second] {
+            let home = Path::new(&config.paths.job_home_root).join(format!("wp8@{}", job.attempt));
+            fs::create_dir_all(&home).unwrap();
+            thala_daemon::uid_lease::lease_apply(&connection, &config, job).unwrap();
+            mode(&home, 0o700);
+            fs::write(home.join("canary"), b"private").unwrap();
+        }
+        for (uid, other) in [(24100, 2), (24101, 1)] {
+            for base in [&config.paths.job_home_root, &config.paths.job_tmp_root] {
+                let target = Path::new(base).join(format!("wp8@{other}"));
+                assert!(run_as(uid, || Ok(fs::read_dir(target).unwrap_err().kind()
+                    == std::io::ErrorKind::PermissionDenied)));
+            }
+        }
+        let leases = thala_store::facts::load_uid_leases(&connection, false).unwrap();
+        assert_ne!(leases[0].uid, leases[1].uid);
+    }
+
+    #[test]
+    #[ignore = "requires root and CI UID pools"]
+    fn s11_6_lease_process_groups_exclude_core_and_shared_groups() {
+        let (_runtime, config, connection) = setup();
+        for (attempt, uid, pool) in [
+            (1, 24000, "planner"),
+            (2, 24100, "builder"),
+            (3, 24200, "reviewer"),
+            (4, 24300, "candidate_test"),
+        ] {
+            let job = seed(&connection, attempt, uid, pool);
+            thala_daemon::uid_lease::lease_apply(&connection, &config, &job).unwrap();
+            assert!(run_as(uid, || {
+                let status = fs::read_to_string("/proc/self/status")?;
+                let groups = status
+                    .lines()
+                    .find(|line| line.starts_with("Groups:"))
+                    .unwrap();
+                let gid = status
+                    .lines()
+                    .find(|line| line.starts_with("Gid:"))
+                    .unwrap();
+                Ok(groups.split_whitespace().count() == 1
+                    && gid
+                        .split_whitespace()
+                        .skip(1)
+                        .all(|value| value == uid.to_string()))
+            }));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires root and CI UID pools"]
+    fn s11_6_uid_release_requires_no_residual_files_in_shared_writable_dirs() {
+        let (_runtime, config, connection) = setup();
+        let job = seed(&connection, 1, 24100, "builder");
+        thala_daemon::uid_lease::lease_apply(&connection, &config, &job).unwrap();
+        let unique = format!("wp8-{}", std::process::id());
+        let leftovers = [
+            Path::new("/tmp").join(&unique),
+            Path::new("/dev/shm").join(&unique),
+        ];
+        for path in &leftovers {
+            assert!(run_as(24100, || {
+                fs::write(path, b"residual")?;
+                Ok(true)
+            }));
+        }
+        let socket_path = Path::new("/tmp").join(format!("{unique}.sock"));
+        assert!(run_as(24100, || {
+            let _socket = std::os::unix::net::UnixListener::bind(&socket_path)?;
+            Ok(true)
+        }));
+        let mq_name = format!("/{unique}");
+        let mut ipc = Command::new("python3");
+        ipc.env_clear().args([
+            "-c",
+            r#"
+import ctypes, os, sys
+lib = ctypes.CDLL(None, use_errno=True)
+name = sys.argv[1].encode()
+mq = lib.mq_open(name, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600, None)
+assert mq >= 0, ctypes.get_errno()
+lib.mq_close(mq)
+shm = lib.shmget(0, 4096, 0o1000 | 0o644)
+if shm < 0:
+    lib.mq_unlink(name)
+    raise OSError(ctypes.get_errno(), 'shmget')
+lib.shmat.restype = ctypes.c_void_p
+address = lib.shmat(shm, None, 0)
+assert address != ctypes.c_void_p(-1).value, ctypes.get_errno()
+ctypes.memmove(address, b'prior-attempt-canary', 20)
+lib.shmdt(ctypes.c_void_p(address))
+print(shm)
+"#,
+            &mq_name,
+        ]);
+        thala_daemon::platform::unix::apply_container_job_credentials(&mut ipc, 24100, 24100);
+        let output = ipc.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let shmid = String::from_utf8(output.stdout)
+            .unwrap()
+            .trim()
+            .parse::<i32>()
+            .unwrap();
+        let result = thala_daemon::uid_lease::tick(&connection, &config);
+        let files_removed = leftovers.iter().all(|path| !path.exists()) && !socket_path.exists();
+        let mq_removed = !Path::new("/dev/mqueue").join(&unique).exists();
+        let table = fs::read_to_string("/proc/sysvipc/shm").unwrap();
+        let shm_removed = !table
+            .lines()
+            .skip(1)
+            .any(|line| line.split_whitespace().nth(1) == Some(shmid.to_string().as_str()));
+        // Clean the isolated test UID's IPC even if a broken reaper made this assertion fail.
+        let mut cleanup = Command::new("python3");
+        cleanup.env_clear().args(["-c", "import ctypes,sys; l=ctypes.CDLL(None); l.mq_unlink(sys.argv[1].encode()); l.shmctl(int(sys.argv[2]),0,None)", &mq_name, &shmid.to_string()]);
+        thala_daemon::platform::unix::apply_container_job_credentials(&mut cleanup, 24100, 24100);
+        assert!(cleanup.status().unwrap().success());
+        result.unwrap();
+        assert!(files_removed, "file or AF_UNIX residue survived release");
+        assert!(mq_removed, "POSIX mq survived release");
+        assert!(shm_removed, "SysV shm survived release");
+        assert!(thala_store::facts::load_uid_leases(&connection, false)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires root and CI UID pools"]
+    fn s11_6_reused_uid_cannot_access_prior_tmpdir_or_candidate_state() {
+        let (_runtime, config, connection) = setup();
+        let first = seed(&connection, 1, 24300, "candidate_test");
+        thala_daemon::uid_lease::lease_apply(&connection, &config, &first).unwrap();
+        let candidate = Path::new(&config.paths.candidate_test_root).join("wp8@1");
+        for child in ["home", "tmp", "state"] {
+            fs::write(candidate.join(child).join("canary"), b"previous attempt").unwrap();
+        }
+        assert!(run_as(24300, || {
+            rusqlite::Connection::open(candidate.join("state/candidate.db"))
+                .map_err(std::io::Error::other)?
+                .execute_batch("CREATE TABLE canary(value TEXT); INSERT INTO canary VALUES ('previous attempt');")
+                .map_err(std::io::Error::other)?;
+            let _socket =
+                std::os::unix::net::UnixListener::bind(candidate.join("state/monitor.sock"))?;
+            Ok(true)
+        }));
+        thala_daemon::uid_lease::tick(&connection, &config).unwrap();
+        assert!(!candidate.exists());
+        let second = seed(&connection, 2, 24300, "candidate_test");
+        thala_daemon::uid_lease::lease_apply(&connection, &config, &second).unwrap();
+        assert!(run_as(24300, || Ok(fs::read(
+            candidate.join("state/canary")
+        )
+        .unwrap_err()
+        .kind()
+            == std::io::ErrorKind::NotFound)));
+        for old in [
+            candidate.join("state/candidate.db"),
+            candidate.join("state/monitor.sock"),
+        ] {
+            assert!(run_as(24300, || Ok(fs::symlink_metadata(old)
+                .unwrap_err()
+                .kind()
+                == std::io::ErrorKind::NotFound)));
+        }
+        let builder = seed(&connection, 3, 24100, "builder");
+        thala_daemon::uid_lease::lease_apply(&connection, &config, &builder).unwrap();
+        let tmp = Path::new(&config.paths.job_tmp_root).join("wp8@3");
+        assert!(run_as(24100, || {
+            fs::write(tmp.join("canary"), b"builder tmp")?;
+            Ok(true)
+        }));
+        thala_daemon::uid_lease::tick(&connection, &config).unwrap();
+        let next = seed(&connection, 4, 24100, "builder");
+        thala_daemon::uid_lease::lease_apply(&connection, &config, &next).unwrap();
+        assert!(run_as(24100, || Ok(fs::read(tmp.join("canary"))
+            .unwrap_err()
+            .kind()
+            == std::io::ErrorKind::NotFound)));
+    }
+
+    #[test]
+    #[ignore = "requires root and CI UID pools"]
+    fn s17d_1_candidate_test_cannot_read_state_db() {
+        let (_runtime, config, _connection) = setup();
+        let database = Path::new(&config.paths.state_db);
+        assert!(run_as(24300, || Ok(fs::File::open(database)
+            .unwrap_err()
+            .kind()
+            == std::io::ErrorKind::PermissionDenied)));
+    }
+
+    #[test]
+    #[ignore = "requires root, CI UID pools, and Unix sockets"]
+    fn s17d_1_candidate_test_cannot_connect_monitor_socket() {
+        let (_runtime, config, _connection) = setup();
+        let socket = Path::new(&config.paths.state_dir).join("wp8-monitor.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        assert!(run_as(24300, || Ok(
+            std::os::unix::net::UnixStream::connect(socket)
+                .unwrap_err()
+                .kind()
+                == std::io::ErrorKind::PermissionDenied
+        )));
+    }
+
+    #[test]
+    #[ignore = "requires root and CI UID pools"]
+    fn s17d_1_candidate_test_cannot_modify_releases_current() {
+        let (_runtime, config, _connection) = setup();
+        let release = Path::new(&config.paths.release_root);
+        fs::create_dir_all(release.join("build-test")).unwrap();
+        mode(release, 0o755);
+        mode(&release.join("build-test"), 0o555);
+        std::os::unix::fs::symlink("build-test", release.join("current")).unwrap();
+        assert!(run_as(24300, || Ok(fs::remove_file(
+            release.join("current")
+        )
+        .unwrap_err()
+        .kind()
+            == std::io::ErrorKind::PermissionDenied
+            && fs::write(release.join("build-test/injected"), b"x")
+                .unwrap_err()
+                .kind()
+                == std::io::ErrorKind::PermissionDenied)));
+    }
+
+    #[test]
+    #[ignore = "requires root and CI UID pools"]
+    fn s11_6_container_mode_refuses_same_uid_fallback_with_reason() {
+        let (runtime, config, _connection) = setup();
+        let admin = runtime.repo_dir.join(".git/worktrees");
+        if admin.exists() {
+            fs::remove_dir_all(&admin).unwrap();
+        }
+        for _ in 0..2 {
+            thala_daemon::layout::ensure_missing(&config).unwrap();
+            assert_eq!(fs::metadata(&admin).unwrap().uid(), common::TEST_CORE_UID);
+        }
+        mode(&runtime.repo_dir.join(".git/refs"), 0o775);
+        let error = thala_daemon::layout::ensure_missing(&config)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("refs") && error.contains("write"), "{error}");
+    }
+
+    fn core_scan_skill_list(config: &DaemonConfig, runtime: &common::TestRuntime) {
+        let skills = runtime.root.path().join("wp14c-skills");
+        fs::create_dir_all(&skills).unwrap();
+        mode(&skills, 0o755);
+        mode(runtime.root.path(), 0o755);
+        let cache = config.paths.skill_cache_root.clone();
+        let scanned = run_as(common::TEST_CORE_UID, || {
+            thala_daemon::skills::scan_skill_root(
+                &skills,
+                Path::new(&cache),
+                thala_domain::ids::Seq(1),
+            )
+            .map(|_| true)
+        });
+        assert!(scanned, "Core UID must be able to write the skill cache");
+    }
+
+    #[test]
+    #[ignore = "requires root and CI UID pools"]
+    fn wp14c_container_skill_cache_is_core_owned_and_core_can_scan() {
+        let (runtime, config, _connection) = setup();
+        let cache = Path::new(&config.paths.skill_cache_root);
+        if cache.exists() {
+            fs::remove_dir_all(cache).unwrap();
+        }
+        thala_daemon::layout::ensure_missing(&config).unwrap();
+        let metadata = fs::metadata(cache).unwrap();
+        assert_eq!(metadata.uid(), common::TEST_CORE_UID);
+        assert_eq!(metadata.permissions().mode() & 0o7777, 0o755);
+        core_scan_skill_list(&config, &runtime);
+    }
+
+    #[test]
+    #[ignore = "requires root and CI UID pools"]
+    fn wp14c_container_existing_root_owned_skill_cache_is_repaired() {
+        let (runtime, config, _connection) = setup();
+        let cache = Path::new(&config.paths.skill_cache_root);
+        fs::create_dir_all(cache).unwrap();
+        mode(cache, 0o755);
+        assert!(Command::new("chown")
+            .args(["0:0"])
+            .arg(cache)
+            .status()
+            .unwrap()
+            .success());
+        thala_daemon::layout::ensure_missing(&config).unwrap();
+        assert_eq!(fs::metadata(cache).unwrap().uid(), common::TEST_CORE_UID);
+        core_scan_skill_list(&config, &runtime);
+        // A symlinked cache is never followed or repaired.
+        let target = runtime.root.path().join("elsewhere");
+        fs::create_dir_all(&target).unwrap();
+        fs::remove_dir_all(cache).unwrap();
+        std::os::unix::fs::symlink(&target, cache).unwrap();
+        assert!(thala_daemon::layout::ensure_missing(&config).is_err());
+        assert_eq!(fs::metadata(&target).unwrap().uid(), 0);
+    }
+
+    #[test]
+    #[ignore = "requires root and CI UID pools"]
+    fn s11_6_uid_lease_not_reused_while_process_with_uid_alive() {
+        let (_runtime, mut config, connection) = setup();
+        let job = seed(&connection, 1, 24100, "builder");
+        thala_daemon::uid_lease::lease_apply(&connection, &config, &job).unwrap();
+        let mut command = Command::new("/usr/bin/setsid");
+        command
+            .args(["/bin/sleep", "60"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        thala_daemon::platform::unix::apply_container_job_credentials(&mut command, 24100, 24100);
+        let mut child = command.spawn().unwrap();
+        let mut unrelated_worker = Command::new("/bin/true").spawn().unwrap();
+        config.straggler_grace_secs = 60;
+        thala_daemon::uid_lease::tick(&connection, &config).unwrap();
+        assert!(!thala_daemon::uid_lease::processes_cleared(&connection, &job).unwrap());
+        assert_eq!(
+            thala_store::facts::load_uid_leases(&connection, false)
+                .unwrap()
+                .len(),
+            1
+        );
+        config.straggler_grace_secs = 0;
+        thala_daemon::uid_lease::tick(&connection, &config).unwrap();
+        assert!(
+            unrelated_worker.wait().unwrap().success(),
+            "UID reaper stole another worker's child"
+        );
+        // The test process plays the tini/init parent here; the dedicated UID reaper must not
+        // wait for another parent's child. A production orphan is adopted by tini instead.
+        let _ = child.wait();
+        thala_daemon::uid_lease::tick(&connection, &config).unwrap();
+        assert!(thala_store::facts::load_uid_leases(&connection, false)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires root and CI UID pools"]
+    fn s11_6_straggler_killed_by_uid_then_lease_released() {
+        s11_6_uid_lease_not_reused_while_process_with_uid_alive();
+    }
+
+    #[test]
+    #[ignore = "requires root, CI UID pools, process reaping, and Core"]
+    fn x2_wrapper_dead_without_terminal_setsid_straggler_reaped_before_collect() {
+        builder_roundtrip("wrapper-dead");
+    }
+
+    #[test]
+    #[ignore = "requires root, CI UID pools, process reaping, and Core"]
+    fn x2_uid_lease_process_scan_blocks_new_attempt_until_absent() {
+        builder_roundtrip("terminal-straggler");
+    }
+
+    #[test]
+    #[ignore = "requires root and CI UID pools"]
+    fn s11_6_parallel_preparation_home_rejects_running_persona_symlink_attack() {
+        builder_roundtrip("prep-attack");
+    }
+
+    #[test]
+    #[ignore = "requires root and CI UID pools"]
+    fn s17c_5_spawn_failure_revokes_grant_and_retry_rebuilds_home() {
+        builder_roundtrip("spawn-fail");
+    }
+
+    fn builder_claim_facts(
+        claim: &str,
+        head: &thala_domain::ids::CommitId,
+    ) -> thala_domain::facts::ClaimFacts {
+        let mut facts = thala_testkit::builders::ClaimFactsBuilder::new(claim).build();
+        facts
+            .gate_sources
+            .values_mut()
+            .for_each(|source| *source = head.clone());
+        facts
+    }
+
+    #[test]
+    fn x2_builder_roundtrip_adopted_plan_has_live_gate_sources() {
+        use thala_domain::gate::GateRecord;
+        use thala_domain::ids::Seq;
+        use thala_domain::ports::GitHistoryPort;
+        use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
+
+        let runtime = common::TestRuntime::new().unwrap();
+        let git = thala_git::cli::GitCli::open(&runtime.repo_dir).unwrap();
+        let head = git.head_commit(&runtime.repo_dir).unwrap().unwrap();
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let first = builder_claim_facts("wp8-builder", &head);
+        thala_testkit::builders::write_claim_facts_fixture(&connection, &first).unwrap();
+        // Both claims share the gate table. The first must remain valid while Core
+        // collects it, or it can enqueue a Planner before the next Builder launch.
+        for claim in ["wp8-builder", "wp8-next"] {
+            let mut facts = builder_claim_facts(claim, &head);
+            // Re-inserting an identical gate does not replace its immutable source.
+            // Checking only the next claim's in-memory head would hide stale T0 rows.
+            for gate in &facts.gates {
+                thala_store::write::insert_gate(
+                    &connection,
+                    &GateRecord {
+                        gate: gate.clone(),
+                        source_commit: facts.gate_sources[&gate.identity()].clone(),
+                        content_digest: thala_domain::digest::Digest::of(gate),
+                        created_seq: Seq(100),
+                    },
+                )
+                .unwrap();
+            }
+            facts.gate_sources = thala_store::facts::load_claim_facts(&connection, &first.claim.id)
+                .unwrap()
+                .gate_sources;
+            let SnapshotBody::SkillList(skills) = &facts.snapshots[&SnapshotKind::SkillList].body
+            else {
+                panic!("fixture skill list missing");
+            };
+            let result = thala_domain::plan::validate_plan_against_gates(
+                facts.plan.as_ref().unwrap(),
+                None,
+                &facts.gates,
+                &facts.gate_sources,
+                &|source| git.contains(&facts.claim.repo, &facts.claim.target_branch, source),
+                skills,
+                &facts.spec,
+                &facts.workflow,
+            );
+            assert!(result.is_ok(), "{claim}: {result:?}");
+        }
+    }
+
+    fn builder_roundtrip(
+        case: &str,
+    ) -> (
+        common::TestRuntime,
+        DaemonConfig,
+        StoreConnectionReceipt,
+        thala_domain::ids::CommitId,
+    ) {
+        use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
+        let (runtime, mut config, connection) = setup();
+        let git = thala_git::cli::GitCli::open(&runtime.repo_dir).unwrap();
+        let head = git.head_commit(&runtime.repo_dir).unwrap().unwrap();
+        let mut facts = builder_claim_facts("wp8-builder", &head);
+        let model = facts
+            .authorization
+            .allowed_agent_models
+            .iter()
+            .find(|model| model.harness == "codex")
+            .unwrap()
+            .model
+            .clone();
+        let mutation = match case {
+            "corrupt" => {
+                r#"; object=$(git rev-parse HEAD:first.txt); prefix=$(printf %.2s "$object"); suffix=${object#??}; chmod u+w "$GIT_OBJECT_DIRECTORY/$prefix/$suffix"; printf malformed > "$GIT_OBJECT_DIRECTORY/$prefix/$suffix""#
+            }
+            "preplant" => {
+                r#"; object=$(git rev-parse HEAD:README.md); prefix=$(printf %.2s "$object"); suffix=${object#??}; mkdir -p "$GIT_OBJECT_DIRECTORY/$prefix"; printf malformed > "$GIT_OBJECT_DIRECTORY/$prefix/$suffix""#
+            }
+            "dangling" => {
+                r#"; object=$(git rev-parse HEAD:first.txt); prefix=$(printf %.2s "$object"); suffix=${object#??}; rm "$GIT_OBJECT_DIRECTORY/$prefix/$suffix""#
+            }
+            "repack" => repack_attempt_command(),
+            "valid" | "wrapper-dead" | "terminal-straggler" | "spawn-fail" | "prep-attack" => "",
+            _ => panic!("unknown WP8 case"),
+        };
+        let action = format!("alias.wp8=!cat /proc/self/status > \"$HOME/status.txt\"; printf first > first.txt; printf second > second.txt; git add first.txt second.txt && git commit -q -m wp8{mutation}");
+        let scenario = runtime
+            .write_scenario(&serde_json::json!({
+                "paid_call":false,"model":model,"skill_usage_reported":true,"codex_thread_id":"wp8-builder-thread",
+                "git_actions":[["-c",action,"wp8"]],
+                "spawn_descendant_secs": if matches!(case, "wrapper-dead" | "terminal-straggler") { Some(60) } else { None },
+                "spawn_descendant_levels": 0,
+                "sleep_secs": if case == "wrapper-dead" { 60 } else { 0 }
+            }))
+            .unwrap();
+        let binary = runtime.fake_harness_dir.join("wp8-fake-harness");
+        fs::copy(env!("CARGO_BIN_EXE_thala-fake-harness"), &binary).unwrap();
+        mode(&binary, 0o755);
+        let shim = runtime.fake_harness_dir.join("wp8-codex");
+        fs::write(&shim, format!("#!/bin/sh\nexport THALA_FAKE_AS=codex\nexport THALA_FAKE_SCENARIO='{}'\nexec '{}' \"$@\"\n", scenario.display(), binary.display())).unwrap();
+        if matches!(case, "wrapper-dead" | "terminal-straggler") {
+            let text = fs::read_to_string(&shim).unwrap().replace("#!/bin/sh\n", "#!/bin/sh\nexport THALA_FAKE_CHILD_SETSID=1\nexport THALA_FAKE_DESCENDANT_READY=\"$HOME/escaped.pid\"\n");
+            fs::write(&shim, text).unwrap();
+            config.straggler_grace_secs = 3600;
+        }
+        mode(&shim, 0o755);
+        mode(&scenario, 0o644);
+        config
+            .harness_executables
+            .insert(HarnessKind::Codex, shim.display().to_string());
+        config
+            .inherited_env
+            .insert("THALA_FAKE_AS".into(), "codex".into());
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let discovery = DiscoveryRecord {
+            harness: HarnessKind::Codex,
+            cli_present: true,
+            version: Some("fake".into()),
+            available_models: vec![model],
+            login: LoginState::LoggedIn,
+            quota_readable: false,
+            skill_support: SkillSupport::MaterializedDirectory,
+            signals: Default::default(),
+            observed_unix: now,
+            login_failure_valid_until_unix: None,
+        };
+        let job = common::launch::install_ready_builder_fixture(
+            &connection,
+            &mut facts,
+            head.clone(),
+            discovery.clone(),
+            None,
+        )
+        .unwrap();
+        let cache_key = Path::new(&config.paths.credential_cache_dir).join(".codex/auth.json");
+        if case == "spawn-fail" {
+            fs::create_dir_all(cache_key.parent().unwrap()).unwrap();
+            fs::write(&cache_key, b"spawn-failure-secret").unwrap();
+        }
+        let mut attacker = None;
+        if case == "prep-attack" {
+            // The first builder still owns the fixed persona UID while this attempt prepares.
+            // Keep its claim/job facts valid: Core also reads this DB during collection.
+            let mut running = job.clone();
+            running.r#ref.job = "wp8-running-persona".into();
+            running.reservation = "wp8-running-persona-reservation".into();
+            running.current = false;
+            running.state = thala_domain::job::JobState::Terminal { collected: true };
+            thala_store::write::insert_job(&connection, &running).unwrap();
+            connection
+                .execute(
+                    "INSERT INTO uid_leases(lease_id,pool,uid,gid,job_id,attempt,leased_seq)
+                 VALUES('wp8-running-persona:1','builder',24100,24100,?1,1,4)",
+                    [running.r#ref.job.as_ref()],
+                )
+                .unwrap();
+            config
+                .persona_uids
+                .insert(thala_domain::persona::Persona::Builder, (24100, 24100));
+            let future_home = Path::new(&config.paths.job_home_root)
+                .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt));
+            let mut command = Command::new("/usr/bin/python3");
+            command.args(["-c", "import os,sys,time\np=sys.argv[1]+'/.gitconfig'\nsuccess=0\nfor i in range(1500):\n try:os.symlink(sys.argv[2],p);success+=1\n except OSError:pass\n time.sleep(.001)\nprint(success)",future_home.to_str().unwrap(),&config.paths.state_db]).stdout(Stdio::piped()).stderr(Stdio::inherit());
+            thala_daemon::platform::unix::apply_container_job_credentials(
+                &mut command,
+                24100,
+                24100,
+            );
+            attacker = Some(command.spawn().unwrap());
+        }
+        let mut wrappers = Vec::new();
+        let mut doctor = Vec::new();
+        if case == "spawn-fail" {
+            let failing = common::launch_recovery::RecoveryProcessTree::new(false, true, false);
+            thala_daemon::launch::launch_ready_jobs(
+                &config,
+                &connection,
+                "wp8-runtime",
+                Some(JobIsolation::UidSeparated),
+                &BTreeMap::from([(HarnessKind::Codex, discovery.clone())]),
+                &mut doctor,
+                &mut wrappers,
+                &failing,
+            )
+            .unwrap();
+            assert_eq!(failing.spawn_count(), 1);
+            assert!(wrappers.is_empty());
+            let grants =
+                thala_store::facts::load_credential_grants(&connection, Some(&job.r#ref)).unwrap();
+            assert_eq!(grants.len(), 1);
+            assert_eq!(
+                grants[0].state,
+                thala_domain::job::CredentialGrantStateKind::Revoked
+            );
+            fn no_secret(path: &Path) {
+                if path.is_dir() {
+                    for entry in fs::read_dir(path).unwrap() {
+                        no_secret(&entry.unwrap().path());
+                    }
+                } else if path.is_file() {
+                    assert!(!fs::read(path)
+                        .unwrap()
+                        .windows(b"spawn-failure-secret".len())
+                        .any(|bytes| bytes == b"spawn-failure-secret"));
+                }
+            }
+            no_secret(Path::new(&config.paths.isolation_root));
+        }
+        // The normal helper is a subreaper and captures setsid descendants. Inject
+        // loss of that containment for the terminal-present branch; the wrapper-dead
+        // branch below uses the normal production setup and kills it before terminal.
+        let process_tree = if case == "terminal-straggler" {
+            common::launch::TestProcessTree::without_subreaper()
+        } else {
+            common::launch::TestProcessTree::new()
+        };
+        thala_daemon::launch::launch_ready_jobs(
+            &config,
+            &connection,
+            "wp8-runtime",
+            Some(JobIsolation::UidSeparated),
+            &BTreeMap::from([(HarnessKind::Codex, discovery)]),
+            &mut doctor,
+            &mut wrappers,
+            &process_tree,
+        )
+        .unwrap();
+        if let Some(attacker) = attacker {
+            let output = attacker.wait_with_output().unwrap();
+            assert!(output.status.success());
+            assert_eq!(
+                String::from_utf8(output.stdout).unwrap().trim(),
+                "0",
+                "a running persona UID reached another attempt's preparation HOME"
+            );
+            assert!(
+                connection
+                    .query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))
+                    .unwrap()
+                    == "ok"
+            );
+        }
+        assert_eq!(wrappers.len(), 1, "{doctor:?}");
+        if case == "spawn-fail" {
+            let grants =
+                thala_store::facts::load_credential_grants(&connection, Some(&job.r#ref)).unwrap();
+            assert_eq!(grants.len(), 2);
+            assert_eq!(
+                grants[1].state,
+                thala_domain::job::CredentialGrantStateKind::Materialized
+            );
+            let home = Path::new(&config.paths.job_home_root)
+                .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt));
+            assert_eq!(
+                fs::read(home.join(".codex/auth.json")).unwrap(),
+                b"spawn-failure-secret"
+            );
+        }
+        if matches!(case, "wrapper-dead" | "terminal-straggler") {
+            let directory = Path::new(&config.paths.runtime_root)
+                .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+            let home = Path::new(&config.paths.job_home_root)
+                .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt));
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !home.join("escaped.pid").exists() {
+                assert!(
+                    Instant::now() < deadline,
+                    "{}",
+                    common::wp7::runtime_directory_diagnostic(&directory)
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if case == "wrapper-dead" {
+                let record: thala_domain::job::RuntimeRecord =
+                    thala_daemon::envelope_io::read_json(directory.join("runtime.json")).unwrap();
+                let status = Command::new("/bin/kill")
+                    .args([
+                        "-KILL",
+                        "--",
+                        &format!("-{}", record.envelope.process_group_id),
+                    ])
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+            }
+            for child in wrappers {
+                let status = common::wait_for_child(child, Duration::from_secs(20)).unwrap();
+                if case == "terminal-straggler" {
+                    assert!(
+                        status.success(),
+                        "wrapper failed: {status}; {}",
+                        common::wp7::runtime_directory_diagnostic(&directory)
+                    );
+                }
+            }
+            assert_eq!(
+                directory.join("terminal.json").exists(),
+                case == "terminal-straggler"
+            );
+            let record: thala_domain::job::RuntimeRecord =
+                thala_daemon::envelope_io::read_json(directory.join("runtime.json")).unwrap();
+            let port = thala_daemon::platform::unix::process_tree_port(BTreeMap::new());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let outcome = thala_daemon::rediscover::inspect_runtime(&port, &record);
+                if thala_daemon::rediscover::record_confirmed_exit(
+                    &connection,
+                    &job.r#ref,
+                    &record,
+                    outcome,
+                    "tree_exited",
+                )
+                .unwrap()
+                {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "process tree did not exit: {outcome:?}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            thala_daemon::uid_lease::tick(&connection, &config).unwrap();
+            assert!(!thala_daemon::uid_lease::processes_cleared(&connection, &job.r#ref).unwrap());
+            let config_path = runtime.root.path().join("wp8-held-core.json");
+            fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+            let mut command = Command::new(env!("CARGO_BIN_EXE_thala-core"));
+            command
+                .env_clear()
+                .envs(&config.inherited_env)
+                .args([
+                    "--config",
+                    config_path.to_str().unwrap(),
+                    "--runtime-instance",
+                    "wp8-runtime",
+                    "--isolation",
+                    "uid_separated",
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::inherit());
+            thala_daemon::platform::unix::apply_container_job_credentials(
+                &mut command,
+                common::TEST_CORE_UID,
+                common::TEST_CORE_GID,
+            );
+            let mut core = command.spawn().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !Path::new(&config.paths.state_dir)
+                .join("core-tick.json")
+                .exists()
+            {
+                assert!(
+                    Instant::now() < deadline && core.try_wait().unwrap().is_none(),
+                    "Core did not tick while lease held"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let collected: bool = connection
+                .query_row(
+                    "SELECT terminal_collected FROM jobs WHERE job_id=?1 AND attempt=?2",
+                    rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(!collected, "harvest passed live leased UID");
+            let count: i64 = connection
+                .query_row(
+                    "SELECT count(*) FROM jobs WHERE claim_id=?1",
+                    [job.claim.as_ref()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                count, 1,
+                "a new job appeared while escaped UID was alive (including an invalid-plan Planner)"
+            );
+            config.straggler_grace_secs = 0;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !thala_daemon::uid_lease::processes_cleared(&connection, &job.r#ref).unwrap() {
+                thala_daemon::uid_lease::tick(&connection, &config).unwrap();
+                assert!(Instant::now() < deadline, "UID reaping did not converge");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                let collected: bool = connection
+                    .query_row(
+                        "SELECT terminal_collected FROM jobs WHERE job_id=?1 AND attempt=?2",
+                        rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                if collected {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline && core.try_wait().unwrap().is_none(),
+                    "Core did not collect after UID cleared"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let _ = core.kill();
+            let _ = core.wait();
+            thala_daemon::uid_lease::tick(&connection, &config).unwrap();
+            assert!(thala_store::facts::load_uid_leases(&connection, false)
+                .unwrap()
+                .is_empty());
+            assert!(!home.exists());
+            let sequences:(i64,i64,i64)=connection.query_row("SELECT l.processes_cleared_seq,r.result_seq,l.released_seq FROM uid_leases l JOIN job_results r USING(job_id,attempt) WHERE l.job_id=?1",[job.r#ref.job.as_ref()],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))).unwrap();
+            assert!(sequences.0 < sequences.1 && sequences.1 < sequences.2);
+            // With the sole builder UID now released, a real new Ready claim can launch again.
+            config
+                .uid_pools
+                .insert(UidPoolKind::Builder, vec![(24100, 24100)]);
+            let mut next_facts = builder_claim_facts("wp8-next", &head);
+            let next_discovery = DiscoveryRecord {
+                harness: HarnessKind::Codex,
+                cli_present: true,
+                version: Some("fake".into()),
+                available_models: vec![job.agent_model.model.clone()],
+                login: LoginState::LoggedIn,
+                quota_readable: false,
+                skill_support: SkillSupport::MaterializedDirectory,
+                signals: Default::default(),
+                observed_unix: SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs(),
+                login_failure_valid_until_unix: None,
+            };
+            let next = common::wp7::install_ready_builder_claim(
+                &connection,
+                &mut next_facts,
+                "wp8-next-job",
+                "wp8-next-reservation",
+                "wp8-next-budget",
+                head.clone(),
+                next_discovery.clone(),
+                4,
+                None,
+            )
+            .unwrap();
+            fs::write(
+                &scenario,
+                serde_json::to_vec(
+                    &serde_json::json!({"paid_call":false,"model":next.agent_model.model}),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let mut next_wrappers = Vec::new();
+            thala_daemon::launch::launch_ready_jobs(
+                &config,
+                &connection,
+                "wp8-runtime",
+                Some(JobIsolation::UidSeparated),
+                &BTreeMap::from([(HarnessKind::Codex, next_discovery)]),
+                &mut doctor,
+                &mut next_wrappers,
+                &common::launch::TestProcessTree::new(),
+            )
+            .unwrap();
+            assert_eq!(next_wrappers.len(), 1, "{doctor:?}");
+            let leases = thala_store::facts::load_uid_leases(&connection, false).unwrap();
+            assert!(
+                leases.iter().any(|lease| lease.job == next.r#ref
+                    && lease.pool == UidPoolKind::Builder
+                    && lease.uid == 24100),
+                "leases={:?}; next_wrappers.len()={}; next job stage/persona={:?}",
+                leases
+                    .iter()
+                    .map(|lease| (
+                        &lease.job.job,
+                        lease.job.attempt,
+                        lease.pool,
+                        lease.uid,
+                        lease.released_seq
+                    ))
+                    .collect::<Vec<_>>(),
+                next_wrappers.len(),
+                next_facts
+                    .jobs
+                    .iter()
+                    .find(|next_job| next_job.r#ref == next.r#ref)
+                    .map(|next_job| (&next_job.stage, next_job.persona))
+            );
+            for child in next_wrappers {
+                common::wait_for_child(child, Duration::from_secs(20)).unwrap();
+            }
+            return (runtime, config, connection, head);
+        }
+        for child in wrappers {
+            common::wait_for_child(child, Duration::from_secs(30)).unwrap();
+        }
+        let directory = Path::new(&config.paths.runtime_root)
+            .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+        let terminal: TerminalRecord =
+            thala_daemon::envelope_io::read_json(directory.join("terminal.json")).unwrap();
+        let launch: thala_domain::job::LaunchRecord =
+            thala_daemon::envelope_io::read_json(directory.join("launch.json")).unwrap();
+        assert_eq!(
+            terminal.exit_code,
+            Some(0),
+            "case={case}; {}",
+            common::wp7::runtime_directory_diagnostic(&directory)
+        );
+        let status = fs::read_to_string(Path::new(&launch.job_home).join("status.txt")).unwrap();
+        let (uid, gid) = launch.uid_gid.unwrap();
+        assert_eq!(uid, gid);
+        assert_eq!(
+            status
+                .lines()
+                .find(|line| line.starts_with("Groups:"))
+                .unwrap()
+                .split_whitespace()
+                .count(),
+            1
+        );
+        assert!(status
+            .lines()
+            .find(|line| line.starts_with("Uid:"))
+            .unwrap()
+            .split_whitespace()
+            .skip(1)
+            .all(|value| value == uid.to_string()));
+        let check = terminal.workspace_check.unwrap();
+        assert!(
+            check.head_descends_from_launch,
+            "{}",
+            common::wp7::runtime_directory_diagnostic(&directory)
+        );
+        let commit = check.head_commit.unwrap();
+        assert!(
+            !git.commit_object_exists(&commit).unwrap(),
+            "new commit must remain private before harvest"
+        );
+        thala_store::write::record_process_tree_exit(
+            &connection,
+            &job.r#ref,
+            "wp8-runtime",
+            "tree_exited",
+        )
+        .unwrap();
+        thala_daemon::uid_lease::tick(&connection, &config).unwrap();
+        assert!(thala_daemon::uid_lease::processes_cleared(&connection, &job.r#ref).unwrap());
+        let config_path = runtime.root.path().join("wp8-core.json");
+        fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_thala-core"));
+        command
+            .env_clear()
+            .envs(&config.inherited_env)
+            .args([
+                "--config",
+                config_path.to_str().unwrap(),
+                "--runtime-instance",
+                "wp8-runtime",
+                "--isolation",
+                "uid_separated",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit());
+        thala_daemon::platform::unix::apply_container_job_credentials(
+            &mut command,
+            common::TEST_CORE_UID,
+            common::TEST_CORE_GID,
+        );
+        let mut core = command.spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let collected = loop {
+            let collected: bool = connection
+                .query_row(
+                    "SELECT terminal_collected FROM jobs WHERE job_id=?1 AND attempt=?2",
+                    rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            if collected {
+                break true;
+            }
+            if core.try_wait().unwrap().is_some() || Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let _ = core.kill();
+        let _ = core.wait();
+        assert!(
+            collected,
+            "Core did not collect the builder; {}",
+            common::wp7::runtime_directory_diagnostic(&directory)
+        );
+        let candidates: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM candidates WHERE claim_id=?1",
+                [job.claim.as_ref()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let accepted = !matches!(case, "corrupt" | "dangling");
+        let result: (String, Option<String>, String) = connection.query_row(
+            "SELECT outcome,failure_class,acceptance FROM job_results WHERE job_id=?1 AND attempt=?2",
+            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
+        assert_eq!(
+            candidates > 0,
+            accepted,
+            "case={case}, result={result:?}; doctor={}; {}",
+            fs::read_to_string(Path::new(&config.paths.state_dir).join("daemon-doctor.json"))
+                .unwrap_or_default(),
+            common::wp7::runtime_directory_diagnostic(&directory)
+        );
+        assert_eq!(git.commit_object_exists(&commit).unwrap(), accepted);
+        if !accepted {
+            let failure: String = connection
+                .query_row(
+                    "SELECT failure_class FROM job_results WHERE job_id=?1 AND attempt=?2",
+                    rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(failure, "branch_mutation");
+            let doctor =
+                fs::read_to_string(Path::new(&config.paths.state_dir).join("daemon-doctor.json"))
+                    .unwrap();
+            assert!(doctor.contains("object_import_rejected"));
+        }
+        assert_eq!(
+            git.read_blob_at(launch.launch_commit.as_ref().unwrap(), "README.md")
+                .unwrap()
+                .unwrap(),
+            b"temporary repository fixture\n"
+        );
+        let loaded = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+        assert!(matches!(
+            &loaded.snapshots[&SnapshotKind::GitTargetTip].body,
+            SnapshotBody::GitTargetTip(_)
+        ));
+        thala_daemon::uid_lease::tick(&connection, &config).unwrap();
+        assert!(
+            !Path::new(&config.paths.attempt_objects_root)
+                .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt))
+                .exists(),
+            "attempt object directory survived collection"
+        );
+        let counts = git
+            .run_with_timeout(["count-objects", "-v"], Duration::from_secs(5))
+            .unwrap();
+        assert!(counts.status.success());
+        assert!(String::from_utf8_lossy(&counts.stdout)
+            .lines()
+            .any(|line| line == "garbage: 0"));
+        for entry in fs::read_dir(runtime.repo_dir.join(".git/objects/pack")).unwrap() {
+            assert!(!entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("tmp_pack_"));
+        }
+        (runtime, config, connection, commit)
+    }
+
+    fn repack_attempt_command() -> &'static str {
+        // repack enumerates every registered worktree's index. Other attempts and the
+        // main index are private; use private metadata with the same attempt object
+        // context and detached HEAD. The pack still goes through wrapper and Core import.
+        r#"; head=$(git rev-parse HEAD) && git init --bare -q "$HOME/repack.git" && printf '%s\n' "$head" > "$HOME/repack.git/HEAD" && GIT_DIR="$HOME/repack.git" git repack -a -d -l && ls "$GIT_OBJECT_DIRECTORY"/pack/pack-*.pack > /dev/null"#
+    }
+
+    #[test]
+    fn s11_6_attempt_repack_does_not_require_other_worktree_indexes() {
+        let runtime = common::TestRuntime::new().unwrap();
+        let worktree = runtime.root.path().join("private-worktree");
+        let home = runtime.root.path().join("repack-home");
+        let attempt = runtime.root.path().join("repack-objects");
+        fs::create_dir(&home).unwrap();
+        fs::create_dir(&attempt).unwrap();
+        let mut command = Command::new("/usr/bin/git");
+        let added = command
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", "/usr/bin:/bin")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args([
+                "-C",
+                runtime.repo_dir.to_str().unwrap(),
+                "worktree",
+                "add",
+                "--detach",
+                worktree.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            added.status.success(),
+            "{}",
+            String::from_utf8_lossy(&added.stderr)
+        );
+        fs::write(worktree.join("new.txt"), b"attempt data").unwrap();
+        let git = |args: &[&str]| {
+            Command::new("/usr/bin/git")
+                .env_clear()
+                .env("HOME", &home)
+                .env("PATH", "/usr/bin:/bin")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_OBJECT_DIRECTORY", &attempt)
+                .env(
+                    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                    runtime.repo_dir.join(".git/objects"),
+                )
+                .args(["-C", worktree.to_str().unwrap()])
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        assert!(git(&["add", "new.txt"]).status.success());
+        assert!(git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "new"
+        ])
+        .status
+        .success());
+        let index = runtime.repo_dir.join(".git/index");
+        let before = fs::metadata(&index).unwrap().permissions();
+        mode(&index, 0);
+        let action = format!("alias.wp8=!true{}", repack_attempt_command());
+        let repacked = git(&["-c", &action, "wp8"]);
+        fs::set_permissions(index, before).unwrap();
+        assert!(
+            repacked.status.success(),
+            "{}",
+            String::from_utf8_lossy(&repacked.stderr)
+        );
+        assert!(fs::read_dir(attempt.join("pack"))
+            .unwrap()
+            .any(|entry| entry
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|extension| extension == "pack")));
+    }
+
+    #[test]
+    fn s11_6_image_default_config_leases_each_persona_and_candidate_test() {
+        use thala_domain::authorization::AgentModel;
+        use thala_domain::persona::Persona;
+
+        let runtime = common::TestRuntime::new().unwrap();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let output = runtime.root.path().join("image-default.json");
+        let generated = Command::new("python3")
+            .arg(root.join("docker/generate-default-config.py"))
+            .arg(root.join("crates/thala-daemon/harness"))
+            .arg(&output)
+            .output()
+            .unwrap();
+        assert!(generated.status.success(), "{generated:?}");
+        let config: DaemonConfig = serde_json::from_slice(&fs::read(output).unwrap()).unwrap();
+        for (persona, local_gate, expected_uid) in [
+            (Persona::Planner, false, 24000),
+            (Persona::Builder, false, 24100),
+            (Persona::Reviewer, false, 24200),
+            (Persona::Reviewer, true, 24300),
+        ] {
+            let mut facts = thala_testkit::builders::ClaimFactsBuilder::new("image-pool").build();
+            let model = facts.authorization.allowed_agent_models[0].model.clone();
+            let discovery = DiscoveryRecord {
+                harness: HarnessKind::Codex,
+                cli_present: true,
+                version: Some("fake".into()),
+                available_models: vec![model],
+                login: LoginState::LoggedIn,
+                quota_readable: false,
+                skill_support: SkillSupport::MaterializedDirectory,
+                signals: Default::default(),
+                observed_unix: 1,
+                login_failure_valid_until_unix: None,
+            };
+            let scratch = thala_store::connection::open_in_memory().unwrap();
+            let head = thala_git::cli::GitCli::open(&runtime.repo_dir)
+                .unwrap()
+                .head_commit(&runtime.repo_dir)
+                .unwrap()
+                .unwrap();
+            let mut job = common::launch::install_ready_builder_fixture(
+                &scratch, &mut facts, head, discovery, None,
+            )
+            .unwrap();
+            job.persona = persona;
+            if local_gate {
+                job.agent_model = AgentModel::local_gate();
+            }
+            *facts
+                .jobs
+                .iter_mut()
+                .find(|stored| stored.r#ref == job.r#ref)
+                .unwrap() = job.clone();
+            let connection = thala_store::connection::open_in_memory().unwrap();
+            thala_testkit::builders::write_claim_facts_fixture(&connection, &facts).unwrap();
+            let pool = thala_domain::job::uid_pool_for(persona, local_gate);
+            assert!(thala_store::write::begin_launch_with_uid_pool(
+                &connection,
+                &job.r#ref,
+                JobIsolation::UidSeparated,
+                config
+                    .uid_pools
+                    .get(&pool)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]),
+            )
+            .unwrap_or_else(|error| panic!("image default cannot launch {pool:?}: {error}")));
+            let leases = thala_store::facts::load_uid_leases(&connection, false).unwrap();
+            assert_eq!(leases.len(), 1);
+            assert_eq!(
+                (leases[0].pool, leases[0].uid, leases[0].gid),
+                (pool, expected_uid, expected_uid)
+            );
+        }
+    }
+
+    #[test]
+    fn s11_12_wp8_container_driver_keeps_discovery_and_job_controls_separate() {
+        let script =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docker/tests/wp4a2-regressions.py");
+        let output = Command::new("python3")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .args([
+                script.to_str().unwrap(),
+                "DriverTests.test_wp8_job_scenario_never_reaches_free_discovery_commands",
+                "DriverTests.test_wp8_start_runtime_selects_the_job_shim_in_daemon_environment",
+                "DriverTests.test_f_img10_keeps_all_configured_uid_pools",
+                "DriverTests.test_f_img10_observes_ready_derivation_before_dispatch_creates_a_job",
+                "DriverTests.test_f_img10_checks_the_launched_jobs_pool_instead_of_builder_only",
+                "DriverTests.test_f_init2_daemon_pid_excludes_wrappers_and_orphaned_measurements",
+                "DriverTests.test_f_init2_wait_health_requires_reset_counters_and_dumps_timeout_evidence",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn s11_6_container_smoke_shims_preserve_launch_argv() {
+        let script =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docker/tests/wp4a2-regressions.py");
+        let output = Command::new("python3")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .env("WP8_FAKE_HARNESS", env!("CARGO_BIN_EXE_thala-fake-harness"))
+            .args([
+                script.to_str().unwrap(),
+                "DriverTests.test_c9_image_config_supplies_worktree_exec_python",
+                "DriverTests.test_wp4b_smoke_shims_deliver_scenario_and_preserve_argv",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore = "requires root and CI UID pools; full production wrapper and Core"]
+    fn s11_6_uid_separated_planner_plan_and_usage_are_core_readable() {
+        use thala_domain::ids::StageId;
+
+        let (runtime, mut config, connection) = setup();
+        let git = thala_git::cli::GitCli::open(&runtime.repo_dir).unwrap();
+        let head = git.head_commit(&runtime.repo_dir).unwrap().unwrap();
+        let mut facts = builder_claim_facts("wp8-planner-logs", &head);
+        let plan = facts.plan.take().unwrap();
+        let model = facts
+            .authorization
+            .allowed_agent_models
+            .iter()
+            .find(|model| model.harness == "codex")
+            .unwrap()
+            .clone();
+        let scenario = runtime.write_scenario(&serde_json::json!({
+            "paid_call": false, "payload": plan, "skill_usage_reported": true,
+            "codex_thread_id": "wp8-planner-logs", "codex_rollout_models": [model.model],
+            "stdout": "{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":1200,\"output_tokens\":800}}\n",
+            "stderr": "planner fixture diagnostic\n"
+        })).unwrap();
+        let binary = runtime.fake_harness_dir.join("wp8-fake-harness");
+        fs::copy(env!("CARGO_BIN_EXE_thala-fake-harness"), &binary).unwrap();
+        mode(&binary, 0o755);
+        let shim = runtime.fake_harness_dir.join("wp8-planner");
+        fs::write(&shim, format!("#!/bin/sh\numask 077\nexport THALA_FAKE_AS=codex\nexport THALA_FAKE_SCENARIO='{}'\nexec '{}' \"$@\"\n", scenario.display(), binary.display())).unwrap();
+        mode(&shim, 0o755);
+        mode(&scenario, 0o644);
+        config
+            .harness_executables
+            .insert(HarnessKind::Codex, shim.display().to_string());
+        let discovery = DiscoveryRecord {
+            harness: HarnessKind::Codex,
+            cli_present: true,
+            version: Some("fake".into()),
+            available_models: vec![model.model.clone()],
+            login: LoginState::LoggedIn,
+            quota_readable: false,
+            skill_support: SkillSupport::MaterializedDirectory,
+            signals: Default::default(),
+            observed_unix: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+            login_failure_valid_until_unix: None,
+        };
+        let stage =
+            thala_domain::next_step::stage_for_ready_job(&facts, &StageId::from(StageId::PLANNING))
+                .unwrap();
+        let job = common::launch::install_ready_planner_fixture(
+            &connection,
+            &mut facts,
+            stage,
+            discovery.clone(),
+        )
+        .unwrap();
+        let mut wrappers = Vec::new();
+        let mut doctor = Vec::new();
+        thala_daemon::launch::launch_ready_jobs(
+            &config,
+            &connection,
+            "wp8-runtime",
+            Some(JobIsolation::UidSeparated),
+            &BTreeMap::from([(HarnessKind::Codex, discovery)]),
+            &mut doctor,
+            &mut wrappers,
+            &common::launch::TestProcessTree::new(),
+        )
+        .unwrap();
+        assert_eq!(wrappers.len(), 1, "{doctor:?}");
+        for child in wrappers {
+            assert!(common::wait_for_child(child, Duration::from_secs(30))
+                .unwrap()
+                .success());
+        }
+        let directory = Path::new(&config.paths.runtime_root)
+            .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+        let launch: thala_domain::job::LaunchRecord =
+            thala_daemon::envelope_io::read_json(directory.join("launch.json")).unwrap();
+        for name in ["stdout.log", "stderr.log"] {
+            let path = directory.join(name);
+            let metadata = fs::metadata(&path).unwrap();
+            assert_eq!(metadata.uid(), 0);
+            assert_eq!(metadata.gid(), common::TEST_CORE_GID);
+            assert_eq!(metadata.mode() & 0o777, 0o640);
+            common::assert_access_as_uid(&path, "-r", common::TEST_CORE_UID, common::TEST_CORE_GID);
+            assert!(!common::access_as_uid(
+                &path,
+                "-r",
+                launch.uid_gid.unwrap().0,
+                launch.uid_gid.unwrap().1
+            ));
+        }
+        thala_store::write::record_process_tree_exit(
+            &connection,
+            &job.r#ref,
+            "wp8-runtime",
+            "tree_exited",
+        )
+        .unwrap();
+        thala_daemon::uid_lease::tick(&connection, &config).unwrap();
+        assert!(thala_daemon::uid_lease::processes_cleared(&connection, &job.r#ref).unwrap());
+        let config_path = runtime.root.path().join("wp8-planner-core.json");
+        fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+        mode(&config_path, 0o644);
+        let diagnostic = runtime.root.path().join("wp8-planner-core.stderr");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_thala-core"));
+        command
+            .env_clear()
+            .envs(&config.inherited_env)
+            .args([
+                "--config",
+                config_path.to_str().unwrap(),
+                "--runtime-instance",
+                "wp8-runtime",
+                "--isolation",
+                "uid_separated",
+            ])
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(&diagnostic).unwrap());
+        thala_daemon::platform::unix::apply_container_job_credentials(
+            &mut command,
+            common::TEST_CORE_UID,
+            common::TEST_CORE_GID,
+        );
+        let _core = common::daemon::DaemonProcess::new(
+            command.spawn().unwrap(),
+            Path::new(&config.paths.state_dir),
+        );
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let adopted: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM plans WHERE plan_id=?1 AND revision=?2 AND adopted_decision_id IS NOT NULL)",
+                rusqlite::params![plan.id.as_ref(), plan.revision], |row| row.get(0)).unwrap();
+            if adopted {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "planner plan not adopted: {}; {}",
+                fs::read_to_string(&diagnostic).unwrap(),
+                common::wp7::runtime_directory_diagnostic(&directory)
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let usage = thala_store::facts::load_job_usage(&connection, &job.r#ref)
+            .unwrap()
+            .expect("Core harvest reads usage from wrapper stdout");
+        assert_eq!(
+            (usage.input_tokens, usage.output_tokens),
+            (1200, 800),
+            "{}; Core log: {:?}",
+            common::wp7::runtime_directory_diagnostic(&directory),
+            fs::read_to_string(Path::new(&config.paths.state_dir).join("core.log"))
+        );
+        assert!(!fs::read_to_string(diagnostic)
+            .unwrap()
+            .contains("Permission denied"));
+        assert!(
+            !Path::new(&config.paths.state_dir).join("core.log").exists(),
+            "readable stdout must not emit a usage failure diagnostic"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires root and CI UID pools; full production wrapper and Core"]
+    fn s11_6_builder_commit_accepted_through_wrapper_and_harvest_in_container_mode() {
+        for case in ["valid", "corrupt", "preplant"] {
+            let _ = builder_roundtrip(case);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires root and CI UID pools; full production wrapper and Core"]
+    fn s11_6_harvest_import_rejects_corrupted_or_preplanted_object() {
+        for case in ["corrupt", "dangling", "preplant", "repack"] {
+            let _ = builder_roundtrip(case);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires root and CI UID pools"]
+    fn s11_6_job_cannot_write_shared_objects_and_commits_land_in_attempt_dir() {
+        let (runtime, config, _connection, commit) = builder_roundtrip("valid");
+        let pack = fs::read_dir(runtime.repo_dir.join(".git/objects/pack"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "pack"))
+            .unwrap();
+        assert_eq!(fs::metadata(&pack).unwrap().uid(), common::TEST_CORE_UID);
+        assert_eq!(fs::metadata(&pack).unwrap().mode() & 0o777, 0o444);
+        let home = runtime.root.path().join("object-reader-home");
+        fs::create_dir(&home).unwrap();
+        fs::write(
+            home.join(".gitconfig"),
+            format!("[safe]\n directory = {}\n", config.repo_dir),
+        )
+        .unwrap();
+        mode(&home, 0o755);
+        for uid in [24101, 24300] {
+            assert!(run_as(uid, || {
+                let denied = fs::OpenOptions::new()
+                    .write(true)
+                    .open(&pack)
+                    .unwrap_err()
+                    .kind()
+                    == std::io::ErrorKind::PermissionDenied
+                    && fs::remove_file(&pack).unwrap_err().kind()
+                        == std::io::ErrorKind::PermissionDenied
+                    && fs::rename(&pack, pack.with_extension("stolen"))
+                        .unwrap_err()
+                        .kind()
+                        == std::io::ErrorKind::PermissionDenied;
+                let read = Command::new("/usr/bin/git")
+                    .env_clear()
+                    .env("HOME", &home)
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .args(["-C", &config.repo_dir, "cat-file", "-p", commit.as_ref()])
+                    .output()?;
+                Ok(denied && read.status.success())
+            }));
+        }
+        fs::remove_file(home.join(".gitconfig")).unwrap();
+        assert!(run_as(24300, || {
+            let denied = Command::new("/usr/bin/git")
+                .env_clear()
+                .env("HOME", &home)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["-C", &config.repo_dir, "cat-file", "-p", commit.as_ref()])
+                .output()?;
+            Ok(!denied.status.success()
+                && String::from_utf8_lossy(&denied.stderr).contains("dubious ownership"))
+        }));
+    }
+
+    #[test]
+    #[ignore = "requires root and CI UID pools"]
+    fn s11_6_reused_uid_cannot_alter_prior_attempt_objects() {
+        let (runtime, config, connection, commit) = builder_roundtrip("valid");
+        assert!(thala_store::facts::load_uid_leases(&connection, false)
+            .unwrap()
+            .is_empty());
+        let job = seed(&connection, 2, 24100, "builder");
+        thala_daemon::uid_lease::lease_apply(&connection, &config, &job).unwrap();
+        let prior = Path::new(&config.paths.attempt_objects_root).join("job-launch-e2e@1");
+        let prior_home = Path::new(&config.paths.job_home_root).join("job-launch-e2e@1");
+        assert!(!prior.exists());
+        assert!(!prior_home.exists());
+        let git = thala_git::cli::GitCli::open(&runtime.repo_dir).unwrap();
+        let before = git
+            .run_with_timeout(["cat-file", "-p", commit.as_ref()], Duration::from_secs(5))
+            .unwrap()
+            .stdout;
+        let shared = runtime.repo_dir.join(".git/objects/pack");
+        assert!(run_as(24100, || Ok(fs::write(
+            shared.join("injected"),
+            b"x"
+        )
+        .unwrap_err()
+        .kind()
+            == std::io::ErrorKind::PermissionDenied)));
+        assert_eq!(
+            git.run_with_timeout(["cat-file", "-p", commit.as_ref()], Duration::from_secs(5))
+                .unwrap()
+                .stdout,
+            before
+        );
+    }
+}
+
+#[cfg(unix)]
+mod m4_wp8_credentials {
+    use super::common;
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::path::Path;
+    use std::time::Duration;
+    use thala_domain::agent::HarnessKind;
+    use thala_domain::job::{JobRef, LaunchKind, TerminalRecord};
+
+    fn scan(path: &Path, secrets: &[&[u8]]) {
+        if !path.exists() {
+            return;
+        }
+        if path.is_dir() {
+            for entry in fs::read_dir(path).unwrap() {
+                scan(&entry.unwrap().path(), secrets);
+            }
+        } else if path.is_file() {
+            let bytes = fs::read(path).unwrap();
+            for secret in secrets {
+                assert!(
+                    !bytes.windows(secret.len()).any(|value| value == *secret),
+                    "secret in {}",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    fn credential_job(harness: HarnessKind, tag: &str, relative: &str) {
+        let runtime = common::TestRuntime::new().unwrap();
+        let mut config = common::daemon_config(&runtime).unwrap();
+        config.deployment = thala_daemon::config::DeploymentKind::Container;
+        config.core_uid = None;
+        config.paths.credential_cache_dir = runtime.root.path().join("cache").display().to_string();
+        let connection = common::launch::open_test_store(&runtime).unwrap();
+        let job = JobRef {
+            job: "wp8-credential".into(),
+            attempt: 1,
+        };
+        connection.execute_batch(&format!("INSERT INTO specs(spec_id,version,content_json,content_digest,created_seq)
+            VALUES('s',1,'{{}}','s',1);
+            INSERT INTO workflows(workflow_identity,kind,version,definition_json) VALUES('w','classify_children',1,'{{}}');
+            INSERT INTO claims(claim_id,root_claim_id,repo,target_branch,spec_id,spec_version,workflow_identity,authorization_version,created_seq)
+                VALUES('c','c','org/repo','main','s',1,'w',1,2);
+            INSERT INTO jobs(job_id,attempt,claim_id,stage_id,persona,agent_harness,agent_model,shell,stage_contract_digest,
+                input_manifest_digest,input_manifest_json,skill_list_digest,reservation_id,generation,state,is_current,terminal_collected,created_seq)
+                VALUES('wp8-credential',1,'c','stage','builder','{tag}','fixture-model','bash','d','d','{{}}','d','r',0,'launched',1,0,3);" )).unwrap();
+        let uid = fs::metadata("/proc/self").unwrap().uid();
+        connection
+            .execute(
+                "INSERT INTO uid_leases(lease_id,pool,uid,gid,job_id,attempt,leased_seq)
+            VALUES('l','builder',?1,?1,'wp8-credential',1,4)",
+                [uid],
+            )
+            .unwrap();
+        let secret = format!("wp8-{tag}-credential-bytes-never-in-envelope-or-state");
+        let cache = Path::new(&config.paths.credential_cache_dir).join(relative);
+        fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        fs::write(&cache, secret.as_bytes()).unwrap();
+        let table = config
+            .harness_tables
+            .iter_mut()
+            .find(|table| table.harness == harness)
+            .unwrap();
+        table.credential_files = vec![relative.into()];
+        let table = table.clone();
+        thala_daemon::cred_grant::materialize(&connection, &config, &job).unwrap();
+        let home = Path::new(&config.paths.job_home_root).join("wp8-credential@1");
+        assert_eq!(fs::read(home.join(relative)).unwrap(), secret.as_bytes());
+        let scenario = runtime.write_scenario(&serde_json::json!({"paid_call":false,"model":"fixture-model","payload":{},"codex_thread_id":"wp8-credential-thread","claude_assistant_identity":true})).unwrap();
+        let shim = runtime
+            .fake_harness_dir
+            .join(format!("wp8-{tag}-grant-probe"));
+        let binary = &runtime.harness_executables[&harness];
+        // This is the actual job executable: it reads the granted file, captures its argv/env,
+        // then runs the fake harness through the production adapter and wrapper protocol.
+        fs::write(&shim, format!("#!/usr/bin/python3\nimport os,sys,json,pathlib\nh=pathlib.Path(os.environ['HOME'])\nassert (h / {relative:?}).read_bytes()\n(h/'key-read').write_text('ok')\n(h/'actual-argv.json').write_text(json.dumps(sys.argv))\n(h/'actual-env.json').write_text(json.dumps(dict(os.environ)))\nos.environ['THALA_FAKE_AS']={tag:?}\nos.environ['THALA_FAKE_SCENARIO']={scenario:?}\nos.execv({binary:?},[{binary:?}]+sys.argv[1:])\n", scenario=scenario.display().to_string())).unwrap();
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+        config
+            .harness_executables
+            .insert(harness, shim.display().to_string());
+        // Host fixture executes the real wrapper without root. UID separation itself is covered
+        // by m4_wp8's root/container fixtures; the grant and bytes protocol remains identical.
+        config.deployment = thala_daemon::config::DeploymentKind::Local;
+        config.same_uid_execution_enabled = true;
+        let mut launch = common::launch_record(
+            &runtime,
+            LaunchKind::Harness,
+            Vec::new(),
+            BTreeMap::new(),
+            None,
+        );
+        launch.job = job.clone();
+        launch.job_home = home.display().to_string();
+        launch.agent_model.harness = tag.into();
+        launch.agent_model.model = "fixture-model".into();
+        launch.env = BTreeMap::from([("PATH".into(), "/usr/bin:/bin".into())]);
+        let runtime_dir = Path::new(&config.paths.runtime_root).join("wp8-grant");
+        fs::create_dir_all(&runtime_dir).unwrap();
+        let prompt = runtime_dir.join("prompt.md");
+        fs::write(&prompt, "fixture prompt").unwrap();
+        launch.argv = table.launch_argv.clone();
+        launch.argv = thala_daemon::launch::harness_launch_argv(
+            &launch,
+            &table,
+            shim.to_str().unwrap(),
+            prompt.to_str().unwrap(),
+            false,
+        )
+        .unwrap();
+        let launch_path = common::write_launch(&runtime_dir, &launch).unwrap();
+        let config_path = runtime_dir.join("daemon-config.json");
+        fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+        let mut command =
+            common::wrapper_child_command(&launch_path, &launch, &config, &config_path).unwrap();
+        command.stdout(std::process::Stdio::null());
+        let child = command.spawn().unwrap();
+        common::wait_for_child(child, Duration::from_secs(20)).unwrap();
+        let terminal: TerminalRecord =
+            thala_daemon::envelope_io::read_json(runtime_dir.join("terminal.json")).unwrap();
+        assert_eq!(
+            terminal.exit_code,
+            Some(0),
+            "{terminal:?}; {}",
+            common::wp7::runtime_directory_diagnostic(&runtime_dir)
+        );
+        assert_eq!(
+            terminal
+                .observed_agent_model
+                .as_ref()
+                .unwrap_or_else(|| panic!(
+                    "{tag}: missing model; {}",
+                    common::wp7::runtime_directory_diagnostic(&runtime_dir)
+                ))
+                .harness,
+            tag
+        );
+        assert_eq!(fs::read(home.join("key-read")).unwrap(), b"ok");
+        // Include the actual process inputs, wrapper stdout/stderr, terminal, launch and config.
+        scan(&runtime_dir, &[secret.as_bytes()]);
+        scan(&home.join("actual-argv.json"), &[secret.as_bytes()]);
+        scan(&home.join("actual-env.json"), &[secret.as_bytes()]);
+        config.deployment = thala_daemon::config::DeploymentKind::Container;
+        thala_daemon::cred_grant::revoke(&connection, &config, &job).unwrap();
+        assert!(!home.join(relative).exists());
+        connection
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+            .unwrap();
+        let snapshot = thala_store::facts::load_runtime_agent_observations(&connection).unwrap();
+        let bytes = serde_json::to_vec(&snapshot).unwrap();
+        assert!(!bytes
+            .windows(secret.len())
+            .any(|value| value == secret.as_bytes()));
+        scan(Path::new(&config.paths.state_dir), &[secret.as_bytes()]);
+        scan(&home, &[secret.as_bytes()]);
+        assert_eq!(fs::read(cache).unwrap(), secret.as_bytes());
+    }
+
+    #[test]
+    fn s17c_5_credential_bytes_absent_from_state_and_envelope() {
+        for (kind, tag, relative) in [
+            (HarnessKind::Codex, "codex", ".codex/auth.json"),
+            (HarnessKind::Claude, "claude", ".claude/.credentials.json"),
+            (HarnessKind::Pi, "pi", "pi/key"),
+        ] {
+            credential_job(kind, tag, relative);
+        }
+    }
+
+    #[test]
+    fn s17_1_pi_key_never_in_launch_json_or_sqlite() {
+        credential_job(HarnessKind::Pi, "pi", "pi/key");
+    }
 }

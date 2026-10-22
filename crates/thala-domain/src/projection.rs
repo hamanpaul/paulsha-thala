@@ -26,6 +26,10 @@ pub struct NextStepView {
     pub actions: Vec<String>,
     #[serde(default)]
     pub action_attempts: Vec<Option<u32>>,
+    /// Claim-level selection diagnostics from the same derivation; never recomputed by monitor.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub selection_traces:
+        std::collections::BTreeMap<crate::ids::StageId, crate::resource::FallbackTrace>,
 }
 
 pub type RequestedAction = Result<Box<NextAction>, NonEmptyString>;
@@ -108,6 +112,7 @@ pub enum WorkflowProgress {
 pub fn next_step_view(step: &NextStep) -> NextStepView {
     NextStepView {
         actions: step.actions().iter().map(action_label).collect(),
+        selection_traces: step.selection_traces.clone(),
         action_attempts: step
             .actions()
             .iter()
@@ -356,6 +361,10 @@ pub enum InspectView {
         job: Job,
         runtime: Option<RuntimeRecord>,
         results: Vec<JobResult>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<crate::budget::UsageRecord>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trace: Option<crate::resource::FallbackTrace>,
     },
     Candidate(serde_json::Value),
     Evidence(serde_json::Value),
@@ -375,6 +384,10 @@ pub struct ClaimStatusView {
     pub launch_refusals: Vec<(JobRef, Vec<LaunchRefusal>)>,
     pub pending_answers: u32,
     pub recent_answer_outcomes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<crate::resource::FallbackTrace>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<crate::budget::CostView>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -420,6 +433,20 @@ pub struct RuntimeStatusView {
     pub agents: Vec<AgentStatusView>,
     pub skills: Option<SkillStatusView>,
     pub tick: Option<TickStatsView>,
+    #[serde(default)]
+    pub init: Option<crate::release::InitHealthRecord>,
+    #[serde(default)]
+    pub gates: Vec<crate::release::DispatchGateRecord>,
+    #[serde(default)]
+    pub release: Option<crate::release::ReleaseStatusView>,
+    #[serde(default)]
+    pub refresh: Vec<crate::release::RefreshFreshnessRecord>,
+    #[serde(default)]
+    pub volumes: Vec<VolumeUsageRecord>,
+    #[serde(default)]
+    pub api_budgets: Vec<crate::release::ApiBudgetStatusView>,
+    #[serde(default)]
+    pub forge: Option<crate::forge::ExternalApiBudgetFacts>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -449,6 +476,24 @@ pub enum DoctorKind {
     CoreRestartsExhausted,
     TickSlow,
     SnapshotIsolated,
+    DiskWarn,
+    DiskCritical,
+    UidPoolExhausted,
+    UidLeaseHeld,
+    CredentialSourceMissing,
+    CredentialRevokeFailed,
+    ReleaseIncompatible,
+    ReleaseRolledBack,
+    ForgeBudgetExhausted,
+    ForgeDegraded,
+    RetentionFailed,
+    ThalaRefResidual,
+    SkillGenerationIncomplete,
+    CredentialRefreshedInAttempt,
+    DockerApiReachable,
+    ApiBudgetExhausted,
+    StorageFault,
+    ObjectImportRejected,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -460,6 +505,55 @@ pub struct DoctorEntry {
     pub detail: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VolumeKind {
+    State,
+    Git,
+    Claim,
+    Releases,
+    Skills,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VolumeUsageRecord {
+    pub volume: VolumeKind,
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+    pub thala_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiskWatermarkCondition {
+    Normal,
+    Warn,
+    Critical,
+}
+
+pub fn disk_condition(
+    usage: &VolumeUsageRecord,
+    warn_bytes: u64,
+    critical_bytes: u64,
+) -> DiskWatermarkCondition {
+    if usage.available_bytes <= critical_bytes {
+        DiskWatermarkCondition::Critical
+    } else if usage.available_bytes <= warn_bytes {
+        DiskWatermarkCondition::Warn
+    } else {
+        DiskWatermarkCondition::Normal
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ThalaRefResidueRecord {
+    pub prefix: String,
+    pub count: u32,
+    pub residual: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DoctorView {
@@ -468,6 +562,12 @@ pub struct DoctorView {
     pub temporary_refs: u32,
     pub candidate_refs: u32,
     pub entries: Vec<DoctorEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<VolumeUsageRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub thala_refs: Vec<ThalaRefResidueRecord>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -487,6 +587,9 @@ pub enum NotificationKind {
     SnapshotChanged,
     RuntimeInstanceChanged,
     AnswerRequested,
+    DispatchGateChanged,
+    ReleaseChanged,
+    DiskAlert,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

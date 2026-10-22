@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 849328339d4f59309506345ad172ba8d105a34af1d172e48be49e5730ee08c97 # shrinks to event_codes = [1, 3], pending_attempts = 0, unreconciled_git_ops = 0
+cc 724d40367b3f7b12d1f4b587081390c82bcbe5597574471166552016583e8202 # shrinks to event_codes = [4, 0, 5, 3, 12], pending_attempts = 0, unreconciled_git_ops = 0

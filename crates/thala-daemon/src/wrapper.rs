@@ -105,6 +105,10 @@ pub fn run_wrapper(
     let stderr_path = runtime_dir.join("stderr.log");
     let mut stdout_log = crate::envelope_io::append_log(&stdout_path)?;
     let mut stderr_log = crate::envelope_io::append_log(&stderr_path)?;
+    // open(0640) is filtered by the inherited umask (0077 in the container).
+    // Apply the runtime contract explicitly before handing writable fds to the job.
+    set_runtime_permissions(&stdout_path, runtime_dir, &launch, config)?;
+    set_runtime_permissions(&stderr_path, runtime_dir, &launch, config)?;
     let (worktree_fresh_at_launch, launch_measurement_diagnostic) =
         measure_worktree_fresh_at_launch(&launch, config);
     if let Some(diagnostic) = launch_measurement_diagnostic {
@@ -155,6 +159,7 @@ pub fn run_wrapper(
                 "codex" => HarnessKind::Codex,
                 "claude" => HarnessKind::Claude,
                 "agy" => HarnessKind::Agy,
+                "pi" => HarnessKind::Pi,
                 _ => return Err(invalid_input("launch agent model has unknown harness")),
             };
             let table = config
@@ -168,6 +173,7 @@ pub fn run_wrapper(
                         HarnessKind::Codex => "codex",
                         HarnessKind::Claude => "claude",
                         HarnessKind::Agy => "agy",
+                        HarnessKind::Pi => "pi",
                     }
             });
             let Some(adapter) = crate::agents::adapter_for(harness, fake_harness, table) else {
@@ -217,6 +223,23 @@ pub fn run_wrapper(
                 &Path::new(&launch.job_home)
                     .join("payload.json")
                     .to_string_lossy(),
+            );
+            let mechanically_observed = table.skill_usage_reporting.then(|| {
+                crate::discovery::mechanically_observed_skills_from_path(
+                    harness,
+                    &stdout_path,
+                    Path::new(&launch.skill_mount),
+                    &launch.materialized_skills,
+                    Some(Path::new(
+                        launch.worktree_path.as_deref().unwrap_or(&launch.job_home),
+                    )),
+                )
+            });
+            adopt_mechanically_observed_skills(
+                &mut collected,
+                harness,
+                mechanically_observed.flatten(),
+                table.skill_usage_reporting,
             );
             if payload_is_unparseable(&Path::new(&launch.job_home).join("payload.json"), &launch) {
                 collected
@@ -283,6 +306,11 @@ pub fn run_wrapper(
         timed_out: timed_out || cancel_is_timeout(&runtime_dir.join("cancel.json")),
         stragglers_killed,
         rate_limit_retry_after_secs: collected.rate_limit_retry_after_secs,
+        quota_windows: crate::harvest::rollout_quota_windows(
+            runtime_dir,
+            &launch,
+            runtime.launched_unix,
+        ),
         observed_agent_model: collected.observed_agent_model,
         payload: collected.payload,
         failure_markers: collected.failure_markers,
@@ -316,6 +344,11 @@ fn launch_validation_failures(
     config: &DaemonConfig,
 ) -> Vec<String> {
     let mut failures = Vec::new();
+    if config.deployment == crate::config::DeploymentKind::Container
+        && !container_uid_allowed(launch.isolation, launch.uid_gid, config.core_uid)
+    {
+        failures.push("UID separation is required for every container job".into());
+    }
     if let Some(detail) = wrapper_invocation_violation(
         launch.format_version,
         &launch.nonce,
@@ -340,6 +373,16 @@ fn launch_validation_failures(
         failures.push(format!("shell_program: {detail}"));
     }
     failures
+}
+
+fn container_uid_allowed(
+    isolation: thala_domain::job::JobIsolation,
+    identity: Option<(u32, u32)>,
+    core: Option<(u32, u32)>,
+) -> bool {
+    matches!((isolation, identity, core),
+        (thala_domain::job::JobIsolation::UidSeparated, Some((uid, gid)), Some((core_uid, _)))
+            if uid != 0 && uid != core_uid && gid == uid)
 }
 
 /// A Bash job on Windows must not run the WSL launcher from `System32`, which has no Git for
@@ -393,6 +436,7 @@ fn config_invalid_terminal(launch: &LaunchRecord) -> TerminalRecord {
         timed_out: false,
         stragglers_killed: 0,
         rate_limit_retry_after_secs: None,
+        quota_windows: Vec::new(),
         observed_agent_model: None,
         payload: None,
         failure_markers: BTreeSet::from([FailureMarker::ConfigInvalid]),
@@ -515,6 +559,7 @@ fn harness_launch_violation(launch: &LaunchRecord, config: &DaemonConfig) -> Opt
         "codex" => HarnessKind::Codex,
         "claude" => HarnessKind::Claude,
         "agy" => HarnessKind::Agy,
+        "pi" => HarnessKind::Pi,
         other => return Some(format!("unknown harness \"{other}\"")),
     };
     let Some(configured) = config.harness_executables.get(&harness) else {
@@ -878,11 +923,17 @@ pub(crate) fn configure_job_environment(
     if let Some((uid, gid)) = launch.uid_gid {
         #[cfg(unix)]
         {
-            use std::os::unix::process::CommandExt;
-            command.uid(uid).gid(gid);
+            if config.deployment == crate::config::DeploymentKind::Container {
+                // Container jobs clear supplementary groups. Local keeps the jobs
+                // group so M3 tests can still write shared objects.
+                crate::platform::unix::apply_container_job_credentials(command, uid, gid);
+            } else {
+                use std::os::unix::process::CommandExt;
+                command.uid(uid).gid(gid);
+            }
         }
         #[cfg(not(unix))]
-        let _ = (uid, gid);
+        let _ = (uid, gid, config);
     }
     Ok(())
 }
@@ -909,7 +960,9 @@ fn job_environment_values(
     }
     let home = path_for_environment(Path::new(&launch.job_home))?;
     insert_environment_value(&mut environment, "HOME", home.clone());
-    insert_environment_value(&mut environment, "USERPROFILE", home);
+    if config.deployment != crate::config::DeploymentKind::Container {
+        insert_environment_value(&mut environment, "USERPROFILE", home);
+    }
     insert_environment_value(
         &mut environment,
         "CARGO_HOME",
@@ -964,7 +1017,9 @@ fn job_environment_values(
             }
         }
     }
-    if launch.worktree_path.is_some() {
+    if launch.worktree_path.is_some()
+        && config.deployment != crate::config::DeploymentKind::Container
+    {
         insert_environment_value(
             &mut environment,
             "CARGO_TARGET_DIR",
@@ -973,11 +1028,13 @@ fn job_environment_values(
             )?,
         );
     }
-    insert_environment_value(
-        &mut environment,
-        "PATH",
-        prepare_toolchain_bin(launch, config)?,
-    );
+    if config.deployment != crate::config::DeploymentKind::Container {
+        insert_environment_value(
+            &mut environment,
+            "PATH",
+            prepare_toolchain_bin(launch, config)?,
+        );
+    }
     for (key, value) in extra_environment {
         #[cfg(windows)]
         if is_windows_reserved_environment_key(key) {
@@ -1297,14 +1354,15 @@ fn measure_worktree_as_current_uid(
         None
     };
     let mut failures = BTreeSet::new();
-    let workspace_check = match measure_workspace_check(launch, &git, &worktree, runtime_dir) {
-        Ok(check) => Some(check),
-        Err(error) => {
-            diagnostics.push(format!("workspace check measurement failed: {error}"));
-            failures.insert(FailureMarker::OutputUnparseable);
-            None
-        }
-    };
+    let workspace_check =
+        match measure_workspace_check(launch, config, &git, &worktree, runtime_dir) {
+            Ok(check) => Some(check),
+            Err(error) => {
+                diagnostics.push(format!("workspace check measurement failed: {error}"));
+                failures.insert(FailureMarker::OutputUnparseable);
+                None
+            }
+        };
     Ok((build_location, workspace_check, failures, diagnostics))
 }
 
@@ -1378,8 +1436,64 @@ where
     operation()
 }
 
-fn measure_workspace_check(
+fn builder_head_for_measurement(
     launch: &LaunchRecord,
+    config: &DaemonConfig,
+    git: &thala_git::cli::GitCli,
+    worktree: &Path,
+) -> io::Result<(Option<String>, Option<thala_domain::ids::CommitId>, bool)> {
+    let context = if config.deployment == crate::config::DeploymentKind::Container {
+        crate::objects_import::object_context(launch)?
+    } else {
+        BTreeMap::new()
+    };
+    let env = crate::objects_import::context_env(&context);
+    if env.is_empty() {
+        let head_branch = git
+            .head_branch(worktree)
+            .map_err(|error| invalid_data(error.to_string()))?;
+        let head_commit = git
+            .head_commit(worktree)
+            .map_err(|error| invalid_data(error.to_string()))?;
+        let descends = launch
+            .launch_commit
+            .as_ref()
+            .zip(head_commit.as_ref())
+            .is_some_and(|(ancestor, head)| git.commit_is_ancestor(ancestor, head));
+        return Ok((head_branch, head_commit, descends));
+    }
+    let timeout = Duration::from_secs(config.object_import_timeout_secs.max(1));
+    if let Some(directory) = context.get("GIT_OBJECT_DIRECTORY") {
+        if let Err(error) = crate::objects_import::validate_attempt_object_dir(Path::new(directory))
+        {
+            crate::objects_import::record_import_rejected(
+                &config.paths,
+                launch,
+                &error.to_string(),
+            );
+            return Ok((None, None, false));
+        }
+    }
+    let head_commit = match git.head_commit_with_context(worktree, &env, timeout) {
+        Ok(commit) => commit,
+        Err(_) => return Ok((None, None, false)),
+    };
+    let descends = match (launch.launch_commit.as_ref(), head_commit.as_ref()) {
+        (Some(ancestor), Some(head)) => {
+            match git.commit_is_ancestor_with_context(ancestor, head, &env, timeout) {
+                Ok(descends) => descends,
+                Err(_) => return Ok((None, None, false)),
+            }
+        }
+        _ => false,
+    };
+    let head_branch = git.head_branch(worktree).ok().flatten();
+    Ok((head_branch, head_commit, descends))
+}
+
+pub(crate) fn measure_workspace_check(
+    launch: &LaunchRecord,
+    config: &DaemonConfig,
     git: &thala_git::cli::GitCli,
     worktree: &Path,
     runtime_dir: &Path,
@@ -1398,17 +1512,8 @@ fn measure_workspace_check(
     }
     let seed_digests_after = measure_seed_digests(launch)?;
     if launch.persona == Persona::Builder {
-        let head_branch = git
-            .head_branch(worktree)
-            .map_err(|error| invalid_data(error.to_string()))?;
-        let head_commit = git
-            .head_commit(worktree)
-            .map_err(|error| invalid_data(error.to_string()))?;
-        let head_descends_from_launch = launch
-            .launch_commit
-            .as_ref()
-            .zip(head_commit.as_ref())
-            .is_some_and(|(launch, head)| git.commit_is_ancestor(launch, head));
+        let (head_branch, head_commit, head_descends_from_launch) =
+            builder_head_for_measurement(launch, config, git, worktree)?;
         Ok(WorkspaceCheckFacts {
             head_branch,
             head_commit,
@@ -1584,6 +1689,45 @@ fn empty_collected_facts() -> CollectedFacts {
     }
 }
 
+fn adopt_mechanically_observed_skills(
+    collected: &mut CollectedFacts,
+    harness: HarnessKind,
+    mechanically_observed: Option<(Vec<(String, Digest)>, bool)>,
+    skill_usage_reporting: bool,
+) {
+    if !skill_usage_reporting {
+        return;
+    }
+    let Some((mechanically_observed, complete)) = mechanically_observed else {
+        return;
+    };
+    if collected.used_skills != mechanically_observed {
+        eprintln!(
+            "skill usage self-report differs from mechanically observed {} event",
+            match harness {
+                HarnessKind::Codex => "codex",
+                HarnessKind::Claude => "claude",
+                HarnessKind::Agy | HarnessKind::Pi => "unreachable",
+            }
+        );
+    }
+    if complete {
+        collected.used_skills = mechanically_observed;
+    } else {
+        // Unknown commands cannot disprove other names' auxiliary self-reports. For names with
+        // proved reads, the mechanically observed digest is authoritative even on a partial pass.
+        collected.used_skills.retain(|(name, _)| {
+            !mechanically_observed
+                .iter()
+                .any(|(observed_name, _)| observed_name == name)
+        });
+        collected.used_skills.extend(mechanically_observed);
+        collected.used_skills.sort();
+        collected.used_skills.dedup();
+    }
+    collected.skill_usage_reported = true;
+}
+
 fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1600,8 +1744,245 @@ fn invalid_data(message: impl Into<String>) -> io::Error {
 
 #[cfg(test)]
 mod launch_validation_tests {
-    use super::wrapper_invocation_valid;
+    #[test]
+    fn s11_6_container_wrapper_refuses_same_uid_or_privileged_identity() {
+        use thala_domain::job::JobIsolation::{SameUidOptIn, UidSeparated};
+        let core = Some((23003, 23003));
+        assert!(!super::container_uid_allowed(
+            SameUidOptIn,
+            Some((24100, 24100)),
+            core
+        ));
+        assert!(!super::container_uid_allowed(
+            UidSeparated,
+            Some((0, 0)),
+            core
+        ));
+        assert!(!super::container_uid_allowed(
+            UidSeparated,
+            Some((23003, 23003)),
+            core
+        ));
+        assert!(!super::container_uid_allowed(
+            UidSeparated,
+            Some((24100, 23003)),
+            core
+        ));
+        assert!(super::container_uid_allowed(
+            UidSeparated,
+            Some((24100, 24100)),
+            core
+        ));
+    }
+    use super::{
+        adopt_mechanically_observed_skills, empty_collected_facts, wrapper_invocation_valid,
+    };
     use std::path::Path;
+    use thala_domain::agent::HarnessKind;
+    use thala_domain::digest::Digest;
+
+    #[test]
+    fn s9_6_mechanical_skill_usage_multifile_shell_reads_satisfy_required_skills() {
+        use std::collections::BTreeSet;
+        use thala_domain::job::{JobOutcome, LaunchRecord, RuntimeRecord};
+        let skills = vec![
+            ("a".to_owned(), Digest::of(&"a")),
+            ("b".to_owned(), Digest::of(&"b")),
+        ];
+        let digest = Digest::of(&"fixture");
+        let launch: LaunchRecord = serde_json::from_value(serde_json::json!({
+            "format_version":1,"job":{"job":"job","attempt":1},"claim":"claim","stage":"stage","persona":"builder",
+            "kind":"harness","agent_model":{"harness":"codex","model":"fixture"},"shell":"bash","shell_program":"bash",
+            "stage_contract_digest":digest,"input_manifest_digest":digest,"skill_list_digest":digest,"materialized_skills":skills,
+            "skill_mount":"/skills","runtime_instance_id":"instance","nonce":"nonce","isolation":"same_uid_opt_in",
+            "worktree_path":null,"job_home":"/fixture/home","argv":[],"env":{},"uid_gid":null,"timeout_secs":1,
+            "launch_commit":null,"worktrees_before":[],"seed_digests":{},"checkout_baseline_digest":null
+        })).unwrap();
+        let runtime: RuntimeRecord = serde_json::from_value(serde_json::json!({
+            "format_version":1,"job":launch.job,"envelope":{"runtime_instance_id":"instance","pid":1,"process_start_time":1,"process_group_id":1,"nonce":"nonce"},
+            "resolved_agent_model":launch.agent_model,"process_tree":{"process_group":{"pgid":1}},"isolation":"same_uid_opt_in","launched_unix":1
+        })).unwrap();
+        for command in [
+            "cat /skills/a/SKILL.md /skills/b/SKILL.md",
+            "/bin/bash -lc 'cat /skills/a/SKILL.md /skills/b/SKILL.md'",
+            "/bin/sh -c \"cat -- '/skills/a/SKILL.md' '/skills/b/SKILL.md'\"",
+        ] {
+            let event = serde_json::to_vec(&serde_json::json!({"type":"item.completed","item":{"type":"command_execution","command":command,"exit_code":0,"status":"completed"}})).unwrap();
+            let mut collected = empty_collected_facts();
+            collected.skill_usage_reported = true;
+            // Deliberately different from the actual reads, to exercise the wrapper override.
+            collected.used_skills = vec![skills[0].clone()];
+            adopt_mechanically_observed_skills(
+                &mut collected,
+                HarnessKind::Codex,
+                crate::discovery::mechanically_observed_skills(
+                    HarnessKind::Codex,
+                    &event,
+                    Path::new("/skills"),
+                    &skills,
+                ),
+                true,
+            );
+            assert_eq!(collected.used_skills, skills, "{command}");
+            let mut terminal = super::config_invalid_terminal(&launch);
+            terminal.exit_code = Some(0);
+            terminal.failure_markers.clear();
+            terminal.observed_agent_model = Some(launch.agent_model.clone());
+            terminal.used_skills = collected.used_skills;
+            terminal.skill_usage_reported = collected.skill_usage_reported;
+            terminal.skills_after = skills.clone();
+            let result = thala_domain::agent::job_result_from_terminal(
+                &launch,
+                &runtime,
+                Some(&terminal),
+                None,
+                &skills.iter().map(|(_, digest)| *digest).collect(),
+                true,
+                &[],
+                &BTreeSet::new(),
+                thala_domain::ids::Seq(1),
+            );
+            assert!(
+                matches!(result.outcome, JobOutcome::Completed { .. }),
+                "{command}: {:?}",
+                result.outcome
+            );
+        }
+
+        // F-SK6: unknown commands before or after a proven read cannot erase it and make
+        // an otherwise successful result violate the required-skill contract.
+        for (commands, self_reported) in [
+            (
+                ["cat /skills/a/SKILL.md /skills/b/SKILL.md", "git status"],
+                vec![],
+            ),
+            (
+                ["git status", "cat /skills/a/SKILL.md /skills/b/SKILL.md"],
+                vec![],
+            ),
+            // An unparsed reader supplies no negative proof about b. Retain that auxiliary
+            // self-report while adding the proven read of a.
+            (
+                ["cat /skills/a/SKILL.md", "python3 read_skills.py"],
+                vec![skills[1].clone()],
+            ),
+            // Incomplete observation still proves a's digest. A conflicting self-report for
+            // that same name must not make the completed job OutputInvalid.
+            (
+                ["cat /skills/a/SKILL.md", "git status"],
+                vec![
+                    ("a".to_owned(), Digest::of(&"wrong self-reported digest")),
+                    skills[1].clone(),
+                ],
+            ),
+        ] {
+            let events = commands
+                .map(|command| {
+                    serde_json::json!({
+                        "type":"item.completed", "item":{
+                            "type":"command_execution", "command":command,
+                            "exit_code":0, "status":"completed"
+                        }
+                    })
+                    .to_string()
+                })
+                .join("\n");
+            let mut collected = empty_collected_facts();
+            collected.skill_usage_reported = true;
+            collected.used_skills = self_reported;
+            adopt_mechanically_observed_skills(
+                &mut collected,
+                HarnessKind::Codex,
+                crate::discovery::mechanically_observed_skills(
+                    HarnessKind::Codex,
+                    events.as_bytes(),
+                    Path::new("/skills"),
+                    &skills,
+                ),
+                true,
+            );
+            assert_eq!(collected.used_skills, skills);
+            let mut terminal = super::config_invalid_terminal(&launch);
+            terminal.exit_code = Some(0);
+            terminal.failure_markers.clear();
+            terminal.observed_agent_model = Some(launch.agent_model.clone());
+            terminal.used_skills = collected.used_skills;
+            terminal.skill_usage_reported = collected.skill_usage_reported;
+            terminal.skills_after = skills.clone();
+            let result = thala_domain::agent::job_result_from_terminal(
+                &launch,
+                &runtime,
+                Some(&terminal),
+                None,
+                &skills.iter().map(|(_, digest)| *digest).collect(),
+                true,
+                &[],
+                &BTreeSet::new(),
+                thala_domain::ids::Seq(1),
+            );
+            assert!(
+                matches!(result.outcome, JobOutcome::Completed { .. }),
+                "{:?}",
+                result.outcome
+            );
+        }
+    }
+
+    #[test]
+    fn s9_6_mechanical_skill_usage_unparsed_command_keeps_self_report() {
+        let skills = vec![("required".to_owned(), Digest::of(&"required"))];
+        let mut collected = empty_collected_facts();
+        collected.used_skills = skills.clone();
+        collected.skill_usage_reported = true;
+        let event = br#"{"type":"item.completed","item":{"type":"command_execution","command":"python3 read_skills.py /skills/required/SKILL.md","exit_code":0}}"#;
+        adopt_mechanically_observed_skills(
+            &mut collected,
+            HarnessKind::Codex,
+            crate::discovery::mechanically_observed_skills(
+                HarnessKind::Codex,
+                event,
+                Path::new("/skills"),
+                &skills,
+            ),
+            true,
+        );
+        assert_eq!(collected.used_skills, skills);
+    }
+
+    #[test]
+    fn s9_6_successful_empty_mechanical_observation_overrides_self_report() {
+        let mut collected = empty_collected_facts();
+        collected.used_skills = vec![("required".to_owned(), Digest::of(&"required"))];
+        collected.skill_usage_reported = true;
+
+        adopt_mechanically_observed_skills(
+            &mut collected,
+            HarnessKind::Codex,
+            Some((Vec::new(), true)),
+            true,
+        );
+
+        assert!(collected.used_skills.is_empty());
+        assert!(collected.skill_usage_reported);
+    }
+
+    #[test]
+    fn s9_6_mechanical_observation_does_not_enable_undeclared_skill_reporting() {
+        let mut collected = empty_collected_facts();
+
+        adopt_mechanically_observed_skills(
+            &mut collected,
+            HarnessKind::Claude,
+            Some((Vec::new(), true)),
+            false,
+        );
+
+        assert!(collected.used_skills.is_empty());
+        assert!(
+            !collected.skill_usage_reported,
+            "a stream event cannot make a harness report a capability its table does not declare"
+        );
+    }
 
     #[test]
     fn wrapper_invocation_requires_known_version_and_matching_unique_nonce() {
@@ -1633,5 +2014,169 @@ mod launch_validation_tests {
             "--thala-nonce=nonce-1".to_owned(),
         ];
         assert!(wrapper_invocation_valid(1, "nonce-1", launch, &full));
+    }
+
+    // The whitelist under test is the UID-separated container job environment (HOME, USER=uid,
+    // /opt/rust/rustup...; docs/m4-spec.md §3.6 / §8.1, container deployment is Linux only). On
+    // Windows `validate_launch_environment` rightly rejects HOME as a reserved key, which is
+    // asserted by exit_fidelity.rs windows_s11_6_case_insensitive_reserved_environment_overrides_are_config_invalid.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn s11_6_job_env_is_whitelist_only() {
+        use std::collections::BTreeSet;
+        use thala_domain::ids::{JobId, StageId};
+        use thala_domain::job::{JobIsolation, JobRef, LaunchKind, LaunchRecord, Shell};
+        use thala_domain::persona::Persona;
+
+        let root = tempfile::tempdir().unwrap();
+        let mut paths = crate::config::runtime_paths_from(root.path(), root.path());
+        paths.job_tmp_root = root.path().join("tmp").display().to_string();
+        paths.attempt_objects_root = root.path().join("attempt-objects").display().to_string();
+        let mut config = serde_json::from_value::<crate::config::DaemonConfig>(serde_json::json!({
+            "paths": paths,
+            "repo_dir": root.path().join("repo"),
+            "harness_tables": [],
+            "persona_uids": {},
+            "core_uid": null,
+            "same_uid_execution_enabled": false,
+            "discovery_concurrency": 1,
+            "launch_quota_max_age_secs": 60,
+            "job_timeout_secs": {},
+            "gate_timeout_secs": 60,
+            "straggler_grace_secs": 0,
+            "kill_grace_secs": 1,
+            "retention_secs": 60,
+            "tick_interval_ms": 10,
+            "worktree_capacity": 2,
+            "job_git_identity": ["thala", "thala@example.invalid"],
+            "powershell_bin": "pwsh",
+            "inherited_env": {
+                "PATH": "/usr/bin:/bin",
+                "SECRET_X": "nope",
+                "THALA_CONFIG": "/etc/thala/daemon.json",
+                "LANG": "C",
+                "LC_ALL": "C",
+                "TZ": "UTC"
+            },
+            "toolchain_executables": {},
+            "deployment": "container"
+        }))
+        .unwrap();
+        config.paths = paths;
+        let job = JobRef {
+            job: JobId::from("job-1"),
+            attempt: 1,
+        };
+        let digest = Digest::of(&"env");
+        let launch = LaunchRecord {
+            format_version: 1,
+            job: job.clone(),
+            claim: thala_domain::ids::ClaimId::from("claim-1"),
+            stage: StageId::from("stage-1"),
+            persona: Persona::Builder,
+            kind: LaunchKind::Harness,
+            agent_model: thala_domain::authorization::AgentModel {
+                harness: "codex".into(),
+                model: "model-x".into(),
+            },
+            shell: Shell::Bash,
+            shell_program: "/bin/sh".into(),
+            stage_contract_digest: digest,
+            input_manifest_digest: digest,
+            skill_list_digest: digest,
+            materialized_skills: Vec::new(),
+            skill_mount: "/skills".into(),
+            runtime_instance_id: "runtime".into(),
+            nonce: "nonce".into(),
+            isolation: JobIsolation::UidSeparated,
+            worktree_path: Some(root.path().join("work").display().to_string()),
+            job_home: root.path().join("home").display().to_string(),
+            argv: Vec::new(),
+            env: crate::launch::container_job_environment(
+                &config,
+                &job,
+                &root.path().join("home").display().to_string(),
+                24000,
+            ),
+            uid_gid: Some((24000, 24000)),
+            timeout_secs: 30,
+            launch_commit: None,
+            worktrees_before: BTreeSet::new(),
+            seed_digests: std::collections::BTreeMap::new(),
+            checkout_baseline_digest: None,
+            build_input: None,
+        };
+        let environment = super::job_environment_values(&launch, &config, &[]).unwrap();
+        assert!(!environment.contains_key("SECRET_X"));
+        assert!(!environment.contains_key("THALA_CONFIG"));
+        assert!(!environment.contains_key("USERPROFILE"));
+        assert!(!environment.contains_key("CARGO_TARGET_DIR"));
+        let expected = BTreeSet::from([
+            "PATH",
+            "LANG",
+            "LC_ALL",
+            "TZ",
+            "TERM",
+            "HOME",
+            "USER",
+            "LOGNAME",
+            "TMPDIR",
+            "XDG_CONFIG_HOME",
+            "XDG_CACHE_HOME",
+            "XDG_DATA_HOME",
+            "XDG_STATE_HOME",
+            "CARGO_HOME",
+            "RUSTUP_HOME",
+            "GIT_CONFIG_NOSYSTEM",
+            "GIT_CONFIG_GLOBAL",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "THALA_JOB",
+            "THALA_SKILLS_DIR",
+            "PYTHONDONTWRITEBYTECODE",
+        ]);
+        let actual = environment
+            .keys()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(actual, expected);
+        assert_eq!(environment.get("USER").map(String::as_str), Some("24000"));
+        assert_eq!(
+            environment.get("RUSTUP_HOME").map(String::as_str),
+            Some("/opt/rust/rustup")
+        );
+        let mut table: crate::agents::HarnessCommandTable =
+            serde_json::from_str(include_str!("../harness/codex.json")).unwrap();
+        // Exercise the table's actual decoding contract as well as the whitelist.
+        let mut value = serde_json::to_value(&table).unwrap();
+        value["env_passthrough"] = serde_json::json!([
+            "NO_COLOR",
+            "THALA_CONFIG",
+            "HOME",
+            "RUSTUP_HOME",
+            "SECRET_X",
+            "LD_PRELOAD"
+        ]);
+        table = serde_json::from_value(value).unwrap();
+        config.harness_tables.push(table);
+        config.inherited_env.insert("NO_COLOR".into(), "1".into());
+        config
+            .inherited_env
+            .insert("LD_PRELOAD".into(), "malicious.so".into());
+        let passthrough =
+            crate::launch::container_job_environment(&config, &job, &launch.job_home, 24000);
+        assert_eq!(passthrough.get("NO_COLOR").map(String::as_str), Some("1"));
+        for blocked in ["SECRET_X", "THALA_CONFIG", "LD_PRELOAD"] {
+            assert!(!passthrough.contains_key(blocked));
+        }
+        assert_eq!(passthrough["HOME"], launch.job_home);
+        assert_eq!(passthrough["RUSTUP_HOME"], "/opt/rust/rustup");
+        assert_eq!(
+            environment.get("THALA_JOB").map(String::as_str),
+            Some("job-1@1")
+        );
+        assert!(environment
+            .get("GIT_OBJECT_DIRECTORY")
+            .is_some_and(|value| value.ends_with("job-1@1")));
     }
 }

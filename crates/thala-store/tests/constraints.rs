@@ -2,6 +2,8 @@
 
 mod common;
 
+use std::collections::BTreeSet;
+
 use common::{assert_constraint, seeded};
 use rusqlite::ffi::ErrorCode;
 
@@ -1687,4 +1689,234 @@ fn m2_adv_34_non_builder_worktree_deletes_without_disposition() {
            INSERT INTO worktree_events(worktree_id, seq, kind) VALUES ('wt-review', 76, 'deleted');"#,
     )
     .expect("read-only (non-builder) worktrees need no CandidateNotRetained");
+}
+
+#[test]
+fn m4_store_schema_checks_reject_invalid_values_and_accept_manual_restore() {
+    let conn = seeded();
+    let invalid_rows = [
+        (
+            "INSERT INTO budgets(budget_id, scope, claim_id, limit_units, unit_kind)
+             VALUES ('b-unit-bad', 'claim', 'claim-1', 100, 'unknown');",
+            "CHECK constraint failed",
+        ),
+        (
+            "INSERT INTO subscription_reservations(job_id, attempt, subscription, slot, quota_pct,
+                                                   ledger_reservation_id, reserved_seq)
+             VALUES ('job-1', 1, 'sub-1', 2, 50, 'ledger-res-bad', 20);",
+            "CHECK constraint failed",
+        ),
+        (
+            "INSERT INTO job_usage(job_id, attempt, agent_harness, agent_model, source, input_tokens,
+                                   output_tokens, cache_read_tokens, cache_write_tokens, settled_units, recorded_seq)
+             VALUES ('job-1', 1, 'codex', 'model-x', 'api_response', -1, 0, 0, 0, 0, 20);",
+            "CHECK constraint failed",
+        ),
+        (
+            "INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq)
+             VALUES ('lease-pool-bad', 'unknown', 51001, 51001, 'job-1', 1, 20);",
+            "CHECK constraint failed",
+        ),
+        (
+            "INSERT INTO release_requests(request_seq, kind, payload_json, origin, requested_unix)
+             VALUES (20, 'unknown', '{}', 'test', 20);",
+            "CHECK constraint failed",
+        ),
+        (
+            "INSERT INTO dispatch_gates(gate_id, reason, origin, detail, opened_seq)
+             VALUES ('gate-reason-bad', 'unknown', 'test', '', 20);",
+            "CHECK constraint failed",
+        ),
+        (
+            "INSERT INTO forge_refresh_requests(request_id, object_key, reason, requested_seq)
+             VALUES ('refresh-reason-bad', 'pr:bad', 'unknown', 20);",
+            "CHECK constraint failed",
+        ),
+        (
+            "INSERT INTO forge_api_windows(window_start_unix, requests) VALUES (20, -1);",
+            "CHECK constraint failed",
+        ),
+        (
+            "INSERT INTO refresh_freshness(kind) VALUES ('unknown');",
+            "CHECK constraint failed",
+        ),
+    ];
+    for (sql, needle) in invalid_rows {
+        let error = conn
+            .execute_batch(sql)
+            .expect_err("0005 CHECK constraint must reject invalid row");
+        assert_constraint(&error, needle);
+    }
+
+    conn.execute(
+        "INSERT INTO release_requests(request_seq, kind, payload_json, origin, requested_unix,
+                                      processed_unix, outcome)
+         VALUES (21, 'manual_restore', '{}', 'operator', 20, 20, 'done')",
+        [],
+    )
+    .expect("manual_restore is a valid completed release request kind");
+
+    for (sequence, kind) in [
+        (30, "dispatch_gate_changed"),
+        (31, "release_changed"),
+        (32, "disk_alert"),
+    ] {
+        conn.execute(
+            "INSERT INTO notifications(claim_id, kind, cursor_seq, event_id, created_at_core)
+             VALUES ('claim-1', ?1, ?2, ?3, ?2)",
+            rusqlite::params![kind, sequence, format!("event-{sequence}")],
+        )
+        .expect("0005 notification kind remains allowed");
+    }
+}
+
+#[test]
+fn m4_partial_indexes_have_expected_names_and_live_uniqueness() {
+    let conn = seeded();
+    let names: BTreeSet<String> = conn
+        .prepare(
+            "SELECT name FROM sqlite_master
+             WHERE type = 'index' AND name NOT LIKE 'sqlite_autoindex_%'
+               AND tbl_name IN ('subscription_reservations', 'uid_leases',
+                                'dispatch_gates', 'forge_refresh_requests')",
+        )
+        .expect("prepare named M4 index query")
+        .query_map([], |row| row.get(0))
+        .expect("query named M4 indexes")
+        .map(|row| row.expect("index row"))
+        .collect();
+    assert_eq!(
+        names,
+        BTreeSet::from([
+            "subscription_reservations_active".to_owned(),
+            "uid_leases_one_active_per_uid".to_owned(),
+            "dispatch_gates_one_open_per_reason".to_owned(),
+            "forge_refresh_requests_one_pending_per_key".to_owned(),
+        ])
+    );
+
+    let reservation_index: (i64, i64) = conn
+        .query_row(
+            "SELECT \"unique\", partial FROM pragma_index_list('subscription_reservations')
+             WHERE name = 'subscription_reservations_active'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("inspect the active reservation index");
+    assert_eq!(
+        reservation_index,
+        (0, 1),
+        "this is a partial non-unique index"
+    );
+    let reservation_index_sql: String = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'index'
+             AND name = 'subscription_reservations_active'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("read the active reservation index definition");
+    assert!(
+        reservation_index_sql
+            .to_ascii_lowercase()
+            .contains("where released_seq is null"),
+        "only active subscription reservations are indexed"
+    );
+
+    conn.execute_batch(
+        "INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness,
+                          agent_model, shell, stage_contract_digest, input_manifest_digest,
+                          input_manifest_json, skill_list_digest, reservation_id, generation,
+                          state, is_current, terminal_collected, created_seq)
+         VALUES ('job-2', 1, 'claim-2', 'stage-2', 'builder', 'codex', 'model-x', 'bash',
+                 'd-stage-2', 'd-manifest-2', '{}', 'd-skills-2', 'res-2', 0, 'ready', 1, 0, 6);",
+    )
+    .expect("second job for reservation index coverage");
+    for (job_id, ledger_id) in [("job-1", "ledger-1"), ("job-2", "ledger-2")] {
+        conn.execute(
+            "INSERT INTO subscription_reservations(job_id, attempt, subscription, slot,
+                                                   quota_pct, ledger_reservation_id, reserved_seq)
+             VALUES (?1, 1, 'sub-shared', 0, 50, ?2, 20)",
+            rusqlite::params![job_id, ledger_id],
+        )
+        .expect("different attempts may share a subscription index key");
+    }
+
+    conn.execute(
+        "INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq)
+         VALUES ('lease-1', 'builder', 51001, 51001, 'job-1', 1, 20)",
+        [],
+    )
+    .expect("first active lease for uid");
+    let error = conn
+        .execute(
+            "INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq)
+             VALUES ('lease-2', 'reviewer', 51001, 51001, 'job-2', 1, 21)",
+            [],
+        )
+        .expect_err("an active uid may have only one lease");
+    assert_constraint(&error, "UNIQUE constraint failed");
+    conn.execute(
+        "UPDATE uid_leases SET released_seq = 22 WHERE lease_id = 'lease-1'",
+        [],
+    )
+    .expect("release the first lease");
+    conn.execute(
+        "INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq)
+         VALUES ('lease-2', 'reviewer', 51001, 51001, 'job-2', 1, 23)",
+        [],
+    )
+    .expect("released uid may be leased again");
+
+    conn.execute(
+        "INSERT INTO dispatch_gates(gate_id, reason, origin, detail, opened_seq)
+         VALUES ('gate-1', 'drain', 'test', '', 20)",
+        [],
+    )
+    .expect("first open gate for reason");
+    let error = conn
+        .execute(
+            "INSERT INTO dispatch_gates(gate_id, reason, origin, detail, opened_seq)
+             VALUES ('gate-2', 'drain', 'test', '', 21)",
+            [],
+        )
+        .expect_err("a reason may have only one open gate");
+    assert_constraint(&error, "UNIQUE constraint failed");
+    conn.execute(
+        "UPDATE dispatch_gates SET closed_seq = 22 WHERE gate_id = 'gate-1'",
+        [],
+    )
+    .expect("close the first gate");
+    conn.execute(
+        "INSERT INTO dispatch_gates(gate_id, reason, origin, detail, opened_seq)
+         VALUES ('gate-2', 'drain', 'test', '', 23)",
+        [],
+    )
+    .expect("closed reason may be opened again");
+
+    conn.execute(
+        "INSERT INTO forge_refresh_requests(request_id, object_key, reason, requested_seq)
+         VALUES ('refresh-1', 'issue:1', 'periodic', 20)",
+        [],
+    )
+    .expect("first pending refresh for key");
+    let error = conn
+        .execute(
+            "INSERT INTO forge_refresh_requests(request_id, object_key, reason, requested_seq)
+             VALUES ('refresh-2', 'issue:1', 'manual', 21)",
+            [],
+        )
+        .expect_err("a key may have only one pending refresh");
+    assert_constraint(&error, "UNIQUE constraint failed");
+    conn.execute(
+        "UPDATE forge_refresh_requests SET served_seq = 22 WHERE request_id = 'refresh-1'",
+        [],
+    )
+    .expect("serve the first refresh");
+    conn.execute(
+        "INSERT INTO forge_refresh_requests(request_id, object_key, reason, requested_seq)
+         VALUES ('refresh-2', 'issue:1', 'manual', 23)",
+        [],
+    )
+    .expect("served key may be requested again");
 }

@@ -172,6 +172,7 @@ pub fn write_submit(
 }
 
 pub fn run(runtime: &TestRuntime, config: &DaemonConfig, args: &[&str]) -> io::Result<Output> {
+    super::initialize_test_store(config)?;
     let config_path = write_config(runtime, config)?;
     let mut command = Command::new(env!("CARGO_BIN_EXE_thala"));
     command

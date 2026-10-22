@@ -1,0 +1,945 @@
+//! 逐 attempt 的憑證授予（規格 §8.4）。容器模式才把快取檔複製到 job HOME。
+
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Component, Path, PathBuf};
+
+use rusqlite::{params, Connection, OptionalExtension};
+use sha2::{Digest, Sha256};
+use thala_domain::agent::HarnessKind;
+use thala_domain::job::{
+    CredentialGrantId, CredentialGrantRecord, CredentialGrantStateKind, JobRef, UidPoolKind,
+};
+use thala_domain::projection::{DoctorEntry, DoctorKind};
+
+use crate::config::{DaemonConfig, DeploymentKind};
+
+/// launch 準備時把授予的憑證物化到 job HOME（§13.5）。
+pub fn materialize(connection: &Connection, config: &DaemonConfig, job: &JobRef) -> io::Result<()> {
+    if config.deployment != DeploymentKind::Container {
+        return Ok(());
+    }
+    if lease_pool(connection, job)?.is_some_and(|pool| pool == UidPoolKind::CandidateTest) {
+        return Ok(());
+    }
+    let Some((uid, gid)) = crate::uid_lease::active_lease_identity(connection, job)? else {
+        return Ok(());
+    };
+    let Some(harness) = job_harness(connection, job)? else {
+        return Ok(());
+    };
+    let files = grant_files(config, harness);
+    if files.is_empty() {
+        return Ok(());
+    }
+    let grants = thala_store::facts::load_credential_grants(connection, Some(job))
+        .map_err(io::Error::other)?;
+    let id = CredentialGrantId(format!("{}:{}:{}", job.job, job.attempt, grants.len()));
+    let existing = grant_for(connection, job)?;
+    let record = match existing {
+        Some(record) if record.state != CredentialGrantStateKind::Revoked => record,
+        _ => thala_store::write::create_credential_grant(connection, &id, job, harness, &files)
+            .map_err(|error| io::Error::other(error.to_string()))?,
+    };
+    let home = job_home(config, job);
+    let mut lines = Vec::new();
+    let mut missing = Vec::new();
+    for relative in &record.files {
+        match read_cache_bytes(config, relative)? {
+            Some(bytes) => {
+                let destination = home.join(relative);
+                write_private_file(&home, &destination, &bytes, uid, gid)?;
+                lines.push(format!("{relative} {}", sha256_hex(&bytes)));
+            }
+            None => missing.push(relative.clone()),
+        }
+    }
+    if !missing.is_empty() {
+        record_doctor(
+            config,
+            job,
+            DoctorKind::CredentialNotCopied,
+            &format!("憑證檔未複製：{}", missing.join(", ")),
+        )?;
+    }
+    write_digest(config, job, &lines)?;
+    thala_store::write::transition_credential_grant(
+        connection,
+        &record.id,
+        CredentialGrantStateKind::Materialized,
+        None,
+    )
+    .map_err(|error| io::Error::other(error.to_string()))?;
+    Ok(())
+}
+
+/// 收取交易提交後撤銷授予（§13.5）。刪除失敗保持 materialized，下一輪再試。
+pub fn revoke(connection: &Connection, config: &DaemonConfig, job: &JobRef) -> io::Result<()> {
+    if config.deployment != DeploymentKind::Container {
+        return Ok(());
+    }
+    let Some(record) = grant_for(connection, job)? else {
+        return Ok(());
+    };
+    if record.state == CredentialGrantStateKind::Revoked {
+        return Ok(());
+    }
+    // Core cannot traverse the leased HOME. Its post-commit hook leaves the grant durable;
+    // daemon's root tick performs the removal before any lease can be released.
+    #[cfg(unix)]
+    if config
+        .core_uid
+        .is_some_and(|(uid, _)| uid != 0 && current_uid() == Some(uid))
+    {
+        return Ok(());
+    }
+    let home = job_home(config, job);
+    let digest_available = digest_path(config, job).is_file();
+    let recorded = read_digest_map(config, job)?;
+    let mut refreshed = record.refreshed_in_attempt == Some(true);
+    for relative in &record.files {
+        match read_grant_bytes(&home, relative) {
+            Ok(bytes) => {
+                let now = sha256_hex(&bytes);
+                if recorded
+                    .get(relative)
+                    .is_some_and(|previous| previous != &now)
+                {
+                    refreshed = true;
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => refreshed = true,
+            Err(error) => {
+                record_doctor(
+                    config,
+                    job,
+                    DoctorKind::CredentialRevokeFailed,
+                    &format!("憑證讀取失敗：{error}"),
+                )?;
+                return Ok(());
+            }
+        }
+    }
+    if refreshed && record.refreshed_in_attempt != Some(true) {
+        record_doctor(
+            config,
+            job,
+            DoctorKind::CredentialRefreshedInAttempt,
+            "attempt 內的憑證檔與授予摘要不同",
+        )?;
+        let _ = thala_store::write::transition_credential_grant(
+            connection,
+            &record.id,
+            CredentialGrantStateKind::Materialized,
+            Some(true),
+        );
+    }
+    if let Err(error) = delete_grant_files(&home, &record.files) {
+        record_doctor(
+            config,
+            job,
+            DoctorKind::CredentialRevokeFailed,
+            &format!("撤銷憑證檔失敗：{error}"),
+        )?;
+        return Ok(());
+    }
+    let _ = fs::remove_file(digest_path(config, job));
+    thala_store::write::transition_credential_grant(
+        connection,
+        &record.id,
+        CredentialGrantStateKind::Revoked,
+        if refreshed {
+            Some(true)
+        } else {
+            digest_available.then_some(false)
+        },
+    )
+    .map_err(|error| io::Error::other(error.to_string()))?;
+    Ok(())
+}
+
+pub(crate) fn revoked(connection: &Connection, job: &JobRef) -> io::Result<bool> {
+    Ok(grant_for(connection, job)?.map_or(true, |grant| {
+        grant.state == CredentialGrantStateKind::Revoked
+    }))
+}
+
+/// 已收取但撤銷未完成的授予，在租約 tick 再試一次。
+pub fn retry_revoke(connection: &Connection, config: &DaemonConfig) -> io::Result<()> {
+    if config.deployment != DeploymentKind::Container {
+        return Ok(());
+    }
+    let grants = thala_store::facts::load_credential_grants(connection, None)
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    for grant in grants {
+        if grant.state == CredentialGrantStateKind::Revoked {
+            continue;
+        }
+        if job_collected(connection, &grant.job)? {
+            revoke(connection, config, &grant.job)?;
+        }
+    }
+    Ok(())
+}
+
+/// Anthropic workspace ID for tokens not scoped to a workspace; the pi wrapper turns it into
+/// the `anthropic-workspace-id` header.
+const PI_WORKSPACE_ID_FILE: &str = "pi/workspace-id";
+
+fn grant_files(config: &DaemonConfig, harness: HarnessKind) -> Vec<String> {
+    let mut files = config
+        .harness_tables
+        .iter()
+        .find(|table| table.harness == harness)
+        .map(|table| table.credential_files.clone())
+        .unwrap_or_default();
+    if harness == HarnessKind::Pi {
+        for profile in &config.api_profiles {
+            if !profile.key_file.trim().is_empty() {
+                files.push(profile.key_file.clone());
+            }
+        }
+        // m4-wp14-vendor-r1-rulings (6): optional, granted only when the source provides it, so
+        // workspace-scoped keys do not produce a CredentialNotCopied doctor entry.
+        if read_cache_bytes(config, PI_WORKSPACE_ID_FILE)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            files.push(PI_WORKSPACE_ID_FILE.to_owned());
+        }
+    }
+    files.sort();
+    files.dedup();
+    files
+        .into_iter()
+        .filter(|file| {
+            let path = Path::new(file);
+            !file.trim().is_empty() && !path.is_absolute() && !file.contains("..")
+        })
+        .collect()
+}
+
+fn read_cache_bytes(config: &DaemonConfig, relative: &str) -> io::Result<Option<Vec<u8>>> {
+    let cache = Path::new(&config.paths.credential_cache_dir);
+    for name in cache_names(relative) {
+        if let Some(bytes) = crate::cred::read_cached(cache, &name)? {
+            return Ok(Some(bytes));
+        }
+    }
+    Ok(None)
+}
+
+fn cache_names(relative: &str) -> Vec<String> {
+    let mut names = vec![relative.to_owned()];
+    let path = Path::new(relative);
+    for (home, source) in [(".codex", "codex"), (".claude", "claude")] {
+        if let Ok(suffix) = path.strip_prefix(home) {
+            names.push(join_mapped(source, suffix));
+        }
+        if let Ok(suffix) = path.strip_prefix(source) {
+            names.push(join_mapped(home, suffix));
+        }
+    }
+    names
+}
+
+fn join_mapped(prefix: &str, suffix: &Path) -> String {
+    if suffix.as_os_str().is_empty() {
+        prefix.to_owned()
+    } else {
+        Path::new(prefix).join(suffix).display().to_string()
+    }
+}
+
+fn write_private_file(
+    home: &Path,
+    destination: &Path,
+    bytes: &[u8],
+    uid: u32,
+    gid: u32,
+) -> io::Result<()> {
+    if let Some(parent) = destination.parent() {
+        prepare_parents(home, parent, uid, gid)?;
+    }
+    match fs::symlink_metadata(destination) {
+        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
+            fs::remove_file(destination)?
+        }
+        Ok(_) => return Err(io::Error::other("grant destination must be a regular file")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(destination)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    set_mode(destination, 0o600)?;
+    best_effort_owner(destination, uid, gid)
+}
+
+fn prepare_parents(home: &Path, parent: &Path, uid: u32, gid: u32) -> io::Result<()> {
+    let relative = parent.strip_prefix(home).map_err(io::Error::other)?;
+    let mut cursor = home.to_path_buf();
+    for component in std::iter::once(None).chain(relative.components().map(Some)) {
+        if let Some(component) = component {
+            if !matches!(component, Component::Normal(_)) {
+                return Err(io::Error::other("unsafe grant parent"));
+            }
+            cursor.push(component);
+        }
+        match fs::symlink_metadata(&cursor) {
+            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir_all(&cursor)?;
+            }
+            _ => return Err(io::Error::other("grant parent must be a real directory")),
+        }
+        set_mode(&cursor, 0o700)?;
+        best_effort_owner(&cursor, uid, gid)?;
+    }
+    Ok(())
+}
+
+fn grant_path(home: &Path, relative: &str, prune_links: bool) -> io::Result<Option<PathBuf>> {
+    let relative = Path::new(relative);
+    if relative.as_os_str().is_empty()
+        || !relative
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsafe grant path",
+        ));
+    }
+    let mut cursor = home.to_path_buf();
+    if !fs::symlink_metadata(home)?.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "grant HOME is not a directory",
+        ));
+    }
+    for component in relative.components() {
+        cursor.push(component);
+        match fs::symlink_metadata(&cursor) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                if prune_links {
+                    fs::remove_file(&cursor)?;
+                    return Ok(None);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "grant path contains a symlink",
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(Some(cursor))
+}
+
+fn read_grant_bytes(home: &Path, relative: &str) -> io::Result<Vec<u8>> {
+    let path = grant_path(home, relative, false)?
+        .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "grant is not a regular file",
+        ));
+    }
+    const LIMIT: u64 = 16 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > LIMIT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "grant exceeds read bound",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn delete_grant_files(home: &Path, files: &[String]) -> io::Result<()> {
+    for relative in files {
+        let path = match grant_path(home, relative, true) {
+            Ok(Some(path)) => path,
+            Ok(None) => continue,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        match fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+            Ok(metadata) if metadata.file_type().is_symlink() => fs::remove_file(&path)?,
+            Ok(_) => fs::remove_file(&path)?,
+        }
+    }
+    Ok(())
+}
+
+fn write_digest(config: &DaemonConfig, job: &JobRef, lines: &[String]) -> io::Result<()> {
+    let path = digest_path(config, job);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+        set_mode(parent, 0o700)?;
+    }
+    let mut body = lines.join("\n");
+    if !body.is_empty() {
+        body.push('\n');
+    }
+    fs::write(&path, body)?;
+    set_mode(&path, 0o600)
+}
+
+fn read_digest_map(
+    config: &DaemonConfig,
+    job: &JobRef,
+) -> io::Result<std::collections::BTreeMap<String, String>> {
+    let path = digest_path(config, job);
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Default::default()),
+        Err(error) => return Err(error),
+    };
+    let mut map = std::collections::BTreeMap::new();
+    for line in text.lines() {
+        if let Some((relative, digest)) = line.split_once(' ') {
+            map.insert(relative.to_owned(), digest.to_owned());
+        }
+    }
+    Ok(map)
+}
+
+fn digest_path(config: &DaemonConfig, job: &JobRef) -> PathBuf {
+    let parent = Path::new(&config.paths.credential_cache_dir)
+        .parent()
+        .unwrap_or_else(|| Path::new("."));
+    parent
+        .join("grants")
+        .join(format!("{}@{}", job.job, job.attempt))
+}
+
+fn job_home(config: &DaemonConfig, job: &JobRef) -> PathBuf {
+    Path::new(&config.paths.job_home_root).join(format!("{}@{}", job.job, job.attempt))
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn grant_for(connection: &Connection, job: &JobRef) -> io::Result<Option<CredentialGrantRecord>> {
+    let grants = thala_store::facts::load_credential_grants(connection, Some(job))
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    Ok(grants.into_iter().max_by_key(|grant| grant.seq))
+}
+
+fn job_harness(connection: &Connection, job: &JobRef) -> io::Result<Option<HarnessKind>> {
+    let tag: Option<String> = connection
+        .query_row(
+            "SELECT agent_harness FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            params![job.job.as_ref(), job.attempt],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    tag.map(|tag| {
+        serde_json::from_value(serde_json::Value::String(tag))
+            .map_err(|error| io::Error::other(error.to_string()))
+    })
+    .transpose()
+}
+
+fn lease_pool(connection: &Connection, job: &JobRef) -> io::Result<Option<UidPoolKind>> {
+    let pool: Option<String> = connection
+        .query_row(
+            "SELECT pool FROM uid_leases
+             WHERE job_id = ?1 AND attempt = ?2 AND released_seq IS NULL",
+            params![job.job.as_ref(), job.attempt],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    pool.map(|pool| {
+        serde_json::from_value(serde_json::Value::String(pool))
+            .map_err(|error| io::Error::other(error.to_string()))
+    })
+    .transpose()
+}
+
+fn job_collected(connection: &Connection, job: &JobRef) -> io::Result<bool> {
+    let collected: Option<i64> = connection
+        .query_row(
+            "SELECT terminal_collected FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            params![job.job.as_ref(), job.attempt],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    Ok(collected.is_none() || collected == Some(1))
+}
+
+fn record_doctor(
+    config: &DaemonConfig,
+    job: &JobRef,
+    kind: DoctorKind,
+    detail: &str,
+) -> io::Result<()> {
+    let path = Path::new(&config.paths.state_dir).join("daemon-doctor.json");
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut entries = fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Vec<DoctorEntry>>(&bytes).ok())
+        .unwrap_or_default();
+    let entry = DoctorEntry {
+        kind,
+        claim: claim_for(config, job)?,
+        job: Some(job.clone()),
+        detail: detail.to_owned(),
+    };
+    if !entries.contains(&entry) {
+        entries.push(entry);
+        crate::envelope_io::write_doctor_entries(Path::new(&config.paths.state_dir), &entries)?;
+    }
+    Ok(())
+}
+
+fn claim_for(
+    config: &DaemonConfig,
+    _job: &JobRef,
+) -> io::Result<Option<thala_domain::ids::ClaimId>> {
+    let _ = config;
+    Ok(None)
+}
+
+fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+    }
+    #[cfg(not(unix))]
+    let _ = (path, mode);
+    Ok(())
+}
+
+fn best_effort_owner(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
+    #[cfg(all(test, unix))]
+    if current_uid() != Some(0) {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        match crate::platform::unix::set_owner(path, uid, gid) {
+            Ok(()) => Ok(()),
+            Err(error)
+                if error.kind() == io::ErrorKind::PermissionDenied && current_uid() != Some(0) =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, uid, gid);
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn current_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata("/proc/self")
+        .ok()
+        .map(|metadata| metadata.uid())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    use thala_domain::ids::JobId;
+    use thala_domain::job::JobRef;
+
+    use super::{grant_files, materialize, PI_WORKSPACE_ID_FILE};
+    use crate::config::DaemonConfig;
+    use thala_domain::agent::HarnessKind;
+
+    const SECRET: &[u8] = b"pi-key-bytes-not-for-launch-or-sqlite";
+
+    fn fixture() -> (
+        tempfile::TempDir,
+        DaemonConfig,
+        thala_store::connection::StoreConnectionReceipt,
+        JobRef,
+    ) {
+        fixture_for("pi")
+    }
+
+    fn fixture_for(
+        harness: &str,
+    ) -> (
+        tempfile::TempDir,
+        DaemonConfig,
+        thala_store::connection::StoreConnectionReceipt,
+        JobRef,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let mut paths = crate::config::runtime_paths_from(root, root);
+        paths.state_dir = root.join("state").display().to_string();
+        paths.state_db = root.join("state.db").display().to_string();
+        paths.job_home_root = root.join("homes").display().to_string();
+        paths.credential_cache_dir = root.join("cache").display().to_string();
+        paths.credential_source_dir = root.join("source").display().to_string();
+        let secret = SECRET;
+        let cache_key = Path::new(&paths.credential_cache_dir).join("pi/key");
+        fs::create_dir_all(cache_key.parent().unwrap()).unwrap();
+        fs::write(&cache_key, secret).unwrap();
+        let mut config = serde_json::from_value::<DaemonConfig>(serde_json::json!({
+            "paths": paths,
+            "repo_dir": root.join("repo"),
+            "harness_tables": [],
+            "persona_uids": {},
+            "core_uid": null,
+            "same_uid_execution_enabled": false,
+            "discovery_concurrency": 1,
+            "launch_quota_max_age_secs": 60,
+            "job_timeout_secs": {},
+            "gate_timeout_secs": 60,
+            "straggler_grace_secs": 1,
+            "kill_grace_secs": 1,
+            "retention_secs": 60,
+            "tick_interval_ms": 50,
+            "worktree_capacity": 2,
+            "job_git_identity": ["thala", "thala@example.invalid"],
+            "powershell_bin": "pwsh",
+            "inherited_env": {},
+            "toolchain_executables": {},
+            "deployment": "container",
+            "api_profiles": [{
+                "profile": "pi",
+                "endpoint": "azure_open_ai",
+                "base_url": "https://example.invalid",
+                "models": ["model"],
+                "key_file": "pi/key",
+                "unit_kind": "kilo_tokens",
+                "reserve_units_per_job": 1,
+                "budget_version": 1
+            }]
+        }))
+        .unwrap();
+        config.paths.state_db = root.join("state.db").display().to_string();
+        let connection =
+            thala_store::connection::open_path(Path::new(&config.paths.state_db)).unwrap();
+        connection
+            .execute_batch(&format!(
+                "INSERT INTO specs(spec_id, version, content_json, content_digest, created_seq)
+                   VALUES ('spec-1', 1, '{{}}', 'd-spec', 1);
+                 INSERT INTO workflows(workflow_identity, kind, version, definition_json)
+                   VALUES ('wf-1', 'classify_children', 1, '{{}}');
+                 INSERT INTO claims(claim_id, root_claim_id, parent_claim_id, issue_ref, repo,
+                                    target_branch, spec_id, spec_version, workflow_identity,
+                                    authorization_version, created_seq)
+                   VALUES ('claim-1', 'claim-1', NULL, NULL, 'org/repo', 'main', 'spec-1', 1,
+                           'wf-1', 1, 2);
+                 INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness,
+                                  agent_model, shell, stage_contract_digest, input_manifest_digest,
+                                  input_manifest_json, skill_list_digest, reservation_id,
+                                  generation, state, is_current, terminal_collected, created_seq)
+                   VALUES ('job-1', 1, 'claim-1', 'stage-1', 'builder', '{harness}', 'model', 'bash',
+                           'd-stage', 'd-manifest', '{{}}', 'd-skills', 'res-1', 0, 'launched', 1,
+                           0, 3);
+                 INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq)
+                   VALUES ('job-1:1', 'builder', 39999, 39999, 'job-1', 1, 4);",
+            ))
+            .unwrap();
+        let job = JobRef {
+            job: JobId::from("job-1"),
+            attempt: 1,
+        };
+        (directory, config, connection, job)
+    }
+
+    #[test]
+    fn m4_vendor_pi_workspace_id_is_granted_only_when_synced() {
+        let (directory, config, connection, job) = fixture();
+        let root = directory.path();
+        assert_eq!(grant_files(&config, HarnessKind::Pi), ["pi/key"]);
+        materialize(&connection, &config, &job).unwrap();
+        assert!(!root.join("homes/job-1@1/pi/workspace-id").exists());
+
+        let cache = Path::new(&config.paths.credential_cache_dir).join(PI_WORKSPACE_ID_FILE);
+        fs::write(&cache, b"wrkspc_fixture\n").unwrap();
+        assert_eq!(
+            grant_files(&config, HarnessKind::Pi),
+            ["pi/key", "pi/workspace-id"]
+        );
+        assert!(grant_files(&config, HarnessKind::Codex).is_empty());
+    }
+
+    #[test]
+    fn s17_1_pi_key_never_in_launch_json_or_sqlite() {
+        let (directory, config, connection, job) = fixture();
+        let root = directory.path();
+        let secret = SECRET;
+        materialize(&connection, &config, &job).unwrap();
+        let granted = root.join("homes/job-1@1/pi/key");
+        assert_eq!(fs::read(&granted).unwrap(), secret);
+        let mode = fs::metadata(&granted).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let home = root.join("homes/job-1@1").display().to_string();
+        let environment = crate::launch::container_job_environment(&config, &job, &home, 39999);
+        let launch_json = serde_json::to_vec(&environment).unwrap();
+        assert!(
+            !launch_json
+                .windows(secret.len())
+                .any(|window| window == secret),
+            "pi key bytes were copied into the launch environment"
+        );
+        connection
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+        drop(connection);
+        for name in ["state.db", "state.db-wal", "state.db-shm"] {
+            let path = root.join(name);
+            if path.exists() {
+                let bytes = fs::read(&path).unwrap();
+                assert!(
+                    !bytes.windows(secret.len()).any(|window| window == secret),
+                    "{name} contains pi key bytes"
+                );
+            }
+        }
+    }
+    #[test]
+    fn s17c_5_materialized_grant_rebuilt_after_abandoned_home() {
+        let (directory, config, connection, job) = fixture();
+        materialize(&connection, &config, &job).unwrap();
+        let home = directory.path().join("homes/job-1@1");
+        fs::remove_dir_all(&home).unwrap();
+        materialize(&connection, &config, &job).unwrap();
+        assert_eq!(fs::read(home.join("pi/key")).unwrap(), SECRET);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn s17c_5_materialize_rejects_symlink_parent() {
+        let (directory, config, connection, job) = fixture();
+        let home = directory.path().join("homes/job-1@1");
+        fs::create_dir_all(&home).unwrap();
+        let outside = directory.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, home.join("pi")).unwrap();
+        assert!(materialize(&connection, &config, &job).is_err());
+        assert!(!outside.join("key").exists());
+    }
+
+    #[test]
+    fn s17c_5_credential_revoked_at_harvest_and_reconciled_after_crash() {
+        let (directory, config, connection, job) = fixture();
+        thala_store::write::create_credential_grant(
+            &connection,
+            &thala_domain::job::CredentialGrantId("partial-grant".into()),
+            &job,
+            thala_domain::agent::HarnessKind::Pi,
+            &["pi/key".into()],
+        )
+        .unwrap();
+        let partial = directory.path().join("homes/job-1@1/pi/key");
+        fs::create_dir_all(partial.parent().unwrap()).unwrap();
+        fs::write(&partial, SECRET).unwrap();
+        connection
+            .execute_batch(
+                "INSERT INTO job_results(job_id,attempt,result_seq,binding_json,outcome,acceptance)
+            VALUES('job-1',1,6,'{}','completed','applied');
+            UPDATE jobs SET terminal_collected=1, state='terminal';",
+            )
+            .unwrap();
+        super::retry_revoke(&connection, &config).unwrap();
+        assert!(!directory.path().join("homes/job-1@1/pi/key").exists());
+        assert_eq!(
+            super::grant_for(&connection, &job).unwrap().unwrap().state,
+            thala_domain::job::CredentialGrantStateKind::Revoked
+        );
+    }
+
+    #[test]
+    fn s17c_5_credential_refreshed_in_attempt_detected_not_written_back() {
+        let (directory, config, connection, job) = fixture();
+        materialize(&connection, &config, &job).unwrap();
+        fs::write(
+            directory.path().join("homes/job-1@1/pi/key"),
+            b"refreshed-key",
+        )
+        .unwrap();
+        super::revoke(&connection, &config, &job).unwrap();
+        let record = super::grant_for(&connection, &job).unwrap().unwrap();
+        assert_eq!(record.refreshed_in_attempt, Some(true));
+        assert_eq!(
+            fs::read(directory.path().join("cache/pi/key")).unwrap(),
+            SECRET
+        );
+        let doctor =
+            fs::read_to_string(Path::new(&config.paths.state_dir).join("daemon-doctor.json"))
+                .unwrap();
+        assert!(doctor.contains("credential_refreshed_in_attempt"));
+    }
+
+    #[test]
+    fn s17c_5_revoke_records_false_with_digest_and_none_after_tmpfs_loss() {
+        for lost in [false, true] {
+            let (_directory, config, connection, job) = fixture();
+            materialize(&connection, &config, &job).unwrap();
+            if lost {
+                fs::remove_file(super::digest_path(&config, &job)).unwrap();
+            }
+            super::revoke(&connection, &config, &job).unwrap();
+            assert_eq!(
+                super::grant_for(&connection, &job)
+                    .unwrap()
+                    .unwrap()
+                    .refreshed_in_attempt,
+                if lost { None } else { Some(false) }
+            );
+        }
+    }
+
+    #[test]
+    fn s17d_1_candidate_test_receives_no_credentials() {
+        let (directory, config, connection, job) = fixture();
+        connection
+            .execute("UPDATE uid_leases SET pool='candidate_test'", [])
+            .unwrap();
+        materialize(&connection, &config, &job).unwrap();
+        assert!(super::grant_for(&connection, &job).unwrap().is_none());
+        assert!(!directory.path().join("homes/job-1@1/pi/key").exists());
+    }
+
+    #[test]
+    fn s17c_5_revoke_never_follows_a_job_replaced_credential_parent() {
+        use std::os::unix::fs::symlink;
+        let (directory, config, connection, job) = fixture();
+        materialize(&connection, &config, &job).unwrap();
+        let outside = directory.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("key"), b"must survive").unwrap();
+        let parent = directory.path().join("homes/job-1@1/pi");
+        fs::remove_dir_all(&parent).unwrap();
+        symlink(&outside, &parent).unwrap();
+        super::revoke(&connection, &config, &job).unwrap();
+        assert_eq!(fs::read(outside.join("key")).unwrap(), b"must survive");
+        assert!(parent.symlink_metadata().is_err());
+    }
+
+    #[test]
+    fn s17c_5_credential_granted_only_for_selected_harness() {
+        let (directory, mut config, connection, job) = fixture_for("claude");
+        config.harness_tables = vec![
+            serde_json::from_str(include_str!("../harness/claude.json")).unwrap(),
+            serde_json::from_str(include_str!("../harness/codex.json")).unwrap(),
+        ];
+        for (harness, relative) in [
+            ("codex", ".codex/auth.json"),
+            ("claude", ".claude/.credentials.json"),
+        ] {
+            let cache = Path::new(&config.paths.credential_cache_dir).join(relative);
+            fs::create_dir_all(cache.parent().unwrap()).unwrap();
+            fs::write(cache, harness).unwrap();
+        }
+        materialize(&connection, &config, &job).unwrap();
+        let home = directory.path().join("homes/job-1@1");
+        assert_eq!(
+            fs::read(home.join(".claude/.credentials.json")).unwrap(),
+            b"claude"
+        );
+        assert!(!home.join(".codex").exists());
+        assert!(!home.join("pi").exists());
+        assert_eq!(
+            super::grant_for(&connection, &job).unwrap().unwrap().files,
+            [".claude/.credentials.json"]
+        );
+    }
+
+    #[test]
+    fn s11_6_host_config_files_never_supplied() {
+        let (directory, config, connection, job) = fixture();
+        for parent in [
+            &config.paths.credential_cache_dir,
+            &config.paths.credential_source_dir,
+        ] {
+            fs::create_dir_all(parent).unwrap();
+            for name in [".claude.json", "config.toml"] {
+                fs::write(Path::new(parent).join(name), b"private host configuration").unwrap();
+            }
+        }
+        materialize(&connection, &config, &job).unwrap();
+        let home = directory.path().join("homes/job-1@1");
+        assert!(home.join("pi/key").is_file());
+        for name in [".claude.json", "config.toml"] {
+            assert!(!home.join(name).exists());
+        }
+    }
+
+    #[test]
+    fn s17c_5_refreshed_token_not_written_back() {
+        let (directory, config, connection, job) = fixture();
+        let source = Path::new(&config.paths.credential_source_dir).join("pi/key");
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::write(&source, SECRET).unwrap();
+        materialize(&connection, &config, &job).unwrap();
+        fs::write(
+            directory.path().join("homes/job-1@1/pi/key"),
+            b"refreshed token",
+        )
+        .unwrap();
+        super::revoke(&connection, &config, &job).unwrap();
+        connection.execute_batch("UPDATE jobs SET is_current=0;
+            INSERT INTO jobs(job_id,attempt,claim_id,stage_id,persona,agent_harness,agent_model,
+                shell,stage_contract_digest,input_manifest_digest,input_manifest_json,skill_list_digest,
+                reservation_id,generation,state,is_current,terminal_collected,created_seq)
+            SELECT job_id,2,claim_id,stage_id,persona,agent_harness,agent_model,shell,
+                stage_contract_digest,input_manifest_digest,input_manifest_json,skill_list_digest,
+                'reservation-2',generation,state,1,0,7 FROM jobs WHERE attempt=1;
+            INSERT INTO uid_leases(lease_id,pool,uid,gid,job_id,attempt,leased_seq)
+                VALUES('job-1:2','builder',39998,39998,'job-1',2,8);").unwrap();
+        let next = JobRef {
+            job: job.job,
+            attempt: 2,
+        };
+        materialize(&connection, &config, &next).unwrap();
+        assert_eq!(
+            fs::read(directory.path().join("homes/job-1@2/pi/key")).unwrap(),
+            SECRET
+        );
+        assert_eq!(
+            fs::read(directory.path().join("cache/pi/key")).unwrap(),
+            SECRET
+        );
+        assert_eq!(fs::read(source).unwrap(), SECRET);
+    }
+}

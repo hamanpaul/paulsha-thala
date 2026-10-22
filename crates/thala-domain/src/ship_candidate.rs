@@ -30,6 +30,16 @@ pub enum MergeStrategy {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct ShipRefRecord {
+    pub ship_candidate: ShipCandidateId,
+    pub claim: ClaimId,
+    pub reference: String,
+    pub created_seq: Seq,
+    pub recycled_seq: Option<Seq>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TargetTip {
     pub repo: RepoId,
     pub branch: BranchName,

@@ -90,6 +90,59 @@ impl Budget {
 #[serde(transparent)]
 pub struct Units(pub u64);
 
+/// 預算單位；claim 使用 job 單位，pi API 使用千 token。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BudgetUnitKind {
+    JobUnits,
+    KiloTokens,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageSourceKind {
+    HarnessEvents,
+    ApiResponse,
+    Unobservable,
+}
+
+/// 每個 launched attempt 的真實用量。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsageRecord {
+    pub job: JobRef,
+    pub agent_model: crate::authorization::AgentModel,
+    pub source: UsageSourceKind,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub cost_micros: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SettlementOutcome {
+    pub usage: Option<Units>,
+    pub settle: Units,
+    pub release: Units,
+    pub overrun: Units,
+}
+
+/// status／inspect 的成本基礎資料。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CostView {
+    pub claim: ClaimId,
+    pub claim_tokens: u64,
+    pub root_tokens: u64,
+    pub claim_jobs_settled: Units,
+    pub api_settled: Units,
+    pub api_overrun: Units,
+    pub unobserved_jobs: u32,
+    pub cost_micros: Option<u64>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LedgerKind {
@@ -306,6 +359,81 @@ pub fn root_cost(
             .filter(|entry| entry.kind == LedgerKind::Settle && budget_ids.contains(&entry.budget))
             .fold(0_u64, |sum, entry| sum.saturating_add(entry.amount.0)),
     )
+}
+
+/// Converts observable API token counts to whole kilo tokens, rounding upward.
+///
+/// m4-wp14-vendor-r1-rulings (2): input, output, cache write and cache read each count as one
+/// token. The pi API budget limit is priced at the most expensive token, so every billed token
+/// (cache tokens are cheaper, never free) must count for the limit to bound spend.
+pub fn usage_units(unit: BudgetUnitKind, usage: &UsageRecord) -> Option<Units> {
+    if unit != BudgetUnitKind::KiloTokens || usage.source == UsageSourceKind::Unobservable {
+        return None;
+    }
+    let tokens = usage
+        .input_tokens
+        .saturating_add(usage.output_tokens)
+        .saturating_add(usage.cache_write_tokens)
+        .saturating_add(usage.cache_read_tokens);
+    let kilo_tokens = tokens / 1_000 + u64::from(tokens % 1_000 != 0);
+    Some(Units(kilo_tokens))
+}
+
+/// Settles no more than the reserved amount; excess observable usage is tracked separately.
+pub fn settlement_for(
+    unit: BudgetUnitKind,
+    reserved: Units,
+    usage: Option<&UsageRecord>,
+) -> SettlementOutcome {
+    if unit == BudgetUnitKind::JobUnits {
+        return SettlementOutcome {
+            usage: None,
+            settle: reserved,
+            release: Units(0),
+            overrun: Units(0),
+        };
+    }
+
+    let actual = usage.and_then(|record| usage_units(unit, record));
+    let settle = actual.map_or(reserved, |actual| Units(actual.0.min(reserved.0)));
+    let overrun = actual.map_or(Units(0), |actual| Units(actual.0.saturating_sub(settle.0)));
+    SettlementOutcome {
+        usage: actual,
+        settle,
+        release: Units(reserved.0.saturating_sub(settle.0)),
+        overrun,
+    }
+}
+
+pub fn api_budget_provider(profile: &str) -> String {
+    format!("pi:{profile}")
+}
+
+pub fn api_budget_id(profile: &str, version: u32) -> BudgetId {
+    BudgetId(format!("api:pi:{profile}:v{version}"))
+}
+
+/// Profile remaining after all versions' reservations, settlements, and overruns.
+pub fn api_profile_remaining(
+    active_limit: Units,
+    consumed_all_versions: Units,
+    overrun_all_versions: Units,
+) -> Units {
+    Units(
+        active_limit
+            .0
+            .saturating_sub(consumed_all_versions.0)
+            .saturating_sub(overrun_all_versions.0),
+    )
+}
+
+/// Suppresses pi dispatch when less than one complete job reservation remains.
+pub fn pi_dispatchable_remaining(profile_remaining: Units, reserve_per_job: Units) -> Units {
+    if profile_remaining.0 < reserve_per_job.0 {
+        Units(0)
+    } else {
+        profile_remaining
+    }
 }
 
 #[cfg(test)]

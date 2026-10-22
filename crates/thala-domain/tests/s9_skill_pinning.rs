@@ -42,6 +42,7 @@ fn invalid_skill_list(digest: Digest) -> SkillListSnapshot {
             },
         }],
         scanned_seq: Seq(101),
+        source: None,
     }
 }
 
@@ -88,6 +89,7 @@ fn s9_skill_pinning() {
             validation: SkillValidation::Valid,
         }],
         scanned_seq: Seq(101),
+        source: None,
     };
     let old_list_digest = old_list.list_digest();
     let mut old_manifest = original_job.input.clone();
@@ -116,6 +118,7 @@ fn s9_skill_pinning() {
             validation: SkillValidation::Valid,
         }],
         scanned_seq: Seq(102),
+        source: None,
     };
     let mut new_manifest = pinned_old_job.input.clone();
     new_manifest.skill_list_digest = new_list.list_digest();
@@ -191,6 +194,7 @@ fn s9_launch_time_skill_list_readable_by_digest() {
             validation: SkillValidation::Valid,
         }],
         scanned_seq: Seq(launch_list.scanned_seq.0 + 1),
+        source: None,
     };
     let current_digest = current_list.list_digest();
     fixture.facts.snapshots.insert(
@@ -921,6 +925,7 @@ fn s9_skill_update_keeps_old_plan_valid_and_new_job_uses_new_digest() {
             validation: SkillValidation::Valid,
         }],
         scanned_seq: old_seq,
+        source: None,
     };
     let l1_digest = list1.list_digest();
     facts.snapshots.insert(
@@ -974,6 +979,7 @@ fn s9_skill_update_keeps_old_plan_valid_and_new_job_uses_new_digest() {
             validation: SkillValidation::Valid,
         }],
         scanned_seq: new_seq,
+        source: None,
     };
     let review_stage = facts
         .plan
@@ -1064,6 +1070,7 @@ fn s9_skill_update_keeps_old_plan_valid_and_new_job_uses_new_digest() {
             validation: SkillValidation::Valid,
         }],
         scanned_seq: new_seq,
+        source: None,
     };
     let mut missing_skill = natural_facts.clone();
     missing_skill.snapshots.insert(
@@ -1112,6 +1119,7 @@ fn s9_skill_update_keeps_old_plan_valid_and_new_job_uses_new_digest() {
                     validation: SkillValidation::Valid,
                 }],
                 scanned_seq: old_seq,
+                source: None,
             }),
         )
         .expect("L1 skill snapshot is valid for the wrong-pin counterexample"),
@@ -1281,6 +1289,7 @@ proptest! {
         let list = SkillListSnapshot {
             entries,
             scanned_seq: Seq(1),
+            source: None,
         };
         let stage = thala_domain::plan::Stage {
             id: StageId::from("review"),
@@ -1316,6 +1325,7 @@ fn s9_m3_name_resolution_retires_old_digest_with_adopted_list() {
             validation: SkillValidation::Valid,
         }],
         scanned_seq: Seq(1),
+        source: None,
     };
     let latest = SkillListSnapshot {
         entries: vec![
@@ -1335,6 +1345,7 @@ fn s9_m3_name_resolution_retires_old_digest_with_adopted_list() {
             },
         ],
         scanned_seq: Seq(2),
+        source: None,
     };
     let stage = thala_domain::plan::Stage {
         id: StageId::from("review"),
@@ -1401,6 +1412,7 @@ fn s9_m3_explicit_pin_removed_fails_closed() {
             validation: SkillValidation::Valid,
         }],
         scanned_seq: Seq(1),
+        source: None,
     };
     let latest = SkillListSnapshot {
         entries: vec![SkillListEntry {
@@ -1410,6 +1422,7 @@ fn s9_m3_explicit_pin_removed_fails_closed() {
             validation: SkillValidation::Valid,
         }],
         scanned_seq: Seq(2),
+        source: None,
     };
     let stage = thala_domain::plan::Stage {
         id: StageId::from("review"),
@@ -1458,6 +1471,7 @@ fn s9_wp1_r9_non_required_adopted_digest_is_preserved() {
             },
         ],
         scanned_seq: Seq(1),
+        source: None,
     };
     let latest = SkillListSnapshot {
         entries: vec![
@@ -1475,6 +1489,7 @@ fn s9_wp1_r9_non_required_adopted_digest_is_preserved() {
             },
         ],
         scanned_seq: Seq(2),
+        source: None,
     };
     let stage = thala_domain::plan::Stage {
         id: StageId::from("review"),

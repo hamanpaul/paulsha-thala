@@ -9,6 +9,7 @@ publish = false
 [features]
 default = []
 fixtures = []
+test-support = []
 
 [dependencies]
 thala-domain.workspace = true
@@ -16,7 +17,11 @@ rusqlite.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
+thala-store = { path = ".", features = ["test-support"] }
 thala-testkit.workspace = true
 tempfile.workspace = true
 

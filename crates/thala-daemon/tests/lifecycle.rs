@@ -51,7 +51,7 @@ fn wait_for_ready(
     runtime: &common::TestRuntime,
 ) -> serde_json::Value {
     let path = std::path::Path::new(&runtime.paths.state_dir).join("daemon-ready.json");
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut progress = ProgressWait::new();
     loop {
         if let Ok(bytes) = fs::read(&path) {
             let ready: serde_json::Value =
@@ -68,11 +68,7 @@ fn wait_for_ready(
                 common::wp7::runtime_directory_diagnostic(Path::new(&runtime.paths.state_dir))
             );
         }
-        assert!(
-            Instant::now() < deadline,
-            "daemon did not become ready; {}",
-            common::wp7::runtime_directory_diagnostic(Path::new(&runtime.paths.state_dir))
-        );
+        progress.check(runtime, daemon, "daemon did not publish its own readiness");
         thread::sleep(Duration::from_millis(20));
     }
 }
@@ -143,21 +139,19 @@ fn s11_12_daemon_startup_inventory_and_launch_quota_reread() {
     // Discovery runs one harness command at a time (discovery_concurrency = 1), and each fake
     // harness is a fresh Windows process. The loop returns as soon as the inventory is complete, so
     // this bound only matters when the runner is slow.
-    let startup_deadline = Instant::now() + Duration::from_secs(60);
-    let startup_logs = loop {
-        let logs = common::discovery::argv_log(&runtime).unwrap();
-        if has_startup_inventory(&logs) {
-            break logs;
-        }
-        assert!(
-            Instant::now() < startup_deadline,
-            "daemon did not inventory every configured harness: {logs:?}\n{}\n{}\ndaemon stderr:\n{}",
-            common::wp7::harness_executable_diagnostic(&config.harness_executables),
-            discovery_store_diagnostic(&runtime),
-            common::daemon::stderr_text(&daemon.0)
-        );
-        thread::sleep(Duration::from_millis(20));
-    };
+    let startup_logs = wait_with_progress(
+        "daemon inventorying all configured harnesses",
+        Duration::from_secs(30),
+        Duration::from_secs(120),
+        || {
+            let logs = common::discovery::argv_log(&runtime).unwrap();
+            (
+                has_startup_inventory(&logs).then_some(logs),
+                discovery_progress(&runtime),
+            )
+        },
+        || discovery_wait_diagnostic(&runtime, &daemon.0),
+    );
 
     // Let the inventory age past the launch freshness bound before a Ready job appears. Launch
     // compares whole wall-clock seconds with the observation the daemon persisted, so the wait
@@ -334,7 +328,7 @@ fn m3_wp13_daemon_refused_discovery_keeps_previous_snapshot() {
     drop(common::launch::open_test_store(&runtime).unwrap());
 
     // First start: the healthy environment inventories the agents and persists a snapshot.
-    let previous = {
+    {
         let mut daemon = RunningDaemon(common::daemon::spawn_daemon(&runtime, &config).unwrap());
         wait_for_ready(&mut daemon.0, &runtime);
         wait_with_progress(
@@ -347,8 +341,11 @@ fn m3_wp13_daemon_refused_discovery_keeps_previous_snapshot() {
                 (found, discovery_progress(&runtime))
             },
             || discovery_wait_diagnostic(&runtime, &daemon.0),
-        )
-    };
+        );
+    }
+    // The first run may still persist a later per-harness pass while its daemon and Core wind down
+    // (m4-wp5-r15-rulings). Baseline is the last snapshot once the first run has gone quiet.
+    let previous = settled_agent_capability_snapshot(&runtime);
 
     // Second start: the discovery environment cannot be built, because the toolchain path is missing.
     config.toolchain_executables.insert(
@@ -395,7 +392,7 @@ fn m3_wp13_daemon_refused_discovery_keeps_previous_snapshot() {
     );
 
     let request = MonitorRequest {
-        protocol: MonitorProtocolVersion(1),
+        protocol: MonitorProtocolVersion(2),
         query: MonitorQuery::Doctor,
     };
     match thala_daemon::monitor::client::request(&config.paths.monitor_endpoint, &request)
@@ -411,6 +408,27 @@ fn m3_wp13_daemon_refused_discovery_keeps_previous_snapshot() {
 }
 
 /// Row count, newest sequence, and body of the agent_capability snapshots; `None` when unreadable.
+/// Waits until the latest agent snapshot stays unchanged for one second (bounded at 60 seconds).
+fn settled_agent_capability_snapshot(runtime: &common::TestRuntime) -> (i64, i64, String) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let mut last = latest_agent_capability_snapshot(runtime);
+    let mut stable_since = std::time::Instant::now();
+    loop {
+        thread::sleep(Duration::from_millis(100));
+        let current = latest_agent_capability_snapshot(runtime);
+        if current != last {
+            last = current;
+            stable_since = std::time::Instant::now();
+        } else if last.is_some() && stable_since.elapsed() >= Duration::from_secs(1) {
+            return last.unwrap();
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "first daemon run never settled its agent snapshot: {last:?}"
+        );
+    }
+}
+
 fn latest_agent_capability_snapshot(runtime: &common::TestRuntime) -> Option<(i64, i64, String)> {
     let connection = thala_store::connection::open_path(Path::new(&runtime.paths.state_db)).ok()?;
     let count: i64 = connection
@@ -566,18 +584,30 @@ fn launch_fixture_with_report(
 }
 
 fn wait_for_runtime_file(runtime: &common::TestRuntime, job: &thala_domain::job::Job) {
-    let path = Path::new(&runtime.paths.runtime_root)
-        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt))
-        .join("runtime.json");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !path.is_file() {
-        assert!(
-            Instant::now() < deadline,
-            "wrapper did not write runtime.json; {}",
-            common::wp7::launch_tree_diagnostic(&runtime.paths, Some(&job.r#ref))
-        );
-        thread::sleep(Duration::from_millis(10));
-    }
+    let directory = Path::new(&runtime.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    let record = wait_with_progress(
+        "wrapper publishing runtime.json",
+        Duration::from_secs(30),
+        Duration::from_secs(120),
+        || {
+            let record = thala_daemon::envelope_io::read_json::<thala_domain::job::RuntimeRecord>(
+                directory.join("runtime.json"),
+            )
+            .ok();
+            let progress = fs::read_dir(&directory).ok().map(|entries| {
+                let mut entries = entries
+                    .filter_map(Result::ok)
+                    .map(|entry| (entry.file_name(), entry.metadata().ok().map(|m| m.len())))
+                    .collect::<Vec<_>>();
+                entries.sort();
+                entries
+            });
+            (record, progress)
+        },
+        || common::wp7::launch_tree_diagnostic(&runtime.paths, Some(&job.r#ref)),
+    );
+    assert_eq!(record.job, job.r#ref);
 }
 
 fn remove_stale_unix_monitor_endpoint(config: &thala_daemon::config::DaemonConfig) {
@@ -587,17 +617,6 @@ fn remove_stale_unix_monitor_endpoint(config: &thala_daemon::config::DaemonConfi
     }
     #[cfg(windows)]
     let _ = config;
-}
-
-fn configure_harness_sleep(config: &thala_daemon::config::DaemonConfig, milliseconds: u64) {
-    let scenario = config
-        .inherited_env
-        .get("THALA_FAKE_SCENARIO")
-        .expect("fixture must point at the fake harness scenario");
-    let mut value: serde_json::Value =
-        serde_json::from_slice(&fs::read(scenario).unwrap()).unwrap();
-    value["sleep_ms"] = serde_json::json!(milliseconds);
-    fs::write(scenario, serde_json::to_vec(&value).unwrap()).unwrap();
 }
 
 /// Holds the fake job until the test writes the returned release file. The timeout only bounds a
@@ -614,7 +633,9 @@ fn configure_job_release_gate(
     let mut value: serde_json::Value =
         serde_json::from_slice(&fs::read(scenario).unwrap()).unwrap();
     value["wait_for_release_file"] = serde_json::json!(release);
-    value["wait_timeout_ms"] = serde_json::json!(60_000);
+    // This is only orphan cleanup. It must outlast two 120-second readiness watchdogs so a
+    // successful but slow restart cannot end the job before the liveness assertion.
+    value["wait_timeout_ms"] = serde_json::json!(300_000);
     fs::write(scenario, serde_json::to_vec(&value).unwrap()).unwrap();
     release
 }
@@ -684,17 +705,6 @@ fn wait_for_fake_harness_start(config: &thala_daemon::config::DaemonConfig) {
     }
 }
 
-fn clear_scenario_delay_after_job_start(config: &thala_daemon::config::DaemonConfig) {
-    let scenario = config
-        .inherited_env
-        .get("THALA_FAKE_SCENARIO")
-        .expect("fixture must point at the fake harness scenario");
-    let mut value: serde_json::Value =
-        serde_json::from_slice(&fs::read(scenario).unwrap()).unwrap();
-    value.as_object_mut().unwrap().remove("sleep_ms");
-    fs::write(scenario, serde_json::to_vec(&value).unwrap()).unwrap();
-}
-
 #[test]
 fn s11_2_daemon_ready_file_round_trips_through_monitor_reader() {
     let runtime = common::TestRuntime::new().unwrap();
@@ -726,7 +736,7 @@ fn s11_2_daemon_ready_file_round_trips_through_monitor_reader() {
     assert_eq!(ready["isolation"], "same_uid_opt_in");
 
     let request = MonitorRequest {
-        protocol: MonitorProtocolVersion(1),
+        protocol: MonitorProtocolVersion(2),
         query: MonitorQuery::RuntimeStatus,
     };
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -798,7 +808,7 @@ fn s11_2_daemon_ready_file_after_startup() {
     let status = thala_daemon::monitor::client::request(
         &config.paths.monitor_endpoint,
         &MonitorRequest {
-            protocol: MonitorProtocolVersion(1),
+            protocol: MonitorProtocolVersion(2),
             query: MonitorQuery::RuntimeStatus,
         },
     )
@@ -1012,7 +1022,7 @@ fn m3_wp7_runtime_epoch_gate_retries_after_live_job_exits_without_daemon_restart
     fs::write(&epoch_file, b"ri-wp7-next").unwrap();
 
     let doctor_request = MonitorRequest {
-        protocol: MonitorProtocolVersion(1),
+        protocol: MonitorProtocolVersion(2),
         query: MonitorQuery::Doctor,
     };
     let mut doctor_wait = ProgressWait::new();
@@ -1273,7 +1283,7 @@ fn c8_b_daemon_sigkill_rediscovers_by_durable_identity() {
     let (runtime, mut config, connection, job) = common::launch_recovery::ready_launch_fixture();
     // The Core is the passive stub: a real Core would derive and harvest this job itself.
     let passive = PassiveCore::new(&runtime);
-    configure_harness_sleep(&config, 10_000);
+    let release = configure_job_release_gate(&runtime, &config);
     #[cfg(unix)]
     let process_tree = common::launch_recovery::RealBinaryWrapperTree::new(&config);
     #[cfg(windows)]
@@ -1331,6 +1341,7 @@ fn c8_b_daemon_sigkill_rediscovers_by_durable_identity() {
         )
         .unwrap());
 
+    fs::write(&release, b"restart verified; job may finish").unwrap();
     wrappers.0[0].wait().unwrap();
     let terminal: thala_domain::job::TerminalRecord =
         thala_daemon::envelope_io::read_json(runtime_dir.join("terminal.json")).unwrap();
@@ -1378,7 +1389,7 @@ fn c8_b_daemon_sigkill_rediscovers_by_durable_identity() {
 #[test]
 fn c8_b_job_exit_while_daemon_down_is_collected() {
     let (runtime, mut config, connection, job) = common::launch_recovery::ready_launch_fixture();
-    configure_harness_sleep(&config, 100);
+    let release = configure_job_release_gate(&runtime, &config);
     #[cfg(unix)]
     let process_tree = common::launch_recovery::RealBinaryWrapperTree::new(&config);
     #[cfg(windows)]
@@ -1392,6 +1403,7 @@ fn c8_b_job_exit_while_daemon_down_is_collected() {
         &process_tree,
     ));
     wait_for_runtime_file(&runtime, &job);
+    fs::write(&release, b"daemon is down; job may finish").unwrap();
     wrappers.0.remove(0).wait().unwrap();
     disable_background_discovery(&mut config);
     let runtime_dir = Path::new(&config.paths.runtime_root)
@@ -1441,7 +1453,7 @@ fn c8_b_new_daemon_can_inspect_cancel_collect_without_being_parent() {
     let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
     // The Core is the passive stub: a real Core would derive and harvest this job itself.
     let passive = PassiveCore::new(&runtime);
-    configure_harness_sleep(&config, 10_000);
+    let _release = configure_job_release_gate(&runtime, &config);
     #[cfg(unix)]
     let process_tree = common::launch_recovery::RealBinaryWrapperTree::new(&config);
     #[cfg(windows)]
@@ -1478,7 +1490,6 @@ fn c8_b_new_daemon_can_inspect_cancel_collect_without_being_parent() {
     };
     thala_store::write::request_job_cancel(&connection, &intent).unwrap();
     thala_daemon::envelope_io::write_json_atomic(runtime_dir.join("cancel.json"), &intent).unwrap();
-    clear_scenario_delay_after_job_start(&config);
 
     let stub_env = passive_core_env(&passive, &common::daemon::FAST_CORE_RESTART_ENV);
     let mut restarted =
@@ -1536,7 +1547,7 @@ fn s11_2_windows_job_object_survives_daemon_exit_and_reopens_by_name() {
     use thala_domain::job::{CancelIntent, CancelReason, ProcessTreeRef};
 
     let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
-    configure_harness_sleep(&config, 10_000);
+    let _release = configure_job_release_gate(&runtime, &config);
     let process_tree = common::launch_recovery::RealBinaryWrapperTree::new(&config);
     let runtime_instance_id = prepare_test_runtime_instance(&connection);
     let (launched, launch_report) = launch_fixture_with_report(
@@ -1697,7 +1708,7 @@ fn s11_cancel_after_daemon_restart_uses_durable_identity() {
 
     let (runtime, mut config, connection, job) = common::launch_recovery::ready_launch_fixture();
     config.tick_interval_ms = 30_000;
-    configure_harness_sleep(&config, 10_000);
+    let _release = configure_job_release_gate(&runtime, &config);
     #[cfg(unix)]
     let process_tree = common::launch_recovery::RealBinaryWrapperTree::new(&config);
     #[cfg(windows)]
@@ -1736,7 +1747,6 @@ fn s11_cancel_after_daemon_restart_uses_durable_identity() {
     first.0.wait().unwrap();
     #[cfg(unix)]
     remove_stale_unix_monitor_endpoint(&config);
-    clear_scenario_delay_after_job_start(&config);
     config.tick_interval_ms = 10;
 
     let mut restarted = RunningDaemon(
@@ -2238,7 +2248,7 @@ fn assert_core_restarts_not_exhausted(
     let reply = thala_daemon::monitor::client::request(
         &config.paths.monitor_endpoint,
         &MonitorRequest {
-            protocol: MonitorProtocolVersion(1),
+            protocol: MonitorProtocolVersion(2),
             query: MonitorQuery::Doctor,
         },
     )
@@ -2303,7 +2313,7 @@ fn c8_a_core_restart_backoff_stops_after_ten_fast_deaths() {
     wait_for_ready(&mut daemon.0, &runtime);
 
     let doctor_request = MonitorRequest {
-        protocol: MonitorProtocolVersion(1),
+        protocol: MonitorProtocolVersion(2),
         query: MonitorQuery::Doctor,
     };
     let deadline = Instant::now() + Duration::from_secs(8);
@@ -2347,7 +2357,7 @@ fn c8_a_core_restart_backoff_stops_after_ten_fast_deaths() {
     let status = thala_daemon::monitor::client::request(
         &config.paths.monitor_endpoint,
         &MonitorRequest {
-            protocol: MonitorProtocolVersion(1),
+            protocol: MonitorProtocolVersion(2),
             query: MonitorQuery::RuntimeStatus,
         },
     )
@@ -2428,6 +2438,7 @@ fn s17c_8_windows_boot_epoch_stable_within_boot() {
 
     let runtime = common::TestRuntime::new().unwrap();
     let config = daemon_config(&runtime);
+    common::initialize_test_store(&config).unwrap();
     let config_path = runtime.root.path().join("daemon-boot-epoch-config.json");
     fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_thala-daemon"));
@@ -2630,7 +2641,7 @@ fn windows_s11_2_second_ctrl_break_exits_immediately() {
 
 fn s11_2_second_shutdown_signal_exits_immediately() {
     let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
-    configure_harness_sleep(&config, 5_000);
+    let _release = configure_job_release_gate(&runtime, &config);
     #[cfg(unix)]
     let process_tree = common::launch_recovery::RealBinaryWrapperTree::new(&config);
     #[cfg(windows)]
@@ -2813,6 +2824,55 @@ fn s11_2_daemon_shutdown_leaves_jobs_running() {
     wrappers.0.clear();
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+// Pair with thala-init's supervisor signal-forwarding fixture: this half exercises the real daemon
+// and launch process tree, while the init unit test proves it forwards TERM without killing them.
+fn s17c_1_sigterm_forwarded_daemon_graceful_jobs_untouched() {
+    let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    let _release = configure_job_release_gate(&runtime, &config);
+    let process_tree = common::launch_recovery::RealBinaryWrapperTree::new(&config);
+    let runtime_instance_id = prepare_test_runtime_instance(&connection);
+    let mut wrappers = RunningWrappers(launch_fixture_with_process_tree(
+        &config,
+        &connection,
+        &job,
+        &runtime_instance_id,
+        &process_tree,
+    ));
+    wait_for_fake_harness_start(&config);
+    wait_for_runtime_file(&runtime, &job);
+    let runtime_dir = Path::new(&runtime.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    let runtime_record: thala_domain::job::RuntimeRecord =
+        thala_daemon::envelope_io::read_json(runtime_dir.join("runtime.json")).unwrap();
+    drop(connection);
+
+    let mut daemon = RunningDaemon(spawn_daemon_for_shutdown(&runtime, &config).unwrap());
+    wait_for_ready(&mut daemon.0, &runtime);
+    let ready_path = Path::new(&runtime.paths.state_dir).join("daemon-ready.json");
+    send_shutdown_signal(&daemon.0).unwrap();
+    let (status, stderr) = wait_for_exit(&mut daemon.0);
+
+    assert!(status.success(), "daemon stderr: {stderr}");
+    assert!(
+        !ready_path.exists(),
+        "daemon-ready.json survived graceful shutdown"
+    );
+    assert_eq!(
+        thala_domain::job::inspect_outcome(&platform_process_tree().probe(&runtime_record)),
+        thala_domain::job::InspectOutcome::Alive,
+        "the real daemon's launched setsid job must remain alive after SIGTERM"
+    );
+    process_tree
+        .kill_tree(&runtime_record, 1)
+        .expect("fixture should clean up its launched process tree");
+    for wrapper in &mut wrappers.0 {
+        let _ = wrapper.kill();
+        let _ = wrapper.wait();
+    }
+}
+
 /// The Core stub publishes its identity separately from the OS lock, so the daemon adopts it
 /// rather than spawning a second Core.
 #[cfg(unix)]
@@ -2924,8 +2984,7 @@ fn spawn_daemon_for_shutdown_with_env(
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let _connection = thala_store::connection::open_path(Path::new(&runtime.paths.state_db))
-            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        common::initialize_test_store(config)?;
         let config_path = runtime.root.path().join("daemon-shutdown-config.json");
         fs::write(&config_path, serde_json::to_vec(config)?)?;
         let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_thala-daemon"));

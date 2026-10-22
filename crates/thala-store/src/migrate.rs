@@ -14,16 +14,17 @@ pub const MIGRATIONS: &[(u32, &str)] = &[
     (3, include_str!("../migrations/0003_m2_evidence_guards.sql")),
     (4, include_str!("../migrations/0004_m3.sql")),
     (5, include_str!("../migrations/0005_m4.sql")),
+    (6, include_str!("../migrations/0006_m5.sql")),
 ];
 
 /// Migrations registered in this binary, including the M4 release fixture only in test-support.
-/// Ordinary initialization and legacy fixtures still use `MIGRATIONS` (schema 5); schema 6 is
-/// applied only by the guarded release migration entry.
+/// Ordinary initialization uses `MIGRATIONS` (schema 6, real 0006); the test-support fixture
+/// registers schema 7, applied only by the guarded release migration entry.
 pub fn registered_migrations() -> Vec<(u32, &'static str)> {
     #[cfg(feature = "test-support")]
     let fixtures: &[(u32, &str)] = &[(
-        6,
-        "INSERT INTO schema_compat(version,min_reader,min_writer) VALUES (6,6,6);",
+        7,
+        "INSERT INTO schema_compat(version,min_reader,min_writer) VALUES (7,7,7);",
     )];
     #[cfg(not(feature = "test-support"))]
     let fixtures: &[(u32, &str)] = &[];

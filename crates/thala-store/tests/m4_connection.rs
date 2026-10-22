@@ -78,36 +78,36 @@ fn s17c_9_daemon_and_cli_never_migrate() {
 fn s17c_9_store_refuses_newer_schema() {
     let directory = tempdir().expect("temporary directory");
     let path = db_path(directory.path());
-    create_database(&path, MIGRATIONS);
+    create_database(&path, &MIGRATIONS[..5]);
     {
         let conn = Connection::open(&path).expect("mark fixture newer");
         conn.execute(
-            "INSERT INTO schema_compat(version, min_reader, min_writer) VALUES (6, 6, 6)",
+            "INSERT INTO schema_compat(version, min_reader, min_writer) VALUES (7, 7, 7)",
             [],
         )
-        .expect("v6 compatibility row");
-        conn.pragma_update(None, "user_version", 6).expect("set v6");
+        .expect("v7 compatibility row");
+        conn.pragma_update(None, "user_version", 7).expect("set v7");
         insert_promotion(&conn, "switched");
     }
 
     for want_write in [false, true] {
         let error = open_checked(&path, &V5_RANGE, want_write)
-            .expect_err("v5 binary must refuse v6 schema");
+            .expect_err("v5 binary must refuse v7 schema");
         assert!(matches!(
             error,
             StoreError::SchemaNewerThanBinary {
-                db: 6,
+                db: 7,
                 max_known: 5
             }
         ));
     }
     let error = open_for_migration(&path, Some("promotion-test"), None)
-        .expect_err("migration runner must refuse v6 schema");
+        .expect_err("migration runner must refuse v7 schema");
     assert!(matches!(
         error,
         StoreError::SchemaNewerThanBinary {
-            db: 6,
-            max_known: 5
+            db: 7,
+            max_known: 6
         }
     ));
 
@@ -115,7 +115,7 @@ fn s17c_9_store_refuses_newer_schema() {
     assert_eq!(
         conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
             .unwrap(),
-        6
+        7
     );
 }
 
@@ -123,9 +123,9 @@ fn s17c_9_store_refuses_newer_schema() {
 fn open_for_migration_without_guard_refuses_newer_schema() {
     let directory = tempdir().expect("temporary directory");
     let path = db_path(directory.path());
-    create_database(&path, MIGRATIONS);
+    create_database(&path, &MIGRATIONS[..5]);
     let conn = Connection::open(&path).expect("mark fixture newer");
-    conn.pragma_update(None, "user_version", 6).expect("set v6");
+    conn.pragma_update(None, "user_version", 7).expect("set v7");
     drop(conn);
 
     let error = open_for_migration(&path, None, None)
@@ -133,15 +133,15 @@ fn open_for_migration_without_guard_refuses_newer_schema() {
     assert!(matches!(
         error,
         StoreError::SchemaNewerThanBinary {
-            db: 6,
-            max_known: 5
+            db: 7,
+            max_known: 6
         }
     ));
     let conn = Connection::open(&path).expect("inspect database after refusal");
     assert_eq!(
         conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
             .unwrap(),
-        6
+        7
     );
 }
 
@@ -167,7 +167,7 @@ fn open_for_migration_guard_rejects_non_switched_state() {
     for state in ["requested", "waiting_drain", "backed_up", "healthy"] {
         let directory = tempdir().expect("temporary directory");
         let path = db_path(directory.path());
-        create_database(&path, MIGRATIONS);
+        create_database(&path, &MIGRATIONS[..5]);
         let conn = Connection::open(&path).expect("seed promotion state");
         insert_promotion(&conn, state);
         drop(conn);
@@ -184,7 +184,7 @@ fn open_for_migration_guard_accepts_switched_state_unit_case() {
     // and complete Requested-to-Healthy path remain the WP11 integration fixture.
     let directory = tempdir().expect("temporary directory");
     let path = db_path(directory.path());
-    create_database(&path, MIGRATIONS);
+    create_database(&path, &MIGRATIONS[..5]);
     let conn = Connection::open(&path).expect("seed switched promotion");
     insert_promotion(&conn, "switched");
     drop(conn);
@@ -194,7 +194,7 @@ fn open_for_migration_guard_accepts_switched_state_unit_case() {
         receipt
             .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
             .unwrap(),
-        5
+        6
     );
     assert!(matches!(
         try_lock_maintenance_exclusive(&path),
@@ -208,9 +208,9 @@ fn open_for_migration_guard_accepts_switched_state_unit_case() {
 fn s17c_9_every_store_open_entry_takes_maintenance_lock_first() {
     let directory = tempdir().expect("temporary directory");
     let path = db_path(directory.path());
-    create_database(&path, MIGRATIONS);
+    create_database(&path, &MIGRATIONS[..5]);
     let blocked_path = directory.path().join("newer.db");
-    create_database(&blocked_path, MIGRATIONS);
+    create_database(&blocked_path, &MIGRATIONS[..5]);
     let newer = Connection::open(&blocked_path).expect("mark blocked fixture newer");
     newer
         .pragma_update(None, "user_version", 6)
@@ -290,7 +290,7 @@ fn maintenance_lock_rejects_symlinks_and_non_regular_files() {
 
     let directory = tempdir().expect("temporary directory");
     let path = db_path(directory.path());
-    create_database(&path, MIGRATIONS);
+    create_database(&path, &MIGRATIONS[..5]);
     let lock_path = maintenance_path(&path);
     let target = directory.path().join("target");
     fs::write(&target, "preserve target").expect("symlink target");
@@ -320,7 +320,7 @@ fn maintenance_lock_rejects_symlinks_and_non_regular_files() {
 fn open_for_restore_is_writable_without_migrating_or_taking_a_shared_lock() {
     let directory = tempdir().expect("temporary directory");
     let path = db_path(directory.path());
-    create_database(&path, MIGRATIONS);
+    create_database(&path, &MIGRATIONS[..5]);
     let marker = Connection::open(&path).expect("mark database version");
     marker
         .pragma_update(None, "user_version", 4)
@@ -372,8 +372,8 @@ fn open_for_restore_rejects_a_lock_for_another_database() {
     let directory = tempdir().expect("temporary directory");
     let first_path = directory.path().join("first.db");
     let second_path = directory.path().join("second.db");
-    create_database(&first_path, MIGRATIONS);
-    create_database(&second_path, MIGRATIONS);
+    create_database(&first_path, &MIGRATIONS[..5]);
+    create_database(&second_path, &MIGRATIONS[..5]);
     let lock = try_lock_maintenance_exclusive(&first_path).expect("exclusive lock for first DB");
 
     assert!(matches!(
@@ -389,7 +389,7 @@ fn open_for_restore_rejects_lock_path_replaced_by_symlink_after_fd_open() {
 
     let directory = tempdir().expect("temporary directory");
     let path = db_path(directory.path());
-    create_database(&path, MIGRATIONS);
+    create_database(&path, &MIGRATIONS[..5]);
     let lock = try_lock_maintenance_exclusive(&path).expect("open and hold original lock fd");
     let lock_path = maintenance_path(&path);
     let target = directory.path().join("attacker-lock-target");
@@ -408,7 +408,7 @@ fn open_for_restore_rejects_lock_path_replaced_by_symlink_after_fd_open() {
 fn maintenance_lock_has_database_owner_and_private_mode() {
     let directory = tempdir().expect("temporary directory");
     let path = db_path(directory.path());
-    create_database(&path, MIGRATIONS);
+    create_database(&path, &MIGRATIONS[..5]);
     let receipt = open_checked(&path, &V5_RANGE, false).expect("open checked DB");
     drop(receipt);
 
@@ -447,7 +447,7 @@ fn root_lock_creation_matches_database_owner_and_requires_existing_database() {
 
     let directory = tempdir().expect("temporary directory");
     let path = db_path(directory.path());
-    create_database(&path, MIGRATIONS);
+    create_database(&path, &MIGRATIONS[..5]);
     std::os::unix::fs::chown(&path, Some(65_534), Some(65_534)).expect("set fixture DB owner");
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("set DB mode");
     drop(open_checked(&path, &V5_RANGE, false).expect("root-created lock for existing DB"));

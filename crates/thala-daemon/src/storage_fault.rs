@@ -630,9 +630,12 @@ mod tests {
                 index + 1
             );
         }
+        // 持久化路徑要寫故障檔並 fsync：Windows 沒有 /dev/shm，只能落在 runner 實體磁碟，
+        // 單次可達數百毫秒。最短退避是 1 秒，所以上限取 900 毫秒仍能分辨「睡過退避」。
+        const PERSISTED_CALL_LIMIT: Duration = Duration::from_millis(900);
         for (index, elapsed) in persisted_elapsed.iter().enumerate() {
             assert!(
-                *elapsed < PER_CALL_LIMIT,
+                *elapsed < PERSISTED_CALL_LIMIT,
                 "daemon must not sleep: persisted failure {} blocked {elapsed:?}",
                 index + 1
             );

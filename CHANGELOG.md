@@ -16,3 +16,4 @@
 - M2 核心（候選 surface、gate 權威、C2＋#501、C4、#1302、worktree schema、`thala-git`）：規格 `docs/m2-spec.md` 定稿並與實作對齊（§13.8 偏差表）；`thala-git` 以系統 git CLI 實作，最低 git 2.38。
 - M3 Bootstrap Execution（`feature/m3-core`，尚未出關）：WP0～WP13 已合併（`thala-daemon` 的 daemon、wrapper、process tree、gate runner、skill 掃描、三 harness 命令表與 discovery、monitor、worktree 建立與清理、Core 迴圈、`thala` CLI 與 doctor；migration 0004）；E4 與 E8 未完成，見 `docs/m3-exit-report.md`。
 - M4 PR #6 GitHub CI 修正（`m4-ci-fix`）：Windows 上有根無磁碟代號的 skill 路徑（`/skills/x`）改以絕對路徑判定，mechanical skill 觀測不再誤標 unparsed；pack 發佈的 fsync 在 Windows 以寫入模式開檔（唯讀屬性暫時解除再恢復），目錄不 fsync；FIFO、容器 job 環境白名單、wp14 容器驅動等 Linux／Unix 專屬測試加平台限定並註明規格依據；thala-init 寫完即 exec 的 5 個 lifecycle 測試改用事先提交的 fixture 腳本，消除 ETXTBSY；container CI job 建 image 前釋放 runner 磁碟。
+- M4 PR #6 第二輪 CI 修正（`m4-ci-fix2`）：`s17f_5` 持久化路徑的單次處理上限放寬為 900 毫秒（Windows runner 無 /dev/shm，故障檔落實體磁碟 fsync），最短退避 1 秒仍可分辨 daemon 是否睡過退避。

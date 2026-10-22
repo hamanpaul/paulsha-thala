@@ -1,0 +1,2679 @@
+//! M5 WP3（`m5-store-api`）store API fixture（規格 §12.2；§13.2 WP3 列）。
+//!
+//! 只驗 store 層的寫入、交易邊界與唯讀查詢；daemon 行為由行為包負責（跨包端到端者標「半邊」）。
+
+mod common;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use common::m3::{dispatch_record, seeded_m3};
+use rusqlite::{params, Connection};
+use thala_domain::authorization::Authorization;
+use thala_domain::budget::{
+    Budget, BudgetOwner, BudgetScope, LedgerEntry, LedgerKind, SettlementKey, Units,
+};
+use thala_domain::child_claim::{
+    child_spawn_evaluation, ChildAuthorizationSourceKind, ChildClaimAllowanceRecord,
+    ChildClaimIntent, ChildClaimRefusalReason,
+};
+use thala_domain::closure::{Closure, DoneRecord};
+use thala_domain::decision::{AnswerRecord, AnswerRequest, DecisionOrigin};
+use thala_domain::digest::Digest;
+use thala_domain::facts::ClaimFacts;
+use thala_domain::git_operation::GitOperationKind;
+use thala_domain::ids::{
+    BudgetId, BuildId, ChildName, ClaimId, CommitId, JobId, LedgerEntryId, NonEmptyString,
+    OperationId, ReservationId, Seq, ShipCandidateId,
+};
+use thala_domain::intervention::{
+    counted_intervention_kinds, InterventionActionKind, InterventionKind, InterventionRecord,
+    InterventionSourceKind, WitnessVerdict,
+};
+use thala_domain::job::{
+    JobIsolation, JobOutcome, JobRef, JobResult, JobResultBinding, RuntimeEnvelope,
+};
+use thala_domain::measurement::{
+    freeze_digest, CohortIssueEventKind, CohortItemKey, CohortOutcomeKind, LaneKind,
+    MeasurementFreezeRecord, RegisteredIssueRecord, RouteVersionKind, StatDefinitionKind,
+    SuspensionClockKind, WallClockPolicyKind, TAXONOMY_REVISION,
+};
+use thala_domain::next_step::{DerivationTrace, NextAction, NextStep, Question, ReconcileSummary};
+use thala_domain::projection::{SubmitPlacementRecord, SubmitRecord};
+use thala_domain::trial::{
+    EnvelopeLimitKind, HarnessEnvelopeRecord, InjectionKind, TrialEnvelopeRecord,
+};
+use thala_domain::workflow::{ChildClaimDeclaration, Workflow};
+use thala_store::connection::{open_in_memory, StoreError};
+use thala_store::facts;
+use thala_store::write;
+use thala_testkit::builders::ClaimFactsBuilder;
+
+// ---- 共用 ----
+
+fn count(conn: &Connection, sql: &str) -> i64 {
+    conn.query_row(sql, [], |row| row.get(0)).unwrap()
+}
+
+fn is_refused<T: std::fmt::Debug>(result: Result<T, StoreError>) -> bool {
+    matches!(result, Err(StoreError::InvalidData(ref message)) if message.starts_with("REFUSED"))
+}
+
+fn sample_freeze(repo: &str) -> MeasurementFreezeRecord {
+    let mut freeze = MeasurementFreezeRecord {
+        freeze_digest: Digest([0; 32]),
+        schema_version: 1,
+        source_repo: "owner/repo".into(),
+        rc_build_id: BuildId(Digest([9; 32])),
+        target_repo: repo.into(),
+        trial_branch: "m5-trial".into(),
+        inject_branch: "m5-inject".into(),
+        evidence_branch: "m5-evidence".into(),
+        base_commit: "a".repeat(40),
+        issue_registry_digest: Digest([1; 32]),
+        taxonomy_revision: TAXONOMY_REVISION.into(),
+        counted_kinds: counted_intervention_kinds(),
+        min_cohort_items: 8,
+        wall_limit_secs: 172_800,
+        wall_clock_policy: WallClockPolicyKind::ExcludeFinalApprovalWait,
+        suspension_clock: SuspensionClockKind::ExcludeSuspended,
+        approval_wait_cap_secs: 43_200,
+        deduction_total_cap_secs: 86_400,
+        mean_intervention_max_milli: 1_000,
+        zero_intervention_min_milli: 750,
+        cost_ratio_max_milli: 1_500,
+        statistic: StatDefinitionKind::NearestRank,
+        regression_window_secs: 604_800,
+        parallel_window_secs: 1_800,
+        parallel_min_active_claims: 3,
+        parallel_gap_tolerance_secs: 300,
+        price_table_digest: Digest([2; 32]),
+        control_group_schema_revision: "m5-control-1".into(),
+        size_rule_revision: "m5-size-1".into(),
+        route_version: RouteVersionKind::Full,
+        tier_set_revision: "tier-1".into(),
+        tier_set_digest: Digest([3; 32]),
+        command_map: Vec::new(),
+        envelope: TrialEnvelopeRecord {
+            per_harness: vec![HarnessEnvelopeRecord {
+                harness: thala_domain::agent::HarnessKind::Pi,
+                model: Some("gemini-4-argon".into()),
+                profile: Some("vertex".into()),
+                limit: EnvelopeLimitKind::KiloTokens(10_000),
+            }],
+            per_claim_job_max: 24,
+            warn_basis_points: 8_000,
+            suspend_basis_points: 10_000,
+            max_consecutive_429: 6,
+            cooldown_secs: 300,
+            throttle_suspend_secs: 7_200,
+        },
+        lane_caps: BTreeMap::from([(LaneKind::Coverage, 6), (LaneKind::FaultInjection, 14)]),
+        skip_cap: 1,
+        break_glass_readiness_threshold: 2,
+        rc_subset_fixtures: vec!["F-RC1".into()],
+        follow_up_issue_authors: BTreeSet::from(["owner".to_owned()]),
+        follow_up_check_max_age_secs: 86_400,
+        break_glass_event_gap_secs: 1_800,
+        child_allowance_cap: None,
+        judgment_outbound_revision: "m5-outbound-1".into(),
+    };
+    freeze.freeze_digest = freeze_digest(&freeze);
+    freeze
+}
+
+fn workflow_fixture(name: &str) -> Workflow {
+    let source = match name {
+        "multi_producer_integrate" => {
+            include_str!("../../thala-domain/tests/fixtures/workflow/multi_producer_integrate.json")
+        }
+        "generate_select" => {
+            include_str!("../../thala-domain/tests/fixtures/workflow/generate_select.json")
+        }
+        _ => include_str!("../../thala-domain/tests/fixtures/workflow/satisfy_until_done.json"),
+    };
+    serde_json::from_str(source).unwrap()
+}
+
+struct Submission {
+    record: SubmitRecord,
+    workflow: Workflow,
+}
+
+fn submission(id: &str, workflow: Workflow, issue: Option<&str>, branch: &str) -> Submission {
+    let facts = ClaimFactsBuilder::new(id).build();
+    let mut spec = facts.spec.clone();
+    spec.id = thala_domain::ids::SpecId::from(format!("spec-{id}"));
+    let budget = Budget::new(
+        BudgetId::from(format!("budget-{id}")),
+        BudgetScope::Claim,
+        BudgetOwner::Claim(facts.claim.id.clone()),
+        Units(100),
+    )
+    .unwrap();
+    Submission {
+        record: SubmitRecord {
+            claim: facts.claim.id.clone(),
+            issue: issue.map(str::to_owned),
+            repo: facts.claim.repo.to_string(),
+            target_branch: branch.into(),
+            spec,
+            authorization: facts.authorization.clone(),
+            budget,
+            workflow: workflow.kind,
+        },
+        workflow,
+    }
+}
+
+fn frozen(mut submission: Submission, freeze: &MeasurementFreezeRecord) -> Submission {
+    submission.record.authorization.measurement_freeze = Some(freeze.freeze_digest);
+    submission
+}
+
+fn submit(
+    conn: &Connection,
+    submission: &Submission,
+    placement: &SubmitPlacementRecord,
+    registry: &[RegisteredIssueRecord],
+) -> Result<ClaimId, StoreError> {
+    write::submit_claim_m5(
+        conn,
+        &submission.record,
+        &submission.workflow,
+        placement,
+        registry,
+        1_000,
+    )
+}
+
+fn repo() -> String {
+    ClaimFactsBuilder::new("repo-probe")
+        .build()
+        .claim
+        .repo
+        .to_string()
+}
+
+fn registry(numbers: &[u64]) -> Vec<RegisteredIssueRecord> {
+    numbers
+        .iter()
+        .map(|number| RegisteredIssueRecord {
+            issue: CohortItemKey {
+                repo: repo(),
+                issue: number.to_string(),
+            },
+            title: format!("issue {number}"),
+            created_date: "2026-10-01".into(),
+            base_commit: "a".repeat(40),
+            reproduction: NonEmptyString::new("reproduce at base").unwrap(),
+        })
+        .collect()
+}
+
+fn installed(conn: &Connection) -> MeasurementFreezeRecord {
+    let freeze = sample_freeze(&repo());
+    write::install_measurement_freeze(conn, &freeze, 500).unwrap();
+    freeze
+}
+
+fn lane_placement(lane: &str) -> SubmitPlacementRecord {
+    SubmitPlacementRecord {
+        lane: Some(lane.into()),
+        spec_inputs: Vec::new(),
+    }
+}
+
+fn claim_writes(conn: &Connection) -> (i64, i64, i64, i64) {
+    (
+        count(conn, "SELECT count(*) FROM claims"),
+        count(conn, "SELECT count(*) FROM claim_clock"),
+        count(conn, "SELECT count(*) FROM claim_lanes"),
+        count(conn, "SELECT count(*) FROM claim_spec_inputs"),
+    )
+}
+
+fn done_closure(tag: &str) -> Closure {
+    Closure::Done(DoneRecord {
+        ship_candidate: ShipCandidateId::from(format!("ship-{tag}")),
+        merge_operation: OperationId::from(format!("merge-{tag}")),
+        merge_commit: CommitId::from(format!("commit-{tag}")),
+        closing_operations: Vec::new(),
+    })
+}
+
+fn unattested(conn: &Connection) -> Vec<WitnessVerdict> {
+    facts::witness_check(conn)
+        .unwrap()
+        .into_iter()
+        .filter(|verdict| matches!(verdict, WitnessVerdict::UnattestedMutation { .. }))
+        .collect()
+}
+
+fn direct(conn: &Connection) {
+    let mut statement = conn
+        .prepare("SELECT name FROM sqlite_temp_master WHERE type = 'trigger'")
+        .unwrap();
+    let names: Vec<String> = statement
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    drop(statement);
+    for name in names {
+        conn.execute_batch(&format!("DROP TRIGGER temp.{name};"))
+            .unwrap();
+    }
+}
+
+fn step_asking(question: Question) -> NextStep {
+    NextStep::new(
+        NextAction::AskMainAgent(question),
+        Vec::new(),
+        Vec::new(),
+        DerivationTrace {
+            reconciled: ReconcileSummary {
+                applied_results: Vec::new(),
+                history_only: Vec::new(),
+                pending_git_ops: Vec::new(),
+                target_moved_to: None,
+                merge_reconciliation: None,
+                current_tip: CommitId::from("T0"),
+                current_source: None,
+                active_ship: None,
+                children_terminal: Default::default(),
+                running_current: Vec::new(),
+                retry_counts: Default::default(),
+                adversarial_rounds: 0,
+            },
+            definitions: thala_domain::next_step::DefinitionStatus {
+                ok: true,
+                problems: Vec::new(),
+                low_confidence: Vec::new(),
+            },
+            criteria: Vec::new(),
+            producers: Vec::new(),
+            authorized: Vec::new(),
+            removed: Vec::new(),
+            scheduled: Vec::new(),
+            judgments: Vec::new(),
+            queue_event: None,
+            derived_approval: None,
+        },
+    )
+}
+
+// ---- F-FRZ6、F-LNE2、F-LNE6、F-TGT1、F-TGT2、F-CLK1、F-WF3、F-CHD1 ----
+
+#[test]
+fn s18_1_development_submit_refused_without_matching_freeze_digest() {
+    let conn = open_in_memory().unwrap();
+    let freeze = installed(&conn);
+    let issues = registry(&[7]);
+    let missing = submission(
+        "frz-missing",
+        workflow_fixture("sud"),
+        Some("#7"),
+        "m5-trial",
+    );
+    assert!(is_refused(submit(
+        &conn,
+        &missing,
+        &SubmitPlacementRecord::default(),
+        &issues
+    )));
+    let mut wrong = frozen(
+        submission("frz-wrong", workflow_fixture("sud"), Some("#7"), "m5-trial"),
+        &freeze,
+    );
+    wrong.record.authorization.measurement_freeze = Some(Digest([7; 32]));
+    assert!(is_refused(submit(
+        &conn,
+        &wrong,
+        &SubmitPlacementRecord::default(),
+        &issues
+    )));
+    assert_eq!(claim_writes(&conn), (0, 0, 0, 0));
+
+    let good = frozen(
+        submission("frz-good", workflow_fixture("sud"), Some("#7"), "m5-trial"),
+        &freeze,
+    );
+    let claim = submit(&conn, &good, &SubmitPlacementRecord::default(), &issues).unwrap();
+    assert_eq!(facts::load_claim_clock(&conn, &claim).unwrap(), Some(1_000));
+    // 既有入口（無登記清單）在凍結有效時一律被拒（迫使經 M5 提交路徑）。
+    let legacy = frozen(
+        submission(
+            "frz-legacy",
+            workflow_fixture("sud"),
+            Some("#7"),
+            "m5-trial",
+        ),
+        &freeze,
+    );
+    assert!(is_refused(write::submit_claim(
+        &conn,
+        &legacy.record,
+        &legacy.workflow
+    )));
+}
+
+#[test]
+fn m5_lne2_lane_must_be_open_before_submit() {
+    let conn = open_in_memory().unwrap();
+    let freeze = installed(&conn);
+    let coverage = |id: &str| {
+        frozen(
+            submission(
+                id,
+                workflow_fixture("multi_producer_integrate"),
+                None,
+                "m5-trial",
+            ),
+            &freeze,
+        )
+    };
+    assert!(is_refused(submit(
+        &conn,
+        &coverage("lne-unknown"),
+        &lane_placement("lane-404"),
+        &[]
+    )));
+    let closed =
+        write::open_measurement_lane(&conn, LaneKind::Coverage, "closed", None, "so-1", 600)
+            .unwrap();
+    write::close_measurement_lane(&conn, &closed.lane_id, 700).unwrap();
+    assert!(is_refused(submit(
+        &conn,
+        &coverage("lne-closed"),
+        &lane_placement(&closed.lane_id),
+        &[]
+    )));
+    assert_eq!(claim_writes(&conn), (0, 0, 0, 0));
+
+    let open =
+        write::open_measurement_lane(&conn, LaneKind::Coverage, "open", None, "so-2", 800).unwrap();
+    let claim = submit(
+        &conn,
+        &coverage("lne-open"),
+        &lane_placement(&open.lane_id),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        facts::load_claim_lane(&conn, &claim).unwrap(),
+        Some(open.lane_id.clone())
+    );
+    let lanes = facts::load_measurement_lanes(&conn).unwrap();
+    assert!(lanes
+        .iter()
+        .any(|(lane, usage)| lane.lane_id == open.lane_id && *usage == 1));
+}
+
+#[test]
+fn s18_1_lane_kind_constrains_workflow_and_issue() {
+    let conn = open_in_memory().unwrap();
+    let freeze = installed(&conn);
+    let coverage =
+        write::open_measurement_lane(&conn, LaneKind::Coverage, "cov", None, "so-1", 600).unwrap();
+    let fault = write::open_measurement_lane(
+        &conn,
+        LaneKind::FaultInjection,
+        "fault",
+        Some(InjectionKind::CoreKill),
+        "so-2",
+        600,
+    )
+    .unwrap();
+    // coverage + SatisfyUntilDone
+    let sud = frozen(
+        submission("lk-sud", workflow_fixture("sud"), Some("#7"), "m5-trial"),
+        &freeze,
+    );
+    assert!(is_refused(submit(
+        &conn,
+        &sud,
+        &lane_placement(&coverage.lane_id),
+        &registry(&[7])
+    )));
+    // fault lane 無 inject/ issue
+    let no_inject = frozen(
+        submission(
+            "lk-noinject",
+            workflow_fixture("multi_producer_integrate"),
+            Some("#9"),
+            "m5-inject",
+        ),
+        &freeze,
+    );
+    assert!(is_refused(submit(
+        &conn,
+        &no_inject,
+        &lane_placement(&fault.lane_id),
+        &[]
+    )));
+    // 無 lane 的 GenerateSelect
+    let generate = frozen(
+        submission(
+            "lk-generate",
+            workflow_fixture("generate_select"),
+            Some("#7"),
+            "m5-trial",
+        ),
+        &freeze,
+    );
+    assert!(is_refused(submit(
+        &conn,
+        &generate,
+        &SubmitPlacementRecord::default(),
+        &registry(&[7])
+    )));
+    // 凍結中 smoke
+    let smoke = frozen(
+        submission("lk-smoke", workflow_fixture("sud"), None, "m5-trial"),
+        &freeze,
+    );
+    assert!(write::submit_smoke_claim(&conn, &smoke.record, &smoke.workflow).is_err());
+    assert_eq!(claim_writes(&conn), (0, 0, 0, 0));
+    // 反例：符合者接受
+    let ok = frozen(
+        submission(
+            "lk-ok",
+            workflow_fixture("multi_producer_integrate"),
+            Some("inject/INJ-01"),
+            "m5-inject",
+        ),
+        &freeze,
+    );
+    submit(&conn, &ok, &lane_placement(&fault.lane_id), &[]).unwrap();
+}
+
+#[test]
+fn m5_tgt1_cohort_claim_target_must_be_trial_branch() {
+    let conn = open_in_memory().unwrap();
+    let freeze = installed(&conn);
+    let issues = registry(&[7]);
+    let main = frozen(
+        submission("tgt-main", workflow_fixture("sud"), Some("#7"), "main"),
+        &freeze,
+    );
+    assert!(is_refused(submit(
+        &conn,
+        &main,
+        &SubmitPlacementRecord::default(),
+        &issues
+    )));
+    assert_eq!(claim_writes(&conn), (0, 0, 0, 0));
+    let trial = frozen(
+        submission("tgt-trial", workflow_fixture("sud"), Some("#7"), "m5-trial"),
+        &freeze,
+    );
+    submit(&conn, &trial, &SubmitPlacementRecord::default(), &issues).unwrap();
+    assert_eq!(claim_writes(&conn), (1, 1, 0, 0));
+}
+
+#[test]
+fn m5_tgt2_fault_lane_claim_must_target_inject_branch() {
+    let conn = open_in_memory().unwrap();
+    let freeze = installed(&conn);
+    let fault = write::open_measurement_lane(
+        &conn,
+        LaneKind::FaultInjection,
+        "fault",
+        Some(InjectionKind::CoreKill),
+        "so-2",
+        600,
+    )
+    .unwrap();
+    let make = |id: &str, branch: &str| {
+        frozen(
+            submission(
+                id,
+                workflow_fixture("multi_producer_integrate"),
+                Some("inject/INJ-01"),
+                branch,
+            ),
+            &freeze,
+        )
+    };
+    assert!(is_refused(submit(
+        &conn,
+        &make("tgt2-trial", "m5-trial"),
+        &lane_placement(&fault.lane_id),
+        &[]
+    )));
+    assert!(is_refused(submit(
+        &conn,
+        &make("tgt2-nolane", "m5-inject"),
+        &SubmitPlacementRecord::default(),
+        &[]
+    )));
+    assert_eq!(claim_writes(&conn), (0, 0, 0, 0));
+    submit(
+        &conn,
+        &make("tgt2-ok", "m5-inject"),
+        &lane_placement(&fault.lane_id),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(claim_writes(&conn), (1, 1, 1, 0));
+}
+
+#[test]
+fn m5_clk1_submitted_unix_written_same_tx_as_submit() {
+    let conn = open_in_memory().unwrap();
+    // 交易中途失敗（spec 輸入指向不存在的 claim 被 trigger 拒）→ 整體回滾、無 claim_clock。
+    conn.execute_batch(
+        "CREATE TEMP TRIGGER inject_clock_failure BEFORE INSERT ON main.claim_clock
+           BEGIN SELECT RAISE(ABORT, 'injected clock failure'); END;",
+    )
+    .unwrap();
+    let failing = submission("clk-fail", workflow_fixture("sud"), None, "main");
+    assert!(submit(&conn, &failing, &SubmitPlacementRecord::default(), &[]).is_err());
+    assert_eq!(claim_writes(&conn), (0, 0, 0, 0));
+    conn.execute_batch("DROP TRIGGER temp.inject_clock_failure;")
+        .unwrap();
+    let ok = submission("clk-ok", workflow_fixture("sud"), None, "main");
+    let claim = submit(&conn, &ok, &SubmitPlacementRecord::default(), &[]).unwrap();
+    assert_eq!(claim_writes(&conn), (1, 1, 0, 0));
+    assert_eq!(facts::load_claim_clock(&conn, &claim).unwrap(), Some(1_000));
+}
+
+#[test]
+fn p3_spec_input_requires_done_non_development_claim() {
+    let conn = open_in_memory().unwrap();
+    let research = submission(
+        "wf3-research",
+        workflow_fixture("multi_producer_integrate"),
+        None,
+        "main",
+    );
+    let research_id = submit(&conn, &research, &SubmitPlacementRecord::default(), &[]).unwrap();
+    let development = submission("wf3-dev", workflow_fixture("sud"), None, "main");
+    let development_id =
+        submit(&conn, &development, &SubmitPlacementRecord::default(), &[]).unwrap();
+    let placement = |input: &ClaimId| SubmitPlacementRecord {
+        lane: None,
+        spec_inputs: vec![input.clone()],
+    };
+    // 未結案
+    let pending = submission("wf3-pending", workflow_fixture("sud"), None, "main");
+    assert!(is_refused(submit(
+        &conn,
+        &pending,
+        &placement(&research_id),
+        &[]
+    )));
+    // SatisfyUntilDone（即使已 done）
+    write::close_claim(&conn, &development_id, &done_closure("dev"), 2_000, 60).unwrap();
+    let on_dev = submission("wf3-on-dev", workflow_fixture("sud"), None, "main");
+    assert!(is_refused(submit(
+        &conn,
+        &on_dev,
+        &placement(&development_id),
+        &[]
+    )));
+    assert_eq!(count(&conn, "SELECT count(*) FROM claim_spec_inputs"), 0);
+    // 已 done 的 research → 接受並寫 claim_spec_inputs
+    write::close_claim(&conn, &research_id, &done_closure("research"), 2_000, 60).unwrap();
+    let ok = submission("wf3-ok", workflow_fixture("sud"), None, "main");
+    let claim = submit(&conn, &ok, &placement(&research_id), &[]).unwrap();
+    assert_eq!(
+        facts::load_claim_spec_inputs(&conn, &claim).unwrap(),
+        vec![research_id]
+    );
+}
+
+#[test]
+fn m5_chd1_submit_parent_flag_refused() {
+    // 半邊：clap 未知參數（`thala submit --parent`）由 daemon CLI 測試守護；store 端只接受無 parent 的 placement。
+    for json in [
+        r#"{"parent":"p","lane":null}"#,
+        r#"{"child_name":"research"}"#,
+        r#"{"parent":"p","child_name":"research","spec_inputs":[]}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<SubmitPlacementRecord>(json).is_err(),
+            "{json}"
+        );
+    }
+    let conn = open_in_memory().unwrap();
+    let submission = submission("chd1", workflow_fixture("sud"), None, "main");
+    let claim = submit(&conn, &submission, &SubmitPlacementRecord::default(), &[]).unwrap();
+    let parent: Option<String> = conn
+        .query_row(
+            "SELECT parent_claim_id FROM claims WHERE claim_id = ?1",
+            [claim.as_ref()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(parent, None);
+}
+
+// ---- F-INT3、F-RPT8 ----
+
+#[test]
+fn s18_1_manual_recovery_origin_rejected_outside_intervene() {
+    let (conn, facts, _) = seeded_m3(2);
+    let question = Question::FinalApproval(ShipCandidateId::from("ship-x"));
+    let request = AnswerRequest {
+        claim: facts.claim.id.clone(),
+        question: question.clone(),
+        answer: AnswerRecord::Reject {
+            reason: NonEmptyString::new("manual").unwrap(),
+        },
+        origin: DecisionOrigin::ManualRecovery,
+    };
+    let id = write::request_answer(&conn, &request).unwrap();
+    write::apply_answer_request(&conn, &id, &step_asking(question)).unwrap();
+    assert_eq!(
+        count(
+            &conn,
+            "SELECT count(*) FROM decisions WHERE origin = 'manual_recovery'"
+        ),
+        0
+    );
+    let outcome: String = conn
+        .query_row(
+            "SELECT outcome FROM answer_requests WHERE request_id = ?1",
+            [&id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(outcome, "unsupported");
+    // 反例：intervene 入口（record_intervention 帶 answer）寫 manual_recovery decision＋介入列同交易。
+    let decision = thala_domain::decision::Decision {
+        id: thala_domain::ids::DecisionId::from("manual-1"),
+        claim: Some(facts.claim.id.clone()),
+        kind: thala_domain::decision::DecisionKind::BlockedResolved {
+            reason_resolved: "fixed".into(),
+        },
+        seq: Seq(0),
+    };
+    let record = intervention(
+        Some(&facts.claim.id),
+        InterventionKind::ManualRetry,
+        InterventionSourceKind::MainAgentDeclared,
+    );
+    let written = write::record_intervention(&conn, &record, Some(&decision)).unwrap();
+    assert_eq!(written.decision, Some(decision.id.clone()));
+    assert_eq!(
+        count(&conn, "SELECT count(*) FROM decisions d JOIN decision_clock k USING(decision_id) WHERE d.origin = 'manual_recovery'"),
+        1
+    );
+}
+
+fn intervention(
+    claim: Option<&ClaimId>,
+    kind: InterventionKind,
+    source: InterventionSourceKind,
+) -> InterventionRecord {
+    InterventionRecord {
+        id: String::new(),
+        claim: claim.cloned(),
+        freeze: None,
+        taxonomy_revision: TAXONOMY_REVISION.into(),
+        kind,
+        source,
+        actions: if kind == InterventionKind::BreakGlass {
+            BTreeSet::from([InterventionActionKind::DirectDb])
+        } else {
+            BTreeSet::new()
+        },
+        detail: NonEmptyString::new("detail").unwrap(),
+        decision: None,
+        op_id: None,
+        signoff: None,
+        detection_key: None,
+        occurred_unix: 100,
+        recorded_unix: 100,
+        recorded_seq: Seq(0),
+    }
+}
+
+#[test]
+fn m5_rpt8_withdrawn_derived_from_cancel_decision() {
+    let conn = open_in_memory().unwrap();
+    let freeze = installed(&conn);
+    let issues = registry(&[7, 8]);
+    let first = frozen(
+        submission(
+            "rpt8-cancel",
+            workflow_fixture("sud"),
+            Some("#7"),
+            "m5-trial",
+        ),
+        &freeze,
+    );
+    let cancelled = submit(&conn, &first, &SubmitPlacementRecord::default(), &issues).unwrap();
+    let second = frozen(
+        submission(
+            "rpt8-reject",
+            workflow_fixture("sud"),
+            Some("#8"),
+            "m5-trial",
+        ),
+        &freeze,
+    );
+    let rejected = submit(&conn, &second, &SubmitPlacementRecord::default(), &issues).unwrap();
+    write::cancel_claim(&conn, &cancelled, "operator withdrew", 1_100, 60).unwrap();
+    let decision = thala_domain::decision::Decision {
+        id: thala_domain::ids::DecisionId::from("reject-rpt8"),
+        claim: Some(rejected.clone()),
+        kind: thala_domain::decision::DecisionKind::Reject {
+            reason: NonEmptyString::new("not good").unwrap(),
+        },
+        seq: Seq(0),
+    };
+    write::insert_decision(&conn, &decision).unwrap();
+    write::close_claim(
+        &conn,
+        &rejected,
+        &Closure::Reject {
+            reason: NonEmptyString::new("not good").unwrap(),
+            decided_by: decision.id.clone(),
+        },
+        1_100,
+        60,
+    )
+    .unwrap();
+    assert_eq!(
+        facts::load_cohort_outcome(&conn, &cancelled, &freeze, 1_200).unwrap(),
+        CohortOutcomeKind::Withdrawn
+    );
+    assert_eq!(
+        facts::load_cohort_outcome(&conn, &rejected, &freeze, 1_200).unwrap(),
+        CohortOutcomeKind::Rejected
+    );
+    let table = thala_domain::measurement::PriceTableRecord {
+        revision: "p".into(),
+        effective_date: "2026-10-01".into(),
+        currency: "USD".into(),
+        entries: Vec::new(),
+    };
+    let items = facts::load_cohort_items(&conn, &freeze, 500, &table, 1_200).unwrap();
+    let outcomes: Vec<_> = items.iter().map(|item| item.outcome).collect();
+    assert_eq!(
+        outcomes,
+        vec![CohortOutcomeKind::Withdrawn, CohortOutcomeKind::Rejected]
+    );
+}
+
+// ---- F-WIT1、F-MUT1、F-MUT2、F-MUT5、F-MUT6、F-MUT8、F-MUT9 ----
+
+#[test]
+fn m5_wit1_witness_consistent_after_normal_run() {
+    let (conn, facts, budget) = seeded_m3(2);
+    let dispatch = dispatch_record(&facts, &budget, "wit1", 1);
+    write::dispatch_job(&conn, &dispatch, 8, 10).unwrap();
+    assert!(write::begin_launch(&conn, &dispatch.job.r#ref, JobIsolation::UidSeparated).unwrap());
+    let envelope = RuntimeEnvelope {
+        runtime_instance_id: "runtime-wit1".into(),
+        pid: 301,
+        process_start_time: 302,
+        process_group_id: 303,
+        nonce: "nonce-wit1".into(),
+    };
+    write::launch_job(&conn, &dispatch.job.r#ref, &envelope, 12).unwrap();
+    let result = JobResult {
+        binding: JobResultBinding {
+            job: dispatch.job.r#ref.clone(),
+            stage_contract_digest: dispatch.job.stage_contract_digest,
+            input_manifest_digest: dispatch.job.input.digest(),
+            runtime_instance_id: envelope.runtime_instance_id.clone(),
+            resolved_agent_model: dispatch.job.agent_model.clone(),
+            actual_build: None,
+        },
+        outcome: JobOutcome::Completed {
+            payload: serde_json::json!({"status": "ok"}),
+        },
+        used_skills: Vec::new(),
+        result_seq: Seq(0),
+        terminal_exit: Some(0),
+    };
+    let entry = |id: &str, kind, amount, job: Option<JobRef>, key: Option<&str>| LedgerEntry {
+        id: LedgerEntryId::from(id),
+        budget: budget.id.clone(),
+        reservation: dispatch.job.reservation.clone(),
+        kind,
+        amount: Units(amount),
+        job,
+        settlement_key: key.map(SettlementKey::new),
+        seq: Seq(0),
+    };
+    let record = write::HarvestRecord {
+        job: dispatch.job.r#ref.clone(),
+        result,
+        isolation: JobIsolation::UidSeparated,
+        candidate: None,
+        evidence: None,
+        settle: Some(entry(
+            "wit1-settle",
+            LedgerKind::Settle,
+            2,
+            Some(dispatch.job.r#ref.clone()),
+            Some("wit1:1:terminal"),
+        )),
+        release: Some(entry("wit1-release", LedgerKind::Release, 8, None, None)),
+        quota: None,
+    };
+    write::harvest_job_result(&conn, &record, 20).unwrap();
+    write::close_claim(&conn, &facts.claim.id, &done_closure("wit1"), 30, 60).unwrap();
+    assert_eq!(count(&conn, "SELECT count(*) FROM job_result_clock"), 1);
+    let verdicts = facts::witness_check(&conn).unwrap();
+    assert!(verdicts.is_empty(), "{verdicts:?}");
+    assert!(count(&conn, "SELECT count(*) FROM mutation_audit") > 0);
+}
+
+#[test]
+fn m5_mut1_direct_update_recorded_unattested() {
+    let (conn, facts, budget) = seeded_m3(2);
+    let dispatch = dispatch_record(&facts, &budget, "mut1", 1);
+    write::dispatch_job(&conn, &dispatch, 8, 10).unwrap();
+    assert!(write::begin_launch(&conn, &dispatch.job.r#ref, JobIsolation::UidSeparated).unwrap());
+    // store 連線的 INSERT／UPDATE jobs 皆成對（含 insert 與 update 兩種 op）。
+    let ops: BTreeSet<String> = {
+        let mut statement = conn
+            .prepare("SELECT DISTINCT op FROM mutation_audit WHERE table_name = 'jobs'")
+            .unwrap();
+        statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    assert!(ops.contains("insert") && ops.contains("update"), "{ops:?}");
+    assert!(unattested(&conn).is_empty());
+    // 直連 UPDATE claims、state_witness → 各一筆 UnattestedMutation。
+    direct(&conn);
+    conn.execute(
+        "UPDATE claims SET issue_ref = 'x' WHERE claim_id = ?1",
+        [facts.claim.id.as_ref()],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE state_witness SET expected_rows = expected_rows WHERE table_name = 'jobs'",
+        [],
+    )
+    .unwrap();
+    let tables: BTreeSet<String> = unattested(&conn)
+        .into_iter()
+        .filter_map(|verdict| match verdict {
+            WitnessVerdict::UnattestedMutation { table, .. } => Some(table),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        tables,
+        BTreeSet::from(["claims".to_owned(), "state_witness".to_owned()])
+    );
+}
+
+#[test]
+fn m5_mut2_audit_triggers_do_not_break_existing_write_paths() {
+    // 全新 volume 初始化：seed 與 migration 同交易，helper 在 seed 前安裝 → 0 未成對、witness 計入 seed。
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("state.db");
+    let seed = |tx: &rusqlite::Transaction<'_>| -> Result<(), StoreError> {
+        tx.execute(
+            "INSERT INTO dispatch_gates(gate_id, reason, origin, detail, opened_seq) VALUES ('g', 'intake_closed', 'installer', 'seed', 1)",
+            [],
+        )?;
+        tx.execute(
+            "INSERT INTO volume_identity(singleton, volume_set_key, created_unix) VALUES (1, 'vol', 1)",
+            [],
+        )?;
+        Ok(())
+    };
+    let receipt = thala_store::connection::open_for_migration(&path, None, Some(&seed)).unwrap();
+    assert!(unattested(&receipt).is_empty());
+    let verdicts = facts::witness_check(&receipt).unwrap();
+    assert!(verdicts.is_empty(), "{verdicts:?}");
+    assert!(
+        count(
+            &receipt,
+            "SELECT count(*) FROM mutation_audit WHERE table_name = 'dispatch_gates'"
+        ) >= 2
+    );
+    // 被既有 BEFORE 觸發器 ABORT 的 UPDATE 不留稽核列。
+    let before = count(&receipt, "SELECT count(*) FROM mutation_audit");
+    assert!(receipt
+        .execute("UPDATE volume_identity SET volume_set_key = 'other'", [])
+        .is_err());
+    assert_eq!(
+        count(&receipt, "SELECT count(*) FROM mutation_audit"),
+        before
+    );
+}
+
+#[test]
+fn m5_mut5_direct_delete_insert_merge_queue_reported_store_path_paired() {
+    let conn = common::seeded();
+    // store 連線（TEMP 觸發器在）走 reducer 形狀：先刪同 target 全部列、再逐列 INSERT → 全成對。
+    conn.execute_batch(
+        "INSERT INTO merge_queue(repo, target_branch, claim_id, ready_seq) VALUES ('org/repo', 'main', 'claim-1', 1);
+         DELETE FROM merge_queue WHERE repo = 'org/repo' AND target_branch = 'main';
+         INSERT INTO merge_queue(repo, target_branch, claim_id, ready_seq) VALUES ('org/repo', 'main', 'claim-1', 2);",
+    )
+    .unwrap();
+    let merge_findings = |conn: &Connection| {
+        unattested(conn)
+            .into_iter()
+            .filter(|verdict| matches!(verdict, WitnessVerdict::UnattestedMutation { table, .. } if table == "merge_queue"))
+            .collect::<Vec<_>>()
+    };
+    assert!(merge_findings(&conn).is_empty());
+    // UPSERT 形狀（launch_refusals）只記 update 且成對。
+    for _ in 0..2 {
+        conn.execute(
+            "INSERT INTO launch_refusals(job_id, attempt, refusals_json, observed_seq) VALUES ('job-1', 1, '[]', 1)
+             ON CONFLICT(job_id, attempt) DO UPDATE SET refusals_json = excluded.refusals_json",
+            [],
+        )
+        .unwrap();
+    }
+    assert!(unattested(&conn)
+        .iter()
+        .all(|verdict| !matches!(verdict, WitnessVerdict::UnattestedMutation { table, .. } if table == "launch_refusals")));
+    // 直連 DELETE＋INSERT（rowid 重用）→ 差額 2 被報。
+    direct(&conn);
+    conn.execute_batch(
+        "DELETE FROM merge_queue WHERE repo = 'org/repo';
+         INSERT INTO merge_queue(repo, target_branch, claim_id, ready_seq) VALUES ('org/repo', 'main', 'claim-1', 3);",
+    )
+    .unwrap();
+    let findings = merge_findings(&conn);
+    let residual: i64 = findings
+        .iter()
+        .map(|verdict| match verdict {
+            WitnessVerdict::UnattestedMutation {
+                observed,
+                attested,
+                retracted,
+                ..
+            } => *observed as i64 - *attested as i64 - *retracted as i64,
+            _ => 0,
+        })
+        .sum();
+    assert_eq!(residual, 2);
+}
+
+fn witness_intervention(conn: &Connection, table: &str, row_id: i64) -> InterventionRecord {
+    let max: i64 = count(conn, "SELECT max(audit_id) FROM mutation_audit");
+    let mut record = intervention(
+        None,
+        InterventionKind::BreakGlass,
+        InterventionSourceKind::DetectedByWitness,
+    );
+    record.detection_key = Some(format!("mutation:{table}:{row_id}:{max}"));
+    write::record_intervention(conn, &record, None).unwrap()
+}
+
+/// store 連線（open_path，有 TEMP 觸發器）與同一檔案的直連（無 TEMP 觸發器）。
+fn store_and_direct() -> (
+    tempfile::TempDir,
+    thala_store::connection::StoreConnectionReceipt,
+    Connection,
+) {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("state.db");
+    let store = thala_store::connection::open_path(&path).unwrap();
+    store.execute_batch(common::BASE_SEED).unwrap();
+    let direct = Connection::open(&path).unwrap();
+    (directory, store, direct)
+}
+
+#[test]
+fn m5_mut6_retraction_clears_residual_unretracted_still_blocks() {
+    let (_directory, store, direct) = store_and_direct();
+    let row = |id: &str| -> i64 {
+        store
+            .query_row(
+                "SELECT rowid FROM claims WHERE claim_id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    let (first, second) = (row("claim-1"), row("claim-2"));
+    assert!(unattested(&store).is_empty());
+    direct
+        .execute(
+            "UPDATE claims SET issue_ref = 'a' WHERE claim_id = 'claim-1'",
+            [],
+        )
+        .unwrap();
+    direct
+        .execute(
+            "UPDATE claims SET issue_ref = 'b' WHERE claim_id = 'claim-2'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(unattested(&store).len(), 2);
+    let first_detection = witness_intervention(&store, "claims", first);
+    // 同一偵測重掃（detection_key 相同）不重寫列。
+    let again =
+        witness_intervention_with_key(&store, first_detection.detection_key.clone().unwrap());
+    assert_eq!(again.id, first_detection.id);
+    write::retract_intervention(&store, &first_detection.id, "so-9", "owner retract", 200).unwrap();
+    let remaining = unattested(&store);
+    assert_eq!(remaining.len(), 1, "{remaining:?}");
+    assert!(
+        matches!(&remaining[0], WitnessVerdict::UnattestedMutation { row_id, .. } if *row_id == second)
+    );
+    assert_eq!(
+        facts::load_mutation_audit_retractions(&store)
+            .unwrap()
+            .len(),
+        1
+    );
+    // 原介入列仍在、另列已沖銷。
+    assert!(facts::load_intervention(&store, &first_detection.id)
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        facts::load_intervention_retractions(&store).unwrap().len(),
+        1
+    );
+    // 兩列皆沖銷 → 殘差 0。
+    let second_detection = witness_intervention(&store, "claims", second);
+    write::retract_intervention(&store, &second_detection.id, "so-10", "owner retract", 210)
+        .unwrap();
+    assert!(unattested(&store).is_empty());
+    // 沖銷後同列再被直連 → 殘差 1 重新被報。
+    direct
+        .execute(
+            "UPDATE claims SET issue_ref = 'c' WHERE claim_id = 'claim-1'",
+            [],
+        )
+        .unwrap();
+    let reopened = unattested(&store);
+    assert_eq!(reopened.len(), 1);
+    assert!(
+        matches!(&reopened[0], WitnessVerdict::UnattestedMutation { row_id, retracted, .. } if *row_id == first && *retracted == 1)
+    );
+    // 未綁已沖銷介入列的沖銷 → 觸發器拒（不能對非 witness 列沖銷）。
+    let declared = write::record_intervention(
+        &store,
+        &intervention(
+            Some(&ClaimId::from("claim-1")),
+            InterventionKind::ManualRetry,
+            InterventionSourceKind::MainAgentDeclared,
+        ),
+        None,
+    )
+    .unwrap();
+    assert!(
+        write::retract_intervention(&store, &declared.id, "so-11", "not a witness row", 220)
+            .is_err()
+    );
+}
+
+fn witness_intervention_with_key(conn: &Connection, key: String) -> InterventionRecord {
+    let mut record = intervention(
+        None,
+        InterventionKind::BreakGlass,
+        InterventionSourceKind::DetectedByWitness,
+    );
+    record.detection_key = Some(key);
+    write::record_intervention(conn, &record, None).unwrap()
+}
+
+#[test]
+fn m5_mut8_attest_helper_covers_every_writable_open_path() {
+    let expected = thala_store::immutability::MUTATION_ATTEST_TABLES.len() as i64 * 3;
+    assert_eq!(expected, 84);
+    let temp_triggers = |conn: &Connection| {
+        count(
+            conn,
+            "SELECT count(*) FROM sqlite_temp_master WHERE type = 'trigger'",
+        )
+    };
+    let paired_insert = |conn: &Connection| {
+        conn.execute(
+            "INSERT INTO dispatch_gates(gate_id, reason, origin, detail, opened_seq) VALUES ('mut8', 'intake_closed', 'installer', 'x', 1)",
+            [],
+        )
+        .unwrap();
+        let rows = count(conn, "SELECT count(*) FROM mutation_audit WHERE table_name = 'dispatch_gates' AND row_id = (SELECT rowid FROM dispatch_gates WHERE gate_id = 'mut8')");
+        assert_eq!(rows, 2);
+        assert!(unattested(conn).is_empty());
+    };
+    // open_in_memory
+    let memory = open_in_memory().unwrap();
+    assert_eq!(temp_triggers(&memory), expected);
+    paired_insert(&memory);
+    // open_migration（含 seed）
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("state.db");
+    let migration = thala_store::connection::open_for_migration(&path, None, None).unwrap();
+    assert_eq!(temp_triggers(&migration), expected);
+    paired_insert(&migration);
+    drop(migration);
+    // open_checked（寫入）
+    let range = thala_domain::release::SchemaRangeRecord {
+        readable_min: 6,
+        readable_max: 6,
+        writable_min: 6,
+        writable_max: 6,
+        migrates_to: None,
+    };
+    let writer = thala_store::connection::open_checked(&path, &range, true).unwrap();
+    assert_eq!(temp_triggers(&writer), expected);
+    writer
+        .execute("DELETE FROM dispatch_gates WHERE gate_id = 'mut8'", [])
+        .unwrap();
+    assert!(unattested(&writer).is_empty());
+    drop(writer);
+    // open_checked（唯讀）不裝
+    let reader = thala_store::connection::open_checked(&path, &range, false).unwrap();
+    assert_eq!(temp_triggers(&reader), 0);
+    drop(reader);
+    let read_only = thala_store::connection::open_read_only(&path).unwrap();
+    assert_eq!(temp_triggers(&read_only), 0);
+    drop(read_only);
+    // open_path（test-support）
+    let other = directory.path().join("other.db");
+    let opened = thala_store::connection::open_path(&other).unwrap();
+    assert_eq!(temp_triggers(&opened), expected);
+    paired_insert(&opened);
+    drop(opened);
+
+    // 靜態掃描：connection.rs 的每個 Connection::open* 呼叫都在開檔點表內，且 open_for_restore 之外皆呼叫 helper。
+    let source = include_str!("../src/connection.rs");
+    let mut functions = Vec::new();
+    for (index, _) in source.match_indices("Connection::open") {
+        let head = &source[..index];
+        let function = head
+            .rfind("\npub fn ")
+            .max(head.rfind("\nfn "))
+            .map(|start| {
+                let rest = &head[start..];
+                let rest = rest
+                    .trim_start_matches("\npub fn ")
+                    .trim_start_matches("\nfn ");
+                rest.split(|c: char| c == '(' || c == '<')
+                    .next()
+                    .unwrap()
+                    .to_owned()
+            })
+            .unwrap();
+        functions.push(function);
+    }
+    let allowed = BTreeSet::from([
+        "open_in_memory",
+        "open_checked",
+        "open_migration",
+        "open_for_restore",
+        "open_path",
+        "open_read_only",
+    ]);
+    for function in &functions {
+        assert!(
+            allowed.contains(function.as_str()),
+            "未登記的開檔點：{function}"
+        );
+    }
+    for writable in [
+        "open_in_memory",
+        "open_checked",
+        "open_migration",
+        "open_path",
+    ] {
+        let start = source.find(&format!("fn {writable}(")).unwrap();
+        let end = source[start + 1..]
+            .find("\npub fn ")
+            .or_else(|| source[start + 1..].find("\nfn "))
+            .map_or(source.len(), |offset| start + 1 + offset);
+        assert!(
+            source[start..end].contains("install_mutation_attest("),
+            "{writable} 未呼叫 helper"
+        );
+    }
+    let restore_start = source.find("fn open_for_restore(").unwrap();
+    let restore_end = restore_start + source[restore_start + 1..].find("\npub fn ").unwrap();
+    assert!(!source[restore_start..restore_end].contains("install_mutation_attest("));
+    // open_for_restore 的 production 呼叫端（release.rs）不得對其連線執行資料 DML。
+    let release = include_str!("../../thala-daemon/src/release.rs");
+    let production = release.split("#[cfg(test)]").next().unwrap();
+    for (index, _) in production.match_indices("open_for_restore(") {
+        let window = &production[index..production.len().min(index + 1_200)];
+        let statement_end = window.find("\n    }").unwrap_or(window.len());
+        let body = &window[..statement_end];
+        for dml in ["INSERT INTO", "UPDATE ", "DELETE FROM"] {
+            assert!(
+                !body.contains(dml),
+                "open_for_restore 連線執行 {dml}：{body}"
+            );
+        }
+    }
+}
+
+#[test]
+fn m5_mut9_rollup_only_balanced_ranges_without_active_freeze() {
+    let (_directory, store, direct) = store_and_direct();
+    let freeze = sample_freeze("org/repo");
+    write::install_measurement_freeze(&store, &freeze, 10).unwrap();
+    // active 凍結期間 → REFUSED；直接 INSERT rollup → 觸發器拒。
+    assert!(is_refused(write::compact_mutation_audit(&store, 0, 20)));
+    assert!(direct
+        .execute(
+            "INSERT INTO mutation_audit_rollups(first_audit_id, last_audit_id, row_count, per_table_json, rows_digest, recorded_unix, recorded_seq)
+             VALUES (1, 2, 2, '{}', ?1, 1, 1)",
+            ["0".repeat(64)],
+        )
+        .is_err());
+    write::supersede_measurement_freeze(&store, "trial over").unwrap();
+    // 中段製造一筆未成對列（直連），之後再加成對列。
+    let paired_end = count(&store, "SELECT max(audit_id) FROM mutation_audit");
+    direct
+        .execute(
+            "UPDATE claims SET issue_ref = 'x' WHERE claim_id = 'claim-1'",
+            [],
+        )
+        .unwrap();
+    let unpaired = count(&store, "SELECT max(audit_id) FROM mutation_audit");
+    store
+        .execute(
+            "UPDATE claims SET issue_ref = 'y' WHERE claim_id = 'claim-2'",
+            [],
+        )
+        .unwrap();
+    let verdicts_before = unattested(&store);
+    assert_eq!(verdicts_before.len(), 1);
+    let rollup = write::compact_mutation_audit(&store, 0, 30)
+        .unwrap()
+        .expect("合格範圍");
+    // 只涵蓋未成對列之前的成對前綴。
+    assert_eq!(rollup.last_audit_id, paired_end);
+    assert_eq!(
+        rollup.row_count as i64,
+        paired_end - rollup.first_audit_id + 1
+    );
+    assert_eq!(
+        count(
+            &store,
+            &format!("SELECT count(*) FROM mutation_audit WHERE audit_id <= {paired_end}")
+        ),
+        0
+    );
+    assert_eq!(
+        count(
+            &store,
+            &format!("SELECT count(*) FROM mutation_audit WHERE audit_id = {unpaired}")
+        ),
+        1
+    );
+    let residuals = |verdicts: Vec<WitnessVerdict>| -> Vec<(String, i64, i64)> {
+        verdicts
+            .into_iter()
+            .filter_map(|verdict| match verdict {
+                WitnessVerdict::UnattestedMutation {
+                    table,
+                    row_id,
+                    observed,
+                    attested,
+                    retracted,
+                } => Some((
+                    table,
+                    row_id,
+                    observed as i64 - attested as i64 - retracted as i64,
+                )),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(residuals(unattested(&store)), residuals(verdicts_before));
+    // 再壓縮：最小列就是未成對列 → 沒有合格範圍。
+    assert!(write::compact_mutation_audit(&store, 0, 40)
+        .unwrap()
+        .is_none());
+    // rollup 不可刪改；範圍外列不可刪。
+    assert!(direct
+        .execute("DELETE FROM mutation_audit_rollups", [])
+        .is_err());
+    assert!(direct
+        .execute(
+            &format!("DELETE FROM mutation_audit WHERE audit_id = {unpaired}"),
+            []
+        )
+        .is_err());
+    assert_eq!(
+        facts::load_mutation_audit_rollups(&store).unwrap(),
+        vec![rollup]
+    );
+}
+
+// ---- F-RSV4、F-PAR5、F-PAR10、F-QUE4 ----
+
+#[test]
+fn s12a_reservation_audit_no_double_settle_across_restart() {
+    let conn = common::seeded();
+    let entry = |id: &str, kind: &str, amount: i64, key: Option<&str>, seq: i64| {
+        conn.execute(
+            "INSERT INTO budget_ledger(entry_id, budget_id, reservation_id, kind, amount, job_id, attempt, settlement_key, seq)
+             VALUES (?1, 'b-1', 'res-1', ?2, ?3, CASE WHEN ?2 IN ('settle') THEN 'job-1' END, CASE WHEN ?2 IN ('settle') THEN 1 END, ?4, ?5)",
+            params![id, kind, amount, key, seq],
+        )
+        .unwrap();
+    };
+    entry("e1", "reserve", 10, None, 10);
+    entry("e2", "settle", 4, Some("k1"), 11);
+    let clean = facts::load_reservation_audit(&conn, 100).unwrap();
+    assert!(
+        clean.iter().all(|view| view.double_settled.is_empty()),
+        "{clean:?}"
+    );
+    entry("e3", "settle", 4, Some("k2"), 12);
+    let audit = facts::load_reservation_audit(&conn, 100).unwrap();
+    assert!(
+        audit
+            .iter()
+            .any(|view| view.double_settled == vec!["res-1".to_owned()]),
+        "{audit:?}"
+    );
+}
+
+fn par_seed(conn: &Connection, claims: &[&str]) {
+    conn.execute_batch(
+        "INSERT INTO specs(spec_id, version, content_json, content_digest, created_seq) VALUES ('par-spec', 1, '{}', 'd', 1);
+         INSERT INTO workflows(workflow_identity, kind, version, definition_json) VALUES ('par-wf', 'classify_children', 1, '{}');",
+    )
+    .unwrap();
+    for claim in claims {
+        conn.execute(
+            "INSERT INTO claims(claim_id, root_claim_id, parent_claim_id, issue_ref, repo, target_branch, spec_id,
+               spec_version, workflow_identity, authorization_version, created_seq)
+             VALUES (?1, ?1, NULL, NULL, 'org/repo', 'main', 'par-spec', 1, 'par-wf', 1, 2)",
+            [claim],
+        )
+        .unwrap();
+    }
+}
+
+fn par_job(conn: &Connection, claim: &str, job: &str, start: i64, end: i64) {
+    conn.execute(
+        "INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness, agent_model, shell,
+           stage_contract_digest, input_manifest_digest, input_manifest_json, skill_list_digest, reservation_id,
+           generation, state, is_current, terminal_collected, created_seq, launched_unix)
+         VALUES (?1, 1, ?2, 'build', 'builder', 'claude', 'haiku', 'bash', 'd', 'd', '{}', 'd', 'r', 0, 'terminal', 1, 0, 3, ?3)",
+        params![job, claim, start],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO job_result_clock(job_id, attempt, terminal_unix) VALUES (?1, 1, ?2)",
+        params![job, end],
+    )
+    .unwrap();
+}
+
+#[test]
+fn s12a_parallel_window_requires_three_active_jobs_thirty_minutes() {
+    let freeze = sample_freeze("org/repo");
+    // 29 分鐘 → 不算
+    let short = open_in_memory().unwrap();
+    par_seed(&short, &["a", "b", "c"]);
+    for claim in ["a", "b", "c"] {
+        par_job(&short, claim, &format!("{claim}-1"), 1_000, 1_000 + 29 * 60);
+    }
+    assert!(facts::load_parallel_windows(&short, &freeze, 10_000)
+        .unwrap()
+        .is_empty());
+    // 31 分鐘 → 一個時段，min 3
+    let long = open_in_memory().unwrap();
+    par_seed(&long, &["a", "b", "c"]);
+    for claim in ["a", "b", "c"] {
+        par_job(&long, claim, &format!("{claim}-1"), 1_000, 1_000 + 31 * 60);
+    }
+    let windows = facts::load_parallel_windows(&long, &freeze, 10_000).unwrap();
+    assert_eq!(windows.len(), 1);
+    assert_eq!(windows[0].min_concurrent_claims, 3);
+    assert_eq!(windows[0].claims.len(), 3);
+    assert!(!windows[0].certified, "沒有探針與摘要的並行不得 certified");
+    // 3 claim 皆 awaiting（無 active job）→ 不算
+    let awaiting = open_in_memory().unwrap();
+    par_seed(&awaiting, &["a", "b", "c"]);
+    assert!(facts::load_parallel_windows(&awaiting, &freeze, 10_000)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn s12a_parallel_window_tolerates_frozen_gap() {
+    let freeze = sample_freeze("org/repo");
+    let build = |gap: i64, awaiting: bool| {
+        let conn = open_in_memory().unwrap();
+        par_seed(&conn, &["a", "b", "c"]);
+        for claim in ["a", "b", "c"] {
+            // 每張 claim 三個 job，中間兩段空檔。
+            let mut start = 1_000;
+            for index in 0..3 {
+                let end = start + 11 * 60;
+                par_job(&conn, claim, &format!("{claim}-{index}"), start, end);
+                start = end + gap;
+            }
+        }
+        if awaiting {
+            conn.execute(
+                "INSERT INTO approval_waits(claim_id, ship_candidate_id, opened_unix, opened_seq) VALUES ('a', 's', ?1, 9)",
+                [1_000 + 11 * 60 + 10],
+            )
+            .unwrap();
+        }
+        facts::load_parallel_windows(&conn, &freeze, 100_000).unwrap()
+    };
+    assert_eq!(build(300, false).len(), 1);
+    assert!(build(301, false).is_empty());
+    assert!(build(300, true).is_empty());
+}
+
+#[test]
+fn s12a_queue_telemetry_counts_resync_and_wait() {
+    // 半邊：F-QUE1 的 daemon 資料由 WP7 產生；store 端以等價列驗計數口徑。
+    let conn = common::seeded();
+    conn.execute_batch(
+        "INSERT INTO git_operations(operation_id, claim_id, kind, repo, target_branch, expected_source_commit,
+           expected_target_commit, requested_seq)
+         VALUES ('op-resync', 'claim-2', 'resync', 'org/repo', 'main', 'src', 'tgt', 10);
+         INSERT INTO decisions(decision_id, claim_id, kind, content_json, source_candidate_id, origin, created_seq)
+           VALUES ('fa-1', 'claim-1', 'final_approval', '{}', 'cand-1', 'main_agent_cli', 20);",
+    )
+    .unwrap();
+    let telemetry = facts::load_queue_telemetry(&conn).unwrap();
+    let view = telemetry
+        .iter()
+        .find(|view| view.repo == "org/repo")
+        .unwrap();
+    assert_eq!(view.resync_operations, 1);
+    assert_eq!(view.re_approvals, 0);
+}
+
+// ---- F-TIER7、F-SHD6、F-JPV10、F-RQ6、F-RQ8 ----
+
+#[test]
+fn s16_tier_set_loaded_once_per_revision() {
+    let conn = open_in_memory().unwrap();
+    let set = thala_domain::capability::CapabilityTierSetRecord {
+        revision: "tier-1".into(),
+        entries: vec![thala_domain::capability::ModelCapabilityRecord {
+            agent_model: thala_domain::authorization::AgentModel {
+                harness: "claude".into(),
+                model: "haiku".into(),
+            },
+            tier: thala_domain::capability::CapabilityTierKind::Tier1,
+            evidence_source: thala_domain::capability::CapabilityEvidenceKind::OwnerAssignment,
+            evidence_revision: "r1".into(),
+        }],
+    };
+    let mut inserted = 0;
+    for restart in 0..3 {
+        if write::record_capability_tier_set(&conn, &set, 100 + restart).unwrap() {
+            inserted += 1;
+        }
+    }
+    assert_eq!(inserted, 1);
+    assert_eq!(count(&conn, "SELECT count(*) FROM capability_tier_sets"), 1);
+    let mut changed = set.clone();
+    changed.entries[0].evidence_revision = "r2".into();
+    assert!(is_refused(write::record_capability_tier_set(
+        &conn, &changed, 200
+    )));
+    assert_eq!(facts::load_capability_tier_sets(&conn).unwrap(), vec![set]);
+}
+
+fn shadow_input(
+    claim: &ClaimId,
+    index: usize,
+    actual: serde_json::Value,
+) -> thala_domain::capability::ShadowInputRecord {
+    let request = thala_domain::judgment::JudgmentRequest {
+        point: thala_domain::judgment::JudgmentPoint::AgentModelSelection,
+        claim: Some(claim.clone()),
+        input: thala_domain::judgment::JudgmentInput::AgentSelection {
+            persona: thala_domain::persona::Persona::Builder,
+            eligible: vec![thala_domain::authorization::AgentModel {
+                harness: "claude".into(),
+                model: format!("haiku-{index}"),
+            }],
+        },
+    };
+    thala_domain::capability::ShadowInputRecord {
+        id: String::new(),
+        claim: claim.clone(),
+        job: None,
+        request_digest: Digest::of(&request),
+        request,
+        actual,
+        feature_schema_revision: "f1".into(),
+        recorded_unix: 100,
+        recorded_seq: Seq(0),
+    }
+}
+
+fn provider_call(
+    shadow: &str,
+    attempt: u32,
+    outcome: thala_domain::judgment_provider::JudgmentCallOutcomeKind,
+) -> thala_domain::judgment_provider::JudgmentProviderCallRecord {
+    use thala_domain::judgment_provider::JudgmentCallOutcomeKind as Outcome;
+    let offline = matches!(outcome, Outcome::PayloadRefused | Outcome::Expired);
+    thala_domain::judgment_provider::JudgmentProviderCallRecord {
+        call_id: String::new(),
+        provider_id: "jev".into(),
+        kind: thala_domain::judgment_provider::JudgmentProviderKind::Jev,
+        shadow: shadow.into(),
+        attempt,
+        outcome,
+        http_status: if offline {
+            None
+        } else if outcome == Outcome::HttpError {
+            Some(500)
+        } else {
+            None
+        },
+        started_unix_ms: 1_000 + u64::from(attempt),
+        finished_unix_ms: 1_100 + u64::from(attempt),
+        local_addr: None,
+        proxy_event: None,
+        endpoint_host: "api.typesafe.ai".into(),
+        model: "jev-latest".into(),
+        input_tokens: None,
+        output_tokens: None,
+        cost_micros: if offline { 0 } else { 5 },
+        cost_estimated: !offline,
+        deferral: (outcome == Outcome::Expired).then_some(
+            thala_domain::judgment_provider::JudgmentCallDeferralReason::CredentialMissing,
+        ),
+        recorded_seq: Seq(0),
+    }
+}
+
+fn qualification() -> thala_domain::judgment::QualificationKey {
+    thala_domain::judgment::QualificationKey {
+        model_rev: "m".into(),
+        criteria_rev: "c".into(),
+        schema_rev: "s".into(),
+        domain: "d".into(),
+        dataset_rev: "x".into(),
+    }
+}
+
+#[test]
+fn x8_shadow_audit_lists_coverage_and_disagreement() {
+    // 半邊：記錄點與 worker 由 WP14 交付；store 端驗計數口徑。
+    let (conn, facts, budget) = seeded_m3(20);
+    for index in 0..10 {
+        let dispatch = dispatch_record(&facts, &budget, &format!("shd-{index}"), 1);
+        write::dispatch_job(&conn, &dispatch, 100, 10).unwrap();
+    }
+    let mut shadows = Vec::new();
+    for index in 0..9 {
+        let input = write::record_shadow_input(
+            &conn,
+            &shadow_input(&facts.claim.id, index, serde_json::json!("haiku")),
+        )
+        .unwrap()
+        .unwrap();
+        shadows.push(input.id);
+    }
+    // 7 個結果：5 一致、2 不一致
+    for (index, shadow) in shadows.iter().take(7).enumerate() {
+        use thala_domain::judgment_provider::JudgmentCallOutcomeKind as Outcome;
+        let mut call = provider_call(shadow, 1, Outcome::Answer);
+        call.http_status = Some(200);
+        let event = write::record_judgment_proxy_event(
+            &conn,
+            &thala_domain::judgment_provider::JudgmentProxyEventRecord {
+                event_id: String::new(),
+                peer_addr: format!("127.0.0.1:{}", 40_000 + index),
+                peer_uid: Some(23_013),
+                target: Some("api.typesafe.ai:443".into()),
+                refusal: None,
+                upstream_local_addr: Some("172.17.0.2:5000".into()),
+                upstream_remote_addr: Some("1.2.3.4:443".into()),
+                opened_unix_ms: 1_000,
+                closed_unix_ms: 1_200,
+                bytes_up: 1,
+                bytes_down: 1,
+                recorded_seq: Seq(0),
+            },
+        )
+        .unwrap();
+        call.local_addr = Some(event.peer_addr.clone());
+        call.proxy_event = Some(event.event_id.clone());
+        let answer = if index < 5 { "haiku" } else { "sonnet" };
+        let result = thala_domain::capability::ShadowResultRecord {
+            shadow: shadow.clone(),
+            provider_id: "jev".into(),
+            final_call: String::new(),
+            requested: qualification(),
+            reply: thala_domain::judgment::JudgmentReply::Answer {
+                value: serde_json::json!(answer),
+                qualification: qualification(),
+            },
+            agrees: Some(true),
+            evaluated_unix: 200,
+            recorded_seq: Seq(0),
+        };
+        write::record_judgment_shadow_result(&conn, &call, &result).unwrap();
+    }
+    let audit = facts::load_shadow_audit(&conn).unwrap();
+    let selection = audit
+        .iter()
+        .find(|view| view.point == thala_domain::judgment::JudgmentPoint::AgentModelSelection)
+        .unwrap();
+    assert_eq!(selection.decisions_total, 10);
+    assert_eq!(selection.inputs_recorded, 9);
+    assert_eq!(selection.missing_inputs, 1);
+    assert_eq!(selection.results_recorded, 7);
+    assert_eq!(selection.agreements, 5);
+    assert_eq!(selection.disagreements, 2);
+    assert_eq!(selection.pending_results, 2);
+    assert_eq!(selection.provider_calls, 7);
+}
+
+#[test]
+fn m5_jpv10_worker_restart_no_duplicate_attempts() {
+    use thala_domain::judgment_provider::JudgmentCallOutcomeKind as Outcome;
+    let (conn, facts, _) = seeded_m3(2);
+    let input = write::record_shadow_input(
+        &conn,
+        &shadow_input(&facts.claim.id, 1, serde_json::json!("haiku")),
+    )
+    .unwrap()
+    .unwrap();
+    // 同一輸入重送 → 不重寫
+    assert!(write::record_shadow_input(
+        &conn,
+        &shadow_input(&facts.claim.id, 1, serde_json::json!("haiku"))
+    )
+    .unwrap()
+    .is_none());
+    assert_eq!(
+        facts::next_judgment_attempt(&conn, &input.id, "jev").unwrap(),
+        1
+    );
+    write::record_judgment_provider_call(&conn, &provider_call(&input.id, 1, Outcome::Timeout))
+        .unwrap();
+    // 「重啟」後依已有連網列續做 attempt 2；重複 attempt 被 UNIQUE 拒。
+    assert_eq!(
+        facts::next_judgment_attempt(&conn, &input.id, "jev").unwrap(),
+        2
+    );
+    assert!(write::record_judgment_provider_call(
+        &conn,
+        &provider_call(&input.id, 1, Outcome::Timeout)
+    )
+    .is_err());
+    assert_eq!(
+        facts::load_unconverged_shadow_inputs(&conn, "jev", 10)
+            .unwrap()
+            .len(),
+        1
+    );
+    // 逾 deadline → 一列 expired（attempt 0）收尾，結果至多一列。
+    let expired = provider_call(&input.id, 0, Outcome::Expired);
+    let result = thala_domain::capability::ShadowResultRecord {
+        shadow: input.id.clone(),
+        provider_id: "jev".into(),
+        final_call: String::new(),
+        requested: qualification(),
+        reply: thala_domain::judgment::JudgmentReply::Unavailable,
+        agrees: Some(true),
+        evaluated_unix: 300,
+        recorded_seq: Seq(0),
+    };
+    let (_, stored) = write::record_judgment_shadow_result(&conn, &expired, &result).unwrap();
+    assert_eq!(stored.agrees, None, "缺失不推定一致");
+    assert!(write::record_judgment_shadow_result(&conn, &expired, &result).is_err());
+    assert!(facts::load_unconverged_shadow_inputs(&conn, "jev", 10)
+        .unwrap()
+        .is_empty());
+    let (calls, cost) = facts::judgment_provider_usage(&conn, "jev", 2_000).unwrap();
+    assert_eq!((calls, cost), (1, 5));
+}
+
+fn reviewer_evidence(
+    conn: &Connection,
+    id: &str,
+    claim: &str,
+    accepted_seq: Option<i64>,
+    verdict: &str,
+) {
+    conn.execute(
+        "INSERT INTO evidence(evidence_id, claim_id, subject_kind, subject_id, producer_kind, review_round,
+           origin_job_id, origin_attempt, criteria_json, required_surfaces_json, verdict, provenance_json, accepted,
+           created_seq, accepted_seq)
+         VALUES (?1, ?2, 'candidate', 'cand-1', 'reviewer', 1, 'job-1', 1, '[]', '{}', ?3, '{}', ?4, ?5, ?6)",
+        params![id, claim, verdict, accepted_seq.is_some(), accepted_seq.unwrap_or(10) - 1, accepted_seq],
+    )
+    .unwrap();
+}
+
+fn quality(
+    conn: &Connection,
+    evidence: &str,
+    claim: &str,
+    builder: &str,
+    capture: thala_domain::evidence::QualityCaptureKind,
+) {
+    write::record_review_quality(
+        conn,
+        &thala_domain::evidence::ReviewQualityRecord {
+            evidence: thala_domain::ids::EvidenceId::from(evidence),
+            claim: ClaimId::from(claim),
+            stage: thala_domain::ids::StageId::from("review"),
+            reviewer: thala_domain::authorization::AgentModel {
+                harness: "copilot".into(),
+                model: "gpt-5.4".into(),
+            },
+            builder: Some(thala_domain::authorization::AgentModel {
+                harness: "claude".into(),
+                model: builder.into(),
+            }),
+            capture,
+            prompt_revision: "q1".into(),
+            recorded_seq: Seq(0),
+        },
+    )
+    .unwrap();
+}
+
+fn reported() -> thala_domain::evidence::QualityCaptureKind {
+    use thala_domain::evidence::QualityDimensionKind as D;
+    thala_domain::evidence::QualityCaptureKind::Reported {
+        scores: BTreeMap::from([
+            (D::Correctness, 4),
+            (D::Maintainability, 3),
+            (D::ScopeDiscipline, 5),
+            (D::TestChangeQuality, 2),
+        ]),
+    }
+}
+
+fn missing_quality() -> thala_domain::evidence::QualityCaptureKind {
+    thala_domain::evidence::QualityCaptureKind::Missing {
+        reason: thala_domain::evidence::QualityMissingReason::Absent,
+    }
+}
+
+#[test]
+fn r23_model_evidence_view_groups_first_accepted_review_by_builder() {
+    let conn = common::seeded();
+    // builder haiku：claim-1 兩輪（只計第一份被接受者）；builder sonnet：claim-2 兩輪。
+    reviewer_evidence(&conn, "rv-1a", "claim-1", Some(20), "fail");
+    reviewer_evidence(&conn, "rv-1b", "claim-1", Some(30), "pass");
+    reviewer_evidence(&conn, "rv-2a", "claim-2", Some(21), "pass");
+    reviewer_evidence(&conn, "rv-2b", "claim-2", Some(31), "pass");
+    quality(&conn, "rv-1a", "claim-1", "haiku", reported());
+    quality(&conn, "rv-1b", "claim-1", "haiku", reported());
+    quality(&conn, "rv-2a", "claim-2", "sonnet", reported());
+    quality(&conn, "rv-2b", "claim-2", "sonnet", reported());
+    let views = facts::load_model_evidence(&conn).unwrap();
+    assert_eq!(views.len(), 2);
+    for view in &views {
+        assert_eq!(view.first_reviews, 1, "{view:?}");
+    }
+    let haiku = views
+        .iter()
+        .find(|view| view.builder.model == "haiku")
+        .unwrap();
+    assert_eq!(haiku.first_review_pass, 0);
+    let sonnet = views
+        .iter()
+        .find(|view| view.builder.model == "sonnet")
+        .unwrap();
+    assert_eq!(sonnet.first_review_pass, 1);
+}
+
+#[test]
+fn m5_rq8_missing_quality_never_counts_as_pass_or_score() {
+    let conn = common::seeded();
+    conn.execute_batch(
+        "INSERT INTO claims(claim_id, root_claim_id, parent_claim_id, issue_ref, repo, target_branch,
+           spec_id, spec_version, workflow_identity, authorization_version, created_seq)
+         VALUES ('claim-3', 'claim-3', NULL, NULL, 'org/repo', 'main', 'spec-1', 1, 'wf-1', 1, 4);",
+    )
+    .unwrap();
+    reviewer_evidence(&conn, "rq-1", "claim-1", Some(20), "pass");
+    reviewer_evidence(&conn, "rq-2", "claim-2", Some(21), "fail");
+    reviewer_evidence(&conn, "rq-3", "claim-3", Some(22), "pass");
+    quality(&conn, "rq-1", "claim-1", "haiku", reported());
+    quality(&conn, "rq-2", "claim-2", "haiku", missing_quality());
+    quality(&conn, "rq-3", "claim-3", "haiku", missing_quality());
+    let views = facts::load_model_evidence(&conn).unwrap();
+    assert_eq!(views.len(), 1);
+    let view = &views[0];
+    assert_eq!((view.first_reviews, view.reported, view.missing), (3, 1, 2));
+    assert_eq!(view.first_review_pass, 2);
+    use thala_domain::evidence::QualityDimensionKind as D;
+    assert_eq!(view.score_sums.get(&D::Correctness), Some(&4));
+}
+
+// ---- 子 claim：F-WF1、F-CHD3、F-CHD6、F-CHD7、F-CHD14～F-CHD17、F-BUD9 ----
+
+const TEMPLATE: &str = r#"{"id":"{parent_claim}~{child_name}","version":1,"goal":"research for {issue}","scope":"scope","non_goals":[],"constraints":[],"acceptance_criteria":[{"id":"ac","statement":"statement","verification":{"review":{"independence":"none"}},"gherkin":[]}],"derived_from":null,"jev_fields":{"task_class":null,"sizing_inputs":null,"uncertainty":null,"candidate_context":null,"agent_model_context":[]}}"#;
+
+fn allowance(names: &[&str], per: u64, total: u64, max: u32) -> ChildClaimAllowanceRecord {
+    ChildClaimAllowanceRecord {
+        allowed_children: names.iter().map(|name| ChildName::from(*name)).collect(),
+        budget_units_per_child: Units(per),
+        total_budget_units: Units(total),
+        max_children: max,
+    }
+}
+
+struct Parent {
+    conn: Connection,
+    facts: ClaimFacts,
+}
+
+/// 父 claim：research workflow 宣告三個 producer 子名稱；父授權帶 allowance；claim budget 100。
+fn parent(id: &str, allowance: Option<ChildClaimAllowanceRecord>, lane: bool) -> Parent {
+    let conn = open_in_memory().unwrap();
+    let research = workflow_fixture("multi_producer_integrate");
+    write::insert_workflow(&conn, &research).unwrap();
+    let mut workflow = research.clone();
+    workflow.children = ["research", "other", "third"]
+        .iter()
+        .map(|name| ChildClaimDeclaration {
+            name: ChildName::from(*name),
+            workflow: research.identity(),
+            spec_template: TEMPLATE.into(),
+        })
+        .collect();
+    let mut submission = submission(
+        id,
+        workflow.clone(),
+        Some("#7"),
+        if lane { "m5-trial" } else { "main" },
+    );
+    submission.record.authorization.allowed_git_operations = [
+        GitOperationKind::FormShipCandidate,
+        GitOperationKind::Merge,
+        GitOperationKind::CreateCandidateRef,
+        GitOperationKind::Resync,
+    ]
+    .into_iter()
+    .collect();
+    submission.record.authorization.child_claim_allowance = allowance;
+    let mut placement = SubmitPlacementRecord::default();
+    if lane {
+        let freeze = installed(&conn);
+        submission.record.authorization.measurement_freeze = Some(freeze.freeze_digest);
+        let lane =
+            write::open_measurement_lane(&conn, LaneKind::Coverage, "research", None, "so-1", 600)
+                .unwrap();
+        placement.lane = Some(lane.lane_id);
+    }
+    let claim = submit(&conn, &submission, &placement, &[]).unwrap();
+    let tip = thala_domain::snapshot::Snapshot::new(
+        thala_domain::snapshot::SnapshotKind::GitTargetTip,
+        Seq(1),
+        thala_domain::snapshot::SnapshotBody::GitTargetTip(
+            thala_domain::ship_candidate::TargetTip {
+                repo: thala_domain::ids::RepoId::from(submission.record.repo.clone()),
+                branch: thala_domain::ids::BranchName::from(
+                    submission.record.target_branch.clone(),
+                ),
+                commit: CommitId::from("T0"),
+            },
+        ),
+    )
+    .unwrap();
+    write::insert_snapshot(&conn, &tip).unwrap();
+    let mut facts = ClaimFactsBuilder::new(id).build();
+    facts.claim = facts::load_open_claims(&conn)
+        .unwrap()
+        .into_iter()
+        .find(|row| row.id == claim)
+        .unwrap();
+    facts.workflow = workflow;
+    facts.authorization = submission.record.authorization.clone();
+    facts.budgets = vec![submission.record.budget.clone()];
+    facts.ledger = facts::load_ledger(&conn, &claim).unwrap();
+    facts.decisions = Vec::new();
+    facts.child_spawns = Vec::new();
+    facts.children = Vec::new();
+    Parent { conn, facts }
+}
+
+impl Parent {
+    fn refresh(&mut self) {
+        self.facts.ledger = facts::load_ledger(&self.conn, &self.facts.claim.id).unwrap();
+        self.facts.child_spawns =
+            facts::load_child_spawns(&self.conn, &self.facts.claim.id).unwrap();
+        let (version, authorization) = latest_authorization(&self.conn, &self.facts.claim.id);
+        assert_eq!(version, authorization.version);
+        self.facts.authorization = authorization;
+    }
+
+    fn intent(&mut self, name: &str) -> Result<ChildClaimIntent, ChildClaimRefusalReason> {
+        self.refresh();
+        child_spawn_evaluation(&self.facts, &ChildName::from(name))
+    }
+
+    fn spawn(
+        &mut self,
+        name: &str,
+    ) -> Result<thala_domain::child_claim::ChildClaimSpawnRecord, ChildClaimRefusalReason> {
+        let intent = self.intent(name)?;
+        write::spawn_child_claim(&self.conn, &intent, 2_000).unwrap()
+    }
+}
+
+fn latest_authorization(conn: &Connection, claim: &ClaimId) -> (u32, Authorization) {
+    let (version, content): (u32, String) = conn
+        .query_row(
+            "SELECT version, content_json FROM authorization WHERE claim_id = ?1 ORDER BY version DESC LIMIT 1",
+            [claim.as_ref()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    (version, serde_json::from_str(&content).unwrap())
+}
+
+#[test]
+fn s9_core_spawned_child_sets_parent_root_name_and_inherits_target() {
+    let mut parent = parent("wf1", Some(allowance(&["research"], 40, 100, 3)), true);
+    let spawn = parent.spawn("research").unwrap();
+    let child = ClaimId::from("wf1~research");
+    assert_eq!(spawn.child, child);
+    let row: (String, String, String, Option<String>, String, String) = parent
+        .conn
+        .query_row(
+            "SELECT root_claim_id, parent_claim_id, child_name, issue_ref, repo, target_branch FROM claims WHERE claim_id = ?1",
+            [child.as_ref()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        row,
+        (
+            "wf1".into(),
+            "wf1".into(),
+            "research".into(),
+            Some("#7".into()),
+            parent.facts.claim.repo.to_string(),
+            "m5-trial".into()
+        )
+    );
+    // claim_clock 只能在 spawn 列存在後寫入（觸發器 claim_clock_child_requires_spawn）；兩者皆在、同 lane。
+    assert_eq!(
+        count(
+            &parent.conn,
+            "SELECT count(*) FROM child_claim_spawns WHERE child_claim_id = 'wf1~research'"
+        ),
+        1
+    );
+    assert_eq!(
+        facts::load_claim_clock(&parent.conn, &child).unwrap(),
+        Some(2_000)
+    );
+    assert_eq!(
+        facts::load_claim_lane(&parent.conn, &child).unwrap(),
+        facts::load_claim_lane(&parent.conn, &parent.facts.claim.id).unwrap()
+    );
+}
+
+#[test]
+fn m5_chd3_allowance_covered_child_spawned_by_core_with_core_decision() {
+    let mut parent = parent("chd3", Some(allowance(&["research"], 40, 100, 3)), false);
+    let intent = parent.intent("research").unwrap();
+    assert_eq!(intent.source, ChildAuthorizationSourceKind::ParentAllowance);
+    write::spawn_child_claim(&parent.conn, &intent, 2_000)
+        .unwrap()
+        .unwrap();
+    let conn = &parent.conn;
+    assert_eq!(
+        count(conn, "SELECT count(*) FROM decisions WHERE kind = 'child_claim_authorized' AND origin = 'core' AND claim_id = 'chd3'"),
+        1
+    );
+    assert_eq!(
+        count(
+            conn,
+            "SELECT count(*) FROM authorization WHERE claim_id = 'chd3~research'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            conn,
+            "SELECT count(*) FROM budgets WHERE claim_id = 'chd3~research'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            conn,
+            "SELECT count(*) FROM budget_holds WHERE kind = 'hold' AND amount = 40"
+        ),
+        1
+    );
+    assert_eq!(count(conn, "SELECT count(*) FROM child_claim_spawns"), 1);
+    assert_eq!(
+        count(
+            conn,
+            "SELECT count(*) FROM decision_clock WHERE decision_id LIKE 'spawn-%'"
+        ),
+        1
+    );
+    // 父 lane 已關 → LaneClosed（store 交易把關）。
+    let mut laned = parent_with_closed_lane();
+    let intent = laned.intent("research").unwrap();
+    assert_eq!(
+        write::spawn_child_claim(&laned.conn, &intent, 2_000).unwrap(),
+        Err(ChildClaimRefusalReason::LaneClosed)
+    );
+    assert_eq!(
+        count(&laned.conn, "SELECT count(*) FROM child_claim_spawns"),
+        0
+    );
+}
+
+fn parent_with_closed_lane() -> Parent {
+    let parent = parent("chd3l", Some(allowance(&["research"], 40, 100, 3)), true);
+    let lane = facts::load_claim_lane(&parent.conn, &parent.facts.claim.id)
+        .unwrap()
+        .unwrap();
+    write::close_measurement_lane(&parent.conn, &lane, 900).unwrap();
+    parent
+}
+
+#[test]
+fn m5_chd6_child_budget_held_from_parent_never_overspends() {
+    let mut parent = parent(
+        "chd6",
+        Some(allowance(&["research", "other", "third"], 40, 100, 3)),
+        false,
+    );
+    parent.spawn("research").unwrap();
+    parent.spawn("other").unwrap();
+    let third = parent.intent("third");
+    assert!(matches!(
+        third,
+        Err(ChildClaimRefusalReason::BudgetInsufficient {
+            requested: Units(40),
+            remaining: Units(20)
+        })
+    ));
+    assert_eq!(
+        count(
+            &parent.conn,
+            "SELECT count(*) FROM budget_holds WHERE kind = 'hold'"
+        ),
+        2
+    );
+    let budget = parent.facts.budgets[0].clone();
+    let balance = thala_domain::budget::balance(
+        &budget,
+        &facts::load_ledger(&parent.conn, &parent.facts.claim.id).unwrap(),
+    );
+    assert_eq!(balance.remaining, Units(20));
+    // max_children 2 → CountExceeded
+    let mut capped = parent_capped();
+    capped.spawn("research").unwrap();
+    capped.spawn("other").unwrap();
+    assert_eq!(
+        capped.intent("third").unwrap_err(),
+        ChildClaimRefusalReason::CountExceeded
+    );
+}
+
+fn parent_capped() -> Parent {
+    parent(
+        "chd6c",
+        Some(allowance(&["research", "other", "third"], 10, 100, 2)),
+        false,
+    )
+}
+
+fn child_job_spend(conn: &Connection, child: &ClaimId, spent: u64, reserved: u64) {
+    conn.execute(
+        "INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness, agent_model, shell,
+           stage_contract_digest, input_manifest_digest, input_manifest_json, skill_list_digest, reservation_id,
+           generation, state, is_current, terminal_collected, created_seq)
+         VALUES (?1, 1, ?2, 'build', 'builder', 'claude', 'haiku', 'bash', 'd', 'd', '{}', 'd', 'child-res', 0, 'terminal', 1, 0, 3)",
+        params![format!("{child}-job"), child.as_ref()],
+    )
+    .unwrap();
+    let job = JobRef {
+        job: JobId::from(format!("{child}-job")),
+        attempt: 1,
+    };
+    let budget = BudgetId::from(format!("{child}:budget"));
+    for (index, (kind, amount, with_job, key)) in [
+        (LedgerKind::Estimate, reserved, false, None),
+        (LedgerKind::Reserve, reserved, false, None),
+        (LedgerKind::Bind, reserved, true, None),
+        (
+            LedgerKind::Settle,
+            spent,
+            true,
+            Some(format!("{child}:settle")),
+        ),
+        (LedgerKind::Release, reserved - spent, false, None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        write::insert_ledger_entry(
+            conn,
+            &LedgerEntry {
+                id: LedgerEntryId::from(format!("{child}-ledger-{index}")),
+                budget: budget.clone(),
+                reservation: ReservationId::from("child-res"),
+                kind,
+                amount: Units(amount),
+                job: with_job.then(|| job.clone()),
+                settlement_key: key.map(SettlementKey::new),
+                seq: Seq(5_000 + index as u64),
+            },
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn m5_chd7_child_hold_settles_after_subtree_final() {
+    let mut parent = parent("chd7", Some(allowance(&["research"], 40, 100, 3)), false);
+    parent.spawn("research").unwrap();
+    let child = ClaimId::from("chd7~research");
+    child_job_spend(&parent.conn, &child, 15, 30);
+    // 子 claim 未結案 → SubtreeOpen、不寫列
+    assert!(matches!(
+        write::settle_child_hold(&parent.conn, &child, 3_000).unwrap(),
+        Err(thala_domain::budget::HoldSettlementRefusalReason::SubtreeOpen { .. })
+    ));
+    let before = facts::load_ledger(&parent.conn, &parent.facts.claim.id).unwrap();
+    write::close_claim(&parent.conn, &child, &done_closure("chd7"), 3_000, 60).unwrap();
+    // 結案交易本身不動父 ledger。
+    assert_eq!(
+        facts::load_ledger(&parent.conn, &parent.facts.claim.id).unwrap(),
+        before
+    );
+    let outcome = write::settle_child_hold(&parent.conn, &child, 3_100)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (outcome.held, outcome.settle, outcome.release),
+        (Units(40), Units(15), Units(25))
+    );
+    let budget = parent.facts.budgets[0].clone();
+    let balance = thala_domain::budget::balance(
+        &budget,
+        &facts::load_ledger(&parent.conn, &parent.facts.claim.id).unwrap(),
+    );
+    assert_eq!(balance.remaining, Units(85));
+    // 重跑不重複
+    assert_eq!(
+        write::settle_child_hold(&parent.conn, &child, 3_200).unwrap(),
+        Err(thala_domain::budget::HoldSettlementRefusalReason::HoldAlreadySettled)
+    );
+    assert_eq!(count(&parent.conn, "SELECT count(*) FROM budget_holds"), 3);
+    // 對帳：hold 不算孤兒、open_holds 清空
+    let audit = facts::load_reservation_audit(&parent.conn, 10_000).unwrap();
+    assert!(audit.iter().all(|view| view.open_holds.is_empty()
+        && view
+            .orphan_reservations
+            .iter()
+            .all(|r| !r.starts_with("hold:"))));
+}
+
+#[test]
+fn m5_chd14_parent_authorization_change_narrows_open_children() {
+    let mut parent = parent(
+        "chd14",
+        Some(allowance(&["research", "other"], 40, 100, 3)),
+        false,
+    );
+    // spawn 前一刻父授權收緊 → ParentAuthorizationChanged，0 列
+    let intent = parent.intent("research").unwrap();
+    let mut tightened = parent.facts.authorization.clone();
+    tightened.version = 2;
+    tightened.retry_limit = tightened.retry_limit.saturating_sub(1);
+    write::insert_authorization_version(&parent.conn, &parent.facts.claim.id, 2, &tightened)
+        .unwrap();
+    assert_eq!(
+        write::spawn_child_claim(&parent.conn, &intent, 2_000).unwrap(),
+        Err(ChildClaimRefusalReason::ParentAuthorizationChanged {
+            expected: 1,
+            actual: 2
+        })
+    );
+    assert_eq!(
+        count(&parent.conn, "SELECT count(*) FROM child_claim_spawns"),
+        0
+    );
+    // 下一 tick 依新版本重推並建立
+    parent.spawn("research").unwrap();
+    let child = ClaimId::from("chd14~research");
+    // spawn 後父授權再收緊 → 同交易寫子授權新版本，authorization_within 恆真
+    let mut narrower = tightened.clone();
+    narrower.version = 3;
+    narrower.max_concurrent_jobs_global = 1;
+    narrower
+        .allowed_git_operations
+        .remove(&GitOperationKind::Resync);
+    write::insert_authorization_version(&parent.conn, &parent.facts.claim.id, 3, &narrower)
+        .unwrap();
+    let (child_version, child_authorization) = latest_authorization(&parent.conn, &child);
+    assert_eq!(child_version, 2);
+    assert!(thala_domain::child_claim::authorization_within(
+        &child_authorization,
+        &narrower
+    ));
+    assert!(!child_authorization
+        .allowed_git_operations
+        .contains(&GitOperationKind::Resync));
+    // 放寬父（例如 approve 補 allowance）→ 子授權不變寬
+    let mut wider = narrower.clone();
+    wider.version = 4;
+    wider.max_concurrent_jobs_global = 9;
+    write::insert_authorization_version(&parent.conn, &parent.facts.claim.id, 4, &wider).unwrap();
+    let (after_version, after) = latest_authorization(&parent.conn, &child);
+    assert_eq!(after_version, 2);
+    assert_eq!(
+        after.max_concurrent_jobs_global,
+        child_authorization.max_concurrent_jobs_global
+    );
+}
+
+#[test]
+fn m5_chd15_spawn_transaction_idempotent_store_unit() {
+    for table in [
+        "decisions",
+        "specs",
+        "claims",
+        "authorization",
+        "budgets",
+        "budget_holds",
+        "child_claim_spawns",
+        "claim_clock",
+    ] {
+        let mut parent = parent(
+            &format!("chd15{}", table.len()),
+            Some(allowance(&["research"], 40, 100, 3)),
+            false,
+        );
+        let intent = parent.intent("research").unwrap();
+        let before = count(&parent.conn, "SELECT count(*) FROM claims")
+            + count(&parent.conn, "SELECT count(*) FROM budget_holds");
+        parent
+            .conn
+            .execute_batch(&format!(
+                "CREATE TEMP TRIGGER inject_{table} BEFORE INSERT ON main.{table}
+                   BEGIN SELECT RAISE(ABORT, 'injected'); END;"
+            ))
+            .unwrap();
+        assert!(
+            write::spawn_child_claim(&parent.conn, &intent, 2_000).is_err(),
+            "{table}"
+        );
+        parent
+            .conn
+            .execute_batch(&format!("DROP TRIGGER temp.inject_{table};"))
+            .unwrap();
+        let after = count(&parent.conn, "SELECT count(*) FROM claims")
+            + count(&parent.conn, "SELECT count(*) FROM budget_holds");
+        assert_eq!(before, after, "{table} 注入後必須整體回滾");
+        assert_eq!(
+            count(&parent.conn, "SELECT count(*) FROM child_claim_spawns"),
+            0
+        );
+        // 同 intent 重送 → 第一次建立、第二次冪等
+        let first = write::spawn_child_claim(&parent.conn, &intent, 2_000)
+            .unwrap()
+            .unwrap();
+        let again = write::spawn_child_claim(&parent.conn, &intent, 2_001)
+            .unwrap()
+            .unwrap();
+        assert_eq!(first, again);
+        // 不同 intent（同名）→ SpawnConflict
+        let mut conflicting = intent.clone();
+        conflicting.spec_template_digest = Digest([5; 32]);
+        let mut value = serde_json::to_value(&conflicting).unwrap();
+        value.as_object_mut().unwrap().remove("intent_digest");
+        conflicting.intent_digest = Digest::of(&value);
+        assert_eq!(
+            write::spawn_child_claim(&parent.conn, &conflicting, 2_002).unwrap(),
+            Err(ChildClaimRefusalReason::SpawnConflict)
+        );
+        assert_eq!(
+            count(&parent.conn, "SELECT count(*) FROM child_claim_spawns"),
+            1
+        );
+    }
+}
+
+#[test]
+fn m5_chd16_parent_reject_cascade_store_unit() {
+    let mut parent = parent(
+        "chd16",
+        Some(allowance(&["research", "other"], 40, 100, 3)),
+        false,
+    );
+    parent.spawn("research").unwrap();
+    parent.spawn("other").unwrap();
+    let running = ClaimId::from("chd16~research");
+    parent
+        .conn
+        .execute(
+            "INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness, agent_model, shell,
+               stage_contract_digest, input_manifest_digest, input_manifest_json, skill_list_digest, reservation_id,
+               generation, state, is_current, terminal_collected, created_seq, launched_unix)
+             VALUES ('chd16-run', 1, ?1, 'build', 'builder', 'claude', 'haiku', 'bash', 'd', 'd', '{}', 'd', 'r', 0, 'launched', 1, 0, 3, 10)",
+            [running.as_ref()],
+        )
+        .unwrap();
+    let holds_before = count(&parent.conn, "SELECT count(*) FROM budget_holds");
+    write::cancel_claim(
+        &parent.conn,
+        &parent.facts.claim.id,
+        "operator cancelled",
+        3_000,
+        60,
+    )
+    .unwrap();
+    let rows: Vec<(String, String, String)> = {
+        let mut statement = parent
+            .conn
+            .prepare(
+                "SELECT c.claim_id, json_extract(c.closure_json, '$.decided_by'), d.origin
+                 FROM claims c JOIN decisions d ON d.decision_id = json_extract(c.closure_json, '$.decided_by')
+                 JOIN decision_clock k ON k.decision_id = d.decision_id
+                 WHERE c.parent_claim_id = 'chd16' AND c.closure_kind = 'reject' AND d.kind = 'reject'
+                 ORDER BY c.claim_id",
+            )
+            .unwrap();
+        statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows
+        .iter()
+        .all(|(_, decided_by, origin)| decided_by.starts_with("cascade-") && origin == "core"));
+    let cancel: (String, String) = parent
+        .conn
+        .query_row(
+            "SELECT reason_kind, origin FROM job_cancel_requests WHERE job_id = 'chd16-run'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(cancel, ("claim_rejected".into(), "core".into()));
+    assert_eq!(
+        count(&parent.conn, "SELECT count(*) FROM budget_holds"),
+        holds_before
+    );
+}
+
+#[test]
+fn m5_chd17_approve_without_allowance_supplements_parent_authorization() {
+    // 半邊：下一 tick 推導 CreateChildClaim 由 WP16 守護；store 端驗同交易補 allowance。
+    let parent = parent("chd17", None, false);
+    let cap = allowance(&[], 30, 300, 5);
+    let question = Question::ApproveChildClaim(ChildName::from("research"));
+    let request = AnswerRequest {
+        claim: parent.facts.claim.id.clone(),
+        question: question.clone(),
+        answer: AnswerRecord::Approve,
+        origin: DecisionOrigin::MainAgentCli,
+    };
+    let id = write::request_answer(&parent.conn, &request).unwrap();
+    write::apply_answer_request_with_child_allowance_cap(
+        &parent.conn,
+        &id,
+        &step_asking(question.clone()),
+        Some(&cap),
+    )
+    .unwrap();
+    let (version, authorization) = latest_authorization(&parent.conn, &parent.facts.claim.id);
+    assert_eq!(version, 2);
+    assert_eq!(
+        authorization.child_claim_allowance,
+        Some(allowance(&["research"], 30, 30, 1))
+    );
+    assert_eq!(
+        count(&parent.conn, "SELECT count(*) FROM decisions WHERE kind = 'authorization_changed' AND origin = 'main_agent_cli'"),
+        1
+    );
+    assert_eq!(
+        count(
+            &parent.conn,
+            "SELECT count(*) FROM decisions WHERE kind = 'child_claim_authorized'"
+        ),
+        1
+    );
+    // cap 為 None → 不補
+    let uncapped = self::parent("chd17n", None, false);
+    let request = AnswerRequest {
+        claim: uncapped.facts.claim.id.clone(),
+        ..request
+    };
+    let id = write::request_answer(&uncapped.conn, &request).unwrap();
+    write::apply_answer_request(&uncapped.conn, &id, &step_asking(question)).unwrap();
+    assert_eq!(
+        latest_authorization(&uncapped.conn, &uncapped.facts.claim.id).0,
+        1
+    );
+}
+
+#[test]
+fn m5_bud9_every_ledger_apply_site_sees_holds() {
+    let mut parent = parent("bud9", Some(allowance(&["research"], 40, 100, 3)), false);
+    parent.spawn("research").unwrap();
+    let ledger = facts::load_ledger(&parent.conn, &parent.facts.claim.id).unwrap();
+    assert!(ledger
+        .iter()
+        .any(|entry| entry.kind == LedgerKind::Hold && entry.job.is_none()));
+    // limit 100、hold 40、父 job 再 reserve 70 → Overspend（ledger_apply 經 load_ledger 看得到 hold）。
+    let budget = parent.facts.budgets[0].clone();
+    let reserve = LedgerEntry {
+        id: LedgerEntryId::from("bud9-reserve"),
+        budget: budget.id.clone(),
+        reservation: ReservationId::from("bud9-job"),
+        kind: LedgerKind::Reserve,
+        amount: Units(70),
+        job: None,
+        settlement_key: None,
+        seq: Seq(9_000),
+    };
+    let estimate = LedgerEntry {
+        id: LedgerEntryId::from("bud9-estimate"),
+        kind: LedgerKind::Estimate,
+        seq: Seq(8_999),
+        ..reserve.clone()
+    };
+    let mut history = ledger.clone();
+    thala_domain::budget::ledger_apply(&budget, &history, &estimate).unwrap();
+    history.push(estimate);
+    assert_eq!(
+        thala_domain::budget::ledger_apply(&budget, &history, &reserve),
+        Err(thala_domain::budget::LedgerError::Overspend)
+    );
+    // hold 類寫進 budget_holds、job 類寫進 budget_ledger；hold 類寫進 budget_ledger 被既有 kind CHECK 拒。
+    assert_eq!(count(&parent.conn, "SELECT count(*) FROM budget_holds"), 1);
+    assert_eq!(
+        count(
+            &parent.conn,
+            "SELECT count(*) FROM budget_ledger WHERE reservation_id LIKE 'hold:%'"
+        ),
+        0
+    );
+    assert!(parent
+        .conn
+        .execute(
+            "INSERT INTO budget_ledger(entry_id, budget_id, reservation_id, kind, amount, seq) VALUES ('x', ?1, 'hold:x', 'hold', 1, 1)",
+            [budget.id.as_ref()],
+        )
+        .is_err());
+    // api scope 與 cost view 查詢不含 hold。
+    let cost = facts::load_cost_view(&parent.conn, &parent.facts.claim.id).unwrap();
+    assert_eq!(
+        (cost.claim_jobs_settled, cost.api_settled),
+        (Units(0), Units(0))
+    );
+}
+
+// ---- forge issue 讀回（§11.1 第 5 點 (e)）----
+
+#[test]
+fn m5_wp3_record_forge_issue_response_writes_check_and_applies_served_rule() {
+    use thala_domain::forge::{ForgeObjectKey, ForgeResponseKind};
+    let conn = open_in_memory().unwrap();
+    let record = intervention(
+        None,
+        InterventionKind::BreakGlass,
+        InterventionSourceKind::MainAgentDeclared,
+    );
+    let written = write::record_intervention(&conn, &record, None).unwrap();
+    let issue = CohortItemKey {
+        repo: "owner/repo".into(),
+        issue: "42".into(),
+    };
+    write::record_intervention_follow_up(&conn, &written.id, &issue, 150).unwrap();
+    let key = ForgeObjectKey("issue:owner/repo#42".into());
+    let requested: i64 = conn
+        .query_row(
+            "SELECT requested_seq FROM forge_refresh_requests WHERE object_key = ?1",
+            [&key.0],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        write::reserve_forge_api_request(&conn, 3_600, 10, 3_600).unwrap(),
+        thala_domain::forge::ForgeRefreshVerdict::Allowed
+    );
+    // Transport → 寫 forge_unavailable、仍 pending
+    write::record_forge_issue_response(
+        &conn,
+        &key,
+        Seq(requested as u64),
+        3_600,
+        3_601,
+        10,
+        3_600,
+        &ForgeResponseKind::Transport,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        count(
+            &conn,
+            "SELECT count(*) FROM follow_up_issue_checks WHERE fetch = 'forge_unavailable'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &conn,
+            "SELECT count(*) FROM forge_refresh_requests WHERE served_seq IS NULL"
+        ),
+        1
+    );
+    // 200 → fetched、served
+    let detail = thala_domain::intervention::ForgeIssueRecord {
+        http_status: 200,
+        repository_url: Some("https://api.github.com/repos/owner/repo".into()),
+        number: Some(42),
+        is_pull_request: Some(false),
+        created_unix: Some(120),
+        author_login: Some("owner".into()),
+        state: Some("open".into()),
+        markers: BTreeSet::from([format!("thala-int:{}", written.id)]),
+        body_digest: Some(Digest([4; 32])),
+    };
+    write::record_forge_issue_response(
+        &conn,
+        &key,
+        Seq(requested as u64),
+        3_600,
+        3_602,
+        10,
+        3_600,
+        &ForgeResponseKind::Fresh,
+        Some("\"e\""),
+        Some(&detail),
+    )
+    .unwrap();
+    let checks = facts::load_follow_up_issue_checks(&conn).unwrap();
+    assert_eq!(checks.len(), 2);
+    assert_eq!(
+        checks[1].fetch,
+        thala_domain::intervention::FollowUpFetchKind::Fetched
+    );
+    assert_eq!(checks[1].markers, detail.markers);
+    assert_eq!(
+        count(
+            &conn,
+            "SELECT count(*) FROM forge_refresh_requests WHERE served_seq IS NULL"
+        ),
+        0
+    );
+    assert_eq!(count(&conn, "SELECT count(*) FROM snapshots"), 0);
+    assert_eq!(count(&conn, "SELECT count(*) FROM forge_etags"), 0);
+    // 已被服務的請求再回應 → 不寫 check 列
+    write::record_forge_issue_response(
+        &conn,
+        &key,
+        Seq(requested as u64),
+        3_600,
+        3_603,
+        10,
+        3_600,
+        &ForgeResponseKind::Fresh,
+        None,
+        Some(&detail),
+    )
+    .unwrap();
+    assert_eq!(
+        count(&conn, "SELECT count(*) FROM follow_up_issue_checks"),
+        2
+    );
+}
+
+#[test]
+fn m5_wp3_cohort_issue_event_requires_active_freeze() {
+    let conn = open_in_memory().unwrap();
+    let event = thala_domain::measurement::CohortIssueEventRecord {
+        freeze: Digest([1; 32]),
+        issue: CohortItemKey {
+            repo: repo(),
+            issue: "7".into(),
+        },
+        kind: CohortIssueEventKind::RcDefectAdded,
+        reason: NonEmptyString::new("rc defect").unwrap(),
+        skip_reason: None,
+        evidence: None,
+        signoff: None,
+        recorded_unix: 10,
+        recorded_seq: Seq(0),
+    };
+    assert!(is_refused(write::record_cohort_issue_event(&conn, &event)));
+    let freeze = installed(&conn);
+    let event = thala_domain::measurement::CohortIssueEventRecord {
+        freeze: freeze.freeze_digest,
+        ..event
+    };
+    let stored = write::record_cohort_issue_event(&conn, &event).unwrap();
+    assert_eq!(
+        facts::load_cohort_issue_events(&conn).unwrap(),
+        vec![stored]
+    );
+    // rc_defect issue 進 cohort（不受登記順序約束）
+    let bug = frozen(
+        submission("rc-bug", workflow_fixture("sud"), Some("#7"), "m5-trial"),
+        &freeze,
+    );
+    submit(
+        &conn,
+        &bug,
+        &SubmitPlacementRecord::default(),
+        &registry(&[1, 2]),
+    )
+    .unwrap();
+}

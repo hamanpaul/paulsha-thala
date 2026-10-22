@@ -1,0 +1,2191 @@
+//! M5 store 讀取（WP3；規格 §4.7、§4.13 同步清單 7、§5、§6.6、§8.3～§8.5、§10.4）。
+//!
+//! 新表的 facts 載入與唯讀稽核查詢；所有查詢不寫回任何表。shadow／judgment provider 的查詢放在
+//! `facts.rs` 本體（§10.3 第 6 點的表名 lint 只允許 `thala-store/src/{write,facts}.rs`）。
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use rusqlite::{params, Connection, OptionalExtension};
+use thala_domain::budget::{
+    hold_settlement_for, Budget, BudgetOwner, BudgetScope, LedgerEntry, SettlementKey, Units,
+    HOLD_RESERVATION_PREFIX,
+};
+use thala_domain::capability::CapabilityTierSetRecord;
+use thala_domain::child_claim::ChildClaimSpawnRecord;
+use thala_domain::claim::Claim;
+use thala_domain::closure::Closure;
+use thala_domain::digest::Digest;
+use thala_domain::evidence::{ModelEvidenceView, QualityCaptureKind, ReviewQualityRecord};
+use thala_domain::ids::{
+    BudgetId, ChildName, ClaimId, DecisionId, EvidenceId, JobId, LedgerEntryId, NonEmptyString,
+    ReservationId, Seq, ShipCandidateId, StageId,
+};
+use thala_domain::intervention::{
+    counted_intervention_kinds, FollowUpFetchKind, FollowUpIssueCheckRecord,
+    InterventionFollowUpRecord, InterventionRecord, InterventionRetractionRecord,
+    JobCheckpointKind, MutationAuditRetractionRecord, MutationAuditRollupRecord, OpsChainReceipt,
+    StateWitnessRecord, WitnessVerdict, WorktreeDigestRecord,
+};
+use thala_domain::job::JobRef;
+use thala_domain::measurement::{
+    cohort_item_key, cohort_membership, wall_time_secs, ApprovalWaitRecord, ClaimClockView,
+    CohortIssueEventRecord, CohortItemKey, CohortItemView, CohortMembershipView, CohortOutcomeKind,
+    MeasurementFreezeRecord, MeasurementLaneRecord, ParallelWindowView, PriceTableRecord,
+    QueueTelemetryView, ReservationAuditView,
+};
+use thala_domain::trial::{
+    EgressSampleRecord, EnvelopeUsageView, IsolationProbeRecord, IsolationVerdict,
+    ProviderThrottleRecord, SuspensionCauseKind,
+};
+
+use crate::connection::StoreError;
+
+/// enum 的 snake_case 標籤（`serde_json::Value::String`）。
+macro_rules! tag {
+    ($value:expr $(,)?) => {
+        match serde_json::to_value($value)? {
+            serde_json::Value::String(name) => Ok::<String, crate::connection::StoreError>(name),
+            _ => Err(crate::connection::StoreError::InvalidData(
+                "無法取得 enum 標籤".into(),
+            )),
+        }
+    };
+}
+pub(crate) use tag;
+
+/// 由 snake_case 標籤（或 digest 十六進位字串）還原。
+macro_rules! untag {
+    ($value:expr $(,)?) => {
+        serde_json::from_value(serde_json::Value::String(
+            ::std::string::ToString::to_string($value),
+        ))
+        .map_err(crate::connection::StoreError::from)
+    };
+}
+
+pub(crate) fn unsigned(value: i64, label: &str) -> Result<u64, StoreError> {
+    u64::try_from(value).map_err(|_| StoreError::InvalidData(format!("{label} 為負值：{value}")))
+}
+
+fn seq_of(value: i64) -> Result<Seq, StoreError> {
+    unsigned(value, "序號").map(Seq)
+}
+
+fn non_empty(value: &str) -> Result<NonEmptyString, StoreError> {
+    NonEmptyString::new(value).map_err(|error| StoreError::InvalidData(error.to_string()))
+}
+
+/// 讀 claim 列（write 端的 M5 交易共用）。
+pub(crate) fn claim_row(connection: &Connection, claim: &ClaimId) -> Result<Claim, StoreError> {
+    super::load_claim_row(connection, claim)
+}
+
+/// claim 最新授權（版本號、內容）。
+pub(crate) fn latest_authorization(
+    connection: &Connection,
+    claim: &ClaimId,
+) -> Result<Option<(u32, thala_domain::authorization::Authorization)>, StoreError> {
+    let row: Option<(u32, String)> = connection
+        .query_row(
+            "SELECT version, content_json FROM authorization WHERE claim_id = ?1
+             ORDER BY version DESC LIMIT 1",
+            [claim.as_ref()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    row.map(|(version, source)| Ok((version, serde_json::from_str(&source)?)))
+        .transpose()
+}
+
+// ---- 凍結、lane、issue 事件 ----
+
+/// 全部凍結列：(內容, installed_unix, installed_seq, superseded_reason)；superseded_reason 為 None＝active。
+pub fn load_measurement_freezes(
+    connection: &Connection,
+) -> Result<Vec<(MeasurementFreezeRecord, u64, Seq, Option<String>)>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT content_json, installed_unix, installed_seq, superseded_reason
+         FROM measurement_freezes ORDER BY installed_seq, freeze_digest",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, Option<String>>(3)?,
+        ))
+    })?;
+    rows.map(|row| {
+        let (content, installed, installed_seq, reason) = row?;
+        Ok((
+            serde_json::from_str(&content)?,
+            unsigned(installed, "installed_unix")?,
+            seq_of(installed_seq)?,
+            reason,
+        ))
+    })
+    .collect()
+}
+
+/// active 凍結與其安裝時刻；無 active 凍結 → None。
+pub fn load_active_measurement_freeze(
+    connection: &Connection,
+) -> Result<Option<(MeasurementFreezeRecord, u64)>, StoreError> {
+    let row: Option<(String, i64)> = connection
+        .query_row(
+            "SELECT content_json, installed_unix FROM measurement_freezes WHERE active = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    row.map(|(content, installed)| {
+        Ok((
+            serde_json::from_str(&content)?,
+            unsigned(installed, "installed_unix")?,
+        ))
+    })
+    .transpose()
+}
+
+fn lane_from_row(
+    lane_id: String,
+    freeze: String,
+    kind: String,
+    reason: String,
+    scenario: Option<String>,
+    signoff: String,
+    opened: (i64, i64),
+    closed: Option<i64>,
+) -> Result<MeasurementLaneRecord, StoreError> {
+    Ok(MeasurementLaneRecord {
+        lane_id,
+        freeze: untag!(&freeze)?,
+        kind: untag!(&kind)?,
+        reason: non_empty(&reason)?,
+        scenario: scenario.as_deref().map(|value| untag!(value)).transpose()?,
+        signoff,
+        opened_unix: unsigned(opened.0, "opened_unix")?,
+        opened_seq: seq_of(opened.1)?,
+        closed_unix: closed
+            .map(|value| unsigned(value, "closed_unix"))
+            .transpose()?,
+    })
+}
+
+const LANE_COLUMNS: &str =
+    "lane_id, freeze_digest, kind, reason, scenario, signoff, opened_unix, opened_seq, closed_unix";
+
+#[allow(clippy::type_complexity)]
+fn lane_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<(
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    String,
+    (i64, i64),
+    Option<i64>,
+)> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        (row.get(6)?, row.get(7)?),
+        row.get(8)?,
+    ))
+}
+
+/// 單一 lane。
+pub fn load_measurement_lane(
+    connection: &Connection,
+    lane_id: &str,
+) -> Result<Option<MeasurementLaneRecord>, StoreError> {
+    let row = connection
+        .query_row(
+            &format!("SELECT {LANE_COLUMNS} FROM measurement_lanes WHERE lane_id = ?1"),
+            [lane_id],
+            lane_row,
+        )
+        .optional()?;
+    row.map(|(a, b, c, d, e, f, g, h)| lane_from_row(a, b, c, d, e, f, g, h))
+        .transpose()
+}
+
+/// 全部 lane 與其下根 claim 數（`lane_caps` 只計根 claim，§5.4 第 7 點）。
+pub fn load_measurement_lanes(
+    connection: &Connection,
+) -> Result<Vec<(MeasurementLaneRecord, u32)>, StoreError> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {LANE_COLUMNS} FROM measurement_lanes ORDER BY opened_seq, lane_id"
+    ))?;
+    let rows = statement
+        .query_map([], lane_row)?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(statement);
+    rows.into_iter()
+        .map(|(a, b, c, d, e, f, g, h)| {
+            let usage = lane_root_claims(connection, &a)?;
+            Ok((lane_from_row(a, b, c, d, e, f, g, h)?, usage))
+        })
+        .collect()
+}
+
+/// lane 內根 claim 數。
+pub fn lane_root_claims(connection: &Connection, lane_id: &str) -> Result<u32, StoreError> {
+    let count: i64 = connection.query_row(
+        "SELECT count(*) FROM claim_lanes l JOIN claims c ON c.claim_id = l.claim_id
+         WHERE l.lane_id = ?1 AND c.parent_claim_id IS NULL",
+        [lane_id],
+        |row| row.get(0),
+    )?;
+    u32::try_from(count).map_err(|_| StoreError::InvalidData("lane claim 數溢位".into()))
+}
+
+/// claim 的 lane（無 lane → None）。
+pub fn load_claim_lane(
+    connection: &Connection,
+    claim: &ClaimId,
+) -> Result<Option<String>, StoreError> {
+    Ok(connection
+        .query_row(
+            "SELECT lane_id FROM claim_lanes WHERE claim_id = ?1",
+            [claim.as_ref()],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// claim 的 spec 輸入（A→B）。
+pub fn load_claim_spec_inputs(
+    connection: &Connection,
+    claim: &ClaimId,
+) -> Result<Vec<ClaimId>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT input_claim_id FROM claim_spec_inputs WHERE claim_id = ?1 ORDER BY input_claim_id",
+    )?;
+    let rows = statement.query_map([claim.as_ref()], |row| row.get::<_, String>(0))?;
+    rows.map(|row| Ok(ClaimId::from(row?))).collect()
+}
+
+/// 全部 cohort issue 事件（依 recorded_seq）。
+pub fn load_cohort_issue_events(
+    connection: &Connection,
+) -> Result<Vec<CohortIssueEventRecord>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT freeze_digest, repo, issue, kind, reason, skip_reason, evidence, signoff,
+                recorded_unix, recorded_seq
+         FROM cohort_issue_events ORDER BY recorded_seq, event_id",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, Option<String>>(5)?,
+            row.get::<_, Option<String>>(6)?,
+            row.get::<_, Option<String>>(7)?,
+            (row.get::<_, i64>(8)?, row.get::<_, i64>(9)?),
+        ))
+    })?;
+    rows.map(|row| {
+        let (freeze, repo, issue, kind, reason, skip, evidence, signoff, (unix, seq)) = row?;
+        Ok(CohortIssueEventRecord {
+            freeze: untag!(&freeze)?,
+            issue: CohortItemKey { repo, issue },
+            kind: untag!(&kind)?,
+            reason: non_empty(&reason)?,
+            skip_reason: skip.as_deref().map(|value| untag!(value)).transpose()?,
+            evidence,
+            signoff,
+            recorded_unix: unsigned(unix, "recorded_unix")?,
+            recorded_seq: seq_of(seq)?,
+        })
+    })
+    .collect()
+}
+
+// ---- 時鐘 ----
+
+/// claim_clock.submitted_unix。
+pub fn load_claim_clock(
+    connection: &Connection,
+    claim: &ClaimId,
+) -> Result<Option<u64>, StoreError> {
+    connection
+        .query_row(
+            "SELECT submitted_unix FROM claim_clock WHERE claim_id = ?1",
+            [claim.as_ref()],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+        .map(|value| unsigned(value, "submitted_unix"))
+        .transpose()
+}
+
+/// claim 的最終核准等待紀錄。
+pub fn load_approval_waits(
+    connection: &Connection,
+    claim: &ClaimId,
+) -> Result<Vec<ApprovalWaitRecord>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT ship_candidate_id, opened_unix, opened_seq FROM approval_waits
+         WHERE claim_id = ?1 ORDER BY opened_seq, ship_candidate_id",
+    )?;
+    let rows = statement.query_map([claim.as_ref()], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, i64>(2)?,
+        ))
+    })?;
+    rows.map(|row| {
+        let (ship, opened, opened_seq) = row?;
+        Ok(ApprovalWaitRecord {
+            claim: claim.clone(),
+            ship_candidate: ShipCandidateId::from(ship),
+            opened_unix: unsigned(opened, "opened_unix")?,
+            opened_seq: seq_of(opened_seq)?,
+        })
+    })
+    .collect()
+}
+
+/// 每筆等待的 (opened_unix, 結束時刻)：結束＝之後第一筆 final_approval／derived_approval／reject decision 的
+/// decision_clock.decided_unix（§5.6 第 3 點）；尚無或缺 decision_clock → None。
+fn approval_wait_spans(
+    connection: &Connection,
+    claim: &ClaimId,
+) -> Result<Vec<(u64, Option<u64>)>, StoreError> {
+    let mut spans = Vec::new();
+    for wait in load_approval_waits(connection, claim)? {
+        let end: Option<i64> = connection
+            .query_row(
+                "SELECT k.decided_unix FROM decisions d LEFT JOIN decision_clock k USING(decision_id)
+                 WHERE d.claim_id = ?1 AND d.created_seq > ?2
+                   AND d.kind IN ('final_approval','derived_approval','reject')
+                 ORDER BY d.created_seq LIMIT 1",
+                params![claim.as_ref(), i64::try_from(wait.opened_seq.0).unwrap_or(i64::MAX)],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        spans.push((
+            wait.opened_unix,
+            end.map(|value| unsigned(value, "decided_unix"))
+                .transpose()?,
+        ));
+    }
+    Ok(spans)
+}
+
+/// 暫停時段：(span_id, cause, started_unix, ended_unix)。
+pub fn load_suspension_spans(
+    connection: &Connection,
+    freeze: &Digest,
+) -> Result<Vec<(String, SuspensionCauseKind, u64, Option<u64>)>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT span_id, cause, started_unix, ended_unix FROM suspension_spans
+         WHERE freeze_digest = ?1 ORDER BY started_unix, span_id",
+    )?;
+    let rows = statement.query_map([freeze.to_string()], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, Option<i64>>(3)?,
+        ))
+    })?;
+    rows.map(|row| {
+        let (id, cause, started, ended) = row?;
+        Ok((
+            id,
+            untag!(&cause)?,
+            unsigned(started, "started_unix")?,
+            ended
+                .map(|value| unsigned(value, "ended_unix"))
+                .transpose()?,
+        ))
+    })
+    .collect()
+}
+
+/// §4.5 `ClaimClockView`：raw／adjusted 皆經 `wall_time_secs`。
+pub fn load_claim_clock_view(
+    connection: &Connection,
+    claim: &ClaimId,
+    freeze: &MeasurementFreezeRecord,
+    now_unix: u64,
+) -> Result<ClaimClockView, StoreError> {
+    let submitted = load_claim_clock(connection, claim)?;
+    let closure: Option<i64> = connection
+        .query_row(
+            "SELECT closure_unix FROM claims WHERE claim_id = ?1",
+            [claim.as_ref()],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    let closure = closure
+        .map(|value| unsigned(value, "closure_unix"))
+        .transpose()?;
+    let waits = approval_wait_spans(connection, claim)?;
+    let suspensions = load_suspension_spans(connection, &freeze.freeze_digest)?
+        .into_iter()
+        .map(|(_, cause, start, end)| (cause, start, end))
+        .collect::<Vec<_>>();
+    let (raw, adjusted) =
+        wall_time_secs(submitted, closure, now_unix, &waits, &suspensions, freeze);
+    let end = submitted.map(|submitted| closure.unwrap_or(now_unix).max(submitted));
+    let clipped = |start: u64, stop: Option<u64>| match (submitted, end) {
+        (Some(submitted), Some(end)) => stop
+            .unwrap_or(end)
+            .min(end)
+            .saturating_sub(start.max(submitted)),
+        _ => 0,
+    };
+    let approval_wait_secs = match freeze.wall_clock_policy {
+        thala_domain::measurement::WallClockPolicyKind::ExcludeFinalApprovalWait => waits
+            .iter()
+            .map(|(opened, closed)| clipped(*opened, *closed).min(freeze.approval_wait_cap_secs))
+            .fold(0_u64, u64::saturating_add),
+        thala_domain::measurement::WallClockPolicyKind::Raw => 0,
+    };
+    let suspended_secs = suspensions
+        .iter()
+        .filter(|(cause, _, _)| *cause == SuspensionCauseKind::EnvelopeTrialUsage)
+        .map(|(_, start, stop)| clipped(*start, *stop))
+        .fold(0_u64, u64::saturating_add);
+    Ok(ClaimClockView {
+        claim: claim.clone(),
+        submitted_unix: submitted,
+        closure_unix: closure,
+        approval_wait_secs,
+        suspended_secs,
+        raw_wall_secs: raw,
+        adjusted_wall_secs: adjusted,
+    })
+}
+
+// ---- 介入、follow-up、沖銷、witness ----
+
+const INTERVENTION_COLUMNS: &str = "intervention_id, claim_id, freeze_digest, taxonomy_revision, kind, source,
+     actions_json, detail, decision_id, op_id, signoff, detection_key, occurred_unix, recorded_unix, recorded_seq";
+
+#[allow(clippy::type_complexity)]
+fn intervention_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<[Option<String>; 12]> {
+    Ok([
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+        row.get(9)?,
+        row.get(10)?,
+        row.get(11)?,
+    ])
+}
+
+fn decode_intervention(
+    fields: [Option<String>; 12],
+    times: (i64, i64, i64),
+) -> Result<InterventionRecord, StoreError> {
+    let [id, claim, freeze, taxonomy, kind, source, actions, detail, decision, op_id, signoff, detection] =
+        fields;
+    let required = |value: Option<String>, name: &str| {
+        value.ok_or_else(|| StoreError::InvalidData(format!("介入列缺 {name}")))
+    };
+    Ok(InterventionRecord {
+        id: required(id, "intervention_id")?,
+        claim: claim.map(ClaimId::from),
+        freeze: freeze.as_deref().map(|value| untag!(value)).transpose()?,
+        taxonomy_revision: required(taxonomy, "taxonomy_revision")?,
+        kind: untag!(&required(kind, "kind")?)?,
+        source: untag!(&required(source, "source")?)?,
+        actions: serde_json::from_str(&required(actions, "actions_json")?)?,
+        detail: non_empty(&required(detail, "detail")?)?,
+        decision: decision.map(DecisionId::from),
+        op_id,
+        signoff,
+        detection_key: detection,
+        occurred_unix: unsigned(times.0, "occurred_unix")?,
+        recorded_unix: unsigned(times.1, "recorded_unix")?,
+        recorded_seq: seq_of(times.2)?,
+    })
+}
+
+/// 全部介入列（依 recorded_seq）。
+pub fn load_interventions(connection: &Connection) -> Result<Vec<InterventionRecord>, StoreError> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {INTERVENTION_COLUMNS} FROM interventions ORDER BY recorded_seq, intervention_id"
+    ))?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            intervention_from_row(row)?,
+            (
+                row.get::<_, i64>(12)?,
+                row.get::<_, i64>(13)?,
+                row.get::<_, i64>(14)?,
+            ),
+        ))
+    })?;
+    rows.map(|row| {
+        let (fields, times) = row?;
+        decode_intervention(fields, times)
+    })
+    .collect()
+}
+
+/// 單一介入列。
+pub fn load_intervention(
+    connection: &Connection,
+    id: &str,
+) -> Result<Option<InterventionRecord>, StoreError> {
+    let row = connection
+        .query_row(
+            &format!("SELECT {INTERVENTION_COLUMNS} FROM interventions WHERE intervention_id = ?1"),
+            [id],
+            |row| {
+                Ok((
+                    intervention_from_row(row)?,
+                    (
+                        row.get::<_, i64>(12)?,
+                        row.get::<_, i64>(13)?,
+                        row.get::<_, i64>(14)?,
+                    ),
+                ))
+            },
+        )
+        .optional()?;
+    row.map(|(fields, times)| decode_intervention(fields, times))
+        .transpose()
+}
+
+/// 全部 follow-up 登記。
+pub fn load_intervention_follow_ups(
+    connection: &Connection,
+) -> Result<Vec<InterventionFollowUpRecord>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT intervention_id, repo, issue, recorded_unix, recorded_seq
+         FROM intervention_follow_ups ORDER BY recorded_seq, intervention_id",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, i64>(4)?,
+        ))
+    })?;
+    rows.map(|row| {
+        let (intervention, repo, issue, unix, seq) = row?;
+        Ok(InterventionFollowUpRecord {
+            intervention,
+            issue: CohortItemKey { repo, issue },
+            recorded_unix: unsigned(unix, "recorded_unix")?,
+            recorded_seq: seq_of(seq)?,
+        })
+    })
+    .collect()
+}
+
+/// 全部 follow-up issue 讀回快照（依 recorded_seq）。
+pub fn load_follow_up_issue_checks(
+    connection: &Connection,
+) -> Result<Vec<FollowUpIssueCheckRecord>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT check_id, repo, issue, request_id, fetch, http_status, is_pull_request, created_unix,
+                author_login, state, markers_json, body_digest, etag, checked_unix, recorded_seq
+         FROM follow_up_issue_checks ORDER BY recorded_seq, check_id",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            [
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(10)?,
+            ],
+            (
+                row.get::<_, Option<i64>>(5)?,
+                row.get::<_, Option<i64>>(6)?,
+                row.get::<_, Option<i64>>(7)?,
+            ),
+            [
+                row.get::<_, Option<String>>(8)?,
+                row.get::<_, Option<String>>(9)?,
+                row.get::<_, Option<String>>(11)?,
+                row.get::<_, Option<String>>(12)?,
+            ],
+            (row.get::<_, i64>(13)?, row.get::<_, i64>(14)?),
+        ))
+    })?;
+    rows.map(|row| {
+        let (
+            [check, repo, issue, request, fetch, markers],
+            (status, pr, created),
+            [author, state, body, etag],
+            (checked, seq),
+        ) = row?;
+        let fetch: FollowUpFetchKind = untag!(&fetch)?;
+        Ok(FollowUpIssueCheckRecord {
+            check_id: check,
+            issue: CohortItemKey { repo, issue },
+            request,
+            fetch,
+            http_status: status
+                .map(|value| {
+                    u16::try_from(value)
+                        .map_err(|_| StoreError::InvalidData("http_status 超出範圍".into()))
+                })
+                .transpose()?,
+            is_pull_request: pr.map(|value| value == 1),
+            created_unix: created
+                .map(|value| unsigned(value, "created_unix"))
+                .transpose()?,
+            author_login: author,
+            state,
+            markers: serde_json::from_str(&markers)?,
+            body_digest: body.as_deref().map(|value| untag!(value)).transpose()?,
+            etag,
+            checked_unix: unsigned(checked, "checked_unix")?,
+            recorded_seq: seq_of(seq)?,
+        })
+    })
+    .collect()
+}
+
+/// 全部 owner 沖銷。
+pub fn load_intervention_retractions(
+    connection: &Connection,
+) -> Result<Vec<InterventionRetractionRecord>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT intervention_id, signoff, reason, recorded_unix, recorded_seq
+         FROM intervention_retractions ORDER BY recorded_seq, intervention_id",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, i64>(4)?,
+        ))
+    })?;
+    rows.map(|row| {
+        let (intervention, signoff, reason, unix, seq) = row?;
+        Ok(InterventionRetractionRecord {
+            intervention,
+            signoff,
+            reason: non_empty(&reason)?,
+            recorded_unix: unsigned(unix, "recorded_unix")?,
+            recorded_seq: seq_of(seq)?,
+        })
+    })
+    .collect()
+}
+
+/// state_witness 全部計數列。
+pub fn load_state_witness(connection: &Connection) -> Result<Vec<StateWitnessRecord>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT table_name, expected_rows, rowid_gap FROM state_witness ORDER BY table_name",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, Option<i64>>(2)?,
+        ))
+    })?;
+    rows.map(|row| {
+        let (table, expected, gap) = row?;
+        Ok(StateWitnessRecord {
+            table,
+            expected_rows: unsigned(expected, "expected_rows")?,
+            rowid_gap: gap.map(|value| unsigned(value, "rowid_gap")).transpose()?,
+        })
+    })
+    .collect()
+}
+
+/// 全部 mutation audit 沖銷。
+pub fn load_mutation_audit_retractions(
+    connection: &Connection,
+) -> Result<Vec<MutationAuditRetractionRecord>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT table_name, row_id, through_audit_id, observed_count, attested_count, intervention_id,
+                signoff, reason, recorded_unix, recorded_seq
+         FROM mutation_audit_retractions ORDER BY table_name, row_id, through_audit_id",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            (
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ),
+            (row.get::<_, i64>(3)?, row.get::<_, i64>(4)?),
+            (
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
+            ),
+            (row.get::<_, i64>(8)?, row.get::<_, i64>(9)?),
+        ))
+    })?;
+    rows.map(|row| {
+        let (
+            (table, row_id, through),
+            (observed, attested),
+            (intervention, signoff, reason),
+            (unix, seq),
+        ) = row?;
+        Ok(MutationAuditRetractionRecord {
+            table,
+            row_id,
+            through_audit_id: through,
+            observed_count: unsigned(observed, "observed_count")?,
+            attested_count: unsigned(attested, "attested_count")?,
+            intervention,
+            signoff,
+            reason: non_empty(&reason)?,
+            recorded_unix: unsigned(unix, "recorded_unix")?,
+            recorded_seq: seq_of(seq)?,
+        })
+    })
+    .collect()
+}
+
+/// 全部 mutation audit 彙總。
+pub fn load_mutation_audit_rollups(
+    connection: &Connection,
+) -> Result<Vec<MutationAuditRollupRecord>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT first_audit_id, last_audit_id, row_count, per_table_json, rows_digest, recorded_unix,
+                recorded_seq FROM mutation_audit_rollups ORDER BY first_audit_id",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            (
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ),
+            (row.get::<_, String>(3)?, row.get::<_, String>(4)?),
+            (row.get::<_, i64>(5)?, row.get::<_, i64>(6)?),
+        ))
+    })?;
+    rows.map(|row| {
+        let ((first, last, count), (per_table, digest), (unix, seq)) = row?;
+        Ok(MutationAuditRollupRecord {
+            first_audit_id: first,
+            last_audit_id: last,
+            row_count: unsigned(count, "row_count")?,
+            per_table: serde_json::from_str(&per_table)?,
+            rows_digest: untag!(&digest)?,
+            recorded_unix: unsigned(unix, "recorded_unix")?,
+            recorded_seq: seq_of(seq)?,
+        })
+    })
+    .collect()
+}
+
+fn checked_table_name(table: &str) -> Result<&str, StoreError> {
+    if table.is_empty()
+        || !table
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+    {
+        return Err(StoreError::InvalidData(format!("表名不合法：{table}")));
+    }
+    Ok(table)
+}
+
+/// 同步清單 7 的 verdict 讀取：每個 (table, row_id) 的 observed／attested 彙總，扣除 through 最大一列沖銷差額；
+/// 殘差 ≠ 0 → `UnattestedMutation`（與 `mutation_audit_verdict` 同義，以 SQL 彙總避免讀出全部明細）。
+pub fn mutation_audit_findings(connection: &Connection) -> Result<Vec<WitnessVerdict>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT m.table_name, m.row_id, sum(m.kind = 'observed'), sum(m.kind = 'attested'),
+                coalesce((SELECT r.observed_count - r.attested_count FROM mutation_audit_retractions r
+                           WHERE r.table_name = m.table_name AND r.row_id = m.row_id
+                           ORDER BY r.through_audit_id DESC LIMIT 1), 0)
+         FROM mutation_audit m GROUP BY m.table_name, m.row_id ORDER BY m.table_name, m.row_id",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, i64>(4)?,
+        ))
+    })?;
+    let mut findings = Vec::new();
+    for row in rows {
+        let (table, row_id, observed, attested, retracted) = row?;
+        if observed - attested - retracted != 0 {
+            findings.push(WitnessVerdict::UnattestedMutation {
+                table,
+                row_id,
+                observed: unsigned(observed, "observed")?,
+                attested: unsigned(attested, "attested")?,
+                retracted: unsigned(retracted.max(0), "retracted")?,
+            });
+        }
+    }
+    Ok(findings)
+}
+
+/// §6.6 第 3 點：在**同一個 read transaction** 內讀 state_witness、各表 count(*)／max(rowid)、mutation audit 彙總
+/// 與沖銷、sqlite_master 觸發器集合，回傳所有不一致（空＝全部 Consistent）。不寫任何列。
+pub fn witness_check(connection: &Connection) -> Result<Vec<WitnessVerdict>, StoreError> {
+    let transaction = connection.unchecked_transaction()?;
+    let expected = load_state_witness(&transaction)?;
+    let mut actual = BTreeMap::new();
+    for witness in &expected {
+        let table = checked_table_name(&witness.table)?;
+        let exists: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = ?1)",
+            [table],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            continue;
+        }
+        let (count, max_rowid): (i64, i64) = transaction.query_row(
+            &format!("SELECT count(*), coalesce(max(rowid), 0) FROM main.{table}"),
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        actual.insert(
+            witness.table.clone(),
+            (unsigned(count, "count")?, unsigned(max_rowid, "max rowid")?),
+        );
+    }
+    let mut verdicts = thala_domain::intervention::witness_verdict(&expected, &actual);
+    verdicts.extend(mutation_audit_findings(&transaction)?);
+    let mut statement = transaction
+        .prepare("SELECT name FROM main.sqlite_master WHERE type = 'trigger' ORDER BY name")?;
+    let present = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    drop(statement);
+    let wanted: BTreeSet<String> = crate::schema::TRIGGERS
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect();
+    let missing: Vec<String> = wanted.difference(&present).cloned().collect();
+    let unexpected: Vec<String> = present.difference(&wanted).cloned().collect();
+    if !missing.is_empty() || !unexpected.is_empty() {
+        verdicts.push(WitnessVerdict::TriggerSetDrift {
+            missing,
+            unexpected,
+        });
+    }
+    transaction.commit()?;
+    Ok(verdicts)
+}
+
+// ---- worktree 摘要、ops 簽收、探針、外連、限流、包絡、tier、quality ----
+
+/// worktree 摘要（job 為 None → 全部）。
+pub fn load_worktree_digests(
+    connection: &Connection,
+    job: Option<&JobRef>,
+) -> Result<Vec<WorktreeDigestRecord>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT job_id, attempt, checkpoint, head_commit, tree_digest, recorded_unix, recorded_seq
+         FROM worktree_digests WHERE (?1 IS NULL OR (job_id = ?1 AND attempt = ?2))
+         ORDER BY recorded_seq, job_id, attempt, checkpoint",
+    )?;
+    let rows = statement.query_map(
+        params![job.map(|job| job.job.as_ref()), job.map(|job| job.attempt)],
+        |row| {
+            Ok((
+                (row.get::<_, String>(0)?, row.get::<_, u32>(1)?),
+                (
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ),
+                (row.get::<_, i64>(5)?, row.get::<_, i64>(6)?),
+            ))
+        },
+    )?;
+    rows.map(|row| {
+        let ((job, attempt), (checkpoint, head, tree), (unix, seq)) = row?;
+        Ok(WorktreeDigestRecord {
+            job: JobRef {
+                job: JobId::from(job),
+                attempt,
+            },
+            checkpoint: untag!(&checkpoint)?,
+            head_commit: head,
+            tree_digest: tree,
+            recorded_unix: unsigned(unix, "recorded_unix")?,
+            recorded_seq: seq_of(seq)?,
+        })
+    })
+    .collect()
+}
+
+/// 全部 ops 簽收。
+pub fn load_ops_chain_receipts(
+    connection: &Connection,
+) -> Result<Vec<OpsChainReceipt>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT op_id, head_hash, received_unix, received_seq FROM ops_chain_receipts
+         ORDER BY received_seq, op_id",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, i64>(3)?,
+        ))
+    })?;
+    rows.map(|row| {
+        let (op_id, head_hash, unix, seq) = row?;
+        Ok(OpsChainReceipt {
+            op_id,
+            head_hash,
+            received_unix: unsigned(unix, "received_unix")?,
+            received_seq: seq_of(seq)?,
+        })
+    })
+    .collect()
+}
+
+/// 全部隔離探針結果。
+pub fn load_isolation_probes(
+    connection: &Connection,
+) -> Result<Vec<IsolationProbeRecord>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT job_id, attempt, checkpoint, uid, attempts, denied, leaked_json, residue_found
+         FROM isolation_probes ORDER BY recorded_seq, job_id, attempt, checkpoint",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            (
+                row.get::<_, String>(0)?,
+                row.get::<_, u32>(1)?,
+                row.get::<_, String>(2)?,
+            ),
+            (
+                row.get::<_, u32>(3)?,
+                row.get::<_, u32>(4)?,
+                row.get::<_, u32>(5)?,
+            ),
+            (row.get::<_, String>(6)?, row.get::<_, u32>(7)?),
+        ))
+    })?;
+    rows.map(|row| {
+        let ((job, attempt, checkpoint), (uid, attempts, denied), (leaked, residue)) = row?;
+        Ok(IsolationProbeRecord {
+            job: JobRef {
+                job: JobId::from(job),
+                attempt,
+            },
+            checkpoint: untag!(&checkpoint)?,
+            uid,
+            attempts,
+            denied,
+            leaked: serde_json::from_str(&leaked)?,
+            residue_found: residue,
+        })
+    })
+    .collect()
+}
+
+/// 全部外連樣本（依 sample_id）。
+pub fn load_egress_samples(connection: &Connection) -> Result<Vec<EgressSampleRecord>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT job_id, attempt, proto, socket_state, observed_unix_ms, remote_addr
+         FROM egress_samples ORDER BY sample_id",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, Option<String>>(0)?,
+            row.get::<_, Option<u32>>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, i64>(4)?,
+            row.get::<_, String>(5)?,
+        ))
+    })?;
+    rows.map(|row| {
+        let (job, attempt, proto, state, observed, remote) = row?;
+        Ok(EgressSampleRecord {
+            job: match (job, attempt) {
+                (Some(job), Some(attempt)) => Some(JobRef {
+                    job: JobId::from(job),
+                    attempt,
+                }),
+                _ => None,
+            },
+            proto,
+            socket_state: state,
+            observed_unix_ms: unsigned(observed, "observed_unix_ms")?,
+            remote_addr: remote,
+        })
+    })
+    .collect()
+}
+
+/// 全部 provider 限流事件。
+pub fn load_provider_throttle_events(
+    connection: &Connection,
+) -> Result<Vec<ProviderThrottleRecord>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT throttle_id, provider, observed_unix, retry_after_secs, job_id, attempt
+         FROM provider_throttle_events ORDER BY observed_unix, throttle_id",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, Option<u32>>(3)?,
+            row.get::<_, Option<String>>(4)?,
+            row.get::<_, Option<u32>>(5)?,
+        ))
+    })?;
+    rows.map(|row| {
+        let (id, provider, observed, retry, job, attempt) = row?;
+        Ok(ProviderThrottleRecord {
+            id,
+            provider: untag!(&provider)?,
+            observed_unix: unsigned(observed, "observed_unix")?,
+            retry_after_secs: retry,
+            job: match (job, attempt) {
+                (Some(job), Some(attempt)) => Some(JobRef {
+                    job: JobId::from(job),
+                    attempt,
+                }),
+                _ => None,
+            },
+        })
+    })
+    .collect()
+}
+
+/// 全部包絡觀測（依 observed_unix）。
+pub fn load_envelope_observations(
+    connection: &Connection,
+) -> Result<Vec<EnvelopeUsageView>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT harness, profile, trial_used_basis_points, account_exhausted, condition, observed_unix
+         FROM envelope_observations ORDER BY observed_unix, observation_id",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, u32>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, i64>(5)?,
+        ))
+    })?;
+    rows.map(|row| {
+        let (harness, profile, used, exhausted, condition, observed) = row?;
+        Ok(EnvelopeUsageView {
+            harness: untag!(&harness)?,
+            profile,
+            trial_used_basis_points: used,
+            account_exhausted: exhausted == 1,
+            condition: untag!(&condition)?,
+            observed_unix: unsigned(observed, "observed_unix")?,
+        })
+    })
+    .collect()
+}
+
+/// 全部已載入的 tier 表（依 loaded_seq）。
+pub fn load_capability_tier_sets(
+    connection: &Connection,
+) -> Result<Vec<CapabilityTierSetRecord>, StoreError> {
+    let mut statement = connection
+        .prepare("SELECT body_json FROM capability_tier_sets ORDER BY loaded_seq, revision")?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+    rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+}
+
+/// 全部 review quality 列（依 recorded_seq）。
+pub fn load_review_quality(
+    connection: &Connection,
+) -> Result<Vec<ReviewQualityRecord>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT evidence_id, claim_id, stage_id, reviewer_harness, reviewer_model, builder_harness,
+                builder_model, capture, scores_json, missing_reason, prompt_revision, recorded_seq
+         FROM review_quality ORDER BY recorded_seq, evidence_id",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            [
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, String>(10)?,
+            ],
+            [
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, Option<String>>(8)?,
+                row.get::<_, Option<String>>(9)?,
+            ],
+            row.get::<_, i64>(11)?,
+        ))
+    })?;
+    rows.map(|row| {
+        let (
+            [evidence, claim, stage, reviewer_harness, reviewer_model, capture, prompt],
+            [builder_harness, builder_model, scores, missing],
+            seq,
+        ) = row?;
+        let capture = match capture.as_str() {
+            "reported" => QualityCaptureKind::Reported {
+                scores: serde_json::from_str(scores.as_deref().ok_or_else(|| {
+                    StoreError::InvalidData("reported quality 缺 scores".into())
+                })?)?,
+            },
+            _ => QualityCaptureKind::Missing {
+                reason: untag!(missing
+                    .as_deref()
+                    .ok_or_else(|| StoreError::InvalidData("missing quality 缺原因".into()))?,)?,
+            },
+        };
+        Ok(ReviewQualityRecord {
+            evidence: EvidenceId::from(evidence),
+            claim: ClaimId::from(claim),
+            stage: StageId::from(stage),
+            reviewer: thala_domain::authorization::AgentModel {
+                harness: reviewer_harness,
+                model: reviewer_model,
+            },
+            builder: match (builder_harness, builder_model) {
+                (Some(harness), Some(model)) => {
+                    Some(thala_domain::authorization::AgentModel { harness, model })
+                }
+                _ => None,
+            },
+            capture,
+            prompt_revision: prompt,
+            recorded_seq: seq_of(seq)?,
+        })
+    })
+    .collect()
+}
+
+// ---- 子 claim ----
+
+/// §13.5 第 10 列：讀 child_claim_spawns 填 `ClaimFacts.child_spawns`。
+pub fn load_child_spawns(
+    connection: &Connection,
+    parent: &ClaimId,
+) -> Result<Vec<ChildClaimSpawnRecord>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT child_claim_id, child_name, source, decision_id, child_authorization_digest,
+                parent_authorization_version, budget_units, parent_reservation_id, intent_digest,
+                recorded_unix, recorded_seq
+         FROM child_claim_spawns WHERE parent_claim_id = ?1 ORDER BY recorded_seq, child_claim_id",
+    )?;
+    let rows = statement.query_map([parent.as_ref()], |row| {
+        Ok((
+            [
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, String>(8)?,
+            ],
+            (row.get::<_, u32>(5)?, row.get::<_, i64>(6)?),
+            (row.get::<_, i64>(9)?, row.get::<_, i64>(10)?),
+        ))
+    })?;
+    rows.map(|row| {
+        let (
+            [child, name, source, decision, auth_digest, reservation, intent],
+            (version, units),
+            (unix, seq),
+        ) = row?;
+        Ok(ChildClaimSpawnRecord {
+            child: ClaimId::from(child),
+            parent: parent.clone(),
+            name: ChildName::from(name),
+            source: untag!(&source)?,
+            decision: DecisionId::from(decision),
+            child_authorization_digest: untag!(&auth_digest)?,
+            parent_authorization_version: version,
+            budget_units: Units(unsigned(units, "budget_units")?),
+            parent_reservation: ReservationId::from(reservation),
+            intent_digest: untag!(&intent)?,
+            recorded_unix: unsigned(unix, "recorded_unix")?,
+            recorded_seq: seq_of(seq)?,
+        })
+    })
+    .collect()
+}
+
+/// 子樹（子 claim 本身與其後代）的 (claim, 是否結案)。
+pub(crate) fn subtree_claims(
+    connection: &Connection,
+    root: &ClaimId,
+) -> Result<Vec<(ClaimId, bool)>, StoreError> {
+    let mut statement = connection.prepare(
+        "WITH RECURSIVE subtree(claim_id) AS (
+           SELECT ?1 UNION SELECT c.claim_id FROM claims c JOIN subtree s ON c.parent_claim_id = s.claim_id)
+         SELECT c.claim_id, c.closure_kind IS NOT NULL FROM claims c JOIN subtree s USING(claim_id)
+         ORDER BY c.claim_id",
+    )?;
+    let rows = statement.query_map([root.as_ref()], |row| {
+        Ok((
+            ClaimId::from(row.get::<_, String>(0)?),
+            row.get::<_, bool>(1)?,
+        ))
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+/// 子樹 claim 的全部 budget（claim／round scope）與 budget_ledger 列（不含 hold 類）。
+pub(crate) fn subtree_budgets_and_ledger(
+    connection: &Connection,
+    claims: &[(ClaimId, bool)],
+) -> Result<(Vec<Budget>, Vec<LedgerEntry>), StoreError> {
+    let mut budgets = Vec::new();
+    let mut ledger = Vec::new();
+    for (claim, _) in claims {
+        for budget in super::load_budgets(connection, claim)? {
+            if budget.scope == BudgetScope::Api
+                || budgets.iter().any(|known: &Budget| known.id == budget.id)
+            {
+                continue;
+            }
+            budgets.push(budget);
+        }
+    }
+    for budget in &budgets {
+        let mut statement = connection.prepare(
+            "SELECT entry_id, reservation_id, kind, amount, job_id, attempt, settlement_key, seq
+             FROM budget_ledger WHERE budget_id = ?1 ORDER BY seq, entry_id",
+        )?;
+        let rows = statement.query_map([budget.id.as_ref()], |row| {
+            Ok((
+                (
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ),
+                row.get::<_, i64>(3)?,
+                (
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<u32>>(5)?,
+                ),
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, i64>(7)?,
+            ))
+        })?;
+        for row in rows {
+            let ((id, reservation, kind), amount, (job, attempt), key, entry_seq) = row?;
+            ledger.push(LedgerEntry {
+                id: LedgerEntryId::from(id),
+                budget: budget.id.clone(),
+                reservation: ReservationId::from(reservation),
+                kind: untag!(&kind)?,
+                amount: Units(unsigned(amount, "ledger amount")?),
+                job: match (job, attempt) {
+                    (Some(job), Some(attempt)) => Some(JobRef {
+                        job: JobId::from(job),
+                        attempt,
+                    }),
+                    _ => None,
+                },
+                settlement_key: key.map(SettlementKey::new),
+                seq: seq_of(entry_seq)?,
+            });
+        }
+    }
+    Ok((budgets, ledger))
+}
+
+/// 父 claim 的 claim-scope budget。
+pub(crate) fn claim_scope_budget(
+    connection: &Connection,
+    claim: &ClaimId,
+) -> Result<Option<Budget>, StoreError> {
+    Ok(super::load_budgets(connection, claim)?
+        .into_iter()
+        .find(|budget| {
+            budget.scope == BudgetScope::Claim && budget.owner == BudgetOwner::Claim(claim.clone())
+        }))
+}
+
+// ---- 唯讀稽核查詢（§4.7）----
+
+/// §5.5 結果判定（依序）。`raw` 為 None＝必要時間戳缺失。
+fn cohort_outcome(
+    connection: &Connection,
+    claim: &Claim,
+    clock: &ClaimClockView,
+    wall_limit_secs: u64,
+) -> Result<CohortOutcomeKind, StoreError> {
+    let decision_clock_missing: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM approval_waits w WHERE w.claim_id = ?1 AND EXISTS(
+           SELECT 1 FROM decisions d WHERE d.claim_id = w.claim_id AND d.created_seq > w.opened_seq
+             AND d.kind IN ('final_approval','derived_approval','reject')
+             AND NOT EXISTS (SELECT 1 FROM decision_clock k WHERE k.decision_id = d.decision_id)))",
+        [claim.id.as_ref()],
+        |row| row.get(0),
+    )?;
+    let closed_without_time = claim.closure.is_some() && clock.closure_unix.is_none();
+    let Some(raw) = clock.raw_wall_secs else {
+        return Ok(CohortOutcomeKind::Unmeasurable);
+    };
+    if closed_without_time || decision_clock_missing {
+        return Ok(CohortOutcomeKind::Unmeasurable);
+    }
+    if raw > wall_limit_secs {
+        return Ok(CohortOutcomeKind::Timeout);
+    }
+    Ok(match &claim.closure {
+        Some(Closure::Done(_)) => CohortOutcomeKind::Merged,
+        Some(Closure::Reject { decided_by, .. }) if decided_by.as_ref().starts_with("cancel-") => {
+            CohortOutcomeKind::Withdrawn
+        }
+        Some(Closure::Reject { .. }) => CohortOutcomeKind::Rejected,
+        None => CohortOutcomeKind::Open,
+    })
+}
+
+/// 單一 claim 的 §5.5 結果。
+pub fn load_cohort_outcome(
+    connection: &Connection,
+    claim: &ClaimId,
+    freeze: &MeasurementFreezeRecord,
+    now_unix: u64,
+) -> Result<CohortOutcomeKind, StoreError> {
+    let row = claim_row(connection, claim)?;
+    let clock = load_claim_clock_view(connection, claim, freeze, now_unix)?;
+    cohort_outcome(connection, &row, &clock, freeze.wall_limit_secs)
+}
+
+fn claim_freeze(connection: &Connection, claim: &ClaimId) -> Result<Option<Digest>, StoreError> {
+    Ok(latest_authorization(connection, claim)?
+        .and_then(|(_, authorization)| authorization.measurement_freeze))
+}
+
+/// §7.1 的 work item 併合（R2）：凍結 `freeze` 下 membership 為 Cohort 的根 claim 依 `CohortItemKey` 併合；
+/// 子 claim 只累加介入與成本（§5.4 第 7 點）。成本以 `price_table` 經 `normalized_cost` 計價。
+pub fn load_cohort_items(
+    connection: &Connection,
+    freeze: &MeasurementFreezeRecord,
+    installed_unix: u64,
+    price_table: &PriceTableRecord,
+    now_unix: u64,
+) -> Result<Vec<CohortItemView>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT claim_id FROM claims WHERE parent_claim_id IS NULL ORDER BY created_seq, claim_id",
+    )?;
+    let roots = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(statement);
+    let interventions = load_interventions(connection)?;
+    let counted = counted_intervention_kinds();
+    let mut items: BTreeMap<CohortItemKey, Vec<(Claim, ClaimClockView)>> = BTreeMap::new();
+    for root in roots {
+        let id = ClaimId::from(root);
+        let lane = match load_claim_lane(connection, &id)? {
+            Some(lane) => load_measurement_lane(connection, &lane)?,
+            None => None,
+        };
+        let submitted = load_claim_clock(connection, &id)?;
+        let membership = cohort_membership(
+            &freeze.freeze_digest,
+            installed_unix,
+            claim_freeze(connection, &id)?.as_ref(),
+            submitted,
+            lane.as_ref(),
+        );
+        if membership != CohortMembershipView::Cohort {
+            continue;
+        }
+        let claim = claim_row(connection, &id)?;
+        let Some(key) = claim
+            .issue
+            .as_deref()
+            .and_then(|issue| cohort_item_key(claim.repo.as_ref(), issue))
+        else {
+            continue;
+        };
+        let clock = load_claim_clock_view(connection, &id, freeze, now_unix)?;
+        items.entry(key).or_default().push((claim, clock));
+    }
+    let mut views = Vec::new();
+    for (key, mut claims) in items {
+        claims.sort_by_key(|(claim, clock)| {
+            (clock.submitted_unix.unwrap_or(u64::MAX), claim.id.clone())
+        });
+        let mut outcomes = Vec::new();
+        for (claim, clock) in &claims {
+            outcomes.push(cohort_outcome(
+                connection,
+                claim,
+                clock,
+                freeze.wall_limit_secs,
+            )?);
+        }
+        let root_ids: Vec<ClaimId> = claims.iter().map(|(claim, _)| claim.id.clone()).collect();
+        let mut child_ids = Vec::new();
+        for root in &root_ids {
+            for (child, _) in subtree_claims(connection, root)? {
+                if &child != root {
+                    child_ids.push(child);
+                }
+            }
+        }
+        let members: BTreeSet<&ClaimId> = root_ids.iter().chain(child_ids.iter()).collect();
+        let item_interventions: Vec<InterventionRecord> = interventions
+            .iter()
+            .filter(|record| {
+                record
+                    .claim
+                    .as_ref()
+                    .is_some_and(|claim| members.contains(claim))
+            })
+            .cloned()
+            .collect();
+        let counted_rows: Vec<&InterventionRecord> = item_interventions
+            .iter()
+            .filter(|record| counted.contains(&record.kind))
+            .collect();
+        let distinct: BTreeSet<_> = counted_rows.iter().map(|record| record.kind).collect();
+        let raw = claims.iter().try_fold(0_u64, |sum, (_, clock)| {
+            clock.raw_wall_secs.map(|value| sum.saturating_add(value))
+        });
+        let adjusted = claims.iter().try_fold(0_u64, |sum, (_, clock)| {
+            clock
+                .adjusted_wall_secs
+                .map(|value| sum.saturating_add(value))
+        });
+        let (first_review_pass, review_rounds) = review_summary(connection, &root_ids)?;
+        let rework_attempts = rework_attempts(connection, &root_ids)?;
+        let cost = item_cost(connection, members.iter().copied(), price_table)?;
+        views.push(CohortItemView {
+            item: key,
+            claims: root_ids,
+            child_claims: child_ids,
+            outcome: *outcomes.last().unwrap_or(&CohortOutcomeKind::Open),
+            first_claim_outcome: *outcomes.first().unwrap_or(&CohortOutcomeKind::Open),
+            reopen_count: u32::try_from(claims.len().saturating_sub(1)).unwrap_or(u32::MAX),
+            clocks: claims.into_iter().map(|(_, clock)| clock).collect(),
+            raw_wall_secs: raw,
+            adjusted_wall_secs: adjusted,
+            counted_interventions: u32::try_from(counted_rows.len()).unwrap_or(u32::MAX),
+            distinct_counted_kinds: u32::try_from(distinct.len()).unwrap_or(u32::MAX),
+            interventions: item_interventions,
+            first_review_pass,
+            review_rounds,
+            rework_attempts,
+            cost,
+            regression_found: None,
+        });
+    }
+    Ok(views)
+}
+
+/// (第一份被接受 reviewer evidence 是否 pass, reviewer evidence 數)。
+fn review_summary(
+    connection: &Connection,
+    claims: &[ClaimId],
+) -> Result<(Option<bool>, u32), StoreError> {
+    let mut first: Option<(i64, bool)> = None;
+    let mut rounds = 0_u32;
+    for claim in claims {
+        let mut statement = connection.prepare(
+            "SELECT accepted_seq, verdict, accepted FROM evidence
+             WHERE claim_id = ?1 AND producer_kind = 'reviewer' ORDER BY created_seq",
+        )?;
+        let rows = statement.query_map([claim.as_ref()], |row| {
+            Ok((
+                row.get::<_, Option<i64>>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (accepted_seq, verdict, accepted) = row?;
+            rounds = rounds.saturating_add(1);
+            if accepted == 1 {
+                let seq = accepted_seq.unwrap_or(i64::MAX);
+                if first.map_or(true, |(known, _)| seq < known) {
+                    first = Some((seq, verdict == "pass"));
+                }
+            }
+        }
+    }
+    Ok((first.map(|(_, pass)| pass), rounds))
+}
+
+/// 每張 claim 的 builder job 數 − 1 之和。
+fn rework_attempts(connection: &Connection, claims: &[ClaimId]) -> Result<u32, StoreError> {
+    let mut total = 0_u32;
+    for claim in claims {
+        let count: i64 = connection.query_row(
+            "SELECT count(*) FROM jobs WHERE claim_id = ?1 AND persona = 'builder'",
+            [claim.as_ref()],
+            |row| row.get(0),
+        )?;
+        total =
+            total.saturating_add(u32::try_from(count.saturating_sub(1).max(0)).unwrap_or(u32::MAX));
+    }
+    Ok(total)
+}
+
+fn item_cost<'a>(
+    connection: &Connection,
+    claims: impl Iterator<Item = &'a ClaimId>,
+    table: &PriceTableRecord,
+) -> Result<thala_domain::measurement::NormalizedCostRecord, StoreError> {
+    let mut usage = Vec::new();
+    let mut reserve_upper = Vec::new();
+    for claim in claims {
+        for job in super::load_jobs(connection, claim)? {
+            match super::load_job_usage(connection, &job.r#ref)? {
+                Some(record) => usage.push(record),
+                None => {
+                    let reserved: Option<i64> = connection
+                        .query_row(
+                            "SELECT sum(amount) FROM budget_ledger WHERE job_id = ?1 AND attempt = ?2
+                               AND kind = 'reserve'",
+                            params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+                            |row| row.get(0),
+                        )
+                        .optional()?
+                        .flatten();
+                    if let Some(reserved) = reserved {
+                        reserve_upper
+                            .push((job.r#ref.clone(), Units(unsigned(reserved, "reserve")?)));
+                    }
+                }
+            }
+        }
+    }
+    Ok(thala_domain::measurement::normalized_cost(
+        &usage,
+        &reserve_upper,
+        table,
+    ))
+}
+
+/// §8.3 對帳（跨 claim、跨重啟）：每個訂閱、API budget provider 與 claim budget 一列。
+pub fn load_reservation_audit(
+    connection: &Connection,
+    now_unix: u64,
+) -> Result<Vec<ReservationAuditView>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT l.reservation_id, l.kind, l.amount, l.budget_id, b.scope, b.provider,
+                (SELECT s.subscription FROM subscription_reservations s WHERE s.ledger_reservation_id = l.reservation_id),
+                l.job_id, l.attempt
+         FROM budget_ledger l JOIN budgets b ON b.budget_id = l.budget_id
+         UNION ALL
+         SELECT h.reservation_id, h.kind, h.amount, h.budget_id, b.scope, b.provider, NULL, NULL, NULL
+         FROM budget_holds h JOIN budgets b ON b.budget_id = h.budget_id
+         ORDER BY 1",
+    )?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                (
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ),
+                (
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                ),
+                row.get::<_, Option<String>>(6)?,
+                (
+                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, Option<u32>>(8)?,
+                ),
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(statement);
+    #[derive(Default)]
+    struct Scope {
+        reserved: u64,
+        settled: u64,
+        released: u64,
+        reservations: BTreeMap<String, (u32, bool, bool, Option<JobRef>)>,
+        open_holds: BTreeSet<String>,
+    }
+    let mut scopes: BTreeMap<String, Scope> = BTreeMap::new();
+    for (
+        (reservation, kind, amount),
+        (_budget, scope_kind, provider),
+        subscription,
+        (job, attempt),
+    ) in &rows
+    {
+        let scope_name = match (subscription, scope_kind.as_str(), provider) {
+            (Some(subscription), _, _) => subscription.clone(),
+            (None, "api", Some(provider)) => provider.clone(),
+            _ => "claim".to_owned(),
+        };
+        let amount = unsigned(*amount, "ledger amount")?;
+        let scope = scopes.entry(scope_name).or_default();
+        let entry = scope.reservations.entry(reservation.clone()).or_default();
+        if let (Some(job), Some(attempt)) = (job, attempt) {
+            entry.3 = Some(JobRef {
+                job: JobId::from(job.clone()),
+                attempt: *attempt,
+            });
+        }
+        match kind.as_str() {
+            "reserve" | "hold" => scope.reserved = scope.reserved.saturating_add(amount),
+            "settle" | "hold_settle" => {
+                scope.settled = scope.settled.saturating_add(amount);
+                if kind == "settle" {
+                    entry.0 += 1;
+                }
+            }
+            "release" | "hold_release" => {
+                scope.released = scope.released.saturating_add(amount);
+                entry.1 = true;
+            }
+            _ => {}
+        }
+        if kind == "hold" {
+            entry.2 = true;
+        }
+    }
+    for scope in scopes.values_mut() {
+        let holds: Vec<String> = scope
+            .reservations
+            .iter()
+            .filter(|(id, (_, released, is_hold, _))| {
+                *is_hold && !*released && id.starts_with(HOLD_RESERVATION_PREFIX)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        scope.open_holds.extend(holds);
+    }
+    let over_limit = budgets_over_limit(connection)?;
+    let limit = min_authorized_concurrency(connection)?;
+    let slots_peak = slots_peak(connection, now_unix)?;
+    let mut views = Vec::new();
+    for (name, scope) in scopes {
+        let mut double_settled = Vec::new();
+        let mut orphans = Vec::new();
+        let mut stale = Vec::new();
+        for (reservation, (settles, released, is_hold, job)) in &scope.reservations {
+            if *settles > 1 {
+                double_settled.push(reservation.clone());
+            }
+            if !*is_hold && !*released {
+                if let Some(job) = job {
+                    let terminal: bool = connection
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM job_results WHERE job_id = ?1 AND attempt = ?2)
+                               OR EXISTS(SELECT 1 FROM jobs WHERE job_id = ?1 AND attempt = ?2 AND state = 'terminal')",
+                            params![job.job.as_ref(), job.attempt],
+                            |row| row.get(0),
+                        )?;
+                    if terminal {
+                        orphans.push(reservation.clone());
+                    }
+                }
+            }
+        }
+        for hold in &scope.open_holds {
+            let child = ClaimId::from(hold.trim_start_matches(HOLD_RESERVATION_PREFIX).to_owned());
+            let closed_at: Option<i64> = connection
+                .query_row(
+                    "SELECT closure_unix FROM claims WHERE claim_id = ?1 AND closure_kind IS NOT NULL",
+                    [child.as_ref()],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten();
+            let Some(closed_at) = closed_at else { continue };
+            if unsigned(closed_at, "closure_unix")?.saturating_add(3600) > now_unix {
+                continue;
+            }
+            if let Some(reason) = hold_refusal(connection, &child)? {
+                stale.push((hold.clone(), reason));
+            }
+        }
+        views.push(ReservationAuditView {
+            scope: name,
+            reserved_total: scope.reserved,
+            settled_total: scope.settled,
+            released_total: scope.released,
+            open_total: scope
+                .reserved
+                .saturating_sub(scope.settled)
+                .saturating_sub(scope.released),
+            double_settled,
+            orphan_reservations: orphans,
+            budgets_over_limit: over_limit.clone(),
+            open_holds: scope.open_holds.into_iter().collect(),
+            stale_holds: stale,
+            slots_peak,
+            limit,
+        });
+    }
+    Ok(views)
+}
+
+/// 子 claim hold 目前無法結算的原因（可結算 → None）。
+pub(crate) fn hold_refusal(
+    connection: &Connection,
+    child: &ClaimId,
+) -> Result<Option<thala_domain::budget::HoldSettlementRefusalReason>, StoreError> {
+    let Some(parent) = claim_row(connection, child)?.parent else {
+        return Ok(None);
+    };
+    let history = super::load_ledger(connection, &parent)?;
+    let subtree = subtree_claims(connection, child)?;
+    let (budgets, ledger) = subtree_budgets_and_ledger(connection, &subtree)?;
+    Ok(hold_settlement_for(
+        &thala_domain::budget::hold_reservation_id(child),
+        &history,
+        &subtree,
+        &budgets,
+        &ledger,
+    )
+    .err())
+}
+
+/// Σ Settle＋Σ 未釋放 Reserve（含 hold 類）> limit 的 budget。
+fn budgets_over_limit(connection: &Connection) -> Result<Vec<BudgetId>, StoreError> {
+    let mut statement =
+        connection.prepare("SELECT budget_id, limit_units FROM budgets ORDER BY budget_id")?;
+    let budgets = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(statement);
+    let mut over = Vec::new();
+    for (budget, limit) in budgets {
+        let committed: i64 = connection.query_row(
+            "WITH entries AS (
+               SELECT reservation_id, kind, amount, seq FROM budget_ledger WHERE budget_id = ?1
+               UNION ALL SELECT reservation_id, kind, amount, seq FROM budget_holds WHERE budget_id = ?1)
+             SELECT coalesce((SELECT sum(amount) FROM entries WHERE kind IN ('settle','hold_settle')), 0)
+               + coalesce((SELECT sum(e.amount) FROM entries e WHERE e.kind IN ('reserve','hold')
+                   AND NOT EXISTS (SELECT 1 FROM entries r WHERE r.reservation_id = e.reservation_id
+                     AND r.kind IN ('release','hold_release','settle','hold_settle'))), 0)",
+            [&budget],
+            |row| row.get(0),
+        )?;
+        if committed > limit {
+            over.push(BudgetId::from(budget));
+        }
+    }
+    Ok(over)
+}
+
+/// 所有 claim 最新授權的全域並行上限最小值（期間內實際生效上限的保守估計）。
+fn min_authorized_concurrency(connection: &Connection) -> Result<u32, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT a.content_json FROM authorization a
+         WHERE a.version = (SELECT max(version) FROM authorization b WHERE b.claim_id = a.claim_id)",
+    )?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+    let mut limit = u32::MAX;
+    for row in rows {
+        let authorization: thala_domain::authorization::Authorization =
+            serde_json::from_str(&row?)?;
+        limit = limit.min(authorization.max_concurrent_jobs_global);
+    }
+    Ok(if limit == u32::MAX { 0 } else { limit })
+}
+
+/// 期間內同時 launched 未 terminal 的 job 數峰值。
+fn slots_peak(connection: &Connection, now_unix: u64) -> Result<u32, StoreError> {
+    let intervals = job_intervals(connection, now_unix)?;
+    let mut events = Vec::new();
+    for (_, _, start, end) in &intervals {
+        events.push((*start, 1_i64));
+        events.push((*end, -1_i64));
+    }
+    events.sort_by_key(|(time, delta)| (*time, *delta));
+    let (mut current, mut peak) = (0_i64, 0_i64);
+    for (_, delta) in events {
+        current += delta;
+        peak = peak.max(current);
+    }
+    Ok(u32::try_from(peak).unwrap_or(u32::MAX))
+}
+
+/// 每個 launched job 的 (根 claim, job, launched_unix, terminal_unix 或 now)。
+#[allow(clippy::type_complexity)]
+fn job_intervals(
+    connection: &Connection,
+    now_unix: u64,
+) -> Result<Vec<(ClaimId, JobRef, u64, u64)>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT c.root_claim_id, j.job_id, j.attempt, j.launched_unix, k.terminal_unix
+         FROM jobs j JOIN claims c ON c.claim_id = j.claim_id
+         LEFT JOIN job_result_clock k ON k.job_id = j.job_id AND k.attempt = j.attempt
+         WHERE j.launched_unix IS NOT NULL ORDER BY j.launched_unix, j.job_id, j.attempt",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, u32>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, Option<i64>>(4)?,
+        ))
+    })?;
+    rows.map(|row| {
+        let (root, job, attempt, launched, terminal) = row?;
+        let start = unsigned(launched, "launched_unix")?;
+        let end = terminal
+            .map(|value| unsigned(value, "terminal_unix"))
+            .transpose()?
+            .unwrap_or(now_unix)
+            .max(start);
+        Ok((
+            ClaimId::from(root),
+            JobRef {
+                job: JobId::from(job),
+                attempt,
+            },
+            start,
+            end,
+        ))
+    })
+    .collect()
+}
+
+/// §8.4：同 repo ≥ `parallel_min_active_claims` 張根 claim 同時有 active job、持續 ≥ `parallel_window_secs`；
+/// 同 claim 相鄰 job 間 ≤ `parallel_gap_tolerance_secs` 且期間未進 awaiting（approval_waits 開啟）的空檔視為 active。
+/// 認證另讀時段內 job 的兩個 checkpoint 探針與 worktree 摘要（§8.4 第 2 點）。
+pub fn load_parallel_windows(
+    connection: &Connection,
+    freeze: &MeasurementFreezeRecord,
+    now_unix: u64,
+) -> Result<Vec<ParallelWindowView>, StoreError> {
+    let intervals = job_intervals(connection, now_unix)?;
+    let mut by_repo: BTreeMap<String, BTreeMap<ClaimId, Vec<(u64, u64, JobRef)>>> = BTreeMap::new();
+    for (root, job, start, end) in intervals {
+        let repo: String = connection.query_row(
+            "SELECT repo FROM claims WHERE claim_id = ?1",
+            [root.as_ref()],
+            |row| row.get(0),
+        )?;
+        by_repo
+            .entry(repo)
+            .or_default()
+            .entry(root)
+            .or_default()
+            .push((start, end, job));
+    }
+    let probes = load_isolation_probes(connection)?;
+    let digests = load_worktree_digests(connection, None)?;
+    let tolerance = freeze.parallel_gap_tolerance_secs;
+    let mut windows = Vec::new();
+    for (repo, claims) in by_repo {
+        // 每張根 claim 合併成 active 區段（空檔容忍）。
+        let mut segments: Vec<(ClaimId, u64, u64)> = Vec::new();
+        for (claim, mut jobs) in claims.clone() {
+            jobs.sort_by_key(|(start, end, _)| (*start, *end));
+            let mut current: Option<(u64, u64)> = None;
+            for (start, end, _) in jobs {
+                current = match current {
+                    Some((from, to)) if start <= to => Some((from, to.max(end))),
+                    Some((from, to))
+                        if start - to <= tolerance
+                            && !awaiting_between(connection, &claim, to, start)? =>
+                    {
+                        Some((from, to.max(end)))
+                    }
+                    Some((from, to)) => {
+                        segments.push((claim.clone(), from, to));
+                        Some((start, end))
+                    }
+                    None => Some((start, end)),
+                };
+            }
+            if let Some((from, to)) = current {
+                segments.push((claim.clone(), from, to));
+            }
+        }
+        // 掃描線：計數 ≥ min 的連續時段。
+        let mut events: Vec<(u64, i64, ClaimId)> = Vec::new();
+        for (claim, from, to) in &segments {
+            events.push((*from, 1, claim.clone()));
+            events.push((*to, -1, claim.clone()));
+        }
+        events.sort_by_key(|(time, delta, claim)| (*time, *delta, claim.clone()));
+        let min_active = i64::from(freeze.parallel_min_active_claims);
+        let mut active: BTreeMap<ClaimId, i64> = BTreeMap::new();
+        let mut open: Option<(u64, BTreeSet<ClaimId>, u32)> = None;
+        let mut index = 0;
+        while index < events.len() {
+            let time = events[index].0;
+            while index < events.len() && events[index].0 == time {
+                let (_, delta, claim) = &events[index];
+                let entry = active.entry(claim.clone()).or_default();
+                *entry += delta;
+                if *entry <= 0 {
+                    active.remove(claim);
+                }
+                index += 1;
+            }
+            let count = i64::try_from(active.len()).unwrap_or(i64::MAX);
+            if count >= min_active {
+                let members: BTreeSet<ClaimId> = active.keys().cloned().collect();
+                let size = u32::try_from(count).unwrap_or(u32::MAX);
+                open = Some(match open.take() {
+                    Some((start, mut set, min)) => {
+                        set.extend(members);
+                        (start, set, min.min(size))
+                    }
+                    None => (time, members, size),
+                });
+            } else if let Some((start, set, min)) = open.take() {
+                if time.saturating_sub(start) >= freeze.parallel_window_secs {
+                    windows.push(window_view(
+                        &repo,
+                        (start, time),
+                        set,
+                        min,
+                        tolerance,
+                        &claims,
+                        &probes,
+                        &digests,
+                    ));
+                }
+            }
+        }
+        if let Some((start, set, min)) = open.take() {
+            if now_unix.saturating_sub(start) >= freeze.parallel_window_secs {
+                windows.push(window_view(
+                    &repo,
+                    (start, now_unix),
+                    set,
+                    min,
+                    tolerance,
+                    &claims,
+                    &probes,
+                    &digests,
+                ));
+            }
+        }
+    }
+    Ok(windows)
+}
+
+fn awaiting_between(
+    connection: &Connection,
+    claim: &ClaimId,
+    from: u64,
+    to: u64,
+) -> Result<bool, StoreError> {
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM approval_waits w JOIN claims c ON c.claim_id = w.claim_id
+           WHERE c.root_claim_id = ?1 AND w.opened_unix >= ?2 AND w.opened_unix <= ?3)",
+        params![
+            claim.as_ref(),
+            i64::try_from(from).unwrap_or(i64::MAX),
+            i64::try_from(to).unwrap_or(i64::MAX)
+        ],
+        |row| row.get(0),
+    )?)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn window_view(
+    repo: &str,
+    (start, end): (u64, u64),
+    claims: BTreeSet<ClaimId>,
+    min_concurrent: u32,
+    tolerance: u64,
+    jobs: &BTreeMap<ClaimId, Vec<(u64, u64, JobRef)>>,
+    probes: &[IsolationProbeRecord],
+    digests: &[WorktreeDigestRecord],
+) -> ParallelWindowView {
+    let mut violations = 0_u32;
+    for claim in &claims {
+        for (job_start, job_end, job) in jobs.get(claim).into_iter().flatten() {
+            if *job_end < start || *job_start > end {
+                continue;
+            }
+            let probe = |checkpoint| {
+                probes
+                    .iter()
+                    .find(|probe| &probe.job == job && probe.checkpoint == checkpoint)
+            };
+            let verdict = thala_domain::trial::isolation_verdict(
+                probe(JobCheckpointKind::BeforeAgent),
+                probe(JobCheckpointKind::AgentExited),
+                job,
+            );
+            if verdict != IsolationVerdict::Clean {
+                violations = violations.saturating_add(1);
+            }
+            let job_digests: Vec<WorktreeDigestRecord> = digests
+                .iter()
+                .filter(|digest| &digest.job == job)
+                .cloned()
+                .collect();
+            if !thala_domain::intervention::worktree_digest_verdict(&job_digests).is_empty()
+                || job_digests.is_empty()
+            {
+                violations = violations.saturating_add(1);
+            }
+        }
+    }
+    ParallelWindowView {
+        repo: repo.to_owned(),
+        start_unix: start,
+        end_unix: end,
+        claims,
+        min_concurrent_claims: min_concurrent,
+        gap_tolerance_secs: tolerance,
+        isolation_violations: violations,
+        certified: violations == 0,
+    }
+}
+
+/// §8.5 第 4 點：merge queue 觀測，每個 (repo, target_branch) 一列。
+pub fn load_queue_telemetry(
+    connection: &Connection,
+) -> Result<Vec<QueueTelemetryView>, StoreError> {
+    let mut statement = connection
+        .prepare("SELECT DISTINCT repo, target_branch FROM claims ORDER BY repo, target_branch")?;
+    let targets = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(statement);
+    let mut views = Vec::new();
+    for (repo, branch) in targets {
+        let count = |sql: &str| -> Result<u32, StoreError> {
+            let value: i64 = connection.query_row(sql, params![repo, branch], |row| row.get(0))?;
+            Ok(u32::try_from(value).unwrap_or(u32::MAX))
+        };
+        views.push(QueueTelemetryView {
+            head_merged_events: count(
+                "SELECT count(*) FROM git_operations WHERE repo = ?1 AND target_branch = ?2
+                   AND kind = 'merge' AND result_kind = 'succeeded'",
+            )?,
+            resync_operations: count(
+                "SELECT count(*) FROM git_operations WHERE repo = ?1 AND target_branch = ?2 AND kind = 'resync'",
+            )?,
+            reused_approvals: count(
+                "SELECT count(*) FROM decisions d JOIN claims c ON c.claim_id = d.claim_id
+                 WHERE c.repo = ?1 AND c.target_branch = ?2 AND d.kind = 'derived_approval'",
+            )?,
+            re_approvals: count(
+                "SELECT coalesce(sum(n - 1), 0) FROM (
+                   SELECT count(*) AS n FROM decisions d JOIN claims c ON c.claim_id = d.claim_id
+                   WHERE c.repo = ?1 AND c.target_branch = ?2 AND d.kind = 'final_approval'
+                   GROUP BY d.claim_id)",
+            )?,
+            conflict_flows: count(
+                "SELECT count(*) FROM candidates x JOIN claims c ON c.claim_id = x.claim_id
+                 WHERE c.repo = ?1 AND c.target_branch = ?2
+                   AND json_extract(x.lineage_json, '$.origin.kind') = 'conflict_resolution'",
+            )?,
+            max_queue_wait_secs: None,
+            repo: repo.clone(),
+            target_branch: branch.clone(),
+        });
+    }
+    Ok(views)
+}
+
+/// §10.4 第 4～5 點：每個 (claim, stage) 第一份被接受的 reviewer evidence（`accepted_seq` 最小者），
+/// 依 builder agent＋model 彙總；Missing 只計入 `missing`，不計入 `score_sums`。
+pub fn load_model_evidence(connection: &Connection) -> Result<Vec<ModelEvidenceView>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT q.evidence_id, e.verdict FROM review_quality q JOIN evidence e ON e.evidence_id = q.evidence_id
+         WHERE e.accepted = 1 AND e.accepted_seq = (
+           SELECT min(f.accepted_seq) FROM evidence f JOIN review_quality g ON g.evidence_id = f.evidence_id
+           WHERE f.claim_id = q.claim_id AND g.stage_id = q.stage_id AND f.accepted = 1
+             AND f.producer_kind = 'reviewer')
+         ORDER BY q.evidence_id",
+    )?;
+    let firsts: BTreeMap<String, String> = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<Result<_, _>>()?;
+    drop(statement);
+    let mut by_builder: BTreeMap<(String, String), ModelEvidenceView> = BTreeMap::new();
+    for record in load_review_quality(connection)? {
+        let Some(verdict) = firsts.get(record.evidence.as_ref()) else {
+            continue;
+        };
+        let Some(builder) = record.builder.clone() else {
+            continue;
+        };
+        let view = by_builder
+            .entry((builder.harness.clone(), builder.model.clone()))
+            .or_insert_with(|| ModelEvidenceView {
+                builder,
+                first_reviews: 0,
+                reported: 0,
+                missing: 0,
+                first_review_pass: 0,
+                score_sums: BTreeMap::new(),
+            });
+        view.first_reviews += 1;
+        if verdict == "pass" {
+            view.first_review_pass += 1;
+        }
+        match &record.capture {
+            QualityCaptureKind::Reported { scores } => {
+                view.reported += 1;
+                for (dimension, score) in scores {
+                    *view.score_sums.entry(*dimension).or_default() += u32::from(*score);
+                }
+            }
+            QualityCaptureKind::Missing { .. } => view.missing += 1,
+        }
+    }
+    Ok(by_builder.into_values().collect())
+}
+
+/// §11.1 第 5 點 (e) ②：(repo, issue) 是否已有 follow-up 登記。
+pub(crate) fn follow_up_registered(
+    connection: &Connection,
+    repo: &str,
+    issue: &str,
+) -> Result<bool, StoreError> {
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM intervention_follow_ups WHERE repo = ?1 AND issue = ?2)",
+        params![repo, issue],
+        |row| row.get(0),
+    )?)
+}

@@ -134,9 +134,73 @@ impl Drop for StoreConnectionReceipt {
     }
 }
 
-/// §13.4「TEMP 稽核觸發器」（規格 §4.13、§13.5 第 12 列）：安裝 mutation attest 觸發器。
-/// WP0 只佔位（不改行為）；實作由 WP3（`m5-store-schema-0006`）交付。
-pub(crate) fn install_mutation_attest(_conn: &Connection) -> Result<(), StoreError> {
+/// §13.4「TEMP 稽核觸發器」（規格 §4.13、§13.5 第 12 列；r3 finding 3）。
+///
+/// 對 `MUTATION_ATTEST_TABLES`（28 張）逐表建立三個 TEMP 觸發器 `<t>_mutation_attest_{insert,update,delete}`；
+/// 冪等（`IF NOT EXISTS`）。`require_all=true`：任一表不在 main 或建立失敗 → Err（開檔失敗，fail-closed），
+/// 並以 `sqlite_temp_master` 斷言恰 84 個。`require_all=false`：只為已存在於 main 的表建立（供 migration
+/// 前段使用）；main 尚無 `mutation_audit`（schema < 6）時不建立任何觸發器。
+pub(crate) fn install_mutation_attest(
+    conn: &Connection,
+    require_all: bool,
+) -> Result<(), StoreError> {
+    use crate::immutability::MUTATION_ATTEST_TABLES;
+    let exists = |table: &str| -> Result<bool, StoreError> {
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = ?1)",
+            [table],
+            |row| row.get(0),
+        )?)
+    };
+    if !exists("mutation_audit")? {
+        if require_all {
+            return Err(StoreError::InvalidData(
+                "TEMP 稽核觸發器無法安裝：main 缺少 mutation_audit".into(),
+            ));
+        }
+        return Ok(());
+    }
+    for table in MUTATION_ATTEST_TABLES {
+        if !table
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
+        {
+            return Err(StoreError::InvalidData(format!(
+                "TEMP 稽核觸發器的表名不合法：{table}"
+            )));
+        }
+        if !exists(table)? {
+            if require_all {
+                return Err(StoreError::InvalidData(format!(
+                    "TEMP 稽核觸發器無法安裝：main 缺少 {table}"
+                )));
+            }
+            continue;
+        }
+        for (op, event, row) in [
+            ("insert", "INSERT", "NEW"),
+            ("update", "UPDATE", "NEW"),
+            ("delete", "DELETE", "OLD"),
+        ] {
+            conn.execute_batch(&format!(
+                "CREATE TEMP TRIGGER IF NOT EXISTS {table}_mutation_attest_{op} AFTER {event} ON main.{table}
+                   BEGIN INSERT INTO mutation_audit(table_name, row_id, op, kind, facts_seq_hint) VALUES ('{table}', {row}.rowid, '{op}', 'attested', (SELECT s.next FROM sequence s WHERE s.name = 'facts')); END;"
+            ))?;
+        }
+    }
+    if require_all {
+        let installed: i64 = conn.query_row(
+            "SELECT count(*) FROM sqlite_temp_master WHERE type = 'trigger'",
+            [],
+            |row| row.get(0),
+        )?;
+        let expected = MUTATION_ATTEST_TABLES.len() * 3;
+        if usize::try_from(installed).ok() != Some(expected) {
+            return Err(StoreError::InvalidData(format!(
+                "TEMP 稽核觸發器數量不符：expected={expected}, actual={installed}"
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -145,7 +209,7 @@ pub fn open_in_memory() -> Result<Connection, StoreError> {
     let mut conn = Connection::open_in_memory()?;
     configure(&conn, false)?;
     migrate(&mut conn)?;
-    install_mutation_attest(&conn)?;
+    install_mutation_attest(&conn, true)?;
     assert_foreign_keys_enabled(&conn)?;
     Ok(conn)
 }
@@ -194,7 +258,8 @@ pub fn open_checked(
     if want_write {
         let _mode: String =
             connection.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
-        install_mutation_attest(&connection)?;
+        // 只有 schema ≥ 6 才有 mutation_audit；更舊的版本只會在模擬舊 binary 範圍的測試中以寫入模式開啟。
+        install_mutation_attest(&connection, db_version >= 6)?;
     } else {
         connection.pragma_update(None, "query_only", "ON")?;
     }
@@ -345,7 +410,7 @@ fn open_migration(
         prelude,
         Some(&guard_and_seed),
     )?;
-    install_mutation_attest(&connection)?;
+    install_mutation_attest(&connection, true)?;
     assert_foreign_keys_enabled(&connection)?;
     Ok(StoreConnectionReceipt {
         connection: Some(connection),
@@ -409,7 +474,7 @@ pub fn open_path(path: &Path) -> Result<StoreConnectionReceipt, StoreError> {
     test_support_pause_after_open()?;
     configure(&conn, true)?;
     migrate(&mut conn)?;
-    install_mutation_attest(&conn)?;
+    install_mutation_attest(&conn, true)?;
     assert_foreign_keys_enabled(&conn)?;
     Ok(StoreConnectionReceipt {
         connection: Some(conn),

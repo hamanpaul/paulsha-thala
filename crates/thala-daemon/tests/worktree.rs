@@ -2878,6 +2878,7 @@ fn cleanup_zero_after_real_builder_reviewer_gate_flow() {
     discovered.retain(|record| record.harness != HarnessKind::Claude);
     discovered.push(DiscoveryRecord {
         harness: HarnessKind::Claude,
+        unavailable_reason: None,
         cli_present: true,
         version: Some("fake-claude".into()),
         available_models: vec![reviewer_model.model.clone()],

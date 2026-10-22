@@ -255,6 +255,7 @@ fn c4_1302_synthesized_failure_for_candidate_input_is_history_only_and_repaired(
         } else {
             HarnessKind::Codex
         },
+        unavailable_reason: None,
         cli_present: true,
         version: Some("fixture".into()),
         available_models: vec![job.agent_model.model.clone()],

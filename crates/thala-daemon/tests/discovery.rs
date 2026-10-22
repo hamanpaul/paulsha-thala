@@ -2281,6 +2281,7 @@ fn discovery_record(
 ) -> DiscoveryRecord {
     DiscoveryRecord {
         harness,
+        unavailable_reason: None,
         cli_present,
         version: Some("fixture version".into()),
         available_models: vec!["fixture-model".into()],

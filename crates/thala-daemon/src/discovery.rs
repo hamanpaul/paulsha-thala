@@ -2156,6 +2156,7 @@ pub(crate) fn discover_for_harness(
 
     let mut record = DiscoveryRecord {
         harness,
+        unavailable_reason: None,
         cli_present: table.commands.contains_key(&HarnessCommandKind::Version),
         version: None,
         available_models: table.models.clone(),
@@ -2910,6 +2911,7 @@ fn minimal_discovery_environment(
 pub(crate) fn empty_discovery(harness: HarnessKind) -> DiscoveryRecord {
     DiscoveryRecord {
         harness,
+        unavailable_reason: None,
         cli_present: false,
         version: None,
         available_models: Vec::new(),

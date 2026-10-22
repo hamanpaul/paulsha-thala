@@ -386,6 +386,7 @@ fn expired_login_failure_is_normalized_during_runtime_fact_loading() {
     let (connection, _facts, _budget) = seeded_m3(2);
     let discovery = DiscoveryRecord {
         harness: HarnessKind::Codex,
+        unavailable_reason: None,
         cli_present: true,
         version: Some("fixture".into()),
         available_models: vec!["gpt-6-luna".into()],
@@ -527,6 +528,7 @@ fn expired_login_failure_is_normalized_while_loading_runtime_facts() {
     let (connection, _facts, _budget) = seeded_m3(2);
     let discovery = DiscoveryRecord {
         harness: HarnessKind::Codex,
+        unavailable_reason: None,
         cli_present: true,
         version: None,
         available_models: vec!["gpt-6-luna".into()],
@@ -562,6 +564,7 @@ fn isolated_snapshot_skipped_by_loader() {
     let (connection, _facts, _budget) = seeded_m3(2);
     let discovery = DiscoveryRecord {
         harness: HarnessKind::Codex,
+        unavailable_reason: None,
         cli_present: true,
         version: None,
         available_models: vec!["gpt-6-luna".into()],
@@ -615,6 +618,7 @@ fn newer_discovery_login_state_overrides_old_quota_credentials() {
     };
     let expired_discovery = DiscoveryRecord {
         harness: HarnessKind::Codex,
+        unavailable_reason: None,
         cli_present: false,
         version: None,
         available_models: Vec::new(),
@@ -959,6 +963,7 @@ fn s17_2_valid_rate_limit_survives_unreadable_quota_through_persisted_snapshot()
     .unwrap();
     let unreadable_discovery = DiscoveryRecord {
         harness: HarnessKind::Codex,
+        unavailable_reason: None,
         cli_present: true,
         version: Some("fixture".into()),
         available_models: vec![model.model.clone()],

@@ -152,7 +152,8 @@ fn handle_record(
         Some(value) => Some(validate_claim(value)?),
         None => None,
     };
-    let detail = NonEmptyString::new(&args.detail).map_err(|_| CliError::Input("detail 不能為空"))?;
+    let detail =
+        NonEmptyString::new(&args.detail).map_err(|_| CliError::Input("detail 不能為空"))?;
     let now = unix_now();
 
     // §6.5 第 1 點：break_glass 的 `--occurred` 必填、≤ now、≥ now−7 天；其他種類省略則取 now。
@@ -245,19 +246,18 @@ fn build_manual_recovery_decision(
     let Some(answer_path) = answer_path else {
         return Ok(None);
     };
-    let claim = claim.ok_or_else(|| CliError::Input("--answer 需搭配 --claim"))?;
-    let index = question.ok_or_else(|| CliError::Input("--answer 需搭配 --question"))?;
+    let claim = claim.ok_or(CliError::Input("--answer 需搭配 --claim"))?;
+    let index = question.ok_or(CliError::Input("--answer 需搭配 --question"))?;
 
     let view = load_derived_view(receipt, claim)
         .map_err(|_| CliError::Store)?
-        .ok_or_else(|| CliError::Rejected("目前沒有可回答的問題"))?;
+        .ok_or(CliError::Rejected("目前沒有可回答的問題"))?;
     let question = view
         .questions
         .get(index)
         .cloned()
-        .ok_or_else(|| CliError::Rejected("問題索引不存在或已失效"))?;
-    let facts =
-        load_claim_facts(receipt, claim).map_err(|_| CliError::Store)?;
+        .ok_or(CliError::Rejected("問題索引不存在或已失效"))?;
+    let facts = load_claim_facts(receipt, claim).map_err(|_| CliError::Store)?;
     let bytes = fs::read(answer_path).map_err(|_| CliError::Input("回答檔無法讀取"))?;
     let answer: AnswerRecord =
         serde_json::from_slice(&bytes).map_err(|_| CliError::Input("AnswerRecord 格式錯誤"))?;
@@ -265,9 +265,11 @@ fn build_manual_recovery_decision(
         .map_err(|_| CliError::Rejected("目前狀態不接受此回答"))?;
 
     let seq = receipt
-        .query_row("SELECT next FROM sequence WHERE name = 'facts'", [], |row| {
-            row.get::<_, i64>(0)
-        })
+        .query_row(
+            "SELECT next FROM sequence WHERE name = 'facts'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
         .map_err(|_| CliError::Store)?;
     let seq = u64::try_from(seq).map_err(|_| CliError::Store)?;
     Ok(Some(Decision {
@@ -341,7 +343,9 @@ fn validate_claim(raw: &str) -> Result<ClaimId, CliError> {
     if raw.is_empty()
         || raw.len() > 128
         || raw.starts_with('.')
-        || !raw.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        || !raw
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
     {
         return Err(CliError::Input("claim id 格式不安全"));
     }

@@ -208,8 +208,8 @@ pub(crate) fn run(
                 reason,
                 signoff,
                 scenario,
-            } => lane_open(config, kind, reason, signoff, scenario.as_deref()),
-            LaneCommand::Close { lane } => lane_close(config, lane),
+            } => super::trial_lane::open(config, kind, reason, signoff, scenario.as_deref()),
+            LaneCommand::Close { lane } => super::trial_lane::close(config, lane),
         },
         TrialCommand::Issue(issue) => match &issue.command {
             IssueCommand::Skip {
@@ -259,20 +259,6 @@ fn freeze_status(_config: &DaemonConfig) -> Result<String, CliError> {
 }
 
 fn freeze_supersede(_config: &DaemonConfig, _reason: &str) -> Result<String, CliError> {
-    Err(not_implemented())
-}
-
-fn lane_open(
-    _config: &DaemonConfig,
-    _kind: &str,
-    _reason: &str,
-    _signoff: &str,
-    _scenario: Option<&str>,
-) -> Result<String, CliError> {
-    Err(not_implemented())
-}
-
-fn lane_close(_config: &DaemonConfig, _lane: &str) -> Result<String, CliError> {
     Err(not_implemented())
 }
 

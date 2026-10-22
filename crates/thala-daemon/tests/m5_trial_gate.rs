@@ -37,35 +37,21 @@ fn run_trial(args: &[&str]) -> Output {
     common::cli::run(&runtime, &config, &full).expect("run thala trial")
 }
 
-/// 規格 §4.14 `thala trial …` 的全部葉命令（含必填參數）。
-const LEAF_COMMANDS: &[&[&str]] = &[
+/// 在指定 runtime/config 上呼叫 `thala trial …`（`args` 不含 `trial` 本身）。與 [`Site`] 共用
+/// 同一 state db，因此先 [`attempt`] 安裝的凍結在此命令仍為 active。
+fn run_lane(runtime: &common::TestRuntime, config: &DaemonConfig, args: &[&str]) -> Output {
+    let mut full = Vec::with_capacity(args.len() + 1);
+    full.push("trial");
+    full.extend_from_slice(args);
+    common::cli::run(runtime, config, &full).expect("run thala trial lane")
+}
+
+/// 仍為 stub（回「尚未實作」、退出 2）的葉命令。`thala trial lane` 已由 WP4-4 實作，故不在此列。
+const UNIMPLEMENTED_COMMANDS: &[&[&str]] = &[
     &["preflight"],
     &["preflight", "--format", "json"],
     &["freeze", "status"],
     &["freeze", "supersede", "--reason", "r"],
-    &[
-        "lane",
-        "open",
-        "--kind",
-        "coverage",
-        "--reason",
-        "r",
-        "--signoff",
-        "s",
-    ],
-    &[
-        "lane",
-        "open",
-        "--kind",
-        "fault_injection",
-        "--reason",
-        "r",
-        "--signoff",
-        "s",
-        "--scenario",
-        "INJ-01",
-    ],
-    &["lane", "close", "--lane", "lane-1"],
     &[
         "issue",
         "skip",
@@ -131,7 +117,7 @@ fn m5_wp4_trial_help_lists_all_subcommands() {
 
 #[test]
 fn m5_wp4_trial_unimplemented_handlers_exit_2() {
-    for args in LEAF_COMMANDS {
+    for args in UNIMPLEMENTED_COMMANDS {
         let output = run_trial(args);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(2), "{args:?}：{stderr}");
@@ -934,4 +920,244 @@ fn s18_1_freeze_binds_target_repo_branches_and_base_commit() {
     bundle.reseal();
     let (output, rows) = attempt(&site, &bundle);
     assert_refused_without_row(&output, rows, "tier_set_revision 未載入");
+}
+
+// ---- WP4-4：lane open/close（規格 §5.4 第 2～4 點；F-LNE4、F-LNE8）----
+
+use rusqlite::Connection;
+use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
+use thala_domain::ids::{BudgetId, SpecId};
+use thala_domain::projection::{SubmitPlacementRecord, SubmitRecord};
+use thala_domain::workflow::Workflow;
+use thala_store::connection::open_in_memory;
+use thala_testkit::builders::ClaimFactsBuilder;
+
+/// store 層判定 REFUSED（`StoreError::InvalidData` 開頭 「REFUSED」）。
+fn is_store_refused<T: std::fmt::Debug>(
+    result: Result<T, thala_store::connection::StoreError>,
+) -> bool {
+    matches!(
+        result,
+        Err(thala_store::connection::StoreError::InvalidData(message)) if message.starts_with("REFUSED")
+    )
+}
+
+/// lane 測試用 active 凍結（coverage caps＝6），寫入一列後回傳。
+fn lane_freeze(
+    conn: &Connection,
+    repo: &str,
+) -> thala_domain::measurement::MeasurementFreezeRecord {
+    let mut freeze = thala_domain::measurement::MeasurementFreezeRecord {
+        freeze_digest: thala_domain::digest::Digest([0; 32]),
+        schema_version: 1,
+        source_repo: repo.into(),
+        rc_build_id: thala_domain::ids::BuildId(thala_domain::digest::Digest([9; 32])),
+        target_repo: repo.into(),
+        trial_branch: "m5-trial".into(),
+        inject_branch: "m5-inject".into(),
+        evidence_branch: "m5-evidence".into(),
+        base_commit: "a".repeat(40),
+        issue_registry_digest: thala_domain::digest::Digest([1; 32]),
+        taxonomy_revision: TAXONOMY_REVISION.into(),
+        counted_kinds: counted_intervention_kinds(),
+        min_cohort_items: 8,
+        wall_limit_secs: 172_800,
+        wall_clock_policy: WallClockPolicyKind::ExcludeFinalApprovalWait,
+        suspension_clock: SuspensionClockKind::ExcludeSuspended,
+        approval_wait_cap_secs: 43_200,
+        deduction_total_cap_secs: 86_400,
+        mean_intervention_max_milli: 1_000,
+        zero_intervention_min_milli: 750,
+        cost_ratio_max_milli: 1_500,
+        statistic: StatDefinitionKind::NearestRank,
+        regression_window_secs: 604_800,
+        parallel_window_secs: 1_800,
+        parallel_min_active_claims: 3,
+        parallel_gap_tolerance_secs: 300,
+        price_table_digest: thala_domain::digest::Digest([2; 32]),
+        control_group_schema_revision: "m5-control-1".into(),
+        size_rule_revision: "m5-size-1".into(),
+        route_version: RouteVersionKind::Full,
+        tier_set_revision: "tier-1".into(),
+        tier_set_digest: thala_domain::digest::Digest([3; 32]),
+        command_map: Vec::new(),
+        envelope: TrialEnvelopeRecord {
+            per_harness: vec![HarnessEnvelopeRecord {
+                harness: thala_domain::agent::HarnessKind::Pi,
+                model: Some("gemini-4-argon".into()),
+                profile: Some("vertex".into()),
+                limit: EnvelopeLimitKind::KiloTokens(10_000),
+            }],
+            per_claim_job_max: 24,
+            warn_basis_points: 8_000,
+            suspend_basis_points: 10_000,
+            max_consecutive_429: 6,
+            cooldown_secs: 300,
+            throttle_suspend_secs: 7_200,
+        },
+        lane_caps: BTreeMap::from([(LaneKind::Coverage, 6), (LaneKind::FaultInjection, 14)]),
+        skip_cap: 1,
+        break_glass_readiness_threshold: 2,
+        rc_subset_fixtures: vec!["F-RC1".into()],
+        follow_up_issue_authors: BTreeSet::from(["owner".to_owned()]),
+        follow_up_check_max_age_secs: 86_400,
+        break_glass_event_gap_secs: 1_800,
+        child_allowance_cap: None,
+        judgment_outbound_revision: "m5-outbound-1".into(),
+    };
+    freeze.freeze_digest = freeze_digest(&freeze);
+    thala_store::write::install_measurement_freeze(conn, &freeze, 500).unwrap();
+    freeze
+}
+
+/// 以 lane 提交的 coverage root claim（無 issue、target＝m5-trial）。
+fn submit_coverage(
+    conn: &Connection,
+    freeze: &thala_domain::measurement::MeasurementFreezeRecord,
+    workflow: &Workflow,
+    lane_id: &str,
+    number: u32,
+) -> Result<thala_domain::ids::ClaimId, thala_store::connection::StoreError> {
+    let facts = ClaimFactsBuilder::new(&format!("cov-{number}")).build();
+    let mut spec = facts.spec.clone();
+    spec.id = SpecId::from(format!("spec-cov-{number}"));
+    let budget = Budget::new(
+        BudgetId::from(format!("budget-cov-{number}")),
+        BudgetScope::Claim,
+        BudgetOwner::Claim(facts.claim.id.clone()),
+        Units(100),
+    )
+    .expect("budget");
+    let mut authorization = facts.authorization.clone();
+    authorization.measurement_freeze = Some(freeze.freeze_digest);
+    let record = SubmitRecord {
+        claim: facts.claim.id.clone(),
+        issue: None,
+        repo: facts.claim.repo.to_string(),
+        target_branch: "m5-trial".into(),
+        spec,
+        authorization,
+        budget,
+        workflow: workflow.kind,
+    };
+    let placement = SubmitPlacementRecord {
+        lane: Some(lane_id.to_string()),
+        spec_inputs: Vec::new(),
+    };
+    thala_store::write::submit_claim_m5(conn, &record, workflow, &placement, &[], 2_000)
+}
+
+/// 目前 state db 內 measurement_lanes 列數。
+fn lane_rows(config: &DaemonConfig) -> i64 {
+    let connection = thala_store::connection::open_read_only(common::cli::state_db(config))
+        .expect("開啟測試 state db");
+    connection
+        .query_row("SELECT COUNT(*) FROM measurement_lanes", [], |row| {
+            row.get(0)
+        })
+        .expect("計算 lane 列")
+}
+
+#[test]
+fn m5_lne4_lane_cap_refuses_dilution() {
+    let conn = open_in_memory().unwrap();
+    let repo = ClaimFactsBuilder::new("cov-root")
+        .build()
+        .claim
+        .repo
+        .to_string();
+    let freeze = lane_freeze(&conn, &repo);
+    let workflow =
+        include_str!("../../thala-domain/tests/fixtures/workflow/multi_producer_integrate.json");
+    let workflow: Workflow =
+        serde_json::from_str(workflow).expect("multi_producer_integrate workflow");
+    let lane = thala_store::write::open_measurement_lane(
+        &conn,
+        LaneKind::Coverage,
+        "dilution test",
+        None,
+        "so-1",
+        1_000,
+    )
+    .expect("開 coverage lane");
+
+    // 前 6 張 coverage root claim 依序通過。
+    for number in 1..=6 {
+        submit_coverage(&conn, &freeze, &workflow, &lane.lane_id, number)
+            .unwrap_or_else(|error| panic!("第 {number} 張應通過：{error:?}"));
+    }
+    // lane 內根 claim 數恰好等于 cap（6）。
+    let listed = thala_store::facts::load_measurement_lanes(&conn).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].1, 6, "coverage lane 根 claim 數應為 cap 6");
+
+    // 第 7 張：lane_usage(6) >= cap(6) → REFUSED。
+    let seventh = submit_coverage(&conn, &freeze, &workflow, &lane.lane_id, 7);
+    assert!(
+        is_store_refused(seventh),
+        "第 7 張 coverage claim 應被 lane_caps 拒收"
+    );
+}
+
+#[test]
+fn m5_lne8_lane_open_requires_signoff_reference() {
+    // 控制組：合法簽註可開出 lane，且 lane 列帶該參照。
+    let site = Site::new(true);
+    let (installed, rows) = attempt(&site, &FreezeBundle::valid(&site));
+    assert_installed(&installed, rows, "先安裝凍結");
+    let ok = run_lane(
+        &site.runtime,
+        &site.config,
+        &[
+            "lane",
+            "open",
+            "--kind",
+            "coverage",
+            "--reason",
+            "cov",
+            "--signoff",
+            "so-1",
+        ],
+    );
+    assert_eq!(ok.status.code(), Some(0), "{ok:?}");
+    let stdout = String::from_utf8_lossy(&ok.stdout);
+    assert!(stdout.starts_with("OK lane="), "stdout={stdout}");
+    assert!(stdout.contains("signoff=so-1"), "stdout={stdout}");
+    let lanes = lanes_at(&site.config);
+    assert_eq!(lanes.len(), 1);
+    assert_eq!(lanes[0].signoff, "so-1", "lane 列應帶簽註參照");
+
+    // 空白签註 → store NOT NULL／REFUSED（退出 3）、不寫列。
+    let empty = run_lane(
+        &site.runtime,
+        &site.config,
+        &[
+            "lane",
+            "open",
+            "--kind",
+            "coverage",
+            "--reason",
+            "cov",
+            "--signoff",
+            "",
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&empty.stderr);
+    assert_eq!(empty.status.code(), Some(3), "空白簽註應 REFUSED：{stderr}");
+    assert!(
+        stderr.contains("REFUSED"),
+        "空白簽註應印出 REFUSED：{stderr}"
+    );
+    assert_eq!(lane_rows(&site.config), 1, "空白簽註不得新增列");
+}
+
+/// 讀取測試 state db 內全部 lane（含根 claim 數）。
+fn lanes_at(config: &DaemonConfig) -> Vec<thala_domain::measurement::MeasurementLaneRecord> {
+    let connection = thala_store::connection::open_read_only(common::cli::state_db(config))
+        .expect("開啟測試 state db");
+    thala_store::facts::load_measurement_lanes(&connection)
+        .expect("讀 lane 列")
+        .into_iter()
+        .map(|(lane, _)| lane)
+        .collect()
 }

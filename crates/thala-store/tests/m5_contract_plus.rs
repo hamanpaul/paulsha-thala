@@ -6,9 +6,14 @@ mod common;
 use rusqlite::{params, Connection};
 use thala_domain::decision::{DecisionKind, FinalApproval};
 use thala_domain::digest::Digest;
-use thala_domain::ids::{CandidateId, NonEmptyString, WorkDiffId};
+use thala_domain::ids::{CandidateId, JobId, NonEmptyString, WorkDiffId};
+use thala_domain::job::JobRef;
+use thala_domain::trial::EgressSampleRecord;
 use thala_store::connection::StoreError;
-use thala_store::facts::{decision_kind_for_op_id, trial_job_usage_since_freeze};
+use thala_store::facts::{
+    decision_kind_for_op_id, load_egress_samples, trial_job_usage_since_freeze,
+};
+use thala_store::write::record_egress_samples;
 
 fn decision(conn: &Connection, id: &str, kind: &DecisionKind, seq: i64, op_id: Option<&str>) {
     let value = serde_json::to_value(kind).unwrap();
@@ -273,4 +278,83 @@ fn freeze_inactive(conn: &Connection, name: &str, installed_seq: i64) -> Digest 
     )
     .unwrap();
     freeze(conn, name, installed_seq)
+}
+
+// ---- egress_samples.uid（§4 additive；0006 egress_samples 加可空 uid 欄）----
+
+fn egress_sample(job: Option<&str>, uid: Option<u32>, remote: &str) -> EgressSampleRecord {
+    EgressSampleRecord {
+        job: job.map(|id| JobRef {
+            job: JobId::from(id),
+            attempt: 1,
+        }),
+        proto: "tcp".into(),
+        socket_state: "01".into(),
+        observed_unix_ms: 1_000,
+        remote_addr: remote.into(),
+        uid,
+    }
+}
+
+#[test]
+fn egress_samples_uid_column_is_nullable_integer() {
+    let conn = common::seeded();
+    let columns: Vec<(String, String, i64)> = conn
+        .prepare("PRAGMA table_info(egress_samples)")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(1)?, row.get(2)?, row.get(3)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let uid = columns
+        .iter()
+        .find(|(name, _, _)| name == "uid")
+        .expect("egress_samples 應有 uid 欄");
+    assert_eq!(uid.1, "INTEGER");
+    assert_eq!(uid.2, 0, "uid 欄必須可空（舊列與無 uid 的取樣皆為 NULL）");
+}
+
+#[test]
+fn egress_samples_uid_round_trips_some_and_none() {
+    let conn = common::seeded();
+    record_egress_samples(
+        &conn,
+        &[
+            egress_sample(Some("job-1"), Some(23_013), "1.2.3.4:443"),
+            egress_sample(None, Some(23_014), "5.6.7.8:443"),
+            egress_sample(Some("job-1"), None, "9.9.9.9:443"),
+        ],
+    )
+    .unwrap();
+    let loaded = load_egress_samples(&conn).unwrap();
+    assert_eq!(loaded.len(), 3);
+    assert_eq!(loaded[0].uid, Some(23_013));
+    assert_eq!(loaded[0].job, egress_sample(Some("job-1"), None, "").job);
+    assert_eq!(loaded[1].uid, Some(23_014));
+    assert_eq!(loaded[1].job, None);
+    assert_eq!(loaded[2].uid, None);
+    assert_eq!(
+        loaded,
+        vec![
+            egress_sample(Some("job-1"), Some(23_013), "1.2.3.4:443"),
+            egress_sample(None, Some(23_014), "5.6.7.8:443"),
+            egress_sample(Some("job-1"), None, "9.9.9.9:443"),
+        ]
+    );
+}
+
+#[test]
+fn egress_samples_legacy_row_without_uid_reads_none() {
+    let conn = common::seeded();
+    // 舊列：寫入時不含 uid 欄（既有 DML 不帶 uid 仍合法）。
+    conn.execute(
+        "INSERT INTO egress_samples(job_id, attempt, proto, socket_state, observed_unix_ms, remote_addr)
+         VALUES ('job-1', 1, 'tcp', '06', 900, '1.2.3.4:443')",
+        [],
+    )
+    .unwrap();
+    let loaded = load_egress_samples(&conn).unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].uid, None);
+    assert_eq!(loaded[0].socket_state, "06");
 }

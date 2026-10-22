@@ -9,6 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use thala_domain::job::{InspectOutcome, RuntimeInstanceSource, RuntimeRecord};
+use thala_store::facts::load_review_quality;
 
 fn harvest_after_terminal_damage(damage: &str) -> (Option<String>, Option<String>) {
     let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
@@ -1501,4 +1502,130 @@ fn wp9_gap_05_launch_racing_cancel_core_collects_closed_claim_as_history_only() 
         result.outcome,
         thala_domain::job::JobOutcome::Completed { .. } | thala_domain::job::JobOutcome::Failed(_)
     ));
+}
+
+/// 共同（F-RQ4）：reviewer 輸出四維度皆全且 1..=5 時，harvest 寫入 review_quality 列 capture=reported，
+/// 且 quality 不改变 verdict（empty findings → Pass）。
+#[test]
+fn r24_harvest_writes_review_quality_passing_block() {
+    let fixture = common::harvest::CoreHarvestFixture::reviewer("rq4-passing-quality");
+    fixture.update_terminal(|terminal| {
+        terminal.payload = Some(serde_json::json!({
+            "verdict": "pass",
+            "findings": [],
+            "quality": {
+                "correctness": 5,
+                "maintainability": 4,
+                "scope_discipline": 3,
+                "test_change_quality": 1
+            }
+        }));
+    });
+    common::wp10_harvest::confirm_synthetic_exit(&fixture);
+    fixture.collect_with_real_core();
+
+    let evidence = fixture.evidence().expect("review evidence is persisted");
+    assert_eq!(
+        evidence.verdict,
+        thala_domain::evidence::EvidenceVerdict::Pass,
+        "empty findings still Pass; quality does not change verdict"
+    );
+
+    let rows =
+        load_review_quality(&fixture.connection).expect("load review_quality rows from test store");
+    assert_eq!(
+        rows.len(),
+        1,
+        "exactly one review_quality row for one reviewer result"
+    );
+    let row = &rows[0];
+    assert_eq!(
+        row.evidence, evidence.id,
+        "row ties back to the reviewer evidence"
+    );
+    assert!(
+        matches!(
+            row.capture,
+            thala_domain::evidence::QualityCaptureKind::Reported { .. }
+        ),
+        "four complete 1..=5 scores are Reported, {:?}",
+        row.capture
+    );
+    assert_eq!(
+        row.prompt_revision, "test",
+        "recorded build_prompt revision"
+    );
+}
+
+/// 共同（F-RQ5）：reviewer 輸出僅三維度時，harvest 寫入 review_quality 列 capture=missing(incomplete)，
+/// 不使 harvest 失敗。
+#[test]
+fn r24_harvest_writes_review_quality_partial_block() {
+    let fixture = common::harvest::CoreHarvestFixture::reviewer("rq4-partial-quality");
+    fixture.update_terminal(|terminal| {
+        terminal.payload = Some(serde_json::json!({
+            "verdict": "pass",
+            "findings": [],
+            "quality": {
+                "correctness": 5,
+                "maintainability": 4,
+                "scope_discipline": 3
+            }
+        }));
+    });
+    common::wp10_harvest::confirm_synthetic_exit(&fixture);
+    fixture.collect_with_real_core();
+
+    let rows =
+        load_review_quality(&fixture.connection).expect("load review_quality rows from test store");
+    assert_eq!(
+        rows.len(),
+        1,
+        "a partial block still produces one review_quality row"
+    );
+    assert!(
+        matches!(
+            rows[0].capture,
+            thala_domain::evidence::QualityCaptureKind::Missing {
+                reason: thala_domain::evidence::QualityMissingReason::Incomplete
+            }
+        ),
+        "three of four dimensions are Incomplete, {:?}",
+        rows[0].capture
+    );
+}
+
+/// 共同（F-RQ8 部分）：reviewer 輸出完全無 quality 時，harvest 寫入 review_quality 列 capture=missing(absent)。
+#[test]
+fn r24_harvest_writes_review_quality_absent_block() {
+    let fixture = common::harvest::CoreHarvestFixture::reviewer("rq4-absent-quality");
+    fixture.update_terminal(|terminal| {
+        terminal.payload = Some(serde_json::json!({
+            "verdict": "pass",
+            "findings": []
+        }));
+    });
+    common::wp10_harvest::confirm_synthetic_exit(&fixture);
+    fixture.collect_with_real_core();
+
+    let evidence = fixture.evidence().expect("review evidence is persisted");
+    assert_eq!(
+        evidence.verdict,
+        thala_domain::evidence::EvidenceVerdict::Pass,
+        "quality absent does not change verdict"
+    );
+    let rows =
+        load_review_quality(&fixture.connection).expect("load review_quality rows from test store");
+    assert_eq!(rows.len(), 1, "quality absent still records one row");
+    assert!(
+        matches!(
+            rows[0].capture,
+            thala_domain::evidence::QualityCaptureKind::Missing {
+                reason: thala_domain::evidence::QualityMissingReason::Absent
+            }
+        ),
+        "absent quality is Absent, {:?}",
+        rows[0].capture
+    );
+    assert_eq!(rows[0].evidence, evidence.id);
 }

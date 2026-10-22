@@ -181,6 +181,10 @@ pub struct DaemonConfig {
     pub uid_pools: BTreeMap<UidPoolKind, Vec<(u32, u32)>>,
     #[serde(default)]
     pub api_profiles: Vec<ApiProfileRecord>,
+    // M5 first-review quality（§10.4）：build_prompt 的 quality 指示版本。Stage 不變，
+    // 此值只寫進 review_quality.prompt_revision，不改 stage_contract_digest（F-RQ3）。
+    #[serde(default = "default_quality_prompt_revision")]
+    pub quality_prompt_revision: String,
 }
 
 fn default_discovery_interval_secs() -> u64 {
@@ -213,6 +217,9 @@ fn default_quota_reservation_pct() -> BTreeMap<Persona, u8> {
 }
 fn default_weekly_quota_ttl_secs() -> u64 {
     21_600
+}
+fn default_quality_prompt_revision() -> String {
+    "m5-review-quality-r1".to_owned()
 }
 fn default_release_health_secs() -> u64 {
     120

@@ -1,0 +1,3 @@
+### Added
+
+- M5 WP13（`wt/m5-core/m5-review-quality`）：reviewer 輸出 quality 段收进 `review_quality` 表並由 build_prompt 版本標記。`build_prompt` 在 review stage 的 prompt 尾部新增「`# Quality`」段，附 `quality_prompt_revision: <version>`，並明訂「quality 不影響 findings／verdict」（F-RQ3）；`DaemonConfig` 新增 `quality_prompt_revision`（预设 `m5-review-quality-r1`，S-25）。harvest 对每份 reviewer evidence 写一行 `review_quality`，解析走 `parse_quality_block`（四維皆全且 1..=5 為 `Reported`，缺任一／格式錯誤皆回 `Missing`，永不失敗），且只在 harvest 實際收取時寫入、不影響 verdict（F-RQ1／F-RQ4／F-RQ5／F-RQ8）。新增 5 項 fixture 測試：3 項單元（F-RQ3、F-RQ8、findings-without-quality）＋2 項 real-Core harvest 整合（passing/partial quality 寫入 `review_quality`），Linux fmt/clippy/test/windows/domain-deps 五 gates 全綠。

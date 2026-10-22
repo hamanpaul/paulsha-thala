@@ -1504,7 +1504,7 @@ fn wp9_gap_05_launch_racing_cancel_core_collects_closed_claim_as_history_only() 
     ));
 }
 
-/// 共同（F-RQ4）：reviewer 輸出四維度皆全且 1..=5 時，harvest 寫入 review_quality 列 capture=reported，
+/// 共同（F-RQ1/F-RQ8，harvest 半）：reviewer 輸出四維度皆全且 1..=5 時，harvest 寫入 review_quality 列 capture=reported，
 /// 且 quality 不改变 verdict（empty findings → Pass）。
 #[test]
 fn r24_harvest_writes_review_quality_passing_block() {
@@ -1557,7 +1557,7 @@ fn r24_harvest_writes_review_quality_passing_block() {
     );
 }
 
-/// 共同（F-RQ5）：reviewer 輸出僅三維度時，harvest 寫入 review_quality 列 capture=missing(incomplete)，
+/// 共同（F-RQ1/F-RQ8，harvest 半）：reviewer 輸出僅三維度時，harvest 寫入 review_quality 列 capture=missing(incomplete)，
 /// 不使 harvest 失敗。
 #[test]
 fn r24_harvest_writes_review_quality_partial_block() {
@@ -1595,7 +1595,7 @@ fn r24_harvest_writes_review_quality_partial_block() {
     );
 }
 
-/// 共同（F-RQ8 部分）：reviewer 輸出完全無 quality 時，harvest 寫入 review_quality 列 capture=missing(absent)。
+/// 共同（F-RQ1/F-RQ8，harvest 半）：reviewer 輸出完全無 quality 時，harvest 寫入 review_quality 列 capture=missing(absent)。
 #[test]
 fn r24_harvest_writes_review_quality_absent_block() {
     let fixture = common::harvest::CoreHarvestFixture::reviewer("rq4-absent-quality");

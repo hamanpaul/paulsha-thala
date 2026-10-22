@@ -4710,6 +4710,92 @@ mod tests {
     }
 
     #[test]
+    fn r23_builder_bound_from_candidate_origin_job() {
+        let (mut reviewer_job, mut reviewer_launch, result) =
+            reviewer_scenario("claim-r23-builder", serde_json::json!({ "findings": [] }));
+        let mut facts = reviewer_facts(&mut reviewer_job, &mut reviewer_launch);
+        let mut evidence = build_evidence(&facts, &reviewer_job, &reviewer_launch, &result)
+            .expect("reviewer scenario produces evidence");
+
+        let builder_ref = JobRef {
+            job: JobId::from("job-r23-builder"),
+            attempt: 2,
+        };
+        let builder_model = AgentModel {
+            harness: "claude".into(),
+            model: "claude-haiku-5-5".into(),
+        };
+        let mut builder_job = reviewer_job.clone();
+        builder_job.r#ref = builder_ref.clone();
+        builder_job.persona = Persona::Builder;
+        builder_job.agent_model = builder_model.clone();
+        facts.jobs.push(builder_job);
+        evidence.provenance.candidate_origin = Some(CandidateOrigin::JobOutput(builder_ref));
+
+        let record = build_reviewer_quality_record(
+            &facts.jobs,
+            &reviewer_job,
+            &reviewer_launch,
+            &result,
+            &evidence,
+            "m5-review-quality-r1",
+        )
+        .expect("completed reviewer evidence records quality");
+        assert_eq!(record.builder, Some(builder_model));
+        assert_eq!(record.reviewer, reviewer_job.agent_model);
+        assert_ne!(record.builder, Some(record.reviewer.clone()));
+
+        let non_job_origins = [
+            CandidateOrigin::Imported,
+            CandidateOrigin::Resync {
+                from: CandidateId::from("candidate-parent"),
+                new_base: "base-commit".into(),
+            },
+            CandidateOrigin::ConflictResolution {
+                from: CandidateId::from("candidate-parent"),
+                ship_candidate: "ship-parent".into(),
+            },
+            CandidateOrigin::ChildOutput(ClaimId::from("claim-child")),
+            CandidateOrigin::Archive {
+                from: CandidateId::from("candidate-parent"),
+            },
+        ];
+        for origin in non_job_origins {
+            evidence.provenance.candidate_origin = Some(origin);
+            let record = build_reviewer_quality_record(
+                &facts.jobs,
+                &reviewer_job,
+                &reviewer_launch,
+                &result,
+                &evidence,
+                "m5-review-quality-r1",
+            )
+            .expect("completed reviewer evidence records quality");
+            assert_eq!(record.builder, None);
+        }
+
+        for origin in [
+            Some(CandidateOrigin::JobOutput(JobRef {
+                job: JobId::from("missing-builder"),
+                attempt: 2,
+            })),
+            None,
+        ] {
+            evidence.provenance.candidate_origin = origin;
+            let record = build_reviewer_quality_record(
+                &facts.jobs,
+                &reviewer_job,
+                &reviewer_launch,
+                &result,
+                &evidence,
+                "m5-review-quality-r1",
+            )
+            .expect("completed reviewer evidence records quality");
+            assert_eq!(record.builder, None);
+        }
+    }
+
+    #[test]
     fn r23_quality_block_errors_are_recorded_not_fatal_in_harvest() {
         // 共同（F-RQ8）：quality 區塊格式錯誤時，build_reviewer_quality_record 把對應 reason
         // 寫入 capture，永不 panic、永不改變 verdict，harvest 因此不會失敗。

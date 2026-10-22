@@ -1038,6 +1038,7 @@ pub const EXACT_WHITELIST: &[&str] = &[
     "UidPoolKind",
     "UidReleaseCondition",
     "UnattributedBreakGlassView",
+    "UnavailableReasonKind",
     "Units",
     "UsageRecord",
     "UsageSourceKind",

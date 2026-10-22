@@ -1,4 +1,10 @@
-#![cfg(feature = "test-support")]
+// The capacity smoke is specified for Linux only: m3-spec §12 fixture table lists
+// `c6_eight_claims_parallel_tick_budget` with platform "Linux" (not "兩"), as a non-exit smoke
+// that provides the M5 baseline (m3-spec §11.4). The five second budget is unchanged and still
+// enforced by the Linux CI job. On Windows a slow tick stays visible in production through
+// `core-tick.json` and doctor `TickSlow` (m3-spec B-CAP); this file only stops running the
+// Linux-specified smoke on a platform the specification never assigned it to.
+#![cfg(all(feature = "test-support", target_os = "linux"))]
 
 mod common;
 

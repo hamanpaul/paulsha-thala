@@ -4,9 +4,7 @@
 mod common;
 
 use std::collections::BTreeMap;
-use std::process::Command;
 use thala_daemon::agents::HarnessCommandTable;
-use thala_daemon::config::DeploymentKind;
 use thala_domain::agent::HarnessKind;
 
 fn render_codex_argv(table: &HarnessCommandTable) -> (Vec<String>, String) {
@@ -45,8 +43,20 @@ fn c5_local_codex_argv_keeps_workspace_write_and_add_dir() {
     assert!(!argv.iter().any(|a| a.contains("dangerously-bypass")));
 }
 
+/// Container-only acceptance: this loads the image-owned default config that
+/// `docker/generate-default-config.py` bakes into the Linux runtime image (m4-spec §3.2: runtime
+/// base Ubuntu 24.04, `/opt/thala/daemon.default.json` generated at build time; §3.3 container
+/// paths). Its paths are POSIX absolute paths (`/opt/rust/cargo/bin/cargo`, `/state`, ...) that
+/// only the Linux daemon inside the container ever loads; on a Windows host they are not absolute
+/// and the config is rejected by design. The deployment split itself comes from
+/// m4-wp14c-codex-sandbox-rulings (a)/(c); the local half, which also applies to Windows hosts,
+/// stays common in `c5_local_codex_argv_keeps_workspace_write_and_add_dir`.
+#[cfg(target_os = "linux")]
 #[test]
 fn c5_container_image_default_config_codex_argv_is_danger_full_access() {
+    use std::process::Command;
+    use thala_daemon::config::DeploymentKind;
+
     let temp = tempfile::tempdir().unwrap();
     let output = temp.path().join("daemon.json");
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");

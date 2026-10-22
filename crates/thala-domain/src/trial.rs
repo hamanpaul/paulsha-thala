@@ -200,6 +200,9 @@ pub struct EgressSampleRecord {
     pub socket_state: String, // r2：/proc/net 的 st 欄（含 TIME_WAIT）
     pub observed_unix_ms: u64,
     pub remote_addr: String, // "ip:port"；不含 payload
+    /// m5-contract-plus（§4 additive）：/proc/net 的 uid 欄；None 時序列化省略（既有 digest 不變）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<u32>,
 }
 
 /// r2（finding 12）：host 端、與 job 無關的連線紀錄一行（audit/egress/<session>.jsonl；不入 DB）。
@@ -347,6 +350,32 @@ fn proxied(event: &EgressHostEventRecord, proxy_events: &[JudgmentProxyEventReco
     })
 }
 
+/// 樣本遠端位址的分類（"ip:port"／"[v6]:port"；IPv4-mapped 視同 IPv4）。
+fn remote_class(addr: &str) -> RemoteClass {
+    let ip = match address_ip(addr).parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V6(v6)) => match v6.to_ipv4_mapped() {
+            Some(v4) => std::net::IpAddr::V4(v4),
+            None => std::net::IpAddr::V6(v6),
+        },
+        Ok(ip) => ip,
+        Err(_) => return RemoteClass::External, // 無法解析 → fail-closed 視為外連
+    };
+    if ip.is_unspecified() {
+        RemoteClass::Unconnected
+    } else if ip.is_loopback() {
+        RemoteClass::Loopback
+    } else {
+        RemoteClass::External
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum RemoteClass {
+    Unconnected, // LISTEN／未連線的 UDP（0.0.0.0:0、[::]:0）：沒有對端，不是外連
+    Loopback,
+    External,
+}
+
 fn within(at: u64, window: (u64, u64)) -> bool {
     at >= window.0 && at <= window.1
 }
@@ -409,6 +438,9 @@ pub fn egress_verdict(
     }
 }
 
+/// 固定服務 UID `judgment-proxy`（§3、§10.6）：容器內 CONNECT 代理的對外 socket 擁有者。
+const JUDGMENT_PROXY_UID: u32 = 23_014;
+
 /// 容器層（daemon 主體）外連判定，涵蓋試跑全期。
 #[allow(clippy::too_many_arguments)]
 pub fn container_egress_verdict(
@@ -421,21 +453,15 @@ pub fn container_egress_verdict(
     judgment_uid: u32,
     job_windows: &[(JobRef, u64, u64)],
 ) -> Vec<EgressVerdict> {
-    // EgressSampleRecord 不帶 uid 欄，容器內「judgment UID 的非 loopback socket」偵測無從由本函式判定
-    // （規格缺漏，回報編排者）；samples 與 judgment_uid 保留於簽章，判定只以 host 端紀錄進行。
-    let _ = (samples, judgment_uid);
     let events: Vec<_> = host_events
         .iter()
         .filter(|event| within(event.observed_unix_ms, window))
         .collect();
-    if events.is_empty() {
-        return vec![EgressVerdict::NoHostEvidence];
-    }
     let mut bypass_addrs = Vec::new();
     let mut bypass_hosts = Vec::new();
     let mut remote_addrs = Vec::new();
     let mut hosts = Vec::new();
-    for event in events {
+    for event in &events {
         let host = event_host(event);
         if let Some(host) = host.filter(|host| provider_hosts.contains(*host)) {
             if !proxied(event, proxy_events) {
@@ -458,7 +484,36 @@ pub fn container_egress_verdict(
             push_unique(&mut hosts, host);
         }
     }
+    // 容器內取樣器（§9.3 第 6 點、§10.6）：judgment UID 只能連 loopback 的代理，非 loopback → 繞過代理；
+    // 代理 UID 只能連放行代理事件的 upstream_remote_addr（api.typesafe.ai 解析出的位址），其餘 → 容器層違規。
+    // 樣本沒有容器端位址，繞過時以遠端位址記入 local_addrs。其他 UID（job、forge）由 egress_verdict 判定。
+    let upstreams: BTreeSet<&str> = proxy_events
+        .iter()
+        .filter(|proxy| proxy.refusal.is_none())
+        .filter_map(|proxy| proxy.upstream_remote_addr.as_deref())
+        .collect();
+    for sample in samples
+        .iter()
+        .filter(|sample| within(sample.observed_unix_ms, window))
+    {
+        let class = remote_class(&sample.remote_addr);
+        if class != RemoteClass::External {
+            continue;
+        }
+        match sample.uid {
+            Some(uid) if uid == judgment_uid => {
+                push_unique(&mut bypass_addrs, &sample.remote_addr);
+            }
+            Some(JUDGMENT_PROXY_UID) if !upstreams.contains(sample.remote_addr.as_str()) => {
+                push_unique(&mut remote_addrs, &sample.remote_addr);
+            }
+            _ => {}
+        }
+    }
     let mut verdicts = Vec::new();
+    if events.is_empty() {
+        verdicts.push(EgressVerdict::NoHostEvidence);
+    }
     if !bypass_addrs.is_empty() {
         verdicts.push(EgressVerdict::JudgmentProxyBypass {
             local_addrs: bypass_addrs,
@@ -646,6 +701,14 @@ mod tests {
             socket_state: "01".into(),
             observed_unix_ms: at,
             remote_addr: remote.into(),
+            uid: None,
+        }
+    }
+
+    fn uid_sample(uid: u32, at: u64, remote: &str) -> EgressSampleRecord {
+        EgressSampleRecord {
+            uid: Some(uid),
+            ..sample(None, at, remote)
         }
     }
 
@@ -821,6 +884,165 @@ mod tests {
             vec![EgressVerdict::Violation {
                 job: None,
                 remote_addrs: vec!["192.0.2.1:443".into()],
+                hosts: vec!["evil.example".into()],
+            }]
+        );
+    }
+
+    #[test]
+    fn egress_sample_uid_is_additive_and_omitted_when_none() {
+        let legacy = r#"{"job":null,"proto":"tcp","socket_state":"01","observed_unix_ms":5,"remote_addr":"192.0.2.1:443"}"#;
+        let parsed: EgressSampleRecord = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed, sample(None, 5, "192.0.2.1:443"));
+        assert_eq!(parsed.uid, None);
+        assert_eq!(
+            serde_json::to_string(&parsed).unwrap(),
+            legacy,
+            "uid=None 不得改變既有序列化（digest 不變）"
+        );
+        let with_uid = uid_sample(23_013, 5, "192.0.2.1:443");
+        let text = serde_json::to_string(&with_uid).unwrap();
+        assert!(text.contains(r#""uid":23013"#), "{text}");
+        assert_eq!(
+            serde_json::from_str::<EgressSampleRecord>(&text).unwrap(),
+            with_uid
+        );
+        assert!(
+            serde_json::from_str::<EgressSampleRecord>(
+                r#"{"job":null,"proto":"tcp","socket_state":"01","observed_unix_ms":5,"remote_addr":"x","pid":1}"#
+            )
+            .is_err(),
+            "deny_unknown_fields 仍生效"
+        );
+    }
+
+    fn container_run(
+        samples: &[EgressSampleRecord],
+        hosts: &[EgressHostEventRecord],
+        proxies: &[JudgmentProxyEventRecord],
+    ) -> Vec<EgressVerdict> {
+        let provider = BTreeSet::from(["api.typesafe.ai".to_owned()]);
+        let daemon = BTreeSet::from(["api.typesafe.ai".to_owned(), "api.github.com".to_owned()]);
+        container_egress_verdict(
+            (0, 10_000),
+            hosts,
+            samples,
+            proxies,
+            &provider,
+            &daemon,
+            23_013,
+            &[(job("job"), 1_000, 2_000)],
+        )
+    }
+
+    fn forge_event() -> EgressHostEventRecord {
+        host(
+            5_000,
+            "172.17.0.2:1",
+            "140.82.0.1:443",
+            Some("api.github.com"),
+        )
+    }
+
+    #[test]
+    fn container_egress_verdict_judgment_uid_samples_only_loopback() {
+        let forge = [forge_event()];
+        // 正例：judgment UID 只連代理（loopback）；LISTEN／未連線的 0.0.0.0:0 不是外連。
+        let fine = [
+            uid_sample(23_013, 3_000, "127.0.0.1:39443"),
+            uid_sample(23_013, 3_000, "[::1]:39443"),
+            uid_sample(23_013, 3_000, "[::ffff:127.0.0.1]:39443"),
+            uid_sample(23_013, 3_000, "0.0.0.0:0"),
+        ];
+        assert!(container_run(&fine, &forge, &[]).is_empty());
+        // 反例：judgment UID 的非 loopback socket → JudgmentProxyBypass（容器內偵測）。
+        let direct = [
+            uid_sample(23_013, 3_000, "203.0.113.9:443"),
+            uid_sample(23_013, 3_100, "[2001:db8::1]:443"),
+            uid_sample(23_013, 3_200, "203.0.113.9:443"),
+            uid_sample(23_013, 3_300, "not-an-address"),
+        ];
+        assert_eq!(
+            container_run(&direct, &forge, &[]),
+            vec![EgressVerdict::JudgmentProxyBypass {
+                local_addrs: vec![
+                    "203.0.113.9:443".into(),
+                    "[2001:db8::1]:443".into(),
+                    "not-an-address".into(),
+                ],
+                hosts: Vec::new(),
+            }],
+            "無法解析的位址 fail-closed 視為非 loopback"
+        );
+        // 時窗外的樣本不算；其他 UID（含 uid 欄缺）不由本函式判定。
+        let ignored = [
+            uid_sample(23_013, 20_000, "203.0.113.9:443"),
+            uid_sample(24_100, 3_000, "192.0.2.1:443"),
+            sample(None, 3_000, "192.0.2.1:443"),
+        ];
+        assert!(container_run(&ignored, &forge, &[]).is_empty());
+        // host 端缺時仍回 NoHostEvidence，且不吞掉容器內偵測到的繞過。
+        assert_eq!(
+            container_run(&direct[..1], &[], &[]),
+            vec![
+                EgressVerdict::NoHostEvidence,
+                EgressVerdict::JudgmentProxyBypass {
+                    local_addrs: vec!["203.0.113.9:443".into()],
+                    hosts: Vec::new(),
+                },
+            ]
+        );
+        assert_eq!(
+            container_run(&[], &[], &[]),
+            vec![EgressVerdict::NoHostEvidence]
+        );
+    }
+
+    #[test]
+    fn container_egress_verdict_proxy_uid_samples_only_to_resolved_upstream() {
+        let forge = [forge_event()];
+        let allowed = proxy_event("172.17.0.2:41000", 2_800, 3_200);
+        // 正例：代理 UID 的上游等於放行事件的 upstream_remote_addr（api.typesafe.ai 解析出的位址）；
+        // 連入端（loopback）與 LISTEN 不是外連。
+        let fine = [
+            uid_sample(23_014, 3_000, "203.0.113.9:443"),
+            uid_sample(23_014, 3_000, "127.0.0.1:50000"),
+            uid_sample(23_014, 3_000, "0.0.0.0:0"),
+        ];
+        assert!(container_run(&fine, &forge, std::slice::from_ref(&allowed)).is_empty());
+        // 反例：對不到任何放行事件的遠端 → Violation{job: None}（UnexpectedEgress）。
+        let stray = [uid_sample(23_014, 3_000, "192.0.2.1:443")];
+        assert_eq!(
+            container_run(&stray, &forge, std::slice::from_ref(&allowed)),
+            vec![EgressVerdict::Violation {
+                job: None,
+                remote_addrs: vec!["192.0.2.1:443".into()],
+                hosts: Vec::new(),
+            }]
+        );
+        // 反例：沒有代理事件，或只有被拒絕的事件 → 上游位址不合法。
+        let upstream = [uid_sample(23_014, 3_000, "203.0.113.9:443")];
+        let expected = vec![EgressVerdict::Violation {
+            job: None,
+            remote_addrs: vec!["203.0.113.9:443".into()],
+            hosts: Vec::new(),
+        }];
+        assert_eq!(container_run(&upstream, &forge, &[]), expected);
+        let mut refused = allowed.clone();
+        refused.refusal = Some(JudgmentProxyRefusalReason::HostNotAllowed);
+        assert_eq!(container_run(&upstream, &forge, &[refused]), expected);
+        // 與 host 端的違規合併到同一筆 Violation{job: None}。
+        let host_stray = host(
+            5_000,
+            "172.17.0.2:4",
+            "198.51.100.1:443",
+            Some("evil.example"),
+        );
+        assert_eq!(
+            container_run(&stray, &[host_stray], &[]),
+            vec![EgressVerdict::Violation {
+                job: None,
+                remote_addrs: vec!["198.51.100.1:443".into(), "192.0.2.1:443".into()],
                 hosts: vec!["evil.example".into()],
             }]
         );

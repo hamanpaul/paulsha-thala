@@ -1196,12 +1196,547 @@ fn m4_release_promotion_transition_matrix_matches_contract() {
     }
 }
 
+/// M5（0006）的 62 個 UPDATE／DELETE 守護觸發器：(trigger, 表, 是否 UPDATE, RAISE 訊息)。
+/// 每個案例都會實際插入一列、再實際 UPDATE／DELETE，並斷言錯誤訊息逐字等於該觸發器的 RAISE 文字。
+const M5_CASES: &[(&str, &str, bool, &str)] = &[
+    (
+        "measurement_freezes_immutable",
+        "measurement_freezes",
+        true,
+        "M5: 凍結列只允許 active 1→0 一次",
+    ),
+    (
+        "measurement_freezes_no_delete",
+        "measurement_freezes",
+        false,
+        "M5: 凍結列 append-only",
+    ),
+    (
+        "measurement_lanes_immutable",
+        "measurement_lanes",
+        true,
+        "M5: lane 只允許 closed_unix 寫入一次",
+    ),
+    (
+        "measurement_lanes_no_delete",
+        "measurement_lanes",
+        false,
+        "M5: lane append-only",
+    ),
+    (
+        "claim_clock_immutable",
+        "claim_clock",
+        true,
+        "M5: 提交時間不可改寫",
+    ),
+    (
+        "claim_clock_no_delete",
+        "claim_clock",
+        false,
+        "M5: 提交時間 append-only",
+    ),
+    (
+        "claim_lanes_immutable",
+        "claim_lanes",
+        true,
+        "M5: claim lane 不可改寫",
+    ),
+    (
+        "claim_lanes_no_delete",
+        "claim_lanes",
+        false,
+        "M5: claim lane append-only",
+    ),
+    (
+        "cohort_issue_events_immutable",
+        "cohort_issue_events",
+        true,
+        "M5: issue 事件不可改寫",
+    ),
+    (
+        "cohort_issue_events_no_delete",
+        "cohort_issue_events",
+        false,
+        "M5: issue 事件 append-only",
+    ),
+    (
+        "claim_spec_inputs_immutable",
+        "claim_spec_inputs",
+        true,
+        "M5: spec 輸入不可改寫",
+    ),
+    (
+        "claim_spec_inputs_no_delete",
+        "claim_spec_inputs",
+        false,
+        "M5: spec 輸入 append-only",
+    ),
+    (
+        "job_result_clock_immutable",
+        "job_result_clock",
+        true,
+        "M5: job 終態時間不可改寫",
+    ),
+    (
+        "job_result_clock_no_delete",
+        "job_result_clock",
+        false,
+        "M5: job 終態時間 append-only",
+    ),
+    (
+        "decision_clock_immutable",
+        "decision_clock",
+        true,
+        "M5: decision 時間不可改寫",
+    ),
+    (
+        "decision_clock_no_delete",
+        "decision_clock",
+        false,
+        "M5: decision 時間 append-only",
+    ),
+    (
+        "approval_waits_immutable",
+        "approval_waits",
+        true,
+        "M5: 等待紀錄不可改寫",
+    ),
+    (
+        "approval_waits_no_delete",
+        "approval_waits",
+        false,
+        "M5: 等待紀錄 append-only",
+    ),
+    (
+        "suspension_spans_end_once",
+        "suspension_spans",
+        true,
+        "M5: 暫停時段只允許結束一次",
+    ),
+    (
+        "suspension_spans_no_delete",
+        "suspension_spans",
+        false,
+        "M5: 暫停時段 append-only",
+    ),
+    (
+        "interventions_immutable",
+        "interventions",
+        true,
+        "M5: 介入紀錄不可改寫",
+    ),
+    (
+        "interventions_no_delete",
+        "interventions",
+        false,
+        "M5: 介入紀錄 append-only",
+    ),
+    (
+        "intervention_follow_ups_immutable",
+        "intervention_follow_ups",
+        true,
+        "M5: follow-up 不可改寫",
+    ),
+    (
+        "intervention_follow_ups_no_delete",
+        "intervention_follow_ups",
+        false,
+        "M5: follow-up append-only",
+    ),
+    (
+        "follow_up_issue_checks_immutable",
+        "follow_up_issue_checks",
+        true,
+        "M5: issue 讀回快照不可改寫",
+    ),
+    (
+        "follow_up_issue_checks_no_delete",
+        "follow_up_issue_checks",
+        false,
+        "M5: issue 讀回快照 append-only",
+    ),
+    (
+        "intervention_retractions_immutable",
+        "intervention_retractions",
+        true,
+        "M5: 沖銷紀錄不可改寫",
+    ),
+    (
+        "intervention_retractions_no_delete",
+        "intervention_retractions",
+        false,
+        "M5: 沖銷紀錄 append-only",
+    ),
+    (
+        "mutation_audit_immutable",
+        "mutation_audit",
+        true,
+        "M5: mutation audit 不可改寫",
+    ),
+    (
+        "mutation_audit_rollups_immutable",
+        "mutation_audit_rollups",
+        true,
+        "M5: rollup 不可改寫",
+    ),
+    (
+        "mutation_audit_rollups_no_delete",
+        "mutation_audit_rollups",
+        false,
+        "M5: rollup append-only",
+    ),
+    (
+        "mutation_audit_delete_rolled_up_only",
+        "mutation_audit",
+        false,
+        "M5: mutation audit 只能刪除已彙總的成對範圍",
+    ),
+    (
+        "mutation_audit_retractions_immutable",
+        "mutation_audit_retractions",
+        true,
+        "M5: 稽核沖銷不可改寫",
+    ),
+    (
+        "mutation_audit_retractions_no_delete",
+        "mutation_audit_retractions",
+        false,
+        "M5: 稽核沖銷 append-only",
+    ),
+    (
+        "worktree_digests_immutable",
+        "worktree_digests",
+        true,
+        "M5: worktree 摘要不可改寫",
+    ),
+    (
+        "worktree_digests_no_delete",
+        "worktree_digests",
+        false,
+        "M5: worktree 摘要 append-only",
+    ),
+    (
+        "ops_chain_receipts_immutable",
+        "ops_chain_receipts",
+        true,
+        "M5: ops 簽收不可改寫",
+    ),
+    (
+        "ops_chain_receipts_no_delete",
+        "ops_chain_receipts",
+        false,
+        "M5: ops 簽收 append-only",
+    ),
+    (
+        "isolation_probes_immutable",
+        "isolation_probes",
+        true,
+        "M5: 探針紀錄不可改寫",
+    ),
+    (
+        "isolation_probes_no_delete",
+        "isolation_probes",
+        false,
+        "M5: 探針紀錄 append-only",
+    ),
+    (
+        "egress_samples_immutable",
+        "egress_samples",
+        true,
+        "M5: 外連樣本不可改寫",
+    ),
+    (
+        "egress_samples_no_delete",
+        "egress_samples",
+        false,
+        "M5: 外連樣本 append-only",
+    ),
+    (
+        "provider_throttle_events_immutable",
+        "provider_throttle_events",
+        true,
+        "M5: 限流事件不可改寫",
+    ),
+    (
+        "provider_throttle_events_no_delete",
+        "provider_throttle_events",
+        false,
+        "M5: 限流事件 append-only",
+    ),
+    (
+        "envelope_observations_immutable",
+        "envelope_observations",
+        true,
+        "M5: 包絡觀測不可改寫",
+    ),
+    (
+        "envelope_observations_no_delete",
+        "envelope_observations",
+        false,
+        "M5: 包絡觀測 append-only",
+    ),
+    (
+        "capability_tier_sets_immutable",
+        "capability_tier_sets",
+        true,
+        "M5: tier 表紀錄不可改寫",
+    ),
+    (
+        "capability_tier_sets_no_delete",
+        "capability_tier_sets",
+        false,
+        "M5: tier 表紀錄 append-only",
+    ),
+    (
+        "judgment_shadow_inputs_immutable",
+        "judgment_shadow_inputs",
+        true,
+        "M5: shadow 輸入不可改寫",
+    ),
+    (
+        "judgment_shadow_inputs_no_delete",
+        "judgment_shadow_inputs",
+        false,
+        "M5: shadow 輸入 append-only",
+    ),
+    (
+        "judgment_proxy_events_immutable",
+        "judgment_proxy_events",
+        true,
+        "M5: 代理事件不可改寫",
+    ),
+    (
+        "judgment_proxy_events_no_delete",
+        "judgment_proxy_events",
+        false,
+        "M5: 代理事件 append-only",
+    ),
+    (
+        "judgment_provider_calls_immutable",
+        "judgment_provider_calls",
+        true,
+        "M5: provider 呼叫紀錄不可改寫",
+    ),
+    (
+        "judgment_provider_calls_no_delete",
+        "judgment_provider_calls",
+        false,
+        "M5: provider 呼叫紀錄 append-only",
+    ),
+    (
+        "judgment_shadow_results_immutable",
+        "judgment_shadow_results",
+        true,
+        "M5: shadow 結果不可改寫",
+    ),
+    (
+        "judgment_shadow_results_no_delete",
+        "judgment_shadow_results",
+        false,
+        "M5: shadow 結果 append-only",
+    ),
+    (
+        "budget_holds_immutable",
+        "budget_holds",
+        true,
+        "M5: hold 紀錄不可改寫",
+    ),
+    (
+        "budget_holds_no_delete",
+        "budget_holds",
+        false,
+        "M5: hold 紀錄 append-only",
+    ),
+    (
+        "child_claim_spawns_immutable",
+        "child_claim_spawns",
+        true,
+        "M5: 子 claim spawn 紀錄不可改寫",
+    ),
+    (
+        "child_claim_spawns_no_delete",
+        "child_claim_spawns",
+        false,
+        "M5: 子 claim spawn 紀錄 append-only",
+    ),
+    (
+        "review_quality_immutable",
+        "review_quality",
+        true,
+        "M5: quality 紀錄不可改寫",
+    ),
+    (
+        "review_quality_no_delete",
+        "review_quality",
+        false,
+        "M5: quality 紀錄 append-only",
+    ),
+];
+
+/// 對 M5 表插入一列「通用填值」列：關閉 CHECK／FK 只為了能建出一列來測 UPDATE／DELETE 守護；
+/// 該表的 BEFORE INSERT 守護觸發器（INSERT_GUARD）在測試連線上先移除——它們各自有拒絕反例。
+/// 回傳一個可用於 `SET col = col` 的欄位名。
+fn insert_generic_row(conn: &rusqlite::Connection, table: &str) -> String {
+    conn.execute_batch("PRAGMA foreign_keys = OFF; PRAGMA ignore_check_constraints = ON;")
+        .unwrap();
+    let guards: Vec<String> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ?1
+                   AND upper(sql) LIKE '%BEFORE INSERT%'",
+            )
+            .unwrap();
+        let rows: Vec<String> = stmt
+            .query_map([table], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        rows
+    };
+    for guard in guards {
+        conn.execute_batch(&format!("DROP TRIGGER {guard};"))
+            .unwrap();
+    }
+    let mut columns: Vec<(String, String, bool, bool, bool)> = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(&format!("PRAGMA table_info({table})"))
+            .unwrap();
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)? != 0,
+                    r.get::<_, Option<String>>(4)?.is_some(),
+                    r.get::<_, i64>(5)? != 0,
+                ))
+            })
+            .unwrap();
+        for row in rows {
+            columns.push(row.unwrap());
+        }
+    }
+    let first = columns[0].0.clone();
+    let pk_count = columns.iter().filter(|c| c.4).count();
+    let mut names = Vec::new();
+    let mut values = Vec::new();
+    for (name, ty, not_null, has_default, pk) in &columns {
+        let integer_pk = *pk && pk_count == 1 && ty.eq_ignore_ascii_case("INTEGER");
+        if integer_pk || (!*not_null && !*pk) || (*has_default && !*pk) {
+            continue;
+        }
+        names.push(name.clone());
+        values.push(match ty.to_ascii_uppercase().as_str() {
+            "INTEGER" => "1",
+            "REAL" => "1.0",
+            "BLOB" => "x'00'",
+            _ => "'x'",
+        });
+    }
+    conn.execute_batch(&format!(
+        "INSERT INTO {table}({}) VALUES ({});",
+        names.join(", "),
+        values.join(", ")
+    ))
+    .unwrap_or_else(|error| panic!("generic insert into {table}: {error}"));
+    first
+}
+
+#[test]
+fn m5_immutable_triggers_each_fire_on_real_update_or_delete() {
+    for (trigger, table, is_update, needle) in M5_CASES {
+        let conn = seeded();
+        let column = insert_generic_row(&conn, table);
+        let action = if *is_update {
+            format!("UPDATE {table} SET {column} = {column};")
+        } else {
+            format!("DELETE FROM {table};")
+        };
+        let error = conn
+            .execute_batch(&action)
+            .expect_err(&format!("{trigger}: {action} must be rejected"));
+        assert_constraint(&error, needle);
+        // 觸發器確實存在於資料庫中（不是別的觸發器擋下同一句話）。
+        let exists: bool = conn
+            .query_row(
+                "SELECT count(*) = 1 FROM sqlite_master WHERE type = 'trigger' AND name = ?1 AND tbl_name = ?2",
+                [trigger, table],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(exists, "{trigger} missing on {table}");
+    }
+}
+
+#[test]
+fn m5_conditional_triggers_allow_only_their_single_legal_write() {
+    // measurement_freezes：只允許 active 1→0 一次，其餘欄位不可動。
+    let conn = seeded();
+    insert_generic_row(&conn, "measurement_freezes");
+    let error = conn
+        .execute_batch("UPDATE measurement_freezes SET target_repo = 'org/other';")
+        .unwrap_err();
+    assert_constraint(&error, "M5: 凍結列只允許 active 1→0 一次");
+    let error = conn
+        .execute_batch("UPDATE measurement_freezes SET active = 0, rc_build_id = 'changed';")
+        .unwrap_err();
+    assert_constraint(&error, "M5: 凍結列只允許 active 1→0 一次");
+    conn.execute_batch("UPDATE measurement_freezes SET active = 0;")
+        .unwrap();
+    let error = conn
+        .execute_batch("UPDATE measurement_freezes SET active = 0;")
+        .unwrap_err();
+    assert_constraint(&error, "M5: 凍結列只允許 active 1→0 一次");
+
+    // measurement_lanes：只允許 closed_unix 寫入一次，其餘欄位（reason、signoff…）不可動。
+    let conn = seeded();
+    insert_generic_row(&conn, "measurement_lanes");
+    for sql in [
+        "UPDATE measurement_lanes SET reason = 'changed';",
+        "UPDATE measurement_lanes SET closed_unix = 9, reason = 'changed';",
+        "UPDATE measurement_lanes SET closed_unix = 9, signoff = 'changed';",
+        "UPDATE measurement_lanes SET closed_unix = 9, kind = 'changed';",
+        "UPDATE measurement_lanes SET closed_unix = 9, opened_unix = 99;",
+    ] {
+        let error = conn.execute_batch(sql).unwrap_err();
+        assert_constraint(&error, "M5: lane 只允許 closed_unix 寫入一次");
+    }
+    conn.execute_batch("UPDATE measurement_lanes SET closed_unix = 9;")
+        .unwrap();
+    let error = conn
+        .execute_batch("UPDATE measurement_lanes SET closed_unix = 10;")
+        .unwrap_err();
+    assert_constraint(&error, "M5: lane 只允許 closed_unix 寫入一次");
+
+    // suspension_spans：只允許 ended_unix 寫入一次。
+    let conn = seeded();
+    insert_generic_row(&conn, "suspension_spans");
+    for sql in [
+        "UPDATE suspension_spans SET cause = 'changed';",
+        "UPDATE suspension_spans SET ended_unix = 9, cause = 'changed';",
+        "UPDATE suspension_spans SET ended_unix = 9, start_reason = 'changed';",
+        "UPDATE suspension_spans SET ended_unix = 9, started_unix = 99;",
+        "UPDATE suspension_spans SET ended_unix = NULL;",
+    ] {
+        let error = conn.execute_batch(sql).unwrap_err();
+        assert_constraint(&error, "M5: 暫停時段只允許結束一次");
+    }
+    conn.execute_batch("UPDATE suspension_spans SET ended_unix = 9;")
+        .unwrap();
+    let error = conn
+        .execute_batch("UPDATE suspension_spans SET ended_unix = 10;")
+        .unwrap_err();
+    assert_constraint(&error, "M5: 暫停時段只允許結束一次");
+}
+
 #[test]
 fn cases_cover_every_update_or_delete_trigger_exactly_once() {
     let mut seen: Vec<&str> = CASES
         .iter()
         .chain(M4_CASES)
         .map(|case| case.trigger)
+        .chain(M5_CASES.iter().map(|case| case.0))
         .collect();
     seen.sort_unstable();
     let before = seen.len();
@@ -1212,15 +1747,11 @@ fn cases_cover_every_update_or_delete_trigger_exactly_once() {
         .iter()
         .chain(M4_CASES)
         .map(|case| case.trigger)
+        .chain(M5_CASES.iter().map(|case| case.0))
         .collect();
-    // M5（0006）的守護觸發器由 tests/migration_m5.rs（F-MIG8 與各 fixture）逐一覆蓋。
-    let m5_sql = include_str!("../migrations/0006_m5.sql");
-    let expected: BTreeSet<&str> = IMMUTABLE_TRIGGERS
-        .iter()
-        .copied()
-        .filter(|name| !m5_sql.contains(&format!("CREATE TRIGGER {name} ")))
-        .collect();
+    let expected: BTreeSet<&str> = IMMUTABLE_TRIGGERS.iter().copied().collect();
     assert_eq!(covered, expected);
+    assert_eq!(M5_CASES.len(), 62);
 }
 
 #[test]

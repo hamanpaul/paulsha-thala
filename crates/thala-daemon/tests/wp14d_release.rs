@@ -392,3 +392,144 @@ fn s17c_9_trial_hot_release_needing_migration_refused() {
         requests_before
     );
 }
+
+const FREEZE_SQL: &str = "INSERT INTO measurement_freezes(freeze_digest, rc_build_id, taxonomy_revision, price_table_digest, target_repo,
+        trial_branch, inject_branch, base_commit, content_json, installed_unix, installed_seq)
+     VALUES ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'rc1', 'm5-tax-1',
+        'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'org/repo', 'm5-trial', 'm5-inject',
+        'cccccccccccccccccccccccccccccccccccccccc', '{}', 1, 1)";
+
+fn enqueue_promote(c: &rusqlite::Connection, m: &ReleaseManifestRecord) {
+    thala_store::write::insert_release_request(
+        c,
+        &ReleaseRequestRecord {
+            kind: ReleaseRequestKind::Promote,
+            release: Some(m.release.clone()),
+            source_path: None,
+            expect_source_tree: None,
+            approved_sha256: Some(m.binary_sha256),
+            origin: "fixture-operator".into(),
+            requested_seq: thala_domain::ids::Seq(0),
+        },
+        1,
+    )
+    .unwrap();
+}
+
+fn user_version(c: &rusqlite::Connection) -> u32 {
+    c.pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap()
+}
+
+#[test]
+fn s17c_9_daemon_process_requests_refuses_migration_under_freeze_without_stale_promotion() {
+    let f = Fixture::new();
+    let a = f.install("healthy5");
+    std::os::unix::fs::symlink(
+        format!("build-{}", a.release.0),
+        Path::new(&f.config.paths.release_root).join("current"),
+    )
+    .unwrap();
+    let b = f.install("healthy7");
+    let c = thala_store::connection::open_path(Path::new(&f.config.paths.state_db)).unwrap();
+    c.execute_batch(FREEZE_SQL).unwrap();
+    let db_version = user_version(&c);
+    // 繞過 CLI 同步檢查，直接入佇列：daemon 端必須自己 fail-closed。
+    enqueue_promote(&c, &b);
+    release::process_requests(&c, &f.config).unwrap();
+    let promotions = thala_store::facts::load_release_promotions(&c).unwrap();
+    assert!(
+        promotions.iter().all(|p| matches!(
+            p.state,
+            PromotionStateKind::Healthy
+                | PromotionStateKind::RolledBack
+                | PromotionStateKind::Refused
+        )),
+        "拒絕路徑不得留下非終態 promotion: {promotions:?}"
+    );
+    assert!(
+        thala_store::facts::load_release_requests(&c, true)
+            .unwrap()
+            .is_empty(),
+        "請求必須已處理（refused），不得卡住佇列"
+    );
+    assert_eq!(user_version(&c), db_version, "不得執行 migration");
+    // 後續請求不被卡住：同一個 daemon 繼續處理下一筆。
+    enqueue_promote(&c, &a);
+    release::process_requests(&c, &f.config).unwrap();
+    assert!(
+        thala_store::facts::load_release_requests(&c, true)
+            .unwrap()
+            .is_empty(),
+        "後續請求應被處理"
+    );
+}
+
+#[test]
+fn s17c_9_daemon_tick_refuses_existing_migration_promotion_under_freeze() {
+    let mut f = Fixture::new();
+    let a = f.install("healthy5");
+    std::os::unix::fs::symlink(
+        format!("build-{}", a.release.0),
+        Path::new(&f.config.paths.release_root).join("current"),
+    )
+    .unwrap();
+    let b = f.install("healthy7");
+    let c = thala_store::connection::open_path(Path::new(&f.config.paths.state_db)).unwrap();
+    // 凍結生效前就已存在的需 migration promotion（Requested）。
+    thala_store::write::insert_release_promotion(
+        &c,
+        &ReleasePromotionRecord {
+            id: PromotionId("promotion-pre-freeze".into()),
+            from: Some(a.release.clone()),
+            to: b.release.clone(),
+            approved_sha256: b.binary_sha256,
+            origin: "fixture-operator".into(),
+            state: PromotionStateKind::Requested,
+            backup: None,
+            backup_sha256: None,
+            reason: None,
+            requested_seq: thala_domain::ids::Seq(0),
+            updated_seq: thala_domain::ids::Seq(0),
+        },
+    )
+    .unwrap();
+    c.execute_batch(FREEZE_SQL).unwrap();
+    let db_version = user_version(&c);
+    let path = f.runtime.root.path().join("daemon.json");
+    fs::write(&path, serde_json::to_vec(&f.config).unwrap()).unwrap();
+    let mut conn = Some(c);
+    let result = release::tick(
+        &f.config,
+        &path,
+        &mut conn,
+        &mut f.child,
+        "same_uid_opt_in",
+        "wp14d-freeze",
+    );
+    assert!(result.is_ok(), "{result:?}");
+    let c = conn.as_ref().unwrap();
+    let promotions = thala_store::facts::load_release_promotions(c).unwrap();
+    assert_eq!(promotions.len(), 1, "{promotions:?}");
+    assert_eq!(
+        promotions[0].state,
+        PromotionStateKind::Refused,
+        "{promotions:?}"
+    );
+    assert_eq!(user_version(c), db_version, "不得執行 migration");
+    assert!(
+        !release::owns_core(c).unwrap(),
+        "拒絕後 release 不得再持有 Core"
+    );
+    // 後續 tick 不再卡在殘留 promotion 上。
+    enqueue_promote(c, &a);
+    let result = release::tick(
+        &f.config,
+        &path,
+        &mut conn,
+        &mut f.child,
+        "same_uid_opt_in",
+        "wp14d-freeze",
+    );
+    assert!(result.is_ok(), "{result:?}");
+}

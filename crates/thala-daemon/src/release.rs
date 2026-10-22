@@ -1176,6 +1176,11 @@ pub fn process_requests(connection: &Connection, config: &DaemonConfig) -> io::R
                 let approved = request
                     .approved_sha256
                     .ok_or_else(|| invalid("promote requires approval"))?;
+                // F-MIG9：凍結有效時，需 migration 的 release 在建立 promotion 之前就拒絕，
+                // 不留任何非終態列（fail-closed）。
+                if trial_freeze_blocks_migration(connection, m.schema_version).map_err(store)? {
+                    return Err(invalid(TRIAL_FREEZE_REFUSED));
+                }
                 let p = create_promotion(
                     connection,
                     config,
@@ -1228,9 +1233,8 @@ pub fn process_requests(connection: &Connection, config: &DaemonConfig) -> io::R
                 if trial_freeze_blocks_migration(connection, actual.schema_version)
                     .map_err(store)?
                 {
-                    return Err(invalid(
-                        "REFUSED: 試跑中（量測凍結有效）不接受需 migration 的 release",
-                    ));
+                    refuse_for_trial_freeze(connection, &p, &actual, runtime_schema(connection)?)?;
+                    return Err(invalid(TRIAL_FREEZE_REFUSED));
                 }
                 Ok(p.id.0)
             }
@@ -1691,6 +1695,10 @@ pub fn tick(
             }
             return Ok(false);
         }
+        if migration && trial_freeze_blocks_migration(c, candidate.schema_version).map_err(store)? {
+            refuse_for_trial_freeze(c, &p, &candidate, facts.db_schema_version)?;
+            return Ok(false);
+        }
         if matches!(verdict, ReleaseCompatVerdict::DrainThenSwitch { .. })
             && (!facts.drain_gate_active
                 || facts.active_jobs > 0
@@ -1990,6 +1998,38 @@ pub fn tick(
     Ok(false)
 }
 
+const TRIAL_FREEZE_REFUSED: &str = "REFUSED: 試跑中（量測凍結有效）不接受需 migration 的 release";
+
+fn runtime_schema(connection: &Connection) -> io::Result<u32> {
+    connection
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .map_err(|e| store(StoreError::from(e)))
+}
+
+/// 把仍為非終態的 promotion 轉入 `Refused`（凍結有效時拒絕需 migration 的 release）。
+fn refuse_for_trial_freeze(
+    connection: &Connection,
+    p: &ReleasePromotionRecord,
+    candidate: &ReleaseManifestRecord,
+    db_schema: u32,
+) -> io::Result<()> {
+    if terminal(p.state) {
+        return Ok(());
+    }
+    advance(
+        connection,
+        p,
+        PromotionEvent::CompatEvaluated(ReleaseCompatVerdict::Refused(vec![
+            ReleaseIncompatReason::MigrationRequired {
+                from: db_schema,
+                to: candidate.schema_version,
+            },
+        ])),
+        None,
+    )?;
+    Ok(())
+}
+
 /// F-MIG9（規格 §4.13 第 4 點、§5.7）：量測凍結有效（試跑中）時，需要 migration 的 release 一律拒絕。
 /// v5 以前的資料庫沒有 `measurement_freezes` 表，也就不可能有凍結。
 pub fn trial_freeze_blocks_migration(
@@ -2194,6 +2234,9 @@ fn migration_guard(
     };
     if user_version != from_schema || running_schema != to_schema {
         return Err(fail(to_schema));
+    }
+    if user_version < to_schema && trial_freeze_blocks_migration(connection, to_schema)? {
+        return Err(StoreError::InvalidData(TRIAL_FREEZE_REFUSED.into()));
     }
     Ok(MigrationDecision::Migrate)
 }
@@ -2882,6 +2925,56 @@ mod tests {
 
         connection.pragma_update(None, "user_version", 7).unwrap();
         assert_needs_migration(migration_guard(&connection, &config, "promo-5", 6), 7, 7);
+        assert_eq!(
+            migration_guard(&connection, &config, "promo-5", 7).unwrap(),
+            MigrationDecision::AlreadyAtTarget
+        );
+    }
+
+    #[test]
+    fn migration_guard_refuses_while_trial_freeze_active() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().to_str().unwrap();
+        let config = fixture_config(root);
+        let connection =
+            thala_store::connection::open_path(Path::new(&config.paths.state_db)).unwrap();
+        release_row(&connection, "from-5", 6);
+        release_row(&connection, "to-6", 7);
+        switched_promotion(
+            &connection,
+            &config,
+            "promo-5",
+            "from-5",
+            "to-6",
+            "backups/promo-5.sqlite",
+        );
+        write::set_dispatch_gate(&connection, DispatchGateReason::Drain, "test", "open", true)
+            .unwrap();
+        write::set_dispatch_gate(
+            &connection,
+            DispatchGateReason::ReleaseSwitch,
+            "test",
+            "open",
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            migration_guard(&connection, &config, "promo-5", 7).unwrap(),
+            MigrationDecision::Migrate
+        );
+        connection
+            .execute_batch(
+                "INSERT INTO measurement_freezes(freeze_digest, rc_build_id, taxonomy_revision, price_table_digest, target_repo,
+                    trial_branch, inject_branch, base_commit, content_json, installed_unix, installed_seq)
+                 VALUES ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'rc1', 'm5-tax-1',
+                    'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'org/repo', 'm5-trial', 'm5-inject',
+                    'cccccccccccccccccccccccccccccccccccccccc', '{}', 1, 1)",
+            )
+            .unwrap();
+        let error = migration_guard(&connection, &config, "promo-5", 7).unwrap_err();
+        assert!(error.to_string().contains("REFUSED"), "{error}");
+        // 已在目標 schema 時不是 migration，不受凍結影響。
+        connection.pragma_update(None, "user_version", 7).unwrap();
         assert_eq!(
             migration_guard(&connection, &config, "promo-5", 7).unwrap(),
             MigrationDecision::AlreadyAtTarget

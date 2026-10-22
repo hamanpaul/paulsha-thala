@@ -1599,3 +1599,112 @@ fn m5_chd2_and_audit_baseline_is_before_first_audit_trigger() {
     let first_audit = M6_SQL.find("_mutation_audit_insert AFTER INSERT").unwrap();
     assert!(baseline < first_audit);
 }
+
+// ---------------------------------------------------------------- INSERT_GUARD 拒絕反例（WP2 r2）
+
+#[test]
+fn m5_guard_follow_up_issue_checks_registered_only() {
+    let conn = common::seeded();
+    freeze(&conn, D64);
+    iv(&conn, "bg1", "break_glass", None, Some(D64));
+    conn.execute_batch(
+        "INSERT INTO forge_refresh_requests(request_id, object_key, reason, requested_seq)
+           VALUES ('rq-12', 'issue:org/repo#12', 'manual', 1),
+                  ('rq-other', 'issue:org/repo#99', 'manual', 2);",
+    )
+    .unwrap();
+    let check = "INSERT INTO follow_up_issue_checks(check_id, repo, issue, request_id, fetch, checked_unix, recorded_seq)
+                 VALUES (?1, ?2, ?3, ?4, 'forge_unavailable', 7, 7)";
+    let needle = "M5: issue 讀回必須對應已登記的 follow-up 與同 key 的 forge 請求";
+    // follow-up 尚未登記：拒絕。
+    let message = rejects_p(&conn, check, params!["c1", "org/repo", "12", "rq-12"]);
+    assert!(message.contains(needle), "{message}");
+    let fu = "INSERT INTO intervention_follow_ups(intervention_id, repo, issue, recorded_unix, recorded_seq) VALUES ('bg1', 'org/repo', '12', 6, 6)";
+    conn.execute_batch(fu).unwrap();
+    // 請求不存在、或 object_key 與 (repo, issue) 不同 key：拒絕。
+    for request in ["rq-missing", "rq-other"] {
+        let message = rejects_p(&conn, check, params!["c2", "org/repo", "12", request]);
+        assert!(message.contains(needle), "{request}: {message}");
+    }
+    // 已登記的 follow-up 與同 key 的請求：接受。
+    conn.execute(check, params!["c3", "org/repo", "12", "rq-12"])
+        .unwrap();
+}
+
+#[test]
+fn m5_guard_intervention_retractions_witness_only() {
+    let conn = common::seeded();
+    iv(&conn, "mr-declared", "break_glass", None, None);
+    let retract = "INSERT INTO intervention_retractions(intervention_id, signoff, reason, recorded_unix, recorded_seq)
+                   VALUES (?1, 'paul', 'x', 8, 8)";
+    let needle = "M5: 只能沖銷 witness 自動寫入的介入列";
+    // 主 agent 自報的介入列、以及不存在的介入列都不可沖銷。
+    for id in ["mr-declared", "ghost"] {
+        let message = rejects_p(&conn, retract, params![id]);
+        assert!(message.contains(needle), "{id}: {message}");
+    }
+    assert_eq!(
+        count(&conn, "SELECT count(*) FROM intervention_retractions"),
+        0
+    );
+}
+
+#[test]
+fn m5_guard_mutation_audit_retractions_counts_match() {
+    let conn = common::seeded();
+    iv(&conn, "mr-declared", "break_glass", None, None);
+    let retract = "INSERT INTO mutation_audit_retractions(table_name, row_id, through_audit_id, observed_count,
+                       attested_count, intervention_id, signoff, reason, recorded_unix, recorded_seq)
+                   VALUES ('claims', 1, ?1, ?2, ?3, ?4, 'paul', 'x', 9, 9)";
+    let needle = "M5: 稽核沖銷必須核對當下計數、晚於前一次沖銷，且綁已沖銷的 mutation 偵測介入列";
+    // 計數與 mutation_audit 現況不符（目前 0 筆）、且介入列不是 witness 偵測列：拒絕。
+    for (observed, attested, intervention) in [
+        (2, 1, "mr-declared"),
+        (1, 0, "mr-declared"),
+        (2, 1, "ghost"),
+    ] {
+        let message = rejects_p(&conn, retract, params![5, observed, attested, intervention]);
+        assert!(message.contains(needle), "{message}");
+    }
+    assert_eq!(
+        count(&conn, "SELECT count(*) FROM mutation_audit_retractions"),
+        0
+    );
+}
+
+#[test]
+fn m5_guard_judgment_provider_calls_proxy_allowed() {
+    let conn = common::seeded();
+    let call = "INSERT INTO judgment_provider_calls(call_id, provider_id, provider_kind, shadow_id, attempt, outcome,
+                    http_status, started_unix_ms, finished_unix_ms, local_addr, proxy_event_id, endpoint_host, model,
+                    cost_micros, cost_estimated, recorded_seq)
+                VALUES ('call-1', 'jev', 'jev', 'shadow-1', 1, 'answer', 200, 10, 11, '127.0.0.1:1', ?1,
+                    'api.typesafe.ai', 'm', 0, 0, 9)";
+    let needle = "M5: provider 呼叫必須綁放行且目標為 JEV 端點的代理事件";
+    // 綁到不存在的代理事件：拒絕。
+    let message = rejects_p(&conn, call, params!["ghost-event"]);
+    assert!(message.contains(needle), "{message}");
+    assert_eq!(
+        count(&conn, "SELECT count(*) FROM judgment_provider_calls"),
+        0
+    );
+}
+
+#[test]
+fn m5_guard_review_quality_reviewer_evidence_only() {
+    let conn = common::seeded();
+    // BASE_SEED 的 ev-1 是 gate 產生的 evidence，不是 reviewer evidence。
+    let quality = "INSERT INTO review_quality(evidence_id, claim_id, stage_id, reviewer_harness, reviewer_model, capture,
+                       missing_reason, prompt_revision, recorded_seq)
+                   VALUES (?1, ?2, 'stage-1', 'codex', 'm', 'missing', 'absent', 'p1', 9)";
+    let needle = "M5: quality 只能綁同 claim 的 reviewer evidence";
+    for (evidence, claim) in [
+        ("ev-1", "claim-1"),
+        ("ev-1", "claim-2"),
+        ("ghost", "claim-1"),
+    ] {
+        let message = rejects_p(&conn, quality, params![evidence, claim]);
+        assert!(message.contains(needle), "{evidence}/{claim}: {message}");
+    }
+    assert_eq!(count(&conn, "SELECT count(*) FROM review_quality"), 0);
+}

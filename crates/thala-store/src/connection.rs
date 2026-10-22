@@ -134,11 +134,18 @@ impl Drop for StoreConnectionReceipt {
     }
 }
 
+/// §13.4「TEMP 稽核觸發器」（規格 §4.13、§13.5 第 12 列）：安裝 mutation attest 觸發器。
+/// WP0 只佔位（不改行為）；實作由 WP3（`m5-store-schema-0006`）交付。
+pub(crate) fn install_mutation_attest(_conn: &Connection) -> Result<(), StoreError> {
+    Ok(())
+}
+
 /// 開啟 in-memory 資料庫，套用連線契約與全部 migration。
 pub fn open_in_memory() -> Result<Connection, StoreError> {
     let mut conn = Connection::open_in_memory()?;
     configure(&conn, false)?;
     migrate(&mut conn)?;
+    install_mutation_attest(&conn)?;
     assert_foreign_keys_enabled(&conn)?;
     Ok(conn)
 }
@@ -187,6 +194,7 @@ pub fn open_checked(
     if want_write {
         let _mode: String =
             connection.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
+        install_mutation_attest(&connection)?;
     } else {
         connection.pragma_update(None, "query_only", "ON")?;
     }
@@ -337,6 +345,7 @@ fn open_migration(
         prelude,
         Some(&guard_and_seed),
     )?;
+    install_mutation_attest(&connection)?;
     assert_foreign_keys_enabled(&connection)?;
     Ok(StoreConnectionReceipt {
         connection: Some(connection),
@@ -400,6 +409,7 @@ pub fn open_path(path: &Path) -> Result<StoreConnectionReceipt, StoreError> {
     test_support_pause_after_open()?;
     configure(&conn, true)?;
     migrate(&mut conn)?;
+    install_mutation_attest(&conn)?;
     assert_foreign_keys_enabled(&conn)?;
     Ok(StoreConnectionReceipt {
         connection: Some(conn),

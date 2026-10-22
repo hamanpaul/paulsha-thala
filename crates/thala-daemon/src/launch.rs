@@ -1163,6 +1163,7 @@ fn launch_one_inner(
     // 租約結果落到 job 環境（WP8）。
     crate::uid_lease::lease_apply(connection, config, &job.r#ref)?;
     crate::cred_grant::materialize(connection, config, &job.r#ref)?;
+    m5_config_probe_hook();
     if config.deployment == crate::config::DeploymentKind::Container {
         if let Some((uid, gid)) = crate::uid_lease::active_lease_identity(connection, &job.r#ref)? {
             launch.uid_gid = Some((uid, gid));
@@ -1447,6 +1448,14 @@ fn reservation_is_open(facts: &ClaimFacts, job: &Job) -> bool {
         .is_some_and(|entry| entry.kind == LedgerKind::Reserve)
 }
 
+// ---- M5 掛點（規格 §13.4；WP0 預留空函式，各包實作本體，不改既有行為）----
+
+/// §13.4「設定檔寫入、探針前置」：cred_grant 授予之後、wrapper 啟動之前（WP10、WP8 實作）。
+fn m5_config_probe_hook() {}
+
+/// §13.4「prompt 段」：build_prompt 檔尾（WP13 實作）。
+fn m5_prompt_section_hook() {}
+
 fn build_prompt(
     facts: &ClaimFacts,
     stage: &Stage,
@@ -1533,6 +1542,7 @@ fn build_prompt(
     prompt.push_str("\n\n# Output\n請將結果寫入 `");
     prompt.push_str(&payload_path.to_string_lossy());
     prompt.push_str("`。\n");
+    m5_prompt_section_hook();
     prompt
 }
 

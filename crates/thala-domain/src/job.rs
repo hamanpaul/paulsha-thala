@@ -915,6 +915,9 @@ pub struct SlotUsage {
     pub reserved_worktrees: u32,
 }
 
+// ---- M5 掛點（規格 §13.4「實際上限」；WP0 預留空函式，WP7 實作）----
+fn m5_actual_limit_hook() {}
+
 pub fn dispatch_capacity_ok(
     usage: &SlotUsage,
     harness: Option<&str>,
@@ -922,6 +925,7 @@ pub fn dispatch_capacity_ok(
     auth: &crate::authorization::Authorization,
     worktree_capacity: u32,
 ) -> bool {
+    m5_actual_limit_hook();
     if usage
         .pending_ready_global
         .saturating_add(usage.launched_global)
@@ -963,6 +967,7 @@ pub fn launch_capacity_ok(
     auth: &crate::authorization::Authorization,
     worktree_capacity: u32,
 ) -> bool {
+    m5_actual_limit_hook();
     if usage.launched_global.saturating_add(1) > auth.max_concurrent_jobs_global {
         return false;
     }

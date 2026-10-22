@@ -6015,6 +6015,17 @@ fn evidence_dispositions(facts: &ClaimFacts, evidence: &Evidence) -> Vec<Finding
     dispositions
 }
 
+// ---- M5 掛點（規格 §13.4；WP0 預留空函式，各包實作本體，不改既有行為）----
+
+/// §13.4「子 claim 推導段」：`AcceptanceProducer::ChildClaim` 分支（WP16 實作）。
+fn m5_child_claim_producers_hook() {}
+
+/// §13.4「tier 過濾」：模型獨立性判定之前（WP12 實作）。
+fn m5_tier_filter_hook() {}
+
+/// §13.4「實際上限」：資源段（WP7 實作）。
+fn m5_actual_limit_hook() {}
+
 fn producers_for_criterion(
     facts: &ClaimFacts,
     reconciled: &Reconciled,
@@ -6032,6 +6043,7 @@ fn producers_for_criterion(
     match mapping {
         AcceptanceProducer::GitSnapshot(_) => Vec::new(),
         AcceptanceProducer::ChildClaim(name) => {
+            m5_child_claim_producers_hook();
             if let Some(child) = facts.children.iter().find(|child| &child.name == name) {
                 if child.closure.is_none() {
                     return vec![Producer::WaitChildren(vec![child.id.clone()])];
@@ -6572,6 +6584,7 @@ fn model_independent(
     stage: &Stage,
     model: &AgentModel,
 ) -> bool {
+    m5_tier_filter_hook();
     model_independent_for_stage(facts, reconciled.current_source.as_ref(), stage, model)
 }
 
@@ -7024,6 +7037,7 @@ fn candidate_depends_on_contract_violation(
 }
 
 fn resource_capacity_wait(facts: &ClaimFacts, model: &AgentModel) -> Option<WaitingCondition> {
+    m5_actual_limit_hook();
     if facts.resources.running_jobs_global >= facts.authorization.max_concurrent_jobs_global {
         return Some(WaitingCondition::AgentCapacity);
     }

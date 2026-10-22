@@ -132,6 +132,8 @@ fn run_loop(
     // A restart drain may be the only barrier for already-Ready jobs. Reconcile it after
     // startup has recorded the current runtime, without waiting for a new ReadyJob.
     crate::gates::reconcile_after_core_ready(&connection)?;
+    m5_judgment_proxy_lifecycle(&config);
+    m5_shadow_worker_lifecycle(&config);
 
     loop {
         if stop_requested(&config.paths.state_dir) {
@@ -140,6 +142,7 @@ fn run_loop(
         // A down-origin drain can become safe to close after a later reconciliation records
         // the final old-runtime exit. Recheck every tick even when there is no ReadyJob.
         crate::gates::reconcile_after_core_ready(&connection)?;
+        m5_hold_checkpoint();
         let started = Instant::now();
         if let Err(error) =
             service_due_discoveries(&connection, &config, &mut discovery_work, unix_now())
@@ -147,6 +150,7 @@ fn run_loop(
             eprintln!("Core discovery scheduling failed: {error}");
         }
         periodic_skill_scan::tick(&connection, &config, unix_now())?;
+        m5_trial_sampler_tick();
         let tick = run_tick(
             &connection,
             &config,
@@ -752,6 +756,7 @@ fn process_claim(
     let view =
         thala_domain::projection::derived_view_for(&effective_step, &facts, &facts.workflow, now);
     thala_store::write::persist_derived_view(connection, &view).map_err(store_error)?;
+    m5_approval_wait_record();
 
     // EnqueueMergeQueue is rendered as Waiting. It still needs admission: otherwise
     // a fresh claim waits forever for a queue entry that no job/Git action will write.
@@ -776,6 +781,7 @@ fn process_claim(
         if stop_requested(&config.paths.state_dir) {
             return Ok(());
         }
+        m5_child_claim_dispatch();
         match action {
             NextAction::ReadyJob(ready) => {
                 if kept_stages.contains(&ready.stage) {
@@ -883,6 +889,29 @@ fn admit_merged_queue(connection: &Connection, facts: &ClaimFacts, git: &GitCli)
         Err(error) => Err(store_error(error)),
     }
 }
+
+// ---- M5 掛點（規格 §13.4；WP0 預留空函式，各包實作本體，不改既有行為）----
+
+/// §13.4「取樣器」：daemon 主迴圈每 tick 單行呼叫（WP8 實作）。
+fn m5_trial_sampler_tick() {}
+
+/// §13.4「hold 檢查點」：每 tick 的 reconcile 段（WP16 實作）。
+fn m5_hold_checkpoint() {}
+
+/// §13.4「代理程序啟停」：daemon 主迴圈啟動處（WP14 實作；provider 未註冊則不啟動）。
+fn m5_judgment_proxy_lifecycle(_config: &DaemonConfig) {}
+
+/// §13.4「shadow worker 啟停」：shadow worker 啟動之前（WP14 實作）。
+fn m5_shadow_worker_lifecycle(_config: &DaemonConfig) {}
+
+/// §13.4「approval wait 寫入」：推導下一步後（WP7 實作）。
+fn m5_approval_wait_record() {}
+
+/// §13.4「CreateChildClaim 分派」：與 GitOperation 同層（WP16 實作；WP1 變體到位後可改為 match arm）。
+fn m5_child_claim_dispatch() {}
+
+/// §13.4「派工後 shadow 呼叫」：CoreDispatchAfterCommit 之後（WP14 實作）。
+fn m5_shadow_after_dispatch() {}
 
 #[cfg(test)]
 fn derive_core_step(
@@ -1567,6 +1596,7 @@ fn dispatch_ready_with_trace(
     .map_err(store_error)?;
     if outcome == thala_store::write::DispatchOutcome::Dispatched {
         crate::crash_point::crash_point(crate::crash_point::CrashPoint::CoreDispatchAfterCommit);
+        m5_shadow_after_dispatch();
     }
     match outcome {
         thala_store::write::DispatchOutcome::Dispatched

@@ -2511,6 +2511,67 @@ mod prompt_contract_tests {
             "{build_prompt_text}"
         );
     }
+
+    // F-RQ3：quality 段只追加在 prompt 文字，不改變 Stage，故 stage_contract_digest 不變。
+    // build_reviewer_quality_record / reviewer_scenario 是 harvest.rs 私有 helper，跨檔取用
+    // 不便；（3）併入 harvest 任務。這裡只驗（1）（2）。
+    #[test]
+    fn r23_quality_prompt_does_not_change_stage_contract_digest() {
+        let facts = ClaimFactsBuilder::new("claim-rq3-digest").build();
+        let stage = facts
+            .plan
+            .as_ref()
+            .expect("fixture plan")
+            .stages
+            .iter()
+            .find(|stage| stage.id.as_ref() == "review")
+            .expect("review stage")
+            .clone();
+
+        let d1 = stage.contract_digest();
+
+        let prompt_a = build_prompt(
+            &facts,
+            &stage,
+            std::path::Path::new("/tmp/job-home/payload.json"),
+            std::path::Path::new("/tmp/job-home-skills/job@1"),
+            &[],
+            true,
+            "rev-a",
+        );
+        let prompt_b = build_prompt(
+            &facts,
+            &stage,
+            std::path::Path::new("/tmp/job-home/payload.json"),
+            std::path::Path::new("/tmp/job-home-skills/job@1"),
+            &[],
+            true,
+            "rev-b",
+        );
+
+        // (1) 兩份 prompt 不相等，且各自含自己的 quality_prompt_revision。
+        assert_ne!(prompt_a, prompt_b);
+        assert!(
+            prompt_a.contains("quality_prompt_revision: rev-a"),
+            "{prompt_a}"
+        );
+        assert!(
+            !prompt_a.contains("quality_prompt_revision: rev-b"),
+            "{prompt_a}"
+        );
+        assert!(
+            prompt_b.contains("quality_prompt_revision: rev-b"),
+            "{prompt_b}"
+        );
+        assert!(
+            !prompt_b.contains("quality_prompt_revision: rev-a"),
+            "{prompt_b}"
+        );
+
+        // (2) 呼叫 build_prompt 前後，stage.contract_digest() 與 d1 相等。
+        // 若 build_prompt 在內部改動 Stage，斷言即失效，故本測試可區分。
+        assert_eq!(stage.contract_digest(), d1);
+    }
 }
 
 #[cfg(test)]

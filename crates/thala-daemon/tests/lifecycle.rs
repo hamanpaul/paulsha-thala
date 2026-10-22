@@ -1389,6 +1389,9 @@ fn c8_b_daemon_sigkill_rediscovers_by_durable_identity() {
 #[test]
 fn c8_b_job_exit_while_daemon_down_is_collected() {
     let (runtime, mut config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    // This fixture drives harvest through stub_core_harvest, just like the other C8-b fixtures.
+    // A real Core can collect terminal.json before that call and make it return AlreadyCollected.
+    let passive = PassiveCore::new(&runtime);
     let release = configure_job_release_gate(&runtime, &config);
     #[cfg(unix)]
     let process_tree = common::launch_recovery::RealBinaryWrapperTree::new(&config);
@@ -1409,8 +1412,15 @@ fn c8_b_job_exit_while_daemon_down_is_collected() {
     let runtime_dir = Path::new(&config.paths.runtime_root)
         .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
     assert!(runtime_dir.join("terminal.json").is_file());
+    let terminal: thala_domain::job::TerminalRecord =
+        thala_daemon::envelope_io::read_json(runtime_dir.join("terminal.json")).unwrap();
+    assert_eq!(terminal.job, job.r#ref);
+    assert_eq!(terminal.exit_code, Some(0));
+    assert!(!terminal.timed_out);
 
-    let mut restarted = RunningDaemon(common::daemon::spawn_daemon(&runtime, &config).unwrap());
+    let mut restarted = RunningDaemon(
+        common::daemon::spawn_daemon_with_env(&runtime, &config, &passive.env()).unwrap(),
+    );
     wait_for_ready(&mut restarted.0, &runtime);
     let exit_deadline = Instant::now() + Duration::from_secs(5);
     let exit_reason = loop {
@@ -1429,17 +1439,29 @@ fn c8_b_job_exit_while_daemon_down_is_collected() {
         thread::sleep(Duration::from_millis(10));
     };
     assert_eq!(exit_reason, "tree_exited");
-    assert!(matches!(
-        common::launch_recovery::stub_core_harvest(&connection, &config, &job).unwrap(),
-        thala_store::write::HarvestOutcome::Collected(_)
-    ));
+    let outcome = common::launch_recovery::stub_core_harvest(&connection, &config, &job).unwrap();
+    assert!(
+        matches!(outcome, thala_store::write::HarvestOutcome::Collected(_)),
+        "manual harvest outcome: {outcome:?}"
+    );
     let rows = thala_store::facts::load_jobs(&connection, &job.claim).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].r#ref, job.r#ref);
+    assert_eq!(rows[0].generation, job.generation);
     assert!(matches!(
         rows[0].state,
         thala_domain::job::JobState::Terminal {
             collected: true,
             ..
         }
+    ));
+    let results = thala_store::facts::load_job_results(&connection, &job.claim).unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].binding.job, job.r#ref);
+    assert_eq!(results[0].terminal_exit, Some(0));
+    assert!(matches!(
+        results[0].outcome,
+        thala_domain::job::JobOutcome::Completed { .. }
     ));
 }
 

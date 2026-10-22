@@ -2460,7 +2460,7 @@ mod prompt_contract_tests {
             std::path::Path::new("/tmp/job-home-skills/job@1"),
             &[],
             true,
-            "m5-review-quality-r1",
+            "m5-quality-1",
         );
 
         // §13.4 共同：「# Quality」段存在、包含版本號與四維度提示、並明訂 quality 不影響 findings / verdict。
@@ -2470,7 +2470,7 @@ mod prompt_contract_tests {
             .and_then(|section| section.split("\n# Output").next())
             .expect("quality section");
         assert!(
-            quality.contains("quality_prompt_revision: m5-review-quality-r1"),
+            quality.contains("quality_prompt_revision: m5-quality-1"),
             "{quality}"
         );
         for dimension in [
@@ -2504,7 +2504,7 @@ mod prompt_contract_tests {
             std::path::Path::new("/tmp/job-home-skills/job@1"),
             &[],
             true,
-            "m5-review-quality-r1",
+            "m5-quality-1",
         );
         assert!(
             !build_prompt_text.contains("# Quality"),

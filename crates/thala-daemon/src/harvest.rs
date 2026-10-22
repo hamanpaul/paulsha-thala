@@ -4673,7 +4673,7 @@ mod tests {
             &launch,
             &result_without_quality,
             &evidence_without_quality,
-            "m5-review-quality-r1",
+            "m5-quality-1",
         )
         .expect("harvest records a review_quality row even without quality");
         assert_eq!(
@@ -4683,7 +4683,7 @@ mod tests {
             }
         );
         assert_eq!(record.builder, None);
-        assert_eq!(record.prompt_revision, "m5-review-quality-r1");
+        assert_eq!(record.prompt_revision, "m5-quality-1");
 
         // 沒有 findings 的 payload 仍產生 Pass evidence；quality 缺漏不讓 harvest 回傳 None。
         let (mut pass_job, mut pass_launch, pass_result) =
@@ -4698,7 +4698,7 @@ mod tests {
             &pass_launch,
             &pass_result,
             &pass_evidence,
-            "m5-review-quality-r1",
+            "m5-quality-1",
         )
         .expect("missing quality does not make harvest omit its quality record");
         assert_eq!(
@@ -4738,7 +4738,7 @@ mod tests {
             &reviewer_launch,
             &result,
             &evidence,
-            "m5-review-quality-r1",
+            "m5-quality-1",
         )
         .expect("completed reviewer evidence records quality");
         assert_eq!(record.builder, Some(builder_model));
@@ -4768,7 +4768,7 @@ mod tests {
                 &reviewer_launch,
                 &result,
                 &evidence,
-                "m5-review-quality-r1",
+                "m5-quality-1",
             )
             .expect("completed reviewer evidence records quality");
             assert_eq!(record.builder, None);
@@ -4788,7 +4788,7 @@ mod tests {
                 &reviewer_launch,
                 &result,
                 &evidence,
-                "m5-review-quality-r1",
+                "m5-quality-1",
             )
             .expect("completed reviewer evidence records quality");
             assert_eq!(record.builder, None);
@@ -4846,7 +4846,7 @@ mod tests {
                 &launch,
                 &result,
                 &evidence,
-                "m5-review-quality-r1",
+                "m5-quality-1",
             )
             .unwrap_or_else(|| panic!("{name}: build_reviewer_quality_record must not fail"));
             match &record.capture {

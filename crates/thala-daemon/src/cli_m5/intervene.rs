@@ -81,6 +81,9 @@ struct FollowUpArgs {
     /// GitHub issue 號（十進位正整數）。
     #[arg(long, value_name = "N")]
     issue: u64,
+    /// 無凍結時必填的 repo；凍結期間取凍結的 source_repo（§4.14、F-INT13）。
+    #[arg(long, value_name = "REPO")]
+    repo: Option<String>,
 }
 
 #[derive(Debug, clap::Args)]

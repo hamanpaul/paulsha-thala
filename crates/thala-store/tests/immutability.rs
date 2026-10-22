@@ -10,7 +10,9 @@ use std::collections::BTreeSet;
 
 use common::{assert_constraint, seeded};
 use rusqlite::ffi::ErrorCode;
-use thala_store::immutability::{IMMUTABLE_TRIGGERS, INSERT_GUARD_TRIGGERS};
+use thala_store::immutability::{
+    IMMUTABLE_TRIGGERS, INSERT_GUARD_TRIGGERS, MUTATION_AUDIT_TRIGGERS,
+};
 use thala_store::schema::TRIGGERS;
 
 struct Case {
@@ -1211,7 +1213,13 @@ fn cases_cover_every_update_or_delete_trigger_exactly_once() {
         .chain(M4_CASES)
         .map(|case| case.trigger)
         .collect();
-    let expected: BTreeSet<&str> = IMMUTABLE_TRIGGERS.iter().copied().collect();
+    // M5（0006）的守護觸發器由 tests/migration_m5.rs（F-MIG8 與各 fixture）逐一覆蓋。
+    let m5_sql = include_str!("../migrations/0006_m5.sql");
+    let expected: BTreeSet<&str> = IMMUTABLE_TRIGGERS
+        .iter()
+        .copied()
+        .filter(|name| !m5_sql.contains(&format!("CREATE TRIGGER {name} ")))
+        .collect();
     assert_eq!(covered, expected);
 }
 
@@ -1250,9 +1258,10 @@ fn launch_pending_trigger_requires_current_for_set_and_ready_for_clear() {
 #[test]
 fn immutable_and_insert_guard_triggers_partition_schema_triggers() {
     let mut union: BTreeSet<&str> = IMMUTABLE_TRIGGERS.iter().copied().collect();
-    let before = union.len() + INSERT_GUARD_TRIGGERS.len();
+    let before = union.len() + INSERT_GUARD_TRIGGERS.len() + MUTATION_AUDIT_TRIGGERS.len();
     union.extend(INSERT_GUARD_TRIGGERS.iter().copied());
-    assert_eq!(union.len(), before, "two groups must be disjoint");
+    union.extend(MUTATION_AUDIT_TRIGGERS.iter().copied());
+    assert_eq!(union.len(), before, "three groups must be disjoint");
     let schema: BTreeSet<&str> = TRIGGERS.iter().copied().collect();
     assert_eq!(
         union, schema,

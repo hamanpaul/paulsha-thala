@@ -640,7 +640,7 @@ pub fn executable_manifest() -> io::Result<ReleaseManifestRecord> {
     let manifest = {
         let mut manifest = manifest;
         if let Some(fixture) = fixture_mode()? {
-            manifest.schema_version = if fixture.ends_with('6') { 6 } else { 5 };
+            manifest.schema_version = if fixture.ends_with('7') { 7 } else { 6 };
             if manifest.source_tree.is_none() {
                 manifest.source_tree = Some(BuildId(Digest([0x55; 32])));
             }
@@ -981,7 +981,7 @@ pub(crate) fn runtime_facts(
         daemon_protocol: DAEMON_PROTOCOL,
         monitor_wire: MONITOR_WIRE,
         daemon_schema_min: 5,
-        daemon_schema_max: if cfg!(feature = "test-support") { 6 } else { 5 },
+        daemon_schema_max: if cfg!(feature = "test-support") { 7 } else { 6 },
         db_schema_version: connection
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .map_err(store)?,
@@ -1224,6 +1224,13 @@ pub fn process_requests(connection: &Connection, config: &DaemonConfig) -> io::R
                     return Err(invalid(format!(
                         "release incompatible: {verdict:?}; 請走 J8 image 升級"
                     )));
+                }
+                if trial_freeze_blocks_migration(connection, actual.schema_version)
+                    .map_err(store)?
+                {
+                    return Err(invalid(
+                        "REFUSED: 試跑中（量測凍結有效）不接受需 migration 的 release",
+                    ));
                 }
                 Ok(p.id.0)
             }
@@ -1983,6 +1990,31 @@ pub fn tick(
     Ok(false)
 }
 
+/// F-MIG9（規格 §4.13 第 4 點、§5.7）：量測凍結有效（試跑中）時，需要 migration 的 release 一律拒絕。
+/// v5 以前的資料庫沒有 `measurement_freezes` 表，也就不可能有凍結。
+pub fn trial_freeze_blocks_migration(
+    connection: &Connection,
+    candidate_schema: u32,
+) -> Result<bool, StoreError> {
+    let db_schema: u32 = connection.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if candidate_schema <= db_schema {
+        return Ok(false);
+    }
+    let has_table: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'measurement_freezes')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_table {
+        return Ok(false);
+    }
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM measurement_freezes WHERE active = 1)",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
 pub fn daemon_schema_range() -> SchemaRangeRecord {
     crate::cli::current_schema_range()
 }
@@ -2184,13 +2216,13 @@ pub fn allow_migration(config: &DaemonConfig, id: &str) -> io::Result<()> {
     let seed = |tx: &rusqlite::Transaction<'_>| {
         migration_guard(tx, config, id, running_schema)?;
         #[cfg(feature = "test-support")]
-        if mode.as_deref() == Some("fail6") {
+        if mode.as_deref() == Some("fail7") {
             return Err(StoreError::InvalidData("fixture migration failure".into()));
         }
         Ok(())
     };
     #[cfg(feature = "test-support")]
-    if running_schema == 6 {
+    if running_schema == 7 {
         thala_store::connection::open_for_fixture_migration_with_prelude(
             database, id, &prelude, &seed,
         )
@@ -2234,13 +2266,13 @@ pub fn write_fixture_release(source: &Path, destination: &Path, fixture: &str) -
             | "healthy5-x"
             | "idle5"
             | "crash5"
-            | "healthy6"
-            | "idle6"
-            | "crash6"
-            | "tickcrash6"
-            | "fail6"
+            | "healthy7"
+            | "idle7"
+            | "crash7"
+            | "tickcrash7"
+            | "fail7"
             | "loop5"
-            | "loop6"
+            | "loop7"
     ) {
         return Err(invalid("unknown release fixture"));
     }
@@ -2660,7 +2692,7 @@ mod tests {
         drop(lock);
         let connection = thala_store::connection::open_read_only(&db)
             .expect("finished restore must release its lock before reopening the DB");
-        assert_eq!(counts(&connection).unwrap().0, 5);
+        assert_eq!(counts(&connection).unwrap().0, 6);
         drop(inherited);
     }
 
@@ -2799,9 +2831,9 @@ mod tests {
         let config = fixture_config(root);
         let connection =
             thala_store::connection::open_path(Path::new(&config.paths.state_db)).unwrap();
-        release_row(&connection, "from-5", 5);
-        release_row(&connection, "to-6", 6);
-        release_row(&connection, "from-4", 4);
+        release_row(&connection, "from-5", 6);
+        release_row(&connection, "to-6", 7);
+        release_row(&connection, "from-4", 5);
         switched_promotion(
             &connection,
             &config,
@@ -2829,29 +2861,29 @@ mod tests {
         )
         .unwrap();
 
-        // Schema 5→6 is already Switched. An old Core whose schema equals the live database
+        // Schema 6→7 is already Switched. An old Core whose schema equals the live database
         // must still be rejected; equality with the running binary is not the target binding.
-        assert_needs_migration(migration_guard(&connection, &config, "promo-5", 5), 5, 6);
+        assert_needs_migration(migration_guard(&connection, &config, "promo-5", 6), 6, 7);
         assert_eq!(
             connection
                 .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                 .unwrap(),
-            5
+            6
         );
         assert_eq!(
-            migration_guard(&connection, &config, "promo-5", 6).unwrap(),
+            migration_guard(&connection, &config, "promo-5", 7).unwrap(),
             MigrationDecision::Migrate
         );
         assert_needs_migration(
-            migration_guard(&connection, &config, "promo-bad-from", 6),
-            5,
+            migration_guard(&connection, &config, "promo-bad-from", 7),
             6,
+            7,
         );
 
-        connection.pragma_update(None, "user_version", 6).unwrap();
-        assert_needs_migration(migration_guard(&connection, &config, "promo-5", 5), 6, 6);
+        connection.pragma_update(None, "user_version", 7).unwrap();
+        assert_needs_migration(migration_guard(&connection, &config, "promo-5", 6), 7, 7);
         assert_eq!(
-            migration_guard(&connection, &config, "promo-5", 6).unwrap(),
+            migration_guard(&connection, &config, "promo-5", 7).unwrap(),
             MigrationDecision::AlreadyAtTarget
         );
     }

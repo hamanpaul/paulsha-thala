@@ -731,7 +731,7 @@ mod tests {
             connection
                 .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                 .unwrap(),
-            5
+            6
         );
         assert_eq!(connection.query_row("SELECT count(*) FROM dispatch_gates WHERE reason='intake_closed' AND closed_seq IS NULL", [], |row| row.get::<_, u32>(0)).unwrap(), 1);
     }
@@ -825,7 +825,7 @@ mod tests {
         let user_version: u32 = receipt
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(user_version, 5);
+        assert_eq!(user_version, 6);
         let gate_count: u32 = receipt
             .query_row(
                 "SELECT count(*) FROM dispatch_gates WHERE reason = 'intake_closed' AND closed_seq IS NULL",

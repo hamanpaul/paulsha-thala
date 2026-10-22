@@ -342,3 +342,53 @@ fn s17c_9_j9_invalid_approval_is_usage_error_even_when_release_is_incompatible()
         .unwrap()
         .is_empty());
 }
+#[test]
+fn s17c_9_trial_hot_release_needing_migration_refused() {
+    let f = Fixture::new();
+    let a = f.install("healthy5");
+    std::os::unix::fs::symlink(
+        format!("build-{}", a.release.0),
+        Path::new(&f.config.paths.release_root).join("current"),
+    )
+    .unwrap();
+    // 需要 migration 的 release（schema 7 > 目前資料庫的 6）。
+    let b = f.install("healthy7");
+    let c = thala_store::connection::open_path(Path::new(&f.config.paths.state_db)).unwrap();
+    let promote = |release: &ReleaseManifestRecord| {
+        f.cli(&[
+            "release",
+            "promote",
+            &release.release.0,
+            "--approve-sha256",
+            &release.binary_sha256.to_string(),
+        ])
+    };
+    // 沒有量測凍結：不擋；凍結有效但目標 schema 不比資料庫新（無 migration）：不擋。
+    assert!(!release::trial_freeze_blocks_migration(&c, b.schema_version).unwrap());
+    // 凍結有效：同一個需 migration 的 release 同步 REFUSED（退出 3），且不新增 release 請求。
+    let requests_before = thala_store::facts::load_release_requests(&c, false)
+        .unwrap()
+        .len();
+    c.execute_batch(
+        "INSERT INTO measurement_freezes(freeze_digest, rc_build_id, taxonomy_revision, price_table_digest, target_repo,
+            trial_branch, inject_branch, base_commit, content_json, installed_unix, installed_seq)
+         VALUES ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'rc1', 'm5-tax-1',
+            'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'org/repo', 'm5-trial', 'm5-inject',
+            'cccccccccccccccccccccccccccccccccccccccc', '{}', 1, 1)",
+    )
+    .unwrap();
+    assert!(release::trial_freeze_blocks_migration(&c, b.schema_version).unwrap());
+    assert!(!release::trial_freeze_blocks_migration(&c, a.schema_version).unwrap());
+    let out = promote(&b);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("REFUSED"),
+        "{out:?}"
+    );
+    assert_eq!(
+        thala_store::facts::load_release_requests(&c, false)
+            .unwrap()
+            .len(),
+        requests_before
+    );
+}

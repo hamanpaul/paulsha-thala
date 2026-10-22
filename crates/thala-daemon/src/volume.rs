@@ -335,7 +335,7 @@ fn verify_discard_authority(
     let version: u32 = foreign
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(store_io)?;
-    if version != 5 {
+    if version != 6 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "foreign volume database schema is not recognized",

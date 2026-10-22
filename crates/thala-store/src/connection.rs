@@ -229,7 +229,7 @@ pub fn open_for_migration_with_prelude(
     open_migration(path, guard, Some(prelude), seed, MIGRATIONS)
 }
 
-/// M4 release-fixture entry: registers schema 6 without changing the schema-5 initialization
+/// M4 release-fixture entry: registers fixture schema 7 on top of the real 0006 without changing the schema-6 initialization
 /// or migration contracts. The caller supplies the full release guard in the same transaction.
 #[cfg(feature = "test-support")]
 pub fn open_for_fixture_migration(

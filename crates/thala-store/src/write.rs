@@ -8277,9 +8277,9 @@ mod release_promotion_backup_tests {
     #[test]
     fn same_schema_switch_does_not_require_backup() {
         let connection = database();
-        release(&connection, "from-5", 5);
-        release(&connection, "to-5", 5);
-        release(&connection, "first-5", 5);
+        release(&connection, "from-5", 6);
+        release(&connection, "to-5", 6);
+        release(&connection, "first-5", 6);
         let promotion = insert_release_promotion(
             &connection,
             &requested("same-schema", Some("from-5"), "to-5"),
@@ -8316,9 +8316,9 @@ mod release_promotion_backup_tests {
     #[test]
     fn migration_switch_without_backup_is_rejected_and_keeps_sequence() {
         let connection = database();
-        release(&connection, "from-5", 5);
-        release(&connection, "to-6", 6);
-        release(&connection, "ahead-6", 6);
+        release(&connection, "from-5", 6);
+        release(&connection, "to-6", 7);
+        release(&connection, "ahead-6", 7);
         let migration = insert_release_promotion(
             &connection,
             &requested("needs-backup", Some("from-5"), "to-6"),
@@ -8374,8 +8374,8 @@ mod release_promotion_backup_tests {
     fn healthy_promotion_preserves_upgrade_drain_but_closes_other_origins() {
         for origin in ["upgrade", "operator", "release", "down", "test"] {
             let connection = database();
-            release(&connection, "from-5", 5);
-            release(&connection, "to-5", 5);
+            release(&connection, "from-5", 6);
+            release(&connection, "to-5", 6);
             let promotion = insert_release_promotion(
                 &connection,
                 &requested("healthy-drain", Some("from-5"), "to-5"),
@@ -8431,8 +8431,8 @@ mod release_promotion_backup_tests {
     #[test]
     fn terminal_gate_close_notifies_once_and_replay_is_idempotent() {
         let connection = database();
-        release(&connection, "from-5", 5);
-        release(&connection, "to-5", 5);
+        release(&connection, "from-5", 6);
+        release(&connection, "to-5", 6);
         let image = "ab".repeat(32);
         let promotion = ReleasePromotionRecord {
             id: PromotionId(format!("image-{image}-once")),

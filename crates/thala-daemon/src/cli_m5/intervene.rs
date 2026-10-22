@@ -1,15 +1,34 @@
 //! M5 CLI 子命令 `intervene`（規格 §4.14、§6.2、§6.4、§6.5、§6.6）。
-//! 本檔只定義 clap 參數樹；各 handler 由後續子任務實作，目前回「尚未實作」（退出碼 2）。
 //!
 //! `--kind`、`--action`、`--as` 以字串接收、由 handler 對凍結 taxonomy 判定：未知值依 §6.2 第 2 點
 //! 必須為 `REFUSED`（退出碼 3），若在 clap 階段解析會變成用法錯誤（退出碼 2）。
 //! `--classify` 的 `--reason` 必填、`--as`／`--signoff` 只能搭配 `--classify`，由 handler 檢查。
+//!
+//! 各 handler 的回傳依 §6.2：`REFUSED`→`CliError::Rejected`（退出 3）、用法錯→`CliError::Input`
+//! （退出 2）、store 寫入錯→`CliError::Store`（退出 4）。動態細節先 `eprintln!`／`stdout` 再回
+//! `Err`，讓 `CliError` 只收 `&'static str`。
 
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::cli::CliError;
 use crate::config::DaemonConfig;
+
+use thala_domain::decision::{decision_for_answer, AnswerRecord, Decision};
+use thala_domain::ids::{ClaimId, DecisionId, NonEmptyString, Seq};
+use thala_domain::intervention::{
+    follow_up_issue_marker, InterventionActionKind, InterventionKind, InterventionRecord,
+    InterventionSourceKind,
+};
+use thala_domain::measurement::TAXONOMY_REVISION;
+use thala_store::connection::{open_checked, StoreConnectionReceipt};
+use thala_store::facts::{load_active_measurement_freeze, load_claim_facts, load_derived_view};
+use thala_store::write::record_intervention;
+
+/// `--occurred` .allowed 窗口：事件不得早於現在減七天（§6.5 第 1 點）。
+const BREAK_GLASS_MAX_AGE_SECS: u64 = 7 * 24 * 60 * 60;
 
 /// `thala intervene` 的參數。
 #[derive(Debug, clap::Args)]
@@ -109,12 +128,229 @@ struct RetractArgs {
     reason: String,
 }
 
-/// 執行 `thala intervene`。WP5 骨架：所有子命令回 `NOT_IMPLEMENTED`（退出碼 2）。
+/// 執行 `thala intervene`。`record` 由 WP5-2 實作；其餘子命令回 `NOT_IMPLEMENTED`（退出碼 2）。
 pub(crate) fn run(
     args: &InterveneArgs,
     config: &DaemonConfig,
     environment: &BTreeMap<String, String>,
 ) -> Result<String, CliError> {
-    let _ = (&args.command, config, environment);
-    Err(CliError::Input(super::NOT_IMPLEMENTED))
+    match &args.command {
+        InterveneCommand::Record(record) => handle_record(record, config, environment),
+        _ => Err(CliError::Input(super::NOT_IMPLEMENTED)),
+    }
+}
+
+/// `thala intervene record`：`ManualRecovery` 唯一 production 寫入點（§6.2、I-IN2）。
+fn handle_record(
+    args: &RecordArgs,
+    config: &DaemonConfig,
+    environment: &BTreeMap<String, String>,
+) -> Result<String, CliError> {
+    let kind = parse_kind(&args.kind)?;
+    let actions = parse_actions(&args.actions)?;
+    let claim = match &args.claim {
+        Some(value) => Some(validate_claim(value)?),
+        None => None,
+    };
+    let detail = NonEmptyString::new(&args.detail).map_err(|_| CliError::Input("detail 不能為空"))?;
+    let now = unix_now();
+
+    // §6.5 第 1 點：break_glass 的 `--occurred` 必填、≤ now、≥ now−7 天；其他種類省略則取 now。
+    let is_break_glass = kind == InterventionKind::BreakGlass;
+    if is_break_glass {
+        let Some(occurred_value) = args.occurred else {
+            eprintln!("break_glass 必須列出實際發生的時刻（--occurred）");
+            return Err(CliError::Rejected("break_glass 必須指定 --occurred"));
+        };
+        validate_occurred(occurred_value, now)?;
+    } else if claim.is_none() {
+        eprintln!("非 break_glass 介入必須指定 --claim");
+        return Err(CliError::Rejected("非 break_glass 介入必須指定 claim"));
+    }
+    if is_break_glass && actions.is_empty() {
+        eprintln!("break_glass 必須列出實際動作");
+        return Err(CliError::Rejected("break_glass 必須列出實際動作"));
+    }
+
+    // 開啟一次連線，讓載入問題、寫介入與寫 decision 同一條連線（record_intervention 內部再開 IMMEDIATE 交易）。
+    let range = crate::cli::current_schema_range();
+    let receipt = open_checked(Path::new(&config.paths.state_db), &range, true)
+        .map_err(|_| CliError::Store)?;
+
+    // `--answer FILE --question N`：比照 cli.rs decide 載入 derived view／claim facts，
+    // 用 decision_for_answer 產生 Decision（origin=ManualRecovery），傳給 record_intervention。
+    let answer = build_manual_recovery_decision(
+        &receipt,
+        claim.as_ref(),
+        args.answer.as_deref(),
+        args.question,
+    )?;
+
+    let taxonomy_revision = load_active_measurement_freeze(&receipt)
+        .map_err(|_| CliError::Store)?
+        .map(|(freeze, _)| freeze.taxonomy_revision)
+        .unwrap_or_else(|| TAXONOMY_REVISION.to_owned());
+
+    let record = InterventionRecord {
+        id: String::new(),
+        claim,
+        freeze: None, // store 依 active 凍結補 freeze
+        taxonomy_revision,
+        kind,
+        source: InterventionSourceKind::MainAgentDeclared,
+        actions,
+        detail,
+        decision: None,
+        op_id: environment.get("THALA_OP_ID").cloned(),
+        signoff: None,
+        detection_key: None,
+        occurred_unix: args.occurred.unwrap_or(now),
+        recorded_unix: now,
+        recorded_seq: Seq(0),
+    };
+
+    let written = match record_intervention(&receipt, &record, answer.as_ref()) {
+        Ok(written) => written,
+        Err(error) => {
+            let detail = error.to_string();
+            if detail.contains("REFUSED") {
+                eprintln!("{detail}");
+                return Err(CliError::Rejected("介入記錄被拒（REFUSED）"));
+            }
+            eprintln!("資料庫操作失敗：{detail}");
+            return Err(CliError::Store);
+        }
+    };
+
+    if is_break_glass {
+        let marker = follow_up_issue_marker(&written.id);
+        Ok(format!(
+            "已記錄介入 {}（break_glass）；請在凍結 source_repo 開 bug issue 並原樣貼上這行標記：{marker}，再執行 `thala intervene follow-up --intervention {} --issue <N>`。",
+            written.id,
+            written.id
+        ))
+    } else {
+        Ok(format!("已記錄介入 {}（{}）", written.id, args.kind))
+    }
+}
+
+/// 載入 `--answer` 對應的開題，用 `decision_for_answer` 產生一筆 origin=ManualRecovery 的
+/// Decision；若目前沒有可開的問題或回答不適用則 `REFUSED`。
+fn build_manual_recovery_decision(
+    receipt: &StoreConnectionReceipt,
+    claim: Option<&ClaimId>,
+    answer_path: Option<&Path>,
+    question: Option<usize>,
+) -> Result<Option<Decision>, CliError> {
+    let Some(answer_path) = answer_path else {
+        return Ok(None);
+    };
+    let claim = claim.ok_or_else(|| CliError::Input("--answer 需搭配 --claim"))?;
+    let index = question.ok_or_else(|| CliError::Input("--answer 需搭配 --question"))?;
+
+    let view = load_derived_view(receipt, claim)
+        .map_err(|_| CliError::Store)?
+        .ok_or_else(|| CliError::Rejected("目前沒有可回答的問題"))?;
+    let question = view
+        .questions
+        .get(index)
+        .cloned()
+        .ok_or_else(|| CliError::Rejected("問題索引不存在或已失效"))?;
+    let facts =
+        load_claim_facts(receipt, claim).map_err(|_| CliError::Store)?;
+    let bytes = fs::read(answer_path).map_err(|_| CliError::Input("回答檔無法讀取"))?;
+    let answer: AnswerRecord =
+        serde_json::from_slice(&bytes).map_err(|_| CliError::Input("AnswerRecord 格式錯誤"))?;
+    let kind = decision_for_answer(&question, &answer, &facts)
+        .map_err(|_| CliError::Rejected("目前狀態不接受此回答"))?;
+
+    let seq = receipt
+        .query_row("SELECT next FROM sequence WHERE name = 'facts'", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .map_err(|_| CliError::Store)?;
+    let seq = u64::try_from(seq).map_err(|_| CliError::Store)?;
+    Ok(Some(Decision {
+        id: DecisionId::from(format!("manual-recovery-{seq}")),
+        claim: Some(claim.clone()),
+        kind,
+        seq: Seq(seq),
+    }))
+}
+
+/// `--occurred` ≤ now 且 ≥ now−7 天（§6.5 第 1 點）。
+fn validate_occurred(occurred_unix: u64, now: u64) -> Result<(), CliError> {
+    if occurred_unix > now {
+        eprintln!("介入事件時刻不得晚於現在");
+        return Err(CliError::Rejected("介入事件时刻不得晚於記錄時刻"));
+    }
+    if occurred_unix < now.saturating_sub(BREAK_GLASS_MAX_AGE_SECS) {
+        eprintln!("介入事件不得早於七天之前");
+        return Err(CliError::Rejected("介入事件不得早於七天之前"));
+    }
+    Ok(())
+}
+
+/// 解讀 `--kind` 為 `InterventionKind`；未知值依 §6.2 第 2 點為 `REFUSED`（退出 3）。
+fn parse_kind(raw: &str) -> Result<InterventionKind, CliError> {
+    let kind = match raw {
+        "manual_retry" => InterventionKind::ManualRetry,
+        "manual_agent_switch" => InterventionKind::ManualAgentSwitch,
+        "takeover" => InterventionKind::Takeover,
+        "manual_git_fix" => InterventionKind::ManualGitFix,
+        "data_supplement" => InterventionKind::DataSupplement,
+        "break_glass" => InterventionKind::BreakGlass,
+        "forced_reconcile" => InterventionKind::ForcedReconcile,
+        "bypass_override" => InterventionKind::BypassOverride,
+        "malfunction_decision" => InterventionKind::MalfunctionDecision,
+        "submission" => InterventionKind::Submission,
+        "final_approval" => InterventionKind::FinalApproval,
+        "spec_question_answer" => InterventionKind::SpecQuestionAnswer,
+        "unqualified_reapproval" => InterventionKind::UnqualifiedReapproval,
+        other => {
+            eprintln!("介入種類不在凍結的分類表：{other}");
+            return Err(CliError::Rejected("介入種類不在凍結的分類表"));
+        }
+    };
+    Ok(kind)
+}
+
+/// 解讀 `--action`；未知值與 `REFUSED` 同級（退出 3）。
+fn parse_actions(raw: &[String]) -> Result<BTreeSet<InterventionActionKind>, CliError> {
+    let mut actions = BTreeSet::new();
+    for value in raw {
+        let action = match value.as_str() {
+            "direct_db" => InterventionActionKind::DirectDb,
+            "direct_state" => InterventionActionKind::DirectState,
+            "direct_workspace" => InterventionActionKind::DirectWorkspace,
+            "manual_git" => InterventionActionKind::ManualGit,
+            "manual_restart" => InterventionActionKind::ManualRestart,
+            "cli_only" => InterventionActionKind::CliOnly,
+            other => {
+                eprintln!("介入動作不在分類表：{other}");
+                return Err(CliError::Rejected("介入動作不在分類表"));
+            }
+        };
+        actions.insert(action);
+    }
+    Ok(actions)
+}
+
+/// 校驗並解析 `--claim`（沿用 cli.rs 的格式守則）。
+fn validate_claim(raw: &str) -> Result<ClaimId, CliError> {
+    if raw.is_empty()
+        || raw.len() > 128
+        || raw.starts_with('.')
+        || !raw.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    {
+        return Err(CliError::Input("claim id 格式不安全"));
+    }
+    Ok(ClaimId::from(raw))
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or_default()
 }

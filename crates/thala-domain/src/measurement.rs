@@ -1079,9 +1079,6 @@ pub fn dispatch_capacity_within(
     per_provider: Option<u32>,
     worktree_capacity: u32,
 ) -> bool {
-    // SlotUsage 沒有 per-provider 用量欄（規格缺漏，已回報）；per_provider 的計數與延後由 WP7 以
-    // ResourceFacts.running_jobs_per_provider 在 next_step 資源段實作，本函式不判定 provider 維度。
-    let _ = (provider, per_provider);
     if usage
         .pending_ready_global
         .saturating_add(usage.launched_global)
@@ -1089,6 +1086,23 @@ pub fn dispatch_capacity_within(
         > global
     {
         return false;
+    }
+    if let (Some(provider), Some(limit)) = (provider, per_provider) {
+        let used = usage
+            .pending_ready_per_provider
+            .get(&provider)
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(
+                usage
+                    .launched_per_provider
+                    .get(&provider)
+                    .copied()
+                    .unwrap_or(0),
+            );
+        if used.saturating_add(1) > limit {
+            return false;
+        }
     }
     if let (Some(harness), Some(limit)) = (harness, per_subscription) {
         let used = usage
@@ -1128,10 +1142,18 @@ pub fn launch_capacity_within(
     per_provider: Option<u32>,
     worktree_capacity: u32,
 ) -> bool {
-    // per_provider 同 dispatch_capacity_within：SlotUsage 無 provider 用量，由 WP7 接線。
-    let _ = (provider, per_provider);
     if usage.launched_global.saturating_add(1) > global {
         return false;
+    }
+    if let (Some(provider), Some(limit)) = (provider, per_provider) {
+        let launched = usage
+            .launched_per_provider
+            .get(&provider)
+            .copied()
+            .unwrap_or(0);
+        if launched.saturating_add(1) > limit {
+            return false;
+        }
     }
     if job.agent_model != AgentModel::local_gate() {
         if let Some(limit) = per_subscription {
@@ -1903,6 +1925,7 @@ pub(crate) mod tests {
             launched_per_subscription: BTreeMap::new(),
             live_worktrees: 0,
             reserved_worktrees: 0,
+            ..Default::default()
         };
         assert!(dispatch_capacity_within(
             &usage,
@@ -1960,6 +1983,7 @@ pub(crate) mod tests {
                                 )]),
                                 live_worktrees: worktrees,
                                 reserved_worktrees: pending,
+                                ..Default::default()
                             };
                             let (g, s, p) = effective_concurrency_limit(
                                 &[&authorization],
@@ -2069,6 +2093,83 @@ pub(crate) mod tests {
             Some(ProviderKind::Copilot)
         );
         assert_eq!(provider_of(&AgentModel::local_gate(), &profiles), None);
+
+        // WP7-1a 半邊（F-LIM6 domain）：per_provider 用量以 provider 為鍵；派工計 pending_ready＋launched、
+        // 發射計 launched（與 per_subscription 同形）；達上限即拒；其他 provider 不受影響。
+        let facts = crate::facts::tests::test_claim_facts();
+        let job = facts.jobs[0].clone();
+        let vertex_limit = effective_concurrency_limit(
+            &[&loose],
+            Some(&limits()),
+            None,
+            Some(ProviderKind::GoogleVertex),
+        )
+        .2;
+        let vertex_one_pending_one_launched = SlotUsage {
+            pending_ready_per_provider: BTreeMap::from([(ProviderKind::GoogleVertex, 1)]),
+            launched_per_provider: BTreeMap::from([(ProviderKind::GoogleVertex, 1)]),
+            ..SlotUsage::default()
+        };
+        assert!(!dispatch_capacity_within(
+            &vertex_one_pending_one_launched,
+            Some("pi"),
+            Some(ProviderKind::GoogleVertex),
+            false,
+            9,
+            None,
+            vertex_limit,
+            9
+        ));
+        assert!(dispatch_capacity_within(
+            &vertex_one_pending_one_launched,
+            Some("pi"),
+            Some(ProviderKind::Anthropic),
+            false,
+            9,
+            None,
+            Some(3),
+            9
+        ));
+        let vertex_one_pending = SlotUsage {
+            pending_ready_per_provider: BTreeMap::from([(ProviderKind::GoogleVertex, 1)]),
+            ..SlotUsage::default()
+        };
+        assert!(dispatch_capacity_within(
+            &vertex_one_pending,
+            Some("pi"),
+            Some(ProviderKind::GoogleVertex),
+            false,
+            9,
+            None,
+            vertex_limit,
+            9
+        ));
+        let vertex_two_launched = SlotUsage {
+            launched_per_provider: BTreeMap::from([(ProviderKind::GoogleVertex, 2)]),
+            ..SlotUsage::default()
+        };
+        assert!(!launch_capacity_within(
+            &vertex_two_launched,
+            &job,
+            Some(ProviderKind::GoogleVertex),
+            false,
+            false,
+            9,
+            None,
+            vertex_limit,
+            9
+        ));
+        assert!(launch_capacity_within(
+            &vertex_two_launched,
+            &job,
+            Some(ProviderKind::Anthropic),
+            false,
+            false,
+            9,
+            None,
+            Some(3),
+            9
+        ));
     }
 
     fn profile(name: &str, endpoint: ApiEndpointKind, models: &[&str]) -> ApiProfileRecord {
@@ -2100,6 +2201,7 @@ pub(crate) mod tests {
             launched_per_subscription: BTreeMap::new(),
             live_worktrees: 0,
             reserved_worktrees: 0,
+            ..Default::default()
         };
         assert!(!dispatch_capacity_within(
             &usage, None, None, false, with_a, None, None, 9

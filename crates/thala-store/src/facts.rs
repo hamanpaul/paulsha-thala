@@ -1302,6 +1302,8 @@ pub fn load_slot_usage(connection: &Connection) -> Result<SlotUsage, StoreError>
         launched_per_subscription,
         live_worktrees: checked_count(live_worktrees, "live worktree")?,
         reserved_worktrees: checked_count(reserved_worktrees, "reserved worktree")?,
+        // per-provider 計數由後續子任務於 store 端填入；本子任務僅補編譯所需的預設值。
+        ..Default::default()
     })
 }
 

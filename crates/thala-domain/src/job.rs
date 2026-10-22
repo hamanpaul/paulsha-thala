@@ -904,7 +904,7 @@ pub struct CancelIntent {
     pub origin: crate::decision::DecisionOrigin,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SlotUsage {
     pub pending_ready_global: u32,
@@ -913,6 +913,12 @@ pub struct SlotUsage {
     pub launched_per_subscription: BTreeMap<String, u32>,
     pub live_worktrees: u32,
     pub reserved_worktrees: u32,
+    /// M5 WP7（§8.2 第 3 點）：per-provider 的 pending_ready 計數；M1～M4 的快照無此欄，缺省為空。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pending_ready_per_provider: BTreeMap<crate::trial::ProviderKind, u32>,
+    /// M5 WP7（§8.2 第 3 點）：per-provider 的 launched 計數；M1～M4 的快照無此欄，缺省為空。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub launched_per_provider: BTreeMap<crate::trial::ProviderKind, u32>,
 }
 
 // ---- M5 掛點（規格 §13.4「實際上限」；WP7 實作）----

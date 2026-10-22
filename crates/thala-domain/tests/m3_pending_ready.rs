@@ -936,6 +936,7 @@ fn s7_2_pending_ready_waits_for_unconfirmed_older_attempt_before_launch() {
         launched_per_subscription: BTreeMap::from([("codex".into(), 1)]),
         live_worktrees: 0,
         reserved_worktrees: 0,
+        ..Default::default()
     };
     let mut available_capacity = auth();
     available_capacity.max_concurrent_jobs_per_subscription = 2;
@@ -1026,6 +1027,7 @@ fn s7_2_dispatch_and_launch_capacity_tables() {
         launched_per_subscription: BTreeMap::new(),
         live_worktrees: 0,
         reserved_worktrees: 0,
+        ..Default::default()
     };
     assert!(!dispatch_capacity_ok(
         &usage,
@@ -1052,6 +1054,7 @@ fn s7_2_dispatch_capacity_ok_table() {
         launched_per_subscription: BTreeMap::new(),
         live_worktrees: 0,
         reserved_worktrees: 0,
+        ..Default::default()
     };
     assert!(!dispatch_capacity_ok(
         &usage,
@@ -1079,6 +1082,7 @@ fn s7_2_launch_capacity_ok_table() {
         launched_per_subscription: BTreeMap::new(),
         live_worktrees: 0,
         reserved_worktrees: 0,
+        ..Default::default()
     };
     assert!(launch_capacity_ok(
         &usage,
@@ -1733,6 +1737,7 @@ proptest! {
             launched_per_subscription: BTreeMap::from([("codex".into(), launched_subscription)]),
             live_worktrees,
             reserved_worktrees,
+            ..Default::default()
         };
         let mut authorization = auth();
         authorization.max_concurrent_jobs_global = max_global;
@@ -1776,6 +1781,7 @@ proptest! {
             launched_per_subscription: BTreeMap::from([("codex".into(), launched_subscription)]),
             live_worktrees,
             reserved_worktrees,
+            ..Default::default()
         };
         let mut authorization = auth();
         authorization.max_concurrent_jobs_global = max_global;

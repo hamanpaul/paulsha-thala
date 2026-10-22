@@ -103,8 +103,29 @@ fn c4_1302_container_parity_candidate_binary_executed() {
     let expected = thala_domain::ids::BuildId::of_candidate(&candidate);
     let runtime_record: thala_domain::job::RuntimeRecord =
         thala_daemon::envelope_io::read_json(directory.join("runtime.json")).unwrap();
+    // This test calls the domain function directly instead of going through harvest, so it
+    // applies harvest's comparison form itself (harvest.rs `comparable_worktree_path`): launch
+    // keeps the raw `git worktree list` text (`C:/...` on Windows), while the wrapper records
+    // `worktrees_after` in the canonical display form (`C:\...`). Without this the same
+    // repository directory compares as a new worktree and the gate becomes BranchMutation.
+    #[cfg(not(windows))]
+    let comparable_launch = &launch;
+    #[cfg(windows)]
+    let comparable_launch = &{
+        let mut comparable = launch.clone();
+        comparable.worktrees_before = launch
+            .worktrees_before
+            .iter()
+            .map(|path| {
+                thala_daemon::config::canonical_windows_path_for_display(std::path::Path::new(path))
+                    .map(|canonical| canonical.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| path.clone())
+            })
+            .collect();
+        comparable
+    };
     let result = thala_domain::agent::job_result_from_terminal(
-        &launch,
+        comparable_launch,
         &runtime_record,
         Some(&terminal),
         None,

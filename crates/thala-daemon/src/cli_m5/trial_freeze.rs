@@ -1,20 +1,26 @@
 //! M5 WP4-2：`thala trial freeze install --file F` 的離線檢查與寫入（規格 §5.1 第 3 點、§4.14）。
 //!
-//! 本檔只做「依凍結檔與同目錄檔案內容即可判定」的檢查：(a)(b)(c)(d)(e)(h)(k)(l)(m)。
-//! RC build-id、路由、分支、base commit 與 tier 綁定（(f)(g)(i)(j)）由 WP4-3 在寫入前插入。
+//! 離線檢查（只看凍結檔與同目錄檔案）：(a)(b)(c)(d)(e)(k)(l)(m)。
+//! 外部事實檢查（WP4-3）：(f) RC build-id＝目前 Core release、(g) 路由、(i) 目標分支與 base commit、
+//! (j) tier 表綁定；這些在寫入前於同一連線上讀取 store 與受管 repo，不呼叫 docker。
 //! 任一不符 → `REFUSED`（退出 3）且不寫任何列。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
 
+use rusqlite::Connection;
 use serde::de::DeserializeOwned;
+use thala_domain::agent::{DiscoveryRecord, DiscoverySignalKind, HarnessKind, LoginState};
 use thala_domain::digest::Digest;
+use thala_domain::ids::BuildId;
 use thala_domain::intervention::counted_intervention_kinds;
 use thala_domain::measurement::{
-    freeze_digest, MeasurementFreezeRecord, PriceTableRecord, RegisteredIssueRecord,
-    TAXONOMY_REVISION,
+    freeze_digest, MeasurementFreezeRecord, OwnerSignoffRecord, PriceTableRecord,
+    RegisteredIssueRecord, RouteVersionKind, SignoffSubjectKind, TAXONOMY_REVISION,
 };
+use thala_git::cli::GitCli;
 use thala_store::connection::StoreError;
 
 use super::trial::{now_unix, open_write, refuse};
@@ -23,6 +29,13 @@ use crate::config::DaemonConfig;
 
 const PRICE_TABLE_FILE: &str = "price-table.json";
 const ISSUE_REGISTRY_FILE: &str = "issues.json";
+const SIGNOFF_FILE: &str = "signoffs.json";
+/// §5.1 第 3 點 (f)：目前 Core release 的連結（`release_root/current` → `build-<release>`）。
+const CURRENT_RELEASE_LINK: &str = "current";
+/// §5.1 第 3 點 (i)：RC image 的 source tree（Dockerfile 的 `THALA_BUILD_SOURCE_TREE`，與 revision label 同源）。
+const IMAGE_SOURCE_TREE_ENV: &str = "THALA_BUILD_SOURCE_TREE";
+/// §5.1 第 3 點 (i)：受管 repo 的 git 指令逾時。
+const GIT_TIMEOUT: Duration = Duration::from_secs(30);
 /// §5.1 第 3 點 (e)：登記清單至少 12 筆（含 50% 備援）。
 const ISSUE_REGISTRY_MIN: usize = 12;
 /// §5.1 第 3 點 (l)：skip 上限。
@@ -59,7 +72,11 @@ const MUTATING_COMMANDS: &[&str] = &[
 ];
 
 /// 安裝凍結（J14）：通過全部離線檢查才寫入一列 `measurement_freezes`。
-pub(crate) fn install(config: &DaemonConfig, file: &Path) -> Result<String, CliError> {
+pub(crate) fn install(
+    config: &DaemonConfig,
+    file: &Path,
+    environment: &BTreeMap<String, String>,
+) -> Result<String, CliError> {
     let freeze = read_freeze(file)?;
     let dir = file
         .parent()
@@ -86,6 +103,14 @@ pub(crate) fn install(config: &DaemonConfig, file: &Path) -> Result<String, CliE
     if active.is_some() {
         return Err(refuse("已有 active 凍結；須先 supersede 才能再安裝"));
     }
+    check_rc_build(&freeze, current_core_build(config, &connection)?)?;
+    check_route(&freeze, dir, &connection)?;
+    check_target_branches(
+        config,
+        &freeze,
+        environment.get(IMAGE_SOURCE_TREE_ENV).map(String::as_str),
+    )?;
+    check_tier_binding(&freeze, &connection)?;
     thala_store::write::install_measurement_freeze(&connection, &freeze, now_unix())
         .map_err(map_install_error)?;
     Ok(format!(
@@ -234,6 +259,154 @@ fn check_caps(freeze: &MeasurementFreezeRecord) -> Result<(), CliError> {
     {
         return Err(refuse(
             "扣除上限須滿足 approval_wait_cap_secs ≤ deduction_total_cap_secs < wall_limit_secs",
+        ));
+    }
+    Ok(())
+}
+
+/// (f) rc_build_id 必須等於目前 Core release 的 build-id。
+fn check_rc_build(
+    freeze: &MeasurementFreezeRecord,
+    current: Option<BuildId>,
+) -> Result<(), CliError> {
+    if current != Some(freeze.rc_build_id) {
+        return Err(refuse(
+            "rc_build_id 與目前 Core release 的 build-id 不符（或無法判定目前 release）",
+        ));
+    }
+    Ok(())
+}
+
+/// 目前 Core release 的 build-id：`release_root/current` 指向的 release 之 manifest source_tree。
+/// 連結缺失、名稱不合格或 release 未登錄 → `None`（與凍結不符，由呼叫端 REFUSED）。
+fn current_core_build(
+    config: &DaemonConfig,
+    connection: &Connection,
+) -> Result<Option<BuildId>, CliError> {
+    let Ok(target) =
+        fs::read_link(Path::new(&config.paths.release_root).join(CURRENT_RELEASE_LINK))
+    else {
+        return Ok(None);
+    };
+    let Some(release) = target.to_str().and_then(|text| text.strip_prefix("build-")) else {
+        return Ok(None);
+    };
+    let manifests =
+        thala_store::facts::load_release_manifests(connection).map_err(|_| CliError::Store)?;
+    Ok(manifests
+        .into_iter()
+        .find(|manifest| manifest.release.0 == release)
+        .and_then(|manifest| manifest.source_tree))
+}
+
+/// (g) 路由：`Full` 需 copilot 已可非互動且有 F-COP8 紀錄；`NoCopilot` 需同目錄 `signoffs.json`
+/// 內的 `CopilotRouteWaiver` 列（commit 作者由報表階段驗證，這裡只檢查列存在）。
+fn check_route(
+    freeze: &MeasurementFreezeRecord,
+    dir: &Path,
+    connection: &Connection,
+) -> Result<(), CliError> {
+    match freeze.route_version {
+        RouteVersionKind::Full => {
+            let (observations, _) = thala_store::facts::load_runtime_agent_observations(connection)
+                .map_err(|_| CliError::Store)?;
+            if !copilot_ready(&observations) {
+                return Err(refuse(
+                    "route_version=full 但 copilot 尚無非互動且 F-COP8 的紀錄",
+                ));
+            }
+        }
+        RouteVersionKind::NoCopilot => {
+            let signoffs: Vec<OwnerSignoffRecord> = read_sibling(dir, SIGNOFF_FILE)?;
+            if !signoffs
+                .iter()
+                .any(|signoff| signoff.subject == SignoffSubjectKind::CopilotRouteWaiver)
+            {
+                return Err(refuse(
+                    "route_version=no_copilot 需要 owner 的 CopilotRouteWaiver 簽註",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// copilot 可用的證據：最新非隔離 discovery 紀錄為已安裝、已登入，且有一次真實 job 完成（RealJobResult）。
+fn copilot_ready(observations: &[DiscoveryRecord]) -> bool {
+    observations.iter().any(|record| {
+        record.harness == HarnessKind::Copilot
+            && record.cli_present
+            && record.login == LoginState::LoggedIn
+            && record.signals.contains(&DiscoverySignalKind::RealJobResult)
+    })
+}
+
+/// (i) base_commit 必須是完整 commit id，且其 tree 等於 RC image 的 source tree；受管 repo 的
+/// `trial_branch`、`inject_branch` 皆存在且 tip 等於 base_commit；三分支互不相同（F-FRZ7）。
+fn check_target_branches(
+    config: &DaemonConfig,
+    freeze: &MeasurementFreezeRecord,
+    image_tree: Option<&str>,
+) -> Result<(), CliError> {
+    if freeze.trial_branch == freeze.inject_branch
+        || freeze.inject_branch == freeze.evidence_branch
+        || freeze.trial_branch == freeze.evidence_branch
+    {
+        return Err(refuse("trial、inject、evidence 三分支必須互不相同"));
+    }
+    if !is_full_commit_id(&freeze.base_commit) {
+        return Err(refuse("base_commit 必須是 40 位小寫十六進位的 commit id"));
+    }
+    let image_tree = image_tree
+        .filter(|tree| !tree.is_empty())
+        .ok_or_else(|| refuse("無法取得 RC image 的 source tree"))?;
+    let git = GitCli::open(&config.repo_dir).map_err(|_| refuse("受管 repo 無法開啟"))?;
+    let tree_spec = format!("{}^{{tree}}", freeze.base_commit);
+    let base_tree = git
+        .run_with_timeout(
+            ["rev-parse", "--verify", "--quiet", tree_spec.as_str()],
+            GIT_TIMEOUT,
+        )
+        .map_err(|_| refuse("base_commit 在受管 repo 中不存在"))?;
+    if String::from_utf8_lossy(&base_tree.stdout).trim() != image_tree {
+        return Err(refuse(
+            "base_commit 的 tree 與 RC image 的 source tree 不符",
+        ));
+    }
+    for branch in [&freeze.trial_branch, &freeze.inject_branch] {
+        let tip = git
+            .resolve_ref(&format!("refs/heads/{branch}"))
+            .map_err(|_| refuse("受管 repo 分支無法讀取"))?;
+        if tip.as_ref().map(AsRef::as_ref) != Some(freeze.base_commit.as_str()) {
+            return Err(refuse(&format!(
+                "分支 {branch} 不存在，或 tip 不等於 base_commit"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn is_full_commit_id(text: &str) -> bool {
+    text.len() == 40
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// (j) tier_set_revision 與 tier_set_digest 必須等於已載入的 `capability_tier_sets` 列（digest＝Digest::of(entries)）。
+fn check_tier_binding(
+    freeze: &MeasurementFreezeRecord,
+    connection: &Connection,
+) -> Result<(), CliError> {
+    let loaded =
+        thala_store::facts::load_capability_tier_sets(connection).map_err(|_| CliError::Store)?;
+    let bound = loaded.iter().any(|set| {
+        set.revision == freeze.tier_set_revision
+            && Digest::of(&set.entries) == freeze.tier_set_digest
+    });
+    if !bound {
+        return Err(refuse(
+            "tier 表 revision 或 digest 與已載入的 capability_tier_sets 不符",
         ));
     }
     Ok(())

@@ -7,19 +7,25 @@ mod common;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Output;
+use std::process::{Command, Output};
 
 use serde_json::{json, Value};
 use thala_daemon::config::DaemonConfig;
-use thala_domain::agent::HarnessKind;
+use thala_domain::agent::{
+    DiscoveryRecord, DiscoverySignalKind, HarnessKind, LoginState, SkillSupport,
+};
+use thala_domain::candidate::CandidateIdentity;
+use thala_domain::capability::{CapabilityTierSetRecord, ModelCapabilityRecord};
 use thala_domain::digest::Digest;
-use thala_domain::ids::{BuildId, NonEmptyString};
+use thala_domain::ids::{BuildId, CommitId, NonEmptyString, TreeId, WorkDiffId};
 use thala_domain::intervention::counted_intervention_kinds;
 use thala_domain::measurement::{
-    freeze_digest, CohortItemKey, LaneKind, MeasurementFreezeRecord, PriceTableRecord,
-    RegisteredIssueRecord, RouteVersionKind, StatDefinitionKind, SuspensionClockKind,
-    WallClockPolicyKind, TAXONOMY_REVISION,
+    freeze_digest, CohortItemKey, LaneKind, MeasurementFreezeRecord, OwnerSignoffRecord,
+    PriceTableRecord, RegisteredIssueRecord, RouteVersionKind, SignoffSubjectKind,
+    StatDefinitionKind, SuspensionClockKind, WallClockPolicyKind, TAXONOMY_REVISION,
 };
+use thala_domain::release::{BuildFlavorKind, ReleaseId, ReleaseManifestRecord};
+use thala_domain::snapshot::SnapshotBody;
 use thala_domain::trial::{EnvelopeLimitKind, HarnessEnvelopeRecord, TrialEnvelopeRecord};
 
 /// 在獨立的測試執行環境下呼叫 `thala trial …`；`args` 不含 `trial` 本身。
@@ -196,100 +202,187 @@ fn m5_wp4_trial_required_flags_are_enforced_by_clap() {
     }
 }
 
-// ---- WP4-2：freeze install 離線檢查（規格 §5.1 第 3 點；F-FRZ1、F-FRZ2、F-ISS5、F-PRE7）----
+// ---- WP4-2／WP4-3：freeze install 檢查（規格 §5.1 第 3 點；F-FRZ1、F-FRZ2、F-FRZ7、F-ISS5、F-PRE7）----
 
 const TARGET_REPO: &str = "hamanpaul/paulsha-thala";
-const BASE_COMMIT: &str = "1111111111111111111111111111111111111111";
 const OTHER_COMMIT: &str = "2222222222222222222222222222222222222222";
+const TIER_REVISION: &str = "m5-tier-1";
+/// git 內建的空 tree（任何 repo 皆可解析，不需寫入物件）。
+const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
-/// 與 domain 測試夾具同型的合法凍結欄位；digest 欄位由 [`FreezeBundle::valid`] 重算。
-fn freeze_fields() -> MeasurementFreezeRecord {
-    MeasurementFreezeRecord {
-        freeze_digest: Digest([0; 32]),
-        schema_version: 1,
-        source_repo: TARGET_REPO.into(),
-        rc_build_id: BuildId(Digest([9; 32])),
-        target_repo: TARGET_REPO.into(),
-        trial_branch: "m5-trial".into(),
-        inject_branch: "m5-inject".into(),
-        evidence_branch: "m5-evidence".into(),
-        base_commit: BASE_COMMIT.into(),
-        issue_registry_digest: Digest([0; 32]),
-        taxonomy_revision: TAXONOMY_REVISION.into(),
-        counted_kinds: counted_intervention_kinds(),
-        min_cohort_items: 8,
-        wall_limit_secs: 172_800,
-        wall_clock_policy: WallClockPolicyKind::ExcludeFinalApprovalWait,
-        suspension_clock: SuspensionClockKind::ExcludeSuspended,
-        approval_wait_cap_secs: 43_200,
-        deduction_total_cap_secs: 86_400,
-        mean_intervention_max_milli: 1_000,
-        zero_intervention_min_milli: 750,
-        cost_ratio_max_milli: 1_500,
-        statistic: StatDefinitionKind::NearestRank,
-        regression_window_secs: 604_800,
-        parallel_window_secs: 1_800,
-        parallel_min_active_claims: 3,
-        parallel_gap_tolerance_secs: 300,
-        price_table_digest: Digest([0; 32]),
-        control_group_schema_revision: "m5-control-1".into(),
-        size_rule_revision: "m5-size-1".into(),
-        route_version: RouteVersionKind::Full,
-        tier_set_revision: "m5-tier-1".into(),
-        tier_set_digest: Digest([3; 32]),
-        command_map: Vec::new(),
-        envelope: TrialEnvelopeRecord {
-            per_harness: vec![HarnessEnvelopeRecord {
-                harness: HarnessKind::Pi,
-                model: Some("gemini-4-argon".into()),
-                profile: Some("vertex".into()),
-                limit: EnvelopeLimitKind::KiloTokens(10_000),
-            }],
-            per_claim_job_max: 24,
-            warn_basis_points: 8_000,
-            suspend_basis_points: 10_000,
-            max_consecutive_429: 6,
-            cooldown_secs: 300,
-            throttle_suspend_secs: 7_200,
-        },
-        lane_caps: BTreeMap::from([(LaneKind::Coverage, 6), (LaneKind::FaultInjection, 14)]),
-        skip_cap: 1,
-        break_glass_readiness_threshold: 2,
-        rc_subset_fixtures: vec!["F-RC1".into()],
-        follow_up_issue_authors: BTreeSet::from(["owner".to_owned()]),
-        follow_up_check_max_age_secs: 86_400,
-        break_glass_event_gap_secs: 1_800,
-        child_allowance_cap: None,
-        judgment_outbound_revision: "m5-outbound-1".into(),
+/// 在測試暫存的受管 repo 內執行 git（隔離使用者與系統設定），回傳去尾端空白的 stdout。
+fn git_output(runtime: &common::TestRuntime, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(&runtime.repo_dir)
+        .args(args)
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("HOME", runtime.root.path().join("home"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", &runtime.empty_git_config)
+        .env("XDG_CONFIG_HOME", &runtime.xdg_config_dir)
+        .env("GIT_AUTHOR_NAME", "Test Fixture")
+        .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Test Fixture")
+        .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+        .output()
+        .expect("run git in test repo");
+    assert!(
+        output.status.success(),
+        "git {args:?} 失敗：{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .expect("git 輸出為 UTF-8")
+        .trim()
+        .to_owned()
+}
+
+/// 與 RC image label 同源的 source tree（Dockerfile 的 `THALA_BUILD_SOURCE_TREE`）對應的 build-id。
+fn build_id_of_tree(tree: &str) -> BuildId {
+    BuildId::of_candidate(&CandidateIdentity::Git {
+        tree: TreeId::from(tree),
+        base: CommitId::from(""),
+        work_diff: WorkDiffId::from(""),
+    })
+}
+
+/// 建立 current release 的 manifest（source_tree＝RC build-id；release id＝build-id 前 16 hex）。
+fn release_manifest(build: BuildId) -> ReleaseManifestRecord {
+    let digest = Digest::of(&("rc-core", build));
+    ReleaseManifestRecord {
+        format_version: 1,
+        release: ReleaseId(digest.to_string()[..16].to_owned()),
+        source_tree: Some(build),
+        binary_sha256: digest,
+        schema_version: 6,
+        daemon_protocol: 2,
+        monitor_wire: 2,
+        envelope_format: 1,
+        terminal_contract: 1,
+        stage_contract: 1,
+        build_flavor: BuildFlavorKind::TestSupport,
     }
 }
 
-fn registered_issue(number: u32) -> RegisteredIssueRecord {
-    RegisteredIssueRecord {
-        issue: CohortItemKey {
-            repo: TARGET_REPO.into(),
-            issue: number.to_string(),
-        },
-        title: format!("base 上可重現的缺陷 {number}"),
-        created_date: "2026-10-01".into(),
-        base_commit: BASE_COMMIT.into(),
-        reproduction: NonEmptyString::new("在 base 以 cargo test 重現，預期通過、實際失敗")
-            .expect("非空重現說明"),
+/// `releases/current` 指向 `build-<release>`，與 release 目錄的正式佈局同形。
+fn link_current(releases: &Path, release: &ReleaseId) {
+    fs::create_dir_all(releases).expect("建立暫存 release 根");
+    let target = format!("build-{}", release.0);
+    let link = releases.join("current");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&target, &link).expect("連結 current release");
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_dir(&target, &link).expect("連結 current release");
     }
 }
 
-/// 凍結包：freeze.json、price-table.json、issues.json 同目錄（§5.1 第 3 點）。
+/// copilot 的 F-COP8 現有證據：最新 discovery 紀錄含 RealJobResult 且已登入。
+fn copilot_discovery() -> DiscoveryRecord {
+    DiscoveryRecord {
+        harness: HarnessKind::Copilot,
+        cli_present: true,
+        version: Some("1.0.59".into()),
+        available_models: vec!["gpt-5.4".into()],
+        login: LoginState::LoggedIn,
+        quota_readable: false,
+        skill_support: SkillSupport::Unknown,
+        signals: BTreeSet::from([DiscoverySignalKind::RealJobResult]),
+        observed_unix: 1,
+        login_failure_valid_until_unix: None,
+    }
+}
+
+/// 隔離站台：凍結檢查 (f)(g)(i)(j) 所需的外部事實，全部來自真實來源（不呼叫 docker）。
+/// - 受管 repo：fixture 的 HEAD 為 base；`m5-trial`、`m5-inject` 指向 base。
+/// - RC source tree：環境 `THALA_BUILD_SOURCE_TREE`＝base 的 tree（RC image label 的同源值）。
+/// - current release：`releases/current` 指向的 manifest 之 source_tree＝RC build-id。
+/// - tier 表：已載入 `m5-tier-1`（空 entries）。
+/// - copilot：可選地種入一筆含 RealJobResult 的 discovery 紀錄。
+struct Site {
+    runtime: common::TestRuntime,
+    config: DaemonConfig,
+    base: String,
+    tree: String,
+    rc_build: BuildId,
+}
+
+impl Site {
+    fn new(copilot_real_job: bool) -> Self {
+        let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
+        let mut config = common::cli::config(&runtime).expect("build injected CLI config");
+        let base = git_output(&runtime, &["rev-parse", "--verify", "HEAD"]);
+        let tree = git_output(&runtime, &["rev-parse", "--verify", "HEAD^{tree}"]);
+        git_output(&runtime, &["update-ref", "refs/heads/m5-trial", &base]);
+        git_output(&runtime, &["update-ref", "refs/heads/m5-inject", &base]);
+        config
+            .inherited_env
+            .insert("THALA_BUILD_SOURCE_TREE".into(), tree.clone());
+        let releases = runtime.root.path().join("releases");
+        config.paths.release_root = releases.to_string_lossy().into_owned();
+
+        common::initialize_test_store(&config).expect("initialize test store");
+        let connection = thala_store::connection::open_path(Path::new(&config.paths.state_db))
+            .expect("open test store");
+        let rc_build = build_id_of_tree(&tree);
+        let manifest = release_manifest(rc_build);
+        thala_store::write::record_release_manifest(&connection, &manifest)
+            .expect("record current release manifest");
+        link_current(&releases, &manifest.release);
+        thala_store::write::record_capability_tier_set(
+            &connection,
+            &CapabilityTierSetRecord {
+                revision: TIER_REVISION.into(),
+                entries: Vec::new(),
+            },
+            1,
+        )
+        .expect("record loaded tier set");
+        if copilot_real_job {
+            thala_store::write::persist_discovery_batch(
+                &connection,
+                &SnapshotBody::AgentCapability {
+                    available: Vec::new(),
+                    discovered: vec![copilot_discovery()],
+                },
+                None,
+                1,
+            )
+            .expect("persist copilot discovery");
+        }
+        drop(connection);
+        Self {
+            runtime,
+            config,
+            base,
+            tree,
+            rc_build,
+        }
+    }
+}
+
+/// 凍結包：freeze.json、price-table.json、issues.json、（可選）signoffs.json 同目錄（§5.1 第 3 點）。
 /// price／issues 以 JSON 值保存，讓測試可直接改成「檔案不合格」的形狀（例如缺欄位）。
 #[derive(Clone)]
 struct FreezeBundle {
     freeze: MeasurementFreezeRecord,
     price: Value,
     issues: Value,
+    signoffs: Option<Value>,
 }
 
 impl FreezeBundle {
-    /// 合法凍結包：digest 與 issues 登記已重算，可安裝。
-    fn valid() -> Self {
+    /// 合法凍結包（base＝站台 base）：digest 與 issues 登記已重算，Full 路由可安裝。
+    fn valid(site: &Site) -> Self {
+        Self::valid_at(site, &site.base)
+    }
+
+    /// 合法凍結包，base_commit 指定為 `base`（issues 登記同步指向它）。
+    fn valid_at(site: &Site, base: &str) -> Self {
         let price = serde_json::to_value(PriceTableRecord {
             revision: "m5-price-1".into(),
             effective_date: "2026-10-01".into(),
@@ -297,9 +390,13 @@ impl FreezeBundle {
             entries: Vec::new(),
         })
         .expect("價格表 JSON");
-        let issues = serde_json::to_value((1..=12).map(registered_issue).collect::<Vec<_>>())
-            .expect("issues JSON");
-        let mut freeze = freeze_fields();
+        let issues = serde_json::to_value(
+            (1..=12)
+                .map(|n| registered_issue(n, base))
+                .collect::<Vec<_>>(),
+        )
+        .expect("issues JSON");
+        let mut freeze = freeze_fields(site.rc_build, base);
         freeze.price_table_digest = Digest::of(&price);
         freeze.issue_registry_digest = Digest::of(&issues);
         freeze.freeze_digest = freeze_digest(&freeze);
@@ -307,6 +404,7 @@ impl FreezeBundle {
             freeze,
             price,
             issues,
+            signoffs: None,
         }
     }
 
@@ -338,8 +436,107 @@ impl FreezeBundle {
             serde_json::to_vec_pretty(&self.issues).expect("issues JSON"),
         )
         .expect("寫入 issues.json");
+        match &self.signoffs {
+            Some(signoffs) => fs::write(
+                dir.join("signoffs.json"),
+                serde_json::to_vec_pretty(signoffs).expect("signoffs JSON"),
+            )
+            .expect("寫入 signoffs.json"),
+            None => {
+                let _ = fs::remove_file(dir.join("signoffs.json"));
+            }
+        }
         dir.join("freeze.json")
     }
+}
+
+/// 與 domain 測試夾具同型的合法凍結欄位；digest 欄位由 [`FreezeBundle::valid_at`] 重算。
+fn freeze_fields(rc_build: BuildId, base: &str) -> MeasurementFreezeRecord {
+    MeasurementFreezeRecord {
+        freeze_digest: Digest([0; 32]),
+        schema_version: 1,
+        source_repo: TARGET_REPO.into(),
+        rc_build_id: rc_build,
+        target_repo: TARGET_REPO.into(),
+        trial_branch: "m5-trial".into(),
+        inject_branch: "m5-inject".into(),
+        evidence_branch: "m5-evidence".into(),
+        base_commit: base.into(),
+        issue_registry_digest: Digest([0; 32]),
+        taxonomy_revision: TAXONOMY_REVISION.into(),
+        counted_kinds: counted_intervention_kinds(),
+        min_cohort_items: 8,
+        wall_limit_secs: 172_800,
+        wall_clock_policy: WallClockPolicyKind::ExcludeFinalApprovalWait,
+        suspension_clock: SuspensionClockKind::ExcludeSuspended,
+        approval_wait_cap_secs: 43_200,
+        deduction_total_cap_secs: 86_400,
+        mean_intervention_max_milli: 1_000,
+        zero_intervention_min_milli: 750,
+        cost_ratio_max_milli: 1_500,
+        statistic: StatDefinitionKind::NearestRank,
+        regression_window_secs: 604_800,
+        parallel_window_secs: 1_800,
+        parallel_min_active_claims: 3,
+        parallel_gap_tolerance_secs: 300,
+        price_table_digest: Digest([0; 32]),
+        control_group_schema_revision: "m5-control-1".into(),
+        size_rule_revision: "m5-size-1".into(),
+        route_version: RouteVersionKind::Full,
+        tier_set_revision: TIER_REVISION.into(),
+        tier_set_digest: Digest::of(&Vec::<ModelCapabilityRecord>::new()),
+        command_map: Vec::new(),
+        envelope: TrialEnvelopeRecord {
+            per_harness: vec![HarnessEnvelopeRecord {
+                harness: HarnessKind::Pi,
+                model: Some("gemini-4-argon".into()),
+                profile: Some("vertex".into()),
+                limit: EnvelopeLimitKind::KiloTokens(10_000),
+            }],
+            per_claim_job_max: 24,
+            warn_basis_points: 8_000,
+            suspend_basis_points: 10_000,
+            max_consecutive_429: 6,
+            cooldown_secs: 300,
+            throttle_suspend_secs: 7_200,
+        },
+        lane_caps: BTreeMap::from([(LaneKind::Coverage, 6), (LaneKind::FaultInjection, 14)]),
+        skip_cap: 1,
+        break_glass_readiness_threshold: 2,
+        rc_subset_fixtures: vec!["F-RC1".into()],
+        follow_up_issue_authors: BTreeSet::from(["owner".to_owned()]),
+        follow_up_check_max_age_secs: 86_400,
+        break_glass_event_gap_secs: 1_800,
+        child_allowance_cap: None,
+        judgment_outbound_revision: "m5-outbound-1".into(),
+    }
+}
+
+fn registered_issue(number: u32, base: &str) -> RegisteredIssueRecord {
+    RegisteredIssueRecord {
+        issue: CohortItemKey {
+            repo: TARGET_REPO.into(),
+            issue: number.to_string(),
+        },
+        title: format!("base 上可重現的缺陷 {number}"),
+        created_date: "2026-10-01".into(),
+        base_commit: base.into(),
+        reproduction: NonEmptyString::new("在 base 以 cargo test 重現，預期通過、實際失敗")
+            .expect("非空重現說明"),
+    }
+}
+
+/// `CopilotRouteWaiver` 簽註列（signoffs.json 的一筆）。
+fn copilot_route_waiver() -> Value {
+    serde_json::to_value(OwnerSignoffRecord {
+        signoff_id: "so-1".into(),
+        subject: SignoffSubjectKind::CopilotRouteWaiver,
+        subject_ref: "copilot".into(),
+        note: NonEmptyString::new("owner 本月停用 copilot 非互動，豁免 Full 路由")
+            .expect("非空說明"),
+        signed_date: "2026-10-20".into(),
+    })
+    .expect("簽註 JSON")
 }
 
 fn freeze_rows(config: &DaemonConfig) -> i64 {
@@ -367,13 +564,11 @@ fn install(runtime: &common::TestRuntime, config: &DaemonConfig, file: &Path) ->
     .expect("run thala trial freeze install")
 }
 
-/// 在全新隔離環境安裝一個凍結包；回傳輸出與安裝後的凍結列數。
-fn install_fresh(bundle: &FreezeBundle) -> (Output, i64) {
-    let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
-    let config = common::cli::config(&runtime).expect("build injected CLI config");
-    let file = bundle.write(&runtime.root.path().join("m5-exit"));
-    let output = install(&runtime, &config, &file);
-    (output, freeze_rows(&config))
+/// 在站台內安裝一個凍結包；回傳輸出與安裝後的凍結列數。
+fn attempt(site: &Site, bundle: &FreezeBundle) -> (Output, i64) {
+    let file = bundle.write(&site.runtime.root.path().join("m5-exit"));
+    let output = install(&site.runtime, &site.config, &file);
+    (output, freeze_rows(&site.config))
 }
 
 fn assert_installed(output: &Output, rows: i64, case: &str) {
@@ -400,114 +595,184 @@ fn assert_refused_without_row(output: &Output, rows: i64, case: &str) {
     assert_eq!(rows, 0, "{case} 不得寫入任何凍結列");
 }
 
+fn assert_refused_without_row_keeping_one(output: &Output, rows: i64, case: &str) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "{case} 應 REFUSED（退出 3）：{stderr}"
+    );
+    assert!(
+        stderr.contains("REFUSED"),
+        "{case} 應印出 REFUSED：{stderr}"
+    );
+    assert_eq!(rows, 1, "{case} 不得新增凍結列（仍只有原本的一列）");
+}
+
 #[test]
 fn s18_1_freeze_install_checks_digest_taxonomy_price_issues_rc_route() {
-    // 控制組：合法凍結可安裝；否則下列 REFUSED 可能只是夾具壞掉。
-    let (output, rows) = install_fresh(&FreezeBundle::valid());
+    // 控制組：合法凍結（Full、copilot 已有 F-COP8 紀錄）可安裝；否則下列 REFUSED 可能只是夾具壞掉。
+    let site = Site::new(true);
+    let (output, rows) = attempt(&site, &FreezeBundle::valid(&site));
     assert_installed(&output, rows, "合法凍結");
 
     // digest：凍結內容改動但未重算 freeze_digest。
-    let mut bundle = FreezeBundle::valid();
+    let site = Site::new(true);
+    let mut bundle = FreezeBundle::valid(&site);
     bundle.freeze.wall_limit_secs += 1;
-    let (output, rows) = install_fresh(&bundle);
+    let (output, rows) = attempt(&site, &bundle);
     assert_refused_without_row(&output, rows, "凍結 digest 不符");
 
     // taxonomy：改版本並重算 digest。
-    let mut bundle = FreezeBundle::valid();
+    let site = Site::new(true);
+    let mut bundle = FreezeBundle::valid(&site);
     bundle.freeze.taxonomy_revision = "m5-taxonomy-2".into();
     bundle.reseal();
-    let (output, rows) = install_fresh(&bundle);
+    let (output, rows) = attempt(&site, &bundle);
     assert_refused_without_row(&output, rows, "taxonomy 不符");
 
     // 價格表：price-table.json 改一位，凍結仍載著原 digest。
-    let mut bundle = FreezeBundle::valid();
+    let site = Site::new(true);
+    let mut bundle = FreezeBundle::valid(&site);
     bundle.price["revision"] = json!("m5-price-2");
-    let (output, rows) = install_fresh(&bundle);
+    let (output, rows) = attempt(&site, &bundle);
     assert_refused_without_row(&output, rows, "價格表 digest 不符");
 
     // issues：登記內容改一位，凍結仍載著原 digest。
-    let mut bundle = FreezeBundle::valid();
+    let site = Site::new(true);
+    let mut bundle = FreezeBundle::valid(&site);
     bundle.issues[0]["title"] = json!("被改過的標題");
-    let (output, rows) = install_fresh(&bundle);
+    let (output, rows) = attempt(&site, &bundle);
     assert_refused_without_row(&output, rows, "issues 登記 digest 不符");
 
-    // TODO(WP4-3)：rc_build_id、route_version 與 base／分支／tier 綁定的變異在本函式補齊。
+    // build-id：RC build-id 改一位（重算 digest）；與目前 Core release 的 build-id 不符。
+    let site = Site::new(true);
+    let mut bundle = FreezeBundle::valid(&site);
+    let mut flipped = site.rc_build.0 .0;
+    flipped[0] ^= 1;
+    bundle.freeze.rc_build_id = BuildId(Digest(flipped));
+    bundle.reseal();
+    let (output, rows) = attempt(&site, &bundle);
+    assert_refused_without_row(&output, rows, "rc_build_id 與目前 release 不符");
+
+    // 路由：Full 改為 NoCopilot 但沒有 CopilotRouteWaiver 簽註。
+    let site = Site::new(true);
+    let mut bundle = FreezeBundle::valid(&site);
+    bundle.freeze.route_version = RouteVersionKind::NoCopilot;
+    bundle.reseal();
+    let (output, rows) = attempt(&site, &bundle);
+    assert_refused_without_row(&output, rows, "NoCopilot 缺 owner 豁免簽註");
+
+    // 路由：NoCopilot 的簽註列主題不是 CopilotRouteWaiver。
+    let site = Site::new(true);
+    let mut bundle = FreezeBundle::valid(&site);
+    bundle.freeze.route_version = RouteVersionKind::NoCopilot;
+    bundle.reseal();
+    let mut wrong = copilot_route_waiver();
+    wrong["subject"] = json!("lane_open");
+    bundle.signoffs = Some(json!([wrong]));
+    let (output, rows) = attempt(&site, &bundle);
+    assert_refused_without_row(&output, rows, "NoCopilot 簽註主題不符");
+
+    // 路由：Full 但 copilot 沒有 F-COP8 紀錄（站台未種入 discovery）。
+    let site = Site::new(false);
+    let (output, rows) = attempt(&site, &FreezeBundle::valid(&site));
+    assert_refused_without_row(&output, rows, "Full 但 copilot 無 F-COP8 紀錄");
+
+    // 路由：NoCopilot 有 owner 豁免簽註時可安裝（copilot 紀錄不影響此路由）。
+    let site = Site::new(false);
+    let mut bundle = FreezeBundle::valid(&site);
+    bundle.freeze.route_version = RouteVersionKind::NoCopilot;
+    bundle.reseal();
+    bundle.signoffs = Some(json!([copilot_route_waiver()]));
+    let (output, rows) = attempt(&site, &bundle);
+    assert_installed(&output, rows, "NoCopilot 含 owner 豁免簽註");
 }
 
 #[test]
 fn s18_1_counted_kinds_must_equal_domain_list() {
-    let (output, rows) = install_fresh(&FreezeBundle::valid());
+    let site = Site::new(true);
+    let (output, rows) = attempt(&site, &FreezeBundle::valid(&site));
     assert_installed(&output, rows, "合法 counted_kinds");
 
     // 少一種計入類別（重算 digest，讓 counted_kinds 檢查獨立被測）。
-    let mut bundle = FreezeBundle::valid();
+    let site = Site::new(true);
+    let mut bundle = FreezeBundle::valid(&site);
     bundle.freeze.counted_kinds.pop();
     bundle.reseal();
-    let (output, rows) = install_fresh(&bundle);
+    let (output, rows) = attempt(&site, &bundle);
     assert_refused_without_row(&output, rows, "少一種計入類別");
 
     // 重複一種計入類別（集合相等但不是原清單）。
-    let mut bundle = FreezeBundle::valid();
+    let site = Site::new(true);
+    let mut bundle = FreezeBundle::valid(&site);
     let first = bundle.freeze.counted_kinds[0];
     bundle.freeze.counted_kinds.push(first);
     bundle.reseal();
-    let (output, rows) = install_fresh(&bundle);
+    let (output, rows) = attempt(&site, &bundle);
     assert_refused_without_row(&output, rows, "計入類別重複");
 }
 
 #[test]
 fn m5_iss5_registry_entry_requires_base_commit_and_reproduction() {
-    let (output, rows) = install_fresh(&FreezeBundle::valid());
+    let site = Site::new(true);
+    let (output, rows) = attempt(&site, &FreezeBundle::valid(&site));
     assert_installed(&output, rows, "合法 issues 登記");
 
     // base_commit 與凍結不同（登記 digest 已重算，確保是 base_commit 檢查擋下）。
-    let mut bundle = FreezeBundle::valid();
+    let site = Site::new(true);
+    let mut bundle = FreezeBundle::valid(&site);
     bundle.issues[3]["base_commit"] = json!(OTHER_COMMIT);
     bundle.reseal_issues();
-    let (output, rows) = install_fresh(&bundle);
+    let (output, rows) = attempt(&site, &bundle);
     assert_refused_without_row(&output, rows, "登記 base_commit 與凍結不同");
 
     // reproduction 只有空白。
-    let mut bundle = FreezeBundle::valid();
+    let site = Site::new(true);
+    let mut bundle = FreezeBundle::valid(&site);
     bundle.issues[0]["reproduction"] = json!("   ");
     bundle.reseal_issues();
-    let (output, rows) = install_fresh(&bundle);
+    let (output, rows) = attempt(&site, &bundle);
     assert_refused_without_row(&output, rows, "reproduction 空白");
 
     // reproduction 欄位缺漏。
-    let mut bundle = FreezeBundle::valid();
+    let site = Site::new(true);
+    let mut bundle = FreezeBundle::valid(&site);
     bundle.issues[0]
         .as_object_mut()
         .expect("issue 物件")
         .remove("reproduction");
     bundle.reseal_issues();
-    let (output, rows) = install_fresh(&bundle);
+    let (output, rows) = attempt(&site, &bundle);
     assert_refused_without_row(&output, rows, "reproduction 缺漏");
 
     // 登記不足 12 筆（§5.1 第 3 點 (e)）。
-    let mut bundle = FreezeBundle::valid();
+    let site = Site::new(true);
+    let mut bundle = FreezeBundle::valid(&site);
     bundle.issues.as_array_mut().expect("issues 陣列").pop();
     bundle.reseal_issues();
-    let (output, rows) = install_fresh(&bundle);
+    let (output, rows) = attempt(&site, &bundle);
     assert_refused_without_row(&output, rows, "登記少於 12 筆");
 }
 
 #[test]
 fn m5_pre7_follow_up_policy_required_before_t1() {
     // 合法邊界（與 §1.7 第 18 項同一口徑）：白名單一個合格 login、兩個數值取邊界。
-    let mut boundary = FreezeBundle::valid();
+    let site = Site::new(true);
+    let mut boundary = FreezeBundle::valid(&site);
     boundary.freeze.follow_up_issue_authors = BTreeSet::from(["a".repeat(39)]);
     boundary.freeze.follow_up_check_max_age_secs = 3_600;
     boundary.freeze.break_glass_event_gap_secs = 60;
     boundary.reseal();
-    let (output, rows) = install_fresh(&boundary);
+    let (output, rows) = attempt(&site, &boundary);
     assert_installed(&output, rows, "follow-up 口徑邊界值");
 
-    let mut upper = FreezeBundle::valid();
+    let site = Site::new(true);
+    let mut upper = FreezeBundle::valid(&site);
     upper.freeze.follow_up_check_max_age_secs = 604_800;
     upper.freeze.break_glass_event_gap_secs = 86_400;
     upper.reseal();
-    let (output, rows) = install_fresh(&upper);
+    let (output, rows) = attempt(&site, &upper);
     assert_installed(&output, rows, "follow-up 口徑上界");
 
     type Mutation = fn(&mut FreezeBundle);
@@ -541,55 +806,132 @@ fn m5_pre7_follow_up_policy_required_before_t1() {
         }),
     ];
     for (case, mutate) in cases {
-        let mut bundle = FreezeBundle::valid();
+        let site = Site::new(true);
+        let mut bundle = FreezeBundle::valid(&site);
         mutate(&mut bundle);
         bundle.reseal();
-        let (output, rows) = install_fresh(&bundle);
+        let (output, rows) = attempt(&site, &bundle);
         assert_refused_without_row(&output, rows, case);
     }
 }
 
 #[test]
 fn s18_1_freeze_install_refuses_second_active_and_bad_caps() {
-    // 同一隔離環境：第一次安裝成功，第二次因已有 active 凍結被拒，列數不變。
-    let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
-    let config = common::cli::config(&runtime).expect("build injected CLI config");
-    let file = FreezeBundle::valid().write(&runtime.root.path().join("m5-exit"));
-    let output = install(&runtime, &config, &file);
-    assert_installed(&output, freeze_rows(&config), "第一次安裝");
-    let output = install(&runtime, &config, &file);
-    assert_refused_without_row_keeping_one(&output, freeze_rows(&config), "第二次安裝");
+    // 同一站台：第一次安裝成功，第二次因已有 active 凍結被拒，列數不變。
+    let site = Site::new(true);
+    let bundle = FreezeBundle::valid(&site);
+    let (output, rows) = attempt(&site, &bundle);
+    assert_installed(&output, rows, "第一次安裝");
+    let (output, rows) = attempt(&site, &bundle);
+    assert_refused_without_row_keeping_one(&output, rows, "第二次安裝");
 
     // 上限違反（§5.1 第 3 點 (l)）：每一種都必須被拒。
-    let mut skip = FreezeBundle::valid();
+    let site = Site::new(true);
+    let mut skip = FreezeBundle::valid(&site);
     skip.freeze.skip_cap = 2;
     skip.reseal();
-    let (output, rows) = install_fresh(&skip);
+    let (output, rows) = attempt(&site, &skip);
     assert_refused_without_row(&output, rows, "skip_cap 超過 1");
 
-    let mut approval = FreezeBundle::valid();
+    let site = Site::new(true);
+    let mut approval = FreezeBundle::valid(&site);
     approval.freeze.approval_wait_cap_secs = 90_000;
     approval.reseal();
-    let (output, rows) = install_fresh(&approval);
+    let (output, rows) = attempt(&site, &approval);
     assert_refused_without_row(&output, rows, "approval_wait_cap 超過 deduction_total_cap");
 
-    let mut deduction = FreezeBundle::valid();
+    let site = Site::new(true);
+    let mut deduction = FreezeBundle::valid(&site);
     deduction.freeze.deduction_total_cap_secs = deduction.freeze.wall_limit_secs;
     deduction.reseal();
-    let (output, rows) = install_fresh(&deduction);
+    let (output, rows) = attempt(&site, &deduction);
     assert_refused_without_row(&output, rows, "deduction_total_cap 不小於 wall_limit");
 }
 
-fn assert_refused_without_row_keeping_one(output: &Output, rows: i64, case: &str) {
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(
-        output.status.code(),
-        Some(3),
-        "{case} 應 REFUSED（退出 3）：{stderr}"
+#[test]
+fn s18_1_freeze_binds_target_repo_branches_and_base_commit() {
+    // 控制組：base＝RC source tree 的 commit、兩分支皆在 base、tier 表已載入。
+    let site = Site::new(true);
+    let (output, rows) = attempt(&site, &FreezeBundle::valid(&site));
+    assert_installed(&output, rows, "合法的分支與 base 綁定");
+
+    // base_commit ≠ RC source commit：另一個 commit（tree 不同），三分支與凍結都指向它；只有 RC label 不符。
+    let site = Site::new(true);
+    let other = git_output(
+        &site.runtime,
+        &[
+            "commit-tree",
+            EMPTY_TREE,
+            "-p",
+            &site.base,
+            "-m",
+            "other source",
+        ],
     );
-    assert!(
-        stderr.contains("REFUSED"),
-        "{case} 應印出 REFUSED：{stderr}"
+    git_output(
+        &site.runtime,
+        &["update-ref", "refs/heads/m5-trial", &other],
     );
-    assert_eq!(rows, 1, "{case} 不得新增凍結列（仍只有原本的一列）");
+    git_output(
+        &site.runtime,
+        &["update-ref", "refs/heads/m5-inject", &other],
+    );
+    let (output, rows) = attempt(&site, &FreezeBundle::valid_at(&site, &other));
+    assert_refused_without_row(&output, rows, "base_commit 與 RC source tree 不符");
+
+    // 受管 repo 缺 m5-inject 分支。
+    let site = Site::new(true);
+    git_output(&site.runtime, &["update-ref", "-d", "refs/heads/m5-inject"]);
+    let (output, rows) = attempt(&site, &FreezeBundle::valid(&site));
+    assert_refused_without_row(&output, rows, "m5-inject 分支不存在");
+
+    // m5-trial 的 tip 已前進（≠ base_commit）。
+    let site = Site::new(true);
+    let advanced = git_output(
+        &site.runtime,
+        &["commit-tree", &site.tree, "-p", &site.base, "-m", "advance"],
+    );
+    git_output(
+        &site.runtime,
+        &["update-ref", "refs/heads/m5-trial", &advanced],
+    );
+    let (output, rows) = attempt(&site, &FreezeBundle::valid(&site));
+    assert_refused_without_row(&output, rows, "m5-trial tip ≠ base_commit");
+
+    // trial＝inject。
+    let site = Site::new(true);
+    let mut bundle = FreezeBundle::valid(&site);
+    bundle.freeze.inject_branch = bundle.freeze.trial_branch.clone();
+    bundle.reseal();
+    let (output, rows) = attempt(&site, &bundle);
+    assert_refused_without_row(&output, rows, "trial＝inject");
+
+    // inject＝evidence。
+    let site = Site::new(true);
+    let mut bundle = FreezeBundle::valid(&site);
+    bundle.freeze.evidence_branch = bundle.freeze.inject_branch.clone();
+    bundle.reseal();
+    let (output, rows) = attempt(&site, &bundle);
+    assert_refused_without_row(&output, rows, "inject＝evidence");
+
+    // base_commit 不是完整 commit id（分支名也能解析，必須被拒）。
+    let site = Site::new(true);
+    let (output, rows) = attempt(&site, &FreezeBundle::valid_at(&site, "m5-trial"));
+    assert_refused_without_row(&output, rows, "base_commit 非 40 hex");
+
+    // tier_set_digest ≠ 已載入的 tier 表。
+    let site = Site::new(true);
+    let mut bundle = FreezeBundle::valid(&site);
+    bundle.freeze.tier_set_digest = Digest([7; 32]);
+    bundle.reseal();
+    let (output, rows) = attempt(&site, &bundle);
+    assert_refused_without_row(&output, rows, "tier_set_digest 與已載入不符");
+
+    // tier_set_revision 未載入。
+    let site = Site::new(true);
+    let mut bundle = FreezeBundle::valid(&site);
+    bundle.freeze.tier_set_revision = "m5-tier-9".into();
+    bundle.reseal();
+    let (output, rows) = attempt(&site, &bundle);
+    assert_refused_without_row(&output, rows, "tier_set_revision 未載入");
 }

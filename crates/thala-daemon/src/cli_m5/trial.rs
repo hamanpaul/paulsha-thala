@@ -195,11 +195,10 @@ pub(crate) fn run(
     config: &DaemonConfig,
     environment: &BTreeMap<String, String>,
 ) -> Result<String, CliError> {
-    let _ = environment;
     match &args.command {
         TrialCommand::Preflight { format } => preflight(config, format.as_deref()),
         TrialCommand::Freeze(freeze) => match &freeze.command {
-            FreezeCommand::Install { file } => freeze_install(config, file),
+            FreezeCommand::Install { file } => freeze_install(config, file, environment),
             FreezeCommand::Status => freeze_status(config),
             FreezeCommand::Supersede { reason } => freeze_supersede(config, reason),
         },
@@ -247,8 +246,12 @@ fn preflight(_config: &DaemonConfig, _format: Option<&str>) -> Result<String, Cl
     Err(not_implemented())
 }
 
-fn freeze_install(config: &DaemonConfig, file: &Path) -> Result<String, CliError> {
-    super::trial_freeze::install(config, file)
+fn freeze_install(
+    config: &DaemonConfig,
+    file: &Path,
+    environment: &BTreeMap<String, String>,
+) -> Result<String, CliError> {
+    super::trial_freeze::install(config, file, environment)
 }
 
 fn freeze_status(_config: &DaemonConfig) -> Result<String, CliError> {

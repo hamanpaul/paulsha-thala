@@ -311,6 +311,11 @@ fn s11_12_pi_discover_six_fields_no_network_from_disposable_cached_home() {
         .recv_timeout(Duration::from_secs(10))
         .unwrap()
     };
+    // The fake writes one `pi-<pid>.json` per invocation and `argv_log` returns them sorted by
+    // file name. Windows PIDs are recycled and not monotonic, so that order is not the pass
+    // order; the zip with the expected HOME contents below needs each pass's own record, taken
+    // right after that pass completes.
+    let mut invocations = Vec::new();
     for expected in [
         LoginState::LoggedIn,
         LoginState::LoggedIn,
@@ -324,6 +329,17 @@ fn s11_12_pi_discover_six_fields_no_network_from_disposable_cached_home() {
         assert!(!record.quota_readable);
         assert_eq!(record.skill_support, SkillSupport::Unknown);
         assert_eq!(fs::read_dir(&config.paths.job_tmp_root).unwrap().count(), 0);
+        let new_records = argv_log(&runtime)
+            .unwrap()
+            .into_iter()
+            .filter(|logged| !invocations.contains(logged))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            new_records.len(),
+            1,
+            "each discovery pass runs exactly one free command"
+        );
+        invocations.extend(new_records);
         if key.exists() {
             // A cache copy remains valid even when its host source disappears mid-pass.
             fs::remove_file(&key).unwrap();
@@ -331,7 +347,7 @@ fn s11_12_pi_discover_six_fields_no_network_from_disposable_cached_home() {
             thala_daemon::cred::sync_config(&config).unwrap();
         }
     }
-    let invocations = argv_log(&runtime).unwrap();
+    assert_eq!(argv_log(&runtime).unwrap().len(), 3);
     assert_eq!(invocations.len(), 3);
     let mut homes = BTreeSet::new();
     for (invocation, empty) in invocations.iter().zip([false, false, true]) {

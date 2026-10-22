@@ -388,15 +388,22 @@ fn run_pi_wrapper_output(home: &Path, extra_env: &[(&str, &str)]) -> Output {
          printf 'token=%s offline=%s args=%s\\n' \"$t\" \"${PI_OFFLINE-unset}\" \"$*\"\n",
     )
     .unwrap();
-    std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755)).unwrap();
     let wrapper =
         std::fs::read_to_string(repo_root().join("docker/harness/pi-wrapper.sh")).unwrap();
     let exec_line = "exec /opt/node/bin/node /opt/harness/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js \"$@\"";
     assert!(wrapper.contains(exec_line));
     let patched = temp.join("pi-wrapper.sh");
+    // The probe was just written by this process. Exec'ing it directly fails with ETXTBSY
+    // whenever another test thread forks while the probe's write descriptor is open (the
+    // child keeps that descriptor until its own exec). The wrapper therefore execs the
+    // installed /bin/sh, which only reads the probe, exactly as the real line execs node
+    // with the pi bundle as an argument; environment and argv reach the probe unchanged.
     std::fs::write(
         &patched,
-        wrapper.replace(exec_line, &format!("exec {} \"$@\"", probe.display())),
+        wrapper.replace(
+            exec_line,
+            &format!("exec /bin/sh {} \"$@\"", probe.display()),
+        ),
     )
     .unwrap();
     let mut command = Command::new("/bin/sh");

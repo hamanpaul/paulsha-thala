@@ -59,7 +59,42 @@ fn install_with_model(
     per_subscription: u32,
     model: Option<&thala_domain::authorization::AgentModel>,
 ) -> (ClaimFacts, Budget) {
+    install_scoped(conn, name, None, global, per_subscription, model)
+}
+
+/// 同 `install_with_model`，可指定 claim 所屬 repo（`None` 沿用 fixture 預設）。
+fn install_scoped(
+    conn: &Connection,
+    name: &str,
+    repo: Option<&str>,
+    global: u32,
+    per_subscription: u32,
+    model: Option<&thala_domain::authorization::AgentModel>,
+) -> (ClaimFacts, Budget) {
     let mut facts = ClaimFactsBuilder::new(name).build();
+    if let Some(repo) = repo {
+        facts.claim.repo = thala_domain::ids::RepoId::from(repo);
+        // 目標分支 snapshot 的 key 含 repo；派工需要同 repo 的 tip。
+        if let Some(snapshot) = facts
+            .snapshots
+            .get(&thala_domain::snapshot::SnapshotKind::GitTargetTip)
+            .cloned()
+        {
+            let thala_domain::snapshot::SnapshotBody::GitTargetTip(mut tip) = snapshot.body else {
+                panic!("target tip snapshot has wrong body");
+            };
+            tip.repo = facts.claim.repo.clone();
+            facts.snapshots.insert(
+                thala_domain::snapshot::SnapshotKind::GitTargetTip,
+                thala_domain::snapshot::Snapshot::new(
+                    thala_domain::snapshot::SnapshotKind::GitTargetTip,
+                    snapshot.observed_seq,
+                    thala_domain::snapshot::SnapshotBody::GitTargetTip(tip),
+                )
+                .unwrap(),
+            );
+        }
+    }
     facts.authorization.max_concurrent_jobs_global = global;
     facts.authorization.max_concurrent_jobs_per_subscription = per_subscription;
     if let Some(model) = model {
@@ -446,6 +481,37 @@ fn s12a_slot_usage_counts_per_provider_by_harness() {
             (thala_domain::trial::ProviderKind::Anthropic, 1),
         ])
     );
+}
+
+// ---- F-PAR8（§8.4 第 3 點；RuntimeStatusView 並行度欄）----
+
+#[test]
+fn s12a_status_shows_concurrency_per_repo() {
+    // 同 repo 三張 claim 各有一個 launched builder job，另一 repo 一張：status 逐 repo 顯示 claim 數與 job 數；
+    // harvest 收取後歸零（無列）。
+    let conn = open_in_memory().unwrap();
+    let mut harvests = Vec::new();
+    for (name, repo) in [
+        ("ps-a1", "repo-a"),
+        ("ps-a2", "repo-a"),
+        ("ps-a3", "repo-a"),
+        ("ps-b1", "repo-b"),
+    ] {
+        let (facts, budget) = install_scoped(&conn, name, Some(repo), 9, 9, None);
+        let dispatched = record(&facts, &budget, "1");
+        assert_eq!(dispatch(&conn, &dispatched), DispatchOutcome::Dispatched);
+        harvests.push(launched_harvest(&conn, &dispatched, &budget));
+    }
+    let expected = BTreeMap::from([("repo-a".to_owned(), 3), ("repo-b".to_owned(), 1)]);
+    let status = facts::load_runtime_status(&conn, 100).unwrap();
+    assert_eq!(status.active_claims_per_repo, expected);
+    assert_eq!(status.active_jobs_per_repo, expected);
+    for harvest in &harvests {
+        harvest_job_result_with_usage(&conn, harvest, None, 20).unwrap();
+    }
+    let status = facts::load_runtime_status(&conn, 100).unwrap();
+    assert!(status.active_claims_per_repo.is_empty());
+    assert!(status.active_jobs_per_repo.is_empty());
 }
 
 // ---- F-RSV1、F-RSV2（§8.3；I-CC2）----

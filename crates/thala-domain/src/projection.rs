@@ -447,6 +447,12 @@ pub struct RuntimeStatusView {
     pub api_budgets: Vec<crate::release::ApiBudgetStatusView>,
     #[serde(default)]
     pub forge: Option<crate::forge::ExternalApiBudgetFacts>,
+    /// M5 §8.4：每 repo 目前有 active job 的根 claim 數（無列表示 0）。
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub active_claims_per_repo: std::collections::BTreeMap<String, u32>,
+    /// M5 §8.4：每 repo 目前 launched 且未收取的 builder／reviewer job 數。
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub active_jobs_per_repo: std::collections::BTreeMap<String, u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -1928,6 +1928,7 @@ pub fn load_runtime_status(
             .collect(),
         scanned_unix,
     });
+    let (active_claims_per_repo, active_jobs_per_repo) = load_repo_concurrency(connection)?;
     Ok(RuntimeStatusView {
         runtime_instance_id: load_runtime_instance(connection)?
             .map(|instance| instance.runtime_instance_id),
@@ -1942,7 +1943,40 @@ pub fn load_runtime_status(
         volumes: Vec::new(),
         api_budgets: Vec::new(),
         forge: None,
+        active_claims_per_repo,
+        active_jobs_per_repo,
     })
+}
+
+type RepoCounts = BTreeMap<String, u32>;
+
+/// M5 §8.4 第 3 點：每 repo 的 active 根 claim 數與 active job 數（launched 且未收取的 builder／reviewer job；
+/// 子 claim 的 job 歸到根 claim）。唯讀，不改任何既有列。
+fn load_repo_concurrency(
+    connection: &Connection,
+) -> Result<(RepoCounts, RepoCounts), StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT c.repo, count(DISTINCT c.root_claim_id), count(*)
+         FROM jobs j JOIN claims c ON c.claim_id = j.claim_id
+         WHERE j.state = 'launched' AND j.terminal_collected = 0
+           AND j.persona IN ('builder', 'reviewer')
+         GROUP BY c.repo",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, i64>(2)?,
+        ))
+    })?;
+    let mut claims = BTreeMap::new();
+    let mut jobs = BTreeMap::new();
+    for row in rows {
+        let (repo, claim_count, job_count) = row?;
+        claims.insert(repo.clone(), checked_count(claim_count, "active claim")?);
+        jobs.insert(repo, checked_count(job_count, "active job")?);
+    }
+    Ok((claims, jobs))
 }
 
 fn latest_skill_list(

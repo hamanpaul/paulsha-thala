@@ -1952,9 +1952,7 @@ type RepoCounts = BTreeMap<String, u32>;
 
 /// M5 §8.4 第 3 點：每 repo 的 active 根 claim 數與 active job 數（launched 且未收取的 builder／reviewer job；
 /// 子 claim 的 job 歸到根 claim）。唯讀，不改任何既有列。
-fn load_repo_concurrency(
-    connection: &Connection,
-) -> Result<(RepoCounts, RepoCounts), StoreError> {
+fn load_repo_concurrency(connection: &Connection) -> Result<(RepoCounts, RepoCounts), StoreError> {
     let mut statement = connection.prepare(
         "SELECT c.repo, count(DISTINCT c.root_claim_id), count(*)
          FROM jobs j JOIN claims c ON c.claim_id = j.claim_id

@@ -9,6 +9,7 @@ use thala_domain::agent::{ApiProfileRecord, HarnessKind};
 use thala_domain::budget::Units;
 use thala_domain::job::{LaunchRecord, UidPoolKind};
 use thala_domain::persona::Persona;
+use thala_domain::resource::ConcurrencyLimitRecord;
 
 /// All daemon paths are supplied by the caller; library code never consults HOME.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -181,6 +182,39 @@ pub struct DaemonConfig {
     pub uid_pools: BTreeMap<UidPoolKind, Vec<(u32, u32)>>,
     #[serde(default)]
     pub api_profiles: Vec<ApiProfileRecord>,
+    // M5 additive（§4.12）。缺欄＝None；壞值只停用此欄，不讓 daemon 啟動失敗（見 `tolerant_concurrency_limits`）。
+    #[serde(default, deserialize_with = "tolerant_concurrency_limits")]
+    pub concurrency_limits: Option<ConcurrencyLimitRecord>,
+}
+
+/// §4.12：解析 `concurrency_limits`。型別不合、未知欄位、非物件，或任一上限為 0（與 `validate()` 對
+/// 並行欄位的 positive 規則一致）皆為壞值，回 Err；`null` 等同未設定。
+fn parse_concurrency_limits(
+    raw: &serde_json::Value,
+) -> Result<Option<ConcurrencyLimitRecord>, String> {
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let record: ConcurrencyLimitRecord =
+        serde_json::from_value(raw.clone()).map_err(|error| error.to_string())?;
+    let zero_limit = record.global == 0
+        || record.default_per_subscription == 0
+        || record.per_subscription.values().any(|limit| *limit == 0)
+        || record.per_provider.values().any(|limit| *limit == 0);
+    if zero_limit {
+        return Err("concurrency_limits 的上限必須為正整數".into());
+    }
+    Ok(Some(record))
+}
+
+fn tolerant_concurrency_limits<'de, D>(
+    deserializer: D,
+) -> Result<Option<ConcurrencyLimitRecord>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    Ok(parse_concurrency_limits(&raw).unwrap_or(None))
 }
 
 fn default_discovery_interval_secs() -> u64 {
@@ -598,6 +632,116 @@ fn has_cargo_bin_component(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{json, Value};
+    use thala_domain::resource::ConcurrencyLimitRecord;
+    use thala_domain::trial::ProviderKind;
+
+    /// 不含 `concurrency_limits` 的最小 DaemonConfig JSON（即 M4 舊設定檔的形狀）。
+    fn legacy_config_json() -> Value {
+        json!({
+            "paths": runtime_paths_from(Path::new("/home/thala-test"), Path::new("/data/thala-test")),
+            "repo_dir": "/repo/thala-test",
+            "harness_tables": [],
+            "persona_uids": {},
+            "same_uid_execution_enabled": false,
+            "discovery_concurrency": 1,
+            "launch_quota_max_age_secs": 3600,
+            "job_timeout_secs": {},
+            "gate_timeout_secs": 60,
+            "straggler_grace_secs": 1,
+            "kill_grace_secs": 1,
+            "retention_secs": 3600,
+            "tick_interval_ms": 100,
+            "worktree_capacity": 2,
+            "job_git_identity": ["Test Agent", "agent@example.invalid"],
+            "powershell_bin": "pwsh",
+            "inherited_env": {},
+            "toolchain_executables": {}
+        })
+    }
+
+    fn parse_with_limits(limits: Value) -> DaemonConfig {
+        let mut raw = legacy_config_json();
+        raw["concurrency_limits"] = limits;
+        serde_json::from_value(raw).expect("壞值不得讓設定載入失敗")
+    }
+
+    #[test]
+    fn concurrency_limits_absent_in_legacy_file_is_none() {
+        let config: DaemonConfig = serde_json::from_value(legacy_config_json()).unwrap();
+        assert_eq!(config.concurrency_limits, None);
+        assert_eq!(config.repo_dir, "/repo/thala-test");
+    }
+
+    #[test]
+    fn concurrency_limits_legacy_file_loads_through_load_config() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("daemon.json");
+        std::fs::write(&path, serde_json::to_vec(&legacy_config_json()).unwrap()).unwrap();
+        let config = load_config(&path).expect("舊設定檔可讀");
+        assert_eq!(config.concurrency_limits, None);
+    }
+
+    #[test]
+    fn concurrency_limits_null_is_none() {
+        assert_eq!(parse_with_limits(Value::Null).concurrency_limits, None);
+    }
+
+    #[test]
+    fn concurrency_limits_valid_record_is_loaded_and_round_trips() {
+        let config = parse_with_limits(json!({
+            "global": 3,
+            "default_per_subscription": 3,
+            "per_provider": {"google_vertex": 2, "anthropic": 3}
+        }));
+        let expected = ConcurrencyLimitRecord {
+            global: 3,
+            default_per_subscription: 3,
+            per_subscription: BTreeMap::new(),
+            per_provider: BTreeMap::from([
+                (ProviderKind::GoogleVertex, 2),
+                (ProviderKind::Anthropic, 3),
+            ]),
+        };
+        assert_eq!(config.concurrency_limits, Some(expected.clone()));
+        let again: DaemonConfig =
+            serde_json::from_value(serde_json::to_value(&config).unwrap()).unwrap();
+        assert_eq!(again.concurrency_limits, Some(expected));
+    }
+
+    #[test]
+    fn concurrency_limits_bad_values_disable_only_that_item() {
+        let bad = [
+            json!({"global": -1, "default_per_subscription": 3}),
+            json!({"global": 0, "default_per_subscription": 3}),
+            json!({"global": 3, "default_per_subscription": 0}),
+            json!({"global": 3, "default_per_subscription": 3, "per_provider": {"google_vertex": 0}}),
+            json!({"global": 3, "default_per_subscription": 3, "per_subscription": {"x": 0}}),
+            json!({"global": "3", "default_per_subscription": 3}),
+            json!({"global": 3, "default_per_subscription": 3, "unknown": 1}),
+            json!({"global": 3, "default_per_subscription": 3, "per_provider": {"no_such_provider": 2}}),
+            json!(5),
+        ];
+        for limits in bad {
+            let config = parse_with_limits(limits.clone());
+            assert_eq!(config.concurrency_limits, None, "壞值應停用此項：{limits}");
+            assert_eq!(
+                config.repo_dir, "/repo/thala-test",
+                "其他欄位不受影響：{limits}"
+            );
+        }
+    }
+
+    #[test]
+    fn concurrency_limits_bad_value_does_not_block_load_config() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("daemon.json");
+        let mut raw = legacy_config_json();
+        raw["concurrency_limits"] = json!({"global": -1, "default_per_subscription": 3});
+        std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        let config = load_config(&path).expect("壞值不得讓 daemon 啟動失敗");
+        assert_eq!(config.concurrency_limits, None);
+    }
 
     #[test]
     fn verbatim_prefix_is_removed_for_display_paths() {

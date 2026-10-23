@@ -35,7 +35,7 @@ use thala_domain::resource::{
 use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
 use thala_domain::spec::VerificationKind;
 use thala_store::connection::Connection;
-use thala_store::write::{evidence_representable, HarvestOutcome, HarvestRecord};
+use thala_store::write::{evidence_representable, HarvestRecord};
 
 use crate::config::DaemonConfig;
 use crate::envelope_io::{read_json, read_limited_nofollow};
@@ -320,9 +320,9 @@ fn harvest_job(
         }
     }
     (result, evidence) = prepare_harvest_evidence(result, evidence);
-    // M5 first-review quality（§10.4）：每份 reviewer evidence 配一列 review_quality。quality 解析
-    // 永不失敗（parse_quality_block 一律回 Missing），寫入與 harvest 同一步驟（由 harvest 交易之外
-    // 的獨立交易寫入，見下方）；不影響 verdict。只在 harvest 實際收取時寫，避免重放時重寫（F-RQ5）。
+    // M5 first-review quality（§10.4 第 2～3 點）：每份 reviewer evidence 配一列 review_quality，
+    // 與 evidence 同一 harvest 交易寫入（HarvestRecord.quality）。quality 解析永不失敗（parse_quality_block
+    // 一律回 Missing），不影響 verdict；重放（AlreadyCollected）時 store 不寫列，避免 F-RQ5 多出列。
     let quality_record = evidence.as_ref().and_then(|evidence| {
         build_reviewer_quality_record(
             &facts.jobs,
@@ -396,9 +396,9 @@ fn harvest_job(
         settle,
         release,
         quota,
-        quality: None,
+        quality: quality_record,
     };
-    let harvest_job_outcome = thala_store::write::harvest_job_result_with_capability_before_commit_and_touched_paths_and_usage(
+    thala_store::write::harvest_job_result_with_capability_before_commit_and_touched_paths_and_usage(
         connection,
         &record,
         capability.as_ref(),
@@ -408,12 +408,6 @@ fn harvest_job(
         || crate::crash_point::crash_point(crate::crash_point::CrashPoint::CoreHarvestBeforeCommit),
     )
     .map_err(store_error)?;
-    // quality 列只在本次實際收取時寫一次；AlreadyCollected（重放）不重寫，避免 F-RQ5 多出列。
-    if !matches!(harvest_job_outcome, HarvestOutcome::AlreadyCollected) {
-        if let Some(quality) = quality_record {
-            thala_store::write::record_review_quality(connection, &quality).map_err(store_error)?;
-        }
-    }
     // Only the successful collector diagnoses an optional read failure. Retried transactions
     // cannot repeat it, and Core's existing log keeps diagnostics out of libtest's result lines.
     if let Some(error) = stdout_error {

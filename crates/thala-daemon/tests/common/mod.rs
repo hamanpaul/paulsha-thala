@@ -1453,6 +1453,7 @@ pub(super) fn daemon_config(
         object_import_timeout_secs: 120,
         uid_pools: BTreeMap::new(),
         api_profiles: Vec::new(),
+        quality_prompt_revision: "test".to_owned(),
     })
 }
 

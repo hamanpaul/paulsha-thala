@@ -14,6 +14,39 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
+// F-AUD11 CLI 邊界：uid-probe 必須有自己的無參數 clap 子命令，不能落回任意尾隨參數 stub。
+#[test]
+fn m5_aud11_exec_root_m5_items_fixed_argv_no_free_params() {
+    let s = Scratch::new("aud11-cli");
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_thala"))
+            .env_clear()
+            .env("HOME", &s.root)
+            .current_dir(&s.root)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let help = run(&["m5", "--help"]);
+    assert_eq!(help.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&help.stdout).contains("uid-probe"),
+        "{help:?}"
+    );
+    for args in [
+        vec!["m5", "uid-probe", "/etc/shadow"],
+        vec!["m5", "uid-probe", "--uid", "0"],
+        vec!["m5", "uid-probe", ""],
+    ] {
+        let output = run(&args);
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("參數格式錯誤"),
+            "{output:?}"
+        );
+    }
+}
+
 /// 測試用暫存目錄；Drop 時先把權限還原（chmod 000 目錄無法刪除），再整棵刪除。
 struct Scratch {
     root: PathBuf,

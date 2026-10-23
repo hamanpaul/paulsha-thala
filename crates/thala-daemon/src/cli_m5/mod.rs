@@ -1,6 +1,6 @@
 //! M5 CLI 子命令預切檔（規格 §4.14）。各包只改自己的子檔；`cli.rs` 只保留分派行。
 //!
-//! WP0：所有子命令皆為 clap stub（`#[command(hide = true)]`），執行時回「尚未實作」並以退出碼 2 結束。
+//! 未實作的子命令保留 clap stub（`#[command(hide = true)]`），回「尚未實作」並以退出碼 2 結束。
 //! 各包實作時取消隱藏並在本模組新增子檔（`trial.rs`、`intervene.rs`、`report.rs`、`shadow.rs`、
 //! `exit_gate.rs`、`ops.rs`、`m5_root.rs`）。
 
@@ -8,6 +8,8 @@ use std::collections::BTreeMap;
 
 use crate::cli::CliError;
 use crate::config::DaemonConfig;
+
+mod m5_root;
 
 /// stub 子命令的回覆文字（與 `cli_m4::NOT_IMPLEMENTED` 相同）。
 pub(crate) const NOT_IMPLEMENTED: &str = "尚未實作";
@@ -35,18 +37,24 @@ pub(crate) enum M5Command {
     Shadow(StubArgs),
     #[command(about = "ops 收據（尚未實作）", hide = true)]
     Ops(StubArgs),
-    #[command(about = "M5 root 專用檢查（尚未實作）", hide = true)]
-    M5(StubArgs),
+    #[command(about = "M5 root 專用檢查")]
+    M5 {
+        #[command(subcommand)]
+        command: m5_root::Command,
+    },
 }
 
 impl M5Command {
-    /// 分派到各子檔的 `run`。WP0 全部回 `NOT_IMPLEMENTED`（退出碼 2）。
+    /// 分派到各子檔的 `run`；其餘 stub 回 `NOT_IMPLEMENTED`（退出碼 2）。
     pub(crate) fn run(
         &self,
         config: &DaemonConfig,
         environment: &BTreeMap<String, String>,
     ) -> Result<String, CliError> {
-        let _ = (config, environment);
-        Err(CliError::Input(NOT_IMPLEMENTED))
+        let _ = environment;
+        match self {
+            Self::M5 { command } => command.run(config),
+            _ => Err(CliError::Input(NOT_IMPLEMENTED)),
+        }
     }
 }

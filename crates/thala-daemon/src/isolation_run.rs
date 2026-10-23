@@ -27,7 +27,9 @@ use thala_domain::job::JobRef;
 use thala_domain::trial::{isolation_verdict, IsolationProbeRecord, IsolationVerdict};
 
 use crate::config::DaemonConfig;
-use crate::probe_wire::{self, PeerSpec, PeerSurface, ProbeInput, ProbeOutput, MAX_WIRE_BYTES};
+use crate::probe_wire::{
+    self, PeerSpec, PeerSurface, ProbeInput, ProbeOutput, SelfDirSpec, MAX_WIRE_BYTES,
+};
 
 /// 探針的固定安裝路徑（`docker/Dockerfile` 的 `/opt/thala/bin`，§13.5 第 16 列）。
 pub(crate) const PROBE_BINARY: &str = "/opt/thala/bin/thala-isolation-probe";
@@ -218,6 +220,87 @@ pub(crate) fn record_probe(
     Ok(record)
 }
 
+/// 把 [`peer_targets`] 的 peer 清單與租約 UID 組成一次 BeforeAgent 探針的 [`ProbeSpec`]（固定
+/// 探針路徑、正式路徑以租約 UID 降權）。`active_lease_identity` 取不到的租約（非容器模式或缺租約）
+/// 是輸入錯誤，fail-closed：launch 不會對它跑探針。
+fn before_agent_spec(
+    connection: &Connection,
+    config: &DaemonConfig,
+    job: &JobRef,
+) -> Result<ProbeSpec, ProbeError> {
+    let (uid, gid) = crate::uid_lease::active_lease_identity(connection, job)
+        .map_err(io_to_probe_error)?
+        .ok_or_else(|| ProbeError::Input(format!("{}@{} 無有效租約 UID", job.job, job.attempt)))?;
+    let peers = peer_targets(connection, config, job).map_err(io_to_probe_error)?;
+    // self_dirs 供探針做 UID 重用殘留檢查（§9.1 第 2 點）：本 job 的 HOME 與 worktree。
+    let key = format!("{}@{}", job.job, job.attempt);
+    let claim = claim_of(connection, job).map_err(io_to_probe_error)?;
+    let paths = &config.paths;
+    let self_dirs = vec![
+        SelfDirSpec {
+            path: Path::new(&paths.job_home_root)
+                .join(&key)
+                .display()
+                .to_string(),
+            expected_names: Vec::new(),
+        },
+        SelfDirSpec {
+            path: Path::new(&paths.worktree_root)
+                .join(&claim)
+                .join(job.job.to_string())
+                .join(job.attempt.to_string())
+                .display()
+                .to_string(),
+            expected_names: Vec::new(),
+        },
+    ];
+    Ok(ProbeSpec {
+        binary: PathBuf::from(PROBE_BINARY),
+        uid,
+        gid,
+        drop_privileges: true,
+        timeout: PROBE_TIMEOUT,
+        input: ProbeInput { peers, self_dirs },
+    })
+}
+
+/// 規格 §9.1 第 2 點、§13.4「探針前置」掛點（WP8）：wrapper 啟動前以租約 UID 跑 BeforeAgent 探針，
+/// 寫入 `isolation_probes` 一列。探針本身失敗（`run_probe` 回錯、schema 拒收等）回 `Err`，由
+/// `launch.rs` 記 doctor `ProbeResultRejected` 並**繼續 launch**——探針失敗不阻擋既有 launch 流程
+/// 以外的行為。真正的判定（`Leak`／`Diverged`／…）在 agent 結束、`AgentExited` 列也寫後由
+/// [`job_isolation_verdict`] 完成。
+pub(crate) fn run_before_agent_probe(
+    connection: &Connection,
+    config: &DaemonConfig,
+    job: &JobRef,
+) -> Result<IsolationProbeRecord, ProbeError> {
+    let spec = before_agent_spec(connection, config, job)?;
+    record_probe(connection, job, JobCheckpointKind::BeforeAgent, &spec)
+}
+
+/// 測試用接線（WP8-3b F-ISO5 integration fixture）：與 [`run_before_agent_probe`] 同路徑，但允許注入
+/// 假探針的二進位且 `drop_privileges=false`（非 root 測試環境無法 setuid）；錯誤以 `io::Error` 回傳，
+/// 避免把 `pub(crate)` 的 [`ProbeError`] 暴露在 crate 邊界。
+#[cfg(any(test, feature = "test-support"))]
+pub fn run_before_agent_probe_for_test(
+    connection: &Connection,
+    config: &DaemonConfig,
+    job: &JobRef,
+    binary: &Path,
+) -> io::Result<IsolationProbeRecord> {
+    let mut spec = before_agent_spec(connection, config, job)
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    spec.binary = binary.to_path_buf();
+    spec.drop_privileges = false;
+    record_probe(connection, job, JobCheckpointKind::BeforeAgent, &spec)
+        .map_err(|error| io::Error::other(error.to_string()))
+}
+
+/// 把 spec 組建過程的 `io::Error`（取租約、列 peer、查 claim 失敗）轉為 [`ProbeError::Input`]。
+fn io_to_probe_error(error: io::Error) -> ProbeError {
+    ProbeError::Input(error.to_string())
+}
+
 /// 規格 §9.1 第 2 點：launch 前以 root 視角列出 peer 路徑（其他 active 租約的 worktree、job HOME、
 /// skill／input 快照、attempt object 目錄、各自 UID 的 `/proc/<pid>/environ`／`fd`，以及 `/state`）。
 /// `exists_in_root_view` 由 root 的 stat 決定，探針的 ENOENT 只在路徑確實存在時才計為「被擋」（F-ISO7）。
@@ -343,7 +426,7 @@ fn proc_pids_with_uid(proc_root: &Path, uid: u32) -> io::Result<Vec<u32>> {
 /// （fail-closed，不得當 Clean）。`attempts`／`denied`／`leaked` 任一不一致（leaked 以集合比較）→ `Diverged`，
 /// 且先於 domain 判定：只在某一側出現的 leaked 也是「agent 期間權限被改」。兩側一致才交給 domain 的
 /// `isolation_verdict` 判 `Leak`（兩側同樣洩漏）、`Residue` 或 `Clean`。
-pub(crate) fn job_isolation_verdict(connection: &Connection, job: &JobRef) -> IsolationVerdict {
+pub fn job_isolation_verdict(connection: &Connection, job: &JobRef) -> IsolationVerdict {
     let Ok(probes) = thala_store::facts::load_isolation_probes(connection) else {
         return IsolationVerdict::Missing { job: job.clone() };
     };
@@ -679,6 +762,57 @@ mod tests {
             job_isolation_verdict(&connection, &at(9)),
             IsolationVerdict::Missing { job: at(9) },
             "從未寫入探針的 attempt 不得當 Clean"
+        );
+    }
+
+    /// F-ISO5（daemon 側，WP8-3b 的 launch 前置接線）：launch 前 BeforeAgent 探針經 pipe 收到 leaked，
+    /// 寫入 `isolation_probes` 一列；再補一列 AgentExited（由 harvest 接線填寫，本測試用同一只假探針
+    /// 模擬）也 leaked，使 `job_isolation_verdict` 判 Leak（suspect／blocked 的 downstream 接線屬於較晚
+    /// 的子任務，本測試只驗取列與判定）。
+    #[test]
+    fn m5_iso5_before_agent_probe_writes_row_and_leak_marks() {
+        let _guard = SCRIPT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 假探針：兩 checkpoint 都輸出 leaked。
+        let leaked_body =
+            r#"{"attempts":2,"denied":1,"leaked":["/peer/secret"],"residue_found":0}"#;
+        let binary = fake_probe(dir.path(), &format!("cat >/dev/null; echo '{leaked_body}'"));
+
+        let connection = seeded_connection();
+        seed_lease(&connection, "job-1:1", "job-1", 39_999, false);
+        let config = peer_config(dir.path());
+
+        // launch 前：BeforeAgent 列由本包的接線（`run_before_agent_probe`）寫入。
+        let mut spec = before_agent_spec(&connection, &config, &job()).expect("spec");
+        spec.binary = binary;
+        spec.drop_privileges = false;
+        let before = record_probe(&connection, &job(), JobCheckpointKind::BeforeAgent, &spec)
+            .expect("before-agent row");
+        assert_eq!(before.checkpoint, JobCheckpointKind::BeforeAgent);
+        assert_eq!(before.leaked, vec!["/peer/secret".to_string()]);
+
+        // agent 結束後：AgentExited 列（harvest 接線填寫，這裡用同一只假探針模擬）。
+        let after = record_probe(&connection, &job(), JobCheckpointKind::AgentExited, &spec)
+            .expect("agent-exited row");
+        assert_eq!(after.leaked, vec!["/peer/secret".to_string()]);
+
+        assert_eq!(
+            thala_store::facts::load_isolation_probes(&connection)
+                .expect("load")
+                .len(),
+            2,
+            "BeforeAgent 與 AgentExited 各一列"
+        );
+
+        // F-ISO5 判定：兩側都 leaked → Leak。
+        assert_eq!(
+            job_isolation_verdict(&connection, &job()),
+            IsolationVerdict::Leak {
+                job: job(),
+                paths: vec!["/peer/secret".to_string()]
+            },
+            "leaked → Leak（suspect/blocked 由 downstream 接線處理）"
         );
     }
 

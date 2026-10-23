@@ -18,7 +18,7 @@ pub mod gates;
 pub mod github;
 pub mod harvest;
 pub mod installer;
-mod isolation_run;
+pub mod isolation_run;
 pub mod judgment_provider;
 pub mod launch;
 pub mod layout;

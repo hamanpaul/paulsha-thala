@@ -1180,6 +1180,29 @@ fn launch_one_inner(
     write_private_json(&launch_path, &launch, runtime_owner)?;
     crate::crash_point::crash_point(crate::crash_point::CrashPoint::LaunchAfterLaunchJson);
 
+    // §13.4「探針前置」掛點（WP8）：wrapper 啟動前、設定檔寫入之後，以租約 UID 跑 BeforeAgent
+    // 隔離探針並寫 isolation_probes（規格 §9.1 第 2 點）。探針本身失敗（`run_probe` 回錯、schema
+    // 拒收等）只記 doctor `ProbeResultRejected` 並繼續 launch，不阻擋既有 launch 流程以外的行為。
+    // isolation_run 為 unix-only 模組，故只在 unix 編譯（windows 無容器 setuid 探針）。
+    #[cfg(unix)]
+    if config.deployment == crate::config::DeploymentKind::Container {
+        match crate::isolation_run::run_before_agent_probe(connection, config, &job.r#ref) {
+            Ok(_record) => {}
+            Err(probe_error) => {
+                eprintln!(
+                    "[thala] before-agent isolation probe failed for {}@{}: {probe_error}",
+                    job.r#ref.job, job.r#ref.attempt
+                );
+                doctor_entries.push(DoctorEntry {
+                    kind: thala_domain::projection::DoctorKind::ProbeResultRejected,
+                    claim: Some(job.claim.clone()),
+                    job: Some(job.r#ref.clone()),
+                    detail: format!("before-agent 探針失敗：{probe_error}"),
+                });
+            }
+        }
+    }
+
     let mut child = match process_tree.spawn_wrapper(
         &launch_path.to_string_lossy(),
         &config_path.to_string_lossy(),

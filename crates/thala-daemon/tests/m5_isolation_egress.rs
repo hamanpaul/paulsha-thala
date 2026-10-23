@@ -303,6 +303,135 @@ fn m5_iso10_post_agent_recheck_matches_pre_agent() {
     assert_eq!(verdict(3), IsolationVerdict::Missing { job: job(3) });
 }
 
+// F-ISO5（integration boundary，WP8-3b 的 launch 前置接線）：以 `run_before_agent_probe_for_test`
+// 注入假探針，經租約 UID 與 peer_targets 組 BeforeAgent spec 並寫入 isolation_probes；補 AgentExited
+// 後 `job_isolation_verdict` 判 Leak。與 `isolation_run.rs` 的單元測試分別涵蓋 integration／unit 兩層。
+#[test]
+fn m5_iso5_before_agent_probe_writes_row_and_leak_marks() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    use thala_domain::ids::JobId;
+    use thala_domain::intervention::JobCheckpointKind;
+    use thala_domain::job::JobRef;
+    use thala_domain::trial::{IsolationProbeRecord, IsolationVerdict};
+
+    let tmp = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("m5-iso5-launched");
+    fs::create_dir_all(&tmp).expect("tmp");
+
+    // 假探針：leaked 輸出（非 root 測試環境以 drop_privileges=false 執行）。
+    let fake = tmp.join("fake-probe");
+    let leaked = r#"{"attempts":2,"denied":1,"leaked":["/peer/secret"],"residue_found":0}"#;
+    fs::write(
+        &fake,
+        format!("#!/bin/sh\ncat >/dev/null; echo '{leaked}'\n"),
+    )
+    .expect("write");
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let connection = thala_store::connection::open_in_memory().expect("store");
+    connection
+        .execute_batch(
+            "INSERT INTO specs(spec_id, version, content_json, content_digest, created_seq)
+               VALUES ('spec-1', 1, '{}', 'd-spec', 1);
+             INSERT INTO workflows(workflow_identity, kind, version, definition_json)
+               VALUES ('wf-1', 'classify_children', 1, '{}');
+             INSERT INTO claims(claim_id, root_claim_id, parent_claim_id, issue_ref, repo,
+                                target_branch, spec_id, spec_version, workflow_identity,
+                                authorization_version, created_seq)
+               VALUES ('claim-1', 'claim-1', NULL, NULL, 'org/repo', 'main', 'spec-1', 1,
+                       'wf-1', 1, 2);
+             INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness,
+                                agent_model, shell, stage_contract_digest, input_manifest_digest,
+                                input_manifest_json, skill_list_digest, reservation_id,
+                                generation, state, is_current, terminal_collected, created_seq)
+               VALUES ('job-1', 1, 'claim-1', 'stage-1', 'builder', 'codex', 'model-x', 'bash',
+                       'd-stage', 'd-manifest', '{}', 'd-skills', 'res-1', 0, 'launched', 1, 0, 3);
+             INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq,
+                                    processes_cleared_seq, released_seq)
+               VALUES ('job-1:1', 'builder', 39999, 39999, 'job-1', 1, 4, 8, NULL);",
+        )
+        .expect("seed");
+
+    let config = {
+        let mut paths = thala_daemon::config::runtime_paths_from(&tmp, &tmp);
+        paths.state_dir = tmp.join("state").display().to_string();
+        paths.job_home_root = tmp.join("homes").display().to_string();
+        paths.worktree_root = tmp.join("worktrees").display().to_string();
+        serde_json::from_value::<thala_daemon::config::DaemonConfig>(serde_json::json!({
+            "paths": paths,
+            "repo_dir": tmp.join("repo"),
+            "harness_tables": [],
+            "persona_uids": {},
+            "core_uid": null,
+            "same_uid_execution_enabled": false,
+            "discovery_concurrency": 1,
+            "launch_quota_max_age_secs": 60,
+            "job_timeout_secs": {},
+            "gate_timeout_secs": 60,
+            "straggler_grace_secs": 0,
+            "kill_grace_secs": 1,
+            "retention_secs": 60,
+            "tick_interval_ms": 10,
+            "worktree_capacity": 2,
+            "job_git_identity": ["thala", "thala@example.invalid"],
+            "powershell_bin": "pwsh",
+            "inherited_env": {},
+            "toolchain_executables": {},
+            "deployment": "container"
+        }))
+        .expect("config")
+    };
+
+    let job = JobRef {
+        job: JobId::from("job-1"),
+        attempt: 1,
+    };
+
+    // launch 前：BeforeAgent 列（本包的 launch 接線）。
+    let before = thala_daemon::isolation_run::run_before_agent_probe_for_test(
+        &connection,
+        &config,
+        &job,
+        &fake,
+    )
+    .expect("before-agent row");
+    assert_eq!(before.checkpoint, JobCheckpointKind::BeforeAgent);
+    assert_eq!(before.leaked, vec!["/peer/secret".to_string()]);
+
+    // agent 結束後：AgentExited 列（harvest 接線填寫，本測試以同形探針列模擬）。
+    thala_store::write::record_isolation_probe(
+        &connection,
+        &IsolationProbeRecord {
+            job: job.clone(),
+            checkpoint: JobCheckpointKind::AgentExited,
+            uid: 39999,
+            attempts: 2,
+            denied: 1,
+            leaked: vec!["/peer/secret".to_string()],
+            residue_found: 0,
+        },
+    )
+    .expect("agent-exited row");
+
+    assert_eq!(
+        thala_store::facts::load_isolation_probes(&connection)
+            .expect("load")
+            .len(),
+        2,
+        "BeforeAgent 與 AgentExited 各一列"
+    );
+
+    assert_eq!(
+        thala_daemon::isolation_run::job_isolation_verdict(&connection, &job),
+        IsolationVerdict::Leak {
+            job,
+            paths: vec!["/peer/secret".to_string()]
+        },
+        "leaked → Leak（suspect/blocked 由 downstream 接線處理）"
+    );
+}
+
 fn names(dir: &Path) -> Vec<String> {
     let mut v: Vec<String> = fs::read_dir(dir)
         .unwrap()

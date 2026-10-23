@@ -66,6 +66,22 @@ pub(super) fn queue_claim_files(
     ship: bool,
     approved: bool,
 ) -> ClaimFacts {
+    queue_claim_files_with_resync(
+        fixture, connection, name, base, files, ship, approved, false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)] // Keep the one Resync fixture variant explicit at its call site.
+fn queue_claim_files_with_resync(
+    fixture: &mut RepoFixture,
+    connection: &Connection,
+    name: &str,
+    base: &CommitId,
+    files: &[(&str, &[u8])],
+    ship: bool,
+    approved: bool,
+    allow_resync: bool,
+) -> ClaimFacts {
     fixture
         .cli
         .run_with_timeout(
@@ -90,6 +106,60 @@ pub(super) fn queue_claim_files(
     let mut facts: ClaimFacts = serde_json::from_value(json).unwrap();
     facts.authorization.max_concurrent_jobs_global = 8;
     facts.authorization.max_concurrent_jobs_per_subscription = 8;
+    if allow_resync {
+        facts
+            .authorization
+            .allowed_git_operations
+            .insert(GitOperationKind::Resync);
+        let candidate = facts.candidates.first().expect("accepted candidate");
+        let thala_domain::candidate::CandidateIdentity::Git { tree, .. } = &candidate.identity
+        else {
+            panic!("accepted candidate is a git candidate");
+        };
+        let ref_name = format!("refs/thala/candidates/{}/{}", facts.claim.id, candidate.id);
+        fixture
+            .cli
+            .run_with_timeout(
+                ["update-ref", ref_name.as_str(), source.as_ref()],
+                Duration::from_secs(10),
+            )
+            .unwrap();
+        let operation = thala_domain::ids::OperationId::from(format!("{name}-candidate-ref"));
+        let requested_seq = Seq(facts.observed_seq.0 + 20);
+        facts.git_operations.push(GitOperation {
+            id: operation.clone(),
+            claim: facts.claim.id.clone(),
+            kind: GitOperationKind::CreateCandidateRef,
+            expected_source: Some(source.clone()),
+            expected_target: None,
+            strategy: None,
+            expected_result: Some(thala_domain::git_operation::ExpectedResult::ResultTree(
+                tree.clone(),
+            )),
+            ship_candidate: None,
+            candidate: Some(candidate.id.clone()),
+            child_candidate: None,
+            requested_seq,
+            result: Some(thala_domain::git_operation::GitOperationResult::Succeeded {
+                receipt: None,
+                ship_candidate: None,
+                pr_number: None,
+                resync: None,
+                archive: None,
+                completed_seq: Seq(requested_seq.0 + 1),
+            }),
+        });
+        facts
+            .candidate_refs
+            .push(thala_domain::candidate::CandidateRefRecord {
+                claim: facts.claim.id.clone(),
+                candidate: candidate.id.clone(),
+                ref_name,
+                created_by: operation,
+                recycled_by: None,
+                retain_until_unix: None,
+            });
+    }
     facts.budgets.push(
         Budget::new(
             BudgetId::from(format!("{name}-budget")),
@@ -986,23 +1056,35 @@ fn m5_que3_non_head_auto_resync_under_continuous_target_advance() {
         true,
         true,
     );
-    let b = queue_claim(
+    let b = queue_claim_files_with_resync(
         &mut fixture,
         &connection,
         "que3-b",
         &base,
-        b"b\n",
+        &[("que3-b.txt", b"b\n")],
+        true,
         false,
-        false,
+        true,
     );
-    let c = queue_claim(
+    let c = queue_claim_files_with_resync(
         &mut fixture,
         &connection,
         "que3-c",
         &base,
-        b"c\n",
+        &[("que3-c.txt", b"c\n")],
+        true,
         false,
+        true,
+    );
+    let d = queue_claim_files_with_resync(
+        &mut fixture,
+        &connection,
+        "que3-d",
+        &base,
+        &[("que3-d.txt", b"d\n")],
+        true,
         false,
+        true,
     );
     let config = fixture_config(&fixture, &a);
     let mut tips = TargetTipWatch::default();
@@ -1020,7 +1102,7 @@ fn m5_que3_non_head_auto_resync_under_continuous_target_advance() {
                 .any(|ship| ship.expected_target.commit == moved),
             "round {round}：head 必須在新 tip 自動重建"
         );
-        for claim in [&a, &b, &c] {
+        for claim in [&a, &b, &c, &d] {
             assert!(
                 !asks_main_agent(&connection, claim),
                 "round {round}：{} 不得需要介入：{:?}",
@@ -1028,14 +1110,75 @@ fn m5_que3_non_head_auto_resync_under_continuous_target_advance() {
                 rendered(&connection, claim)
             );
         }
+        for claim in [&b, &c, &d] {
+            let now = load(&connection, claim);
+            assert!(
+                now.git_operations.iter().any(|operation| {
+                    operation.kind == GitOperationKind::Resync
+                        && operation
+                            .expected_target
+                            .as_ref()
+                            .is_some_and(|target| target.commit == moved)
+                        && matches!(
+                            operation.result,
+                            Some(thala_domain::git_operation::GitOperationResult::Succeeded {
+                                resync: Some(_),
+                                ..
+                            })
+                        )
+                }),
+                "round {round}：非 head {} 必須對新 target 自動完成 Resync：{:?}",
+                claim.claim.id,
+                now.git_operations
+            );
+        }
         tips_seen.push(moved);
     }
+    let manual_recovery_decisions: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM decisions WHERE origin = 'manual_recovery'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let manual_recovery_requests: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM answer_requests WHERE origin = 'manual_recovery'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(manual_recovery_decisions, 0);
+    assert_eq!(manual_recovery_requests, 0);
+    assert!(thala_store::facts::load_interventions(&connection)
+        .unwrap()
+        .is_empty());
     harvest_ship_gate(&connection, &a, "integration-gate", true);
     for _ in 0..4 {
         tick(&connection, &config, &mut fixture, &mut tips);
     }
     let merged = main_tip(&fixture);
     assert_ne!(Some(&merged), tips_seen.last(), "A 以沿用的 approval merge");
+    for _ in 0..8 {
+        let b_now = load(&connection, &b);
+        if b_now
+            .ship_candidates
+            .iter()
+            .any(|ship| ship.expected_target.commit == merged)
+        {
+            break;
+        }
+        let ready_jobs = b_now
+            .jobs
+            .iter()
+            .filter(|job| job.current && matches!(job.state, JobState::Ready))
+            .cloned()
+            .collect::<Vec<_>>();
+        for job in ready_jobs {
+            harvest_pass(&connection, &b, &job);
+        }
+        tick(&connection, &config, &mut fixture, &mut tips);
+    }
     let b_now = load(&connection, &b);
     assert!(b_now.merge_queue.is_head);
     assert!(
@@ -1043,9 +1186,12 @@ fn m5_que3_non_head_auto_resync_under_continuous_target_advance() {
             .ship_candidates
             .iter()
             .any(|ship| ship.expected_target.commit == merged),
-        "非 head 的 B 成為 head 後在最新 tip 自動重建"
+        "非 head 的 B 成為 head 後在最新 tip 自動重建：tip={merged} ships={:?} operations={:?} rendered={:?}",
+        b_now.ship_candidates,
+        b_now.git_operations,
+        rendered(&connection, &b)
     );
-    for claim in [&b, &c] {
+    for claim in [&b, &c, &d] {
         assert!(
             !asks_main_agent(&connection, claim),
             "{:?}",
@@ -1428,6 +1574,43 @@ fn p4_reviewer_sees_only_conflict_resolution_diff() {
         .map(|region| region.file.as_str())
         .collect::<BTreeSet<_>>();
     assert_eq!(files, BTreeSet::from(["shared.txt"]), "{diff:?}");
+    let resolution_patch = git_stdout(
+        &flow.fixture,
+        &[
+            "diff",
+            flow.conflicted.result_tree.as_ref(),
+            flow.resolved_tree.as_ref(),
+        ],
+    );
+    let CandidateIdentity::Git { base, .. } = &flow.resolution.identity else {
+        panic!("resolution candidate is a git candidate");
+    };
+    let resolved_commit = flow
+        .fixture
+        .cli
+        .resolve_ref("refs/heads/p4-b-resolved")
+        .unwrap()
+        .unwrap();
+    let full_candidate_patch = git_stdout(
+        &flow.fixture,
+        &["diff", base.as_ref(), resolved_commit.as_ref()],
+    );
+    assert!(
+        resolution_patch.contains("from-a-and-b"),
+        "{resolution_patch}"
+    );
+    assert!(
+        !resolution_patch.contains("p4-b-only.txt"),
+        "{resolution_patch}"
+    );
+    assert!(
+        !resolution_patch.contains("only in b"),
+        "{resolution_patch}"
+    );
+    assert!(
+        full_candidate_patch.contains("only in b"),
+        "counterexample must exist in the full candidate diff: {full_candidate_patch}"
+    );
     assert!(
         thala_domain::ship_candidate::resolution_within_hunks(
             &diff,
@@ -1590,6 +1773,47 @@ fn p4_daemon_conflict_resolution_chain_reaches_derived_approval() {
                 action.contains(flow.conflicted.id.as_ref()) && action.starts_with("請主 agent")
             })
         {
+            // The same daemon facts also admit the qualified scope path: the judgment stub must
+            // produce a DerivedApproval bound to this resolution candidate.
+            use thala_domain::judgment::{JudgmentPoint, QualificationKey};
+            let qualification = QualificationKey {
+                model_rev: "fixture-model".into(),
+                criteria_rev: "fixture-criteria".into(),
+                schema_rev: "fixture-schema".into(),
+                domain: "conflict-scope".into(),
+                dataset_rev: "fixture-dataset".into(),
+            };
+            let mut qualified_facts = now.clone();
+            qualified_facts.authorization.auto_adopt_judgment.insert(
+                JudgmentPoint::ConflictResolutionScope,
+                qualification.clone(),
+            );
+            let judgment = thala_testkit::judgment_stub::JudgmentStub::answer(
+                JudgmentPoint::ConflictResolutionScope,
+                serde_json::json!({"scope_unchanged": true}),
+                qualification,
+            );
+            let history = ConflictPreviewHistory::new(
+                &qualified_facts,
+                &flow.fixture.cli,
+                Some(&flow.connection),
+            );
+            let Derivation::Continue(qualified_step) =
+                thala_domain::next_step::derive_next_step(&qualified_facts, &history, &judgment)
+            else {
+                panic!("qualified conflict scope derivation must continue");
+            };
+            assert!(matches!(
+                qualified_step.trace.derived_approval.as_ref(),
+                Some(thala_domain::decision::DecisionKind::DerivedApproval {
+                    new_source,
+                    ..
+                }) if new_source == &resolution_id
+            ));
+            assert!(qualified_step.trace.judgments.iter().any(|record| {
+                record.request.point == JudgmentPoint::ConflictResolutionScope
+                    && record.outcome == thala_domain::judgment::JudgmentOutcome::Adopted
+            }));
             // scope 判斷未 qualified（DeterministicFallback）→ 規則路徑：主 agent 核准衝突範圍。
             thala_store::write::request_answer(
                 &flow.connection,

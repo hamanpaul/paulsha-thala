@@ -396,6 +396,7 @@ fn harvest_job(
         settle,
         release,
         quota,
+        quality: None,
     };
     let harvest_job_outcome = thala_store::write::harvest_job_result_with_capability_before_commit_and_touched_paths_and_usage(
         connection,

@@ -855,6 +855,7 @@ fn m5_wit1_witness_consistent_after_normal_run() {
         )),
         release: Some(entry("wit1-release", LedgerKind::Release, 8, None, None)),
         quota: None,
+        quality: None,
     };
     write::harvest_job_result(&conn, &record, 20).unwrap();
     write::close_claim(&conn, &facts.claim.id, &done_closure("wit1"), 30, 60).unwrap();

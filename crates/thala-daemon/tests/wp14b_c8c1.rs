@@ -53,6 +53,7 @@ fn gate_input_facts(
         head.clone(),
         DiscoveryRecord {
             harness: HarnessKind::Codex,
+            unavailable_reason: None,
             cli_present: false,
             version: None,
             available_models: Vec::new(),

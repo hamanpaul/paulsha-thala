@@ -459,6 +459,7 @@ fn m3_wp10_core_consumes_rediscovered_unavailable_agent_and_projects_doctor_stat
         .clone();
     let discovery = DiscoveryRecord {
         harness: HarnessKind::Codex,
+        unavailable_reason: None,
         cli_present: true,
         version: Some("fake-codex".into()),
         available_models: vec![model.model.clone()],
@@ -535,6 +536,7 @@ fn m3_wp10_core_reinventories_expired_login_failure_and_updates_doctor_status() 
     let model = thala_testkit::builders::builder_model();
     let expired = DiscoveryRecord {
         harness: HarnessKind::Codex,
+        unavailable_reason: None,
         cli_present: true,
         version: Some("fake-codex".into()),
         available_models: vec![model.model.clone()],
@@ -717,6 +719,7 @@ fn s17_2_real_job_quota_error_marks_exhausted() {
         .saturating_sub(60);
     let primary_discovery = DiscoveryRecord {
         harness: HarnessKind::Codex,
+        unavailable_reason: None,
         cli_present: true,
         version: Some("fake-codex".into()),
         available_models: vec![primary_model.model.clone()],
@@ -729,6 +732,7 @@ fn s17_2_real_job_quota_error_marks_exhausted() {
     };
     let alternate_discovery = DiscoveryRecord {
         harness: HarnessKind::Claude,
+        unavailable_reason: None,
         cli_present: true,
         version: Some("fake-claude".into()),
         available_models: vec![alternate_model.model.clone()],
@@ -933,6 +937,7 @@ fn s11_12_external_ready_binding_survives_daemon_launch_and_core_tick() {
         .saturating_sub(60);
     let discovery = DiscoveryRecord {
         harness: HarnessKind::Codex,
+        unavailable_reason: None,
         cli_present: true,
         version: Some("fake-codex".into()),
         available_models: vec![model],
@@ -1365,6 +1370,7 @@ fn m3_wp10_r11_real_daemon_launches_conflict_builder_from_ship_candidate_ref() {
         .saturating_sub(60);
     let discovery = DiscoveryRecord {
         harness: HarnessKind::Codex,
+        unavailable_reason: None,
         cli_present: true,
         version: Some("fake-codex".into()),
         available_models: vec![model.clone()],
@@ -1680,6 +1686,7 @@ fn m3_wp10_r16_real_core_rejects_stale_conflict_approval_after_harvesting_new_re
         if !models.is_empty() {
             discovered.push(thala_domain::agent::DiscoveryRecord {
                 harness,
+                unavailable_reason: None,
                 cli_present: true,
                 version: Some(version.into()),
                 available_models: models,
@@ -2979,6 +2986,7 @@ fn install_adopted_builder_claim(
         .clone();
     let discovery = DiscoveryRecord {
         harness: HarnessKind::Codex,
+        unavailable_reason: None,
         cli_present: true,
         version: Some("fake-codex".into()),
         available_models: vec![model],
@@ -3359,6 +3367,7 @@ fn m3_wp10_r2_collected_builder_commit_creates_candidate_ref_with_result_tree() 
     });
     discovered.push(DiscoveryRecord {
         harness: HarnessKind::Claude,
+        unavailable_reason: None,
         cli_present: true,
         version: Some("fake-claude".into()),
         available_models: vec!["haiku".into()],
@@ -3782,6 +3791,7 @@ fn c8_c_confirmed_absent_job_is_harvested_and_next_attempt_generation_plus_one()
         .as_secs();
     let discovery = DiscoveryRecord {
         harness: HarnessKind::Codex,
+        unavailable_reason: None,
         cli_present: true,
         version: Some("fake-codex".into()),
         available_models: vec![model.clone()],
@@ -4044,6 +4054,7 @@ fn c8_no_expected_build_job_continues_after_confirmed_exit() {
         .clone();
     let discovery = DiscoveryRecord {
         harness: HarnessKind::Codex,
+        unavailable_reason: None,
         cli_present: true,
         version: Some("fake-codex".into()),
         available_models: vec![model],
@@ -4301,6 +4312,7 @@ fn m2_adv_08_resync_child_ref_written_in_same_operation() {
         .clone();
     let discovery = DiscoveryRecord {
         harness: HarnessKind::Codex,
+        unavailable_reason: None,
         cli_present: true,
         version: Some("fake-codex".into()),
         available_models: vec![model],
@@ -4556,6 +4568,7 @@ fn s7_2_duplicate_dispatch_is_idempotent() {
         .as_secs();
     let discovery = DiscoveryRecord {
         harness: HarnessKind::Codex,
+        unavailable_reason: None,
         cli_present: true,
         version: Some("fake-codex".into()),
         available_models: vec![model.clone()],
@@ -5258,6 +5271,7 @@ fn s7_2_superseded_ready_job_releases_reservation() {
     let alternate = authorization.allowed_agent_models[0].clone();
     let discovery = DiscoveryRecord {
         harness: HarnessKind::Codex,
+        unavailable_reason: None,
         cli_present: true,
         version: Some("fake-codex".into()),
         available_models: vec![alternate.model.clone()],
@@ -5574,6 +5588,7 @@ fn core_loop_open_claim_fixture_with(
         .clone();
     let discovery = DiscoveryRecord {
         harness: HarnessKind::Codex,
+        unavailable_reason: None,
         cli_present: true,
         version: Some("fake-codex".into()),
         available_models: vec![model],
@@ -5694,6 +5709,7 @@ fn run_wp10_capacity_core_case(job_count: usize, core_first: bool) {
         .clone();
     let discovery = DiscoveryRecord {
         harness: HarnessKind::Codex,
+        unavailable_reason: None,
         cli_present: true,
         version: Some("fake-codex".into()),
         available_models: vec![model],

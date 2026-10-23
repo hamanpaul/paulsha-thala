@@ -7,6 +7,7 @@ use rusqlite::OptionalExtension;
 use thala_domain::agent::{
     gate_verdict_from_exit, BuildLocationFacts, DiscoverySignalKind, HarnessKind, LoginState,
 };
+use thala_domain::authorization::AgentModel;
 use thala_domain::budget::{
     LedgerEntry, LedgerKind, SettlementKey, Units, UsageRecord, UsageSourceKind,
 };
@@ -18,7 +19,8 @@ use thala_domain::decision::DecisionOrigin;
 use thala_domain::decision::{Decision, DecisionKind};
 use thala_domain::digest::Digest;
 use thala_domain::evidence::{
-    Evidence, EvidenceProducer, EvidenceSubject, EvidenceVerdict, Finding, Provenance,
+    parse_quality_block, Evidence, EvidenceProducer, EvidenceSubject, EvidenceVerdict, Finding,
+    Provenance, ReviewQualityRecord,
 };
 use thala_domain::ids::{DecisionId, EvidenceId, LedgerEntryId, Seq};
 use thala_domain::job::{
@@ -335,6 +337,19 @@ fn harvest_job(
         }
     }
     (result, evidence) = prepare_harvest_evidence(result, evidence);
+    // M5 first-review quality（§10.4 第 2～3 點）：每份 reviewer evidence 配一列 review_quality，
+    // 與 evidence 同一 harvest 交易寫入（HarvestRecord.quality）。quality 解析永不失敗（parse_quality_block
+    // 一律回 Missing），不影響 verdict；重放（AlreadyCollected）時 store 不寫列，避免 F-RQ5 多出列。
+    let quality_record = evidence.as_ref().and_then(|evidence| {
+        build_reviewer_quality_record(
+            &facts.jobs,
+            job,
+            &launch,
+            &result,
+            evidence,
+            &config.quality_prompt_revision,
+        )
+    });
     // D-27：builder 的 harvest 會匯入 attempt 物件（寫共用 store）並可能更新 builder ref，都是 git 效果；
     // 閘門關閉時本輪不收取此 job，稍後重試（與 processes_cleared 為 false 的提前返回相同）。
     if job.persona == thala_domain::persona::Persona::Builder
@@ -425,6 +440,7 @@ fn harvest_job(
         settle,
         release,
         quota,
+        quality: quality_record,
     };
     thala_store::write::harvest_job_result_with_capability_before_commit_and_touched_paths_and_usage(
         connection,
@@ -1433,6 +1449,55 @@ fn build_evidence(
     Evidence::new(value, job.persona).ok()
 }
 
+/// §10.4 第 2～3 點：從 reviewer 輸出的 quality 區塊解析並組建 review_quality 列。與 build_evidence
+/// 的 reviewer 分支同條件（Harness + Reviewer + Completed）；quality 解析永不失敗（一律回 Missing），
+/// 因此绝不改变 verdict 或让 harvest 失敗。builder 由受審 candidate 的 origin job 推得（查不到為
+/// None）。recorded_seq 由 store 寫入時分配，這裡填 0。
+fn build_reviewer_quality_record(
+    jobs: &[Job],
+    job: &Job,
+    launch: &thala_domain::job::LaunchRecord,
+    result: &JobResult,
+    evidence: &Evidence,
+    quality_prompt_revision: &str,
+) -> Option<ReviewQualityRecord> {
+    if !matches!(launch.kind, thala_domain::job::LaunchKind::Harness) {
+        return None;
+    }
+    if evidence.provenance.persona != thala_domain::persona::Persona::Reviewer {
+        return None;
+    }
+    let payload = match &result.outcome {
+        JobOutcome::Completed { payload } => payload,
+        _ => return None,
+    };
+    let capture = parse_quality_block(payload);
+    Some(ReviewQualityRecord {
+        evidence: evidence.id.clone(),
+        claim: evidence.claim.clone(),
+        stage: job.stage.clone(),
+        reviewer: evidence.provenance.agent_model.clone(),
+        builder: candidate_origin_builder(&evidence.provenance.candidate_origin, jobs),
+        capture,
+        prompt_revision: quality_prompt_revision.to_owned(),
+        recorded_seq: Seq(0),
+    })
+}
+
+/// 從 candidate origin job 的 JobRef 推得 builder agent＋model；在 jobs 查不到則為 None。
+fn candidate_origin_builder(
+    origin: &Option<thala_domain::candidate::CandidateOrigin>,
+    jobs: &[Job],
+) -> Option<AgentModel> {
+    match origin {
+        Some(thala_domain::candidate::CandidateOrigin::JobOutput(job_ref)) => jobs
+            .iter()
+            .find(|job| job.r#ref == *job_ref)
+            .map(|job| job.agent_model.clone()),
+        _ => None,
+    }
+}
+
 fn evidence_source(
     facts: &thala_domain::facts::ClaimFacts,
     job: &Job,
@@ -2422,8 +2487,12 @@ mod tests {
     use thala_domain::authorization::AgentModel;
     use thala_domain::candidate::CandidateOrigin;
     use thala_domain::evidence::{EvidenceProducer, EvidenceSubject, EvidenceVerdict, Provenance};
-    use thala_domain::ids::{CandidateId, ClaimId, JobId};
+    use thala_domain::evidence::{QualityCaptureKind, QualityMissingReason};
+    use thala_domain::ids::ReservationId;
+    use thala_domain::ids::{CandidateId, ClaimId, JobId, StageId};
     use thala_domain::job::JobRef;
+    use thala_domain::job::{InputManifest, LaunchKind, LaunchRecord};
+    use thala_domain::job::{JobState, Shell};
     use thala_domain::persona::Persona;
     use thala_domain::workflow::WorkflowKind;
 
@@ -4470,6 +4539,364 @@ mod tests {
             let port = crate::platform::unix::process_tree_port(BTreeMap::new());
             harvest_ready_jobs(&connection, &config, "wp7-runtime", &git, &port, 3001).unwrap();
             assert_eq!(fs::read_to_string(path).unwrap(), diagnostic);
+        }
+    }
+
+    /// 共同（F-RQ1／F-RQ8）：一座 reviewer + Harness 情境，供 quality 相關單元測試复用。
+    /// payload 直接喂給 JobResult 的 Completed 資料；evidence 以「含 findings 的 Fail」
+    /// 建模（findings 決定 verdict，quality 不影響）。
+    fn reviewer_scenario(
+        claim_id: &str,
+        payload: serde_json::Value,
+    ) -> (Job, LaunchRecord, JobResult) {
+        let claim = ClaimId::from(claim_id);
+        let job_ref = JobRef {
+            job: JobId::from("job-rq-scenario"),
+            attempt: 1,
+        };
+        let model = AgentModel {
+            harness: "codex".into(),
+            model: "m-r".into(),
+        };
+        let input = InputManifest {
+            skill_list_digest: Digest::of(&"input"),
+            required_skill_digests: BTreeSet::new(),
+            seed_inputs: BTreeMap::new(),
+            candidate_input: Some(CandidateId::from("c0")),
+            ship_candidate_input: None,
+            memory_bundle: None,
+            expected_build: None,
+        };
+        let job = Job {
+            r#ref: job_ref.clone(),
+            claim: claim.clone(),
+            stage: StageId::from("review-1"),
+            persona: Persona::Reviewer,
+            agent_model: model.clone(),
+            shell: Shell::Bash,
+            stage_contract_digest: Digest::of(&"stage"),
+            input: input.clone(),
+            reservation: ReservationId::from("reservation-rq"),
+            generation: 1,
+            state: JobState::Ready,
+            last_runtime_envelope: None,
+            current: true,
+        };
+        let launch = LaunchRecord {
+            format_version: 1,
+            job: job_ref.clone(),
+            claim: claim.clone(),
+            stage: job.stage.clone(),
+            persona: Persona::Reviewer,
+            kind: LaunchKind::Harness,
+            agent_model: model.clone(),
+            shell: Shell::Bash,
+            shell_program: "bash".into(),
+            stage_contract_digest: job.stage_contract_digest,
+            input_manifest_digest: Digest::of(&"input"),
+            skill_list_digest: Digest::of(&"input"),
+            materialized_skills: Vec::new(),
+            skill_mount: "skills".into(),
+            runtime_instance_id: "ri-rq".into(),
+            nonce: "nonce-rq".into(),
+            isolation: thala_domain::job::JobIsolation::SameUidOptIn,
+            worktree_path: None,
+            job_home: "home".into(),
+            argv: Vec::new(),
+            env: BTreeMap::new(),
+            uid_gid: None,
+            timeout_secs: 60,
+            launch_commit: None,
+            worktrees_before: BTreeSet::new(),
+            seed_digests: BTreeMap::new(),
+            checkout_baseline_digest: None,
+            build_input: Some(BuildInputKind::CurrentCandidate),
+        };
+        let result: JobResult = serde_json::from_value(serde_json::json!({
+            "binding": {
+                "job": job_ref,
+                "stage_contract_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+                "input_manifest_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+                "runtime_instance_id": "ri-rq",
+                "resolved_agent_model": {"harness": "codex", "model": "m-r"},
+                "actual_build": null
+            },
+            "outcome": {"completed": {"payload": payload}},
+            "used_skills": [],
+            "result_seq": 0,
+            "terminal_exit": 0
+        }))
+        .expect("valid result");
+        (job, launch, result)
+    }
+
+    /// Build a valid reviewer evidence source for the quality fixtures. The candidate origin points
+    /// at a builder job which is intentionally absent from `facts.jobs`, so its quality builder is
+    /// correctly unresolved (`None`).
+    fn reviewer_facts(job: &mut Job, launch: &mut LaunchRecord) -> thala_domain::facts::ClaimFacts {
+        use thala_domain::plan::StageOutput;
+        use thala_testkit::builders::ClaimFactsBuilder;
+
+        let mut facts = ClaimFactsBuilder::development_m3()
+            .accepted_candidate("tree-rq", "T0")
+            .build();
+        let candidate = facts
+            .candidates
+            .first()
+            .expect("reviewer fixture has a candidate")
+            .id
+            .clone();
+        let stage = facts
+            .plan
+            .as_ref()
+            .and_then(|plan| {
+                plan.stages.iter().find(|stage| {
+                    stage.persona == Persona::Reviewer
+                        && stage.outputs.contains(&StageOutput::Review)
+                })
+            })
+            .expect("development fixture has a reviewer stage")
+            .clone();
+
+        job.claim = facts.claim.id.clone();
+        job.input.candidate_input = Some(candidate);
+        job.stage = stage.id.clone();
+        job.stage_contract_digest = stage.contract_digest();
+        launch.claim = job.claim.clone();
+        launch.stage = job.stage.clone();
+        launch.stage_contract_digest = job.stage_contract_digest;
+        launch.input_manifest_digest = Digest::of(&job.input);
+        facts.jobs.clear();
+        facts
+    }
+
+    #[test]
+    fn r23_missing_quality_keeps_verdict_unchanged() {
+        // 共同（F-RQ1）：相同 findings 分別搭配有 quality 與無 quality 的 payload；兩者皆經
+        // 真實 build_evidence 推導 verdict，避免用手工預設的 verdict 形成同義反覆斷言。
+        let (mut job, mut launch, result_without_quality) = reviewer_scenario(
+            "claim-r23",
+            serde_json::json!({
+                "findings": [{"id": "finding-1", "disposition": "repair"}]
+            }),
+        );
+        let facts = reviewer_facts(&mut job, &mut launch);
+        let mut result_with_quality = result_without_quality.clone();
+        let JobOutcome::Completed { payload } = &mut result_with_quality.outcome else {
+            panic!("reviewer scenario completes with a payload");
+        };
+        payload["quality"] = serde_json::json!({
+            "correctness": 5,
+            "maintainability": 4,
+            "scope_discipline": 3,
+            "test_change_quality": 2
+        });
+
+        let evidence_without_quality =
+            build_evidence(&facts, &job, &launch, &result_without_quality)
+                .expect("findings produce reviewer evidence without quality");
+        let evidence_with_quality = build_evidence(&facts, &job, &launch, &result_with_quality)
+            .expect("findings produce reviewer evidence with quality");
+        assert_eq!(
+            evidence_without_quality.verdict, evidence_with_quality.verdict,
+            "quality must not change the findings-derived verdict"
+        );
+        assert!(matches!(
+            &evidence_without_quality.verdict,
+            EvidenceVerdict::Fail { findings }
+                if findings.len() == 1 && findings[0].id == "finding-1"
+        ));
+
+        let record = build_reviewer_quality_record(
+            &facts.jobs,
+            &job,
+            &launch,
+            &result_without_quality,
+            &evidence_without_quality,
+            "m5-quality-1",
+        )
+        .expect("harvest records a review_quality row even without quality");
+        assert_eq!(
+            record.capture,
+            QualityCaptureKind::Missing {
+                reason: QualityMissingReason::Absent
+            }
+        );
+        assert_eq!(record.builder, None);
+        assert_eq!(record.prompt_revision, "m5-quality-1");
+
+        // 沒有 findings 的 payload 仍產生 Pass evidence；quality 缺漏不讓 harvest 回傳 None。
+        let (mut pass_job, mut pass_launch, pass_result) =
+            reviewer_scenario("claim-r23-pass", serde_json::json!({ "findings": [] }));
+        let pass_facts = reviewer_facts(&mut pass_job, &mut pass_launch);
+        let pass_evidence = build_evidence(&pass_facts, &pass_job, &pass_launch, &pass_result)
+            .expect("reviewer payload without findings still produces evidence");
+        assert_eq!(pass_evidence.verdict, EvidenceVerdict::Pass);
+        let pass_record = build_reviewer_quality_record(
+            &pass_facts.jobs,
+            &pass_job,
+            &pass_launch,
+            &pass_result,
+            &pass_evidence,
+            "m5-quality-1",
+        )
+        .expect("missing quality does not make harvest omit its quality record");
+        assert_eq!(
+            pass_record.capture,
+            QualityCaptureKind::Missing {
+                reason: QualityMissingReason::Absent
+            }
+        );
+    }
+
+    #[test]
+    fn r23_builder_bound_from_candidate_origin_job() {
+        let (mut reviewer_job, mut reviewer_launch, result) =
+            reviewer_scenario("claim-r23-builder", serde_json::json!({ "findings": [] }));
+        let mut facts = reviewer_facts(&mut reviewer_job, &mut reviewer_launch);
+        let mut evidence = build_evidence(&facts, &reviewer_job, &reviewer_launch, &result)
+            .expect("reviewer scenario produces evidence");
+
+        let builder_ref = JobRef {
+            job: JobId::from("job-r23-builder"),
+            attempt: 2,
+        };
+        let builder_model = AgentModel {
+            harness: "claude".into(),
+            model: "claude-haiku-5-5".into(),
+        };
+        let mut builder_job = reviewer_job.clone();
+        builder_job.r#ref = builder_ref.clone();
+        builder_job.persona = Persona::Builder;
+        builder_job.agent_model = builder_model.clone();
+        facts.jobs.push(builder_job);
+        evidence.provenance.candidate_origin = Some(CandidateOrigin::JobOutput(builder_ref));
+
+        let record = build_reviewer_quality_record(
+            &facts.jobs,
+            &reviewer_job,
+            &reviewer_launch,
+            &result,
+            &evidence,
+            "m5-quality-1",
+        )
+        .expect("completed reviewer evidence records quality");
+        assert_eq!(record.builder, Some(builder_model));
+        assert_eq!(record.reviewer, reviewer_job.agent_model);
+        assert_ne!(record.builder, Some(record.reviewer.clone()));
+
+        let non_job_origins = [
+            CandidateOrigin::Imported,
+            CandidateOrigin::Resync {
+                from: CandidateId::from("candidate-parent"),
+                new_base: "base-commit".into(),
+            },
+            CandidateOrigin::ConflictResolution {
+                from: CandidateId::from("candidate-parent"),
+                ship_candidate: "ship-parent".into(),
+            },
+            CandidateOrigin::ChildOutput(ClaimId::from("claim-child")),
+            CandidateOrigin::Archive {
+                from: CandidateId::from("candidate-parent"),
+            },
+        ];
+        for origin in non_job_origins {
+            evidence.provenance.candidate_origin = Some(origin);
+            let record = build_reviewer_quality_record(
+                &facts.jobs,
+                &reviewer_job,
+                &reviewer_launch,
+                &result,
+                &evidence,
+                "m5-quality-1",
+            )
+            .expect("completed reviewer evidence records quality");
+            assert_eq!(record.builder, None);
+        }
+
+        for origin in [
+            Some(CandidateOrigin::JobOutput(JobRef {
+                job: JobId::from("missing-builder"),
+                attempt: 2,
+            })),
+            None,
+        ] {
+            evidence.provenance.candidate_origin = origin;
+            let record = build_reviewer_quality_record(
+                &facts.jobs,
+                &reviewer_job,
+                &reviewer_launch,
+                &result,
+                &evidence,
+                "m5-quality-1",
+            )
+            .expect("completed reviewer evidence records quality");
+            assert_eq!(record.builder, None);
+        }
+    }
+
+    #[test]
+    fn r23_quality_block_errors_are_recorded_not_fatal_in_harvest() {
+        // 共同（F-RQ8）：quality 區塊格式錯誤時，build_reviewer_quality_record 把對應 reason
+        // 寫入 capture，永不 panic、永不改變 verdict，harvest 因此不會失敗。
+        let cases: &[(&str, serde_json::Value, bool)] = &[
+            (
+                "malformed-non-integer",
+                serde_json::json!({
+                    "findings": [],
+                    "quality": {"correctness": "high", "maintainability": 2, "scope_discipline": 3, "test_change_quality": 1}
+                }),
+                true,
+            ),
+            (
+                "out-of-range",
+                serde_json::json!({
+                    "findings": [],
+                    "quality": {"correctness": 6, "maintainability": 2, "scope_discipline": 3, "test_change_quality": 1}
+                }),
+                true,
+            ),
+            (
+                "incomplete-three-dims",
+                serde_json::json!({
+                    "findings": [],
+                    "quality": {"correctness": 5, "maintainability": 4, "scope_discipline": 3}
+                }),
+                true,
+            ),
+            ("missing-key", serde_json::json!({"findings": []}), true),
+            (
+                "reported-four-dims",
+                serde_json::json!({
+                    "findings": [],
+                    "quality": {"correctness": 5, "maintainability": 4, "scope_discipline": 3, "test_change_quality": 1}
+                }),
+                false,
+            ),
+        ];
+        for (name, payload, is_missing) in cases {
+            let (mut job, mut launch, result) =
+                reviewer_scenario(&format!("claim-{name}"), payload.clone());
+            let facts = reviewer_facts(&mut job, &mut launch);
+            let evidence = build_evidence(&facts, &job, &launch, &result)
+                .unwrap_or_else(|| panic!("{name}: reviewer evidence must not fail"));
+            let record = build_reviewer_quality_record(
+                &facts.jobs,
+                &job,
+                &launch,
+                &result,
+                &evidence,
+                "m5-quality-1",
+            )
+            .unwrap_or_else(|| panic!("{name}: build_reviewer_quality_record must not fail"));
+            match &record.capture {
+                QualityCaptureKind::Missing { .. } => {
+                    assert!(*is_missing, "{name}: expected Missing")
+                }
+                QualityCaptureKind::Reported { .. } => {
+                    assert!(!*is_missing, "{name}: expected Reported")
+                }
+            }
         }
     }
 }

@@ -913,6 +913,7 @@ fn launch_one_inner(
     let skill_mount_text = launch_record_path_text(&skill_mount)?;
     if !gate_job {
         let payload_path = absolute_path(&job_home)?.join("payload.json");
+        let quality_prompt_revision = config.quality_prompt_revision.clone();
         let mut prompt = build_prompt(
             initial_facts,
             stage,
@@ -920,6 +921,7 @@ fn launch_one_inner(
             Path::new(&skill_mount_text),
             &receipt.skills,
             usage_reporting,
+            &quality_prompt_revision,
         );
         if config.deployment == crate::config::DeploymentKind::Container
             && stage.persona == thala_domain::persona::Persona::Builder
@@ -1504,6 +1506,7 @@ fn build_prompt(
     skill_mount: &Path,
     materialized_skills: &[(String, thala_domain::digest::Digest)],
     usage_reporting_required: bool,
+    quality_prompt_revision: &str,
 ) -> String {
     let mut prompt = String::from("# Required skills\n");
     if stage.required_skill_names.is_empty() {
@@ -1580,11 +1583,36 @@ fn build_prompt(
     prompt.push_str("\nstage: ");
     prompt.push_str(stage.id.as_ref());
 
+    if stage.persona == thala_domain::persona::Persona::Reviewer {
+        prompt.push_str("\n\n# Quality\n");
+        prompt.push_str(&reviewer_quality_prompt(quality_prompt_revision));
+    }
+
     prompt.push_str("\n\n# Output\n請將結果寫入 `");
     prompt.push_str(&payload_path.to_string_lossy());
     prompt.push_str("`。\n");
     m5_prompt_section_hook();
     prompt
+}
+
+/// §10.4 第 1 點：Reviewer 的「Quality（選填）」指示段落。version 是此指示的版本號，
+/// 只進 review_quality.prompt_revision；不改變 Stage，故 stage_contract_digest 不變（F-RQ3）。
+fn reviewer_quality_prompt(version: &str) -> String {
+    let mut out = String::new();
+    out.push_str(
+        "\n\nyou may also rate the candidate on a 1..=5 scale. Quality does NOT affect your \
+findings or verdict: report it purely as documentation of the candidate, never to change the \
+review result.\n\n",
+    );
+    out.push_str("top-level output (optional):\n`");
+    out.push_str(
+        "\"quality\": {\"correctness\": <1..=5>, \"maintainability\": <1..=5>, \
+\"scope_discipline\": <1..=5>, \"test_change_quality\": <1..=5>}`\n\n",
+    );
+    out.push_str("quality_prompt_revision: ");
+    out.push_str(version);
+    out.push('\n');
+    out
 }
 
 fn absolute_path(path: &Path) -> io::Result<PathBuf> {
@@ -2289,6 +2317,7 @@ mod prompt_contract_tests {
             skill_mount,
             &materialized,
             true,
+            "prompt-contract",
         );
         let headings = prompt
             .lines()
@@ -2346,6 +2375,7 @@ mod prompt_contract_tests {
             skill_mount,
             &materialized,
             true,
+            "prompt-contract",
         );
         let required_skills = prompt_without_skills
             .split("# Required skills\n")
@@ -2381,6 +2411,7 @@ mod prompt_contract_tests {
             skill_mount,
             &materialized,
             true,
+            "prompt-contract",
         );
         let skills = reporting
             .split("\n# Skills\n")
@@ -2423,6 +2454,7 @@ mod prompt_contract_tests {
             skill_mount,
             &materialized,
             false,
+            "prompt-contract",
         );
         let skills = no_reporting
             .split("\n# Skills\n")
@@ -2432,13 +2464,154 @@ mod prompt_contract_tests {
         assert!(skills.contains("請勿加入 `skill_usage_reported` 或 `used_skills`"));
         assert!(!skills.contains("本 harness 須回報"));
 
-        let empty = build_prompt(&facts, &stage, payload_path, skill_mount, &[], true);
+        let empty = build_prompt(
+            &facts,
+            &stage,
+            payload_path,
+            skill_mount,
+            &[],
+            true,
+            "prompt-contract",
+        );
         let skills = empty
             .split("\n# Skills\n")
             .nth(1)
             .and_then(|section| section.split("\n# Goal").next())
             .expect("skills section");
         assert!(skills.contains("（name、digest）：\n無\n"), "{skills}");
+    }
+
+    #[test]
+    fn r23_reviewer_prompt_has_quality_section_that_does_not_change_output_shape() {
+        let facts = ClaimFactsBuilder::new("claim-rq3-quality").build();
+        let stage = facts
+            .plan
+            .as_ref()
+            .expect("fixture plan")
+            .stages
+            .iter()
+            .find(|stage| stage.id.as_ref() == "review")
+            .expect("review stage")
+            .clone();
+
+        let prompt = build_prompt(
+            &facts,
+            &stage,
+            std::path::Path::new("/tmp/job-home/payload.json"),
+            std::path::Path::new("/tmp/job-home-skills/job@1"),
+            &[],
+            true,
+            "m5-quality-1",
+        );
+
+        // §13.4 共同：「# Quality」段存在、包含版本號與四維度提示、並明訂 quality 不影響 findings / verdict。
+        let quality = prompt
+            .split("# Quality\n")
+            .nth(1)
+            .and_then(|section| section.split("\n# Output").next())
+            .expect("quality section");
+        assert!(
+            quality.contains("quality_prompt_revision: m5-quality-1"),
+            "{quality}"
+        );
+        for dimension in [
+            "correctness",
+            "maintainability",
+            "scope_discipline",
+            "test_change_quality",
+        ] {
+            assert!(quality.contains(dimension), "{quality}");
+        }
+        assert!(quality.contains("1..=5"), "{quality}");
+        assert!(
+            quality.contains("Quality does NOT affect your findings or verdict"),
+            "{quality}"
+        );
+
+        // 共同：quality 段只出现在 review stage；build stage 的 heading 列表不含「# Quality」。
+        let build_stage = facts
+            .plan
+            .as_ref()
+            .expect("fixture plan")
+            .stages
+            .iter()
+            .find(|stage| stage.id.as_ref() == "build")
+            .expect("build stage")
+            .clone();
+        let build_prompt_text = build_prompt(
+            &facts,
+            &build_stage,
+            std::path::Path::new("/tmp/job-home/payload.json"),
+            std::path::Path::new("/tmp/job-home-skills/job@1"),
+            &[],
+            true,
+            "m5-quality-1",
+        );
+        assert!(
+            !build_prompt_text.contains("# Quality"),
+            "{build_prompt_text}"
+        );
+    }
+
+    // F-RQ3：quality 段只追加在 prompt 文字，不改變 Stage，故 stage_contract_digest 不變。
+    // build_reviewer_quality_record / reviewer_scenario 是 harvest.rs 私有 helper，跨檔取用
+    // 不便；（3）併入 harvest 任務。這裡只驗（1）（2）。
+    #[test]
+    fn r23_quality_prompt_does_not_change_stage_contract_digest() {
+        let facts = ClaimFactsBuilder::new("claim-rq3-digest").build();
+        let stage = facts
+            .plan
+            .as_ref()
+            .expect("fixture plan")
+            .stages
+            .iter()
+            .find(|stage| stage.id.as_ref() == "review")
+            .expect("review stage")
+            .clone();
+
+        let d1 = stage.contract_digest();
+
+        let prompt_a = build_prompt(
+            &facts,
+            &stage,
+            std::path::Path::new("/tmp/job-home/payload.json"),
+            std::path::Path::new("/tmp/job-home-skills/job@1"),
+            &[],
+            true,
+            "rev-a",
+        );
+        let prompt_b = build_prompt(
+            &facts,
+            &stage,
+            std::path::Path::new("/tmp/job-home/payload.json"),
+            std::path::Path::new("/tmp/job-home-skills/job@1"),
+            &[],
+            true,
+            "rev-b",
+        );
+
+        // (1) 兩份 prompt 不相等，且各自含自己的 quality_prompt_revision。
+        assert_ne!(prompt_a, prompt_b);
+        assert!(
+            prompt_a.contains("quality_prompt_revision: rev-a"),
+            "{prompt_a}"
+        );
+        assert!(
+            !prompt_a.contains("quality_prompt_revision: rev-b"),
+            "{prompt_a}"
+        );
+        assert!(
+            prompt_b.contains("quality_prompt_revision: rev-b"),
+            "{prompt_b}"
+        );
+        assert!(
+            !prompt_b.contains("quality_prompt_revision: rev-a"),
+            "{prompt_b}"
+        );
+
+        // (2) 呼叫 build_prompt 前後，stage.contract_digest() 與 d1 相等。
+        // 若 build_prompt 在內部改動 Stage，斷言即失效，故本測試可區分。
+        assert_eq!(stage.contract_digest(), d1);
     }
 }
 

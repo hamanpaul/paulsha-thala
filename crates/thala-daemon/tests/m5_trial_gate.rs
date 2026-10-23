@@ -925,10 +925,13 @@ fn s18_1_freeze_binds_target_repo_branches_and_base_commit() {
 // ---- WP4-4：lane open/close（規格 §5.4 第 2～4 點；F-LNE4、F-LNE8）----
 
 use rusqlite::Connection;
+use thala_domain::authorization::Authorization;
 use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
-use thala_domain::ids::{BudgetId, SpecId};
+use thala_domain::child_claim::{child_spawn_evaluation, ChildClaimAllowanceRecord};
+use thala_domain::git_operation::GitOperationKind;
+use thala_domain::ids::{BudgetId, ChildName, ClaimId, SpecId};
 use thala_domain::projection::{SubmitPlacementRecord, SubmitRecord};
-use thala_domain::workflow::Workflow;
+use thala_domain::workflow::{ChildClaimDeclaration, Workflow};
 use thala_store::connection::open_in_memory;
 use thala_testkit::builders::ClaimFactsBuilder;
 
@@ -1010,14 +1013,26 @@ fn lane_freeze(
     freeze
 }
 
-/// 以 lane 提交的 coverage root claim（無 issue、target＝m5-trial）。
+/// 以 lane 提交的 coverage root claim（無 issue、target＝m5-trial、無子 claim 授權）。
 fn submit_coverage(
     conn: &Connection,
     freeze: &thala_domain::measurement::MeasurementFreezeRecord,
     workflow: &Workflow,
     lane_id: &str,
     number: u32,
-) -> Result<thala_domain::ids::ClaimId, thala_store::connection::StoreError> {
+) -> Result<ClaimId, thala_store::connection::StoreError> {
+    submit_coverage_as(conn, freeze, workflow, lane_id, number, None)
+}
+
+/// 同 [`submit_coverage`]；`allowance` 為 Some 時父授權帶子 claim 授權（可派生子 claim）。
+fn submit_coverage_as(
+    conn: &Connection,
+    freeze: &thala_domain::measurement::MeasurementFreezeRecord,
+    workflow: &Workflow,
+    lane_id: &str,
+    number: u32,
+    allowance: Option<ChildClaimAllowanceRecord>,
+) -> Result<ClaimId, thala_store::connection::StoreError> {
     let facts = ClaimFactsBuilder::new(&format!("cov-{number}")).build();
     let mut spec = facts.spec.clone();
     spec.id = SpecId::from(format!("spec-cov-{number}"));
@@ -1028,8 +1043,7 @@ fn submit_coverage(
         Units(100),
     )
     .expect("budget");
-    let mut authorization = facts.authorization.clone();
-    authorization.measurement_freeze = Some(freeze.freeze_digest);
+    let authorization = coverage_authorization(&facts.authorization, freeze, allowance);
     let record = SubmitRecord {
         claim: facts.claim.id.clone(),
         issue: None,
@@ -1081,12 +1095,38 @@ fn m5_lne4_lane_cap_refuses_dilution() {
     )
     .expect("開 coverage lane");
 
-    // 前 6 張 coverage root claim 依序通過。
-    for number in 1..=6 {
+    // 第 1 張根 claim 帶子 claim 授權；其子 claim 經 Core 派生並掛同一 lane，但不計入 cap（只計根 claim）。
+    let parent_workflow = with_child_declaration(&workflow);
+    submit_coverage_as(
+        &conn,
+        &freeze,
+        &parent_workflow,
+        &lane.lane_id,
+        1,
+        Some(child_allowance()),
+    )
+    .expect("第 1 張（帶子授權的根）應通過");
+    for number in 2..=5 {
         submit_coverage(&conn, &freeze, &workflow, &lane.lane_id, number)
             .unwrap_or_else(|error| panic!("第 {number} 張應通過：{error:?}"));
     }
-    // lane 內根 claim 數恰好等于 cap（6）。
+    let child = spawn_child(&conn, &freeze, &parent_workflow, 1);
+    assert_eq!(
+        thala_store::facts::load_claim_lane(&conn, &child)
+            .unwrap()
+            .as_deref(),
+        Some(lane.lane_id.as_str()),
+        "子 claim 應掛在父的 lane"
+    );
+    // 子 claim 不計：根 claim 數仍為 5。
+    let listed = thala_store::facts::load_measurement_lanes(&conn).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].1, 5, "子 claim 不計入 lane 根 claim 數");
+
+    // 第 6 張根 claim 仍通過（lane_usage 5 < cap 6）。
+    submit_coverage(&conn, &freeze, &workflow, &lane.lane_id, 6)
+        .unwrap_or_else(|error| panic!("第 6 張應通過：{error:?}"));
+    // lane 內根 claim 數恰好等於 cap（6）。
     let listed = thala_store::facts::load_measurement_lanes(&conn).unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].1, 6, "coverage lane 根 claim 數應為 cap 6");
@@ -1149,6 +1189,152 @@ fn m5_lne8_lane_open_requires_signoff_reference() {
         "空白簽註應印出 REFUSED：{stderr}"
     );
     assert_eq!(lane_rows(&site.config), 1, "空白簽註不得新增列");
+}
+
+/// 子 claim 的 spec 模板（佔位符 `{parent_claim}`、`{child_name}`）。
+const CHILD_TEMPLATE: &str = r#"{"id":"{parent_claim}~{child_name}","version":1,"goal":"research","scope":"scope","non_goals":[],"constraints":[],"acceptance_criteria":[{"id":"ac","statement":"statement","verification":{"review":{"independence":"none"}},"gherkin":[]}],"derived_from":null,"jev_fields":{"task_class":null,"sizing_inputs":null,"uncertainty":null,"candidate_context":null,"agent_model_context":[]}}"#;
+
+/// 父 workflow：宣告一個子名稱 `research`（其餘與 `workflow` 相同）。
+fn with_child_declaration(workflow: &Workflow) -> Workflow {
+    let mut parent = workflow.clone();
+    parent.children = vec![ChildClaimDeclaration {
+        name: ChildName::from("research"),
+        workflow: workflow.identity(),
+        spec_template: CHILD_TEMPLATE.into(),
+    }];
+    parent
+}
+
+/// 父授權的子 claim allowance：可建 1 個 `research`，每個預留 10 單位。
+fn child_allowance() -> ChildClaimAllowanceRecord {
+    ChildClaimAllowanceRecord {
+        allowed_children: BTreeSet::from([ChildName::from("research")]),
+        budget_units_per_child: Units(10),
+        total_budget_units: Units(10),
+        max_children: 1,
+    }
+}
+
+/// coverage 提交用的授權：綁凍結 digest；帶 allowance 時補足子 claim 派生所需的 git 操作集合。
+fn coverage_authorization(
+    base: &Authorization,
+    freeze: &thala_domain::measurement::MeasurementFreezeRecord,
+    allowance: Option<ChildClaimAllowanceRecord>,
+) -> Authorization {
+    let mut authorization = base.clone();
+    authorization.measurement_freeze = Some(freeze.freeze_digest);
+    if allowance.is_some() {
+        authorization.allowed_git_operations = [
+            GitOperationKind::FormShipCandidate,
+            GitOperationKind::Merge,
+            GitOperationKind::CreateCandidateRef,
+            GitOperationKind::Resync,
+        ]
+        .into_iter()
+        .collect();
+    }
+    authorization.child_claim_allowance = allowance;
+    authorization
+}
+
+/// 由根 claim（`cov-<number>`）的事實經 Core 純判定 `child_spawn_evaluation` 與 store spawn 交易建立子 claim；回傳子 claim id。
+fn spawn_child(
+    conn: &Connection,
+    freeze: &thala_domain::measurement::MeasurementFreezeRecord,
+    parent_workflow: &Workflow,
+    number: u32,
+) -> ClaimId {
+    let mut facts = ClaimFactsBuilder::new(&format!("cov-{number}")).build();
+    facts.claim = thala_store::facts::load_open_claims(conn)
+        .unwrap()
+        .into_iter()
+        .find(|row| row.id == facts.claim.id)
+        .expect("根 claim 已寫入");
+    facts.workflow = parent_workflow.clone();
+    facts.authorization =
+        coverage_authorization(&facts.authorization, freeze, Some(child_allowance()));
+    facts.budgets = vec![Budget::new(
+        BudgetId::from(format!("budget-cov-{number}")),
+        BudgetScope::Claim,
+        BudgetOwner::Claim(facts.claim.id.clone()),
+        Units(100),
+    )
+    .expect("budget")];
+    facts.ledger = thala_store::facts::load_ledger(conn, &facts.claim.id).unwrap();
+    let intent = child_spawn_evaluation(&facts, &ChildName::from("research"))
+        .expect("父 claim 可派生子 claim");
+    let child = intent.child.clone();
+    thala_store::write::spawn_child_claim(conn, &intent, 2_000)
+        .expect("spawn 交易")
+        .expect("spawn 被接受");
+    child
+}
+
+#[test]
+fn m5_wp4_lane_open_scenario_and_close_rules() {
+    let site = Site::new(true);
+    let (installed, rows) = attempt(&site, &FreezeBundle::valid(&site));
+    assert_installed(&installed, rows, "先安裝凍結");
+    let open = |kind: &str, extra: &[&str]| -> Output {
+        let mut args = vec![
+            "lane",
+            "open",
+            "--kind",
+            kind,
+            "--reason",
+            "r",
+            "--signoff",
+            "so-1",
+        ];
+        args.extend_from_slice(extra);
+        run_lane(&site.runtime, &site.config, &args)
+    };
+    // fault_injection 缺 scenario、coverage 帶 scenario、編號越界：用法錯（退出 2），不寫列。
+    for output in [
+        open("fault_injection", &[]),
+        open("coverage", &["--scenario", "INJ-02"]),
+        open("fault_injection", &["--scenario", "INJ-11"]),
+    ] {
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    assert_eq!(lane_rows(&site.config), 0, "用法錯不得寫列");
+
+    // fault_injection＋INJ-02 → 開出，情境為 DaemonKill（§11.3 第 2 號）。
+    let ok = open("fault_injection", &["--scenario", "INJ-02"]);
+    assert_eq!(
+        ok.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let lanes = lanes_at(&site.config);
+    assert_eq!(lanes.len(), 1);
+    assert_eq!(
+        lanes[0].scenario,
+        Some(thala_domain::trial::InjectionKind::DaemonKill)
+    );
+    assert!(lanes[0].closed_unix.is_none());
+
+    // close 一次成功；同一 lane 再 close 為 REFUSED（退出 3）。
+    let lane_id = lanes[0].lane_id.clone();
+    let closed = run_lane(
+        &site.runtime,
+        &site.config,
+        &["lane", "close", "--lane", lane_id.as_str()],
+    );
+    assert_eq!(closed.status.code(), Some(0), "{closed:?}");
+    assert!(lanes_at(&site.config)[0].closed_unix.is_some());
+    let again = run_lane(
+        &site.runtime,
+        &site.config,
+        &["lane", "close", "--lane", lane_id.as_str()],
+    );
+    assert_eq!(again.status.code(), Some(3), "{again:?}");
 }
 
 /// 讀取測試 state db 內全部 lane（含根 claim 數）。

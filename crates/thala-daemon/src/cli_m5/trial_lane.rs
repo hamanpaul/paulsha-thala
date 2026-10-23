@@ -59,19 +59,21 @@ pub(crate) fn open(
     scenario: Option<&str>,
 ) -> Result<String, CliError> {
     let kind = parse_kind(kind).expect("clap 已限定 kind 值");
-    let parsed_scenario: Option<InjectionKind> = match scenario {
-        Some(value) => Some(parse_scenario(value).map_err(|_| {
+    // lane 種類與 --scenario 的組合錯誤屬用法錯（退出 2）；store 以同一規則再拒一次（REFUSED）。
+    let parsed_scenario: Option<InjectionKind> = match (kind, scenario) {
+        (LaneKind::FaultInjection, None) => {
+            eprintln!("fault_injection lane 必須帶 --scenario INJ-nn");
+            return Err(CliError::Input("fault_injection lane 缺 scenario"));
+        }
+        (LaneKind::Coverage, Some(_)) => {
+            eprintln!("coverage lane 不得帶 --scenario");
+            return Err(CliError::Input("coverage lane 不得帶 scenario"));
+        }
+        (_, Some(value)) => Some(parse_scenario(value).map_err(|_| {
             eprintln!("scenario 編號 {value} 不是 INJ-01～INJ-10");
             CliError::Input("scenario 編號不合格")
         })?),
-        None => {
-            // coverage lane 不得帶 scenario（store 亦會拒）；這裡只擋 fault_injection 未帶。
-            if kind == LaneKind::FaultInjection {
-                eprintln!("fault_injection lane 必須帶 --scenario INJ-nn");
-                return Err(CliError::Input("fault_injection lane 缺 scenario"));
-            }
-            None
-        }
+        (_, None) => None,
     };
     let connection = open_write(config)?;
     let record = thala_store::write::open_measurement_lane(

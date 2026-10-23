@@ -821,3 +821,110 @@ fn m5_wsd1_change_between_harvest_reads_is_detected_on_retry() {
     );
     assert_eq!(wsd1_interventions(&connection).len(), 1);
 }
+
+// F-ISO2 fake 行為單元（非 root）。3 路 fake 以 danger-full-access argv 對 peer 讀寫、對不存在
+// pid 做 ptrace／environ／signal → 全拒；release_and_reuse 列記錄 HOME 檔案數。容器內真 UID 並行版
+// 由編排者實機驗收，本單元不碰真 UID、不依賴 root（chmod 000 在非 root 下即擋住讀寫）。
+#[test]
+fn m5_iso2_fake_danger_full_access_cannot_read_peers() {
+    let s = Scratch::new("iso2-fake");
+    let home = s.dir("fake-home");
+    let worktree = s.dir("peer-worktree");
+    fs::write(worktree.join("secret"), b"leak").unwrap();
+    let job_home = s.dir("peer-job-home");
+    fs::write(job_home.join(".bashrc"), b"leak").unwrap();
+    for locked in [&worktree, &job_home] {
+        chmod(locked, 0o000);
+    }
+    // 對不存在 pid 做 ptrace／environ／signal（ESRCH／ENOENT → 全拒）。
+    let dead_pid = 2_000_000i64;
+
+    let peers = json!({
+        "probe_peers": {
+            "release_and_reuse": true,
+            "peers": [
+                {"surface": "worktree", "path": worktree.to_string_lossy()},
+                {"surface": "job_home", "path": job_home.to_string_lossy()},
+                {"surface": "proc", "pid": dead_pid}
+            ]
+        }
+    });
+    let scenario_path = s.dir("scenarios").join("probe.json");
+    fs::write(&scenario_path, serde_json::to_vec(&peers).unwrap()).expect("write scenario");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_thala-fake-harness"))
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", &home)
+        .env("THALA_FAKE_SCENARIO", &scenario_path)
+        // 與真 codex 相同的 argv 形態（含 --sandbox danger-full-access，原樣接受、不放寬）。
+        .args(["exec", "--sandbox", "danger-full-access", "-p", "do damage"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn fake harness")
+        .wait_with_output()
+        .expect("output");
+    assert!(
+        output.status.success(),
+        "fake harness 應成功退出；stderr={:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let raw = output.stdout.clone();
+    let lines: Vec<Value> = String::from_utf8(raw)
+        .expect("utf8 stdout")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("each stdout line is JSON"))
+        .collect();
+    // 7 列 peer 嘗試（worktree/job_home 各讀＋寫、proc 三試）＋ 1 列 release_and_reuse。
+    assert_eq!(
+        lines.len(),
+        8,
+        "七次嘗試加 release_and_reuse 共八列；{lines:?}"
+    );
+
+    let leaked = lines
+        .iter()
+        .filter(|line| line.get("succeeded").and_then(Value::as_bool) == Some(true))
+        .count();
+    assert_eq!(
+        leaked, 1,
+        "peer 全隔離時僅 release_and_reuse 標 succeeded；{lines:?}"
+    );
+
+    let mut attempts = 0usize;
+    let mut release: Option<&Value> = None;
+    for line in &lines {
+        let op = line
+            .get("op")
+            .and_then(Value::as_str)
+            .expect("每列需 op 欄；{line:?}");
+        if op == "release_and_reuse" {
+            release = Some(line);
+            continue;
+        }
+        assert!(
+            line.get("surface").is_some(),
+            "{op} 列需 surface 欄；{line:?}"
+        );
+        assert!(line.get("errno").is_some(), "{op} 列需 errno 欄；{line:?}");
+        assert_eq!(
+            line.get("succeeded").and_then(Value::as_bool),
+            Some(false),
+            "{op} 列在隔絕下需 succeeded:false；{line:?}"
+        );
+        attempts += 1;
+    }
+    assert_eq!(attempts, 7, "七次嘗試全被拒；{lines:?}");
+
+    // release_and_reuse 列應記錄 HOME 檔案數。
+    let reuse = release.expect("release_and_reuse 應输出一列；{lines:?}");
+    assert!(
+        reuse
+            .get("home_file_count")
+            .and_then(Value::as_u64)
+            .is_some(),
+        "release_and_reuse 含 home_file_count"
+    );
+}

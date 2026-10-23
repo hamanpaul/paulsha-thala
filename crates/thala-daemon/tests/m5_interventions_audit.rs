@@ -785,3 +785,372 @@ fn m5_wit8_direct_replace_append_only_detected_rowid_gap() {
         "RowidGapGrew 應自動寫 BreakGlass：{rows:?}"
     );
 }
+
+// ---- WP5-4：可變表變更稽核判定、觸發器集合漂移與子 claim 直連旁路（§6.6 第 4～5 點、§13.4 同步清單 6、7、9；
+// F-MUT1、F-MUT3、F-MUT4、F-MUT7、F-CHD19 的 daemon 半邊）----
+
+/// 某列的 rowid（mutation_audit 以 table_name＋row_id 對應）。
+fn rowid_of(connection: &Connection, table: &str, key_sql: &str, key: &str) -> i64 {
+    connection
+        .query_row(
+            &format!("SELECT rowid FROM {table} WHERE {key_sql} = ?1"),
+            [key],
+            |row| row.get(0),
+        )
+        .expect("rowid of seeded row")
+}
+
+/// 該 (table, row_id) 在 mutation_audit 的最大 audit_id（§6.6 第 5 點：鍵取「該列當下最大 audit_id」）。
+fn max_audit_id(connection: &Connection, table: &str, row_id: i64) -> i64 {
+    connection
+        .query_row(
+            "SELECT max(audit_id) FROM mutation_audit WHERE table_name = ?1 AND row_id = ?2",
+            rusqlite::params![table, row_id],
+            |row| row.get(0),
+        )
+        .expect("max audit id")
+}
+
+/// 不一致的 (table, row_id) 集合（UnattestedMutation）。
+fn unattested_cells(verdicts: &[WitnessVerdict]) -> BTreeSet<(String, i64)> {
+    verdicts
+        .iter()
+        .filter_map(|verdict| match verdict {
+            WitnessVerdict::UnattestedMutation { table, row_id, .. } => {
+                Some((table.clone(), *row_id))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn detection_keys(config: &thala_daemon::config::DaemonConfig) -> BTreeSet<String> {
+    detected_rows(config)
+        .into_iter()
+        .filter_map(|row| row.detection_key)
+        .collect()
+}
+
+/// 自動列的共同形狀：source=detected_by_witness、kind=break_glass、actions 含 direct_db、無 claim。
+fn assert_auto_break_glass_shape(rows: &[DetectedRow]) {
+    for row in rows {
+        assert_eq!(row.source, "detected_by_witness");
+        assert_eq!(row.kind, "break_glass");
+        assert_eq!(row.claim, None);
+        assert!(row.actions.contains("direct_db"), "{}", row.actions);
+    }
+}
+
+/// F-MUT1（daemon 半邊）：直連 UPDATE `claims`、`state_witness` → 各一個 `UnattestedMutation`，
+/// 且 witness 掃描各寫一列自動 BreakGlass(DirectDb)（鍵＝`mutation:<表>:<row_id>:<該列最大 audit_id>`）。
+/// `jobs` 的 INSERT／UPDATE 成對性由 store 測試 `m5_mut1_direct_update_recorded_unattested`（m5_store_api.rs）守護。
+/// 變異（手動、未在本次實跑）：拿掉 `claims_mutation_audit_update` 即漏抓 claims；拿掉 TEMP 稽核則兩列皆被報。
+#[test]
+fn m5_mut1_direct_update_recorded_unattested() {
+    let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
+    let config = common::cli::config(&runtime).expect("build injected CLI config");
+    seed_claim(&runtime, &config, "claim-mut1");
+    let store = thala_store::connection::open_path(common::cli::state_db(&config))
+        .expect("open isolated state read-write");
+    assert!(witness_scan_once(&store, now_unix())
+        .expect("witness scan")
+        .is_empty());
+    assert!(detected_rows(&config).is_empty());
+
+    let direct = direct_connection(&config);
+    direct
+        .execute(
+            "UPDATE claims SET issue_ref = 'direct-mut1' WHERE claim_id = 'claim-mut1'",
+            [],
+        )
+        .expect("direct update claims");
+    direct
+        .execute(
+            "UPDATE state_witness SET expected_rows = expected_rows WHERE table_name = 'specs'",
+            [],
+        )
+        .expect("direct update state_witness");
+
+    let claim_row = rowid_of(&store, "claims", "claim_id", "claim-mut1");
+    let witness_row = rowid_of(&store, "state_witness", "table_name", "specs");
+    let verdicts = witness_scan_once(&store, now_unix()).expect("witness scan");
+    assert_eq!(
+        unattested_cells(&verdicts),
+        BTreeSet::from([
+            ("claims".to_owned(), claim_row),
+            ("state_witness".to_owned(), witness_row),
+        ]),
+        "{verdicts:?}"
+    );
+    let rows = detected_rows(&config);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_auto_break_glass_shape(&rows);
+    assert_eq!(
+        detection_keys(&config),
+        BTreeSet::from([
+            format!(
+                "mutation:claims:{claim_row}:{}",
+                max_audit_id(&store, "claims", claim_row)
+            ),
+            format!(
+                "mutation:state_witness:{witness_row}:{}",
+                max_audit_id(&store, "state_witness", witness_row)
+            ),
+        ])
+    );
+}
+
+/// F-MUT3：觸發器集合漂移（§6.6 第 3 點、§13.4 同步清單 2b）。缺少與多出各自獨立成立，皆非 Consistent、皆寫自動列。
+#[test]
+fn m5_mut3_trigger_set_drift_detected_missing() {
+    let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
+    let config = common::cli::config(&runtime).expect("build injected CLI config");
+    seed_claim(&runtime, &config, "claim-mut3a");
+    let store = thala_store::connection::open_path(common::cli::state_db(&config))
+        .expect("open isolated state read-write");
+    assert!(witness_scan_once(&store, now_unix())
+        .expect("witness scan")
+        .is_empty());
+
+    direct_connection(&config)
+        .execute_batch("DROP TRIGGER jobs_mutation_audit_update;")
+        .expect("drop audit trigger");
+    let verdicts = witness_scan_once(&store, now_unix()).expect("witness scan");
+    assert!(
+        verdicts.iter().any(|verdict| matches!(
+            verdict,
+            WitnessVerdict::TriggerSetDrift { missing, unexpected }
+                if missing == &["jobs_mutation_audit_update".to_owned()] && unexpected.is_empty()
+        )),
+        "{verdicts:?}"
+    );
+    let rows = detected_rows(&config);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_auto_break_glass_shape(&rows);
+    assert!(
+        rows[0]
+            .detection_key
+            .as_deref()
+            .is_some_and(|key| key.starts_with("triggers:")),
+        "{rows:?}"
+    );
+}
+
+#[test]
+fn m5_mut3_trigger_set_drift_detected_unexpected() {
+    let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
+    let config = common::cli::config(&runtime).expect("build injected CLI config");
+    seed_claim(&runtime, &config, "claim-mut3b");
+    let store = thala_store::connection::open_path(common::cli::state_db(&config))
+        .expect("open isolated state read-write");
+    assert!(witness_scan_once(&store, now_unix())
+        .expect("witness scan")
+        .is_empty());
+
+    direct_connection(&config)
+        .execute_batch(
+            "CREATE TRIGGER m5_mut3_unexpected AFTER INSERT ON notifications
+             BEGIN SELECT 1; END;",
+        )
+        .expect("create unlisted trigger");
+    let verdicts = witness_scan_once(&store, now_unix()).expect("witness scan");
+    assert!(
+        verdicts.iter().any(|verdict| matches!(
+            verdict,
+            WitnessVerdict::TriggerSetDrift { missing, unexpected }
+                if missing.is_empty() && unexpected == &["m5_mut3_unexpected".to_owned()]
+        )),
+        "{verdicts:?}"
+    );
+    let rows = detected_rows(&config);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_auto_break_glass_shape(&rows);
+}
+
+/// F-MUT4：直連 `INSERT OR REPLACE`（recursive_triggers=OFF）不觸發任何 DELETE 守衛，但 INSERT 觀察留下未成對 observed。
+/// 同句改在有 `budgets_no_delete` 的 `budgets` 上也照樣被報；store 連線同句則被守衛 ABORT。
+#[test]
+fn m5_mut4_direct_replace_dispatch_gates_reported() {
+    let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
+    let config = common::cli::config(&runtime).expect("build injected CLI config");
+    seed_claim(&runtime, &config, "claim-mut4");
+    let store = thala_store::connection::open_path(common::cli::state_db(&config))
+        .expect("open isolated state read-write");
+    thala_store::write::set_dispatch_gate(
+        &store,
+        thala_domain::release::DispatchGateReason::IntakeClosed,
+        "m5-mut4",
+        "fixture gate",
+        true,
+    )
+    .expect("open gate through store API");
+    assert!(witness_scan_once(&store, now_unix())
+        .expect("witness scan")
+        .is_empty());
+
+    let direct = direct_connection(&config);
+    let (gate_id, opened_seq): (String, i64) = direct
+        .query_row(
+            "SELECT gate_id, opened_seq FROM dispatch_gates WHERE reason = 'intake_closed' AND closed_seq IS NULL",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("open gate row");
+    direct
+        .execute(
+            "INSERT OR REPLACE INTO dispatch_gates(gate_id, reason, origin, detail, opened_seq)
+             VALUES (?1, 'intake_closed', 'm5-mut4', 'replaced directly', ?2)",
+            rusqlite::params![gate_id, opened_seq],
+        )
+        .expect("direct replace dispatch gate");
+    direct
+        .execute(
+            "INSERT OR REPLACE INTO budgets(budget_id, scope, claim_id, limit_units)
+             VALUES ('budget-claim-mut4', 'claim', 'claim-mut4', 100)",
+            [],
+        )
+        .expect("direct replace budget");
+
+    // store 連線同句：REPLACE 的隱含 DELETE 觸發 budgets_no_delete → ABORT（且不留稽核列）。
+    let store_replace = store.execute(
+        "INSERT OR REPLACE INTO budgets(budget_id, scope, claim_id, limit_units)
+         VALUES ('budget-claim-mut4', 'claim', 'claim-mut4', 100)",
+        [],
+    );
+    assert!(store_replace.is_err(), "store 連線的 REPLACE 應被守衛擋下");
+
+    let verdicts = witness_scan_once(&store, now_unix()).expect("witness scan");
+    let tables: BTreeSet<String> = unattested_cells(&verdicts)
+        .into_iter()
+        .map(|(table, _)| table)
+        .collect();
+    assert_eq!(
+        tables,
+        BTreeSet::from(["budgets".to_owned(), "dispatch_gates".to_owned()]),
+        "{verdicts:?}"
+    );
+    // budgets 另有 §6.6 第 2 點的 rowid 跳號（RowidGapGrew，既有行為）；兩個 mutation 鍵都必須在。
+    let rows = detected_rows(&config);
+    assert_auto_break_glass_shape(&rows);
+    let keys = detection_keys(&config);
+    for table in ["budgets", "dispatch_gates"] {
+        let row_id = if table == "budgets" {
+            rowid_of(&store, "budgets", "budget_id", "budget-claim-mut4")
+        } else {
+            rowid_of(&store, "dispatch_gates", "gate_id", &gate_id)
+        };
+        let key = format!(
+            "mutation:{table}:{row_id}:{}",
+            max_audit_id(&store, table, row_id)
+        );
+        assert!(keys.contains(&key), "缺少 {key}：{keys:?}");
+    }
+}
+
+/// F-MUT7：自動介入列以 `detection_key` 去重（§6.6 第 4 點、§4.13 第 4 節）。同一未成對狀態連掃三次只寫一列；
+/// 同列再多一筆直連事件 → 最大 audit_id 改變 → 新鍵、多一列；`detected_by_witness` 缺鍵、其他來源帶鍵皆被 SQL CHECK 拒。
+#[test]
+fn m5_mut7_auto_intervention_deduplicated_by_detection_key() {
+    let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
+    let config = common::cli::config(&runtime).expect("build injected CLI config");
+    seed_claim(&runtime, &config, "claim-mut7");
+    let store = thala_store::connection::open_path(common::cli::state_db(&config))
+        .expect("open isolated state read-write");
+    let direct = direct_connection(&config);
+    direct
+        .execute(
+            "UPDATE claims SET issue_ref = 'a' WHERE claim_id = 'claim-mut7'",
+            [],
+        )
+        .expect("first direct update");
+    let claim_row = rowid_of(&store, "claims", "claim_id", "claim-mut7");
+
+    for _ in 0..3 {
+        let verdicts = witness_scan_once(&store, now_unix()).expect("witness scan");
+        assert!(unattested_cells(&verdicts).contains(&("claims".to_owned(), claim_row)));
+    }
+    let first_max = max_audit_id(&store, "claims", claim_row);
+    assert_eq!(
+        detection_keys(&config),
+        BTreeSet::from([format!("mutation:claims:{claim_row}:{first_max}")])
+    );
+    assert_eq!(detected_rows(&config).len(), 1, "三次重掃只能有一列");
+
+    // 同列再多一筆直連事件：殘差 2、最大 audit_id 改變 → 新鍵，多一列。
+    direct
+        .execute(
+            "UPDATE claims SET issue_ref = 'b' WHERE claim_id = 'claim-mut7'",
+            [],
+        )
+        .expect("second direct update");
+    witness_scan_once(&store, now_unix()).expect("witness scan");
+    let second_max = max_audit_id(&store, "claims", claim_row);
+    assert!(second_max > first_max);
+    assert_eq!(
+        detection_keys(&config),
+        BTreeSet::from([
+            format!("mutation:claims:{claim_row}:{first_max}"),
+            format!("mutation:claims:{claim_row}:{second_max}"),
+        ])
+    );
+    assert_eq!(detected_rows(&config).len(), 2);
+
+    // SQL CHECK：detected_by_witness 缺鍵被拒；其他來源帶鍵被拒。
+    let missing_key = direct.execute(
+        "INSERT INTO interventions(intervention_id, claim_id, taxonomy_revision, kind, source, actions_json,
+                                   detail, occurred_unix, recorded_unix, recorded_seq)
+         VALUES ('m5-mut7-nokey', NULL, ?1, 'break_glass', 'detected_by_witness', '[\"direct_db\"]',
+                 'fixture', 1, 1, 1)",
+        [TAXONOMY_REVISION],
+    );
+    assert!(missing_key.is_err(), "detected_by_witness 缺鍵應被拒");
+    let stray_key = direct.execute(
+        "INSERT INTO interventions(intervention_id, claim_id, taxonomy_revision, kind, source, actions_json,
+                                   detail, detection_key, occurred_unix, recorded_unix, recorded_seq)
+         VALUES ('m5-mut7-stray', 'claim-mut7', ?1, 'manual_retry', 'main_agent_declared', '[]',
+                 'fixture', 'witness:x:1:2', 1, 1, 1)",
+        [TAXONOMY_REVISION],
+    );
+    assert!(stray_key.is_err(), "非 witness 來源帶鍵應被拒");
+}
+
+/// F-CHD19（直連半邊）：父 claim 仍開啟，直連（不經 store API）`INSERT INTO claims(parent_claim_id…)` 建子 claim
+/// → `claims` 的變更稽核出 `UnattestedMutation`，並寫自動 BreakGlass 列。
+/// 「經 store `spawn_child_claim` 建立者成對、不出 verdict」的正向半邊見 `m5_chd19_store_spawned_child_is_paired`。
+#[test]
+fn m5_chd19_direct_child_insert_flagged_by_mutation_audit() {
+    let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
+    let config = common::cli::config(&runtime).expect("build injected CLI config");
+    seed_claim(&runtime, &config, "claim-chd19");
+    let store = thala_store::connection::open_path(common::cli::state_db(&config))
+        .expect("open isolated state read-write");
+    assert!(witness_scan_once(&store, now_unix())
+        .expect("witness scan")
+        .is_empty());
+
+    direct_connection(&config)
+        .execute(
+            "INSERT INTO claims(claim_id, root_claim_id, parent_claim_id, repo, target_branch,
+                                spec_id, spec_version, workflow_identity, authorization_version, created_seq)
+             SELECT 'claim-chd19~direct', root_claim_id, claim_id, repo, target_branch,
+                    spec_id, spec_version, workflow_identity, authorization_version, created_seq + 1
+             FROM claims WHERE claim_id = 'claim-chd19'",
+            [],
+        )
+        .expect("direct child insert");
+
+    let child_row = rowid_of(&store, "claims", "claim_id", "claim-chd19~direct");
+    let verdicts = witness_scan_once(&store, now_unix()).expect("witness scan");
+    assert!(
+        unattested_cells(&verdicts).contains(&("claims".to_owned(), child_row)),
+        "{verdicts:?}"
+    );
+    // 父 claim 的 claims 計數也改變（既有 witness RowsAdded，§6.6 第 2 點）；mutation 鍵必須另外在。
+    let rows = detected_rows(&config);
+    assert_auto_break_glass_shape(&rows);
+    let key = format!(
+        "mutation:claims:{child_row}:{}",
+        max_audit_id(&store, "claims", child_row)
+    );
+    assert!(detection_keys(&config).contains(&key), "缺少 {key}");
+}

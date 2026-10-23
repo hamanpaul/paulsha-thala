@@ -1,15 +1,20 @@
-//! WP4-6：J13 preflight 骨架（§1.7、§5.2、§4.14）。
+//! WP4-6：J13 preflight 骨架（§1.7、§5.2、§4.14）；WP4-9 補上第 13、15、18 項。
 //! HostFacts 暫以 stdin JSON 交付；此通道待編排者追認，host 採集由 WP4-13 提供。
-//! 不執行 docker／gh、不落檔；WP4-7～9 尚未交付的七項仍 fail-closed。
+//! 不執行 docker／gh、不落檔；WP4-7～8 尚未交付的四項仍 fail-closed。
 
 use std::collections::BTreeSet;
 use std::io::{self, Read};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
+use thala_domain::agent::{DiscoveryRecord, HarnessKind, LoginState};
+use thala_domain::authorization::{AgentModel, IndependenceRequirement};
+use thala_domain::capability::{tier_coverage_gaps, CapabilityTierSetRecord, ReviewerTierRuleKind};
+use thala_domain::digest::Digest;
 use thala_domain::ids::{BuildId, TreeId};
 use thala_domain::measurement::{
-    CohortItemKey, MeasurementFreezeRecord, RegisteredIssueRecord, RouteVersionKind,
+    CohortItemKey, MeasurementFreezeRecord, OwnerSignoffRecord, RegisteredIssueRecord,
+    RouteVersionKind, SignoffSubjectKind,
 };
 use thala_domain::trial::{
     evaluate_readiness, EgressSampleRecord, EnvelopeLimitKind, ReadinessCheckKind,
@@ -17,6 +22,7 @@ use thala_domain::trial::{
 };
 
 use super::trial::open_read;
+use super::trial_freeze::follow_up_policy_violations;
 use crate::cli::CliError;
 use crate::config::DaemonConfig;
 
@@ -40,6 +46,23 @@ pub(crate) struct HostFacts {
     tokens_per_job_p90: Option<u64>,
     egress_capture_conntrack_observed_unix_ms: Option<u64>,
     egress_capture_sni_summary_observed_unix_ms: Option<u64>,
+    /// §1.7 第 13 項：受管 repo 的 trial／inject 分支 tip 與 GitHub `m5-trial` tip（host 採集）。
+    trial_branch_tip: Option<String>,
+    inject_branch_tip: Option<String>,
+    github_trial_tip: Option<String>,
+    /// §5.10：m5-evidence 的 signoffs.json 列（host 採集；不入 DB）。
+    branch_protection_signoffs: Option<Vec<OwnerSignoffRecord>>,
+    /// §1.7 第 18 項：唯讀 token 讀取凍結 source_repo 既有 issue 的 HTTP 狀態碼（host 採集）。
+    follow_up_probe_status: Option<u16>,
+}
+
+/// 由 store 唯讀讀出的 preflight 事實；schema 不合格時全部留空（fail-closed）。
+#[derive(Default)]
+struct StoreFacts {
+    freeze: Option<MeasurementFreezeRecord>,
+    egress_samples: Vec<EgressSampleRecord>,
+    tier_sets: Vec<CapabilityTierSetRecord>,
+    discovery: Vec<DiscoveryRecord>,
 }
 
 pub(crate) fn run(config: &DaemonConfig, format: Option<&str>) -> Result<String, CliError> {
@@ -61,26 +84,24 @@ pub(crate) fn run(config: &DaemonConfig, format: Option<&str>) -> Result<String,
             |row| row.get(0),
         )
         .map_err(|_| CliError::Store)?;
-    let freeze = if schema_ok {
-        thala_store::facts::load_active_measurement_freeze(&connection)
-            .map_err(|_| CliError::Store)?
-            .map(|(freeze, _)| freeze)
+    let facts = if schema_ok {
+        StoreFacts {
+            freeze: thala_store::facts::load_active_measurement_freeze(&connection)
+                .map_err(|_| CliError::Store)?
+                .map(|(freeze, _)| freeze),
+            egress_samples: thala_store::facts::load_egress_samples(&connection)
+                .map_err(|_| CliError::Store)?,
+            tier_sets: thala_store::facts::load_capability_tier_sets(&connection)
+                .map_err(|_| CliError::Store)?,
+            discovery: thala_store::facts::load_runtime_agent_observations(&connection)
+                .map_err(|_| CliError::Store)?
+                .0,
+        }
     } else {
-        None
-    };
-    let egress_samples = if schema_ok {
-        thala_store::facts::load_egress_samples(&connection).map_err(|_| CliError::Store)?
-    } else {
-        Vec::new()
+        StoreFacts::default()
     };
     finish(
-        readiness_with_egress(
-            &host,
-            schema_ok,
-            freeze.as_ref(),
-            &egress_samples,
-            unix_now_ms(),
-        ),
+        readiness_with_egress(&host, schema_ok, &facts, unix_now_ms()),
         format,
     )
 }
@@ -91,18 +112,23 @@ fn readiness(
     schema_ok: bool,
     freeze: Option<&MeasurementFreezeRecord>,
 ) -> ReadinessView {
-    readiness_with_egress(host, schema_ok, freeze, &[], unix_now_ms())
+    let facts = StoreFacts {
+        freeze: freeze.cloned(),
+        ..StoreFacts::default()
+    };
+    readiness_with_egress(host, schema_ok, &facts, unix_now_ms())
 }
 
 fn readiness_with_egress(
     host: &HostFacts,
     schema_ok: bool,
-    freeze: Option<&MeasurementFreezeRecord>,
-    egress_samples: &[EgressSampleRecord],
+    facts: &StoreFacts,
     now_unix_ms: Option<u64>,
 ) -> ReadinessView {
     use ReadinessCheckKind::*;
     use ReadinessOutcomeKind::{Fail, Note, Pass};
+    let freeze = facts.freeze.as_ref();
+    let egress_samples = facts.egress_samples.as_slice();
     let rc = match (&host.source_tree, host.build_id) {
         (Some(tree), Some(build)) if !tree.trim().is_empty() => match freeze {
             Some(freeze)
@@ -240,15 +266,13 @@ fn readiness_with_egress(
         (ClockSkew, clock),
         (JudgmentProvider, flag(host.judgment, "judgment")),
     ];
-    for kind in [
-        Credentials,
-        CopilotState,
-        HarnessDiscovery,
-        TrialBranch,
+    checks.push((TrialBranch, trial_branch_readiness(host, freeze)));
+    checks.push((
         TierCoverage,
-        CredentialScope,
-        FollowUpPolicy,
-    ] {
+        tier_coverage_readiness(freeze, &facts.tier_sets, &facts.discovery),
+    ));
+    checks.push((FollowUpPolicy, follow_up_readiness(host, freeze)));
+    for kind in [Credentials, CopilotState, HarnessDiscovery, CredentialScope] {
         checks.push((kind, (Fail, "尚未實作".into())));
     }
     checks.sort_by_key(|(kind, _)| *kind);
@@ -258,6 +282,193 @@ fn readiness_with_egress(
             .map(|(kind, (outcome, detail))| (kind, outcome, detail))
             .collect(),
     )
+}
+
+/// §1.7 第 13 項：受管 repo 的 trial／inject 分支 tip 與 GitHub `m5-trial` tip 皆等於凍結 base_commit，
+/// 且 owner 的 `BranchProtection` 簽註存在（subject_ref＝trial 分支名）。
+fn trial_branch_readiness(
+    host: &HostFacts,
+    freeze: Option<&MeasurementFreezeRecord>,
+) -> (ReadinessOutcomeKind, String) {
+    use ReadinessOutcomeKind::{Fail, Pass};
+    let Some(freeze) = freeze else {
+        return (Fail, "trial_branch 缺少 active 凍結（base_commit）".into());
+    };
+    for (name, tip) in [
+        ("trial", &host.trial_branch_tip),
+        ("inject", &host.inject_branch_tip),
+        ("github_trial", &host.github_trial_tip),
+    ] {
+        match tip {
+            Some(tip) if *tip == freeze.base_commit => {}
+            Some(_) => return (Fail, format!("{name} 分支 tip 不等於凍結 base_commit")),
+            None => return (Fail, format!("缺少 {name} 分支 tip")),
+        }
+    }
+    let protected = host
+        .branch_protection_signoffs
+        .iter()
+        .flatten()
+        .any(|signoff| {
+            signoff.subject == SignoffSubjectKind::BranchProtection
+                && signoff.subject_ref == freeze.trial_branch
+        });
+    if protected {
+        (
+            Pass,
+            "trial／inject／GitHub m5-trial tip 皆等於凍結 base_commit，且有 BranchProtection 簽註"
+                .into(),
+        )
+    } else {
+        (Fail, "缺少 trial 分支的 BranchProtection 簽註".into())
+    }
+}
+
+/// 試跑採用的 reviewer 規則與獨立性（§10.2）：容器預設 ReviewerAboveBuilder；
+/// DifferentAgentModel 下 NoCopilot 角色表無缺口（規格 F-PRE6）。
+const TRIAL_REVIEWER_RULE: ReviewerTierRuleKind = ReviewerTierRuleKind::ReviewerAboveBuilder;
+const TRIAL_INDEPENDENCE: IndependenceRequirement = IndependenceRequirement::DifferentAgentModel;
+
+/// §10.2 路由角色表：(builder 候選, reviewer 候選)；由凍結的 route_version 決定。
+fn route_roster(route: RouteVersionKind) -> (Vec<AgentModel>, Vec<AgentModel>) {
+    let model = |harness: &str, model: &str| AgentModel {
+        harness: harness.to_owned(),
+        model: model.to_owned(),
+    };
+    let claude_haiku = model("claude", "claude-haiku-5-5");
+    let pi_haiku = model("pi", "claude-haiku-5-5");
+    let pi_argon = model("pi", "gemini-4-argon");
+    match route {
+        RouteVersionKind::Full => (
+            vec![claude_haiku, pi_haiku, pi_argon.clone()],
+            vec![pi_argon, model("copilot", "gpt-5.4")],
+        ),
+        RouteVersionKind::NoCopilot => (vec![claude_haiku, pi_haiku], vec![pi_argon]),
+    }
+}
+
+/// 可用模型：discovery 中已安裝且未登出者宣告的 model（與 Core 寫入 `available` 的規則相同）。
+fn available_agent_models(discovery: &[DiscoveryRecord]) -> BTreeSet<AgentModel> {
+    discovery
+        .iter()
+        .filter(|record| record.cli_present && record.login != LoginState::LoggedOut)
+        .flat_map(|record| {
+            record.available_models.iter().map(move |model| AgentModel {
+                harness: harness_name(record.harness).to_owned(),
+                model: model.clone(),
+            })
+        })
+        .collect()
+}
+
+fn harness_name(harness: HarnessKind) -> &'static str {
+    match harness {
+        HarnessKind::Codex => "codex",
+        HarnessKind::Claude => "claude",
+        HarnessKind::Agy => "agy",
+        HarnessKind::Pi => "pi",
+        HarnessKind::Copilot => "copilot",
+    }
+}
+
+/// 缺口清單（空＝覆蓋完整）；可派 builder 或 reviewer 為空時回 None（無法判定，fail-closed）。
+fn tier_gaps(
+    route: RouteVersionKind,
+    set: &CapabilityTierSetRecord,
+    available: &BTreeSet<AgentModel>,
+    independence: &IndependenceRequirement,
+) -> Option<Vec<AgentModel>> {
+    let (builders, reviewers) = route_roster(route);
+    let builders: Vec<_> = builders
+        .into_iter()
+        .filter(|model| available.contains(model))
+        .collect();
+    let reviewers: Vec<_> = reviewers
+        .into_iter()
+        .filter(|model| available.contains(model))
+        .collect();
+    if builders.is_empty() || reviewers.is_empty() {
+        return None;
+    }
+    Some(tier_coverage_gaps(
+        TRIAL_REVIEWER_RULE,
+        set,
+        &builders,
+        &reviewers,
+        independence,
+    ))
+}
+
+/// §1.7 第 15 項：每個可派 builder 都要有 tier 嚴格更高、獨立性允許的可派 reviewer。
+fn tier_coverage_readiness(
+    freeze: Option<&MeasurementFreezeRecord>,
+    tier_sets: &[CapabilityTierSetRecord],
+    discovery: &[DiscoveryRecord],
+) -> (ReadinessOutcomeKind, String) {
+    use ReadinessOutcomeKind::{Fail, Pass};
+    let Some(freeze) = freeze else {
+        return (
+            Fail,
+            "tier_coverage 缺少 active 凍結（route_version）".into(),
+        );
+    };
+    let Some(set) = tier_sets
+        .iter()
+        .find(|set| set.revision == freeze.tier_set_revision)
+    else {
+        return (
+            Fail,
+            format!("tier 表 {} 尚未載入", freeze.tier_set_revision),
+        );
+    };
+    if Digest::of(&set.entries) != freeze.tier_set_digest {
+        return (Fail, "tier 表 digest 與凍結不符".into());
+    }
+    let available = available_agent_models(discovery);
+    let Some(gaps) = tier_gaps(freeze.route_version, set, &available, &TRIAL_INDEPENDENCE) else {
+        return (
+            Fail,
+            "可派的 builder 或 reviewer 為空（可用模型清單不足）".into(),
+        );
+    };
+    if gaps.is_empty() {
+        (Pass, "每個可派 builder 皆有合格 reviewer".into())
+    } else {
+        let names = gaps
+            .iter()
+            .map(|model| format!("{}:{}", model.harness, model.model))
+            .collect::<Vec<_>>()
+            .join(", ");
+        (Fail, format!("tier 覆蓋缺口：{names}"))
+    }
+}
+
+/// §1.7 第 18 項：白名單與兩個數值合格（與 freeze install (m) 同一函式），且唯讀 token 讀既有 issue 回 200。
+/// 狀態碼 403／404 即缺 issues:read；只看狀態碼，不讀 issue 內容。
+fn follow_up_readiness(
+    host: &HostFacts,
+    freeze: Option<&MeasurementFreezeRecord>,
+) -> (ReadinessOutcomeKind, String) {
+    use ReadinessOutcomeKind::{Fail, Pass};
+    let Some(freeze) = freeze else {
+        return (Fail, "follow_up_policy 缺少 active 凍結".into());
+    };
+    let violations = follow_up_policy_violations(freeze);
+    if !violations.is_empty() {
+        return (Fail, violations.join("；"));
+    }
+    match host.follow_up_probe_status {
+        Some(200) => (
+            Pass,
+            "follow-up 口徑合格，唯讀 token 可讀既有 issue（issues:read）".into(),
+        ),
+        Some(status @ (403 | 404)) => (
+            Fail,
+            format!("唯讀 token 讀既有 issue 回 {status}，缺 issues:read"),
+        ),
+        Some(status) => (Fail, format!("唯讀 token 讀既有 issue 回 {status}，非 200")),
+        None => (Fail, "缺少 follow_up_probe_status".into()),
+    }
 }
 
 fn quota_readiness(
@@ -456,13 +667,13 @@ mod tests {
             .collect::<Vec<_>>());
         let host: HostFacts = serde_json::from_value(facts).unwrap();
         let mut checks = readiness(&host, true, None).checks;
-        // 此測試只驗 readiness 聚合；尚未交付的七項及本子任務的三項在測試端注入 Pass。
+        // 此測試只驗 readiness 聚合；尚未交付的四項，以及無凍結時無法判定的 quota／egress／trial 分支／tier／follow-up 項，在測試端注入 Pass。
         assert_eq!(
             checks
                 .iter()
                 .filter(|(_, _, detail)| detail == "尚未實作")
                 .count(),
-            7
+            4
         );
         for (kind, outcome, detail) in &mut checks {
             if detail == "尚未實作"
@@ -471,6 +682,9 @@ mod tests {
                     ReadinessCheckKind::QuotaSnapshot
                         | ReadinessCheckKind::EgressSampler
                         | ReadinessCheckKind::HostEgressCapture
+                        | ReadinessCheckKind::TrialBranch
+                        | ReadinessCheckKind::TierCoverage
+                        | ReadinessCheckKind::FollowUpPolicy
                 )
             {
                 *outcome = ReadinessOutcomeKind::Pass;
@@ -501,6 +715,69 @@ mod tests {
         assert_eq!(
             readiness(&host, false, None).checks[1].1,
             ReadinessOutcomeKind::Fail
+        );
+    }
+
+    #[test]
+    fn m5_pre6_tier_gap_matrix_under_different_harness() {
+        use thala_domain::capability::{
+            CapabilityEvidenceKind, CapabilityTierKind, ModelCapabilityRecord,
+        };
+        let entry = |harness: &str, model: &str, tier| ModelCapabilityRecord {
+            agent_model: AgentModel {
+                harness: harness.into(),
+                model: model.into(),
+            },
+            tier,
+            evidence_source: CapabilityEvidenceKind::OwnerAssignment,
+            evidence_revision: "unit".into(),
+        };
+        let set = CapabilityTierSetRecord {
+            revision: "unit".into(),
+            entries: vec![
+                entry("claude", "claude-haiku-5-5", CapabilityTierKind::Tier1),
+                entry("pi", "claude-haiku-5-5", CapabilityTierKind::Tier1),
+                entry("pi", "gemini-4-argon", CapabilityTierKind::Tier2),
+            ],
+        };
+        let available: BTreeSet<AgentModel> = set
+            .entries
+            .iter()
+            .map(|entry| entry.agent_model.clone())
+            .collect();
+        let pi_haiku = AgentModel {
+            harness: "pi".into(),
+            model: "claude-haiku-5-5".into(),
+        };
+        // 試跑採用的 DifferentAgentModel：NoCopilot 無缺口。
+        assert_eq!(
+            tier_gaps(
+                RouteVersionKind::NoCopilot,
+                &set,
+                &available,
+                &IndependenceRequirement::DifferentAgentModel
+            ),
+            Some(Vec::new())
+        );
+        // DifferentHarness：pi haiku 的唯一 reviewer（pi argon）同 harness，列為缺口（漏報的反例）。
+        assert_eq!(
+            tier_gaps(
+                RouteVersionKind::NoCopilot,
+                &set,
+                &available,
+                &IndependenceRequirement::DifferentHarness
+            ),
+            Some(vec![pi_haiku])
+        );
+        // 可派 reviewer 為空 → 無法判定（fail-closed）。
+        assert_eq!(
+            tier_gaps(
+                RouteVersionKind::NoCopilot,
+                &set,
+                &BTreeSet::new(),
+                &IndependenceRequirement::DifferentAgentModel
+            ),
+            None
         );
     }
 

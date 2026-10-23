@@ -16,8 +16,11 @@ use thala_daemon::config::DaemonConfig;
 use thala_domain::agent::{
     DiscoveryRecord, DiscoverySignalKind, HarnessKind, LoginState, SkillSupport,
 };
+use thala_domain::authorization::AgentModel;
 use thala_domain::candidate::CandidateIdentity;
-use thala_domain::capability::{CapabilityTierSetRecord, ModelCapabilityRecord};
+use thala_domain::capability::{
+    CapabilityEvidenceKind, CapabilityTierKind, CapabilityTierSetRecord, ModelCapabilityRecord,
+};
 use thala_domain::digest::Digest;
 use thala_domain::ids::{BuildId, CommitId, NonEmptyString, TreeId, WorkDiffId};
 use thala_domain::intervention::counted_intervention_kinds;
@@ -183,6 +186,28 @@ const TIER_REVISION: &str = "m5-tier-1";
 /// git 內建的空 tree（任何 repo 皆可解析，不需寫入物件）。
 const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
+/// §4.10 試跑起始 tier 表（暫定；Q-D3）：Site 載入的表與凍結 tier_set_digest 共用同一份內容。
+fn trial_tier_entries() -> Vec<ModelCapabilityRecord> {
+    let entry = |harness: &str, model: &str, tier| ModelCapabilityRecord {
+        agent_model: AgentModel {
+            harness: harness.into(),
+            model: model.into(),
+        },
+        tier,
+        evidence_source: CapabilityEvidenceKind::OwnerAssignment,
+        evidence_revision: "m5-owner-tier-draft".into(),
+    };
+    vec![
+        entry("claude", "claude-haiku-5-5", CapabilityTierKind::Tier1),
+        entry("pi", "claude-haiku-5-5", CapabilityTierKind::Tier1),
+        entry("pi", "gemini-4-argon", CapabilityTierKind::Tier2),
+        entry("claude", "claude-sonnet-5-5", CapabilityTierKind::Tier2),
+        entry("copilot", "gpt-5.4", CapabilityTierKind::Tier3),
+        entry("codex", "gpt-6-luna", CapabilityTierKind::Tier3),
+        entry("codex", "gpt-6-astra", CapabilityTierKind::Tier4),
+    ]
+}
+
 /// 在測試暫存的受管 repo 內執行 git（隔離使用者與系統設定），回傳去尾端空白的 stdout。
 fn git_output(runtime: &common::TestRuntime, args: &[&str]) -> String {
     let output = Command::new("git")
@@ -254,6 +279,23 @@ fn link_current(releases: &Path, release: &ReleaseId) {
     }
 }
 
+/// 可用模型 discovery（已安裝、已登入）；tier 覆蓋以此判定可派的 builder／reviewer。
+fn discovery(harness: HarnessKind, models: &[&str]) -> DiscoveryRecord {
+    DiscoveryRecord {
+        harness,
+        cli_present: true,
+        version: Some("1.0.0".into()),
+        available_models: models.iter().map(|model| (*model).to_owned()).collect(),
+        login: LoginState::LoggedIn,
+        quota_readable: false,
+        skill_support: SkillSupport::Unknown,
+        signals: BTreeSet::new(),
+        observed_unix: 1,
+        login_failure_valid_until_unix: None,
+        unavailable_reason: None,
+    }
+}
+
 /// copilot 的 F-COP8 現有證據：最新 discovery 紀錄含 RealJobResult 且已登入。
 fn copilot_discovery() -> DiscoveryRecord {
     DiscoveryRecord {
@@ -311,11 +353,24 @@ impl Site {
             &connection,
             &CapabilityTierSetRecord {
                 revision: TIER_REVISION.into(),
-                entries: Vec::new(),
+                entries: trial_tier_entries(),
             },
             1,
         )
         .expect("record loaded tier set");
+        thala_store::write::persist_discovery_batch(
+            &connection,
+            &SnapshotBody::AgentCapability {
+                available: Vec::new(),
+                discovered: vec![
+                    discovery(HarnessKind::Claude, &["claude-haiku-5-5"]),
+                    discovery(HarnessKind::Pi, &["claude-haiku-5-5", "gemini-4-argon"]),
+                ],
+            },
+            None,
+            1,
+        )
+        .expect("persist claude and pi discovery");
         if copilot_real_job {
             thala_store::write::persist_discovery_batch(
                 &connection,
@@ -458,7 +513,7 @@ fn freeze_fields(rc_build: BuildId, base: &str) -> MeasurementFreezeRecord {
         size_rule_revision: "m5-size-1".into(),
         route_version: RouteVersionKind::Full,
         tier_set_revision: TIER_REVISION.into(),
-        tier_set_digest: Digest::of(&Vec::<ModelCapabilityRecord>::new()),
+        tier_set_digest: Digest::of(&trial_tier_entries()),
         command_map: Vec::new(),
         envelope: TrialEnvelopeRecord {
             per_harness: vec![HarnessEnvelopeRecord {
@@ -1792,8 +1847,46 @@ fn preflight_host(site: &Site) -> Value {
         "jobs_per_item_p90": 125,
         "tokens_per_job_p90": 80,
         "egress_capture_conntrack_observed_unix_ms": observed,
-        "egress_capture_sni_summary_observed_unix_ms": observed
+        "egress_capture_sni_summary_observed_unix_ms": observed,
+        "trial_branch_tip": site.base,
+        "inject_branch_tip": site.base,
+        "github_trial_tip": site.base,
+        "branch_protection_signoffs": [branch_protection_signoff()],
+        "follow_up_probe_status": 200
     })
+}
+
+/// `BranchProtection` 簽註列（signoffs.json 的一筆；subject_ref＝受保護的 trial 分支名）。
+fn branch_protection_signoff() -> Value {
+    serde_json::to_value(OwnerSignoffRecord {
+        signoff_id: "so-bp".into(),
+        subject: SignoffSubjectKind::BranchProtection,
+        subject_ref: "m5-trial".into(),
+        note: NonEmptyString::new("owner 已為 m5-trial 設分支保護（禁 force push、禁刪除）")
+            .expect("非空說明"),
+        signed_date: "2026-10-20".into(),
+    })
+    .expect("簽註 JSON")
+}
+
+/// 直接寫入 active 凍結（略過 CLI 的路由與分支檢查）；只用於 preflight 的反例夾具。
+fn install_freeze_direct(site: &Site, freeze: &MeasurementFreezeRecord) {
+    let connection = thala_store::connection::open_path(Path::new(&site.config.paths.state_db))
+        .expect("open test store to install freeze directly");
+    thala_store::write::install_measurement_freeze(&connection, freeze, unix_now())
+        .expect("直接寫入測試凍結");
+}
+
+/// 執行 preflight（JSON 格式）並回傳解析後的 ReadinessView；退出碼由各測試自行斷言。
+fn preflight_view(site: &Site, host: &Value) -> Value {
+    let output = run_preflight(site, &host.to_string(), true);
+    assert!(
+        matches!(output.status.code(), Some(0) | Some(3)),
+        "preflight 應輸出 ReadinessView（退出 0 或 3）：{:?} {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("ReadinessView JSON")
 }
 
 fn unix_ms() -> u64 {
@@ -1887,6 +1980,117 @@ fn m5_pre1_readiness_all_pass_ready_true() {
     assert!(text.starts_with("FAILED\n"), "{text}");
     assert!(text.contains("PASS disk "), "{text}");
     assert!(text.contains("NOTE load "), "{text}");
+}
+
+#[test]
+fn m5_pre6_tier_coverage_every_builder_has_eligible_reviewer() {
+    // 合格：Full＋copilot 可用 → 每個可派 builder 都有 tier 嚴格更高、獨立性允許的 reviewer。
+    let site = Site::new(true);
+    let (installed, rows) = attempt(&site, &FreezeBundle::valid(&site));
+    assert_installed(&installed, rows, "Full 且 copilot 可用");
+    let view = preflight_view(&site, &preflight_host(&site));
+    assert_eq!(
+        preflight_check(&view, "tier_coverage").0,
+        "pass",
+        "Full 含 copilot 應無缺口：{view}"
+    );
+
+    // 反例：Full 去掉 copilot（無 copilot discovery）→ argon builder 只剩自己可審，列為缺口。
+    let site = Site::new(false);
+    let freeze = FreezeBundle::valid(&site).freeze;
+    install_freeze_direct(&site, &freeze);
+    let view = preflight_view(&site, &preflight_host(&site));
+    let (outcome, detail) = preflight_check(&view, "tier_coverage");
+    assert_eq!(outcome, "fail", "Full 去掉 copilot 應 FAIL：{view}");
+    assert!(
+        detail.contains("gemini-4-argon"),
+        "缺口應列出 argon：{detail}"
+    );
+
+    // NoCopilot 角色表（argon 只當 reviewer）無缺口 → Pass；需 owner 豁免簽註才能安裝。
+    let site = Site::new(false);
+    let mut bundle = FreezeBundle::valid(&site);
+    bundle.freeze.route_version = RouteVersionKind::NoCopilot;
+    bundle.reseal();
+    bundle.signoffs = Some(json!([copilot_route_waiver()]));
+    let (installed, rows) = attempt(&site, &bundle);
+    assert_installed(&installed, rows, "NoCopilot 含豁免簽註");
+    let view = preflight_view(&site, &preflight_host(&site));
+    assert_eq!(
+        preflight_check(&view, "tier_coverage").0,
+        "pass",
+        "NoCopilot 無缺口應 Pass：{view}"
+    );
+}
+
+#[test]
+fn m5_pre6_trial_branch_requires_tips_and_branch_protection_signoff() {
+    let site = Site::new(true);
+    let (installed, rows) = attempt(&site, &FreezeBundle::valid(&site));
+    assert_installed(&installed, rows, "trial 分支合格");
+    let host = preflight_host(&site);
+    let view = preflight_view(&site, &host);
+    assert_eq!(preflight_check(&view, "trial_branch").0, "pass", "{view}");
+
+    let cases: [(&str, Value); 5] = [
+        ("inject 分支 tip 不同", json!(OTHER_COMMIT)),
+        ("GitHub m5-trial tip 不同", json!(OTHER_COMMIT)),
+        ("trial tip 缺失", Value::Null),
+        ("無 BranchProtection 簽註", json!([])),
+        (
+            "簽註主題不符",
+            json!([{ "signoff_id": "so-x", "subject": "lane_open", "subject_ref": "m5-trial",
+                     "note": "錯誤主題", "signed_date": "2026-10-20" }]),
+        ),
+    ];
+    for (case, value) in cases {
+        let mut invalid = host.clone();
+        match case {
+            "inject 分支 tip 不同" => invalid["inject_branch_tip"] = value,
+            "GitHub m5-trial tip 不同" => invalid["github_trial_tip"] = value,
+            "trial tip 缺失" => invalid["trial_branch_tip"] = value,
+            _ => invalid["branch_protection_signoffs"] = value,
+        }
+        let view = preflight_view(&site, &invalid);
+        assert_eq!(preflight_check(&view, "trial_branch").0, "fail", "{case}");
+    }
+}
+
+#[test]
+fn m5_pre7_preflight_follow_up_policy_needs_whitelist_and_issues_read() {
+    let site = Site::new(true);
+    let (installed, rows) = attempt(&site, &FreezeBundle::valid(&site));
+    assert_installed(&installed, rows, "follow-up 合格凍結");
+    let host = preflight_host(&site);
+    let view = preflight_view(&site, &host);
+    assert_eq!(
+        preflight_check(&view, "follow_up_policy").0,
+        "pass",
+        "{view}"
+    );
+
+    // token 缺 issues:read（403／404）或探測結果缺漏 → Fail。
+    for status in [json!(403), json!(404), Value::Null] {
+        let mut invalid = host.clone();
+        invalid["follow_up_probe_status"] = status.clone();
+        let view = preflight_view(&site, &invalid);
+        assert_eq!(
+            preflight_check(&view, "follow_up_policy").0,
+            "fail",
+            "probe={status}"
+        );
+    }
+
+    // 反例：白名單留空（CLI 已拒絕，這裡直接寫入）→ 即使 token 可讀仍必須 Fail。
+    let site = Site::new(true);
+    let mut freeze = FreezeBundle::valid(&site).freeze;
+    freeze.follow_up_issue_authors.clear();
+    freeze.freeze_digest = freeze_digest(&freeze);
+    install_freeze_direct(&site, &freeze);
+    let view = preflight_view(&site, &preflight_host(&site));
+    let (outcome, detail) = preflight_check(&view, "follow_up_policy");
+    assert_eq!(outcome, "fail", "白名單留空不得 Pass：{view}");
+    assert!(detail.contains("不可為空"), "{detail}");
 }
 
 #[test]

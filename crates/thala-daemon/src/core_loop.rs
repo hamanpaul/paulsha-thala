@@ -1617,6 +1617,7 @@ fn dispatch_ready_with_trace(
         &config.quota_reservation_pct,
         diagnostic,
         config.weekly_quota_ttl_secs,
+        m5_concurrency::configured_limits(config).as_ref(),
     )
     .map_err(store_error)?;
     if outcome == thala_store::write::DispatchOutcome::Dispatched {

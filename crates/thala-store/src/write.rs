@@ -3182,6 +3182,7 @@ pub fn dispatch_job_with_api_budget_and_trace(
         selection_trace,
         &std::collections::BTreeMap::new(),
         None,
+        None,
     )
 }
 
@@ -3197,6 +3198,7 @@ pub fn dispatch_job_with_reservations_and_trace(
     selection_trace: Option<&thala_domain::resource::FallbackTrace>,
     quota_reservation_pct: &std::collections::BTreeMap<thala_domain::persona::Persona, u8>,
     diagnostic: Option<&DerivedViewRecord>,
+    configured_limits: Option<&thala_domain::resource::ConcurrencyLimitRecord>,
 ) -> Result<DispatchOutcome, StoreError> {
     dispatch_job_with_reservations_and_trace_and_quota_ttl(
         connection,
@@ -3209,6 +3211,7 @@ pub fn dispatch_job_with_reservations_and_trace(
         quota_reservation_pct,
         diagnostic,
         21_600,
+        configured_limits,
     )
 }
 
@@ -3225,6 +3228,7 @@ pub fn dispatch_job_with_reservations_and_trace_and_quota_ttl(
     quota_reservation_pct: &std::collections::BTreeMap<thala_domain::persona::Persona, u8>,
     diagnostic: Option<&DerivedViewRecord>,
     weekly_quota_ttl_secs: u64,
+    configured_limits: Option<&thala_domain::resource::ConcurrencyLimitRecord>,
 ) -> Result<DispatchOutcome, StoreError> {
     immediate(connection, |tx| {
         let existing_claim: Option<String> = tx
@@ -3290,10 +3294,12 @@ pub fn dispatch_job_with_reservations_and_trace_and_quota_ttl(
         .then_some(record.job.agent_model.harness.as_str());
         let provider = harness.and_then(crate::facts::store_provider_of_harness);
         let needs_worktree = record.job.persona != thala_domain::persona::Persona::Planner;
-        let (_, per_subscription_limit, _) = m5_actual_limit(&facts, harness, provider);
+        let (_, per_subscription_limit, _) =
+            m5_actual_limit(&facts, configured_limits, harness, provider);
         if !dispatch_capacity_ok_tx(
             &usage,
             &facts,
+            configured_limits,
             harness,
             provider,
             needs_worktree,
@@ -3543,22 +3549,60 @@ fn persist_subscription_wait_tx(
 
 /// §13.4「實際上限」（WP7）：派工交易內以 `effective_concurrency_limit` 取實際上限＝min（正在派工者
 /// 的最新授權，所有其他 active claim 授權）（§8.2 第 2 點，F-LIM7）。其他 active claim 的最小值由同一
-/// 交易載入的 `ResourceFacts.concurrency_limits` 提供（與 next_step 讀同一欄）；store 讀不到 daemon
-/// 設定，設定的上限由 daemon 在推導與派工前把關。
+/// 交易載入的 `ResourceFacts.concurrency_limits` 提供（與 next_step 讀同一欄）；daemon 設定的硬上限
+/// 由 `configured` 傳入，與前者逐維取 min（同 daemon `fold_limits`），三處判定吃同一輸入（F-LIM2）。
 fn m5_actual_limit(
     facts: &ClaimFacts,
+    configured: Option<&thala_domain::resource::ConcurrencyLimitRecord>,
     harness: Option<&str>,
     provider: Option<thala_domain::trial::ProviderKind>,
 ) -> (u32, Option<u32>, Option<u32>) {
+    let limits = m5_fold_limits(configured, facts.resources.concurrency_limits.as_ref());
     thala_domain::measurement::effective_concurrency_limit(
         &[facts
             .latest_authorization
             .as_ref()
             .unwrap_or(&facts.authorization)],
-        facts.resources.concurrency_limits.as_ref(),
+        limits.as_ref(),
         harness,
         provider,
     )
+}
+
+/// 設定的硬上限與 store 推導的其他 active claim 授權最小值逐維取 min（同 daemon `fold_limits`）。
+fn m5_fold_limits(
+    configured: Option<&thala_domain::resource::ConcurrencyLimitRecord>,
+    active: Option<&thala_domain::resource::ConcurrencyLimitRecord>,
+) -> Option<thala_domain::resource::ConcurrencyLimitRecord> {
+    let Some(limits) = configured else {
+        return active.cloned();
+    };
+    let Some(active) = active else {
+        return Some(limits.clone());
+    };
+    Some(thala_domain::resource::ConcurrencyLimitRecord {
+        global: limits.global.min(active.global),
+        default_per_subscription: limits
+            .default_per_subscription
+            .min(active.default_per_subscription),
+        per_subscription: limits
+            .per_subscription
+            .iter()
+            .map(|(name, limit)| {
+                (
+                    name.clone(),
+                    (*limit).min(
+                        active
+                            .per_subscription
+                            .get(name)
+                            .copied()
+                            .unwrap_or(active.default_per_subscription),
+                    ),
+                )
+            })
+            .collect(),
+        per_provider: limits.per_provider.clone(),
+    })
 }
 
 /// 派工交易的容量判定（§8.2 第 3 點，三處判定之一）：實際上限與 `dispatch_capacity_within` 同一路徑，
@@ -3566,12 +3610,14 @@ fn m5_actual_limit(
 fn dispatch_capacity_ok_tx(
     usage: &thala_domain::job::SlotUsage,
     facts: &ClaimFacts,
+    configured: Option<&thala_domain::resource::ConcurrencyLimitRecord>,
     harness: Option<&str>,
     provider: Option<thala_domain::trial::ProviderKind>,
     needs_worktree: bool,
     worktree_capacity: u32,
 ) -> bool {
-    let (global, per_subscription, per_provider) = m5_actual_limit(facts, harness, provider);
+    let (global, per_subscription, per_provider) =
+        m5_actual_limit(facts, configured, harness, provider);
     thala_domain::measurement::dispatch_capacity_within(
         usage,
         harness,
@@ -9142,6 +9188,7 @@ mod m5_wp7_provider_tests {
         assert!(!dispatch_capacity_ok_tx(
             &full,
             &facts,
+            None,
             Some("codex"),
             Some(ProviderKind::OpenAi),
             true,
@@ -9150,6 +9197,7 @@ mod m5_wp7_provider_tests {
         assert!(dispatch_capacity_ok_tx(
             &full,
             &facts,
+            None,
             Some("claude"),
             Some(ProviderKind::Anthropic),
             true,
@@ -9158,6 +9206,7 @@ mod m5_wp7_provider_tests {
         assert!(dispatch_capacity_ok_tx(
             &full,
             &facts,
+            None,
             Some("pi"),
             None,
             true,
@@ -9168,6 +9217,7 @@ mod m5_wp7_provider_tests {
         assert!(dispatch_capacity_ok_tx(
             &one,
             &facts,
+            None,
             Some("codex"),
             Some(ProviderKind::OpenAi),
             true,
@@ -9183,6 +9233,7 @@ mod m5_wp7_provider_tests {
         assert!(dispatch_capacity_ok_tx(
             &full,
             &facts,
+            None,
             Some("codex"),
             Some(ProviderKind::OpenAi),
             true,

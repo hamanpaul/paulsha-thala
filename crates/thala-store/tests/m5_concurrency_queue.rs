@@ -111,6 +111,28 @@ fn dispatch(conn: &Connection, record: &DispatchRecord) -> DispatchOutcome {
     dispatch_job(conn, record, WORKTREE_CAPACITY, 10).unwrap()
 }
 
+/// 與 daemon 同一份設定上限（`DaemonConfig` 的硬上限）傳入 store 派工交易。
+fn dispatch_with_limits(
+    conn: &Connection,
+    record: &DispatchRecord,
+    limits: &thala_domain::resource::ConcurrencyLimitRecord,
+) -> DispatchOutcome {
+    write::dispatch_job_with_reservations_and_trace_and_quota_ttl(
+        conn,
+        record,
+        WORKTREE_CAPACITY,
+        10,
+        None,
+        None,
+        None,
+        &BTreeMap::new(),
+        None,
+        21_600,
+        Some(limits),
+    )
+    .unwrap()
+}
+
 /// 讓 job 不再占 slot（current Ready 被取代 = 該 claim 不再 active）。
 fn retire(conn: &Connection, record: &DispatchRecord) {
     write::supersede_ready_job(conn, &record.job.r#ref, 11).unwrap();
@@ -302,9 +324,10 @@ fn s12a_three_sites_agree_store_domain_next_step() {
             per_provider: BTreeMap::from([(provider, 1)]),
         };
         let (within, next_step) = domain_sites(&conn, &candidate, &model, Some(&limits));
-        let store = dispatch(
+        let store = dispatch_with_limits(
             &conn,
             &record_with_model(&candidate, &candidate_budget, "probe", &model),
+            &limits,
         ) == DispatchOutcome::Dispatched;
         provider_outcomes.push((model.harness, store, within, next_step));
     }

@@ -46,27 +46,12 @@ fn run_lane(runtime: &common::TestRuntime, config: &DaemonConfig, args: &[&str])
     common::cli::run(runtime, config, &full).expect("run thala trial lane")
 }
 
-/// 仍為 stub（回「尚未實作」、退出 2）的葉命令。`thala trial lane` 已由 WP4-4 實作，故不在此列。
+/// 仍為 stub（回「尚未實作」、退出 2）的葉命令。`thala trial lane` 已由 WP4-4 實作、`thala trial issue` 已由 WP4-5 實作，故不在此列。
 const UNIMPLEMENTED_COMMANDS: &[&[&str]] = &[
     &["preflight"],
     &["preflight", "--format", "json"],
     &["freeze", "status"],
     &["freeze", "supersede", "--reason", "r"],
-    &[
-        "issue",
-        "skip",
-        "--issue",
-        "12",
-        "--reason-kind",
-        "duplicate",
-        "--evidence",
-        "e",
-        "--signoff",
-        "s",
-        "--reason",
-        "r",
-    ],
-    &["issue", "add-rc-defect", "--issue", "12", "--reason", "r"],
     &["envelope", "status"],
     &["envelope", "suspend", "--reason", "r"],
     &["envelope", "resume", "--note", "n"],
@@ -280,6 +265,7 @@ fn copilot_discovery() -> DiscoveryRecord {
         signals: BTreeSet::from([DiscoverySignalKind::RealJobResult]),
         observed_unix: 1,
         login_failure_valid_until_unix: None,
+        unavailable_reason: None,
     }
 }
 
@@ -1346,4 +1332,414 @@ fn lanes_at(config: &DaemonConfig) -> Vec<thala_domain::measurement::Measurement
         .into_iter()
         .map(|(lane, _)| lane)
         .collect()
+}
+
+// ---- WP4-5：issue skip／add-rc-defect 與提交順序（規格 §5.3；F-ISS1、F-ISS2、F-ISS4、F-ISS6）----
+
+/// 站台 state db 的連線（與 CLI 共用同一檔）。呼叫端須在執行 CLI 子行程前釋放，避免維護鎖互卡。
+fn site_connection(site: &Site) -> thala_store::connection::StoreConnectionReceipt {
+    thala_store::connection::open_path(Path::new(&site.config.paths.state_db))
+        .expect("開啟測試 state db")
+}
+
+/// 目前時間（Unix 秒）；提交時刻晚於 CLI 安裝凍結的時刻。
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("系統時間不早於 UNIX_EPOCH")
+        .as_secs()
+}
+
+/// 站台內 active 凍結與其安裝時刻。
+fn site_active_freeze(site: &Site) -> (MeasurementFreezeRecord, u64) {
+    let conn = site_connection(site);
+    thala_store::facts::load_active_measurement_freeze(&conn)
+        .expect("讀取 active 凍結")
+        .expect("應有 active 凍結")
+}
+
+/// 登記清單：`numbers` 各為一筆 base 上可重現的 RegisteredIssueRecord（repo＝凍結 target）。
+fn registry_of(base: &str, numbers: &[u32]) -> Vec<RegisteredIssueRecord> {
+    numbers
+        .iter()
+        .map(|number| registered_issue(*number, base))
+        .collect()
+}
+
+/// 站台內 cohort 提交（無 lane、target＝凍結 trial 分支）：issue＝`number`，授權綁 active 凍結，
+/// `registry` 由呼叫端給定（登記順序判定只看它與 cohort_issue_events）。
+fn submit_cohort(
+    site: &Site,
+    number: u32,
+    registry: &[RegisteredIssueRecord],
+) -> Result<ClaimId, thala_store::connection::StoreError> {
+    let (freeze, _) = site_active_freeze(site);
+    let conn = site_connection(site);
+    let workflow: Workflow = serde_json::from_str(include_str!(
+        "../../thala-domain/tests/fixtures/workflow/satisfy_until_done.json"
+    ))
+    .expect("satisfy_until_done workflow");
+    let facts = ClaimFactsBuilder::new(&format!("cohort-{number}")).build();
+    let mut spec = facts.spec.clone();
+    spec.id = SpecId::from(format!("spec-cohort-{number}"));
+    let budget = Budget::new(
+        BudgetId::from(format!("budget-cohort-{number}")),
+        BudgetScope::Claim,
+        BudgetOwner::Claim(facts.claim.id.clone()),
+        Units(100),
+    )
+    .expect("budget");
+    let mut authorization = facts.authorization.clone();
+    authorization.measurement_freeze = Some(freeze.freeze_digest);
+    let record = SubmitRecord {
+        claim: facts.claim.id.clone(),
+        issue: Some(number.to_string()),
+        repo: freeze.target_repo.clone(),
+        target_branch: freeze.trial_branch.clone(),
+        spec,
+        authorization,
+        budget,
+        workflow: workflow.kind,
+    };
+    thala_store::write::submit_claim_m5(
+        &conn,
+        &record,
+        &workflow,
+        &SubmitPlacementRecord::default(),
+        registry,
+        unix_now(),
+    )
+}
+
+/// 以 `trial issue` 子命令執行（`args` 不含 `trial issue`）。
+fn run_issue(site: &Site, args: &[&str]) -> Output {
+    let mut full = vec!["trial", "issue"];
+    full.extend_from_slice(args);
+    common::cli::run(&site.runtime, &site.config, &full).expect("run thala trial issue")
+}
+
+/// 目前 state db 內 cohort_issue_events 列數。
+fn issue_event_rows(site: &Site) -> i64 {
+    let conn = site_connection(site);
+    conn.query_row("SELECT COUNT(*) FROM cohort_issue_events", [], |row| {
+        row.get(0)
+    })
+    .expect("計算 issue 事件列")
+}
+
+/// §5.3 第 2 點的登記清單：issue 1～12（與 [`FreezeBundle::valid`] 的登記一致）。
+fn full_registry(site: &Site) -> Vec<RegisteredIssueRecord> {
+    registry_of(&site.base, &(1..=12).collect::<Vec<u32>>())
+}
+
+#[test]
+fn m5_iss1_submit_out_of_registry_refused() {
+    let site = Site::new(true);
+    let (output, rows) = attempt(&site, &FreezeBundle::valid(&site));
+    assert_installed(&output, rows, "安裝凍結");
+    let registry = full_registry(&site);
+
+    // 控制組：登記清單內、前面沒有未解決 issue 的第一張可接受。
+    submit_cohort(&site, 1, &registry).expect("登記清單內的第一張應接受");
+    // 不在登記清單、也沒有 rc_defect 事件 → REFUSED。
+    assert!(
+        is_store_refused(submit_cohort(&site, 99, &registry)),
+        "登記清單外且無 rc_defect 事件的 issue 應 REFUSED"
+    );
+}
+
+#[test]
+fn m5_iss2_skip_without_record_refused_with_record_allowed() {
+    let site = Site::new(true);
+    let (output, rows) = attempt(&site, &FreezeBundle::valid(&site));
+    assert_installed(&output, rows, "安裝凍結");
+    let registry = full_registry(&site);
+
+    // 編號更小的登記 issue 1 既未提交也無 skip：2 的提交被拒（跳號）。
+    assert!(
+        is_store_refused(submit_cohort(&site, 2, &registry)),
+        "跳號且無 skip 紀錄應 REFUSED"
+    );
+
+    // 以 CLI 寫入 issue 1 的 skip 紀錄後，2 接受；skip 以凍結 source_repo 正規化為登記鍵。
+    let output = run_issue(
+        &site,
+        &[
+            "skip",
+            "--issue",
+            "1",
+            "--reason-kind",
+            "duplicate",
+            "--evidence",
+            "#7",
+            "--signoff",
+            "so-1",
+            "--reason",
+            "與 #7 重複",
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "skip 應成功：{stderr}");
+    submit_cohort(&site, 2, &registry).expect("issue 1 已 skip 後，2 應接受");
+
+    let conn = site_connection(&site);
+    let events = thala_store::facts::load_cohort_issue_events(&conn).expect("讀取 issue 事件");
+    assert_eq!(events.len(), 1, "只應有 skip 1 一列");
+    assert!(
+        matches!(
+            events[0].kind,
+            thala_domain::measurement::CohortIssueEventKind::Skip
+        ),
+        "事件種類應為 skip"
+    );
+    assert_eq!(
+        events[0].issue,
+        CohortItemKey {
+            repo: TARGET_REPO.into(),
+            issue: "1".into(),
+        },
+        "skip 應以凍結 source_repo 正規化"
+    );
+}
+
+#[test]
+fn m5_iss4_rc_defect_issue_added_enters_cohort() {
+    let site = Site::new(true);
+    let (output, rows) = attempt(&site, &FreezeBundle::valid(&site));
+    assert_installed(&output, rows, "安裝凍結");
+    let registry = full_registry(&site);
+
+    // 控制組：未登記且未追加的 RC 缺陷 issue 被拒。
+    assert!(
+        is_store_refused(submit_cohort(&site, 42, &registry)),
+        "未登記且無 rc_defect 事件應 REFUSED"
+    );
+
+    // reason 只有空白 → 用法錯（退出 2），不寫列。
+    let output = run_issue(
+        &site,
+        &["add-rc-defect", "--issue", "43", "--reason", "   "],
+    );
+    assert_eq!(output.status.code(), Some(2), "空白 reason 應為用法錯");
+    assert_eq!(issue_event_rows(&site), 0, "用法錯不得寫列");
+
+    let output = run_issue(
+        &site,
+        &[
+            "add-rc-defect",
+            "--issue",
+            "42",
+            "--reason",
+            "試跑中發現的 RC 缺陷",
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "add-rc-defect 應成功：{stderr}"
+    );
+    assert_eq!(issue_event_rows(&site), 1, "應寫入一列 rc_defect_added");
+
+    // 追加後的 bug claim 照常進 cohort：無 lane，且出現在 cohort 併合結果中（未被排除）。
+    let claim = submit_cohort(&site, 42, &registry).expect("追加後提交 bug claim 應接受");
+    let conn = site_connection(&site);
+    assert_eq!(
+        thala_store::facts::load_claim_lane(&conn, &claim).expect("讀取 lane"),
+        None,
+        "RC 缺陷 claim 不得掛 lane"
+    );
+    let (freeze, installed) = site_active_freeze(&site);
+    let price = PriceTableRecord {
+        revision: "m5-price-1".into(),
+        effective_date: "2026-10-01".into(),
+        currency: "USD".into(),
+        entries: Vec::new(),
+    };
+    let items =
+        thala_store::facts::load_cohort_items(&conn, &freeze, installed, &price, unix_now())
+            .expect("載入 cohort 併合");
+    assert!(
+        items.iter().any(|item| item.item
+            == CohortItemKey {
+                repo: TARGET_REPO.into(),
+                issue: "42".into(),
+            }),
+        "RC 缺陷 claim 應進 cohort（不得被排除）"
+    );
+}
+
+#[test]
+fn m5_iss6_skip_requires_reason_kind_evidence_and_signoff() {
+    let site = Site::new(true);
+    let (output, rows) = attempt(&site, &FreezeBundle::valid(&site));
+    assert_installed(&output, rows, "安裝凍結");
+
+    // 控制組（CLI）：三參數齊備且理由為三種之一 → 寫入一列 skip。
+    let output = run_issue(
+        &site,
+        &[
+            "skip",
+            "--issue",
+            "1",
+            "--reason-kind",
+            "upstream_closed",
+            "--evidence",
+            "#7",
+            "--signoff",
+            "so-1",
+            "--reason",
+            "上游已關閉",
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "合法 skip 應成功：{stderr}");
+    assert_eq!(issue_event_rows(&site), 1, "合法 skip 應寫入一列");
+
+    // 缺任一必填參數、理由不在三種、或證據／簽註只有空白 → 用法錯（退出 2），不寫列。
+    let refused: &[&[&str]] = &[
+        &[
+            "skip",
+            "--issue",
+            "2",
+            "--evidence",
+            "#7",
+            "--signoff",
+            "so-1",
+            "--reason",
+            "r",
+        ],
+        &[
+            "skip",
+            "--issue",
+            "2",
+            "--reason-kind",
+            "duplicate",
+            "--signoff",
+            "so-1",
+            "--reason",
+            "r",
+        ],
+        &[
+            "skip",
+            "--issue",
+            "2",
+            "--reason-kind",
+            "duplicate",
+            "--evidence",
+            "#7",
+            "--reason",
+            "r",
+        ],
+        &[
+            "skip",
+            "--issue",
+            "2",
+            "--reason-kind",
+            "duplicate",
+            "--evidence",
+            "#7",
+            "--signoff",
+            "so-1",
+        ],
+        &[
+            "skip",
+            "--issue",
+            "2",
+            "--reason-kind",
+            "picked",
+            "--evidence",
+            "#7",
+            "--signoff",
+            "so-1",
+            "--reason",
+            "r",
+        ],
+        &[
+            "skip",
+            "--issue",
+            "2",
+            "--reason-kind",
+            "duplicate",
+            "--evidence",
+            "  ",
+            "--signoff",
+            "so-1",
+            "--reason",
+            "r",
+        ],
+        &[
+            "skip",
+            "--issue",
+            "2",
+            "--reason-kind",
+            "duplicate",
+            "--evidence",
+            "#7",
+            "--signoff",
+            "  ",
+            "--reason",
+            "r",
+        ],
+    ];
+    for args in refused {
+        let output = run_issue(&site, args);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{args:?} 應為用法錯：{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    assert_eq!(issue_event_rows(&site), 1, "用法錯不得新增列");
+
+    // 資料層（0006 CHECK）：skip 缺 skip_reason／evidence／signoff 任一、或理由不在三種 → 拒寫；合法列可寫。
+    let (freeze, _) = site_active_freeze(&site);
+    let conn = site_connection(&site);
+    let insert = |number: u32,
+                  skip_reason: Option<&str>,
+                  evidence: Option<&str>,
+                  signoff: Option<&str>|
+     -> rusqlite::Result<usize> {
+        conn.execute(
+            "INSERT INTO cohort_issue_events(event_id, freeze_digest, repo, issue, kind, reason, skip_reason,
+               evidence, signoff, recorded_unix, recorded_seq)
+             VALUES (?1, ?2, ?3, ?4, 'skip', 'r', ?5, ?6, ?7, 1, ?8)",
+            rusqlite::params![
+                format!("iss6-{number}"),
+                freeze.freeze_digest.to_string(),
+                TARGET_REPO,
+                number.to_string(),
+                skip_reason,
+                evidence,
+                signoff,
+                i64::from(number),
+            ],
+        )
+    };
+    insert(601, Some("duplicate"), Some("#7"), Some("so-1")).expect("資料層合法 skip 應可寫入");
+    assert!(
+        insert(602, None, Some("#7"), Some("so-1")).is_err(),
+        "缺 skip_reason 應被 CHECK 拒"
+    );
+    assert!(
+        insert(603, Some("duplicate"), None, Some("so-1")).is_err(),
+        "缺 evidence 應被 CHECK 拒"
+    );
+    assert!(
+        insert(604, Some("duplicate"), Some("#7"), None).is_err(),
+        "缺 signoff 應被 CHECK 拒"
+    );
+    assert!(
+        insert(605, Some("picked"), Some("#7"), Some("so-1")).is_err(),
+        "理由不在三種應被拒"
+    );
+    assert!(
+        insert(606, Some("duplicate"), Some("  "), Some("so-1")).is_err(),
+        "證據只有空白應被拒"
+    );
+    assert!(
+        insert(607, Some("duplicate"), Some("#7"), Some("  ")).is_err(),
+        "簽註只有空白應被拒"
+    );
 }

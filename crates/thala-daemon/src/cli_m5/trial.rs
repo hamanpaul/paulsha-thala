@@ -35,7 +35,7 @@ enum TrialCommand {
     Freeze(FreezeArgs),
     #[command(about = "lane 登記與關閉（尚未實作）")]
     Lane(LaneArgs),
-    #[command(about = "issue 略過與 RC 缺陷登記（尚未實作）")]
+    #[command(about = "issue 略過與 RC 缺陷登記")]
     Issue(IssueArgs),
     #[command(about = "額度包絡狀態、暫停與恢復（尚未實作）")]
     Envelope(EnvelopeArgs),
@@ -103,7 +103,7 @@ struct IssueArgs {
 
 #[derive(Debug, clap::Subcommand)]
 enum IssueCommand {
-    #[command(about = "略過登記的 issue（尚未實作）")]
+    #[command(about = "略過登記的 issue")]
     Skip {
         #[arg(long, value_name = "N", help = "issue 編號")]
         issue: String,
@@ -120,7 +120,7 @@ enum IssueCommand {
         #[arg(long, value_name = "R", help = "略過原因說明")]
         reason: String,
     },
-    #[command(about = "追加 RC 缺陷 issue（尚未實作）")]
+    #[command(about = "追加 RC 缺陷 issue")]
     AddRcDefect {
         #[arg(long, value_name = "N", help = "issue 編號")]
         issue: String,
@@ -218,9 +218,9 @@ pub(crate) fn run(
                 evidence,
                 signoff,
                 reason,
-            } => issue_skip(config, issue, reason_kind, evidence, signoff, reason),
+            } => super::trial_issue::skip(config, issue, reason_kind, evidence, signoff, reason),
             IssueCommand::AddRcDefect { issue, reason } => {
-                issue_add_rc_defect(config, issue, reason)
+                super::trial_issue::add_rc_defect(config, issue, reason)
             }
         },
         TrialCommand::Envelope(envelope) => match &envelope.command {
@@ -259,25 +259,6 @@ fn freeze_status(_config: &DaemonConfig) -> Result<String, CliError> {
 }
 
 fn freeze_supersede(_config: &DaemonConfig, _reason: &str) -> Result<String, CliError> {
-    Err(not_implemented())
-}
-
-fn issue_skip(
-    _config: &DaemonConfig,
-    _issue: &str,
-    _reason_kind: &str,
-    _evidence: &str,
-    _signoff: &str,
-    _reason: &str,
-) -> Result<String, CliError> {
-    Err(not_implemented())
-}
-
-fn issue_add_rc_defect(
-    _config: &DaemonConfig,
-    _issue: &str,
-    _reason: &str,
-) -> Result<String, CliError> {
     Err(not_implemented())
 }
 

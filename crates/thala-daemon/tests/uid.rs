@@ -1721,6 +1721,7 @@ mod m4_wp8 {
             .clone();
         let discovery = DiscoveryRecord {
             harness: HarnessKind::Codex,
+            unavailable_reason: None,
             cli_present: true,
             version: Some("fake".into()),
             available_models: vec![model],
@@ -2628,6 +2629,7 @@ print(shm)
             .as_secs();
         let discovery = DiscoveryRecord {
             harness: HarnessKind::Codex,
+            unavailable_reason: None,
             cli_present: true,
             version: Some("fake".into()),
             available_models: vec![model],
@@ -2929,6 +2931,7 @@ print(shm)
             let mut next_facts = builder_claim_facts("wp8-next", &head);
             let next_discovery = DiscoveryRecord {
                 harness: HarnessKind::Codex,
+                unavailable_reason: None,
                 cli_present: true,
                 version: Some("fake".into()),
                 available_models: vec![job.agent_model.model.clone()],
@@ -3286,6 +3289,7 @@ print(shm)
             let model = facts.authorization.allowed_agent_models[0].model.clone();
             let discovery = DiscoveryRecord {
                 harness: HarnessKind::Codex,
+                unavailable_reason: None,
                 cli_present: true,
                 version: Some("fake".into()),
                 available_models: vec![model],
@@ -3422,6 +3426,7 @@ print(shm)
             .insert(HarnessKind::Codex, shim.display().to_string());
         let discovery = DiscoveryRecord {
             harness: HarnessKind::Codex,
+            unavailable_reason: None,
             cli_present: true,
             version: Some("fake".into()),
             available_models: vec![model.model.clone()],

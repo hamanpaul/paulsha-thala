@@ -191,6 +191,7 @@ fn s11_12_daemon_startup_inventory_and_launch_quota_reread() {
         .clone();
     let discovery = DiscoveryRecord {
         harness: HarnessKind::Codex,
+        unavailable_reason: None,
         cli_present: true,
         version: Some("fake-codex".into()),
         available_models: vec![model],

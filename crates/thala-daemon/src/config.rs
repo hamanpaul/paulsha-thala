@@ -181,6 +181,12 @@ pub struct DaemonConfig {
     pub uid_pools: BTreeMap<UidPoolKind, Vec<(u32, u32)>>,
     #[serde(default)]
     pub api_profiles: Vec<ApiProfileRecord>,
+    /// M5（§9.3 第 2 點）：試跑 harness 的外連主機名白名單；launch 時解析成 IP 並記錄。
+    #[serde(default)]
+    pub egress_allowlist: BTreeMap<HarnessKind, Vec<String>>,
+    /// M5（§9.3 第 3 點）：容器內 `/proc/net` 取樣器開關；關閉時判定端得 `NoSamples`。
+    #[serde(default)]
+    pub egress_sampling: bool,
 }
 
 fn default_discovery_interval_secs() -> u64 {

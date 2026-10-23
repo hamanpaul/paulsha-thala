@@ -961,3 +961,201 @@ fn m5_iso2_fake_danger_full_access_cannot_read_peers() {
         "release_and_reuse 含 home_file_count"
     );
 }
+
+// ---- WP8-7：容器內 egress 取樣器（trial_sampler.rs；規格 §9.3 第 3 點）----
+
+/// 已遷移的 store：job-1（attempt 1）與其 active 租約（uid 24100）。
+fn egr_store() -> rusqlite::Connection {
+    let connection = thala_store::connection::open_in_memory().expect("store");
+    connection
+        .execute_batch(
+            "INSERT INTO specs(spec_id, version, content_json, content_digest, created_seq)
+               VALUES ('spec-1', 1, '{}', 'd-spec', 1);
+             INSERT INTO workflows(workflow_identity, kind, version, definition_json)
+               VALUES ('wf-1', 'classify_children', 1, '{}');
+             INSERT INTO claims(claim_id, root_claim_id, parent_claim_id, issue_ref, repo,
+                                target_branch, spec_id, spec_version, workflow_identity,
+                                authorization_version, created_seq)
+               VALUES ('egr-claim-1', 'egr-claim-1', NULL, NULL, 'org/repo', 'main', 'spec-1', 1,
+                       'wf-1', 1, 2);
+             INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness,
+                                agent_model, shell, stage_contract_digest, input_manifest_digest,
+                                input_manifest_json, skill_list_digest, reservation_id,
+                                generation, state, is_current, terminal_collected, created_seq)
+               VALUES ('job-1', 1, 'egr-claim-1', 'stage-1', 'builder', 'codex', 'model-x', 'bash',
+                       'd-stage', 'd-manifest', '{}', 'd-skills', 'res-1', 0, 'launched', 1, 0, 3);
+             INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq)
+               VALUES ('lease-1', 'builder', 24100, 24100, 'job-1', 1, 4);",
+        )
+        .expect("seed");
+    connection
+}
+
+fn egr_job() -> thala_domain::job::JobRef {
+    thala_domain::job::JobRef {
+        job: thala_domain::ids::JobId::from("job-1"),
+        attempt: 1,
+    }
+}
+
+/// /proc/net 的 IPv4 位址與埠：位址位元組逆序列印（小端），埠為大端十六進位。
+fn hex_v4(ip: [u8; 4], port: u16) -> String {
+    format!(
+        "{:02X}{:02X}{:02X}{:02X}:{:04X}",
+        ip[3], ip[2], ip[1], ip[0], port
+    )
+}
+
+/// 一列 /proc/net 資料（欄位位置與核心輸出相同：st 為第 4 欄、uid 為第 8 欄）。
+fn proc_row(local: &str, remote: &str, st: &str, uid: u32) -> String {
+    format!(
+        "   0: {local} {remote} {st} 00000000:00000000 00:00000000 00000000 {uid:>5}        0 1 0000000000000000 20 4 30 10 -1"
+    )
+}
+
+fn proc_text(rows: &[String]) -> String {
+    let mut text = String::from(
+        "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n",
+    );
+    for row in rows {
+        text.push_str(row);
+        text.push('\n');
+    }
+    text
+}
+
+// F-EGR3 `m5_egr3_sampler_off_is_nosamples_not_clean`：egress_sampling=false 時 sample_proc_net 不寫列，
+// 同一批 host 紀錄判 NoSamples（不得是 Clean）；取樣器開啟時同一批資料才判 Clean。
+#[test]
+fn m5_egr3_sampler_off_is_nosamples_not_clean() {
+    use std::collections::BTreeSet;
+    use thala_daemon::trial_sampler::sample_proc_net;
+    use thala_domain::trial::{egress_verdict, EgressHostEventRecord, EgressVerdict};
+
+    let connection = egr_store();
+    let job = egr_job();
+    let window = (1_000_u64, 9_000_u64);
+    let host_events = vec![EgressHostEventRecord {
+        observed_unix_ms: 2_000,
+        container_addr: "10.89.0.2:40000".into(),
+        remote_addr: "203.0.113.9:443".into(),
+        proto: "tcp".into(),
+        sni: Some("api.allowed.example".into()),
+        dns_qname: None,
+        session: "s1".into(),
+    }];
+    let allow_hosts = BTreeSet::from(["api.allowed.example".to_owned()]);
+    let allow_ips = BTreeSet::new();
+    let provider_hosts = BTreeSet::new();
+    let text = proc_text(&[proc_row(
+        &hex_v4([10, 89, 0, 2], 40000),
+        &hex_v4([203, 0, 113, 9], 443),
+        "01",
+        24100,
+    )]);
+    let verdict = |samples: &[thala_domain::trial::EgressSampleRecord]| {
+        egress_verdict(
+            &job,
+            window,
+            samples,
+            &host_events,
+            &allow_hosts,
+            &allow_ips,
+            &[],
+            &provider_hosts,
+        )
+    };
+
+    // 取樣器關閉：不寫列 → NoSamples（F-EGR3 的核心斷言）。
+    let written = sample_proc_net(&connection, false, "tcp", &text, 3_000).expect("sampler off");
+    assert_eq!(written, 0, "取樣器關閉時不得寫入樣本");
+    let samples = thala_store::facts::load_egress_samples(&connection).expect("load");
+    assert!(samples.is_empty());
+    assert_eq!(verdict(&samples), EgressVerdict::NoSamples);
+
+    // 同一批資料、取樣器開啟 → 寫入一列並判 Clean，證明判定差異來自取樣器開關。
+    let written = sample_proc_net(&connection, true, "tcp", &text, 3_000).expect("sampler on");
+    assert_eq!(written, 1);
+    let samples = thala_store::facts::load_egress_samples(&connection).expect("load");
+    assert_eq!(verdict(&samples), EgressVerdict::Clean);
+}
+
+// F-EGR7 `m5_egr7_sampler_includes_time_wait_and_udp`：/proc/net 夾具含 TIME_WAIT（uid 0）、UDP 與
+// tcp6 IPv4-mapped 列 → TIME_WAIT 寫成 job=NULL 且 socket_state=TIME_WAIT、UDP 寫成 proto=udp、
+// tcp6 遠端正確解碼為 [::ffff:203.0.113.9]:443。
+#[test]
+fn m5_egr7_sampler_includes_time_wait_and_udp() {
+    use thala_daemon::trial_sampler::sample_proc_net;
+
+    let connection = egr_store();
+    let job = egr_job();
+
+    let tcp = proc_text(&[
+        proc_row(
+            &hex_v4([127, 0, 0, 1], 8080),
+            &hex_v4([127, 0, 0, 1], 54320),
+            "06",
+            0,
+        ),
+        proc_row(
+            &hex_v4([10, 89, 0, 2], 40000),
+            &hex_v4([203, 0, 113, 9], 443),
+            "01",
+            24100,
+        ),
+    ]);
+    assert_eq!(
+        sample_proc_net(&connection, true, "tcp", &tcp, 5_000).expect("tcp"),
+        2
+    );
+
+    let udp = proc_text(&[proc_row(
+        &hex_v4([10, 89, 0, 2], 51000),
+        &hex_v4([203, 0, 113, 9], 443),
+        "01",
+        24100,
+    )]);
+    assert_eq!(
+        sample_proc_net(&connection, true, "udp", &udp, 5_000).expect("udp"),
+        1
+    );
+
+    // tcp6：IPv4-mapped 遠端 ::ffff:203.0.113.9:443（四個 32 位元字各自小端列印）。
+    let tcp6 = proc_text(&[proc_row(
+        "00000000000000000000000000000000:0050",
+        "0000000000000000FFFF0000097100CB:01BB",
+        "01",
+        24100,
+    )]);
+    assert_eq!(
+        sample_proc_net(&connection, true, "tcp6", &tcp6, 5_000).expect("tcp6"),
+        1
+    );
+
+    let samples = thala_store::facts::load_egress_samples(&connection).expect("load");
+    assert_eq!(samples.len(), 4, "{samples:?}");
+
+    let time_wait = samples
+        .iter()
+        .find(|s| s.socket_state == "TIME_WAIT")
+        .expect("TIME_WAIT 樣本");
+    assert_eq!(time_wait.job, None, "uid 0 的 TIME_WAIT 歸容器層");
+    assert_eq!(time_wait.uid, Some(0));
+    assert_eq!(time_wait.proto, "tcp");
+    assert_eq!(time_wait.remote_addr, "127.0.0.1:54320");
+
+    let udp_sample = samples.iter().find(|s| s.proto == "udp").expect("udp 樣本");
+    assert_eq!(
+        udp_sample.job.as_ref(),
+        Some(&job),
+        "租約 uid 的 UDP 歸因到 job"
+    );
+    assert_eq!(udp_sample.remote_addr, "203.0.113.9:443");
+
+    let v6 = samples
+        .iter()
+        .find(|s| s.proto == "tcp6")
+        .expect("tcp6 樣本");
+    assert_eq!(v6.remote_addr, "[::ffff:203.0.113.9]:443");
+    assert_eq!(v6.job.as_ref(), Some(&job));
+}

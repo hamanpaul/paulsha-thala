@@ -1,16 +1,15 @@
-//! M5 state witness 掃描與自動 BreakGlass（規格 §6.6 第 2～4 點；WP5-3）。
+//! M5 state witness 掃描與自動 BreakGlass（規格 §6.6 第 2～5 點；WP5-3／WP5-4）。
 //!
-//! daemon 每 60 秒、`report`、`doctor --exit-gate` 共用 `witness_scan_once`。本函式只呼叫既有 store API
+//! daemon 每 60 秒、`report`、`doctor --exit-gate` 共用 `witness_scan_once`。本函式使用既有 store API
 //! （`facts::witness_check` 在同一 read transaction 比對、`facts::load_interventions` 查去重鍵、
-//! `write::record_intervention` 寫列），不新增 SQL 契約。
+//! `write::record_intervention` 寫列），並讀既有 `mutation_audit` 的該列最大 audit_id，不新增契約。
 //!
 //! 寫列規則（§6.6 第 4 點）：每個非 `Consistent` 的 verdict 取 `detection_key_for` 鍵；鍵已存在於
 //! `interventions.detection_key` 就不重寫（同一偵測在 60 秒重掃時不產生新列）；否則寫一列
 //! `source=DetectedByWitness`、`kind=BreakGlass`、`actions={DirectDb}`、`claim=None`。
 //! 不符的數值改變時鍵改變，會另寫一列。
 //!
-//! 未在本包處理：`UnattestedMutation` 的鍵需要該列當下最大 audit_id（WP5-4 的 mutation audit 判定）；
-//! 在那之前 `detection_key_for(…, None)` 為 `None`，本函式不為它寫列，但仍把 verdict 回傳給呼叫端。
+//! `UnattestedMutation` 的鍵帶該 (table, row_id) 當下最大 audit_id；同列新增事件時會產生新鍵。
 
 use std::collections::BTreeSet;
 
@@ -41,8 +40,15 @@ pub fn witness_scan_once(
         .filter_map(|record| record.detection_key)
         .collect();
     for verdict in &verdicts {
-        // 無法取得鍵（UnattestedMutation 待 WP5-4 提供 max audit_id）時不寫列。
-        let Some(key) = detection_key_for(verdict, None) else {
+        let max_audit_id = match verdict {
+            WitnessVerdict::UnattestedMutation { table, row_id, .. } => Some(conn_write.query_row(
+                "SELECT max(audit_id) FROM mutation_audit WHERE table_name = ?1 AND row_id = ?2",
+                rusqlite::params![table, row_id],
+                |row| row.get(0),
+            )?),
+            _ => None,
+        };
+        let Some(key) = detection_key_for(verdict, max_audit_id) else {
             continue;
         };
         if existing_keys.contains(&key) {

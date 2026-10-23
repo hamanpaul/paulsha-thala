@@ -21,7 +21,9 @@ use thala_domain::decision::{
     decision_for_answer, AnswerError, AnswerRecord, Decision, DecisionKind, DecisionOrigin,
 };
 use thala_domain::digest::{canonical_json, Digest};
-use thala_domain::evidence::{evidence_admissible, Evidence, EvidenceSubject, EvidenceVerdict};
+use thala_domain::evidence::{
+    evidence_admissible, Evidence, EvidenceSubject, EvidenceVerdict, ReviewQualityRecord,
+};
 use thala_domain::facts::ClaimFacts;
 use thala_domain::gate::GateRecord;
 use thala_domain::git_operation::{GitOperation, GitOperationResult};
@@ -501,6 +503,8 @@ pub struct HarvestRecord {
     pub settle: Option<LedgerEntry>,
     pub release: Option<LedgerEntry>,
     pub quota: Option<SubscriptionAvailability>,
+    /// §10.4 第 3 點：reviewer 的 first-review quality 列；必須綁定同一份 `evidence`（同 claim），與 evidence 同交易寫入。
+    pub quality: Option<ReviewQualityRecord>,
 }
 
 /// Whether an evidence value can be represented by the frozen M2 SQLite checks.
@@ -1274,6 +1278,7 @@ mod m3_wp4_followup_tests {
             settle: None,
             release: None,
             quota: None,
+            quality: None,
         };
         assert!(matches!(
             harvest_job_result(&connection, &record, 100),
@@ -7422,6 +7427,15 @@ where
                 evidence.accepted = false;
             }
             insert_evidence_tx(tx, &evidence)?;
+        }
+        if let Some(quality) = &record.quality {
+            let evidence_id = record.evidence.as_ref().map(|evidence| &evidence.id);
+            if evidence_id != Some(&quality.evidence) || quality.claim != claim {
+                return Err(StoreError::InvalidData(
+                    "harvest quality 必須綁定同 claim 的同一份 reviewer evidence".into(),
+                ));
+            }
+            record_review_quality_tx(tx, quality)?;
         }
 
         tx.execute(

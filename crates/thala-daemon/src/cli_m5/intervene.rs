@@ -23,9 +23,11 @@ use thala_domain::intervention::{
     InterventionSourceKind,
 };
 use thala_domain::measurement::TAXONOMY_REVISION;
-use thala_store::connection::{open_checked, StoreConnectionReceipt};
-use thala_store::facts::{load_active_measurement_freeze, load_claim_facts, load_derived_view};
-use thala_store::write::record_intervention;
+use thala_store::connection::{open_checked, StoreConnectionReceipt, StoreError};
+use thala_store::facts::{
+    load_active_measurement_freeze, load_claim_facts, load_derived_view, load_intervention,
+};
+use thala_store::write::{confirm_witness_baseline, record_intervention, retract_intervention};
 
 /// `--occurred` 的允許窗口：事件不得早於現在減七天（§6.5 第 1 點）。
 const BREAK_GLASS_MAX_AGE_SECS: u64 = 7 * 24 * 60 * 60;
@@ -122,13 +124,13 @@ struct RetractArgs {
     intervention: String,
     /// owner 簽註 id。
     #[arg(long, value_name = "SIGNOFF")]
-    signoff: String,
+    signoff: Option<String>,
     /// 沖銷原因。
     #[arg(long, value_name = "TEXT")]
     reason: String,
 }
 
-/// 執行 `thala intervene`。`record` 由 WP5-2 實作；其餘子命令回 `NOT_IMPLEMENTED`（退出碼 2）。
+/// 執行 `thala intervene`。尚未交付的子命令回 `NOT_IMPLEMENTED`（退出碼 2）。
 pub(crate) fn run(
     args: &InterveneArgs,
     config: &DaemonConfig,
@@ -136,6 +138,10 @@ pub(crate) fn run(
 ) -> Result<String, CliError> {
     match &args.command {
         InterveneCommand::Record(record) => handle_record(record, config, environment),
+        InterveneCommand::ConfirmWitness(confirm) => {
+            handle_confirm_witness(confirm, config, environment)
+        }
+        InterveneCommand::Retract(retract) => handle_retract(retract, config),
         _ => Err(CliError::Input(super::NOT_IMPLEMENTED)),
     }
 }
@@ -243,6 +249,114 @@ fn handle_record(
         ))
     } else {
         Ok(format!("已記錄介入 {}（{}）", written.id, args.kind))
+    }
+}
+
+/// §6.6 第 4 點：確認偵測列後，交由 store 在同一交易寫介入並重設全部 witness 基線。
+fn handle_confirm_witness(
+    args: &ConfirmWitnessArgs,
+    config: &DaemonConfig,
+    environment: &BTreeMap<String, String>,
+) -> Result<String, CliError> {
+    let note = NonEmptyString::new(&args.note)
+        .map_err(|_| CliError::Input("重設 witness 基線必須提供非空 note"))?;
+    let receipt = open_checked(
+        Path::new(&config.paths.state_db),
+        &crate::cli::current_schema_range(),
+        true,
+    )
+    .map_err(|_| CliError::Store)?;
+    let detected = load_intervention(&receipt, &args.intervention)
+        .map_err(|_| CliError::Store)?
+        .ok_or(CliError::Rejected("介入列不存在（REFUSED）"))?;
+    if detected.source != InterventionSourceKind::DetectedByWitness {
+        return Err(CliError::Rejected(
+            "只能確認 witness 自動寫入的介入列（REFUSED）",
+        ));
+    }
+    let taxonomy_revision = load_active_measurement_freeze(&receipt)
+        .map_err(|_| CliError::Store)?
+        .map(|(freeze, _)| freeze.taxonomy_revision)
+        .unwrap_or_else(|| TAXONOMY_REVISION.to_owned());
+    let now = unix_now();
+    let detail = NonEmptyString::new(&format!(
+        "確認 witness 介入 {}，重設基線：{}",
+        detected.id,
+        note.as_str()
+    ))
+    .map_err(|_| CliError::Input("重設 witness 基線必須提供非空 note"))?;
+    let record = InterventionRecord {
+        id: String::new(),
+        claim: detected.claim,
+        freeze: None, // store 依 active 凍結補 freeze
+        taxonomy_revision,
+        kind: InterventionKind::BreakGlass,
+        source: InterventionSourceKind::MainAgentDeclared,
+        actions: BTreeSet::from([InterventionActionKind::DirectDb]),
+        detail,
+        decision: None,
+        op_id: environment
+            .get("THALA_OP_ID")
+            .filter(|value| !value.trim().is_empty())
+            .cloned(),
+        signoff: None,
+        detection_key: None,
+        occurred_unix: now,
+        recorded_unix: now,
+        recorded_seq: Seq(0),
+    };
+    let written = confirm_witness_baseline(&receipt, &record).map_err(witness_write_error)?;
+    Ok(format!(
+        "已確認 witness 介入 {}，重設基線並記錄介入 {}",
+        args.intervention, written.id
+    ))
+}
+
+/// §6.6 第 4～5 點：來源守門與 mutation 的兩表沖銷均由 store 交易／觸發器處理。
+fn handle_retract(args: &RetractArgs, config: &DaemonConfig) -> Result<String, CliError> {
+    let signoff = args
+        .signoff
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .ok_or(CliError::Rejected(
+            "沖銷必須指定 owner 簽註 --signoff（REFUSED）",
+        ))?;
+    let reason =
+        NonEmptyString::new(&args.reason).map_err(|_| CliError::Input("沖銷原因不能為空"))?;
+    let receipt = open_checked(
+        Path::new(&config.paths.state_db),
+        &crate::cli::current_schema_range(),
+        true,
+    )
+    .map_err(|_| CliError::Store)?;
+    let written = retract_intervention(
+        &receipt,
+        &args.intervention,
+        signoff,
+        reason.as_str(),
+        unix_now(),
+    )
+    .map_err(witness_write_error)?;
+    Ok(format!(
+        "已沖銷 witness 介入 {}（owner 簽註 {}）；原列保留",
+        written.intervention, written.signoff
+    ))
+}
+
+/// 觸發器／契約拒絕是 REFUSED；連線、I/O 等 store 錯誤仍回退出碼 4。
+fn witness_write_error(error: StoreError) -> CliError {
+    let refused = match &error {
+        StoreError::InvalidData(message) => message.starts_with("REFUSED"),
+        StoreError::Sqlite(error) => {
+            error.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation)
+        }
+        _ => false,
+    };
+    eprintln!("{error}");
+    if refused {
+        CliError::Rejected("witness 介入操作被拒（REFUSED）")
+    } else {
+        CliError::Store
     }
 }
 

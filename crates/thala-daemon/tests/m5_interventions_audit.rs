@@ -1,7 +1,7 @@
 #![cfg(feature = "test-support")]
 
 //! M5 WP5（`m5-interventions-audit`）的 CLI fixture（規格 §4.14、§13.2 WP5）。
-//! 已實作的子命令改以行為 fixture 驗證（`intervene record`：WP5-2）；其餘子命令仍只回「尚未實作」（退出碼 2），
+//! 已實作的子命令改以行為 fixture 驗證（`record`：WP5-2；`confirm-witness`／`retract`：WP5-5）；其餘子命令仍只回「尚未實作」（退出碼 2），
 //! 由後續子任務逐一以行為 fixture 取代。
 
 mod common;
@@ -15,8 +15,8 @@ use thala_daemon::cli_m5::witness::witness_scan_once;
 use thala_domain::decision::{Decision, DecisionKind};
 use thala_domain::ids::{ClaimId, DecisionId, NonEmptyString, Seq};
 use thala_domain::intervention::{
-    counted_intervention_kinds, InterventionActionKind, InterventionKind, InterventionRecord,
-    InterventionSourceKind,
+    counted_intervention_kinds, violates_direct_rescue, InterventionActionKind, InterventionKind,
+    InterventionRecord, InterventionSourceKind,
 };
 use thala_domain::intervention::{WitnessMismatchKind, WitnessVerdict};
 use thala_domain::measurement::TAXONOMY_REVISION;
@@ -104,24 +104,6 @@ fn m5_wp5_unimplemented_handlers_exit_2() {
             "int-1",
             "--issue",
             "7",
-        ],
-        &[
-            "intervene",
-            "confirm-witness",
-            "--intervention",
-            "int-1",
-            "--note",
-            "rebase",
-        ],
-        &[
-            "intervene",
-            "retract",
-            "--intervention",
-            "int-1",
-            "--signoff",
-            "sig-1",
-            "--reason",
-            "false-positive",
         ],
         &["ops", "receipt", "--op", "op-1", "--head", "abc123"],
     ];
@@ -1153,4 +1135,411 @@ fn m5_chd19_direct_child_insert_flagged_by_mutation_audit() {
         max_audit_id(&store, "claims", child_row)
     );
     assert!(detection_keys(&config).contains(&key), "缺少 {key}");
+}
+
+// ---- WP5-5：基線重設與 owner 誤報沖銷（§6.6 第 4～5 點；F-WIT4、F-WIT7、F-MUT6）----
+
+/// 模擬 store 漏算一筆 witness bump；透過 store 連線改計數，避免另外製造未成對 mutation。
+fn witness_false_positive(store: &Connection) -> InterventionRecord {
+    store
+        .execute(
+            "UPDATE state_witness SET expected_rows = expected_rows + 1 WHERE table_name = 'specs'",
+            [],
+        )
+        .expect("simulate incorrect witness baseline");
+    witness_scan_once(store, now_unix()).expect("detect witness mismatch");
+    thala_store::facts::load_interventions(store)
+        .expect("load interventions")
+        .into_iter()
+        .find(|record| {
+            record
+                .detection_key
+                .as_deref()
+                .is_some_and(|key| key.starts_with("witness:specs:"))
+        })
+        .expect("automatic witness intervention")
+}
+
+fn retract_cli(
+    runtime: &common::TestRuntime,
+    config: &thala_daemon::config::DaemonConfig,
+    id: &str,
+) -> Output {
+    common::cli::run(
+        runtime,
+        config,
+        &[
+            "intervene",
+            "retract",
+            "--intervention",
+            id,
+            "--signoff",
+            "owner-witness-retraction",
+            "--reason",
+            "store witness false positive",
+        ],
+    )
+    .expect("run retract")
+}
+
+/// F-WIT4：基線重設必須同時留下帶 note 與原列 id 的 DirectDb 介入；不能靜默重設，不能確認申報列。
+#[test]
+fn m5_wit4_confirm_witness_creates_intervention_row() {
+    let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
+    let config = common::cli::config(&runtime).expect("injected CLI config");
+    seed_claim(&runtime, &config, "claim-wit4");
+    let store =
+        thala_store::connection::open_path(common::cli::state_db(&config)).expect("open store");
+    let detected = witness_false_positive(&store);
+    let before = thala_store::facts::load_interventions(&store).expect("load original rows");
+    assert_eq!(before.len(), 1);
+
+    for extra in [vec![], vec!["--note", "   "]] {
+        let mut args = vec![
+            "intervene",
+            "confirm-witness",
+            "--intervention",
+            &detected.id,
+        ];
+        args.extend(extra);
+        let output = common::cli::run(&runtime, &config, &args).expect("missing or blank note");
+        assert_eq!(output.status.code(), Some(2), "{}", stderr_text(&output));
+        assert_eq!(
+            thala_store::facts::load_interventions(&store).unwrap(),
+            before
+        );
+        assert!(!thala_store::facts::witness_check(&store)
+            .unwrap()
+            .is_empty());
+    }
+    let output = common::cli::run(
+        &runtime,
+        &config,
+        &[
+            "intervene",
+            "confirm-witness",
+            "--intervention",
+            &detected.id,
+            "--note",
+            "reconcile verified baseline",
+        ],
+    )
+    .expect("confirm witness");
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_text(&output));
+    let after = thala_store::facts::load_interventions(&store).unwrap();
+    assert_eq!(
+        after.len(),
+        before.len() + 1,
+        "must record the baseline reset"
+    );
+    assert_eq!(
+        after[0], detected,
+        "original evidence must remain unchanged"
+    );
+    let reset = &after[1];
+    assert_ne!(reset.id, detected.id);
+    assert_eq!(reset.kind, InterventionKind::BreakGlass);
+    assert_eq!(reset.source, InterventionSourceKind::MainAgentDeclared);
+    assert_eq!(
+        reset.actions,
+        BTreeSet::from([InterventionActionKind::DirectDb])
+    );
+    assert!(reset
+        .detail
+        .as_str()
+        .contains("reconcile verified baseline"));
+    assert!(reset.detail.as_str().contains(&detected.id));
+    assert_eq!(reset.detection_key, None);
+    assert!(reset.recorded_seq > detected.recorded_seq);
+    assert!(stdout_text(&output).contains(&reset.id));
+    let verdicts = thala_store::facts::witness_check(&store).unwrap();
+    assert!(verdicts.is_empty(), "baseline reset findings: {verdicts:?}");
+
+    // 拒絕不存在或非自動偵測的列，且不重設剛製造的不一致基線。
+    store
+        .execute(
+            "UPDATE state_witness SET expected_rows = expected_rows + 1 WHERE table_name = 'specs'",
+            [],
+        )
+        .unwrap();
+    for id in ["unknown-intervention", reset.id.as_str()] {
+        let output = common::cli::run(
+            &runtime,
+            &config,
+            &[
+                "intervene",
+                "confirm-witness",
+                "--intervention",
+                id,
+                "--note",
+                "must refuse",
+            ],
+        )
+        .unwrap();
+        assert_eq!(output.status.code(), Some(3), "{}", stderr_text(&output));
+        assert_eq!(
+            thala_store::facts::load_interventions(&store).unwrap(),
+            after
+        );
+        assert!(!thala_store::facts::witness_check(&store)
+            .unwrap()
+            .is_empty());
+    }
+}
+
+/// F-WIT7（WP5 半邊）：簽註沖銷只排除 witness 誤報的 X3 判定，原列保留；報表呈現由 WP6 驗收。
+#[test]
+fn m5_wit7_owner_retraction_excludes_false_positive_from_x3() {
+    let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
+    let config = common::cli::config(&runtime).expect("injected CLI config");
+    seed_claim(&runtime, &config, "claim-wit7");
+    let store = thala_store::connection::open_path(common::cli::state_db(&config)).unwrap();
+    let detected = witness_false_positive(&store);
+    assert!(violates_direct_rescue(&detected, &BTreeSet::new()));
+    for extra in [vec![], vec!["--signoff", "   "]] {
+        let mut args = vec![
+            "intervene",
+            "retract",
+            "--intervention",
+            &detected.id,
+            "--reason",
+            "false positive",
+        ];
+        args.extend(extra);
+        let output = common::cli::run(&runtime, &config, &args).unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(3),
+            "missing signoff must be REFUSED: {}",
+            stderr_text(&output)
+        );
+    }
+    for extra in [vec![], vec!["--reason", "   "]] {
+        let mut args = vec![
+            "intervene",
+            "retract",
+            "--intervention",
+            &detected.id,
+            "--signoff",
+            "owner",
+        ];
+        args.extend(extra);
+        let output = common::cli::run(&runtime, &config, &args).unwrap();
+        assert_eq!(output.status.code(), Some(2), "{}", stderr_text(&output));
+    }
+    assert!(thala_store::facts::load_intervention_retractions(&store)
+        .unwrap()
+        .is_empty());
+    let output = retract_cli(&runtime, &config, &detected.id);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_text(&output));
+    assert!(stdout_text(&output).contains(&detected.id));
+    let retractions = thala_store::facts::load_intervention_retractions(&store).unwrap();
+    assert_eq!(retractions.len(), 1);
+    assert_eq!(retractions[0].signoff, "owner-witness-retraction");
+    assert_eq!(
+        retractions[0].reason.as_str(),
+        "store witness false positive"
+    );
+    let retracted = retractions
+        .iter()
+        .map(|row| row.intervention.clone())
+        .collect();
+    assert!(!violates_direct_rescue(&detected, &retracted));
+    assert_eq!(
+        thala_store::facts::load_intervention(&store, &detected.id).unwrap(),
+        Some(detected.clone())
+    );
+    assert!(thala_store::facts::load_mutation_audit_retractions(&store)
+        .unwrap()
+        .is_empty());
+
+    let mut declared = store_intervention(None, InterventionKind::BreakGlass);
+    declared.actions = BTreeSet::from([InterventionActionKind::DirectDb]);
+    let declared = thala_store::write::record_intervention(&store, &declared, None).unwrap();
+    let refused = retract_cli(&runtime, &config, &declared.id);
+    assert_eq!(refused.status.code(), Some(3), "{}", stderr_text(&refused));
+    assert!(
+        stderr_text(&refused).contains("只能沖銷 witness"),
+        "must expose trigger refusal"
+    );
+    assert!(violates_direct_rescue(&declared, &retracted));
+    assert_eq!(
+        thala_store::facts::load_intervention(&store, &declared.id).unwrap(),
+        Some(declared)
+    );
+    for id in [&detected.id, "unknown-intervention"] {
+        let refused = retract_cli(&runtime, &config, id);
+        assert_eq!(refused.status.code(), Some(3), "{}", stderr_text(&refused));
+    }
+    assert_eq!(
+        thala_store::facts::load_intervention_retractions(&store).unwrap(),
+        retractions
+    );
+}
+
+/// F-MUT6（WP5 半邊）：逐列沖銷扣除殘差、保留明細，同列新增變更重新阻擋；定稿與報表屬 WP6。
+#[test]
+fn m5_mut6_retraction_clears_residual_unretracted_still_blocks() {
+    let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
+    let config = common::cli::config(&runtime).expect("injected CLI config");
+    for id in ["claim-mut6-a", "claim-mut6-b"] {
+        let input = common::cli::write_submit(&runtime, id, true).unwrap();
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&input).unwrap()).unwrap();
+        // common 的單次提交模板共用 spec id；兩個獨立 claim 需各自的 spec identity。
+        record["spec"]["id"] = serde_json::Value::String(format!("spec-{id}"));
+        std::fs::write(&input, serde_json::to_vec(&record).unwrap()).unwrap();
+        let output = common::cli::run(
+            &runtime,
+            &config,
+            &["submit", "--file", input.to_str().unwrap()],
+        )
+        .unwrap();
+        assert_eq!(output.status.code(), Some(0), "{}", stderr_text(&output));
+    }
+    let store = thala_store::connection::open_path(common::cli::state_db(&config)).unwrap();
+    let direct = direct_connection(&config);
+    for id in ["claim-mut6-a", "claim-mut6-b"] {
+        direct
+            .execute(
+                "UPDATE claims SET issue_ref = 'direct' WHERE claim_id = ?1",
+                [id],
+            )
+            .unwrap();
+    }
+    let first = rowid_of(&store, "claims", "claim_id", "claim-mut6-a");
+    let second = rowid_of(&store, "claims", "claim_id", "claim-mut6-b");
+    assert_eq!(
+        unattested_cells(&thala_store::facts::mutation_audit_findings(&store).unwrap()),
+        BTreeSet::from([("claims".to_owned(), first), ("claims".to_owned(), second)])
+    );
+    witness_scan_once(&store, now_unix()).unwrap();
+    let originals = thala_store::facts::load_interventions(&store).unwrap();
+    assert_eq!(originals.len(), 2);
+    let detected = |row_id| {
+        originals
+            .iter()
+            .find(|record| {
+                record
+                    .detection_key
+                    .as_deref()
+                    .is_some_and(|key| key.starts_with(&format!("mutation:claims:{row_id}:")))
+            })
+            .unwrap()
+    };
+    let output = retract_cli(&runtime, &config, &detected(first).id);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_text(&output));
+    let remaining = thala_store::facts::mutation_audit_findings(&store).unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(
+        unattested_cells(&remaining),
+        BTreeSet::from([("claims".to_owned(), second)])
+    );
+    let retractions = thala_store::facts::load_mutation_audit_retractions(&store).unwrap();
+    assert_eq!(retractions.len(), 1);
+    let r = &retractions[0];
+    assert_eq!(r.observed_count - r.attested_count, 1);
+    assert_eq!(r.intervention, detected(first).id);
+    let intervention_retractions =
+        thala_store::facts::load_intervention_retractions(&store).unwrap();
+    assert_eq!(r.signoff, intervention_retractions[0].signoff);
+    assert_eq!(r.recorded_seq, intervention_retractions[0].recorded_seq);
+
+    // 計數錯誤、through 不遞增、未綁已沖銷介入列，均由既有觸發器拒絕。
+    for (through, observed, intervention) in [
+        (
+            r.through_audit_id + 1,
+            r.observed_count + 1,
+            r.intervention.as_str(),
+        ),
+        (
+            r.through_audit_id,
+            r.observed_count,
+            r.intervention.as_str(),
+        ),
+        (
+            r.through_audit_id + 1,
+            r.observed_count,
+            detected(second).id.as_str(),
+        ),
+    ] {
+        let error = store.execute("INSERT INTO mutation_audit_retractions(table_name, row_id, through_audit_id,
+            observed_count, attested_count, intervention_id, signoff, reason, recorded_unix, recorded_seq)
+            VALUES ('claims', ?1, ?2, ?3, ?4, ?5, 'owner', 'invalid retraction', 200, 1)",
+            rusqlite::params![first, through, observed, r.attested_count, intervention]).unwrap_err();
+        assert!(error.to_string().contains("稽核沖銷必須核對"), "{error}");
+    }
+    // 第二張表拒絕時，CLI 必須保留同交易 rollback，不能只寫第一張沖銷表。
+    store
+        .execute_batch(
+            "CREATE TRIGGER fixture_retraction_failure BEFORE INSERT ON mutation_audit_retractions
+        BEGIN SELECT RAISE(ABORT, 'fixture retraction failure'); END;",
+        )
+        .unwrap();
+    let audit_count = count_on(&store, "SELECT count(*) FROM mutation_audit");
+    let output = retract_cli(&runtime, &config, &detected(second).id);
+    assert_eq!(output.status.code(), Some(3), "{}", stderr_text(&output));
+    assert_eq!(
+        count_on(&store, "SELECT count(*) FROM mutation_audit"),
+        audit_count
+    );
+    assert_eq!(
+        thala_store::facts::load_intervention_retractions(&store).unwrap(),
+        intervention_retractions
+    );
+    assert_eq!(
+        thala_store::facts::load_mutation_audit_retractions(&store).unwrap(),
+        retractions
+    );
+    store
+        .execute_batch("DROP TRIGGER fixture_retraction_failure")
+        .unwrap();
+
+    let output = retract_cli(&runtime, &config, &detected(second).id);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_text(&output));
+    assert!(thala_store::facts::mutation_audit_findings(&store)
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        thala_store::facts::load_intervention_retractions(&store)
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        thala_store::facts::load_mutation_audit_retractions(&store)
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        thala_store::facts::load_interventions(&store).unwrap(),
+        originals
+    );
+    for row_id in [first, second] {
+        let observed: i64 = store
+            .query_row(
+                "SELECT sum(kind = 'observed') - sum(kind = 'attested')
+            FROM mutation_audit WHERE table_name = 'claims' AND row_id = ?1",
+                [row_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            observed, 1,
+            "original unpaired detail must survive retraction"
+        );
+    }
+    direct
+        .execute(
+            "UPDATE claims SET issue_ref = 'direct-again' WHERE claim_id = 'claim-mut6-a'",
+            [],
+        )
+        .unwrap();
+    let reopened = thala_store::facts::mutation_audit_findings(&store).unwrap();
+    assert_eq!(reopened.len(), 1);
+    assert!(
+        matches!(&reopened[0], WitnessVerdict::UnattestedMutation { row_id, observed, attested, retracted, .. }
+        if *row_id == first && observed - attested - retracted == 1)
+    );
 }

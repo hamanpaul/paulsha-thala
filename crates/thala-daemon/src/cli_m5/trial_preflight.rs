@@ -1,15 +1,19 @@
 //! WP4-6：J13 preflight 骨架（§1.7、§5.2、§4.14）。
 //! HostFacts 暫以 stdin JSON 交付；此通道待編排者追認，host 採集由 WP4-13 提供。
-//! 不執行 docker／gh、不落檔；WP4-7～9 的十項在此階段仍 fail-closed。
+//! 不執行 docker／gh、不落檔；WP4-7～9 尚未交付的七項仍 fail-closed。
 
 use std::collections::BTreeSet;
 use std::io::{self, Read};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use thala_domain::ids::{BuildId, TreeId};
-use thala_domain::measurement::{CohortItemKey, MeasurementFreezeRecord, RegisteredIssueRecord};
+use thala_domain::measurement::{
+    CohortItemKey, MeasurementFreezeRecord, RegisteredIssueRecord, RouteVersionKind,
+};
 use thala_domain::trial::{
-    evaluate_readiness, ReadinessCheckKind, ReadinessOutcomeKind, ReadinessView,
+    evaluate_readiness, EgressSampleRecord, EnvelopeLimitKind, ReadinessCheckKind,
+    ReadinessOutcomeKind, ReadinessView,
 };
 
 use super::trial::open_read;
@@ -32,6 +36,10 @@ pub(crate) struct HostFacts {
     issue_registry: Option<Vec<RegisteredIssueRecord>>,
     clock_skew_secs: Option<f64>,
     judgment: Option<bool>,
+    jobs_per_item_p90: Option<u64>,
+    tokens_per_job_p90: Option<u64>,
+    egress_capture_conntrack_observed_unix_ms: Option<u64>,
+    egress_capture_sni_summary_observed_unix_ms: Option<u64>,
 }
 
 pub(crate) fn run(config: &DaemonConfig, format: Option<&str>) -> Result<String, CliError> {
@@ -60,13 +68,38 @@ pub(crate) fn run(config: &DaemonConfig, format: Option<&str>) -> Result<String,
     } else {
         None
     };
-    finish(readiness(&host, schema_ok, freeze.as_ref()), format)
+    let egress_samples = if schema_ok {
+        thala_store::facts::load_egress_samples(&connection).map_err(|_| CliError::Store)?
+    } else {
+        Vec::new()
+    };
+    finish(
+        readiness_with_egress(
+            &host,
+            schema_ok,
+            freeze.as_ref(),
+            &egress_samples,
+            unix_now_ms(),
+        ),
+        format,
+    )
 }
 
+#[cfg(test)]
 fn readiness(
     host: &HostFacts,
     schema_ok: bool,
     freeze: Option<&MeasurementFreezeRecord>,
+) -> ReadinessView {
+    readiness_with_egress(host, schema_ok, freeze, &[], unix_now_ms())
+}
+
+fn readiness_with_egress(
+    host: &HostFacts,
+    schema_ok: bool,
+    freeze: Option<&MeasurementFreezeRecord>,
+    egress_samples: &[EgressSampleRecord],
+    now_unix_ms: Option<u64>,
 ) -> ReadinessView {
     use ReadinessCheckKind::*;
     use ReadinessOutcomeKind::{Fail, Note, Pass};
@@ -164,9 +197,39 @@ fn readiness(
         if schema_ok { Pass } else { Fail },
         "schema_compat 需含 (6,6,6)".into(),
     );
+    let quota = quota_readiness(host, freeze);
+    let egress_sampler = if egress_samples
+        .iter()
+        .any(|sample| is_recent(Some(sample.observed_unix_ms), now_unix_ms))
+    {
+        (Pass, "egress_samples 最近 60 秒有樣本".into())
+    } else {
+        (
+            Fail,
+            "egress_samples 最近 60 秒沒有樣本（NoSamples）".into(),
+        )
+    };
+    let host_egress = if is_recent(host.egress_capture_conntrack_observed_unix_ms, now_unix_ms)
+        && is_recent(
+            host.egress_capture_sni_summary_observed_unix_ms,
+            now_unix_ms,
+        ) {
+        (
+            Pass,
+            "host_egress conntrack 事件與 SNI 摘要最近 60 秒有輸出".into(),
+        )
+    } else {
+        (
+            Fail,
+            "host_egress conntrack 事件或 SNI 摘要最近 60 秒沒有輸出".into(),
+        )
+    };
     let mut checks = vec![
         (RcBuildId, rc),
         (SchemaVersion, schema),
+        (QuotaSnapshot, quota),
+        (EgressSampler, egress_sampler),
+        (HostEgressCapture, host_egress),
         (Disk, disk),
         (Load, load),
         (
@@ -181,10 +244,7 @@ fn readiness(
         Credentials,
         CopilotState,
         HarnessDiscovery,
-        QuotaSnapshot,
-        EgressSampler,
         TrialBranch,
-        HostEgressCapture,
         TierCoverage,
         CredentialScope,
         FollowUpPolicy,
@@ -198,6 +258,110 @@ fn readiness(
             .map(|(kind, (outcome, detail))| (kind, outcome, detail))
             .collect(),
     )
+}
+
+fn quota_readiness(
+    host: &HostFacts,
+    freeze: Option<&MeasurementFreezeRecord>,
+) -> (ReadinessOutcomeKind, String) {
+    use ReadinessOutcomeKind::{Fail, Pass};
+
+    let Some(freeze) = freeze else {
+        return (Fail, "envelope 缺少 active measurement freeze".into());
+    };
+    let (Some(jobs_per_item_p90), Some(tokens_per_job_p90)) =
+        (host.jobs_per_item_p90, host.tokens_per_job_p90)
+    else {
+        return (
+            Fail,
+            "envelope 缺少 jobs_per_item_p90／tokens_per_job_p90".into(),
+        );
+    };
+    if jobs_per_item_p90 == 0 || tokens_per_job_p90 == 0 {
+        return (Fail, "envelope p90 需求必須大於 0".into());
+    }
+    let Some(required_jobs) = estimated_jobs(jobs_per_item_p90) else {
+        return (Fail, "envelope p90 jobs 計算溢位".into());
+    };
+    let Some(required_tokens) = estimated_tokens(jobs_per_item_p90, tokens_per_job_p90) else {
+        return (Fail, "envelope p90 tokens 計算溢位".into());
+    };
+    if freeze.envelope.per_harness.is_empty() {
+        return (Fail, "envelope 沒有 per_harness 上限".into());
+    }
+
+    let mut compared = 0usize;
+    for envelope in &freeze.envelope.per_harness {
+        if freeze.route_version == RouteVersionKind::NoCopilot
+            && envelope.harness == thala_domain::agent::HarnessKind::Copilot
+        {
+            continue;
+        }
+        compared += 1;
+        let sufficient = match envelope.limit {
+            EnvelopeLimitKind::KiloTokens(limit) => {
+                required_tokens.div_ceil(1_000) <= u128::from(limit)
+            }
+            EnvelopeLimitKind::Requests(limit) => required_jobs <= u128::from(limit),
+            EnvelopeLimitKind::WeeklyQuotaBasisPoints(_) => {
+                return (
+                    Fail,
+                    "envelope WeeklyQuotaBasisPoints 無法由 token p90 換算：缺週額度 token 基準"
+                        .into(),
+                );
+            }
+        };
+        if !sufficient {
+            return (
+                Fail,
+                format!(
+                    "envelope 估計需求超過凍結上限（jobs={required_jobs}、tokens={required_tokens}）"
+                ),
+            );
+        }
+    }
+    if compared == 0 {
+        return (
+            Fail,
+            "envelope 沒有適用於凍結路由的 per_harness 上限".into(),
+        );
+    }
+    (
+        Pass,
+        format!(
+            "envelope 估計需求符合所有適用上限（jobs={required_jobs}、tokens={required_tokens}）"
+        ),
+    )
+}
+
+fn estimated_jobs(jobs_per_item_p90: u64) -> Option<u128> {
+    let scaled = 12_u128
+        .checked_mul(u128::from(jobs_per_item_p90))?
+        .checked_mul(2)?
+        .checked_mul(13)?;
+    scaled.checked_add(9).map(|value| value / 10)
+}
+
+fn estimated_tokens(jobs_per_item_p90: u64, tokens_per_job_p90: u64) -> Option<u128> {
+    let scaled = 12_u128
+        .checked_mul(u128::from(jobs_per_item_p90))?
+        .checked_mul(u128::from(tokens_per_job_p90))?
+        .checked_mul(2)?
+        .checked_mul(13)?;
+    scaled.checked_add(9).map(|value| value / 10)
+}
+
+fn is_recent(observed_unix_ms: Option<u64>, now_unix_ms: Option<u64>) -> bool {
+    matches!((observed_unix_ms, now_unix_ms), (Some(observed), Some(now)) if observed <= now && now - observed <= 60_000)
+}
+
+fn unix_now_ms() -> Option<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_millis()
+        .try_into()
+        .ok()
 }
 
 /// 所有可見 detail 都在序列化／分行前掃描；整筆 detail 遮罩並改 Fail，避免換行夾帶。
@@ -292,16 +456,23 @@ mod tests {
             .collect::<Vec<_>>());
         let host: HostFacts = serde_json::from_value(facts).unwrap();
         let mut checks = readiness(&host, true, None).checks;
-        // 只有 WP4-7～9 的十項在測試端注入 Pass；現有八項保留真實判定。
+        // 此測試只驗 readiness 聚合；尚未交付的七項及本子任務的三項在測試端注入 Pass。
         assert_eq!(
             checks
                 .iter()
                 .filter(|(_, _, detail)| detail == "尚未實作")
                 .count(),
-            10
+            7
         );
-        for (_, outcome, detail) in &mut checks {
-            if detail == "尚未實作" {
+        for (kind, outcome, detail) in &mut checks {
+            if detail == "尚未實作"
+                || matches!(
+                    *kind,
+                    ReadinessCheckKind::QuotaSnapshot
+                        | ReadinessCheckKind::EgressSampler
+                        | ReadinessCheckKind::HostEgressCapture
+                )
+            {
                 *outcome = ReadinessOutcomeKind::Pass;
             }
         }

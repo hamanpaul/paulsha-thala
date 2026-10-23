@@ -9,6 +9,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 use thala_daemon::config::DaemonConfig;
@@ -27,7 +28,9 @@ use thala_domain::measurement::{
 };
 use thala_domain::release::{BuildFlavorKind, ReleaseId, ReleaseManifestRecord};
 use thala_domain::snapshot::SnapshotBody;
-use thala_domain::trial::{EnvelopeLimitKind, HarnessEnvelopeRecord, TrialEnvelopeRecord};
+use thala_domain::trial::{
+    EgressSampleRecord, EnvelopeLimitKind, HarnessEnvelopeRecord, TrialEnvelopeRecord,
+};
 
 /// 在獨立的測試執行環境下呼叫 `thala trial …`；`args` 不含 `trial` 本身。
 fn run_trial(args: &[&str]) -> Output {
@@ -1773,6 +1776,7 @@ fn run_preflight(site: &Site, input: &str, json_format: bool) -> Output {
 }
 
 fn preflight_host(site: &Site) -> Value {
+    let observed = unix_ms().saturating_sub(1_000);
     json!({
         "source_tree": site.tree,
         "build_id": site.rc_build,
@@ -1784,8 +1788,38 @@ fn preflight_host(site: &Site) -> Value {
         "open_cohort_issues": (1..=12).map(|n| json!({"repo": "hamanpaul/paulsha-thala", "issue": n.to_string()})).collect::<Vec<_>>(),
         "issue_registry": registry_of(&site.base, &(1..=12).collect::<Vec<_>>()),
         "clock_skew_secs": -2.0,
-        "judgment": true
+        "judgment": true,
+        "jobs_per_item_p90": 125,
+        "tokens_per_job_p90": 80,
+        "egress_capture_conntrack_observed_unix_ms": observed,
+        "egress_capture_sni_summary_observed_unix_ms": observed
     })
+}
+
+fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock is after Unix epoch")
+        .as_millis()
+        .try_into()
+        .expect("Unix milliseconds fit u64")
+}
+
+fn record_egress_sample(site: &Site, observed_unix_ms: u64) {
+    let connection = thala_store::connection::open_path(Path::new(&site.config.paths.state_db))
+        .expect("open test store to add egress sample");
+    thala_store::write::record_egress_samples(
+        &connection,
+        &[EgressSampleRecord {
+            job: None,
+            proto: "tcp".into(),
+            socket_state: "ESTABLISHED".into(),
+            observed_unix_ms,
+            remote_addr: "192.0.2.1:443".into(),
+            uid: None,
+        }],
+    )
+    .expect("record egress sample in isolated test store");
 }
 
 fn preflight_check(view: &Value, kind: &str) -> (String, String) {
@@ -1805,6 +1839,10 @@ fn preflight_check(view: &Value, kind: &str) -> (String, String) {
 fn m5_pre1_readiness_all_pass_ready_true() {
     use thala_domain::trial::{evaluate_readiness, ReadinessOutcomeKind, ReadinessView};
     let site = Site::new(true);
+    let bundle = FreezeBundle::valid(&site);
+    let (installed, rows) = attempt(&site, &bundle);
+    assert_installed(&installed, rows, "preflight fixture freeze");
+    record_egress_sample(&site, unix_ms());
     let host = preflight_host(&site);
     let output = run_preflight(&site, &host.to_string(), true);
     assert_eq!(output.status.code(), Some(3), "{:?}", output);
@@ -1818,12 +1856,15 @@ fn m5_pre1_readiness_all_pass_ready_true() {
         "issue_supply",
         "clock_skew",
         "judgment_provider",
+        "quota_snapshot",
+        "egress_sampler",
+        "host_egress_capture",
     ] {
         assert_eq!(preflight_check(&view, kind).0, "pass", "{kind}: {view}");
     }
-    assert_eq!(preflight_check(&view, "rc_build_id").0, "note");
+    assert_eq!(preflight_check(&view, "rc_build_id").0, "pass");
     assert_eq!(preflight_check(&view, "load").0, "note");
-    // 僅測試端替 WP4-7～9 的十項注入 Pass；正式 CLI 無 override 通道。
+    // 僅測試端替尚未交付的 WP4-7～9 七項注入 Pass；正式 CLI 無 override 通道。
     let mut checks = serde_json::from_value::<ReadinessView>(view)
         .unwrap()
         .checks;
@@ -1895,10 +1936,17 @@ fn m5_pre1_empty_unknown_and_invalid_host_facts_fail_closed() {
             "issue_supply",
             "clock_skew",
             "judgment_provider",
+            "quota_snapshot",
+            "egress_sampler",
+            "host_egress_capture",
         ] {
             let (outcome, detail) = preflight_check(&view, kind);
             assert_eq!(outcome, "fail");
-            assert!(detail.contains("缺少"), "{kind}: {detail}");
+            if matches!(kind, "egress_sampler" | "host_egress_capture") {
+                assert!(detail.contains("最近 60 秒"), "{kind}: {detail}");
+            } else {
+                assert!(detail.contains("缺少"), "{kind}: {detail}");
+            }
         }
     }
     for input in ["{", "null", r#"{"override":true}"#, r#"{"judgment":"yes"}"#] {
@@ -1915,6 +1963,7 @@ fn m5_pre1_host_failures_and_frozen_rc_are_checked() {
     let (installed, rows) = attempt(&site, &bundle);
     assert!(installed.status.success(), "{:?}", installed);
     assert_eq!(rows, 1);
+    record_egress_sample(&site, unix_ms());
     let host = preflight_host(&site);
     let output = run_preflight(&site, &host.to_string(), true);
     let view: Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -1950,4 +1999,136 @@ fn m5_pre1_host_failures_and_frozen_rc_are_checked() {
         let view: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(preflight_check(&view, kind).0, "fail", "{field}: {view}");
     }
+}
+
+#[test]
+fn m5_pre3_quota_feasibility_gate_fails_when_envelope_short() {
+    fn check(
+        per_harness: Vec<HarnessEnvelopeRecord>,
+        route_version: RouteVersionKind,
+        signoffs: Option<Value>,
+    ) -> (String, String) {
+        let site = Site::new(true);
+        let mut bundle = FreezeBundle::valid(&site);
+        bundle.freeze.envelope.per_harness = per_harness;
+        bundle.freeze.route_version = route_version;
+        bundle.signoffs = signoffs;
+        bundle.reseal();
+        let (installed, rows) = attempt(&site, &bundle);
+        assert_installed(&installed, rows, "quota fixture freeze");
+        record_egress_sample(&site, unix_ms());
+        let host = preflight_host(&site);
+        let output = run_preflight(&site, &host.to_string(), true);
+        assert_eq!(
+            output.status.code(),
+            Some(3),
+            "other preflight checks remain pending: {output:?}"
+        );
+        let view: Value = serde_json::from_slice(&output.stdout).expect("ReadinessView JSON");
+        preflight_check(&view, "quota_snapshot")
+    }
+
+    let pi_envelope = |limit| HarnessEnvelopeRecord {
+        harness: HarnessKind::Pi,
+        model: Some("gemini-4-argon".into()),
+        profile: Some("vertex".into()),
+        limit,
+    };
+    // (8 + 4) * 125 jobs * 80 tokens * 2 arms * 1.3 = 312,000 tokens.
+    let (outcome, detail) = check(
+        vec![pi_envelope(EnvelopeLimitKind::KiloTokens(311))],
+        RouteVersionKind::Full,
+        None,
+    );
+    assert_eq!(outcome, "fail");
+    assert!(detail.contains("envelope"), "{detail}");
+
+    let (outcome, _) = check(
+        vec![pi_envelope(EnvelopeLimitKind::KiloTokens(313))],
+        RouteVersionKind::Full,
+        None,
+    );
+    assert_eq!(outcome, "pass");
+    let (outcome, _) = check(
+        vec![pi_envelope(EnvelopeLimitKind::KiloTokens(312))],
+        RouteVersionKind::Full,
+        None,
+    );
+    assert_eq!(outcome, "pass", "邊界相等應通過");
+
+    let copilot_envelope = |limit| HarnessEnvelopeRecord {
+        harness: HarnessKind::Copilot,
+        model: Some("gpt-5.4".into()),
+        profile: None,
+        limit,
+    };
+    let (outcome, _) = check(
+        vec![copilot_envelope(EnvelopeLimitKind::Requests(3_899))],
+        RouteVersionKind::Full,
+        None,
+    );
+    assert_eq!(outcome, "fail", "requests 以 job 數估計");
+    let (outcome, _) = check(
+        vec![copilot_envelope(EnvelopeLimitKind::Requests(3_900))],
+        RouteVersionKind::Full,
+        None,
+    );
+    assert_eq!(outcome, "pass", "Requests 邊界相等應通過");
+
+    let (outcome, _) = check(
+        vec![
+            pi_envelope(EnvelopeLimitKind::KiloTokens(312)),
+            copilot_envelope(EnvelopeLimitKind::Requests(0)),
+        ],
+        RouteVersionKind::NoCopilot,
+        Some(json!([copilot_route_waiver()])),
+    );
+    assert_eq!(outcome, "pass", "NoCopilot 路由的 Copilot 不計入");
+
+    let (outcome, detail) = check(
+        vec![HarnessEnvelopeRecord {
+            harness: HarnessKind::Claude,
+            model: Some("haiku".into()),
+            profile: None,
+            limit: EnvelopeLimitKind::WeeklyQuotaBasisPoints(6_000),
+        }],
+        RouteVersionKind::Full,
+        None,
+    );
+    assert_eq!(outcome, "fail", "未定義轉換必須 fail-closed");
+    assert!(detail.contains("WeeklyQuotaBasisPoints"), "{detail}");
+}
+
+#[test]
+fn m5_pre5_egress_sampler_nosamples_fails_preflight() {
+    let site = Site::new(true);
+    let bundle = FreezeBundle::valid(&site);
+    let (installed, rows) = attempt(&site, &bundle);
+    assert_installed(&installed, rows, "egress fixture freeze");
+
+    let host = preflight_host(&site);
+    let output = run_preflight(&site, &host.to_string(), true);
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let view: Value = serde_json::from_slice(&output.stdout).expect("ReadinessView JSON");
+    assert_eq!(preflight_check(&view, "egress_sampler").0, "fail");
+    assert_eq!(preflight_check(&view, "host_egress_capture").0, "pass");
+
+    record_egress_sample(&site, unix_ms().saturating_sub(60_001));
+    let output = run_preflight(&site, &host.to_string(), true);
+    let view: Value = serde_json::from_slice(&output.stdout).expect("ReadinessView JSON");
+    assert_eq!(preflight_check(&view, "egress_sampler").0, "fail");
+
+    record_egress_sample(&site, unix_ms());
+    let output = run_preflight(&site, &host.to_string(), true);
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let view: Value = serde_json::from_slice(&output.stdout).expect("ReadinessView JSON");
+    assert_eq!(preflight_check(&view, "egress_sampler").0, "pass");
+
+    let mut stale_capture = host;
+    stale_capture["egress_capture_conntrack_observed_unix_ms"] =
+        json!(unix_ms().saturating_sub(61_000));
+    let output = run_preflight(&site, &stale_capture.to_string(), true);
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let view: Value = serde_json::from_slice(&output.stdout).expect("ReadinessView JSON");
+    assert_eq!(preflight_check(&view, "host_egress_capture").0, "fail");
 }

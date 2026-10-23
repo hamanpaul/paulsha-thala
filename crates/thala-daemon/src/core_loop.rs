@@ -8675,10 +8675,9 @@ mod m5_concurrency {
     use super::store_error;
     use crate::config::DaemonConfig;
 
-    /// 設定的硬上限（§4.11 `DaemonConfig.concurrency_limits`）。該欄的 config.rs 變更不在 WP7 的
-    /// §13.5 授權列，未加入前一律 None（M4 相容：只取 active claim 授權最小值）；此處是唯一切換點。
-    pub(super) fn configured_limits(_config: &DaemonConfig) -> Option<ConcurrencyLimitRecord> {
-        None
+    /// 設定的硬上限（§4.12 `DaemonConfig.concurrency_limits`）；缺欄時維持 M4 行為，僅取 claim 授權。
+    pub(super) fn configured_limits(config: &DaemonConfig) -> Option<ConcurrencyLimitRecord> {
+        config.concurrency_limits.clone()
     }
 
     /// 載入 facts 後把設定的硬上限併入 `ResourceFacts.concurrency_limits`（store 已先算好其他 active

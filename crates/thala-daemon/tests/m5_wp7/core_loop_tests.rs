@@ -512,6 +512,66 @@ fn limits(global: u32) -> thala_domain::resource::ConcurrencyLimitRecord {
 }
 
 #[test]
+fn m5_wp7_daemon_configured_global_limit_caps_claim_authorization() {
+    let fixture = RepoFixture::init(false);
+    let mut facts = ClaimFactsBuilder::new("lim-configured").build();
+    facts.authorization.max_concurrent_jobs_global = 5;
+    facts.authorization.max_concurrent_jobs_per_subscription = 5;
+    let mut config = fixture_config(&fixture, &facts);
+    config.concurrency_limits = Some(thala_domain::resource::ConcurrencyLimitRecord {
+        global: 2,
+        default_per_subscription: 4,
+        per_subscription: BTreeMap::new(),
+        per_provider: BTreeMap::new(),
+    });
+    let connection = thala_store::connection::open_in_memory().unwrap();
+
+    m5_concurrency::apply(&connection, &mut facts, &config).unwrap();
+
+    assert_eq!(
+        thala_domain::measurement::effective_concurrency_limit(
+            &[&facts.authorization],
+            facts.resources.concurrency_limits.as_ref(),
+            None,
+            None,
+        )
+        .0,
+        2,
+        "daemon 設定的 global=2 必須收窄 claim 授權 global=5"
+    );
+}
+
+#[test]
+fn m5_wp7_missing_daemon_concurrency_limit_uses_claim_authorization() {
+    let fixture = RepoFixture::init(false);
+    let mut facts = ClaimFactsBuilder::new("lim-config-missing").build();
+    facts.authorization.max_concurrent_jobs_global = 5;
+    facts.authorization.max_concurrent_jobs_per_subscription = 5;
+    let config = fixture_config(&fixture, &facts);
+    let mut config_json = serde_json::to_value(config).unwrap();
+    config_json
+        .as_object_mut()
+        .unwrap()
+        .remove("concurrency_limits");
+    let config: crate::config::DaemonConfig = serde_json::from_value(config_json).unwrap();
+    let connection = thala_store::connection::open_in_memory().unwrap();
+
+    m5_concurrency::apply(&connection, &mut facts, &config).unwrap();
+
+    assert_eq!(
+        thala_domain::measurement::effective_concurrency_limit(
+            &[&facts.authorization],
+            facts.resources.concurrency_limits.as_ref(),
+            None,
+            None,
+        )
+        .0,
+        5,
+        "缺少 daemon 設定時只使用 claim 授權"
+    );
+}
+
+#[test]
 fn s12a_looser_claim_cannot_exceed_stricter_active_claim_limit() {
     // claim A 授權全域 2、B 授權 5、設定 3：A 運行中（store 算好的其他 active 最小值＝2）
     // B 的實際上限 2；A 結案後（store 不再回報）→ 3。

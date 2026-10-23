@@ -497,3 +497,37 @@ fn p4_unqualified_scope_reapproval_recorded_not_counted() {
         0
     );
 }
+
+/// §6.2 第 2 點：非 break-glass 缺 claim、`MalfunctionDecision` 缺 decision → `REFUSED`（退出 3），不寫列。
+#[test]
+fn m5_wp5_record_refuses_structural_violations() {
+    let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
+    let config = common::cli::config(&runtime).expect("build injected CLI config");
+    seed_claim(&runtime, &config, "claim-s62");
+
+    let without_claim =
+        common::cli::run(&runtime, &config, &record_args(None, "manual_retry", &[]))
+            .expect("run thala intervene record");
+    assert_eq!(
+        without_claim.status.code(),
+        Some(3),
+        "{}",
+        stderr_text(&without_claim)
+    );
+    assert!(stderr_text(&without_claim).contains("--claim"));
+
+    let malfunction_without_decision = common::cli::run(
+        &runtime,
+        &config,
+        &record_args(Some("claim-s62"), "malfunction_decision", &[]),
+    )
+    .expect("run thala intervene record");
+    assert_eq!(
+        malfunction_without_decision.status.code(),
+        Some(3),
+        "{}",
+        stderr_text(&malfunction_without_decision)
+    );
+
+    assert_eq!(count_rows(&config, "SELECT count(*) FROM interventions"), 0);
+}

@@ -1629,3 +1629,88 @@ fn r24_harvest_writes_review_quality_absent_block() {
     );
     assert_eq!(rows[0].evidence, evidence.id);
 }
+
+/// 共同（F-RQ5、F-RQ8，harvest 半；WP13-5c）：harvest 把 reviewer evidence 與 review_quality
+/// 寫在**同一筆 harvest 交易**內（先 insert_evidence 再 record_review_quality）。若兩者不在同
+/// 一交易、或 review_quality 先寫到觸發器看不到 evidence，`review_quality_reviewer_evidence_only`
+/// 觸發器會 ABORT 使整筆 harvest 回滾——collect 直接失敗、evidence 與 review_quality 都不存在。
+/// 因此「collect 成功 + evidence 存在 + review_quality 列綁回同一份 reviewer evidence」即證明
+/// 第 1 轮的假错误情境（evidence 未入庫時觸發器拒絕 review_quality）不會發生；同時 quality 不
+/// 改变 verdict（scenario 2）。
+#[test]
+fn m5_harvest_writes_evidence_and_review_quality_in_one_transaction_no_false_trigger_error() {
+    let fixture =
+        common::harvest::CoreHarvestFixture::reviewer("m5-harvest-atomic-quality-no-false-error");
+    fixture.update_terminal(|terminal| {
+        terminal.payload = Some(serde_json::json!({
+            "verdict": "pass",
+            "findings": [],
+            "quality": {
+                "correctness": 5,
+                "maintainability": 4,
+                "scope_discipline": 3,
+                "test_change_quality": 2
+            }
+        }));
+    });
+    common::wp10_harvest::confirm_synthetic_exit(&fixture);
+    // 這一步由真實 Core 執行 harvest 交易；觸發器若拒絕 review_quality 會回滾並讓 collect 失敗。
+    fixture.collect_with_real_core();
+
+    // (1) 同時存在：evidence 與 review_quality 都是同筆 harvest 交易的產物（原子性）。
+    let evidence = fixture
+        .evidence()
+        .expect("reviewer evidence persisted by harvest");
+    assert_eq!(
+        evidence.verdict,
+        thala_domain::evidence::EvidenceVerdict::Pass,
+        "quality block does not change verdict (F-RQ1/F-RQ8)"
+    );
+
+    // 直接查庫確認兩張表各有一列、且 review_quality 綁的 evidence_id 確實是那份 reviewer evidence；
+    // 這等同於觸發器 `review_quality_reviewer_evidence_only` 通過（evidence 在觸發器可見）。
+    let bound_evidence_id: String = fixture
+        .connection
+        .query_row(
+            "SELECT evidence_id FROM review_quality LIMIT 1",
+            rusqlite::params![],
+            |row| row.get(0),
+        )
+        .expect(
+            "review_quality row exists → harvest transaction committed (no false trigger ABORT)",
+        );
+    assert_eq!(
+        bound_evidence_id, evidence.id.0,
+        "review_quality is bound to the same reviewer evidence written in the same transaction"
+    );
+
+    let reviewer_evidence_exists: bool = fixture
+        .connection
+        .query_row(
+            "SELECT COUNT(*) FROM evidence \
+             WHERE evidence_id = ?1 AND producer_kind = 'reviewer' AND accepted = 1",
+            rusqlite::params![evidence.id.as_ref()],
+            |row| row.get(0),
+        )
+        .expect("count reviewer evidence");
+    assert!(
+        reviewer_evidence_exists,
+        "evidence row exists alongside review_quality"
+    );
+
+    let rows =
+        load_review_quality(&fixture.connection).expect("load review_quality rows from test store");
+    assert_eq!(
+        rows.len(),
+        1,
+        "exactly one review_quality row (F-RQ5, no duplicate on commit)"
+    );
+    assert!(
+        matches!(
+            rows[0].capture,
+            thala_domain::evidence::QualityCaptureKind::Reported { .. }
+        ),
+        "complete 1..=5 scores are Reported, {:?}",
+        rows[0].capture
+    );
+}

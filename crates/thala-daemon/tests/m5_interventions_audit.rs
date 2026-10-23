@@ -6,7 +6,7 @@
 
 mod common;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::process::Output;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -19,7 +19,7 @@ use thala_domain::intervention::{
     InterventionRecord, InterventionSourceKind,
 };
 use thala_domain::intervention::{WitnessMismatchKind, WitnessVerdict};
-use thala_domain::measurement::TAXONOMY_REVISION;
+use thala_domain::measurement::{unattributed_break_glass, TAXONOMY_REVISION};
 use thala_store::connection::StoreError;
 
 fn run_cli(args: &[&str]) -> Output {
@@ -96,14 +96,6 @@ fn m5_wp5_unimplemented_handlers_exit_2() {
             "op-1",
             "--reason",
             "triage",
-        ],
-        &[
-            "intervene",
-            "follow-up",
-            "--intervention",
-            "int-1",
-            "--issue",
-            "7",
         ],
         &["ops", "receipt", "--op", "op-1", "--head", "abc123"],
     ];
@@ -433,6 +425,211 @@ fn s17d_6_break_glass_without_verified_follow_up_issue_blocks_finalize() {
         ),
         1
     );
+
+    // 無凍結且未指定 repo → REFUSED；CLI 不自行猜測 issue 所屬 repo。
+    let no_repo = common::cli::run(
+        &runtime,
+        &config,
+        &[
+            "intervene",
+            "follow-up",
+            "--intervention",
+            &id,
+            "--issue",
+            "43",
+        ],
+    )
+    .expect("run thala intervene follow-up");
+    assert_eq!(no_repo.status.code(), Some(3), "{}", stderr_text(&no_repo));
+    assert!(
+        stderr_text(&no_repo).contains("repo"),
+        "{}",
+        stderr_text(&no_repo)
+    );
+
+    // issue 必須是無前導零的十進位正整數；錯誤格式屬用法錯誤（退出 2）。
+    for issue in ["0", "012", "#12", "1.5"] {
+        let malformed = common::cli::run(
+            &runtime,
+            &config,
+            &[
+                "intervene",
+                "follow-up",
+                "--intervention",
+                &id,
+                "--issue",
+                issue,
+                "--repo",
+                "owner/repo",
+            ],
+        )
+        .expect("run thala intervene follow-up");
+        assert_eq!(
+            malformed.status.code(),
+            Some(2),
+            "issue={issue}: {}",
+            stderr_text(&malformed)
+        );
+    }
+
+    // ManualRetry 即使有合法 issue key，也由 break-glass-only 觸發器拒絕。
+    seed_claim(&runtime, &config, "claim-int7-follow-up");
+    let store = thala_store::connection::open_path(common::cli::state_db(&config))
+        .expect("open isolated state read-write");
+    let manual_retry = thala_store::write::record_intervention(
+        &store,
+        &store_intervention(Some("claim-int7-follow-up"), InterventionKind::ManualRetry),
+        None,
+    )
+    .expect("seed ManualRetry intervention");
+    let refused = common::cli::run(
+        &runtime,
+        &config,
+        &[
+            "intervene",
+            "follow-up",
+            "--intervention",
+            &manual_retry.id,
+            "--issue",
+            "44",
+            "--repo",
+            "owner/repo",
+        ],
+    )
+    .expect("run thala intervene follow-up");
+    assert_eq!(refused.status.code(), Some(3), "{}", stderr_text(&refused));
+    assert!(
+        stderr_text(&refused).contains("只能接 break-glass"),
+        "{}",
+        stderr_text(&refused)
+    );
+    assert!(thala_store::facts::load_intervention_follow_ups(&store)
+        .expect("load follow-up rows")
+        .is_empty());
+
+    // break-glass 登記成功後會排入 forge 讀回請求，並輸出可貼入 issue 的標記與事件摘要。
+    let follow_up = common::cli::run(
+        &runtime,
+        &config,
+        &[
+            "intervene",
+            "follow-up",
+            "--intervention",
+            &id,
+            "--issue",
+            "42",
+            "--repo",
+            "owner/repo",
+        ],
+    )
+    .expect("run thala intervene follow-up");
+    assert_eq!(
+        follow_up.status.code(),
+        Some(0),
+        "{}",
+        stderr_text(&follow_up)
+    );
+    let follow_up_text = stdout_text(&follow_up);
+    assert!(
+        follow_up_text.contains(&format!("thala-int:{id}")),
+        "{follow_up_text}"
+    );
+    assert!(
+        follow_up_text.contains(&format!("occurred_unix={occurred}")),
+        "{follow_up_text}"
+    );
+    assert!(
+        follow_up_text.contains("actions=manual_restart"),
+        "{follow_up_text}"
+    );
+    assert!(follow_up_text.contains("owner/repo#42"), "{follow_up_text}");
+
+    // 多筆 break-glass 可共用 issue；建議文字列出每筆標記，pending refresh 仍只一列。
+    let second = common::cli::run(
+        &runtime,
+        &config,
+        &record_args(
+            None,
+            "break_glass",
+            &["--action", "manual_restart", "--occurred", &occurred],
+        ),
+    )
+    .expect("record second break-glass");
+    assert!(second.status.success(), "{}", stderr_text(&second));
+    let second_id = thala_store::facts::load_interventions(&store)
+        .expect("load interventions")
+        .into_iter()
+        .find(|record| record.id != id && record.kind == InterventionKind::BreakGlass)
+        .expect("second break-glass")
+        .id;
+    let shared_issue = common::cli::run(
+        &runtime,
+        &config,
+        &[
+            "intervene",
+            "follow-up",
+            "--intervention",
+            &second_id,
+            "--issue",
+            "42",
+            "--repo",
+            "owner/repo",
+        ],
+    )
+    .expect("register shared follow-up issue");
+    assert_eq!(
+        shared_issue.status.code(),
+        Some(0),
+        "{}",
+        stderr_text(&shared_issue)
+    );
+    let shared_text = stdout_text(&shared_issue);
+    assert!(
+        shared_text.contains(&format!("thala-int:{id}")),
+        "{shared_text}"
+    );
+    assert!(
+        shared_text.contains(&format!("thala-int:{second_id}")),
+        "{shared_text}"
+    );
+    let follow_ups = thala_store::facts::load_intervention_follow_ups(&store)
+        .expect("load registered follow-ups");
+    assert_eq!(follow_ups.len(), 2);
+    assert!(follow_ups
+        .iter()
+        .all(|row| { row.issue.repo == "owner/repo" && row.issue.issue == "42" }));
+    assert_eq!(
+        count_on(
+            &store,
+            "SELECT count(*) FROM forge_refresh_requests WHERE object_key = 'issue:owner/repo#42' AND served_seq IS NULL"
+        ),
+        1,
+        "shared issue refresh is pending only once"
+    );
+
+    // 已沖銷的 witness 列保留原列、標為 retracted，且無 follow-up；此處只驗純函式投影。
+    let detected = witness_false_positive(&store);
+    let retracted_output = retract_cli(&runtime, &config, &detected.id);
+    assert_eq!(
+        retracted_output.status.code(),
+        Some(0),
+        "{}",
+        stderr_text(&retracted_output)
+    );
+    let retracted_ids = thala_store::facts::load_intervention_retractions(&store)
+        .expect("load retractions")
+        .into_iter()
+        .map(|row| row.intervention)
+        .collect();
+    let unattributed = unattributed_break_glass(
+        std::slice::from_ref(&detected),
+        &retracted_ids,
+        &[],
+        &BTreeMap::new(),
+    );
+    assert_eq!(unattributed.len(), 1);
+    assert!(unattributed[0].retracted);
+    assert!(unattributed[0].follow_up.is_none());
 }
 
 #[test]

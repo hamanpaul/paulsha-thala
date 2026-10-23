@@ -22,12 +22,16 @@ use thala_domain::intervention::{
     follow_up_issue_marker, InterventionActionKind, InterventionKind, InterventionRecord,
     InterventionSourceKind,
 };
-use thala_domain::measurement::TAXONOMY_REVISION;
+use thala_domain::measurement::{cohort_item_key, TAXONOMY_REVISION};
 use thala_store::connection::{open_checked, StoreConnectionReceipt, StoreError};
 use thala_store::facts::{
     load_active_measurement_freeze, load_claim_facts, load_derived_view, load_intervention,
+    load_intervention_follow_ups, load_interventions,
 };
-use thala_store::write::{confirm_witness_baseline, record_intervention, retract_intervention};
+use thala_store::write::{
+    confirm_witness_baseline, record_intervention, record_intervention_follow_up,
+    request_follow_up_issue_refresh, retract_intervention,
+};
 
 /// `--occurred` 的允許窗口：事件不得早於現在減七天（§6.5 第 1 點）。
 const BREAK_GLASS_MAX_AGE_SECS: u64 = 7 * 24 * 60 * 60;
@@ -101,7 +105,7 @@ struct FollowUpArgs {
     intervention: String,
     /// GitHub issue 號（十進位正整數）。
     #[arg(long, value_name = "N")]
-    issue: u64,
+    issue: String,
     /// 無凍結時必填的 repo；凍結期間取凍結的 source_repo（§4.14、F-INT13）。
     #[arg(long, value_name = "REPO")]
     repo: Option<String>,
@@ -142,7 +146,126 @@ pub(crate) fn run(
             handle_confirm_witness(confirm, config, environment)
         }
         InterveneCommand::Retract(retract) => handle_retract(retract, config),
+        InterveneCommand::FollowUp(follow_up) => handle_follow_up(follow_up, config),
         _ => Err(CliError::Input(super::NOT_IMPLEMENTED)),
+    }
+}
+
+/// §6.5 第 3 點：登記 break-glass 的 bug issue 並排入 forge worker 讀回；CLI 不持有 token、也不等待。
+fn handle_follow_up(args: &FollowUpArgs, config: &DaemonConfig) -> Result<String, CliError> {
+    validate_issue_number(&args.issue)?;
+
+    let receipt = open_checked(
+        Path::new(&config.paths.state_db),
+        &crate::cli::current_schema_range(),
+        true,
+    )
+    .map_err(|_| CliError::Store)?;
+    let frozen_repo = load_active_measurement_freeze(&receipt)
+        .map_err(|_| CliError::Store)?
+        .map(|(freeze, _)| freeze.source_repo);
+    let repo = match frozen_repo {
+        Some(repo) => {
+            if args
+                .repo
+                .as_deref()
+                .is_some_and(|provided| provided != repo)
+            {
+                eprintln!("凍結期間 follow-up issue 必須位於 source_repo：{repo}");
+                return Err(CliError::Rejected(
+                    "follow-up issue 必須在凍結的 source_repo（REFUSED）",
+                ));
+            }
+            repo
+        }
+        None => match args.repo.as_deref().filter(|repo| !repo.trim().is_empty()) {
+            Some(repo) => repo.to_owned(),
+            None => {
+                eprintln!("目前沒有 active freeze，必須以 --repo 指定 follow-up issue 所屬 repo");
+                return Err(CliError::Rejected(
+                    "無 active freeze 時 follow-up 必須指定 --repo（REFUSED）",
+                ));
+            }
+        },
+    };
+    let issue =
+        cohort_item_key(&repo, &args.issue).ok_or(CliError::Input("repo 或 issue 格式錯誤"))?;
+
+    // break-glass-only 與凍結 source_repo 守門由既有 0006 trigger 執行；其拒絕轉為 REFUSED。
+    let written = record_intervention_follow_up(&receipt, &args.intervention, &issue, unix_now())
+        .map_err(follow_up_write_error)?;
+
+    // record_intervention_follow_up 亦原子地建立請求；再次呼叫可安全去重，確保此 CLI 路徑
+    // 明確遵守「登記後請求 refresh」契約，而不等待 forge worker。
+    request_follow_up_issue_refresh(&receipt, &issue).map_err(|error| {
+        eprintln!("建立 follow-up issue 讀回請求失敗：{error}");
+        CliError::Store
+    })?;
+
+    let follow_ups = load_intervention_follow_ups(&receipt).map_err(|_| CliError::Store)?;
+    let interventions = load_interventions(&receipt).map_err(|_| CliError::Store)?;
+    let summaries = follow_ups
+        .iter()
+        .filter(|follow_up| follow_up.issue == issue)
+        .filter_map(|follow_up| {
+            interventions
+                .iter()
+                .find(|record| record.id == follow_up.intervention)
+                .map(format_follow_up_summary)
+        })
+        .collect::<Vec<_>>();
+
+    Ok(format!(
+        "已登記 follow-up issue {}#{}。建議 issue 文字：\n{}",
+        written.issue.repo,
+        written.issue.issue,
+        summaries.join("\n")
+    ))
+}
+
+fn validate_issue_number(issue: &str) -> Result<(), CliError> {
+    if issue.is_empty()
+        || issue.len() > 10
+        || issue.starts_with('0')
+        || !issue.bytes().all(|byte| byte.is_ascii_digit())
+        || issue.parse::<u64>().is_err()
+    {
+        return Err(CliError::Input("issue 必須是十進位正整數"));
+    }
+    Ok(())
+}
+
+fn format_follow_up_summary(record: &InterventionRecord) -> String {
+    let actions = record
+        .actions
+        .iter()
+        .filter_map(|action| serde_json::to_value(action).ok())
+        .filter_map(|value| value.as_str().map(str::to_owned))
+        .collect::<Vec<_>>()
+        .join(",");
+    let claim = record.claim.as_ref().map_or("無", |claim| claim.as_ref());
+    format!(
+        "{} — claim={}、occurred_unix={}、actions={}",
+        follow_up_issue_marker(&record.id),
+        claim,
+        record.occurred_unix,
+        actions
+    )
+}
+
+fn follow_up_write_error(error: StoreError) -> CliError {
+    let refused = match &error {
+        StoreError::InvalidData(message) => message.starts_with("REFUSED"),
+        StoreError::Sqlite(error) => {
+            error.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation)
+        }
+        _ => false,
+    };
+    eprintln!("follow-up 登記失敗：{error}");
+    if refused {
+        CliError::Rejected("follow-up 登記被拒（REFUSED）")
+    } else {
+        CliError::Store
     }
 }
 

@@ -1,0 +1,24 @@
+{
+  "harness": "copilot",
+  "subscription": "copilot",
+  "executable_env": "THALA_COPILOT_BIN",
+  "commands": {
+    "version": ["--version"]
+  },
+  "markers": [
+    ["429", "rate_limited"],
+    ["rate limit", "rate_limited"],
+    ["copilot is disabled by the owner", "auth_required"],
+    ["blocked: non-interactive", "auth_required"],
+    ["not authenticated", "auth_required"]
+  ],
+  "models": ["gpt-5.4"],
+  "model_aliases": [],
+  "launch_argv": ["--allow-all-tools", "--no-ask-user", "--no-auto-update", "--output-format", "json", "--no-custom-instructions", "--disable-builtin-mcps", "--secret-env-vars", "COPILOT_GITHUB_TOKEN", "--model", "{model}"],
+  "identity_pointer": null,
+  "skill_support": "unknown",
+  "skill_usage_reporting": false,
+  "env_passthrough": ["NO_COLOR", "CI"],
+  "credential_files": ["copilot/token"],
+  "dispatch_enabled": false
+}

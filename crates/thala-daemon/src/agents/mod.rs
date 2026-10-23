@@ -186,6 +186,7 @@ pub fn load_harness_command_tables(
             "claude" => HarnessKind::Claude,
             "agy" => HarnessKind::Agy,
             "pi" => HarnessKind::Pi,
+            "copilot" => HarnessKind::Copilot,
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -225,6 +226,9 @@ pub fn harness_table_free_commands_valid(table: &HarnessCommandTable) -> bool {
                 .launch_argv
                 .iter()
                 .any(|part| part.contains("{prompt}")))
+        || (table.harness == HarnessKind::Copilot
+            && table.dispatch_enabled
+            && table.identity_pointer.is_none())
         || table.launch_argv.iter().any(|part| {
             let mut rest = part.as_str();
             while let Some(open) = rest.find('{') {
@@ -280,7 +284,7 @@ fn known_free_command_argv(
     let expected: &[&str] = match (harness, kind) {
         (HarnessKind::Pi, HarnessCommandKind::Version) => &["--version"],
         (HarnessKind::Pi, _) => return false,
-        // M5 骨架（WP1）：copilot 的免費命令由 WP11 定稿；在此之前一律拒絕。
+        (HarnessKind::Copilot, HarnessCommandKind::Version) => &["--version"],
         (HarnessKind::Copilot, _) => return false,
         (_, HarnessCommandKind::Version) => &["--version"],
         (HarnessKind::Codex, HarnessCommandKind::LoginStatus) => &["login", "status"],

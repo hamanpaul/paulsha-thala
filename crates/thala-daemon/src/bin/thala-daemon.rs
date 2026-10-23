@@ -3777,6 +3777,7 @@ esac
     fn s11_12_discovery_hang_does_not_replace_unexpired_logged_out_observation() {
         let previous = DiscoveryRecord {
             harness: HarnessKind::Codex,
+            unavailable_reason: None,
             cli_present: true,
             version: Some("1.0".into()),
             available_models: vec!["codex".into()],
@@ -3810,6 +3811,7 @@ esac
     fn s11_12_discovery_version_hang_with_successful_login_is_not_fresh() {
         let previous = DiscoveryRecord {
             harness: HarnessKind::Codex,
+            unavailable_reason: None,
             cli_present: true,
             version: Some("1.0".into()),
             available_models: vec!["codex".into()],
@@ -3850,6 +3852,7 @@ esac
             thala_store::connection::open_path(&directory.path().join("state.db")).unwrap();
         let previous = DiscoveryRecord {
             harness: HarnessKind::Codex,
+            unavailable_reason: None,
             cli_present: true,
             version: Some("1.0".into()),
             available_models: vec!["codex".into()],
@@ -3956,6 +3959,7 @@ esac
         // A real poll must not turn the first observation of an empty Local source into logout.
         let previous = DiscoveryRecord {
             harness: HarnessKind::Codex,
+            unavailable_reason: None,
             cli_present: true,
             version: Some("1.0".into()),
             available_models: vec!["codex".into()],
@@ -4047,6 +4051,7 @@ esac
             HarnessKind::Codex,
             DiscoveryRecord {
                 harness: HarnessKind::Codex,
+                unavailable_reason: None,
                 cli_present: true,
                 version: Some("fixture-version".into()),
                 available_models: vec!["codex".into()],
@@ -4142,6 +4147,7 @@ esac
         thala_daemon::schedule::discovery_queued(HarnessKind::Codex);
         let previous = DiscoveryRecord {
             harness: HarnessKind::Codex,
+            unavailable_reason: None,
             cli_present: true,
             version: Some("1.0".into()),
             available_models: vec!["codex".into()],

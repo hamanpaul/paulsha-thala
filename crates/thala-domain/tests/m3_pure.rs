@@ -8,7 +8,7 @@ use thala_domain::agent::{
     merge_discovery, merge_quota_observation, observation_valid_until, path_within,
     quota_after_job, workspace_violation, BuildInputKind, BuildLocationFacts, DiscoveryRecord,
     DiscoverySignalKind, ExecutedArtifact, FailureMarker, GateRunnerKind, LoginState, QuotaReading,
-    SkillSupport,
+    SkillSupport, UnavailableReasonKind,
 };
 use thala_domain::authorization::AgentModel;
 use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
@@ -97,6 +97,7 @@ fn s7_submit_rejects_claim_ids_that_are_not_safe_single_path_components() {
 fn discovery(login: LoginState, observed_unix: u64) -> DiscoveryRecord {
     DiscoveryRecord {
         harness: thala_domain::agent::HarnessKind::Codex,
+        unavailable_reason: None,
         cli_present: true,
         version: Some("1.0".into()),
         available_models: vec!["model".into()],
@@ -107,6 +108,45 @@ fn discovery(login: LoginState, observed_unix: u64) -> DiscoveryRecord {
         observed_unix,
         login_failure_valid_until_unix: None,
     }
+}
+
+#[test]
+fn discovery_record_unavailable_reason_reads_legacy_json() {
+    let legacy = r#"{"harness":"copilot","cli_present":false,"version":null,"available_models":[],"login":"unknown","quota_readable":false,"skill_support":"unknown","signals":[],"observed_unix":123}"#;
+
+    let record: DiscoveryRecord = serde_json::from_str(legacy).unwrap();
+
+    assert_eq!(record.unavailable_reason, None);
+    assert_eq!(serde_json::to_string(&record).unwrap(), legacy);
+}
+
+#[test]
+fn discovery_record_none_unavailable_reason_keeps_legacy_json() {
+    let record = discovery(LoginState::LoggedIn, 123);
+
+    assert_eq!(
+        serde_json::to_string(&record).unwrap(),
+        r#"{"harness":"codex","cli_present":true,"version":"1.0","available_models":["model"],"login":"logged_in","quota_readable":true,"skill_support":"materialized_directory","signals":["cli_version"],"observed_unix":123}"#
+    );
+    assert_eq!(
+        serde_json::to_value(&record)
+            .unwrap()
+            .get("unavailable_reason"),
+        None
+    );
+}
+
+#[test]
+fn discovery_record_owner_disabled_unavailable_reason_round_trips() {
+    let mut record = discovery(LoginState::Unknown, 123);
+    record.unavailable_reason = Some(UnavailableReasonKind::OwnerDisabled);
+
+    let encoded = serde_json::to_value(&record).unwrap();
+    assert_eq!(encoded["unavailable_reason"], "owner_disabled");
+    assert_eq!(
+        serde_json::from_value::<DiscoveryRecord>(encoded).unwrap(),
+        record
+    );
 }
 
 fn availability() -> SubscriptionAvailability {

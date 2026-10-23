@@ -243,6 +243,7 @@ fn x0_missing_agy_pi_codex_and_claude_jobs_still_launch() {
         };
         let record = thala_domain::agent::DiscoveryRecord {
             harness,
+            unavailable_reason: None,
             cli_present: true,
             version: Some("fake-only".into()),
             available_models: vec![model.model.clone()],

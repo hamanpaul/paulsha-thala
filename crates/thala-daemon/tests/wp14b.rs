@@ -438,6 +438,7 @@ fn gate_input_facts(
     // and no logged-in fact is created.
     let discovery = DiscoveryRecord {
         harness: HarnessKind::Codex,
+        unavailable_reason: None,
         cli_present: false,
         version: None,
         available_models: Vec::new(),

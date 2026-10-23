@@ -11,12 +11,14 @@ use std::process::Output;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::Connection;
+use thala_daemon::cli_m5::witness::witness_scan_once;
 use thala_domain::decision::{Decision, DecisionKind};
 use thala_domain::ids::{ClaimId, DecisionId, NonEmptyString, Seq};
 use thala_domain::intervention::{
     counted_intervention_kinds, InterventionActionKind, InterventionKind, InterventionRecord,
     InterventionSourceKind,
 };
+use thala_domain::intervention::{WitnessMismatchKind, WitnessVerdict};
 use thala_domain::measurement::TAXONOMY_REVISION;
 use thala_store::connection::StoreError;
 
@@ -530,4 +532,256 @@ fn m5_wp5_record_refuses_structural_violations() {
     );
 
     assert_eq!(count_rows(&config, "SELECT count(*) FROM interventions"), 0);
+}
+
+// ---- WP5-3：witness 掃描與自動 BreakGlass（§6.6 第 2～4 點；F-WIT2、F-WIT3、F-WIT6、F-WIT8）----
+
+/// 自動列的欄位（witness 測試比對用）。
+#[derive(Debug)]
+struct DetectedRow {
+    source: String,
+    kind: String,
+    claim: Option<String>,
+    actions: String,
+    detection_key: Option<String>,
+}
+
+fn detected_rows(config: &thala_daemon::config::DaemonConfig) -> Vec<DetectedRow> {
+    let connection = thala_store::connection::open_read_only(common::cli::state_db(config))
+        .expect("open isolated state read-only");
+    let mut statement = connection
+        .prepare(
+            "SELECT source, kind, claim_id, actions_json, detection_key FROM interventions
+             WHERE source = 'detected_by_witness' ORDER BY recorded_seq",
+        )
+        .expect("prepare detected rows");
+    statement
+        .query_map([], |row| {
+            Ok(DetectedRow {
+                source: row.get(0)?,
+                kind: row.get(1)?,
+                claim: row.get(2)?,
+                actions: row.get(3)?,
+                detection_key: row.get(4)?,
+            })
+        })
+        .expect("query detected rows")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("collect detected rows")
+}
+
+/// 直連（不經 store API、不 bump）的連線：recursive_triggers=OFF（§6.6 第 2 點直連 REPLACE 情境）、
+/// foreign_keys=OFF（模擬不受 store 守門的連線；被 claim 參照的 spec 才能被直接刪除，供 F-WIT3 使用）。
+fn direct_connection(config: &thala_daemon::config::DaemonConfig) -> Connection {
+    let connection =
+        Connection::open(common::cli::state_db(config)).expect("open direct connection");
+    connection
+        .pragma_update(None, "recursive_triggers", "OFF")
+        .expect("direct connection recursive_triggers OFF");
+    connection
+        .pragma_update(None, "foreign_keys", "OFF")
+        .expect("direct connection foreign_keys OFF");
+    connection
+}
+
+fn has_mismatch(verdicts: &[WitnessVerdict], table: &str, kind: WitnessMismatchKind) -> bool {
+    verdicts.iter().any(|verdict| {
+        matches!(
+            verdict,
+            WitnessVerdict::Mismatch { table: found, kind: found_kind, .. }
+                if found == table && *found_kind == kind
+        )
+    })
+}
+
+/// F-WIT2：另一連線直接 INSERT → RowsAdded＋自動 BreakGlass(DirectDb)；同一偵測重掃不重寫（detection_key 去重）。
+/// 變異驗證（手動、未在本次實跑）：拿掉 store 的 `witness_bump`（write.rs 各 INSERT 路徑）後，`seed_claim` 寫入的
+/// specs 列不再計入 `state_witness`，經 store 寫入後的基線掃描（下方第一個斷言）就會誤報 RowsAdded，本測試即紅；
+/// 拿掉 `witness_check` 的計數比對（witness_verdict）同樣使直連 INSERT 的 RowsAdded 斷言即紅。
+#[test]
+fn m5_wit2_direct_insert_detected_rows_added() {
+    let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
+    let config = common::cli::config(&runtime).expect("build injected CLI config");
+    seed_claim(&runtime, &config, "claim-w2");
+    let store = thala_store::connection::open_path(common::cli::state_db(&config))
+        .expect("open isolated state read-write");
+
+    // 經 store API 寫入後基線一致，無自動列。
+    let baseline = witness_scan_once(&store, now_unix()).expect("witness scan");
+    assert!(baseline.is_empty(), "{baseline:?}");
+    assert!(detected_rows(&config).is_empty());
+
+    // 直連 INSERT 一列 specs（append-only、不 bump）。
+    direct_connection(&config)
+        .execute(
+            "INSERT INTO specs(spec_id, version, content_json, content_digest, derived_from_candidate_id, created_seq)
+             VALUES ('direct-w2', 1, '{}', 'direct-digest', NULL, 999)",
+            [],
+        )
+        .expect("direct insert");
+
+    let now = now_unix();
+    let verdicts = witness_scan_once(&store, now).expect("witness scan");
+    assert!(
+        has_mismatch(&verdicts, "specs", WitnessMismatchKind::RowsAdded),
+        "{verdicts:?}"
+    );
+    let rows = detected_rows(&config);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let row = &rows[0];
+    assert_eq!(row.source, "detected_by_witness");
+    assert_eq!(row.kind, "break_glass");
+    assert_eq!(row.claim, None);
+    assert!(row.actions.contains("direct_db"), "{}", row.actions);
+    assert_eq!(row.detection_key.as_deref(), Some("witness:specs:1:2"));
+
+    // 同一未符狀態重掃：仍回報不符，但不再寫列（§6.6 第 4 點 detection_key 去重）。
+    let again = witness_scan_once(&store, now).expect("second witness scan");
+    assert!(has_mismatch(
+        &again,
+        "specs",
+        WitnessMismatchKind::RowsAdded
+    ));
+    assert_eq!(detected_rows(&config).len(), 1);
+}
+
+/// F-WIT3：停用 `specs_no_delete` 後直連刪列 → RowsRemoved（並由觸發器集合比對另報 TriggerSetDrift）。
+#[test]
+fn m5_wit3_direct_delete_detected_rows_removed() {
+    let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
+    let config = common::cli::config(&runtime).expect("build injected CLI config");
+    seed_claim(&runtime, &config, "claim-w3");
+    let store = thala_store::connection::open_path(common::cli::state_db(&config))
+        .expect("open isolated state read-write");
+    assert!(witness_scan_once(&store, now_unix())
+        .expect("witness scan")
+        .is_empty());
+
+    let direct = direct_connection(&config);
+    direct
+        .execute_batch("DROP TRIGGER specs_no_delete;")
+        .expect("disable append-only guard");
+    let deleted = direct
+        .execute("DELETE FROM specs", [])
+        .expect("direct delete");
+    assert_eq!(deleted, 1, "seeded claim 應只有一列 specs");
+
+    let verdicts = witness_scan_once(&store, now_unix()).expect("witness scan");
+    assert!(
+        has_mismatch(&verdicts, "specs", WitnessMismatchKind::RowsRemoved),
+        "{verdicts:?}"
+    );
+    let rows = detected_rows(&config);
+    assert!(
+        rows.iter()
+            .any(|row| row.detection_key.as_deref() == Some("witness:specs:1:0")),
+        "RowsRemoved 應自動寫 BreakGlass：{rows:?}"
+    );
+}
+
+/// F-WIT6：檢查與另一交易（INSERT＋bump）並行時不誤報。writer 持有未提交的 INSERT＋state_witness 更新，
+/// 檢查只能看到提交前的一致快照（不得出現「列已加、計數未加」或反向的不一致）；提交後仍一致。
+#[test]
+fn m5_wit6_witness_compare_in_single_read_snapshot() {
+    let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
+    let config = common::cli::config(&runtime).expect("build injected CLI config");
+    seed_claim(&runtime, &config, "claim-w6");
+    let store = thala_store::connection::open_path(common::cli::state_db(&config))
+        .expect("open isolated state read-write");
+
+    // writer 走 store 連線（帶 TEMP 稽核觸發器），以 witness_bump 更新計數，與 store 寫入路徑一致。
+    let writer =
+        thala_store::connection::open_path(common::cli::state_db(&config)).expect("open writer");
+    writer
+        .execute_batch("BEGIN IMMEDIATE;")
+        .expect("begin writer transaction");
+    writer
+        .execute(
+            "INSERT INTO specs(spec_id, version, content_json, content_digest, derived_from_candidate_id, created_seq)
+             VALUES ('inflight-w6', 1, '{}', 'inflight-digest', NULL, 998)",
+            [],
+        )
+        .expect("in-flight insert");
+    // 與 store 寫入同交易：列與計數一起提交。
+    thala_store::write::witness_bump(&writer, "specs", 1).expect("in-flight bump");
+
+    let during = witness_scan_once(&store, now_unix()).expect("witness scan during write");
+    assert!(during.is_empty(), "未提交的交易不得造成誤報：{during:?}");
+
+    writer.execute_batch("COMMIT;").expect("commit writer");
+    let after = witness_scan_once(&store, now_unix()).expect("witness scan after commit");
+    assert!(after.is_empty(), "同交易提交後仍應一致：{after:?}");
+    assert!(detected_rows(&config).is_empty());
+}
+
+/// F-WIT8：直連（recursive_triggers=OFF）`INSERT OR REPLACE` 一列 specs → 筆數不變、rowid 跳號 → RowidGapGrew＋自動列；
+/// store 連線同句因 `specs_no_delete` ABORT。變異：拿掉 rowid_gap 比對即漏抓（此時筆數與基線皆相同）。
+#[test]
+fn m5_wit8_direct_replace_append_only_detected_rowid_gap() {
+    let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
+    let config = common::cli::config(&runtime).expect("build injected CLI config");
+    seed_claim(&runtime, &config, "claim-w8");
+    let store = thala_store::connection::open_path(common::cli::state_db(&config))
+        .expect("open isolated state read-write");
+    assert!(witness_scan_once(&store, now_unix())
+        .expect("witness scan")
+        .is_empty());
+
+    let (spec_id, version, content_json, content_digest, created_seq): (
+        String,
+        i64,
+        String,
+        String,
+        i64,
+    ) = store
+        .query_row(
+            "SELECT spec_id, version, content_json, content_digest, created_seq FROM specs LIMIT 1",
+            [],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .expect("seeded spec row");
+
+    // store 連線（recursive_triggers=ON）同句：REPLACE 的隱含 DELETE 觸發 specs_no_delete → ABORT。
+    let replace_sql = "INSERT OR REPLACE INTO specs(spec_id, version, content_json, content_digest, derived_from_candidate_id, created_seq)
+                       VALUES (?1, ?2, ?3, ?4, NULL, ?5)";
+    let params = rusqlite::params![spec_id, version, content_json, content_digest, created_seq];
+    let aborted = store.execute(replace_sql, params);
+    assert!(
+        aborted.is_err(),
+        "store 連線的 REPLACE 應被 specs_no_delete 擋下"
+    );
+    assert!(aborted
+        .expect_err("abort")
+        .to_string()
+        .contains("append-only"));
+
+    // 直連 REPLACE：不觸發 DELETE 守衛，筆數不變、新列取得 max(rowid)+1。
+    direct_connection(&config)
+        .execute(replace_sql, params)
+        .expect("direct replace");
+    assert_eq!(
+        count_on(&store, "SELECT count(*) FROM specs"),
+        1,
+        "直連 REPLACE 後筆數應不變"
+    );
+
+    let verdicts = witness_scan_once(&store, now_unix()).expect("witness scan");
+    assert!(
+        has_mismatch(&verdicts, "specs", WitnessMismatchKind::RowidGapGrew),
+        "{verdicts:?}"
+    );
+    let rows = detected_rows(&config);
+    assert!(
+        rows.iter().any(|row| row.kind == "break_glass"
+            && row.detection_key.as_deref() == Some("rowid:specs:1")),
+        "RowidGapGrew 應自動寫 BreakGlass：{rows:?}"
+    );
 }

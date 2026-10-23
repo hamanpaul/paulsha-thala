@@ -1763,6 +1763,100 @@ fn r24_harvest_writes_review_quality_absent_block() {
     assert_eq!(rows[0].evidence, evidence.id);
 }
 
+/// F-RQ8（harvest 半）：相同 findings 的 Reported／Absent／OutOfRange 結論相同，Missing 不補分。
+/// 三個 CoreHarvestFixture 各用獨立 DB；同庫彙總由 WP3 的 F-RQ6／F-RQ8 store 半邊驗證。
+#[test]
+fn m5_rq8_missing_quality_never_counts_as_pass_or_score() {
+    use std::collections::BTreeMap;
+    use thala_domain::evidence::{
+        EvidenceVerdict, Finding, FindingDisposition, QualityCaptureKind,
+        QualityDimensionKind as D, QualityMissingReason,
+    };
+
+    let cases = [
+        (
+            "rq8-reported",
+            Some(serde_json::json!({
+                "correctness": 5,
+                "maintainability": 4,
+                "scope_discipline": 3,
+                "test_change_quality": 2
+            })),
+            QualityCaptureKind::Reported {
+                scores: BTreeMap::from([
+                    (D::Correctness, 5),
+                    (D::Maintainability, 4),
+                    (D::ScopeDiscipline, 3),
+                    (D::TestChangeQuality, 2),
+                ]),
+            },
+        ),
+        (
+            "rq8-absent",
+            None,
+            QualityCaptureKind::Missing {
+                reason: QualityMissingReason::Absent,
+            },
+        ),
+        (
+            "rq8-out-of-range",
+            Some(serde_json::json!({
+                "correctness": 6,
+                "maintainability": 4,
+                "scope_discipline": 3,
+                "test_change_quality": 2
+            })),
+            QualityCaptureKind::Missing {
+                reason: QualityMissingReason::OutOfRange,
+            },
+        ),
+    ];
+    let expected_verdict = EvidenceVerdict::Fail {
+        findings: vec![Finding {
+            id: "rq8-repair".into(),
+            disposition: FindingDisposition::Repair,
+        }],
+    };
+
+    for (name, quality, expected_capture) in cases {
+        let fixture = common::harvest::CoreHarvestFixture::reviewer(name);
+        fixture.update_terminal(|terminal| {
+            let mut payload = serde_json::json!({
+                "verdict": "pass",
+                "findings": [{"id": "rq8-repair", "disposition": "repair"}]
+            });
+            if let Some(quality) = quality {
+                payload["quality"] = quality;
+            }
+            terminal.payload = Some(payload);
+        });
+        common::wp10_harvest::confirm_synthetic_exit(&fixture);
+        fixture.collect_with_real_core();
+
+        let evidence = fixture.evidence().expect("reviewer evidence persisted");
+        assert!(evidence.accepted, "{name}: reviewer evidence accepted");
+        assert_eq!(
+            evidence.verdict, expected_verdict,
+            "{name}: findings alone determine verdict, regardless of quality or payload verdict"
+        );
+        let rows = load_review_quality(&fixture.connection).expect("load harvested quality");
+        assert_eq!(rows.len(), 1, "{name}: exactly one quality row");
+        assert_eq!(rows[0].evidence, evidence.id);
+        assert_eq!(rows[0].capture, expected_capture, "{name}: capture");
+        if matches!(expected_capture, QualityCaptureKind::Missing { .. }) {
+            let scores: Option<String> = fixture
+                .connection
+                .query_row(
+                    "SELECT scores_json FROM review_quality WHERE evidence_id = ?1",
+                    [evidence.id.as_ref()],
+                    |row| row.get(0),
+                )
+                .expect("load Missing quality scores");
+            assert_eq!(scores, None, "{name}: Missing must not persist any scores");
+        }
+    }
+}
+
 /// 共同（F-RQ5、F-RQ8，harvest 半；WP13-5c）：harvest 把 reviewer evidence 與 review_quality
 /// 寫在**同一筆 harvest 交易**內（先 insert_evidence 再 record_review_quality）。若兩者不在同
 /// 一交易、或 review_quality 先寫到觸發器看不到 evidence，`review_quality_reviewer_evidence_only`

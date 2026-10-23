@@ -27,7 +27,7 @@ use thala_store::connection::{open_checked, StoreConnectionReceipt};
 use thala_store::facts::{load_active_measurement_freeze, load_claim_facts, load_derived_view};
 use thala_store::write::record_intervention;
 
-/// `--occurred` .allowed 窗口：事件不得早於現在減七天（§6.5 第 1 點）。
+/// `--occurred` 的允許窗口：事件不得早於現在減七天（§6.5 第 1 點）。
 const BREAK_GLASS_MAX_AGE_SECS: u64 = 7 * 24 * 60 * 60;
 
 /// `thala intervene` 的參數。
@@ -202,7 +202,10 @@ fn handle_record(
         actions,
         detail,
         decision: None,
-        op_id: environment.get("THALA_OP_ID").cloned(),
+        op_id: environment
+            .get("THALA_OP_ID")
+            .filter(|value| !value.trim().is_empty())
+            .cloned(),
         signoff: None,
         detection_key: None,
         occurred_unix: args.occurred.unwrap_or(now),
@@ -225,10 +228,18 @@ fn handle_record(
 
     if is_break_glass {
         let marker = follow_up_issue_marker(&written.id);
+        let actions = written
+            .actions
+            .iter()
+            .filter_map(|action| serde_json::to_value(action).ok())
+            .filter_map(|value| value.as_str().map(str::to_owned))
+            .collect::<Vec<_>>()
+            .join(",");
+        let claim = written.claim.as_ref().map_or("無", |claim| claim.as_ref());
         Ok(format!(
-            "已記錄介入 {}（break_glass）；請在凍結 source_repo 開 bug issue 並原樣貼上這行標記：{marker}，再執行 `thala intervene follow-up --intervention {} --issue <N>`。",
-            written.id,
-            written.id
+            "已記錄介入 {id}（break_glass）；事件摘要：claim={claim}、occurred_unix={occurred}、actions={actions}。\n請在凍結 source_repo 開 bug issue，issue 內容原樣包含這行標記：{marker}，再執行 `thala intervene follow-up --intervention {id} --issue <N>`。",
+            id = written.id,
+            occurred = written.occurred_unix,
         ))
     } else {
         Ok(format!("已記錄介入 {}（{}）", written.id, args.kind))
@@ -284,7 +295,7 @@ fn build_manual_recovery_decision(
 fn validate_occurred(occurred_unix: u64, now: u64) -> Result<(), CliError> {
     if occurred_unix > now {
         eprintln!("介入事件時刻不得晚於現在");
-        return Err(CliError::Rejected("介入事件时刻不得晚於記錄時刻"));
+        return Err(CliError::Rejected("介入事件時刻不得晚於記錄時刻"));
     }
     if occurred_unix < now.saturating_sub(BREAK_GLASS_MAX_AGE_SECS) {
         eprintln!("介入事件不得早於七天之前");
@@ -357,4 +368,55 @@ fn unix_now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use thala_domain::intervention::{counted_intervention_kinds, not_counted_intervention_kinds};
+
+    /// 每個凍結種類的 CLI 名稱必須等於 serde 的 snake_case，且列舉齊全（13 種）。
+    #[test]
+    fn m5_wp5_record_kind_names_match_frozen_taxonomy() {
+        let all = counted_intervention_kinds()
+            .into_iter()
+            .chain(not_counted_intervention_kinds());
+        let mut seen = 0;
+        for kind in all {
+            let name = serde_json::to_value(kind)
+                .expect("kind serializes")
+                .as_str()
+                .expect("kind is a string")
+                .to_owned();
+            assert_eq!(parse_kind(&name).expect("known kind"), kind, "{name}");
+            seen += 1;
+        }
+        assert_eq!(seen, 13);
+        assert!(parse_kind("made_up_kind").is_err());
+    }
+
+    #[test]
+    fn m5_wp5_record_action_names_are_closed_set() {
+        let names = [
+            "direct_db",
+            "direct_state",
+            "direct_workspace",
+            "manual_git",
+            "manual_restart",
+            "cli_only",
+        ];
+        let parsed = parse_actions(&names.map(str::to_owned)).expect("known actions");
+        assert_eq!(parsed.len(), names.len());
+        assert!(parse_actions(&["unknown_action".to_owned()]).is_err());
+    }
+
+    /// §6.5 第 1 點：`--occurred` ≤ now 且 ≥ now−7 天；窗口邊界含端點。
+    #[test]
+    fn m5_wp5_break_glass_occurred_window_bounds() {
+        let now = 10_000_000;
+        assert!(validate_occurred(now, now).is_ok());
+        assert!(validate_occurred(now - BREAK_GLASS_MAX_AGE_SECS, now).is_ok());
+        assert!(validate_occurred(now - BREAK_GLASS_MAX_AGE_SECS - 1, now).is_err());
+        assert!(validate_occurred(now + 1, now).is_err());
+    }
 }

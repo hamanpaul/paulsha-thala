@@ -207,19 +207,26 @@ pub fn load_harness_command_tables(
 
 /// Validate the safe, non-prompt command surface before a table can be loaded.
 pub fn harness_table_free_commands_valid(table: &HarnessCommandTable) -> bool {
-    const ALLOWED_PLACEHOLDERS: [&str; 6] = [
+    const ALLOWED_PLACEHOLDERS: [&str; 7] = [
         "{model}",
         "{prompt}",
         "{home}",
         "{worktree}",
         "{skills}",
         "{payload}",
+        "{provider}",
     ];
     if table.launch_argv.is_empty()
         || !table
             .launch_argv
             .iter()
             .any(|part| part.contains("{model}"))
+        // `{provider}` 只對 pi 合法（I-AG2）；展開責任在 launch.rs，此處只做靜態合法性。
+        || (table.harness != HarnessKind::Pi
+            && table
+                .launch_argv
+                .iter()
+                .any(|part| part.contains("{provider}")))
         || (table.dispatch_enabled
             && table
                 .launch_argv
@@ -693,4 +700,75 @@ fn read_pipe(reader: &mut impl Read) -> Vec<u8> {
 #[cfg(feature = "test-support")]
 fn read_small(path: &str) -> io::Result<Vec<u8>> {
     crate::envelope_io::read_limited_nofollow(Path::new(path), 4 * 1024 * 1024)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shipped_table(name: &str) -> HarnessCommandTable {
+        load_harness_command_table(format!(
+            "{}/harness/{name}.json",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap()
+    }
+
+    fn pi_argv_with_provider(provider: &str) -> Vec<String> {
+        [
+            "--mode",
+            "json",
+            "--provider",
+            provider,
+            "--model",
+            "{model}",
+            "--no-session",
+        ]
+        .map(String::from)
+        .to_vec()
+    }
+
+    #[test]
+    fn provider_placeholder_is_legal_for_pi_launch_argv() {
+        let mut pi = shipped_table("pi");
+        pi.launch_argv = pi_argv_with_provider("{provider}");
+        assert!(harness_table_free_commands_valid(&pi));
+    }
+
+    #[test]
+    fn provider_placeholder_is_rejected_for_non_pi_launch_argv() {
+        for name in ["codex", "claude", "agy"] {
+            let mut table = shipped_table(name);
+            table.launch_argv.push("{provider}".to_owned());
+            assert!(
+                !harness_table_free_commands_valid(&table),
+                "{name} accepted the pi-only {{provider}} placeholder"
+            );
+        }
+    }
+
+    #[test]
+    fn provider_placeholder_is_rejected_in_free_commands() {
+        let mut pi = shipped_table("pi");
+        pi.commands
+            .insert(HarnessCommandKind::Version, vec!["{provider}".to_owned()]);
+        assert!(!harness_table_free_commands_valid(&pi));
+    }
+
+    #[test]
+    fn shipped_pi_launch_argv_uses_provider_placeholder() {
+        let pi = shipped_table("pi");
+        assert_eq!(pi.launch_argv, pi_argv_with_provider("{provider}"));
+        assert!(harness_table_free_commands_valid(&pi));
+    }
+
+    #[test]
+    fn unresolved_provider_placeholder_fails_closed_in_shared_expander() {
+        let argv = vec!["--provider".to_owned(), "{provider}".to_owned()];
+        let error = expand_argv_templates(&argv, &[("{model}", "m")]).unwrap_err();
+        assert!(
+            matches!(error, AgentError::UnknownPlaceholder(ref placeholder) if placeholder == "{provider}"),
+            "unexpected error: {error:?}"
+        );
+    }
 }

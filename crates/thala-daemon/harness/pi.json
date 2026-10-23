@@ -19,7 +19,7 @@
   ],
   "models": [],
   "model_aliases": [],
-  "launch_argv": ["--mode", "json", "--provider", "anthropic", "--model", "{model}", "--no-session"],
+  "launch_argv": ["--mode", "json", "--provider", "{provider}", "--model", "{model}", "--no-session"],
   "identity_pointer": "message_end:/message/model",
   "skill_support": "unknown",
   "skill_usage_reporting": false,

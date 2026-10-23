@@ -350,7 +350,7 @@ mod tests {
                 "--mode",
                 "json",
                 "--provider",
-                "anthropic",
+                "{provider}",
                 "--model",
                 "{model}",
                 "--no-session"

@@ -372,6 +372,16 @@ fn harvest_job(
             )
         })
         .flatten();
+    // §13.4 agent 結束後檢查點（WP8）：程序樹結束、harvest 交易開始前，以同一租約 UID 跑
+    // AgentExited 探針寫列，並與 BeforeAgent 列比對判定。非 Clean 只記錄 verdict（suspect／
+    // blocked 落地為較晚的子任務），不在此阻擋 harvest 交易本身。探針接沿用 isolation_run
+    //（unix-only），故只在 unix 編譯。
+    #[cfg(unix)]
+    {
+        let _ = crate::harvest::m5_probe_harvest::run_agent_exited_isolation(
+            connection, config, &job.r#ref,
+        );
+    }
     let record = HarvestRecord {
         job: job.r#ref.clone(),
         result,
@@ -4426,6 +4436,335 @@ mod tests {
             let port = crate::platform::unix::process_tree_port(BTreeMap::new());
             harvest_ready_jobs(&connection, &config, "wp7-runtime", &git, &port, 3001).unwrap();
             assert_eq!(fs::read_to_string(path).unwrap(), diagnostic);
+        }
+    }
+}
+
+/// M5 WP8-3c：harvest 端 `AgentExited` 探針與隔離判定（規格 §9.1 第 2 點、§13.4「agent 結束後檢查點」）。
+///
+/// daemon 在「程序樹結束、harvest 交易開始前」（`harvest_job` 的 `harvest_job_result_with_capability…`
+/// 寫入之前）以同一租約 UID 再跑一次探針（`checkpoint=agent_exited`）、寫入 `isolation_probes`，並呼叫
+/// [`crate::isolation_run::job_isolation_verdict`] 與 `BeforeAgent` 列比對：不一致 → `Diverged`、兩側都
+/// 洩漏 → `Leak`、一致 → `Clean`。非 Clean 只以 `eprintln` 記錄 verdict（suspect／blocked 落地、doctor 衍生
+/// 為較晚的子任務，本檔不處理）。
+///
+/// 探針接沿用 `isolation_run`（unix-only 的 fork＋setuid＋pipe 模型），故整個子模組為 `#[cfg(unix)]`。
+#[cfg(unix)]
+mod m5_probe_harvest {
+    use std::io;
+    use std::path::{Path, PathBuf};
+
+    use rusqlite::{params, OptionalExtension};
+
+    use thala_domain::intervention::JobCheckpointKind;
+    use thala_domain::job::JobRef;
+    use thala_domain::trial::{IsolationProbeRecord, IsolationVerdict};
+
+    use crate::config::DaemonConfig;
+    use crate::isolation_run::{
+        self, record_probe, ProbeError, ProbeSpec, PROBE_BINARY, PROBE_TIMEOUT,
+    };
+    use crate::probe_wire::{ProbeInput, SelfDirSpec};
+
+    /// §13.4 agent 結束後檢查點（WP8）：harvest 交易開始前調用。
+    ///
+    /// 以同一租約 UID 跑 `AgentExited` 探針寫列（探針失敗或無租約都不寫列），再呼叫
+    /// [`crate::isolation_run::job_isolation_verdict`] 判定；非 Clean 時 `eprintln` 記錄 verdict，
+    /// 不標 suspect／blocked、不衍生 doctor。
+    pub(crate) fn run_agent_exited_isolation(
+        connection: &rusqlite::Connection,
+        config: &DaemonConfig,
+        job: &JobRef,
+    ) -> IsolationVerdict {
+        if let Err(error) = record_agent_exited_probe(connection, config, job) {
+            eprintln!(
+                "[thala] agent-exited isolation probe failed for {}@{}: {error}",
+                job.job, job.attempt
+            );
+        }
+        let verdict = crate::isolation_run::job_isolation_verdict(connection, job);
+        if !matches!(verdict, IsolationVerdict::Clean) {
+            eprintln!(
+                "[thala] agent-exited isolation verdict for {}@{}: {verdict:?}",
+                job.job, job.attempt
+            );
+        }
+        verdict
+    }
+
+    /// 以同一租約 UID 跑 `AgentExited` 探針並寫入 `isolation_probes` 一列（fail-closed：失敗不寫列）。
+    fn record_agent_exited_probe(
+        connection: &rusqlite::Connection,
+        config: &DaemonConfig,
+        job: &JobRef,
+    ) -> Result<IsolationProbeRecord, ProbeError> {
+        let spec = agent_exited_spec(connection, config, job)?;
+        record_probe(connection, job, JobCheckpointKind::AgentExited, &spec)
+    }
+
+    /// 組建 `AgentExited` 探針的 [`ProbeSpec`]（peer／self_dirs 與 BeforeAgent 相同，只 checkpoint 不同）。
+    /// 無有效租約 UID（非容器模式）是輸入錯誤：返回 `Input`，harvest 不對它跑探針、不留下 Missing 噪音。
+    fn agent_exited_spec(
+        connection: &rusqlite::Connection,
+        config: &DaemonConfig,
+        job: &JobRef,
+    ) -> Result<ProbeSpec, ProbeError> {
+        let (uid, gid) = crate::uid_lease::active_lease_identity(connection, job)
+            .map_err(io_to_probe_error)?
+            .ok_or_else(|| {
+                ProbeError::Input(format!("{}@{} 無有效租約 UID", job.job, job.attempt))
+            })?;
+        let peers =
+            isolation_run::peer_targets(connection, config, job).map_err(io_to_probe_error)?;
+        let key = format!("{}@{}", job.job, job.attempt);
+        let claim = claim_of(connection, job).map_err(io_to_probe_error)?;
+        let paths = &config.paths;
+        let self_dirs = vec![
+            SelfDirSpec {
+                path: Path::new(&paths.job_home_root)
+                    .join(&key)
+                    .display()
+                    .to_string(),
+                expected_names: Vec::new(),
+            },
+            SelfDirSpec {
+                path: Path::new(&paths.worktree_root)
+                    .join(&claim)
+                    .join(job.job.to_string())
+                    .join(job.attempt.to_string())
+                    .display()
+                    .to_string(),
+                expected_names: Vec::new(),
+            },
+        ];
+        Ok(ProbeSpec {
+            binary: PathBuf::from(PROBE_BINARY),
+            uid,
+            gid,
+            drop_privileges: true,
+            timeout: PROBE_TIMEOUT,
+            input: ProbeInput { peers, self_dirs },
+        })
+    }
+
+    fn claim_of(connection: &rusqlite::Connection, job: &JobRef) -> io::Result<String> {
+        connection
+            .query_row(
+                "SELECT claim_id FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+                params![job.job.as_ref(), job.attempt],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|error| io::Error::other(error.to_string()))?
+            .ok_or_else(|| {
+                io::Error::other(format!(
+                    "租約對應的 jobs 列不存在：{}@{}",
+                    job.job, job.attempt
+                ))
+            })
+    }
+
+    fn io_to_probe_error(error: io::Error) -> ProbeError {
+        ProbeError::Input(error.to_string())
+    }
+
+    /// 測試用接線（WP8-3c F-ISO10 端到端 fixture）：與 [`record_agent_exited_probe`] 同路徑，但可注入
+    /// 假探針的二進位且 `drop_privileges=false`（非 root 測試環境無法 setuid）；錯誤以 `io::Error` 回傳。
+    #[cfg(test)]
+    pub fn run_agent_exited_probe_for_test(
+        connection: &rusqlite::Connection,
+        config: &DaemonConfig,
+        job: &JobRef,
+        binary: &Path,
+    ) -> io::Result<IsolationProbeRecord> {
+        let mut spec = agent_exited_spec(connection, config, job)
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        spec.binary = binary.to_path_buf();
+        spec.drop_privileges = false;
+        record_probe(connection, job, JobCheckpointKind::AgentExited, &spec)
+            .map_err(|error| io::Error::other(error.to_string()))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::Path;
+        use std::sync::Mutex;
+
+        use thala_domain::ids::JobId;
+
+        use crate::isolation_run::job_isolation_verdict;
+
+        /// 寫出可執行的假探針；與其他測試的 fork 競爭以 `SCRIPT_LOCK` 序列化，避免 ETXTBSY。
+        static SCRIPT_LOCK: Mutex<()> = Mutex::new(());
+
+        fn job_of(id: &str) -> JobRef {
+            JobRef {
+                job: JobId::from(id),
+                attempt: 1,
+            }
+        }
+
+        fn fake_probe(dir: &Path, body: &str) -> PathBuf {
+            let path = dir.join("fake-probe");
+            fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write fake probe");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+            path
+        }
+
+        /// 建一個含單一 job 列與對應租約的 in-memory store（`isolation_probes` 外鍵需要 jobs 列）。
+        fn seeded_connection() -> rusqlite::Connection {
+            let connection = thala_store::connection::open_in_memory().expect("store");
+            connection
+                .execute_batch(
+                    "INSERT INTO specs(spec_id, version, content_json, content_digest, created_seq)
+                   VALUES ('spec-1', 1, '{}', 'd-spec', 1);
+             INSERT INTO workflows(workflow_identity, kind, version, definition_json)
+               VALUES ('wf-1', 'classify_children', 1, '{}');
+             INSERT INTO claims(claim_id, root_claim_id, parent_claim_id, issue_ref, repo,
+                                target_branch, spec_id, spec_version, workflow_identity,
+                                authorization_version, created_seq)
+                   VALUES ('claim-1', 'claim-1', NULL, NULL, 'org/repo', 'main', 'spec-1', 1,
+                           'wf-1', 1, 2);
+             INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness,
+                                  agent_model, shell, stage_contract_digest, input_manifest_digest,
+                                  input_manifest_json, skill_list_digest, reservation_id,
+                                  generation, state, is_current, terminal_collected, created_seq)
+                   VALUES ('job-1', 1, 'claim-1', 'stage-1', 'builder', 'codex', 'model-x', 'bash',
+                           'd-stage', 'd-manifest', '{}', 'd-skills', 'res-1', 0, 'launched', 1, 0,
+                           3);
+             INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness,
+                                  agent_model, shell, stage_contract_digest, input_manifest_digest,
+                                  input_manifest_json, skill_list_digest, reservation_id,
+                                  generation, state, is_current, terminal_collected, created_seq)
+                   VALUES ('job-2', 1, 'claim-1', 'stage-1', 'builder', 'codex', 'model-x', 'bash',
+                           'd-stage', 'd-manifest', '{}', 'd-skills', 'res-2', 0, 'launched', 1, 0,
+                           4);
+             INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq,
+                                    processes_cleared_seq, released_seq)
+                   VALUES ('job-1:1', 'builder', 39999, 39999, 'job-1', 1, 4, 8, NULL);
+             INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq,
+                                    processes_cleared_seq, released_seq)
+                   VALUES ('job-2:1', 'builder', 39998, 39998, 'job-2', 1, 4, 8, NULL);",
+                )
+                .expect("seed");
+            connection
+        }
+
+        fn probe_row(
+            connection: &rusqlite::Connection,
+            job: &JobRef,
+            checkpoint: JobCheckpointKind,
+            denied: u32,
+        ) {
+            thala_store::write::record_isolation_probe(
+                connection,
+                &IsolationProbeRecord {
+                    job: job.clone(),
+                    checkpoint,
+                    uid: 39999,
+                    attempts: 2,
+                    denied,
+                    leaked: Vec::new(),
+                    residue_found: 0,
+                },
+            )
+            .expect("probe row");
+        }
+
+        fn peer_config(root: &Path) -> DaemonConfig {
+            let mut paths = crate::config::runtime_paths_from(root, root);
+            paths.state_dir = root.join("state").display().to_string();
+            paths.job_home_root = root.join("homes").display().to_string();
+            paths.worktree_root = root.join("worktrees").display().to_string();
+            serde_json::from_value::<DaemonConfig>(serde_json::json!({
+                "paths": paths,
+                "repo_dir": root.join("repo"),
+                "harness_tables": [],
+                "persona_uids": {},
+                "core_uid": null,
+                "same_uid_execution_enabled": false,
+                "discovery_concurrency": 1,
+                "launch_quota_max_age_secs": 60,
+                "job_timeout_secs": {},
+                "gate_timeout_secs": 60,
+                "straggler_grace_secs": 0,
+                "kill_grace_secs": 1,
+                "retention_secs": 60,
+                "tick_interval_ms": 10,
+                "worktree_capacity": 2,
+                "job_git_identity": ["thala", "thala@example.invalid"],
+                "powershell_bin": "pwsh",
+                "inherited_env": {},
+                "toolchain_executables": {},
+                "deployment": "container"
+            }))
+            .expect("config")
+        }
+
+        /// F-ISO10（daemon 層，WP8-3c 的 harvest 前置接線）：agent 結束後經 harvest 接線 `run_agent_exited_probe_for_test`
+        /// 跑 AgentExited 探針（注入假探針、drop_privileges=false），與 BeforeAgent 列 `denied` 不同 → `Diverged`、
+        /// 一致 → `Clean`。
+        #[test]
+        fn m5_iso10_harvest_agent_exited_probe_runs_and_verdicts() {
+            let _guard = SCRIPT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let root = tempfile::tempdir().expect("tempdir");
+            let config = peer_config(root.path());
+            let connection = seeded_connection();
+
+            // BeforeAgent 列由 launch 接線負責；本處以 store 直接寫入，模擬 agent 啟動前的基線。
+            // `isolation_probes` 是 append-only，故用兩筆獨立 job 分別驗證 Clean／Diverged。
+            probe_row(
+                &connection,
+                &job_of("job-1"),
+                JobCheckpointKind::BeforeAgent,
+                2,
+            );
+            probe_row(
+                &connection,
+                &job_of("job-2"),
+                JobCheckpointKind::BeforeAgent,
+                2,
+            );
+
+            // job-1：AgentExited（denied=2）與 BeforeAgent 一致 → Clean。
+            {
+                let body = r#"{"attempts":2,"denied":2,"leaked":[],"residue_found":0}"#;
+                let binary = fake_probe(root.path(), &format!("cat >/dev/null; echo '{body}'"));
+                let after = super::run_agent_exited_probe_for_test(
+                    &connection,
+                    &config,
+                    &job_of("job-1"),
+                    &binary,
+                )
+                .expect("agent-exited row");
+                assert_eq!(after.checkpoint, JobCheckpointKind::AgentExited);
+                assert_eq!(
+                    job_isolation_verdict(&connection, &job_of("job-1")),
+                    IsolationVerdict::Clean
+                );
+            }
+
+            // job-2：AgentExited（denied=1）與 BeforeAgent 不同 → Diverged（agent 期間 peer／自身權限被改）。
+            {
+                let body = r#"{"attempts":2,"denied":1,"leaked":[],"residue_found":0}"#;
+                let binary = fake_probe(root.path(), &format!("cat >/dev/null; echo '{body}'"));
+                let _after = super::run_agent_exited_probe_for_test(
+                    &connection,
+                    &config,
+                    &job_of("job-2"),
+                    &binary,
+                )
+                .expect("agent-exited row");
+                assert_eq!(
+                    job_isolation_verdict(&connection, &job_of("job-2")),
+                    IsolationVerdict::Diverged {
+                        job: job_of("job-2")
+                    }
+                );
+            }
         }
     }
 }

@@ -340,8 +340,9 @@ fn proc_pids_with_uid(proc_root: &Path, uid: u32) -> io::Result<Vec<u32>> {
 }
 
 /// 規格 §9.1 第 2 點：以同一 job 的 BeforeAgent 與 AgentExited 兩列判定。讀取失敗或缺列一律 `Missing`
-/// （fail-closed，不得當 Clean）。attempts／denied 不一致由 domain 的 `isolation_verdict` 判為 `Diverged`；
-/// 任一側出現 leaked 則先判為 `Leak`（路徑資訊較完整，且同樣停線）。
+/// （fail-closed，不得當 Clean）。`attempts`／`denied`／`leaked` 任一不一致（leaked 以集合比較）→ `Diverged`，
+/// 且先於 domain 判定：只在某一側出現的 leaked 也是「agent 期間權限被改」。兩側一致才交給 domain 的
+/// `isolation_verdict` 判 `Leak`（兩側同樣洩漏）、`Residue` 或 `Clean`。
 pub(crate) fn job_isolation_verdict(connection: &Connection, job: &JobRef) -> IsolationVerdict {
     let Ok(probes) = thala_store::facts::load_isolation_probes(connection) else {
         return IsolationVerdict::Missing { job: job.clone() };
@@ -351,11 +352,22 @@ pub(crate) fn job_isolation_verdict(connection: &Connection, job: &JobRef) -> Is
             .iter()
             .find(|probe| probe.job == *job && probe.checkpoint == checkpoint)
     };
-    isolation_verdict(
-        find(JobCheckpointKind::BeforeAgent),
-        find(JobCheckpointKind::AgentExited),
-        job,
-    )
+    let before = find(JobCheckpointKind::BeforeAgent);
+    let after = find(JobCheckpointKind::AgentExited);
+    if let (Some(before), Some(after)) = (before, after) {
+        let sorted = |leaked: &[String]| {
+            let mut paths = leaked.to_vec();
+            paths.sort();
+            paths
+        };
+        if before.attempts != after.attempts
+            || before.denied != after.denied
+            || sorted(&before.leaked) != sorted(&after.leaked)
+        {
+            return IsolationVerdict::Diverged { job: job.clone() };
+        }
+    }
+    isolation_verdict(before, after, job)
 }
 
 fn store_error(error: thala_store::connection::StoreError) -> io::Error {
@@ -579,7 +591,7 @@ mod tests {
     #[test]
     fn m5_iso10_job_verdict_selects_this_attempt_and_checkpoints() {
         let connection = seeded_connection();
-        for attempt in 2..=4 {
+        for attempt in 2..=6 {
             seed_job(&connection, "job-1", attempt);
         }
         let at = |attempt: u32| JobRef {
@@ -604,6 +616,7 @@ mod tests {
         write(probe(2, JobCheckpointKind::BeforeAgent, 2, vec![]));
         write(probe(2, JobCheckpointKind::AgentExited, 1, vec![]));
         write(probe(3, JobCheckpointKind::BeforeAgent, 2, vec![]));
+        // attempt 4：leaked 只在 AgentExited 出現（agent 期間 peer 被 chmod）→ 規格 §9.1 第 2 點：不一致即 Diverged。
         write(probe(4, JobCheckpointKind::BeforeAgent, 1, vec![]));
         write(probe(
             4,
@@ -611,6 +624,27 @@ mod tests {
             1,
             vec!["/leaked".to_string()],
         ));
+        // attempt 5：兩側 leaked 相同（一致的外洩）→ Leak。
+        write(probe(
+            5,
+            JobCheckpointKind::BeforeAgent,
+            1,
+            vec!["/leaked".to_string()],
+        ));
+        write(probe(
+            5,
+            JobCheckpointKind::AgentExited,
+            1,
+            vec!["/leaked".to_string()],
+        ));
+        // attempt 6：leaked 只在 BeforeAgent 出現 → 仍是 leaked 不一致 → Diverged。
+        write(probe(
+            6,
+            JobCheckpointKind::BeforeAgent,
+            1,
+            vec!["/leaked".to_string()],
+        ));
+        write(probe(6, JobCheckpointKind::AgentExited, 1, vec![]));
 
         assert_eq!(
             job_isolation_verdict(&connection, &at(1)),
@@ -626,10 +660,20 @@ mod tests {
         );
         assert_eq!(
             job_isolation_verdict(&connection, &at(4)),
+            IsolationVerdict::Diverged { job: at(4) },
+            "leaked 只在 AgentExited 出現也是不一致"
+        );
+        assert_eq!(
+            job_isolation_verdict(&connection, &at(5)),
             IsolationVerdict::Leak {
-                job: at(4),
+                job: at(5),
                 paths: vec!["/leaked".to_string()]
             }
+        );
+        assert_eq!(
+            job_isolation_verdict(&connection, &at(6)),
+            IsolationVerdict::Diverged { job: at(6) },
+            "leaked 只在 BeforeAgent 出現也是不一致"
         );
         assert_eq!(
             job_isolation_verdict(&connection, &at(9)),

@@ -1794,6 +1794,57 @@ fn missing_quality() -> thala_domain::evidence::QualityCaptureKind {
     }
 }
 
+/// F-RQ5 的 store 替代情境：同 DB 三份 reviewer evidence 各一列，重複 evidence_id 拒絕。
+/// 真 Core 的 harvest／重放／非 reviewer 分支由 daemon 的 F-RQ5 fixture 負責。
+#[test]
+fn r23_three_reviewer_evidence_have_unique_quality_rows() {
+    let conn = common::seeded();
+    for (round, id) in [(1, "rq5-round-1"), (2, "rq5-round-2"), (3, "rq5-round-3")] {
+        conn.execute(
+            "INSERT INTO evidence(evidence_id, claim_id, subject_kind, subject_id, producer_kind,
+               review_round, origin_job_id, origin_attempt, criteria_json, required_surfaces_json,
+               verdict, provenance_json, created_seq)
+             VALUES (?1, 'claim-1', 'candidate', 'cand-1', 'reviewer', ?2, 'job-1', 1,
+               '[]', '{}', 'pass', '{}', ?2)",
+            params![id, round],
+        )
+        .expect("insert distinct reviewer evidence for each round");
+        quality(&conn, id, "claim-1", "haiku", missing_quality());
+        let rows = facts::load_review_quality(&conn).expect("load cumulative quality rows");
+        assert_eq!(
+            rows.len(),
+            round as usize,
+            "each round adds one quality row"
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.evidence.as_ref() == id)
+                .count(),
+            1
+        );
+    }
+    let rows = facts::load_review_quality(&conn).expect("load three review quality rows");
+    assert_eq!(
+        rows.iter()
+            .map(|row| row.evidence.as_ref())
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from(["rq5-round-1", "rq5-round-2", "rq5-round-3"])
+    );
+    for row in &rows {
+        let error = write::record_review_quality(&conn, row)
+            .expect_err("duplicate evidence_id must be rejected");
+        let StoreError::Sqlite(error) = error else {
+            panic!("duplicate must fail on its primary key: {error}");
+        };
+        common::assert_constraint(&error, "review_quality.evidence_id");
+    }
+    assert_eq!(
+        facts::load_review_quality(&conn).expect("load quality after rejected duplicates"),
+        rows,
+        "duplicate inserts must preserve all three original rows"
+    );
+}
+
 #[test]
 fn r23_model_evidence_view_groups_first_accepted_review_by_builder() {
     let conn = common::seeded();

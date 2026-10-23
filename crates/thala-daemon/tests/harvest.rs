@@ -1504,6 +1504,139 @@ fn wp9_gap_05_launch_racing_cancel_core_collects_closed_claim_as_history_only() 
     ));
 }
 
+/// F-RQ5：真 Core 對 reviewer evidence 恰寫一列，重放不增列，gate 與 builder 不寫列。
+/// 三輪的同 DB 唯一性另由 store 的 r23_three_reviewer_evidence_have_unique_quality_rows 驗證。
+#[cfg(target_os = "linux")]
+#[test]
+fn r23_every_reviewer_evidence_has_one_quality_row() {
+    let fixture = common::harvest::CoreHarvestFixture::reviewer("rq5-reviewer");
+    common::wp10_harvest::confirm_synthetic_exit(&fixture);
+    fixture.collect_with_real_core();
+
+    let evidence = fixture.evidence().expect("reviewer evidence persisted");
+    assert!(matches!(
+        evidence.producer,
+        thala_domain::evidence::EvidenceProducer::Reviewer { .. }
+    ));
+    let rows = load_review_quality(&fixture.connection).expect("load reviewer quality");
+    assert_eq!(rows.len(), 1, "one quality row per reviewer evidence");
+    assert_eq!(rows[0].evidence, evidence.id);
+
+    fixture.collect_with_real_core();
+    assert_eq!(
+        load_review_quality(&fixture.connection).expect("load quality after replay"),
+        rows,
+        "replaying an already collected job must preserve its single quality row"
+    );
+    assert_eq!(
+        fixture.evidence().expect("evidence survives replay").id,
+        evidence.id
+    );
+
+    let gate = common::harvest::CoreHarvestFixture::gate("rq5-gate");
+    common::wp10_harvest::confirm_synthetic_exit(&gate);
+    gate.collect_with_real_core();
+    assert!(matches!(
+        gate.evidence().expect("gate evidence persisted").producer,
+        thala_domain::evidence::EvidenceProducer::Gate { .. }
+    ));
+    assert!(
+        load_review_quality(&gate.connection)
+            .expect("load quality after gate harvest")
+            .is_empty(),
+        "gate evidence must not produce review quality"
+    );
+
+    let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    assert_eq!(job.persona, thala_domain::persona::Persona::Builder);
+    runtime
+        .write_scenario(&serde_json::json!({
+            "paid_call": false,
+            "model": job.agent_model.model,
+            "payload": {
+                "findings": [],
+                "quality": {
+                    "correctness": 5,
+                    "maintainability": 4,
+                    "scope_discipline": 3,
+                    "test_change_quality": 2
+                }
+            }
+        }))
+        .expect("builder reports its model and a valid local payload");
+    let runtime_instance = thala_store::write::record_runtime_instance(
+        &connection,
+        RuntimeInstanceSource::Injected,
+        "ri-rq5-builder",
+        1_800_000_000,
+    )
+    .expect("record builder runtime instance");
+    let mut wrappers = common::core_loop::launch_fake_ready_job(
+        &config,
+        &connection,
+        &runtime_instance.runtime_instance_id,
+        &job,
+    )
+    .expect("launch local builder fixture");
+    assert_eq!(wrappers.len(), 1);
+    assert!(wrappers.remove(0).wait().expect("builder exits").success());
+    let runtime_dir = Path::new(&config.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    let runtime_record: RuntimeRecord =
+        thala_daemon::envelope_io::read_json(runtime_dir.join("runtime.json"))
+            .expect("read builder runtime");
+    assert!(thala_daemon::rediscover::record_confirmed_exit(
+        &connection,
+        &job.r#ref,
+        &runtime_record,
+        InspectOutcome::Exited,
+        "tree_exited",
+    )
+    .expect("confirm builder exit"));
+    let mut core =
+        common::core_loop::spawn_core(&runtime, &config, &runtime_instance.runtime_instance_id)
+            .expect("spawn real Core for builder harvest");
+    core.wait_for_runtime_identity()
+        .expect("Core publishes builder runtime identity");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let collected: bool = connection
+            .query_row(
+                "SELECT terminal_collected FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+                rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+                |row| row.get(0),
+            )
+            .expect("read builder collection state");
+        if collected {
+            break;
+        }
+        assert!(Instant::now() < deadline, "Core did not collect builder");
+        thread::sleep(Duration::from_millis(10));
+    }
+    core.request_stop().expect("stop builder Core");
+    assert!(core.wait().expect("wait for builder Core").success());
+    let results = thala_store::facts::load_job_results(&connection, &job.claim)
+        .expect("load harvested builder results");
+    let result = results
+        .iter()
+        .find(|result| result.binding.job == job.r#ref)
+        .expect("builder result persisted by real Core");
+    assert!(
+        matches!(
+            result.outcome,
+            thala_domain::job::JobOutcome::Completed { .. }
+        ),
+        "builder harvest must complete: {:?}",
+        result.outcome
+    );
+    assert!(
+        load_review_quality(&connection)
+            .expect("load quality after builder harvest")
+            .is_empty(),
+        "builder harvest must not produce review quality"
+    );
+}
+
 /// 共同（F-RQ1/F-RQ8，harvest 半）：reviewer 輸出四維度皆全且 1..=5 時，harvest 寫入 review_quality 列 capture=reported，
 /// 且 quality 不改变 verdict（empty findings → Pass）。
 #[test]

@@ -1,19 +1,91 @@
 //! M5 copilot harness（規格 §9.5）：出貨表 `harness/copilot.json` 與 agent 介面的 copilot 實作。
 //!
-//! WP11-1 交付出貨表靜態檢查；adapter 行為由 WP11-2 交付。
+//! Discovery 只執行出貨表已確認的免費版本命令；launch 與 collect 由後續子任務交付。
+
+use thala_domain::agent::{DiscoveryRecord, HarnessKind};
+
+use super::{CommandRunPort, HarnessCommandTable};
+
+pub(super) fn discover(
+    table: &HarnessCommandTable,
+    runner: &dyn CommandRunPort,
+) -> DiscoveryRecord {
+    crate::discovery::discover_for_harness(HarnessKind::Copilot, table, runner, |_| None)
+}
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::io;
     use std::path::Path;
+    use std::sync::Mutex;
 
-    use thala_domain::agent::{HarnessCommandKind, HarnessKind, SkillSupport};
+    use thala_domain::agent::{
+        DiscoverySignalKind, HarnessCommandKind, HarnessKind, LoginState, SkillSupport,
+    };
 
     use crate::agents::{
-        harness_table_free_commands_valid, load_harness_command_table, load_harness_command_tables,
-        HarnessCommandTable,
+        adapter_for, harness_table_free_commands_valid, load_harness_command_table,
+        load_harness_command_tables, CommandOutcome, CommandRunPort, HarnessCommandTable,
     };
+
+    struct VersionRunner {
+        calls: Mutex<Vec<Vec<String>>>,
+    }
+
+    impl CommandRunPort for VersionRunner {
+        fn run(
+            &self,
+            program: &str,
+            argv: &[String],
+            env: &BTreeMap<String, String>,
+            timeout_secs: u64,
+        ) -> CommandOutcome {
+            assert_eq!(program, "THALA_COPILOT_BIN");
+            assert!(env.is_empty());
+            assert_eq!(timeout_secs, 10);
+            self.calls.lock().unwrap().push(argv.to_vec());
+            CommandOutcome {
+                exit_code: Some(0),
+                stdout: b"copilot fake 1.0.59\n".to_vec(),
+                stderr: Vec::new(),
+                not_found: false,
+            }
+        }
+    }
+
+    #[test]
+    fn s11_12_copilot_discovery_executes_only_declared_version_command() {
+        let table = shipped_table();
+        let directory = tempfile::tempdir().unwrap();
+        let modes = if cfg!(feature = "test-support") {
+            vec![false, true]
+        } else {
+            vec![false]
+        };
+        for fake_harness in modes {
+            let runner = VersionRunner {
+                calls: Mutex::new(Vec::new()),
+            };
+            let record = adapter_for(HarnessKind::Copilot, fake_harness, &table)
+                .unwrap()
+                .discover(&table, &runner, None, directory.path());
+            assert_eq!(
+                *runner.calls.lock().unwrap(),
+                vec![vec!["--version".to_owned()]]
+            );
+            assert_eq!(record.harness, HarnessKind::Copilot);
+            assert!(record.cli_present);
+            assert_eq!(record.version.as_deref(), Some("copilot fake 1.0.59"));
+            assert_eq!(record.login, LoginState::Unknown);
+            assert!(!record.quota_readable);
+            assert_eq!(
+                record.signals,
+                BTreeSet::from([DiscoverySignalKind::CliVersion])
+            );
+            assert!(!table.dispatch_enabled);
+        }
+    }
 
     fn shipped_table() -> HarnessCommandTable {
         load_harness_command_table(

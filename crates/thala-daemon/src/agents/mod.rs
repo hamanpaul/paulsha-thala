@@ -390,8 +390,7 @@ impl AgentPort for HarnessAdapter {
             HarnessKind::Claude => claude::discover(table, runner),
             HarnessKind::Agy => agy::discover(table, runner),
             HarnessKind::Pi => pi::discover(table, runner, api_profile, credential_home),
-            // M5 骨架（WP1）：copilot adapter 由 WP11 交付；在此之前回報未探索。
-            HarnessKind::Copilot => crate::discovery::empty_discovery(HarnessKind::Copilot),
+            HarnessKind::Copilot => copilot::discover(table, runner),
         }
     }
 

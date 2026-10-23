@@ -392,7 +392,7 @@ fn start_formal_pi_discovery(key: Option<&[u8]>, base_url: &str) -> PiDiscoveryF
 
     let profile = ApiProfileRecord {
         profile: "fixture".into(),
-        endpoint: ApiEndpointKind::LiteLlm,
+        endpoint: ApiEndpointKind::Anthropic,
         base_url: base_url.into(),
         models: vec!["fake-gpt".into()],
         key_file: "pi/key".into(),

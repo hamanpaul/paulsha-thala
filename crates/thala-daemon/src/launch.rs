@@ -1203,6 +1203,24 @@ fn launch_one_inner(
         }
     }
 
+    // §13.4 worktree 摘要掛點（WP8-4）：BeforeAgent 檢查點，wrapper 啟動之前。摘要失敗只記 stderr；
+    // harvest 端缺列即 fail-closed（§6.6 第 6 點）。
+    if let Some(worktree) = launch.worktree_path.as_deref() {
+        if let Err(error) = crate::worktree_digest::record_checkpoint(
+            connection,
+            &job.r#ref,
+            thala_domain::intervention::JobCheckpointKind::BeforeAgent,
+            Path::new(worktree),
+            Path::new(&config.paths.state_dir),
+            unix_now(),
+        ) {
+            eprintln!(
+                "[thala] before-agent worktree digest failed for {}@{}: {error}",
+                job.r#ref.job, job.r#ref.attempt
+            );
+        }
+    }
+
     let mut child = match process_tree.spawn_wrapper(
         &launch_path.to_string_lossy(),
         &config_path.to_string_lossy(),

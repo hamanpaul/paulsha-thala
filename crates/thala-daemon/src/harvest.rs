@@ -195,6 +195,23 @@ fn harvest_job(
     if !crate::uid_lease::collection_allowed(connection, config, &job.r#ref)? {
         return Ok(());
     }
+    // §13.4 agent 結束後檢查點（WP8-4）：程序樹已確認結束，且早於任何讀取 worktree 的 harvest 步驟。
+    // 寫入失敗只記 stderr：缺列由 BeforeHarvest 判定 fail-closed（§6.6 第 6 點）。
+    if let Some(worktree) = launch.worktree_path.as_deref() {
+        if let Err(error) = crate::worktree_digest::record_checkpoint(
+            connection,
+            &job.r#ref,
+            thala_domain::intervention::JobCheckpointKind::AgentExited,
+            Path::new(worktree),
+            Path::new(&config.paths.state_dir),
+            now,
+        ) {
+            eprintln!(
+                "[thala] agent-exited worktree digest failed for {}@{}: {error}",
+                job.r#ref.job, job.r#ref.attempt
+            );
+        }
+    }
     if terminal_malformed {
         terminal = None;
     }
@@ -324,6 +341,23 @@ fn harvest_job(
         && !crate::gates::git_effects_open(connection)?
     {
         return Ok(());
+    }
+    // §13.4 harvest 讀 worktree 前一刻（WP8-4）：BeforeHarvest 摘要與 WorktreeChanged 判定。
+    // store 寫入失敗（含自動介入列）回傳 Err，harvest 下一輪重試，不在未判定時放行讀取。
+    if let Some(worktree) = launch.worktree_path.as_deref() {
+        for verdict in crate::worktree_digest::before_harvest(
+            connection,
+            &job.r#ref,
+            &job.claim,
+            Path::new(worktree),
+            Path::new(&config.paths.state_dir),
+            now,
+        )? {
+            eprintln!(
+                "[thala] worktree verdict for {}@{}: {verdict:?}",
+                job.r#ref.job, job.r#ref.attempt
+            );
+        }
     }
     let (candidate, candidate_touched_paths) = builder_candidate_at_harvest(
         connection,

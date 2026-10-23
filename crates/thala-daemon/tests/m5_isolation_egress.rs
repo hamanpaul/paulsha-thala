@@ -457,3 +457,367 @@ fn m5_wp8_probe_rejects_malformed_input_with_exit2_and_empty_stdout() {
         assert!(run.stdout.is_empty(), "輸入 {bad:?} 不得有 stdout");
     }
 }
+
+// ---- WP8-4（§6.6 第 6 點、§13.4 worktree 摘要掛點）：F-WSD1 ----
+// 三個檢查點（BeforeAgent、AgentExited、BeforeHarvest）以真 git 暫存 repo 記錄；AgentExited 與
+// BeforeHarvest 不同或缺任一 → WorktreeChanged 並自動寫 BreakGlass(DirectWorkspace) 介入列。
+
+const WSD1_CLAIM: &str = "claim-1";
+
+fn wsd1_git(dir: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "-c",
+            "user.name=thala-test",
+            "-c",
+            "user.email=thala-test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .expect("git");
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .expect("utf8")
+        .trim()
+        .to_owned()
+}
+
+/// 建立真 git 暫存 repo（worktree）與已 seed 的 store（claim-1、job-1 attempt 1）。
+fn wsd1_setup(name: &str) -> (Scratch, PathBuf, PathBuf, rusqlite::Connection) {
+    let scratch = Scratch::new(name);
+    let worktree = scratch.dir("worktree");
+    // daemon 私有 state 目錄（worktree 暫存 index 的根）；不在 worktree 內。
+    let scratch_root = scratch.dir("state");
+    wsd1_git(&worktree, &["init", "--quiet"]);
+    fs::write(worktree.join("tracked.txt"), "base\n").expect("write");
+    wsd1_git(&worktree, &["add", "--all"]);
+    wsd1_git(&worktree, &["commit", "--quiet", "-m", "base"]);
+
+    let connection = thala_store::connection::open_in_memory().expect("store");
+    connection
+        .execute_batch(&format!(
+            "INSERT INTO specs(spec_id, version, content_json, content_digest, created_seq)
+               VALUES ('spec-1', 1, '{{}}', 'd-spec', 1);
+             INSERT INTO workflows(workflow_identity, kind, version, definition_json)
+               VALUES ('wf-1', 'classify_children', 1, '{{}}');
+             INSERT INTO claims(claim_id, root_claim_id, parent_claim_id, issue_ref, repo,
+                                target_branch, spec_id, spec_version, workflow_identity,
+                                authorization_version, created_seq)
+               VALUES ('{WSD1_CLAIM}', '{WSD1_CLAIM}', NULL, NULL, 'org/repo', 'main', 'spec-1', 1,
+                       'wf-1', 1, 2);
+             INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness,
+                                agent_model, shell, stage_contract_digest, input_manifest_digest,
+                                input_manifest_json, skill_list_digest, reservation_id,
+                                generation, state, is_current, terminal_collected, created_seq)
+               VALUES ('job-1', 1, '{WSD1_CLAIM}', 'stage-1', 'builder', 'codex', 'model-x', 'bash',
+                       'd-stage', 'd-manifest', '{{}}', 'd-skills', 'res-1', 0, 'launched', 1, 0, 3);"
+        ))
+        .expect("seed");
+    (scratch, worktree, scratch_root, connection)
+}
+
+fn wsd1_job() -> thala_domain::job::JobRef {
+    thala_domain::job::JobRef {
+        job: thala_domain::ids::JobId::from("job-1"),
+        attempt: 1,
+    }
+}
+
+fn wsd1_claim() -> thala_domain::ids::ClaimId {
+    thala_domain::ids::ClaimId::from(WSD1_CLAIM)
+}
+
+/// (kind, source, actions_json, claim_id, detection_key)
+type Wsd1InterventionRow = (String, String, String, Option<String>, Option<String>);
+
+fn wsd1_interventions(connection: &rusqlite::Connection) -> Vec<Wsd1InterventionRow> {
+    let mut statement = connection
+        .prepare("SELECT kind, source, actions_json, claim_id, detection_key FROM interventions ORDER BY intervention_id")
+        .expect("prepare");
+    statement
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })
+        .expect("query")
+        .map(|row| row.expect("row"))
+        .collect()
+}
+
+#[test]
+fn m5_wsd1_worktree_changed_between_agent_exit_and_harvest_detected() {
+    use thala_domain::intervention::{JobCheckpointKind, WitnessVerdict};
+
+    let (_scratch, worktree, scratch_root, connection) = wsd1_setup("wsd1-changed");
+    let job = wsd1_job();
+    let claim = wsd1_claim();
+
+    thala_daemon::worktree_digest::record_checkpoint(
+        &connection,
+        &job,
+        JobCheckpointKind::BeforeAgent,
+        &worktree,
+        &scratch_root,
+        100,
+    )
+    .expect("before-agent digest");
+    thala_daemon::worktree_digest::record_checkpoint(
+        &connection,
+        &job,
+        JobCheckpointKind::AgentExited,
+        &worktree,
+        &scratch_root,
+        200,
+    )
+    .expect("agent-exited digest");
+    // agent 結束後、harvest 讀取前：root 視角在 worktree 新增一檔（X3 workspace 面）。
+    fs::write(worktree.join("injected.txt"), "tampered\n").expect("tamper");
+
+    let expected = vec![WitnessVerdict::WorktreeChanged {
+        job: job.clone(),
+        from: JobCheckpointKind::AgentExited,
+        to: JobCheckpointKind::BeforeHarvest,
+    }];
+    let verdicts = thala_daemon::worktree_digest::before_harvest(
+        &connection,
+        &job,
+        &claim,
+        &worktree,
+        &scratch_root,
+        300,
+    )
+    .expect("before-harvest");
+    assert_eq!(
+        verdicts, expected,
+        "AgentExited 與 BeforeHarvest 不同 → WorktreeChanged"
+    );
+
+    let digests = thala_store::facts::load_worktree_digests(&connection, Some(&job)).expect("load");
+    assert_eq!(digests.len(), 3, "三個檢查點各寫一列");
+    let checkpoints: Vec<_> = digests.iter().map(|row| row.checkpoint).collect();
+    assert_eq!(
+        checkpoints,
+        vec![
+            JobCheckpointKind::BeforeAgent,
+            JobCheckpointKind::AgentExited,
+            JobCheckpointKind::BeforeHarvest
+        ]
+    );
+
+    let rows = wsd1_interventions(&connection);
+    assert_eq!(rows.len(), 1, "自動寫一列 BreakGlass(DirectWorkspace)");
+    assert_eq!(rows[0].0, "break_glass");
+    assert_eq!(rows[0].1, "detected_by_witness");
+    assert_eq!(rows[0].2, r#"["direct_workspace"]"#);
+    assert_eq!(rows[0].3.as_deref(), Some(WSD1_CLAIM));
+    assert_eq!(rows[0].4.as_deref(), Some("worktree:job-1:1"));
+
+    // 同一偵測重掃（detection_key 相同）不重寫列。
+    let again = thala_daemon::worktree_digest::before_harvest(
+        &connection,
+        &job,
+        &claim,
+        &worktree,
+        &scratch_root,
+        400,
+    )
+    .expect("rescan");
+    assert_eq!(again, expected);
+    assert_eq!(
+        wsd1_interventions(&connection).len(),
+        1,
+        "detection_key 去重"
+    );
+}
+
+#[test]
+fn m5_wsd1_missing_before_harvest_row_is_worktree_changed() {
+    use thala_domain::intervention::{JobCheckpointKind, WitnessVerdict};
+
+    let (_scratch, worktree, scratch_root, connection) = wsd1_setup("wsd1-missing");
+    let job = wsd1_job();
+    let claim = wsd1_claim();
+
+    thala_daemon::worktree_digest::record_checkpoint(
+        &connection,
+        &job,
+        JobCheckpointKind::AgentExited,
+        &worktree,
+        &scratch_root,
+        200,
+    )
+    .expect("agent-exited digest");
+    // worktree 已不存在：BeforeHarvest 無法取得摘要 → 缺列，fail-closed。
+    fs::remove_dir_all(&worktree).expect("remove worktree");
+
+    let verdicts = thala_daemon::worktree_digest::before_harvest(
+        &connection,
+        &job,
+        &claim,
+        &worktree,
+        &scratch_root,
+        300,
+    )
+    .expect("before-harvest");
+    assert_eq!(
+        verdicts,
+        vec![WitnessVerdict::WorktreeChanged {
+            job: job.clone(),
+            from: JobCheckpointKind::AgentExited,
+            to: JobCheckpointKind::BeforeHarvest,
+        }],
+        "缺 BeforeHarvest 列 → 同判"
+    );
+    assert_eq!(wsd1_interventions(&connection).len(), 1);
+}
+
+#[test]
+fn m5_wsd1_identical_digests_yield_no_verdict_and_leave_job_index_untouched() {
+    use thala_domain::intervention::JobCheckpointKind;
+
+    let (_scratch, worktree, scratch_root, connection) = wsd1_setup("wsd1-identical");
+    let job = wsd1_job();
+    let claim = wsd1_claim();
+    fs::write(worktree.join("pending.txt"), "untracked\n").expect("write");
+
+    let status_before = wsd1_git(&worktree, &["status", "--porcelain"]);
+    let index_before = wsd1_git(&worktree, &["ls-files", "--stage"]);
+
+    thala_daemon::worktree_digest::record_checkpoint(
+        &connection,
+        &job,
+        JobCheckpointKind::AgentExited,
+        &worktree,
+        &scratch_root,
+        200,
+    )
+    .expect("agent-exited digest");
+    let verdicts = thala_daemon::worktree_digest::before_harvest(
+        &connection,
+        &job,
+        &claim,
+        &worktree,
+        &scratch_root,
+        300,
+    )
+    .expect("before-harvest");
+    assert!(verdicts.is_empty(), "兩列相同 → 無 verdict");
+    assert!(wsd1_interventions(&connection).is_empty());
+
+    // 摘要使用暫存 index，不動 job 自己的 index（未暫存的未追蹤檔仍是未追蹤）。
+    assert_eq!(
+        wsd1_git(&worktree, &["status", "--porcelain"]),
+        status_before
+    );
+    assert_eq!(wsd1_git(&worktree, &["ls-files", "--stage"]), index_before);
+    // 暫存 index 目錄用後即刪，不留殘留。
+    assert_eq!(fs::read_dir(&scratch_root).expect("state dir").count(), 0);
+}
+
+#[test]
+fn m5_wsd1_agent_period_changes_are_not_judged() {
+    use thala_domain::intervention::JobCheckpointKind;
+
+    let (_scratch, worktree, scratch_root, connection) = wsd1_setup("wsd1-agent-period");
+    let job = wsd1_job();
+    let claim = wsd1_claim();
+
+    thala_daemon::worktree_digest::record_checkpoint(
+        &connection,
+        &job,
+        JobCheckpointKind::BeforeAgent,
+        &worktree,
+        &scratch_root,
+        100,
+    )
+    .expect("before-agent digest");
+    // BeforeAgent → AgentExited 之間是 agent 的正常工作，不判定。
+    fs::write(worktree.join("tracked.txt"), "agent edit\n").expect("agent edit");
+    fs::write(worktree.join("new.txt"), "agent file\n").expect("agent file");
+    thala_daemon::worktree_digest::record_checkpoint(
+        &connection,
+        &job,
+        JobCheckpointKind::AgentExited,
+        &worktree,
+        &scratch_root,
+        200,
+    )
+    .expect("agent-exited digest");
+
+    let verdicts = thala_daemon::worktree_digest::before_harvest(
+        &connection,
+        &job,
+        &claim,
+        &worktree,
+        &scratch_root,
+        300,
+    )
+    .expect("before-harvest");
+    assert!(verdicts.is_empty(), "agent 期間的改變不判定");
+    assert!(wsd1_interventions(&connection).is_empty());
+}
+
+#[test]
+fn m5_wsd1_change_between_harvest_reads_is_detected_on_retry() {
+    use thala_domain::intervention::{JobCheckpointKind, WitnessVerdict};
+
+    let (_scratch, worktree, scratch_root, connection) = wsd1_setup("wsd1-retry");
+    let job = wsd1_job();
+    let claim = wsd1_claim();
+
+    thala_daemon::worktree_digest::record_checkpoint(
+        &connection,
+        &job,
+        JobCheckpointKind::AgentExited,
+        &worktree,
+        &scratch_root,
+        200,
+    )
+    .expect("agent-exited digest");
+    // 第一次 harvest 嘗試：BeforeHarvest 首次記錄，無變動。
+    let first = thala_daemon::worktree_digest::before_harvest(
+        &connection,
+        &job,
+        &claim,
+        &worktree,
+        &scratch_root,
+        300,
+    )
+    .expect("first attempt");
+    assert!(first.is_empty());
+    // harvest 交易失敗後重試前，worktree 被改：BeforeHarvest 列不可覆寫，改與既有列比對。
+    fs::write(worktree.join("late.txt"), "late\n").expect("late tamper");
+    let retry = thala_daemon::worktree_digest::before_harvest(
+        &connection,
+        &job,
+        &claim,
+        &worktree,
+        &scratch_root,
+        400,
+    )
+    .expect("retry attempt");
+    assert_eq!(
+        retry,
+        vec![WitnessVerdict::WorktreeChanged {
+            job,
+            from: JobCheckpointKind::AgentExited,
+            to: JobCheckpointKind::BeforeHarvest,
+        }]
+    );
+    assert_eq!(wsd1_interventions(&connection).len(), 1);
+}

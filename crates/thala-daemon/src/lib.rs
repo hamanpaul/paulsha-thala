@@ -39,4 +39,5 @@ pub mod trial_sampler;
 pub mod uid_lease;
 pub mod volume;
 pub mod worktree;
+pub mod worktree_digest;
 pub mod wrapper;

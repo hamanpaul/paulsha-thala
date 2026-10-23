@@ -320,6 +320,7 @@ pub fn stub_core_harvest(
             seq: Seq(0),
         }),
         quota: None,
+        quality: None,
     };
     thala_store::write::harvest_job_result(connection, &record, 1_800_000_000)
         .map_err(|error| io::Error::other(error.to_string()))

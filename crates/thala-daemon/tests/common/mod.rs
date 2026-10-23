@@ -1454,6 +1454,7 @@ pub(super) fn daemon_config(
         uid_pools: BTreeMap::new(),
         api_profiles: Vec::new(),
         concurrency_limits: None,
+        quality_prompt_revision: "test".to_owned(),
     })
 }
 

@@ -456,6 +456,7 @@ fn harvest_ship_gate(
     evidence.freshness = None;
     evidence.accepted = true;
     let record = thala_store::write::HarvestRecord {
+        quality: None,
         job: job.r#ref.clone(),
         result: thala_domain::job::JobResult {
             binding: thala_domain::job::JobResultBinding {
@@ -1319,6 +1320,7 @@ fn harvest_job(
         .find(|entry| entry.reservation == job.reservation && entry.kind == LedgerKind::Reserve)
         .expect("job reservation");
     let record = thala_store::write::HarvestRecord {
+        quality: None,
         job: job.r#ref.clone(),
         result: thala_domain::job::JobResult {
             binding: thala_domain::job::JobResultBinding {

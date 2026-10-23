@@ -594,6 +594,7 @@ fn launched_harvest(conn: &Connection, record: &DispatchRecord, budget: &Budget)
     launch_job(conn, &record.job.r#ref, &envelope, 12).unwrap();
     let job = record.job.r#ref.clone();
     HarvestRecord {
+        quality: None,
         job: job.clone(),
         result: JobResult {
             binding: JobResultBinding {

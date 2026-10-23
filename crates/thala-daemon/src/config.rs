@@ -185,6 +185,10 @@ pub struct DaemonConfig {
     // M5 additive（§4.12）。缺欄＝None；壞值只停用此欄，不讓 daemon 啟動失敗（見 `tolerant_concurrency_limits`）。
     #[serde(default, deserialize_with = "tolerant_concurrency_limits")]
     pub concurrency_limits: Option<ConcurrencyLimitRecord>,
+    // M5 first-review quality（§10.4）：build_prompt 的 quality 指示版本。Stage 不變，
+    // 此值只寫進 review_quality.prompt_revision，不改 stage_contract_digest（F-RQ3）。
+    #[serde(default = "default_quality_prompt_revision")]
+    pub quality_prompt_revision: String,
 }
 
 /// §4.12：解析 `concurrency_limits`。型別不合、未知欄位、非物件，或任一上限為 0（與 `validate()` 對
@@ -247,6 +251,9 @@ fn default_quota_reservation_pct() -> BTreeMap<Persona, u8> {
 }
 fn default_weekly_quota_ttl_secs() -> u64 {
     21_600
+}
+fn default_quality_prompt_revision() -> String {
+    "m5-quality-1".to_owned()
 }
 fn default_release_health_secs() -> u64 {
     120
@@ -757,5 +764,59 @@ mod tests {
             strip_verbatim_prefix(r"C:\tools\codex.exe"),
             r"C:\tools\codex.exe"
         );
+    }
+
+    // 最小 DaemonConfig JSON（欄位與 db.rs 既有 fixture 同形）；只做反序列化，不碰磁碟。
+    fn minimal_daemon_config_value() -> serde_json::Value {
+        serde_json::json!({
+            "paths": {
+                "state_dir": "state",
+                "state_db": "state/state.db",
+                "runtime_root": "runtime",
+                "worktree_root": "worktrees",
+                "isolation_root": "isolation",
+                "job_home_root": "homes",
+                "skill_mount_root": "skill-mounts",
+                "skills_root": "skills",
+                "skill_cache_root": "skill-cache",
+                "credential_source_home": "credentials",
+                "monitor_endpoint": "monitor"
+            },
+            "repo_dir": "repo",
+            "harness_tables": [],
+            "persona_uids": {},
+            "core_uid": [23004, 23004],
+            "same_uid_execution_enabled": false,
+            "discovery_concurrency": 1,
+            "launch_quota_max_age_secs": 3600,
+            "job_timeout_secs": {},
+            "gate_timeout_secs": 1,
+            "straggler_grace_secs": 1,
+            "kill_grace_secs": 1,
+            "retention_secs": 1,
+            "tick_interval_ms": 10,
+            "worktree_capacity": 1,
+            "job_git_identity": ["Test", "test@example.invalid"],
+            "powershell_bin": "pwsh",
+            "inherited_env": {},
+            "toolchain_executables": {},
+            "deployment": "local"
+        })
+    }
+
+    #[test]
+    fn quality_prompt_revision_defaults_to_m5_quality_1_when_key_omitted() {
+        let value = minimal_daemon_config_value();
+        assert!(value.get("quality_prompt_revision").is_none());
+        let config: DaemonConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(config.quality_prompt_revision, "m5-quality-1");
+    }
+
+    #[test]
+    fn quality_prompt_revision_uses_configured_value_when_key_present() {
+        let mut value = minimal_daemon_config_value();
+        value["quality_prompt_revision"] = serde_json::json!("rev-custom");
+        let config: DaemonConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(config.quality_prompt_revision, "rev-custom");
     }
 }

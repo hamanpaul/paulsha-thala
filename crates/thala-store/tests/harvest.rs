@@ -106,6 +106,7 @@ fn launched_job_with_build(
             settle: Some(settle),
             release: Some(release),
             quota: None,
+            quality: None,
         },
     )
 }
@@ -255,6 +256,7 @@ fn launched_reviewer_with_candidate(
         settle: Some(settle),
         release: Some(release),
         quota: None,
+        quality: None,
     };
     (connection, facts, record, candidate)
 }
@@ -1218,4 +1220,152 @@ fn harvest_after_cancel_keeps_candidate_history_only_and_admission_refusal_does_
         )
         .unwrap();
     assert_eq!(stored, (None, 0, "terminal".into(), 1));
+}
+
+// ---- WP13（m5-review-quality，§10.4 第 3 點）：harvest 交易內寫 review_quality ----
+
+/// 以 reviewer 任務組出與 evidence 綁定的 quality 列（stage 取計畫中的 reviewer stage）。
+fn wp13_quality(facts: &thala_domain::facts::ClaimFacts, record: &HarvestRecord) -> HarvestQuality {
+    use thala_domain::evidence::{QualityCaptureKind, QualityDimensionKind as D};
+    let stage = facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .stages
+        .iter()
+        .find(|stage| stage.persona == thala_domain::persona::Persona::Reviewer)
+        .unwrap()
+        .id
+        .clone();
+    let evidence = record.evidence.as_ref().unwrap().id.clone();
+    thala_domain::evidence::ReviewQualityRecord {
+        evidence,
+        claim: facts.claim.id.clone(),
+        stage,
+        reviewer: record.result.binding.resolved_agent_model.clone(),
+        builder: Some(thala_domain::authorization::AgentModel {
+            harness: "claude".into(),
+            model: "haiku".into(),
+        }),
+        capture: QualityCaptureKind::Reported {
+            scores: BTreeMap::from([
+                (D::Correctness, 4),
+                (D::Maintainability, 3),
+                (D::ScopeDiscipline, 5),
+                (D::TestChangeQuality, 2),
+            ]),
+        },
+        prompt_revision: "wp13-test".into(),
+        recorded_seq: Seq(0),
+    }
+}
+
+type HarvestQuality = thala_domain::evidence::ReviewQualityRecord;
+
+fn wp13_count(connection: &thala_store::connection::Connection, sql: &str) -> i64 {
+    connection.query_row(sql, [], |row| row.get(0)).unwrap()
+}
+
+#[test]
+fn wp13_harvest_writes_evidence_and_review_quality_in_one_transaction() {
+    let (connection, facts, mut record, _) = launched_reviewer_with_candidate(true);
+    record.quality = Some(wp13_quality(&facts, &record));
+    assert!(matches!(
+        harvest_job_result(&connection, &record, 20).unwrap(),
+        HarvestOutcome::Collected(_)
+    ));
+    assert_eq!(wp13_count(&connection, "SELECT count(*) FROM evidence"), 1);
+    let rows = thala_store::facts::load_review_quality(&connection).unwrap();
+    assert_eq!(rows.len(), 1, "恰一列 review_quality");
+    assert_eq!(rows[0].evidence, record.evidence.as_ref().unwrap().id);
+    assert_eq!(rows[0].claim, facts.claim.id);
+    assert_eq!(rows[0].reviewer, record.result.binding.resolved_agent_model);
+    assert_eq!(rows[0].builder, record.quality.as_ref().unwrap().builder);
+    assert_eq!(rows[0].capture, record.quality.as_ref().unwrap().capture);
+    assert_eq!(rows[0].prompt_revision, "wp13-test");
+    // 重放（AlreadyCollected）不得再寫 quality 列（F-RQ5）。
+    assert_eq!(
+        harvest_job_result(&connection, &record, 21).unwrap(),
+        HarvestOutcome::AlreadyCollected
+    );
+    assert_eq!(
+        wp13_count(&connection, "SELECT count(*) FROM review_quality"),
+        1
+    );
+}
+
+#[test]
+fn wp13_harvest_without_quality_writes_no_review_quality_row() {
+    let (connection, _facts, record, _) = launched_reviewer_with_candidate(true);
+    assert!(record.quality.is_none());
+    assert!(matches!(
+        harvest_job_result(&connection, &record, 20).unwrap(),
+        HarvestOutcome::Collected(_)
+    ));
+    assert_eq!(wp13_count(&connection, "SELECT count(*) FROM evidence"), 1);
+    assert_eq!(
+        wp13_count(&connection, "SELECT count(*) FROM review_quality"),
+        0
+    );
+}
+
+#[test]
+fn wp13_review_quality_insert_failure_rolls_back_evidence_and_collection() {
+    let (connection, facts, mut record, _) = launched_reviewer_with_candidate(true);
+    record.quality = Some(wp13_quality(&facts, &record));
+    connection
+        .execute_batch(
+            "CREATE TRIGGER wp13_fail_review_quality BEFORE INSERT ON review_quality
+             BEGIN SELECT RAISE(ABORT, 'wp13 injected quality failure'); END;",
+        )
+        .unwrap();
+    assert!(harvest_job_result(&connection, &record, 20).is_err());
+    assert_eq!(wp13_count(&connection, "SELECT count(*) FROM evidence"), 0);
+    assert_eq!(
+        wp13_count(&connection, "SELECT count(*) FROM job_results"),
+        0
+    );
+    assert_eq!(
+        wp13_count(
+            &connection,
+            "SELECT count(*) FROM jobs WHERE terminal_collected = 1"
+        ),
+        0
+    );
+    assert_eq!(
+        wp13_count(&connection, "SELECT count(*) FROM review_quality"),
+        0
+    );
+}
+
+#[test]
+fn wp13_quality_must_bind_the_same_reviewer_evidence_or_nothing_is_written() {
+    // 反例一：有 quality、無 evidence。
+    let (connection, facts, mut record, _) = launched_reviewer_with_candidate(true);
+    record.quality = Some(wp13_quality(&facts, &record));
+    record.evidence = None;
+    assert!(harvest_job_result(&connection, &record, 20).is_err());
+    assert_eq!(
+        wp13_count(&connection, "SELECT count(*) FROM job_results"),
+        0
+    );
+    assert_eq!(
+        wp13_count(
+            &connection,
+            "SELECT count(*) FROM jobs WHERE terminal_collected = 1"
+        ),
+        0
+    );
+
+    // 反例二：quality 綁的 evidence id 與本次 evidence 不同。
+    let (connection, facts, mut record, _) = launched_reviewer_with_candidate(true);
+    let mut quality = wp13_quality(&facts, &record);
+    quality.evidence = thala_domain::ids::EvidenceId::from("someone-else");
+    record.quality = Some(quality);
+    assert!(harvest_job_result(&connection, &record, 20).is_err());
+    assert_eq!(wp13_count(&connection, "SELECT count(*) FROM evidence"), 0);
+    assert_eq!(
+        wp13_count(&connection, "SELECT count(*) FROM job_results"),
+        0
+    );
 }

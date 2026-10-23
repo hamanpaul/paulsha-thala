@@ -680,6 +680,8 @@ pub fn confirm_witness_baseline(
 ) -> Result<InterventionRecord, StoreError> {
     immediate(connection, |tx| {
         let inserted = insert_intervention_tx(tx, record, None)?;
+        // 下方把每表 expected_rows 重設為實際筆數（已含上一行插入），丟棄本交易暫存差額以免 commit 時重複 +1（F-WIT4）。
+        super::discard_pending_witness_deltas(tx);
         for witness in m5_facts::load_state_witness(tx)? {
             let table = witness.table.as_str();
             if !table

@@ -294,6 +294,7 @@ fn c6_missing_cli_marks_doctor_other_harness_continues() {
         .saturating_sub(60);
     let codex_missing = DiscoveryRecord {
         harness: HarnessKind::Codex,
+        unavailable_reason: None,
         cli_present: false,
         version: None,
         available_models: Vec::new(),
@@ -306,6 +307,7 @@ fn c6_missing_cli_marks_doctor_other_harness_continues() {
     };
     let claude_available = DiscoveryRecord {
         harness: HarnessKind::Claude,
+        unavailable_reason: None,
         cli_present: true,
         version: Some("fake-claude".into()),
         available_models: vec!["claude-haiku-5-5".into()],
@@ -868,6 +870,7 @@ fn c6_local_gate_completes_when_all_subscriptions_unavailable() {
         .into_iter()
         .map(|harness| DiscoveryRecord {
             harness,
+            unavailable_reason: None,
             cli_present: false,
             version: None,
             available_models: Vec::new(),

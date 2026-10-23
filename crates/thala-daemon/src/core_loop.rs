@@ -4795,6 +4795,7 @@ mod tests {
                 available: vec![ready.agent_model.clone()],
                 discovered: vec![DiscoveryRecord {
                     harness: HarnessKind::Pi,
+                    unavailable_reason: None,
                     cli_present: true,
                     version: Some("fixture".into()),
                     available_models: vec![ready.agent_model.model.clone()],
@@ -7236,6 +7237,7 @@ mod tests {
             .into_iter()
             .map(|(harness, model, login)| DiscoveryRecord {
                 harness,
+                unavailable_reason: None,
                 cli_present: true,
                 version: Some("fixture".into()),
                 available_models: vec![model.model],
@@ -7322,6 +7324,7 @@ mod tests {
                 .into_iter()
                 .map(|(harness, model)| DiscoveryRecord {
                     harness,
+                    unavailable_reason: None,
                     cli_present: !(failed && harness == HarnessKind::Pi && case == "missing_cli"),
                     version: Some("fixture".into()),
                     available_models: vec![model.model],

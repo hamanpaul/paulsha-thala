@@ -26,7 +26,7 @@ pub(crate) struct TrialArgs {
 
 #[derive(Debug, clap::Subcommand)]
 enum TrialCommand {
-    #[command(about = "試跑就緒檢查（尚未實作）")]
+    #[command(about = "試跑就緒檢查")]
     Preflight {
         #[arg(long, value_parser = ["json"], help = "輸出格式（僅 json）")]
         format: Option<String>,
@@ -242,8 +242,8 @@ pub(crate) fn run(
     }
 }
 
-fn preflight(_config: &DaemonConfig, _format: Option<&str>) -> Result<String, CliError> {
-    Err(not_implemented())
+fn preflight(config: &DaemonConfig, format: Option<&str>) -> Result<String, CliError> {
+    super::trial_preflight::run(config, format)
 }
 
 fn freeze_install(

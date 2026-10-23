@@ -6,8 +6,9 @@ mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use serde_json::{json, Value};
 use thala_daemon::config::DaemonConfig;
@@ -46,10 +47,8 @@ fn run_lane(runtime: &common::TestRuntime, config: &DaemonConfig, args: &[&str])
     common::cli::run(runtime, config, &full).expect("run thala trial lane")
 }
 
-/// 仍為 stub（回「尚未實作」、退出 2）的葉命令。`thala trial lane` 已由 WP4-4 實作、`thala trial issue` 已由 WP4-5 實作，故不在此列。
+/// 仍為 stub（回「尚未實作」、退出 2）的葉命令。已實作的 preflight、lane、issue 不在此列。
 const UNIMPLEMENTED_COMMANDS: &[&[&str]] = &[
-    &["preflight"],
-    &["preflight", "--format", "json"],
     &["freeze", "status"],
     &["freeze", "supersede", "--reason", "r"],
     &["envelope", "status"],
@@ -1742,4 +1741,213 @@ fn m5_iss6_skip_requires_reason_kind_evidence_and_signoff() {
         insert(607, Some("duplicate"), Some("#7"), Some("  ")).is_err(),
         "簽註只有空白應被拒"
     );
+}
+
+// WP4-6：真 CLI 的 stdin／stdout／退出碼；全項成功的半邊待 WP4-7～9。
+fn run_preflight(site: &Site, input: &str, json_format: bool) -> Output {
+    let config_path = common::cli::write_config(&site.runtime, &site.config).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_thala"));
+    command
+        .arg("--config")
+        .arg(config_path)
+        .args(["trial", "preflight"])
+        .env_clear()
+        .envs(&site.config.inherited_env)
+        .env("HOME", &site.config.paths.credential_source_home)
+        .env("USERPROFILE", &site.config.paths.credential_source_home)
+        .current_dir(site.runtime.root.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if json_format {
+        command.args(["--format", "json"]);
+    }
+    let mut child = command.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+fn preflight_host(site: &Site) -> Value {
+    json!({
+        "source_tree": site.tree,
+        "build_id": site.rc_build,
+        "disk_available_bytes": 120_u64 * 1024 * 1024 * 1024,
+        "disk_guard_scheduled": true,
+        "loadavg": "0.25 0.50 0.75 1/100 123",
+        "other_long_running_containers": 2,
+        "flaky_prerequisite_merged": true,
+        "open_cohort_issues": (1..=12).map(|n| json!({"repo": "hamanpaul/paulsha-thala", "issue": n.to_string()})).collect::<Vec<_>>(),
+        "issue_registry": registry_of(&site.base, &(1..=12).collect::<Vec<_>>()),
+        "clock_skew_secs": -2.0,
+        "judgment": true
+    })
+}
+
+fn preflight_check(view: &Value, kind: &str) -> (String, String) {
+    let row = view["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row[0] == kind)
+        .unwrap();
+    (
+        row[1].as_str().unwrap().into(),
+        row[2].as_str().unwrap().into(),
+    )
+}
+
+#[test]
+fn m5_pre1_readiness_all_pass_ready_true() {
+    use thala_domain::trial::{evaluate_readiness, ReadinessOutcomeKind, ReadinessView};
+    let site = Site::new(true);
+    let host = preflight_host(&site);
+    let output = run_preflight(&site, &host.to_string(), true);
+    assert_eq!(output.status.code(), Some(3), "{:?}", output);
+    let view: Value = serde_json::from_slice(&output.stdout).expect("ReadinessView JSON");
+    assert_eq!(view["ready"], false);
+    assert_eq!(view["checks"].as_array().unwrap().len(), 18);
+    for kind in [
+        "schema_version",
+        "disk",
+        "flaky_prerequisite",
+        "issue_supply",
+        "clock_skew",
+        "judgment_provider",
+    ] {
+        assert_eq!(preflight_check(&view, kind).0, "pass", "{kind}: {view}");
+    }
+    assert_eq!(preflight_check(&view, "rc_build_id").0, "note");
+    assert_eq!(preflight_check(&view, "load").0, "note");
+    // 僅測試端替 WP4-7～9 的十項注入 Pass；正式 CLI 無 override 通道。
+    let mut checks = serde_json::from_value::<ReadinessView>(view)
+        .unwrap()
+        .checks;
+    for (_, outcome, detail) in &mut checks {
+        if detail == "尚未實作" {
+            *outcome = ReadinessOutcomeKind::Pass;
+        }
+    }
+    assert!(evaluate_readiness(checks.clone()).ready);
+    for index in 0..18 {
+        let mut failed = checks.clone();
+        failed[index].1 = ReadinessOutcomeKind::Fail;
+        assert!(!evaluate_readiness(failed).ready, "第 {index} 項 Fail");
+        let mut missing = checks.clone();
+        missing.remove(index);
+        assert!(!evaluate_readiness(missing).ready, "缺第 {index} 項");
+    }
+    let text = run_preflight(&site, &host.to_string(), false);
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.starts_with("FAILED\n"), "{text}");
+    assert!(text.contains("PASS disk "), "{text}");
+    assert!(text.contains("NOTE load "), "{text}");
+}
+
+#[test]
+fn m5_pre4_preflight_output_contains_no_credential_material() {
+    let site = Site::new(true);
+    let secrets = [
+        format!("sk-{}", "fake".repeat(10)),
+        format!("ghp_{}", "fake".repeat(10)),
+        format!("github_pat_{}", "fake".repeat(10)),
+        "-----BEGIN FAKE KEY-----".into(),
+        "a1b2c3d4".repeat(4),
+        "AbCdEf09+/".repeat(4),
+        format!("sample\n{}", "a".repeat(31)),
+    ];
+    for secret in secrets {
+        let mut host = preflight_host(&site);
+        host["loadavg"] = json!(secret);
+        for json_format in [false, true] {
+            let output = run_preflight(&site, &host.to_string(), json_format);
+            assert_eq!(output.status.code(), Some(3));
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(!stdout.contains(&secret) && !stderr.contains(&secret));
+            assert!(stdout.contains("[REDACTED]"), "{stdout}");
+            if json_format {
+                let view: Value = serde_json::from_str(&stdout).unwrap();
+                assert_eq!(view["ready"], false);
+                assert_eq!(preflight_check(&view, "load").0, "fail");
+                assert_eq!(preflight_check(&view, "load").1, "[REDACTED]");
+            }
+        }
+    }
+}
+
+#[test]
+fn m5_pre1_empty_unknown_and_invalid_host_facts_fail_closed() {
+    let site = Site::new(true);
+    for input in ["", " \n", "{}"] {
+        let output = run_preflight(&site, input, true);
+        assert_eq!(output.status.code(), Some(3));
+        let view: Value = serde_json::from_slice(&output.stdout).unwrap();
+        for kind in [
+            "rc_build_id",
+            "disk",
+            "load",
+            "flaky_prerequisite",
+            "issue_supply",
+            "clock_skew",
+            "judgment_provider",
+        ] {
+            let (outcome, detail) = preflight_check(&view, kind);
+            assert_eq!(outcome, "fail");
+            assert!(detail.contains("缺少"), "{kind}: {detail}");
+        }
+    }
+    for input in ["{", "null", r#"{"override":true}"#, r#"{"judgment":"yes"}"#] {
+        let output = run_preflight(&site, input, true);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+    }
+}
+
+#[test]
+fn m5_pre1_host_failures_and_frozen_rc_are_checked() {
+    let site = Site::new(true);
+    let bundle = FreezeBundle::valid(&site);
+    let (installed, rows) = attempt(&site, &bundle);
+    assert!(installed.status.success(), "{:?}", installed);
+    assert_eq!(rows, 1);
+    let host = preflight_host(&site);
+    let output = run_preflight(&site, &host.to_string(), true);
+    let view: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(preflight_check(&view, "rc_build_id").0, "pass");
+    let cases = [
+        (
+            "disk_available_bytes",
+            json!(120_u64 * 1024 * 1024 * 1024 - 1),
+            "disk",
+        ),
+        ("disk_guard_scheduled", json!(false), "disk"),
+        (
+            "flaky_prerequisite_merged",
+            json!(false),
+            "flaky_prerequisite",
+        ),
+        ("clock_skew_secs", json!(2.001), "clock_skew"),
+        ("judgment", json!(false), "judgment_provider"),
+        ("source_tree", json!("different"), "rc_build_id"),
+        (
+            "build_id",
+            json!(BuildId(Digest::of(&"other"))),
+            "rc_build_id",
+        ),
+        ("open_cohort_issues", json!([]), "issue_supply"),
+        ("issue_registry", json!([]), "issue_supply"),
+    ];
+    for (field, value, kind) in cases {
+        let mut invalid = host.clone();
+        invalid[field] = value;
+        let output = run_preflight(&site, &invalid.to_string(), true);
+        assert_eq!(output.status.code(), Some(3));
+        let view: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(preflight_check(&view, kind).0, "fail", "{field}: {view}");
+    }
 }

@@ -2027,6 +2027,7 @@ mod launch_recheck_tests {
     fn discovery(harness: HarnessKind, models: &[&str], login: LoginState) -> DiscoveryRecord {
         DiscoveryRecord {
             harness,
+            unavailable_reason: None,
             cli_present: true,
             version: Some("test".into()),
             available_models: models.iter().map(|model| (*model).into()).collect(),

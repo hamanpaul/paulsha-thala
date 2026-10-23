@@ -703,6 +703,7 @@ fn build_ready_launch_fixture_with(
     );
     let discovery = DiscoveryRecord {
         harness: HarnessKind::Codex,
+        unavailable_reason: None,
         cli_present: true,
         version: Some("fake-codex".into()),
         available_models: vec![model],

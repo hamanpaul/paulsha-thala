@@ -2908,6 +2908,7 @@ mod tests {
                 available: vec![model.clone()],
                 discovered: vec![thala_domain::agent::DiscoveryRecord {
                     harness: HarnessKind::Codex,
+                    unavailable_reason: None,
                     cli_present: true,
                     version: Some("test".into()),
                     available_models: vec![model.model.clone()],

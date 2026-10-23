@@ -521,6 +521,7 @@ impl AgentPort for FakeAgentAdapter {
         }
         DiscoveryRecord {
             harness: table.harness,
+            unavailable_reason: None,
             cli_present,
             version,
             available_models: table.models.clone(),

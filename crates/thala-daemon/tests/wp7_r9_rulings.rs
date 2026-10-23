@@ -49,6 +49,7 @@ fn builder_fixture(claim: &str, job_id: &str) -> Fixture {
         .clone();
     let discovery = DiscoveryRecord {
         harness: HarnessKind::Codex,
+        unavailable_reason: None,
         cli_present: true,
         version: Some("fake-codex".into()),
         available_models: vec![model],

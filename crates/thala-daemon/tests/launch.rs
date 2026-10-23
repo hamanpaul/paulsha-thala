@@ -674,6 +674,7 @@ fn s11_7_linux_launch_runs_fake_harness_with_prompt_stdin_and_absolute_argv_zero
         .as_secs();
     let discovery = DiscoveryRecord {
         harness: HarnessKind::Codex,
+        unavailable_reason: None,
         cli_present: true,
         version: Some("fake-codex".into()),
         available_models: vec![model],
@@ -841,6 +842,7 @@ fn assert_prompt_file_matches_launch_record(usage_reporting: bool) {
         .as_secs();
     let discovery = DiscoveryRecord {
         harness: HarnessKind::Codex,
+        unavailable_reason: None,
         cli_present: true,
         version: Some("fake-codex".into()),
         available_models: vec![model],
@@ -980,6 +982,7 @@ fn m3_wp10_r2_planning_ready_job_launches_without_plan_with_spec_prompt() {
         .as_secs();
     let discovery = DiscoveryRecord {
         harness: HarnessKind::Codex,
+        unavailable_reason: None,
         cli_present: true,
         version: Some("fake-codex".into()),
         available_models: vec![model],
@@ -1228,6 +1231,7 @@ fn assert_k2_launch_rejects_incomplete_index(corruption: &str) {
         .clone();
     let discovery = DiscoveryRecord {
         harness: HarnessKind::Codex,
+        unavailable_reason: None,
         cli_present: true,
         version: Some("fake-codex".into()),
         available_models: vec![model],
@@ -1507,6 +1511,7 @@ fn s7_2_capacity_global_one_two_ready_claims_launch_one_at_a_time() {
         .clone();
     let discovery = DiscoveryRecord {
         harness: HarnessKind::Codex,
+        unavailable_reason: None,
         cli_present: true,
         version: Some("fake-codex".into()),
         available_models: vec![model],
@@ -1670,6 +1675,7 @@ fn s7_2_capacity_tightened_existing_ready_advance_one_by_one() {
         .clone();
     let discovery = DiscoveryRecord {
         harness: HarnessKind::Codex,
+        unavailable_reason: None,
         cli_present: true,
         version: Some("fake-codex".into()),
         available_models: vec![model],
@@ -2127,6 +2133,7 @@ fn s12_6_windows_powershell_5_refused_for_gate() {
         .clone();
     let discovery = DiscoveryRecord {
         harness: HarnessKind::Codex,
+        unavailable_reason: None,
         cli_present: true,
         version: Some("fake-codex".into()),
         available_models: vec![model],
@@ -2249,6 +2256,7 @@ fn s11_7_gitlink_baseline_error_is_doctor_and_does_not_spawn() {
         .clone();
     let discovery = DiscoveryRecord {
         harness: HarnessKind::Codex,
+        unavailable_reason: None,
         cli_present: true,
         version: Some("fake-codex".into()),
         available_models: vec![model],

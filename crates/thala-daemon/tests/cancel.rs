@@ -560,6 +560,7 @@ fn wp9_gap_05_cancel_running_job_terminates_tree_and_result_is_history_only() {
         .clone();
     let discovery = DiscoveryRecord {
         harness: HarnessKind::Codex,
+        unavailable_reason: None,
         cli_present: true,
         version: Some("fake-codex".into()),
         available_models: vec![model],

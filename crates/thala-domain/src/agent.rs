@@ -157,6 +157,15 @@ pub enum SkillSupport {
     Unknown,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnavailableReasonKind {
+    OwnerDisabled,
+    NotInstalled,
+    LoginRequired,
+    Other,
+}
+
 /// A gate stage has one or more outputs and every output is gate evidence.
 pub fn is_gate_stage(stage: &Stage) -> bool {
     !stage.outputs.is_empty()
@@ -180,6 +189,8 @@ pub struct DiscoveryRecord {
     pub observed_unix: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login_failure_valid_until_unix: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<UnavailableReasonKind>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

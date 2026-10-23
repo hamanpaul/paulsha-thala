@@ -7,17 +7,22 @@
 mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
 use std::process::Output;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::Connection;
+use sha2::{Digest as _, Sha256};
+use thala_daemon::cli_m5::ops::{audit_ops_file, audit_ops_log};
 use thala_daemon::cli_m5::witness::witness_scan_once;
-use thala_domain::decision::{Decision, DecisionKind};
-use thala_domain::ids::{ClaimId, DecisionId, NonEmptyString, Seq};
+use thala_domain::decision::{Decision, DecisionKind, FinalApproval};
+use thala_domain::ids::{CandidateId, ClaimId, DecisionId, NonEmptyString, Seq, WorkDiffId};
 use thala_domain::intervention::{
     counted_intervention_kinds, violates_direct_rescue, InterventionActionKind, InterventionKind,
     InterventionRecord, InterventionSourceKind,
 };
+use thala_domain::intervention::{CommandClassRecord, OperatorActionRecord, OperatorAuditVerdict};
 use thala_domain::intervention::{WitnessMismatchKind, WitnessVerdict};
 use thala_domain::measurement::{unattributed_break_glass, TAXONOMY_REVISION};
 use thala_store::connection::StoreError;
@@ -1739,4 +1744,273 @@ fn m5_mut6_retraction_clears_residual_unretracted_still_blocks() {
         matches!(&reopened[0], WitnessVerdict::UnattestedMutation { row_id, observed, attested, retracted, .. }
         if *row_id == first && observed - attested - retracted == 1)
     );
+}
+
+// ---- WP5-7：ops.jsonl 唯讀匯入與稽核判定（§6.4 第 3～5 點；F-AUD2、F-AUD3、F-AUD4、F-AUD7、F-AUD10）----
+
+const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+/// 測試用的 §6.4 命令映射（凍結表由 trial freeze 提供；此處只取本 fixture 需要的列）。
+fn ops_command_map() -> Vec<CommandClassRecord> {
+    vec![
+        CommandClassRecord {
+            command: "exec submit".to_owned(),
+            flag_names: Vec::new(),
+            kinds: BTreeSet::from([InterventionKind::Submission]),
+        },
+        CommandClassRecord {
+            command: "exec decide".to_owned(),
+            flag_names: Vec::new(),
+            kinds: BTreeSet::from([
+                InterventionKind::FinalApproval,
+                InterventionKind::SpecQuestionAnswer,
+                InterventionKind::UnqualifiedReapproval,
+                InterventionKind::MalfunctionDecision,
+            ]),
+        },
+        CommandClassRecord {
+            command: "exec cancel".to_owned(),
+            flag_names: Vec::new(),
+            kinds: BTreeSet::from([InterventionKind::ManualRetry, InterventionKind::Takeover]),
+        },
+    ]
+}
+
+/// (op_id, command, mutating, declared_purpose) → 串成 hash 鏈。hash＝sha256(prev|op_id|command)，只供測試；
+/// 判定只比對相鄰行的 prev_hash 與 hash。
+fn ops_chain(specs: &[(&str, &str, bool, Option<&str>)]) -> Vec<OperatorActionRecord> {
+    let mut previous = GENESIS_HASH.to_owned();
+    specs
+        .iter()
+        .map(|(op_id, command, mutating, purpose)| {
+            let hash = format!(
+                "{:x}",
+                Sha256::digest(format!("{previous}|{op_id}|{command}").as_bytes())
+            );
+            let record = OperatorActionRecord {
+                op_id: (*op_id).to_owned(),
+                at_unix_ms: 1_700_000_000_000,
+                command: (*command).to_owned(),
+                flag_names: Vec::new(),
+                mutating: *mutating,
+                claim: None,
+                declared_purpose: purpose.map(str::to_owned),
+                prev_hash: previous.clone(),
+                hash: hash.clone(),
+            };
+            previous = hash;
+            record
+        })
+        .collect()
+}
+
+fn write_ops_log(path: &Path, records: &[OperatorActionRecord]) {
+    let mut text = String::new();
+    for record in records {
+        text.push_str(&serde_json::to_string(record).expect("serialize ops row"));
+        text.push('\n');
+    }
+    fs::write(path, text).expect("write ops.jsonl fixture");
+}
+
+#[test]
+fn m5_aud2_unclassified_mutating_op_blocks_finalize() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("ops.jsonl");
+    write_ops_log(
+        &path,
+        &ops_chain(&[
+            ("op-1", "exec status", false, None),
+            ("op-2", "exec cancel", true, None),
+        ]),
+    );
+    let (verdict, not_counted) = audit_ops_file(
+        &path,
+        &BTreeSet::new(),
+        &BTreeMap::new(),
+        &ops_command_map(),
+    );
+    assert_eq!(
+        verdict,
+        OperatorAuditVerdict::Unclassified {
+            op_ids: vec!["op-2".to_owned()],
+        },
+        "唯讀的 op-1 不得阻擋；未分類的變更動作 op-2 必須是 Unclassified"
+    );
+    assert!(not_counted.is_empty(), "未分類者不得自動列為不計入");
+
+    let classified = BTreeSet::from(["op-2".to_owned()]);
+    let (verdict, _) = audit_ops_file(&path, &classified, &BTreeMap::new(), &ops_command_map());
+    assert_eq!(verdict, OperatorAuditVerdict::Clean, "已分類後才 Clean");
+}
+
+#[test]
+fn m5_aud3_hash_chain_break_detected() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("ops.jsonl");
+    let chain = ops_chain(&[
+        ("op-1", "exec submit", true, None),
+        ("op-2", "exec submit", true, None),
+        ("op-3", "exec submit", true, None),
+    ]);
+    write_ops_log(&path, &chain);
+    let (intact, _) = audit_ops_file(
+        &path,
+        &BTreeSet::new(),
+        &BTreeMap::new(),
+        &ops_command_map(),
+    );
+    assert_eq!(
+        intact,
+        OperatorAuditVerdict::Clean,
+        "完整鏈＋全部自動不計入"
+    );
+
+    let broken: Vec<OperatorActionRecord> = chain
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index != 1)
+        .map(|(_, record)| record.clone())
+        .collect();
+    write_ops_log(&path, &broken);
+    let (verdict, _) = audit_ops_file(
+        &path,
+        &BTreeSet::new(),
+        &BTreeMap::new(),
+        &ops_command_map(),
+    );
+    assert_eq!(
+        verdict,
+        OperatorAuditVerdict::ChainBroken {
+            at_op_id: "op-3".to_owned(),
+        },
+        "刪中間一行必須是 ChainBroken，不得判 Clean"
+    );
+}
+
+#[test]
+fn m5_aud7_missing_ops_log_is_not_clean() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("ops.jsonl");
+    let map = ops_command_map();
+    let (verdict, _) = audit_ops_file(&path, &BTreeSet::new(), &BTreeMap::new(), &map);
+    assert_eq!(verdict, OperatorAuditVerdict::Missing, "不存在 → Missing");
+
+    fs::write(&path, "").expect("write empty ops.jsonl");
+    let (verdict, _) = audit_ops_file(&path, &BTreeSet::new(), &BTreeMap::new(), &map);
+    assert_eq!(verdict, OperatorAuditVerdict::Missing, "空檔不得當 Clean");
+
+    fs::write(&path, "not-json\n").expect("write malformed ops.jsonl");
+    let (verdict, _) = audit_ops_file(&path, &BTreeSet::new(), &BTreeMap::new(), &map);
+    assert_eq!(
+        verdict,
+        OperatorAuditVerdict::Missing,
+        "格式錯誤 → fail-closed"
+    );
+}
+
+#[test]
+fn m5_aud4_auto_classification_submission_and_final_approval() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("ops.jsonl");
+    write_ops_log(
+        &path,
+        &ops_chain(&[
+            ("op-submit", "exec submit", true, None),
+            ("op-approve", "exec decide", true, None),
+            ("op-unmatched", "exec decide", true, None),
+        ]),
+    );
+    let approval = DecisionKind::FinalApproval(FinalApproval {
+        work_diff: WorkDiffId::from("diff-1"),
+        spec_version: 1,
+        source_candidate: CandidateId::from("candidate-1"),
+        ship_candidate_id: None,
+    });
+    let decision_kinds = BTreeMap::from([("op-approve".to_owned(), approval)]);
+    let map = ops_command_map();
+    let expected_not_counted = BTreeSet::from(["op-submit".to_owned(), "op-approve".to_owned()]);
+
+    let (verdict, not_counted) = audit_ops_file(&path, &BTreeSet::new(), &decision_kinds, &map);
+    assert_eq!(
+        verdict,
+        OperatorAuditVerdict::Unclassified {
+            op_ids: vec!["op-unmatched".to_owned()],
+        },
+        "submit 與對到 final_approval 的 decide 自動不計入；對不到 decision 的 decide 不得自動不計入"
+    );
+    assert_eq!(not_counted, expected_not_counted);
+
+    let classified = BTreeSet::from(["op-unmatched".to_owned()]);
+    let (verdict, not_counted) = audit_ops_file(&path, &classified, &decision_kinds, &map);
+    assert_eq!(verdict, OperatorAuditVerdict::Clean);
+    assert_eq!(not_counted, expected_not_counted);
+}
+
+#[test]
+fn m5_aud10_non_final_decide_not_auto_not_counted() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("ops.jsonl");
+    write_ops_log(
+        &path,
+        &ops_chain(&[
+            ("op-blocked", "exec decide", true, None),
+            ("op-missing", "exec decide", true, None),
+        ]),
+    );
+    let blocked = DecisionKind::BlockedResolved {
+        reason_resolved: "spec 已補".to_owned(),
+    };
+    let decision_kinds = BTreeMap::from([("op-blocked".to_owned(), blocked)]);
+    let (verdict, not_counted) =
+        audit_ops_file(&path, &BTreeSet::new(), &decision_kinds, &ops_command_map());
+    assert_eq!(
+        verdict,
+        OperatorAuditVerdict::Unclassified {
+            op_ids: vec!["op-blocked".to_owned(), "op-missing".to_owned()],
+        },
+        "blocked_resolved 與缺 op_id 的 decide 都不得自動不計入"
+    );
+    assert!(not_counted.is_empty());
+}
+
+#[test]
+fn m5_aud10_store_decision_kind_by_op_id_not_auto_not_counted() {
+    let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
+    let config = common::cli::config(&runtime).expect("injected CLI config");
+    seed_claim(&runtime, &config, "claim-aud10");
+    let state_db = common::cli::state_db(&config).to_path_buf();
+    let store = thala_store::connection::open_path(&state_db).expect("open store");
+    // 以 THALA_OP_ID 寫入的 decision（cancel 產生 reject）；store 只寫 decision_clock.op_id。
+    std::env::set_var("THALA_OP_ID", "op-reject");
+    let now = now_unix() as i64;
+    let written = thala_store::write::cancel_claim(
+        &store,
+        &ClaimId::from("claim-aud10"),
+        "fixture reject",
+        now,
+        60,
+    );
+    std::env::remove_var("THALA_OP_ID");
+    written.expect("cancel writes decision with op id");
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("ops.jsonl");
+    write_ops_log(
+        &path,
+        &ops_chain(&[
+            ("op-reject", "exec decide", true, None),
+            ("op-none", "exec decide", true, None),
+        ]),
+    );
+    let (verdict, not_counted) = audit_ops_log(&path, &store, &BTreeSet::new(), &ops_command_map())
+        .expect("audit with store decision kinds");
+    assert_eq!(
+        verdict,
+        OperatorAuditVerdict::Unclassified {
+            op_ids: vec!["op-reject".to_owned(), "op-none".to_owned()],
+        },
+        "decision_clock.op_id 對到 reject 或完全沒有對應，都不得自動不計入"
+    );
+    assert!(not_counted.is_empty());
 }

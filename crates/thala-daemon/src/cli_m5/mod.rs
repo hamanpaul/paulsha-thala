@@ -11,7 +11,8 @@ use crate::cli::CliError;
 use crate::config::DaemonConfig;
 
 mod intervene;
-mod ops;
+/// WP5-7：ops 稽核入口（報表與 `intervene unclassified` 共用；整合測試需從 crate 外呼叫）。
+pub mod ops;
 /// WP5-3：witness 掃描（daemon 60 秒、report、doctor 共用；整合測試需從 crate 外呼叫）。
 pub mod witness;
 

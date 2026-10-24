@@ -15,6 +15,9 @@ mod trial_issue;
 mod trial_lane;
 mod trial_preflight;
 
+/// WP4-10：試跑額度包絡觀測 tick（integration test 直接呼叫，故為 pub）。
+pub mod trial_envelope;
+
 /// stub 子命令的回覆文字（與 `cli_m4::NOT_IMPLEMENTED` 相同）。
 pub(crate) const NOT_IMPLEMENTED: &str = "尚未實作";
 

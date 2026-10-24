@@ -2336,3 +2336,250 @@ fn m5_pre5_egress_sampler_nosamples_fails_preflight() {
     let view: Value = serde_json::from_slice(&output.stdout).expect("ReadinessView JSON");
     assert_eq!(preflight_check(&view, "host_egress_capture").0, "fail");
 }
+
+// ---- WP4-10：試跑額度包絡觀測 tick（規格 §9.6 第 4 點、I-ENV；F-ENV2、F-ENV5～F-ENV7）----
+
+use rusqlite::params;
+use thala_daemon::cli_m5::trial_envelope::envelope_observe_tick;
+use thala_domain::release::DispatchGateReason;
+use thala_domain::trial::{EnvelopeCondition, SuspensionCauseKind};
+
+/// 包絡測試站：in-memory state、active 凍結（pi／gemini-4-argon／vertex，KiloTokens(10_000)，
+/// 即 1,000 萬 token 為 100%）與一張已提交的 coverage claim（job 外鍵用）。
+fn envelope_site() -> (Connection, MeasurementFreezeRecord, ClaimId) {
+    let conn = open_in_memory().unwrap();
+    let repo = ClaimFactsBuilder::new("cov-root")
+        .build()
+        .claim
+        .repo
+        .to_string();
+    let freeze = lane_freeze(&conn, &repo);
+    let workflow =
+        include_str!("../../thala-domain/tests/fixtures/workflow/multi_producer_integrate.json");
+    let workflow: Workflow =
+        serde_json::from_str(workflow).expect("multi_producer_integrate workflow");
+    let lane = thala_store::write::open_measurement_lane(
+        &conn,
+        LaneKind::Coverage,
+        "envelope fixture",
+        None,
+        "so-1",
+        1_000,
+    )
+    .expect("開 coverage lane");
+    let claim = submit_coverage(&conn, &freeze, &workflow, &lane.lane_id, 1)
+        .expect("coverage claim 應可提交");
+    (conn, freeze, claim)
+}
+
+/// 凍結安裝之後建立的試跑 job（`created_seq` 在安裝之後）：`input_tokens` 記入 `job_usage`，
+/// `profile` 為 Some 時寫 `job_api_reservations`（pi 的 API profile）。
+fn trial_job(
+    conn: &Connection,
+    claim: &ClaimId,
+    name: &str,
+    route: (&str, &str, Option<&str>),
+    input_tokens: i64,
+    state: &str,
+) {
+    let (harness, model, profile) = route;
+    let installed_seq: i64 = conn
+        .query_row(
+            "SELECT installed_seq FROM measurement_freezes WHERE active = 1",
+            [],
+            |row| row.get(0),
+        )
+        .expect("active 凍結的安裝序號");
+    conn.execute(
+        "INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness, agent_model, shell,
+                          stage_contract_digest, input_manifest_digest, input_manifest_json,
+                          skill_list_digest, reservation_id, generation, state, is_current,
+                          terminal_collected, created_seq)
+         VALUES (?1, 1, ?2, ?3, 'builder', ?4, ?5, 'bash', 'd-stage', 'd-manifest', '{}',
+                 'd-skills', ?6, 0, ?7, 1, 0, ?8)",
+        params![
+            name,
+            claim.as_ref(),
+            format!("stage-{name}"),
+            harness,
+            model,
+            format!("res-{name}"),
+            state,
+            installed_seq + 1
+        ],
+    )
+    .expect("插入試跑 job");
+    if let Some(profile) = profile {
+        conn.execute(
+            "INSERT INTO job_api_reservations(job_id, attempt, budget_id, reservation_id, profile)
+             VALUES (?1, 1, 'budget-cov-1', ?2, ?3)",
+            params![name, format!("api-{name}"), profile],
+        )
+        .expect("插入 API 預留");
+    }
+    conn.execute(
+        "INSERT INTO job_usage(job_id, attempt, agent_harness, agent_model, source, input_tokens,
+           output_tokens, cache_read_tokens, cache_write_tokens, settled_units, cost_micros, recorded_seq)
+         VALUES (?1, 1, ?2, ?3, 'harness_events', ?4, 0, 0, 0, 1, NULL, ?5)",
+        params![name, harness, model, input_tokens, installed_seq + 2],
+    )
+    .expect("插入 job_usage");
+}
+
+/// 試跑 pi／vertex 的帳號層級耗盡訊號（`envelope_observe_tick` 的 account 參數）。
+fn vertex_account_exhausted() -> Vec<(HarnessKind, Option<String>)> {
+    vec![(HarnessKind::Pi, Some("vertex".to_owned()))]
+}
+
+/// 目前 IntakeClosed 閘門是否開啟（intake 關閉）。
+fn intake_closed(conn: &Connection) -> bool {
+    thala_store::facts::load_dispatch_gates(conn)
+        .expect("讀 dispatch gate")
+        .iter()
+        .any(|gate| gate.reason == DispatchGateReason::IntakeClosed && gate.closed_seq.is_none())
+}
+
+#[test]
+fn m5_env2_suspended_closes_intake_and_launch_in_flight_finish() {
+    let (conn, freeze, claim) = envelope_site();
+    // 試跑自身用量 100%（10,000 kilo tokens＝1,000 萬 token）；一個已派出、仍在跑的 job。
+    trial_job(
+        &conn,
+        &claim,
+        "job-running",
+        ("pi", "gemini-4-argon", Some("vertex")),
+        10_000_000,
+        "launched",
+    );
+
+    let views = envelope_observe_tick(&conn, 20_000, &[], 0).expect("tick");
+    assert_eq!(views.len(), 1, "{views:?}");
+    assert_eq!(views[0].condition, EnvelopeCondition::Suspended);
+    assert_eq!(views[0].trial_used_basis_points, 10_000);
+
+    // intake 關閉；暫停時段以 envelope_trial_usage 開啟且未結束。
+    assert!(intake_closed(&conn), "Suspended 應關閉 intake");
+    let spans =
+        thala_store::facts::load_suspension_spans(&conn, &freeze.freeze_digest).expect("spans");
+    assert_eq!(spans.len(), 1, "{spans:?}");
+    assert_eq!(spans[0].1, SuspensionCauseKind::EnvelopeTrialUsage);
+    assert_eq!(spans[0].3, None);
+
+    // 關閉後新 claim 提交被 intake 擋下（store 層 IntakeClosed）。
+    let workflow =
+        include_str!("../../thala-domain/tests/fixtures/workflow/multi_producer_integrate.json");
+    let workflow: Workflow = serde_json::from_str(workflow).expect("workflow");
+    let lane = thala_store::facts::load_measurement_lanes(&conn)
+        .expect("lanes")
+        .into_iter()
+        .next()
+        .expect("coverage lane")
+        .0;
+    let refused = submit_coverage(&conn, &freeze, &workflow, &lane.lane_id, 2);
+    assert!(
+        matches!(
+            refused,
+            Err(thala_store::connection::StoreError::IntakeClosed)
+        ),
+        "{refused:?}"
+    );
+
+    // 重複 tick 不重開 span；已在跑的 job 不被取消（無 job_cancel_requests），仍為 launched。
+    envelope_observe_tick(&conn, 20_400, &[], 0).expect("tick 2");
+    let spans =
+        thala_store::facts::load_suspension_spans(&conn, &freeze.freeze_digest).expect("spans");
+    assert_eq!(spans.len(), 1, "已有未結束 span 不應重複開：{spans:?}");
+    let cancels: i64 = conn
+        .query_row("SELECT COUNT(*) FROM job_cancel_requests", [], |row| {
+            row.get(0)
+        })
+        .expect("計算取消請求");
+    assert_eq!(cancels, 0);
+    let state: String = conn
+        .query_row(
+            "SELECT state FROM jobs WHERE job_id = 'job-running'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("job 狀態");
+    assert_eq!(state, "launched");
+}
+
+#[test]
+fn m5_env5_observation_rows_every_5_min_not_per_tick() {
+    let (conn, _freeze, _claim) = envelope_site();
+    // 1 小時，每 10 秒一 tick（無用量，恆為 Within）。
+    let start = 10_000_u64;
+    for tick in 0..360_u64 {
+        envelope_observe_tick(&conn, start + tick * 10, &[], 0).expect("tick");
+    }
+    let rows = thala_store::facts::load_envelope_observations(&conn).expect("觀測列");
+    assert_eq!(
+        rows.len(),
+        12,
+        "1 小時應約 12 列（每 5 分鐘一列），不是每 tick 一列"
+    );
+    assert!(rows
+        .iter()
+        .all(|row| row.condition == EnvelopeCondition::Within));
+    assert_eq!(rows.first().map(|row| row.observed_unix), Some(start));
+    assert_eq!(
+        rows.last().map(|row| row.observed_unix),
+        Some(start + 3_300)
+    );
+}
+
+#[test]
+fn m5_env6_harness_quota_exhausted_triggers_suspend() {
+    let (conn, freeze, claim) = envelope_site();
+    // 試跑自身僅 10%，但帳號層級額度來源回報 pi／vertex 耗盡。
+    trial_job(
+        &conn,
+        &claim,
+        "job-small",
+        ("pi", "gemini-4-argon", Some("vertex")),
+        1_000_000,
+        "terminal",
+    );
+    let views = envelope_observe_tick(&conn, 20_000, &vertex_account_exhausted(), 0).expect("tick");
+    assert_eq!(views[0].trial_used_basis_points, 1_000);
+    assert!(views[0].account_exhausted);
+    assert_eq!(views[0].condition, EnvelopeCondition::Suspended);
+    assert!(intake_closed(&conn), "耗盡應關閉 intake（不得繼續派工）");
+    let spans =
+        thala_store::facts::load_suspension_spans(&conn, &freeze.freeze_digest).expect("spans");
+    assert_eq!(spans.len(), 1, "{spans:?}");
+    assert_eq!(spans[0].1, SuspensionCauseKind::ExternalExhaustion);
+}
+
+#[test]
+fn m5_env7_envelope_from_trial_job_usage_account_signal_hard_stop() {
+    let (conn, freeze, claim) = envelope_site();
+    // 試跑自身 50%（5,000 kilo tokens＝500 萬 token）。帳號層級 95% 尚未耗盡 → 只是訊號未觸發，不得判 Warn／Suspended。
+    trial_job(
+        &conn,
+        &claim,
+        "job-half",
+        ("pi", "gemini-4-argon", Some("vertex")),
+        5_000_000,
+        "terminal",
+    );
+    let views = envelope_observe_tick(&conn, 20_000, &[], 0).expect("tick");
+    assert_eq!(views[0].trial_used_basis_points, 5_000);
+    assert_eq!(views[0].condition, EnvelopeCondition::Within);
+    assert!(!views[0].account_exhausted);
+    let spans =
+        thala_store::facts::load_suspension_spans(&conn, &freeze.freeze_digest).expect("spans");
+    assert!(spans.is_empty(), "{spans:?}");
+    assert!(!intake_closed(&conn));
+
+    // 同一試跑用量、帳號回報耗盡 → 硬停止：Suspended，cause＝external_exhaustion（不是 envelope_trial_usage）。
+    let views = envelope_observe_tick(&conn, 20_400, &vertex_account_exhausted(), 0).expect("tick");
+    assert_eq!(views[0].condition, EnvelopeCondition::Suspended);
+    assert_eq!(views[0].trial_used_basis_points, 5_000);
+    let spans =
+        thala_store::facts::load_suspension_spans(&conn, &freeze.freeze_digest).expect("spans");
+    assert_eq!(spans.len(), 1, "{spans:?}");
+    assert_eq!(spans[0].1, SuspensionCauseKind::ExternalExhaustion);
+    assert!(intake_closed(&conn));
+}

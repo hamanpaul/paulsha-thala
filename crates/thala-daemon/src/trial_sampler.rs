@@ -4,13 +4,30 @@
 //! 歸因到該 job，其餘（uid 0 的 TIME_WAIT、judgment／proxy 等服務 UID）記 `job=None`，以時窗歸到容器層。
 //! 取樣是歸因輔助，不是外連驗收的唯一必要證據；判定以 host 端紀錄為主（`thala_domain::trial::egress_verdict`）。
 //! 每 2 秒的迴圈與 daemon 主迴圈接線歸 WP8-12。
+//! launch 時的白名單解析紀錄（[`resolve_and_record_allowlist`]）與逐 job 的 egress 判定組裝
+//! （[`job_egress_verdict`]）也在本模組；judgment／proxy 歸因不在此處（WP8-9）。
 
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::collections::BTreeSet;
+use std::fs;
+use std::io;
+use std::net::{Ipv4Addr, Ipv6Addr, ToSocketAddrs};
+use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
-use thala_domain::job::UidLeaseRecord;
-use thala_domain::trial::EgressSampleRecord;
+use serde::Serialize;
+use thala_domain::agent::HarnessKind;
+use thala_domain::job::{JobRef, UidLeaseRecord};
+use thala_domain::judgment_provider::JudgmentProxyEventRecord;
+use thala_domain::trial::{
+    egress_verdict, EgressHostEventRecord, EgressSampleRecord, EgressVerdict,
+};
 use thala_store::connection::StoreError;
+
+use crate::config::DaemonConfig;
+
+/// §9.3 第 2 點：launch 時白名單解析紀錄的子目錄（`<state_dir>/m5/egress-resolved/`）。
+/// 暫行約定（spec gap）：規格只要求 launch 紀錄含解析出的 IP 集合；store 無對應表，故寫成 daemon 專屬檔。
+const EGRESS_RESOLVED_DIR: &str = "m5/egress-resolved";
 
 /// `/proc/net` 一列解析後的私有表示。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,6 +111,180 @@ pub fn sample_proc_net(
         &leases,
         now_ms,
     )
+}
+
+/// launch 時把 `egress_allowlist[harness]` 的主機名解析成 IP 集合並寫入紀錄（§9.3 第 2 點）。
+///
+/// 紀錄寫到 `<state_dir>/m5/egress-resolved/<job>-<attempt>.json`（0644）。DNS 失敗不讓 launch 失敗：
+/// 該主機記入 `unresolved`、不貢獻任何 IP（判定端因此對無 SNI 的連線 fail-closed）。
+/// 紀錄寫入失敗回傳 `Err`，由呼叫端記錄。
+pub fn resolve_and_record_allowlist(
+    config: &DaemonConfig,
+    harness: HarnessKind,
+    job: &JobRef,
+) -> io::Result<BTreeSet<String>> {
+    let hosts = config
+        .egress_allowlist
+        .get(&harness)
+        .cloned()
+        .unwrap_or_default();
+    let mut ips = BTreeSet::new();
+    let mut unresolved = Vec::new();
+    for host in &hosts {
+        let found: Vec<String> = match (host.as_str(), 443_u16).to_socket_addrs() {
+            Ok(addresses) => addresses.map(|address| address.ip().to_string()).collect(),
+            Err(_) => Vec::new(),
+        };
+        if found.is_empty() {
+            unresolved.push(host.clone());
+        }
+        ips.extend(found);
+    }
+    let job_text = job.job.to_string();
+    let record = EgressResolvedRecord {
+        job: job_text.clone(),
+        attempt: job.attempt,
+        harness,
+        hosts: &hosts,
+        ips: &ips,
+        unresolved,
+    };
+    let dir = Path::new(&config.paths.state_dir).join(EGRESS_RESOLVED_DIR);
+    fs::create_dir_all(&dir)?;
+    let path = dir.join(format!(
+        "{}-{}.json",
+        safe_component(&job_text)?,
+        job.attempt
+    ));
+    crate::envelope_io::write_json_atomic(&path, &record)?;
+    set_mode_0644(&path)?;
+    Ok(ips)
+}
+
+/// 讀取 host 端 egress 紀錄目錄（容器內唯讀掛載，`$THALA_HOST_ROOT/audit/egress`）下所有 `*.jsonl`，
+/// 依檔名排序後逐行解析。目錄不存在 → 空集合（判定端得 `NoHostEvidence`）；任一行解析失敗 → `Err`，
+/// 呼叫端必須把它當成沒有 host 紀錄（fail-closed），不得略過該行後判 Clean。
+pub fn load_host_events(dir: &Path) -> io::Result<Vec<EgressHostEventRecord>> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "jsonl")
+        })
+        .collect();
+    files.sort();
+    let mut events = Vec::new();
+    for file in files {
+        let text = fs::read_to_string(&file)?;
+        for line in text.lines().filter(|line| !line.trim().is_empty()) {
+            let event: EgressHostEventRecord = serde_json::from_str(line).map_err(|error| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("host egress 紀錄解析失敗（{}）：{error}", file.display()),
+                )
+            })?;
+            events.push(event);
+        }
+    }
+    Ok(events)
+}
+
+/// 逐 job 的外連判定：載入全部樣本，只保留「能歸到此 job」的 host 事件，交給 domain 的 [`egress_verdict`]。
+///
+/// 歸屬規則（寧誤報）：host 事件的遠端位址若有時窗內的樣本，只要樣本屬於此 job（或 uid 0 的容器層樣本）
+/// 才記到此 job；樣本全屬其他 job 則不記到此 job；沒有任何樣本可區分者（例如短連線未被取樣）記到所有
+/// active job。無 host 事件時判 `NoHostEvidence`、無此 job 樣本時判 `NoSamples`，兩者都不得當 `Clean`。
+/// 資料庫讀取失敗回傳 `Err`，不轉成判定結果。
+#[allow(clippy::too_many_arguments)]
+pub fn job_egress_verdict(
+    connection: &Connection,
+    job: &JobRef,
+    window: (u64, u64),
+    host_events: &[EgressHostEventRecord],
+    allowlist_hosts: &BTreeSet<String>,
+    resolved_ips: &BTreeSet<String>,
+    proxy_events: &[JudgmentProxyEventRecord],
+    provider_hosts: &BTreeSet<String>,
+) -> Result<EgressVerdict, StoreError> {
+    let samples = thala_store::facts::load_egress_samples(connection)?;
+    let attributable: Vec<EgressHostEventRecord> = host_events
+        .iter()
+        .filter(|event| host_event_belongs_to(job, window, event, &samples))
+        .cloned()
+        .collect();
+    Ok(egress_verdict(
+        job,
+        window,
+        &samples,
+        &attributable,
+        allowlist_hosts,
+        resolved_ips,
+        proxy_events,
+        provider_hosts,
+    ))
+}
+
+/// 白名單解析紀錄的形狀（只供序列化；不入 DB）。
+#[derive(Serialize)]
+struct EgressResolvedRecord<'a> {
+    job: String,
+    attempt: u32,
+    harness: HarnessKind,
+    hosts: &'a [String],
+    ips: &'a BTreeSet<String>,
+    unresolved: Vec<String>,
+}
+
+fn host_event_belongs_to(
+    job: &JobRef,
+    window: (u64, u64),
+    event: &EgressHostEventRecord,
+    samples: &[EgressSampleRecord],
+) -> bool {
+    let matching: Vec<&EgressSampleRecord> = samples
+        .iter()
+        .filter(|sample| {
+            sample.remote_addr == event.remote_addr
+                && sample.observed_unix_ms >= window.0
+                && sample.observed_unix_ms <= window.1
+        })
+        .collect();
+    matching.is_empty()
+        || matching
+            .iter()
+            .any(|sample| sample.job.is_none() || sample.job.as_ref() == Some(job))
+}
+
+fn safe_component(value: &str) -> io::Result<&str> {
+    let safe = (1..=128).contains(&value.len())
+        && !value.starts_with('.')
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
+    if safe {
+        Ok(value)
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "job id 不能作為紀錄檔名",
+        ))
+    }
+}
+
+fn set_mode_0644(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o644))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }
 
 fn state_name(code: &str) -> String {

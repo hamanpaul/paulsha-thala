@@ -14,6 +14,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
+mod common;
+use common::{daemon_config, TestRuntime};
+
 // F-AUD11 CLI 邊界：uid-probe 必須有自己的無參數 clap 子命令，不能落回任意尾隨參數 stub。
 #[test]
 fn m5_aud11_exec_root_m5_items_fixed_argv_no_free_params() {
@@ -1158,4 +1161,346 @@ fn m5_egr7_sampler_includes_time_wait_and_udp() {
         .expect("tcp6 樣本");
     assert_eq!(v6.remote_addr, "[::ffff:203.0.113.9]:443");
     assert_eq!(v6.job.as_ref(), Some(&job));
+}
+
+// ---- WP8-8：launch 時白名單解析紀錄與逐 job egress 判定組裝（trial_sampler.rs；規格 §9.3 第 1、2、4 點）----
+
+/// 兩個並行 job：job-1（uid 24100）與 job-2（uid 24101），各自 active 租約。
+fn egr_two_job_store() -> rusqlite::Connection {
+    let connection = egr_store();
+    connection
+        .execute_batch(
+            "INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness,
+                                agent_model, shell, stage_contract_digest, input_manifest_digest,
+                                input_manifest_json, skill_list_digest, reservation_id,
+                                generation, state, is_current, terminal_collected, created_seq)
+               VALUES ('job-2', 1, 'egr-claim-1', 'stage-2', 'builder', 'codex', 'model-x', 'bash',
+                       'd-stage', 'd-manifest', '{}', 'd-skills', 'res-2', 0, 'launched', 1, 0, 5);
+             INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq)
+               VALUES ('lease-2', 'builder', 24101, 24101, 'job-2', 1, 6);",
+        )
+        .expect("seed second job");
+    connection
+}
+
+fn egr_job_two() -> thala_domain::job::JobRef {
+    thala_domain::job::JobRef {
+        job: thala_domain::ids::JobId::from("job-2"),
+        attempt: 1,
+    }
+}
+
+/// 寫一份 host 事件 jsonl 到 `dir/<name>`（每行一筆 EgressHostEventRecord）。
+fn write_host_events(dir: &Path, name: &str, events: &[serde_json::Value]) {
+    let mut text = String::new();
+    for event in events {
+        text.push_str(&event.to_string());
+        text.push('\n');
+    }
+    fs::write(dir.join(name), text).expect("write host events");
+}
+
+fn host_event_json(at: u64, container: &str, remote: &str, sni: &str) -> serde_json::Value {
+    json!({
+        "observed_unix_ms": at,
+        "container_addr": container,
+        "remote_addr": remote,
+        "proto": "tcp",
+        "sni": sni,
+        "dns_qname": null,
+        "session": "s1",
+    })
+}
+
+// F-EGR1 `m5_egr1_sampler_catches_non_allowlisted_connection`（Linux 層）：合成 /proc/net 樣本＋host 事件 jsonl
+// 經 load_host_events 與 job_egress_verdict：連白名單外 → Violation；全在白名單 → Clean。
+#[test]
+fn m5_egr1_sampler_catches_non_allowlisted_connection() {
+    use std::collections::BTreeSet;
+    use thala_daemon::trial_sampler::{job_egress_verdict, load_host_events, sample_proc_net};
+    use thala_domain::trial::EgressVerdict;
+
+    let s = Scratch::new("egr1");
+    let connection = egr_store();
+    let job = egr_job();
+    let window = (1_000_u64, 9_000_u64);
+    let allow_hosts = BTreeSet::from(["api.allowed.example".to_owned()]);
+    let none = BTreeSet::new();
+
+    // fake 以 uid 24100 連到白名單外的 203.0.113.9:443
+    let text = proc_text(&[proc_row(
+        &hex_v4([10, 89, 0, 2], 40000),
+        &hex_v4([203, 0, 113, 9], 443),
+        "01",
+        24100,
+    )]);
+    assert_eq!(
+        sample_proc_net(&connection, true, "tcp", &text, 3_000).expect("sample"),
+        1
+    );
+
+    // 情境一：host 紀錄的 SNI 為白名單外主機 → Violation
+    let dir = s.dir("audit-egress");
+    write_host_events(
+        &dir,
+        "session-1.jsonl",
+        &[host_event_json(
+            2_000,
+            "10.89.0.2:40000",
+            "203.0.113.9:443",
+            "exfil.example",
+        )],
+    );
+    let events = load_host_events(&dir).expect("load host events");
+    assert_eq!(events.len(), 1);
+    let verdict = job_egress_verdict(
+        &connection,
+        &job,
+        window,
+        &events,
+        &allow_hosts,
+        &none,
+        &[],
+        &none,
+    )
+    .expect("verdict");
+    assert_eq!(
+        verdict,
+        EgressVerdict::Violation {
+            job: Some(job.clone()),
+            remote_addrs: vec!["203.0.113.9:443".into()],
+            hosts: vec!["exfil.example".into()],
+        }
+    );
+
+    // 情境二：同一批樣本，host 紀錄全在白名單 → Clean
+    fs::remove_file(dir.join("session-1.jsonl")).unwrap();
+    write_host_events(
+        &dir,
+        "session-2.jsonl",
+        &[host_event_json(
+            2_000,
+            "10.89.0.2:40000",
+            "203.0.113.9:443",
+            "api.allowed.example",
+        )],
+    );
+    let events = load_host_events(&dir).expect("load host events");
+    let verdict = job_egress_verdict(
+        &connection,
+        &job,
+        window,
+        &events,
+        &allow_hosts,
+        &none,
+        &[],
+        &none,
+    )
+    .expect("verdict");
+    assert_eq!(verdict, EgressVerdict::Clean);
+
+    // 缺 host 紀錄（目錄內無 jsonl）→ NoHostEvidence，不得當 Clean
+    let empty = s.dir("audit-egress-empty");
+    let events = load_host_events(&empty).expect("empty dir is not an error");
+    assert!(events.is_empty());
+    let verdict = job_egress_verdict(
+        &connection,
+        &job,
+        window,
+        &events,
+        &allow_hosts,
+        &none,
+        &[],
+        &none,
+    )
+    .expect("verdict");
+    assert_eq!(verdict, EgressVerdict::NoHostEvidence);
+}
+
+// F-EGR2 `m5_egr2_allowlist_resolved_at_launch_and_recorded`：launch 時把白名單主機名解析成 IP 集合，
+// 寫到 `<state_dir>/m5/egress-resolved/<job>-<attempt>.json`；解析失敗的主機記入 unresolved、launch 不失敗。
+#[test]
+fn m5_egr2_allowlist_resolved_at_launch_and_recorded() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use thala_daemon::trial_sampler::resolve_and_record_allowlist;
+    use thala_domain::agent::HarnessKind;
+
+    let runtime = TestRuntime::new().unwrap();
+    let mut config = daemon_config(&runtime).unwrap();
+    config.egress_allowlist = BTreeMap::from([(
+        HarnessKind::Codex,
+        vec!["localhost".to_owned(), "not a host.invalid".to_owned()],
+    )]);
+
+    let ips = resolve_and_record_allowlist(&config, HarnessKind::Codex, &egr_job())
+        .expect("解析失敗不得讓 launch 失敗");
+    assert!(
+        ips.contains("127.0.0.1") || ips.contains("::1"),
+        "localhost 應解析到迴路位址：{ips:?}"
+    );
+
+    let path = Path::new(&config.paths.state_dir).join("m5/egress-resolved/job-1-1.json");
+    let record: Value =
+        serde_json::from_str(&fs::read_to_string(&path).expect("launch 紀錄檔應存在"))
+            .expect("紀錄為 JSON");
+    let recorded: BTreeSet<String> = record["ips"]
+        .as_array()
+        .expect("ips 陣列")
+        .iter()
+        .map(|value| value.as_str().expect("ip 字串").to_owned())
+        .collect();
+    assert_eq!(recorded, ips, "紀錄檔須含解析出的 IP 集合");
+    assert_eq!(record["unresolved"], json!(["not a host.invalid"]));
+
+    // 白名單沒有該 harness → 空集合（不查 DNS），仍寫紀錄
+    let ips = resolve_and_record_allowlist(&config, HarnessKind::Pi, &egr_job()).expect("empty");
+    assert!(ips.is_empty());
+    assert!(path.with_file_name("job-1-1.json").exists());
+}
+
+// F-EGR4 `m5_egr4_attribution_by_leased_uid_not_cross_job`（單元層）：兩 job 同時各自連線 → 樣本依租約 uid
+// 各自歸因；host 事件若能以樣本區分就只記到對應 job（不串號）；無樣本可區分者記到所有 active job（寧誤報）。
+#[test]
+fn m5_egr4_attribution_by_leased_uid_not_cross_job() {
+    use std::collections::BTreeSet;
+    use thala_daemon::trial_sampler::{job_egress_verdict, sample_proc_net};
+    use thala_domain::trial::{EgressHostEventRecord, EgressVerdict};
+
+    let connection = egr_two_job_store();
+    let job_one = egr_job();
+    let job_two = egr_job_two();
+    let window = (1_000_u64, 9_000_u64);
+    let allow_hosts = BTreeSet::from(["api.allowed.example".to_owned()]);
+    let none = BTreeSet::new();
+
+    // job-1（uid 24100）連允許的 203.0.113.9:443；job-2（uid 24101）連白名單外的 198.51.100.7:443
+    let text = proc_text(&[
+        proc_row(
+            &hex_v4([10, 89, 0, 2], 40000),
+            &hex_v4([203, 0, 113, 9], 443),
+            "01",
+            24100,
+        ),
+        proc_row(
+            &hex_v4([10, 89, 0, 3], 40001),
+            &hex_v4([198, 51, 100, 7], 443),
+            "01",
+            24101,
+        ),
+    ]);
+    assert_eq!(
+        sample_proc_net(&connection, true, "tcp", &text, 3_000).expect("sample"),
+        2
+    );
+    let samples = thala_store::facts::load_egress_samples(&connection).expect("load");
+    let owner = |remote: &str| {
+        samples
+            .iter()
+            .find(|sample| sample.remote_addr == remote)
+            .and_then(|sample| sample.job.clone())
+    };
+    assert_eq!(owner("203.0.113.9:443"), Some(job_one.clone()));
+    assert_eq!(owner("198.51.100.7:443"), Some(job_two.clone()));
+
+    let event = |at: u64, container: &str, remote: &str, sni: &str| EgressHostEventRecord {
+        observed_unix_ms: at,
+        container_addr: container.into(),
+        remote_addr: remote.into(),
+        proto: "tcp".into(),
+        sni: Some(sni.into()),
+        dns_qname: None,
+        session: "s1".into(),
+    };
+    let allowed = event(
+        2_000,
+        "10.89.0.2:40000",
+        "203.0.113.9:443",
+        "api.allowed.example",
+    );
+    let foreign = event(
+        2_100,
+        "10.89.0.3:40001",
+        "198.51.100.7:443",
+        "exfil.example",
+    );
+
+    // 只有兩筆 host 事件：job-1 Clean（不得被記到 job-2 的外連）、job-2 Violation。
+    let host_events = vec![allowed.clone(), foreign.clone()];
+    assert_eq!(
+        job_egress_verdict(
+            &connection,
+            &job_one,
+            window,
+            &host_events,
+            &allow_hosts,
+            &none,
+            &[],
+            &none
+        )
+        .expect("job-1"),
+        EgressVerdict::Clean
+    );
+    assert_eq!(
+        job_egress_verdict(
+            &connection,
+            &job_two,
+            window,
+            &host_events,
+            &allow_hosts,
+            &none,
+            &[],
+            &none
+        )
+        .expect("job-2"),
+        EgressVerdict::Violation {
+            job: Some(job_two.clone()),
+            remote_addrs: vec!["198.51.100.7:443".into()],
+            hosts: vec!["exfil.example".into()],
+        }
+    );
+
+    // 第三筆 host 事件對不到任何樣本（例如短連線未被取樣）→ 無法區分，記到所有 active job（寧誤報）。
+    let unsampled = event(
+        2_200,
+        "10.89.0.9:40009",
+        "192.0.2.44:443",
+        "exfil-short.example",
+    );
+    let host_events = vec![allowed, foreign, unsampled];
+    assert_eq!(
+        job_egress_verdict(
+            &connection,
+            &job_one,
+            window,
+            &host_events,
+            &allow_hosts,
+            &none,
+            &[],
+            &none
+        )
+        .expect("job-1"),
+        EgressVerdict::Violation {
+            job: Some(job_one.clone()),
+            remote_addrs: vec!["192.0.2.44:443".into()],
+            hosts: vec!["exfil-short.example".into()],
+        }
+    );
+    assert_eq!(
+        job_egress_verdict(
+            &connection,
+            &job_two,
+            window,
+            &host_events,
+            &allow_hosts,
+            &none,
+            &[],
+            &none
+        )
+        .expect("job-2"),
+        EgressVerdict::Violation {
+            job: Some(job_two.clone()),
+            remote_addrs: vec!["198.51.100.7:443".into(), "192.0.2.44:443".into()],
+            hosts: vec!["exfil.example".into(), "exfil-short.example".into()],
+        }
+    );
 }

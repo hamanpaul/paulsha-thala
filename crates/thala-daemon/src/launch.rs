@@ -1182,6 +1182,18 @@ fn launch_one_inner(
     write_private_json(&launch_path, &launch, runtime_owner)?;
     crate::crash_point::crash_point(crate::crash_point::CrashPoint::LaunchAfterLaunchJson);
 
+    // §9.3 第 2 點（WP8-8）：launch 時解析外連白名單並記錄 IP 集合；紀錄失敗只記 stderr，判定端 fail-closed。
+    if let Some(harness) = parse_harness(&job.agent_model.harness) {
+        if let Err(error) =
+            crate::trial_sampler::resolve_and_record_allowlist(config, harness, &job.r#ref)
+        {
+            eprintln!(
+                "[thala] egress allowlist record failed for {}@{}: {error}",
+                job.r#ref.job, job.r#ref.attempt
+            );
+        }
+    }
+
     // §13.4「探針前置」掛點（WP8）：wrapper 啟動前、設定檔寫入之後，以租約 UID 跑 BeforeAgent
     // 隔離探針並寫 isolation_probes（規格 §9.1 第 2 點）。探針本身失敗（`run_probe` 回錯、schema
     // 拒收等）只記 doctor `ProbeResultRejected` 並繼續 launch，不阻擋既有 launch 流程以外的行為。

@@ -1750,7 +1750,9 @@ fn container_job_environment_for_table(
             }
         }
     }
-    if let Some(profile) = profile {
+    if let Some(profile) =
+        profile.filter(|_| table.is_some_and(|table| table.harness == HarnessKind::Pi))
+    {
         let allowed = provider_env_allowed(profile.endpoint);
         for (key, value) in &profile.provider_env {
             if !allowed.contains(&key.as_str()) || key.to_ascii_lowercase().starts_with("thala_") {
@@ -3062,6 +3064,10 @@ mod pi_provider_launch_tests {
         let profiles = pi_profiles();
         let config = pi_config(root.path());
         let home = root.path().join("home").display().to_string();
+        let key_path = Path::new(&config.paths.credential_source_home).join(&profiles[1].key_file);
+        std::fs::create_dir_all(key_path.parent().expect("key parent")).expect("credential dir");
+        let key_contents = "test-only-vertex-secret-content";
+        std::fs::write(&key_path, key_contents).expect("synthetic credential");
         let env = container_job_environment_for_table(
             &config,
             &pi_job(),
@@ -3087,6 +3093,11 @@ mod pi_provider_launch_tests {
             vertex.iter().all(|part| !part.contains("pi/vertex-key")),
             "{vertex:?}"
         );
+        let mut launch = pi_launch("gemini-4-argon", vertex, root.path());
+        launch.env = env;
+        let launch_json = serde_json::to_string(&launch).expect("launch JSON");
+        assert!(!launch_json.contains(key_contents));
+        assert!(!launch_json.contains("pi/vertex-key"));
         let anthropic_env = container_job_environment_for_table(
             &config,
             &pi_job(),
@@ -3109,6 +3120,7 @@ mod pi_provider_launch_tests {
             "THALA_PI_KEY",
             "thala_pi_key",
             "HOME",
+            "GOOGLE_CLOUD_API_KEY",
             "GOOGLE_APPLICATION_CREDENTIALS",
         ] {
             let mut profile = pi_profiles().remove(1);
@@ -3124,6 +3136,45 @@ mod pi_provider_launch_tests {
             .expect_err(key);
             assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{key}");
         }
+    }
+
+    #[test]
+    fn s17_1_pi_profile_env_is_only_applied_to_pi() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let config = pi_config(root.path());
+        let home = root.path().join("home").display().to_string();
+        let profile = pi_profiles().remove(1);
+        let mut table = pi_table();
+        for harness in [
+            HarnessKind::Codex,
+            HarnessKind::Claude,
+            HarnessKind::Agy,
+            HarnessKind::Copilot,
+        ] {
+            table.harness = harness;
+            let env = container_job_environment_for_table(
+                &config,
+                &pi_job(),
+                &home,
+                24000,
+                Some(&table),
+                Some(&profile),
+            )
+            .expect("other harness environment");
+            assert!(!env.contains_key("GOOGLE_CLOUD_PROJECT"), "{harness:?}");
+            assert!(!env.contains_key("GOOGLE_CLOUD_LOCATION"), "{harness:?}");
+        }
+        let env = container_job_environment_for_table(
+            &config,
+            &pi_job(),
+            &home,
+            24000,
+            None,
+            Some(&profile),
+        )
+        .expect("gate environment");
+        assert!(!env.contains_key("GOOGLE_CLOUD_PROJECT"));
+        assert!(!env.contains_key("GOOGLE_CLOUD_LOCATION"));
     }
 
     #[test]
@@ -3169,5 +3220,141 @@ mod pi_provider_launch_tests {
             expand_provider_placeholder(&plain, HarnessKind::Codex, "x", &[]).expect("plain argv"),
             plain
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn s17_1_pi_unresolved_provider_refuses_before_spawn() {
+        use crate::platform::{LaunchError, ProcessTreePort};
+        use std::cell::Cell;
+        use std::process::Child;
+        use std::time::Duration;
+        use thala_domain::budget::{LedgerEntry, LedgerKind};
+        use thala_domain::ids::{BudgetId, LedgerEntryId, ReservationId, Seq};
+        use thala_domain::job::{InputManifest, Job, JobState, ProcessFacts, RuntimeRecord};
+        use thala_domain::snapshot::SnapshotKind;
+        use thala_testkit::builders::ClaimFactsBuilder;
+
+        struct NoSpawn(Cell<usize>);
+        impl ProcessTreePort for NoSpawn {
+            fn spawn_wrapper(
+                &self,
+                _: &str,
+                _: &str,
+                _: &LaunchRecord,
+            ) -> Result<Child, LaunchError> {
+                self.0.set(self.0.get() + 1);
+                Err(LaunchError::Spawn("unexpected spawn".into()))
+            }
+            fn probe(&self, _: &RuntimeRecord) -> ProcessFacts {
+                panic!("no process to probe")
+            }
+            fn nonce_process_exists(&self, _: &str, _: &LaunchRecord) -> Option<bool> {
+                panic!("no process to find")
+            }
+            fn kill_tree(&self, _: &RuntimeRecord, _: u64) -> Result<(), LaunchError> {
+                panic!("no process to kill")
+            }
+            fn kill_by_nonce(&self, _: &LaunchRecord, _: u64) -> Result<(), LaunchError> {
+                panic!("no process to kill")
+            }
+        }
+
+        for unsupported_endpoint in [false, true] {
+            let root = tempfile::tempdir().expect("tempdir");
+            let mut config = pi_config(root.path());
+            config
+                .inherited_env
+                .insert("PATH".into(), "/usr/bin:/bin".into());
+            config.harness_executables.insert(
+                HarnessKind::Pi,
+                root.path().join("pi").display().to_string(),
+            );
+            config.api_profiles = pi_profiles();
+            let model = if unsupported_endpoint {
+                config.api_profiles[1].endpoint = ApiEndpointKind::LiteLlm;
+                "gemini-4-argon"
+            } else {
+                "unknown-model"
+            };
+            let mut table = pi_table();
+            table.dispatch_enabled = true;
+            let connection = thala_store::connection::open_in_memory().expect("store");
+            let mut facts = ClaimFactsBuilder::new("claim-pi-refusal").build();
+            let skill_snapshot = &facts.snapshots[&SnapshotKind::SkillList];
+            thala_store::write::insert_snapshot(&connection, skill_snapshot)
+                .expect("skill snapshot");
+            // A planner needs no worktree or UID change; all paths remain inside the tempdir.
+            let plan = facts.plan.as_mut().expect("plan");
+            let skill_list_digest = plan.skill_list_digest;
+            let stage = &mut plan.stages[0];
+            stage.persona = Persona::Planner;
+            let job = Job {
+                r#ref: pi_job(),
+                claim: facts.claim.id.clone(),
+                stage: stage.id.clone(),
+                persona: Persona::Planner,
+                agent_model: AgentModel {
+                    harness: "pi".into(),
+                    model: model.into(),
+                },
+                shell: Shell::Bash,
+                stage_contract_digest: stage.contract_digest(),
+                input: InputManifest {
+                    skill_list_digest,
+                    required_skill_digests: BTreeSet::new(),
+                    seed_inputs: BTreeMap::new(),
+                    candidate_input: None,
+                    ship_candidate_input: None,
+                    memory_bundle: None,
+                    expected_build: None,
+                },
+                reservation: ReservationId::from("reservation-pi"),
+                generation: 1,
+                state: JobState::Ready,
+                last_runtime_envelope: None,
+                current: true,
+            };
+            facts.authorization.same_uid_opt_in = true;
+            facts
+                .authorization
+                .allowed_agent_models
+                .push(job.agent_model.clone());
+            facts.jobs.push(job.clone());
+            facts.ledger.push(LedgerEntry {
+                id: LedgerEntryId::from("reserve-pi"),
+                budget: BudgetId::from("budget-pi"),
+                reservation: job.reservation.clone(),
+                kind: LedgerKind::Reserve,
+                amount: Units(1),
+                job: None,
+                settlement_key: None,
+                seq: Seq(1),
+            });
+            let process_tree = NoSpawn(Cell::new(0));
+            let mut wrappers = Vec::new();
+            let mut doctor = Vec::new();
+            let error = super::launch_one_inner(
+                &config,
+                &connection,
+                "runtime-pi",
+                JobIsolation::SameUidOptIn,
+                &job,
+                &facts,
+                Some(&table),
+                &mut doctor,
+                &mut wrappers,
+                &process_tree,
+                Duration::from_millis(1),
+            )
+            .expect_err("unresolved provider refuses launch");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+            assert!(error.to_string().contains("{provider}"), "{error}");
+            assert_eq!(process_tree.0.get(), 0);
+            assert!(wrappers.is_empty());
+            assert!(!super::runtime_directory(&config, &job)
+                .join("launch.json")
+                .exists());
+        }
     }
 }

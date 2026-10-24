@@ -1572,3 +1572,194 @@ fn m5_egr4_host_event_protocol_keeps_unattributable_events() {
         );
     }
 }
+
+// F-EGR14 `m5_egr14_sampler_attributes_judgment_and_proxy_uids`：以合成 /proc/net/{tcp,tcp6} 文字餵解析與
+// container_egress_verdict：
+// - uid 23013 遠端非 loopback → JudgmentProxyBypass
+// - uid 23013 連 127.0.0.1:<port> → 不出 bypass
+// - uid 23014 遠端等於放行代理事件 upstream_remote_addr → 歸代理 Clean
+// - uid 23014 對不到 → 非 Clean（Violation）
+// - 把經代理判成繞過或反之皆為反例
+#[test]
+fn m5_egr14_sampler_attributes_judgment_and_proxy_uids() {
+    use std::collections::BTreeSet;
+    use thala_daemon::trial_sampler::{container_egress_verdict, sample_proc_net};
+    use thala_domain::ids::Seq;
+    use thala_domain::judgment_provider::JudgmentProxyEventRecord;
+    use thala_domain::trial::{EgressHostEventRecord, EgressVerdict};
+
+    let connection = egr_store();
+    let window = (1_000_u64, 9_000_u64);
+    let provider_hosts = BTreeSet::from(["api.typesafe.ai".to_string()]);
+    let daemon_hosts =
+        BTreeSet::from(["api.typesafe.ai".to_string(), "api.github.com".to_string()]);
+    let judgment_uid = 23_013_u32;
+    let job_windows = vec![];
+
+    // 合法 host 事件（讓 container_egress_verdict 在有 host 證據下不報 NoHostEvidence）
+    let host_events = vec![EgressHostEventRecord {
+        observed_unix_ms: 3_000,
+        container_addr: "172.17.0.2:45000".into(),
+        remote_addr: "203.0.113.9:443".into(),
+        proto: "tcp".into(),
+        sni: Some("api.typesafe.ai".into()),
+        dns_qname: None,
+        session: "s1".into(),
+    }];
+
+    // 放行的代理事件：upstream_remote_addr 為 203.0.113.9:443
+    let allowed_proxy = JudgmentProxyEventRecord {
+        event_id: "jpx-1".into(),
+        peer_addr: "127.0.0.1:41000".into(),
+        peer_uid: Some(judgment_uid),
+        target: Some("api.typesafe.ai:443".into()),
+        refusal: None,
+        upstream_local_addr: Some("172.17.0.2:45000".into()),
+        upstream_remote_addr: Some("203.0.113.9:443".into()),
+        opened_unix_ms: 2_800,
+        closed_unix_ms: 3_200,
+        bytes_up: 100,
+        bytes_down: 200,
+        recorded_seq: Seq(1),
+    };
+    let proxy_events = vec![allowed_proxy];
+
+    // 1. 正例：judgment UID（23013）只連 loopback（127.0.0.1:39443），LISTEN 0.0.0.0:0 不是外連
+    //    代理 UID（23014）遠端等於放行代理事件 upstream_remote_addr（203.0.113.9:443）
+    let fine_tcp = proc_text(&[
+        proc_row(
+            &hex_v4([127, 0, 0, 1], 41000),
+            &hex_v4([127, 0, 0, 1], 39443),
+            "01",
+            23013,
+        ),
+        proc_row(
+            &hex_v4([172, 17, 0, 2], 45000),
+            &hex_v4([203, 0, 113, 9], 443),
+            "01",
+            23014,
+        ),
+        proc_row(
+            &hex_v4([0, 0, 0, 0], 39443),
+            &hex_v4([0, 0, 0, 0], 0),
+            "0A",
+            23014,
+        ),
+    ]);
+    sample_proc_net(&connection, true, "tcp", &fine_tcp, 3_000).expect("sample fine");
+
+    let verdicts = container_egress_verdict(
+        &connection,
+        window,
+        &host_events,
+        &proxy_events,
+        &provider_hosts,
+        &daemon_hosts,
+        judgment_uid,
+        &job_windows,
+    )
+    .expect("verdict");
+    assert!(
+        verdicts.is_empty(),
+        "judgment uid 連 loopback 且 proxy uid 連合法 upstream 時應為 Clean，但得到: {verdicts:?}"
+    );
+
+    // 2. 反例 A：judgment UID（23013）遠端非 loopback（直連外部 203.0.113.9:443）→ 判定 JudgmentProxyBypass
+    //    反例：絕不能誤判為 Clean 或 Violation
+    let bypass_conn = egr_store();
+    let bypass_tcp = proc_text(&[proc_row(
+        &hex_v4([172, 17, 0, 2], 41002),
+        &hex_v4([203, 0, 113, 9], 443),
+        "01",
+        23013,
+    )]);
+    sample_proc_net(&bypass_conn, true, "tcp", &bypass_tcp, 3_000).expect("sample bypass");
+    let bypass_verdicts = container_egress_verdict(
+        &bypass_conn,
+        window,
+        &host_events,
+        &proxy_events,
+        &provider_hosts,
+        &daemon_hosts,
+        judgment_uid,
+        &job_windows,
+    )
+    .expect("verdict");
+    assert_eq!(
+        bypass_verdicts,
+        vec![EgressVerdict::JudgmentProxyBypass {
+            local_addrs: vec!["203.0.113.9:443".into()],
+            hosts: Vec::new(),
+        }],
+        "judgment uid 非 loopback socket 必須判為 JudgmentProxyBypass"
+    );
+
+    // 3. 反例 B：proxy UID（23014）連向未放行的遠端（192.0.2.1:443）→ 判定 UnexpectedEgress（Violation{job: None}）
+    //    反例：絕不能誤判為 Clean 或 JudgmentProxyBypass
+    let stray_conn = egr_store();
+    let stray_tcp = proc_text(&[proc_row(
+        &hex_v4([172, 17, 0, 2], 45002),
+        &hex_v4([192, 0, 2, 1], 443),
+        "01",
+        23014,
+    )]);
+    sample_proc_net(&stray_conn, true, "tcp", &stray_tcp, 3_000).expect("sample stray");
+    let stray_verdicts = container_egress_verdict(
+        &stray_conn,
+        window,
+        &host_events,
+        &proxy_events,
+        &provider_hosts,
+        &daemon_hosts,
+        judgment_uid,
+        &job_windows,
+    )
+    .expect("verdict");
+    assert_eq!(
+        stray_verdicts,
+        vec![EgressVerdict::Violation {
+            job: None,
+            remote_addrs: vec!["192.0.2.1:443".into()],
+            hosts: Vec::new(),
+        }],
+        "proxy uid 對不上放行事件的遠端必須判為 Violation (UnexpectedEgress)"
+    );
+
+    // 4. 交叉反例：若 23013 直連放行的 provider 位址，即使位址在 proxy event 中，也因 UID 是 23013 必須判為繞過代理，不得判 Clean
+    //    反之 23014 連放行位址必須歸代理，不得判為繞過代理
+    let cross_conn = egr_store();
+    let cross_tcp = proc_text(&[
+        proc_row(
+            &hex_v4([172, 17, 0, 2], 41004),
+            &hex_v4([203, 0, 113, 9], 443),
+            "01",
+            23013,
+        ),
+        proc_row(
+            &hex_v4([172, 17, 0, 2], 45004),
+            &hex_v4([203, 0, 113, 9], 443),
+            "01",
+            23014,
+        ),
+    ]);
+    sample_proc_net(&cross_conn, true, "tcp", &cross_tcp, 3_000).expect("sample cross");
+    let cross_verdicts = container_egress_verdict(
+        &cross_conn,
+        window,
+        &host_events,
+        &proxy_events,
+        &provider_hosts,
+        &daemon_hosts,
+        judgment_uid,
+        &job_windows,
+    )
+    .expect("verdict");
+    assert_eq!(
+        cross_verdicts,
+        vec![EgressVerdict::JudgmentProxyBypass {
+            local_addrs: vec!["203.0.113.9:443".into()],
+            hosts: Vec::new(),
+        }],
+        "混合樣本中 23013 的直連必須被識別為 JudgmentProxyBypass，23014 則歸代理不產生額外 Violation"
+    );
+}

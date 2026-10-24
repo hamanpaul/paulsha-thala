@@ -5,7 +5,8 @@
 //! 取樣是歸因輔助，不是外連驗收的唯一必要證據；判定以 host 端紀錄為主（`thala_domain::trial::egress_verdict`）。
 //! 每 2 秒的迴圈與 daemon 主迴圈接線歸 WP8-12。
 //! launch 時的白名單解析紀錄（[`resolve_and_record_allowlist`]）與逐 job 的 egress 判定組裝
-//! （[`job_egress_verdict`]）也在本模組；judgment／proxy 歸因不在此處（WP8-9）。
+//! （[`job_egress_verdict`]）也在本模組；judgment／proxy 歸因（[`classify_judgment_rows`]）與容器層
+//! 判定（[`container_egress_verdict`]）已在本模組落地（WP8-9）。
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -19,7 +20,8 @@ use thala_domain::agent::HarnessKind;
 use thala_domain::job::{JobRef, UidLeaseRecord};
 use thala_domain::judgment_provider::JudgmentProxyEventRecord;
 use thala_domain::trial::{
-    egress_verdict, EgressHostEventRecord, EgressSampleRecord, EgressVerdict,
+    container_egress_verdict as domain_container_egress_verdict, egress_verdict,
+    EgressHostEventRecord, EgressSampleRecord, EgressVerdict,
 };
 use thala_store::connection::StoreError;
 
@@ -229,6 +231,84 @@ pub fn job_egress_verdict(
     ))
 }
 
+/// 容器層（daemon 主體）外連判定：載入全部樣本，交給 domain 的 [`domain_container_egress_verdict`]。
+#[allow(clippy::too_many_arguments)]
+pub fn container_egress_verdict(
+    connection: &Connection,
+    window: (u64, u64),
+    host_events: &[EgressHostEventRecord],
+    proxy_events: &[JudgmentProxyEventRecord],
+    provider_hosts: &BTreeSet<String>,
+    daemon_hosts: &BTreeSet<String>,
+    judgment_uid: u32,
+    job_windows: &[(JobRef, u64, u64)],
+) -> Result<Vec<EgressVerdict>, StoreError> {
+    let samples = thala_store::facts::load_egress_samples(connection)?;
+    Ok(domain_container_egress_verdict(
+        window,
+        host_events,
+        &samples,
+        proxy_events,
+        provider_hosts,
+        daemon_hosts,
+        judgment_uid,
+        job_windows,
+    ))
+}
+
+/// §9.3 第 6、7 點：以 `/proc/net` 列直接對 judgment UID 與代理 UID 進行外連歸因與違規判定。
+/// - uid 等於 `judgment_uid`（23013）且 remote 非 loopback／unconnected → [`EgressVerdict::JudgmentProxyBypass`]
+/// - uid 等於 `judgment_uid` 連 loopback → 無 verdict
+/// - uid 等於 `proxy_uid`（23014）且 remote 等於某放行事件之 `upstream_remote_addr` → 無 verdict（歸代理）
+/// - uid 等於 `proxy_uid` 且對不到任何放行事件 → [`EgressVerdict::Violation`]（job 為 None，UnexpectedEgress）
+#[allow(dead_code)]
+pub(crate) fn classify_judgment_rows(
+    rows: &[ProcNetRow],
+    proxy_events: &[JudgmentProxyEventRecord],
+    judgment_uid: u32,
+    proxy_uid: u32,
+) -> Vec<EgressVerdict> {
+    let allowed_upstreams: BTreeSet<&str> = proxy_events
+        .iter()
+        .filter(|proxy| proxy.refusal.is_none())
+        .filter_map(|proxy| proxy.upstream_remote_addr.as_deref())
+        .collect();
+
+    let mut bypass_addrs = Vec::new();
+    let mut violation_addrs = Vec::new();
+
+    for row in rows {
+        if is_loopback_or_unconnected(&row.remote) {
+            continue;
+        }
+        match row.uid {
+            Some(uid) if uid == judgment_uid => {
+                push_unique(&mut bypass_addrs, &row.remote);
+            }
+            Some(uid) if uid == proxy_uid && !allowed_upstreams.contains(row.remote.as_str()) => {
+                push_unique(&mut violation_addrs, &row.remote);
+            }
+            _ => {}
+        }
+    }
+
+    let mut verdicts = Vec::new();
+    if !bypass_addrs.is_empty() {
+        verdicts.push(EgressVerdict::JudgmentProxyBypass {
+            local_addrs: bypass_addrs,
+            hosts: Vec::new(),
+        });
+    }
+    if !violation_addrs.is_empty() {
+        verdicts.push(EgressVerdict::Violation {
+            job: None,
+            remote_addrs: violation_addrs,
+            hosts: Vec::new(),
+        });
+    }
+    verdicts
+}
+
 /// 白名單解析紀錄的形狀（只供序列化；不入 DB）。
 #[derive(Serialize)]
 struct EgressResolvedRecord<'a> {
@@ -356,4 +436,141 @@ fn hex_bytes(hex: &str) -> Option<Vec<u8>> {
         .step_by(2)
         .map(|index| u8::from_str_radix(hex.get(index..index + 2)?, 16).ok())
         .collect()
+}
+
+#[allow(dead_code)]
+fn push_unique(collection: &mut Vec<String>, item: &str) {
+    if !collection.iter().any(|existing| existing == item) {
+        collection.push(item.to_owned());
+    }
+}
+
+#[allow(dead_code)]
+fn is_loopback_or_unconnected(addr: &str) -> bool {
+    let host = if let Some(rest) = addr.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(rest)
+    } else {
+        match addr.rsplit_once(':') {
+            Some((ip, _)) if !ip.contains(':') => ip,
+            _ => addr,
+        }
+    };
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback() || v4.is_unspecified(),
+        Ok(std::net::IpAddr::V6(v6)) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                v4.is_loopback() || v4.is_unspecified()
+            } else {
+                v6.is_loopback() || v6.is_unspecified()
+            }
+        }
+        Err(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use thala_domain::ids::Seq;
+    use thala_domain::judgment_provider::JudgmentProxyRefusalReason;
+
+    fn sample_row(uid: Option<u32>, remote: &str) -> ProcNetRow {
+        ProcNetRow {
+            proto: "tcp".into(),
+            state: "ESTABLISHED".into(),
+            uid,
+            local: "172.17.0.2:40000".into(),
+            remote: remote.into(),
+        }
+    }
+
+    fn sample_proxy_event(
+        id: &str,
+        upstream: Option<&str>,
+        refusal: Option<JudgmentProxyRefusalReason>,
+    ) -> JudgmentProxyEventRecord {
+        JudgmentProxyEventRecord {
+            event_id: id.into(),
+            peer_addr: "127.0.0.1:41000".into(),
+            peer_uid: Some(23_013),
+            target: Some("api.typesafe.ai:443".into()),
+            refusal,
+            upstream_local_addr: Some("172.17.0.2:45000".into()),
+            upstream_remote_addr: upstream.map(str::to_owned),
+            opened_unix_ms: 1_000,
+            closed_unix_ms: 2_000,
+            bytes_up: 10,
+            bytes_down: 20,
+            recorded_seq: Seq(1),
+        }
+    }
+
+    #[test]
+    fn test_classify_judgment_rows_loopback_and_proxy_attribution() {
+        let judgment_uid = 23_013;
+        let proxy_uid = 23_014;
+
+        let allowed_proxy = sample_proxy_event("jpx-1", Some("203.0.113.9:443"), None);
+        let proxy_events = [allowed_proxy];
+
+        // 1. 正例：judgment UID 只連 loopback 與 0.0.0.0:0，proxy UID 連合法 upstream
+        let fine_rows = [
+            sample_row(Some(judgment_uid), "127.0.0.1:39443"),
+            sample_row(Some(judgment_uid), "[::1]:39443"),
+            sample_row(Some(judgment_uid), "[::ffff:127.0.0.1]:39443"),
+            sample_row(Some(judgment_uid), "0.0.0.0:0"),
+            sample_row(Some(proxy_uid), "203.0.113.9:443"),
+            sample_row(Some(proxy_uid), "127.0.0.1:50000"),
+            sample_row(Some(9999), "198.51.100.1:443"),
+        ];
+        let verdicts = classify_judgment_rows(&fine_rows, &proxy_events, judgment_uid, proxy_uid);
+        assert!(
+            verdicts.is_empty(),
+            "正常流量無任何違規，但得到: {verdicts:?}"
+        );
+
+        // 2. 反例：judgment UID 繞過代理直連外部
+        let bypass_rows = [
+            sample_row(Some(judgment_uid), "203.0.113.9:443"),
+            sample_row(Some(judgment_uid), "[2001:db8::1]:443"),
+        ];
+        let verdicts = classify_judgment_rows(&bypass_rows, &proxy_events, judgment_uid, proxy_uid);
+        assert_eq!(
+            verdicts,
+            vec![EgressVerdict::JudgmentProxyBypass {
+                local_addrs: vec!["203.0.113.9:443".into(), "[2001:db8::1]:443".into()],
+                hosts: Vec::new(),
+            }]
+        );
+
+        // 3. 反例：proxy UID 連向未放行的位址
+        let stray_rows = [sample_row(Some(proxy_uid), "192.0.2.1:443")];
+        let verdicts = classify_judgment_rows(&stray_rows, &proxy_events, judgment_uid, proxy_uid);
+        assert_eq!(
+            verdicts,
+            vec![EgressVerdict::Violation {
+                job: None,
+                remote_addrs: vec!["192.0.2.1:443".into()],
+                hosts: Vec::new(),
+            }]
+        );
+
+        // 4. 反例：拒絕的代理事件不算放行 upstream
+        let refused_proxy = sample_proxy_event(
+            "jpx-2",
+            Some("192.0.2.1:443"),
+            Some(JudgmentProxyRefusalReason::HostNotAllowed),
+        );
+        let proxy_events_refused = [refused_proxy];
+        let verdicts =
+            classify_judgment_rows(&stray_rows, &proxy_events_refused, judgment_uid, proxy_uid);
+        assert_eq!(
+            verdicts,
+            vec![EgressVerdict::Violation {
+                job: None,
+                remote_addrs: vec!["192.0.2.1:443".into()],
+                hosts: Vec::new(),
+            }]
+        );
+    }
 }

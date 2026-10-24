@@ -13,14 +13,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use super::ops::{self, OpsLoadError};
 use crate::cli::CliError;
 use crate::config::DaemonConfig;
 
+use rusqlite::Connection;
 use thala_domain::decision::{decision_for_answer, AnswerRecord, Decision};
 use thala_domain::ids::{ClaimId, DecisionId, NonEmptyString, Seq};
 use thala_domain::intervention::{
-    follow_up_issue_marker, InterventionActionKind, InterventionKind, InterventionRecord,
-    InterventionSourceKind,
+    candidate_intervention_kinds, follow_up_issue_marker, not_counted_intervention_kinds,
+    CommandClassRecord, InterventionActionKind, InterventionKind, InterventionRecord,
+    InterventionSourceKind, OperatorActionRecord, OperatorAuditVerdict,
 };
 use thala_domain::measurement::{cohort_item_key, TAXONOMY_REVISION};
 use thala_store::connection::{open_checked, StoreConnectionReceipt, StoreError};
@@ -134,7 +137,7 @@ struct RetractArgs {
     reason: String,
 }
 
-/// 執行 `thala intervene`。尚未交付的子命令回 `NOT_IMPLEMENTED`（退出碼 2）。
+/// 執行 `thala intervene`。
 pub(crate) fn run(
     args: &InterveneArgs,
     config: &DaemonConfig,
@@ -142,13 +145,286 @@ pub(crate) fn run(
 ) -> Result<String, CliError> {
     match &args.command {
         InterveneCommand::Record(record) => handle_record(record, config, environment),
+        InterveneCommand::Unclassified(unclassified) => {
+            handle_unclassified(unclassified, config, environment)
+        }
         InterveneCommand::ConfirmWitness(confirm) => {
             handle_confirm_witness(confirm, config, environment)
         }
         InterveneCommand::Retract(retract) => handle_retract(retract, config),
         InterveneCommand::FollowUp(follow_up) => handle_follow_up(follow_up, config),
-        _ => Err(CliError::Input(super::NOT_IMPLEMENTED)),
     }
+}
+
+/// 歸類時共用的凍結映射與 ops 稽核結果（§6.4 第 4～5 點）。
+struct OpsView<'a> {
+    actions: &'a [OperatorActionRecord],
+    unclassified: &'a [String],
+    command_map: &'a [CommandClassRecord],
+    taxonomy_revision: String,
+}
+
+/// §6.4 第 4～5 點：無 `--classify` 列出未分類的變更動作；有則依凍結命令映射歸類（K 只能取候選；§6.3）。
+/// ops.jsonl 以環境變數 `THALA_OPS_LOG` 唯讀匯入；未設定、不可讀、格式錯或鏈斷一律 `REFUSED`（fail-closed）。
+fn handle_unclassified(
+    args: &UnclassifiedArgs,
+    config: &DaemonConfig,
+    environment: &BTreeMap<String, String>,
+) -> Result<String, CliError> {
+    let ops_path = ops_log_path(environment)?;
+    let receipt = open_checked(
+        Path::new(&config.paths.state_db),
+        &crate::cli::current_schema_range(),
+        true,
+    )
+    .map_err(|_| CliError::Store)?;
+    let (command_map, taxonomy_revision) =
+        match load_active_measurement_freeze(&receipt).map_err(|_| CliError::Store)? {
+            Some((freeze, _)) => (freeze.command_map, freeze.taxonomy_revision),
+            None => (Vec::new(), TAXONOMY_REVISION.to_owned()),
+        };
+    let classified = load_interventions(&receipt)
+        .map_err(|_| CliError::Store)?
+        .into_iter()
+        .filter_map(|record| record.op_id)
+        .collect::<BTreeSet<_>>();
+    let decision_kinds =
+        ops::load_decision_kinds_by_op_id(&receipt).map_err(|_| CliError::Store)?;
+    let actions = ops::load_ops_actions(&ops_path).map_err(ops_load_refused)?;
+    let (verdict, _) = ops::ops_audit(&actions, &classified, &decision_kinds, &command_map);
+    let unclassified = match verdict {
+        OperatorAuditVerdict::Clean => Vec::new(),
+        OperatorAuditVerdict::Unclassified { op_ids } => op_ids,
+        OperatorAuditVerdict::ChainBroken { at_op_id } => {
+            eprintln!("ops.jsonl 雜湊鏈斷於 {at_op_id}，未分類清單不可信");
+            return Err(CliError::Rejected("ops 鏈斷裂（REFUSED）"));
+        }
+        OperatorAuditVerdict::Missing => {
+            return Err(CliError::Rejected(
+                "ops.jsonl 無任何紀錄，稽核不得視為 Clean（REFUSED）",
+            ));
+        }
+    };
+    let view = OpsView {
+        actions: &actions,
+        unclassified: &unclassified,
+        command_map: &command_map,
+        taxonomy_revision,
+    };
+    match args.classify.as_deref() {
+        None => Ok(format_unclassified(&view)),
+        Some(op_id) => classify_unclassified_op(&receipt, args, op_id, &view),
+    }
+}
+
+/// 列出未分類動作：每筆含 op_id、command、旗標名與候選種類（只顯示名稱，不顯示旗標值）。
+fn format_unclassified(view: &OpsView<'_>) -> String {
+    if view.unclassified.is_empty() {
+        return "未分類的營運動作：無".to_owned();
+    }
+    let mut lines = vec![format!(
+        "未分類的營運動作 {} 筆（以 --classify OP [--as K] --reason R [--signoff S] 歸類）：",
+        view.unclassified.len()
+    )];
+    for op_id in view.unclassified {
+        let Some(action) = view.actions.iter().find(|action| &action.op_id == op_id) else {
+            continue;
+        };
+        let candidates = kind_names(&candidate_intervention_kinds(action, view.command_map));
+        lines.push(format!(
+            "{op_id}\tcommand={}\tflags={}\tcandidates={candidates}",
+            action.command,
+            action.flag_names.join(",")
+        ));
+    }
+    lines.join("\n")
+}
+
+/// `--classify OP`：只接受未分類的變更動作；K 必須在映射候選內，候選唯一時可省略 `--as`（§6.4 第 4 點）。
+/// 不計入種類必須有 `--signoff`（SQL CHECK 亦擋）；`break_glass` 不經此路徑（§6.5）；
+/// `malfunction_decision` 綁該動作在 `decision_clock.op_id` 上唯一的 decision（§6.2 第 2 點）。
+fn classify_unclassified_op(
+    receipt: &StoreConnectionReceipt,
+    args: &UnclassifiedArgs,
+    op_id: &str,
+    view: &OpsView<'_>,
+) -> Result<String, CliError> {
+    let reason = args
+        .reason
+        .as_deref()
+        .ok_or(CliError::Input("--classify 必須搭配 --reason"))?;
+    let detail = NonEmptyString::new(reason).map_err(|_| CliError::Input("--reason 不能為空"))?;
+    let action = view
+        .actions
+        .iter()
+        .find(|action| action.op_id == op_id)
+        .ok_or(CliError::Rejected("ops.jsonl 找不到此 op_id（REFUSED）"))?;
+    if !view.unclassified.iter().any(|pending| pending == op_id) {
+        eprintln!("{op_id} 已分類、不是變更動作，或依映射自動不計入");
+        return Err(CliError::Rejected("此動作不需人工歸類（REFUSED）"));
+    }
+
+    let candidates = candidate_intervention_kinds(action, view.command_map);
+    let kind = match args.as_kind.as_deref() {
+        Some(raw) => {
+            let kind = parse_kind(raw)?;
+            if !candidates.contains(&kind) {
+                eprintln!("{raw} 不在此動作的映射候選內：{}", kind_names(&candidates));
+                return Err(CliError::Rejected(
+                    "介入種類不在凍結映射的候選內（REFUSED）",
+                ));
+            }
+            kind
+        }
+        None => {
+            let listed = candidates.iter().copied().collect::<Vec<_>>();
+            match listed.as_slice() {
+                [only] => *only,
+                _ => {
+                    eprintln!(
+                        "映射候選不唯一，必須以 --as 指定介入種類：{}",
+                        kind_names(&candidates)
+                    );
+                    return Err(CliError::Rejected(
+                        "映射候選不唯一，必須以 --as 指定（REFUSED）",
+                    ));
+                }
+            }
+        }
+    };
+    if kind == InterventionKind::BreakGlass {
+        eprintln!("break_glass 須以 thala intervene record --kind break_glass 登記（§6.5）");
+        return Err(CliError::Rejected(
+            "break_glass 不能經 unclassified 歸類（REFUSED）",
+        ));
+    }
+    let signoff = args
+        .signoff
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let counted = !not_counted_intervention_kinds().contains(&kind);
+    if !counted && signoff.is_none() {
+        eprintln!(
+            "不計入種類 {} 必須以 --signoff 附 owner 簽註",
+            kind_name(kind)
+        );
+        return Err(CliError::Rejected("不計入種類必須附 owner 簽註（REFUSED）"));
+    }
+    let claim = validate_claim(action.claim.as_deref().ok_or(CliError::Rejected(
+        "此動作沒有 claim，只能歸為 break_glass（REFUSED）",
+    ))?)?;
+    let decision = if kind == InterventionKind::MalfunctionDecision {
+        Some(decision_bound_to_op(receipt, op_id)?)
+    } else {
+        None
+    };
+
+    let now = unix_now();
+    let record = InterventionRecord {
+        id: String::new(),
+        claim: Some(claim),
+        freeze: None, // store 依 active 凍結補 freeze
+        taxonomy_revision: view.taxonomy_revision.clone(),
+        kind,
+        source: InterventionSourceKind::ClassifiedFromOperatorAction,
+        actions: BTreeSet::new(),
+        detail,
+        decision,
+        op_id: Some(op_id.to_owned()),
+        signoff,
+        detection_key: None,
+        // 事件時刻取 hook 記錄的動作時刻（秒，且不晚於現在）。
+        occurred_unix: (action.at_unix_ms / 1_000).min(now),
+        recorded_unix: now,
+        recorded_seq: Seq(0),
+    };
+    let written = record_intervention(receipt, &record, None).map_err(classify_write_error)?;
+    Ok(format!(
+        "已歸類營運動作 {op_id} 為 {}（{}）；介入 {}",
+        kind_name(kind),
+        if counted { "計入" } else { "不計入" },
+        written.id
+    ))
+}
+
+/// `malfunction_decision` 必須綁該動作的 decision：`decision_clock.op_id` 唯一對到一筆 decision。
+fn decision_bound_to_op(connection: &Connection, op_id: &str) -> Result<DecisionId, CliError> {
+    let ids = connection
+        .prepare("SELECT decision_id FROM decision_clock WHERE op_id = ?1 ORDER BY decision_id")
+        .and_then(|mut statement| {
+            statement
+                .query_map([op_id], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<String>, _>>()
+        })
+        .map_err(|_| CliError::Store)?;
+    match ids.as_slice() {
+        [id] => Ok(DecisionId::from(id.clone())),
+        _ => {
+            eprintln!("此動作沒有唯一綁定的 decision（decision_clock.op_id），無法歸為 malfunction_decision");
+            Err(CliError::Rejected(
+                "malfunction_decision 必須綁定該動作的 decision（REFUSED）",
+            ))
+        }
+    }
+}
+
+/// `THALA_OPS_LOG`：容器內唯讀匯入的 ops.jsonl 路徑（未設定或空白 → `REFUSED`）。
+fn ops_log_path(environment: &BTreeMap<String, String>) -> Result<PathBuf, CliError> {
+    match environment
+        .get("THALA_OPS_LOG")
+        .filter(|value| !value.trim().is_empty())
+    {
+        Some(path) => Ok(PathBuf::from(path)),
+        None => {
+            eprintln!("未設定 THALA_OPS_LOG（ops.jsonl 唯讀匯入路徑）");
+            Err(CliError::Rejected(
+                "未設定 THALA_OPS_LOG，無法讀取 ops.jsonl（REFUSED）",
+            ))
+        }
+    }
+}
+
+fn ops_load_refused(error: OpsLoadError) -> CliError {
+    let reason = match error {
+        OpsLoadError::Missing => "檔案不存在",
+        OpsLoadError::Unreadable => "無法讀取",
+        OpsLoadError::Malformed => "格式錯誤",
+    };
+    eprintln!("ops.jsonl 唯讀匯入失敗：{reason}");
+    CliError::Rejected("ops.jsonl 不存在、不可讀或格式錯誤（REFUSED）")
+}
+
+fn classify_write_error(error: StoreError) -> CliError {
+    let refused = match &error {
+        StoreError::InvalidData(message) => message.starts_with("REFUSED"),
+        StoreError::Sqlite(error) => {
+            error.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation)
+        }
+        _ => false,
+    };
+    eprintln!("{error}");
+    if refused {
+        CliError::Rejected("歸類被拒（REFUSED）")
+    } else {
+        CliError::Store
+    }
+}
+
+fn kind_name(kind: InterventionKind) -> String {
+    serde_json::to_value(kind)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+fn kind_names(kinds: &BTreeSet<InterventionKind>) -> String {
+    kinds
+        .iter()
+        .map(|kind| kind_name(*kind))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// §6.5 第 3 點：登記 break-glass 的 bug issue 並排入 forge worker 讀回；CLI 不持有 token、也不等待。

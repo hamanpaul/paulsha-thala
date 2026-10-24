@@ -12,19 +12,30 @@ use std::path::Path;
 use std::process::Output;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::Connection;
+use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest as _, Sha256};
 use thala_daemon::cli_m5::ops::{audit_ops_file, audit_ops_log};
 use thala_daemon::cli_m5::witness::witness_scan_once;
+use thala_domain::agent::HarnessKind;
 use thala_domain::decision::{Decision, DecisionKind, FinalApproval};
+use thala_domain::digest::Digest;
+use thala_domain::ids::BuildId;
 use thala_domain::ids::{CandidateId, ClaimId, DecisionId, NonEmptyString, Seq, WorkDiffId};
+use thala_domain::intervention::{
+    candidate_intervention_kinds, classify_operator_action, OperatorActionClassKind,
+};
 use thala_domain::intervention::{
     counted_intervention_kinds, violates_direct_rescue, InterventionActionKind, InterventionKind,
     InterventionRecord, InterventionSourceKind,
 };
 use thala_domain::intervention::{CommandClassRecord, OperatorActionRecord, OperatorAuditVerdict};
 use thala_domain::intervention::{WitnessMismatchKind, WitnessVerdict};
+use thala_domain::measurement::{
+    freeze_digest, LaneKind, MeasurementFreezeRecord, RouteVersionKind, StatDefinitionKind,
+    SuspensionClockKind, WallClockPolicyKind,
+};
 use thala_domain::measurement::{unattributed_break_glass, TAXONOMY_REVISION};
+use thala_domain::trial::{EnvelopeLimitKind, HarnessEnvelopeRecord, TrialEnvelopeRecord};
 use thala_store::connection::StoreError;
 
 fn run_cli(args: &[&str]) -> Output {
@@ -92,18 +103,7 @@ fn m5_wp5_intervene_help_lists_subcommands() {
 
 #[test]
 fn m5_wp5_unimplemented_handlers_exit_2() {
-    let cases: &[&[&str]] = &[
-        &["intervene", "unclassified"],
-        &[
-            "intervene",
-            "unclassified",
-            "--classify",
-            "op-1",
-            "--reason",
-            "triage",
-        ],
-        &["ops", "receipt", "--op", "op-1", "--head", "abc123"],
-    ];
+    let cases: &[&[&str]] = &[&["ops", "receipt", "--op", "op-1", "--head", "abc123"]];
     for args in cases {
         let output = run_cli(args);
         assert_eq!(
@@ -2013,4 +2013,798 @@ fn m5_aud10_store_decision_kind_by_op_id_not_auto_not_counted() {
         "decision_clock.op_id 對到 reject 或完全沒有對應，都不得自動不計入"
     );
     assert!(not_counted.is_empty());
+}
+
+// ---- WP5-8：`intervene unclassified`（§4.14、§6.3、§6.4 第 4 點；F-AUD8、F-INT9）----
+
+const OPS_LOG_ENV: &str = "THALA_OPS_LOG";
+
+/// 凍結命令映射（§6.4 第 4 點列舉的內容）；WP5-8 fixture 以此安裝 active 凍結。
+fn frozen_command_map() -> Vec<CommandClassRecord> {
+    fn entry(command: &str, flags: &[&str], kinds: &[InterventionKind]) -> CommandClassRecord {
+        CommandClassRecord {
+            command: command.to_owned(),
+            flag_names: flags.iter().map(|flag| (*flag).to_owned()).collect(),
+            kinds: kinds.iter().copied().collect(),
+        }
+    }
+    vec![
+        entry("exec submit", &[], &[InterventionKind::Submission]),
+        entry(
+            "exec decide",
+            &[],
+            &[
+                InterventionKind::FinalApproval,
+                InterventionKind::SpecQuestionAnswer,
+                InterventionKind::UnqualifiedReapproval,
+                InterventionKind::MalfunctionDecision,
+            ],
+        ),
+        entry(
+            "exec cancel",
+            &[],
+            &[InterventionKind::ManualRetry, InterventionKind::Takeover],
+        ),
+        entry(
+            "exec refresh",
+            &["--agents"],
+            &[InterventionKind::ManualAgentSwitch],
+        ),
+        entry("sync-creds", &[], &[InterventionKind::DataSupplement]),
+        entry(
+            "exec release install",
+            &[],
+            &[
+                InterventionKind::ManualGitFix,
+                InterventionKind::BypassOverride,
+            ],
+        ),
+        entry(
+            "exec release promote",
+            &[],
+            &[
+                InterventionKind::ManualGitFix,
+                InterventionKind::BypassOverride,
+            ],
+        ),
+        entry("exec reconcile", &[], &[InterventionKind::ForcedReconcile]),
+        entry("up", &[], &[InterventionKind::ManualRetry]),
+        entry("down", &[], &[InterventionKind::ManualRetry]),
+        entry("restart", &[], &[InterventionKind::ManualRetry]),
+        entry("exec trial suspend", &[], &[InterventionKind::ManualRetry]),
+        entry("exec trial resume", &[], &[InterventionKind::ManualRetry]),
+        entry("exec intervene record", &[], &[]),
+        entry("exec trial lane open", &[], &[]),
+        entry("exec report", &["--finalize"], &[]),
+    ]
+}
+
+/// 安裝含凍結 `command_map` 的 active 凍結；其餘欄位與 thala-store 的 sample_freeze 同值。
+fn install_frozen_command_map(config: &thala_daemon::config::DaemonConfig) {
+    let mut freeze = MeasurementFreezeRecord {
+        freeze_digest: Digest([0; 32]),
+        schema_version: 1,
+        source_repo: "owner/repo".into(),
+        rc_build_id: BuildId(Digest([9; 32])),
+        target_repo: "owner/target".into(),
+        trial_branch: "m5-trial".into(),
+        inject_branch: "m5-inject".into(),
+        evidence_branch: "m5-evidence".into(),
+        base_commit: "a".repeat(40),
+        issue_registry_digest: Digest([1; 32]),
+        taxonomy_revision: TAXONOMY_REVISION.into(),
+        counted_kinds: counted_intervention_kinds(),
+        min_cohort_items: 8,
+        wall_limit_secs: 172_800,
+        wall_clock_policy: WallClockPolicyKind::ExcludeFinalApprovalWait,
+        suspension_clock: SuspensionClockKind::ExcludeSuspended,
+        approval_wait_cap_secs: 43_200,
+        deduction_total_cap_secs: 86_400,
+        mean_intervention_max_milli: 1_000,
+        zero_intervention_min_milli: 750,
+        cost_ratio_max_milli: 1_500,
+        statistic: StatDefinitionKind::NearestRank,
+        regression_window_secs: 604_800,
+        parallel_window_secs: 1_800,
+        parallel_min_active_claims: 3,
+        parallel_gap_tolerance_secs: 300,
+        price_table_digest: Digest([2; 32]),
+        control_group_schema_revision: "m5-control-1".into(),
+        size_rule_revision: "m5-size-1".into(),
+        route_version: RouteVersionKind::Full,
+        tier_set_revision: "tier-1".into(),
+        tier_set_digest: Digest([3; 32]),
+        command_map: frozen_command_map(),
+        envelope: TrialEnvelopeRecord {
+            per_harness: vec![HarnessEnvelopeRecord {
+                harness: HarnessKind::Pi,
+                model: Some("gemini-4-argon".into()),
+                profile: Some("vertex".into()),
+                limit: EnvelopeLimitKind::KiloTokens(10_000),
+            }],
+            per_claim_job_max: 24,
+            warn_basis_points: 8_000,
+            suspend_basis_points: 10_000,
+            max_consecutive_429: 6,
+            cooldown_secs: 300,
+            throttle_suspend_secs: 7_200,
+        },
+        lane_caps: BTreeMap::from([(LaneKind::Coverage, 6), (LaneKind::FaultInjection, 14)]),
+        skip_cap: 1,
+        break_glass_readiness_threshold: 2,
+        rc_subset_fixtures: vec!["F-RC1".into()],
+        follow_up_issue_authors: BTreeSet::from(["owner".to_owned()]),
+        follow_up_check_max_age_secs: 86_400,
+        break_glass_event_gap_secs: 1_800,
+        child_allowance_cap: None,
+        judgment_outbound_revision: "m5-outbound-1".into(),
+    };
+    freeze.freeze_digest = freeze_digest(&freeze);
+    let connection = thala_store::connection::open_path(common::cli::state_db(config))
+        .expect("open isolated state read-write");
+    thala_store::write::install_measurement_freeze(&connection, &freeze, 1_700_000_000)
+        .expect("install fixture freeze");
+}
+
+/// 一行 ops.jsonl 的欄位；hash 鏈由 `chain_of` 串接。
+#[derive(Clone)]
+struct OpRow {
+    op_id: String,
+    command: String,
+    flags: Vec<String>,
+    claim: Option<String>,
+    purpose: Option<String>,
+}
+
+fn op_row(op_id: &str, command: &str, flags: &[&str], claim: Option<&str>) -> OpRow {
+    OpRow {
+        op_id: op_id.to_owned(),
+        command: command.to_owned(),
+        flags: flags.iter().map(|flag| (*flag).to_owned()).collect(),
+        claim: claim.map(str::to_owned),
+        purpose: None,
+    }
+}
+
+fn chain_of(rows: &[OpRow]) -> Vec<OperatorActionRecord> {
+    let mut previous = GENESIS_HASH.to_owned();
+    rows.iter()
+        .map(|row| {
+            let hash = format!(
+                "{:x}",
+                Sha256::digest(
+                    format!(
+                        "{previous}|{}|{}|{}",
+                        row.op_id,
+                        row.command,
+                        row.flags.join(",")
+                    )
+                    .as_bytes()
+                )
+            );
+            let record = OperatorActionRecord {
+                op_id: row.op_id.clone(),
+                at_unix_ms: 1_700_000_000_000,
+                command: row.command.clone(),
+                flag_names: row.flags.clone(),
+                mutating: true,
+                claim: row.claim.clone(),
+                declared_purpose: row.purpose.clone(),
+                prev_hash: previous.clone(),
+                hash: hash.clone(),
+            };
+            previous = hash;
+            record
+        })
+        .collect()
+}
+
+/// 隔離的 CLI 設定；`ops_log` 有值時以 `THALA_OPS_LOG` 指向 fixture 的 ops.jsonl（只經子行程環境傳入）。
+fn config_with_ops_log(
+    runtime: &common::TestRuntime,
+    ops_log: Option<&Path>,
+) -> thala_daemon::config::DaemonConfig {
+    let mut config = common::cli::config(runtime).expect("build injected CLI config");
+    if let Some(path) = ops_log {
+        config.inherited_env.insert(
+            OPS_LOG_ENV.to_owned(),
+            path.to_str().expect("UTF-8 temp path").to_owned(),
+        );
+    }
+    config
+}
+
+fn kind_name(kind: InterventionKind) -> String {
+    serde_json::to_value(kind)
+        .expect("kind serializes")
+        .as_str()
+        .expect("kind is a string")
+        .to_owned()
+}
+
+fn kind_names(kinds: &BTreeSet<InterventionKind>) -> String {
+    kinds
+        .iter()
+        .map(|kind| kind_name(*kind))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn classify_args<'a>(
+    op_id: &'a str,
+    as_kind: Option<&'a str>,
+    signoff: Option<&'a str>,
+) -> Vec<&'a str> {
+    let mut args = vec![
+        "intervene",
+        "unclassified",
+        "--classify",
+        op_id,
+        "--reason",
+        "fixture reason",
+    ];
+    if let Some(kind) = as_kind {
+        args.extend(["--as", kind]);
+    }
+    if let Some(signoff) = signoff {
+        args.extend(["--signoff", signoff]);
+    }
+    args
+}
+
+fn classified_op_ids(connection: &Connection) -> BTreeSet<String> {
+    let mut statement = connection
+        .prepare("SELECT op_id FROM interventions WHERE op_id IS NOT NULL")
+        .expect("prepare classified op ids");
+    statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .expect("query classified op ids")
+        .collect::<Result<_, _>>()
+        .expect("collect classified op ids")
+}
+
+/// 以 op_id 取得已寫入的分類列：(kind, source, signoff, decision_id)。
+fn classified_row(
+    connection: &Connection,
+    op_id: &str,
+) -> Option<(String, String, Option<String>, Option<String>)> {
+    connection
+        .query_row(
+            "SELECT kind, source, signoff, decision_id FROM interventions WHERE op_id = ?1",
+            params![op_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()
+        .expect("query classified row")
+}
+
+fn count_for_op(connection: &Connection, op_id: &str) -> i64 {
+    connection
+        .query_row(
+            "SELECT count(*) FROM interventions WHERE op_id = ?1",
+            params![op_id],
+            |row| row.get(0),
+        )
+        .expect("count classified rows")
+}
+
+/// 直接建立綁 op_id 的 decision（與 store 的 `decision_clock.op_id` 同形）；不改行程環境變數，避免與其他測試競態。
+fn insert_fixture_decision(connection: &Connection, decision: &str, claim: &str, op_id: &str) {
+    let kind = DecisionKind::BlockedResolved {
+        reason_resolved: "fixture".to_owned(),
+    };
+    let content = serde_json::to_string(&kind).expect("serialize decision kind");
+    connection
+        .execute(
+            "INSERT INTO decisions(decision_id, claim_id, kind, content_json, created_seq)
+             VALUES (?1, ?2, 'blocked_resolved', ?3, 1)",
+            params![decision, claim, content],
+        )
+        .expect("insert fixture decision");
+    connection
+        .execute(
+            "INSERT INTO decision_clock(decision_id, decided_unix, op_id) VALUES (?1, 1700000000, ?2)",
+            params![decision, op_id],
+        )
+        .expect("insert fixture decision clock");
+}
+
+#[test]
+fn m5_aud8_classification_restricted_to_frozen_command_map() {
+    let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
+    let base = config_with_ops_log(&runtime, None);
+    seed_claim(&runtime, &base, "claim-aud8");
+    install_frozen_command_map(&base);
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let ops_path = dir.path().join("ops.jsonl");
+    let chain = chain_of(&[
+        op_row("op-cancel", "exec cancel", &[], Some("claim-aud8")),
+        op_row("op-unlisted", "exec mystery", &[], Some("claim-aud8")),
+        op_row("op-submit", "exec submit", &[], Some("claim-aud8")),
+    ]);
+    write_ops_log(&ops_path, &chain);
+    let config = config_with_ops_log(&runtime, Some(&ops_path));
+    let state = thala_store::connection::open_path(common::cli::state_db(&config))
+        .expect("open isolated state read-write");
+    let map = frozen_command_map();
+
+    // 映射只有 exec cancel 的候選；未列命令的候選＝全部介入種類（§6.4 第 4 點，預設計入）。
+    let (verdict, not_counted) =
+        audit_ops_file(&ops_path, &BTreeSet::new(), &BTreeMap::new(), &map);
+    assert_eq!(
+        verdict,
+        OperatorAuditVerdict::Unclassified {
+            op_ids: vec!["op-cancel".to_owned(), "op-unlisted".to_owned()],
+        },
+        "未分類的變更動作必須列為 Unclassified，自動不計入的 submit 不列入"
+    );
+    assert_eq!(not_counted, BTreeSet::from(["op-submit".to_owned()]));
+
+    // 列出：候選種類必須顯示；自動不計入者不列。
+    let listing = common::cli::run(&runtime, &config, &["intervene", "unclassified"])
+        .expect("run thala intervene unclassified");
+    assert_eq!(listing.status.code(), Some(0), "{}", stderr_text(&listing));
+    let listing_text = stdout_text(&listing);
+    assert!(listing_text.contains("op-cancel"), "{listing_text}");
+    assert!(listing_text.contains("op-unlisted"), "{listing_text}");
+    assert!(!listing_text.contains("op-submit"), "{listing_text}");
+    assert!(listing_text.contains("takeover"), "{listing_text}");
+    assert!(listing_text.contains("manual_retry"), "{listing_text}");
+
+    // 未設定 THALA_OPS_LOG → REFUSED（退出 3），不得猜測路徑。
+    let no_log = config_with_ops_log(&runtime, None);
+    let unset = common::cli::run(&runtime, &no_log, &["intervene", "unclassified"])
+        .expect("run thala intervene unclassified");
+    assert_eq!(unset.status.code(), Some(3), "{}", stderr_text(&unset));
+
+    // --as 不在候選內（exec cancel 只有 manual_retry／takeover）→ REFUSED，不寫列。
+    let outside = common::cli::run(
+        &runtime,
+        &config,
+        &classify_args("op-cancel", Some("submission"), Some("SIG-AUD8-0")),
+    )
+    .expect("run thala intervene unclassified");
+    assert_eq!(outside.status.code(), Some(3), "{}", stderr_text(&outside));
+    assert_eq!(count_for_op(&state, "op-cancel"), 0);
+
+    // 映射不唯一（兩個候選）而省略 --as → REFUSED，要求指定。
+    let ambiguous = common::cli::run(&runtime, &config, &classify_args("op-cancel", None, None))
+        .expect("run thala intervene unclassified");
+    assert_eq!(
+        ambiguous.status.code(),
+        Some(3),
+        "{}",
+        stderr_text(&ambiguous)
+    );
+    assert!(
+        stderr_text(&ambiguous).contains("--as"),
+        "{}",
+        stderr_text(&ambiguous)
+    );
+    assert_eq!(count_for_op(&state, "op-cancel"), 0);
+
+    // 候選內的 K（takeover）被接受：source=classified_from_operator_action、claim 取自 action。
+    let accepted = common::cli::run(
+        &runtime,
+        &config,
+        &classify_args("op-cancel", Some("takeover"), None),
+    )
+    .expect("run thala intervene unclassified");
+    assert_eq!(
+        accepted.status.code(),
+        Some(0),
+        "{}",
+        stderr_text(&accepted)
+    );
+    let stored = classified_row(&state, "op-cancel").expect("classified row written");
+    assert_eq!(stored.0, "takeover");
+    assert_eq!(stored.1, "classified_from_operator_action");
+    assert_eq!(stored.2, None, "計入種類不需簽註");
+    let claim: Option<String> = state
+        .query_row(
+            "SELECT claim_id FROM interventions WHERE op_id = 'op-cancel'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("claim column");
+    assert_eq!(claim.as_deref(), Some("claim-aud8"));
+
+    // 自動不計入（exec submit）不需人工歸類 → REFUSED。
+    let auto = common::cli::run(&runtime, &config, &classify_args("op-submit", None, None))
+        .expect("run thala intervene unclassified");
+    assert_eq!(auto.status.code(), Some(3), "{}", stderr_text(&auto));
+    assert_eq!(count_for_op(&state, "op-submit"), 0);
+
+    // 未列命令：省略 --as 有多個候選 → REFUSED。
+    let unlisted_default =
+        common::cli::run(&runtime, &config, &classify_args("op-unlisted", None, None))
+            .expect("run thala intervene unclassified");
+    assert_eq!(
+        unlisted_default.status.code(),
+        Some(3),
+        "{}",
+        stderr_text(&unlisted_default)
+    );
+    assert_eq!(count_for_op(&state, "op-unlisted"), 0);
+
+    // 不計入種類（submission）無 --signoff → REFUSED（CLI），且 SQL CHECK 亦擋下直寫。
+    let no_signoff = common::cli::run(
+        &runtime,
+        &config,
+        &classify_args("op-unlisted", Some("submission"), None),
+    )
+    .expect("run thala intervene unclassified");
+    assert_eq!(
+        no_signoff.status.code(),
+        Some(3),
+        "{}",
+        stderr_text(&no_signoff)
+    );
+    assert_eq!(count_for_op(&state, "op-unlisted"), 0);
+    let mut direct = store_intervention(Some("claim-aud8"), InterventionKind::Submission);
+    direct.source = InterventionSourceKind::ClassifiedFromOperatorAction;
+    direct.op_id = Some("op-unlisted".to_owned());
+    assert!(
+        thala_store::write::record_intervention(&state, &direct, None).is_err(),
+        "無 signoff 的不計入分類必須被 SQL CHECK 擋下"
+    );
+    assert_eq!(count_for_op(&state, "op-unlisted"), 0);
+
+    // 同一未列命令：候選內的不計入種類附 owner 簽註 → 接受。
+    let signed = common::cli::run(
+        &runtime,
+        &config,
+        &classify_args("op-unlisted", Some("submission"), Some("SIG-AUD8-1")),
+    )
+    .expect("run thala intervene unclassified");
+    assert_eq!(signed.status.code(), Some(0), "{}", stderr_text(&signed));
+    let stored = classified_row(&state, "op-unlisted").expect("signed row written");
+    assert_eq!(stored.0, "submission");
+    assert_eq!(stored.2.as_deref(), Some("SIG-AUD8-1"));
+
+    // 收尾：已分類者不再列為未分類；自動不計入的 submit 仍不計入；未分類清單為空。
+    let classified = classified_op_ids(&state);
+    let (verdict, not_counted) = audit_ops_file(&ops_path, &classified, &BTreeMap::new(), &map);
+    assert_eq!(verdict, OperatorAuditVerdict::Clean);
+    assert_eq!(not_counted, BTreeSet::from(["op-submit".to_owned()]));
+}
+
+#[test]
+fn m5_int9_gray_zone_table_classification() {
+    /// 人工歸類的路徑：Classify＝CLI 寫入預期種類；RecordOnly＝只能經 `intervene record`（REFUSED）；
+    /// DefaultCounted＝映射不唯一、預設計入：未指定 --as 或不計入種類無簽註皆 REFUSED。
+    #[derive(Clone, Copy)]
+    enum GrayOutcome {
+        Classify,
+        RecordOnly,
+        DefaultCounted,
+    }
+    struct GrayRow {
+        scenario: &'static str,
+        op_id: &'static str,
+        command: &'static str,
+        flags: &'static [&'static str],
+        claim: &'static str,
+        expected: InterventionKind,
+        outcome: GrayOutcome,
+    }
+    // §6.3 灰區表逐列。DefaultCounted 列的 expected 為「主 agent 若要歸為不計入」的種類（需 owner 簽註）。
+    const GRAY_ZONE_ROWS: [GrayRow; 10] = [
+        GrayRow {
+            scenario: "blocked 後回答 spec 本來要問的問題",
+            op_id: "op-int9-spec",
+            command: "exec decide",
+            flags: &[],
+            claim: "claim-int9",
+            expected: InterventionKind::SpecQuestionAnswer,
+            outcome: GrayOutcome::Classify,
+        },
+        GrayRow {
+            scenario: "憑證修復、sync-creds、補 token",
+            op_id: "op-int9-creds",
+            command: "sync-creds",
+            flags: &[],
+            claim: "claim-int9",
+            expected: InterventionKind::DataSupplement,
+            outcome: GrayOutcome::Classify,
+        },
+        GrayRow {
+            scenario: "額度耗盡或 provider 限流後手動續跑",
+            op_id: "op-int9-resume",
+            command: "exec trial resume",
+            flags: &["--note"],
+            claim: "claim-int9",
+            expected: InterventionKind::ManualRetry,
+            outcome: GrayOutcome::Classify,
+        },
+        GrayRow {
+            scenario: "因 Thala 誤判而多做一次 decide（綁該 decision）",
+            op_id: "op-int9-malfunction",
+            command: "exec decide",
+            flags: &[],
+            claim: "claim-int9",
+            expected: InterventionKind::MalfunctionDecision,
+            outcome: GrayOutcome::Classify,
+        },
+        GrayRow {
+            scenario: "P4 JEV 點未 qualified 的重新核准",
+            op_id: "op-int9-reapprove",
+            command: "exec decide",
+            flags: &[],
+            claim: "claim-int9",
+            expected: InterventionKind::UnqualifiedReapproval,
+            outcome: GrayOutcome::Classify,
+        },
+        GrayRow {
+            scenario: "手動換 agent／模型（refresh --agents 之外的指定）",
+            op_id: "op-int9-switch",
+            command: "exec refresh",
+            flags: &["--model"],
+            claim: "claim-int9",
+            expected: InterventionKind::ManualAgentSwitch,
+            outcome: GrayOutcome::Classify,
+        },
+        GrayRow {
+            scenario: "thala-ctl exec-root 白名單以外的變更（至少 break_glass）",
+            op_id: "op-int9-breakglass",
+            command: "exec-root fs-edit",
+            flags: &[],
+            claim: "claim-int9",
+            expected: InterventionKind::BreakGlass,
+            outcome: GrayOutcome::RecordOnly,
+        },
+        GrayRow {
+            scenario: "release install 做 RC hotfix",
+            op_id: "op-int9-hotfix",
+            command: "exec release install",
+            flags: &[],
+            claim: "claim-int9",
+            expected: InterventionKind::ManualGitFix,
+            outcome: GrayOutcome::Classify,
+        },
+        GrayRow {
+            scenario: "r4：父授權未涵蓋子名稱，Core 提問後主 agent 的回答",
+            op_id: "op-int9-childq",
+            command: "exec decide",
+            flags: &[],
+            claim: "claim-int9",
+            expected: InterventionKind::SpecQuestionAnswer,
+            outcome: GrayOutcome::DefaultCounted,
+        },
+        GrayRow {
+            scenario: "r4：子 claim reject 後父 Blocked 的處置",
+            op_id: "op-int9-childrej",
+            command: "exec decide",
+            flags: &[],
+            claim: "claim-int9",
+            expected: InterventionKind::SpecQuestionAnswer,
+            outcome: GrayOutcome::DefaultCounted,
+        },
+    ];
+
+    let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
+    let base = config_with_ops_log(&runtime, None);
+    seed_claim(&runtime, &base, "claim-int9");
+    install_frozen_command_map(&base);
+    let map = frozen_command_map();
+
+    let mut rows: Vec<OpRow> = GRAY_ZONE_ROWS
+        .iter()
+        .map(|row| op_row(row.op_id, row.command, row.flags, Some(row.claim)))
+        .collect();
+    rows.push(op_row(
+        "op-int9-final",
+        "exec decide",
+        &[],
+        Some("claim-int9"),
+    ));
+    rows.push(op_row(
+        "op-int9-submit",
+        "exec submit",
+        &[],
+        Some("claim-int9"),
+    ));
+    rows.push(OpRow {
+        purpose: Some("gc_readback".to_owned()),
+        ..op_row(
+            "op-int9-gc",
+            "exec-root m5 gc-readback",
+            &[],
+            Some("claim-int9"),
+        )
+    });
+    rows.push(OpRow {
+        purpose: Some("uid_probe".to_owned()),
+        ..op_row(
+            "op-int9-uid",
+            "exec-root m5 uid-probe",
+            &[],
+            Some("claim-int9"),
+        )
+    });
+    let chain = chain_of(&rows);
+    let dir = tempfile::tempdir().expect("temp dir");
+    let ops_path = dir.path().join("ops.jsonl");
+    write_ops_log(&ops_path, &chain);
+    let config = config_with_ops_log(&runtime, Some(&ops_path));
+    let state = thala_store::connection::open_path(common::cli::state_db(&config))
+        .expect("open isolated state read-write");
+    // MalfunctionDecision 必須綁該動作的 decision（decision_clock.op_id）。
+    insert_fixture_decision(
+        &state,
+        "dec-int9-malfunction",
+        "claim-int9",
+        "op-int9-malfunction",
+    );
+
+    for row in &GRAY_ZONE_ROWS {
+        let action = chain
+            .iter()
+            .find(|action| action.op_id == row.op_id)
+            .expect("gray-zone row has an action");
+        let candidates = candidate_intervention_kinds(action, &map);
+        let counted = counted_intervention_kinds().contains(&row.expected);
+        match row.outcome {
+            GrayOutcome::Classify => {
+                assert!(
+                    candidates.contains(&row.expected),
+                    "{}：映射候選 {} 不含預期種類",
+                    row.scenario,
+                    kind_names(&candidates)
+                );
+                assert_eq!(
+                    classify_operator_action(action, &map, None),
+                    OperatorActionClassKind::Unclassified,
+                    "{}：人工歸類列不得自動不計入",
+                    row.scenario
+                );
+                let as_kind = (candidates.len() > 1).then(|| kind_name(row.expected));
+                let signoff = (!counted).then_some("SIG-INT9-OWNER");
+                let output = common::cli::run(
+                    &runtime,
+                    &config,
+                    &classify_args(row.op_id, as_kind.as_deref(), signoff),
+                )
+                .expect("run thala intervene unclassified");
+                assert_eq!(
+                    output.status.code(),
+                    Some(0),
+                    "{}：{}",
+                    row.scenario,
+                    stderr_text(&output)
+                );
+                let stored = classified_row(&state, row.op_id)
+                    .unwrap_or_else(|| panic!("{}：未寫入分類列", row.scenario));
+                assert_eq!(stored.0, kind_name(row.expected), "{}", row.scenario);
+                assert_eq!(
+                    stored.1, "classified_from_operator_action",
+                    "{}",
+                    row.scenario
+                );
+                assert_eq!(
+                    stored.2.as_deref(),
+                    signoff,
+                    "{}：不計入須保留簽註",
+                    row.scenario
+                );
+                if row.expected == InterventionKind::MalfunctionDecision {
+                    assert_eq!(
+                        stored.3.as_deref(),
+                        Some("dec-int9-malfunction"),
+                        "{}：必須綁該動作的 decision",
+                        row.scenario
+                    );
+                }
+            }
+            GrayOutcome::RecordOnly => {
+                assert!(
+                    candidates.contains(&InterventionKind::BreakGlass),
+                    "{}：未列命令的候選應含 break_glass",
+                    row.scenario
+                );
+                for as_kind in [Some("break_glass"), None] {
+                    let output = common::cli::run(
+                        &runtime,
+                        &config,
+                        &classify_args(row.op_id, as_kind, None),
+                    )
+                    .expect("run thala intervene unclassified");
+                    assert_eq!(
+                        output.status.code(),
+                        Some(3),
+                        "{}：break_glass 不能經 unclassified 歸類：{}",
+                        row.scenario,
+                        stderr_text(&output)
+                    );
+                }
+                assert_eq!(count_for_op(&state, row.op_id), 0, "{}", row.scenario);
+            }
+            GrayOutcome::DefaultCounted => {
+                assert!(
+                    candidates.contains(&row.expected)
+                        && candidates
+                            .iter()
+                            .any(|kind| counted_intervention_kinds().contains(kind)),
+                    "{}：映射不唯一時候選須同時含計入與不計入",
+                    row.scenario
+                );
+                let no_as =
+                    common::cli::run(&runtime, &config, &classify_args(row.op_id, None, None))
+                        .expect("run thala intervene unclassified");
+                assert_eq!(no_as.status.code(), Some(3), "{}", row.scenario);
+                let unsigned = common::cli::run(
+                    &runtime,
+                    &config,
+                    &classify_args(row.op_id, Some(&kind_name(row.expected)), None),
+                )
+                .expect("run thala intervene unclassified");
+                assert_eq!(
+                    unsigned.status.code(),
+                    Some(3),
+                    "{}：不計入種類無簽註須 REFUSED：{}",
+                    row.scenario,
+                    stderr_text(&unsigned)
+                );
+                assert_eq!(count_for_op(&state, row.op_id), 0, "{}", row.scenario);
+            }
+        }
+    }
+
+    // 自動不計入（§6.4 第 4 點）：最終核准（op_id 對到 final_approval）、submit、固定 declared_purpose。
+    let final_approval = DecisionKind::FinalApproval(FinalApproval {
+        work_diff: WorkDiffId::from("diff-int9"),
+        spec_version: 1,
+        source_candidate: CandidateId::from("candidate-int9"),
+        ship_candidate_id: None,
+    });
+    let auto_cases: [(&str, &str, Option<DecisionKind>); 4] = [
+        ("最終核准", "op-int9-final", Some(final_approval.clone())),
+        ("提交 claim", "op-int9-submit", None),
+        ("exec-root m5 gc-readback", "op-int9-gc", None),
+        ("exec-root m5 uid-probe", "op-int9-uid", None),
+    ];
+    for (scenario, op_id, decision) in auto_cases {
+        let action = chain
+            .iter()
+            .find(|action| action.op_id == op_id)
+            .expect("auto row has an action");
+        assert_eq!(
+            classify_operator_action(action, &map, decision),
+            OperatorActionClassKind::NotCounted,
+            "{scenario}：應自動不計入"
+        );
+    }
+
+    // 收尾：未分類清單恰為 RecordOnly 與 DefaultCounted 列；CLI 列出的內容與之一致。
+    let classified = classified_op_ids(&state);
+    let decision_kinds = BTreeMap::from([("op-int9-final".to_owned(), final_approval)]);
+    let (verdict, not_counted) = audit_ops_file(&ops_path, &classified, &decision_kinds, &map);
+    assert_eq!(
+        verdict,
+        OperatorAuditVerdict::Unclassified {
+            op_ids: vec![
+                "op-int9-breakglass".to_owned(),
+                "op-int9-childq".to_owned(),
+                "op-int9-childrej".to_owned(),
+            ],
+        }
+    );
+    assert_eq!(
+        not_counted,
+        BTreeSet::from([
+            "op-int9-final".to_owned(),
+            "op-int9-submit".to_owned(),
+            "op-int9-gc".to_owned(),
+            "op-int9-uid".to_owned(),
+        ])
+    );
+    let listing = common::cli::run(&runtime, &config, &["intervene", "unclassified"])
+        .expect("run thala intervene unclassified");
+    assert_eq!(listing.status.code(), Some(0), "{}", stderr_text(&listing));
+    let listing_text = stdout_text(&listing);
+    for op_id in ["op-int9-breakglass", "op-int9-childq", "op-int9-childrej"] {
+        assert!(listing_text.contains(op_id), "{listing_text}");
+    }
+    assert!(!listing_text.contains("op-int9-spec"), "{listing_text}");
 }

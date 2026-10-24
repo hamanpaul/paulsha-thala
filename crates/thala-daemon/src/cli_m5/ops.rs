@@ -1,20 +1,22 @@
 //! M5 CLI 子命令 `ops`（規格 §4.14、§6.4）。
-//! WP5-7（本段）：ops.jsonl 唯讀匯入與稽核判定（報表與 `intervene unclassified` 共用）。
-//! `receipt` handler 由後續子任務實作，目前回「尚未實作」（退出碼 2）。
+//! WP5-7：ops.jsonl 唯讀匯入與稽核判定（報表與 `intervene unclassified` 共用）。
+//! WP5-9：ops 鏈簽收（`thala ops receipt`）與簽收比對包裝。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader};
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::Connection;
 use thala_domain::decision::{Decision, DecisionKind};
 use thala_domain::ids::ClaimId;
 use thala_domain::intervention::{
     classify_operator_action, operator_audit_verdict, CommandClassRecord, OperatorActionClassKind,
-    OperatorActionRecord, OperatorAuditVerdict,
+    OperatorActionRecord, OperatorAuditVerdict, OpsChainReceipt, WitnessVerdict,
 };
-use thala_store::connection::StoreError;
-use thala_store::facts::load_decisions;
+use thala_store::connection::{open_checked, StoreError};
+use thala_store::facts::{load_decisions, load_ops_chain_receipts};
+use thala_store::write::record_ops_chain_receipt;
 
 use crate::cli::CliError;
 use crate::config::DaemonConfig;
@@ -42,14 +44,95 @@ struct ReceiptArgs {
     head: String,
 }
 
-/// 執行 `thala ops`。WP5 骨架：所有子命令回 `NOT_IMPLEMENTED`（退出碼 2）。
+/// 執行 `thala ops`。WP5-9：實作 `receipt` 子命令。
 pub(crate) fn run(
     args: &OpsArgs,
     config: &DaemonConfig,
-    environment: &BTreeMap<String, String>,
+    _environment: &BTreeMap<String, String>,
 ) -> Result<String, CliError> {
-    let _ = (&args.command, config, environment);
-    Err(CliError::Input(super::NOT_IMPLEMENTED))
+    match &args.command {
+        OpsCommand::Receipt(args) => handle_receipt(args, config),
+    }
+}
+
+/// 檢查 op_id 格式：非空且為 `<unix_ms>-<seq>`。
+fn validate_op_id(op_id: &str) -> Result<(), CliError> {
+    let trimmed = op_id.trim();
+    if trimmed.is_empty() {
+        eprintln!("op_id 不能為空");
+        return Err(CliError::Input("op_id 不能為空"));
+    }
+    let mut parts = trimmed.split('-');
+    let unix_ms = parts.next();
+    let seq = parts.next();
+    let extra = parts.next();
+    match (unix_ms, seq, extra) {
+        (Some(ms), Some(sq), None)
+            if !ms.is_empty()
+                && !sq.is_empty()
+                && ms.chars().all(|c| c.is_ascii_digit())
+                && sq.chars().all(|c| c.is_ascii_digit())
+                && ms.parse::<u64>().is_ok()
+                && sq.parse::<u64>().is_ok() =>
+        {
+            Ok(())
+        }
+        _ => {
+            eprintln!("op_id 必須為非空格式 <unix_ms>-<seq>，收到了: {op_id}");
+            Err(CliError::Input("op_id 格式必須為 <unix_ms>-<seq>"))
+        }
+    }
+}
+
+/// 檢查 head_hash 格式：非空且為 64 位元 hex sha256 雜湊值。
+fn validate_head_hash(head: &str) -> Result<(), CliError> {
+    let trimmed = head.trim();
+    if trimmed.is_empty() {
+        eprintln!("head 不能為空");
+        return Err(CliError::Input("head 不能為空"));
+    }
+    if trimmed.len() != 64 || !trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+        eprintln!("head 必須為 64 位元 hex sha256 雜湊值：{head}");
+        return Err(CliError::Input("head 必須為 64 位元 sha256 雜湊值"));
+    }
+    Ok(())
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or_default()
+}
+
+/// §6.4 第 6 點、§4.14：容器內簽收 host ops 鏈的一行（由 thala-ctl hook 呼叫）。
+/// op_id 已簽收且 head 相同 → 冪等成功；head 不同 → REFUSED（退出碼 3）。
+fn handle_receipt(args: &ReceiptArgs, config: &DaemonConfig) -> Result<String, CliError> {
+    validate_op_id(&args.op)?;
+    validate_head_hash(&args.head)?;
+
+    let connection = open_checked(
+        Path::new(&config.paths.state_db),
+        &crate::cli::current_schema_range(),
+        true,
+    )
+    .map_err(|_| CliError::Store)?;
+
+    let now = unix_now();
+    match record_ops_chain_receipt(&connection, &args.op, &args.head, now) {
+        Ok(receipt) => Ok(format!(
+            "已簽收營運鏈 op_id {}（head={}，seq={}）",
+            receipt.op_id, receipt.head_hash, receipt.received_seq.0
+        )),
+        Err(StoreError::InvalidData(message)) if message.starts_with("REFUSED") => {
+            eprintln!("{message}");
+            Err(CliError::Rejected("ops receipt 簽收被拒（REFUSED）"))
+        }
+        Err(error) => {
+            eprintln!("寫入 ops 簽收失敗：{error}");
+            Err(CliError::Store)
+        }
+    }
 }
 
 /// ops.jsonl 唯讀匯入失敗的原因；呼叫者一律轉成 `OperatorAuditVerdict::Missing`（fail-closed）。
@@ -166,6 +249,23 @@ pub(crate) fn ops_audit(
     )
 }
 
+/// r2（§6.4 第 6 點）：包裝 `ops_receipt_verdict`，比對 actions 與已簽收 receipts。供 WP6 使用。
+pub fn receipt_verdicts(
+    actions: &[OperatorActionRecord],
+    receipts: &[OpsChainReceipt],
+) -> Vec<WitnessVerdict> {
+    thala_domain::intervention::ops_receipt_verdict(actions, receipts)
+}
+
+/// 唯讀載入已簽收 receipts 並以 `receipt_verdicts` 比對 actions。
+pub fn audit_ops_receipts(
+    actions: &[OperatorActionRecord],
+    connection: &Connection,
+) -> Result<Vec<WitnessVerdict>, StoreError> {
+    let receipts = load_ops_chain_receipts(connection)?;
+    Ok(receipt_verdicts(actions, &receipts))
+}
+
 /// 報表與 `intervene unclassified` 共用的檔案入口：讀 ops.jsonl（唯讀）後稽核。
 /// 檔案不存在、不可讀、格式錯或空檔 → `Missing`（fail-closed，不得當 Clean）。
 pub fn audit_ops_file(
@@ -194,4 +294,95 @@ pub fn audit_ops_log(
         &decision_kinds,
         command_map,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_op_id_accepts_valid_formats() {
+        assert!(validate_op_id("1700000000000-1").is_ok());
+        assert!(validate_op_id("0-0").is_ok());
+        assert!(validate_op_id("123456789-999").is_ok());
+    }
+
+    #[test]
+    fn validate_op_id_rejects_invalid_formats() {
+        assert!(validate_op_id("").is_err());
+        assert!(validate_op_id("   ").is_err());
+        assert!(validate_op_id("op-1").is_err());
+        assert!(validate_op_id("1700000000000").is_err());
+        assert!(validate_op_id("1700000000000-").is_err());
+        assert!(validate_op_id("-1").is_err());
+        assert!(validate_op_id("1700000000000-1-extra").is_err());
+        assert!(validate_op_id("abc-1").is_err());
+        assert!(validate_op_id("1-def").is_err());
+    }
+
+    #[test]
+    fn validate_head_hash_checks() {
+        assert!(validate_head_hash("").is_err());
+        assert!(validate_head_hash("short").is_err());
+        let valid_64 = "a".repeat(64);
+        assert!(validate_head_hash(&valid_64).is_ok());
+        let non_hex = format!("{}g", "a".repeat(63));
+        assert!(validate_head_hash(&non_hex).is_err());
+    }
+
+    #[test]
+    fn receipt_verdicts_detects_mismatch() {
+        let actions = vec![
+            OperatorActionRecord {
+                op_id: "1700000000000-1".to_owned(),
+                at_unix_ms: 1_700_000_000_000,
+                command: "exec submit".to_owned(),
+                flag_names: Vec::new(),
+                mutating: true,
+                claim: None,
+                declared_purpose: None,
+                prev_hash: "0".repeat(64),
+                hash: "a".repeat(64),
+            },
+            OperatorActionRecord {
+                op_id: "1700000000000-2".to_owned(),
+                at_unix_ms: 1_700_000_001_000,
+                command: "exec decide".to_owned(),
+                flag_names: Vec::new(),
+                mutating: true,
+                claim: None,
+                declared_purpose: None,
+                prev_hash: "a".repeat(64),
+                hash: "b".repeat(64),
+            },
+        ];
+        let matching_receipts = vec![
+            OpsChainReceipt {
+                op_id: "1700000000000-1".to_owned(),
+                head_hash: "a".repeat(64),
+                received_unix: 1_700_000_000,
+                received_seq: thala_domain::ids::Seq(1),
+            },
+            OpsChainReceipt {
+                op_id: "1700000000000-2".to_owned(),
+                head_hash: "b".repeat(64),
+                received_unix: 1_700_000_001,
+                received_seq: thala_domain::ids::Seq(2),
+            },
+        ];
+        assert!(receipt_verdicts(&actions, &matching_receipts).is_empty());
+
+        let mismatched_receipts = vec![OpsChainReceipt {
+            op_id: "1700000000000-2".to_owned(),
+            head_hash: "c".repeat(64),
+            received_unix: 1_700_000_001,
+            received_seq: thala_domain::ids::Seq(2),
+        }];
+        assert_eq!(
+            receipt_verdicts(&actions, &mismatched_receipts),
+            vec![WitnessVerdict::OpsReceiptMismatch {
+                op_id: "1700000000000-2".to_owned(),
+            }]
+        );
+    }
 }

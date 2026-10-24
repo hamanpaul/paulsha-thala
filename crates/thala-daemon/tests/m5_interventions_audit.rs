@@ -14,7 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest as _, Sha256};
-use thala_daemon::cli_m5::ops::{audit_ops_file, audit_ops_log};
+use thala_daemon::cli_m5::ops::{audit_ops_file, audit_ops_log, receipt_verdicts};
 use thala_daemon::cli_m5::witness::witness_scan_once;
 use thala_domain::agent::HarnessKind;
 use thala_domain::decision::{Decision, DecisionKind, FinalApproval};
@@ -103,7 +103,8 @@ fn m5_wp5_intervene_help_lists_subcommands() {
 
 #[test]
 fn m5_wp5_unimplemented_handlers_exit_2() {
-    let cases: &[&[&str]] = &[&["ops", "receipt", "--op", "op-1", "--head", "abc123"]];
+    // WP5 的所有子命令（intervene 與 ops receipt）皆已實作；本清單已收斂為空。
+    let cases: &[&[&str]] = &[];
     for args in cases {
         let output = run_cli(args);
         assert_eq!(
@@ -2906,4 +2907,175 @@ fn m5_int9_gray_zone_table_classification() {
         assert!(listing_text.contains(op_id), "{listing_text}");
     }
     assert!(!listing_text.contains("op-int9-spec"), "{listing_text}");
+}
+
+// ---- WP5-9：F-OPS1 ops 鏈簽收（`thala ops receipt`）與簽收比對（§6.4 第 6 點、§4.14）----
+
+#[test]
+fn m5_ops1_chain_receipt_detects_rewrite_before_receipt() {
+    // 半邊：待 WP5-11 補齊容器停機期間的 hook 補簽部分
+    let runtime = common::TestRuntime::new().expect("test runtime");
+    let config = common::cli::config(&runtime).expect("cli config");
+    let state =
+        thala_store::connection::open_path(common::cli::state_db(&config)).expect("open state db");
+
+    let specs = &[
+        ("1700000000000-1", "exec submit", true, None),
+        ("1700000000000-2", "exec decide", true, None),
+        ("1700000000000-3", "exec cancel", true, None),
+        ("1700000000000-4", "exec refresh", true, None),
+        ("1700000000000-5", "exec decide", true, None),
+    ];
+    let original_chain = ops_chain(specs);
+    assert_eq!(original_chain.len(), 5);
+
+    // 1. 輸入驗證：格式必須為 <unix_ms>-<seq>；head 必須為 64 位元 hex
+    let bad_op = common::cli::run(
+        &runtime,
+        &config,
+        &[
+            "ops",
+            "receipt",
+            "--op",
+            "invalid-op-id",
+            "--head",
+            &original_chain[0].hash,
+        ],
+    )
+    .expect("run ops receipt with bad op");
+    assert_eq!(
+        bad_op.status.code(),
+        Some(2),
+        "格式不符應為退出碼 2：stderr={}",
+        stderr_text(&bad_op)
+    );
+
+    let bad_head = common::cli::run(
+        &runtime,
+        &config,
+        &[
+            "ops",
+            "receipt",
+            "--op",
+            "1700000000000-1",
+            "--head",
+            "not-a-valid-sha256-hash",
+        ],
+    )
+    .expect("run ops receipt with bad head");
+    assert_eq!(
+        bad_head.status.code(),
+        Some(2),
+        "head 格式不符應為退出碼 2：stderr={}",
+        stderr_text(&bad_head)
+    );
+
+    // 2. 依序簽收前 3 行
+    for row in &original_chain[..3] {
+        let output = common::cli::run(
+            &runtime,
+            &config,
+            &["ops", "receipt", "--op", &row.op_id, "--head", &row.hash],
+        )
+        .expect("run ops receipt");
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "簽收應成功：op_id={} stderr={}",
+            row.op_id,
+            stderr_text(&output)
+        );
+        assert!(stdout_text(&output).contains(&row.op_id));
+    }
+
+    // 3. 冪等簽收：op_id 已簽收且 head 相同 → 成功
+    let idempotent = common::cli::run(
+        &runtime,
+        &config,
+        &[
+            "ops",
+            "receipt",
+            "--op",
+            &original_chain[2].op_id,
+            "--head",
+            &original_chain[2].hash,
+        ],
+    )
+    .expect("run idempotent ops receipt");
+    assert_eq!(
+        idempotent.status.code(),
+        Some(0),
+        "冪等簽收應成功：stderr={}",
+        stderr_text(&idempotent)
+    );
+
+    // 4. head 不符拒絕：op_id 已簽收但 head 不同 → REFUSED（退出碼 3）
+    let fake_head = "1111111111111111111111111111111111111111111111111111111111111111";
+    let refused = common::cli::run(
+        &runtime,
+        &config,
+        &[
+            "ops",
+            "receipt",
+            "--op",
+            &original_chain[2].op_id,
+            "--head",
+            fake_head,
+        ],
+    )
+    .expect("run conflicting ops receipt");
+    assert_eq!(
+        refused.status.code(),
+        Some(3),
+        "head 不符應為 REFUSED（退出碼 3）：stderr={}",
+        stderr_text(&refused)
+    );
+    assert!(
+        stderr_text(&refused).contains("REFUSED"),
+        "stderr 應包含 REFUSED：{}",
+        stderr_text(&refused)
+    );
+
+    // 5. 簽收比對：原始鏈無 mismatch
+    let stored_receipts =
+        thala_store::facts::load_ops_chain_receipts(&state).expect("load receipts");
+    assert_eq!(stored_receipts.len(), 3);
+    let verdicts = receipt_verdicts(&original_chain, &stored_receipts);
+    assert!(
+        verdicts.is_empty(),
+        "未改寫前應無 OpsReceiptMismatch：{verdicts:?}"
+    );
+
+    // 6. 竄改偵測：第 3 行被改寫（例如 command 改為 exec takeover）並重新計算後續鏈頭
+    let rewritten_specs = &[
+        ("1700000000000-1", "exec submit", true, None),
+        ("1700000000000-2", "exec decide", true, None),
+        ("1700000000000-3", "exec takeover", true, None), // 改寫
+        ("1700000000000-4", "exec refresh", true, None),
+        ("1700000000000-5", "exec decide", true, None),
+    ];
+    let rewritten_chain = ops_chain(rewritten_specs);
+    let verdicts = receipt_verdicts(&rewritten_chain, &stored_receipts);
+    assert_eq!(
+        verdicts,
+        vec![WitnessVerdict::OpsReceiptMismatch {
+            op_id: "1700000000000-3".to_owned(),
+        }],
+        "第 3 行改寫後應偵測出 OpsReceiptMismatch"
+    );
+
+    // 7. 漏行偵測：若第 3 行在日誌中消失，亦判定 OpsReceiptMismatch
+    let missing_row_chain: Vec<_> = original_chain
+        .iter()
+        .filter(|row| row.op_id != "1700000000000-3")
+        .cloned()
+        .collect();
+    let verdicts = receipt_verdicts(&missing_row_chain, &stored_receipts);
+    assert_eq!(
+        verdicts,
+        vec![WitnessVerdict::OpsReceiptMismatch {
+            op_id: "1700000000000-3".to_owned(),
+        }],
+        "第 3 行消失應判定 OpsReceiptMismatch"
+    );
 }

@@ -54,14 +54,8 @@ fn run_lane(runtime: &common::TestRuntime, config: &DaemonConfig, args: &[&str])
     common::cli::run(runtime, config, &full).expect("run thala trial lane")
 }
 
-/// 仍為 stub（回「尚未實作」、退出 2）的葉命令。已實作的 preflight、lane、issue、envelope 不在此列。
-const UNIMPLEMENTED_COMMANDS: &[&[&str]] = &[
-    &["freeze", "status"],
-    &["freeze", "supersede", "--reason", "r"],
-    &["throttle", "status"],
-    &["parallel-window", "certify"],
-    &["reservation", "audit"],
-];
+/// 仍為 stub（回「尚未實作」、退出 2）的葉命令。已實作的命令不在此列（WP4 全部 trial 葉命令已全數實作）。
+const UNIMPLEMENTED_COMMANDS: &[&[&str]] = &[];
 
 #[test]
 fn m5_wp4_trial_help_lists_all_subcommands() {
@@ -3085,5 +3079,220 @@ fn m5_clk8_deduction_caps_and_only_trial_usage_suspension_deducted() {
     assert_eq!(
         (raw, adjusted),
         (view.raw_wall_secs, view.adjusted_wall_secs)
+    );
+}
+
+#[test]
+fn m5_wp4_freeze_status_supersede_roundtrip() {
+    let site = Site::new(true);
+
+    // 1. 初始無 active 凍結：status 回 none、supersede 回 REFUSED（退出 3）。
+    let out = run_lane(&site.runtime, &site.config, &["freeze", "status"]);
+    assert_eq!(out.status.code(), Some(0), "無凍結時 status 退出 0");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "none",
+        "無凍結時 status 應印 none"
+    );
+
+    let out = run_lane(
+        &site.runtime,
+        &site.config,
+        &["freeze", "supersede", "--reason", "no freeze to supersede"],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "無凍結時 supersede 應 REFUSED 退出 3"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("REFUSED"),
+        "stderr 應印 REFUSED"
+    );
+
+    // 2. 安裝合法凍結。
+    let bundle = FreezeBundle::valid(&site);
+    let (out, rows) = attempt(&site, &bundle);
+    assert_installed(&out, rows, "安裝凍結");
+
+    // 3. 有 active 凍結：status 應印出 digest／rc_build_id／分支／安裝時間。
+    let out = run_lane(&site.runtime, &site.config, &["freeze", "status"]);
+    assert_eq!(out.status.code(), Some(0), "有凍結時 status 退出 0");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains(&bundle.freeze.freeze_digest.to_string()),
+        "status 缺少 freeze_digest：{text}"
+    );
+    assert!(
+        text.contains(&bundle.freeze.rc_build_id.0.to_string()),
+        "status 缺少 rc_build_id：{text}"
+    );
+    assert!(
+        text.contains(&bundle.freeze.trial_branch),
+        "status 缺少 trial_branch：{text}"
+    );
+    assert!(
+        text.contains(&bundle.freeze.inject_branch),
+        "status 缺少 inject_branch：{text}"
+    );
+    assert!(
+        text.contains(&bundle.freeze.evidence_branch),
+        "status 缺少 evidence_branch：{text}"
+    );
+
+    // 4. supersede 成功：退出 0，active 變 0。
+    let out = run_lane(
+        &site.runtime,
+        &site.config,
+        &["freeze", "supersede", "--reason", "trial concluded"],
+    );
+    assert_eq!(out.status.code(), Some(0), "supersede 成功應退出 0");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("OK superseded"),
+        "stdout 應標示 OK superseded：{text}"
+    );
+    assert!(
+        text.contains("trial concluded"),
+        "stdout 應包含 reason：{text}"
+    );
+
+    // 5. supersede 後再次 status：應回到 none。
+    let out = run_lane(&site.runtime, &site.config, &["freeze", "status"]);
+    assert_eq!(out.status.code(), Some(0), "supersede 後 status 退出 0");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "none",
+        "作廢後 status 應印 none"
+    );
+
+    // 6. 再次 supersede 應 REFUSED（退出 3）。
+    let out = run_lane(
+        &site.runtime,
+        &site.config,
+        &["freeze", "supersede", "--reason", "already superseded"],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "已作廢後再次 supersede 應 REFUSED 退出 3"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("REFUSED"),
+        "stderr 應印 REFUSED"
+    );
+}
+
+#[test]
+fn m5_wp4_readonly_views_do_not_write() {
+    let site = Site::new(true);
+    let bundle = FreezeBundle::valid(&site);
+    let (out, rows) = attempt(&site, &bundle);
+    assert_installed(&out, rows, "安裝凍結");
+
+    // 塞入一筆 provider throttle 事件樣本供 throttle status 讀取
+    let conn = thala_store::connection::open_checked(
+        common::cli::state_db(&site.config),
+        &thala_daemon::cli::current_schema_range(),
+        true,
+    )
+    .expect("開啟寫入連線");
+    thala_store::write::record_provider_throttle(
+        &conn,
+        &thala_domain::trial::ProviderThrottleRecord {
+            id: String::new(),
+            provider: thala_domain::trial::ProviderKind::Anthropic,
+            observed_unix: 1_000,
+            retry_after_secs: Some(60),
+            job: None,
+        },
+    )
+    .expect("寫入 throttle 事件");
+
+    let count_tables = |c: &rusqlite::Connection| -> BTreeMap<String, i64> {
+        let mut stmt = c
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+            )
+            .unwrap();
+        let tables: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let mut map = BTreeMap::new();
+        for t in tables {
+            let count: i64 = c
+                .query_row(&format!("SELECT COUNT(*) FROM \"{t}\""), [], |r| r.get(0))
+                .unwrap();
+            map.insert(t, count);
+        }
+        map
+    };
+
+    let witness_snapshot = |c: &rusqlite::Connection| -> Vec<(String, i64, Option<i64>)> {
+        let mut stmt = c
+            .prepare(
+                "SELECT table_name, expected_rows, rowid_gap \
+                 FROM state_witness ORDER BY table_name",
+            )
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+
+    let before_counts = count_tables(&conn);
+    let before_witness = witness_snapshot(&conn);
+
+    // 執行四個唯讀命令
+    let out_freeze = run_lane(&site.runtime, &site.config, &["freeze", "status"]);
+    assert_eq!(out_freeze.status.code(), Some(0), "freeze status 退出 0");
+
+    let out_throttle = run_lane(&site.runtime, &site.config, &["throttle", "status"]);
+    assert_eq!(
+        out_throttle.status.code(),
+        Some(0),
+        "throttle status 退出 0"
+    );
+    let throttle_txt = String::from_utf8_lossy(&out_throttle.stdout);
+    assert!(
+        throttle_txt.contains("provider=anthropic"),
+        "throttle status 應包含 anthropic：{throttle_txt}"
+    );
+
+    let out_window = run_lane(&site.runtime, &site.config, &["parallel-window", "certify"]);
+    assert_eq!(
+        out_window.status.code(),
+        Some(0),
+        "parallel-window certify 退出 0"
+    );
+    let window_txt = String::from_utf8_lossy(&out_window.stdout);
+    assert!(
+        serde_json::from_str::<Vec<thala_domain::measurement::ParallelWindowView>>(&window_txt)
+            .is_ok(),
+        "parallel-window certify 輸出應為合法 JSON 清單：{window_txt}"
+    );
+
+    let out_rsv = run_lane(&site.runtime, &site.config, &["reservation", "audit"]);
+    assert_eq!(out_rsv.status.code(), Some(0), "reservation audit 退出 0");
+    let rsv_txt = String::from_utf8_lossy(&out_rsv.stdout);
+    assert!(
+        serde_json::from_str::<Vec<thala_domain::measurement::ReservationAuditView>>(&rsv_txt)
+            .is_ok(),
+        "reservation audit 輸出應為合法 JSON 清單：{rsv_txt}"
+    );
+
+    let after_counts = count_tables(&conn);
+    let after_witness = witness_snapshot(&conn);
+
+    assert_eq!(
+        before_counts, after_counts,
+        "唯讀命令不得修改任何表的資料列數"
+    );
+    assert_eq!(
+        before_witness, after_witness,
+        "唯讀命令不得修改 state_witness 稽核列"
     );
 }

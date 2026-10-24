@@ -14,6 +14,7 @@ mod trial_freeze;
 mod trial_issue;
 mod trial_lane;
 mod trial_preflight;
+mod trial_report_views;
 
 /// WP4-10：試跑額度包絡觀測 tick（integration test 直接呼叫，故為 pub）。
 pub mod trial_envelope;

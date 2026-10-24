@@ -5,8 +5,6 @@
 //! 後續子任務只替換 handler 本體。WP4-11 在 `envelope status` 加 `--control-group`
 //! （§4.14 未列此旗標，見回報 spec_gap）。helper 全部接上後須移除模組級 `dead_code` 允許。
 
-#![allow(dead_code)]
-
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -14,7 +12,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use thala_store::connection::StoreConnectionReceipt;
 
 use crate::cli::CliError;
-use crate::cli_m5::NOT_IMPLEMENTED;
 use crate::config::DaemonConfig;
 
 /// `thala trial` 的參數。
@@ -264,28 +261,24 @@ fn freeze_install(
     super::trial_freeze::install(config, file, environment)
 }
 
-fn freeze_status(_config: &DaemonConfig) -> Result<String, CliError> {
-    Err(not_implemented())
+fn freeze_status(config: &DaemonConfig) -> Result<String, CliError> {
+    super::trial_report_views::freeze_status(config)
 }
 
-fn freeze_supersede(_config: &DaemonConfig, _reason: &str) -> Result<String, CliError> {
-    Err(not_implemented())
+fn freeze_supersede(config: &DaemonConfig, reason: &str) -> Result<String, CliError> {
+    super::trial_report_views::freeze_supersede(config, reason)
 }
 
-fn throttle_status(_config: &DaemonConfig) -> Result<String, CliError> {
-    Err(not_implemented())
+fn throttle_status(config: &DaemonConfig) -> Result<String, CliError> {
+    super::trial_report_views::throttle_status(config)
 }
 
-fn parallel_window_certify(_config: &DaemonConfig) -> Result<String, CliError> {
-    Err(not_implemented())
+fn parallel_window_certify(config: &DaemonConfig) -> Result<String, CliError> {
+    super::trial_report_views::parallel_window_certify(config)
 }
 
-fn reservation_audit(_config: &DaemonConfig) -> Result<String, CliError> {
-    Err(not_implemented())
-}
-
-fn not_implemented() -> CliError {
-    CliError::Input(NOT_IMPLEMENTED)
+fn reservation_audit(config: &DaemonConfig) -> Result<String, CliError> {
+    super::trial_report_views::reservation_audit(config)
 }
 
 /// 寫入用連線（開檔方式同 `cli_m4::budget`）。

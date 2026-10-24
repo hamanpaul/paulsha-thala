@@ -1154,6 +1154,12 @@ fn m5_mut3_trigger_set_drift_detected_unexpected() {
     assert_auto_break_glass_shape(&rows);
 }
 
+#[test]
+fn m5_mut3_trigger_set_drift_detected() {
+    m5_mut3_trigger_set_drift_detected_missing();
+    m5_mut3_trigger_set_drift_detected_unexpected();
+}
+
 /// F-MUT4：直連 `INSERT OR REPLACE`（recursive_triggers=OFF）不觸發任何 DELETE 守衛，但 INSERT 觀察留下未成對 observed。
 /// 同句改在有 `budgets_no_delete` 的 `budgets` 上也照樣被報；store 連線同句則被守衛 ABORT。
 #[test]

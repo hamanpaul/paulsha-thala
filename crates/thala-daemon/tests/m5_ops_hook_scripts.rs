@@ -210,6 +210,11 @@ struct MutatingCase<'a> {
 }
 
 #[test]
+fn m5_aud1_ops_log_appended_for_mutating_commands() {
+    m5_aud1_ops_log_appended_for_mutating_commands_stub();
+}
+
+#[test]
 fn m5_aud1_ops_log_appended_for_mutating_commands_stub() {
     let env = TestEnv::new();
 
@@ -376,6 +381,11 @@ fn m5_aud1_ops_log_appended_for_mutating_commands_stub() {
             ro_args
         );
     }
+}
+
+#[test]
+fn m5_aud5_ops_log_records_no_flag_values_or_stdin() {
+    m5_aud5_ops_log_records_no_flag_values_or_stdin_stub();
 }
 
 #[test]

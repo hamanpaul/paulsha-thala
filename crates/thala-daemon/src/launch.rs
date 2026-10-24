@@ -69,7 +69,7 @@ pub fn harness_launch_argv(
 /// M5（規格 §9.4 第 3 點、§4.12 末段；I-AG2）：把 argv 的 `{provider}` 換成選定 model 唯一 profile
 /// 的 pi `--provider` 值。沒有 `{provider}` 原樣回傳；有則只允許 pi，且 model 必須解析到唯一、
 /// endpoint 有 pi provider 的 profile，否則拒絕（不 fallback 到 anthropic）。
-pub(crate) fn expand_provider_placeholder(
+pub fn expand_provider_placeholder(
     argv: &[String],
     harness: HarnessKind,
     model: &str,

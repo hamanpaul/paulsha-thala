@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use thala_domain::trial::EgressHostEventRecord;
+
 fn create_executable(path: &Path, content: &str) {
     fs::write(path, content).unwrap();
     let mut perms = fs::metadata(path).unwrap().permissions();
@@ -129,6 +131,26 @@ done
 
     fn run_ctl(&self, args: &[&str]) -> std::process::Output {
         self.run_ctl_env(args, &[])
+    }
+
+    fn run_ctl_stdin(&self, args: &[&str], stdin_data: &[u8]) -> std::process::Output {
+        use std::io::Write;
+        let ctl_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/container/thala-ctl");
+        let new_path = format!("{}:{}", self.bin_dir.display(), self.system_bin.display());
+
+        let mut cmd = Command::new("/bin/bash");
+        cmd.arg(&ctl_path)
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .env("PATH", new_path)
+            .env("THALA_HOST_ROOT", &self.thala_host_root)
+            .env("THALA_EGRESS_STUB_LOG", &self.stub_log);
+        let mut child = cmd.spawn().unwrap();
+        child.stdin.as_mut().unwrap().write_all(stdin_data).unwrap();
+        child.wait_with_output().unwrap()
     }
 
     fn run_ctl_env(&self, args: &[&str], extra_envs: &[(&str, &str)]) -> std::process::Output {
@@ -476,4 +498,227 @@ fn m5_egr_capture_lifecycle_start_stop_status_stub() {
         stdout_stop_idem.starts_with("OK"),
         "stop must be idempotent: {stdout_stop_idem}"
     );
+}
+
+#[test]
+fn m5_egr8_short_connection_and_quic_caught_by_host_capture() {
+    let env = StubEnv::new();
+    let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/egress/f_egr8_short_and_quic.txt");
+    assert!(
+        fixture_path.exists(),
+        "fixture must exist: {fixture_path:?}"
+    );
+
+    let session = "f-egr8-session-0001";
+    let out = env.run_ctl(&[
+        "m5",
+        "egress-capture",
+        "transform",
+        "--session",
+        session,
+        fixture_path.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(0), "transform failed: {out:?}");
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = stdout
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| l.starts_with('{'))
+        .collect();
+    assert_eq!(
+        lines.len(),
+        2,
+        "必須精確轉出對應的兩筆事件（短 TCP 1 筆 + QUIC UDP 443 1 筆）: {stdout}"
+    );
+
+    let allowed_keys: std::collections::BTreeSet<&str> = [
+        "observed_unix_ms",
+        "container_addr",
+        "remote_addr",
+        "proto",
+        "sni",
+        "dns_qname",
+        "session",
+    ]
+    .into_iter()
+    .collect();
+
+    let mut records: Vec<EgressHostEventRecord> = Vec::new();
+    for line in &lines {
+        // 1. 嚴格比對欄位名集合，無額外未知欄位、無 payload
+        let val: serde_json::Value = serde_json::from_str(line).expect("must be valid json");
+        let obj = val.as_object().expect("must be json object");
+        let obj_keys: std::collections::BTreeSet<&str> = obj.keys().map(|k| k.as_str()).collect();
+        assert_eq!(
+            obj_keys, allowed_keys,
+            "JSON 欄位必須嚴格符合 EgressHostEventRecord 規格，不可包含未知欄位或 payload"
+        );
+
+        // 2. 以 Rust 側 EgressHostEventRecord 反序列化驗證
+        let rec: EgressHostEventRecord =
+            serde_json::from_str(line).expect("must deserialize into EgressHostEventRecord");
+        records.push(rec);
+    }
+
+    // 驗證 TCP 事件：帶 ClientHello 合併的 SNI
+    let tcp_rec = records
+        .iter()
+        .find(|r| r.proto == "tcp")
+        .expect("必須有一筆 tcp 事件");
+    assert_eq!(tcp_rec.container_addr, "172.17.0.2:45678");
+    assert_eq!(tcp_rec.remote_addr, "93.184.216.34:443");
+    assert_eq!(tcp_rec.sni, Some("example.com".to_string()));
+    assert_eq!(tcp_rec.dns_qname, None);
+    assert_eq!(tcp_rec.session, session);
+    assert_eq!(tcp_rec.observed_unix_ms, 1729814400010);
+
+    // 驗證 UDP 事件：QUIC 抓不到 SNI，填 null
+    let udp_rec = records
+        .iter()
+        .find(|r| r.proto == "udp")
+        .expect("必須有一筆 udp 事件");
+    assert_eq!(udp_rec.container_addr, "172.17.0.2:54321");
+    assert_eq!(udp_rec.remote_addr, "198.51.100.1:443");
+    assert_eq!(udp_rec.sni, None, "QUIC 無法抓取 SNI，必須為 null/None");
+    assert_eq!(udp_rec.dns_qname, None);
+    assert_eq!(udp_rec.session, session);
+    assert_eq!(udp_rec.observed_unix_ms, 1729814400080);
+}
+
+#[test]
+fn m5_egr_transform_dns_and_no_payload_leaked() {
+    let env = StubEnv::new();
+    let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/egress/dns_and_payload_samples.txt");
+    assert!(
+        fixture_path.exists(),
+        "fixture must exist: {fixture_path:?}"
+    );
+
+    let session = "dns-session-0002";
+    let out = env.run_ctl(&[
+        "m5",
+        "egress-capture",
+        "transform",
+        "--session",
+        session,
+        fixture_path.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(0), "transform failed: {out:?}");
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !stdout.contains("secret-data"),
+        "輸出不得包含 payload 或敏感資料"
+    );
+    assert!(
+        !stdout.contains("SECRET_TOKEN"),
+        "輸出不得包含 Authorization header 等 payload"
+    );
+    assert!(
+        !stdout.contains("sensitive-payload"),
+        "輸出不得包含 HTTP request body payload"
+    );
+
+    let lines: Vec<&str> = stdout
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| l.starts_with('{'))
+        .collect();
+    let mut dns_qnames = Vec::new();
+    for line in &lines {
+        let rec: EgressHostEventRecord =
+            serde_json::from_str(line).expect("must deserialize into EgressHostEventRecord");
+        if let Some(qname) = rec.dns_qname {
+            dns_qnames.push(qname);
+        }
+    }
+    assert!(
+        dns_qnames.contains(&"example.com".to_string()),
+        "DNS 查詢 example.com 必須被轉出"
+    );
+    assert!(
+        dns_qnames.contains(&"api.typesafe.ai".to_string()),
+        "DNS 查詢 api.typesafe.ai 必須被轉出"
+    );
+}
+
+#[test]
+fn m5_egr_transform_destroy_only_and_multiline_clienthello_stub() {
+    let env = StubEnv::new();
+
+    // 測試：
+    // 1. 只有 DESTROY 的短連線（NEW 丟失，DESTROY 補短連線）
+    // 2. 多行 ClientHello（第一行 IP 標頭，第二行 Server Name: multiline.example）
+    // 3. IPv6 DNS 查詢
+    // 4. 通過 stdin 輸入
+    let sample_input = r#"[1729814400.200000] [DESTROY] tcp 6 src=172.17.0.2 dst=203.0.113.10 sport=41111 dport=443 packets=2 bytes=200 src=203.0.113.10 dst=172.17.0.2 sport=443 dport=41111
+[1729814400.300000] IP 172.17.0.2.42222 > 93.184.216.34.443: Flags [P.], seq 1:500, ack 1, win 502, length 500
+    Client Hello, length 500, Server Name: multiline.example
+[1729814400.310000] [NEW] tcp 6 120 SYN_SENT src=172.17.0.2 dst=93.184.216.34 sport=42222 dport=443 [UNREPLIED] src=93.184.216.34 dst=172.17.0.2 sport=443 dport=42222
+[1729814400.400000] IP6 2001:db8::2.53125 > 2001:4860:4860::8888.53: 123+ A? ipv6.example. (28)
+"#;
+
+    let session = "destroy-session-0003";
+    let out = env.run_ctl_stdin(
+        &[
+            "m5",
+            "egress-capture",
+            "transform",
+            "--session",
+            session,
+            "-",
+        ],
+        sample_input.as_bytes(),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdin transform failed: {out:?}"
+    );
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = stdout
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| l.starts_with('{'))
+        .collect();
+    assert_eq!(
+        lines.len(),
+        3,
+        "應有 3 筆事件（DESTROY 補短連線、多行 ClientHello TCP、IPv6 DNS）: {stdout}"
+    );
+
+    let mut records: Vec<EgressHostEventRecord> = Vec::new();
+    for line in &lines {
+        let rec: EgressHostEventRecord = serde_json::from_str(line).expect("must parse");
+        records.push(rec);
+    }
+
+    // 1. 只有 DESTROY 的短連線
+    let destroy_rec = records
+        .iter()
+        .find(|r| r.container_addr == "172.17.0.2:41111")
+        .expect("DESTROY 補短連線必須轉出");
+    assert_eq!(destroy_rec.remote_addr, "203.0.113.10:443");
+    assert_eq!(destroy_rec.proto, "tcp");
+    assert_eq!(destroy_rec.sni, None);
+
+    // 2. 多行 ClientHello 合併
+    let multiline_rec = records
+        .iter()
+        .find(|r| r.container_addr == "172.17.0.2:42222")
+        .expect("多行 ClientHello 連線必須轉出");
+    assert_eq!(multiline_rec.sni, Some("multiline.example".to_string()));
+    assert_eq!(multiline_rec.proto, "tcp");
+
+    // 3. IPv6 DNS 查詢
+    let ipv6_rec = records
+        .iter()
+        .find(|r| r.dns_qname.as_deref() == Some("ipv6.example"))
+        .expect("IPv6 DNS 查詢必須轉出");
+    assert_eq!(ipv6_rec.container_addr, "[2001:db8::2]:53125");
+    assert_eq!(ipv6_rec.remote_addr, "[2001:4860:4860::8888]:53");
 }

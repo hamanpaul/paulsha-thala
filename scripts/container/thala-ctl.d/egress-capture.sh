@@ -1,16 +1,17 @@
 # M5 host 外連紀錄（規格 §9.3 第 1、5 點、SP5）。
 # 由 WP8（m5-isolation-egress）交付。
-# thala-ctl m5 egress-capture start|stop|status。
-# 事件轉換屬 WP8-11；這裡只把擷取行程的 stdout 附加到 session jsonl。
-# 不寫 payload（tcpdump 不用 -w／-A／-X），也不改容器 capability。
+# thala-ctl m5 egress-capture start|stop|status|transform。
+# 事件轉換屬 WP8-11：將擷取工具文字輸出轉換為 EgressHostEventRecord JSONL。
+# 不寫 payload，也不改容器 capability。
 
 thala_ctl_egress_capture_help() {
   cat <<'EOF'
-OK thala-ctl m5 egress-capture start|stop|status
+OK thala-ctl m5 egress-capture start|stop|status|transform
 子命令：
-  start   啟動 host 端 conntrack 與 tcpdump 封包擷取
-  stop    優雅終止外連擷取並確認無殘留程序
-  status  查詢外連擷取狀態、活躍 session 與最近 60 秒事件/SNI 摘要
+  start      啟動 host 端 conntrack 與 tcpdump 封包擷取
+  stop       優雅終止外連擷取並確認無殘留程序
+  status     查詢外連擷取狀態、活躍 session 與最近 60 秒事件/SNI 摘要
+  transform  將 conntrack/tcpdump 文字輸出轉換為 EgressHostEventRecord JSONL
 EOF
 }
 
@@ -32,8 +33,11 @@ thala_ctl_egress_capture() {
     status)
       thala_ctl_egress_capture_status "$@"
       ;;
+    transform)
+      thala_ctl_egress_capture_transform "$@"
+      ;;
     "")
-      thala_ctl_usage "egress-capture 需要 start|stop|status"
+      thala_ctl_usage "egress-capture 需要 start|stop|status|transform"
       ;;
     *)
       thala_ctl_usage "未知 egress-capture 子命令：$sub"
@@ -319,4 +323,215 @@ PY
   fi
 
   thala_ctl_ok "session=${session} running=${running} events_last_60s=${events_last_60s:-0} sni_last_60s=${sni_last_60s:-0}"
+}
+
+thala_ctl_egress_capture_transform() {
+  local session="default" input_path="-"
+  while (($# > 0)); do
+    case "$1" in
+      --session=*)
+        session="${1#--session=}"
+        shift
+        ;;
+      --session)
+        session="${2:-default}"
+        shift 2 || true
+        ;;
+      *)
+        if [[ "$session" == "default" && "$1" =~ ^[0-9]{14}-[0-9]{4}$ ]]; then
+          session="$1"
+        elif [[ "$input_path" == "-" ]]; then
+          input_path="$1"
+        fi
+        shift
+        ;;
+    esac
+  done
+
+  if [[ "$session" == "default" && -n "${THALA_HOST_ROOT:-}" ]]; then
+    local state_file="$THALA_HOST_ROOT/audit/egress/.state"
+    if [[ -f "$state_file" ]]; then
+      local active_session
+      active_session="$(grep -E '^session=' "$state_file" | head -n 1 | cut -d= -f2- || true)"
+      if [[ -n "$active_session" ]]; then
+        session="$active_session"
+      fi
+    fi
+  fi
+
+  if [[ "$input_path" != "-" && ! -f "$input_path" ]]; then
+    printf '找不到外連擷取原始檔：%s\n' "$input_path" >&2
+    thala_ctl_failed "外連原始檔不存在"
+  fi
+
+  if ! command -v python3 >/dev/null 2>&1; then
+    printf '缺少 python3，無法執行外連事件轉換\n' >&2
+    thala_ctl_failed "缺少 python3"
+  fi
+
+  local py_script
+  read -r -d '' py_script <<'PY' || true
+import sys, re, json, time
+
+session = sys.argv[1] if len(sys.argv) > 1 else "default"
+input_path = sys.argv[2] if len(sys.argv) > 2 else "-"
+
+if input_path == "-" or not input_path:
+    handle = sys.stdin
+else:
+    try:
+        handle = open(input_path, "r", encoding="utf-8", errors="replace")
+    except Exception as e:
+        sys.stderr.write(f"無法讀取輸入檔: {e}\n")
+        sys.exit(1)
+
+def parse_ts(line, default_ms):
+    m = re.match(r'^\s*\[?(\d+(?:\.\d+)?|\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?|\d{2}:\d{2}:\d{2}(?:\.\d+)?)\]?\s*', line)
+    if not m:
+        return default_ms, line
+    raw = m.group(1)
+    rest = line[m.end():]
+    try:
+        if '-' in raw and 'T' in raw:
+            from datetime import datetime
+            dt = datetime.fromisoformat(raw.replace('Z', '+00:00'))
+            return int(dt.timestamp() * 1000), rest
+        val = float(raw)
+        if val < 10000000000:
+            return int(val * 1000), rest
+        elif val > 10000000000000:
+            return int(val / 1000), rest
+        return int(val), rest
+    except Exception:
+        return default_ms, rest
+
+def format_addr(ip, port):
+    if ":" in ip and not (ip.startswith("[") and ip.endswith("]")):
+        return f"[{ip}]:{port}"
+    return f"{ip}:{port}"
+
+active_flows = {}
+completed_flows = []
+dns_records = []
+pending_snis = {}
+last_tcp_key = None
+
+now_ms = int(time.time() * 1000)
+
+for line in handle:
+    line_clean = line.strip()
+    if not line_clean:
+        continue
+    ts_ms, rest = parse_ts(line_clean, now_ms)
+    if ts_ms > 0:
+        now_ms = ts_ms
+
+    # 1. DNS 查詢
+    dns_m = re.search(
+        r'IP[6]?\s+([0-9a-fA-F:.]+)\.([0-9]+)\s+>\s+([0-9a-fA-F:.]+)\.([0-9]+):\s+.*?(\d+\+?\s+)?(?:A|AAAA|HTTPS|TXT|MX|CNAME|PTR|SRV)\?\s+([a-zA-Z0-9_.-]+)',
+        rest
+    )
+    if dns_m:
+        src_ip, sport, dst_ip, dport = dns_m.group(1), dns_m.group(2), dns_m.group(3), dns_m.group(4)
+        qname = dns_m.group(6).rstrip('.')
+        dns_records.append({
+            "observed_unix_ms": ts_ms if ts_ms > 0 else now_ms,
+            "container_addr": format_addr(src_ip, sport),
+            "remote_addr": format_addr(dst_ip, dport),
+            "proto": "udp",
+            "sni": None,
+            "dns_qname": qname,
+            "session": session,
+        })
+        continue
+
+    # 2. ClientHello / SNI
+    sni_m = re.search(r'(?:Server Name|server_name|SNI)[:=\s]+([a-zA-Z0-9_.-]+)', rest, re.IGNORECASE)
+    ip_m = re.search(r'IP[6]?\s+([0-9a-fA-F:.]+)\.([0-9]+)\s+>\s+([0-9a-fA-F:.]+)\.([0-9]+)', rest)
+    if ip_m and "53" not in (ip_m.group(2), ip_m.group(4)):
+        src_ip, sport, dst_ip, dport = ip_m.group(1), ip_m.group(2), ip_m.group(3), ip_m.group(4)
+        last_tcp_key = ("tcp", format_addr(src_ip, sport), format_addr(dst_ip, dport))
+
+    if sni_m:
+        sni_val = sni_m.group(1).rstrip('.')
+        key = last_tcp_key
+        if key:
+            if key in active_flows:
+                active_flows[key]["sni"] = sni_val
+            else:
+                pending_snis[key] = sni_val
+
+    # 3. conntrack NEW / DESTROY
+    ct_m = re.search(
+        r'\[(NEW|DESTROY|UPDATE)\]\s+([a-zA-Z0-9]+)?.*?\bsrc=([0-9a-fA-F:.]+)\s+dst=([0-9a-fA-F:.]+)\s+sport=(\d+)\s+dport=(\d+)',
+        rest
+    )
+    if ct_m:
+        ev_type = ct_m.group(1)
+        p_cand = (ct_m.group(2) or "").lower()
+        if p_cand in ("tcp", "udp"):
+            proto = p_cand
+        else:
+            proto = "udp" if "udp" in rest.lower() else "tcp"
+        src_ip, dst_ip, sport, dport = ct_m.group(3), ct_m.group(4), ct_m.group(5), ct_m.group(6)
+        c_addr = format_addr(src_ip, sport)
+        r_addr = format_addr(dst_ip, dport)
+        key = (proto, c_addr, r_addr)
+
+        if ev_type == "NEW":
+            if key in active_flows:
+                prev = active_flows[key]
+                if prev.get("has_destroy") or (ts_ms - prev["observed_unix_ms"] > 1000):
+                    completed_flows.append(active_flows.pop(key))
+            flow = active_flows.get(key)
+            if not flow:
+                flow = {
+                    "observed_unix_ms": ts_ms if ts_ms > 0 else now_ms,
+                    "container_addr": c_addr,
+                    "remote_addr": r_addr,
+                    "proto": proto,
+                    "sni": pending_snis.get(key),
+                    "dns_qname": None,
+                    "session": session,
+                    "has_new": True,
+                    "has_destroy": False,
+                }
+                active_flows[key] = flow
+            else:
+                flow["has_new"] = True
+                if flow["sni"] is None and key in pending_snis:
+                    flow["sni"] = pending_snis[key]
+        elif ev_type == "DESTROY":
+            if key in active_flows:
+                active_flows[key]["has_destroy"] = True
+            else:
+                flow = {
+                    "observed_unix_ms": ts_ms if ts_ms > 0 else now_ms,
+                    "container_addr": c_addr,
+                    "remote_addr": r_addr,
+                    "proto": proto,
+                    "sni": pending_snis.get(key),
+                    "dns_qname": None,
+                    "session": session,
+                    "has_new": False,
+                    "has_destroy": True,
+                }
+                active_flows[key] = flow
+
+all_records = list(completed_flows) + list(active_flows.values()) + dns_records
+all_records.sort(key=lambda r: r["observed_unix_ms"])
+
+for r in all_records:
+    out = {
+        "observed_unix_ms": r["observed_unix_ms"],
+        "container_addr": r["container_addr"],
+        "remote_addr": r["remote_addr"],
+        "proto": r["proto"],
+        "sni": r["sni"],
+        "dns_qname": r["dns_qname"],
+        "session": r["session"],
+    }
+    print(json.dumps(out))
+PY
+  python3 -c "$py_script" "$session" "$input_path"
 }

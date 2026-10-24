@@ -1575,13 +1575,11 @@ fn dispatch_ready_with_trace(
         estimate: make_entry("estimate", LedgerKind::Estimate),
         reserve: make_entry("reserve", LedgerKind::Reserve),
     };
-    let api_profile = config.api_profiles.iter().find(|profile| {
-        ready.agent_model.harness == "pi"
-            && profile
-                .models
-                .iter()
-                .any(|model| model == &ready.agent_model.model)
-    });
+    let api_profile = if ready.agent_model.harness == "pi" {
+        thala_domain::agent::api_profile_for_model(&config.api_profiles, &ready.agent_model.model)
+    } else {
+        None
+    };
     let outcome = thala_store::write::dispatch_job_with_reservations_and_trace_and_quota_ttl(
         connection,
         &record,
@@ -4906,6 +4904,334 @@ mod tests {
                 .unwrap(),
             (0, 0),
             "the authoritative dispatch transaction must reject insufficient budget"
+        );
+    }
+
+    #[test]
+    fn s17_1_pi_reserve_lands_on_selected_profile_budget() {
+        use thala_domain::agent::{DiscoveryRecord, HarnessKind, LoginState};
+        use thala_domain::budget::{api_budget_provider, Units};
+        use thala_domain::snapshot::SnapshotBody;
+
+        let (connection, persisted, mut config, ready) =
+            core_api_fixture("core-pi-dual-profile", 10, 100);
+
+        let anthropic_profile =
+            serde_json::from_value::<thala_domain::agent::ApiProfileRecord>(serde_json::json!({
+                "profile": "anthropic",
+                "endpoint": "anthropic",
+                "base_url": "https://api.anthropic.com",
+                "models": ["claude-haiku-5-5"],
+                "key_file": "pi/key",
+                "unit_kind": "kilo_tokens",
+                "reserve_units_per_job": 10,
+                "budget_version": 1
+            }))
+            .unwrap();
+
+        let vertex_profile =
+            serde_json::from_value::<thala_domain::agent::ApiProfileRecord>(serde_json::json!({
+                "profile": "google-vertex",
+                "endpoint": "google_vertex",
+                "base_url": "https://aiplatform.googleapis.com",
+                "models": ["gemini-4-argon"],
+                "key_file": "pi/vertex-key",
+                "unit_kind": "kilo_tokens",
+                "reserve_units_per_job": 20,
+                "budget_version": 1
+            }))
+            .unwrap();
+
+        config.api_profiles = vec![anthropic_profile.clone(), vertex_profile.clone()];
+        config
+            .api_budget_limits
+            .insert("anthropic".into(), Units(100));
+        config
+            .api_budget_limits
+            .insert("google-vertex".into(), Units(200));
+
+        thala_store::write::persist_discovery_batch(
+            &connection,
+            &SnapshotBody::AgentCapability {
+                available: vec![
+                    AgentModel {
+                        harness: "pi".into(),
+                        model: "claude-haiku-5-5".into(),
+                    },
+                    AgentModel {
+                        harness: "pi".into(),
+                        model: "gemini-4-argon".into(),
+                    },
+                ],
+                discovered: vec![DiscoveryRecord {
+                    harness: HarnessKind::Pi,
+                    unavailable_reason: None,
+                    cli_present: true,
+                    version: Some("fixture".into()),
+                    available_models: vec!["claude-haiku-5-5".into(), "gemini-4-argon".into()],
+                    login: LoginState::LoggedIn,
+                    quota_readable: false,
+                    skill_support: thala_domain::agent::SkillSupport::Unknown,
+                    signals: BTreeSet::new(),
+                    observed_unix: 2,
+                    login_failure_valid_until_unix: None,
+                }],
+            },
+            None,
+            2,
+        )
+        .unwrap();
+
+        let facts = load_claim_facts_for_tick(
+            &connection,
+            &persisted.claim.id,
+            "core-pi-runtime",
+            10,
+            &config,
+        )
+        .unwrap();
+
+        let remaining_initial =
+            thala_store::facts::load_api_budget_remaining_by_profile(&connection).unwrap();
+        assert_eq!(remaining_initial.get("anthropic"), Some(&Units(100)));
+        assert_eq!(remaining_initial.get("google-vertex"), Some(&Units(200)));
+
+        // 1. 派 gemini-4-argon：預留落在 google-vertex profile，anthropic profile 的 remaining 不變
+        let mut ready_argon = ready.clone();
+        ready_argon.agent_model = AgentModel {
+            harness: "pi".into(),
+            model: "gemini-4-argon".into(),
+        };
+        dispatch_ready(&connection, &config, &facts, &ready_argon, 10).unwrap();
+
+        let (argon_provider, argon_profile): (String, String) = connection
+            .query_row(
+                "SELECT b.provider, r.profile
+                 FROM job_api_reservations r
+                 JOIN jobs j USING(job_id, attempt)
+                 JOIN budgets b USING(budget_id)
+                 WHERE j.claim_id = ?1 AND j.stage_id = 'build'",
+                [persisted.claim.id.as_ref()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(argon_profile, "google-vertex");
+        assert_eq!(argon_provider, api_budget_provider("google-vertex"));
+
+        let remaining_after_argon =
+            thala_store::facts::load_api_budget_remaining_by_profile(&connection).unwrap();
+        assert_eq!(
+            remaining_after_argon.get("anthropic"),
+            Some(&Units(100)),
+            "派 gemini-4-argon 後，anthropic profile 的 remaining 不變"
+        );
+        assert_eq!(
+            remaining_after_argon.get("google-vertex"),
+            Some(&Units(180)),
+            "派 gemini-4-argon 後，google-vertex profile 扣減 20 單位"
+        );
+
+        // 2. 派 claude-haiku-5-5：預留落在 anthropic profile，google-vertex profile 的 remaining 不變
+        // 將前一個 job 轉為 terminal 釋放 subscription 并行 slot，但保留其 reservation 與 ledger 記錄
+        connection
+            .execute(
+                "UPDATE jobs SET state = 'launched' WHERE claim_id = ?1",
+                [persisted.claim.id.as_ref()],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE jobs SET state = 'terminal', is_current = 0 WHERE claim_id = ?1",
+                [persisted.claim.id.as_ref()],
+            )
+            .unwrap();
+
+        let review_stage = facts
+            .plan
+            .as_ref()
+            .unwrap()
+            .stages
+            .iter()
+            .find(|stage| stage.id.as_ref() == "review")
+            .unwrap();
+        let mut ready_haiku = ready.clone();
+        ready_haiku.stage = review_stage.id.clone();
+        ready_haiku.persona = review_stage.persona;
+        ready_haiku.stage_contract_digest = review_stage.contract_digest();
+        ready_haiku.agent_model = AgentModel {
+            harness: "pi".into(),
+            model: "claude-haiku-5-5".into(),
+        };
+
+        dispatch_ready(&connection, &config, &facts, &ready_haiku, 11).unwrap();
+
+        let (haiku_provider, haiku_profile): (String, String) = connection
+            .query_row(
+                "SELECT b.provider, r.profile
+                 FROM job_api_reservations r
+                 JOIN jobs j USING(job_id, attempt)
+                 JOIN budgets b USING(budget_id)
+                 WHERE j.claim_id = ?1 AND j.stage_id = 'review'",
+                [persisted.claim.id.as_ref()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(haiku_profile, "anthropic");
+        assert_eq!(haiku_provider, api_budget_provider("anthropic"));
+
+        let remaining_after_haiku =
+            thala_store::facts::load_api_budget_remaining_by_profile(&connection).unwrap();
+        assert_eq!(
+            remaining_after_haiku.get("anthropic"),
+            Some(&Units(90)),
+            "派 claude-haiku-5-5 後，anthropic profile 扣減 10 單位"
+        );
+        assert_eq!(
+            remaining_after_haiku.get("google-vertex"),
+            Some(&Units(180)),
+            "派 claude-haiku-5-5 後，google-vertex profile 的 remaining 不變（反例：扣錯 profile）"
+        );
+
+        // 3. 反例與邊界：重複 model 時，api_profile_for_model 回傳 None，dispatch 拒絕
+        let (ambiguous_conn, ambiguous_persisted, mut ambiguous_config, ambiguous_ready) =
+            core_api_fixture("core-pi-ambiguous", 10, 100);
+        ambiguous_config.api_profiles = vec![anthropic_profile.clone(), vertex_profile.clone()];
+        ambiguous_config.api_profiles[0].models = vec!["shared-model".into()];
+        ambiguous_config.api_profiles[1].models = vec!["shared-model".into()];
+        ambiguous_config
+            .api_budget_limits
+            .insert("anthropic".into(), Units(100));
+        ambiguous_config
+            .api_budget_limits
+            .insert("google-vertex".into(), Units(200));
+
+        thala_store::write::persist_discovery_batch(
+            &ambiguous_conn,
+            &SnapshotBody::AgentCapability {
+                available: vec![AgentModel {
+                    harness: "pi".into(),
+                    model: "shared-model".into(),
+                }],
+                discovered: vec![DiscoveryRecord {
+                    harness: HarnessKind::Pi,
+                    unavailable_reason: None,
+                    cli_present: true,
+                    version: Some("fixture".into()),
+                    available_models: vec!["shared-model".into()],
+                    login: LoginState::LoggedIn,
+                    quota_readable: false,
+                    skill_support: thala_domain::agent::SkillSupport::Unknown,
+                    signals: BTreeSet::new(),
+                    observed_unix: 3,
+                    login_failure_valid_until_unix: None,
+                }],
+            },
+            None,
+            3,
+        )
+        .unwrap();
+
+        let ambiguous_facts = load_claim_facts_for_tick(
+            &ambiguous_conn,
+            &ambiguous_persisted.claim.id,
+            "core-pi-runtime-ambiguous",
+            10,
+            &ambiguous_config,
+        )
+        .unwrap();
+
+        let mut ready_ambiguous = ambiguous_ready;
+        ready_ambiguous.agent_model = AgentModel {
+            harness: "pi".into(),
+            model: "shared-model".into(),
+        };
+        dispatch_ready(
+            &ambiguous_conn,
+            &ambiguous_config,
+            &ambiguous_facts,
+            &ready_ambiguous,
+            10,
+        )
+        .unwrap();
+        let ambiguous_dispatched: i64 = ambiguous_conn
+            .query_row(
+                "SELECT count(*) FROM jobs WHERE claim_id = 'core-pi-ambiguous'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            ambiguous_dispatched, 0,
+            "重複 model 的 profile 無法唯一決定，dispatch 必須 fail-closed 拒絕派工"
+        );
+
+        // 4. 邊界：vertex 的 api_budget_limits 缺 limit 時，fail-closed 為不可派
+        let (no_limit_conn, no_limit_persisted, mut no_limit_config, no_limit_ready) =
+            core_api_fixture("core-pi-no-limit", 20, 100);
+        no_limit_config.api_profiles = vec![anthropic_profile, vertex_profile];
+        no_limit_config
+            .api_budget_limits
+            .insert("anthropic".into(), Units(100));
+        no_limit_config.api_budget_limits.remove("google-vertex");
+
+        thala_store::write::persist_discovery_batch(
+            &no_limit_conn,
+            &SnapshotBody::AgentCapability {
+                available: vec![AgentModel {
+                    harness: "pi".into(),
+                    model: "gemini-4-argon".into(),
+                }],
+                discovered: vec![DiscoveryRecord {
+                    harness: HarnessKind::Pi,
+                    unavailable_reason: None,
+                    cli_present: true,
+                    version: Some("fixture".into()),
+                    available_models: vec!["gemini-4-argon".into()],
+                    login: LoginState::LoggedIn,
+                    quota_readable: false,
+                    skill_support: thala_domain::agent::SkillSupport::Unknown,
+                    signals: BTreeSet::new(),
+                    observed_unix: 4,
+                    login_failure_valid_until_unix: None,
+                }],
+            },
+            None,
+            4,
+        )
+        .unwrap();
+
+        let no_limit_facts = load_claim_facts_for_tick(
+            &no_limit_conn,
+            &no_limit_persisted.claim.id,
+            "core-pi-runtime-no-limit",
+            10,
+            &no_limit_config,
+        )
+        .unwrap();
+
+        let mut ready_vertex_no_limit = no_limit_ready;
+        ready_vertex_no_limit.agent_model = AgentModel {
+            harness: "pi".into(),
+            model: "gemini-4-argon".into(),
+        };
+        dispatch_ready(
+            &no_limit_conn,
+            &no_limit_config,
+            &no_limit_facts,
+            &ready_vertex_no_limit,
+            10,
+        )
+        .unwrap();
+        let no_limit_dispatched: i64 = no_limit_conn
+            .query_row(
+                "SELECT count(*) FROM jobs WHERE claim_id = 'core-pi-no-limit'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            no_limit_dispatched, 0,
+            "vertex profile 缺 api_budget_limits 時必須 fail-closed 不得派工"
         );
     }
 
@@ -8613,12 +8939,9 @@ mod fallback {
         model: &thala_domain::authorization::AgentModel,
     ) -> Units {
         if model.harness == "pi" {
-            if let Some(profile) = config.api_profiles.iter().find(|profile| {
-                profile
-                    .models
-                    .iter()
-                    .any(|candidate| candidate == &model.model)
-            }) {
+            if let Some(profile) =
+                thala_domain::agent::api_profile_for_model(&config.api_profiles, &model.model)
+            {
                 return profile.reserve_units_per_job;
             }
         }

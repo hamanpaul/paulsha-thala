@@ -2471,6 +2471,105 @@ fn m5_aud8_classification_restricted_to_frozen_command_map() {
 }
 
 #[test]
+fn m5_aud8_classification_requires_reason_before_ops_import() {
+    let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
+    let missing_log = runtime.root.path().join("missing-ops.jsonl");
+    // 用法錯誤不依賴 ops 匯入路徑是否已設定或可讀。
+    for path in [None, Some(missing_log.as_path())] {
+        let config = config_with_ops_log(&runtime, path);
+        for reason in [None, Some(""), Some(" \t ")] {
+            let mut args = vec!["intervene", "unclassified", "--classify", "op-reason"];
+            if let Some(reason) = reason {
+                args.extend(["--reason", reason]);
+            }
+            let output = common::cli::run(&runtime, &config, &args).expect("run classification");
+            assert_eq!(
+                output.status.code(),
+                Some(2),
+                "path={path:?}, reason={reason:?}: {}",
+                stderr_text(&output)
+            );
+            assert!(stderr_text(&output).contains("--reason"));
+            assert_eq!(count_rows(&config, "SELECT count(*) FROM interventions"), 0);
+        }
+    }
+    assert!(!missing_log.exists(), "ops 匯入不得建立或寫入來源檔");
+}
+
+#[test]
+fn m5_int9_malfunction_decision_must_belong_to_action_claim() {
+    let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
+    let ops_path = runtime.root.path().join("ops.jsonl");
+    let config = config_with_ops_log(&runtime, Some(&ops_path));
+    seed_claim(&runtime, &config, "claim-int9-action");
+    let input = common::cli::write_submit(&runtime, "claim-int9-other", true)
+        .expect("write other claim input");
+    let mut other: thala_domain::projection::SubmitRecord =
+        serde_json::from_slice(&fs::read(&input).expect("read other claim input"))
+            .expect("parse other claim input");
+    other.spec.id = thala_domain::ids::SpecId::from("spec-int9-other");
+    fs::write(
+        &input,
+        serde_json::to_vec(&other).expect("serialize other claim"),
+    )
+    .expect("write distinct spec");
+    let submitted = common::cli::run(
+        &runtime,
+        &config,
+        &["submit", "--file", input.to_str().expect("UTF-8 temp path")],
+    )
+    .expect("submit other claim");
+    assert!(submitted.status.success(), "{}", stderr_text(&submitted));
+    install_frozen_command_map(&config);
+    let chain = chain_of(&[op_row(
+        "op-int9-foreign-decision",
+        "exec decide",
+        &[],
+        Some("claim-int9-action"),
+    )]);
+    write_ops_log(&ops_path, &chain);
+    let before = fs::read(&ops_path).expect("read ops before classification");
+    let state = thala_store::connection::open_path(common::cli::state_db(&config))
+        .expect("open isolated state read-write");
+    insert_fixture_decision(
+        &state,
+        "dec-int9-other",
+        "claim-int9-other",
+        "op-int9-foreign-decision",
+    );
+
+    let output = common::cli::run(
+        &runtime,
+        &config,
+        &classify_args(
+            "op-int9-foreign-decision",
+            Some("malfunction_decision"),
+            None,
+        ),
+    )
+    .expect("run classification");
+    assert_eq!(output.status.code(), Some(3), "{}", stderr_text(&output));
+    assert_eq!(count_for_op(&state, "op-int9-foreign-decision"), 0);
+    assert_eq!(
+        fs::read(&ops_path).expect("read ops after classification"),
+        before
+    );
+    let (verdict, _) = audit_ops_file(
+        &ops_path,
+        &classified_op_ids(&state),
+        &BTreeMap::new(),
+        &frozen_command_map(),
+    );
+    assert_eq!(
+        verdict,
+        OperatorAuditVerdict::Unclassified {
+            op_ids: vec!["op-int9-foreign-decision".to_owned()],
+        },
+        "其他 claim 的 decision 不得解除此動作的未分類狀態"
+    );
+}
+
+#[test]
 fn m5_int9_gray_zone_table_classification() {
     /// 人工歸類的路徑：Classify＝CLI 寫入預期種類；RecordOnly＝只能經 `intervene record`（REFUSED）；
     /// DefaultCounted＝映射不唯一、預設計入：未指定 --as 或不計入種類無簽註皆 REFUSED。

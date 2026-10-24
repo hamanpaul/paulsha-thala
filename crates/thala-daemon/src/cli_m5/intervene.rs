@@ -171,6 +171,20 @@ fn handle_unclassified(
     config: &DaemonConfig,
     environment: &BTreeMap<String, String>,
 ) -> Result<String, CliError> {
+    // 先判定用法錯誤，避免 ops 路徑或 store 狀態把退出碼 2 蓋成 REFUSED／store 錯誤。
+    let classification = args
+        .classify
+        .as_deref()
+        .map(|op_id| {
+            let reason = args
+                .reason
+                .as_deref()
+                .ok_or(CliError::Input("--classify 必須搭配 --reason"))?;
+            let detail =
+                NonEmptyString::new(reason).map_err(|_| CliError::Input("--reason 不能為空"))?;
+            Ok::<_, CliError>((op_id, detail))
+        })
+        .transpose()?;
     let ops_path = ops_log_path(environment)?;
     let receipt = open_checked(
         Path::new(&config.paths.state_db),
@@ -211,9 +225,9 @@ fn handle_unclassified(
         command_map: &command_map,
         taxonomy_revision,
     };
-    match args.classify.as_deref() {
+    match classification {
         None => Ok(format_unclassified(&view)),
-        Some(op_id) => classify_unclassified_op(&receipt, args, op_id, &view),
+        Some((op_id, detail)) => classify_unclassified_op(&receipt, args, op_id, detail, &view),
     }
 }
 
@@ -247,13 +261,9 @@ fn classify_unclassified_op(
     receipt: &StoreConnectionReceipt,
     args: &UnclassifiedArgs,
     op_id: &str,
+    detail: NonEmptyString,
     view: &OpsView<'_>,
 ) -> Result<String, CliError> {
-    let reason = args
-        .reason
-        .as_deref()
-        .ok_or(CliError::Input("--classify 必須搭配 --reason"))?;
-    let detail = NonEmptyString::new(reason).map_err(|_| CliError::Input("--reason 不能為空"))?;
     let action = view
         .actions
         .iter()
@@ -316,7 +326,7 @@ fn classify_unclassified_op(
         "此動作沒有 claim，只能歸為 break_glass（REFUSED）",
     ))?)?;
     let decision = if kind == InterventionKind::MalfunctionDecision {
-        Some(decision_bound_to_op(receipt, op_id)?)
+        Some(decision_bound_to_op(receipt, op_id, &claim)?)
     } else {
         None
     };
@@ -349,20 +359,30 @@ fn classify_unclassified_op(
     ))
 }
 
-/// `malfunction_decision` 必須綁該動作的 decision：`decision_clock.op_id` 唯一對到一筆 decision。
-fn decision_bound_to_op(connection: &Connection, op_id: &str) -> Result<DecisionId, CliError> {
+/// `malfunction_decision` 必須綁該動作的 decision：`decision_clock.op_id` 唯一對到同 claim 的一筆 decision。
+fn decision_bound_to_op(
+    connection: &Connection,
+    op_id: &str,
+    claim: &ClaimId,
+) -> Result<DecisionId, CliError> {
     let ids = connection
-        .prepare("SELECT decision_id FROM decision_clock WHERE op_id = ?1 ORDER BY decision_id")
+        .prepare(
+            "SELECT k.decision_id, d.claim_id
+             FROM decision_clock k JOIN decisions d USING(decision_id)
+             WHERE k.op_id = ?1 ORDER BY k.decision_id",
+        )
         .and_then(|mut statement| {
             statement
-                .query_map([op_id], |row| row.get::<_, String>(0))?
-                .collect::<Result<Vec<String>, _>>()
+                .query_map([op_id], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()
         })
         .map_err(|_| CliError::Store)?;
     match ids.as_slice() {
-        [id] => Ok(DecisionId::from(id.clone())),
+        [(id, Some(owner))] if owner == claim.as_ref() => Ok(DecisionId::from(id.clone())),
         _ => {
-            eprintln!("此動作沒有唯一綁定的 decision（decision_clock.op_id），無法歸為 malfunction_decision");
+            eprintln!("此動作沒有唯一綁定且屬於同一 claim 的 decision（decision_clock.op_id），無法歸為 malfunction_decision");
             Err(CliError::Rejected(
                 "malfunction_decision 必須綁定該動作的 decision（REFUSED）",
             ))

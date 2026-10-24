@@ -334,3 +334,132 @@ fn s17_1_pi_wrapper_maps_endpoint_env_without_argv_secret() {
     assert!(String::from_utf8_lossy(&output_g.stderr).contains("config invalid"));
     assert!(env_g.is_none());
 }
+
+/// F-VTX9: 既有 Anthropic 路徑行為不變回歸（共同）：
+/// 執行 generate-default-config.py 到暫存檔，解析後斷言：
+/// (a) 兩 profile 的 models 不重疊且 validate 通過；
+/// (b) anthropic 列各欄位與改動前逐欄相同（pi/key、claude-haiku-5-5、72_000 limit）；
+/// (c) 以此設定對 claude-haiku-5-5 展開 launch argv（呼叫 WP9-4 的 helper）與 M4 的期望完全相同（--provider anthropic）；
+/// (d) M4 既有 pi 相關測試（cred_grant、discovery、vendor_harness 的 pi 案例）回歸守護。
+#[test]
+fn s17_1_pi_anthropic_path_unchanged_regression() {
+    let temp = tempfile::tempdir().unwrap();
+    let output = temp.path().join("daemon.json");
+    let result = Command::new("python3")
+        .arg(repo_root().join("docker/generate-default-config.py"))
+        .arg(repo_root().join("crates/thala-daemon/harness"))
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "generate-default-config.py failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+
+    let config = thala_daemon::config::load_config(&output).expect("default config loads");
+
+    // (a) 兩 profile 的 models 不重疊且 validate 通過
+    assert_eq!(
+        config.api_profiles.len(),
+        2,
+        "default config must ship two api profiles"
+    );
+    let mut all_models = std::collections::BTreeSet::new();
+    for profile in &config.api_profiles {
+        for model in &profile.models {
+            assert!(
+                all_models.insert(model),
+                "model {model} is duplicated across profiles"
+            );
+        }
+    }
+    assert!(config.validate().is_ok(), "config.validate() must pass");
+
+    // (b) anthropic 列各欄位與改動前逐欄相同（pi/key、claude-haiku-5-5、72_000 limit）
+    let anthropic = config
+        .api_profiles
+        .iter()
+        .find(|p| p.profile == "anthropic")
+        .expect("anthropic profile must exist");
+    assert_eq!(
+        anthropic.endpoint,
+        thala_domain::agent::ApiEndpointKind::Anthropic
+    );
+    assert_eq!(anthropic.base_url, "https://api.anthropic.com");
+    assert_eq!(anthropic.models, ["claude-haiku-5-5"]);
+    assert_eq!(anthropic.key_file, "pi/key");
+    assert_eq!(
+        anthropic.unit_kind,
+        thala_domain::budget::BudgetUnitKind::KiloTokens
+    );
+    assert_eq!(
+        anthropic.reserve_units_per_job,
+        thala_domain::budget::Units(200)
+    );
+    assert_eq!(anthropic.budget_version, 1);
+    assert_eq!(
+        config.api_budget_limits.get("anthropic"),
+        Some(&thala_domain::budget::Units(72_000))
+    );
+
+    // 檢查 google-vertex profile 預期結構
+    let vertex = config
+        .api_profiles
+        .iter()
+        .find(|p| p.profile == "google-vertex")
+        .expect("google-vertex profile must exist");
+    assert_eq!(
+        vertex.endpoint,
+        thala_domain::agent::ApiEndpointKind::GoogleVertex
+    );
+    assert!(
+        !vertex.base_url.is_empty(),
+        "base_url must be a non-empty recorded string"
+    );
+    assert_eq!(vertex.models, ["gemini-4-argon"]);
+    assert_eq!(vertex.key_file, "pi/vertex-key");
+    assert_eq!(
+        vertex.unit_kind,
+        thala_domain::budget::BudgetUnitKind::KiloTokens
+    );
+    assert_eq!(
+        vertex.reserve_units_per_job,
+        thala_domain::budget::Units(200)
+    );
+    assert_eq!(vertex.budget_version, 1);
+    assert!(
+        vertex.provider_env.is_empty(),
+        "provider_env must default to empty map"
+    );
+    assert_eq!(
+        config.api_budget_limits.get("google-vertex"),
+        None,
+        "vertex should not have default budget limit (Q-A12)"
+    );
+
+    // (c) 以此設定對 claude-haiku-5-5 展開 launch argv（呼叫 WP9-4 的 helper）與 M4 的期望完全相同（--provider anthropic）
+    let pi_table = config
+        .harness_tables
+        .iter()
+        .find(|t| t.harness == thala_domain::agent::HarnessKind::Pi)
+        .expect("pi harness table must exist");
+    let expanded_argv = thala_daemon::launch::expand_provider_placeholder(
+        &pi_table.launch_argv,
+        thala_domain::agent::HarnessKind::Pi,
+        "claude-haiku-5-5",
+        &config.api_profiles,
+    )
+    .expect("expand_provider_placeholder for claude-haiku-5-5 must succeed");
+
+    let expected_provider_argv = vec![
+        "--mode".to_owned(),
+        "json".to_owned(),
+        "--provider".to_owned(),
+        "anthropic".to_owned(),
+        "--model".to_owned(),
+        "{model}".to_owned(),
+        "--no-session".to_owned(),
+    ];
+    assert_eq!(expanded_argv, expected_provider_argv);
+}

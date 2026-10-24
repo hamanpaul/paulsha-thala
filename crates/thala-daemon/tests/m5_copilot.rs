@@ -1,0 +1,523 @@
+#![cfg(feature = "test-support")]
+
+mod common;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::json;
+use thala_domain::agent::{DiscoveryRecord, HarnessKind, LoginState, SkillSupport};
+use thala_domain::authorization::AgentModel;
+use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, LedgerEntry, LedgerKind, Units};
+use thala_domain::ids::{BudgetId, JobId, LedgerEntryId, ReservationId, Seq};
+use thala_domain::job::{
+    InputManifest, Job, JobIsolation, JobRef, JobState, RuntimeInstanceSource, Shell,
+};
+use thala_domain::persona::Persona;
+use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
+use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
+
+fn harness_name(harness: HarnessKind) -> &'static str {
+    match harness {
+        HarnessKind::Codex => "codex",
+        HarnessKind::Claude => "claude",
+        HarnessKind::Agy => "agy",
+        HarnessKind::Pi => "pi",
+        HarnessKind::Copilot => "copilot",
+    }
+}
+
+#[test]
+fn m5_cop7_harness_kind_copilot_exhaustive_and_fake_run_completes() {
+    let encoded = serde_json::to_string(&HarnessKind::Copilot).expect("serialize harness kind");
+    assert_eq!(encoded, "\"copilot\"");
+    assert_eq!(
+        serde_json::from_str::<HarnessKind>(&encoded).expect("deserialize harness kind"),
+        HarnessKind::Copilot
+    );
+    assert_eq!(harness_name(HarnessKind::Copilot), "copilot");
+
+    let runtime = common::TestRuntime::new().expect("create isolated test runtime");
+    let scenario = runtime
+        .write_scenario(&json!({
+            "paid_call": false,
+            "copilot_version": "copilot 1.0.59",
+            "model_by_harness": {"copilot": "gpt-5.4"}
+        }))
+        .expect("write fake Copilot scenario");
+    let fake_environment = runtime
+        .fake_harness_env("copilot", &scenario)
+        .expect("build fake Copilot environment");
+
+    let version = Command::new(env!("CARGO_BIN_EXE_thala-fake-harness"))
+        .env_clear()
+        .envs(fake_environment.iter().cloned())
+        .arg("--version")
+        .output()
+        .expect("run fake Copilot version command");
+    assert!(version.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&version.stdout).trim(),
+        "copilot 1.0.59"
+    );
+
+    let prompt = "copilot private fixture prompt";
+    let completed = Command::new(env!("CARGO_BIN_EXE_thala-fake-harness"))
+        .env_clear()
+        .envs(fake_environment.iter().cloned())
+        .args(["-p", prompt])
+        .output()
+        .expect("run fake Copilot prompt command");
+    assert!(completed.status.success());
+    let completed_output = format!(
+        "{}{}",
+        String::from_utf8_lossy(&completed.stdout),
+        String::from_utf8_lossy(&completed.stderr)
+    );
+    assert!(completed_output.contains("\"type\":\"agent_model\""));
+    assert!(completed_output.contains("gpt-5.4"));
+    assert!(
+        !completed_output.contains(prompt),
+        "fake output leaked prompt"
+    );
+    let argv_log = runtime.root.path().join("job-homes/job-test/argv.log");
+    let argv_log = fs::read_to_string(argv_log).expect("read fake argv log");
+    assert!(!argv_log.contains(prompt), "fake argv log leaked prompt");
+
+    let disabled_scenario = runtime
+        .write_scenario(&json!({
+            "paid_call": false,
+            "stdout": "copilot is disabled by the owner for this month (blocked: non-interactive)",
+            "exit_code": 77
+        }))
+        .expect("write disabled fake Copilot scenario");
+    let disabled_environment = runtime
+        .fake_harness_env("copilot", &disabled_scenario)
+        .expect("build disabled Copilot environment");
+    let disabled = Command::new(env!("CARGO_BIN_EXE_thala-fake-harness"))
+        .env_clear()
+        .envs(disabled_environment.iter().cloned())
+        .args(["-p", prompt])
+        .output()
+        .expect("run disabled fake Copilot command");
+    assert_eq!(disabled.status.code(), Some(77));
+    let disabled_output = format!(
+        "{}{}",
+        String::from_utf8_lossy(&disabled.stdout),
+        String::from_utf8_lossy(&disabled.stderr)
+    );
+    assert!(disabled_output.contains("disabled by the owner"));
+    assert!(
+        !disabled_output.contains(prompt),
+        "disabled output leaked prompt"
+    );
+
+    let throttled_scenario = runtime
+        .write_scenario(&json!({
+            "paid_call": false,
+            "stdout": "429 rate limit",
+            "sleep_ms": 250
+        }))
+        .expect("write throttled fake Copilot scenario");
+    let throttled_environment = runtime
+        .fake_harness_env("copilot", &throttled_scenario)
+        .expect("build throttled Copilot environment");
+    let throttled_output_path = runtime.root.path().join("copilot-429.stdout");
+    let throttled_output =
+        fs::File::create(&throttled_output_path).expect("create throttled output capture");
+    let mut throttled = Command::new(env!("CARGO_BIN_EXE_thala-fake-harness"))
+        .env_clear()
+        .envs(throttled_environment.iter().cloned())
+        .args(["-p", prompt])
+        .stdout(Stdio::from(throttled_output))
+        .spawn()
+        .expect("spawn throttled fake Copilot command");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let output = fs::read_to_string(&throttled_output_path).unwrap_or_default();
+        if output.contains("429 rate limit") {
+            assert!(
+                throttled
+                    .try_wait()
+                    .expect("poll throttled command")
+                    .is_none(),
+                "fake Copilot exited immediately after its 429 response"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "fake Copilot did not emit its 429 response"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(throttled
+        .wait()
+        .expect("wait for throttled command")
+        .success());
+
+    runtime
+        .write_scenario(&json!({
+            "paid_call": false,
+            "model_by_harness": {"copilot": "gpt-5.4"}
+        }))
+        .expect("restore normal fake Copilot scenario");
+
+    let mut config = common::daemon_config(&runtime).expect("build isolated daemon config");
+    config.tick_interval_ms = 10;
+    let copilot = config
+        .harness_tables
+        .iter_mut()
+        .find(|table| table.harness == HarnessKind::Copilot)
+        .expect("shipped Copilot table");
+    copilot.dispatch_enabled = true;
+    copilot.identity_pointer = Some("agent_model:/agent_model".into());
+
+    let credential =
+        std::path::Path::new(&config.paths.credential_source_dir).join("copilot/token");
+    fs::create_dir_all(credential.parent().expect("credential parent"))
+        .expect("create temporary credential source");
+    fs::write(&credential, "github_pat_fake_test_fixture")
+        .expect("write disposable fixture credential");
+    let fake_environment = runtime
+        .fake_harness_env("copilot", &scenario)
+        .expect("build Copilot job environment");
+    common::launch::add_fake_harness_environment(&mut config, fake_environment);
+
+    let connection = common::launch::open_test_store(&runtime).expect("open fixture store");
+    let runtime_instance_id = "ri-m5-copilot-fake";
+    thala_store::write::record_runtime_instance(
+        &connection,
+        RuntimeInstanceSource::Injected,
+        runtime_instance_id,
+        now_unix(),
+    )
+    .expect("record fixture runtime instance");
+    let head = thala_git::cli::GitCli::open(&runtime.repo_dir)
+        .expect("open isolated Git repository")
+        .head_commit(&runtime.repo_dir)
+        .expect("read isolated Git HEAD")
+        .expect("fixture repository has a HEAD");
+    let model = AgentModel {
+        harness: "copilot".into(),
+        model: "gpt-5.4".into(),
+    };
+    let discovery = DiscoveryRecord {
+        harness: HarnessKind::Copilot,
+        unavailable_reason: None,
+        cli_present: true,
+        version: Some("copilot 1.0.59".into()),
+        available_models: vec![model.model.clone()],
+        login: LoginState::LoggedIn,
+        quota_readable: false,
+        skill_support: SkillSupport::Unknown,
+        signals: Default::default(),
+        observed_unix: now_unix(),
+        login_failure_valid_until_unix: None,
+    };
+    common::skills::create_skill(
+        std::path::Path::new(&runtime.paths.skills_root),
+        "paulsha-conventions",
+    )
+    .expect("create disposable fixture skill");
+    let skill_list = thala_daemon::skills::scan_skill_root(
+        std::path::Path::new(&runtime.paths.skills_root),
+        std::path::Path::new(&runtime.paths.skill_cache_root),
+        Seq(0),
+    )
+    .expect("scan disposable fixture skills");
+    let job = install_ready_copilot_job(&connection, head, model, discovery, skill_list);
+
+    let mut wrappers = Vec::new();
+    let mut doctor_entries = Vec::new();
+    let launch_refresh = thala_daemon::launch::launch_ready_jobs(
+        &config,
+        &connection,
+        runtime_instance_id,
+        Some(JobIsolation::SameUidOptIn),
+        &BTreeMap::from([(HarnessKind::Copilot, discovery_record(&connection, &job))]),
+        &mut doctor_entries,
+        &mut wrappers,
+        &common::launch::TestProcessTree::new(),
+    )
+    .expect("launch fake Copilot job");
+    assert!(
+        launch_refresh.is_empty(),
+        "Copilot discovery remained fresh"
+    );
+    assert_eq!(
+        wrappers.len(),
+        1,
+        "one Copilot job reached launch: doctor={doctor_entries:?}; refusals={:?}",
+        thala_store::facts::load_launch_refusals(&connection, &job.claim)
+            .expect("read Copilot launch refusals")
+    );
+    wait_for_wrappers(&mut wrappers);
+
+    let mut core = common::core_loop::spawn_core(&runtime, &config, runtime_instance_id)
+        .expect("spawn real Core for collect and harvest");
+    core.wait_for_runtime_identity()
+        .expect("Core publishes its runtime identity");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let collected: bool = connection
+            .query_row(
+                "SELECT terminal_collected FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+                rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+                |row| row.get(0),
+            )
+            .expect("read Copilot collection state");
+        if collected {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Core did not collect fake Copilot job"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    core.request_stop().expect("request Core shutdown");
+    assert!(core.wait().expect("wait for Core").success());
+
+    let runtime_dir = std::path::Path::new(&config.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    let terminal: thala_domain::job::TerminalRecord =
+        thala_daemon::envelope_io::read_json(runtime_dir.join("terminal.json"))
+            .expect("read collected terminal");
+    assert_eq!(terminal.observed_agent_model, Some(job.agent_model.clone()));
+    let (outcome, acceptance, mismatch): (String, String, Option<String>) = connection
+        .query_row(
+            "SELECT outcome, acceptance, mismatch_json FROM job_results WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("read harvested Copilot result");
+    assert_eq!(outcome, "completed");
+    assert_eq!(acceptance, "applied", "C5 accepted observed Copilot model");
+    assert_eq!(mismatch, None);
+}
+
+fn install_ready_copilot_job(
+    connection: &thala_store::connection::Connection,
+    head: thala_domain::ids::CommitId,
+    model: AgentModel,
+    discovery: DiscoveryRecord,
+    mut skill_list: thala_domain::skill::SkillListSnapshot,
+) -> Job {
+    use thala_domain::ids::StageId;
+
+    let mut facts = ClaimFactsBuilder::development_m3().build();
+    facts.authorization.allowed_agent_models = vec![model.clone()];
+    facts.authorization.same_uid_opt_in = true;
+    facts.authorization.max_concurrent_jobs_global = 8;
+    facts
+        .plan
+        .as_mut()
+        .expect("development plan")
+        .skill_list_digest = skill_list.list_digest();
+    facts
+        .plan
+        .as_mut()
+        .expect("development plan")
+        .stages
+        .iter_mut()
+        .find(|stage| stage.id.as_ref() == "build")
+        .expect("builder stage")
+        .required_skill_names
+        .clear();
+    facts
+        .plan
+        .as_mut()
+        .expect("development plan")
+        .stages
+        .iter_mut()
+        .find(|stage| stage.id.as_ref() == "build")
+        .expect("builder stage")
+        .required_skill_digests
+        .clear();
+
+    let mut sequence_seed = 2_166_136_261_u64;
+    for byte in facts.claim.id.as_ref().bytes() {
+        sequence_seed = (sequence_seed ^ u64::from(byte)).wrapping_mul(16_777_619);
+    }
+    facts.observed_seq = Seq(sequence_seed % 1_000_000 + 10);
+    let prior_snapshots = std::mem::take(&mut facts.snapshots);
+    for (index, (kind, snapshot)) in prior_snapshots.into_iter().enumerate() {
+        facts.snapshots.insert(
+            kind,
+            Snapshot::new(
+                kind,
+                Seq(facts.observed_seq.0 + index as u64 + 1),
+                snapshot.body,
+            )
+            .expect("re-sequence fixture snapshot"),
+        );
+    }
+    skill_list.scanned_seq = facts.observed_seq;
+    facts.snapshots.insert(
+        SnapshotKind::SkillList,
+        Snapshot::new(
+            SnapshotKind::SkillList,
+            skill_list.scanned_seq,
+            SnapshotBody::SkillList(skill_list.clone()),
+        )
+        .expect("insert scanned skill-list snapshot"),
+    );
+    facts.merge_queue.current_tip = head.clone();
+    if let Some(snapshot) = facts.snapshots.get(&SnapshotKind::GitTargetTip).cloned() {
+        let SnapshotBody::GitTargetTip(mut tip) = snapshot.body else {
+            panic!("fixture target tip has Git body");
+        };
+        tip.commit = head;
+        facts.snapshots.insert(
+            SnapshotKind::GitTargetTip,
+            Snapshot::new(
+                SnapshotKind::GitTargetTip,
+                snapshot.observed_seq,
+                SnapshotBody::GitTargetTip(tip),
+            )
+            .expect("update fixture target tip"),
+        );
+    }
+    facts.snapshots.insert(
+        SnapshotKind::AgentCapability,
+        Snapshot::new(
+            SnapshotKind::AgentCapability,
+            facts.observed_seq,
+            SnapshotBody::AgentCapability {
+                available: vec![model.clone()],
+                discovered: vec![discovery],
+            },
+        )
+        .expect("create Copilot capability snapshot"),
+    );
+
+    let stage = facts
+        .plan
+        .as_ref()
+        .expect("development plan")
+        .stages
+        .iter()
+        .find(|stage| stage.id == StageId::from("build"))
+        .cloned()
+        .expect("builder stage");
+    let skill_list_digest = facts
+        .snapshots
+        .get(&SnapshotKind::SkillList)
+        .and_then(|snapshot| match &snapshot.body {
+            SnapshotBody::SkillList(list) => Some(list.list_digest()),
+            _ => None,
+        })
+        .expect("skill-list snapshot");
+    let job = Job {
+        r#ref: JobRef {
+            job: JobId::from("job-m5-copilot-c7"),
+            attempt: 1,
+        },
+        claim: facts.claim.id.clone(),
+        stage: stage.id.clone(),
+        persona: Persona::Builder,
+        agent_model: model,
+        shell: if cfg!(windows) {
+            Shell::PowerShell
+        } else {
+            Shell::Bash
+        },
+        stage_contract_digest: stage.contract_digest(),
+        input: InputManifest {
+            skill_list_digest,
+            required_skill_digests: BTreeSet::new(),
+            seed_inputs: BTreeMap::new(),
+            candidate_input: None,
+            ship_candidate_input: None,
+            memory_bundle: None,
+            expected_build: None,
+        },
+        reservation: ReservationId::from("reservation-m5-copilot-c7"),
+        generation: 1,
+        state: JobState::Ready,
+        last_runtime_envelope: None,
+        current: true,
+    };
+    facts.jobs.push(job.clone());
+
+    let budget = Budget::new(
+        BudgetId::from("budget-m5-copilot-c7"),
+        BudgetScope::Claim,
+        BudgetOwner::Claim(facts.claim.id.clone()),
+        Units(4),
+    )
+    .expect("claim budget");
+    facts.ledger.extend([
+        LedgerEntry {
+            id: LedgerEntryId::from("budget-m5-copilot-c7-estimate"),
+            budget: budget.id.clone(),
+            reservation: job.reservation.clone(),
+            kind: LedgerKind::Estimate,
+            amount: Units(1),
+            job: None,
+            settlement_key: None,
+            seq: Seq(facts.observed_seq.0 + 1),
+        },
+        LedgerEntry {
+            id: LedgerEntryId::from("budget-m5-copilot-c7-reserve"),
+            budget: budget.id.clone(),
+            reservation: job.reservation.clone(),
+            kind: LedgerKind::Reserve,
+            amount: Units(1),
+            job: None,
+            settlement_key: None,
+            seq: Seq(facts.observed_seq.0 + 2),
+        },
+    ]);
+    facts.budgets.push(budget);
+    write_claim_facts_fixture(connection, &facts).expect("persist ready Copilot job fixture");
+    job
+}
+
+fn discovery_record(
+    connection: &thala_store::connection::Connection,
+    job: &Job,
+) -> DiscoveryRecord {
+    thala_store::facts::load_claim_facts(connection, &job.claim)
+        .expect("load Copilot fixture facts")
+        .snapshots
+        .get(&SnapshotKind::AgentCapability)
+        .and_then(|snapshot| match &snapshot.body {
+            SnapshotBody::AgentCapability { discovered, .. } => discovered
+                .iter()
+                .find(|record| record.harness == HarnessKind::Copilot)
+                .cloned(),
+            _ => None,
+        })
+        .expect("Copilot discovery snapshot")
+}
+
+fn wait_for_wrappers(wrappers: &mut [std::process::Child]) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if wrappers.iter_mut().all(|wrapper| {
+            wrapper
+                .try_wait()
+                .expect("poll fake Copilot wrapper")
+                .is_some()
+        }) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "fake Copilot wrapper did not exit"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system time follows Unix epoch")
+        .as_secs()
+}

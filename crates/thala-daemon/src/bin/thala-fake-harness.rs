@@ -24,7 +24,9 @@ fn emit_startup_debug() {
         return;
     }
 
-    let argv = std::env::args().collect::<Vec<_>>();
+    let raw_argv = std::env::args().collect::<Vec<_>>();
+    let harness = std::env::var("THALA_FAKE_AS").unwrap_or_default();
+    let argv = redact_prompt_args(&raw_argv, &harness);
     let scenario = std::env::var_os("THALA_FAKE_SCENARIO");
     let scenario_path = scenario
         .as_ref()
@@ -78,14 +80,15 @@ fn run() -> io::Result<i32> {
     let mut scenario = read_scenario()?;
     let harness = selected_harness(&scenario);
     let argv = std::env::args().skip(1).collect::<Vec<_>>();
+    let logged_argv = redact_prompt_args(&argv, &harness);
     if scenario
         .get("discovery_log_per_invocation")
         .and_then(Value::as_bool)
         == Some(true)
     {
-        append_discovery_argv_log(&argv, &harness, &scenario)?;
+        append_discovery_argv_log(&logged_argv, &harness, &scenario)?;
     } else {
-        append_argv_log(&argv, &harness)?;
+        append_argv_log(&logged_argv, &harness)?;
     }
 
     let command = argv.first().map(String::as_str).unwrap_or_default();
@@ -366,6 +369,15 @@ fn run() -> io::Result<i32> {
         } else if let Some(model) =
             scenario_value_for_harness(&scenario, "model_by_harness", &harness, "model")
                 .and_then(Value::as_str)
+                .or_else(|| {
+                    if harness == "copilot" {
+                        argv.windows(2)
+                            .find(|pair| pair[0] == "--model")
+                            .map(|pair| pair[1].as_str())
+                    } else {
+                        None
+                    }
+                })
         {
             println!(
                 "{}",
@@ -392,7 +404,7 @@ fn run() -> io::Result<i32> {
         if let Some(output) = scenario.get("stdout").and_then(Value::as_str) {
             print!("{output}");
             io::stdout().flush()?;
-        } else if harness != "pi" {
+        } else if harness != "pi" && harness != "copilot" {
             println!("{}", json!({"fake_harness": harness, "argv": argv}));
         }
     }
@@ -770,8 +782,38 @@ fn is_launch_invocation(harness: &str, argv: &[String]) -> bool {
             .iter()
             .any(|argument| argument == "-p" || argument == "--print"),
         "pi" => argv.first().is_some_and(|argument| argument != "--version"),
+        "copilot" => argv.first().is_some_and(|argument| {
+            !matches!(
+                argument.as_str(),
+                "--version" | "version" | "--help" | "help"
+            )
+        }),
         _ => false,
     }
+}
+
+fn redact_prompt_args(argv: &[String], harness: &str) -> Vec<String> {
+    if harness != "copilot" {
+        return argv.to_vec();
+    }
+
+    let mut redact_next = false;
+    argv.iter()
+        .map(|argument| {
+            if redact_next {
+                redact_next = false;
+                return "<redacted>".to_owned();
+            }
+            if matches!(argument.as_str(), "-p" | "--prompt") {
+                redact_next = true;
+                return argument.clone();
+            }
+            if argument.starts_with("--prompt=") {
+                return "--prompt=<redacted>".to_owned();
+            }
+            argument.clone()
+        })
+        .collect()
 }
 
 fn read_scenario() -> io::Result<Value> {

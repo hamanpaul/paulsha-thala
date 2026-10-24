@@ -22,6 +22,52 @@ thala_ctl_cred_source() {
   fi
 }
 
+# Vertex express API key 切換點（依 Q-E7(a) 與編排者裁決項 1：預設 0 不放行，只收服務帳號）
+readonly THALA_CTL_ALLOW_VERTEX_EXPRESS_API_KEY=0
+
+thala_ctl_cred_shape_check() {
+  local harness="$1" src="$2"
+  case "$harness" in
+    pi-vertex)
+      if [[ ! -s "$src" ]]; then
+        thala_ctl_refused "Vertex 憑證檔為空"
+      fi
+      local first_char
+      first_char="$(head -c 1 "$src")"
+      if [[ "$first_char" != "{" ]]; then
+        if (( THALA_CTL_ALLOW_VERTEX_EXPRESS_API_KEY )); then
+          # express API key 預留切換點（裁決項 1）
+          thala_ctl_refused "Vertex express API key 未啟用"
+        else
+          thala_ctl_refused "Vertex 憑證非服務帳號 JSON（依 Q-E7(a) 拒絕使用者 ADC 或非服務帳號憑證）"
+        fi
+      fi
+      if ! python3 -I - "$src" <<'PY' >/dev/null 2>&1
+import json
+import sys
+
+try:
+    with open(sys.argv[1], "rb") as f:
+        data = json.load(f)
+    if not isinstance(data, dict):
+        sys.exit(1)
+    if data.get("type") != "service_account":
+        sys.exit(1)
+    for field in ("client_email", "private_key", "project_id"):
+        val = data.get(field)
+        if not isinstance(val, str) or not val.strip():
+            sys.exit(1)
+    sys.exit(0)
+except Exception:
+    sys.exit(1)
+PY
+      then
+        thala_ctl_refused "Vertex 憑證不是有效的 service_account JSON（需含 client_email、private_key、project_id）"
+      fi
+      ;;
+  esac
+}
+
 thala_ctl_sync_creds() {
   local -a harnesses=() remove=""
   while (($# > 0)); do
@@ -49,17 +95,19 @@ thala_ctl_sync_creds() {
   local dest_root="$THALA_HOST_ROOT/creds"
   thala_ctl_stable_dir "$dest_root" 0700
   chmod 0700 "$dest_root"
-  local -a names=(codex claude pi forge)
+  local -a names=(codex claude pi pi-vertex forge)
   declare -A primary=(
     [codex]="codex/auth.json"
     [claude]="claude/.credentials.json"
     [pi]="pi/key"
+    [pi-vertex]="pi/vertex-key"
     [forge]="forge/token"
   )
   declare -A alternate=(
     [codex]=".codex/auth.json"
     [claude]=".claude/.credentials.json"
     [pi]=".pi/key"
+    [pi-vertex]=".pi/vertex-key"
     [forge]=".forge/token"
   )
   # 選用的附加檔：pi 的 Anthropic workspace ID（token 未綁 workspace 時需要；不是密鑰，但同樣只經此目錄交付）。
@@ -119,6 +167,7 @@ thala_ctl_sync_creds() {
     case "$src" in
       *.claude.json|*/config.toml) thala_ctl_refused "不複製 $src" ;;
     esac
+    thala_ctl_cred_shape_check "$name" "$src"
     thala_ctl_cred_copy "$src" "$dest_root/${primary[$name]}"
   done
   thala_ctl_ok "creds=${dest_root}"

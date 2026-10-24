@@ -1,9 +1,9 @@
 //! M5 CLI 子命令 `trial`（規格 §4.14）：preflight、freeze、lane、issue、envelope、throttle、
 //! parallel-window、reservation。
 //!
-//! WP4-1（骨架）：參數樹與共用 helper 已定義；各 handler 目前回「尚未實作」（退出碼 2）。
-//! 後續子任務只替換 handler 本體，不改 clap 參數樹。helper 尚未被 handler 呼叫前以模組級
-//! `dead_code` 允許收斂；handler 全部接上後須移除該允許。
+//! WP4-1（骨架）：參數樹與共用 helper 已定義；尚未實作的 handler 回「尚未實作」（退出碼 2）。
+//! 後續子任務只替換 handler 本體。WP4-11 在 `envelope status` 加 `--control-group`
+//! （§4.14 未列此旗標，見回報 spec_gap）。helper 全部接上後須移除模組級 `dead_code` 允許。
 
 #![allow(dead_code)]
 
@@ -37,7 +37,7 @@ enum TrialCommand {
     Lane(LaneArgs),
     #[command(about = "issue 略過與 RC 缺陷登記")]
     Issue(IssueArgs),
-    #[command(about = "額度包絡狀態、暫停與恢復（尚未實作）")]
+    #[command(about = "額度包絡狀態、暫停與恢復")]
     Envelope(EnvelopeArgs),
     #[command(about = "provider 限流狀態（尚未實作）")]
     Throttle(ThrottleArgs),
@@ -137,14 +137,22 @@ struct EnvelopeArgs {
 
 #[derive(Debug, clap::Subcommand)]
 enum EnvelopeCommand {
-    #[command(about = "額度包絡狀態（尚未實作）")]
-    Status,
-    #[command(about = "手動暫停試跑（尚未實作）")]
+    #[command(about = "額度包絡狀態")]
+    Status {
+        /// 對照臂樣本目錄。§4.14 只在 `thala report --cohort` 列此旗標；試跑 status 沿用同一目錄語意。
+        #[arg(
+            long,
+            value_name = "DIR",
+            help = "對照臂樣本目錄（與試跑臂共用同一包絡）"
+        )]
+        control_group: Option<PathBuf>,
+    },
+    #[command(about = "手動暫停試跑")]
     Suspend {
         #[arg(long, value_name = "R", help = "暫停原因")]
         reason: String,
     },
-    #[command(about = "恢復試跑（尚未實作）")]
+    #[command(about = "恢復試跑")]
     Resume {
         #[arg(long, value_name = "N", help = "恢復說明")]
         note: String,
@@ -224,10 +232,12 @@ pub(crate) fn run(
             }
         },
         TrialCommand::Envelope(envelope) => match &envelope.command {
-            EnvelopeCommand::Status => envelope_status(config),
-            EnvelopeCommand::Suspend { reason } => envelope_suspend(config, reason),
+            EnvelopeCommand::Status { control_group } => {
+                super::trial_envelope::status(config, control_group.as_deref())
+            }
+            EnvelopeCommand::Suspend { reason } => super::trial_envelope::suspend(config, reason),
             EnvelopeCommand::Resume { note, signoff } => {
-                envelope_resume(config, note, signoff.as_deref())
+                super::trial_envelope::resume(config, note, signoff.as_deref())
             }
         },
         TrialCommand::Throttle(throttle) => match &throttle.command {
@@ -259,22 +269,6 @@ fn freeze_status(_config: &DaemonConfig) -> Result<String, CliError> {
 }
 
 fn freeze_supersede(_config: &DaemonConfig, _reason: &str) -> Result<String, CliError> {
-    Err(not_implemented())
-}
-
-fn envelope_status(_config: &DaemonConfig) -> Result<String, CliError> {
-    Err(not_implemented())
-}
-
-fn envelope_suspend(_config: &DaemonConfig, _reason: &str) -> Result<String, CliError> {
-    Err(not_implemented())
-}
-
-fn envelope_resume(
-    _config: &DaemonConfig,
-    _note: &str,
-    _signoff: Option<&str>,
-) -> Result<String, CliError> {
     Err(not_implemented())
 }
 

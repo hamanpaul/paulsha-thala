@@ -25,9 +25,10 @@ use thala_domain::digest::Digest;
 use thala_domain::ids::{BuildId, CommitId, NonEmptyString, TreeId, WorkDiffId};
 use thala_domain::intervention::counted_intervention_kinds;
 use thala_domain::measurement::{
-    freeze_digest, CohortItemKey, LaneKind, MeasurementFreezeRecord, OwnerSignoffRecord,
-    PriceTableRecord, RegisteredIssueRecord, RouteVersionKind, SignoffSubjectKind,
-    StatDefinitionKind, SuspensionClockKind, WallClockPolicyKind, TAXONOMY_REVISION,
+    freeze_digest, wall_time_secs, ArmKind, CohortItemKey, ControlSampleRecord, LaneKind,
+    MeasurementFreezeRecord, OwnerSignoffRecord, PriceTableRecord, RegisteredIssueRecord,
+    RouteVersionKind, SignoffSubjectKind, StatDefinitionKind, SuspensionClockKind,
+    WallClockPolicyKind, TAXONOMY_REVISION,
 };
 use thala_domain::release::{BuildFlavorKind, ReleaseId, ReleaseManifestRecord};
 use thala_domain::snapshot::SnapshotBody;
@@ -53,14 +54,10 @@ fn run_lane(runtime: &common::TestRuntime, config: &DaemonConfig, args: &[&str])
     common::cli::run(runtime, config, &full).expect("run thala trial lane")
 }
 
-/// 仍為 stub（回「尚未實作」、退出 2）的葉命令。已實作的 preflight、lane、issue 不在此列。
+/// 仍為 stub（回「尚未實作」、退出 2）的葉命令。已實作的 preflight、lane、issue、envelope 不在此列。
 const UNIMPLEMENTED_COMMANDS: &[&[&str]] = &[
     &["freeze", "status"],
     &["freeze", "supersede", "--reason", "r"],
-    &["envelope", "status"],
-    &["envelope", "suspend", "--reason", "r"],
-    &["envelope", "resume", "--note", "n"],
-    &["envelope", "resume", "--note", "n", "--signoff", "s"],
     &["throttle", "status"],
     &["parallel-window", "certify"],
     &["reservation", "audit"],
@@ -969,7 +966,7 @@ fn s18_1_freeze_binds_target_repo_branches_and_base_commit() {
 
 use rusqlite::Connection;
 use thala_domain::authorization::Authorization;
-use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
+use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units, UsageSourceKind};
 use thala_domain::child_claim::{child_spawn_evaluation, ChildClaimAllowanceRecord};
 use thala_domain::git_operation::GitOperationKind;
 use thala_domain::ids::{BudgetId, ChildName, ClaimId, SpecId};
@@ -1430,6 +1427,16 @@ fn submit_cohort(
     number: u32,
     registry: &[RegisteredIssueRecord],
 ) -> Result<ClaimId, thala_store::connection::StoreError> {
+    submit_cohort_at(site, number, registry, unix_now())
+}
+
+/// 同 [`submit_cohort`]，提交時刻由呼叫端指定（時鐘夾具用；不讀 `$HOME`）。
+fn submit_cohort_at(
+    site: &Site,
+    number: u32,
+    registry: &[RegisteredIssueRecord],
+    now_unix: u64,
+) -> Result<ClaimId, thala_store::connection::StoreError> {
     let (freeze, _) = site_active_freeze(site);
     let conn = site_connection(site);
     let workflow: Workflow = serde_json::from_str(include_str!(
@@ -1464,7 +1471,7 @@ fn submit_cohort(
         &workflow,
         &SubmitPlacementRecord::default(),
         registry,
-        unix_now(),
+        now_unix,
     )
 }
 
@@ -2452,7 +2459,7 @@ fn m5_env2_suspended_closes_intake_and_launch_in_flight_finish() {
         "launched",
     );
 
-    let views = envelope_observe_tick(&conn, 20_000, &[], 0).expect("tick");
+    let views = envelope_observe_tick(&conn, 20_000, &[], 0, &[]).expect("tick");
     assert_eq!(views.len(), 1, "{views:?}");
     assert_eq!(views[0].condition, EnvelopeCondition::Suspended);
     assert_eq!(views[0].trial_used_basis_points, 10_000);
@@ -2485,7 +2492,7 @@ fn m5_env2_suspended_closes_intake_and_launch_in_flight_finish() {
     );
 
     // 重複 tick 不重開 span；已在跑的 job 不被取消（無 job_cancel_requests），仍為 launched。
-    envelope_observe_tick(&conn, 20_400, &[], 0).expect("tick 2");
+    envelope_observe_tick(&conn, 20_400, &[], 0, &[]).expect("tick 2");
     let spans =
         thala_store::facts::load_suspension_spans(&conn, &freeze.freeze_digest).expect("spans");
     assert_eq!(spans.len(), 1, "已有未結束 span 不應重複開：{spans:?}");
@@ -2511,7 +2518,7 @@ fn m5_env5_observation_rows_every_5_min_not_per_tick() {
     // 1 小時，每 10 秒一 tick（無用量，恆為 Within）。
     let start = 10_000_u64;
     for tick in 0..360_u64 {
-        envelope_observe_tick(&conn, start + tick * 10, &[], 0).expect("tick");
+        envelope_observe_tick(&conn, start + tick * 10, &[], 0, &[]).expect("tick");
     }
     let rows = thala_store::facts::load_envelope_observations(&conn).expect("觀測列");
     assert_eq!(
@@ -2541,7 +2548,8 @@ fn m5_env6_harness_quota_exhausted_triggers_suspend() {
         1_000_000,
         "terminal",
     );
-    let views = envelope_observe_tick(&conn, 20_000, &vertex_account_exhausted(), 0).expect("tick");
+    let views =
+        envelope_observe_tick(&conn, 20_000, &vertex_account_exhausted(), 0, &[]).expect("tick");
     assert_eq!(views[0].trial_used_basis_points, 1_000);
     assert!(views[0].account_exhausted);
     assert_eq!(views[0].condition, EnvelopeCondition::Suspended);
@@ -2564,7 +2572,7 @@ fn m5_env7_envelope_from_trial_job_usage_account_signal_hard_stop() {
         5_000_000,
         "terminal",
     );
-    let views = envelope_observe_tick(&conn, 20_000, &[], 0).expect("tick");
+    let views = envelope_observe_tick(&conn, 20_000, &[], 0, &[]).expect("tick");
     assert_eq!(views[0].trial_used_basis_points, 5_000);
     assert_eq!(views[0].condition, EnvelopeCondition::Within);
     assert!(!views[0].account_exhausted);
@@ -2574,7 +2582,8 @@ fn m5_env7_envelope_from_trial_job_usage_account_signal_hard_stop() {
     assert!(!intake_closed(&conn));
 
     // 同一試跑用量、帳號回報耗盡 → 硬停止：Suspended，cause＝external_exhaustion（不是 envelope_trial_usage）。
-    let views = envelope_observe_tick(&conn, 20_400, &vertex_account_exhausted(), 0).expect("tick");
+    let views =
+        envelope_observe_tick(&conn, 20_400, &vertex_account_exhausted(), 0, &[]).expect("tick");
     assert_eq!(views[0].condition, EnvelopeCondition::Suspended);
     assert_eq!(views[0].trial_used_basis_points, 5_000);
     let spans =
@@ -2582,4 +2591,499 @@ fn m5_env7_envelope_from_trial_job_usage_account_signal_hard_stop() {
     assert_eq!(spans.len(), 1, "{spans:?}");
     assert_eq!(spans[0].1, SuspensionCauseKind::ExternalExhaustion);
     assert!(intake_closed(&conn));
+}
+
+// ---- WP4-11：envelope status／suspend／resume、對照臂共池、wall time 簽註（§9.6、§5.6、§4.14）----
+
+/// `trial envelope …`（`args` 不含 `trial`）。連線須已釋放，避免與 CLI 搶寫鎖。
+fn run_envelope(site: &Site, args: &[&str]) -> Output {
+    let mut full = vec!["trial"];
+    full.extend_from_slice(args);
+    common::cli::run(&site.runtime, &site.config, &full).expect("run thala trial envelope")
+}
+
+fn envelope_stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn envelope_stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+/// 暫停列：(span_id, cause, signoff, ended_unix)。
+fn suspension_rows(conn: &Connection) -> Vec<(String, String, Option<String>, Option<i64>)> {
+    let mut statement = conn
+        .prepare(
+            "SELECT span_id, cause, signoff, ended_unix FROM suspension_spans ORDER BY started_unix, span_id",
+        )
+        .expect("prepare suspension query");
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+            ))
+        })
+        .expect("query suspensions");
+    rows.map(|row| row.expect("suspension row")).collect()
+}
+
+/// 對照臂一筆（`DirectSubagent` 或 `Thala`）。token 為四欄合計前的 input。
+fn control_sample(arm: ArmKind, input_tokens: u64) -> ControlSampleRecord {
+    let model = |harness: &str, name: &str| AgentModel {
+        harness: harness.into(),
+        model: name.into(),
+    };
+    ControlSampleRecord {
+        pair: CohortItemKey {
+            repo: TARGET_REPO.into(),
+            issue: "1".into(),
+        },
+        arm,
+        agent_model: model("pi", "gemini-4-argon"),
+        reviewer: model("claude", "claude-haiku-5-5"),
+        usage_source: UsageSourceKind::HarnessEvents,
+        raw_usage_digest: "ab".repeat(32),
+        size_bucket: "s".into(),
+        harness_version: "1".into(),
+        image_id: "img".into(),
+        base_commit: "a".repeat(40),
+        started_unix: 1,
+        finished_unix: 2,
+        input_tokens,
+        output_tokens: 0,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        requests: 0,
+        first_review_passed: true,
+        mergeable: true,
+        integration_gate_passed: true,
+        scratch_merged: true,
+        regression_found: None,
+        rework_rounds: 0,
+        interventions: 0,
+        load_avg_start_milli: 0,
+        notes: String::new(),
+    }
+}
+
+/// `trial_job` 的 profile 預留寫死 `budget-cov-1`；cohort 提交的 budget 是 `budget-cohort-N`。
+/// 這裡在 job 建立後補上 vertex profile，讓包絡列對得上 api profile。
+fn bind_vertex_profile(conn: &Connection, job: &str, budget: &str) {
+    conn.execute(
+        "INSERT INTO job_api_reservations(job_id, attempt, budget_id, reservation_id, profile)
+         VALUES (?1, 1, ?2, ?3, 'vertex')",
+        params![job, budget, format!("api-{job}")],
+    )
+    .expect("vertex profile");
+}
+
+fn write_control_sample(dir: &Path, name: &str, sample: &ControlSampleRecord) {
+    fs::create_dir_all(dir).expect("control-group dir");
+    fs::write(
+        dir.join(name),
+        serde_json::to_vec(sample).expect("ControlSampleRecord JSON"),
+    )
+    .expect("write control sample");
+}
+
+#[test]
+fn m5_env3_resume_requires_note_and_cannot_relax_envelope() {
+    let site = Site::new(true);
+    let bundle = FreezeBundle::valid(&site);
+    let limit = bundle.freeze.envelope.per_harness[0].limit;
+    let digest = bundle.freeze.freeze_digest;
+    install_freeze_direct(&site, &bundle.freeze);
+
+    let missing = run_envelope(&site, &["envelope", "resume", "--signoff", "so-1"]);
+    assert_eq!(
+        missing.status.code(),
+        Some(2),
+        "缺 --note 是用法錯：{}",
+        envelope_stderr(&missing)
+    );
+
+    for note in ["", "   "] {
+        let output = run_envelope(&site, &["envelope", "resume", "--note", note]);
+        assert_eq!(
+            output.status.code(),
+            Some(3),
+            "空 note 應 REFUSED：{}",
+            envelope_stderr(&output)
+        );
+        assert!(
+            envelope_stderr(&output).contains("REFUSED"),
+            "空 note 應印 REFUSED：{}",
+            envelope_stderr(&output)
+        );
+    }
+
+    let suspended = run_envelope(&site, &["envelope", "suspend", "--reason", "手動暫停"]);
+    assert_eq!(
+        suspended.status.code(),
+        Some(0),
+        "suspend：{}",
+        envelope_stderr(&suspended)
+    );
+    assert!(
+        envelope_stdout(&suspended).contains("cause=manual"),
+        "{}",
+        envelope_stdout(&suspended)
+    );
+    {
+        let conn = site_connection(&site);
+        assert!(intake_closed(&conn), "手動 suspend 應關閉 intake");
+        let rows = suspension_rows(&conn);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].1, "manual");
+        assert_eq!(rows[0].2, None, "尚未 resume，signoff 應為 NULL");
+        assert_eq!(rows[0].3, None, "span 尚未結束");
+    }
+
+    let relax_flag = run_envelope(
+        &site,
+        &["envelope", "resume", "--note", "back", "--limit", "999999"],
+    );
+    assert_eq!(
+        relax_flag.status.code(),
+        Some(2),
+        "resume 沒有放寬包絡的參數：{}",
+        envelope_stderr(&relax_flag)
+    );
+    {
+        let (freeze, _) = site_active_freeze(&site);
+        assert_eq!(freeze.freeze_digest, digest);
+        assert_eq!(freeze.envelope.per_harness[0].limit, limit);
+        let conn = site_connection(&site);
+        assert_eq!(suspension_rows(&conn).len(), 1, "未知參數不得結束 span");
+        assert!(intake_closed(&conn));
+    }
+
+    let resumed = run_envelope(
+        &site,
+        &[
+            "envelope",
+            "resume",
+            "--note",
+            "補額度後恢復",
+            "--signoff",
+            "so-manual",
+        ],
+    );
+    assert_eq!(
+        resumed.status.code(),
+        Some(0),
+        "resume：{}",
+        envelope_stderr(&resumed)
+    );
+    assert!(
+        envelope_stdout(&resumed).contains("signoff=so-manual"),
+        "{}",
+        envelope_stdout(&resumed)
+    );
+    assert!(
+        envelope_stdout(&resumed).contains("intake=open"),
+        "用量未越線時 resume 應重開 intake：{}",
+        envelope_stdout(&resumed)
+    );
+    {
+        let (freeze, _) = site_active_freeze(&site);
+        assert_eq!(freeze.freeze_digest, digest, "resume 不得改凍結");
+        assert_eq!(freeze.envelope.per_harness[0].limit, limit);
+        let conn = site_connection(&site);
+        assert!(!intake_closed(&conn));
+        let rows = suspension_rows(&conn);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].2.as_deref(), Some("so-manual"));
+        assert!(rows[0].3.is_some(), "span 應已結束");
+    }
+
+    // 反例（放行）：用量已達上限時，resume 不能把包絡放寬，也不能讓 intake 維持開放。
+    let claim = submit_cohort(&site, 1, &full_registry(&site)).expect("cohort claim");
+    {
+        let conn = site_connection(&site);
+        trial_job(
+            &conn,
+            &claim,
+            "job-full",
+            ("pi", "gemini-4-argon", None),
+            10_000_000,
+            "terminal",
+        );
+        bind_vertex_profile(&conn, "job-full", "budget-cohort-1");
+    }
+    let status = run_envelope(&site, &["envelope", "status"]);
+    assert_eq!(
+        status.status.code(),
+        Some(0),
+        "status：{}",
+        envelope_stderr(&status)
+    );
+    assert!(
+        envelope_stdout(&status).contains("condition=suspended"),
+        "{}",
+        envelope_stdout(&status)
+    );
+    let widen = run_envelope(&site, &["envelope", "resume", "--note", "放寬包絡"]);
+    assert_eq!(
+        widen.status.code(),
+        Some(0),
+        "越線後 resume 仍須能結束這筆 span：{}",
+        envelope_stderr(&widen)
+    );
+    assert!(
+        envelope_stdout(&widen).contains("intake=closed"),
+        "越線時 resume 不得把 intake 留在開放（放行）：{}",
+        envelope_stdout(&widen)
+    );
+    {
+        let (freeze, _) = site_active_freeze(&site);
+        assert_eq!(freeze.freeze_digest, digest, "放寬只能走 freeze supersede");
+        assert_eq!(freeze.envelope.per_harness[0].limit, limit);
+        let conn = site_connection(&site);
+        assert!(intake_closed(&conn), "越線後 resume 不得讓 intake 維持開放");
+        let open: Vec<_> = suspension_rows(&conn)
+            .into_iter()
+            .filter(|row| row.3.is_none())
+            .collect();
+        assert_eq!(open.len(), 1, "越線應重新開啟自動暫停：{open:?}");
+        assert_eq!(open[0].1, "envelope_trial_usage");
+    }
+}
+
+#[test]
+fn m5_env4_control_arm_shares_envelope_pool() {
+    let site = Site::new(true);
+    install_freeze_direct(&site, &FreezeBundle::valid(&site).freeze);
+    let claim = submit_cohort(&site, 1, &full_registry(&site)).expect("cohort claim");
+    {
+        let conn = site_connection(&site);
+        // 試跑臂 6,000 kilo tokens＝60%（Within）。對照臂再 5,000 → 合計 110%（Suspended）。
+        trial_job(
+            &conn,
+            &claim,
+            "job-thala",
+            ("pi", "gemini-4-argon", None),
+            6_000_000,
+            "terminal",
+        );
+        bind_vertex_profile(&conn, "job-thala", "budget-cohort-1");
+    }
+
+    let alone = run_envelope(&site, &["envelope", "status"]);
+    assert_eq!(
+        alone.status.code(),
+        Some(0),
+        "status：{}",
+        envelope_stderr(&alone)
+    );
+    assert_eq!(
+        envelope_stdout(&alone),
+        "harness=pi profile=vertex used_bp=6000 condition=within active_span=none\narm=thala used=6000\narm=control used=0\n"
+    );
+    {
+        let conn = site_connection(&site);
+        assert!(!intake_closed(&conn), "60% 不得暫停");
+    }
+
+    let dir = site.runtime.root.path().join("control-group");
+    write_control_sample(
+        &dir,
+        "direct.json",
+        &control_sample(ArmKind::DirectSubagent, 5_000_000),
+    );
+    // 對照目錄裡的 Thala 臂檔不是額外用量（試跑臂已在 job_usage）；混進去會重複計價。
+    write_control_sample(
+        &dir,
+        "thala.json",
+        &control_sample(ArmKind::Thala, 50_000_000),
+    );
+
+    let pooled = run_envelope(
+        &site,
+        &[
+            "envelope",
+            "status",
+            "--control-group",
+            dir.to_str().expect("utf-8 control dir"),
+        ],
+    );
+    assert_eq!(
+        pooled.status.code(),
+        Some(0),
+        "pooled status：{}",
+        envelope_stderr(&pooled)
+    );
+    let text = envelope_stdout(&pooled);
+    assert!(
+        text.contains("used_bp=11000"),
+        "兩臂合計才是 condition 的用量：{text}"
+    );
+    assert!(text.contains("condition=suspended"), "{text}");
+    assert!(
+        text.contains("arm=thala used=6000"),
+        "用量表應分列試跑臂：{text}"
+    );
+    assert!(
+        text.contains("arm=control used=5000"),
+        "用量表應分列對照臂：{text}"
+    );
+    assert!(
+        text.contains(":envelope_trial_usage"),
+        "合計越線應開試跑用量暫停：{text}"
+    );
+    // 另計為反例：只看試跑臂（6000 bp）或只看對照臂（5000 bp）都還在 Within。
+    assert!(
+        !text.contains("used_bp=6000") && !text.contains("used_bp=5000"),
+        "不得把兩臂各算一個包絡：{text}"
+    );
+    assert_eq!(
+        text.matches("harness=").count(),
+        1,
+        "對照臂不得自成第二條包絡列：{text}"
+    );
+    {
+        let conn = site_connection(&site);
+        assert!(intake_closed(&conn), "合計越線應關閉 intake");
+        let rows = suspension_rows(&conn);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].1, "envelope_trial_usage");
+        assert!(rows[0].3.is_none());
+    }
+}
+
+#[test]
+fn m5_clk8_deduction_caps_and_only_trial_usage_suspension_deducted() {
+    const HOUR: u64 = 3_600;
+    let site = Site::new(true);
+    install_freeze_direct(&site, &FreezeBundle::valid(&site).freeze);
+    let t0 = 1_700_000_000_u64;
+    let claim = submit_cohort_at(&site, 1, &full_registry(&site), t0).expect("cohort claim");
+
+    {
+        let conn = site_connection(&site);
+        thala_store::write::record_approval_wait(
+            &conn,
+            &claim,
+            &thala_domain::ids::ShipCandidateId::from("ship-clk8"),
+            t0 + HOUR,
+        )
+        .expect("20h 等待的起點");
+        let opened_seq: i64 = conn
+            .query_row(
+                "SELECT opened_seq FROM approval_waits WHERE claim_id = ?1",
+                [claim.as_ref()],
+                |row| row.get(0),
+            )
+            .expect("opened_seq");
+        let created_seq = opened_seq + 1;
+        conn.execute(
+            "INSERT INTO decisions(decision_id, claim_id, kind, content_json, origin, created_seq)
+             VALUES ('dec-clk8', ?1, 'reject', '{\"reason\":\"clock fixture\"}', 'core', ?2)",
+            params![claim.as_ref(), created_seq],
+        )
+        .expect("結束等待的 reject");
+        conn.execute(
+            "INSERT INTO decision_clock(decision_id, decided_unix) VALUES ('dec-clk8', ?1)",
+            [i64::try_from(t0 + 21 * HOUR).unwrap()],
+        )
+        .expect("等待結束時刻");
+        thala_store::write::witness_bump(&conn, "decisions", 1).expect("witness decisions");
+        thala_store::write::witness_bump(&conn, "decision_clock", 1).expect("witness clock");
+        thala_store::write::advance_sequence_to(
+            &conn,
+            thala_domain::ids::Seq(u64::try_from(created_seq).unwrap()),
+        )
+        .expect("advance sequence");
+
+        let external = thala_store::write::start_suspension(
+            &conn,
+            SuspensionCauseKind::ExternalExhaustion,
+            "帳號耗盡",
+            t0 + 30 * HOUR,
+        )
+        .expect("external span");
+        thala_store::write::end_suspension(&conn, &external, "帳號恢復", None, t0 + 33 * HOUR)
+            .expect("end external");
+        let manual = thala_store::write::start_suspension(
+            &conn,
+            SuspensionCauseKind::Manual,
+            "手動暫停",
+            t0 + 40 * HOUR,
+        )
+        .expect("manual span");
+        thala_store::write::end_suspension(&conn, &manual, "手動恢復", None, t0 + 42 * HOUR)
+            .expect("end manual without signoff");
+        let trial = thala_store::write::start_suspension(
+            &conn,
+            SuspensionCauseKind::EnvelopeTrialUsage,
+            "試跑用量達上限",
+            t0 + 50 * HOUR,
+        )
+        .expect("trial span");
+        thala_store::write::end_suspension(&conn, &trial, "額度補上", None, t0 + 65 * HOUR)
+            .expect("end trial");
+    }
+
+    // CLI 路徑：手動 suspend／resume 不帶 --signoff，signoff 欄必須是 NULL（WP6 才列 signoff_gaps）。
+    let suspended = run_envelope(&site, &["envelope", "suspend", "--reason", "簽註檢查"]);
+    assert_eq!(
+        suspended.status.code(),
+        Some(0),
+        "CLI suspend：{}",
+        envelope_stderr(&suspended)
+    );
+    let resumed = run_envelope(&site, &["envelope", "resume", "--note", "無簽註恢復"]);
+    assert_eq!(
+        resumed.status.code(),
+        Some(0),
+        "CLI resume：{}",
+        envelope_stderr(&resumed)
+    );
+
+    let conn = site_connection(&site);
+    let rows = suspension_rows(&conn);
+    let manuals: Vec<_> = rows.iter().filter(|row| row.1 == "manual").collect();
+    assert!(
+        manuals.len() >= 2,
+        "store 的 2h 手動暫停與 CLI 的簽註檢查都應在列：{rows:?}"
+    );
+    assert!(
+        manuals.iter().all(|row| row.2.is_none()),
+        "手動 resume 未附簽註必須存 NULL：{manuals:?}"
+    );
+    assert!(
+        manuals.iter().all(|row| row.3.is_some()),
+        "兩筆手動暫停都應已結束：{manuals:?}"
+    );
+
+    let (freeze, _) = thala_store::facts::load_active_measurement_freeze(&conn)
+        .expect("freeze")
+        .expect("active freeze");
+    let now = t0 + 100 * HOUR;
+    let view =
+        thala_store::facts::load_claim_clock_view(&conn, &claim, &freeze, now).expect("clock view");
+    assert_eq!(view.raw_wall_secs, Some(100 * HOUR));
+    // 等待 20h → cap 12h；trial usage 15h；合計 27h → 總 cap 24h。外部 3h 與手動 2h 不扣。
+    assert_eq!(view.adjusted_wall_secs, Some(76 * HOUR));
+
+    let suspensions = thala_store::facts::load_suspension_spans(&conn, &freeze.freeze_digest)
+        .expect("spans")
+        .into_iter()
+        .map(|(_, cause, start, end)| (cause, start, end))
+        .collect::<Vec<_>>();
+    let (raw, adjusted) = wall_time_secs(
+        Some(t0),
+        None,
+        now,
+        &[(t0 + HOUR, Some(t0 + 21 * HOUR))],
+        &suspensions,
+        &freeze,
+    );
+    assert_eq!(
+        (raw, adjusted),
+        (view.raw_wall_secs, view.adjusted_wall_secs)
+    );
 }

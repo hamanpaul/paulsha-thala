@@ -1,21 +1,24 @@
-//! M5 WP4-10：試跑額度包絡觀測 tick（規格 §9.6 第 4 點、I-ENV；F-ENV2、F-ENV5～F-ENV7）。
+//! M5 WP4-10／WP4-11：試跑額度包絡觀測與 `thala trial envelope`（規格 §9.6、§5.6、§4.14）。
 //!
 //! 每個 tick（daemon 或 CLI 呼叫）依序做：
-//! 1. 以凍結後試跑 job 的 `job_usage` 累計算每個 `per_harness` 列的**試跑自身**占比（§9.6 r2，finding 19）；
-//!    帳號層級耗盡訊號只作硬停止，不併入占比。
+//! 1. 以凍結後試跑 job 的 `job_usage` 累計算每個 `per_harness` 列的**試跑自身**占比（§9.6 r2）；
+//!    帳號層級耗盡訊號只作硬停止，不併入占比。對照臂（`DirectSubagent`）併入**同一列**，不另開包絡。
 //! 2. 任一列 `Suspended` 時：先關閉 intake（`IntakeClosed` 閘門），再於尚無未結束 span 時開
 //!    `suspension_spans`（試跑自身 ≥100% → `envelope_trial_usage`；未達但帳號耗盡 → `external_exhaustion`）。
-//!    已在跑的 job 不取消（不寫 `job_cancel_requests`）。
+//!    已在跑的 job 不取消（不寫 `job_cancel_requests`）。手動暫停同樣關 intake，cause 為 `manual`（不扣 wall time）。
 //! 3. 觀測列每 300 秒寫一次（F-ENV5：一小時約 12 列），不是每 tick 一列。
 //!
-//! 本函式只接受 store 連線與注入的 `now_unix`，不讀系統時鐘、不讀 `$HOME`。
-//! 錯誤回 `StoreError`；退出碼對應由呼叫端（WP4-11 的 CLI、WP8 的 tick）決定。
+//! `resume` 不接受任何修改凍結的參數；結束 span 並重開 intake 後立刻再 tick，仍越線就重新關閉。
+//! 錯誤回 `StoreError`（tick）或 `CliError`（命令）；退出碼對應由 CLI 決定。
 
-use std::collections::BTreeMap;
+use std::path::Path;
 
 use rusqlite::Connection;
 use thala_domain::agent::HarnessKind;
-use thala_domain::budget::{usage_units, BudgetUnitKind, UsageRecord};
+use thala_domain::budget::{usage_units, BudgetUnitKind, UsageRecord, UsageSourceKind};
+use thala_domain::ids::JobId;
+use thala_domain::job::JobRef;
+use thala_domain::measurement::{ArmKind, ControlSampleRecord};
 use thala_domain::release::DispatchGateReason;
 use thala_domain::trial::{
     envelope_condition, EnvelopeCondition, EnvelopeLimitKind, EnvelopeUsageView,
@@ -23,36 +26,186 @@ use thala_domain::trial::{
 };
 use thala_store::connection::StoreError;
 
+use super::trial::{now_unix, open_write, refuse};
+use crate::cli::CliError;
+use crate::config::DaemonConfig;
+
 /// 觀測列的最短間隔（秒）：§9.6 第 4 點「每 5 分鐘」。
 pub const OBSERVATION_INTERVAL_SECS: u64 = 300;
 
 /// `IntakeClosed` 閘門與暫停時段的來源標記。
 const GATE_ORIGIN: &str = "trial_envelope";
 
+/// 一列包絡的試跑臂、對照臂與判定。`trial_over` 只看用量（不含帳號耗盡硬停止）。
+struct EnvelopeRowUsage {
+    view: EnvelopeUsageView,
+    thala_used: u64,
+    control_used: u64,
+    trial_over: bool,
+}
+
 /// 一次包絡觀測 tick。
 ///
-/// - `account_exhausted`：帳號層級額度來源回報耗盡的 `(harness, api profile)`（claude 的 `rate_limit_event`、
-///   pi 的 `pi_dispatchable_remaining == 0`、Vertex 配額耗盡、copilot 耗盡 marker；訂閱型 profile 為 `None`）。
-/// - `extra_usage_kilo_tokens`：對照臂等不在 `job_usage` 內的額外用量（千 token），加到**每一個** KiloTokens 列
-///   （保守、fail-closed；對應歸屬待規格裁定，見回報）。
+/// - `account_exhausted`：帳號層級額度來源回報耗盡的 `(harness, api profile)`。
+/// - `extra_usage_kilo_tokens`：尚未歸到單一列的額外千 token，加到**每一個** KiloTokens 列（fail-closed）。
+/// - `control_samples`：對照臂樣本。只計 `DirectSubagent`，且必須恰對到一列（harness，以及列有 model 時的 model）。
+///   樣本沒有 profile；對到 0 列或多列 → `REFUSED`。`Unobservable` 沒有規格給的包絡預留上限 → `REFUSED`。
 ///
 /// 回傳本 tick 算出的每列觀測；節流未到期時不寫列，但仍回傳算出的值，且暫停判定每 tick 都執行。
-/// 無 active 凍結 → 回空（沒有包絡可觀測）。
+/// 無 active 凍結 → 回空（沒有包絡可觀測）。對照臂歸屬先於任何寫入。
 pub fn envelope_observe_tick(
     conn: &Connection,
     now_unix: u64,
     account_exhausted: &[(HarnessKind, Option<String>)],
     extra_usage_kilo_tokens: u64,
+    control_samples: &[ControlSampleRecord],
 ) -> Result<Vec<EnvelopeUsageView>, StoreError> {
+    Ok(observe(
+        conn,
+        now_unix,
+        account_exhausted,
+        extra_usage_kilo_tokens,
+        control_samples,
+    )?
+    .into_iter()
+    .map(|row| row.view)
+    .collect())
+}
+
+/// `thala trial envelope status`。可選對照臂目錄與試跑臂共用同一包絡（F-ENV4）。
+pub(crate) fn status(
+    config: &DaemonConfig,
+    control_group: Option<&Path>,
+) -> Result<String, CliError> {
+    let samples = match control_group {
+        Some(dir) => load_control_samples(dir)?,
+        None => Vec::new(),
+    };
+    let connection = open_write(config)?;
+    let now = now_unix();
+    let loaded =
+        thala_store::facts::load_active_measurement_freeze(&connection).map_err(map_store)?;
+    let Some((freeze, _)) = loaded else {
+        return Ok("沒有 active 凍結".to_string());
+    };
+    let rows = observe(&connection, now, &[], 0, &samples).map_err(map_store)?;
+    let spans = thala_store::facts::load_suspension_spans(&connection, &freeze.freeze_digest)
+        .map_err(map_store)?;
+    format_status(&rows, &active_span_label(&spans)).map_err(map_store)
+}
+
+/// `thala trial envelope suspend --reason`：開 `manual` span（不扣 wall time）並關閉 intake。
+pub(crate) fn suspend(config: &DaemonConfig, reason: &str) -> Result<String, CliError> {
+    if reason.trim().is_empty() {
+        return Err(refuse("REFUSED：暫停原因不可為空"));
+    }
+    let connection = open_write(config)?;
+    let now = now_unix();
+    let loaded =
+        thala_store::facts::load_active_measurement_freeze(&connection).map_err(map_store)?;
+    let Some((freeze, _)) = loaded else {
+        return Err(refuse("REFUSED：沒有 active 凍結"));
+    };
+    let spans = thala_store::facts::load_suspension_spans(&connection, &freeze.freeze_digest)
+        .map_err(map_store)?;
+    if spans.iter().any(|(_, _, _, ended)| ended.is_none()) {
+        return Err(refuse("REFUSED：已有未結束的暫停"));
+    }
+    // 先關 intake：後續開 span 失敗時仍不收新工作。
+    thala_store::write::set_dispatch_gate_checked(
+        &connection,
+        DispatchGateReason::IntakeClosed,
+        GATE_ORIGIN,
+        reason,
+        true,
+    )
+    .map_err(map_store)?;
+    let span =
+        thala_store::write::start_suspension(&connection, SuspensionCauseKind::Manual, reason, now)
+            .map_err(map_store)?;
+    Ok(format!("OK span={span} cause=manual intake=closed"))
+}
+
+/// `thala trial envelope resume --note [--signoff]`。
+///
+/// note 必填（空白 → REFUSED）。未附或空白的 `--signoff` 存 NULL。沒有任何參數能改凍結上限；
+/// 結束 span、重開 intake 後立刻再觀測，仍越線就重新關閉 intake 並開自動暫停。
+pub(crate) fn resume(
+    config: &DaemonConfig,
+    note: &str,
+    signoff: Option<&str>,
+) -> Result<String, CliError> {
+    if note.trim().is_empty() {
+        return Err(refuse("REFUSED：恢復註記不可為空"));
+    }
+    // 空白簽註視同未附，存 NULL；有內容則原樣寫入（不查 signoffs.json，那是 WP6）。
+    let signoff = signoff.filter(|value| !value.trim().is_empty());
+    let connection = open_write(config)?;
+    let now = now_unix();
+    let loaded =
+        thala_store::facts::load_active_measurement_freeze(&connection).map_err(map_store)?;
+    let Some((freeze, _)) = loaded else {
+        return Err(refuse("REFUSED：沒有 active 凍結"));
+    };
+    let spans = thala_store::facts::load_suspension_spans(&connection, &freeze.freeze_digest)
+        .map_err(map_store)?;
+    let open: Vec<_> = spans
+        .iter()
+        .filter(|(_, _, _, ended)| ended.is_none())
+        .collect();
+    if open.len() != 1 {
+        return Err(refuse("REFUSED：必須恰好有一筆未結束的暫停"));
+    }
+    let span_id = open[0].0.clone();
+    thala_store::write::end_suspension(&connection, &span_id, note, signoff, now)
+        .map_err(map_store)?;
+    thala_store::write::set_dispatch_gate_checked(
+        &connection,
+        DispatchGateReason::IntakeClosed,
+        GATE_ORIGIN,
+        note,
+        false,
+    )
+    .map_err(map_store)?;
+    // 不帶對照臂、不帶帳號耗盡：resume 不能放寬已在 job_usage 裡的越線用量。
+    observe(&connection, now, &[], 0, &[]).map_err(map_store)?;
+    let intake = if intake_closed(&connection).map_err(map_store)? {
+        "closed"
+    } else {
+        "open"
+    };
+    let signoff_label = signoff.unwrap_or("none");
+    Ok(format!(
+        "OK span={span_id} ended signoff={signoff_label} intake={intake}"
+    ))
+}
+
+fn observe(
+    conn: &Connection,
+    now_unix: u64,
+    account_exhausted: &[(HarnessKind, Option<String>)],
+    extra_usage_kilo_tokens: u64,
+    control_samples: &[ControlSampleRecord],
+) -> Result<Vec<EnvelopeRowUsage>, StoreError> {
     let Some((freeze, _)) = thala_store::facts::load_active_measurement_freeze(conn)? else {
         return Ok(Vec::new());
     };
+    // 歸屬失敗不得先寫暫停或觀測列。
+    validate_control_samples(&freeze.envelope.per_harness, control_samples)?;
     let usage = thala_store::facts::trial_job_usage_since_freeze(conn, &freeze.freeze_digest)?;
 
     let mut rows = Vec::with_capacity(freeze.envelope.per_harness.len());
     for row in &freeze.envelope.per_harness {
         let records = usage_records_for(&usage, row)?;
-        let (used, limit) = usage_and_limit(row, &records, extra_usage_kilo_tokens)?;
+        let (thala_used, limit) = usage_and_limit(row, &records, 0)?;
+        let extra = match row.limit {
+            EnvelopeLimitKind::KiloTokens(_) => extra_usage_kilo_tokens,
+            EnvelopeLimitKind::Requests(_) | EnvelopeLimitKind::WeeklyQuotaBasisPoints(_) => 0,
+        };
+        let control_used = control_used_for(row, control_samples)?;
+        let used = thala_used
+            .saturating_add(extra)
+            .saturating_add(control_used);
         let used_bp = basis_points(used, limit)?;
         let account = account_exhausted
             .iter()
@@ -71,12 +224,17 @@ pub fn envelope_observe_tick(
             },
             observed_unix: now_unix,
         };
-        rows.push((view, trial_over));
+        rows.push(EnvelopeRowUsage {
+            view,
+            thala_used,
+            control_used,
+            trial_over,
+        });
     }
 
     // 暫停判定先於寫列：越線時 intake 先關，再開 span。
-    let trial_over = rows.iter().any(|(_, over)| *over);
-    let external = rows.iter().any(|(view, _)| view.account_exhausted);
+    let trial_over = rows.iter().any(|row| row.trial_over);
+    let external = rows.iter().any(|row| row.view.account_exhausted);
     let decision = if trial_over {
         Some((
             SuspensionCauseKind::EnvelopeTrialUsage,
@@ -105,7 +263,6 @@ pub fn envelope_observe_tick(
         }
     }
 
-    let views: Vec<EnvelopeUsageView> = rows.into_iter().map(|(view, _)| view).collect();
     let last = thala_store::facts::load_envelope_observations(conn)?
         .iter()
         .map(|view| view.observed_unix)
@@ -115,16 +272,211 @@ pub fn envelope_observe_tick(
         Some(last) => now_unix.saturating_sub(last) >= OBSERVATION_INTERVAL_SECS,
     };
     if due {
-        for view in &views {
-            thala_store::write::record_envelope_observation(conn, view)?;
+        for row in &rows {
+            thala_store::write::record_envelope_observation(conn, &row.view)?;
         }
     }
-    Ok(views)
+    Ok(rows)
+}
+
+/// 只讀目錄下一層的 `*.json`（檔名排序）。解析失敗只報檔名。
+fn load_control_samples(dir: &Path) -> Result<Vec<ControlSampleRecord>, CliError> {
+    let read = match std::fs::read_dir(dir) {
+        Ok(read) => read,
+        Err(_) => return Err(refuse("REFUSED：對照臂目錄不存在或無法讀取")),
+    };
+    let mut paths = Vec::new();
+    for entry in read {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => return Err(refuse("REFUSED：對照臂目錄無法讀取")),
+        };
+        let path = entry.path();
+        if path.is_file() && path.extension().and_then(|ext| ext.to_str()) == Some("json") {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+    let mut samples = Vec::with_capacity(paths.len());
+    for path in paths {
+        let name = path
+            .file_name()
+            .map(|file_name| file_name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "sample.json".to_string());
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                eprintln!("REFUSED：對照臂樣本 {name} 無法讀取");
+                return Err(CliError::Rejected("REFUSED"));
+            }
+        };
+        match serde_json::from_slice::<ControlSampleRecord>(&bytes) {
+            Ok(sample) => samples.push(sample),
+            Err(_) => {
+                eprintln!("REFUSED：對照臂樣本 {name} 無法解析");
+                return Err(CliError::Rejected("REFUSED"));
+            }
+        }
+    }
+    Ok(samples)
+}
+
+/// 每筆 `DirectSubagent` 必須恰對到一列，且用量可觀測。`Thala` 臂已在 `job_usage`，不計入。
+fn validate_control_samples(
+    rows: &[HarnessEnvelopeRecord],
+    samples: &[ControlSampleRecord],
+) -> Result<(), StoreError> {
+    for sample in samples
+        .iter()
+        .filter(|sample| sample.arm == ArmKind::DirectSubagent)
+    {
+        if sample.usage_source == UsageSourceKind::Unobservable {
+            return Err(StoreError::InvalidData(
+                "REFUSED：對照臂用量不可觀測，規格未給包絡預留上限".into(),
+            ));
+        }
+        let mut matches = 0_usize;
+        for row in rows {
+            if row_matches_sample(row, sample)? {
+                matches += 1;
+            }
+        }
+        if matches != 1 {
+            return Err(StoreError::InvalidData(
+                "REFUSED：對照臂樣本無法對到唯一包絡列（樣本無 profile，同 harness 與 model 的多列無法歸屬）"
+                    .into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn control_used_for(
+    row: &HarnessEnvelopeRecord,
+    samples: &[ControlSampleRecord],
+) -> Result<u64, StoreError> {
+    let mut used = 0_u64;
+    for sample in samples {
+        if sample.arm != ArmKind::DirectSubagent || !row_matches_sample(row, sample)? {
+            continue;
+        }
+        used = used.saturating_add(control_units(row, sample)?);
+    }
+    Ok(used)
+}
+
+/// harness 相符；列指定 model 時 model 也須相符。profile 不參與（樣本沒有該欄）。
+fn row_matches_sample(
+    row: &HarnessEnvelopeRecord,
+    sample: &ControlSampleRecord,
+) -> Result<bool, StoreError> {
+    if sample.agent_model.harness != harness_tag(row.harness)? {
+        return Ok(false);
+    }
+    Ok(match row.model.as_deref() {
+        Some(model) => sample.agent_model.model == model,
+        None => true,
+    })
+}
+
+fn control_units(
+    row: &HarnessEnvelopeRecord,
+    sample: &ControlSampleRecord,
+) -> Result<u64, StoreError> {
+    match row.limit {
+        EnvelopeLimitKind::KiloTokens(_) => {
+            // 與 `usage_units` 同一口徑（四欄 token 合計、千 token 無條件進位；不可觀測 → None）。
+            let usage = UsageRecord {
+                job: JobRef {
+                    job: JobId::from("control-sample"),
+                    attempt: 1,
+                },
+                agent_model: sample.agent_model.clone(),
+                source: sample.usage_source,
+                input_tokens: sample.input_tokens,
+                output_tokens: sample.output_tokens,
+                cache_read_tokens: sample.cache_read_tokens,
+                cache_write_tokens: sample.cache_write_tokens,
+                cost_micros: None,
+            };
+            usage_units(BudgetUnitKind::KiloTokens, &usage)
+                .map(|units| units.0)
+                .ok_or_else(|| {
+                    StoreError::InvalidData(
+                        "REFUSED：對照臂用量不可觀測，規格未給包絡預留上限".into(),
+                    )
+                })
+        }
+        EnvelopeLimitKind::Requests(_) => Ok(sample.requests),
+        EnvelopeLimitKind::WeeklyQuotaBasisPoints(_) => Err(StoreError::InvalidData(
+            "WeeklyQuotaBasisPoints 缺 token 換算基準，無法觀測試跑自身用量".into(),
+        )),
+    }
+}
+
+fn format_status(rows: &[EnvelopeRowUsage], active: &str) -> Result<String, StoreError> {
+    let mut lines = Vec::with_capacity(rows.len().saturating_mul(3));
+    for row in rows {
+        let harness = harness_tag(row.view.harness)?;
+        let profile = row.view.profile.as_deref().unwrap_or("-");
+        lines.push(format!(
+            "harness={harness} profile={profile} used_bp={} condition={} active_span={active}",
+            row.view.trial_used_basis_points,
+            condition_label(row.view.condition),
+        ));
+        lines.push(format!("arm=thala used={}", row.thala_used));
+        lines.push(format!("arm=control used={}", row.control_used));
+    }
+    // 呼叫端 `writeln!` 會再補結尾換行；這裡不要多一個空白行。
+    Ok(lines.join("\n"))
+}
+
+fn active_span_label(spans: &[(String, SuspensionCauseKind, u64, Option<u64>)]) -> String {
+    let open: Vec<_> = spans
+        .iter()
+        .filter(|(_, _, _, ended)| ended.is_none())
+        .map(|(id, cause, _, _)| format!("{id}:{}", cause_label(*cause)))
+        .collect();
+    if open.is_empty() {
+        "none".to_string()
+    } else {
+        open.join(",")
+    }
+}
+
+fn condition_label(condition: EnvelopeCondition) -> &'static str {
+    match condition {
+        EnvelopeCondition::Within => "within",
+        EnvelopeCondition::Warn => "warn",
+        EnvelopeCondition::Suspended => "suspended",
+    }
+}
+
+fn cause_label(cause: SuspensionCauseKind) -> &'static str {
+    match cause {
+        SuspensionCauseKind::EnvelopeTrialUsage => "envelope_trial_usage",
+        SuspensionCauseKind::ExternalExhaustion => "external_exhaustion",
+        SuspensionCauseKind::ProviderThrottle => "provider_throttle",
+        SuspensionCauseKind::Manual => "manual",
+    }
+}
+
+fn intake_closed(conn: &Connection) -> Result<bool, StoreError> {
+    Ok(thala_store::facts::load_dispatch_gates(conn)?
+        .iter()
+        .any(|gate| gate.reason == DispatchGateReason::IntakeClosed && gate.closed_seq.is_none()))
+}
+
+fn map_store(error: StoreError) -> CliError {
+    match error {
+        StoreError::InvalidData(message) if message.starts_with("REFUSED") => refuse(&message),
+        _ => CliError::Store,
+    }
 }
 
 /// 試跑自身 usage 中屬於此包絡列（harness 與 api profile 相符；列指定 model 時也須相符）的紀錄。
 fn usage_records_for<'a>(
-    usage: &'a BTreeMap<(String, Option<String>), Vec<UsageRecord>>,
+    usage: &'a std::collections::BTreeMap<(String, Option<String>), Vec<UsageRecord>>,
     row: &HarnessEnvelopeRecord,
 ) -> Result<Vec<&'a UsageRecord>, StoreError> {
     let tag = harness_tag(row.harness)?;
@@ -140,6 +492,7 @@ fn usage_records_for<'a>(
 }
 
 /// 試跑自身用量與上限，依列的單位換算（KiloTokens：千 token；Requests：job 數）。
+/// `extra_usage_kilo_tokens` 為 0 時即試跑臂本身，不含對照臂。
 fn usage_and_limit(
     row: &HarnessEnvelopeRecord,
     records: &[&UsageRecord],
@@ -162,7 +515,7 @@ fn usage_and_limit(
     }
 }
 
-/// 試跑自身占比（basis points＝用量 ÷ 上限 × 10000，飽和至 `u32::MAX`）；上限為 0 → 不合法凍結。
+/// 用量占比（basis points＝用量 ÷ 上限 × 10000，飽和至 `u32::MAX`）；上限為 0 → 不合法凍結。
 fn basis_points(used: u64, limit: u64) -> Result<u32, StoreError> {
     if limit == 0 {
         return Err(StoreError::InvalidData("包絡上限為 0".into()));

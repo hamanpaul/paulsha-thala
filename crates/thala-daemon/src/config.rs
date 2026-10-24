@@ -307,6 +307,20 @@ impl RuntimePaths {
 }
 
 impl DaemonConfig {
+    /// 壞的並行上限沿用設定類 doctor 項，提醒修正設定並重啟 daemon。
+    pub fn concurrency_limits_doctor_entry(&self) -> Option<thala_domain::projection::DoctorEntry> {
+        // 解析失敗已正規化為 global=0；缺欄與 null 則仍為 None。
+        self.concurrency_limits
+            .as_ref()
+            .filter(|limits| limits.global == 0)
+            .map(|_| thala_domain::projection::DoctorEntry {
+                kind: thala_domain::projection::DoctorKind::HarnessConfigWriteFailed,
+                claim: None,
+                job: None,
+                detail: "concurrency_limits 設定無效；實際並行上限為 0，停止派工；修正設定後請重啟 daemon。".into(),
+            })
+    }
+
     pub fn validate(&self) -> io::Result<()> {
         self.paths.validate()?;
         if self.repo_dir.trim().is_empty() {
@@ -743,6 +757,7 @@ mod tests {
     #[test]
     fn concurrency_limits_bad_values_fail_closed_to_zero_limit() {
         let bad = [
+            json!({"global": 3, "per_provider": {"anthropic": 0}}),
             json!({"global": -1, "default_per_subscription": 3}),
             json!({"global": 0, "default_per_subscription": 3}),
             json!({"global": 3, "default_per_subscription": 0}),
@@ -765,6 +780,32 @@ mod tests {
                 config.repo_dir, "/repo/thala-test",
                 "其他欄位不受影響：{limits}"
             );
+            let entry = config
+                .concurrency_limits_doctor_entry()
+                .expect("壞設定必須產生 doctor 診斷");
+            assert_eq!(
+                entry.kind,
+                thala_domain::projection::DoctorKind::HarnessConfigWriteFailed
+            );
+            assert!(entry.claim.is_none() && entry.job.is_none());
+            assert!(entry.detail.contains("concurrency_limits"));
+            assert!(entry.detail.contains('0'));
+        }
+    }
+
+    #[test]
+    fn concurrency_limits_absent_null_or_valid_have_no_config_doctor_entry() {
+        let absent: DaemonConfig = serde_json::from_value(legacy_config_json()).unwrap();
+        for config in [
+            absent,
+            parse_with_limits(Value::Null),
+            parse_with_limits(json!({
+                "global": 3,
+                "default_per_subscription": 3,
+                "per_provider": {"anthropic": 2}
+            })),
+        ] {
+            assert_eq!(config.concurrency_limits_doctor_entry(), None);
         }
     }
 
@@ -792,6 +833,7 @@ mod tests {
         std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
         let config = load_config(&path).expect("壞值不得讓 daemon 啟動失敗");
         assert_eq!(config.concurrency_limits, Some(fail_closed()));
+        assert!(config.concurrency_limits_doctor_entry().is_some());
     }
 
     #[test]

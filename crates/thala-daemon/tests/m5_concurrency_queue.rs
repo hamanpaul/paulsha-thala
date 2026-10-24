@@ -56,6 +56,86 @@ mod unix {
         }
     }
 
+    #[test]
+    fn m5_wp7_bad_concurrency_config_starts_daemon_blocks_dispatch_and_reports_doctor() {
+        use std::path::Path;
+        use thala_domain::projection::{DoctorEntry, DoctorKind, MonitorQuery, MonitorReply};
+
+        let (runtime, config, connection, job) = common::worktree_cleanup::ready_builder_fixture();
+        thala_store::write::supersede_ready_job(&connection, &job.r#ref, now_unix()).unwrap();
+        let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+        let mut authorization = facts.authorization.clone();
+        authorization.version += 1;
+        authorization.max_concurrent_jobs_global = 9;
+        authorization.max_concurrent_jobs_per_subscription = 9;
+        thala_store::write::insert_authorization_version(
+            &connection,
+            &job.claim,
+            authorization.version,
+            &authorization,
+        )
+        .unwrap();
+        let mut raw = serde_json::to_value(config).unwrap();
+        raw["concurrency_limits"] = serde_json::json!({
+            "global": 3,
+            "default_per_subscription": 3,
+            "per_provider": {"anthropic": 0}
+        });
+        let config = serde_json::from_value(raw).expect("壞上限不得阻止 daemon 載入設定");
+        let mut daemon = common::daemon::spawn_daemon(&runtime, &config).unwrap();
+        let state = Path::new(&config.paths.state_dir);
+        wait_until("壞設定下 daemon 與 Core 啟動", || {
+            assert!(daemon.try_wait().unwrap().is_none(), "daemon 必須持續執行");
+            state.join("daemon-ready.json").is_file() && state.join("core-tick.json").is_file()
+        });
+
+        let assert_doctor = || {
+            let MonitorReply::Doctor(view) =
+                common::monitor::request(&config.paths.monitor_endpoint, MonitorQuery::Doctor)
+            else {
+                panic!("monitor 必須回覆 doctor");
+            };
+            let entries: Vec<_> = view
+                .entries
+                .iter()
+                .filter(|entry| {
+                    entry.kind == DoctorKind::HarnessConfigWriteFailed
+                        && entry.detail.contains("concurrency_limits")
+                })
+                .collect();
+            assert_eq!(
+                entries.len(),
+                1,
+                "壞設定的 doctor 項必須可見且不重複：{view:?}"
+            );
+            assert!(entries[0].detail.contains('0'), "診斷須說明禁止派工");
+        };
+        assert_doctor();
+
+        // daemon 每輪會重寫 doctor；等到既有其他項被清空後，設定診斷仍必須保留。
+        let doctor_path = state.join("daemon-doctor.json");
+        fs::write(&doctor_path, b"[]").unwrap();
+        wait_until("週期 doctor 再發布壞設定診斷", || {
+            fs::read(&doctor_path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Vec<DoctorEntry>>(&bytes).ok())
+                .is_some_and(|entries| !entries.is_empty())
+        });
+        assert_doctor();
+        let dispatched: u32 = connection
+            .query_row(
+                "SELECT count(*) FROM jobs WHERE claim_id = ?1
+                 AND is_current = 1 AND state IN ('ready', 'launched')",
+                [job.claim.as_ref()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            dispatched, 0,
+            "壞 provider 值不得放寬 global 3 或啟用授權 9"
+        );
+    }
+
     /// Core 在派工交易提交後、回到迴圈前被 kill：重啟後不得再派一次同 stage、預留恰好一次。
     fn dispatch_cut() {
         let (runtime, mut config, connection, job) =

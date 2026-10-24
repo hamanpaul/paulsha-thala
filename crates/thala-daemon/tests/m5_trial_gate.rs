@@ -1852,7 +1852,7 @@ fn preflight_host(site: &Site) -> Value {
         "trial_branch_tip": site.base,
         "inject_branch_tip": site.base,
         "github_trial_tip": site.base,
-        "branch_protection_signoffs": [branch_protection_signoff()],
+        "branch_protection_signoffs": [branch_protection_signoff(), credential_scope_signoff()],
         "follow_up_probe_status": 200
     })
 }
@@ -1864,6 +1864,19 @@ fn branch_protection_signoff() -> Value {
         subject: SignoffSubjectKind::BranchProtection,
         subject_ref: "m5-trial".into(),
         note: NonEmptyString::new("owner 已為 m5-trial 設分支保護（禁 force push、禁刪除）")
+            .expect("非空說明"),
+        signed_date: "2026-10-20".into(),
+    })
+    .expect("簽註 JSON")
+}
+
+/// `CredentialScope` 簽註列（signoffs.json 的一筆；subject_ref＝受審核的 harness 名稱清單）。
+fn credential_scope_signoff() -> Value {
+    serde_json::to_value(OwnerSignoffRecord {
+        signoff_id: "so-cs".into(),
+        subject: SignoffSubjectKind::CredentialScope,
+        subject_ref: "copilot,vertex".into(),
+        note: NonEmptyString::new("owner 已簽署 copilot 與 Vertex 憑證範圍離線形狀檢查")
             .expect("非空說明"),
         signed_date: "2026-10-20".into(),
     })
@@ -1939,9 +1952,9 @@ fn m5_pre1_readiness_all_pass_ready_true() {
     record_egress_sample(&site, unix_ms());
     let host = preflight_host(&site);
     let output = run_preflight(&site, &host.to_string(), true);
-    assert_eq!(output.status.code(), Some(3), "{:?}", output);
+    assert_eq!(output.status.code(), Some(0), "{:?}", output);
     let view: Value = serde_json::from_slice(&output.stdout).expect("ReadinessView JSON");
-    assert_eq!(view["ready"], false);
+    assert_eq!(view["ready"], true);
     assert_eq!(view["checks"].as_array().unwrap().len(), 18);
     for kind in [
         "schema_version",
@@ -1953,19 +1966,23 @@ fn m5_pre1_readiness_all_pass_ready_true() {
         "quota_snapshot",
         "egress_sampler",
         "host_egress_capture",
+        "rc_build_id",
+        "trial_branch",
+        "tier_coverage",
+        "follow_up_policy",
+        "credentials",
+        "copilot_state",
+        "harness_discovery",
+        "credential_scope",
     ] {
         assert_eq!(preflight_check(&view, kind).0, "pass", "{kind}: {view}");
     }
-    assert_eq!(preflight_check(&view, "rc_build_id").0, "pass");
     assert_eq!(preflight_check(&view, "load").0, "note");
-    // 僅測試端替尚未交付的 WP4-7～9 七項注入 Pass；正式 CLI 無 override 通道。
-    let mut checks = serde_json::from_value::<ReadinessView>(view)
+    let checks = serde_json::from_value::<ReadinessView>(view)
         .unwrap()
         .checks;
-    for (_, outcome, detail) in &mut checks {
-        if detail == "尚未實作" {
-            *outcome = ReadinessOutcomeKind::Pass;
-        }
+    for (kind, _, detail) in &checks {
+        assert_ne!(detail, "尚未實作", "{:?} 不得為尚未實作", kind);
     }
     assert!(evaluate_readiness(checks.clone()).ready);
     for index in 0..18 {
@@ -1978,9 +1995,82 @@ fn m5_pre1_readiness_all_pass_ready_true() {
     }
     let text = run_preflight(&site, &host.to_string(), false);
     let text = String::from_utf8(text.stdout).unwrap();
-    assert!(text.starts_with("FAILED\n"), "{text}");
+    assert!(text.starts_with("OK\n"), "{text}");
     assert!(text.contains("PASS disk "), "{text}");
     assert!(text.contains("NOTE load "), "{text}");
+}
+
+#[test]
+fn m5_pre2_copilot_owner_disabled_fails_unless_waived_route() {
+    use thala_domain::agent::UnavailableReasonKind;
+    // 建立 site，copilot discovery 帶 owner_disabled
+    let site = Site::new(false);
+    let conn = site_connection(&site);
+    let mut disabled_copilot = copilot_discovery();
+    disabled_copilot.unavailable_reason = Some(UnavailableReasonKind::OwnerDisabled);
+    thala_store::write::persist_discovery_batch(
+        &conn,
+        &SnapshotBody::AgentCapability {
+            available: Vec::new(),
+            discovered: vec![disabled_copilot],
+        },
+        None,
+        1,
+    )
+    .expect("persist disabled copilot discovery");
+    drop(conn);
+
+    let bundle = FreezeBundle::valid(&site);
+    // 1. Full 路由下：即使安裝了凍結，preflight 也必須 FAIL copilot=owner_disabled
+    install_freeze_direct(&site, &bundle.freeze);
+    record_egress_sample(&site, unix_ms());
+    let host = preflight_host(&site);
+    let output = run_preflight(&site, &host.to_string(), true);
+    assert_eq!(output.status.code(), Some(3), "{:?}", output);
+    let view: Value = serde_json::from_slice(&output.stdout).expect("ReadinessView JSON");
+    assert_eq!(view["ready"], false);
+    let (outcome, detail) = preflight_check(&view, "copilot_state");
+    assert_eq!(outcome, "fail");
+    assert!(detail.contains("owner_disabled"), "{detail}");
+
+    // 2. NoCopilot 路由 ＋ 豁免簽註 → Note（停用仍 Pass，ready 為 true）
+    let site = Site::new(false);
+    let conn = site_connection(&site);
+    let mut disabled_copilot = copilot_discovery();
+    disabled_copilot.unavailable_reason = Some(UnavailableReasonKind::OwnerDisabled);
+    thala_store::write::persist_discovery_batch(
+        &conn,
+        &SnapshotBody::AgentCapability {
+            available: Vec::new(),
+            discovered: vec![disabled_copilot],
+        },
+        None,
+        1,
+    )
+    .expect("persist disabled copilot discovery");
+    drop(conn);
+
+    let mut bundle = FreezeBundle::valid(&site);
+    bundle.freeze.route_version = RouteVersionKind::NoCopilot;
+    bundle.reseal();
+    install_freeze_direct(&site, &bundle.freeze);
+    record_egress_sample(&site, unix_ms());
+
+    let mut host = preflight_host(&site);
+    let mut signoffs = host["branch_protection_signoffs"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    signoffs.push(copilot_route_waiver());
+    host["branch_protection_signoffs"] = json!(signoffs);
+
+    let output = run_preflight(&site, &host.to_string(), true);
+    assert_eq!(output.status.code(), Some(0), "{:?}", output);
+    let view: Value = serde_json::from_slice(&output.stdout).expect("ReadinessView JSON");
+    assert_eq!(view["ready"], true);
+    let (outcome, detail) = preflight_check(&view, "copilot_state");
+    assert_eq!(outcome, "note");
+    assert!(detail.contains("owner_disabled"), "{detail}");
 }
 
 #[test]
@@ -2223,13 +2313,7 @@ fn m5_pre3_quota_feasibility_gate_fails_when_envelope_short() {
         assert_installed(&installed, rows, "quota fixture freeze");
         record_egress_sample(&site, unix_ms());
         let host = preflight_host(&site);
-        let output = run_preflight(&site, &host.to_string(), true);
-        assert_eq!(
-            output.status.code(),
-            Some(3),
-            "other preflight checks remain pending: {output:?}"
-        );
-        let view: Value = serde_json::from_slice(&output.stdout).expect("ReadinessView JSON");
+        let view = preflight_view(&site, &host);
         preflight_check(&view, "quota_snapshot")
     }
 
@@ -2325,7 +2409,7 @@ fn m5_pre5_egress_sampler_nosamples_fails_preflight() {
 
     record_egress_sample(&site, unix_ms());
     let output = run_preflight(&site, &host.to_string(), true);
-    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
     let view: Value = serde_json::from_slice(&output.stdout).expect("ReadinessView JSON");
     assert_eq!(preflight_check(&view, "egress_sampler").0, "pass");
 

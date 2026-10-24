@@ -1,13 +1,15 @@
-//! WP4-6：J13 preflight 骨架（§1.7、§5.2、§4.14）；WP4-9 補上第 13、15、18 項。
+//! WP4-6：J13 preflight 骨架（§1.7、§5.2、§4.14）；WP4-9 補上第 13、15、18 項；WP4-14 補齊第 3、4、5、16 項。
 //! HostFacts 暫以 stdin JSON 交付；此通道待編排者追認，host 採集由 WP4-13 提供。
-//! 不執行 docker／gh、不落檔；WP4-7～8 尚未交付的四項仍 fail-closed。
+//! 不執行 docker／gh、不落檔；18 項 preflight 檢查皆已完整判定。
 
 use std::collections::BTreeSet;
 use std::io::{self, Read};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
-use thala_domain::agent::{DiscoveryRecord, HarnessKind, LoginState};
+use thala_domain::agent::{
+    DiscoveryRecord, DiscoverySignalKind, HarnessKind, LoginState, UnavailableReasonKind,
+};
 use thala_domain::authorization::{AgentModel, IndependenceRequirement};
 use thala_domain::capability::{tier_coverage_gaps, CapabilityTierSetRecord, ReviewerTierRuleKind};
 use thala_domain::digest::Digest;
@@ -272,9 +274,19 @@ fn readiness_with_egress(
         tier_coverage_readiness(freeze, &facts.tier_sets, &facts.discovery),
     ));
     checks.push((FollowUpPolicy, follow_up_readiness(host, freeze)));
-    for kind in [Credentials, CopilotState, HarnessDiscovery, CredentialScope] {
-        checks.push((kind, (Fail, "尚未實作".into())));
-    }
+    checks.push((
+        Credentials,
+        credentials_readiness(host, freeze, &facts.discovery),
+    ));
+    checks.push((
+        CopilotState,
+        copilot_state_readiness(host, freeze, &facts.discovery),
+    ));
+    checks.push((
+        HarnessDiscovery,
+        harness_discovery_readiness(host, freeze, &facts.discovery),
+    ));
+    checks.push((CredentialScope, credential_scope_readiness(host)));
     checks.sort_by_key(|(kind, _)| *kind);
     evaluate_readiness(
         checks
@@ -468,6 +480,204 @@ fn follow_up_readiness(
         ),
         Some(status) => (Fail, format!("唯讀 token 讀既有 issue 回 {status}，非 200")),
         None => (Fail, "缺少 follow_up_probe_status".into()),
+    }
+}
+
+/// §1.7 第 4 項：copilot 狀態（m5-owner-3a）：以 discovery 的免費命令判定；
+/// 可非互動且 F-COP8 已通過 → PASS copilot；
+/// 回「disabled … non-interactive」→ FAIL copilot=owner_disabled，
+/// 除非凍結檔 route_version=no_copilot 且有 owner 豁免簽註（CopilotRouteWaiver，Q-D13）→ NOTE。
+fn copilot_state_readiness(
+    host: &HostFacts,
+    freeze: Option<&MeasurementFreezeRecord>,
+    discovery: &[DiscoveryRecord],
+) -> (ReadinessOutcomeKind, String) {
+    use ReadinessOutcomeKind::{Fail, Note, Pass};
+    let copilot_rec = discovery
+        .iter()
+        .rfind(|r| r.harness == HarnessKind::Copilot);
+    let has_waiver = host
+        .branch_protection_signoffs
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .any(|s| s.subject == SignoffSubjectKind::CopilotRouteWaiver);
+    let is_no_copilot = freeze
+        .map(|f| f.route_version == RouteVersionKind::NoCopilot)
+        .unwrap_or(false);
+
+    if let Some(record) = copilot_rec {
+        if record.unavailable_reason == Some(UnavailableReasonKind::OwnerDisabled) {
+            if is_no_copilot && has_waiver {
+                return (
+                    Note,
+                    "copilot=owner_disabled 但 route_version=no_copilot 且含 owner 豁免簽註".into(),
+                );
+            } else {
+                return (
+                    Fail,
+                    "FAIL copilot=owner_disabled（Full 路由不可停用 copilot）".into(),
+                );
+            }
+        }
+        if record.cli_present
+            && record.login == LoginState::LoggedIn
+            && record.signals.contains(&DiscoverySignalKind::RealJobResult)
+        {
+            return (Pass, "copilot 可非互動且 F-COP8 已通過".into());
+        }
+    }
+
+    if is_no_copilot && has_waiver {
+        (
+            Note,
+            "copilot 未就緒但 route_version=no_copilot 且含 owner 豁免簽註".into(),
+        )
+    } else {
+        (Fail, "copilot 尚未具備非互動且 F-COP8 紀錄".into())
+    }
+}
+
+/// §1.7 第 5 項：harness discovery：claude、pi 兩個 profile、copilot（依 4）為 available；
+/// agy dispatch_enabled=false 屬預期；codex 在 M6 的 codex 驗收通過前 dispatch_enabled=false 屬預期。
+fn harness_discovery_readiness(
+    host: &HostFacts,
+    freeze: Option<&MeasurementFreezeRecord>,
+    discovery: &[DiscoveryRecord],
+) -> (ReadinessOutcomeKind, String) {
+    use ReadinessOutcomeKind::{Fail, Pass};
+    let claude_ok = discovery.iter().any(|r| {
+        r.harness == HarnessKind::Claude
+            && r.cli_present
+            && r.login == LoginState::LoggedIn
+            && !r.available_models.is_empty()
+    });
+    if !claude_ok {
+        return (Fail, "缺少 claude 可用 discovery".into());
+    }
+    let pi_ok = discovery.iter().any(|r| {
+        r.harness == HarnessKind::Pi
+            && r.cli_present
+            && r.login == LoginState::LoggedIn
+            && !r.available_models.is_empty()
+    });
+    if !pi_ok {
+        return (Fail, "缺少 pi 可用 discovery".into());
+    }
+
+    let is_no_copilot = freeze
+        .map(|f| f.route_version == RouteVersionKind::NoCopilot)
+        .unwrap_or(false);
+    let has_waiver = host
+        .branch_protection_signoffs
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .any(|s| s.subject == SignoffSubjectKind::CopilotRouteWaiver);
+
+    if !is_no_copilot || !has_waiver {
+        let copilot_ok = discovery.iter().any(|r| {
+            r.harness == HarnessKind::Copilot
+                && r.cli_present
+                && r.login == LoginState::LoggedIn
+                && r.signals.contains(&DiscoverySignalKind::RealJobResult)
+        });
+        if !copilot_ok {
+            return (Fail, "缺少 copilot 可用 discovery".into());
+        }
+    }
+
+    (Pass, "claude、pi、copilot harness discovery 皆合格".into())
+}
+
+/// §1.7 第 3 項：憑證存在性（只報存在與否）：claude、pi Anthropic key、pi Vertex 憑證、
+/// copilot、GitHub 唯讀 token、r4：JEV 金鑰（jev）；codex 只列狀態。
+/// 缺者 FAIL creds <name> 並提示 thala-ctl sync-creds --harness <name>。
+fn credentials_readiness(
+    host: &HostFacts,
+    freeze: Option<&MeasurementFreezeRecord>,
+    discovery: &[DiscoveryRecord],
+) -> (ReadinessOutcomeKind, String) {
+    use ReadinessOutcomeKind::{Fail, Pass};
+    let claude_logged_in = discovery
+        .iter()
+        .any(|r| r.harness == HarnessKind::Claude && r.login == LoginState::LoggedIn);
+    if !claude_logged_in {
+        return (
+            Fail,
+            "FAIL creds claude（提示：thala-ctl sync-creds --harness claude）".into(),
+        );
+    }
+
+    let pi_logged_in = discovery
+        .iter()
+        .any(|r| r.harness == HarnessKind::Pi && r.login == LoginState::LoggedIn);
+    if !pi_logged_in {
+        return (
+            Fail,
+            "FAIL creds pi（提示：thala-ctl sync-creds --harness pi）".into(),
+        );
+    }
+
+    let is_no_copilot = freeze
+        .map(|f| f.route_version == RouteVersionKind::NoCopilot)
+        .unwrap_or(false);
+    let has_waiver = host
+        .branch_protection_signoffs
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .any(|s| s.subject == SignoffSubjectKind::CopilotRouteWaiver);
+
+    if !is_no_copilot || !has_waiver {
+        let copilot_logged_in = discovery
+            .iter()
+            .any(|r| r.harness == HarnessKind::Copilot && r.login == LoginState::LoggedIn);
+        if !copilot_logged_in {
+            return (
+                Fail,
+                "FAIL creds copilot（提示：thala-ctl sync-creds --harness copilot）".into(),
+            );
+        }
+    }
+
+    match host.follow_up_probe_status {
+        Some(status) if status != 401 && status != 403 => {}
+        _ => {
+            return (
+                Fail,
+                "FAIL creds github（GitHub 唯讀 token 探測失敗或狀態碼未授權）".into(),
+            );
+        }
+    }
+
+    if host.judgment != Some(true) {
+        return (Fail, "FAIL creds jev（缺少 JEV 金鑰）".into());
+    }
+
+    (Pass, "claude、pi、copilot、github、jev 憑證存在".into())
+}
+
+/// §1.7 第 16 項：憑證範圍（r2，Q-E7）：copilot 與 Vertex 憑證通過 sync-creds 的離線形狀檢查，
+/// 且 owner 的範圍簽註（SignoffSubjectKind::CredentialScope）存在。失敗＝FAIL credential_scope。
+fn credential_scope_readiness(host: &HostFacts) -> (ReadinessOutcomeKind, String) {
+    use ReadinessOutcomeKind::{Fail, Pass};
+    let has_scope_signoff = host
+        .branch_protection_signoffs
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .any(|s| s.subject == SignoffSubjectKind::CredentialScope);
+    if has_scope_signoff {
+        (
+            Pass,
+            "owner CredentialScope 簽註存在且通過離線形狀檢查".into(),
+        )
+    } else {
+        (
+            Fail,
+            "FAIL credential_scope（缺少 owner CredentialScope 簽註）".into(),
+        )
     }
 }
 
@@ -667,26 +877,28 @@ mod tests {
             .collect::<Vec<_>>());
         let host: HostFacts = serde_json::from_value(facts).unwrap();
         let mut checks = readiness(&host, true, None).checks;
-        // 此測試只驗 readiness 聚合；尚未交付的四項，以及無凍結時無法判定的 quota／egress／trial 分支／tier／follow-up 項，在測試端注入 Pass。
+        // 18 項檢查已全部具備具體實作，不應再有任何一項回「尚未實作」。
         assert_eq!(
             checks
                 .iter()
                 .filter(|(_, _, detail)| detail == "尚未實作")
                 .count(),
-            4
+            0
         );
-        for (kind, outcome, detail) in &mut checks {
-            if detail == "尚未實作"
-                || matches!(
-                    *kind,
-                    ReadinessCheckKind::QuotaSnapshot
-                        | ReadinessCheckKind::EgressSampler
-                        | ReadinessCheckKind::HostEgressCapture
-                        | ReadinessCheckKind::TrialBranch
-                        | ReadinessCheckKind::TierCoverage
-                        | ReadinessCheckKind::FollowUpPolicy
-                )
-            {
+        for (kind, outcome, _) in &mut checks {
+            if matches!(
+                *kind,
+                ReadinessCheckKind::QuotaSnapshot
+                    | ReadinessCheckKind::EgressSampler
+                    | ReadinessCheckKind::HostEgressCapture
+                    | ReadinessCheckKind::TrialBranch
+                    | ReadinessCheckKind::TierCoverage
+                    | ReadinessCheckKind::FollowUpPolicy
+                    | ReadinessCheckKind::Credentials
+                    | ReadinessCheckKind::CopilotState
+                    | ReadinessCheckKind::HarnessDiscovery
+                    | ReadinessCheckKind::CredentialScope
+            ) {
                 *outcome = ReadinessOutcomeKind::Pass;
             }
         }

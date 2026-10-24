@@ -875,6 +875,7 @@ fn assert_cross_claim_consumer_reference_ends_after_core_collection(ship_input: 
             settle: None,
             release: None,
             quota: None,
+            quality: None,
         },
         2_000_000_000,
     )

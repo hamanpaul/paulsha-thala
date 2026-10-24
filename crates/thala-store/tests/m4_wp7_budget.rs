@@ -129,6 +129,7 @@ fn launched_harvest(
             seq: Seq(0),
         }),
         quota: None,
+        quality: None,
     }
 }
 

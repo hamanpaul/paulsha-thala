@@ -90,6 +90,7 @@ fn launched_record(
             seq: Seq(0),
         }),
         quota: None,
+        quality: None,
     }
 }
 

@@ -196,7 +196,7 @@ pub fn load_host_events(dir: &Path) -> io::Result<Vec<EgressHostEventRecord>> {
 
 /// 逐 job 的外連判定：載入全部樣本，只保留「能歸到此 job」的 host 事件，交給 domain 的 [`egress_verdict`]。
 ///
-/// 歸屬規則（寧誤報）：host 事件的遠端位址若有時窗內的樣本，只要樣本屬於此 job（或 uid 0 的容器層樣本）
+/// 歸屬規則（寧誤報）：host 事件的協定與遠端位址若有時窗內的樣本，只要樣本屬於此 job（或容器層樣本）
 /// 才記到此 job；樣本全屬其他 job 則不記到此 job；沒有任何樣本可區分者（例如短連線未被取樣）記到所有
 /// active job。無 host 事件時判 `NoHostEvidence`、無此 job 樣本時判 `NoSamples`，兩者都不得當 `Clean`。
 /// 資料庫讀取失敗回傳 `Err`，不轉成判定結果。
@@ -250,6 +250,10 @@ fn host_event_belongs_to(
         .iter()
         .filter(|sample| {
             sample.remote_addr == event.remote_addr
+                && matches!(
+                    (sample.proto.as_str(), event.proto.as_str()),
+                    ("tcp" | "tcp6", "tcp") | ("udp" | "udp6", "udp")
+                )
                 && sample.observed_unix_ms >= window.0
                 && sample.observed_unix_ms <= window.1
         })

@@ -1504,3 +1504,71 @@ fn m5_egr4_attribution_by_leased_uid_not_cross_job() {
         }
     );
 }
+
+// F-EGR4 反例：另一 job 在同一遠端位址的 UDP 樣本，不能替未取樣的 TCP 事件決定 UID。
+// 若略過協定比對，job-1 會被錯判 Clean；無法區分的事件必須保留給所有並行 job。
+#[test]
+fn m5_egr4_host_event_protocol_keeps_unattributable_events() {
+    use std::collections::BTreeSet;
+    use thala_daemon::trial_sampler::{job_egress_verdict, sample_proc_net};
+    use thala_domain::trial::{EgressHostEventRecord, EgressVerdict};
+
+    for (sample_proto, event_proto) in [("udp", "tcp"), ("tcp", "udp")] {
+        let connection = egr_two_job_store();
+        let job = egr_job();
+        let own = proc_text(&[proc_row(
+            &hex_v4([10, 89, 0, 2], 40000),
+            &hex_v4([203, 0, 113, 9], 443),
+            "01",
+            24100,
+        )]);
+        let other = proc_text(&[proc_row(
+            &hex_v4([10, 89, 0, 2], 40001),
+            &hex_v4([198, 51, 100, 7], 443),
+            "01",
+            24101,
+        )]);
+        sample_proc_net(&connection, true, event_proto, &own, 3_000).unwrap();
+        sample_proc_net(&connection, true, sample_proto, &other, 3_000).unwrap();
+
+        let events = [
+            EgressHostEventRecord {
+                observed_unix_ms: 2_000,
+                container_addr: "10.89.0.2:40000".into(),
+                remote_addr: "203.0.113.9:443".into(),
+                proto: event_proto.into(),
+                sni: Some("api.allowed.example".into()),
+                dns_qname: None,
+                session: "s1".into(),
+            },
+            EgressHostEventRecord {
+                observed_unix_ms: 2_100,
+                container_addr: "10.89.0.2:40002".into(),
+                remote_addr: "198.51.100.7:443".into(),
+                proto: event_proto.into(),
+                sni: Some("exfil.example".into()),
+                dns_qname: None,
+                session: "s1".into(),
+            },
+        ];
+        assert_eq!(
+            job_egress_verdict(
+                &connection,
+                &job,
+                (1_000, 9_000),
+                &events,
+                &BTreeSet::from(["api.allowed.example".into()]),
+                &BTreeSet::new(),
+                &[],
+                &BTreeSet::new(),
+            )
+            .unwrap(),
+            EgressVerdict::Violation {
+                job: Some(job),
+                remote_addrs: vec!["198.51.100.7:443".into()],
+                hosts: vec!["exfil.example".into()],
+            },
+            "{event_proto} 事件不能以另一 job 的 {sample_proto} 樣本排除"
+        );
+    }
+}

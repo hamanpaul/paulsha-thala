@@ -643,6 +643,36 @@ fn m5_wp7_missing_daemon_concurrency_limit_uses_claim_authorization() {
 }
 
 #[test]
+fn m5_wp7_bad_daemon_limit_fails_closed_and_never_widens_authorization() {
+    // finding（fail-closed）：per_provider 壞值不得讓 global 3 被丟棄，授權 9 也不得因此生效。
+    let fixture = RepoFixture::init(false);
+    let mut facts = ClaimFactsBuilder::new("lim-bad-config").build();
+    facts.authorization.max_concurrent_jobs_global = 9;
+    facts.authorization.max_concurrent_jobs_per_subscription = 9;
+    let mut raw = serde_json::to_value(fixture_config(&fixture, &facts)).unwrap();
+    raw["concurrency_limits"] = serde_json::json!({
+        "global": 3,
+        "default_per_subscription": 3,
+        "per_provider": {"anthropic": 0}
+    });
+    let config: crate::config::DaemonConfig = serde_json::from_value(raw).unwrap();
+    let connection = thala_store::connection::open_in_memory().unwrap();
+
+    m5_concurrency::apply(&connection, &mut facts, &config).unwrap();
+
+    assert_eq!(
+        thala_domain::measurement::effective_concurrency_limit(
+            &[&facts.authorization],
+            facts.resources.concurrency_limits.as_ref(),
+            Some("codex"),
+            None,
+        ),
+        (0, Some(0), None),
+        "壞設定的 fail-closed 上限為 0，不得放寬為 global 3 或授權 9"
+    );
+}
+
+#[test]
 fn s12a_looser_claim_cannot_exceed_stricter_active_claim_limit() {
     // claim A 授權全域 2、B 授權 5、設定 3：A 運行中（store 算好的其他 active 最小值＝2）
     // B 的實際上限 2；A 結案後（store 不再回報）→ 3。

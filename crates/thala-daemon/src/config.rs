@@ -182,7 +182,7 @@ pub struct DaemonConfig {
     pub uid_pools: BTreeMap<UidPoolKind, Vec<(u32, u32)>>,
     #[serde(default)]
     pub api_profiles: Vec<ApiProfileRecord>,
-    // M5 additive（§4.12）。缺欄＝None；壞值只停用此欄，不讓 daemon 啟動失敗（見 `tolerant_concurrency_limits`）。
+    // M5 additive（§4.12）。缺欄＝None；壞值 fail-closed：全維 0（禁止派工），daemon 仍可啟動（見 `tolerant_concurrency_limits`）。
     #[serde(default, deserialize_with = "tolerant_concurrency_limits")]
     pub concurrency_limits: Option<ConcurrencyLimitRecord>,
     // M5 first-review quality（§10.4）：build_prompt 的 quality 指示版本。Stage 不變，
@@ -211,6 +211,17 @@ fn parse_concurrency_limits(
     Ok(Some(record))
 }
 
+/// 壞值的 fail-closed 替代：全維 0，`effective_concurrency_limit` 因此回 0、不派工。不得退回 None，
+/// 否則授權上限會被整份放寬（例如設定 global 3 卻因 per_provider 壞值被丟棄，授權 9 即生效）。
+fn fail_closed_concurrency_limits() -> ConcurrencyLimitRecord {
+    ConcurrencyLimitRecord {
+        global: 0,
+        default_per_subscription: 0,
+        per_subscription: BTreeMap::new(),
+        per_provider: BTreeMap::new(),
+    }
+}
+
 fn tolerant_concurrency_limits<'de, D>(
     deserializer: D,
 ) -> Result<Option<ConcurrencyLimitRecord>, D::Error>
@@ -218,7 +229,10 @@ where
     D: serde::Deserializer<'de>,
 {
     let raw = serde_json::Value::deserialize(deserializer)?;
-    Ok(parse_concurrency_limits(&raw).unwrap_or(None))
+    match parse_concurrency_limits(&raw) {
+        Ok(limits) => Ok(limits),
+        Err(_) => Ok(Some(fail_closed_concurrency_limits())),
+    }
 }
 
 fn default_discovery_interval_secs() -> u64 {
@@ -716,13 +730,24 @@ mod tests {
         assert_eq!(again.concurrency_limits, Some(expected));
     }
 
+    /// fail-closed 的期望值：全維 0（不派工）。
+    fn fail_closed() -> ConcurrencyLimitRecord {
+        ConcurrencyLimitRecord {
+            global: 0,
+            default_per_subscription: 0,
+            per_subscription: BTreeMap::new(),
+            per_provider: BTreeMap::new(),
+        }
+    }
+
     #[test]
-    fn concurrency_limits_bad_values_disable_only_that_item() {
+    fn concurrency_limits_bad_values_fail_closed_to_zero_limit() {
         let bad = [
             json!({"global": -1, "default_per_subscription": 3}),
             json!({"global": 0, "default_per_subscription": 3}),
             json!({"global": 3, "default_per_subscription": 0}),
             json!({"global": 3, "default_per_subscription": 3, "per_provider": {"google_vertex": 0}}),
+            json!({"global": 3, "default_per_subscription": 3, "per_provider": {"anthropic": 0}}),
             json!({"global": 3, "default_per_subscription": 3, "per_subscription": {"x": 0}}),
             json!({"global": "3", "default_per_subscription": 3}),
             json!({"global": 3, "default_per_subscription": 3, "unknown": 1}),
@@ -731,12 +756,31 @@ mod tests {
         ];
         for limits in bad {
             let config = parse_with_limits(limits.clone());
-            assert_eq!(config.concurrency_limits, None, "壞值應停用此項：{limits}");
+            assert_eq!(
+                config.concurrency_limits,
+                Some(fail_closed()),
+                "壞值必須 fail-closed（全維 0），不得放寬或停用：{limits}"
+            );
             assert_eq!(
                 config.repo_dir, "/repo/thala-test",
                 "其他欄位不受影響：{limits}"
             );
         }
+    }
+
+    #[test]
+    fn concurrency_limits_bad_provider_value_keeps_global_limit_at_zero() {
+        // 壞的 per_provider 不得讓 global 3 被丟棄後放寬（finding：fail-closed）。
+        let config = parse_with_limits(json!({
+            "global": 3,
+            "default_per_subscription": 3,
+            "per_provider": {"anthropic": 0}
+        }));
+        let limits = config
+            .concurrency_limits
+            .expect("壞值保留為 fail-closed 紀錄");
+        assert_eq!(limits.global, 0);
+        assert_eq!(limits.default_per_subscription, 0);
     }
 
     #[test]
@@ -747,7 +791,7 @@ mod tests {
         raw["concurrency_limits"] = json!({"global": -1, "default_per_subscription": 3});
         std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
         let config = load_config(&path).expect("壞值不得讓 daemon 啟動失敗");
-        assert_eq!(config.concurrency_limits, None);
+        assert_eq!(config.concurrency_limits, Some(fail_closed()));
     }
 
     #[test]

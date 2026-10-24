@@ -2454,7 +2454,7 @@ fn record_protocol_event(
                 }
             }
         }
-        // M5 骨架（WP1）：copilot 協定解析由 WP11 交付；在此之前不收任何協定事實（拒絕分支）。
+        // M5（WP11；SP3）：copilot JSON 事件形狀尚未確認，維持不收協定事實。
         HarnessKind::Copilot => {}
         HarnessKind::Agy => {
             if facts.generic_model.is_none() {
@@ -2541,7 +2541,7 @@ fn observed_model_from_protocol(
             facts.claude_model.clone()?
         }
         HarnessKind::Agy => facts.generic_model.clone()?,
-        // M5 骨架（WP1）：copilot 實際 model 尚不可觀測 → None（C5 拒收；WP11 交付）。
+        // M5（WP11；SP3）：copilot 實際 model 尚不可觀測 → None（C5 拒收；SP3 現況未確認 JSON 事件形狀）。
         HarnessKind::Copilot => return None,
         HarnessKind::Pi => {
             if identity_pointer != crate::agents::pi::PI_IDENTITY_POINTER
@@ -2752,6 +2752,7 @@ fn structured_error_texts(harness: HarnessKind, event: &serde_json::Value) -> Ve
             .filter_map(json_value_as_error_text)
             .collect()
         }
+        // SP3 現況：copilot 尚未確認 structured error 事件形狀，維持空列表。
         HarnessKind::Agy | HarnessKind::Copilot => Vec::new(),
         HarnessKind::Pi => pi_assistant_message_end(event)
             .filter(|message| {

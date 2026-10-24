@@ -1,10 +1,13 @@
 //! M5 copilot harness（規格 §9.5）：出貨表 `harness/copilot.json` 與 agent 介面的 copilot 實作。
 //!
-//! Discovery 只執行出貨表已確認的免費版本命令；launch 與 collect 由後續子任務交付。
+//! 包含出貨表已確認的免費版本命令 discovery、launch argv 展開防護（I-CP2）與事實收取。
 
-use thala_domain::agent::{DiscoveryRecord, HarnessKind};
+use std::path::Path;
 
-use super::{CommandRunPort, HarnessCommandTable};
+use thala_domain::agent::{DiscoveryRecord, FailureMarker, HarnessKind};
+use thala_domain::job::LaunchRecord;
+
+use super::{AgentError, CollectedFacts, CommandRunPort, HarnessCommandTable};
 
 pub(super) fn discover(
     table: &HarnessCommandTable,
@@ -13,17 +16,106 @@ pub(super) fn discover(
     crate::discovery::discover_for_harness(HarnessKind::Copilot, table, runner, |_| None)
 }
 
+pub(super) fn launch_argv(
+    launch: &LaunchRecord,
+    prompt_file: &str,
+) -> Result<Vec<String>, AgentError> {
+    let argv = crate::discovery::expand_launch_argv(launch, prompt_file)?;
+    assert_prompt_not_in_argv(&argv, prompt_file)?;
+    Ok(argv)
+}
+
+fn assert_prompt_not_in_argv(argv: &[String], prompt_file: &str) -> Result<(), AgentError> {
+    if !prompt_file.is_empty() {
+        for arg in argv {
+            if arg.contains(prompt_file) {
+                return Err(AgentError::UnsupportedOption(
+                    "copilot launch argv must not contain prompt file path".into(),
+                ));
+            }
+        }
+        if let Some(file_name) = Path::new(prompt_file).file_name().and_then(|n| n.to_str()) {
+            if !file_name.is_empty() {
+                for arg in argv {
+                    if arg.contains(file_name) {
+                        return Err(AgentError::UnsupportedOption(
+                            "copilot launch argv must not contain prompt file name".into(),
+                        ));
+                    }
+                }
+            }
+        }
+        if let Ok(content) = std::fs::read_to_string(prompt_file) {
+            let trimmed = content.trim();
+            if !trimmed.is_empty() {
+                for arg in argv {
+                    if arg.contains(trimmed) {
+                        return Err(AgentError::UnsupportedOption(
+                            "copilot launch argv must not contain prompt content".into(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn collect(
+    identity_pointer: Option<&str>,
+    markers: &[(String, FailureMarker)],
+    model_aliases: &[(String, String)],
+    stdout_path: &str,
+    stderr_path: &str,
+    payload_path: &str,
+) -> CollectedFacts {
+    let mut collected = crate::discovery::collect_for_harness(
+        HarnessKind::Copilot,
+        identity_pointer,
+        markers,
+        model_aliases,
+        stdout_path,
+        stderr_path,
+        payload_path,
+    );
+    if identity_pointer.is_none() || collected.observed_agent_model.is_none() {
+        collected.observed_agent_model = None;
+        collected
+            .failure_markers
+            .insert(FailureMarker::OutputUnparseable);
+    }
+    collected
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
+    #[cfg(unix)]
+    use std::fs;
     use std::io;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::sync::Mutex;
 
+    #[cfg(unix)]
+    use thala_domain::agent::FailureMarker;
     use thala_domain::agent::{
         DiscoverySignalKind, HarnessCommandKind, HarnessKind, LoginState, SkillSupport,
     };
+    #[cfg(unix)]
+    use thala_domain::authorization::AgentModel;
+    #[cfg(unix)]
+    use thala_domain::digest::Digest;
+    #[cfg(unix)]
+    use thala_domain::ids::{ClaimId, JobId, StageId};
+    #[cfg(unix)]
+    use thala_domain::job::{JobIsolation, JobRef, LaunchKind, LaunchRecord, Shell};
+    #[cfg(unix)]
+    use thala_domain::persona::Persona;
 
+    #[cfg(unix)]
+    use crate::agents::AgentError;
     use crate::agents::{
         adapter_for, harness_table_free_commands_valid, load_harness_command_table,
         load_harness_command_tables, CommandOutcome, CommandRunPort, HarnessCommandTable,
@@ -191,5 +283,209 @@ mod tests {
             invalid.launch_argv.push(prompt.into());
             assert_load_rejected(&invalid);
         }
+    }
+
+    #[cfg(unix)]
+    fn dummy_copilot_launch(argv: Vec<String>, job_home: &Path) -> LaunchRecord {
+        let job = JobRef {
+            job: JobId::from("1"),
+            attempt: 1,
+        };
+        LaunchRecord {
+            format_version: 1,
+            job,
+            claim: ClaimId::from("1"),
+            stage: StageId::from("stage-1"),
+            persona: Persona::Builder,
+            kind: LaunchKind::Harness,
+            agent_model: AgentModel {
+                harness: "copilot".into(),
+                model: "gpt-5.4".into(),
+            },
+            shell: Shell::Bash,
+            shell_program: "/bin/bash".into(),
+            stage_contract_digest: Digest::of(&"contract"),
+            input_manifest_digest: Digest::of(&"manifest"),
+            skill_list_digest: Digest::of(&"skills"),
+            materialized_skills: Vec::new(),
+            skill_mount: job_home.join("skills").to_string_lossy().into_owned(),
+            runtime_instance_id: "ri-1".into(),
+            nonce: "nonce-1".into(),
+            isolation: JobIsolation::SameUidOptIn,
+            worktree_path: None,
+            job_home: job_home.to_string_lossy().into_owned(),
+            argv,
+            env: BTreeMap::new(),
+            uid_gid: None,
+            timeout_secs: 1,
+            launch_commit: None,
+            worktrees_before: BTreeSet::new(),
+            seed_digests: BTreeMap::new(),
+            checkout_baseline_digest: None,
+            build_input: None,
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn s11_12_copilot_prompt_never_in_argv() {
+        let table = shipped_table();
+        let temp = tempfile::tempdir().unwrap();
+        let prompt_path = temp.path().join("prompt.md");
+        let prompt_content = "Please write a function that calculates fibonacci numbers.";
+        fs::write(&prompt_path, prompt_content).unwrap();
+        let prompt_str = prompt_path.to_string_lossy().into_owned();
+
+        // 1. adapter.launch_argv 正常展開出貨表模板
+        let launch = dummy_copilot_launch(table.launch_argv.clone(), temp.path());
+        let adapter = adapter_for(HarnessKind::Copilot, false, &table).unwrap();
+        let argv = adapter.launch_argv(&launch, &prompt_str).unwrap();
+
+        // 斷言 argv 中絕不包含 prompt 檔案路徑、檔名或內容
+        for arg in &argv {
+            assert!(
+                !arg.contains(&prompt_str),
+                "argv must not contain prompt file path: {arg}"
+            );
+            assert!(
+                !arg.contains("prompt.md"),
+                "argv must not contain prompt file name: {arg}"
+            );
+            assert!(
+                !arg.contains(prompt_content),
+                "argv must not contain prompt content: {arg}"
+            );
+        }
+
+        // 2. 以 stub 腳本記錄真實傳入的 argv
+        let record_file = temp.path().join("recorded_argv.txt");
+        let stub_script = temp.path().join("stub_copilot.sh");
+        let script_content = format!(
+            "#!/bin/sh\nfor arg in \"$@\"; do echo \"$arg\" >> \"{}\"; done\nexit 0\n",
+            record_file.display()
+        );
+        fs::write(&stub_script, script_content).unwrap();
+        fs::set_permissions(&stub_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let status = std::process::Command::new(&stub_script)
+            .args(&argv)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let recorded = fs::read_to_string(&record_file).unwrap();
+        assert!(!recorded.is_empty(), "stub should have recorded arguments");
+        assert!(
+            !recorded.contains(&prompt_str),
+            "recorded argv must not contain prompt file path"
+        );
+        assert!(
+            !recorded.contains("prompt.md"),
+            "recorded argv must not contain prompt file name"
+        );
+        assert!(
+            !recorded.contains(prompt_content),
+            "recorded argv must not contain prompt content"
+        );
+
+        // 3. 反例：如果 launch.argv 含有 {prompt}，adapter.launch_argv 必須拒絕
+        let mut invalid_launch = launch.clone();
+        invalid_launch.argv.push("{prompt}".into());
+        let err = adapter
+            .launch_argv(&invalid_launch, &prompt_str)
+            .unwrap_err();
+        assert!(matches!(err, AgentError::UnsupportedOption(_)));
+
+        // 反例：如果 launch.argv 含有 prompt 內容，adapter.launch_argv 必須拒絕
+        let mut content_leak_launch = launch.clone();
+        content_leak_launch.argv.push(prompt_content.into());
+        let err2 = adapter
+            .launch_argv(&content_leak_launch, &prompt_str)
+            .unwrap_err();
+        assert!(matches!(err2, AgentError::UnsupportedOption(_)));
+
+        // 反例：表含 {prompt} 且 dispatch_enabled → 載入被拒
+        let mut invalid_table = table.clone();
+        invalid_table.dispatch_enabled = true;
+        invalid_table.identity_pointer = Some("/model".into());
+        invalid_table.launch_argv.push("{prompt}".into());
+        assert_load_rejected(&invalid_table);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn s17_1_copilot_429_marker_waits_not_hangs() {
+        let table = shipped_table();
+        let temp = tempfile::tempdir().unwrap();
+
+        // 1. 建立一個 stub 腳本：輸出 429 訊息後 sleep 30 秒（模擬 copilot 遇到 429 卡住不退出）
+        let stub_script = temp.path().join("stub_copilot_hang_429.sh");
+        let script_content =
+            "#!/bin/sh\necho \"HTTP 429: Too Many Requests (rate limit exceeded)\" >&2\nexec sleep 30\n";
+        fs::write(&stub_script, script_content).unwrap();
+        fs::set_permissions(&stub_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 2. 使用既有 runner（CommandRunPort for ()）執行 stub，設定短超時 timeout_secs = 1
+        let runner = ();
+        let started = std::time::Instant::now();
+        let outcome = runner.run(
+            stub_script.to_str().unwrap(),
+            &[],
+            &BTreeMap::new(),
+            1, // timeout_secs: 1 秒
+        );
+        let elapsed = started.elapsed();
+        // 驗證不會無限卡住：超時收斂，耗時約 1 秒，遠小於 30 秒
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "execution must not hang indefinitely"
+        );
+        // exit_code 因超時被 kill，非 None 即被訊號殺死（非正常 exit 0）
+        assert_ne!(
+            outcome.exit_code,
+            Some(0),
+            "timed-out job must not report successful exit code 0"
+        );
+
+        // 3. 收集輸出事實：即使 stub 超時被 kill，已輸出的 429 仍被 collect 解析為 RateLimited marker
+        let stdout_path = temp.path().join("stdout.log");
+        let stderr_path = temp.path().join("stderr.log");
+        let payload_path = temp.path().join("payload.json");
+        fs::write(&stdout_path, &outcome.stdout).unwrap();
+        fs::write(&stderr_path, &outcome.stderr).unwrap();
+
+        let adapter = adapter_for(HarnessKind::Copilot, false, &table).unwrap();
+        let facts = adapter.collect(
+            stdout_path.to_str().unwrap(),
+            stderr_path.to_str().unwrap(),
+            payload_path.to_str().unwrap(),
+        );
+
+        // 驗證 collect 得 RateLimited marker
+        assert!(
+            facts.failure_markers.contains(&FailureMarker::RateLimited),
+            "markers must include RateLimited when 429 is encountered"
+        );
+        // 實際 model 不可觀測 → observed_agent_model = None，且有 OutputUnparseable marker（C5 拒收）
+        assert_eq!(facts.observed_agent_model, None);
+        assert!(facts
+            .failure_markers
+            .contains(&FailureMarker::OutputUnparseable));
+
+        // 4. 反例：若 stub 正常退出且無 429 訊息，則不會有 RateLimited marker
+        let normal_stub = temp.path().join("normal_stub.sh");
+        fs::write(&normal_stub, "#!/bin/sh\necho 'hello world' >&2\nexit 0\n").unwrap();
+        fs::set_permissions(&normal_stub, fs::Permissions::from_mode(0o755)).unwrap();
+        let normal_outcome = runner.run(normal_stub.to_str().unwrap(), &[], &BTreeMap::new(), 2);
+        assert_eq!(normal_outcome.exit_code, Some(0));
+        fs::write(&stderr_path, &normal_outcome.stderr).unwrap();
+        let normal_facts = adapter.collect(
+            stdout_path.to_str().unwrap(),
+            stderr_path.to_str().unwrap(),
+            payload_path.to_str().unwrap(),
+        );
+        assert!(!normal_facts
+            .failure_markers
+            .contains(&FailureMarker::RateLimited));
     }
 }

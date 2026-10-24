@@ -404,10 +404,7 @@ impl AgentPort for HarnessAdapter {
             HarnessKind::Claude => claude::launch_argv(launch, prompt_file),
             HarnessKind::Agy => agy::launch_argv(launch, prompt_file),
             HarnessKind::Pi => pi::launch_argv(launch, prompt_file),
-            // M5 骨架（WP1）：copilot launch 由 WP11 交付；在此之前拒絕。
-            HarnessKind::Copilot => Err(AgentError::UnsupportedOption(
-                "copilot harness adapter is not implemented".into(),
-            )),
+            HarnessKind::Copilot => copilot::launch_argv(launch, prompt_file),
         }
     }
 
@@ -445,15 +442,14 @@ impl AgentPort for HarnessAdapter {
                 stderr_path,
                 payload_path,
             ),
-            // M5 骨架（WP1）：copilot 收取由 WP11 交付；在此之前不觀測任何事實（model 不可觀測 → C5 拒收）。
-            HarnessKind::Copilot => CollectedFacts {
-                observed_agent_model: None,
-                payload: None,
-                failure_markers: BTreeSet::new(),
-                used_skills: Vec::new(),
-                skill_usage_reported: false,
-                rate_limit_retry_after_secs: None,
-            },
+            HarnessKind::Copilot => copilot::collect(
+                self.table.identity_pointer.as_deref(),
+                &self.table.markers,
+                &self.table.model_aliases,
+                stdout_path,
+                stderr_path,
+                payload_path,
+            ),
         };
         collected
     }
@@ -477,6 +473,9 @@ impl AgentPort for FakeAgentAdapter {
         }
         if table.harness == HarnessKind::Pi {
             return pi::discover(table, runner, api_profile, credential_home);
+        }
+        if table.harness == HarnessKind::Copilot {
+            return copilot::discover(table, runner);
         }
         let _ = (api_profile, credential_home);
         let mut signals = BTreeSet::new();
@@ -544,6 +543,9 @@ impl AgentPort for FakeAgentAdapter {
         launch: &LaunchRecord,
         prompt_file: &str,
     ) -> Result<Vec<String>, AgentError> {
+        if self.0.harness == HarnessKind::Copilot {
+            return copilot::launch_argv(launch, prompt_file);
+        }
         let model = launch.agent_model.model.as_str();
         let worktree = launch.worktree_path.as_deref().unwrap_or(&launch.job_home);
         let replacements = [
@@ -560,6 +562,16 @@ impl AgentPort for FakeAgentAdapter {
     fn collect(&self, stdout_path: &str, stderr_path: &str, payload_path: &str) -> CollectedFacts {
         if self.0.harness == HarnessKind::Pi {
             return pi::collect(
+                self.0.identity_pointer.as_deref(),
+                &self.0.markers,
+                &self.0.model_aliases,
+                stdout_path,
+                stderr_path,
+                payload_path,
+            );
+        }
+        if self.0.harness == HarnessKind::Copilot {
+            return copilot::collect(
                 self.0.identity_pointer.as_deref(),
                 &self.0.markers,
                 &self.0.model_aliases,

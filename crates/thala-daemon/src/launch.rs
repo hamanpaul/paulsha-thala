@@ -10,7 +10,10 @@ use std::time::{Duration, Instant};
 
 use crate::platform::ProcessTreePort;
 use rusqlite::Connection;
-use thala_domain::agent::{BuildInputKind, HarnessKind, SkillSupport};
+use thala_domain::agent::{
+    api_profile_for_model, pi_provider_flag, provider_env_allowed, ApiProfileRecord,
+    BuildInputKind, HarnessKind, SkillSupport,
+};
 use thala_domain::budget::LedgerKind;
 use thala_domain::facts::ClaimFacts;
 use thala_domain::job::{
@@ -61,6 +64,35 @@ pub fn harness_launch_argv(
     argv.push(executable.to_string_lossy().into_owned());
     argv.extend(arguments);
     Ok(argv)
+}
+
+/// M5（規格 §9.4 第 3 點、§4.12 末段；I-AG2）：把 argv 的 `{provider}` 換成選定 model 唯一 profile
+/// 的 pi `--provider` 值。沒有 `{provider}` 原樣回傳；有則只允許 pi，且 model 必須解析到唯一、
+/// endpoint 有 pi provider 的 profile，否則拒絕（不 fallback 到 anthropic）。
+pub(crate) fn expand_provider_placeholder(
+    argv: &[String],
+    harness: HarnessKind,
+    model: &str,
+    profiles: &[ApiProfileRecord],
+) -> io::Result<Vec<String>> {
+    if !argv.iter().any(|part| part.contains("{provider}")) {
+        return Ok(argv.to_vec());
+    }
+    if harness != HarnessKind::Pi {
+        return Err(invalid_data(
+            "{provider} placeholder is only valid for the pi harness",
+        ));
+    }
+    let profile = api_profile_for_model(profiles, model).ok_or_else(|| {
+        invalid_data("{provider} cannot be resolved: model has no unique API profile")
+    })?;
+    let provider = pi_provider_flag(profile.endpoint).ok_or_else(|| {
+        invalid_data("{provider} cannot be resolved: API profile endpoint has no pi provider")
+    })?;
+    Ok(argv
+        .iter()
+        .map(|part| part.replace("{provider}", provider))
+        .collect())
 }
 
 /// Record which candidate input the daemon is launching so the wrapper can report the
@@ -939,7 +971,17 @@ fn launch_one_inner(
         .map(|path| launch_record_path_text(Path::new(path)))
         .transpose()?;
     let launch_env = if config.deployment == crate::config::DeploymentKind::Container {
-        container_job_environment_for_table(config, &job.r#ref, &job_home_text, 0, table)
+        let selected_profile = table
+            .filter(|table| table.harness == HarnessKind::Pi)
+            .and_then(|_| api_profile_for_model(&config.api_profiles, &job.agent_model.model));
+        container_job_environment_for_table(
+            config,
+            &job.r#ref,
+            &job_home_text,
+            0,
+            table,
+            selected_profile,
+        )?
     } else {
         job_launch_environment(&config.inherited_env)
     };
@@ -978,7 +1020,12 @@ fn launch_one_inner(
                     isolation,
                     worktree_path: worktree_path_text.clone(),
                     job_home: job_home_text.clone(),
-                    argv: table.launch_argv.clone(),
+                    argv: expand_provider_placeholder(
+                        &table.launch_argv,
+                        table.harness,
+                        &job.agent_model.model,
+                        &config.api_profiles,
+                    )?,
                     env: launch_env.clone(),
                     uid_gid: owner,
                     timeout_secs: config
@@ -1629,16 +1676,20 @@ pub(crate) fn container_job_environment(
     uid: u32,
 ) -> BTreeMap<String, String> {
     let table = config.harness_tables.first();
-    container_job_environment_for_table(config, job, home, uid, table)
+    container_job_environment_for_table(config, job, home, uid, table, None)
+        .expect("without a selected API profile there is no provider environment to refuse")
 }
 
+/// `profile` 是 pi 選定 model 的 API profile（非 pi 或無 profile 為 None）；其 `provider_env` 只接受
+/// `provider_env_allowed` 內、且不以 THALA_ 開頭的鍵（wrapper 會拒絕 launch.env 的 THALA_*）。
 fn container_job_environment_for_table(
     config: &crate::config::DaemonConfig,
     job: &JobRef,
     home: &str,
     uid: u32,
     table: Option<&crate::agents::HarnessCommandTable>,
-) -> BTreeMap<String, String> {
+    profile: Option<&ApiProfileRecord>,
+) -> io::Result<BTreeMap<String, String>> {
     let key = format!("{}@{}", job.job, job.attempt);
     let mut environment = BTreeMap::new();
     let path = config
@@ -1699,7 +1750,18 @@ fn container_job_environment_for_table(
             }
         }
     }
-    environment
+    if let Some(profile) = profile {
+        let allowed = provider_env_allowed(profile.endpoint);
+        for (key, value) in &profile.provider_env {
+            if !allowed.contains(&key.as_str()) || key.to_ascii_lowercase().starts_with("thala_") {
+                return Err(invalid_data(
+                    "provider_env key is not allowed for the selected API profile",
+                ));
+            }
+            environment.insert(key.clone(), value.clone());
+        }
+    }
+    Ok(environment)
 }
 
 fn job_launch_environment(inherited_env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
@@ -2801,5 +2863,311 @@ mod powershell_probe_tests {
         assert_eq!(first.kind(), io::ErrorKind::Unsupported);
         assert_eq!(second.kind(), io::ErrorKind::Unsupported);
         assert_eq!(second.to_string(), first.to_string());
+    }
+}
+
+#[cfg(test)]
+mod pi_provider_launch_tests {
+    use super::{
+        container_job_environment_for_table, expand_provider_placeholder, harness_launch_argv,
+    };
+    use crate::agents::HarnessCommandTable;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::io;
+    use std::path::Path;
+    use thala_domain::agent::{ApiEndpointKind, ApiProfileRecord, HarnessKind};
+    use thala_domain::authorization::AgentModel;
+    use thala_domain::budget::{BudgetUnitKind, Units};
+    use thala_domain::digest::Digest;
+    use thala_domain::ids::{ClaimId, JobId, StageId};
+    use thala_domain::job::{JobIsolation, JobRef, LaunchKind, LaunchRecord, Shell};
+    use thala_domain::persona::Persona;
+
+    fn api_profile(
+        name: &str,
+        endpoint: ApiEndpointKind,
+        key_file: &str,
+        models: &[&str],
+    ) -> ApiProfileRecord {
+        ApiProfileRecord {
+            profile: name.into(),
+            endpoint,
+            base_url: "https://api.example.invalid".into(),
+            models: models.iter().map(|model| (*model).to_owned()).collect(),
+            key_file: key_file.into(),
+            unit_kind: BudgetUnitKind::KiloTokens,
+            reserve_units_per_job: Units(10),
+            budget_version: 1,
+            provider_env: BTreeMap::new(),
+        }
+    }
+
+    /// anthropic＋google-vertex（規格 §9.4 第 2 點的預設兩列）。
+    fn pi_profiles() -> Vec<ApiProfileRecord> {
+        let mut vertex = api_profile(
+            "google-vertex",
+            ApiEndpointKind::GoogleVertex,
+            "pi/vertex-key",
+            &["gemini-4-argon"],
+        );
+        vertex
+            .provider_env
+            .insert("GOOGLE_CLOUD_PROJECT".into(), "test-project".into());
+        vertex
+            .provider_env
+            .insert("GOOGLE_CLOUD_LOCATION".into(), "us-central1".into());
+        vec![
+            api_profile(
+                "anthropic",
+                ApiEndpointKind::Anthropic,
+                "pi/key",
+                &["claude-haiku-5-5"],
+            ),
+            vertex,
+        ]
+    }
+
+    fn pi_table() -> HarnessCommandTable {
+        serde_json::from_str(include_str!("../harness/pi.json")).expect("shipped pi table")
+    }
+
+    fn pi_config(root: &Path) -> crate::config::DaemonConfig {
+        let path = |name: &str| root.join(name).to_string_lossy().into_owned();
+        serde_json::from_value(serde_json::json!({
+            "paths": {
+                "state_dir": path("state"),
+                "state_db": path("state/state.db"),
+                "runtime_root": path("runtime"),
+                "worktree_root": path("worktrees"),
+                "isolation_root": path("isolation"),
+                "job_home_root": path("homes"),
+                "skill_mount_root": path("mounts"),
+                "skills_root": path("skills"),
+                "skill_cache_root": path("cache"),
+                "credential_source_home": path("credentials"),
+                "monitor_endpoint": path("state/monitor.sock"),
+                "release_root": path("releases"),
+                "job_tmp_root": path("tmp")
+            },
+            "repo_dir": path("repo"),
+            "harness_tables": [],
+            "persona_uids": {},
+            "core_uid": null,
+            "same_uid_execution_enabled": false,
+            "discovery_concurrency": 1,
+            "launch_quota_max_age_secs": 3600,
+            "job_timeout_secs": {},
+            "gate_timeout_secs": 1,
+            "straggler_grace_secs": 1,
+            "kill_grace_secs": 1,
+            "retention_secs": 1,
+            "tick_interval_ms": 10,
+            "worktree_capacity": 1,
+            "job_git_identity": ["Test", "test@example.invalid"],
+            "powershell_bin": "pwsh",
+            "inherited_env": {},
+            "toolchain_executables": {},
+            "api_profiles": []
+        }))
+        .expect("deserialize minimal daemon config")
+    }
+
+    fn pi_job() -> JobRef {
+        JobRef {
+            job: JobId::from("job-pi"),
+            attempt: 1,
+        }
+    }
+
+    fn pi_launch(model: &str, argv: Vec<String>, root: &Path) -> LaunchRecord {
+        let digest = Digest::of(&"pi-provider");
+        LaunchRecord {
+            format_version: 1,
+            job: JobRef {
+                job: JobId::from("job-pi"),
+                attempt: 1,
+            },
+            claim: ClaimId::from("claim-pi"),
+            stage: StageId::from("stage-pi"),
+            persona: Persona::Builder,
+            kind: LaunchKind::Harness,
+            agent_model: AgentModel {
+                harness: "pi".into(),
+                model: model.into(),
+            },
+            shell: Shell::Bash,
+            shell_program: "/bin/sh".into(),
+            stage_contract_digest: digest,
+            input_manifest_digest: digest,
+            skill_list_digest: digest,
+            materialized_skills: Vec::new(),
+            skill_mount: root.join("mounts").display().to_string(),
+            runtime_instance_id: "runtime".into(),
+            nonce: "nonce".into(),
+            isolation: JobIsolation::UidSeparated,
+            worktree_path: None,
+            job_home: root.join("home").display().to_string(),
+            argv,
+            env: BTreeMap::new(),
+            uid_gid: Some((24000, 24000)),
+            timeout_secs: 30,
+            launch_commit: None,
+            worktrees_before: BTreeSet::new(),
+            seed_digests: BTreeMap::new(),
+            checkout_baseline_digest: None,
+            build_input: None,
+        }
+    }
+
+    fn has_pair(argv: &[String], flag: &str, value: &str) -> bool {
+        argv.windows(2)
+            .any(|pair| pair[0] == flag && pair[1] == value)
+    }
+
+    #[test]
+    fn s17_1_pi_google_profile_selects_provider_flag_from_spike() {
+        let table = pi_table();
+        let profiles = pi_profiles();
+        let root = tempfile::tempdir().expect("tempdir");
+        let executable = root.path().join("bin").join("pi").display().to_string();
+        let launch_argv_for = |model: &str| -> Vec<String> {
+            let argv =
+                expand_provider_placeholder(&table.launch_argv, table.harness, model, &profiles)
+                    .expect("provider resolves");
+            let launch = pi_launch(model, argv, root.path());
+            harness_launch_argv(&launch, &table, &executable, "/prompt.md", false)
+                .expect("pi launch argv")
+        };
+
+        let vertex = launch_argv_for("gemini-4-argon");
+        assert!(
+            has_pair(&vertex, "--provider", "google-vertex"),
+            "{vertex:?}"
+        );
+        assert!(has_pair(&vertex, "--model", "gemini-4-argon"), "{vertex:?}");
+        assert!(!has_pair(&vertex, "--provider", "anthropic"), "{vertex:?}");
+
+        let anthropic = launch_argv_for("claude-haiku-5-5");
+        assert!(
+            has_pair(&anthropic, "--provider", "anthropic"),
+            "{anthropic:?}"
+        );
+        assert!(
+            !anthropic.iter().any(|part| part.contains("{provider}")),
+            "{anthropic:?}"
+        );
+
+        // provider_env 只把非 secret 的 project／location 放進 launch.env；key 只走 key_file，
+        // 其路徑與內容都不進 argv 或 env。
+        let profiles = pi_profiles();
+        let config = pi_config(root.path());
+        let home = root.path().join("home").display().to_string();
+        let env = container_job_environment_for_table(
+            &config,
+            &pi_job(),
+            &home,
+            24000,
+            Some(&table),
+            Some(&profiles[1]),
+        )
+        .expect("vertex provider env");
+        assert_eq!(
+            env.get("GOOGLE_CLOUD_PROJECT").map(String::as_str),
+            Some("test-project")
+        );
+        assert_eq!(
+            env.get("GOOGLE_CLOUD_LOCATION").map(String::as_str),
+            Some("us-central1")
+        );
+        assert!(
+            env.values().all(|value| !value.contains("pi/vertex-key")),
+            "{env:?}"
+        );
+        assert!(
+            vertex.iter().all(|part| !part.contains("pi/vertex-key")),
+            "{vertex:?}"
+        );
+        let anthropic_env = container_job_environment_for_table(
+            &config,
+            &pi_job(),
+            &home,
+            24000,
+            Some(&table),
+            Some(&profiles[0]),
+        )
+        .expect("anthropic env");
+        assert!(!anthropic_env.contains_key("GOOGLE_CLOUD_PROJECT"));
+    }
+
+    #[test]
+    fn s17_1_pi_profile_env_refuses_keys_outside_allowlist() {
+        let table = pi_table();
+        let root = tempfile::tempdir().expect("tempdir");
+        let config = pi_config(root.path());
+        let home = root.path().join("home").display().to_string();
+        for key in [
+            "THALA_PI_KEY",
+            "thala_pi_key",
+            "HOME",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+        ] {
+            let mut profile = pi_profiles().remove(1);
+            profile.provider_env = BTreeMap::from([(key.to_owned(), "x".to_owned())]);
+            let error = container_job_environment_for_table(
+                &config,
+                &pi_job(),
+                &home,
+                24000,
+                Some(&table),
+                Some(&profile),
+            )
+            .expect_err(key);
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{key}");
+        }
+    }
+
+    #[test]
+    fn s17_1_pi_unresolved_provider_refuses_launch() {
+        let table = pi_table();
+        let profiles = pi_profiles();
+
+        // 不在任何 profile 的 model：拒絕，不 fallback 到 anthropic。
+        let error = expand_provider_placeholder(
+            &table.launch_argv,
+            HarnessKind::Pi,
+            "unknown-model",
+            &profiles,
+        )
+        .expect_err("model without a profile must refuse");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+
+        // model 只在 LiteLlm profile：pi 不支援該 endpoint，拒絕。
+        let mut litellm = pi_profiles();
+        litellm[1].endpoint = ApiEndpointKind::LiteLlm;
+        let error = expand_provider_placeholder(
+            &table.launch_argv,
+            HarnessKind::Pi,
+            "gemini-4-argon",
+            &litellm,
+        )
+        .expect_err("unsupported pi endpoint must refuse");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+
+        // `{provider}` 不得出現在非 pi harness 的 argv。
+        let error = expand_provider_placeholder(
+            &table.launch_argv,
+            HarnessKind::Codex,
+            "claude-haiku-5-5",
+            &profiles,
+        )
+        .expect_err("provider placeholder is pi-only");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+
+        // 反例（不應拒絕）：沒有 `{provider}` 的 argv 原樣通過，不需要 profile。
+        let plain = vec!["--model".to_owned(), "{model}".to_owned()];
+        assert_eq!(
+            expand_provider_placeholder(&plain, HarnessKind::Codex, "x", &[]).expect("plain argv"),
+            plain
+        );
     }
 }

@@ -1,6 +1,539 @@
-# M5 host 子命令骨架（規格 §11.3、§4.14）：thala-ctl m5 preflight|watch|pair-run、thala-ctl exec-root m5 …。
-# WP0 只定義函式；尚未接入 thala-ctl main() 的分派 case，實作與接線由各包完成。
+# M5 host 子命令（規格 §1.7、§5.2、§4.14、§9.8）：preflight、watch、pair-run、egress-capture。
+# HostFacts 經 stdin 交給容器內 `thala trial preflight --format json`。
+# thala_ctl_exec 沒有 docker exec -i，stdin 到不了容器；這裡自行附上 -i，不改 exec.sh。
+thala_ctl_m5_work_dir() {
+  if [[ -n "${THALA_HOST_ROOT:-}" ]]; then
+    mktemp -d "${THALA_HOST_ROOT}/m5.XXXXXX"
+  else
+    mktemp -d
+  fi
+}
+
+# 只遮罩已知憑證形狀與環境中的 token 值。不把原文字印到錯誤訊息。
+thala_ctl_m5_redact() {
+  python3 -c 'import os,re,sys
+text=sys.stdin.read()
+for key in ("GH_TOKEN","GITHUB_TOKEN","GH_ENTERPRISE_TOKEN","GOOGLE_APPLICATION_CREDENTIALS"):
+    value=os.environ.get(key)
+    if value:
+        text=text.replace(value,"[REDACTED]")
+text=re.sub(r"sk-[A-Za-z0-9_\-]{4,}","[REDACTED]",text)
+text=re.sub(r"ghp_[A-Za-z0-9]{4,}","[REDACTED]",text)
+text=re.sub(r"github_pat_[A-Za-z0-9_]{4,}","[REDACTED]",text)
+text=re.sub(r"-----BEGIN [A-Z0-9 ]+-----","[REDACTED]",text)
+sys.stdout.write(text)'
+}
+
+thala_ctl_m5_disk_free() {
+  local target="$1" host_out=""
+  if [[ -n "${THALA_TEST_FREE_BYTES:-}" ]]; then
+    printf '%s\n' "$THALA_TEST_FREE_BYTES"
+    return 0
+  fi
+  host_out="$(df -B1 --output=avail -- "$target" 2>/dev/null | awk 'NR==2 { print $1 }' || true)"
+  if [[ "$host_out" =~ ^[0-9]+$ ]]; then
+    printf '%s\n' "$host_out"
+    return 0
+  fi
+  return 1
+}
+
+thala_ctl_m5_min_disk() {
+  local path="" free="" min=""
+  while IFS= read -r path; do
+    [[ -n "$path" ]] || continue
+    free="$(thala_ctl_m5_disk_free "$path" || true)"
+    if [[ "$free" =~ ^[0-9]+$ ]]; then
+      if [[ -z "$min" || "$free" -lt "$min" ]]; then
+        min="$free"
+      fi
+    fi
+  done < <(thala_ctl_disk_paths)
+  [[ -n "$min" ]] || return 1
+  printf '%s\n' "$min"
+}
+
+thala_ctl_m5_container_count() {
+  local name="" count=0
+  while IFS= read -r name; do
+    [[ -n "$name" && "$name" != "${THALA_CONTAINER:-thala-runtime}" ]] || continue
+    count=$((count + 1))
+  done < <(docker ps --filter status=running --format '{{.Names}}' 2>/dev/null || true)
+  printf '%s\n' "$count"
+}
+
+# 與 thala_ctl_exec_user 相同的 100+ 退出碼，但保留 stdin。
+thala_ctl_m5_exec_stdin() {
+  local payload="$1"
+  shift
+  local status=0
+  THALA_M5_EXEC_OUT="$(printf '%s' "$payload" | docker exec -i --user thala-core "${THALA_CONTAINER:-thala-runtime}" sh -c '
+    if [ -f /etc/thala/daemon.json ]; then
+      THALA_CONFIG=/etc/thala/daemon.json
+    else
+      THALA_CONFIG=/opt/thala/daemon.default.json
+    fi
+    export THALA_CONFIG
+    "$@"
+    status=$?
+    case "$status" in
+      0|1|2|3|4|5) exit $((100 + status)) ;;
+      *) exit 106 ;;
+    esac
+  ' thala-ctl thala "$@")" || status=$?
+  if (( status >= 100 && status <= 105 )); then
+    return $((status - 100))
+  fi
+  if (( status == 0 )); then
+    return 0
+  fi
+  return 4
+}
+
+thala_ctl_m5_capture_label() {
+  local image="$1" key="$2"
+  docker image inspect --format "{{ index .Config.Labels \"${key}\" }}" "$image" 2>/dev/null || true
+}
+
+thala_ctl_m5_write_facts() {
+  local work="$1"
+  python3 - "$work" docs/m5-exit <<'PY'
+import json, os, pathlib, re, sys
+work = pathlib.Path(sys.argv[1])
+exit_dir = pathlib.Path(sys.argv[2])
+inbox = work / "in"
+
+def read(name):
+    path = inbox / name
+    if not path.is_file():
+        return ""
+    return path.read_text(encoding="utf-8", errors="replace").strip()
+
+def tainted(text):
+    raw = "" if text is None else str(text)
+    for key in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GOOGLE_APPLICATION_CREDENTIALS"):
+        value = os.environ.get(key)
+        if value and value in raw:
+            return True
+    return any(part in raw for part in ("sk-", "ghp_", "github_pat_", "-----BEGIN"))
+
+def clean(text):
+    text = (text or "").strip()
+    if not text or text == "<no value>" or tainted(text):
+        return None
+    return text
+
+facts = {}
+source = clean(read("source_tree"))
+if source:
+    facts["source_tree"] = source
+build = read("build_id").strip()
+if re.fullmatch(r"[0-9a-f]{64}", build):
+    facts["build_id"] = build
+disk = read("disk_available_bytes")
+if re.fullmatch(r"[0-9]+", disk):
+    facts["disk_available_bytes"] = int(disk)
+scheduled = read("disk_guard_scheduled")
+if scheduled in ("true", "false"):
+    facts["disk_guard_scheduled"] = scheduled == "true"
+load = clean(read("loadavg"))
+if load:
+    facts["loadavg"] = load
+count = read("other_long_running_containers")
+if re.fullmatch(r"[0-9]+", count):
+    facts["other_long_running_containers"] = int(count)
+skew = read("clock_skew_secs")
+if re.fullmatch(r"[0-9]+", skew):
+    facts["clock_skew_secs"] = int(skew)
+
+raw_issues = read("gh_issues")
+if raw_issues and not tainted(raw_issues):
+    try:
+        rows = json.loads(raw_issues)
+    except json.JSONDecodeError:
+        rows = None
+    keys, seen = [], set()
+    if isinstance(rows, list):
+        for row in rows:
+            number = row.get("number") if isinstance(row, dict) else None
+            if isinstance(number, bool):
+                continue
+            if isinstance(number, int) and number > 0:
+                issue = str(number)
+            elif isinstance(number, str) and number.isdigit() and int(number) > 0:
+                issue = str(int(number))
+            else:
+                continue
+            if issue in seen:
+                continue
+            seen.add(issue)
+            keys.append({"repo": "hamanpaul/paulsha-thala", "issue": issue})
+    if keys:
+        facts["open_cohort_issues"] = keys
+
+registry_path = exit_dir / "issues.json"
+if registry_path.is_file():
+    try:
+        registry = json.loads(registry_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        registry = None
+    if isinstance(registry, list) and registry and not tainted(json.dumps(registry, ensure_ascii=False)):
+        facts["issue_registry"] = registry
+
+home = pathlib.Path.home()
+for name in ("summary.json", "p90.json"):
+    path = home / "prj_pri" / "thala-model-eval" / "v1" / name
+    if not path.is_file() or path.is_symlink():
+        continue
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        continue
+    if not isinstance(data, dict) or tainted(json.dumps(data, ensure_ascii=False)):
+        continue
+    jobs, tokens = data.get("jobs_per_item_p90"), data.get("tokens_per_job_p90")
+    if isinstance(jobs, int) and not isinstance(jobs, bool) and jobs > 0 and isinstance(tokens, int) and not isinstance(tokens, bool) and tokens > 0:
+        facts["jobs_per_item_p90"] = jobs
+        facts["tokens_per_job_p90"] = tokens
+        break
+
+egress = read("egress_status")
+start = egress.find("{")
+if start >= 0 and not tainted(egress):
+    try:
+        obj, _ = json.JSONDecoder().raw_decode(egress[start:])
+    except json.JSONDecodeError:
+        obj = None
+    if isinstance(obj, dict):
+        for key in ("egress_capture_conntrack_observed_unix_ms", "egress_capture_sni_summary_observed_unix_ms"):
+            value = obj.get(key)
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                facts[key] = value
+
+for key in ("trial_branch_tip", "inject_branch_tip", "github_trial_tip"):
+    value = clean(read(key))
+    # 分支 tip 只收 git sha。gh 的其他輸出（含 issue 內文）不得進 HostFacts。
+    if value and re.fullmatch(r"[0-9a-f]{7,64}", value):
+        facts[key] = value
+
+signoffs = exit_dir / "signoffs.json"
+if signoffs.is_file() and not signoffs.is_symlink():
+    try:
+        rows = json.loads(signoffs.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        rows = None
+    if isinstance(rows, list) and not tainted(json.dumps(rows, ensure_ascii=False)):
+        facts["branch_protection_signoffs"] = rows
+
+status = read("follow_up_probe_status")
+if re.fullmatch(r"[1-5][0-9]{2}", status):
+    facts["follow_up_probe_status"] = int(status)
+
+json.dump(facts, sys.stdout, ensure_ascii=False, separators=(",", ":"))
+sys.stdout.write("\n")
+PY
+}
+
+thala_ctl_m5_store_view() {
+  local src="$1" dest="$2" remedy="$3"
+  python3 - "$src" "$dest" "$remedy" <<'PY'
+import json, pathlib, sys
+src, dest, remedy = map(pathlib.Path, sys.argv[1:])
+text = src.read_text(encoding="utf-8", errors="replace")
+start = text.find("{")
+if start < 0:
+    raise SystemExit(1)
+try:
+    view, _ = json.JSONDecoder().raw_decode(text[start:])
+except json.JSONDecodeError:
+    raise SystemExit(1)
+if not isinstance(view, dict) or not isinstance(view.get("checks"), list):
+    raise SystemExit(1)
+
+def scrub(value):
+    if isinstance(value, str):
+        for key in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GOOGLE_APPLICATION_CREDENTIALS"):
+            secret = __import__("os").environ.get(key)
+            if secret:
+                value = value.replace(secret, "[REDACTED]")
+        import re
+        value = re.sub(r"sk-[A-Za-z0-9_\-]{4,}", "[REDACTED]", value)
+        value = re.sub(r"ghp_[A-Za-z0-9]{4,}", "[REDACTED]", value)
+        value = re.sub(r"github_pat_[A-Za-z0-9_]{4,}", "[REDACTED]", value)
+        value = re.sub(r"-----BEGIN [A-Z0-9 ]+-----", "[REDACTED]", value)
+        return value
+    if isinstance(value, list):
+        return [scrub(item) for item in value]
+    if isinstance(value, dict):
+        return {key: scrub(item) for key, item in value.items()}
+    return value
+
+view = scrub(view)
+dest.parent.mkdir(parents=True, exist_ok=True)
+dest.write_text(json.dumps(view, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+remedies = {
+    "rc_build_id": "thala-ctl build（不 prune 共用 build cache）",
+    "schema_version": "不得啟動：schema_compat 須為 (6,6,6)",
+    "credentials": "thala-ctl sync-creds --harness <name>",
+    "copilot_state": "啟用 copilot，或凍結改 route_version=no_copilot 並附 owner 豁免簽註",
+    "harness_discovery": "檢查 claude、pi、copilot 的 discovery 為 available",
+    "quota_snapshot": "補足額度；不得放寬已安裝包絡",
+    "disk": "handoff：D 槽須 ≥120 GiB，且 thala-ctl disk-guard 已排程",
+    "load": "負載只記，不操作",
+    "flaky_prerequisite": "先合併 WP-F（D-44／D-46）",
+    "issue_supply": "以唯讀 token 對齊 m5-cohort open issue 與 docs/m5-exit/issues.json",
+    "clock_skew": "對齊 host 與容器時鐘（差須 ≤2 秒）",
+    "egress_sampler": "確認容器內 egress 取樣器最近 60 秒有樣本",
+    "trial_branch": "對齊 m5-trial／m5-inject tip 與 base commit，並補 BranchProtection 簽註",
+    "host_egress_capture": "thala-ctl m5 egress-capture status（最近 60 秒須有 conntrack 與 SNI）",
+    "tier_coverage": "補齊 tier 表與合格 reviewer",
+    "credential_scope": "thala-ctl sync-creds 離線形狀檢查，並補 CredentialScope 簽註",
+    "judgment_provider": "檢查 judgment provider 註冊與最近一次 answer",
+    "follow_up_policy": "修正 freeze.json 的 follow-up 三欄，並確認唯讀 token 有 issues:read",
+}
+lines = []
+failed = False
+for item in view["checks"]:
+    if not isinstance(item, list) or len(item) < 2:
+        continue
+    kind, outcome = item[0], item[1]
+    if outcome == "fail":
+        failed = True
+        lines.append(f"補救 {kind}：{remedies.get(kind, '見 docs/m5-exit 證據')}")
+ready = view.get("ready") is True and not failed
+remedy.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+print("ready" if ready else "fail")
+PY
+}
+
+thala_ctl_m5_collect() {
+  local work="$1" image="" value="" path="" host_now="" ctr_now="" repo="" number="" line="" code=""
+  mkdir -p "$work/in" docs/m5-exit
+  image="${THALA_IMAGE:-}"
+  if [[ -z "$image" ]]; then
+    image="$(thala_ctl_probe_image 2>/dev/null || true)"
+  fi
+  if [[ -n "$image" ]]; then
+    value="$(thala_ctl_m5_capture_label "$image" source_tree)"
+    printf '%s' "$value" > "$work/in/source_tree"
+    value="$(thala_ctl_m5_capture_label "$image" build_id)"
+    printf '%s' "$value" > "$work/in/build_id"
+  fi
+  if value="$(thala_ctl_m5_min_disk)"; then
+    printf '%s' "$value" > "$work/in/disk_available_bytes"
+  fi
+  # crontab 全文可能含憑證；只判斷有沒有 disk-guard，不落檔、不印出。
+  if crontab -l 2>/dev/null | grep -F 'disk-guard' >/dev/null; then
+    printf true > "$work/in/disk_guard_scheduled"
+  else
+    printf false > "$work/in/disk_guard_scheduled"
+  fi
+  if [[ -r /proc/loadavg ]]; then
+    IFS= read -r value < /proc/loadavg || true
+    printf '%s' "$value" > "$work/in/loadavg"
+  fi
+  thala_ctl_m5_container_count > "$work/in/other_long_running_containers" || true
+  host_now="$(date +%s 2>/dev/null || true)"
+  ctr_now="$(docker exec --user thala-core "${THALA_CONTAINER:-thala-runtime}" date +%s 2>/dev/null || true)"
+  if [[ "$host_now" =~ ^[0-9]+$ && "$ctr_now" =~ ^[0-9]+$ ]]; then
+    python3 -c 'import sys; print(abs(int(sys.argv[1]) - int(sys.argv[2])))' "$host_now" "$ctr_now" > "$work/in/clock_skew_secs"
+  fi
+  gh issue list --repo hamanpaul/paulsha-thala --label m5-cohort --state open --limit 100 --json number > "$work/in/gh_issues" 2>/dev/null || true
+  repo="$(python3 -c '
+import json, re, sys
+path = sys.argv[1]
+try:
+    data = json.load(open(path, encoding="utf-8"))
+except Exception:
+    raise SystemExit(0)
+repo = data.get("source_repo") if isinstance(data, dict) else None
+if isinstance(repo, str) and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+    print(repo)
+' docs/m5-exit/freeze.json 2>/dev/null || true)"
+  [[ -n "$repo" ]] || repo="hamanpaul/paulsha-thala"
+  number="$(python3 -c '
+import json, sys
+path = sys.argv[1]
+try:
+    rows = json.load(open(path, encoding="utf-8"))
+except Exception:
+    raise SystemExit(0)
+if not isinstance(rows, list):
+    raise SystemExit(0)
+for row in rows:
+    issue = row.get("issue") if isinstance(row, dict) else None
+    number = issue.get("issue") if isinstance(issue, dict) else None
+    if isinstance(number, str) and number.isdigit() and int(number) > 0:
+        print(int(number))
+        break
+' docs/m5-exit/issues.json 2>/dev/null || true)"
+  if [[ "$number" =~ ^[0-9]+$ ]]; then
+    # 只留狀態列。issue 內文不落檔。
+    line="$(gh api -i "repos/${repo}/issues/${number}" 2>/dev/null | awk 'NR==1 { print; exit }' || true)"
+    code="$(printf '%s\n' "$line" | awk '{ print $2 }')"
+    if [[ "$code" =~ ^[0-9]{3}$ ]]; then
+      printf '%s' "$code" > "$work/in/follow_up_probe_status"
+    fi
+  fi
+  value="$(docker exec --user thala-core "${THALA_CONTAINER:-thala-runtime}" git -C /git rev-parse m5-trial 2>/dev/null || true)"
+  printf '%s' "$value" > "$work/in/trial_branch_tip"
+  value="$(docker exec --user thala-core "${THALA_CONTAINER:-thala-runtime}" git -C /git rev-parse m5-inject 2>/dev/null || true)"
+  printf '%s' "$value" > "$work/in/inject_branch_tip"
+  value="$(gh api "repos/hamanpaul/paulsha-thala/commits/m5-trial" --jq .sha 2>/dev/null || true)"
+  printf '%s' "$value" > "$work/in/github_trial_tip"
+  thala_ctl_egress_capture status > "$work/in/egress_status" 2>/dev/null || true
+}
+
+thala_ctl_m5_preflight() {
+  local work="" facts="" view_raw="" ready="" ts="" dest="" status=0
+  work="$(thala_ctl_m5_work_dir)"
+  trap 'rm -rf "$work"' EXIT
+  thala_ctl_m5_collect "$work"
+  facts="$(thala_ctl_m5_write_facts "$work")"
+  thala_ctl_m5_exec_stdin "$facts" trial preflight --format json || status=$?
+  view_raw="$work/view.txt"
+  printf '%s\n' "$THALA_M5_EXEC_OUT" | thala_ctl_m5_redact > "$view_raw"
+  ts="$(date -u +%Y%m%dT%H%M%SZ)"
+  dest="docs/m5-exit/preflight-${ts}.json"
+  if ! ready="$(thala_ctl_m5_store_view "$view_raw" "$dest" "$work/remedy.txt")"; then
+    printf 'FAILED preflight 沒有可解析的 ReadinessView\n'
+    exit 4
+  fi
+  chmod 0644 "$dest"
+  if [[ "$ready" == "ready" && "$status" -eq 0 ]]; then
+    printf 'OK preflight %s\n' "$dest"
+    return 0
+  fi
+  printf 'REFUSED preflight 有 FAIL 項\n'
+  if [[ -s "$work/remedy.txt" ]]; then
+    cat "$work/remedy.txt"
+  fi
+  printf '證據 %s\n' "$dest"
+  if [[ "$status" -eq 2 ]]; then
+    exit 2
+  fi
+  if [[ "$status" -eq 4 ]]; then
+    exit 4
+  fi
+  exit 3
+}
+
+thala_ctl_m5_watch_sample() {
+  local work="" line="" disk="" load="" warn=""
+  work="$(thala_ctl_m5_work_dir)"
+  mkdir -p "$work" docs/m5-exit
+  thala_ctl_exec trial envelope status > "$work/envelope" 2>&1 || true
+  thala_ctl_exec status --runtime > "$work/runtime" 2>&1 || true
+  thala_ctl_exec trial throttle status > "$work/throttle" 2>&1 || true
+  if disk="$(thala_ctl_m5_min_disk)"; then
+    printf '%s\n' "$disk" > "$work/disk"
+  fi
+  if [[ -r /proc/loadavg ]]; then
+    IFS= read -r load < /proc/loadavg || true
+    printf '%s\n' "$load" > "$work/loadavg"
+  fi
+  docker system df > "$work/df" 2>/dev/null || true
+  thala_ctl_m5_container_count > "$work/containers" || true
+  line="$(python3 - "$work" <<'PY'
+import json, os, pathlib, re, sys
+work = pathlib.Path(sys.argv[1])
+
+def read(name):
+    path = work / name
+    if not path.is_file():
+        return ""
+    return path.read_text(encoding="utf-8", errors="replace").strip()
+
+def scrub(text):
+    for key in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GOOGLE_APPLICATION_CREDENTIALS"):
+        value = os.environ.get(key)
+        if value:
+            text = text.replace(value, "[REDACTED]")
+    text = re.sub(r"sk-[A-Za-z0-9_\-]{4,}", "[REDACTED]", text)
+    text = re.sub(r"ghp_[A-Za-z0-9]{4,}", "[REDACTED]", text)
+    text = re.sub(r"github_pat_[A-Za-z0-9_]{4,}", "[REDACTED]", text)
+    text = re.sub(r"-----BEGIN [A-Z0-9 ]+-----", "[REDACTED]", text)
+    return text[:4000]
+
+disk = read("disk")
+row = {
+    "envelope": scrub(read("envelope")),
+    "runtime": scrub(read("runtime")),
+    "throttle": scrub(read("throttle")),
+    "loadavg": scrub(read("loadavg")),
+    "docker_system_df": scrub(read("df")),
+}
+if re.fullmatch(r"[0-9]+", disk):
+    row["disk_free_bytes"] = int(disk)
+count = read("containers")
+if re.fullmatch(r"[0-9]+", count):
+    row["other_long_running_containers"] = int(count)
+gib120 = 120 * 1024 * 1024 * 1024
+gib100 = 100 * 1024 * 1024 * 1024
+if "disk_free_bytes" in row and row["disk_free_bytes"] < gib100:
+    row["disk_warn"] = "handoff"
+elif "disk_free_bytes" in row and row["disk_free_bytes"] < gib120:
+    row["disk_warn"] = "disk"
+print(json.dumps(row, ensure_ascii=False, separators=(",", ":")))
+PY
+)"
+  printf '%s\n' "$line" >> docs/m5-exit/watch.jsonl
+  chmod 0644 docs/m5-exit/watch.jsonl
+  if [[ -n "${THALA_HOST_ROOT:-}" ]]; then
+    mkdir -p "${THALA_HOST_ROOT}/audit"
+    printf '%s\n' "$line" >> "${THALA_HOST_ROOT}/audit/watch.jsonl"
+    chmod 0600 "${THALA_HOST_ROOT}/audit/watch.jsonl"
+  fi
+  rm -rf "$work"
+  warn="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("disk_warn") or "")' "$line")"
+  if [[ "$warn" == "handoff" ]]; then
+    printf 'WARN disk handoff\n'
+  elif [[ "$warn" == "disk" ]]; then
+    printf 'WARN disk\n'
+  fi
+}
+
+thala_ctl_m5_watch() {
+  local interval=300
+  # 規格 §9.8 寫每 10 分鐘；本子任務指定預設 300 秒。Ctrl-C／TERM 結束迴圈。
+  trap 'trap - INT TERM; exit 0' INT TERM
+  while true; do
+    thala_ctl_m5_watch_sample || true
+    sleep "$interval" || true
+  done
+}
+
 thala_ctl_m5() {
-  printf 'FAILED m5（尚未實作；見規格 §11.3）\n'
-  return 2
+  local sub="${1:-}"
+  shift || true
+  case "$sub" in
+    help|-h|--help)
+      printf 'OK m5 preflight|watch|pair-run|egress-capture\n'
+      ;;
+    preflight)
+      if (($# > 0)); then
+        thala_ctl_usage "preflight 不接受參數"
+      fi
+      thala_ctl_m5_preflight
+      ;;
+    watch)
+      if (($# > 0)); then
+        thala_ctl_usage "watch 不接受參數"
+      fi
+      thala_ctl_m5_watch
+      ;;
+    pair-run)
+      printf 'FAILED pair-run（尚未實作）\n'
+      exit 2
+      ;;
+    egress-capture)
+      thala_ctl_egress_capture "$@"
+      ;;
+    "")
+      thala_ctl_usage "m5 需要子命令"
+      ;;
+    *)
+      thala_ctl_usage "m5 子命令未知"
+      ;;
+  esac
 }

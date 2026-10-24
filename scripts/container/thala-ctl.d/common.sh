@@ -111,7 +111,11 @@ thala_ctl_exec_raw() {
 thala_ctl_exec_user() {
   local user="$1" status=0
   shift
-  docker exec --user "$user" "$THALA_CONTAINER" sh -c '
+  local -a exec_env=()
+  if [[ -n "${THALA_OP_ID:-}" ]]; then
+    exec_env+=(-e "THALA_OP_ID=${THALA_OP_ID}")
+  fi
+  docker exec "${exec_env[@]}" --user "$user" "$THALA_CONTAINER" sh -c '
     if [ -f /etc/thala/daemon.json ]; then
       THALA_CONFIG=/etc/thala/daemon.json
     else

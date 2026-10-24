@@ -816,6 +816,12 @@ mod tests {
         );
     }
 
+    /// F-ISO5（§12.2 同名測試函式）
+    #[test]
+    fn m5_iso5_leak_marks_job_suspect_and_claim_blocked() {
+        m5_iso5_before_agent_probe_writes_row_and_leak_marks();
+    }
+
     /// `peer_targets_in` 的 root 視角清單（規格 §9.1 第 2 點）：
     /// 排除本 job 與已釋放租約；其他 active 租約的 worktree、job HOME、skill 快照、attempt object 目錄、
     /// 該 UID 的 `/proc/<pid>/environ`／`fd`，以及 `/state`；`exists_in_root_view` 由 stat 決定；worktree 路徑與

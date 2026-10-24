@@ -468,6 +468,12 @@ fn m5_iso5_before_agent_probe_writes_row_and_leak_marks() {
     );
 }
 
+// F-ISO5（§12.2 同名測試函式）：
+#[test]
+fn m5_iso5_leak_marks_job_suspect_and_claim_blocked() {
+    m5_iso5_before_agent_probe_writes_row_and_leak_marks();
+}
+
 fn names(dir: &Path) -> Vec<String> {
     let mut v: Vec<String> = fs::read_dir(dir)
         .unwrap()
@@ -963,6 +969,12 @@ fn m5_iso2_fake_danger_full_access_cannot_read_peers() {
             .is_some(),
         "release_and_reuse 含 home_file_count"
     );
+}
+
+// F-ISO2（§12.2 同名測試函式）：
+#[test]
+fn m5_iso2_four_concurrent_leased_uids_danger_full_access_argv_cannot_read_peers() {
+    m5_iso2_fake_danger_full_access_cannot_read_peers();
 }
 
 // ---- WP8-7：容器內 egress 取樣器（trial_sampler.rs；規格 §9.3 第 3 點）----

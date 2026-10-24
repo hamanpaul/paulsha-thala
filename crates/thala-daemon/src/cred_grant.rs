@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 
 use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
-use thala_domain::agent::HarnessKind;
+use thala_domain::agent::{api_profile_for_model, ApiEndpointKind, HarnessKind};
 use thala_domain::job::{
     CredentialGrantId, CredentialGrantRecord, CredentialGrantStateKind, JobRef, UidPoolKind,
 };
@@ -28,7 +28,8 @@ pub fn materialize(connection: &Connection, config: &DaemonConfig, job: &JobRef)
     let Some(harness) = job_harness(connection, job)? else {
         return Ok(());
     };
-    let files = grant_files(config, harness);
+    let model = job_model(connection, job)?.unwrap_or_default();
+    let files = grant_files(config, harness, &model);
     if files.is_empty() {
         return Ok(());
     }
@@ -187,29 +188,35 @@ pub fn retry_revoke(connection: &Connection, config: &DaemonConfig) -> io::Resul
 /// the `anthropic-workspace-id` header.
 const PI_WORKSPACE_ID_FILE: &str = "pi/workspace-id";
 
-fn grant_files(config: &DaemonConfig, harness: HarnessKind) -> Vec<String> {
-    let mut files = config
-        .harness_tables
-        .iter()
-        .find(|table| table.harness == harness)
-        .map(|table| table.credential_files.clone())
-        .unwrap_or_default();
-    if harness == HarnessKind::Pi {
-        for profile in &config.api_profiles {
-            if !profile.key_file.trim().is_empty() {
-                files.push(profile.key_file.clone());
-            }
+fn grant_files(config: &DaemonConfig, harness: HarnessKind, model: &str) -> Vec<String> {
+    let mut files = if harness == HarnessKind::Pi {
+        let Some(profile) = api_profile_for_model(&config.api_profiles, model) else {
+            return Vec::new();
+        };
+        let mut list = Vec::new();
+        if !profile.key_file.trim().is_empty() {
+            list.push(profile.key_file.clone());
         }
         // m4-wp14-vendor-r1-rulings (6): optional, granted only when the source provides it, so
         // workspace-scoped keys do not produce a CredentialNotCopied doctor entry.
-        if read_cache_bytes(config, PI_WORKSPACE_ID_FILE)
-            .ok()
-            .flatten()
-            .is_some()
+        // M5 WP9: workspace-id is only granted when the selected profile is an Anthropic endpoint.
+        if profile.endpoint == ApiEndpointKind::Anthropic
+            && read_cache_bytes(config, PI_WORKSPACE_ID_FILE)
+                .ok()
+                .flatten()
+                .is_some()
         {
-            files.push(PI_WORKSPACE_ID_FILE.to_owned());
+            list.push(PI_WORKSPACE_ID_FILE.to_owned());
         }
-    }
+        list
+    } else {
+        config
+            .harness_tables
+            .iter()
+            .find(|table| table.harness == harness)
+            .map(|table| table.credential_files.clone())
+            .unwrap_or_default()
+    };
     files.sort();
     files.dedup();
     files
@@ -469,6 +476,17 @@ fn job_harness(connection: &Connection, job: &JobRef) -> io::Result<Option<Harne
     .transpose()
 }
 
+fn job_model(connection: &Connection, job: &JobRef) -> io::Result<Option<String>> {
+    connection
+        .query_row(
+            "SELECT agent_model FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            params![job.job.as_ref(), job.attempt],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| io::Error::other(error.to_string()))
+}
+
 fn lease_pool(connection: &Connection, job: &JobRef) -> io::Result<Option<UidPoolKind>> {
     let pool: Option<String> = connection
         .query_row(
@@ -608,6 +626,18 @@ mod tests {
         thala_store::connection::StoreConnectionReceipt,
         JobRef,
     ) {
+        fixture_for_model(harness, "model")
+    }
+
+    fn fixture_for_model(
+        harness: &str,
+        model: &str,
+    ) -> (
+        tempfile::TempDir,
+        DaemonConfig,
+        thala_store::connection::StoreConnectionReceipt,
+        JobRef,
+    ) {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
         let mut paths = crate::config::runtime_paths_from(root, root);
@@ -643,7 +673,7 @@ mod tests {
             "deployment": "container",
             "api_profiles": [{
                 "profile": "pi",
-                "endpoint": "azure_open_ai",
+                "endpoint": "anthropic",
                 "base_url": "https://example.invalid",
                 "models": ["model"],
                 "key_file": "pi/key",
@@ -671,7 +701,7 @@ mod tests {
                                   agent_model, shell, stage_contract_digest, input_manifest_digest,
                                   input_manifest_json, skill_list_digest, reservation_id,
                                   generation, state, is_current, terminal_collected, created_seq)
-                   VALUES ('job-1', 1, 'claim-1', 'stage-1', 'builder', '{harness}', 'model', 'bash',
+                   VALUES ('job-1', 1, 'claim-1', 'stage-1', 'builder', '{harness}', '{model}', 'bash',
                            'd-stage', 'd-manifest', '{{}}', 'd-skills', 'res-1', 0, 'launched', 1,
                            0, 3);
                  INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq)
@@ -689,17 +719,17 @@ mod tests {
     fn m4_vendor_pi_workspace_id_is_granted_only_when_synced() {
         let (directory, config, connection, job) = fixture();
         let root = directory.path();
-        assert_eq!(grant_files(&config, HarnessKind::Pi), ["pi/key"]);
+        assert_eq!(grant_files(&config, HarnessKind::Pi, "model"), ["pi/key"]);
         materialize(&connection, &config, &job).unwrap();
         assert!(!root.join("homes/job-1@1/pi/workspace-id").exists());
 
         let cache = Path::new(&config.paths.credential_cache_dir).join(PI_WORKSPACE_ID_FILE);
         fs::write(&cache, b"wrkspc_fixture\n").unwrap();
         assert_eq!(
-            grant_files(&config, HarnessKind::Pi),
+            grant_files(&config, HarnessKind::Pi, "model"),
             ["pi/key", "pi/workspace-id"]
         );
-        assert!(grant_files(&config, HarnessKind::Codex).is_empty());
+        assert!(grant_files(&config, HarnessKind::Codex, "model").is_empty());
     }
 
     #[test]
@@ -941,5 +971,113 @@ mod tests {
             SECRET
         );
         assert_eq!(fs::read(source).unwrap(), SECRET);
+    }
+
+    #[test]
+    fn s17_1_pi_grants_only_selected_profile_key() {
+        let (directory, mut config, connection, job) = fixture_for_model("pi", "gemini-4-argon");
+        let root = directory.path();
+        config.api_profiles = vec![
+            serde_json::from_value(serde_json::json!({
+                "profile": "anthropic",
+                "endpoint": "anthropic",
+                "base_url": "https://example.invalid",
+                "models": ["claude-haiku-5-5"],
+                "key_file": "pi/key",
+                "unit_kind": "kilo_tokens",
+                "reserve_units_per_job": 1,
+                "budget_version": 1
+            }))
+            .unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "profile": "google-vertex",
+                "endpoint": "google_vertex",
+                "base_url": "https://example.invalid",
+                "models": ["gemini-4-argon"],
+                "key_file": "pi/vertex-key",
+                "unit_kind": "kilo_tokens",
+                "reserve_units_per_job": 1,
+                "budget_version": 1
+            }))
+            .unwrap(),
+        ];
+        let cache_dir = Path::new(&config.paths.credential_cache_dir);
+        let vertex_key_file = cache_dir.join("pi/vertex-key");
+        fs::create_dir_all(vertex_key_file.parent().unwrap()).unwrap();
+        fs::write(&vertex_key_file, b"vertex-key-secret").unwrap();
+        let workspace_id_file = cache_dir.join(PI_WORKSPACE_ID_FILE);
+        fs::write(&workspace_id_file, b"wrkspc_fixture\n").unwrap();
+
+        // Job 1 selects gemini-4-argon
+        assert_eq!(
+            grant_files(&config, HarnessKind::Pi, "gemini-4-argon"),
+            ["pi/vertex-key"]
+        );
+
+        materialize(&connection, &config, &job).unwrap();
+
+        let home_argon = root.join("homes/job-1@1");
+        assert_eq!(
+            fs::read(home_argon.join("pi/vertex-key")).unwrap(),
+            b"vertex-key-secret"
+        );
+        assert!(
+            !home_argon.join("pi/key").exists(),
+            "pi/key must not be granted to a Vertex job"
+        );
+        assert!(
+            !home_argon.join("pi/workspace-id").exists(),
+            "pi/workspace-id must not be granted to a Vertex job"
+        );
+        assert_eq!(
+            super::grant_for(&connection, &job).unwrap().unwrap().files,
+            ["pi/vertex-key"]
+        );
+
+        // Job 2 selects claude-haiku-5-5
+        connection
+            .execute_batch(
+                "INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness,
+                                  agent_model, shell, stage_contract_digest, input_manifest_digest,
+                                  input_manifest_json, skill_list_digest, reservation_id,
+                                  generation, state, is_current, terminal_collected, created_seq)
+                   VALUES ('job-2', 1, 'claim-1', 'stage-1', 'builder', 'pi', 'claude-haiku-5-5', 'bash',
+                           'd-stage', 'd-manifest', '{}', 'd-skills', 'res-2', 0, 'launched', 1, 0, 5);
+                 INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq)
+                   VALUES ('job-2:1', 'builder', 39998, 39998, 'job-2', 1, 6);",
+            )
+            .unwrap();
+        let job_claude = JobRef {
+            job: JobId::from("job-2"),
+            attempt: 1,
+        };
+
+        assert_eq!(
+            grant_files(&config, HarnessKind::Pi, "claude-haiku-5-5"),
+            ["pi/key", "pi/workspace-id"]
+        );
+
+        materialize(&connection, &config, &job_claude).unwrap();
+
+        let home_claude = root.join("homes/job-2@1");
+        assert_eq!(fs::read(home_claude.join("pi/key")).unwrap(), SECRET);
+        assert_eq!(
+            fs::read(home_claude.join("pi/workspace-id")).unwrap(),
+            b"wrkspc_fixture\n"
+        );
+        assert!(
+            !home_claude.join("pi/vertex-key").exists(),
+            "pi/vertex-key must not be granted to an Anthropic job"
+        );
+        assert_eq!(
+            super::grant_for(&connection, &job_claude)
+                .unwrap()
+                .unwrap()
+                .files,
+            ["pi/key", "pi/workspace-id"]
+        );
+
+        // Fail-closed for unknown model
+        assert!(grant_files(&config, HarnessKind::Pi, "unknown-model").is_empty());
     }
 }

@@ -682,7 +682,12 @@ fn selected_harness(scenario: &Value) -> String {
             path.file_stem()
                 .map(|name| name.to_string_lossy().into_owned())
         })
-        .filter(|harness| matches!(harness.as_str(), "codex" | "claude" | "agy" | "pi"))
+        .filter(|harness| {
+            matches!(
+                harness.as_str(),
+                "codex" | "claude" | "agy" | "pi" | "copilot"
+            )
+        })
         .unwrap_or_else(configured)
 }
 

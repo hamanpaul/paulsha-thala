@@ -2,6 +2,9 @@
 # thala-ctl main() 在分派前呼叫 thala_ctl_ops_hook "$cmd" "$@"。
 # WP5（m5-interventions-audit）：追加 OperatorActionRecord 至 $THALA_HOST_ROOT/audit/ops.jsonl，
 # 並傳遞 THALA_OP_ID 給 exec 類命令。
+# WP5-11：每行追加後以內部 docker exec 呼叫 `thala ops receipt`（不經 main，避免 hook 遞迴）。
+# 容器不在時把 op_id 與 hash 追加到 $THALA_HOST_ROOT/audit/ops.pending（0600）；
+# 下一個 exec／exec-root 開始前依序補簽，成功者刪除；head 不符則 FAILED 並保留剩餘順序。
 #
 # hash 定義：sha256(prev_hash + "\n" + 不含 hash 欄的 JSON 行文字)
 
@@ -54,9 +57,124 @@ thala_ctl_is_readonly() {
   return 1
 }
 
+# ops.pending 每行：`<op_id> <hash>`。只記這兩欄。
+thala_ctl_ops_pending_path() {
+  printf '%s\n' "${THALA_HOST_ROOT}/audit/ops.pending"
+}
+
+thala_ctl_ops_append_pending() {
+  local op_id="$1" head="$2" path dir
+  path="$(thala_ctl_ops_pending_path)"
+  dir="$(dirname -- "$path")"
+  mkdir -p -m 0700 -- "$dir"
+  printf '%s %s\n' "$op_id" "$head" >> "$path"
+  chmod 0600 -- "$path"
+}
+
+thala_ctl_ops_rewrite_pending() {
+  local path="$1"
+  shift
+  if [[ "$#" -eq 0 ]]; then
+    rm -f -- "$path"
+    return 0
+  fi
+  local tmp="${path}.tmp" line
+  : > "$tmp"
+  chmod 0600 -- "$tmp"
+  for line in "$@"; do
+    printf '%s\n' "$line" >> "$tmp"
+  done
+  mv -f -- "$tmp" "$path"
+  chmod 0600 -- "$path"
+}
+
+# 直接走 thala_ctl_exec_user（docker exec），不呼叫 thala-ctl main。
+# 回傳 0＝已簽收、3＝head 不符、4＝docker／容器失敗或其他。
+# exit 3 必須帶 `thala ops receipt` 的拒絕文案才算 head 不符。
+# 測試 stub 常對每一次 exec 都回使用者命令的 REFUSED（退出 103），那不是簽收被拒。
+thala_ctl_ops_receipt_status() {
+  local op_id="$1" head="$2" status=0 output=""
+  output="$(thala_ctl_exec_user thala-core ops receipt --op "$op_id" --head "$head" 2>&1)" || status=$?
+  if [[ "$status" -eq 3 && "$output" != *"ops receipt 簽收被拒"* ]]; then
+    status=4
+  fi
+  printf '%s\n' "$status"
+}
+
+thala_ctl_ops_fail_if_refused() {
+  local status="$1"
+  if [[ "$status" == "3" ]]; then
+    thala_ctl_failed "ops receipt 簽收被拒（head 不符）"
+  fi
+}
+
+thala_ctl_ops_receipt_or_defer() {
+  local op_id="$1" head="$2" status
+  status="$(thala_ctl_ops_receipt_status "$op_id" "$head")"
+  if [[ "$status" == "0" ]]; then
+    return 0
+  fi
+  thala_ctl_ops_append_pending "$op_id" "$head"
+  thala_ctl_ops_fail_if_refused "$status"
+}
+
+# 依序補簽。遇到失敗即停止，後面的列保留原順序、不再呼叫。
+# head 不符：寫回剩餘列後 FAILED 退出。docker 失敗：寫回剩餘列後讓原命令繼續。
+thala_ctl_ops_replay_pending() {
+  local path
+  path="$(thala_ctl_ops_pending_path)"
+  [[ -f "$path" ]] || return 0
+
+  local -a lines=()
+  local line=""
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ -n "${line//[[:space:]]/}" ]] || continue
+    lines+=("$line")
+  done < "$path"
+
+  local -a kept=()
+  local halt=0 refuse=0 index=0 op_id="" head="" status=""
+  while [[ "$index" -lt "${#lines[@]}" ]]; do
+    line="${lines[$index]}"
+    index=$((index + 1))
+    if [[ "$halt" -eq 1 ]]; then
+      kept+=("$line")
+      continue
+    fi
+    op_id="${line%% *}"
+    head="${line#* }"
+    head="${head%% *}"
+    status="$(thala_ctl_ops_receipt_status "$op_id" "$head")"
+    if [[ "$status" == "0" ]]; then
+      continue
+    fi
+    kept+=("$line")
+    halt=1
+    if [[ "$status" == "3" ]]; then
+      refuse=1
+    fi
+  done
+
+  if [[ "${#kept[@]}" -eq 0 ]]; then
+    thala_ctl_ops_rewrite_pending "$path"
+  else
+    thala_ctl_ops_rewrite_pending "$path" "${kept[@]}"
+  fi
+  if [[ "$refuse" -eq 1 ]]; then
+    thala_ctl_failed "ops receipt 簽收被拒（head 不符）"
+  fi
+}
+
 thala_ctl_ops_hook() {
   local cmd="${1:-help}"
   shift || true
+
+  # exec 類命令開始前先補簽上一輪留下的待簽（含唯讀 exec）。
+  if [[ "$cmd" == "exec" || "$cmd" == "exec-root" ]]; then
+    if [[ -n "${THALA_HOST_ROOT:-}" ]]; then
+      thala_ctl_ops_replay_pending
+    fi
+  fi
 
   # 1. 唯讀白名單檢查：唯讀命令不追加 ops 紀錄
   if thala_ctl_is_readonly "$cmd" "$@"; then
@@ -70,9 +188,9 @@ thala_ctl_ops_hook() {
   fi
 
   local ops_file="${THALA_HOST_ROOT}/audit/ops.jsonl"
-  local op_id=""
+  local captured=""
 
-  if ! op_id="$(python3 - "$ops_file" "$cmd" "$@" <<'PY'
+  if ! captured="$(python3 - "$ops_file" "$cmd" "$@" <<'PY'
 import fcntl
 import hashlib
 import json
@@ -226,12 +344,18 @@ with open(ops_file, "a+", encoding="utf-8") as f:
     f.flush()
     fcntl.flock(f, fcntl.LOCK_UN)
 
-sys.stdout.write(op_id)
+sys.stdout.write(op_id + "\n" + calc_hash)
 PY
   )"; then
     printf 'FAILED ops hook 無法寫入 audit 紀錄\n' >&2
     exit 4
   fi
+
+  local op_id="${captured%%$'\n'*}"
+  local head="${captured#*$'\n'}"
+  head="${head%%$'\n'*}"
+  # 追加後立刻簽收。容器不在則只記待簽；head 不符則 FAILED，不執行原命令。
+  thala_ctl_ops_receipt_or_defer "$op_id" "$head"
 
   # 3. 對 exec 類命令以環境變數帶入 THALA_OP_ID
   if [[ "$cmd" == "exec" || "$cmd" == "exec-root" ]]; then

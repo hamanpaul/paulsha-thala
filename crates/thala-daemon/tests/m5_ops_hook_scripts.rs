@@ -22,7 +22,31 @@ case "$sub" in
     exit 0
     ;;
   exec)
-    exit 0
+    # WP5-11：測試用 docker exec 結束碼。檔案不存在則維持既有 stub（exit 0）。
+    # `hold N` 每次都回 N；否則逐行消耗一個結束碼。
+    # 100＝thala_ctl_exec_user 視為容器內成功、103＝簽收 head 不符（須帶拒絕文案）、1＝docker／容器失敗。
+    rc=0
+    rc_file="${DOCKER_EXEC_RC_FILE:-}"
+    if [[ -n "$rc_file" && -f "$rc_file" ]]; then
+      line="$(head -n 1 -- "$rc_file" 2>/dev/null || true)"
+      case "$line" in
+        hold\ *)
+          rc="${line#hold }"
+          ;;
+        "")
+          rc=0
+          ;;
+        *)
+          tail -n +2 -- "$rc_file" > "${rc_file}.next"
+          mv -f -- "${rc_file}.next" "$rc_file"
+          rc="$line"
+          ;;
+      esac
+    fi
+    if [[ "$rc" == "103" ]]; then
+      printf '%s\n' 'ops receipt 簽收被拒（REFUSED）'
+    fi
+    exit "$rc"
     ;;
   run)
     exit 0
@@ -45,6 +69,7 @@ struct TestEnv {
     _dir: tempfile::TempDir,
     host_root: PathBuf,
     docker_log: PathBuf,
+    docker_exec_rc: PathBuf,
     ctl_path: PathBuf,
     bin_dir: PathBuf,
 }
@@ -63,6 +88,7 @@ impl TestEnv {
         fs::create_dir_all(&host_root).expect("create host dir");
 
         let docker_log = dir.path().join("docker.log");
+        let docker_exec_rc = dir.path().join("docker-exec-rc");
         let ctl_path =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/container/thala-ctl");
 
@@ -70,9 +96,22 @@ impl TestEnv {
             _dir: dir,
             host_root,
             docker_log,
+            docker_exec_rc,
             ctl_path,
             bin_dir,
         }
+    }
+
+    fn set_docker_exec_rc(&self, body: &str) {
+        fs::write(&self.docker_exec_rc, body).expect("write docker exec rc");
+    }
+
+    fn docker_log(&self) -> String {
+        fs::read_to_string(&self.docker_log).unwrap_or_default()
+    }
+
+    fn pending_path(&self) -> PathBuf {
+        self.host_root.join("audit").join("ops.pending")
     }
 
     fn run_ctl(&self, args: &[&str], stdin_data: Option<&[u8]>) -> (i32, String, String) {
@@ -99,7 +138,8 @@ exec "$THALA_TEST_CTL" "$@"
             .env("THALA_HOST_DISK_PATHS", "/var/lib/docker")
             .env("THALA_HOST_DISK_CRITICAL_GIB", "100")
             .env("THALA_HOST_DISK_HYSTERESIS_GIB", "20")
-            .env("DOCKER_LOG", &self.docker_log);
+            .env("DOCKER_LOG", &self.docker_log)
+            .env("DOCKER_EXEC_RC_FILE", &self.docker_exec_rc);
 
         if stdin_data.is_some() {
             cmd.stdin(Stdio::piped());
@@ -411,4 +451,322 @@ fn m5_aud1_ops_log_write_failure_fails_closed() {
         "Stdout should contain FAILED when ops hook fails: {}",
         stdout
     );
+}
+
+fn receipt_needle(op_id: &str, hash: &str) -> String {
+    format!("ops receipt --op {op_id} --head {hash}")
+}
+
+fn read_pending(path: &std::path::Path) -> Vec<(String, String)> {
+    if !path.exists() {
+        return Vec::new();
+    }
+    let text = fs::read_to_string(path).expect("read ops.pending");
+    let mut rows = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let op_id = parts.next().unwrap_or("");
+        let hash = parts.next().unwrap_or("");
+        assert!(
+            parts.next().is_none(),
+            "ops.pending line {} must be exactly op_id and hash, got {line}",
+            index + 1
+        );
+        assert!(
+            !op_id.is_empty() && hash.len() == 64,
+            "ops.pending line {} must carry op_id and a sha256 hash, got {line}",
+            index + 1
+        );
+        rows.push((op_id.to_string(), hash.to_string()));
+    }
+    rows
+}
+
+fn assert_pending_mode_0600(path: &std::path::Path) {
+    let mode = fs::metadata(path)
+        .expect("ops.pending metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600, "ops.pending must be mode 0600");
+}
+
+fn assert_pending_matches(path: &std::path::Path, records: &[OperatorActionRecord]) {
+    let pending = read_pending(path);
+    let expected: Vec<(String, String)> = records
+        .iter()
+        .map(|record| (record.op_id.clone(), record.hash.clone()))
+        .collect();
+    assert_eq!(pending, expected, "ops.pending must follow ops.jsonl order");
+}
+
+/// F-OPS1 hook 半邊（§6.4 第 6 點）：每行追加後以內部 docker exec 呼叫
+/// `thala ops receipt`；容器不在時把 (op_id, hash) 依序寫進 ops.pending，
+/// 下一個 exec 前依序補簽。簽收被拒要印 FAILED 並停下，不得跳過後面的待簽。
+#[test]
+fn m5_ops1_pending_receipts_replayed_in_order_stub() {
+    // 容器在：追加後立即簽收，不寫待簽清單。
+    let live = TestEnv::new();
+    live.set_docker_exec_rc("hold 100\n");
+    let (code, stdout, stderr) = live.run_ctl(
+        &[
+            "advance-target",
+            "--branch",
+            "m5-inject",
+            "--commit",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ],
+        None,
+    );
+    let combined = format!("{stdout}{stderr}");
+    assert!(
+        combined.contains("未知子命令"),
+        "容器在時簽收成功不得中止命令：{combined}"
+    );
+    assert_ne!(code, 0, "尚未分派的 advance-target 仍應由主程式拒絕");
+    let live_records = live.read_ops_records();
+    assert_eq!(live_records.len(), 1, "簽收本身不得再寫一筆 ops 紀錄");
+    let live_log = live.docker_log();
+    let live_needle = receipt_needle(&live_records[0].op_id, &live_records[0].hash);
+    assert_eq!(
+        live_log.matches(live_needle.as_str()).count(),
+        1,
+        "容器在時必須直接 docker exec 簽收一次：{live_log}"
+    );
+    assert!(
+        read_pending(&live.pending_path()).is_empty(),
+        "簽收成功不得留下 ops.pending"
+    );
+
+    // 簽收被拒：保留待簽、印 FAILED，且不繼續執行原命令。
+    let refused = TestEnv::new();
+    refused.set_docker_exec_rc("hold 103\n");
+    let (code, stdout, stderr) = refused.run_ctl(
+        &[
+            "advance-target",
+            "--branch",
+            "m5-inject",
+            "--commit",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        ],
+        None,
+    );
+    let combined = format!("{stdout}{stderr}");
+    assert_eq!(
+        code, 4,
+        "簽收被拒必須以 FAILED 退出，實際 {code}：{combined}"
+    );
+    assert!(
+        combined.contains("FAILED") && combined.contains("簽收被拒"),
+        "簽收被拒必須印 FAILED 且不得吞掉：{combined}"
+    );
+    assert!(
+        !combined.contains("未知子命令"),
+        "簽收被拒後不得繼續執行原命令：{combined}"
+    );
+    let refused_records = refused.read_ops_records();
+    assert_eq!(refused_records.len(), 1);
+    assert_pending_matches(&refused.pending_path(), &refused_records);
+    assert_pending_mode_0600(&refused.pending_path());
+
+    // 容器停機：三行依序進入待簽，命令本身不被簽收失敗中止。
+    let queued = TestEnv::new();
+    queued.set_docker_exec_rc("hold 1\n");
+    for nth in 0..3 {
+        let (code, stdout, stderr) = queued.run_ctl(
+            &[
+                "advance-target",
+                "--branch",
+                "m5-inject",
+                "--commit",
+                "cccccccccccccccccccccccccccccccccccccccc",
+            ],
+            None,
+        );
+        let combined = format!("{stdout}{stderr}");
+        assert!(
+            combined.contains("未知子命令"),
+            "第 {nth} 次容器不在時必須記待簽並繼續執行命令：code={code} {combined}"
+        );
+    }
+    let queued_records = queued.read_ops_records();
+    assert_eq!(queued_records.len(), 3, "停機期間必須留下三行 ops.jsonl");
+    assert_pending_matches(&queued.pending_path(), &queued_records);
+    assert_pending_mode_0600(&queued.pending_path());
+    let queued_log = queued.docker_log();
+    for record in &queued_records {
+        let needle = receipt_needle(&record.op_id, &record.hash);
+        assert_eq!(
+            queued_log.matches(needle.as_str()).count(),
+            1,
+            "停機時仍須嘗試 docker exec 簽收 {needle}：{queued_log}"
+        );
+    }
+
+    // 下一個 exec 前依序補簽三筆，成功者自待簽清除，且補簽先於該 exec 的 docker exec。
+    let before_replay = queued.docker_log();
+    queued.set_docker_exec_rc("hold 100\n");
+    let (code, stdout, stderr) = queued.run_ctl(&["exec", "status"], None);
+    let combined = format!("{stdout}{stderr}");
+    assert_eq!(code, 0, "待簽補簽成功後 exec 應完成：{combined}");
+    assert!(
+        read_pending(&queued.pending_path()).is_empty(),
+        "三筆補簽成功後 ops.pending 必須清空"
+    );
+    let replay_log = &queued.docker_log()[before_replay.len()..];
+    let mut previous = 0usize;
+    for record in &queued_records {
+        let needle = receipt_needle(&record.op_id, &record.hash);
+        let at = replay_log
+            .find(needle.as_str())
+            .unwrap_or_else(|| panic!("補簽缺少 {needle}：{replay_log}"));
+        assert!(
+            at >= previous,
+            "補簽必須依 ops.jsonl 順序：{needle} at {at}, previous {previous}"
+        );
+        previous = at + needle.len();
+        assert_eq!(
+            replay_log.matches(needle.as_str()).count(),
+            1,
+            "每個待簽只補簽一次：{needle}"
+        );
+    }
+    let status_at = replay_log
+        .find("thala status")
+        .unwrap_or_else(|| panic!("補簽後必須才執行 exec status：{replay_log}"));
+    assert!(
+        status_at >= previous,
+        "三筆補簽必須發生在 exec status 的 docker exec 之前"
+    );
+    assert_eq!(
+        queued.read_ops_records().len(),
+        3,
+        "唯讀 exec status 不得追加 ops 紀錄，簽收也不得自記一筆"
+    );
+
+    // 補簽中途失敗：不得跳過後面的紀錄；拒絕要 FAILED 且不執行原命令。
+    let halted = TestEnv::new();
+    halted.set_docker_exec_rc("hold 1\n");
+    for _ in 0..3 {
+        halted.run_ctl(
+            &[
+                "advance-target",
+                "--branch",
+                "m5-inject",
+                "--commit",
+                "dddddddddddddddddddddddddddddddddddddddd",
+            ],
+            None,
+        );
+    }
+    let halted_records = halted.read_ops_records();
+    assert_eq!(halted_records.len(), 3);
+    let before_halt = halted.docker_log();
+    halted.set_docker_exec_rc("100\n103\n100\n");
+    let (code, stdout, stderr) = halted.run_ctl(&["exec", "status"], None);
+    let combined = format!("{stdout}{stderr}");
+    assert_eq!(code, 4, "中途簽收被拒必須 FAILED：{combined}");
+    assert!(
+        combined.contains("FAILED") && combined.contains("簽收被拒"),
+        "中途拒絕必須印 FAILED：{combined}"
+    );
+    assert!(
+        !replay_contains_status(&halted.docker_log()[before_halt.len()..]),
+        "拒絕後不得繼續執行 exec：{}",
+        &halted.docker_log()[before_halt.len()..]
+    );
+    let halt_log = &halted.docker_log()[before_halt.len()..];
+    assert_eq!(
+        halt_log
+            .matches(receipt_needle(&halted_records[0].op_id, &halted_records[0].hash).as_str())
+            .count(),
+        1,
+        "第一筆必須已補簽"
+    );
+    assert_eq!(
+        halt_log
+            .matches(receipt_needle(&halted_records[1].op_id, &halted_records[1].hash).as_str())
+            .count(),
+        1,
+        "第二筆必須已嘗試且被拒"
+    );
+    assert_eq!(
+        halt_log
+            .matches(receipt_needle(&halted_records[2].op_id, &halted_records[2].hash).as_str())
+            .count(),
+        0,
+        "中途失敗不得先簽後面的紀錄"
+    );
+    assert_pending_matches(&halted.pending_path(), &halted_records[1..]);
+    assert_pending_mode_0600(&halted.pending_path());
+    let leftover = fs::read_to_string(&halted.docker_exec_rc).unwrap_or_default();
+    assert_eq!(
+        leftover.trim(),
+        "100",
+        "未輪到的簽收不得消耗下一個 docker exec 結束碼，實際 {leftover:?}"
+    );
+
+    // 補簽中途容器又失敗：同樣不得跳號；這不是拒絕，原 exec 仍要繼續。
+    let dropped = TestEnv::new();
+    dropped.set_docker_exec_rc("hold 1\n");
+    for _ in 0..3 {
+        dropped.run_ctl(
+            &[
+                "advance-target",
+                "--branch",
+                "m5-inject",
+                "--commit",
+                "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            ],
+            None,
+        );
+    }
+    let dropped_records = dropped.read_ops_records();
+    assert_eq!(dropped_records.len(), 3);
+    let before_drop = dropped.docker_log();
+    dropped.set_docker_exec_rc("100\n1\n100\n");
+    let (code, stdout, stderr) = dropped.run_ctl(&["exec", "status"], None);
+    let combined = format!("{stdout}{stderr}");
+    assert_eq!(
+        code, 0,
+        "容器暫時失敗只保留待簽，不得把 exec 變成簽收拒絕：{combined}"
+    );
+    let drop_log = &dropped.docker_log()[before_drop.len()..];
+    assert_eq!(
+        drop_log
+            .matches(receipt_needle(&dropped_records[0].op_id, &dropped_records[0].hash).as_str())
+            .count(),
+        1
+    );
+    assert_eq!(
+        drop_log
+            .matches(receipt_needle(&dropped_records[1].op_id, &dropped_records[1].hash).as_str())
+            .count(),
+        1
+    );
+    assert_eq!(
+        drop_log
+            .matches(receipt_needle(&dropped_records[2].op_id, &dropped_records[2].hash).as_str())
+            .count(),
+        0,
+        "容器中途失敗不得先簽後面的紀錄：{drop_log}"
+    );
+    assert!(
+        drop_log.contains("thala status"),
+        "非拒絕的補簽失敗後，原 exec 仍要執行：{drop_log}"
+    );
+    let status_at = drop_log.find("thala status").expect("status");
+    let second = receipt_needle(&dropped_records[1].op_id, &dropped_records[1].hash);
+    let second_at = drop_log.find(&second).expect("second receipt");
+    assert!(second_at < status_at, "失敗的補簽仍須發生在原 exec 之前");
+    assert_pending_matches(&dropped.pending_path(), &dropped_records[1..]);
+    assert_pending_mode_0600(&dropped.pending_path());
+}
+
+fn replay_contains_status(log: &str) -> bool {
+    log.contains("thala status")
 }

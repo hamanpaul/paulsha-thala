@@ -64,7 +64,7 @@ pub trait AgentPort {
         &self,
         table: &HarnessCommandTable,
         runner: &dyn CommandRunPort,
-        api_profile: Option<&ApiProfileRecord>,
+        api_profiles: &[ApiProfileRecord],
         credential_home: &Path,
     ) -> DiscoveryRecord;
     fn launch_argv(
@@ -382,7 +382,7 @@ impl AgentPort for HarnessAdapter {
         &self,
         table: &HarnessCommandTable,
         runner: &dyn CommandRunPort,
-        api_profile: Option<&ApiProfileRecord>,
+        api_profiles: &[ApiProfileRecord],
         credential_home: &Path,
     ) -> DiscoveryRecord {
         if table != &self.table {
@@ -392,7 +392,7 @@ impl AgentPort for HarnessAdapter {
             HarnessKind::Codex => codex::discover(table, runner),
             HarnessKind::Claude => claude::discover(table, runner),
             HarnessKind::Agy => agy::discover(table, runner),
-            HarnessKind::Pi => pi::discover(table, runner, api_profile, credential_home),
+            HarnessKind::Pi => pi::discover(table, runner, api_profiles, credential_home),
             // M5 骨架（WP1）：copilot adapter 由 WP11 交付；在此之前回報未探索。
             HarnessKind::Copilot => crate::discovery::empty_discovery(HarnessKind::Copilot),
         }
@@ -473,16 +473,16 @@ impl AgentPort for FakeAgentAdapter {
         &self,
         table: &HarnessCommandTable,
         runner: &dyn CommandRunPort,
-        api_profile: Option<&ApiProfileRecord>,
+        api_profiles: &[ApiProfileRecord],
         credential_home: &Path,
     ) -> DiscoveryRecord {
         if table != &self.0 {
             return crate::discovery::empty_discovery(self.0.harness);
         }
         if table.harness == HarnessKind::Pi {
-            return pi::discover(table, runner, api_profile, credential_home);
+            return pi::discover(table, runner, api_profiles, credential_home);
         }
-        let _ = (api_profile, credential_home);
+        let _ = (api_profiles, credential_home);
         let mut signals = BTreeSet::new();
         let mut version = None;
         let mut cli_present = true;

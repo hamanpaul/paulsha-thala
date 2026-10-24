@@ -1763,3 +1763,68 @@ fn m5_egr14_sampler_attributes_judgment_and_proxy_uids() {
         "混合樣本中 23013 的直連必須被識別為 JudgmentProxyBypass，23014 則歸代理不產生額外 Violation"
     );
 }
+
+// WP8-12：取樣器 tick 接線（2 秒節流、假 /proc 夾具與錯誤不中斷）。
+#[test]
+fn m5_wp8_sampler_tick_throttles_and_survives_errors() {
+    use thala_daemon::trial_sampler::{reset_sampler_state_for_test, sampler_tick_with_dir};
+
+    let connection = egr_store();
+    let mut config = daemon_config(&TestRuntime::new().expect("runtime")).expect("config");
+    config.egress_sampling = true;
+
+    let scratch = Scratch::new("sampler-tick");
+    let proc_dir = scratch.dir("proc-net");
+
+    let tcp_row = proc_row(
+        &hex_v4([10, 89, 0, 2], 40000),
+        &hex_v4([203, 0, 113, 9], 443),
+        "01",
+        24100,
+    );
+    fs::write(proc_dir.join("tcp"), proc_text(&[tcp_row])).expect("write tcp");
+
+    // 重置取樣狀態
+    reset_sampler_state_for_test();
+
+    // 1. t=1000：第一次 tick 應成功取樣
+    sampler_tick_with_dir(&connection, &config, &proc_dir, 1000);
+    let samples = thala_store::facts::load_egress_samples(&connection).expect("load samples");
+    assert_eq!(samples.len(), 1, "第一次 tick 應寫入一筆樣本");
+
+    // 2. t=1001（距上次 1 秒 < 2 秒）：應被節流，跳過取樣
+    sampler_tick_with_dir(&connection, &config, &proc_dir, 1001);
+    let samples = thala_store::facts::load_egress_samples(&connection).expect("load samples");
+    assert_eq!(samples.len(), 1, "距上次 1 秒時應被節流，不應寫入新樣本");
+
+    // 3. t=1002（距上次 2 秒 >= 2 秒）：應再次取樣
+    sampler_tick_with_dir(&connection, &config, &proc_dir, 1002);
+    let samples = thala_store::facts::load_egress_samples(&connection).expect("load samples");
+    assert_eq!(samples.len(), 2, "距上次 2 秒時應再次取樣，總樣本數應為 2");
+
+    // 4. 開關測試：egress_sampling = false 時不取樣
+    config.egress_sampling = false;
+    sampler_tick_with_dir(&connection, &config, &proc_dir, 1005);
+    let samples = thala_store::facts::load_egress_samples(&connection).expect("load samples");
+    assert_eq!(samples.len(), 2, "取樣開關關閉時不得寫入新樣本");
+    config.egress_sampling = true;
+
+    // 5. 錯誤存活：不存在的目錄不應 panic
+    let bad_dir = scratch.root.join("nonexistent-proc");
+    sampler_tick_with_dir(&connection, &config, &bad_dir, 1010);
+
+    // 6. 錯誤存活：不可讀取的檔案（chmod 000）不應 panic，且不阻礙其他檔案
+    let unreadable = proc_dir.join("udp");
+    fs::write(&unreadable, b"corrupted udp").expect("write unreadable udp");
+    fs::set_permissions(&unreadable, Permissions::from_mode(0o000)).expect("chmod 000");
+
+    sampler_tick_with_dir(&connection, &config, &proc_dir, 1015);
+    let samples = thala_store::facts::load_egress_samples(&connection).expect("load samples");
+    assert_eq!(
+        samples.len(),
+        3,
+        "不可讀的 udp 檔被跳過，但 tcp 仍能成功取樣"
+    );
+
+    fs::set_permissions(&unreadable, Permissions::from_mode(0o644)).expect("restore chmod");
+}

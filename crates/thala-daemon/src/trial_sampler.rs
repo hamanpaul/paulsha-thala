@@ -13,6 +13,7 @@ use std::fs;
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use rusqlite::Connection;
 use serde::Serialize;
@@ -113,6 +114,99 @@ pub fn sample_proc_net(
         &leases,
         now_ms,
     )
+}
+
+/// 取樣器主迴圈 tick 的節流狀態。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct SamplerTickState {
+    last_sample_unix: Option<u64>,
+    last_witness_unix: Option<u64>,
+    last_envelope_unix: Option<u64>,
+}
+
+static SAMPLER_STATE: OnceLock<Mutex<SamplerTickState>> = OnceLock::new();
+
+/// 重置取樣器 tick 狀態（供測試注入）。
+#[cfg(feature = "test-support")]
+pub fn reset_sampler_state_for_test() {
+    let state = SAMPLER_STATE.get_or_init(|| Mutex::new(SamplerTickState::default()));
+    if let Ok(mut lock) = state.lock() {
+        *lock = SamplerTickState::default();
+    }
+}
+
+/// 讀取指定 proc net 目錄下（tcp, tcp6, udp, udp6）並寫入樣本（§9.3 第 3 點）。
+/// 若某協定檔案不存在則跳過；檔案讀取失敗時記錄警告；最後將全部有效列寫入 store。
+pub fn sample_proc_net_dir(
+    connection: &Connection,
+    enabled: bool,
+    proc_net_dir: &Path,
+    now_ms: u64,
+) -> Result<usize, StoreError> {
+    if !enabled {
+        return Ok(0);
+    }
+    let leases = thala_store::facts::load_uid_leases(connection, false)?;
+    let mut all_rows = Vec::new();
+    for proto in ["tcp", "tcp6", "udp", "udp6"] {
+        let file = proc_net_dir.join(proto);
+        match fs::read_to_string(&file) {
+            Ok(text) => {
+                all_rows.extend(parse_proc_net(proto, &text));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                // 部分協定可能不存在（例如無 IPv6），允許跳過
+            }
+            Err(error) => {
+                eprintln!("讀取 /proc/net 檔案失敗（{}）：{error}", file.display());
+            }
+        }
+    }
+    sample_once(connection, enabled, &all_rows, &leases, now_ms)
+}
+
+/// 取樣器 tick 實作：以指定 proc 目錄與時鐘執行 2 秒節流取樣（§13.4 取樣器掛點）。
+pub fn sampler_tick_with_dir(
+    connection: &Connection,
+    config: &DaemonConfig,
+    proc_net_dir: &Path,
+    now_unix: u64,
+) {
+    let state = SAMPLER_STATE.get_or_init(|| Mutex::new(SamplerTickState::default()));
+    let mut guard = match state.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+
+    // (1) egress 取樣：egress_sampling=true 時以上次時間節流，距上次 ≥ 2 秒才讀 /proc/net 並 sample_once
+    if config.egress_sampling {
+        let due = match guard.last_sample_unix {
+            None => true,
+            Some(last) => now_unix.saturating_sub(last) >= 2,
+        };
+        if due {
+            guard.last_sample_unix = Some(now_unix);
+            let now_ms = now_unix.saturating_mul(1000);
+            if let Err(error) = sample_proc_net_dir(connection, true, proc_net_dir, now_ms) {
+                eprintln!("Egress sampler failed: {error}");
+            }
+        }
+    }
+
+    // (2) witness scan：距上次 ≥ 60 秒呼叫 witness_scan_once（若函式存在；WP5 未合併故保留擴充點）
+    // (3) envelope tick：距上次 ≥ 300 秒呼叫 envelope_observe_tick（若函式存在；其內部另有 300 秒節流，這裡只負責呼叫；WP4 未合併故保留擴充點）
+}
+
+/// §13.4「取樣器」：daemon 主迴圈單行呼叫（WP8 實作）。
+pub fn sampler_tick(connection: &Connection, config: &DaemonConfig, now_unix: u64) {
+    #[cfg(target_os = "linux")]
+    {
+        sampler_tick_with_dir(connection, config, Path::new("/proc/net"), now_unix);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (connection, config, now_unix);
+    }
 }
 
 /// launch 時把 `egress_allowlist[harness]` 的主機名解析成 IP 集合並寫入紀錄（§9.3 第 2 點）。

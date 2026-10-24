@@ -14,6 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest as _, Sha256};
+use thala_daemon::cli_m5::doctor_compact;
 use thala_daemon::cli_m5::ops::{audit_ops_file, audit_ops_log, receipt_verdicts};
 use thala_daemon::cli_m5::witness::witness_scan_once;
 use thala_domain::agent::HarnessKind;
@@ -22,7 +23,8 @@ use thala_domain::digest::Digest;
 use thala_domain::ids::BuildId;
 use thala_domain::ids::{CandidateId, ClaimId, DecisionId, NonEmptyString, Seq, WorkDiffId};
 use thala_domain::intervention::{
-    candidate_intervention_kinds, classify_operator_action, OperatorActionClassKind,
+    candidate_intervention_kinds, classify_operator_action, rollup_range_eligible,
+    MutationAuditKind, MutationAuditRecord, MutationOpKind, OperatorActionClassKind,
 };
 use thala_domain::intervention::{
     counted_intervention_kinds, violates_direct_rescue, InterventionActionKind, InterventionKind,
@@ -3078,4 +3080,239 @@ fn m5_ops1_chain_receipt_detects_rewrite_before_receipt() {
         }],
         "第 3 行消失應判定 OpsReceiptMismatch"
     );
+}
+
+/// F-MUT9：m5_mut9_rollup_only_balanced_ranges_without_active_freeze
+/// r3（finding 5）：
+/// 1. active 凍結期間 doctor compact-audit → REFUSED、直接 INSERT rollup → 觸發器拒；
+/// 2. supersede 後：含未成對列、含最大 audit_id、筆數不符、重疊的範圍 → 拒（觸發器與純函式皆拒）；
+/// 3. 合格範圍 → 接受、明細刪除、mutation_audit_findings 與沖銷殘差不變；
+/// 4. 範圍外列、rollup 本身 → 不可刪改（反例：可刪未成對證據）。
+#[test]
+fn m5_mut9_rollup_only_balanced_ranges_without_active_freeze() {
+    let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
+    let config = common::cli::config(&runtime).expect("build injected CLI config");
+    // 1. 初始化並建立成對資料
+    seed_claim(&runtime, &config, "claim-mut9");
+
+    // 2. 安裝 active 凍結
+    install_frozen_command_map(&config);
+
+    // active 凍結期間 doctor compact-audit → REFUSED (退出碼 3)
+    let err = doctor_compact::execute_compact_audit(&config, 0).unwrap_err();
+    assert!(
+        err.contains("REFUSED"),
+        "active 凍結期間必須 REFUSED：{err}"
+    );
+
+    // 直接 INSERT rollup → 觸發器拒 (mutation_audit_rollups_balanced_only)
+    let direct = direct_connection(&config);
+    assert!(
+        direct
+            .execute(
+                "INSERT INTO mutation_audit_rollups(first_audit_id, last_audit_id, row_count, per_table_json, rows_digest, recorded_unix, recorded_seq)
+                 VALUES (1, 2, 2, '{}', ?1, 1, 1)",
+                ["0".repeat(64)],
+            )
+            .is_err(),
+        "active 凍結期間直連 INSERT rollup 必須被觸發器拒絕"
+    );
+
+    // 3. 凍結 supersede
+    let store = thala_store::connection::open_path(common::cli::state_db(&config))
+        .expect("open store read-write");
+    thala_store::write::supersede_measurement_freeze(&store, "trial finished for test")
+        .expect("supersede freeze");
+
+    // 4. 構造資料：[成對列 1..=paired_end] + [未成對列 unpaired_id] + [成對列 latest_id]
+    store
+        .execute(
+            "UPDATE claims SET issue_ref = 'paired-end' WHERE claim_id = 'claim-mut9'",
+            [],
+        )
+        .expect("store update claims");
+    let paired_end = count_on(&store, "SELECT max(audit_id) FROM mutation_audit");
+    assert!(paired_end >= 2, "預期已有成對列");
+
+    // 直連 UPDATE 一列 claims 造成未成對列
+    direct
+        .execute(
+            "UPDATE claims SET issue_ref = 'unpaired-m9' WHERE claim_id = 'claim-mut9'",
+            [],
+        )
+        .expect("direct update claims");
+    let unpaired_id = count_on(&store, "SELECT max(audit_id) FROM mutation_audit");
+    assert_eq!(unpaired_id, paired_end + 1);
+
+    // store 連線再寫一列成對列（使得未成對列後面還有更新的列）
+    store
+        .execute(
+            "UPDATE claims SET issue_ref = 'paired-again' WHERE claim_id = 'claim-mut9'",
+            [],
+        )
+        .expect("store update claims");
+    let latest_id = count_on(&store, "SELECT max(audit_id) FROM mutation_audit");
+    assert!(latest_id > unpaired_id);
+
+    // 記錄目前的 verdict 與殘差
+    let verdicts_before = witness_scan_once(&store, now_unix()).expect("witness scan");
+    let unattested_before = unattested_cells(&verdicts_before);
+    assert_eq!(unattested_before.len(), 1, "應恰好一筆未成對");
+
+    // 5. supersede 後不合格範圍驗證：
+    // (a) 含未成對列 → 觸發器拒
+    assert!(
+        direct
+            .execute(
+                "INSERT INTO mutation_audit_rollups(first_audit_id, last_audit_id, row_count, per_table_json, rows_digest, recorded_unix, recorded_seq)
+                 VALUES (1, ?1, ?1, '{}', ?2, 1, 100)",
+                params![unpaired_id, "0".repeat(64)],
+            )
+            .is_err(),
+        "含未成對列的 rollup 必須被觸發器拒絕"
+    );
+
+    // (b) 含最大 audit_id → 觸發器拒
+    assert!(
+        direct
+            .execute(
+                "INSERT INTO mutation_audit_rollups(first_audit_id, last_audit_id, row_count, per_table_json, rows_digest, recorded_unix, recorded_seq)
+                 VALUES (1, ?1, ?1, '{}', ?2, 1, 101)",
+                params![latest_id, "0".repeat(64)],
+            )
+            .is_err(),
+        "含最大 audit_id 的 rollup 必須被觸發器拒絕"
+    );
+
+    // (c) 筆數不符 → 觸發器拒
+    assert!(
+        direct
+            .execute(
+                "INSERT INTO mutation_audit_rollups(first_audit_id, last_audit_id, row_count, per_table_json, rows_digest, recorded_unix, recorded_seq)
+                 VALUES (1, ?1, 99999, '{}', ?2, 1, 102)",
+                params![paired_end, "0".repeat(64)],
+            )
+            .is_err(),
+        "筆數不符的 rollup 必須被觸發器拒絕"
+    );
+
+    // (d) 純函式 rollup_range_eligible 驗證
+    let dummy_paired_rows = vec![
+        MutationAuditRecord {
+            audit_id: 1,
+            table: "claims".into(),
+            row_id: 1,
+            op: MutationOpKind::Update,
+            kind: MutationAuditKind::Attested,
+            facts_seq_hint: None,
+        },
+        MutationAuditRecord {
+            audit_id: 2,
+            table: "claims".into(),
+            row_id: 1,
+            op: MutationOpKind::Update,
+            kind: MutationAuditKind::Observed,
+            facts_seq_hint: None,
+        },
+        MutationAuditRecord {
+            audit_id: 3,
+            table: "claims".into(),
+            row_id: 2,
+            op: MutationOpKind::Update,
+            kind: MutationAuditKind::Observed,
+            facts_seq_hint: None,
+        },
+    ];
+    assert!(
+        !rollup_range_eligible(&dummy_paired_rows, 1, 3, 10, false),
+        "含未成對列應不合格"
+    );
+    assert!(
+        !rollup_range_eligible(&dummy_paired_rows, 1, 2, 2, false),
+        "last >= max 應不合格"
+    );
+    assert!(
+        !rollup_range_eligible(&dummy_paired_rows, 1, 2, 10, true),
+        "freeze_active 應不合格"
+    );
+    assert!(
+        rollup_range_eligible(&dummy_paired_rows, 1, 2, 10, false),
+        "成對範圍應合格"
+    );
+
+    // 6. 合格範圍執行 compact-audit
+    let output = doctor_compact::execute_compact_audit(&config, 0).expect("compact-audit 執行成功");
+    assert!(
+        output.contains(&format!("{paired_end}")),
+        "輸出應包含彙總終點 {paired_end}：{output}"
+    );
+
+    // 7. 明細刪除驗證：已彙總範圍明細刪除，未成對列保留
+    assert_eq!(
+        count_on(
+            &store,
+            &format!("SELECT count(*) FROM mutation_audit WHERE audit_id <= {paired_end}")
+        ),
+        0,
+        "合格範圍內已彙總的明細列必須被刪除"
+    );
+    assert_eq!(
+        count_on(
+            &store,
+            &format!("SELECT count(*) FROM mutation_audit WHERE audit_id = {unpaired_id}")
+        ),
+        1,
+        "未成對列永不刪除"
+    );
+
+    // 8. mutation_audit 判定與沖銷殘差不變
+    let verdicts_after = witness_scan_once(&store, now_unix()).expect("witness scan");
+    let unattested_after = unattested_cells(&verdicts_after);
+    assert_eq!(
+        unattested_before, unattested_after,
+        "未成對列判定殘差在壓縮後必須不變"
+    );
+
+    // 9. 範圍外列與 rollup 本身不可刪改
+    // (a) 不可刪除 rollup
+    assert!(
+        direct
+            .execute("DELETE FROM mutation_audit_rollups", [])
+            .is_err(),
+        "mutation_audit_rollups 必須不可 DELETE"
+    );
+    // (b) 不可 UPDATE rollup
+    assert!(
+        direct
+            .execute("UPDATE mutation_audit_rollups SET row_count = 0", [])
+            .is_err(),
+        "mutation_audit_rollups 必須不可 UPDATE"
+    );
+    // (c) 不可刪除未成對列（未彙總列守衛）
+    assert!(
+        direct
+            .execute(
+                &format!("DELETE FROM mutation_audit WHERE audit_id = {unpaired_id}"),
+                [],
+            )
+            .is_err(),
+        "未彙總的 mutation_audit 列必須不可被直接刪除"
+    );
+
+    // (d) 重疊範圍驗證：再次 INSERT 重疊範圍被拒
+    assert!(
+        direct
+            .execute(
+                "INSERT INTO mutation_audit_rollups(first_audit_id, last_audit_id, row_count, per_table_json, rows_digest, recorded_unix, recorded_seq)
+                 VALUES (1, ?1, ?1, '{}', ?2, 1, 200)",
+                params![paired_end, "0".repeat(64)],
+            )
+            .is_err(),
+        "與既有 rollup 重疊的範圍必須被拒絕"
+    );
+
+    // (e) 再次執行 compact-audit：無合格範圍輸出 none
+    let output_none =
+        doctor_compact::execute_compact_audit(&config, 0).expect("再次 compact-audit");
+    assert_eq!(output_none, "none", "無合格範圍時必須輸出 none");
 }

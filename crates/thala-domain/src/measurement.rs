@@ -1051,18 +1051,70 @@ pub fn effective_concurrency_limit(
     (global, per_subscription, per_provider)
 }
 
-/// 由 agent＋model 與 pi profiles 推 provider。
-pub fn provider_of(model: &AgentModel, profiles: &[ApiProfileRecord]) -> Option<ProviderKind> {
+/// Verified provider classification. Legacy classified values keep their provider string;
+/// a legal profile without a provider category serializes as null.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ProviderClassKind {
+    Classified(ProviderKind),
+    Unclassified,
+}
+
+impl ProviderClassKind {
+    /// Shared resolution for domain scheduling, store dispatch and Core counting.
+    /// Only pi requires a verified profile entry; other harnesses retain M4 behavior.
+    pub fn for_model(model: &AgentModel, providers: &BTreeMap<AgentModel, Self>) -> Option<Self> {
+        providers
+            .get(model)
+            .copied()
+            .or_else(|| provider_of(model, &[]))
+            .or_else(|| (model.harness != "pi").then_some(Self::Unclassified))
+    }
+
+    pub fn provider(self) -> Option<ProviderKind> {
+        match self {
+            Self::Classified(provider) => Some(provider),
+            Self::Unclassified => None,
+        }
+    }
+}
+
+/// 由 agent＋model 與唯一合法 pi profile 推分類；None 表示 profile 缺失、重複或不合法。
+pub fn provider_of(model: &AgentModel, profiles: &[ApiProfileRecord]) -> Option<ProviderClassKind> {
+    use ProviderClassKind::{Classified, Unclassified};
     match model.harness.as_str() {
-        "claude" => Some(ProviderKind::Anthropic),
-        "codex" => Some(ProviderKind::OpenAi),
-        "copilot" => Some(ProviderKind::Copilot),
-        "pi" => match api_profile_for_model(profiles, &model.model)?.endpoint {
-            ApiEndpointKind::Anthropic => Some(ProviderKind::Anthropic),
-            ApiEndpointKind::GoogleVertex => Some(ProviderKind::GoogleVertex),
-            ApiEndpointKind::AzureOpenAi => Some(ProviderKind::OpenAi),
-            ApiEndpointKind::LiteLlm => None,
-        },
+        "claude" => Some(Classified(ProviderKind::Anthropic)),
+        "codex" => Some(Classified(ProviderKind::OpenAi)),
+        "copilot" => Some(Classified(ProviderKind::Copilot)),
+        "pi" => {
+            let profile = api_profile_for_model(profiles, &model.model)?;
+            if crate::agent::api_profile_login_state(profile, true)
+                != crate::agent::LoginState::LoggedIn
+                || profiles
+                    .iter()
+                    .filter(|other| other.profile == profile.profile)
+                    .count()
+                    != 1
+                || profile
+                    .models
+                    .iter()
+                    .filter(|candidate| *candidate == &model.model)
+                    .count()
+                    != 1
+                || profile.provider_env.iter().any(|(key, value)| {
+                    !crate::agent::provider_env_allowed(profile.endpoint).contains(&key.as_str())
+                        || value.contains(['\r', '\n'])
+                })
+            {
+                return None;
+            }
+            Some(match profile.endpoint {
+                ApiEndpointKind::Anthropic => Classified(ProviderKind::Anthropic),
+                ApiEndpointKind::GoogleVertex => Classified(ProviderKind::GoogleVertex),
+                ApiEndpointKind::AzureOpenAi => Classified(ProviderKind::OpenAi),
+                ApiEndpointKind::LiteLlm => Unclassified,
+            })
+        }
         _ => None,
     }
 }
@@ -1079,9 +1131,6 @@ pub fn dispatch_capacity_within(
     per_provider: Option<u32>,
     worktree_capacity: u32,
 ) -> bool {
-    // SlotUsage 沒有 per-provider 用量欄（規格缺漏，已回報）；per_provider 的計數與延後由 WP7 以
-    // ResourceFacts.running_jobs_per_provider 在 next_step 資源段實作，本函式不判定 provider 維度。
-    let _ = (provider, per_provider);
     if usage
         .pending_ready_global
         .saturating_add(usage.launched_global)
@@ -1089,6 +1138,23 @@ pub fn dispatch_capacity_within(
         > global
     {
         return false;
+    }
+    if let (Some(provider), Some(limit)) = (provider, per_provider) {
+        let used = usage
+            .pending_ready_per_provider
+            .get(&provider)
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(
+                usage
+                    .launched_per_provider
+                    .get(&provider)
+                    .copied()
+                    .unwrap_or(0),
+            );
+        if used.saturating_add(1) > limit {
+            return false;
+        }
     }
     if let (Some(harness), Some(limit)) = (harness, per_subscription) {
         let used = usage
@@ -1128,10 +1194,18 @@ pub fn launch_capacity_within(
     per_provider: Option<u32>,
     worktree_capacity: u32,
 ) -> bool {
-    // per_provider 同 dispatch_capacity_within：SlotUsage 無 provider 用量，由 WP7 接線。
-    let _ = (provider, per_provider);
     if usage.launched_global.saturating_add(1) > global {
         return false;
+    }
+    if let (Some(provider), Some(limit)) = (provider, per_provider) {
+        let launched = usage
+            .launched_per_provider
+            .get(&provider)
+            .copied()
+            .unwrap_or(0);
+        if launched.saturating_add(1) > limit {
+            return false;
+        }
     }
     if job.agent_model != AgentModel::local_gate() {
         if let Some(limit) = per_subscription {
@@ -1903,6 +1977,7 @@ pub(crate) mod tests {
             launched_per_subscription: BTreeMap::new(),
             live_worktrees: 0,
             reserved_worktrees: 0,
+            ..Default::default()
         };
         assert!(dispatch_capacity_within(
             &usage,
@@ -1960,6 +2035,7 @@ pub(crate) mod tests {
                                 )]),
                                 live_worktrees: worktrees,
                                 reserved_worktrees: pending,
+                                ..Default::default()
                             };
                             let (g, s, p) = effective_concurrency_limit(
                                 &[&authorization],
@@ -2008,6 +2084,36 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn s12a_profile_classification_rejects_invalid_and_duplicate_profiles() {
+        let model = AgentModel {
+            harness: "pi".into(),
+            model: "lite-model".into(),
+        };
+        let valid = profile("lite", ApiEndpointKind::LiteLlm, &["lite-model"]);
+        assert!(
+            provider_of(&model, std::slice::from_ref(&valid)).is_some(),
+            "合法 LiteLLM 必須與缺失 profile 可區別"
+        );
+        assert_eq!(provider_of(&model, &[]), None);
+        assert_eq!(provider_of(&model, &[valid.clone(), valid.clone()]), None);
+        for broken in 0..5 {
+            let mut invalid = valid.clone();
+            match broken {
+                0 => invalid.profile.clear(),
+                1 => invalid.base_url.clear(),
+                2 => invalid.key_file.clear(),
+                3 => invalid.reserve_units_per_job = Units(0),
+                _ => invalid.budget_version = 0,
+            }
+            assert_eq!(
+                provider_of(&model, &[invalid]),
+                None,
+                "invalid field {broken}"
+            );
+        }
+    }
+
+    #[test]
     fn s12a_per_provider_limit_counts_pi_profiles_separately() {
         // 半邊（WP1）：上限值由設定的 per_provider 取得；用量計數與延後由 WP7（ResourceFacts.running_jobs_per_provider）接上。
         let loose = auth(5, 5);
@@ -2045,11 +2151,11 @@ pub(crate) mod tests {
         };
         assert_eq!(
             provider_of(&pi("gemini-4-argon"), &profiles),
-            Some(ProviderKind::GoogleVertex)
+            Some(ProviderClassKind::Classified(ProviderKind::GoogleVertex))
         );
         assert_eq!(
             provider_of(&pi("claude-haiku-5-5"), &profiles),
-            Some(ProviderKind::Anthropic)
+            Some(ProviderClassKind::Classified(ProviderKind::Anthropic))
         );
         assert_eq!(provider_of(&pi("unknown"), &profiles), None);
         let other = |harness: &str| AgentModel {
@@ -2058,17 +2164,94 @@ pub(crate) mod tests {
         };
         assert_eq!(
             provider_of(&other("claude"), &profiles),
-            Some(ProviderKind::Anthropic)
+            Some(ProviderClassKind::Classified(ProviderKind::Anthropic))
         );
         assert_eq!(
             provider_of(&other("codex"), &profiles),
-            Some(ProviderKind::OpenAi)
+            Some(ProviderClassKind::Classified(ProviderKind::OpenAi))
         );
         assert_eq!(
             provider_of(&other("copilot"), &profiles),
-            Some(ProviderKind::Copilot)
+            Some(ProviderClassKind::Classified(ProviderKind::Copilot))
         );
         assert_eq!(provider_of(&AgentModel::local_gate(), &profiles), None);
+
+        // WP7-1a 半邊（F-LIM6 domain）：per_provider 用量以 provider 為鍵；派工計 pending_ready＋launched、
+        // 發射計 launched（與 per_subscription 同形）；達上限即拒；其他 provider 不受影響。
+        let facts = crate::facts::tests::test_claim_facts();
+        let job = facts.jobs[0].clone();
+        let vertex_limit = effective_concurrency_limit(
+            &[&loose],
+            Some(&limits()),
+            None,
+            Some(ProviderKind::GoogleVertex),
+        )
+        .2;
+        let vertex_one_pending_one_launched = SlotUsage {
+            pending_ready_per_provider: BTreeMap::from([(ProviderKind::GoogleVertex, 1)]),
+            launched_per_provider: BTreeMap::from([(ProviderKind::GoogleVertex, 1)]),
+            ..SlotUsage::default()
+        };
+        assert!(!dispatch_capacity_within(
+            &vertex_one_pending_one_launched,
+            Some("pi"),
+            Some(ProviderKind::GoogleVertex),
+            false,
+            9,
+            None,
+            vertex_limit,
+            9
+        ));
+        assert!(dispatch_capacity_within(
+            &vertex_one_pending_one_launched,
+            Some("pi"),
+            Some(ProviderKind::Anthropic),
+            false,
+            9,
+            None,
+            Some(3),
+            9
+        ));
+        let vertex_one_pending = SlotUsage {
+            pending_ready_per_provider: BTreeMap::from([(ProviderKind::GoogleVertex, 1)]),
+            ..SlotUsage::default()
+        };
+        assert!(dispatch_capacity_within(
+            &vertex_one_pending,
+            Some("pi"),
+            Some(ProviderKind::GoogleVertex),
+            false,
+            9,
+            None,
+            vertex_limit,
+            9
+        ));
+        let vertex_two_launched = SlotUsage {
+            launched_per_provider: BTreeMap::from([(ProviderKind::GoogleVertex, 2)]),
+            ..SlotUsage::default()
+        };
+        assert!(!launch_capacity_within(
+            &vertex_two_launched,
+            &job,
+            Some(ProviderKind::GoogleVertex),
+            false,
+            false,
+            9,
+            None,
+            vertex_limit,
+            9
+        ));
+        assert!(launch_capacity_within(
+            &vertex_two_launched,
+            &job,
+            Some(ProviderKind::Anthropic),
+            false,
+            false,
+            9,
+            None,
+            Some(3),
+            9
+        ));
     }
 
     fn profile(name: &str, endpoint: ApiEndpointKind, models: &[&str]) -> ApiProfileRecord {
@@ -2100,6 +2283,7 @@ pub(crate) mod tests {
             launched_per_subscription: BTreeMap::new(),
             live_worktrees: 0,
             reserved_worktrees: 0,
+            ..Default::default()
         };
         assert!(!dispatch_capacity_within(
             &usage, None, None, false, with_a, None, None, 9

@@ -1782,6 +1782,17 @@ fn render_status_text(status: &StatusView) -> String {
             lines.push(format!("  {line}"));
         }
     }
+    for (repo, claims) in &status.runtime.active_claims_per_repo {
+        let jobs = status
+            .runtime
+            .active_jobs_per_repo
+            .get(repo)
+            .copied()
+            .unwrap_or(0);
+        lines.push(format!(
+            "repo {repo}：並行 claim {claims} 個，job {jobs} 個"
+        ));
+    }
     for agent in &status.runtime.agents {
         let freshness = agent
             .observed_unix

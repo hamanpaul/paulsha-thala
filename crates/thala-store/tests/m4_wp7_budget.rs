@@ -239,8 +239,16 @@ fn s12_settle_overrun_never_fails_harvest() {
     let mut record = pi_record(&facts, &claim_budget, "pi-overrun-harvest");
     claim_units(&mut record, 1);
     assert_eq!(
-        dispatch_job_with_api_budget(&connection, &record, 8, 10, Some("p"), Some(Units(100)))
-            .unwrap(),
+        dispatch_job_with_api_budget(
+            &connection,
+            &record,
+            8,
+            10,
+            Some("p"),
+            Some(Units(100)),
+            &common::m3::pi_provider_mapping(&record.job.agent_model)
+        )
+        .unwrap(),
         DispatchOutcome::Dispatched
     );
     let harvest = launched_harvest(
@@ -287,8 +295,16 @@ fn s12_settle_overrun_never_fails_harvest() {
     let mut next = pi_record(&facts, &claim_budget, "pi-overrun-blocked");
     claim_units(&mut next, 1);
     assert_eq!(
-        dispatch_job_with_api_budget(&connection, &next, 8, 21, Some("p"), Some(Units(100)))
-            .unwrap(),
+        dispatch_job_with_api_budget(
+            &connection,
+            &next,
+            8,
+            21,
+            Some("p"),
+            Some(Units(100)),
+            &common::m3::pi_provider_mapping(&next.job.agent_model)
+        )
+        .unwrap(),
         DispatchOutcome::BudgetExhausted
     );
 }
@@ -299,7 +315,16 @@ fn s17_2_pi_overrun_reduces_remaining_and_blocks_next() {
     insert_budget(&connection, &api_budget("p", 1, 200)).unwrap();
     let mut record = pi_record(&facts, &claim_budget, "pi-remaining-below-next");
     claim_units(&mut record, 1);
-    dispatch_job_with_api_budget(&connection, &record, 8, 10, Some("p"), Some(Units(100))).unwrap();
+    dispatch_job_with_api_budget(
+        &connection,
+        &record,
+        8,
+        10,
+        Some("p"),
+        Some(Units(100)),
+        &common::m3::pi_provider_mapping(&record.job.agent_model),
+    )
+    .unwrap();
     let harvest = launched_harvest(
         &connection,
         &record,
@@ -318,8 +343,16 @@ fn s17_2_pi_overrun_reduces_remaining_and_blocks_next() {
     let mut next = pi_record(&facts, &claim_budget, "pi-next-blocked");
     claim_units(&mut next, 1);
     assert_eq!(
-        dispatch_job_with_api_budget(&connection, &next, 8, 21, Some("p"), Some(Units(100)))
-            .unwrap(),
+        dispatch_job_with_api_budget(
+            &connection,
+            &next,
+            8,
+            21,
+            Some("p"),
+            Some(Units(100)),
+            &common::m3::pi_provider_mapping(&next.job.agent_model)
+        )
+        .unwrap(),
         DispatchOutcome::BudgetExhausted
     );
 }
@@ -330,7 +363,16 @@ fn s12_unobservable_usage_settles_full_reservation() {
     insert_budget(&connection, &api_budget("p", 1, 200)).unwrap();
     let mut record = pi_record(&facts, &claim_budget, "pi-unobservable");
     claim_units(&mut record, 1);
-    dispatch_job_with_api_budget(&connection, &record, 8, 10, Some("p"), Some(Units(100))).unwrap();
+    dispatch_job_with_api_budget(
+        &connection,
+        &record,
+        8,
+        10,
+        Some("p"),
+        Some(Units(100)),
+        &common::m3::pi_provider_mapping(&record.job.agent_model),
+    )
+    .unwrap();
     let harvest = launched_harvest(
         &connection,
         &record,
@@ -389,8 +431,16 @@ fn s12_api_budget_created_from_config_versioned() {
         let mut record = pi_record(&facts, &claim_budget, &format!("pi-versioned-{index}"));
         claim_units(&mut record, 1);
         assert_eq!(
-            dispatch_job_with_api_budget(&connection, &record, 32, 10, Some("p"), Some(Units(100)))
-                .unwrap(),
+            dispatch_job_with_api_budget(
+                &connection,
+                &record,
+                32,
+                10,
+                Some("p"),
+                Some(Units(100)),
+                &common::m3::pi_provider_mapping(&record.job.agent_model)
+            )
+            .unwrap(),
             DispatchOutcome::Dispatched,
             "第 {index} 筆必須在任何 harvest 之前預留成功"
         );
@@ -484,8 +534,16 @@ fn s12_api_budget_created_from_config_versioned() {
     let mut next = pi_record(&facts, &claim_budget, "pi-versioned-after-1100");
     claim_units(&mut next, 1);
     assert_eq!(
-        dispatch_job_with_api_budget(&connection, &next, 32, 40, Some("p"), Some(Units(100)))
-            .unwrap(),
+        dispatch_job_with_api_budget(
+            &connection,
+            &next,
+            32,
+            40,
+            Some("p"),
+            Some(Units(100)),
+            &common::m3::pi_provider_mapping(&next.job.agent_model)
+        )
+        .unwrap(),
         DispatchOutcome::BudgetExhausted
     );
 }

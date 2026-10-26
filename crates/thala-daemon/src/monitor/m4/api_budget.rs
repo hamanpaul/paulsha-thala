@@ -470,6 +470,12 @@ mod tests {
         )
         .unwrap();
         current.resources.workspace_capacity = 8;
+        current.resources.provider_of_model.insert(
+            pi.clone(),
+            thala_domain::measurement::ProviderClassKind::Classified(
+                thala_domain::trial::ProviderKind::Anthropic,
+            ),
+        );
         let git = thala_testkit::builders::facts_git_for_test(&current);
         let thala_domain::next_step::Derivation::Continue(step) =
             thala_domain::next_step::derive_next_step(

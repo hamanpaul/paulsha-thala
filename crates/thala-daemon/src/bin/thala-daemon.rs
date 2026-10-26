@@ -431,6 +431,9 @@ fn run_daemon() -> io::Result<()> {
         &config,
         unix_now(),
     ));
+    if let Some(entry) = config.concurrency_limits_doctor_entry() {
+        startup_doctor_entries.push(entry);
+    }
     write_daemon_doctor(
         &config.paths.state_dir,
         &startup_doctor_entries,
@@ -687,6 +690,9 @@ fn run_daemon() -> io::Result<()> {
                 &config,
                 unix_now(),
             ));
+            if let Some(entry) = config.concurrency_limits_doctor_entry() {
+                doctor_entries.push(entry);
+            }
             write_daemon_doctor(
                 &config.paths.state_dir,
                 &doctor_entries,

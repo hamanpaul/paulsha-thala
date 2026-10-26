@@ -6064,8 +6064,48 @@ fn evidence_dispositions(facts: &ClaimFacts, evidence: &Evidence) -> Vec<Finding
 /// §13.4「子 claim 推導段」：`AcceptanceProducer::ChildClaim` 分支（WP16 實作）。
 fn m5_child_claim_producers_hook() {}
 
-/// §13.4「tier 過濾」：模型獨立性判定之前（WP12 實作）。
-fn m5_tier_filter_hook() {}
+/// §13.4「tier 過濾」：reviewer stage 在獨立性判定之前排除不合格 tier（WP12）。
+///
+/// `Disabled` 維持 M4。reviewer 且輸出含 `Review` 時，builder 取受審 candidate 的 origin job；
+/// 找不到 candidate 或 builder job 則 fail-closed（等同 `TierUnknown`，不推定同級）。
+/// 其他 persona 與非 Review 輸出先放行；builder headroom 由後續工作包處理。
+fn m5_tier_filter_hook(
+    facts: &ClaimFacts,
+    source: Option<&CandidateId>,
+    stage: &Stage,
+    model: &AgentModel,
+) -> bool {
+    if facts.resources.reviewer_tier_rule == crate::capability::ReviewerTierRuleKind::Disabled {
+        return true;
+    }
+    if stage.persona != Persona::Reviewer || !stage.outputs.contains(&StageOutput::Review) {
+        return true;
+    }
+    let Some(source) = source else {
+        return false;
+    };
+    let Some(candidate) = facts
+        .candidates
+        .iter()
+        .find(|candidate| &candidate.id == source)
+    else {
+        return false;
+    };
+    let Some(builder) = candidate_builder_job(candidate, &facts.candidates)
+        .and_then(|job_ref| facts.jobs.iter().find(|job| &job.r#ref == job_ref))
+    else {
+        return false;
+    };
+    matches!(
+        crate::capability::reviewer_tier_verdict(
+            facts.resources.reviewer_tier_rule,
+            facts.resources.capability_tiers.as_ref(),
+            &builder.agent_model,
+            model,
+        ),
+        crate::capability::ReviewerTierVerdict::Satisfied { .. }
+    )
+}
 
 /// §13.4「實際上限」：資源段（WP7 實作）。§8.2：實際上限＝min（設定，所有 active claim 授權最小值），
 /// 逐維計算。`ResourceFacts.concurrency_limits` 由 daemon 以設定與其他 active claim 授權的最小值收斂好，
@@ -6645,7 +6685,6 @@ fn model_independent(
     stage: &Stage,
     model: &AgentModel,
 ) -> bool {
-    m5_tier_filter_hook();
     model_independent_for_stage(facts, reconciled.current_source.as_ref(), stage, model)
 }
 
@@ -6655,6 +6694,10 @@ fn model_independent_for_stage(
     stage: &Stage,
     model: &AgentModel,
 ) -> bool {
+    // pi API fallback 與 next_available_model 直接呼叫本函式、不經 model_independent。
+    if !m5_tier_filter_hook(facts, source, stage, model) {
+        return false;
+    }
     if !model_independent_for_facts(facts, source, stage.persona, model) {
         return false;
     }

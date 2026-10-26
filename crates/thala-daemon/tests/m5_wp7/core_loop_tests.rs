@@ -1664,6 +1664,224 @@ fn p4_reviewer_sees_only_conflict_resolution_diff() {
             &flow.conflicted.conflict.as_ref().unwrap().hunks
         ) == thala_domain::ship_candidate::ResolutionSurface::WithinHunks
     );
+    // F-P4-2（半邊：待 WP13 接線 reviewer 輸入）：省略 resolution diff 或改送完整 diff 都必須紅。
+    // Observe bytes read by the fake reviewer through production launch and wrapper, rather
+    // than treating the independently computed patch above as the reviewer's actual input.
+    #[cfg(all(unix, feature = "test-support"))]
+    {
+        let input = reviewer_launch::capture_input(&flow, &reviewer);
+        assert!(
+            input.contains("from-a-and-b"),
+            "reviewer 未收到衝突修正：{input}"
+        );
+        assert!(
+            !input.contains("p4-b-only.txt"),
+            "reviewer 收到既有修改：{input}"
+        );
+        assert!(
+            !input.contains("only in b"),
+            "reviewer 收到既有修改內容：{input}"
+        );
+    }
+}
+
+#[cfg(all(unix, feature = "test-support"))]
+mod reviewer_launch {
+    use super::*;
+    use crate::platform::{LaunchError, ProcessTreePort};
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use std::process::{Child, Command, Stdio};
+    use thala_domain::agent::{DiscoveryRecord, HarnessKind, LoginState, SkillSupport};
+    use thala_domain::job::{LaunchRecord, ProcessFacts, RuntimeRecord};
+
+    struct ReviewerProcessTree;
+
+    impl ProcessTreePort for ReviewerProcessTree {
+        fn spawn_wrapper(
+            &self,
+            launch_path: &str,
+            config_path: &str,
+            _launch: &LaunchRecord,
+        ) -> Result<Child, LaunchError> {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "core_loop::m5_wp7_tests::reviewer_launch::wrapper_child",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env("WP7_REVIEW_LAUNCH", launch_path)
+                .env("WP7_REVIEW_CONFIG", config_path)
+                .stdin(Stdio::null());
+            crate::platform::unix::install_session_leader(&mut command);
+            command
+                .spawn()
+                .map_err(|error| LaunchError::Spawn(error.to_string()))
+        }
+
+        fn probe(&self, runtime: &RuntimeRecord) -> ProcessFacts {
+            crate::platform::unix::process_tree_port(BTreeMap::new()).probe(runtime)
+        }
+
+        fn nonce_process_exists(&self, nonce: &str, launch: &LaunchRecord) -> Option<bool> {
+            crate::platform::unix::process_tree_port(BTreeMap::new())
+                .nonce_process_exists(nonce, launch)
+        }
+
+        fn kill_tree(&self, runtime: &RuntimeRecord, grace_secs: u64) -> Result<(), LaunchError> {
+            crate::platform::unix::process_tree_port(BTreeMap::new()).kill_tree(runtime, grace_secs)
+        }
+
+        fn kill_by_nonce(&self, launch: &LaunchRecord, grace_secs: u64) -> Result<(), LaunchError> {
+            crate::platform::unix::process_tree_port(BTreeMap::new())
+                .kill_by_nonce(launch, grace_secs)
+        }
+    }
+
+    #[test]
+    fn wrapper_child() {
+        let (Some(launch_path), Some(config_path)) = (
+            std::env::var_os("WP7_REVIEW_LAUNCH"),
+            std::env::var_os("WP7_REVIEW_CONFIG"),
+        ) else {
+            return;
+        };
+        let launch: LaunchRecord = crate::envelope_io::read_json(&launch_path).unwrap();
+        let config = crate::config::load_config(&config_path).unwrap();
+        crate::platform::unix::authorize_test_wrapper_reaper(&launch.nonce);
+        let args = vec![
+            "job-wrapper".into(),
+            "--launch".into(),
+            Path::new(&launch_path).to_string_lossy().into_owned(),
+            "--config".into(),
+            Path::new(&config_path).to_string_lossy().into_owned(),
+            format!("--thala-nonce={}", launch.nonce),
+        ];
+        crate::wrapper::run_wrapper(launch_path, &config, &args).unwrap();
+    }
+
+    pub(super) fn capture_input(flow: &ConflictFlow, reviewer: &Job) -> String {
+        // The builder result was harvested directly by this fixture; register its real Git ref
+        // through the same durable operation/reconcile path required by production launch.
+        let resolved = flow
+            .fixture
+            .cli
+            .resolve_ref("refs/heads/p4-b-resolved")
+            .unwrap()
+            .unwrap();
+        let operation = GitOperation {
+            id: OperationId::from("p4-review-candidate-ref"),
+            claim: flow.b.claim.id.clone(),
+            kind: GitOperationKind::CreateCandidateRef,
+            expected_source: Some(resolved),
+            expected_target: None,
+            strategy: None,
+            expected_result: Some(ExpectedResult::ResultTree(flow.resolved_tree.clone())),
+            ship_candidate: None,
+            candidate: reviewer.input.candidate_input.clone(),
+            child_candidate: None,
+            requested_seq: next_facts_seq(&flow.connection).unwrap(),
+            result: None,
+        };
+        thala_store::write::insert_git_operation(&flow.connection, &operation).unwrap();
+        let result = flow.fixture.cli.clone().execute(&operation).unwrap();
+        thala_store::write::record_git_operation_result(&flow.connection, &operation.id, &result)
+            .unwrap();
+        let mut config = flow.config.clone();
+        config
+            .inherited_env
+            .insert("PATH".into(), "/usr/bin:/bin".into());
+        config.same_uid_execution_enabled = true;
+        let mut authorization = load(&flow.connection, &flow.b).authorization;
+        authorization.version += 1;
+        authorization.same_uid_opt_in = true;
+        thala_store::write::insert_authorization_version(
+            &flow.connection,
+            &flow.b.claim.id,
+            authorization.version,
+            &authorization,
+        )
+        .unwrap();
+
+        let executable = flow.fixture.dir.path().join("fake-reviewer");
+        std::fs::write(
+            &executable,
+            "#!/bin/sh\n/bin/cat > \"$HOME/reviewer-input.stdin\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let harness = match reviewer.agent_model.harness.as_str() {
+            "claude" => HarnessKind::Claude,
+            other => panic!("unexpected fixture reviewer harness: {other}"),
+        };
+        config
+            .harness_executables
+            .insert(harness, executable.to_string_lossy().into_owned());
+        config.harness_tables = vec![crate::agents::HarnessCommandTable {
+            harness,
+            subscription: reviewer.agent_model.harness.clone(),
+            executable_env: "WP7_REVIEWER".into(),
+            commands: BTreeMap::new(),
+            markers: Vec::new(),
+            models: vec![reviewer.agent_model.model.clone()],
+            model_aliases: Vec::new(),
+            launch_argv: vec!["--model".into(), "{model}".into()],
+            identity_pointer: None,
+            skill_support: SkillSupport::MaterializedDirectory,
+            skill_usage_reporting: false,
+            credential_files: Vec::new(),
+            env_passthrough: Vec::new(),
+            dispatch_enabled: true,
+        }];
+        let discovery = DiscoveryRecord {
+            harness,
+            unavailable_reason: None,
+            cli_present: true,
+            version: Some("fake-reviewer".into()),
+            available_models: vec![reviewer.agent_model.model.clone()],
+            login: LoginState::LoggedIn,
+            quota_readable: false,
+            skill_support: SkillSupport::MaterializedDirectory,
+            signals: Default::default(),
+            observed_unix: unix_now(),
+            login_failure_valid_until_unix: None,
+        };
+        let mut wrappers = Vec::new();
+        let mut doctor = Vec::new();
+        crate::launch::launch_ready_jobs(
+            &config,
+            &flow.connection,
+            "runtime",
+            Some(JobIsolation::SameUidOptIn),
+            &BTreeMap::from([(harness, discovery)]),
+            &mut doctor,
+            &mut wrappers,
+            &ReviewerProcessTree,
+        )
+        .unwrap();
+        assert!(!wrappers.is_empty(), "reviewer 未啟動：{doctor:?}");
+        for mut wrapper in wrappers {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                if let Some(status) = wrapper.try_wait().unwrap() {
+                    assert!(status.success(), "wrapper failed: {status}");
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    wrapper.kill().unwrap();
+                    wrapper.wait().unwrap();
+                    panic!("reviewer wrapper 逾時");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let job_home = Path::new(&config.paths.job_home_root)
+            .join(format!("{}@{}", reviewer.r#ref.job, reviewer.r#ref.attempt));
+        std::fs::read_to_string(job_home.join("reviewer-input.stdin"))
+            .unwrap_or_else(|error| panic!("fake reviewer 未擷取 stdin：{error}; {doctor:?}"))
+    }
 }
 
 /// 以 production `harvest::build_evidence` 的形狀收取 gate 或 reviewer job 的 Pass evidence。

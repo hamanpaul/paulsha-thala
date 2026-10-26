@@ -3141,7 +3141,15 @@ pub fn dispatch_job(
     worktree_capacity: u32,
     now: u64,
 ) -> Result<DispatchOutcome, StoreError> {
-    dispatch_job_with_api_budget(connection, record, worktree_capacity, now, None, None)
+    dispatch_job_with_api_budget(
+        connection,
+        record,
+        worktree_capacity,
+        now,
+        None,
+        None,
+        &BTreeMap::new(),
+    )
 }
 
 /// Dispatch with the configured pi API profile and per-job API reservation.
@@ -3155,6 +3163,10 @@ pub fn dispatch_job_with_api_budget(
     now: u64,
     api_profile: Option<&str>,
     api_reserve_per_job: Option<thala_domain::budget::Units>,
+    provider_of_model: &BTreeMap<
+        thala_domain::authorization::AgentModel,
+        thala_domain::measurement::ProviderClassKind,
+    >,
 ) -> Result<DispatchOutcome, StoreError> {
     dispatch_job_with_api_budget_and_trace(
         connection,
@@ -3164,10 +3176,12 @@ pub fn dispatch_job_with_api_budget(
         api_profile,
         api_reserve_per_job,
         None,
+        provider_of_model,
     )
 }
 
 /// Dispatch and persist the selected fallback trace in the same transaction.
+#[allow(clippy::too_many_arguments)]
 pub fn dispatch_job_with_api_budget_and_trace(
     connection: &rusqlite::Connection,
     record: &DispatchRecord,
@@ -3176,6 +3190,10 @@ pub fn dispatch_job_with_api_budget_and_trace(
     api_profile: Option<&str>,
     api_reserve_per_job: Option<thala_domain::budget::Units>,
     selection_trace: Option<&thala_domain::resource::FallbackTrace>,
+    provider_of_model: &BTreeMap<
+        thala_domain::authorization::AgentModel,
+        thala_domain::measurement::ProviderClassKind,
+    >,
 ) -> Result<DispatchOutcome, StoreError> {
     dispatch_job_with_reservations_and_trace(
         connection,
@@ -3187,6 +3205,8 @@ pub fn dispatch_job_with_api_budget_and_trace(
         selection_trace,
         &std::collections::BTreeMap::new(),
         None,
+        None,
+        provider_of_model,
     )
 }
 
@@ -3202,6 +3222,11 @@ pub fn dispatch_job_with_reservations_and_trace(
     selection_trace: Option<&thala_domain::resource::FallbackTrace>,
     quota_reservation_pct: &std::collections::BTreeMap<thala_domain::persona::Persona, u8>,
     diagnostic: Option<&DerivedViewRecord>,
+    configured_limits: Option<&thala_domain::resource::ConcurrencyLimitRecord>,
+    provider_of_model: &BTreeMap<
+        thala_domain::authorization::AgentModel,
+        thala_domain::measurement::ProviderClassKind,
+    >,
 ) -> Result<DispatchOutcome, StoreError> {
     dispatch_job_with_reservations_and_trace_and_quota_ttl(
         connection,
@@ -3214,6 +3239,8 @@ pub fn dispatch_job_with_reservations_and_trace(
         quota_reservation_pct,
         diagnostic,
         21_600,
+        configured_limits,
+        provider_of_model,
     )
 }
 
@@ -3230,6 +3257,11 @@ pub fn dispatch_job_with_reservations_and_trace_and_quota_ttl(
     quota_reservation_pct: &std::collections::BTreeMap<thala_domain::persona::Persona, u8>,
     diagnostic: Option<&DerivedViewRecord>,
     weekly_quota_ttl_secs: u64,
+    configured_limits: Option<&thala_domain::resource::ConcurrencyLimitRecord>,
+    provider_of_model: &BTreeMap<
+        thala_domain::authorization::AgentModel,
+        thala_domain::measurement::ProviderClassKind,
+    >,
 ) -> Result<DispatchOutcome, StoreError> {
     immediate(connection, |tx| {
         let existing_claim: Option<String> = tx
@@ -3289,19 +3321,30 @@ pub fn dispatch_job_with_reservations_and_trace_and_quota_ttl(
             return Ok(DispatchOutcome::StageOccupied);
         }
 
-        let usage = crate::facts::load_slot_usage(tx)?;
+        let Some(usage) = crate::facts::load_slot_usage_with_providers(tx, provider_of_model)?
+        else {
+            return Ok(DispatchOutcome::CapacityFull);
+        };
         let harness = (record.job.agent_model
             != thala_domain::authorization::AgentModel::local_gate())
         .then_some(record.job.agent_model.harness.as_str());
+        let Some(class) = thala_domain::measurement::ProviderClassKind::for_model(
+            &record.job.agent_model,
+            provider_of_model,
+        ) else {
+            return Ok(DispatchOutcome::CapacityFull);
+        };
+        let provider = class.provider();
         let needs_worktree = record.job.persona != thala_domain::persona::Persona::Planner;
-        if !thala_domain::job::dispatch_capacity_ok(
+        let (_, per_subscription_limit, _) =
+            m5_actual_limit(&facts, configured_limits, harness, provider);
+        if !dispatch_capacity_ok_tx(
             &usage,
+            &facts,
+            configured_limits,
             harness,
+            provider,
             needs_worktree,
-            facts
-                .latest_authorization
-                .as_ref()
-                .unwrap_or(&facts.authorization),
             worktree_capacity,
         ) {
             return Ok(DispatchOutcome::CapacityFull);
@@ -3311,10 +3354,7 @@ pub fn dispatch_job_with_reservations_and_trace_and_quota_ttl(
             let Some(reservation) = subscription_reservation_for_job(
                 tx,
                 &record.job,
-                facts
-                    .latest_authorization
-                    .as_ref()
-                    .unwrap_or(&facts.authorization),
+                per_subscription_limit.unwrap_or(0),
                 now,
                 quota_reservation_pct.get(&record.job.persona).copied(),
                 weekly_quota_ttl_secs,
@@ -3549,10 +3589,93 @@ fn persist_subscription_wait_tx(
     Ok(())
 }
 
+/// §13.4「實際上限」（WP7）：派工交易內以 `effective_concurrency_limit` 取實際上限＝min（正在派工者
+/// 的最新授權，所有其他 active claim 授權）（§8.2 第 2 點，F-LIM7）。其他 active claim 的最小值由同一
+/// 交易載入的 `ResourceFacts.concurrency_limits` 提供（與 next_step 讀同一欄）；daemon 設定的硬上限
+/// 由 `configured` 傳入，與前者逐維取 min（同 daemon `fold_limits`），三處判定吃同一輸入（F-LIM2）。
+fn m5_actual_limit(
+    facts: &ClaimFacts,
+    configured: Option<&thala_domain::resource::ConcurrencyLimitRecord>,
+    harness: Option<&str>,
+    provider: Option<thala_domain::trial::ProviderKind>,
+) -> (u32, Option<u32>, Option<u32>) {
+    let limits = m5_fold_limits(configured, facts.resources.concurrency_limits.as_ref());
+    thala_domain::measurement::effective_concurrency_limit(
+        &[facts
+            .latest_authorization
+            .as_ref()
+            .unwrap_or(&facts.authorization)],
+        limits.as_ref(),
+        harness,
+        provider,
+    )
+}
+
+/// 設定的硬上限與 store 推導的其他 active claim 授權最小值逐維取 min（同 daemon `fold_limits`）。
+fn m5_fold_limits(
+    configured: Option<&thala_domain::resource::ConcurrencyLimitRecord>,
+    active: Option<&thala_domain::resource::ConcurrencyLimitRecord>,
+) -> Option<thala_domain::resource::ConcurrencyLimitRecord> {
+    let Some(limits) = configured else {
+        return active.cloned();
+    };
+    let Some(active) = active else {
+        return Some(limits.clone());
+    };
+    Some(thala_domain::resource::ConcurrencyLimitRecord {
+        global: limits.global.min(active.global),
+        default_per_subscription: limits
+            .default_per_subscription
+            .min(active.default_per_subscription),
+        per_subscription: limits
+            .per_subscription
+            .iter()
+            .map(|(name, limit)| {
+                (
+                    name.clone(),
+                    (*limit).min(
+                        active
+                            .per_subscription
+                            .get(name)
+                            .copied()
+                            .unwrap_or(active.default_per_subscription),
+                    ),
+                )
+            })
+            .collect(),
+        per_provider: limits.per_provider.clone(),
+    })
+}
+
+/// 派工交易的容量判定（§8.2 第 3 點，三處判定之一）：實際上限與 `dispatch_capacity_within` 同一路徑，
+/// 含 per_provider（以該 job 的 provider 計數）。
+fn dispatch_capacity_ok_tx(
+    usage: &thala_domain::job::SlotUsage,
+    facts: &ClaimFacts,
+    configured: Option<&thala_domain::resource::ConcurrencyLimitRecord>,
+    harness: Option<&str>,
+    provider: Option<thala_domain::trial::ProviderKind>,
+    needs_worktree: bool,
+    worktree_capacity: u32,
+) -> bool {
+    let (global, per_subscription, per_provider) =
+        m5_actual_limit(facts, configured, harness, provider);
+    thala_domain::measurement::dispatch_capacity_within(
+        usage,
+        harness,
+        provider,
+        needs_worktree,
+        global,
+        per_subscription,
+        per_provider,
+        worktree_capacity,
+    )
+}
+
 fn subscription_reservation_for_job(
     tx: &Transaction<'_>,
     job: &Job,
-    authorization: &Authorization,
+    per_subscription_limit: u32,
     now_unix: u64,
     configured_quota_pct: Option<u8>,
     weekly_quota_ttl_secs: u64,
@@ -3614,7 +3737,7 @@ fn subscription_reservation_for_job(
         &subscription,
         &active,
         &observed,
-        authorization.max_concurrent_jobs_per_subscription,
+        per_subscription_limit,
         quota_pct,
     ) {
         Ok(()) => Ok(Some((subscription, quota_pct))),
@@ -9075,5 +9198,97 @@ mod release_promotion_backup_tests {
                 .unwrap(),
             1
         );
+    }
+}
+
+#[cfg(test)]
+mod m5_wp7_provider_tests {
+    use super::*;
+    use thala_domain::job::SlotUsage;
+    use thala_domain::resource::ConcurrencyLimitRecord;
+    use thala_domain::trial::ProviderKind;
+    use thala_testkit::builders::ClaimFactsBuilder;
+
+    fn facts_with(per_provider: &[(ProviderKind, u32)]) -> ClaimFacts {
+        let mut facts = ClaimFactsBuilder::development_m3().build();
+        facts.authorization.max_concurrent_jobs_global = 9;
+        facts.authorization.max_concurrent_jobs_per_subscription = 9;
+        facts.resources.concurrency_limits = Some(ConcurrencyLimitRecord {
+            global: 9,
+            default_per_subscription: 9,
+            per_subscription: BTreeMap::new(),
+            per_provider: per_provider.iter().copied().collect(),
+        });
+        facts
+    }
+
+    fn usage_per_provider(pending: &[(ProviderKind, u32)]) -> SlotUsage {
+        SlotUsage {
+            pending_ready_global: pending.iter().map(|(_, count)| count).sum(),
+            pending_ready_per_provider: pending.iter().copied().collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn s12a_store_dispatch_refuses_codex_job_at_per_provider_limit() {
+        // F-LIM6 store 半邊：OpenAi 上限 2、已有兩個 codex pending → 第 3 個 codex 不派；
+        // Anthropic 的 claude job 不受影響；pi（store 不計 provider）不受影響。
+        let facts = facts_with(&[(ProviderKind::OpenAi, 2)]);
+        let full = usage_per_provider(&[(ProviderKind::OpenAi, 2)]);
+        assert!(!dispatch_capacity_ok_tx(
+            &full,
+            &facts,
+            None,
+            Some("codex"),
+            Some(ProviderKind::OpenAi),
+            true,
+            64
+        ));
+        assert!(dispatch_capacity_ok_tx(
+            &full,
+            &facts,
+            None,
+            Some("claude"),
+            Some(ProviderKind::Anthropic),
+            true,
+            64
+        ));
+        assert!(dispatch_capacity_ok_tx(
+            &full,
+            &facts,
+            None,
+            Some("pi"),
+            None,
+            true,
+            64
+        ));
+        // 只佔一個 OpenAi 名額：仍可派（1 + 1 ≤ 2）。
+        let one = usage_per_provider(&[(ProviderKind::OpenAi, 1)]);
+        assert!(dispatch_capacity_ok_tx(
+            &one,
+            &facts,
+            None,
+            Some("codex"),
+            Some(ProviderKind::OpenAi),
+            true,
+            64
+        ));
+    }
+
+    #[test]
+    fn s12a_store_dispatch_without_configured_per_provider_is_m4_compatible() {
+        // 未設定 per_provider（M4 相容）：同樣的用量不因 provider 而拒絕。
+        let facts = facts_with(&[]);
+        let full = usage_per_provider(&[(ProviderKind::OpenAi, 5)]);
+        assert!(dispatch_capacity_ok_tx(
+            &full,
+            &facts,
+            None,
+            Some("codex"),
+            Some(ProviderKind::OpenAi),
+            true,
+            64
+        ));
     }
 }

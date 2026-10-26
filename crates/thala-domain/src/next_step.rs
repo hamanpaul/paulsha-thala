@@ -102,6 +102,18 @@ mod m4_d23_tests {
         let mut facts: ClaimFacts =
             serde_json::from_value(serde_json::to_value(external).expect("serialize test facts"))
                 .expect("decode test facts into current domain types");
+        facts.resources.provider_of_model = models
+            .iter()
+            .filter(|model| model.harness == "pi")
+            .map(|model| {
+                (
+                    model.clone(),
+                    crate::measurement::ProviderClassKind::Classified(
+                        crate::trial::ProviderKind::Anthropic,
+                    ),
+                )
+            })
+            .collect();
         facts.authorization.allowed_agent_models = models;
         facts.authorization.api_fallback = fallback;
         facts.resources.api_budget_remaining = Units(budget);
@@ -536,6 +548,12 @@ mod m4_d23_tests {
         facts.authorization.api_fallback = ApiFallback::AllowedAfterSubscriptions;
         facts.authorization.independence = IndependenceRequirement::DifferentAgentModel;
         facts.resources.api_budget_remaining = Units(500);
+        facts.resources.provider_of_model.insert(
+            pi.clone(),
+            crate::measurement::ProviderClassKind::Classified(
+                crate::trial::ProviderKind::Anthropic,
+            ),
+        );
         facts.budgets.push(
             Budget::new(
                 BudgetId::from("pi-independent-claim-budget"),
@@ -5157,7 +5175,9 @@ pub(crate) fn schedule_resources(
                         removed.push((source_producer, BlockedReason::NoEligibleAgentModel));
                         continue;
                     }
-                    if let Some(waiting) = resource_capacity_wait(facts, &agent_model) {
+                    if let Some(waiting) =
+                        resource_capacity_wait(facts, &agent_model, &mut diagnostics)
+                    {
                         waits.push(waiting);
                     } else {
                         scheduled.push(ScheduledProducer::ReadyJob(ReadyJob {
@@ -5227,7 +5247,9 @@ pub(crate) fn schedule_resources(
                         } else if let Some(alternative) =
                             next_available_model(facts, &agent_model, &stage_definition)
                         {
-                            if let Some(waiting) = resource_capacity_wait(facts, &alternative) {
+                            if let Some(waiting) =
+                                resource_capacity_wait(facts, &alternative, &mut diagnostics)
+                            {
                                 waits.push(waiting);
                             } else {
                                 scheduled.push(ScheduledProducer::ReadyJob(ReadyJob {
@@ -5259,7 +5281,9 @@ pub(crate) fn schedule_resources(
                                             )
                                     })
                             {
-                                if let Some(waiting) = resource_capacity_wait(facts, api) {
+                                if let Some(waiting) =
+                                    resource_capacity_wait(facts, api, &mut diagnostics)
+                                {
                                     waits.push(waiting);
                                 } else {
                                     scheduled.push(ScheduledProducer::ReadyJob(ReadyJob {
@@ -5295,7 +5319,7 @@ pub(crate) fn schedule_resources(
                                 .then_some(WaitingCondition::WorkspaceCapacity)
                         })
                 } else {
-                    resource_capacity_wait(facts, &agent_model)
+                    resource_capacity_wait(facts, &agent_model, &mut diagnostics)
                 };
                 if let Some(waiting) = capacity_wait {
                     waits.push(waiting);
@@ -6043,8 +6067,25 @@ fn m5_child_claim_producers_hook() {}
 /// §13.4「tier 過濾」：模型獨立性判定之前（WP12 實作）。
 fn m5_tier_filter_hook() {}
 
-/// §13.4「實際上限」：資源段（WP7 實作）。
-fn m5_actual_limit_hook() {}
+/// §13.4「實際上限」：資源段（WP7 實作）。§8.2：實際上限＝min（設定，所有 active claim 授權最小值），
+/// 逐維計算。`ResourceFacts.concurrency_limits` 由 daemon 以設定與其他 active claim 授權的最小值收斂好，
+/// 本 claim 的授權在此再取一次最小值；None 時只看本 claim 授權。pi 的 provider 由 daemon 提供的
+/// model 對應判定，與 store 派工交易共用同一份輸入。
+fn m5_actual_limit_hook(
+    facts: &ClaimFacts,
+    model: &AgentModel,
+) -> (u32, Option<u32>, Option<(crate::trial::ProviderKind, u32)>) {
+    let provider =
+        crate::measurement::ProviderClassKind::for_model(model, &facts.resources.provider_of_model)
+            .and_then(crate::measurement::ProviderClassKind::provider);
+    let (global, per_subscription, per_provider) = crate::measurement::effective_concurrency_limit(
+        &[&facts.authorization],
+        facts.resources.concurrency_limits.as_ref(),
+        Some(model.harness.as_str()),
+        provider,
+    );
+    (global, per_subscription, provider.zip(per_provider))
+}
 
 fn producers_for_criterion(
     facts: &ClaimFacts,
@@ -7056,20 +7097,47 @@ fn candidate_depends_on_contract_violation(
     })
 }
 
-fn resource_capacity_wait(facts: &ClaimFacts, model: &AgentModel) -> Option<WaitingCondition> {
-    m5_actual_limit_hook();
-    if facts.resources.running_jobs_global >= facts.authorization.max_concurrent_jobs_global {
+fn resource_capacity_wait(
+    facts: &ClaimFacts,
+    model: &AgentModel,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<WaitingCondition> {
+    if crate::measurement::ProviderClassKind::for_model(model, &facts.resources.provider_of_model)
+        .is_none()
+    {
+        diagnostics.push(Diagnostic::ResourcePolicy(format!(
+            "pi profile 缺失、重複或不合法：{}",
+            model.model
+        )));
         return Some(WaitingCondition::AgentCapacity);
     }
-    if facts
-        .resources
-        .running_jobs_per_subscription
-        .get(&model.harness)
-        .copied()
-        .unwrap_or(0)
-        >= facts.authorization.max_concurrent_jobs_per_subscription
-    {
+    let (global, per_subscription, per_provider) = m5_actual_limit_hook(facts, model);
+    if facts.resources.running_jobs_global >= global {
         return Some(WaitingCondition::AgentCapacity);
+    }
+    if let Some(limit) = per_subscription {
+        if facts
+            .resources
+            .running_jobs_per_subscription
+            .get(&model.harness)
+            .copied()
+            .unwrap_or(0)
+            >= limit
+        {
+            return Some(WaitingCondition::AgentCapacity);
+        }
+    }
+    if let Some((provider, limit)) = per_provider {
+        if facts
+            .resources
+            .running_jobs_per_provider
+            .get(&provider)
+            .copied()
+            .unwrap_or(0)
+            >= limit
+        {
+            return Some(WaitingCondition::AgentCapacity);
+        }
     }
     (facts.resources.workspace_capacity == 0).then_some(WaitingCondition::WorkspaceCapacity)
 }
@@ -7277,6 +7345,89 @@ mod wp15_resource_tests {
     use thala_testkit::builders::ClaimFactsBuilder;
 
     #[test]
+    fn s12a_litellm_capacity_preserves_local_and_configured_limits() {
+        use crate::agent::{ApiEndpointKind, ApiProfileRecord};
+        use crate::budget::{BudgetUnitKind, Units};
+        let model = AgentModel {
+            harness: "pi".into(),
+            model: "litellm-model".into(),
+        };
+        let profiles = vec![ApiProfileRecord {
+            profile: "litellm".into(),
+            endpoint: ApiEndpointKind::LiteLlm,
+            base_url: "https://example.invalid".into(),
+            models: vec![model.model.clone()],
+            key_file: "pi/litellm".into(),
+            unit_kind: BudgetUnitKind::KiloTokens,
+            reserve_units_per_job: Units(10),
+            budget_version: 1,
+            provider_env: BTreeMap::new(),
+        }];
+        let mut facts: ClaimFacts = serde_json::from_value(
+            serde_json::to_value(ClaimFactsBuilder::new("litellm-capacity").build()).unwrap(),
+        )
+        .unwrap();
+        facts.resources.workspace_capacity = 10;
+        facts.authorization.max_concurrent_jobs_global = 3;
+        facts.authorization.max_concurrent_jobs_per_subscription = 2;
+        facts.resources.provider_of_model = crate::measurement::provider_of(&model, &profiles)
+            .map(|class| (model.clone(), class))
+            .into_iter()
+            .collect();
+        for limits in [
+            None,
+            Some(crate::resource::ConcurrencyLimitRecord {
+                global: 3,
+                default_per_subscription: 2,
+                per_subscription: BTreeMap::new(),
+                per_provider: BTreeMap::from([(crate::trial::ProviderKind::Anthropic, 0)]),
+            }),
+        ] {
+            facts.resources.concurrency_limits = limits;
+            facts.resources.running_jobs_global = 1;
+            facts.resources.running_jobs_per_subscription = BTreeMap::from([("pi".into(), 1)]);
+            assert_eq!(
+                resource_capacity_wait(&facts, &model, &mut Vec::new()),
+                None,
+                "合法 LiteLLM 可派工"
+            );
+            facts.resources.running_jobs_global = 3;
+            assert_eq!(
+                resource_capacity_wait(&facts, &model, &mut Vec::new()),
+                Some(WaitingCondition::AgentCapacity)
+            );
+            facts.resources.running_jobs_global = 1;
+            facts
+                .resources
+                .running_jobs_per_subscription
+                .insert("pi".into(), 2);
+            assert_eq!(
+                resource_capacity_wait(&facts, &model, &mut Vec::new()),
+                Some(WaitingCondition::AgentCapacity)
+            );
+        }
+    }
+
+    #[test]
+    fn s12a_missing_pi_profile_is_diagnosed_and_fails_closed() {
+        let facts: ClaimFacts = serde_json::from_value(
+            serde_json::to_value(ClaimFactsBuilder::new("missing-profile").build()).unwrap(),
+        )
+        .unwrap();
+        let model = AgentModel {
+            harness: "pi".into(),
+            model: "missing".into(),
+        };
+        let mut diagnostics = Vec::new();
+        assert_eq!(
+            resource_capacity_wait(&facts, &model, &mut diagnostics),
+            Some(WaitingCondition::AgentCapacity)
+        );
+        assert!(diagnostics.iter().any(|diagnostic| matches!(diagnostic,
+            crate::next_step::Diagnostic::ResourcePolicy(message) if message.contains("profile") && message.contains("missing"))));
+    }
+
+    #[test]
     fn per_subscription_capacity_uses_the_harness_identity_key() {
         let encoded = serde_json::to_value(ClaimFactsBuilder::new("subscription-key").build())
             .expect("testkit facts serialize");
@@ -7306,7 +7457,7 @@ mod wp15_resource_tests {
         facts.resources.workspace_capacity = 10;
 
         assert_eq!(
-            resource_capacity_wait(&facts, &model),
+            resource_capacity_wait(&facts, &model, &mut Vec::new()),
             Some(WaitingCondition::AgentCapacity)
         );
     }

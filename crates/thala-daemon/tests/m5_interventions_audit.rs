@@ -867,9 +867,54 @@ fn m5_wit3_direct_delete_detected_rows_removed() {
 }
 
 /// F-WIT6：檢查與另一交易（INSERT＋bump）並行時不誤報。writer 持有未提交的 INSERT＋state_witness 更新，
-/// 檢查只能看到提交前的一致快照（不得出現「列已加、計數未加」或反向的不一致）；提交後仍一致。
+/// F-WIT6：檢查與另一交易（INSERT＋bump）並行時不誤報。writer 在讀完 expected、讀 actual 之前提交；
+/// 檢查只能看到提交前的一致快照（同一 read transaction 保證），不得因分兩次讀而誤報 RowsAdded；提交後再次檢查仍一致。
 #[test]
+#[allow(unsafe_code)]
 fn m5_wit6_witness_compare_in_single_read_snapshot() {
+    use std::ffi::CStr;
+    use std::os::raw::{c_char, c_int, c_void};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Arc, Mutex};
+
+    struct BarrierContext {
+        witness_read: AtomicBool,
+        triggered: AtomicBool,
+        tx_trigger: mpsc::SyncSender<()>,
+        rx_done: Mutex<mpsc::Receiver<()>>,
+    }
+
+    unsafe extern "C" fn sync_authorizer(
+        user_data: *mut c_void,
+        _action_code: c_int,
+        param1: *const c_char,
+        _param2: *const c_char,
+        _db_name: *const c_char,
+        _trigger_or_view: *const c_char,
+    ) -> c_int {
+        if user_data.is_null() {
+            return 0; // SQLITE_OK
+        }
+        let ctx = &*(user_data as *const BarrierContext);
+        if !param1.is_null() {
+            if let Ok(name) = CStr::from_ptr(param1).to_str() {
+                if name == "state_witness" {
+                    ctx.witness_read.store(true, Ordering::SeqCst);
+                } else if name == "specs"
+                    && ctx.witness_read.load(Ordering::SeqCst)
+                    && !ctx.triggered.swap(true, Ordering::SeqCst)
+                {
+                    // 讀完 expected、準備讀 actual(specs) 之前觸發 writer COMMIT
+                    let _ = ctx.tx_trigger.send(());
+                    if let Ok(rx) = ctx.rx_done.lock() {
+                        let _ = rx.recv();
+                    }
+                }
+            }
+        }
+        0 // SQLITE_OK
+    }
+
     let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
     let config = common::cli::config(&runtime).expect("build injected CLI config");
     seed_claim(&runtime, &config, "claim-w6");
@@ -892,10 +937,49 @@ fn m5_wit6_witness_compare_in_single_read_snapshot() {
     // 與 store 寫入同交易：列與計數一起提交。
     thala_store::write::witness_bump(&writer, "specs", 1).expect("in-flight bump");
 
-    let during = witness_scan_once(&store, now_unix()).expect("witness scan during write");
-    assert!(during.is_empty(), "未提交的交易不得造成誤報：{during:?}");
+    let (tx_trigger, rx_trigger) = mpsc::sync_channel::<()>(0);
+    let (tx_done, rx_done) = mpsc::sync_channel::<()>(0);
+    let barrier_ctx = Arc::new(BarrierContext {
+        witness_read: AtomicBool::new(false),
+        triggered: AtomicBool::new(false),
+        tx_trigger,
+        rx_done: Mutex::new(rx_done),
+    });
 
-    writer.execute_batch("COMMIT;").expect("commit writer");
+    let writer_handle = std::thread::spawn(move || {
+        rx_trigger.recv().expect("wait for trigger in reader");
+        writer
+            .execute_batch("COMMIT;")
+            .expect("commit writer during scan");
+        tx_done.send(()).expect("notify reader that commit is done");
+    });
+
+    // SAFETY: store 是有效的 SQLite 連線；barrier_ctx 由 Arc 持有且存活到 authorizer 卸載之後。
+    unsafe {
+        rusqlite::ffi::sqlite3_set_authorizer(
+            store.handle(),
+            Some(sync_authorizer),
+            Arc::as_ptr(&barrier_ctx) as *mut c_void,
+        );
+    }
+
+    // 檢查進行中，writer 在讀完 expected、讀 actual(specs) 之前 COMMIT。
+    // 因同一個 read transaction 維持快照，此時仍看到提交前一致狀態，不得誤報。
+    let during = witness_scan_once(&store, now_unix()).expect("witness scan during write");
+    assert!(during.is_empty(), "檢查進行中提交不得造成誤報：{during:?}");
+
+    // SAFETY: 清理 authorizer，確保後續操作不再呼叫已結束的 sync_authorizer。
+    unsafe {
+        rusqlite::ffi::sqlite3_set_authorizer(store.handle(), None, std::ptr::null_mut());
+    }
+
+    writer_handle.join().expect("join writer thread");
+    assert!(
+        barrier_ctx.triggered.load(Ordering::SeqCst),
+        "同步屏障必須被觸發（確保 writer 確實是在讀完 expected、讀 actual 之前提交）"
+    );
+
+    // 掃描結束後，新讀取會看到已提交的新資料，計數與列皆已增加，仍應一致。
     let after = witness_scan_once(&store, now_unix()).expect("witness scan after commit");
     assert!(after.is_empty(), "同交易提交後仍應一致：{after:?}");
     assert!(detected_rows(&config).is_empty());

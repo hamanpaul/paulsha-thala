@@ -68,6 +68,7 @@ def main() -> int:
         ("claude", "CLAUDE_VERSION"),
         ("agy", "AGY_VERSION"),
         ("pi", "PI_VERSION"),
+        ("copilot", "COPILOT_VERSION"),
     ):
         version = versions.get(variable, "unknown")
         destination = args.bin_dir / name

@@ -347,7 +347,7 @@ const TRIAL_INDEPENDENCE: IndependenceRequirement = IndependenceRequirement::Dif
 
 /// §4.10／m5-owner-62、63 正式 roster：(builder 候選, reviewer 候選)。
 /// Sonnet 只當 reviewer；NoCopilot 排除 Copilot，仍由 Sonnet 審 Argon。
-fn route_roster(route: RouteVersionKind) -> (Vec<AgentModel>, Vec<AgentModel>) {
+pub(super) fn route_roster(route: RouteVersionKind) -> (Vec<AgentModel>, Vec<AgentModel>) {
     let model = |harness: &str, model: &str| AgentModel {
         harness: harness.to_owned(),
         model: model.to_owned(),

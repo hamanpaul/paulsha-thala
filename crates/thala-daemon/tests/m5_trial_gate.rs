@@ -2988,9 +2988,13 @@ fn trial_job_with_usage_source(
     .expect("插入 job_usage");
 }
 
-/// 試跑 pi／vertex 的帳號層級耗盡訊號（`envelope_observe_tick` 的 account 參數）。
-fn vertex_account_exhausted() -> Vec<(HarnessKind, Option<String>)> {
-    vec![(HarnessKind::Pi, Some("vertex".to_owned()))]
+/// 全部 Full 路由 builder 的帳號耗盡（F-ENV6／F-ENV7 的硬停止正例）。
+fn builder_accounts_exhausted() -> Vec<(HarnessKind, Option<String>)> {
+    vec![
+        (HarnessKind::Pi, Some("vertex".to_owned())),
+        (HarnessKind::Claude, None),
+        (HarnessKind::Copilot, None),
+    ]
 }
 
 /// 目前 IntakeClosed 閘門是否開啟（intake 關閉）。
@@ -3201,7 +3205,7 @@ fn m5_env6_harness_quota_exhausted_triggers_suspend() {
         "terminal",
     );
     let views =
-        envelope_observe_tick(&conn, 20_000, &vertex_account_exhausted(), 0, &[]).expect("tick");
+        envelope_observe_tick(&conn, 20_000, &builder_accounts_exhausted(), 0, &[]).expect("tick");
     assert_eq!(views[0].trial_used_basis_points, 1_000);
     assert!(views[0].account_exhausted);
     assert_eq!(views[0].condition, EnvelopeCondition::Suspended);
@@ -3235,7 +3239,7 @@ fn m5_env7_envelope_from_trial_job_usage_account_signal_hard_stop() {
 
     // 同一試跑用量、帳號回報耗盡 → 硬停止：Suspended，cause＝external_exhaustion（不是 envelope_trial_usage）。
     let views =
-        envelope_observe_tick(&conn, 20_400, &vertex_account_exhausted(), 0, &[]).expect("tick");
+        envelope_observe_tick(&conn, 20_400, &builder_accounts_exhausted(), 0, &[]).expect("tick");
     assert_eq!(views[0].condition, EnvelopeCondition::Suspended);
     assert_eq!(views[0].trial_used_basis_points, 5_000);
     let spans =
@@ -3243,6 +3247,243 @@ fn m5_env7_envelope_from_trial_job_usage_account_signal_hard_stop() {
     assert_eq!(spans.len(), 1, "{spans:?}");
     assert_eq!(spans[0].1, SuspensionCauseKind::ExternalExhaustion);
     assert!(intake_closed(&conn));
+}
+
+/// F-ENV7／m5-owner-39：保留任一凍結 builder 的額度，就不能關閉全域派工。
+#[test]
+fn m5_env7_one_available_builder_prevents_account_hard_stop() {
+    for survivor in [HarnessKind::Claude, HarnessKind::Pi, HarnessKind::Copilot] {
+        let site = Site::new(true);
+        let mut freeze = FreezeBundle::valid(&site).freeze;
+        freeze.envelope.per_harness = account_envelope_rows();
+        freeze.freeze_digest = freeze_digest(&freeze);
+        install_freeze_direct(&site, &freeze);
+        let conn = site_connection(&site);
+        let exhausted: Vec<_> = [
+            (HarnessKind::Claude, None),
+            (HarnessKind::Pi, Some("vertex".into())),
+            (HarnessKind::Copilot, None),
+        ]
+        .into_iter()
+        .filter(|(harness, _)| *harness != survivor)
+        .collect();
+        let views = envelope_observe_tick(&conn, unix_now(), &exhausted, 0, &[]).unwrap();
+        assert!(
+            views.iter().all(|view| !view.account_exhausted),
+            "{survivor:?}: {views:?}"
+        );
+        assert!(views
+            .iter()
+            .all(|view| view.condition == EnvelopeCondition::Within));
+        assert!(!intake_closed(&conn));
+        assert!(thala_daemon::gates::dispatch_open(&conn).unwrap());
+        assert!(
+            thala_store::facts::load_suspension_spans(&conn, &freeze.freeze_digest)
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+fn m5_env7_sparse_envelope_cannot_erase_available_route_builders() {
+    let site = Site::new(true);
+    let mut freeze = FreezeBundle::valid(&site).freeze;
+    freeze.envelope.per_harness = vec![account_envelope_rows().pop().unwrap()];
+    freeze.freeze_digest = freeze_digest(&freeze);
+    install_freeze_direct(&site, &freeze);
+    let conn = site_connection(&site);
+    let views =
+        envelope_observe_tick(&conn, unix_now(), &[(HarnessKind::Copilot, None)], 0, &[]).unwrap();
+    assert!(!views[0].account_exhausted);
+    assert!(!intake_closed(&conn));
+    assert!(thala_daemon::gates::dispatch_open(&conn).unwrap());
+}
+
+#[test]
+fn m5_env7_unfrozen_pi_profile_cannot_prove_all_route_builders_exhausted() {
+    let site = Site::new(true);
+    let mut freeze = FreezeBundle::valid(&site).freeze;
+    freeze.envelope.per_harness = account_envelope_rows();
+    freeze
+        .envelope
+        .per_harness
+        .retain(|row| row.harness != HarnessKind::Pi);
+    freeze.freeze_digest = freeze_digest(&freeze);
+    install_freeze_direct(&site, &freeze);
+    let conn = site_connection(&site);
+    let views = envelope_observe_tick(
+        &conn,
+        unix_now(),
+        &[
+            (HarnessKind::Claude, None),
+            (HarnessKind::Copilot, None),
+            (HarnessKind::Pi, Some("unfrozen-profile".into())),
+        ],
+        0,
+        &[],
+    )
+    .unwrap();
+    assert!(views.iter().all(|view| !view.account_exhausted));
+    assert!(thala_daemon::gates::dispatch_open(&conn).unwrap());
+}
+
+fn account_envelope_rows() -> Vec<HarnessEnvelopeRecord> {
+    [
+        (HarnessKind::Claude, "claude-haiku-5-5", None),
+        (HarnessKind::Pi, "gemini-4-argon", Some("vertex")),
+        (HarnessKind::Copilot, "mai-code-1.1-flash", None),
+    ]
+    .into_iter()
+    .map(|(harness, model, profile)| HarnessEnvelopeRecord {
+        harness,
+        model: Some(model.into()),
+        profile: profile.map(str::to_owned),
+        limit: EnvelopeLimitKind::Requests(100),
+    })
+    .collect()
+}
+
+/// 真實 store 的 weekly_quota_exhausted 結果必須走完 daemon 觀測與 CLI resume，
+/// 不能只在測試入口濾掉 Copilot 訊號。選模仍能從原始 job result 辨識不可用模型。
+#[test]
+fn m5_env7_copilot_quota_exhausted_keeps_dispatch_and_resume_open() {
+    let site = Site::new(true);
+    let mut freeze = FreezeBundle::valid(&site).freeze;
+    freeze.target_repo = ClaimFactsBuilder::new("cov-root")
+        .build()
+        .claim
+        .repo
+        .to_string();
+    freeze.envelope.per_harness = account_envelope_rows();
+    freeze.freeze_digest = freeze_digest(&freeze);
+    install_freeze_direct(&site, &freeze);
+    let conn = site_connection(&site);
+    let workflow: Workflow = serde_json::from_str(include_str!(
+        "../../thala-domain/tests/fixtures/workflow/multi_producer_integrate.json"
+    ))
+    .unwrap();
+    let lane = thala_store::write::open_measurement_lane(
+        &conn,
+        LaneKind::Coverage,
+        "Copilot quota regression",
+        None,
+        "so-1",
+        unix_now(),
+    )
+    .unwrap();
+    let claim = submit_coverage(&conn, &freeze, &workflow, &lane.lane_id, 1).unwrap();
+    trial_job(
+        &conn,
+        &claim,
+        "copilot-empty",
+        ("copilot", "mai-code-1.1-flash", None),
+        0,
+        "terminal",
+    );
+    let job = thala_store::facts::load_jobs(&conn, &claim)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let binding = thala_domain::job::JobResultBinding {
+        job: job.r#ref,
+        stage_contract_digest: job.stage_contract_digest,
+        input_manifest_digest: job.input.digest(),
+        runtime_instance_id: "rt-copilot-quota".into(),
+        resolved_agent_model: job.agent_model,
+        actual_build: None,
+    };
+    conn.execute(
+        "INSERT INTO job_results(job_id, attempt, result_seq, binding_json, outcome,
+                                 failure_class, acceptance, terminal_exit)
+         VALUES ('copilot-empty', 1, 1, ?1, 'failed', 'weekly_quota_exhausted', 'applied', 1)",
+        [serde_json::to_string(&binding).unwrap()],
+    )
+    .unwrap();
+    use thala_daemon::cli_m5::trial_envelope::{daemon_envelope_tick, detect_account_exhausted};
+    assert!(detect_account_exhausted(&conn, &site.config)
+        .unwrap()
+        .contains(&(HarnessKind::Copilot, None)));
+    for elapsed in [0, freeze.envelope.throttle_suspend_secs + 1] {
+        let views = daemon_envelope_tick(&conn, &site.config, unix_now() + elapsed).unwrap();
+        assert!(
+            views.iter().all(|view| !view.account_exhausted),
+            "{views:?}"
+        );
+        assert!(!intake_closed(&conn));
+        assert!(thala_daemon::gates::dispatch_open(&conn).unwrap());
+        assert!(
+            thala_store::facts::load_suspension_spans(&conn, &freeze.freeze_digest)
+                .unwrap()
+                .is_empty()
+        );
+    }
+    let out = run_lane(
+        &site.runtime,
+        &site.config,
+        &["envelope", "suspend", "--reason", "manual"],
+    );
+    assert!(out.status.success(), "{out:?}");
+    let out = run_lane(
+        &site.runtime,
+        &site.config,
+        &["envelope", "resume", "--note", "other builders available"],
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert!(!intake_closed(&conn));
+    assert!(thala_daemon::gates::dispatch_open(&conn).unwrap());
+}
+
+/// NoCopilot 的 Copilot 帳號仍可用，也不能掩蓋路由 builder 全數耗盡。
+#[test]
+fn m5_env7_all_route_builders_exhausted_honors_no_copilot() {
+    for route in [RouteVersionKind::Full, RouteVersionKind::NoCopilot] {
+        let site = Site::new(true);
+        let mut freeze = FreezeBundle::valid(&site).freeze;
+        freeze.route_version = route;
+        freeze.envelope.per_harness = account_envelope_rows();
+        freeze.freeze_digest = freeze_digest(&freeze);
+        install_freeze_direct(&site, &freeze);
+        let conn = site_connection(&site);
+        let mut exhausted = builder_accounts_exhausted();
+        if route == RouteVersionKind::NoCopilot {
+            exhausted.retain(|(harness, _)| *harness != HarnessKind::Copilot);
+        }
+        let views = envelope_observe_tick(&conn, unix_now(), &exhausted, 0, &[]).unwrap();
+        assert!(views.iter().any(|view| view.account_exhausted));
+        assert!(intake_closed(&conn));
+        assert!(!thala_daemon::gates::dispatch_open(&conn).unwrap());
+        let spans =
+            thala_store::facts::load_suspension_spans(&conn, &freeze.freeze_digest).unwrap();
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].1, SuspensionCauseKind::ExternalExhaustion);
+    }
+}
+
+/// 帳號層級耗盡的 job 結果；所有資料仍寫在隔離的測試 state。
+fn account_quota_exhaustion(conn: &Connection, claim: &ClaimId, harness: &str, model: &str) {
+    let name = format!("external-{harness}-quota");
+    trial_job(conn, claim, &name, (harness, model, None), 0, "terminal");
+    let job = thala_store::facts::load_jobs(conn, claim)
+        .unwrap()
+        .into_iter()
+        .find(|job| job.r#ref.job.as_ref() == name)
+        .unwrap();
+    let binding = thala_domain::job::JobResultBinding {
+        job: job.r#ref,
+        stage_contract_digest: job.stage_contract_digest,
+        input_manifest_digest: job.input.digest(),
+        runtime_instance_id: "rt-external-quota".into(),
+        resolved_agent_model: job.agent_model,
+        actual_build: None,
+    };
+    conn.execute(
+        "INSERT INTO job_results(job_id, attempt, result_seq, binding_json, outcome,
+                                 failure_class, acceptance, terminal_exit)
+         VALUES (?1, 1, 1, ?2, 'failed', 'weekly_quota_exhausted', 'applied', 1)",
+        params![name, serde_json::to_string(&binding).unwrap()],
+    )
+    .unwrap();
 }
 
 /// F-ENV7 反例（審查 #8）：略過任一不可觀測的試跑 token 用量會假報 Within。
@@ -4270,6 +4511,9 @@ fn m5_env6_cli_status_detects_account_exhaustion_and_auto_suspends() {
             [],
         )
         .expect("reserve budget all");
+        // r7：Pi 耗盡本身不再停全域，正例需其餘路由 builder 也耗盡。
+        account_quota_exhaustion(&conn, &claim, "claude", "claude-haiku-5-5");
+        account_quota_exhaustion(&conn, &claim, "copilot", "mai-code-1.1-flash");
     }
 
     // 從正式 CLI 執行入口驅動
@@ -4317,18 +4561,26 @@ fn m5_env6_cli_status_detects_account_exhaustion_and_auto_suspends() {
 fn m5_env6_cli_status_claude_quota_snapshot_exhausted_triggers_suspend() {
     let site = Site::new(true);
     let mut bundle = FreezeBundle::valid(&site);
+    // Claude 快照驅動本列；其餘 builder 帳號耗盡由外部 job 結果提供。
+    bundle.freeze.envelope.per_harness = vec![HarnessEnvelopeRecord {
+        harness: HarnessKind::Claude,
+        model: Some("claude-haiku-5-5".into()),
+        profile: None,
+        limit: EnvelopeLimitKind::Requests(100),
+    }];
     bundle
         .freeze
         .envelope
         .per_harness
         .push(HarnessEnvelopeRecord {
-            harness: HarnessKind::Claude,
-            model: Some("claude-haiku-5-5".into()),
+            harness: HarnessKind::Pi,
+            model: Some("gemini-4-argon".into()),
             profile: None,
             limit: EnvelopeLimitKind::Requests(100),
         });
     bundle.reseal();
     install_freeze_direct(&site, &bundle.freeze);
+    let claim = submit_cohort(&site, 1, &full_registry(&site)).expect("cohort claim");
     {
         let conn = site_connection(&site);
         // 種入 Claude 的 Quota 快照：weekly_remaining_pct = Some(0)
@@ -4357,6 +4609,8 @@ fn m5_env6_cli_status_claude_quota_snapshot_exhausted_triggers_suspend() {
             1000,
         )
         .expect("insert claude quota snapshot");
+        account_quota_exhaustion(&conn, &claim, "pi", "gemini-4-argon");
+        account_quota_exhaustion(&conn, &claim, "copilot", "mai-code-1.1-flash");
     }
 
     // 從正式 CLI status 驅動
@@ -5110,7 +5364,14 @@ fn m5_env7_claude_weekly_usage_uses_job_tokens_and_account_only_hard_stops() {
         .claim
         .repo
         .to_string();
-    let freeze = claude_weekly_freeze(lane_freeze(&template, &repo), 4, Some(4));
+    let mut freeze = claude_weekly_freeze(lane_freeze(&template, &repo), 4, Some(4));
+    freeze.envelope.per_harness.push(HarnessEnvelopeRecord {
+        harness: HarnessKind::Pi,
+        model: Some("gemini-4-argon".into()),
+        profile: Some("vertex".into()),
+        limit: EnvelopeLimitKind::Requests(100),
+    });
+    freeze.freeze_digest = freeze_digest(&freeze);
     let conn = open_in_memory().unwrap();
     thala_store::write::install_measurement_freeze(&conn, &freeze, 500).unwrap();
     let workflow: Workflow = serde_json::from_str(include_str!(
@@ -5167,7 +5428,7 @@ fn m5_env7_claude_weekly_usage_uses_job_tokens_and_account_only_hard_stops() {
     assert_eq!(views[0].condition, EnvelopeCondition::Within);
     assert!(!intake_closed(&conn));
     let views =
-        envelope_observe_tick(&conn, 20_400, &[(HarnessKind::Claude, None)], 0, &[]).unwrap();
+        envelope_observe_tick(&conn, 20_400, &builder_accounts_exhausted(), 0, &[]).unwrap();
     assert_eq!(views[0].trial_used_basis_points, 5_000);
     assert!(views[0].account_exhausted);
     assert_eq!(views[0].condition, EnvelopeCondition::Suspended);

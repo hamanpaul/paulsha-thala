@@ -2,7 +2,8 @@
 //!
 //! 每個 tick（daemon 或 CLI 呼叫）依序做：
 //! 1. 以凍結後試跑 job 的 `job_usage` 累計算每個 `per_harness` 列的**試跑自身**占比（§9.6 r2）；
-//!    帳號層級耗盡訊號只作硬停止，不併入占比。對照臂（`DirectSubagent`）併入**同一列**，不另開包絡。
+//!    帳號層級耗盡訊號不併入占比；僅凍結路由的全部 builder 耗盡時才硬停止（m5-owner-39）。
+//!    對照臂（`DirectSubagent`）併入**同一列**，不另開包絡。
 //! 2. 任一列 `Suspended` 時：關閉 intake 與派工（`IntakeClosed` 與 `Drain` 閘門，I-ENV、§9.6(4)），
 //!    再於尚無未結束 span 時開 `suspension_spans`（試跑自身 ≥100% → `envelope_trial_usage`；未達但帳號耗盡 → `external_exhaustion`）。
 //!    已在跑的 job 不取消（不寫 `job_cancel_requests`）。手動暫停同樣關 intake 與派工，cause 為 `manual`（不扣 wall time）。
@@ -49,7 +50,8 @@ struct EnvelopeRowUsage {
 
 /// 一次包絡觀測 tick。
 ///
-/// - `account_exhausted`：帳號層級額度來源回報耗盡的 `(harness, api profile)`。
+/// - `account_exhausted`：帳號層級額度來源回報耗盡的 `(harness, api profile)`；
+///   單一帳號不可用交由選模降級，全部凍結 builder 帳號耗盡才產生硬停止觀測。
 /// - `extra_usage_kilo_tokens`：尚未歸到單一列的額外千 token，加到**每一個** token 計量列（fail-closed）。
 /// - `control_samples`：對照臂樣本。只計 `DirectSubagent`，且必須恰對到一列（harness，以及列有 model 時的 model）。
 ///   樣本沒有 profile；對到 0 列或多列 → `REFUSED`。`Unobservable` 沒有規格給的包絡預留上限 → `REFUSED`。
@@ -145,7 +147,7 @@ pub fn detect_account_exhausted(
         exhausted.push((HarnessKind::Claude, None));
     }
 
-    // 3. Copilot 額度耗盡檢查
+    // 3. Copilot 額度耗盡訊號；不單獨觸發全域暫停（m5-owner-39）。
     let mut copilot_stmt = conn.prepare(
         "SELECT r.failure_class FROM job_results r
          JOIN jobs j ON r.job_id = j.job_id AND r.attempt = j.attempt
@@ -517,6 +519,7 @@ fn calculate_rows(
     // 歸屬失敗不得先寫暫停或觀測列。
     validate_control_samples(&freeze.envelope.per_harness, control_samples)?;
     let usage = thala_store::facts::trial_job_usage_since_freeze(conn, &freeze.freeze_digest)?;
+    let builders_exhausted = all_frozen_builders_exhausted(freeze, account_exhausted)?;
 
     let mut rows = Vec::with_capacity(freeze.envelope.per_harness.len());
     for (row, rate) in freeze.envelope.per_harness.iter().zip(rates) {
@@ -548,9 +551,10 @@ fn calculate_rows(
         };
         let prev_max_bp = max_observed_bp_since_freeze(conn, row.harness, row.profile.as_deref())?;
         let used_bp = basis_points(used, limit)?.max(prev_max_bp);
-        let account = account_exhausted
-            .iter()
-            .any(|(harness, profile)| *harness == row.harness && *profile == row.profile);
+        let account = builders_exhausted
+            && account_exhausted
+                .iter()
+                .any(|(harness, profile)| *harness == row.harness && *profile == row.profile);
         let base = envelope_condition(used_bp, &freeze.envelope);
         let trial_over = base == EnvelopeCondition::Suspended;
         let view = EnvelopeUsageView {
@@ -575,6 +579,48 @@ fn calculate_rows(
     }
 
     Ok(rows)
+}
+
+/// m5-owner-39：覆核完整凍結路由 roster，包絡列不得縮小 builder 候選集合。
+/// reviewer-only 模型與 NoCopilot 的 Copilot 不算 builder；同模型的多個 profile 逐一覆核。
+/// 單點耗盡保留原始來源供選模降級，不轉成會關閉全域閘門的 account_exhausted 觀測。
+fn all_frozen_builders_exhausted(
+    freeze: &MeasurementFreezeRecord,
+    exhausted: &[(HarnessKind, Option<String>)],
+) -> Result<bool, StoreError> {
+    let (builders, _) = super::trial_preflight::route_roster(freeze.route_version);
+    for builder in &builders {
+        let mut covered = false;
+        for row in &freeze.envelope.per_harness {
+            if harness_tag(row.harness)? != builder.harness
+                || row
+                    .model
+                    .as_ref()
+                    .is_some_and(|model| *model != builder.model)
+            {
+                continue;
+            }
+            covered = true;
+            if !exhausted
+                .iter()
+                .any(|(harness, profile)| *harness == row.harness && *profile == row.profile)
+            {
+                return Ok(false);
+            }
+        }
+        // 未列用量的訂閱候選仍須有自身帳號耗盡訊號。
+        // Pi 依 profile 計量，缺列時無法證明是哪個候選帳號，不得借用其他 profile 的訊號。
+        if !covered
+            && (builder.harness == "pi"
+                || !exhausted.iter().any(|(harness, profile)| {
+                    profile.is_none()
+                        && harness_tag(*harness).is_ok_and(|tag| tag == builder.harness)
+                }))
+        {
+            return Ok(false);
+        }
+    }
+    Ok(!builders.is_empty())
 }
 
 /// 只讀目錄下一層的 `*.json`（檔名排序）。解析失敗只報檔名。

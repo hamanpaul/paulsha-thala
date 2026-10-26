@@ -2442,15 +2442,78 @@ fn m5_pre1_collector_to_real_cli_success_and_failure() {
     fs::write(&jev_key, "0123456789abcdef0123456789abcdef\n").unwrap();
 
     // 呼叫 host collector 腳本取得 HostFacts
-    let run_collector = |work_repo: &Path, jev_dir: Option<&Path>| -> Value {
+    let run_collector = |work_repo: &Path, jev_dir: Option<&Path>, recent_answer: bool| -> Value {
         let work_tmp = tempfile::tempdir().unwrap();
         let in_dir = work_tmp.path().join("in");
         fs::create_dir_all(&in_dir).unwrap();
 
+        // 只在 tempdir 準備容器路徑；執行真正的 Python 檢查，不固定回覆 ok。
+        let container_root = work_tmp.path().join("container");
+        let config_dir = container_root.join("etc/thala");
+        let state_dir = container_root.join("state");
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::write(
+            config_dir.join("daemon.json"),
+            json!({
+                "judgment_providers": [{"monthly_cost_cap_micros": 1}],
+                "shadow_routes": {
+                    "claim_spec": "jev", "stage_plan": "jev",
+                    "stage_gate": "jev", "ship_candidate": "jev"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let conn = Connection::open(state_dir.join("state.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE judgment_provider_calls (outcome TEXT, started_unix_ms INTEGER);",
+        )
+        .unwrap();
+        if recent_answer {
+            conn.execute(
+                "INSERT INTO judgment_provider_calls VALUES ('answer', ?1)",
+                [unix_ms()],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
         let bin_dir = work_tmp.path().join("bin");
         fs::create_dir_all(&bin_dir).unwrap();
         let docker_stub = bin_dir.join("docker");
-        fs::write(&docker_stub, "#!/bin/sh\nprintf 'ok\\n'\n").unwrap();
+        fs::write(
+            &docker_stub,
+            r#"#!/usr/bin/env python3
+import os, pathlib, sys
+
+args = sys.argv[1:]
+if not args or args.pop(0) != "exec":
+    sys.exit(1)
+interactive = False
+while args and args[0].startswith("-"):
+    option = args.pop(0)
+    if option == "-i":
+        interactive = True
+    elif option == "--user" and args:
+        args.pop(0)
+    else:
+        sys.exit(1)
+if not args:
+    sys.exit(1)
+args.pop(0)  # container name
+if args != ["python3", "-"]:
+    sys.exit(1)  # fixture 沒有容器內的 WP-F commit 或備援金鑰
+
+# docker exec 沒有 -i 時，容器的 stdin 是 EOF；有 -i 才轉送 heredoc。
+program = sys.stdin.read() if interactive else ""
+root = pathlib.Path(os.environ["THALA_TEST_JUDGMENT_ROOT"])
+for path in ("/etc/thala/daemon.json", "/opt/thala/daemon.default.json", "/state/state.db"):
+    program = program.replace(path, str(root / path.lstrip("/")))
+exec(compile(program, "<container judgment check>", "exec"))
+"#,
+        )
+        .unwrap();
         #[cfg(unix)]
         fs::set_permissions(
             &docker_stub,
@@ -2482,6 +2545,8 @@ fn m5_pre1_collector_to_real_cli_success_and_failure() {
         let out = Command::new("bash")
             .arg("-c")
             .arg(&script)
+            .env("HOME", work_tmp.path())
+            .env("THALA_TEST_JUDGMENT_ROOT", &container_root)
             .current_dir(work_repo)
             .output()
             .unwrap();
@@ -2493,7 +2558,7 @@ fn m5_pre1_collector_to_real_cli_success_and_failure() {
         serde_json::from_slice(&out.stdout).unwrap()
     };
 
-    let collector_facts = run_collector(repo_dir, Some(&host_dir));
+    let collector_facts = run_collector(repo_dir, Some(&host_dir), true);
     assert_eq!(
         collector_facts.get("flaky_prerequisite_merged"),
         Some(&json!(true)),
@@ -2502,7 +2567,7 @@ fn m5_pre1_collector_to_real_cli_success_and_failure() {
     assert_eq!(
         collector_facts.get("judgment"),
         Some(&json!(true)),
-        "JEV 金鑰合格且 stub docker 回覆 ok 時 collector 應產出 true"
+        "JEV 金鑰合格、設定與近期 answer 合格時 collector 應產出 true"
     );
 
     // 成功鏈路：由 collector 採集的事實傳入真 CLI
@@ -2545,7 +2610,7 @@ fn m5_pre1_collector_to_real_cli_success_and_failure() {
         .output()
         .unwrap();
 
-    let fail_facts_a = run_collector(clean_repo.path(), Some(&host_dir));
+    let fail_facts_a = run_collector(clean_repo.path(), Some(&host_dir), true);
     assert_eq!(
         fail_facts_a.get("flaky_prerequisite_merged"),
         Some(&json!(false)),
@@ -2560,7 +2625,7 @@ fn m5_pre1_collector_to_real_cli_success_and_failure() {
     assert_eq!(preflight_check(&view, "flaky_prerequisite").0, "fail");
 
     // 失敗鏈路 B：無 JEV 金鑰時退化為 fail
-    let fail_facts_b = run_collector(repo_dir, None);
+    let fail_facts_b = run_collector(repo_dir, None, true);
     assert_eq!(
         fail_facts_b.get("judgment"),
         Some(&json!(false)),
@@ -2569,6 +2634,21 @@ fn m5_pre1_collector_to_real_cli_success_and_failure() {
     let mut host_fail_b = host.clone();
     host_fail_b["judgment"] = json!(false);
     let output = run_preflight(&site, &host_fail_b.to_string(), true);
+    assert_eq!(output.status.code(), Some(3));
+    let view: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(view["ready"], false);
+    assert_eq!(preflight_check(&view, "judgment_provider").0, "fail");
+
+    // 失敗鏈路 C：金鑰存在但 DB 沒有近期 answer，真正的檢查程式必須拒絕。
+    let fail_facts_c = run_collector(repo_dir, Some(&host_dir), false);
+    assert_eq!(
+        fail_facts_c.get("judgment"),
+        Some(&json!(false)),
+        "缺少 answer 時 collector 應產出 false: {fail_facts_c}"
+    );
+    let mut host_fail_c = host;
+    host_fail_c["judgment"] = fail_facts_c["judgment"].clone();
+    let output = run_preflight(&site, &host_fail_c.to_string(), true);
     assert_eq!(output.status.code(), Some(3));
     let view: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(view["ready"], false);

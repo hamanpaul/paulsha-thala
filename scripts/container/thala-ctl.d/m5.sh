@@ -363,7 +363,7 @@ thala_ctl_m5_check_judgment() {
 
   # 2. 容器內檢查：daemon 設定 (judgment_providers, shadow_routes)、DB 呼叫紀錄 (24h 內 answer)
   local result=""
-  result="$(docker exec --user thala-core "${THALA_CONTAINER:-thala-runtime}" python3 - 2>/dev/null <<'PY' || true
+  result="$(docker exec -i --user thala-core "${THALA_CONTAINER:-thala-runtime}" python3 - 2>/dev/null <<'PY' || true
 import json, os, pathlib, sqlite3, sys, time
 
 cfg_path = "/etc/thala/daemon.json" if os.path.exists("/etc/thala/daemon.json") else "/opt/thala/daemon.default.json"

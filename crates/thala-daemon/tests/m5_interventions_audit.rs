@@ -1592,6 +1592,115 @@ fn m5_chd19_store_spawned_child_is_paired() {
     );
 }
 
+/// WP5 claim ID regression: real Core/store-spawned children must pass record, ManualRecovery
+/// input parsing, and ops classification with the canonical `<parent>~<name>` ID.
+#[test]
+fn m5_wp5_intervention_paths_accept_store_spawned_child_claim_id() {
+    let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
+    let ops_path = runtime.root.path().join("child-ops.jsonl");
+    let config = config_with_ops_log(&runtime, Some(&ops_path));
+    let (store, _freeze) = seed_parent_with_freeze(&config, "claim-wp5-child");
+    let facts = thala_store::facts::load_claim_facts(&store, &ClaimId::from("claim-wp5-child"))
+        .expect("load parent claim facts");
+    let intent = child_spawn_evaluation(&facts, &ChildName::from("research"))
+        .expect("evaluate child spawn intent");
+    let child = thala_store::write::spawn_child_claim(&store, &intent, now_unix())
+        .expect("spawn child claim")
+        .expect("child claim created");
+    assert_eq!(child.child.as_ref(), "claim-wp5-child~research");
+
+    // `record` stores the spawned child ID as an ordinary claim-bound intervention.
+    let recorded = common::cli::run(
+        &runtime,
+        &config,
+        &record_args(Some(child.child.as_ref()), "manual_retry", &[]),
+    )
+    .expect("run intervention record for spawned child");
+    assert_eq!(
+        recorded.status.code(),
+        Some(0),
+        "{}",
+        stderr_text(&recorded)
+    );
+    let stored = thala_store::facts::load_interventions(&store)
+        .expect("load interventions")
+        .into_iter()
+        .find(|record| record.claim.as_ref() == Some(&child.child))
+        .expect("child intervention was recorded");
+    assert_eq!(stored.kind, InterventionKind::ManualRetry);
+
+    // The ManualRecovery route must get past claim ID validation. This freshly spawned claim
+    // has no open question yet, so the expected REFUSED comes from question lookup, not parsing.
+    let answer = runtime.root.path().join("child-answer.json");
+    fs::write(&answer, br#"{"reject":{"reason":"fixture"}}"#)
+        .expect("write isolated answer fixture");
+    let answered = common::cli::run(
+        &runtime,
+        &config,
+        &[
+            "intervene",
+            "record",
+            "--claim",
+            child.child.as_ref(),
+            "--kind",
+            "manual_retry",
+            "--detail",
+            "child manual recovery",
+            "--answer",
+            answer.to_str().expect("UTF-8 temp path"),
+            "--question",
+            "0",
+        ],
+    )
+    .expect("run ManualRecovery route for spawned child");
+    assert_eq!(
+        answered.status.code(),
+        Some(3),
+        "{}",
+        stderr_text(&answered)
+    );
+    assert!(
+        stderr_text(&answered).contains("目前沒有可回答的問題")
+            || stderr_text(&answered).contains("問題索引不存在或已失效"),
+        "child ID should pass validation before the missing-question refusal: {}",
+        stderr_text(&answered)
+    );
+
+    // `unclassified --classify` reads the same claim ID from the ops record and persists it.
+    write_ops_log(
+        &ops_path,
+        &chain_of(&[op_row(
+            "op-child-restart",
+            "restart",
+            &[],
+            Some(child.child.as_ref()),
+        )]),
+    );
+    let classified = common::cli::run(
+        &runtime,
+        &config,
+        &classify_args("op-child-restart", Some("manual_retry"), None),
+    )
+    .expect("run ops classification for spawned child");
+    assert_eq!(
+        classified.status.code(),
+        Some(0),
+        "{}",
+        stderr_text(&classified)
+    );
+    let classified_row = classified_row(&store, "op-child-restart")
+        .expect("classified child operation was recorded");
+    assert_eq!(classified_row.0, "manual_retry");
+    assert_eq!(
+        thala_store::facts::load_interventions(&store)
+            .expect("load interventions")
+            .into_iter()
+            .find(|record| record.op_id.as_deref() == Some("op-child-restart"))
+            .and_then(|record| record.claim),
+        Some(child.child)
+    );
+}
+
 // ---- WP5-5：基線重設與 owner 誤報沖銷（§6.6 第 4～5 點；F-WIT4、F-WIT7、F-MUT6）----
 
 /// 模擬 store 漏算一筆 witness bump；透過 store 連線改計數，避免另外製造未成對 mutation。

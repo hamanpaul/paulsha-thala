@@ -683,7 +683,7 @@ fn authorize_launch(
             return Err(store_io(error));
         }
     };
-    if thala_domain::measurement::provider_of(&job.agent_model, &config.api_profiles)
+    if crate::harvest::classified_provider(&job.agent_model, config)
         .is_some_and(|provider| deadlines.get(&provider).is_some_and(|until| now < *until))
     {
         drop(authorization);

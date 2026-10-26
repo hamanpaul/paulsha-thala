@@ -949,7 +949,7 @@ fn derive_core_step_for_tick(
         .chain(available_facts.latest_authorization.as_mut())
     {
         authorization.allowed_agent_models.retain(|model| {
-            let until = thala_domain::measurement::provider_of(model, &config.api_profiles)
+            let until = crate::harvest::classified_provider(model, config)
                 .and_then(|provider| deadlines.get(&provider));
             if let Some(until) = until {
                 excluded.insert(model.clone(), format!("provider 限流退避或冷卻至 {until}"));

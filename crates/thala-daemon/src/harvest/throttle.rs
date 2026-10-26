@@ -158,14 +158,23 @@ fn provider_successes(
     for row in rows {
         let (time, binding) = row?;
         let binding: JobResultBinding = serde_json::from_str(&binding)?;
-        if let Some(provider) = thala_domain::measurement::provider_of(
-            &binding.resolved_agent_model,
-            &config.api_profiles,
-        ) {
+        if let Some(provider) = classified_provider(&binding.resolved_agent_model, config) {
             successes.entry(provider).or_default().push(time);
         }
     }
     Ok(successes)
+}
+
+/// WP7 後 `provider_of` 回 `ProviderClassKind`；限流只對已分類 provider 計算，
+/// `Unclassified`（如 LiteLLM）與缺失／不合法 profile 不產生 provider 退避。
+pub(crate) fn classified_provider(
+    model: &AgentModel,
+    config: &DaemonConfig,
+) -> Option<ProviderKind> {
+    match thala_domain::measurement::provider_of(model, &config.api_profiles) {
+        Some(thala_domain::measurement::ProviderClassKind::Classified(kind)) => Some(kind),
+        _ => None,
+    }
 }
 
 fn builder_providers(
@@ -199,12 +208,12 @@ fn builder_providers(
                         && entry.model.as_deref().map_or(true, |name| name == model)
                 })
                 .then(|| {
-                    thala_domain::measurement::provider_of(
+                    classified_provider(
                         &AgentModel {
                             harness: harness.into(),
                             model: model.into(),
                         },
-                        &config.api_profiles,
+                        config,
                     )
                 })
                 .flatten()
@@ -335,9 +344,7 @@ pub(super) fn record_throttle_with_fence(
     if !terminal_markers.contains(&FailureMarker::RateLimited) {
         return Ok(());
     }
-    let Some(provider) =
-        thala_domain::measurement::provider_of(&launch.agent_model, &config.api_profiles)
-    else {
+    let Some(provider) = classified_provider(&launch.agent_model, config) else {
         return Ok(());
     };
 
@@ -489,6 +496,9 @@ pub(super) mod tests {
                 1000,
                 Some("p"),
                 Some(Units(10)),
+                &thala_domain::measurement::provider_of(&job.agent_model, &config.api_profiles)
+                    .map(|provider| BTreeMap::from([(job.agent_model.clone(), provider)]))
+                    .unwrap_or_default(),
             )
             .unwrap(),
             thala_store::write::DispatchOutcome::Dispatched

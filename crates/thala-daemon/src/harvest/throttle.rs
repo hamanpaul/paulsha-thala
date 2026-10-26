@@ -2,10 +2,12 @@
 
 use std::collections::BTreeSet;
 use std::io;
+#[cfg(all(test, unix))]
 use std::path::Path;
 
 use thala_domain::agent::FailureMarker;
 use thala_domain::job::{FailureClass, JobOutcome, JobResultBinding, LaunchKind, LaunchRecord};
+use thala_domain::release::DispatchGateReason;
 use thala_domain::trial::{
     throttle_condition, ProviderKind, ProviderThrottleRecord, SuspensionCauseKind,
     ThrottleCondition, TrialEnvelopeRecord,
@@ -13,6 +15,8 @@ use thala_domain::trial::{
 use thala_store::connection::{Connection, StoreError};
 
 use crate::config::DaemonConfig;
+
+const THROTTLE_ORIGIN: &str = "core-provider-throttle";
 
 fn derive_throttle_state(
     events_for_provider: &[ProviderThrottleRecord],
@@ -118,13 +122,14 @@ fn suspend_after_throttle(
     }
 }
 
-/// 在 harvest 交易提交後記錄 provider 限流事件（F-THR1）。
+/// 在 harvest 交易提交前記錄 provider 限流事件（F-THR1）。
 ///
 /// 僅當 launch.kind 為 Harness、outcome 為 Failed(RateLimited) 且有 RateLimited marker 時，
 /// 以 provider_of 求 ProviderKind（None 則不寫、不報錯），寫一列 ProviderThrottleRecord。
 /// 事件寫入後推導冷卻；達門檻且無未結束的 provider_throttle 時段則暫停（F-THR3／F-THR4）。
-/// 寫入失敗不得讓 harvest 失敗（記到 core.log）。
-pub(super) fn record_throttle_after_harvest(
+/// 未收取的 launched job 是持久化的待處理紀錄：事件依 job／attempt 去重，暫停可重試。
+/// 寫入未完成時保留 Drain，讓下輪先派工、後 harvest 的 Core 也不能繼續派工。
+pub(super) fn record_throttle_before_harvest(
     connection: &Connection,
     config: &DaemonConfig,
     launch: &LaunchRecord,
@@ -156,21 +161,43 @@ pub(super) fn record_throttle_after_harvest(
         job: Some(launch.job.clone()),
     };
 
-    if let Err(error) = thala_store::write::record_provider_throttle(connection, &record)
-        .and_then(|_| suspend_after_throttle(connection, config, provider, now))
-    {
-        let _ = (|| -> io::Result<()> {
-            use std::io::Write;
-            let path = Path::new(&config.paths.state_dir).join("core.log");
-            crate::retention::rotate_log_file(&path, config.log_file_max_bytes)?;
-            let mut log = crate::envelope_io::append_log(path)?;
-            writeln!(
-                log,
-                "provider 限流事件或暫停寫入失敗：{}@{}: {error}",
-                launch.job.job, launch.job.attempt
-            )
-        })();
+    thala_store::write::set_dispatch_gate(
+        connection,
+        DispatchGateReason::Drain,
+        THROTTLE_ORIGIN,
+        "provider 限流事件或暫停待寫入",
+        true,
+    )
+    .map_err(super::store_error)?;
+    // Core is the single collector. Do not allocate a second event (or shift its
+    // observation time) when a crash interrupted the following suspension/harvest.
+    let recorded: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM provider_throttle_events
+             WHERE job_id = ?1 AND attempt = ?2 AND provider = ?3)",
+            rusqlite::params![
+                launch.job.job.as_ref(),
+                launch.job.attempt,
+                serde_json::to_value(provider)
+                    .map_err(super::store_error)?
+                    .as_str(),
+            ],
+            |row| row.get(0),
+        )
+        .map_err(super::store_error)?;
+    if !recorded {
+        thala_store::write::record_provider_throttle(connection, &record)
+            .map_err(super::store_error)?;
     }
+    suspend_after_throttle(connection, config, provider, now).map_err(super::store_error)?;
+    // A pre-existing operator/restart Drain is not ours to clear.
+    thala_store::write::close_dispatch_gate_origin(
+        connection,
+        DispatchGateReason::Drain,
+        THROTTLE_ORIGIN,
+        false,
+    )
+    .map_err(super::store_error)?;
 
     Ok(())
 }
@@ -217,7 +244,7 @@ mod tests {
         failure_markers: BTreeSet<FailureMarker>,
         rate_limit_retry_after_secs: Option<u64>,
         now: u64,
-    ) {
+    ) -> io::Result<()> {
         let job = Job {
             r#ref: JobRef {
                 job: JobId::from(job_id),
@@ -418,14 +445,18 @@ mod tests {
             &job,
             now,
         )
-        .unwrap();
     }
 
-    #[test]
     #[cfg(unix)]
-    fn m5_thr1_429_classified_rate_limited_not_failed_not_intervention() {
-        let root = tempfile::tempdir().unwrap();
-        let git_config = root.path().join("gitconfig");
+    fn harvest_fixture(
+        root: &Path,
+    ) -> (
+        thala_store::connection::StoreConnectionReceipt,
+        DaemonConfig,
+        Budget,
+        thala_domain::facts::ClaimFacts,
+    ) {
+        let git_config = root.join("gitconfig");
         fs::write(&git_config, b"").unwrap();
         for args in [
             &["init", "-q", "-b", "main"][..],
@@ -434,30 +465,30 @@ mod tests {
         ] {
             assert!(std::process::Command::new("git")
                 .env_clear()
-                .env("HOME", root.path())
+                .env("HOME", root)
                 .env("GIT_CONFIG_GLOBAL", &git_config)
                 .env("GIT_CONFIG_NOSYSTEM", "1")
-                .current_dir(root.path())
+                .current_dir(root)
                 .args(args)
                 .status()
                 .unwrap()
                 .success());
         }
-        fs::write(root.path().join("README"), b"seed\n").unwrap();
+        fs::write(root.join("README"), b"seed\n").unwrap();
         for args in [&["add", "README"][..], &["commit", "-q", "-m", "seed"][..]] {
             assert!(std::process::Command::new("git")
                 .env_clear()
-                .env("HOME", root.path())
+                .env("HOME", root)
                 .env("GIT_CONFIG_GLOBAL", &git_config)
                 .env("GIT_CONFIG_NOSYSTEM", "1")
-                .current_dir(root.path())
+                .current_dir(root)
                 .args(args)
                 .status()
                 .unwrap()
                 .success());
         }
 
-        let db_path = root.path().join("state.db");
+        let db_path = root.join("state.db");
         let connection = thala_store::connection::open_path(&db_path).unwrap();
         let mut facts = thala_testkit::builders::ClaimFactsBuilder::new("claim-thr1").build();
         let model = AgentModel {
@@ -506,19 +537,19 @@ mod tests {
         }];
         let mut config: DaemonConfig = serde_json::from_value(serde_json::json!({
             "paths": {
-                "state_dir": root.path(),
+                "state_dir": root,
                 "state_db": db_path,
-                "runtime_root": root.path(),
-                "worktree_root": root.path(),
-                "isolation_root": root.path(),
-                "job_home_root": root.path(),
-                "skill_mount_root": root.path(),
-                "skills_root": root.path(),
-                "skill_cache_root": root.path(),
-                "credential_source_home": root.path(),
-                "monitor_endpoint": root.path().join("monitor.sock"),
+                "runtime_root": root,
+                "worktree_root": root,
+                "isolation_root": root,
+                "job_home_root": root,
+                "skill_mount_root": root,
+                "skills_root": root,
+                "skill_cache_root": root,
+                "credential_source_home": root,
+                "monitor_endpoint": root.join("monitor.sock"),
             },
-            "repo_dir": root.path(),
+            "repo_dir": root,
             "harness_tables": [],
             "persona_uids": {},
             "core_uid": null,
@@ -539,6 +570,19 @@ mod tests {
         }))
         .unwrap();
         config.api_profiles = api_profiles;
+
+        (connection, config, budget, facts)
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn m5_thr1_429_classified_rate_limited_not_failed_not_intervention() {
+        let root = tempfile::tempdir().unwrap();
+        let (connection, config, budget, facts) = harvest_fixture(root.path());
+        let model = AgentModel {
+            harness: "pi".into(),
+            model: "gemini-4-argon".into(),
+        };
 
         let stage = facts
             .plan
@@ -567,7 +611,8 @@ mod tests {
             markers_429,
             Some(120),
             now,
-        );
+        )
+        .unwrap();
 
         let stored_result = connection
             .query_row(
@@ -619,7 +664,8 @@ mod tests {
             markers_other,
             None,
             now + 10,
-        );
+        )
+        .unwrap();
 
         let events_after = thala_store::facts::load_provider_throttle_events(&connection).unwrap();
         assert_eq!(
@@ -632,6 +678,249 @@ mod tests {
             .unwrap();
         assert_eq!(intervention_count_after, 0);
     }
+
+    #[cfg(unix)]
+    fn harvest_429(
+        connection: &Connection,
+        config: &DaemonConfig,
+        budget: &Budget,
+        facts: &thala_domain::facts::ClaimFacts,
+    ) -> io::Result<()> {
+        let plan = facts.plan.as_ref().unwrap();
+        let stage = plan
+            .stages
+            .iter()
+            .find(|stage| stage.persona == Persona::Reviewer)
+            .unwrap();
+        run_and_harvest_job(
+            Path::new(&config.paths.runtime_root),
+            connection,
+            config,
+            budget,
+            &facts.claim.id,
+            stage,
+            plan.skill_list_digest,
+            &AgentModel {
+                harness: "pi".into(),
+                model: "gemini-4-argon".into(),
+            },
+            "job-pending-429",
+            BTreeSet::from([FailureMarker::RateLimited]),
+            Some(120),
+            2_000,
+        )
+    }
+
+    #[cfg(unix)]
+    fn retry_harvest(connection: &Connection, config: &DaemonConfig) -> io::Result<()> {
+        let git = thala_git::cli::GitCli::open(&config.repo_dir).unwrap();
+        let process = crate::platform::unix::process_tree_port(BTreeMap::new());
+        super::super::harvest_ready_jobs(
+            connection,
+            config,
+            "restarted-runtime",
+            &git,
+            &process,
+            2_100,
+        )
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn m5_thr1_replay_preserves_operator_drain_and_distinct_attempts() {
+        let root = tempfile::tempdir().unwrap();
+        let (connection, config, mut launch) = throttle_fixture(root.path());
+        thala_store::write::set_dispatch_gate(
+            &connection,
+            DispatchGateReason::Drain,
+            "operator",
+            "operator drain",
+            true,
+        )
+        .unwrap();
+        for now in [1_000, 2_000] {
+            record_throttle_before_harvest(
+                &connection,
+                &config,
+                &launch,
+                &JobOutcome::Failed(FailureClass::RateLimited),
+                &BTreeSet::from([FailureMarker::RateLimited]),
+                Some(120),
+                now,
+            )
+            .unwrap();
+        }
+        let events = thala_store::facts::load_provider_throttle_events(&connection).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].observed_unix, 1_000);
+        assert_eq!(events[0].retry_after_secs, Some(120));
+        assert!(!crate::gates::dispatch_open(&connection).unwrap());
+        launch.job.attempt = 2;
+        record_throttle_before_harvest(
+            &connection,
+            &config,
+            &launch,
+            &JobOutcome::Failed(FailureClass::RateLimited),
+            &BTreeSet::from([FailureMarker::RateLimited]),
+            Some(60),
+            3_000,
+        )
+        .unwrap();
+        let events = thala_store::facts::load_provider_throttle_events(&connection).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].job.as_ref().unwrap().attempt, 2);
+        assert!(!crate::gates::dispatch_open(&connection).unwrap());
+    }
+
+    #[cfg(unix)]
+    fn assert_pending_harvest(connection: &Connection) {
+        assert_eq!(
+            thala_store::facts::load_uncollected_launched_jobs(connection)
+                .unwrap()
+                .len(),
+            1
+        );
+        let results: u64 = connection
+            .query_row("SELECT count(*) FROM job_results", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            results, 0,
+            "failed throttle persistence must keep harvest retryable"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn m5_thr1_event_write_failure_blocks_harvest_and_retries_after_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let (connection, config, budget, facts) = harvest_fixture(root.path());
+        // Also make diagnostic logging fail: an unwritable log must not hide the store error.
+        fs::create_dir(root.path().join("core.log")).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_throttle BEFORE INSERT ON provider_throttle_events
+             BEGIN SELECT RAISE(ABORT, 'injected throttle write failure'); END;",
+            )
+            .unwrap();
+        assert!(harvest_429(&connection, &config, &budget, &facts).is_err());
+        assert_pending_harvest(&connection);
+        assert!(
+            !crate::gates::dispatch_open(&connection).unwrap(),
+            "pending throttle write must fence dispatch before the next harvest pass"
+        );
+        assert!(
+            retry_harvest(&connection, &config).is_err(),
+            "Core must not proceed to dispatch"
+        );
+        assert!(
+            thala_store::facts::load_provider_throttle_events(&connection)
+                .unwrap()
+                .is_empty()
+        );
+        drop(connection);
+
+        let connection =
+            thala_store::connection::open_path(Path::new(&config.paths.state_db)).unwrap();
+        retry_harvest(&connection, &config).unwrap();
+        assert_eq!(
+            thala_store::facts::load_provider_throttle_events(&connection)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            crate::gates::dispatch_open(&connection).unwrap(),
+            "successful replay clears only its persistence fence"
+        );
+        assert!(
+            thala_store::facts::load_uncollected_launched_jobs(&connection)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[cfg(unix)]
+    fn seed_throttle_threshold(
+        connection: &Connection,
+    ) -> thala_domain::measurement::MeasurementFreezeRecord {
+        let freeze = throttle_freeze();
+        thala_store::write::install_measurement_freeze(connection, &freeze, 1_000).unwrap();
+        for n in 1..=143 {
+            thala_store::write::record_provider_throttle(
+                connection,
+                &ProviderThrottleRecord {
+                    id: String::new(),
+                    provider: ProviderKind::GoogleVertex,
+                    observed_unix: 1_000 + n,
+                    retry_after_secs: None,
+                    job: None,
+                },
+            )
+            .unwrap();
+        }
+        freeze
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn m5_thr4_suspension_write_failure_keeps_event_and_blocks_harvest_until_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let (connection, config, budget, facts) = harvest_fixture(root.path());
+        let freeze = seed_throttle_threshold(&connection);
+        connection
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_suspend BEFORE INSERT ON suspension_spans
+             BEGIN SELECT RAISE(ABORT, 'injected suspension write failure'); END;",
+            )
+            .unwrap();
+        assert!(harvest_429(&connection, &config, &budget, &facts).is_err());
+        assert_pending_harvest(&connection);
+        assert!(
+            !crate::gates::dispatch_open(&connection).unwrap(),
+            "pending suspension must fence dispatch across Core ticks"
+        );
+        assert_eq!(
+            thala_store::facts::load_provider_throttle_events(&connection)
+                .unwrap()
+                .len(),
+            144
+        );
+        assert!(
+            retry_harvest(&connection, &config).is_err(),
+            "unfinished suspension must block dispatch"
+        );
+        assert_eq!(
+            thala_store::facts::load_provider_throttle_events(&connection)
+                .unwrap()
+                .len(),
+            144,
+            "retry must not count the same job twice"
+        );
+        drop(connection);
+
+        let connection =
+            thala_store::connection::open_path(Path::new(&config.paths.state_db)).unwrap();
+        retry_harvest(&connection, &config).unwrap();
+        let spans =
+            thala_store::facts::load_suspension_spans(&connection, &freeze.freeze_digest).unwrap();
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].1, SuspensionCauseKind::ProviderThrottle);
+        let events = thala_store::facts::load_provider_throttle_events(&connection).unwrap();
+        assert_eq!(events.len(), 144);
+        assert_eq!(
+            events.last().unwrap().observed_unix,
+            2_000,
+            "replay preserves the observation time"
+        );
+        assert!(
+            thala_store::facts::load_uncollected_launched_jobs(&connection)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[cfg(all(unix, feature = "test-support"))]
+    include!("../../tests/fixtures/m5_throttle_crash.rs");
 
     #[test]
     fn test_record_throttle_conditions() {
@@ -733,7 +1022,7 @@ mod tests {
             required_environment: "".into(),
             runner: None,
         };
-        record_throttle_after_harvest(
+        record_throttle_before_harvest(
             &connection,
             &config,
             &launch,
@@ -753,7 +1042,7 @@ mod tests {
         // 恢復 Harness，但 outcome 不是 RateLimited
         launch.kind = LaunchKind::Harness;
         let other_outcome = JobOutcome::Failed(FailureClass::Auth);
-        record_throttle_after_harvest(
+        record_throttle_before_harvest(
             &connection,
             &config,
             &launch,
@@ -772,7 +1061,7 @@ mod tests {
 
         // 缺少 RateLimited marker
         let empty_markers = BTreeSet::new();
-        record_throttle_after_harvest(
+        record_throttle_before_harvest(
             &connection,
             &config,
             &launch,
@@ -791,7 +1080,7 @@ mod tests {
 
         // 未知 model（無法由 provider_of 解析）
         launch.agent_model.model = "unknown-model".into();
-        record_throttle_after_harvest(
+        record_throttle_before_harvest(
             &connection,
             &config,
             &launch,
@@ -810,7 +1099,7 @@ mod tests {
 
         // 正常寫入，且 retry_after_secs 飽和轉換測試（u64::MAX -> u32::MAX）
         launch.agent_model.model = "gemini-4-argon".into();
-        record_throttle_after_harvest(
+        record_throttle_before_harvest(
             &connection,
             &config,
             &launch,
@@ -1073,7 +1362,9 @@ mod tests {
         )
         .unwrap();
         for n in 1..=150 {
-            record_throttle_after_harvest(
+            let mut launch = launch.clone();
+            launch.job.job = JobId::from(format!("job-429-{n}"));
+            record_throttle_before_harvest(
                 &connection,
                 &config,
                 &launch,
@@ -1123,7 +1414,9 @@ mod tests {
         let (connection, config, launch) = throttle_fixture(temp.path());
         let markers = BTreeSet::from([FailureMarker::RateLimited]);
         for n in 1..=150 {
-            record_throttle_after_harvest(
+            let mut launch = launch.clone();
+            launch.job.job = JobId::from(format!("job-429-{n}"));
+            record_throttle_before_harvest(
                 &connection,
                 &config,
                 &launch,
@@ -1161,7 +1454,9 @@ mod tests {
             .unwrap();
         }
         for n in 1..=6 {
-            record_throttle_after_harvest(
+            let mut launch = launch.clone();
+            launch.job.job = JobId::from(format!("job-new-429-{n}"));
+            record_throttle_before_harvest(
                 &connection,
                 &config,
                 &launch,
@@ -1254,6 +1549,8 @@ mod tests {
         thala_store::write::install_measurement_freeze(&connection, &freeze, 1_000).unwrap();
         let markers = BTreeSet::from([FailureMarker::RateLimited]);
         for now in (1_001..=1_005).chain(1_007..=1_011) {
+            let mut launch = launch.clone();
+            launch.job.job = JobId::from(format!("job-429-{now}"));
             if now == 1_007 {
                 completed_job_fixture(
                     &connection,
@@ -1262,7 +1559,7 @@ mod tests {
                     1_006,
                 );
             }
-            record_throttle_after_harvest(
+            record_throttle_before_harvest(
                 &connection,
                 &config,
                 &launch,
@@ -1293,7 +1590,7 @@ mod tests {
             "success-future",
             2_000,
         );
-        record_throttle_after_harvest(
+        record_throttle_before_harvest(
             &connection,
             &config,
             &launch,

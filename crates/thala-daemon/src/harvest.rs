@@ -59,7 +59,7 @@ pub(crate) fn harvest_ready_jobs(
         if crate::core_loop::stop_requested(&config.paths.state_dir) {
             break;
         }
-        if let Err(error) = harvest_job(
+        harvest_job(
             connection,
             config,
             runtime_instance_id,
@@ -67,12 +67,7 @@ pub(crate) fn harvest_ready_jobs(
             process_tree,
             &job,
             now,
-        ) {
-            eprintln!(
-                "harvest failed for {}@{}: {error}",
-                job.r#ref.job, job.r#ref.attempt
-            );
-        }
+        )?;
     }
     Ok(())
 }
@@ -392,6 +387,19 @@ fn harvest_job(
         .as_ref()
         .map(|record| record.failure_markers.clone())
         .unwrap_or_default();
+    // Keep the launched, uncollected job as the durable retry record until all
+    // throttle effects are committed. A crash after harvest cannot lose them.
+    throttle::record_throttle_before_harvest(
+        connection,
+        config,
+        &launch,
+        &outcome,
+        &terminal_markers,
+        terminal
+            .as_ref()
+            .and_then(|record| record.rate_limit_retry_after_secs),
+        now,
+    )?;
     let record = HarvestRecord {
         job: job.r#ref.clone(),
         result,
@@ -428,17 +436,6 @@ fn harvest_job(
             )
         })();
     }
-    throttle::record_throttle_after_harvest(
-        connection,
-        config,
-        &launch,
-        &outcome,
-        &terminal_markers,
-        terminal
-            .as_ref()
-            .and_then(|record| record.rate_limit_retry_after_secs),
-        now,
-    )?;
     crate::cred_grant::revoke(connection, config, &job.r#ref)?;
     if let Some(plan) = planner_plan? {
         // A committed harvest is replayed by resume_planner_adoptions. Propagate

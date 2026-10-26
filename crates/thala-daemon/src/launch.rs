@@ -702,8 +702,30 @@ fn launch_one_inner(
     let needs_worktree = stage_needs_worktree(job, stage);
     let harness = (job.agent_model != thala_domain::authorization::AgentModel::local_gate())
         .then_some(job.agent_model.harness.as_str());
-    let provider = thala_domain::measurement::provider_of(&job.agent_model, &config.api_profiles)
-        .and_then(thala_domain::measurement::ProviderClassKind::provider);
+    // pi 的 None 是 profile 缺失、重複或不合法，必須 fail-closed（§8.2 第 3 點、F-LIM2）。
+    // 只有 Some(Unclassified)（合法 LiteLLM）與非 pi 的 None 略過 per_provider 維度。
+    let provider = match thala_domain::measurement::provider_of(
+        &job.agent_model,
+        &config.api_profiles,
+    ) {
+        Some(thala_domain::measurement::ProviderClassKind::Classified(provider)) => Some(provider),
+        Some(thala_domain::measurement::ProviderClassKind::Unclassified) => None,
+        None if job.agent_model.harness == "pi" => {
+            thala_store::write::record_launch_refusals(connection, &job.r#ref, &[])
+                .map_err(store_io)?;
+            doctor_entries.push(DoctorEntry {
+                kind: thala_domain::projection::DoctorKind::AgentUnavailable,
+                claim: Some(job.claim.clone()),
+                job: Some(job.r#ref.clone()),
+                detail: format!(
+                    "launch provider classification failed: pi job 的 profile 缺失、重複或不合法：{}",
+                    job.agent_model.model
+                ),
+            });
+            return Ok(());
+        }
+        None => None,
+    };
     let active_auths = load_active_authorizations(connection)?;
     let mut auth_refs: Vec<&thala_domain::authorization::Authorization> =
         active_auths.iter().collect();

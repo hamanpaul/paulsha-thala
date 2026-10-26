@@ -424,6 +424,28 @@ fn m5_iso5_before_agent_probe_writes_row_and_leak_marks() {
         attempt: 1,
     };
 
+    // pipe fixture 也必須有本 attempt 的可信 launch manifest；不改既有洩漏期望。
+    let runtime_dir = Path::new(&config.paths.runtime_root).join("job-job-1@1");
+    fs::create_dir_all(&runtime_dir).unwrap();
+    let digest = thala_domain::digest::Digest::of(&"fixture");
+    let launch: thala_domain::job::LaunchRecord = serde_json::from_value(json!({
+        "format_version":1,"job":job,"claim":"claim-1","stage":"stage-1",
+        "persona":"builder","kind":"harness","agent_model":{"harness":"codex","model":"model-x"},
+        "shell":"bash","shell_program":"/bin/bash","stage_contract_digest":digest,
+        "input_manifest_digest":digest,"skill_list_digest":digest,"materialized_skills":[],
+        "skill_mount":Path::new(&config.paths.skill_mount_root).join("job-1@1"),
+        "runtime_instance_id":"runtime-1","nonce":"nonce","isolation":"uid_separated",
+        "worktree_path":null,"job_home":Path::new(&config.paths.job_home_root).join("job-1@1"),
+        "argv":[],"env":{},"uid_gid":[39999,39999],"timeout_secs":60,
+        "launch_commit":null,"worktrees_before":[],"seed_digests":{},"checkout_baseline_digest":null
+    }))
+    .unwrap();
+    fs::write(
+        runtime_dir.join("launch.json"),
+        serde_json::to_vec(&launch).unwrap(),
+    )
+    .unwrap();
+
     // launch 前：BeforeAgent 列（本包的 launch 接線）。
     let before = thala_daemon::isolation_run::run_before_agent_probe_for_test(
         &connection,

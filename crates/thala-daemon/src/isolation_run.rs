@@ -10,8 +10,9 @@
 //!   逾時殺掉探針程序（探針為單一程序、不 fork；見 `kill_probe`）。
 //! - 輸出以 `probe_wire::parse_output`（`deny_unknown_fields`）嚴格解析；不合者回
 //!   [`ProbeError::Rejected`]，**不寫** `isolation_probes`，由呼叫者記 doctor `ProbeResultRejected`。
-//! - daemon 完全不讀 job 可寫目錄上的任何檔案（F-ISO9）。
+//! - 探針結果只取自 pipe，不採用 job 可寫目錄內的結果檔（F-ISO9）。
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -23,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use rusqlite::{params, Connection, OptionalExtension};
 use thala_domain::intervention::JobCheckpointKind;
-use thala_domain::job::JobRef;
+use thala_domain::job::{JobRef, LaunchRecord, TrackedFileBaseline};
 use thala_domain::trial::{isolation_verdict, IsolationProbeRecord, IsolationVerdict};
 
 use crate::config::DaemonConfig;
@@ -223,37 +224,54 @@ pub(crate) fn record_probe(
 /// 把 [`peer_targets`] 的 peer 清單與租約 UID 組成一次 BeforeAgent 探針的 [`ProbeSpec`]（固定
 /// 探針路徑、正式路徑以租約 UID 降權）。`active_lease_identity` 取不到的租約（非容器模式或缺租約）
 /// 是輸入錯誤，fail-closed：launch 不會對它跑探針。
-fn before_agent_spec(
+pub(crate) fn before_agent_spec(
     connection: &Connection,
     config: &DaemonConfig,
     job: &JobRef,
+) -> Result<ProbeSpec, ProbeError> {
+    checkpoint_spec(connection, config, job, JobCheckpointKind::BeforeAgent)
+}
+
+pub(crate) fn checkpoint_spec(
+    connection: &Connection,
+    config: &DaemonConfig,
+    job: &JobRef,
+    checkpoint: JobCheckpointKind,
 ) -> Result<ProbeSpec, ProbeError> {
     let (uid, gid) = crate::uid_lease::active_lease_identity(connection, job)
         .map_err(io_to_probe_error)?
         .ok_or_else(|| ProbeError::Input(format!("{}@{} 無有效租約 UID", job.job, job.attempt)))?;
     let peers = peer_targets(connection, config, job).map_err(io_to_probe_error)?;
-    // self_dirs 供探針做 UID 重用殘留檢查（§9.1 第 2 點）：本 job 的 HOME 與 worktree。
-    let key = format!("{}@{}", job.job, job.attempt);
-    let claim = claim_of(connection, job).map_err(io_to_probe_error)?;
-    let paths = &config.paths;
-    let self_dirs = vec![
-        SelfDirSpec {
-            path: Path::new(&paths.job_home_root)
-                .join(&key)
-                .display()
-                .to_string(),
-            expected_names: Vec::new(),
-        },
-        SelfDirSpec {
-            path: Path::new(&paths.worktree_root)
-                .join(&claim)
-                .join(job.job.to_string())
-                .join(job.attempt.to_string())
-                .display()
-                .to_string(),
-            expected_names: Vec::new(),
-        },
-    ];
+    let mut self_dirs = attempt_self_dirs(connection, config, job).map_err(io_to_probe_error)?;
+    // HOME／worktree 是 agent 的輸出位置：若同 UID 的 BeforeAgent 已證明無前租約殘留，
+    // 之後新建的項目屬本 attempt，不能把新成果誤算成舊租約檔案。BeforeAgent 有殘留、
+    // 缺列或 UID 不符時不作此歸因；前一次的違規列永遠保留。唯讀 input 不作輸出歸因。
+    if checkpoint == JobCheckpointKind::AgentExited
+        && thala_store::facts::load_isolation_probes(connection)
+            .map_err(ProbeError::Store)?
+            .iter()
+            .any(|probe| {
+                probe.job == *job
+                    && probe.checkpoint == JobCheckpointKind::BeforeAgent
+                    && probe.uid == uid
+                    && probe.leaked.is_empty()
+                    && probe.residue_found == 0
+            })
+    {
+        // attempt_self_dirs 的最後一列固定為唯讀 input，其餘是可寫輸出位置。
+        let writable_count = self_dirs.len().saturating_sub(1);
+        for dir in &mut self_dirs[..writable_count] {
+            for entry in fs::read_dir(&dir.path).map_err(io_to_probe_error)? {
+                let name = entry.map_err(io_to_probe_error)?.file_name();
+                let name = name
+                    .to_str()
+                    .ok_or_else(|| ProbeError::Input("探針輸出位置含非 UTF-8 名稱".to_string()))?;
+                dir.expected_names.push(name.to_owned());
+            }
+            dir.expected_names.sort();
+            dir.expected_names.dedup();
+        }
+    }
     Ok(ProbeSpec {
         binary: PathBuf::from(PROBE_BINARY),
         uid,
@@ -262,6 +280,95 @@ fn before_agent_spec(
         timeout: PROBE_TIMEOUT,
         input: ProbeInput { peers, self_dirs },
     })
+}
+
+/// §9.1(2)：兩個 checkpoint 都從 daemon 保管的 launch／checkout manifest 取得預期內容。
+/// 不列舉待檢目錄來產生白名單，否則前租約的殘留也會被當成本 attempt 的內容。
+fn attempt_self_dirs(
+    connection: &Connection,
+    config: &DaemonConfig,
+    job: &JobRef,
+) -> io::Result<Vec<SelfDirSpec>> {
+    let runtime =
+        Path::new(&config.paths.runtime_root).join(format!("job-{}@{}", job.job, job.attempt));
+    let launch: LaunchRecord = serde_json::from_slice(&fs::read(runtime.join("launch.json"))?)
+        .map_err(io::Error::other)?;
+    if launch.job != *job || launch.claim.as_ref() != claim_of(connection, job)? {
+        return Err(io::Error::other("探針 launch manifest 不屬於本 attempt"));
+    }
+    let home = Path::new(&launch.job_home);
+    // lease_apply 在 agent 啟動前寫 .gitconfig；payload 等 agent 輸出不得在此預先放行。
+    let mut home_names = BTreeSet::from([".gitconfig".to_string()]);
+    for key in [
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "CARGO_HOME",
+    ] {
+        if let Some(relative) = launch
+            .env
+            .get(key)
+            .and_then(|value| Path::new(value).strip_prefix(home).ok())
+        {
+            home_names.insert(first_name(relative)?);
+        }
+    }
+    for grant in
+        thala_store::facts::load_credential_grants(connection, Some(job)).map_err(store_error)?
+    {
+        for file in grant.files {
+            home_names.insert(first_name(Path::new(&file))?);
+        }
+    }
+    let mut dirs = vec![SelfDirSpec {
+        path: launch.job_home,
+        expected_names: home_names.into_iter().collect(),
+    }];
+    if let Some(path) = launch.worktree_path {
+        let baseline: Vec<TrackedFileBaseline> =
+            serde_json::from_slice(&fs::read(runtime.join("baseline.json"))?)
+                .map_err(io::Error::other)?;
+        if launch.checkout_baseline_digest != Some(thala_domain::digest::Digest::of(&baseline)) {
+            return Err(io::Error::other("探針 checkout baseline 摘要不符"));
+        }
+        let mut names = BTreeSet::from([".git".to_string()]);
+        for file in baseline {
+            names.insert(first_name(Path::new(&file.path))?);
+        }
+        dirs.push(SelfDirSpec {
+            path,
+            expected_names: names.into_iter().collect(),
+        });
+    }
+    let mut names = BTreeSet::new();
+    for (name, _) in launch.materialized_skills {
+        // materialized_skills 是本 attempt 的物化收據，不是待檢 input 目錄的現況。
+        if Path::new(&name).components().count() != 1 {
+            return Err(io::Error::other("探針 input manifest 名稱不合法"));
+        }
+        names.insert(first_name(Path::new(&name))?);
+    }
+    dirs.push(SelfDirSpec {
+        path: launch.skill_mount,
+        expected_names: names.into_iter().collect(),
+    });
+    Ok(dirs)
+}
+
+fn first_name(path: &Path) -> io::Result<String> {
+    use std::path::Component;
+    if !path
+        .components()
+        .all(|part| matches!(part, Component::Normal(_)))
+    {
+        return Err(io::Error::other("探針 manifest 路徑不合法"));
+    }
+    path.components()
+        .next()
+        .and_then(|part| part.as_os_str().to_str())
+        .map(str::to_owned)
+        .ok_or_else(|| io::Error::other("探針 manifest 路徑為空或非 UTF-8"))
 }
 
 /// 規格 §9.1 第 2 點、§13.4「探針前置」掛點（WP8）：wrapper 啟動前以租約 UID 跑 BeforeAgent 探針，
@@ -294,6 +401,19 @@ pub fn run_before_agent_probe_for_test(
     spec.drop_privileges = false;
     record_probe(connection, job, JobCheckpointKind::BeforeAgent, &spec)
         .map_err(|error| io::Error::other(error.to_string()))
+}
+
+/// F-ISO3：以測試 binary 執行真正 harvest 的探針接線，僅略過需要 root 的降權。
+#[cfg(any(test, feature = "test-support"))]
+pub fn run_agent_exited_probe_for_test(
+    connection: &Connection,
+    config: &DaemonConfig,
+    job: &JobRef,
+    binary: &Path,
+) -> io::Result<IsolationProbeRecord> {
+    crate::harvest::m5_probe_harvest::run_agent_exited_probe_for_test(
+        connection, config, job, binary,
+    )
 }
 
 /// 把 spec 組建過程的 `io::Error`（取租約、列 peer、查 claim 失敗）轉為 [`ProbeError::Input`]。
@@ -458,7 +578,7 @@ fn store_error(error: thala_store::connection::StoreError) -> io::Error {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::collections::BTreeSet;
     use std::fs;
@@ -501,6 +621,32 @@ mod tests {
             job: JobId::from("job-1"),
             attempt: 1,
         }
+    }
+
+    /// 舊的 pipe／peer fixture 現在也提供 daemon 保管的可信 launch manifest。
+    pub(crate) fn write_probe_launch(config: &DaemonConfig, job: &JobRef) {
+        let key = format!("{}@{}", job.job, job.attempt);
+        let runtime = Path::new(&config.paths.runtime_root).join(format!("job-{key}"));
+        fs::create_dir_all(&runtime).unwrap();
+        fs::create_dir_all(Path::new(&config.paths.job_home_root).join(&key)).unwrap();
+        fs::create_dir_all(Path::new(&config.paths.skill_mount_root).join(&key)).unwrap();
+        let digest = thala_domain::digest::Digest::of(&"fixture");
+        let launch: LaunchRecord = serde_json::from_value(serde_json::json!({
+            "format_version":1,"job":job,"claim":"claim-1","stage":"stage-1",
+            "persona":"builder","kind":"harness","agent_model":{"harness":"codex","model":"model-x"},
+            "shell":"bash","shell_program":"/bin/bash","stage_contract_digest":digest,
+            "input_manifest_digest":digest,"skill_list_digest":digest,"materialized_skills":[],
+            "skill_mount":Path::new(&config.paths.skill_mount_root).join(&key),
+            "runtime_instance_id":"runtime-1","nonce":"nonce","isolation":"uid_separated",
+            "worktree_path":null,"job_home":Path::new(&config.paths.job_home_root).join(&key),
+            "argv":[],"env":{},"uid_gid":[39999,39999],"timeout_secs":60,
+            "launch_commit":null,"worktrees_before":[],"seed_digests":{},"checkout_baseline_digest":null
+        })).unwrap();
+        fs::write(
+            runtime.join("launch.json"),
+            serde_json::to_vec(&launch).unwrap(),
+        )
+        .unwrap();
     }
 
     /// 以 store 的真 schema 建一個 job 列（`isolation_probes` 的外鍵需要）；不碰真實 HOME。
@@ -782,6 +928,7 @@ mod tests {
         let connection = seeded_connection();
         seed_lease(&connection, "job-1:1", "job-1", 39_999, false);
         let config = peer_config(dir.path());
+        write_probe_launch(&config, &job());
 
         // launch 前：BeforeAgent 列由本包的接線（`run_before_agent_probe`）寫入。
         let mut spec = before_agent_spec(&connection, &config, &job()).expect("spec");

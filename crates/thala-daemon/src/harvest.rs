@@ -4929,7 +4929,9 @@ mod tests {
 #[cfg(unix)]
 pub(crate) mod m5_probe_harvest {
     use std::io;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
+    #[cfg(test)]
+    use std::path::PathBuf;
 
     use rusqlite::{params, OptionalExtension};
 
@@ -4938,10 +4940,7 @@ pub(crate) mod m5_probe_harvest {
     use thala_domain::trial::{IsolationProbeRecord, IsolationVerdict};
 
     use crate::config::DaemonConfig;
-    use crate::isolation_run::{
-        self, record_probe, ProbeError, ProbeSpec, PROBE_BINARY, PROBE_TIMEOUT,
-    };
-    use crate::probe_wire::{ProbeInput, SelfDirSpec};
+    use crate::isolation_run::{self, record_probe, ProbeError, ProbeSpec};
 
     /// §13.4 agent 結束後檢查點（WP8）：harvest 交易開始前調用。
     ///
@@ -5043,49 +5042,14 @@ pub(crate) mod m5_probe_harvest {
         Ok(exists)
     }
 
-    /// 組建 `AgentExited` 探針的 [`ProbeSpec`]（peer／self_dirs 與 BeforeAgent 相同，只 checkpoint 不同）。
+    /// 組建 `AgentExited` 探針的 [`ProbeSpec`]（共用可信 manifest，並以 BeforeAgent 列歸因新成果）。
     /// 無有效租約 UID（非容器模式）是輸入錯誤：返回 `Input`，harvest 不對它跑探針、不留下 Missing 噪音。
     fn agent_exited_spec(
         connection: &rusqlite::Connection,
         config: &DaemonConfig,
         job: &JobRef,
     ) -> Result<ProbeSpec, ProbeError> {
-        let (uid, gid) = crate::uid_lease::active_lease_identity(connection, job)
-            .map_err(io_to_probe_error)?
-            .ok_or_else(|| {
-                ProbeError::Input(format!("{}@{} 無有效租約 UID", job.job, job.attempt))
-            })?;
-        let peers =
-            isolation_run::peer_targets(connection, config, job).map_err(io_to_probe_error)?;
-        let key = format!("{}@{}", job.job, job.attempt);
-        let claim = claim_of(connection, job).map_err(io_to_probe_error)?;
-        let paths = &config.paths;
-        let self_dirs = vec![
-            SelfDirSpec {
-                path: Path::new(&paths.job_home_root)
-                    .join(&key)
-                    .display()
-                    .to_string(),
-                expected_names: Vec::new(),
-            },
-            SelfDirSpec {
-                path: Path::new(&paths.worktree_root)
-                    .join(&claim)
-                    .join(job.job.to_string())
-                    .join(job.attempt.to_string())
-                    .display()
-                    .to_string(),
-                expected_names: Vec::new(),
-            },
-        ];
-        Ok(ProbeSpec {
-            binary: PathBuf::from(PROBE_BINARY),
-            uid,
-            gid,
-            drop_privileges: true,
-            timeout: PROBE_TIMEOUT,
-            input: ProbeInput { peers, self_dirs },
-        })
+        isolation_run::checkpoint_spec(connection, config, job, JobCheckpointKind::AgentExited)
     }
 
     fn claim_of(connection: &rusqlite::Connection, job: &JobRef) -> io::Result<String> {
@@ -5105,13 +5069,9 @@ pub(crate) mod m5_probe_harvest {
             })
     }
 
-    fn io_to_probe_error(error: io::Error) -> ProbeError {
-        ProbeError::Input(error.to_string())
-    }
-
     /// 測試用接線（WP8-3c F-ISO10 端到端 fixture）：與 [`record_agent_exited_probe`] 同路徑，但可注入
     /// 假探針的二進位且 `drop_privileges=false`（非 root 測試環境無法 setuid）；錯誤以 `io::Error` 回傳。
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn run_agent_exited_probe_for_test(
         connection: &rusqlite::Connection,
         config: &DaemonConfig,
@@ -5254,6 +5214,9 @@ pub(crate) mod m5_probe_harvest {
             let root = tempfile::tempdir().expect("tempdir");
             let config = peer_config(root.path());
             let connection = seeded_connection();
+            for id in ["job-1", "job-2"] {
+                crate::isolation_run::tests::write_probe_launch(&config, &job_of(id));
+            }
 
             // BeforeAgent 列由 launch 接線負責；本處以 store 直接寫入，模擬 agent 啟動前的基線。
             // `isolation_probes` 是 append-only，故用兩筆獨立 job 分別驗證 Clean／Diverged。

@@ -291,6 +291,42 @@ fn m5_aud1_ops_log_appended_for_mutating_commands_stub() {
             expected_declared_purpose: None,
             calls_docker_exec: true,
         },
+        // 變更型 trial 命令帶同名檔案或理由文字（反例：--file status、--reason preflight；審查 finding #3）
+        MutatingCase {
+            args: &["exec", "trial", "freeze", "install", "--file", "status"],
+            expected_claim: None,
+            expected_declared_purpose: None,
+            calls_docker_exec: true,
+        },
+        MutatingCase {
+            args: &["exec", "trial", "suspend", "--reason", "preflight"],
+            expected_claim: None,
+            expected_declared_purpose: None,
+            calls_docker_exec: true,
+        },
+        MutatingCase {
+            args: &["exec", "trial", "freeze", "supersede", "--reason", "status"],
+            expected_claim: None,
+            expected_declared_purpose: None,
+            calls_docker_exec: true,
+        },
+        MutatingCase {
+            args: &[
+                "exec",
+                "trial",
+                "lane",
+                "open",
+                "--kind",
+                "coverage",
+                "--reason",
+                "status",
+                "--signoff",
+                "preflight",
+            ],
+            expected_claim: None,
+            expected_declared_purpose: None,
+            calls_docker_exec: true,
+        },
     ];
 
     for (i, case) in mutating_cases.iter().enumerate() {
@@ -779,4 +815,86 @@ fn m5_ops1_pending_receipts_replayed_in_order_stub() {
 
 fn replay_contains_status(log: &str) -> bool {
     log.contains("thala status")
+}
+
+#[test]
+fn m5_aud1_trial_mutating_commands_not_misclassified_as_readonly() {
+    let env = TestEnv::new();
+
+    // 1. 唯讀 trial 子命令：必須不產生 ops 紀錄
+    let readonly_trial_cases: &[&[&str]] = &[
+        &["exec", "trial", "preflight"],
+        &["exec", "trial", "preflight", "--format", "json"],
+        &["exec", "trial", "status"],
+        &["exec", "trial", "lane", "status"],
+        &["exec", "trial", "lane", "status", "--format", "json"],
+        &["exec", "trial", "freeze", "status"],
+        &["exec", "trial", "envelope", "status"],
+        &["exec", "trial", "throttle", "status"],
+    ];
+    for args in readonly_trial_cases {
+        env.run_ctl(args, None);
+        let records = env.read_ops_records();
+        assert_eq!(
+            records.len(),
+            0,
+            "唯讀 trial 命令 {:?} 不得寫入 ops.jsonl",
+            args
+        );
+    }
+
+    // 2. 變更型 trial 子命令，旗標值剛好為 status 或 preflight（反例：同名檔案及理由文字）
+    // 必須正確視為變更型並追加 ops 紀錄
+    let mutating_trial_cases: &[&[&str]] = &[
+        &["exec", "trial", "freeze", "install", "--file", "status"],
+        &["exec", "trial", "suspend", "--reason", "preflight"],
+        &["exec", "trial", "freeze", "supersede", "--reason", "status"],
+        &["exec", "trial", "resume", "--note", "preflight"],
+        &[
+            "exec",
+            "trial",
+            "lane",
+            "open",
+            "--kind",
+            "coverage",
+            "--reason",
+            "status",
+            "--signoff",
+            "preflight",
+        ],
+        &["exec", "trial", "lane", "close", "--lane", "status"],
+        &[
+            "exec",
+            "trial",
+            "issue",
+            "skip",
+            "--issue",
+            "1",
+            "--reason-kind",
+            "duplicate",
+            "--evidence",
+            "status",
+            "--signoff",
+            "preflight",
+            "--reason",
+            "status",
+        ],
+    ];
+
+    for (i, args) in mutating_trial_cases.iter().enumerate() {
+        env.run_ctl(args, None);
+        let records = env.read_ops_records();
+        assert_eq!(
+            records.len(),
+            i + 1,
+            "變更型 trial 命令 {:?} 必須追加 ops 紀錄，不得因參數值等於 status/preflight 誤判唯讀",
+            args
+        );
+        let last = &records[i];
+        assert!(
+            last.mutating,
+            "變更型 trial 命令 {:?} 紀錄之 mutating 欄必須為 true",
+            args
+        );
+    }
 }

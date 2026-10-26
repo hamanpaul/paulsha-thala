@@ -31,11 +31,24 @@ thala_ctl_is_readonly() {
           ;;
         trial)
           shift || true
+          local subcmds=()
+          local arg
           for arg in "$@"; do
-            if [[ "$arg" == "status" || "$arg" == "preflight" ]]; then
+            if [[ "$arg" == -* ]]; then
+              break
+            fi
+            subcmds+=("$arg")
+          done
+          if [[ "${subcmds[0]:-}" == "preflight" ]]; then
+            return 0
+          fi
+          local n="${#subcmds[@]}"
+          if (( n >= 1 )); then
+            local last_idx=$((n - 1))
+            if [[ "${subcmds[last_idx]}" == "status" ]]; then
               return 0
             fi
-          done
+          fi
           return 1
           ;;
       esac

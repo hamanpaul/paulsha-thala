@@ -653,7 +653,7 @@ fn vendor_dockerfile_and_versions_env_lock_copilot() {
         .contains("COPY --chmod=0555 docker/harness/copilot-wrapper.sh /opt/harness/bin/copilot"));
 
     let versions_env = std::fs::read_to_string(repo_root().join("docker/versions.env")).unwrap();
-    assert!(versions_env.contains("COPILOT_VERSION=1.0.59"));
+    assert!(versions_env.contains("COPILOT_VERSION=1.0.92"));
 
     let build_sh = std::fs::read_to_string(repo_root().join("docker/build.sh")).unwrap();
     assert!(build_sh.contains("--build-arg \"COPILOT_VERSION=$COPILOT_VERSION\""));
@@ -682,7 +682,7 @@ fn vendor_ci_harness_wrappers_generates_copilot_fake_wrapper_version() {
     assert!(output.status.success());
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
-        "copilot 1.0.59\n"
+        "copilot 1.0.92\n"
     );
 
     let versions_json = temp.path().join("harness-versions.json");
@@ -699,5 +699,5 @@ fn vendor_ci_harness_wrappers_generates_copilot_fake_wrapper_version() {
     assert!(status.success());
     let versions: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&versions_json).unwrap()).unwrap();
-    assert_eq!(versions["copilot"], "copilot 1.0.59");
+    assert_eq!(versions["copilot"], "copilot 1.0.92");
 }

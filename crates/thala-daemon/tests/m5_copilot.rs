@@ -657,6 +657,7 @@ exec "$FAKE_COPILOT_BIN" "$@"
         [
             b"-p".as_slice(),
             prompt.as_bytes(),
+            b"--no-auto-update",
             b"--model",
             b"mai-code-1.1-flash",
             b"--output-format",
@@ -704,6 +705,7 @@ fn s11_12_copilot_wrapper_version_without_credentials() {
             .env_clear()
             .env("HOME", &home)
             .env("PATH", "/usr/bin:/bin")
+            .env("COPILOT_AUTO_UPDATE", "true")
             .env("VERSION_TEST_EXIT", exit.to_string())
             .output()
             .expect("run production wrapper version without credentials");
@@ -743,13 +745,27 @@ fn s11_12_copilot_wrapper_version_without_credentials() {
 #[cfg(unix)]
 fn s11_12_copilot_production_wrapper_version_collection_without_credentials() {
     let root = tempfile::tempdir().expect("temporary version collection");
-    copilot_version_wrapper(root.path());
     let home = root.path().join("home");
     fs::create_dir(&home).unwrap();
-    let versions_env = root.path().join("versions.env");
-    fs::write(&versions_env, "COPILOT_VERSION=1.0.92\n").unwrap();
     let destination = root.path().join("harness-versions.json");
     let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let versions_env = repo.join("docker/versions.env");
+    // Stub only the external CLIs. Use the shipped manifest and real collector,
+    // as prod does, with the real Copilot wrapper in front of its CLI stub.
+    let generated = Command::new("python3")
+        .arg(repo.join("docker/generate-ci-harness-wrappers.py"))
+        .arg("--versions-env")
+        .arg(&versions_env)
+        .arg("--bin-dir")
+        .arg(root.path())
+        .env_clear()
+        .env("HOME", &home)
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .expect("generate offline version stubs for the other harnesses");
+    assert!(generated.status.success());
+    fs::remove_file(root.path().join("copilot")).unwrap();
+    copilot_version_wrapper(root.path());
     let output = Command::new("python3")
         .arg(repo.join("docker/generate-harness-versions.py"))
         .arg("--versions-env")
@@ -770,10 +786,7 @@ fn s11_12_copilot_production_wrapper_version_collection_without_credentials() {
     );
     let versions: serde_json::Value =
         serde_json::from_slice(&fs::read(destination).unwrap()).unwrap();
-    assert_eq!(
-        versions,
-        serde_json::json!({"copilot": "copilot version-fixture 1.0.92"})
-    );
+    assert_eq!(versions["copilot"], "copilot version-fixture 1.0.92");
     assert_eq!(fs::read_dir(&home).unwrap().count(), 0);
 }
 
@@ -785,7 +798,8 @@ fn copilot_version_wrapper(root: &std::path::Path) -> std::path::PathBuf {
     fs::write(
         &cli,
         r#"#!/bin/sh
-[ "$#" -eq 1 ] && [ "$1" = "--version" ] || exit 64
+[ "$#" -eq 2 ] && [ "$1" = "--no-auto-update" ] && [ "$2" = "--version" ] || exit 64
+[ "$COPILOT_AUTO_UPDATE" = false ] || exit 65
 if [ "${VERSION_TEST_EXIT:-0}" != 0 ]; then
   printf 'copilot is disabled by the owner\n' >&2
   exit "$VERSION_TEST_EXIT"
@@ -840,6 +854,10 @@ fn s11_12_copilot_image_dependency_is_pinned_to_sp3_version() {
     let expected_version = "1.0.92";
     assert_eq!(package["dependencies"]["@github/copilot"], expected_version);
     assert_eq!(
+        package["dependencies"]["@github/copilot-linux-x64"], expected_version,
+        "the platform binary must be a direct dependency for npm ci --omit=optional"
+    );
+    assert_eq!(
         lock["packages"][""]["dependencies"], package["dependencies"],
         "package-lock root dependencies must match package.json"
     );
@@ -857,6 +875,23 @@ fn s11_12_copilot_image_dependency_is_pinned_to_sp3_version() {
         linux_x64["integrity"],
         "sha512-n/ltf/VYN0LsxZckwAd9eyVLOcV9nFqokRJzJKC6jO9QXFJvpAuba5o7Q3d1EvDGvxXntxzgNvaeINOzcnBnag=="
     );
+
+    let repo = harness_dir.join("../..");
+    for (path, prefix) in [
+        ("docker/versions.env", "COPILOT_VERSION="),
+        ("docker/Dockerfile", "ARG COPILOT_VERSION="),
+    ] {
+        let contents = fs::read_to_string(repo.join(path)).unwrap();
+        let versions: Vec<_> = contents
+            .lines()
+            .filter_map(|line| line.strip_prefix(prefix))
+            .collect();
+        assert_eq!(
+            versions,
+            [expected_version],
+            "{path} must agree with both locked npm packages"
+        );
+    }
 }
 
 #[test]

@@ -23,7 +23,7 @@ deliver_prompt() {
   fi
   prompt="${prompt%.}"
   shift 2
-  exec "$copilot_bin" -p "$prompt" "$@"
+  exec "$copilot_bin" -p "$prompt" --no-auto-update "$@"
 }
 
 # 真入口與映像鎖版由編排者在容器內確認。
@@ -31,7 +31,7 @@ copilot_bin=/opt/harness/node_modules/.bin/copilot
 # 出貨表的免費版本命令不需要憑證或 prompt，也不建立 job HOME 狀態。
 if [ "$#" -eq 1 ] && [ "$1" = "--version" ]; then
   export COPILOT_AUTO_UPDATE=false
-  exec "$copilot_bin" "$@"
+  exec "$copilot_bin" --no-auto-update "$@"
 fi
 
 home="${HOME:-/nonexistent}"

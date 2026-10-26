@@ -1664,7 +1664,7 @@ fn p4_reviewer_sees_only_conflict_resolution_diff() {
             &flow.conflicted.conflict.as_ref().unwrap().hunks
         ) == thala_domain::ship_candidate::ResolutionSurface::WithinHunks
     );
-    // F-P4-2（半邊：待 WP13 接線 reviewer 輸入）：省略 resolution diff 或改送完整 diff 都必須紅。
+    // F-P4-2：省略 resolution diff 或改送完整 diff 都必須紅。
     // Observe bytes read by the fake reviewer through production launch and wrapper, rather
     // than treating the independently computed patch above as the reviewer's actual input.
     #[cfg(all(unix, feature = "test-support"))]
@@ -1681,6 +1681,10 @@ fn p4_reviewer_sees_only_conflict_resolution_diff() {
         assert!(
             !input.contains("only in b"),
             "reviewer 收到既有修改內容：{input}"
+        );
+        assert!(
+            input.contains(&resolution_patch),
+            "reviewer 必須收到 auto-merge tree → resolved tree 的實際 patch：{input}"
         );
     }
 }

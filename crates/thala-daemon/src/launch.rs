@@ -938,6 +938,8 @@ fn launch_one_inner(
     if !gate_job {
         let payload_path = absolute_path(&job_home)?.join("payload.json");
         let quality_prompt_revision = config.quality_prompt_revision.clone();
+        let resolution_diff =
+            conflict_resolution_review_diff(initial_facts, job, Path::new(&config.repo_dir))?;
         let mut prompt = build_prompt(
             initial_facts,
             stage,
@@ -946,6 +948,7 @@ fn launch_one_inner(
             &receipt.skills,
             usage_reporting,
             &quality_prompt_revision,
+            resolution_diff.as_deref(),
         );
         if config.deployment == crate::config::DeploymentKind::Container
             && stage.persona == thala_domain::persona::Persona::Builder
@@ -1482,6 +1485,73 @@ fn m5_config_probe_hook() {}
 /// §13.4「prompt 段」：build_prompt 檔尾（WP13 實作）。
 fn m5_prompt_section_hook() {}
 
+/// P4 review is bound to this job's resolution candidate, not the claim's full work-diff.
+fn conflict_resolution_review_diff(
+    facts: &ClaimFacts,
+    job: &Job,
+    repo_dir: &Path,
+) -> io::Result<Option<String>> {
+    use thala_domain::candidate::{CandidateIdentity, CandidateOrigin};
+
+    if job.persona != thala_domain::persona::Persona::Reviewer {
+        return Ok(None);
+    }
+    let Some(candidate) = job.input.candidate_input.as_ref().and_then(|id| {
+        facts
+            .candidates
+            .iter()
+            .find(|candidate| &candidate.id == id)
+    }) else {
+        return Ok(None);
+    };
+    let CandidateOrigin::ConflictResolution { ship_candidate, .. } = &candidate.lineage.origin
+    else {
+        return Ok(None);
+    };
+    let ship = facts
+        .ship_candidates
+        .iter()
+        .find(|ship| &ship.id == ship_candidate)
+        .ok_or_else(|| {
+            invalid_data("resolution reviewer is missing its conflict ship candidate")
+        })?;
+    let CandidateIdentity::Git { tree, .. } = &candidate.identity else {
+        return Err(invalid_data("resolution reviewer requires a Git candidate"));
+    };
+    let git =
+        thala_git::cli::GitCli::open(repo_dir).map_err(|error| invalid_data(error.to_string()))?;
+    let output = git
+        .run_with_timeout(
+            [
+                "-c",
+                "diff.algorithm=myers",
+                "-c",
+                "diff.indentHeuristic=true",
+                "-c",
+                "diff.interHunkContext=0",
+                "diff",
+                "--patch",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--no-renames",
+                "--no-relative",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "--unified=3",
+                ship.result_tree.as_ref(),
+                tree.as_ref(),
+                "--",
+            ],
+            Duration::from_secs(30),
+        )
+        .map_err(|error| invalid_data(error.to_string()))?;
+    String::from_utf8(output.stdout)
+        .map(Some)
+        .map_err(|error| invalid_data(format!("resolution diff is not UTF-8: {error}")))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_prompt(
     facts: &ClaimFacts,
     stage: &Stage,
@@ -1490,6 +1560,7 @@ fn build_prompt(
     materialized_skills: &[(String, thala_domain::digest::Digest)],
     usage_reporting_required: bool,
     quality_prompt_revision: &str,
+    resolution_diff: Option<&str>,
 ) -> String {
     let mut prompt = String::from("# Required skills\n");
     if stage.required_skill_names.is_empty() {
@@ -1569,6 +1640,10 @@ fn build_prompt(
     if stage.persona == thala_domain::persona::Persona::Reviewer {
         prompt.push_str("\n\n# Quality\n");
         prompt.push_str(&reviewer_quality_prompt(quality_prompt_revision));
+        if let Some(diff) = resolution_diff {
+            prompt.push_str("\n\n# Conflict resolution diff\n只審查以下 auto-merge tree → resolved tree 的衝突修正差異：\n");
+            prompt.push_str(diff);
+        }
     }
 
     prompt.push_str("\n\n# Output\n請將結果寫入 `");
@@ -2363,6 +2438,7 @@ mod prompt_contract_tests {
             &materialized,
             true,
             "prompt-contract",
+            None,
         );
         let headings = prompt
             .lines()
@@ -2421,6 +2497,7 @@ mod prompt_contract_tests {
             &materialized,
             true,
             "prompt-contract",
+            None,
         );
         let required_skills = prompt_without_skills
             .split("# Required skills\n")
@@ -2457,6 +2534,7 @@ mod prompt_contract_tests {
             &materialized,
             true,
             "prompt-contract",
+            None,
         );
         let skills = reporting
             .split("\n# Skills\n")
@@ -2500,6 +2578,7 @@ mod prompt_contract_tests {
             &materialized,
             false,
             "prompt-contract",
+            None,
         );
         let skills = no_reporting
             .split("\n# Skills\n")
@@ -2517,6 +2596,7 @@ mod prompt_contract_tests {
             &[],
             true,
             "prompt-contract",
+            None,
         );
         let skills = empty
             .split("\n# Skills\n")
@@ -2547,6 +2627,7 @@ mod prompt_contract_tests {
             &[],
             true,
             "m5-quality-1",
+            None,
         );
 
         // §13.4 共同：「# Quality」段存在、包含版本號與四維度提示、並明訂 quality 不影響 findings / verdict。
@@ -2591,6 +2672,7 @@ mod prompt_contract_tests {
             &[],
             true,
             "m5-quality-1",
+            None,
         );
         assert!(
             !build_prompt_text.contains("# Quality"),
@@ -2624,6 +2706,7 @@ mod prompt_contract_tests {
             &[],
             true,
             "rev-a",
+            None,
         );
         let prompt_b = build_prompt(
             &facts,
@@ -2633,6 +2716,7 @@ mod prompt_contract_tests {
             &[],
             true,
             "rev-b",
+            None,
         );
 
         // (1) 兩份 prompt 不相等，且各自含自己的 quality_prompt_revision。

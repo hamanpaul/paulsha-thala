@@ -689,6 +689,130 @@ exec "$FAKE_COPILOT_BIN" "$@"
 
 #[test]
 #[cfg(unix)]
+fn s11_12_copilot_wrapper_version_without_credentials() {
+    let root = tempfile::tempdir().expect("temporary wrapper and HOME");
+    let wrapper = copilot_version_wrapper(root.path());
+    let home = root.path().join("home");
+    fs::create_dir(&home).unwrap();
+
+    for (exit, stdout, stderr) in [
+        (0, "copilot version-fixture 1.0.92\n", ""),
+        (77, "", "copilot is disabled by the owner\n"),
+    ] {
+        let output = Command::new(&wrapper)
+            .arg("--version")
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", "/usr/bin:/bin")
+            .env("VERSION_TEST_EXIT", exit.to_string())
+            .output()
+            .expect("run production wrapper version without credentials");
+        assert_eq!(
+            output.status.code(),
+            Some(exit),
+            "version must reach the CLI before credential/prompt validation: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, stdout.as_bytes());
+        assert_eq!(output.stderr, stderr.as_bytes());
+        assert_eq!(fs::read_dir(&home).unwrap().count(), 0);
+    }
+
+    // A version flag mixed with other arguments must still require credentials.
+    for args in [
+        vec!["--version", "--help"],
+        vec!["--version", "-p", "/unused-prompt"],
+        vec!["-p", "/unused-prompt", "--version"],
+        vec!["--version", ""],
+    ] {
+        let output = Command::new(&wrapper)
+            .args(&args)
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .expect("run wrapper with non-version-only arguments");
+        assert_eq!(output.status.code(), Some(78), "argv: {args:?}");
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("copilot/token"));
+        assert_eq!(fs::read_dir(&home).unwrap().count(), 0);
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn s11_12_copilot_production_wrapper_version_collection_without_credentials() {
+    let root = tempfile::tempdir().expect("temporary version collection");
+    copilot_version_wrapper(root.path());
+    let home = root.path().join("home");
+    fs::create_dir(&home).unwrap();
+    let versions_env = root.path().join("versions.env");
+    fs::write(&versions_env, "COPILOT_VERSION=1.0.92\n").unwrap();
+    let destination = root.path().join("harness-versions.json");
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let output = Command::new("python3")
+        .arg(repo.join("docker/generate-harness-versions.py"))
+        .arg("--versions-env")
+        .arg(versions_env)
+        .arg("--bin-dir")
+        .arg(root.path())
+        .arg("--output")
+        .arg(&destination)
+        .env_clear()
+        .env("HOME", &home)
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .expect("collect version through the production Copilot wrapper");
+    assert!(
+        output.status.success(),
+        "production version collection failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let versions: serde_json::Value =
+        serde_json::from_slice(&fs::read(destination).unwrap()).unwrap();
+    assert_eq!(
+        versions,
+        serde_json::json!({"copilot": "copilot version-fixture 1.0.92"})
+    );
+    assert_eq!(fs::read_dir(&home).unwrap().count(), 0);
+}
+
+#[cfg(unix)]
+fn copilot_version_wrapper(root: &std::path::Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let cli = root.join("copilot-cli-stub");
+    fs::write(
+        &cli,
+        r#"#!/bin/sh
+[ "$#" -eq 1 ] && [ "$1" = "--version" ] || exit 64
+if [ "${VERSION_TEST_EXIT:-0}" != 0 ]; then
+  printf 'copilot is disabled by the owner\n' >&2
+  exit "$VERSION_TEST_EXIT"
+fi
+printf 'copilot version-fixture 1.0.92\n'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../docker/harness/copilot-wrapper.sh");
+    // Replace only the external CLI path; credential and argv handling stay real.
+    let wrapper = root.join("copilot");
+    fs::write(
+        &wrapper,
+        fs::read_to_string(source).unwrap().replace(
+            "/opt/harness/node_modules/.bin/copilot",
+            cli.to_str().unwrap(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+    wrapper
+}
+
+#[test]
+#[cfg(unix)]
 fn s11_12_copilot_wrapper_has_valid_shell_syntax() {
     let root = tempfile::tempdir().expect("temporary job HOME");
     let output = Command::new("sh")

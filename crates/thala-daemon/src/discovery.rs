@@ -2454,8 +2454,18 @@ fn record_protocol_event(
                 }
             }
         }
-        // M5（WP11；SP3）：copilot JSON 事件形狀尚未確認，維持不收協定事實。
-        HarnessKind::Copilot => {}
+        // M5（WP11）：copilot 依真 CLI JSONL 事件（session.start／assistant.message）或覆寫指標解析模型。
+        HarnessKind::Copilot => {
+            if facts.generic_model.is_none() {
+                facts.generic_model = identity_pointer
+                    .and_then(|pointer| generic_model_from_event(event, pointer))
+                    .or_else(|| {
+                        identity_pointer.and_then(|ptr| {
+                            crate::agents::copilot::observed_model_from_event(event, Some(ptr))
+                        })
+                    });
+            }
+        }
         HarnessKind::Agy => {
             if facts.generic_model.is_none() {
                 facts.generic_model =
@@ -2540,9 +2550,7 @@ fn observed_model_from_protocol(
             }
             facts.claude_model.clone()?
         }
-        HarnessKind::Agy => facts.generic_model.clone()?,
-        // M5（WP11；SP3）：copilot 實際 model 尚不可觀測 → None（C5 拒收；SP3 現況未確認 JSON 事件形狀）。
-        HarnessKind::Copilot => return None,
+        HarnessKind::Agy | HarnessKind::Copilot => facts.generic_model.clone()?,
         HarnessKind::Pi => {
             if identity_pointer != crate::agents::pi::PI_IDENTITY_POINTER
                 || !facts.pi_assistant_seen

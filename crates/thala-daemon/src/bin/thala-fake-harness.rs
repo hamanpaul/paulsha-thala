@@ -366,18 +366,59 @@ fn run() -> io::Result<i32> {
             );
             println!("{}", json!({"type": "message_end", "message": message}));
             println!("{}", json!({"type": "agent_settled", "aborted": false}));
-        } else if let Some(model) =
-            scenario_value_for_harness(&scenario, "model_by_harness", &harness, "model")
-                .and_then(Value::as_str)
-                .or_else(|| {
-                    if harness == "copilot" {
+        } else if harness == "copilot" {
+            if let Some(output) = scenario.get("stdout").and_then(Value::as_str) {
+                print!("{output}");
+                io::stdout().flush()?;
+            } else {
+                let model = scenario
+                    .get("copilot_response_model")
+                    .or_else(|| {
+                        scenario_value_for_harness(&scenario, "model_by_harness", &harness, "model")
+                    })
+                    .and_then(Value::as_str)
+                    .or_else(|| {
                         argv.windows(2)
                             .find(|pair| pair[0] == "--model")
                             .map(|pair| pair[1].as_str())
-                    } else {
-                        None
-                    }
-                })
+                    })
+                    .unwrap_or("gpt-5.4");
+                // Mirrors the real Copilot CLI `--output-format json` JSONL stream:
+                // lifecycle and agent events (session.start, assistant.message, session.task_complete).
+                println!(
+                    "{}",
+                    json!({
+                        "type": "session.start",
+                        "data": {
+                            "version": "1.0.59",
+                            "selectedModel": model,
+                            "model": model
+                        }
+                    })
+                );
+                println!(
+                    "{}",
+                    json!({
+                        "type": "assistant.message",
+                        "data": {
+                            "content": "fake copilot execution complete",
+                            "model": model
+                        }
+                    })
+                );
+                println!(
+                    "{}",
+                    json!({
+                        "type": "session.task_complete",
+                        "data": {
+                            "summary": "completed"
+                        }
+                    })
+                );
+            }
+        } else if let Some(model) =
+            scenario_value_for_harness(&scenario, "model_by_harness", &harness, "model")
+                .and_then(Value::as_str)
         {
             println!(
                 "{}",
@@ -402,8 +443,10 @@ fn run() -> io::Result<i32> {
             }
         }
         if let Some(output) = scenario.get("stdout").and_then(Value::as_str) {
-            print!("{output}");
-            io::stdout().flush()?;
+            if harness != "copilot" {
+                print!("{output}");
+                io::stdout().flush()?;
+            }
         } else if harness != "pi" && harness != "copilot" {
             println!("{}", json!({"fake_harness": harness, "argv": argv}));
         }

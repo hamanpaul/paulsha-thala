@@ -77,7 +77,7 @@ fn m5_cop7_harness_kind_copilot_exhaustive_and_fake_run_completes() {
         String::from_utf8_lossy(&completed.stdout),
         String::from_utf8_lossy(&completed.stderr)
     );
-    assert!(completed_output.contains("\"type\":\"agent_model\""));
+    assert!(completed_output.contains("\"type\":\"session.start\""));
     assert!(completed_output.contains("gpt-5.4"));
     assert!(
         !completed_output.contains(prompt),
@@ -174,7 +174,7 @@ fn m5_cop7_harness_kind_copilot_exhaustive_and_fake_run_completes() {
         .find(|table| table.harness == HarnessKind::Copilot)
         .expect("shipped Copilot table");
     copilot.dispatch_enabled = true;
-    copilot.identity_pointer = Some("agent_model:/agent_model".into());
+    copilot.identity_pointer = Some(thala_daemon::agents::copilot::COPILOT_IDENTITY_POINTER.into());
 
     let credential =
         std::path::Path::new(&config.paths.credential_source_dir).join("copilot/token");

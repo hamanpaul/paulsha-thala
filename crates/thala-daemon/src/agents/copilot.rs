@@ -2,12 +2,19 @@
 //!
 //! 包含出貨表已確認的免費版本命令 discovery、launch argv 展開防護（I-CP2）與事實收取。
 
+use std::fs;
 use std::path::Path;
 
-use thala_domain::agent::{DiscoveryRecord, FailureMarker, HarnessKind};
+use thala_domain::agent::{c5_model_matches, DiscoveryRecord, FailureMarker, HarnessKind};
+use thala_domain::authorization::AgentModel as SelectedAgentModel;
 use thala_domain::job::LaunchRecord;
 
 use super::{AgentError, CollectedFacts, CommandRunPort, HarnessCommandTable};
+
+/// 出貨表 `identity_pointer` 預設為 null（不可觀測 → dispatch_enabled=false）。
+/// 若在測試或未來啟用中覆寫為真 CLI 指標，預設以 `session.start` 的 `/data/model` 解析。
+pub const COPILOT_IDENTITY_POINTER: &str = "session.start:/data/model";
+const LAUNCH_RECORD_LIMIT: u64 = 1024 * 1024;
 
 pub(super) fn discover(
     table: &HarnessCommandTable,
@@ -61,6 +68,60 @@ fn assert_prompt_not_in_argv(argv: &[String], prompt_file: &str) -> Result<(), A
     Ok(())
 }
 
+pub(crate) fn observed_model_from_event(
+    event: &serde_json::Value,
+    identity_pointer: Option<&str>,
+) -> Option<String> {
+    if let Some(pointer) = identity_pointer {
+        let (event_type, json_ptr) = pointer
+            .split_once(':')
+            .map_or((None, pointer), |(event, ptr)| (Some(event), ptr));
+        if event_type.is_none()
+            || event.get("type").and_then(serde_json::Value::as_str) == event_type
+        {
+            if let Some(val) = event.pointer(json_ptr).and_then(serde_json::Value::as_str) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_owned());
+                }
+            }
+        }
+    }
+    match event.get("type").and_then(serde_json::Value::as_str) {
+        Some("session.start") => ["/data/model", "/data/selectedModel"]
+            .into_iter()
+            .find_map(|p| {
+                event
+                    .pointer(p)
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty())
+                    .map(str::to_owned)
+            }),
+        Some("assistant.message") => event
+            .pointer("/data/model")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_owned),
+        _ => None,
+    }
+}
+
+fn selected_model(stdout_path: &str) -> Option<SelectedAgentModel> {
+    let runtime_dir = Path::new(stdout_path).parent()?;
+    let launch_path = runtime_dir.join("launch.json");
+    if fs::metadata(&launch_path).ok()?.len() > LAUNCH_RECORD_LIMIT {
+        return None;
+    }
+    let bytes = fs::read(&launch_path).ok()?;
+    let launch = serde_json::from_slice::<serde_json::Value>(&bytes).ok()?;
+    Some(SelectedAgentModel {
+        harness: launch.pointer("/agent_model/harness")?.as_str()?.to_owned(),
+        model: launch.pointer("/agent_model/model")?.as_str()?.to_owned(),
+    })
+}
+
 pub(super) fn collect(
     identity_pointer: Option<&str>,
     markers: &[(String, FailureMarker)],
@@ -83,6 +144,20 @@ pub(super) fn collect(
         collected
             .failure_markers
             .insert(FailureMarker::OutputUnparseable);
+        return collected;
+    }
+    let Some(observed) = collected.observed_agent_model.clone() else {
+        collected
+            .failure_markers
+            .insert(FailureMarker::OutputUnparseable);
+        return collected;
+    };
+    if selected_model(stdout_path)
+        .is_some_and(|selected| !c5_model_matches(&selected, &observed, model_aliases))
+    {
+        collected
+            .failure_markers
+            .insert(FailureMarker::OptionIgnored);
     }
     collected
 }
@@ -90,7 +165,6 @@ pub(super) fn collect(
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
-    #[cfg(unix)]
     use std::fs;
     use std::io;
     #[cfg(unix)]
@@ -98,12 +172,10 @@ mod tests {
     use std::path::Path;
     use std::sync::Mutex;
 
-    #[cfg(unix)]
     use thala_domain::agent::FailureMarker;
     use thala_domain::agent::{
         DiscoverySignalKind, HarnessCommandKind, HarnessKind, LoginState, SkillSupport,
     };
-    #[cfg(unix)]
     use thala_domain::authorization::AgentModel;
     #[cfg(unix)]
     use thala_domain::digest::Digest;
@@ -120,6 +192,8 @@ mod tests {
         adapter_for, harness_table_free_commands_valid, load_harness_command_table,
         load_harness_command_tables, CommandOutcome, CommandRunPort, HarnessCommandTable,
     };
+
+    use super::{observed_model_from_event, COPILOT_IDENTITY_POINTER};
 
     struct VersionRunner {
         calls: Mutex<Vec<Vec<String>>>,
@@ -487,5 +561,117 @@ mod tests {
         assert!(!normal_facts
             .failure_markers
             .contains(&FailureMarker::RateLimited));
+    }
+
+    #[test]
+    fn test_copilot_model_parsing_and_matching() {
+        let temp = tempfile::tempdir().unwrap();
+        let stdout_path = temp.path().join("stdout.log");
+        let stderr_path = temp.path().join("stderr.log");
+        let payload_path = temp.path().join("payload.json");
+        let launch_path = temp.path().join("launch.json");
+
+        // 1. 測試 observed_model_from_event 解析
+        let start_event = serde_json::json!({
+            "type": "session.start",
+            "data": {
+                "version": "1.0.59",
+                "selectedModel": "gpt-5.4",
+                "model": "gpt-5.4"
+            }
+        });
+        assert_eq!(
+            observed_model_from_event(&start_event, None),
+            Some("gpt-5.4".into())
+        );
+        let msg_event = serde_json::json!({
+            "type": "assistant.message",
+            "data": {
+                "content": "done",
+                "model": "gpt-5.4"
+            }
+        });
+        assert_eq!(
+            observed_model_from_event(&msg_event, None),
+            Some("gpt-5.4".into())
+        );
+
+        // 2. 測試 collect 在 identity_pointer 有效且模型匹配時
+        fs::write(
+            &stdout_path,
+            serde_json::to_string(&start_event).unwrap() + "\n",
+        )
+        .unwrap();
+        fs::write(&stderr_path, "").unwrap();
+        let launch_json = serde_json::json!({
+            "agent_model": {
+                "harness": "copilot",
+                "model": "gpt-5.4"
+            }
+        });
+        fs::write(&launch_path, serde_json::to_string(&launch_json).unwrap()).unwrap();
+
+        let mut table = shipped_table();
+        table.identity_pointer = Some(COPILOT_IDENTITY_POINTER.into());
+        let adapter = adapter_for(HarnessKind::Copilot, false, &table).unwrap();
+        let facts = adapter.collect(
+            stdout_path.to_str().unwrap(),
+            stderr_path.to_str().unwrap(),
+            payload_path.to_str().unwrap(),
+        );
+        assert_eq!(
+            facts.observed_agent_model,
+            Some(AgentModel {
+                harness: "copilot".into(),
+                model: "gpt-5.4".into(),
+            })
+        );
+        assert!(!facts
+            .failure_markers
+            .contains(&FailureMarker::OutputUnparseable));
+        assert!(!facts
+            .failure_markers
+            .contains(&FailureMarker::OptionIgnored));
+
+        // 3. 模型不匹配時 → OptionIgnored
+        let mismatched_launch = serde_json::json!({
+            "agent_model": {
+                "harness": "copilot",
+                "model": "gpt-4o"
+            }
+        });
+        fs::write(
+            &launch_path,
+            serde_json::to_string(&mismatched_launch).unwrap(),
+        )
+        .unwrap();
+        let mismatched_facts = adapter.collect(
+            stdout_path.to_str().unwrap(),
+            stderr_path.to_str().unwrap(),
+            payload_path.to_str().unwrap(),
+        );
+        assert_eq!(
+            mismatched_facts.observed_agent_model,
+            Some(AgentModel {
+                harness: "copilot".into(),
+                model: "gpt-5.4".into(),
+            })
+        );
+        assert!(mismatched_facts
+            .failure_markers
+            .contains(&FailureMarker::OptionIgnored));
+
+        // 4. identity_pointer 為 None 時 → OutputUnparseable, observed_agent_model 為 None
+        let shipped = shipped_table();
+        let shipped_adapter = adapter_for(HarnessKind::Copilot, false, &shipped).unwrap();
+        let shipped_facts = shipped_adapter.collect(
+            stdout_path.to_str().unwrap(),
+            stderr_path.to_str().unwrap(),
+            payload_path.to_str().unwrap(),
+        );
+        assert_eq!(shipped_facts.observed_agent_model, None);
+        assert!(shipped_facts
+            .failure_markers
+            .contains(&FailureMarker::OutputUnparseable));
     }
 }

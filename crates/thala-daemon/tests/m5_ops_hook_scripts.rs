@@ -72,6 +72,9 @@ case "$sub" in
     if [[ "$rc" == "103" ]]; then
       printf '%s\n' 'ops receipt 簽收被拒（REFUSED）'
     fi
+    if [[ "$rc" == "102" && "${DOCKER_CLI_PARSE_ERROR:-}" == "true" ]]; then
+      printf '%s\n' '參數格式錯誤' >&2
+    fi
     # 退出 1 模擬容器停機；104 是存活容器內的 store 失敗，兩者不可混為一談。
     if [[ -n "$rc_file" ]]; then
       if [[ "$rc" == "1" ]]; then
@@ -772,6 +775,84 @@ fn m5_ops1_receipt_defers_only_for_confirmed_absent_container_stub() {
         let records = env.read_ops_records();
         assert_eq!(records.len(), 1);
         assert_pending_matches(&env.pending_path(), &records);
+        assert_pending_mode_0600(&env.pending_path());
+    }
+}
+
+/// F-OPS1 r35：舊 release 的 parser 不支援簽收與其 --help，可延後但升級後必須補簽。
+#[test]
+fn m5_ops1_legacy_cli_without_receipt_defers_then_replays_after_upgrade_stub() {
+    let env = TestEnv::new();
+    let legacy = [
+        ("DOCKER_CONTAINER_RUNNING", "true"),
+        ("DOCKER_CLI_PARSE_ERROR", "true"),
+    ];
+    let cancel = [
+        "exec",
+        "cancel",
+        "--claim",
+        "fixture-claim",
+        "--reason",
+        "fixture",
+    ];
+
+    // 102 是 wrapper 的容器內 exit 2；舊 CLI 對未知命令與 --help 都回參數格式錯誤。
+    env.set_docker_exec_rc("102\n102\n100\n");
+    let (code, stdout, stderr) = env.run_ctl_with_env(&cancel, None, &legacy);
+    assert_eq!(code, 0, "舊 release 應延後簽收：{stdout}{stderr}");
+    assert!(env.docker_log().contains("thala cancel"));
+    let records = env.read_ops_records();
+    assert_eq!(records.len(), 1);
+    assert_pending_matches(&env.pending_path(), &records);
+    assert_pending_mode_0600(&env.pending_path());
+
+    // 補簽時仍是舊 release：保留 pending，唯讀命令也應繼續。
+    env.set_docker_exec_rc("102\n102\n100\n");
+    let (code, stdout, stderr) = env.run_ctl_with_env(&["exec", "status"], None, &legacy);
+    assert_eq!(code, 0, "舊 release 補簽應延後：{stdout}{stderr}");
+    assert_pending_matches(&env.pending_path(), &records);
+    assert_eq!(env.read_ops_records(), records);
+
+    // 新 release：先補簽舊列，再簽收新操作，最後才執行原命令。
+    let before = env.docker_log().len();
+    env.set_docker_exec_rc("100\n100\n100\n");
+    let (code, stdout, stderr) = env.run_ctl(&cancel, None);
+    assert_eq!(code, 0, "升級後應補簽成功：{stdout}{stderr}");
+    assert!(!env.pending_path().exists());
+    let log = env.docker_log();
+    let replay = &log[before..];
+    let old_receipt = receipt_needle(&records[0].op_id, &records[0].hash);
+    assert!(replay.find(&old_receipt).unwrap() < replay.find("thala cancel").unwrap());
+    assert_eq!(env.read_ops_records().len(), 2);
+}
+
+/// F-OPS1 r35：參數錯誤本身不證明舊版；--help 支援或探測失敗時仍必須擋下變更。
+#[test]
+fn m5_ops1_parse_error_without_confirmed_missing_receipt_stops_mutation_stub() {
+    for probe_rc in ["100", "101", "104", "1", "0"] {
+        let env = TestEnv::new();
+        env.set_docker_exec_rc(&format!("102\n{probe_rc}\n100\n"));
+        let (code, stdout, stderr) = env.run_ctl_with_env(
+            &[
+                "exec",
+                "cancel",
+                "--claim",
+                "fixture-claim",
+                "--reason",
+                "fixture",
+            ],
+            None,
+            &[
+                ("DOCKER_CONTAINER_RUNNING", "true"),
+                ("DOCKER_CLI_PARSE_ERROR", "true"),
+            ],
+        );
+        assert_eq!(
+            code, 4,
+            "能力未確認 {probe_rc} 必須 FAILED：{stdout}{stderr}"
+        );
+        assert!(!env.docker_log().contains("thala cancel"));
+        assert_pending_matches(&env.pending_path(), &env.read_ops_records());
         assert_pending_mode_0600(&env.pending_path());
     }
 }

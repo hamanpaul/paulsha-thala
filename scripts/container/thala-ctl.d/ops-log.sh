@@ -3,7 +3,7 @@
 # WP5（m5-interventions-audit）：追加 OperatorActionRecord 至 $THALA_HOST_ROOT/audit/ops.jsonl，
 # 並傳遞 THALA_OP_ID 給 exec 類命令。
 # WP5-11：每行追加後以內部 docker exec 呼叫 `thala ops receipt`（不經 main，避免 hook 遞迴）。
-# 容器不在時把 op_id 與 hash 追加到 $THALA_HOST_ROOT/audit/ops.pending（0600）；
+# 容器不在或舊 release 不支援簽收時，把 op_id 與 hash 追加到 $THALA_HOST_ROOT/audit/ops.pending（0600）；
 # 下一個 exec／exec-root 開始前依序補簽，成功者刪除；head 不符則 FAILED 並保留剩餘順序。
 #
 # hash 定義：sha256(prev_hash + "\n" + 不含 hash 欄的 JSON 行文字)
@@ -156,12 +156,21 @@ thala_ctl_ops_rewrite_pending() {
 }
 
 # 直接走 thala_ctl_exec_user（docker exec），不呼叫 thala-ctl main。
-# 狀態 0＝已簽收、3＝head 不符、6＝確認容器未運行（可延後）；其他狀態皆失敗。
+# 狀態 0＝已簽收、3＝head 不符、6＝確認容器未運行或舊 CLI 不支援簽收（可延後）。
+# 其他狀態皆失敗；exit 2 的參數錯誤必須用 --help 確認能力，不能直接當成舊版。
 # exit 3 必須帶 `thala ops receipt` 的拒絕文案才算 head 不符。
-# 測試 stub 常對每一次 exec 都回使用者命令的 REFUSED（退出 103），那不是簽收被拒。
 thala_ctl_ops_receipt_status() {
   local op_id="$1" head="$2" status=0 output=""
   output="$(thala_ctl_exec_user thala-core ops receipt --op "$op_id" --head "$head" 2>&1)" || status=$?
+  if [[ "$status" -eq 2 && "$output" == "參數格式錯誤" ]]; then
+    # CLI 在解析成功前處理 --help，不讀設定或 store。舊 release 會對這個固定、
+    # 合法的 help 呼叫也回 parser 錯誤；支援簽收時 help 成功，原參數錯誤仍須阻擋。
+    local help_status=0 help_output=""
+    help_output="$(thala_ctl_exec_user thala-core ops receipt --help 2>&1)" || help_status=$?
+    if [[ "$help_status" -eq 2 && "$help_output" == "參數格式錯誤" ]]; then
+      status=6
+    fi
+  fi
   if [[ "$status" -eq 3 && "$output" != *"ops receipt 簽收被拒"* ]]; then
     status=4
   fi
@@ -246,7 +255,7 @@ _thala_ctl_ops_replay_pending_locked() {
 }
 
 # 依序補簽。遇到失敗即停止，後面的列保留原順序、不再呼叫。
-# 寫回剩餘列後，只有確認容器未運行才讓原命令繼續；其他簽收失敗皆 FAILED 退出。
+# 寫回剩餘列後，只有確認容器未運行或舊 CLI 不支援簽收才讓原命令繼續。
 # 使用 ops.pending.lock 穩定排他鎖保護讀取、補簽、替換全過程，避免並行追加遺失。
 thala_ctl_ops_replay_pending() {
   local path lock dir
@@ -507,7 +516,7 @@ PY
   local op_id="${captured%%$'\n'*}"
   local head="${captured#*$'\n'}"
   head="${head%%$'\n'*}"
-  # 追加後立刻簽收。容器不在則只記待簽；head 不符則 FAILED，不執行原命令。
+  # 追加後立刻簽收。容器不在或舊 CLI 不支援則記待簽；其他失敗不執行原命令。
   thala_ctl_ops_receipt_or_defer "$op_id" "$head"
 
   # 3. 對 exec 類命令以環境變數帶入 THALA_OP_ID

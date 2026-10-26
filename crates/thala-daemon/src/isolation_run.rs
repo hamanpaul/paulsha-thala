@@ -1223,7 +1223,7 @@ pub(crate) mod tests {
                 assert!(child.try_wait().unwrap().is_none());
                 child.stdin.take();
                 assert!(child.wait().unwrap().success());
-                thala_store::write::record_process_tree_exit(
+                crate::rediscover::record_test_process_tree_exit(
                     &connection,
                     &peer,
                     "peer-fixture",

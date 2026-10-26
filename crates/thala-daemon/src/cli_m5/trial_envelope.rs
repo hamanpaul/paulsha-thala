@@ -8,7 +8,7 @@
 //!    已在跑的 job 不取消（不寫 `job_cancel_requests`）。手動暫停同樣關 intake 與派工，cause 為 `manual`（不扣 wall time）。
 //! 3. 觀測列每 300 秒寫一次（F-ENV5：一小時約 12 列），不是每 tick 一列。
 //!
-//! `resume` 不接受任何修改凍結的參數；結束 span 並重開 intake 與派工後立刻再 tick，仍越線就重新關閉。
+//! `resume` 不接受修改凍結的參數；覆核凍結、span、狀態版本後，同交易重算用量並更新 span 與閘門。
 //! 錯誤回 `StoreError`（tick）或 `CliError`（命令）；退出碼對應由 CLI 決定。
 
 use std::path::{Path, PathBuf};
@@ -17,9 +17,9 @@ use rusqlite::Connection;
 use thala_domain::agent::HarnessKind;
 use thala_domain::authorization::AgentModel;
 use thala_domain::budget::{usage_units, BudgetUnitKind, UsageRecord, UsageSourceKind};
-use thala_domain::ids::JobId;
+use thala_domain::ids::{JobId, Seq};
 use thala_domain::job::JobRef;
-use thala_domain::measurement::{ArmKind, ControlSampleRecord};
+use thala_domain::measurement::{ArmKind, ControlSampleRecord, MeasurementFreezeRecord};
 use thala_domain::release::DispatchGateReason;
 use thala_domain::snapshot::SnapshotBody;
 use thala_domain::trial::{
@@ -303,7 +303,7 @@ pub(crate) fn suspend(config: &DaemonConfig, reason: &str) -> Result<String, Cli
 ///
 /// note 必填（空白 → REFUSED）。未附或空白的 `--signoff` 存 NULL。沒有任何參數能改凍結上限；
 /// 恢復前先重新載入完整共池用量（含對照臂）與帳號耗盡訊號，無法取得時保持關閉；
-/// 結束 span 後立刻重算，未越線且未耗盡才重開 intake 與派工，仍越線則重新開自動暫停。
+/// store 在同一交易覆核凍結／span／狀態版本、重算用量，並結束 span 與更新閘門；仍越線則續開自動暫停。
 pub(crate) fn resume(
     config: &DaemonConfig,
     note: &str,
@@ -316,6 +316,15 @@ pub(crate) fn resume(
     let signoff = signoff.filter(|value| !value.trim().is_empty());
     let connection = open_write(config)?;
     let now = now_unix();
+    // 先取版本；讀取凍結／span 或載入外部樣本期間有任何狀態前進，交易即拒絕。
+    let expected_seq = connection
+        .query_row(
+            "SELECT next - 1 FROM sequence WHERE name = 'facts'",
+            [],
+            |row| row.get::<_, u64>(0).map(Seq),
+        )
+        .map_err(StoreError::from)
+        .map_err(map_store)?;
     let loaded =
         thala_store::facts::load_active_measurement_freeze(&connection).map_err(map_store)?;
     let Some((freeze, _)) = loaded else {
@@ -330,7 +339,7 @@ pub(crate) fn resume(
     if open.len() != 1 {
         return Err(refuse("REFUSED：必須恰好有一筆未結束的暫停"));
     }
-    let (span_id, span_cause, _, _) = open[0].clone();
+    let (span_id, _, _, _) = open[0].clone();
 
     let control_samples = match load_default_control_samples(Some(config)) {
         Ok(samples) => samples,
@@ -343,46 +352,23 @@ pub(crate) fn resume(
         ensure_gates_closed(&connection, "對照臂用量無法驗證，維持暫停").map_err(map_store)?;
         return Err(map_store(err));
     }
-    let account_exhausted = detect_account_exhausted(&connection, config).map_err(map_store)?;
-
-    // 完整用量驗證成功才結束原暫停；未知用量拒絕時仍保留未結束的 span 與關閉的閘門。
-    observe(&connection, now, &account_exhausted, 0, &control_samples).map_err(map_store)?;
-    thala_store::write::end_suspension(&connection, &span_id, note, signoff, now)
-        .map_err(map_store)?;
-    let rows =
-        observe(&connection, now, &account_exhausted, 0, &control_samples).map_err(map_store)?;
-    let still_suspended = rows
-        .iter()
-        .any(|row| row.trial_over || row.view.account_exhausted);
-    if !still_suspended && span_cause == SuspensionCauseKind::EnvelopeTrialUsage {
-        // 原暫停為試跑自身包絡越線，但重算未見越線（例如自訂路徑的對照臂樣本無法取得）：
-        // 包絡上限不得放寬（F-ENV3），保持 intake 與派工關閉並重開暫停。
-        let reason = "試跑自身用量達包絡上限，自動暫停";
-        ensure_gates_closed(&connection, reason).map_err(map_store)?;
-        thala_store::write::start_suspension(
-            &connection,
-            SuspensionCauseKind::EnvelopeTrialUsage,
-            reason,
-            now,
-        )
-        .map_err(map_store)?;
-    } else if !still_suspended {
-        thala_store::write::close_dispatch_gate_origin(
-            &connection,
-            DispatchGateReason::Drain,
-            GATE_ORIGIN,
-            true,
-        )
-        .map_err(map_store)?;
-        thala_store::write::set_dispatch_gate_checked(
-            &connection,
-            DispatchGateReason::IntakeClosed,
-            GATE_ORIGIN,
-            note,
-            false,
-        )
-        .map_err(map_store)?;
-    }
+    thala_store::write::resume_suspension(
+        &connection,
+        (&freeze.freeze_digest, &span_id, expected_seq),
+        note,
+        signoff,
+        now,
+        |tx, freeze| {
+            let account_exhausted = detect_account_exhausted(tx, config)?;
+            Ok(
+                calculate_rows(tx, freeze, now, &account_exhausted, 0, &control_samples)?
+                    .into_iter()
+                    .map(|row| row.view)
+                    .collect(),
+            )
+        },
+    )
+    .map_err(map_store)?;
     let intake = if intake_closed(&connection).map_err(map_store)? {
         "closed"
     } else {
@@ -439,97 +425,22 @@ fn observe(
     let Some((freeze, _)) = thala_store::facts::load_active_measurement_freeze(conn)? else {
         return Ok(Vec::new());
     };
-    // 舊凍結可讀，但未校準的 Claude 週額度不可當成 0 或略過；即使還沒有 job 也須關 intake。
-    let rates = freeze
-        .envelope
-        .per_harness
-        .iter()
-        .map(|row| {
-            if matches!(row.limit, EnvelopeLimitKind::WeeklyQuotaBasisPoints(_)) {
-                claude_basis_rate(&freeze.envelope, row).map(Some)
-            } else {
-                Ok(None)
-            }
-        })
-        .collect::<Result<Vec<_>, StoreError>>();
-    let rates = match rates {
-        Ok(rates) => rates,
+    // 歸屬錯誤不寫列；其他不可觀測用量維持原有 fail-closed 行為。
+    validate_control_samples(&freeze.envelope.per_harness, control_samples)?;
+    let rows = match calculate_rows(
+        conn,
+        &freeze,
+        now_unix,
+        account_exhausted,
+        extra_usage_kilo_tokens,
+        control_samples,
+    ) {
+        Ok(rows) => rows,
         Err(error) => {
-            ensure_gates_closed(conn, "Claude 包絡缺少有效的凍結換算基準")?;
+            ensure_gates_closed(conn, "試跑臂用量不可觀測或缺少凍結換算基準")?;
             return Err(error);
         }
     };
-    // 歸屬失敗不得先寫暫停或觀測列。
-    validate_control_samples(&freeze.envelope.per_harness, control_samples)?;
-    let usage = thala_store::facts::trial_job_usage_since_freeze(conn, &freeze.freeze_digest)?;
-
-    let mut rows = Vec::with_capacity(freeze.envelope.per_harness.len());
-    for (row, rate) in freeze.envelope.per_harness.iter().zip(rates) {
-        let records = usage_records_for(&usage, row)?;
-        let (thala_used, limit) = match usage_and_limit(row, &records, 0) {
-            Ok(usage) => usage,
-            Err(error) => {
-                ensure_gates_closed(conn, "試跑臂用量不可觀測")?;
-                return Err(error);
-            }
-        };
-        let extra = match row.limit {
-            EnvelopeLimitKind::KiloTokens(_) | EnvelopeLimitKind::WeeklyQuotaBasisPoints(_) => {
-                extra_usage_kilo_tokens
-            }
-            EnvelopeLimitKind::Requests(_) => 0,
-        };
-        let control_used = control_used_for(row, control_samples)?;
-        let used = thala_used
-            .saturating_add(extra)
-            .saturating_add(control_used);
-        // 與 pi 相同，逐 job 先算千 token；兩臂共池合計後才按該模型的凍結基準向上取整。
-        let (used, thala_used, control_used) = match rate {
-            Some(rate) if row.model.is_none() => {
-                match claude_model_units(&freeze.envelope, row, &records, control_samples) {
-                    Ok((used, thala, control)) => {
-                        (used.saturating_add(extra.div_ceil(rate)), thala, control)
-                    }
-                    Err(error) => {
-                        ensure_gates_closed(conn, "Claude 實際用量模型缺少凍結換算基準")?;
-                        return Err(error);
-                    }
-                }
-            }
-            Some(rate) => (
-                used.div_ceil(rate),
-                thala_used.div_ceil(rate),
-                control_used.div_ceil(rate),
-            ),
-            None => (used, thala_used, control_used),
-        };
-        let prev_max_bp = max_observed_bp_since_freeze(conn, row.harness, row.profile.as_deref())?;
-        let used_bp = basis_points(used, limit)?.max(prev_max_bp);
-        let account = account_exhausted
-            .iter()
-            .any(|(harness, profile)| *harness == row.harness && *profile == row.profile);
-        let base = envelope_condition(used_bp, &freeze.envelope);
-        let trial_over = base == EnvelopeCondition::Suspended;
-        let view = EnvelopeUsageView {
-            harness: row.harness,
-            profile: row.profile.clone(),
-            trial_used_basis_points: used_bp,
-            account_exhausted: account,
-            condition: if account {
-                EnvelopeCondition::Suspended
-            } else {
-                base
-            },
-            observed_unix: now_unix,
-        };
-        rows.push(EnvelopeRowUsage {
-            view,
-            thala_used,
-            control_used,
-            prev_max_bp,
-            trial_over,
-        });
-    }
 
     // 暫停判定先於寫列：越線時 intake 先關，再開 span。
     let trial_over = rows.iter().any(|row| row.trial_over);
@@ -577,6 +488,92 @@ fn observe(
             thala_store::write::record_envelope_observation(conn, &row.view)?;
         }
     }
+    Ok(rows)
+}
+
+/// 僅讀取同一 SQLite snapshot；恢復時由 store 的單一寫入交易呼叫。
+fn calculate_rows(
+    conn: &Connection,
+    freeze: &MeasurementFreezeRecord,
+    now_unix: u64,
+    account_exhausted: &[(HarnessKind, Option<String>)],
+    extra_usage_kilo_tokens: u64,
+    control_samples: &[ControlSampleRecord],
+) -> Result<Vec<EnvelopeRowUsage>, StoreError> {
+    // 舊凍結可讀，但未校準的 Claude 週額度不可當成 0 或略過；即使還沒有 job 也須關 intake。
+    let rates = freeze
+        .envelope
+        .per_harness
+        .iter()
+        .map(|row| {
+            if matches!(row.limit, EnvelopeLimitKind::WeeklyQuotaBasisPoints(_)) {
+                claude_basis_rate(&freeze.envelope, row).map(Some)
+            } else {
+                Ok(None)
+            }
+        })
+        .collect::<Result<Vec<_>, StoreError>>();
+    let rates = rates?;
+    // 歸屬失敗不得先寫暫停或觀測列。
+    validate_control_samples(&freeze.envelope.per_harness, control_samples)?;
+    let usage = thala_store::facts::trial_job_usage_since_freeze(conn, &freeze.freeze_digest)?;
+
+    let mut rows = Vec::with_capacity(freeze.envelope.per_harness.len());
+    for (row, rate) in freeze.envelope.per_harness.iter().zip(rates) {
+        let records = usage_records_for(&usage, row)?;
+        let (thala_used, limit) = usage_and_limit(row, &records, 0)?;
+        let extra = match row.limit {
+            EnvelopeLimitKind::KiloTokens(_) | EnvelopeLimitKind::WeeklyQuotaBasisPoints(_) => {
+                extra_usage_kilo_tokens
+            }
+            EnvelopeLimitKind::Requests(_) => 0,
+        };
+        let control_used = control_used_for(row, control_samples)?;
+        let used = thala_used
+            .saturating_add(extra)
+            .saturating_add(control_used);
+        // 與 pi 相同，逐 job 先算千 token；兩臂共池合計後才按該模型的凍結基準向上取整。
+        let (used, thala_used, control_used) = match rate {
+            Some(rate) if row.model.is_none() => {
+                let (used, thala, control) =
+                    claude_model_units(&freeze.envelope, row, &records, control_samples)?;
+                (used.saturating_add(extra.div_ceil(rate)), thala, control)
+            }
+            Some(rate) => (
+                used.div_ceil(rate),
+                thala_used.div_ceil(rate),
+                control_used.div_ceil(rate),
+            ),
+            None => (used, thala_used, control_used),
+        };
+        let prev_max_bp = max_observed_bp_since_freeze(conn, row.harness, row.profile.as_deref())?;
+        let used_bp = basis_points(used, limit)?.max(prev_max_bp);
+        let account = account_exhausted
+            .iter()
+            .any(|(harness, profile)| *harness == row.harness && *profile == row.profile);
+        let base = envelope_condition(used_bp, &freeze.envelope);
+        let trial_over = base == EnvelopeCondition::Suspended;
+        let view = EnvelopeUsageView {
+            harness: row.harness,
+            profile: row.profile.clone(),
+            trial_used_basis_points: used_bp,
+            account_exhausted: account,
+            condition: if account {
+                EnvelopeCondition::Suspended
+            } else {
+                base
+            },
+            observed_unix: now_unix,
+        };
+        rows.push(EnvelopeRowUsage {
+            view,
+            thala_used,
+            control_used,
+            prev_max_bp,
+            trial_over,
+        });
+    }
+
     Ok(rows)
 }
 

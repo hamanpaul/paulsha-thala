@@ -3309,6 +3309,371 @@ fn write_control_sample(dir: &Path, name: &str, sample: &ControlSampleRecord) {
     .expect("write control sample");
 }
 
+/// F-ENV2／F-ENV3：任何恢復寫入失敗都必須保留原 span、觀測與兩個閘門；重啟 CLI 可重試。
+/// 退化：把結束 span 或任一閘門改回獨立 commit，任一故障點都會留下部分寫入。
+#[test]
+fn m5_env3_resume_failure_rolls_back_span_observations_and_gates_after_restart() {
+    for fault in ["observation", "drain", "intake", "replacement"] {
+        let site = Site::new(true);
+        let bundle = FreezeBundle::valid(&site);
+        install_freeze_direct(&site, &bundle.freeze);
+        let output = run_envelope(&site, &["envelope", "suspend", "--reason", "atomic resume"]);
+        assert!(output.status.success(), "{output:?}");
+        if fault == "replacement" {
+            write_control_sample(
+                &site.runtime.root.path().join("control-group"),
+                "over.json",
+                &control_sample(ArmKind::DirectSubagent, 11_000_000),
+            );
+        }
+        let before = {
+            let conn = site_connection(&site);
+            let clause = match fault {
+                "observation" => "BEFORE INSERT ON envelope_observations",
+                "replacement" => "BEFORE INSERT ON suspension_spans",
+                "drain" => "BEFORE UPDATE ON dispatch_gates WHEN OLD.reason = 'drain' AND NEW.closed_seq IS NOT NULL",
+                "intake" => "BEFORE UPDATE ON dispatch_gates WHEN OLD.reason = 'intake_closed' AND NEW.closed_seq IS NOT NULL",
+                _ => unreachable!(),
+            };
+            conn.execute_batch(&format!(
+                "CREATE TRIGGER resume_fault {clause} BEGIN SELECT RAISE(ABORT, 'resume fault'); END;"
+            )).unwrap();
+            (
+                suspension_rows(&conn),
+                thala_store::facts::load_envelope_observations(&conn).unwrap(),
+            )
+        };
+        let failed = run_envelope(
+            &site,
+            &["envelope", "resume", "--note", "retry after fault"],
+        );
+        assert!(!failed.status.success(), "{fault}: {failed:?}");
+        {
+            let conn = site_connection(&site);
+            assert_eq!(
+                suspension_rows(&conn),
+                before.0,
+                "{fault}: span must roll back"
+            );
+            assert_eq!(
+                thala_store::facts::load_envelope_observations(&conn).unwrap(),
+                before.1,
+                "{fault}: observations must roll back"
+            );
+            assert!(intake_closed(&conn), "{fault}: intake must remain closed");
+            assert!(
+                thala_store::facts::load_dispatch_gates(&conn)
+                    .unwrap()
+                    .iter()
+                    .any(|gate| gate.reason == DispatchGateReason::Drain
+                        && gate.closed_seq.is_none()),
+                "{fault}: dispatch must remain blocked"
+            );
+            conn.execute_batch("DROP TRIGGER resume_fault").unwrap();
+        }
+        let restarted = run_envelope(&site, &["envelope", "resume", "--note", "restart retry"]);
+        assert!(restarted.status.success(), "{fault}: {restarted:?}");
+        let conn = site_connection(&site);
+        assert!(suspension_rows(&conn)
+            .iter()
+            .find(|row| row.0 == before.0[0].0)
+            .unwrap()
+            .3
+            .is_some());
+        assert_eq!(intake_closed(&conn), fault == "replacement");
+        assert_eq!(
+            thala_store::facts::load_dispatch_gates(&conn)
+                .unwrap()
+                .iter()
+                .any(|gate| gate.reason == DispatchGateReason::Drain && gate.closed_seq.is_none()),
+            fault == "replacement"
+        );
+    }
+}
+
+// F-ENV2／F-ENV3：store 交易的測量輸入；CLI 的真實共池重算由上方及既有 fixtures 驗證。
+fn resume_within_view(now: u64) -> Vec<thala_domain::trial::EnvelopeUsageView> {
+    vec![thala_domain::trial::EnvelopeUsageView {
+        harness: HarnessKind::Pi,
+        profile: Some("vertex".into()),
+        trial_used_basis_points: 0,
+        account_exhausted: false,
+        condition: EnvelopeCondition::Within,
+        observed_unix: now,
+    }]
+}
+
+fn resume_seq(conn: &Connection) -> thala_domain::ids::Seq {
+    thala_domain::ids::Seq(
+        conn.query_row(
+            "SELECT next - 1 FROM sequence WHERE name = 'facts'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap(),
+    )
+}
+
+/// 退化：省略版本／freeze／span 任一覆核，過期 resume 便可結束別人的手動暫停。
+#[test]
+fn m5_env3_resume_rejects_stale_version_freeze_and_replaced_manual_span() {
+    let site = Site::new(true);
+    let bundle = FreezeBundle::valid(&site);
+    install_freeze_direct(&site, &bundle.freeze);
+    assert!(
+        run_envelope(&site, &["envelope", "suspend", "--reason", "first"])
+            .status
+            .success()
+    );
+    let conn = site_connection(&site);
+    let old_span = suspension_rows(&conn)[0].0.clone();
+    let old_seq = resume_seq(&conn);
+    // 另一程序恢復舊 span 後又手動暫停。此操作在本次 resume 的準備期間完成。
+    let other = site_connection(&site);
+    thala_store::write::end_suspension(&other, &old_span, "other resume", None, unix_now())
+        .unwrap();
+    let new_span = thala_store::write::start_suspension(
+        &other,
+        SuspensionCauseKind::Manual,
+        "other suspend",
+        unix_now(),
+    )
+    .unwrap();
+    let before = suspension_rows(&other);
+    let current_seq = resume_seq(&other);
+    for (freeze, span, seq, reason) in [
+        (
+            bundle.freeze.freeze_digest,
+            old_span.as_str(),
+            old_seq,
+            "版本",
+        ),
+        (Digest([42; 32]), new_span.as_str(), current_seq, "凍結"),
+        (
+            bundle.freeze.freeze_digest,
+            old_span.as_str(),
+            current_seq,
+            "時段",
+        ),
+    ] {
+        let error = thala_store::write::resume_suspension(
+            &conn,
+            (&freeze, span, seq),
+            "stale",
+            None,
+            unix_now(),
+            |_, _| panic!("{reason} 不符時不得重算或寫入"),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
+        assert_eq!(suspension_rows(&conn), before);
+        assert!(intake_closed(&conn));
+    }
+}
+
+/// 退化：把測量移出寫鎖、或把解除閘門獨立提交，並行 suspend 可在中間提交而被覆蓋。
+#[test]
+fn m5_env2_resume_serializes_concurrent_manual_suspension() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let site = Site::new(true);
+    let bundle = FreezeBundle::valid(&site);
+    install_freeze_direct(&site, &bundle.freeze);
+    assert!(
+        run_envelope(&site, &["envelope", "suspend", "--reason", "first"])
+            .status
+            .success()
+    );
+    let conn = site_connection(&site);
+    let other = site_connection(&site);
+    let span = suspension_rows(&conn)[0].0.clone();
+    let expected_seq = resume_seq(&conn);
+    let (start_tx, start_rx) = mpsc::channel();
+    let (trying_tx, trying_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        start_rx.recv().unwrap();
+        trying_tx.send(()).unwrap();
+        for gate in [DispatchGateReason::IntakeClosed, DispatchGateReason::Drain] {
+            thala_store::write::set_dispatch_gate_checked(
+                &other,
+                gate,
+                "trial_envelope",
+                "concurrent",
+                true,
+            )
+            .unwrap();
+        }
+        let span = thala_store::write::start_suspension(
+            &other,
+            SuspensionCauseKind::Manual,
+            "concurrent",
+            unix_now(),
+        )
+        .unwrap();
+        done_tx.send(span).unwrap();
+    });
+    let now = unix_now();
+    thala_store::write::resume_suspension(
+        &conn,
+        (&bundle.freeze.freeze_digest, &span, expected_seq),
+        "resume",
+        None,
+        now,
+        |_, _| {
+            start_tx.send(()).unwrap();
+            trying_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(
+                matches!(
+                    done_rx.recv_timeout(Duration::from_millis(100)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ),
+                "重算期間的 suspend 不得提交"
+            );
+            Ok(resume_within_view(now))
+        },
+    )
+    .unwrap();
+    let new_span = done_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    writer.join().unwrap();
+    assert!(intake_closed(&conn));
+    let gates = thala_store::facts::load_dispatch_gates(&conn).unwrap();
+    assert!(gates
+        .iter()
+        .any(|gate| gate.reason == DispatchGateReason::Drain && gate.closed_seq.is_none()));
+    let spans = suspension_rows(&conn);
+    assert!(spans.iter().find(|row| row.0 == span).unwrap().3.is_some());
+    assert!(spans
+        .iter()
+        .find(|row| row.0 == new_span)
+        .unwrap()
+        .3
+        .is_none());
+}
+
+/// 真子程序在 COMMIT 等待讀鎖時被 kill：此時所有 UPDATE 已完成但尚未提交。
+/// 退化：任一中間 commit 會讓重啟後原 span 結束或任一閘門開啟。
+#[test]
+fn m5_env3_resume_process_crash_before_commit_recovers_and_can_retry() {
+    const CHILD_DB: &str = "THALA_TEST_RESUME_CRASH_DB";
+    if let Some(path) = std::env::var_os(CHILD_DB) {
+        let conn = thala_store::connection::open_path(&PathBuf::from(path)).unwrap();
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "delete");
+        println!("resume ready");
+        std::io::stdout().flush().unwrap();
+        std::io::stdin().read_line(&mut String::new()).unwrap();
+        let (freeze, _) = thala_store::facts::load_active_measurement_freeze(&conn)
+            .unwrap()
+            .unwrap();
+        let span = suspension_rows(&conn)[0].0.clone();
+        let now = unix_now();
+        thala_store::write::resume_suspension(
+            &conn,
+            (&freeze.freeze_digest, &span, resume_seq(&conn)),
+            "crash",
+            None,
+            now,
+            |tx, _| {
+                tx.busy_handler(Some(|_| {
+                    println!("resume commit blocked");
+                    std::io::stdout().flush().unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    true
+                }))?;
+                Ok(resume_within_view(now))
+            },
+        )
+        .unwrap();
+        panic!("parent must kill the process before commit");
+    }
+    let site = Site::new(true);
+    let bundle = FreezeBundle::valid(&site);
+    install_freeze_direct(&site, &bundle.freeze);
+    assert!(run_envelope(
+        &site,
+        &["envelope", "suspend", "--reason", "crash recovery"]
+    )
+    .status
+    .success());
+    let conn = site_connection(&site);
+    let before = suspension_rows(&conn);
+    // DELETE journal permits a deterministic commit barrier without root, sockets, or test hooks in production.
+    let mode: String = conn
+        .query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode, "delete");
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "m5_env3_resume_process_crash_before_commit_recovers_and_can_retry",
+            "--nocapture",
+        ])
+        .env(CHILD_DB, &site.config.paths.state_db)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        use std::io::BufRead;
+        let mut blocked_reported = false;
+        for line in std::io::BufReader::new(stdout).lines() {
+            let line = line.unwrap();
+            if line.contains("resume ready") {
+                let _ = ready_tx.send(false);
+            } else if !blocked_reported && line.contains("resume commit blocked") {
+                let _ = ready_tx.send(true);
+                blocked_reported = true;
+            }
+        }
+    });
+    let initialized = ready_rx.recv_timeout(std::time::Duration::from_secs(15));
+    if initialized == Ok(false) {
+        conn.execute_batch("BEGIN; SELECT * FROM suspension_spans;")
+            .unwrap();
+        writeln!(child.stdin.take().unwrap(), "go").unwrap();
+    }
+    let ready = ready_rx.recv_timeout(std::time::Duration::from_secs(15));
+    let _ = child.kill();
+    let output = child.wait_with_output().unwrap();
+    reader.join().unwrap();
+    assert_eq!(
+        initialized,
+        Ok(false),
+        "child initialization failed: {output:?}"
+    );
+    assert_eq!(
+        ready,
+        Ok(true),
+        "child did not reach commit barrier: {output:?}"
+    );
+    assert!(!output.status.success());
+    assert_eq!(suspension_rows(&conn), before);
+    conn.execute_batch("ROLLBACK").unwrap();
+    drop(conn);
+    {
+        let recovered = site_connection(&site);
+        assert_eq!(suspension_rows(&recovered), before);
+        assert!(intake_closed(&recovered));
+        assert!(thala_store::facts::load_envelope_observations(&recovered)
+            .unwrap()
+            .is_empty());
+        assert!(thala_store::facts::load_dispatch_gates(&recovered)
+            .unwrap()
+            .iter()
+            .any(|gate| gate.reason == DispatchGateReason::Drain && gate.closed_seq.is_none()));
+    }
+    let retry = run_envelope(&site, &["envelope", "resume", "--note", "restart"]);
+    assert!(retry.status.success(), "{retry:?}");
+    assert!(!intake_closed(&site_connection(&site)));
+}
+
 #[test]
 fn m5_env3_resume_requires_note_and_cannot_relax_envelope() {
     let site = Site::new(true);

@@ -2748,6 +2748,389 @@ fn classify_args<'a>(
     args
 }
 
+/// Owner 歸屬驗證用真 store claim；時間由 fixture 注入，不改 clock／結案資料。
+fn seed_owner_binding_claim(
+    config: &thala_daemon::config::DaemonConfig,
+    freeze: &MeasurementFreezeRecord,
+    claim: &str,
+    submitted: u64,
+    lane: Option<&str>,
+) {
+    let store = thala_store::connection::open_path(common::cli::state_db(config)).unwrap();
+    let facts = thala_testkit::builders::ClaimFactsBuilder::new(claim).build();
+    let workflow: Workflow = serde_json::from_str(if lane.is_some() {
+        include_str!("../../thala-domain/tests/fixtures/workflow/multi_producer_integrate.json")
+    } else {
+        include_str!("../../thala-domain/tests/fixtures/workflow/satisfy_until_done.json")
+    })
+    .unwrap();
+    let mut authorization = facts.authorization;
+    authorization.measurement_freeze = Some(freeze.freeze_digest);
+    let record = SubmitRecord {
+        claim: ClaimId::from(claim),
+        issue: Some("#7".into()),
+        repo: freeze.target_repo.clone(),
+        target_branch: freeze.trial_branch.clone(),
+        spec: facts.spec,
+        authorization,
+        budget: Budget::new(
+            BudgetId::from(format!("budget-{claim}")),
+            BudgetScope::Claim,
+            BudgetOwner::Claim(ClaimId::from(claim)),
+            Units(100),
+        )
+        .unwrap(),
+        workflow: workflow.kind,
+    };
+    let registry = [thala_domain::measurement::RegisteredIssueRecord {
+        issue: thala_domain::measurement::CohortItemKey {
+            repo: record.repo.clone(),
+            issue: "7".into(),
+        },
+        title: "owner binding fixture".into(),
+        created_date: "2026-10-27".into(),
+        base_commit: freeze.base_commit.clone(),
+        reproduction: NonEmptyString::new("fixture").unwrap(),
+    }];
+    thala_store::write::submit_claim_m5(
+        &store,
+        &record,
+        &workflow,
+        &SubmitPlacementRecord {
+            lane: lane.map(str::to_owned),
+            spec_inputs: Vec::new(),
+        },
+        &registry,
+        submitted,
+    )
+    .unwrap();
+}
+
+#[cfg(unix)]
+fn classify_with_stdin(
+    runtime: &common::TestRuntime,
+    config: &thala_daemon::config::DaemonConfig,
+    args: &[&str],
+    input: &[u8],
+) -> Output {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(env!("CARGO_BIN_EXE_thala"))
+        .arg("--config")
+        .arg(common::cli::write_config(runtime, config).unwrap())
+        .args(args)
+        .env_clear()
+        .envs(&config.inherited_env)
+        .env("HOME", &config.paths.credential_source_home)
+        .env("USERPROFILE", &config.paths.credential_source_home)
+        .current_dir(runtime.root.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+/// F-AUD8／F-INT9：真 host hook → stdin → 分類與簽收。只執行 hook，未重啟真容器或同步真憑證。
+/// 退化：拒收無 claim 的 restart／sync-creds、漏寫 owner 來源、或重複計入同一 op。
+#[cfg(unix)]
+#[test]
+fn m5_aud8_owner_claim_classifies_restart_and_sync_creds_from_hook() {
+    use std::process::Command;
+    let runtime = common::TestRuntime::new().unwrap();
+    let config = config_with_ops_log(&runtime, None);
+    common::initialize_test_store(&config).unwrap();
+    let freeze = install_frozen_command_map(&config);
+    seed_owner_binding_claim(&config, &freeze, "claim-owner", now_unix() - 1, None);
+    seed_owner_binding_claim(&config, &freeze, "claim-other", now_unix() - 1, None);
+    let config_path = common::cli::write_config(&runtime, &config).unwrap();
+    let host = runtime.root.path().join("host");
+    let hook = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/container/thala-ctl.d/ops-log.sh");
+    for command in ["restart", "sync-creds"] {
+        let output = Command::new("bash")
+            .args([
+                "-c",
+                r#"set -euo pipefail
+source "$1"
+shift
+thala_ctl_exec_user() { shift; "$THALA_TEST_BIN" --config "$THALA_TEST_CONFIG" "$@"; }
+thala_ctl_ops_hook "$@"
+"#,
+                "hook",
+            ])
+            .arg(&hook)
+            .arg(command)
+            .env_clear()
+            .envs(&config.inherited_env)
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &config.paths.credential_source_home)
+            .env("THALA_HOST_ROOT", &host)
+            .env("THALA_TEST_BIN", env!("CARGO_BIN_EXE_thala"))
+            .env("THALA_TEST_CONFIG", &config_path)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr_text(&output));
+    }
+    let ops_path = host.join("audit/ops.jsonl");
+    let original = fs::read(&ops_path).unwrap();
+    let actions: Vec<OperatorActionRecord> = std::str::from_utf8(&original)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(actions.len(), 2);
+    let store = thala_store::connection::open_path(common::cli::state_db(&config)).unwrap();
+    for (action, expected) in actions.iter().zip([
+        InterventionKind::ManualRetry,
+        InterventionKind::DataSupplement,
+    ]) {
+        assert_eq!(action.claim, None);
+        let mut args = if action.command == "sync-creds" {
+            vec![
+                "intervene",
+                "unclassified",
+                &action.op_id,
+                "--reason",
+                "fixture reason",
+            ]
+        } else {
+            classify_args(&action.op_id, None, None)
+        };
+        args.extend(["--claim", "claim-owner"]);
+        let output = classify_with_stdin(&runtime, &config, &args, &original);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr_text(&output));
+        let rows = thala_store::facts::load_interventions(&store).unwrap();
+        let record = rows
+            .iter()
+            .find(|row| row.op_id.as_ref() == Some(&action.op_id))
+            .unwrap();
+        assert_eq!(record.claim, Some(ClaimId::from("claim-owner")));
+        assert_eq!(record.kind, expected);
+        assert_eq!(
+            record.source,
+            InterventionSourceKind::ClassifiedFromOperatorAction
+        );
+        assert_eq!(record.occurred_unix, action.at_unix_ms / 1_000);
+        assert!(record.detail.as_str().contains("owner 指定"));
+        assert!(record.detail.as_str().contains("fixture reason"));
+        let repeated = classify_with_stdin(&runtime, &config, &args, &original);
+        assert_eq!(
+            repeated.status.code(),
+            Some(3),
+            "{}",
+            stderr_text(&repeated)
+        );
+        assert_eq!(count_for_op(&store, &action.op_id), 1);
+    }
+    assert_eq!(
+        count_on(
+            &store,
+            "SELECT count(*) FROM interventions WHERE claim_id = 'claim-other'"
+        ),
+        0
+    );
+    let classified = classified_op_ids(&store);
+    let (verdict, _) = audit_ops_file(
+        &ops_path,
+        &classified,
+        &BTreeMap::new(),
+        &freeze.command_map,
+    );
+    assert_eq!(verdict, OperatorAuditVerdict::Clean);
+    assert!(receipt_verdicts(
+        &actions,
+        &thala_store::facts::load_ops_chain_receipts(&store).unwrap()
+    )
+    .is_empty());
+    assert_eq!(fs::read(&ops_path).unwrap(), original);
+}
+
+/// F-AUD8：歸屬以事件當下的提交、結案、cohort／lane 時窗判斷；不能只看現在未結案。
+#[test]
+fn m5_aud8_owner_claim_requires_active_membership_at_op_time() {
+    const EVENT: u64 = 1_700_000_100;
+    for (case, submitted, closure, lane_times, accepted) in [
+        ("cohort", EVENT, None, None, true),
+        ("later-submit", EVENT + 1, None, None, false),
+        ("before-freeze", 1_699_999_999, None, None, false),
+        ("closed-before", EVENT - 2, Some(EVENT - 1), None, false),
+        ("closed-at", EVENT - 2, Some(EVENT), None, false),
+        ("closed-after", EVENT - 2, Some(EVENT + 1), None, true),
+        ("lane", EVENT - 1, None, Some((EVENT - 2, None)), true),
+        (
+            "lane-not-open",
+            EVENT - 1,
+            None,
+            Some((EVENT + 1, None)),
+            false,
+        ),
+        (
+            "lane-closed",
+            EVENT - 1,
+            None,
+            Some((EVENT - 2, Some(EVENT))),
+            false,
+        ),
+        (
+            "lane-closed-after",
+            EVENT - 1,
+            None,
+            Some((EVENT - 2, Some(EVENT + 1))),
+            true,
+        ),
+    ] {
+        let runtime = common::TestRuntime::new().unwrap();
+        let ops_path = runtime.root.path().join("ops.jsonl");
+        let config = config_with_ops_log(&runtime, Some(&ops_path));
+        common::initialize_test_store(&config).unwrap();
+        let freeze = install_frozen_command_map(&config);
+        let store = thala_store::connection::open_path(common::cli::state_db(&config)).unwrap();
+        let lane = lane_times.map(|(opened, _)| {
+            thala_store::write::open_measurement_lane(
+                &store,
+                LaneKind::Coverage,
+                "fixture",
+                None,
+                "owner",
+                opened,
+            )
+            .unwrap()
+        });
+        seed_owner_binding_claim(
+            &config,
+            &freeze,
+            "claim-owner",
+            submitted,
+            lane.as_ref().map(|lane| lane.lane_id.as_str()),
+        );
+        if let Some(closed) = closure {
+            thala_store::write::close_claim(
+                &store,
+                &ClaimId::from("claim-owner"),
+                &thala_domain::closure::Closure::Reject {
+                    reason: NonEmptyString::new("fixture").unwrap(),
+                    decided_by: DecisionId::from("fixture-reject"),
+                },
+                closed as i64,
+                0,
+            )
+            .unwrap();
+        }
+        if let Some((_, Some(closed))) = lane_times {
+            thala_store::write::close_measurement_lane(
+                &store,
+                &lane.as_ref().unwrap().lane_id,
+                closed,
+            )
+            .unwrap();
+        }
+        let mut actions = chain_of(&[op_row("op-owner", "restart", &[], None)]);
+        actions[0].at_unix_ms = EVENT * 1_000;
+        sign_ops_record(&mut actions[0]);
+        write_ops_log(&ops_path, &actions);
+        let mut args = classify_args("op-owner", None, None);
+        args.extend(["--claim", "claim-owner"]);
+        let output = common::cli::run(&runtime, &config, &args).unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(if accepted { 0 } else { 3 }),
+            "{case}: {}",
+            stderr_text(&output)
+        );
+        assert_eq!(
+            count_for_op(&store, "op-owner"),
+            i64::from(accepted),
+            "{case}"
+        );
+        if !accepted {
+            assert!(
+                stderr_text(&output).contains("active"),
+                "{case}: {}",
+                stderr_text(&output)
+            );
+        }
+    }
+}
+
+/// F-AUD8：單一 op 不可用重複 --claim 或覆寫 hook claim 分攤、轉移歸屬。
+#[test]
+fn m5_aud8_owner_claim_refuses_duplicates_and_hook_claim_override() {
+    let runtime = common::TestRuntime::new().unwrap();
+    let ops_path = runtime.root.path().join("ops.jsonl");
+    let config = config_with_ops_log(&runtime, Some(&ops_path));
+    common::initialize_test_store(&config).unwrap();
+    let freeze = install_frozen_command_map(&config);
+    for claim in ["claim-owner", "claim-other"] {
+        seed_owner_binding_claim(&config, &freeze, claim, 1_700_000_000, None);
+    }
+    write_ops_log(
+        &ops_path,
+        &chain_of(&[op_row("op-owner", "restart", &[], Some("claim-owner"))]),
+    );
+    for (extra, code) in [
+        (vec!["--claim", "claim-owner", "--claim", "claim-other"], 2),
+        (vec!["--claim", "claim-owner", "--claim", "claim-owner"], 2),
+        (vec!["--claim", "claim-other"], 3),
+        (vec!["--claim", "claim-missing"], 3),
+    ] {
+        let mut args = classify_args("op-owner", None, None);
+        args.extend(extra);
+        let output = common::cli::run(&runtime, &config, &args).unwrap();
+        assert_eq!(output.status.code(), Some(code), "{}", stderr_text(&output));
+        assert!(stderr_text(&output).contains("claim"));
+        assert_eq!(count_rows(&config, "SELECT count(*) FROM interventions"), 0);
+    }
+}
+
+/// F-AUD8：無歸屬、未知 claim、非凍結 claim、無 active 凍結皆拒絕；BreakGlass 不能替代歸屬。
+#[test]
+fn m5_aud8_owner_claim_refuses_missing_or_non_cohort_claim() {
+    let runtime = common::TestRuntime::new().unwrap();
+    let ops_path = runtime.root.path().join("ops.jsonl");
+    let config = config_with_ops_log(&runtime, Some(&ops_path));
+    seed_claim(&runtime, &config, "claim-legacy");
+    let freeze = install_frozen_command_map(&config);
+    seed_owner_binding_claim(&config, &freeze, "claim-owner", 1_700_000_000, None);
+    write_ops_log(
+        &ops_path,
+        &chain_of(&[op_row("op-unbound", "restart", &[], None)]),
+    );
+    for (claim, kind, message) in [
+        (None, "manual_retry", "--claim"),
+        (Some("claim-missing"), "manual_retry", "active"),
+        (Some("claim-legacy"), "manual_retry", "active"),
+        (Some("claim-owner"), "break_glass", "REFUSED"),
+    ] {
+        let mut args = classify_args("op-unbound", Some(kind), None);
+        if let Some(claim) = claim {
+            args.extend(["--claim", claim]);
+        }
+        let output = common::cli::run(&runtime, &config, &args).unwrap();
+        assert_eq!(output.status.code(), Some(3), "{}", stderr_text(&output));
+        assert!(
+            stderr_text(&output).contains(message),
+            "{}",
+            stderr_text(&output)
+        );
+        assert_eq!(count_rows(&config, "SELECT count(*) FROM interventions"), 0);
+    }
+    let store = thala_store::connection::open_path(common::cli::state_db(&config)).unwrap();
+    thala_store::write::supersede_measurement_freeze(&store, "fixture").unwrap();
+    let mut args = classify_args("op-unbound", Some("manual_retry"), None);
+    args.extend(["--claim", "claim-owner"]);
+    let output = common::cli::run(&runtime, &config, &args).unwrap();
+    assert_eq!(output.status.code(), Some(3), "{}", stderr_text(&output));
+    assert!(
+        stderr_text(&output).contains("active"),
+        "{}",
+        stderr_text(&output)
+    );
+    assert_eq!(count_for_op(&store, "op-unbound"), 0);
+}
+
 fn classified_op_ids(connection: &Connection) -> BTreeSet<String> {
     let mut statement = connection
         .prepare("SELECT op_id FROM interventions WHERE op_id IS NOT NULL")

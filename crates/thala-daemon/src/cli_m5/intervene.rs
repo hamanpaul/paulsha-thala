@@ -87,17 +87,23 @@ struct RecordArgs {
 
 #[derive(Debug, clap::Args)]
 struct UnclassifiedArgs {
+    /// 要歸類的 op_id；亦可用 --classify OP。
+    #[arg(value_name = "OP", conflicts_with = "classify")]
+    op_id: Option<String>,
     /// 要歸類的 op_id（ops.jsonl 的 op_id）；省略則列出未分類清單。
     #[arg(long, value_name = "OP")]
     classify: Option<String>,
+    /// Owner 指定受影響最大的單一 claim；須在動作發生當下為 active。
+    #[arg(long = "claim", value_name = "CLAIM")]
+    claims: Vec<String>,
     /// 指定 InterventionKind；只能取凍結映射表的候選，省略時取唯一候選。
-    #[arg(long = "as", value_name = "KIND", requires = "classify")]
+    #[arg(long = "as", value_name = "KIND")]
     as_kind: Option<String>,
     /// 四個不計入種類必填的 owner 簽註 id。
-    #[arg(long, value_name = "SIGNOFF", requires = "classify")]
+    #[arg(long, value_name = "SIGNOFF")]
     signoff: Option<String>,
     /// 歸類原因（與 --classify 併用時必填）。
-    #[arg(long, value_name = "TEXT", requires = "classify")]
+    #[arg(long, value_name = "TEXT")]
     reason: Option<String>,
 }
 
@@ -173,9 +179,23 @@ fn handle_unclassified(
     environment: &BTreeMap<String, String>,
 ) -> Result<String, CliError> {
     // 先判定用法錯誤，避免 ops 路徑或 store 狀態把退出碼 2 蓋成 REFUSED／store 錯誤。
-    let classification = args
-        .classify
-        .as_deref()
+    if args.claims.len() > 1 {
+        return Err(CliError::Input(
+            "--claim 只接受單一 claim，不可重複；請由 owner 指定受影響最大的 claim，其他 claim 不重複計入",
+        ));
+    }
+    let op_id = args.classify.as_deref().or(args.op_id.as_deref());
+    if op_id.is_none()
+        && (!args.claims.is_empty()
+            || args.as_kind.is_some()
+            || args.signoff.is_some()
+            || args.reason.is_some())
+    {
+        return Err(CliError::Input(
+            "--claim／--as／--signoff／--reason 必須搭配 OP 或 --classify OP",
+        ));
+    }
+    let classification = op_id
         .map(|op_id| {
             let reason = args
                 .reason
@@ -251,7 +271,7 @@ fn format_unclassified(view: &OpsView<'_>) -> String {
         return "未分類的營運動作：無".to_owned();
     }
     let mut lines = vec![format!(
-        "未分類的營運動作 {} 筆（以 --classify OP [--as K] --reason R [--signoff S] 歸類）：",
+        "未分類的營運動作 {} 筆（以 --classify OP [--claim C] [--as K] --reason R [--signoff S] 歸類）：",
         view.unclassified.len()
     )];
     for op_id in view.unclassified {
@@ -336,16 +356,41 @@ fn classify_unclassified_op(
         );
         return Err(CliError::Rejected("不計入種類必須附 owner 簽註（REFUSED）"));
     }
-    let claim = validate_claim(action.claim.as_deref().ok_or(CliError::Rejected(
-        "此動作沒有 claim，只能歸為 break_glass（REFUSED）",
-    ))?)?;
+    let now = unix_now();
+    let occurred = action.at_unix_ms / 1_000;
+    let (claim, detail) = match args.claims.first() {
+        Some(owner_claim) => {
+            let claim = validate_claim(owner_claim)?;
+            if action
+                .claim
+                .as_deref()
+                .is_some_and(|bound| bound != claim.as_ref())
+            {
+                return Err(CliError::Rejected(
+                    "owner 指定的 claim 與 hook 已記錄的 claim 不符，不可轉移歸屬（REFUSED）",
+                ));
+            }
+            validate_owner_claim(receipt, &claim, occurred, now)?;
+            let detail = NonEmptyString::new(&format!(
+                "owner 指定 claim {claim}（受影響最大；其他 claim 不重複計入）：{}",
+                detail.as_str()
+            ))
+            .map_err(|_| CliError::Input("歸屬說明不能為空"))?;
+            (claim, detail)
+        }
+        None => (
+            validate_claim(action.claim.as_deref().ok_or(CliError::Rejected(
+                "此動作沒有 claim，須以 --claim 指定受影響最大的 active claim（REFUSED）",
+            ))?)?,
+            detail,
+        ),
+    };
     let decision = if kind == InterventionKind::MalfunctionDecision {
         Some(decision_bound_to_op(receipt, op_id, &claim)?)
     } else {
         None
     };
 
-    let now = unix_now();
     let record = InterventionRecord {
         id: String::new(),
         claim: Some(claim),
@@ -360,7 +405,7 @@ fn classify_unclassified_op(
         signoff,
         detection_key: None,
         // 事件時刻取 hook 記錄的動作時刻（秒，且不晚於現在）。
-        occurred_unix: (action.at_unix_ms / 1_000).min(now),
+        occurred_unix: occurred.min(now),
         recorded_unix: now,
         recorded_seq: Seq(0),
     };
@@ -371,6 +416,46 @@ fn classify_unclassified_op(
         if counted { "計入" } else { "不計入" },
         written.id
     ))
+}
+
+/// Owner 事後歸屬必須以 op 的事件時刻驗證：提交已完成、尚未結案，且屬於凍結 cohort 或當時開放的 lane。
+/// 同一查詢讀取時間與歸屬，缺任何必要證據皆拒絕；已在事件之後結案／關閉 lane 仍可補分類。
+fn validate_owner_claim(
+    connection: &Connection,
+    claim: &ClaimId,
+    occurred: u64,
+    now: u64,
+) -> Result<(), CliError> {
+    let active = occurred <= now
+        && connection
+            .query_row(
+                "SELECT EXISTS (
+                   SELECT 1 FROM claims c
+                   JOIN claim_clock k USING(claim_id)
+                   JOIN authorization a ON a.claim_id = c.claim_id
+                     AND a.version = (SELECT max(version) FROM authorization WHERE claim_id = c.claim_id)
+                   JOIN measurement_freezes f ON f.active = 1
+                     AND json_extract(a.content_json, '$.measurement_freeze') = f.freeze_digest
+                   LEFT JOIN claim_lanes cl ON cl.claim_id = c.claim_id
+                   LEFT JOIN measurement_lanes l ON l.lane_id = cl.lane_id
+                   WHERE c.claim_id = ?1 AND k.submitted_unix <= ?2
+                     AND k.submitted_unix >= f.installed_unix AND c.repo = f.target_repo
+                     AND (c.closure_kind IS NULL OR c.closure_unix > ?2)
+                     AND ((cl.lane_id IS NULL AND c.issue_ref IS NOT NULL AND c.target_branch = f.trial_branch)
+                       OR (l.freeze_digest = f.freeze_digest AND l.opened_unix <= ?2
+                         AND (l.closed_unix IS NULL OR l.closed_unix > ?2)
+                         AND c.target_branch = CASE l.kind WHEN 'fault_injection' THEN f.inject_branch ELSE f.trial_branch END))
+                 )",
+                rusqlite::params![claim.as_ref(), occurred],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(|_| CliError::Store)?;
+    if !active {
+        return Err(CliError::Rejected(
+            "owner 指定的 claim 在 op 發生當下非 active（須已提交、未結案且在 cohort／開放的 lane 內）（REFUSED）",
+        ));
+    }
+    Ok(())
 }
 
 /// `malfunction_decision` 必須綁該動作的 decision：`decision_clock.op_id` 唯一對到同 claim 的一筆 decision。

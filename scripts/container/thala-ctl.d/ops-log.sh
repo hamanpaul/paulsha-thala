@@ -8,6 +8,24 @@
 #
 # hash 定義：sha256(prev_hash + "\n" + 不含 hash 欄的 JSON 行文字)
 
+# clap 的 --config 是全域旗標，可出現在兩個子命令前後。
+# 只為 ops 匯入改接 stdin；receipt 與其他命令保留原本的輸入。
+thala_ctl_ops_stdin_required() {
+  local -a pos=()
+  while (( $# > 0 && ${#pos[@]} < 2 )); do
+    case "$1" in
+      --config)
+        shift
+        (( $# > 0 )) || return 1
+        shift
+        ;;
+      --config=*) shift ;;
+      *) pos+=("$1"); shift ;;
+    esac
+  done
+  [[ "${pos[0]:-}" == "intervene" && "${pos[1]:-}" == "unclassified" ]]
+}
+
 # 判定是否為不帶值的布林旗標；其餘非 `=` 形式的旗標視為帶值旗標，解析時跳過下一個 token（旗標值）。
 thala_ctl_ops_is_bool_flag() {
   case "$1" in

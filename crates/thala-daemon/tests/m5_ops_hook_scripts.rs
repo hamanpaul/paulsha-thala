@@ -22,6 +22,14 @@ case "$sub" in
     exit 0
     ;;
   exec)
+    # Capture only the audit import's stdin. Docker requires -i to forward it.
+    if [[ -n "${DOCKER_STDIN_CAPTURE:-}" && " $* " == *" intervene "* && " $* " == *" unclassified "* ]]; then
+      if [[ " $* " == *" -i "* ]]; then
+        cat > "$DOCKER_STDIN_CAPTURE"
+      else
+        : > "$DOCKER_STDIN_CAPTURE"
+      fi
+    fi
     # WP5-11：測試用 docker exec 結束碼。檔案不存在則維持既有 stub（exit 0）。
     # `hold N` 每次都回 N；否則逐行消耗一個結束碼。
     # 100＝thala_ctl_exec_user 視為容器內成功、103＝簽收 head 不符（須帶拒絕文案）、1＝docker／容器失敗。
@@ -1184,13 +1192,13 @@ fn m5_aud1_trial_mutating_commands_not_misclassified_as_readonly() {
     }
 }
 
-/// 審查 #1：容器唯讀掛載 audit 目錄，且 exec 命令傳遞 THALA_OPS_LOG。
+/// F-AUD1：host 原檔維持私有，容器只經 stdin 收到本次匯入資料。
 #[test]
-fn m5_aud1_container_mounts_include_readonly_audit_and_exec_forwards_ops_log() {
+fn m5_aud1_host_streams_ops_without_audit_mount() {
     let env = TestEnv::new();
     env.set_docker_exec_rc("hold 100\n");
 
-    // 1. 驗證 thala_ctl_mount_args 包含 --mount type=bind,src=${THALA_HOST_ROOT}/audit,dst=/audit,readonly
+    // 產生掛載參數本身不得建立或暴露 host audit 目錄。
     let mount_script = format!(
         r#"source "{ctl_dir}/common.sh"
 THALA_HOST_ROOT="{host_root}"
@@ -1207,48 +1215,65 @@ printf '%s\n' "${{THALA_CTL_MOUNT_ARGS[*]}}"
         .expect("run mount args check");
     assert!(output.status.success(), "mount script failed: {:?}", output);
     let mount_stdout = String::from_utf8_lossy(&output.stdout);
-    let expected_audit_mount = format!(
-        "type=bind,src={}/audit,dst=/audit,readonly",
-        env.host_root.display()
-    );
     assert!(
-        mount_stdout.contains(&expected_audit_mount),
-        "THALA_CTL_MOUNT_ARGS must contain audit bind mount {expected_audit_mount}: {mount_stdout}"
+        !mount_stdout.contains("/audit"),
+        "host audit must not be mounted: {mount_stdout}"
     );
+    assert!(!env.host_root.join("audit").exists());
 
-    // 2. 透過正式入口執行 `exec intervene unclassified`
-    // docker.log 應包含 -e THALA_OPS_LOG=/audit/ops.jsonl 與 -e THALA_OP_ID=<op_id>
-    let (code, stdout, stderr) = env.run_ctl(&["exec", "intervene", "unclassified"], None);
-    let combined = format!("{stdout}{stderr}");
-    assert_eq!(
-        code, 0,
-        "exec intervene unclassified must succeed: {combined}"
-    );
+    let capture = env._dir.path().join("ops-stdin");
+    for args in [
+        vec!["exec", "intervene", "unclassified"],
+        vec![
+            "exec",
+            "--config",
+            "/fixture/config",
+            "intervene",
+            "unclassified",
+        ],
+        vec![
+            "exec",
+            "intervene",
+            "--config=/fixture/config",
+            "unclassified",
+        ],
+    ] {
+        let (code, stdout, stderr) = env.run_ctl_with_env(
+            &args,
+            Some(b"caller stdin must not replace the host audit\n"),
+            &[
+                ("DOCKER_STDIN_CAPTURE", capture.to_str().unwrap()),
+                ("THALA_OPS_LOG", "/untrusted/override.jsonl"),
+            ],
+        );
+        assert_eq!(code, 0, "{stdout}{stderr}");
+        assert_eq!(
+            fs::read(&capture).unwrap(),
+            fs::read(env.ops_log_path()).unwrap(),
+            "stdin must contain the exact host chain, including this command's hook row"
+        );
+        assert_eq!(
+            fs::metadata(env.ops_log_path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(env.host_root.join("audit"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+    }
     let docker_log = env.docker_log();
+    assert!(docker_log.contains("-e THALA_OP_ID="), "{docker_log}");
     assert!(
-        docker_log.contains("-e THALA_OPS_LOG=/audit/ops.jsonl"),
-        "docker.log must forward default THALA_OPS_LOG=/audit/ops.jsonl: {docker_log}"
+        !docker_log.contains("/untrusted/override.jsonl"),
+        "{docker_log}"
     );
-    assert!(
-        docker_log.contains("-e THALA_OP_ID="),
-        "docker.log must forward THALA_OP_ID: {docker_log}"
-    );
-
-    // 3. 若 host 設定自訂 THALA_OPS_LOG，則應傳入該自訂路徑
-    let custom_log = "/custom/path/ops.jsonl";
-    let (code2, stdout2, stderr2) = env.run_ctl_with_env(
-        &["exec", "intervene", "unclassified"],
-        None,
-        &[("THALA_OPS_LOG", custom_log)],
-    );
-    let combined2 = format!("{stdout2}{stderr2}");
-    assert_eq!(
-        code2, 0,
-        "exec with custom THALA_OPS_LOG must succeed: {combined2}"
-    );
-    let custom_docker_log = env.docker_log();
-    assert!(
-        custom_docker_log.contains(&format!("-e THALA_OPS_LOG={custom_log}")),
-        "docker.log must forward custom THALA_OPS_LOG: {custom_docker_log}"
-    );
+    assert!(!docker_log.contains("/audit/ops.jsonl"), "{docker_log}");
 }

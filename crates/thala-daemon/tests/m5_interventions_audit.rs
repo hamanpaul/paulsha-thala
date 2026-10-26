@@ -2646,6 +2646,70 @@ fn config_with_ops_log(
     config
 }
 
+/// F-AUD8：stdin 是 host ops 的受控交付；缺、空、壞或鏈斷不得分類。
+#[test]
+fn m5_aud8_unclassified_imports_stdin_and_rejects_missing_empty_or_bad_input() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let runtime = common::TestRuntime::new().unwrap();
+    let config = config_with_ops_log(&runtime, None);
+    seed_claim(&runtime, &config, "claim-stdin");
+    install_frozen_command_map(&config);
+    let config_path = common::cli::write_config(&runtime, &config).unwrap();
+    let run = |args: &[&str], input: Option<&[u8]>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_thala"));
+        command
+            .arg("--config")
+            .arg(&config_path)
+            .args(args)
+            .env_clear()
+            .envs(&config.inherited_env)
+            .env("HOME", &config.paths.credential_source_home)
+            .env("USERPROFILE", &config.paths.credential_source_home)
+            .current_dir(runtime.root.path())
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        if let Some(input) = input {
+            child.stdin.take().unwrap().write_all(input).unwrap();
+        }
+        child.wait_with_output().unwrap()
+    };
+    let state = thala_store::connection::open_path(common::cli::state_db(&config)).unwrap();
+    let chain = chain_of(&[op_row("op-stdin", "exec cancel", &[], Some("claim-stdin"))]);
+    let valid = format!("{}\n", serde_json::to_string(&chain[0]).unwrap());
+    let broken = valid.replace("exec cancel", "exec mystery");
+    let args = classify_args("op-stdin", Some("takeover"), None);
+    for input in [
+        None,
+        Some(&b""[..]),
+        Some(&b" \n"[..]),
+        Some(&b"not-json\n"[..]),
+        Some(broken.as_bytes()),
+    ] {
+        let output = run(&args, input);
+        assert_eq!(output.status.code(), Some(3), "{}", stderr_text(&output));
+        assert_eq!(count_for_op(&state, "op-stdin"), 0);
+    }
+    let listing = run(&["intervene", "unclassified"], Some(valid.as_bytes()));
+    assert_eq!(listing.status.code(), Some(0), "{}", stderr_text(&listing));
+    assert!(stdout_text(&listing).contains("op-stdin"));
+    let classified = run(&args, Some(valid.as_bytes()));
+    assert_eq!(
+        classified.status.code(),
+        Some(0),
+        "{}",
+        stderr_text(&classified)
+    );
+    assert_eq!(count_for_op(&state, "op-stdin"), 1);
+}
+
 fn kind_name(kind: InterventionKind) -> String {
     serde_json::to_value(kind)
         .expect("kind serializes")

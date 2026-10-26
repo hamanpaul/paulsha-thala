@@ -184,9 +184,16 @@ pub(crate) fn load_ops_actions(path: &Path) -> Result<Vec<OperatorActionRecord>,
         std::io::ErrorKind::NotFound => OpsLoadError::Missing,
         _ => OpsLoadError::Unreadable,
     })?;
+    read_ops_actions(BufReader::new(file))
+}
+
+/// host 以 stdin 交付時使用相同的 JSON 與 hash 鏈驗證，不物化成容器檔案。
+pub(crate) fn read_ops_actions(
+    reader: impl BufRead,
+) -> Result<Vec<OperatorActionRecord>, OpsLoadError> {
     let mut records = Vec::new();
     let mut previous = "0".repeat(64);
-    for line in BufReader::new(file).lines() {
+    for line in reader.lines() {
         let line = line.map_err(|_| OpsLoadError::Unreadable)?;
         let record: OperatorActionRecord =
             serde_json::from_str(&line).map_err(|_| OpsLoadError::Malformed)?;

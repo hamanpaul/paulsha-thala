@@ -165,7 +165,8 @@ struct OpsView<'a> {
 }
 
 /// §6.4 第 4～5 點：無 `--classify` 列出未分類的變更動作；有則依凍結命令映射歸類（K 只能取候選；§6.3）。
-/// ops.jsonl 以環境變數 `THALA_OPS_LOG` 唯讀匯入；未設定、不可讀、格式錯或鏈斷一律 `REFUSED`（fail-closed）。
+/// host 經 stdin 唯讀匯入 ops.jsonl；明示 `THALA_OPS_LOG` 時沿用檔案匯入。
+/// 缺、空、不可讀、格式錯或鏈斷一律 `REFUSED`（fail-closed）。
 fn handle_unclassified(
     args: &UnclassifiedArgs,
     config: &DaemonConfig,
@@ -185,7 +186,21 @@ fn handle_unclassified(
             Ok::<_, CliError>((op_id, detail))
         })
         .transpose()?;
-    let ops_path = ops_log_path(environment)?;
+    let actions = match ops_log_path(environment) {
+        Some(path) => ops::load_ops_actions(&path),
+        None => {
+            use std::io::IsTerminal;
+            let input = std::io::stdin();
+            if input.is_terminal() {
+                return Err(ops_load_refused(OpsLoadError::Missing));
+            }
+            ops::read_ops_actions(input.lock())
+        }
+    }
+    .map_err(ops_load_refused)?;
+    if actions.is_empty() {
+        return Err(ops_load_refused(OpsLoadError::Missing));
+    }
     let receipt = open_checked(
         Path::new(&config.paths.state_db),
         &crate::cli::current_schema_range(),
@@ -204,7 +219,6 @@ fn handle_unclassified(
         .collect::<BTreeSet<_>>();
     let decision_kinds =
         ops::load_decision_kinds_by_op_id(&receipt).map_err(|_| CliError::Store)?;
-    let actions = ops::load_ops_actions(&ops_path).map_err(ops_load_refused)?;
     let (verdict, _) = ops::ops_audit(&actions, &classified, &decision_kinds, &command_map);
     let unclassified = match verdict {
         OperatorAuditVerdict::Clean => Vec::new(),
@@ -390,30 +404,12 @@ fn decision_bound_to_op(
     }
 }
 
-const DEFAULT_CONTAINER_OPS_LOG: &str = "/audit/ops.jsonl";
-
-/// `THALA_OPS_LOG`：容器內唯讀匯入的 ops.jsonl 路徑（未設定或空白 → 若預設容器路徑存在則使用，否則 `REFUSED`）。
-fn ops_log_path(environment: &BTreeMap<String, String>) -> Result<PathBuf, CliError> {
-    ops_log_path_with_default(environment, Path::new(DEFAULT_CONTAINER_OPS_LOG))
-}
-
-fn ops_log_path_with_default(
-    environment: &BTreeMap<String, String>,
-    default_path: &Path,
-) -> Result<PathBuf, CliError> {
-    if let Some(path) = environment
+/// 只接受明示的檔案路徑；其餘由 host 經 stdin 交付，不猜測容器路徑。
+fn ops_log_path(environment: &BTreeMap<String, String>) -> Option<PathBuf> {
+    environment
         .get("THALA_OPS_LOG")
         .filter(|value| !value.trim().is_empty())
-    {
-        Ok(PathBuf::from(path))
-    } else if default_path.is_file() {
-        Ok(default_path.to_path_buf())
-    } else {
-        eprintln!("未設定 THALA_OPS_LOG（ops.jsonl 唯讀匯入路徑）");
-        Err(CliError::Rejected(
-            "未設定 THALA_OPS_LOG，無法讀取 ops.jsonl（REFUSED）",
-        ))
-    }
+        .map(PathBuf::from)
 }
 
 fn ops_load_refused(error: OpsLoadError) -> CliError {
@@ -1001,39 +997,21 @@ mod tests {
         assert!(validate_occurred(now + 1, now).is_err());
     }
 
-    /// §6.4 第 5 點：ops.jsonl 唯讀匯入路徑由環境變數傳入，或回退至預設容器路徑。
+    /// §2.2／owner 裁決：沒有明示檔案時使用 stdin，禁止回退容器 /audit。
     #[test]
-    fn m5_wp5_ops_log_path_accepts_environment_or_falls_back_to_default_container_path() {
+    fn m5_wp5_ops_log_path_accepts_only_explicit_environment_path() {
         let mut env = BTreeMap::new();
         env.insert("THALA_OPS_LOG".to_owned(), "/custom/ops.jsonl".to_owned());
-        let missing_default = Path::new("/nonexistent/ops.jsonl");
         assert_eq!(
-            ops_log_path_with_default(&env, missing_default).unwrap(),
+            ops_log_path(&env).unwrap(),
             PathBuf::from("/custom/ops.jsonl")
         );
 
-        // 未設定環境變數但預設路徑存在時，自動回退到預設容器路徑
-        let dir = tempfile::tempdir().expect("tempdir");
-        let default_file = dir.path().join("ops.jsonl");
-        std::fs::write(&default_file, "{}").expect("write test ops.jsonl");
         let empty_env = BTreeMap::new();
-        assert_eq!(
-            ops_log_path_with_default(&empty_env, &default_file).unwrap(),
-            default_file
-        );
+        assert!(ops_log_path(&empty_env).is_none());
 
-        // 未設定且預設路徑不存在時 → REFUSED
-        assert!(matches!(
-            ops_log_path_with_default(&empty_env, missing_default),
-            Err(CliError::Rejected(_))
-        ));
-
-        // 環境變數為空字串且預設路徑不存在時 → REFUSED
         let mut blank_env = BTreeMap::new();
         blank_env.insert("THALA_OPS_LOG".to_owned(), "   ".to_owned());
-        assert!(matches!(
-            ops_log_path_with_default(&blank_env, missing_default),
-            Err(CliError::Rejected(_))
-        ));
+        assert!(ops_log_path(&blank_env).is_none());
     }
 }

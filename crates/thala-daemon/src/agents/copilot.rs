@@ -16,8 +16,8 @@ use thala_domain::job::LaunchRecord;
 use super::{AgentError, CollectedFacts, CommandRunPort, HarnessCommandTable};
 
 /// 出貨表 `identity_pointer` 預設為 null（不可觀測 → dispatch_enabled=false）。
-/// 若在測試或未來啟用中覆寫為真 CLI 指標，預設以 `session.start` 的 `/data/model` 解析。
-pub const COPILOT_IDENTITY_POINTER: &str = "session.start:/data/model";
+/// 若在測試或未來啟用中覆寫為真 CLI 指標，預設以 `assistant.message` 的 `/data/model` 解析。
+pub const COPILOT_IDENTITY_POINTER: &str = "assistant.message:/data/model";
 pub const COPILOT_DISABLED_PREFIX: &str = "copilot is disabled by the owner";
 const LAUNCH_RECORD_LIMIT: u64 = 1024 * 1024;
 
@@ -112,17 +112,19 @@ pub(super) fn launch_argv(
     crate::discovery::expand_launch_argv(launch, prompt_file)
 }
 
-pub(crate) fn observed_model_from_event(
+/// 從 session.start 事件中提取宣告模型（/data/model 或 /data/selectedModel）。
+pub(crate) fn session_model_from_event(
     event: &serde_json::Value,
     identity_pointer: Option<&str>,
 ) -> Option<String> {
+    if event.get("type").and_then(serde_json::Value::as_str) != Some("session.start") {
+        return None;
+    }
     if let Some(pointer) = identity_pointer {
         let (event_type, json_ptr) = pointer
             .split_once(':')
             .map_or((None, pointer), |(event, ptr)| (Some(event), ptr));
-        if event_type.is_none()
-            || event.get("type").and_then(serde_json::Value::as_str) == event_type
-        {
+        if event_type.is_none() || event_type == Some("session.start") {
             if let Some(val) = event.pointer(json_ptr).and_then(serde_json::Value::as_str) {
                 let trimmed = val.trim();
                 if !trimmed.is_empty() {
@@ -131,24 +133,72 @@ pub(crate) fn observed_model_from_event(
             }
         }
     }
+    ["/data/model", "/data/selectedModel"]
+        .into_iter()
+        .find_map(|p| {
+            event
+                .pointer(p)
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(str::to_owned)
+        })
+}
+
+/// 從 assistant.message 事件中提取實際回答模型（/data/model）。
+pub(crate) fn response_model_from_event(
+    event: &serde_json::Value,
+    identity_pointer: Option<&str>,
+) -> Option<String> {
+    if event.get("type").and_then(serde_json::Value::as_str) != Some("assistant.message") {
+        return None;
+    }
+    if let Some(pointer) = identity_pointer {
+        let (event_type, json_ptr) = pointer
+            .split_once(':')
+            .map_or((None, pointer), |(event, ptr)| (Some(event), ptr));
+        if event_type.is_none() || event_type == Some("assistant.message") {
+            if let Some(val) = event.pointer(json_ptr).and_then(serde_json::Value::as_str) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_owned());
+                }
+            }
+        }
+    }
+    event
+        .pointer("/data/model")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_owned)
+}
+
+pub(crate) fn observed_model_from_event(
+    event: &serde_json::Value,
+    identity_pointer: Option<&str>,
+) -> Option<String> {
     match event.get("type").and_then(serde_json::Value::as_str) {
-        Some("session.start") => ["/data/model", "/data/selectedModel"]
-            .into_iter()
-            .find_map(|p| {
-                event
-                    .pointer(p)
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .filter(|m| !m.is_empty())
-                    .map(str::to_owned)
-            }),
-        Some("assistant.message") => event
-            .pointer("/data/model")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|m| !m.is_empty())
-            .map(str::to_owned),
-        _ => None,
+        Some("session.start") => session_model_from_event(event, identity_pointer),
+        Some("assistant.message") => response_model_from_event(event, identity_pointer),
+        _ => {
+            if let Some(pointer) = identity_pointer {
+                let (event_type, json_ptr) = pointer
+                    .split_once(':')
+                    .map_or((None, pointer), |(event, ptr)| (Some(event), ptr));
+                if event_type.is_none()
+                    || event.get("type").and_then(serde_json::Value::as_str) == event_type
+                {
+                    if let Some(val) = event.pointer(json_ptr).and_then(serde_json::Value::as_str) {
+                        let trimmed = val.trim();
+                        if !trimmed.is_empty() {
+                            return Some(trimmed.to_owned());
+                        }
+                    }
+                }
+            }
+            None
+        }
     }
 }
 
@@ -716,10 +766,14 @@ mod tests {
             Some("mai-code-1.1-flash".into())
         );
 
-        // 2. 測試 collect 在 identity_pointer 有效且模型匹配時
+        // 2. 測試 collect 在 identity_pointer 有效且模型匹配時（需包含回答事件）
         fs::write(
             &stdout_path,
-            serde_json::to_string(&start_event).unwrap() + "\n",
+            format!(
+                "{}\n{}\n",
+                serde_json::to_string(&start_event).unwrap(),
+                serde_json::to_string(&msg_event).unwrap()
+            ),
         )
         .unwrap();
         fs::write(&stderr_path, "").unwrap();
@@ -791,6 +845,196 @@ mod tests {
         );
         assert_eq!(shipped_facts.observed_agent_model, None);
         assert!(shipped_facts
+            .failure_markers
+            .contains(&FailureMarker::OutputUnparseable));
+    }
+
+    #[test]
+    fn test_copilot_identity_rejects_only_session_without_response() {
+        // 反例 1：只有 session 宣告、無回答 identity → 拒收（OutputUnparseable）
+        let temp = tempfile::tempdir().unwrap();
+        let stdout_path = temp.path().join("stdout.log");
+        let stderr_path = temp.path().join("stderr.log");
+        let payload_path = temp.path().join("payload.json");
+        let launch_path = temp.path().join("launch.json");
+
+        let start_event = serde_json::json!({
+            "type": "session.start",
+            "data": {
+                "version": "1.0.92",
+                "selectedModel": "mai-code-1.1-flash",
+                "model": "mai-code-1.1-flash"
+            }
+        });
+        fs::write(
+            &stdout_path,
+            serde_json::to_string(&start_event).unwrap() + "\n",
+        )
+        .unwrap();
+        fs::write(&stderr_path, "").unwrap();
+        let launch_json = serde_json::json!({
+            "agent_model": {
+                "harness": "copilot",
+                "model": "mai-code-1.1-flash"
+            }
+        });
+        fs::write(&launch_path, serde_json::to_string(&launch_json).unwrap()).unwrap();
+
+        let mut table = shipped_table();
+        table.identity_pointer = Some(COPILOT_IDENTITY_POINTER.into());
+        let adapter = adapter_for(HarnessKind::Copilot, false, &table).unwrap();
+        let facts = adapter.collect(
+            stdout_path.to_str().unwrap(),
+            stderr_path.to_str().unwrap(),
+            payload_path.to_str().unwrap(),
+        );
+
+        assert_eq!(
+            facts.observed_agent_model, None,
+            "session declaration alone must not provide observed identity"
+        );
+        assert!(facts
+            .failure_markers
+            .contains(&FailureMarker::OutputUnparseable));
+        assert!(!facts
+            .failure_markers
+            .contains(&FailureMarker::OptionIgnored));
+    }
+
+    #[test]
+    fn test_copilot_identity_conflict_or_option_ignored_on_mismatch() {
+        // 反例 2a：先符合後衝突（兩則回答訊息模型不一致）→ 拒收（OutputUnparseable）
+        let temp = tempfile::tempdir().unwrap();
+        let stdout_path = temp.path().join("stdout.log");
+        let stderr_path = temp.path().join("stderr.log");
+        let payload_path = temp.path().join("payload.json");
+        let launch_path = temp.path().join("launch.json");
+
+        let start_event = serde_json::json!({
+            "type": "session.start",
+            "data": {
+                "version": "1.0.92",
+                "selectedModel": "mai-code-1.1-flash",
+                "model": "mai-code-1.1-flash"
+            }
+        });
+        let msg_event1 = serde_json::json!({
+            "type": "assistant.message",
+            "data": {
+                "content": "turn 1",
+                "model": "mai-code-1.1-flash"
+            }
+        });
+        let msg_event2 = serde_json::json!({
+            "type": "assistant.message",
+            "data": {
+                "content": "turn 2",
+                "model": "gpt-4o"
+            }
+        });
+        fs::write(
+            &stdout_path,
+            format!(
+                "{}\n{}\n{}\n",
+                serde_json::to_string(&start_event).unwrap(),
+                serde_json::to_string(&msg_event1).unwrap(),
+                serde_json::to_string(&msg_event2).unwrap()
+            ),
+        )
+        .unwrap();
+        fs::write(&stderr_path, "").unwrap();
+        let launch_json = serde_json::json!({
+            "agent_model": {
+                "harness": "copilot",
+                "model": "mai-code-1.1-flash"
+            }
+        });
+        fs::write(&launch_path, serde_json::to_string(&launch_json).unwrap()).unwrap();
+
+        let mut table = shipped_table();
+        table.identity_pointer = Some(COPILOT_IDENTITY_POINTER.into());
+        let adapter = adapter_for(HarnessKind::Copilot, false, &table).unwrap();
+        let facts = adapter.collect(
+            stdout_path.to_str().unwrap(),
+            stderr_path.to_str().unwrap(),
+            payload_path.to_str().unwrap(),
+        );
+
+        assert_eq!(
+            facts.observed_agent_model, None,
+            "conflicting response models must reject identity"
+        );
+        assert!(facts
+            .failure_markers
+            .contains(&FailureMarker::OutputUnparseable));
+
+        // 反例 2b：session.start 宣告符合所選模型，但實際回答 assistant.message 為另一模型 → OptionIgnored
+        let mismatched_msg = serde_json::json!({
+            "type": "assistant.message",
+            "data": {
+                "content": "actual answer from different model",
+                "model": "gpt-4o"
+            }
+        });
+        fs::write(
+            &stdout_path,
+            format!(
+                "{}\n{}\n",
+                serde_json::to_string(&start_event).unwrap(),
+                serde_json::to_string(&mismatched_msg).unwrap()
+            ),
+        )
+        .unwrap();
+
+        let option_ignored_facts = adapter.collect(
+            stdout_path.to_str().unwrap(),
+            stderr_path.to_str().unwrap(),
+            payload_path.to_str().unwrap(),
+        );
+
+        assert_eq!(
+            option_ignored_facts.observed_agent_model,
+            Some(AgentModel {
+                harness: "copilot".into(),
+                model: "gpt-4o".into(),
+            }),
+            "actual response model must be observed even if session declaration differed"
+        );
+        assert!(option_ignored_facts
+            .failure_markers
+            .contains(&FailureMarker::OptionIgnored));
+        assert!(!option_ignored_facts
+            .failure_markers
+            .contains(&FailureMarker::OutputUnparseable));
+
+        // 反例 2c：回答事件缺實際模型 → 拒收（OutputUnparseable）
+        let missing_model_msg = serde_json::json!({
+            "type": "assistant.message",
+            "data": {
+                "content": "missing model property"
+            }
+        });
+        fs::write(
+            &stdout_path,
+            format!(
+                "{}\n{}\n",
+                serde_json::to_string(&start_event).unwrap(),
+                serde_json::to_string(&missing_model_msg).unwrap()
+            ),
+        )
+        .unwrap();
+
+        let missing_facts = adapter.collect(
+            stdout_path.to_str().unwrap(),
+            stderr_path.to_str().unwrap(),
+            payload_path.to_str().unwrap(),
+        );
+
+        assert_eq!(
+            missing_facts.observed_agent_model, None,
+            "response missing actual model must reject identity"
+        );
+        assert!(missing_facts
             .failure_markers
             .contains(&FailureMarker::OutputUnparseable));
     }

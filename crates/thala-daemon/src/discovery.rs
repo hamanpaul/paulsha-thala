@@ -2335,6 +2335,9 @@ struct ProtocolFacts {
     pi_model: Option<String>,
     pi_assistant_seen: bool,
     pi_identity_invalid: bool,
+    copilot_model: Option<String>,
+    copilot_response_seen: bool,
+    copilot_identity_invalid: bool,
     failure_markers: BTreeSet<FailureMarker>,
     rate_limit_retry_after_secs: Option<u64>,
 }
@@ -2463,17 +2466,10 @@ fn record_protocol_event(
                 }
             }
         }
-        // M5（WP11）：copilot 依真 CLI JSONL 事件（session.start／assistant.message）或覆寫指標解析模型。
+        // M5（WP11）：實際模型只來自回答事件。session.start 是宣告，不能單獨成立，
+        // 也不能讓第一筆符合的宣告蓋過後續回答（I-CP3／C5）。
         HarnessKind::Copilot => {
-            if facts.generic_model.is_none() {
-                facts.generic_model = identity_pointer
-                    .and_then(|pointer| generic_model_from_event(event, pointer))
-                    .or_else(|| {
-                        identity_pointer.and_then(|ptr| {
-                            crate::agents::copilot::observed_model_from_event(event, Some(ptr))
-                        })
-                    });
-            }
+            record_copilot_answer_identity(facts, identity_pointer, event);
         }
         HarnessKind::Agy => {
             if facts.generic_model.is_none() {
@@ -2511,6 +2507,62 @@ fn pi_assistant_message_end(event: &serde_json::Value) -> Option<&serde_json::Va
     let message = event.get("message")?;
     (message.get("role").and_then(serde_json::Value::as_str) == Some("assistant"))
         .then_some(message)
+}
+
+/// 記錄 copilot 回答模型。`session.start` 只宣告所選模型，略過。
+/// 每一則回答都必須帶模型且全部一致；缺模型或中途改模型則整段拒收。
+fn record_copilot_answer_identity(
+    facts: &mut ProtocolFacts,
+    identity_pointer: Option<&str>,
+    event: &serde_json::Value,
+) {
+    let event_type = event.get("type").and_then(serde_json::Value::as_str);
+    if !copilot_answer_event(identity_pointer, event_type) {
+        return;
+    }
+    facts.copilot_response_seen = true;
+    let Some(candidate) = copilot_answer_candidate(identity_pointer, event) else {
+        facts.copilot_identity_invalid = true;
+        return;
+    };
+    if facts
+        .copilot_model
+        .as_deref()
+        .is_some_and(|previous| previous != candidate)
+    {
+        facts.copilot_identity_invalid = true;
+    } else if facts.copilot_model.is_none() {
+        facts.copilot_model = Some(candidate);
+    }
+}
+
+fn copilot_answer_event(identity_pointer: Option<&str>, event_type: Option<&str>) -> bool {
+    let Some(event_type) = event_type else {
+        return false;
+    };
+    if event_type == "session.start" {
+        return false;
+    }
+    match identity_pointer.and_then(|pointer| pointer.split_once(':').map(|(kind, _)| kind)) {
+        // 覆寫指標指向其他事件時，只核對那個事件；session 宣告仍不算回答。
+        Some(pointed) if pointed != "session.start" && pointed != "assistant.message" => {
+            event_type == pointed
+        }
+        _ => event_type == "assistant.message",
+    }
+}
+
+fn copilot_answer_candidate(
+    identity_pointer: Option<&str>,
+    event: &serde_json::Value,
+) -> Option<String> {
+    if event.get("type").and_then(serde_json::Value::as_str) == Some("assistant.message") {
+        return crate::agents::copilot::observed_model_from_event(event, identity_pointer);
+    }
+    let pointer = identity_pointer?;
+    generic_model_from_event(event, pointer)
+        .map(|model| model.trim().to_owned())
+        .filter(|model| !model.is_empty())
 }
 
 fn generic_model_from_event(event: &serde_json::Value, identity_pointer: &str) -> Option<String> {
@@ -2559,7 +2611,14 @@ fn observed_model_from_protocol(
             }
             facts.claude_model.clone()?
         }
-        HarnessKind::Agy | HarnessKind::Copilot => facts.generic_model.clone()?,
+        HarnessKind::Agy => facts.generic_model.clone()?,
+        HarnessKind::Copilot => {
+            // 沒有回答、回答缺模型，或回答彼此衝突：不可觀測，不得沿用 session 宣告。
+            if !facts.copilot_response_seen || facts.copilot_identity_invalid {
+                return None;
+            }
+            facts.copilot_model.clone()?
+        }
         HarnessKind::Pi => {
             if identity_pointer != crate::agents::pi::PI_IDENTITY_POINTER
                 || !facts.pi_assistant_seen

@@ -25,8 +25,9 @@ fn derive_throttle_state(
     now: u64,
     envelope: &TrialEnvelopeRecord,
 ) -> (u32, u64, u64) {
-    // WP9-12 暫定：連續次數每滿 max_consecutive_429 的倍數便累計一個 cooldown_secs
-    // （凍結預設 6 次／300 秒）；成功只重設連續次數，不清除歷次冷卻。這不是牆鐘延遲量測。
+    // Each trigger opens [time, time + cooldown_secs). Count only the elapsed
+    // union through now; sorted starts let cooling_until merge overlapping spans.
+    // Success resets the streak, preserving cooling already triggered.
     // 時刻只有秒精度；同秒成功先於 429，避免把同秒觀察到的 429 清掉。
     let mut observations: Vec<_> = events_for_provider
         .iter()
@@ -45,8 +46,10 @@ fn derive_throttle_state(
         }
         consecutive = consecutive.saturating_add(1);
         if consecutive.checked_rem(envelope.max_consecutive_429) == Some(0) {
-            cooling = cooling.saturating_add(envelope.cooldown_secs);
-            cooling_until = time.saturating_add(envelope.cooldown_secs);
+            let until = time.saturating_add(envelope.cooldown_secs);
+            cooling =
+                cooling.saturating_add(until.min(now).saturating_sub(time.max(cooling_until)));
+            cooling_until = cooling_until.max(until);
         }
     }
     (consecutive, cooling, cooling_until)
@@ -853,7 +856,7 @@ pub(super) mod tests {
             "job-pending-429",
             BTreeSet::from([FailureMarker::RateLimited]),
             Some(120),
-            2_000,
+            10_000,
         )
     }
 
@@ -867,7 +870,7 @@ pub(super) mod tests {
             "restarted-runtime",
             &git,
             &process,
-            2_100,
+            10_100,
         )
     }
 
@@ -991,13 +994,15 @@ pub(super) mod tests {
     ) -> thala_domain::measurement::MeasurementFreezeRecord {
         let freeze = throttle_freeze();
         thala_store::write::install_measurement_freeze(connection, &freeze, 1_000).unwrap();
-        for n in 1..=143 {
+        // 24 disjoint/adjacent intervals have fully elapsed before harvest at
+        // 10000; that harvest's 150th event starts a new, active cooldown.
+        for n in 1..=149 {
             thala_store::write::record_provider_throttle(
                 connection,
                 &ProviderThrottleRecord {
                     id: String::new(),
                     provider: ProviderKind::GoogleVertex,
-                    observed_unix: 1_000 + n,
+                    observed_unix: 1_001 + (n - 1) / 6 * 300 + (n - 1) % 6,
                     retry_after_secs: None,
                     job: None,
                 },
@@ -1029,7 +1034,7 @@ pub(super) mod tests {
             thala_store::facts::load_provider_throttle_events(&connection)
                 .unwrap()
                 .len(),
-            144
+            150
         );
         assert!(
             retry_harvest(&connection, &config).is_err(),
@@ -1039,7 +1044,7 @@ pub(super) mod tests {
             thala_store::facts::load_provider_throttle_events(&connection)
                 .unwrap()
                 .len(),
-            144,
+            150,
             "retry must not count the same job twice"
         );
         drop(connection);
@@ -1052,10 +1057,10 @@ pub(super) mod tests {
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0].1, SuspensionCauseKind::ProviderThrottle);
         let events = thala_store::facts::load_provider_throttle_events(&connection).unwrap();
-        assert_eq!(events.len(), 144);
+        assert_eq!(events.len(), 150);
         assert_eq!(
             events.last().unwrap().observed_unix,
-            2_000,
+            10_000,
             "replay preserves the observation time"
         );
         assert!(
@@ -1459,7 +1464,7 @@ pub(super) mod tests {
         let (consecutive, cooling, cooling_until) =
             derive_throttle_state(&events, &[], 60, &envelope);
         assert_eq!(cooling_until, 360);
-        assert_eq!((consecutive, cooling), (6, 300));
+        assert_eq!((consecutive, cooling), (6, 0));
         assert_eq!(
             thala_domain::trial::throttle_condition(consecutive, cooling, &envelope),
             thala_domain::trial::ThrottleCondition::Cooling
@@ -1475,7 +1480,7 @@ pub(super) mod tests {
         );
         assert_eq!(
             derive_throttle_state(&events, &[70], 70, &envelope),
-            (0, 300, 360)
+            (0, 10, 360)
         );
         // Future observations and successes cannot affect the state at now.
         assert_eq!(
@@ -1495,8 +1500,82 @@ pub(super) mod tests {
         }));
         assert_eq!(
             derive_throttle_state(&two_streaks, &[65], 1_000, &envelope),
-            (6, 600, 430)
+            (6, 370, 430)
         );
+    }
+
+    #[test]
+    fn m5_thr4_elapsed_cooldown_union_excludes_overlap_future_and_gaps() {
+        let envelope = throttle_envelope();
+        let mut events: Vec<_> = (1..=12)
+            .map(|n| ProviderThrottleRecord {
+                id: format!("thr-{n}"),
+                provider: ProviderKind::GoogleVertex,
+                observed_unix: n,
+                retry_after_secs: None,
+                job: None,
+            })
+            .collect();
+        // [6, 306) and [12, 312) have a union of 306 seconds. Only the
+        // portion through now counts, even without another 429 observation.
+        for (now, expected) in [
+            (6, (6, 0, 306)),
+            (12, (12, 6, 312)),
+            (305, (12, 299, 312)),
+            (312, (12, 306, 312)),
+            (1_000, (12, 306, 312)),
+        ] {
+            assert_eq!(
+                derive_throttle_state(&events, &[], now, &envelope),
+                expected
+            );
+        }
+        for event in &mut events[6..] {
+            event.observed_unix += 1_000;
+        }
+        // [6, 306) and [1012, 1312): the idle gap must never be counted.
+        assert_eq!(
+            derive_throttle_state(&events, &[], 1_312, &envelope),
+            (12, 600, 1_312)
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn m5_thr4_dense_parallel_events_do_not_suspend_early() {
+        for simultaneous in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let (connection, config, launch) = throttle_fixture(temp.path());
+            let freeze = throttle_freeze();
+            thala_store::write::install_measurement_freeze(&connection, &freeze, 1_000).unwrap();
+            for n in 1..=150 {
+                let mut launch = launch.clone();
+                launch.job.job = JobId::from(format!("job-dense-{n}"));
+                record_throttle_before_harvest(
+                    &connection,
+                    &config,
+                    &launch,
+                    &JobOutcome::Failed(FailureClass::RateLimited),
+                    &BTreeSet::from([FailureMarker::RateLimited]),
+                    None,
+                    if simultaneous { 1_001 } else { 1_000 + n },
+                )
+                .unwrap();
+            }
+            let events = thala_store::facts::load_provider_throttle_events(&connection).unwrap();
+            let now = if simultaneous { 1_001 } else { 1_150 };
+            assert!(
+                thala_store::facts::load_suspension_spans(&connection, &freeze.freeze_digest)
+                    .unwrap()
+                    .is_empty(),
+                "150 overlapping cooldowns cannot consume two hours; simultaneous={simultaneous}"
+            );
+            assert_eq!(
+                derive_throttle_state(&events, &[], now, &freeze.envelope).1,
+                if simultaneous { 0 } else { 144 }
+            );
+            assert!(crate::gates::dispatch_open(&connection).unwrap());
+        }
     }
 
     #[test]
@@ -1515,7 +1594,9 @@ pub(super) mod tests {
             1_000,
         )
         .unwrap();
-        for n in 1..=150 {
+        // Triggers are 300 seconds apart: the first starts at 1006, and the
+        // 25th starts at 8206, after exactly 7200 seconds of cooling have elapsed.
+        for n in 1..=156 {
             let mut launch = launch.clone();
             launch.job.job = JobId::from(format!("job-429-{n}"));
             record_throttle_before_harvest(
@@ -1525,7 +1606,7 @@ pub(super) mod tests {
                 &JobOutcome::Failed(FailureClass::RateLimited),
                 &markers,
                 None,
-                1_000 + n,
+                1_001 + (n - 1) / 6 * 300 + (n - 1) % 6,
             )
             .unwrap();
             let spans =
@@ -1537,7 +1618,7 @@ pub(super) mod tests {
                     *cause == thala_domain::trial::SuspensionCauseKind::ProviderThrottle
                 })
                 .collect();
-            if n < 144 {
+            if n < 150 {
                 assert!(throttle_spans.is_empty());
             } else {
                 assert_eq!(
@@ -1545,7 +1626,7 @@ pub(super) mod tests {
                     1,
                     "threshold must suspend exactly once"
                 );
-                assert_eq!(throttle_spans[0].2, 1_144);
+                assert_eq!(throttle_spans[0].2, 8_206);
                 assert_eq!(throttle_spans[0].3, None);
             }
         }
@@ -1586,13 +1667,13 @@ pub(super) mod tests {
                 });
             freeze.freeze_digest = thala_domain::measurement::freeze_digest(&freeze);
             thala_store::write::install_measurement_freeze(&connection, &freeze, 1_000).unwrap();
-            for n in 1..=143 {
+            for n in 1..=149 {
                 thala_store::write::record_provider_throttle(
                     &connection,
                     &ProviderThrottleRecord {
                         id: String::new(),
                         provider: ProviderKind::GoogleVertex,
-                        observed_unix: 1_000 + n,
+                        observed_unix: 1_001 + (n - 1) / 6 * 300 + (n - 1) % 6,
                         retry_after_secs: None,
                         job: None,
                     },
@@ -1606,7 +1687,7 @@ pub(super) mod tests {
                 &JobOutcome::Failed(FailureClass::RateLimited),
                 &BTreeSet::from([FailureMarker::RateLimited]),
                 None,
-                1_144,
+                10_000,
             )
             .unwrap();
             assert_eq!(
@@ -1645,13 +1726,13 @@ pub(super) mod tests {
         ]);
         freeze.freeze_digest = thala_domain::measurement::freeze_digest(&freeze);
         thala_store::write::install_measurement_freeze(&connection, &freeze, 1_000).unwrap();
-        for n in 1..=143 {
+        for n in 1..=149 {
             thala_store::write::record_provider_throttle(
                 &connection,
                 &ProviderThrottleRecord {
                     id: String::new(),
                     provider: ProviderKind::Anthropic,
-                    observed_unix: 1_000 + n,
+                    observed_unix: 1_001 + (n - 1) / 6 * 300 + (n - 1) % 6,
                     retry_after_secs: None,
                     job: None,
                 },
@@ -1669,7 +1750,7 @@ pub(super) mod tests {
             &JobOutcome::Failed(FailureClass::RateLimited),
             &BTreeSet::from([FailureMarker::RateLimited]),
             None,
-            1_144,
+            10_000,
         )
         .unwrap();
         let spans =
@@ -1689,10 +1770,10 @@ pub(super) mod tests {
         // Anthropic reaches its first cooldown after Vertex has crossed the cumulative
         // threshold. The threshold need not belong to the last provider reporting 429.
         for (vertex_events, vertex_last, now, expected) in [
-            (144, 1_144, 1_150, 1),
-            (144, 1_144, 1_444, 0),
-            (6, 1_144, 1_150, 0),
-            (144, 2_000, 1_150, 0),
+            (150, 8_206, 8_212, 1),
+            (150, 8_206, 8_506, 0),
+            (6, 8_206, 8_212, 0),
+            (150, 9_000, 8_212, 0),
         ] {
             let temp = tempfile::tempdir().unwrap();
             let (connection, config, mut launch) = throttle_fixture(temp.path());
@@ -1714,7 +1795,9 @@ pub(super) mod tests {
                     &ProviderThrottleRecord {
                         id: String::new(),
                         provider: ProviderKind::GoogleVertex,
-                        observed_unix: vertex_last - vertex_events + n,
+                        observed_unix: vertex_last
+                            - (vertex_events - n) / 6 * 300
+                            - (vertex_events - n) % 6,
                         retry_after_secs: None,
                         job: None,
                     },
@@ -1754,7 +1837,8 @@ pub(super) mod tests {
             assert_eq!(
                 spans.len(),
                 expected,
-                "Vertex cooldown ends at 1444; now={now}"
+                "Vertex cooldown ends at {}; now={now}",
+                vertex_last + 300
             );
             if expected == 1 {
                 assert_eq!(spans[0].1, SuspensionCauseKind::ProviderThrottle);
@@ -1973,6 +2057,26 @@ pub(super) mod tests {
             1_013,
         )
         .unwrap();
+        assert!(
+            thala_store::facts::load_suspension_spans(&connection, &freeze.freeze_digest)
+                .unwrap()
+                .is_empty(),
+            "the new cooldown has not elapsed yet"
+        );
+        for now in 1_308..=1_313 {
+            let mut launch = launch.clone();
+            launch.job.job = JobId::from(format!("job-429-{now}"));
+            record_throttle_before_harvest(
+                &connection,
+                &config,
+                &launch,
+                &JobOutcome::Failed(FailureClass::RateLimited),
+                &markers,
+                None,
+                now,
+            )
+            .unwrap();
+        }
         let spans =
             thala_store::facts::load_suspension_spans(&connection, &freeze.freeze_digest).unwrap();
         assert_eq!(

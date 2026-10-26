@@ -145,7 +145,7 @@ fn s11_12_copilot_owner_disabled_is_unavailable_not_failure() {
     };
     let copilot_model = thala_domain::authorization::AgentModel {
         harness: "copilot".into(),
-        model: "gpt-5.4".into(),
+        model: "mai-code-1.1-flash".into(),
     };
     let claude_discovery = thala_domain::agent::DiscoveryRecord {
         harness: HarnessKind::Claude,

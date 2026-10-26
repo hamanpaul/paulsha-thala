@@ -466,7 +466,7 @@ mod tests {
         assert_eq!(table.harness, HarnessKind::Copilot);
         assert_eq!(table.subscription, "copilot");
         assert_eq!(table.executable_env, "THALA_COPILOT_BIN");
-        assert_eq!(table.models, ["gpt-5.4"]);
+        assert_eq!(table.models, ["mai-code-1.1-flash"]);
         assert_eq!(table.credential_files, ["copilot/token"]);
         assert_eq!(table.skill_support, SkillSupport::Unknown);
         assert!(!table.skill_usage_reporting);
@@ -563,7 +563,7 @@ mod tests {
             kind: LaunchKind::Harness,
             agent_model: AgentModel {
                 harness: "copilot".into(),
-                model: "gpt-5.4".into(),
+                model: "mai-code-1.1-flash".into(),
             },
             shell: Shell::Bash,
             shell_program: "/bin/bash".into(),
@@ -765,24 +765,24 @@ mod tests {
             "type": "session.start",
             "data": {
                 "version": "1.0.59",
-                "selectedModel": "gpt-5.4",
-                "model": "gpt-5.4"
+                "selectedModel": "mai-code-1.1-flash",
+                "model": "mai-code-1.1-flash"
             }
         });
         assert_eq!(
             observed_model_from_event(&start_event, None),
-            Some("gpt-5.4".into())
+            Some("mai-code-1.1-flash".into())
         );
         let msg_event = serde_json::json!({
             "type": "assistant.message",
             "data": {
                 "content": "done",
-                "model": "gpt-5.4"
+                "model": "mai-code-1.1-flash"
             }
         });
         assert_eq!(
             observed_model_from_event(&msg_event, None),
-            Some("gpt-5.4".into())
+            Some("mai-code-1.1-flash".into())
         );
 
         // 2. 測試 collect 在 identity_pointer 有效且模型匹配時
@@ -795,7 +795,7 @@ mod tests {
         let launch_json = serde_json::json!({
             "agent_model": {
                 "harness": "copilot",
-                "model": "gpt-5.4"
+                "model": "mai-code-1.1-flash"
             }
         });
         fs::write(&launch_path, serde_json::to_string(&launch_json).unwrap()).unwrap();
@@ -812,7 +812,7 @@ mod tests {
             facts.observed_agent_model,
             Some(AgentModel {
                 harness: "copilot".into(),
-                model: "gpt-5.4".into(),
+                model: "mai-code-1.1-flash".into(),
             })
         );
         assert!(!facts
@@ -843,7 +843,7 @@ mod tests {
             mismatched_facts.observed_agent_model,
             Some(AgentModel {
                 harness: "copilot".into(),
-                model: "gpt-5.4".into(),
+                model: "mai-code-1.1-flash".into(),
             })
         );
         assert!(mismatched_facts

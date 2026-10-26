@@ -382,7 +382,7 @@ fn run() -> io::Result<i32> {
                             .find(|pair| pair[0] == "--model")
                             .map(|pair| pair[1].as_str())
                     })
-                    .unwrap_or("gpt-5.4");
+                    .unwrap_or("mai-code-1.1-flash");
                 // Mirrors the real Copilot CLI `--output-format json` JSONL stream:
                 // lifecycle and agent events (session.start, assistant.message, session.task_complete).
                 println!(

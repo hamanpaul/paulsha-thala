@@ -2844,7 +2844,7 @@ mod copilot_harness_string_tests {
             kind: LaunchKind::Harness,
             agent_model: AgentModel {
                 harness: "copilot".into(),
-                model: "gpt-5.4".into(),
+                model: "mai-code-1.1-flash".into(),
             },
             shell: Shell::Bash,
             shell_program: "/bin/bash".into(),
@@ -2879,7 +2879,7 @@ mod copilot_harness_string_tests {
             });
 
         assert_eq!(argv[0], executable_text);
-        assert!(argv.iter().any(|argument| argument == "gpt-5.4"));
+        assert!(argv.iter().any(|argument| argument == "mai-code-1.1-flash"));
         assert!(argv.iter().all(|argument| !argument.contains(&prompt_text)));
         assert!(argv.iter().all(|argument| !argument.contains("brief.txt")));
         assert!(argv.iter().all(|argument| !argument.contains(prompt_body)));

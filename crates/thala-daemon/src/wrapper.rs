@@ -2237,7 +2237,7 @@ mod launch_validation_tests {
             kind: LaunchKind::Harness,
             agent_model: AgentModel {
                 harness: "copilot".into(),
-                model: "gpt-5.4".into(),
+                model: "mai-code-1.1-flash".into(),
             },
             shell: Shell::Bash,
             shell_program: "/bin/sh".into(),

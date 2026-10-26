@@ -45,7 +45,7 @@ fn m5_cop7_harness_kind_copilot_exhaustive_and_fake_run_completes() {
         .write_scenario(&json!({
             "paid_call": false,
             "copilot_version": "copilot 1.0.59",
-            "model_by_harness": {"copilot": "gpt-5.4"}
+            "model_by_harness": {"copilot": "mai-code-1.1-flash"}
         }))
         .expect("write fake Copilot scenario");
     let fake_environment = runtime
@@ -78,7 +78,7 @@ fn m5_cop7_harness_kind_copilot_exhaustive_and_fake_run_completes() {
         String::from_utf8_lossy(&completed.stderr)
     );
     assert!(completed_output.contains("\"type\":\"session.start\""));
-    assert!(completed_output.contains("gpt-5.4"));
+    assert!(completed_output.contains("mai-code-1.1-flash"));
     assert!(
         !completed_output.contains(prompt),
         "fake output leaked prompt"
@@ -162,7 +162,7 @@ fn m5_cop7_harness_kind_copilot_exhaustive_and_fake_run_completes() {
     runtime
         .write_scenario(&json!({
             "paid_call": false,
-            "model_by_harness": {"copilot": "gpt-5.4"}
+            "model_by_harness": {"copilot": "mai-code-1.1-flash"}
         }))
         .expect("restore normal fake Copilot scenario");
 
@@ -203,7 +203,7 @@ fn m5_cop7_harness_kind_copilot_exhaustive_and_fake_run_completes() {
         .expect("fixture repository has a HEAD");
     let model = AgentModel {
         harness: "copilot".into(),
-        model: "gpt-5.4".into(),
+        model: "mai-code-1.1-flash".into(),
     };
     let discovery = DiscoveryRecord {
         harness: HarnessKind::Copilot,
@@ -708,7 +708,7 @@ fn s11_12_copilot_image_default_includes_disabled_shipped_table() {
         .find(|table| table["harness"] == "copilot")
         .expect("image default must include shipped Copilot table");
     assert_eq!(copilot["dispatch_enabled"], false);
-    assert_eq!(copilot["models"], json!(["gpt-5.4"]));
+    assert_eq!(copilot["models"], json!(["mai-code-1.1-flash"]));
     assert_eq!(copilot["credential_files"], json!(["copilot/token"]));
 }
 

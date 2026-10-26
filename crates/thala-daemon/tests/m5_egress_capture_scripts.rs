@@ -1,5 +1,5 @@
 //! WP8-10: Host egress-capture lifecycle (start, stop, status).
-//! PATH stub conntrack / tcpdump / sudo; no real root or network inspection.
+//! PATH stub capture tools / sudo; root acceptance is explicitly opt-in for WP18.
 #![cfg(unix)]
 
 use std::fs;
@@ -47,7 +47,7 @@ impl StubEnv {
         fs::create_dir_all(&thala_host_root).unwrap();
         fs::write(&stub_log, "").unwrap();
 
-        // Symlink standard system utilities to system_bin to isolate from host conntrack/tcpdump
+        // Isolate capture tools from the host PATH.
         let standard_tools = [
             "bash", "sh", "python3", "python", "date", "cut", "grep", "sed", "find", "touch",
             "chmod", "kill", "sleep", "awk", "mktemp", "rm", "mv", "wc", "head", "tail", "cat",
@@ -98,21 +98,16 @@ done
 "#,
         );
 
-        let tcpdump_stub = bin_dir.join("tcpdump");
         create_executable(
-            &tcpdump_stub,
+            &bin_dir.join("tshark"),
             r#"#!/usr/bin/env bash
-if [[ -n "${THALA_EGRESS_STUB_LOG:-}" ]]; then
-  printf 'tool %s %s\n' "$0" "$*" >>"$THALA_EGRESS_STUB_LOG"
-fi
+printf 'tool %s %s\n' "$0" "$*" >>"$THALA_EGRESS_STUB_LOG"
 if [[ "$*" == *"--version"* ]]; then
-  echo "tcpdump version 4.99.4"
+  echo "TShark (Wireshark) 4.2.0"
   exit 0
 fi
 trap 'exit 0' TERM INT
-while true; do
-  sleep 1
-done
+while true; do sleep 1; done
 "#,
         );
 
@@ -206,10 +201,12 @@ fn assert_capture_argv(log: &str) {
     assert!(
         lines.iter().any(|line| {
             line.starts_with("sudo -n ")
-                && line.contains(" tcpdump ")
+                && line.contains(" tshark ")
                 && line.contains("-i docker0")
-                && line.contains("0x16")
-                && line.contains("0x01")
+                && line.contains("-T fields")
+                && line.contains("tls.handshake.type == 1")
+                && line.contains("-e tls.handshake.extensions_server_name")
+                && line.contains("-e dns.qry.name")
                 && line.contains("tcp port 53")
                 && line.contains("udp port 53")
         }),
@@ -218,7 +215,7 @@ fn assert_capture_argv(log: &str) {
     assert!(
         lines.iter().any(|line| {
             line.starts_with("sudo -n ")
-                && line.contains(" tcpdump ")
+                && line.contains(" tshark ")
                 && line.contains("-i eth0")
                 && line.contains("port 53")
         }),
@@ -257,15 +254,15 @@ fn m5_egr_capture_missing_tool_fails_closed_stub() {
         );
     }
 
-    // 2. Missing tcpdump -> FAILED, exit code 4
+    // 2. Missing tshark -> FAILED, exit code 4
     {
         let env = StubEnv::new();
-        fs::remove_file(env.bin_dir.join("tcpdump")).unwrap();
+        fs::remove_file(env.bin_dir.join("tshark")).unwrap();
         let out = env.run_ctl(&["m5", "egress-capture", "start"]);
         assert_eq!(
             out.status.code(),
             Some(4),
-            "missing tcpdump must fail with code 4"
+            "missing tshark must fail with code 4"
         );
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -275,8 +272,8 @@ fn m5_egr_capture_missing_tool_fails_closed_stub() {
             "output must indicate FAILED: {combined}"
         );
         assert!(
-            combined.contains("tcpdump") || combined.contains("apt install"),
-            "output must mention tcpdump or install hint: {combined}"
+            combined.contains("tshark") || combined.contains("apt install"),
+            "output must mention tshark or install hint: {combined}"
         );
     }
 
@@ -352,7 +349,7 @@ fn m5_egr_capture_lifecycle_start_stop_status_stub() {
     let state_content = fs::read_to_string(&state_file).unwrap();
     let first_line = state_content.lines().next().unwrap_or("");
     assert!(
-        first_line.contains("conntrack") && first_line.contains("tcpdump"),
+        first_line.contains("conntrack") && first_line.to_ascii_lowercase().contains("tshark"),
         "first line of .state must record tool and kernel versions: {first_line}"
     );
     assert!(
@@ -402,7 +399,7 @@ fn m5_egr_capture_lifecycle_start_stop_status_stub() {
     );
 
     // 3. Second start (idempotent) returns OK and does not spawn another capture.
-    let tcpdump_lines = env.argv_log().matches(" tcpdump ").count();
+    let tshark_lines = env.argv_log().matches(" tshark ").count();
     let out_idem = env.run_ctl(&["m5", "egress-capture", "start"]);
     assert_eq!(out_idem.status.code(), Some(0), "{out_idem:?}");
     let stdout_idem = String::from_utf8_lossy(&out_idem.stdout);
@@ -411,9 +408,9 @@ fn m5_egr_capture_lifecycle_start_stop_status_stub() {
         "idempotent start must return OK: {stdout_idem}"
     );
     assert_eq!(
-        env.argv_log().matches(" tcpdump ").count(),
-        tcpdump_lines,
-        "冪等 start 不得再啟動 tcpdump"
+        env.argv_log().matches(" tshark ").count(),
+        tshark_lines,
+        "冪等 start 不得再啟動 tshark"
     );
     let state_after = fs::read_to_string(&state_file).unwrap();
     assert!(
@@ -721,4 +718,347 @@ fn m5_egr_transform_destroy_only_and_multiline_clienthello_stub() {
         .expect("IPv6 DNS 查詢必須轉出");
     assert_eq!(ipv6_rec.container_addr, "[2001:db8::2]:53125");
     assert_eq!(ipv6_rec.remote_addr, "[2001:4860:4860::8888]:53");
+}
+
+// Finding #3: exercise the real start pipeline and Rust reader/verdict, replacing only
+// privileged capture tools. Historical timestamps catch conversion-time substitution;
+// delayed output while tools stay alive catches buffering until EOF.
+#[test]
+fn m5_egr8_start_streams_schema_timestamps_sni_and_dns_stub() {
+    use thala_daemon::trial_sampler::load_host_events;
+
+    let env = StubEnv::new();
+    let input = env._root_dir.path().join("capture-input");
+    fs::create_dir(&input).unwrap();
+    fs::write(input.join("conntrack"), concat!(
+        "[1729814400.010000] [NEW] tcp 6 120 SYN_SENT src=172.17.0.2 dst=203.0.113.10 sport=45678 dport=443\n",
+        "[1729814400.090000] [DESTROY] tcp 6 src=172.17.0.2 dst=203.0.113.10 sport=45678 dport=443\n",
+        "[1729814400.080000] [NEW] udp 17 30 src=172.17.0.2 dst=198.51.100.1 sport=54321 dport=443\n",
+        "[1729814400.081000] [NEW] udp 17 30 src=172.17.0.2 dst=198.51.100.1 sport=0 dport=443\n",
+    )).unwrap();
+    // Actual tshark -T fields layout, including empty IPv4/IPv6 and TCP/UDP columns.
+    fs::write(
+        input.join("docker0"),
+        concat!(
+        "1729814400.020999999\t172.17.0.2\t\t45678\t\t203.0.113.10\t\t443\t\tblocked.example\t\n",
+        "1729814400.030000000\t172.17.0.2\t\t\t53125\t1.1.1.1\t\t\t53\t\tudp.example\n",
+        "1729814400.040000000\t\t2001:db8::2\t53126\t\t\t2001:db8::53\t53\t\t\ttcp6.example\n",
+    ),
+    )
+    .unwrap();
+    fs::write(
+        input.join("eth0"),
+        "1729814400.050000000\t192.0.2.2\t\t53127\t\t1.1.1.1\t\t53\t\t\tupstream.example\n",
+    )
+    .unwrap();
+    for tool in ["conntrack", "tshark"] {
+        create_executable(
+            &env.bin_dir.join(tool),
+            &format!(
+                r#"#!/usr/bin/env bash
+printf 'tool %s %s\n' "$0" "$*" >>"$THALA_EGRESS_STUB_LOG"
+if [[ "$*" == *"--version"* ]]; then echo '{tool} test-version'; exit 0; fi
+trap 'exit 0' TERM INT
+while [[ ! -f "$THALA_EGRESS_FIXTURE/go" ]]; do sleep 0.01; done
+echo 'capture diagnostic, never JSON or payload' >&2
+if [[ '{tool}' == conntrack ]]; then
+  cat "$THALA_EGRESS_FIXTURE/conntrack"
+elif [[ "$*" == *'-i docker0'* ]]; then
+  cat "$THALA_EGRESS_FIXTURE/docker0"
+else
+  cat "$THALA_EGRESS_FIXTURE/eth0"
+fi
+while true; do sleep 1; done
+"#
+            ),
+        );
+    }
+    let out = env.run_ctl_env(
+        &["m5", "egress-capture", "start"],
+        &[("THALA_EGRESS_FIXTURE", input.to_str().unwrap())],
+    );
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    fs::write(input.join("go"), "").unwrap();
+    let egress = env.thala_host_root.join("audit/egress");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let events = loop {
+        let events = load_host_events(&egress).expect("start must write only fixed-schema JSONL");
+        if events.len() >= 8 {
+            break events;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "capture must stream before stop: {events:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert_eq!(
+        events.len(),
+        8,
+        "each source event retains its original time"
+    );
+    assert!(events
+        .iter()
+        .all(|e| (1729814400010..=1729814400090).contains(&e.observed_unix_ms)));
+    assert!(events
+        .iter()
+        .any(|e| e.observed_unix_ms == 1729814400010 && e.proto == "tcp"));
+    assert!(events
+        .iter()
+        .any(|e| e.observed_unix_ms == 1729814400090 && e.proto == "tcp"));
+    assert!(events.iter().any(
+        |e| e.observed_unix_ms == 1729814400020 && e.sni.as_deref() == Some("blocked.example")
+    ));
+    assert!(events
+        .iter()
+        .any(|e| e.proto == "udp" && e.remote_addr == "198.51.100.1:443"));
+    assert!(events
+        .iter()
+        .any(|e| e.proto == "udp" && e.container_addr == "172.17.0.2:0"));
+    for (name, proto, source) in [
+        ("udp.example", "udp", "172.17.0.2:53125"),
+        ("tcp6.example", "tcp", "[2001:db8::2]:53126"),
+        ("upstream.example", "tcp", "192.0.2.2:53127"),
+    ] {
+        assert!(events.iter().any(|e| e.dns_qname.as_deref() == Some(name)
+            && e.proto == proto
+            && e.container_addr == source));
+    }
+    assert_live_capture_verdict(&events, (1729814400000, 1729814400100), "blocked.example");
+    assert_capture_argv(&env.argv_log());
+    let log = env.argv_log();
+    assert!(
+        log.contains("-o timestamp"),
+        "conntrack must supply event timestamps: {log}"
+    );
+    assert!(
+        log.contains("-e tls.handshake.extensions_server_name"),
+        "SNI must be decoded: {log}"
+    );
+    assert!(
+        log.contains("-e frame.time_epoch"),
+        "packet timestamps must be preserved: {log}"
+    );
+    let diagnostics: Vec<_> = fs::read_dir(&egress)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "stderr"))
+        .collect();
+    assert_eq!(diagnostics.len(), 3);
+    for path in diagnostics {
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(fs::read_to_string(path)
+            .unwrap()
+            .contains("capture diagnostic"));
+    }
+}
+
+fn assert_live_capture_verdict(
+    events: &[EgressHostEventRecord],
+    window: (u64, u64),
+    blocked: &str,
+) {
+    use std::collections::BTreeSet;
+    use thala_domain::ids::JobId;
+    use thala_domain::job::JobRef;
+    use thala_domain::trial::{egress_verdict, EgressSampleRecord, EgressVerdict};
+
+    let job = JobRef {
+        job: JobId::from("capture-job"),
+        attempt: 1,
+    };
+    let samples = [EgressSampleRecord {
+        job: Some(job.clone()),
+        proto: "tcp".into(),
+        socket_state: "06".into(),
+        observed_unix_ms: window.0,
+        remote_addr: "203.0.113.10:443".into(),
+        uid: None,
+    }];
+    // IPs are deliberately allowed: only a real decoded name can catch this violation.
+    let ips = events
+        .iter()
+        .map(|e| {
+            e.remote_addr
+                .rsplit_once(':')
+                .unwrap()
+                .0
+                .trim_matches(['[', ']'])
+                .to_owned()
+        })
+        .collect();
+    let empty = BTreeSet::new();
+    let verdict = egress_verdict(&job, window, &samples, events, &empty, &ips, &[], &empty);
+    assert!(
+        matches!(&verdict, EgressVerdict::Violation { hosts, .. } if hosts.iter().any(|h| h == blocked)),
+        "decoded SNI must reach verdict: {verdict:?}"
+    );
+    // Historical capture cannot be reassigned to the transform/start time.
+    assert_eq!(
+        egress_verdict(
+            &job,
+            (window.1 + 1, window.1 + 1000),
+            &samples,
+            events,
+            &empty,
+            &ips,
+            &[],
+            &empty
+        ),
+        EgressVerdict::NoHostEvidence
+    );
+}
+
+// WP18/root acceptance, never represented by the PATH-stub test above.
+// Run on a Docker host with conntrack, tshark, sudo and docker0/eth0:
+// THALA_EGRESS_ROOT_ACCEPTANCE=1 THALA_EGRESS_TEST_IMAGE=<local-image-with-python3>
+// cargo test -p thala-daemon --test m5_egress_capture_scripts m5_egr8_root_start_real_traffic_readback -- --exact --nocapture
+// Only the explicitly supplied local image is used; no pull, credentials, external
+// API, or container capability is needed. All traffic terminates on the host bridge.
+#[test]
+fn m5_egr8_root_start_real_traffic_readback() {
+    use std::io::Read;
+    use std::time::{Duration, Instant};
+    use thala_daemon::trial_sampler::load_host_events;
+
+    if std::env::var("THALA_EGRESS_ROOT_ACCEPTANCE").as_deref() != Ok("1") {
+        eprintln!("NOT RUN: WP18 root/Docker capture acceptance; set THALA_EGRESS_ROOT_ACCEPTANCE=1 and THALA_EGRESS_TEST_IMAGE");
+        return;
+    }
+    let image =
+        std::env::var("THALA_EGRESS_TEST_IMAGE").expect("WP18 must provide a local Python3 image");
+    assert!(
+        Command::new("docker")
+            .args(["image", "inspect", &image])
+            .output()
+            .unwrap()
+            .status
+            .success(),
+        "acceptance image must already exist locally"
+    );
+    let gateway = Command::new("docker")
+        .args([
+            "network",
+            "inspect",
+            "bridge",
+            "--format",
+            "{{(index .IPAM.Config 0).Gateway}}",
+        ])
+        .output()
+        .unwrap();
+    assert!(gateway.status.success(), "{gateway:?}");
+    let gateway = String::from_utf8(gateway.stdout).unwrap().trim().to_owned();
+    let root = tempfile::tempdir().unwrap();
+    let out = real_capture_ctl(root.path(), "start");
+    assert!(
+        out.status.success(),
+        "host tools/sudo must be ready: {out:?}"
+    );
+    struct StopCapture<'a>(&'a Path);
+    impl Drop for StopCapture<'_> {
+        fn drop(&mut self) {
+            let _ = real_capture_ctl(self.0, "stop");
+        }
+    }
+    let stop = StopCapture(root.path());
+    let listener = std::net::TcpListener::bind((gateway.as_str(), 443))
+        .expect("host bridge port 443 must be free");
+    listener.set_nonblocking(true).unwrap();
+    let server = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(3)))
+                        .unwrap();
+                    let mut hello = [0; 16384];
+                    assert!(
+                        stream.read(&mut hello).unwrap() > 0,
+                        "real TLS ClientHello required"
+                    );
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "container did not connect");
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => panic!("host listener: {e}"),
+            }
+        }
+    });
+    // Allow privileged capture tools to attach before the single traffic emission.
+    std::thread::sleep(Duration::from_secs(2));
+    let start_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let blocked = "wp18-capture.invalid";
+    let traffic = Command::new("docker").args([
+        "run", "--rm", "--pull=never", "--network=bridge", "--cap-drop=ALL", "--security-opt", "no-new-privileges",
+        "--entrypoint", "python3", &image, "-c", r#"
+import socket, ssl, sys
+host, name = sys.argv[1:3]
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+    udp.sendto(b'wp18-quic-observation', (host, 443))
+    qname = b''.join(bytes([len(p)]) + p.encode() for p in name.split('.')) + b'\x00'
+    udp.sendto(bytes.fromhex('123401000001000000000000') + qname + bytes.fromhex('00010001'), (host, 53))
+with socket.create_connection((host, 443), timeout=3) as tcp:
+    try:
+        ssl.create_default_context().wrap_socket(tcp, server_hostname=name)
+    except ssl.SSLError:
+        pass  # Local listener consumes ClientHello; no certificate or API is used.
+"#, &gateway, blocked,
+    ]).output().unwrap();
+    server.join().unwrap();
+    assert!(
+        traffic.status.success(),
+        "real container traffic failed: {traffic:?}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let egress = root.path().join("audit/egress");
+    let events = loop {
+        let events = load_host_events(&egress).expect("live capture schema");
+        if events.iter().any(|e| e.sni.as_deref() == Some(blocked))
+            && events
+                .iter()
+                .any(|e| e.proto == "udp" && e.remote_addr == format!("{gateway}:443"))
+            && events
+                .iter()
+                .any(|e| e.dns_qname.as_deref() == Some(blocked))
+        {
+            break events;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "real TCP/SNI, UDP443 and DNS must all be captured: {events:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let end_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    assert_live_capture_verdict(&events, (start_ms, end_ms), blocked);
+    let out = real_capture_ctl(root.path(), "stop");
+    assert!(out.status.success(), "stop: {out:?}");
+    let final_events = load_host_events(&egress).expect("stopped capture schema");
+    assert!(final_events
+        .iter()
+        .any(|e| e.sni.as_deref() == Some(blocked)));
+    drop(stop);
+}
+
+fn real_capture_ctl(root: &Path, action: &str) -> std::process::Output {
+    Command::new("bash")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/container/thala-ctl"))
+        .args(["m5", "egress-capture", action])
+        .env("THALA_HOST_ROOT", root)
+        .env("HOME", root)
+        .current_dir(root)
+        .output()
+        .unwrap()
 }

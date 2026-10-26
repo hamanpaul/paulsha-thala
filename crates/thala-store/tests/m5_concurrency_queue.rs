@@ -940,7 +940,8 @@ impl Rng {
 #[test]
 fn s12a_dispatch_order_independent_with_mixed_authorizations() {
     // 32 seed：三張授權值不同的 claim 隨機交錯派工與完成；任一時刻占 slot 的 job 數 ≤ 所有 active
-    // claim 授權的最小值（全域與逐訂閱）。變異：派工只看派工那張的授權 → 寬鬆 claim 會超過嚴格者的上限。
+    // claim 授權的最小值（全域與逐訂閱）。獨立模型逐次斷言應派與應拒，防止全部拒絕仍假綠；
+    // 變異：派工只看派工那張的授權 → 寬鬆 claim 會超過嚴格者的上限。
     for seed in 1..=32_u64 {
         let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
         let conn = open_in_memory().unwrap();
@@ -958,17 +959,54 @@ fn s12a_dispatch_order_independent_with_mixed_authorizations() {
             ));
         }
         let mut serial = 0_u32;
-        for _ in 0..60 {
-            let pick = rng.below(3) as usize;
-            if rng.below(3) == 0 && !claims[pick].4.is_empty() {
+        // 每個 seed 先填滿一張 claim 的容量、再拒絕一次，完成一個 job 後必須恢復派工；
+        // 接著隨機交錯三張 claim，不能依賴隨機機率才覆蓋上述三種情況。
+        let capacity = claims[0].2.min(claims[0].3);
+        let mut schedule = vec![(0, false); capacity as usize + 1];
+        schedule.extend([(0, true), (0, false)]);
+        schedule.extend((0..60).map(|_| (rng.below(3) as usize, rng.below(3) == 0)));
+        let (mut dispatched, mut refused, mut resumed) = (0, 0, 0);
+        let (mut blocked, mut completed_after_block) = (false, false);
+        for (step, (pick, complete)) in schedule.into_iter().enumerate() {
+            if complete && !claims[pick].4.is_empty() {
                 let index = rng.below(claims[pick].4.len() as u64) as usize;
                 let done = claims[pick].4.remove(index);
-                retire(&conn, &done);
+                let harvest = launched_harvest(&conn, &done, &claims[pick].1);
+                harvest_job_result_with_usage(&conn, &harvest, None, 20).unwrap();
+                completed_after_block |= blocked;
             } else {
                 serial += 1;
                 let next = record(&claims[pick].0, &claims[pick].1, &serial.to_string());
-                if dispatch(&conn, &next) == DispatchOutcome::Dispatched {
+                // 所有 job 都用同一訂閱；只由模型中的占用與授權算預期，
+                // 不讀 store 的計數或呼叫產品的 effective_concurrency_limit。
+                let occupied: u32 = claims.iter().map(|claim| claim.4.len() as u32).sum();
+                let (global, per_subscription) = claims
+                    .iter()
+                    .filter(|claim| !claim.4.is_empty())
+                    .fold((claims[pick].2, claims[pick].3), |acc, claim| {
+                        (acc.0.min(claim.2), acc.1.min(claim.3))
+                    });
+                let expected = if occupied < global && occupied < per_subscription {
+                    DispatchOutcome::Dispatched
+                } else {
+                    DispatchOutcome::CapacityFull
+                };
+                let outcome = dispatch(&conn, &next);
+                assert_eq!(
+                    outcome, expected,
+                    "seed {seed}, step {step}, claim {pick}: occupied={occupied}, global={global}, per_subscription={per_subscription}"
+                );
+                if outcome == DispatchOutcome::Dispatched {
                     claims[pick].4.push(next);
+                    dispatched += 1;
+                    if completed_after_block {
+                        resumed += 1;
+                        blocked = false;
+                        completed_after_block = false;
+                    }
+                } else {
+                    refused += 1;
+                    blocked = true;
                 }
             }
             let occupied: u32 = claims.iter().map(|claim| claim.4.len() as u32).sum();
@@ -982,6 +1020,9 @@ fn s12a_dispatch_order_independent_with_mixed_authorizations() {
                 "seed {seed}：占 {occupied} 超過 active 授權最小值 全域 {global}／逐訂閱 {per_subscription}"
             );
         }
+        assert!(dispatched > 0, "seed {seed} 必須成功派工");
+        assert!(refused > 0, "seed {seed} 必須遇到容量拒絕");
+        assert!(resumed > 0, "seed {seed} 必須在完成後恢復派工");
     }
 }
 

@@ -197,7 +197,7 @@ fn builder_providers(
         .collect()
 }
 
-fn suspend_after_throttle(
+pub(crate) fn suspend_after_throttle(
     connection: &Connection,
     config: &DaemonConfig,
     now: u64,

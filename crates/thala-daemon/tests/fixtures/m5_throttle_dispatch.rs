@@ -295,3 +295,139 @@ fn m5_thr1_harvest_retry_after_filters_other_harness_for_same_provider() {
     assert_eq!(dispatched, vec![claude]);
     assert!(trace.excluded.is_empty());
 }
+
+// F-THR4: the last terminal leaves 7199 elapsed cooling seconds. The next
+// production Core tick must suspend using only persisted history and its clock.
+// Calling suspension only from harvest leaves this test with zero spans.
+#[test]
+fn m5_thr4_core_tick_crosses_suspend_threshold_without_new_terminal_once() {
+    use thala_domain::trial::{
+        EnvelopeLimitKind, HarnessEnvelopeRecord, ProviderKind, ProviderThrottleRecord,
+        SuspensionCauseKind,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let (connection, config, budget, facts) = crate::harvest::harvest_fixture(root.path());
+    let mut freeze = crate::harvest::throttle_freeze();
+    freeze.envelope.per_harness.push(HarnessEnvelopeRecord {
+        harness: HarnessKind::Claude,
+        model: Some("claude-haiku-5-5".into()),
+        profile: None,
+        limit: EnvelopeLimitKind::KiloTokens(10_000),
+    });
+    freeze.freeze_digest = thala_domain::measurement::freeze_digest(&freeze);
+    // Historical terminal time lets the real tick advance by at least two
+    // seconds without a sleep or changing the process/system clock.
+    let last_429 = unix_now() - 2;
+    let first_cooling = last_429 - 7_199;
+    thala_store::write::install_measurement_freeze(&connection, &freeze, first_cooling - 1)
+        .unwrap();
+    // 24 adjacent 300s spans followed by an overlapping 25th span:
+    // [first_cooling, last_429 + 300), with 7199s elapsed at last_429.
+    for n in 0..149 {
+        let observed_unix = if n < 144 {
+            first_cooling + (n / 6) * 300
+        } else {
+            last_429
+        };
+        thala_store::write::record_provider_throttle(
+            &connection,
+            &ProviderThrottleRecord {
+                id: String::new(),
+                provider: ProviderKind::GoogleVertex,
+                observed_unix,
+                retry_after_secs: None,
+                job: None,
+            },
+        )
+        .unwrap();
+    }
+    for _ in 0..6 {
+        thala_store::write::record_provider_throttle(
+            &connection,
+            &ProviderThrottleRecord {
+                id: String::new(),
+                provider: ProviderKind::Anthropic,
+                observed_unix: last_429,
+                retry_after_secs: None,
+                job: None,
+            },
+        )
+        .unwrap();
+    }
+    let plan = facts.plan.as_ref().unwrap();
+    let stage = plan
+        .stages
+        .iter()
+        .find(|stage| stage.persona == Persona::Reviewer)
+        .unwrap();
+    crate::harvest::run_and_harvest_job(
+        root.path(),
+        &connection,
+        &config,
+        &budget,
+        &facts.claim.id,
+        stage,
+        plan.skill_list_digest,
+        &AgentModel {
+            harness: "pi".into(),
+            model: "gemini-4-argon".into(),
+        },
+        "last-throttle-terminal",
+        BTreeSet::from([thala_domain::agent::FailureMarker::RateLimited]),
+        None,
+        last_429,
+    )
+    .unwrap();
+    assert!(
+        thala_store::facts::load_suspension_spans(&connection, &freeze.freeze_digest)
+            .unwrap()
+            .is_empty(),
+        "7199 elapsed seconds must not suspend during the last harvest"
+    );
+    assert!(
+        thala_store::facts::load_uncollected_launched_jobs(&connection)
+            .unwrap()
+            .is_empty()
+    );
+    let events = thala_store::facts::load_provider_throttle_events(&connection).unwrap();
+    assert_eq!(events.len(), 156);
+    // Block claim derivation too: trial cooling must be checked every tick,
+    // independently of whether any claim can derive a next step.
+    crate::gates::set_gate(&connection, "ReleaseSwitch", true).unwrap();
+    drop(connection);
+    let connection = thala_store::connection::open_path(Path::new(&config.paths.state_db)).unwrap();
+    let mut git = GitCli::open(&config.repo_dir).unwrap();
+    let mut watch = TargetTipWatch::default();
+    let mut first_span = None;
+    for _ in 0..3 {
+        run_tick(
+            &connection,
+            &config,
+            "throttle-clock-runtime",
+            JobIsolation::SameUidOptIn,
+            &mut git,
+            &mut watch,
+        )
+        .unwrap();
+        let spans =
+            thala_store::facts::load_suspension_spans(&connection, &freeze.freeze_digest).unwrap();
+        assert_eq!(
+            spans.len(),
+            1,
+            "a clock-only tick must suspend exactly once"
+        );
+        assert_eq!(spans[0].1, SuspensionCauseKind::ProviderThrottle);
+        assert!(spans[0].2 >= last_429 + 2);
+        assert!(spans[0].2 < last_429 + 300);
+        assert_eq!(spans[0].3, None);
+        assert_eq!(
+            first_span.get_or_insert_with(|| spans[0].clone()),
+            &spans[0]
+        );
+        assert_eq!(
+            thala_store::facts::load_provider_throttle_events(&connection).unwrap(),
+            events
+        );
+    }
+}

@@ -350,6 +350,9 @@ fn run_tick(
     target_tips: &mut TargetTipWatch,
 ) -> io::Result<()> {
     let now = unix_now();
+    // Elapsed cooling can cross the trial threshold without a new terminal.
+    // Reconcile persisted history before processing any claim this tick.
+    crate::harvest::suspend_after_throttle(connection, config, now).map_err(store_error)?;
     let open_claims = thala_store::facts::load_open_claims(connection).map_err(store_error)?;
     // A claim that closed no longer needs its unreadable-tip state; dropping it here keeps the
     // set bounded by open claims and lets a reopened-then-unreadable claim print again.

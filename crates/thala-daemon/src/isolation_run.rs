@@ -241,7 +241,6 @@ pub(crate) fn checkpoint_spec(
     let (uid, gid) = crate::uid_lease::active_lease_identity(connection, job)
         .map_err(io_to_probe_error)?
         .ok_or_else(|| ProbeError::Input(format!("{}@{} 無有效租約 UID", job.job, job.attempt)))?;
-    let peers = peer_targets(connection, config, job).map_err(io_to_probe_error)?;
     let mut self_dirs = attempt_self_dirs(connection, config, job).map_err(io_to_probe_error)?;
     // HOME／worktree 是 agent 的輸出位置：若同 UID 的 BeforeAgent 已證明無前租約殘留，
     // 之後新建的項目屬本 attempt，不能把新成果誤算成舊租約檔案。BeforeAgent 有殘留、
@@ -272,6 +271,7 @@ pub(crate) fn checkpoint_spec(
             dir.expected_names.dedup();
         }
     }
+    let peers = checkpoint_peers(connection, config, job, checkpoint, &self_dirs)?;
     Ok(ProbeSpec {
         binary: PathBuf::from(PROBE_BINARY),
         uid,
@@ -280,6 +280,55 @@ pub(crate) fn checkpoint_spec(
         timeout: PROBE_TIMEOUT,
         input: ProbeInput { peers, self_dirs },
     })
+}
+
+/// §9.1(2)：比較的是 launch 前的 root 視角清單，不是兩次各自的 active peer 集合。
+/// 沿用探針現有的 ProbeInput schema，存於 daemon 保管的 attempt runtime（不在 job HOME）。
+/// 清單在重試／daemon 重啟後仍沿用；缺少或破損時拒絕收取，不能重建出另一個比較分母。
+fn checkpoint_peers(
+    connection: &Connection,
+    config: &DaemonConfig,
+    job: &JobRef,
+    checkpoint: JobCheckpointKind,
+    self_dirs: &[SelfDirSpec],
+) -> Result<Vec<PeerSpec>, ProbeError> {
+    if !matches!(
+        checkpoint,
+        JobCheckpointKind::BeforeAgent | JobCheckpointKind::AgentExited
+    ) {
+        return Err(ProbeError::Input("隔離探針檢查點不合法".into()));
+    }
+    let path = Path::new(&config.paths.runtime_root)
+        .join(format!("job-{}@{}", job.job, job.attempt))
+        .join("isolation-probe-input.json");
+    match crate::envelope_io::read_limited_nofollow(&path, probe_wire::MAX_INPUT_BYTES) {
+        Ok(bytes) => probe_wire::parse_input(&bytes)
+            .map(|input| input.peers)
+            .map_err(|error| ProbeError::Input(error.to_string())),
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                && checkpoint == JobCheckpointKind::BeforeAgent =>
+        {
+            // 租約可能先於 peer 的目錄物化。尚不存在的路徑不是可比較的目標；
+            // 後來 launch 的 peer 由它自己的 BeforeAgent 探針取證，不加入本 attempt 的分母。
+            let peers = peer_targets(connection, config, job)
+                .map_err(io_to_probe_error)?
+                .into_iter()
+                .filter(|peer| peer.exists_in_root_view)
+                .collect();
+            let input = ProbeInput {
+                peers,
+                self_dirs: self_dirs.to_vec(),
+            };
+            probe_wire::encode_input(&input)
+                .map_err(|error| ProbeError::Input(error.to_string()))?;
+            crate::envelope_io::write_json_atomic(&path, &input).map_err(io_to_probe_error)?;
+            // 保留 exists_in_root_view：peer PID 退出或目錄隨收取被移除時，
+            // ENOENT 仍依既有 F-ISO7 規則計 denied，不能使正常釋放被判 Diverged。
+            Ok(input.peers)
+        }
+        Err(error) => Err(io_to_probe_error(error)),
+    }
 }
 
 /// §9.1(2)：兩個 checkpoint 都從 daemon 保管的 launch／checkout manifest 取得預期內容。
@@ -1066,6 +1115,147 @@ pub(crate) mod tests {
             &config.paths.worktree_root,
         );
         assert_eq!(PathBuf::from(intent.path), peer_worktree);
+    }
+
+    /// F-ISO10：A 的兩次檢查必須使用同一清單。B 的程序正常結束、租約釋放、
+    /// C 接手該 UID 都不能改變 A 的比較分母；此測試只驗清單生命週期，不冒充跨 UID 驗收。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn m5_iso10_checkpoint_targets_survive_peer_pid_and_lease_lifecycle() {
+        let root = tempfile::tempdir().unwrap();
+        let config = peer_config(root.path());
+        let connection = seeded_connection();
+        seed_lease(&connection, "job-1:1", "job-1", 39999, false);
+        seed_job(&connection, "job-2", 1);
+        let uid = fs::read_to_string("/proc/self/status")
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("Uid:"))
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse::<u32>()
+            .unwrap();
+        seed_lease(&connection, "job-2:1", "job-2", uid, false);
+        write_probe_launch(&config, &job());
+        let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let pid_path = format!("/proc/{}/environ", child.id());
+        let before = before_agent_spec(&connection, &config, &job()).unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(before.input.peers.iter().any(|peer| peer.path == pid_path));
+
+        thala_store::write::mark_uid_processes_cleared(
+            &connection,
+            &JobRef {
+                job: JobId::from("job-2"),
+                attempt: 1,
+            },
+        )
+        .unwrap();
+        thala_store::write::release_uid_lease(
+            &connection,
+            &JobRef {
+                job: JobId::from("job-2"),
+                attempt: 1,
+            },
+            "fixture cleanup complete",
+        )
+        .unwrap();
+        seed_job(&connection, "job-3", 1);
+        seed_lease(&connection, "job-3:1", "job-3", uid, false);
+        let after =
+            checkpoint_spec(&connection, &config, &job(), JobCheckpointKind::AgentExited).unwrap();
+        assert_eq!(
+            after.input.peers, before.input.peers,
+            "peer launch / exit / UID release must not change A's probe targets"
+        );
+    }
+
+    /// F-ISO10 真 UID 半邊：WP18 在候選 image 以 root 實跑。使用真探針／真 peer PID，
+    /// 不以一般單元的 chmod 反例代替 setuid 證據，也不以提前 return 計為通過。
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "WP18：需 root 與候選容器內的 /opt/thala/bin/thala-isolation-probe"]
+    fn m5_iso10_root_peer_launch_and_release_keep_checkpoint_comparable() {
+        use crate::platform::unix;
+        assert!(unix::is_root(), "此驗收必須在候選容器內以 root 執行");
+        for release_during_agent in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            fs::set_permissions(root.path(), fs::Permissions::from_mode(0o755)).unwrap();
+            let config = peer_config(root.path());
+            let connection = seeded_connection();
+            seed_lease(&connection, "job-1:1", "job-1", 39999, false);
+            write_probe_launch(&config, &job());
+            fs::create_dir_all(&config.paths.state_dir).unwrap();
+            fs::set_permissions(&config.paths.state_dir, fs::Permissions::from_mode(0o700))
+                .unwrap();
+            for dir in attempt_self_dirs(&connection, &config, &job()).unwrap() {
+                unix::set_owner(Path::new(&dir.path), 39999, 39999).unwrap();
+                fs::set_permissions(dir.path, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let peer = JobRef {
+                job: JobId::from("job-2"),
+                attempt: 1,
+            };
+            let start_peer = || {
+                seed_job(&connection, "job-2", 1);
+                seed_lease(&connection, "job-2:1", "job-2", 39998, false);
+                write_probe_launch(&config, &peer);
+                for dir in attempt_self_dirs(&connection, &config, &peer).unwrap() {
+                    unix::set_owner(Path::new(&dir.path), 39998, 39998).unwrap();
+                    fs::set_permissions(dir.path, fs::Permissions::from_mode(0o700)).unwrap();
+                }
+                let mut command = Command::new("/bin/cat");
+                command
+                    .env_clear()
+                    .current_dir("/")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                unix::apply_container_job_credentials(&mut command, 39998, 39998);
+                command.spawn().unwrap()
+            };
+            let mut child = release_during_agent.then(start_peer);
+            run_before_agent_probe(&connection, &config, &job()).unwrap();
+            if let Some(child) = &mut child {
+                assert!(child.try_wait().unwrap().is_none());
+                child.stdin.take();
+                assert!(child.wait().unwrap().success());
+                thala_store::write::record_process_tree_exit(
+                    &connection,
+                    &peer,
+                    "peer-fixture",
+                    "tree_exited",
+                )
+                .unwrap();
+                connection.execute(
+                    "UPDATE jobs SET state='terminal',terminal_collected=1 WHERE job_id='job-2'",
+                    [],
+                ).unwrap();
+                crate::uid_lease::tick(&connection, &config).unwrap();
+                assert!(crate::uid_lease::active_lease_identity(&connection, &peer)
+                    .unwrap()
+                    .is_none());
+            } else {
+                child = Some(start_peer());
+            }
+            let spec =
+                checkpoint_spec(&connection, &config, &job(), JobCheckpointKind::AgentExited)
+                    .unwrap();
+            record_probe(&connection, &job(), JobCheckpointKind::AgentExited, &spec).unwrap();
+            if !release_during_agent {
+                let child = child.as_mut().unwrap();
+                assert!(child.try_wait().unwrap().is_none());
+                child.stdin.take();
+                assert!(child.wait().unwrap().success());
+            }
+            assert_eq!(
+                job_isolation_verdict(&connection, &job()),
+                IsolationVerdict::Clean
+            );
+        }
     }
 
     /// 與 `m5_iso1_peer_targets_list_other_active_leases_in_root_view` 共用的設定：所有路徑都在 tempdir 下。

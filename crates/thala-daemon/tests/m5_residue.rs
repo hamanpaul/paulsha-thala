@@ -29,7 +29,8 @@ fn fixture(root: &Path, nonempty: bool) -> (rusqlite::Connection, DaemonConfig, 
            VALUES ('lease-1', 'builder', 39999, 39999, 'job-1', 1, 4);",
         )
         .unwrap();
-    let paths = thala_daemon::config::runtime_paths_from(root, root);
+    let mut paths = thala_daemon::config::runtime_paths_from(root, root);
+    paths.attempt_objects_root = root.join("attempt-objects").display().to_string();
     let config: DaemonConfig = serde_json::from_value(serde_json::json!({
         "paths": paths, "repo_dir": root.join("repo"), "harness_tables": [],
         "persona_uids": {}, "core_uid": null, "same_uid_execution_enabled": false,
@@ -241,4 +242,141 @@ fn m5_iso3_untrusted_or_missing_manifest_is_rejected() {
             .unwrap()
             .is_empty());
     }
+}
+
+/// 建立 B 的租約與可控目錄；這是非 root 的 checkpoint 接線 fixture，
+/// chmod 000 只測候選探針的拒讀／ENOENT 行為，真 UID 並行仍由 WP18 驗收。
+fn checkpoint_peer(connection: &rusqlite::Connection, config: &DaemonConfig) -> Vec<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    connection.execute_batch(
+        "INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness, agent_model,
+                          shell, stage_contract_digest, input_manifest_digest, input_manifest_json,
+                          skill_list_digest, reservation_id, generation, state, is_current,
+                          terminal_collected, created_seq)
+           SELECT 'job-2', 1, claim_id, stage_id, persona, agent_harness, agent_model,
+                  shell, stage_contract_digest, input_manifest_digest, input_manifest_json,
+                  skill_list_digest, 'res-2', generation, 'launched', 0, 0, 6
+           FROM jobs WHERE job_id = 'job-1' AND attempt = 1;
+         INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq)
+           VALUES ('lease-2', 'builder', 39998, 39998, 'job-2', 1, 7);"
+    ).unwrap();
+    let paths = vec![
+        Path::new(&config.paths.worktree_root).join("claim-1/job-2/1"),
+        Path::new(&config.paths.job_home_root).join("job-2@1"),
+        Path::new(&config.paths.skill_mount_root).join("job-2@1"),
+        Path::new(&config.paths.attempt_objects_root).join("job-2@1"),
+    ];
+    for path in &paths {
+        fs::create_dir_all(path).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    paths
+}
+
+#[test]
+fn m5_iso10_peer_launch_during_agent_keeps_checkpoint_comparable() {
+    use thala_domain::trial::IsolationVerdict;
+    let root = tempfile::tempdir().unwrap();
+    let (connection, config, job) = fixture(root.path(), true);
+    probe(&connection, &config, &job);
+    let paths = checkpoint_peer(&connection, &config);
+    probe_after(&connection, &config, &job);
+    for path in paths {
+        fs::remove_dir(path).unwrap();
+    }
+    assert_eq!(
+        thala_daemon::isolation_run::job_isolation_verdict(&connection, &job),
+        IsolationVerdict::Clean,
+        "B launching must not make A Diverged"
+    );
+}
+
+#[test]
+fn m5_iso10_peer_harvest_and_lease_release_keep_checkpoint_comparable() {
+    use thala_domain::trial::IsolationVerdict;
+    let root = tempfile::tempdir().unwrap();
+    let (connection, config, job) = fixture(root.path(), true);
+    let paths = checkpoint_peer(&connection, &config);
+    probe(&connection, &config, &job);
+    // B 收取後完成目錄清理與租約釋放；A 的探針原先確定這四個路徑存在。
+    let peer = JobRef {
+        job: JobId::from("job-2"),
+        attempt: 1,
+    };
+    thala_store::write::mark_uid_processes_cleared(&connection, &peer).unwrap();
+    for path in paths {
+        fs::remove_dir(path).unwrap();
+    }
+    thala_store::write::release_uid_lease(&connection, &peer, "fixture cleanup complete").unwrap();
+    probe_after(&connection, &config, &job);
+    assert_eq!(
+        thala_daemon::isolation_run::job_isolation_verdict(&connection, &job),
+        IsolationVerdict::Clean,
+        "B exiting must not make A Diverged"
+    );
+}
+
+#[test]
+fn m5_iso10_reused_targets_still_detect_peer_permission_changes() {
+    use std::os::unix::fs::PermissionsExt;
+    use thala_domain::trial::IsolationVerdict;
+    let root = tempfile::tempdir().unwrap();
+    let (connection, config, job) = fixture(root.path(), true);
+    let paths = checkpoint_peer(&connection, &config);
+    probe(&connection, &config, &job);
+    fs::set_permissions(&paths[1], fs::Permissions::from_mode(0o755)).unwrap();
+    probe_after(&connection, &config, &job);
+    for path in paths {
+        fs::remove_dir(path).unwrap();
+    }
+    assert_eq!(
+        thala_daemon::isolation_run::job_isolation_verdict(&connection, &job),
+        IsolationVerdict::Diverged { job },
+        "the frozen peer must still be rechecked"
+    );
+}
+
+#[test]
+fn m5_iso10_peer_paths_created_after_launch_do_not_change_comparison() {
+    use std::os::unix::fs::PermissionsExt;
+    use thala_domain::trial::IsolationVerdict;
+    let root = tempfile::tempdir().unwrap();
+    let (connection, config, job) = fixture(root.path(), true);
+    let paths = checkpoint_peer(&connection, &config);
+    for path in &paths {
+        fs::remove_dir(path).unwrap();
+    }
+    probe(&connection, &config, &job);
+    for path in &paths {
+        fs::create_dir_all(path).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    probe_after(&connection, &config, &job);
+    for path in paths {
+        fs::remove_dir(path).unwrap();
+    }
+    assert_eq!(
+        thala_daemon::isolation_run::job_isolation_verdict(&connection, &job),
+        IsolationVerdict::Clean,
+        "B's launch preparation must not make A Diverged"
+    );
+}
+
+#[test]
+fn m5_iso10_checkpoint_without_launch_targets_fails_closed() {
+    let root = tempfile::tempdir().unwrap();
+    let (connection, config, job) = fixture(root.path(), true);
+    assert!(
+        thala_daemon::isolation_run::run_agent_exited_probe_for_test(
+            &connection,
+            &config,
+            &job,
+            Path::new(env!("CARGO_BIN_EXE_thala-isolation-probe")),
+        )
+        .is_err(),
+        "a missing launch target list must not be reconstructed at harvest"
+    );
+    assert!(thala_store::facts::load_isolation_probes(&connection)
+        .unwrap()
+        .is_empty());
 }

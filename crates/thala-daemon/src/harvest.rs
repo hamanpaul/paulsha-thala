@@ -5263,6 +5263,9 @@ pub(crate) mod m5_probe_harvest {
             let connection = seeded_connection();
             for id in ["job-1", "job-2"] {
                 crate::isolation_run::tests::write_probe_launch(&config, &job_of(id));
+                // launch 前也保存探針目標；結束後不得用當下 peer 重建基線。
+                crate::isolation_run::before_agent_spec(&connection, &config, &job_of(id))
+                    .expect("before-agent targets");
             }
 
             // BeforeAgent 列由 launch 接線負責；本處以 store 直接寫入，模擬 agent 啟動前的基線。

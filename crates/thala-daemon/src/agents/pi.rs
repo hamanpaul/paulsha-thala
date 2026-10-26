@@ -42,8 +42,12 @@ fn apply_profile_discovery(
     if profiles.is_empty() {
         return;
     }
-    // 單一 profile 維持既有盤點：key 不在時仍回報該 profile 宣告的 models。
-    if profiles.len() == 1 {
+    // 單一 Anthropic profile 維持既有 M4 盤點的相容例外：key 不在時仍回報該 profile
+    // 宣告的 models（M1 discovery 以 `api_profiles.first()` 讀單一 profile）。此例外
+    // 只適用於 Anthropic；新版 Vertex（及其他新端點）不適用——依 §9.4(6)，
+    // `available_models` 只含 key 檔存在之 profile 的 models，故單一 Vertex 且 key 不存在
+    // 時 `available_models` 應為空（見 s11_12_pi_vertex_single_profile_without_key 測試）。
+    if profiles.len() == 1 && profiles[0].endpoint == ApiEndpointKind::Anthropic {
         let profile = &profiles[0];
         let present = key_file_present(profile, credential_home);
         eprintln!("{}", profile_discovery_line(profile, present));
@@ -431,6 +435,62 @@ mod tests {
         let present = super::profile_discovery_line(&profile, true);
         assert!(present.contains("key_present=true"));
         assert!(!present.contains(secret));
+    }
+
+    #[test]
+    fn s11_12_pi_vertex_single_profile_without_key_reports_no_models() {
+        // 單一 Vertex profile 且 key 不存在：依 §9.4(6)，`available_models` 應為空，
+        // 不把 gemini-4-argon 列入（這是 finding #1 要求消除的退化）。
+        let source = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(source.path().join("pi")).unwrap();
+        let endpoint = TcpListener::bind("127.0.0.1:0").unwrap();
+        endpoint.set_nonblocking(true).unwrap();
+        let profile = ApiProfileRecord {
+            profile: "google-vertex".into(),
+            endpoint: ApiEndpointKind::GoogleVertex,
+            base_url: format!("http://{}", endpoint.local_addr().unwrap()),
+            models: vec!["gemini-4-argon".into()],
+            key_file: "pi/vertex-key".into(),
+            unit_kind: BudgetUnitKind::KiloTokens,
+            reserve_units_per_job: Units(10),
+            budget_version: 1,
+            provider_env: Default::default(),
+        };
+        let table = crate::agents::load_harness_command_table(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/harness/pi.json"
+        ))
+        .unwrap();
+        let runner = VersionRunner(AtomicUsize::new(0));
+
+        let absent = discover(
+            &table,
+            &runner,
+            std::slice::from_ref(&profile),
+            source.path(),
+        );
+        assert!(
+            absent.available_models.is_empty(),
+            "key 不存在時不得回報任何 model"
+        );
+        assert_eq!(absent.login, LoginState::LoggedOut);
+        assert_eq!(runner.0.load(Ordering::SeqCst), 1);
+
+        // key 到位後，單一 Vertex profile 才回報其宣告的 model（相容例外不適用於 Vertex）。
+        std::fs::write(source.path().join("pi/vertex-key"), b"fixture").unwrap();
+        let present = discover(
+            &table,
+            &runner,
+            std::slice::from_ref(&profile),
+            source.path(),
+        );
+        assert_eq!(present.available_models, vec!["gemini-4-argon".to_owned()]);
+        assert_eq!(present.login, LoginState::LoggedIn);
+        assert_eq!(runner.0.load(Ordering::SeqCst), 2);
+        assert!(matches!(
+            endpoint.accept(),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+        ));
     }
 
     #[test]

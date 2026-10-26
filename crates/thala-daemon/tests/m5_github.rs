@@ -1,5 +1,15 @@
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+use thala_daemon::config::ForgeAccessRecord;
+use thala_daemon::github::{service_pending, ForgeError, ForgeFetchRecord, ForgePort};
+use thala_domain::forge::{
+    ForgeObjectKey, ForgeRefreshIntent, ForgeRefreshReason, ForgeResponseKind,
+};
+use thala_domain::ids::Seq;
+use thala_domain::snapshot::SnapshotBody;
 
 const FORBIDDEN_LITERALS: &[&str] = &[
     "POST",
@@ -233,5 +243,149 @@ fn s8_forge_never_attempts_write_endpoints_lint() {
     assert!(
         !forge_write_violations(gh_write_command).is_empty(),
         "lint missed a gh write command"
+    );
+}
+
+struct RecordingForgePort<'a> {
+    connection: &'a rusqlite::Connection,
+    calls: RefCell<Vec<(ForgeObjectKey, Option<String>)>>,
+    responses: RefCell<VecDeque<ForgeFetchRecord>>,
+}
+
+impl ForgePort for RecordingForgePort<'_> {
+    fn fetch(
+        &self,
+        key: &ForgeObjectKey,
+        etag: Option<&str>,
+    ) -> Result<ForgeFetchRecord, ForgeError> {
+        let mut calls = self.calls.borrow_mut();
+        calls.push((key.clone(), etag.map(str::to_owned)));
+        let charged: usize = self
+            .connection
+            .query_row(
+                "SELECT requests FROM forge_api_windows WHERE window_start_unix = 3600",
+                [],
+                |row| row.get(0),
+            )
+            .expect("request budget must be persisted before fetch");
+        assert_eq!(charged, calls.len(), "D-30 requires charging before fetch");
+        Ok(self
+            .responses
+            .borrow_mut()
+            .pop_front()
+            .expect("unexpected forge fetch: cached 304 must not retry unconditionally"))
+    }
+}
+
+#[test]
+fn s8_fake_gh_etag_reuse_304_budget_accounting() {
+    // Catch a lost conditional header, a replacement snapshot on 304, an unconditional retry,
+    // or a request charged after fetch / refunded after 304 (D-30, M5 SP4).
+    let connection = thala_store::connection::open_in_memory().expect("open isolated forge store");
+    let access = ForgeAccessRecord {
+        repo_slug: "example/thala".into(),
+        token_file: "forge/token".into(),
+        hourly_request_limit: 5,
+        periodic_secs: 3_600,
+    };
+    let key = ForgeObjectKey("provider:github".into());
+    let intent = ForgeRefreshIntent {
+        key: key.clone(),
+        reason: ForgeRefreshReason::Manual,
+        claim: None,
+        requested_seq: Seq(0),
+    };
+    let body = SnapshotBody::ProviderStatus {
+        provider: "github".into(),
+        healthy: true,
+    };
+    let port = RecordingForgePort {
+        connection: &connection,
+        calls: RefCell::new(Vec::new()),
+        responses: RefCell::new(VecDeque::from([
+            ForgeFetchRecord {
+                response: ForgeResponseKind::Fresh,
+                etag: Some("W/\"e1\"".into()),
+                body: Some(body.clone()),
+                issue: None,
+            },
+            ForgeFetchRecord {
+                response: ForgeResponseKind::NotModified,
+                etag: None,
+                body: None,
+                issue: None,
+            },
+        ])),
+    };
+    let snapshot_count = || {
+        connection
+            .query_row("SELECT count(*) FROM snapshots", [], |row| {
+                row.get::<_, u64>(0)
+            })
+            .expect("count persisted snapshots")
+    };
+    let cached_snapshot = || {
+        connection
+            .query_row(
+                "SELECT etag, snapshot_id FROM forge_etags WHERE object_key = ?1",
+                [&key.0],
+                |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?)),
+            )
+            .expect("read cached provider ETag and snapshot")
+    };
+
+    let snapshots_before = snapshot_count();
+    assert!(thala_store::write::request_forge_refresh(&connection, &intent).unwrap());
+    service_pending(&connection, &access, 3_610, &port).expect("service initial provider refresh");
+    assert_eq!(snapshot_count(), snapshots_before + 1);
+    let cached_after_fresh = cached_snapshot();
+    assert_eq!(cached_after_fresh.0.as_deref(), Some("W/\"e1\""));
+    let stored_body: String = connection
+        .query_row(
+            "SELECT body_json FROM snapshots WHERE snapshot_id = ?1 AND kind = 'provider_status'",
+            [&cached_after_fresh.1],
+            |row| row.get(0),
+        )
+        .expect("ETag references a persisted provider snapshot");
+    assert_eq!(
+        serde_json::from_str::<SnapshotBody>(&stored_body).unwrap(),
+        body
+    );
+    assert_eq!(port.calls.borrow().as_slice(), &[(key.clone(), None)]);
+
+    assert!(thala_store::write::request_forge_refresh(&connection, &intent).unwrap());
+    service_pending(&connection, &access, 3_620, &port)
+        .expect("service conditional provider refresh");
+    assert_eq!(
+        port.calls.borrow().as_slice(),
+        &[(key.clone(), None), (key.clone(), Some("W/\"e1\"".into()))],
+        "the second request must reuse the weak ETag without an unconditional retry"
+    );
+    assert_eq!(
+        snapshot_count(),
+        snapshots_before + 1,
+        "304 must reuse the snapshot"
+    );
+    assert_eq!(
+        cached_snapshot(),
+        cached_after_fresh,
+        "304 must retain ETag and snapshot identity"
+    );
+    let windows: Vec<(u64, u64, u64, u64)> = connection
+        .prepare(
+            "SELECT window_start_unix, requests, not_modified, consecutive_failures
+             FROM forge_api_windows ORDER BY window_start_unix",
+        )
+        .unwrap()
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        windows,
+        vec![(3_600, 2, 1, 0)],
+        "Thala charges both requests, including 304"
     );
 }

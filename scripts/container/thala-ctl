@@ -61,6 +61,10 @@ main() {
     replace) thala_ctl_replace "$@" ;;
     m5)
       case "${1:-}" in
+        egress-verdict)
+          shift || true
+          thala_ctl_egress_verdict "$@"
+          ;;
         egress-capture)
           shift || true
           thala_ctl_egress_capture "$@"

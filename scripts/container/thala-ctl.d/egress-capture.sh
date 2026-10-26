@@ -600,3 +600,56 @@ for r in all_records:
 PY
   python3 -c "$py_script" "$session" "$input_path"
 }
+
+# 判定入口：host 只讀指定 session 的 JSONL；證據經 stdin 交付，不新增容器掛載。
+thala_ctl_egress_verdict() {
+  if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
+    thala_ctl_ok 'm5 egress-verdict --session <id>：讀取 host 紀錄並在容器內判定'
+    return 0
+  fi
+  [[ $# -eq 2 && "${1:-}" == --session ]] || thala_ctl_usage 'egress-verdict 需要 --session <id>'
+  local session="$2" input out='' status=0
+  [[ "$session" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$ ]] || thala_ctl_usage 'session 格式不安全'
+  thala_ctl_require THALA_HOST_ROOT
+  input="$(python3 - "$THALA_HOST_ROOT/audit/egress/$session.jsonl" "$session" <<'PY'
+import json, sys
+from pathlib import Path
+path, session = Path(sys.argv[1]), sys.argv[2]
+try:
+    try:
+        text = path.read_text()
+    except FileNotFoundError:
+        text = ''
+    events = [json.loads(line) for line in text.splitlines() if line.strip()]
+    if any(not isinstance(event, dict) or event.get('session') != session for event in events):
+        raise ValueError('session mismatch')
+    print(json.dumps({'session': session, 'events': events}))
+except (OSError, UnicodeError, ValueError) as error:
+    print('host egress evidence unreadable: ' + str(error), file=sys.stderr)
+    sys.exit(4)
+PY
+)" || thala_ctl_failed 'host 外連證據無法讀取或 JSON 格式錯誤'
+  # common.sh 的 exec helper 未開 -i；此入口只增加 stdin，沿用相同退出收據。
+  out="$(docker exec -i --user thala-core "$THALA_CONTAINER" sh -c '
+    if [ -f /etc/thala/daemon.json ]; then
+      THALA_CONFIG=/etc/thala/daemon.json
+    else
+      THALA_CONFIG=/opt/thala/daemon.default.json
+    fi
+    export THALA_CONFIG
+    "$@"
+    status=$?
+    case "$status" in 0|1|2|3|4|5) exit $((100 + status));; *) exit 106;; esac
+  ' thala-ctl thala trial egress-verdict <<<"$input" 2>&1)" || status=$?
+  if (( status >= 100 && status <= 105 )); then
+    status=$((status - 100))
+  else
+    status=4
+  fi
+  case "$status" in
+    0) printf 'OK 外連判定完成\n%s\n' "$out" ;;
+    3) printf 'REFUSED 外連判定非 Clean\n%s\n' "$out" ;;
+    *) printf 'FAILED 外連判定失敗\n%s\n' "$out" ;;
+  esac
+  return "$status"
+}

@@ -32,6 +32,7 @@ pub struct ForgeFetchRecord {
     pub response: ForgeResponseKind,
     pub etag: Option<String>,
     pub body: Option<SnapshotBody>,
+    pub issue: Option<thala_domain::intervention::ForgeIssueRecord>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -875,6 +876,7 @@ fn parse_gh_response(
         response,
         etag,
         body,
+        issue: None,
     })
 }
 
@@ -1351,6 +1353,7 @@ mod tests {
                             healthy: true,
                         },
                     ),
+                    issue: None,
                 })
             }
         }
@@ -1458,6 +1461,7 @@ mod tests {
                 comments: vec![],
                 state: "open".into(),
             }),
+            issue: None,
         }]);
         service_pending(&connection, &access(10), 10, &port).unwrap();
         assert!(
@@ -1490,11 +1494,13 @@ mod tests {
                     provider: "github".into(),
                     healthy: true,
                 }),
+                issue: None,
             },
             ForgeFetchRecord {
                 response: ForgeResponseKind::NotModified,
                 etag: None,
                 body: None,
+                issue: None,
             },
         ]);
 
@@ -1540,6 +1546,7 @@ mod tests {
                 provider: "github".into(),
                 healthy: true,
             }),
+            issue: None,
         }));
 
         service_pending(&connection, &access(3), 99, &port).unwrap();
@@ -1574,6 +1581,7 @@ mod tests {
                     response: ForgeResponseKind::Transport,
                     etag: None,
                     body: None,
+                    issue: None,
                 })
             }
         }
@@ -1609,6 +1617,7 @@ mod tests {
             },
             etag: None,
             body: None,
+            issue: None,
         }]);
 
         service_pending(&connection, &access(5), 200, &port).unwrap();
@@ -1639,6 +1648,7 @@ mod tests {
                 response: ForgeResponseKind::Malformed,
                 etag: Some("bad-etag".into()),
                 body: None,
+                issue: None,
             },
             ForgeFetchRecord {
                 response: ForgeResponseKind::Fresh,
@@ -1647,6 +1657,7 @@ mod tests {
                     provider: "github".into(),
                     healthy: true,
                 }),
+                issue: None,
             },
         ]);
 
@@ -1678,11 +1689,13 @@ mod tests {
                     provider: "github".into(),
                     healthy: true,
                 }),
+                issue: None,
             },
             ForgeFetchRecord {
                 response: ForgeResponseKind::Transport,
                 etag: None,
                 body: None,
+                issue: None,
             },
         ]);
 
@@ -1729,6 +1742,7 @@ mod tests {
                 response: ForgeResponseKind::NotModified,
                 etag: None,
                 body: None,
+                issue: None,
             },
             ForgeFetchRecord {
                 response: ForgeResponseKind::Fresh,
@@ -1737,6 +1751,7 @@ mod tests {
                     provider: "github".into(),
                     healthy: true,
                 }),
+                issue: None,
             },
         ]);
 
@@ -1973,6 +1988,7 @@ mod tests {
                 provider: "github".into(),
                 healthy: true,
             }),
+            issue: None,
         }));
         let mut clock = [3_599, 3_601, 3_601, 3_603].into_iter();
 
@@ -2004,6 +2020,7 @@ mod tests {
             },
             etag: None,
             body: None,
+            issue: None,
         }]);
         let mut clock = [10, 100].into_iter();
 

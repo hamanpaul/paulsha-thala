@@ -415,6 +415,7 @@ fn x8_directly_corrupted_pr_snapshot_is_isolated() {
         response: thala_domain::forge::ForgeResponseKind::Malformed,
         etag: None,
         body: None,
+        issue: None,
     }]);
 
     service_pending(&connection, &access(), 100, &port).expect("isolate malformed forge response");

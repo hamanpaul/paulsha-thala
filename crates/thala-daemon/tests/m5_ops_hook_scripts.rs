@@ -817,6 +817,195 @@ fn replay_contains_status(log: &str) -> bool {
     log.contains("thala status")
 }
 
+/// F-OPS1 finding #4：並行補簽時若有新命令追加 pending，舊快照重寫或刪除不得連帶移除新列。
+/// 流程：
+/// 1. 先產生一筆待簽紀錄 OP_A（容器不在，寫入 ops.pending）。
+/// 2. 程序 A 呼叫 `exec status`，執行 `replay_pending` 讀出 OP_A，並在 docker exec 補簽 OP_A 時停住等待程序 B。
+/// 3. 程序 B 呼叫變更型命令 `advance-target`，追加 OP_B 至 ops.jsonl；其 docker exec 失敗並嘗試追加至 ops.pending。
+/// 4. 因有穩定排他鎖保護，程序 B 必須等待程序 A 補簽完 OP_A 並替換／刪除檔案後，才能追加 OP_B。
+/// 5. 程序 A 完成後，ops.pending 必須仍保留 OP_B，不得遺失。
+/// 6. 下一次 `exec status` 順利將 OP_B 補簽並清空 ops.pending。
+#[test]
+fn m5_ops1_concurrent_replay_and_append_pending_stub() {
+    let env = std::sync::Arc::new(TestEnv::new());
+
+    // 1. 產生待簽紀錄 OP_A
+    env.set_docker_exec_rc("hold 1\n");
+    let (code, stdout, stderr) = env.run_ctl(
+        &[
+            "advance-target",
+            "--branch",
+            "m5-inject",
+            "--commit",
+            "1111111111111111111111111111111111111111",
+        ],
+        None,
+    );
+    let combined = format!("{stdout}{stderr}");
+    assert!(
+        combined.contains("未知子命令"),
+        "初始化 OP_A 應繼續執行命令：code={code} {combined}"
+    );
+    let initial_records = env.read_ops_records();
+    assert_eq!(initial_records.len(), 1, "應有一筆 OP_A 紀錄");
+    let op_a = initial_records[0].op_id.clone();
+    assert_pending_matches(&env.pending_path(), &initial_records);
+
+    // 2. 設置交錯順序閘門與 custom docker stub
+    let gate_a = env.host_root.join("gate_a");
+    let gate_b = env.host_root.join("gate_b");
+    let custom_docker = format!(
+        r#"#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${{DOCKER_LOG:?}}"
+sub="${{1:-}}"
+shift || true
+case "$sub" in
+  inspect)
+    printf '%s\n' "true"
+    exit 0
+    ;;
+  exec)
+    cmd="$*"
+    if [[ "$cmd" == *"ops receipt"* ]]; then
+      if [[ "$cmd" == *"{op_a}"* ]]; then
+        touch "{gate_a}"
+        for _ in {{1..300}}; do
+          if [[ -f "{gate_b}" ]]; then break; fi
+          sleep 0.01
+        done
+        sleep 0.05
+        exit 100
+      else
+        touch "{gate_b}"
+        exit 1
+      fi
+    fi
+    exit 100
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+"#,
+        gate_a = gate_a.display(),
+        gate_b = gate_b.display(),
+    );
+    fs::write(env.bin_dir.join("docker"), &custom_docker).expect("write custom docker stub");
+    fs::set_permissions(
+        env.bin_dir.join("docker"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .expect("chmod custom docker stub");
+
+    // 3. 啟動程序 A：執行 exec status，觸發 replay_pending 補簽 OP_A
+    let env_a = std::sync::Arc::clone(&env);
+    let handle_a = std::thread::spawn(move || env_a.run_ctl(&["exec", "status"], None));
+
+    // 4. 等待程序 A 進入 docker exec 補簽中（持有 pending 穩定鎖）
+    let start = std::time::Instant::now();
+    while !gate_a.exists() {
+        if start.elapsed() > std::time::Duration::from_secs(10) {
+            panic!("等待程序 A 進入補簽超時");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    // 5. 啟動程序 B：執行變更型命令，簽收失敗並追加 OP_B 至 ops.pending
+    let env_b = std::sync::Arc::clone(&env);
+    let handle_b = std::thread::spawn(move || {
+        env_b.run_ctl(
+            &[
+                "advance-target",
+                "--branch",
+                "m5-inject",
+                "--commit",
+                "2222222222222222222222222222222222222222",
+            ],
+            None,
+        )
+    });
+
+    // 6. 等待兩程序結束
+    let (code_a, stdout_a, stderr_a) = handle_a.join().expect("join thread a");
+    let (code_b, stdout_b, stderr_b) = handle_b.join().expect("join thread b");
+    assert_eq!(code_a, 0, "程序 A 補簽與 exec 應成功：{stdout_a}{stderr_a}");
+    let combined_b = format!("{stdout_b}{stderr_b}");
+    assert!(
+        combined_b.contains("未知子命令"),
+        "程序 B 應正確處理簽收失敗並完成命令：code={code_b} {combined_b}"
+    );
+
+    // 7. 驗證 OP_B 未被程序 A 移除，成功保留於 ops.pending
+    let all_records = env.read_ops_records();
+    assert_eq!(all_records.len(), 2, "必須有 OP_A 與 OP_B 兩筆紀錄");
+    let op_b = &all_records[1];
+    let pending = read_pending(&env.pending_path());
+    assert_eq!(
+        pending,
+        vec![(op_b.op_id.clone(), op_b.hash.clone())],
+        "程序 B 追加的 OP_B 不得被程序 A 的刪除／替換遺失，實際 pending: {pending:?}"
+    );
+    assert_pending_mode_0600(&env.pending_path());
+
+    // 8. 恢復標準 docker stub，再次執行 exec status 補簽 OP_B
+    fs::write(env.bin_dir.join("docker"), DOCKER_STUB).expect("restore docker stub");
+    fs::set_permissions(
+        env.bin_dir.join("docker"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .expect("chmod docker stub");
+    env.set_docker_exec_rc("hold 100\n");
+    let (code_replay, stdout_replay, stderr_replay) = env.run_ctl(&["exec", "status"], None);
+    assert_eq!(
+        code_replay, 0,
+        "補簽 OP_B 應成功：{stdout_replay}{stderr_replay}"
+    );
+    assert!(
+        read_pending(&env.pending_path()).is_empty(),
+        "OP_B 補簽成功後 ops.pending 必須清空"
+    );
+}
+
+/// 測試兩個並行的 exec 同時呼叫 replay_pending 不得互撞、重複補簽或死鎖。
+#[test]
+fn m5_ops1_concurrent_dual_replay_pending_stub() {
+    let env = std::sync::Arc::new(TestEnv::new());
+
+    // 產生兩筆待簽紀錄
+    env.set_docker_exec_rc("hold 1\n");
+    for seq in [
+        "3333333333333333333333333333333333333333",
+        "4444444444444444444444444444444444444444",
+    ] {
+        env.run_ctl(
+            &["advance-target", "--branch", "m5-inject", "--commit", seq],
+            None,
+        );
+    }
+    let initial_records = env.read_ops_records();
+    assert_eq!(initial_records.len(), 2);
+    assert_pending_matches(&env.pending_path(), &initial_records);
+
+    // 容器恢復正常
+    env.set_docker_exec_rc("hold 100\n");
+
+    // 兩個執行緒同時呼叫 exec status
+    let env_1 = std::sync::Arc::clone(&env);
+    let h1 = std::thread::spawn(move || env_1.run_ctl(&["exec", "status"], None));
+    let env_2 = std::sync::Arc::clone(&env);
+    let h2 = std::thread::spawn(move || env_2.run_ctl(&["exec", "status"], None));
+
+    let (c1, o1, e1) = h1.join().expect("h1");
+    let (c2, o2, e2) = h2.join().expect("h2");
+    assert_eq!(c1, 0, "h1 成功：{o1}{e1}");
+    assert_eq!(c2, 0, "h2 成功：{o2}{e2}");
+
+    assert!(
+        read_pending(&env.pending_path()).is_empty(),
+        "並行補簽後 ops.pending 必須清空"
+    );
+}
+
 #[test]
 fn m5_aud1_trial_mutating_commands_not_misclassified_as_readonly() {
     let env = TestEnv::new();

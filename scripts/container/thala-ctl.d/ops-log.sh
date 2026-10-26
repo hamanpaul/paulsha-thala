@@ -75,13 +75,22 @@ thala_ctl_ops_pending_path() {
   printf '%s\n' "${THALA_HOST_ROOT}/audit/ops.pending"
 }
 
+thala_ctl_ops_pending_lock_path() {
+  printf '%s\n' "${THALA_HOST_ROOT}/audit/ops.pending.lock"
+}
+
 thala_ctl_ops_append_pending() {
-  local op_id="$1" head="$2" path dir
+  local op_id="$1" head="$2" path dir lock
   path="$(thala_ctl_ops_pending_path)"
   dir="$(dirname -- "$path")"
   mkdir -p -m 0700 -- "$dir"
-  printf '%s %s\n' "$op_id" "$head" >> "$path"
-  chmod 0600 -- "$path"
+  lock="$(thala_ctl_ops_pending_lock_path)"
+  (
+    flock -x 200
+    chmod 0600 -- "$lock" 2>/dev/null || true
+    printf '%s %s\n' "$op_id" "$head" >> "$path"
+    chmod 0600 -- "$path"
+  ) 200>>"$lock"
 }
 
 thala_ctl_ops_rewrite_pending() {
@@ -131,11 +140,8 @@ thala_ctl_ops_receipt_or_defer() {
   thala_ctl_ops_fail_if_refused "$status"
 }
 
-# 依序補簽。遇到失敗即停止，後面的列保留原順序、不再呼叫。
-# head 不符：寫回剩餘列後 FAILED 退出。docker 失敗：寫回剩餘列後讓原命令繼續。
-thala_ctl_ops_replay_pending() {
-  local path
-  path="$(thala_ctl_ops_pending_path)"
+_thala_ctl_ops_replay_pending_locked() {
+  local path="$1"
   [[ -f "$path" ]] || return 0
 
   local -a lines=()
@@ -144,6 +150,11 @@ thala_ctl_ops_replay_pending() {
     [[ -n "${line//[[:space:]]/}" ]] || continue
     lines+=("$line")
   done < "$path"
+
+  if [[ "${#lines[@]}" -eq 0 ]]; then
+    rm -f -- "$path"
+    return 0
+  fi
 
   local -a kept=()
   local halt=0 refuse=0 index=0 op_id="" head="" status=""
@@ -173,7 +184,35 @@ thala_ctl_ops_replay_pending() {
   else
     thala_ctl_ops_rewrite_pending "$path" "${kept[@]}"
   fi
+
   if [[ "$refuse" -eq 1 ]]; then
+    return 3
+  fi
+  return 0
+}
+
+# 依序補簽。遇到失敗即停止，後面的列保留原順序、不再呼叫。
+# head 不符：寫回剩餘列後 FAILED 退出。docker 失敗：寫回剩餘列後讓原命令繼續。
+# 使用 ops.pending.lock 穩定排他鎖保護讀取、補簽、替換全過程，避免並行追加遺失。
+thala_ctl_ops_replay_pending() {
+  local path lock dir
+  path="$(thala_ctl_ops_pending_path)"
+  lock="$(thala_ctl_ops_pending_lock_path)"
+  dir="$(dirname -- "$path")"
+  mkdir -p -m 0700 -- "$dir"
+
+  local lock_fd
+  exec {lock_fd}>>"$lock"
+  chmod 0600 -- "$lock" 2>/dev/null || true
+  flock -x "$lock_fd"
+
+  local rc=0
+  _thala_ctl_ops_replay_pending_locked "$path" || rc=$?
+
+  flock -u "$lock_fd" 2>/dev/null || true
+  exec {lock_fd}>&-
+
+  if [[ "$rc" -eq 3 ]]; then
     thala_ctl_failed "ops receipt 簽收被拒（head 不符）"
   fi
 }

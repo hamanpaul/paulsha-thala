@@ -22,8 +22,9 @@ use thala_domain::capability::{
     CapabilityEvidenceKind, CapabilityTierKind, CapabilityTierSetRecord, ModelCapabilityRecord,
 };
 use thala_domain::digest::Digest;
-use thala_domain::ids::{BuildId, CommitId, NonEmptyString, TreeId, WorkDiffId};
+use thala_domain::ids::{BuildId, CommitId, JobId, NonEmptyString, TreeId, WorkDiffId};
 use thala_domain::intervention::counted_intervention_kinds;
+use thala_domain::job::JobRef;
 use thala_domain::measurement::{
     freeze_digest, wall_time_secs, ArmKind, CohortItemKey, ControlSampleRecord, LaneKind,
     MeasurementFreezeRecord, OwnerSignoffRecord, PriceTableRecord, RegisteredIssueRecord,
@@ -2475,21 +2476,55 @@ fn trial_job(
             |row| row.get(0),
         )
         .expect("active 凍結的安裝序號");
+    let stage_digest = Digest::of("stage");
+    let skill_digest = Digest::of("skills");
+    let input = thala_domain::job::InputManifest {
+        skill_list_digest: skill_digest,
+        required_skill_digests: BTreeSet::new(),
+        seed_inputs: BTreeMap::new(),
+        candidate_input: None,
+        ship_candidate_input: None,
+        memory_bundle: None,
+        expected_build: None,
+    };
+    let input_json = serde_json::to_string(&input).expect("input manifest json");
+    let input_digest = input.digest().to_string();
+    let (runtime_id, pid, start, group, nonce) = if state == "launched" {
+        (
+            Some("rt-trial"),
+            Some(1_000_i64),
+            Some(1_i64),
+            Some(1_000_i64),
+            Some("nonce-trial"),
+        )
+    } else {
+        (None, None, None, None, None)
+    };
     conn.execute(
         "INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness, agent_model, shell,
                           stage_contract_digest, input_manifest_digest, input_manifest_json,
                           skill_list_digest, reservation_id, generation, state, is_current,
-                          terminal_collected, created_seq)
-         VALUES (?1, 1, ?2, ?3, 'builder', ?4, ?5, 'bash', 'd-stage', 'd-manifest', '{}',
-                 'd-skills', ?6, 0, ?7, 1, 0, ?8)",
+                          terminal_collected, runtime_instance_id, pid, process_start_time,
+                          process_group_id, nonce, created_seq)
+         VALUES (?1, 1, ?2, ?3, 'builder', ?4, ?5, 'bash', ?6, ?7, ?8,
+                 ?9, ?10, 0, ?11, 1, 0, ?12, ?13, ?14, ?15, ?16, ?17)",
         params![
             name,
             claim.as_ref(),
             format!("stage-{name}"),
             harness,
             model,
+            stage_digest.to_string(),
+            input_digest,
+            input_json,
+            skill_digest.to_string(),
             format!("res-{name}"),
             state,
+            runtime_id,
+            pid,
+            start,
+            group,
+            nonce,
             installed_seq + 1
         ],
     )
@@ -2527,14 +2562,44 @@ fn intake_closed(conn: &Connection) -> bool {
 #[test]
 fn m5_env2_suspended_closes_intake_and_launch_in_flight_finish() {
     let (conn, freeze, claim) = envelope_site();
-    // 試跑自身用量 100%（10,000 kilo tokens＝1,000 萬 token）；一個已派出、仍在跑的 job。
+    // 試跑自身用量 100%（10,000 kilo tokens＝1,000 萬 token）；另有一筆已派出、仍在跑的 job。
+    trial_job(
+        &conn,
+        &claim,
+        "job-exhausted",
+        ("pi", "gemini-4-argon", Some("vertex")),
+        10_000_000,
+        "terminal",
+    );
     trial_job(
         &conn,
         &claim,
         "job-running",
-        ("pi", "gemini-4-argon", Some("vertex")),
-        10_000_000,
+        ("claude", "claude-haiku-5-5", None),
+        0,
         "launched",
+    );
+    thala_store::write::insert_ledger_entry(
+        &conn,
+        &thala_domain::budget::LedgerEntry {
+            id: thala_domain::ids::LedgerEntryId::from("entry-job-running-reserve"),
+            budget: thala_domain::ids::BudgetId::from("budget-cov-1"),
+            reservation: thala_domain::ids::ReservationId::from("res-job-running"),
+            kind: thala_domain::budget::LedgerKind::Reserve,
+            amount: thala_domain::budget::Units(1),
+            job: None,
+            settlement_key: None,
+            seq: thala_domain::ids::Seq(10),
+        },
+    )
+    .expect("reserve for job-running");
+    trial_job(
+        &conn,
+        &claim,
+        "job-next-ready",
+        ("pi", "gemini-4-argon", Some("vertex")),
+        0,
+        "ready",
     );
 
     let views = envelope_observe_tick(&conn, 20_000, &[], 0, &[]).expect("tick");
@@ -2588,6 +2653,73 @@ fn m5_env2_suspended_closes_intake_and_launch_in_flight_finish() {
         )
         .expect("job 狀態");
     assert_eq!(state, "launched");
+
+    // 派工阻擋（審查 #2、I-ENV、§9.6(4)）：暫停中 launch_allowed 應為 false；既有 claim 的下一個 ready job 被拒。
+    let gates = thala_store::facts::load_dispatch_gates(&conn).expect("讀 dispatch gate");
+    assert!(
+        !thala_domain::release::launch_allowed(&gates),
+        "暫停期間派工閘門應阻擋 launch"
+    );
+    let next_job = JobRef {
+        job: JobId::from("job-next-ready"),
+        attempt: 1,
+    };
+    let launched = thala_store::write::begin_launch(
+        &conn,
+        &next_job,
+        thala_domain::job::JobIsolation::UidSeparated,
+    )
+    .expect("begin_launch");
+    assert!(!launched, "暫停期間既有 claim 的下一個 job launch 應被拒");
+
+    // 已啟動的 job 可透過正式 store harvest 流程完成並轉為 terminal。
+    let running_job = thala_store::facts::load_jobs(&conn, &claim)
+        .expect("load_jobs")
+        .into_iter()
+        .find(|job| job.r#ref.job == JobId::from("job-running"))
+        .expect("job-running 應存在");
+    let harvest = thala_store::write::HarvestRecord {
+        job: running_job.r#ref.clone(),
+        result: thala_domain::job::JobResult {
+            binding: thala_domain::job::JobResultBinding {
+                job: running_job.r#ref.clone(),
+                stage_contract_digest: running_job.stage_contract_digest,
+                input_manifest_digest: running_job.input.digest(),
+                runtime_instance_id: "rt-trial".to_owned(),
+                resolved_agent_model: running_job.agent_model.clone(),
+                actual_build: None,
+            },
+            outcome: thala_domain::job::JobOutcome::Completed {
+                payload: serde_json::json!({"ok": true}),
+            },
+            used_skills: Vec::new(),
+            result_seq: thala_domain::ids::Seq(1),
+            terminal_exit: Some(0),
+        },
+        isolation: thala_domain::job::JobIsolation::UidSeparated,
+        candidate: None,
+        evidence: None,
+        settle: None,
+        release: None,
+        quota: None,
+        quality: None,
+    };
+    let harvest_outcome =
+        thala_store::write::harvest_job_result(&conn, &harvest, 20_500).expect("harvest in-flight");
+    assert_eq!(
+        harvest_outcome,
+        thala_store::write::HarvestOutcome::Collected(thala_domain::job::ResultAcceptance::Applied),
+        "已在跑的 job 應可順利 harvest 完成：{harvest_outcome:?}"
+    );
+    let finished_job = thala_store::facts::load_jobs(&conn, &claim)
+        .expect("load_jobs")
+        .into_iter()
+        .find(|job| job.r#ref == running_job.r#ref)
+        .expect("job-running");
+    assert_eq!(
+        finished_job.state,
+        thala_domain::job::JobState::Terminal { collected: true }
+    );
 }
 
 #[test]
@@ -2813,6 +2945,11 @@ fn m5_env3_resume_requires_note_and_cannot_relax_envelope() {
     {
         let conn = site_connection(&site);
         assert!(intake_closed(&conn), "手動 suspend 應關閉 intake");
+        let gates = thala_store::facts::load_dispatch_gates(&conn).expect("gates");
+        assert!(
+            !thala_domain::release::launch_allowed(&gates),
+            "手動 suspend 應阻擋派工"
+        );
         let rows = suspension_rows(&conn);
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!(rows[0].1, "manual");
@@ -2872,6 +3009,11 @@ fn m5_env3_resume_requires_note_and_cannot_relax_envelope() {
         assert_eq!(freeze.envelope.per_harness[0].limit, limit);
         let conn = site_connection(&site);
         assert!(!intake_closed(&conn));
+        let gates = thala_store::facts::load_dispatch_gates(&conn).expect("gates");
+        assert!(
+            thala_domain::release::launch_allowed(&gates),
+            "恢復後派工應重開"
+        );
         let rows = suspension_rows(&conn);
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!(rows[0].2.as_deref(), Some("so-manual"));
@@ -2922,6 +3064,11 @@ fn m5_env3_resume_requires_note_and_cannot_relax_envelope() {
         assert_eq!(freeze.envelope.per_harness[0].limit, limit);
         let conn = site_connection(&site);
         assert!(intake_closed(&conn), "越線後 resume 不得讓 intake 維持開放");
+        let gates = thala_store::facts::load_dispatch_gates(&conn).expect("gates");
+        assert!(
+            !thala_domain::release::launch_allowed(&gates),
+            "越線後派工仍須被阻擋"
+        );
         let open: Vec<_> = suspension_rows(&conn)
             .into_iter()
             .filter(|row| row.3.is_none())

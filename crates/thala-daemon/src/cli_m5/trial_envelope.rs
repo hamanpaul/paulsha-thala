@@ -3,12 +3,12 @@
 //! 每個 tick（daemon 或 CLI 呼叫）依序做：
 //! 1. 以凍結後試跑 job 的 `job_usage` 累計算每個 `per_harness` 列的**試跑自身**占比（§9.6 r2）；
 //!    帳號層級耗盡訊號只作硬停止，不併入占比。對照臂（`DirectSubagent`）併入**同一列**，不另開包絡。
-//! 2. 任一列 `Suspended` 時：先關閉 intake（`IntakeClosed` 閘門），再於尚無未結束 span 時開
-//!    `suspension_spans`（試跑自身 ≥100% → `envelope_trial_usage`；未達但帳號耗盡 → `external_exhaustion`）。
-//!    已在跑的 job 不取消（不寫 `job_cancel_requests`）。手動暫停同樣關 intake，cause 為 `manual`（不扣 wall time）。
+//! 2. 任一列 `Suspended` 時：關閉 intake 與派工（`IntakeClosed` 與 `Drain` 閘門，I-ENV、§9.6(4)），
+//!    再於尚無未結束 span 時開 `suspension_spans`（試跑自身 ≥100% → `envelope_trial_usage`；未達但帳號耗盡 → `external_exhaustion`）。
+//!    已在跑的 job 不取消（不寫 `job_cancel_requests`）。手動暫停同樣關 intake 與派工，cause 為 `manual`（不扣 wall time）。
 //! 3. 觀測列每 300 秒寫一次（F-ENV5：一小時約 12 列），不是每 tick 一列。
 //!
-//! `resume` 不接受任何修改凍結的參數；結束 span 並重開 intake 後立刻再 tick，仍越線就重新關閉。
+//! `resume` 不接受任何修改凍結的參數；結束 span 並重開 intake 與派工後立刻再 tick，仍越線就重新關閉。
 //! 錯誤回 `StoreError`（tick）或 `CliError`（命令）；退出碼對應由 CLI 決定。
 
 use std::path::Path;
@@ -34,7 +34,7 @@ use crate::config::DaemonConfig;
 /// 觀測列的最短間隔（秒）：§9.6 第 4 點「每 5 分鐘」。
 pub const OBSERVATION_INTERVAL_SECS: u64 = 300;
 
-/// `IntakeClosed` 閘門與暫停時段的來源標記。
+/// 暫停閘門（`IntakeClosed`／`Drain`）與暫停時段的來源標記。
 const GATE_ORIGIN: &str = "trial_envelope";
 
 /// 一列包絡的試跑臂、對照臂與判定。`trial_over` 只看用量（不含帳號耗盡硬停止）。
@@ -251,10 +251,18 @@ pub(crate) fn suspend(config: &DaemonConfig, reason: &str) -> Result<String, Cli
     if spans.iter().any(|(_, _, _, ended)| ended.is_none()) {
         return Err(refuse("REFUSED：已有未結束的暫停"));
     }
-    // 先關 intake：後續開 span 失敗時仍不收新工作。
+    // 先關 intake 與派工：後續開 span 失敗時仍不收新工作、不派新 job（I-ENV、§9.6(4)）。
     thala_store::write::set_dispatch_gate_checked(
         &connection,
         DispatchGateReason::IntakeClosed,
+        GATE_ORIGIN,
+        reason,
+        true,
+    )
+    .map_err(map_store)?;
+    thala_store::write::set_dispatch_gate_checked(
+        &connection,
+        DispatchGateReason::Drain,
         GATE_ORIGIN,
         reason,
         true,
@@ -299,6 +307,13 @@ pub(crate) fn resume(
     let span_id = open[0].0.clone();
     thala_store::write::end_suspension(&connection, &span_id, note, signoff, now)
         .map_err(map_store)?;
+    thala_store::write::close_dispatch_gate_origin(
+        &connection,
+        DispatchGateReason::Drain,
+        GATE_ORIGIN,
+        true,
+    )
+    .map_err(map_store)?;
     thala_store::write::set_dispatch_gate_checked(
         &connection,
         DispatchGateReason::IntakeClosed,
@@ -389,8 +404,10 @@ fn observe(
     } else {
         None
     };
+    let spans = thala_store::facts::load_suspension_spans(conn, &freeze.freeze_digest)?;
+    let has_open_span = spans.iter().any(|(_, _, _, ended)| ended.is_none());
     if let Some((cause, reason)) = decision {
-        // 暫停中 intake 必須關閉（I-ENV）；閘門設定為冪等，每個越線 tick 都確認。
+        // 暫停中 intake 必須關閉且派工阻擋（I-ENV、§9.6(4)）；閘門設定為冪等，每個越線 tick 都確認。
         thala_store::write::set_dispatch_gate_checked(
             conn,
             DispatchGateReason::IntakeClosed,
@@ -398,10 +415,32 @@ fn observe(
             reason,
             true,
         )?;
-        let spans = thala_store::facts::load_suspension_spans(conn, &freeze.freeze_digest)?;
-        if spans.iter().all(|(_, _, _, ended)| ended.is_some()) {
+        thala_store::write::set_dispatch_gate_checked(
+            conn,
+            DispatchGateReason::Drain,
+            GATE_ORIGIN,
+            reason,
+            true,
+        )?;
+        if !has_open_span {
             thala_store::write::start_suspension(conn, cause, reason, now_unix)?;
         }
+    } else if has_open_span {
+        // 尚有未結束的暫停時段（如手動暫停或外部耗盡尚未 resume），持續維持 intake 關閉與派工阻擋。
+        thala_store::write::set_dispatch_gate_checked(
+            conn,
+            DispatchGateReason::IntakeClosed,
+            GATE_ORIGIN,
+            "試跑暫停中",
+            true,
+        )?;
+        thala_store::write::set_dispatch_gate_checked(
+            conn,
+            DispatchGateReason::Drain,
+            GATE_ORIGIN,
+            "試跑暫停中",
+            true,
+        )?;
     }
 
     let last = thala_store::facts::load_envelope_observations(conn)?

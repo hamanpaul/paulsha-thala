@@ -1,5 +1,6 @@
 # paulsha-thala M5 實作規格（v0.3.10 計畫 · M5 Bootstrap MVP Qualification / Same-repo Parallelism）— r6 修訂稿
 
+> **r7（2026-10-26）**：owner 裁決 m5-owner-33～63 寫入（§14.3e）；受影響各列以「r7」標註。
 > **版本**：M5 規格 v0.6（r6：r5 確認審查 N1～N9 修訂——兩支新 binary（`thala-judgment-proxy`、`thala-isolation-probe`）的 Dockerfile 授權、follow-up issue 讀回在 forge 路徑上的載體（`ForgeFetchRecord.issue: Option<ForgeIssueRecord>`）與 store 入口、issue 讀回改為無條件請求（刪除 304 路徑）、代理只連已驗證的 sockaddr、listener 自檢與 `PeerUnresolved` 規則、fixture 歸屬去除前向依賴、Q-F4 進 T1 前置與 J13，處置見 §0.12；r5：r4 對抗審查 27 項 finding 與 owner 裁決 m5-owner-20～26 修訂——子 claim 預算改為 `budget.rs` 新增的 hold 類 reservation（子樹全部結算後才退回）、JEV 外連改為容器內 CONNECT 代理強制、外送資料改為型別化白名單＋送前掃描、follow-up issue 讀回改由 forge worker 代取並加標記／作者／新鮮度檢查，處置見 §0.11；r4：owner 裁決 m5-owner-6～m5-owner-19 全部寫入，r3 §14 的 18 題「阻擋開工」全數裁決；其中與 r3 建議不同的 m5-owner-8、m5-owner-13、m5-owner-14（含 m5-owner-16 的抽換要求）重新設計，見 §0.10；r3：r2 經確認審查 5 項 finding 與 owner 新裁決 m5-owner-5 修訂；r2＝綜合稿 v0.1 經 r1 對抗審查 25 項 finding 修訂；未經 owner 凍結）。**日期**：2026-10-22（r6、r5、r4、r3 同日；r2：2026-10-21）。**來源計畫**：`docs/refactor-plan-v0.3.10.txt`（M5 列 L2183～L2230；§18.1 L2321～L2337；§12A.1 L1209～L1223；§17F L1675～L1733；§19A L2423～L2467；另引 L1297～L1313、L1499～L1501、L1932～L1938、L2683～L2729、L2854～L2858）。
 > **產出流程**：範圍筆記 `$HOME/.claude/jobs/c6c6504f/tmp/m5/m5-scope.md`（由 sweep-plan／sweep-deferrals／sweep-code／sweep-env 合成）→ 兩份獨立草稿：**A＝契約優先**（`draft-A.md`，2042 行；先定型別、schema、不變式，再推行為）、**B＝營運與風險優先**（`draft-B.md`，1862 行；先定試跑流程、稽核、額度與止血，再推機制；B §0.6 列 15 條與 A 的差異）→ 綜合稿 v0.1（`m5-spec-synth.md`）→ r1 對抗審查（Claude Sonnet；`review-r1-findings.md` 25 項，編排者處置 `review-r1-note.md`：技術 finding 全部採納，owner 層級 10 題寫成暫定預設 Q-E1～Q-E10）→ r2 修訂稿（`m5-spec-r2.md`，處置見 §0.8）→ r2 確認審查（Claude Sonnet；`review-r2-findings.md` 5 項 finding）與 owner 新裁決 m5-owner-5 → r3 修訂稿（`m5-spec-r3.md`，處置見 §0.9）→ owner 裁決 m5-owner-6～m5-owner-19（2026-10-22）→ r4 修訂稿（`m5-spec-r4.md`，處置見 §0.10）→ r4 對抗審查（Claude Sonnet；`review-r4-findings.md` 27 項 finding、6 個 owner 判斷項 O-1～O-6）→ owner 裁決 m5-owner-20～26（2026-10-22）→ r5 修訂稿（`m5-spec-r5.md`，處置見 §0.11）→ r5 確認審查（Claude Sonnet；`review-r5-findings.md` N1～N9）→ 本 r6 修訂稿（處置見 §0.12）。取捨依序：(1) 計畫原文與 owner 裁決（`owner-rulings.md`：m5-owner-1～26、3a）；(2) fail-closed 與可稽核（獨立於主 agent 自述的證據優先）；(3) 改動最小（能用旁表就不 ALTER 既有表、能 additive 就不動既有契約）；(4) 不確定的 CLI 旗標、設定鍵、環境變數一律走 B 的 spike，不憑記憶寫死。逐項裁決見 §0.6。
 > **檔案落點**：審定後為 `docs/m5-spec.md`；本稿只寫在工作流輸出路徑，未改 repo。
@@ -703,7 +704,7 @@ pub struct MeasurementFreezeRecord {
     pub issue_registry_digest: Digest,           // docs/m5-exit/issues.json（≥12 筆 RegisteredIssueRecord，含 50% 備援）
     pub taxonomy_revision: String,               // TAXONOMY_REVISION（§4.4）
     pub counted_kinds: Vec<InterventionKind>,    // 必須等於 counted_intervention_kinds()
-    pub min_cohort_items: u32,                   // 8（L2186、L2325）
+    pub min_cohort_items: u32,                   // 8（L2186、L2325）；r7（m5-owner-43）：試跑值 5
     pub wall_limit_secs: u64,                    // 172_800（48 小時，L2329）；r2：一律以 raw_wall_secs 判定 Timeout（Q-E2）
     pub wall_clock_policy: WallClockPolicyKind,  // ExcludeFinalApprovalWait（m5-owner-6；Q-A3 (b)）；只影響 adjusted_wall_secs
     pub suspension_clock: SuspensionClockKind,   // ExcludeSuspended（m5-owner-6 涵蓋 Q-D7）；只扣 cause=EnvelopeTrialUsage，只影響 adjusted
@@ -2214,6 +2215,8 @@ pub fn builder_keeps_reviewer_headroom(rule: ReviewerTierRuleKind, set: Option<&
 pub fn tier_coverage_gaps(rule: ReviewerTierRuleKind, set: &CapabilityTierSetRecord,
     builders: &[AgentModel], reviewers: &[AgentModel], independence: &IndependenceRequirement) -> Vec<AgentModel>;
 ```
+
+**r7 定案 tier 表（m5-owner-63；evidence_source＝`OwnerAssignment`，revision＝`m5-owner-63`，patchmud pilot 為輔證）**：`claude:claude-haiku-5-5`＝Tier1；`copilot:mai-code-1.1-flash`＝Tier1；`pi:gemini-4-argon`＝Tier2；`claude:claude-sonnet-5-5`＝Tier3（只當 reviewer）；codex 不在 M5 試跑（m5-owner-62）。下列暫定表作廢。
 
 **試跑起始 tier 表（暫定，待 owner 凍結；evidence_source＝`OwnerAssignment`，revision＝`m5-owner-tier-draft`；Q-D3）**：`claude:claude-haiku-5-5`＝Tier1；`pi:claude-haiku-5-5`＝Tier1；`pi:gemini-4-argon`＝Tier2；`claude:claude-sonnet-5-5`＝Tier2；`copilot:mai-code-1.1-flash`＝Tier3；`codex:gpt-6-luna`＝Tier3；`codex:gpt-6-astra`＝Tier4。數值只是讓 fixture 與 T0 能起跑的佔位，owner 必須在 T1 前以實際 evidence 取代。依此表，builder＝haiku 時 reviewer 可為 argon、sonnet 或 mai-code-1.1-flash；builder＝argon 時 reviewer 只能是 Tier3 以上（copilot 未啟用時即 blocked，依規則正確）。r2（finding 20）：owner-3 的試跑模型只有 haiku、argon、mai-code-1.1-flash 三個，sonnet 不在其中；在這三者下 copilot 是 argon 當 builder 時唯一合格的 reviewer——所以 T1 前凍結可用模型清單與 tier 表（`tier_set_revision`／`tier_set_digest` 入凍結），preflight 以 `tier_coverage_gaps` 機械檢查，並在 §10.2 寫明各路由的角色表與 copilot 單點故障的處置。
 
@@ -3835,7 +3838,7 @@ pub enum UnavailableReasonKind { OwnerDisabled, NotInstalled, LoginRequired, Oth
 3. **lane kind 約束**（S-01 疊加 A 的 workflow 綁定）：coverage lane 只收 workflow 不是 `SatisfyUntilDone` 的 claim；fault_injection lane 只收 issue 為 `inject/<INJ-nn>` 且等於 lane `scenario` 的 claim；凍結有效時**無 lane 的非 `SatisfyUntilDone` claim 一律拒收**（迫使覆蓋樣本顯式登記）；凍結有效時 `submit --smoke` 拒收（F-LNE6）。r2：target 白名單——cohort 與 coverage claim 只能指向 `trial_branch`，fault_injection claim 只能指向 `inject_branch`（domain `target_branch_allowed`＋SQL 觸發器雙層，F-TGT1、F-TGT2）。
 4. lane 全部列入報表（含開啟理由與其下 claim 數）；lane 內 claim 數超過 `lane_caps`（暫定 coverage 6、fault_injection 14）→ `lane open`／提交 `REFUSED`，避免以 lane 稀釋分母（F-LNE4）。
 5. **work item 併合**（R2）：同 `CohortItemKey` 的 claim 併成一列，介入累加，outcome 取最後一張的終態；r2（finding 9）：另記 `first_claim_outcome`（第一張的結果，重開不得覆蓋）與 `reopen_count`，merge success 同報首次與最終；reject、timeout、blocked 後逾時、break-glass 全進分母；撤回（`thala cancel`）記 `Withdrawn`，原因沿用必填 `--reason`（N-10），仍在分母；r2：cohort claim 撤回需 owner 簽註（`Withdrawal`，以 `subject_ref`＝claim id 對應），缺者阻擋定稿，`Withdrawn` 在 X7 一律當失敗。
-6. **出關門檻**：非 `Open` 的 work item ≥ `min_cohort_items`（8）；出報表時 `Open`＝0 才可 `--finalize`（R1：到 done／reject 才可出關）。
+6. **出關門檻**：非 `Open` 的 work item ≥ `min_cohort_items`（8；r7 m5-owner-43：試跑值 5，cohort 只用 6 個 issue）；出報表時 `Open`＝0 才可 `--finalize`（R1：到 done／reject 才可出關）。
 7. **子 claim**（r4，m5-owner-13）：Core 建立的子 claim 繼承父的 issue_ref、target 與 lane，授權綁同一凍結 digest，`cohort_membership` 因而與根 claim 相同；work item 併合以 `parent_claim_id` 區分：根 claim 進 `claims`（決定 outcome、`first_claim_outcome`、`reopen_count`），子 claim 進 `child_claims`（只累加介入與成本）；**子 claim 不另成 work item、不進分母**；`lane_caps` 只計根 claim；子 claim 不經 `validate_submit_m5`（不受登記清單順序約束），由 §11.2 的 spawn 規則與觸發器約束（F-CHD11）。
 
 ### 5.5 結果判定（契約：`CohortOutcomeKind`）
@@ -3982,12 +3985,13 @@ pub enum UnavailableReasonKind { OwnerDisabled, NotInstalled, LoginRequired, Oth
 
 ### 7.4 對照組與 pair-run（S10；Q-A5、Q-A6 (a)；Q-B9 (a)；S-11；r2：finding 11）
 
+0. **r7（m5-owner-42）修訂**：配對改為「相鄰 issue 依大小配對」——對照臂做另一個規模相近的 issue，不重做同一題；結論只需呈現速度／完成度／品質／成本的差異方向，不要求統計顯著。下列第 1 點「同一 issue」作廢，其餘（一次性容器、相同 gate、用量取自事件檔、共用包絡）照舊。
 1. **配對**：同一 issue 兩臂各做一次；Thala 臂的結果才 merge 到 `m5-trial`。r2：對照臂在一次性容器內走與 Thala 臂**相同的整合 gate**，並在 scratch clone 以相同 merge strategy 本機 merge（`scratch_merged`，不推送、不進受管 repo），再由同一獨立 reviewer 模型複驗（比照 L2437）；X7 的 merge 成功率以 Thala 臂 `merged_first_claim` 對對照臂 `scratch_merged`，口徑對稱。
 2. **執行環境**：`thala-ctl m5 pair-run --issue N` 起一次性容器（同 RC 映像、同 harness 版本，排除版本漂移），從凍結的 `base_commit` clone，以與 Thala builder 同 tier 的模型當 subagent；與 Thala 臂同時段交錯，記 `/proc/loadavg`。對照臂不經 Thala、不入 SQLite、不吃 Thala 的 UID 租約。
 3. **資料**（r2）：token 用量由 pair-run 從 harness 事件檔（claude 的 stream-json、pi／copilot 的使用量輸出；位置與格式依 SP2／SP3）解析，原始檔存 `docs/m5-exit/control-group/raw/<pair>.<arm>.jsonl`、其 sha256 寫 `raw_usage_digest`，**不收 subagent 自述**；解析不到者 `usage_source=Unobservable`，與 Thala 臂同樣以預留上限計價（`estimated_jobs`）。資料檔 `docs/m5-exit/control-group/<pair>.json`（`ControlSampleRecord`；schema `docs/m5-control-group.schema.json`，revision `m5-control-1` 寫入凍結），以同一 `normalized_cost` 與價格表計價。
 4. **分層**（r2）：`size_bucket` 由凍結的 `size_rule_revision`（`m5-size-1`：Thala 臂最終 merge 的變更行數 ≤50／≤300／>300 × 變更檔數 ≤3／>3）機械產生；只作分層呈現，不改同 issue 配對。
 5. **額度**：兩臂共用包絡；pair-run 啟動前剩餘額度不足兩臂估計值 → `REFUSED`（不得只跑一臂造成偏誤；F-BM6）。
-6. 品質評分分項報告、不合成總分；回歸以 merge 後 `regression_window_secs`（7 天）內既有測試失敗或後續 claim 揭露為準。配對數 <8 → X7「實作完成、缺實證」。
+6. 品質評分分項報告、不合成總分；~~回歸以 merge 後 `regression_window_secs`（7 天）內既有測試失敗或後續 claim 揭露為準。~~ r7（m5-owner-44）：取消回歸觀察期，`regression_window_secs`＝0；出報表時已揭露的回歸（既有測試失敗或後續 claim 指出）照列，不等待觀察期。配對數 <5（r7 m5-owner-43；原 8）→ X7「實作完成、缺實證」。
 
 ### 7.5 X3 稽核（Q-A13 (a)；偵測級證據已裁決 m5-owner-10）
 
@@ -4130,6 +4134,7 @@ C7 證據可由注入 claim 觸發（fault_injection lane、target＝`m5-inject`
 1. **分類**：沿用 `FailureClass::RateLimited`（`job.rs:463` 的 `FailureClass`）與既有 retry-after 解析；harvest 偵測到 429 時寫 `provider_throttle_events`。**不算 job 失敗、不算介入**（Core 自動退避），但報表單列次數與累計延遲（F-THR1）。
 2. **per-provider 上限**：`ConcurrencyLimitRecord.per_provider`（暫定 google_vertex 2、anthropic 3）；同 provider 同時在跑的 job 達上限 → `next_step` 資源段視為暫不可用（走既有 fallback，產生 `FallbackTrace`；F-LIM6）。
 3. **冷卻**：同 provider 連續 `max_consecutive_429`（6）次 → `Cooling`（`cooldown_secs` 300）；冷卻累計超過 `throttle_suspend_secs`（7200）→ `SuspendThresholdReached` → 觸發 §9.6 暫停，`cause=provider_throttle`（r2：不扣時間）（F-THR3、F-THR4）。
+4a. **r7（m5-owner-48）TPM／RPM**：per_provider 上限以各 provider 的 RPM／TPM 配額換算（不得超過「配額 ÷ 單 job 峰值速率」），配額值寫進凍結；m5-owner-61：owner 不知配額 → T0 彩排以起始值（google_vertex 2、anthropic 3）跑，逐 provider 記錄 429 次數與 retry-after，若 T0 出現 429 則該 provider 上限降 1 再驗，直到 T0 無持續 429；結果（上限值與觀測依據）寫進凍結，隨 T1 前批次簽核；429 冷卻只影響該 provider，選模時避開冷卻中的 provider 改用其他合格模型，比照 m5-owner-39 不停擺——第 3 點「冷卻累計超過 throttle_suspend_secs → 暫停整個試跑」改為只在所有 builder 候選 provider 同時冷卻時才暫停。
 4. GitHub secondary rate limit 同樣以 `ProviderKind::Github` 記錄並遵守 retry-after（F-THR5；§11.1）。
 
 ### 9.8 試跑日常監看（RK-11、RK-12；J16）
@@ -4160,7 +4165,7 @@ C7 證據可由注入 claim 觸發（fault_injection lane、target＝`m5-inject`
    | `NoCopilot`（僅 owner 豁免，Q-D13） | claude haiku、pi haiku（Tier1） | pi gemini-4-argon（Tier2） | argon **只當 reviewer**；owner-3 的「argon 跑 builder」在此路由下不成立，需 owner 豁免時一併確認 |
 
    preflight `TierCoverage`（§1.7 第 15 項）以 `tier_coverage_gaps` 檢查每個 builder 候選都至少有一個 tier 嚴格更高、獨立性允許的 reviewer（例：pi haiku builder＋pi argon reviewer 在 `DifferentHarness` 下不合格，須有 claude 或 copilot 端的 reviewer），有缺口 → `FAIL`（F-PRE6）。實機讀回每個 reviewer job 的 verdict＝`Satisfied` 或明確 blocked（F-TIER9）。改 `next_step.rs` 選模段屬 M1 變更，列 §13.5（Q-D2）。
-6. **copilot 單點故障**（r2，finding 20）：`Full` 路由試跑中 copilot 不可用（停用、額度耗盡、429 冷卻）時：(a) builder 選擇照 `builder_keeps_reviewer_headroom` 自動避開 argon（改選 haiku），不是全部 claim blocked；(b) 已由 argon 建好、等待 Tier3 reviewer 的 claim 進 `NoEligibleAgentModel` blocked，wall time（raw）照走、不算介入、不得換路由；(c) copilot 連續不可用超過 `throttle_suspend_secs`（7200）→ 試跑以 `cause=external_exhaustion` 暫停（不扣時間）並交 owner 決定等待或作廢；(d) 報表單列 copilot 不可用時段與受影響 claim（F-TIER10）。
+6. **copilot 單點故障**（r7，m5-owner-39 修訂：不因 copilot 不可用而停擺；(b) 改由其他 tier 合格 reviewer（含 sonnet）接手，仍無合格者才 blocked；取消 (c) 的整體暫停，下列原文 (c) 作廢）（r2，finding 20）：`Full` 路由試跑中 copilot 不可用（停用、額度耗盡、429 冷卻）時：(a) builder 選擇照 `builder_keeps_reviewer_headroom` 自動避開 argon（改選 haiku），不是全部 claim blocked；(b) 已由 argon 建好、等待 Tier3 reviewer 的 claim 進 `NoEligibleAgentModel` blocked，wall time（raw）照走、不算介入、不得換路由；(c) copilot 連續不可用超過 `throttle_suspend_secs`（7200）→ 試跑以 `cause=external_exhaustion` 暫停（不扣時間）並交 owner 決定等待或作廢；(d) 報表單列 copilot 不可用時段與受影響 claim（F-TIER10）。
 
 ### 10.3 JEV shadow（r4：m5-owner-14 daemon 內建 client、m5-owner-16 經可抽換的 judgment provider；N3；契約：`ShadowInputRecord`、`ShadowResultRecord`、`ShadowAuditView`、`JudgmentProviderCallRecord`；I-SH1～I-SH4、I-JP1～I-JP7；S-27、S-28）
 
@@ -4211,7 +4216,7 @@ C7 證據可由注入 claim 觸發（fault_injection lane、target＝`m5-inject`
 
 ### 11.1 GitHub conditional refresh 與 provider API budget（S8；D-22、D-23；m5-owner-2；Q-A17 剩餘暫定 (a)）
 
-1. **token**：owner 建 fine-grained PAT，只授權 `hamanpaul/paulsha-thala`、唯讀（contents:read、metadata:read；forge 需要時加 pull requests:read；r6（N2）：follow-up issue 讀回另需 issues:read（私有 repo 必要），J13 第 18 項確認）；以 `thala-ctl sync-creds --harness github` 單檔交付給 forge UID（`ForgeAccessRecord.token_file`，`config.rs:86`；`github.rs:772 read_token`：相對憑證來源目錄、不跟 symlink、拒空檔）。不從 gh 登入匯出（權限過大）。job 永遠拿不到（F-GHR1）。
+1. **token**（r7，m5-owner-33 修訂：改用 owner 既有 gh 登入的 token，以 `thala-ctl sync-creds --harness github` 單檔交付給 forge UID，下列「fine-grained PAT」「不從 gh 登入匯出」作廢；forge 只發 GET、job 永遠拿不到不變）：~~owner 建 fine-grained PAT，只授權 `hamanpaul/paulsha-thala`、唯讀（contents:read、metadata:read；forge 需要時加 pull requests:read；r6（N2）：follow-up issue 讀回另需 issues:read（私有 repo 必要），J13 第 18 項確認）；以 `thala-ctl sync-creds --harness github` 單檔交付給 forge UID（`ForgeAccessRecord.token_file`，`config.rs:86`；`github.rs:772 read_token`：相對憑證來源目錄、不跟 symlink、拒空檔）。不從 gh 登入匯出（權限過大）。~~ job 永遠拿不到（F-GHR1）。
 2. **不寫**：forge 只發 GET 類請求（`github.rs:314 tick` 以下）；lint 斷言 forge 模組不組出 `POST`／`PATCH`／`PUT`／`DELETE`、不呼叫 `gh pr create`／`git push`（F-GHR2）。
 3. **SP4＋實測（WP15，T1 前完成）**：(a) 首次 200＋ETag、第二次 304 重用 snapshot（F-GHR4；只適用 `pr:`／`provider:github` key，r6：issue key 不做條件請求，第 5 點）；(b) 把 `hourly_request_limit` 調到極小，確認 budget 耗盡只讓相依 step waiting、其他 claim 照常（F-GHR5，比照 L2467）；(c) 監看期間對 `thala status`／monitor 連續查詢 100 次，forge 請求計數不變（F-GHR6）；先以 ≤20 次／小時小量驗證再進 cohort。304 是否計入 rate limit、secondary limit 的等待建議回寫 §16（D-23）。證據存 `docs/m5-exit/github/`。
 4. **PR snapshot**：O-05 下無 production 消費者（`facts.rs:2269 snapshot_belongs_to_claim`）；S8 只驗 `provider:github` 健康與 issue／repo 層的 conditional refresh（C-5 之外的 Q-B14 斷言）。
@@ -4900,21 +4905,21 @@ m5-owner-18：授權本表**逐處列出**的既有檔變更；每處必須有�
 
 | 題 | 問題（摘要） | 選項 | 建議預設（本規格採用） | 阻擋程度 | 最晚裁決點 |
 |---|---|---|---|---|---|
-| Q-A2 | cohort 組成、分母、work item 併合、撤回 | (a) 只含 development，覆蓋樣本另列；(b) 時窗內全進分母；(c) 全進但分開報 | (a)，以 **lane** 實現（預設納入、排除先登記，S-01）；分母以 work item 計；reject＝未交付；撤回沿用 `--reason` | 阻擋開跑 | T1 |
+| Q-A2 | cohort 組成、分母、work item 併合、撤回 | (a) 只含 development，覆蓋樣本另列；(b) 時窗內全進分母；(c) 全進但分開報 | (a)，以 **lane** 實現（預設納入、排除先登記，S-01）；分母以 work item 計；reject＝未交付；撤回沿用 `--reason` | 已裁決 m5-owner-41 | T1 |
 | Q-A3★ | 48 小時時鐘的起訖與等待扣除 | (a) 不扣；(b) 扣 final approval 等待；(c) 扣所有等待 | **已裁決 m5-owner-6**：(b) 只進 adjusted 欄（與 Q-E2 合併），逾時以 raw 判定 | 已裁決 | — |
 | Q-A4★ | 介入分類表 | (a) R4 母表＋§19A 補充；(b) 只 R4；(c) 只 §19A | **已裁決 m5-owner-7**：(a)，九計入＋四不計入皆記錄、灰區表 §6.3、每次動作計數 | 已裁決 | — |
-| Q-A5 | 對照組作法 | (a) 同 issue 配對；(b) 相鄰 issue 依大小配對；(c) 歷史基準 | (a)＋一次性容器 pair-run（S-11） | 阻擋開跑 | T1 |
-| Q-A6 | 品質評分與 merge 成功率定義 | (a) 分項二元；(b) 加權；(c) 人工評等 | (a)，回歸觀察 7 天 | 阻擋開跑 | T1 |
-| Q-A7 | 成本正規化與門檻 | (a) 牌價折算、價格表凍結；(b) 只比 token；(c) 只比實付 | (a)，1.5×，同列 M6 <1.0× | 阻擋開跑 | T1 |
-| Q-A8 | 報表統計定義與保存 | (a) nearest-rank、ceil、`docs/m5-exit/`＋SQLite；(b) N<10 不報 p90 | (a)，最差 10% 列值＋平均（S-23） | 阻擋開跑 | T1 |
-| Q-A9 | 3+ 並行如何認定 | (a) ≥3 active job ≥30 分；(b) 任一非終態；(c) 刻意投放 | (a)＋時段內探針 0 違規才認證；必要時配合 (c) | 阻擋開跑 | T1 |
-| Q-A10 | 全域與每訂閱上限數值 | (a) 全域 4、每訂閱 2；(b) 全域 3、每訂閱 3；(a′) B 稿：全域 4、claude 3、pi 受 per-provider 限制；(b′)（r2，finding 18）全域 4、認證門檻仍 3 | (b)（scope 預設，S-29）＋r2 空檔容忍 300 秒；per_provider 暫定 vertex 2、anthropic 3；owner 模型組合下可改 (a)、(a′) 或 (b′) | 阻擋開跑 | T1 |
-| Q-A11 | 注入與 cohort 的關係 | (a) 專用 claim 不進 cohort；(b) 疊加；(c) 部分疊加 | (a)；C9 只對 fixture legacy；INJ-02／03／04 只在無 cohort active 時（Q-D12） | 阻擋開跑 | T1 |
+| Q-A5 | 對照組作法 | (a) 同 issue 配對；(b) 相鄰 issue 依大小配對；(c) 歷史基準 | r7 已裁決 m5-owner-42：(b) 相鄰 issue 依大小配對（仍用一次性容器 pair-run） | 已裁決 | T1 |
+| Q-A6 | 品質評分與 merge 成功率定義 | (a) 分項二元；(b) 加權；(c) 人工評等 | r7 已裁決 m5-owner-44：(a) 分項報告，取消回歸觀察期 | 已裁決 | T1 |
+| Q-A7 | 成本正規化與門檻 | (a) 牌價折算、價格表凍結；(b) 只比 token；(c) 只比實付 | r7 已裁決 m5-owner-45：(a) 牌價折算、價格表凍結，≤1.5×，同列 M6 <1.0× | 已裁決 | T1 |
+| Q-A8 | 報表統計定義與保存 | (a) nearest-rank、ceil、`docs/m5-exit/`＋SQLite；(b) N<10 不報 p90 | r7 已裁決 m5-owner-46：逐筆列值＋平均＋最差一筆，不報 p90；docs/m5-exit/＋SQLite | 已裁決 | T1 |
+| Q-A9 | 3+ 並行如何認定 | (a) ≥3 active job ≥30 分；(b) 任一非終態；(c) 刻意投放 | r7 已裁決 m5-owner-47：(a)＋探針 0 違規認證；自然不足時以 coverage lane 刻意投放補足 | 已裁決 | T1 |
+| Q-A10 | 全域與每訂閱上限數值 | (a) 全域 4、每訂閱 2；(b) 全域 3、每訂閱 3；(a′) B 稿：全域 4、claude 3、pi 受 per-provider 限制；(b′)（r2，finding 18）全域 4、認證門檻仍 3 | (b)（scope 預設，S-29）＋r2 空檔容忍 300 秒；per_provider 暫定 vertex 2、anthropic 3；owner 模型組合下可改 (a)、(a′) 或 (b′) | 已裁決 m5-owner-48：(b′) 全域 4、每訂閱 3、vertex 2、anthropic 3、認證門檻 3，並納入 TPM／RPM（§9.7 r7） | T1 |
+| Q-A11 | 注入與 cohort 的關係 | (a) 專用 claim 不進 cohort；(b) 疊加；(c) 部分疊加 | (a)；C9 只對 fixture legacy；INJ-02／03／04 只在無 cohort active 時（Q-D12） | 已裁決 m5-owner-49：(a) |  T1 |
 | Q-A12（剩餘） | 試跑額度上限與耗盡處置 | (a) 定總額度上限；(b) 耗盡即暫停計逾時候選；(c) 付費加額 | (a)：claude 週額度 60%、pi Anthropic 月 budget 50%、**Vertex kilo_tokens 與 copilot requests 由 owner 填（無預設）**、單張 24 job、對照組同池；耗盡＝暫停（§9.6） | 阻擋開跑 | T1 |
-| Q-A13 | X3 四個「＝0」的口徑 | (a) 實跑計數＋fixture；(b) 只看 fixture | (a)，直接救援另加 witness 與 ops 稽核（§7.5） | 阻擋開跑 | T1 |
-| Q-A14 | PASS 判定者與出關紀錄 | (a) owner 簽核＋不同 harness 審查者；(b) 主 agent 自判 | (a) | 阻擋開跑 | T1 |
+| Q-A13 | X3 四個「＝0」的口徑 | (a) 實跑計數＋fixture；(b) 只看 fixture | (a)，直接救援另加 witness 與 ops 稽核（§7.5） | 已裁決 m5-owner-50：(a) | T1 |
+| Q-A14 | PASS 判定者與出關紀錄 | (a) owner 簽核＋不同 harness 審查者；(b) 主 agent 自判 | 已裁決 m5-owner-51：(a)，owner 簽核一律批次 | T1 |
 | Q-A17（剩餘） | token 形式 | (a) fine-grained PAT；(b) gh OAuth 匯出；(c) GitHub App | (a)，唯讀、只授權來源 repo、`sync-creds` 單檔 | 阻擋開跑 | T1 |
-| Q-A18 | GC 讀回在哪裡跑 | (a) drain 後在容器受管 repo；(b) 複本；(c) 只 fixture | (a)，先備份、白名單 exec-root | 阻擋開跑 | T1 |
+| Q-A18 | GC 讀回在哪裡跑 | (a) drain 後在容器受管 repo；(b) 複本；(c) 只 fixture | 已裁決 m5-owner-52：(a)，先備份、白名單 exec-root，排在兩個 cohort claim 之間 | T1 |
 | Q-B1 | M4 PR 與 M5 分支時序（r2：連帶決定 cohort 的 base） | (a) 先完成 M4 PR 再分 `feature/m5-core`；(b) 平行 | (a)；不論 (a)／(b)，cohort target 一律是從 RC source commit 切出的 `m5-trial`（Q-E1），不是 main | **阻擋開跑**（r2 改判，finding 1：M4 未進 main，base 不定則 issue 是否可重現、bypass audit 的 target 都不定） | T1（分支基準在 M5 開工時即須確定） |
 | Q-B3 | 子 claim 如何產生 | (a) 主 agent 手動提交＋parent；(b) Core 自動建立 | **已裁決 m5-owner-13**：(b) Core 自動建立（與 r3 建議 (a) 不同；r4 重新設計：§4.3a、§11.2、§13.5 第 3～8 列） | 已裁決 | — |
 | Q-B4 | JEV shadow 實作方式 | (a) daemon 記輸入、host 離線評估；(b) 內建 client；(c) 只記輸入 | **已裁決 m5-owner-14**：(b) daemon 內建 JEV client，金鑰外部唯讀掛入、外連白名單（與 r3 建議 (a) 不同；r4 重新設計：§4.11a、§10.3、§10.5） | 已裁決 | — |
@@ -4947,42 +4952,42 @@ m5-owner-18：授權本表**逐處列出**的既有檔變更；每處必須有�
 |---|---|---|---|---|---|
 | Q-D1 | 量測凍結如何「寫進授權」（L2323、L2858） | (a) `Authorization.measurement_freeze` additive digest＋`measurement_freezes` 存內容；(b) 只存 DB、不動授權；(c) owner 書面授權即可 | **已裁決 m5-owner-17**：(a)；無凍結 digest 的授權不得用於 cohort | 已裁決 | — |
 | Q-D2 | 授權 §13.5 列出的 M1～M4 既有檔變更 | (a) 授權；(b) 只授權部分 | **已裁決 m5-owner-18**：(a)，限 §13.5 逐處列出者、每處有測試、不改 M1～M4 測試期望 | 已裁決 | — |
-| Q-D3 | tier 表數值、相對順序與 evidence（haiku、gemini-4-argon、sonnet、mai-code-1.1-flash 的 rank；無 copilot 時 haiku builder 的 reviewer 是誰） | (a) §4.10 佔位表、owner 以 evidence 取代；(b) owner 另給表 | (a) 佔位，T1 前替換；若 argon 不高於 haiku 則須允許 sonnet 作 reviewer | 阻擋開跑 | T1（規則實作不受影響） |
+| Q-D3 | tier 表數值、相對順序與 evidence（haiku、gemini-4-argon、sonnet、mai-code-1.1-flash 的 rank；無 copilot 時 haiku builder 的 reviewer 是誰） | (a) §4.10 佔位表、owner 以 evidence 取代；(b) owner 另給表 | (a) 佔位，T1 前替換；若 argon 不高於 haiku 則須允許 sonnet 作 reviewer | 已裁決 m5-owner-63：Tier1 haiku／mai-code、Tier2 argon、Tier3 sonnet（reviewer），OwnerAssignment＋patchmud 輔證 | T1（規則實作不受影響） |
 | Q-D4 | `schema_compat` 的 min_reader | (a) (6,6,6)：M4 binary 不得讀 v6；(b) (6,5,6) 允許舊讀 | **已裁決 m5-owner-19**：(a)；rollback 到 M4 image 須還原備份 | 已裁決 | — |
 | Q-D5 | break-glass「反覆發生」的次數門檻 | (a) cohort 內 ≥2 次；(b) ≥3 次；(c) 任一次 | (a)（寫進凍結） | 不阻擋 | T1 |
-| Q-D6 | Vertex 認證形式（API key／服務帳號 JSON）、project／location；「pi 的 argon」＝pi 經 Vertex 用 gemini-4-argon 的解讀；copilot 憑證交付來源 | (a) 依 SP2／SP3 結論、檔案交付、與 forge token 分開；(b) owner 指定 | (a)；解讀如左 | 阻擋開跑（WP9／WP11 實機、T1） | WP9 開工確認解讀；T1 前提供憑證 |
+| Q-D6 | Vertex 認證形式（API key／服務帳號 JSON）、project／location；「pi 的 argon」＝pi 經 Vertex 用 gemini-4-argon 的解讀；copilot 憑證交付來源 | (a) 依 SP2／SP3 結論、檔案交付、與 forge token 分開；(b) owner 指定 | r7 已裁決 m5-owner-40（見 owner-31／34） | 已裁決 | WP9 開工確認解讀；T1 前提供憑證 |
 | Q-D7 | 暫停時鐘：`TrialSuspended` 期間是否扣 wall time（與 R3 的張力） | (a) `ExcludeSuspended`，報表另列暫停時數；(b) `CountSuspended`，同時給更大的包絡 | **已裁決（m5-owner-6 涵蓋）**：(a)，且只扣試跑自身用量的自動暫停、只進 adjusted 欄 | 已裁決 | — |
-| Q-D8 | RC 缺陷 bug claim 是否進 cohort；以 `rc_defect_added` 追加 issue 是否可接受 | (a) 進 cohort、可追加；(b) 另開 lane 排除 | (a)（S-20，封住最大挑選通道） | 阻擋開跑 | T1 |
+| Q-D8 | RC 缺陷 bug claim 是否進 cohort；以 `rc_defect_added` 追加 issue 是否可接受 | (a) 進 cohort、可追加；(b) 另開 lane 排除 | 已裁決 m5-owner-53：(a) |  T1 |
 | Q-D9 | 稽核來源的信任邊界：是否接受 host `ops.jsonl`（誤漏級）與 witness（偵測級）作為 X3 證據 | (a) 接受，出關報告明寫「在偵測能力內為 0」；(b) 要求防竄改來源 | **已裁決 m5-owner-10**：(a)，並列已知偵測缺口 | 已裁決 | — |
 | Q-D10 | skip 與 lane 的數量上限 | (a) skip ≤2、coverage ≤6、fault_injection ≤14；(a′)（r2）skip ≤1 且每筆 owner 簽註、lane 開啟需 owner 簽註；(b) owner 另訂 | r2 改採 (a′)（finding 10；寫進凍結） | 不阻擋 | T1 |
 | Q-D11 | T0 彩排是否為硬閘 | (a) 是；(b) 否 | (a) | 不阻擋 | 規格定稿 |
 | Q-D12 | INJ-02／03／04 只在無 cohort active claim 時執行，接受 T3 因此延後 | (a) 接受；(b) 允許與 cohort 重疊 | (a) | 不阻擋 | T3 前 |
-| Q-D13 | m5-owner-3a 字面「列為試跑前置條件」：copilot 未啟用時 T1 是否可在 owner 明示豁免下以 `NoCopilot` 路由起算 | (a) 不豁免：等 owner 啟用並通過 F-COP8 才起算；(b) 允許豁免，凍結 `NoCopilot`、試跑中不得切換；(c) 起算後再啟用則只用於覆蓋樣本 | (a)（照裁決字面）；(b) 只在 owner 明示時 | **阻擋開跑** | T1 |
+| Q-D13 | m5-owner-3a 字面「列為試跑前置條件」：copilot 未啟用時 T1 是否可在 owner 明示豁免下以 `NoCopilot` 路由起算 | (a) 不豁免：等 owner 啟用並通過 F-COP8 才起算；(b) 允許豁免，凍結 `NoCopilot`、試跑中不得切換；(c) 起算後再啟用則只用於覆蓋樣本 | r7 已裁決 m5-owner-39：(b)，另取消 §10.2 第 6 點 (c) 的整體暫停 | 已裁決 | T1 |
 | Q-D14 | m5-owner-4 的驗收時點：F-CDX4 未有實機證據前，容器部署 codex 是否 `dispatch_enabled=false` | (a) 停派至 F-CDX4 通過；(b) 照常可派，出關報告註記 | (a)（S-32；codex 不在試跑模型內，不影響試跑）；r3：m5-owner-5 已明定「驗收前容器 codex 停止派工」，本題 (a) 實質已由該裁決確認，驗收時點改為 M6 | 不阻擋 | 規格定稿 |
 
 ### 14.3b r1 對抗審查新增的 owner 問題（Q-E1～Q-E10；依編排者處置說明寫入暫定預設；r4：Q-E2、Q-E3、Q-E4、Q-E8、Q-E9 已裁決，標於列內）
 
 | 題 | 問題（finding） | 選項 | 建議預設（本規格採用） | 阻擋程度 | 最晚裁決點 |
 |---|---|---|---|---|---|
-| Q-E1 | cohort 的 target 分支、base commit 與證據去處（#1、#2） | (a) 從 RC commit 切出專用 trial 分支 `m5-trial`、證據走獨立分支 `m5-evidence`、`m5-trial` 設保護只接受 Thala merge 的原樣推送；(b) 等 M4 進 main 後以 main 為 target；(c) 以 `feature/m5-core` 為 target | (a)；分支名可改，三分支分離不可省（§5.9） | **阻擋開跑** | T1（分支須在凍結前建立） |
+| Q-E1 | cohort 的 target 分支、base commit 與證據去處（#1、#2） | (a) 從 RC commit 切出專用 trial 分支 `m5-trial`、證據走獨立分支 `m5-evidence`、`m5-trial` 設保護只接受 Thala merge 的原樣推送；(b) 等 M4 進 main 後以 main 為 target；(c) 以 `feature/m5-core` 為 target | 已裁決 m5-owner-54：(a) 三分支分離，`m5-trial` 不設 GitHub 分支保護、以 X3 bypass-audit 把關 | 已裁決 | T1（分支須在凍結前建立） |
 | Q-E2★ | 48 小時時鐘的判定口徑（#8） | (a) Timeout 一律以 `raw_wall_secs` 判定，扣除只進 adjusted 欄（單次等待上限 12h、總扣除上限 24h、只扣試跑自身用量的自動暫停）；(b) 維持以扣除後時間判定，但加上限與簽註 | **已裁決 m5-owner-6**：(a)，數值 12h／24h 定案 | 已裁決 | — |
 | Q-E3 | 未分類 ops 動作如何定類（#4、#5） | (a) 凍結命令映射表決定候選、映射不唯一預設計入、人工不計入只限四個具名類且需 owner 簽註、報表列出所有不計入 op-id；(b) 主 agent 自由分類 | **已裁決 m5-owner-7**：(a)；映射表內容隨凍結檔於 T1 簽署 | 已裁決 | — |
 | Q-E4 | claim=None 的 break-glass 如何計入（#6） | (a) 綁定當下有未結案 cohort claim 的全部 item（各＋1）；無則列 unattributed、計入平均並自零介入率分子扣除；(b) 只列報表、不計 | **已裁決 m5-owner-8**：(b) 只列報表不計入，且必須事後開 bug issue（follow-up 綁 issue），未開阻擋定稿（與 r3 建議 (a) 不同；r4 重新設計：§6.5） | 已裁決 | — |
 | Q-E5 | codex 驗收（F-CDX4、F-ISO8）能否在 codex 額度無法取得時豁免（#13） | r2 選項：(a) 列為 M5 出關硬條件，只有 owner 書面豁免可降級；(b) 等待 codex 額度、不豁免；(c) 縮小驗收範圍 | **已裁決 m5-owner-5（2026-10-22）**：縮小範圍——M5 只對試跑實際使用的 harness（pi＋gemini-4-argon、Claude Haiku、Copilot mai-code-1.1-flash）驗 UID 互不可讀與無第三方外連；容器 codex 驗收整個移 M6；驗收前容器 codex 停派（落點 §9.1～§9.3、§7.2 (q)、§15） | 已裁決 | — |
-| Q-E6 | 「無第三方連線」的證據等級（#12） | (a) host 端 conntrack 事件＋SNI／DNS 摘要為必要證據，取樣器為輔助；(b) 取樣器為必要、host 端為交叉（綜合稿作法） | (a)；SP5 證實不可行時回報 owner 改選 (b) 並在報告寫明限制 | **阻擋開跑** | T1 |
+| Q-E6 | 「無第三方連線」的證據等級（#12） | (a) host 端 conntrack 事件＋SNI／DNS 摘要為必要證據，取樣器為輔助；(b) 取樣器為必要、host 端為交叉（綜合稿作法） | 已裁決 m5-owner-55：(a)（SP5 已證實可行；QUIC 以 DNS 名對應） | 已裁決 | T1 |
 | Q-E7 | copilot 與 Vertex 憑證的範圍（#16） | (a) copilot 用 fine-grained PAT 只開 Copilot Requests、不與 owner 日常身分共用；Vertex 用專屬服務帳號只授 `aiplatform.user`；(b) owner 另訂 | r7 已裁決：Vertex 用 express API key（m5-owner-31）；copilot 沿用 owner 既有登入，preflight 只驗存在且可非互動呼叫（m5-owner-34） | ~~阻擋開跑~~ 已裁決 | T1（WP9／WP11 實作形狀檢查前確認） |
 | Q-E8★ | 注入類 claim 的 target（#3） | (a) 專用 `m5-inject` 分支、store 層 target 白名單、`advance-target` 拒絕 trial；(b) 專用 fixture repo（需 N1 的多 repo 能力，M5 不做） | **已裁決 m5-owner-12**：(a) | 已裁決 | — |
 | Q-E9 | Q-B7 的上限語意（#17） | (a) min（設定，派工那張 claim 授權）；(b) min（設定，所有 active claim 授權最小值） | **已裁決 m5-owner-11**：(b) | 已裁決 | — |
-| Q-E10 | 試跑中 hot upgrade 的出關證據（#21） | (a) 每次 hot upgrade 後在新 build 重跑凍結的 F-RC1 必要子集（C4 parity、F-SEC2、探針與取樣器 smoke），報表依 build 分組，出關要求最後一個 build 通過；(b) 試跑中禁止 hot upgrade（任何修正＝作廢） | (a)（§5.7 (f)） | **阻擋開跑**（子集清單寫進凍結） | T1 |
+| Q-E10 | 試跑中 hot upgrade 的出關證據（#21） | (a) 每次 hot upgrade 後在新 build 重跑凍結的 F-RC1 必要子集（C4 parity、F-SEC2、探針與取樣器 smoke），報表依 build 分組，出關要求最後一個 build 通過；(b) 試跑中禁止 hot upgrade（任何修正＝作廢） | 已裁決 m5-owner-56：(a)（子集清單寫進凍結，隨 T1 前批次簽核） | 已裁決 | T1 |
 
 ### 14.3c r4 重新設計新增的 owner 問題（Q-F1～Q-F3；依建議預設寫入，暫定）
 
 | 題 | 問題 | 選項 | 建議預設（本規格採用） | 阻擋程度 | 最晚裁決點 |
 |---|---|---|---|---|---|
-| Q-F1 | 子 claim 自動建立的數值（m5-owner-13）：授權範本的 `child_claim_allowance`（允許名稱、每子 budget、合計上限、`max_children`） | (a) cohort 授權範本 None（cohort 用內建 `SatisfyUntilDone`，原本無子宣告；若出現 `ApproveChildClaim`，核准後也因無預算數字而阻擋，回答依映射表預設計入）；coverage research 範本：`allowed_children`＝宣告的 producer 名稱、每子＝父 claim budget 的 30%、合計 90%、`max_children` 4；(b) owner 另訂 | (a)；r5（m5-owner-26）：另需凍結的 `child_allowance_cap`（approve 補 allowance 的上限；暫定與 coverage 範本同值：每子＝父 claim budget 的 30%，以 T1 時的授權範本換算為 Units） | 阻擋開跑 | T1（隨授權範本由 owner 確認） |
-| Q-F2 | JEV 呼叫的費用與速率上限、金鑰形式（m5-owner-14） | (a) `max_calls_per_hour` 120、`monthly_cost_cap_micros` 由 owner 填（無預設，0＝不呼叫）、`per_call_upper_bound_micros` 依 SP6 的單價推算；金鑰為 owner 的 TypeSafe API key，經 `sync-creds --harness jev` 單檔交付、不與 host 其他工具共用環境檔；(b) owner 另訂 | (a)；r5：金鑰形狀限 `[A-Za-z0-9._~+/=-]{16,512}`（finding 17）；上限缺欄或 0 → provider 不註冊（finding 23）；月份＝UTC 日曆月 | 阻擋開跑 | T1（SP6 的最小真呼叫前需先有費用上限） |
-| Q-F3 | judgment provider 成本是否進 X7 成本比 | (a) 不進判定比值，另列 `judgment_provider_cost_micros` 並同列含此項的比值；(b) 進判定比值 | (a)（shadow 不影響派工，是 M5 量測負擔，對照臂沒有對應成本） | 阻擋開跑 | T1（寫進凍結的成本口徑） |
-| Q-F4 | r5：follow-up issue 讀回的作者白名單、讀回新鮮度、break-glass 事件間隔（m5-owner-21；finding 4、6、7） | (a) `follow_up_issue_authors`＝owner 的 GitHub 帳號（主 agent 以 owner 身分開 issue）；`follow_up_check_max_age_secs` 86 400；`break_glass_event_gap_secs` 1 800；(b) owner 另訂 | (a)；r6（N3）：列入 T1 前置欄；J13 第 18 項與 `freeze install` (m) 機械檢查「白名單非空、形狀合格、兩個數值在範圍內」（F-PRE7），留空不能開跑 | 阻擋開跑 | T1（寫進凍結內容） |
+| Q-F1 | 子 claim 自動建立的數值（m5-owner-13）：授權範本的 `child_claim_allowance`（允許名稱、每子 budget、合計上限、`max_children`） | (a) cohort 授權範本 None（cohort 用內建 `SatisfyUntilDone`，原本無子宣告；若出現 `ApproveChildClaim`，核准後也因無預算數字而阻擋，回答依映射表預設計入）；coverage research 範本：`allowed_children`＝宣告的 producer 名稱、每子＝父 claim budget 的 30%、合計 90%、`max_children` 4；(b) owner 另訂 | (a)；r5（m5-owner-26）：另需凍結的 `child_allowance_cap`（approve 補 allowance 的上限；暫定與 coverage 範本同值：每子＝父 claim budget 的 30%，以 T1 時的授權範本換算為 Units） | 已裁決 m5-owner-57：(a) | T1（隨授權範本由 owner 確認） |
+| Q-F2 | JEV 呼叫的費用與速率上限、金鑰形式（m5-owner-14） | (a) `max_calls_per_hour` 120、`monthly_cost_cap_micros` 由 owner 填（無預設，0＝不呼叫）、`per_call_upper_bound_micros` 依 SP6 的單價推算；金鑰為 owner 的 TypeSafe API key，經 `sync-creds --harness jev` 單檔交付、不與 host 其他工具共用環境檔；(b) owner 另訂 | (a)；r5：金鑰形狀限 `[A-Za-z0-9._~+/=-]{16,512}`（finding 17）；上限缺欄或 0 → provider 不註冊（finding 23）；月份＝UTC 日曆月 | 已裁決 m5-owner-58：月費用暫不設上限（設定須明示 unlimited，缺欄仍不註冊）；max_calls_per_hour 120 保留為失控保護；正式開工後依總用量再訂 | 已裁決 |
+| Q-F3 | judgment provider 成本是否進 X7 成本比 | (a) 不進判定比值，另列 `judgment_provider_cost_micros` 並同列含此項的比值；(b) 進判定比值 | (a)（shadow 不影響派工，是 M5 量測負擔，對照臂沒有對應成本） | 已裁決 m5-owner-59：(a) | T1（寫進凍結的成本口徑） |
+| Q-F4 | r5：follow-up issue 讀回的作者白名單、讀回新鮮度、break-glass 事件間隔（m5-owner-21；finding 4、6、7） | (a) `follow_up_issue_authors`＝owner 的 GitHub 帳號（主 agent 以 owner 身分開 issue）；`follow_up_check_max_age_secs` 86 400；`break_glass_event_gap_secs` 1 800；(b) owner 另訂 | (a)；r6（N3）：列入 T1 前置欄；J13 第 18 項與 `freeze install` (m) 機械檢查「白名單非空、形狀合格、兩個數值在範圍內」（F-PRE7），留空不能開跑 | 已裁決 m5-owner-60：(a)，authors＝hamanpaul；agent 產生的 issue／comment 須註明 agent 與模型 | T1（寫進凍結內容） |
 
 **計數**（r4）：§14 共 69 題（scope 42＋兩稿新增 14＋r1 審查新增 10＋r4 新增 3）。r4：r3 的 18 題「阻擋開工」全部由 m5-owner-6～19 裁決，Q-D7（阻擋開跑）由 m5-owner-6 涵蓋；「已裁決」欄 24 題（含部分裁決、剩餘併入 Q-D14 的 Q-A16）；另有部分裁決 3 題以剩餘部分留在原阻擋類別（Q-A12、Q-A17 阻擋開跑，Q-B12 不阻擋）；未裁決 45 題：阻擋開跑 25、阻擋開工 0、阻擋出關 0、不阻擋 20。以下為 r3 的原計數，保留為歷史：§14 共 66 題（scope 42＋兩稿新增 14＋r1 審查新增 10）。完全裁決 4 題（Q-A1、Q-A15、Q-B2；r3：Q-E5 由 m5-owner-5 裁決）；部分裁決 4 題（Q-A12、Q-A16、Q-A17、Q-B12），其中 Q-A16 的剩餘部分由 Q-D14 承接（驗收範圍部分已由 m5-owner-5 定）；其餘 58 題暫定。依阻擋程度的機械清點見 §14.4：阻擋開跑 23 題、阻擋開工 18 題（含 ★ 4 題）、阻擋出關 0 題（r3：原唯一一題 Q-E5 已裁決）、不阻擋 20 題、已裁決 5 題。r2 改判：Q-B1 由不阻擋改為阻擋開跑；Q-B7 預設由 (a) 改為 (b)；Q-D10 預設改 (a′)。
 
@@ -4998,6 +5003,42 @@ m5-owner-18：授權本表**逐處列出**的既有檔變更；每處必須有�
 | O-6 | Q-F1／Q-F2 的數值 | 不是新題，仍為 Q-F1、Q-F2（阻擋開跑，T1 前） | 未裁決（併 Q-F1／Q-F2） |
 
 **計數**（r5）：§14 共 75 題（r4 的 69＋r5 新增 Q-F4＋O-1～O-5 五題；O-6 併入既有 Q-F1／Q-F2 不另計；m5-owner-20／21 是解讀確認，不計題數）。已裁決 29 題（r4 的 24＋O-1～O-5）；未裁決 46 題：**阻擋開跑 26**（r4 的 25＋Q-F4）、阻擋開工 0、阻擋出關 0、不阻擋 20。r4 計數保留於上方作歷史。
+
+### 14.3e r7 owner 裁決（2026-10-26；m5-owner-33～63；阻擋開跑題全數裁決）
+
+| 編號 | 日期 | 題目 | 裁決 |
+|---|---|---|---|
+| m5-owner-33 | 2026-10-26 | 容器內 GitHub token 形式（m5-owner-2「token 唯讀」、Q-A17） | 採 (b)：直接用 owner 既有 gh 登入的 token 交付容器，不另開 fine-grained 唯讀 PAT。owner 原話：「這不是規格偏離，是沒必要多開gh token，這題跟以前的system user 一樣，過度設計了。」→ 修訂 m5-owner-2 的「token 唯讀」子句（不記 §14.6 偏差）；Thala 仍只做唯讀 GitHub 操作（不做 CreatePullRequest／遠端 push 不變），token 只交給 daemon 的 forge 讀取、不授予 agent job；preflight 只驗可讀 issue（issues:read 可達），不驗 token 範圍上限 |
+| m5-owner-34 | 2026-10-26 | copilot 憑證範圍（Q-E7 copilot 部分） | 採 (a)：沿用 owner 目前的 copilot 登入（本人 Copilot 訂閱），不另開 fine-grained PAT；憑證只授予 copilot job（F-COP6 不變）；preflight `CredentialScope` 對 copilot 改為只驗「憑證存在且可非互動呼叫」，不驗範圍。比照 m5-owner-33，不記 §14.6 偏差 |
+| m5-owner-35 | 2026-10-26 | copilot 試跑模型（修訂 m5-owner-3 的 copilot gpt-5.4） | 改用 `mai-code-1.1-flash`（copilot CLI 1.0.92 model id 小寫；owner：「你說的那些模型我的訂閱都不能用」）。實測 `copilot -p … --model mai-code-1.1-flash` rc=0、0.25 premium。gpt-5.4 已不在 copilot 模型清單。全規格、出貨表、adapter、fake、domain tier 表與測試的 gpt-5.4 一律改此 id；copilot harness＋此模型須先補 patchmud adapter 跑 --pilot 才能進 JEV／凍結路由 |
+| m5-owner-36 | 2026-10-26 | Q-D3 tier 表 | 採 (a)：tier 依 patchmud pilot 平均分排定（evidence_source＝`PatchMud`），claude sonnet 5.5 加入試跑 roster 只當 reviewer（先補 claude harness 的 pilot）；copilot＋mai-code-1.1-flash 與 pi＋argon 重評完成後由編排者提具體 tier 表給 owner 過目再入凍結。owner：「pi＋argon 看能不能重評，比haiku低我還滿難以想像的。評完後走a」（10-22 pi＋argon 77.9：2 題撞 600 秒牆鐘預算截斷、1 題 Vertex 404，完成的 3 題 92.5～94.3） |
+| m5-owner-37 | 2026-10-26 | WP7：m5-owner-11 與 M3 測試 c3_1338 衝突 | 採 (a)：`tests/regression.rs` `c3_1338_live_restart_always_has_exit` 的第一張 fixture claim 每訂閱上限改為 8（與 harvest claim 相同），測試意圖（重啟必有 exit）不變；此處列入 §13.5 允許改動的既有測試，m5-owner-11 的 min 語意不變 |
+| m5-owner-38 | 2026-10-26 | m5-owner-1 的 ≥12 hardening issue | owner 核可編排者起草的 12 個正選，已開於 hamanpaul/paulsha-thala #7～#18（標籤 m5-cohort，登記順序＝#7 起依序）；備選 2 件（草稿 #13、#14）保留未開；清單 `$HOME/.claude/jobs/c6c6504f/tmp/m5/cohort-issues-registered.tsv` |
+| m5-owner-39 | 2026-10-26 | Q-D13 copilot 不可用時的路由 | 採 (b)：copilot 不可用（含額度用完）時，經 owner 明示可凍結 `NoCopilot` 路由起算 T1。owner：「copilot用量還是有可能用完，不能因為用完就讓工作停擺」。依同一原則修 §10.2 第 6 點（試跑中途 copilot 不可用）：取消 (c)「連續不可用超過 throttle_suspend_secs → external_exhaustion 暫停整個試跑」；(b) 等待 Tier3 reviewer 的 claim 改由 roster 中其他 tier 合格的 reviewer（含 m5-owner-36 加入的 sonnet）接手，仍無合格者才 blocked；(a) builder 避開 argon 照舊；(d) 報表單列 copilot 不可用時段與受影響 claim 照舊。影響 WP12（未開工）與 WP4 envelope 的 external_exhaustion 觸發條件 |
+| m5-owner-40 | 2026-10-26 | Q-D6 Vertex／copilot 憑證剩餘細節 | 結案：Vertex 用 express API key（m5-owner-31），API key 模式不需 project／location（不寫死，us-central1 再現 404 時加 GOOGLE_CLOUD_LOCATION=global）；「pi 的 argon」＝pi 經 Vertex 用 gemini-4-argon；copilot 沿用 owner 既有登入（m5-owner-34） |
+| m5-owner-41 | 2026-10-26 | Q-A2 cohort 組成與分母 | 採 (a)：只含 development，覆蓋樣本與注入以事先登記的 lane 排除（owner 簽註、lane_caps coverage 6／fault_injection 14）；分母以 work item 計，reject＝未交付（記 first_claim_outcome 與最終），撤回仍在分母且需 owner 簽註、X7 一律算失敗，子 claim 不另成 work item |
+| m5-owner-42 | 2026-10-26 | Q-A5 對照組作法 | 採 (b) 相鄰 issue 依大小配對：對照臂做另一個規模相近的 issue，不重做同一題。owner：「相同任務同一個agent+同一模型的結果都會不一樣了，我不用很精準的證明，只要有在速度/ 完成度/品質上的差異，足夠證明thala即可」→ X7 只需呈現速度、完成度、品質、成本（owner 追加：「還有成本差異也要」）差異的方向，不求統計顯著；一次性容器 pair-run、相同 gate、用量取自事件檔、共用包絡照舊。後續量測類問題（Q-A6～A8 等）依此精神從簡 |
+| m5-owner-43 | 2026-10-26 | 對照臂 issue 來源（m5-owner-42 追問） | 採 (b) 現有 12 個拆兩半：依難度與元件兩兩配對成 6 組，組內以固定雜湊 sha256("m5-owner-43:a:b") 決定臂別。Thala（cohort，標籤 m5-cohort）＝#7、#8、#9、#13、#14、#18；對照臂（標籤改 m5-control，由 pair-run 做、不 merge 進 m5-trial）＝#10、#11、#12、#15、#16、#17。配對：(#9,#15) 簡單 cli、(#7,#12) 簡單 ctl／release、(#8,#10) 中等 ctl、(#13,#11) 中等 release、(#14,#17) 中等 store／gates、(#18,#16) 較難。連帶：min_cohort_items 8→5、X7 配對數門檻 8→5（各容 1 筆 skip）；備選草稿 #13、#14 仍保留未開 |
+| m5-owner-44 | 2026-10-26 | Q-A6 品質與 merge 成功率 | 採 (a)：reviewer 四維（Correctness、Maintainability、ScopeDiscipline、TestChangeQuality，1～5）分項報告、不合成總分；merge 成功率＝第一張 claim 是否 merge；**取消回歸觀察期**（regression_window_secs＝0）。owner：「不需要回歸觀察期，由於持續使用開發中，有問題的應該會很快發生」；出報表時已揭露的回歸照列 |
+| m5-owner-45 | 2026-10-26 | Q-A7 成本正規化與門檻 | 採 (a)：token／premium request 依牌價折算、價格表凍結（兩臂同表），X7 及格 ≤1.5×，報表同列實際比值與是否達 M6 <1.0× |
+| m5-owner-46 | 2026-10-26 | Q-A8 報表統計與保存 | 採 (a′)：每個指標（耗時、介入、成本、品質四維）逐筆列出各 work item 值，附平均與最差一筆（n=6 時即最差 10%），不報 p90；報表於 m5-evidence 的 docs/m5-exit/，原始數據留 SQLite |
+| m5-owner-47 | 2026-10-26 | Q-A9 3+ 並行認定 | 採 (a)：≥3 active job 持續 ≥30 分且時段內逐 job 隔離探針 0 違規才 certified（由 jobs 啟動／終態時間推得）；cohort 自然不足時以 coverage lane 刻意投放補足（不計 cohort） |
+| m5-owner-48 | 2026-10-26 | Q-A10 並行上限數值 | 採 (b′)：全域 4、每訂閱 3、per_provider google_vertex 2／anthropic 3、3+ 並行認證門檻 3、空檔容忍 300 秒；owner 追加「要考慮TPM /RPM 的問題」→ 編排者擬定（§9.7 第 4a 點，待 owner 異議）：per_provider 上限依 RPM／TPM 配額換算並入凍結；429 冷卻只影響該 provider、選模改派其他合格模型；只有全部 builder 候選 provider 同時冷卻才暫停試跑 |
+| m5-owner-49 | 2026-10-26 | Q-A11 注入與 cohort | 採 (a)：注入用 fault_injection lane 專用 claim（m5-inject 分支、不推送），不進 cohort；C9 只對 fixture legacy；INJ-02／03／04 只在無 cohort active claim 時執行（接受 T3 延後） |
+| m5-owner-50 | 2026-10-26 | Q-A13 X3 四個＝0 的口徑 | 採 (a)：實跑計數＋fixture；直接救援另加 witness 與 ops 稽核（§7.5） |
+| m5-owner-51 | 2026-10-26 | Q-A14 PASS 判定者與出關紀錄 | 採 (a)：主 agent 寫出關報告 → 不同 harness 的對抗審查（Claude 寫則 codex sol 審）→ owner 簽核；紀錄入 m5-evidence。owner 追加：「需要我簽核的整理在一次給我簽，不要零零散散的簽」→ 所有 owner 簽註改批次：T1 前一批（凍結檔、tier 表、配額、預先規劃的 coverage／fault_injection lane 與預定注入情境）、出關時一批（skip、撤回、手動暫停、PASS）；試跑中非簽不可者先記待簽、不阻擋進行，於下一批一起簽 |
+| m5-owner-52 | 2026-10-26 | Q-A18 GC 讀回位置 | 採 (a)：drain 後在容器受管 repo 讀回，先以既有備份流程取快照，經 additive 白名單 exec-root 項執行；排在兩個 cohort claim 之間 |
+| m5-owner-53 | 2026-10-26 | Q-D8 RC 缺陷 bug claim | 採 (a)：以 thala trial issue add-rc-defect 追加，bug claim 照常進 cohort（不給排除通道） |
+| m5-owner-54 | 2026-10-26 | Q-E1 target／證據分支 | 採 (a)：從 RC source commit 切 m5-trial（cohort target，主 agent 原樣 fast-forward 推送）、m5-inject（只在受管 repo、永不推送）、m5-evidence（證據）；依編排者建議不設 m5-trial 的 GitHub 分支保護，改由 X3 bypass-audit 逐 commit 比對把關（M4 已於 PR #6 進 main，但 cohort 需 M5 程式，仍不以 main 為 target） |
+| m5-owner-55 | 2026-10-26 | Q-E6 無第三方連線的證據等級 | 採 (a)：host 端 conntrack 事件＋SNI／DNS 摘要為必要證據、容器取樣器為輔助交叉；SP5 已證實可行，QUIC（UDP 443）無 SNI 時以 DNS 查詢名對應並於報告註明 |
+| m5-owner-56 | 2026-10-26 | Q-E10 hot upgrade 出關證據 | 採 (a)：每次 hot upgrade 後在新 build 重跑凍結的 F-RC1 必要子集（C4 parity、F-SEC2、探針與取樣器 smoke），報表依 build 分組，出關要求最後一個 build 通過；需 migration 的修正仍作廢；子集清單入凍結、隨 T1 前批次簽核 |
+| m5-owner-57 | 2026-10-26 | Q-F1 子 claim 數值 | 採 (a)：cohort 授權範本不允許子 claim（None）；coverage research 範本 allowed_children＝宣告的 producer、每子＝父 budget 30%、合計 90%、max_children 4；child_allowance_cap 每子 30% |
+| m5-owner-58 | 2026-10-26 | Q-F2 JEV 費用與速率上限 | owner：「jev暫時先無上限，等thala正式開工後再從總用量評估要設多少」→ monthly_cost_cap 允許明示 `unlimited`（缺欄或 0 仍 fail-closed 不註冊，避免設定遺漏被當成無上限）；用量照常記帳與報表；max_calls_per_hour 120 保留為迴圈失控保護（非費用上限，owner 有異議再拿掉）；金鑰用 owner 既有 TypeSafe key 經 sync-creds 單檔交付；影響 WP14（未開工） |
+| m5-owner-59 | 2026-10-26 | Q-F3 judgment provider 成本與 X7 | 採 (a)：不進 X7 判定比值；另列 judgment_provider_cost_micros 與含此項的比值（只報不判）；M6 JEV 參與決策時再計入 |
+| m5-owner-60 | 2026-10-26 | Q-F4 follow-up issue 讀回參數 | 採 (a)：follow_up_issue_authors＝["hamanpaul"]、follow_up_check_max_age_secs 86400、break_glass_event_gap_secs 1800（入凍結）。owner 追加：「comment 需加註agent & 模型」→ 主 agent 或任何 agent 代 owner 帳號在 GitHub 開的 issue、comment、PR 內文，一律註明產生的 agent（harness）與模型 |
+| m5-owner-61 | 2026-10-26 | TPM／RPM 配額來源（m5-owner-48 追問） | owner：「配額不知道，用 T0 的 429 反推」→ T0 以起始 per_provider 上限（google_vertex 2、anthropic 3）跑，逐 provider 記 429 次數與 retry-after；出現持續 429 則該 provider 上限降 1 再驗；最終上限與觀測依據入凍結，隨 T1 前批次簽核 |
+| m5-owner-62 | 2026-10-26 | 試跑是否納入 OpenAI 模型（codex luna／sol） | 採 (a)：維持 m5-owner-5，codex 不進 M5 試跑（容器 codex dispatch_enabled=false 至 M6）；copilot 上的 gpt 模型 owner 訂閱不可用（m5-owner-35） |
+| m5-owner-63 | 2026-10-26 | Q-D3 tier 表定案（修訂 m5-owner-36 的「依分數排定」） | patchmud pilot（effort high，6 題）分不出高低：claude haiku 5.5 91.3、copilot mai-code-1.1-flash 90.7、claude sonnet 5.5 90.2、pi gemini-4-argon 82.8（完成題 91.9；1 題牆鐘截斷、1 題 Vertex 429）→ 改依模型等級排，evidence_source＝OwnerAssignment（revision `m5-owner-63`），patchmud 分數為輔證：Tier1＝claude:claude-haiku-5-5、copilot:mai-code-1.1-flash；Tier2＝pi:gemini-4-argon；Tier3＝claude:claude-sonnet-5-5（只當 reviewer）。builder haiku／mai-code → reviewer argon 或 sonnet；builder argon → reviewer sonnet；copilot 不再是單點 reviewer。入凍結、隨 T1 前批次簽核 |
 
 ### 14.4 阻擋程度對帳（機械清點；r5）
 

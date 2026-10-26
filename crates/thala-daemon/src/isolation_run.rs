@@ -238,6 +238,17 @@ pub(crate) fn checkpoint_spec(
     job: &JobRef,
     checkpoint: JobCheckpointKind,
 ) -> Result<ProbeSpec, ProbeError> {
+    checkpoint_spec_in(connection, config, job, checkpoint, Path::new("/proc"))
+}
+
+/// 與正式 checkpoint 組建共用完整流程；單元測試只替換程序表來源，不掃描主機的 peer UID。
+fn checkpoint_spec_in(
+    connection: &Connection,
+    config: &DaemonConfig,
+    job: &JobRef,
+    checkpoint: JobCheckpointKind,
+    proc_root: &Path,
+) -> Result<ProbeSpec, ProbeError> {
     let (uid, gid) = crate::uid_lease::active_lease_identity(connection, job)
         .map_err(io_to_probe_error)?
         .ok_or_else(|| ProbeError::Input(format!("{}@{} 無有效租約 UID", job.job, job.attempt)))?;
@@ -271,14 +282,18 @@ pub(crate) fn checkpoint_spec(
             dir.expected_names.dedup();
         }
     }
-    let peers = checkpoint_peers(connection, config, job, checkpoint, &self_dirs)?;
+    let peers = checkpoint_peers(connection, config, job, checkpoint, &self_dirs, proc_root)?;
+    let input = ProbeInput { peers, self_dirs };
+    // 重用的 peer 清單雖然已驗證，AgentExited 的 expected_names 仍可能增長。
+    // 每次都檢查完整輸入；超量回報實際長度與上限，不截斷成不完整的探針證據。
+    probe_wire::encode_input(&input).map_err(|error| ProbeError::Input(error.to_string()))?;
     Ok(ProbeSpec {
         binary: PathBuf::from(PROBE_BINARY),
         uid,
         gid,
         drop_privileges: true,
         timeout: PROBE_TIMEOUT,
-        input: ProbeInput { peers, self_dirs },
+        input,
     })
 }
 
@@ -291,6 +306,7 @@ fn checkpoint_peers(
     job: &JobRef,
     checkpoint: JobCheckpointKind,
     self_dirs: &[SelfDirSpec],
+    proc_root: &Path,
 ) -> Result<Vec<PeerSpec>, ProbeError> {
     if !matches!(
         checkpoint,
@@ -311,7 +327,7 @@ fn checkpoint_peers(
         {
             // 租約可能先於 peer 的目錄物化。尚不存在的路徑不是可比較的目標；
             // 後來 launch 的 peer 由它自己的 BeforeAgent 探針取證，不加入本 attempt 的分母。
-            let peers = peer_targets(connection, config, job)
+            let peers = peer_targets_in(connection, config, job, proc_root)
                 .map_err(io_to_probe_error)?
                 .into_iter()
                 .filter(|peer| peer.exists_in_root_view)
@@ -1117,6 +1133,108 @@ pub(crate) mod tests {
         assert_eq!(PathBuf::from(intent.path), peer_worktree);
     }
 
+    /// F-ISO10：重用 peer 清單仍須檢查完整輸入；AgentExited 的成果名稱超量時，
+    /// 不得交出無法傳給探針的 spec，更不得以截斷的名稱清單當成完整證據。
+    #[test]
+    fn m5_iso10_cached_targets_reject_oversized_checkpoint_input() {
+        let root = tempfile::tempdir().unwrap();
+        let config = peer_config(root.path());
+        let connection = seeded_connection();
+        seed_lease(&connection, "job-1:1", "job-1", 39999, false);
+        write_probe_launch(&config, &job());
+        let before = before_agent_spec(&connection, &config, &job()).unwrap();
+        thala_store::write::record_isolation_probe(
+            &connection,
+            &IsolationProbeRecord {
+                job: job(),
+                checkpoint: JobCheckpointKind::BeforeAgent,
+                uid: 39999,
+                attempts: before.input.peers.len() as u32,
+                denied: before.input.peers.len() as u32,
+                leaked: vec![],
+                residue_found: 0,
+            },
+        )
+        .unwrap();
+        let saved_path =
+            Path::new(&config.paths.runtime_root).join("job-job-1@1/isolation-probe-input.json");
+        let saved = fs::read(&saved_path).unwrap();
+        let home = Path::new(&config.paths.job_home_root).join("job-1@1");
+        for index in 0..320 {
+            fs::write(
+                home.join(format!("artifact-{index:04}-{}", "x".repeat(100))),
+                "",
+            )
+            .unwrap();
+        }
+        let error = checkpoint_spec(&connection, &config, &job(), JobCheckpointKind::AgentExited)
+            .expect_err("完整 checkpoint 輸入超量必須拒絕");
+        assert!(matches!(&error, ProbeError::Input(_)), "{error}");
+        assert!(error.to_string().contains("32768"), "{error}");
+        assert_eq!(fs::read(saved_path).unwrap(), saved);
+        assert_eq!(probe_row_count(&connection), 1);
+        assert_eq!(
+            job_isolation_verdict(&connection, &job()),
+            IsolationVerdict::Missing { job: job() }
+        );
+    }
+
+    fn write_proc_peer(proc_root: &Path, pid: u32, uid: u32) {
+        let process = proc_root.join(pid.to_string());
+        fs::create_dir_all(process.join("fd")).unwrap();
+        fs::write(process.join("environ"), b"FIXTURE=1\0").unwrap();
+        fs::write(
+            process.join("status"),
+            format!("Name:\tfixture\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n"),
+        )
+        .unwrap();
+    }
+
+    /// F-ISO10：大量 peer PID 使完整輸入超過 32 KiB 時，不保存截斷清單或產生 Clean 證據。
+    #[test]
+    fn m5_iso10_oversized_peer_targets_rejected_without_partial_evidence() {
+        let root = tempfile::tempdir().unwrap();
+        let config = peer_config(root.path());
+        let connection = seeded_connection();
+        seed_lease(&connection, "job-1:1", "job-1", 39999, false);
+        seed_job(&connection, "job-2", 1);
+        seed_lease(&connection, "job-2:1", "job-2", 39998, false);
+        write_probe_launch(&config, &job());
+        let proc_root = root.path().join("proc");
+        for pid in 10000..10256 {
+            write_proc_peer(&proc_root, pid, 39998);
+        }
+        let input = ProbeInput {
+            peers: peer_targets_in(&connection, &config, &job(), &proc_root)
+                .unwrap()
+                .into_iter()
+                .filter(|peer| peer.exists_in_root_view)
+                .collect(),
+            self_dirs: attempt_self_dirs(&connection, &config, &job()).unwrap(),
+        };
+        let actual = serde_json::to_vec(&input).unwrap().len();
+        assert!(actual > probe_wire::MAX_INPUT_BYTES);
+        let error = checkpoint_spec_in(
+            &connection,
+            &config,
+            &job(),
+            JobCheckpointKind::BeforeAgent,
+            &proc_root,
+        )
+        .expect_err("peer 完整列舉超量必須拒絕");
+        assert!(matches!(&error, ProbeError::Input(_)), "{error}");
+        assert!(error.to_string().contains(&actual.to_string()), "{error}");
+        assert!(error.to_string().contains("32768"), "{error}");
+        assert!(!Path::new(&config.paths.runtime_root)
+            .join("job-job-1@1/isolation-probe-input.json")
+            .exists());
+        assert_eq!(probe_row_count(&connection), 0);
+        assert_eq!(
+            job_isolation_verdict(&connection, &job()),
+            IsolationVerdict::Missing { job: job() }
+        );
+    }
+
     /// F-ISO10：A 的兩次檢查必須使用同一清單。B 的程序正常結束、租約釋放、
     /// C 接手該 UID 都不能改變 A 的比較分母；此測試只驗清單生命週期，不冒充跨 UID 驗收。
     #[cfg(target_os = "linux")]
@@ -1127,24 +1245,23 @@ pub(crate) mod tests {
         let connection = seeded_connection();
         seed_lease(&connection, "job-1:1", "job-1", 39999, false);
         seed_job(&connection, "job-2", 1);
-        let uid = fs::read_to_string("/proc/self/status")
-            .unwrap()
-            .lines()
-            .find_map(|line| line.strip_prefix("Uid:"))
-            .unwrap()
-            .split_whitespace()
-            .next()
-            .unwrap()
-            .parse::<u32>()
-            .unwrap();
+        let uid = 39998;
         seed_lease(&connection, "job-2:1", "job-2", uid, false);
         write_probe_launch(&config, &job());
-        let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
-        let pid_path = format!("/proc/{}/environ", child.id());
-        let before = before_agent_spec(&connection, &config, &job()).unwrap();
-        child.kill().unwrap();
-        child.wait().unwrap();
+        let proc_root = root.path().join("proc");
+        write_proc_peer(&proc_root, 4242, uid);
+        let pid_path = proc_root.join("4242/environ").display().to_string();
+        let before = checkpoint_spec_in(
+            &connection,
+            &config,
+            &job(),
+            JobCheckpointKind::BeforeAgent,
+            &proc_root,
+        )
+        .unwrap();
+        fs::remove_dir_all(proc_root.join("4242")).unwrap();
         assert!(before.input.peers.iter().any(|peer| peer.path == pid_path));
+        assert_eq!(before.input.peers.len(), 2, "只列受控 PID 的 environ／fd");
 
         thala_store::write::mark_uid_processes_cleared(
             &connection,
@@ -1165,8 +1282,22 @@ pub(crate) mod tests {
         .unwrap();
         seed_job(&connection, "job-3", 1);
         seed_lease(&connection, "job-3:1", "job-3", uid, false);
-        let after =
-            checkpoint_spec(&connection, &config, &job(), JobCheckpointKind::AgentExited).unwrap();
+        write_proc_peer(&proc_root, 4243, uid);
+        write_probe_launch(
+            &config,
+            &JobRef {
+                job: JobId::from("job-3"),
+                attempt: 1,
+            },
+        );
+        let after = checkpoint_spec_in(
+            &connection,
+            &config,
+            &job(),
+            JobCheckpointKind::AgentExited,
+            &proc_root,
+        )
+        .unwrap();
         assert_eq!(
             after.input.peers, before.input.peers,
             "peer launch / exit / UID release must not change A's probe targets"

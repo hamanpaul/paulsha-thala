@@ -361,18 +361,32 @@ fn harvest_job(
     // §13.4 harvest 讀 worktree 前一刻（WP8-4）：BeforeHarvest 摘要與 WorktreeChanged 判定。
     // store 寫入失敗（含自動介入列）回傳 Err，harvest 下一輪重試，不在未判定時放行讀取。
     if let Some(worktree) = launch.worktree_path.as_deref() {
-        for verdict in crate::worktree_digest::before_harvest(
+        let verdicts = crate::worktree_digest::before_harvest(
             connection,
             &job.r#ref,
             &job.claim,
             Path::new(worktree),
             Path::new(&config.paths.state_dir),
             now,
-        )? {
+        )?;
+        for verdict in &verdicts {
             eprintln!(
                 "[thala] worktree verdict for {}@{}: {verdict:?}",
                 job.r#ref.job, job.r#ref.attempt
             );
+        }
+        if verdicts.iter().any(|verdict| {
+            matches!(
+                verdict,
+                thala_domain::intervention::WitnessVerdict::WorktreeChanged { .. }
+            )
+        }) {
+            m5_worktree_harvest::record_doctor(config, job)?;
+            // I-WSD：以既有 Sandbox recovery 持久化 suspect、阻擋 claim；在 candidate
+            // 匯入或 builder ref 更新前拒絕成果，並撤去先前組好的 reviewer/gate evidence。
+            result.outcome = JobOutcome::Failed(FailureClass::Sandbox);
+            evidence = None;
+            quality_record = None;
         }
     }
     #[allow(unused_mut)]
@@ -4915,6 +4929,39 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+/// M5 WP8：I-WSD 的持久化 doctor（§6.6 第 6 點）。
+mod m5_worktree_harvest {
+    use std::io;
+    use std::path::Path;
+
+    use thala_domain::job::Job;
+    use thala_domain::projection::{DoctorEntry, DoctorKind};
+
+    use crate::config::DaemonConfig;
+
+    pub(super) fn record_doctor(config: &DaemonConfig, job: &Job) -> io::Result<()> {
+        let state = Path::new(&config.paths.state_dir);
+        let mut entries: Vec<DoctorEntry> =
+            match crate::envelope_io::read_json(state.join("daemon-doctor.json")) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+                Err(error) => return Err(error),
+            };
+        let entry = DoctorEntry {
+            kind: DoctorKind::WorktreeChangedBeforeHarvest,
+            claim: Some(job.claim.clone()),
+            job: Some(job.r#ref.clone()),
+            detail: "AgentExited 與 BeforeHarvest worktree 摘要不同或缺列；job suspect，成果不採納"
+                .into(),
+        };
+        if !entries.contains(&entry) {
+            entries.push(entry);
+            crate::envelope_io::write_doctor_entries(state, &entries)?;
+        }
+        Ok(())
     }
 }
 

@@ -885,6 +885,236 @@ fn wsd1_interventions(connection: &rusqlite::Connection) -> Vec<Wsd1Intervention
         .collect()
 }
 
+// F-WSD1：透過真的 Core harvest 與 SQLite 回讀驗證處置，不只驗摘要 helper。
+// 工作樹由測試 UID 擁有，故不需 root；不代表 WP18 的容器／root 驗收。
+#[test]
+fn m5_wsd1_harvest_marks_changed_reviewer_suspect_and_blocks_claim() {
+    use thala_domain::intervention::JobCheckpointKind;
+    use thala_domain::job::{FailureClass, JobOutcome, LaunchRecord};
+    use thala_domain::next_step::{BlockedReason, Derivation, NextAction};
+    use thala_domain::projection::{DoctorEntry, DoctorKind};
+
+    for scenario in ["changed", "missing", "clean"] {
+        let fixture = common::harvest::CoreHarvestFixture::reviewer_for_core_confirm4(&format!(
+            "wsd1-{scenario}"
+        ));
+        let worktree = &fixture.runtime.repo_dir;
+        let state = Path::new(&fixture.config.paths.state_dir);
+        let launch_path = Path::new(&fixture.config.paths.runtime_root)
+            .join(format!(
+                "job-{}@{}",
+                fixture.job.r#ref.job, fixture.job.r#ref.attempt
+            ))
+            .join("launch.json");
+        let mut launch: LaunchRecord = thala_daemon::envelope_io::read_json(&launch_path).unwrap();
+        launch.worktree_path = Some(worktree.to_string_lossy().into_owned());
+        thala_daemon::envelope_io::write_json_atomic(&launch_path, &launch).unwrap();
+        fixture.update_terminal(|terminal| {
+            terminal.workspace_check = Some(thala_domain::job::WorkspaceCheckFacts {
+                head_branch: None,
+                head_commit: launch.launch_commit.clone(),
+                head_descends_from_launch: true,
+                registered_branch: None,
+                worktrees_after: Default::default(),
+                seed_digests_after: launch.seed_digests.clone(),
+            });
+        });
+        thala_daemon::worktree_digest::record_checkpoint(
+            &fixture.connection,
+            &fixture.job.r#ref,
+            JobCheckpointKind::AgentExited,
+            worktree,
+            state,
+            200,
+        )
+        .unwrap();
+        let git = thala_git::cli::GitCli::open(worktree).unwrap();
+        match scenario {
+            "changed" => fs::write(worktree.join("after-agent.txt"), "outside change\n").unwrap(),
+            // 只令 launch 路徑不可讀，Core 仍可開啟受管 repo。
+            "missing" => {
+                launch.worktree_path = Some(
+                    worktree
+                        .join("missing-worktree")
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+                thala_daemon::envelope_io::write_json_atomic(&launch_path, &launch).unwrap();
+            }
+            "clean" => {}
+            _ => unreachable!(),
+        }
+        common::wp10_harvest::confirm_synthetic_exit(&fixture);
+        fixture.collect_with_real_core();
+
+        // 新連線回讀持久化結果；suspect 沿用既有 Sandbox recovery 契約。
+        let reopened =
+            thala_store::connection::open_read_only(Path::new(&fixture.config.paths.state_db))
+                .unwrap();
+        let facts = thala_store::facts::load_claim_facts(&reopened, &fixture.job.claim).unwrap();
+        let result = facts
+            .pending_results
+            .iter()
+            .find(|result| result.binding.job == fixture.job.r#ref)
+            .unwrap();
+        if scenario == "clean" {
+            assert!(matches!(result.outcome, JobOutcome::Completed { .. }));
+            assert!(fixture.evidence().is_some_and(|evidence| evidence.accepted));
+            assert!(wsd1_interventions(&reopened).is_empty());
+            continue;
+        }
+        assert_eq!(
+            result.outcome,
+            JobOutcome::Failed(FailureClass::Sandbox),
+            "{scenario}"
+        );
+        assert!(
+            fixture.evidence().is_none(),
+            "{scenario}: suspect evidence must not be adopted"
+        );
+        let quality_rows: i64 = reopened
+            .query_row("SELECT count(*) FROM review_quality", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(quality_rows, 0, "suspect reviewer must not produce quality");
+        let interventions = wsd1_interventions(&reopened);
+        assert_eq!(interventions.len(), 1, "{scenario}: one durable BreakGlass");
+        assert_eq!(interventions[0].0, "break_glass");
+        assert_eq!(interventions[0].2, "[\"direct_workspace\"]");
+        assert_eq!(
+            interventions[0].3.as_deref(),
+            Some(fixture.job.claim.as_ref())
+        );
+        let doctors: Vec<DoctorEntry> =
+            thala_daemon::envelope_io::read_json(state.join("daemon-doctor.json")).unwrap();
+        assert_eq!(
+            doctors
+                .iter()
+                .filter(
+                    |entry| entry.kind == DoctorKind::WorktreeChangedBeforeHarvest
+                        && entry.job.as_ref() == Some(&fixture.job.r#ref)
+                        && entry.claim.as_ref() == Some(&fixture.job.claim)
+                )
+                .count(),
+            1,
+            "{scenario}"
+        );
+        let Derivation::Continue(step) = thala_domain::next_step::derive_next_step(
+            &facts,
+            &git,
+            &thala_domain::ports::DeterministicFallback,
+        ) else {
+            panic!("suspect claim must remain open");
+        };
+        assert!(
+            step.actions().iter().any(|action| matches!(
+                action,
+                NextAction::Blocked {
+                    reason: BlockedReason::JobRecoveryBlocked(FailureClass::Sandbox)
+                }
+            )),
+            "{scenario}: {:?}",
+            step.actions()
+        );
+    }
+}
+
+#[test]
+fn m5_wsd1_harvest_does_not_retain_changed_builder_output() {
+    use thala_domain::candidate::CandidateOrigin;
+    use thala_domain::intervention::JobCheckpointKind;
+    use thala_domain::job::{FailureClass, JobOutcome, LaunchRecord};
+
+    for changed in [true, false] {
+        let (runtime, config, connection, job) = common::worktree_cleanup::ready_builder_fixture();
+        let scenario_path = config.inherited_env.get("THALA_FAKE_SCENARIO").unwrap();
+        let mut scenario: Value =
+            serde_json::from_slice(&fs::read(scenario_path).unwrap()).unwrap();
+        scenario["model"] = json!(job.agent_model.model);
+        scenario["write_file"] = json!("agent-output.txt");
+        scenario["write_content"] = json!("agent output\n");
+        scenario["git_actions"] = json!([
+            ["add", "agent-output.txt"],
+            ["commit", "--quiet", "-m", "agent output"]
+        ]);
+        fs::write(scenario_path, serde_json::to_vec(&scenario).unwrap()).unwrap();
+        let instance = thala_store::facts::load_runtime_instance(&connection)
+            .unwrap()
+            .unwrap();
+        let mut wrappers = common::core_loop::launch_fake_ready_job(
+            &config,
+            &connection,
+            &instance.runtime_instance_id,
+            &job,
+        )
+        .unwrap();
+        assert_eq!(wrappers.len(), 1);
+        assert!(wrappers.remove(0).wait().unwrap().success());
+        let launch: LaunchRecord = thala_daemon::envelope_io::read_json(
+            Path::new(&config.paths.runtime_root)
+                .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt))
+                .join("launch.json"),
+        )
+        .unwrap();
+        let worktree = Path::new(launch.worktree_path.as_ref().unwrap());
+        thala_store::write::record_process_tree_exit(
+            &connection,
+            &job.r#ref,
+            &instance.runtime_instance_id,
+            "tree_exited",
+        )
+        .unwrap();
+        thala_daemon::worktree_digest::record_checkpoint(
+            &connection,
+            &job.r#ref,
+            JobCheckpointKind::AgentExited,
+            worktree,
+            Path::new(&config.paths.state_dir),
+            200,
+        )
+        .unwrap();
+        if changed {
+            fs::write(worktree.join("after-agent.txt"), "outside change\n").unwrap();
+        }
+        common::worktree_cleanup::harvest_with_core_at_cut(
+            &runtime,
+            &config,
+            &connection,
+            &job.r#ref,
+            &instance.runtime_instance_id,
+        )
+        .unwrap();
+        let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+        let result = facts
+            .pending_results
+            .iter()
+            .find(|result| result.binding.job == job.r#ref)
+            .unwrap();
+        let retained = facts.candidates.iter().any(|candidate| matches!(
+            &candidate.lineage.origin, CandidateOrigin::JobOutput(origin) if origin == &job.r#ref
+        ));
+        if changed {
+            assert_eq!(result.outcome, JobOutcome::Failed(FailureClass::Sandbox));
+            assert!(
+                !retained,
+                "suspect builder must not produce an accepted candidate"
+            );
+            let git = thala_git::cli::GitCli::open(&runtime.repo_dir).unwrap();
+            assert!(
+                git.local_branches(&format!("thala/{}/{}/", job.claim, job.stage))
+                    .unwrap()
+                    .is_empty(),
+                "suspect builder must not advance its branch ref"
+            );
+        } else {
+            assert!(
+                matches!(result.outcome, JobOutcome::Completed { .. }),
+                "{result:?}"
+            );
+            assert!(retained, "clean builder output must still be retained");
+        }
+    }
+}
+
 #[test]
 fn m5_wsd1_worktree_changed_between_agent_exit_and_harvest_detected() {
     use thala_domain::intervention::{JobCheckpointKind, WitnessVerdict};

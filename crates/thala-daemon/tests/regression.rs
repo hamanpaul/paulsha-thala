@@ -1293,6 +1293,19 @@ fn c3_1338_live_restart_always_has_exit() {
     let (runtime, mut config, connection, job) = common::launch_recovery::ready_launch_fixture();
     config.tick_interval_ms = 10;
     config.worktree_capacity = 8;
+    // m5-owner-37：本測試需要兩個 Codex job 並行；兩張 active claim 的訂閱授權皆設為 8。
+    let mut authorization = thala_store::facts::load_claim_facts(&connection, &job.claim)
+        .unwrap()
+        .authorization;
+    authorization.version += 1;
+    authorization.max_concurrent_jobs_per_subscription = 8;
+    thala_store::write::insert_authorization_version(
+        &connection,
+        &job.claim,
+        authorization.version,
+        &authorization,
+    )
+    .unwrap();
     let scenario_path = config
         .inherited_env
         .get("THALA_FAKE_SCENARIO")

@@ -756,7 +756,23 @@ fn launch_one_inner(
     let skills =
         thala_store::facts::load_skill_list_by_digest(connection, &job.input.skill_list_digest)
             .map_err(store_io)?;
-    let slot_usage = thala_store::facts::load_slot_usage(connection).map_err(store_io)?;
+    let mut slot_usage = thala_store::facts::load_slot_usage(connection).map_err(store_io)?;
+    slot_usage.launched_per_provider = match launched_per_provider(connection, &config.api_profiles)
+    {
+        Ok(counts) => counts,
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+            thala_store::write::record_launch_refusals(connection, &job.r#ref, &[])
+                .map_err(store_io)?;
+            doctor_entries.push(DoctorEntry {
+                kind: thala_domain::projection::DoctorKind::AgentUnavailable,
+                claim: Some(job.claim.clone()),
+                job: Some(job.r#ref.clone()),
+                detail: format!("launch provider classification failed: {error}"),
+            });
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
     let latest_authorization = initial_facts
         .latest_authorization
         .as_ref()
@@ -790,14 +806,58 @@ fn launch_one_inner(
         return Ok(());
     }
     let needs_worktree = stage_needs_worktree(job, stage);
-    if !thala_domain::job::launch_capacity_ok(
+    let harness = (job.agent_model != thala_domain::authorization::AgentModel::local_gate())
+        .then_some(job.agent_model.harness.as_str());
+    // pi 的 None 是 profile 缺失、重複或不合法，必須 fail-closed（§8.2 第 3 點、F-LIM2）。
+    // 只有 Some(Unclassified)（合法 LiteLLM）與非 pi 的 None 略過 per_provider 維度。
+    let provider = match thala_domain::measurement::provider_of(
+        &job.agent_model,
+        &config.api_profiles,
+    ) {
+        Some(thala_domain::measurement::ProviderClassKind::Classified(provider)) => Some(provider),
+        Some(thala_domain::measurement::ProviderClassKind::Unclassified) => None,
+        None if job.agent_model.harness == "pi" => {
+            thala_store::write::record_launch_refusals(connection, &job.r#ref, &[])
+                .map_err(store_io)?;
+            doctor_entries.push(DoctorEntry {
+                kind: thala_domain::projection::DoctorKind::AgentUnavailable,
+                claim: Some(job.claim.clone()),
+                job: Some(job.r#ref.clone()),
+                detail: format!(
+                    "launch provider classification failed: pi job 的 profile 缺失、重複或不合法：{}",
+                    job.agent_model.model
+                ),
+            });
+            return Ok(());
+        }
+        None => None,
+    };
+    let active_auths = load_active_authorizations(connection)?;
+    let mut auth_refs: Vec<&thala_domain::authorization::Authorization> =
+        active_auths.iter().collect();
+    auth_refs.push(latest_authorization);
+    let (global, per_subscription, per_provider) =
+        thala_domain::measurement::effective_concurrency_limit(
+            &auth_refs,
+            config.concurrency_limits.as_ref(),
+            harness,
+            provider,
+        );
+    if !thala_domain::measurement::launch_capacity_within(
         &slot_usage,
         job,
+        provider,
         needs_worktree,
         false,
-        latest_authorization,
+        global,
+        per_subscription,
+        per_provider,
         config.worktree_capacity,
     ) {
+        // Capacity can change while this job waits in Ready. Persist the refusal even though
+        // the five LaunchRecheck conditions still hold, as for other preparation refusals.
+        thala_store::write::record_launch_refusals(connection, &job.r#ref, &[])
+            .map_err(store_io)?;
         return Ok(());
     }
     let mut resolved_checkout = None;
@@ -1020,6 +1080,8 @@ fn launch_one_inner(
     if !gate_job {
         let payload_path = absolute_path(&job_home)?.join("payload.json");
         let quality_prompt_revision = config.quality_prompt_revision.clone();
+        let resolution_diff =
+            conflict_resolution_review_diff(initial_facts, job, Path::new(&config.repo_dir))?;
         let mut prompt = build_prompt(
             initial_facts,
             stage,
@@ -1028,6 +1090,7 @@ fn launch_one_inner(
             &receipt.skills,
             usage_reporting,
             &quality_prompt_revision,
+            resolution_diff.as_deref(),
         );
         if config.deployment == crate::config::DeploymentKind::Container
             && stage.persona == thala_domain::persona::Persona::Builder
@@ -1565,6 +1628,73 @@ fn m5_config_probe_hook() {}
 /// §13.4「prompt 段」：build_prompt 檔尾（WP13 實作）。
 fn m5_prompt_section_hook() {}
 
+/// P4 review is bound to this job's resolution candidate, not the claim's full work-diff.
+fn conflict_resolution_review_diff(
+    facts: &ClaimFacts,
+    job: &Job,
+    repo_dir: &Path,
+) -> io::Result<Option<String>> {
+    use thala_domain::candidate::{CandidateIdentity, CandidateOrigin};
+
+    if job.persona != thala_domain::persona::Persona::Reviewer {
+        return Ok(None);
+    }
+    let Some(candidate) = job.input.candidate_input.as_ref().and_then(|id| {
+        facts
+            .candidates
+            .iter()
+            .find(|candidate| &candidate.id == id)
+    }) else {
+        return Ok(None);
+    };
+    let CandidateOrigin::ConflictResolution { ship_candidate, .. } = &candidate.lineage.origin
+    else {
+        return Ok(None);
+    };
+    let ship = facts
+        .ship_candidates
+        .iter()
+        .find(|ship| &ship.id == ship_candidate)
+        .ok_or_else(|| {
+            invalid_data("resolution reviewer is missing its conflict ship candidate")
+        })?;
+    let CandidateIdentity::Git { tree, .. } = &candidate.identity else {
+        return Err(invalid_data("resolution reviewer requires a Git candidate"));
+    };
+    let git =
+        thala_git::cli::GitCli::open(repo_dir).map_err(|error| invalid_data(error.to_string()))?;
+    let output = git
+        .run_with_timeout(
+            [
+                "-c",
+                "diff.algorithm=myers",
+                "-c",
+                "diff.indentHeuristic=true",
+                "-c",
+                "diff.interHunkContext=0",
+                "diff",
+                "--patch",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--no-renames",
+                "--no-relative",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "--unified=3",
+                ship.result_tree.as_ref(),
+                tree.as_ref(),
+                "--",
+            ],
+            Duration::from_secs(30),
+        )
+        .map_err(|error| invalid_data(error.to_string()))?;
+    String::from_utf8(output.stdout)
+        .map(Some)
+        .map_err(|error| invalid_data(format!("resolution diff is not UTF-8: {error}")))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_prompt(
     facts: &ClaimFacts,
     stage: &Stage,
@@ -1573,6 +1703,7 @@ fn build_prompt(
     materialized_skills: &[(String, thala_domain::digest::Digest)],
     usage_reporting_required: bool,
     quality_prompt_revision: &str,
+    resolution_diff: Option<&str>,
 ) -> String {
     let mut prompt = String::from("# Required skills\n");
     if stage.required_skill_names.is_empty() {
@@ -1652,6 +1783,10 @@ fn build_prompt(
     if stage.persona == thala_domain::persona::Persona::Reviewer {
         prompt.push_str("\n\n# Quality\n");
         prompt.push_str(&reviewer_quality_prompt(quality_prompt_revision));
+        if let Some(diff) = resolution_diff {
+            prompt.push_str("\n\n# Conflict resolution diff\n只審查以下 auto-merge tree → resolved tree 的衝突修正差異：\n");
+            prompt.push_str(diff);
+        }
     }
 
     prompt.push_str("\n\n# Output\n請將結果寫入 `");
@@ -2285,6 +2420,78 @@ fn store_io(error: impl std::fmt::Display) -> io::Error {
     io::Error::other(error.to_string())
 }
 
+/// 載入所有 active claim（占 slot：current Ready 或 launched 未收取）的最新授權版本。
+fn load_active_authorizations(
+    connection: &Connection,
+) -> io::Result<Vec<thala_domain::authorization::Authorization>> {
+    let mut statement = connection
+        .prepare(
+            "SELECT a.content_json FROM authorization a
+             WHERE a.version = (SELECT max(b.version) FROM authorization b WHERE b.claim_id = a.claim_id)
+               AND a.claim_id IN (
+                 SELECT j.claim_id FROM jobs j
+                 WHERE (j.state = 'ready' AND j.is_current = 1)
+                    OR (j.state = 'launched' AND j.terminal_collected = 0)
+               )",
+        )
+        .map_err(store_io)?;
+    let rows = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(store_io)?;
+    let mut auths = Vec::new();
+    for row in rows {
+        let raw = row.map_err(store_io)?;
+        let auth = serde_json::from_str::<thala_domain::authorization::Authorization>(&raw)
+            .map_err(|error| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("failed to deserialize active authorization: {error}"),
+                )
+            })?;
+        auths.push(auth);
+    }
+    Ok(auths)
+}
+
+/// 依 daemon `api_profiles` 計算所有 launched 未收取 job 的逐 provider 計數（補齊 store 無法判定的 pi profile）。
+fn launched_per_provider(
+    connection: &Connection,
+    profiles: &[thala_domain::agent::ApiProfileRecord],
+) -> io::Result<BTreeMap<thala_domain::trial::ProviderKind, u32>> {
+    let mut statement = connection
+        .prepare(
+            "SELECT agent_harness, agent_model FROM jobs
+             WHERE state = 'launched' AND terminal_collected = 0",
+        )
+        .map_err(store_io)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok(thala_domain::authorization::AgentModel {
+                harness: row.get(0)?,
+                model: row.get(1)?,
+            })
+        })
+        .map_err(store_io)?;
+    let mut counts = BTreeMap::new();
+    for row in rows {
+        let model = row.map_err(store_io)?;
+        match thala_domain::measurement::provider_of(&model, profiles) {
+            Some(thala_domain::measurement::ProviderClassKind::Classified(provider)) => {
+                *counts.entry(provider).or_insert(0_u32) += 1;
+            }
+            None if model.harness == "pi" => {
+                return Err(invalid_data(format!(
+                    "pi job 的 profile 缺失、重複或不合法：{}",
+                    model.model
+                )));
+            }
+            // Legal unclassified profiles and legacy non-pi harnesses have no provider slot.
+            Some(thala_domain::measurement::ProviderClassKind::Unclassified) | None => {}
+        }
+    }
+    Ok(counts)
+}
+
 fn invalid_data(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
@@ -2401,6 +2608,7 @@ mod prompt_contract_tests {
             &materialized,
             true,
             "prompt-contract",
+            None,
         );
         let headings = prompt
             .lines()
@@ -2459,6 +2667,7 @@ mod prompt_contract_tests {
             &materialized,
             true,
             "prompt-contract",
+            None,
         );
         let required_skills = prompt_without_skills
             .split("# Required skills\n")
@@ -2495,6 +2704,7 @@ mod prompt_contract_tests {
             &materialized,
             true,
             "prompt-contract",
+            None,
         );
         let skills = reporting
             .split("\n# Skills\n")
@@ -2538,6 +2748,7 @@ mod prompt_contract_tests {
             &materialized,
             false,
             "prompt-contract",
+            None,
         );
         let skills = no_reporting
             .split("\n# Skills\n")
@@ -2555,6 +2766,7 @@ mod prompt_contract_tests {
             &[],
             true,
             "prompt-contract",
+            None,
         );
         let skills = empty
             .split("\n# Skills\n")
@@ -2585,6 +2797,7 @@ mod prompt_contract_tests {
             &[],
             true,
             "m5-quality-1",
+            None,
         );
 
         // §13.4 共同：「# Quality」段存在、包含版本號與四維度提示、並明訂 quality 不影響 findings / verdict。
@@ -2629,6 +2842,7 @@ mod prompt_contract_tests {
             &[],
             true,
             "m5-quality-1",
+            None,
         );
         assert!(
             !build_prompt_text.contains("# Quality"),
@@ -2662,6 +2876,7 @@ mod prompt_contract_tests {
             &[],
             true,
             "rev-a",
+            None,
         );
         let prompt_b = build_prompt(
             &facts,
@@ -2671,6 +2886,7 @@ mod prompt_contract_tests {
             &[],
             true,
             "rev-b",
+            None,
         );
 
         // (1) 兩份 prompt 不相等，且各自含自己的 quality_prompt_revision。

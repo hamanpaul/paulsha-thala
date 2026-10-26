@@ -44,6 +44,8 @@ lockfile 對照：`@earendil-works/pi-coding-agent` 與 `pi-ai` 皆鎖 1.3.0。
 
 1.3.0 與 1.4.0 差異（能從套件資料判斷者）：`@google/genai` 皆 2.21.0；Vertex 相關程式碼的差異在 CHANGELOG 1.4.0 節只有「Vertex OAuth token refresh 暫時性失敗納入自動重試」一項，認證與 provider 字串無變動；1.4.0 新增 `--model` 在多 provider 同模型時優先選有憑證者（`--provider` 仍建議明確指定）。**需在 1.3.0 上複核**：(i) `google-vertex.json` 含 `gemini-4-argon`；(ii) `--provider` 必須搭配 `--model` 的行為；(iii) API key 路徑下 `{location}` 樣板的預設端點（1.4.0：`resolveCustomBaseUrl` 對含 `{location}` 的 baseUrl 回 undefined，由 SDK 使用預設 express 端點）。
 
+**1.3.0 複核結果（2026-10-26，WP9 離線複核；取代上段「需在 1.3.0 上複核」）**：來源為 `docker/harness/package-lock.json` 鎖定的 npm tarball（自既有 npm cache 唯讀取得，擷取前以 lock 的 SHA-512 integrity 驗證；`pi-ai`／`pi-coding-agent` 1.3.0、`@google/genai` 2.21.0）。未執行 pi CLI、未呼叫模型、未用真憑證。三項皆成立：(i) 1.3.0 的 `dist/providers/data/google-vertex.json` 含 provider `google-vertex` 與 `chat:gemini-4-argon`（id `gemini-4-argon`）；(ii) `dist/cli/args.js` 的 `parseArgs` 接受 `--provider google-vertex --model gemini-4-argon`，同版 `docs/cli.md`／`dist/main.js` 規定 `--provider` 必須搭配 `--model`；(iii) `resolveCustomBaseUrl` 遇 `{location}` 樣板回 `undefined`，由 SDK 用預設端點。express API key 走 `GOOGLE_CLOUD_API_KEY`（`createClientWithApiKey` 傳 `vertexai: true`、`apiVersion: v1`，不需 project／location）；服務帳號走 `GOOGLE_APPLICATION_CREDENTIALS`＋project＋location。上游檔案逐 byte 快照與重核方法：`crates/thala-daemon/tests/fixtures/pi-1.3.0/README.md`，測試入口 `cargo test -p thala-daemon --test m5_pi_vertex`（F-VTX1、F-VTX5）。真 Vertex 呼叫、實際端點、IAM／配額與容器驗收由 WP18 執行。
+
 ## SP3 copilot 非互動旗標與憑證形式（WP11 首步）
 
 來源：規格 §9.5 第 1 點。範圍：只用 `--version`、`--help` 類免費命令；owner 啟用前不得送付費 prompt。

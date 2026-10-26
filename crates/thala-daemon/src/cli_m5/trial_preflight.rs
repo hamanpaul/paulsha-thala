@@ -341,27 +341,27 @@ fn trial_branch_readiness(
     }
 }
 
-/// 試跑採用的 reviewer 規則與獨立性（§10.2）：容器預設 ReviewerAboveBuilder；
-/// DifferentAgentModel 下 NoCopilot 角色表無缺口（規格 F-PRE6）。
+/// 試跑採用的 reviewer 規則與獨立性（§10.2）：容器預設 ReviewerAboveBuilder。
 const TRIAL_REVIEWER_RULE: ReviewerTierRuleKind = ReviewerTierRuleKind::ReviewerAboveBuilder;
 const TRIAL_INDEPENDENCE: IndependenceRequirement = IndependenceRequirement::DifferentAgentModel;
 
-/// §10.2 路由角色表：(builder 候選, reviewer 候選)；由凍結的 route_version 決定。
+/// §4.10／m5-owner-62、63 正式 roster：(builder 候選, reviewer 候選)。
+/// Sonnet 只當 reviewer；NoCopilot 排除 Copilot，仍由 Sonnet 審 Argon。
 fn route_roster(route: RouteVersionKind) -> (Vec<AgentModel>, Vec<AgentModel>) {
     let model = |harness: &str, model: &str| AgentModel {
         harness: harness.to_owned(),
         model: model.to_owned(),
     };
     let claude_haiku = model("claude", "claude-haiku-5-5");
-    let pi_haiku = model("pi", "claude-haiku-5-5");
     let pi_argon = model("pi", "gemini-4-argon");
-    match route {
-        RouteVersionKind::Full => (
-            vec![claude_haiku, pi_haiku, pi_argon.clone()],
-            vec![pi_argon, model("copilot", "gpt-5.4")],
-        ),
-        RouteVersionKind::NoCopilot => (vec![claude_haiku, pi_haiku], vec![pi_argon]),
+    let mut builders = vec![claude_haiku, pi_argon.clone()];
+    if route == RouteVersionKind::Full {
+        builders.push(model("copilot", "mai-code-1.1-flash"));
     }
+    (
+        builders,
+        vec![pi_argon, model("claude", "claude-sonnet-5-5")],
+    )
 }
 
 /// 可用模型：discovery 中已安裝且未登出者宣告的 model（與 Core 寫入 `available` 的規則相同）。
@@ -1040,14 +1040,15 @@ mod tests {
             },
             tier,
             evidence_source: CapabilityEvidenceKind::OwnerAssignment,
-            evidence_revision: "unit".into(),
+            evidence_revision: "m5-owner-63".into(),
         };
         let set = CapabilityTierSetRecord {
-            revision: "unit".into(),
+            revision: "m5-owner-63".into(),
             entries: vec![
                 entry("claude", "claude-haiku-5-5", CapabilityTierKind::Tier1),
-                entry("pi", "claude-haiku-5-5", CapabilityTierKind::Tier1),
+                entry("copilot", "mai-code-1.1-flash", CapabilityTierKind::Tier1),
                 entry("pi", "gemini-4-argon", CapabilityTierKind::Tier2),
+                entry("claude", "claude-sonnet-5-5", CapabilityTierKind::Tier3),
             ],
         };
         let available: BTreeSet<AgentModel> = set
@@ -1055,29 +1056,44 @@ mod tests {
             .iter()
             .map(|entry| entry.agent_model.clone())
             .collect();
-        let pi_haiku = AgentModel {
-            harness: "pi".into(),
+        let claude_haiku = AgentModel {
+            harness: "claude".into(),
             model: "claude-haiku-5-5".into(),
         };
-        // 試跑採用的 DifferentAgentModel：NoCopilot 無缺口。
+        let claude_sonnet = AgentModel {
+            harness: "claude".into(),
+            model: "claude-sonnet-5-5".into(),
+        };
+        // 正式 roster 在兩種獨立性規則下均覆蓋全部 builder。
+        for independence in [
+            IndependenceRequirement::DifferentAgentModel,
+            IndependenceRequirement::DifferentHarness,
+        ] {
+            assert_eq!(
+                tier_gaps(RouteVersionKind::Full, &set, &available, &independence),
+                Some(Vec::new())
+            );
+        }
+        let claude_only = BTreeSet::from([claude_haiku.clone(), claude_sonnet]);
+        // 只剩 claude 時，DifferentAgentModel 允許 sonnet 審 haiku。
         assert_eq!(
             tier_gaps(
                 RouteVersionKind::NoCopilot,
                 &set,
-                &available,
+                &claude_only,
                 &IndependenceRequirement::DifferentAgentModel
             ),
             Some(Vec::new())
         );
-        // DifferentHarness：pi haiku 的唯一 reviewer（pi argon）同 harness，列為缺口（漏報的反例）。
+        // DifferentHarness 則不允許同 harness 的 sonnet，必須列出 haiku 缺口。
         assert_eq!(
             tier_gaps(
                 RouteVersionKind::NoCopilot,
                 &set,
-                &available,
+                &claude_only,
                 &IndependenceRequirement::DifferentHarness
             ),
-            Some(vec![pi_haiku])
+            Some(vec![claude_haiku])
         );
         // 可派 reviewer 為空 → 無法判定（fail-closed）。
         assert_eq!(

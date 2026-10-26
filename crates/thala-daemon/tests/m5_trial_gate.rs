@@ -174,11 +174,11 @@ fn m5_wp4_trial_required_flags_are_enforced_by_clap() {
 
 const TARGET_REPO: &str = "hamanpaul/paulsha-thala";
 const OTHER_COMMIT: &str = "2222222222222222222222222222222222222222";
-const TIER_REVISION: &str = "m5-tier-1";
+const TIER_REVISION: &str = "m5-owner-63";
 /// git 內建的空 tree（任何 repo 皆可解析，不需寫入物件）。
 const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
-/// §4.10 試跑起始 tier 表（暫定；Q-D3）：Site 載入的表與凍結 tier_set_digest 共用同一份內容。
+/// §4.10／m5-owner-63 正式 tier 表：Site 載入的表與凍結 tier_set_digest 共用同一份內容。
 fn trial_tier_entries() -> Vec<ModelCapabilityRecord> {
     let entry = |harness: &str, model: &str, tier| ModelCapabilityRecord {
         agent_model: AgentModel {
@@ -187,16 +187,13 @@ fn trial_tier_entries() -> Vec<ModelCapabilityRecord> {
         },
         tier,
         evidence_source: CapabilityEvidenceKind::OwnerAssignment,
-        evidence_revision: "m5-owner-tier-draft".into(),
+        evidence_revision: TIER_REVISION.into(),
     };
     vec![
         entry("claude", "claude-haiku-5-5", CapabilityTierKind::Tier1),
-        entry("pi", "claude-haiku-5-5", CapabilityTierKind::Tier1),
+        entry("copilot", "mai-code-1.1-flash", CapabilityTierKind::Tier1),
         entry("pi", "gemini-4-argon", CapabilityTierKind::Tier2),
-        entry("claude", "claude-sonnet-5-5", CapabilityTierKind::Tier2),
-        entry("copilot", "gpt-5.4", CapabilityTierKind::Tier3),
-        entry("codex", "gpt-6-luna", CapabilityTierKind::Tier3),
-        entry("codex", "gpt-6-astra", CapabilityTierKind::Tier4),
+        entry("claude", "claude-sonnet-5-5", CapabilityTierKind::Tier3),
     ]
 }
 
@@ -293,8 +290,8 @@ fn copilot_discovery() -> DiscoveryRecord {
     DiscoveryRecord {
         harness: HarnessKind::Copilot,
         cli_present: true,
-        version: Some("1.0.59".into()),
-        available_models: vec!["gpt-5.4".into()],
+        version: Some("1.0.92".into()),
+        available_models: vec!["mai-code-1.1-flash".into()],
         login: LoginState::LoggedIn,
         quota_readable: false,
         skill_support: SkillSupport::Unknown,
@@ -309,7 +306,7 @@ fn copilot_discovery() -> DiscoveryRecord {
 /// - 受管 repo：fixture 的 HEAD 為 base；`m5-trial`、`m5-inject` 指向 base。
 /// - RC source tree：環境 `THALA_BUILD_SOURCE_TREE`＝base 的 tree（RC image label 的同源值）。
 /// - current release：`releases/current` 指向的 manifest 之 source_tree＝RC build-id。
-/// - tier 表：已載入 `m5-tier-1`（空 entries）。
+/// - tier 表：已載入 `m5-owner-63` 正式 roster。
 /// - copilot：可選地種入一筆含 RealJobResult 的 discovery 紀錄。
 struct Site {
     runtime: common::TestRuntime,
@@ -355,8 +352,11 @@ impl Site {
             &SnapshotBody::AgentCapability {
                 available: Vec::new(),
                 discovered: vec![
-                    discovery(HarnessKind::Claude, &["claude-haiku-5-5"]),
-                    discovery(HarnessKind::Pi, &["claude-haiku-5-5", "gemini-4-argon"]),
+                    discovery(
+                        HarnessKind::Claude,
+                        &["claude-haiku-5-5", "claude-sonnet-5-5"],
+                    ),
+                    discovery(HarnessKind::Pi, &["gemini-4-argon"]),
                 ],
             },
             None,
@@ -2079,30 +2079,30 @@ fn m5_pre2_copilot_owner_disabled_fails_unless_waived_route() {
 
 #[test]
 fn m5_pre6_tier_coverage_every_builder_has_eligible_reviewer() {
-    // 合格：Full＋copilot 可用 → 每個可派 builder 都有 tier 嚴格更高、獨立性允許的 reviewer。
+    // m5-owner-63：haiku／mai-code 的 reviewer 是 argon 或 sonnet；argon 的 reviewer 是 sonnet。
+    // 完整 roster 必須通過，也守住 sonnet 只當 reviewer（若誤列 builder，沒有更高 tier 可審）。
     let site = Site::new(true);
     let (installed, rows) = attempt(&site, &FreezeBundle::valid(&site));
-    assert_installed(&installed, rows, "Full 且 copilot 可用");
+    assert_installed(&installed, rows, "Full 正式 roster");
     let view = preflight_view(&site, &preflight_host(&site));
     assert_eq!(
         preflight_check(&view, "tier_coverage").0,
         "pass",
-        "Full 含 copilot 應無缺口：{view}"
+        "Full 正式 roster 應無缺口：{view}"
     );
 
-    // 反例：Full 去掉 copilot（無 copilot discovery）→ argon builder 只剩自己可審，列為缺口。
+    // copilot 不可用時，sonnet 仍能審 argon；不得沿用舊表把 copilot 當唯一 Tier3 reviewer。
     let site = Site::new(false);
     let freeze = FreezeBundle::valid(&site).freeze;
     install_freeze_direct(&site, &freeze);
     let view = preflight_view(&site, &preflight_host(&site));
-    let (outcome, detail) = preflight_check(&view, "tier_coverage");
-    assert_eq!(outcome, "fail", "Full 去掉 copilot 應 FAIL：{view}");
-    assert!(
-        detail.contains("gemini-4-argon"),
-        "缺口應列出 argon：{detail}"
+    assert_eq!(
+        preflight_check(&view, "tier_coverage").0,
+        "pass",
+        "Full 去掉 copilot、sonnet 可用仍應 Pass：{view}"
     );
 
-    // NoCopilot 角色表（argon 只當 reviewer）無缺口 → Pass；需 owner 豁免簽註才能安裝。
+    // NoCopilot 仍可由 sonnet 審 argon；需 owner 豁免簽註才能安裝。
     let site = Site::new(false);
     let mut bundle = FreezeBundle::valid(&site);
     bundle.freeze.route_version = RouteVersionKind::NoCopilot;
@@ -2116,6 +2116,70 @@ fn m5_pre6_tier_coverage_every_builder_has_eligible_reviewer() {
         "pass",
         "NoCopilot 無缺口應 Pass：{view}"
     );
+}
+
+#[test]
+fn m5_pre6_missing_sonnet_reports_argon_builder_gap() {
+    for route in [RouteVersionKind::Full, RouteVersionKind::NoCopilot] {
+        let site = Site::new(true);
+        let conn = site_connection(&site);
+        thala_store::write::persist_discovery_batch(
+            &conn,
+            &SnapshotBody::AgentCapability {
+                available: Vec::new(),
+                discovered: vec![discovery(HarnessKind::Claude, &["claude-haiku-5-5"])],
+            },
+            None,
+            2,
+        )
+        .expect("persist roster without sonnet");
+        drop(conn);
+        let mut bundle = FreezeBundle::valid(&site);
+        bundle.freeze.route_version = route;
+        bundle.reseal();
+        install_freeze_direct(&site, &bundle.freeze);
+
+        let view = preflight_view(&site, &preflight_host(&site));
+        let (outcome, detail) = preflight_check(&view, "tier_coverage");
+        assert_eq!(outcome, "fail", "{route:?} 缺 sonnet 應 FAIL：{view}");
+        assert_eq!(detail, "tier 覆蓋缺口：pi:gemini-4-argon");
+    }
+}
+
+#[test]
+fn m5_pre6_copilot_builder_requires_frozen_tier_except_waived_route() {
+    // discovery 有 mai-code、凍結 tier 表卻漏列：Full 必須列出 Copilot builder 缺口；
+    // NoCopilot 不派 Copilot，即使 discovery 有它也不能算進 builder。
+    for (route, expected) in [
+        (RouteVersionKind::Full, "fail"),
+        (RouteVersionKind::NoCopilot, "pass"),
+    ] {
+        let site = Site::new(true);
+        let set = CapabilityTierSetRecord {
+            revision: "missing-copilot-tier".into(),
+            entries: trial_tier_entries()
+                .into_iter()
+                .filter(|entry| entry.agent_model.harness != "copilot")
+                .collect(),
+        };
+        let conn = site_connection(&site);
+        thala_store::write::record_capability_tier_set(&conn, &set, 2)
+            .expect("record incomplete frozen tier set");
+        drop(conn);
+        let mut bundle = FreezeBundle::valid(&site);
+        bundle.freeze.route_version = route;
+        bundle.freeze.tier_set_revision = set.revision;
+        bundle.freeze.tier_set_digest = Digest::of(&set.entries);
+        bundle.reseal();
+        install_freeze_direct(&site, &bundle.freeze);
+
+        let view = preflight_view(&site, &preflight_host(&site));
+        let (outcome, detail) = preflight_check(&view, "tier_coverage");
+        assert_eq!(outcome, expected, "{route:?}：{view}");
+        if route == RouteVersionKind::Full {
+            assert_eq!(detail, "tier 覆蓋缺口：copilot:mai-code-1.1-flash");
+        }
+    }
 }
 
 #[test]
@@ -5001,6 +5065,7 @@ fn claude_weekly_freeze(
         let mut wire = serde_json::to_value(&freeze).unwrap();
         wire["envelope"]["claude_kilo_tokens_per_basis_point"] = json!([
             [{"harness": "claude", "model": "claude-haiku-5-5"}, rate],
+            [{"harness": "claude", "model": "claude-sonnet-5-5"}, 1],
             [{"harness": "claude", "model": "reviewer-model"}, 1]
         ]);
         freeze = serde_json::from_value(wire).expect("授權的每模型凍結換算欄位應可讀回");

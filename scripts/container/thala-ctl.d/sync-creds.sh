@@ -22,9 +22,6 @@ thala_ctl_cred_source() {
   fi
 }
 
-# Vertex express API key 切換點（依 Q-E7(a) 與編排者裁決項 1：預設 0 不放行，只收服務帳號）
-readonly THALA_CTL_ALLOW_VERTEX_EXPRESS_API_KEY=0
-
 thala_ctl_cred_shape_check() {
   local harness="$1" src="$2"
   case "$harness" in
@@ -32,23 +29,19 @@ thala_ctl_cred_shape_check() {
       if [[ ! -s "$src" ]]; then
         thala_ctl_refused "Vertex 憑證檔為空"
       fi
-      local first_char
-      first_char="$(head -c 1 "$src")"
-      if [[ "$first_char" != "{" ]]; then
-        if (( THALA_CTL_ALLOW_VERTEX_EXPRESS_API_KEY )); then
-          # express API key 預留切換點（裁決項 1）
-          thala_ctl_refused "Vertex express API key 未啟用"
-        else
-          thala_ctl_refused "Vertex 憑證非服務帳號 JSON（依 Q-E7(a) 拒絕使用者 ADC 或非服務帳號憑證）"
-        fi
-      fi
+      # m5-owner-31／40：同時支援 express API key 與專屬服務帳號。
+      # key 形狀沿用 pi wrapper；允許文字檔的單一 LF / CRLF 結尾。
       if ! python3 -I - "$src" <<'PY' >/dev/null 2>&1
 import json
+import re
 import sys
 
 try:
     with open(sys.argv[1], "rb") as f:
-        data = json.load(f)
+        raw = f.read()
+    if not raw.startswith(b"{"):
+        sys.exit(0 if re.fullmatch(rb"[A-Za-z0-9._~+/=-]{16,512}(?:\r?\n)?", raw) else 1)
+    data = json.loads(raw)
     if not isinstance(data, dict):
         sys.exit(1)
     if data.get("type") != "service_account":
@@ -62,7 +55,7 @@ except Exception:
     sys.exit(1)
 PY
       then
-        thala_ctl_refused "Vertex 憑證不是有效的 service_account JSON（需含 client_email、private_key、project_id）"
+        thala_ctl_refused "Vertex 憑證須為有效的 express API key 或 service_account JSON（需含 client_email、private_key、project_id）"
       fi
       ;;
   esac

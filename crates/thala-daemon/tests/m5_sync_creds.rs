@@ -10,6 +10,121 @@ fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
+/// F-VTX10 / m5-owner-31、40：拒絕所有非 JSON 會阻斷 express key；
+/// 放寬成任意非空字串則會交付損壞的 key。兩者都必須被本 fixture 抓到。
+#[test]
+fn s17c_vertex_sync_creds_accepts_express_api_key_shape_without_disclosure() {
+    let temp = tempfile::tempdir().unwrap();
+    let host = temp.path().join("host");
+    let source = temp.path().join("source");
+    fs::create_dir_all(source.join("pi")).unwrap();
+    fs::create_dir_all(source.join(".pi")).unwrap();
+    let key_src = source.join("pi/vertex-key");
+    let alternate_src = source.join(".pi/vertex-key");
+    let key_dest = host.join("creds/pi/vertex-key");
+    let ctl = || {
+        Command::new("bash")
+            .arg(repo_root().join("scripts/container/thala-ctl"))
+            .args(["sync-creds", "--harness", "pi-vertex"])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", temp.path())
+            .env("THALA_HOST_ROOT", &host)
+            .env("THALA_CREDENTIAL_SOURCE", &source)
+            .env("THALA_CONTAINER", "thala-ci-vendor-none")
+            .env("THALA_HOST_DISK_PATHS", temp.path())
+            .env("THALA_HOST_DISK_CRITICAL_GIB", "0")
+            .env("THALA_HOST_DISK_HYSTERESIS_GIB", "0")
+            .output()
+            .unwrap()
+    };
+
+    // 合法 key 的上下界、字元集，以及一般文字檔的 LF / CRLF 結尾。
+    // 全為離線合成資料；不使用真憑證、不連網、不執行 pi。
+    let valid_keys = [
+        "test_vertex_1234".to_owned(),
+        "test_vertex-key.~+/=0123456789\n".to_owned(),
+        format!("{}\r\n", "x".repeat(512)),
+    ];
+    for key in &valid_keys {
+        fs::write(&key_src, key).unwrap();
+        if key_dest.exists() {
+            fs::set_permissions(&key_dest, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let out = ctl();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "express key must be delivered: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stdout.starts_with(b"OK"));
+        assert_eq!(fs::read(&key_dest).unwrap(), key.as_bytes());
+        assert_eq!(
+            fs::metadata(&key_dest).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        for output in [&out.stdout, &out.stderr] {
+            assert!(!String::from_utf8_lossy(output).contains(key.trim_end()));
+        }
+    }
+
+    // 隱藏目錄來源與主來源採相同驗證，交付內容不被改寫。
+    fs::remove_file(&key_src).unwrap();
+    fs::write(&alternate_src, &valid_keys[1]).unwrap();
+    let out = ctl();
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(fs::read(&key_dest).unwrap(), valid_keys[1].as_bytes());
+    assert_eq!(
+        fs::metadata(&key_dest).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    for output in [&out.stdout, &out.stderr] {
+        assert!(!String::from_utf8_lossy(output).contains(valid_keys[1].trim_end()));
+    }
+    fs::remove_file(&alternate_src).unwrap();
+
+    let invalid_keys = [
+        Vec::new(),
+        b" \t\r\n".to_vec(),
+        vec![b'x'; 15],
+        vec![b'x'; 513],
+        b"test_vertex_key_1234\nextra".to_vec(),
+        b"test_vertex_key_1234\rextra".to_vec(),
+        b"test_vertex_key_1234\0".to_vec(),
+        b" test_vertex_key_1234".to_vec(),
+        b"test_vertex_key_1234 ".to_vec(),
+        b"test_vertex_key_1234:invalid".to_vec(),
+        b"test_vertex_key_1234\xff".to_vec(),
+        b"test_vertex_key_1234\n\n".to_vec(),
+    ];
+    for key in &invalid_keys {
+        fs::write(&key_src, key).unwrap();
+        // 拒絕不得覆蓋已交付憑證，也不得留下新目的檔。
+        for existing in [true, false] {
+            if !existing {
+                fs::remove_file(&key_dest).unwrap();
+            }
+            let out = ctl();
+            assert_eq!(out.status.code(), Some(3));
+            assert!(out.stdout.starts_with(b"REFUSED"));
+            if existing {
+                assert_eq!(fs::read(&key_dest).unwrap(), valid_keys[1].as_bytes());
+            } else {
+                assert!(!key_dest.exists());
+            }
+            // 不只合法 key，拒絕訊息也不得回顯輸入。
+            if key.len() >= 15 {
+                for output in [&out.stdout, &out.stderr] {
+                    assert!(!output.windows(15).any(|part| part == &key[..15]));
+                }
+            }
+        }
+        fs::write(&key_dest, &valid_keys[1]).unwrap();
+    }
+}
+
 #[test]
 fn s17c_vertex_sync_creds_requires_dedicated_service_account_shape() {
     let temp = tempfile::tempdir().unwrap();

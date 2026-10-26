@@ -112,3 +112,13 @@ pub fn dispatch_record(
         job,
     }
 }
+
+/// Legacy pi fixtures use the Anthropic endpoint; preserve their inputs under the additive contract.
+pub fn pi_provider_mapping(
+    model: &thala_domain::authorization::AgentModel,
+) -> BTreeMap<thala_domain::authorization::AgentModel, thala_domain::trial::ProviderKind> {
+    if model.harness != "pi" {
+        return Default::default();
+    }
+    BTreeMap::from([(model.clone(), thala_domain::trial::ProviderKind::Anthropic)])
+}

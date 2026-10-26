@@ -1520,7 +1520,7 @@ fn dispatch_ready_with_trace(
     {
         return Ok(());
     }
-    if m5_concurrency::provider_capacity_full(facts, &ready.agent_model, &config.api_profiles) {
+    if m5_concurrency::provider_capacity_full(facts, &ready.agent_model) {
         return Ok(());
     }
     // Same resolution as the daemon's launch (m3-wp10-r2-rulings): a planning ReadyJob without a
@@ -1618,6 +1618,7 @@ fn dispatch_ready_with_trace(
         diagnostic,
         config.weekly_quota_ttl_secs,
         m5_concurrency::configured_limits(config).as_ref(),
+        &facts.resources.provider_of_model,
     )
     .map_err(store_error)?;
     if outcome == thala_store::write::DispatchOutcome::Dispatched {
@@ -8682,7 +8683,7 @@ mod m5_concurrency {
 
     /// 載入 facts 後把設定的硬上限併入 `ResourceFacts.concurrency_limits`（store 已先算好其他 active
     /// claim 授權的最小值，§8.2 第 3 點的「由 store 先算好」），並在設定了 per_provider 時補
-    /// `running_jobs_per_provider`（provider 需 profile 表判定，store 無法計算）。
+    /// `running_jobs_per_provider`，並把同一份 model→provider 對應傳給 next_step 與 store 派工交易。
     pub(super) fn apply(
         connection: &Connection,
         facts: &mut ClaimFacts,
@@ -8702,6 +8703,18 @@ mod m5_concurrency {
         profiles: &[ApiProfileRecord],
         limits: Option<&ConcurrencyLimitRecord>,
     ) -> io::Result<()> {
+        facts.resources.provider_of_model = profiles
+            .iter()
+            .flat_map(|profile| &profile.models)
+            .filter_map(|model| {
+                let model = AgentModel {
+                    harness: "pi".into(),
+                    model: model.clone(),
+                };
+                thala_domain::measurement::provider_of(&model, profiles)
+                    .map(|provider| (model, provider))
+            })
+            .collect();
         let Some(limits) = limits else {
             return Ok(());
         };
@@ -8710,8 +8723,11 @@ mod m5_concurrency {
             facts.resources.concurrency_limits.as_ref(),
         ));
         if !limits.per_provider.is_empty() {
-            facts.resources.running_jobs_per_provider =
-                running_per_provider(connection, &facts.claim.id, profiles)?;
+            facts.resources.running_jobs_per_provider = running_per_provider(
+                connection,
+                &facts.claim.id,
+                &facts.resources.provider_of_model,
+            )?;
         }
         Ok(())
     }
@@ -8754,7 +8770,7 @@ mod m5_concurrency {
     fn running_per_provider(
         connection: &Connection,
         claim: &ClaimId,
-        profiles: &[ApiProfileRecord],
+        provider_of_model: &BTreeMap<AgentModel, ProviderKind>,
     ) -> io::Result<BTreeMap<ProviderKind, u32>> {
         let mut statement = connection
             .prepare(
@@ -8774,22 +8790,33 @@ mod m5_concurrency {
         let mut counts = BTreeMap::new();
         for row in rows {
             let model = row.map_err(store_error)?;
-            if let Some(provider) = thala_domain::measurement::provider_of(&model, profiles) {
+            let provider = provider_of_model
+                .get(&model)
+                .copied()
+                .or_else(|| thala_domain::measurement::provider_of(&model, &[]));
+            if model.harness == "pi" && provider.is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "pi job 的 provider 對應不存在",
+                ));
+            }
+            if let Some(provider) = provider {
                 *counts.entry(provider).or_insert(0_u32) += 1;
             }
         }
         Ok(counts)
     }
 
-    /// 派工前 per_provider 把關（F-LIM6）：domain 推導不知道 pi profile 的 endpoint，pi 的 provider 由
-    /// daemon 依 profile 表判定；額滿則本 tick 不派（延後），其他 provider 不受影響。
-    pub(super) fn provider_capacity_full(
-        facts: &ClaimFacts,
-        model: &AgentModel,
-        profiles: &[ApiProfileRecord],
-    ) -> bool {
-        let Some(provider) = thala_domain::measurement::provider_of(model, profiles) else {
-            return false;
+    /// 派工前 per_provider 把關（F-LIM6）：與 domain 及 store 共用 model 對應；pi 缺對應即不派工。
+    pub(super) fn provider_capacity_full(facts: &ClaimFacts, model: &AgentModel) -> bool {
+        let Some(provider) = facts
+            .resources
+            .provider_of_model
+            .get(model)
+            .copied()
+            .or_else(|| thala_domain::measurement::provider_of(model, &[]))
+        else {
+            return model.harness == "pi";
         };
         let (_, _, Some(limit)) = thala_domain::measurement::effective_concurrency_limit(
             &[&facts.authorization],

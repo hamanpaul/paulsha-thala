@@ -3141,7 +3141,15 @@ pub fn dispatch_job(
     worktree_capacity: u32,
     now: u64,
 ) -> Result<DispatchOutcome, StoreError> {
-    dispatch_job_with_api_budget(connection, record, worktree_capacity, now, None, None)
+    dispatch_job_with_api_budget(
+        connection,
+        record,
+        worktree_capacity,
+        now,
+        None,
+        None,
+        &BTreeMap::new(),
+    )
 }
 
 /// Dispatch with the configured pi API profile and per-job API reservation.
@@ -3155,6 +3163,10 @@ pub fn dispatch_job_with_api_budget(
     now: u64,
     api_profile: Option<&str>,
     api_reserve_per_job: Option<thala_domain::budget::Units>,
+    provider_of_model: &BTreeMap<
+        thala_domain::authorization::AgentModel,
+        thala_domain::trial::ProviderKind,
+    >,
 ) -> Result<DispatchOutcome, StoreError> {
     dispatch_job_with_api_budget_and_trace(
         connection,
@@ -3164,10 +3176,12 @@ pub fn dispatch_job_with_api_budget(
         api_profile,
         api_reserve_per_job,
         None,
+        provider_of_model,
     )
 }
 
 /// Dispatch and persist the selected fallback trace in the same transaction.
+#[allow(clippy::too_many_arguments)]
 pub fn dispatch_job_with_api_budget_and_trace(
     connection: &rusqlite::Connection,
     record: &DispatchRecord,
@@ -3176,6 +3190,10 @@ pub fn dispatch_job_with_api_budget_and_trace(
     api_profile: Option<&str>,
     api_reserve_per_job: Option<thala_domain::budget::Units>,
     selection_trace: Option<&thala_domain::resource::FallbackTrace>,
+    provider_of_model: &BTreeMap<
+        thala_domain::authorization::AgentModel,
+        thala_domain::trial::ProviderKind,
+    >,
 ) -> Result<DispatchOutcome, StoreError> {
     dispatch_job_with_reservations_and_trace(
         connection,
@@ -3188,6 +3206,7 @@ pub fn dispatch_job_with_api_budget_and_trace(
         &std::collections::BTreeMap::new(),
         None,
         None,
+        provider_of_model,
     )
 }
 
@@ -3204,6 +3223,10 @@ pub fn dispatch_job_with_reservations_and_trace(
     quota_reservation_pct: &std::collections::BTreeMap<thala_domain::persona::Persona, u8>,
     diagnostic: Option<&DerivedViewRecord>,
     configured_limits: Option<&thala_domain::resource::ConcurrencyLimitRecord>,
+    provider_of_model: &BTreeMap<
+        thala_domain::authorization::AgentModel,
+        thala_domain::trial::ProviderKind,
+    >,
 ) -> Result<DispatchOutcome, StoreError> {
     dispatch_job_with_reservations_and_trace_and_quota_ttl(
         connection,
@@ -3217,6 +3240,7 @@ pub fn dispatch_job_with_reservations_and_trace(
         diagnostic,
         21_600,
         configured_limits,
+        provider_of_model,
     )
 }
 
@@ -3234,6 +3258,10 @@ pub fn dispatch_job_with_reservations_and_trace_and_quota_ttl(
     diagnostic: Option<&DerivedViewRecord>,
     weekly_quota_ttl_secs: u64,
     configured_limits: Option<&thala_domain::resource::ConcurrencyLimitRecord>,
+    provider_of_model: &BTreeMap<
+        thala_domain::authorization::AgentModel,
+        thala_domain::trial::ProviderKind,
+    >,
 ) -> Result<DispatchOutcome, StoreError> {
     immediate(connection, |tx| {
         let existing_claim: Option<String> = tx
@@ -3293,11 +3321,20 @@ pub fn dispatch_job_with_reservations_and_trace_and_quota_ttl(
             return Ok(DispatchOutcome::StageOccupied);
         }
 
-        let usage = crate::facts::load_slot_usage(tx)?;
+        let Some(usage) = crate::facts::load_slot_usage_with_providers(tx, provider_of_model)?
+        else {
+            return Ok(DispatchOutcome::CapacityFull);
+        };
         let harness = (record.job.agent_model
             != thala_domain::authorization::AgentModel::local_gate())
         .then_some(record.job.agent_model.harness.as_str());
-        let provider = harness.and_then(crate::facts::store_provider_of_harness);
+        let provider = provider_of_model
+            .get(&record.job.agent_model)
+            .copied()
+            .or_else(|| thala_domain::measurement::provider_of(&record.job.agent_model, &[]));
+        if is_pi && provider.is_none() {
+            return Ok(DispatchOutcome::CapacityFull);
+        }
         let needs_worktree = record.job.persona != thala_domain::persona::Persona::Planner;
         let (_, per_subscription_limit, _) =
             m5_actual_limit(&facts, configured_limits, harness, provider);

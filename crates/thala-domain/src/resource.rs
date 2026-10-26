@@ -149,6 +149,13 @@ pub struct ResourceFacts {
     pub concurrency_limits: Option<ConcurrencyLimitRecord>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub running_jobs_per_provider: BTreeMap<crate::trial::ProviderKind, u32>,
+    /// Verified model-to-provider mapping supplied by the daemon's API profiles.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "model_providers"
+    )]
+    pub provider_of_model: BTreeMap<AgentModel, crate::trial::ProviderKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capability_tiers: Option<crate::capability::CapabilityTierSetRecord>, // §4.10
     #[serde(default)]
@@ -537,5 +544,30 @@ mod tests {
                 retry_after_secs: Some(1)
             }
         );
+    }
+}
+
+// AgentModel is a structured key, so JSON represents this map as ordered pairs.
+mod model_providers {
+    use super::*;
+
+    pub(super) fn serialize<S: serde::Serializer>(
+        providers: &BTreeMap<AgentModel, crate::trial::ProviderKind>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        providers.iter().collect::<Vec<_>>().serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<BTreeMap<AgentModel, crate::trial::ProviderKind>, D::Error> {
+        let pairs = Vec::<(AgentModel, crate::trial::ProviderKind)>::deserialize(deserializer)?;
+        let mut providers = BTreeMap::new();
+        for (model, provider) in pairs {
+            if providers.insert(model, provider).is_some() {
+                return Err(serde::de::Error::custom("duplicate model provider"));
+            }
+        }
+        Ok(providers)
     }
 }

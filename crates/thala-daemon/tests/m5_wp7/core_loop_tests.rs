@@ -758,9 +758,26 @@ fn s12a_per_provider_limit_counts_pi_profiles_separately() {
     m5_concurrency::apply_with_limits(&connection, &mut loaded, &profiles, None).unwrap();
     assert!(!m5_concurrency::provider_capacity_full(
         &loaded,
-        &pi("gemini-4-argon"),
-        &profiles
+        &pi("gemini-4-argon")
     ));
+    assert_eq!(
+        loaded
+            .resources
+            .provider_of_model
+            .get(&pi("gemini-4-argon")),
+        Some(&thala_domain::trial::ProviderKind::GoogleVertex)
+    );
+    assert_eq!(
+        loaded
+            .resources
+            .provider_of_model
+            .get(&pi("claude-haiku-5-5")),
+        Some(&thala_domain::trial::ProviderKind::Anthropic)
+    );
+    assert!(
+        m5_concurrency::provider_capacity_full(&loaded, &pi("unconfigured")),
+        "pi 缺 provider 對應必須拒絕派工，即使未設定上限"
+    );
     m5_concurrency::apply_with_limits(&connection, &mut loaded, &profiles, Some(&limits(9)))
         .unwrap();
     assert_eq!(
@@ -768,16 +785,14 @@ fn s12a_per_provider_limit_counts_pi_profiles_separately() {
         BTreeMap::from([(thala_domain::trial::ProviderKind::GoogleVertex, 2)])
     );
     assert!(
-        m5_concurrency::provider_capacity_full(&loaded, &pi("gemini-4-argon"), &profiles),
+        m5_concurrency::provider_capacity_full(&loaded, &pi("gemini-4-argon")),
         "第 3 個 Vertex job 必須延後"
     );
     assert!(
-        !m5_concurrency::provider_capacity_full(&loaded, &pi("claude-haiku-5-5"), &profiles),
+        !m5_concurrency::provider_capacity_full(&loaded, &pi("claude-haiku-5-5")),
         "同為 pi 的 Anthropic profile 不受 Vertex 名額影響"
     );
-    assert!(!m5_concurrency::provider_capacity_full(
-        &loaded, &claude, &profiles
-    ));
+    assert!(!m5_concurrency::provider_capacity_full(&loaded, &claude));
 }
 
 // ---- F-PAR3（§8.1）----

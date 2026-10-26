@@ -1307,9 +1307,55 @@ pub fn load_slot_usage(connection: &Connection) -> Result<SlotUsage, StoreError>
     })
 }
 
+/// Recount providers in the dispatch transaction using the daemon's verified model mapping.
+/// An unresolved active pi job fails closed instead of silently disappearing from the count.
+pub(crate) fn load_slot_usage_with_providers(
+    connection: &Connection,
+    provider_of_model: &BTreeMap<AgentModel, thala_domain::trial::ProviderKind>,
+) -> Result<Option<SlotUsage>, StoreError> {
+    let mut usage = load_slot_usage(connection)?;
+    usage.pending_ready_per_provider.clear();
+    usage.launched_per_provider.clear();
+    let mut statement = connection.prepare(
+        "SELECT agent_harness, agent_model, state, count(*) FROM jobs
+         WHERE (state = 'ready' AND is_current = 1)
+            OR (state = 'launched' AND terminal_collected = 0)
+         GROUP BY agent_harness, agent_model, state",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            AgentModel {
+                harness: row.get(0)?,
+                model: row.get(1)?,
+            },
+            row.get::<_, String>(2)?,
+            row.get::<_, i64>(3)?,
+        ))
+    })?;
+    for row in rows {
+        let (model, state, count) = row?;
+        let provider = provider_of_model
+            .get(&model)
+            .copied()
+            .or_else(|| thala_domain::measurement::provider_of(&model, &[]));
+        if model.harness == "pi" && provider.is_none() {
+            return Ok(None);
+        }
+        if let Some(provider) = provider {
+            let counts = if state == "ready" {
+                &mut usage.pending_ready_per_provider
+            } else {
+                &mut usage.launched_per_provider
+            };
+            let entry = counts.entry(provider).or_default();
+            *entry = entry.saturating_add(checked_count(count, "provider job")?);
+        }
+    }
+    Ok(Some(usage))
+}
+
 /// §8.2 第 3 點（WP7）：store 端由 harness 對應 provider，與 `thala_domain::measurement::provider_of`
-/// 的 claude／codex／copilot 分支一致。pi 依 profile endpoint 判定，store 無 profile 表，不計入
-/// （由 daemon 派工前把關，`core_loop` 的 `provider_capacity_full`）。
+/// 的 claude／codex／copilot 分支一致。此為無 profile 的既有觀測；派工交易改走上方 model 對應計數。
 pub(crate) fn store_provider_of_harness(
     harness: &str,
 ) -> Option<thala_domain::trial::ProviderKind> {
@@ -2869,6 +2915,7 @@ fn load_resources(
         subscription_reservations,
         concurrency_limits: None,
         running_jobs_per_provider: Default::default(),
+        provider_of_model: Default::default(),
         capability_tiers: None,
         reviewer_tier_rule: Default::default(),
     })

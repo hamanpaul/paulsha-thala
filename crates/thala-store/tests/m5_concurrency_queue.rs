@@ -11,6 +11,8 @@ use std::sync::{Arc, Barrier};
 
 use common::m3::dispatch_record;
 use rusqlite::params;
+use thala_domain::agent::{ApiEndpointKind, ApiProfileRecord};
+use thala_domain::authorization::{AgentModel, ApiFallback};
 use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, LedgerEntry, LedgerKind, Units};
 use thala_domain::digest::Digest;
 use thala_domain::facts::ClaimFacts;
@@ -27,6 +29,7 @@ use thala_domain::measurement::{
 };
 use thala_domain::next_step::{Derivation, NextAction, WaitingCondition};
 use thala_domain::ports::DeterministicFallback;
+use thala_domain::trial::ProviderKind;
 use thala_domain::trial::{
     EnvelopeLimitKind, HarnessEnvelopeRecord, IsolationProbeRecord, TrialEnvelopeRecord,
 };
@@ -99,6 +102,9 @@ fn install_scoped(
     facts.authorization.max_concurrent_jobs_per_subscription = per_subscription;
     if let Some(model) = model {
         facts.authorization.allowed_agent_models = vec![model.clone()];
+        if model.harness == "pi" {
+            facts.authorization.api_fallback = ApiFallback::AllowedAfterSubscriptions;
+        }
     }
     let budget = Budget::new(
         BudgetId::from(format!("{name}-budget")),
@@ -164,6 +170,7 @@ fn dispatch_with_limits(
         None,
         21_600,
         Some(limits),
+        &BTreeMap::new(),
     )
     .unwrap()
 }
@@ -191,31 +198,68 @@ fn domain_sites(
     model: &thala_domain::authorization::AgentModel,
     limits: Option<&thala_domain::resource::ConcurrencyLimitRecord>,
 ) -> (bool, bool) {
+    domain_sites_with_profiles(conn, facts, model, limits, &[])
+}
+
+fn domain_sites_with_profiles(
+    conn: &Connection,
+    facts: &ClaimFacts,
+    model: &AgentModel,
+    limits: Option<&thala_domain::resource::ConcurrencyLimitRecord>,
+    profiles: &[ApiProfileRecord],
+) -> (bool, bool) {
     // Core 推導用的同一載入路徑（含 runtime 的占用計數）。
     let mut loaded =
         facts::load_claim_facts_with_runtime(conn, &facts.claim.id, "runtime", 10).unwrap();
     if let Some(limits) = limits {
         loaded.resources.concurrency_limits = Some(limits.clone());
-        if !limits.per_provider.is_empty() {
-            // Match daemon::apply_with_limits: the store cannot resolve pi profiles, but codex and
-            // claude provider occupancy comes directly from the store slot usage.
-            let usage = facts::load_slot_usage(conn).unwrap();
-            loaded.resources.running_jobs_per_provider = usage.pending_ready_per_provider;
-            for (provider, count) in usage.launched_per_provider {
-                let running = loaded
-                    .resources
-                    .running_jobs_per_provider
-                    .entry(provider)
-                    .or_default();
-                *running = running.saturating_add(count);
-            }
+    }
+    loaded.resources.provider_of_model = pi_provider_map(profiles);
+    let mut usage = facts::load_slot_usage(conn).unwrap();
+    usage.pending_ready_per_provider.clear();
+    usage.launched_per_provider.clear();
+    let mut statement = conn
+        .prepare(
+            "SELECT agent_harness, agent_model, state FROM jobs
+         WHERE (state = 'ready' AND is_current = 1)
+            OR (state = 'launched' AND terminal_collected = 0)",
+        )
+        .unwrap();
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                AgentModel {
+                    harness: row.get(0)?,
+                    model: row.get(1)?,
+                },
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .unwrap();
+    for row in rows {
+        let (occupied_model, state) = row.unwrap();
+        if let Some(provider) = thala_domain::measurement::provider_of(&occupied_model, profiles) {
+            let counts = if state == "ready" {
+                &mut usage.pending_ready_per_provider
+            } else {
+                &mut usage.launched_per_provider
+            };
+            *counts.entry(provider).or_default() += 1;
         }
+    }
+    loaded.resources.running_jobs_per_provider = usage.pending_ready_per_provider.clone();
+    for (provider, count) in &usage.launched_per_provider {
+        *loaded
+            .resources
+            .running_jobs_per_provider
+            .entry(*provider)
+            .or_default() += count;
     }
     let auth = loaded
         .latest_authorization
         .as_ref()
         .unwrap_or(&loaded.authorization);
-    let provider = thala_domain::measurement::provider_of(model, &[]);
+    let provider = thala_domain::measurement::provider_of(model, profiles);
     let (global, per_subscription, per_provider) =
         thala_domain::measurement::effective_concurrency_limit(
             &[auth],
@@ -223,7 +267,6 @@ fn domain_sites(
             Some(model.harness.as_str()),
             provider,
         );
-    let usage = facts::load_slot_usage(conn).unwrap();
     let within = thala_domain::measurement::dispatch_capacity_within(
         &usage,
         Some(model.harness.as_str()),
@@ -321,7 +364,7 @@ fn s12a_three_sites_agree_store_domain_next_step() {
     }
 
     // F-LIM2 per_provider：codex／claude 各一組，三處共用設定上限與同一批 provider 用量。
-    // pi 依 §14.6 的 provider/profile 偏差只驗 daemon 側，不納入 store/domain 這組比較。
+    // pi profiles 的三處一致性另由下方 F-LIM2／F-LIM6 fixture 涵蓋。
     let scenarios = [
         (
             thala_domain::authorization::AgentModel {
@@ -374,6 +417,347 @@ fn s12a_three_sites_agree_store_domain_next_step() {
         ],
         "per_provider 上限滿額時 store、domain 與 next_step 應一致拒絕派工"
     );
+}
+
+fn pi_profiles() -> Vec<ApiProfileRecord> {
+    [
+        ("vertex", ApiEndpointKind::GoogleVertex, "gemini-4-argon"),
+        ("anthropic", ApiEndpointKind::Anthropic, "claude-haiku-5-5"),
+    ]
+    .into_iter()
+    .map(|(name, endpoint, model)| ApiProfileRecord {
+        profile: name.into(),
+        endpoint,
+        base_url: "https://example.invalid".into(),
+        models: vec![model.into()],
+        key_file: format!("pi/{name}"),
+        unit_kind: thala_domain::budget::BudgetUnitKind::KiloTokens,
+        reserve_units_per_job: Units(10),
+        budget_version: 1,
+        provider_env: BTreeMap::new(),
+    })
+    .collect()
+}
+
+fn pi_provider_map(profiles: &[ApiProfileRecord]) -> BTreeMap<AgentModel, ProviderKind> {
+    profiles
+        .iter()
+        .flat_map(|profile| &profile.models)
+        .filter_map(|model| {
+            let model = AgentModel {
+                harness: "pi".into(),
+                model: model.clone(),
+            };
+            thala_domain::measurement::provider_of(&model, profiles)
+                .map(|provider| (model, provider))
+        })
+        .collect()
+}
+
+fn install_pi_budgets(conn: &Connection) {
+    for profile in pi_profiles() {
+        let budget = Budget::new(
+            BudgetId::from(format!("api:pi:{}:v1", profile.profile)),
+            BudgetScope::Api,
+            BudgetOwner::Api {
+                provider: format!("pi:{}", profile.profile),
+            },
+            Units(10_000),
+        )
+        .unwrap();
+        write::insert_budget(conn, &budget).unwrap();
+    }
+}
+
+fn dispatch_pi(
+    conn: &Connection,
+    record: &DispatchRecord,
+    limits: &thala_domain::resource::ConcurrencyLimitRecord,
+    profiles: &[ApiProfileRecord],
+) -> DispatchOutcome {
+    let profile = profiles
+        .iter()
+        .find(|p| p.models.contains(&record.job.agent_model.model))
+        .unwrap();
+    write::dispatch_job_with_reservations_and_trace_and_quota_ttl(
+        conn,
+        record,
+        WORKTREE_CAPACITY,
+        10,
+        Some(&profile.profile),
+        Some(profile.reserve_units_per_job),
+        None,
+        &BTreeMap::new(),
+        None,
+        21_600,
+        Some(limits),
+        &pi_provider_map(profiles),
+    )
+    .unwrap()
+}
+
+fn vertex_limits() -> thala_domain::resource::ConcurrencyLimitRecord {
+    thala_domain::resource::ConcurrencyLimitRecord {
+        global: 9,
+        default_per_subscription: 9,
+        per_subscription: BTreeMap::new(),
+        per_provider: BTreeMap::from([(ProviderKind::GoogleVertex, 2)]),
+    }
+}
+
+// F-LIM2／F-LIM6：退化為忽略 pi provider 時，store 與 next_step 會錯派第 3 個 Vertex。
+#[test]
+fn s12a_three_sites_agree_store_domain_next_step_pi_profiles() {
+    let vertex = AgentModel {
+        harness: "pi".into(),
+        model: "gemini-4-argon".into(),
+    };
+    let anthropic = AgentModel {
+        harness: "pi".into(),
+        model: "claude-haiku-5-5".into(),
+    };
+    for launched in [0, 1, 2] {
+        let conn = open_in_memory().unwrap();
+        install_pi_budgets(&conn);
+        let (active, budget) = install_with_model(&conn, "pi-active", 9, 9, Some(&vertex));
+        let (candidate, candidate_budget) =
+            install_with_model(&conn, "pi-candidate", 9, 9, Some(&vertex));
+        let profiles = pi_profiles();
+        let limits = vertex_limits();
+        let occupied: Vec<_> = (0..2)
+            .map(|index| {
+                let record = record_with_model(&active, &budget, &index.to_string(), &vertex);
+                assert_eq!(
+                    dispatch_pi(&conn, &record, &limits, &profiles),
+                    DispatchOutcome::Dispatched
+                );
+                record
+            })
+            .collect();
+        for record in occupied.iter().take(launched) {
+            launched_harvest(&conn, record, &budget);
+        }
+        let (within, next_step) =
+            domain_sites_with_profiles(&conn, &candidate, &vertex, Some(&limits), &profiles);
+        let store = dispatch_pi(
+            &conn,
+            &record_with_model(&candidate, &candidate_budget, "probe", &vertex),
+            &limits,
+            &profiles,
+        ) == DispatchOutcome::Dispatched;
+        assert_eq!(
+            (store, within, next_step),
+            (false, false, false),
+            "Vertex 額滿：launched={launched}"
+        );
+        let (other, other_budget) =
+            install_with_model(&conn, "pi-anthropic", 9, 9, Some(&anthropic));
+        let (within, next_step) =
+            domain_sites_with_profiles(&conn, &other, &anthropic, Some(&limits), &profiles);
+        let store = dispatch_pi(
+            &conn,
+            &record_with_model(&other, &other_budget, "probe", &anthropic),
+            &limits,
+            &profiles,
+        ) == DispatchOutcome::Dispatched;
+        assert_eq!(
+            (store, within, next_step),
+            (true, true, true),
+            "Anthropic 不受 Vertex 名額影響"
+        );
+    }
+}
+
+// F-LIM6 交易反例：兩條連線競爭 Vertex 最後一格，只能一個成功；Anthropic 仍可派工。
+#[test]
+fn s12a_per_provider_limit_counts_pi_profiles_separately_concurrent_dispatch() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("pi-provider.sqlite");
+    let setup = thala_store::connection::open_path(&path).unwrap();
+    install_pi_budgets(&setup);
+    let profiles = pi_profiles();
+    let limits = vertex_limits();
+    let vertex = AgentModel {
+        harness: "pi".into(),
+        model: "gemini-4-argon".into(),
+    };
+    let (active, budget) = install_with_model(&setup, "pi-occupied", 9, 9, Some(&vertex));
+    assert_eq!(
+        dispatch_pi(
+            &setup,
+            &record_with_model(&active, &budget, "occupied", &vertex),
+            &limits,
+            &profiles
+        ),
+        DispatchOutcome::Dispatched
+    );
+    let mut records = Vec::new();
+    for (name, model) in [
+        ("pi-race-a", vertex.clone()),
+        ("pi-race-b", vertex),
+        (
+            "pi-race-other",
+            AgentModel {
+                harness: "pi".into(),
+                model: "claude-haiku-5-5".into(),
+            },
+        ),
+    ] {
+        let (facts, budget) = install_with_model(&setup, name, 9, 9, Some(&model));
+        records.push(record_with_model(&facts, &budget, "probe", &model));
+    }
+    drop(setup);
+    let barrier = Arc::new(Barrier::new(records.len()));
+    let handles: Vec<_> = records
+        .iter()
+        .cloned()
+        .map(|record| {
+            let (path, barrier, profiles, limits) = (
+                path.clone(),
+                Arc::clone(&barrier),
+                profiles.clone(),
+                limits.clone(),
+            );
+            std::thread::spawn(move || {
+                let conn = thala_store::connection::open_path(&path).unwrap();
+                barrier.wait();
+                dispatch_pi(&conn, &record, &limits, &profiles)
+            })
+        })
+        .collect();
+    let outcomes: Vec<_> = handles
+        .into_iter()
+        .map(|handle| handle.join().unwrap())
+        .collect();
+    assert_eq!(
+        outcomes[..2]
+            .iter()
+            .filter(|o| **o == DispatchOutcome::Dispatched)
+            .count(),
+        1,
+        "{outcomes:?}"
+    );
+    assert_eq!(outcomes[2], DispatchOutcome::Dispatched);
+    let conn = thala_store::connection::open_path(&path).unwrap();
+    assert_eq!(slot_jobs(&conn), 3);
+    for (record, outcome) in records.iter().zip(outcomes) {
+        let reserves: u32 = conn
+            .query_row(
+                "SELECT count(*) FROM budget_ledger WHERE reservation_id = ?1 AND kind = 'reserve'",
+                [record.job.reservation.as_ref()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            reserves,
+            if outcome == DispatchOutcome::Dispatched {
+                1
+            } else {
+                0
+            }
+        );
+    }
+}
+
+// Missing target or occupied pi mappings must not silently bypass provider accounting.
+#[test]
+fn s12a_pi_provider_mapping_missing_fails_closed() {
+    let conn = open_in_memory().unwrap();
+    install_pi_budgets(&conn);
+    let vertex = AgentModel {
+        harness: "pi".into(),
+        model: "gemini-4-argon".into(),
+    };
+    let (candidate, budget) = install_with_model(&conn, "pi-unmapped", 9, 9, Some(&vertex));
+    let record = record_with_model(&candidate, &budget, "probe", &vertex);
+    assert_eq!(
+        write::dispatch_job_with_reservations_and_trace_and_quota_ttl(
+            &conn,
+            &record,
+            WORKTREE_CAPACITY,
+            10,
+            Some("vertex"),
+            Some(Units(10)),
+            None,
+            &BTreeMap::new(),
+            None,
+            21_600,
+            Some(&vertex_limits()),
+            &BTreeMap::new(),
+        )
+        .unwrap(),
+        DispatchOutcome::CapacityFull
+    );
+    let (_, next_step) =
+        domain_sites_with_profiles(&conn, &candidate, &vertex, Some(&vertex_limits()), &[]);
+    assert!(!next_step, "next_step 缺 provider 對應不得派工");
+    assert_eq!(slot_jobs(&conn), 0);
+    let profiles = pi_profiles();
+    assert_eq!(
+        dispatch_pi(&conn, &record, &vertex_limits(), &profiles),
+        DispatchOutcome::Dispatched
+    );
+    let anthropic = AgentModel {
+        harness: "pi".into(),
+        model: "claude-haiku-5-5".into(),
+    };
+    let (other, other_budget) =
+        install_with_model(&conn, "pi-unmapped-active", 9, 9, Some(&anthropic));
+    let next = record_with_model(&other, &other_budget, "probe", &anthropic);
+    // The candidate has a mapping, but the occupied Vertex job does not.
+    let partial = BTreeMap::from([(anthropic, ProviderKind::Anthropic)]);
+    assert_eq!(
+        write::dispatch_job_with_reservations_and_trace_and_quota_ttl(
+            &conn,
+            &next,
+            WORKTREE_CAPACITY,
+            10,
+            Some("anthropic"),
+            Some(Units(10)),
+            None,
+            &BTreeMap::new(),
+            None,
+            21_600,
+            Some(&vertex_limits()),
+            &partial,
+        )
+        .unwrap(),
+        DispatchOutcome::CapacityFull
+    );
+    assert_eq!(slot_jobs(&conn), 1);
+    let reserves: u32 = conn
+        .query_row(
+            "SELECT count(*) FROM budget_ledger WHERE reservation_id = ?1",
+            [next.job.reservation.as_ref()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(reserves, 0, "拒絕派工不得留下部分預留");
+}
+
+#[test]
+fn s12a_provider_mapping_serialization_is_additive_and_round_trips() {
+    let facts = ClaimFactsBuilder::new("provider-serde").build();
+    let legacy = serde_json::to_value(&facts.resources).unwrap();
+    assert!(legacy.get("provider_of_model").is_none());
+    let mut resources: thala_domain::resource::ResourceFacts =
+        serde_json::from_value(legacy.clone()).unwrap();
+    assert!(resources.provider_of_model.is_empty());
+    assert_eq!(serde_json::to_value(&resources).unwrap(), legacy);
+    resources.provider_of_model = pi_provider_map(&pi_profiles());
+    let encoded = serde_json::to_value(&resources).unwrap();
+    assert_eq!(encoded["provider_of_model"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        serde_json::from_value::<thala_domain::resource::ResourceFacts>(encoded.clone()).unwrap(),
+        resources
+    );
+    let mut duplicate = encoded;
+    let pair = duplicate["provider_of_model"][0].clone();
+    duplicate["provider_of_model"]
+        .as_array_mut()
+        .unwrap()
+        .push(pair);
+    assert!(serde_json::from_value::<thala_domain::resource::ResourceFacts>(duplicate).is_err());
 }
 
 /// 決定性 PRNG（xorshift64*），避免為測試引入新依賴。

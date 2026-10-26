@@ -653,6 +653,7 @@ fn scaffold(claim: &str) -> ClaimFacts {
             subscription_reservations: Vec::new(),
             concurrency_limits: None,
             running_jobs_per_provider: Default::default(),
+            provider_of_model: Default::default(),
             capability_tiers: None,
             reviewer_tier_rule: Default::default(),
         },
@@ -1608,6 +1609,7 @@ fn assert_both_paths_inner(
     );
 
     // These caller-supplied inputs have no authoritative store row.
+    stored.resources.provider_of_model = expected.resources.provider_of_model.clone();
     stored.blocked_deadline_passed = expected.blocked_deadline_passed;
     stored.current_runtime_instance_id = expected.current_runtime_instance_id.clone();
     // The persisted target-tip snapshot remains a hint. Derivation reads the live Git tip from

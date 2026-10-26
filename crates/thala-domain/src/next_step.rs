@@ -102,6 +102,11 @@ mod m4_d23_tests {
         let mut facts: ClaimFacts =
             serde_json::from_value(serde_json::to_value(external).expect("serialize test facts"))
                 .expect("decode test facts into current domain types");
+        facts.resources.provider_of_model = models
+            .iter()
+            .filter(|model| model.harness == "pi")
+            .map(|model| (model.clone(), crate::trial::ProviderKind::Anthropic))
+            .collect();
         facts.authorization.allowed_agent_models = models;
         facts.authorization.api_fallback = fallback;
         facts.resources.api_budget_remaining = Units(budget);
@@ -536,6 +541,10 @@ mod m4_d23_tests {
         facts.authorization.api_fallback = ApiFallback::AllowedAfterSubscriptions;
         facts.authorization.independence = IndependenceRequirement::DifferentAgentModel;
         facts.resources.api_budget_remaining = Units(500);
+        facts
+            .resources
+            .provider_of_model
+            .insert(pi.clone(), crate::trial::ProviderKind::Anthropic);
         facts.budgets.push(
             Budget::new(
                 BudgetId::from("pi-independent-claim-budget"),
@@ -6045,13 +6054,18 @@ fn m5_tier_filter_hook() {}
 
 /// §13.4「實際上限」：資源段（WP7 實作）。§8.2：實際上限＝min（設定，所有 active claim 授權最小值），
 /// 逐維計算。`ResourceFacts.concurrency_limits` 由 daemon 以設定與其他 active claim 授權的最小值收斂好，
-/// 本 claim 的授權在此再取一次最小值；None 時只看本 claim 授權（M1～M4 行為）。pi 的 provider 需要
-/// profile 表才能判定，domain 只判 harness 已決定 provider 者；pi 的 per_provider 由 daemon 派工前把關。
+/// 本 claim 的授權在此再取一次最小值；None 時只看本 claim 授權。pi 的 provider 由 daemon 提供的
+/// model 對應判定，與 store 派工交易共用同一份輸入。
 fn m5_actual_limit_hook(
     facts: &ClaimFacts,
     model: &AgentModel,
 ) -> (u32, Option<u32>, Option<(crate::trial::ProviderKind, u32)>) {
-    let provider = crate::measurement::provider_of(model, &[]);
+    let provider = facts
+        .resources
+        .provider_of_model
+        .get(model)
+        .copied()
+        .or_else(|| crate::measurement::provider_of(model, &[]));
     let (global, per_subscription, per_provider) = crate::measurement::effective_concurrency_limit(
         &[&facts.authorization],
         facts.resources.concurrency_limits.as_ref(),
@@ -7072,6 +7086,9 @@ fn candidate_depends_on_contract_violation(
 }
 
 fn resource_capacity_wait(facts: &ClaimFacts, model: &AgentModel) -> Option<WaitingCondition> {
+    if model.harness == "pi" && !facts.resources.provider_of_model.contains_key(model) {
+        return Some(WaitingCondition::AgentCapacity);
+    }
     let (global, per_subscription, per_provider) = m5_actual_limit_hook(facts, model);
     if facts.resources.running_jobs_global >= global {
         return Some(WaitingCondition::AgentCapacity);

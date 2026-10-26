@@ -13,13 +13,14 @@ thala_ctl_m5_work_dir() {
 thala_ctl_m5_redact() {
   python3 -c 'import os,re,sys
 text=sys.stdin.read()
-for key in ("GH_TOKEN","GITHUB_TOKEN","GH_ENTERPRISE_TOKEN","GOOGLE_APPLICATION_CREDENTIALS"):
+for key in ("GH_TOKEN","GITHUB_TOKEN","GH_ENTERPRISE_TOKEN","GOOGLE_APPLICATION_CREDENTIALS","GOOGLE_CLOUD_API_KEY","VERTEX_API_KEY"):
     value=os.environ.get(key)
     if value:
         text=text.replace(value,"[REDACTED]")
 text=re.sub(r"sk-[A-Za-z0-9_\-]{4,}","[REDACTED]",text)
 text=re.sub(r"ghp_[A-Za-z0-9]{4,}","[REDACTED]",text)
 text=re.sub(r"github_pat_[A-Za-z0-9_]{4,}","[REDACTED]",text)
+text=re.sub(r"AIza[A-Za-z0-9_\-]{35}","[REDACTED]",text)
 text=re.sub(r"-----BEGIN [A-Z0-9 ]+-----","[REDACTED]",text)
 sys.stdout.write(text)'
 }
@@ -233,6 +234,10 @@ flaky = read("flaky_prerequisite_merged")
 if flaky in ("true", "false"):
     facts["flaky_prerequisite_merged"] = flaky == "true"
 
+vertex_key = clean(read("vertex_api_key"))
+if vertex_key:
+    facts["vertex_api_key"] = vertex_key
+
 judgment = read("judgment")
 if judgment in ("true", "false"):
     facts["judgment"] = judgment == "true"
@@ -260,7 +265,7 @@ if not isinstance(view, dict) or not isinstance(view.get("checks"), list):
 
 def scrub(value):
     if isinstance(value, str):
-        for key in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GOOGLE_APPLICATION_CREDENTIALS"):
+        for key in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_API_KEY", "VERTEX_API_KEY"):
             secret = __import__("os").environ.get(key)
             if secret:
                 value = value.replace(secret, "[REDACTED]")
@@ -268,6 +273,7 @@ def scrub(value):
         value = re.sub(r"sk-[A-Za-z0-9_\-]{4,}", "[REDACTED]", value)
         value = re.sub(r"ghp_[A-Za-z0-9]{4,}", "[REDACTED]", value)
         value = re.sub(r"github_pat_[A-Za-z0-9_]{4,}", "[REDACTED]", value)
+        value = re.sub(r"AIza[A-Za-z0-9_\-]{35}", "[REDACTED]", value)
         value = re.sub(r"-----BEGIN [A-Z0-9 ]+-----", "[REDACTED]", value)
         return value
     if isinstance(value, list):
@@ -446,6 +452,35 @@ PY
   fi
 }
 
+thala_ctl_m5_check_vertex() {
+  local p key_val=""
+  for p in "${THALA_HOST_ROOT:-}/creds/pi/vertex-key" "/etc/thala/creds/pi/vertex-key"; do
+    if [[ -n "$p" && -f "$p" ]]; then
+      key_val="$(tr -d ' \t\r\n' < "$p" 2>/dev/null || true)"
+      if [[ -n "$key_val" ]]; then
+        printf '%s' "$key_val"
+        return 0
+      fi
+    fi
+  done
+  if [[ -n "${GOOGLE_CLOUD_API_KEY:-}" ]]; then
+    printf '%s' "$GOOGLE_CLOUD_API_KEY"
+    return 0
+  fi
+  key_val="$(docker exec --user thala-core "${THALA_CONTAINER:-thala-runtime}" sh -c '
+    for p in /run/thala/cred/pi/vertex-key /run/thala-cred-src/pi/vertex-key; do
+      if [ -f "$p" ]; then
+        tr -d " \t\r\n" < "$p"
+        exit 0
+      fi
+    done
+    exit 1
+  ' 2>/dev/null || true)"
+  if [[ -n "$key_val" ]]; then
+    printf '%s' "$key_val"
+  fi
+}
+
 thala_ctl_m5_collect() {
   local work="$1" image="" value="" path="" host_now="" ctr_now="" repo="" number="" line="" code=""
   mkdir -p "$work/in" docs/m5-exit
@@ -524,6 +559,7 @@ for row in rows:
   thala_ctl_egress_capture status > "$work/in/egress_status" 2>/dev/null || true
   thala_ctl_m5_check_flaky > "$work/in/flaky_prerequisite_merged" || true
   thala_ctl_m5_check_judgment > "$work/in/judgment" || true
+  thala_ctl_m5_check_vertex > "$work/in/vertex_api_key" || true
 }
 
 thala_ctl_m5_preflight() {

@@ -1854,7 +1854,8 @@ fn preflight_host(site: &Site) -> Value {
         "inject_branch_tip": site.base,
         "github_trial_tip": site.base,
         "branch_protection_signoffs": [branch_protection_signoff(), credential_scope_signoff()],
-        "follow_up_probe_status": 200
+        "follow_up_probe_status": 200,
+        "vertex_api_key": "AIzaSyFakeValidVertexApiKey0123456789"
     })
 }
 
@@ -2183,6 +2184,110 @@ fn m5_pre7_preflight_follow_up_policy_needs_whitelist_and_issues_read() {
     let (outcome, detail) = preflight_check(&view, "follow_up_policy");
     assert_eq!(outcome, "fail", "白名單留空不得 Pass：{view}");
     assert!(detail.contains("不可為空"), "{detail}");
+}
+
+#[test]
+fn m5_pre6_credential_scope_rejects_false_green_on_missing_or_invalid_credentials() {
+    let site = Site::new(true);
+    let (installed, rows) = attempt(&site, &FreezeBundle::valid(&site));
+    assert_installed(&installed, rows, "credential_scope baseline 合格");
+    let host = preflight_host(&site);
+    let view = preflight_view(&site, &host);
+    assert_eq!(
+        preflight_check(&view, "credential_scope").0,
+        "pass",
+        "基準情況應 Pass：{view}"
+    );
+
+    // 反例 1：簽註存在但 Vertex API key 缺失 → Fail
+    let mut invalid = host.clone();
+    invalid["vertex_api_key"] = Value::Null;
+    let view = preflight_view(&site, &invalid);
+    let (outcome, detail) = preflight_check(&view, "credential_scope");
+    assert_eq!(outcome, "fail", "Vertex 缺失應 FAIL：{view}");
+    assert!(
+        detail.contains("Vertex") && detail.contains("缺少"),
+        "{detail}"
+    );
+
+    // 反例 2：簽註存在但 Vertex API key 形狀不合法（非 AIza 開頭或長度不符）→ Fail
+    let mut invalid = host.clone();
+    invalid["vertex_api_key"] = json!("not-a-valid-vertex-key");
+    let view = preflight_view(&site, &invalid);
+    let (outcome, detail) = preflight_check(&view, "credential_scope");
+    assert_eq!(outcome, "fail", "Vertex 形狀不符應 FAIL：{view}");
+    assert!(
+        detail.contains("Vertex") && detail.contains("形狀"),
+        "{detail}"
+    );
+
+    // 反例 3：簽註存在但 GitHub token 無法讀取既有 issue（例如 HTTP 403）→ Fail
+    let mut invalid = host.clone();
+    invalid["follow_up_probe_status"] = json!(403);
+    let view = preflight_view(&site, &invalid);
+    let (outcome, detail) = preflight_check(&view, "credential_scope");
+    assert_eq!(
+        outcome, "fail",
+        "GitHub token 讀取 issue 失敗應 FAIL：{view}"
+    );
+    assert!(detail.contains("GitHub"), "{detail}");
+
+    // 反例 4：簽註存在但 GitHub token 探測結果缺失 → Fail
+    let mut invalid = host.clone();
+    invalid["follow_up_probe_status"] = Value::Null;
+    let view = preflight_view(&site, &invalid);
+    let (outcome, detail) = preflight_check(&view, "credential_scope");
+    assert_eq!(outcome, "fail", "缺少 GitHub 探測結果應 FAIL：{view}");
+    assert!(
+        detail.contains("GitHub") && detail.contains("缺少"),
+        "{detail}"
+    );
+
+    // 反例 5：缺少 owner CredentialScope 簽註 → Fail
+    let mut invalid = host.clone();
+    invalid["branch_protection_signoffs"] = json!([branch_protection_signoff()]);
+    let view = preflight_view(&site, &invalid);
+    let (outcome, detail) = preflight_check(&view, "credential_scope");
+    assert_eq!(outcome, "fail", "缺少 CredentialScope 簽註應 FAIL：{view}");
+    assert!(
+        detail.contains("缺少 owner CredentialScope 簽註"),
+        "{detail}"
+    );
+
+    // 反例 6：Full 路由下 copilot 缺失或非互動呼叫失敗 → Fail
+    let site_no_copilot = Site::new(false);
+    install_freeze_direct(
+        &site_no_copilot,
+        &FreezeBundle::valid(&site_no_copilot).freeze,
+    );
+    let host_no_copilot = preflight_host(&site_no_copilot);
+    let view = preflight_view(&site_no_copilot, &host_no_copilot);
+    let (outcome, detail) = preflight_check(&view, "credential_scope");
+    assert_eq!(
+        outcome, "fail",
+        "Full 路由缺 copilot discovery 應 FAIL：{view}"
+    );
+    assert!(detail.contains("copilot"), "{detail}");
+
+    // 補充：NoCopilot 路由且含 owner 豁免簽註時，免除 copilot 檢查 → Pass
+    let site_waived = Site::new(false);
+    let mut bundle_waived = FreezeBundle::valid(&site_waived);
+    bundle_waived.freeze.route_version = RouteVersionKind::NoCopilot;
+    bundle_waived.reseal();
+    install_freeze_direct(&site_waived, &bundle_waived.freeze);
+    let mut host_waived = preflight_host(&site_waived);
+    let mut signoffs = host_waived["branch_protection_signoffs"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    signoffs.push(copilot_route_waiver());
+    host_waived["branch_protection_signoffs"] = json!(signoffs);
+    let view = preflight_view(&site_waived, &host_waived);
+    assert_eq!(
+        preflight_check(&view, "credential_scope").0,
+        "pass",
+        "NoCopilot 且含豁免時應 Pass：{view}"
+    );
 }
 
 #[test]

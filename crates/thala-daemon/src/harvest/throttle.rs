@@ -57,13 +57,29 @@ fn derive_throttle_state(
 
 /// One read snapshot for the resource filter. Deadlines belong to providers,
 /// so a 429 observed through pi also excludes that provider's other harnesses.
+///
+/// 呼叫端若已在交易內，沿用該交易且不提交，讓 launch 授權能與 deadline 讀取同一把寫鎖。
 pub(crate) fn provider_throttle_deadlines(
     connection: &Connection,
     config: &DaemonConfig,
     now: u64,
 ) -> Result<BTreeMap<ProviderKind, u64>, StoreError> {
-    let transaction = connection.unchecked_transaction()?;
-    let events = thala_store::facts::load_provider_throttle_events(&transaction)?;
+    if connection.is_autocommit() {
+        let transaction = connection.unchecked_transaction()?;
+        let deadlines = provider_throttle_deadlines_in(&transaction, config, now)?;
+        transaction.commit()?;
+        Ok(deadlines)
+    } else {
+        provider_throttle_deadlines_in(connection, config, now)
+    }
+}
+
+fn provider_throttle_deadlines_in(
+    connection: &Connection,
+    config: &DaemonConfig,
+    now: u64,
+) -> Result<BTreeMap<ProviderKind, u64>, StoreError> {
+    let events = thala_store::facts::load_provider_throttle_events(connection)?;
     let mut deadlines: BTreeMap<ProviderKind, u64> = BTreeMap::new();
     for event in events.iter().filter(|event| event.observed_unix <= now) {
         if let Some(retry) = event.retry_after_secs {
@@ -76,7 +92,7 @@ pub(crate) fn provider_throttle_deadlines(
     }
     // A freeze supplies the trial's thresholds. Outside a trial the spec defaults
     // still protect dispatch, while suspend_after_throttle remains trial-only.
-    let freeze = thala_store::facts::load_active_measurement_freeze(&transaction)?;
+    let freeze = thala_store::facts::load_active_measurement_freeze(connection)?;
     let (envelope, installed) = freeze.map_or_else(
         || {
             (
@@ -99,7 +115,7 @@ pub(crate) fn provider_throttle_deadlines(
         .filter(|event| event.observed_unix >= installed && event.observed_unix <= now)
         .collect();
     if !events.is_empty() {
-        let successes = provider_successes(&transaction, config, installed, now)?;
+        let successes = provider_successes(connection, config, installed, now)?;
         let providers: BTreeSet<_> = events.iter().map(|event| event.provider).collect();
         for provider in providers {
             let events: Vec<_> = events
@@ -119,7 +135,6 @@ pub(crate) fn provider_throttle_deadlines(
             }
         }
     }
-    transaction.commit()?;
     Ok(deadlines)
 }
 

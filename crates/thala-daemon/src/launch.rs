@@ -656,6 +656,80 @@ fn launch_one(
     result
 }
 
+enum LaunchAuthorization {
+    Started,
+    /// Provider deadline 未到：交易已回滾，job 維持 Ready。
+    Deferred,
+    NotStarted,
+    UidPoolExhausted(thala_domain::job::UidPoolKind),
+}
+
+/// §9.7：在與 `begin_launch` 同一筆 `BEGIN IMMEDIATE` 內重查 provider deadline。
+/// deadline 未到則回滾，不寫 `launch_pending`、不 spawn。
+fn authorize_launch(
+    connection: &Connection,
+    config: &crate::config::DaemonConfig,
+    job: &Job,
+    isolation: JobIsolation,
+) -> io::Result<LaunchAuthorization> {
+    let now = unix_now();
+    let authorization =
+        rusqlite::Transaction::new_unchecked(connection, rusqlite::TransactionBehavior::Immediate)
+            .map_err(store_io)?;
+    let deadlines = match crate::harvest::provider_throttle_deadlines(&authorization, config, now) {
+        Ok(deadlines) => deadlines,
+        Err(error) => {
+            drop(authorization);
+            return Err(store_io(error));
+        }
+    };
+    if thala_domain::measurement::provider_of(&job.agent_model, &config.api_profiles)
+        .is_some_and(|provider| deadlines.get(&provider).is_some_and(|until| now < *until))
+    {
+        drop(authorization);
+        return Ok(LaunchAuthorization::Deferred);
+    }
+    let started = if config.deployment == crate::config::DeploymentKind::Container {
+        let local_gate = job.agent_model == thala_domain::authorization::AgentModel::local_gate();
+        let pool_kind = thala_domain::job::uid_pool_for(job.persona, local_gate);
+        let pool = config
+            .uid_pools
+            .get(&pool_kind)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        match thala_store::write::begin_launch_with_uid_pool(
+            &authorization,
+            &job.r#ref,
+            isolation,
+            pool,
+        ) {
+            Ok(started) => started,
+            Err(thala_store::connection::StoreError::UidPoolExhausted { pool }) => {
+                drop(authorization);
+                return Ok(LaunchAuthorization::UidPoolExhausted(pool));
+            }
+            Err(error) => {
+                drop(authorization);
+                return Err(store_io(error));
+            }
+        }
+    } else {
+        match thala_store::write::begin_launch(&authorization, &job.r#ref, isolation) {
+            Ok(started) => started,
+            Err(error) => {
+                drop(authorization);
+                return Err(store_io(error));
+            }
+        }
+    };
+    if !started {
+        drop(authorization);
+        return Ok(LaunchAuthorization::NotStarted);
+    }
+    authorization.commit().map_err(store_io)?;
+    Ok(LaunchAuthorization::Started)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn launch_one_inner(
     config: &crate::config::DaemonConfig,
@@ -1167,46 +1241,32 @@ fn launch_one_inner(
         )?;
         return Ok(());
     }
-    let started = if config.deployment == crate::config::DeploymentKind::Container {
-        let local_gate = job.agent_model == thala_domain::authorization::AgentModel::local_gate();
-        let pool_kind = thala_domain::job::uid_pool_for(job.persona, local_gate);
-        let pool = config
-            .uid_pools
-            .get(&pool_kind)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        match thala_store::write::begin_launch_with_uid_pool(
-            connection, &job.r#ref, isolation, pool,
-        ) {
-            Ok(started) => started,
-            Err(thala_store::connection::StoreError::UidPoolExhausted { pool }) => {
-                doctor_entries.push(DoctorEntry {
-                    kind: thala_domain::projection::DoctorKind::UidPoolExhausted,
-                    claim: Some(job.claim.clone()),
-                    job: Some(job.r#ref.clone()),
-                    detail: format!("UID pool exhausted: {pool:?}"),
-                });
-                isolate_unlaunched(
-                    connection,
-                    config,
-                    job,
-                    &[&runtime_dir, &job_home, &skill_mount],
-                )?;
-                return Ok(());
-            }
-            Err(error) => return Err(store_io(error)),
+    match authorize_launch(connection, config, job, isolation)? {
+        LaunchAuthorization::Started => {}
+        LaunchAuthorization::Deferred | LaunchAuthorization::NotStarted => {
+            isolate_unlaunched(
+                connection,
+                config,
+                job,
+                &[&runtime_dir, &job_home, &skill_mount],
+            )?;
+            return Ok(());
         }
-    } else {
-        thala_store::write::begin_launch(connection, &job.r#ref, isolation).map_err(store_io)?
-    };
-    if !started {
-        isolate_unlaunched(
-            connection,
-            config,
-            job,
-            &[&runtime_dir, &job_home, &skill_mount],
-        )?;
-        return Ok(());
+        LaunchAuthorization::UidPoolExhausted(pool) => {
+            doctor_entries.push(DoctorEntry {
+                kind: thala_domain::projection::DoctorKind::UidPoolExhausted,
+                claim: Some(job.claim.clone()),
+                job: Some(job.r#ref.clone()),
+                detail: format!("UID pool exhausted: {pool:?}"),
+            });
+            isolate_unlaunched(
+                connection,
+                config,
+                job,
+                &[&runtime_dir, &job_home, &skill_mount],
+            )?;
+            return Ok(());
+        }
     }
     // 租約在 begin_launch 的 IMMEDIATE 交易內取得（§13.6 第 31 列，WP3）；此行只把交易內已取得的
     // 租約結果落到 job 環境（WP8）。
@@ -3356,5 +3416,322 @@ mod pi_provider_launch_tests {
                 .join("launch.json")
                 .exists());
         }
+    }
+
+    /// §9.7：既有 Ready job 在啟動授權前重查 provider deadline。另一 job 寫入的
+    /// Retry-After 或 Cooling 未到期時維持 Ready、零 spawn；到期後才嘗試啟動。
+    /// 重開同一檔案庫仍遵守已持久化的期限。
+    #[cfg(unix)]
+    #[test]
+    fn m5_thr1_existing_ready_job_does_not_spawn_before_provider_deadline() {
+        use crate::platform::{LaunchError, ProcessTreePort};
+        use std::cell::Cell;
+        use std::process::Child;
+        use std::time::Duration;
+        use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, LedgerEntry, LedgerKind};
+        use thala_domain::ids::{BudgetId, LedgerEntryId, ReservationId, Seq};
+        use thala_domain::job::{InputManifest, Job, JobState, ProcessFacts, RuntimeRecord};
+        use thala_domain::trial::{ProviderKind, ProviderThrottleRecord};
+        use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
+
+        struct NoSpawn(Cell<usize>);
+        impl ProcessTreePort for NoSpawn {
+            fn spawn_wrapper(
+                &self,
+                _: &str,
+                _: &str,
+                _: &LaunchRecord,
+            ) -> Result<Child, LaunchError> {
+                self.0.set(self.0.get() + 1);
+                Err(LaunchError::Spawn("unexpected spawn".into()))
+            }
+            fn probe(&self, _: &RuntimeRecord) -> ProcessFacts {
+                panic!("no process to probe")
+            }
+            fn nonce_process_exists(&self, _: &str, _: &LaunchRecord) -> Option<bool> {
+                panic!("no process to find")
+            }
+            fn kill_tree(&self, _: &RuntimeRecord, _: u64) -> Result<(), LaunchError> {
+                panic!("no process to kill")
+            }
+            fn kill_by_nonce(&self, _: &LaunchRecord, _: u64) -> Result<(), LaunchError> {
+                panic!("no process to kill")
+            }
+        }
+
+        struct ReadyVertex {
+            config: crate::config::DaemonConfig,
+            job: Job,
+            facts: thala_domain::facts::ClaimFacts,
+            table: HarnessCommandTable,
+        }
+
+        fn prepare(root: &Path) -> (ReadyVertex, thala_store::connection::StoreConnectionReceipt) {
+            let mut config = pi_config(root);
+            config
+                .inherited_env
+                .insert("PATH".into(), "/usr/bin:/bin".into());
+            config
+                .harness_executables
+                .insert(HarnessKind::Pi, root.join("pi").display().to_string());
+            config.api_profiles = pi_profiles();
+            let mut table = pi_table();
+            table.dispatch_enabled = true;
+            let connection =
+                thala_store::connection::open_path(&root.join("state.db")).expect("store");
+            let mut facts = ClaimFactsBuilder::new("claim-vertex-ready").build();
+            let plan = facts.plan.as_mut().expect("plan");
+            let skill_list_digest = plan.skill_list_digest;
+            let stage = &mut plan.stages[0];
+            stage.persona = Persona::Planner;
+            let job = Job {
+                r#ref: pi_job(),
+                claim: facts.claim.id.clone(),
+                stage: stage.id.clone(),
+                persona: Persona::Planner,
+                agent_model: AgentModel {
+                    harness: "pi".into(),
+                    model: "gemini-4-argon".into(),
+                },
+                shell: Shell::Bash,
+                stage_contract_digest: stage.contract_digest(),
+                input: InputManifest {
+                    skill_list_digest,
+                    required_skill_digests: BTreeSet::new(),
+                    seed_inputs: BTreeMap::new(),
+                    candidate_input: None,
+                    ship_candidate_input: None,
+                    memory_bundle: None,
+                    expected_build: None,
+                },
+                reservation: ReservationId::from("reservation-vertex"),
+                generation: 1,
+                state: JobState::Ready,
+                last_runtime_envelope: None,
+                current: true,
+            };
+            facts.authorization.same_uid_opt_in = true;
+            facts.authorization.max_concurrent_jobs_global = 8;
+            facts.authorization.max_concurrent_jobs_per_subscription = 8;
+            facts
+                .authorization
+                .allowed_agent_models
+                .push(job.agent_model.clone());
+            facts.budgets.push(
+                Budget::new(
+                    BudgetId::from("budget-vertex"),
+                    BudgetScope::Claim,
+                    BudgetOwner::Claim(facts.claim.id.clone()),
+                    Units(100),
+                )
+                .expect("budget"),
+            );
+            facts.ledger.push(LedgerEntry {
+                id: LedgerEntryId::from("reserve-vertex"),
+                budget: BudgetId::from("budget-vertex"),
+                reservation: job.reservation.clone(),
+                kind: LedgerKind::Reserve,
+                amount: Units(1),
+                job: None,
+                settlement_key: None,
+                seq: Seq(1),
+            });
+            facts.jobs.push(job);
+            let facts = write_claim_facts_fixture(&connection, &facts)
+                .unwrap_or_else(|error| panic!("persist ready vertex job: {error}"));
+            let job = facts
+                .jobs
+                .iter()
+                .find(|candidate| candidate.r#ref == pi_job())
+                .unwrap_or_else(|| panic!("persisted job missing: {:?}", facts.jobs))
+                .clone();
+            (
+                ReadyVertex {
+                    config,
+                    job,
+                    facts,
+                    table,
+                },
+                connection,
+            )
+        }
+
+        fn record_throttle(
+            connection: &rusqlite::Connection,
+            provider: ProviderKind,
+            observed_unix: u64,
+            retry_after_secs: Option<u32>,
+            count: u32,
+        ) {
+            for _ in 0..count {
+                thala_store::write::record_provider_throttle(
+                    connection,
+                    &ProviderThrottleRecord {
+                        id: String::new(),
+                        provider,
+                        observed_unix,
+                        retry_after_secs,
+                        job: Some(JobRef {
+                            job: JobId::from("job-other"),
+                            attempt: 1,
+                        }),
+                    },
+                )
+                .unwrap_or_else(|error| panic!("record throttle: {error}"));
+            }
+        }
+
+        fn launch(
+            ready: &ReadyVertex,
+            connection: &rusqlite::Connection,
+        ) -> (io::Result<()>, usize) {
+            let process_tree = NoSpawn(Cell::new(0));
+            let mut wrappers = Vec::new();
+            let mut doctor = Vec::new();
+            let result = super::launch_one_inner(
+                &ready.config,
+                connection,
+                "runtime-pi",
+                JobIsolation::SameUidOptIn,
+                &ready.job,
+                &ready.facts,
+                Some(&ready.table),
+                &mut doctor,
+                &mut wrappers,
+                &process_tree,
+                Duration::from_millis(1),
+            );
+            (result, process_tree.0.get())
+        }
+
+        fn assert_still_ready(connection: &rusqlite::Connection, job: &JobRef, label: &str) {
+            let (state, pending): (String, Option<i64>) = connection
+                .query_row(
+                    "SELECT state, launch_pending_seq FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+                    rusqlite::params![job.job.as_ref(), job.attempt],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap_or_else(|error| panic!("{label}: {error}"));
+            assert_eq!(state, "ready", "{label}");
+            assert!(
+                pending.is_none(),
+                "{label}: launch_pending_seq = {pending:?}"
+            );
+            let refusals: i64 = connection
+                .query_row(
+                    "SELECT COUNT(*) FROM launch_refusals WHERE job_id = ?1 AND attempt = ?2",
+                    rusqlite::params![job.job.as_ref(), job.attempt],
+                    |row| row.get(0),
+                )
+                .unwrap_or_else(|error| panic!("{label}: {error}"));
+            assert_eq!(refusals, 0, "{label}");
+        }
+
+        fn assert_spawn_attempted(label: &str, result: io::Result<()>, spawns: usize) {
+            let error = result.unwrap_err();
+            assert_eq!(spawns, 1, "{label}: {error}");
+            assert!(
+                error.to_string().contains("unexpected spawn"),
+                "{label}: {error}"
+            );
+        }
+
+        fn run_case(
+            label: &str,
+            record: impl FnOnce(&rusqlite::Connection, u64),
+            blocked: bool,
+            reopen: bool,
+        ) {
+            let root = tempfile::tempdir().expect("tempdir");
+            let (ready, mut connection) = prepare(root.path());
+            let now = super::unix_now();
+            record(&connection, now);
+            let (result, spawns) = launch(&ready, &connection);
+            if blocked {
+                result.unwrap_or_else(|error| panic!("{label}: {error}"));
+                assert_eq!(spawns, 0, "{label}");
+                assert_still_ready(&connection, &ready.job.r#ref, label);
+                assert!(wrappers_absent(&ready));
+                if reopen {
+                    drop(connection);
+                    connection = thala_store::connection::open_path(&root.path().join("state.db"))
+                        .unwrap_or_else(|error| panic!("{label} reopen: {error}"));
+                    let (result, spawns) = launch(&ready, &connection);
+                    result.unwrap_or_else(|error| panic!("{label} restart: {error}"));
+                    assert_eq!(spawns, 0, "{label} restart");
+                    assert_still_ready(&connection, &ready.job.r#ref, label);
+                }
+            } else {
+                assert_spawn_attempted(label, result, spawns);
+            }
+        }
+
+        fn wrappers_absent(ready: &ReadyVertex) -> bool {
+            !super::runtime_directory(&ready.config, &ready.job)
+                .join("launch.json")
+                .exists()
+        }
+
+        run_case("no throttle", |_, _| {}, false, false);
+        run_case(
+            "retry-after expired",
+            |connection, now| {
+                record_throttle(
+                    connection,
+                    ProviderKind::GoogleVertex,
+                    now.saturating_sub(30),
+                    Some(1),
+                    1,
+                );
+            },
+            false,
+            false,
+        );
+        run_case(
+            "single 429 does not cool",
+            |connection, now| {
+                record_throttle(connection, ProviderKind::GoogleVertex, now, None, 1);
+            },
+            false,
+            false,
+        );
+        run_case(
+            "other provider",
+            |connection, now| {
+                record_throttle(connection, ProviderKind::Anthropic, now, Some(3_600), 1);
+            },
+            false,
+            false,
+        );
+        run_case(
+            "cooling expired",
+            |connection, now| {
+                record_throttle(
+                    connection,
+                    ProviderKind::GoogleVertex,
+                    now.saturating_sub(400),
+                    None,
+                    6,
+                );
+            },
+            false,
+            false,
+        );
+        run_case(
+            "retry-after",
+            |connection, now| {
+                record_throttle(connection, ProviderKind::GoogleVertex, now, Some(3_600), 1);
+            },
+            true,
+            true,
+        );
+        run_case(
+            "cooling",
+            |connection, now| {
+                record_throttle(connection, ProviderKind::GoogleVertex, now, None, 6);
+            },
+            true,
+            true,
+        );
     }
 }

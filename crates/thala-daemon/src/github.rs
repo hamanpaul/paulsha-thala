@@ -15,6 +15,7 @@ use thala_domain::forge::{
     ForgeObjectKey, ForgeRefreshIntent, ForgeRefreshReason, ForgeRefreshVerdict, ForgeResponseKind,
 };
 use thala_domain::ids::Seq;
+use thala_domain::intervention::ForgeIssueRecord;
 use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
 
 use crate::config::{DaemonConfig, ForgeAccessRecord};
@@ -950,6 +951,123 @@ fn parse_snapshot_body(key: &ForgeObjectKey, body: &str) -> Result<SnapshotBody,
         comments: Vec::new(),
         state: state.to_owned(),
     })
+}
+
+// WP15-4 removes this allowance when parse_gh_response starts using the issue parser.
+#[cfg_attr(not(test), allow(dead_code))]
+fn parse_issue_body(body: &str) -> Result<ForgeIssueRecord, ForgeError> {
+    let value: serde_json::Value = serde_json::from_str(body)
+        .map_err(|_| ForgeError::Spawn("GitHub issue JSON 無法解析".into()))?;
+    let number = value
+        .get("number")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| ForgeError::Spawn("GitHub issue 缺少 number".into()))?;
+    let created_at = value
+        .get("created_at")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| ForgeError::Spawn("GitHub issue 缺少 created_at".into()))?;
+    let created_unix = rfc3339_utc_to_unix(created_at)
+        .ok_or_else(|| ForgeError::Spawn("GitHub issue created_at 不合法".into()))?;
+    let author_login = value
+        .pointer("/user/login")
+        .and_then(serde_json::Value::as_str)
+        .filter(|login| !login.is_empty())
+        .ok_or_else(|| ForgeError::Spawn("GitHub issue 缺少 user.login".into()))?;
+    let state = value
+        .get("state")
+        .and_then(serde_json::Value::as_str)
+        .filter(|state| !state.is_empty())
+        .ok_or_else(|| ForgeError::Spawn("GitHub issue 缺少 state".into()))?;
+    let repository_url = value
+        .get("repository_url")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| ForgeError::Spawn("GitHub issue 缺少 repository_url".into()))?;
+    let title = value
+        .get("title")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| ForgeError::Spawn("GitHub issue 缺少 title".into()))?;
+    let issue_body = match value.get("body") {
+        Some(serde_json::Value::String(issue_body)) => issue_body.as_str(),
+        Some(serde_json::Value::Null) => "",
+        Some(_) => return Err(ForgeError::Spawn("GitHub issue body 型別不合法".into())),
+        None => return Err(ForgeError::Spawn("GitHub issue 缺少 body".into())),
+    };
+    let title_and_body = format!("{title}\n{issue_body}");
+
+    Ok(ForgeIssueRecord {
+        http_status: 200,
+        repository_url: Some(repository_url.to_owned()),
+        number: Some(number),
+        is_pull_request: Some(value.get("pull_request").is_some()),
+        created_unix: Some(created_unix),
+        author_login: Some(author_login.to_owned()),
+        state: Some(state.to_owned()),
+        markers: thala_domain::intervention::follow_up_issue_markers(&title_and_body),
+        body_digest: Some(thala_domain::digest::Digest::of(&title_and_body)),
+    })
+}
+
+fn rfc3339_utc_to_unix(text: &str) -> Option<u64> {
+    if !text.is_ascii() || !text.ends_with('Z') {
+        return None;
+    }
+    let without_z = &text[..text.len() - 1];
+    let date_time = if let Some((date_time, fraction)) = without_z.split_once('.') {
+        if fraction.is_empty() || !fraction.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        date_time
+    } else {
+        without_z
+    };
+    let bytes = date_time.as_bytes();
+    if bytes.len() != 19
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'T'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    for (start, end) in [(0, 4), (5, 7), (8, 10), (11, 13), (14, 16), (17, 19)] {
+        if !bytes[start..end].iter().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+    }
+    let number = |start, end| date_time.get(start..end)?.parse::<u32>().ok();
+    let year = number(0, 4)?;
+    let month = number(5, 7)?;
+    let day = number(8, 10)?;
+    let hour = number(11, 13)?;
+    let minute = number(14, 16)?;
+    let second = number(17, 19)?;
+    if year < 1970 || !(1..=12).contains(&month) || hour >= 24 || minute >= 60 || second >= 60 {
+        return None;
+    }
+    let leap_year = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match month {
+        2 if leap_year => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if day == 0 || day > days_in_month {
+        return None;
+    }
+
+    let adjusted_year = i64::from(year) - i64::from(month <= 2);
+    let era = adjusted_year / 400;
+    let year_of_era = adjusted_year - era * 400;
+    let adjusted_month = i64::from(month) + if month > 2 { -3 } else { 9 };
+    let day_of_year = (153 * adjusted_month + 2) / 5 + i64::from(day) - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days_since_epoch = era * 146_097 + day_of_era - 719_468;
+    let seconds_since_epoch = u64::try_from(days_since_epoch).ok()?.checked_mul(86_400)?;
+    seconds_since_epoch
+        .checked_add(u64::from(hour) * 3_600)?
+        .checked_add(u64::from(minute) * 60)?
+        .checked_add(u64::from(second))
 }
 
 #[cfg(test)]
@@ -2666,8 +2784,136 @@ mod tests {
         );
     }
 
+    fn ghr8_issue_body_cases() {
+        let valid_body = || {
+            serde_json::json!({
+                "number": 12,
+                "created_at": "2026-10-26T00:00:00Z",
+                "user": {"login": "issue-author"},
+                "state": "open",
+                "repository_url": "https://api.github.com/repos/o/r",
+                "title": "Follow-up thala-int:int-7",
+                "body": "Details"
+            })
+        };
+        let valid_text = valid_body().to_string();
+        let parsed = super::parse_issue_body(&valid_text).unwrap();
+        let title_and_body = "Follow-up thala-int:int-7\nDetails";
+        assert_eq!(parsed.http_status, 200);
+        assert_eq!(
+            parsed.repository_url.as_deref(),
+            Some("https://api.github.com/repos/o/r")
+        );
+        assert_eq!(parsed.number, Some(12));
+        assert_eq!(parsed.is_pull_request, Some(false));
+        assert_eq!(parsed.created_unix, Some(1_792_972_800));
+        assert_eq!(parsed.author_login.as_deref(), Some("issue-author"));
+        assert_eq!(parsed.state.as_deref(), Some("open"));
+        assert!(parsed.markers.contains("thala-int:int-7"));
+        assert_eq!(
+            parsed.body_digest,
+            Some(thala_domain::digest::Digest::of(&title_and_body))
+        );
+
+        let mut null_body = valid_body();
+        null_body["body"] = serde_json::Value::Null;
+        let parsed_null_body = super::parse_issue_body(&null_body.to_string()).unwrap();
+        assert!(parsed_null_body.markers.contains("thala-int:int-7"));
+        assert_eq!(parsed_null_body.markers.len(), 1);
+        assert_eq!(
+            parsed_null_body.body_digest,
+            Some(thala_domain::digest::Digest::of(
+                &"Follow-up thala-int:int-7\n"
+            ))
+        );
+
+        let mut pull_request = valid_body();
+        pull_request["pull_request"] = serde_json::Value::Null;
+        assert_eq!(
+            super::parse_issue_body(&pull_request.to_string())
+                .unwrap()
+                .is_pull_request,
+            Some(true)
+        );
+
+        let mut missing_created_at = valid_body();
+        missing_created_at
+            .as_object_mut()
+            .unwrap()
+            .remove("created_at");
+        assert!(super::parse_issue_body(&missing_created_at.to_string()).is_err());
+
+        for created_at in [
+            "2026-02-30T00:00:00Z",
+            "2026-10-26T01:02:03+08:00",
+            "1969-12-31T23:59:59Z",
+        ] {
+            let mut issue = valid_body();
+            issue["created_at"] = serde_json::Value::String(created_at.to_owned());
+            assert!(
+                super::parse_issue_body(&issue.to_string()).is_err(),
+                "accepted invalid created_at: {created_at}"
+            );
+        }
+
+        assert_eq!(super::rfc3339_utc_to_unix("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(
+            super::rfc3339_utc_to_unix("2000-03-01T00:00:00Z"),
+            Some(951_868_800)
+        );
+        assert_eq!(
+            super::rfc3339_utc_to_unix("2024-02-29T23:59:59Z"),
+            Some(1_709_251_199)
+        );
+        assert_eq!(
+            super::rfc3339_utc_to_unix("2026-10-26T00:00:00Z"),
+            Some(1_792_972_800)
+        );
+        assert_eq!(
+            super::rfc3339_utc_to_unix("2024-02-29T23:59:59.987Z"),
+            Some(1_709_251_199)
+        );
+        assert_eq!(super::rfc3339_utc_to_unix("2024-+2-29T23:59:59Z"), None);
+
+        let mut missing_user = valid_body();
+        missing_user["title"] = serde_json::Value::String("sentinel-issue-title".into());
+        missing_user.as_object_mut().unwrap().remove("user");
+        let error = super::parse_issue_body(&missing_user.to_string()).unwrap_err();
+        assert!(
+            !error.to_string().contains("sentinel-issue-title"),
+            "issue title leaked through parse error"
+        );
+
+        for (field, invalid) in [
+            ("number", serde_json::Value::String("12".into())),
+            (
+                "created_at",
+                serde_json::Value::Number(serde_json::Number::from(12)),
+            ),
+            ("state", serde_json::Value::String(String::new())),
+            (
+                "repository_url",
+                serde_json::Value::Number(serde_json::Number::from(12)),
+            ),
+            ("title", serde_json::Value::Null),
+            ("body", serde_json::Value::Bool(false)),
+        ] {
+            let mut issue = valid_body();
+            issue[field] = invalid;
+            assert!(
+                super::parse_issue_body(&issue.to_string()).is_err(),
+                "accepted invalid field: {field}"
+            );
+        }
+
+        let mut empty_login = valid_body();
+        empty_login["user"]["login"] = serde_json::Value::String(String::new());
+        assert!(super::parse_issue_body(&empty_login.to_string()).is_err());
+    }
+
     #[test]
     fn s8_issue_key_forge_path_unconditional_and_carried() {
         ghr8_endpoint_cases();
+        ghr8_issue_body_cases();
     }
 }

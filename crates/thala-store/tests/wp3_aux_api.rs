@@ -584,6 +584,7 @@ fn m4_wp3_api_budget_versions_handle_v_prefixed_profiles_and_malformed_ids() {
                 10,
                 Some(profile),
                 Some(Units(50)),
+                &common::m3::pi_provider_mapping(&record.job.agent_model),
             )
             .unwrap(),
             DispatchOutcome::Dispatched,

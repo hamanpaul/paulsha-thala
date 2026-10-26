@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use thala_domain::agent::{
     ApiProfileRecord, DiscoveryRecord, DiscoverySignalKind, FailureMarker, HarnessCommandKind,
-    HarnessKind, LoginState, SkillSupport,
+    HarnessKind, LoginState, SkillSupport, UnavailableReasonKind,
 };
 use thala_domain::authorization::AgentModel;
 use thala_domain::digest::Digest;
@@ -523,6 +523,9 @@ fn run_discovery_task(task: DiscoveryTask) -> DiscoveryRecord {
                 .is_ok_and(|metadata| metadata.is_file())
         });
     let mut result = adapter.discover(&task.table, &runner, api_profile, &temporary_home);
+    if result.unavailable_reason == Some(UnavailableReasonKind::OwnerDisabled) {
+        result.available_models.clear();
+    }
     if credentials_missing
         && matches!(result.harness, HarnessKind::Codex | HarnessKind::Claude)
         && result.cli_present
@@ -560,7 +563,10 @@ fn run_discovery_task(task: DiscoveryTask) -> DiscoveryRecord {
         else {
             continue;
         };
-        if outcome.exit_code == Some(0) && result.signals.contains(&signal) {
+        if (outcome.exit_code == Some(0)
+            || result.unavailable_reason == Some(UnavailableReasonKind::OwnerDisabled))
+            && result.signals.contains(&signal)
+        {
             continue;
         }
         let mut stderr = String::from_utf8_lossy(&outcome.stderr).into_owned();
@@ -2138,6 +2144,9 @@ pub fn agent_model_eligible(
     if !table.dispatch_enabled {
         return false;
     }
+    if discovery.unavailable_reason == Some(UnavailableReasonKind::OwnerDisabled) {
+        return false;
+    }
     gate_job
         || !has_required_skills
         || (discovery.skill_support == SkillSupport::MaterializedDirectory
@@ -2933,7 +2942,7 @@ pub(crate) fn empty_discovery(harness: HarnessKind) -> DiscoveryRecord {
     }
 }
 
-fn now_unix() -> u64 {
+pub(crate) fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_secs())

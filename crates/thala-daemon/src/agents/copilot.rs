@@ -2,10 +2,14 @@
 //!
 //! 包含出貨表已確認的免費版本命令 discovery、launch argv 展開防護（I-CP2）與事實收取。
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
-use thala_domain::agent::{c5_model_matches, DiscoveryRecord, FailureMarker, HarnessKind};
+use thala_domain::agent::{
+    c5_model_matches, DiscoveryRecord, DiscoverySignalKind, FailureMarker, HarnessCommandKind,
+    HarnessKind, LoginState, UnavailableReasonKind,
+};
 use thala_domain::authorization::AgentModel as SelectedAgentModel;
 use thala_domain::job::LaunchRecord;
 
@@ -14,13 +18,90 @@ use super::{AgentError, CollectedFacts, CommandRunPort, HarnessCommandTable};
 /// 出貨表 `identity_pointer` 預設為 null（不可觀測 → dispatch_enabled=false）。
 /// 若在測試或未來啟用中覆寫為真 CLI 指標，預設以 `session.start` 的 `/data/model` 解析。
 pub const COPILOT_IDENTITY_POINTER: &str = "session.start:/data/model";
+pub const COPILOT_DISABLED_PREFIX: &str = "copilot is disabled by the owner";
 const LAUNCH_RECORD_LIMIT: u64 = 1024 * 1024;
+
+fn is_owner_disabled_output(stdout: &[u8], stderr: &[u8]) -> bool {
+    let check = |bytes: &[u8]| -> bool {
+        let text = String::from_utf8_lossy(bytes);
+        text.trim_start().starts_with(COPILOT_DISABLED_PREFIX)
+            || text
+                .lines()
+                .any(|line| line.trim_start().starts_with(COPILOT_DISABLED_PREFIX))
+    };
+    check(stdout) || check(stderr)
+}
 
 pub(super) fn discover(
     table: &HarnessCommandTable,
     runner: &dyn CommandRunPort,
 ) -> DiscoveryRecord {
-    crate::discovery::discover_for_harness(HarnessKind::Copilot, table, runner, |_| None)
+    if table.harness != HarnessKind::Copilot
+        || !crate::agents::harness_table_free_commands_valid(table)
+    {
+        return crate::discovery::empty_discovery(HarnessKind::Copilot);
+    }
+
+    let Some(argv) = table.commands.get(&HarnessCommandKind::Version) else {
+        return crate::discovery::empty_discovery(HarnessKind::Copilot);
+    };
+
+    let outcome = runner.run(&table.executable_env, argv, &BTreeMap::new(), 10);
+    if outcome.not_found {
+        return DiscoveryRecord {
+            harness: HarnessKind::Copilot,
+            unavailable_reason: None,
+            cli_present: false,
+            version: None,
+            available_models: table.models.clone(),
+            login: LoginState::Unknown,
+            quota_readable: false,
+            skill_support: table.skill_support,
+            signals: BTreeSet::from([DiscoverySignalKind::CliVersion]),
+            observed_unix: crate::discovery::now_unix(),
+            login_failure_valid_until_unix: None,
+        };
+    }
+
+    if is_owner_disabled_output(&outcome.stdout, &outcome.stderr) {
+        return DiscoveryRecord {
+            harness: HarnessKind::Copilot,
+            unavailable_reason: Some(UnavailableReasonKind::OwnerDisabled),
+            cli_present: true,
+            version: None,
+            available_models: Vec::new(),
+            login: LoginState::Unknown,
+            quota_readable: false,
+            skill_support: table.skill_support,
+            signals: BTreeSet::from([DiscoverySignalKind::CliVersion]),
+            observed_unix: crate::discovery::now_unix(),
+            login_failure_valid_until_unix: None,
+        };
+    }
+
+    let mut signals = BTreeSet::new();
+    let mut version = None;
+    if outcome.exit_code == Some(0) {
+        let parsed_version = String::from_utf8_lossy(&outcome.stdout).trim().to_owned();
+        if !parsed_version.is_empty() {
+            signals.insert(DiscoverySignalKind::CliVersion);
+            version = Some(parsed_version);
+        }
+    }
+
+    DiscoveryRecord {
+        harness: HarnessKind::Copilot,
+        unavailable_reason: None,
+        cli_present: true,
+        version,
+        available_models: table.models.clone(),
+        login: LoginState::Unknown,
+        quota_readable: false,
+        skill_support: table.skill_support,
+        signals,
+        observed_unix: crate::discovery::now_unix(),
+        login_failure_valid_until_unix: None,
+    }
 }
 
 pub(super) fn launch_argv(
@@ -175,6 +256,7 @@ mod tests {
     use thala_domain::agent::FailureMarker;
     use thala_domain::agent::{
         DiscoverySignalKind, HarnessCommandKind, HarnessKind, LoginState, SkillSupport,
+        UnavailableReasonKind,
     };
     use thala_domain::authorization::AgentModel;
     #[cfg(unix)]
@@ -250,6 +332,113 @@ mod tests {
                 BTreeSet::from([DiscoverySignalKind::CliVersion])
             );
             assert!(!table.dispatch_enabled);
+        }
+    }
+
+    struct DisabledRunner {
+        calls: Mutex<Vec<Vec<String>>>,
+        exit_code: Option<i32>,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+    }
+
+    impl CommandRunPort for DisabledRunner {
+        fn run(
+            &self,
+            program: &str,
+            argv: &[String],
+            env: &BTreeMap<String, String>,
+            timeout_secs: u64,
+        ) -> CommandOutcome {
+            assert_eq!(program, "THALA_COPILOT_BIN");
+            assert!(env.is_empty());
+            assert_eq!(timeout_secs, 10);
+            self.calls.lock().unwrap().push(argv.to_vec());
+            CommandOutcome {
+                exit_code: self.exit_code,
+                stdout: self.stdout.clone(),
+                stderr: self.stderr.clone(),
+                not_found: false,
+            }
+        }
+    }
+
+    #[test]
+    fn s11_12_copilot_owner_disabled_is_unavailable_not_failure() {
+        let table = shipped_table();
+        let directory = tempfile::tempdir().unwrap();
+        let modes = if cfg!(feature = "test-support") {
+            vec![false, true]
+        } else {
+            vec![false]
+        };
+        for fake_harness in modes {
+            for (exit_code, stdout, stderr) in [
+                (
+                    Some(77),
+                    b"copilot is disabled by the owner for this month (blocked: non-interactive)\n"
+                        .to_vec(),
+                    Vec::new(),
+                ),
+                (
+                    Some(1),
+                    Vec::new(),
+                    b"copilot is disabled by the owner (blocked: probe)\n".to_vec(),
+                ),
+            ] {
+                let runner = DisabledRunner {
+                    calls: Mutex::new(Vec::new()),
+                    exit_code,
+                    stdout,
+                    stderr,
+                };
+                let record = adapter_for(HarnessKind::Copilot, fake_harness, &table)
+                    .unwrap()
+                    .discover(&table, &runner, None, directory.path());
+                assert_eq!(
+                    *runner.calls.lock().unwrap(),
+                    vec![vec!["--version".to_owned()]]
+                );
+                assert_eq!(record.harness, HarnessKind::Copilot);
+                assert!(record.cli_present);
+                assert_eq!(
+                    record.unavailable_reason,
+                    Some(UnavailableReasonKind::OwnerDisabled)
+                );
+                assert!(record.available_models.is_empty());
+                assert_eq!(record.version, None);
+                assert_eq!(record.login, LoginState::Unknown);
+                assert!(!record.quota_readable);
+                assert_eq!(
+                    record.signals,
+                    BTreeSet::from([DiscoverySignalKind::CliVersion])
+                );
+                assert!(
+                    !crate::discovery::agent_model_eligible(&table, &record, false, false),
+                    "owner_disabled harness must not be eligible"
+                );
+            }
+
+            // 反例：非 owner_disabled 的一般失敗維持既有 Unknown 語意
+            let generic_failure = DisabledRunner {
+                calls: Mutex::new(Vec::new()),
+                exit_code: Some(1),
+                stdout: Vec::new(),
+                stderr: b"unexpected error\n".to_vec(),
+            };
+            let failed_record = adapter_for(HarnessKind::Copilot, fake_harness, &table)
+                .unwrap()
+                .discover(&table, &generic_failure, None, directory.path());
+            assert_eq!(
+                *generic_failure.calls.lock().unwrap(),
+                vec![vec!["--version".to_owned()]]
+            );
+            assert!(failed_record.cli_present);
+            assert_eq!(failed_record.unavailable_reason, None);
+            assert_eq!(failed_record.version, None);
+            assert_eq!(failed_record.login, LoginState::Unknown);
+            assert_eq!(failed_record.available_models, table.models);
+            assert!(failed_record.signals.is_empty());
         }
     }
 

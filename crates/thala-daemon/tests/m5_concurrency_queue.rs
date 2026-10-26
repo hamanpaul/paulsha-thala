@@ -410,4 +410,267 @@ mod unix {
             }
         }
     }
+
+    #[test]
+    fn s12a_tightened_active_claim_or_daemon_limit_blocks_ready_launch() {
+        use std::collections::BTreeMap;
+        use thala_domain::agent::HarnessKind;
+        use thala_domain::job::JobIsolation;
+        use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
+        use thala_testkit::builders::ClaimFactsBuilder;
+
+        let (runtime, mut config, connection, first) =
+            common::launch_recovery::ready_launch_fixture();
+        config.worktree_capacity = 8;
+        let facts_a = thala_store::facts::load_claim_facts(&connection, &first.claim).unwrap();
+        let mut auth_a = facts_a.authorization.clone();
+        auth_a.version += 1;
+        auth_a.max_concurrent_jobs_global = 5;
+        auth_a.max_concurrent_jobs_per_subscription = 5;
+        thala_store::write::insert_authorization_version(
+            &connection,
+            &first.claim,
+            auth_a.version,
+            &auth_a,
+        )
+        .unwrap();
+
+        let discovery = facts_a
+            .snapshots
+            .get(&SnapshotKind::AgentCapability)
+            .and_then(|snapshot| match &snapshot.body {
+                SnapshotBody::AgentCapability { discovered, .. } => discovered
+                    .iter()
+                    .find(|record| record.harness == HarnessKind::Codex)
+                    .cloned(),
+                _ => None,
+            })
+            .expect("fixture has a Codex discovery record");
+        let head = thala_git::cli::GitCli::open(&runtime.repo_dir)
+            .unwrap()
+            .head_commit(&runtime.repo_dir)
+            .unwrap()
+            .unwrap();
+
+        let instance = thala_store::write::record_runtime_instance(
+            &connection,
+            thala_domain::job::RuntimeInstanceSource::Injected,
+            "ri-wp7-tightened-launch",
+            now_unix(),
+        )
+        .unwrap()
+        .runtime_instance_id;
+        let process_tree = common::launch_recovery::RealBinaryWrapperTree::new(&config);
+
+        // 1. 先讓 claim A launch
+        let mut wrappers = Vec::new();
+        thala_daemon::launch::launch_ready_jobs(
+            &config,
+            &connection,
+            &instance,
+            Some(JobIsolation::SameUidOptIn),
+            &BTreeMap::from([(HarnessKind::Codex, discovery.clone())]),
+            &mut Vec::new(),
+            &mut wrappers,
+            &process_tree,
+        )
+        .unwrap();
+        assert_eq!(wrappers.len(), 1, "claim A 的 builder 必須成功啟動");
+        for wrapper in &mut wrappers {
+            assert!(wrapper.wait().unwrap().success());
+        }
+
+        // 確認 A 已進入 launched
+        let state_a: String = connection
+            .query_row(
+                "SELECT state FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+                rusqlite::params![first.r#ref.job.as_ref(), first.r#ref.attempt],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(state_a, "launched");
+
+        // 2. 安裝 claim B 為 Ready，授權為 5
+        let mut facts_b = ClaimFactsBuilder::new("claim-lim7-b").build();
+        facts_b.authorization.max_concurrent_jobs_global = 5;
+        facts_b.authorization.max_concurrent_jobs_per_subscription = 5;
+        let job_b = common::wp7::install_ready_builder_claim(
+            &connection,
+            &mut facts_b,
+            "job-lim7-b",
+            "reservation-lim7-b",
+            "budget-lim7-b",
+            head.clone(),
+            discovery.clone(),
+            8,
+            None,
+        )
+        .unwrap();
+
+        // 3. 情境一：A 的授權收緊為 1。此時 A 已 launched (1)，B 是 Ready。
+        // 全體 active claim 授權最小值為 1。B 不得 launch，總數維持 1。
+        auth_a.version += 1;
+        auth_a.max_concurrent_jobs_global = 1;
+        auth_a.max_concurrent_jobs_per_subscription = 1;
+        thala_store::write::insert_authorization_version(
+            &connection,
+            &first.claim,
+            auth_a.version,
+            &auth_a,
+        )
+        .unwrap();
+
+        wrappers.clear();
+        thala_daemon::launch::launch_ready_jobs(
+            &config,
+            &connection,
+            &instance,
+            Some(JobIsolation::SameUidOptIn),
+            &BTreeMap::from([(HarnessKind::Codex, discovery.clone())]),
+            &mut Vec::new(),
+            &mut wrappers,
+            &process_tree,
+        )
+        .unwrap();
+        assert_eq!(wrappers.len(), 0, "A 授權收緊為 1 後，B 不得 launch");
+        let state_b: String = connection
+            .query_row(
+                "SELECT state FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+                rusqlite::params![job_b.r#ref.job.as_ref(), job_b.r#ref.attempt],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(state_b, "ready", "B 必須維持 Ready 狀態");
+
+        // 4. 情境二：A 的 global 恢復為 5，但 per_subscription 收緊為 1。
+        // 全體 active claim 授權 per_subscription 最小值為 1，B 不得 launch。
+        auth_a.version += 1;
+        auth_a.max_concurrent_jobs_global = 5;
+        auth_a.max_concurrent_jobs_per_subscription = 1;
+        thala_store::write::insert_authorization_version(
+            &connection,
+            &first.claim,
+            auth_a.version,
+            &auth_a,
+        )
+        .unwrap();
+
+        wrappers.clear();
+        thala_daemon::launch::launch_ready_jobs(
+            &config,
+            &connection,
+            &instance,
+            Some(JobIsolation::SameUidOptIn),
+            &BTreeMap::from([(HarnessKind::Codex, discovery.clone())]),
+            &mut Vec::new(),
+            &mut wrappers,
+            &process_tree,
+        )
+        .unwrap();
+        assert_eq!(
+            wrappers.len(),
+            0,
+            "A 的 per_subscription 授權收緊為 1 後，B 不得 launch"
+        );
+
+        // 5. 情境三：A 授權全部恢復為 5，但 daemon 設定收緊（global: 1 與 per_provider: OpenAi=1）。
+        // B 同理不得 launch。
+        auth_a.version += 1;
+        auth_a.max_concurrent_jobs_global = 5;
+        auth_a.max_concurrent_jobs_per_subscription = 5;
+        thala_store::write::insert_authorization_version(
+            &connection,
+            &first.claim,
+            auth_a.version,
+            &auth_a,
+        )
+        .unwrap();
+
+        config.concurrency_limits = Some(thala_domain::resource::ConcurrencyLimitRecord {
+            global: 1,
+            default_per_subscription: 5,
+            per_subscription: BTreeMap::new(),
+            per_provider: BTreeMap::new(),
+        });
+
+        wrappers.clear();
+        thala_daemon::launch::launch_ready_jobs(
+            &config,
+            &connection,
+            &instance,
+            Some(JobIsolation::SameUidOptIn),
+            &BTreeMap::from([(HarnessKind::Codex, discovery.clone())]),
+            &mut Vec::new(),
+            &mut wrappers,
+            &process_tree,
+        )
+        .unwrap();
+        assert_eq!(wrappers.len(), 0, "daemon 設定收緊為 1 後，B 不得 launch");
+
+        config.concurrency_limits = Some(thala_domain::resource::ConcurrencyLimitRecord {
+            global: 5,
+            default_per_subscription: 5,
+            per_subscription: BTreeMap::new(),
+            per_provider: BTreeMap::from([(thala_domain::trial::ProviderKind::OpenAi, 1)]),
+        });
+
+        wrappers.clear();
+        thala_daemon::launch::launch_ready_jobs(
+            &config,
+            &connection,
+            &instance,
+            Some(JobIsolation::SameUidOptIn),
+            &BTreeMap::from([(HarnessKind::Codex, discovery.clone())]),
+            &mut Vec::new(),
+            &mut wrappers,
+            &process_tree,
+        )
+        .unwrap();
+        assert_eq!(
+            wrappers.len(),
+            0,
+            "daemon per_provider 設定收緊為 1 後，B 不得 launch"
+        );
+        let state_b: String = connection
+            .query_row(
+                "SELECT state FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+                rusqlite::params![job_b.r#ref.job.as_ref(), job_b.r#ref.attempt],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(state_b, "ready", "B 依然必須維持 Ready 狀態");
+
+        // 6. 放寬 daemon 設定後，B 得以 launch
+        config.concurrency_limits = Some(thala_domain::resource::ConcurrencyLimitRecord {
+            global: 2,
+            default_per_subscription: 5,
+            per_subscription: BTreeMap::new(),
+            per_provider: BTreeMap::new(),
+        });
+
+        wrappers.clear();
+        thala_daemon::launch::launch_ready_jobs(
+            &config,
+            &connection,
+            &instance,
+            Some(JobIsolation::SameUidOptIn),
+            &BTreeMap::from([(HarnessKind::Codex, discovery.clone())]),
+            &mut Vec::new(),
+            &mut wrappers,
+            &process_tree,
+        )
+        .unwrap();
+        assert_eq!(wrappers.len(), 1, "放寬上限後，B 必須成功 launch");
+        for wrapper in &mut wrappers {
+            assert!(wrapper.wait().unwrap().success());
+        }
+        let state_b: String = connection
+            .query_row(
+                "SELECT state FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+                rusqlite::params![job_b.r#ref.job.as_ref(), job_b.r#ref.attempt],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(state_b, "launched", "B 進入 launched 狀態");
+    }
 }

@@ -650,7 +650,10 @@ fn launch_one_inner(
     let skills =
         thala_store::facts::load_skill_list_by_digest(connection, &job.input.skill_list_digest)
             .map_err(store_io)?;
-    let slot_usage = thala_store::facts::load_slot_usage(connection).map_err(store_io)?;
+    let mut slot_usage = thala_store::facts::load_slot_usage(connection).map_err(store_io)?;
+    if !config.api_profiles.is_empty() {
+        slot_usage.launched_per_provider = launched_per_provider(connection, &config.api_profiles)?;
+    }
     let latest_authorization = initial_facts
         .latest_authorization
         .as_ref()
@@ -684,12 +687,29 @@ fn launch_one_inner(
         return Ok(());
     }
     let needs_worktree = stage_needs_worktree(job, stage);
-    if !thala_domain::job::launch_capacity_ok(
+    let harness = (job.agent_model != thala_domain::authorization::AgentModel::local_gate())
+        .then_some(job.agent_model.harness.as_str());
+    let provider = thala_domain::measurement::provider_of(&job.agent_model, &config.api_profiles);
+    let active_auths = load_active_authorizations(connection)?;
+    let mut auth_refs: Vec<&thala_domain::authorization::Authorization> =
+        active_auths.iter().collect();
+    auth_refs.push(latest_authorization);
+    let (global, per_subscription, per_provider) =
+        thala_domain::measurement::effective_concurrency_limit(
+            &auth_refs,
+            config.concurrency_limits.as_ref(),
+            harness,
+            provider,
+        );
+    if !thala_domain::measurement::launch_capacity_within(
         &slot_usage,
         job,
+        provider,
         needs_worktree,
         false,
-        latest_authorization,
+        global,
+        per_subscription,
+        per_provider,
         config.worktree_capacity,
     ) {
         return Ok(());
@@ -2159,6 +2179,68 @@ fn unix_now() -> u64 {
 
 fn store_io(error: impl std::fmt::Display) -> io::Error {
     io::Error::other(error.to_string())
+}
+
+/// 載入所有 active claim（占 slot：current Ready 或 launched 未收取）的最新授權版本。
+fn load_active_authorizations(
+    connection: &Connection,
+) -> io::Result<Vec<thala_domain::authorization::Authorization>> {
+    let mut statement = connection
+        .prepare(
+            "SELECT a.content_json FROM authorization a
+             WHERE a.version = (SELECT max(b.version) FROM authorization b WHERE b.claim_id = a.claim_id)
+               AND a.claim_id IN (
+                 SELECT j.claim_id FROM jobs j
+                 WHERE (j.state = 'ready' AND j.is_current = 1)
+                    OR (j.state = 'launched' AND j.terminal_collected = 0)
+               )",
+        )
+        .map_err(store_io)?;
+    let rows = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(store_io)?;
+    let mut auths = Vec::new();
+    for row in rows {
+        let raw = row.map_err(store_io)?;
+        let auth = serde_json::from_str::<thala_domain::authorization::Authorization>(&raw)
+            .map_err(|error| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("failed to deserialize active authorization: {error}"),
+                )
+            })?;
+        auths.push(auth);
+    }
+    Ok(auths)
+}
+
+/// 依 daemon `api_profiles` 計算所有 launched 未收取 job 的逐 provider 計數（補齊 store 無法判定的 pi profile）。
+fn launched_per_provider(
+    connection: &Connection,
+    profiles: &[thala_domain::agent::ApiProfileRecord],
+) -> io::Result<BTreeMap<thala_domain::trial::ProviderKind, u32>> {
+    let mut statement = connection
+        .prepare(
+            "SELECT agent_harness, agent_model FROM jobs
+             WHERE state = 'launched' AND terminal_collected = 0",
+        )
+        .map_err(store_io)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok(thala_domain::authorization::AgentModel {
+                harness: row.get(0)?,
+                model: row.get(1)?,
+            })
+        })
+        .map_err(store_io)?;
+    let mut counts = BTreeMap::new();
+    for row in rows {
+        let model = row.map_err(store_io)?;
+        if let Some(provider) = thala_domain::measurement::provider_of(&model, profiles) {
+            *counts.entry(provider).or_insert(0_u32) += 1;
+        }
+    }
+    Ok(counts)
 }
 
 fn invalid_data(message: impl Into<String>) -> io::Error {

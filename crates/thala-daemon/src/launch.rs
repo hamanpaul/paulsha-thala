@@ -712,6 +712,10 @@ fn launch_one_inner(
         per_provider,
         config.worktree_capacity,
     ) {
+        // Capacity can change while this job waits in Ready. Persist the refusal even though
+        // the five LaunchRecheck conditions still hold, as for other preparation refusals.
+        thala_store::write::record_launch_refusals(connection, &job.r#ref, &[])
+            .map_err(store_io)?;
         return Ok(());
     }
     let mut resolved_checkout = None;

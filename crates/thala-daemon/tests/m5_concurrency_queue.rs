@@ -507,6 +507,15 @@ mod unix {
         )
         .unwrap();
 
+        let assert_capacity_refusal = || {
+            let refusals =
+                thala_store::facts::load_launch_refusals(&connection, &job_b.claim).unwrap();
+            assert!(
+                refusals.iter().any(|(job, _)| job == &job_b.r#ref),
+                "因並行上限而延後的 Ready job 必須留下可查的 launch refusal：{refusals:?}"
+            );
+        };
+
         // 3. 情境一：A 的授權收緊為 1。此時 A 已 launched (1)，B 是 Ready。
         // 全體 active claim 授權最小值為 1。B 不得 launch，總數維持 1。
         auth_a.version += 1;
@@ -533,6 +542,7 @@ mod unix {
         )
         .unwrap();
         assert_eq!(wrappers.len(), 0, "A 授權收緊為 1 後，B 不得 launch");
+        assert_capacity_refusal();
         let state_b: String = connection
             .query_row(
                 "SELECT state FROM jobs WHERE job_id = ?1 AND attempt = ?2",
@@ -572,6 +582,7 @@ mod unix {
             0,
             "A 的 per_subscription 授權收緊為 1 後，B 不得 launch"
         );
+        assert_capacity_refusal();
 
         // 5. 情境三：A 授權全部恢復為 5，但 daemon 設定收緊（global: 1 與 per_provider: OpenAi=1）。
         // B 同理不得 launch。
@@ -606,6 +617,7 @@ mod unix {
         )
         .unwrap();
         assert_eq!(wrappers.len(), 0, "daemon 設定收緊為 1 後，B 不得 launch");
+        assert_capacity_refusal();
 
         config.concurrency_limits = Some(thala_domain::resource::ConcurrencyLimitRecord {
             global: 5,
@@ -631,6 +643,7 @@ mod unix {
             0,
             "daemon per_provider 設定收緊為 1 後，B 不得 launch"
         );
+        assert_capacity_refusal();
         let state_b: String = connection
             .query_row(
                 "SELECT state FROM jobs WHERE job_id = ?1 AND attempt = ?2",

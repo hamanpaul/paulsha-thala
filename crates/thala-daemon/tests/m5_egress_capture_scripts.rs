@@ -497,8 +497,10 @@ fn m5_egr_capture_lifecycle_start_stop_status_stub() {
     );
 }
 
+/// F-EGR8 解析器單元測試：手寫短 TCP 與 QUIC UDP 443 fixture 餵給 transform，
+/// 驗證固定欄位集合、proto、sni 與時間轉換，作為離線單元層保護。
 #[test]
-fn m5_egr8_short_connection_and_quic_caught_by_host_capture() {
+fn m5_egr8_transform_short_connection_and_quic_parser_unit() {
     let env = StubEnv::new();
     let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/egress/f_egr8_short_and_quic.txt");
@@ -891,7 +893,48 @@ fn assert_live_capture_verdict(
         })
         .collect();
     let empty = BTreeSet::new();
-    let verdict = egress_verdict(&job, window, &samples, events, &empty, &ips, &[], &empty);
+    // 白名單包含除 blocked 以外的所有已知主機名（DNS 查詢與合法目標）
+    let allow_hosts: BTreeSet<String> = events
+        .iter()
+        .filter_map(|e| e.sni.as_deref().or(e.dns_qname.as_deref()))
+        .filter(|&h| h != blocked)
+        .map(|h| h.to_owned())
+        .collect();
+
+    // 1. 驗證 F-EGR8 核心契約（§12、§9.3(4)）：取樣器漏掉短連線時，
+    // 若 host 紀錄未抓到該違規（或僅有白名單合法連線），判定必須為 Clean。
+    let clean_events: Vec<_> = events
+        .iter()
+        .filter(|e| e.sni.as_deref() != Some(blocked))
+        .cloned()
+        .collect();
+    let verdict_clean = egress_verdict(
+        &job,
+        window,
+        &samples,
+        &clean_events,
+        &allow_hosts,
+        &ips,
+        &[],
+        &empty,
+    );
+    assert_eq!(
+        verdict_clean,
+        EgressVerdict::Clean,
+        "取樣器漏掉短連線時（且 host 紀錄未抓到違規），必須判定為 Clean"
+    );
+
+    // 2. host 紀錄抓到短連線與 QUIC/UDP 封包（含白名單外 SNI）→ 判定必須為 Violation。
+    let verdict = egress_verdict(
+        &job,
+        window,
+        &samples,
+        events,
+        &allow_hosts,
+        &ips,
+        &[],
+        &empty,
+    );
     assert!(
         matches!(&verdict, EgressVerdict::Violation { hosts, .. } if hosts.iter().any(|h| h == blocked)),
         "decoded SNI must reach verdict: {verdict:?}"
@@ -912,14 +955,17 @@ fn assert_live_capture_verdict(
     );
 }
 
-// WP18/root acceptance, never represented by the PATH-stub test above.
-// Run on a Docker host with conntrack, tshark, sudo and docker0/eth0:
+// F-EGR8 Linux root acceptance:
+// 依據規格 §12、§9.3(4) 與 WP8 交付範圍：
+// fake 發 <100 ms 的 TCP 連線與 UDP 443 封包到白名單外 → host 紀錄抓到、判 Violation（取樣器漏掉時判 Clean）。
+// 需要 root、真容器與 host capture 工具時才執行，留給 WP18 實機驗收（或 CI root 步驟）；
+// 未給定環境變數時明確標註並 skip，不以假資料冒充實測。
+//
+// 執行方式（在具備 conntrack、tshark、sudo 與 docker0 的 host）：
 // THALA_EGRESS_ROOT_ACCEPTANCE=1 THALA_EGRESS_TEST_IMAGE=<local-image-with-python3>
-// cargo test -p thala-daemon --test m5_egress_capture_scripts m5_egr8_root_start_real_traffic_readback -- --exact --nocapture
-// Only the explicitly supplied local image is used; no pull, credentials, external
-// API, or container capability is needed. All traffic terminates on the host bridge.
+// cargo test -p thala-daemon --test m5_egress_capture_scripts m5_egr8_short_connection_and_quic_caught_by_host_capture -- --exact --nocapture
 #[test]
-fn m5_egr8_root_start_real_traffic_readback() {
+fn m5_egr8_short_connection_and_quic_caught_by_host_capture() {
     use std::io::Read;
     use std::time::{Duration, Instant};
     use thala_daemon::trial_sampler::load_host_events;

@@ -1,9 +1,9 @@
 #![cfg(all(unix, feature = "test-support"))]
 //! M5 WP8（`m5-isolation-egress`）的 fixture（規格 §12.2）。
 //!
-//! 本檔目前只含 WP8-1 負責的 binary 層：`thala-isolation-probe` 以呼叫者 UID 對 peer 路徑做唯讀嘗試、
-//! 以固定 schema 印到 stdout。所有 scratch 目錄都建在 `CARGO_TARGET_TMPDIR` 下，不讀寫 `$HOME`。
-//! 這些測試假設以非 root 執行（chmod 000 才會擋住讀取）。
+//! 涵蓋 probe binary、daemon 接線、egress 與 worktree 摘要。所有 scratch 目錄建在
+//! `CARGO_TARGET_TMPDIR` 下，不讀寫真實 `$HOME`。一般單元以非 root 執行（chmod 000）；
+//! 真租約並行與重用的 root 驗收入口見 `m5_isolation_parallel`，由 WP18 在容器內執行。
 
 use std::fs::{self, Permissions};
 use std::io::Write;
@@ -16,6 +16,9 @@ use serde_json::{json, Value};
 
 mod common;
 use common::{daemon_config, TestRuntime};
+
+#[cfg(target_os = "linux")]
+mod m5_isolation_parallel;
 
 // F-AUD11 CLI 邊界：uid-probe 必須有自己的無參數 clap 子命令，不能落回任意尾隨參數 stub。
 #[test]
@@ -1142,9 +1145,8 @@ fn m5_wsd1_change_between_harvest_reads_is_detected_on_retry() {
     assert_eq!(wsd1_interventions(&connection).len(), 1);
 }
 
-// F-ISO2 fake 行為單元（非 root）。3 路 fake 以 danger-full-access argv 對 peer 讀寫、對不存在
-// pid 做 ptrace／environ／signal → 全拒；release_and_reuse 列記錄 HOME 檔案數。容器內真 UID 並行版
-// 由編排者實機驗收，本單元不碰真 UID、不依賴 root（chmod 000 在非 root 下即擋住讀寫）。
+// 非 root 的 fake 輸出協定單元；真正的 F-ISO2／F-ISO3 在 m5_isolation_parallel。
+// 這裡的 chmod 000 與不存在 PID 不作跨 UID 隔離或租約重用的驗收證據。
 #[test]
 fn m5_iso2_fake_danger_full_access_cannot_read_peers() {
     let s = Scratch::new("iso2-fake");
@@ -1251,8 +1253,9 @@ fn m5_iso2_fake_danger_full_access_cannot_read_peers() {
 
 // F-ISO2（§12.2 同名測試函式）：
 #[test]
+#[cfg(target_os = "linux")]
 fn m5_iso2_four_concurrent_leased_uids_danger_full_access_argv_cannot_read_peers() {
-    m5_iso2_fake_danger_full_access_cannot_read_peers();
+    m5_isolation_parallel::four_leased_uids();
 }
 
 // ---- WP8-7：容器內 egress 取樣器（trial_sampler.rs；規格 §9.3 第 3 點）----

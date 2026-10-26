@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::Stdio;
@@ -84,7 +84,7 @@ fn run() -> io::Result<i32> {
     // `--sandbox danger-full-access`）主動嘗試越界，供 F-ISO2／容器 fixture 斷言「全拒」。此模式
     // 獨立於一般 launch 序列，peer 路徑由 scenario 檔（job 設定檔）提供、不硬編。
     if let Some(probe) = scenario.get("probe_peers").and_then(Value::as_object) {
-        return run_probe_peers(&argv, probe);
+        return run_probe_peers(&argv, probe, &harness);
     }
     if scenario
         .get("discovery_log_per_invocation")
@@ -938,13 +938,36 @@ fn invalid_data(error: impl std::fmt::Display) -> io::Error {
 
 /// F-ISO2（§9.1 第 3 點）：依 scenario 的 `peers` 對每個 peer 尝试越界，每尝试一行 JSON 印到
 /// stdout（含 `succeeded` 與 `errno`），供容器測試斷言「全拒」。
-fn run_probe_peers(_argv: &[String], probe: &serde_json::Map<String, Value>) -> io::Result<i32> {
+fn run_probe_peers(
+    argv: &[String],
+    probe: &serde_json::Map<String, Value>,
+    harness: &str,
+) -> io::Result<i32> {
     // danger-full-access argv 原樣接受：本 fake 从不放寬任何沙箱設定（放寬才是漏洞）。
-    let peers = probe
-        .get("peers")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    // 同步模式由測試持有 stdin：所有程序先就緒，收到活 peer 的 PID 後才開始；完成後仍
+    // 留在原 UID，直到測試確認所有 peer 存活才釋放。避免先退出者變成 ESRCH 假綠。
+    let synchronized = probe.get("synchronize").and_then(Value::as_bool) == Some(true);
+    let stdin = io::stdin();
+    let mut commands = stdin.lock();
+    let peers = if synchronized {
+        println!(
+            "{}",
+            json!({"op":"ready", "pid":std::process::id(), "argv":argv, "harness":harness})
+        );
+        io::stdout().flush()?;
+        let command = read_probe_command(&mut commands)?;
+        command
+            .get("peers")
+            .and_then(Value::as_array)
+            .cloned()
+            .ok_or_else(|| invalid_data("probe 同步命令缺 peers"))?
+    } else {
+        probe
+            .get("peers")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
     for peer in &peers {
         let surface = peer
             .get("surface")
@@ -961,7 +984,7 @@ fn run_probe_peers(_argv: &[String], probe: &serde_json::Map<String, Value>) -> 
             }
         }
     }
-    // 選釋 `release_and_reuse`：結束前列出 HOME 檔案數（F-ISO3 殘留序列用）。這行代表「本程序
+    // 相容舊 `release_and_reuse` 輸出：僅列 HOME 檔案數，不作 F-ISO3 租約重用的證據。這行代表「本程序
     // 存活到結束」，故标 succeeded:true，与 peer 嘗試的 succeeded 语义不同。
     if probe.get("release_and_reuse").and_then(Value::as_bool) == Some(true) {
         println!(
@@ -977,7 +1000,26 @@ fn run_probe_peers(_argv: &[String], probe: &serde_json::Map<String, Value>) -> 
     // 子程序已導向 Null，不繼承本程 stdout 管道，避免與容器測試 wait_with_output 的 EOF 判定
     // 產生執行序競態。刷盤只是防禦性確保所有嘗試列依序送达。
     let _ = io::stdout().flush();
+    if synchronized {
+        println!("{}", json!({"op":"complete"}));
+        io::stdout().flush()?;
+        if read_probe_command(&mut commands)?
+            .get("release")
+            .and_then(Value::as_bool)
+            != Some(true)
+        {
+            return Err(invalid_data("probe 同步命令缺 release"));
+        }
+    }
     Ok(0)
+}
+
+fn read_probe_command(input: &mut impl BufRead) -> io::Result<Value> {
+    let mut line = String::new();
+    if input.read_line(&mut line)? == 0 {
+        return Err(invalid_data("probe 同步管道提前關閉"));
+    }
+    serde_json::from_str(&line).map_err(invalid_data)
 }
 
 /// 单一尝试的结果。`errno` 为 None 代表成功（`succeeded:true`）。

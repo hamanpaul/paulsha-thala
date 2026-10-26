@@ -4869,7 +4869,7 @@ m5-owner-18：授權本表**逐處列出**的既有檔變更；每處必須有�
 |---|---|---|---|---|
 | m5-owner-1 | Q-A1 cohort 來源 | paulsha-thala 自己；owner 開 ≥12 個與 M5 工作包不重疊的 hardening issue；起算＝凍結檔簽署後提交的第一張 claim，記 RC build-id | 無 | §5.1～§5.4 |
 | m5-owner-2 | Q-B2 真實 merge | 容器受管 repo 本機 merge；merge commit 由主 agent 原樣推上 GitHub；token 唯讀；不做 CreatePullRequest／遠端 push | 無 | §8.5、§7.5、§11.1 |
-| m5-owner-2 | Q-A17（部分） | token 唯讀 | 形式（fine-grained PAT、只授權來源 repo、`sync-creds` 單檔）暫定 (a) | §11.1 |
+| m5-owner-2 | Q-A17（部分） | token 唯讀 | ~~形式（fine-grained PAT、只授權來源 repo、`sync-creds` 單檔）暫定 (a)~~ r7（m5-owner-33）：改用 owner 既有 gh token，以 `sync-creds` 單檔交付給 daemon（不授予 agent job）；Thala 只做唯讀 GitHub 操作 | §11.1 |
 | m5-owner-3 | Q-A12（部分）、Q-B12（部分） | 試跑模型＝pi＋gemini-4-argon、claude haiku、copilot gpt-5.4；M5 新增 pi Vertex 與 copilot harness | 包絡數值（併 B 稿 Q-D2）、Azure／LiteLLM 仍不做 | §9.4～§9.6 |
 | m5-owner-3a | copilot 可用性 | 本月停用非互動；**列為 M5 試跑前置條件**；規格先納入出貨表與 discovery，實跑待啟用 | 未啟用時可否豁免（新題 Q-D13） | §1.4、§9.5 |
 | m5-owner-4 | Q-A15、Q-A16 | 接受容器 codex danger-full-access；必須真並行重驗 UID 互不可讀；必修停用遠端 plugin 與第三方 MCP 並驗收無第三方連線 | 驗收前容器 codex 是否停派（Q-D14）；外連驗收證據等級（Q-E6）；r3：驗收範圍與 codex 豁免（Q-E5）已由 m5-owner-5 裁決 | §9.1～§9.3 |

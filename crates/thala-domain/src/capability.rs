@@ -271,7 +271,10 @@ mod tests {
                 ),
                 entry(model("pi", "claude-haiku-5-5"), CapabilityTierKind::Tier1),
                 entry(model("pi", "gemini-4-argon"), CapabilityTierKind::Tier2),
-                entry(model("copilot", "gpt-5.4"), CapabilityTierKind::Tier3),
+                entry(
+                    model("copilot", "mai-code-1.1-flash"),
+                    CapabilityTierKind::Tier3,
+                ),
             ],
         }
     }
@@ -369,7 +372,10 @@ mod tests {
             model("claude", "claude-haiku-5-5"),
             model("pi", "gemini-4-argon"),
         ];
-        let reviewers = vec![model("pi", "gemini-4-argon"), model("copilot", "gpt-5.4")];
+        let reviewers = vec![
+            model("pi", "gemini-4-argon"),
+            model("copilot", "mai-code-1.1-flash"),
+        ];
         assert!(tier_coverage_gaps(
             rule,
             &set,

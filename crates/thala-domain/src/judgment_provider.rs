@@ -851,7 +851,7 @@ mod tests {
 
     #[test]
     fn m5_jpv14_outbound_payload_whitelist_and_secret_scan() {
-        let priced: BTreeSet<String> = ["gemini-4-argon", "claude-haiku-5-5", "gpt-5.4"]
+        let priced: BTreeSet<String> = ["gemini-4-argon", "claude-haiku-5-5", "mai-code-1.1-flash"]
             .map(str::to_owned)
             .into();
         let selection = shadow(
@@ -946,7 +946,7 @@ mod tests {
             JudgmentPoint::ModelCapabilityEvidence,
             JudgmentInput::Opaque(serde_json::json!({
                 "builder": {"harness": "claude", "model": "claude-haiku-5-5"},
-                "reviewer": {"harness": "copilot", "model": "gpt-5.4"},
+                "reviewer": {"harness": "copilot", "model": "mai-code-1.1-flash"},
                 "quality": [4, 5, 3, 4],
                 "first_review_pass": true
             })),
@@ -976,7 +976,7 @@ mod tests {
             JudgmentPoint::AgentModelSelection,
             JudgmentInput::AgentSelection {
                 persona: Persona::Reviewer,
-                eligible: vec![agent("other", "gpt-5.4")],
+                eligible: vec![agent("other", "mai-code-1.1-flash")],
             },
         );
         assert_eq!(

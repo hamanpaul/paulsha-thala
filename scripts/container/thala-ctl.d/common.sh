@@ -86,6 +86,7 @@ thala_ctl_run_args() {
 
 thala_ctl_mount_args() {
   thala_ctl_require THALA_HOST_ROOT
+  thala_ctl_stable_dir "${THALA_HOST_ROOT}/audit" 0700
   THALA_CTL_MOUNT_ARGS=(
     --mount "type=volume,src=thala-state,dst=/state"
     --mount "type=volume,src=thala-git,dst=/git"
@@ -94,6 +95,7 @@ thala_ctl_mount_args() {
     --mount "type=bind,src=${THALA_HOST_ROOT}/skills,dst=/skills,readonly"
     --mount "type=bind,src=${THALA_HOST_ROOT}/creds,dst=/run/thala-cred-src,readonly"
     --mount "type=bind,src=${THALA_HOST_ROOT}/config,dst=/etc/thala,readonly"
+    --mount "type=bind,src=${THALA_HOST_ROOT}/audit,dst=/audit,readonly"
   )
 }
 
@@ -115,6 +117,8 @@ thala_ctl_exec_user() {
   if [[ -n "${THALA_OP_ID:-}" ]]; then
     exec_env+=(-e "THALA_OP_ID=${THALA_OP_ID}")
   fi
+  local ops_log="${THALA_OPS_LOG:-/audit/ops.jsonl}"
+  exec_env+=(-e "THALA_OPS_LOG=${ops_log}")
   docker exec "${exec_env[@]}" --user "$user" "$THALA_CONTAINER" sh -c '
     if [ -f /etc/thala/daemon.json ]; then
       THALA_CONFIG=/etc/thala/daemon.json
@@ -122,6 +126,10 @@ thala_ctl_exec_user() {
       THALA_CONFIG=/opt/thala/daemon.default.json
     fi
     export THALA_CONFIG
+    if [ -z "${THALA_OPS_LOG:-}" ] && [ -f /audit/ops.jsonl ]; then
+      THALA_OPS_LOG=/audit/ops.jsonl
+    fi
+    export THALA_OPS_LOG
     "$@"
     status=$?
     case "$status" in 0|1|2|3|4|5) exit $((100 + status));; *) exit 106;; esac

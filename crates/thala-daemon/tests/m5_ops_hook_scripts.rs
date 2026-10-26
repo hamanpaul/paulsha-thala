@@ -115,6 +115,15 @@ impl TestEnv {
     }
 
     fn run_ctl(&self, args: &[&str], stdin_data: Option<&[u8]>) -> (i32, String, String) {
+        self.run_ctl_with_env(args, stdin_data, &[])
+    }
+
+    fn run_ctl_with_env(
+        &self,
+        args: &[&str],
+        stdin_data: Option<&[u8]>,
+        extra_env: &[(&str, &str)],
+    ) -> (i32, String, String) {
         use std::io::Write;
         use std::process::Stdio;
 
@@ -140,6 +149,10 @@ exec "$THALA_TEST_CTL" "$@"
             .env("THALA_HOST_DISK_HYSTERESIS_GIB", "20")
             .env("DOCKER_LOG", &self.docker_log)
             .env("DOCKER_EXEC_RC_FILE", &self.docker_exec_rc);
+
+        for (key, val) in extra_env {
+            cmd.env(key, val);
+        }
 
         if stdin_data.is_some() {
             cmd.stdin(Stdio::piped());
@@ -1133,4 +1146,73 @@ fn m5_aud1_trial_mutating_commands_not_misclassified_as_readonly() {
             args
         );
     }
+}
+
+/// 審查 #1：容器唯讀掛載 audit 目錄，且 exec 命令傳遞 THALA_OPS_LOG。
+#[test]
+fn m5_aud1_container_mounts_include_readonly_audit_and_exec_forwards_ops_log() {
+    let env = TestEnv::new();
+    env.set_docker_exec_rc("hold 100\n");
+
+    // 1. 驗證 thala_ctl_mount_args 包含 --mount type=bind,src=${THALA_HOST_ROOT}/audit,dst=/audit,readonly
+    let mount_script = format!(
+        r#"source "{ctl_dir}/common.sh"
+THALA_HOST_ROOT="{host_root}"
+thala_ctl_mount_args
+printf '%s\n' "${{THALA_CTL_MOUNT_ARGS[*]}}"
+"#,
+        ctl_dir = env.ctl_path.parent().unwrap().join("thala-ctl.d").display(),
+        host_root = env.host_root.display()
+    );
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(&mount_script)
+        .output()
+        .expect("run mount args check");
+    assert!(output.status.success(), "mount script failed: {:?}", output);
+    let mount_stdout = String::from_utf8_lossy(&output.stdout);
+    let expected_audit_mount = format!(
+        "type=bind,src={}/audit,dst=/audit,readonly",
+        env.host_root.display()
+    );
+    assert!(
+        mount_stdout.contains(&expected_audit_mount),
+        "THALA_CTL_MOUNT_ARGS must contain audit bind mount {expected_audit_mount}: {mount_stdout}"
+    );
+
+    // 2. 透過正式入口執行 `exec intervene unclassified`
+    // docker.log 應包含 -e THALA_OPS_LOG=/audit/ops.jsonl 與 -e THALA_OP_ID=<op_id>
+    let (code, stdout, stderr) = env.run_ctl(&["exec", "intervene", "unclassified"], None);
+    let combined = format!("{stdout}{stderr}");
+    assert_eq!(
+        code, 0,
+        "exec intervene unclassified must succeed: {combined}"
+    );
+    let docker_log = env.docker_log();
+    assert!(
+        docker_log.contains("-e THALA_OPS_LOG=/audit/ops.jsonl"),
+        "docker.log must forward default THALA_OPS_LOG=/audit/ops.jsonl: {docker_log}"
+    );
+    assert!(
+        docker_log.contains("-e THALA_OP_ID="),
+        "docker.log must forward THALA_OP_ID: {docker_log}"
+    );
+
+    // 3. 若 host 設定自訂 THALA_OPS_LOG，則應傳入該自訂路徑
+    let custom_log = "/custom/path/ops.jsonl";
+    let (code2, stdout2, stderr2) = env.run_ctl_with_env(
+        &["exec", "intervene", "unclassified"],
+        None,
+        &[("THALA_OPS_LOG", custom_log)],
+    );
+    let combined2 = format!("{stdout2}{stderr2}");
+    assert_eq!(
+        code2, 0,
+        "exec with custom THALA_OPS_LOG must succeed: {combined2}"
+    );
+    let custom_docker_log = env.docker_log();
+    assert!(
+        custom_docker_log.contains(&format!("-e THALA_OPS_LOG={custom_log}")),
+        "docker.log must forward custom THALA_OPS_LOG: {custom_docker_log}"
+    );
 }

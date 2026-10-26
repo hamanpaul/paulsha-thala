@@ -390,19 +390,29 @@ fn decision_bound_to_op(
     }
 }
 
-/// `THALA_OPS_LOG`：容器內唯讀匯入的 ops.jsonl 路徑（未設定或空白 → `REFUSED`）。
+const DEFAULT_CONTAINER_OPS_LOG: &str = "/audit/ops.jsonl";
+
+/// `THALA_OPS_LOG`：容器內唯讀匯入的 ops.jsonl 路徑（未設定或空白 → 若預設容器路徑存在則使用，否則 `REFUSED`）。
 fn ops_log_path(environment: &BTreeMap<String, String>) -> Result<PathBuf, CliError> {
-    match environment
+    ops_log_path_with_default(environment, Path::new(DEFAULT_CONTAINER_OPS_LOG))
+}
+
+fn ops_log_path_with_default(
+    environment: &BTreeMap<String, String>,
+    default_path: &Path,
+) -> Result<PathBuf, CliError> {
+    if let Some(path) = environment
         .get("THALA_OPS_LOG")
         .filter(|value| !value.trim().is_empty())
     {
-        Some(path) => Ok(PathBuf::from(path)),
-        None => {
-            eprintln!("未設定 THALA_OPS_LOG（ops.jsonl 唯讀匯入路徑）");
-            Err(CliError::Rejected(
-                "未設定 THALA_OPS_LOG，無法讀取 ops.jsonl（REFUSED）",
-            ))
-        }
+        Ok(PathBuf::from(path))
+    } else if default_path.is_file() {
+        Ok(default_path.to_path_buf())
+    } else {
+        eprintln!("未設定 THALA_OPS_LOG（ops.jsonl 唯讀匯入路徑）");
+        Err(CliError::Rejected(
+            "未設定 THALA_OPS_LOG，無法讀取 ops.jsonl（REFUSED）",
+        ))
     }
 }
 
@@ -951,5 +961,41 @@ mod tests {
         assert!(validate_occurred(now - BREAK_GLASS_MAX_AGE_SECS, now).is_ok());
         assert!(validate_occurred(now - BREAK_GLASS_MAX_AGE_SECS - 1, now).is_err());
         assert!(validate_occurred(now + 1, now).is_err());
+    }
+
+    /// §6.4 第 5 點：ops.jsonl 唯讀匯入路徑由環境變數傳入，或回退至預設容器路徑。
+    #[test]
+    fn m5_wp5_ops_log_path_accepts_environment_or_falls_back_to_default_container_path() {
+        let mut env = BTreeMap::new();
+        env.insert("THALA_OPS_LOG".to_owned(), "/custom/ops.jsonl".to_owned());
+        let missing_default = Path::new("/nonexistent/ops.jsonl");
+        assert_eq!(
+            ops_log_path_with_default(&env, missing_default).unwrap(),
+            PathBuf::from("/custom/ops.jsonl")
+        );
+
+        // 未設定環境變數但預設路徑存在時，自動回退到預設容器路徑
+        let dir = tempfile::tempdir().expect("tempdir");
+        let default_file = dir.path().join("ops.jsonl");
+        std::fs::write(&default_file, "{}").expect("write test ops.jsonl");
+        let empty_env = BTreeMap::new();
+        assert_eq!(
+            ops_log_path_with_default(&empty_env, &default_file).unwrap(),
+            default_file
+        );
+
+        // 未設定且預設路徑不存在時 → REFUSED
+        assert!(matches!(
+            ops_log_path_with_default(&empty_env, missing_default),
+            Err(CliError::Rejected(_))
+        ));
+
+        // 環境變數為空字串且預設路徑不存在時 → REFUSED
+        let mut blank_env = BTreeMap::new();
+        blank_env.insert("THALA_OPS_LOG".to_owned(), "   ".to_owned());
+        assert!(matches!(
+            ops_log_path_with_default(&blank_env, missing_default),
+            Err(CliError::Rejected(_))
+        ));
     }
 }

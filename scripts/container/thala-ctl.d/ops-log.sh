@@ -3,8 +3,10 @@
 # WP5（m5-interventions-audit）：追加 OperatorActionRecord 至 $THALA_HOST_ROOT/audit/ops.jsonl，
 # 並傳遞 THALA_OP_ID 給 exec 類命令。
 # WP5-11：每行追加後以內部 docker exec 呼叫 `thala ops receipt`（不經 main，避免 hook 遞迴）。
-# 容器不在或舊 release 不支援簽收時，把 op_id 與 hash 追加到 $THALA_HOST_ROOT/audit/ops.pending（0600）；
-# 下一個 exec／exec-root 開始前依序補簽，成功者刪除；head 不符則 FAILED 並保留剩餘順序。
+# 簽收前先做能力握手 `thala ops receipt --capabilities`。exit 0 且 stdout 恰為 `ops-receipt/v1`
+# 才執行簽收；否則把 op_id 與 hash 追加到 $THALA_HOST_ROOT/audit/ops.pending（0600）並讓原命令繼續
+# （容器不在、舊 release、stub 的任意輸出都走這條）。得到 token 後：0 成功、3 且帶拒絕文案為 head 不符，
+# 其餘失敗中止原命令並保留待簽。下一個 exec／exec-root 開始前依序補簽。
 #
 # hash 定義：sha256(prev_hash + "\n" + 不含 hash 欄的 JSON 行文字)
 
@@ -156,35 +158,24 @@ thala_ctl_ops_rewrite_pending() {
 }
 
 # 直接走 thala_ctl_exec_user（docker exec），不呼叫 thala-ctl main。
-# 狀態 0＝已簽收、3＝head 不符、6＝確認容器未運行或舊 CLI 不支援簽收（可延後）。
-# 其他狀態皆失敗；exit 2 的參數錯誤必須用 --help 確認能力，不能直接當成舊版。
+# 能力握手必須 exit 0 且 stdout 恰為一行 ops-receipt/v1。少了 token 就延後，不看 inspect／ps。
+thala_ctl_ops_receipt_capable() {
+  local status=0 output=""
+  output="$(thala_ctl_exec_user thala-core ops receipt --capabilities 2>&1)" || status=$?
+  [[ "$status" -eq 0 && "$output" == "ops-receipt/v1" ]]
+}
+
+# 狀態 0＝已簽收、3＝head 不符、6＝沒有能力 token（可延後）。其他狀態皆失敗。
 # exit 3 必須帶 `thala ops receipt` 的拒絕文案才算 head 不符。
 thala_ctl_ops_receipt_status() {
   local op_id="$1" head="$2" status=0 output=""
-  output="$(thala_ctl_exec_user thala-core ops receipt --op "$op_id" --head "$head" 2>&1)" || status=$?
-  if [[ "$status" -eq 2 && "$output" == "參數格式錯誤" ]]; then
-    # CLI 在解析成功前處理 --help，不讀設定或 store。舊 release 會對這個固定、
-    # 合法的 help 呼叫也回 parser 錯誤；支援簽收時 help 成功，原參數錯誤仍須阻擋。
-    local help_status=0 help_output=""
-    help_output="$(thala_ctl_exec_user thala-core ops receipt --help 2>&1)" || help_status=$?
-    if [[ "$help_status" -eq 2 && "$help_output" == "參數格式錯誤" ]]; then
-      status=6
-    fi
+  if ! thala_ctl_ops_receipt_capable; then
+    printf '%s\n' 6
+    return 0
   fi
+  output="$(thala_ctl_exec_user thala-core ops receipt --op "$op_id" --head "$head" 2>&1)" || status=$?
   if [[ "$status" -eq 3 && "$output" != *"ops receipt 簽收被拒"* ]]; then
     status=4
-  fi
-  if [[ "$status" -eq 4 ]]; then
-    local running="" inspect_status=0 containers=""
-    running="$(docker inspect --format '{{.State.Running}}' "$THALA_CONTAINER" 2>/dev/null)" || inspect_status=$?
-    if [[ "$inspect_status" -eq 0 && "$running" == "false" ]]; then
-      status=6
-    elif [[ "$inspect_status" -ne 0 ]]; then
-      # inspect 失敗不代表容器不在；只有成功列舉且找不到該容器才可延後。
-      if containers="$(docker ps --all --filter "name=^/${THALA_CONTAINER}$" --format '{{.Names}}' 2>/dev/null)" && [[ -z "$containers" ]]; then
-        status=6
-      fi
-    fi
   fi
   printf '%s\n' "$status"
 }
@@ -255,7 +246,7 @@ _thala_ctl_ops_replay_pending_locked() {
 }
 
 # 依序補簽。遇到失敗即停止，後面的列保留原順序、不再呼叫。
-# 寫回剩餘列後，只有確認容器未運行或舊 CLI 不支援簽收才讓原命令繼續。
+# 寫回剩餘列後，只有能力握手沒有得到 ops-receipt/v1 才讓原命令繼續。
 # 使用 ops.pending.lock 穩定排他鎖保護讀取、補簽、替換全過程，避免並行追加遺失。
 thala_ctl_ops_replay_pending() {
   local path lock dir
@@ -516,7 +507,7 @@ PY
   local op_id="${captured%%$'\n'*}"
   local head="${captured#*$'\n'}"
   head="${head%%$'\n'*}"
-  # 追加後立刻簽收。容器不在或舊 CLI 不支援則記待簽；其他失敗不執行原命令。
+  # 追加後立刻簽收。沒有能力 token 則記待簽並繼續；其他失敗不執行原命令。
   thala_ctl_ops_receipt_or_defer "$op_id" "$head"
 
   # 3. 對 exec 類命令以環境變數帶入 THALA_OP_ID

@@ -276,6 +276,13 @@ fn run_with_output(
             return 2;
         }
     };
+    // 能力握手只證明這個 binary 會簽收。讀設定或開 store 會把壞掉的設定誤判成舊版。
+    if let Commands::M5(command) = &cli.command {
+        if let Some(token) = command.ops_receipt_capability_token() {
+            let _ = writeln!(stdout, "{token}");
+            return 0;
+        }
+    }
     let config_path = cli
         .config
         .or_else(|| config_from_environment.map(PathBuf::from));

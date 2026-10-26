@@ -22,11 +22,24 @@ use thala_store::write::record_ops_chain_receipt;
 use crate::cli::CliError;
 use crate::config::DaemonConfig;
 
+/// 能力握手的 stdout。不讀設定、不開 store。
+pub(crate) const OPS_RECEIPT_CAPABILITY: &str = "ops-receipt/v1";
+
 /// `thala ops` 的參數。
 #[derive(Debug, clap::Args)]
 pub(crate) struct OpsArgs {
     #[command(subcommand)]
     command: OpsCommand,
+}
+
+impl OpsArgs {
+    /// `--capabilities` 有設時回傳握手 token。呼叫端必須在讀設定與開 store 之前印出。
+    pub(crate) fn capability_token(&self) -> Option<&'static str> {
+        match &self.command {
+            OpsCommand::Receipt(args) if args.capabilities => Some(OPS_RECEIPT_CAPABILITY),
+            OpsCommand::Receipt(_) => None,
+        }
+    }
 }
 
 #[derive(Debug, clap::Subcommand)]
@@ -38,11 +51,14 @@ enum OpsCommand {
 #[derive(Debug, clap::Args)]
 struct ReceiptArgs {
     /// 要簽收的 op_id（`THALA_OP_ID`）。
-    #[arg(long, value_name = "OP")]
-    op: String,
+    #[arg(long, value_name = "OP", required_unless_present = "capabilities")]
+    op: Option<String>,
     /// 該行的 hash（ops.jsonl 的行 hash）。
-    #[arg(long, value_name = "HEAD")]
-    head: String,
+    #[arg(long, value_name = "HEAD", required_unless_present = "capabilities")]
+    head: Option<String>,
+    /// 能力握手：不讀設定、不開 store，stdout 只印 `ops-receipt/v1`。
+    #[arg(long)]
+    capabilities: bool,
 }
 
 /// 執行 `thala ops`。WP5-9：實作 `receipt` 子命令。
@@ -52,6 +68,7 @@ pub(crate) fn run(
     _environment: &BTreeMap<String, String>,
 ) -> Result<String, CliError> {
     match &args.command {
+        OpsCommand::Receipt(args) if args.capabilities => Ok(OPS_RECEIPT_CAPABILITY.to_owned()),
         OpsCommand::Receipt(args) => handle_receipt(args, config),
     }
 }
@@ -109,8 +126,13 @@ fn unix_now() -> u64 {
 /// §6.4 第 6 點、§4.14：容器內簽收 host ops 鏈的一行（由 thala-ctl hook 呼叫）。
 /// op_id 已簽收且 head 相同 → 冪等成功；head 不同 → REFUSED（退出碼 3）。
 fn handle_receipt(args: &ReceiptArgs, config: &DaemonConfig) -> Result<String, CliError> {
-    validate_op_id(&args.op)?;
-    validate_head_hash(&args.head)?;
+    if args.capabilities {
+        return Ok(OPS_RECEIPT_CAPABILITY.to_owned());
+    }
+    let op = args.op.as_deref().unwrap_or("");
+    let head = args.head.as_deref().unwrap_or("");
+    validate_op_id(op)?;
+    validate_head_hash(head)?;
 
     let connection = open_checked(
         Path::new(&config.paths.state_db),
@@ -120,7 +142,7 @@ fn handle_receipt(args: &ReceiptArgs, config: &DaemonConfig) -> Result<String, C
     .map_err(|_| CliError::Store)?;
 
     let now = unix_now();
-    match record_ops_chain_receipt(&connection, &args.op, &args.head, now) {
+    match record_ops_chain_receipt(&connection, op, head, now) {
         Ok(receipt) => Ok(format!(
             "已簽收營運鏈 op_id {}（head={}，seq={}）",
             receipt.op_id, receipt.head_hash, receipt.received_seq.0

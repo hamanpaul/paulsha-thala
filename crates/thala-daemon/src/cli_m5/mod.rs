@@ -49,6 +49,14 @@ pub(crate) enum M5Command {
 }
 
 impl M5Command {
+    /// `ops receipt --capabilities` 的握手 token。有值時必須在讀設定與開 store 之前成功結束。
+    pub(crate) fn ops_receipt_capability_token(&self) -> Option<&'static str> {
+        match self {
+            Self::Ops(args) => args.capability_token(),
+            _ => None,
+        }
+    }
+
     /// 分派到各子檔的 `run`。WP0 全部回 `NOT_IMPLEMENTED`（退出碼 2）。
     pub(crate) fn run(
         &self,

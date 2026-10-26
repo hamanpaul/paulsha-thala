@@ -69,7 +69,17 @@ case "$sub" in
           ;;
       esac
     fi
-    if [[ "$rc" == "103" ]]; then
+    # 能力握手：rc 100 才印 token。DOCKER_CAPABILITY_TOKEN=omit 表示 exit 0 但沒有 token。
+    cap=0
+    if [[ " $* " == *" --capabilities "* ]]; then
+      cap=1
+    fi
+    if [[ "$cap" -eq 1 && "$rc" == "100" ]]; then
+      token="${DOCKER_CAPABILITY_TOKEN-ops-receipt/v1}"
+      if [[ "$token" != "omit" ]]; then
+        printf '%s\n' "$token"
+      fi
+    elif [[ "$rc" == "103" ]]; then
       printf '%s\n' 'ops receipt 簽收被拒（REFUSED）'
     fi
     if [[ "$rc" == "102" && "${DOCKER_CLI_PARSE_ERROR:-}" == "true" ]]; then
@@ -689,7 +699,7 @@ fn assert_pending_matches(path: &std::path::Path, records: &[OperatorActionRecor
 fn m5_ops1_live_receipt_failure_stops_mutation_and_preserves_pending_stub() {
     for rc in ["101", "102", "104", "105", "1"] {
         let env = TestEnv::new();
-        env.set_docker_exec_rc(&format!("{rc}\n100\n"));
+        env.set_docker_exec_rc(&format!("100\n{rc}\n100\n"));
         let (code, stdout, stderr) = env.run_ctl_with_env(
             &[
                 "exec",
@@ -729,7 +739,7 @@ fn m5_ops1_live_replay_failure_stops_mutation_and_preserves_order_stub() {
     assert_pending_matches(&env.pending_path(), &records);
 
     let before = env.docker_log().len();
-    env.set_docker_exec_rc("100\n104\n100\n");
+    env.set_docker_exec_rc("100\n100\n100\n104\n100\n");
     let (code, stdout, stderr) = env.run_ctl_with_env(
         &[
             "exec",
@@ -752,26 +762,35 @@ fn m5_ops1_live_replay_failure_stops_mutation_and_preserves_order_stub() {
     assert_eq!(env.read_ops_records(), records);
 }
 
-/// F-OPS1 審查 #1：確認容器不存在才可延後；Docker 本身不可達不能視為停機。
+/// F-OPS1 審查 #1：能力握手成功後，簽收程序回 4 一律中止。inspect／ps 不再能把失敗改成延後。
 #[test]
 fn m5_ops1_receipt_defers_only_for_confirmed_absent_container_stub() {
-    for (ps_rc, expected_code) in [("0", 2), ("1", 4)] {
+    for rc in ["104", "1"] {
         let env = TestEnv::new();
-        env.set_docker_exec_rc("hold 1\n");
+        env.set_docker_exec_rc(&format!("100\n{rc}\n"));
         let (code, stdout, stderr) = env.run_ctl_with_env(
             &["advance-target"],
             None,
             &[
-                ("DOCKER_INSPECT_RC", "1"),
-                ("DOCKER_PS_RC", ps_rc),
+                ("DOCKER_INSPECT_RC", "0"),
+                ("DOCKER_CONTAINER_RUNNING", "false"),
+                ("DOCKER_PS_RC", "0"),
                 ("DOCKER_CONTAINER_PRESENT", "false"),
             ],
         );
-        assert_eq!(code, expected_code, "{stdout}{stderr}");
-        assert_eq!(
-            format!("{stdout}{stderr}").contains("未知子命令"),
-            ps_rc == "0"
+        assert_eq!(code, 4, "簽收 {rc} 必須 FAILED：{stdout}{stderr}");
+        let combined = format!("{stdout}{stderr}");
+        assert!(combined.contains("FAILED"), "{combined}");
+        assert!(!combined.contains("未知子命令"), "{combined}");
+        let log = env.docker_log();
+        assert!(!log.contains("inspect"), "{log}");
+        assert!(
+            !log.lines()
+                .any(|line| line.split_whitespace().next() == Some("ps")),
+            "{log}"
         );
+        assert!(log.contains("ops receipt --capabilities"), "{log}");
+        assert!(log.contains("ops receipt --op"), "{log}");
         let records = env.read_ops_records();
         assert_eq!(records.len(), 1);
         assert_pending_matches(&env.pending_path(), &records);
@@ -796,8 +815,8 @@ fn m5_ops1_legacy_cli_without_receipt_defers_then_replays_after_upgrade_stub() {
         "fixture",
     ];
 
-    // 102 是 wrapper 的容器內 exit 2；舊 CLI 對未知命令與 --help 都回參數格式錯誤。
-    env.set_docker_exec_rc("102\n102\n100\n");
+    // 102 是 wrapper 的容器內 exit 2。握手不是確切 token，所以延後，原命令用下一個成功碼。
+    env.set_docker_exec_rc("102\n100\n");
     let (code, stdout, stderr) = env.run_ctl_with_env(&cancel, None, &legacy);
     assert_eq!(code, 0, "舊 release 應延後簽收：{stdout}{stderr}");
     assert!(env.docker_log().contains("thala cancel"));
@@ -807,7 +826,7 @@ fn m5_ops1_legacy_cli_without_receipt_defers_then_replays_after_upgrade_stub() {
     assert_pending_mode_0600(&env.pending_path());
 
     // 補簽時仍是舊 release：保留 pending，唯讀命令也應繼續。
-    env.set_docker_exec_rc("102\n102\n100\n");
+    env.set_docker_exec_rc("102\n100\n");
     let (code, stdout, stderr) = env.run_ctl_with_env(&["exec", "status"], None, &legacy);
     assert_eq!(code, 0, "舊 release 補簽應延後：{stdout}{stderr}");
     assert_pending_matches(&env.pending_path(), &records);
@@ -826,35 +845,90 @@ fn m5_ops1_legacy_cli_without_receipt_defers_then_replays_after_upgrade_stub() {
     assert_eq!(env.read_ops_records().len(), 2);
 }
 
-/// F-OPS1 r35：參數錯誤本身不證明舊版；--help 支援或探測失敗時仍必須擋下變更。
+/// F-OPS1 r36：r35 的 --help 啟發式已移除。解析錯誤不是能力 token，必須延後且原命令成功。
 #[test]
 fn m5_ops1_parse_error_without_confirmed_missing_receipt_stops_mutation_stub() {
-    for probe_rc in ["100", "101", "104", "1", "0"] {
-        let env = TestEnv::new();
-        env.set_docker_exec_rc(&format!("102\n{probe_rc}\n100\n"));
-        let (code, stdout, stderr) = env.run_ctl_with_env(
-            &[
-                "exec",
-                "cancel",
-                "--claim",
-                "fixture-claim",
-                "--reason",
-                "fixture",
-            ],
-            None,
-            &[
-                ("DOCKER_CONTAINER_RUNNING", "true"),
-                ("DOCKER_CLI_PARSE_ERROR", "true"),
-            ],
-        );
-        assert_eq!(
-            code, 4,
-            "能力未確認 {probe_rc} 必須 FAILED：{stdout}{stderr}"
-        );
-        assert!(!env.docker_log().contains("thala cancel"));
-        assert_pending_matches(&env.pending_path(), &env.read_ops_records());
-        assert_pending_mode_0600(&env.pending_path());
-    }
+    assert_probe_without_token_defers(
+        "102\n100\n",
+        &[
+            ("DOCKER_CONTAINER_RUNNING", "true"),
+            ("DOCKER_CLI_PARSE_ERROR", "true"),
+        ],
+    );
+}
+
+/// F-OPS1 r36：探測沒有回 exit 0 與確切 token 時延後，原命令成功，待簽保留。
+#[test]
+fn m5_ops1_probe_without_capability_token_defers_and_command_succeeds_stub() {
+    assert_probe_without_token_defers("100\n100\n", &[("DOCKER_CAPABILITY_TOKEN", "legacy")]);
+    assert_probe_without_token_defers("100\n100\n", &[("DOCKER_CAPABILITY_TOKEN", "omit")]);
+    assert_probe_without_token_defers("1\n100\n", &[]);
+    assert_probe_without_token_defers("102\n100\n", &[("DOCKER_CLI_PARSE_ERROR", "true")]);
+}
+
+fn assert_probe_without_token_defers(rc: &str, extra: &[(&str, &str)]) {
+    let env = TestEnv::new();
+    env.set_docker_exec_rc(rc);
+    let (code, stdout, stderr) = env.run_ctl_with_env(
+        &[
+            "exec",
+            "cancel",
+            "--claim",
+            "fixture-claim",
+            "--reason",
+            "fixture",
+        ],
+        None,
+        extra,
+    );
+    assert_eq!(
+        code, 0,
+        "{rc} {extra:?} 應延後並完成原命令：{stdout}{stderr}"
+    );
+    let log = env.docker_log();
+    assert!(log.contains("thala cancel"), "{rc} {log}");
+    assert!(log.contains("ops receipt --capabilities"), "{rc} {log}");
+    assert!(
+        !log.contains("ops receipt --op"),
+        "{rc} 沒有 token 不得簽收：{log}"
+    );
+    let records = env.read_ops_records();
+    assert_eq!(records.len(), 1);
+    assert_pending_matches(&env.pending_path(), &records);
+    assert_pending_mode_0600(&env.pending_path());
+}
+
+/// F-OPS1 r36：探測回 token 後，簽收 store 失敗必須中止原命令並保留待簽。
+#[test]
+fn m5_ops1_capable_receipt_store_failure_stops_mutation_stub() {
+    let env = TestEnv::new();
+    env.set_docker_exec_rc("100\n104\n100\n");
+    let (code, stdout, stderr) = env.run_ctl(
+        &[
+            "exec",
+            "cancel",
+            "--claim",
+            "fixture-claim",
+            "--reason",
+            "fixture",
+        ],
+        None,
+    );
+    assert_eq!(code, 4, "{stdout}{stderr}");
+    let combined = format!("{stdout}{stderr}");
+    assert!(
+        combined.contains("FAILED") && combined.contains("已保留待簽"),
+        "{combined}"
+    );
+    let log = env.docker_log();
+    let probe = log.find("ops receipt --capabilities").expect("probe");
+    let receipt = log.find("ops receipt --op").expect("receipt");
+    assert!(probe < receipt, "{log}");
+    assert!(!log.contains("thala cancel"), "{log}");
+    let records = env.read_ops_records();
+    assert_eq!(records.len(), 1);
+    assert_pending_matches(&env.pending_path(), &records);
+    assert_pending_mode_0600(&env.pending_path());
 }
 
 /// F-OPS1 hook 半邊（§6.4 第 6 點）：每行追加後以內部 docker exec 呼叫
@@ -895,9 +969,9 @@ fn m5_ops1_pending_receipts_replayed_in_order_stub() {
         "簽收成功不得留下 ops.pending"
     );
 
-    // 簽收被拒：保留待簽、印 FAILED，且不繼續執行原命令。
+    // 簽收被拒：先握手成功，再被拒。保留待簽、印 FAILED，且不繼續執行原命令。
     let refused = TestEnv::new();
-    refused.set_docker_exec_rc("hold 103\n");
+    refused.set_docker_exec_rc("100\n103\n");
     let (code, stdout, stderr) = refused.run_ctl(
         &[
             "advance-target",
@@ -951,12 +1025,17 @@ fn m5_ops1_pending_receipts_replayed_in_order_stub() {
     assert_pending_matches(&queued.pending_path(), &queued_records);
     assert_pending_mode_0600(&queued.pending_path());
     let queued_log = queued.docker_log();
+    assert_eq!(
+        queued_log.matches("ops receipt --capabilities").count(),
+        3,
+        "停機時每次只做能力握手：{queued_log}"
+    );
     for record in &queued_records {
         let needle = receipt_needle(&record.op_id, &record.hash);
         assert_eq!(
             queued_log.matches(needle.as_str()).count(),
-            1,
-            "停機時仍須嘗試 docker exec 簽收 {needle}：{queued_log}"
+            0,
+            "沒有 token 不得簽收 {needle}：{queued_log}"
         );
     }
 
@@ -1019,7 +1098,7 @@ fn m5_ops1_pending_receipts_replayed_in_order_stub() {
     let halted_records = halted.read_ops_records();
     assert_eq!(halted_records.len(), 3);
     let before_halt = halted.docker_log();
-    halted.set_docker_exec_rc("100\n103\n100\n");
+    halted.set_docker_exec_rc("100\n100\n100\n103\n100\n");
     let (code, stdout, stderr) = halted.run_ctl(&["exec", "status"], None);
     let combined = format!("{stdout}{stderr}");
     assert_eq!(code, 4, "中途簽收被拒必須 FAILED：{combined}");
@@ -1081,12 +1160,12 @@ fn m5_ops1_pending_receipts_replayed_in_order_stub() {
     let dropped_records = dropped.read_ops_records();
     assert_eq!(dropped_records.len(), 3);
     let before_drop = dropped.docker_log();
-    dropped.set_docker_exec_rc("100\n1\n100\n");
+    dropped.set_docker_exec_rc("100\n100\n1\n100\n");
     let (code, stdout, stderr) = dropped.run_ctl(&["exec", "status"], None);
     let combined = format!("{stdout}{stderr}");
     assert_eq!(
         code, 0,
-        "容器暫時失敗只保留待簽，不得把 exec 變成簽收拒絕：{combined}"
+        "握手失敗只保留待簽，不得把 exec 變成簽收拒絕：{combined}"
     );
     let drop_log = &dropped.docker_log()[before_drop.len()..];
     assert_eq!(
@@ -1099,7 +1178,8 @@ fn m5_ops1_pending_receipts_replayed_in_order_stub() {
         drop_log
             .matches(receipt_needle(&dropped_records[1].op_id, &dropped_records[1].hash).as_str())
             .count(),
-        1
+        0,
+        "第二筆握手失敗後不得簽收：{drop_log}"
     );
     assert_eq!(
         drop_log
@@ -1110,12 +1190,13 @@ fn m5_ops1_pending_receipts_replayed_in_order_stub() {
     );
     assert!(
         drop_log.contains("thala status"),
-        "非拒絕的補簽失敗後，原 exec 仍要執行：{drop_log}"
+        "握手失敗後，原 exec 仍要執行：{drop_log}"
     );
     let status_at = drop_log.find("thala status").expect("status");
-    let second = receipt_needle(&dropped_records[1].op_id, &dropped_records[1].hash);
-    let second_at = drop_log.find(&second).expect("second receipt");
-    assert!(second_at < status_at, "失敗的補簽仍須發生在原 exec 之前");
+    let probe_at = drop_log
+        .rfind("ops receipt --capabilities")
+        .expect("failed probe");
+    assert!(probe_at < status_at, "失敗的握手仍須發生在原 exec 之前");
     assert_pending_matches(&dropped.pending_path(), &dropped_records[1..]);
     assert_pending_mode_0600(&dropped.pending_path());
 }
@@ -1177,6 +1258,10 @@ case "$sub" in
     ;;
   exec)
     cmd="$*"
+    if [[ "$cmd" == *"ops receipt"* && "$cmd" == *"--capabilities"* ]]; then
+      printf '%s\n' 'ops-receipt/v1'
+      exit 100
+    fi
     if [[ "$cmd" == *"ops receipt"* ]]; then
       if [[ "$cmd" == *"{op_a}"* ]]; then
         touch "{gate_a}"
@@ -1241,9 +1326,10 @@ esac
     let (code_b, stdout_b, stderr_b) = handle_b.join().expect("join thread b");
     assert_eq!(code_a, 0, "程序 A 補簽與 exec 應成功：{stdout_a}{stderr_a}");
     let combined_b = format!("{stdout_b}{stderr_b}");
+    assert_eq!(code_b, 4, "程序 B 握手成功後簽收失敗必須中止：{combined_b}");
     assert!(
-        combined_b.contains("未知子命令"),
-        "程序 B 應正確處理簽收失敗並完成命令：code={code_b} {combined_b}"
+        combined_b.contains("FAILED") && !combined_b.contains("未知子命令"),
+        "程序 B 應保留待簽並中止原命令：{combined_b}"
     );
 
     // 7. 驗證 OP_B 未被程序 A 移除，成功保留於 ops.pending
@@ -1483,4 +1569,113 @@ printf '%s\n' "${{THALA_CTL_MOUNT_ARGS[*]}}"
         "{docker_log}"
     );
     assert!(!docker_log.contains("/audit/ops.jsonl"), "{docker_log}");
+}
+
+/// `thala ops receipt --capabilities` 不讀設定、不開 store，stdout 恰為一行 token。
+#[test]
+fn m5_ops1_receipt_capabilities_skips_config_and_store() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = dir.path().join("must-not-open.db");
+    let missing = dir.path().join("missing.json");
+    let invalid = dir.path().join("invalid.json");
+    fs::write(&invalid, b"{").expect("invalid config");
+    let valid = dir.path().join("daemon.json");
+    fs::write(&valid, minimal_config(&store)).expect("valid config");
+
+    for config in [
+        None,
+        Some(missing.as_path()),
+        Some(invalid.as_path()),
+        Some(valid.as_path()),
+    ] {
+        let output = run_capabilities(config, false);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{config:?} stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, b"ops-receipt/v1\n");
+        assert!(
+            output.stderr.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!store.exists(), "capabilities must not create the store");
+    }
+
+    let output = run_capabilities(Some(valid.as_path()), true);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.stdout, b"ops-receipt/v1\n");
+    assert!(
+        !store.exists(),
+        "capabilities must ignore --op/--head and the store"
+    );
+}
+
+fn run_capabilities(
+    config: Option<&std::path::Path>,
+    with_receipt_args: bool,
+) -> std::process::Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_thala"));
+    command
+        .arg("ops")
+        .arg("receipt")
+        .arg("--capabilities")
+        .env_remove("THALA_CONFIG")
+        .current_dir(std::env::temp_dir());
+    if with_receipt_args {
+        command
+            .arg("--op")
+            .arg("1-0")
+            .arg("--head")
+            .arg("ab".repeat(32));
+    }
+    if let Some(path) = config {
+        command.env("THALA_CONFIG", path);
+    }
+    command
+        .output()
+        .expect("run thala ops receipt --capabilities")
+}
+
+fn minimal_config(state_db: &std::path::Path) -> String {
+    format!(
+        r#"{{
+  "paths": {{
+    "state_dir": "state",
+    "state_db": "{db}",
+    "runtime_root": "runtime",
+    "worktree_root": "worktrees",
+    "isolation_root": "isolation",
+    "job_home_root": "homes",
+    "skill_mount_root": "skill-mounts",
+    "skills_root": "skills",
+    "skill_cache_root": "skill-cache",
+    "credential_source_home": "credentials",
+    "monitor_endpoint": "monitor"
+  }},
+  "repo_dir": "repo",
+  "harness_tables": [],
+  "persona_uids": {{}},
+  "core_uid": [23004, 23004],
+  "same_uid_execution_enabled": false,
+  "discovery_concurrency": 1,
+  "launch_quota_max_age_secs": 3600,
+  "job_timeout_secs": {{}},
+  "gate_timeout_secs": 1,
+  "straggler_grace_secs": 1,
+  "kill_grace_secs": 1,
+  "retention_secs": 1,
+  "tick_interval_ms": 10,
+  "worktree_capacity": 1,
+  "job_git_identity": ["Test", "test@example.invalid"],
+  "powershell_bin": "pwsh",
+  "inherited_env": {{}},
+  "toolchain_executables": {{}},
+  "deployment": "local"
+}}"#,
+        db = state_db.display()
+    )
 }

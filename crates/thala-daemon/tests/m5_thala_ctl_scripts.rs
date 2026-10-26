@@ -243,6 +243,16 @@ fn m5_pre4_host_script_output_has_no_credential_stub() {
     assert!(facts.get("disk_available_bytes").is_some(), "{facts}");
     assert!(facts.get("loadavg").is_some(), "{facts}");
     assert!(facts.get("open_cohort_issues").is_some(), "{facts}");
+    assert_eq!(
+        facts.get("flaky_prerequisite_merged"),
+        Some(&serde_json::json!(false)),
+        "無 WP-F commit 時應判定為 false: {facts}"
+    );
+    assert_eq!(
+        facts.get("judgment"),
+        Some(&serde_json::json!(false)),
+        "無 JEV 金鑰時應判定為 false: {facts}"
+    );
     assert!(
         facts.get("issue_registry").is_none(),
         "含密鑰的 issues.json 不得送進 stdin: {facts}"
@@ -319,4 +329,91 @@ fn m5_ctl_watch_appends_jsonl_without_credentials() {
     let row: serde_json::Value = serde_json::from_str(line).unwrap();
     assert!(row.get("disk_free_bytes").is_some(), "{line}");
     assert!(row.get("loadavg").is_some(), "{line}");
+}
+
+#[test]
+fn m5_pre_collector_detects_flaky_and_judgment_sources() {
+    // 成功路徑：git 含 WP-F commit，且 host 有合法形狀的 JEV 金鑰
+    let dir = tempfile::tempdir().unwrap();
+    Command::new("git")
+        .args(["init"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    Command::new("git")
+        .args(["config", "user.email", "test@example.com"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    Command::new("git")
+        .args(["config", "user.name", "test"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    Command::new("git")
+        .args([
+            "commit",
+            "--allow-empty",
+            "-m",
+            "merge: wt/m5-core/m5-flaky-carryover（WP-F 不穩定測試定根因）",
+        ])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+
+    let host = dir.path().join("host");
+    let jev_key = host.join("creds/jev/key");
+    fs::create_dir_all(jev_key.parent().unwrap()).unwrap();
+    fs::write(&jev_key, "0123456789abcdef0123456789abcdef\n").unwrap();
+
+    let _run = run_m5(dir.path(), &["m5", "preflight"]);
+    let stdin_body = fs::read_to_string(dir.path().join("docker.stdin")).unwrap();
+    let facts: serde_json::Value = serde_json::from_str(&stdin_body).unwrap();
+    assert_eq!(
+        facts.get("flaky_prerequisite_merged"),
+        Some(&serde_json::json!(true)),
+        "git 含 WP-F commit 時 flaky_prerequisite_merged 應為 true: {facts}"
+    );
+    assert_eq!(
+        facts.get("judgment"),
+        Some(&serde_json::json!(true)),
+        "host 具備合規 JEV 金鑰時 judgment 應為 true: {facts}"
+    );
+
+    // 失敗路徑：無 WP-F commit 且無 JEV key
+    let fail_dir = tempfile::tempdir().unwrap();
+    Command::new("git")
+        .args(["init"])
+        .current_dir(fail_dir.path())
+        .output()
+        .unwrap();
+    Command::new("git")
+        .args(["config", "user.email", "test@example.com"])
+        .current_dir(fail_dir.path())
+        .output()
+        .unwrap();
+    Command::new("git")
+        .args(["config", "user.name", "test"])
+        .current_dir(fail_dir.path())
+        .output()
+        .unwrap();
+    Command::new("git")
+        .args(["commit", "--allow-empty", "-m", "chore: regular commit"])
+        .current_dir(fail_dir.path())
+        .output()
+        .unwrap();
+
+    let _ = run_m5(fail_dir.path(), &["m5", "preflight"]);
+    let fail_stdin = fs::read_to_string(fail_dir.path().join("docker.stdin")).unwrap();
+    let fail_facts: serde_json::Value = serde_json::from_str(&fail_stdin).unwrap();
+    assert_eq!(
+        fail_facts.get("flaky_prerequisite_merged"),
+        Some(&serde_json::json!(false)),
+        "無 WP-F commit 時 flaky_prerequisite_merged 應為 false: {fail_facts}"
+    );
+    assert_eq!(
+        fail_facts.get("judgment"),
+        Some(&serde_json::json!(false)),
+        "無 JEV 金鑰時 judgment 應為 false: {fail_facts}"
+    );
 }

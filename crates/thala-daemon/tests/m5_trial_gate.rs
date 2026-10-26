@@ -2298,6 +2298,177 @@ fn m5_pre1_host_failures_and_frozen_rc_are_checked() {
 }
 
 #[test]
+fn m5_pre1_collector_to_real_cli_success_and_failure() {
+    let site = Site::new(true);
+    let bundle = FreezeBundle::valid(&site);
+    let (installed, rows) = attempt(&site, &bundle);
+    assert!(installed.status.success(), "{:?}", installed);
+    assert_eq!(rows, 1);
+    record_egress_sample(&site, unix_ms());
+
+    let ctl_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/container");
+    let repo_dir = &site.runtime.repo_dir;
+
+    // 1. 在 repo_dir 下 commit WP-F
+    let git_commit = |msg: &str| {
+        let _ = Command::new("git")
+            .args(["config", "user.email", "test@example.com"])
+            .current_dir(repo_dir)
+            .output();
+        let _ = Command::new("git")
+            .args(["config", "user.name", "test"])
+            .current_dir(repo_dir)
+            .output();
+        let out = Command::new("git")
+            .args(["commit", "--allow-empty", "-m", msg])
+            .current_dir(repo_dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git commit failed: {:?}", out);
+    };
+    git_commit("merge: wt/m5-core/m5-flaky-carryover（WP-F 不穩定測試定根因）");
+
+    // 2. 建立 JEV key (32 字元合格 shape)
+    let host_dir = repo_dir.join("host");
+    let jev_key = host_dir.join("creds/jev/key");
+    fs::create_dir_all(jev_key.parent().unwrap()).unwrap();
+    fs::write(&jev_key, "0123456789abcdef0123456789abcdef\n").unwrap();
+
+    // 呼叫 host collector 腳本取得 HostFacts
+    let run_collector = |work_repo: &Path, jev_dir: Option<&Path>| -> Value {
+        let work_tmp = tempfile::tempdir().unwrap();
+        let in_dir = work_tmp.path().join("in");
+        fs::create_dir_all(&in_dir).unwrap();
+
+        let bin_dir = work_tmp.path().join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let docker_stub = bin_dir.join("docker");
+        fs::write(&docker_stub, "#!/bin/sh\nprintf 'ok\\n'\n").unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(
+            &docker_stub,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+
+        let host_root_str = jev_dir.map(|p| p.display().to_string()).unwrap_or_default();
+
+        let script = format!(
+            r#"
+            export PATH="{}:$PATH"
+            source "{}/thala-ctl.d/common.sh" 2>/dev/null || true
+            source "{}/thala-ctl.d/m5.sh"
+            work="{}"
+            export THALA_HOST_ROOT="{}"
+            cd "{}"
+            thala_ctl_m5_check_flaky > "$work/in/flaky_prerequisite_merged"
+            thala_ctl_m5_check_judgment > "$work/in/judgment"
+            thala_ctl_m5_write_facts "$work"
+            "#,
+            bin_dir.display(),
+            ctl_root.display(),
+            ctl_root.display(),
+            work_tmp.path().display(),
+            host_root_str,
+            work_repo.display()
+        );
+        let out = Command::new("bash")
+            .arg("-c")
+            .arg(&script)
+            .current_dir(work_repo)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "collector stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    let collector_facts = run_collector(repo_dir, Some(&host_dir));
+    assert_eq!(
+        collector_facts.get("flaky_prerequisite_merged"),
+        Some(&json!(true)),
+        "WP-F commit 存在時 collector 應產出 true"
+    );
+    assert_eq!(
+        collector_facts.get("judgment"),
+        Some(&json!(true)),
+        "JEV 金鑰合格且 stub docker 回覆 ok 時 collector 應產出 true"
+    );
+
+    // 成功鏈路：由 collector 採集的事實傳入真 CLI
+    let mut host = preflight_host(&site);
+    host["flaky_prerequisite_merged"] = collector_facts["flaky_prerequisite_merged"].clone();
+    host["judgment"] = collector_facts["judgment"].clone();
+
+    let output = run_preflight(&site, &host.to_string(), true);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "真 CLI 應判定成功: stdout={}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let view: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(view["ready"], true, "{view}");
+    assert_eq!(preflight_check(&view, "flaky_prerequisite").0, "pass");
+    assert_eq!(preflight_check(&view, "judgment_provider").0, "pass");
+
+    // 失敗鏈路 A：無 WP-F commit 時退化為 fail
+    let clean_repo = tempfile::tempdir().unwrap();
+    Command::new("git")
+        .args(["init"])
+        .current_dir(clean_repo.path())
+        .output()
+        .unwrap();
+    Command::new("git")
+        .args(["config", "user.email", "test@example.com"])
+        .current_dir(clean_repo.path())
+        .output()
+        .unwrap();
+    Command::new("git")
+        .args(["config", "user.name", "test"])
+        .current_dir(clean_repo.path())
+        .output()
+        .unwrap();
+    Command::new("git")
+        .args(["commit", "--allow-empty", "-m", "chore: ordinary commit"])
+        .current_dir(clean_repo.path())
+        .output()
+        .unwrap();
+
+    let fail_facts_a = run_collector(clean_repo.path(), Some(&host_dir));
+    assert_eq!(
+        fail_facts_a.get("flaky_prerequisite_merged"),
+        Some(&json!(false)),
+        "無 WP-F commit 時 collector 應產出 false: {fail_facts_a}"
+    );
+    let mut host_fail_a = host.clone();
+    host_fail_a["flaky_prerequisite_merged"] = json!(false);
+    let output = run_preflight(&site, &host_fail_a.to_string(), true);
+    assert_eq!(output.status.code(), Some(3));
+    let view: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(view["ready"], false);
+    assert_eq!(preflight_check(&view, "flaky_prerequisite").0, "fail");
+
+    // 失敗鏈路 B：無 JEV 金鑰時退化為 fail
+    let fail_facts_b = run_collector(repo_dir, None);
+    assert_eq!(
+        fail_facts_b.get("judgment"),
+        Some(&json!(false)),
+        "無 JEV 金鑰時 collector 應產出 false: {fail_facts_b}"
+    );
+    let mut host_fail_b = host.clone();
+    host_fail_b["judgment"] = json!(false);
+    let output = run_preflight(&site, &host_fail_b.to_string(), true);
+    assert_eq!(output.status.code(), Some(3));
+    let view: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(view["ready"], false);
+    assert_eq!(preflight_check(&view, "judgment_provider").0, "fail");
+}
+
+#[test]
 fn m5_pre3_quota_feasibility_gate_fails_when_envelope_short() {
     fn check(
         per_harness: Vec<HarnessEnvelopeRecord>,

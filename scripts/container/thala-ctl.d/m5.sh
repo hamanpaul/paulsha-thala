@@ -229,6 +229,14 @@ status = read("follow_up_probe_status")
 if re.fullmatch(r"[1-5][0-9]{2}", status):
     facts["follow_up_probe_status"] = int(status)
 
+flaky = read("flaky_prerequisite_merged")
+if flaky in ("true", "false"):
+    facts["flaky_prerequisite_merged"] = flaky == "true"
+
+judgment = read("judgment")
+if judgment in ("true", "false"):
+    facts["judgment"] = judgment == "true"
+
 json.dump(facts, sys.stdout, ensure_ascii=False, separators=(",", ":"))
 sys.stdout.write("\n")
 PY
@@ -304,6 +312,138 @@ ready = view.get("ready") is True and not failed
 remedy.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
 print("ready" if ready else "fail")
 PY
+}
+
+thala_ctl_m5_check_flaky() {
+  local merged="false"
+  if git log -n 500 --grep="WP-F" --grep="m5-flaky-carryover" --oneline 2>/dev/null | grep -E "WP-F|m5-flaky-carryover" >/dev/null; then
+    merged="true"
+  elif docker exec --user thala-core "${THALA_CONTAINER:-thala-runtime}" git -C /git log -n 500 --grep="WP-F" --grep="m5-flaky-carryover" --oneline 2>/dev/null | grep -E "WP-F|m5-flaky-carryover" >/dev/null; then
+    merged="true"
+  fi
+  printf '%s' "$merged"
+}
+
+thala_ctl_m5_check_judgment() {
+  local root="${THALA_HOST_ROOT:-}" key_path="" key_val=""
+  # 1. JEV 金鑰檢查 (host creds/jev/key 或容器內路徑)
+  if [[ -n "$root" && -f "$root/creds/jev/key" ]]; then
+    key_path="$root/creds/jev/key"
+  elif [[ -f "/etc/thala/creds/jev/key" ]]; then
+    key_path="/etc/thala/creds/jev/key"
+  fi
+
+  if [[ -n "$key_path" ]]; then
+    key_val="$(tr -d ' \t\r\n' < "$key_path" 2>/dev/null || true)"
+    if ! [[ "$key_val" =~ ^[A-Za-z0-9._~+/=-]{16,512}$ ]]; then
+      printf 'false'
+      return 0
+    fi
+  else
+    key_val="$(docker exec --user thala-core "${THALA_CONTAINER:-thala-runtime}" sh -c '
+      for p in /run/thala/cred/jev/key /run/thala-cred-src/jev/key; do
+        if [ -f "$p" ]; then
+          tr -d " \t\r\n" < "$p"
+          exit 0
+        fi
+      done
+      exit 1
+    ' 2>/dev/null || true)"
+    if ! [[ "$key_val" =~ ^[A-Za-z0-9._~+/=-]{16,512}$ ]]; then
+      printf 'false'
+      return 0
+    fi
+  fi
+
+  # 2. 容器內檢查：daemon 設定 (judgment_providers, shadow_routes)、DB 呼叫紀錄 (24h 內 answer)
+  local result=""
+  result="$(docker exec --user thala-core "${THALA_CONTAINER:-thala-runtime}" python3 - 2>/dev/null <<'PY' || true
+import json, os, pathlib, sqlite3, sys, time
+
+cfg_path = "/etc/thala/daemon.json" if os.path.exists("/etc/thala/daemon.json") else "/opt/thala/daemon.default.json"
+if not os.path.isfile(cfg_path):
+    print("fail")
+    sys.exit(0)
+
+try:
+    with open(cfg_path, "r", encoding="utf-8") as f:
+        cfg = json.load(f)
+except Exception:
+    print("fail")
+    sys.exit(0)
+
+providers = cfg.get("judgment_providers", [])
+if not isinstance(providers, list) or len(providers) != 1:
+    print("fail")
+    sys.exit(0)
+
+jev = providers[0]
+if not isinstance(jev, dict):
+    print("fail")
+    sys.exit(0)
+
+cap = jev.get("monthly_cost_cap_micros")
+if not isinstance(cap, int) or isinstance(cap, bool) or cap <= 0:
+    print("fail")
+    sys.exit(0)
+
+routes = cfg.get("shadow_routes", {})
+if not isinstance(routes, dict):
+    print("fail")
+    sys.exit(0)
+
+expected_points = ("claim_spec", "stage_plan", "stage_gate", "ship_candidate")
+if not all(routes.get(p) == "jev" for p in expected_points):
+    print("fail")
+    sys.exit(0)
+
+db_path = "/state/state.db"
+if not os.path.isfile(db_path):
+    print("fail")
+    sys.exit(0)
+
+try:
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    cursor = conn.cursor()
+    cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='judgment_provider_calls'")
+    if not cursor.fetchone():
+        print("fail")
+        sys.exit(0)
+
+    cutoff_ms = int((time.time() - 86400) * 1000)
+    cursor.execute(
+        "SELECT count(*) FROM judgment_provider_calls WHERE outcome = 'answer' AND started_unix_ms >= ?",
+        (cutoff_ms,),
+    )
+    row = cursor.fetchone()
+    count = row[0] if row else 0
+    if count < 1:
+        print("fail")
+        sys.exit(0)
+
+    cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='judgment_proxy_events'")
+    if cursor.fetchone():
+        cursor.execute(
+            "SELECT count(*) FROM judgment_proxy_events WHERE outcome = 'proxy_refused' AND occurred_unix_ms >= ?",
+            (cutoff_ms,),
+        )
+        rej = cursor.fetchone()
+        if rej and rej[0] > 0:
+            print("fail")
+            sys.exit(0)
+
+    print("ok")
+except Exception:
+    print("fail")
+    sys.exit(0)
+PY
+)"
+
+  if [[ "$result" == "ok" ]]; then
+    printf 'true'
+  else
+    printf 'false'
+  fi
 }
 
 thala_ctl_m5_collect() {
@@ -382,6 +522,8 @@ for row in rows:
   value="$(gh api "repos/hamanpaul/paulsha-thala/commits/m5-trial" --jq .sha 2>/dev/null || true)"
   printf '%s' "$value" > "$work/in/github_trial_tip"
   thala_ctl_egress_capture status > "$work/in/egress_status" 2>/dev/null || true
+  thala_ctl_m5_check_flaky > "$work/in/flaky_prerequisite_merged" || true
+  thala_ctl_m5_check_judgment > "$work/in/judgment" || true
 }
 
 thala_ctl_m5_preflight() {

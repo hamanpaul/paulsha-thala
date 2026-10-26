@@ -1,8 +1,9 @@
 //! M5 WP8-4（§6.6 第 6 點、§13.4 worktree 摘要掛點）：job worktree 的 HEAD 與內容摘要，
 //! 以及 `AgentExited` 與 `BeforeHarvest` 的 `WorktreeChanged` 判定。
 //!
-//! 摘要以 daemon 私有的暫存 index 對整個工作樹執行 `git add -A` 後 `git write-tree`，job 自己的
-//! index 不被讀寫。摘要只涵蓋工作樹內容（git 預設略過 `.gitignore` 忽略的檔案，不含 `.git`）。
+//! 摘要不得在 job 可控的 `.git` 上執行 git。job 可改寫 config、attributes 與 clean filter；
+//! 若以 daemon 身分 `git add`，filter 會取得 Core 權限。HEAD 只從一般檔解析，
+//! 內容摘要只讀工作樹檔案（不含 `.git`），不載入 job 的 Git 設定。
 //! 三個檢查點各寫一列 `worktree_digests`（主鍵 `(job, attempt, checkpoint)`，列不可改寫）：
 //! - `BeforeAgent`：launch 中 wrapper 啟動之前；
 //! - `AgentExited`：程序樹確認結束後、任何讀取工作樹的 harvest 步驟之前；
@@ -12,11 +13,9 @@
 //! 不同即視為重試期間的改動（fail-closed）。
 
 use std::collections::BTreeSet;
-use std::ffi::OsString;
-use std::fs;
-use std::io;
-use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::{Component, Path, PathBuf};
 
 use rusqlite::Connection;
 use sha2::{Digest as _, Sha256};
@@ -29,24 +28,18 @@ use thala_domain::intervention::{
 };
 use thala_domain::job::JobRef;
 use thala_domain::measurement::TAXONOMY_REVISION;
-use thala_git::cli::GitCli;
 
-/// 單次 git 呼叫的期限（`git add -A` 在大型工作樹上可能耗時）。
-const GIT_TIMEOUT: Duration = Duration::from_secs(300);
-
-/// §6.6 第 6 點：工作樹的 HEAD 與內容摘要。`tree_digest` 是 `git write-tree` 輸出（tree 物件 id）的
-/// sha256 十六進位字串，長度 64；`head_commit` 是 HEAD commit 的十六進位 id。暫存 index 建在
-/// `scratch_root`（daemon 私有的 state 目錄，呼叫端傳入；daemon 函式庫不讀環境變數）底下。
+/// §6.6 第 6 點：工作樹的 HEAD 與內容摘要。
+/// `head_commit` 是 HEAD commit 的 40 碼十六進位 id；`tree_digest` 是工作樹內容的
+/// sha256 十六進位字串，長度 64。兩者的比對契約與檢查點寫入規則不變。
+///
+/// 不在 job 可控的 `.git` 上執行 git：HEAD 只讀一般檔，內容摘要只讀工作樹檔案。
 pub(crate) fn worktree_digest(
     worktree: &Path,
-    scratch_root: &Path,
+    _scratch_root: &Path,
 ) -> io::Result<(String, String)> {
-    let head = git_in_worktree(worktree, None, &["rev-parse", "--verify", "HEAD^{commit}"])?;
-    let scratch = PrivateIndexDir::create(scratch_root)?;
-    let index = scratch.index();
-    git_in_worktree(worktree, Some(&index), &["add", "-A"])?;
-    let tree = git_in_worktree(worktree, Some(&index), &["write-tree"])?;
-    let tree_digest = format!("{:x}", Sha256::digest(tree.as_bytes()));
+    let head = resolve_head(worktree)?;
+    let tree_digest = compute_worktree_tree_digest(worktree)?;
     Ok((head, tree_digest))
 }
 
@@ -200,71 +193,264 @@ fn write_row(
     Ok(())
 }
 
-/// 在 job worktree 執行 git（沿用 `thala-git` 的隔離：清除繼承的 GIT_* 狀態、`safe.directory`、空全域設定）。
-/// `index` 為 Some 時以該暫存 index 執行（`GIT_INDEX_FILE`）。
-fn git_in_worktree(worktree: &Path, index: Option<&Path>, args: &[&str]) -> io::Result<String> {
-    let git = GitCli::open(worktree).map_err(git_io)?;
-    let extra_env: Vec<(&str, OsString)> = index
-        .map(|index| vec![("GIT_INDEX_FILE", index.as_os_str().to_os_string())])
-        .unwrap_or_default();
-    let output = git
-        .run_with_timeout_env(args, GIT_TIMEOUT, &extra_env, true)
-        .map_err(git_io)?;
-    String::from_utf8(output.stdout)
-        .map(|text| text.trim().to_owned())
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+/// 單一 git 中繼檔的讀取上限。超過則拒絕，避免 job 把 HEAD 或 packed-refs 換成超大檔。
+const MAX_GIT_META_BYTES: u64 = 32 * 1024 * 1024;
+
+/// 解析 job worktree 的 HEAD commit ID（40 碼十六進位）。
+///
+/// 只讀一般檔，不跟隨 `.git` 或中繼檔的符號連結，不執行 git。
+fn resolve_head(worktree: &Path) -> io::Result<String> {
+    let dot_git = worktree.join(".git");
+    let metadata = fs::symlink_metadata(&dot_git).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(".git not found in {}", worktree.display()),
+        )
+    })?;
+    if metadata.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "refusing to follow a symlinked .git",
+        ));
+    }
+    let git_dir = if metadata.is_file() {
+        let content = read_regular_text(&dot_git)?;
+        let target = content
+            .trim()
+            .strip_prefix("gitdir:")
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid .git file"))?;
+        let path = PathBuf::from(target.trim());
+        if path.is_absolute() {
+            path
+        } else {
+            worktree.join(path)
+        }
+    } else if metadata.is_dir() {
+        dot_git
+    } else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            ".git is not a file or directory",
+        ));
+    };
+
+    let git_dir = git_dir.canonicalize().unwrap_or(git_dir);
+    let common_dir = match read_regular_text(git_dir.join("commondir")) {
+        Ok(commondir) => {
+            let path = PathBuf::from(commondir.trim());
+            let full = if path.is_absolute() {
+                path
+            } else {
+                git_dir.join(path)
+            };
+            full.canonicalize().unwrap_or(full)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => git_dir.clone(),
+        Err(error) => return Err(error),
+    };
+
+    resolve_head_from_git_dir(&git_dir, &common_dir)
 }
 
-/// daemon 私有的暫存目錄（建在 `root` 底下、0700、名稱含 128 位隨機數、以 `create_dir` 獨占建立），內放暫存 index。
-/// Drop 時整棵刪除。
-struct PrivateIndexDir(PathBuf);
+fn resolve_head_from_git_dir(git_dir: &Path, common_dir: &Path) -> io::Result<String> {
+    let content = read_regular_text(git_dir.join("HEAD"))?;
+    resolve_ref_target(git_dir, common_dir, content.trim(), 0)
+}
 
-impl PrivateIndexDir {
-    fn create(root: &Path) -> io::Result<Self> {
-        fs::create_dir_all(root)?;
-        for _ in 0..16 {
-            let mut nonce = [0u8; 16];
-            getrandom::fill(&mut nonce).map_err(|error| io::Error::other(error.to_string()))?;
-            let hex: String = nonce.iter().map(|byte| format!("{byte:02x}")).collect();
-            let path = root.join(format!("thala-wt-digest-{hex}"));
-            match fs::create_dir(&path) {
-                Ok(()) => {
-                    restrict_dir(&path)?;
-                    return Ok(Self(path));
+/// 只讀一般檔。符號連結、fifo、裝置與超大檔都拒絕，避免 job 可控的 `.git` 堵住 daemon。
+fn read_regular_text(path: impl AsRef<Path>) -> io::Result<String> {
+    read_regular_text_if_present(path)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "git metadata file is missing"))
+}
+
+fn read_regular_text_if_present(path: impl AsRef<Path>) -> io::Result<Option<String>> {
+    let path = path.as_ref();
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !metadata.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    if metadata.len() > MAX_GIT_META_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} exceeds the git metadata size limit", path.display()),
+        ));
+    }
+    let file = File::open(path)?;
+    let mut buffer = String::new();
+    file.take(MAX_GIT_META_BYTES + 1)
+        .read_to_string(&mut buffer)?;
+    if buffer.len() as u64 > MAX_GIT_META_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} exceeds the git metadata size limit", path.display()),
+        ));
+    }
+    Ok(Some(buffer))
+}
+
+fn safe_ref_name(name: &str) -> bool {
+    if name.is_empty() || name.starts_with('/') || name.contains('\0') || name.contains('\\') {
+        return false;
+    }
+    Path::new(name)
+        .components()
+        .all(|component| matches!(component, Component::Normal(_)))
+}
+
+fn resolve_ref_target(
+    git_dir: &Path,
+    common_dir: &Path,
+    target: &str,
+    depth: usize,
+) -> io::Result<String> {
+    if depth > 10 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "symref loop or too deep",
+        ));
+    }
+    if is_hex_sha40(target) {
+        return Ok(target.to_ascii_lowercase());
+    }
+    let ref_name = target
+        .strip_prefix("ref:")
+        .map(|s| s.trim())
+        .unwrap_or(target);
+    if !safe_ref_name(ref_name) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "refusing to resolve a git ref outside the git directory",
+        ));
+    }
+
+    // loose ref 先看 worktree 私有 git dir，再看 common dir。只接受一般檔。
+    for dir in [git_dir, common_dir] {
+        if let Some(content) = read_regular_text_if_present(dir.join(ref_name))? {
+            return resolve_ref_target(git_dir, common_dir, content.trim(), depth + 1);
+        }
+    }
+    for dir in [git_dir, common_dir] {
+        if let Some(content) = read_regular_text_if_present(dir.join("packed-refs"))? {
+            for line in content.lines() {
+                let line = line.trim();
+                if line.starts_with('#') || line.starts_with('^') || line.is_empty() {
+                    continue;
                 }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error),
+                let mut parts = line.split_whitespace();
+                if let (Some(sha), Some(name)) = (parts.next(), parts.next()) {
+                    if name == ref_name && is_hex_sha40(sha) {
+                        return Ok(sha.to_ascii_lowercase());
+                    }
+                }
             }
         }
-        Err(io::Error::other(
-            "cannot create the worktree digest scratch directory",
-        ))
     }
 
-    fn index(&self) -> PathBuf {
-        self.0.join("index")
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        format!("cannot resolve ref {ref_name}"),
+    ))
+}
+
+fn is_hex_sha40(s: &str) -> bool {
+    s.len() == 40 && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// 直接自檔案系統計算工作樹內容摘要（Sha256 十六進位字串，長度 64）。
+/// 不載入 job 的 Git 設定、不執行 filter、不處理 `.git` 目錄。
+fn compute_worktree_tree_digest(worktree: &Path) -> io::Result<String> {
+    if !worktree.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("worktree directory not found: {}", worktree.display()),
+        ));
     }
-}
+    let mut entries = collect_worktree_entries(worktree)?;
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
 
-impl Drop for PrivateIndexDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+    let mut hasher = Sha256::new();
+    for (relative_path, mode, content_hash) in entries {
+        hasher.update(mode.to_be_bytes());
+        hasher.update(b" ");
+        hasher.update(relative_path.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(content_hash);
     }
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
-#[cfg(unix)]
-fn restrict_dir(path: &Path) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+/// 以堆積走訪工作樹。不遞迴，避免 job 用深目錄把 daemon 堆疊打爆。
+/// 不跟隨目錄符號連結，也不進入任何名為 `.git` 的項目。
+fn collect_worktree_entries(root: &Path) -> io::Result<Vec<(String, u32, Vec<u8>)>> {
+    let mut entries = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(current) = pending.pop() {
+        for entry in fs::read_dir(&current)? {
+            let entry = entry?;
+            if entry.file_name() == ".git" {
+                continue;
+            }
+            let path = entry.path();
+            let metadata = fs::symlink_metadata(&path)?;
+            let relative = path
+                .strip_prefix(root)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            let relative_str = relative
+                .components()
+                .map(|component| component.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+
+            if metadata.file_type().is_symlink() {
+                let target = fs::read_link(&path)?;
+                entries.push((
+                    relative_str,
+                    0o120000,
+                    target.to_string_lossy().as_bytes().to_vec(),
+                ));
+            } else if metadata.is_dir() {
+                entries.push((relative_str, 0o040000, Vec::new()));
+                pending.push(path);
+            } else if metadata.is_file() {
+                #[cfg(unix)]
+                let mode = {
+                    use std::os::unix::fs::PermissionsExt;
+                    if metadata.permissions().mode() & 0o111 != 0 {
+                        0o100755
+                    } else {
+                        0o100644
+                    }
+                };
+                #[cfg(not(unix))]
+                let mode = 0o100644;
+
+                let file_hash = hash_file_sha256(&path)?;
+                entries.push((relative_str, mode, file_hash));
+            }
+        }
+    }
+    Ok(entries)
 }
 
-#[cfg(not(unix))]
-fn restrict_dir(_path: &Path) -> io::Result<()> {
-    Ok(())
-}
-
-fn git_io(error: thala_git::cli::GitCliError) -> io::Error {
-    io::Error::other(error.to_string())
+fn hash_file_sha256(path: &Path) -> io::Result<Vec<u8>> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buffer[..n]);
+    }
+    Ok(hasher.finalize().to_vec())
 }
 
 fn store_io(error: thala_store::connection::StoreError) -> io::Error {

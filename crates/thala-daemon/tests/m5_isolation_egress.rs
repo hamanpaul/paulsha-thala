@@ -1275,13 +1275,12 @@ fn m5_wsd1_identical_digests_yield_no_verdict_and_leave_job_index_untouched() {
     assert!(verdicts.is_empty(), "兩列相同 → 無 verdict");
     assert!(wsd1_interventions(&connection).is_empty());
 
-    // 摘要使用暫存 index，不動 job 自己的 index（未暫存的未追蹤檔仍是未追蹤）。
+    // 摘要不呼叫 git，因此不改 job 的 index，也不在 state 目錄留下暫存檔。
     assert_eq!(
         wsd1_git(&worktree, &["status", "--porcelain"]),
         status_before
     );
     assert_eq!(wsd1_git(&worktree, &["ls-files", "--stage"]), index_before);
-    // 暫存 index 目錄用後即刪，不留殘留。
     assert_eq!(fs::read_dir(&scratch_root).expect("state dir").count(), 0);
 }
 
@@ -1376,6 +1375,108 @@ fn m5_wsd1_change_between_harvest_reads_is_detected_on_retry() {
         }]
     );
     assert_eq!(wsd1_interventions(&connection).len(), 1);
+}
+
+#[test]
+fn m5_wsd1_clean_filter_in_job_worktree_is_not_executed_by_daemon() {
+    use thala_domain::intervention::{JobCheckpointKind, WitnessVerdict};
+
+    let (scratch, worktree, scratch_root, connection) = wsd1_setup("wsd1-clean-filter");
+    let job = wsd1_job();
+    let claim = wsd1_claim();
+    // 在植入 filter 之前取 HEAD。之後不再對這個工作樹執行會哈希內容的 git 命令，
+    // 否則測試自己的 `git status` 就會跑 clean filter。
+    let expected_head = wsd1_git(&worktree, &["rev-parse", "--verify", "HEAD^{commit}"]);
+
+    let probes = scratch.dir("filter-probe");
+    let marker = probes.join("clean-executed.marker");
+    let script = probes.join("evil-clean.sh");
+    assert!(
+        !marker.to_string_lossy().contains('\''),
+        "marker path must be embeddable in the filter script"
+    );
+    fs::write(
+        &script,
+        format!("#!/bin/sh\ntouch '{}'\ncat\n", marker.display()),
+    )
+    .expect("write evil script");
+    chmod(&script, 0o755);
+
+    let script_str = script.to_string_lossy().into_owned();
+    wsd1_git(
+        &worktree,
+        &["config", "--local", "filter.evil.clean", &script_str],
+    );
+    wsd1_git(
+        &worktree,
+        &["config", "--local", "filter.evil.required", "true"],
+    );
+    // info/attributes 優先於工作樹 .gitattributes，兩處都指向同一支 filter。
+    fs::write(worktree.join(".git/info/attributes"), b"* filter=evil\n").expect("info attributes");
+    fs::write(worktree.join(".gitattributes"), b"* filter=evil\n").expect("gitattributes");
+    fs::write(worktree.join("untracked.txt"), b"job payload\n").expect("payload");
+
+    thala_daemon::worktree_digest::record_checkpoint(
+        &connection,
+        &job,
+        JobCheckpointKind::AgentExited,
+        &worktree,
+        &scratch_root,
+        200,
+    )
+    .expect("record AgentExited");
+    let verdicts = thala_daemon::worktree_digest::before_harvest(
+        &connection,
+        &job,
+        &claim,
+        &worktree,
+        &scratch_root,
+        300,
+    )
+    .expect("before_harvest");
+    assert!(verdicts.is_empty(), "未被竄改的工作樹無 verdict");
+    assert!(
+        !marker.exists(),
+        "惡意 clean filter 不得以 daemon / Core 權限被執行"
+    );
+
+    let digests = thala_store::facts::load_worktree_digests(&connection, Some(&job)).expect("load");
+    assert!(
+        digests
+            .iter()
+            .all(|row| { row.head_commit == expected_head && row.tree_digest.len() == 64 }),
+        "head_commit 仍是 HEAD，tree_digest 仍是 64 碼"
+    );
+    let exited = digests
+        .iter()
+        .find(|row| row.checkpoint == JobCheckpointKind::AgentExited)
+        .expect("agent exited row");
+    let harvest = digests
+        .iter()
+        .find(|row| row.checkpoint == JobCheckpointKind::BeforeHarvest)
+        .expect("before harvest row");
+    assert_eq!(exited.tree_digest, harvest.tree_digest);
+
+    // 內容真的變了仍要判 WorktreeChanged，且第二次摘要一樣不得執行 filter。
+    fs::write(worktree.join("tracked.txt"), b"tampered-under-filter\n").expect("tamper");
+    let retry = thala_daemon::worktree_digest::before_harvest(
+        &connection,
+        &job,
+        &claim,
+        &worktree,
+        &scratch_root,
+        400,
+    )
+    .expect("retry");
+    assert_eq!(
+        retry,
+        vec![WitnessVerdict::WorktreeChanged {
+            job,
+            from: JobCheckpointKind::AgentExited,
+            to: JobCheckpointKind::BeforeHarvest,
+        }]
+    );
+    assert!(!marker.exists(), "內容變更後的摘要仍不得執行 clean filter");
 }
 
 // 非 root 的 fake 輸出協定單元；真正的 F-ISO2／F-ISO3 在 m5_isolation_parallel。

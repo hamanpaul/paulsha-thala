@@ -598,9 +598,16 @@ fn vendor_default_config_ships_pi_profile_with_monthly_api_budget() {
             HarnessKind::Codex,
             HarnessKind::Claude,
             HarnessKind::Agy,
-            HarnessKind::Pi
+            HarnessKind::Pi,
+            HarnessKind::Copilot
         ]
     );
+    let copilot = config
+        .harness_tables
+        .iter()
+        .find(|table| table.harness == HarnessKind::Copilot)
+        .unwrap();
+    assert!(!copilot.dispatch_enabled);
     let pi = config
         .harness_tables
         .iter()

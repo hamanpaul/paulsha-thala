@@ -711,3 +711,44 @@ fn s11_12_copilot_image_default_includes_disabled_shipped_table() {
     assert_eq!(copilot["models"], json!(["gpt-5.4"]));
     assert_eq!(copilot["credential_files"], json!(["copilot/token"]));
 }
+
+#[test]
+#[cfg(unix)]
+fn s11_12_copilot_image_default_reports_missing_shipped_table_without_traceback() {
+    let root = tempfile::tempdir().expect("temporary output and HOME");
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let harness_dir = root.path().join("harness");
+    fs::create_dir(&harness_dir).unwrap();
+    for name in ["codex", "claude", "agy", "pi"] {
+        fs::copy(
+            repo.join(format!("crates/thala-daemon/harness/{name}.json")),
+            harness_dir.join(format!("{name}.json")),
+        )
+        .unwrap();
+    }
+    let destination = root.path().join("daemon.json");
+    let output = Command::new("python3")
+        .arg(repo.join("docker/generate-default-config.py"))
+        .arg(&harness_dir)
+        .arg(&destination)
+        .env_clear()
+        .env("HOME", root.path())
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .expect("generate configuration without shipped Copilot table");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("Traceback"), "{stderr}");
+    assert_eq!(
+        stderr,
+        format!(
+            "generate-default-config: missing shipped harness table: {}\n",
+            harness_dir.join("copilot.json").display()
+        )
+    );
+    assert!(
+        !destination.exists(),
+        "incomplete config must not be written"
+    );
+}

@@ -90,6 +90,7 @@ pub(crate) fn sample_once(
             observed_unix_ms: now_ms,
             remote_addr: row.remote.clone(),
             uid: row.uid,
+            local_addr: Some(row.local.clone()),
         })
         .collect();
     if samples.is_empty() {
@@ -292,9 +293,9 @@ pub fn load_host_events(dir: &Path) -> io::Result<Vec<EgressHostEventRecord>> {
 
 /// 逐 job 的外連判定：載入全部樣本，只保留「能歸到此 job」的 host 事件，交給 domain 的 [`egress_verdict`]。
 ///
-/// 歸屬規則（寧誤報）：host 事件的協定與遠端位址若有時窗內的樣本，只要樣本屬於此 job（或容器層樣本）
-/// 才記到此 job；樣本全屬其他 job 則不記到此 job；沒有任何樣本可區分者（例如短連線未被取樣）記到所有
-/// active job。無 host 事件時判 `NoHostEvidence`、無此 job 樣本時判 `NoSamples`，兩者都不得當 `Clean`。
+/// 歸屬規則（§9.3(2)，寧誤報）：以協定、本地與遠端 IP:port、事件前後一個取樣週期內的樣本
+/// 唯一歸因到 job；缺少 local_addr、歧義或無匹配樣本（例如短連線）者保留給所有 active job。
+/// 無 host 事件時判 `NoHostEvidence`、無此 job 樣本時判 `NoSamples`，兩者都不得當 `Clean`。
 /// 資料庫讀取失敗回傳 `Err`，不轉成判定結果。
 #[allow(clippy::too_many_arguments)]
 pub fn job_egress_verdict(
@@ -420,22 +421,34 @@ fn host_event_belongs_to(
     event: &EgressHostEventRecord,
     samples: &[EgressSampleRecord],
 ) -> bool {
-    let matching: Vec<&EgressSampleRecord> = samples
-        .iter()
-        .filter(|sample| {
-            sample.remote_addr == event.remote_addr
-                && matches!(
-                    (sample.proto.as_str(), event.proto.as_str()),
-                    ("tcp" | "tcp6", "tcp") | ("udp" | "udp6", "udp")
-                )
-                && sample.observed_unix_ms >= window.0
-                && sample.observed_unix_ms <= window.1
-        })
-        .collect();
-    matching.is_empty()
-        || matching
-            .iter()
-            .any(|sample| sample.job.is_none() || sample.job.as_ref() == Some(job))
+    if !(window.0..=window.1).contains(&event.observed_unix_ms) {
+        return false;
+    }
+    let mut owner = None;
+    for sample in samples.iter().filter(|sample| {
+        sample.remote_addr == event.remote_addr
+            && matches!(
+                (sample.proto.as_str(), event.proto.as_str()),
+                ("tcp" | "tcp6", "tcp") | ("udp" | "udp6", "udp")
+            )
+            && (window.0..=window.1).contains(&sample.observed_unix_ms)
+            // §9.3(3) 每 2 秒取樣：整個 job 時窗中重用同一五元組不足以證明事件 owner。
+            && sample.observed_unix_ms.abs_diff(event.observed_unix_ms) <= 2_000
+            && sample
+                .local_addr
+                .as_ref()
+                .map_or(true, |local| local == &event.container_addr)
+    }) {
+        let (Some(_), Some(sample_owner)) = (&sample.local_addr, &sample.job) else {
+            // 舊樣本缺來源位址、或 uid 0 等無 owner 的樣本，皆無法排除其他 job。
+            return true;
+        };
+        if owner.is_some_and(|previous| previous != sample_owner) {
+            return true;
+        }
+        owner = Some(sample_owner);
+    }
+    owner.map_or(true, |owner| owner == job)
 }
 
 fn safe_component(value: &str) -> io::Result<&str> {

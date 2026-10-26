@@ -203,6 +203,9 @@ pub struct EgressSampleRecord {
     /// m5-contract-plus（§4 additive）：/proc/net 的 uid 欄；None 時序列化省略（既有 digest 不變）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uid: Option<u32>,
+    /// WP8 再審 #3 owner 裁決：容器端 IP:port；舊樣本缺欄時保守歸因。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_addr: Option<String>,
 }
 
 /// r2（finding 12）：host 端、與 job 無關的連線紀錄一行（audit/egress/<session>.jsonl；不入 DB）。
@@ -702,6 +705,7 @@ mod tests {
             observed_unix_ms: at,
             remote_addr: remote.into(),
             uid: None,
+            local_addr: None,
         }
     }
 
@@ -886,6 +890,23 @@ mod tests {
                 remote_addrs: vec!["192.0.2.1:443".into()],
                 hosts: vec!["evil.example".into()],
             }]
+        );
+    }
+
+    #[test]
+    fn egress_sample_local_addr_is_additive_and_omitted_when_none() {
+        let legacy = sample(None, 5, "192.0.2.1:443");
+        let mut value = serde_json::to_value(&legacy).unwrap();
+        assert!(value.get("local_addr").is_none());
+        value["local_addr"] = serde_json::json!("10.89.0.2:40000");
+        let parsed: EgressSampleRecord = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), value);
+        value["local_addr"] = serde_json::Value::Null;
+        let parsed: EgressSampleRecord = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed, legacy);
+        assert_eq!(
+            serde_json::to_value(parsed).unwrap(),
+            serde_json::to_value(legacy).unwrap()
         );
     }
 

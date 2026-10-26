@@ -1022,7 +1022,7 @@ pub fn load_isolation_probes(
 /// 全部外連樣本（依 sample_id）。
 pub fn load_egress_samples(connection: &Connection) -> Result<Vec<EgressSampleRecord>, StoreError> {
     let mut statement = connection.prepare(
-        "SELECT job_id, attempt, proto, socket_state, observed_unix_ms, remote_addr, uid
+        "SELECT job_id, attempt, proto, socket_state, observed_unix_ms, remote_addr, uid, local_addr
          FROM egress_samples ORDER BY sample_id",
     )?;
     let rows = statement.query_map([], |row| {
@@ -1034,10 +1034,11 @@ pub fn load_egress_samples(connection: &Connection) -> Result<Vec<EgressSampleRe
             row.get::<_, i64>(4)?,
             row.get::<_, String>(5)?,
             row.get::<_, Option<u32>>(6)?,
+            row.get::<_, Option<String>>(7)?,
         ))
     })?;
     rows.map(|row| {
-        let (job, attempt, proto, state, observed, remote, uid) = row?;
+        let (job, attempt, proto, state, observed, remote, uid, local_addr) = row?;
         Ok(EgressSampleRecord {
             job: match (job, attempt) {
                 (Some(job), Some(attempt)) => Some(JobRef {
@@ -1051,6 +1052,7 @@ pub fn load_egress_samples(connection: &Connection) -> Result<Vec<EgressSampleRe
             observed_unix_ms: unsigned(observed, "observed_unix_ms")?,
             remote_addr: remote,
             uid,
+            local_addr,
         })
     })
     .collect()

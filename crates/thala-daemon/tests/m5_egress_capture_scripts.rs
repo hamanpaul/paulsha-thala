@@ -879,6 +879,7 @@ fn assert_live_capture_verdict(
         observed_unix_ms: window.0,
         remote_addr: "203.0.113.10:443".into(),
         uid: None,
+        local_addr: None,
     }];
     // IPs are deliberately allowed: only a real decoded name can catch this violation.
     let ips = events

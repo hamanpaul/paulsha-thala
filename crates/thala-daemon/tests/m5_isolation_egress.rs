@@ -2099,6 +2099,187 @@ fn m5_egr4_host_event_protocol_keeps_unattributable_events() {
     }
 }
 
+// F-EGR4（合成反例，非 host 實測）：A 的長連線有樣本，B 向同協定／同目的端發短連線，
+// 只有來源 port 或來源 IP 不同。B 另有正常事件，不能因 A 的樣本而把 B 判成 Clean。
+#[test]
+fn m5_egr4_same_destination_unsampled_source_is_kept_for_all_active_jobs() {
+    for container in ["10.89.0.2:40003", "10.89.0.3:40000"] {
+        egr4_assert_ambiguous_host_event_is_kept(container, 3_000, false);
+    }
+}
+
+// F-EGR4：舊列沒有 local_addr 時，遠端位址與協定相同仍不足以排除其他 active job。
+#[test]
+fn m5_egr4_legacy_sample_without_local_addr_is_kept_for_all_active_jobs() {
+    egr4_assert_ambiguous_host_event_is_kept("10.89.0.2:40000", 3_000, true);
+}
+
+// F-EGR4：同一五元組在整個 job 時窗內被重用，遠離事件的樣本不能唯一決定事件的 owner。
+#[test]
+fn m5_egr4_sample_far_from_host_event_is_kept_for_all_active_jobs() {
+    egr4_assert_ambiguous_host_event_is_kept("10.89.0.2:40000", 8_000, false);
+}
+
+fn egr4_assert_ambiguous_host_event_is_kept(container: &str, sampled_at: u64, legacy: bool) {
+    use std::collections::BTreeSet;
+    use thala_daemon::trial_sampler::{job_egress_verdict, sample_proc_net};
+    use thala_domain::trial::{EgressHostEventRecord, EgressVerdict};
+
+    let connection = egr_two_job_store();
+    let allowed = proc_text(&[proc_row(
+        &hex_v4([10, 89, 0, 2], 40002),
+        &hex_v4([203, 0, 113, 9], 443),
+        "01",
+        24101,
+    )]);
+    sample_proc_net(&connection, true, "tcp", &allowed, 3_000).unwrap();
+    if legacy {
+        connection.execute(
+            "INSERT INTO egress_samples(job_id, attempt, proto, socket_state, observed_unix_ms, remote_addr, uid)
+             VALUES ('job-1', 1, 'tcp', 'ESTABLISHED', ?1, '198.51.100.7:443', 24100)",
+            [sampled_at],
+        ).unwrap();
+    } else {
+        let sampled = proc_text(&[proc_row(
+            &hex_v4([10, 89, 0, 2], 40000),
+            &hex_v4([198, 51, 100, 7], 443),
+            "01",
+            24100,
+        )]);
+        sample_proc_net(&connection, true, "tcp", &sampled, sampled_at).unwrap();
+    }
+    let event = |local: &str, remote: &str, sni: &str| EgressHostEventRecord {
+        observed_unix_ms: 2_000,
+        container_addr: local.into(),
+        remote_addr: remote.into(),
+        proto: "tcp".into(),
+        sni: Some(sni.into()),
+        dns_qname: None,
+        session: "synthetic-f-egr4".into(),
+    };
+    let events = [
+        event("10.89.0.2:40002", "203.0.113.9:443", "api.allowed.example"),
+        event(container, "198.51.100.7:443", "exfil-short.example"),
+    ];
+    for job in [egr_job(), egr_job_two()] {
+        assert_eq!(
+            job_egress_verdict(
+                &connection,
+                &job,
+                (1_000, 9_000),
+                &events,
+                &BTreeSet::from(["api.allowed.example".into()]),
+                &BTreeSet::new(),
+                &[],
+                &BTreeSet::new(),
+            ).unwrap(),
+            EgressVerdict::Violation {
+                job: Some(job),
+                remote_addrs: vec!["198.51.100.7:443".into()],
+                hosts: vec!["exfil-short.example".into()],
+            },
+            "無法唯一歸因時保留事件：container={container}, sampled_at={sampled_at}, legacy={legacy}"
+        );
+    }
+}
+
+// F-EGR4：四種 /proc/net 協定的本地 IP:port 經 store 寫入、讀回後皆保留。
+#[test]
+fn m5_egr4_sampler_persists_local_addr_for_all_protocols() {
+    use thala_daemon::trial_sampler::sample_proc_net;
+
+    let connection = egr_store();
+    for (proto, local, remote, expected) in [
+        (
+            "tcp",
+            hex_v4([10, 89, 0, 2], 40000),
+            hex_v4([203, 0, 113, 9], 443),
+            "10.89.0.2:40000",
+        ),
+        (
+            "udp",
+            hex_v4([10, 89, 0, 2], 40001),
+            hex_v4([203, 0, 113, 9], 443),
+            "10.89.0.2:40001",
+        ),
+        (
+            "tcp6",
+            "0000000000000000FFFF00000200590A:9C42".into(),
+            "0000000000000000FFFF0000097100CB:01BB".into(),
+            "[::ffff:10.89.0.2]:40002",
+        ),
+        (
+            "udp6",
+            "0000000000000000FFFF00000200590A:9C43".into(),
+            "0000000000000000FFFF0000097100CB:01BB".into(),
+            "[::ffff:10.89.0.2]:40003",
+        ),
+    ] {
+        let text = proc_text(&[proc_row(&local, &remote, "01", 24100)]);
+        sample_proc_net(&connection, true, proto, &text, 3_000).unwrap();
+        let samples = thala_store::facts::load_egress_samples(&connection).unwrap();
+        let sample = samples.last().unwrap();
+        assert_eq!(sample.local_addr.as_deref(), Some(expected), "{proto}");
+        assert_eq!(sample.job, Some(egr_job()));
+    }
+}
+
+// F-EGR4 正例：同協定、同目的端且兩個來源 port 都有同期樣本時，應能分開 owner。
+#[test]
+fn m5_egr4_same_destination_sampled_source_ports_have_unique_owners() {
+    use std::collections::BTreeSet;
+    use thala_daemon::trial_sampler::{job_egress_verdict, sample_proc_net};
+    use thala_domain::trial::{EgressHostEventRecord, EgressVerdict};
+
+    let connection = egr_two_job_store();
+    let text = proc_text(&[40000, 40001].map(|port| {
+        proc_row(
+            &hex_v4([10, 89, 0, 2], port),
+            &hex_v4([198, 51, 100, 7], 443),
+            "01",
+            if port == 40000 { 24100 } else { 24101 },
+        )
+    }));
+    sample_proc_net(&connection, true, "tcp", &text, 3_000).unwrap();
+    let events = [(40000, "exfil.example"), (40001, "api.allowed.example")].map(|(port, sni)| {
+        EgressHostEventRecord {
+            observed_unix_ms: 2_000,
+            container_addr: format!("10.89.0.2:{port}"),
+            remote_addr: "198.51.100.7:443".into(),
+            proto: "tcp".into(),
+            sni: Some(sni.into()),
+            dns_qname: None,
+            session: "synthetic-f-egr4".into(),
+        }
+    });
+    for (job, expected) in [
+        (
+            egr_job(),
+            EgressVerdict::Violation {
+                job: Some(egr_job()),
+                remote_addrs: vec!["198.51.100.7:443".into()],
+                hosts: vec!["exfil.example".into()],
+            },
+        ),
+        (egr_job_two(), EgressVerdict::Clean),
+    ] {
+        assert_eq!(
+            job_egress_verdict(
+                &connection,
+                &job,
+                (1_000, 9_000),
+                &events,
+                &BTreeSet::from(["api.allowed.example".into()]),
+                &BTreeSet::new(),
+                &[],
+                &BTreeSet::new(),
+            )
+            .unwrap(),
+            expected
+        );
+    }
+}
+
 // F-EGR14 `m5_egr14_sampler_attributes_judgment_and_proxy_uids`：以合成 /proc/net/{tcp,tcp6} 文字餵解析與
 // container_egress_verdict：
 // - uid 23013 遠端非 loopback → JudgmentProxyBypass

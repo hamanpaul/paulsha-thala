@@ -596,6 +596,67 @@ thala_ctl_m5_preflight() {
   exit 3
 }
 
+# disk-guard 低於門檻時開 HostDiskLow，但會吞掉 drain 失敗。這裡讀回閘門，沒開就不繼續巡檢。
+thala_ctl_m5_host_disk_gate_open() {
+  local status_out="" status=0
+  status_out="$(thala_ctl_exec_raw drain status --json)" || status=$?
+  if (( status != 0 )); then
+    return 1
+  fi
+  printf '%s' "$status_out" | python3 -c '
+import json, sys
+raw = sys.stdin.read()
+start = raw.find("{")
+if start < 0:
+    raise SystemExit(1)
+try:
+    data = json.loads(raw[start:])
+except json.JSONDecodeError:
+    raise SystemExit(1)
+gates = data.get("gates")
+if not isinstance(gates, list):
+    raise SystemExit(1)
+raise SystemExit(0 if any(
+    isinstance(gate, dict)
+    and gate.get("reason") == "host_disk_low"
+    and gate.get("closed_seq") is None
+    for gate in gates
+) else 1)
+'
+}
+
+# 必須 exit。watch 若只 return，外層會繼續睡下一輪，派工不會停。
+thala_ctl_m5_watch_low_disk() {
+  local guard_status=0
+  if ! thala_ctl_container_running; then
+    printf 'FAILED 無法開啟 HostDiskLow：容器未運行\n'
+    printf 'WARN disk handoff\n'
+    exit 4
+  fi
+  # 子 shell 接住 disk-guard 的 exit。直接呼叫會連同 watch 一起結束，來不及核對閘門。
+  ( thala_ctl_disk_guard_check >/dev/null 2>&1 ) || guard_status=$?
+  if (( guard_status != 0 && guard_status != 3 )); then
+    printf 'FAILED disk-guard 失敗（退出碼 %s）\n' "$guard_status"
+    printf 'WARN disk handoff\n'
+    exit 4
+  fi
+  if ! thala_ctl_m5_host_disk_gate_open; then
+    if ! thala_ctl_exec_raw drain --reason host-disk >/dev/null; then
+      printf 'FAILED 無法開啟 HostDiskLow\n'
+      printf 'WARN disk handoff\n'
+      exit 4
+    fi
+    if ! thala_ctl_m5_host_disk_gate_open; then
+      printf 'FAILED HostDiskLow 未開啟，派工未阻擋\n'
+      printf 'WARN disk handoff\n'
+      exit 4
+    fi
+  fi
+  printf 'REFUSED host 磁碟低於門檻\n'
+  printf 'WARN disk handoff\n'
+  exit 3
+}
+
 thala_ctl_m5_watch_sample() {
   local work="" line="" disk="" load="" warn=""
   work="$(thala_ctl_m5_work_dir)"
@@ -665,7 +726,7 @@ PY
   rm -rf "$work"
   warn="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("disk_warn") or "")' "$line")"
   if [[ "$warn" == "handoff" ]]; then
-    printf 'WARN disk handoff\n'
+    thala_ctl_m5_watch_low_disk
   elif [[ "$warn" == "disk" ]]; then
     printf 'WARN disk\n'
   fi
@@ -676,7 +737,8 @@ thala_ctl_m5_watch() {
   # 規格 §9.8 寫每 10 分鐘；本子任務指定預設 300 秒。Ctrl-C／TERM 結束迴圈。
   trap 'trap - INT TERM; exit 0' INT TERM
   while true; do
-    thala_ctl_m5_watch_sample || true
+    # 低磁碟路徑以 exit 結束；這裡不再吞非零，避免閘門沒開還繼續巡檢。
+    thala_ctl_m5_watch_sample
     sleep "$interval" || true
   done
 }

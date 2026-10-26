@@ -64,7 +64,46 @@ case "$sub" in
       printf '%s\n' tip
       exit 0
     fi
+    if [[ "$joined" == *"drain --reason host-disk"* || "$joined" == *"drain status --json"* ]]; then
+      if [[ "${DOCKER_DRAIN_FAIL:-}" == 1 ]]; then
+        printf '%s\n' 'drain failed' >&2
+        exit 1
+      fi
+      if [[ "${DOCKER_DRAIN_NO_GATE:-}" == 1 ]]; then
+        if [[ "$joined" == *"drain status --json"* ]]; then
+          printf '%s\n' '{"active_jobs":0,"pending_git_operations":0,"gates":[]}'
+        fi
+        # exec_raw 只承認 100–105；0 會被當成 Docker 失敗。
+        exit 100
+      fi
+      if [[ -z "${THALA_BIN:-}" || -z "${THALA_DRAIN_CONFIG:-}" ]]; then
+        printf '%s\n' 'drain target missing' >&2
+        exit 1
+      fi
+      args=()
+      seen=0
+      for arg in "$@"; do
+        if [[ "$seen" == 1 ]]; then
+          args+=("$arg")
+        fi
+        if [[ "$arg" == thala ]]; then
+          seen=1
+        fi
+      done
+      "${THALA_BIN}" --config "${THALA_DRAIN_CONFIG}" "${args[@]}"
+      status=$?
+      if (( status >= 0 && status <= 5 )); then
+        exit $((100 + status))
+      fi
+      exit "$status"
+    fi
     printf '%s\n' ok
+    exit 0
+    ;;
+  inspect)
+    if [[ "$*" == *Running* ]]; then
+      printf '%s\n' "${DOCKER_RUNNING:-}"
+    fi
     exit 0
     ;;
   *)
@@ -415,5 +454,281 @@ fn m5_pre_collector_detects_flaky_and_judgment_sources() {
         fail_facts.get("judgment"),
         Some(&serde_json::json!(false)),
         "無 JEV 金鑰時 judgment 應為 false: {fail_facts}"
+    );
+}
+
+const GIB: u64 = 1024 * 1024 * 1024;
+
+struct WatchOut {
+    code: i32,
+    stdout: String,
+    stderr: String,
+    docker_log: String,
+    watch_body: String,
+}
+
+fn write_drain_config(dir: &Path) -> PathBuf {
+    let root = dir.to_string_lossy();
+    let database = dir.join("state.sqlite");
+    thala_store::connection::open_path(&database)
+        .unwrap_or_else(|error| panic!("建立 drain 狀態庫失敗：{error}"));
+    let config = serde_json::json!({
+        "paths": {
+            "state_dir": root,
+            "state_db": database,
+            "runtime_root": root,
+            "worktree_root": root,
+            "isolation_root": root,
+            "job_home_root": root,
+            "skill_mount_root": root,
+            "skills_root": root,
+            "skill_cache_root": root,
+            "credential_source_home": root,
+            "monitor_endpoint": root
+        },
+        "repo_dir": root,
+        "harness_tables": [],
+        "persona_uids": {},
+        "core_uid": null,
+        "same_uid_execution_enabled": false,
+        "discovery_concurrency": 1,
+        "launch_quota_max_age_secs": 3600,
+        "job_timeout_secs": {},
+        "gate_timeout_secs": 1,
+        "straggler_grace_secs": 1,
+        "kill_grace_secs": 1,
+        "retention_secs": 1,
+        "tick_interval_ms": 10,
+        "worktree_capacity": 1,
+        "job_git_identity": ["CLI Test", "cli-test@example.invalid"],
+        "powershell_bin": "pwsh",
+        "inherited_env": {},
+        "toolchain_executables": {}
+    });
+    let config_path = dir.join("drain-config.json");
+    fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+    config_path
+}
+
+fn host_disk_blocks_dispatch(database: &Path) -> bool {
+    let connection = thala_store::connection::open_path(database).unwrap();
+    let gates = thala_store::facts::load_dispatch_gates(&connection).unwrap();
+    let host_disk_open = gates.iter().any(|gate| {
+        gate.reason == thala_domain::release::DispatchGateReason::HostDiskLow
+            && gate.closed_seq.is_none()
+    });
+    let blocked = !thala_daemon::gates::dispatch_open(&connection).unwrap();
+    host_disk_open && blocked
+}
+
+fn run_watch(dir: &Path, free_bytes: &str, extra: &[(&str, &str)]) -> WatchOut {
+    let bin = dir.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    write_exe(&bin.join("docker"), DOCKER_STUB);
+    write_exe(&bin.join("gh"), GH_STUB);
+    write_exe(&bin.join("crontab"), CRONTAB_STUB);
+    let host = dir.join("host");
+    fs::create_dir_all(&host).unwrap();
+    fs::create_dir_all(dir.join("docs/m5-exit")).unwrap();
+    let mut command = Command::new("timeout");
+    command
+        .args(["--signal=TERM", "5"])
+        .arg(ctl_path())
+        .args(["m5", "watch"])
+        .current_dir(dir)
+        .env_clear()
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("HOME", dir)
+        .env("THALA_HOST_ROOT", &host)
+        .env("THALA_IMAGE", "thala-test:local")
+        .env("THALA_CONTAINER", "thala-runtime")
+        .env("THALA_HOST_DISK_PATHS", "/var/lib/docker")
+        .env("THALA_TEST_FREE_BYTES", free_bytes)
+        .env("GH_TOKEN", SECRET_GHP)
+        .env("GITHUB_TOKEN", SECRET_PAT)
+        .env("DOCKER_LOG", dir.join("docker-watch.log"))
+        .env("DOCKER_STDIN", dir.join("docker-watch.stdin"))
+        .env("GH_LOG", dir.join("gh-watch.log"))
+        .env("SECRET_SK", SECRET_SK)
+        .env("SECRET_GHP", SECRET_GHP);
+    for (key, value) in extra {
+        command.env(key, value);
+    }
+    let output = command.output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let docker_log = fs::read_to_string(dir.join("docker-watch.log")).unwrap_or_default();
+    let watch_body = fs::read_to_string(dir.join("docs/m5-exit/watch.jsonl")).unwrap_or_default();
+    assert_clean("watch-stdout", &stdout);
+    assert_clean("watch-stderr", &stderr);
+    assert_clean("watch-jsonl", &watch_body);
+    assert_clean("watch-docker", &docker_log);
+    WatchOut {
+        code: output.status.code().unwrap_or(99),
+        stdout,
+        stderr,
+        docker_log,
+        watch_body,
+    }
+}
+
+// §9.8：D 槽 <100 GiB 必須走既有 disk-guard 開 HostDiskLow。拿掉閘門後派工仍開放，此測試變紅。
+#[test]
+fn m5_ctl_watch_low_disk_opens_host_disk_gate_and_blocks_dispatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_drain_config(dir.path());
+    let database = dir.path().join("state.sqlite");
+    assert!(
+        !host_disk_blocks_dispatch(&database),
+        "開閘前派工必須仍開放"
+    );
+    let low = (100 * GIB - 1).to_string();
+    let run = run_watch(
+        dir.path(),
+        &low,
+        &[
+            ("DOCKER_RUNNING", "true"),
+            ("THALA_BIN", env!("CARGO_BIN_EXE_thala")),
+            ("THALA_DRAIN_CONFIG", config.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(
+        run.code, 3,
+        "低磁碟應停止巡檢並 REFUSED，不得繼續迴圈\nstdout={}\nstderr={}\nlog={}",
+        run.stdout, run.stderr, run.docker_log
+    );
+    assert!(
+        run.stdout.contains("REFUSED host 磁碟低於門檻"),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        run.stdout.contains("WARN disk handoff") || run.stderr.contains("WARN disk handoff"),
+        "stdout={} stderr={}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        run.docker_log.contains("drain --reason host-disk"),
+        "必須呼叫既有 HostDiskLow 路徑：{}",
+        run.docker_log
+    );
+    assert!(
+        run.watch_body.contains("\"disk_warn\":\"handoff\""),
+        "{}",
+        run.watch_body
+    );
+    assert_eq!(
+        run.watch_body.lines().count(),
+        1,
+        "停止後不得再採樣：{}",
+        run.watch_body
+    );
+    assert!(
+        host_disk_blocks_dispatch(&database),
+        "HostDiskLow 開啟後 dispatch_open 必須為 false，實際派工要被擋下"
+    );
+}
+
+// drain 成功但閘門沒開（disk-guard 會吞掉失敗）時，不得當成 handoff 繼續巡檢。
+#[test]
+fn m5_ctl_watch_low_disk_without_open_gate_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let _config = write_drain_config(dir.path());
+    let database = dir.path().join("state.sqlite");
+    let low = (100 * GIB - 1).to_string();
+    let run = run_watch(
+        dir.path(),
+        &low,
+        &[("DOCKER_RUNNING", "true"), ("DOCKER_DRAIN_NO_GATE", "1")],
+    );
+    assert_eq!(
+        run.code, 4,
+        "閘門沒開必須 FAILED 並停止\nstdout={}\nstderr={}\nlog={}",
+        run.stdout, run.stderr, run.docker_log
+    );
+    assert!(
+        run.stdout.contains("HostDiskLow 未開啟，派工未阻擋"),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        !host_disk_blocks_dispatch(&database),
+        "失敗路徑不得假裝派工已被阻擋"
+    );
+}
+
+#[test]
+fn m5_ctl_watch_low_disk_drain_failure_stops() {
+    let dir = tempfile::tempdir().unwrap();
+    let low = (100 * GIB - 1).to_string();
+    let run = run_watch(
+        dir.path(),
+        &low,
+        &[("DOCKER_RUNNING", "true"), ("DOCKER_DRAIN_FAIL", "1")],
+    );
+    assert_eq!(
+        run.code, 4,
+        "drain 失敗必須 FAILED 並停止\nstdout={}\nstderr={}\nlog={}",
+        run.stdout, run.stderr, run.docker_log
+    );
+    assert!(
+        run.stdout.contains("無法開啟 HostDiskLow"),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        run.docker_log.contains("drain --reason host-disk"),
+        "{}",
+        run.docker_log
+    );
+}
+
+#[test]
+fn m5_ctl_watch_low_disk_without_container_stops() {
+    let dir = tempfile::tempdir().unwrap();
+    let low = (100 * GIB - 1).to_string();
+    let run = run_watch(dir.path(), &low, &[("DOCKER_RUNNING", "false")]);
+    assert_eq!(
+        run.code, 4,
+        "容器未運行必須停止，不得只印警告\nstdout={}\nstderr={}",
+        run.stdout, run.stderr
+    );
+    assert!(run.stdout.contains("容器未運行"), "{}", run.stdout);
+    assert!(
+        !run.docker_log.contains("drain --reason host-disk"),
+        "{}",
+        run.docker_log
+    );
+}
+
+// 恰好 100 GiB 不到停工線：只 WARN，不開 HostDiskLow，巡檢繼續。
+#[test]
+fn m5_ctl_watch_disk_warn_does_not_open_host_disk_gate() {
+    let dir = tempfile::tempdir().unwrap();
+    let warn = (100 * GIB).to_string();
+    let run = run_watch(dir.path(), &warn, &[("DOCKER_RUNNING", "true")]);
+    assert!(
+        run.code == 0 || run.code == 124 || run.code == 143,
+        "警告帶應繼續巡檢直到 timeout，code={}\nstdout={}\nstderr={}",
+        run.code,
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        run.watch_body.contains("\"disk_warn\":\"disk\""),
+        "{}",
+        run.watch_body
+    );
+    assert!(!run.watch_body.contains("handoff"), "{}", run.watch_body);
+    assert!(
+        !run.docker_log.contains("drain --reason host-disk"),
+        "未低於 100 GiB 不得開 HostDiskLow：{}",
+        run.docker_log
+    );
+    assert!(
+        !run.stdout.contains("REFUSED host 磁碟低於門檻"),
+        "{}",
+        run.stdout
     );
 }

@@ -1,6 +1,6 @@
 # M5 spike 結論
 
-> WP0（`m5-skeleton`）建立骨架；本版為 SP1、SP2、SP3、SP5、SP6 的離線／免費命令結論（執行日 2026-10-22）。**SP4 待 GitHub 唯讀 token，未執行。**
+> WP0（`m5-skeleton`）建立骨架；本版為 SP1、SP2、SP3、SP5、SP6 的離線／免費命令結論（執行日 2026-10-22）。SP4 於 2026-10-26 以 owner 既有 gh 登入實測（m5-owner-33：不另開唯讀 PAT）。
 > 規則（規格 §13.1 第 4 點、S-50）：spike 只用離線套件內容或免費命令（`--version`、`--help` 等），
 > **不得送付費 prompt**；spike 不合併進主線，只產出本檔的結論。
 > 不確定旗標的決定方式以本檔為準，不得在實作中寫死未經 spike 確認的值。
@@ -61,16 +61,18 @@ help／版本改以**靜態讀取已安裝套件**（`@github/copilot` 1.0.59 �
 
 ## SP4 GitHub 304 與條件請求（WP15，T1 前完成）
 
-**待 token，未執行。**（需要 owner 提供 GitHub 唯讀 token 後再做；本輪未呼叫 GitHub API。）
+**2026-10-26 已實測。** token：owner 既有 gh 登入（m5-owner-33 修訂 §11.1 第 1 點，不另開 fine-grained 唯讀 PAT）；全部只發 GET（`gh api`），未寫任何 GitHub 物件。
 
-來源：規格 §11.1 第 5 點（SP4）。範圍：首次 200＋ETag、第二次 304 重用 snapshot（只適用 `pr:`／`provider:github` key）；
-把 `hourly_request_limit` 調到極小，確認 budget 耗盡只讓相依 step waiting。
+來源：規格 §11.1 第 3 點（SP4）。範圍：首次 200＋ETag、第二次 304 重用 snapshot（只適用 `pr:`／`provider:github` key）；304 是否計入 rate limit（D-23）。
 
 | 項目 | 結論 | 證據（命令與輸出摘要） | 覆寫是否可被 agent 繞過 |
 |---|---|---|---|
-| 首次 200 與 ETag | 待 SP4（待 token，未執行） | 待 SP4 | 不適用 |
-| 第二次 304 重用 snapshot | 待 SP4（待 token，未執行） | 待 SP4 | 不適用 |
-| budget 耗盡時的相依 step 行為 | 待 SP4（待 token，未執行） | 待 SP4 | 不適用 |
+| 首次 200 與 ETag | **已驗證**：`GET repos/<owner>/<repo>/pulls/6` 回 `200 OK` 與強 ETag；`GET repos/<owner>/<repo>` 回 `200 OK` 與弱 ETag（`W/"…"`） | `gh api -i <path>` 首行與 `etag:` 標頭 | 不適用（forge 只發 GET） |
+| 第二次 304 重用 snapshot | **已驗證**：帶 `If-None-Match: <etag>` 兩個端點都回 `304 Not Modified`；弱 ETag 原樣回送即可 | `gh api -i -H "If-None-Match: <etag>" <path>` | 不適用 |
+| 304 是否計入 rate limit（D-23） | **不計入**：連續 5 次 304 前後 `rate_limit.resources.core.used` 不變（73→73）；3 次 200 使 used 增加（73→77，含 1 次期間外部請求）；`rate_limit` 端點本身不計 | `gh api rate_limit -q .resources.core.used` 前後比對；`X-Ratelimit-Limit: 5000`、`X-Ratelimit-Resource: core` | 不適用 |
+| issue key 條件請求 | 依 r6 規格第 5 點，issue key **不做**條件請求（照常 200）；`GET …/issues/<n>` 回 200 並帶 ETag，未使用 | `gh api -i repos/<owner>/<repo>/issues/7` | 不適用 |
+| budget 耗盡時的相依 step 行為 | 屬 Thala 行為，由 WP15 的 F-GHR5（`hourly_request_limit` 調到極小）驗收，不在 spike 範圍 | — | — |
+| secondary rate limit | 本次小量（<20 次）未觸發；等待建議沿用 retry-after（§11.1、F-THR5），T0 以 ≤20 次／小時小量再驗後回寫 §16 | — | — |
 
 ## SP5 host 外連紀錄工具與版本（WP8）
 

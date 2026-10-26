@@ -873,6 +873,45 @@ fn parse_gh_response(
     let etag = header_value("etag");
     let retry_after_secs = header_value("retry-after").and_then(|value| value.parse().ok());
     let reset_unix = header_value("x-ratelimit-reset").and_then(|value| value.parse().ok());
+    if key.0.starts_with("issue:") {
+        match status {
+            200 if success => {
+                return Ok(match parse_issue_body(body) {
+                    Ok(issue) => ForgeFetchRecord {
+                        response: ForgeResponseKind::Fresh,
+                        etag,
+                        body: None,
+                        issue: Some(issue),
+                    },
+                    Err(_) => ForgeFetchRecord {
+                        response: ForgeResponseKind::Malformed,
+                        etag: None,
+                        body: None,
+                        issue: None,
+                    },
+                });
+            }
+            404 | 410 => {
+                return Ok(ForgeFetchRecord {
+                    response: ForgeResponseKind::NotFound,
+                    etag,
+                    body: None,
+                    issue: Some(ForgeIssueRecord {
+                        http_status: status,
+                        repository_url: None,
+                        number: None,
+                        is_pull_request: None,
+                        created_unix: None,
+                        author_login: None,
+                        state: None,
+                        markers: std::collections::BTreeSet::new(),
+                        body_digest: None,
+                    }),
+                });
+            }
+            _ => {}
+        }
+    }
     let response = match status {
         200 if success => ForgeResponseKind::Fresh,
         304 => ForgeResponseKind::NotModified,
@@ -953,8 +992,6 @@ fn parse_snapshot_body(key: &ForgeObjectKey, body: &str) -> Result<SnapshotBody,
     })
 }
 
-// WP15-4 removes this allowance when parse_gh_response starts using the issue parser.
-#[cfg_attr(not(test), allow(dead_code))]
 fn parse_issue_body(body: &str) -> Result<ForgeIssueRecord, ForgeError> {
     let value: serde_json::Value = serde_json::from_str(body)
         .map_err(|_| ForgeError::Spawn("GitHub issue JSON 無法解析".into()))?;
@@ -2911,9 +2948,143 @@ mod tests {
         assert!(super::parse_issue_body(&empty_login.to_string()).is_err());
     }
 
+    fn ghr8_parse_cases() {
+        let issue_key = ForgeObjectKey("issue:o/r#12".into());
+        let raw_response = |status: u16, body: &str| {
+            format!("HTTP/1.1 {status} Fixture\r\nETag: \"etag-{status}\"\r\n\r\n{body}")
+        };
+        let issue_body = serde_json::json!({
+            "number": 12,
+            "created_at": "2026-10-26T00:00:00Z",
+            "user": {"login": "issue-author"},
+            "state": "open",
+            "repository_url": "https://api.github.com/repos/o/r",
+            "title": "Follow-up thala-int:int-7",
+            "body": "Details"
+        });
+        let issue_text = issue_body.to_string();
+        let parsed =
+            parse_gh_response(&issue_key, raw_response(200, &issue_text).as_bytes(), true).unwrap();
+        assert_eq!(parsed.response, ForgeResponseKind::Fresh);
+        assert_eq!(parsed.etag.as_deref(), Some("\"etag-200\""));
+        assert_eq!(
+            parsed.body, None,
+            "issue responses never carry a snapshot body"
+        );
+        let issue = parsed
+            .issue
+            .expect("valid issue response must carry its record");
+        assert_eq!(issue.http_status, 200);
+        assert_eq!(
+            issue.repository_url.as_deref(),
+            Some("https://api.github.com/repos/o/r")
+        );
+        assert_eq!(issue.number, Some(12));
+        assert_eq!(issue.is_pull_request, Some(false));
+        assert_eq!(issue.created_unix, Some(1_792_972_800));
+        assert_eq!(issue.author_login.as_deref(), Some("issue-author"));
+        assert_eq!(issue.state.as_deref(), Some("open"));
+        let title_and_body = "Follow-up thala-int:int-7\nDetails";
+        assert_eq!(
+            issue.markers,
+            thala_domain::intervention::follow_up_issue_markers(title_and_body)
+        );
+        assert_eq!(
+            issue.body_digest,
+            Some(thala_domain::digest::Digest::of(title_and_body))
+        );
+
+        for status in [404, 410] {
+            let parsed =
+                parse_gh_response(&issue_key, raw_response(status, "{}").as_bytes(), false)
+                    .unwrap();
+            assert_eq!(parsed.response, ForgeResponseKind::NotFound);
+            assert_eq!(
+                parsed.etag.as_deref(),
+                Some(format!("\"etag-{status}\"").as_str())
+            );
+            assert_eq!(parsed.body, None);
+            let issue = parsed
+                .issue
+                .expect("missing issue response must carry its status");
+            assert_eq!(issue.http_status, status);
+            assert_eq!(issue.repository_url, None);
+            assert_eq!(issue.number, None);
+            assert_eq!(issue.is_pull_request, None);
+            assert_eq!(issue.created_unix, None);
+            assert_eq!(issue.author_login, None);
+            assert_eq!(issue.state, None);
+            assert!(issue.markers.is_empty());
+            assert_eq!(issue.body_digest, None);
+        }
+
+        let mut missing_created_at = issue_body.clone();
+        missing_created_at
+            .as_object_mut()
+            .unwrap()
+            .remove("created_at");
+        let malformed = parse_gh_response(
+            &issue_key,
+            raw_response(200, &missing_created_at.to_string()).as_bytes(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(malformed.response, ForgeResponseKind::Malformed);
+        assert_eq!(malformed.etag, None);
+        assert_eq!(malformed.body, None);
+        assert_eq!(malformed.issue, None);
+
+        for (status, success, expected) in [
+            (
+                403,
+                false,
+                ForgeResponseKind::Forbidden {
+                    retry_after_secs: None,
+                    reset_unix: None,
+                },
+            ),
+            (
+                429,
+                false,
+                ForgeResponseKind::TooManyRequests {
+                    retry_after_secs: None,
+                    reset_unix: None,
+                },
+            ),
+            (304, true, ForgeResponseKind::NotModified),
+            (200, false, ForgeResponseKind::Transport),
+            (500, false, ForgeResponseKind::Transport),
+        ] {
+            let parsed =
+                parse_gh_response(&issue_key, raw_response(status, "{}").as_bytes(), success)
+                    .unwrap();
+            assert_eq!(
+                parsed.response, expected,
+                "unexpected issue status {status}"
+            );
+            assert_eq!(parsed.body, None);
+            assert_eq!(parsed.issue, None);
+        }
+
+        for (status, expected) in [
+            (410, ForgeResponseKind::Transport),
+            (404, ForgeResponseKind::NotFound),
+        ] {
+            let parsed = parse_gh_response(
+                &ForgeObjectKey("pr:o/r#5".into()),
+                raw_response(status, "{}").as_bytes(),
+                false,
+            )
+            .unwrap();
+            assert_eq!(parsed.response, expected, "unexpected PR status {status}");
+            assert_eq!(parsed.issue, None);
+        }
+    }
+
     #[test]
     fn s8_issue_key_forge_path_unconditional_and_carried() {
         ghr8_endpoint_cases();
         ghr8_issue_body_cases();
+        ghr8_parse_cases();
     }
 }

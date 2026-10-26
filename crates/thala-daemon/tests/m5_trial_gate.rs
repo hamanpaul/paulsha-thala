@@ -4248,6 +4248,297 @@ fn m5_wp4_readonly_views_do_not_write() {
     );
 }
 
+// 審查 #9／§9.7(3)：歷史累計不能冒充當前連續 429；成功與冷卻到期都會中斷序列。
+fn throttle_site(
+    installed_unix: u64,
+) -> (
+    Site,
+    thala_store::connection::StoreConnectionReceipt,
+    ClaimId,
+) {
+    let site = Site::new(true);
+    let freeze = FreezeBundle::valid(&site).freeze;
+    let conn = site_connection(&site);
+    thala_store::write::install_measurement_freeze(&conn, &freeze, installed_unix).unwrap();
+    let workflow: Workflow = serde_json::from_str(include_str!(
+        "../../thala-domain/tests/fixtures/workflow/multi_producer_integrate.json"
+    ))
+    .unwrap();
+    let lane = thala_store::write::open_measurement_lane(
+        &conn,
+        LaneKind::Coverage,
+        "throttle fixture",
+        None,
+        "so-1",
+        installed_unix,
+    )
+    .unwrap();
+    let facts = ClaimFactsBuilder::new("cov-1").build();
+    let record = SubmitRecord {
+        claim: facts.claim.id.clone(),
+        issue: None,
+        repo: freeze.target_repo.clone(),
+        target_branch: freeze.trial_branch.clone(),
+        spec: facts.spec,
+        authorization: coverage_authorization(&facts.authorization, &freeze, None),
+        budget: Budget::new(
+            BudgetId::from("budget-cov-1"),
+            BudgetScope::Claim,
+            BudgetOwner::Claim(facts.claim.id),
+            Units(100),
+        )
+        .unwrap(),
+        workflow: workflow.kind,
+    };
+    let placement = SubmitPlacementRecord {
+        lane: Some(lane.lane_id),
+        spec_inputs: Vec::new(),
+    };
+    let claim = thala_store::write::submit_claim_m5(
+        &conn,
+        &record,
+        &workflow,
+        &placement,
+        &[],
+        installed_unix + 1,
+    )
+    .unwrap();
+    (site, conn, claim)
+}
+
+fn throttle_event(conn: &Connection, provider: thala_domain::trial::ProviderKind, at: u64) {
+    thala_store::write::record_provider_throttle(
+        conn,
+        &thala_domain::trial::ProviderThrottleRecord {
+            id: String::new(),
+            provider,
+            observed_unix: at,
+            retry_after_secs: None,
+            job: None,
+        },
+    )
+    .unwrap();
+}
+
+fn throttle_success(
+    conn: &Connection,
+    claim: &ClaimId,
+    name: &str,
+    route: (&str, &str, Option<&str>),
+    at: u64,
+    acceptance: &str,
+) {
+    trial_job(conn, claim, name, route, 0, "terminal");
+    let job = thala_store::facts::load_jobs(conn, claim)
+        .unwrap()
+        .into_iter()
+        .find(|job| job.r#ref.job.as_ref() == name)
+        .unwrap();
+    let binding = thala_domain::job::JobResultBinding {
+        job: job.r#ref,
+        stage_contract_digest: job.stage_contract_digest,
+        input_manifest_digest: job.input.digest(),
+        runtime_instance_id: "rt-throttle".into(),
+        resolved_agent_model: job.agent_model,
+        actual_build: None,
+    };
+    conn.execute(
+        "INSERT INTO job_results(job_id, attempt, result_seq, binding_json, outcome,
+                                 payload_json, acceptance, terminal_exit)
+         VALUES (?1, 1, 1, ?2, 'completed', '{}', ?3, 0)",
+        params![name, serde_json::to_string(&binding).unwrap(), acceptance],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO job_result_clock(job_id, attempt, terminal_unix) VALUES (?1, 1, ?2)",
+        params![name, at],
+    )
+    .unwrap();
+}
+
+fn throttle_line(site: &Site, provider: &str) -> String {
+    let out = run_lane(&site.runtime, &site.config, &["throttle", "status"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .find(|line| line.starts_with(&format!("provider={provider} ")))
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn m5_wp4_throttle_success_breaks_consecutive_429() {
+    let now = unix_now();
+    let (site, conn, claim) = throttle_site(now - 1_000);
+    for i in 0..6 {
+        let at = now - 200 + i * 20;
+        throttle_event(&conn, thala_domain::trial::ProviderKind::Anthropic, at);
+        if i < 5 {
+            throttle_success(
+                &conn,
+                &claim,
+                &format!("success-{i}"),
+                ("claude", "claude-haiku-5-5", None),
+                at + 1,
+                "applied",
+            );
+        }
+    }
+    assert_eq!(
+        throttle_line(&site, "anthropic"),
+        "provider=anthropic condition=open consecutive_429=1 cooling_secs_total=0"
+    );
+}
+
+#[test]
+fn m5_wp4_throttle_expired_cooling_resets_streak_and_keeps_total() {
+    let now = unix_now();
+    let (site, conn, _) = throttle_site(now - 2_000);
+    for i in 0..6 {
+        throttle_event(
+            &conn,
+            thala_domain::trial::ProviderKind::Anthropic,
+            now - 1_000 + i,
+        );
+    }
+    assert_eq!(
+        throttle_line(&site, "anthropic"),
+        "provider=anthropic condition=open consecutive_429=0 cooling_secs_total=300"
+    );
+    throttle_event(
+        &conn,
+        thala_domain::trial::ProviderKind::Anthropic,
+        now - 10,
+    );
+    assert_eq!(
+        throttle_line(&site, "anthropic"),
+        "provider=anthropic condition=open consecutive_429=1 cooling_secs_total=300"
+    );
+}
+
+#[test]
+fn m5_wp4_throttle_ignores_events_outside_active_freeze() {
+    let now = unix_now();
+    let (site, conn, _) = throttle_site(now - 500);
+    for i in 0..6 {
+        throttle_event(
+            &conn,
+            thala_domain::trial::ProviderKind::Anthropic,
+            now - 600 + i,
+        );
+        throttle_event(
+            &conn,
+            thala_domain::trial::ProviderKind::Anthropic,
+            now + 600 + i,
+        );
+    }
+    throttle_event(
+        &conn,
+        thala_domain::trial::ProviderKind::Anthropic,
+        now - 10,
+    );
+    assert_eq!(
+        throttle_line(&site, "anthropic"),
+        "provider=anthropic condition=open consecutive_429=1 cooling_secs_total=0"
+    );
+}
+
+#[test]
+fn m5_wp4_throttle_only_applied_success_resets_its_provider() {
+    for (harness, acceptance, condition, consecutive) in [
+        ("claude", "applied", "open", 3),
+        ("claude", "history_only", "cooling", 6),
+        ("copilot", "applied", "cooling", 6),
+    ] {
+        let now = unix_now();
+        let (site, conn, claim) = throttle_site(now - 1_000);
+        for i in 0..6 {
+            throttle_event(
+                &conn,
+                thala_domain::trial::ProviderKind::Anthropic,
+                now - 80 + i * 10,
+            );
+        }
+        throttle_success(
+            &conn,
+            &claim,
+            "success",
+            (harness, "model", None),
+            now - 55,
+            acceptance,
+        );
+        let line = throttle_line(&site, "anthropic");
+        assert!(
+            line.starts_with(&format!(
+                "provider=anthropic condition={condition} consecutive_429={consecutive} "
+            )),
+            "{harness}/{acceptance}: {line}"
+        );
+        let total: u64 = line
+            .split("cooling_secs_total=")
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        if condition == "open" {
+            assert_eq!(total, 0);
+        } else {
+            assert!(
+                (30..90).contains(&total),
+                "冷卻只從第六次開始，不能每筆各加 300 秒：{line}"
+            );
+        }
+    }
+}
+
+#[test]
+fn m5_wp4_throttle_success_uses_bound_pi_profile_and_forge_response() {
+    let now = unix_now();
+    let (mut site, conn, claim) = throttle_site(now - 1_000);
+    site.config
+        .api_profiles
+        .push(thala_domain::agent::ApiProfileRecord {
+            profile: "vertex".into(),
+            endpoint: thala_domain::agent::ApiEndpointKind::GoogleVertex,
+            base_url: "https://vertex.invalid".into(),
+            models: vec!["gemini-4-argon".into()],
+            key_file: "vertex.json".into(),
+            unit_kind: thala_domain::budget::BudgetUnitKind::KiloTokens,
+            reserve_units_per_job: Units(1),
+            budget_version: 1,
+            provider_env: BTreeMap::new(),
+        });
+    for provider in [
+        thala_domain::trial::ProviderKind::GoogleVertex,
+        thala_domain::trial::ProviderKind::Github,
+    ] {
+        for i in 0..6 {
+            throttle_event(&conn, provider, now - 80 + i * 10);
+        }
+    }
+    throttle_success(
+        &conn,
+        &claim,
+        "vertex-success",
+        ("pi", "gemini-4-argon", Some("vertex")),
+        now - 55,
+        "applied",
+    );
+    conn.execute(
+        "INSERT INTO forge_etags(object_key, last_response, fetched_unix)
+         VALUES ('provider:github', '\"fresh\"', ?1)",
+        [now - 55],
+    )
+    .unwrap();
+    for provider in ["google_vertex", "github"] {
+        assert_eq!(
+            throttle_line(&site, provider),
+            format!("provider={provider} condition=open consecutive_429=3 cooling_secs_total=0")
+        );
+    }
+}
+
 // 再審 #7：Claude 週額度以 T0 校準的每模型千 token／basis point 換算；未校準不得開跑。
 fn claude_weekly_freeze(
     mut freeze: MeasurementFreezeRecord,

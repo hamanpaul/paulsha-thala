@@ -9,8 +9,13 @@
 //!
 //! 唯讀命令皆不寫庫（使用唯讀連線）。
 
+use std::collections::BTreeMap;
+
+use thala_domain::agent::ApiEndpointKind;
 use thala_domain::measurement::ParallelWindowView;
-use thala_domain::trial::{ProviderKind, ThrottleCondition};
+use thala_domain::trial::{
+    ProviderKind, ProviderThrottleRecord, ThrottleCondition, TrialEnvelopeRecord,
+};
 use thala_store::connection::StoreError;
 
 use super::trial::{now_unix, open_read, open_write, refuse};
@@ -53,11 +58,14 @@ pub(crate) fn throttle_status(config: &DaemonConfig) -> Result<String, CliError>
     let connection = open_read(config)?;
     let loaded =
         thala_store::facts::load_active_measurement_freeze(&connection).map_err(map_store)?;
-    let Some((freeze, _)) = loaded else {
+    let Some((freeze, installed_unix)) = loaded else {
         return Ok("none".to_string());
     };
     let events =
         thala_store::facts::load_provider_throttle_events(&connection).map_err(map_store)?;
+    let now = now_unix();
+    let successes =
+        provider_successes(&connection, config, installed_unix, now).map_err(map_store)?;
 
     // 確定性排序：5 個已知 provider 按固定順序輸出
     let providers = [
@@ -70,16 +78,13 @@ pub(crate) fn throttle_status(config: &DaemonConfig) -> Result<String, CliError>
 
     let mut lines = Vec::with_capacity(providers.len());
     for (provider, name) in providers {
-        let prov_events: Vec<_> = events.iter().filter(|e| e.provider == provider).collect();
-        let consecutive_429 = prov_events.len() as u32;
-        let cooling_secs_total: u64 = prov_events
-            .iter()
-            .map(|e| {
-                e.retry_after_secs
-                    .map(u64::from)
-                    .unwrap_or(freeze.envelope.cooldown_secs)
-            })
-            .sum();
+        let (consecutive_429, cooling_secs_total) = throttle_counts(
+            events.iter().filter(|event| event.provider == provider),
+            successes.get(&provider).map(Vec::as_slice).unwrap_or(&[]),
+            &freeze.envelope,
+            installed_unix,
+            now,
+        );
         let condition = thala_domain::trial::throttle_condition(
             consecutive_429,
             cooling_secs_total,
@@ -92,6 +97,119 @@ pub(crate) fn throttle_status(config: &DaemonConfig) -> Result<String, CliError>
     }
 
     Ok(lines.join("\n"))
+}
+
+/// 只以已套用的成功結果中斷同 provider 的序列；history-only 與他 provider 不算。
+fn provider_successes(
+    connection: &rusqlite::Connection,
+    config: &DaemonConfig,
+    installed_unix: u64,
+    now: u64,
+) -> Result<BTreeMap<ProviderKind, Vec<u64>>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT DISTINCT j.agent_harness, a.profile, k.terminal_unix
+         FROM jobs j JOIN job_results r ON r.job_id = j.job_id AND r.attempt = j.attempt
+         JOIN job_result_clock k ON k.job_id = j.job_id AND k.attempt = j.attempt
+         LEFT JOIN job_api_reservations a ON a.job_id = j.job_id AND a.attempt = j.attempt
+         WHERE r.outcome = 'completed' AND r.acceptance = 'applied'
+           AND k.terminal_unix >= ?1 AND k.terminal_unix <= ?2",
+    )?;
+    let rows = statement.query_map(rusqlite::params![installed_unix, now], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, u64>(2)?,
+        ))
+    })?;
+    let mut successes: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for row in rows {
+        let (harness, profile, at) = row?;
+        let provider = match harness.as_str() {
+            "claude" => Some(ProviderKind::Anthropic),
+            "codex" => Some(ProviderKind::OpenAi),
+            "copilot" => Some(ProviderKind::Copilot),
+            "pi" => config
+                .api_profiles
+                .iter()
+                .find(|entry| Some(entry.profile.as_str()) == profile.as_deref())
+                .and_then(|entry| match entry.endpoint {
+                    ApiEndpointKind::Anthropic => Some(ProviderKind::Anthropic),
+                    ApiEndpointKind::GoogleVertex => Some(ProviderKind::GoogleVertex),
+                    ApiEndpointKind::AzureOpenAi => Some(ProviderKind::OpenAi),
+                    ApiEndpointKind::LiteLlm => None,
+                }),
+            _ => None, // local gate 等未呼叫 provider 的 job 不得清除限流。
+        };
+        if let Some(provider) = provider {
+            successes.entry(provider).or_default().push(at);
+        }
+    }
+    // forge 沒有 agent job；沿用既有成功回應的持久化時刻。
+    for record in thala_store::facts::load_forge_etags(connection)? {
+        if matches!(
+            record.last_response,
+            thala_domain::forge::ForgeResponseKind::Fresh
+                | thala_domain::forge::ForgeResponseKind::NotModified
+        ) && (installed_unix..=now).contains(&record.fetched_unix)
+        {
+            successes
+                .entry(ProviderKind::Github)
+                .or_default()
+                .push(record.fetched_unix);
+        }
+    }
+    Ok(successes)
+}
+
+/// 重播凍結期間的成功／429；每個冷卻窗只累計已經過的時間，到期後重新計數。
+fn throttle_counts<'a>(
+    events: impl Iterator<Item = &'a ProviderThrottleRecord>,
+    successes: &[u64],
+    envelope: &TrialEnvelopeRecord,
+    installed_unix: u64,
+    now: u64,
+) -> (u32, u64) {
+    let mut timeline: Vec<_> = events
+        .filter(|event| (installed_unix..=now).contains(&event.observed_unix))
+        .map(|event| {
+            (
+                event.observed_unix,
+                Some(event.retry_after_secs.map(u64::from).unwrap_or(0)),
+            )
+        })
+        .chain(successes.iter().map(|at| (*at, None)))
+        .collect();
+    // 時鐘只有秒精度；同秒的成功排在 429 前，避免以無法證明較晚的成功清除限流。
+    timeline.sort_unstable();
+    let (mut consecutive, mut total) = (0_u32, 0_u64);
+    let mut cooling: Option<(u64, u64)> = None;
+    for (at, retry_after) in timeline {
+        if let Some((start, end)) = cooling {
+            if at >= end || retry_after.is_none() {
+                total = total.saturating_add(at.min(end).saturating_sub(start));
+                cooling = None;
+                consecutive = 0;
+            }
+        }
+        if let Some(retry_after) = retry_after {
+            consecutive = consecutive.saturating_add(1);
+            if cooling.is_none() && consecutive >= envelope.max_consecutive_429 {
+                cooling = Some((
+                    at,
+                    at.saturating_add(envelope.cooldown_secs.max(retry_after)),
+                ));
+            }
+        } else {
+            consecutive = 0;
+        }
+    }
+    if let Some((start, end)) = cooling {
+        total = total.saturating_add(now.min(end).saturating_sub(start));
+        if now >= end {
+            consecutive = 0;
+        }
+    }
+    (consecutive, total)
 }
 
 /// `thala trial parallel-window certify`。印出 ParallelWindowView 清單。

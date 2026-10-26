@@ -18,10 +18,15 @@ use thala_daemon::cli_m5::doctor_compact;
 use thala_daemon::cli_m5::ops::{audit_ops_file, audit_ops_log, receipt_verdicts};
 use thala_daemon::cli_m5::witness::witness_scan_once;
 use thala_domain::agent::HarnessKind;
+use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
+use thala_domain::child_claim::{child_spawn_evaluation, ChildClaimAllowanceRecord};
 use thala_domain::decision::{Decision, DecisionKind, FinalApproval};
 use thala_domain::digest::Digest;
-use thala_domain::ids::BuildId;
-use thala_domain::ids::{CandidateId, ClaimId, DecisionId, NonEmptyString, Seq, WorkDiffId};
+use thala_domain::git_operation::GitOperationKind;
+use thala_domain::ids::{
+    BranchName, BudgetId, BuildId, CandidateId, ChildName, ClaimId, CommitId, DecisionId,
+    NonEmptyString, RepoId, Seq, SpecId, WorkDiffId,
+};
 use thala_domain::intervention::{
     candidate_intervention_kinds, classify_operator_action, rollup_range_eligible,
     MutationAuditKind, MutationAuditRecord, MutationOpKind, OperatorActionClassKind,
@@ -37,8 +42,11 @@ use thala_domain::measurement::{
     SuspensionClockKind, WallClockPolicyKind,
 };
 use thala_domain::measurement::{unattributed_break_glass, TAXONOMY_REVISION};
+use thala_domain::projection::{SubmitPlacementRecord, SubmitRecord};
+use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
 use thala_domain::trial::{EnvelopeLimitKind, HarnessEnvelopeRecord, TrialEnvelopeRecord};
-use thala_store::connection::StoreError;
+use thala_domain::workflow::{ChildClaimDeclaration, Workflow};
+use thala_store::connection::{StoreConnectionReceipt, StoreError};
 
 fn run_cli(args: &[&str]) -> Output {
     let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
@@ -1391,16 +1399,114 @@ fn m5_mut7_auto_intervention_deduplicated_by_detection_key() {
     assert!(stray_key.is_err(), "非 witness 來源帶鍵應被拒");
 }
 
-/// F-CHD19（直連半邊）：父 claim 仍開啟，直連（不經 store API）`INSERT INTO claims(parent_claim_id…)` 建子 claim
+const CHILD_SPEC_TEMPLATE: &str = r#"{"id":"{parent_claim}~{child_name}","version":1,"goal":"research for {issue}","scope":"scope","non_goals":[],"constraints":[],"acceptance_criteria":[{"id":"ac","statement":"statement","verification":{"review":{"independence":"none"}},"gherkin":[]}],"derived_from":null,"jev_fields":{"task_class":null,"sizing_inputs":null,"uncertainty":null,"candidate_context":null,"agent_model_context":[]}}"#;
+
+/// 建立帶 `measurement_freeze` 與 `child_claim_allowance` 的父 claim（F-CHD19）。
+fn seed_parent_with_freeze(
+    config: &thala_daemon::config::DaemonConfig,
+    claim: &str,
+) -> (StoreConnectionReceipt, MeasurementFreezeRecord) {
+    common::initialize_test_store(config).expect("initialize test store");
+    let freeze = install_frozen_command_map(config);
+    let store = thala_store::connection::open_path(common::cli::state_db(config))
+        .expect("open isolated state read-write");
+
+    let research: Workflow = serde_json::from_str(include_str!(
+        "../../thala-domain/tests/fixtures/workflow/multi_producer_integrate.json"
+    ))
+    .expect("load multi_producer_integrate workflow");
+    thala_store::write::insert_workflow(&store, &research).expect("insert research workflow");
+
+    let mut workflow = research.clone();
+    workflow.children = vec![ChildClaimDeclaration {
+        name: ChildName::from("research"),
+        workflow: research.identity(),
+        spec_template: CHILD_SPEC_TEMPLATE.into(),
+    }];
+
+    let allowance = ChildClaimAllowanceRecord {
+        allowed_children: BTreeSet::from([ChildName::from("research")]),
+        max_children: 3,
+        budget_units_per_child: Units(40),
+        total_budget_units: Units(100),
+    };
+
+    let facts = thala_testkit::builders::ClaimFactsBuilder::new(claim).build();
+    let mut spec = facts.spec;
+    spec.id = SpecId::from(format!("spec-{claim}"));
+
+    let mut authorization = facts.authorization;
+    authorization.allowed_git_operations = [
+        GitOperationKind::FormShipCandidate,
+        GitOperationKind::Merge,
+        GitOperationKind::CreateCandidateRef,
+        GitOperationKind::Resync,
+    ]
+    .into_iter()
+    .collect();
+    authorization.measurement_freeze = Some(freeze.freeze_digest);
+    authorization.child_claim_allowance = Some(allowance);
+
+    let budget = Budget::new(
+        BudgetId::from(format!("budget-{claim}")),
+        BudgetScope::Claim,
+        BudgetOwner::Claim(ClaimId::from(claim)),
+        Units(100),
+    )
+    .expect("valid budget");
+
+    let record = SubmitRecord {
+        claim: ClaimId::from(claim),
+        issue: Some("#7".into()),
+        repo: freeze.target_repo.clone(),
+        target_branch: freeze.trial_branch.clone(),
+        spec,
+        authorization,
+        budget,
+        workflow: workflow.kind,
+    };
+
+    let lane = thala_store::write::open_measurement_lane(
+        &store,
+        LaneKind::Coverage,
+        "research",
+        None,
+        "so-1",
+        600,
+    )
+    .expect("open coverage lane");
+
+    let placement = SubmitPlacementRecord {
+        lane: Some(lane.lane_id),
+        spec_inputs: Vec::new(),
+    };
+
+    thala_store::write::submit_claim_m5(&store, &record, &workflow, &placement, &[], 1_000)
+        .expect("submit parent claim with freeze");
+
+    let tip = Snapshot::new(
+        SnapshotKind::GitTargetTip,
+        Seq(1),
+        SnapshotBody::GitTargetTip(thala_domain::ship_candidate::TargetTip {
+            repo: RepoId::from(record.repo.clone()),
+            branch: BranchName::from(record.target_branch.clone()),
+            commit: CommitId::from("T0"),
+        }),
+    )
+    .expect("target tip snapshot");
+    thala_store::write::insert_snapshot(&store, &tip).expect("insert tip snapshot");
+
+    (store, freeze)
+}
+
+/// F-CHD19（直連半邊）：父授權帶 `measurement_freeze`，直連（不經 store API）`INSERT INTO claims(parent_claim_id…)` 建子 claim
 /// → `claims` 的變更稽核出 `UnattestedMutation`，並寫自動 BreakGlass 列。
 /// 「經 store `spawn_child_claim` 建立者成對、不出 verdict」的正向半邊見 `m5_chd19_store_spawned_child_is_paired`。
 #[test]
 fn m5_chd19_direct_child_insert_flagged_by_mutation_audit() {
     let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
     let config = common::cli::config(&runtime).expect("build injected CLI config");
-    seed_claim(&runtime, &config, "claim-chd19");
-    let store = thala_store::connection::open_path(common::cli::state_db(&config))
-        .expect("open isolated state read-write");
+    let (store, freeze) = seed_parent_with_freeze(&config, "claim-chd19");
     assert!(witness_scan_once(&store, now_unix())
         .expect("witness scan")
         .is_empty());
@@ -1430,6 +1536,60 @@ fn m5_chd19_direct_child_insert_flagged_by_mutation_audit() {
         max_audit_id(&store, "claims", child_row)
     );
     assert!(detection_keys(&config).contains(&key), "缺少 {key}");
+    let interventions = thala_store::facts::load_interventions(&store).expect("load interventions");
+    let auto_row = interventions
+        .iter()
+        .find(|row| row.detection_key.as_deref() == Some(&key))
+        .expect("auto break glass record");
+    assert_eq!(
+        auto_row.freeze,
+        Some(freeze.freeze_digest),
+        "自動 BreakGlass 列須綁定 active 凍結"
+    );
+}
+
+/// F-CHD19（正常建立半邊）：父授權帶 `measurement_freeze`，經 store `spawn_child_claim` 正常建立子 claim
+/// → 成對、不出 `UnattestedMutation` verdict，也不寫任何自動 BreakGlass 列。
+#[test]
+fn m5_chd19_store_spawned_child_is_paired() {
+    let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
+    let config = common::cli::config(&runtime).expect("build injected CLI config");
+    let (store, _freeze) = seed_parent_with_freeze(&config, "claim-chd19-paired");
+    assert!(witness_scan_once(&store, now_unix())
+        .expect("witness scan before spawn")
+        .is_empty());
+
+    let facts = thala_store::facts::load_claim_facts(&store, &ClaimId::from("claim-chd19-paired"))
+        .expect("load parent claim facts");
+    let intent = child_spawn_evaluation(&facts, &ChildName::from("research"))
+        .expect("evaluate child spawn intent");
+
+    let record = thala_store::write::spawn_child_claim(&store, &intent, now_unix())
+        .expect("spawn store call")
+        .expect("child claim spawned successfully");
+    assert_eq!(record.child, ClaimId::from("claim-chd19-paired~research"));
+
+    let child_row = rowid_of(&store, "claims", "claim_id", "claim-chd19-paired~research");
+    let verdicts = witness_scan_once(&store, now_unix()).expect("witness scan after spawn");
+    assert!(
+        !unattested_cells(&verdicts).contains(&("claims".to_owned(), child_row)),
+        "正常 spawn 的子 claim 不得被判定為 UnattestedMutation: {verdicts:?}"
+    );
+    assert!(
+        verdicts.is_empty(),
+        "正常 spawn 後 witness 比對應完全成對無不符: {verdicts:?}"
+    );
+    let keys = detection_keys(&config);
+    assert!(
+        !keys
+            .iter()
+            .any(|k| k.contains("claim-chd19-paired~research")),
+        "正常 spawn 的子 claim 不得產生任何自動 BreakGlass 介入: {keys:?}"
+    );
+    assert!(
+        detected_rows(&config).is_empty(),
+        "正常流程不應產生任何自動 BreakGlass 列"
+    );
 }
 
 // ---- WP5-5：基線重設與 owner 誤報沖銷（§6.6 第 4～5 點；F-WIT4、F-WIT7、F-MUT6）----
@@ -2173,7 +2333,9 @@ fn frozen_command_map() -> Vec<CommandClassRecord> {
 }
 
 /// 安裝含凍結 `command_map` 的 active 凍結；其餘欄位與 thala-store 的 sample_freeze 同值。
-fn install_frozen_command_map(config: &thala_daemon::config::DaemonConfig) {
+fn install_frozen_command_map(
+    config: &thala_daemon::config::DaemonConfig,
+) -> MeasurementFreezeRecord {
     let mut freeze = MeasurementFreezeRecord {
         freeze_digest: Digest([0; 32]),
         schema_version: 1,
@@ -2237,6 +2399,7 @@ fn install_frozen_command_map(config: &thala_daemon::config::DaemonConfig) {
         .expect("open isolated state read-write");
     thala_store::write::install_measurement_freeze(&connection, &freeze, 1_700_000_000)
         .expect("install fixture freeze");
+    freeze
 }
 
 /// 一行 ops.jsonl 的欄位；hash 鏈由 `chain_of` 串接。

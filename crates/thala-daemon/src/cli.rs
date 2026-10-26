@@ -142,6 +142,8 @@ enum Commands {
     },
     #[command(about = "檢查持久狀態與本機資源")]
     Doctor {
+        #[command(subcommand)]
+        subcommand: Option<DoctorSubcommand>,
         #[arg(long, value_name = "JOB@ATTEMPT", help = "只重查程序樹，不寫入資料")]
         confirm_absent: Option<String>,
         #[arg(long, value_name = "TEXT", help = "重查原因")]
@@ -166,6 +168,12 @@ enum Commands {
     M4(crate::cli_m4::M4Command),
     #[command(flatten)]
     M5(crate::cli_m5::M5Command),
+}
+
+#[derive(Debug, Subcommand)]
+enum DoctorSubcommand {
+    #[command(about = "壓縮已彙總的 mutation audit 明細")]
+    CompactAudit(crate::cli_m5::doctor_compact::CompactAuditArgs),
 }
 
 #[derive(Debug, Default, Args)]
@@ -415,11 +423,15 @@ fn handle_command(
             output,
         } => cancel(config, &claim, &reason, output.text),
         Commands::Doctor {
+            subcommand,
             confirm_absent,
             reason,
             strict,
             output,
         } => {
+            if let Some(DoctorSubcommand::CompactAudit(args)) = subcommand {
+                return crate::cli_m5::doctor_compact::run(&args, config, environment);
+            }
             if strict && (confirm_absent.is_some() || reason.is_some()) {
                 return Err(CliError::Input("--strict 不可搭配 --confirm-absent"));
             }

@@ -3105,10 +3105,22 @@ fn m5_mut9_rollup_only_balanced_ranges_without_active_freeze() {
     install_frozen_command_map(&config);
 
     // active 凍結期間 doctor compact-audit → REFUSED (退出碼 3)
-    let err = doctor_compact::execute_compact_audit(&config, 0).unwrap_err();
+    let active_output = common::cli::run(
+        &runtime,
+        &config,
+        &["doctor", "compact-audit", "--keep-rows", "0"],
+    )
+    .expect("run actual thala binary");
     assert!(
-        err.contains("REFUSED"),
-        "active 凍結期間必須 REFUSED：{err}"
+        active_output.status.code() == Some(3),
+        "active 凍結期間 doctor compact-audit 必須退出 3：stderr={} stdout={}",
+        stderr_text(&active_output),
+        stdout_text(&active_output)
+    );
+    assert!(
+        stderr_text(&active_output).contains("REFUSED"),
+        "active 凍結期間必須輸出 REFUSED：{}",
+        stderr_text(&active_output)
     );
 
     // 直接 INSERT rollup → 觸發器拒 (mutation_audit_rollups_balanced_only)
@@ -3247,7 +3259,19 @@ fn m5_mut9_rollup_only_balanced_ranges_without_active_freeze() {
     );
 
     // 6. 合格範圍執行 compact-audit
-    let output = doctor_compact::execute_compact_audit(&config, 0).expect("compact-audit 執行成功");
+    let compacted = common::cli::run(
+        &runtime,
+        &config,
+        &["doctor", "compact-audit", "--keep-rows", "0"],
+    )
+    .expect("run actual thala binary");
+    assert_eq!(
+        compacted.status.code(),
+        Some(0),
+        "supersede 後 doctor compact-audit 必須成功：stderr={}",
+        stderr_text(&compacted)
+    );
+    let output = stdout_text(&compacted);
     assert!(
         output.contains(&format!("{paired_end}")),
         "輸出應包含彙總終點 {paired_end}：{output}"

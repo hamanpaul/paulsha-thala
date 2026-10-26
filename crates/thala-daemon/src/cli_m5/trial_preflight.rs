@@ -805,12 +805,29 @@ fn quota_readiness(
                 required_tokens.div_ceil(1_000) <= u128::from(limit)
             }
             EnvelopeLimitKind::Requests(limit) => required_jobs <= u128::from(limit),
-            EnvelopeLimitKind::WeeklyQuotaBasisPoints(_) => {
-                return (
-                    Fail,
-                    "envelope WeeklyQuotaBasisPoints 無法由 token p90 換算：缺週額度 token 基準"
-                        .into(),
-                );
+            EnvelopeLimitKind::WeeklyQuotaBasisPoints(limit) => {
+                if envelope.model.is_none() {
+                    let (builders, reviewers) = route_roster(freeze.route_version);
+                    for model in builders
+                        .into_iter()
+                        .chain(reviewers)
+                        .filter(|m| m.harness == "claude")
+                    {
+                        let mut model_row = envelope.clone();
+                        model_row.model = Some(model.model);
+                        if let Err(error) =
+                            super::trial_envelope::claude_basis_rate(&freeze.envelope, &model_row)
+                        {
+                            return (Fail, error.to_string());
+                        }
+                    }
+                }
+                let rate =
+                    match super::trial_envelope::claude_basis_rate(&freeze.envelope, envelope) {
+                        Ok(rate) => rate,
+                        Err(error) => return (Fail, error.to_string()),
+                    };
+                required_tokens.div_ceil(1_000).div_ceil(u128::from(rate)) <= u128::from(limit)
             }
         };
         if !sufficient {

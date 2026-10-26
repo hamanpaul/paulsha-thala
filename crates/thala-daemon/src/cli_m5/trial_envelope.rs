@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
 use thala_domain::agent::HarnessKind;
+use thala_domain::authorization::AgentModel;
 use thala_domain::budget::{usage_units, BudgetUnitKind, UsageRecord, UsageSourceKind};
 use thala_domain::ids::JobId;
 use thala_domain::job::JobRef;
@@ -23,7 +24,7 @@ use thala_domain::release::DispatchGateReason;
 use thala_domain::snapshot::SnapshotBody;
 use thala_domain::trial::{
     envelope_condition, EnvelopeCondition, EnvelopeLimitKind, EnvelopeUsageView,
-    HarnessEnvelopeRecord, SuspensionCauseKind,
+    HarnessEnvelopeRecord, SuspensionCauseKind, TrialEnvelopeRecord,
 };
 use thala_store::connection::StoreError;
 
@@ -49,7 +50,7 @@ struct EnvelopeRowUsage {
 /// 一次包絡觀測 tick。
 ///
 /// - `account_exhausted`：帳號層級額度來源回報耗盡的 `(harness, api profile)`。
-/// - `extra_usage_kilo_tokens`：尚未歸到單一列的額外千 token，加到**每一個** KiloTokens 列（fail-closed）。
+/// - `extra_usage_kilo_tokens`：尚未歸到單一列的額外千 token，加到**每一個** token 計量列（fail-closed）。
 /// - `control_samples`：對照臂樣本。只計 `DirectSubagent`，且必須恰對到一列（harness，以及列有 model 時的 model）。
 ///   樣本沒有 profile；對到 0 列或多列 → `REFUSED`。`Unobservable` 沒有規格給的包絡預留上限 → `REFUSED`。
 ///
@@ -436,22 +437,64 @@ fn observe(
     let Some((freeze, _)) = thala_store::facts::load_active_measurement_freeze(conn)? else {
         return Ok(Vec::new());
     };
+    // 舊凍結可讀，但未校準的 Claude 週額度不可當成 0 或略過；即使還沒有 job 也須關 intake。
+    let rates = freeze
+        .envelope
+        .per_harness
+        .iter()
+        .map(|row| {
+            if matches!(row.limit, EnvelopeLimitKind::WeeklyQuotaBasisPoints(_)) {
+                claude_basis_rate(&freeze.envelope, row).map(Some)
+            } else {
+                Ok(None)
+            }
+        })
+        .collect::<Result<Vec<_>, StoreError>>();
+    let rates = match rates {
+        Ok(rates) => rates,
+        Err(error) => {
+            ensure_gates_closed(conn, "Claude 包絡缺少有效的凍結換算基準")?;
+            return Err(error);
+        }
+    };
     // 歸屬失敗不得先寫暫停或觀測列。
     validate_control_samples(&freeze.envelope.per_harness, control_samples)?;
     let usage = thala_store::facts::trial_job_usage_since_freeze(conn, &freeze.freeze_digest)?;
 
     let mut rows = Vec::with_capacity(freeze.envelope.per_harness.len());
-    for row in &freeze.envelope.per_harness {
+    for (row, rate) in freeze.envelope.per_harness.iter().zip(rates) {
         let records = usage_records_for(&usage, row)?;
         let (thala_used, limit) = usage_and_limit(row, &records, 0)?;
         let extra = match row.limit {
-            EnvelopeLimitKind::KiloTokens(_) => extra_usage_kilo_tokens,
-            EnvelopeLimitKind::Requests(_) | EnvelopeLimitKind::WeeklyQuotaBasisPoints(_) => 0,
+            EnvelopeLimitKind::KiloTokens(_) | EnvelopeLimitKind::WeeklyQuotaBasisPoints(_) => {
+                extra_usage_kilo_tokens
+            }
+            EnvelopeLimitKind::Requests(_) => 0,
         };
         let control_used = control_used_for(row, control_samples)?;
         let used = thala_used
             .saturating_add(extra)
             .saturating_add(control_used);
+        // 與 pi 相同，逐 job 先算千 token；兩臂共池合計後才按該模型的凍結基準向上取整。
+        let (used, thala_used, control_used) = match rate {
+            Some(rate) if row.model.is_none() => {
+                match claude_model_units(&freeze.envelope, row, &records, control_samples) {
+                    Ok((used, thala, control)) => {
+                        (used.saturating_add(extra.div_ceil(rate)), thala, control)
+                    }
+                    Err(error) => {
+                        ensure_gates_closed(conn, "Claude 實際用量模型缺少凍結換算基準")?;
+                        return Err(error);
+                    }
+                }
+            }
+            Some(rate) => (
+                used.div_ceil(rate),
+                thala_used.div_ceil(rate),
+                control_used.div_ceil(rate),
+            ),
+            None => (used, thala_used, control_used),
+        };
         let prev_max_bp = max_observed_bp_since_freeze(conn, row.harness, row.profile.as_deref())?;
         let used_bp = basis_points(used, limit)?.max(prev_max_bp);
         let account = account_exhausted
@@ -634,7 +677,7 @@ fn control_units(
     sample: &ControlSampleRecord,
 ) -> Result<u64, StoreError> {
     match row.limit {
-        EnvelopeLimitKind::KiloTokens(_) => {
+        EnvelopeLimitKind::KiloTokens(_) | EnvelopeLimitKind::WeeklyQuotaBasisPoints(_) => {
             // 與 `usage_units` 同一口徑（四欄 token 合計、千 token 無條件進位；不可觀測 → None）。
             let usage = UsageRecord {
                 job: JobRef {
@@ -658,9 +701,6 @@ fn control_units(
                 })
         }
         EnvelopeLimitKind::Requests(_) => Ok(sample.requests),
-        EnvelopeLimitKind::WeeklyQuotaBasisPoints(_) => Err(StoreError::InvalidData(
-            "WeeklyQuotaBasisPoints 缺 token 換算基準，無法觀測試跑自身用量".into(),
-        )),
     }
 }
 
@@ -741,28 +781,86 @@ fn usage_records_for<'a>(
         .collect())
 }
 
-/// 試跑自身用量與上限，依列的單位換算（KiloTokens：千 token；Requests：job 數）。
+/// 試跑自身用量與上限（token 計量列先回千 token；Claude 的週額度換算在兩臂合計後執行）。
 /// `extra_usage_kilo_tokens` 為 0 時即試跑臂本身，不含對照臂。
 fn usage_and_limit(
     row: &HarnessEnvelopeRecord,
     records: &[&UsageRecord],
     extra_usage_kilo_tokens: u64,
 ) -> Result<(u64, u64), StoreError> {
-    match row.limit {
-        EnvelopeLimitKind::KiloTokens(limit) => {
-            let used = records
-                .iter()
-                .filter_map(|record| usage_units(BudgetUnitKind::KiloTokens, record))
-                .map(|units| units.0)
-                .fold(extra_usage_kilo_tokens, u64::saturating_add);
-            Ok((used, limit))
-        }
-        EnvelopeLimitKind::Requests(limit) => Ok((records.len() as u64, limit)),
-        // 週額度 basis points 沒有 token→占比的換算基準（preflight 同樣 FAIL）；不猜測，fail-closed。
-        EnvelopeLimitKind::WeeklyQuotaBasisPoints(_) => Err(StoreError::InvalidData(
-            "WeeklyQuotaBasisPoints 缺 token 換算基準，無法觀測試跑自身用量".into(),
-        )),
+    let limit = match row.limit {
+        EnvelopeLimitKind::KiloTokens(limit) | EnvelopeLimitKind::Requests(limit) => limit,
+        EnvelopeLimitKind::WeeklyQuotaBasisPoints(limit) => u64::from(limit),
+    };
+    let used = match row.limit {
+        EnvelopeLimitKind::KiloTokens(_) | EnvelopeLimitKind::WeeklyQuotaBasisPoints(_) => records
+            .iter()
+            .filter_map(|record| usage_units(BudgetUnitKind::KiloTokens, record))
+            .map(|units| units.0)
+            .fold(extra_usage_kilo_tokens, u64::saturating_add),
+        EnvelopeLimitKind::Requests(_) => records.len() as u64,
+    };
+    Ok((used, limit))
+}
+
+/// 指定模型時精確查表；共用包絡以最保守的非零基準做可行性估計。
+/// 執行期的共用包絡仍須按每個實際模型分別換算，不能借用其他模型的基準。
+pub(super) fn claude_basis_rate(
+    envelope: &TrialEnvelopeRecord,
+    row: &HarnessEnvelopeRecord,
+) -> Result<u64, StoreError> {
+    let missing = || {
+        StoreError::InvalidData(
+        "envelope WeeklyQuotaBasisPoints 缺少該 Claude 模型的非零 claude_kilo_tokens_per_basis_point 凍結基準".into()
+    )
+    };
+    if row.harness != HarnessKind::Claude {
+        return Err(missing());
     }
+    let mut minimum = None;
+    for (model, rate) in &envelope.claude_kilo_tokens_per_basis_point {
+        if model.harness != "claude" || row.model.as_ref().is_some_and(|name| name != &model.model)
+        {
+            continue;
+        }
+        if *rate == 0 {
+            return Err(missing());
+        }
+        minimum = Some(minimum.map_or(*rate, |previous: u64| previous.min(*rate)));
+    }
+    minimum.ok_or_else(missing)
+}
+
+/// 未指定 model 的 Claude 共用包絡：兩臂的千 token 先按模型合計，再各自向上換算週額度。
+fn claude_model_units(
+    envelope: &TrialEnvelopeRecord,
+    row: &HarnessEnvelopeRecord,
+    records: &[&UsageRecord],
+    samples: &[ControlSampleRecord],
+) -> Result<(u64, u64, u64), StoreError> {
+    let mut pools: std::collections::BTreeMap<AgentModel, (u64, u64)> = Default::default();
+    for record in records {
+        let pool = pools.entry(record.agent_model.clone()).or_default();
+        if let Some(units) = usage_units(BudgetUnitKind::KiloTokens, record) {
+            pool.0 = pool.0.saturating_add(units.0);
+        }
+    }
+    for sample in samples {
+        if sample.arm == ArmKind::DirectSubagent && row_matches_sample(row, sample)? {
+            let pool = pools.entry(sample.agent_model.clone()).or_default();
+            pool.1 = pool.1.saturating_add(control_units(row, sample)?);
+        }
+    }
+    let (mut total, mut thala, mut control) = (0_u64, 0_u64, 0_u64);
+    for (model, (trial_tokens, control_tokens)) in pools {
+        let mut model_row = row.clone();
+        model_row.model = Some(model.model);
+        let rate = claude_basis_rate(envelope, &model_row)?;
+        total = total.saturating_add(trial_tokens.saturating_add(control_tokens).div_ceil(rate));
+        thala = thala.saturating_add(trial_tokens.div_ceil(rate));
+        control = control.saturating_add(control_tokens.div_ceil(rate));
+    }
+    Ok((total, thala, control))
 }
 
 /// 用量占比（basis points＝用量 ÷ 上限 × 10000，飽和至 `u32::MAX`）；上限為 0 → 不合法凍結。

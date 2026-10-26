@@ -508,6 +508,7 @@ fn freeze_fields(rc_build: BuildId, base: &str) -> MeasurementFreezeRecord {
         tier_set_digest: Digest::of(&trial_tier_entries()),
         command_map: Vec::new(),
         envelope: TrialEnvelopeRecord {
+            claude_kilo_tokens_per_basis_point: Default::default(),
             per_harness: vec![HarnessEnvelopeRecord {
                 harness: HarnessKind::Pi,
                 model: Some("gemini-4-argon".into()),
@@ -1020,6 +1021,7 @@ fn lane_freeze(
         tier_set_digest: thala_domain::digest::Digest([3; 32]),
         command_map: Vec::new(),
         envelope: TrialEnvelopeRecord {
+            claude_kilo_tokens_per_basis_point: Default::default(),
             per_harness: vec![HarnessEnvelopeRecord {
                 harness: thala_domain::agent::HarnessKind::Pi,
                 model: Some("gemini-4-argon".into()),
@@ -4112,4 +4114,237 @@ fn m5_wp4_readonly_views_do_not_write() {
         before_witness, after_witness,
         "唯讀命令不得修改 state_witness 稽核列"
     );
+}
+
+// 再審 #7：Claude 週額度以 T0 校準的每模型千 token／basis point 換算；未校準不得開跑。
+fn claude_weekly_freeze(
+    mut freeze: MeasurementFreezeRecord,
+    limit: u16,
+    rate: Option<u64>,
+) -> MeasurementFreezeRecord {
+    freeze.envelope.per_harness = vec![HarnessEnvelopeRecord {
+        harness: HarnessKind::Claude,
+        model: Some("claude-haiku-5-5".into()),
+        profile: None,
+        limit: EnvelopeLimitKind::WeeklyQuotaBasisPoints(limit),
+    }];
+    if let Some(rate) = rate {
+        // 經實際凍結 JSON 邊界讀回，不能只在記憶體中設值而避開可持久化契約。
+        let mut wire = serde_json::to_value(&freeze).unwrap();
+        wire["envelope"]["claude_kilo_tokens_per_basis_point"] = json!([
+            [{"harness": "claude", "model": "claude-haiku-5-5"}, rate],
+            [{"harness": "claude", "model": "reviewer-model"}, 1]
+        ]);
+        freeze = serde_json::from_value(wire).expect("授權的每模型凍結換算欄位應可讀回");
+    }
+    freeze.freeze_digest = freeze_digest(&freeze);
+    freeze
+}
+
+#[test]
+fn m5_pre3_claude_weekly_quota_uses_frozen_model_rate_and_rounds_up() {
+    // 312,000 tokens = 312 kilo tokens；每 basis point 5 kilo tokens → 63 bp。
+    for (limit, want) in [(62, "fail"), (63, "pass")] {
+        let site = Site::new(true);
+        let mut bundle = FreezeBundle::valid(&site);
+        bundle.freeze = claude_weekly_freeze(bundle.freeze, limit, Some(5));
+        let (installed, rows) = attempt(&site, &bundle);
+        assert_installed(&installed, rows, "Claude weekly freeze");
+        record_egress_sample(&site, unix_ms());
+        let view = preflight_view(&site, &preflight_host(&site));
+        assert_eq!(preflight_check(&view, "quota_snapshot").0, want, "{view}");
+    }
+}
+
+#[test]
+fn m5_pre3_claude_weekly_quota_missing_or_zero_model_rate_fails() {
+    for rate in [None, Some(0)] {
+        let site = Site::new(true);
+        let freeze = claude_weekly_freeze(FreezeBundle::valid(&site).freeze, 6_000, rate);
+        install_freeze_direct(&site, &freeze);
+        let view = preflight_view(&site, &preflight_host(&site));
+        let (outcome, detail) = preflight_check(&view, "quota_snapshot");
+        assert_eq!(outcome, "fail", "{view}");
+        assert!(detail.contains("envelope"), "{detail}");
+    }
+}
+
+#[test]
+fn m5_env7_claude_weekly_usage_uses_job_tokens_and_account_only_hard_stops() {
+    let template = open_in_memory().unwrap();
+    let repo = ClaimFactsBuilder::new("cov-root")
+        .build()
+        .claim
+        .repo
+        .to_string();
+    let freeze = claude_weekly_freeze(lane_freeze(&template, &repo), 4, Some(4));
+    let conn = open_in_memory().unwrap();
+    thala_store::write::install_measurement_freeze(&conn, &freeze, 500).unwrap();
+    let workflow: Workflow = serde_json::from_str(include_str!(
+        "../../thala-domain/tests/fixtures/workflow/multi_producer_integrate.json"
+    ))
+    .unwrap();
+    let lane = thala_store::write::open_measurement_lane(
+        &conn,
+        LaneKind::Coverage,
+        "Claude envelope",
+        None,
+        "so-1",
+        1_000,
+    )
+    .unwrap();
+    let claim = submit_coverage(&conn, &freeze, &workflow, &lane.lane_id, 1).unwrap();
+    trial_job(
+        &conn,
+        &claim,
+        "claude-a",
+        ("claude", "claude-haiku-5-5", None),
+        1_001,
+        "terminal",
+    );
+    trial_job(
+        &conn,
+        &claim,
+        "claude-b",
+        ("claude", "claude-haiku-5-5", None),
+        2_001,
+        "terminal",
+    );
+    // 不同模型及 harness 的 token 不得併入本列。
+    trial_job(
+        &conn,
+        &claim,
+        "other-model",
+        ("claude", "reviewer-model", None),
+        1_000_000,
+        "terminal",
+    );
+    trial_job(
+        &conn,
+        &claim,
+        "other-harness",
+        ("pi", "claude-haiku-5-5", None),
+        1_000_000,
+        "terminal",
+    );
+    // 與 pi 相同：逐 job 千 token 向上取整後合計 = 2 + 3 = 5；ceil(5 / 4) = 2 週額度 bp。
+    // 包絡為 4 週額度 bp，所以試跑占包絡 50%（view 以 10,000 表示 100%）。
+    let views = envelope_observe_tick(&conn, 20_000, &[], 0, &[]).expect("Claude observation");
+    assert_eq!(views[0].trial_used_basis_points, 5_000);
+    assert_eq!(views[0].condition, EnvelopeCondition::Within);
+    assert!(!intake_closed(&conn));
+    let views =
+        envelope_observe_tick(&conn, 20_400, &[(HarnessKind::Claude, None)], 0, &[]).unwrap();
+    assert_eq!(views[0].trial_used_basis_points, 5_000);
+    assert!(views[0].account_exhausted);
+    assert_eq!(views[0].condition, EnvelopeCondition::Suspended);
+    assert!(intake_closed(&conn));
+    let spans = thala_store::facts::load_suspension_spans(&conn, &freeze.freeze_digest).unwrap();
+    assert_eq!(spans[0].1, SuspensionCauseKind::ExternalExhaustion);
+}
+
+#[test]
+fn m5_env4_claude_weekly_control_tokens_share_pool_before_rounding() {
+    let site = Site::new(true);
+    let freeze = claude_weekly_freeze(FreezeBundle::valid(&site).freeze, 4, Some(4));
+    install_freeze_direct(&site, &freeze);
+    let conn = site_connection(&site);
+    let mut control = control_sample(ArmKind::DirectSubagent, 8_001);
+    control.agent_model = AgentModel {
+        harness: "claude".into(),
+        model: "claude-haiku-5-5".into(),
+    };
+    // ceil(8,001 / 1000) = 9 kilo tokens；ceil(9 / 4) = 3 bp → 包絡 75%。
+    let views = envelope_observe_tick(&conn, 20_000, &[], 0, &[control.clone()]).unwrap();
+    assert_eq!(views[0].trial_used_basis_points, 7_500);
+    assert!(!intake_closed(&conn));
+    // 合計後進位：ceil((9 + 3) / 4) = 3；不得各臂先進位而誤算成 3 + 1 = 4。
+    let views = envelope_observe_tick(&conn, 20_200, &[], 3, &[control.clone()]).unwrap();
+    assert_eq!(views[0].trial_used_basis_points, 7_500);
+    assert!(!intake_closed(&conn));
+    // 額外試跑用量 4 kilo tokens 與對照臂共池：ceil((9 + 4) / 4) = 4 bp → 暫停。
+    let views = envelope_observe_tick(&conn, 20_400, &[], 4, &[control]).unwrap();
+    assert_eq!(views[0].trial_used_basis_points, 10_000);
+    assert_eq!(views[0].condition, EnvelopeCondition::Suspended);
+    assert!(intake_closed(&conn));
+    let spans = thala_store::facts::load_suspension_spans(&conn, &freeze.freeze_digest).unwrap();
+    assert_eq!(spans[0].1, SuspensionCauseKind::EnvelopeTrialUsage);
+}
+
+#[test]
+fn m5_env7_claude_weekly_missing_or_zero_model_rate_closes_intake() {
+    for rate in [None, Some(0)] {
+        let site = Site::new(true);
+        let freeze = claude_weekly_freeze(FreezeBundle::valid(&site).freeze, 6_000, rate);
+        install_freeze_direct(&site, &freeze);
+        let conn = site_connection(&site);
+        assert!(!intake_closed(&conn));
+        assert!(envelope_observe_tick(&conn, 20_000, &[], 0, &[]).is_err());
+        assert!(intake_closed(&conn), "缺少有效換算基準必須關閉 intake");
+        let gates = thala_store::facts::load_dispatch_gates(&conn).unwrap();
+        assert!(!thala_domain::release::launch_allowed(&gates));
+        assert!(
+            thala_store::facts::load_envelope_observations(&conn)
+                .unwrap()
+                .is_empty(),
+            "無基準不得寫出 0 用量觀測"
+        );
+    }
+}
+
+#[test]
+fn m5_env4_claude_weekly_unspecified_model_pools_each_model_with_its_own_rate() {
+    let site = Site::new(true);
+    let mut freeze = claude_weekly_freeze(FreezeBundle::valid(&site).freeze, 4, Some(4));
+    freeze.envelope.per_harness[0].model = None;
+    freeze.freeze_digest = freeze_digest(&freeze);
+    install_freeze_direct(&site, &freeze);
+    let conn = site_connection(&site);
+    let mut haiku = control_sample(ArmKind::DirectSubagent, 4_001);
+    haiku.agent_model = AgentModel {
+        harness: "claude".into(),
+        model: "claude-haiku-5-5".into(),
+    };
+    let mut reviewer = haiku.clone();
+    reviewer.agent_model.model = "reviewer-model".into();
+    reviewer.input_tokens = 1_000;
+    // Haiku ceil(5 / 4) + reviewer ceil(1 / 1) = 3 週額度 bp，共用 4 bp 包絡。
+    let views = envelope_observe_tick(&conn, 20_000, &[], 0, &[haiku, reviewer.clone()]).unwrap();
+    assert_eq!(views[0].trial_used_basis_points, 7_500);
+    assert!(!intake_closed(&conn));
+    reviewer.agent_model.model = "uncalibrated-model".into();
+    assert!(envelope_observe_tick(&conn, 20_400, &[], 0, &[reviewer]).is_err());
+    assert!(intake_closed(&conn), "實際用量模型缺校準時必須關 intake");
+}
+
+#[test]
+fn m5_pre3_claude_weekly_unspecified_model_uses_conservative_frozen_rate() {
+    for (limit, want) in [(311, "fail"), (312, "pass")] {
+        let site = Site::new(true);
+        let mut freeze = claude_weekly_freeze(FreezeBundle::valid(&site).freeze, limit, Some(4));
+        freeze.envelope.per_harness[0].model = None;
+        freeze.freeze_digest = freeze_digest(&freeze);
+        install_freeze_direct(&site, &freeze);
+        let view = preflight_view(&site, &preflight_host(&site));
+        // 312 kilo tokens 按最保守的 reviewer 每 bp 1 kilo token 估計。
+        assert_eq!(preflight_check(&view, "quota_snapshot").0, want, "{view}");
+    }
+}
+
+#[test]
+fn m5_pre3_claude_weekly_unspecified_model_rejects_missing_route_model_rate() {
+    let site = Site::new(true);
+    let mut freeze = claude_weekly_freeze(FreezeBundle::valid(&site).freeze, 6_000, Some(4));
+    freeze.envelope.per_harness[0].model = None;
+    freeze
+        .envelope
+        .claude_kilo_tokens_per_basis_point
+        .remove(&AgentModel {
+            harness: "claude".into(),
+            model: "claude-haiku-5-5".into(),
+        });
+    freeze.freeze_digest = freeze_digest(&freeze);
+    install_freeze_direct(&site, &freeze);
+    let view = preflight_view(&site, &preflight_host(&site));
+    assert_eq!(preflight_check(&view, "quota_snapshot").0, "fail", "{view}");
 }

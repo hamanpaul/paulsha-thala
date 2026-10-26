@@ -2368,6 +2368,9 @@ fn scan_protocol_stdout(
         facts.output_nonempty |= !line.is_empty();
         if let Ok(event) = serde_json::from_slice::<serde_json::Value>(&line) {
             record_protocol_event(&mut facts, harness, identity_pointer, &event, markers, now);
+        } else if harness == HarnessKind::Copilot {
+            // 非 JSON 的 stdout 是診斷文字（fake 的 `429 rate limit`）。回答在 JSON 事件裡，不在這裡掃。
+            record_copilot_plain_diagnostic(&mut facts, &line, markers);
         }
         line.clear();
     }
@@ -2828,8 +2831,9 @@ fn structured_error_texts(harness: HarnessKind, event: &serde_json::Value) -> Ve
             .filter_map(json_value_as_error_text)
             .collect()
         }
-        // SP3 現況：copilot 尚未確認 structured error 事件形狀，維持空列表。
-        HarnessKind::Agy | HarnessKind::Copilot => Vec::new(),
+        HarnessKind::Agy => Vec::new(),
+        // 只取錯誤／警告事件的訊息。回答內文與 task summary 提到 429 不是限流。
+        HarnessKind::Copilot => copilot_diagnostic_error_texts(event),
         HarnessKind::Pi => pi_assistant_message_end(event)
             .filter(|message| {
                 message
@@ -2842,6 +2846,49 @@ fn structured_error_texts(harness: HarnessKind, event: &serde_json::Value) -> Ve
             .into_iter()
             .collect(),
     }
+}
+
+fn record_copilot_plain_diagnostic(
+    facts: &mut ProtocolFacts,
+    line: &[u8],
+    markers: &[(String, FailureMarker)],
+) {
+    let diagnostic = String::from_utf8_lossy(line).to_ascii_lowercase();
+    if diagnostic.trim().is_empty() {
+        return;
+    }
+    for (needle, marker) in markers {
+        if diagnostic_marker_matches(&diagnostic, needle) {
+            facts.failure_markers.insert(*marker);
+        }
+    }
+}
+
+fn copilot_diagnostic_event(kind: &str) -> bool {
+    kind == "error" || kind.ends_with(".error") || kind.ends_with(".warning")
+}
+
+fn copilot_diagnostic_error_texts(event: &serde_json::Value) -> Vec<String> {
+    let Some(kind) = event.get("type").and_then(serde_json::Value::as_str) else {
+        return Vec::new();
+    };
+    if !copilot_diagnostic_event(kind) {
+        return Vec::new();
+    }
+    [
+        event.get("message"),
+        event.get("error"),
+        event.pointer("/error/message"),
+        event.pointer("/data/message"),
+        event.pointer("/data/error"),
+        event.pointer("/data/error/message"),
+        event.pointer("/data/errorMessage"),
+        event.get("errorMessage"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(json_value_as_error_text)
+    .collect()
 }
 
 fn json_value_as_error_text(value: &serde_json::Value) -> Option<String> {

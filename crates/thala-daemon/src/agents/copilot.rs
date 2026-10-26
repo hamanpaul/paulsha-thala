@@ -734,6 +734,148 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn s17_1_copilot_stdout_429_hang_is_rate_limited() {
+        let table = shipped_table();
+        let temp = tempfile::tempdir().unwrap();
+        let stub_script = temp.path().join("stub_copilot_stdout_429.sh");
+        // fake 與實機會把 `429 rate limit` 寫到 stdout，然後不退出。既有 F-COP4 只寫 stderr。
+        let script_content = "#!/bin/sh\necho \"429 rate limit\"\nexec sleep 30\n";
+        fs::write(&stub_script, script_content).unwrap();
+        fs::set_permissions(&stub_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let started = std::time::Instant::now();
+        let outcome = ().run(stub_script.to_str().unwrap(), &[], &BTreeMap::new(), 1);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "stdout 429 must still be cut off by the job timeout"
+        );
+        assert_ne!(
+            outcome.exit_code,
+            Some(0),
+            "timed-out job must not report successful exit code 0"
+        );
+        assert!(
+            String::from_utf8_lossy(&outcome.stdout).contains("429 rate limit"),
+            "the hang fixture must emit the 429 diagnostic on stdout"
+        );
+
+        let stdout_path = temp.path().join("stdout.log");
+        let stderr_path = temp.path().join("stderr.log");
+        let payload_path = temp.path().join("payload.json");
+        fs::write(&stdout_path, &outcome.stdout).unwrap();
+        fs::write(&stderr_path, &outcome.stderr).unwrap();
+        let facts = adapter_for(HarnessKind::Copilot, false, &table)
+            .unwrap()
+            .collect(
+                stdout_path.to_str().unwrap(),
+                stderr_path.to_str().unwrap(),
+                payload_path.to_str().unwrap(),
+            );
+        assert!(
+            facts.failure_markers.contains(&FailureMarker::RateLimited),
+            "stdout 429 followed by a hang must be RateLimited, not only a timeout"
+        );
+    }
+
+    #[test]
+    fn s17_1_copilot_error_event_429_is_rate_limited_answer_text_is_not() {
+        let temp = tempfile::tempdir().unwrap();
+        let stdout_path = temp.path().join("stdout.log");
+        let stderr_path = temp.path().join("stderr.log");
+        let payload_path = temp.path().join("payload.json");
+        fs::write(&stderr_path, "").unwrap();
+
+        let error_event = serde_json::json!({
+            "type": "session.error",
+            "data": {"message": "HTTP 429: rate limit exceeded"}
+        });
+        fs::write(&stdout_path, format!("{error_event}\n")).unwrap();
+        let throttled = adapter_for(HarnessKind::Copilot, false, &shipped_table())
+            .unwrap()
+            .collect(
+                stdout_path.to_str().unwrap(),
+                stderr_path.to_str().unwrap(),
+                payload_path.to_str().unwrap(),
+            );
+        assert!(
+            throttled
+                .failure_markers
+                .contains(&FailureMarker::RateLimited),
+            "a Copilot error event that reports 429 must be RateLimited"
+        );
+
+        let benign_error = serde_json::json!({
+            "type": "session.error",
+            "data": {"message": "disk full"}
+        });
+        fs::write(&stdout_path, format!("{benign_error}\n")).unwrap();
+        let benign = adapter_for(HarnessKind::Copilot, false, &shipped_table())
+            .unwrap()
+            .collect(
+                stdout_path.to_str().unwrap(),
+                stderr_path.to_str().unwrap(),
+                payload_path.to_str().unwrap(),
+            );
+        assert!(
+            !benign.failure_markers.contains(&FailureMarker::RateLimited),
+            "an error event that does not mention a rate limit must stay unmarked"
+        );
+
+        let mut table = shipped_table();
+        table.identity_pointer = Some(COPILOT_IDENTITY_POINTER.into());
+        let start_event = serde_json::json!({
+            "type": "session.start",
+            "data": {"model": "mai-code-1.1-flash", "selectedModel": "mai-code-1.1-flash"}
+        });
+        let answer = serde_json::json!({
+            "type": "assistant.message",
+            "data": {
+                "content": "The client got HTTP 429 from a rate limit and should retry later.",
+                "model": "mai-code-1.1-flash"
+            }
+        });
+        let summary = serde_json::json!({
+            "type": "session.task_complete",
+            "data": {"summary": "mentioned 429 rate limit in the summary only"}
+        });
+        fs::write(
+            &stdout_path,
+            format!("{start_event}\n{answer}\n{summary}\n"),
+        )
+        .unwrap();
+        fs::write(
+            temp.path().join("launch.json"),
+            serde_json::json!({
+                "agent_model": {"harness": "copilot", "model": "mai-code-1.1-flash"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let answered = adapter_for(HarnessKind::Copilot, false, &table)
+            .unwrap()
+            .collect(
+                stdout_path.to_str().unwrap(),
+                stderr_path.to_str().unwrap(),
+                payload_path.to_str().unwrap(),
+            );
+        assert_eq!(
+            answered.observed_agent_model,
+            Some(AgentModel {
+                harness: "copilot".into(),
+                model: "mai-code-1.1-flash".into(),
+            }),
+            "a normal answer must still be observable"
+        );
+        assert!(
+            !answered
+                .failure_markers
+                .contains(&FailureMarker::RateLimited),
+            "429 inside an answer or a task summary must not be classified as rate limited"
+        );
+    }
+
+    #[test]
     fn test_copilot_model_parsing_and_matching() {
         let temp = tempfile::tempdir().unwrap();
         let stdout_path = temp.path().join("stdout.log");

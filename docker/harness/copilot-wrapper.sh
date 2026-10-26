@@ -1,0 +1,38 @@
+#!/bin/sh
+# 憑證只從 job HOME 讀取，以環境變數交付，不寫入 argv 或 log。
+set -eu
+
+config_invalid() {
+  printf 'thala copilot wrapper: config invalid: %s\n' "$1" >&2
+  exit 78
+}
+
+deliver_prompt() {
+  # SP3 只證實 argv prompt；本輪保持停派，待編排者確認傳遞方式。
+  config_invalid "prompt delivery not verified"
+}
+
+home="${HOME:-/nonexistent}"
+token_file="$home/copilot/token"
+if [ ! -f "$token_file" ] || [ -L "$token_file" ]; then
+  config_invalid "copilot/token is not a regular file"
+fi
+if ! COPILOT_GITHUB_TOKEN="$(tr -d '\r\n' < "$token_file")"; then
+  config_invalid "cannot read copilot/token"
+fi
+if [ -z "$COPILOT_GITHUB_TOKEN" ]; then
+  config_invalid "copilot/token is empty"
+fi
+export COPILOT_GITHUB_TOKEN
+
+COPILOT_HOME="$home/.copilot"
+COPILOT_AUTO_UPDATE=false
+umask 077
+# 每次建立空目錄，避免沿用 gh 的設定或登入狀態。
+GH_CONFIG_DIR="$(mktemp -d "$home/.gh-empty.XXXXXX")"
+export COPILOT_HOME COPILOT_AUTO_UPDATE GH_CONFIG_DIR
+
+# 真入口與映像鎖版由編排者在容器內確認。
+copilot_bin=/opt/harness/node_modules/.bin/copilot
+deliver_prompt
+exec "$copilot_bin" "$@"

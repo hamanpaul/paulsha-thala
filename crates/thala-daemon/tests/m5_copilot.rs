@@ -521,3 +521,193 @@ fn now_unix() -> u64 {
         .expect("system time follows Unix epoch")
         .as_secs()
 }
+
+#[test]
+#[cfg(unix)]
+fn s11_12_copilot_wrapper_rejects_missing_empty_and_nonregular_tokens() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let root = tempfile::tempdir().expect("temporary job HOME");
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../docker/harness/copilot-wrapper.sh");
+    let recorder = root.path().join("record-copilot");
+    fs::write(&recorder, "#!/bin/sh\ntouch \"$HOME/copilot-started\"\n")
+        .expect("write recording executable");
+    fs::set_permissions(&recorder, fs::Permissions::from_mode(0o700)).unwrap();
+    let rewritten = Command::new("sed")
+        .arg(format!(
+            "s|/opt/harness/node_modules/.bin/copilot|{}|g",
+            recorder.display()
+        ))
+        .arg(source)
+        .output()
+        .expect("replace real Copilot path with recorder");
+    assert!(rewritten.status.success(), "Copilot wrapper must exist");
+    let wrapper = root.path().join("copilot-wrapper.sh");
+    fs::write(&wrapper, rewritten.stdout).unwrap();
+    fs::create_dir(root.path().join("copilot")).unwrap();
+    let token = root.path().join("copilot/token");
+    let symlink_target = root.path().join("fixture-token");
+    let secret = "github_pat_synthetic_wrapper_test";
+    fs::write(&symlink_target, secret).unwrap();
+
+    for case in ["missing", "empty", "newlines", "symlink", "directory"] {
+        match case {
+            "missing" => {}
+            "empty" => fs::write(&token, "").unwrap(),
+            "newlines" => fs::write(&token, "\r\n").unwrap(),
+            "symlink" => symlink(&symlink_target, &token).unwrap(),
+            "directory" => fs::create_dir(&token).unwrap(),
+            _ => unreachable!(),
+        }
+        let output = Command::new("sh")
+            .arg(&wrapper)
+            .env_clear()
+            .env("HOME", root.path())
+            .env("PATH", "/usr/bin:/bin")
+            .env("COPILOT_GITHUB_TOKEN", secret)
+            .output()
+            .expect("run wrapper with invalid token file");
+        assert_eq!(output.status.code(), Some(78), "case: {case}");
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.starts_with("thala copilot wrapper: config invalid: "));
+        assert!(
+            stderr.contains("copilot/token"),
+            "token rejection for {case}"
+        );
+        assert!(!stderr.contains(secret), "credential leaked for {case}");
+        assert!(!root.path().join("copilot-started").exists());
+        if case == "directory" {
+            fs::remove_dir(&token).unwrap();
+        } else if case != "missing" {
+            fs::remove_file(&token).unwrap();
+        }
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn s11_12_copilot_wrapper_refuses_unverified_prompt_without_leaking_token() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().expect("temporary job HOME");
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../docker/harness/copilot-wrapper.sh");
+    let recorder = root.path().join("record-copilot");
+    fs::write(&recorder, "#!/bin/sh\ntouch \"$HOME/copilot-started\"\n")
+        .expect("write recording executable");
+    fs::set_permissions(&recorder, fs::Permissions::from_mode(0o700)).unwrap();
+    let rewritten = Command::new("sed")
+        .arg(format!(
+            "s|/opt/harness/node_modules/.bin/copilot|{}|g",
+            recorder.display()
+        ))
+        .arg(source)
+        .output()
+        .expect("replace real Copilot path with recorder");
+    assert!(rewritten.status.success(), "Copilot wrapper must exist");
+    let wrapper = root.path().join("copilot-wrapper.sh");
+    fs::write(&wrapper, rewritten.stdout).unwrap();
+    fs::create_dir(root.path().join("copilot")).unwrap();
+    let token = root.path().join("copilot/token");
+    let secret = "github_pat_synthetic_wrapper_test";
+    fs::write(&token, format!("{secret}\r\n")).unwrap();
+    fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // Source the wrapper with an EXIT trap to inspect its environment even though
+    // deliver_prompt refuses before exec. The trap writes only inside this HOME.
+    let output = Command::new("sh")
+        .args([
+            "-c",
+            "trap 'printf \"%s\\n\" \"${COPILOT_GITHUB_TOKEN-}\" \"${COPILOT_HOME-}\" \"${COPILOT_AUTO_UPDATE-}\" \"${GH_CONFIG_DIR-}\" > \"$HOME/wrapper-env\"' 0; . \"$1\"",
+            "sh",
+        ])
+        .arg(&wrapper)
+        .env_clear()
+        .env("HOME", root.path())
+        .env("PATH", "/usr/bin:/bin")
+        .env("COPILOT_HOME", root.path().join("inherited-copilot"))
+        .env("COPILOT_AUTO_UPDATE", "true")
+        .env("GH_CONFIG_DIR", root.path().join("inherited-gh"))
+        .stdin(Stdio::piped())
+        .output()
+        .expect("run wrapper with a disposable credential");
+    assert_eq!(output.status.code(), Some(78));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "thala copilot wrapper: config invalid: prompt delivery not verified\n"
+    );
+    assert!(!String::from_utf8_lossy(&output.stderr).contains(secret));
+    assert!(!root.path().join("copilot-started").exists());
+
+    let environment = fs::read_to_string(root.path().join("wrapper-env")).unwrap();
+    let environment: Vec<_> = environment.lines().collect();
+    assert_eq!(environment.len(), 4);
+    assert!(environment[0] == secret, "token must come from job HOME");
+    assert_eq!(
+        std::path::Path::new(environment[1]),
+        root.path().join(".copilot")
+    );
+    assert_eq!(environment[2], "false");
+    let gh_config = std::path::Path::new(environment[3]);
+    assert!(gh_config.starts_with(root.path()));
+    assert!(gh_config.is_dir());
+    assert_eq!(fs::read_dir(gh_config).unwrap().count(), 0);
+}
+
+#[test]
+#[cfg(unix)]
+fn s11_12_copilot_wrapper_has_valid_shell_syntax() {
+    let root = tempfile::tempdir().expect("temporary job HOME");
+    let output = Command::new("sh")
+        .arg("-n")
+        .arg(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../docker/harness/copilot-wrapper.sh"),
+        )
+        .env_clear()
+        .env("HOME", root.path())
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .expect("check Copilot wrapper syntax");
+    assert!(output.status.success(), "Copilot wrapper must parse");
+}
+
+#[test]
+fn s11_12_copilot_image_dependency_is_pinned_to_sp3_version() {
+    let package =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docker/harness/package.json");
+    let package: serde_json::Value = serde_json::from_slice(&fs::read(package).unwrap()).unwrap();
+    assert_eq!(package["dependencies"]["@github/copilot"], "1.0.59");
+}
+
+#[test]
+#[cfg(unix)]
+fn s11_12_copilot_image_default_includes_disabled_shipped_table() {
+    let root = tempfile::tempdir().expect("temporary output and HOME");
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let destination = root.path().join("daemon.json");
+    let output = Command::new("python3")
+        .arg(repo.join("docker/generate-default-config.py"))
+        .arg(repo.join("crates/thala-daemon/harness"))
+        .arg(&destination)
+        .env_clear()
+        .env("HOME", root.path())
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .expect("generate image default configuration");
+    assert!(output.status.success());
+    let config: serde_json::Value =
+        serde_json::from_slice(&fs::read(destination).unwrap()).unwrap();
+    let copilot = config["harness_tables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|table| table["harness"] == "copilot")
+        .expect("image default must include shipped Copilot table");
+    assert_eq!(copilot["dispatch_enabled"], false);
+    assert_eq!(copilot["models"], json!(["gpt-5.4"]));
+    assert_eq!(copilot["credential_files"], json!(["copilot/token"]));
+}

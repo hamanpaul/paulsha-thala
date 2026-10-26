@@ -50,7 +50,7 @@ def main() -> int:
     }
     harness_tables = [
         container_harness_table(json.loads((harness_dir / f"{name}.json").read_text(encoding="utf-8")))
-        for name in ("codex", "claude", "agy", "pi")
+        for name in ("codex", "claude", "agy", "pi", "copilot")
     ]
     config = {
         "paths": {

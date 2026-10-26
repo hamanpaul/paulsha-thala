@@ -56,6 +56,104 @@ mod unix {
         }
     }
 
+    /// F-PAR8：直接執行 CLI，移除文字呈現或漏傳 runtime 並行度時必須變紅。
+    #[test]
+    fn s12a_status_shows_concurrency_per_repo() {
+        use thala_domain::agent::HarnessKind;
+        use thala_domain::ids::RepoId;
+        use thala_domain::job::{JobIsolation, RuntimeEnvelope};
+        use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
+        use thala_testkit::builders::ClaimFactsBuilder;
+
+        let (runtime, config, connection, first) = common::launch_recovery::ready_launch_fixture();
+        let facts = thala_store::facts::load_claim_facts(&connection, &first.claim).unwrap();
+        let repo = facts.claim.repo.as_ref().to_owned();
+        let discovery = facts
+            .snapshots
+            .get(&SnapshotKind::AgentCapability)
+            .and_then(|snapshot| match &snapshot.body {
+                SnapshotBody::AgentCapability { discovered, .. } => discovered
+                    .iter()
+                    .find(|record| record.harness == HarnessKind::Codex)
+                    .cloned(),
+                _ => None,
+            })
+            .unwrap();
+        let head = facts.merge_queue.current_tip.clone();
+        let mut jobs = vec![first.r#ref];
+        for name in ["par8-b", "par8-c", "par8-other"] {
+            let mut other = ClaimFactsBuilder::new(name).build();
+            if name == "par8-other" {
+                other.claim.repo = RepoId::from("repo-par8-other");
+            }
+            let snapshot = other
+                .snapshots
+                .get_mut(&SnapshotKind::GitTargetTip)
+                .unwrap();
+            let SnapshotBody::GitTargetTip(tip) = &mut snapshot.body else {
+                panic!("fixture 必須有 target tip");
+            };
+            tip.repo = other.claim.repo.clone();
+            let job = common::wp7::install_ready_builder_claim(
+                &connection,
+                &mut other,
+                &format!("job-{name}"),
+                &format!("reservation-{name}"),
+                &format!("budget-{name}"),
+                head.clone(),
+                discovery.clone(),
+                8,
+                None,
+            )
+            .unwrap();
+            jobs.push(job.r#ref);
+        }
+        // 僅建立隔離 store 的 launched 狀態，驗證 CLI 投影；不宣稱真 harness 並行驗收。
+        for (index, job) in jobs.iter().enumerate() {
+            assert!(
+                thala_store::write::begin_launch(&connection, job, JobIsolation::SameUidOptIn,)
+                    .unwrap()
+            );
+            thala_store::write::launch_job(
+                &connection,
+                job,
+                &RuntimeEnvelope {
+                    runtime_instance_id: "ri-par8-status".into(),
+                    pid: 301 + index as u64,
+                    process_start_time: 302,
+                    process_group_id: 303 + index as u64,
+                    nonce: format!("nonce-{}", job.job),
+                },
+                now_unix(),
+            )
+            .unwrap();
+        }
+
+        let output =
+            common::cli::run(&runtime, &config, &["status", "--runtime", "--json"]).unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        for (repo, claims, jobs) in [(repo.as_str(), 3, 3), ("repo-par8-other", 1, 1)] {
+            assert_eq!(json["active_claims_per_repo"][repo], claims);
+            assert_eq!(json["active_jobs_per_repo"][repo], jobs);
+        }
+        for args in [
+            vec!["status", "--runtime", "--text"],
+            vec!["status", "--text"],
+        ] {
+            let output = common::cli::run(&runtime, &config, &args).unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let text = String::from_utf8(output.stdout).unwrap();
+            for (repo, claims, jobs) in [(repo.as_str(), 3, 3), ("repo-par8-other", 1, 1)] {
+                let expected = format!("repo {repo}：並行 claim {claims} 個，job {jobs} 個");
+                assert!(
+                    text.lines().any(|line| line == expected),
+                    "{args:?}：{text}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn m5_wp7_bad_concurrency_config_starts_daemon_blocks_dispatch_and_reports_doctor() {
         use std::path::Path;

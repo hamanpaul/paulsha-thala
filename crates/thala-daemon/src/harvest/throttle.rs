@@ -1,11 +1,12 @@
 //! M5 WP9：provider 429 事件、冷卻推導與試跑暫停（規格 §9.7、§13.1、§13.2 WP9）。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 #[cfg(all(test, unix))]
 use std::path::Path;
 
-use thala_domain::agent::FailureMarker;
+use thala_domain::agent::{FailureMarker, HarnessKind};
+use thala_domain::authorization::AgentModel;
 use thala_domain::job::{FailureClass, JobOutcome, JobResultBinding, LaunchKind, LaunchRecord};
 use thala_domain::release::DispatchGateReason;
 use thala_domain::trial::{
@@ -23,7 +24,7 @@ fn derive_throttle_state(
     successes_after: &[u64],
     now: u64,
     envelope: &TrialEnvelopeRecord,
-) -> (u32, u64) {
+) -> (u32, u64, u64) {
     // WP9-12 暫定：連續次數每滿 max_consecutive_429 的倍數便累計一個 cooldown_secs
     // （凍結預設 6 次／300 秒）；成功只重設連續次數，不清除歷次冷卻。這不是牆鐘延遲量測。
     // 時刻只有秒精度；同秒成功先於 429，避免把同秒觀察到的 429 清掉。
@@ -36,7 +37,8 @@ fn derive_throttle_state(
     observations.sort_unstable();
     let mut consecutive = 0u32;
     let mut cooling = 0u64;
-    for (_, is_throttle) in observations {
+    let mut cooling_until = 0u64;
+    for (time, is_throttle) in observations {
         if !is_throttle {
             consecutive = 0;
             continue;
@@ -44,15 +46,59 @@ fn derive_throttle_state(
         consecutive = consecutive.saturating_add(1);
         if consecutive.checked_rem(envelope.max_consecutive_429) == Some(0) {
             cooling = cooling.saturating_add(envelope.cooldown_secs);
+            cooling_until = time.saturating_add(envelope.cooldown_secs);
         }
     }
-    (consecutive, cooling)
+    (consecutive, cooling, cooling_until)
+}
+
+fn builder_providers(
+    config: &DaemonConfig,
+    freeze: &thala_domain::measurement::MeasurementFreezeRecord,
+) -> BTreeSet<ProviderKind> {
+    // §4.10 r7 / m5-owner-63: Sonnet is reviewer-only; codex is outside M5.
+    // §10.2 NoCopilot also makes argon reviewer-only. Only include combinations
+    // participating in the frozen trial envelope, not every configured profile.
+    let roster: &[_] = match freeze.route_version {
+        thala_domain::measurement::RouteVersionKind::Full => &[
+            (HarnessKind::Claude, "claude", "claude-haiku-5-5"),
+            (HarnessKind::Pi, "pi", "gemini-4-argon"),
+            (HarnessKind::Copilot, "copilot", "mai-code-1.1-flash"),
+        ],
+        thala_domain::measurement::RouteVersionKind::NoCopilot => &[
+            (HarnessKind::Claude, "claude", "claude-haiku-5-5"),
+            (HarnessKind::Pi, "pi", "claude-haiku-5-5"),
+        ],
+    };
+    roster
+        .iter()
+        .copied()
+        .filter_map(|(kind, harness, model)| {
+            freeze
+                .envelope
+                .per_harness
+                .iter()
+                .any(|entry| {
+                    entry.harness == kind
+                        && entry.model.as_deref().map_or(true, |name| name == model)
+                })
+                .then(|| {
+                    thala_domain::measurement::provider_of(
+                        &AgentModel {
+                            harness: harness.into(),
+                            model: model.into(),
+                        },
+                        &config.api_profiles,
+                    )
+                })
+                .flatten()
+        })
+        .collect()
 }
 
 fn suspend_after_throttle(
     connection: &Connection,
     config: &DaemonConfig,
-    provider: ProviderKind,
     now: u64,
 ) -> Result<(), StoreError> {
     let Some((freeze, installed)) = thala_store::facts::load_active_measurement_freeze(connection)?
@@ -70,7 +116,7 @@ fn suspend_after_throttle(
     }
     let events: Vec<_> = thala_store::facts::load_provider_throttle_events(connection)?
         .into_iter()
-        .filter(|event| event.provider == provider && event.observed_unix >= installed)
+        .filter(|event| event.observed_unix >= installed)
         .collect();
     // M1/M2 的成功型別為 Completed（SQL: completed），不是新增 Succeeded 變體。
     // history_only 不能證明這個 provider 成功；同一 job 的多份結果也只算一次。
@@ -83,27 +129,51 @@ fn suspend_after_throttle(
     let rows = statement.query_map(rusqlite::params![installed, now], |row| {
         Ok((row.get::<_, u64>(0)?, row.get::<_, String>(1)?))
     })?;
-    let mut successes = Vec::new();
+    let mut successes: BTreeMap<ProviderKind, Vec<u64>> = BTreeMap::new();
     for row in rows {
         let (time, binding) = row?;
         let binding: JobResultBinding = serde_json::from_str(&binding)?;
-        if thala_domain::measurement::provider_of(
+        if let Some(provider) = thala_domain::measurement::provider_of(
             &binding.resolved_agent_model,
             &config.api_profiles,
-        ) == Some(provider)
-        {
-            successes.push(time);
+        ) {
+            successes.entry(provider).or_default().push(time);
         }
     }
     drop(statement);
-    let (consecutive, cooling) = derive_throttle_state(&events, &successes, now, &freeze.envelope);
-    if throttle_condition(consecutive, cooling, &freeze.envelope)
-        != ThrottleCondition::SuspendThresholdReached
-    {
+    let providers = builder_providers(config, &freeze);
+    if providers.is_empty() {
         return Ok(());
     }
+    let mut threshold = None;
+    for provider in providers {
+        let provider_events: Vec<_> = events
+            .iter()
+            .filter(|event| event.provider == provider)
+            .cloned()
+            .collect();
+        let (consecutive, cooling, cooling_until) = derive_throttle_state(
+            &provider_events,
+            successes.get(&provider).map_or(&[], Vec::as_slice),
+            now,
+            &freeze.envelope,
+        );
+        // Cumulative cooling alone does not show that a provider is cooling now.
+        // r7: any healthy/expired builder provider prevents a global suspension.
+        if now >= cooling_until {
+            return Ok(());
+        }
+        if throttle_condition(consecutive, cooling, &freeze.envelope)
+            == ThrottleCondition::SuspendThresholdReached
+        {
+            threshold = Some((provider, cooling));
+        }
+    }
+    let Some((provider, cooling)) = threshold else {
+        return Ok(());
+    };
     let reason = format!(
-        "provider {} 限流冷卻累計 {cooling}s ≥ {}s",
+        "所有 builder 候選 provider 同時冷卻；provider {} 限流冷卻累計 {cooling}s ≥ {}s",
         serde_json::to_string(&provider)?.trim_matches('"'),
         freeze.envelope.throttle_suspend_secs,
     );
@@ -126,7 +196,7 @@ fn suspend_after_throttle(
 ///
 /// 僅當 launch.kind 為 Harness、outcome 為 Failed(RateLimited) 且有 RateLimited marker 時，
 /// 以 provider_of 求 ProviderKind（None 則不寫、不報錯），寫一列 ProviderThrottleRecord。
-/// 事件寫入後推導冷卻；達門檻且無未結束的 provider_throttle 時段則暫停（F-THR3／F-THR4）。
+/// 事件寫入後推導冷卻；達門檻且所有 builder provider 同時冷卻才暫停（F-THR3／F-THR4）。
 /// 未收取的 launched job 是持久化的待處理紀錄：事件依 job／attempt 去重，暫停可重試。
 /// 寫入未完成時保留 Drain，讓下輪先派工、後 harvest 的 Core 也不能繼續派工。
 pub(super) fn record_throttle_before_harvest(
@@ -189,7 +259,7 @@ pub(super) fn record_throttle_before_harvest(
         thala_store::write::record_provider_throttle(connection, &record)
             .map_err(super::store_error)?;
     }
-    suspend_after_throttle(connection, config, provider, now).map_err(super::store_error)?;
+    suspend_after_throttle(connection, config, now).map_err(super::store_error)?;
     // A pre-existing operator/restart Drain is not ours to clear.
     thala_store::write::close_dispatch_gate_origin(
         connection,
@@ -1308,9 +1378,11 @@ mod tests {
             .collect();
         assert_eq!(
             derive_throttle_state(&events[..5], &[], 60, &envelope),
-            (5, 0)
+            (5, 0, 0)
         );
-        let (consecutive, cooling) = derive_throttle_state(&events, &[], 60, &envelope);
+        let (consecutive, cooling, cooling_until) =
+            derive_throttle_state(&events, &[], 60, &envelope);
+        assert_eq!(cooling_until, 360);
         assert_eq!((consecutive, cooling), (6, 300));
         assert_eq!(
             thala_domain::trial::throttle_condition(consecutive, cooling, &envelope),
@@ -1321,18 +1393,24 @@ mod tests {
             thala_domain::trial::ThrottleCondition::Open
         );
         // Same-provider success between the third and fourth event breaks the streak.
-        assert_eq!(derive_throttle_state(&events, &[35], 60, &envelope), (3, 0));
+        assert_eq!(
+            derive_throttle_state(&events, &[35], 60, &envelope),
+            (3, 0, 0)
+        );
         assert_eq!(
             derive_throttle_state(&events, &[70], 70, &envelope),
-            (0, 300)
+            (0, 300, 360)
         );
         // Future observations and successes cannot affect the state at now.
-        assert_eq!(derive_throttle_state(&events, &[70], 50, &envelope), (5, 0));
+        assert_eq!(
+            derive_throttle_state(&events, &[70], 50, &envelope),
+            (5, 0, 0)
+        );
         let mut unordered = events.clone();
         unordered.reverse();
         assert_eq!(
             derive_throttle_state(&unordered, &[35], 60, &envelope),
-            (3, 0)
+            (3, 0, 0)
         );
         let mut two_streaks = events.clone();
         two_streaks.extend(events.iter().cloned().map(|mut event| {
@@ -1341,7 +1419,7 @@ mod tests {
         }));
         assert_eq!(
             derive_throttle_state(&two_streaks, &[65], 1_000, &envelope),
-            (6, 600)
+            (6, 600, 430)
         );
     }
 
@@ -1405,6 +1483,225 @@ mod tests {
         assert!(reason.contains("google_vertex"));
         assert!(reason.contains("7200s"));
         assert!(!temp.path().join("core.log").exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn m5_thr4_single_cooling_provider_does_not_suspend() {
+        // r7 builder alternatives prevent suspension; reviewer-only Sonnet and
+        // the M5-disabled codex harness must not mask exhaustion of all builders.
+        for (harness, model, expected) in [
+            (HarnessKind::Claude, "claude-haiku-5-5", 0),
+            (HarnessKind::Copilot, "mai-code-1.1-flash", 0),
+            (HarnessKind::Claude, "claude-sonnet-5-5", 1),
+            (HarnessKind::Codex, "gpt-6-luna", 1),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let (connection, config, launch) = throttle_fixture(temp.path());
+            let mut freeze = throttle_freeze();
+            freeze
+                .envelope
+                .per_harness
+                .push(thala_domain::trial::HarnessEnvelopeRecord {
+                    harness,
+                    model: Some(model.into()),
+                    profile: None,
+                    limit: thala_domain::trial::EnvelopeLimitKind::KiloTokens(10_000),
+                });
+            freeze.freeze_digest = thala_domain::measurement::freeze_digest(&freeze);
+            thala_store::write::install_measurement_freeze(&connection, &freeze, 1_000).unwrap();
+            for n in 1..=143 {
+                thala_store::write::record_provider_throttle(
+                    &connection,
+                    &ProviderThrottleRecord {
+                        id: String::new(),
+                        provider: ProviderKind::GoogleVertex,
+                        observed_unix: 1_000 + n,
+                        retry_after_secs: None,
+                        job: None,
+                    },
+                )
+                .unwrap();
+            }
+            record_throttle_before_harvest(
+                &connection,
+                &config,
+                &launch,
+                &JobOutcome::Failed(FailureClass::RateLimited),
+                &BTreeSet::from([FailureMarker::RateLimited]),
+                None,
+                1_144,
+            )
+            .unwrap();
+            assert_eq!(
+                thala_store::facts::load_suspension_spans(&connection, &freeze.freeze_digest)
+                    .unwrap()
+                    .len(),
+                expected,
+                "only a healthy builder alternative should keep the trial running: {model}"
+            );
+            if expected == 0 {
+                assert!(crate::gates::dispatch_open(&connection).unwrap());
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn m5_thr4_no_copilot_route_excludes_reviewer_provider() {
+        let temp = tempfile::tempdir().unwrap();
+        let (connection, config, mut launch) = throttle_fixture(temp.path());
+        let mut freeze = throttle_freeze();
+        freeze.route_version = thala_domain::measurement::RouteVersionKind::NoCopilot;
+        freeze.envelope.per_harness.extend([
+            thala_domain::trial::HarnessEnvelopeRecord {
+                harness: HarnessKind::Claude,
+                model: Some("claude-haiku-5-5".into()),
+                profile: None,
+                limit: thala_domain::trial::EnvelopeLimitKind::KiloTokens(10_000),
+            },
+            thala_domain::trial::HarnessEnvelopeRecord {
+                harness: HarnessKind::Copilot,
+                model: Some("mai-code-1.1-flash".into()),
+                profile: None,
+                limit: thala_domain::trial::EnvelopeLimitKind::Requests(10_000),
+            },
+        ]);
+        freeze.freeze_digest = thala_domain::measurement::freeze_digest(&freeze);
+        thala_store::write::install_measurement_freeze(&connection, &freeze, 1_000).unwrap();
+        for n in 1..=143 {
+            thala_store::write::record_provider_throttle(
+                &connection,
+                &ProviderThrottleRecord {
+                    id: String::new(),
+                    provider: ProviderKind::Anthropic,
+                    observed_unix: 1_000 + n,
+                    retry_after_secs: None,
+                    job: None,
+                },
+            )
+            .unwrap();
+        }
+        launch.agent_model = AgentModel {
+            harness: "claude".into(),
+            model: "claude-haiku-5-5".into(),
+        };
+        record_throttle_before_harvest(
+            &connection,
+            &config,
+            &launch,
+            &JobOutcome::Failed(FailureClass::RateLimited),
+            &BTreeSet::from([FailureMarker::RateLimited]),
+            None,
+            1_144,
+        )
+        .unwrap();
+        let spans =
+            thala_store::facts::load_suspension_spans(&connection, &freeze.freeze_digest).unwrap();
+        // §10.2: in NoCopilot, Vertex is reviewer-only and copilot is outside the route.
+        assert_eq!(
+            spans.len(),
+            1,
+            "healthy non-builder providers cannot prevent suspension"
+        );
+        assert_eq!(spans[0].1, SuspensionCauseKind::ProviderThrottle);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn m5_thr4_all_builder_providers_must_be_cooling() {
+        // Anthropic reaches its first cooldown after Vertex has crossed the cumulative
+        // threshold. The threshold need not belong to the last provider reporting 429.
+        for (vertex_events, vertex_last, now, expected) in [
+            (144, 1_144, 1_150, 1),
+            (144, 1_144, 1_444, 0),
+            (6, 1_144, 1_150, 0),
+            (144, 2_000, 1_150, 0),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let (connection, config, mut launch) = throttle_fixture(temp.path());
+            let mut freeze = throttle_freeze();
+            freeze
+                .envelope
+                .per_harness
+                .extend([thala_domain::trial::HarnessEnvelopeRecord {
+                    harness: thala_domain::agent::HarnessKind::Claude,
+                    model: Some("claude-haiku-5-5".into()),
+                    profile: None,
+                    limit: thala_domain::trial::EnvelopeLimitKind::KiloTokens(10_000),
+                }]);
+            freeze.freeze_digest = thala_domain::measurement::freeze_digest(&freeze);
+            thala_store::write::install_measurement_freeze(&connection, &freeze, 1_000).unwrap();
+            for n in 1..=vertex_events {
+                thala_store::write::record_provider_throttle(
+                    &connection,
+                    &ProviderThrottleRecord {
+                        id: String::new(),
+                        provider: ProviderKind::GoogleVertex,
+                        observed_unix: vertex_last - vertex_events + n,
+                        retry_after_secs: None,
+                        job: None,
+                    },
+                )
+                .unwrap();
+            }
+            for n in 1..=5 {
+                thala_store::write::record_provider_throttle(
+                    &connection,
+                    &ProviderThrottleRecord {
+                        id: String::new(),
+                        provider: ProviderKind::Anthropic,
+                        observed_unix: now - 6 + n,
+                        retry_after_secs: None,
+                        job: None,
+                    },
+                )
+                .unwrap();
+            }
+            launch.agent_model = AgentModel {
+                harness: "claude".into(),
+                model: "claude-haiku-5-5".into(),
+            };
+            record_throttle_before_harvest(
+                &connection,
+                &config,
+                &launch,
+                &JobOutcome::Failed(FailureClass::RateLimited),
+                &BTreeSet::from([FailureMarker::RateLimited]),
+                None,
+                now,
+            )
+            .unwrap();
+            let spans =
+                thala_store::facts::load_suspension_spans(&connection, &freeze.freeze_digest)
+                    .unwrap();
+            assert_eq!(
+                spans.len(),
+                expected,
+                "Vertex cooldown ends at 1444; now={now}"
+            );
+            if expected == 1 {
+                assert_eq!(spans[0].1, SuspensionCauseKind::ProviderThrottle);
+                assert_eq!(spans[0].2, now);
+                // Replaying the same harvest must not open another suspension.
+                record_throttle_before_harvest(
+                    &connection,
+                    &config,
+                    &launch,
+                    &JobOutcome::Failed(FailureClass::RateLimited),
+                    &BTreeSet::from([FailureMarker::RateLimited]),
+                    None,
+                    now,
+                )
+                .unwrap();
+                assert_eq!(
+                    thala_store::facts::load_suspension_spans(&connection, &freeze.freeze_digest)
+                        .unwrap()
+                        .len(),
+                    1
+                );
+            }
+        }
     }
 
     #[test]

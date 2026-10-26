@@ -2,8 +2,9 @@
 
 來源是 `docker/harness/package-lock.json` 鎖定的 npm tarball，從既有 npm cache
 唯讀取得；擷取前以 lock 的完整 SHA-512 integrity 驗證。未執行 pi CLI，未呼叫模型、
-未使用真憑證，未讀寫使用者設定。這是 WP9 fixture 證據；`docs/m5-spikes.md` 的
-SP2（仍記 1.4.0）由編排者同步，WP9 遵守 `docs/**` 凍結。
+未使用真憑證，未讀寫使用者設定。這是 WP9 fixture 證據；已同步的
+[SP2 結論](../../../../../docs/m5-spikes.md#sp2-pi-130-vertex-provider-值與金鑰變數wp9-首步)
+由編排者維護，WP9 遵守 `docs/**` 凍結。
 
 | 套件 | 鎖定版本 | tarball SHA-256 |
 |---|---|---|

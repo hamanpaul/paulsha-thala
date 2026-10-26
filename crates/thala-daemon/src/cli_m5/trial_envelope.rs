@@ -11,7 +11,7 @@
 //! `resume` 不接受任何修改凍結的參數；結束 span 並重開 intake 與派工後立刻再 tick，仍越線就重新關閉。
 //! 錯誤回 `StoreError`（tick）或 `CliError`（命令）；退出碼對應由 CLI 決定。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
 use thala_domain::agent::HarnessKind;
@@ -42,6 +42,7 @@ struct EnvelopeRowUsage {
     view: EnvelopeUsageView,
     thala_used: u64,
     control_used: u64,
+    prev_max_bp: u32,
     trial_over: bool,
 }
 
@@ -182,22 +183,59 @@ pub fn detect_account_exhausted(
     Ok(exhausted)
 }
 
-/// 預設對照臂路徑載入（§9.6 第 4 點、§5.9）。
-pub fn default_control_samples() -> Vec<ControlSampleRecord> {
-    for candidate in [
-        "docs/m5-exit/control-group/raw",
+/// 預設對照臂候選目錄（§9.6 第 4 點、§5.9、§7.4）。
+fn control_sample_candidate_dirs(config: Option<&DaemonConfig>) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut push_unique = |path: PathBuf| {
+        if !dirs.contains(&path) {
+            dirs.push(path);
+        }
+    };
+    for rel in [
         "docs/m5-exit/control-group",
+        "control-group",
+        "docs/m5-exit/control-group/raw",
     ] {
-        let path = Path::new(candidate);
-        if path.is_dir() {
-            if let Ok(samples) = load_control_samples(path) {
-                if !samples.is_empty() {
-                    return samples;
-                }
+        push_unique(PathBuf::from(rel));
+    }
+    if let Some(cfg) = config {
+        for base in [
+            Path::new(&cfg.paths.state_dir).parent(),
+            Path::new(&cfg.paths.state_db).parent(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for rel in [
+                "docs/m5-exit/control-group",
+                "control-group",
+                "docs/m5-exit/control-group/raw",
+            ] {
+                push_unique(base.join(rel));
             }
         }
     }
-    Vec::new()
+    dirs
+}
+
+/// 從候選目錄載入對照臂樣本；目錄存在但讀取或解析失敗時回傳錯誤（fail-closed）。
+fn load_default_control_samples(
+    config: Option<&DaemonConfig>,
+) -> Result<Vec<ControlSampleRecord>, CliError> {
+    for path in control_sample_candidate_dirs(config) {
+        if path.is_dir() {
+            let samples = load_control_samples(&path)?;
+            if !samples.is_empty() {
+                return Ok(samples);
+            }
+        }
+    }
+    Ok(Vec::new())
+}
+
+/// 預設對照臂路徑載入（§9.6 第 4 點、§5.9）。
+pub fn default_control_samples() -> Vec<ControlSampleRecord> {
+    load_default_control_samples(None).unwrap_or_default()
 }
 
 /// daemon 週期性執行的試跑包絡自動觀測與暫停（規格 §9.6 第 4 點）。
@@ -207,7 +245,8 @@ pub fn daemon_envelope_tick(
     now_unix: u64,
 ) -> Result<Vec<EnvelopeUsageView>, StoreError> {
     let account_exhausted = detect_account_exhausted(conn, config)?;
-    let control_samples = default_control_samples();
+    let control_samples = load_default_control_samples(Some(config))
+        .map_err(|_| StoreError::InvalidData("REFUSED：對照臂樣本無法讀取或解析".into()))?;
     envelope_observe_tick(conn, now_unix, &account_exhausted, 0, &control_samples)
 }
 
@@ -218,7 +257,7 @@ pub(crate) fn status(
 ) -> Result<String, CliError> {
     let samples = match control_group {
         Some(dir) => load_control_samples(dir)?,
-        None => default_control_samples(),
+        None => load_default_control_samples(Some(config))?,
     };
     let connection = open_write(config)?;
     let now = now_unix();
@@ -252,22 +291,7 @@ pub(crate) fn suspend(config: &DaemonConfig, reason: &str) -> Result<String, Cli
         return Err(refuse("REFUSED：已有未結束的暫停"));
     }
     // 先關 intake 與派工：後續開 span 失敗時仍不收新工作、不派新 job（I-ENV、§9.6(4)）。
-    thala_store::write::set_dispatch_gate_checked(
-        &connection,
-        DispatchGateReason::IntakeClosed,
-        GATE_ORIGIN,
-        reason,
-        true,
-    )
-    .map_err(map_store)?;
-    thala_store::write::set_dispatch_gate_checked(
-        &connection,
-        DispatchGateReason::Drain,
-        GATE_ORIGIN,
-        reason,
-        true,
-    )
-    .map_err(map_store)?;
+    ensure_gates_closed(&connection, reason).map_err(map_store)?;
     let span =
         thala_store::write::start_suspension(&connection, SuspensionCauseKind::Manual, reason, now)
             .map_err(map_store)?;
@@ -277,7 +301,8 @@ pub(crate) fn suspend(config: &DaemonConfig, reason: &str) -> Result<String, Cli
 /// `thala trial envelope resume --note [--signoff]`。
 ///
 /// note 必填（空白 → REFUSED）。未附或空白的 `--signoff` 存 NULL。沒有任何參數能改凍結上限；
-/// 結束 span、重開 intake 後立刻再觀測，仍越線就重新關閉 intake 並開自動暫停。
+/// 恢復前先重新載入完整共池用量（含對照臂）與帳號耗盡訊號，無法取得時保持關閉；
+/// 結束 span 後立刻重算，未越線且未耗盡才重開 intake 與派工，仍越線則重新開自動暫停。
 pub(crate) fn resume(
     config: &DaemonConfig,
     note: &str,
@@ -304,27 +329,57 @@ pub(crate) fn resume(
     if open.len() != 1 {
         return Err(refuse("REFUSED：必須恰好有一筆未結束的暫停"));
     }
-    let span_id = open[0].0.clone();
+    let (span_id, span_cause, _, _) = open[0].clone();
+
+    let control_samples = match load_default_control_samples(Some(config)) {
+        Ok(samples) => samples,
+        Err(err) => {
+            ensure_gates_closed(&connection, "對照臂用量無法取得，維持暫停").map_err(map_store)?;
+            return Err(err);
+        }
+    };
+    if let Err(err) = validate_control_samples(&freeze.envelope.per_harness, &control_samples) {
+        ensure_gates_closed(&connection, "對照臂用量無法驗證，維持暫停").map_err(map_store)?;
+        return Err(map_store(err));
+    }
+    let account_exhausted = detect_account_exhausted(&connection, config).map_err(map_store)?;
+
     thala_store::write::end_suspension(&connection, &span_id, note, signoff, now)
         .map_err(map_store)?;
-    thala_store::write::close_dispatch_gate_origin(
-        &connection,
-        DispatchGateReason::Drain,
-        GATE_ORIGIN,
-        true,
-    )
-    .map_err(map_store)?;
-    thala_store::write::set_dispatch_gate_checked(
-        &connection,
-        DispatchGateReason::IntakeClosed,
-        GATE_ORIGIN,
-        note,
-        false,
-    )
-    .map_err(map_store)?;
-    let account_exhausted = detect_account_exhausted(&connection, config).map_err(map_store)?;
-    // 不帶對照臂；帶帳號耗盡訊號：resume 只能在補額度後恢復，帳號仍耗盡時不可放行。
-    observe(&connection, now, &account_exhausted, 0, &[]).map_err(map_store)?;
+    let rows =
+        observe(&connection, now, &account_exhausted, 0, &control_samples).map_err(map_store)?;
+    let still_suspended = rows
+        .iter()
+        .any(|row| row.trial_over || row.view.account_exhausted);
+    if !still_suspended && span_cause == SuspensionCauseKind::EnvelopeTrialUsage {
+        // 原暫停為試跑自身包絡越線，但重算未見越線（例如自訂路徑的對照臂樣本無法取得）：
+        // 包絡上限不得放寬（F-ENV3），保持 intake 與派工關閉並重開暫停。
+        let reason = "試跑自身用量達包絡上限，自動暫停";
+        ensure_gates_closed(&connection, reason).map_err(map_store)?;
+        thala_store::write::start_suspension(
+            &connection,
+            SuspensionCauseKind::EnvelopeTrialUsage,
+            reason,
+            now,
+        )
+        .map_err(map_store)?;
+    } else if !still_suspended {
+        thala_store::write::close_dispatch_gate_origin(
+            &connection,
+            DispatchGateReason::Drain,
+            GATE_ORIGIN,
+            true,
+        )
+        .map_err(map_store)?;
+        thala_store::write::set_dispatch_gate_checked(
+            &connection,
+            DispatchGateReason::IntakeClosed,
+            GATE_ORIGIN,
+            note,
+            false,
+        )
+        .map_err(map_store)?;
+    }
     let intake = if intake_closed(&connection).map_err(map_store)? {
         "closed"
     } else {
@@ -334,6 +389,41 @@ pub(crate) fn resume(
     Ok(format!(
         "OK span={span_id} ended signoff={signoff_label} intake={intake}"
     ))
+}
+
+fn ensure_gates_closed(conn: &Connection, reason: &str) -> Result<(), StoreError> {
+    thala_store::write::set_dispatch_gate_checked(
+        conn,
+        DispatchGateReason::IntakeClosed,
+        GATE_ORIGIN,
+        reason,
+        true,
+    )?;
+    thala_store::write::set_dispatch_gate_checked(
+        conn,
+        DispatchGateReason::Drain,
+        GATE_ORIGIN,
+        reason,
+        true,
+    )
+}
+
+fn max_observed_bp_since_freeze(
+    conn: &Connection,
+    harness: HarnessKind,
+    profile: Option<&str>,
+) -> Result<u32, StoreError> {
+    let tag = harness_tag(harness)?;
+    let max_bp: Option<u32> = conn.query_row(
+        "SELECT MAX(o.trial_used_basis_points)
+         FROM envelope_observations o
+         JOIN measurement_freezes f ON f.active = 1
+         WHERE o.harness = ?1 AND o.profile IS ?2
+           AND CAST(substr(o.observation_id, 5) AS INTEGER) > f.installed_seq",
+        rusqlite::params![tag, profile],
+        |row| row.get(0),
+    )?;
+    Ok(max_bp.unwrap_or(0))
 }
 
 fn observe(
@@ -362,7 +452,8 @@ fn observe(
         let used = thala_used
             .saturating_add(extra)
             .saturating_add(control_used);
-        let used_bp = basis_points(used, limit)?;
+        let prev_max_bp = max_observed_bp_since_freeze(conn, row.harness, row.profile.as_deref())?;
+        let used_bp = basis_points(used, limit)?.max(prev_max_bp);
         let account = account_exhausted
             .iter()
             .any(|(harness, profile)| *harness == row.harness && *profile == row.profile);
@@ -384,6 +475,7 @@ fn observe(
             view,
             thala_used,
             control_used,
+            prev_max_bp,
             trial_over,
         });
     }
@@ -408,39 +500,13 @@ fn observe(
     let has_open_span = spans.iter().any(|(_, _, _, ended)| ended.is_none());
     if let Some((cause, reason)) = decision {
         // 暫停中 intake 必須關閉且派工阻擋（I-ENV、§9.6(4)）；閘門設定為冪等，每個越線 tick 都確認。
-        thala_store::write::set_dispatch_gate_checked(
-            conn,
-            DispatchGateReason::IntakeClosed,
-            GATE_ORIGIN,
-            reason,
-            true,
-        )?;
-        thala_store::write::set_dispatch_gate_checked(
-            conn,
-            DispatchGateReason::Drain,
-            GATE_ORIGIN,
-            reason,
-            true,
-        )?;
+        ensure_gates_closed(conn, reason)?;
         if !has_open_span {
             thala_store::write::start_suspension(conn, cause, reason, now_unix)?;
         }
     } else if has_open_span {
         // 尚有未結束的暫停時段（如手動暫停或外部耗盡尚未 resume），持續維持 intake 關閉與派工阻擋。
-        thala_store::write::set_dispatch_gate_checked(
-            conn,
-            DispatchGateReason::IntakeClosed,
-            GATE_ORIGIN,
-            "試跑暫停中",
-            true,
-        )?;
-        thala_store::write::set_dispatch_gate_checked(
-            conn,
-            DispatchGateReason::Drain,
-            GATE_ORIGIN,
-            "試跑暫停中",
-            true,
-        )?;
+        ensure_gates_closed(conn, "試跑暫停中")?;
     }
 
     let last = thala_store::facts::load_envelope_observations(conn)?
@@ -451,7 +517,11 @@ fn observe(
         None => true,
         Some(last) => now_unix.saturating_sub(last) >= OBSERVATION_INTERVAL_SECS,
     };
-    if due {
+    let pooled_increased = !control_samples.is_empty()
+        && rows
+            .iter()
+            .any(|row| row.view.trial_used_basis_points > row.prev_max_bp);
+    if due || pooled_increased {
         for row in &rows {
             thala_store::write::record_envelope_observation(conn, &row.view)?;
         }

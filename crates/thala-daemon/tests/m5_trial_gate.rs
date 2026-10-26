@@ -3172,10 +3172,152 @@ fn m5_env4_control_arm_shares_envelope_pool() {
     {
         let conn = site_connection(&site);
         assert!(intake_closed(&conn), "合計越線應關閉 intake");
+        let gates = thala_store::facts::load_dispatch_gates(&conn).expect("gates");
+        assert!(
+            !thala_domain::release::launch_allowed(&gates),
+            "合計越線應阻擋派工"
+        );
         let rows = suspension_rows(&conn);
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!(rows[0].1, "envelope_trial_usage");
         assert!(rows[0].3.is_none());
+    }
+
+    // 反例（審查 #3）：試跑臂 60%＋對照臂 50% 共池暫停後執行 resume，
+    // 必須重新載入對照臂用量並維持 intake 關閉與派工阻擋，不得以空對照臂重算成 60% 放行。
+    let resumed = run_envelope(
+        &site,
+        &["envelope", "resume", "--note", "共池越線後嘗試恢復"],
+    );
+    assert_eq!(
+        resumed.status.code(),
+        Some(0),
+        "pooled resume：{}",
+        envelope_stderr(&resumed)
+    );
+    assert!(
+        envelope_stdout(&resumed).contains("intake=closed"),
+        "共池 110% 時 resume 不得重開 intake：{}",
+        envelope_stdout(&resumed)
+    );
+    {
+        let conn = site_connection(&site);
+        assert!(intake_closed(&conn), "共池越線 resume 後 intake 仍須關閉");
+        let gates = thala_store::facts::load_dispatch_gates(&conn).expect("gates");
+        assert!(
+            !thala_domain::release::launch_allowed(&gates),
+            "共池越線 resume 後派工仍須阻擋"
+        );
+        let rows = suspension_rows(&conn);
+        assert_eq!(rows.len(), 2, "舊 span 結束後應重開自動暫停：{rows:?}");
+        assert!(rows[0].3.is_some());
+        assert_eq!(rows[1].1, "envelope_trial_usage");
+        assert!(rows[1].3.is_none());
+    }
+
+    // 反例：對照臂樣本損毀無法解析時，resume 必須拒絕且保持 intake 與派工關閉。
+    fs::write(dir.join("corrupt.json"), b"{bad json").expect("write corrupt sample");
+    let bad_resume = run_envelope(
+        &site,
+        &["envelope", "resume", "--note", "對照臂損毀時嘗試恢復"],
+    );
+    assert_eq!(
+        bad_resume.status.code(),
+        Some(3),
+        "對照臂無法取得時 resume 應 REFUSED：{}",
+        envelope_stderr(&bad_resume)
+    );
+    {
+        let conn = site_connection(&site);
+        assert!(intake_closed(&conn), "對照臂無法取得時 intake 必須保持關閉");
+        let gates = thala_store::facts::load_dispatch_gates(&conn).expect("gates");
+        assert!(
+            !thala_domain::release::launch_allowed(&gates),
+            "對照臂無法取得時派工必須保持關閉"
+        );
+    }
+
+    // 反例：對照臂目錄被移除（無法從預設路徑取得樣本）時，resume 仍不得放行已越線的共池暫停。
+    fs::remove_dir_all(&dir).expect("remove control-group dir");
+    let missing_dir_resume = run_envelope(
+        &site,
+        &["envelope", "resume", "--note", "對照臂目錄移除時嘗試恢復"],
+    );
+    assert_eq!(
+        missing_dir_resume.status.code(),
+        Some(0),
+        "missing dir resume：{}",
+        envelope_stderr(&missing_dir_resume)
+    );
+    assert!(
+        envelope_stdout(&missing_dir_resume).contains("intake=closed"),
+        "對照臂目錄移除時仍須維持 intake=closed：{}",
+        envelope_stdout(&missing_dir_resume)
+    );
+    {
+        let conn = site_connection(&site);
+        assert!(intake_closed(&conn), "對照臂目錄移除後 intake 仍須關閉");
+        let gates = thala_store::facts::load_dispatch_gates(&conn).expect("gates");
+        assert!(
+            !thala_domain::release::launch_allowed(&gates),
+            "對照臂目錄移除後派工仍須阻擋"
+        );
+    }
+
+    // 反例：即使未先跑 pooled status（無 11000 bp 觀測列）且原暫停為 manual，
+    // resume 仍須主動載入對照臂樣本重算共池 110%，保持關閉並轉開 envelope_trial_usage。
+    let site2 = Site::new(true);
+    install_freeze_direct(&site2, &FreezeBundle::valid(&site2).freeze);
+    let claim2 = submit_cohort(&site2, 1, &full_registry(&site2)).expect("cohort claim 2");
+    {
+        let conn = site_connection(&site2);
+        trial_job(
+            &conn,
+            &claim2,
+            "job-thala-2",
+            ("pi", "gemini-4-argon", None),
+            6_000_000,
+            "terminal",
+        );
+        bind_vertex_profile(&conn, "job-thala-2", "budget-cohort-1");
+    }
+    let dir2 = site2.runtime.root.path().join("control-group");
+    write_control_sample(
+        &dir2,
+        "direct.json",
+        &control_sample(ArmKind::DirectSubagent, 5_000_000),
+    );
+    let manual_suspend = run_envelope(&site2, &["envelope", "suspend", "--reason", "手動暫停"]);
+    assert_eq!(
+        manual_suspend.status.code(),
+        Some(0),
+        "manual suspend：{}",
+        envelope_stderr(&manual_suspend)
+    );
+    let manual_resume = run_envelope(
+        &site2,
+        &["envelope", "resume", "--note", "手動暫停後共池越線恢復"],
+    );
+    assert_eq!(
+        manual_resume.status.code(),
+        Some(0),
+        "manual resume：{}",
+        envelope_stderr(&manual_resume)
+    );
+    assert!(
+        envelope_stdout(&manual_resume).contains("intake=closed"),
+        "manual suspend -> resume 於共池 110% 時不得重開 intake：{}",
+        envelope_stdout(&manual_resume)
+    );
+    {
+        let conn = site_connection(&site2);
+        assert!(intake_closed(&conn));
+        let rows = suspension_rows(&conn);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[0].1, "manual");
+        assert!(rows[0].3.is_some());
+        assert_eq!(rows[1].1, "envelope_trial_usage");
+        assert!(rows[1].3.is_none());
     }
 }
 

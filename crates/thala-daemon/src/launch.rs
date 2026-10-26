@@ -2829,7 +2829,7 @@ mod copilot_harness_string_tests {
         let executable = directory.path().join("copilot");
         let executable_text = executable.to_string_lossy().into_owned();
         let prompt = directory.path().join("brief.txt");
-        let prompt_body = "do not place this prompt sentence in argv";
+        let prompt_body = "keep this prompt body out of the launch record";
         std::fs::write(&prompt, prompt_body).unwrap();
         let prompt_text = prompt.to_string_lossy().into_owned();
         let launch = LaunchRecord {
@@ -2880,8 +2880,7 @@ mod copilot_harness_string_tests {
 
         assert_eq!(argv[0], executable_text);
         assert!(argv.iter().any(|argument| argument == "mai-code-1.1-flash"));
-        assert!(argv.iter().all(|argument| !argument.contains(&prompt_text)));
-        assert!(argv.iter().all(|argument| !argument.contains("brief.txt")));
+        assert_eq!(&argv[1..3], ["-p", &prompt_text]);
         assert!(argv.iter().all(|argument| !argument.contains(prompt_body)));
         assert_eq!(parse_harness("copilot"), Some(HarnessKind::Copilot));
     }

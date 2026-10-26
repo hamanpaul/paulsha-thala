@@ -588,15 +588,22 @@ fn s11_12_copilot_wrapper_rejects_missing_empty_and_nonregular_tokens() {
 
 #[test]
 #[cfg(unix)]
-fn s11_12_copilot_wrapper_refuses_unverified_prompt_without_leaking_token() {
+fn s11_12_copilot_wrapper_delivers_prompt_without_leaking_to_logs() {
     use std::os::unix::fs::PermissionsExt;
 
     let root = tempfile::tempdir().expect("temporary job HOME");
     let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../docker/harness/copilot-wrapper.sh");
     let recorder = root.path().join("record-copilot");
-    fs::write(&recorder, "#!/bin/sh\ntouch \"$HOME/copilot-started\"\n")
-        .expect("write recording executable");
+    fs::write(
+        &recorder,
+        r#"#!/bin/sh
+printf '%s\0' "$@" > "$HOME/received-argv"
+printf '%s\n' "$COPILOT_GITHUB_TOKEN" "$COPILOT_HOME" "$COPILOT_AUTO_UPDATE" "$GH_CONFIG_DIR" > "$HOME/wrapper-env"
+exec "$FAKE_COPILOT_BIN" "$@"
+"#,
+    )
+    .expect("write recording executable");
     fs::set_permissions(&recorder, fs::Permissions::from_mode(0o700)).unwrap();
     let rewritten = Command::new("sed")
         .arg(format!(
@@ -615,17 +622,21 @@ fn s11_12_copilot_wrapper_refuses_unverified_prompt_without_leaking_token() {
     fs::write(&token, format!("{secret}\r\n")).unwrap();
     fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
 
-    // Source the wrapper with an EXIT trap to inspect its environment even though
-    // deliver_prompt refuses before exec. The trap writes only inside this HOME.
+    let prompt_path = root.path().join("prompt with spaces.md");
+    let prompt = "  private prompt: 'quotes' $(touch injected) `echo hidden`\nsecond line\n\n";
+    fs::write(&prompt_path, prompt).unwrap();
     let output = Command::new("sh")
-        .args([
-            "-c",
-            "trap 'printf \"%s\\n\" \"${COPILOT_GITHUB_TOKEN-}\" \"${COPILOT_HOME-}\" \"${COPILOT_AUTO_UPDATE-}\" \"${GH_CONFIG_DIR-}\" > \"$HOME/wrapper-env\"' 0; . \"$1\"",
-            "sh",
-        ])
         .arg(&wrapper)
+        .arg("-p")
+        .arg(&prompt_path)
+        .args(["--model", "mai-code-1.1-flash", "--output-format", "json"])
         .env_clear()
+        .current_dir(root.path())
         .env("HOME", root.path())
+        .env("FAKE_COPILOT_BIN", env!("CARGO_BIN_EXE_thala-fake-harness"))
+        .env("THALA_FAKE_AS", "copilot")
+        .env("THALA_FAKE_DEBUG", "1")
+        .env("THALA_FAKE_ARGV_LOG", root.path().join("argv.log"))
         .env("PATH", "/usr/bin:/bin")
         .env("COPILOT_HOME", root.path().join("inherited-copilot"))
         .env("COPILOT_AUTO_UPDATE", "true")
@@ -633,14 +644,33 @@ fn s11_12_copilot_wrapper_refuses_unverified_prompt_without_leaking_token() {
         .stdin(Stdio::piped())
         .output()
         .expect("run wrapper with a disposable credential");
-    assert_eq!(output.status.code(), Some(78));
-    assert!(output.stdout.is_empty());
+    assert!(output.status.success());
+    for stream in [&output.stdout, &output.stderr] {
+        let text = String::from_utf8_lossy(stream);
+        assert!(!text.contains(secret));
+        assert!(!text.contains("private prompt:"));
+    }
+    let recorded = fs::read(root.path().join("received-argv")).unwrap();
+    let argv: Vec<_> = recorded.split(|byte| *byte == 0).collect();
     assert_eq!(
-        String::from_utf8_lossy(&output.stderr),
-        "thala copilot wrapper: config invalid: prompt delivery not verified\n"
+        argv,
+        [
+            b"-p".as_slice(),
+            prompt.as_bytes(),
+            b"--model",
+            b"mai-code-1.1-flash",
+            b"--output-format",
+            b"json",
+            b""
+        ]
     );
-    assert!(!String::from_utf8_lossy(&output.stderr).contains(secret));
-    assert!(!root.path().join("copilot-started").exists());
+    assert!(!root.path().join("injected").exists());
+    let log = fs::read_to_string(root.path().join("argv.log")).unwrap();
+    assert!(!log.contains("private prompt:"));
+    assert!(!log.contains(secret));
+    let logged: serde_json::Value = serde_json::from_str(log.trim()).unwrap();
+    assert_eq!(logged["argv"][0], "-p");
+    assert_eq!(logged["argv"][1], "<redacted>");
 
     let environment = fs::read_to_string(root.path().join("wrapper-env")).unwrap();
     let environment: Vec<_> = environment.lines().collect();

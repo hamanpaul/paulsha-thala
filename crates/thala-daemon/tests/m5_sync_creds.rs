@@ -78,7 +78,7 @@ fn no_secret(output: &Output, secret: &[u8]) {
 }
 
 // Historical fixture name retained; m5-owner-34 supersedes its PAT-prefix requirement.
-// Catches missing validation and accidental rejection of the owner's existing login.
+// Catches empty files and accidental shape checks on the owner's existing login.
 #[test]
 fn s17c_copilot_sync_creds_rejects_non_fine_grained_token_shape() {
     for token in [
@@ -89,6 +89,8 @@ fn s17c_copilot_sync_creds_rejects_non_fine_grained_token_shape() {
         b"ghs_fixture_app_0123456789",
         b"ghr_fixture_refresh_0123456789",
         b"opaque.fixture-token+/=~_\r\n",
+        b"fixture token with spaces",
+        b"{\n  \"token\": \"fixture_login\",\n  \"scope\": \"owner_login\"\n}\n",
     ] {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
@@ -114,18 +116,8 @@ fn s17c_copilot_sync_creds_rejects_non_fine_grained_token_shape() {
             0o700
         );
     }
-    for token in [
-        &b""[..],
-        b"\n\n",
-        b" ",
-        b"fixture token",
-        b"fixture\ttoken",
-        b"fixture\ntoken\n",
-        b"fixture\rhidden",
-        b"fixture\0hidden",
-        b"fixture\x1bhidden",
-        b"{\"token\": \"fixture\"}",
-    ] {
+    {
+        let token = b"";
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         write(root.join("source/copilot/token"), token);
@@ -175,9 +167,8 @@ fn copilot_sync_creds_whitelist_hot_update_and_remove() {
     assert!(fs::read(dir.join("token")).unwrap() == second);
     assert_eq!(dir.metadata().unwrap().ino(), inode);
 
-    write(root.join("source/.copilot/token"), b"invalid token");
+    write(root.join("source/.copilot/token"), b"");
     let output = run(root, &["sync-creds", "--harness", "copilot"]);
-    no_secret(&output, b"invalid token");
     verdict(&output, 3, b"REFUSED ");
     assert!(fs::read(dir.join("token")).unwrap() == second);
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);

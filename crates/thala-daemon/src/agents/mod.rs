@@ -222,6 +222,7 @@ pub fn harness_table_free_commands_valid(table: &HarnessCommandTable) -> bool {
             .iter()
             .any(|part| part.contains("{model}"))
         || (table.dispatch_enabled
+            && table.harness != HarnessKind::Copilot
             && table
                 .launch_argv
                 .iter()

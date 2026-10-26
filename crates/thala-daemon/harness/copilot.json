@@ -14,7 +14,7 @@
   ],
   "models": ["mai-code-1.1-flash"],
   "model_aliases": [],
-  "launch_argv": ["--allow-all-tools", "--no-ask-user", "--no-auto-update", "--output-format", "json", "--no-custom-instructions", "--disable-builtin-mcps", "--secret-env-vars", "COPILOT_GITHUB_TOKEN", "--model", "{model}"],
+  "launch_argv": ["-p", "{prompt}", "--allow-all-tools", "--no-ask-user", "--no-auto-update", "--output-format", "json", "--no-custom-instructions", "--disable-builtin-mcps", "--secret-env-vars", "COPILOT_GITHUB_TOKEN", "--model", "{model}"],
   "identity_pointer": null,
   "skill_support": "unknown",
   "skill_usage_reporting": false,

@@ -1,6 +1,6 @@
 //! M5 copilot harness（規格 §9.5）：出貨表 `harness/copilot.json` 與 agent 介面的 copilot 實作。
 //!
-//! 包含出貨表已確認的免費版本命令 discovery、launch argv 展開防護（I-CP2）與事實收取。
+//! 包含出貨表已確認的免費版本命令 discovery、launch argv 展開（I-CP2 copilot 例外）與事實收取。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -108,45 +108,8 @@ pub(super) fn launch_argv(
     launch: &LaunchRecord,
     prompt_file: &str,
 ) -> Result<Vec<String>, AgentError> {
-    let argv = crate::discovery::expand_launch_argv(launch, prompt_file)?;
-    assert_prompt_not_in_argv(&argv, prompt_file)?;
-    Ok(argv)
-}
-
-fn assert_prompt_not_in_argv(argv: &[String], prompt_file: &str) -> Result<(), AgentError> {
-    if !prompt_file.is_empty() {
-        for arg in argv {
-            if arg.contains(prompt_file) {
-                return Err(AgentError::UnsupportedOption(
-                    "copilot launch argv must not contain prompt file path".into(),
-                ));
-            }
-        }
-        if let Some(file_name) = Path::new(prompt_file).file_name().and_then(|n| n.to_str()) {
-            if !file_name.is_empty() {
-                for arg in argv {
-                    if arg.contains(file_name) {
-                        return Err(AgentError::UnsupportedOption(
-                            "copilot launch argv must not contain prompt file name".into(),
-                        ));
-                    }
-                }
-            }
-        }
-        if let Ok(content) = std::fs::read_to_string(prompt_file) {
-            let trimmed = content.trim();
-            if !trimmed.is_empty() {
-                for arg in argv {
-                    if arg.contains(trimmed) {
-                        return Err(AgentError::UnsupportedOption(
-                            "copilot launch argv must not contain prompt content".into(),
-                        ));
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
+    // Keep the prompt path in the launch record; the wrapper reads it immediately before exec.
+    crate::discovery::expand_launch_argv(launch, prompt_file)
 }
 
 pub(crate) fn observed_model_from_event(
@@ -533,18 +496,26 @@ mod tests {
     #[test]
     fn s11_12_copilot_prompt_never_in_argv_table_part() {
         let mut table = shipped_table();
-        assert!(!table
-            .launch_argv
-            .iter()
-            .any(|part| part.contains("{prompt}")));
+        // r7b: only Copilot may dispatch with the prompt placeholder.
+        assert_eq!(&table.launch_argv[..2], ["-p", "{prompt}"]);
         // Keep the identity check satisfied so it cannot mask a missing prompt guard.
         table.dispatch_enabled = true;
         table.identity_pointer = Some("/model".into());
         assert!(harness_table_free_commands_valid(&table));
-        for prompt in ["{prompt}", "--prompt={prompt}", "-p{prompt}"] {
-            let mut invalid = table.clone();
-            invalid.launch_argv.push(prompt.into());
-            assert_load_rejected(&invalid);
+        for harness in [
+            HarnessKind::Codex,
+            HarnessKind::Claude,
+            HarnessKind::Agy,
+            HarnessKind::Pi,
+        ] {
+            for prompt in ["{prompt}", "--prompt={prompt}", "-p{prompt}"] {
+                let mut invalid = table.clone();
+                invalid.harness = harness;
+                invalid.launch_argv = vec!["--model".into(), "{model}".into(), prompt.into()];
+                assert_load_rejected(&invalid);
+                invalid.dispatch_enabled = false;
+                assert!(harness_table_free_commands_valid(&invalid));
+            }
         }
     }
 
@@ -604,21 +575,9 @@ mod tests {
         let adapter = adapter_for(HarnessKind::Copilot, false, &table).unwrap();
         let argv = adapter.launch_argv(&launch, &prompt_str).unwrap();
 
-        // 斷言 argv 中絕不包含 prompt 檔案路徑、檔名或內容
-        for arg in &argv {
-            assert!(
-                !arg.contains(&prompt_str),
-                "argv must not contain prompt file path: {arg}"
-            );
-            assert!(
-                !arg.contains("prompt.md"),
-                "argv must not contain prompt file name: {arg}"
-            );
-            assert!(
-                !arg.contains(prompt_content),
-                "argv must not contain prompt content: {arg}"
-            );
-        }
+        // The persisted launch keeps a path; the wrapper reads the body at exec.
+        assert_eq!(&argv[..2], ["-p", &prompt_str]);
+        assert!(argv.iter().all(|arg| !arg.contains(prompt_content)));
 
         // 2. 以 stub 腳本記錄真實傳入的 argv
         let record_file = temp.path().join("recorded_argv.txt");
@@ -638,41 +597,13 @@ mod tests {
 
         let recorded = fs::read_to_string(&record_file).unwrap();
         assert!(!recorded.is_empty(), "stub should have recorded arguments");
-        assert!(
-            !recorded.contains(&prompt_str),
-            "recorded argv must not contain prompt file path"
-        );
-        assert!(
-            !recorded.contains("prompt.md"),
-            "recorded argv must not contain prompt file name"
-        );
-        assert!(
-            !recorded.contains(prompt_content),
-            "recorded argv must not contain prompt content"
-        );
+        assert!(recorded.starts_with(&format!("-p\n{prompt_str}\n")));
+        assert!(!recorded.contains(prompt_content));
 
-        // 3. 反例：如果 launch.argv 含有 {prompt}，adapter.launch_argv 必須拒絕
-        let mut invalid_launch = launch.clone();
-        invalid_launch.argv.push("{prompt}".into());
         let err = adapter
-            .launch_argv(&invalid_launch, &prompt_str)
+            .launch_argv(&launch, "relative-prompt.md")
             .unwrap_err();
         assert!(matches!(err, AgentError::UnsupportedOption(_)));
-
-        // 反例：如果 launch.argv 含有 prompt 內容，adapter.launch_argv 必須拒絕
-        let mut content_leak_launch = launch.clone();
-        content_leak_launch.argv.push(prompt_content.into());
-        let err2 = adapter
-            .launch_argv(&content_leak_launch, &prompt_str)
-            .unwrap_err();
-        assert!(matches!(err2, AgentError::UnsupportedOption(_)));
-
-        // 反例：表含 {prompt} 且 dispatch_enabled → 載入被拒
-        let mut invalid_table = table.clone();
-        invalid_table.dispatch_enabled = true;
-        invalid_table.identity_pointer = Some("/model".into());
-        invalid_table.launch_argv.push("{prompt}".into());
-        assert_load_rejected(&invalid_table);
     }
 
     #[test]

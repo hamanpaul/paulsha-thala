@@ -22,20 +22,12 @@ thala_ctl_cred_source() {
   fi
 }
 
-# m5-owner-34：沿用 owner 登入，不限制 token 前綴或權限；只驗可交付的單行檔。
+# m5-owner-34：沿用 owner 登入，只驗存在且非空，不檢查內容或權限範圍。
 thala_ctl_cred_check_copilot() {
-  local src="$1" token="" LC_ALL=C
+  local src="$1"
   [[ -f "$src" && -r "$src" && ! -L "$src" && ! -L "${src%/*}" ]] ||
     thala_ctl_refused "copilot 憑證來源不是可讀的一般檔"
-  # read 到 NUL 代表非文字檔；不能用 command substitution，避免 NUL 被靜默刪掉。
-  if IFS= read -r -d '' token < "$src"; then
-    thala_ctl_refused "copilot 憑證格式無效"
-  fi
-  while [[ "$token" == *$'\n' ]]; do
-    token="${token%$'\n'}"
-  done
-  token="${token%$'\r'}"
-  [[ "$token" =~ ^[[:graph:]]+$ ]] || thala_ctl_refused "copilot 憑證格式無效"
+  [[ -s "$src" ]] || thala_ctl_refused "copilot 憑證來源是空檔"
 }
 
 thala_ctl_sync_creds() {

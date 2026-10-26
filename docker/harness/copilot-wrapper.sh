@@ -8,8 +8,22 @@ config_invalid() {
 }
 
 deliver_prompt() {
-  # SP3 只證實 argv prompt；本輪保持停派，待編排者確認傳遞方式。
-  config_invalid "prompt delivery not verified"
+  # m5-owner-32：launch 紀錄只存檔案路徑；本文只在最後 exec 時交給 -p。
+  [ "$#" -ge 2 ] && [ "$1" = "-p" ] || config_invalid "missing -p prompt file"
+  prompt_file="$2"
+  case "$prompt_file" in
+    /*) ;;
+    *) config_invalid "prompt file path must be absolute" ;;
+  esac
+  [ -f "$prompt_file" ] && [ -r "$prompt_file" ] && [ ! -L "$prompt_file" ] ||
+    config_invalid "prompt file is not a readable regular file"
+  # 尾端標記保留本文的結尾換行；不 eval、不輸出本文。
+  if ! prompt="$(cat -- "$prompt_file" 2>/dev/null && printf '.')"; then
+    config_invalid "cannot read prompt file"
+  fi
+  prompt="${prompt%.}"
+  shift 2
+  exec "$copilot_bin" -p "$prompt" "$@"
 }
 
 home="${HOME:-/nonexistent}"
@@ -34,5 +48,4 @@ export COPILOT_HOME COPILOT_AUTO_UPDATE GH_CONFIG_DIR
 
 # 真入口與映像鎖版由編排者在容器內確認。
 copilot_bin=/opt/harness/node_modules/.bin/copilot
-deliver_prompt
-exec "$copilot_bin" "$@"
+deliver_prompt "$@"

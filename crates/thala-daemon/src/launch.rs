@@ -651,9 +651,22 @@ fn launch_one_inner(
         thala_store::facts::load_skill_list_by_digest(connection, &job.input.skill_list_digest)
             .map_err(store_io)?;
     let mut slot_usage = thala_store::facts::load_slot_usage(connection).map_err(store_io)?;
-    if !config.api_profiles.is_empty() {
-        slot_usage.launched_per_provider = launched_per_provider(connection, &config.api_profiles)?;
-    }
+    slot_usage.launched_per_provider = match launched_per_provider(connection, &config.api_profiles)
+    {
+        Ok(counts) => counts,
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+            thala_store::write::record_launch_refusals(connection, &job.r#ref, &[])
+                .map_err(store_io)?;
+            doctor_entries.push(DoctorEntry {
+                kind: thala_domain::projection::DoctorKind::AgentUnavailable,
+                claim: Some(job.claim.clone()),
+                job: Some(job.r#ref.clone()),
+                detail: format!("launch provider classification failed: {error}"),
+            });
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
     let latest_authorization = initial_facts
         .latest_authorization
         .as_ref()
@@ -2316,10 +2329,18 @@ fn launched_per_provider(
     let mut counts = BTreeMap::new();
     for row in rows {
         let model = row.map_err(store_io)?;
-        if let Some(provider) = thala_domain::measurement::provider_of(&model, profiles)
-            .and_then(thala_domain::measurement::ProviderClassKind::provider)
-        {
-            *counts.entry(provider).or_insert(0_u32) += 1;
+        match thala_domain::measurement::provider_of(&model, profiles) {
+            Some(thala_domain::measurement::ProviderClassKind::Classified(provider)) => {
+                *counts.entry(provider).or_insert(0_u32) += 1;
+            }
+            None if model.harness == "pi" => {
+                return Err(invalid_data(format!(
+                    "pi job 的 profile 缺失、重複或不合法：{}",
+                    model.model
+                )));
+            }
+            // Legal unclassified profiles and legacy non-pi harnesses have no provider slot.
+            Some(thala_domain::measurement::ProviderClassKind::Unclassified) | None => {}
         }
     }
     Ok(counts)

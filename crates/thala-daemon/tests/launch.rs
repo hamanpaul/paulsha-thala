@@ -19,6 +19,161 @@ use thala_domain::ids::{CandidateId, ShipCandidateId};
 use thala_domain::job::{InputManifest, ProcessTreeRef, RuntimeEnvelope, RuntimeRecord};
 
 #[test]
+fn s12a_per_provider_limit_counts_pi_profiles_separately_after_config_reload() {
+    use thala_domain::agent::{ApiEndpointKind, ApiProfileRecord, HarnessKind};
+    use thala_domain::budget::{BudgetUnitKind, Units};
+    use thala_domain::ids::{JobId, StageId};
+    use thala_domain::job::{JobIsolation, JobState};
+    use thala_domain::measurement::{provider_of, ProviderClassKind};
+    use thala_domain::projection::DoctorKind;
+    use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
+    use thala_domain::trial::ProviderKind;
+
+    let original = ApiProfileRecord {
+        profile: "anthropic".into(),
+        endpoint: ApiEndpointKind::Anthropic,
+        base_url: "https://example.invalid".into(),
+        models: vec!["pi-running-model".into()],
+        key_file: "pi/anthropic".into(),
+        unit_kind: BudgetUnitKind::KiloTokens,
+        reserve_units_per_job: Units(1),
+        budget_version: 1,
+        provider_env: BTreeMap::new(),
+    };
+    let retained = ApiProfileRecord {
+        profile: "vertex".into(),
+        endpoint: ApiEndpointKind::GoogleVertex,
+        models: vec!["other-model".into()],
+        key_file: "pi/vertex".into(),
+        ..original.clone()
+    };
+    let invalid = ApiProfileRecord {
+        base_url: String::new(),
+        ..original.clone()
+    };
+    let unclassified = ApiProfileRecord {
+        endpoint: ApiEndpointKind::LiteLlm,
+        ..original.clone()
+    };
+    for (case, profiles, expected_spawns) in [
+        ("missing", vec![retained], 0),
+        ("empty", vec![], 0),
+        ("duplicate", vec![original.clone(), original.clone()], 0),
+        ("invalid", vec![invalid], 0),
+        ("classified", vec![original.clone()], 0),
+        ("unclassified", vec![unclassified], 1),
+    ] {
+        let (runtime, mut config, seed_connection, ready) =
+            common::launch_recovery::ready_launch_fixture();
+        let mut facts =
+            thala_store::facts::load_claim_facts(&seed_connection, &ready.claim).unwrap();
+        facts.authorization.max_concurrent_jobs_global = 8;
+        facts.authorization.max_concurrent_jobs_per_subscription = 8;
+        let mut ready = ready;
+        ready.agent_model = thala_testkit::builders::reviewer_model();
+        facts.jobs = vec![ready.clone()];
+        let mut discovery = match &facts.snapshots[&SnapshotKind::AgentCapability].body {
+            SnapshotBody::AgentCapability { discovered, .. } => discovered[0].clone(),
+            _ => panic!("fixture must have discovery"),
+        };
+        discovery.harness = HarnessKind::Claude;
+        discovery.available_models = vec![ready.agent_model.model.clone()];
+        facts.snapshots.insert(
+            SnapshotKind::AgentCapability,
+            Snapshot::new(
+                SnapshotKind::AgentCapability,
+                facts.observed_seq,
+                SnapshotBody::AgentCapability {
+                    available: vec![ready.agent_model.clone()],
+                    discovered: vec![discovery.clone()],
+                },
+            )
+            .unwrap(),
+        );
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        thala_testkit::builders::write_claim_facts_fixture(&connection, &facts).unwrap();
+        // Durable, uncollected pi job from before the configuration reload. This fixture tests
+        // the launch boundary, without requiring a live pi process or any provider credentials.
+        let mut running = ready.clone();
+        running.r#ref.job = JobId::from("pi-before-reload");
+        running.stage = StageId::from("other-stage");
+        running.agent_model.harness = "pi".into();
+        running.agent_model.model = "pi-running-model".into();
+        let envelope = RuntimeEnvelope {
+            runtime_instance_id: "ri-before-reload".into(),
+            pid: 100,
+            process_start_time: 101,
+            process_group_id: 100,
+            nonce: "pi-before-reload".into(),
+        };
+        running.state = JobState::Launched(envelope.clone());
+        running.last_runtime_envelope = Some(envelope);
+        thala_store::write::insert_job(&connection, &running).unwrap();
+        assert_eq!(
+            provider_of(&running.agent_model, std::slice::from_ref(&original)),
+            Some(ProviderClassKind::Classified(ProviderKind::Anthropic))
+        );
+        config.api_profiles = profiles;
+        config.concurrency_limits = Some(thala_domain::resource::ConcurrencyLimitRecord {
+            global: 8,
+            default_per_subscription: 8,
+            per_subscription: BTreeMap::new(),
+            per_provider: BTreeMap::from([(ProviderKind::Anthropic, 1)]),
+        });
+        let scenario = runtime
+            .write_scenario(&serde_json::json!({"paid_call": false}))
+            .unwrap();
+        common::launch::add_fake_harness_environment(
+            &mut config,
+            runtime.fake_harness_env("claude", &scenario).unwrap(),
+        );
+        let config = serde_json::from_value(serde_json::to_value(&config).unwrap()).unwrap();
+        let process_tree = common::launch::TestProcessTree::new();
+        let mut wrappers = Vec::new();
+        let mut doctor = Vec::new();
+        let refresh = thala_daemon::launch::launch_ready_jobs(
+            &config,
+            &connection,
+            "ri-after-reload",
+            Some(JobIsolation::SameUidOptIn),
+            &BTreeMap::from([(HarnessKind::Claude, discovery)]),
+            &mut doctor,
+            &mut wrappers,
+            &process_tree,
+        )
+        .unwrap();
+        for wrapper in &mut wrappers {
+            assert!(wrapper.wait().unwrap().success());
+        }
+        assert!(refresh.is_empty(), "{case}: discovery must be fresh");
+        assert_eq!(process_tree.spawn_count(), expected_spawns, "{case}");
+        if expected_spawns == 0 {
+            let jobs = thala_store::facts::load_jobs(&connection, &ready.claim).unwrap();
+            assert!(jobs
+                .iter()
+                .any(|job| job.r#ref == ready.r#ref && job.state == JobState::Ready));
+            assert!(
+                thala_store::facts::load_launch_refusals(&connection, &ready.claim)
+                    .unwrap()
+                    .iter()
+                    .any(|(job, _)| job == &ready.r#ref)
+            );
+            if case != "classified" {
+                assert!(
+                    doctor.iter().any(|entry| {
+                        entry.kind == DoctorKind::AgentUnavailable
+                            && entry.job.as_ref() == Some(&ready.r#ref)
+                            && entry.detail.contains("pi-running-model")
+                            && entry.detail.contains("profile")
+                    }),
+                    "{case}: classification failure needs a diagnostic: {doctor:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn s11_7_harness_missing_prompt_fails_closed_without_starting_harness() {
     let runtime = TestRuntime::new().unwrap();
     let scenario = runtime

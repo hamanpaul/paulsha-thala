@@ -8,6 +8,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::Connection;
+use sha2::{Digest as _, Sha256};
 use thala_domain::decision::{Decision, DecisionKind};
 use thala_domain::ids::ClaimId;
 use thala_domain::intervention::{
@@ -135,7 +136,7 @@ fn handle_receipt(args: &ReceiptArgs, config: &DaemonConfig) -> Result<String, C
     }
 }
 
-/// ops.jsonl 唯讀匯入失敗的原因；呼叫者一律轉成 `OperatorAuditVerdict::Missing`（fail-closed）。
+/// ops.jsonl 唯讀匯入失敗的原因；內容或鏈不符回 `ChainBroken`，其餘回 `Missing`（fail-closed）。
 #[derive(Debug)]
 pub(crate) enum OpsLoadError {
     /// 檔案不存在。
@@ -144,19 +145,58 @@ pub(crate) enum OpsLoadError {
     Unreadable,
     /// 某行不是合法的 `OperatorActionRecord`（含未知欄位）；空行也視為格式錯。
     Malformed,
+    /// 行內容 hash、genesis 或相鄰鏈不符。
+    ChainBroken { at_op_id: String },
 }
 
-/// 唯讀讀取 ops.jsonl（§6.4 第 5 點）：每行一個 JSON，`deny_unknown_fields` 由 domain 型別保證。
+/// 與 ops-log.sh 相同：sha256(prev_hash + "\n" + 排序、無空白、不含 hash 的 JSON)。
+/// Python json.dumps 預設 ensure_ascii=true，DEL 與非 ASCII 字元以小寫 UTF-16 跳脫。
+fn ops_action_hash(action: &OperatorActionRecord) -> Result<String, serde_json::Error> {
+    let payload = serde_json::json!({
+        "at_unix_ms": action.at_unix_ms,
+        "claim": action.claim,
+        "command": action.command,
+        "declared_purpose": action.declared_purpose,
+        "flag_names": action.flag_names,
+        "mutating": action.mutating,
+        "op_id": action.op_id,
+        "prev_hash": action.prev_hash,
+    });
+    let json = serde_json::to_string(&payload)?;
+    let mut hash = Sha256::new();
+    hash.update(action.prev_hash.as_bytes());
+    hash.update(b"\n");
+    for character in json.chars() {
+        if character < '\u{7f}' {
+            hash.update([character as u8]);
+        } else {
+            for unit in character.encode_utf16(&mut [0; 2]) {
+                hash.update(format!("\\u{unit:04x}").as_bytes());
+            }
+        }
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+/// 唯讀讀取 ops.jsonl（§6.4 第 5～6 點）：驗證每行內容 hash、genesis 與相鄰鏈後才供分類。
 pub(crate) fn load_ops_actions(path: &Path) -> Result<Vec<OperatorActionRecord>, OpsLoadError> {
     let file = std::fs::File::open(path).map_err(|error| match error.kind() {
         std::io::ErrorKind::NotFound => OpsLoadError::Missing,
         _ => OpsLoadError::Unreadable,
     })?;
     let mut records = Vec::new();
+    let mut previous = "0".repeat(64);
     for line in BufReader::new(file).lines() {
         let line = line.map_err(|_| OpsLoadError::Unreadable)?;
         let record: OperatorActionRecord =
             serde_json::from_str(&line).map_err(|_| OpsLoadError::Malformed)?;
+        let computed = ops_action_hash(&record).map_err(|_| OpsLoadError::Malformed)?;
+        if record.prev_hash != previous || record.hash != computed {
+            return Err(OpsLoadError::ChainBroken {
+                at_op_id: record.op_id,
+            });
+        }
+        previous = computed;
         records.push(record);
     }
     Ok(records)
@@ -249,12 +289,24 @@ pub(crate) fn ops_audit(
     )
 }
 
-/// r2（§6.4 第 6 點）：包裝 `ops_receipt_verdict`，比對 actions 與已簽收 receipts。供 WP6 使用。
+/// r2（§6.4 第 6 點）：重算 actions 的內容 hash 後比對已簽收 receipts。供 WP6 使用。
 pub fn receipt_verdicts(
     actions: &[OperatorActionRecord],
     receipts: &[OpsChainReceipt],
 ) -> Vec<WitnessVerdict> {
-    thala_domain::intervention::ops_receipt_verdict(actions, receipts)
+    receipts
+        .iter()
+        .filter(|receipt| {
+            !actions.iter().any(|action| {
+                action.op_id == receipt.op_id
+                    && action.hash == receipt.head_hash
+                    && ops_action_hash(action).is_ok_and(|hash| hash == receipt.head_hash)
+            })
+        })
+        .map(|receipt| WitnessVerdict::OpsReceiptMismatch {
+            op_id: receipt.op_id.clone(),
+        })
+        .collect()
 }
 
 /// 唯讀載入已簽收 receipts 並以 `receipt_verdicts` 比對 actions。
@@ -276,6 +328,10 @@ pub fn audit_ops_file(
 ) -> (OperatorAuditVerdict, BTreeSet<String>) {
     match load_ops_actions(path) {
         Ok(actions) => ops_audit(&actions, classified_op_ids, decision_kinds, command_map),
+        Err(OpsLoadError::ChainBroken { at_op_id }) => (
+            OperatorAuditVerdict::ChainBroken { at_op_id },
+            BTreeSet::new(),
+        ),
         Err(_) => (OperatorAuditVerdict::Missing, BTreeSet::new()),
     }
 }
@@ -332,6 +388,9 @@ mod tests {
 
     #[test]
     fn receipt_verdicts_detects_mismatch() {
+        // 依 hook 的 Python json.dumps(sort_keys=True, separators=(',', ':')) 產生的固定值。
+        let first_hash = "e29f683f4b9e667bb2e503611408c72bae37de42621e53886614bebab4b254bb";
+        let second_hash = "3414220e5c2c23b9a94bcebaf6fd0135937d079163a3e919fa507d0865f5c91d";
         let actions = vec![
             OperatorActionRecord {
                 op_id: "1700000000000-1".to_owned(),
@@ -342,7 +401,7 @@ mod tests {
                 claim: None,
                 declared_purpose: None,
                 prev_hash: "0".repeat(64),
-                hash: "a".repeat(64),
+                hash: first_hash.to_owned(),
             },
             OperatorActionRecord {
                 op_id: "1700000000000-2".to_owned(),
@@ -352,20 +411,20 @@ mod tests {
                 mutating: true,
                 claim: None,
                 declared_purpose: None,
-                prev_hash: "a".repeat(64),
-                hash: "b".repeat(64),
+                prev_hash: first_hash.to_owned(),
+                hash: second_hash.to_owned(),
             },
         ];
         let matching_receipts = vec![
             OpsChainReceipt {
                 op_id: "1700000000000-1".to_owned(),
-                head_hash: "a".repeat(64),
+                head_hash: first_hash.to_owned(),
                 received_unix: 1_700_000_000,
                 received_seq: thala_domain::ids::Seq(1),
             },
             OpsChainReceipt {
                 op_id: "1700000000000-2".to_owned(),
-                head_hash: "b".repeat(64),
+                head_hash: second_hash.to_owned(),
                 received_unix: 1_700_000_001,
                 received_seq: thala_domain::ids::Seq(2),
             },

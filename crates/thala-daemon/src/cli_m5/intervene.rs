@@ -421,6 +421,10 @@ fn ops_load_refused(error: OpsLoadError) -> CliError {
         OpsLoadError::Missing => "檔案不存在",
         OpsLoadError::Unreadable => "無法讀取",
         OpsLoadError::Malformed => "格式錯誤",
+        OpsLoadError::ChainBroken { at_op_id } => {
+            eprintln!("ops.jsonl 雜湊鏈斷於 {at_op_id}，未分類清單不可信");
+            return CliError::Rejected("ops 鏈斷裂（REFUSED）");
+        }
     };
     eprintln!("ops.jsonl 唯讀匯入失敗：{reason}");
     CliError::Rejected("ops.jsonl 不存在、不可讀或格式錯誤（REFUSED）")

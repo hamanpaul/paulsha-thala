@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use sha2::{Digest, Sha256};
-use thala_domain::intervention::OperatorActionRecord;
+use thala_domain::intervention::{OperatorActionRecord, OperatorAuditVerdict, OpsChainReceipt};
 
 const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
@@ -213,6 +213,42 @@ fn verify_hash(record: &OperatorActionRecord, raw_line: &str) {
         record.hash, expected_hash,
         "hash does not match definition: sha256(prev_hash + \"\\n\" + json_without_hash)"
     );
+}
+
+/// F-OPS1：匯入與簽收驗證必須接受真 hook 的 Python JSON（含 Unicode／控制字元跳脫）。
+#[test]
+fn m5_ops1_real_hook_payload_hash_matches_import_and_receipt() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use thala_daemon::cli_m5::ops::{audit_ops_file, receipt_verdicts};
+
+    let env = TestEnv::new();
+    env.set_docker_exec_rc("hold 100\n");
+    let claim = "claim-中😀\u{7f}\u{85}\u{2028}\\\"\n\t\u{8}\u{c}\r";
+    for claim in ["ascii-claim", claim] {
+        let (code, stdout, stderr) = env.run_ctl(
+            &["exec", "cancel", "--claim", claim, "--reason", "fixture"],
+            None,
+        );
+        assert_eq!(code, 0, "{stdout}{stderr}");
+    }
+    let records = env.read_ops_records();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[1].claim.as_deref(), Some(claim));
+    let receipts: Vec<_> = records
+        .iter()
+        .map(|row| OpsChainReceipt {
+            op_id: row.op_id.clone(),
+            head_hash: row.hash.clone(),
+            received_unix: 1_700_000_000,
+            received_seq: thala_domain::ids::Seq(1),
+        })
+        .collect();
+    let classified = records.iter().map(|row| row.op_id.clone()).collect();
+    assert_eq!(
+        audit_ops_file(&env.ops_log_path(), &classified, &BTreeMap::new(), &[]),
+        (OperatorAuditVerdict::Clean, BTreeSet::new())
+    );
+    assert!(receipt_verdicts(&records, &receipts).is_empty());
 }
 
 struct MutatingCase<'a> {

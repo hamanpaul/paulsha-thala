@@ -2138,18 +2138,28 @@ fn ops_command_map() -> Vec<CommandClassRecord> {
     ]
 }
 
-/// (op_id, command, mutating, declared_purpose) → 串成 hash 鏈。hash＝sha256(prev|op_id|command)，只供測試；
-/// 判定只比對相鄰行的 prev_hash 與 hash。
+/// 依 ops hook 的序列化契約簽署 ASCII fixture；不呼叫待測的匯入或簽收驗證碼。
+fn sign_ops_record(record: &mut OperatorActionRecord) {
+    let mut payload = serde_json::to_value(&*record).expect("serialize ops payload");
+    payload.as_object_mut().unwrap().remove("hash");
+    let json = serde_json::to_string(&payload).unwrap();
+    assert!(
+        json.is_ascii(),
+        "non-ASCII fixtures must come from the real hook"
+    );
+    record.hash = format!(
+        "{:x}",
+        Sha256::digest(format!("{}\n{json}", record.prev_hash).as_bytes())
+    );
+}
+
+/// (op_id, command, mutating, declared_purpose) → 串成 hook 格式的 hash 鏈。
 fn ops_chain(specs: &[(&str, &str, bool, Option<&str>)]) -> Vec<OperatorActionRecord> {
     let mut previous = GENESIS_HASH.to_owned();
     specs
         .iter()
         .map(|(op_id, command, mutating, purpose)| {
-            let hash = format!(
-                "{:x}",
-                Sha256::digest(format!("{previous}|{op_id}|{command}").as_bytes())
-            );
-            let record = OperatorActionRecord {
+            let mut record = OperatorActionRecord {
                 op_id: (*op_id).to_owned(),
                 at_unix_ms: 1_700_000_000_000,
                 command: (*command).to_owned(),
@@ -2158,9 +2168,10 @@ fn ops_chain(specs: &[(&str, &str, bool, Option<&str>)]) -> Vec<OperatorActionRe
                 claim: None,
                 declared_purpose: purpose.map(str::to_owned),
                 prev_hash: previous.clone(),
-                hash: hash.clone(),
+                hash: String::new(),
             };
-            previous = hash;
+            sign_ops_record(&mut record);
+            previous = record.hash.clone();
             record
         })
         .collect()
@@ -2247,6 +2258,73 @@ fn m5_aud3_hash_chain_break_detected() {
             at_op_id: "op-3".to_owned(),
         },
         "刪中間一行必須是 ChainBroken，不得判 Clean"
+    );
+}
+
+#[test]
+fn m5_aud3_payload_rewrite_with_original_hash_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ops.jsonl");
+    let original = ops_chain(&[("1700000000000-0", "exec cancel", true, None)]);
+    let classified = BTreeSet::from([original[0].op_id.clone()]);
+    write_ops_log(&path, &original);
+    assert_eq!(
+        audit_ops_file(&path, &classified, &BTreeMap::new(), &ops_command_map()).0,
+        OperatorAuditVerdict::Clean
+    );
+
+    // 每次只改一個 payload 欄位，保留已記錄的 hash；第一項即審查所指的繞過方式。
+    for (field, value) in [
+        ("mutating", serde_json::json!(false)),
+        ("command", serde_json::json!("exec submit")),
+        ("claim", serde_json::json!("other-claim")),
+        ("declared_purpose", serde_json::json!("gc_readback")),
+        ("flag_names", serde_json::json!(["--force"])),
+        ("at_unix_ms", serde_json::json!(1_700_000_000_001_u64)),
+        ("op_id", serde_json::json!("1700000000000-1")),
+        ("prev_hash", serde_json::json!("a".repeat(64))),
+    ] {
+        let mut payload = serde_json::to_value(&original[0]).unwrap();
+        payload[field] = value;
+        let rewritten: OperatorActionRecord = serde_json::from_value(payload).unwrap();
+        let bytes = format!("{}\n", serde_json::to_string(&rewritten).unwrap());
+        fs::write(&path, &bytes).unwrap();
+        let (verdict, not_counted) =
+            audit_ops_file(&path, &classified, &BTreeMap::new(), &ops_command_map());
+        assert_eq!(
+            verdict,
+            OperatorAuditVerdict::ChainBroken {
+                at_op_id: rewritten.op_id,
+            },
+            "payload 欄位 {field} 被竄改，不能信任原 hash"
+        );
+        assert!(not_counted.is_empty());
+        assert_eq!(fs::read_to_string(&path).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn m5_aud3_truncated_prefix_is_rejected_at_genesis() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ops.jsonl");
+    let chain = ops_chain(&[
+        ("1700000000000-0", "exec submit", true, None),
+        ("1700000000000-1", "exec submit", true, None),
+        ("1700000000000-2", "exec submit", true, None),
+    ]);
+    // 剩餘每行的內容 hash 與相鄰鏈都正確，唯首行未接 genesis。
+    write_ops_log(&path, &chain[1..]);
+    assert_eq!(
+        audit_ops_file(
+            &path,
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &ops_command_map()
+        )
+        .0,
+        OperatorAuditVerdict::ChainBroken {
+            at_op_id: chain[1].op_id.clone(),
+        }
     );
 }
 
@@ -2535,19 +2613,7 @@ fn chain_of(rows: &[OpRow]) -> Vec<OperatorActionRecord> {
     let mut previous = GENESIS_HASH.to_owned();
     rows.iter()
         .map(|row| {
-            let hash = format!(
-                "{:x}",
-                Sha256::digest(
-                    format!(
-                        "{previous}|{}|{}|{}",
-                        row.op_id,
-                        row.command,
-                        row.flags.join(",")
-                    )
-                    .as_bytes()
-                )
-            );
-            let record = OperatorActionRecord {
+            let mut record = OperatorActionRecord {
                 op_id: row.op_id.clone(),
                 at_unix_ms: 1_700_000_000_000,
                 command: row.command.clone(),
@@ -2556,9 +2622,10 @@ fn chain_of(rows: &[OpRow]) -> Vec<OperatorActionRecord> {
                 claim: row.claim.clone(),
                 declared_purpose: row.purpose.clone(),
                 prev_hash: previous.clone(),
-                hash: hash.clone(),
+                hash: String::new(),
             };
-            previous = hash;
+            sign_ops_record(&mut record);
+            previous = record.hash.clone();
             record
         })
         .collect()
@@ -3274,6 +3341,46 @@ fn m5_int9_gray_zone_table_classification() {
 }
 
 // ---- WP5-9：F-OPS1 ops 鏈簽收（`thala ops receipt`）與簽收比對（§6.4 第 6 點、§4.14）----
+
+#[test]
+fn m5_ops1_payload_rewrite_with_original_receipt_is_rejected() {
+    let runtime = common::TestRuntime::new().unwrap();
+    let path = runtime.root.path().join("ops.jsonl");
+    let config = config_with_ops_log(&runtime, Some(&path));
+    let state = thala_store::connection::open_path(common::cli::state_db(&config)).unwrap();
+    let mut chain = ops_chain(&[("1700000000000-0", "exec cancel", true, None)]);
+    thala_store::write::record_ops_chain_receipt(
+        &state,
+        &chain[0].op_id,
+        &chain[0].hash,
+        1_700_000_000,
+    )
+    .unwrap();
+    let receipts = thala_store::facts::load_ops_chain_receipts(&state).unwrap();
+    assert!(receipt_verdicts(&chain, &receipts).is_empty());
+
+    chain[0].mutating = false;
+    assert_eq!(
+        receipt_verdicts(&chain, &receipts),
+        vec![WitnessVerdict::OpsReceiptMismatch {
+            op_id: chain[0].op_id.clone(),
+        }],
+        "保留 op_id/hash/prev_hash 不能使竄改的已簽收 payload 通過"
+    );
+    write_ops_log(&path, &chain);
+    let before = fs::read(&path).unwrap();
+    let output = common::cli::run(&runtime, &config, &["intervene", "unclassified"]).unwrap();
+    assert_eq!(output.status.code(), Some(3), "{}", stderr_text(&output));
+    assert!(stderr_text(&output).contains("REFUSED"));
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!(
+        thala_store::facts::load_ops_chain_receipts(&state).unwrap(),
+        receipts
+    );
+    assert!(thala_store::facts::load_interventions(&state)
+        .unwrap()
+        .is_empty());
+}
 
 #[test]
 fn m5_ops1_chain_receipt_detects_rewrite_before_receipt() {

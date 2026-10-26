@@ -20,6 +20,9 @@ use common::{daemon_config, TestRuntime};
 #[cfg(target_os = "linux")]
 mod m5_isolation_parallel;
 
+#[cfg(target_os = "linux")]
+mod m5_egress_provider;
+
 // F-AUD11 CLI 邊界：uid-probe 必須有自己的無參數 clap 子命令，不能落回任意尾隨參數 stub。
 #[test]
 fn m5_aud11_exec_root_m5_items_fixed_argv_no_free_params() {

@@ -340,7 +340,8 @@ fn harvest_job(
     // M5 first-review quality（§10.4 第 2～3 點）：每份 reviewer evidence 配一列 review_quality，
     // 與 evidence 同一 harvest 交易寫入（HarvestRecord.quality）。quality 解析永不失敗（parse_quality_block
     // 一律回 Missing），不影響 verdict；重放（AlreadyCollected）時 store 不寫列，避免 F-RQ5 多出列。
-    let quality_record = evidence.as_ref().and_then(|evidence| {
+    #[allow(unused_mut)]
+    let mut quality_record = evidence.as_ref().and_then(|evidence| {
         build_reviewer_quality_record(
             &facts.jobs,
             job,
@@ -374,7 +375,8 @@ fn harvest_job(
             );
         }
     }
-    let (candidate, candidate_touched_paths) = builder_candidate_at_harvest(
+    #[allow(unused_mut)]
+    let (mut candidate, mut candidate_touched_paths) = builder_candidate_at_harvest(
         connection,
         git,
         &config.paths,
@@ -385,7 +387,8 @@ fn harvest_job(
         terminal.as_ref(),
         &mut result,
     )?;
-    let planner_plan = planner_plan_output(&facts.claim.id, job, &result);
+    #[allow(unused_mut)]
+    let mut planner_plan = planner_plan_output(&facts.claim.id, job, &result);
     let (settle, release) = settlement_entries(connection, job)?;
     // Core must never traverse job HOME (0700, owned by a different UID).
     // Optional telemetry errors must not hold terminal collection or settlement hostage.
@@ -410,7 +413,8 @@ fn harvest_job(
         config.weekly_quota_ttl_secs,
         runtime.launched_unix,
     );
-    let capability = matches!(launch.kind, thala_domain::job::LaunchKind::Harness)
+    #[allow(unused_mut)]
+    let mut capability = matches!(launch.kind, thala_domain::job::LaunchKind::Harness)
         .then(|| {
             let current = facts.snapshots.get(&SnapshotKind::AgentCapability);
             capability_after_job(
@@ -422,14 +426,27 @@ fn harvest_job(
         })
         .flatten();
     // §13.4 agent 結束後檢查點（WP8）：程序樹結束、harvest 交易開始前，以同一租約 UID 跑
-    // AgentExited 探針寫列，並與 BeforeAgent 列比對判定。非 Clean 只記錄 verdict（suspect／
-    // blocked 落地為較晚的子任務），不在此阻擋 harvest 交易本身。探針接沿用 isolation_run
-    //（unix-only），故只在 unix 編譯。
+    // AgentExited 探針寫列，並與 BeforeAgent 列比對判定。非 Clean 標記失敗、清除成果，
+    // 衍生 IsolationLeak doctor，使 claim 進 blocked（§9.1 第 6 點、F-ISO5）。
     #[cfg(unix)]
-    {
-        let _ = crate::harvest::m5_probe_harvest::run_agent_exited_isolation(
+    if config.deployment == crate::config::DeploymentKind::Container {
+        let verdict = crate::harvest::m5_probe_harvest::run_agent_exited_isolation(
             connection, config, &job.r#ref,
         );
+        if !matches!(verdict, thala_domain::trial::IsolationVerdict::Clean) {
+            result.outcome =
+                thala_domain::job::JobOutcome::Failed(thala_domain::job::FailureClass::Sandbox);
+            if job.persona == thala_domain::persona::Persona::Builder {
+                let _ =
+                    record_unretained_builder_output(connection, job, &launch, terminal.as_ref());
+            }
+            candidate = None;
+            candidate_touched_paths = None;
+            evidence = None;
+            quality_record = None;
+            planner_plan = Ok(None);
+            capability = None;
+        }
     }
     let record = HarvestRecord {
         job: job.r#ref.clone(),
@@ -4906,12 +4923,11 @@ mod tests {
 /// daemon 在「程序樹結束、harvest 交易開始前」（`harvest_job` 的 `harvest_job_result_with_capability…`
 /// 寫入之前）以同一租約 UID 再跑一次探針（`checkpoint=agent_exited`）、寫入 `isolation_probes`，並呼叫
 /// [`crate::isolation_run::job_isolation_verdict`] 與 `BeforeAgent` 列比對：不一致 → `Diverged`、兩側都
-/// 洩漏 → `Leak`、一致 → `Clean`。非 Clean 只以 `eprintln` 記錄 verdict（suspect／blocked 落地、doctor 衍生
-/// 為較晚的子任務，本檔不處理）。
+/// 洩漏 → `Leak`、一致 → `Clean`。非 Clean 標記失敗、清除成果、衍生 IsolationLeak doctor，使 claim 進 blocked（§9.1 第 6 點、F-ISO5）。
 ///
 /// 探針接沿用 `isolation_run`（unix-only 的 fork＋setuid＋pipe 模型），故整個子模組為 `#[cfg(unix)]`。
 #[cfg(unix)]
-mod m5_probe_harvest {
+pub(crate) mod m5_probe_harvest {
     use std::io;
     use std::path::{Path, PathBuf};
 
@@ -4930,8 +4946,8 @@ mod m5_probe_harvest {
     /// §13.4 agent 結束後檢查點（WP8）：harvest 交易開始前調用。
     ///
     /// 以同一租約 UID 跑 `AgentExited` 探針寫列（探針失敗或無租約都不寫列），再呼叫
-    /// [`crate::isolation_run::job_isolation_verdict`] 判定；非 Clean 時 `eprintln` 記錄 verdict，
-    /// 不標 suspect／blocked、不衍生 doctor。
+    /// [`crate::isolation_run::job_isolation_verdict`] 判定；非 Clean 時記錄 verdict
+    /// 並產生 `IsolationLeak` doctor 寫入 `daemon-doctor.json`（§9.1 第 6 點、F-ISO5）。
     pub(crate) fn run_agent_exited_isolation(
         connection: &rusqlite::Connection,
         config: &DaemonConfig,
@@ -4949,18 +4965,82 @@ mod m5_probe_harvest {
                 "[thala] agent-exited isolation verdict for {}@{}: {verdict:?}",
                 job.job, job.attempt
             );
+            let claim = claim_of(connection, job).ok();
+            record_isolation_doctor(config, claim.as_deref(), job, &verdict);
         }
         verdict
     }
 
-    /// 以同一租約 UID 跑 `AgentExited` 探針並寫入 `isolation_probes` 一列（fail-closed：失敗不寫列）。
+    fn record_isolation_doctor(
+        config: &DaemonConfig,
+        claim: Option<&str>,
+        job: &JobRef,
+        verdict: &IsolationVerdict,
+    ) {
+        use thala_domain::ids::ClaimId;
+        use thala_domain::projection::{DoctorEntry, DoctorKind};
+
+        let path = Path::new(&config.paths.state_dir).join("daemon-doctor.json");
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut entries = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Vec<DoctorEntry>>(&bytes).ok())
+            .unwrap_or_default();
+        let detail = match verdict {
+            IsolationVerdict::Leak { paths, .. } => {
+                format!("隔離探針發現洩漏：{}", paths.join(", "))
+            }
+            IsolationVerdict::Residue { count, .. } => {
+                format!("隔離探針發現殘留檔案：{count} 筆")
+            }
+            IsolationVerdict::Missing { .. } => "缺少隔離探針檢查點紀錄".to_string(),
+            IsolationVerdict::Diverged { .. } => {
+                "BeforeAgent 與 AgentExited 探針結果不一致（權限在執行期間遭變更）".to_string()
+            }
+            IsolationVerdict::Clean => return,
+        };
+        let entry = DoctorEntry {
+            kind: DoctorKind::IsolationLeak,
+            claim: claim.map(ClaimId::from),
+            job: Some(job.clone()),
+            detail,
+        };
+        if !entries.contains(&entry) {
+            entries.push(entry);
+            let _ = crate::envelope_io::write_doctor_entries(
+                Path::new(&config.paths.state_dir),
+                &entries,
+            );
+        }
+    }
+
+    /// 以同一租約 UID 跑 `AgentExited` 探針並寫入 `isolation_probes` 一列（已有列時不重寫、失敗不寫列）。
     fn record_agent_exited_probe(
         connection: &rusqlite::Connection,
         config: &DaemonConfig,
         job: &JobRef,
-    ) -> Result<IsolationProbeRecord, ProbeError> {
+    ) -> Result<Option<IsolationProbeRecord>, ProbeError> {
+        if has_agent_exited_probe(connection, job)? {
+            return Ok(None);
+        }
         let spec = agent_exited_spec(connection, config, job)?;
-        record_probe(connection, job, JobCheckpointKind::AgentExited, &spec)
+        record_probe(connection, job, JobCheckpointKind::AgentExited, &spec).map(Some)
+    }
+
+    fn has_agent_exited_probe(
+        connection: &rusqlite::Connection,
+        job: &JobRef,
+    ) -> Result<bool, ProbeError> {
+        let exists: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM isolation_probes WHERE job_id = ?1 AND attempt = ?2 AND checkpoint = 'agent_exited')",
+                params![job.job.as_ref(), job.attempt],
+                |row| row.get(0),
+            )
+            .map_err(|error| ProbeError::Store(thala_store::connection::StoreError::from(error)))?;
+        Ok(exists)
     }
 
     /// 組建 `AgentExited` 探針的 [`ProbeSpec`]（peer／self_dirs 與 BeforeAgent 相同，只 checkpoint 不同）。

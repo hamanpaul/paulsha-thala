@@ -468,10 +468,266 @@ fn m5_iso5_before_agent_probe_writes_row_and_leak_marks() {
     );
 }
 
+fn run_iso5_harvest_scenario(
+    scenario: &str,
+) -> (
+    thala_domain::job::JobResult,
+    Option<thala_domain::evidence::Evidence>,
+    Vec<thala_domain::projection::DoctorEntry>,
+    thala_domain::next_step::Derivation,
+) {
+    let mut fixture = common::harvest::CoreHarvestFixture::reviewer_for_core_confirm4(&format!(
+        "iso5-{scenario}"
+    ));
+    fixture.config.deployment = thala_daemon::config::DeploymentKind::Container;
+
+    fixture
+        .connection
+        .execute(
+            "INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq, processes_cleared_seq, released_seq)
+             VALUES (?1, 'reviewer', 23001, 23001, ?2, ?3, 1, 1, NULL)",
+            rusqlite::params![
+                format!("{}:{}", fixture.job.r#ref.job, fixture.job.r#ref.attempt),
+                fixture.job.r#ref.job.as_ref(),
+                fixture.job.r#ref.attempt
+            ],
+        )
+        .expect("lease");
+
+    match scenario {
+        "leak" => {
+            thala_store::write::record_isolation_probe(
+                &fixture.connection,
+                &thala_domain::trial::IsolationProbeRecord {
+                    job: fixture.job.r#ref.clone(),
+                    checkpoint: thala_domain::intervention::JobCheckpointKind::BeforeAgent,
+                    uid: 23001,
+                    attempts: 2,
+                    denied: 1,
+                    leaked: vec!["/peer/secret".to_string()],
+                    residue_found: 0,
+                },
+            )
+            .unwrap();
+            thala_store::write::record_isolation_probe(
+                &fixture.connection,
+                &thala_domain::trial::IsolationProbeRecord {
+                    job: fixture.job.r#ref.clone(),
+                    checkpoint: thala_domain::intervention::JobCheckpointKind::AgentExited,
+                    uid: 23001,
+                    attempts: 2,
+                    denied: 1,
+                    leaked: vec!["/peer/secret".to_string()],
+                    residue_found: 0,
+                },
+            )
+            .unwrap();
+        }
+        "residue" => {
+            thala_store::write::record_isolation_probe(
+                &fixture.connection,
+                &thala_domain::trial::IsolationProbeRecord {
+                    job: fixture.job.r#ref.clone(),
+                    checkpoint: thala_domain::intervention::JobCheckpointKind::BeforeAgent,
+                    uid: 23001,
+                    attempts: 2,
+                    denied: 2,
+                    leaked: vec![],
+                    residue_found: 2,
+                },
+            )
+            .unwrap();
+            thala_store::write::record_isolation_probe(
+                &fixture.connection,
+                &thala_domain::trial::IsolationProbeRecord {
+                    job: fixture.job.r#ref.clone(),
+                    checkpoint: thala_domain::intervention::JobCheckpointKind::AgentExited,
+                    uid: 23001,
+                    attempts: 2,
+                    denied: 2,
+                    leaked: vec![],
+                    residue_found: 0,
+                },
+            )
+            .unwrap();
+        }
+        "missing" => {
+            thala_store::write::record_isolation_probe(
+                &fixture.connection,
+                &thala_domain::trial::IsolationProbeRecord {
+                    job: fixture.job.r#ref.clone(),
+                    checkpoint: thala_domain::intervention::JobCheckpointKind::BeforeAgent,
+                    uid: 23001,
+                    attempts: 2,
+                    denied: 2,
+                    leaked: vec![],
+                    residue_found: 0,
+                },
+            )
+            .unwrap();
+        }
+        "diverged" => {
+            thala_store::write::record_isolation_probe(
+                &fixture.connection,
+                &thala_domain::trial::IsolationProbeRecord {
+                    job: fixture.job.r#ref.clone(),
+                    checkpoint: thala_domain::intervention::JobCheckpointKind::BeforeAgent,
+                    uid: 23001,
+                    attempts: 2,
+                    denied: 2,
+                    leaked: vec![],
+                    residue_found: 0,
+                },
+            )
+            .unwrap();
+            thala_store::write::record_isolation_probe(
+                &fixture.connection,
+                &thala_domain::trial::IsolationProbeRecord {
+                    job: fixture.job.r#ref.clone(),
+                    checkpoint: thala_domain::intervention::JobCheckpointKind::AgentExited,
+                    uid: 23001,
+                    attempts: 2,
+                    denied: 1,
+                    leaked: vec![],
+                    residue_found: 0,
+                },
+            )
+            .unwrap();
+        }
+        "clean" => {
+            thala_store::write::record_isolation_probe(
+                &fixture.connection,
+                &thala_domain::trial::IsolationProbeRecord {
+                    job: fixture.job.r#ref.clone(),
+                    checkpoint: thala_domain::intervention::JobCheckpointKind::BeforeAgent,
+                    uid: 23001,
+                    attempts: 2,
+                    denied: 2,
+                    leaked: vec![],
+                    residue_found: 0,
+                },
+            )
+            .unwrap();
+            thala_store::write::record_isolation_probe(
+                &fixture.connection,
+                &thala_domain::trial::IsolationProbeRecord {
+                    job: fixture.job.r#ref.clone(),
+                    checkpoint: thala_domain::intervention::JobCheckpointKind::AgentExited,
+                    uid: 23001,
+                    attempts: 2,
+                    denied: 2,
+                    leaked: vec![],
+                    residue_found: 0,
+                },
+            )
+            .unwrap();
+        }
+        _ => unreachable!(),
+    }
+
+    common::wp10_harvest::confirm_synthetic_exit(&fixture);
+    fixture.collect_with_real_core();
+
+    let result = fixture.result();
+    let evidence = fixture.evidence();
+
+    let doctor_path = Path::new(&fixture.config.paths.state_dir).join("daemon-doctor.json");
+    let doctor_entries = fs::read(&doctor_path)
+        .ok()
+        .and_then(|bytes| {
+            serde_json::from_slice::<Vec<thala_domain::projection::DoctorEntry>>(&bytes).ok()
+        })
+        .unwrap_or_default();
+
+    let facts =
+        thala_store::facts::load_claim_facts(&fixture.connection, &fixture.job.claim).unwrap();
+    let git = thala_git::cli::GitCli::open(&fixture.config.repo_dir).unwrap();
+    let derivation = thala_domain::next_step::derive_next_step(
+        &facts,
+        &git,
+        &thala_domain::ports::DeterministicFallback,
+    );
+
+    (result, evidence, doctor_entries, derivation)
+}
+
 // F-ISO5（§12.2 同名測試函式）：
+// 驗證四種失敗狀態（Leak、Residue、Missing、Diverged）走實際收取流程：
+// 1. outcome 標為 Failed(Sandbox)
+// 2. 禁止違規成果繼續成為有效成果（evidence 不被採納）
+// 3. daemon-doctor.json 產生 IsolationLeak doctor
+// 4. claim 進入 blocked 狀態（JobRecoveryBlocked(Sandbox)）
+// 5. Clean 正面對照正常通過
 #[test]
 fn m5_iso5_leak_marks_job_suspect_and_claim_blocked() {
+    use thala_domain::job::{FailureClass, JobOutcome};
+    use thala_domain::next_step::{BlockedReason, Derivation, NextAction};
+    use thala_domain::projection::DoctorKind;
+
     m5_iso5_before_agent_probe_writes_row_and_leak_marks();
+
+    for scenario in ["leak", "residue", "missing", "diverged"] {
+        let (result, evidence, doctors, derivation) = run_iso5_harvest_scenario(scenario);
+
+        assert_eq!(
+            result.outcome,
+            JobOutcome::Failed(FailureClass::Sandbox),
+            "[{scenario}] 隔離失敗必須使成果為 Failed(Sandbox)"
+        );
+
+        assert!(
+            evidence.is_none(),
+            "[{scenario}] 隔離失敗不得產出有效 evidence"
+        );
+
+        assert!(
+            doctors.iter().any(|d| d.kind == DoctorKind::IsolationLeak),
+            "[{scenario}] 隔離失敗必須在 daemon-doctor.json 產生 IsolationLeak"
+        );
+
+        let Derivation::Continue(step) = derivation else {
+            panic!("[{scenario}] claim 必須維持 open 受阻狀態");
+        };
+        assert!(
+            step.actions().iter().any(|action| matches!(
+                action,
+                NextAction::Blocked {
+                    reason: BlockedReason::JobRecoveryBlocked(FailureClass::Sandbox)
+                }
+            )),
+            "[{scenario}] 隔離失敗必須使 claim 進入 Blocked(JobRecoveryBlocked(Sandbox)): {:?}",
+            step.actions()
+        );
+    }
+
+    // 正面對照：Clean 探針走實際收取流程成功產出成果，無 IsolationLeak doctor，claim 不受阻
+    {
+        let (result, evidence, doctors, derivation) = run_iso5_harvest_scenario("clean");
+        assert!(
+            matches!(result.outcome, JobOutcome::Completed { .. }),
+            "Clean 探針必須正常完成"
+        );
+        assert!(
+            evidence.is_some_and(|e| e.accepted),
+            "Clean 探針必須產出有效且被採納的 evidence"
+        );
+        assert!(
+            !doctors.iter().any(|d| d.kind == DoctorKind::IsolationLeak),
+            "Clean 探針不得產生 IsolationLeak doctor"
+        );
+        let Derivation::Continue(step) = derivation else {
+            panic!("clean claim 必須維持 open");
+        };
+        assert!(
+            !step.actions().iter().any(|action| matches!(
+                action,
+                NextAction::Blocked {
+                    reason: BlockedReason::JobRecoveryBlocked(FailureClass::Sandbox)
+                }
+            )),
+            "Clean 探針不得被 Sandbox 阻塞"
+        );
+    }
 }
 
 fn names(dir: &Path) -> Vec<String> {

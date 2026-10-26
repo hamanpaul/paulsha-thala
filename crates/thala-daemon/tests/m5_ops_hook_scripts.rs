@@ -397,10 +397,19 @@ fn m5_aud1_ops_log_appended_for_mutating_commands_stub() {
         &["logs"],
         &["doctor"],
         &["exec", "status"],
+        &["exec", "--config", "PRIVATE_RO_CONFIG_VALUE", "status"],
         &["exec", "inspect", "--claim", "claim-1", "job@1"],
         &["exec", "events"],
         &["exec", "report"],
         &["exec", "trial", "lane", "status"],
+        &[
+            "exec",
+            "trial",
+            "--config",
+            "PRIVATE_RO_CONFIG_VALUE",
+            "lane",
+            "status",
+        ],
         &["exec", "trial", "preflight"],
         &["m5", "watch"],
         &["m5", "preflight"],
@@ -428,14 +437,19 @@ fn m5_aud5_ops_log_records_no_flag_values_or_stdin() {
 fn m5_aud5_ops_log_records_no_flag_values_or_stdin_stub() {
     let env = TestEnv::new();
 
+    let secret_config = "PRIVATE_CONFIG_VALUE_secret_cfg_789";
     let secret_val = "secret_value_123_xyz";
     let secret_pwd = "super_secret_pwd_456_abc";
     let secret_token = "bearer_token_xyz_987";
     let secret_stdin = "stdin_super_secret_data_42";
 
+    // 反例（審查 finding #2）：全域 --config 位於子命令 submit 之前，旗標值不得進入 command 或 ops.jsonl
     let args = &[
         "exec",
+        "--config",
+        secret_config,
         "submit",
+        "--smoke",
         "--claim",
         "claim-safe",
         "--secret-token",
@@ -451,6 +465,10 @@ fn m5_aud5_ops_log_records_no_flag_values_or_stdin_stub() {
     let raw_content = fs::read_to_string(env.ops_log_path()).unwrap_or_default();
 
     // 絕不記旗標值、不記 stdin
+    assert!(
+        !raw_content.contains(secret_config),
+        "ops.jsonl must not contain pre-subcommand --config flag value: {raw_content}"
+    );
     assert!(
         !raw_content.contains(secret_val),
         "ops.jsonl must not contain secret flag value"
@@ -468,15 +486,44 @@ fn m5_aud5_ops_log_records_no_flag_values_or_stdin_stub() {
         "ops.jsonl must not contain stdin content"
     );
 
-    // 檢查欄位正確性
+    // 檢查欄位正確性（command 必須正確辨識為 exec submit，而非 exec <config_value>）
     let records = env.read_ops_records();
     assert_eq!(records.len(), 1);
     let rec = &records[0];
+    assert_eq!(rec.command, "exec submit");
     assert_eq!(rec.claim.as_deref(), Some("claim-safe"));
+    assert!(rec.flag_names.contains(&"--config".to_owned()));
+    assert!(rec.flag_names.contains(&"--smoke".to_owned()));
     assert!(rec.flag_names.contains(&"--claim".to_owned()));
     assert!(rec.flag_names.contains(&"--secret-token".to_owned()));
     assert!(rec.flag_names.contains(&"--password".to_owned()));
     assert!(rec.flag_names.contains(&"--auth-token".to_owned()));
+
+    // 子命令層級之間夾帶 --config 亦不得外洩設定值或破壞多層子命令分類
+    let secret_nested_cfg = "PRIVATE_NESTED_CONFIG_VALUE_999";
+    let nested_args = &[
+        "exec",
+        "trial",
+        "--config",
+        secret_nested_cfg,
+        "lane",
+        "open",
+        "--kind",
+        "coverage",
+        "--reason",
+        secret_val,
+        "--signoff",
+        secret_token,
+    ];
+    env.run_ctl(nested_args, None);
+    let raw_after = fs::read_to_string(env.ops_log_path()).unwrap_or_default();
+    assert!(
+        !raw_after.contains(secret_nested_cfg),
+        "ops.jsonl must not contain nested --config flag value: {raw_after}"
+    );
+    let records = env.read_ops_records();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[1].command, "exec trial lane open");
 }
 
 #[test]

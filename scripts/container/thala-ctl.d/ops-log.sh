@@ -8,6 +8,18 @@
 #
 # hash 定義：sha256(prev_hash + "\n" + 不含 hash 欄的 JSON 行文字)
 
+# 判定是否為不帶值的布林旗標；其餘非 `=` 形式的旗標視為帶值旗標，解析時跳過下一個 token（旗標值）。
+thala_ctl_ops_is_bool_flag() {
+  case "$1" in
+    -h|--help|-V|--version|--json|--text|--quiet|--smoke|--runtime|--strict|--exit-gate|--agents|--skills|--forge|--repair|--wait|--reopen|--accept-loss|--force|--cohort|--finalize|--bypass-audit|--fresh|--resume-fresh|--intake-closed|--crash|--if-same|--dry-run|--recover|--introduce-break|--rc-subset|--fake)
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
 thala_ctl_is_readonly() {
   local cmd="${1:-help}"
   shift || true
@@ -15,37 +27,52 @@ thala_ctl_is_readonly() {
     help|-h|--help|health|logs|doctor)
       return 0
       ;;
+  esac
+
+  local -a pos=()
+  local has_finalize=0
+  while [[ $# -gt 0 ]]; do
+    local tok="$1"
+    shift
+    if [[ "$tok" == "--" ]]; then
+      break
+    fi
+    if [[ "$tok" == -* ]]; then
+      local flag_name="${tok%%=*}"
+      if [[ "$flag_name" == "--finalize" ]]; then
+        has_finalize=1
+      fi
+      if [[ "$tok" != *=* ]] && ! thala_ctl_ops_is_bool_flag "$tok"; then
+        if [[ $# -gt 0 ]]; then
+          shift
+        fi
+      fi
+    else
+      pos+=("$tok")
+    fi
+  done
+
+  case "$cmd" in
     exec)
-      local sub="${1:-}"
+      local sub="${pos[0]:-}"
       case "$sub" in
         status|inspect|events)
           return 0
           ;;
         report)
-          for arg in "$@"; do
-            if [[ "$arg" == "--finalize" ]]; then
-              return 1
-            fi
-          done
+          if [[ "$has_finalize" -eq 1 ]]; then
+            return 1
+          fi
           return 0
           ;;
         trial)
-          shift || true
-          local subcmds=()
-          local arg
-          for arg in "$@"; do
-            if [[ "$arg" == -* ]]; then
-              break
-            fi
-            subcmds+=("$arg")
-          done
-          if [[ "${subcmds[0]:-}" == "preflight" ]]; then
+          if [[ "${pos[1]:-}" == "preflight" ]]; then
             return 0
           fi
-          local n="${#subcmds[@]}"
-          if (( n >= 1 )); then
+          local n="${#pos[@]}"
+          if (( n >= 2 )); then
             local last_idx=$((n - 1))
-            if [[ "${subcmds[last_idx]}" == "status" ]]; then
+            if [[ "${pos[last_idx]}" == "status" ]]; then
               return 0
             fi
           fi
@@ -54,13 +81,13 @@ thala_ctl_is_readonly() {
       esac
       ;;
     m5)
-      local sub="${1:-}"
+      local sub="${pos[0]:-}"
       case "$sub" in
         watch|preflight)
           return 0
           ;;
         egress-capture)
-          if [[ "${2:-}" == "status" ]]; then
+          if [[ "${pos[1]:-}" == "status" ]]; then
             return 0
           fi
           ;;
@@ -258,26 +285,75 @@ cmd = sys.argv[2]
 args = sys.argv[3:]
 all_tokens = [cmd] + args
 
-# 1. 抽取 flag_names 與 claim
+# 不帶值的布林旗標集合；其餘非 `=` 形式的旗標皆視為帶值旗標，掃描時跳過其旗標值 token，
+# 確保旗標值（如全域 `--config <PATH>`）不會進入 `pos`／`command`（§6.4(1)、F-AUD5）。
+BOOLEAN_FLAGS = {
+    "-h",
+    "--help",
+    "-V",
+    "--version",
+    "--json",
+    "--text",
+    "--quiet",
+    "--smoke",
+    "--runtime",
+    "--strict",
+    "--exit-gate",
+    "--agents",
+    "--skills",
+    "--forge",
+    "--repair",
+    "--wait",
+    "--reopen",
+    "--accept-loss",
+    "--force",
+    "--cohort",
+    "--finalize",
+    "--bypass-audit",
+    "--fresh",
+    "--resume-fresh",
+    "--intake-closed",
+    "--crash",
+    "--if-same",
+    "--dry-run",
+    "--recover",
+    "--introduce-break",
+    "--rc-subset",
+    "--fake",
+}
+
+# 1. 依參數語法抽取 flag_names、claim，並跳過旗標值收集命令位置 token
 flag_names = []
 claim = None
+pos = []
 i = 0
 while i < len(all_tokens):
     tok = all_tokens[i]
+    if tok == "--":
+        break
     if tok.startswith("-"):
         if "=" in tok:
             name, val = tok.split("=", 1)
             flag_names.append(name)
             if name in ("--claim", "--claim-id") and claim is None:
                 claim = val
+            i += 1
         else:
             flag_names.append(tok)
-            if tok in ("--claim", "--claim-id") and claim is None and i + 1 < len(all_tokens):
-                claim = all_tokens[i + 1]
-    i += 1
+            if tok in BOOLEAN_FLAGS:
+                i += 1
+            elif i + 1 < len(all_tokens):
+                val = all_tokens[i + 1]
+                if tok in ("--claim", "--claim-id") and claim is None:
+                    claim = val
+                i += 2
+            else:
+                i += 1
+    else:
+        pos.append(tok)
+        i += 1
 
 # 2. 抽取 command
-pos = [t for t in all_tokens if not t.startswith("-")]
 if not pos:
     command = cmd
 elif pos[0] == "exec":

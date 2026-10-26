@@ -17,6 +17,7 @@ use thala_domain::forge::{
 use thala_domain::ids::Seq;
 use thala_domain::intervention::ForgeIssueRecord;
 use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
+use thala_domain::trial::{ProviderKind, ProviderThrottleRecord};
 
 use crate::config::{DaemonConfig, ForgeAccessRecord};
 
@@ -745,11 +746,41 @@ where
         preserve_cached_snapshot,
     )
     .map_err(store_error)?;
+    record_github_throttle(connection, &response, completed_unix)?;
     Ok(if needs_unconditional_retry {
         RequestDisposition::NeedsUnconditionalRetry
     } else {
         RequestDisposition::Finished
     })
+}
+
+fn record_github_throttle(
+    connection: &rusqlite::Connection,
+    response: &ForgeResponseKind,
+    completed_unix: u64,
+) -> io::Result<()> {
+    let retry_after_secs = match response {
+        ForgeResponseKind::TooManyRequests {
+            retry_after_secs, ..
+        } => *retry_after_secs,
+        ForgeResponseKind::Forbidden {
+            retry_after_secs,
+            reset_unix,
+        } if retry_after_secs.is_some() || reset_unix.is_some() => *retry_after_secs,
+        _ => return Ok(()),
+    };
+    thala_store::write::record_provider_throttle(
+        connection,
+        &ProviderThrottleRecord {
+            id: String::new(),
+            provider: ProviderKind::Github,
+            observed_unix: completed_unix,
+            retry_after_secs: retry_after_secs.map(|secs| u32::try_from(secs).unwrap_or(u32::MAX)),
+            job: None,
+        },
+    )
+    .map_err(store_error)?;
+    Ok(())
 }
 
 fn validated_snapshot(body: SnapshotBody, observed_seq: Seq) -> Option<Snapshot> {

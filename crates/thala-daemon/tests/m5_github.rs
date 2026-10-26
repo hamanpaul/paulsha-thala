@@ -1,3 +1,6 @@
+#[cfg(all(unix, feature = "test-support"))]
+mod common;
+
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fs;
@@ -388,4 +391,226 @@ fn s8_fake_gh_etag_reuse_304_budget_accounting() {
         vec![(3_600, 2, 1, 0)],
         "Thala charges both requests, including 304"
     );
+}
+
+#[test]
+fn m5_thr5_github_throttle_response_classification() {
+    use thala_domain::trial::ProviderKind;
+
+    // Catch missing 429 events, a permission-only 403 counted as throttling, a dropped
+    // reset-only 403, or truncation of Retry-After when converting to the store contract.
+    let cases = [
+        (
+            ForgeResponseKind::Forbidden {
+                retry_after_secs: Some(120),
+                reset_unix: None,
+            },
+            Some(Some(120)),
+        ),
+        (
+            ForgeResponseKind::Forbidden {
+                retry_after_secs: None,
+                reset_unix: Some(4_000),
+            },
+            Some(None),
+        ),
+        (
+            ForgeResponseKind::Forbidden {
+                retry_after_secs: Some(0),
+                reset_unix: None,
+            },
+            Some(Some(0)),
+        ),
+        (
+            ForgeResponseKind::Forbidden {
+                retry_after_secs: None,
+                reset_unix: None,
+            },
+            None,
+        ),
+        (
+            ForgeResponseKind::TooManyRequests {
+                retry_after_secs: None,
+                reset_unix: None,
+            },
+            Some(None),
+        ),
+        (
+            ForgeResponseKind::TooManyRequests {
+                retry_after_secs: Some(u64::from(u32::MAX) + 1),
+                reset_unix: None,
+            },
+            Some(Some(u32::MAX)),
+        ),
+        (ForgeResponseKind::Malformed, None),
+        (ForgeResponseKind::Transport, None),
+    ];
+    for (response, expected_retry) in cases {
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let access = ForgeAccessRecord {
+            repo_slug: "example/thala".into(),
+            token_file: "forge/token".into(),
+            hourly_request_limit: 20,
+            periodic_secs: 0,
+        };
+        let key = ForgeObjectKey("provider:github".into());
+        thala_store::write::request_forge_refresh(
+            &connection,
+            &ForgeRefreshIntent {
+                key,
+                reason: ForgeRefreshReason::Manual,
+                claim: None,
+                requested_seq: Seq(0),
+            },
+        )
+        .unwrap();
+        let port = RecordingForgePort {
+            connection: &connection,
+            calls: RefCell::new(Vec::new()),
+            responses: RefCell::new(VecDeque::from([ForgeFetchRecord {
+                response: response.clone(),
+                etag: None,
+                body: None,
+                issue: None,
+            }])),
+        };
+        service_pending(&connection, &access, 3_610, &port).unwrap();
+        let events = thala_store::facts::load_provider_throttle_events(&connection).unwrap();
+        assert_eq!(
+            events.len(),
+            usize::from(expected_retry.is_some()),
+            "{response:?}"
+        );
+        if let Some(retry) = expected_retry {
+            assert!(events[0].id.starts_with("thr-"));
+            assert_eq!(events[0].provider, ProviderKind::Github);
+            assert_eq!(events[0].observed_unix, 3_610);
+            assert_eq!(events[0].retry_after_secs, retry);
+            assert_eq!(events[0].job, None);
+        }
+    }
+}
+
+#[cfg(all(unix, feature = "test-support"))]
+#[test]
+fn m5_thr5_github_secondary_limit_recorded_and_backoff() {
+    use thala_daemon::github::service_configured_pending;
+    use thala_domain::trial::ProviderKind;
+
+    // F-THR5: use the real configured forge worker and fake only the external gh process.
+    // Removing event recording or bypassing the existing Retry-After must fail this fixture.
+    for secondary_limit in [true, false] {
+        let runtime = common::TestRuntime::new().unwrap();
+        let mut config = common::daemon_config(&runtime).unwrap();
+        let response = if secondary_limit {
+            serde_json::json!({
+                "status": 403,
+                "retry_after_secs": 120,
+                "body": {"message": "You have exceeded a secondary rate limit"}
+            })
+        } else {
+            serde_json::json!({
+                "status": 403,
+                "body": {"message": "Resource not accessible by integration"}
+            })
+        };
+        let log = configure_fake_gh(runtime.root.path(), &mut config, response);
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        thala_store::write::request_forge_refresh(
+            &connection,
+            &ForgeRefreshIntent {
+                key: ForgeObjectKey("provider:github".into()),
+                reason: ForgeRefreshReason::Manual,
+                claim: None,
+                requested_seq: Seq(0),
+            },
+        )
+        .unwrap();
+        let calls = || fs::read_to_string(&log).unwrap().lines().count();
+
+        service_configured_pending(&connection, &config, 1_000).unwrap();
+        assert_eq!(calls(), 1, "the configured worker must reach fake gh");
+        let events = thala_store::facts::load_provider_throttle_events(&connection).unwrap();
+        if !secondary_limit {
+            assert!(events.is_empty(), "permission-only 403 is not a throttle");
+            continue;
+        }
+        assert_eq!(
+            events.len(),
+            1,
+            "secondary limit must persist a throttle event"
+        );
+        assert!(events[0].id.starts_with("thr-"));
+        assert_eq!(events[0].provider, ProviderKind::Github);
+        assert_eq!(events[0].observed_unix, 1_000);
+        assert_eq!(events[0].retry_after_secs, Some(120));
+        assert_eq!(events[0].job, None);
+
+        for now in [1_001, 1_119] {
+            service_configured_pending(&connection, &config, now).unwrap();
+            assert_eq!(calls(), 1, "must respect Retry-After at {now}");
+            assert_eq!(
+                thala_store::facts::load_provider_throttle_events(&connection).unwrap(),
+                events,
+                "a deferred tick must not create another throttle event"
+            );
+        }
+        service_configured_pending(&connection, &config, 1_121).unwrap();
+        assert_eq!(calls(), 2, "must retry after the 120-second backoff");
+        let retried = thala_store::facts::load_provider_throttle_events(&connection).unwrap();
+        assert_eq!(retried.len(), 2);
+        assert_ne!(retried[0].id, retried[1].id);
+        assert_eq!(retried[1].observed_unix, 1_121);
+        assert_eq!(retried[1].provider, ProviderKind::Github);
+        assert_eq!(retried[1].retry_after_secs, Some(120));
+        assert_eq!(retried[1].job, None);
+    }
+}
+
+#[cfg(all(unix, feature = "test-support"))]
+fn configure_fake_gh(
+    root: &Path,
+    config: &mut thala_daemon::config::DaemonConfig,
+    response: serde_json::Value,
+) -> PathBuf {
+    use std::os::unix::fs::{symlink, MetadataExt};
+
+    let bin = root.join("fake-gh-bin");
+    fs::create_dir(&bin).unwrap();
+    symlink(env!("CARGO_BIN_EXE_thala-fake-gh"), bin.join("gh")).unwrap();
+    let scenario = root.join("gh-scenario.json");
+    let log = root.join("gh-calls.jsonl");
+    fs::write(
+        &scenario,
+        serde_json::to_vec(&serde_json::json!({"responses": [response]})).unwrap(),
+    )
+    .unwrap();
+    let credentials = root.join("forge-credentials");
+    fs::create_dir_all(credentials.join("forge")).unwrap();
+    fs::write(credentials.join("forge/token"), "fixture-token").unwrap();
+    let owner = fs::metadata(&credentials).unwrap();
+    config.paths.credential_source_dir = credentials.to_string_lossy().into_owned();
+    config.forge_uid = Some((owner.uid(), owner.gid()));
+    config.forge = Some(ForgeAccessRecord {
+        repo_slug: "example/thala".into(),
+        token_file: "forge/token".into(),
+        hourly_request_limit: 20,
+        periodic_secs: 0,
+    });
+    let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(
+        config.inherited_env.get("PATH").unwrap(),
+    )))
+    .unwrap();
+    config
+        .inherited_env
+        .insert("PATH".into(), path.to_string_lossy().into_owned());
+    config.inherited_env.insert(
+        "THALA_FAKE_GH_SCENARIO".into(),
+        scenario.to_string_lossy().into_owned(),
+    );
+    config.inherited_env.insert(
+        "THALA_FAKE_GH_LOG".into(),
+        log.to_string_lossy().into_owned(),
+    );
+    log
 }

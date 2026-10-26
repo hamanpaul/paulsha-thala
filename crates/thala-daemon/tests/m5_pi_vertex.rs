@@ -8,6 +8,9 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+#[path = "fixtures/m5_pi_sp2.rs"]
+mod sp2;
+
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
@@ -138,7 +141,14 @@ fn s17_1_pi_wrapper_maps_endpoint_env_without_argv_secret() {
     fs::write(home.join("pi/vertex-key"), format!("{api_key}\n")).unwrap();
 
     let (output_a, env_a, argv_a, _) = harness.run(
-        &["--provider", "google-vertex", "--mode", "json"],
+        &[
+            "--provider",
+            "google-vertex",
+            "--model",
+            "gemini-4-argon",
+            "--mode",
+            "json",
+        ],
         &[
             ("GOOGLE_CLOUD_PROJECT", "stale-project"),
             ("GOOGLE_CLOUD_LOCATION", "stale-location"),
@@ -151,6 +161,7 @@ fn s17_1_pi_wrapper_maps_endpoint_env_without_argv_secret() {
         String::from_utf8_lossy(&output_a.stderr)
     );
     let env_map_a = env_a.expect("probe should have executed for valid API key");
+    sp2::assert_vertex_client(&env_map_a, &argv_a);
     assert_eq!(
         env_map_a.get("GOOGLE_CLOUD_API_KEY").map(String::as_str),
         Some(api_key)
@@ -183,7 +194,14 @@ fn s17_1_pi_wrapper_maps_endpoint_env_without_argv_secret() {
     fs::write(home.join("pi/vertex-key"), &sa_json).unwrap();
 
     let (output_b, env_b, argv_b, raw_env_b) = harness.run(
-        &["--provider", "google-vertex", "--mode", "json"],
+        &[
+            "--provider",
+            "google-vertex",
+            "--model",
+            "gemini-4-argon",
+            "--mode",
+            "json",
+        ],
         &[
             ("GOOGLE_CLOUD_PROJECT", "vertex-test-prj"),
             ("GOOGLE_CLOUD_LOCATION", "us-central1"),
@@ -197,6 +215,7 @@ fn s17_1_pi_wrapper_maps_endpoint_env_without_argv_secret() {
         String::from_utf8_lossy(&output_b.stderr)
     );
     let env_map_b = env_b.expect("probe should have executed for service account JSON");
+    sp2::assert_vertex_client(&env_map_b, &argv_b);
     let expected_sa_path = home.join("pi/vertex-key");
     assert_eq!(
         env_map_b

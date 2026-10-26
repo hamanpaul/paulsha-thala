@@ -99,6 +99,8 @@ pub struct ApiProfileRecord {
 pub fn pi_provider_flag(endpoint: ApiEndpointKind) -> Option<&'static str> {
     match endpoint {
         ApiEndpointKind::Anthropic => Some("anthropic"),
+        // SP2：已離線複核 image lock 的 pi-ai／pi-coding-agent 1.3.0（2026-10-26）。
+        // 原始套件快照、integrity 綁定與 F-VTX1／F-VTX5 見 daemon tests/fixtures/pi-1.3.0。
         ApiEndpointKind::GoogleVertex => Some("google-vertex"),
         ApiEndpointKind::AzureOpenAi | ApiEndpointKind::LiteLlm => None,
     }

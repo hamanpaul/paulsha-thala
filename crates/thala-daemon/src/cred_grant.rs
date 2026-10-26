@@ -942,4 +942,106 @@ mod tests {
         );
         assert_eq!(fs::read(source).unwrap(), SECRET);
     }
+
+    #[test]
+    fn s17c_copilot_credential_granted_only_to_copilot_job() {
+        let (directory, mut config, connection, claude_job) = fixture_for("claude");
+        config.harness_tables = vec![
+            serde_json::from_str(include_str!("../harness/claude.json")).unwrap(),
+            serde_json::from_str(include_str!("../harness/copilot.json")).unwrap(),
+            serde_json::from_str(include_str!("../harness/codex.json")).unwrap(),
+        ];
+        assert_eq!(
+            grant_files(&config, HarnessKind::Copilot),
+            vec!["copilot/token".to_string()]
+        );
+        assert!(!grant_files(&config, HarnessKind::Claude).contains(&"copilot/token".to_string()));
+        assert!(!grant_files(&config, HarnessKind::Codex).contains(&"copilot/token".to_string()));
+        assert!(!grant_files(&config, HarnessKind::Pi).contains(&"copilot/token".to_string()));
+
+        let copilot_files = grant_files(&config, HarnessKind::Copilot);
+        for forbidden in [
+            ".claude",
+            ".credentials.json",
+            "pi/key",
+            "forge",
+            "token.json",
+        ] {
+            assert!(
+                !copilot_files.iter().any(|file| file.contains(forbidden)),
+                "copilot grant_files must not include {forbidden}"
+            );
+        }
+
+        let cache_copilot = Path::new(&config.paths.credential_cache_dir).join("copilot/token");
+        fs::create_dir_all(cache_copilot.parent().unwrap()).unwrap();
+        fs::write(&cache_copilot, b"ghu_secret_copilot_token").unwrap();
+
+        let cache_claude =
+            Path::new(&config.paths.credential_cache_dir).join(".claude/.credentials.json");
+        fs::create_dir_all(cache_claude.parent().unwrap()).unwrap();
+        fs::write(&cache_claude, b"claude_session_token").unwrap();
+
+        connection
+            .execute_batch(
+                "INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness,
+                                  agent_model, shell, stage_contract_digest, input_manifest_digest,
+                                  input_manifest_json, skill_list_digest, reservation_id,
+                                  generation, state, is_current, terminal_collected, created_seq)
+                 VALUES ('job-2', 1, 'claim-1', 'stage-1', 'builder', 'copilot', 'mai-code-1.1-flash', 'bash',
+                         'd-stage', 'd-manifest', '{}', 'd-skills', 'res-2', 0, 'launched', 1,
+                         0, 5);
+                 INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq)
+                 VALUES ('job-2:1', 'builder', 39998, 39998, 'job-2', 1, 6);",
+            )
+            .unwrap();
+        let copilot_job = JobRef {
+            job: JobId::from("job-2"),
+            attempt: 1,
+        };
+
+        materialize(&connection, &config, &claude_job).unwrap();
+        materialize(&connection, &config, &copilot_job).unwrap();
+
+        let claude_home = directory.path().join("homes/job-1@1");
+        let copilot_home = directory.path().join("homes/job-2@1");
+
+        let copilot_token = copilot_home.join("copilot/token");
+        assert!(
+            copilot_token.is_file(),
+            "copilot token must exist in copilot home"
+        );
+        assert_eq!(
+            fs::read(&copilot_token).unwrap(),
+            b"ghu_secret_copilot_token"
+        );
+        let mode = fs::metadata(&copilot_token).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "copilot token file mode must be 0600");
+
+        assert!(
+            !claude_home.join("copilot").exists(),
+            "claude home must not contain copilot credentials"
+        );
+        assert!(
+            !copilot_home.join(".claude").exists(),
+            "copilot home must not contain claude credentials"
+        );
+
+        assert_eq!(
+            fs::read(claude_home.join(".claude/.credentials.json")).unwrap(),
+            b"claude_session_token"
+        );
+
+        super::revoke(&connection, &config, &copilot_job).unwrap();
+        assert!(
+            !copilot_token.exists(),
+            "copilot token must be removed upon revoke"
+        );
+
+        super::revoke(&connection, &config, &claude_job).unwrap();
+        assert!(
+            !claude_home.join(".claude/.credentials.json").exists(),
+            "claude credentials must be removed upon revoke"
+        );
+    }
 }

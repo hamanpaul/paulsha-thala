@@ -387,6 +387,11 @@ fn harvest_job(
             )
         })
         .flatten();
+    let outcome = result.outcome.clone();
+    let terminal_markers = terminal
+        .as_ref()
+        .map(|record| record.failure_markers.clone())
+        .unwrap_or_default();
     let record = HarvestRecord {
         job: job.r#ref.clone(),
         result,
@@ -423,6 +428,17 @@ fn harvest_job(
             )
         })();
     }
+    throttle::record_throttle_after_harvest(
+        connection,
+        config,
+        &launch,
+        &outcome,
+        &terminal_markers,
+        terminal
+            .as_ref()
+            .and_then(|record| record.rate_limit_retry_after_secs),
+        now,
+    )?;
     crate::cred_grant::revoke(connection, config, &job.r#ref)?;
     if let Some(plan) = planner_plan? {
         // A committed harvest is replayed by resume_planner_adoptions. Propagate
@@ -4856,3 +4872,5 @@ mod tests {
         }
     }
 }
+
+mod throttle;

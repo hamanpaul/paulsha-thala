@@ -707,10 +707,77 @@ fn s11_12_copilot_wrapper_has_valid_shell_syntax() {
 
 #[test]
 fn s11_12_copilot_image_dependency_is_pinned_to_sp3_version() {
-    let package =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docker/harness/package.json");
-    let package: serde_json::Value = serde_json::from_slice(&fs::read(package).unwrap()).unwrap();
-    assert_eq!(package["dependencies"]["@github/copilot"], "1.0.59");
+    let harness_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docker/harness");
+    let package: serde_json::Value =
+        serde_json::from_slice(&fs::read(harness_dir.join("package.json")).unwrap()).unwrap();
+    let lock: serde_json::Value =
+        serde_json::from_slice(&fs::read(harness_dir.join("package-lock.json")).unwrap()).unwrap();
+
+    let expected_version = "1.0.92";
+    assert_eq!(package["dependencies"]["@github/copilot"], expected_version);
+    assert_eq!(
+        lock["packages"][""]["dependencies"], package["dependencies"],
+        "package-lock root dependencies must match package.json"
+    );
+
+    let copilot = &lock["packages"]["node_modules/@github/copilot"];
+    assert_eq!(copilot["version"], expected_version);
+    assert_eq!(
+        copilot["integrity"],
+        "sha512-OADNFGBp6KjVmsZ8sOTNyKZaq46ZnqDtCY3CcE0xg6MNX4tehinrt2NzauYZ36dzkoWltN4E540f0UGssQA2nQ=="
+    );
+
+    let linux_x64 = &lock["packages"]["node_modules/@github/copilot-linux-x64"];
+    assert_eq!(linux_x64["version"], expected_version);
+    assert_eq!(
+        linux_x64["integrity"],
+        "sha512-n/ltf/VYN0LsxZckwAd9eyVLOcV9nFqokRJzJKC6jO9QXFJvpAuba5o7Q3d1EvDGvxXntxzgNvaeINOzcnBnag=="
+    );
+}
+
+#[test]
+#[ignore = "requires Docker; WP18 runs the real-harness stage that executes npm ci"]
+fn s11_12_copilot_locked_dependencies_install_in_docker_image() {
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let tag = format!(
+        "thala-copilot-lockfile-test:{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock is after Unix epoch")
+            .as_nanos()
+    );
+    let output = Command::new("docker")
+        .current_dir(&repo)
+        .args([
+            "build",
+            "--platform",
+            "linux/amd64",
+            "--file",
+            "docker/Dockerfile",
+            "--target",
+            "real-harness",
+            "--tag",
+            &tag,
+        ])
+        .arg(".")
+        .output()
+        .expect("run Docker build for the real-harness stage");
+    assert!(
+        output.status.success(),
+        "real-harness Docker build (including npm ci) failed:\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let removed = Command::new("docker")
+        .args(["image", "rm", &tag])
+        .output()
+        .expect("remove the temporary real-harness image");
+    assert!(
+        removed.status.success(),
+        "could not remove temporary Docker image {tag}:\n{}",
+        String::from_utf8_lossy(&removed.stderr)
+    );
 }
 
 #[test]

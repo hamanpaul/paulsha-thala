@@ -156,7 +156,7 @@ thala_ctl_ops_rewrite_pending() {
 }
 
 # 直接走 thala_ctl_exec_user（docker exec），不呼叫 thala-ctl main。
-# 回傳 0＝已簽收、3＝head 不符、4＝docker／容器失敗或其他。
+# 狀態 0＝已簽收、3＝head 不符、6＝確認容器未運行（可延後）；其他狀態皆失敗。
 # exit 3 必須帶 `thala ops receipt` 的拒絕文案才算 head 不符。
 # 測試 stub 常對每一次 exec 都回使用者命令的 REFUSED（退出 103），那不是簽收被拒。
 thala_ctl_ops_receipt_status() {
@@ -165,14 +165,28 @@ thala_ctl_ops_receipt_status() {
   if [[ "$status" -eq 3 && "$output" != *"ops receipt 簽收被拒"* ]]; then
     status=4
   fi
+  if [[ "$status" -eq 4 ]]; then
+    local running="" inspect_status=0 containers=""
+    running="$(docker inspect --format '{{.State.Running}}' "$THALA_CONTAINER" 2>/dev/null)" || inspect_status=$?
+    if [[ "$inspect_status" -eq 0 && "$running" == "false" ]]; then
+      status=6
+    elif [[ "$inspect_status" -ne 0 ]]; then
+      # inspect 失敗不代表容器不在；只有成功列舉且找不到該容器才可延後。
+      if containers="$(docker ps --all --filter "name=^/${THALA_CONTAINER}$" --format '{{.Names}}' 2>/dev/null)" && [[ -z "$containers" ]]; then
+        status=6
+      fi
+    fi
+  fi
   printf '%s\n' "$status"
 }
 
-thala_ctl_ops_fail_if_refused() {
+thala_ctl_ops_check_receipt_status() {
   local status="$1"
-  if [[ "$status" == "3" ]]; then
-    thala_ctl_failed "ops receipt 簽收被拒（head 不符）"
-  fi
+  case "$status" in
+    0|6) return 0 ;;
+    3) thala_ctl_failed "ops receipt 簽收被拒（head 不符）" ;;
+    *) thala_ctl_failed "ops receipt 簽收失敗，已保留待簽紀錄" ;;
+  esac
 }
 
 thala_ctl_ops_receipt_or_defer() {
@@ -182,7 +196,7 @@ thala_ctl_ops_receipt_or_defer() {
     return 0
   fi
   thala_ctl_ops_append_pending "$op_id" "$head"
-  thala_ctl_ops_fail_if_refused "$status"
+  thala_ctl_ops_check_receipt_status "$status"
 }
 
 _thala_ctl_ops_replay_pending_locked() {
@@ -202,7 +216,7 @@ _thala_ctl_ops_replay_pending_locked() {
   fi
 
   local -a kept=()
-  local halt=0 refuse=0 index=0 op_id="" head="" status=""
+  local halt=0 failure_status=0 index=0 op_id="" head="" status=""
   while [[ "$index" -lt "${#lines[@]}" ]]; do
     line="${lines[$index]}"
     index=$((index + 1))
@@ -219,9 +233,7 @@ _thala_ctl_ops_replay_pending_locked() {
     fi
     kept+=("$line")
     halt=1
-    if [[ "$status" == "3" ]]; then
-      refuse=1
-    fi
+    failure_status="$status"
   done
 
   if [[ "${#kept[@]}" -eq 0 ]]; then
@@ -230,14 +242,11 @@ _thala_ctl_ops_replay_pending_locked() {
     thala_ctl_ops_rewrite_pending "$path" "${kept[@]}"
   fi
 
-  if [[ "$refuse" -eq 1 ]]; then
-    return 3
-  fi
-  return 0
+  return "$failure_status"
 }
 
 # 依序補簽。遇到失敗即停止，後面的列保留原順序、不再呼叫。
-# head 不符：寫回剩餘列後 FAILED 退出。docker 失敗：寫回剩餘列後讓原命令繼續。
+# 寫回剩餘列後，只有確認容器未運行才讓原命令繼續；其他簽收失敗皆 FAILED 退出。
 # 使用 ops.pending.lock 穩定排他鎖保護讀取、補簽、替換全過程，避免並行追加遺失。
 thala_ctl_ops_replay_pending() {
   local path lock dir
@@ -257,9 +266,7 @@ thala_ctl_ops_replay_pending() {
   flock -u "$lock_fd" 2>/dev/null || true
   exec {lock_fd}>&-
 
-  if [[ "$rc" -eq 3 ]]; then
-    thala_ctl_failed "ops receipt 簽收被拒（head 不符）"
-  fi
+  thala_ctl_ops_check_receipt_status "$rc"
 }
 
 thala_ctl_ops_hook() {

@@ -18,7 +18,25 @@ sub="${1:-}"
 shift || true
 case "$sub" in
   inspect)
-    printf '%s\n' "true"
+    if [[ "${DOCKER_INSPECT_RC:-0}" != "0" ]]; then
+      exit "$DOCKER_INSPECT_RC"
+    fi
+    if [[ -n "${DOCKER_CONTAINER_RUNNING:-}" ]]; then
+      printf '%s\n' "$DOCKER_CONTAINER_RUNNING"
+    elif [[ -f "${DOCKER_EXEC_RC_FILE:-}.running" ]]; then
+      cat "${DOCKER_EXEC_RC_FILE}.running"
+    else
+      printf '%s\n' "true"
+    fi
+    exit 0
+    ;;
+  ps)
+    if [[ "${DOCKER_PS_RC:-0}" != "0" ]]; then
+      exit "$DOCKER_PS_RC"
+    fi
+    if [[ "${DOCKER_CONTAINER_PRESENT:-true}" == "true" ]]; then
+      printf '%s\n' "thala-runtime"
+    fi
     exit 0
     ;;
   exec)
@@ -30,10 +48,10 @@ case "$sub" in
         : > "$DOCKER_STDIN_CAPTURE"
       fi
     fi
-    # WP5-11：測試用 docker exec 結束碼。檔案不存在則維持既有 stub（exit 0）。
+    # WP5-11：測試用 docker exec 結束碼。檔案不存在則回報容器內成功（exit 100）。
     # `hold N` 每次都回 N；否則逐行消耗一個結束碼。
     # 100＝thala_ctl_exec_user 視為容器內成功、103＝簽收 head 不符（須帶拒絕文案）、1＝docker／容器失敗。
-    rc=0
+    rc=100
     rc_file="${DOCKER_EXEC_RC_FILE:-}"
     if [[ -n "$rc_file" && -f "$rc_file" ]]; then
       line="$(head -n 1 -- "$rc_file" 2>/dev/null || true)"
@@ -42,7 +60,7 @@ case "$sub" in
           rc="${line#hold }"
           ;;
         "")
-          rc=0
+          rc=100
           ;;
         *)
           tail -n +2 -- "$rc_file" > "${rc_file}.next"
@@ -53,6 +71,14 @@ case "$sub" in
     fi
     if [[ "$rc" == "103" ]]; then
       printf '%s\n' 'ops receipt 簽收被拒（REFUSED）'
+    fi
+    # 退出 1 模擬容器停機；104 是存活容器內的 store 失敗，兩者不可混為一談。
+    if [[ -n "$rc_file" ]]; then
+      if [[ "$rc" == "1" ]]; then
+        printf '%s\n' false > "${rc_file}.running"
+      else
+        printf '%s\n' true > "${rc_file}.running"
+      fi
     fi
     exit "$rc"
     ;;
@@ -112,6 +138,7 @@ impl TestEnv {
 
     fn set_docker_exec_rc(&self, body: &str) {
         fs::write(&self.docker_exec_rc, body).expect("write docker exec rc");
+        let _ = fs::remove_file(self.docker_exec_rc.with_extension("running"));
     }
 
     fn docker_log(&self) -> String {
@@ -654,6 +681,101 @@ fn assert_pending_matches(path: &std::path::Path, records: &[OperatorActionRecor
     assert_eq!(pending, expected, "ops.pending must follow ops.jsonl order");
 }
 
+/// F-OPS1 審查 #1：存活容器的簽收失敗必須擋下原變更，不能當成停機延後。
+#[test]
+fn m5_ops1_live_receipt_failure_stops_mutation_and_preserves_pending_stub() {
+    for rc in ["101", "102", "104", "105", "1"] {
+        let env = TestEnv::new();
+        env.set_docker_exec_rc(&format!("{rc}\n100\n"));
+        let (code, stdout, stderr) = env.run_ctl_with_env(
+            &[
+                "exec",
+                "cancel",
+                "--claim",
+                "fixture-claim",
+                "--reason",
+                "fixture",
+            ],
+            None,
+            &[("DOCKER_CONTAINER_RUNNING", "true")],
+        );
+        assert_eq!(code, 4, "簽收失敗 {rc} 必須 FAILED：{stdout}{stderr}");
+        assert!(format!("{stdout}{stderr}").contains("FAILED"));
+        assert!(
+            !env.docker_log().contains("thala cancel"),
+            "簽收失敗後不得執行原變更：{}",
+            env.docker_log()
+        );
+        let records = env.read_ops_records();
+        assert_eq!(records.len(), 1);
+        assert_pending_matches(&env.pending_path(), &records);
+        assert_pending_mode_0600(&env.pending_path());
+    }
+}
+
+/// F-OPS1 審查 #1：補簽遇 store 失敗也要中止；已簽者移除，失敗與後續列依序保留。
+#[test]
+fn m5_ops1_live_replay_failure_stops_mutation_and_preserves_order_stub() {
+    let env = TestEnv::new();
+    env.set_docker_exec_rc("hold 1\n");
+    for _ in 0..3 {
+        env.run_ctl(&["advance-target"], None);
+    }
+    let records = env.read_ops_records();
+    assert_eq!(records.len(), 3);
+    assert_pending_matches(&env.pending_path(), &records);
+
+    let before = env.docker_log().len();
+    env.set_docker_exec_rc("100\n104\n100\n");
+    let (code, stdout, stderr) = env.run_ctl_with_env(
+        &[
+            "exec",
+            "cancel",
+            "--claim",
+            "fixture-claim",
+            "--reason",
+            "fixture",
+        ],
+        None,
+        &[("DOCKER_CONTAINER_RUNNING", "true")],
+    );
+    assert_eq!(code, 4, "補簽失敗必須 FAILED：{stdout}{stderr}");
+    let log = env.docker_log();
+    let replay = &log[before..];
+    assert!(!replay.contains("thala cancel"), "{replay}");
+    assert!(!replay.contains(&receipt_needle(&records[2].op_id, &records[2].hash)));
+    assert_pending_matches(&env.pending_path(), &records[1..]);
+    assert_pending_mode_0600(&env.pending_path());
+    assert_eq!(env.read_ops_records(), records);
+}
+
+/// F-OPS1 審查 #1：確認容器不存在才可延後；Docker 本身不可達不能視為停機。
+#[test]
+fn m5_ops1_receipt_defers_only_for_confirmed_absent_container_stub() {
+    for (ps_rc, expected_code) in [("0", 2), ("1", 4)] {
+        let env = TestEnv::new();
+        env.set_docker_exec_rc("hold 1\n");
+        let (code, stdout, stderr) = env.run_ctl_with_env(
+            &["advance-target"],
+            None,
+            &[
+                ("DOCKER_INSPECT_RC", "1"),
+                ("DOCKER_PS_RC", ps_rc),
+                ("DOCKER_CONTAINER_PRESENT", "false"),
+            ],
+        );
+        assert_eq!(code, expected_code, "{stdout}{stderr}");
+        assert_eq!(
+            format!("{stdout}{stderr}").contains("未知子命令"),
+            ps_rc == "0"
+        );
+        let records = env.read_ops_records();
+        assert_eq!(records.len(), 1);
+        assert_pending_matches(&env.pending_path(), &records);
+        assert_pending_mode_0600(&env.pending_path());
+    }
+}
+
 /// F-OPS1 hook 半邊（§6.4 第 6 點）：每行追加後以內部 docker exec 呼叫
 /// `thala ops receipt`；容器不在時把 (op_id, hash) 依序寫進 ops.pending，
 /// 下一個 exec 前依序補簽。簽收被拒要印 FAILED 並停下，不得跳過後面的待簽。
@@ -965,7 +1087,11 @@ sub="${{1:-}}"
 shift || true
 case "$sub" in
   inspect)
-    printf '%s\n' "true"
+    if [[ -f "{gate_b}" ]]; then
+      printf '%s\n' "false"
+    else
+      printf '%s\n' "true"
+    fi
     exit 0
     ;;
   exec)

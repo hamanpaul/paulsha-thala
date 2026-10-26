@@ -2746,6 +2746,26 @@ fn trial_job(
     input_tokens: i64,
     state: &str,
 ) {
+    trial_job_with_usage_source(
+        conn,
+        claim,
+        name,
+        route,
+        input_tokens,
+        state,
+        "harness_events",
+    );
+}
+
+fn trial_job_with_usage_source(
+    conn: &Connection,
+    claim: &ClaimId,
+    name: &str,
+    route: (&str, &str, Option<&str>),
+    input_tokens: i64,
+    state: &str,
+    source: &str,
+) {
     let (harness, model, profile) = route;
     let installed_seq: i64 = conn
         .query_row(
@@ -2818,8 +2838,8 @@ fn trial_job(
     conn.execute(
         "INSERT INTO job_usage(job_id, attempt, agent_harness, agent_model, source, input_tokens,
            output_tokens, cache_read_tokens, cache_write_tokens, settled_units, cost_micros, recorded_seq)
-         VALUES (?1, 1, ?2, ?3, 'harness_events', ?4, 0, 0, 0, 1, NULL, ?5)",
-        params![name, harness, model, input_tokens, installed_seq + 2],
+         VALUES (?1, 1, ?2, ?3, ?6, ?4, 0, 0, 0, 1, NULL, ?5)",
+        params![name, harness, model, input_tokens, installed_seq + 2, source],
     )
     .expect("插入 job_usage");
 }
@@ -3079,6 +3099,118 @@ fn m5_env7_envelope_from_trial_job_usage_account_signal_hard_stop() {
     assert_eq!(spans.len(), 1, "{spans:?}");
     assert_eq!(spans[0].1, SuspensionCauseKind::ExternalExhaustion);
     assert!(intake_closed(&conn));
+}
+
+/// F-ENV7 反例（審查 #8）：略過任一不可觀測的試跑 token 用量會假報 Within。
+#[test]
+fn m5_env7_unobservable_trial_token_usage_refuses_and_closes_gates() {
+    for metering in ["pi", "claude-model", "claude-shared"] {
+        let site = Site::new(true);
+        let mut freeze = FreezeBundle::valid(&site).freeze;
+        let route = if metering == "pi" {
+            ("pi", "gemini-4-argon", None)
+        } else {
+            freeze = claude_weekly_freeze(freeze, 6_000, Some(4));
+            if metering == "claude-shared" {
+                freeze.envelope.per_harness[0].model = None;
+                freeze.freeze_digest = freeze_digest(&freeze);
+            }
+            ("claude", "claude-haiku-5-5", None)
+        };
+        install_freeze_direct(&site, &freeze);
+        let claim = submit_cohort(&site, 1, &full_registry(&site)).expect("cohort claim");
+        let conn = site_connection(&site);
+        // 可觀測的零用量仍有效；此 job 保持在跑，關閉派工不得取消它。
+        trial_job(&conn, &claim, "known", route, 0, "launched");
+        if metering == "pi" {
+            bind_vertex_profile(&conn, "known", "budget-cohort-1");
+        }
+        let views = envelope_observe_tick(&conn, 20_000, &[], 0, &[]).unwrap();
+        assert_eq!(views[0].condition, EnvelopeCondition::Within);
+        assert_eq!(views[0].trial_used_basis_points, 0);
+        assert!(!intake_closed(&conn));
+        let before = thala_store::facts::load_envelope_observations(&conn).unwrap();
+
+        trial_job_with_usage_source(
+            &conn,
+            &claim,
+            "unknown",
+            route,
+            0,
+            "terminal",
+            "unobservable",
+        );
+        if metering == "pi" {
+            bind_vertex_profile(&conn, "unknown", "budget-cohort-1");
+        }
+        for now in [20_100, 20_400] {
+            let result = envelope_observe_tick(&conn, now, &[], 0, &[]);
+            assert!(
+                matches!(&result, Err(thala_store::connection::StoreError::InvalidData(message))
+                    if message.starts_with("REFUSED") && message.contains("不可觀測")),
+                "{metering} 不得把未知用量當成零：{result:?}"
+            );
+            assert!(intake_closed(&conn), "{metering} 必須關閉 intake");
+            let gates = thala_store::facts::load_dispatch_gates(&conn).unwrap();
+            assert!(!thala_domain::release::launch_allowed(&gates));
+            assert_eq!(
+                thala_store::facts::load_envelope_observations(&conn).unwrap(),
+                before,
+                "{metering} 拒絕時不得寫入低估的觀測列"
+            );
+        }
+        let cancelled: i64 = conn
+            .query_row("SELECT COUNT(*) FROM job_cancel_requests", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(cancelled, 0, "{metering} 不得取消已派出的 job");
+    }
+}
+
+/// F-ENV3／F-ENV7 反例（審查 #8）：resume 不得以未知用量結束暫停、重開閘門。
+#[test]
+fn m5_env3_resume_refuses_unobservable_trial_usage_and_keeps_suspension() {
+    let site = Site::new(true);
+    install_freeze_direct(&site, &FreezeBundle::valid(&site).freeze);
+    let claim = submit_cohort(&site, 1, &full_registry(&site)).expect("cohort claim");
+    {
+        let conn = site_connection(&site);
+        trial_job_with_usage_source(
+            &conn,
+            &claim,
+            "unknown",
+            ("pi", "gemini-4-argon", None),
+            0,
+            "terminal",
+            "unobservable",
+        );
+        bind_vertex_profile(&conn, "unknown", "budget-cohort-1");
+    }
+    let suspended = run_envelope(&site, &["envelope", "suspend", "--reason", "檢查未知用量"]);
+    assert_eq!(suspended.status.code(), Some(0), "{suspended:?}");
+    let before = suspension_rows(&site_connection(&site));
+
+    for _ in 0..2 {
+        let resumed = run_envelope(&site, &["envelope", "resume", "--note", "嘗試恢復"]);
+        assert_eq!(
+            resumed.status.code(),
+            Some(3),
+            "不可觀測用量必須 REFUSED：{resumed:?}"
+        );
+        assert!(
+            envelope_stderr(&resumed).contains("不可觀測"),
+            "{resumed:?}"
+        );
+        let conn = site_connection(&site);
+        assert!(intake_closed(&conn));
+        let gates = thala_store::facts::load_dispatch_gates(&conn).unwrap();
+        assert!(!thala_domain::release::launch_allowed(&gates));
+        assert_eq!(suspension_rows(&conn), before, "拒絕時原暫停必須保持未結束");
+        assert!(thala_store::facts::load_envelope_observations(&conn)
+            .unwrap()
+            .is_empty());
+    }
 }
 
 // ---- WP4-11：envelope status／suspend／resume、對照臂共池、wall time 簽註（§9.6、§5.6、§4.14）----

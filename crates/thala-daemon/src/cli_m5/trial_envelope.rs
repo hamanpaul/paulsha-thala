@@ -345,6 +345,8 @@ pub(crate) fn resume(
     }
     let account_exhausted = detect_account_exhausted(&connection, config).map_err(map_store)?;
 
+    // 完整用量驗證成功才結束原暫停；未知用量拒絕時仍保留未結束的 span 與關閉的閘門。
+    observe(&connection, now, &account_exhausted, 0, &control_samples).map_err(map_store)?;
     thala_store::write::end_suspension(&connection, &span_id, note, signoff, now)
         .map_err(map_store)?;
     let rows =
@@ -464,7 +466,13 @@ fn observe(
     let mut rows = Vec::with_capacity(freeze.envelope.per_harness.len());
     for (row, rate) in freeze.envelope.per_harness.iter().zip(rates) {
         let records = usage_records_for(&usage, row)?;
-        let (thala_used, limit) = usage_and_limit(row, &records, 0)?;
+        let (thala_used, limit) = match usage_and_limit(row, &records, 0) {
+            Ok(usage) => usage,
+            Err(error) => {
+                ensure_gates_closed(conn, "試跑臂用量不可觀測")?;
+                return Err(error);
+            }
+        };
         let extra = match row.limit {
             EnvelopeLimitKind::KiloTokens(_) | EnvelopeLimitKind::WeeklyQuotaBasisPoints(_) => {
                 extra_usage_kilo_tokens
@@ -795,12 +803,20 @@ fn usage_and_limit(
     let used = match row.limit {
         EnvelopeLimitKind::KiloTokens(_) | EnvelopeLimitKind::WeeklyQuotaBasisPoints(_) => records
             .iter()
-            .filter_map(|record| usage_units(BudgetUnitKind::KiloTokens, record))
-            .map(|units| units.0)
-            .fold(extra_usage_kilo_tokens, u64::saturating_add),
+            .try_fold(extra_usage_kilo_tokens, |used, record| {
+                trial_units(record).map(|units| used.saturating_add(units))
+            })?,
         EnvelopeLimitKind::Requests(_) => records.len() as u64,
     };
     Ok((used, limit))
+}
+
+fn trial_units(record: &UsageRecord) -> Result<u64, StoreError> {
+    usage_units(BudgetUnitKind::KiloTokens, record)
+        .map(|units| units.0)
+        .ok_or_else(|| {
+            StoreError::InvalidData("REFUSED：試跑臂用量不可觀測，規格未給包絡預留上限".into())
+        })
 }
 
 /// 指定模型時精確查表；共用包絡以最保守的非零基準做可行性估計。
@@ -841,9 +857,7 @@ fn claude_model_units(
     let mut pools: std::collections::BTreeMap<AgentModel, (u64, u64)> = Default::default();
     for record in records {
         let pool = pools.entry(record.agent_model.clone()).or_default();
-        if let Some(units) = usage_units(BudgetUnitKind::KiloTokens, record) {
-            pool.0 = pool.0.saturating_add(units.0);
-        }
+        pool.0 = pool.0.saturating_add(trial_units(record)?);
     }
     for sample in samples {
         if sample.arm == ArmKind::DirectSubagent && row_matches_sample(row, sample)? {

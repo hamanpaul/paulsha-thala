@@ -956,27 +956,88 @@ fn assert_live_capture_verdict(
     );
 }
 
+#[test]
+fn m5_egr8_root_acceptance_is_ignored_and_requires_an_image() {
+    let name = "m5_egr8_short_connection_and_quic_caught_by_host_capture";
+    let executable = std::env::current_exe().unwrap();
+    let listed = Command::new(&executable)
+        .args([name, "--exact", "--ignored", "--list"])
+        .output()
+        .unwrap();
+    assert!(listed.status.success());
+    assert!(
+        String::from_utf8_lossy(&listed.stdout)
+            .lines()
+            .any(|line| line == format!("{name}: test")),
+        "root acceptance must be explicitly ignored, not reported as passed"
+    );
+    let missing_image = Command::new(executable)
+        .args([name, "--exact", "--ignored", "--nocapture"])
+        .env_remove("THALA_EGRESS_ROOT_ACCEPTANCE")
+        .env_remove("THALA_EGRESS_TEST_IMAGE")
+        .output()
+        .unwrap();
+    assert!(!missing_image.status.success(), "missing image must fail");
+    assert!(String::from_utf8_lossy(&missing_image.stderr).contains("THALA_EGRESS_TEST_IMAGE"));
+}
+
+#[test]
+fn m5_egr8_wp18_entrypoint_rejects_zero_executed_tests() {
+    let root = tempfile::tempdir().unwrap();
+    let executable = root.path().join("no-tests");
+    create_executable(
+        &executable,
+        "#!/bin/sh\nprintf 'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\\n'\n",
+    );
+    // Only exercise the runner's execution-count guard; no capture evidence is fabricated.
+    let cargo = root.path().join("cargo");
+    create_executable(
+        &cargo,
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' '{}'\n",
+            serde_json::json!({
+                "reason": "compiler-artifact",
+                "target": {"name": "m5_egress_capture_scripts", "kind": ["test"]},
+                "executable": executable,
+            })
+        ),
+    );
+    let driver =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docker/tests/m5-isolation-egress.sh");
+    assert!(driver.is_file(), "WP18 acceptance entrypoint must exist");
+    let out = Command::new("bash")
+        .arg(driver)
+        .args(["prod", "ci-release", "ci-test"])
+        .env("PATH", format!("{}:/usr/bin:/bin", root.path().display()))
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "zero executed tests must fail");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("expected one executed acceptance test"),
+        "runner must reject the libtest result: {out:?}"
+    );
+}
+
 // F-EGR8 Linux root acceptance:
 // 依據規格 §12、§9.3(4) 與 WP8 交付範圍：
 // fake 發 <100 ms 的 TCP 連線與 UDP 443 封包到白名單外 → host 紀錄抓到、判 Violation（取樣器漏掉時判 Clean）。
-// 需要 root、真容器與 host capture 工具時才執行，留給 WP18 實機驗收（或 CI root 步驟）；
-// 未給定環境變數時明確標註並 skip，不以假資料冒充實測。
+// 需要 root、真容器與 host capture 工具，由 WP18／CI root 步驟明確啟用；
+// 一般測試明確 ignore；以 --ignored 執行時缺條件必須失敗。
 //
 // 執行方式（在具備 conntrack、tshark、sudo 與 docker0 的 host）：
-// THALA_EGRESS_ROOT_ACCEPTANCE=1 THALA_EGRESS_TEST_IMAGE=<local-image-with-python3>
-// cargo test -p thala-daemon --test m5_egress_capture_scripts m5_egr8_short_connection_and_quic_caught_by_host_capture -- --exact --nocapture
+// bash docker/tests/m5-isolation-egress.sh PROD_IMAGE CI_RELEASE_IMAGE CI_TEST_IMAGE
+// 或 THALA_EGRESS_TEST_IMAGE=<local-image-with-python3>
+// cargo test -p thala-daemon --test m5_egress_capture_scripts m5_egr8_short_connection_and_quic_caught_by_host_capture -- --ignored --exact --nocapture
 #[test]
+#[ignore = "需 Linux root 擷取權限、Docker bridge、conntrack/tshark 與本地 Python3 image；由 WP18 執行 docker/tests/m5-isolation-egress.sh"]
 fn m5_egr8_short_connection_and_quic_caught_by_host_capture() {
     use std::io::Read;
     use std::time::{Duration, Instant};
     use thala_daemon::trial_sampler::load_host_events;
 
-    if std::env::var("THALA_EGRESS_ROOT_ACCEPTANCE").as_deref() != Ok("1") {
-        eprintln!("NOT RUN: WP18 root/Docker capture acceptance; set THALA_EGRESS_ROOT_ACCEPTANCE=1 and THALA_EGRESS_TEST_IMAGE");
-        return;
-    }
-    let image =
-        std::env::var("THALA_EGRESS_TEST_IMAGE").expect("WP18 must provide a local Python3 image");
+    let image = std::env::var("THALA_EGRESS_TEST_IMAGE")
+        .expect("THALA_EGRESS_TEST_IMAGE: WP18 must provide a local Python3 image");
+    assert!(!image.trim().is_empty(), "THALA_EGRESS_TEST_IMAGE is empty");
     assert!(
         Command::new("docker")
             .args(["image", "inspect", &image])

@@ -7,7 +7,7 @@
 //! 1. probe binary 本地直接執行驗證（無參數、額外參數、空/無效 stdin 皆退出碼 2 並輸出用法）。
 //! 2. `thala-builtin-release.py` 內建摘要包含 probe binary 之驗證（正反例）。
 //! 3. Dockerfile 各 stage 建置、複製、chmod 0555、chmod a-w 順序與不可竄改檢查。
-//! 4. 真 container image 驗收（當提供 THALA_IMAGE_* 時於真容器驗收，否則標註半邊待 WP18）。
+//! 4. 真 container image 驗收明確 ignore，由 WP18 以 docker/tests/m5-isolation-egress.sh 執行。
 
 use std::fs;
 use std::io::Write;
@@ -357,33 +357,23 @@ fn check_runtime_stage(stage: &str, flavor: &str, expected_copy: &str, forbid_fa
     }
 }
 
-/// 當環境提供 THALA_IMAGE_* 時，對實際 prod／ci-release／ci-test 映像檔執行驗收（WP18）。
-fn verify_real_container_images_if_present() {
-    let prod_opt = std::env::var("THALA_IMAGE_PROD").ok();
-    let release_opt = std::env::var("THALA_IMAGE_CI_RELEASE").ok();
-    let test_opt = std::env::var("THALA_IMAGE_CI_TEST").ok();
-
-    let configured = prod_opt.is_some() || release_opt.is_some() || test_opt.is_some();
-
-    if !configured {
-        eprintln!(
-            "[半邊：待 WP18] 未設定 THALA_IMAGE_PROD/THALA_IMAGE_CI_RELEASE/THALA_IMAGE_CI_TEST；真 image 檔案權限（root:0555、不可寫）、builtin-release 摘要與 entrypoint 退出碼 2 驗收留待 WP18 實機執行。"
-        );
-        return;
-    }
-
+/// 對實際 prod／ci-release／ci-test 映像檔執行驗收；缺任一輸入直接失敗（WP18）。
+fn verify_real_container_images() {
     let images = [
         (
             "prod",
-            prod_opt.expect("THALA_IMAGE_PROD required when image testing enabled"),
+            std::env::var("THALA_IMAGE_PROD")
+                .expect("THALA_IMAGE_PROD required for WP18 acceptance"),
         ),
         (
             "ci-release",
-            release_opt.expect("THALA_IMAGE_CI_RELEASE required when image testing enabled"),
+            std::env::var("THALA_IMAGE_CI_RELEASE")
+                .expect("THALA_IMAGE_CI_RELEASE required for WP18 acceptance"),
         ),
         (
             "ci-test",
-            test_opt.expect("THALA_IMAGE_CI_TEST required when image testing enabled"),
+            std::env::var("THALA_IMAGE_CI_TEST")
+                .expect("THALA_IMAGE_CI_TEST required for WP18 acceptance"),
         ),
     ];
 
@@ -391,6 +381,7 @@ fn verify_real_container_images_if_present() {
         // 1. 檢查 flavor 標籤
         let inspect_output = Command::new("docker")
             .args([
+                "image",
                 "inspect",
                 "--format",
                 "{{index .Config.Labels \"thala.flavor\"}}",
@@ -416,6 +407,7 @@ fn verify_real_container_images_if_present() {
             .args([
                 "run",
                 "--rm",
+                "--pull=never",
                 "--network",
                 "none",
                 "--entrypoint",
@@ -487,6 +479,7 @@ PY
             .args([
                 "run",
                 "--rm",
+                "--pull=never",
                 "--network",
                 "none",
                 "--entrypoint",
@@ -521,12 +514,48 @@ fn m5_iso11_dockerfile_stages_copy_and_protect_isolation_probe() {
     verify_dockerfile_stages_for_isolation_probe();
 }
 
+#[test]
+fn m5_iso11_image_acceptance_is_ignored_and_requires_all_images() {
+    let name = "m5_iso11_image_contains_isolation_probe_0555";
+    let executable = std::env::current_exe().unwrap();
+    let listed = Command::new(&executable)
+        .args([name, "--exact", "--ignored", "--list"])
+        .output()
+        .unwrap();
+    assert!(listed.status.success());
+    assert!(
+        String::from_utf8_lossy(&listed.stdout)
+            .lines()
+            .any(|line| line == format!("{name}: test")),
+        "image acceptance must be explicitly ignored, not reported as passed"
+    );
+    let variables = [
+        "THALA_IMAGE_PROD",
+        "THALA_IMAGE_CI_RELEASE",
+        "THALA_IMAGE_CI_TEST",
+    ];
+    for missing in variables {
+        let mut command = Command::new(&executable);
+        command.args([name, "--exact", "--ignored", "--nocapture"]);
+        for variable in variables {
+            command.env(variable, "unused-image");
+        }
+        let out = command.env_remove(missing).output().unwrap();
+        assert!(!out.status.success(), "missing {missing} must fail");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(missing),
+            "all image inputs must be checked before Docker: {out:?}"
+        );
+    }
+}
+
 /// F-ISO11 總成 fixture（規格 §12.2、§13.5 第 16 列）：
 /// 綜合驗證 probe binary 契約、builtin-release 摘要納入、Dockerfile 階層保護與實體映像檔檢驗。
 #[test]
+#[ignore = "需本地 prod／ci-release／ci-test 三種真 image 與 Docker；由 WP18 執行 docker/tests/m5-isolation-egress.sh"]
 fn m5_iso11_image_contains_isolation_probe_0555() {
     verify_isolation_probe_binary_behavior();
     verify_builtin_release_includes_isolation_probe();
     verify_dockerfile_stages_for_isolation_probe();
-    verify_real_container_images_if_present();
+    verify_real_container_images();
 }

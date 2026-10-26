@@ -803,6 +803,28 @@ fn endpoint_for(key: &ForgeObjectKey) -> Result<String, ForgeError> {
     if key.0 == "provider:github" {
         return Ok("rate_limit".into());
     }
+    if let Some(value) = key.0.strip_prefix("issue:") {
+        let Some((repo, number)) = value.rsplit_once('#') else {
+            return Err(ForgeError::Spawn("issue forge key missing number".into()));
+        };
+        if repo.is_empty()
+            || repo.split('/').count() != 2
+            || repo
+                .split('/')
+                .any(|segment| segment.is_empty() || segment.contains(".."))
+        {
+            return Err(ForgeError::Spawn(
+                "issue forge key repository invalid".into(),
+            ));
+        }
+        if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(ForgeError::Spawn("issue forge key number invalid".into()));
+        }
+        let number = number
+            .parse::<u64>()
+            .map_err(|_| ForgeError::Spawn("issue forge key number invalid".into()))?;
+        return Ok(format!("repos/{repo}/issues/{number}"));
+    }
     let Some(value) = key.0.strip_prefix("pr:") else {
         return Err(ForgeError::Spawn("未知的 forge 物件 key".into()));
     };
@@ -2611,5 +2633,41 @@ mod tests {
 
     fn monitor_references_forge(source: &str) -> bool {
         source.contains("crate::github") || source.contains("github::")
+    }
+
+    fn ghr8_endpoint_cases() {
+        assert_eq!(
+            super::endpoint_for(&ForgeObjectKey("issue:o/r#12".into())).unwrap(),
+            "repos/o/r/issues/12"
+        );
+
+        for key in [
+            "issue:o/r#x",
+            "issue:o#1",
+            "issue:o/../r#1",
+            "issue:o/r#",
+            "issue:/r#1",
+            "issue:o/r#+1",
+            "issue:o//r#1",
+        ] {
+            assert!(
+                super::endpoint_for(&ForgeObjectKey(key.into())).is_err(),
+                "invalid issue key was accepted: {key}"
+            );
+        }
+
+        assert_eq!(
+            super::endpoint_for(&ForgeObjectKey("pr:o/r#5".into())).unwrap(),
+            "repos/o/r/pulls/5"
+        );
+        assert_eq!(
+            super::endpoint_for(&ForgeObjectKey("provider:github".into())).unwrap(),
+            "rate_limit"
+        );
+    }
+
+    #[test]
+    fn s8_issue_key_forge_path_unconditional_and_carried() {
+        ghr8_endpoint_cases();
     }
 }

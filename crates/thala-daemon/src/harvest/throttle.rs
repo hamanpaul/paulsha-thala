@@ -278,7 +278,8 @@ pub(crate) fn suspend_after_throttle(
 /// 事件寫入後推導冷卻；達門檻且所有 builder provider 同時冷卻才暫停（F-THR3／F-THR4）。
 /// 未收取的 launched job 是持久化的待處理紀錄：事件依 job／attempt 去重，暫停可重試。
 /// 寫入未完成時保留 Drain，讓下輪先派工、後 harvest 的 Core 也不能繼續派工。
-pub(super) fn record_throttle_before_harvest(
+#[cfg(test)]
+fn record_throttle_before_harvest(
     connection: &Connection,
     config: &DaemonConfig,
     launch: &LaunchRecord,
@@ -286,6 +287,29 @@ pub(super) fn record_throttle_before_harvest(
     terminal_markers: &BTreeSet<FailureMarker>,
     retry_after_secs: Option<u64>,
     now: u64,
+) -> io::Result<()> {
+    record_throttle_with_fence(
+        connection,
+        config,
+        launch,
+        outcome,
+        terminal_markers,
+        retry_after_secs,
+        now,
+        &mut false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn record_throttle_with_fence(
+    connection: &Connection,
+    config: &DaemonConfig,
+    launch: &LaunchRecord,
+    outcome: &JobOutcome,
+    terminal_markers: &BTreeSet<FailureMarker>,
+    retry_after_secs: Option<u64>,
+    now: u64,
+    pending_throttle: &mut bool,
 ) -> io::Result<()> {
     if !matches!(launch.kind, LaunchKind::Harness) {
         return Ok(());
@@ -310,6 +334,10 @@ pub(super) fn record_throttle_before_harvest(
         job: Some(launch.job.clone()),
     };
 
+    let earlier_write_pending = *pending_throttle;
+    // Any error below leaves the batch fenced. A later successful 429 must
+    // not clear the durable Drain belonging to an earlier failed write.
+    *pending_throttle = true;
     thala_store::write::set_dispatch_gate(
         connection,
         DispatchGateReason::Drain,
@@ -339,14 +367,17 @@ pub(super) fn record_throttle_before_harvest(
             .map_err(super::store_error)?;
     }
     suspend_after_throttle(connection, config, now).map_err(super::store_error)?;
-    // A pre-existing operator/restart Drain is not ours to clear.
-    thala_store::write::close_dispatch_gate_origin(
-        connection,
-        DispatchGateReason::Drain,
-        THROTTLE_ORIGIN,
-        false,
-    )
-    .map_err(super::store_error)?;
+    if !earlier_write_pending {
+        // A pre-existing operator/restart Drain is not ours to clear.
+        thala_store::write::close_dispatch_gate_origin(
+            connection,
+            DispatchGateReason::Drain,
+            THROTTLE_ORIGIN,
+            false,
+        )
+        .map_err(super::store_error)?;
+        *pending_throttle = false;
+    }
 
     Ok(())
 }
@@ -478,7 +509,13 @@ pub(super) mod tests {
             amount: Units(0),
             job: Some(job.r#ref.clone()),
             settlement_key: None,
-            seq: Seq(1001),
+            seq: Seq(connection
+                .query_row(
+                    "SELECT next FROM sequence WHERE name = 'facts'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap()),
         };
         thala_store::write::insert_ledger_entry(connection, &claim_bind).unwrap();
         // api 預算預留的綁定：與 launch 階段對 api reservation 做的 Bind 同形。
@@ -957,9 +994,10 @@ pub(super) mod tests {
             !crate::gates::dispatch_open(&connection).unwrap(),
             "pending throttle write must fence dispatch before the next harvest pass"
         );
+        retry_harvest(&connection, &config).unwrap();
         assert!(
-            retry_harvest(&connection, &config).is_err(),
-            "Core must not proceed to dispatch"
+            !crate::gates::dispatch_open(&connection).unwrap(),
+            "a job-local retry error must keep the durable dispatch fence"
         );
         assert!(
             thala_store::facts::load_provider_throttle_events(&connection)
@@ -1036,8 +1074,9 @@ pub(super) mod tests {
                 .len(),
             150
         );
+        retry_harvest(&connection, &config).unwrap();
         assert!(
-            retry_harvest(&connection, &config).is_err(),
+            !crate::gates::dispatch_open(&connection).unwrap(),
             "unfinished suspension must block dispatch"
         );
         assert_eq!(

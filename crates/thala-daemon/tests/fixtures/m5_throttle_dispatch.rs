@@ -431,3 +431,225 @@ fn m5_thr4_core_tick_crosses_suspend_threshold_without_new_terminal_once() {
         );
     }
 }
+
+// F-THR1 / review #2: a bad earlier job must not starve terminal collection,
+// settlement or the cleanup phase. Only failed throttle persistence fences dispatch.
+#[test]
+fn m5_thr1_core_tick_isolates_job_errors_and_still_settles_and_cleans_up() {
+    use std::fs;
+    use thala_domain::agent::FailureMarker;
+    use thala_domain::ids::{JobId, WorktreeId};
+    use thala_domain::job::{JobRef, RuntimeRecord, TerminalRecord};
+    use thala_domain::worktree::{WorktreeEvent, WorktreeIntent};
+
+    for case in [
+        "malformed_launch",
+        "identity_mismatch",
+        "unreadable_launch",
+        "throttle_write",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let (connection, config, budget, facts) = crate::harvest::harvest_fixture(root.path());
+        let plan = facts.plan.as_ref().unwrap();
+        let stage = plan
+            .stages
+            .iter()
+            .find(|stage| stage.persona == Persona::Reviewer)
+            .unwrap();
+        // Keep both real dispatched jobs pending until the production batch runs.
+        connection
+            .execute_batch(
+                "CREATE TEMP TRIGGER defer_harvest BEFORE INSERT ON job_results
+             BEGIN SELECT RAISE(ABORT, 'defer fixture harvest'); END;",
+            )
+            .unwrap();
+        let job_ids = if case == "throttle_write" {
+            vec!["broken-first", "healthy-second", "throttle-third"]
+        } else {
+            vec!["broken-first", "healthy-second"]
+        };
+        for id in &job_ids {
+            let mut stage = stage.clone();
+            stage.id = StageId::from(*id);
+            let error = crate::harvest::run_and_harvest_job(
+                root.path(),
+                &connection,
+                &config,
+                &budget,
+                &facts.claim.id,
+                &stage,
+                plan.skill_list_digest,
+                &AgentModel {
+                    harness: "pi".into(),
+                    model: "gemini-4-argon".into(),
+                },
+                id,
+                BTreeSet::new(),
+                None,
+                2_000,
+            )
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("defer fixture harvest"),
+                "{error}"
+            );
+        }
+        connection
+            .execute_batch("DROP TRIGGER defer_harvest")
+            .unwrap();
+        let pending = thala_store::facts::load_uncollected_launched_jobs(&connection).unwrap();
+        assert_eq!(
+            pending
+                .iter()
+                .map(|job| job.r#ref.job.as_ref())
+                .collect::<Vec<_>>(),
+            job_ids
+        );
+
+        let broken = root.path().join("job-broken-first@1");
+        match case {
+            "malformed_launch" => fs::write(broken.join("launch.json"), b"{").unwrap(),
+            "identity_mismatch" => {
+                let mut runtime: RuntimeRecord =
+                    crate::envelope_io::read_json(broken.join("runtime.json")).unwrap();
+                runtime.job.job = JobId::from("different-job");
+                crate::envelope_io::write_json_atomic(broken.join("runtime.json"), &runtime)
+                    .unwrap();
+            }
+            "unreadable_launch" => {
+                // A directory is unreadable as JSON even when this fixture runs as root.
+                fs::remove_file(broken.join("launch.json")).unwrap();
+                fs::create_dir(broken.join("launch.json")).unwrap();
+            }
+            "throttle_write" => {
+                for id in ["broken-first", "throttle-third"] {
+                    let path = root.path().join(format!("job-{id}@1/terminal.json"));
+                    let mut terminal: TerminalRecord =
+                        crate::envelope_io::read_json(&path).unwrap();
+                    terminal.failure_markers.insert(FailureMarker::RateLimited);
+                    crate::envelope_io::write_json_atomic(path, &terminal).unwrap();
+                }
+                connection.execute_batch(
+                    "CREATE TEMP TRIGGER fail_throttle BEFORE INSERT ON provider_throttle_events
+                     WHEN NEW.job_id = 'broken-first'
+                     BEGIN SELECT RAISE(ABORT, 'injected throttle write failure'); END;"
+                ).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let healthy = root.path().join("job-healthy-second@1");
+        let mut terminal: TerminalRecord =
+            crate::envelope_io::read_json(healthy.join("terminal.json")).unwrap();
+        terminal.exit_code = Some(0);
+        terminal.payload = Some(serde_json::json!({"findings": []}));
+        crate::envelope_io::write_json_atomic(healthy.join("terminal.json"), &terminal).unwrap();
+        fs::write(healthy.join("stdout.log"),
+            b"{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"model\":\"gemini-4-argon\",\"usage\":{\"input\":1200,\"output\":800,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":2000}}}\n"
+        ).unwrap();
+        let healthy_ref = JobRef {
+            job: JobId::from("healthy-second"),
+            attempt: 1,
+        };
+
+        // A retired worktree's branch is removed only in cleanup::run after harvest.
+        let branch = BranchName::from("thala/claim-thr1/retired/1");
+        let mut git = GitCli::open(root.path()).unwrap();
+        git.run_with_timeout(["branch", branch.as_ref(), "HEAD"], Duration::from_secs(10))
+            .unwrap();
+        let intent = WorktreeIntent {
+            id: WorktreeId("retired-for-harvest".into()),
+            job: healthy_ref.clone(),
+            claim: facts.claim.id.clone(),
+            path: root
+                .path()
+                .join("claim-thr1/retired/1")
+                .to_string_lossy()
+                .into(),
+            branch: Some(branch.clone()),
+            temp_ref: None,
+        };
+        thala_store::write::insert_worktree_intent(&connection, &intent).unwrap();
+        thala_store::write::append_worktree_event(&connection, &intent.id, &WorktreeEvent::Deleted)
+            .unwrap();
+        crate::gates::set_gate(&connection, "DiskCritical", true).unwrap();
+        let mut watch = TargetTipWatch::default();
+        for _ in 0..2 {
+            let tick = run_tick(
+                &connection,
+                &config,
+                "harvest-isolation-runtime",
+                JobIsolation::SameUidOptIn,
+                &mut git,
+                &mut watch,
+            );
+            let result: (String, String) = connection
+                .query_row(
+                    "SELECT outcome, acceptance FROM job_results WHERE job_id = 'healthy-second'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .expect("a bad earlier job must not prevent the later completed result");
+            assert_eq!(result, ("completed".into(), "applied".into()), "{case}");
+            tick.expect("job-local errors must not abort the tick or skip cleanup");
+            assert_eq!(
+                thala_store::facts::load_uncollected_launched_jobs(&connection)
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert!(
+                git.resolve_ref(&format!("refs/heads/{branch}"))
+                    .unwrap()
+                    .is_none(),
+                "cleanup skipped: {case}"
+            );
+            let usage = thala_store::facts::load_job_usage(&connection, &healthy_ref)
+                .unwrap()
+                .unwrap();
+            assert_eq!((usage.input_tokens, usage.output_tokens), (1200, 800));
+            let settled_usage: i64 = connection
+                .query_row(
+                    "SELECT settled_units FROM job_usage WHERE job_id = 'healthy-second'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(settled_usage, 2);
+            let released: i64 = connection.query_row(
+                "SELECT amount FROM budget_ledger WHERE reservation_id = 'api:healthy-second:1' AND kind = 'release'",
+                [], |row| row.get(0),
+            ).unwrap();
+            assert_eq!(
+                released, 8,
+                "unused API reservation must be released: {case}"
+            );
+            let settled: i64 = connection.query_row(
+                "SELECT count(*) FROM budget_ledger WHERE job_id = 'healthy-second' AND kind = 'settle'",
+                [], |row| row.get(0),
+            ).unwrap();
+            assert_eq!(
+                settled,
+                2,
+                "claim and API reservations must settle exactly once: {case}; {:?}",
+                thala_store::facts::load_ledger(&connection, &facts.claim.id).unwrap()
+            );
+            let drain = thala_store::facts::load_dispatch_gates(&connection)
+                .unwrap()
+                .iter()
+                .any(|gate| {
+                    gate.reason == thala_domain::release::DispatchGateReason::Drain
+                        && gate.closed_seq.is_none()
+                });
+            assert_eq!(
+                drain,
+                case == "throttle_write",
+                "a later 429 must not clear an earlier failed write's dispatch fence"
+            );
+        }
+        crate::gates::set_gate(&connection, "DiskCritical", false).unwrap();
+        assert_eq!(
+            crate::gates::dispatch_open(&connection).unwrap(),
+            case != "throttle_write"
+        );
+    }
+}

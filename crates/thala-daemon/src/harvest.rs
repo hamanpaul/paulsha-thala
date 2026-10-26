@@ -54,12 +54,13 @@ pub(crate) fn harvest_ready_jobs(
 ) -> io::Result<()> {
     let jobs =
         thala_store::facts::load_uncollected_launched_jobs(connection).map_err(store_error)?;
+    let mut pending_throttle = false;
     for job in jobs {
         // A stop request ends the harvest at a job boundary; uncollected jobs wait for the next Core.
         if crate::core_loop::stop_requested(&config.paths.state_dir) {
             break;
         }
-        harvest_job(
+        if let Err(error) = harvest_job_with_throttle_fence(
             connection,
             config,
             runtime_instance_id,
@@ -67,7 +68,15 @@ pub(crate) fn harvest_ready_jobs(
             process_tree,
             &job,
             now,
-        )?;
+            &mut pending_throttle,
+        ) {
+            // A damaged job must not starve later terminals or Core cleanup.
+            // Throttle persistence failures keep their own durable Drain gate.
+            eprintln!(
+                "Core could not harvest job {}@{}: {error}",
+                job.r#ref.job, job.r#ref.attempt
+            );
+        }
     }
     Ok(())
 }
@@ -115,6 +124,7 @@ pub(crate) fn resume_planner_adoptions(
     Ok(changed)
 }
 
+#[cfg(all(test, unix))]
 fn harvest_job(
     connection: &Connection,
     config: &DaemonConfig,
@@ -123,6 +133,29 @@ fn harvest_job(
     process_tree: &dyn ProcessTreePort,
     job: &Job,
     now: u64,
+) -> io::Result<()> {
+    harvest_job_with_throttle_fence(
+        connection,
+        config,
+        runtime_instance_id,
+        git,
+        process_tree,
+        job,
+        now,
+        &mut false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn harvest_job_with_throttle_fence(
+    connection: &Connection,
+    config: &DaemonConfig,
+    runtime_instance_id: &str,
+    git: &thala_git::cli::GitCli,
+    process_tree: &dyn ProcessTreePort,
+    job: &Job,
+    now: u64,
+    pending_throttle: &mut bool,
 ) -> io::Result<()> {
     let runtime_dir = Path::new(&config.paths.runtime_root)
         .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
@@ -389,7 +422,7 @@ fn harvest_job(
         .unwrap_or_default();
     // Keep the launched, uncollected job as the durable retry record until all
     // throttle effects are committed. A crash after harvest cannot lose them.
-    throttle::record_throttle_before_harvest(
+    throttle::record_throttle_with_fence(
         connection,
         config,
         &launch,
@@ -399,6 +432,7 @@ fn harvest_job(
             .as_ref()
             .and_then(|record| record.rate_limit_retry_after_secs),
         now,
+        pending_throttle,
     )?;
     let record = HarvestRecord {
         job: job.r#ref.clone(),

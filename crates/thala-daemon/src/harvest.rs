@@ -4871,3 +4871,8 @@ mod tests {
 }
 
 mod throttle;
+
+pub(crate) use throttle::provider_throttle_deadlines;
+
+#[cfg(all(test, unix))]
+pub(crate) use throttle::tests::{harvest_fixture, run_and_harvest_job, throttle_freeze};

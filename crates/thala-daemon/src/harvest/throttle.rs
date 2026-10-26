@@ -52,6 +52,104 @@ fn derive_throttle_state(
     (consecutive, cooling, cooling_until)
 }
 
+/// One read snapshot for the resource filter. Deadlines belong to providers,
+/// so a 429 observed through pi also excludes that provider's other harnesses.
+pub(crate) fn provider_throttle_deadlines(
+    connection: &Connection,
+    config: &DaemonConfig,
+    now: u64,
+) -> Result<BTreeMap<ProviderKind, u64>, StoreError> {
+    let transaction = connection.unchecked_transaction()?;
+    let events = thala_store::facts::load_provider_throttle_events(&transaction)?;
+    let mut deadlines: BTreeMap<ProviderKind, u64> = BTreeMap::new();
+    for event in events.iter().filter(|event| event.observed_unix <= now) {
+        if let Some(retry) = event.retry_after_secs {
+            let until = event.observed_unix.saturating_add(u64::from(retry));
+            if now < until {
+                let deadline = deadlines.entry(event.provider).or_default();
+                *deadline = (*deadline).max(until);
+            }
+        }
+    }
+    // A freeze supplies the trial's thresholds. Outside a trial the spec defaults
+    // still protect dispatch, while suspend_after_throttle remains trial-only.
+    let freeze = thala_store::facts::load_active_measurement_freeze(&transaction)?;
+    let (envelope, installed) = freeze.map_or_else(
+        || {
+            (
+                TrialEnvelopeRecord {
+                    per_harness: Vec::new(),
+                    per_claim_job_max: 24,
+                    warn_basis_points: 8_000,
+                    suspend_basis_points: 10_000,
+                    max_consecutive_429: 6,
+                    cooldown_secs: 300,
+                    throttle_suspend_secs: 7_200,
+                },
+                0,
+            )
+        },
+        |(freeze, installed)| (freeze.envelope, installed),
+    );
+    let events: Vec<_> = events
+        .into_iter()
+        .filter(|event| event.observed_unix >= installed && event.observed_unix <= now)
+        .collect();
+    if !events.is_empty() {
+        let successes = provider_successes(&transaction, config, installed, now)?;
+        let providers: BTreeSet<_> = events.iter().map(|event| event.provider).collect();
+        for provider in providers {
+            let events: Vec<_> = events
+                .iter()
+                .filter(|event| event.provider == provider)
+                .cloned()
+                .collect();
+            let (_, _, until) = derive_throttle_state(
+                &events,
+                successes.get(&provider).map_or(&[], Vec::as_slice),
+                now,
+                &envelope,
+            );
+            if now < until {
+                let deadline = deadlines.entry(provider).or_default();
+                *deadline = (*deadline).max(until);
+            }
+        }
+    }
+    transaction.commit()?;
+    Ok(deadlines)
+}
+
+fn provider_successes(
+    connection: &Connection,
+    config: &DaemonConfig,
+    installed: u64,
+    now: u64,
+) -> Result<BTreeMap<ProviderKind, Vec<u64>>, StoreError> {
+    // Only applied Completed results reset a streak, once per job/attempt.
+    let mut statement = connection.prepare(
+        "SELECT DISTINCT c.terminal_unix, r.binding_json FROM job_result_clock c
+         JOIN job_results r ON r.job_id = c.job_id AND r.attempt = c.attempt
+         WHERE r.outcome = 'completed' AND r.acceptance = 'applied'
+           AND c.terminal_unix >= ?1 AND c.terminal_unix <= ?2",
+    )?;
+    let rows = statement.query_map(rusqlite::params![installed, now], |row| {
+        Ok((row.get::<_, u64>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut successes: BTreeMap<ProviderKind, Vec<u64>> = BTreeMap::new();
+    for row in rows {
+        let (time, binding) = row?;
+        let binding: JobResultBinding = serde_json::from_str(&binding)?;
+        if let Some(provider) = thala_domain::measurement::provider_of(
+            &binding.resolved_agent_model,
+            &config.api_profiles,
+        ) {
+            successes.entry(provider).or_default().push(time);
+        }
+    }
+    Ok(successes)
+}
+
 fn builder_providers(
     config: &DaemonConfig,
     freeze: &thala_domain::measurement::MeasurementFreezeRecord,
@@ -118,29 +216,7 @@ fn suspend_after_throttle(
         .into_iter()
         .filter(|event| event.observed_unix >= installed)
         .collect();
-    // M1/M2 的成功型別為 Completed（SQL: completed），不是新增 Succeeded 變體。
-    // history_only 不能證明這個 provider 成功；同一 job 的多份結果也只算一次。
-    let mut statement = connection.prepare(
-        "SELECT DISTINCT c.terminal_unix, r.binding_json FROM job_result_clock c
-         JOIN job_results r ON r.job_id = c.job_id AND r.attempt = c.attempt
-         WHERE r.outcome = 'completed' AND r.acceptance = 'applied'
-           AND c.terminal_unix >= ?1 AND c.terminal_unix <= ?2",
-    )?;
-    let rows = statement.query_map(rusqlite::params![installed, now], |row| {
-        Ok((row.get::<_, u64>(0)?, row.get::<_, String>(1)?))
-    })?;
-    let mut successes: BTreeMap<ProviderKind, Vec<u64>> = BTreeMap::new();
-    for row in rows {
-        let (time, binding) = row?;
-        let binding: JobResultBinding = serde_json::from_str(&binding)?;
-        if let Some(provider) = thala_domain::measurement::provider_of(
-            &binding.resolved_agent_model,
-            &config.api_profiles,
-        ) {
-            successes.entry(provider).or_default().push(time);
-        }
-    }
-    drop(statement);
+    let successes = provider_successes(connection, config, installed, now)?;
     let providers = builder_providers(config, &freeze);
     if providers.is_empty() {
         return Ok(());
@@ -273,7 +349,7 @@ pub(super) fn record_throttle_before_harvest(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::collections::{BTreeMap, BTreeSet};
     use thala_domain::agent::{ApiEndpointKind, ApiProfileRecord};
@@ -301,7 +377,7 @@ mod tests {
 
     #[cfg(unix)]
     #[allow(clippy::too_many_arguments)]
-    fn run_and_harvest_job(
+    pub(crate) fn run_and_harvest_job(
         root: &Path,
         connection: &Connection,
         config: &DaemonConfig,
@@ -518,7 +594,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn harvest_fixture(
+    pub(crate) fn harvest_fixture(
         root: &Path,
     ) -> (
         thala_store::connection::StoreConnectionReceipt,
@@ -1295,7 +1371,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn throttle_freeze() -> thala_domain::measurement::MeasurementFreezeRecord {
+    pub(crate) fn throttle_freeze() -> thala_domain::measurement::MeasurementFreezeRecord {
         use thala_domain::digest::Digest;
         use thala_domain::ids::BuildId;
         use thala_domain::intervention::counted_intervention_kinds;

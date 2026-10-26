@@ -628,8 +628,7 @@ fn process_claim(
         };
     }
     admit_merged_queue(connection, &facts, git)?;
-    let mut derivation =
-        derive_core_step_with_gate(Some(connection), &facts, git, &config.harness_tables);
+    let mut derivation = derive_core_step_for_tick(connection, &facts, git, config, now)?;
     let mut step = match derivation {
         Derivation::Continue(step) => step,
         Derivation::Close(closure) => {
@@ -670,12 +669,7 @@ fn process_claim(
                             return Ok(());
                         }
                     };
-                    derivation = derive_core_step_with_gate(
-                        Some(connection),
-                        &facts,
-                        git,
-                        &config.harness_tables,
-                    );
+                    derivation = derive_core_step_for_tick(connection, &facts, git, config, now)?;
                     let Derivation::Continue(updated) = derivation else {
                         return Ok(());
                     };
@@ -697,7 +691,7 @@ fn process_claim(
         .any(|job| job.current && matches!(job.state, JobState::Ready))
     {
         let neutral = thala_domain::job::capacity_neutral_facts(&facts);
-        match derive_core_step_with_gate(Some(connection), &neutral, git, &config.harness_tables) {
+        match derive_core_step_for_tick(connection, &neutral, git, config, now)? {
             Derivation::Continue(neutral_step) => neutral_step.actions().to_vec(),
             Derivation::Close(_) => actions.clone(),
         }
@@ -913,6 +907,50 @@ fn m5_child_claim_dispatch() {}
 
 /// §13.4「派工後 shadow 呼叫」：CoreDispatchAfterCommit 之後（WP14 實作）。
 fn m5_shadow_after_dispatch() {}
+
+// WP9 owner ruling (2026-10-26): add the provider resource filter without
+// changing WP7 scheduling or the pure domain contract. Never persist this
+// narrowed authorization: it is only the candidate set for this derivation.
+fn derive_core_step_for_tick(
+    connection: &Connection,
+    facts: &ClaimFacts,
+    git: &mut GitCli,
+    config: &DaemonConfig,
+    now: u64,
+) -> io::Result<Derivation> {
+    let deadlines = crate::harvest::provider_throttle_deadlines(connection, config, now)
+        .map_err(store_error)?;
+    let mut available_facts = facts.clone();
+    let mut excluded = BTreeMap::new();
+    for authorization in std::iter::once(&mut available_facts.authorization)
+        .chain(available_facts.latest_authorization.as_mut())
+    {
+        authorization.allowed_agent_models.retain(|model| {
+            let until = thala_domain::measurement::provider_of(model, &config.api_profiles)
+                .and_then(|provider| deadlines.get(&provider));
+            if let Some(until) = until {
+                excluded.insert(model.clone(), format!("provider 限流退避或冷卻至 {until}"));
+            }
+            until.is_none()
+        });
+    }
+    let mut derivation = derive_core_step_with_gate(
+        Some(connection),
+        &available_facts,
+        git,
+        &config.harness_tables,
+    );
+    if let Derivation::Continue(step) = &mut derivation {
+        for trace in step.selection_traces.values_mut() {
+            trace.excluded.extend(
+                excluded
+                    .iter()
+                    .map(|(model, reason)| (model.clone(), reason.clone())),
+            );
+        }
+    }
+    Ok(derivation)
+}
 
 #[cfg(test)]
 fn derive_core_step(
@@ -2966,6 +3004,8 @@ fn store_error(error: impl std::fmt::Display) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    include!("../tests/fixtures/m5_throttle_dispatch.rs");
     use std::collections::{BTreeMap, BTreeSet};
     use std::process::Command;
     use thala_domain::authorization::AgentModel;

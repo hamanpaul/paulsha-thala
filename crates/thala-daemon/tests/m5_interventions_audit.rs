@@ -20,7 +20,7 @@ use thala_daemon::cli_m5::witness::witness_scan_once;
 use thala_domain::agent::HarnessKind;
 use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
 use thala_domain::child_claim::{child_spawn_evaluation, ChildClaimAllowanceRecord};
-use thala_domain::decision::{Decision, DecisionKind, FinalApproval};
+use thala_domain::decision::{DecisionKind, FinalApproval};
 use thala_domain::digest::Digest;
 use thala_domain::git_operation::GitOperationKind;
 use thala_domain::ids::{
@@ -180,6 +180,94 @@ fn record_args<'a>(claim: Option<&'a str>, kind: &'a str, extra: &[&'a str]) -> 
     args
 }
 
+fn answer_record_args<'a>(claim: &'a str, answer: &'a str, question: &'a str) -> Vec<&'a str> {
+    vec![
+        "intervene",
+        "record",
+        "--claim",
+        claim,
+        "--kind",
+        "manual_retry",
+        "--detail",
+        "answered through CLI",
+        "--answer",
+        answer,
+        "--question",
+        question,
+    ]
+}
+
+/// `load_claim_facts` 需要目標分支 snapshot；`thala submit` 不寫這列，CLI `--answer` 卻會載入 facts。
+fn seed_target_tip(connection: &Connection, claim: &str) {
+    let (repo, branch, next): (String, String, i64) = connection
+        .query_row(
+            "SELECT c.repo, c.target_branch, s.next
+             FROM claims c, sequence s
+             WHERE c.claim_id = ?1 AND s.name = 'facts'",
+            [claim],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("claim target");
+    let observed = u64::try_from(next).expect("facts sequence");
+    let tip = Snapshot::new(
+        SnapshotKind::GitTargetTip,
+        Seq(observed),
+        SnapshotBody::GitTargetTip(thala_domain::ship_candidate::TargetTip {
+            repo: RepoId::from(repo),
+            branch: BranchName::from(branch),
+            commit: CommitId::from("T0"),
+        }),
+    )
+    .expect("target tip snapshot");
+    thala_store::write::insert_snapshot(connection, &tip).expect("insert tip snapshot");
+}
+
+/// 持久化一題 `ResolveBlocked`，讓 `intervene record --answer` 能經 `decision_for_answer` 產生合法 decision。
+fn persist_answerable_question(connection: &Connection, claim: &str) {
+    use thala_domain::next_step::{BlockedReason, Question};
+    use thala_domain::projection::{DerivedViewRecord, NextStepView, WorkflowProgress};
+
+    let facts_seq: i64 = connection
+        .query_row(
+            "SELECT next - 1 FROM sequence WHERE name = 'facts'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("read facts sequence");
+    let facts_seq = u64::try_from(facts_seq).expect("facts sequence is non-negative");
+    let view = DerivedViewRecord {
+        claim: ClaimId::from(claim),
+        facts_seq: Seq(facts_seq),
+        rendered: NextStepView {
+            actions: vec!["請主 agent 處理阻塞：job 輸入資料不可用".to_owned()],
+            action_attempts: vec![None],
+            selection_traces: BTreeMap::new(),
+        },
+        questions: vec![Question::ResolveBlocked(
+            BlockedReason::InputManifestUnavailable,
+        )],
+        progress: WorkflowProgress::Criteria {
+            satisfied: 0,
+            total: 1,
+        },
+        closed: false,
+        derived_unix: 1_800_000_000,
+    };
+    thala_store::write::persist_derived_view(connection, &view).expect("persist open question");
+}
+
+/// decision、decision_clock 與介入列以 `decision_id` 串起的筆數（F-INT4 的「關聯」）。
+fn manual_recovery_link_count(connection: &Connection) -> i64 {
+    count_on(
+        connection,
+        "SELECT count(*)
+         FROM interventions i
+         JOIN decisions d ON d.decision_id = i.decision_id
+         JOIN decision_clock k ON k.decision_id = d.decision_id
+         WHERE d.origin = 'manual_recovery' AND d.kind = 'blocked_resolved'",
+    )
+}
+
 fn store_intervention(claim: Option<&str>, kind: InterventionKind) -> InterventionRecord {
     InterventionRecord {
         id: String::new(),
@@ -245,40 +333,52 @@ fn s18_1_intervene_answer_writes_manual_recovery_decision_atomically() {
     seed_claim(&runtime, &config, "claim-f4");
     let connection = thala_store::connection::open_path(common::cli::state_db(&config))
         .expect("open isolated state read-write");
+    seed_target_tip(&connection, "claim-f4");
+    persist_answerable_question(&connection, "claim-f4");
+    thala_store::facts::load_claim_facts(&connection, &ClaimId::from("claim-f4"))
+        .expect("submitted claim must be answerable");
 
-    let decision = Decision {
-        id: DecisionId::from("manual-recovery-f4"),
-        claim: Some(ClaimId::from("claim-f4")),
-        kind: DecisionKind::BlockedResolved {
-            reason_resolved: "fixed".to_owned(),
-        },
-        seq: Seq(0),
-    };
-    let record = store_intervention(Some("claim-f4"), InterventionKind::ManualRetry);
+    let answer = runtime.root.path().join("answer-f4.json");
+    fs::write(&answer, br#""approve""#).expect("write answer fixture");
+    let answer_path = answer.to_str().expect("UTF-8 temp path");
 
-    // 注入失敗：decision 寫入之後、interventions 寫入時中止（同一交易必須整筆回滾）。
+    // 注入失敗：decision 寫入之後、interventions 寫入時中止。必須走 CLI `--answer`，
+    // 同一交易才會整筆回滾；handler 若在寫入前一律拒絕，退出碼會是 3 且碰不到此觸發器。
     connection
         .execute_batch(
             "CREATE TRIGGER f4_inject_intervention_failure BEFORE INSERT ON interventions
              BEGIN SELECT RAISE(ABORT, 'injected'); END;",
         )
         .expect("install failure injection");
+    let injected = common::cli::run(
+        &runtime,
+        &config,
+        &answer_record_args("claim-f4", answer_path, "0"),
+    )
+    .expect("run thala intervene record --answer under injection");
+    assert_eq!(
+        injected.status.code(),
+        Some(4),
+        "注入必須發生在寫入路徑（一律拒絕會是退出 3）：{}",
+        stderr_text(&injected)
+    );
     assert!(
-        thala_store::write::record_intervention(&connection, &record, Some(&decision)).is_err()
+        stderr_text(&injected).contains("injected"),
+        "寫入必須碰到注入觸發器：{}",
+        stderr_text(&injected)
     );
     assert_eq!(
-        count_on(
-            &connection,
-            "SELECT count(*) FROM decisions WHERE decision_id = 'manual-recovery-f4'"
-        ),
+        manual_recovery_link_count(&connection),
+        0,
+        "注入失敗後 decision、介入列與關聯皆不得留下"
+    );
+    assert_eq!(
+        count_on(&connection, "SELECT count(*) FROM decisions"),
         0,
         "注入失敗後不得留下孤立的 decision"
     );
     assert_eq!(
-        count_on(
-            &connection,
-            "SELECT count(*) FROM decision_clock WHERE decision_id = 'manual-recovery-f4'"
-        ),
+        count_on(&connection, "SELECT count(*) FROM decision_clock"),
         0
     );
     assert_eq!(
@@ -286,24 +386,35 @@ fn s18_1_intervene_answer_writes_manual_recovery_decision_atomically() {
         0
     );
 
-    // 對照：移除注入後同一呼叫兩列皆寫入（證明上面的回滾來自注入，而非其他原因）。
+    // 對照：移除注入後，同一 CLI 回答把 decision、decision_clock、介入列與 decision_id 關聯一起寫入。
     connection
         .execute_batch("DROP TRIGGER f4_inject_intervention_failure;")
         .expect("remove failure injection");
-    let written = thala_store::write::record_intervention(&connection, &record, Some(&decision))
-        .expect("record with answer");
-    assert_eq!(written.decision, Some(decision.id.clone()));
+    let written = common::cli::run(
+        &runtime,
+        &config,
+        &answer_record_args("claim-f4", answer_path, "0"),
+    )
+    .expect("run thala intervene record --answer");
+    assert!(
+        written.status.success(),
+        "合法 --answer 應寫入：{}",
+        stderr_text(&written)
+    );
+    assert_eq!(manual_recovery_link_count(&connection), 1);
     assert_eq!(
         count_on(
             &connection,
-            "SELECT count(*) FROM decisions WHERE decision_id = 'manual-recovery-f4' AND origin = 'manual_recovery'"
+            "SELECT count(*) FROM decisions WHERE origin = 'manual_recovery' AND kind = 'blocked_resolved'"
         ),
         1
     );
     assert_eq!(
         count_on(
             &connection,
-            "SELECT count(*) FROM decision_clock WHERE decision_id = 'manual-recovery-f4'"
+            "SELECT count(*) FROM decision_clock k
+             JOIN decisions d USING(decision_id)
+             WHERE d.origin = 'manual_recovery'"
         ),
         1
     );
@@ -313,33 +424,15 @@ fn s18_1_intervene_answer_writes_manual_recovery_decision_atomically() {
     );
 
     // CLI 反例：`--answer` 指向不存在的問題時 REFUSED（退出 3），不寫 decision 也不寫介入列。
-    let answer = runtime.root.path().join("answer-f4.json");
-    std::fs::write(&answer, br#""approve""#).expect("write answer fixture");
     let refused = common::cli::run(
         &runtime,
         &config,
-        &[
-            "intervene",
-            "record",
-            "--claim",
-            "claim-f4",
-            "--kind",
-            "manual_retry",
-            "--detail",
-            "answer without question",
-            "--answer",
-            answer.to_str().expect("UTF-8 temp path"),
-            "--question",
-            "7",
-        ],
+        &answer_record_args("claim-f4", answer_path, "7"),
     )
     .expect("run thala intervene record");
     assert_eq!(refused.status.code(), Some(3), "{}", stderr_text(&refused));
     assert_eq!(
-        count_on(
-            &connection,
-            "SELECT count(*) FROM decisions WHERE origin = 'manual_recovery'"
-        ),
+        manual_recovery_link_count(&connection),
         1,
         "被拒的 --answer 不得新增 manual_recovery decision"
     );

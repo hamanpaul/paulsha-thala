@@ -1455,6 +1455,7 @@ pub(super) fn daemon_config(
         api_profiles: Vec::new(),
         egress_allowlist: BTreeMap::new(),
         egress_sampling: false,
+        concurrency_limits: None,
         quality_prompt_revision: "test".to_owned(),
     })
 }

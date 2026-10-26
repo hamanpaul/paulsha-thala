@@ -278,6 +278,7 @@ pub(crate) mod tests {
                 subscription_reservations: Vec::new(),
                 concurrency_limits: None,
                 running_jobs_per_provider: Default::default(),
+                provider_of_model: Default::default(),
                 capability_tiers: None,
                 reviewer_tier_rule: Default::default(),
             },

@@ -1297,12 +1297,88 @@ pub fn load_slot_usage(connection: &Connection) -> Result<SlotUsage, StoreError>
     )?;
     Ok(SlotUsage {
         pending_ready_global,
+        pending_ready_per_provider: provider_counts(&pending_ready_per_subscription),
         pending_ready_per_subscription,
         launched_global,
+        launched_per_provider: provider_counts(&launched_per_subscription),
         launched_per_subscription,
         live_worktrees: checked_count(live_worktrees, "live worktree")?,
         reserved_worktrees: checked_count(reserved_worktrees, "reserved worktree")?,
     })
+}
+
+/// Recount providers in the dispatch transaction using the daemon's verified model mapping.
+/// An unresolved active pi job fails closed instead of silently disappearing from the count.
+pub(crate) fn load_slot_usage_with_providers(
+    connection: &Connection,
+    provider_of_model: &BTreeMap<AgentModel, thala_domain::measurement::ProviderClassKind>,
+) -> Result<Option<SlotUsage>, StoreError> {
+    let mut usage = load_slot_usage(connection)?;
+    usage.pending_ready_per_provider.clear();
+    usage.launched_per_provider.clear();
+    let mut statement = connection.prepare(
+        "SELECT agent_harness, agent_model, state, count(*) FROM jobs
+         WHERE (state = 'ready' AND is_current = 1)
+            OR (state = 'launched' AND terminal_collected = 0)
+         GROUP BY agent_harness, agent_model, state",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            AgentModel {
+                harness: row.get(0)?,
+                model: row.get(1)?,
+            },
+            row.get::<_, String>(2)?,
+            row.get::<_, i64>(3)?,
+        ))
+    })?;
+    for row in rows {
+        let (model, state, count) = row?;
+        let Some(class) =
+            thala_domain::measurement::ProviderClassKind::for_model(&model, provider_of_model)
+        else {
+            return Ok(None);
+        };
+        let provider = class.provider();
+        if let Some(provider) = provider {
+            let counts = if state == "ready" {
+                &mut usage.pending_ready_per_provider
+            } else {
+                &mut usage.launched_per_provider
+            };
+            let entry = counts.entry(provider).or_default();
+            *entry = entry.saturating_add(checked_count(count, "provider job")?);
+        }
+    }
+    Ok(Some(usage))
+}
+
+/// §8.2 第 3 點（WP7）：store 端由 harness 對應 provider，與 `thala_domain::measurement::provider_of`
+/// 的 claude／codex／copilot 分支一致。此為無 profile 的既有觀測；派工交易改走上方 model 對應計數。
+pub(crate) fn store_provider_of_harness(
+    harness: &str,
+) -> Option<thala_domain::trial::ProviderKind> {
+    use thala_domain::trial::ProviderKind;
+    match harness {
+        "claude" => Some(ProviderKind::Anthropic),
+        "codex" => Some(ProviderKind::OpenAi),
+        "copilot" => Some(ProviderKind::Copilot),
+        _ => None,
+    }
+}
+
+/// 由逐 harness 計數彙總為逐 provider 計數（不計入的 harness 略過）。
+fn provider_counts(
+    per_subscription: &BTreeMap<String, u32>,
+) -> BTreeMap<thala_domain::trial::ProviderKind, u32> {
+    let mut counts = BTreeMap::new();
+    for (harness, count) in per_subscription {
+        if let Some(provider) = store_provider_of_harness(harness) {
+            let entry: &mut u32 = counts.entry(provider).or_insert(0);
+            *entry = entry.saturating_add(*count);
+        }
+    }
+    counts
 }
 
 fn count_job_groups(
@@ -1897,6 +1973,7 @@ pub fn load_runtime_status(
             .collect(),
         scanned_unix,
     });
+    let (active_claims_per_repo, active_jobs_per_repo) = load_repo_concurrency(connection)?;
     Ok(RuntimeStatusView {
         runtime_instance_id: load_runtime_instance(connection)?
             .map(|instance| instance.runtime_instance_id),
@@ -1911,7 +1988,38 @@ pub fn load_runtime_status(
         volumes: Vec::new(),
         api_budgets: Vec::new(),
         forge: None,
+        active_claims_per_repo,
+        active_jobs_per_repo,
     })
+}
+
+type RepoCounts = BTreeMap<String, u32>;
+
+/// M5 §8.4 第 3 點：每 repo 的 active 根 claim 數與 active job 數（launched 且未收取的 builder／reviewer job；
+/// 子 claim 的 job 歸到根 claim）。唯讀，不改任何既有列。
+fn load_repo_concurrency(connection: &Connection) -> Result<(RepoCounts, RepoCounts), StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT c.repo, count(DISTINCT c.root_claim_id), count(*)
+         FROM jobs j JOIN claims c ON c.claim_id = j.claim_id
+         WHERE j.state = 'launched' AND j.terminal_collected = 0
+           AND j.persona IN ('builder', 'reviewer')
+         GROUP BY c.repo",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, i64>(2)?,
+        ))
+    })?;
+    let mut claims = BTreeMap::new();
+    let mut jobs = BTreeMap::new();
+    for row in rows {
+        let (repo, claim_count, job_count) = row?;
+        claims.insert(repo.clone(), checked_count(claim_count, "active claim")?);
+        jobs.insert(repo, checked_count(job_count, "active job")?);
+    }
+    Ok((claims, jobs))
 }
 
 fn latest_skill_list(
@@ -2158,7 +2266,12 @@ pub(crate) fn load_claim_facts_in_transaction(
     let worktrees = load_worktrees(connection, id)?;
     let candidate_refs = load_candidate_refs(connection, id)?;
     let cleanup_candidate_references = load_cleanup_candidate_references(connection, id, &claim)?;
-    let resources = load_resources(connection, &authorization)?;
+    let mut resources = load_resources(connection, &authorization)?;
+    resources.concurrency_limits = active_concurrency_limits(
+        connection,
+        id,
+        [Some(&authorization), latest_authorization.as_ref()],
+    )?;
     let blocked_deadline_passed = authorization.blocked_ask_after_secs.is_none();
     // The schema has no daemon runtime authority. The empty value marks this external fact as
     // unavailable; adapters with the current runtime id supply it alongside the loaded facts.
@@ -2685,6 +2798,63 @@ fn load_candidate_refs(
     .collect()
 }
 
+/// §8.2 第 2～3 點（WP7「由 store 先算好」，§14.6 待記）：其他 active claim（占 slot：current Ready
+/// 或 launched 未收取）最新授權的逐維最小值。各判定點再以自己的授權經 `effective_concurrency_limit`
+/// 取最小值，即 min（本 claim，所有其他 active claim）。沒有其他 active claim、或它們都不比本 claim
+/// 任一授權版本更嚴時為 None：各判定點只看本 claim 授權，M1～M4 的 facts 逐欄不變。
+fn active_concurrency_limits(
+    connection: &Connection,
+    claim: &ClaimId,
+    own: [Option<&Authorization>; 2],
+) -> Result<Option<thala_domain::resource::ConcurrencyLimitRecord>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT a.content_json FROM authorization a
+         WHERE a.claim_id <> ?1
+           AND a.version = (SELECT max(b.version) FROM authorization b WHERE b.claim_id = a.claim_id)
+           AND a.claim_id IN (SELECT j.claim_id FROM jobs j
+             WHERE (j.state = 'ready' AND j.is_current = 1)
+                OR (j.state = 'launched' AND j.terminal_collected = 0))",
+    )?;
+    let others = statement
+        .query_map([claim.as_ref()], |row| row.get::<_, String>(0))?
+        .map(|row| decode::<Authorization>(&row?))
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(statement);
+    let (Some(global), Some(per_subscription)) = (
+        others
+            .iter()
+            .map(|auth| auth.max_concurrent_jobs_global)
+            .min(),
+        others
+            .iter()
+            .map(|auth| auth.max_concurrent_jobs_per_subscription)
+            .min(),
+    ) else {
+        return Ok(None);
+    };
+    let own = own.into_iter().flatten().collect::<Vec<_>>();
+    let own_global = own
+        .iter()
+        .map(|auth| auth.max_concurrent_jobs_global)
+        .max()
+        .unwrap_or(0);
+    let own_per_subscription = own
+        .iter()
+        .map(|auth| auth.max_concurrent_jobs_per_subscription)
+        .max()
+        .unwrap_or(0);
+    Ok(
+        (global < own_global || per_subscription < own_per_subscription).then(|| {
+            thala_domain::resource::ConcurrencyLimitRecord {
+                global,
+                default_per_subscription: per_subscription,
+                per_subscription: BTreeMap::new(),
+                per_provider: BTreeMap::new(),
+            }
+        }),
+    )
+}
+
 fn load_resources(
     connection: &Connection,
     authorization: &Authorization,
@@ -2744,6 +2914,7 @@ fn load_resources(
         subscription_reservations,
         concurrency_limits: None,
         running_jobs_per_provider: Default::default(),
+        provider_of_model: Default::default(),
         capability_tiers: None,
         reviewer_tier_rule: Default::default(),
     })

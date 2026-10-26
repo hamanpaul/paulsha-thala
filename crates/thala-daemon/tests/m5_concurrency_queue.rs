@@ -411,6 +411,152 @@ mod unix {
         }
     }
 
+    /// F-LIM7 反例：無 daemon 設定時，所有 active claim 的每訂閱授權仍須取最小值。
+    #[test]
+    fn s12a_looser_claim_cannot_exceed_stricter_active_claim_limit_at_launch() {
+        use std::collections::BTreeMap;
+        use thala_domain::agent::HarnessKind;
+        use thala_domain::job::{JobIsolation, JobState};
+        use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
+        use thala_testkit::builders::ClaimFactsBuilder;
+
+        let (runtime, mut config, connection, first) =
+            common::launch_recovery::ready_launch_fixture();
+        config.worktree_capacity = 8;
+        assert!(config.concurrency_limits.is_none());
+        let facts = thala_store::facts::load_claim_facts(&connection, &first.claim).unwrap();
+        let mut authorization = facts.authorization.clone();
+        authorization.version += 1;
+        authorization.max_concurrent_jobs_global = 8;
+        assert_eq!(authorization.max_concurrent_jobs_per_subscription, 1);
+        thala_store::write::insert_authorization_version(
+            &connection,
+            &first.claim,
+            authorization.version,
+            &authorization,
+        )
+        .unwrap();
+        let discovery = facts
+            .snapshots
+            .get(&SnapshotKind::AgentCapability)
+            .and_then(|snapshot| match &snapshot.body {
+                SnapshotBody::AgentCapability { discovered, .. } => discovered
+                    .iter()
+                    .find(|record| record.harness == HarnessKind::Codex)
+                    .cloned(),
+                _ => None,
+            })
+            .expect("fixture has a Codex discovery record");
+        let head = thala_git::cli::GitCli::open(&runtime.repo_dir)
+            .unwrap()
+            .head_commit(&runtime.repo_dir)
+            .unwrap()
+            .unwrap();
+        let release = runtime.root.path().join("lim7-strict-claim-release");
+        let scenario = config.inherited_env.get("THALA_FAKE_SCENARIO").unwrap();
+        fs::write(
+            scenario,
+            serde_json::to_vec(&serde_json::json!({
+                "paid_call": false,
+                "wait_for_release_file": release,
+                "wait_timeout_ms": 60_000
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let instance = thala_store::write::record_runtime_instance(
+            &connection,
+            thala_domain::job::RuntimeInstanceSource::Injected,
+            "ri-wp7-lim7-subscription",
+            now_unix(),
+        )
+        .unwrap()
+        .runtime_instance_id;
+        let process_tree = common::launch_recovery::RealBinaryWrapperTree::new(&config);
+        let discoveries = BTreeMap::from([(HarnessKind::Codex, discovery.clone())]);
+        let mut wrappers = Vec::new();
+        thala_daemon::launch::launch_ready_jobs(
+            &config,
+            &connection,
+            &instance,
+            Some(JobIsolation::SameUidOptIn),
+            &discoveries,
+            &mut Vec::new(),
+            &mut wrappers,
+            &process_tree,
+        )
+        .unwrap();
+        assert_eq!(wrappers.len(), 1, "較嚴 claim 的 job 必須先啟動");
+        assert!(wrappers[0].try_wait().unwrap().is_none());
+        let usage = thala_store::facts::load_slot_usage(&connection).unwrap();
+        assert_eq!(usage.launched_global, 1);
+        assert_eq!(usage.launched_per_subscription.get("codex"), Some(&1));
+
+        let mut looser = ClaimFactsBuilder::new("claim-lim7-looser-subscription").build();
+        looser.authorization.max_concurrent_jobs_per_subscription = 8;
+        let second = common::wp7::install_ready_builder_claim(
+            &connection,
+            &mut looser,
+            "job-lim7-looser-subscription",
+            "reservation-lim7-looser-subscription",
+            "budget-lim7-looser-subscription",
+            head,
+            discovery,
+            8,
+            None,
+        )
+        .unwrap();
+        assert_eq!(first.agent_model.harness, second.agent_model.harness);
+        assert!(thala_store::facts::load_launchable_jobs(&connection)
+            .unwrap()
+            .iter()
+            .any(|job| job.r#ref == second.r#ref));
+        assert!(
+            thala_store::facts::load_launch_refusals(&connection, &second.claim)
+                .unwrap()
+                .is_empty()
+        );
+        let mut second_wrappers = Vec::new();
+        let refresh = thala_daemon::launch::launch_ready_jobs(
+            &config,
+            &connection,
+            &instance,
+            Some(JobIsolation::SameUidOptIn),
+            &discoveries,
+            &mut Vec::new(),
+            &mut second_wrappers,
+            &process_tree,
+        )
+        .unwrap();
+        let still_running = wrappers[0].try_wait().unwrap().is_none();
+        // 先結束真程序，即使後面的反例斷言失敗也不留下等待中的 wrapper。
+        fs::write(release, b"release").unwrap();
+        for wrapper in wrappers.iter_mut().chain(second_wrappers.iter_mut()) {
+            assert!(wrapper.wait().unwrap().success());
+        }
+
+        assert!(
+            still_running,
+            "較嚴 claim 必須在第二次 launch 判定時仍執行中"
+        );
+        assert!(refresh.is_empty(), "discovery 必須新鮮：{refresh:?}");
+        assert!(second_wrappers.is_empty(), "同訂閱的第二個 job 不得 launch");
+        let usage = thala_store::facts::load_slot_usage(&connection).unwrap();
+        assert_eq!(usage.launched_global, 1, "不得超過較嚴 claim 的訂閱上限");
+        assert_eq!(usage.launched_per_subscription.get("codex"), Some(&1));
+        let facts = thala_store::facts::load_claim_facts(&connection, &second.claim).unwrap();
+        assert!(facts
+            .jobs
+            .iter()
+            .any(|job| { job.r#ref == second.r#ref && matches!(job.state, JobState::Ready) }));
+        let refusals =
+            thala_store::facts::load_launch_refusals(&connection, &second.claim).unwrap();
+        assert!(
+            refusals.iter().any(|(job, _)| job == &second.r#ref),
+            "因較嚴 claim 的上限而延後時必須持久化 launch refusal：{refusals:?}"
+        );
+    }
+
     #[test]
     fn s12a_tightened_active_claim_or_daemon_limit_blocks_ready_launch() {
         use std::collections::BTreeMap;

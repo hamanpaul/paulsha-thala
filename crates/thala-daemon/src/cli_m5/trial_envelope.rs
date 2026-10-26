@@ -20,6 +20,7 @@ use thala_domain::ids::JobId;
 use thala_domain::job::JobRef;
 use thala_domain::measurement::{ArmKind, ControlSampleRecord};
 use thala_domain::release::DispatchGateReason;
+use thala_domain::snapshot::SnapshotBody;
 use thala_domain::trial::{
     envelope_condition, EnvelopeCondition, EnvelopeLimitKind, EnvelopeUsageView,
     HarnessEnvelopeRecord, SuspensionCauseKind,
@@ -72,6 +73,144 @@ pub fn envelope_observe_tick(
     .collect())
 }
 
+/// 偵測帳號層級額度耗盡訊號（§9.6 第 2 點）：
+/// - claude：harvest 解析的 rate_limit_event（Quota 快照 weekly_remaining_pct == Some(0) 或 job_results weekly_quota_exhausted）
+/// - pi / anthropic profile：pi_dispatchable_remaining（budget.rs:431）為 0
+/// - pi / google-vertex profile：per-profile API budget 為 0 或 Vertex 配額耗盡
+/// - copilot：copilot 回報額度耗盡 marker
+pub fn detect_account_exhausted(
+    conn: &Connection,
+    config: &DaemonConfig,
+) -> Result<Vec<(HarnessKind, Option<String>)>, StoreError> {
+    let mut exhausted = Vec::new();
+
+    // 1. Pi 各 profile 的 API budget 剩餘檢測
+    let api_remaining = thala_store::facts::load_api_budget_remaining_by_profile(conn)?;
+    for (profile, remaining) in &api_remaining {
+        let configured_reserve = config
+            .api_profiles
+            .iter()
+            .find(|p| &p.profile == profile)
+            .map(|p| p.reserve_units_per_job);
+        let is_exhausted = match configured_reserve {
+            Some(reserve) => {
+                thala_domain::budget::pi_dispatchable_remaining(*remaining, reserve).0 == 0
+            }
+            None => remaining.0 == 0,
+        };
+        if is_exhausted {
+            exhausted.push((HarnessKind::Pi, Some(profile.clone())));
+        }
+    }
+
+    // 2. Claude 配額快照（harvest 的 rate_limit_event）與最近失敗檢查
+    let mut claude_exhausted = false;
+    {
+        let mut statement = conn.prepare(
+            "SELECT body_json FROM snapshots WHERE kind = 'quota' ORDER BY observed_seq DESC",
+        )?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let body_str: String = row.get(0)?;
+            if let Ok(SnapshotBody::Quota(q)) = serde_json::from_str(&body_str) {
+                if q.agent_model.harness == "claude" {
+                    if q.weekly_remaining_pct == Some(0) || q.five_hour_exhausted {
+                        claude_exhausted = true;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    if !claude_exhausted {
+        let mut job_stmt = conn.prepare(
+            "SELECT r.failure_class FROM job_results r
+             JOIN jobs j ON r.job_id = j.job_id AND r.attempt = j.attempt
+             WHERE j.agent_harness = 'claude'
+             ORDER BY r.rowid DESC LIMIT 1",
+        )?;
+        let mut job_rows = job_stmt.query([])?;
+        if let Some(row) = job_rows.next()? {
+            let failure: Option<String> = row.get(0)?;
+            if failure.as_deref() == Some("weekly_quota_exhausted") {
+                claude_exhausted = true;
+            }
+        }
+    }
+
+    if claude_exhausted {
+        exhausted.push((HarnessKind::Claude, None));
+    }
+
+    // 3. Copilot 額度耗盡檢查
+    let mut copilot_stmt = conn.prepare(
+        "SELECT r.failure_class FROM job_results r
+         JOIN jobs j ON r.job_id = j.job_id AND r.attempt = j.attempt
+         WHERE j.agent_harness = 'copilot'
+         ORDER BY r.rowid DESC LIMIT 1",
+    )?;
+    let mut copilot_rows = copilot_stmt.query([])?;
+    if let Some(row) = copilot_rows.next()? {
+        let failure: Option<String> = row.get(0)?;
+        if failure.as_deref() == Some("weekly_quota_exhausted") {
+            exhausted.push((HarnessKind::Copilot, None));
+        }
+    }
+
+    // 4. Vertex / Pi profile 最近失敗檢查
+    let mut pi_stmt = conn.prepare(
+        "SELECT res.profile, r.failure_class FROM job_results r
+         JOIN jobs j ON r.job_id = j.job_id AND r.attempt = j.attempt
+         LEFT JOIN job_api_reservations res ON j.job_id = res.job_id AND j.attempt = res.attempt
+         WHERE j.agent_harness = 'pi'
+         ORDER BY r.rowid DESC LIMIT 1",
+    )?;
+    let mut pi_rows = pi_stmt.query([])?;
+    if let Some(row) = pi_rows.next()? {
+        let profile: Option<String> = row.get(0)?;
+        let failure: Option<String> = row.get(1)?;
+        if failure.as_deref() == Some("weekly_quota_exhausted")
+            && !exhausted
+                .iter()
+                .any(|(h, p)| *h == HarnessKind::Pi && *p == profile)
+        {
+            exhausted.push((HarnessKind::Pi, profile));
+        }
+    }
+
+    Ok(exhausted)
+}
+
+/// 預設對照臂路徑載入（§9.6 第 4 點、§5.9）。
+pub fn default_control_samples() -> Vec<ControlSampleRecord> {
+    for candidate in [
+        "docs/m5-exit/control-group/raw",
+        "docs/m5-exit/control-group",
+    ] {
+        let path = Path::new(candidate);
+        if path.is_dir() {
+            if let Ok(samples) = load_control_samples(path) {
+                if !samples.is_empty() {
+                    return samples;
+                }
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// daemon 週期性執行的試跑包絡自動觀測與暫停（規格 §9.6 第 4 點）。
+pub fn daemon_envelope_tick(
+    conn: &Connection,
+    config: &DaemonConfig,
+    now_unix: u64,
+) -> Result<Vec<EnvelopeUsageView>, StoreError> {
+    let account_exhausted = detect_account_exhausted(conn, config)?;
+    let control_samples = default_control_samples();
+    envelope_observe_tick(conn, now_unix, &account_exhausted, 0, &control_samples)
+}
+
 /// `thala trial envelope status`。可選對照臂目錄與試跑臂共用同一包絡（F-ENV4）。
 pub(crate) fn status(
     config: &DaemonConfig,
@@ -79,7 +218,7 @@ pub(crate) fn status(
 ) -> Result<String, CliError> {
     let samples = match control_group {
         Some(dir) => load_control_samples(dir)?,
-        None => Vec::new(),
+        None => default_control_samples(),
     };
     let connection = open_write(config)?;
     let now = now_unix();
@@ -88,7 +227,8 @@ pub(crate) fn status(
     let Some((freeze, _)) = loaded else {
         return Ok("沒有 active 凍結".to_string());
     };
-    let rows = observe(&connection, now, &[], 0, &samples).map_err(map_store)?;
+    let account_exhausted = detect_account_exhausted(&connection, config).map_err(map_store)?;
+    let rows = observe(&connection, now, &account_exhausted, 0, &samples).map_err(map_store)?;
     let spans = thala_store::facts::load_suspension_spans(&connection, &freeze.freeze_digest)
         .map_err(map_store)?;
     format_status(&rows, &active_span_label(&spans)).map_err(map_store)
@@ -167,8 +307,9 @@ pub(crate) fn resume(
         false,
     )
     .map_err(map_store)?;
-    // 不帶對照臂、不帶帳號耗盡：resume 不能放寬已在 job_usage 裡的越線用量。
-    observe(&connection, now, &[], 0, &[]).map_err(map_store)?;
+    let account_exhausted = detect_account_exhausted(&connection, config).map_err(map_store)?;
+    // 不帶對照臂；帶帳號耗盡訊號：resume 只能在補額度後恢復，帳號仍耗盡時不可放行。
+    observe(&connection, now, &account_exhausted, 0, &[]).map_err(map_store)?;
     let intake = if intake_closed(&connection).map_err(map_store)? {
         "closed"
     } else {

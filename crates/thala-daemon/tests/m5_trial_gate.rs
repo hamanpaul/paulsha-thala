@@ -3033,6 +3033,174 @@ fn m5_env4_control_arm_shares_envelope_pool() {
 }
 
 #[test]
+fn m5_env6_cli_status_detects_account_exhaustion_and_auto_suspends() {
+    let site = Site::new(true);
+    install_freeze_direct(&site, &FreezeBundle::valid(&site).freeze);
+    let claim = submit_cohort(&site, 1, &full_registry(&site)).expect("cohort claim");
+    {
+        let conn = site_connection(&site);
+        // 試跑自身僅 10%（1,000 kilo tokens）
+        trial_job(
+            &conn,
+            &claim,
+            "job-small",
+            ("pi", "gemini-4-argon", None),
+            1_000_000,
+            "terminal",
+        );
+        bind_vertex_profile(&conn, "job-small", "budget-cohort-1");
+        // 種入帳號層級額度耗盡：在 budgets 建立 vertex profile 預算且剩餘為 0
+        conn.execute(
+            "INSERT INTO budgets(budget_id, scope, provider, unit_kind, limit_units)
+             VALUES ('api:pi:vertex:v1', 'api', 'pi:vertex', 'kilo_tokens', 100)",
+            [],
+        )
+        .expect("insert budget");
+        conn.execute(
+            "INSERT INTO budget_ledger(entry_id, budget_id, reservation_id, kind, amount, job_id, attempt, seq)
+             VALUES ('entry-1', 'api:pi:vertex:v1', 'res-1', 'reserve', 100, NULL, NULL, 1)",
+            [],
+        )
+        .expect("reserve budget all");
+    }
+
+    // 從正式 CLI 執行入口驅動
+    let status = run_envelope(&site, &["envelope", "status"]);
+    assert_eq!(
+        status.status.code(),
+        Some(0),
+        "status: {}",
+        envelope_stderr(&status)
+    );
+    let stdout = envelope_stdout(&status);
+    let stderr = envelope_stderr(&status);
+    assert!(
+        stdout.contains("condition=suspended"),
+        "帳號耗盡時 status 應顯示 suspended：stdout={stdout} stderr={stderr}"
+    );
+
+    // 驗證正式執行入口已自動關閉 intake 並開立 external_exhaustion 暫停
+    {
+        let conn = site_connection(&site);
+        assert!(intake_closed(&conn), "帳號耗盡應自動關閉 intake");
+        let rows = suspension_rows(&conn);
+        assert_eq!(rows.len(), 1, "應自動開立暫停 span：{rows:?}");
+        assert_eq!(rows[0].1, "external_exhaustion");
+    }
+
+    // 嘗試在帳號仍耗盡時 resume：舊 span 結束但立刻重新關閉 intake
+    let resume = run_envelope(&site, &["envelope", "resume", "--note", "嘗試恢復"]);
+    assert_eq!(resume.status.code(), Some(0));
+    assert!(
+        envelope_stdout(&resume).contains("intake=closed"),
+        "帳號仍耗盡時 resume 應重新關閉 intake：{}",
+        envelope_stdout(&resume)
+    );
+    {
+        let conn = site_connection(&site);
+        assert!(intake_closed(&conn));
+        let rows = suspension_rows(&conn);
+        assert_eq!(rows.len(), 2, "應開立第二筆 span：{rows:?}");
+        assert_eq!(rows[1].1, "external_exhaustion");
+    }
+}
+
+#[test]
+fn m5_env6_cli_status_claude_quota_snapshot_exhausted_triggers_suspend() {
+    let site = Site::new(true);
+    let mut bundle = FreezeBundle::valid(&site);
+    bundle
+        .freeze
+        .envelope
+        .per_harness
+        .push(HarnessEnvelopeRecord {
+            harness: HarnessKind::Claude,
+            model: Some("claude-haiku-5-5".into()),
+            profile: None,
+            limit: EnvelopeLimitKind::Requests(100),
+        });
+    bundle.reseal();
+    install_freeze_direct(&site, &bundle.freeze);
+    {
+        let conn = site_connection(&site);
+        // 種入 Claude 的 Quota 快照：weekly_remaining_pct = Some(0)
+        let quota = thala_domain::resource::SubscriptionAvailability {
+            subscription: "claude-sub-1".into(),
+            agent_model: AgentModel {
+                harness: "claude".into(),
+                model: "claude-haiku-5-5".into(),
+            },
+            weekly_remaining_pct: Some(0),
+            five_hour_exhausted: false,
+            rate_limited_retry_after_secs: None,
+            credential_ok: true,
+            cli_present: true,
+            weekly_reset_unix: None,
+            five_hour_reset_unix: None,
+            observed_unix: None,
+            valid_until_unix: None,
+            weekly_observed_unix: None,
+            five_hour_observed_unix: None,
+        };
+        thala_store::write::insert_snapshot_if_changed(
+            &conn,
+            thala_domain::snapshot::SnapshotKind::Quota,
+            thala_domain::snapshot::SnapshotBody::Quota(quota),
+            1000,
+        )
+        .expect("insert claude quota snapshot");
+    }
+
+    // 從正式 CLI status 驅動
+    let status = run_envelope(&site, &["envelope", "status"]);
+    assert_eq!(
+        status.status.code(),
+        Some(0),
+        "status: {}",
+        envelope_stderr(&status)
+    );
+    assert!(
+        envelope_stdout(&status).contains("condition=suspended"),
+        "Claude 額度耗盡時 status 應顯示 suspended"
+    );
+
+    {
+        let conn = site_connection(&site);
+        assert!(intake_closed(&conn));
+        let rows = suspension_rows(&conn);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1, "external_exhaustion");
+    }
+}
+
+#[test]
+fn m5_env5_sampler_scheduled_observation_and_auto_suspend() {
+    let site = Site::new(true);
+    install_freeze_direct(&site, &FreezeBundle::valid(&site).freeze);
+    let conn = site_connection(&site);
+
+    // 透過 trial_sampler / daemon_envelope_tick 週期性驅動
+    let views = thala_daemon::trial_sampler::observe_envelope_tick(&conn, &site.config, 20_000)
+        .expect("tick");
+    assert!(!views.is_empty());
+
+    let rows = thala_store::facts::load_envelope_observations(&conn).expect("load observations");
+    assert_eq!(rows.len(), views.len(), "首次排程 tick 應寫入觀測列");
+
+    // 間隔未滿 300 秒，排程 tick 不寫入多餘列
+    thala_daemon::trial_sampler::observe_envelope_tick(&conn, &site.config, 20_100)
+        .expect("tick 2");
+    let rows2 = thala_store::facts::load_envelope_observations(&conn).expect("load observations 2");
+    assert_eq!(rows2.len(), rows.len(), "未滿 300 秒不應重複寫入");
+
+    // 滿 300 秒後再次寫入
+    thala_daemon::trial_sampler::observe_envelope_tick(&conn, &site.config, 20_300)
+        .expect("tick 3");
+    let rows3 = thala_store::facts::load_envelope_observations(&conn).expect("load observations 3");
+    assert_eq!(rows3.len(), rows.len() * 2, "滿 300 秒應寫入第二輪觀測列");
+}
+
+#[test]
 fn m5_clk8_deduction_caps_and_only_trial_usage_suspension_deducted() {
     const HOUR: u64 = 3_600;
     let site = Site::new(true);

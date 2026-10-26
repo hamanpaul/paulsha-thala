@@ -1259,10 +1259,12 @@ fn resource_race_facts() -> (ClaimFacts, AgentModel, AgentModel, AgentModel) {
         model: "api-resource".into(),
     };
     let mut facts = ClaimFactsBuilder::scenario_a();
-    facts
-        .resources
-        .provider_of_model
-        .insert(api.clone(), thala_domain::trial::ProviderKind::Anthropic);
+    facts.resources.provider_of_model.insert(
+        api.clone(),
+        thala_domain::measurement::ProviderClassKind::Classified(
+            thala_domain::trial::ProviderKind::Anthropic,
+        ),
+    );
     facts.evidence.retain(|evidence| {
         !evidence
             .criteria

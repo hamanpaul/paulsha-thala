@@ -648,13 +648,13 @@ fn pi_provider_mapping(
     model: &thala_domain::authorization::AgentModel,
 ) -> std::collections::BTreeMap<
     thala_domain::authorization::AgentModel,
-    thala_domain::trial::ProviderKind,
+    thala_domain::measurement::ProviderClassKind,
 > {
     if model.harness != "pi" {
         return Default::default();
     }
     std::collections::BTreeMap::from([(
         model.clone(),
-        thala_domain::trial::ProviderKind::Anthropic,
+        thala_domain::measurement::ProviderClassKind::Classified(thala_domain::trial::ProviderKind::Anthropic),
     )])
 }

@@ -238,7 +238,9 @@ fn domain_sites_with_profiles(
         .unwrap();
     for row in rows {
         let (occupied_model, state) = row.unwrap();
-        if let Some(provider) = thala_domain::measurement::provider_of(&occupied_model, profiles) {
+        if let Some(provider) = thala_domain::measurement::provider_of(&occupied_model, profiles)
+            .and_then(thala_domain::measurement::ProviderClassKind::provider)
+        {
             let counts = if state == "ready" {
                 &mut usage.pending_ready_per_provider
             } else {
@@ -259,7 +261,8 @@ fn domain_sites_with_profiles(
         .latest_authorization
         .as_ref()
         .unwrap_or(&loaded.authorization);
-    let provider = thala_domain::measurement::provider_of(model, profiles);
+    let provider = thala_domain::measurement::provider_of(model, profiles)
+        .and_then(thala_domain::measurement::ProviderClassKind::provider);
     let (global, per_subscription, per_provider) =
         thala_domain::measurement::effective_concurrency_limit(
             &[auth],
@@ -439,7 +442,9 @@ fn pi_profiles() -> Vec<ApiProfileRecord> {
     .collect()
 }
 
-fn pi_provider_map(profiles: &[ApiProfileRecord]) -> BTreeMap<AgentModel, ProviderKind> {
+fn pi_provider_map(
+    profiles: &[ApiProfileRecord],
+) -> BTreeMap<AgentModel, thala_domain::measurement::ProviderClassKind> {
     profiles
         .iter()
         .flat_map(|profile| &profile.models)
@@ -705,7 +710,10 @@ fn s12a_pi_provider_mapping_missing_fails_closed() {
         install_with_model(&conn, "pi-unmapped-active", 9, 9, Some(&anthropic));
     let next = record_with_model(&other, &other_budget, "probe", &anthropic);
     // The candidate has a mapping, but the occupied Vertex job does not.
-    let partial = BTreeMap::from([(anthropic, ProviderKind::Anthropic)]);
+    let partial = BTreeMap::from([(
+        anthropic,
+        thala_domain::measurement::ProviderClassKind::Classified(ProviderKind::Anthropic),
+    )]);
     assert_eq!(
         write::dispatch_job_with_reservations_and_trace_and_quota_ttl(
             &conn,
@@ -735,6 +743,139 @@ fn s12a_pi_provider_mapping_missing_fails_closed() {
     assert_eq!(reserves, 0, "拒絕派工不得留下部分預留");
 }
 
+// F-LIM2／F-LIM6：合法 LiteLLM 無 provider 分類，仍受 global／每訂閱限制。
+#[test]
+fn s12a_litellm_store_and_domain_preserve_m4_capacity() {
+    let lite = AgentModel {
+        harness: "pi".into(),
+        model: "litellm-model".into(),
+    };
+    let mut profiles = pi_profiles();
+    let mut profile = profiles[0].clone();
+    profile.profile = "litellm".into();
+    profile.endpoint = ApiEndpointKind::LiteLlm;
+    profile.models = vec![lite.model.clone()];
+    profiles.push(profile);
+    for configured in [false, true] {
+        for launched in [false, true] {
+            let conn = open_in_memory().unwrap();
+            install_pi_budgets(&conn);
+            write::insert_budget(
+                &conn,
+                &Budget::new(
+                    BudgetId::from("api:pi:litellm:v1"),
+                    BudgetScope::Api,
+                    BudgetOwner::Api {
+                        provider: "pi:litellm".into(),
+                    },
+                    Units(10_000),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let limits = vertex_limits();
+            let optional = configured.then_some(&limits);
+            let (active, budget) = install_with_model(&conn, "lite-active", 9, 9, Some(&lite));
+            let job = record_with_model(&active, &budget, "active", &lite);
+            let (within, next) =
+                domain_sites_with_profiles(&conn, &active, &lite, optional, &profiles);
+            assert_eq!(
+                (within, next),
+                (true, true),
+                "Local={}: domain",
+                !configured
+            );
+            let dispatch_lite = |record: &DispatchRecord| {
+                write::dispatch_job_with_reservations_and_trace_and_quota_ttl(
+                    &conn,
+                    record,
+                    WORKTREE_CAPACITY,
+                    10,
+                    Some("litellm"),
+                    Some(Units(10)),
+                    None,
+                    &BTreeMap::new(),
+                    None,
+                    21_600,
+                    optional,
+                    &pi_provider_map(&profiles),
+                )
+                .unwrap()
+            };
+            assert_eq!(dispatch_lite(&job), DispatchOutcome::Dispatched);
+            if launched {
+                launched_harvest(&conn, &job, &budget);
+            }
+            let (candidate, candidate_budget) = install(&conn, "lite-other", 9, 9);
+            let other = record(&candidate, &candidate_budget, "probe");
+            let dispatched = write::dispatch_job_with_reservations_and_trace_and_quota_ttl(
+                &conn,
+                &other,
+                WORKTREE_CAPACITY,
+                10,
+                None,
+                None,
+                None,
+                &BTreeMap::new(),
+                None,
+                21_600,
+                optional,
+                &pi_provider_map(&profiles),
+            )
+            .unwrap();
+            assert_eq!(
+                dispatched,
+                DispatchOutcome::Dispatched,
+                "LiteLLM 不擋其他 job，launched={launched}"
+            );
+            assert_eq!(slot_jobs(&conn), 2);
+            // The occupied LiteLLM job must still consume the pi subscription slot.
+            let (strict, strict_budget) =
+                install_with_model(&conn, "lite-subscription-full", 9, 1, Some(&lite));
+            assert_eq!(
+                domain_sites_with_profiles(&conn, &strict, &lite, optional, &profiles),
+                (false, false)
+            );
+            assert_eq!(
+                dispatch_lite(&record_with_model(&strict, &strict_budget, "probe", &lite)),
+                DispatchOutcome::CapacityFull
+            );
+            // Both occupied jobs consume global capacity, including the unclassified one.
+            let (global, global_budget) = install(&conn, "lite-global-full", 2, 9);
+            let global_job = record(&global, &global_budget, "probe");
+            assert_eq!(
+                domain_sites_with_profiles(
+                    &conn,
+                    &global,
+                    &global_job.job.agent_model,
+                    optional,
+                    &profiles
+                ),
+                (false, false)
+            );
+            assert_eq!(
+                write::dispatch_job_with_reservations_and_trace_and_quota_ttl(
+                    &conn,
+                    &global_job,
+                    WORKTREE_CAPACITY,
+                    10,
+                    None,
+                    None,
+                    None,
+                    &BTreeMap::new(),
+                    None,
+                    21_600,
+                    optional,
+                    &pi_provider_map(&profiles)
+                )
+                .unwrap(),
+                DispatchOutcome::CapacityFull
+            );
+            assert_eq!(slot_jobs(&conn), 2);
+        }
+    }
+}
+
 #[test]
 fn s12a_provider_mapping_serialization_is_additive_and_round_trips() {
     let facts = ClaimFactsBuilder::new("provider-serde").build();
@@ -750,6 +891,28 @@ fn s12a_provider_mapping_serialization_is_additive_and_round_trips() {
     assert_eq!(
         serde_json::from_value::<thala_domain::resource::ResourceFacts>(encoded.clone()).unwrap(),
         resources
+    );
+    // Classified entries preserve the legacy string representation.
+    assert!(encoded["provider_of_model"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|pair| pair[1].is_string()));
+    let lite = AgentModel {
+        harness: "pi".into(),
+        model: "lite-serde".into(),
+    };
+    resources.provider_of_model.insert(
+        lite.clone(),
+        thala_domain::measurement::ProviderClassKind::Unclassified,
+    );
+    let unclassified = serde_json::to_value(&resources).unwrap();
+    let decoded: thala_domain::resource::ResourceFacts =
+        serde_json::from_value(unclassified).unwrap();
+    assert_eq!(decoded, resources);
+    assert_eq!(
+        decoded.provider_of_model[&lite],
+        thala_domain::measurement::ProviderClassKind::Unclassified
     );
     let mut duplicate = encoded;
     let pair = duplicate["provider_of_model"][0].clone();

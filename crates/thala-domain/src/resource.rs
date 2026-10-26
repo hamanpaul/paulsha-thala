@@ -155,7 +155,7 @@ pub struct ResourceFacts {
         skip_serializing_if = "BTreeMap::is_empty",
         with = "model_providers"
     )]
-    pub provider_of_model: BTreeMap<AgentModel, crate::trial::ProviderKind>,
+    pub provider_of_model: BTreeMap<AgentModel, crate::measurement::ProviderClassKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capability_tiers: Option<crate::capability::CapabilityTierSetRecord>, // §4.10
     #[serde(default)]
@@ -552,7 +552,7 @@ mod model_providers {
     use super::*;
 
     pub(super) fn serialize<S: serde::Serializer>(
-        providers: &BTreeMap<AgentModel, crate::trial::ProviderKind>,
+        providers: &BTreeMap<AgentModel, crate::measurement::ProviderClassKind>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
         providers.iter().collect::<Vec<_>>().serialize(serializer)
@@ -560,8 +560,9 @@ mod model_providers {
 
     pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(
         deserializer: D,
-    ) -> Result<BTreeMap<AgentModel, crate::trial::ProviderKind>, D::Error> {
-        let pairs = Vec::<(AgentModel, crate::trial::ProviderKind)>::deserialize(deserializer)?;
+    ) -> Result<BTreeMap<AgentModel, crate::measurement::ProviderClassKind>, D::Error> {
+        let pairs =
+            Vec::<(AgentModel, crate::measurement::ProviderClassKind)>::deserialize(deserializer)?;
         let mut providers = BTreeMap::new();
         for (model, provider) in pairs {
             if providers.insert(model, provider).is_some() {

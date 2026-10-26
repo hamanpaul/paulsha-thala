@@ -4706,7 +4706,7 @@ mod tests {
         );
     }
 
-    fn core_api_fixture(
+    pub(super) fn core_api_fixture(
         claim_id: &str,
         reserve_units: u64,
         api_limit: u64,
@@ -8770,7 +8770,7 @@ mod m5_concurrency {
     fn running_per_provider(
         connection: &Connection,
         claim: &ClaimId,
-        provider_of_model: &BTreeMap<AgentModel, ProviderKind>,
+        provider_of_model: &BTreeMap<AgentModel, thala_domain::measurement::ProviderClassKind>,
     ) -> io::Result<BTreeMap<ProviderKind, u32>> {
         let mut statement = connection
             .prepare(
@@ -8790,16 +8790,15 @@ mod m5_concurrency {
         let mut counts = BTreeMap::new();
         for row in rows {
             let model = row.map_err(store_error)?;
-            let provider = provider_of_model
-                .get(&model)
-                .copied()
-                .or_else(|| thala_domain::measurement::provider_of(&model, &[]));
-            if model.harness == "pi" && provider.is_none() {
+            let Some(class) =
+                thala_domain::measurement::ProviderClassKind::for_model(&model, provider_of_model)
+            else {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "pi job 的 provider 對應不存在",
+                    format!("pi job 的 profile 缺失、重複或不合法：{}", model.model),
                 ));
-            }
+            };
+            let provider = class.provider();
             if let Some(provider) = provider {
                 *counts.entry(provider).or_insert(0_u32) += 1;
             }
@@ -8809,14 +8808,14 @@ mod m5_concurrency {
 
     /// 派工前 per_provider 把關（F-LIM6）：與 domain 及 store 共用 model 對應；pi 缺對應即不派工。
     pub(super) fn provider_capacity_full(facts: &ClaimFacts, model: &AgentModel) -> bool {
-        let Some(provider) = facts
-            .resources
-            .provider_of_model
-            .get(model)
-            .copied()
-            .or_else(|| thala_domain::measurement::provider_of(model, &[]))
-        else {
-            return model.harness == "pi";
+        let Some(class) = thala_domain::measurement::ProviderClassKind::for_model(
+            model,
+            &facts.resources.provider_of_model,
+        ) else {
+            return true;
+        };
+        let Some(provider) = class.provider() else {
+            return false;
         };
         let (_, _, Some(limit)) = thala_domain::measurement::effective_concurrency_limit(
             &[&facts.authorization],

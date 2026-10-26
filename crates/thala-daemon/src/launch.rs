@@ -689,7 +689,8 @@ fn launch_one_inner(
     let needs_worktree = stage_needs_worktree(job, stage);
     let harness = (job.agent_model != thala_domain::authorization::AgentModel::local_gate())
         .then_some(job.agent_model.harness.as_str());
-    let provider = thala_domain::measurement::provider_of(&job.agent_model, &config.api_profiles);
+    let provider = thala_domain::measurement::provider_of(&job.agent_model, &config.api_profiles)
+        .and_then(thala_domain::measurement::ProviderClassKind::provider);
     let active_auths = load_active_authorizations(connection)?;
     let mut auth_refs: Vec<&thala_domain::authorization::Authorization> =
         active_auths.iter().collect();
@@ -2315,7 +2316,9 @@ fn launched_per_provider(
     let mut counts = BTreeMap::new();
     for row in rows {
         let model = row.map_err(store_io)?;
-        if let Some(provider) = thala_domain::measurement::provider_of(&model, profiles) {
+        if let Some(provider) = thala_domain::measurement::provider_of(&model, profiles)
+            .and_then(thala_domain::measurement::ProviderClassKind::provider)
+        {
             *counts.entry(provider).or_insert(0_u32) += 1;
         }
     }

@@ -1311,7 +1311,7 @@ pub fn load_slot_usage(connection: &Connection) -> Result<SlotUsage, StoreError>
 /// An unresolved active pi job fails closed instead of silently disappearing from the count.
 pub(crate) fn load_slot_usage_with_providers(
     connection: &Connection,
-    provider_of_model: &BTreeMap<AgentModel, thala_domain::trial::ProviderKind>,
+    provider_of_model: &BTreeMap<AgentModel, thala_domain::measurement::ProviderClassKind>,
 ) -> Result<Option<SlotUsage>, StoreError> {
     let mut usage = load_slot_usage(connection)?;
     usage.pending_ready_per_provider.clear();
@@ -1334,13 +1334,12 @@ pub(crate) fn load_slot_usage_with_providers(
     })?;
     for row in rows {
         let (model, state, count) = row?;
-        let provider = provider_of_model
-            .get(&model)
-            .copied()
-            .or_else(|| thala_domain::measurement::provider_of(&model, &[]));
-        if model.harness == "pi" && provider.is_none() {
+        let Some(class) =
+            thala_domain::measurement::ProviderClassKind::for_model(&model, provider_of_model)
+        else {
             return Ok(None);
-        }
+        };
+        let provider = class.provider();
         if let Some(provider) = provider {
             let counts = if state == "ready" {
                 &mut usage.pending_ready_per_provider

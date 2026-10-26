@@ -701,6 +701,75 @@ fn s12a_looser_claim_cannot_exceed_stricter_active_claim_limit() {
 }
 
 #[test]
+fn s12a_litellm_core_dispatch_preserves_m4_capacity() {
+    for configured in [false, true] {
+        let (connection, persisted, mut config, ready) =
+            super::tests::core_api_fixture("litellm-core", 10, 1000);
+        config.api_profiles[0].endpoint = thala_domain::agent::ApiEndpointKind::LiteLlm;
+        if configured {
+            config.concurrency_limits = Some(thala_domain::resource::ConcurrencyLimitRecord {
+                global: 3,
+                default_per_subscription: 3,
+                per_subscription: BTreeMap::new(),
+                per_provider: BTreeMap::from([(thala_domain::trial::ProviderKind::Anthropic, 0)]),
+            });
+        }
+        let facts = load_claim_facts_for_tick(
+            &connection,
+            &persisted.claim.id,
+            "litellm-runtime",
+            10,
+            &config,
+        )
+        .unwrap();
+        dispatch_ready(&connection, &config, &facts, &ready, 10).unwrap();
+        let jobs = thala_store::facts::load_jobs(&connection, &persisted.claim.id).unwrap();
+        assert_eq!(jobs.len(), 1, "Local={}: LiteLLM 必須可以派工", !configured);
+        assert_eq!(jobs[0].agent_model, ready.agent_model);
+        assert!(thala_store::write::begin_launch(
+            &connection,
+            &jobs[0].r#ref,
+            thala_domain::job::JobIsolation::UidSeparated
+        )
+        .unwrap());
+        thala_store::write::launch_job(
+            &connection,
+            &jobs[0].r#ref,
+            &thala_domain::job::RuntimeEnvelope {
+                runtime_instance_id: "litellm-runtime".into(),
+                pid: 301,
+                process_start_time: 302,
+                process_group_id: 303,
+                nonce: "litellm-fixture".into(),
+            },
+            10,
+        )
+        .unwrap();
+        let loaded = load_claim_facts_for_tick(
+            &connection,
+            &persisted.claim.id,
+            "litellm-runtime",
+            11,
+            &config,
+        )
+        .unwrap();
+        assert_eq!(loaded.resources.running_jobs_global, 1);
+        assert_eq!(
+            loaded.resources.running_jobs_per_subscription.get("pi"),
+            Some(&1)
+        );
+        assert!(!m5_concurrency::provider_capacity_full(
+            &loaded,
+            &thala_testkit::builders::builder_model()
+        ));
+        assert!(
+            loaded.resources.running_jobs_per_provider.is_empty(),
+            "LiteLLM 不占 per_provider"
+        );
+    }
+}
+
+#[test]
 fn s12a_per_provider_limit_counts_pi_profiles_separately() {
     use thala_domain::agent::{ApiEndpointKind, ApiProfileRecord};
     use thala_domain::authorization::AgentModel;
@@ -765,14 +834,18 @@ fn s12a_per_provider_limit_counts_pi_profiles_separately() {
             .resources
             .provider_of_model
             .get(&pi("gemini-4-argon")),
-        Some(&thala_domain::trial::ProviderKind::GoogleVertex)
+        Some(&thala_domain::measurement::ProviderClassKind::Classified(
+            thala_domain::trial::ProviderKind::GoogleVertex
+        ))
     );
     assert_eq!(
         loaded
             .resources
             .provider_of_model
             .get(&pi("claude-haiku-5-5")),
-        Some(&thala_domain::trial::ProviderKind::Anthropic)
+        Some(&thala_domain::measurement::ProviderClassKind::Classified(
+            thala_domain::trial::ProviderKind::Anthropic
+        ))
     );
     assert!(
         m5_concurrency::provider_capacity_full(&loaded, &pi("unconfigured")),

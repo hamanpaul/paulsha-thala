@@ -3165,7 +3165,7 @@ pub fn dispatch_job_with_api_budget(
     api_reserve_per_job: Option<thala_domain::budget::Units>,
     provider_of_model: &BTreeMap<
         thala_domain::authorization::AgentModel,
-        thala_domain::trial::ProviderKind,
+        thala_domain::measurement::ProviderClassKind,
     >,
 ) -> Result<DispatchOutcome, StoreError> {
     dispatch_job_with_api_budget_and_trace(
@@ -3192,7 +3192,7 @@ pub fn dispatch_job_with_api_budget_and_trace(
     selection_trace: Option<&thala_domain::resource::FallbackTrace>,
     provider_of_model: &BTreeMap<
         thala_domain::authorization::AgentModel,
-        thala_domain::trial::ProviderKind,
+        thala_domain::measurement::ProviderClassKind,
     >,
 ) -> Result<DispatchOutcome, StoreError> {
     dispatch_job_with_reservations_and_trace(
@@ -3225,7 +3225,7 @@ pub fn dispatch_job_with_reservations_and_trace(
     configured_limits: Option<&thala_domain::resource::ConcurrencyLimitRecord>,
     provider_of_model: &BTreeMap<
         thala_domain::authorization::AgentModel,
-        thala_domain::trial::ProviderKind,
+        thala_domain::measurement::ProviderClassKind,
     >,
 ) -> Result<DispatchOutcome, StoreError> {
     dispatch_job_with_reservations_and_trace_and_quota_ttl(
@@ -3260,7 +3260,7 @@ pub fn dispatch_job_with_reservations_and_trace_and_quota_ttl(
     configured_limits: Option<&thala_domain::resource::ConcurrencyLimitRecord>,
     provider_of_model: &BTreeMap<
         thala_domain::authorization::AgentModel,
-        thala_domain::trial::ProviderKind,
+        thala_domain::measurement::ProviderClassKind,
     >,
 ) -> Result<DispatchOutcome, StoreError> {
     immediate(connection, |tx| {
@@ -3328,13 +3328,13 @@ pub fn dispatch_job_with_reservations_and_trace_and_quota_ttl(
         let harness = (record.job.agent_model
             != thala_domain::authorization::AgentModel::local_gate())
         .then_some(record.job.agent_model.harness.as_str());
-        let provider = provider_of_model
-            .get(&record.job.agent_model)
-            .copied()
-            .or_else(|| thala_domain::measurement::provider_of(&record.job.agent_model, &[]));
-        if is_pi && provider.is_none() {
+        let Some(class) = thala_domain::measurement::ProviderClassKind::for_model(
+            &record.job.agent_model,
+            provider_of_model,
+        ) else {
             return Ok(DispatchOutcome::CapacityFull);
-        }
+        };
+        let provider = class.provider();
         let needs_worktree = record.job.persona != thala_domain::persona::Persona::Planner;
         let (_, per_subscription_limit, _) =
             m5_actual_limit(&facts, configured_limits, harness, provider);

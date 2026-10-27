@@ -64,9 +64,52 @@ pub(crate) struct HostFacts {
 #[derive(Default)]
 struct StoreFacts {
     freeze: Option<MeasurementFreezeRecord>,
+    /// §1.7 第 18 項：尚未安裝 active 凍結時改驗的凍結草稿（`docs/m5-exit/freeze.json`）。
+    freeze_draft: FreezeDraft,
     egress_samples: Vec<EgressSampleRecord>,
     tier_sets: Vec<CapabilityTierSetRecord>,
     discovery: Vec<DiscoveryRecord>,
+}
+
+/// 凍結草稿的讀取結果；讀得到但解析失敗與讀不到分開，前者必須 fail-closed 並說明。
+#[derive(Default)]
+enum FreezeDraft {
+    #[default]
+    Missing,
+    Invalid,
+    Loaded(Box<MeasurementFreezeRecord>),
+}
+
+const FREEZE_DRAFT_REL: &str = "docs/m5-exit/freeze.json";
+
+fn load_freeze_draft(config: &DaemonConfig) -> FreezeDraft {
+    let mut candidates = vec![std::path::PathBuf::from(FREEZE_DRAFT_REL)];
+    for base in [
+        std::path::Path::new(&config.paths.state_dir).parent(),
+        std::path::Path::new(&config.paths.state_db).parent(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let path = base.join(FREEZE_DRAFT_REL);
+        if !candidates.contains(&path) {
+            candidates.push(path);
+        }
+    }
+    read_freeze_draft(&candidates)
+}
+
+fn read_freeze_draft(candidates: &[std::path::PathBuf]) -> FreezeDraft {
+    for path in candidates {
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        return match serde_json::from_slice(&bytes) {
+            Ok(freeze) => FreezeDraft::Loaded(Box::new(freeze)),
+            Err(_) => FreezeDraft::Invalid,
+        };
+    }
+    FreezeDraft::Missing
 }
 
 pub(crate) fn run(config: &DaemonConfig, format: Option<&str>) -> Result<String, CliError> {
@@ -90,6 +133,7 @@ pub(crate) fn run(config: &DaemonConfig, format: Option<&str>) -> Result<String,
         .map_err(|_| CliError::Store)?;
     let facts = if schema_ok {
         StoreFacts {
+            freeze_draft: load_freeze_draft(config),
             freeze: thala_store::facts::load_active_measurement_freeze(&connection)
                 .map_err(|_| CliError::Store)?
                 .map(|(freeze, _)| freeze),
@@ -275,7 +319,10 @@ fn readiness_with_egress(
         TierCoverage,
         tier_coverage_readiness(freeze, &facts.tier_sets, &facts.discovery),
     ));
-    checks.push((FollowUpPolicy, follow_up_readiness(host, freeze)));
+    checks.push((
+        FollowUpPolicy,
+        follow_up_readiness(host, freeze, &facts.freeze_draft),
+    ));
     checks.push((
         Credentials,
         credentials_readiness(host, freeze, &facts.discovery),
@@ -465,10 +512,19 @@ fn tier_coverage_readiness(
 fn follow_up_readiness(
     host: &HostFacts,
     freeze: Option<&MeasurementFreezeRecord>,
+    draft: &FreezeDraft,
 ) -> (ReadinessOutcomeKind, String) {
     use ReadinessOutcomeKind::{Fail, Pass};
-    let Some(freeze) = freeze else {
-        return (Fail, "follow_up_policy 缺少 active 凍結".into());
+    // J13 在 J14 安裝之前：有 active 凍結用 active，否則驗凍結草稿。
+    let freeze = match (freeze, draft) {
+        (Some(freeze), _) => freeze,
+        (None, FreezeDraft::Loaded(draft)) => draft.as_ref(),
+        (None, FreezeDraft::Invalid) => {
+            return (Fail, "follow_up_policy 凍結草稿格式錯誤".into());
+        }
+        (None, FreezeDraft::Missing) => {
+            return (Fail, "follow_up_policy 缺少 active 凍結與凍結草稿".into());
+        }
     };
     let violations = follow_up_policy_violations(freeze);
     if !violations.is_empty() {

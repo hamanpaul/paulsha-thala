@@ -1074,6 +1074,67 @@ fn s11_12_copilot_image_dependency_is_pinned_to_sp3_version() {
 }
 
 #[test]
+fn s11_12_sp3_spike_records_the_shipped_copilot_decisions() {
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let spikes = fs::read_to_string(repo.join("docs/m5-spikes.md")).unwrap();
+    let start = spikes
+        .find("## SP3 ")
+        .expect("spike doc has an SP3 section");
+    let end = spikes[start..]
+        .find("## SP4 ")
+        .map(|offset| start + offset)
+        .expect("SP3 section is followed by SP4");
+    let sp3 = &spikes[start..end];
+
+    // 寫回的結論必須與出貨表的實際值一致，否則退化時此測試會紅。
+    let table: serde_json::Value = serde_json::from_slice(
+        &fs::read(repo.join("crates/thala-daemon/harness/copilot.json")).unwrap(),
+    )
+    .unwrap();
+    let launch_argv: Vec<&str> = table["launch_argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_str().unwrap())
+        .collect();
+    for flag in [
+        "--allow-all-tools",
+        "--no-ask-user",
+        "--no-auto-update",
+        "--output-format",
+        "--secret-env-vars",
+        "COPILOT_GITHUB_TOKEN",
+        "--model",
+    ] {
+        assert!(
+            launch_argv.contains(&flag),
+            "launch_argv must contain {flag}"
+        );
+        assert!(sp3.contains(flag), "SP3 must record {flag}");
+    }
+    assert!(!launch_argv.contains(&"--deny-tool"));
+    assert_eq!(
+        table["credential_files"],
+        serde_json::json!(["copilot/token"])
+    );
+    assert_eq!(table["models"], serde_json::json!(["mai-code-1.1-flash"]));
+
+    for recorded in [
+        "1.0.92",
+        "copilot/token",
+        "mai-code-1.1-flash",
+        "不加 `--deny-tool`",
+        "assistant.message:/data/model",
+    ] {
+        assert!(sp3.contains(recorded), "SP3 must record {recorded}");
+    }
+    assert!(
+        !sp3.contains("建議鎖 **1.0.59**"),
+        "SP3 must not keep the pre-implementation lock proposal"
+    );
+}
+
+#[test]
 #[ignore = "requires Docker; WP18 runs the real-harness stage that executes npm ci"]
 fn s11_12_copilot_locked_dependencies_install_in_docker_image() {
     let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");

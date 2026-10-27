@@ -33,6 +33,11 @@ pub fn materialize(connection: &Connection, config: &DaemonConfig, job: &JobRef)
     if files.is_empty() {
         return Ok(());
     }
+    // For pi + Vertex the record stores the wrapper's fixed convention path, but the verified key
+    // lives under the profile's own `key_file` in the cache. Resolve the cache name separately so a
+    // non-default key_file (e.g. `pi/trial-vertex-key`) is still delivered where the wrapper reads it.
+    let cache_relative =
+        |relative: &str| credential_cache_relative(config, harness, &model, relative);
     let grants = thala_store::facts::load_credential_grants(connection, Some(job))
         .map_err(io::Error::other)?;
     let id = CredentialGrantId(format!("{}:{}:{}", job.job, job.attempt, grants.len()));
@@ -46,7 +51,7 @@ pub fn materialize(connection: &Connection, config: &DaemonConfig, job: &JobRef)
     let mut lines = Vec::new();
     let mut missing = Vec::new();
     for relative in &record.files {
-        match read_cache_bytes(config, relative)? {
+        match read_cache_bytes(config, &cache_relative(relative))? {
             Some(bytes) => {
                 let destination = home.join(relative);
                 write_private_file(&home, &destination, &bytes, uid, gid)?;
@@ -188,25 +193,41 @@ pub fn retry_revoke(connection: &Connection, config: &DaemonConfig) -> io::Resul
 /// the `anthropic-workspace-id` header.
 const PI_WORKSPACE_ID_FILE: &str = "pi/workspace-id";
 
+/// The pi wrapper always reads the Vertex key from this fixed path inside job HOME, regardless of
+/// the profile's declared `key_file`. Grant maps the selected Vertex key here (spec §9.4(4)～(5));
+/// the wrapper is never asked to read an arbitrary path (finding rv6-2a).
+const PI_VERTEX_CONVENTIONAL_FILE: &str = "pi/vertex-key";
+
 fn grant_files(config: &DaemonConfig, harness: HarnessKind, model: &str) -> Vec<String> {
     let mut files = if harness == HarnessKind::Pi {
         let Some(profile) = api_profile_for_model(&config.api_profiles, model) else {
             return Vec::new();
         };
         let mut list = Vec::new();
-        if !profile.key_file.trim().is_empty() {
-            list.push(profile.key_file.clone());
-        }
-        // m4-wp14-vendor-r1-rulings (6): optional, granted only when the source provides it, so
-        // workspace-scoped keys do not produce a CredentialNotCopied doctor entry.
-        // M5 WP9: workspace-id is only granted when the selected profile is an Anthropic endpoint.
-        if profile.endpoint == ApiEndpointKind::Anthropic
-            && read_cache_bytes(config, PI_WORKSPACE_ID_FILE)
-                .ok()
-                .flatten()
-                .is_some()
-        {
-            list.push(PI_WORKSPACE_ID_FILE.to_owned());
+        match profile.endpoint {
+            // The pi wrapper reads the Vertex key from a fixed convention path. Map the selected
+            // key_file there so a non-default path (e.g. `pi/trial-vertex-key`) still reaches the
+            // wrapper. Fail closed: an unsafe key_file is not granted at all.
+            ApiEndpointKind::GoogleVertex => {
+                if key_file_safe(&profile.key_file) {
+                    list.push(PI_VERTEX_CONVENTIONAL_FILE.to_owned());
+                }
+            }
+            ApiEndpointKind::Anthropic => {
+                if !profile.key_file.trim().is_empty() {
+                    list.push(profile.key_file.clone());
+                }
+                // m4-wp14-vendor-r1-rulings (6): optional, granted only when the source provides it, so
+                // workspace-scoped keys do not produce a CredentialNotCopied doctor entry.
+                if read_cache_bytes(config, PI_WORKSPACE_ID_FILE)
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    list.push(PI_WORKSPACE_ID_FILE.to_owned());
+                }
+            }
+            _ => {}
         }
         list
     } else {
@@ -236,6 +257,39 @@ fn read_cache_bytes(config: &DaemonConfig, relative: &str) -> io::Result<Option<
         }
     }
     Ok(None)
+}
+
+/// Whether a profile `key_file` is a safe relative path that may be granted (not absolute, no
+/// `..`, only normal components). Mirrors the safety check in `agents/pi.rs::key_file_present`.
+fn key_file_safe(key_file: &str) -> bool {
+    let path = Path::new(key_file);
+    !key_file.trim().is_empty()
+        && !path.is_absolute()
+        && !key_file.contains("..")
+        && path
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+}
+
+/// For pi + Vertex the grant record stores the wrapper's fixed convention path (`pi/vertex-key`),
+/// but the verified key lives under the profile's own `key_file` in the cache. Resolve that cache
+/// name so the copy reads the right source while the destination stays the convention path. Any
+/// other harness/profile keeps the record path as the cache name.
+fn credential_cache_relative(
+    config: &DaemonConfig,
+    harness: HarnessKind,
+    model: &str,
+    home_relative: &str,
+) -> String {
+    if harness == HarnessKind::Pi {
+        if let Some(profile) = api_profile_for_model(&config.api_profiles, model) {
+            if profile.endpoint == ApiEndpointKind::GoogleVertex && key_file_safe(&profile.key_file)
+            {
+                return profile.key_file.clone();
+            }
+        }
+    }
+    home_relative.to_owned()
 }
 
 fn cache_names(relative: &str) -> Vec<String> {
@@ -603,9 +657,10 @@ mod tests {
     use thala_domain::ids::JobId;
     use thala_domain::job::JobRef;
 
-    use super::{grant_files, materialize, PI_WORKSPACE_ID_FILE};
+    use super::{grant_files, materialize, PI_VERTEX_CONVENTIONAL_FILE, PI_WORKSPACE_ID_FILE};
     use crate::config::DaemonConfig;
     use thala_domain::agent::HarnessKind;
+    use thala_domain::budget::{BudgetUnitKind, Units};
 
     const SECRET: &[u8] = b"pi-key-bytes-not-for-launch-or-sqlite";
 
@@ -1079,5 +1134,117 @@ mod tests {
 
         // Fail-closed for unknown model
         assert!(grant_files(&config, HarnessKind::Pi, "unknown-model").is_empty());
+    }
+
+    fn vertex_profile(key_file: &str) -> thala_domain::agent::ApiProfileRecord {
+        thala_domain::agent::ApiProfileRecord {
+            profile: "google-vertex".into(),
+            endpoint: thala_domain::agent::ApiEndpointKind::GoogleVertex,
+            base_url: "https://example.invalid".into(),
+            models: vec!["gemini-4-argon".into()],
+            key_file: key_file.into(),
+            unit_kind: BudgetUnitKind::KiloTokens,
+            reserve_units_per_job: Units(10),
+            budget_version: 1,
+            provider_env: Default::default(),
+        }
+    }
+
+    #[test]
+    fn rv6_2a_pi_vertex_grants_selected_key_to_conventional_path() {
+        // A non-default key_file (`pi/trial-vertex-key`) must still be delivered where the pi
+        // wrapper reads it (`pi/vertex-key`), not at the profile's declared path (finding rv6-2a).
+        let (directory, mut config, connection, job) = fixture_for_model("pi", "gemini-4-argon");
+        let root = directory.path();
+        config.api_profiles = vec![vertex_profile("pi/trial-vertex-key")];
+
+        let cache = Path::new(&config.paths.credential_cache_dir);
+        fs::create_dir_all(cache.join("pi")).unwrap();
+        fs::write(cache.join("pi/trial-vertex-key"), b"trial-vertex-secret").unwrap();
+
+        // Grant maps to the wrapper's fixed convention path, never the profile key_file.
+        assert_eq!(
+            grant_files(&config, HarnessKind::Pi, "gemini-4-argon"),
+            [PI_VERTEX_CONVENTIONAL_FILE]
+        );
+
+        materialize(&connection, &config, &job).unwrap();
+
+        let home = root.join("homes/job-1@1");
+        assert_eq!(
+            fs::read(home.join(PI_VERTEX_CONVENTIONAL_FILE)).unwrap(),
+            b"trial-vertex-secret",
+            "wrapper convention path must hold the selected key bytes"
+        );
+        assert!(
+            !home.join("pi/trial-vertex-key").exists(),
+            "the profile key_file path must not be materialized in job HOME"
+        );
+    }
+
+    #[test]
+    fn rv6_2a_pi_vertex_default_key_file_is_unchanged() {
+        // The shipped default (`pi/vertex-key`) keeps working: cache source equals convention path.
+        let (directory, mut config, connection, job) = fixture_for_model("pi", "gemini-4-argon");
+        let root = directory.path();
+        config.api_profiles = vec![vertex_profile("pi/vertex-key")];
+
+        let cache = Path::new(&config.paths.credential_cache_dir);
+        fs::create_dir_all(cache.join("pi")).unwrap();
+        fs::write(cache.join("pi/vertex-key"), b"shipped-vertex-key").unwrap();
+
+        assert_eq!(
+            grant_files(&config, HarnessKind::Pi, "gemini-4-argon"),
+            [PI_VERTEX_CONVENTIONAL_FILE]
+        );
+        materialize(&connection, &config, &job).unwrap();
+        assert_eq!(
+            fs::read(root.join("homes/job-1@1/pi/vertex-key")).unwrap(),
+            b"shipped-vertex-key"
+        );
+    }
+
+    #[test]
+    fn rv6_2a_pi_vertex_rejects_unsafe_key_file_paths() {
+        for unsafe_key in ["../escape.json", "/etc/vertex.json", "pi/../../x"] {
+            let (directory, mut config, connection, job) =
+                fixture_for_model("pi", "gemini-4-argon");
+            config.api_profiles = vec![vertex_profile(unsafe_key)];
+
+            assert_eq!(
+                grant_files(&config, HarnessKind::Pi, "gemini-4-argon"),
+                Vec::<String>::new(),
+                "unsafe key_file {unsafe_key} must not be granted"
+            );
+            materialize(&connection, &config, &job).unwrap();
+            let home = directory.path().join("homes/job-1@1");
+            assert!(
+                !home.join(PI_VERTEX_CONVENTIONAL_FILE).exists(),
+                "unsafe key_file {unsafe_key} must not produce a wrapper key"
+            );
+        }
+    }
+
+    #[test]
+    fn rv6_2a_pi_vertex_nested_key_file_is_mapped_to_convention() {
+        // A nested but safe key_file (`pi/keys/trial.json`) also maps to the convention path.
+        let (directory, mut config, connection, job) = fixture_for_model("pi", "gemini-4-argon");
+        let root = directory.path();
+        config.api_profiles = vec![vertex_profile("pi/keys/trial.json")];
+
+        let cache = Path::new(&config.paths.credential_cache_dir);
+        fs::create_dir_all(cache.join("pi/keys")).unwrap();
+        fs::write(cache.join("pi/keys/trial.json"), b"nested-vertex-key").unwrap();
+
+        assert_eq!(
+            grant_files(&config, HarnessKind::Pi, "gemini-4-argon"),
+            [PI_VERTEX_CONVENTIONAL_FILE]
+        );
+        materialize(&connection, &config, &job).unwrap();
+        assert_eq!(
+            fs::read(root.join("homes/job-1@1/pi/vertex-key")).unwrap(),
+            b"nested-vertex-key"
+        );
+        assert!(!root.join("homes/job-1@1/pi/keys").exists());
     }
 }

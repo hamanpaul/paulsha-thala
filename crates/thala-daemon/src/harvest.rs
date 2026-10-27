@@ -389,6 +389,25 @@ fn harvest_job(
             quality_record = None;
         }
     }
+    // §13.4 agent 結束後檢查點（WP8）：程序樹結束、candidate 匯入前，只讀 store 的
+    // BeforeAgent／AgentExited 兩列判定（列由 root daemon 寫入；Core 不執行探針）。非 Clean 標記失敗、清除成果，
+    // 衍生 IsolationLeak doctor，使 claim 進 blocked（§9.1 第 6 點、F-ISO5）。判定必須先於
+    // builder_candidate_at_harvest：失敗結果不會被接受，故不匯入物件、不移動 builder ref。
+    #[allow(unused_mut)]
+    let mut isolation_blocked = false;
+    #[cfg(unix)]
+    if config.deployment == crate::config::DeploymentKind::Container {
+        let verdict = crate::harvest::m5_probe_harvest::run_agent_exited_isolation(
+            connection, config, &job.r#ref,
+        );
+        if !matches!(verdict, thala_domain::trial::IsolationVerdict::Clean) {
+            result.outcome =
+                thala_domain::job::JobOutcome::Failed(thala_domain::job::FailureClass::Sandbox);
+            isolation_blocked = true;
+            evidence = None;
+            quality_record = None;
+        }
+    }
     #[allow(unused_mut)]
     let (mut candidate, mut candidate_touched_paths) = builder_candidate_at_harvest(
         connection,
@@ -439,28 +458,13 @@ fn harvest_job(
             )
         })
         .flatten();
-    // §13.4 agent 結束後檢查點（WP8）：程序樹結束、harvest 交易開始前，只讀 store 的
-    // BeforeAgent／AgentExited 兩列判定（列由 root daemon 寫入；Core 不執行探針）。非 Clean 標記失敗、清除成果，
-    // 衍生 IsolationLeak doctor，使 claim 進 blocked（§9.1 第 6 點、F-ISO5）。
-    #[cfg(unix)]
-    if config.deployment == crate::config::DeploymentKind::Container {
-        let verdict = crate::harvest::m5_probe_harvest::run_agent_exited_isolation(
-            connection, config, &job.r#ref,
-        );
-        if !matches!(verdict, thala_domain::trial::IsolationVerdict::Clean) {
-            result.outcome =
-                thala_domain::job::JobOutcome::Failed(thala_domain::job::FailureClass::Sandbox);
-            if job.persona == thala_domain::persona::Persona::Builder {
-                let _ =
-                    record_unretained_builder_output(connection, job, &launch, terminal.as_ref());
-            }
-            candidate = None;
-            candidate_touched_paths = None;
-            evidence = None;
-            quality_record = None;
-            planner_plan = Ok(None);
-            capability = None;
-        }
+    if isolation_blocked {
+        candidate = None;
+        candidate_touched_paths = None;
+        evidence = None;
+        quality_record = None;
+        planner_plan = Ok(None);
+        capability = None;
     }
     let record = HarvestRecord {
         job: job.r#ref.clone(),
@@ -3974,6 +3978,32 @@ mod tests {
             },
             events: vec![(Seq(1), WorktreeEvent::Intended)],
         });
+        // 反例（隔離判定前移）：harvest 在 Leak／Diverged／Missing 時先把結果改為 Failed(Sandbox)，
+        // 之後的匯入不得產生 candidate，也不得在 Core repo 建立 builder ref。
+        let mut blocked = JobResult {
+            outcome: JobOutcome::Failed(FailureClass::Sandbox),
+            ..result.clone()
+        };
+        let (blocked_candidate, blocked_touched) = builder_candidate_at_harvest(
+            &connection,
+            &git_cli,
+            &config.paths,
+            30,
+            &facts,
+            &job,
+            &launch,
+            Some(&terminal),
+            &mut blocked,
+        )
+        .unwrap();
+        assert!(blocked_candidate.is_none() && blocked_touched.is_none());
+        assert!(
+            git_cli
+                .for_each_ref("refs/heads/thala/iso19")
+                .unwrap()
+                .is_empty(),
+            "失敗結果不得移動 builder ref"
+        );
         let (candidate, touched) = builder_candidate_at_harvest(
             &connection,
             &git_cli,

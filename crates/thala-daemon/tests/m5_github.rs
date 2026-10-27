@@ -474,7 +474,7 @@ fn m5_thr5_github_throttle_response_classification() {
                 etag: None,
                 body: None,
                 issue: None,
-                rate_limited: false,
+                rate_limited: expected_retry.is_some(),
             }])),
         };
         service_pending(&connection, &access, 3_610, &port).unwrap();
@@ -539,18 +539,17 @@ fn m5_thr5_github_secondary_limit_recorded_and_backoff() {
         let events = thala_store::facts::load_provider_throttle_events(&connection).unwrap();
         if !secondary_limit {
             assert!(events.is_empty(), "permission-only 403 is not a throttle");
-            // Ordinary failure backoff (60 s), not the x-ratelimit-reset value (4000).
-            service_configured_pending(&connection, &config, 1_059).unwrap();
-            assert_eq!(
-                calls(),
-                1,
-                "permission 403 must not wait for x-ratelimit-reset"
-            );
-            service_configured_pending(&connection, &config, 1_060).unwrap();
+            // M4 behavior: a permission 403 carrying x-ratelimit-reset backs off until that
+            // reset time (4000), without being recorded as a throttle event.
+            for now in [1_001, 3_999] {
+                service_configured_pending(&connection, &config, now).unwrap();
+                assert_eq!(calls(), 1, "permission 403 must wait until reset at {now}");
+            }
+            service_configured_pending(&connection, &config, 4_000).unwrap();
             assert_eq!(
                 calls(),
                 2,
-                "permission 403 retries after the 60-second backoff"
+                "permission 403 retries once x-ratelimit-reset has passed"
             );
             assert!(
                 thala_store::facts::load_provider_throttle_events(&connection)

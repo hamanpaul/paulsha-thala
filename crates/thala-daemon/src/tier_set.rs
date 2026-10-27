@@ -53,12 +53,18 @@ fn load_sets(conn: &Connection) -> io::Result<Vec<CapabilityTierSetRecord>> {
     thala_store::facts::load_capability_tier_sets(conn).map_err(store_error)
 }
 
-/// 目前生效的 tier 表：設定表已載入且內容相同 → 設定表；否則 → 最後載入的一列；store 無列 → `None`。
+/// 目前生效的 tier 表：
+/// 1. 設定表已載入且內容相同 → 設定表；
+/// 2. 設定同 revision 的表先前已被接受（設定 revision 相同但內容被拒）→ 沿用 store 中同 revision 那列；
+/// 3. 沒有同 revision 列 → 上一次實際生效的列（store 最後載入的一列）；store 無列 → `None`。
+///
+/// 第 2、3 點見 I-TR3 與編排者裁決（第 18 輪 finding #4）：設定改回先前已接受但內容不同的 revision
+/// 被拒時，生效表沿用 store 中同 revision 先前接受的那列，而不是 store 最後載入的一列。
 pub fn active_tier_set(
     conn: &Connection,
     config: &DaemonConfig,
 ) -> io::Result<Option<CapabilityTierSetRecord>> {
-    let mut sets = load_sets(conn)?;
+    let sets = load_sets(conn)?;
     if let Some(configured) = &config.capability_tiers {
         let digest = Digest::of(&configured.entries);
         if sets
@@ -67,8 +73,13 @@ pub fn active_tier_set(
         {
             return Ok(Some(configured.clone()));
         }
+        // 設定 revision 與已載入版本不同（被拒）：store 中同 revision 的列就是先前接受的那列。
+        if let Some(previous) = sets.iter().find(|set| set.revision == configured.revision) {
+            return Ok(Some(previous.clone()));
+        }
     }
-    Ok(sets.pop())
+    // 沒有同 revision 的先前接受列：沿用上一次實際生效的列（store 最後載入的一列）；store 為空 → None。
+    Ok(sets.last().cloned())
 }
 
 /// 唯讀判定：設定 revision 已存在但內容不同 → `TierSetRejected`。

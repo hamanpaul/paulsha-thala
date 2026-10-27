@@ -246,6 +246,44 @@ fn m5_tier_set_new_revision_becomes_active_and_removed_config_keeps_last() {
     assert_eq!(active_tier_set(&store, &config).unwrap(), Some(second));
 }
 
+/// I-TR3 與編排者裁決（第 18 輪 finding #4）：r1 載入、r2 載入後，設定改回先前已接受的 r1 但
+/// 內容不同 → 被拒；生效表沿用 store 中同 revision 先前接受的那列（r1），不是 store 最後
+/// 載入的一列（r2）。
+#[test]
+fn m5_tier_set_rejected_same_revision_reuses_previously_accepted_not_latest() {
+    use thala_domain::projection::DoctorKind;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = thala_store::connection::open_path(&dir.path().join("state.db")).unwrap();
+    let mut config = config_in(dir.path());
+
+    let r1_a = table("r1", CapabilityTierKind::Tier1); // seq1：先前被接受
+    let r2 = table("r2", CapabilityTierKind::Tier2); // seq2：r1 之後載入
+    let r1_b = table("r1", CapabilityTierKind::Tier3); // 同 revision r1、內容不同
+
+    config.capability_tiers = Some(r1_a.clone());
+    record_configured_tier_set(&store, &config, 10).unwrap();
+    config.capability_tiers = Some(r2.clone());
+    record_configured_tier_set(&store, &config, 20).unwrap();
+    assert_eq!(count(&store), 2);
+
+    // 設定改回 r1 但內容不同 → 被拒。
+    config.capability_tiers = Some(r1_b.clone());
+    let entry = record_configured_tier_set(&store, &config, 30)
+        .unwrap()
+        .expect("同 revision 不同內容須被拒，回 TierSetRejected");
+    assert_eq!(entry.kind, DoctorKind::TierSetRejected);
+    assert!(entry.claim.is_none() && entry.job.is_none());
+
+    // 生效表為先前接受的 r1（Tier1），不是 store 最後載入的 r2（Tier2）。
+    let active = active_tier_set(&store, &config)
+        .unwrap()
+        .expect("有已載入列時不為 None");
+    assert_eq!(active.revision, "r1");
+    assert_eq!(active, r1_a);
+    assert_ne!(active, r2);
+}
+
 /// Adopt an installed fixture plan so the real Core will dispatch the Ready builder job.
 #[cfg(target_os = "linux")]
 fn adopt_fixture_plan(

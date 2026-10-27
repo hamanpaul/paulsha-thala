@@ -134,39 +134,65 @@ pub(super) fn run(args: &[String], config: &DaemonConfig) -> Result<String, CliE
         container: Vec::new(),
     };
     let mut windows = Vec::new();
+    let session_window = input
+        .events
+        .iter()
+        .map(|e| e.observed_unix_ms)
+        .fold(None, |acc: Option<(u64, u64)>, t| {
+            Some(acc.map_or((t, t), |(lo, hi)| (lo.min(t), hi.max(t))))
+        });
     let mut doctors: Vec<DoctorEntry> =
         read_optional(&state.join("daemon-doctor.json"))?.unwrap_or_default();
     for row in rows {
         let (id, attempt, claim, harness, started, terminal, job_state) =
             row.map_err(|_| CliError::Store)?;
-        if !safe_component(&id) || started == 0 || (job_state == "terminal" && terminal.is_none()) {
-            return Err(CliError::Rejected("job 缺少可信的外連判定時窗"));
-        }
         let job = JobRef {
             job: JobId::from(id.clone()),
             attempt,
         };
-        let start = started.checked_mul(1000).ok_or(CliError::Store)?;
-        let end = terminal
-            .map(|t| t.checked_mul(1000).ok_or(CliError::Store))
-            .transpose()?
-            .unwrap_or(now_ms);
-        if end < start {
-            return Err(CliError::Rejected("job 外連判定時窗無效"));
-        }
-        let resolved: Resolved = envelope_io::read_json(
-            state
-                .join("m5/egress-resolved")
-                .join(format!("{id}-{attempt}.json")),
-        )
-        .map_err(|_| CliError::Rejected("launch 外連白名單解析紀錄缺失或損壞"))?;
-        let expected_harness: HarnessKind =
-            serde_json::from_value(serde_json::Value::String(harness))
-                .map_err(|_| CliError::Store)?;
-        if resolved.job != id || resolved.attempt != attempt || resolved.harness != expected_harness
+        // 時窗可信才能判斷是否與 session 重疊；不可信者仍逐 job 評估並標缺證據。
+        let trusted_window = if safe_component(&id)
+            && started != 0
+            && !(job_state == "terminal" && terminal.is_none())
         {
-            return Err(CliError::Rejected("launch 外連白名單解析紀錄與 job 不符"));
+            let start = started.checked_mul(1000).ok_or(CliError::Store)?;
+            let end = terminal
+                .map(|t| t.checked_mul(1000).ok_or(CliError::Store))
+                .transpose()?
+                .unwrap_or(now_ms);
+            (end >= start).then_some((start, end))
+        } else {
+            None
+        };
+        if let (Some((start, end)), Some((first, last))) = (trusted_window, session_window) {
+            if start > last || end < first {
+                continue;
+            }
         }
+        let resolved = trusted_window.and_then(|_| {
+            let resolved: Resolved = envelope_io::read_json(
+                state
+                    .join("m5/egress-resolved")
+                    .join(format!("{id}-{attempt}.json")),
+            )
+            .ok()?;
+            let expected: HarnessKind =
+                serde_json::from_value(serde_json::Value::String(harness)).ok()?;
+            (resolved.job == id && resolved.attempt == attempt && resolved.harness == expected)
+                .then_some(resolved)
+        });
+        let (Some((start, end)), Some(resolved)) = (trusted_window, resolved) else {
+            // 缺可信時窗或 launch 白名單紀錄：逐 job 標 NoHostEvidence，繼續其餘 job。
+            let egress_suspect = previous
+                .as_ref()
+                .is_some_and(|p| p.jobs.iter().any(|v| v.job == job && v.egress_suspect));
+            report.jobs.push(JobVerdict {
+                job,
+                egress_suspect,
+                verdict: EgressVerdict::NoHostEvidence,
+            });
+            continue;
+        };
         let verdict = trial_sampler::job_egress_verdict(
             &tx,
             &job,

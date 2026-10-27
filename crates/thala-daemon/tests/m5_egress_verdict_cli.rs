@@ -235,8 +235,8 @@ fn m5_egr12_cli_detects_container_violation_outside_job_window() {
     let output = f.run(input.to_string().as_bytes());
     assert_eq!(output.status.code(), Some(3), "{output:?}");
     let report = f.verdict();
-    assert_eq!(report["jobs"][0]["verdict"], "no_host_evidence");
-    assert_eq!(report["jobs"][0]["egress_suspect"], false);
+    // job 時窗與 session 時窗不重疊：不評估該 job。
+    assert_eq!(report["jobs"], json!([]));
     assert_eq!(report["container"][0]["violation"]["job"], Value::Null);
     assert_eq!(
         report["container"][0]["violation"]["hosts"],
@@ -254,5 +254,40 @@ fn m5_egr2_cli_missing_launch_ips_cannot_fall_back_to_clean() {
     fs::remove_file(f.state("m5/egress-resolved/job-1.json")).unwrap();
     let output = f.run(f.request(None).to_string().as_bytes());
     assert_eq!(output.status.code(), Some(3), "{output:?}");
-    assert!(!f.state("egress-verdicts").exists());
+    assert_eq!(f.verdict()["jobs"][0]["verdict"], "no_host_evidence");
+    assert_eq!(f.verdict()["jobs"][0]["egress_suspect"], false);
+}
+
+// 一個 job 缺紀錄不得讓整批中止；時窗不重疊的 job 不被評估。
+#[test]
+fn m5_egr3_cli_per_job_missing_record_continues_and_skips_non_overlapping() {
+    let f = Fixture::new();
+    let connection =
+        thala_store::connection::open_path(Path::new(&f.config().paths.state_db)).unwrap();
+    connection
+        .execute_batch(
+            "INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness,
+                 agent_model, shell, stage_contract_digest, input_manifest_digest,
+                 input_manifest_json, skill_list_digest, reservation_id, generation, state,
+                 is_current, terminal_collected, created_seq, launched_unix)
+                 VALUES ('lost', 1, 'claim', 'stage', 'builder', 'codex', 'model', 'bash',
+                 'stage', 'input', '{}', 'skills', 'res2', 0, 'terminal', 1, 1, 4, 1),
+                 ('late', 1, 'claim', 'stage', 'builder', 'codex', 'model', 'bash',
+                 'stage', 'input', '{}', 'skills', 'res3', 0, 'terminal', 1, 1, 5, 100);
+             INSERT INTO job_result_clock VALUES ('lost', 1, 9), ('late', 1, 200);",
+        )
+        .unwrap();
+    let output = f.run(f.request(None).to_string().as_bytes());
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let jobs = f.verdict()["jobs"].clone();
+    let by = |name: &str| {
+        jobs.as_array()
+            .unwrap()
+            .iter()
+            .find(|j| j["job"]["job"] == name)
+            .cloned()
+    };
+    assert_eq!(by("job").unwrap()["verdict"], "clean");
+    assert_eq!(by("lost").unwrap()["verdict"], "no_host_evidence");
+    assert!(by("late").is_none());
 }

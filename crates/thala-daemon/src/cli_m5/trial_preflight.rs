@@ -58,6 +58,9 @@ pub(crate) struct HostFacts {
     follow_up_probe_status: Option<u16>,
     /// §1.7 第 16 項：Google Vertex express API key（host 採集；m5-owner-31／33／34）。
     vertex_api_key: Option<String>,
+    /// §1.7 第 18 項：尚未安裝 active 凍結時改驗的凍結草稿（host 採集 `docs/m5-exit/freeze.json` 內容；容器內讀不到 host 檔）。
+    #[serde(default)]
+    freeze_draft: Option<serde_json::Value>,
 }
 
 /// 由 store 唯讀讀出的 preflight 事實；schema 不合格時全部留空（fail-closed）。
@@ -80,36 +83,15 @@ enum FreezeDraft {
     Loaded(Box<MeasurementFreezeRecord>),
 }
 
-const FREEZE_DRAFT_REL: &str = "docs/m5-exit/freeze.json";
-
-fn load_freeze_draft(config: &DaemonConfig) -> FreezeDraft {
-    let mut candidates = vec![std::path::PathBuf::from(FREEZE_DRAFT_REL)];
-    for base in [
-        std::path::Path::new(&config.paths.state_dir).parent(),
-        std::path::Path::new(&config.paths.state_db).parent(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        let path = base.join(FREEZE_DRAFT_REL);
-        if !candidates.contains(&path) {
-            candidates.push(path);
-        }
-    }
-    read_freeze_draft(&candidates)
-}
-
-fn read_freeze_draft(candidates: &[std::path::PathBuf]) -> FreezeDraft {
-    for path in candidates {
-        let Ok(bytes) = std::fs::read(path) else {
-            continue;
-        };
-        return match serde_json::from_slice(&bytes) {
+/// 草稿只來自 HostFacts（host 端採集）；容器內不讀工作目錄或 state_dir 的檔案。
+fn freeze_draft_of(host: &HostFacts) -> FreezeDraft {
+    match &host.freeze_draft {
+        None => FreezeDraft::Missing,
+        Some(draft) => match serde_json::from_value(draft.clone()) {
             Ok(freeze) => FreezeDraft::Loaded(Box::new(freeze)),
             Err(_) => FreezeDraft::Invalid,
-        };
+        },
     }
-    FreezeDraft::Missing
 }
 
 pub(crate) fn run(config: &DaemonConfig, format: Option<&str>) -> Result<String, CliError> {
@@ -133,7 +115,7 @@ pub(crate) fn run(config: &DaemonConfig, format: Option<&str>) -> Result<String,
         .map_err(|_| CliError::Store)?;
     let facts = if schema_ok {
         StoreFacts {
-            freeze_draft: load_freeze_draft(config),
+            freeze_draft: freeze_draft_of(&host),
             freeze: thala_store::facts::load_active_measurement_freeze(&connection)
                 .map_err(|_| CliError::Store)?
                 .map(|(freeze, _)| freeze),
@@ -1180,6 +1162,23 @@ mod tests {
             finish(view, Some("json")),
             Err(CliError::Rejected(_))
         ));
+    }
+
+    #[test]
+    fn m5_pre7_freeze_draft_comes_only_from_host_facts() {
+        // host 未傳草稿 → 缺漏（不讀磁碟）；傳了無法解析的值 → Invalid（fail-closed）。
+        assert!(matches!(
+            freeze_draft_of(&HostFacts::default()),
+            FreezeDraft::Missing
+        ));
+        let host: HostFacts = serde_json::from_value(serde_json::json!({
+            "freeze_draft": {"schema_version": 1}
+        }))
+        .unwrap();
+        assert!(matches!(freeze_draft_of(&host), FreezeDraft::Invalid));
+        let host: HostFacts =
+            serde_json::from_value(serde_json::json!({ "freeze_draft": null })).unwrap();
+        assert!(matches!(freeze_draft_of(&host), FreezeDraft::Missing));
     }
 
     #[test]

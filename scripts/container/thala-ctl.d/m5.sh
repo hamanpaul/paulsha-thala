@@ -226,6 +226,18 @@ if signoffs.is_file() and not signoffs.is_symlink():
     if isinstance(rows, list) and not tainted(json.dumps(rows, ensure_ascii=False)):
         facts["branch_protection_signoffs"] = rows
 
+# §1.7 第 18 項：凍結草稿只在 host 讀，容器內讀不到。讀得到但不可用時送非物件標記，daemon 判 Invalid（fail-closed），不轉送內容。
+draft_path = exit_dir / "freeze.json"
+if draft_path.is_file() and not draft_path.is_symlink():
+    try:
+        draft = json.loads(draft_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        draft = None
+    if isinstance(draft, dict) and not tainted(json.dumps(draft, ensure_ascii=False)):
+        facts["freeze_draft"] = draft
+    else:
+        facts["freeze_draft"] = "invalid"
+
 status = read("follow_up_probe_status")
 if re.fullmatch(r"[1-5][0-9]{2}", status):
     facts["follow_up_probe_status"] = int(status)

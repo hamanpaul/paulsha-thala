@@ -2255,40 +2255,47 @@ fn m5_pre7_preflight_follow_up_policy_needs_whitelist_and_issues_read() {
 #[test]
 fn m5_pre7_preflight_reads_freeze_draft_before_install() {
     // J13 在 J14 之前：尚未安裝 active 凍結，凍結草稿完整即通過第 18 項，其後 J14 可安裝。
+    // 草稿由 host 端放進 HostFacts（freeze_draft）；容器內不讀 docs/m5-exit。
     let site = Site::new(true);
     let bundle = FreezeBundle::valid(&site);
     let view = preflight_view(&site, &preflight_host(&site));
     let (outcome, detail) = preflight_check(&view, "follow_up_policy");
     assert_eq!(outcome, "fail", "無草稿且無 active 凍結必須 Fail：{detail}");
 
-    let draft_dir = site.runtime.root.path().join("docs/m5-exit");
-    bundle.write(&draft_dir);
-    assert_eq!(freeze_rows(&site.config), 0);
+    // 反例：草稿只在容器可見的檔案系統上、host 未傳 → 仍 Fail（不讀檔案系統）。
+    bundle.write(&site.runtime.root.path().join("docs/m5-exit"));
     let view = preflight_view(&site, &preflight_host(&site));
+    assert_eq!(
+        preflight_check(&view, "follow_up_policy").0,
+        "fail",
+        "未經 host 傳入的磁碟草稿不得被讀取：{view}"
+    );
+
+    let mut host = preflight_host(&site);
+    host["freeze_draft"] = serde_json::to_value(&bundle.freeze).expect("草稿 JSON");
+    let view = preflight_view(&site, &host);
     assert_eq!(
         preflight_check(&view, "follow_up_policy").0,
         "pass",
         "{view}"
     );
+    assert_eq!(freeze_rows(&site.config), 0);
     let (installed, rows) = attempt(&site, &bundle);
     assert_installed(&installed, rows, "草稿通過 J13 後安裝");
 
-    // 反例：草稿白名單留空 → Fail；草稿無法解析 → Fail。
+    // 反例：草稿白名單留空 → Fail；草稿無法解析（非物件）→ Fail。
     let site = Site::new(true);
     let mut bad = FreezeBundle::valid(&site);
     bad.freeze.follow_up_issue_authors.clear();
     bad.reseal();
-    bad.write(&site.runtime.root.path().join("docs/m5-exit"));
-    let view = preflight_view(&site, &preflight_host(&site));
+    let mut host = preflight_host(&site);
+    host["freeze_draft"] = serde_json::to_value(&bad.freeze).expect("草稿 JSON");
+    let view = preflight_view(&site, &host);
     let (outcome, detail) = preflight_check(&view, "follow_up_policy");
     assert_eq!(outcome, "fail", "{view}");
     assert!(detail.contains("不可為空"), "{detail}");
-    fs::write(
-        site.runtime.root.path().join("docs/m5-exit/freeze.json"),
-        b"{",
-    )
-    .expect("寫壞草稿");
-    let view = preflight_view(&site, &preflight_host(&site));
+    host["freeze_draft"] = json!("{");
+    let view = preflight_view(&site, &host);
     assert_eq!(
         preflight_check(&view, "follow_up_policy").0,
         "fail",

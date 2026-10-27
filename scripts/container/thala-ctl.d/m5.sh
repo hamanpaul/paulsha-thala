@@ -417,8 +417,10 @@ try:
         sys.exit(0)
 
     cutoff_ms = int((time.time() - 86400) * 1000)
+    # answer 必須綁放行（refusal IS NULL）的代理事件；代理事件表缺席視為 schema 損壞，直接失敗。
     cursor.execute(
-        "SELECT count(*) FROM judgment_provider_calls WHERE outcome = 'answer' AND started_unix_ms >= ?",
+        "SELECT count(*) FROM judgment_provider_calls c JOIN judgment_proxy_events e ON e.event_id = c.proxy_event_id "
+        "WHERE c.outcome = 'answer' AND c.started_unix_ms >= ? AND e.refusal IS NULL",
         (cutoff_ms,),
     )
     row = cursor.fetchone()
@@ -427,16 +429,14 @@ try:
         print("fail")
         sys.exit(0)
 
-    cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='judgment_proxy_events'")
-    if cursor.fetchone():
-        cursor.execute(
-            "SELECT count(*) FROM judgment_proxy_events WHERE outcome = 'proxy_refused' AND occurred_unix_ms >= ?",
-            (cutoff_ms,),
-        )
-        rej = cursor.fetchone()
-        if rej and rej[0] > 0:
-            print("fail")
-            sys.exit(0)
+    cursor.execute(
+        "SELECT count(*) FROM judgment_proxy_events WHERE refusal IS NOT NULL AND opened_unix_ms >= ?",
+        (cutoff_ms,),
+    )
+    rej = cursor.fetchone()
+    if rej and rej[0] > 0:
+        print("fail")
+        sys.exit(0)
 
     print("ok")
 except Exception:

@@ -2468,6 +2468,67 @@ fn m5_pre1_host_failures_and_frozen_rc_are_checked() {
     }
 }
 
+/// F-PRE1 判斷提供者檢查的 DB 情境（finding #1：以正式 0001～0006 migration 建庫，欄位與 trigger 與 daemon 寫入相同）。
+#[derive(Clone, Copy)]
+enum JudgmentDb {
+    /// 沒有任何呼叫列。
+    NoAnswer,
+    /// 24 小時內有一筆放行代理事件支撐的 answer，沒有拒絕列。
+    Answer,
+    /// 同上，另有 24 小時內的一筆代理拒絕列。
+    AnswerWithRefusedProxy,
+    /// 同上，拒絕列早於 24 小時窗口，不計入。
+    AnswerWithOldRefusedProxy,
+    /// 同上，但 judgment_proxy_events 表不存在（正式 schema 不會出現，必須關閉）。
+    AnswerWithoutProxyTable,
+}
+
+fn seed_judgment_db(conn: &Connection, db: JudgmentDb) {
+    const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+    if matches!(db, JudgmentDb::NoAnswer) {
+        return;
+    }
+    let now = unix_ms() as i64;
+    // 放行的代理事件；judgment_provider_calls_proxy_allowed trigger 要求 refusal IS NULL、目標為 JEV 端點、
+    // 有上游位址，且 peer_addr 與呼叫的 local_addr 相同。
+    conn.execute(
+        "INSERT INTO judgment_proxy_events (event_id, peer_addr, peer_uid, target, refusal, upstream_local_addr, \
+         upstream_remote_addr, opened_unix_ms, closed_unix_ms, bytes_up, bytes_down, recorded_seq) \
+         VALUES ('pe-allowed', '127.0.0.1:40000', 23013, 'api.typesafe.ai:443', NULL, '10.0.0.2:50000', \
+         '203.0.113.5:443', ?1, ?1, 10, 20, 1)",
+        [now],
+    )
+    .unwrap();
+    // fixture 不建 shadow 輸入父列；FK 關閉只影響 shadow_id 的參照，CHECK 與 trigger 仍生效。
+    conn.execute(
+        "INSERT INTO judgment_provider_calls (call_id, provider_id, provider_kind, shadow_id, attempt, outcome, \
+         http_status, started_unix_ms, finished_unix_ms, local_addr, proxy_event_id, endpoint_host, model, \
+         input_tokens, output_tokens, cost_micros, cost_estimated, deferral, recorded_seq) \
+         VALUES ('call-answer', 'jev', 'jev', 'shadow-1', 1, 'answer', 200, ?1, ?1, '127.0.0.1:40000', \
+         'pe-allowed', 'api.typesafe.ai', 'jev-latest', 10, 20, 0, 0, NULL, 1)",
+        [now],
+    )
+    .unwrap();
+    let refused_at = match db {
+        JudgmentDb::AnswerWithRefusedProxy => Some(now),
+        JudgmentDb::AnswerWithOldRefusedProxy => Some(now - DAY_MS - 3_600_000),
+        _ => None,
+    };
+    if let Some(at) = refused_at {
+        conn.execute(
+            "INSERT INTO judgment_proxy_events (event_id, peer_addr, peer_uid, target, refusal, upstream_local_addr, \
+             upstream_remote_addr, opened_unix_ms, closed_unix_ms, bytes_up, bytes_down, recorded_seq) \
+             VALUES ('pe-refused', '127.0.0.1:40001', 23099, NULL, 'peer_uid_not_allowed', NULL, NULL, ?1, ?1, 0, 0, 2)",
+            [at],
+        )
+        .unwrap();
+    }
+    if matches!(db, JudgmentDb::AnswerWithoutProxyTable) {
+        conn.execute_batch("DROP TABLE judgment_proxy_events;")
+            .unwrap();
+    }
+}
+
 #[test]
 fn m5_pre1_collector_to_real_cli_success_and_failure() {
     let site = Site::new(true);
@@ -2506,7 +2567,7 @@ fn m5_pre1_collector_to_real_cli_success_and_failure() {
     fs::write(&jev_key, "0123456789abcdef0123456789abcdef\n").unwrap();
 
     // 呼叫 host collector 腳本取得 HostFacts
-    let run_collector = |work_repo: &Path, jev_dir: Option<&Path>, recent_answer: bool| -> Value {
+    let run_collector = |work_repo: &Path, jev_dir: Option<&Path>, db: JudgmentDb| -> Value {
         let work_tmp = tempfile::tempdir().unwrap();
         let in_dir = work_tmp.path().join("in");
         fs::create_dir_all(&in_dir).unwrap();
@@ -2529,18 +2590,10 @@ fn m5_pre1_collector_to_real_cli_success_and_failure() {
             .to_string(),
         )
         .unwrap();
-        let conn = Connection::open(state_dir.join("state.db")).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE judgment_provider_calls (outcome TEXT, started_unix_ms INTEGER);",
-        )
-        .unwrap();
-        if recent_answer {
-            conn.execute(
-                "INSERT INTO judgment_provider_calls VALUES ('answer', ?1)",
-                [unix_ms()],
-            )
-            .unwrap();
-        }
+        let mut conn = Connection::open(state_dir.join("state.db")).unwrap();
+        thala_store::migrate::migrate(&mut conn).unwrap();
+        conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        seed_judgment_db(&conn, db);
         drop(conn);
 
         let bin_dir = work_tmp.path().join("bin");
@@ -2622,7 +2675,7 @@ exec(compile(program, "<container judgment check>", "exec"))
         serde_json::from_slice(&out.stdout).unwrap()
     };
 
-    let collector_facts = run_collector(repo_dir, Some(&host_dir), true);
+    let collector_facts = run_collector(repo_dir, Some(&host_dir), JudgmentDb::Answer);
     assert_eq!(
         collector_facts.get("flaky_prerequisite_merged"),
         Some(&json!(true)),
@@ -2632,6 +2685,16 @@ exec(compile(program, "<container judgment check>", "exec"))
         collector_facts.get("judgment"),
         Some(&json!(true)),
         "JEV 金鑰合格、設定與近期 answer 合格時 collector 應產出 true"
+    );
+    let old_refusal_facts = run_collector(
+        repo_dir,
+        Some(&host_dir),
+        JudgmentDb::AnswerWithOldRefusedProxy,
+    );
+    assert_eq!(
+        old_refusal_facts.get("judgment"),
+        Some(&json!(true)),
+        "24 小時窗口外的代理拒絕列不得阻擋 judgment: {old_refusal_facts}"
     );
 
     // 成功鏈路：由 collector 採集的事實傳入真 CLI
@@ -2674,7 +2737,7 @@ exec(compile(program, "<container judgment check>", "exec"))
         .output()
         .unwrap();
 
-    let fail_facts_a = run_collector(clean_repo.path(), Some(&host_dir), true);
+    let fail_facts_a = run_collector(clean_repo.path(), Some(&host_dir), JudgmentDb::Answer);
     assert_eq!(
         fail_facts_a.get("flaky_prerequisite_merged"),
         Some(&json!(false)),
@@ -2689,7 +2752,7 @@ exec(compile(program, "<container judgment check>", "exec"))
     assert_eq!(preflight_check(&view, "flaky_prerequisite").0, "fail");
 
     // 失敗鏈路 B：無 JEV 金鑰時退化為 fail
-    let fail_facts_b = run_collector(repo_dir, None, true);
+    let fail_facts_b = run_collector(repo_dir, None, JudgmentDb::Answer);
     assert_eq!(
         fail_facts_b.get("judgment"),
         Some(&json!(false)),
@@ -2704,19 +2767,45 @@ exec(compile(program, "<container judgment check>", "exec"))
     assert_eq!(preflight_check(&view, "judgment_provider").0, "fail");
 
     // 失敗鏈路 C：金鑰存在但 DB 沒有近期 answer，真正的檢查程式必須拒絕。
-    let fail_facts_c = run_collector(repo_dir, Some(&host_dir), false);
+    let fail_facts_c = run_collector(repo_dir, Some(&host_dir), JudgmentDb::NoAnswer);
     assert_eq!(
         fail_facts_c.get("judgment"),
         Some(&json!(false)),
         "缺少 answer 時 collector 應產出 false: {fail_facts_c}"
     );
-    let mut host_fail_c = host;
+    let mut host_fail_c = host.clone();
     host_fail_c["judgment"] = fail_facts_c["judgment"].clone();
     let output = run_preflight(&site, &host_fail_c.to_string(), true);
     assert_eq!(output.status.code(), Some(3));
     let view: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(view["ready"], false);
     assert_eq!(preflight_check(&view, "judgment_provider").0, "fail");
+
+    // 失敗鏈路 D／E：窗口內有代理拒絕列、或代理事件表缺席，都必須關閉 judgment_provider。
+    let judgment_blocked = |db: JudgmentDb, label: &str| {
+        let facts = run_collector(repo_dir, Some(&host_dir), db);
+        assert_eq!(
+            facts.get("judgment"),
+            Some(&json!(false)),
+            "{label}: {facts}"
+        );
+        let mut host_blocked = host.clone();
+        host_blocked["judgment"] = facts["judgment"].clone();
+        let output = run_preflight(&site, &host_blocked.to_string(), true);
+        assert_eq!(output.status.code(), Some(3), "{label}");
+        let view: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(view["ready"], false, "{label}: {view}");
+        assert_eq!(
+            preflight_check(&view, "judgment_provider").0,
+            "fail",
+            "{label}"
+        );
+    };
+    judgment_blocked(JudgmentDb::AnswerWithRefusedProxy, "窗口內的代理拒絕列");
+    judgment_blocked(
+        JudgmentDb::AnswerWithoutProxyTable,
+        "缺少 judgment_proxy_events 表",
+    );
 }
 
 #[test]

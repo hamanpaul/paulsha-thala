@@ -3974,18 +3974,23 @@ pub fn record_runtime_instance(
 
 /// Mark a Ready job as being prepared for spawn before the daemon performs process work.
 ///
-/// 呼叫端若已持有交易（`is_autocommit` 為 false），本函式寫入該交易且不提交，讓 provider
-/// deadline 與啟動授權落在同一筆 `BEGIN IMMEDIATE`。自動提交的既有呼叫者行為不變。
+/// 自行開啟 `BEGIN IMMEDIATE` 並提交；呼叫端已持有交易時改用 [`begin_launch_in`]。
 pub fn begin_launch(
     connection: &rusqlite::Connection,
     job: &JobRef,
     isolation: JobIsolation,
 ) -> Result<bool, StoreError> {
-    if connection.is_autocommit() {
-        immediate(connection, |tx| begin_launch_tx(tx, job, isolation))
-    } else {
-        begin_launch_tx(connection, job, isolation)
-    }
+    immediate(connection, |tx| begin_launch_tx(tx, job, isolation))
+}
+
+/// 與 [`begin_launch`] 相同的寫入，但在呼叫端交易內執行且不提交，讓 provider deadline 與
+/// 啟動授權落在同一筆 `BEGIN IMMEDIATE`；呼叫端 rollback 時不留列。
+pub fn begin_launch_in(
+    tx: &Transaction<'_>,
+    job: &JobRef,
+    isolation: JobIsolation,
+) -> Result<bool, StoreError> {
+    begin_launch_tx(tx, job, isolation)
 }
 
 fn begin_launch_tx(

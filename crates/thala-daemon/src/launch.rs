@@ -729,7 +729,7 @@ fn authorize_launch(
             }
         }
     } else {
-        match thala_store::write::begin_launch(&authorization, &job.r#ref, isolation) {
+        match thala_store::write::begin_launch_in(&authorization, &job.r#ref, isolation) {
             Ok(started) => started,
             Err(error) => {
                 drop(authorization);

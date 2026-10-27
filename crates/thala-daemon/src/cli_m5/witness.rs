@@ -76,9 +76,28 @@ pub fn witness_scan_once(
             recorded_unix: now_unix,
             recorded_seq: Seq(0),
         };
-        record_intervention(conn_write, &record, None)?;
+        // §6.6 第 4 點：detection_key 唯一索引去重。同一偵測若在兩次掃描之間已由其他連線
+        // 寫入（或 existing_keys 漏記），寫入會撞上唯一索引；視為「已存在」並繼續，
+        // 不讓整次掃描回 Err（finding r5-7a）。
+        match record_intervention(conn_write, &record, None) {
+            Ok(_) => {}
+            Err(conflict) if is_unique_key_conflict(&conflict) => continue,
+            Err(e) => return Err(e),
+        }
     }
     Ok(verdicts)
+}
+
+/// 底層 SQLite 錯誤是否為唯一索引／唯一鍵衝突（`SQLITE_CONSTRAINT_UNIQUE`）。
+///
+/// 只用在 witness 自動列寫入：`interventions` 的 `detection_key` 是唯一索引，
+/// 只有這一路寫入會撞上。其他 ConstraintViolation（PRIMARY KEY 等）在本函式呼叫點不存在。
+fn is_unique_key_conflict(err: &StoreError) -> bool {
+    matches!(
+        err,
+        StoreError::Sqlite(rusqlite::Error::SqliteFailure(e, _))
+        if e.code == rusqlite::ErrorCode::ConstraintViolation
+    )
 }
 
 /// 不符摘要（介入列的 detail；只含表名、種類與數值，不含憑證或路徑）。

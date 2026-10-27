@@ -1120,6 +1120,61 @@ fn m5_wit2_direct_insert_detected_rows_added() {
     assert_eq!(detected_rows(&config).len(), 1);
 }
 
+/// 發現 #7a：偵測寫入遇到 `detection_key` 唯一鍵衝突時視為「已存在」並繼續，
+/// 不讓整次掃描回 Err，也不會重複寫列。
+/// 設定一列 specs 直連 INSERT（RowsAdded，自動列鍵為 `witness:specs:1:2`）後，
+/// 先以直連寫入同 `detection_key` 的自動介入列（模擬其他連線／掃描已先寫入），
+/// 再跑 `witness_scan_once`。若去重機制失效，`record_intervention` 會撞上唯一索引回
+/// `SQLITE_CONSTRAINT_UNIQUE`，使整次掃描回 Err；去重正常則仍回 Ok 且同一偵測不重複寫列。
+#[test]
+fn m5_wit2_duplicate_detection_key_treated_as_existing() {
+    let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
+    let config = common::cli::config(&runtime).expect("build injected CLI config");
+    seed_claim(&runtime, &config, "claim-w2b");
+    let store = thala_store::connection::open_path(common::cli::state_db(&config))
+        .expect("open isolated state read-write");
+    assert!(witness_scan_once(&store, now_unix())
+        .expect("witness scan")
+        .is_empty());
+
+    // 直連 INSERT 一列 specs（append-only、不 bump）製造 RowsAdded。
+    direct_connection(&config)
+        .execute(
+            "INSERT INTO specs(spec_id, version, content_json, content_digest, derived_from_candidate_id, created_seq)
+             VALUES ('direct-w2b', 1, '{}', 'direct-digest', NULL, 999)",
+            [],
+        )
+        .expect("direct insert");
+
+    // 以直連預先寫入同鍵的自動介入列（`detection_key` 唯一索引已佔用）。
+    direct_connection(&config)
+        .execute(
+            "INSERT INTO interventions(intervention_id, claim_id, freeze_digest, taxonomy_revision,
+               kind, source, actions_json, detail, decision_id, op_id, signoff, detection_key,
+               occurred_unix, recorded_unix, recorded_seq)
+             VALUES ('int-pre', NULL, NULL, 'test-rev', 'break_glass', 'detected_by_witness',
+               '[\"direct_db\"]', 'pre-existing witness detection', NULL, NULL, NULL,
+               'witness:specs:1:2', ?1, ?1, 0)",
+            params![now_unix()],
+        )
+        .expect("pre-existing detection_key row");
+
+    // 掃描不得因唯一鍵衝突回 Err（finding #7a）。
+    let verdicts =
+        witness_scan_once(&store, now_unix()).expect("witness scan 不得因去重撞鍵回 Err");
+    assert!(
+        has_mismatch(&verdicts, "specs", WitnessMismatchKind::RowsAdded),
+        "{verdicts:?}"
+    );
+    // 「同一偵測」（specs RowsAdded）不得重複寫列：`witness:specs:1:2` 只出现一次。
+    // （直連 INSERT interventions 另行製造一列 `witness:interventions:0:1`，不計入。）
+    let specs_hits: usize = detected_rows(&config)
+        .into_iter()
+        .filter(|row| row.detection_key.as_deref() == Some("witness:specs:1:2"))
+        .count();
+    assert_eq!(specs_hits, 1, "same detection must not duplicate");
+}
+
 /// F-WIT3：停用 `specs_no_delete` 後直連刪列 → RowsRemoved（並由觸發器集合比對另報 TriggerSetDrift）。
 #[test]
 fn m5_wit3_direct_delete_detected_rows_removed() {

@@ -41,7 +41,10 @@ use thala_domain::measurement::{
     freeze_digest, LaneKind, MeasurementFreezeRecord, RouteVersionKind, StatDefinitionKind,
     SuspensionClockKind, WallClockPolicyKind,
 };
-use thala_domain::measurement::{unattributed_break_glass, TAXONOMY_REVISION};
+use thala_domain::measurement::{
+    unattributed_break_glass, CohortItemKey, CohortItemView, PriceTableRecord,
+    RegisteredIssueRecord, TAXONOMY_REVISION,
+};
 use thala_domain::projection::{SubmitPlacementRecord, SubmitRecord};
 use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
 use thala_domain::trial::{EnvelopeLimitKind, HarnessEnvelopeRecord, TrialEnvelopeRecord};
@@ -741,12 +744,105 @@ fn s17d_6_break_glass_without_verified_follow_up_issue_blocks_finalize() {
     assert!(unattributed[0].follow_up.is_none());
 }
 
+/// 安裝 active 凍結，並建立一筆 cohort 根 claim（授權綁凍結 digest、帶 issue、無 lane，提交時間晚於凍結安裝）。
+fn seed_cohort_claim(
+    config: &thala_daemon::config::DaemonConfig,
+    claim: &str,
+) -> MeasurementFreezeRecord {
+    common::initialize_test_store(config).expect("initialize test store");
+    let freeze = install_frozen_command_map(config);
+    let store = thala_store::connection::open_path(common::cli::state_db(config))
+        .expect("open isolated state read-write");
+    let workflow: Workflow = serde_json::from_str(include_str!(
+        "../../thala-domain/tests/fixtures/workflow/satisfy_until_done.json"
+    ))
+    .expect("load satisfy_until_done workflow");
+    thala_store::write::insert_workflow(&store, &workflow).expect("insert workflow");
+    let registry = vec![RegisteredIssueRecord {
+        issue: CohortItemKey {
+            repo: freeze.target_repo.clone(),
+            issue: "7".into(),
+        },
+        title: "issue 7".into(),
+        created_date: "2026-10-01".into(),
+        base_commit: "a".repeat(40),
+        reproduction: NonEmptyString::new("reproduce at base").expect("non-empty"),
+    }];
+
+    let facts = thala_testkit::builders::ClaimFactsBuilder::new(claim).build();
+    let mut authorization = facts.authorization;
+    authorization.measurement_freeze = Some(freeze.freeze_digest);
+    let budget = Budget::new(
+        BudgetId::from(format!("budget-{claim}")),
+        BudgetScope::Claim,
+        BudgetOwner::Claim(ClaimId::from(claim)),
+        Units(100),
+    )
+    .expect("valid budget");
+    let record = SubmitRecord {
+        claim: ClaimId::from(claim),
+        issue: Some("#7".into()),
+        repo: freeze.target_repo.clone(),
+        target_branch: freeze.trial_branch.clone(),
+        spec: facts.spec,
+        authorization,
+        budget,
+        workflow: workflow.kind,
+    };
+    thala_store::write::submit_claim_m5(
+        &store,
+        &record,
+        &workflow,
+        &SubmitPlacementRecord::default(),
+        &registry,
+        COHORT_SUBMITTED_UNIX,
+    )
+    .expect("submit cohort claim");
+    freeze
+}
+
+/// 凍結安裝時間（`install_frozen_command_map` 寫入的 installed_unix）與 cohort 提交時間。
+const FREEZE_INSTALLED_UNIX: u64 = 1_700_000_000;
+const COHORT_SUBMITTED_UNIX: u64 = 1_800_000_000;
+
+/// 正式統計入口（`load_cohort_items`）對 claim 所在 work item 的視圖；claim 必須只屬一個 item。
+fn cohort_item_view(
+    config: &thala_daemon::config::DaemonConfig,
+    freeze: &MeasurementFreezeRecord,
+) -> CohortItemView {
+    let store = thala_store::connection::open_read_only(common::cli::state_db(config))
+        .expect("open isolated state read-only");
+    let price_table = PriceTableRecord {
+        revision: "p4".into(),
+        effective_date: "2026-10-01".into(),
+        currency: "USD".into(),
+        entries: Vec::new(),
+    };
+    let mut items = thala_store::facts::load_cohort_items(
+        &store,
+        freeze,
+        FREEZE_INSTALLED_UNIX,
+        &price_table,
+        COHORT_SUBMITTED_UNIX + 100,
+    )
+    .expect("load cohort items");
+    assert_eq!(items.len(), 1, "cohort must hold exactly one work item");
+    items.remove(0)
+}
+
+/// F-P4-3：未 qualified 的重新核准記一列 `UnqualifiedReapproval`（不計入）；
+/// 正式統計入口的計入數與去重種類數在記錄前後皆不變。計入種類 `manual_retry` 作對照，必須讓計入數 ＋1。
 #[test]
 fn p4_unqualified_scope_reapproval_recorded_not_counted() {
     let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
     let config = common::cli::config(&runtime).expect("build injected CLI config");
-    seed_claim(&runtime, &config, "claim-p4");
+    let freeze = seed_cohort_claim(&config, "claim-p4");
 
+    let before = cohort_item_view(&config, &freeze);
+    assert_eq!(before.counted_interventions, 0);
+    assert_eq!(before.distinct_counted_kinds, 0);
+
+    // 未 qualified：主 agent 重新核准，記一列 UnqualifiedReapproval。
     let output = common::cli::run(
         &runtime,
         &config,
@@ -762,29 +858,39 @@ fn p4_unqualified_scope_reapproval_recorded_not_counted() {
         1
     );
 
-    // 計入數不變：UnqualifiedReapproval 不在計入清單，計入種類的列數仍為 0。
-    assert!(!counted_intervention_kinds().contains(&InterventionKind::UnqualifiedReapproval));
-    let counted_names: Vec<String> = counted_intervention_kinds()
-        .iter()
-        .map(|kind| {
-            serde_json::to_value(kind)
-                .expect("kind serializes")
-                .as_str()
-                .expect("kind is a string")
-                .to_owned()
-        })
-        .collect();
-    let in_list = counted_names
-        .iter()
-        .map(|name| format!("'{name}'"))
-        .collect::<Vec<_>>()
-        .join(",");
+    let after = cohort_item_view(&config, &freeze);
+    assert!(
+        after
+            .interventions
+            .iter()
+            .any(|row| row.kind == InterventionKind::UnqualifiedReapproval),
+        "統計入口應看見介入列（不計入但可稽核）"
+    );
     assert_eq!(
-        count_rows(
-            &config,
-            &format!("SELECT count(*) FROM interventions WHERE kind IN ({in_list})")
-        ),
-        0
+        after.counted_interventions, before.counted_interventions,
+        "UnqualifiedReapproval 不得進入正式計入數"
+    );
+    assert_eq!(
+        after.distinct_counted_kinds, before.distinct_counted_kinds,
+        "UnqualifiedReapproval 不得增加去重計入種類"
+    );
+
+    // 對照：計入種類必須經同一入口讓計入數 ＋1，證明上面的不變是統計本身的結果。
+    let control = common::cli::run(
+        &runtime,
+        &config,
+        &record_args(Some("claim-p4"), "manual_retry", &[]),
+    )
+    .expect("run thala intervene record");
+    assert!(control.status.success(), "{}", stderr_text(&control));
+    let counted = cohort_item_view(&config, &freeze);
+    assert_eq!(
+        counted.counted_interventions,
+        after.counted_interventions + 1
+    );
+    assert_eq!(
+        counted.distinct_counted_kinds,
+        after.distinct_counted_kinds + 1
     );
 }
 
@@ -2677,7 +2783,7 @@ fn install_frozen_command_map(
     freeze.freeze_digest = freeze_digest(&freeze);
     let connection = thala_store::connection::open_path(common::cli::state_db(config))
         .expect("open isolated state read-write");
-    thala_store::write::install_measurement_freeze(&connection, &freeze, 1_700_000_000)
+    thala_store::write::install_measurement_freeze(&connection, &freeze, FREEZE_INSTALLED_UNIX)
         .expect("install fixture freeze");
     freeze
 }

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -7,6 +7,7 @@ use crate::agents::HarnessCommandTable;
 use serde::{Deserialize, Serialize};
 use thala_domain::agent::{ApiProfileRecord, HarnessKind};
 use thala_domain::budget::Units;
+use thala_domain::capability::{CapabilityTierSetRecord, ReviewerTierRuleKind};
 use thala_domain::job::{LaunchRecord, UidPoolKind};
 use thala_domain::persona::Persona;
 use thala_domain::resource::ConcurrencyLimitRecord;
@@ -189,6 +190,42 @@ pub struct DaemonConfig {
     // 此值只寫進 review_quality.prompt_revision，不改 stage_contract_digest（F-RQ3）。
     #[serde(default = "default_quality_prompt_revision")]
     pub quality_prompt_revision: String,
+    // M5 capability tier（§4.12、§10.1）。缺欄＝None／Disabled，既有設定檔與 Local 部署不變；
+    // 容器預設值由 docker/generate-default-config.py 寫入（WP12-10）。
+    #[serde(default)]
+    pub capability_tiers: Option<CapabilityTierSetRecord>,
+    #[serde(default)]
+    pub reviewer_tier_rule: ReviewerTierRuleKind,
+}
+
+/// §10.1 第 3 點：tier 表的結構驗證。revision 與每列 evidence_revision 去空白後非空、
+/// entries 非空、agent_model 不得重複；不合格即拒絕整份設定（daemon 不啟動）。
+fn validate_capability_tiers(tiers: &CapabilityTierSetRecord) -> io::Result<()> {
+    if tiers.revision.trim().is_empty() {
+        return Err(invalid_config(
+            "capability_tiers.revision must not be empty",
+        ));
+    }
+    if tiers.entries.is_empty() {
+        return Err(invalid_config("capability_tiers.entries must not be empty"));
+    }
+    let mut seen = BTreeSet::new();
+    for entry in &tiers.entries {
+        let model = &entry.agent_model;
+        if entry.evidence_revision.trim().is_empty() {
+            return Err(invalid_config(format!(
+                "capability_tiers evidence_revision for {}:{} must not be empty",
+                model.harness, model.model
+            )));
+        }
+        if !seen.insert(model) {
+            return Err(invalid_config(format!(
+                "capability_tiers duplicate agent_model {}:{}",
+                model.harness, model.model
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// §4.12：解析 `concurrency_limits`。型別不合、未知欄位、非物件，或任一上限為 0（與 `validate()` 對
@@ -347,6 +384,9 @@ impl DaemonConfig {
         }
         #[cfg(windows)]
         self.validate_windows_toolchain_paths(&[])?;
+        if let Some(tiers) = &self.capability_tiers {
+            validate_capability_tiers(tiers)?;
+        }
         Ok(())
     }
 
@@ -668,6 +708,11 @@ fn has_cargo_bin_component(path: &Path) -> bool {
 mod tests {
     use super::*;
     use serde_json::{json, Value};
+    use thala_domain::authorization::AgentModel;
+    use thala_domain::capability::{
+        CapabilityEvidenceKind, CapabilityTierKind, CapabilityTierSetRecord, ModelCapabilityRecord,
+        ReviewerTierRuleKind,
+    };
     use thala_domain::resource::ConcurrencyLimitRecord;
     use thala_domain::trial::ProviderKind;
 
@@ -904,5 +949,138 @@ mod tests {
         value["quality_prompt_revision"] = serde_json::json!("rev-custom");
         let config: DaemonConfig = serde_json::from_value(value).unwrap();
         assert_eq!(config.quality_prompt_revision, "rev-custom");
+    }
+
+    /// m5-owner-63 定案表（evidence_source＝OwnerAssignment，revision＝m5-owner-63）。
+    fn owner_63_tier_table() -> CapabilityTierSetRecord {
+        let entry = |harness: &str, model: &str, tier| ModelCapabilityRecord {
+            agent_model: AgentModel {
+                harness: harness.into(),
+                model: model.into(),
+            },
+            tier,
+            evidence_source: CapabilityEvidenceKind::OwnerAssignment,
+            evidence_revision: "m5-owner-63".into(),
+        };
+        CapabilityTierSetRecord {
+            revision: "m5-owner-63".into(),
+            entries: vec![
+                entry("claude", "claude-haiku-5-5", CapabilityTierKind::Tier1),
+                entry("copilot", "mai-code-1.1-flash", CapabilityTierKind::Tier1),
+                entry("pi", "gemini-4-argon", CapabilityTierKind::Tier2),
+                entry("claude", "claude-sonnet-5-5", CapabilityTierKind::Tier3),
+            ],
+        }
+    }
+
+    fn config_with_tiers(tiers: Option<CapabilityTierSetRecord>) -> DaemonConfig {
+        let mut config: DaemonConfig = serde_json::from_value(legacy_config_json()).unwrap();
+        config.capability_tiers = tiers;
+        config
+    }
+
+    fn write_config_file(directory: &Path, raw: &Value) -> PathBuf {
+        let path = directory.join("daemon.json");
+        std::fs::write(&path, serde_json::to_vec(raw).unwrap()).unwrap();
+        path
+    }
+
+    #[test]
+    fn m5_tier_config_absent_in_legacy_file_defaults_disabled() {
+        let config: DaemonConfig = serde_json::from_value(legacy_config_json()).unwrap();
+        assert_eq!(config.capability_tiers, None);
+        assert_eq!(config.reviewer_tier_rule, ReviewerTierRuleKind::Disabled);
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = write_config_file(directory.path(), &legacy_config_json());
+        let loaded = load_config(&path).expect("舊設定檔可讀");
+        assert_eq!(loaded.capability_tiers, None);
+        assert_eq!(loaded.reviewer_tier_rule, ReviewerTierRuleKind::Disabled);
+    }
+
+    #[test]
+    fn m5_tier_config_round_trips_owner_table() {
+        let mut raw = legacy_config_json();
+        raw["capability_tiers"] = serde_json::to_value(owner_63_tier_table()).unwrap();
+        raw["reviewer_tier_rule"] = json!("reviewer_above_builder");
+        let directory = tempfile::tempdir().unwrap();
+        let path = write_config_file(directory.path(), &raw);
+
+        let loaded = load_config(&path).expect("owner 表可讀");
+        assert_eq!(loaded.capability_tiers, Some(owner_63_tier_table()));
+        assert_eq!(
+            loaded.reviewer_tier_rule,
+            ReviewerTierRuleKind::ReviewerAboveBuilder
+        );
+        let tiers = loaded.capability_tiers.as_ref().unwrap();
+        assert!(tiers.entries.iter().all(|entry| {
+            entry.evidence_source == CapabilityEvidenceKind::OwnerAssignment
+                && entry.evidence_revision == "m5-owner-63"
+        }));
+        assert!(tiers
+            .entries
+            .iter()
+            .all(|entry| entry.agent_model.harness != "codex"));
+
+        let again: DaemonConfig =
+            serde_json::from_value(serde_json::to_value(&loaded).unwrap()).unwrap();
+        assert_eq!(again, loaded);
+    }
+
+    #[test]
+    fn m5_tier_config_duplicate_agent_model_refused() {
+        let mut table = owner_63_tier_table();
+        let mut duplicate = table.entries[0].clone();
+        duplicate.tier = CapabilityTierKind::Tier2;
+        table.entries.push(duplicate);
+        assert!(config_with_tiers(Some(table)).validate().is_err());
+        assert!(config_with_tiers(Some(owner_63_tier_table()))
+            .validate()
+            .is_ok());
+    }
+
+    #[test]
+    fn m5_tier_config_empty_evidence_revision_refused() {
+        for blank in ["", "   "] {
+            let mut table = owner_63_tier_table();
+            table.entries[1].evidence_revision = blank.into();
+            assert!(
+                config_with_tiers(Some(table)).validate().is_err(),
+                "evidence_revision {blank:?} 必須拒絕"
+            );
+        }
+        assert!(config_with_tiers(Some(owner_63_tier_table()))
+            .validate()
+            .is_ok());
+    }
+
+    #[test]
+    fn m5_tier_config_empty_revision_refused() {
+        for blank in ["", "  "] {
+            let mut table = owner_63_tier_table();
+            table.revision = blank.into();
+            assert!(
+                config_with_tiers(Some(table)).validate().is_err(),
+                "表 revision {blank:?} 必須拒絕"
+            );
+        }
+        assert!(config_with_tiers(Some(owner_63_tier_table()))
+            .validate()
+            .is_ok());
+    }
+
+    #[test]
+    fn m5_tier_config_empty_entries_refused() {
+        let mut table = owner_63_tier_table();
+        table.entries.clear();
+        assert!(config_with_tiers(Some(table)).validate().is_err());
+    }
+
+    #[test]
+    fn m5_tier_config_reviewer_rule_without_table_is_accepted_at_validate() {
+        // §10.1 第 2 點：從未載入 tier 表＝全部未知，由選模 blocked 呈現，不在設定載入時拒絕。
+        let mut config = config_with_tiers(None);
+        config.reviewer_tier_rule = ReviewerTierRuleKind::ReviewerAboveBuilder;
+        assert!(config.validate().is_ok());
     }
 }

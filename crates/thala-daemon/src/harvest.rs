@@ -199,7 +199,13 @@ fn harvest_job(
     }
     // §13.4 agent 結束後檢查點（WP8-4）：程序樹已確認結束，且早於任何讀取 worktree 的 harvest 步驟。
     // 寫入失敗只記 stderr：缺列由 BeforeHarvest 判定 fail-closed（§6.6 第 6 點）。
-    if let Some(worktree) = launch.worktree_path.as_deref() {
+    // 容器部署：Core 非 root，不讀 worktree；AgentExited 摘要由 root daemon 在程序樹結束點寫入。
+    let core_reads_worktree = config.deployment != crate::config::DeploymentKind::Container;
+    if let Some(worktree) = launch
+        .worktree_path
+        .as_deref()
+        .filter(|_| core_reads_worktree)
+    {
         if let Err(error) = crate::worktree_digest::record_checkpoint(
             connection,
             &job.r#ref,
@@ -360,15 +366,25 @@ fn harvest_job(
     }
     // §13.4 harvest 讀 worktree 前一刻（WP8-4）：BeforeHarvest 摘要與 WorktreeChanged 判定。
     // store 寫入失敗（含自動介入列）回傳 Err，harvest 下一輪重試，不在未判定時放行讀取。
-    if let Some(worktree) = launch.worktree_path.as_deref() {
-        let verdicts = crate::worktree_digest::before_harvest(
-            connection,
-            &job.r#ref,
-            &job.claim,
-            Path::new(worktree),
-            Path::new(&config.paths.state_dir),
-            now,
-        )?;
+    // 容器部署只讀 root daemon 寫入的 AgentExited／BeforeHarvest 兩列；BeforeHarvest 尚未寫入時
+    // 本輪提前返回稍後重試（比照 processes_cleared 為 false）。
+    if launch.worktree_path.is_some() {
+        let verdicts = if core_reads_worktree {
+            let worktree = launch.worktree_path.as_deref().unwrap_or_default();
+            crate::worktree_digest::before_harvest(
+                connection,
+                &job.r#ref,
+                &job.claim,
+                Path::new(worktree),
+                Path::new(&config.paths.state_dir),
+                now,
+            )?
+        } else {
+            match m5_worktree_harvest::stored_verdicts(connection, &job.r#ref, &job.claim, now)? {
+                Some(verdicts) => verdicts,
+                None => return Ok(()),
+            }
+        };
         for verdict in &verdicts {
             eprintln!(
                 "[thala] worktree verdict for {}@{}: {verdict:?}",
@@ -4964,13 +4980,67 @@ mod tests {
 
 /// M5 WP8：I-WSD 的持久化 doctor（§6.6 第 6 點）。
 mod m5_worktree_harvest {
+    use std::collections::BTreeSet;
     use std::io;
     use std::path::Path;
 
-    use thala_domain::job::Job;
+    use thala_domain::ids::{ClaimId, NonEmptyString, Seq};
+    use thala_domain::intervention::{
+        detection_key_for, worktree_digest_verdict, InterventionActionKind, InterventionKind,
+        InterventionRecord, InterventionSourceKind, JobCheckpointKind, WitnessVerdict,
+    };
+    use thala_domain::job::{Job, JobRef};
+    use thala_domain::measurement::TAXONOMY_REVISION;
     use thala_domain::projection::{DoctorEntry, DoctorKind};
 
     use crate::config::DaemonConfig;
+
+    /// 只讀 store 的 `AgentExited`／`BeforeHarvest` 兩列判定（Core 不讀 worktree）。
+    /// 尚無 `BeforeHarvest` 列回 `None`（呼叫端本輪提前返回）；缺 `AgentExited` 或兩列不同 → `WorktreeChanged`
+    /// 並寫 `BreakGlass(DirectWorkspace)` 偵測列（`detection_key` 去重）。
+    pub(super) fn stored_verdicts(
+        connection: &rusqlite::Connection,
+        job: &JobRef,
+        claim: &ClaimId,
+        now: u64,
+    ) -> io::Result<Option<Vec<WitnessVerdict>>> {
+        let rows = thala_store::facts::load_worktree_digests(connection, Some(job))
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        if !rows
+            .iter()
+            .any(|row| row.checkpoint == JobCheckpointKind::BeforeHarvest)
+        {
+            return Ok(None);
+        }
+        let verdicts = worktree_digest_verdict(&rows);
+        for verdict in &verdicts {
+            if matches!(verdict, WitnessVerdict::WorktreeChanged { .. }) {
+                let record = InterventionRecord {
+                    id: String::new(),
+                    claim: Some(claim.clone()),
+                    freeze: None,
+                    taxonomy_revision: TAXONOMY_REVISION.into(),
+                    kind: InterventionKind::BreakGlass,
+                    source: InterventionSourceKind::DetectedByWitness,
+                    actions: BTreeSet::from([InterventionActionKind::DirectWorkspace]),
+                    detail: NonEmptyString::new(
+                        "worktree 摘要不一致：AgentExited 與 BeforeHarvest 不同或缺列（M5 §6.6 第 6 點）",
+                    )
+                    .map_err(|error| io::Error::other(error.to_string()))?,
+                    decision: None,
+                    op_id: None,
+                    signoff: None,
+                    detection_key: detection_key_for(verdict, None),
+                    occurred_unix: now,
+                    recorded_unix: now,
+                    recorded_seq: Seq(0),
+                };
+                thala_store::write::record_intervention(connection, &record, None)
+                    .map_err(|error| io::Error::other(error.to_string()))?;
+            }
+        }
+        Ok(Some(verdicts))
+    }
 
     pub(super) fn record_doctor(config: &DaemonConfig, job: &Job) -> io::Result<()> {
         let state = Path::new(&config.paths.state_dir);
@@ -5252,6 +5322,113 @@ pub(crate) mod m5_probe_harvest {
                 "deployment": "container"
             }))
             .expect("config")
+        }
+
+        fn digest_row(
+            connection: &rusqlite::Connection,
+            job: &JobRef,
+            checkpoint: JobCheckpointKind,
+            tree: &str,
+        ) {
+            thala_store::write::record_worktree_digest(
+                connection,
+                &thala_domain::intervention::WorktreeDigestRecord {
+                    job: job.clone(),
+                    checkpoint,
+                    head_commit: "a".repeat(40),
+                    tree_digest: tree.into(),
+                    recorded_unix: 10,
+                    recorded_seq: thala_domain::ids::Seq(0),
+                },
+            )
+            .expect("digest row");
+        }
+
+        /// 審查 #2b-2：容器部署下 Core 只讀 AgentExited／BeforeHarvest 兩列；無 BeforeHarvest 列 → None（提前返回、
+        /// 不寫任何列、不讀 worktree）；兩列一致 → 空判定；不同或缺 AgentExited → WorktreeChanged 並寫偵測列。
+        #[test]
+        fn m5_ws2b2_core_harvest_reads_stored_digest_rows_only() {
+            let connection = seeded_connection();
+            let claim = thala_domain::ids::ClaimId::from("claim-1");
+            let (clean, dirty) = (job_of("job-1"), job_of("job-2"));
+            let now = 20;
+
+            assert!(super::super::m5_worktree_harvest::stored_verdicts(
+                &connection,
+                &clean,
+                &claim,
+                now
+            )
+            .expect("no rows")
+            .is_none());
+            digest_row(
+                &connection,
+                &clean,
+                JobCheckpointKind::AgentExited,
+                &"1".repeat(64),
+            );
+            assert!(
+                super::super::m5_worktree_harvest::stored_verdicts(
+                    &connection,
+                    &clean,
+                    &claim,
+                    now
+                )
+                .expect("only agent_exited")
+                .is_none(),
+                "只有 AgentExited 列時仍須等 root daemon 寫 BeforeHarvest"
+            );
+            digest_row(
+                &connection,
+                &clean,
+                JobCheckpointKind::BeforeHarvest,
+                &"1".repeat(64),
+            );
+            let verdicts = super::super::m5_worktree_harvest::stored_verdicts(
+                &connection,
+                &clean,
+                &claim,
+                now,
+            )
+            .expect("equal")
+            .expect("verdicts");
+            assert!(verdicts.is_empty(), "{verdicts:?}");
+
+            digest_row(
+                &connection,
+                &dirty,
+                JobCheckpointKind::AgentExited,
+                &"1".repeat(64),
+            );
+            digest_row(
+                &connection,
+                &dirty,
+                JobCheckpointKind::BeforeHarvest,
+                &"2".repeat(64),
+            );
+            let verdicts = super::super::m5_worktree_harvest::stored_verdicts(
+                &connection,
+                &dirty,
+                &claim,
+                now,
+            )
+            .expect("differ")
+            .expect("verdicts");
+            assert!(
+                verdicts.iter().any(|v| matches!(
+                    v,
+                    thala_domain::intervention::WitnessVerdict::WorktreeChanged { .. }
+                )),
+                "{verdicts:?}"
+            );
+            let detections: i64 = connection
+                .query_row(
+                    "SELECT COUNT(*) FROM interventions WHERE claim_id = 'claim-1'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("count");
+            assert_eq!(detections, 1, "WorktreeChanged 須寫一列偵測列");
         }
 
         /// Core 只讀 store：沒有 root daemon 寫的 AgentExited 列時判 Missing，且不自行執行探針補列。

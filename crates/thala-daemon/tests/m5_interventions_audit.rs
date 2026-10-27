@@ -539,6 +539,14 @@ fn s17d_6_break_glass_without_verified_follow_up_issue_blocks_finalize() {
         1
     );
 
+    // doctor：break-glass 尚未登記 follow-up → BreakGlassRecorded，detail 點名該筆 id。
+    assert!(
+        store_doctor(&config).iter().any(|entry| {
+            entry.kind == DoctorKind::BreakGlassRecorded && entry.detail.contains(&id)
+        }),
+        "未登記 follow-up 的 break-glass 應由 doctor 點名"
+    );
+
     // 無凍結且未指定 repo → REFUSED；CLI 不自行猜測 issue 所屬 repo。
     let no_repo = common::cli::run(
         &runtime,
@@ -720,6 +728,78 @@ fn s17d_6_break_glass_without_verified_follow_up_issue_blocks_finalize() {
         "shared issue refresh is pending only once"
     );
 
+    // follow-up 判定：登記後但尚無 forge 讀回 → Unverifiable（fail-closed，不得視為通過）。
+    let authors = BTreeSet::from(["owner".to_owned()]);
+    let verdict_of = |connection: &Connection| {
+        let intervention = thala_store::facts::load_interventions(connection)
+            .expect("load interventions")
+            .into_iter()
+            .find(|record| record.id == id)
+            .expect("first break-glass");
+        let follow_up = thala_store::facts::load_intervention_follow_ups(connection)
+            .expect("load follow-ups")
+            .into_iter()
+            .find(|row| row.intervention == id);
+        let checks = thala_store::facts::load_follow_up_issue_checks(connection)
+            .expect("load follow-up checks");
+        thala_domain::intervention::follow_up_issue_verdict(
+            follow_up.as_ref(),
+            &intervention,
+            &checks,
+            &authors,
+            86_400,
+            now,
+        )
+    };
+    assert_eq!(
+        verdict_of(&store),
+        thala_domain::intervention::FollowUpIssueVerdict::Unverifiable
+    );
+
+    // forge 讀回 200、非 PR、作者在白名單、created 不早於事件 300 秒、標記含兩筆 break-glass → Verified。
+    let key = thala_domain::forge::ForgeObjectKey("issue:owner/repo#42".into());
+    let requested: i64 = store
+        .query_row(
+            "SELECT requested_seq FROM forge_refresh_requests WHERE object_key = ?1 AND served_seq IS NULL",
+            [&key.0],
+            |row| row.get(0),
+        )
+        .expect("pending refresh for shared issue");
+    assert_eq!(
+        thala_store::write::reserve_forge_api_request(&store, now, 10, 3_600).expect("reserve"),
+        thala_domain::forge::ForgeRefreshVerdict::Allowed
+    );
+    let read_back = thala_domain::intervention::ForgeIssueRecord {
+        http_status: 200,
+        repository_url: Some("https://api.github.com/repos/owner/repo".into()),
+        number: Some(42),
+        is_pull_request: Some(false),
+        created_unix: Some(now),
+        author_login: Some("owner".into()),
+        state: Some("open".into()),
+        markers: BTreeSet::from([
+            thala_domain::intervention::follow_up_issue_marker(&id),
+            thala_domain::intervention::follow_up_issue_marker(&second_id),
+        ]),
+        body_digest: Some(Digest([4; 32])),
+    };
+    thala_store::write::record_forge_issue_response(
+        &store,
+        &key,
+        thala_domain::ids::Seq(requested as u64),
+        now / 3_600 * 3_600,
+        now,
+        10,
+        3_600,
+        &thala_domain::forge::ForgeResponseKind::Fresh,
+        None,
+        Some(&read_back),
+    )
+    .expect("record forge issue response");
+    assert_eq!(
+        verdict_of(&store),
+        thala_domain::intervention::FollowUpIssueVerdict::Verified
+    );
     // 已沖銷的 witness 列保留原列、標為 retracted，且無 follow-up；此處只驗純函式投影。
     let detected = witness_false_positive(&store);
     let retracted_output = retract_cli(&runtime, &config, &detected.id);

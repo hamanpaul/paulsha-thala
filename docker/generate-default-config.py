@@ -18,6 +18,19 @@ PI_RESERVE_KILO_TOKENS_PER_JOB = 200
 CODEX_CONTAINER_SANDBOX = "danger-full-access"
 
 
+# m5-owner-63 tier table (Q-B5): codex is not in the trial (m5-owner-62); Tier3 is reviewer-only.
+TIER_TABLE_REVISION = "m5-owner-63"
+
+
+def tier_entry(harness, model, tier):
+    return {
+        "agent_model": {"harness": harness, "model": model},
+        "tier": tier,
+        "evidence_source": "owner_assignment",
+        "evidence_revision": TIER_TABLE_REVISION,
+    }
+
+
 def container_harness_table(table):
     """Return the container-deployment view of a shipped harness table."""
     if table.get("harness") != "codex":
@@ -104,6 +117,16 @@ def main() -> int:
             "node": "/opt/node/bin/node",
         },
         "deployment": "container",
+        "reviewer_tier_rule": "reviewer_above_builder",
+        "capability_tiers": {
+            "revision": TIER_TABLE_REVISION,
+            "entries": [
+                tier_entry("claude", "claude-haiku-5-5", "tier1"),
+                tier_entry("copilot", "mai-code-1.1-flash", "tier1"),
+                tier_entry("pi", "gemini-4-argon", "tier2"),
+                tier_entry("claude", "claude-sonnet-5-5", "tier3"),
+            ],
+        },
         "repo_id": "",
         "discovery_interval_secs": 600,
         "skill_scan_interval_secs": 60,

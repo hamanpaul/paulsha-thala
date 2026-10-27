@@ -548,3 +548,92 @@ fn job_debug_report(connection: &thala_store::connection::Connection, claim_id: 
     out.push_str(&format!("trace_rows={traces}"));
     out
 }
+
+/// WP12-10（規格 §10.1 第 1 點、m5-owner-63）：容器預設設定帶 owner 定案的 tier 表與
+/// ReviewerAboveBuilder；codex 不在表內（m5-owner-62）。
+#[cfg(target_os = "linux")]
+#[test]
+fn m5_container_default_config_has_owner_tier_table() {
+    use std::process::Command;
+    use thala_domain::authorization::IndependenceRequirement;
+    use thala_domain::capability::{tier_coverage_gaps, ReviewerTierRuleKind};
+
+    let temp = tempfile::tempdir().unwrap();
+    let output = temp.path().join("daemon.json");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let result = Command::new("python3")
+        .arg(root.join("docker/generate-default-config.py"))
+        .arg(root.join("crates/thala-daemon/harness"))
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let config = thala_daemon::config::load_config(&output).expect("default config loads");
+    assert_eq!(
+        config.reviewer_tier_rule,
+        ReviewerTierRuleKind::ReviewerAboveBuilder
+    );
+
+    let entry = |harness: &str, model: &str, tier| ModelCapabilityRecord {
+        agent_model: AgentModel {
+            harness: harness.into(),
+            model: model.into(),
+        },
+        tier,
+        evidence_source: CapabilityEvidenceKind::OwnerAssignment,
+        evidence_revision: "m5-owner-63".into(),
+    };
+    let expected = CapabilityTierSetRecord {
+        revision: "m5-owner-63".into(),
+        entries: vec![
+            entry("claude", "claude-haiku-5-5", CapabilityTierKind::Tier1),
+            entry("copilot", "mai-code-1.1-flash", CapabilityTierKind::Tier1),
+            entry("pi", "gemini-4-argon", CapabilityTierKind::Tier2),
+            entry("claude", "claude-sonnet-5-5", CapabilityTierKind::Tier3),
+        ],
+    };
+    let set = config.capability_tiers.clone().expect("tier table present");
+    assert_eq!(set, expected);
+    assert!(!set.entries.iter().any(|e| e.agent_model.harness == "codex"));
+
+    let am = |h: &str, m: &str| AgentModel {
+        harness: h.into(),
+        model: m.into(),
+    };
+    let builders = [
+        am("claude", "claude-haiku-5-5"),
+        am("copilot", "mai-code-1.1-flash"),
+        am("pi", "gemini-4-argon"),
+    ];
+    let reviewers = [
+        am("pi", "gemini-4-argon"),
+        am("claude", "claude-sonnet-5-5"),
+    ];
+    let rule = config.reviewer_tier_rule;
+    assert!(tier_coverage_gaps(
+        rule,
+        &set,
+        &builders,
+        &reviewers,
+        &IndependenceRequirement::DifferentHarness
+    )
+    .is_empty());
+
+    // 反例：缺 sonnet 時 argon 沒有更高一級的 reviewer。
+    let mut without_sonnet = set.clone();
+    without_sonnet
+        .entries
+        .retain(|e| e.agent_model.model != "claude-sonnet-5-5");
+    let gaps = tier_coverage_gaps(
+        rule,
+        &without_sonnet,
+        &builders,
+        &[am("pi", "gemini-4-argon")],
+        &IndependenceRequirement::DifferentHarness,
+    );
+    assert!(gaps.contains(&am("pi", "gemini-4-argon")), "{gaps:?}");
+}

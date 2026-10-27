@@ -416,6 +416,11 @@ elif pos[0] == "m5":
 else:
     command = pos[0]
 
+# 2b. 真實 CLI 的 claim 為位置參數（`thala-ctl exec cancel <CLAIM> --reason R`，cli.rs Cancel）；
+#     未給 --claim 時取 exec cancel／exec inspect 的第一個位置參數。
+if claim is None and command in ("exec cancel", "exec inspect") and len(pos) >= 3:
+    claim = pos[2]
+
 # 3. declared_purpose 固定對應
 if command == "exec-root m5 gc-readback":
     declared_purpose = "gc_readback"

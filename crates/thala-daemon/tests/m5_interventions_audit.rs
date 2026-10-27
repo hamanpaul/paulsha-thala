@@ -3162,7 +3162,8 @@ fn m5_aud8_owner_claim_requires_active_membership_at_op_time() {
         ("later-submit", EVENT + 1, None, None, false),
         ("before-freeze", 1_699_999_999, None, None, false),
         ("closed-before", EVENT - 2, Some(EVENT - 1), None, false),
-        ("closed-at", EVENT - 2, Some(EVENT), None, false),
+        // 審查 #2（owner 裁決）：結案秒與 op 秒相同即視為仍 active（cancel 的結案發生在 hook 記錄之後）。
+        ("closed-at", EVENT - 2, Some(EVENT), None, true),
         ("closed-after", EVENT - 2, Some(EVENT + 1), None, true),
         ("lane", EVENT - 1, None, Some((EVENT - 2, None)), true),
         (

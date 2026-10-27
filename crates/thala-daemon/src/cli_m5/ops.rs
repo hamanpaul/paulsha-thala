@@ -334,6 +334,7 @@ pub(crate) fn idle_eligible(
 /// 未結案的 active claim 判定（§6.4 第 5 點；r41 共用）：事件秒 `occurred` 當下，屬 active 凍結的
 /// trial 分支 cohort（已提交、未結案），或開放中的 lane（凍結 digest 相符、opened ≤ t < closed）的 claim。
 /// `claim` 為 Some 時只看該 claim（歸屬驗證），None 時看任何 claim（稽核窗）。
+/// 結案秒等於 `occurred` 視為仍 active（審查 #2：cancel 的結案寫在 hook 記錄之後，同秒）。
 pub(crate) fn active_claim_exists_at(
     connection: &Connection,
     claim: Option<&ClaimId>,
@@ -350,7 +351,7 @@ pub(crate) fn active_claim_exists_at(
            LEFT JOIN measurement_lanes l ON l.lane_id = cl.lane_id
            WHERE (?2 IS NULL OR c.claim_id = ?2) AND k.submitted_unix <= ?1
              AND k.submitted_unix >= f.installed_unix AND c.repo = f.target_repo
-             AND (c.closure_kind IS NULL OR c.closure_unix > ?1)
+             AND (c.closure_kind IS NULL OR c.closure_unix >= ?1)
              AND ((cl.lane_id IS NULL AND c.issue_ref IS NOT NULL AND c.target_branch = f.trial_branch)
                OR (l.freeze_digest = f.freeze_digest AND l.opened_unix <= ?1
                  AND (l.closed_unix IS NULL OR l.closed_unix > ?1)

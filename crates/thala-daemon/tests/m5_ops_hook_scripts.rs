@@ -299,6 +299,30 @@ fn m5_ops1_real_hook_payload_hash_matches_import_and_receipt() {
     assert!(receipt_verdicts(&records, &receipts).is_empty());
 }
 
+/// 審查 #2：真實 CLI 形狀為 `thala-ctl exec cancel <CLAIM> --reason R`（claim 是位置參數，
+/// 見 cli.rs `Cancel`）。hook 必須從位置參數抽出 claim，不可只認 `--claim`，否則紀錄 claim 為 None。
+#[test]
+fn m5_aud2_exec_cancel_positional_claim_is_recorded() {
+    let env = TestEnv::new();
+    env.set_docker_exec_rc("hold 100\n");
+    let (code, stdout, stderr) = env.run_ctl(
+        &["exec", "cancel", "claim-pos", "--reason", "fixture"],
+        None,
+    );
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let (code, stdout, stderr) = env.run_ctl(
+        &["exec", "cancel", "--reason", "fixture", "claim-after-flag"],
+        None,
+    );
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let records = env.read_ops_records();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0].command, "exec cancel");
+    assert_eq!(records[0].claim.as_deref(), Some("claim-pos"));
+    assert_eq!(records[1].command, "exec cancel");
+    assert_eq!(records[1].claim.as_deref(), Some("claim-after-flag"));
+}
+
 struct MutatingCase<'a> {
     args: &'a [&'a str],
     expected_claim: Option<&'a str>,

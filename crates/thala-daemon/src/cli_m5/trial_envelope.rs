@@ -39,6 +39,9 @@ pub const OBSERVATION_INTERVAL_SECS: u64 = 300;
 /// 暫停閘門（`IntakeClosed`／`Drain`）與暫停時段的來源標記。
 const GATE_ORIGIN: &str = "trial_envelope";
 
+/// 用量讀取、驗證或寫入失敗時關閉閘門的原因（I-ENV、§9.6 第 4 點：無法核算共池用量就不得派工）。
+const FAIL_CLOSED_REASON: &str = "包絡用量無法讀取或驗證，維持 intake 與派工關閉";
+
 /// 一列包絡的試跑臂、對照臂與判定。`trial_over` 只看用量（不含帳號耗盡硬停止）。
 struct EnvelopeRowUsage {
     view: EnvelopeUsageView,
@@ -226,7 +229,7 @@ fn load_default_control_samples(
     config: Option<&DaemonConfig>,
 ) -> Result<Vec<ControlSampleRecord>, CliError> {
     for path in control_sample_candidate_dirs(config) {
-        if path.is_dir() {
+        if is_existing_dir(&path)? {
             let samples = load_control_samples(&path)?;
             if !samples.is_empty() {
                 return Ok(samples);
@@ -247,9 +250,17 @@ pub fn daemon_envelope_tick(
     config: &DaemonConfig,
     now_unix: u64,
 ) -> Result<Vec<EnvelopeUsageView>, StoreError> {
-    let account_exhausted = detect_account_exhausted(conn, config)?;
-    let control_samples = load_default_control_samples(Some(config))
-        .map_err(|_| StoreError::InvalidData("REFUSED：對照臂樣本無法讀取或解析".into()))?;
+    let account_exhausted = close_gates_on_error(
+        conn,
+        FAIL_CLOSED_REASON,
+        detect_account_exhausted(conn, config),
+    )?;
+    let control_samples = close_gates_on_error(
+        conn,
+        FAIL_CLOSED_REASON,
+        load_default_control_samples(Some(config))
+            .map_err(|_| StoreError::InvalidData("REFUSED：對照臂樣本無法讀取或解析".into())),
+    )?;
     envelope_observe_tick(conn, now_unix, &account_exhausted, 0, &control_samples)
 }
 
@@ -258,18 +269,31 @@ pub(crate) fn status(
     config: &DaemonConfig,
     control_group: Option<&Path>,
 ) -> Result<String, CliError> {
-    let samples = match control_group {
-        Some(dir) => load_control_samples(dir)?,
-        None => load_default_control_samples(Some(config))?,
-    };
     let connection = open_write(config)?;
+    // 對照臂樣本無法讀取或解析時，有 active 凍結就先關閉 intake 與派工再回報錯誤。
+    let loaded_samples = control_group.map_or_else(
+        || load_default_control_samples(Some(config)),
+        load_control_samples,
+    );
+    let samples = match loaded_samples {
+        Ok(samples) => samples,
+        Err(err) => {
+            close_gates_if_frozen(&connection, FAIL_CLOSED_REASON).map_err(map_store)?;
+            return Err(err);
+        }
+    };
     let now = now_unix();
     let loaded =
         thala_store::facts::load_active_measurement_freeze(&connection).map_err(map_store)?;
     let Some((freeze, _)) = loaded else {
         return Ok("沒有 active 凍結".to_string());
     };
-    let account_exhausted = detect_account_exhausted(&connection, config).map_err(map_store)?;
+    let account_exhausted = close_gates_on_error(
+        &connection,
+        FAIL_CLOSED_REASON,
+        detect_account_exhausted(&connection, config),
+    )
+    .map_err(map_store)?;
     let rows = observe(&connection, now, &account_exhausted, 0, &samples).map_err(map_store)?;
     let spans = thala_store::facts::load_suspension_spans(&connection, &freeze.freeze_digest)
         .map_err(map_store)?;
@@ -382,6 +406,47 @@ pub(crate) fn resume(
     ))
 }
 
+/// 任何用量讀取、驗證或寫入失敗都先關閉 intake 與派工，再回傳原錯誤。
+fn close_gates_on_error<T>(
+    conn: &Connection,
+    reason: &str,
+    result: Result<T, StoreError>,
+) -> Result<T, StoreError> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            close_gates_if_frozen(conn, reason)?;
+            Err(error)
+        }
+    }
+}
+
+/// 有 active 凍結（或凍結狀態本身無法讀取，fail-closed）時關閉兩個閘門；確定沒有凍結時不動閘門。
+fn close_gates_if_frozen(conn: &Connection, reason: &str) -> Result<(), StoreError> {
+    if matches!(
+        thala_store::facts::load_active_measurement_freeze(conn),
+        Ok(None)
+    ) {
+        return Ok(());
+    }
+    ensure_gates_closed(conn, reason)
+}
+
+/// 候選目錄是否為目錄：不存在 → false；存在但無法讀取（含懸空符號連結）→ REFUSED，不靜默略過。
+fn is_existing_dir(path: &Path) -> Result<bool, CliError> {
+    if let Err(err) = std::fs::symlink_metadata(path) {
+        return if err.kind() == std::io::ErrorKind::NotFound {
+            Ok(false)
+        } else {
+            Err(refuse("REFUSED：對照臂候選目錄無法讀取"))
+        };
+    }
+    match std::fs::metadata(path) {
+        Ok(meta) => Ok(meta.is_dir()),
+        Err(_) => Err(refuse("REFUSED：對照臂候選目錄無法讀取")),
+    }
+}
+
 fn ensure_gates_closed(conn: &Connection, reason: &str) -> Result<(), StoreError> {
     thala_store::write::set_dispatch_gate_checked(
         conn,
@@ -417,7 +482,26 @@ fn max_observed_bp_since_freeze(
     Ok(max_bp.unwrap_or(0))
 }
 
+/// 觀測一次包絡。任何失敗（用量不可觀測、對照臂無法歸屬或驗證、凍結換算基準缺漏、狀態讀寫失敗）
+/// 都先關閉 intake 與派工，再回傳原錯誤；不寫入低估的觀測列。
 fn observe(
+    conn: &Connection,
+    now_unix: u64,
+    account_exhausted: &[(HarnessKind, Option<String>)],
+    extra_usage_kilo_tokens: u64,
+    control_samples: &[ControlSampleRecord],
+) -> Result<Vec<EnvelopeRowUsage>, StoreError> {
+    let result = observe_frozen(
+        conn,
+        now_unix,
+        account_exhausted,
+        extra_usage_kilo_tokens,
+        control_samples,
+    );
+    close_gates_on_error(conn, FAIL_CLOSED_REASON, result)
+}
+
+fn observe_frozen(
     conn: &Connection,
     now_unix: u64,
     account_exhausted: &[(HarnessKind, Option<String>)],
@@ -427,22 +511,16 @@ fn observe(
     let Some((freeze, _)) = thala_store::facts::load_active_measurement_freeze(conn)? else {
         return Ok(Vec::new());
     };
-    // 歸屬錯誤不寫列；其他不可觀測用量維持原有 fail-closed 行為。
+    // 歸屬錯誤不寫列；其他不可觀測用量維持原有 fail-closed 行為（閘門由 observe 統一關閉）。
     validate_control_samples(&freeze.envelope.per_harness, control_samples)?;
-    let rows = match calculate_rows(
+    let rows = calculate_rows(
         conn,
         &freeze,
         now_unix,
         account_exhausted,
         extra_usage_kilo_tokens,
         control_samples,
-    ) {
-        Ok(rows) => rows,
-        Err(error) => {
-            ensure_gates_closed(conn, "試跑臂用量不可觀測或缺少凍結換算基準")?;
-            return Err(error);
-        }
-    };
+    )?;
 
     // 暫停判定先於寫列：越線時 intake 先關，再開 span。
     let trial_over = rows.iter().any(|row| row.trial_over);
@@ -636,8 +714,21 @@ fn load_control_samples(dir: &Path) -> Result<Vec<ControlSampleRecord>, CliError
             Err(_) => return Err(refuse("REFUSED：對照臂目錄無法讀取")),
         };
         let path = entry.path();
-        if path.is_file() && path.extension().and_then(|ext| ext.to_str()) == Some("json") {
-            paths.push(path);
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        // 懸空符號連結或無法 stat 的 `.json` 是讀取失敗，不得靜默略過（否則少算對照臂用量）。
+        match std::fs::metadata(&path) {
+            Ok(meta) if meta.is_file() => paths.push(path),
+            Ok(_) => {}
+            Err(_) => {
+                let name = path
+                    .file_name()
+                    .map(|file_name| file_name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "sample.json".to_string());
+                eprintln!("REFUSED：對照臂樣本 {name} 無法讀取");
+                return Err(CliError::Rejected("REFUSED"));
+            }
         }
     }
     paths.sort();

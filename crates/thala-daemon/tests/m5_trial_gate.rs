@@ -3687,6 +3687,113 @@ fn m5_env3_resume_refuses_unobservable_trial_usage_and_keeps_suspension() {
     }
 }
 
+/// 審查 #2 反例：開放狀態（intake 與派工皆開）下，對照臂樣本不可觀測或無法對到唯一列，
+/// 必須先關閉 intake 與派工才回錯誤；不得在無法核算共池用量時繼續派工（I-ENV、§9.6 第 4 點）。
+#[test]
+fn m5_env2_open_control_sample_unobservable_or_unattributable_closes_gates() {
+    let mut unobservable = control_sample(ArmKind::DirectSubagent, 1_000);
+    unobservable.usage_source = UsageSourceKind::Unobservable;
+    let mut unattributable = control_sample(ArmKind::DirectSubagent, 1_000);
+    unattributable.agent_model = AgentModel {
+        harness: "copilot".into(),
+        model: "mai-code-1.1-flash".into(),
+    };
+    for (case, sample) in [
+        ("unobservable", unobservable),
+        ("unattributable", unattributable),
+    ] {
+        let (conn, _freeze, _claim) = envelope_site();
+        assert!(!intake_closed(&conn), "{case}：前置條件為開放");
+        assert!(
+            thala_daemon::gates::dispatch_open(&conn).unwrap(),
+            "{case}：前置條件為開放"
+        );
+        let result = envelope_observe_tick(&conn, 20_000, &[], 0, &[sample]);
+        assert!(result.is_err(), "{case} 必須拒絕：{result:?}");
+        assert!(intake_closed(&conn), "{case} 必須關閉 intake");
+        assert!(
+            !thala_daemon::gates::dispatch_open(&conn).unwrap(),
+            "{case} 必須關閉派工"
+        );
+        assert!(
+            thala_store::facts::load_envelope_observations(&conn)
+                .unwrap()
+                .is_empty(),
+            "{case} 拒絕時不得寫觀測列"
+        );
+    }
+}
+
+/// 審查 #2 反例：開放狀態下，對照臂目錄的 JSON 損毀、懸空符號連結（讀取失敗）或不可觀測樣本，
+/// daemon tick 與 `envelope status --control-group` 都必須關閉 intake 與派工並回錯誤。
+/// 既有損毀測試只覆蓋暫停中的 resume；這裡補開放狀態。
+#[cfg(unix)]
+#[test]
+fn m5_env2_open_control_group_read_or_parse_failure_closes_gates() {
+    use thala_daemon::cli_m5::trial_envelope::daemon_envelope_tick;
+    for fault in ["corrupt", "unobservable", "dangling"] {
+        let site = Site::new(true);
+        install_freeze_direct(&site, &FreezeBundle::valid(&site).freeze);
+        let dir = site.runtime.root.path().join("control-group");
+        write_control_group_fault(&dir, fault);
+        {
+            let conn = site_connection(&site);
+            assert!(!intake_closed(&conn), "{fault}：前置條件為開放");
+            let result = daemon_envelope_tick(&conn, &site.config, unix_now());
+            assert!(result.is_err(), "{fault} daemon tick 必須拒絕：{result:?}");
+            assert!(intake_closed(&conn), "{fault} daemon tick 必須關閉 intake");
+            assert!(
+                !thala_daemon::gates::dispatch_open(&conn).unwrap(),
+                "{fault} daemon tick 必須關閉派工"
+            );
+        }
+
+        let site = Site::new(true);
+        install_freeze_direct(&site, &FreezeBundle::valid(&site).freeze);
+        let dir = site.runtime.root.path().join("control-group");
+        write_control_group_fault(&dir, fault);
+        let output = run_envelope(
+            &site,
+            &[
+                "envelope",
+                "status",
+                "--control-group",
+                dir.to_str().expect("utf-8 control dir"),
+            ],
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(3),
+            "{fault} status 必須 REFUSED：{}",
+            envelope_stderr(&output)
+        );
+        let conn = site_connection(&site);
+        assert!(intake_closed(&conn), "{fault} status 必須關閉 intake");
+        assert!(
+            !thala_daemon::gates::dispatch_open(&conn).unwrap(),
+            "{fault} status 必須關閉派工"
+        );
+    }
+}
+
+#[cfg(unix)]
+fn write_control_group_fault(dir: &Path, fault: &str) {
+    fs::create_dir_all(dir).expect("control-group dir");
+    match fault {
+        "corrupt" => fs::write(dir.join("corrupt.json"), b"{bad json").expect("write corrupt"),
+        "unobservable" => {
+            let mut sample = control_sample(ArmKind::DirectSubagent, 5_000_000);
+            sample.usage_source = UsageSourceKind::Unobservable;
+            write_control_sample(dir, "unobservable.json", &sample);
+        }
+        "dangling" => {
+            std::os::unix::fs::symlink(dir.join("missing-target.json"), dir.join("dangling.json"))
+                .expect("symlink dangling sample")
+        }
+        other => panic!("unknown fault {other}"),
+    }
+}
+
 // ---- WP4-11：envelope status／suspend／resume、對照臂共池、wall time 簽註（§9.6、§5.6、§4.14）----
 
 /// `trial envelope …`（`args` 不含 `trial`）。連線須已釋放，避免與 CLI 搶寫鎖。

@@ -1121,6 +1121,22 @@ while select.select([sys.stdin], [], [], 30)[0]:
         );
         let mode = fs::metadata(&copilot_token).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "copilot token file mode must be 0600");
+        // Job HOME and credential subdirectories gate peer reads: a degraded
+        // directory mode would expose the token even if the file itself is 0600.
+        for dir in [
+            claude_home.clone(),
+            claude_home.join(".claude"),
+            copilot_home.clone(),
+            copilot_home.join("copilot"),
+        ] {
+            let dir_mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                dir_mode,
+                0o700,
+                "grant directory {} must be 0700",
+                dir.display()
+            );
+        }
 
         assert!(
             !claude_home.join("copilot").exists(),
@@ -1179,15 +1195,21 @@ while select.select([sys.stdin], [], [], 30)[0]:
         assert_eq!(claude.probe()["own_errno"], libc::ENOENT);
     }
 
-    /// F-COP6 root acceptance, half pending WP18 (no real harness/API involved).
-    /// Run the built unit-test executable as Linux root with:
+    /// F-COP6 cross-job denial acceptance (WP11, no real harness/API involved).
+    /// Executed by the CI Linux root-mode step (`cred_grant` executable in
+    /// `.github/workflows/tests.yml`). Manual run as Linux root:
     /// `--ignored --exact cred_grant::tests::s17c_copilot_credential_granted_only_to_copilot_job_parallel_uids --nocapture`
+    /// Non-root runs fail fast: lease-UID ownership cannot be established without root.
     #[test]
-    #[ignore = "requires Linux root for two concurrent lease UIDs; WP18 acceptance"]
+    #[ignore = "F-COP6 requires Linux root for two concurrent lease UIDs; run by the CI root-mode step"]
     fn s17c_copilot_credential_granted_only_to_copilot_job_parallel_uids() {
         use std::os::unix::fs::MetadataExt;
 
-        assert_eq!(super::current_uid(), Some(0), "WP18 must run as root");
+        assert_eq!(
+            super::current_uid(),
+            Some(0),
+            "F-COP6 parallel-UID test must run as Linux root (CI root-mode step)"
+        );
         let (directory, config, connection, claude_job, copilot_job) = copilot_credential_fixture();
         // Do not let tempfile's 0700 parent mask a leaked job HOME/token.
         super::set_mode(directory.path(), 0o711).unwrap();
@@ -1200,6 +1222,26 @@ while select.select([sys.stdin], [], [], 30)[0]:
             let metadata = fs::metadata(token).unwrap();
             assert_eq!((metadata.uid(), metadata.gid()), (uid, uid));
             assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        }
+        for (dir, uid) in [
+            (claude_home.clone(), 39999),
+            (claude_home.join(".claude"), 39999),
+            (copilot_home.clone(), 39998),
+            (copilot_home.join("copilot"), 39998),
+        ] {
+            let metadata = fs::metadata(&dir).unwrap();
+            assert_eq!(
+                (metadata.uid(), metadata.gid()),
+                (uid, uid),
+                "grant directory {} owner",
+                dir.display()
+            );
+            assert_eq!(
+                metadata.permissions().mode() & 0o777,
+                0o700,
+                "grant directory {} mode",
+                dir.display()
+            );
         }
         let mut claude = CredentialReader::spawn(
             &claude_home,

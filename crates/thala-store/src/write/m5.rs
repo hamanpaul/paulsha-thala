@@ -712,21 +712,99 @@ pub fn retract_intervention(
     })
 }
 
-/// §6.6 第 4 點 `intervene confirm-witness`：同一交易寫一列介入（重設基線本身是一列介入），並把每個 witness
-/// 表的 expected_rows／rowid_gap 重設為當下值。
+/// §6.6 第 4 點 `intervene confirm-witness`：同一交易先核對 `detected` 偵測列（來源須為 witness 自動偵測、
+/// 鍵須為 `witness:`／`rowid:`、未被沖銷、鍵內數值與當下不符一致），再寫一列介入（重設基線本身是一列介入），
+/// 並只把偵測鍵所指表的 expected_rows／rowid_gap 重設為當下值；其他表的不符保留給各自的偵測（F-WIT4）。
 pub fn confirm_witness_baseline(
     connection: &rusqlite::Connection,
+    detected: &str,
     record: &InterventionRecord,
 ) -> Result<InterventionRecord, StoreError> {
     immediate(connection, |tx| {
-        let inserted = insert_intervention_tx(tx, record, None)?;
-        // 下方把每表 expected_rows 重設為實際筆數（已含上一行插入），丟棄本交易暫存差額以免 commit 時重複 +1（F-WIT4）。
-        super::discard_pending_witness_deltas(tx);
-        for witness in m5_facts::load_state_witness(tx)? {
-            reset_witness_baseline_tx(tx, witness.table.as_str())?;
+        let Some(found) = m5_facts::load_intervention(tx, detected)? else {
+            return Err(refused("介入列不存在"));
+        };
+        if found.source != InterventionSourceKind::DetectedByWitness {
+            return Err(refused("只能確認 witness 自動寫入的介入列"));
         }
+        let key = found.detection_key.as_deref().unwrap_or_default();
+        let Some(table) = witness_detection_table(key) else {
+            return Err(refused("只能確認 witness:／rowid: 鍵的偵測列"));
+        };
+        let retracted: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM intervention_retractions WHERE intervention_id = ?1)",
+            [detected],
+            |row| row.get(0),
+        )?;
+        if retracted {
+            return Err(refused("偵測列已沖銷"));
+        }
+        ensure_witness_key_current(tx, key, table)?;
+        let inserted = insert_intervention_tx(tx, record, None)?;
+        // 偵測表就是 interventions 時，重設後的實際筆數已含上一行插入，丟棄本交易暫存差額以免 commit 時重複 +1；
+        // 其他表保留本交易對 interventions 基線的正常遞增（F-WIT4）。
+        if table == "interventions" {
+            super::discard_pending_witness_deltas(tx);
+        }
+        reset_witness_baseline_tx(tx, table)?;
         Ok(inserted)
     })
+}
+
+/// 偵測鍵內的數值必須仍等於當下不符（`witness:{table}:{expected}:{actual}`／`rowid:{table}:{observed_gap}`）；
+/// 過時（已被後續變動或重設改變）的偵測不得拿來重設基線。
+fn ensure_witness_key_current(
+    tx: &Transaction<'_>,
+    key: &str,
+    table: &str,
+) -> Result<(), StoreError> {
+    let stale = || refused("偵測列已過時：當下不符數值與偵測鍵不一致");
+    let parts: Vec<&str> = key.split(':').collect();
+    let number = |index: usize| -> Result<i64, StoreError> {
+        parts
+            .get(index)
+            .and_then(|value| value.parse().ok())
+            .ok_or_else(|| StoreError::InvalidData("witness detection_key 格式錯誤".into()))
+    };
+    let baseline: Option<(i64, Option<i64>)> = tx
+        .query_row(
+            "SELECT expected_rows, rowid_gap FROM state_witness WHERE table_name = ?1",
+            [table],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((expected_rows, rowid_gap)) = baseline else {
+        return Err(stale());
+    };
+    if !table
+        .bytes()
+        .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
+    {
+        return Err(StoreError::InvalidData(format!(
+            "state_witness 表名不合法：{table}"
+        )));
+    }
+    let (count, max_rowid): (i64, i64) = tx.query_row(
+        &format!("SELECT count(*), coalesce(max(rowid), 0) FROM main.{table}"),
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if key.starts_with("rowid:") {
+        let observed_gap = max_rowid.saturating_sub(count);
+        if parts.len() != 3
+            || number(2)? != observed_gap
+            || rowid_gap.map_or(true, |g| observed_gap <= g)
+        {
+            return Err(stale());
+        }
+    } else if parts.len() != 4
+        || number(2)? != expected_rows
+        || number(3)? != count
+        || expected_rows == count
+    {
+        return Err(stale());
+    }
+    Ok(())
 }
 
 // ---- worktree 摘要、ops 簽收、探針、外連、限流、包絡、tier、quality ----

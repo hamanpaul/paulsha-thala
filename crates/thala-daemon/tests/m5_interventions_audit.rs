@@ -4889,3 +4889,68 @@ fn m5_aud2_active_claim_restart_still_classified_and_unmapped_never_idle() {
         "映射未列的 build 不是 idle，仍須分類"
     );
 }
+
+/// F-WIT4（審查 #5）：確認只重設偵測鍵所指的表；其他表的竄改仍須留下自己的不符；已沖銷或過時的偵測列被拒。
+#[test]
+fn m5_wit4_confirm_witness_resets_only_detected_table() {
+    let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
+    let config = common::cli::config(&runtime).expect("injected CLI config");
+    seed_claim(&runtime, &config, "claim-wit4-scope");
+    let store = thala_store::connection::open_path(common::cli::state_db(&config)).unwrap();
+    let detected = witness_false_positive(&store);
+    // specs 偵測之後，另一張表的基線被竄改（尚未掃描）。
+    store
+        .execute(
+            "UPDATE state_witness SET expected_rows = expected_rows + 1 WHERE table_name = 'decisions'",
+            [],
+        )
+        .unwrap();
+    let output = common::cli::run(
+        &runtime,
+        &config,
+        &[
+            "intervene",
+            "confirm-witness",
+            "--intervention",
+            &detected.id,
+            "--note",
+            "scoped reset",
+        ],
+    )
+    .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_text(&output));
+    let verdicts = thala_store::facts::witness_check(&store).unwrap();
+    assert!(
+        verdicts
+            .iter()
+            .any(|verdict| format!("{verdict:?}").contains("decisions")),
+        "decisions mismatch must survive: {verdicts:?}"
+    );
+    assert!(
+        !verdicts
+            .iter()
+            .any(|verdict| format!("{verdict:?}").contains("specs")),
+        "specs must be reset: {verdicts:?}"
+    );
+    // 過時：同一偵測列的數值已不等於當下（specs 已重設），再次確認被拒。
+    store
+        .execute(
+            "UPDATE state_witness SET expected_rows = expected_rows + 5 WHERE table_name = 'specs'",
+            [],
+        )
+        .unwrap();
+    let output = common::cli::run(
+        &runtime,
+        &config,
+        &[
+            "intervene",
+            "confirm-witness",
+            "--intervention",
+            &detected.id,
+            "--note",
+            "stale",
+        ],
+    )
+    .unwrap();
+    assert_eq!(output.status.code(), Some(3), "{}", stderr_text(&output));
+}

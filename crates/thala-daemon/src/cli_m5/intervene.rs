@@ -881,7 +881,8 @@ fn handle_confirm_witness(
         recorded_unix: now,
         recorded_seq: Seq(0),
     };
-    let written = confirm_witness_baseline(&receipt, &record).map_err(witness_write_error)?;
+    let written =
+        confirm_witness_baseline(&receipt, &detected.id, &record).map_err(witness_write_error)?;
     Ok(format!(
         "已確認 witness 介入 {}，重設基線並記錄介入 {}",
         args.intervention, written.id

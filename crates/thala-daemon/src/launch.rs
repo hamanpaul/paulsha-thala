@@ -664,6 +664,21 @@ enum LaunchAuthorization {
     UidPoolExhausted(thala_domain::job::UidPoolKind),
 }
 
+/// 以唯讀快照判斷該 job 的 provider 是否仍在 deadline 內。
+fn provider_deadline_pending(
+    connection: &Connection,
+    config: &crate::config::DaemonConfig,
+    job: &Job,
+) -> io::Result<bool> {
+    let Some(provider) = crate::harvest::classified_provider(&job.agent_model, config) else {
+        return Ok(false);
+    };
+    let now = unix_now();
+    let deadlines =
+        crate::harvest::provider_throttle_deadlines(connection, config, now).map_err(store_io)?;
+    Ok(deadlines.get(&provider).is_some_and(|until| now < *until))
+}
+
 /// §9.7：在與 `begin_launch` 同一筆 `BEGIN IMMEDIATE` 內重查 provider deadline。
 /// deadline 未到則回滾，不寫 `launch_pending`、不 spawn。
 fn authorize_launch(
@@ -744,6 +759,11 @@ fn launch_one_inner(
     process_tree: &dyn ProcessTreePort,
     runtime_record_timeout: Duration,
 ) -> io::Result<()> {
+    // 唯讀預檢：provider deadline 未到就不建任何 per-job 目錄或 worktree，
+    // 避免每個 tick 重做準備再搬進 isolation_root。交易內重查（authorize_launch）仍是競態防線。
+    if provider_deadline_pending(connection, config, job)? {
+        return Ok(());
+    }
     let resolved_stage = thala_domain::next_step::stage_for_ready_job(initial_facts, &job.stage)
         .ok_or_else(|| invalid_data("Ready job has no matching stage"))?;
     let stage = &resolved_stage;
@@ -3906,6 +3926,15 @@ mod pi_provider_launch_tests {
                 assert_eq!(spawns, 0, "{label}");
                 assert_still_ready(&connection, &ready.job.r#ref, label);
                 assert!(wrappers_absent(&ready));
+                for _ in 0..5 {
+                    let (result, spawns) = launch(&ready, &connection);
+                    result.unwrap_or_else(|error| panic!("{label} repeat: {error}"));
+                    assert_eq!(spawns, 0, "{label} repeat");
+                }
+                let isolated = std::fs::read_dir(&ready.config.paths.isolation_root)
+                    .map(|entries| entries.count())
+                    .unwrap_or(0);
+                assert_eq!(isolated, 0, "{label}: isolation_root 不得增長");
                 if reopen {
                     drop(connection);
                     connection = thala_store::connection::open_path(&root.path().join("state.db"))

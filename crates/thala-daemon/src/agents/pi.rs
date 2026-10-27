@@ -662,6 +662,52 @@ mod tests {
             .contains(&FailureMarker::AuthRequired));
     }
 
+    /// pi-ai 1.3.0 的 `formatProviderError` 對 Vertex 429 輸出 `<status>: <body>` 或 SDK 訊息本文；
+    /// 真字串留 WP18 RC 驗證（PLAUSIBLE）。三種形狀都必須分類成 RateLimited。
+    #[test]
+    fn f_thr1_pi_vertex_429_error_message_maps_to_rate_limited() {
+        let cases = [
+            r#"429: {"error":{"code":429,"message":"Resource exhausted. Please try again later.","status":"RESOURCE_EXHAUSTED"}}"#,
+            r#"got status: RESOURCE_EXHAUSTED. {"error":{"message":"Quota exceeded for aiplatform.googleapis.com"}}"#,
+            "Quota exceeded for quota metric 'Generate content requests per minute'",
+        ];
+        for text in cases {
+            let directory = tempfile::tempdir().unwrap();
+            let runtime = directory.path().join("runtime");
+            std::fs::create_dir_all(&runtime).unwrap();
+            std::fs::write(
+                runtime.join("launch.json"),
+                br#"{"agent_model":{"harness":"pi","model":"gemini-4-argon"}}"#,
+            )
+            .unwrap();
+            std::fs::write(directory.path().join("stderr"), b"").unwrap();
+            std::fs::write(directory.path().join("payload.json"), b"{}").unwrap();
+            let mut failed = assistant_end(Some("gemini-4-argon"), usage(0, 0, 0, 0));
+            failed["message"]["stopReason"] = "error".into();
+            failed["message"]["errorMessage"] = text.into();
+            std::fs::write(runtime.join("stdout"), jsonl(&[failed])).unwrap();
+            let table = crate::agents::load_harness_command_table(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/harness/pi.json"
+            ))
+            .unwrap();
+            let collected = collect(
+                table.identity_pointer.as_deref(),
+                &table.markers,
+                &table.model_aliases,
+                runtime.join("stdout").to_str().unwrap(),
+                directory.path().join("stderr").to_str().unwrap(),
+                directory.path().join("payload.json").to_str().unwrap(),
+            );
+            assert!(
+                collected
+                    .failure_markers
+                    .contains(&FailureMarker::RateLimited),
+                "未分類為 RateLimited：{text}"
+            );
+        }
+    }
+
     #[test]
     fn c5_pi_usage_sums_every_api_call_and_keeps_cache_tokens_separate() {
         let mut nested = serde_json::json!({

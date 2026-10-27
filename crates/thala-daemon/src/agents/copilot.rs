@@ -246,9 +246,10 @@ pub(super) fn collect(
             .insert(FailureMarker::OutputUnparseable);
         return collected;
     };
-    if selected_model(stdout_path)
-        .is_some_and(|selected| !c5_model_matches(&selected, &observed, model_aliases))
-    {
+    // C5 fail-closed：所選模型讀不到（launch.json 缺、超過上限、JSON 壞）即判違約，不得放行。
+    if selected_model(stdout_path).map_or(true, |selected| {
+        !c5_model_matches(&selected, &observed, model_aliases)
+    }) {
         collected
             .failure_markers
             .insert(FailureMarker::OptionIgnored);
@@ -1179,5 +1180,102 @@ mod tests {
         assert!(missing_facts
             .failure_markers
             .contains(&FailureMarker::OutputUnparseable));
+    }
+
+    #[test]
+    fn c5_unreadable_launch_record_fails_closed() {
+        // 審查 #4：所選模型讀不到（launch.json 缺、JSON 壞、超過 1 MiB）時必須 fail-closed，
+        // 不得因為比對無從進行就接受回報的模型（與 pi.rs 的 map_or(true, …) 一致）。
+        let temp = tempfile::tempdir().unwrap();
+        let stdout_path = temp.path().join("stdout.log");
+        let stderr_path = temp.path().join("stderr.log");
+        let payload_path = temp.path().join("payload.json");
+        let launch_path = temp.path().join("launch.json");
+        let start_event = serde_json::json!({
+            "type": "session.start",
+            "data": {
+                "version": "1.0.59",
+                "selectedModel": "mai-code-1.1-flash",
+                "model": "mai-code-1.1-flash"
+            }
+        });
+        let msg_event = serde_json::json!({
+            "type": "assistant.message",
+            "data": {"content": "done", "model": "mai-code-1.1-flash"}
+        });
+        fs::write(
+            &stdout_path,
+            format!(
+                "{}\n{}\n",
+                serde_json::to_string(&start_event).unwrap(),
+                serde_json::to_string(&msg_event).unwrap()
+            ),
+        )
+        .unwrap();
+        fs::write(&stderr_path, "").unwrap();
+
+        let mut table = shipped_table();
+        table.identity_pointer = Some(COPILOT_IDENTITY_POINTER.into());
+        let adapter = adapter_for(HarnessKind::Copilot, false, &table).unwrap();
+        let collect = || {
+            adapter.collect(
+                stdout_path.to_str().unwrap(),
+                stderr_path.to_str().unwrap(),
+                payload_path.to_str().unwrap(),
+            )
+        };
+        let expected_model = Some(AgentModel {
+            harness: "copilot".into(),
+            model: "mai-code-1.1-flash".into(),
+        });
+
+        // 反例 1：launch.json 缺 → OptionIgnored（回報模型仍被觀測到，但不得判為符合）
+        let missing = collect();
+        assert_eq!(missing.observed_agent_model, expected_model);
+        assert!(
+            missing
+                .failure_markers
+                .contains(&FailureMarker::OptionIgnored),
+            "missing launch.json must fail closed"
+        );
+
+        // 反例 2：launch.json JSON 壞 → OptionIgnored
+        fs::write(&launch_path, "{not json").unwrap();
+        let broken = collect();
+        assert!(
+            broken
+                .failure_markers
+                .contains(&FailureMarker::OptionIgnored),
+            "unparseable launch.json must fail closed"
+        );
+
+        // 反例 3：launch.json 超過 1 MiB → OptionIgnored
+        let oversized = serde_json::json!({
+            "agent_model": {"harness": "copilot", "model": "mai-code-1.1-flash"},
+            "pad": "x".repeat(1024 * 1024)
+        });
+        fs::write(&launch_path, oversized.to_string()).unwrap();
+        let too_big = collect();
+        assert!(
+            too_big
+                .failure_markers
+                .contains(&FailureMarker::OptionIgnored),
+            "oversized launch.json must fail closed"
+        );
+
+        // 正向對照：launch.json 可讀且模型相符 → 不得加 OptionIgnored
+        fs::write(
+            &launch_path,
+            serde_json::json!({
+                "agent_model": {"harness": "copilot", "model": "mai-code-1.1-flash"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let matched = collect();
+        assert_eq!(matched.observed_agent_model, expected_model);
+        assert!(!matched
+            .failure_markers
+            .contains(&FailureMarker::OptionIgnored));
     }
 }

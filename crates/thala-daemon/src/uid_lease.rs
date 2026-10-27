@@ -158,6 +158,7 @@ fn recover_one(
     }
     if tree_exit && pids.is_empty() && lease.processes_cleared_seq.is_none() {
         record_agent_exited_at_tree_exit(connection, config, job);
+        record_agent_exited_digest_at_tree_exit(connection, config, job);
         thala_store::write::mark_uid_processes_cleared(connection, job)
             .map_err(io::Error::other)?;
     }
@@ -213,6 +214,56 @@ fn record_agent_exited_at_tree_exit(
     _config: &DaemonConfig,
     _job: &JobRef,
 ) {
+}
+
+/// M5 WP8 第四次審查 #2a：程序樹結束點（root daemon，清除標記之前）以 root 視角計算 `AgentExited`
+/// worktree 摘要。非 root 的 Core 讀不到 0700 job HOME 與 0600 worktree 檔，所以摘要改在此寫入 store，
+/// harvest 只讀結果。冪等（`record_checkpoint` 已有列即保留）；失敗只記 stderr、不寫列，
+/// 缺列由 `BeforeHarvest` 判 `WorktreeChanged`（fail-closed）。
+fn record_agent_exited_digest_at_tree_exit(
+    connection: &Connection,
+    config: &DaemonConfig,
+    job: &JobRef,
+) {
+    if let Err(error) = try_record_agent_exited_digest(connection, config, job) {
+        eprintln!(
+            "[thala] tree-exit AgentExited worktree digest failed for {}@{}: {error}",
+            job.job, job.attempt
+        );
+    }
+}
+
+fn try_record_agent_exited_digest(
+    connection: &Connection,
+    config: &DaemonConfig,
+    job: &JobRef,
+) -> io::Result<()> {
+    let path: Option<String> = connection
+        .query_row(
+            "SELECT path FROM worktrees WHERE job_id=?1 AND attempt=?2 AND deleted_seq IS NULL",
+            params![job.job.as_ref(), job.attempt],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(io::Error::other)?;
+    let Some(path) = path else { return Ok(()) };
+    if let Some(detail) =
+        crate::launch::unsafe_worktree_path_detail(&config.paths.worktree_root, &path)
+    {
+        return Err(io::Error::other(detail));
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    crate::worktree_digest::record_checkpoint(
+        connection,
+        job,
+        thala_domain::intervention::JobCheckpointKind::AgentExited,
+        Path::new(&path),
+        Path::new(&config.paths.state_dir),
+        now,
+    )
 }
 
 fn lease_identity_safe(config: &DaemonConfig, uid: u32, gid: u32) -> bool {
@@ -1106,6 +1157,48 @@ mod tests {
                 .len(),
             1
         );
+        test_set_live_pids(None);
+    }
+
+    /// #2a：root 視角在程序樹結束點寫入 `AgentExited` 摘要，0600 檔可被讀到，重跑不重寫。
+    /// 真正的「Core 非 root 讀不到」需 root／多 UID 環境，留 WP18 實跑。
+    #[cfg(unix)]
+    #[test]
+    fn s11_6_tree_exit_records_agent_exited_digest_once_including_0600_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let config = config_at(directory.path());
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let job = seed(&connection, 0);
+        record_exit(&connection);
+        let worktree = Path::new(&config.paths.worktree_root).join("claim-1/job-1/1");
+        fs::create_dir_all(worktree.join(".git")).unwrap();
+        fs::write(worktree.join(".git/HEAD"), format!("{}\n", "a".repeat(40))).unwrap();
+        let secret = worktree.join("secret.txt");
+        fs::write(&secret, b"v1").unwrap();
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+        connection
+            .execute(
+                "INSERT INTO worktrees(worktree_id,job_id,attempt,claim_id,path,created_seq)
+                 VALUES('job-1@1','job-1',1,'claim-1',?1,5)",
+                [worktree.to_str().unwrap()],
+            )
+            .unwrap();
+        test_set_live_pids(Some(vec![]));
+        tick(&connection, &config).unwrap();
+        let rows = thala_store::facts::load_worktree_digests(&connection, Some(&job)).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].checkpoint,
+            thala_domain::intervention::JobCheckpointKind::AgentExited
+        );
+        let first = rows[0].tree_digest.clone();
+        // 內容改變後再跑一次：既有列保留（首次觀測為準）。
+        fs::write(&secret, b"v2").unwrap();
+        try_record_agent_exited_digest(&connection, &config, &job).unwrap();
+        let rows = thala_store::facts::load_worktree_digests(&connection, Some(&job)).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].tree_digest, first);
         test_set_live_pids(None);
     }
 

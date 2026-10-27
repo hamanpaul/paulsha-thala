@@ -2600,6 +2600,58 @@ fn m5_egr2_allowlist_resolved_at_launch_and_recorded() {
     assert!(path.with_file_name("job-1-1.json").exists());
 }
 
+// 審查 #3a：每個 launch 的 job 都有白名單解析紀錄——copilot 與 gate（Local）job 也不例外；
+// 未知 harness 回 Err（launch 端 fail-closed 拒絕）。
+#[test]
+fn m5_egr2_launch_records_allowlist_for_copilot_and_gate_jobs() {
+    use std::collections::BTreeMap;
+    use thala_daemon::launch::record_launch_allowlist_for_test as record;
+    use thala_domain::agent::HarnessKind;
+    use thala_domain::authorization::AgentModel;
+
+    let runtime = TestRuntime::new().unwrap();
+    let mut config = daemon_config(&runtime).unwrap();
+    config.egress_allowlist =
+        BTreeMap::from([(HarnessKind::Copilot, vec!["localhost".to_owned()])]);
+    let dir = Path::new(&config.paths.state_dir).join("m5/egress-resolved");
+
+    let copilot = AgentModel {
+        harness: "copilot".into(),
+        model: "m".into(),
+    };
+    record(&config, &egr_job(), &copilot).expect("copilot job 須有紀錄");
+    let text = fs::read_to_string(dir.join("job-1-1.json")).expect("copilot 紀錄存在");
+    let value: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(value["harness"], json!("copilot"));
+    assert!(!value["ips"].as_array().unwrap().is_empty(), "{text}");
+
+    let gate_job = thala_domain::job::JobRef {
+        job: thala_domain::ids::JobId::from("gate-1"),
+        attempt: 2,
+    };
+    record(&config, &gate_job, &AgentModel::local_gate()).expect("gate job 須有紀錄");
+    let value: Value = serde_json::from_str(
+        &fs::read_to_string(dir.join("gate-1-2.json")).expect("gate 紀錄存在"),
+    )
+    .unwrap();
+    assert_eq!(value["hosts"], json!([]));
+    assert_eq!(value["ips"], json!([]));
+
+    let unknown = AgentModel {
+        harness: "mystery".into(),
+        model: "m".into(),
+    };
+    let other = thala_domain::job::JobRef {
+        job: thala_domain::ids::JobId::from("other"),
+        attempt: 1,
+    };
+    assert!(
+        record(&config, &other, &unknown).is_err(),
+        "未知 harness 須 fail-closed"
+    );
+    assert!(!dir.join("other-1.json").exists());
+}
+
 // F-EGR4 `m5_egr4_attribution_by_leased_uid_not_cross_job`（單元層）：兩 job 同時各自連線 → 樣本依租約 uid
 // 各自歸因；host 事件若能以樣本區分就只記到對應 job（不串號）；無樣本可區分者記到所有 active job（寧誤報）。
 #[test]

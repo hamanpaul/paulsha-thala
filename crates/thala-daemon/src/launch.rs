@@ -1245,16 +1245,22 @@ fn launch_one_inner(
     write_private_json(&launch_path, &launch, runtime_owner)?;
     crate::crash_point::crash_point(crate::crash_point::CrashPoint::LaunchAfterLaunchJson);
 
-    // §9.3 第 2 點（WP8-8）：launch 時解析外連白名單並記錄 IP 集合；紀錄失敗只記 stderr，判定端 fail-closed。
-    if let Some(harness) = parse_harness(&job.agent_model.harness) {
-        if let Err(error) =
-            crate::trial_sampler::resolve_and_record_allowlist(config, harness, &job.r#ref)
-        {
-            eprintln!(
-                "[thala] egress allowlist record failed for {}@{}: {error}",
-                job.r#ref.job, job.r#ref.attempt
-            );
-        }
+    // §9.3 第 2 點（WP8-8）：每個 launch 的 job 都寫白名單解析紀錄（gate／Local job 寫空白名單）。
+    // 紀錄寫入失敗 fail-closed：走既有 launch 拒絕路徑，不 spawn。
+    let allowlist_record = record_launch_allowlist(config, &job.r#ref, &job.agent_model);
+    if let Err(error) = allowlist_record {
+        eprintln!(
+            "[thala] egress allowlist record failed for {}@{}: {error}",
+            job.r#ref.job, job.r#ref.attempt
+        );
+        isolate_unlaunched(
+            connection,
+            config,
+            job,
+            &[&runtime_dir, &job_home, &skill_mount],
+        )?;
+        thala_store::write::clear_launch_pending(connection, &job.r#ref).map_err(store_io)?;
+        return Ok(());
     }
 
     // §13.4「探針前置」掛點（WP8）：wrapper 啟動前、設定檔寫入之後，以租約 UID 跑 BeforeAgent
@@ -2127,12 +2133,44 @@ fn resolve_configured_program(
     ))
 }
 
+/// 依 job 的 agent model 寫白名單解析紀錄：有 harness 者解析其白名單，gate／Local job 寫空白名單，
+/// 其餘無法辨識的 harness 回 `Err`（呼叫端 fail-closed 拒絕 launch）。
+fn record_launch_allowlist(
+    config: &crate::config::DaemonConfig,
+    job: &thala_domain::job::JobRef,
+    agent_model: &thala_domain::authorization::AgentModel,
+) -> io::Result<()> {
+    match parse_harness(&agent_model.harness) {
+        Some(harness) => {
+            crate::trial_sampler::resolve_and_record_allowlist(config, harness, job).map(|_| ())
+        }
+        None if *agent_model == thala_domain::authorization::AgentModel::local_gate() => {
+            crate::trial_sampler::record_empty_allowlist(config, job)
+        }
+        None => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "unknown harness for egress allowlist record",
+        )),
+    }
+}
+
+/// 測試用接線（WP8 審查 #3a）：與 launch 同一個白名單紀錄函式。
+#[cfg(any(test, feature = "test-support"))]
+pub fn record_launch_allowlist_for_test(
+    config: &crate::config::DaemonConfig,
+    job: &thala_domain::job::JobRef,
+    agent_model: &thala_domain::authorization::AgentModel,
+) -> io::Result<()> {
+    record_launch_allowlist(config, job, agent_model)
+}
+
 fn parse_harness(harness: &str) -> Option<HarnessKind> {
     match harness {
         "codex" => Some(HarnessKind::Codex),
         "claude" => Some(HarnessKind::Claude),
         "agy" => Some(HarnessKind::Agy),
         "pi" => Some(HarnessKind::Pi),
+        "copilot" => Some(HarnessKind::Copilot),
         _ => None,
     }
 }

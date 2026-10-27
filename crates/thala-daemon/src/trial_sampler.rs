@@ -241,7 +241,7 @@ pub fn resolve_and_record_allowlist(
     let record = EgressResolvedRecord {
         job: job_text.clone(),
         attempt: job.attempt,
-        harness,
+        harness: Some(harness),
         hosts: &hosts,
         ips: &ips,
         unresolved,
@@ -256,6 +256,31 @@ pub fn resolve_and_record_allowlist(
     crate::envelope_io::write_json_atomic(&path, &record)?;
     set_mode_0644(&path)?;
     Ok(ips)
+}
+
+/// gate／Local job 沒有 harness：寫空白名單的解析紀錄（`harness` 為 null、hosts／ips 皆空），
+/// 讓每個 launch 的 job 都有紀錄。寫入失敗回傳 `Err`，由 launch 走拒絕路徑。
+pub fn record_empty_allowlist(config: &DaemonConfig, job: &JobRef) -> io::Result<()> {
+    let job_text = job.job.to_string();
+    let hosts: Vec<String> = Vec::new();
+    let ips = BTreeSet::new();
+    let record = EgressResolvedRecord {
+        job: job_text.clone(),
+        attempt: job.attempt,
+        harness: None,
+        hosts: &hosts,
+        ips: &ips,
+        unresolved: Vec::new(),
+    };
+    let dir = Path::new(&config.paths.state_dir).join(EGRESS_RESOLVED_DIR);
+    fs::create_dir_all(&dir)?;
+    let path = dir.join(format!(
+        "{}-{}.json",
+        safe_component(&job_text)?,
+        job.attempt
+    ));
+    crate::envelope_io::write_json_atomic(&path, &record)?;
+    set_mode_0644(&path)
 }
 
 /// 讀取 host 端 egress 紀錄目錄（容器內唯讀掛載，`$THALA_HOST_ROOT/audit/egress`）下所有 `*.jsonl`，
@@ -410,7 +435,7 @@ pub(crate) fn classify_judgment_rows(
 struct EgressResolvedRecord<'a> {
     job: String,
     attempt: u32,
-    harness: HarnessKind,
+    harness: Option<HarnessKind>,
     hosts: &'a [String],
     ips: &'a BTreeSet<String>,
     unresolved: Vec<String>,

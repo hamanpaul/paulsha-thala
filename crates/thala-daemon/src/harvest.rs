@@ -439,8 +439,8 @@ fn harvest_job(
             )
         })
         .flatten();
-    // §13.4 agent 結束後檢查點（WP8）：程序樹結束、harvest 交易開始前，以同一租約 UID 跑
-    // AgentExited 探針寫列，並與 BeforeAgent 列比對判定。非 Clean 標記失敗、清除成果，
+    // §13.4 agent 結束後檢查點（WP8）：程序樹結束、harvest 交易開始前，只讀 store 的
+    // BeforeAgent／AgentExited 兩列判定（列由 root daemon 寫入；Core 不執行探針）。非 Clean 標記失敗、清除成果，
     // 衍生 IsolationLeak doctor，使 claim 進 blocked（§9.1 第 6 點、F-ISO5）。
     #[cfg(unix)]
     if config.deployment == crate::config::DeploymentKind::Container {
@@ -4967,9 +4967,9 @@ mod m5_worktree_harvest {
 
 /// M5 WP8-3c：harvest 端 `AgentExited` 探針與隔離判定（規格 §9.1 第 2 點、§13.4「agent 結束後檢查點」）。
 ///
-/// daemon 在「程序樹結束、harvest 交易開始前」（`harvest_job` 的 `harvest_job_result_with_capability…`
-/// 寫入之前）以同一租約 UID 再跑一次探針（`checkpoint=agent_exited`）、寫入 `isolation_probes`，並呼叫
-/// [`crate::isolation_run::job_isolation_verdict`] 與 `BeforeAgent` 列比對：不一致 → `Diverged`、兩側都
+/// Core 在 harvest 交易開始前只讀 store 的 `BeforeAgent`／`AgentExited` 兩列（由 root daemon 寫入；
+/// Core 非 root，讀不到 0700 job HOME，故不執行探針），呼叫
+/// [`crate::isolation_run::job_isolation_verdict`] 比對：缺列 → `Missing`、不一致 → `Diverged`、兩側都
 /// 洩漏 → `Leak`、一致 → `Clean`。非 Clean 標記失敗、清除成果、衍生 IsolationLeak doctor，使 claim 進 blocked（§9.1 第 6 點、F-ISO5）。
 ///
 /// 探針接沿用 `isolation_run`（unix-only 的 fork＋setuid＋pipe 模型），故整個子模組為 `#[cfg(unix)]`。
@@ -4982,29 +4982,27 @@ pub(crate) mod m5_probe_harvest {
 
     use rusqlite::{params, OptionalExtension};
 
+    #[cfg(any(test, feature = "test-support"))]
     use thala_domain::intervention::JobCheckpointKind;
     use thala_domain::job::JobRef;
-    use thala_domain::trial::{IsolationProbeRecord, IsolationVerdict};
+    #[cfg(any(test, feature = "test-support"))]
+    use thala_domain::trial::IsolationProbeRecord;
+    use thala_domain::trial::IsolationVerdict;
 
     use crate::config::DaemonConfig;
+    #[cfg(any(test, feature = "test-support"))]
     use crate::isolation_run::{self, record_probe, ProbeError, ProbeSpec};
 
     /// §13.4 agent 結束後檢查點（WP8）：harvest 交易開始前調用。
     ///
-    /// 以同一租約 UID 跑 `AgentExited` 探針寫列（探針失敗或無租約都不寫列），再呼叫
-    /// [`crate::isolation_run::job_isolation_verdict`] 判定；非 Clean 時記錄 verdict
+    /// 只讀 store 的 `BeforeAgent`／`AgentExited` 兩列（由 root daemon 寫入；Core 非 root，不執行探針、
+    /// 不遍歷 job HOME，缺列→`Missing`），呼叫 [`crate::isolation_run::job_isolation_verdict`] 判定；非 Clean 時記錄 verdict
     /// 並產生 `IsolationLeak` doctor 寫入 `daemon-doctor.json`（§9.1 第 6 點、F-ISO5）。
     pub(crate) fn run_agent_exited_isolation(
         connection: &rusqlite::Connection,
         config: &DaemonConfig,
         job: &JobRef,
     ) -> IsolationVerdict {
-        if let Err(error) = record_agent_exited_probe(connection, config, job) {
-            eprintln!(
-                "[thala] agent-exited isolation probe failed for {}@{}: {error}",
-                job.job, job.attempt
-            );
-        }
         let verdict = crate::isolation_run::job_isolation_verdict(connection, job);
         if !matches!(verdict, IsolationVerdict::Clean) {
             eprintln!(
@@ -5062,35 +5060,9 @@ pub(crate) mod m5_probe_harvest {
         }
     }
 
-    /// 以同一租約 UID 跑 `AgentExited` 探針並寫入 `isolation_probes` 一列（已有列時不重寫、失敗不寫列）。
-    fn record_agent_exited_probe(
-        connection: &rusqlite::Connection,
-        config: &DaemonConfig,
-        job: &JobRef,
-    ) -> Result<Option<IsolationProbeRecord>, ProbeError> {
-        if has_agent_exited_probe(connection, job)? {
-            return Ok(None);
-        }
-        let spec = agent_exited_spec(connection, config, job)?;
-        record_probe(connection, job, JobCheckpointKind::AgentExited, &spec).map(Some)
-    }
-
-    fn has_agent_exited_probe(
-        connection: &rusqlite::Connection,
-        job: &JobRef,
-    ) -> Result<bool, ProbeError> {
-        let exists: bool = connection
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM isolation_probes WHERE job_id = ?1 AND attempt = ?2 AND checkpoint = 'agent_exited')",
-                params![job.job.as_ref(), job.attempt],
-                |row| row.get(0),
-            )
-            .map_err(|error| ProbeError::Store(thala_store::connection::StoreError::from(error)))?;
-        Ok(exists)
-    }
-
     /// 組建 `AgentExited` 探針的 [`ProbeSpec`]（共用可信 manifest，並以 BeforeAgent 列歸因新成果）。
     /// 無有效租約 UID（非容器模式）是輸入錯誤：返回 `Input`，harvest 不對它跑探針、不留下 Missing 噪音。
+    #[cfg(any(test, feature = "test-support"))]
     fn agent_exited_spec(
         connection: &rusqlite::Connection,
         config: &DaemonConfig,
@@ -5250,6 +5222,33 @@ pub(crate) mod m5_probe_harvest {
                 "deployment": "container"
             }))
             .expect("config")
+        }
+
+        /// Core 只讀 store：沒有 root daemon 寫的 AgentExited 列時判 Missing，且不自行執行探針補列。
+        #[test]
+        fn m5_iso10_core_harvest_reads_rows_only_missing_without_agent_exited() {
+            let root = tempfile::tempdir().expect("tempdir");
+            let config = peer_config(root.path());
+            let connection = seeded_connection();
+            probe_row(
+                &connection,
+                &job_of("job-1"),
+                JobCheckpointKind::BeforeAgent,
+                2,
+            );
+            let verdict = super::run_agent_exited_isolation(&connection, &config, &job_of("job-1"));
+            assert!(
+                matches!(verdict, IsolationVerdict::Missing { .. }),
+                "{verdict:?}"
+            );
+            let rows: i64 = connection
+                .query_row(
+                    "SELECT COUNT(*) FROM isolation_probes WHERE checkpoint = 'agent_exited'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("count");
+            assert_eq!(rows, 0);
         }
 
         /// F-ISO10（daemon 層，WP8-3c 的 harvest 前置接線）：agent 結束後經 harvest 接線 `run_agent_exited_probe_for_test`

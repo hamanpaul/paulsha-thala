@@ -230,6 +230,8 @@ pub fn harness_table_free_commands_valid(table: &HarnessCommandTable) -> bool {
         || (table.harness == HarnessKind::Copilot
             && table.dispatch_enabled
             && table.identity_pointer.is_none())
+        || (table.harness == HarnessKind::Copilot
+            && !copilot_prompt_placement_valid(&table.launch_argv))
         || table.launch_argv.iter().any(|part| {
             let mut rest = part.as_str();
             while let Some(open) = rest.find('{') {
@@ -273,6 +275,19 @@ pub fn harness_table_free_commands_valid(table: &HarnessCommandTable) -> bool {
         }
     }
     true
+}
+
+/// I-CP2: Copilot may carry `{prompt}` only as the single standalone token right after `-p`.
+fn copilot_prompt_placement_valid(launch_argv: &[String]) -> bool {
+    let occurrences = launch_argv
+        .iter()
+        .map(|part| part.matches("{prompt}").count())
+        .sum::<usize>();
+    occurrences == 0
+        || (occurrences == 1
+            && launch_argv
+                .windows(2)
+                .any(|pair| pair[0] == "-p" && pair[1] == "{prompt}"))
 }
 
 fn known_free_command_argv(

@@ -580,6 +580,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn s11_12_copilot_prompt_exactly_once_standalone_after_dash_p() {
+        let table = shipped_table();
+        for argv in [
+            vec!["-p", "{prompt}", "--model", "{model}"],
+            vec!["--model", "{model}", "-p", "{prompt}"],
+        ] {
+            let mut valid = table.clone();
+            valid.launch_argv = argv.into_iter().map(str::to_owned).collect();
+            assert!(harness_table_free_commands_valid(&valid));
+        }
+        for argv in [
+            vec!["--model", "{model}", "--foo={prompt}"],
+            vec!["-p", "{prompt}", "--model", "{model}", "{prompt}"],
+            vec!["-p", "{prompt}", "{prompt}", "--model", "{model}"],
+            vec!["--model", "{model}", "{prompt}"],
+            vec!["-p", "x{prompt}", "--model", "{model}"],
+            vec!["{prompt}", "-p", "--model", "{model}"],
+        ] {
+            for dispatch_enabled in [false, true] {
+                let mut invalid = table.clone();
+                invalid.launch_argv = argv.iter().map(|part| (*part).to_owned()).collect();
+                invalid.dispatch_enabled = dispatch_enabled;
+                invalid.identity_pointer = Some("/model".into());
+                assert!(!harness_table_free_commands_valid(&invalid), "{argv:?}");
+            }
+        }
+    }
+
     #[cfg(unix)]
     fn dummy_copilot_launch(argv: Vec<String>, job_home: &Path) -> LaunchRecord {
         let job = JobRef {

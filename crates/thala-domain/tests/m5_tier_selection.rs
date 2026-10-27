@@ -1,7 +1,9 @@
-//! WP12 domain：reviewer tier 過濾接進選模（F-TIER1、F-TIER3、F-TIER8）。
+//! WP12 domain：reviewer tier 過濾接進選模（F-TIER1、F-TIER3、F-TIER4、F-TIER8、F-TIER10）。
 //!
 //! tier 表為 m5-owner-63：Tier1＝claude haiku 與 copilot mai-code；Tier2＝pi argon；
 //! Tier3＝claude sonnet（只當 reviewer）。codex 不在表內。
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use thala_domain::authorization::{AgentModel, ApiFallback, IndependenceRequirement};
 use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
@@ -10,12 +12,18 @@ use thala_domain::capability::{
     ReviewerTierRuleKind, ReviewerTierVerdict, TierSelectionTrace,
 };
 use thala_domain::facts::ClaimFacts;
-use thala_domain::ids::{AcceptanceCriterionId, BudgetId, StageId};
+use thala_domain::ids::{AcceptanceCriterionId, BudgetId, JobId, ReservationId, Seq, StageId};
+use thala_domain::job::{
+    FailureClass, InputManifest, Job, JobOutcome, JobRef, JobResult, JobResultBinding, JobState,
+    RuntimeEnvelope, Shell,
+};
 use thala_domain::measurement::ProviderClassKind;
-use thala_domain::next_step::{derive_next_step, BlockedReason, Derivation, NextAction, NextStep};
+use thala_domain::next_step::{
+    derive_next_step, BlockedReason, Derivation, NextAction, NextStep, ProduceReason,
+};
 use thala_domain::persona::Persona;
 use thala_domain::ports::DeterministicFallback;
-use thala_domain::resource::SubscriptionAvailability;
+use thala_domain::resource::{AvailabilityDecision, SubscriptionAvailability};
 use thala_domain::trial::ProviderKind;
 use thala_testkit::builders::{facts_git_for_test, ClaimFactsBuilder};
 
@@ -183,10 +191,14 @@ fn review_facts(
 }
 
 fn derive(facts: &ClaimFacts) -> NextStep {
-    match derive_next_step(facts, &facts_git_for_test(facts), &DeterministicFallback) {
+    match derive_full(facts) {
         Derivation::Continue(step) => step,
         Derivation::Close(closure) => panic!("review fixture closed: {closure:?}"),
     }
+}
+
+fn derive_full(facts: &ClaimFacts) -> Derivation {
+    derive_next_step(facts, &facts_git_for_test(facts), &DeterministicFallback)
 }
 
 fn review_models(step: &NextStep) -> Vec<AgentModel> {
@@ -549,4 +561,388 @@ fn m5_tier_trace_absent_when_rule_disabled() {
             "Disabled 的 trace_json 不得含 tier 鍵：{json}"
         );
     }
+}
+
+/// Disabled 時，沒有 tier 表與載入 m5-owner-63 表的整份推導必須相同。
+fn assert_disabled_matches_unloaded_table(label: &str, mut facts: ClaimFacts) -> NextStep {
+    facts.resources.reviewer_tier_rule = ReviewerTierRuleKind::Disabled;
+    facts.resources.capability_tiers = None;
+    let unloaded = derive_full(&facts);
+    facts.resources.capability_tiers = Some(owner_63_tiers());
+    let loaded = derive_full(&facts);
+    let Derivation::Continue(step) = &unloaded else {
+        panic!("{label}: M4 基準應繼續推導，得到 {unloaded:?}");
+    };
+    assert!(
+        step.selection_traces
+            .values()
+            .all(|trace| trace.tier.is_none()),
+        "{label}: Disabled 的 tier 應為 None，traces: {:?}",
+        step.selection_traces
+    );
+    assert_eq!(
+        unloaded, loaded,
+        "{label}: 載入 tier 表不得改變 Disabled 選模"
+    );
+    step.clone()
+}
+
+fn stage_trace<'a>(step: &'a NextStep, stage: &str) -> &'a thala_domain::resource::FallbackTrace {
+    step.selection_traces
+        .get(&StageId::from(stage))
+        .unwrap_or_else(|| {
+            panic!(
+                "{stage} 選模 trace 必須存在，traces: {:?}",
+                step.selection_traces
+            )
+        })
+}
+
+fn with_subscriptions(facts: &mut ClaimFacts, models: &[AgentModel], exhausted: &[AgentModel]) {
+    facts.resources.subscriptions = models
+        .iter()
+        .cloned()
+        .map(|agent_model| {
+            let exhausted = exhausted.contains(&agent_model);
+            subscription(agent_model, exhausted)
+        })
+        .collect();
+}
+
+fn record_semantic_review_failure(facts: &mut ClaimFacts, agent_model: AgentModel) {
+    let stage = facts
+        .plan
+        .as_ref()
+        .and_then(|plan| {
+            plan.stages
+                .iter()
+                .find(|stage| stage.id == StageId::from("review"))
+        })
+        .expect("fixture 有 review stage")
+        .clone();
+    let input = InputManifest {
+        skill_list_digest: facts.plan.as_ref().expect("plan").skill_list_digest,
+        required_skill_digests: BTreeSet::new(),
+        seed_inputs: BTreeMap::new(),
+        candidate_input: Some(
+            facts
+                .candidates
+                .first()
+                .expect("semantic repair 需要受審 candidate")
+                .id
+                .clone(),
+        ),
+        ship_candidate_input: None,
+        memory_bundle: None,
+        expected_build: None,
+    };
+    let envelope = RuntimeEnvelope {
+        runtime_instance_id: facts.current_runtime_instance_id.clone(),
+        pid: 100,
+        process_start_time: 10,
+        process_group_id: 100,
+        nonce: "semantic-failed".into(),
+    };
+    let job_ref = JobRef {
+        job: JobId::from("review-semantic-failed"),
+        attempt: 1,
+    };
+    facts.jobs.push(Job {
+        r#ref: job_ref.clone(),
+        claim: facts.claim.id.clone(),
+        stage: stage.id.clone(),
+        persona: stage.persona,
+        agent_model: agent_model.clone(),
+        shell: Shell::Bash,
+        stage_contract_digest: stage.contract_digest(),
+        input: input.clone(),
+        reservation: ReservationId::from("review-semantic-failed-reservation"),
+        generation: 1,
+        state: JobState::Terminal { collected: true },
+        last_runtime_envelope: Some(envelope.clone()),
+        current: true,
+    });
+    facts.pending_results.push(JobResult {
+        binding: JobResultBinding {
+            job: job_ref,
+            stage_contract_digest: stage.contract_digest(),
+            input_manifest_digest: input.digest(),
+            runtime_instance_id: envelope.runtime_instance_id,
+            resolved_agent_model: agent_model,
+            actual_build: None,
+        },
+        outcome: JobOutcome::Failed(FailureClass::OutputInvalid),
+        used_skills: Vec::new(),
+        result_seq: Seq(facts.observed_seq.0 + 1),
+        terminal_exit: None,
+    });
+}
+
+fn push_unavailable_resets(facts: &mut ClaimFacts, extra_secs: u64) {
+    let mut touched = false;
+    for subscription in &mut facts.resources.subscriptions {
+        if subscription.five_hour_exhausted {
+            subscription.five_hour_reset_unix = Some(extra_secs);
+            subscription.weekly_reset_unix = Some(extra_secs);
+            touched = true;
+        }
+    }
+    assert!(touched, "應有不可用訂閱可往後推重置時間");
+}
+
+/// trace 會原樣記下 reset unix。比對決策時清掉這段回聲，才能看出持續時間沒有改變選模。
+fn derivation_ignoring_reset_echo(mut derivation: Derivation) -> Derivation {
+    if let Derivation::Continue(step) = &mut derivation {
+        for trace in step.selection_traces.values_mut() {
+            for skip in &mut trace.skipped {
+                skip.reset_unix = None;
+            }
+        }
+    }
+    derivation
+}
+
+fn assert_no_ask_or_waiting(step: &NextStep) {
+    assert!(
+        step.actions()
+            .iter()
+            .all(|action| !matches!(action, NextAction::AskMainAgent(_) | NextAction::Waiting(_))),
+        "不得 Ask 或 Waiting，actions: {:?}",
+        step.actions()
+    );
+}
+
+fn owner_route_builder(claim: &str, sonnet_exhausted: bool) -> ClaimFacts {
+    let mut facts = builder_facts(claim, owner_63_tiers());
+    facts.authorization.independence = IndependenceRequirement::DifferentHarness;
+    facts.authorization.allowed_agent_models = vec![haiku(), copilot(), argon(), sonnet()];
+    facts.resources.provider_of_model.insert(
+        argon(),
+        ProviderClassKind::Classified(ProviderKind::GoogleVertex),
+    );
+    let mut exhausted = vec![copilot()];
+    if sonnet_exhausted {
+        exhausted.push(sonnet());
+    }
+    with_subscriptions(&mut facts, &[haiku(), copilot(), sonnet()], &exhausted);
+    facts
+}
+
+fn owner_route_review(claim: &str, builder: &AgentModel, sonnet_exhausted: bool) -> ClaimFacts {
+    let mut facts = review_facts(
+        claim,
+        builder,
+        &[haiku(), copilot(), argon(), sonnet()],
+        IndependenceRequirement::DifferentHarness,
+        Some(owner_63_tiers()),
+    );
+    let mut exhausted = vec![copilot()];
+    if sonnet_exhausted {
+        exhausted.push(sonnet());
+    }
+    with_subscriptions(&mut facts, &[haiku(), copilot(), sonnet()], &exhausted);
+    facts
+}
+
+#[test]
+fn s16_rule_disabled_preserves_m4_selection() {
+    let mut builder = builder_facts("tier4-builder-many", owner_63_tiers());
+    builder.authorization.allowed_agent_models = vec![sonnet(), haiku(), copilot()];
+    with_subscriptions(&mut builder, &[sonnet(), haiku(), copilot()], &[]);
+    let builder_step = assert_disabled_matches_unloaded_table("builder 多候選", builder);
+    let builder_trace = stage_trace(&builder_step, "build");
+    assert!(
+        builder_trace.candidates.len() >= 2,
+        "builder stage 應同時有多個候選，candidates: {:?}",
+        builder_trace.candidates
+    );
+    assert_eq!(
+        builder_models(&builder_step),
+        vec![sonnet()],
+        "Disabled 應照授權順序選第一個可用模型，不因 Tier3 降級，actions: {:?}",
+        builder_step.actions()
+    );
+
+    let mut review = review_facts(
+        "tier4-reviewer",
+        &haiku(),
+        &[copilot(), argon()],
+        IndependenceRequirement::DifferentAgentModel,
+        Some(owner_63_tiers()),
+    );
+    with_subscriptions(&mut review, &[copilot()], &[]);
+    let review_step = assert_disabled_matches_unloaded_table("reviewer", review);
+    assert_eq!(
+        review_models(&review_step),
+        vec![copilot()],
+        "Disabled 應允許與 builder 同級的 reviewer，actions: {:?}",
+        review_step.actions()
+    );
+
+    let mut repair = review_facts(
+        "tier4-semantic",
+        &haiku(),
+        &[argon(), haiku(), copilot()],
+        IndependenceRequirement::DifferentAgentModel,
+        Some(owner_63_tiers()),
+    );
+    with_subscriptions(&mut repair, &[copilot(), haiku()], &[]);
+    record_semantic_review_failure(&mut repair, copilot());
+    let repair_step = assert_disabled_matches_unloaded_table("SemanticRepair", repair);
+    let repair_trace = stage_trace(&repair_step, "review");
+    assert!(
+        matches!(
+            repair_trace.reason,
+            Some(ProduceReason::SemanticRepair { .. })
+        ),
+        "應沿用失敗 attempt，reason: {:?}",
+        repair_trace.reason
+    );
+    assert_eq!(
+        review_models(&repair_step),
+        vec![copilot()],
+        "SemanticRepair 應沿用前次模型，而不是授權清單的第一個，actions: {:?}",
+        repair_step.actions()
+    );
+
+    let mut fallback = builder_facts("tier4-subscription-fallback", owner_63_tiers());
+    fallback.authorization.allowed_agent_models = vec![sonnet(), haiku(), copilot()];
+    with_subscriptions(&mut fallback, &[sonnet(), haiku(), copilot()], &[sonnet()]);
+    let fallback_step = assert_disabled_matches_unloaded_table("訂閱不可用改選下一個", fallback);
+    let fallback_trace = stage_trace(&fallback_step, "build");
+    assert!(
+        fallback_trace.skipped.iter().any(|skip| {
+            skip.agent_model == sonnet()
+                && skip.decision == AvailabilityDecision::TemporarilyUnavailable
+        }),
+        "第一個訂閱暫時不可用應記入 skipped，skipped: {:?}",
+        fallback_trace.skipped
+    );
+    assert_eq!(
+        builder_models(&fallback_step),
+        vec![haiku()],
+        "暫時不可用應改選下一個訂閱，actions: {:?}",
+        fallback_step.actions()
+    );
+}
+
+#[test]
+fn s16_copilot_outage_downgrades_builder_not_blocks_all() {
+    let builder = derive(&owner_route_builder("tier10-builder-copilot-down", false));
+    let selected = builder_models(&builder);
+    assert!(
+        selected == vec![haiku()] || selected == vec![argon()],
+        "copilot 不可用時 builder 應改選 haiku 或 argon，actions: {:?}",
+        builder.actions()
+    );
+    assert!(
+        !selected.iter().any(|agent_model| agent_model == &copilot()),
+        "不可用的 copilot 不得當 builder"
+    );
+    assert!(
+        !blocked_without_eligible_model(&builder),
+        "copilot 單點不可用不得讓 builder blocked，actions: {:?}",
+        builder.actions()
+    );
+
+    let argon_review = derive(&owner_route_review(
+        "tier10-review-argon-copilot-down",
+        &argon(),
+        false,
+    ));
+    assert_eq!(
+        review_models(&argon_review),
+        vec![sonnet()],
+        "argon 建的 candidate 在 copilot 不可用時應改由 sonnet 審查，actions: {:?}",
+        argon_review.actions()
+    );
+
+    let builder_facts = owner_route_builder("tier10-builder-both-down", true);
+    let builder_before = derive_full(&builder_facts);
+    let Derivation::Continue(builder_down) = &builder_before else {
+        panic!("builder 應繼續推導，得到 {builder_before:?}");
+    };
+    assert_eq!(
+        builder_models(builder_down),
+        vec![haiku()],
+        "sonnet 也不可用時 builder 應改選 haiku，不選 argon，actions: {:?}",
+        builder_down.actions()
+    );
+    // 任務期望 downgraded_from＝argon。現行 trace 契約取 headroom 排除者的最高 tier，
+    // 同場 sonnet（Tier3）會蓋過 argon（Tier2）。此斷言維持任務原文，不改選模實作。
+    assert_eq!(
+        builder_stage_tier_trace(builder_down).downgraded_from,
+        Some(argon()),
+        "避開的 argon 應記在 downgraded_from"
+    );
+
+    let argon_blocked_facts = owner_route_review("tier10-review-argon-both-down", &argon(), true);
+    let argon_before = derive_full(&argon_blocked_facts);
+    let Derivation::Continue(argon_blocked) = &argon_before else {
+        panic!("argon reviewer 應繼續推導，得到 {argon_before:?}");
+    };
+    assert!(
+        review_models(argon_blocked).is_empty(),
+        "沒有合格 reviewer 時不得派審查，actions: {:?}",
+        argon_blocked.actions()
+    );
+    assert!(
+        blocked_without_eligible_model(argon_blocked),
+        "argon 的 reviewer 應為 NoEligibleAgentModel，actions: {:?}",
+        argon_blocked.actions()
+    );
+    assert_no_ask_or_waiting(argon_blocked);
+
+    let haiku_review_facts = owner_route_review("tier10-review-haiku-both-down", &haiku(), true);
+    let haiku_before = derive_full(&haiku_review_facts);
+    let Derivation::Continue(haiku_review) = &haiku_before else {
+        panic!("haiku reviewer 應繼續推導，得到 {haiku_before:?}");
+    };
+    assert_eq!(
+        review_models(haiku_review),
+        vec![argon()],
+        "haiku 建的 candidate 仍應由 argon 審查，actions: {:?}",
+        haiku_review.actions()
+    );
+    assert!(
+        !blocked_without_eligible_model(haiku_review),
+        "不得因 copilot 與 sonnet 不可用而全部 blocked，actions: {:?}",
+        haiku_review.actions()
+    );
+
+    // ClaimFacts 沒有「現在」。reset unix 只會被原樣寫進 skipped，不參與選模。
+    let duration_secs = 7_201;
+    assert_duration_does_not_change_decision(
+        "builder",
+        builder_facts,
+        builder_before,
+        duration_secs,
+    );
+    assert_duration_does_not_change_decision(
+        "argon reviewer",
+        argon_blocked_facts,
+        argon_before,
+        duration_secs,
+    );
+    assert_duration_does_not_change_decision(
+        "haiku reviewer",
+        haiku_review_facts,
+        haiku_before,
+        duration_secs,
+    );
+}
+
+fn assert_duration_does_not_change_decision(
+    label: &str,
+    mut facts: ClaimFacts,
+    before: Derivation,
+    extra_secs: u64,
+) {
+    push_unavailable_resets(&mut facts, extra_secs);
+    let after = derive_full(&facts);
+    assert_eq!(
+        derivation_ignoring_reset_echo(before),
+        derivation_ignoring_reset_echo(after),
+        "{label}: 重置時間往後推 {extra_secs} 秒不得改變選模、暫停或介入"
+    );
 }

@@ -868,8 +868,6 @@ fn s16_copilot_outage_downgrades_builder_not_blocks_all() {
         "sonnet 也不可用時 builder 應改選 haiku，不選 argon，actions: {:?}",
         builder_down.actions()
     );
-    // 任務期望 downgraded_from＝argon。現行 trace 契約取 headroom 排除者的最高 tier，
-    // 同場 sonnet（Tier3）會蓋過 argon（Tier2）。此斷言維持任務原文，不改選模實作。
     assert_eq!(
         builder_stage_tier_trace(builder_down).downgraded_from,
         Some(argon()),

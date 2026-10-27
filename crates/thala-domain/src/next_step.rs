@@ -6166,7 +6166,8 @@ fn m5_review_builder<'a>(
 }
 
 /// §10.2 第 3 點：每次選模的 tier 紀錄，寫進 `FallbackTrace.tier`。`Disabled` 不寫（M4 相容）。
-/// builder stage 的 `downgraded_from` 取被 headroom 排除的候選中 tier 最高者（同 tier 取授權順序第一個）。
+/// builder stage 的 `downgraded_from` 取被 headroom 排除且此刻可用的候選中 tier 最高者（同 tier 取授權順序第一個）。
+/// 不可用者（訂閱暫時不可用等，fallback 會記入 skipped）不是「為保留 reviewer 空間而跳過」，不得記為 `downgraded_from`。
 fn m5_tier_selection_trace(
     facts: &ClaimFacts,
     source: Option<&CandidateId>,
@@ -6189,6 +6190,7 @@ fn m5_tier_selection_trace(
                     .iter()
                     .any(|(out, reason)| out == *model && reason == TIER_NO_HEADROOM)
             })
+            .filter(|model| m5_builder_currently_available(facts, model))
             .filter_map(|model| {
                 set.and_then(|set| crate::capability::tier_of(set, model))
                     .map(|tier| (tier, model))
@@ -6240,6 +6242,26 @@ fn m5_tier_selection_trace(
         verdict_per_candidate,
         downgraded_from: None,
     })
+}
+
+/// `downgraded_from` 用的可用性：與 fallback 記入 skipped 的判定一致。有訂閱紀錄者需 Available／AvailableQuotaUnknown；
+/// 無訂閱紀錄者不會被記入 skipped，視為可用；pi 不走訂閱，依 API fallback 條件判定。
+fn m5_builder_currently_available(facts: &ClaimFacts, model: &AgentModel) -> bool {
+    if model.harness == "pi" {
+        return m5_reviewer_model_available(facts, model);
+    }
+    match facts
+        .resources
+        .subscriptions
+        .iter()
+        .find(|subscription| &subscription.agent_model == model)
+    {
+        None => true,
+        Some(subscription) => matches!(
+            decide_availability(subscription),
+            AvailabilityDecision::Available | AvailabilityDecision::AvailableQuotaUnknown
+        ),
+    }
 }
 
 fn m5_reviewer_model_available(facts: &ClaimFacts, model: &AgentModel) -> bool {

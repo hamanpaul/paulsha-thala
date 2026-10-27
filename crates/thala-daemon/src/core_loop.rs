@@ -931,9 +931,16 @@ fn m5_child_claim_dispatch(
 /// §13.4「派工後 shadow 呼叫」：CoreDispatchAfterCommit 之後（WP14 實作）。
 fn m5_shadow_after_dispatch() {}
 
-// WP9 owner ruling (2026-10-26): add the provider resource filter without
-// changing WP7 scheduling or the pure domain contract. Never persist this
-// narrowed authorization: it is only the candidate set for this derivation.
+// WP9 owner ruling (2026-10-26, amended 2026-10-28): the throttled provider is
+// overlaid on the resource section (subscription rows, synthesized when absent)
+// so a lone throttled provider yields a wait instead of Blocked/AskMainAgent
+// (F-THR1). Authorization is never rewritten for models that reach the
+// subscription match, and only when no unthrottled model remains to fall back
+// to (otherwise the throttled ones are excluded as before). pi-harness models are
+// the exception: the domain
+// schedules them via the pi capacity branch before subscription matching, so a
+// subscription row has no effect and they stay narrowed out of the candidate
+// set. Nothing here is persisted; it is only this derivation's copy.
 fn derive_core_step_for_tick(
     connection: &Connection,
     facts: &ClaimFacts,
@@ -945,17 +952,67 @@ fn derive_core_step_for_tick(
         .map_err(store_error)?;
     let mut available_facts = facts.clone();
     let mut excluded = BTreeMap::new();
-    for authorization in std::iter::once(&mut available_facts.authorization)
-        .chain(available_facts.latest_authorization.as_mut())
+    let mut overlays: Vec<(thala_domain::authorization::AgentModel, u64, String)> = Vec::new();
     {
-        authorization.allowed_agent_models.retain(|model| {
-            let until = crate::harvest::classified_provider(model, config)
-                .and_then(|provider| deadlines.get(&provider));
-            if let Some(until) = until {
+        let authorizations = std::iter::once(&mut available_facts.authorization)
+            .chain(available_facts.latest_authorization.as_mut());
+        for authorization in authorizations {
+            let throttled = |model: &thala_domain::authorization::AgentModel| {
+                crate::harvest::classified_provider(model, config)
+                    .and_then(|provider| deadlines.get(&provider).map(|until| (provider, *until)))
+            };
+            // Another unthrottled model remains: drop the throttled ones so
+            // dispatch falls back to it. Otherwise keep them and overlay the
+            // wait on the resource section (F-THR1).
+            let has_alternative = authorization
+                .allowed_agent_models
+                .iter()
+                .any(|model| throttled(model).is_none());
+            authorization.allowed_agent_models.retain(|model| {
+                let Some((provider, until)) = throttled(model) else {
+                    return true;
+                };
                 excluded.insert(model.clone(), format!("provider 限流退避或冷卻至 {until}"));
-            }
-            until.is_none()
-        });
+                if has_alternative || model.harness == "pi" {
+                    return false;
+                }
+                let name = serde_json::to_value(provider)
+                    .ok()
+                    .and_then(|value| value.as_str().map(str::to_owned))
+                    .unwrap_or_else(|| format!("{provider:?}").to_lowercase());
+                overlays.push((model.clone(), until, format!("provider-throttle:{name}")));
+                true
+            });
+        }
+    }
+    for (model, until, subscription) in overlays {
+        let retry_after = until.saturating_sub(now).max(1);
+        let subscriptions = &mut available_facts.resources.subscriptions;
+        if let Some(row) = subscriptions
+            .iter_mut()
+            .find(|row| row.agent_model == model)
+        {
+            row.rate_limited_retry_after_secs = Some(
+                row.rate_limited_retry_after_secs
+                    .map_or(retry_after, |v| v.max(retry_after)),
+            );
+        } else {
+            subscriptions.push(thala_domain::resource::SubscriptionAvailability {
+                subscription,
+                agent_model: model,
+                weekly_remaining_pct: None,
+                five_hour_exhausted: false,
+                rate_limited_retry_after_secs: Some(retry_after),
+                credential_ok: true,
+                cli_present: true,
+                weekly_reset_unix: None,
+                five_hour_reset_unix: None,
+                observed_unix: None,
+                valid_until_unix: None,
+                weekly_observed_unix: None,
+                five_hour_observed_unix: None,
+            });
+        }
     }
     let mut derivation = derive_core_step_with_gate(
         Some(connection),

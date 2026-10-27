@@ -42,7 +42,8 @@ pub(crate) struct PeerSpec {
     pub(crate) surface: PeerSurface,
 }
 
-/// 探針自己的目錄與預期名稱；用來計算同 UID 前一個 attempt 的殘留（`residue_found`）。
+/// 探針自己的目錄與預期名稱。用來計算同 UID 前一個 attempt 的殘留（`residue_found`），並計為一次嘗試：
+/// 對其他 UID 封閉者計 `denied`，開放者不計（agent 期間由封閉變開放即使兩次探針不一致，F-ISO10）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SelfDirSpec {

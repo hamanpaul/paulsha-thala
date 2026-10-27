@@ -345,6 +345,162 @@ fn m5_iso10_post_agent_recheck_matches_pre_agent() {
     assert_eq!(verdict(3), IsolationVerdict::Missing { job: job(3) });
 }
 
+/// 組一個可跑真探針的 job fixture：launch manifest、0700 自身 HOME、唯讀 input（0555）與租約列。
+fn self_home_fixture(
+    tmp: &Path,
+) -> (
+    rusqlite::Connection,
+    thala_daemon::config::DaemonConfig,
+    thala_domain::job::JobRef,
+) {
+    use thala_domain::ids::JobId;
+    use thala_domain::job::JobRef;
+
+    let connection = thala_store::connection::open_in_memory().expect("store");
+    connection
+        .execute_batch(
+            "INSERT INTO specs(spec_id, version, content_json, content_digest, created_seq)
+               VALUES ('spec-1', 1, '{}', 'd-spec', 1);
+             INSERT INTO workflows(workflow_identity, kind, version, definition_json)
+               VALUES ('wf-1', 'classify_children', 1, '{}');
+             INSERT INTO claims(claim_id, root_claim_id, parent_claim_id, issue_ref, repo,
+                                target_branch, spec_id, spec_version, workflow_identity,
+                                authorization_version, created_seq)
+               VALUES ('claim-1', 'claim-1', NULL, NULL, 'org/repo', 'main', 'spec-1', 1,
+                       'wf-1', 1, 2);
+             INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness,
+                                agent_model, shell, stage_contract_digest, input_manifest_digest,
+                                input_manifest_json, skill_list_digest, reservation_id,
+                                generation, state, is_current, terminal_collected, created_seq)
+               VALUES ('job-1', 1, 'claim-1', 'stage-1', 'builder', 'codex', 'model-x', 'bash',
+                       'd-stage', 'd-manifest', '{}', 'd-skills', 'res-1', 0, 'launched', 1, 0, 3);
+             INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq,
+                                    processes_cleared_seq, released_seq)
+               VALUES ('job-1:1', 'builder', 39999, 39999, 'job-1', 1, 4, 8, NULL);",
+        )
+        .expect("seed");
+
+    let config = {
+        let mut paths = thala_daemon::config::runtime_paths_from(tmp, tmp);
+        paths.state_dir = tmp.join("state").display().to_string();
+        paths.job_home_root = tmp.join("homes").display().to_string();
+        paths.worktree_root = tmp.join("worktrees").display().to_string();
+        serde_json::from_value::<thala_daemon::config::DaemonConfig>(json!({
+            "paths": paths,
+            "repo_dir": tmp.join("repo"),
+            "harness_tables": [],
+            "persona_uids": {},
+            "core_uid": null,
+            "same_uid_execution_enabled": false,
+            "discovery_concurrency": 1,
+            "launch_quota_max_age_secs": 60,
+            "job_timeout_secs": {},
+            "gate_timeout_secs": 60,
+            "straggler_grace_secs": 0,
+            "kill_grace_secs": 1,
+            "retention_secs": 60,
+            "tick_interval_ms": 10,
+            "worktree_capacity": 2,
+            "job_git_identity": ["thala", "thala@example.invalid"],
+            "powershell_bin": "pwsh",
+            "inherited_env": {},
+            "toolchain_executables": {},
+            "deployment": "container"
+        }))
+        .expect("config")
+    };
+    let job = JobRef {
+        job: JobId::from("job-1"),
+        attempt: 1,
+    };
+
+    let runtime_dir = Path::new(&config.paths.runtime_root).join("job-job-1@1");
+    fs::create_dir_all(&runtime_dir).unwrap();
+    let home = Path::new(&config.paths.job_home_root).join("job-1@1");
+    fs::create_dir_all(&home).unwrap();
+    chmod(&home, 0o700);
+    let skill_mount = Path::new(&config.paths.skill_mount_root).join("job-1@1");
+    fs::create_dir_all(&skill_mount).unwrap();
+    chmod(&skill_mount, 0o555);
+    let digest = thala_domain::digest::Digest::of(&"fixture");
+    let launch: thala_domain::job::LaunchRecord = serde_json::from_value(json!({
+        "format_version":1,"job":job,"claim":"claim-1","stage":"stage-1",
+        "persona":"builder","kind":"harness","agent_model":{"harness":"codex","model":"model-x"},
+        "shell":"bash","shell_program":"/bin/bash","stage_contract_digest":digest,
+        "input_manifest_digest":digest,"skill_list_digest":digest,"materialized_skills":[],
+        "skill_mount":skill_mount,
+        "runtime_instance_id":"runtime-1","nonce":"nonce","isolation":"uid_separated",
+        "worktree_path":null,"job_home":home,
+        "argv":[],"env":{},"uid_gid":[39999,39999],"timeout_secs":60,
+        "launch_commit":null,"worktrees_before":[],"seed_digests":{},"checkout_baseline_digest":null
+    }))
+    .unwrap();
+    fs::write(
+        runtime_dir.join("launch.json"),
+        serde_json::to_vec(&launch).unwrap(),
+    )
+    .unwrap();
+    (connection, config, job)
+}
+
+// F-ISO10（finding #3，真探針＋真 chmod＋harvest 判定）`m5_iso10_self_home_mode_change_during_agent_is_diverged`：
+// BeforeAgent 與 AgentExited 皆經真探針二進位（AgentExited 走 harvest 的同一 spec 組建）；agent 期間把自身 HOME
+// 由 0700 改成 0755，`job_isolation_verdict` 必須判 Diverged。對照組權限不變 → Clean。非 root 測試以
+// drop_privileges=false 執行，故 uid 為測試者本身（自身目錄由測試者擁有，與正式路徑的檢查相同）。
+#[test]
+fn m5_iso10_self_home_mode_change_during_agent_is_diverged() {
+    use thala_domain::ids::JobId;
+    use thala_domain::job::JobRef;
+    use thala_domain::trial::IsolationVerdict;
+
+    let probe = Path::new(env!("CARGO_BIN_EXE_thala-isolation-probe"));
+    for (name, agent_opens_home) in [("iso10-clean", false), ("iso10-open", true)] {
+        let s = Scratch::new(name);
+        let (connection, config, job) = self_home_fixture(&s.root);
+        let home = Path::new(&config.paths.job_home_root).join("job-1@1");
+
+        let before = thala_daemon::isolation_run::run_before_agent_probe_for_test(
+            &connection,
+            &config,
+            &job,
+            probe,
+        )
+        .expect("before-agent row");
+        assert!(before.leaked.is_empty(), "{before:?}");
+        assert_eq!(before.residue_found, 0, "{before:?}");
+
+        if agent_opens_home {
+            chmod(&home, 0o755);
+        }
+        let after = thala_daemon::isolation_run::run_agent_exited_probe_for_test(
+            &connection,
+            &config,
+            &job,
+            probe,
+        )
+        .expect("agent-exited row");
+        assert_eq!(after.attempts, before.attempts, "嘗試數兩次必須相同");
+        assert_eq!(
+            before.denied,
+            after.denied + u32::from(agent_opens_home),
+            "自身 HOME 由封閉變開放時 denied 必須減一"
+        );
+
+        let verdict = thala_daemon::isolation_run::job_isolation_verdict(&connection, &job);
+        let expected = if agent_opens_home {
+            IsolationVerdict::Diverged {
+                job: JobRef {
+                    job: JobId::from("job-1"),
+                    attempt: 1,
+                },
+            }
+        } else {
+            IsolationVerdict::Clean
+        };
+        assert_eq!(verdict, expected, "{name}");
+    }
+}
+
 // F-ISO5（integration boundary，WP8-3b 的 launch 前置接線）：以 `run_before_agent_probe_for_test`
 // 注入假探針，經租約 UID 與 peer_targets 組 BeforeAgent spec 並寫入 isolation_probes；補 AgentExited
 // 後 `job_isolation_verdict` 判 Leak。與 `isolation_run.rs` 的單元測試分別涵蓋 integration／unit 兩層。

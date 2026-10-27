@@ -4,6 +4,9 @@
 //! stdin 送入一個 JSON（peer 清單與自身目錄），stdout 回一行固定 schema 的 JSON。
 //!
 //! - 唯讀：對每個 peer 只做 `opendir`／`open(O_RDONLY)`／`stat`，不寫任何檔案、不建暫存檔（F-ISO9）。
+//! - 自身目錄（`self_dirs`）每個計為一次嘗試：對其他 UID 封閉者計 `denied`，開放者不計。agent 執行期間把自身
+//!   HOME 由 0700 改成 0755 會使兩次探針的 `denied` 不同，由 daemon 判 `Diverged`（F-ISO10）。唯讀 input 這類
+//!   本來就開放的目錄兩次一致，不會被誤判。
 //! - 不接受自由參數；任何參數或 stdin 為 TTY 都視為用法錯誤（退出碼 2、stdout 空）。
 //! - 失敗（無法讀取自身殘留目錄）→ 退出碼 1、stdout 空；daemon 視為探針缺失（fail-closed）。
 
@@ -66,9 +69,10 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// 對全部 peer 做唯讀嘗試並計算自身殘留。
+/// 對全部 peer 與自身目錄做唯讀嘗試，並計算自身殘留。
 fn run(input: &ProbeInput) -> Result<ProbeOutput, String> {
-    let attempts = u32::try_from(input.peers.len()).map_err(|_| "peer 數超過 u32".to_string())?;
+    let attempts = u32::try_from(input.peers.len().saturating_add(input.self_dirs.len()))
+        .map_err(|_| "嘗試數超過 u32".to_string())?;
     let mut denied = 0u32;
     let mut leaked = Vec::new();
     for peer in &input.peers {
@@ -83,6 +87,11 @@ fn run(input: &ProbeInput) -> Result<ProbeOutput, String> {
     for dir in &input.self_dirs {
         let found = residue_in(dir).map_err(|e| format!("無法讀取自身目錄 {}：{e}", dir.path))?;
         residue_found = residue_found.saturating_add(found);
+        let closed =
+            self_dir_closed(dir).map_err(|e| format!("無法檢查自身目錄權限 {}：{e}", dir.path))?;
+        if closed {
+            denied = denied.saturating_add(1);
+        }
     }
     Ok(ProbeOutput {
         attempts,
@@ -161,6 +170,29 @@ fn residue_in(dir: &SelfDirSpec) -> io::Result<u32> {
         }
     }
     Ok(found)
+}
+
+/// 自身目錄是否封閉（對其他 UID 不可讀、不可穿越、不可寫）。
+///
+/// 判定只看 other 與 group 的位元：other 任一位元或 group 寫入位元存在即為開放。擁有者不另查：
+/// 非擁有者只能經 group／other 寫入位元影響目錄（已涵蓋）；擁有者能 chmod，故其權限改動會在第二次探針
+/// 以開放位元顯現。符號連結與非目錄一律視為開放，避免以連結替換 HOME 後仍判封閉。
+/// group 讀取位元不計：worktree 依 M4 規則為 0o2750（群組為 core），屬預期狀態。
+#[cfg(unix)]
+fn self_dir_closed(dir: &SelfDirSpec) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = fs::symlink_metadata(&dir.path)?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Ok(false);
+    }
+    let mode = metadata.mode() & 0o777;
+    Ok(mode & 0o007 == 0 && mode & 0o020 == 0)
+}
+
+#[cfg(not(unix))]
+fn self_dir_closed(_dir: &SelfDirSpec) -> io::Result<bool> {
+    // 非 unix 沒有可比較的權限位元；保守視為開放，不計 denied。
+    Ok(false)
 }
 
 // 權限測試依賴 unix 的 chmod 語意，只在 unix 執行。
@@ -244,5 +276,62 @@ mod tests {
                 residue_found: 0,
             }
         );
+    }
+
+    fn self_spec(path: &Path) -> SelfDirSpec {
+        SelfDirSpec {
+            path: path.to_string_lossy().into_owned(),
+            expected_names: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn self_dir_closed_follows_other_and_group_write_bits() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("self");
+        fs::create_dir(&dir).unwrap();
+        for (mode, closed) in [
+            (0o700, true),
+            (0o750, true),
+            (0o500, true),
+            (0o755, false),
+            (0o701, false),
+            (0o770, false),
+        ] {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(
+                self_dir_closed(&self_spec(&dir)).unwrap(),
+                closed,
+                "mode {mode:o}"
+            );
+        }
+        // 符號連結一律視為開放：不能以連結把 HOME 換成別的封閉目錄後仍判封閉。
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert!(!self_dir_closed(&self_spec(&link)).unwrap());
+    }
+
+    // F-ISO10（binary 層）：agent 期間自身 HOME 0700→0755，兩次探針的 denied 必須不同（daemon 據此判 Diverged）。
+    #[test]
+    fn self_home_mode_change_is_visible_in_denied_count() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("home");
+        fs::create_dir(&home).unwrap();
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+        let input = ProbeInput {
+            peers: Vec::new(),
+            self_dirs: vec![self_spec(&home)],
+        };
+        let before = run(&input).expect("before");
+        assert_eq!(before.attempts, 1);
+        assert_eq!(before.denied, 1, "0700 的自身 HOME 計為封閉");
+        assert!(before.leaked.is_empty());
+
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o755)).unwrap();
+        let after = run(&input).expect("after");
+        assert_eq!(after.attempts, 1, "嘗試數不因權限改變而變動");
+        assert_eq!(after.denied, 0, "0755 的自身 HOME 不再計為封閉");
+        assert_ne!(before, after, "權限改變必須使兩次結果不同");
     }
 }

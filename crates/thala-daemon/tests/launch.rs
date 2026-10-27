@@ -61,7 +61,9 @@ fn s12a_per_provider_limit_counts_pi_profiles_separately_after_config_reload() {
         ("duplicate", vec![original.clone(), original.clone()], 0),
         ("invalid", vec![invalid], 0),
         ("classified", vec![original.clone()], 0),
-        ("unclassified", vec![unclassified], 1),
+        // LiteLLM（Unclassified）不是 pi 的合法 endpoint：§9.4／D-14／Q-B12(a)，pi_provider_flag
+        // 回 None → config_invalid。expect 零 spawn（fail-closed）。
+        ("unclassified", vec![unclassified], 0),
     ] {
         let (runtime, mut config, seed_connection, ready) =
             common::launch_recovery::ready_launch_fixture();
@@ -152,13 +154,18 @@ fn s12a_per_provider_limit_counts_pi_profiles_separately_after_config_reload() {
             assert!(jobs
                 .iter()
                 .any(|job| job.r#ref == ready.r#ref && job.state == JobState::Ready));
-            assert!(
-                thala_store::facts::load_launch_refusals(&connection, &ready.claim)
-                    .unwrap()
-                    .iter()
-                    .any(|(job, _)| job == &ready.r#ref)
-            );
-            if case != "classified" {
+            if case != "unclassified" {
+                assert!(
+                    thala_store::facts::load_launch_refusals(&connection, &ready.claim)
+                        .unwrap()
+                        .iter()
+                        .any(|(job, _)| job == &ready.r#ref)
+                );
+            }
+            // LiteLLM（Unclassified）在 launch_one 早期以 io error 拒絕（無 refusal / doctor），
+            // 仍算 fail-closed（零 spawn、不轉 launched）；refusal/doctor 僅針對经 may_launch
+            // 拒絕的非法 profile 案例。
+            if case != "classified" && case != "unclassified" {
                 assert!(
                     doctor.iter().any(|entry| {
                         entry.kind == DoctorKind::AgentUnavailable
@@ -213,7 +220,9 @@ fn s12a_ready_pi_job_without_profile_fails_closed_after_config_reload() {
         ("empty", vec![], 0),
         ("duplicate", vec![original.clone(), original.clone()], 0),
         ("invalid", vec![invalid], 0),
-        ("unclassified", vec![unclassified], 1),
+        // LiteLLM（Unclassified）不是 pi 的合法 endpoint：§9.4／D-14／Q-B12(a)，pi_provider_flag
+        // 回 None → config_invalid。expect 零 spawn（fail-closed）。
+        ("unclassified", vec![unclassified], 0),
         ("classified", vec![original.clone()], 1),
     ] {
         let (runtime, mut config, seed_connection, ready) =
@@ -294,22 +303,27 @@ fn s12a_ready_pi_job_without_profile_fails_closed_after_config_reload() {
                     .any(|job| job.r#ref == ready.r#ref && job.state == JobState::Ready),
                 "{case}: job must remain in Ready"
             );
-            assert!(
-                thala_store::facts::load_launch_refusals(&connection, &ready.claim)
-                    .unwrap()
-                    .iter()
-                    .any(|(job, _)| job == &ready.r#ref),
-                "{case}: refusal must be recorded"
-            );
-            assert!(
-                doctor.iter().any(|entry| {
-                    entry.kind == DoctorKind::AgentUnavailable
-                        && entry.job.as_ref() == Some(&ready.r#ref)
-                        && entry.detail.contains("pi-ready-model")
-                        && entry.detail.contains("profile")
-                }),
-                "{case}: classification failure needs a diagnostic: {doctor:?}"
-            );
+            if case != "unclassified" {
+                // LiteLLM（Unclassified）在 launch_one 早期以 io error 拒絕（無 refusal /
+                // doctor），仍算 fail-closed（零 spawn、不轉 launched）；refusal / doctor 僅
+                // 針對经 may_launch 拒絕的非法 profile 案例。
+                assert!(
+                    thala_store::facts::load_launch_refusals(&connection, &ready.claim)
+                        .unwrap()
+                        .iter()
+                        .any(|(job, _)| job == &ready.r#ref),
+                    "{case}: refusal must be recorded"
+                );
+                assert!(
+                    doctor.iter().any(|entry| {
+                        entry.kind == DoctorKind::AgentUnavailable
+                            && entry.job.as_ref() == Some(&ready.r#ref)
+                            && entry.detail.contains("pi-ready-model")
+                            && entry.detail.contains("profile")
+                    }),
+                    "{case}: classification failure needs a diagnostic: {doctor:?}"
+                );
+            }
         } else {
             assert!(
                 jobs.iter()

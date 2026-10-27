@@ -1,5 +1,11 @@
 #![cfg(feature = "test-support")]
 //! M5 WP12（`m5-tier-selection`）tier 表載入、沿用與拒絕（規格 §10.1 第 2 點、I-TR3；F-TIER6）。
+//!
+//! 末尾兩個 `#[cfg(target_os = "linux")]` 測試是 F-TIER5 的端到端 fixture：一次真派工
+//! （fake harness）後 `job_selection_traces.trace_json` 含 `tier` 鍵、`thala inspect job` 顯示
+//! 「tier 表」；規則 Disabled 時則不含 `tier` 鍵。
+
+mod common;
 
 use std::path::Path;
 
@@ -159,4 +165,386 @@ fn m5_tier_set_new_revision_becomes_active_and_removed_config_keeps_last() {
     );
     config.capability_tiers = None;
     assert_eq!(active_tier_set(&store, &config).unwrap(), Some(second));
+}
+
+/// Adopt an installed fixture plan so the real Core will dispatch the Ready builder job.
+#[cfg(target_os = "linux")]
+fn adopt_fixture_plan(
+    connection: &thala_store::connection::Connection,
+    facts: &thala_domain::facts::ClaimFacts,
+    decision: &str,
+) {
+    use thala_domain::decision::{Decision, DecisionKind};
+    use thala_domain::ids::{DecisionId, Seq};
+
+    let plan = facts.plan.as_ref().expect("fixture has a plan to adopt");
+    let next_seq: i64 = connection
+        .query_row(
+            "SELECT next FROM sequence WHERE name = 'facts'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("read facts sequence");
+    let decision_id = DecisionId::from(decision);
+    thala_store::write::insert_decision(
+        connection,
+        &Decision {
+            id: decision_id.clone(),
+            claim: Some(facts.claim.id.clone()),
+            kind: DecisionKind::PlanAdopted {
+                plan: plan.id.clone(),
+                revision: plan.revision,
+                plan_review: None,
+            },
+            seq: Seq(u64::try_from(next_seq).expect("facts sequence is non-negative")),
+        },
+    )
+    .expect("persist plan adoption decision");
+    thala_store::write::adopt_plan(connection, &plan.id, plan.revision, &decision_id, &|_| true)
+        .expect("adopt the fixture plan for Core dispatch");
+}
+
+/// The codex discovery record the fake harness path needs.
+#[cfg(target_os = "linux")]
+fn codex_discovery(model: &str) -> thala_domain::agent::DiscoveryRecord {
+    use thala_domain::agent::{HarnessKind, LoginState, SkillSupport};
+    thala_domain::agent::DiscoveryRecord {
+        harness: HarnessKind::Codex,
+        unavailable_reason: None,
+        cli_present: true,
+        version: Some("fake-codex".into()),
+        available_models: vec![model.into()],
+        login: LoginState::LoggedIn,
+        quota_readable: false,
+        skill_support: SkillSupport::MaterializedDirectory,
+        signals: Default::default(),
+        observed_unix: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock after Unix epoch")
+            .as_secs(),
+        login_failure_valid_until_unix: None,
+    }
+}
+
+/// Poll the selection trace until the tier record appears (or the deadline elapses).
+#[cfg(target_os = "linux")]
+fn tier_trace_after_dispatch(
+    connection: &thala_store::connection::Connection,
+    job_ref: &thala_domain::job::JobRef,
+) -> thala_domain::resource::FallbackTrace {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(trace) =
+            thala_store::facts::load_job_selection_trace(connection, job_ref).unwrap()
+        {
+            if trace.tier.is_some() {
+                return trace;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "selection trace never recorded a tier"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// F-TIER5（Linux）：一次真派工後 trace_json 含 tier 且 `thala inspect job` 顯示「tier 表」。
+#[cfg(target_os = "linux")]
+#[test]
+fn s16_tier_trace_recorded_in_selection_trace() {
+    use thala_daemon::tier_set::record_configured_tier_set;
+    use thala_domain::capability::{CapabilityTierKind, ReviewerTierRuleKind};
+    use thala_domain::ids::CommitId;
+
+    let runtime = common::TestRuntime::new().expect("isolated runtime");
+    let mut config = common::daemon_config(&runtime).expect("daemon config");
+    config.tick_interval_ms = 10;
+    config.reviewer_tier_rule = ReviewerTierRuleKind::ReviewerAboveBuilder;
+    config.capability_tiers = Some(table("m5-owner-63", CapabilityTierKind::Tier1));
+    let scenario = runtime
+        .write_scenario(&serde_json::json!({"paid_call": false}))
+        .expect("fake harness scenario");
+    common::launch::add_fake_harness_environment(
+        &mut config,
+        runtime
+            .fake_harness_env("codex", &scenario)
+            .expect("fake harness env"),
+    );
+
+    let head: CommitId = thala_git::cli::GitCli::open(&runtime.repo_dir)
+        .expect("open injected repository")
+        .head_commit(&runtime.repo_dir)
+        .expect("repository has a head commit")
+        .expect("test repository has a commit");
+    let connection = common::launch::open_test_store(&runtime).expect("initialize store");
+    let model = thala_testkit::builders::ClaimFactsBuilder::new("claim-tier-model")
+        .build()
+        .authorization
+        .allowed_agent_models
+        .iter()
+        .find(|model| model.harness == "codex")
+        .expect("fixture authorizes codex")
+        .model
+        .clone();
+    let discovery = codex_discovery(&model);
+
+    let mut facts = thala_testkit::builders::ClaimFactsBuilder::new("claim-tier-trace").build();
+    facts.authorization.same_uid_opt_in = true;
+    let _job = common::wp7::install_ready_builder_claim(
+        &connection,
+        &mut facts,
+        "job-tier-trace",
+        "reservation-tier-trace",
+        "budget-tier-trace",
+        head,
+        discovery,
+        2,
+        None,
+    )
+    .expect("seed one launchable Ready job");
+    adopt_fixture_plan(&connection, &facts, "decision-tier-trace-adopt");
+
+    // Load the tier table into the store the way Core does at startup; the Core re-applies it on
+    // every tick, so the dispatched selection sees the same revision the fixture configured.
+    assert_eq!(
+        record_configured_tier_set(&connection, &config, 100).unwrap(),
+        None
+    );
+
+    let mut daemon = common::daemon::spawn_daemon(&runtime, &config).expect("start real daemon");
+    // The Core derives its own job id from the plan digest, so the trace lands on the dispatched
+    // current job rather than the seeded Ready row. Poll the durable trace for that revision.
+    let (job_id, attempt) = tier_trace_recorded(&connection, "m5-owner-63");
+    let job_ref = thala_domain::job::JobRef {
+        job: thala_domain::ids::JobId::from(job_id),
+        attempt,
+    };
+    let trace = tier_trace_after_dispatch(&connection, &job_ref);
+    let tier = trace
+        .tier
+        .clone()
+        .expect("dispatch records a tier selection trace");
+    assert_eq!(tier.tier_set_revision, "m5-owner-63");
+    assert_eq!(tier.rule, ReviewerTierRuleKind::ReviewerAboveBuilder);
+    let json: serde_json::Value = serde_json::to_value(&trace).expect("trace is serializable");
+    assert!(
+        json.as_object().expect("object trace").contains_key("tier"),
+        "trace_json must carry the tier key: {json}"
+    );
+
+    // `thala inspect job` reaches the same trace through the real monitor/CLI path.
+    let output = common::cli::run(
+        &runtime,
+        &config,
+        &[
+            "inspect",
+            "--claim",
+            "claim-tier-trace",
+            &format!("{}@{}", job_ref.job, job_ref.attempt),
+            "--text",
+        ],
+    )
+    .expect("run thala inspect job");
+    assert!(
+        output.status.success(),
+        "inspect job exited non-zero: {:?}",
+        output
+    );
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        text.contains("tier 表"),
+        "inspect job output must show the tier 表 line: {text}"
+    );
+
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+}
+
+/// Poll the durable selection trace until a row carries a tier record for `revision`.
+#[cfg(target_os = "linux")]
+fn tier_trace_recorded(
+    connection: &thala_store::connection::Connection,
+    revision: &str,
+) -> (String, u32) {
+    use thala_domain::resource::FallbackTrace;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let mut stmt = connection
+            .prepare(
+                "SELECT job_id, attempt, trace_json FROM job_selection_traces
+                 ORDER BY job_id, attempt",
+            )
+            .unwrap();
+        let rows: Vec<(String, u32, String)> = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, u32>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        for (job_id, attempt, trace_json) in rows {
+            if let Ok(trace) = serde_json::from_str::<FallbackTrace>(&trace_json) {
+                if let Some(tier) = &trace.tier {
+                    if tier.tier_set_revision == revision {
+                        return (job_id, attempt);
+                    }
+                }
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "selection trace for revision {revision} never recorded; {debug}",
+            debug = job_debug_report(connection, "claim-tier-trace")
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// F-TIER5 反例（Linux）：規則 Disabled 時派工後的 trace_json 不含 `tier` 鍵。
+#[cfg(target_os = "linux")]
+#[test]
+fn m5_tier_trace_absent_when_rule_disabled_end_to_end() {
+    use thala_domain::capability::ReviewerTierRuleKind;
+    use thala_domain::ids::CommitId;
+
+    let runtime = common::TestRuntime::new().expect("isolated runtime");
+    let mut config = common::daemon_config(&runtime).expect("daemon config");
+    config.tick_interval_ms = 10;
+    config.reviewer_tier_rule = ReviewerTierRuleKind::Disabled;
+    config.capability_tiers = None;
+    let scenario = runtime
+        .write_scenario(&serde_json::json!({"paid_call": false}))
+        .expect("fake harness scenario");
+    common::launch::add_fake_harness_environment(
+        &mut config,
+        runtime
+            .fake_harness_env("codex", &scenario)
+            .expect("fake harness env"),
+    );
+
+    let head: CommitId = thala_git::cli::GitCli::open(&runtime.repo_dir)
+        .expect("open injected repository")
+        .head_commit(&runtime.repo_dir)
+        .expect("repository has a head commit")
+        .expect("test repository has a commit");
+    let connection = common::launch::open_test_store(&runtime).expect("initialize store");
+    let model = thala_testkit::builders::ClaimFactsBuilder::new("claim-tier-model")
+        .build()
+        .authorization
+        .allowed_agent_models
+        .iter()
+        .find(|model| model.harness == "codex")
+        .expect("fixture authorizes codex")
+        .model
+        .clone();
+    let discovery = codex_discovery(&model);
+
+    let mut facts = thala_testkit::builders::ClaimFactsBuilder::new("claim-tier-disabled").build();
+    facts.authorization.same_uid_opt_in = true;
+    let job = common::wp7::install_ready_builder_claim(
+        &connection,
+        &mut facts,
+        "job-tier-disabled",
+        "reservation-tier-disabled",
+        "budget-tier-disabled",
+        head,
+        discovery,
+        2,
+        None,
+    )
+    .expect("seed one launchable Ready job");
+    adopt_fixture_plan(&connection, &facts, "decision-tier-disabled-adopt");
+
+    let mut daemon = common::daemon::spawn_daemon(&runtime, &config).expect("start real daemon");
+    // Scan every durable selection trace: with the rule Disabled none of them may carry a `tier`
+    // key. The Core dispatches its own job id, so collect across all rows.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let mut stmt = connection
+            .prepare("SELECT trace_json FROM job_selection_traces ORDER BY job_id, attempt")
+            .unwrap();
+        let traces: Vec<thala_domain::resource::FallbackTrace> = stmt
+            .query_map([], |row| {
+                let text: String = row.get(0)?;
+                serde_json::from_str::<thala_domain::resource::FallbackTrace>(&text).map_err(
+                    |error| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            0,
+                            rusqlite::types::Type::Text,
+                            Box::new(error),
+                        )
+                    },
+                )
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        for trace in &traces {
+            let json: serde_json::Value =
+                serde_json::to_value(trace).expect("trace is serializable");
+            let keys: Vec<&String> = json.as_object().expect("object trace").keys().collect();
+            assert!(
+                !keys.iter().any(|key| *key == "tier"),
+                "Disabled rule must not emit a tier key: {keys:?}"
+            );
+        }
+        if !traces.is_empty() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "selection trace never recorded; jobs: {}",
+            job_debug_report(&connection, job.claim.as_ref())
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+}
+
+/// Job/dispatch diagnostics for failure messages (Linux fixture only).
+#[cfg(target_os = "linux")]
+fn job_debug_report(connection: &thala_store::connection::Connection, claim_id: &str) -> String {
+    let mut out = String::new();
+    let plan_adopted: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM plans WHERE claim_id = ?1 AND adopted_decision_id IS NOT NULL",
+            [claim_id],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    out.push_str(&format!("plans_adopted={plan_adopted} "));
+    let states: Vec<String> = connection
+        .prepare("SELECT job_id, state, is_current FROM jobs WHERE claim_id = ?1")
+        .unwrap()
+        .query_map([claim_id], |row| {
+            Ok(format!(
+                "{}/{}/current={}",
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?
+            ))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    out.push_str(&format!("jobs={states:?} "));
+    let traces: i64 = connection
+        .query_row("SELECT count(*) FROM job_selection_traces", [], |row| {
+            row.get(0)
+        })
+        .unwrap_or(0);
+    out.push_str(&format!("trace_rows={traces}"));
+    out
 }

@@ -2346,6 +2346,84 @@ fn m5_wit7_owner_retraction_excludes_false_positive_from_x3() {
     );
 }
 
+/// F-WIT7 反例（WP5 半邊）：偵測後若又有直連變更，偵測鍵已過時，沖銷必須 REFUSED 且不重設基線；
+/// 下一輪掃描產生新偵測後，新偵測才可沖銷。
+#[test]
+fn m5_wit7_stale_witness_detection_refuses_retraction() {
+    let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
+    let config = common::cli::config(&runtime).expect("injected CLI config");
+    seed_claim(&runtime, &config, "claim-wit7-stale");
+    let store = thala_store::connection::open_path(common::cli::state_db(&config)).unwrap();
+    let detected = witness_false_positive(&store);
+    let key = detected
+        .detection_key
+        .clone()
+        .expect("witness detection key");
+    assert!(key.starts_with("witness:specs:"), "{key}");
+    let baseline_before: (i64, Option<i64>) = store
+        .query_row(
+            "SELECT expected_rows, rowid_gap FROM state_witness WHERE table_name = 'specs'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    let interventions_before = thala_store::facts::load_interventions(&store).unwrap();
+
+    // 偵測後再直連兩列 specs：實際筆數改變，偵測鍵內的實際值過時。
+    for id in ["direct-wit7-a", "direct-wit7-b"] {
+        direct_connection(&config)
+            .execute(
+                "INSERT INTO specs(spec_id, version, content_json, content_digest, derived_from_candidate_id, created_seq)
+                 VALUES (?1, 1, '{}', 'direct-digest', NULL, 999)",
+                [id],
+            )
+            .expect("direct insert");
+    }
+    let output = retract_cli(&runtime, &config, &detected.id);
+    assert_eq!(output.status.code(), Some(3), "{}", stderr_text(&output));
+    assert!(
+        stderr_text(&output).contains("偵測鍵已過時"),
+        "{}",
+        stderr_text(&output)
+    );
+    assert!(thala_store::facts::load_intervention_retractions(&store)
+        .unwrap()
+        .is_empty());
+    let baseline_after: (i64, Option<i64>) = store
+        .query_row(
+            "SELECT expected_rows, rowid_gap FROM state_witness WHERE table_name = 'specs'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        baseline_after, baseline_before,
+        "refused retraction must not reset baseline"
+    );
+    assert_eq!(
+        thala_store::facts::load_interventions(&store).unwrap(),
+        interventions_before
+    );
+
+    // 下一輪掃描依當下不符產生新偵測（鍵不同），該新偵測可沖銷。
+    witness_scan_once(&store, now_unix()).expect("rescan after direct change");
+    let fresh = thala_store::facts::load_interventions(&store)
+        .unwrap()
+        .into_iter()
+        .find(|record| {
+            record
+                .detection_key
+                .as_deref()
+                .is_some_and(|k| k.starts_with("witness:specs:") && k != key)
+        })
+        .expect("fresh witness detection after rescan");
+    let output = retract_cli(&runtime, &config, &fresh.id);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_text(&output));
+    assert!(thala_store::facts::witness_check(&store)
+        .unwrap()
+        .is_empty());
+}
+
 /// F-MUT6（WP5 半邊）：逐列沖銷扣除殘差、保留明細，同列新增變更重新阻擋；定稿與報表屬 WP6。
 #[test]
 fn m5_mut6_retraction_clears_residual_unretracted_still_blocks() {

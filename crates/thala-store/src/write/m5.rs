@@ -660,12 +660,14 @@ pub fn retract_intervention(
             return Err(refused("介入列不存在"));
         };
         // 先重設基線再寫沖銷列：本交易隨後對 intervention_retractions 的 bump 仍於 commit 時照常套用。
-        if let Some(table) = record
-            .detection_key
-            .as_deref()
-            .and_then(witness_detection_table)
-        {
-            reset_witness_baseline_tx(tx, table)?;
+        // 偵測鍵過時（偵測後已有直連變更）時拒絕，否則重設會把未掃到的變更吸進基線（X3 漏報）。
+        if let Some(key) = record.detection_key.as_deref() {
+            if let Some(table) = witness_detection_table(key) {
+                if !witness_key_matches(tx, key, table)? {
+                    return Err(refused("偵測鍵已過時，請待下一輪掃描產生新偵測後再沖銷"));
+                }
+                reset_witness_baseline_tx(tx, table)?;
+            }
         }
         let seq = allocate_seq(tx)?;
         let inserted = tx.execute(
@@ -758,7 +760,15 @@ fn ensure_witness_key_current(
     key: &str,
     table: &str,
 ) -> Result<(), StoreError> {
-    let stale = || refused("偵測列已過時：當下不符數值與偵測鍵不一致");
+    if witness_key_matches(tx, key, table)? {
+        Ok(())
+    } else {
+        Err(refused("偵測列已過時：當下不符數值與偵測鍵不一致"))
+    }
+}
+
+/// 偵測鍵內數值是否仍與當下 witness 狀態一致（格式錯誤回 InvalidData；過時回 false）。
+fn witness_key_matches(tx: &Transaction<'_>, key: &str, table: &str) -> Result<bool, StoreError> {
     let parts: Vec<&str> = key.split(':').collect();
     let number = |index: usize| -> Result<i64, StoreError> {
         parts
@@ -774,7 +784,7 @@ fn ensure_witness_key_current(
         )
         .optional()?;
     let Some((expected_rows, rowid_gap)) = baseline else {
-        return Err(stale());
+        return Ok(false);
     };
     if !table
         .bytes()
@@ -791,20 +801,15 @@ fn ensure_witness_key_current(
     )?;
     if key.starts_with("rowid:") {
         let observed_gap = max_rowid.saturating_sub(count);
-        if parts.len() != 3
-            || number(2)? != observed_gap
-            || rowid_gap.map_or(true, |g| observed_gap <= g)
-        {
-            return Err(stale());
-        }
-    } else if parts.len() != 4
-        || number(2)? != expected_rows
-        || number(3)? != count
-        || expected_rows == count
-    {
-        return Err(stale());
+        Ok(parts.len() == 3
+            && number(2)? == observed_gap
+            && rowid_gap.is_some_and(|g| observed_gap > g))
+    } else {
+        Ok(parts.len() == 4
+            && number(2)? == expected_rows
+            && number(3)? == count
+            && expected_rows != count)
     }
-    Ok(())
 }
 
 // ---- worktree 摘要、ops 簽收、探針、外連、限流、包絡、tier、quality ----

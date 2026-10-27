@@ -8,7 +8,7 @@
 //! （[`job_egress_verdict`]）也在本模組；judgment／proxy 歸因（[`classify_judgment_rows`]）與容器層
 //! 判定（[`container_egress_verdict`]）已在本模組落地（WP8-9）。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, ToSocketAddrs};
@@ -309,7 +309,8 @@ pub fn job_egress_verdict(
     provider_hosts: &BTreeSet<String>,
 ) -> Result<EgressVerdict, StoreError> {
     let samples = thala_store::facts::load_egress_samples(connection)?;
-    let attributable: Vec<EgressHostEventRecord> = host_events
+    let joined = join_connection_names(host_events);
+    let attributable: Vec<EgressHostEventRecord> = joined
         .iter()
         .filter(|event| host_event_belongs_to(job, window, event, &samples))
         .cloned()
@@ -341,7 +342,7 @@ pub fn container_egress_verdict(
     let samples = thala_store::facts::load_egress_samples(connection)?;
     Ok(domain_container_egress_verdict(
         window,
-        host_events,
+        &join_connection_names(host_events),
         &samples,
         proxy_events,
         provider_hosts,
@@ -413,6 +414,69 @@ struct EgressResolvedRecord<'a> {
     hosts: &'a [String],
     ips: &'a BTreeSet<String>,
     unresolved: Vec<String>,
+}
+
+/// 名稱證據可關聯到無名列的時間上限（毫秒）：ClientHello 通常緊接 conntrack NEW，TCP 重傳時可晚數秒。
+const CONNECTION_NAME_LEAD_MS: u64 = 60_000;
+
+/// 名稱證據（SNI，DNS 查詢名）的一組值。
+type NameEvidence = (Option<String>, Option<String>);
+
+fn named_event(event: &EgressHostEventRecord) -> bool {
+    event.sni.is_some() || event.dns_qname.is_some()
+}
+
+/// finding #4：同一條連線的 conntrack 列（NEW／DESTROY，無名）與 tshark 列（ClientHello／DNS，有名）分開記錄。
+/// 無名列若與同五元組（協定、容器端位址、遠端位址）的名稱證據關聯，改以該名稱取代；關聯規則：
+/// - 名稱證據不晚於無名列 [`CONNECTION_NAME_LEAD_MS`] 出現（DESTROY 可在名稱之後很久才出現，故不限過去）；
+/// - 同五元組出現多個不同名稱時逐一保留，判定時每個名稱都必須放行（寧誤報）。
+///
+/// 沒有任何可關聯名稱者保留原列，仍依 IP 白名單判定，不因此被遮蔽。名稱列本身原樣保留。
+fn join_connection_names(events: &[EgressHostEventRecord]) -> Vec<EgressHostEventRecord> {
+    type Key = (String, String, String);
+    let key = |event: &EgressHostEventRecord| -> Key {
+        (
+            event.proto.clone(),
+            event.container_addr.clone(),
+            event.remote_addr.clone(),
+        )
+    };
+    let mut names: BTreeMap<Key, Vec<(u64, NameEvidence)>> = BTreeMap::new();
+    for event in events.iter().filter(|event| named_event(event)) {
+        names.entry(key(event)).or_default().push((
+            event.observed_unix_ms,
+            (event.sni.clone(), event.dns_qname.clone()),
+        ));
+    }
+    let mut joined = Vec::with_capacity(events.len());
+    for event in events {
+        if named_event(event) {
+            joined.push(event.clone());
+            continue;
+        }
+        let limit = event
+            .observed_unix_ms
+            .saturating_add(CONNECTION_NAME_LEAD_MS);
+        let candidates: BTreeSet<NameEvidence> = names
+            .get(&key(event))
+            .into_iter()
+            .flatten()
+            .filter(|(at, _)| *at <= limit)
+            .map(|(_, evidence)| evidence.clone())
+            .collect();
+        if candidates.is_empty() {
+            joined.push(event.clone());
+            continue;
+        }
+        for (sni, dns_qname) in candidates {
+            joined.push(EgressHostEventRecord {
+                sni,
+                dns_qname,
+                ..event.clone()
+            });
+        }
+    }
+    joined
 }
 
 fn host_event_belongs_to(

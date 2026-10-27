@@ -265,6 +265,83 @@ fn m5_egr10_store_chain_and_attribution_counterexamples() {
     assert!(container_verdict(&connection, window, &[host], &[event]).is_empty());
 }
 
+// finding #4：正式擷取中 conntrack NEW／DESTROY 列沒有 SNI，tshark 另列同五元組的 ClientHello。
+// 合法代理連線的無名列必須與名稱列關聯，不得因遠端 IP 不在 job 白名單而誤判 job／容器層違規。
+#[test]
+fn m5_egr10_unnamed_conntrack_rows_join_connection_name() {
+    let connection = egr_two_job_store();
+    let window = (1000, 2000);
+    let remote = "203.0.113.8:443";
+    sample_proc_net(
+        &connection,
+        true,
+        "tcp",
+        &proc_text(&[
+            proc_row(
+                &hex_v4([172, 17, 0, 2], 41001),
+                &hex_v4([192, 0, 2, 1], 443),
+                "01",
+                24100,
+            ),
+            proc_row(
+                &hex_v4([172, 17, 0, 2], 41002),
+                &hex_v4([192, 0, 2, 2], 443),
+                "01",
+                24101,
+            ),
+            proc_row(
+                &hex_v4([172, 17, 0, 2], 41003),
+                &hex_v4([203, 0, 113, 8], 443),
+                "01",
+                23014,
+            ),
+        ]),
+        1500,
+    )
+    .unwrap();
+    let event = thala_store::write::record_judgment_proxy_event(
+        &connection,
+        &proxy("172.17.0.2:41003", remote, window),
+    )
+    .unwrap();
+    let row = |at: u64, container: &str, remote: &str, sni: Option<&str>| EgressHostEventRecord {
+        observed_unix_ms: at,
+        container_addr: container.into(),
+        remote_addr: remote.into(),
+        proto: "tcp".into(),
+        sni: sni.map(Into::into),
+        dns_qname: None,
+        session: "unit".into(),
+    };
+    let events = vec![
+        row(1400, "172.17.0.2:41003", remote, None), // conntrack NEW（無名）
+        row(1405, "172.17.0.2:41003", remote, Some(JEV_ENDPOINT_HOST)), // tshark ClientHello
+        row(1900, "172.17.0.2:41003", remote, None), // conntrack DESTROY（無名）
+    ];
+    for job in [egr_job(), egr_job_two()] {
+        assert_eq!(
+            job_verdict(
+                &connection,
+                &job,
+                window,
+                &events,
+                std::slice::from_ref(&event),
+                &BTreeSet::new()
+            ),
+            EgressVerdict::Clean
+        );
+    }
+    assert!(
+        container_verdict(&connection, window, &events, std::slice::from_ref(&event)).is_empty()
+    );
+    // 反例：同樣無名、沒有任何名稱證據的連線仍以 IP 白名單判定（不得被關聯遮蔽）。
+    let unnamed = vec![row(1400, "172.17.0.2:41004", "198.51.100.9:443", None)];
+    assert!(matches!(
+        job_verdict(&connection, &egr_job(), window, &unnamed, &[], &BTreeSet::new()),
+        EgressVerdict::Violation { job: Some(ref found), .. } if *found == egr_job()
+    ));
+}
+
 #[test]
 fn m5_egr11_unmatched_provider_is_never_clean() {
     let connection = egr_two_job_store();
@@ -712,6 +789,8 @@ fn m5_egr10_provider_egress_attributed_to_daemon_not_job() {
                 &proxy(&locals[2], &format!("{gateway}:443"), window),
             )
             .unwrap();
+            // finding #4：job 白名單不含 gateway（真實 job 的白名單只有 harness 主機名解析出的 IP）；
+            // 代理連線的 conntrack 無名列必須靠同五元組的 ClientHello 名稱關聯，才能判 Clean。
             for job in [egr_job(), egr_job_two()] {
                 assert_eq!(
                     job_verdict(
@@ -720,19 +799,12 @@ fn m5_egr10_provider_egress_attributed_to_daemon_not_job() {
                         window,
                         events,
                         std::slice::from_ref(&event),
-                        &BTreeSet::from([gateway.into()])
+                        &BTreeSet::new()
                     ),
                     EgressVerdict::Clean
                 );
                 assert!(matches!(
-                    job_verdict(
-                        connection,
-                        &job,
-                        window,
-                        events,
-                        &[],
-                        &BTreeSet::from([gateway.into()])
-                    ),
+                    job_verdict(connection, &job, window, events, &[], &BTreeSet::new()),
                     EgressVerdict::Violation { .. }
                 ));
             }

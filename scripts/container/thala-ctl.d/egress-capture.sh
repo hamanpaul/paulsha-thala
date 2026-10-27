@@ -100,6 +100,8 @@ thala_ctl_egress_capture_abort() {
 
 # 正式 start 的串流轉換器。conntrack 必須有 -o timestamp；tshark 只輸出白名單欄位，
 # 不依賴 tcpdump 摘要猜測 SNI、不以轉換時鐘補事件時間，也不等 EOF 才交付證據。
+# conntrack 列恆為無名（sni／dns_qname 皆 null）、ClientHello／DNS 另列一筆；JSONL 保留兩種原始列，
+# 同五元組的名稱關聯在判定端完成（thala-daemon trial_sampler::join_connection_names，finding #4）。
 thala_ctl_egress_capture_decode() {
   local py_script
   read -r -d '' py_script <<'PY' || true

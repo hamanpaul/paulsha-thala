@@ -3377,6 +3377,87 @@ mod tests {
     }
 
     #[test]
+    fn m4_permission_403_backs_off_to_reset_without_a_throttle_event() {
+        // M4 回歸（審查 #3b）：權限型 403 帶 x-ratelimit-reset（now 之後 50 分鐘）、無 Retry-After，
+        // remaining 非 0 時不是限流：退避到 reset、不記事件；同樣 403 但 remaining 為 0 才算限流。
+        let key = ForgeObjectKey("provider:github".into());
+        let permission_403 = |headers: &str| {
+            let raw = format!(
+                "HTTP/1.1 403 Fixture\r\n{headers}\r\n{}",
+                r#"{"message":"Resource not accessible by integration"}"#
+            );
+            parse_gh_response(&key, raw.as_bytes(), false).unwrap()
+        };
+        let not_exhausted =
+            || permission_403("X-RateLimit-Remaining: 4999\r\nX-RateLimit-Reset: 4000\r\n");
+        let parsed = not_exhausted();
+        assert_eq!(
+            parsed.response,
+            ForgeResponseKind::Forbidden {
+                retry_after_secs: None,
+                reset_unix: Some(4_000),
+            }
+        );
+        assert!(
+            !parsed.rate_limited,
+            "permission 403 with quota left is not a throttle"
+        );
+
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        request(&connection, "provider:github");
+        let port = ScriptedForgePort::new([not_exhausted(), not_exhausted()]);
+        service_pending(&connection, &access(5), 1_000, &port).unwrap();
+        assert_eq!(port.seen_etags.lock().unwrap().len(), 1);
+        assert_eq!(
+            thala_store::facts::load_external_api_budget(&connection, 1_001, 5, 3_600)
+                .unwrap()
+                .backoff_until_unix,
+            Some(4_000),
+            "M4 backoff: wait until x-ratelimit-reset"
+        );
+        assert!(
+            thala_store::facts::load_provider_throttle_events(&connection)
+                .unwrap()
+                .is_empty(),
+            "permission 403 must not persist a throttle event"
+        );
+        service_pending(&connection, &access(5), 3_999, &port).unwrap();
+        assert_eq!(
+            port.seen_etags.lock().unwrap().len(),
+            1,
+            "gh must not be called again before reset"
+        );
+        service_pending(&connection, &access(5), 4_000, &port).unwrap();
+        assert_eq!(
+            port.seen_etags.lock().unwrap().len(),
+            2,
+            "gh is retried once x-ratelimit-reset has passed"
+        );
+
+        // 反例：同樣的權限訊息，但 x-ratelimit-remaining 為 0，判定為限流並記一筆事件。
+        let exhausted = permission_403("X-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: 4000\r\n");
+        assert!(exhausted.rate_limited);
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        request(&connection, "provider:github");
+        let port = ScriptedForgePort::new([exhausted]);
+        service_pending(&connection, &access(5), 1_000, &port).unwrap();
+        assert_eq!(
+            thala_store::facts::load_external_api_budget(&connection, 1_001, 5, 3_600)
+                .unwrap()
+                .backoff_until_unix,
+            Some(4_000)
+        );
+        let events = thala_store::facts::load_provider_throttle_events(&connection).unwrap();
+        assert_eq!(
+            events.len(),
+            1,
+            "exhausted quota must persist one throttle event"
+        );
+        assert_eq!(events[0].observed_unix, 1_000);
+        assert_eq!(events[0].retry_after_secs, None);
+    }
+
+    #[test]
     fn s8_issue_key_forge_path_unconditional_and_carried() {
         ghr8_endpoint_cases();
         ghr8_issue_body_cases();

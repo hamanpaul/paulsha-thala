@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """F-GHR4～F-GHR6 真 token 驗收（RC 容器；需 root 與真憑證，由編排者實跑）。
 
+F-GHR4 走 `pr:` key（repos／pulls 端點，SP4 已驗會回 304）：需要一個相依既有 PR 的 claim
+（--pr-claim），由 Core 對該 claim 產生的 dependency 請求觸發，腳本只觀測、不呼叫 refresh。
+
 本檔只準備證據腳本與 --self-test。self-test 注入假命令執行器，不呼叫 docker、
 不讀 token 檔、不發 GitHub 請求。實機 PASS 由編排者取得，證據寫入 --out。
 WP15-14 會在此檔續寫 F-GHR7。
@@ -37,7 +40,7 @@ TOKEN_SHAPES = (
     re.compile('github' + '_pat_'),
 )
 OBSERVE_SOURCE = r'''
-import json, sqlite3, time
+import json, sqlite3, sys, time
 from pathlib import Path
 connection = sqlite3.connect('file:/state/state.db?mode=ro', uri=True, timeout=5)
 try:
@@ -48,6 +51,11 @@ try:
         'SELECT requests, not_modified FROM forge_api_windows WHERE window_start_unix = ?',
         (window,)).fetchone()
     snapshots = connection.execute('SELECT COUNT(*) FROM snapshots').fetchone()[0]
+    pr_claim = sys.argv[1] if len(sys.argv) > 1 else ''
+    pr_served = connection.execute(
+        "SELECT COUNT(*) FROM forge_refresh_requests "
+        "WHERE claim_id = ? AND object_key LIKE 'pr:%' AND served_seq IS NOT NULL",
+        (pr_claim,)).fetchone()[0]
     manual = connection.execute(
         "SELECT requested_seq, served_seq FROM forge_refresh_requests "
         "WHERE object_key = 'provider:github' AND reason = 'manual' "
@@ -73,6 +81,7 @@ print(json.dumps({
     'requests': 0 if row is None else int(row[0]),
     'not_modified': 0 if row is None else int(row[1]),
     'snapshots': int(snapshots),
+    'pr_served': int(pr_served),
     'window_start_unix': window,
     'manual_seq': None if manual is None else int(manual[0]),
     'manual_served': bool(manual is not None and manual[1] is not None),
@@ -82,9 +91,8 @@ print(json.dumps({
 '''
 NO_304_NOTE = (
     '未觀測到 304：第二次 refresh 的 not_modified 沒有增加 1，或 snapshots 列數增加。'
-    'refresh --forge 只建立 provider:github 請求，端點是 rate_limit；'
-    'SP4 只驗證過 repos 與 pulls 端點的 304。'
-    '本腳本不改用其他 key，留給編排者裁決。'
+    '本驗收只看相依 claim 的 pr: 請求（repos／pulls 端點，SP4 已驗會回 304），'
+    '不使用 provider:github 的 rate_limit 端點。'
 )
 
 
@@ -130,9 +138,9 @@ def counts_of(payload):
     return counted
 
 
-def observe_argv(container):
+def observe_argv(container, pr_claim=''):
     return ['docker', 'exec', '-i', '--user', 'thala-core', container,
-            'python3', '-c', 'import sys; exec(sys.stdin.read())']
+            'python3', '-c', 'import sys; exec(sys.stdin.read())', pr_claim]
 
 
 def image_argv(container):
@@ -170,8 +178,8 @@ def make_executor(container):
     return execute
 
 
-def read_observe(executor, container):
-    result = executor(observe_argv(container), input=OBSERVE_SOURCE, timeout=30)
+def read_observe(executor, container, pr_claim=''):
+    result = executor(observe_argv(container, pr_claim), input=OBSERVE_SOURCE, timeout=30)
     refuse_secret(result.stdout, '', scan_account=False)
     refuse_secret(result.stderr, '', scan_account=False)
     if result.returncode != 0:
@@ -186,6 +194,9 @@ def read_observe(executor, container):
     if not isinstance(account, str):
         raise ObserveError('account')
     counts_of(payload)
+    served = payload.get('pr_served')
+    if isinstance(served, bool) or not isinstance(served, int) or served < 0:
+        raise ObserveError('pr_served')
     seq = payload.get('manual_seq')
     if seq is not None and (isinstance(seq, bool) or not isinstance(seq, int)):
         raise ObserveError('manual_seq')
@@ -234,20 +245,11 @@ def run_thala(executor, argv, account):
     return checked_output(executor(argv, timeout=120), account)
 
 
-def served_since(previous, current):
-    seq = current.get('manual_seq')
-    if not current.get('manual_served') or seq is None:
-        return False
-    if previous.get('manual_seq') != seq:
-        return True
-    return not previous.get('manual_served')
-
-
-def wait_served(executor, container, previous, _account, sleep):
-    # 帳號取自這次觀測 JSON，不能拿該欄位跟自己比對。
+def wait_pr_served(executor, container, pr_claim, target, sleep):
+    # 相依 claim 的 pr: dependency 請求被服務的累計數達 target 才算完成一次 pr: 刷新。
     for _ in range(SERVICE_POLLS):
-        current = read_observe(executor, container)
-        if served_since(previous, current):
+        current = read_observe(executor, container, pr_claim)
+        if current['pr_served'] >= target:
             return current
         sleep(1)
     return None
@@ -347,7 +349,7 @@ def evidence_for(fixture, image_id, build_id, started, clock, before, after, ver
 def run_fixture(args, executor, sleep, clock):
     fixture = args.fixture
     started = stamp(clock)
-    observed = read_observe(executor, args.container)
+    observed = read_observe(executor, args.container, getattr(args, 'pr_claim', ''))
     account = observed.get('account') or ''
     image_id, build_id, identity_ok = read_identity(executor, args.container, account)
     before = counts_of(observed)
@@ -368,35 +370,29 @@ def run_fixture(args, executor, sleep, clock):
 
 def run_refresh(args, executor, sleep, clock, account, image_id, build_id, started, observed):
     fixture = args.fixture
-    first = refresh_once(executor, args.container, observed, account, sleep)
+    base = observed['pr_served']
+    first = wait_pr_served(executor, args.container, args.pr_claim, base + 1, sleep)
     if first is None:
         after = counts_of(observed)
         return emit(args.out, evidence_for(
             fixture, image_id, build_id, started, clock, after, after, 'FAIL',
-            'forge worker 未在時限內服務完 refresh --forge。不改用其他 key。'), account)
-    second = refresh_once(executor, args.container, first, account, sleep)
+            'forge worker 未在時限內服務相依 claim 的第一次 pr: 請求。不改用 provider:github key。'), account)
+    second = wait_pr_served(executor, args.container, args.pr_claim, base + 2, sleep)
     before = counts_of(observed)
     mid = counts_of(first)
     if second is None:
         return emit(args.out, evidence_for(
             fixture, image_id, build_id, started, clock, before, mid, 'FAIL',
-            'forge worker 未在時限內服務完第二次 refresh --forge。不改用其他 key。', mid), account)
+            'forge worker 未在時限內服務相依 claim 的第二次 pr: 請求。不改用 provider:github key。', mid), account)
     after = counts_of(second)
     if after['not_modified'] == mid['not_modified'] + 1 and after['snapshots'] == mid['snapshots']:
-        note = '第二次 refresh 的 not_modified 增加 1，snapshots 列數不變。'
+        note = '第二次 pr: 刷新的 not_modified 增加 1，snapshots 列數不變。'
         verdict = 'PASS'
     else:
         note = NO_304_NOTE
         verdict = 'FAIL'
     return emit(args.out, evidence_for(
         fixture, image_id, build_id, started, clock, before, after, verdict, note, mid), account)
-
-
-def refresh_once(executor, container, previous, account, sleep):
-    result = run_thala(executor, ['thala-ctl', 'exec', 'refresh', '--forge'], account)
-    if unwrap_json(result) is None:
-        return None
-    return wait_served(executor, container, previous, account, sleep)
 
 
 def run_budget(args, executor, sleep, clock, account, image_id, build_id, started, before):
@@ -471,8 +467,9 @@ def build_parser():
     common.add_argument('--container', required=True)
     common.add_argument('--out', required=True, type=Path)
     commands = parser.add_subparsers(dest='fixture')
-    commands.add_parser('s8_real_conditional_refresh_304_reuses_snapshot', parents=[common],
-                        help='F-GHR4：兩次 refresh --forge，期望第二次 304 重用 snapshot')
+    refresh = commands.add_parser('s8_real_conditional_refresh_304_reuses_snapshot', parents=[common],
+                                  help='F-GHR4：相依既有 PR 的 claim 觸發兩次 pr: 刷新，期望第二次 304 重用 snapshot')
+    refresh.add_argument('--pr-claim', required=True, help='相依既有 PR 的 claim id')
     budget = commands.add_parser('s8_real_budget_exhausted_defers_only_dependent', parents=[common],
                                  help='F-GHR5：額度耗盡只讓相依 claim waiting')
     budget.add_argument('--dependent-claim', required=True)
@@ -494,6 +491,9 @@ def main(argv=None, *, executor=None, sleep=None, clock=None):
     if args.self_test:
         return self_test()
     if args.fixture not in FIXTURES:
+        parser.print_usage(sys.stderr)
+        return 2
+    if args.fixture == FIXTURES[0] and not re.fullmatch(r'[A-Za-z0-9_.~-]{1,128}', args.pr_claim):
         parser.print_usage(sys.stderr)
         return 2
     if args.fixture == FIXTURES[1] and args.dependent_claim == args.unrelated_claim:
@@ -523,10 +523,32 @@ class Scripted:
         self.refresh_calls = 0
         self.status_calls = 0
         self.pending = 0
+        self.pr_polls = 0
         self.calls = []
 
-    def payload(self, served):
+    def pr_state(self):
+        # 每次帶 pr claim 的觀測推進一格：第 2 次起第一個 pr: 請求被服務（200，新 snapshot），
+        # 第 4 次起第二個被服務（pass：304；fail：又下載一份 snapshot；never：永不服務）。
+        self.pr_polls += 1
+        served = 0
+        if self.mode != 'ghr4-never' and self.pr_polls >= 2:
+            served = 1
+            if self.pr_polls == 2:
+                self.requests += 1
+                self.snapshots += 1
+        if self.mode != 'ghr4-never' and self.pr_polls >= 4:
+            served = 2
+            if self.pr_polls == 4:
+                self.requests += 1
+                if self.mode == 'ghr4-pass':
+                    self.not_modified += 1
+                else:
+                    self.snapshots += 1
+        return served
+
+    def payload(self, served, pr_served=0):
         return {
+            'pr_served': pr_served,
             'account': self.account,
             'manual_seq': self.manual_seq,
             'manual_served': served,
@@ -552,7 +574,10 @@ class Scripted:
                 self.pending -= 1
                 served = self.pending == 0
                 self.manual_served = served
-            return CommandResult(0, json.dumps(self.payload(served)), '')
+            pr_served = 0
+            if self.mode.startswith('ghr4') and argv[-1] == 'pr-claim-1':
+                pr_served = self.pr_state()
+            return CommandResult(0, json.dumps(self.payload(served, pr_served)), '')
         if argv[:3] == ['thala-ctl', 'exec', 'refresh']:
             return self.refresh()
         if argv[:3] == ['thala-ctl', 'exec', 'doctor']:
@@ -669,11 +694,16 @@ def self_test():
                                '--container', 'fixture-container', '--out', 'unused-out'])
         if usage_code != 2:
             failures.append('missing-claim-args')
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            pr_usage = main([FIXTURES[0], '--container', 'fixture-container', '--out', 'unused-out'])
+        if pr_usage != 2:
+            failures.append('missing-pr-claim')
         cases = (
-            ('ghr4-pass', 's8_real_conditional_refresh_304_reuses_snapshot', 0, (), 0, 'PASS', True),
-            ('ghr4-fail', 's8_real_conditional_refresh_304_reuses_snapshot', 0, (), 1, 'FAIL', True),
-            ('ghr4-pass', 's8_real_conditional_refresh_304_reuses_snapshot', 18, (), 0, 'PASS', True),
-            ('ghr4-pass', 's8_real_conditional_refresh_304_reuses_snapshot', 19, (), 3, 'REFUSED', False),
+            ('ghr4-pass', 's8_real_conditional_refresh_304_reuses_snapshot', 0, ('--pr-claim', 'pr-claim-1'), 0, 'PASS', False),
+            ('ghr4-fail', 's8_real_conditional_refresh_304_reuses_snapshot', 0, ('--pr-claim', 'pr-claim-1'), 1, 'FAIL', False),
+            ('ghr4-never', 's8_real_conditional_refresh_304_reuses_snapshot', 0, ('--pr-claim', 'pr-claim-1'), 1, 'FAIL', False),
+            ('ghr4-pass', 's8_real_conditional_refresh_304_reuses_snapshot', 18, ('--pr-claim', 'pr-claim-1'), 0, 'PASS', False),
+            ('ghr4-pass', 's8_real_conditional_refresh_304_reuses_snapshot', 19, ('--pr-claim', 'pr-claim-1'), 3, 'REFUSED', False),
             ('ghr5-pass', 's8_real_budget_exhausted_defers_only_dependent', 20,
              ('--dependent-claim', 'dep-claim', '--unrelated-claim', 'other-claim'), 0, 'PASS', True),
             ('ghr5-fail', 's8_real_budget_exhausted_defers_only_dependent', 0,
@@ -713,11 +743,18 @@ def self_test():
                     failures.append('ghr4-delta')
                 if body['after']['snapshots'] != body['mid']['snapshots']:
                     failures.append('ghr4-snapshots')
-                if executor.refresh_calls != 2:
-                    failures.append('ghr4-refresh-count')
+            if mode.startswith('ghr4') and verdict != 'REFUSED':
+                # 退化防線：F-GHR4 不得再走 provider:github（refresh --forge／rate_limit）。
+                if executor.refresh_calls != 0 or any('refresh' in call for call in executor.calls):
+                    failures.append(mode + '-refresh-forge')
+                observes = [call for call in executor.calls if 'python3' in call]
+                if not observes or any(call[-1] != 'pr-claim-1' for call in observes):
+                    failures.append(mode + '-pr-claim-arg')
             if mode == 'ghr4-fail':
-                if 'rate_limit' not in body['note'] or '不改用其他 key' not in body['note']:
+                if 'pr:' not in body['note'] or 'rate_limit' not in body['note']:
                     failures.append('ghr4-note')
+            if mode == 'ghr4-never' and 'pr:' not in body['note']:
+                failures.append('ghr4-never-note')
             if mode == 'ghr5-fail' and 'ForgeBudgetExhausted' not in body['note']:
                 failures.append('ghr5-note')
             if mode in ('ghr5-closed', 'ghr5-global-stop') and '無關 claim' not in body['note']:
@@ -738,7 +775,7 @@ def self_test():
                              clock=lambda: 1_700_000_000)
         if same_code != 2:
             failures.append('same-claim-args')
-        code, visible, files, executor = run_scripted('leak-token', FIXTURES[0], 0)
+        code, visible, files, executor = run_scripted('leak-token', FIXTURES[2], 0)
         sample = 'gh' + 'p_' + 'selftest'
         if code != 4 or files or sample in visible or 'output_scan refused' not in visible:
             failures.append('redact-token')

@@ -50,7 +50,7 @@ daemon 設定的 `forge` 記錄範例如下，`repo_slug` 換成凍結的 `sourc
 
 J13 preflight 第 18 項以該 token 對凍結 `source_repo` 的既有 issue 做 GET，僅看狀態碼以確認 `issues:read` 可讀，**不驗範圍上限**（m5-owner-33），也不把 token 稱為已驗證權限上限的唯讀 PAT。同項還須核對凍結的 `follow_up_issue_authors`、`follow_up_check_max_age_secs` 與 `break_glass_event_gap_secs`；作者白名單不得為空。owner 所需簽核統一批次處理（m5-owner-51）。
 
-forge 只發 GET。`provider:github` 健康檢查使用 `repos/<owner>/<repo>`；issue 讀回使用 `repos/<owner>/<repo>/issues/<n>`，一律無條件請求。依 §11.1 第 3 點，小量驗證維持 ≤20 次／小時；收到 secondary limit 時遵守 `Retry-After` 與退避，避免立即重試。SP4 於 2026-10-26 的實測顯示：304 不計 GitHub rate limit，但 Thala 的 hourly budget 在發請求前預扣，304 照扣，不能視為免費刷新。證據與實測範圍見 [M5 spikes 的 SP4](../m5-spikes.md#sp4-github-304-與條件請求wp15t1-前完成)；該次小量實測未觸發 secondary limit。
+forge 只發 GET。`provider:github` 健康檢查使用 `rate_limit`（不計 rate limit，SP4 未驗其 304）；PR 刷新（`pr:` key）使用 `repos/<owner>/<repo>/pulls/<n>`，SP4 已驗會回 304，F-GHR4 驗收即走此路徑（`docker/tests/m5_github_real.py` 以 `--pr-claim` 指定相依既有 PR 的 claim，只觀測 Core 產生的 dependency 請求，不呼叫 `refresh --forge`）；issue 讀回使用 `repos/<owner>/<repo>/issues/<n>`，一律無條件請求。依 §11.1 第 3 點，小量驗證維持 ≤20 次／小時；收到 secondary limit 時遵守 `Retry-After` 與退避，避免立即重試。SP4 於 2026-10-26 的實測顯示：304 不計 GitHub rate limit，但 Thala 的 hourly budget 在發請求前預扣，304 照扣，不能視為免費刷新。證據與實測範圍見 [M5 spikes 的 SP4](../m5-spikes.md#sp4-github-304-與條件請求wp15t1-前完成)；該次小量實測未觸發 secondary limit。
 
 agent 代 owner 帳號在 GitHub 建立 issue／comment／PR 時，內文一律註明 agent（harness）與模型（m5-owner-60），例如 `agent（harness）：<harness>；模型：<model>`。這些建立動作由 host 端依授權執行；forge 的 GET 限制持續適用。
 

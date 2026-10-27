@@ -2391,7 +2391,9 @@ fn quota_from_observation(
         {
             (QuotaWindowKind::FiveHour, 100)
         }
-        JobOutcome::Failed(FailureClass::RateLimited)
+        // F-COP4（審查 #3）：429 後卡住的 job 會被 wrapper 逾時，job 分類仍為 Timeout；
+        // 限流冷卻只看 marker，與 RateLimited 同一投影（classify_failure 不改）。
+        JobOutcome::Failed(FailureClass::RateLimited | FailureClass::Timeout)
             if markers.contains(&FailureMarker::RateLimited) =>
         {
             let mut updated = merge_quota_windows(previous, &[], observed_unix, weekly_ttl_secs);
@@ -2963,6 +2965,59 @@ mod tests {
         assert_eq!(updated.rate_limited_retry_after_secs, Some(30));
         assert_eq!(updated.observed_unix, Some(1_000));
         assert_eq!(updated.valid_until_unix, Some(1_030));
+    }
+
+    #[test]
+    fn s17_1_timeout_with_rate_limit_marker_projects_cooldown_without_changing_class() {
+        // 審查 #3（F-COP4）：wrapper 逾時的 job 分類仍為 Timeout，但 429 marker 必須寫入限流冷卻；
+        // 沒有 429 marker 的逾時不得投影冷卻。
+        let previous = thala_domain::resource::SubscriptionAvailability {
+            subscription: "copilot".into(),
+            agent_model: AgentModel {
+                harness: "copilot".into(),
+                model: "mai-code-1.1-flash".into(),
+            },
+            weekly_remaining_pct: None,
+            five_hour_exhausted: false,
+            rate_limited_retry_after_secs: None,
+            credential_ok: true,
+            cli_present: true,
+            weekly_reset_unix: None,
+            five_hour_reset_unix: None,
+            observed_unix: None,
+            valid_until_unix: None,
+            weekly_observed_unix: None,
+            five_hour_observed_unix: None,
+        };
+        let mut rate_limited = BTreeSet::new();
+        rate_limited.insert(thala_domain::agent::FailureMarker::RateLimited);
+        let updated = quota_from_observation(
+            &previous,
+            &JobOutcome::Failed(FailureClass::Timeout),
+            &rate_limited,
+            1_000,
+            None,
+            21600,
+        )
+        .expect("429 marker on a timed-out job projects a cooldown");
+        assert_eq!(updated.rate_limited_retry_after_secs, Some(3600));
+        assert_eq!(updated.observed_unix, Some(1_000));
+        assert_eq!(updated.valid_until_unix, Some(4_600));
+
+        let mut unparseable = BTreeSet::new();
+        unparseable.insert(thala_domain::agent::FailureMarker::OutputUnparseable);
+        assert!(
+            quota_from_observation(
+                &previous,
+                &JobOutcome::Failed(FailureClass::Timeout),
+                &unparseable,
+                1_000,
+                None,
+                21600,
+            )
+            .is_none(),
+            "a plain timeout without a rate-limit marker must not cool the subscription"
+        );
     }
 
     fn capability_fixture() -> (SnapshotBody, AgentModel) {

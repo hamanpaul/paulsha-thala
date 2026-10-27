@@ -300,6 +300,185 @@ fn m5_cop7_harness_kind_copilot_exhaustive_and_fake_run_completes() {
     assert_eq!(mismatch, None);
 }
 
+#[test]
+#[cfg(unix)]
+fn s17_1_copilot_429_hang_harvest_cools_subscription() {
+    // F-COP4（審查 #3）：fake copilot 輸出 429 後不退出 → wrapper 逾時 → Core harvest。
+    // job 分類仍為 timeout（classify_failure 不變），但 copilot 的限流冷卻投影必須寫入，
+    // discovery 不得再把 copilot 列為可派。
+    let runtime = common::TestRuntime::new().expect("create isolated test runtime");
+    let scenario = runtime
+        .write_scenario(&json!({
+            "paid_call": false,
+            "copilot_version": "copilot 1.0.59",
+            "model_by_harness": {"copilot": "mai-code-1.1-flash"},
+            "stdout": "429 rate limit",
+            "sleep_secs": 30
+        }))
+        .expect("write hanging 429 fake Copilot scenario");
+    let fake_environment = runtime
+        .fake_harness_env("copilot", &scenario)
+        .expect("build hanging 429 Copilot environment");
+
+    let mut config = common::daemon_config(&runtime).expect("build isolated daemon config");
+    config.tick_interval_ms = 10;
+    config.job_timeout_secs.insert(Persona::Builder, 1);
+    let copilot = config
+        .harness_tables
+        .iter_mut()
+        .find(|table| table.harness == HarnessKind::Copilot)
+        .expect("shipped Copilot table");
+    copilot.dispatch_enabled = true;
+    copilot.identity_pointer = Some(thala_daemon::agents::copilot::COPILOT_IDENTITY_POINTER.into());
+
+    let credential =
+        std::path::Path::new(&config.paths.credential_source_dir).join("copilot/token");
+    fs::create_dir_all(credential.parent().expect("credential parent"))
+        .expect("create temporary credential source");
+    fs::write(&credential, "github_pat_fake_test_fixture")
+        .expect("write disposable fixture credential");
+    common::launch::add_fake_harness_environment(&mut config, fake_environment);
+
+    let connection = common::launch::open_test_store(&runtime).expect("open fixture store");
+    let runtime_instance_id = "ri-m5-copilot-429-hang";
+    thala_store::write::record_runtime_instance(
+        &connection,
+        RuntimeInstanceSource::Injected,
+        runtime_instance_id,
+        now_unix(),
+    )
+    .expect("record fixture runtime instance");
+    let head = thala_git::cli::GitCli::open(&runtime.repo_dir)
+        .expect("open isolated Git repository")
+        .head_commit(&runtime.repo_dir)
+        .expect("read isolated Git HEAD")
+        .expect("fixture repository has a HEAD");
+    let model = AgentModel {
+        harness: "copilot".into(),
+        model: "mai-code-1.1-flash".into(),
+    };
+    let discovery = DiscoveryRecord {
+        harness: HarnessKind::Copilot,
+        unavailable_reason: None,
+        cli_present: true,
+        version: Some("copilot 1.0.59".into()),
+        available_models: vec![model.model.clone()],
+        login: LoginState::LoggedIn,
+        quota_readable: false,
+        skill_support: SkillSupport::Unknown,
+        signals: Default::default(),
+        observed_unix: now_unix(),
+        login_failure_valid_until_unix: None,
+    };
+    common::skills::create_skill(
+        std::path::Path::new(&runtime.paths.skills_root),
+        "paulsha-conventions",
+    )
+    .expect("create disposable fixture skill");
+    let skill_list = thala_daemon::skills::scan_skill_root(
+        std::path::Path::new(&runtime.paths.skills_root),
+        std::path::Path::new(&runtime.paths.skill_cache_root),
+        Seq(0),
+    )
+    .expect("scan disposable fixture skills");
+    let job = install_ready_copilot_job(&connection, head, model, discovery, skill_list);
+
+    let mut wrappers = Vec::new();
+    let mut doctor_entries = Vec::new();
+    let launch_refresh = thala_daemon::launch::launch_ready_jobs(
+        &config,
+        &connection,
+        runtime_instance_id,
+        Some(JobIsolation::SameUidOptIn),
+        &BTreeMap::from([(HarnessKind::Copilot, discovery_record(&connection, &job))]),
+        &mut doctor_entries,
+        &mut wrappers,
+        &common::launch::TestProcessTree::new(),
+    )
+    .expect("launch hanging 429 Copilot job");
+    assert!(
+        launch_refresh.is_empty(),
+        "Copilot discovery remained fresh"
+    );
+    assert_eq!(wrappers.len(), 1, "one Copilot job reached launch");
+    // 逾時的 wrapper 會被 kill；等它結束後才有 terminal 與確認的程序樹結束。
+    wait_for_wrappers(&mut wrappers);
+
+    let mut core = common::core_loop::spawn_core(&runtime, &config, runtime_instance_id)
+        .expect("spawn real Core for collect and harvest");
+    core.wait_for_runtime_identity()
+        .expect("Core publishes its runtime identity");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let collected: bool = connection
+            .query_row(
+                "SELECT terminal_collected FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+                rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+                |row| row.get(0),
+            )
+            .expect("read Copilot collection state");
+        if collected {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Core did not collect the timed-out Copilot job"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    core.request_stop().expect("request Core shutdown");
+    assert!(core.wait().expect("wait for Core").success());
+
+    let runtime_dir = std::path::Path::new(&config.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    let terminal: thala_domain::job::TerminalRecord =
+        thala_daemon::envelope_io::read_json(runtime_dir.join("terminal.json"))
+            .expect("read collected terminal");
+    assert!(
+        terminal.timed_out,
+        "the hung job must be cut off by the job timeout"
+    );
+    assert!(
+        terminal
+            .failure_markers
+            .contains(&thala_domain::agent::FailureMarker::RateLimited),
+        "the 429 printed before the hang must be observed"
+    );
+
+    // job 分類維持 timeout（不改 classify_failure）。
+    let failure: Option<String> = connection
+        .query_row(
+            "SELECT failure_class FROM job_results WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .expect("read harvested Copilot timeout result");
+    assert_eq!(failure.as_deref(), Some("timeout"));
+
+    // 冷卻投影：copilot 的 subscription 必須帶 rate_limited 冷卻，discovery 不得再派。
+    let now = now_unix();
+    let facts = thala_store::facts::load_claim_facts(&connection, &job.claim)
+        .expect("load Copilot claim facts after harvest");
+    let cooled = facts
+        .resources
+        .subscriptions
+        .iter()
+        .find(|availability| availability.agent_model == job.agent_model)
+        .expect("copilot subscription projected after the 429 timeout");
+    assert_eq!(cooled.rate_limited_retry_after_secs, Some(3600));
+    assert!(
+        cooled.valid_until_unix.is_some_and(|until| until > now),
+        "cooldown must still be in force: {cooled:?}"
+    );
+    assert!(
+        matches!(
+            thala_domain::resource::decide_availability(cooled),
+            thala_domain::resource::AvailabilityDecision::WaitingOnly { .. }
+        ),
+        "a cooling copilot subscription must not be dispatchable"
+    );
+}
+
 fn install_ready_copilot_job(
     connection: &thala_store::connection::Connection,
     head: thala_domain::ids::CommitId,

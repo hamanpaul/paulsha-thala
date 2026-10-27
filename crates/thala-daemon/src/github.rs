@@ -836,6 +836,7 @@ where
     Ok(RequestDisposition::Finished)
 }
 
+/// 只記錄限流回應（429；或 `parse_gh_response` 已判定為限流的 403，見 `forbidden_is_rate_limit`）。
 fn record_github_throttle(
     connection: &rusqlite::Connection,
     response: &ForgeResponseKind,
@@ -986,6 +987,7 @@ fn parse_gh_response(
     let etag = header_value("etag");
     let retry_after_secs = header_value("retry-after").and_then(|value| value.parse().ok());
     let reset_unix = header_value("x-ratelimit-reset").and_then(|value| value.parse().ok());
+    let remaining_exhausted = header_value("x-ratelimit-remaining").as_deref() == Some("0");
     if key.0.starts_with("issue:") {
         match status {
             200 if success => {
@@ -1030,7 +1032,14 @@ fn parse_gh_response(
         304 => ForgeResponseKind::NotModified,
         403 => ForgeResponseKind::Forbidden {
             retry_after_secs,
-            reset_unix,
+            // §9.7 第 4 點（審查 #3）：GitHub 每個已認證回應都帶 x-ratelimit-reset，權限型 403 也不例外。
+            // 只有可判定為限流的 403 才保留 reset；否則不會被記成 ProviderKind::Github 限流事件，
+            // 退避也不會被拉到 reset 時刻。
+            reset_unix: if forbidden_is_rate_limit(retry_after_secs, remaining_exhausted, body) {
+                reset_unix
+            } else {
+                None
+            },
         },
         429 => ForgeResponseKind::TooManyRequests {
             retry_after_secs,
@@ -1053,6 +1062,19 @@ fn parse_gh_response(
         body,
         issue: None,
     })
+}
+
+/// 403 是否為限流：Retry-After 存在、`x-ratelimit-remaining: 0`，或訊息含限流字樣（secondary／primary）。
+fn forbidden_is_rate_limit(
+    retry_after_secs: Option<u64>,
+    remaining_exhausted: bool,
+    body: &str,
+) -> bool {
+    if retry_after_secs.is_some() || remaining_exhausted {
+        return true;
+    }
+    let text = body.to_ascii_lowercase();
+    text.contains("secondary rate limit") || text.contains("rate limit exceeded")
 }
 
 fn pr_number_from_key(key: &ForgeObjectKey) -> Result<u64, ForgeError> {
@@ -3191,6 +3213,57 @@ mod tests {
             .unwrap();
             assert_eq!(parsed.response, expected, "unexpected PR status {status}");
             assert_eq!(parsed.issue, None);
+        }
+    }
+
+    #[test]
+    fn thr5_forbidden_keeps_retry_signal_only_for_rate_limits() {
+        // §9.7 第 4 點（審查 #3）：權限型 403 也會帶 x-ratelimit-reset，不得因此成為限流。
+        let key = ForgeObjectKey("provider:github".into());
+        let raw =
+            |headers: &str, body: &str| format!("HTTP/1.1 403 Fixture\r\n{headers}\r\n{body}");
+        let permission = r#"{"message":"Resource not accessible by integration"}"#;
+        let secondary = r#"{"message":"You have exceeded a secondary rate limit."}"#;
+        let primary = r#"{"message":"API rate limit exceeded for user."}"#;
+        let forbidden = |retry_after_secs, reset_unix| ForgeResponseKind::Forbidden {
+            retry_after_secs,
+            reset_unix,
+        };
+        let cases = [
+            // 權限錯誤＋reset：不是限流，不記事件、退避不採 reset。
+            (
+                "X-RateLimit-Reset: 4000\r\n",
+                permission,
+                forbidden(None, None),
+            ),
+            // secondary limit 以 Retry-After 判定，reset 一併保留。
+            (
+                "Retry-After: 120\r\nX-RateLimit-Reset: 4000\r\n",
+                secondary,
+                forbidden(Some(120), Some(4000)),
+            ),
+            // 無 Retry-After，但訊息含 secondary rate limit：視為限流。
+            (
+                "X-RateLimit-Reset: 4000\r\n",
+                secondary,
+                forbidden(None, Some(4000)),
+            ),
+            // primary limit：x-ratelimit-remaining 為 0。
+            (
+                "X-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: 4000\r\n",
+                primary,
+                forbidden(None, Some(4000)),
+            ),
+            // remaining 仍有餘量：只是權限錯誤。
+            (
+                "X-RateLimit-Remaining: 17\r\nX-RateLimit-Reset: 4000\r\n",
+                permission,
+                forbidden(None, None),
+            ),
+        ];
+        for (headers, body, expected) in cases {
+            let parsed = parse_gh_response(&key, raw(headers, body).as_bytes(), false).unwrap();
+            assert_eq!(parsed.response, expected, "{headers}{body}");
         }
     }
 

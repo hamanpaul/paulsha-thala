@@ -509,8 +509,11 @@ fn m5_thr5_github_secondary_limit_recorded_and_backoff() {
                 "body": {"message": "You have exceeded a secondary rate limit"}
             })
         } else {
+            // GitHub attaches x-ratelimit-reset to authenticated 403s too; a permission error
+            // carrying it must still be neither a throttle event nor a reset-length backoff.
             serde_json::json!({
                 "status": 403,
+                "reset_unix": 4_000,
                 "body": {"message": "Resource not accessible by integration"}
             })
         };
@@ -533,6 +536,24 @@ fn m5_thr5_github_secondary_limit_recorded_and_backoff() {
         let events = thala_store::facts::load_provider_throttle_events(&connection).unwrap();
         if !secondary_limit {
             assert!(events.is_empty(), "permission-only 403 is not a throttle");
+            // Ordinary failure backoff (60 s), not the x-ratelimit-reset value (4000).
+            service_configured_pending(&connection, &config, 1_059).unwrap();
+            assert_eq!(
+                calls(),
+                1,
+                "permission 403 must not wait for x-ratelimit-reset"
+            );
+            service_configured_pending(&connection, &config, 1_060).unwrap();
+            assert_eq!(
+                calls(),
+                2,
+                "permission 403 retries after the 60-second backoff"
+            );
+            assert!(
+                thala_store::facts::load_provider_throttle_events(&connection)
+                    .unwrap()
+                    .is_empty()
+            );
             continue;
         }
         assert_eq!(

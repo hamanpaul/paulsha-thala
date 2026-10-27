@@ -8,6 +8,8 @@
 //!    再於尚無未結束 span 時開 `suspension_spans`（試跑自身 ≥100% → `envelope_trial_usage`；未達但帳號耗盡 → `external_exhaustion`）。
 //!    已在跑的 job 不取消（不寫 `job_cancel_requests`）。手動暫停同樣關 intake 與派工，cause 為 `manual`（不扣 wall time）。
 //! 3. 觀測列每 300 秒寫一次（F-ENV5：一小時約 12 列），不是每 tick 一列。
+//!    累計用量以下限保護：本 tick 的占比不得低於凍結後已寫入觀測的高水位（對照臂暫時消失也不回跌），
+//!    這個下限每 tick 都影響回傳值與暫停判定。用量上升本身不另寫列。
 //!
 //! `resume` 不接受修改凍結的參數；覆核凍結、span、狀態版本後，同交易重算用量並更新 span 與閘門。
 //! 錯誤回 `StoreError`（tick）或 `CliError`（命令）；退出碼對應由 CLI 決定。
@@ -47,7 +49,6 @@ struct EnvelopeRowUsage {
     view: EnvelopeUsageView,
     thala_used: u64,
     control_used: u64,
-    prev_max_bp: u32,
     trial_over: bool,
 }
 
@@ -555,15 +556,12 @@ fn observe_frozen(
         .iter()
         .map(|view| view.observed_unix)
         .max();
+    // 寫列只看間隔（§9.6(4)、F-ENV5）。高水位下限已在 calculate_rows 套用，與是否寫列無關。
     let due = match last {
         None => true,
         Some(last) => now_unix.saturating_sub(last) >= OBSERVATION_INTERVAL_SECS,
     };
-    let pooled_increased = !control_samples.is_empty()
-        && rows
-            .iter()
-            .any(|row| row.view.trial_used_basis_points > row.prev_max_bp);
-    if due || pooled_increased {
+    if due {
         for row in &rows {
             thala_store::write::record_envelope_observation(conn, &row.view)?;
         }
@@ -627,6 +625,7 @@ fn calculate_rows(
             ),
             None => (used, thala_used, control_used),
         };
+        // 已寫入觀測的高水位是下限。本 tick 不寫列時，下限仍保住，避免對照臂消失把占比打回較低值。
         let prev_max_bp = max_observed_bp_since_freeze(conn, row.harness, row.profile.as_deref())?;
         let used_bp = basis_points(used, limit)?.max(prev_max_bp);
         let account = builders_exhausted
@@ -651,7 +650,6 @@ fn calculate_rows(
             view,
             thala_used,
             control_used,
-            prev_max_bp,
             trial_over,
         });
     }

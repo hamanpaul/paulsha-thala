@@ -3281,6 +3281,66 @@ fn m5_env5_observation_rows_every_5_min_not_per_tick() {
     );
 }
 
+/// 審查 #3：非空對照臂且每 tick 用量增加時，仍只每 300 秒寫一列（§9.6(4)、F-ENV5）。
+/// 既有 F-ENV5 用空對照臂且用量不變，抓不到 `pooled_increased` 每 tick 寫列。
+/// 累計用量保護與寫列分開：回傳值跟已寫入高水位不得下降，增量本身不另開列。
+#[test]
+fn m5_env5_increasing_control_arm_still_observes_every_5_min() {
+    let (conn, _freeze, _claim) = envelope_site();
+    let start = 10_000_u64;
+    let mut last_view_bp = 0_u32;
+    for tick in 0..360_u64 {
+        // 每 tick 多 1,000 token（1 kilo token → 1 bp）。上限 10,000 kilo token，全程低於 Warn。
+        let sample = control_sample(ArmKind::DirectSubagent, (tick + 1) * 1_000);
+        let views =
+            envelope_observe_tick(&conn, start + tick * 10, &[], 0, &[sample]).expect("tick");
+        let bp = views[0].trial_used_basis_points;
+        assert!(
+            bp >= last_view_bp,
+            "tick {tick} 累計用量不得下降：{bp} < {last_view_bp}"
+        );
+        last_view_bp = bp;
+    }
+    let rows = thala_store::facts::load_envelope_observations(&conn).expect("觀測列");
+    assert_eq!(
+        rows.len(),
+        12,
+        "非空對照臂且用量每 tick 增加時，1 小時仍應約 12 列，不是每 tick 一列"
+    );
+    assert!(
+        rows.windows(2).all(|pair| {
+            pair[1].trial_used_basis_points >= pair[0].trial_used_basis_points
+                && pair[1].observed_unix.saturating_sub(pair[0].observed_unix) >= 300
+        }),
+        "觀測列必須單調且間隔至少 300 秒：{rows:?}"
+    );
+    assert_eq!(rows.first().map(|row| row.observed_unix), Some(start));
+    assert_eq!(
+        rows.last().map(|row| row.observed_unix),
+        Some(start + 3_300)
+    );
+    // tick 330（t = start+3300）寫列時為 331 kilo token → 331 bp。其後增量只留在回傳值。
+    assert_eq!(
+        rows.last().map(|row| row.trial_used_basis_points),
+        Some(331)
+    );
+    assert!(
+        last_view_bp > 331,
+        "未到下一列的增量仍須反映在回傳觀測，實際 {last_view_bp}"
+    );
+
+    // 對照臂消失時，回傳值停在已寫入高水位，且 300 秒內不補列。
+    let held = envelope_observe_tick(&conn, start + 3_310, &[], 0, &[]).expect("floor");
+    assert_eq!(held[0].trial_used_basis_points, 331);
+    assert_eq!(held[0].condition, EnvelopeCondition::Within);
+    assert_eq!(
+        thala_store::facts::load_envelope_observations(&conn)
+            .expect("觀測列")
+            .len(),
+        12
+    );
+}
+
 #[test]
 fn m5_env6_harness_quota_exhausted_triggers_suspend() {
     let (conn, freeze, claim) = envelope_site();

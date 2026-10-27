@@ -3706,6 +3706,225 @@ fn m5_env7_all_route_builders_exhausted_honors_no_copilot() {
     }
 }
 
+/// 審查 #3b：NoCopilot 凍結（builder 只有 claude 與 pi/argon），daemon tick 與 CLI resume 走正式入口。
+fn no_copilot_exhaustion_site() -> Site {
+    let site = Site::new(true);
+    let mut freeze = FreezeBundle::valid(&site).freeze;
+    freeze.route_version = RouteVersionKind::NoCopilot;
+    freeze.envelope.per_harness = copilot_zero_limit_rows();
+    freeze.freeze_digest = freeze_digest(&freeze);
+    install_freeze_direct(&site, &freeze);
+    site
+}
+
+/// 寫入 claude 週額度快照（`rate_limit_event` 的正規化結果）；`Some(0)` 即耗盡，`Some(50)` 即已恢復。
+fn insert_claude_quota(conn: &Connection, weekly_remaining_pct: Option<u8>, observed_unix: u64) {
+    let quota = thala_domain::resource::SubscriptionAvailability {
+        subscription: "claude-sub-1".into(),
+        agent_model: AgentModel {
+            harness: "claude".into(),
+            model: "claude-haiku-5-5".into(),
+        },
+        weekly_remaining_pct,
+        five_hour_exhausted: false,
+        rate_limited_retry_after_secs: None,
+        credential_ok: true,
+        cli_present: true,
+        weekly_reset_unix: None,
+        five_hour_reset_unix: None,
+        observed_unix: Some(observed_unix),
+        valid_until_unix: None,
+        weekly_observed_unix: None,
+        five_hour_observed_unix: None,
+    };
+    thala_store::write::insert_snapshot_if_changed(
+        conn,
+        thala_domain::snapshot::SnapshotKind::Quota,
+        SnapshotBody::Quota(quota),
+        observed_unix,
+    )
+    .expect("insert claude quota snapshot");
+}
+
+/// Vertex（pi／profile vertex）的 job 結果。`failure` 為 None 即成功完成，會成為最新一筆並解除耗盡訊號。
+fn vertex_job_result(conn: &Connection, claim: &ClaimId, name: &str, failure: Option<&str>) {
+    trial_job(
+        conn,
+        claim,
+        name,
+        ("pi", "gemini-4-argon", None),
+        0,
+        "terminal",
+    );
+    // trial_job 的 profile 預留寫死 budget-cov-1；cohort 的 budget 是 budget-cohort-1（見 bind_vertex_profile）。
+    bind_vertex_profile(conn, name, "budget-cohort-1");
+    let job = thala_store::facts::load_jobs(conn, claim)
+        .unwrap()
+        .into_iter()
+        .find(|job| job.r#ref.job.as_ref() == name)
+        .unwrap();
+    let binding = thala_domain::job::JobResultBinding {
+        job: job.r#ref,
+        stage_contract_digest: job.stage_contract_digest,
+        input_manifest_digest: job.input.digest(),
+        runtime_instance_id: format!("rt-{name}"),
+        resolved_agent_model: job.agent_model,
+        actual_build: None,
+    };
+    let outcome = if failure.is_some() {
+        "failed"
+    } else {
+        "completed"
+    };
+    conn.execute(
+        "INSERT INTO job_results(job_id, attempt, result_seq, binding_json, outcome,
+                                 failure_class, acceptance, terminal_exit)
+         VALUES (?1, 1, 1, ?2, ?3, ?4, 'applied', 1)",
+        params![
+            name,
+            serde_json::to_string(&binding).unwrap(),
+            outcome,
+            failure
+        ],
+    )
+    .unwrap();
+}
+
+/// 審查 #3b：claude 與 Vertex 同時耗盡 → daemon tick 以 external_exhaustion 暫停；兩邊都恢復後 resume 成功、
+/// 結束原暫停、不再開新 span，intake 與派工重新開放。
+#[test]
+fn m5_env3_claude_and_vertex_exhaustion_resume_after_recovery_without_new_span() {
+    use thala_daemon::cli_m5::trial_envelope::daemon_envelope_tick;
+    let site = no_copilot_exhaustion_site();
+    let claim = submit_cohort(&site, 1, &full_registry(&site)).expect("cohort claim");
+    let conn = site_connection(&site);
+    insert_claude_quota(&conn, Some(0), 1_000);
+    vertex_job_result(
+        &conn,
+        &claim,
+        "vertex-exhausted",
+        Some("weekly_quota_exhausted"),
+    );
+
+    let views = daemon_envelope_tick(&conn, &site.config, unix_now()).expect("exhaustion tick");
+    assert!(views.iter().any(|view| view.account_exhausted), "{views:?}");
+    assert!(intake_closed(&conn), "耗盡應關閉 intake");
+    let spans = suspension_rows(&conn);
+    assert_eq!(spans.len(), 1, "{spans:?}");
+    assert_eq!(spans[0].1, "external_exhaustion", "{spans:?}");
+    assert!(spans[0].3.is_none(), "{spans:?}");
+
+    insert_claude_quota(&conn, Some(50), 2_000);
+    vertex_job_result(&conn, &claim, "vertex-recovered", None);
+    let resumed = run_envelope(&site, &["envelope", "resume", "--note", "額度已恢復"]);
+    assert_eq!(
+        resumed.status.code(),
+        Some(0),
+        "resume: {}",
+        envelope_stderr(&resumed)
+    );
+    assert!(
+        envelope_stdout(&resumed).contains("intake=open"),
+        "{}",
+        envelope_stdout(&resumed)
+    );
+    assert!(!intake_closed(&conn));
+    assert!(thala_daemon::gates::dispatch_open(&conn).unwrap());
+    let spans = suspension_rows(&conn);
+    assert_eq!(spans.len(), 1, "恢復後不得再開新 span：{spans:?}");
+    assert!(spans[0].3.is_some(), "原暫停必須結束：{spans:?}");
+}
+
+/// 審查 #3b：快照仍耗盡時 resume 不放行。目前實作（`resume_suspension`）會以 OK 結束原暫停，
+/// 再依仍耗盡的來源續開 external_exhaustion，intake 與派工保持關閉；本測試釘住此行為（非 REFUSED，見回覆說明）。
+#[test]
+fn m5_env3_resume_while_both_still_exhausted_reopens_external_suspension() {
+    use thala_daemon::cli_m5::trial_envelope::daemon_envelope_tick;
+    let site = no_copilot_exhaustion_site();
+    let claim = submit_cohort(&site, 1, &full_registry(&site)).expect("cohort claim");
+    let conn = site_connection(&site);
+    insert_claude_quota(&conn, Some(0), 1_000);
+    vertex_job_result(
+        &conn,
+        &claim,
+        "vertex-exhausted",
+        Some("weekly_quota_exhausted"),
+    );
+    daemon_envelope_tick(&conn, &site.config, unix_now()).expect("exhaustion tick");
+    assert!(intake_closed(&conn));
+
+    let resumed = run_envelope(&site, &["envelope", "resume", "--note", "嘗試恢復"]);
+    assert_eq!(
+        resumed.status.code(),
+        Some(0),
+        "resume: {}",
+        envelope_stderr(&resumed)
+    );
+    assert!(
+        envelope_stdout(&resumed).contains("intake=closed"),
+        "仍耗盡時 intake 必須保持關閉：{}",
+        envelope_stdout(&resumed)
+    );
+    assert!(intake_closed(&conn));
+    assert!(!thala_daemon::gates::dispatch_open(&conn).unwrap());
+    let spans = suspension_rows(&conn);
+    assert_eq!(spans.len(), 2, "{spans:?}");
+    let open: Vec<_> = spans.iter().filter(|row| row.3.is_none()).collect();
+    assert_eq!(open.len(), 1, "{spans:?}");
+    assert_eq!(open[0].1, "external_exhaustion", "{spans:?}");
+}
+
+/// 審查 #3b：只剩一邊仍耗盡時，另一個凍結 builder 仍可用，不得因 resume 而續關全域派工（m5-owner-39）。
+#[test]
+fn m5_env3_resume_with_one_builder_still_available_reopens_intake() {
+    // true：claude 仍耗盡、Vertex 已恢復；false：Vertex 仍耗盡、claude 已恢復。
+    for claude_still_exhausted in [true, false] {
+        let site = no_copilot_exhaustion_site();
+        let claim = submit_cohort(&site, 1, &full_registry(&site)).expect("cohort claim");
+        let conn = site_connection(&site);
+        insert_claude_quota(&conn, Some(0), 1_000);
+        vertex_job_result(
+            &conn,
+            &claim,
+            "vertex-exhausted",
+            Some("weekly_quota_exhausted"),
+        );
+        thala_daemon::cli_m5::trial_envelope::daemon_envelope_tick(&conn, &site.config, unix_now())
+            .expect("exhaustion tick");
+        assert!(intake_closed(&conn));
+
+        if claude_still_exhausted {
+            vertex_job_result(&conn, &claim, "vertex-recovered", None);
+        } else {
+            insert_claude_quota(&conn, Some(50), 2_000);
+        }
+        let resumed = run_envelope(&site, &["envelope", "resume", "--note", "另一邊可用"]);
+        assert_eq!(
+            resumed.status.code(),
+            Some(0),
+            "claude_still_exhausted={claude_still_exhausted}: {}",
+            envelope_stderr(&resumed)
+        );
+        assert!(
+            envelope_stdout(&resumed).contains("intake=open"),
+            "claude_still_exhausted={claude_still_exhausted}: {}",
+            envelope_stdout(&resumed)
+        );
+        assert!(!intake_closed(&conn));
+        assert!(thala_daemon::gates::dispatch_open(&conn).unwrap());
+        let spans = suspension_rows(&conn);
+        assert_eq!(
+            spans.len(),
+            1,
+            "claude_still_exhausted={claude_still_exhausted}: {spans:?}"
+        );
+        assert!(
+            spans[0].3.is_some(),
+            "claude_still_exhausted={claude_still_exhausted}: {spans:?}"
+        );
+    }
+}
+
 /// 帳號層級耗盡的 job 結果；所有資料仍寫在隔離的測試 state。
 fn account_quota_exhaustion(conn: &Connection, claim: &ClaimId, harness: &str, model: &str) {
     let name = format!("external-{harness}-quota");

@@ -3060,6 +3060,7 @@ fn parse_harness_name(value: &str) -> Option<HarnessKind> {
         "claude" => Some(HarnessKind::Claude),
         "agy" => Some(HarnessKind::Agy),
         "pi" => Some(HarnessKind::Pi),
+        "copilot" => Some(HarnessKind::Copilot),
         _ => None,
     }
 }
@@ -3078,6 +3079,61 @@ fn harness_name(harness: HarnessKind) -> &'static str {
 mod tests {
     use super::*;
     use std::fs;
+
+    /// N-9: a copilot rate-limit or low-quota snapshot must be rediscovered at `valid_until`.
+    #[test]
+    fn copilot_rate_limit_expiry_schedules_rediscovery() {
+        let rate_limited = SubscriptionAvailability {
+            subscription: "copilot".into(),
+            agent_model: AgentModel {
+                harness: "copilot".into(),
+                model: "mai-code-1.1-flash".into(),
+            },
+            weekly_remaining_pct: Some(50),
+            five_hour_exhausted: false,
+            rate_limited_retry_after_secs: Some(30),
+            credential_ok: true,
+            cli_present: true,
+            weekly_reset_unix: None,
+            five_hour_reset_unix: None,
+            observed_unix: Some(100),
+            valid_until_unix: Some(130),
+            weekly_observed_unix: None,
+            five_hour_observed_unix: None,
+        };
+        assert!(
+            rediscovery_due(&[], std::slice::from_ref(&rate_limited), 129).is_empty(),
+            "copilot rate limit stays quiet until valid_until"
+        );
+        assert_eq!(
+            rediscovery_due(&[], std::slice::from_ref(&rate_limited), 130),
+            vec![HarnessKind::Copilot]
+        );
+
+        let mut weekly_low = rate_limited.clone();
+        weekly_low.rate_limited_retry_after_secs = None;
+        weekly_low.weekly_remaining_pct = Some(9);
+        assert_eq!(
+            rediscovery_due(&[], std::slice::from_ref(&weekly_low), 130),
+            vec![HarnessKind::Copilot]
+        );
+
+        let mut healthy = rate_limited.clone();
+        healthy.rate_limited_retry_after_secs = None;
+        healthy.weekly_remaining_pct = Some(50);
+        assert!(
+            rediscovery_due(&[], std::slice::from_ref(&healthy), 130).is_empty(),
+            "a healthy copilot quota must not force rediscovery at valid_until"
+        );
+
+        let mut unknown = rate_limited;
+        unknown.agent_model.harness = "not-a-harness".into();
+        assert!(
+            rediscovery_due(&[], std::slice::from_ref(&unknown), 130).is_empty(),
+            "an unrecognized harness name stays out of rediscovery"
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn inherited_pipe_parent_probe_propagates_proc_permission_denied() {

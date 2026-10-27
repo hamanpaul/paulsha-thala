@@ -1299,6 +1299,7 @@ fn model_reports_required_skills(
         "claude" => thala_domain::agent::HarnessKind::Claude,
         "agy" => thala_domain::agent::HarnessKind::Agy,
         "pi" => thala_domain::agent::HarnessKind::Pi,
+        "copilot" => thala_domain::agent::HarnessKind::Copilot,
         _ => return false,
     };
     let Some(table) = harness_tables.iter().find(|table| table.harness == harness) else {
@@ -5079,6 +5080,104 @@ mod tests {
                 reason: BlockedReason::NoEligibleAgentModel
             }
         )));
+    }
+
+    /// N-9: copilot must consult the command table. The shipped table reports no skill
+    /// usage, so the result stays false; enabling reporting on a copy must flip it.
+    #[test]
+    fn copilot_required_skill_reporting_consults_command_table() {
+        use thala_domain::agent::SkillSupport;
+        use thala_domain::snapshot::Snapshot;
+
+        let discovered = DiscoveryRecord {
+            harness: HarnessKind::Copilot,
+            unavailable_reason: None,
+            cli_present: true,
+            version: Some("copilot fixture".into()),
+            available_models: vec!["mai-code-1.1-flash".into()],
+            login: LoginState::LoggedIn,
+            quota_readable: false,
+            skill_support: SkillSupport::MaterializedDirectory,
+            signals: BTreeSet::new(),
+            observed_unix: 100,
+            login_failure_valid_until_unix: None,
+        };
+        let mut facts = thala_testkit::builders::ClaimFactsBuilder::development_m2().build();
+        facts.snapshots.insert(
+            SnapshotKind::AgentCapability,
+            Snapshot::new(
+                SnapshotKind::AgentCapability,
+                facts.observed_seq,
+                SnapshotBody::AgentCapability {
+                    available: Vec::new(),
+                    discovered: vec![discovered.clone()],
+                },
+            )
+            .expect("agent capability snapshot"),
+        );
+        let mut stage = facts
+            .plan
+            .as_ref()
+            .expect("development plan")
+            .stages
+            .first()
+            .expect("plan stage")
+            .clone();
+        stage.required_skill_names.insert("fixture-skill".into());
+        let model = AgentModel {
+            harness: "copilot".into(),
+            model: "mai-code-1.1-flash".into(),
+        };
+        let mut table = crate::agents::load_harness_command_table(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/harness/copilot.json"
+        ))
+        .expect("shipped copilot table");
+        assert!(
+            !model_reports_required_skills(&facts, std::slice::from_ref(&table), &stage, &model),
+            "shipped copilot table does not report skill usage"
+        );
+
+        table.dispatch_enabled = true;
+        table.skill_usage_reporting = true;
+        table.skill_support = SkillSupport::MaterializedDirectory;
+        assert!(
+            model_reports_required_skills(&facts, std::slice::from_ref(&table), &stage, &model),
+            "copilot must follow the command table once reporting is enabled"
+        );
+
+        let mut unknown_support = facts.clone();
+        unknown_support.snapshots.insert(
+            SnapshotKind::AgentCapability,
+            Snapshot::new(
+                SnapshotKind::AgentCapability,
+                facts.observed_seq,
+                SnapshotBody::AgentCapability {
+                    available: Vec::new(),
+                    discovered: vec![DiscoveryRecord {
+                        skill_support: SkillSupport::Unknown,
+                        ..discovered
+                    }],
+                },
+            )
+            .expect("unknown skill support snapshot"),
+        );
+        assert!(
+            !model_reports_required_skills(
+                &unknown_support,
+                std::slice::from_ref(&table),
+                &stage,
+                &model
+            ),
+            "discovery must still prove materialized skill support"
+        );
+
+        stage.required_skill_names.clear();
+        stage.required_skill_digests.clear();
+        assert!(
+            !model_reports_required_skills(&facts, std::slice::from_ref(&table), &stage, &model),
+            "a stage without required skills does not ask for a usage report"
+        );
     }
 
     #[test]

@@ -6064,11 +6064,11 @@ fn evidence_dispositions(facts: &ClaimFacts, evidence: &Evidence) -> Vec<Finding
 /// §13.4「子 claim 推導段」：`AcceptanceProducer::ChildClaim` 分支（WP16 實作）。
 fn m5_child_claim_producers_hook() {}
 
-/// §13.4「tier 過濾」：reviewer stage 在獨立性判定之前排除不合格 tier（WP12）。
+/// §13.4「tier 過濾」：在獨立性判定之前排除不合格 tier（WP12）。
 ///
 /// `Disabled` 維持 M4。reviewer 且輸出含 `Review` 時，builder 取受審 candidate 的 origin job；
 /// 找不到 candidate 或 builder job 則 fail-closed（等同 `TierUnknown`，不推定同級）。
-/// 其他 persona 與非 Review 輸出先放行；builder headroom 由後續工作包處理。
+/// builder stage 僅在授權、獨立且目前可用的 reviewer 中存在更高 tier 時放行。
 fn m5_tier_filter_hook(
     facts: &ClaimFacts,
     source: Option<&CandidateId>,
@@ -6077,6 +6077,32 @@ fn m5_tier_filter_hook(
 ) -> bool {
     if facts.resources.reviewer_tier_rule == crate::capability::ReviewerTierRuleKind::Disabled {
         return true;
+    }
+    if stage.persona == Persona::Builder {
+        let independence = match (&facts.workflow.kind, &facts.workflow.params) {
+            (WorkflowKind::CrossValidation, KindParams::CrossValidation { independence, .. }) => {
+                *independence
+            }
+            _ => facts.authorization.independence,
+        };
+        let reviewer_candidates = facts
+            .authorization
+            .allowed_agent_models
+            .iter()
+            .filter(|reviewer| match independence {
+                IndependenceRequirement::None => true,
+                IndependenceRequirement::DifferentAgentModel => *reviewer != model,
+                IndependenceRequirement::DifferentHarness => reviewer.harness != model.harness,
+            })
+            .filter(|reviewer| m5_reviewer_model_available(facts, reviewer))
+            .cloned()
+            .collect::<Vec<_>>();
+        return crate::capability::builder_keeps_reviewer_headroom(
+            facts.resources.reviewer_tier_rule,
+            facts.resources.capability_tiers.as_ref(),
+            model,
+            &reviewer_candidates,
+        );
     }
     if stage.persona != Persona::Reviewer || !stage.outputs.contains(&StageOutput::Review) {
         return true;
@@ -6105,6 +6131,24 @@ fn m5_tier_filter_hook(
         ),
         crate::capability::ReviewerTierVerdict::Satisfied { .. }
     )
+}
+
+fn m5_reviewer_model_available(facts: &ClaimFacts, model: &AgentModel) -> bool {
+    if model.harness == "pi" {
+        return facts.authorization.api_fallback == ApiFallback::AllowedAfterSubscriptions
+            && facts.resources.api_budget_remaining.0 > 0;
+    }
+    facts
+        .resources
+        .subscriptions
+        .iter()
+        .find(|subscription| &subscription.agent_model == model)
+        .is_some_and(|subscription| {
+            matches!(
+                decide_availability(subscription),
+                AvailabilityDecision::Available | AvailabilityDecision::AvailableQuotaUnknown
+            )
+        })
 }
 
 /// §13.4「實際上限」：資源段（WP7 實作）。§8.2：實際上限＝min（設定，所有 active claim 授權最小值），

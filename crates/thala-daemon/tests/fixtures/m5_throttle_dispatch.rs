@@ -8,7 +8,9 @@ fn throttle_dispatch_claim(
     id: &str,
     models: &[AgentModel],
     now: u64,
+    wait_not_blocked: bool,
 ) -> (Vec<AgentModel>, thala_domain::resource::FallbackTrace) {
+    let models_in = models.to_vec();
     use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
     let mut facts = ClaimFactsBuilder::new(id).build();
     facts.authorization.allowed_agent_models = models.to_vec();
@@ -74,6 +76,38 @@ fn throttle_dispatch_claim(
         .next()
         .unwrap_or_else(|| panic!("missing selection: {view:?}; jobs: {:?}", stored.jobs))
         .clone();
+    // F-THR1: the cooling overlay is derivation-local. The stored authorization
+    // keeps every allowed model and no synthesized subscription row persists.
+    assert_eq!(
+        stored.authorization.allowed_agent_models, models_in,
+        "cooling must not rewrite the stored authorization"
+    );
+    for (table, column) in [
+        ("subscription_reservations", "subscription"),
+        ("snapshots", "body_json"),
+        ("budget_ledger", "reservation_id"),
+    ] {
+        let leaked: i64 = connection
+            .query_row(
+                &format!("SELECT count(*) FROM {table} WHERE {column} LIKE '%provider-throttle:%'"),
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(leaked, 0, "provider-throttle:* leaked into {table}");
+    }
+    if wait_not_blocked {
+        assert!(
+            view.questions.is_empty()
+                && view
+                    .rendered
+                    .actions
+                    .iter()
+                    .all(|action| !action.contains("目前受阻")),
+            "a cooling provider must wait, not Block or Ask: {:?}",
+            view.rendered.actions
+        );
+    }
     for job in &stored.jobs {
         assert_eq!(job.state, JobState::Ready);
         assert_eq!(
@@ -170,6 +204,10 @@ fn m5_thr1_harvest_retry_after_filters_dispatch_until_deadline() {
             &format!("retry-blocked-{now}"),
             &models[..1],
             now,
+            // pi models stay narrowed out of the candidate set (see
+            // derive_core_step_for_tick), so a lone throttled pi model may
+            // still derive Blocked; only the dispatch outcome is asserted.
+            false,
         );
         assert!(
             dispatched.is_empty(),
@@ -179,12 +217,12 @@ fn m5_thr1_harvest_retry_after_filters_dispatch_until_deadline() {
         assert!(trace.excluded.iter().any(|(model, _)| model == &models[0]));
     }
     let (dispatched, trace) =
-        throttle_dispatch_claim(&connection, &config, "retry-fallback", &models, 2_119);
+        throttle_dispatch_claim(&connection, &config, "retry-fallback", &models, 2_119, true);
     assert_eq!(dispatched, vec![models[1].clone()]);
     assert_eq!(trace.selected, Some(models[1].clone()));
     assert!(trace.excluded.iter().any(|(model, _)| model == &models[0]));
     let (dispatched, trace) =
-        throttle_dispatch_claim(&connection, &config, "retry-recovered", &models, 2_120);
+        throttle_dispatch_claim(&connection, &config, "retry-recovered", &models, 2_120, true);
     assert_eq!(dispatched, vec![models[0].clone()]);
     assert!(trace.excluded.is_empty(), "the deadline is exclusive");
 }
@@ -223,14 +261,14 @@ fn m5_thr3_harvest_cooling_filters_dispatch_until_deadline() {
         .unwrap();
     }
     let (dispatched, trace) =
-        throttle_dispatch_claim(&connection, &config, "cooling-fallback", &models, 2_305);
+        throttle_dispatch_claim(&connection, &config, "cooling-fallback", &models, 2_305, true);
     assert_eq!(dispatched, vec![models[1].clone()]);
     assert!(trace.excluded.iter().any(|(model, _)| model == &models[0]));
     let (dispatched, _) =
-        throttle_dispatch_claim(&connection, &config, "cooling-blocked", &models[..1], 2_305);
+        throttle_dispatch_claim(&connection, &config, "cooling-blocked", &models[..1], 2_305, false);
     assert!(dispatched.is_empty());
     let (dispatched, trace) =
-        throttle_dispatch_claim(&connection, &config, "cooling-recovered", &models, 2_306);
+        throttle_dispatch_claim(&connection, &config, "cooling-recovered", &models, 2_306, true);
     assert_eq!(dispatched, vec![models[0].clone()]);
     assert!(trace.excluded.is_empty());
 }
@@ -275,6 +313,18 @@ fn m5_thr1_harvest_retry_after_filters_other_harness_for_same_provider() {
         2_000,
     )
     .unwrap();
+    // F-THR1: the only available provider is cooling; the claim must wait
+    // (neither Blocked nor Ask) and still dispatch nothing.
+    let (dispatched, trace) = throttle_dispatch_claim(
+        &connection,
+        &config,
+        "cross-harness-lone",
+        std::slice::from_ref(&claude),
+        2_119,
+        true,
+    );
+    assert!(dispatched.is_empty());
+    assert!(trace.selected.is_none());
     let models = [claude.clone(), copilot.clone()];
     let (dispatched, trace) = throttle_dispatch_claim(
         &connection,
@@ -282,6 +332,7 @@ fn m5_thr1_harvest_retry_after_filters_other_harness_for_same_provider() {
         "cross-harness-fallback",
         &models,
         2_119,
+        true,
     );
     assert_eq!(dispatched, vec![copilot]);
     assert!(trace.excluded.iter().any(|(model, _)| model == &claude));
@@ -291,6 +342,7 @@ fn m5_thr1_harvest_retry_after_filters_other_harness_for_same_provider() {
         "cross-harness-recovered",
         &models,
         2_120,
+        true,
     );
     assert_eq!(dispatched, vec![claude]);
     assert!(trace.excluded.is_empty());

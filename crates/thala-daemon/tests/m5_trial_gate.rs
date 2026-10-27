@@ -3679,6 +3679,41 @@ fn account_quota_exhaustion(conn: &Connection, claim: &ClaimId, harness: &str, m
     .unwrap();
 }
 
+/// 審查 #1a：NoCopilot 路由下 copilot 列（上限 0）視為不適用——略過，不呼叫 `basis_points(used, 0)`
+///（上限 0 會 fail-closed 錯誤）、也不關閘。Full 路由上限 0 仍為錯誤（另由本檔 / 審查處理）。
+#[test]
+fn m5_env_copilot_zero_limit_skipped_under_no_copilot() {
+    let site = Site::new(true);
+    let mut freeze = FreezeBundle::valid(&site).freeze;
+    freeze.route_version = RouteVersionKind::NoCopilot;
+    // copilot 列上限 0（不適用）；加一列正常 pi 列以免整張凍結無可用觀測列。
+    freeze.envelope.per_harness = vec![
+        HarnessEnvelopeRecord {
+            harness: HarnessKind::Pi,
+            model: Some("gemini-4-argon".into()),
+            profile: Some("vertex".into()),
+            limit: EnvelopeLimitKind::Requests(100),
+        },
+        HarnessEnvelopeRecord {
+            harness: HarnessKind::Copilot,
+            model: Some("mai-code-1.1-flash".into()),
+            profile: None,
+            limit: EnvelopeLimitKind::Requests(0),
+        },
+    ];
+    freeze.freeze_digest = freeze_digest(&freeze);
+    install_freeze_direct(&site, &freeze);
+    let conn = site_connection(&site);
+    // 未觸計帳號耗盡；copilot 上限 0 在 NoCopilot 下須被略過，observe 不得崩潰或關閘。
+    let views = envelope_observe_tick(&conn, unix_now(), &[], 0, &[]).unwrap();
+    assert!(
+        views.iter().all(|view| !view.account_exhausted),
+        "{views:?}"
+    );
+    assert!(!intake_closed(&conn));
+    assert!(thala_daemon::gates::dispatch_open(&conn).unwrap());
+}
+
 /// F-ENV7 反例（審查 #8）：略過任一不可觀測的試跑 token 用量會假報 Within。
 #[test]
 fn m5_env7_unobservable_trial_token_usage_refuses_and_closes_gates() {

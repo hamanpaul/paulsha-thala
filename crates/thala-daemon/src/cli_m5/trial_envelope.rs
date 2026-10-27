@@ -22,7 +22,9 @@ use thala_domain::authorization::AgentModel;
 use thala_domain::budget::{usage_units, BudgetUnitKind, UsageRecord, UsageSourceKind};
 use thala_domain::ids::{JobId, Seq};
 use thala_domain::job::JobRef;
-use thala_domain::measurement::{ArmKind, ControlSampleRecord, MeasurementFreezeRecord};
+use thala_domain::measurement::{
+    ArmKind, ControlSampleRecord, MeasurementFreezeRecord, RouteVersionKind,
+};
 use thala_domain::release::DispatchGateReason;
 use thala_domain::snapshot::SnapshotBody;
 use thala_domain::trial::{
@@ -601,6 +603,12 @@ fn calculate_rows(
 
     let mut rows = Vec::with_capacity(freeze.envelope.per_harness.len());
     for (row, rate) in freeze.envelope.per_harness.iter().zip(rates) {
+        // NoCopilot 路由下 Copilot 列（上限 0）不適用：略過，不呼叫 basis_points(used, 0)（上限 0 為 fail-closed 錯誤）、也不關閘。Full 路由下上限 0 仍會由 basis_points 判錯。
+        if freeze.route_version == RouteVersionKind::NoCopilot
+            && row.harness == HarnessKind::Copilot
+        {
+            continue;
+        }
         let records = usage_records_for(&usage, row)?;
         let (thala_used, limit) = usage_and_limit(row, &records, 0)?;
         let extra = match row.limit {

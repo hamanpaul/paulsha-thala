@@ -1866,15 +1866,17 @@ fn m5_wp5_intervention_paths_accept_store_spawned_child_claim_id() {
     );
 
     // `unclassified --classify` reads the same claim ID from the ops record and persists it.
-    write_ops_log(
-        &ops_path,
-        &chain_of(&[op_row(
+    // 子 claim 於 spawn 時提交；列的事件時刻取其後一秒，使其在事件當下為 active（否則屬窗內 idle）。
+    let child_restart = OpRow {
+        at_unix_ms: (now_unix() + 1) * 1_000,
+        ..op_row(
             "op-child-restart",
             "restart",
             &[],
             Some(child.child.as_ref()),
-        )]),
-    );
+        )
+    };
+    write_ops_log(&ops_path, &chain_of(&[child_restart]));
     let classified = common::cli::run(
         &runtime,
         &config,
@@ -2796,6 +2798,7 @@ struct OpRow {
     flags: Vec<String>,
     claim: Option<String>,
     purpose: Option<String>,
+    at_unix_ms: u64,
 }
 
 fn op_row(op_id: &str, command: &str, flags: &[&str], claim: Option<&str>) -> OpRow {
@@ -2805,6 +2808,7 @@ fn op_row(op_id: &str, command: &str, flags: &[&str], claim: Option<&str>) -> Op
         flags: flags.iter().map(|flag| (*flag).to_owned()).collect(),
         claim: claim.map(str::to_owned),
         purpose: None,
+        at_unix_ms: 1_700_000_000_000,
     }
 }
 
@@ -2814,7 +2818,7 @@ fn chain_of(rows: &[OpRow]) -> Vec<OperatorActionRecord> {
         .map(|row| {
             let mut record = OperatorActionRecord {
                 op_id: row.op_id.clone(),
-                at_unix_ms: 1_700_000_000_000,
+                at_unix_ms: row.at_unix_ms,
                 command: row.command.clone(),
                 flag_names: row.flags.clone(),
                 mutating: true,
@@ -2853,8 +2857,10 @@ fn m5_aud8_unclassified_imports_stdin_and_rejects_missing_empty_or_bad_input() {
 
     let runtime = common::TestRuntime::new().unwrap();
     let config = config_with_ops_log(&runtime, None);
-    seed_claim(&runtime, &config, "claim-stdin");
-    install_frozen_command_map(&config);
+    // 列所屬 claim 須在事件當下為 active cohort claim；否則屬窗內 idle（r41，§14.3e (c)）。
+    common::initialize_test_store(&config).unwrap();
+    let freeze = install_frozen_command_map(&config);
+    seed_owner_binding_claim(&config, &freeze, "claim-stdin", FREEZE_INSTALLED_UNIX, None);
     let config_path = common::cli::write_config(&runtime, &config).unwrap();
     let run = |args: &[&str], input: Option<&[u8]>| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_thala"));
@@ -3391,8 +3397,9 @@ fn insert_fixture_decision(connection: &Connection, decision: &str, claim: &str,
 fn m5_aud8_classification_restricted_to_frozen_command_map() {
     let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
     let base = config_with_ops_log(&runtime, None);
-    seed_claim(&runtime, &base, "claim-aud8");
-    install_frozen_command_map(&base);
+    common::initialize_test_store(&base).unwrap();
+    let freeze = install_frozen_command_map(&base);
+    seed_owner_binding_claim(&base, &freeze, "claim-aud8", FREEZE_INSTALLED_UNIX, None);
 
     let dir = tempfile::tempdir().expect("temp dir");
     let ops_path = dir.path().join("ops.jsonl");
@@ -3762,8 +3769,9 @@ fn m5_int9_gray_zone_table_classification() {
 
     let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
     let base = config_with_ops_log(&runtime, None);
-    seed_claim(&runtime, &base, "claim-int9");
-    install_frozen_command_map(&base);
+    common::initialize_test_store(&base).unwrap();
+    let freeze = install_frozen_command_map(&base);
+    seed_owner_binding_claim(&base, &freeze, "claim-int9", FREEZE_INSTALLED_UNIX, None);
     let map = frozen_command_map();
 
     let mut rows: Vec<OpRow> = GRAY_ZONE_ROWS
@@ -4454,4 +4462,218 @@ fn m5_mut9_rollup_only_balanced_ranges_without_active_freeze() {
     let output_none =
         doctor_compact::execute_compact_audit(&config, 0).expect("再次 compact-audit");
     assert_eq!(output_none, "none", "無合格範圍時必須輸出 none");
+}
+
+// ---- r41（整包審查 #1）：沒有 claim 的營運動作稽核窗（§6.4 第 5 點；§14.3e 裁決 (b)(c)）----
+
+/// 稽核窗前一秒、窗後一段的事件時刻（毫秒）；凍結 installed_unix 為 `FREEZE_INSTALLED_UNIX`。
+#[cfg(unix)]
+const WINDOW_BEFORE_MS: u64 = (FREEZE_INSTALLED_UNIX - 1) * 1_000;
+#[cfg(unix)]
+const WINDOW_AFTER_MS: u64 = (FREEZE_INSTALLED_UNIX + 100) * 1_000;
+
+#[cfg(unix)]
+fn op_row_at(op_id: &str, command: &str, claim: Option<&str>, at_unix_ms: u64) -> OpRow {
+    OpRow {
+        at_unix_ms,
+        ..op_row(op_id, command, &[], claim)
+    }
+}
+
+/// 整條 ops 鏈的 JSONL 文字（與 hook 寫入 ops.jsonl 的格式相同）。
+#[cfg(unix)]
+fn listing_input(rows: &[OpRow]) -> String {
+    chain_of(rows)
+        .iter()
+        .map(|record| format!("{}\n", serde_json::to_string(record).unwrap()))
+        .collect()
+}
+
+/// 以 stdin 交付整條 ops 鏈並執行 `intervene unclassified`（與 hook 交付路徑相同）。
+#[cfg(unix)]
+fn list_unclassified_with_stdin(
+    runtime: &common::TestRuntime,
+    config: &thala_daemon::config::DaemonConfig,
+    rows: &[OpRow],
+) -> (Output, String) {
+    let output = classify_with_stdin(
+        runtime,
+        config,
+        &["intervene", "unclassified"],
+        listing_input(rows).as_bytes(),
+    );
+    let listing = stdout_text(&output);
+    (output, listing)
+}
+
+/// 列出輸出中含 `op_id` 的行（未分類清單或 idle 清單的各一行）。
+#[cfg(unix)]
+fn lines_mentioning<'a>(listing: &'a str, op_id: &str) -> Vec<&'a str> {
+    listing
+        .lines()
+        .filter(|line| line.starts_with(&format!("{op_id}\t")))
+        .collect()
+}
+
+/// 凍結前（T0 的 up／sync-creds／build）不得擋定稿：窗前的行不需分類。
+#[cfg(unix)]
+#[test]
+fn m5_aud2_pre_freeze_ops_do_not_block_finalize() {
+    let runtime = common::TestRuntime::new().unwrap();
+    let config = config_with_ops_log(&runtime, None);
+    common::initialize_test_store(&config).unwrap();
+    let freeze = install_frozen_command_map(&config);
+    let rows = [
+        op_row_at("op-pre-up", "up", None, WINDOW_BEFORE_MS),
+        op_row_at("op-pre-sync", "sync-creds", None, WINDOW_BEFORE_MS + 100),
+        op_row_at("op-pre-build", "build", None, WINDOW_BEFORE_MS + 200),
+    ];
+
+    let (output, listing) = list_unclassified_with_stdin(&runtime, &config, &rows);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_text(&output));
+    assert!(listing.contains("未分類的營運動作：無"), "{listing}");
+    assert!(
+        !listing.contains("op-pre-"),
+        "窗前的行不得出現在清單：{listing}"
+    );
+
+    let store = thala_store::connection::open_path(common::cli::state_db(&config)).unwrap();
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("ops.jsonl");
+    write_ops_log(&path, &chain_of(&rows));
+    let (verdict, _) = audit_ops_log(&path, &store, &BTreeSet::new(), &freeze.command_map)
+        .expect("audit with store");
+    assert_eq!(
+        verdict,
+        OperatorAuditVerdict::Clean,
+        "凍結前的行不得使定稿卡住"
+    );
+}
+
+/// 凍結後、無未結案 active claim 的 restart：排除出未分類，並在輸出逐筆列出 op_id 與原因；不得歸類。
+#[cfg(unix)]
+#[test]
+fn m5_aud2_idle_restart_after_freeze_is_excluded_and_listed() {
+    let runtime = common::TestRuntime::new().unwrap();
+    let config = config_with_ops_log(&runtime, None);
+    common::initialize_test_store(&config).unwrap();
+    let freeze = install_frozen_command_map(&config);
+    let rows = [op_row_at("op-idle", "restart", None, WINDOW_AFTER_MS)];
+
+    let (output, listing) = list_unclassified_with_stdin(&runtime, &config, &rows);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_text(&output));
+    assert!(listing.contains("未分類的營運動作：無"), "{listing}");
+    let idle = lines_mentioning(&listing, "op-idle");
+    assert_eq!(idle.len(), 1, "idle 必須逐筆列出：{listing}");
+    assert!(
+        idle[0].contains("reason=idle_no_active_cohort_claim"),
+        "{}",
+        idle[0]
+    );
+
+    let store = thala_store::connection::open_path(common::cli::state_db(&config)).unwrap();
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("ops.jsonl");
+    write_ops_log(&path, &chain_of(&rows));
+    let (verdict, _) = audit_ops_log(&path, &store, &BTreeSet::new(), &freeze.command_map)
+        .expect("audit with store");
+    assert_eq!(
+        verdict,
+        OperatorAuditVerdict::Clean,
+        "idle 行不得使定稿卡住"
+    );
+
+    let refused = classify_with_stdin(
+        &runtime,
+        &config,
+        &classify_args("op-idle", None, None),
+        listing_input(&rows).as_bytes(),
+    );
+    assert_eq!(refused.status.code(), Some(3), "{}", stderr_text(&refused));
+    assert_eq!(count_for_op(&store, "op-idle"), 0);
+}
+
+/// 凍結後：有未結案 active claim 時的 restart 仍須分類；映射未列（unmapped）的 build 即使無 claim 也不是 idle。
+#[cfg(unix)]
+#[test]
+fn m5_aud2_active_claim_restart_still_classified_and_unmapped_never_idle() {
+    let runtime = common::TestRuntime::new().unwrap();
+    let config = config_with_ops_log(&runtime, None);
+    common::initialize_test_store(&config).unwrap();
+    let freeze = install_frozen_command_map(&config);
+    // claim-live 於 +200 秒才提交：+100 秒時沒有 active claim，+300 秒時有。
+    seed_owner_binding_claim(
+        &config,
+        &freeze,
+        "claim-live",
+        FREEZE_INSTALLED_UNIX + 200,
+        None,
+    );
+    let rows = [
+        op_row_at("op-quiet-restart", "restart", None, WINDOW_AFTER_MS),
+        op_row_at("op-quiet-build", "build", None, WINDOW_AFTER_MS),
+        op_row_at(
+            "op-busy-restart",
+            "restart",
+            None,
+            (FREEZE_INSTALLED_UNIX + 300) * 1_000,
+        ),
+    ];
+
+    let (output, listing) = list_unclassified_with_stdin(&runtime, &config, &rows);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_text(&output));
+    assert_eq!(
+        lines_mentioning(&listing, "op-busy-restart").len(),
+        1,
+        "{listing}"
+    );
+    assert_eq!(
+        lines_mentioning(&listing, "op-quiet-build").len(),
+        1,
+        "{listing}"
+    );
+    let quiet = lines_mentioning(&listing, "op-quiet-restart");
+    assert_eq!(quiet.len(), 1, "{listing}");
+    assert!(
+        quiet[0].contains("reason=idle_no_active_cohort_claim"),
+        "{}",
+        quiet[0]
+    );
+    assert!(
+        lines_mentioning(&listing, "op-busy-restart")
+            .iter()
+            .all(|line| !line.contains("reason=")),
+        "有 active claim 的 restart 不得判為 idle"
+    );
+
+    let owner = classify_with_stdin(
+        &runtime,
+        &config,
+        &classify_args("op-busy-restart", None, None)
+            .into_iter()
+            .chain(["--claim", "claim-live"])
+            .collect::<Vec<_>>(),
+        listing_input(&rows).as_bytes(),
+    );
+    assert_eq!(owner.status.code(), Some(0), "{}", stderr_text(&owner));
+    let store = thala_store::connection::open_path(common::cli::state_db(&config)).unwrap();
+    assert_eq!(count_for_op(&store, "op-busy-restart"), 1);
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("ops.jsonl");
+    write_ops_log(&path, &chain_of(&rows));
+    let (verdict, _) = audit_ops_log(
+        &path,
+        &store,
+        &classified_op_ids(&store),
+        &freeze.command_map,
+    )
+    .expect("audit with store");
+    assert_eq!(
+        verdict,
+        OperatorAuditVerdict::Unclassified {
+            op_ids: vec!["op-quiet-build".to_owned()],
+        },
+        "映射未列的 build 不是 idle，仍須分類"
+    );
 }

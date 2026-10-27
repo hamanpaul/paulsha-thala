@@ -166,6 +166,7 @@ pub(crate) fn run(
 struct OpsView<'a> {
     actions: &'a [OperatorActionRecord],
     unclassified: &'a [String],
+    idle: &'a [ops::IdleOp],
     command_map: &'a [CommandClassRecord],
     taxonomy_revision: String,
 }
@@ -237,10 +238,9 @@ fn handle_unclassified(
         .into_iter()
         .filter_map(|record| record.op_id)
         .collect::<BTreeSet<_>>();
-    let decision_kinds =
-        ops::load_decision_kinds_by_op_id(&receipt).map_err(|_| CliError::Store)?;
-    let (verdict, _) = ops::ops_audit(&actions, &classified, &decision_kinds, &command_map);
-    let unclassified = match verdict {
+    let audit = ops::audit_actions_with_store(&actions, &receipt, &classified, &command_map)
+        .map_err(|_| CliError::Store)?;
+    let unclassified = match audit.verdict {
         OperatorAuditVerdict::Clean => Vec::new(),
         OperatorAuditVerdict::Unclassified { op_ids } => op_ids,
         OperatorAuditVerdict::ChainBroken { at_op_id } => {
@@ -256,6 +256,7 @@ fn handle_unclassified(
     let view = OpsView {
         actions: &actions,
         unclassified: &unclassified,
+        idle: &audit.idle_ops,
         command_map: &command_map,
         taxonomy_revision,
     };
@@ -267,23 +268,43 @@ fn handle_unclassified(
 
 /// 列出未分類動作：每筆含 op_id、command、旗標名與候選種類（只顯示名稱，不顯示旗標值）。
 fn format_unclassified(view: &OpsView<'_>) -> String {
+    let mut lines = Vec::new();
     if view.unclassified.is_empty() {
-        return "未分類的營運動作：無".to_owned();
-    }
-    let mut lines = vec![format!(
-        "未分類的營運動作 {} 筆（以 --classify OP [--claim C] [--as K] --reason R [--signoff S] 歸類）：",
-        view.unclassified.len()
-    )];
-    for op_id in view.unclassified {
-        let Some(action) = view.actions.iter().find(|action| &action.op_id == op_id) else {
-            continue;
-        };
-        let candidates = kind_names(&candidate_intervention_kinds(action, view.command_map));
+        lines.push("未分類的營運動作：無".to_owned());
+    } else {
         lines.push(format!(
-            "{op_id}\tcommand={}\tflags={}\tcandidates={candidates}",
-            action.command,
-            action.flag_names.join(",")
+            "未分類的營運動作 {} 筆（以 --classify OP [--claim C] [--as K] --reason R [--signoff S] 歸類）：",
+            view.unclassified.len()
         ));
+        for op_id in view.unclassified {
+            let Some(action) = view.actions.iter().find(|action| &action.op_id == op_id) else {
+                continue;
+            };
+            let candidates = kind_names(&candidate_intervention_kinds(action, view.command_map));
+            lines.push(format!(
+                "{op_id}\tcommand={}\tflags={}\tcandidates={candidates}",
+                action.command,
+                action.flag_names.join(",")
+            ));
+        }
+    }
+    // r41（§14.3e 裁決 (c)）：窗內無未結案 active claim 的 idle 動作不需歸類，逐筆列出 op_id 與原因。
+    if !view.idle.is_empty() {
+        lines.push(format!(
+            "窗內 idle 營運動作 {} 筆（不需歸類，不擋定稿）：",
+            view.idle.len()
+        ));
+        for idle in view.idle {
+            let command = view
+                .actions
+                .iter()
+                .find(|action| action.op_id == idle.op_id)
+                .map_or("", |action| action.command.as_str());
+            lines.push(format!(
+                "{}\tcommand={command}\treason={}",
+                idle.op_id, idle.reason
+            ));
+        }
     }
     lines.join("\n")
 }
@@ -303,6 +324,10 @@ fn classify_unclassified_op(
         .iter()
         .find(|action| action.op_id == op_id)
         .ok_or(CliError::Rejected("ops.jsonl 找不到此 op_id（REFUSED）"))?;
+    if view.idle.iter().any(|idle| idle.op_id == op_id) {
+        eprintln!("{op_id} 為窗內 idle（凍結後無未結案 active claim），不需人工歸類");
+        return Err(CliError::Rejected("idle 營運動作不需人工歸類（REFUSED）"));
+    }
     if !view.unclassified.iter().any(|pending| pending == op_id) {
         eprintln!("{op_id} 已分類、不是變更動作，或依映射自動不計入");
         return Err(CliError::Rejected("此動作不需人工歸類（REFUSED）"));
@@ -427,28 +452,7 @@ fn validate_owner_claim(
     now: u64,
 ) -> Result<(), CliError> {
     let active = occurred <= now
-        && connection
-            .query_row(
-                "SELECT EXISTS (
-                   SELECT 1 FROM claims c
-                   JOIN claim_clock k USING(claim_id)
-                   JOIN authorization a ON a.claim_id = c.claim_id
-                     AND a.version = (SELECT max(version) FROM authorization WHERE claim_id = c.claim_id)
-                   JOIN measurement_freezes f ON f.active = 1
-                     AND json_extract(a.content_json, '$.measurement_freeze') = f.freeze_digest
-                   LEFT JOIN claim_lanes cl ON cl.claim_id = c.claim_id
-                   LEFT JOIN measurement_lanes l ON l.lane_id = cl.lane_id
-                   WHERE c.claim_id = ?1 AND k.submitted_unix <= ?2
-                     AND k.submitted_unix >= f.installed_unix AND c.repo = f.target_repo
-                     AND (c.closure_kind IS NULL OR c.closure_unix > ?2)
-                     AND ((cl.lane_id IS NULL AND c.issue_ref IS NOT NULL AND c.target_branch = f.trial_branch)
-                       OR (l.freeze_digest = f.freeze_digest AND l.opened_unix <= ?2
-                         AND (l.closed_unix IS NULL OR l.closed_unix > ?2)
-                         AND c.target_branch = CASE l.kind WHEN 'fault_injection' THEN f.inject_branch ELSE f.trial_branch END))
-                 )",
-                rusqlite::params![claim.as_ref(), occurred],
-                |row| row.get::<_, bool>(0),
-            )
+        && ops::active_claim_exists_at(connection, Some(claim), occurred)
             .map_err(|_| CliError::Store)?;
     if !active {
         return Err(CliError::Rejected(

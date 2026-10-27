@@ -12,11 +12,12 @@ use sha2::{Digest as _, Sha256};
 use thala_domain::decision::{Decision, DecisionKind};
 use thala_domain::ids::ClaimId;
 use thala_domain::intervention::{
-    classify_operator_action, operator_audit_verdict, CommandClassRecord, OperatorActionClassKind,
+    candidate_intervention_kinds, classify_operator_action, operator_audit_verdict,
+    CommandClassRecord, InterventionActionKind, InterventionKind, OperatorActionClassKind,
     OperatorActionRecord, OperatorAuditVerdict, OpsChainReceipt, WitnessVerdict,
 };
 use thala_store::connection::{open_checked, StoreError};
-use thala_store::facts::{load_decisions, load_ops_chain_receipts};
+use thala_store::facts::{load_active_measurement_freeze, load_decisions, load_ops_chain_receipts};
 use thala_store::write::record_ops_chain_receipt;
 
 use crate::cli::CliError;
@@ -286,19 +287,123 @@ pub(crate) fn load_decision_kinds_by_op_id(
     Ok(kinds)
 }
 
+/// idle 營運動作的原因碼（r41，§14.3e 裁決 (c)）；逐筆列在 ops 稽核輸出。
+pub(crate) const IDLE_NO_ACTIVE_COHORT_CLAIM: &str = "idle_no_active_cohort_claim";
+
+/// 稽核窗（r41，§14.3e 裁決 (b)(c)）：只在 active 凍結存在時建立。
+pub(crate) struct AuditWindow {
+    /// active 凍結的 installed_unix；事件時刻早於此者不需分類（凍結前的 up／sync-creds／build）。
+    pub(crate) start_unix: u64,
+    /// 窗內事件秒數 → 該秒當下是否有未結案的 active claim（與 `active_claim_exists_at` 同一判定）。
+    /// 缺值一律視為有 active claim（fail-closed，不得判為 idle）。
+    pub(crate) active_claim_at: BTreeMap<u64, bool>,
+}
+
+/// 窗內被判為 idle、不需人工歸類的營運動作（逐筆列出）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct IdleOp {
+    pub(crate) op_id: String,
+    pub(crate) reason: &'static str,
+}
+
+/// 稽核結果：`verdict` 為定稿判定；`not_counted_ops` 為自動不計入者；`idle_ops` 為窗內排除者。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OpsAudit {
+    pub(crate) verdict: OperatorAuditVerdict,
+    pub(crate) not_counted_ops: BTreeSet<String>,
+    pub(crate) idle_ops: Vec<IdleOp>,
+}
+
+/// idle 判定（r41，§14.3e 裁決 (c)）：窗內、事件當下無未結案 active claim、候選不含 BreakGlass、動作不含 Direct*。
+pub(crate) fn idle_eligible(
+    no_active_claim: bool,
+    candidates: &BTreeSet<InterventionKind>,
+    actions: &BTreeSet<InterventionActionKind>,
+) -> bool {
+    let direct = actions.iter().any(|action| {
+        matches!(
+            action,
+            InterventionActionKind::DirectDb
+                | InterventionActionKind::DirectState
+                | InterventionActionKind::DirectWorkspace
+        )
+    });
+    no_active_claim && !candidates.contains(&InterventionKind::BreakGlass) && !direct
+}
+
+/// 未結案的 active claim 判定（§6.4 第 5 點；r41 共用）：事件秒 `occurred` 當下，屬 active 凍結的
+/// trial 分支 cohort（已提交、未結案），或開放中的 lane（凍結 digest 相符、opened ≤ t < closed）的 claim。
+/// `claim` 為 Some 時只看該 claim（歸屬驗證），None 時看任何 claim（稽核窗）。
+pub(crate) fn active_claim_exists_at(
+    connection: &Connection,
+    claim: Option<&ClaimId>,
+    occurred: u64,
+) -> Result<bool, StoreError> {
+    let sql = "SELECT EXISTS (
+           SELECT 1 FROM claims c
+           JOIN claim_clock k USING(claim_id)
+           JOIN authorization a ON a.claim_id = c.claim_id
+             AND a.version = (SELECT max(version) FROM authorization WHERE claim_id = c.claim_id)
+           JOIN measurement_freezes f ON f.active = 1
+             AND json_extract(a.content_json, '$.measurement_freeze') = f.freeze_digest
+           LEFT JOIN claim_lanes cl ON cl.claim_id = c.claim_id
+           LEFT JOIN measurement_lanes l ON l.lane_id = cl.lane_id
+           WHERE (?2 IS NULL OR c.claim_id = ?2) AND k.submitted_unix <= ?1
+             AND k.submitted_unix >= f.installed_unix AND c.repo = f.target_repo
+             AND (c.closure_kind IS NULL OR c.closure_unix > ?1)
+             AND ((cl.lane_id IS NULL AND c.issue_ref IS NOT NULL AND c.target_branch = f.trial_branch)
+               OR (l.freeze_digest = f.freeze_digest AND l.opened_unix <= ?1
+                 AND (l.closed_unix IS NULL OR l.closed_unix > ?1)
+                 AND c.target_branch = CASE l.kind WHEN 'fault_injection' THEN f.inject_branch ELSE f.trial_branch END))
+         )";
+    let claim_text = claim.map(|claim| claim.as_ref().to_owned());
+    Ok(
+        connection.query_row(sql, rusqlite::params![occurred, claim_text], |row| {
+            row.get::<_, bool>(0)
+        })?,
+    )
+}
+
+/// 唯讀建立稽核窗（r41）：無 active 凍結時回 `None`（維持全檔判定）。
+fn load_audit_window(
+    connection: &Connection,
+    actions: &[OperatorActionRecord],
+) -> Result<Option<AuditWindow>, StoreError> {
+    let Some((_, start_unix)) = load_active_measurement_freeze(connection)? else {
+        return Ok(None);
+    };
+    let mut active_claim_at = BTreeMap::new();
+    for action in actions.iter().filter(|action| action.mutating) {
+        let occurred = action.at_unix_ms / 1_000;
+        if occurred >= start_unix && !active_claim_at.contains_key(&occurred) {
+            active_claim_at.insert(
+                occurred,
+                active_claim_exists_at(connection, None, occurred)?,
+            );
+        }
+    }
+    Ok(Some(AuditWindow {
+        start_unix,
+        active_claim_at,
+    }))
+}
+
 /// 稽核純函式（§6.4 第 4～5 點）：自動分類 → 判定。
 ///
-/// 回傳 `(verdict, not_counted_ops)`。`not_counted_ops` 只含「變更型且被自動判為不計入」的 op_id
-/// （submit；decide 且 op_id 對到最終核准；hook 固定 declared_purpose）；人工簽註的不計入不在此列。
-/// 唯讀命令不是介入，不列入。
+/// `not_counted_ops` 只含「變更型且被自動判為不計入」的 op_id（submit；decide 且 op_id 對到最終核准；
+/// hook 固定 declared_purpose）；人工簽註的不計入不在此列。唯讀命令不是介入，不列入。
+/// `window` 為 `None` 時不做窗內排除（呼叫端無 store 時）；有窗時：窗前的行與窗內 idle 的行不需分類（r41）。
+/// 鏈驗證涵蓋整份 actions，與窗無關。
 pub(crate) fn ops_audit(
     actions: &[OperatorActionRecord],
     classified_op_ids: &BTreeSet<String>,
     decision_kinds: &BTreeMap<String, DecisionKind>,
     command_map: &[CommandClassRecord],
-) -> (OperatorAuditVerdict, BTreeSet<String>) {
+    window: Option<&AuditWindow>,
+) -> OpsAudit {
     let mut classified = classified_op_ids.clone();
     let mut not_counted_ops = BTreeSet::new();
+    let mut idle_ops = Vec::new();
     for action in actions.iter().filter(|action| action.mutating) {
         let decision_kind = decision_kinds.get(&action.op_id).cloned();
         match classify_operator_action(action, command_map, decision_kind) {
@@ -309,13 +414,41 @@ pub(crate) fn ops_audit(
             OperatorActionClassKind::Counted => {
                 classified.insert(action.op_id.clone());
             }
-            OperatorActionClassKind::Unclassified => {}
+            OperatorActionClassKind::Unclassified => {
+                let Some(window) = window else {
+                    continue;
+                };
+                if classified.contains(&action.op_id) {
+                    continue;
+                }
+                let occurred = action.at_unix_ms / 1_000;
+                if occurred < window.start_unix {
+                    classified.insert(action.op_id.clone());
+                    continue;
+                }
+                // 映射候選不含 BreakGlass、動作不含 Direct*；ops 列的 OperatorActionRecord 不攜帶 actions 欄位，
+                // 故此處以空集合判定（spec gap，見回覆）。
+                let no_active_claim = !window
+                    .active_claim_at
+                    .get(&occurred)
+                    .copied()
+                    .unwrap_or(true);
+                let candidates = candidate_intervention_kinds(action, command_map);
+                if idle_eligible(no_active_claim, &candidates, &BTreeSet::new()) {
+                    classified.insert(action.op_id.clone());
+                    idle_ops.push(IdleOp {
+                        op_id: action.op_id.clone(),
+                        reason: IDLE_NO_ACTIVE_COHORT_CLAIM,
+                    });
+                }
+            }
         }
     }
-    (
-        operator_audit_verdict(actions, &classified),
+    OpsAudit {
+        verdict: operator_audit_verdict(actions, &classified),
         not_counted_ops,
-    )
+        idle_ops,
+    }
 }
 
 /// r2（§6.4 第 6 點）：重算 actions 的內容 hash 後比對已簽收 receipts。供 WP6 使用。
@@ -347,7 +480,7 @@ pub fn audit_ops_receipts(
     Ok(receipt_verdicts(actions, &receipts))
 }
 
-/// 報表與 `intervene unclassified` 共用的檔案入口：讀 ops.jsonl（唯讀）後稽核。
+/// 無 store 的檔案入口（不做稽核窗）：讀 ops.jsonl（唯讀）後稽核。
 /// 檔案不存在、不可讀、格式錯或空檔 → `Missing`（fail-closed，不得當 Clean）。
 pub fn audit_ops_file(
     path: &Path,
@@ -356,7 +489,16 @@ pub fn audit_ops_file(
     command_map: &[CommandClassRecord],
 ) -> (OperatorAuditVerdict, BTreeSet<String>) {
     match load_ops_actions(path) {
-        Ok(actions) => ops_audit(&actions, classified_op_ids, decision_kinds, command_map),
+        Ok(actions) => {
+            let audit = ops_audit(
+                &actions,
+                classified_op_ids,
+                decision_kinds,
+                command_map,
+                None,
+            );
+            (audit.verdict, audit.not_counted_ops)
+        }
         Err(OpsLoadError::ChainBroken { at_op_id }) => (
             OperatorAuditVerdict::ChainBroken { at_op_id },
             BTreeSet::new(),
@@ -365,20 +507,44 @@ pub fn audit_ops_file(
     }
 }
 
-/// 同 `audit_ops_file`，但 decision 種類由 store 的唯讀連線載入（§6.4 第 3 點）。store 讀取失敗回 `Err`，不以 `Missing` 掩蓋。
+/// 有 store 的稽核（r41）：decision 種類與稽核窗由 store 的唯讀連線載入（§6.4 第 3 點；§14.3e (b)(c)）。
+/// store 讀取失敗回 `Err`，不以 `Missing` 掩蓋。`actions` 須已通過鏈驗證或由呼叫端自行處理鏈斷。
+pub(crate) fn audit_actions_with_store(
+    actions: &[OperatorActionRecord],
+    connection: &Connection,
+    classified_op_ids: &BTreeSet<String>,
+    command_map: &[CommandClassRecord],
+) -> Result<OpsAudit, StoreError> {
+    let decision_kinds = load_decision_kinds_by_op_id(connection)?;
+    let window = load_audit_window(connection, actions)?;
+    Ok(ops_audit(
+        actions,
+        classified_op_ids,
+        &decision_kinds,
+        command_map,
+        window.as_ref(),
+    ))
+}
+
+/// 同 `audit_ops_file`，但 decision 種類與稽核窗由 store 的唯讀連線載入。store 讀取失敗回 `Err`，不以 `Missing` 掩蓋。
 pub fn audit_ops_log(
     path: &Path,
     connection: &Connection,
     classified_op_ids: &BTreeSet<String>,
     command_map: &[CommandClassRecord],
 ) -> Result<(OperatorAuditVerdict, BTreeSet<String>), StoreError> {
-    let decision_kinds = load_decision_kinds_by_op_id(connection)?;
-    Ok(audit_ops_file(
-        path,
-        classified_op_ids,
-        &decision_kinds,
-        command_map,
-    ))
+    match load_ops_actions(path) {
+        Ok(actions) => {
+            let audit =
+                audit_actions_with_store(&actions, connection, classified_op_ids, command_map)?;
+            Ok((audit.verdict, audit.not_counted_ops))
+        }
+        Err(OpsLoadError::ChainBroken { at_op_id }) => Ok((
+            OperatorAuditVerdict::ChainBroken { at_op_id },
+            BTreeSet::new(),
+        )),
+        Err(_) => Ok((OperatorAuditVerdict::Missing, BTreeSet::new())),
+    }
 }
 
 #[cfg(test)]
@@ -413,6 +579,35 @@ mod tests {
         assert!(validate_head_hash(&valid_64).is_ok());
         let non_hex = format!("{}g", "a".repeat(63));
         assert!(validate_head_hash(&non_hex).is_err());
+    }
+
+    /// r41（整包審查 #1）：idle 判定只在「無未結案 active claim、候選不含 BreakGlass、動作不含 Direct*」同時成立時排除。
+    #[test]
+    fn m5_aud2_idle_rule_keeps_break_glass_and_direct_actions_unclassified() {
+        let retry = BTreeSet::from([InterventionKind::ManualRetry]);
+        let retry_or_break_glass =
+            BTreeSet::from([InterventionKind::ManualRetry, InterventionKind::BreakGlass]);
+        let no_actions = BTreeSet::new();
+        assert!(idle_eligible(true, &retry, &no_actions));
+        assert!(
+            !idle_eligible(false, &retry, &no_actions),
+            "事件當下有 active claim 不是 idle"
+        );
+        assert!(
+            !idle_eligible(true, &retry_or_break_glass, &no_actions),
+            "候選含 BreakGlass 不是 idle"
+        );
+        for direct in [
+            InterventionActionKind::DirectDb,
+            InterventionActionKind::DirectState,
+            InterventionActionKind::DirectWorkspace,
+        ] {
+            let actions = BTreeSet::from([direct]);
+            assert!(
+                !idle_eligible(true, &retry, &actions),
+                "actions 含 Direct* 仍須分類：{direct:?}"
+            );
+        }
     }
 
     #[test]

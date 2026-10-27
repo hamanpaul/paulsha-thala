@@ -447,7 +447,10 @@ def run_monitor(args, executor, clock, account, image_id, build_id, started, bef
                 args.fixture, image_id, build_id, started, clock, before,
                 counts_of(after_payload), 'FAIL', 'status 命令失敗。'), account)
     after = counts_of(read_observe(executor, args.container))
-    if after['requests'] == before['requests']:
+    if after['window_start_unix'] != before['window_start_unix']:
+        verdict = 'REFUSED'
+        note = '連續 100 次 status 期間跨小時窗（前後 window_start_unix 不同），前後計數不可比，不判 PASS。'
+    elif after['requests'] == before['requests']:
         verdict = 'PASS'
         note = '連續 100 次 status 之後，本小時 forge_api_windows.requests 不變。'
     else:
@@ -524,6 +527,7 @@ class Scripted:
         self.status_calls = 0
         self.pending = 0
         self.pr_polls = 0
+        self.window = 1_700_000_000
         self.calls = []
 
     def pr_state(self):
@@ -555,7 +559,7 @@ class Scripted:
             'not_modified': self.not_modified,
             'requests': self.requests,
             'snapshots': self.snapshots,
-            'window_start_unix': 1_700_000_000,
+            'window_start_unix': self.window,
             'forge_dependency_claims': [] if self.mode == 'ghr5-authz' else ['dep-claim'],
         }
 
@@ -624,6 +628,8 @@ class Scripted:
         self.status_calls += 1
         if self.mode == 'ghr6-fail' and self.status_calls == STATUS_CALLS:
             self.requests += 1
+        if self.mode == 'ghr6-window' and self.status_calls == STATUS_CALLS:
+            self.window += 3600
         if self.mode == 'leak-token':
             return CommandResult(0, 'OK thala 命令完成\n' + ('github' + '_pat_' + 'selftest') + '\n', '')
         dependent = {'claim': 'dep-claim', 'closed': False, 'facts_seq': 7,
@@ -712,6 +718,7 @@ def self_test():
              ('--dependent-claim', 'dep-claim', '--unrelated-claim', 'other-claim'), 3, 'REFUSED', False),
             ('ghr6-pass', 's8_real_monitor_queries_zero_api_calls', 2, (), 0, 'PASS', True),
             ('ghr6-fail', 's8_real_monitor_queries_zero_api_calls', 2, (), 1, 'FAIL', True),
+            ('ghr6-window', 's8_real_monitor_queries_zero_api_calls', 2, (), 3, 'REFUSED', True),
             ('ghr5-closed', 's8_real_budget_exhausted_defers_only_dependent', 0,
              ('--dependent-claim', 'dep-claim', '--unrelated-claim', 'other-claim'), 1, 'FAIL', True),
             ('ghr5-global-stop', 's8_real_budget_exhausted_defers_only_dependent', 0,
@@ -765,7 +772,13 @@ def self_test():
                 failures.append('ghr6-count')
             if mode == 'ghr6-fail' and body['after']['requests'] == body['before']['requests']:
                 failures.append('ghr6-delta')
-            if verdict == 'REFUSED' and '20' not in body['note']:
+            if mode == 'ghr6-window' and '跨小時窗' not in body['note']:
+                failures.append('ghr6-window-note')
+            if mode == 'ghr6-window' and body['before']['window_start_unix'] == body['after']['window_start_unix']:
+                failures.append('ghr6-window-delta')
+            if mode == 'ghr6-pass' and body['before']['window_start_unix'] != body['after']['window_start_unix']:
+                failures.append('ghr6-same-window')
+            if verdict == 'REFUSED' and mode != 'ghr6-window' and '20' not in body['note']:
                 failures.append(mode + '-limit')
         same = io.StringIO()
         with redirect_stdout(io.StringIO()), redirect_stderr(same):

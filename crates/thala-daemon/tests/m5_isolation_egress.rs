@@ -2560,12 +2560,14 @@ fn m5_egr1_sampler_catches_non_allowlisted_connection() {
 }
 
 // F-EGR2 `m5_egr2_allowlist_resolved_at_launch_and_recorded`：launch 時把白名單主機名解析成 IP 集合，
-// 寫到 `<state_dir>/m5/egress-resolved/<job>-<attempt>.json`；解析失敗的主機記入 unresolved、launch 不失敗。
+// 寫入 store 的 `egress_resolutions`（root daemon 寫、Core 只讀）；解析失敗的主機記入 unresolved、launch 不失敗；
+// 不再寫 `state/m5/egress-resolved` 檔案。
 #[test]
 fn m5_egr2_allowlist_resolved_at_launch_and_recorded() {
     use std::collections::{BTreeMap, BTreeSet};
     use thala_daemon::trial_sampler::resolve_and_record_allowlist;
     use thala_domain::agent::HarnessKind;
+    use thala_store::facts::load_egress_resolutions;
 
     let runtime = TestRuntime::new().unwrap();
     let mut config = daemon_config(&runtime).unwrap();
@@ -2573,34 +2575,62 @@ fn m5_egr2_allowlist_resolved_at_launch_and_recorded() {
         HarnessKind::Codex,
         vec!["localhost".to_owned(), "not a host.invalid".to_owned()],
     )]);
+    let connection = egr_store();
 
-    let ips = resolve_and_record_allowlist(&config, HarnessKind::Codex, &egr_job())
-        .expect("解析失敗不得讓 launch 失敗");
+    let ips =
+        resolve_and_record_allowlist(&connection, &config, HarnessKind::Codex, &egr_job(), 77)
+            .expect("解析失敗不得讓 launch 失敗");
     assert!(
         ips.contains("127.0.0.1") || ips.contains("::1"),
         "localhost 應解析到迴路位址：{ips:?}"
     );
 
-    let path = Path::new(&config.paths.state_dir).join("m5/egress-resolved/job-1-1.json");
-    let record: Value =
-        serde_json::from_str(&fs::read_to_string(&path).expect("launch 紀錄檔應存在"))
-            .expect("紀錄為 JSON");
-    let recorded: BTreeSet<String> = record["ips"]
-        .as_array()
-        .expect("ips 陣列")
-        .iter()
-        .map(|value| value.as_str().expect("ip 字串").to_owned())
-        .collect();
-    assert_eq!(recorded, ips, "紀錄檔須含解析出的 IP 集合");
-    assert_eq!(record["unresolved"], json!(["not a host.invalid"]));
+    let rows = load_egress_resolutions(&connection, Some(&egr_job())).unwrap();
+    assert_eq!(rows.len(), 1, "store 應有一列 launch 解析紀錄");
+    let recorded: BTreeSet<String> = rows[0].ips.clone();
+    assert_eq!(recorded, ips, "紀錄須含解析出的 IP 集合");
+    assert_eq!(rows[0].unresolved, vec!["not a host.invalid".to_owned()]);
+    assert_eq!(rows[0].harness, HarnessKind::Codex);
+    assert_eq!(rows[0].recorded_unix, 77);
+    assert!(
+        !Path::new(&config.paths.state_dir)
+            .join("m5/egress-resolved")
+            .exists(),
+        "不得再寫 egress-resolved 檔案"
+    );
 
-    // 白名單沒有該 harness → 空集合（不查 DNS），仍寫紀錄
-    let ips = resolve_and_record_allowlist(&config, HarnessKind::Pi, &egr_job()).expect("empty");
-    assert!(ips.is_empty());
-    assert!(path.with_file_name("job-1-1.json").exists());
+    // 同 job attempt 重試 → 沿用既有紀錄（不重新解析、不新增列）
+    config.egress_allowlist.clear();
+    let again = resolve_and_record_allowlist(&connection, &config, HarnessKind::Pi, &egr_job(), 99)
+        .expect("idempotent");
+    assert_eq!(again, ips);
+    assert_eq!(load_egress_resolutions(&connection, None).unwrap().len(), 1);
 }
 
-// 審查 #3a：每個 launch 的 job 都有白名單解析紀錄——copilot 與 gate（Local）job 也不例外；
+// 白名單沒有該 harness → 空集合（不查 DNS），仍寫 store 紀錄。
+#[test]
+fn m5_egr2_empty_allowlist_still_recorded_in_store() {
+    use std::collections::BTreeMap;
+    use thala_daemon::trial_sampler::resolve_and_record_allowlist;
+    use thala_domain::agent::HarnessKind;
+    use thala_store::facts::load_egress_resolutions;
+
+    let runtime = TestRuntime::new().unwrap();
+    let mut config = daemon_config(&runtime).unwrap();
+    config.egress_allowlist = BTreeMap::new();
+    let connection = egr_store();
+    let ips = resolve_and_record_allowlist(&connection, &config, HarnessKind::Pi, &egr_job(), 5)
+        .expect("empty");
+    assert!(ips.is_empty());
+    assert_eq!(
+        load_egress_resolutions(&connection, Some(&egr_job()))
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+// 審查 #3a：每個有 harness 的 launch job 都有白名單解析紀錄（含 copilot）；gate（Local）job 無 harness 不寫；
 // 未知 harness 回 Err（launch 端 fail-closed 拒絕）。
 #[test]
 fn m5_egr2_launch_records_allowlist_for_copilot_and_gate_jobs() {
@@ -2608,48 +2638,44 @@ fn m5_egr2_launch_records_allowlist_for_copilot_and_gate_jobs() {
     use thala_daemon::launch::record_launch_allowlist_for_test as record;
     use thala_domain::agent::HarnessKind;
     use thala_domain::authorization::AgentModel;
+    use thala_store::facts::load_egress_resolutions;
 
     let runtime = TestRuntime::new().unwrap();
     let mut config = daemon_config(&runtime).unwrap();
     config.egress_allowlist =
         BTreeMap::from([(HarnessKind::Copilot, vec!["localhost".to_owned()])]);
-    let dir = Path::new(&config.paths.state_dir).join("m5/egress-resolved");
+    let connection = egr_two_job_store();
 
     let copilot = AgentModel {
         harness: "copilot".into(),
         model: "m".into(),
     };
-    record(&config, &egr_job(), &copilot).expect("copilot job 須有紀錄");
-    let text = fs::read_to_string(dir.join("job-1-1.json")).expect("copilot 紀錄存在");
-    let value: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(value["harness"], json!("copilot"));
-    assert!(!value["ips"].as_array().unwrap().is_empty(), "{text}");
+    record(&connection, &config, &egr_job(), &copilot).expect("copilot job 須有紀錄");
+    let rows = load_egress_resolutions(&connection, Some(&egr_job())).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].harness, HarnessKind::Copilot);
+    assert!(!rows[0].ips.is_empty(), "{rows:?}");
 
-    let gate_job = thala_domain::job::JobRef {
-        job: thala_domain::ids::JobId::from("gate-1"),
-        attempt: 2,
-    };
-    record(&config, &gate_job, &AgentModel::local_gate()).expect("gate job 須有紀錄");
-    let value: Value = serde_json::from_str(
-        &fs::read_to_string(dir.join("gate-1-2.json")).expect("gate 紀錄存在"),
-    )
-    .unwrap();
-    assert_eq!(value["hosts"], json!([]));
-    assert_eq!(value["ips"], json!([]));
+    let gate_job = egr_job_two();
+    record(&connection, &config, &gate_job, &AgentModel::local_gate()).expect("gate job 不失敗");
+    assert!(
+        load_egress_resolutions(&connection, Some(&gate_job))
+            .unwrap()
+            .is_empty(),
+        "gate job 無 harness，不寫 store 紀錄"
+    );
 
     let unknown = AgentModel {
         harness: "mystery".into(),
         model: "m".into(),
     };
-    let other = thala_domain::job::JobRef {
-        job: thala_domain::ids::JobId::from("other"),
-        attempt: 1,
-    };
     assert!(
-        record(&config, &other, &unknown).is_err(),
+        record(&connection, &config, &gate_job, &unknown).is_err(),
         "未知 harness 須 fail-closed"
     );
-    assert!(!dir.join("other-1.json").exists());
+    assert!(load_egress_resolutions(&connection, Some(&gate_job))
+        .unwrap()
+        .is_empty());
 }
 
 // F-EGR4 `m5_egr4_attribution_by_leased_uid_not_cross_job`（單元層）：兩 job 同時各自連線 → 樣本依租約 uid

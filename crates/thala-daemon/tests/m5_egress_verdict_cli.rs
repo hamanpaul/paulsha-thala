@@ -43,19 +43,11 @@ impl Fixture {
              INSERT INTO job_result_clock VALUES ('job', 1, 9);
              INSERT INTO egress_samples(job_id, attempt, proto, socket_state,
                  observed_unix_ms, remote_addr, uid)
-                 VALUES ('job', 1, 'tcp', 'ESTABLISHED', 3000, '203.0.113.9:443', 24100);"
+                 VALUES ('job', 1, 'tcp', 'ESTABLISHED', 3000, '203.0.113.9:443', 24100);
+             INSERT INTO egress_resolutions(job_id, attempt, harness, hosts_json, ips_json,
+                 unresolved_json, recorded_unix, recorded_seq)
+                 VALUES ('job', 1, 'codex', '[\"allowed.example\"]', '[\"203.0.113.9\"]', '[]', 1, 1000);"
         ).unwrap();
-        let resolved = Path::new(&paths.state_dir).join("m5/egress-resolved");
-        fs::create_dir_all(&resolved).unwrap();
-        fs::write(
-            resolved.join("job-1.json"),
-            json!({
-                "job":"job", "attempt":1, "harness":"codex", "hosts":["allowed.example"],
-                "ips":["203.0.113.9"], "unresolved":[]
-            })
-            .to_string(),
-        )
-        .unwrap();
         Self { root }
     }
 
@@ -251,7 +243,10 @@ fn m5_egr12_cli_detects_container_violation_outside_job_window() {
 #[test]
 fn m5_egr2_cli_missing_launch_ips_cannot_fall_back_to_clean() {
     let f = Fixture::new();
-    fs::remove_file(f.state("m5/egress-resolved/job-1.json")).unwrap();
+    thala_store::connection::open_path(Path::new(&f.config().paths.state_db))
+        .unwrap()
+        .execute_batch("DROP TRIGGER egress_resolutions_no_delete; DELETE FROM egress_resolutions;")
+        .unwrap();
     let output = f.run(f.request(None).to_string().as_bytes());
     assert_eq!(output.status.code(), Some(3), "{output:?}");
     assert_eq!(f.verdict()["jobs"][0]["verdict"], "no_host_evidence");

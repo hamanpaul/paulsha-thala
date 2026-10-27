@@ -1,4 +1,5 @@
 //! WP8：host 證據只經 stdin 進 CLI；daemon 不讀取或掛載 host audit/egress。
+//! launch 白名單解析讀自 store 的 `egress_resolutions`（root daemon 寫入）。
 //! 判定與 egress_suspect 留在 Core 可寫的 state/egress-verdicts，沿用既有 doctor 載體。
 
 use std::collections::BTreeSet;
@@ -38,19 +39,6 @@ struct SessionVerdict {
     session: String,
     jobs: Vec<JobVerdict>,
     container: Vec<EgressVerdict>,
-}
-
-/// 讀回 WP8 launch 已有的格式，不重新解析 DNS，也不增加 store 契約。
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Resolved {
-    job: String,
-    attempt: u32,
-    harness: HarnessKind,
-    hosts: BTreeSet<String>,
-    ips: BTreeSet<String>,
-    #[serde(rename = "unresolved")]
-    _unresolved: Vec<String>,
 }
 
 pub(super) fn run(args: &[String], config: &DaemonConfig) -> Result<String, CliError> {
@@ -94,6 +82,8 @@ pub(super) fn run(args: &[String], config: &DaemonConfig) -> Result<String, CliE
         .map_err(|_| CliError::Store)?;
     let proxy_events =
         thala_store::facts::load_judgment_proxy_events(&tx).map_err(|_| CliError::Store)?;
+    let resolutions =
+        thala_store::facts::load_egress_resolutions(&tx, None).map_err(|_| CliError::Store)?;
     let provider_hosts = BTreeSet::from(["api.typesafe.ai".to_owned()]);
     let daemon_hosts = BTreeSet::from(["api.typesafe.ai".to_owned(), "api.github.com".to_owned()]);
     let now_ms = SystemTime::now()
@@ -170,16 +160,11 @@ pub(super) fn run(args: &[String], config: &DaemonConfig) -> Result<String, CliE
             }
         }
         let resolved = trusted_window.and_then(|_| {
-            let resolved: Resolved = envelope_io::read_json(
-                state
-                    .join("m5/egress-resolved")
-                    .join(format!("{id}-{attempt}.json")),
-            )
-            .ok()?;
             let expected: HarnessKind =
                 serde_json::from_value(serde_json::Value::String(harness)).ok()?;
-            (resolved.job == id && resolved.attempt == attempt && resolved.harness == expected)
-                .then_some(resolved)
+            resolutions
+                .iter()
+                .find(|r| r.job == job && r.harness == expected)
         });
         let (Some((start, end)), Some(resolved)) = (trusted_window, resolved) else {
             // 缺可信時窗或 launch 白名單紀錄：逐 job 標 NoHostEvidence，繼續其餘 job。

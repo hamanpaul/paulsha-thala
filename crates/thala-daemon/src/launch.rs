@@ -1245,9 +1245,10 @@ fn launch_one_inner(
     write_private_json(&launch_path, &launch, runtime_owner)?;
     crate::crash_point::crash_point(crate::crash_point::CrashPoint::LaunchAfterLaunchJson);
 
-    // §9.3 第 2 點（WP8-8）：每個 launch 的 job 都寫白名單解析紀錄（gate／Local job 寫空白名單）。
+    // §9.3 第 2 點（WP8-8）：每個有 harness 的 launch job 都把白名單解析寫入 store（gate／Local job 無 harness，不寫）。
     // 紀錄寫入失敗 fail-closed：走既有 launch 拒絕路徑，不 spawn。
-    let allowlist_record = record_launch_allowlist(config, &job.r#ref, &job.agent_model);
+    let allowlist_record =
+        record_launch_allowlist(connection, config, &job.r#ref, &job.agent_model);
     if let Err(error) = allowlist_record {
         eprintln!(
             "[thala] egress allowlist record failed for {}@{}: {error}",
@@ -2133,20 +2134,24 @@ fn resolve_configured_program(
     ))
 }
 
-/// 依 job 的 agent model 寫白名單解析紀錄：有 harness 者解析其白名單，gate／Local job 寫空白名單，
-/// 其餘無法辨識的 harness 回 `Err`（呼叫端 fail-closed 拒絕 launch）。
+/// 依 job 的 agent model 把白名單解析寫入 store：有 harness 者解析其白名單，gate／Local job 無 harness
+/// （`egress_resolutions.harness` 為必填）不寫紀錄，其餘無法辨識的 harness 回 `Err`（呼叫端 fail-closed 拒絕 launch）。
 fn record_launch_allowlist(
+    connection: &rusqlite::Connection,
     config: &crate::config::DaemonConfig,
     job: &thala_domain::job::JobRef,
     agent_model: &thala_domain::authorization::AgentModel,
 ) -> io::Result<()> {
     match parse_harness(&agent_model.harness) {
-        Some(harness) => {
-            crate::trial_sampler::resolve_and_record_allowlist(config, harness, job).map(|_| ())
-        }
-        None if *agent_model == thala_domain::authorization::AgentModel::local_gate() => {
-            crate::trial_sampler::record_empty_allowlist(config, job)
-        }
+        Some(harness) => crate::trial_sampler::resolve_and_record_allowlist(
+            connection,
+            config,
+            harness,
+            job,
+            unix_now(),
+        )
+        .map(|_| ()),
+        None if *agent_model == thala_domain::authorization::AgentModel::local_gate() => Ok(()),
         None => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "unknown harness for egress allowlist record",
@@ -2157,11 +2162,12 @@ fn record_launch_allowlist(
 /// 測試用接線（WP8 審查 #3a）：與 launch 同一個白名單紀錄函式。
 #[cfg(any(test, feature = "test-support"))]
 pub fn record_launch_allowlist_for_test(
+    connection: &rusqlite::Connection,
     config: &crate::config::DaemonConfig,
     job: &thala_domain::job::JobRef,
     agent_model: &thala_domain::authorization::AgentModel,
 ) -> io::Result<()> {
-    record_launch_allowlist(config, job, agent_model)
+    record_launch_allowlist(connection, config, job, agent_model)
 }
 
 fn parse_harness(harness: &str) -> Option<HarnessKind> {

@@ -4,7 +4,7 @@
 //! 歸因到該 job，其餘（uid 0 的 TIME_WAIT、judgment／proxy 等服務 UID）記 `job=None`，以時窗歸到容器層。
 //! 取樣是歸因輔助，不是外連驗收的唯一必要證據；判定以 host 端紀錄為主（`thala_domain::trial::egress_verdict`）。
 //! 每 2 秒的迴圈與 daemon 主迴圈接線歸 WP8-12。
-//! launch 時的白名單解析紀錄（[`resolve_and_record_allowlist`]）與逐 job 的 egress 判定組裝
+//! launch 時的白名單解析紀錄（[`resolve_and_record_allowlist`]，寫入 store）與逐 job 的 egress 判定組裝
 //! （[`job_egress_verdict`]）也在本模組；judgment／proxy 歸因（[`classify_judgment_rows`]）與容器層
 //! 判定（[`container_egress_verdict`]）已在本模組落地（WP8-9）。
 
@@ -16,21 +16,17 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use rusqlite::Connection;
-use serde::Serialize;
 use thala_domain::agent::HarnessKind;
+use thala_domain::ids::Seq;
 use thala_domain::job::{JobRef, UidLeaseRecord};
 use thala_domain::judgment_provider::JudgmentProxyEventRecord;
 use thala_domain::trial::{
     container_egress_verdict as domain_container_egress_verdict, egress_verdict,
-    EgressHostEventRecord, EgressSampleRecord, EgressVerdict,
+    EgressHostEventRecord, EgressResolutionRecord, EgressSampleRecord, EgressVerdict,
 };
 use thala_store::connection::StoreError;
 
 use crate::config::DaemonConfig;
-
-/// §9.3 第 2 點：launch 時白名單解析紀錄的子目錄（`<state_dir>/m5/egress-resolved/`）。
-/// 暫行約定（spec gap）：規格只要求 launch 紀錄含解析出的 IP 集合；store 無對應表，故寫成 daemon 專屬檔。
-const EGRESS_RESOLVED_DIR: &str = "m5/egress-resolved";
 
 /// `/proc/net` 一列解析後的私有表示。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -210,21 +206,34 @@ pub fn sampler_tick(connection: &Connection, config: &DaemonConfig, now_unix: u6
     }
 }
 
-/// launch 時把 `egress_allowlist[harness]` 的主機名解析成 IP 集合並寫入紀錄（§9.3 第 2 點）。
+/// launch 時把 `egress_allowlist[harness]` 的主機名解析成 IP 集合並寫入 store 的 `egress_resolutions`（§9.3 第 2 點）。
 ///
-/// 紀錄寫到 `<state_dir>/m5/egress-resolved/<job>-<attempt>.json`（0644）。DNS 失敗不讓 launch 失敗：
-/// 該主機記入 `unresolved`、不貢獻任何 IP（判定端因此對無 SNI 的連線 fail-closed）。
-/// 紀錄寫入失敗回傳 `Err`，由呼叫端記錄。
+/// 容器 UidSeparated 下 Core 非 root，解析紀錄由 root daemon 寫入 store、Core 只讀（WP8 第四次審查裁決）。
+/// DNS 失敗不讓 launch 失敗：該主機記入 `unresolved`、不貢獻任何 IP（判定端因此對無 SNI 的連線 fail-closed）。
+/// 同一 job attempt 已有紀錄（launch 重試）→ 沿用既有紀錄的 IP 集合，不重新解析。
+/// store 寫入失敗回傳 `Err`，由呼叫端 fail-closed 拒絕 launch。
 pub fn resolve_and_record_allowlist(
+    connection: &Connection,
     config: &DaemonConfig,
     harness: HarnessKind,
     job: &JobRef,
+    now_unix: u64,
 ) -> io::Result<BTreeSet<String>> {
-    let hosts = config
+    let store_error = |error: StoreError| io::Error::other(error.to_string());
+    if let Some(existing) = thala_store::facts::load_egress_resolutions(connection, Some(job))
+        .map_err(store_error)?
+        .into_iter()
+        .next()
+    {
+        return Ok(existing.ips);
+    }
+    let hosts: BTreeSet<String> = config
         .egress_allowlist
         .get(&harness)
         .cloned()
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
     let mut ips = BTreeSet::new();
     let mut unresolved = Vec::new();
     for host in &hosts {
@@ -237,50 +246,18 @@ pub fn resolve_and_record_allowlist(
         }
         ips.extend(found);
     }
-    let job_text = job.job.to_string();
-    let record = EgressResolvedRecord {
-        job: job_text.clone(),
-        attempt: job.attempt,
-        harness: Some(harness),
-        hosts: &hosts,
-        ips: &ips,
+    let record = EgressResolutionRecord {
+        job: job.clone(),
+        harness,
+        hosts,
+        ips,
         unresolved,
+        recorded_unix: now_unix,
+        recorded_seq: Seq(0),
     };
-    let dir = Path::new(&config.paths.state_dir).join(EGRESS_RESOLVED_DIR);
-    fs::create_dir_all(&dir)?;
-    let path = dir.join(format!(
-        "{}-{}.json",
-        safe_component(&job_text)?,
-        job.attempt
-    ));
-    crate::envelope_io::write_json_atomic(&path, &record)?;
-    set_mode_0644(&path)?;
-    Ok(ips)
-}
-
-/// gate／Local job 沒有 harness：寫空白名單的解析紀錄（`harness` 為 null、hosts／ips 皆空），
-/// 讓每個 launch 的 job 都有紀錄。寫入失敗回傳 `Err`，由 launch 走拒絕路徑。
-pub fn record_empty_allowlist(config: &DaemonConfig, job: &JobRef) -> io::Result<()> {
-    let job_text = job.job.to_string();
-    let hosts: Vec<String> = Vec::new();
-    let ips = BTreeSet::new();
-    let record = EgressResolvedRecord {
-        job: job_text.clone(),
-        attempt: job.attempt,
-        harness: None,
-        hosts: &hosts,
-        ips: &ips,
-        unresolved: Vec::new(),
-    };
-    let dir = Path::new(&config.paths.state_dir).join(EGRESS_RESOLVED_DIR);
-    fs::create_dir_all(&dir)?;
-    let path = dir.join(format!(
-        "{}-{}.json",
-        safe_component(&job_text)?,
-        job.attempt
-    ));
-    crate::envelope_io::write_json_atomic(&path, &record)?;
-    set_mode_0644(&path)
+    let written =
+        thala_store::write::record_egress_resolution(connection, &record).map_err(store_error)?;
+    Ok(written.ips)
 }
 
 /// 讀取 host 端 egress 紀錄目錄（容器內唯讀掛載，`$THALA_HOST_ROOT/audit/egress`）下所有 `*.jsonl`，
@@ -430,17 +407,6 @@ pub(crate) fn classify_judgment_rows(
     verdicts
 }
 
-/// 白名單解析紀錄的形狀（只供序列化；不入 DB）。
-#[derive(Serialize)]
-struct EgressResolvedRecord<'a> {
-    job: String,
-    attempt: u32,
-    harness: Option<HarnessKind>,
-    hosts: &'a [String],
-    ips: &'a BTreeSet<String>,
-    unresolved: Vec<String>,
-}
-
 /// 名稱證據可關聯到無名列的時間上限（毫秒）：ClientHello 通常緊接 conntrack NEW，TCP 重傳時可晚數秒。
 const CONNECTION_NAME_LEAD_MS: u64 = 60_000;
 
@@ -538,33 +504,6 @@ fn host_event_belongs_to(
         owner = Some(sample_owner);
     }
     owner.map_or(true, |owner| owner == job)
-}
-
-fn safe_component(value: &str) -> io::Result<&str> {
-    let safe = (1..=128).contains(&value.len())
-        && !value.starts_with('.')
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
-    if safe {
-        Ok(value)
-    } else {
-        Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "job id 不能作為紀錄檔名",
-        ))
-    }
-}
-
-fn set_mode_0644(path: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o644))?;
-    }
-    #[cfg(not(unix))]
-    let _ = path;
-    Ok(())
 }
 
 fn state_name(code: &str) -> String {

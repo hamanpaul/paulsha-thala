@@ -35,6 +35,8 @@ pub struct ForgeFetchRecord {
     pub etag: Option<String>,
     pub body: Option<SnapshotBody>,
     pub issue: Option<thala_domain::intervention::ForgeIssueRecord>,
+    /// 回應是否為限流（429，或 `forbidden_is_rate_limit` 判定的 403）；決定是否寫 `ProviderKind::Github` 限流事件。
+    pub rate_limited: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -707,9 +709,14 @@ where
     // the response window accounting, so using the reservation time here would shorten a slow
     // response's backoff and misattribute requests that cross a wall-clock window.
     let completed_unix = now_unix();
-    let (mut response, response_etag, body) = match fetched {
-        Ok(record) => (record.response, record.etag, record.body),
-        Err(_) => (ForgeResponseKind::Transport, None, None),
+    let (mut response, response_etag, body, rate_limited) = match fetched {
+        Ok(record) => (
+            record.response,
+            record.etag,
+            record.body,
+            record.rate_limited,
+        ),
+        Err(_) => (ForgeResponseKind::Transport, None, None, false),
     };
 
     let snapshot = if matches!(response, ForgeResponseKind::Fresh) {
@@ -757,7 +764,7 @@ where
         preserve_cached_snapshot,
     )
     .map_err(store_error)?;
-    record_github_throttle_best_effort(connection, &response, completed_unix);
+    record_github_throttle_best_effort(connection, &response, rate_limited, completed_unix);
     Ok(if needs_unconditional_retry {
         RequestDisposition::NeedsUnconditionalRetry
     } else {
@@ -796,6 +803,7 @@ where
             etag: None,
             body: None,
             issue: None,
+            rate_limited: false,
         })
     } else {
         port.fetch(key, None)
@@ -807,9 +815,14 @@ where
         return Ok(RequestDisposition::Finished);
     }
     let completed_unix = now_unix();
-    let (mut response, etag, issue) = match fetched {
-        Ok(record) => (record.response, record.etag, record.issue),
-        Err(_) => (ForgeResponseKind::Transport, None, None),
+    let (mut response, etag, issue, rate_limited) = match fetched {
+        Ok(record) => (
+            record.response,
+            record.etag,
+            record.issue,
+            record.rate_limited,
+        ),
+        Err(_) => (ForgeResponseKind::Transport, None, None, false),
     };
     // 未送 If-None-Match 卻回 304 屬異常；沒有可判定記錄的 200／404／410 亦同。兩者都標 Malformed：
     // 已服務、不重試，且不寫成 forge_unavailable 的假讀回。
@@ -843,7 +856,7 @@ where
         issue.as_ref(),
     )
     .map_err(store_error)?;
-    record_github_throttle_best_effort(connection, &response, completed_unix);
+    record_github_throttle_best_effort(connection, &response, rate_limited, completed_unix);
     Ok(RequestDisposition::Finished)
 }
 
@@ -854,9 +867,10 @@ where
 fn record_github_throttle_best_effort(
     connection: &rusqlite::Connection,
     response: &ForgeResponseKind,
+    rate_limited: bool,
     completed_unix: u64,
 ) {
-    if let Err(error) = record_github_throttle(connection, response, completed_unix) {
+    if let Err(error) = record_github_throttle(connection, response, rate_limited, completed_unix) {
         eprintln!("forge throttle event not recorded: {error}");
     }
 }
@@ -865,16 +879,19 @@ fn record_github_throttle_best_effort(
 fn record_github_throttle(
     connection: &rusqlite::Connection,
     response: &ForgeResponseKind,
+    rate_limited: bool,
     completed_unix: u64,
 ) -> io::Result<()> {
+    if !rate_limited {
+        return Ok(());
+    }
     let retry_after_secs = match response {
         ForgeResponseKind::TooManyRequests {
             retry_after_secs, ..
+        }
+        | ForgeResponseKind::Forbidden {
+            retry_after_secs, ..
         } => *retry_after_secs,
-        ForgeResponseKind::Forbidden {
-            retry_after_secs,
-            reset_unix,
-        } if retry_after_secs.is_some() || reset_unix.is_some() => *retry_after_secs,
         _ => return Ok(()),
     };
     thala_store::write::record_provider_throttle(
@@ -1022,12 +1039,14 @@ fn parse_gh_response(
                         etag,
                         body: None,
                         issue: Some(issue),
+                        rate_limited: false,
                     },
                     Err(_) => ForgeFetchRecord {
                         response: ForgeResponseKind::Malformed,
                         etag: None,
                         body: None,
                         issue: None,
+                        rate_limited: false,
                     },
                 });
             }
@@ -1047,6 +1066,7 @@ fn parse_gh_response(
                         markers: std::collections::BTreeSet::new(),
                         body_digest: None,
                     }),
+                    rate_limited: false,
                 });
             }
             _ => {}
@@ -1057,14 +1077,7 @@ fn parse_gh_response(
         304 => ForgeResponseKind::NotModified,
         403 => ForgeResponseKind::Forbidden {
             retry_after_secs,
-            // §9.7 第 4 點（審查 #3）：GitHub 每個已認證回應都帶 x-ratelimit-reset，權限型 403 也不例外。
-            // 只有可判定為限流的 403 才保留 reset；否則不會被記成 ProviderKind::Github 限流事件，
-            // 退避也不會被拉到 reset 時刻。
-            reset_unix: if forbidden_is_rate_limit(retry_after_secs, remaining_exhausted, body) {
-                reset_unix
-            } else {
-                None
-            },
+            reset_unix,
         },
         429 => ForgeResponseKind::TooManyRequests {
             retry_after_secs,
@@ -1072,6 +1085,11 @@ fn parse_gh_response(
         },
         404 => ForgeResponseKind::NotFound,
         _ => ForgeResponseKind::Transport,
+    };
+    let rate_limited = match status {
+        429 => true,
+        403 => forbidden_is_rate_limit(retry_after_secs, remaining_exhausted, body),
+        _ => false,
     };
     let (response, etag, body) = if matches!(response, ForgeResponseKind::Fresh) {
         match parse_snapshot_body(key, body) {
@@ -1086,6 +1104,7 @@ fn parse_gh_response(
         etag,
         body,
         issue: None,
+        rate_limited,
     })
 }
 
@@ -1691,6 +1710,7 @@ mod tests {
                         },
                     ),
                     issue: None,
+                    rate_limited: false,
                 })
             }
         }
@@ -1799,6 +1819,7 @@ mod tests {
                 state: "open".into(),
             }),
             issue: None,
+            rate_limited: false,
         }]);
         service_pending(&connection, &access(10), 10, &port).unwrap();
         assert!(
@@ -1839,6 +1860,7 @@ mod tests {
             etag: None,
             body: None,
             issue: None,
+            rate_limited: true,
         };
         let port = ScriptedForgePort::new([throttled(), throttled()]);
         // Each call lands in a later window, so the first 429 backoff cannot defer the second.
@@ -1875,12 +1897,14 @@ mod tests {
                     healthy: true,
                 }),
                 issue: None,
+                rate_limited: false,
             },
             ForgeFetchRecord {
                 response: ForgeResponseKind::NotModified,
                 etag: None,
                 body: None,
                 issue: None,
+                rate_limited: false,
             },
         ]);
 
@@ -1927,6 +1951,7 @@ mod tests {
                 healthy: true,
             }),
             issue: None,
+            rate_limited: false,
         }));
 
         service_pending(&connection, &access(3), 99, &port).unwrap();
@@ -1962,6 +1987,7 @@ mod tests {
                     etag: None,
                     body: None,
                     issue: None,
+                    rate_limited: false,
                 })
             }
         }
@@ -1998,6 +2024,7 @@ mod tests {
             etag: None,
             body: None,
             issue: None,
+            rate_limited: true,
         }]);
 
         service_pending(&connection, &access(5), 200, &port).unwrap();
@@ -2029,6 +2056,7 @@ mod tests {
                 etag: Some("bad-etag".into()),
                 body: None,
                 issue: None,
+                rate_limited: false,
             },
             ForgeFetchRecord {
                 response: ForgeResponseKind::Fresh,
@@ -2038,6 +2066,7 @@ mod tests {
                     healthy: true,
                 }),
                 issue: None,
+                rate_limited: false,
             },
         ]);
 
@@ -2070,12 +2099,14 @@ mod tests {
                     healthy: true,
                 }),
                 issue: None,
+                rate_limited: false,
             },
             ForgeFetchRecord {
                 response: ForgeResponseKind::Transport,
                 etag: None,
                 body: None,
                 issue: None,
+                rate_limited: false,
             },
         ]);
 
@@ -2123,6 +2154,7 @@ mod tests {
                 etag: None,
                 body: None,
                 issue: None,
+                rate_limited: false,
             },
             ForgeFetchRecord {
                 response: ForgeResponseKind::Fresh,
@@ -2132,6 +2164,7 @@ mod tests {
                     healthy: true,
                 }),
                 issue: None,
+                rate_limited: false,
             },
         ]);
 
@@ -2369,6 +2402,7 @@ mod tests {
                 healthy: true,
             }),
             issue: None,
+            rate_limited: false,
         }));
         let mut clock = [3_599, 3_601, 3_601, 3_603].into_iter();
 
@@ -2401,6 +2435,7 @@ mod tests {
             etag: None,
             body: None,
             issue: None,
+            rate_limited: true,
         }]);
         let mut clock = [10, 100].into_iter();
 
@@ -3298,40 +3333,46 @@ mod tests {
             reset_unix,
         };
         let cases = [
-            // 權限錯誤＋reset：不是限流，不記事件、退避不採 reset。
+            // 權限錯誤＋reset：reset 保留（同 M4），但不是限流，不記事件。
             (
                 "X-RateLimit-Reset: 4000\r\n",
                 permission,
-                forbidden(None, None),
+                forbidden(None, Some(4000)),
+                false,
             ),
             // secondary limit 以 Retry-After 判定，reset 一併保留。
             (
                 "Retry-After: 120\r\nX-RateLimit-Reset: 4000\r\n",
                 secondary,
                 forbidden(Some(120), Some(4000)),
+                true,
             ),
             // 無 Retry-After，但訊息含 secondary rate limit：視為限流。
             (
                 "X-RateLimit-Reset: 4000\r\n",
                 secondary,
                 forbidden(None, Some(4000)),
+                true,
             ),
             // primary limit：x-ratelimit-remaining 為 0。
             (
                 "X-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: 4000\r\n",
                 primary,
                 forbidden(None, Some(4000)),
+                true,
             ),
             // remaining 仍有餘量：只是權限錯誤。
             (
                 "X-RateLimit-Remaining: 17\r\nX-RateLimit-Reset: 4000\r\n",
                 permission,
-                forbidden(None, None),
+                forbidden(None, Some(4000)),
+                false,
             ),
         ];
-        for (headers, body, expected) in cases {
+        for (headers, body, expected, limited) in cases {
             let parsed = parse_gh_response(&key, raw(headers, body).as_bytes(), false).unwrap();
             assert_eq!(parsed.response, expected, "{headers}{body}");
+            assert_eq!(parsed.rate_limited, limited, "{headers}{body}");
         }
     }
 
@@ -3410,12 +3451,14 @@ mod tests {
                 etag: Some("\"e1\"".into()),
                 body: None,
                 issue: Some(detail.clone()),
+                rate_limited: false,
             },
             ForgeFetchRecord {
                 response: ForgeResponseKind::Transport,
                 etag: None,
                 body: None,
                 issue: None,
+                rate_limited: false,
             },
         ]);
 
@@ -3707,12 +3750,14 @@ mod tests {
                 etag: Some("\"e1\"".into()),
                 body: Some(ghr8_ignored_snapshot_body()),
                 issue: Some(detail.clone()),
+                rate_limited: false,
             },
             ForgeFetchRecord {
                 response: ForgeResponseKind::Fresh,
                 etag: Some("\"e2\"".into()),
                 body: Some(ghr8_ignored_snapshot_body()),
                 issue: Some(detail.clone()),
+                rate_limited: false,
             },
         ]);
 
@@ -3809,6 +3854,7 @@ mod tests {
                 etag: Some("\"unused\"".into()),
                 body: Some(ghr8_ignored_snapshot_body()),
                 issue: issue.clone(),
+                rate_limited: false,
             }]);
             ghr8_service(&connection, &port);
 
@@ -3882,6 +3928,7 @@ mod tests {
                     Some(42),
                     Some("thala-int:int-7"),
                 )),
+                rate_limited: false,
             }]);
             ghr8_service(&connection, &port);
 
@@ -3957,12 +4004,14 @@ mod tests {
                 etag: Some("\"e1\"".into()),
                 body: Some(ghr8_ignored_snapshot_body()),
                 issue: Some(detail.clone()),
+                rate_limited: false,
             },
             ForgeFetchRecord {
                 response: ForgeResponseKind::NotModified,
                 etag: Some("\"e1\"".into()),
                 body: Some(ghr8_ignored_snapshot_body()),
                 issue: Some(detail.clone()),
+                rate_limited: false,
             },
         ]);
 
@@ -4039,6 +4088,7 @@ mod tests {
                 Some(99),
                 Some("thala-int:int-7"),
             )),
+            rate_limited: false,
         }]);
         ghr8_service(&connection, &port);
 
@@ -4100,6 +4150,7 @@ mod tests {
                 etag: Some("\"e1\"".into()),
                 body: None,
                 issue: Some(detail.clone()),
+                rate_limited: false,
             },
             ForgeFetchRecord {
                 response: ForgeResponseKind::Forbidden {
@@ -4109,6 +4160,7 @@ mod tests {
                 etag: Some("\"again\"".into()),
                 body: Some(ghr8_ignored_snapshot_body()),
                 issue: Some(detail),
+                rate_limited: false,
             },
         ]);
         ghr8_service(&connection, &port);

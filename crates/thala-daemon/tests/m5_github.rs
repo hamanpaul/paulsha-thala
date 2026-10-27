@@ -311,12 +311,14 @@ fn s8_fake_gh_etag_reuse_304_budget_accounting() {
                 etag: Some("W/\"e1\"".into()),
                 body: Some(body.clone()),
                 issue: None,
+                rate_limited: false,
             },
             ForgeFetchRecord {
                 response: ForgeResponseKind::NotModified,
                 etag: None,
                 body: None,
                 issue: None,
+                rate_limited: false,
             },
         ])),
     };
@@ -472,6 +474,7 @@ fn m5_thr5_github_throttle_response_classification() {
                 etag: None,
                 body: None,
                 issue: None,
+                rate_limited: false,
             }])),
         };
         service_pending(&connection, &access, 3_610, &port).unwrap();

@@ -416,6 +416,7 @@ fn x8_directly_corrupted_pr_snapshot_is_isolated() {
         etag: None,
         body: None,
         issue: None,
+        rate_limited: false,
     }]);
 
     service_pending(&connection, &access(), 100, &port).expect("isolate malformed forge response");

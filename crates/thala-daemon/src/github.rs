@@ -795,8 +795,9 @@ where
         // Same rule as the snapshot path: keep the durable request pending (D-30).
         return Ok(RequestDisposition::Finished);
     }
-    // 審查 #8：key 本身不合法（確定性錯誤）重試也不會好；不送請求，直接標 Malformed 已服務，
-    // 避免無限重試、重複預扣與累加全域 consecutive_failures。
+    // 審查 #8：key 本身不合法（確定性錯誤）重試也不會好；不送請求，直接標 Malformed 已服務、不重試。
+    // 已知限制（WP19 前補規格）：呼叫端已預扣 1 次 budget，且仍經 record_forge_issue_response →
+    // set_failure_backoff，consecutive_failures +1、全域 forge 退避至少 60 秒。
     let fetched = if endpoint_for(key).is_err() {
         Ok(ForgeFetchRecord {
             response: ForgeResponseKind::Malformed,
@@ -4206,6 +4207,16 @@ mod tests {
                 ghr8_outcomes(&connection, key),
                 vec![Some("malformed".into())],
                 "{key} outcome"
+            );
+            let budget =
+                thala_store::facts::load_external_api_budget(&connection, GHR8_NOW, 32, 3_600)
+                    .unwrap();
+            assert_eq!(budget.used_requests, 1, "{key} pre-reserved one call");
+            assert_eq!(budget.consecutive_failures, 1, "{key} failure count");
+            assert_eq!(
+                budget.backoff_until_unix,
+                Some(GHR8_NOW + 60),
+                "{key} global backoff"
             );
             ghr8_assert_no_retry(&connection, &port, 0);
         }

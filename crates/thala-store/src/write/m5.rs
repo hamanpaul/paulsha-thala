@@ -7,6 +7,7 @@
 use super::*;
 use crate::facts::m5 as m5_facts;
 use crate::facts::m5::tag;
+use thala_domain::agent::HarnessKind;
 use thala_domain::budget::{
     hold_reservation_id, hold_settlement_for, hold_settlement_key, HoldSettlementOutcome,
     HoldSettlementRefusalReason, LedgerKind, SettlementKey, Units,
@@ -26,7 +27,7 @@ use thala_domain::intervention::{
 use thala_domain::measurement::{
     cohort_item_key, freeze_digest, validate_submit_m5, CohortIssueEventKind,
     CohortIssueEventRecord, CohortItemKey, LaneKind, MeasurementFreezeRecord,
-    MeasurementLaneRecord, RegisteredIssueRecord,
+    MeasurementLaneRecord, RegisteredIssueRecord, RouteVersionKind,
 };
 use thala_domain::projection::SubmitPlacementRecord;
 use thala_domain::trial::{
@@ -502,22 +503,29 @@ pub fn resume_suspension(
         }
 
         let views = measure(tx, &freeze)?;
-        if views.len() != freeze.envelope.per_harness.len()
-            || views
-                .iter()
-                .zip(&freeze.envelope.per_harness)
-                .any(|(view, row)| {
-                    view.harness != row.harness
-                        || view.profile != row.profile
-                        || view.model != row.model
-                        || view.observed_unix != now_unix
-                        || view.condition
-                            != if view.account_exhausted {
-                                EnvelopeCondition::Suspended
-                            } else {
-                                envelope_condition(view.trial_used_basis_points, &freeze.envelope)
-                            }
-                })
+        // NoCopilot 路由不含 copilot 列（與 daemon calculate_rows 一致），覆核只比對適用列。
+        let applicable: Vec<_> = freeze
+            .envelope
+            .per_harness
+            .iter()
+            .filter(|row| {
+                freeze.route_version != RouteVersionKind::NoCopilot
+                    || row.harness != HarnessKind::Copilot
+            })
+            .collect();
+        if views.len() != applicable.len()
+            || views.iter().zip(&applicable).any(|(view, row)| {
+                view.harness != row.harness
+                    || view.profile != row.profile
+                    || view.model != row.model
+                    || view.observed_unix != now_unix
+                    || view.condition
+                        != if view.account_exhausted {
+                            EnvelopeCondition::Suspended
+                        } else {
+                            envelope_condition(view.trial_used_basis_points, &freeze.envelope)
+                        }
+            })
         {
             return Err(refused("恢復觀測未涵蓋完整凍結包絡"));
         }

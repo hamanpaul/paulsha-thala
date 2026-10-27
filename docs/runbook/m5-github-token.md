@@ -54,4 +54,6 @@ forge 只發 GET。`provider:github` 健康檢查使用 `repos/<owner>/<repo>`�
 
 agent 代 owner 帳號在 GitHub 建立 issue／comment／PR 時，內文一律註明 agent（harness）與模型（m5-owner-60），例如 `agent（harness）：<harness>；模型：<model>`。這些建立動作由 host 端依授權執行；forge 的 GET 限制持續適用。
 
+已知觀測缺口：限流事件（`provider_throttle_events`）在 `record_forge_response`／`record_forge_issue_response` 提交之後以第二筆交易寫入（編排者裁決，不新增 store 入口）。兩筆交易之間 daemon 崩潰，或第二筆寫入失敗（daemon 只記 `forge throttle event not recorded` log 並繼續服務同輪其餘請求），該次限流事件即永久遺失；請求本身的結果與 budget 扣款不受影響。因此 secondary limit 的事件數是下限，不可當作完整計數。
+
 實跑紀錄：編排者補（真 token、root／容器隔離與 RC 啟用驗收留 WP18）。

@@ -757,7 +757,7 @@ where
         preserve_cached_snapshot,
     )
     .map_err(store_error)?;
-    record_github_throttle(connection, &response, completed_unix)?;
+    record_github_throttle_best_effort(connection, &response, completed_unix);
     Ok(if needs_unconditional_retry {
         RequestDisposition::NeedsUnconditionalRetry
     } else {
@@ -832,8 +832,22 @@ where
         issue.as_ref(),
     )
     .map_err(store_error)?;
-    record_github_throttle(connection, &response, completed_unix)?;
+    record_github_throttle_best_effort(connection, &response, completed_unix);
     Ok(RequestDisposition::Finished)
+}
+
+/// 限流事件是 `record_forge_response`／`record_forge_issue_response` 提交之後的第二筆交易（編排者追認的位置）。
+/// 它是觀測資料，不是請求結果：寫入失敗只記 log 並繼續，不得讓 `service_pending` 回 Err，也不得中斷同輪
+/// 其餘排隊請求（M4 原本沒有這個失敗模式）。兩筆交易之間崩潰造成的事件遺失屬已知觀測缺口，見
+/// `docs/runbook/m5-github-token.md`。
+fn record_github_throttle_best_effort(
+    connection: &rusqlite::Connection,
+    response: &ForgeResponseKind,
+    completed_unix: u64,
+) {
+    if let Err(error) = record_github_throttle(connection, response, completed_unix) {
+        eprintln!("forge throttle event not recorded: {error}");
+    }
 }
 
 /// 只記錄限流回應（429；或 `parse_gh_response` 已判定為限流的 403，見 `forbidden_is_rate_limit`）。
@@ -1790,6 +1804,49 @@ mod tests {
                 .iter()
                 .any(|request| request.key == key),
             "B still references the PR even though coalescing only recorded A"
+        );
+    }
+
+    #[test]
+    fn m5_thr5_throttle_write_failure_does_not_stop_the_same_pass() {
+        // 限流事件是第二筆交易（審查 #4，編排者追認位置）：它寫入失敗只記 log，不得讓
+        // service_pending 回 Err，也不得讓同輪後面排隊的請求被丟下。
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TRIGGER fixture_throttle_write_fails BEFORE INSERT ON provider_throttle_events
+                 BEGIN SELECT RAISE(ABORT, 'fixture: throttle write failure'); END;",
+            )
+            .unwrap();
+        request(&connection, "provider:github");
+        request(&connection, "pr:example/thala#42");
+        let throttled = || ForgeFetchRecord {
+            response: ForgeResponseKind::TooManyRequests {
+                retry_after_secs: Some(1),
+                reset_unix: None,
+            },
+            etag: None,
+            body: None,
+            issue: None,
+        };
+        let port = ScriptedForgePort::new([throttled(), throttled()]);
+        // Each call lands in a later window, so the first 429 backoff cannot defer the second.
+        let mut now = 0_u64;
+        super::service_pending_with_clock(&connection, &access(10), &port, || {
+            now += 10_000;
+            now
+        })
+        .expect("a failed throttle write must not fail the pass");
+        assert_eq!(
+            port.seen_etags.lock().unwrap().len(),
+            2,
+            "the request queued behind the failed throttle write was dropped"
+        );
+        assert!(
+            thala_store::facts::load_provider_throttle_events(&connection)
+                .unwrap()
+                .is_empty(),
+            "the fixture trigger must have rejected every throttle write"
         );
     }
 

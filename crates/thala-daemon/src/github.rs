@@ -795,6 +795,26 @@ where
         // Same rule as the snapshot path: keep the durable request pending (D-30).
         return Ok(RequestDisposition::Finished);
     }
+    // 審查 #5：store 的 `record_forge_issue_response` 對無法解析的 key 回 InvalidData，會讓請求永遠 pending
+    // 並卡住整個佇列；這類 key 改走一般 `record_forge_response` 的 Malformed 已服務路徑（不送請求）。
+    if !store_parses_issue_key(&key.0) {
+        let completed_unix = now_unix();
+        thala_store::write::record_forge_response(
+            connection,
+            key,
+            requested_seq,
+            request_window_start_unix,
+            completed_unix,
+            access.hourly_request_limit,
+            FORGE_WINDOW_SECS,
+            &ForgeResponseKind::Malformed,
+            None,
+            None,
+            false,
+        )
+        .map_err(store_error)?;
+        return Ok(RequestDisposition::Finished);
+    }
     // 審查 #8：key 本身不合法（確定性錯誤）重試也不會好；不送請求，直接標 Malformed 已服務、不重試。
     // 已知限制（WP19 前補規格）：呼叫端已預扣 1 次 budget，且仍經 record_forge_issue_response →
     // set_failure_backoff，consecutive_failures +1、全域 forge 退避至少 60 秒。
@@ -859,6 +879,18 @@ where
     .map_err(store_error)?;
     record_github_throttle_best_effort(connection, &response, rate_limited, completed_unix);
     Ok(RequestDisposition::Finished)
+}
+
+/// 與 `thala_store::write::record_forge_issue_response` 相同的 key 解析規則（store 未公開解析函式）。
+fn store_parses_issue_key(key: &str) -> bool {
+    key.strip_prefix("issue:")
+        .and_then(|rest| rest.rsplit_once('#'))
+        .is_some_and(|(repo, number)| {
+            !repo.is_empty()
+                && !number.is_empty()
+                && number.bytes().all(|byte| byte.is_ascii_digit())
+                && number.parse::<u64>().is_ok()
+        })
 }
 
 /// 限流事件是 `record_forge_response`／`record_forge_issue_response` 提交之後的第二筆交易（編排者追認的位置）。
@@ -3609,6 +3641,7 @@ mod tests {
         ghr8_unexpected_304_serves_unavailable_without_reusing_verified();
         ghr8_unregistered_issue_is_served_without_a_check_or_retry();
         ghr8_invalid_issue_key_is_malformed_without_a_request();
+        ghr8_store_unparseable_issue_key_does_not_block_queue();
         ghr8_replay_of_served_issue_only_updates_the_window();
         #[cfg(unix)]
         ghr8_fake_gh_records_unconditional_issue_argv();
@@ -4219,6 +4252,48 @@ mod tests {
                 "{key} global backoff"
             );
             ghr8_assert_no_retry(&connection, &port, 0);
+        }
+    }
+
+    fn ghr8_store_unparseable_issue_key_does_not_block_queue() {
+        for key in [
+            "issue:o/r#x",
+            "issue:o/r#",
+            "issue:o/r",
+            "issue:o/r#99999999999999999999",
+        ] {
+            let connection = thala_store::connection::open_in_memory().unwrap();
+            request(&connection, key);
+            request(&connection, "pr:o/r#7");
+            let port = ScriptedForgePort::new([ForgeFetchRecord {
+                response: ForgeResponseKind::Malformed,
+                etag: None,
+                body: None,
+                issue: None,
+                rate_limited: false,
+            }]);
+            service_pending(&connection, &access(32), GHR8_NOW, &port)
+                .unwrap_or_else(|error| panic!("{key}: service_pending failed: {error}"));
+            assert!(
+                port.seen_etags.lock().unwrap().is_empty(),
+                "{key} reached the forge port"
+            );
+            assert_eq!(
+                ghr8_outcomes(&connection, key),
+                vec![Some("malformed".into())],
+                "{key} outcome"
+            );
+            // Malformed 依 forge_budget_after 觸發全域 60 秒退避，同輪後面的請求被延後（非卡死）；
+            // 退避過後的下一輪必須服務排在後面的 pr: 請求。
+            assert_eq!(ghr8_pending(&connection), 1, "{key}: only pr stays pending");
+            service_pending(&connection, &access(32), GHR8_NOW + 61, &port)
+                .unwrap_or_else(|error| panic!("{key}: second round failed: {error}"));
+            assert_eq!(
+                ghr8_pending(&connection),
+                0,
+                "{key}: pr not served after backoff"
+            );
+            assert_eq!(port.seen_etags.lock().unwrap().len(), 1, "{key}: pr fetch");
         }
     }
 

@@ -445,14 +445,22 @@ with open(ops_file, "a+", encoding="utf-8") as f:
     except OSError:
         pass
     f.seek(0)
-    lines = [line.strip() for line in f if line.strip()]
+    raw = f.read()
+    lines = [line.strip() for line in raw.split("\n") if line.strip()]
 
     last_record = None
     if lines:
+        # 最後一行毀損或檔尾缺換行（例如中途崩潰只寫一半）：拒絕，不從 genesis 重開鏈
+        if not raw.endswith("\n"):
+            sys.stderr.write("ops.jsonl 檔尾缺少換行，疑似寫入中斷\n")
+            sys.exit(3)
         try:
             last_record = json.loads(lines[-1])
         except Exception:
             last_record = None
+        if not isinstance(last_record, dict) or "hash" not in last_record:
+            sys.stderr.write("ops.jsonl 最後一行無法解析\n")
+            sys.exit(3)
 
     if last_record and isinstance(last_record, dict) and "hash" in last_record:
         prev_hash = last_record["hash"]

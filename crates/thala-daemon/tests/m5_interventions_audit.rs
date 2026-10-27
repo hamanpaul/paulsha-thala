@@ -5353,3 +5353,43 @@ fn m5_doctor_break_glass_recorded_entry() {
         "沖銷後的 witness 列不應再產生 BreakGlassRecorded：{after:?}"
     );
 }
+
+/// 審查 #10：ops.jsonl 最後一行毀損或缺換行時，hook 以退出碼 4 拒絕且不改檔，
+/// 不得靜默從 genesis 重開鏈。退化：吞掉解析錯誤後續寫。
+#[cfg(unix)]
+#[test]
+fn m5_ops1_hook_refuses_corrupt_or_unterminated_last_line() {
+    use std::process::Command;
+    let hook = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/container/thala-ctl.d/ops-log.sh");
+    for content in [
+        "{\"op_id\":\"1-0\",\"ha\n",
+        "{\"op_id\":\"1-0\",\"ha",
+        "garbage\n",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let ops = dir.path().join("audit/ops.jsonl");
+        fs::create_dir_all(ops.parent().unwrap()).unwrap();
+        fs::write(&ops, content).unwrap();
+        let output = Command::new("bash")
+            .args([
+                "-c",
+                r#"set -euo pipefail
+source "$1"
+shift
+thala_ctl_exec_user() { :; }
+thala_ctl_ops_hook "$@"
+"#,
+                "hook",
+            ])
+            .arg(&hook)
+            .arg("restart")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("THALA_HOST_ROOT", dir.path())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(4), "{content:?}");
+        assert_eq!(fs::read_to_string(&ops).unwrap(), content);
+    }
+}

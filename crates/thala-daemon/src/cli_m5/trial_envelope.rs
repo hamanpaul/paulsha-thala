@@ -465,19 +465,21 @@ fn ensure_gates_closed(conn: &Connection, reason: &str) -> Result<(), StoreError
     )
 }
 
+/// 同一包絡列的歷史最大比例（審查 #4）：依 harness、profile 與 model 分列，不得借用同 harness／profile 的其他 model 列。
 fn max_observed_bp_since_freeze(
     conn: &Connection,
     harness: HarnessKind,
     profile: Option<&str>,
+    model: Option<&str>,
 ) -> Result<u32, StoreError> {
     let tag = harness_tag(harness)?;
     let max_bp: Option<u32> = conn.query_row(
         "SELECT MAX(o.trial_used_basis_points)
          FROM envelope_observations o
          JOIN measurement_freezes f ON f.active = 1
-         WHERE o.harness = ?1 AND o.profile IS ?2
+         WHERE o.harness = ?1 AND o.profile IS ?2 AND o.model IS ?3
            AND CAST(substr(o.observation_id, 5) AS INTEGER) > f.installed_seq",
-        rusqlite::params![tag, profile],
+        rusqlite::params![tag, profile, model],
         |row| row.get(0),
     )?;
     Ok(max_bp.unwrap_or(0))
@@ -626,7 +628,12 @@ fn calculate_rows(
             None => (used, thala_used, control_used),
         };
         // 已寫入觀測的高水位是下限。本 tick 不寫列時，下限仍保住，避免對照臂消失把占比打回較低值。
-        let prev_max_bp = max_observed_bp_since_freeze(conn, row.harness, row.profile.as_deref())?;
+        let prev_max_bp = max_observed_bp_since_freeze(
+            conn,
+            row.harness,
+            row.profile.as_deref(),
+            row.model.as_deref(),
+        )?;
         let used_bp = basis_points(used, limit)?.max(prev_max_bp);
         let account = builders_exhausted
             && account_exhausted
@@ -637,6 +644,7 @@ fn calculate_rows(
         let view = EnvelopeUsageView {
             harness: row.harness,
             profile: row.profile.clone(),
+            model: row.model.clone(),
             trial_used_basis_points: used_bp,
             account_exhausted: account,
             condition: if account {

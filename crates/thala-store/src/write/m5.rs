@@ -509,6 +509,7 @@ pub fn resume_suspension(
                 .any(|(view, row)| {
                     view.harness != row.harness
                         || view.profile != row.profile
+                        || view.model != row.model
                         || view.observed_unix != now_unix
                         || view.condition
                             != if view.account_exhausted {
@@ -549,10 +550,10 @@ pub fn resume_suspension(
         for view in &views {
             let previous: Option<u32> = tx.query_row(
                 "SELECT MAX(trial_used_basis_points) FROM envelope_observations
-                 WHERE harness = ?1 AND profile IS ?2
+                 WHERE harness = ?1 AND profile IS ?2 AND model IS ?3
                    AND CAST(substr(observation_id, 5) AS INTEGER) >
                      (SELECT installed_seq FROM measurement_freezes WHERE active = 1)",
-                params![tag!(&view.harness)?, view.profile],
+                params![tag!(&view.harness)?, view.profile, view.model],
                 |row| row.get(0),
             )?;
             if view.trial_used_basis_points < previous.unwrap_or(0) {
@@ -564,9 +565,9 @@ pub fn resume_suspension(
             for view in &views {
                 let seq = allocate_seq(tx)?;
                 let inserted = tx.execute(
-                    "INSERT INTO envelope_observations(observation_id, harness, profile, trial_used_basis_points,
-                       account_exhausted, condition, observed_unix) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                    params![format!("env-{seq}"), tag!(&view.harness)?, view.profile,
+                    "INSERT INTO envelope_observations(observation_id, harness, profile, model, trial_used_basis_points,
+                       account_exhausted, condition, observed_unix) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![format!("env-{seq}"), tag!(&view.harness)?, view.profile, view.model,
                         view.trial_used_basis_points, view.account_exhausted, tag!(&view.condition)?,
                         unix(now_unix, "observed_unix")?],
                 )?;
@@ -1021,12 +1022,13 @@ pub fn record_envelope_observation(
         let seq = allocate_seq(tx)?;
         let id = format!("env-{seq}");
         let inserted = tx.execute(
-            "INSERT INTO envelope_observations(observation_id, harness, profile, trial_used_basis_points,
-               account_exhausted, condition, observed_unix) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO envelope_observations(observation_id, harness, profile, model, trial_used_basis_points,
+               account_exhausted, condition, observed_unix) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 id,
                 tag!(&view.harness)?,
                 view.profile,
+                view.model,
                 view.trial_used_basis_points,
                 view.account_exhausted,
                 tag!(&view.condition)?,

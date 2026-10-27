@@ -85,6 +85,9 @@ pub enum EnvelopeCondition {
 pub struct EnvelopeUsageView {
     pub harness: HarnessKind,
     pub profile: Option<String>,
+    /// 包絡列指定的 model（審查 #4）：同 harness／profile 的多列以 model 分開累計與寫入高水位。
+    #[serde(default)]
+    pub model: Option<String>,
     pub trial_used_basis_points: u32, // 試跑自身累計 ÷ 包絡上限
     pub account_exhausted: bool,      // 帳號層級 rate_limit_event／額度來源回報耗盡
     pub condition: EnvelopeCondition,

@@ -4037,6 +4037,7 @@ fn resume_within_view(now: u64) -> Vec<thala_domain::trial::EnvelopeUsageView> {
     vec![thala_domain::trial::EnvelopeUsageView {
         harness: HarnessKind::Pi,
         profile: Some("vertex".into()),
+        model: Some("gemini-4-argon".into()),
         trial_used_basis_points: 0,
         account_exhausted: false,
         condition: EnvelopeCondition::Within,
@@ -5765,6 +5766,116 @@ fn m5_env4_claude_weekly_unspecified_model_pools_each_model_with_its_own_rate() 
     reviewer.agent_model.model = "uncalibrated-model".into();
     assert!(envelope_observe_tick(&conn, 20_400, &[], 0, &[reviewer]).is_err());
     assert!(intake_closed(&conn), "實際用量模型缺校準時必須關 intake");
+}
+
+/// 審查 #4：同 harness／profile、不同 model 的兩列 Claude 包絡，歷史最大比例只能由同一列累計。
+/// haiku 用到 90%、sonnet 只用到 10%；下一 tick sonnet 不得被提高為 90%（§4.8 model 分列、§9.6 自身用量口徑）。
+#[test]
+fn m5_env4_distinct_claude_model_rows_keep_separate_high_water() {
+    let site = Site::new(true);
+    let mut freeze = claude_weekly_freeze(FreezeBundle::valid(&site).freeze, 100, Some(4));
+    freeze.envelope.per_harness.push(HarnessEnvelopeRecord {
+        harness: HarnessKind::Claude,
+        model: Some("claude-sonnet-5-5".into()),
+        profile: None,
+        limit: EnvelopeLimitKind::WeeklyQuotaBasisPoints(100),
+    });
+    freeze.freeze_digest = freeze_digest(&freeze);
+    install_freeze_direct(&site, &freeze);
+    let claim = submit_cohort(&site, 1, &full_registry(&site)).expect("cohort claim");
+    let conn = site_connection(&site);
+    // haiku 360 kilo tokens ÷ 4 = 90 bp → 9000；sonnet 10 kilo tokens ÷ 1 = 10 bp → 1000。
+    trial_job(
+        &conn,
+        &claim,
+        "haiku",
+        ("claude", "claude-haiku-5-5", None),
+        360_000,
+        "terminal",
+    );
+    trial_job(
+        &conn,
+        &claim,
+        "sonnet",
+        ("claude", "claude-sonnet-5-5", None),
+        10_000,
+        "terminal",
+    );
+    let first = envelope_observe_tick(&conn, 20_000, &[], 0, &[]).unwrap();
+    assert_eq!(
+        first
+            .iter()
+            .map(|view| view.trial_used_basis_points)
+            .collect::<Vec<_>>(),
+        vec![9_000, 1_000]
+    );
+    let second = envelope_observe_tick(&conn, 20_400, &[], 0, &[]).unwrap();
+    assert_eq!(second[0].trial_used_basis_points, 9_000);
+    assert_eq!(
+        second[1].trial_used_basis_points, 1_000,
+        "sonnet 列不得繼承 haiku 列的歷史高水位"
+    );
+}
+
+/// 審查 #4（恢復路徑）：同 harness／profile、不同 model 的 Claude 列，恢復時的「累計不得下降」只比同一列。
+#[test]
+fn m5_env3_resume_keeps_distinct_claude_model_high_water_separate() {
+    let site = Site::new(true);
+    let mut freeze = claude_weekly_freeze(FreezeBundle::valid(&site).freeze, 100, Some(4));
+    freeze.envelope.per_harness.push(HarnessEnvelopeRecord {
+        harness: HarnessKind::Claude,
+        model: Some("claude-sonnet-5-5".into()),
+        profile: None,
+        limit: EnvelopeLimitKind::WeeklyQuotaBasisPoints(100),
+    });
+    freeze.freeze_digest = freeze_digest(&freeze);
+    install_freeze_direct(&site, &freeze);
+    let conn = site_connection(&site);
+    let view = |model: &str, used_bp: u32, condition: EnvelopeCondition, observed_unix: u64| {
+        thala_domain::trial::EnvelopeUsageView {
+            harness: HarnessKind::Claude,
+            profile: None,
+            model: Some(model.into()),
+            trial_used_basis_points: used_bp,
+            account_exhausted: false,
+            condition,
+            observed_unix,
+        }
+    };
+    for observed in [
+        view("claude-haiku-5-5", 9_000, EnvelopeCondition::Warn, 20_000),
+        view(
+            "claude-sonnet-5-5",
+            1_000,
+            EnvelopeCondition::Within,
+            20_000,
+        ),
+    ] {
+        thala_store::write::record_envelope_observation(&conn, &observed).unwrap();
+    }
+    let span =
+        thala_store::write::start_suspension(&conn, SuspensionCauseKind::Manual, "manual", 20_100)
+            .unwrap();
+    let seq = resume_seq(&conn);
+    thala_store::write::resume_suspension(
+        &conn,
+        (&freeze.freeze_digest, &span, seq),
+        "resume",
+        None,
+        20_400,
+        |_, _| {
+            Ok(vec![
+                view("claude-haiku-5-5", 9_000, EnvelopeCondition::Warn, 20_400),
+                view(
+                    "claude-sonnet-5-5",
+                    1_000,
+                    EnvelopeCondition::Within,
+                    20_400,
+                ),
+            ])
+        },
+    )
+    .expect("sonnet 列不得被 haiku 列的歷史高水位拒絕恢復");
 }
 
 #[test]

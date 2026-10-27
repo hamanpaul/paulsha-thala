@@ -1170,24 +1170,26 @@ pub fn load_envelope_observations(
     connection: &Connection,
 ) -> Result<Vec<EnvelopeUsageView>, StoreError> {
     let mut statement = connection.prepare(
-        "SELECT harness, profile, trial_used_basis_points, account_exhausted, condition, observed_unix
+        "SELECT harness, profile, model, trial_used_basis_points, account_exhausted, condition, observed_unix
          FROM envelope_observations ORDER BY observed_unix, observation_id",
     )?;
     let rows = statement.query_map([], |row| {
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, Option<String>>(1)?,
-            row.get::<_, u32>(2)?,
-            row.get::<_, i64>(3)?,
-            row.get::<_, String>(4)?,
-            row.get::<_, i64>(5)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, u32>(3)?,
+            row.get::<_, i64>(4)?,
+            row.get::<_, String>(5)?,
+            row.get::<_, i64>(6)?,
         ))
     })?;
     rows.map(|row| {
-        let (harness, profile, used, exhausted, condition, observed) = row?;
+        let (harness, profile, model, used, exhausted, condition, observed) = row?;
         Ok(EnvelopeUsageView {
             harness: untag!(&harness)?,
             profile,
+            model,
             trial_used_basis_points: used,
             account_exhausted: exhausted == 1,
             condition: untag!(&condition)?,

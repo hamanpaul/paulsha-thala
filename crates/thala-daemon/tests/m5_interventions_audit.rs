@@ -1175,6 +1175,63 @@ fn m5_wit2_duplicate_detection_key_treated_as_existing() {
     assert_eq!(specs_hits, 1, "same detection must not duplicate");
 }
 
+/// 發現 #7b：daemon 巡迴與 `report` 兩個掃描並行時都不因去重撞鍵回 Err，且同一偵測只寫一列。
+///
+/// 模擬規格 §6.6 第 4 點與 finding #7a／#7b：兩個各自獨立的連線（對應 daemon 每 60 秒巡迴與
+/// `report` 觸發的一次掃描）在同一未符狀態上並行掃描。兩者都可能先讀到「鍵尚未存在」而嘗試寫列；
+/// `interventions.detection_key` 唯一索引只讓一筆寫入成功，另一筆撞上唯一鍵——視為「已存在」
+/// 並繼續（`witness_scan_once` 不回傳 Err，finding #7a）。兩者可同時成功，但同一偵測的
+/// 自動 BreakGlass 列只有一筆。
+#[test]
+fn m5_wit2_concurrent_scans_both_succeed_one_detection() {
+    use std::path::PathBuf;
+
+    let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
+    let config = common::cli::config(&runtime).expect("build injected CLI config");
+    seed_claim(&runtime, &config, "claim-w2c");
+
+    // 直連 INSERT 一列 specs（append-only、不 bump）製造 RowsAdded，供兩個掃描偵測。
+    direct_connection(&config)
+        .execute(
+            "INSERT INTO specs(spec_id, version, content_json, content_digest, derived_from_candidate_id, created_seq)
+             VALUES ('concurrent-w2', 1, '{}', 'concurrent-digest', NULL, 997)",
+            [],
+        )
+        .expect("direct insert");
+
+    let now = now_unix();
+
+    // 兩個獨立連線（daemon 與 report 各一），各自持有自己連線後並行掃描。
+    let db_path: PathBuf = common::cli::state_db(&config).to_path_buf();
+    let handles: Vec<std::thread::JoinHandle<Result<(), String>>> = (0..2)
+        .map(|_| {
+            let path = db_path.clone();
+            std::thread::spawn(move || {
+                let conn = thala_store::connection::open_path(&path)
+                    .map_err(|error| format!("open state_db: {error}"))?;
+                witness_scan_once(&conn, now)
+                    .map_err(|error| format!("witness scan: {error}"))
+                    .map(|_| ())
+            })
+        })
+        .collect();
+
+    for handle in handles {
+        handle
+            .join()
+            .expect("scan thread 不得 panic")
+            .expect("並行掃描不得回 Err");
+    }
+
+    // 同一偵測只寫一列（detection_key 唯一索引／#7a 去重）。
+    assert_eq!(
+        detected_rows(&config).len(),
+        1,
+        "同一偵測不得寫入多列：{:?}",
+        detected_rows(&config)
+    );
+}
+
 /// F-WIT3：停用 `specs_no_delete` 後直連刪列 → RowsRemoved（並由觸發器集合比對另報 TriggerSetDrift）。
 #[test]
 fn m5_wit3_direct_delete_detected_rows_removed() {

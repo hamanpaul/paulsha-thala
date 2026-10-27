@@ -157,6 +157,7 @@ fn recover_one(
         }
     }
     if tree_exit && pids.is_empty() && lease.processes_cleared_seq.is_none() {
+        record_agent_exited_at_tree_exit(connection, config, job);
         thala_store::write::mark_uid_processes_cleared(connection, job)
             .map_err(io::Error::other)?;
     }
@@ -192,6 +193,26 @@ fn recover_one(
     thala_store::write::release_uid_lease(connection, job, "cleanup complete")
         .map_err(|error| io::Error::other(error.to_string()))?;
     Ok(())
+}
+
+/// M5 WP8 第四次審查 #1a：程序樹結束點（root daemon，清除標記之前）以租約 UID 跑 `AgentExited` 探針。
+/// 探針失敗只記 stderr、不寫列、不阻止清除標記；缺列由 harvest 判 `Missing`（fail-closed）。
+#[cfg(unix)]
+fn record_agent_exited_at_tree_exit(connection: &Connection, config: &DaemonConfig, job: &JobRef) {
+    if let Err(error) = crate::isolation_run::record_agent_exited_once(connection, config, job) {
+        eprintln!(
+            "[thala] tree-exit AgentExited probe failed for {}@{}: {error}",
+            job.job, job.attempt
+        );
+    }
+}
+
+#[cfg(not(unix))]
+fn record_agent_exited_at_tree_exit(
+    _connection: &Connection,
+    _config: &DaemonConfig,
+    _job: &JobRef,
+) {
 }
 
 fn lease_identity_safe(config: &DaemonConfig, uid: u32, gid: u32) -> bool {
@@ -1312,5 +1333,107 @@ mod tests {
             calls, 32,
             "continuously ready children must have a round bound"
         );
+    }
+
+    /// M5 WP8 第四次審查 #1a：程序樹結束點（root daemon）寫 AgentExited 列，再清除 processes_cleared。
+    #[cfg(unix)]
+    mod tree_exit_probe {
+        use super::*;
+        use crate::isolation_run;
+        use crate::isolation_run::override_probe_binary_for_test;
+        use crate::isolation_run::tests::{fake_probe, write_probe_launch, SCRIPT_LOCK};
+        use thala_domain::intervention::JobCheckpointKind;
+        use thala_domain::trial::IsolationVerdict;
+
+        const GOOD: &str = r#"{"attempts":2,"denied":2,"leaked":[],"residue_found":0}"#;
+        const OTHER: &str = r#"{"attempts":2,"denied":1,"leaked":[],"residue_found":0}"#;
+
+        /// 容器模式、程序樹已結束、pids 為空：只差 tree-exit 的探針與清除標記。
+        /// `before_agent_spec` 寫出 AgentExited 規格所需的 isolation-probe-input.json。
+        fn tree_exited(root: &Path) -> (DaemonConfig, Connection, JobRef) {
+            let config = config_at(root);
+            let connection = thala_store::connection::open_in_memory().unwrap();
+            let job = seed(&connection, 0);
+            record_exit(&connection);
+            write_probe_launch(&config, &job);
+            isolation_run::before_agent_spec(&connection, &config, &job).unwrap();
+            test_set_live_pids(Some(vec![]));
+            (config, connection, job)
+        }
+
+        fn agent_exited_rows(
+            connection: &Connection,
+        ) -> Vec<thala_domain::trial::IsolationProbeRecord> {
+            thala_store::facts::load_isolation_probes(connection)
+                .unwrap()
+                .into_iter()
+                .filter(|probe| probe.checkpoint == JobCheckpointKind::AgentExited)
+                .collect()
+        }
+
+        #[test]
+        fn tree_exit_writes_agent_exited_row_then_clears_processes() {
+            let _guard = SCRIPT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let root = tempfile::tempdir().unwrap();
+            let binary = fake_probe(root.path(), &format!("cat >/dev/null; echo '{GOOD}'"));
+            let _probe = override_probe_binary_for_test(Some(binary));
+            let (config, connection, job) = tree_exited(root.path());
+            assert!(agent_exited_rows(&connection).is_empty());
+
+            tick(&connection, &config).unwrap();
+
+            assert!(processes_cleared(&connection, &job).unwrap());
+            let rows = agent_exited_rows(&connection);
+            assert_eq!(rows.len(), 1, "程序樹結束點須寫一列 AgentExited");
+            assert_eq!(rows[0].job, job);
+            assert_eq!(rows[0].uid, 39999);
+            assert_eq!(rows[0].denied, 2);
+        }
+
+        #[test]
+        fn tree_exit_probe_is_not_rewritten_when_already_recorded() {
+            let _guard = SCRIPT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let root = tempfile::tempdir().unwrap();
+            let first = fake_probe(root.path(), &format!("cat >/dev/null; echo '{GOOD}'"));
+            let _first = override_probe_binary_for_test(Some(first));
+            let (config, connection, job) = tree_exited(root.path());
+            tick(&connection, &config).unwrap();
+            assert_eq!(agent_exited_rows(&connection).len(), 1);
+
+            // 同 job／attempt 已有列：換成會給不同結果的探針再跑，不得改寫，也不得新增列。
+            let second = fake_probe(root.path(), &format!("cat >/dev/null; echo '{OTHER}'"));
+            let _second = override_probe_binary_for_test(Some(second));
+            let again =
+                isolation_run::record_agent_exited_once(&connection, &config, &job).unwrap();
+            assert!(again.is_none(), "已有 AgentExited 列時跳過");
+            let rows = agent_exited_rows(&connection);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].denied, 2, "既有列保留，不被第二次探針覆寫");
+        }
+
+        #[test]
+        fn tree_exit_probe_failure_still_clears_but_writes_no_row() {
+            let _guard = SCRIPT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let root = tempfile::tempdir().unwrap();
+            let binary = fake_probe(root.path(), "cat >/dev/null; exit 1");
+            let _probe = override_probe_binary_for_test(Some(binary));
+            let (config, connection, job) = tree_exited(root.path());
+
+            tick(&connection, &config).unwrap();
+
+            assert!(
+                processes_cleared(&connection, &job).unwrap(),
+                "探針失敗不阻止清除標記"
+            );
+            assert!(
+                agent_exited_rows(&connection).is_empty(),
+                "探針失敗不得寫 AgentExited（不得留下 clean 列）"
+            );
+            assert_eq!(
+                isolation_run::job_isolation_verdict(&connection, &job),
+                IsolationVerdict::Missing { job: job.clone() },
+                "缺 AgentExited 列由 harvest 判 Missing（fail-closed）"
+            );
+        }
     }
 }

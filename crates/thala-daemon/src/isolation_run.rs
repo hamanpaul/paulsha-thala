@@ -229,6 +229,31 @@ pub(crate) fn record_probe(
     Ok(record)
 }
 
+/// M5 WP8 第四次審查 #1a：程序樹結束點（root daemon，`uid_lease::recover_one`，清除標記之前）寫入
+/// `AgentExited` 列。同 job／attempt 已有 `AgentExited` 列則跳過（冪等，回 `Ok(None)`）；探針失敗回
+/// `Err` 且不寫任何列，harvest 讀不到列即判 `Missing`（fail-closed）。
+pub(crate) fn record_agent_exited_once(
+    connection: &Connection,
+    config: &DaemonConfig,
+    job: &JobRef,
+) -> Result<Option<IsolationProbeRecord>, ProbeError> {
+    if agent_exited_recorded(connection, job)? {
+        return Ok(None);
+    }
+    let spec = checkpoint_spec(connection, config, job, JobCheckpointKind::AgentExited)?;
+    record_probe(connection, job, JobCheckpointKind::AgentExited, &spec).map(Some)
+}
+
+fn agent_exited_recorded(connection: &Connection, job: &JobRef) -> Result<bool, ProbeError> {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM isolation_probes WHERE job_id = ?1 AND attempt = ?2 AND checkpoint = 'agent_exited')",
+            params![job.job.as_ref(), job.attempt],
+            |row| row.get(0),
+        )
+        .map_err(|error| ProbeError::Store(thala_store::connection::StoreError::from(error)))
+}
+
 /// 把 [`peer_targets`] 的 peer 清單與租約 UID 組成一次 BeforeAgent 探針的 [`ProbeSpec`]（固定
 /// 探針路徑、正式路徑以租約 UID 降權）。`active_lease_identity` 取不到的租約（非容器模式或缺租約）
 /// 是輸入錯誤，fail-closed：launch 不會對它跑探針。
@@ -761,11 +786,11 @@ pub(crate) mod tests {
     use crate::probe_wire::PeerSurface;
 
     /// 寫出可執行的假探針；與其他測試的 fork 競爭以 `SCRIPT_LOCK` 序列化，避免 ETXTBSY。
-    static SCRIPT_LOCK: Mutex<()> = Mutex::new(());
+    pub(crate) static SCRIPT_LOCK: Mutex<()> = Mutex::new(());
 
     const GOOD_OUTPUT: &str = r#"{"attempts":2,"denied":2,"leaked":[],"residue_found":0}"#;
 
-    fn fake_probe(dir: &Path, body: &str) -> PathBuf {
+    pub(crate) fn fake_probe(dir: &Path, body: &str) -> PathBuf {
         let path = dir.join("fake-probe");
         fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write fake probe");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");

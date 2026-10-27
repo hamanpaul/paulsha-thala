@@ -820,7 +820,7 @@ exec "$FAKE_COPILOT_BIN" "$@"
         .env("COPILOT_HOME", root.path().join("inherited-copilot"))
         .env("COPILOT_AUTO_UPDATE", "true")
         .env("GH_CONFIG_DIR", root.path().join("inherited-gh"))
-        .stdin(Stdio::piped())
+        .stdin(Stdio::from(fs::File::open(&prompt_path).unwrap()))
         .output()
         .expect("run wrapper with a disposable credential");
     assert!(output.status.success());
@@ -902,10 +902,11 @@ fn s11_12_copilot_wrapper_rejects_prompt_over_single_argument_limit() {
         let output = Command::new("sh")
             .arg(&wrapper)
             .arg("-p")
-            .arg(&prompt_path)
+            .arg("/nonexistent/placeholder-prompt.md")
             .env_clear()
             .env("HOME", root.path())
             .env("PATH", "/usr/bin:/bin")
+            .stdin(Stdio::from(fs::File::open(&prompt_path).unwrap()))
             .output()
             .expect("run wrapper with a large prompt");
         if accepted {
@@ -919,6 +920,91 @@ fn s11_12_copilot_wrapper_rejects_prompt_over_single_argument_limit() {
             assert!(!root.path().join("copilot-started").exists());
         }
     }
+}
+
+/// 以 argv 記錄器取代真 CLI，並在 job HOME 放入有效 token；prompt 只經 stdin 交付。
+#[cfg(unix)]
+fn copilot_stdin_prompt_wrapper(root: &std::path::Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let recorder = root.join("record-copilot");
+    fs::write(
+        &recorder,
+        r#"#!/bin/sh
+printf '%s\0' "$@" > "$HOME/received-argv"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&recorder, fs::Permissions::from_mode(0o700)).unwrap();
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../docker/harness/copilot-wrapper.sh");
+    let rewritten = Command::new("sed")
+        .arg(format!(
+            "s|/opt/harness/node_modules/.bin/copilot|{}|g",
+            recorder.display()
+        ))
+        .arg(source)
+        .output()
+        .expect("replace real Copilot path with recorder");
+    assert!(rewritten.status.success(), "Copilot wrapper must exist");
+    let wrapper = root.join("copilot-wrapper.sh");
+    fs::write(&wrapper, rewritten.stdout).unwrap();
+    fs::create_dir_all(root.join("copilot")).unwrap();
+    fs::write(root.join("copilot/token"), "github_pat_synthetic\n").unwrap();
+    wrapper
+}
+
+#[test]
+#[cfg(unix)]
+fn s11_12_copilot_wrapper_rejects_empty_stdin_prompt() {
+    let root = tempfile::tempdir().expect("temporary job HOME");
+    let wrapper = copilot_stdin_prompt_wrapper(root.path());
+    let output = Command::new("sh")
+        .arg(&wrapper)
+        .arg("-p")
+        .arg("/nonexistent/placeholder-prompt.md")
+        .env_clear()
+        .env("HOME", root.path())
+        .env("PATH", "/usr/bin:/bin")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run wrapper with empty stdin");
+    assert_eq!(output.status.code(), Some(78));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("empty prompt on stdin"), "{stderr}");
+    assert!(!root.path().join("received-argv").exists());
+}
+
+#[test]
+#[cfg(unix)]
+fn s11_12_copilot_wrapper_delivers_stdin_prompt_when_argument_path_is_unreadable() {
+    let root = tempfile::tempdir().expect("temporary job HOME");
+    let wrapper = copilot_stdin_prompt_wrapper(root.path());
+    let prompt = "stdin only prompt\nsecond line\n";
+    let prompt_path = root.path().join("prompt.md");
+    fs::write(&prompt_path, prompt).unwrap();
+    let output = Command::new("sh")
+        .arg(&wrapper)
+        .arg("-p")
+        .arg("/nonexistent/placeholder-prompt.md")
+        .env_clear()
+        .env("HOME", root.path())
+        .env("PATH", "/usr/bin:/bin")
+        .stdin(Stdio::from(fs::File::open(&prompt_path).unwrap()))
+        .output()
+        .expect("run wrapper with unreadable prompt path");
+    assert!(output.status.success(), "{:?}", output);
+    let recorded = fs::read(root.path().join("received-argv")).unwrap();
+    let argv: Vec<_> = recorded.split(|byte| *byte == 0).collect();
+    assert_eq!(
+        argv,
+        [
+            b"-p".as_slice(),
+            prompt.as_bytes(),
+            b"--no-auto-update",
+            b""
+        ]
+    );
 }
 
 #[test]

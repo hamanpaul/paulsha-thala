@@ -3714,6 +3714,97 @@ fn m5_env_copilot_zero_limit_skipped_under_no_copilot() {
     assert!(thala_daemon::gates::dispatch_open(&conn).unwrap());
 }
 
+/// 凍結包絡列：與 `account_envelope_rows` 相同，但 copilot 列上限為 0。
+fn copilot_zero_limit_rows() -> Vec<HarnessEnvelopeRecord> {
+    let mut rows = account_envelope_rows();
+    for row in &mut rows {
+        if row.harness == HarnessKind::Copilot {
+            row.limit = EnvelopeLimitKind::Requests(0);
+        }
+    }
+    rows
+}
+
+/// 審查 #1b：NoCopilot 凍結（copilot 上限 0）經正式入口——daemon tick、CLI status、suspend→resume——都不得關閘，resume 必須成功。
+#[test]
+fn m5_env_no_copilot_zero_copilot_limit_keeps_gates_open_end_to_end() {
+    use thala_daemon::cli_m5::trial_envelope::daemon_envelope_tick;
+    let site = Site::new(true);
+    let mut freeze = FreezeBundle::valid(&site).freeze;
+    freeze.route_version = RouteVersionKind::NoCopilot;
+    freeze.envelope.per_harness = copilot_zero_limit_rows();
+    freeze.freeze_digest = freeze_digest(&freeze);
+    install_freeze_direct(&site, &freeze);
+    let conn = site_connection(&site);
+
+    let views = daemon_envelope_tick(&conn, &site.config, unix_now()).expect("NoCopilot tick");
+    assert!(
+        views.iter().all(|view| !view.account_exhausted),
+        "{views:?}"
+    );
+    assert!(!intake_closed(&conn));
+    assert!(thala_daemon::gates::dispatch_open(&conn).unwrap());
+
+    let status = run_envelope(&site, &["envelope", "status"]);
+    assert_eq!(
+        status.status.code(),
+        Some(0),
+        "status: {}",
+        envelope_stderr(&status)
+    );
+    assert!(
+        !envelope_stdout(&status).contains("condition=suspended"),
+        "NoCopilot 的 copilot 上限 0 不得使 status 顯示暫停：{}",
+        envelope_stdout(&status)
+    );
+    assert!(!intake_closed(&conn));
+
+    let suspended = run_envelope(
+        &site,
+        &["envelope", "suspend", "--reason", "NoCopilot 端到端檢查"],
+    );
+    assert_eq!(
+        suspended.status.code(),
+        Some(0),
+        "suspend: {}",
+        envelope_stderr(&suspended)
+    );
+    assert!(intake_closed(&conn));
+
+    let resumed = run_envelope(&site, &["envelope", "resume", "--note", "NoCopilot 恢復"]);
+    assert_eq!(
+        resumed.status.code(),
+        Some(0),
+        "resume: {}",
+        envelope_stderr(&resumed)
+    );
+    assert!(
+        envelope_stdout(&resumed).contains("intake=open"),
+        "NoCopilot 下 resume 應重新開放 intake：{}",
+        envelope_stdout(&resumed)
+    );
+    assert!(!intake_closed(&conn));
+    assert!(thala_daemon::gates::dispatch_open(&conn).unwrap());
+}
+
+/// 審查 #1b 反例：Full 路由下 copilot 上限 0 仍不可觀測，daemon tick 必須關閘，不得因 NoCopilot 的略過規則外溢。
+#[test]
+fn m5_env_full_route_zero_copilot_limit_still_closes_gates() {
+    use thala_daemon::cli_m5::trial_envelope::daemon_envelope_tick;
+    let site = Site::new(true);
+    let mut freeze = FreezeBundle::valid(&site).freeze;
+    freeze.route_version = RouteVersionKind::Full;
+    freeze.envelope.per_harness = copilot_zero_limit_rows();
+    freeze.freeze_digest = freeze_digest(&freeze);
+    install_freeze_direct(&site, &freeze);
+    let conn = site_connection(&site);
+
+    let result = daemon_envelope_tick(&conn, &site.config, unix_now());
+    assert!(result.is_err(), "Full 路由上限 0 應判錯：{result:?}");
+    assert!(intake_closed(&conn));
+    assert!(!thala_daemon::gates::dispatch_open(&conn).unwrap());
+}
+
 /// F-ENV7 反例（審查 #8）：略過任一不可觀測的試跑 token 用量會假報 Within。
 #[test]
 fn m5_env7_unobservable_trial_token_usage_refuses_and_closes_gates() {

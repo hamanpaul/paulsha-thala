@@ -3252,8 +3252,13 @@ fn m5_aud8_owner_claim_classifies_restart_and_sync_creds_from_hook() {
     let config = config_with_ops_log(&runtime, None);
     common::initialize_test_store(&config).unwrap();
     let freeze = install_frozen_command_map(&config);
-    seed_owner_binding_claim(&config, &freeze, "claim-owner", now_unix() - 1, None);
-    seed_owner_binding_claim(&config, &freeze, "claim-other", now_unix() - 1, None);
+    // 審查 finding #8（r52）：owner 歸屬以 op 事件時刻驗證（須已提交、未結案、在 cohort／lane 內）。
+    // 提交時刻用凍結安裝之後的固定值，不再依賴秒級 wall clock（now-1），避免全 workspace 負載下
+    // op 事件時刻與提交時刻僅差一秒的邊界偶發失敗。op 事件時刻由 hook 的 real clock 決定，仍
+    // 晚於提交時刻，歸屬判定保持不變。
+    const OWNER_SUBMITTED_UNIX: u64 = FREEZE_INSTALLED_UNIX + 1;
+    seed_owner_binding_claim(&config, &freeze, "claim-owner", OWNER_SUBMITTED_UNIX, None);
+    seed_owner_binding_claim(&config, &freeze, "claim-other", OWNER_SUBMITTED_UNIX, None);
     let config_path = common::cli::write_config(&runtime, &config).unwrap();
     let host = runtime.root.path().join("host");
     let hook = Path::new(env!("CARGO_MANIFEST_DIR"))

@@ -3,7 +3,7 @@
 //! 型別與純函式由 WP1（`m5-domain-types`）交付；I/O 與接線歸各行為包。
 
 use crate::agent::HarnessKind;
-use crate::ids::ClaimId;
+use crate::ids::{ClaimId, Seq};
 use crate::intervention::JobCheckpointKind;
 use crate::job::JobRef;
 use crate::judgment_provider::JudgmentProxyEventRecord;
@@ -206,6 +206,33 @@ pub struct EgressSampleRecord {
     /// WP8 再審 #3 owner 裁決：容器端 IP:port；舊樣本缺欄時保守歸因。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_addr: Option<String>,
+}
+
+/// WP8 第四次審查裁決：launch 時解析的外連白名單（root daemon 寫入 store，Core 只讀）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EgressResolutionRecord {
+    pub job: JobRef,
+    pub harness: HarnessKind,
+    pub hosts: BTreeSet<String>,
+    pub ips: BTreeSet<String>,
+    pub unresolved: Vec<String>,
+    pub recorded_unix: u64,
+    /// store 指派；寫入時傳入的值被忽略。
+    pub recorded_seq: Seq,
+}
+
+/// WP8 第四次審查裁決：一次外連判定（job 為 None → 容器層）；每次判定追加一列，讀取端取同 session 最新。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EgressVerdictRecord {
+    pub session: String,
+    pub job: Option<JobRef>,
+    pub egress_suspect: bool,
+    pub verdict: EgressVerdict,
+    pub recorded_unix: u64,
+    /// store 指派；寫入時傳入的值被忽略。
+    pub recorded_seq: Seq,
 }
 
 /// r2（finding 12）：host 端、與 job 無關的連線紀錄一行（audit/egress/<session>.jsonl；不入 DB）。

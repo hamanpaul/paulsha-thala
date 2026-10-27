@@ -472,6 +472,41 @@ CREATE TRIGGER egress_samples_immutable BEFORE UPDATE ON egress_samples
   BEGIN SELECT RAISE(ABORT, 'M5: 外連樣本不可改寫'); END;
 CREATE TRIGGER egress_samples_no_delete BEFORE DELETE ON egress_samples
   BEGIN SELECT RAISE(ABORT, 'M5: 外連樣本 append-only'); END;
+-- WP8 第四次審查裁決（2026-10-27）：容器 UidSeparated 下 Core 非 root，白名單解析與外連判定改由 root daemon 寫入 store，Core 只讀。
+-- egress_resolutions：launch 時解析的白名單（每個 job attempt 一列）；egress_verdicts：每次判定追加一列（讀取端取同 session 最新）。
+CREATE TABLE egress_resolutions (
+  job_id TEXT NOT NULL,
+  attempt INTEGER NOT NULL,
+  harness TEXT NOT NULL,
+  hosts_json TEXT NOT NULL CHECK (json_valid(hosts_json) AND json_type(hosts_json) = 'array'),
+  ips_json TEXT NOT NULL CHECK (json_valid(ips_json) AND json_type(ips_json) = 'array'),
+  unresolved_json TEXT NOT NULL CHECK (json_valid(unresolved_json) AND json_type(unresolved_json) = 'array'),
+  recorded_unix INTEGER NOT NULL,
+  recorded_seq INTEGER NOT NULL,
+  PRIMARY KEY (job_id, attempt),
+  FOREIGN KEY (job_id, attempt) REFERENCES jobs(job_id, attempt)
+);
+CREATE TRIGGER egress_resolutions_immutable BEFORE UPDATE ON egress_resolutions
+  BEGIN SELECT RAISE(ABORT, 'M5: 外連白名單解析不可改寫'); END;
+CREATE TRIGGER egress_resolutions_no_delete BEFORE DELETE ON egress_resolutions
+  BEGIN SELECT RAISE(ABORT, 'M5: 外連白名單解析 append-only'); END;
+CREATE TABLE egress_verdicts (
+  verdict_id INTEGER PRIMARY KEY,
+  session TEXT NOT NULL CHECK (length(session) BETWEEN 1 AND 128),
+  job_id TEXT,
+  attempt INTEGER,
+  egress_suspect INTEGER NOT NULL CHECK (egress_suspect IN (0, 1)),
+  verdict_json TEXT NOT NULL CHECK (json_valid(verdict_json) AND json_type(verdict_json) IN ('object','text')),
+  recorded_unix INTEGER NOT NULL,
+  recorded_seq INTEGER NOT NULL,
+  CHECK ((job_id IS NULL) = (attempt IS NULL)),
+  FOREIGN KEY (job_id, attempt) REFERENCES jobs(job_id, attempt)
+);
+CREATE INDEX egress_verdicts_session ON egress_verdicts(session, recorded_seq);
+CREATE TRIGGER egress_verdicts_immutable BEFORE UPDATE ON egress_verdicts
+  BEGIN SELECT RAISE(ABORT, 'M5: 外連判定不可改寫'); END;
+CREATE TRIGGER egress_verdicts_no_delete BEFORE DELETE ON egress_verdicts
+  BEGIN SELECT RAISE(ABORT, 'M5: 外連判定 append-only'); END;
 CREATE TABLE provider_throttle_events (
   throttle_id TEXT PRIMARY KEY,
   provider TEXT NOT NULL CHECK (provider IN ('anthropic','google_vertex','open_ai','copilot','github')),
@@ -778,7 +813,9 @@ INSERT INTO state_witness(table_name, expected_rows, rowid_gap) SELECT 'credenti
 INSERT INTO state_witness(table_name, expected_rows, rowid_gap) SELECT 'decision_clock', count(*), coalesce(max(rowid), 0) - count(*) FROM decision_clock;
 INSERT INTO state_witness(table_name, expected_rows, rowid_gap) SELECT 'decisions', count(*), coalesce(max(rowid), 0) - count(*) FROM decisions;
 INSERT INTO state_witness(table_name, expected_rows, rowid_gap) SELECT 'dispatch_gates', count(*), NULL FROM dispatch_gates;
+INSERT INTO state_witness(table_name, expected_rows, rowid_gap) SELECT 'egress_resolutions', count(*), coalesce(max(rowid), 0) - count(*) FROM egress_resolutions;
 INSERT INTO state_witness(table_name, expected_rows, rowid_gap) SELECT 'egress_samples', count(*), NULL FROM egress_samples;
+INSERT INTO state_witness(table_name, expected_rows, rowid_gap) SELECT 'egress_verdicts', count(*), NULL FROM egress_verdicts;
 INSERT INTO state_witness(table_name, expected_rows, rowid_gap) SELECT 'envelope_observations', count(*), coalesce(max(rowid), 0) - count(*) FROM envelope_observations;
 INSERT INTO state_witness(table_name, expected_rows, rowid_gap) SELECT 'evidence', count(*), coalesce(max(rowid), 0) - count(*) FROM evidence;
 INSERT INTO state_witness(table_name, expected_rows, rowid_gap) SELECT 'follow_up_issue_checks', count(*), coalesce(max(rowid), 0) - count(*) FROM follow_up_issue_checks;

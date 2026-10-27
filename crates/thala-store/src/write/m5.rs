@@ -30,8 +30,8 @@ use thala_domain::measurement::{
 };
 use thala_domain::projection::SubmitPlacementRecord;
 use thala_domain::trial::{
-    EgressSampleRecord, EnvelopeUsageView, InjectionKind, IsolationProbeRecord,
-    ProviderThrottleRecord, SuspensionCauseKind,
+    EgressResolutionRecord, EgressSampleRecord, EgressVerdictRecord, EnvelopeUsageView,
+    InjectionKind, IsolationProbeRecord, ProviderThrottleRecord, SuspensionCauseKind,
 };
 
 pub(super) fn refused(message: impl std::fmt::Display) -> StoreError {
@@ -816,6 +816,81 @@ pub fn record_egress_samples(
             )?;
         }
         witness_bump(tx, "egress_samples", total)?;
+        Ok(total)
+    })
+}
+
+/// WP8 第四次審查裁決：launch 白名單解析（每個 job attempt 一列）。同 job 重複寫入：內容相同 → 冪等回傳既有；不同 → REFUSED。
+pub fn record_egress_resolution(
+    connection: &rusqlite::Connection,
+    record: &EgressResolutionRecord,
+) -> Result<EgressResolutionRecord, StoreError> {
+    immediate(connection, |tx| {
+        if let Some(existing) = m5_facts::load_egress_resolutions(tx, Some(&record.job))?
+            .into_iter()
+            .next()
+        {
+            let same = EgressResolutionRecord {
+                recorded_unix: record.recorded_unix,
+                recorded_seq: record.recorded_seq,
+                ..existing.clone()
+            } == *record;
+            return if same {
+                Ok(existing)
+            } else {
+                Err(refused("外連白名單解析已存在且內容不同"))
+            };
+        }
+        let seq = allocate_seq(tx)?;
+        let inserted = tx.execute(
+            "INSERT INTO egress_resolutions(job_id, attempt, harness, hosts_json, ips_json, unresolved_json,
+               recorded_unix, recorded_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                record.job.job.as_ref(),
+                record.job.attempt,
+                tag!(&record.harness)?,
+                serde_json::to_string(&record.hosts)?,
+                serde_json::to_string(&record.ips)?,
+                serde_json::to_string(&record.unresolved)?,
+                unix(record.recorded_unix, "recorded_unix")?,
+                seq,
+            ],
+        )?;
+        witness_bump(tx, "egress_resolutions", inserted)?;
+        Ok(EgressResolutionRecord {
+            recorded_seq: seq_value(seq)?,
+            ..record.clone()
+        })
+    })
+}
+
+/// WP8 第四次審查裁決：一批外連判定（同一交易、同一 recorded_seq、witness 合併一次）；回傳寫入列數。
+pub fn record_egress_verdicts(
+    connection: &rusqlite::Connection,
+    records: &[EgressVerdictRecord],
+) -> Result<usize, StoreError> {
+    if records.is_empty() {
+        return Ok(0);
+    }
+    immediate(connection, |tx| {
+        let seq = allocate_seq(tx)?;
+        let mut total = 0;
+        for record in records {
+            total += tx.execute(
+                "INSERT INTO egress_verdicts(session, job_id, attempt, egress_suspect, verdict_json,
+                   recorded_unix, recorded_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    record.session,
+                    record.job.as_ref().map(|job| job.job.as_ref()),
+                    record.job.as_ref().map(|job| job.attempt),
+                    record.egress_suspect,
+                    serde_json::to_string(&record.verdict)?,
+                    unix(record.recorded_unix, "recorded_unix")?,
+                    seq,
+                ],
+            )?;
+        }
+        witness_bump(tx, "egress_verdicts", total)?;
         Ok(total)
     })
 }

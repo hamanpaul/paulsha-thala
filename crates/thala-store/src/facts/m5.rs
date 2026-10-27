@@ -34,8 +34,8 @@ use thala_domain::measurement::{
     QueueTelemetryView, ReservationAuditView,
 };
 use thala_domain::trial::{
-    EgressSampleRecord, EnvelopeUsageView, IsolationProbeRecord, IsolationVerdict,
-    ProviderThrottleRecord, SuspensionCauseKind,
+    EgressResolutionRecord, EgressSampleRecord, EgressVerdictRecord, EnvelopeUsageView,
+    IsolationProbeRecord, IsolationVerdict, ProviderThrottleRecord, SuspensionCauseKind,
 };
 
 use crate::connection::StoreError;
@@ -1053,6 +1053,84 @@ pub fn load_egress_samples(connection: &Connection) -> Result<Vec<EgressSampleRe
             remote_addr: remote,
             uid,
             local_addr,
+        })
+    })
+    .collect()
+}
+
+/// WP8 第四次審查裁決：launch 白名單解析（job 為 None → 全部）。
+pub fn load_egress_resolutions(
+    connection: &Connection,
+    job: Option<&JobRef>,
+) -> Result<Vec<EgressResolutionRecord>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT job_id, attempt, harness, hosts_json, ips_json, unresolved_json, recorded_unix, recorded_seq
+         FROM egress_resolutions WHERE (?1 IS NULL OR (job_id = ?1 AND attempt = ?2))
+         ORDER BY recorded_seq, job_id, attempt",
+    )?;
+    let rows = statement.query_map(
+        params![job.map(|job| job.job.as_ref()), job.map(|job| job.attempt)],
+        |row| {
+            Ok((
+                (row.get::<_, String>(0)?, row.get::<_, u32>(1)?),
+                (row.get::<_, String>(2)?, row.get::<_, String>(3)?),
+                (row.get::<_, String>(4)?, row.get::<_, String>(5)?),
+                (row.get::<_, i64>(6)?, row.get::<_, i64>(7)?),
+            ))
+        },
+    )?;
+    rows.map(|row| {
+        let ((job, attempt), (harness, hosts), (ips, unresolved), (unix, seq)) = row?;
+        Ok(EgressResolutionRecord {
+            job: JobRef {
+                job: JobId::from(job),
+                attempt,
+            },
+            harness: untag!(&harness)?,
+            hosts: serde_json::from_str(&hosts)?,
+            ips: serde_json::from_str(&ips)?,
+            unresolved: serde_json::from_str(&unresolved)?,
+            recorded_unix: unsigned(unix, "recorded_unix")?,
+            recorded_seq: seq_of(seq)?,
+        })
+    })
+    .collect()
+}
+
+/// WP8 第四次審查裁決：外連判定（session 為 None → 全部），依寫入順序。
+pub fn load_egress_verdicts(
+    connection: &Connection,
+    session: Option<&str>,
+) -> Result<Vec<EgressVerdictRecord>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT session, job_id, attempt, egress_suspect, verdict_json, recorded_unix, recorded_seq
+         FROM egress_verdicts WHERE (?1 IS NULL OR session = ?1) ORDER BY verdict_id",
+    )?;
+    let rows = statement.query_map(params![session], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, Option<u32>>(2)?,
+            row.get::<_, bool>(3)?,
+            row.get::<_, String>(4)?,
+            (row.get::<_, i64>(5)?, row.get::<_, i64>(6)?),
+        ))
+    })?;
+    rows.map(|row| {
+        let (session, job, attempt, suspect, verdict, (unix, seq)) = row?;
+        Ok(EgressVerdictRecord {
+            session,
+            job: match (job, attempt) {
+                (Some(job), Some(attempt)) => Some(JobRef {
+                    job: JobId::from(job),
+                    attempt,
+                }),
+                _ => None,
+            },
+            egress_suspect: suspect,
+            verdict: serde_json::from_str(&verdict)?,
+            recorded_unix: unsigned(unix, "recorded_unix")?,
+            recorded_seq: seq_of(seq)?,
         })
     })
     .collect()

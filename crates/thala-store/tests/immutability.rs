@@ -1452,6 +1452,30 @@ const M5_CASES: &[(&str, &str, bool, &str)] = &[
         "M5: 外連樣本 append-only",
     ),
     (
+        "egress_resolutions_immutable",
+        "egress_resolutions",
+        true,
+        "M5: 外連白名單解析不可改寫",
+    ),
+    (
+        "egress_resolutions_no_delete",
+        "egress_resolutions",
+        false,
+        "M5: 外連白名單解析 append-only",
+    ),
+    (
+        "egress_verdicts_immutable",
+        "egress_verdicts",
+        true,
+        "M5: 外連判定不可改寫",
+    ),
+    (
+        "egress_verdicts_no_delete",
+        "egress_verdicts",
+        false,
+        "M5: 外連判定 append-only",
+    ),
+    (
         "provider_throttle_events_immutable",
         "provider_throttle_events",
         true,
@@ -1751,7 +1775,7 @@ fn cases_cover_every_update_or_delete_trigger_exactly_once() {
         .collect();
     let expected: BTreeSet<&str> = IMMUTABLE_TRIGGERS.iter().copied().collect();
     assert_eq!(covered, expected);
-    assert_eq!(M5_CASES.len(), 62);
+    assert_eq!(M5_CASES.len(), 66);
 }
 
 #[test]

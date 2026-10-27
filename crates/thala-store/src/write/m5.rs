@@ -612,8 +612,40 @@ pub fn request_follow_up_issue_refresh(
     immediate(connection, |tx| request_issue_refresh_tx(tx, issue))
 }
 
+/// witness 偵測鍵（`witness:<表>:…`、`rowid:<表>:…`）所指的表；其他鍵（mutation、triggers 等）回 None。
+fn witness_detection_table(key: &str) -> Option<&str> {
+    key.strip_prefix("witness:")
+        .or_else(|| key.strip_prefix("rowid:"))
+        .and_then(|rest| rest.split(':').next())
+        .filter(|table| !table.is_empty())
+}
+
+/// 把單一 witness 表的 expected_rows／rowid_gap 重設為當下實際值（呼叫端持有寫交易）。
+fn reset_witness_baseline_tx(tx: &Transaction<'_>, table: &str) -> Result<(), StoreError> {
+    if !table
+        .bytes()
+        .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
+    {
+        return Err(StoreError::InvalidData(format!(
+            "state_witness 表名不合法：{table}"
+        )));
+    }
+    tx.execute(
+        &format!(
+            "UPDATE state_witness SET expected_rows = (SELECT count(*) FROM main.{table}),
+               rowid_gap = CASE WHEN rowid_gap IS NULL THEN NULL
+                 ELSE (SELECT coalesce(max(rowid), 0) - count(*) FROM main.{table}) END
+             WHERE table_name = ?1"
+        ),
+        [table],
+    )?;
+    Ok(())
+}
+
 /// §6.6 第 4～5 點：owner 沖銷 witness 自動列。`detection_key` 以 `mutation:` 開頭時同一交易依當下計數寫
-/// `mutation_audit_retractions`（同一份簽註；觸發器核對計數、through 遞增與綁定）。
+/// `mutation_audit_retractions`（同一份簽註；觸發器核對計數、through 遞增與綁定）。`witness:`／`rowid:`
+/// 開頭（筆數不符、rowid 跳號的誤報）時，同一交易只把該鍵所指表的 witness 基線重設為當下值——不另寫介入列、
+/// 不帶 DirectDb，沖銷後下一輪掃描不再不符（m5-owner：confirm-witness 不用於誤報）。
 pub fn retract_intervention(
     connection: &rusqlite::Connection,
     intervention: &str,
@@ -627,6 +659,14 @@ pub fn retract_intervention(
         let Some(record) = m5_facts::load_intervention(tx, intervention)? else {
             return Err(refused("介入列不存在"));
         };
+        // 先重設基線再寫沖銷列：本交易隨後對 intervention_retractions 的 bump 仍於 commit 時照常套用。
+        if let Some(table) = record
+            .detection_key
+            .as_deref()
+            .and_then(witness_detection_table)
+        {
+            reset_witness_baseline_tx(tx, table)?;
+        }
         let seq = allocate_seq(tx)?;
         let inserted = tx.execute(
             "INSERT INTO intervention_retractions(intervention_id, signoff, reason, recorded_unix, recorded_seq)
@@ -683,24 +723,7 @@ pub fn confirm_witness_baseline(
         // 下方把每表 expected_rows 重設為實際筆數（已含上一行插入），丟棄本交易暫存差額以免 commit 時重複 +1（F-WIT4）。
         super::discard_pending_witness_deltas(tx);
         for witness in m5_facts::load_state_witness(tx)? {
-            let table = witness.table.as_str();
-            if !table
-                .bytes()
-                .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
-            {
-                return Err(StoreError::InvalidData(format!(
-                    "state_witness 表名不合法：{table}"
-                )));
-            }
-            tx.execute(
-                &format!(
-                    "UPDATE state_witness SET expected_rows = (SELECT count(*) FROM main.{table}),
-                       rowid_gap = CASE WHEN rowid_gap IS NULL THEN NULL
-                         ELSE (SELECT coalesce(max(rowid), 0) - count(*) FROM main.{table}) END
-                     WHERE table_name = ?1"
-                ),
-                [table],
-            )?;
+            reset_witness_baseline_tx(tx, witness.table.as_str())?;
         }
         Ok(inserted)
     })

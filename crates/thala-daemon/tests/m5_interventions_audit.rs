@@ -2114,6 +2114,15 @@ fn m5_wit7_owner_retraction_excludes_false_positive_from_x3() {
         thala_store::facts::load_intervention(&store, &detected.id).unwrap(),
         Some(detected.clone())
     );
+    // 沖銷同交易重設該表基線：不符消失、下一輪掃描不再偵測，也沒有新的介入列（不帶 DirectDb）。
+    assert!(thala_store::facts::witness_check(&store).unwrap().is_empty());
+    let rows_after_retract = thala_store::facts::load_interventions(&store).unwrap();
+    assert_eq!(rows_after_retract, vec![detected.clone()]);
+    witness_scan_once(&store, now_unix()).expect("rescan after retract");
+    assert_eq!(
+        thala_store::facts::load_interventions(&store).unwrap(),
+        rows_after_retract
+    );
     assert!(thala_store::facts::load_mutation_audit_retractions(&store)
         .unwrap()
         .is_empty());

@@ -154,6 +154,8 @@ fn s12a_per_provider_limit_counts_pi_profiles_separately_after_config_reload() {
             assert!(jobs
                 .iter()
                 .any(|job| job.r#ref == ready.r#ref && job.state == JobState::Ready));
+            // 此案例的待啟動 job 是 claude（argv 無 `{provider}`）；設定含 LiteLLM profile 時由
+            // wrapper 載入設定拒絕，不經 `{provider}` 解析，故不斷言 refusal（pi 案例見下一個測試）。
             if case != "unclassified" {
                 assert!(
                     thala_store::facts::load_launch_refusals(&connection, &ready.claim)
@@ -162,9 +164,6 @@ fn s12a_per_provider_limit_counts_pi_profiles_separately_after_config_reload() {
                         .any(|(job, _)| job == &ready.r#ref)
                 );
             }
-            // LiteLLM（Unclassified）在 launch_one 早期以 io error 拒絕（無 refusal / doctor），
-            // 仍算 fail-closed（零 spawn、不轉 launched）；refusal/doctor 僅針對经 may_launch
-            // 拒絕的非法 profile 案例。
             if case != "classified" && case != "unclassified" {
                 assert!(
                     doctor.iter().any(|entry| {
@@ -303,10 +302,9 @@ fn s12a_ready_pi_job_without_profile_fails_closed_after_config_reload() {
                     .any(|job| job.r#ref == ready.r#ref && job.state == JobState::Ready),
                 "{case}: job must remain in Ready"
             );
-            if case != "unclassified" {
-                // LiteLLM（Unclassified）在 launch_one 早期以 io error 拒絕（無 refusal /
-                // doctor），仍算 fail-closed（零 spawn、不轉 launched）；refusal / doctor 僅
-                // 針對经 may_launch 拒絕的非法 profile 案例。
+            {
+                // 含 LiteLLM（Unclassified）：pi job 的 `{provider}` 解析不到 → config_invalid，
+                // 寫 refusal 加 doctor（F-VTX2／I-AG2）。
                 assert!(
                     thala_store::facts::load_launch_refusals(&connection, &ready.claim)
                         .unwrap()

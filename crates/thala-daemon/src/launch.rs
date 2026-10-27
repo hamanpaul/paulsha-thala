@@ -820,17 +820,18 @@ fn launch_one_inner(
         usage_reporting,
         unix_now(),
     );
-    // §9.4 F-VTX2：`{provider}` 解析不到必須在 spawn 前以 InvalidData 拒絕。
-    // profile 缺失時下方會寫 launch_refusals（外鍵參照 jobs）。列不存在就先寫會違反外鍵，
-    // 所以先拒絕、不寫入。jobs 列已存在時維持既有 fail-closed（refusal + doctor、回 Ok）。
+    // §9.4 F-VTX2／I-AG2：`{provider}` 解析不到 → config_invalid，spawn 前 fail-closed：
+    // 寫 launch refusal 加 doctor，job 維持 Ready，回 Ok（不是每個 tick 重試的 io error）。
     if let Some(error) = unresolved_provider_error(table, job, &config.api_profiles) {
-        if job.agent_model.harness == "pi"
-            && thala_domain::measurement::provider_of(&job.agent_model, &config.api_profiles)
-                .is_none()
-            && !job_row_present(connection, &job.r#ref)?
-        {
-            return Err(error);
-        }
+        thala_store::write::record_launch_refusals(connection, &job.r#ref, &[])
+            .map_err(store_io)?;
+        doctor_entries.push(DoctorEntry {
+            kind: thala_domain::projection::DoctorKind::AgentUnavailable,
+            claim: Some(job.claim.clone()),
+            job: Some(job.r#ref.clone()),
+            detail: format!("config_invalid: {error}（model {}）", job.agent_model.model),
+        });
+        return Ok(());
     }
     if let Err(refusals) = initial_recheck.may_launch() {
         thala_store::write::record_launch_refusals(connection, &job.r#ref, &refusals)
@@ -2501,16 +2502,6 @@ fn unresolved_provider_error(
     .err()
 }
 
-fn job_row_present(connection: &Connection, job: &JobRef) -> io::Result<bool> {
-    let mut statement = connection
-        .prepare("SELECT 1 FROM jobs WHERE job_id = ?1 AND attempt = ?2")
-        .map_err(store_io)?;
-    let mut rows = statement
-        .query(rusqlite::params![job.job.as_ref(), job.attempt])
-        .map_err(store_io)?;
-    Ok(rows.next().map_err(store_io)?.is_some())
-}
-
 /// 依 daemon `api_profiles` 計算所有 launched 未收取 job 的逐 provider 計數（補齊 store 無法判定的 pi profile）。
 fn launched_per_provider(
     connection: &Connection,
@@ -3566,7 +3557,6 @@ mod pi_provider_launch_tests {
         use thala_domain::budget::{LedgerEntry, LedgerKind};
         use thala_domain::ids::{BudgetId, LedgerEntryId, ReservationId, Seq};
         use thala_domain::job::{InputManifest, Job, JobState, ProcessFacts, RuntimeRecord};
-        use thala_domain::snapshot::SnapshotKind;
         use thala_testkit::builders::ClaimFactsBuilder;
 
         struct NoSpawn(Cell<usize>);
@@ -3615,9 +3605,6 @@ mod pi_provider_launch_tests {
             table.dispatch_enabled = true;
             let connection = thala_store::connection::open_in_memory().expect("store");
             let mut facts = ClaimFactsBuilder::new("claim-pi-refusal").build();
-            let skill_snapshot = &facts.snapshots[&SnapshotKind::SkillList];
-            thala_store::write::insert_snapshot(&connection, skill_snapshot)
-                .expect("skill snapshot");
             // A planner needs no worktree or UID change; all paths remain inside the tempdir.
             let plan = facts.plan.as_mut().expect("plan");
             let skill_list_digest = plan.skill_list_digest;
@@ -3655,6 +3642,8 @@ mod pi_provider_launch_tests {
                 .allowed_agent_models
                 .push(job.agent_model.clone());
             facts.jobs.push(job.clone());
+            thala_testkit::builders::write_claim_facts_fixture(&connection, &facts)
+                .expect("claim facts fixture");
             facts.ledger.push(LedgerEntry {
                 id: LedgerEntryId::from("reserve-pi"),
                 budget: BudgetId::from("budget-pi"),
@@ -3668,7 +3657,7 @@ mod pi_provider_launch_tests {
             let process_tree = NoSpawn(Cell::new(0));
             let mut wrappers = Vec::new();
             let mut doctor = Vec::new();
-            let error = super::launch_one_inner(
+            super::launch_one_inner(
                 &config,
                 &connection,
                 "runtime-pi",
@@ -3681,11 +3670,24 @@ mod pi_provider_launch_tests {
                 &process_tree,
                 Duration::from_millis(1),
             )
-            .expect_err("unresolved provider refuses launch");
-            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
-            assert!(error.to_string().contains("{provider}"), "{error}");
+            .expect("unresolved provider is refused, not an io error");
             assert_eq!(process_tree.0.get(), 0);
             assert!(wrappers.is_empty());
+            assert!(
+                doctor.iter().any(|entry| {
+                    entry.kind == thala_domain::projection::DoctorKind::AgentUnavailable
+                        && entry.job.as_ref() == Some(&job.r#ref)
+                        && entry.detail.contains("config_invalid")
+                        && entry.detail.contains("{provider}")
+                }),
+                "{doctor:?}"
+            );
+            assert!(
+                thala_store::facts::load_launch_refusals(&connection, &job.claim)
+                    .expect("refusals")
+                    .iter()
+                    .any(|(refused, _)| refused == &job.r#ref)
+            );
             assert!(!super::runtime_directory(&config, &job)
                 .join("launch.json")
                 .exists());

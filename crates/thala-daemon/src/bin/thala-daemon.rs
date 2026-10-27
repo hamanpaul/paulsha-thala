@@ -434,6 +434,10 @@ fn run_daemon() -> io::Result<()> {
     if let Some(entry) = config.concurrency_limits_doctor_entry() {
         startup_doctor_entries.push(entry);
     }
+    startup_doctor_entries.extend(thala_daemon::tier_set::tier_set_doctor_entry(
+        &connection,
+        &config,
+    )?);
     write_daemon_doctor(
         &config.paths.state_dir,
         &startup_doctor_entries,
@@ -693,6 +697,9 @@ fn run_daemon() -> io::Result<()> {
             if let Some(entry) = config.concurrency_limits_doctor_entry() {
                 doctor_entries.push(entry);
             }
+            doctor_entries.extend(thala_daemon::tier_set::tier_set_doctor_entry(
+                connection, &config,
+            )?);
             write_daemon_doctor(
                 &config.paths.state_dir,
                 &doctor_entries,

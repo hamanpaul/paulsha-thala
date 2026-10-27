@@ -78,6 +78,22 @@ impl WrapperHarness {
         Vec<String>,
         String,
     ) {
+        self.run_at_home(&self.home_dir(), args, extra_env)
+    }
+
+    /// Run the wrapper with an explicit HOME (used by the grant→wrapper integration test, where
+    /// HOME is the job HOME that Thala's credential grant materialized the Vertex key into).
+    fn run_at_home(
+        &self,
+        home: &Path,
+        args: &[&str],
+        extra_env: &[(&str, &str)],
+    ) -> (
+        Output,
+        Option<BTreeMap<String, String>>,
+        Vec<String>,
+        String,
+    ) {
         let argv_file = self.probe_log_dir.join("argv.txt");
         let env_file = self.probe_log_dir.join("env.txt");
         let _ = fs::remove_file(&argv_file);
@@ -88,7 +104,7 @@ impl WrapperHarness {
             .args(args)
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
-            .env("HOME", self.home_dir());
+            .env("HOME", home);
 
         for (k, v) in extra_env {
             cmd.env(k, v);
@@ -481,4 +497,145 @@ fn s17_1_pi_anthropic_path_unchanged_regression() {
         "--no-session".to_owned(),
     ];
     assert_eq!(expanded_argv, expected_provider_argv);
+}
+
+/// End-to-end (grant → wrapper) regression test for finding rv6-2b: a job whose selected profile
+/// declares a **non-default** `key_file` (e.g. `pi/trial-vertex-key`) must have that key materialized
+/// by Thala's credential grant into the wrapper's fixed convention path (`pi/vertex-key`), so the
+/// wrapper launches successfully instead of rejecting with exit 78. F-VTX5 / the cred_grant unit
+/// tests cover the two halves separately; this test covers the joined path with a fake pi.
+#[test]
+fn s17_1_pi_vertex_non_default_key_file_grant_reaches_wrapper() {
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path();
+
+    // --- Build a cred_grant fixture: one Vertex profile whose key_file is a non-default path ---
+    let key_file = "pi/trial-vertex-key";
+    let trial_key = "AIzaSyD-non-default-trial-vertex-key-0123456789";
+
+    let mut paths = thala_daemon::config::runtime_paths_from(root, root);
+    paths.state_dir = root.join("state").display().to_string();
+    paths.state_db = root.join("state.db").display().to_string();
+    paths.job_home_root = root.join("homes").display().to_string();
+    paths.credential_cache_dir = root.join("cache").display().to_string();
+    paths.credential_source_dir = root.join("source").display().to_string();
+
+    let cache_key = Path::new(&paths.credential_cache_dir).join(key_file);
+    fs::create_dir_all(cache_key.parent().unwrap()).unwrap();
+    fs::write(&cache_key, trial_key).unwrap();
+
+    let config: thala_daemon::config::DaemonConfig = serde_json::from_value(serde_json::json!({
+        "paths": paths,
+        "repo_dir": root.join("repo"),
+        "harness_tables": [],
+        "persona_uids": {},
+        "core_uid": null,
+        "same_uid_execution_enabled": false,
+        "discovery_concurrency": 1,
+        "launch_quota_max_age_secs": 60,
+        "job_timeout_secs": {},
+        "gate_timeout_secs": 60,
+        "straggler_grace_secs": 1,
+        "kill_grace_secs": 1,
+        "retention_secs": 60,
+        "tick_interval_ms": 50,
+        "worktree_capacity": 2,
+        "job_git_identity": ["thala", "thala@example.invalid"],
+        "powershell_bin": "pwsh",
+        "inherited_env": {},
+        "toolchain_executables": {},
+        "deployment": "container",
+        "api_profiles": [{
+            "profile": "google-vertex",
+            "endpoint": "google_vertex",
+            "base_url": "https://example.invalid",
+            "models": ["gemini-4-argon"],
+            "key_file": key_file,
+            "unit_kind": "kilo_tokens",
+            "reserve_units_per_job": 10,
+            "budget_version": 1
+        }]
+    }))
+    .unwrap();
+
+    let connection = thala_store::connection::open_path(Path::new(&config.paths.state_db)).unwrap();
+    connection
+        .execute_batch(
+            "INSERT INTO specs(spec_id, version, content_json, content_digest, created_seq) \
+               VALUES ('spec-1', 1, '{{}}', 'd-spec', 1); \
+             INSERT INTO workflows(workflow_identity, kind, version, definition_json) \
+               VALUES ('wf-1', 'classify_children', 1, '{{}}'); \
+             INSERT INTO claims(claim_id, root_claim_id, parent_claim_id, issue_ref, repo, \
+                                target_branch, spec_id, spec_version, workflow_identity, \
+                                authorization_version, created_seq) \
+               VALUES ('claim-1', 'claim-1', NULL, NULL, 'org/repo', 'main', 'spec-1', 1, \
+                       'wf-1', 1, 2); \
+             INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness, \
+                              agent_model, shell, stage_contract_digest, input_manifest_digest, \
+                              input_manifest_json, skill_list_digest, reservation_id, \
+                              generation, state, is_current, terminal_collected, created_seq) \
+               VALUES ('job-1', 1, 'claim-1', 'stage-1', 'builder', 'pi', 'gemini-4-argon', 'bash', \
+                       'd-stage', 'd-manifest', '{}', 'd-skills', 'res-1', 0, 'launched', 1, \
+                       0, 3); \
+             INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq) \
+               VALUES ('job-1:1', 'builder', 39999, 39999, 'job-1', 1, 4);",
+        )
+        .unwrap();
+    let job = thala_domain::job::JobRef {
+        job: thala_domain::ids::JobId::from("job-1"),
+        attempt: 1,
+    };
+
+    // Grant materializes the selected non-default key into the wrapper convention path.
+    thala_daemon::cred_grant::materialize(&connection, &config, &job).unwrap();
+    let materialized_home = root.join("homes/job-1@1");
+    let granted_key = fs::read(materialized_home.join("pi/vertex-key"))
+        .expect("grant must materialize the selected key at the wrapper convention path");
+    assert_eq!(
+        granted_key,
+        trial_key.as_bytes(),
+        "the non-default key_file bytes must reach the wrapper convention path",
+    );
+
+    // --- Launch the wrapper against the materialized job HOME (fake pi records env/argv) ---
+    let harness = WrapperHarness::new();
+    let (output, env, argv, _raw_env) = harness.run_at_home(
+        &materialized_home,
+        &[
+            "--provider",
+            "google-vertex",
+            "--model",
+            "gemini-4-argon",
+            "--mode",
+            "json",
+        ],
+        &[
+            ("GOOGLE_CLOUD_PROJECT", "trial-project"),
+            ("GOOGLE_CLOUD_LOCATION", "us-central1"),
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "wrapper must launch the (fake) pi job with a non-default key_file, not reject with 78; \
+         stderr: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let env_map = env.expect("the fake pi probe must execute once the grant delivered the key");
+    assert_eq!(
+        env_map.get("GOOGLE_CLOUD_API_KEY").map(String::as_str),
+        Some(trial_key),
+        "wrapper must see the selected key via the API key env var",
+    );
+    assert!(!env_map.contains_key("GOOGLE_APPLICATION_CREDENTIALS"));
+    assert!(!argv.iter().any(|a| a.contains(trial_key)));
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).contains(trial_key),
+        "stderr must not leak the key",
+    );
+
+    // The profile's declared key_file path must NOT be present in the job HOME.
+    assert!(
+        !materialized_home.join(key_file).exists(),
+        "the profile key_file path must not be materialized in job HOME",
+    );
 }

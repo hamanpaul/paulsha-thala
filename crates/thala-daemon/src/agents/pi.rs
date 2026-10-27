@@ -42,12 +42,11 @@ fn apply_profile_discovery(
     if profiles.is_empty() {
         return;
     }
-    // 單一 Anthropic profile 維持既有 M4 盤點的相容例外：key 不在時仍回報該 profile
-    // 宣告的 models（M1 discovery 以 `api_profiles.first()` 讀單一 profile）。此例外
-    // 只適用於 Anthropic；新版 Vertex（及其他新端點）不適用——依 §9.4(6)，
-    // `available_models` 只含 key 檔存在之 profile 的 models，故單一 Vertex 且 key 不存在
-    // 時 `available_models` 應為空（見 s11_12_pi_vertex_single_profile_without_key 測試）。
-    if profiles.len() == 1 && profiles[0].endpoint == ApiEndpointKind::Anthropic {
+    // 單一非 Vertex profile 維持既有 M4 盤點的相容例外：key 不在時仍回報該 profile
+    // 宣告的 models（M1 discovery 以 `api_profiles.first()` 讀單一 profile；M4 的
+    // LiteLLM fixture 也要求此行為）。Vertex 依 §9.4(6) 只列 key 檔存在之 profile，
+    // 所以單一 Vertex 且 key 不存在時仍走下方分支，`available_models` 為空。
+    if profiles.len() == 1 && profiles[0].endpoint != ApiEndpointKind::GoogleVertex {
         let profile = &profiles[0];
         let present = key_file_present(profile, credential_home);
         eprintln!("{}", profile_discovery_line(profile, present));

@@ -105,6 +105,12 @@ struct UnclassifiedArgs {
     /// 歸類原因（與 --classify 併用時必填）。
     #[arg(long, value_name = "TEXT")]
     reason: Option<String>,
+    /// 事件實際發生的 UNIX 時刻；只搭配 `--as break_glass`，且必填（≤ 現在、≥ 現在−7 天）。
+    #[arg(long, value_name = "UNIX")]
+    occurred: Option<u64>,
+    /// InterventionActionKind 的 snake_case 名稱，可重複；只搭配 `--as break_glass`，且至少一個。
+    #[arg(long = "action", value_name = "ACTION")]
+    actions: Vec<String>,
 }
 
 #[derive(Debug, clap::Args)]
@@ -190,10 +196,23 @@ fn handle_unclassified(
         && (!args.claims.is_empty()
             || args.as_kind.is_some()
             || args.signoff.is_some()
-            || args.reason.is_some())
+            || args.reason.is_some()
+            || args.occurred.is_some()
+            || !args.actions.is_empty())
     {
         return Err(CliError::Input(
-            "--claim／--as／--signoff／--reason 必須搭配 OP 或 --classify OP",
+            "--claim／--as／--signoff／--reason／--occurred／--action 必須搭配 OP 或 --classify OP",
+        ));
+    }
+    if op_id.is_some()
+        && (args.occurred.is_some() || !args.actions.is_empty())
+        && args
+            .as_kind
+            .as_deref()
+            .is_some_and(|kind| kind != "break_glass")
+    {
+        return Err(CliError::Input(
+            "--occurred／--action 只能搭配 --as break_glass",
         ));
     }
     let classification = op_id
@@ -273,7 +292,7 @@ fn format_unclassified(view: &OpsView<'_>) -> String {
         lines.push("未分類的營運動作：無".to_owned());
     } else {
         lines.push(format!(
-            "未分類的營運動作 {} 筆（以 --classify OP [--claim C] [--as K] --reason R [--signoff S] 歸類）：",
+            "未分類的營運動作 {} 筆（以 --classify OP [--claim C] [--as K] --reason R [--signoff S] 歸類；exec-root 白名單外變更以 --as break_glass --occurred UNIX --action A 歸為 break_glass）：",
             view.unclassified.len()
         ));
         for op_id in view.unclassified {
@@ -310,7 +329,9 @@ fn format_unclassified(view: &OpsView<'_>) -> String {
 }
 
 /// `--classify OP`：只接受未分類的變更動作；K 必須在映射候選內，候選唯一時可省略 `--as`（§6.4 第 4 點）。
-/// 不計入種類必須有 `--signoff`（SQL CHECK 亦擋）；`break_glass` 不經此路徑（§6.5）；
+/// 不計入種類必須有 `--signoff`（SQL CHECK 亦擋）；`break_glass`（owner 裁決，§14.3e）只在候選含它時可選，
+/// 必須帶 `--occurred` 與 `--action`，並以 `classified_from_operator_action` 綁定該動作自己的 op_id
+/// （exec-root 白名單外的變更因此不會永遠未分類，也不會硬歸成別的計入種類而重複計數）；
 /// `malfunction_decision` 綁該動作在 `decision_clock.op_id` 上唯一的 decision（§6.2 第 2 點）。
 fn classify_unclassified_op(
     receipt: &StoreConnectionReceipt,
@@ -361,12 +382,16 @@ fn classify_unclassified_op(
             }
         }
     };
-    if kind == InterventionKind::BreakGlass {
-        eprintln!("break_glass 須以 thala intervene record --kind break_glass 登記（§6.5）");
-        return Err(CliError::Rejected(
-            "break_glass 不能經 unclassified 歸類（REFUSED）",
+    let now = unix_now();
+    let break_glass = if kind == InterventionKind::BreakGlass {
+        Some(break_glass_input(args, now)?)
+    } else if args.occurred.is_some() || !args.actions.is_empty() {
+        return Err(CliError::Input(
+            "--occurred／--action 只能搭配 --as break_glass",
         ));
-    }
+    } else {
+        None
+    };
     let signoff = args
         .signoff
         .as_deref()
@@ -381,8 +406,10 @@ fn classify_unclassified_op(
         );
         return Err(CliError::Rejected("不計入種類必須附 owner 簽註（REFUSED）"));
     }
-    let now = unix_now();
-    let occurred = action.at_unix_ms / 1_000;
+    // break_glass 的事件時刻由 owner 宣告（已驗證窗口）；其他種類取 hook 記錄的動作時刻。
+    let occurred = break_glass
+        .as_ref()
+        .map_or(action.at_unix_ms / 1_000, |(occurred, _)| *occurred);
     let (claim, detail) = match args.claims.first() {
         Some(owner_claim) => {
             let claim = validate_claim(owner_claim)?;
@@ -401,46 +428,72 @@ fn classify_unclassified_op(
                 detail.as_str()
             ))
             .map_err(|_| CliError::Input("歸屬說明不能為空"))?;
-            (claim, detail)
+            (Some(claim), detail)
         }
-        None => (
-            validate_claim(action.claim.as_deref().ok_or(CliError::Rejected(
-                "此動作沒有 claim，須以 --claim 指定受影響最大的 active claim（REFUSED）",
-            ))?)?,
-            detail,
-        ),
+        None => match action.claim.as_deref() {
+            Some(bound) => (Some(validate_claim(bound)?), detail),
+            // break_glass 可無 claim（§6.5 第 1 點）：只列報表未歸屬區。
+            None if break_glass.is_some() => (None, detail),
+            None => {
+                return Err(CliError::Rejected(
+                    "此動作沒有 claim，須以 --claim 指定受影響最大的 active claim（REFUSED）",
+                ));
+            }
+        },
     };
-    let decision = if kind == InterventionKind::MalfunctionDecision {
-        Some(decision_bound_to_op(receipt, op_id, &claim)?)
-    } else {
-        None
+    let decision = match (kind, claim.as_ref()) {
+        (InterventionKind::MalfunctionDecision, Some(claim)) => {
+            Some(decision_bound_to_op(receipt, op_id, claim)?)
+        }
+        _ => None,
     };
 
     let record = InterventionRecord {
         id: String::new(),
-        claim: Some(claim),
+        claim,
         freeze: None, // store 依 active 凍結補 freeze
         taxonomy_revision: view.taxonomy_revision.clone(),
         kind,
         source: InterventionSourceKind::ClassifiedFromOperatorAction,
-        actions: BTreeSet::new(),
+        actions: break_glass.map(|(_, actions)| actions).unwrap_or_default(),
         detail,
         decision,
         op_id: Some(op_id.to_owned()),
         signoff,
         detection_key: None,
-        // 事件時刻取 hook 記錄的動作時刻（秒，且不晚於現在）。
+        // 事件時刻不得晚於現在（hook 動作時刻或已驗證的 --occurred）。
         occurred_unix: occurred.min(now),
         recorded_unix: now,
         recorded_seq: Seq(0),
     };
     let written = record_intervention(receipt, &record, None).map_err(classify_write_error)?;
+    if kind == InterventionKind::BreakGlass {
+        return Ok(format_break_glass_recorded(&written));
+    }
     Ok(format!(
         "已歸類營運動作 {op_id} 為 {}（{}）；介入 {}",
         kind_name(kind),
         if counted { "計入" } else { "不計入" },
         written.id
     ))
+}
+
+/// `--as break_glass` 的必要輸入：`--occurred`（§6.5 第 1 點窗口）與至少一個 `--action`；缺漏為 `REFUSED`。
+fn break_glass_input(
+    args: &UnclassifiedArgs,
+    now: u64,
+) -> Result<(u64, BTreeSet<InterventionActionKind>), CliError> {
+    let Some(occurred) = args.occurred else {
+        eprintln!("break_glass 必須列出實際發生的時刻（--occurred）");
+        return Err(CliError::Rejected("break_glass 必須指定 --occurred"));
+    };
+    validate_occurred(occurred, now)?;
+    let actions = parse_actions(&args.actions)?;
+    if actions.is_empty() {
+        eprintln!("break_glass 必須列出實際動作（--action）");
+        return Err(CliError::Rejected("break_glass 必須列出實際動作"));
+    }
+    Ok((occurred, actions))
 }
 
 /// Owner 事後歸屬必須以 op 的事件時刻驗證：提交已完成、尚未結案，且屬於凍結 cohort 或當時開放的 lane。
@@ -664,6 +717,24 @@ fn follow_up_write_error(error: StoreError) -> CliError {
     }
 }
 
+/// break_glass 登記後的摘要與 follow-up issue 指引（`record` 與 `unclassified --as break_glass` 共用）。
+fn format_break_glass_recorded(written: &InterventionRecord) -> String {
+    let marker = follow_up_issue_marker(&written.id);
+    let actions = written
+        .actions
+        .iter()
+        .filter_map(|action| serde_json::to_value(action).ok())
+        .filter_map(|value| value.as_str().map(str::to_owned))
+        .collect::<Vec<_>>()
+        .join(",");
+    let claim = written.claim.as_ref().map_or("無", |claim| claim.as_ref());
+    format!(
+        "已記錄介入 {id}（break_glass）；事件摘要：claim={claim}、occurred_unix={occurred}、actions={actions}。\n請在凍結 source_repo 開 bug issue，issue 內容原樣包含這行標記：{marker}，再執行 `thala intervene follow-up --intervention {id} --issue <N>`。",
+        id = written.id,
+        occurred = written.occurred_unix,
+    )
+}
+
 /// `thala intervene record`：`ManualRecovery` 唯一 production 寫入點（§6.2、I-IN2）。
 fn handle_record(
     args: &RecordArgs,
@@ -751,20 +822,7 @@ fn handle_record(
     };
 
     if is_break_glass {
-        let marker = follow_up_issue_marker(&written.id);
-        let actions = written
-            .actions
-            .iter()
-            .filter_map(|action| serde_json::to_value(action).ok())
-            .filter_map(|value| value.as_str().map(str::to_owned))
-            .collect::<Vec<_>>()
-            .join(",");
-        let claim = written.claim.as_ref().map_or("無", |claim| claim.as_ref());
-        Ok(format!(
-            "已記錄介入 {id}（break_glass）；事件摘要：claim={claim}、occurred_unix={occurred}、actions={actions}。\n請在凍結 source_repo 開 bug issue，issue 內容原樣包含這行標記：{marker}，再執行 `thala intervene follow-up --intervention {id} --issue <N>`。",
-            id = written.id,
-            occurred = written.occurred_unix,
-        ))
+        Ok(format_break_glass_recorded(&written))
     } else {
         Ok(format!("已記錄介入 {}（{}）", written.id, args.kind))
     }

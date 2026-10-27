@@ -3657,12 +3657,13 @@ fn m5_int9_malfunction_decision_must_belong_to_action_claim() {
 
 #[test]
 fn m5_int9_gray_zone_table_classification() {
-    /// 人工歸類的路徑：Classify＝CLI 寫入預期種類；RecordOnly＝只能經 `intervene record`（REFUSED）；
+    /// 人工歸類的路徑：Classify＝CLI 寫入預期種類；BreakGlass＝只接受 `--as break_glass` 且須帶
+    /// `--occurred`／`--action`，綁定該動作自己的 op_id；
     /// DefaultCounted＝映射不唯一、預設計入：未指定 --as 或不計入種類無簽註皆 REFUSED。
     #[derive(Clone, Copy)]
     enum GrayOutcome {
         Classify,
-        RecordOnly,
+        BreakGlass,
         DefaultCounted,
     }
     struct GrayRow {
@@ -3737,7 +3738,7 @@ fn m5_int9_gray_zone_table_classification() {
             flags: &[],
             claim: "claim-int9",
             expected: InterventionKind::BreakGlass,
-            outcome: GrayOutcome::RecordOnly,
+            outcome: GrayOutcome::BreakGlass,
         },
         GrayRow {
             scenario: "release install 做 RC hotfix",
@@ -3883,28 +3884,150 @@ fn m5_int9_gray_zone_table_classification() {
                     );
                 }
             }
-            GrayOutcome::RecordOnly => {
+            GrayOutcome::BreakGlass => {
                 assert!(
                     candidates.contains(&InterventionKind::BreakGlass),
                     "{}：未列命令的候選應含 break_glass",
                     row.scenario
                 );
-                for as_kind in [Some("break_glass"), None] {
-                    let output = common::cli::run(
-                        &runtime,
-                        &config,
-                        &classify_args(row.op_id, as_kind, None),
-                    )
-                    .expect("run thala intervene unclassified");
+                // 缺 --as（候選不唯一）、缺 --occurred、缺 --action、時刻越界、未知動作皆 REFUSED。
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .expect("clock after epoch")
+                    .as_secs();
+                let valid_occurred = (now - 3_600).to_string();
+                let future_occurred = (now + 3_600).to_string();
+                let stale_occurred = (now - 8 * 24 * 3_600).to_string();
+                let refused: [(&str, Vec<&str>); 6] = [
+                    (
+                        "缺 --as",
+                        vec![
+                            "--occurred",
+                            &valid_occurred,
+                            "--action",
+                            "direct_workspace",
+                        ],
+                    ),
+                    (
+                        "缺 --occurred",
+                        vec!["--as", "break_glass", "--action", "direct_workspace"],
+                    ),
+                    (
+                        "缺 --action",
+                        vec!["--as", "break_glass", "--occurred", &valid_occurred],
+                    ),
+                    (
+                        "occurred 晚於現在",
+                        vec![
+                            "--as",
+                            "break_glass",
+                            "--occurred",
+                            &future_occurred,
+                            "--action",
+                            "direct_workspace",
+                        ],
+                    ),
+                    (
+                        "occurred 早於七天前",
+                        vec![
+                            "--as",
+                            "break_glass",
+                            "--occurred",
+                            &stale_occurred,
+                            "--action",
+                            "direct_workspace",
+                        ],
+                    ),
+                    (
+                        "未知動作",
+                        vec![
+                            "--as",
+                            "break_glass",
+                            "--occurred",
+                            &valid_occurred,
+                            "--action",
+                            "teleport",
+                        ],
+                    ),
+                ];
+                for (label, extra) in refused {
+                    let mut args = classify_args(row.op_id, None, None);
+                    args.extend(extra);
+                    let output = common::cli::run(&runtime, &config, &args)
+                        .expect("run thala intervene unclassified");
                     assert_eq!(
                         output.status.code(),
                         Some(3),
-                        "{}：break_glass 不能經 unclassified 歸類：{}",
+                        "{}：{label} 須 REFUSED：{}",
                         row.scenario,
                         stderr_text(&output)
                     );
+                    assert_eq!(
+                        count_for_op(&state, row.op_id),
+                        0,
+                        "{}：{label}",
+                        row.scenario
+                    );
                 }
+                // --occurred／--action 搭配其他種類是用法錯誤。
+                let mut stray = classify_args(row.op_id, Some("manual_retry"), None);
+                stray.extend(["--occurred", &valid_occurred]);
+                let output = common::cli::run(&runtime, &config, &stray)
+                    .expect("run thala intervene unclassified");
+                assert_eq!(output.status.code(), Some(2), "{}", stderr_text(&output));
                 assert_eq!(count_for_op(&state, row.op_id), 0, "{}", row.scenario);
+
+                // 合法：綁定該動作自己的 op_id，不是 record 命令的 op_id。
+                let mut args = classify_args(row.op_id, Some("break_glass"), None);
+                args.extend([
+                    "--occurred",
+                    &valid_occurred,
+                    "--action",
+                    "direct_workspace",
+                    "--action",
+                    "manual_git",
+                ]);
+                let output = common::cli::run(&runtime, &config, &args)
+                    .expect("run thala intervene unclassified");
+                assert_eq!(
+                    output.status.code(),
+                    Some(0),
+                    "{}：break_glass 須可綁定 op_id：{}",
+                    row.scenario,
+                    stderr_text(&output)
+                );
+                assert!(
+                    stdout_text(&output).contains("--intervention"),
+                    "須提示 follow-up"
+                );
+                let stored = classified_row(&state, row.op_id)
+                    .unwrap_or_else(|| panic!("{}：未寫入分類列", row.scenario));
+                assert_eq!(stored.0, "break_glass", "{}", row.scenario);
+                assert_eq!(
+                    stored.1, "classified_from_operator_action",
+                    "{}",
+                    row.scenario
+                );
+                assert_eq!(count_for_op(&state, row.op_id), 1, "{}", row.scenario);
+                let (claim, actions, occurred): (Option<String>, String, i64) = state
+                    .query_row(
+                        "SELECT claim_id, actions_json, occurred_unix FROM interventions WHERE op_id = ?1",
+                        params![row.op_id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .expect("query break_glass row");
+                assert_eq!(claim.as_deref(), Some(row.claim), "{}", row.scenario);
+                assert_eq!(
+                    actions, r#"["direct_workspace","manual_git"]"#,
+                    "{}",
+                    row.scenario
+                );
+                assert_eq!(occurred.to_string(), valid_occurred, "{}", row.scenario);
+                // 已綁定即不得再歸類（避免重複計數）。
+                let again = common::cli::run(&runtime, &config, &args)
+                    .expect("run thala intervene unclassified");
+                assert_eq!(again.status.code(), Some(3), "{}", stderr_text(&again));
+                assert_eq!(count_for_op(&state, row.op_id), 1, "{}", row.scenario);
             }
             GrayOutcome::DefaultCounted => {
                 assert!(
@@ -3962,18 +4085,14 @@ fn m5_int9_gray_zone_table_classification() {
         );
     }
 
-    // 收尾：未分類清單恰為 RecordOnly 與 DefaultCounted 列；CLI 列出的內容與之一致。
+    // 收尾：break_glass 列已綁定 op_id 而不再未分類；未分類清單恰為 DefaultCounted 列，CLI 列出的內容與之一致。
     let classified = classified_op_ids(&state);
     let decision_kinds = BTreeMap::from([("op-int9-final".to_owned(), final_approval)]);
     let (verdict, not_counted) = audit_ops_file(&ops_path, &classified, &decision_kinds, &map);
     assert_eq!(
         verdict,
         OperatorAuditVerdict::Unclassified {
-            op_ids: vec![
-                "op-int9-breakglass".to_owned(),
-                "op-int9-childq".to_owned(),
-                "op-int9-childrej".to_owned(),
-            ],
+            op_ids: vec!["op-int9-childq".to_owned(), "op-int9-childrej".to_owned(),],
         }
     );
     assert_eq!(
@@ -3989,10 +4108,91 @@ fn m5_int9_gray_zone_table_classification() {
         .expect("run thala intervene unclassified");
     assert_eq!(listing.status.code(), Some(0), "{}", stderr_text(&listing));
     let listing_text = stdout_text(&listing);
-    for op_id in ["op-int9-breakglass", "op-int9-childq", "op-int9-childrej"] {
+    for op_id in ["op-int9-childq", "op-int9-childrej"] {
         assert!(listing_text.contains(op_id), "{listing_text}");
     }
+    assert!(
+        !listing_text.contains("op-int9-breakglass"),
+        "{listing_text}"
+    );
     assert!(!listing_text.contains("op-int9-spec"), "{listing_text}");
+}
+
+#[test]
+fn m5_int9_unclassified_break_glass_claimless_and_candidate_bound() {
+    let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
+    let dir = tempfile::tempdir().expect("temp dir");
+    let ops_path = dir.path().join("ops.jsonl");
+    let config = config_with_ops_log(&runtime, Some(&ops_path));
+    common::initialize_test_store(&config).unwrap();
+    install_frozen_command_map(&config);
+    let chain = chain_of(&[
+        op_row("op-int9-bg-claimless", "exec-root fs-edit", &[], None),
+        // 映射為 {ManualRetry, Takeover} 的命令：候選不含 break_glass。
+        op_row("op-int9-bg-mapped", "exec cancel", &[], None),
+    ]);
+    write_ops_log(&ops_path, &chain);
+    let state = thala_store::connection::open_path(common::cli::state_db(&config))
+        .expect("open isolated state read-write");
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_secs();
+    let occurred = (now - 600).to_string();
+    let bg_args = |op: &'static str| {
+        let mut args = classify_args(op, Some("break_glass"), None);
+        args.extend(["--occurred", "PLACEHOLDER", "--action", "direct_db"]);
+        let slot = args
+            .iter()
+            .position(|value| *value == "PLACEHOLDER")
+            .unwrap();
+        (args, slot)
+    };
+
+    // 候選外：映射命令不含 break_glass → REFUSED，沒有任何列。
+    let (mut args, slot) = bg_args("op-int9-bg-mapped");
+    args[slot] = &occurred;
+    let output = common::cli::run(&runtime, &config, &args).expect("run classification");
+    assert_eq!(output.status.code(), Some(3), "{}", stderr_text(&output));
+    assert_eq!(count_for_op(&state, "op-int9-bg-mapped"), 0);
+
+    // 無 claim 的動作：break_glass 允許 claim=None，綁定自己的 op_id。
+    let (mut args, slot) = bg_args("op-int9-bg-claimless");
+    args[slot] = &occurred;
+    let output = common::cli::run(&runtime, &config, &args).expect("run classification");
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_text(&output));
+    let (claim, kind): (Option<String>, String) = state
+        .query_row(
+            "SELECT claim_id, kind FROM interventions WHERE op_id = 'op-int9-bg-claimless'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("query claimless break_glass");
+    assert_eq!((claim, kind.as_str()), (None, "break_glass"));
+
+    // 非 break_glass 的無 claim 動作仍須 --claim（不因本變更放寬）。
+    let output = common::cli::run(
+        &runtime,
+        &config,
+        &classify_args("op-int9-bg-mapped", Some("manual_retry"), None),
+    )
+    .expect("run classification");
+    assert_eq!(output.status.code(), Some(3), "{}", stderr_text(&output));
+    assert_eq!(count_for_op(&state, "op-int9-bg-mapped"), 0);
+
+    // 只剩映射命令那筆仍未分類；break_glass 那筆已解除。
+    let (verdict, _) = audit_ops_file(
+        &ops_path,
+        &classified_op_ids(&state),
+        &BTreeMap::new(),
+        &frozen_command_map(),
+    );
+    assert_eq!(
+        verdict,
+        OperatorAuditVerdict::Unclassified {
+            op_ids: vec!["op-int9-bg-mapped".to_owned()],
+        }
+    );
 }
 
 // ---- WP5-9：F-OPS1 ops 鏈簽收（`thala ops receipt`）與簽收比對（§6.4 第 6 點、§4.14）----

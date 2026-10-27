@@ -45,7 +45,9 @@ fn derive_throttle_state(
             continue;
         }
         consecutive = consecutive.saturating_add(1);
-        if consecutive.checked_rem(envelope.max_consecutive_429) == Some(0) {
+        // 與 domain `throttle_condition` 同為 `>=`：達門檻後每次 429 都續開冷卻；
+        // max_consecutive_429＝0 視為永遠冷卻（不得 fail-open）。
+        if consecutive >= envelope.max_consecutive_429 {
             let until = time.saturating_add(envelope.cooldown_secs);
             cooling =
                 cooling.saturating_add(until.min(now).saturating_sub(time.max(cooling_until)));
@@ -1569,6 +1571,37 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn m5_thr3_daemon_cooling_persists_past_multiples_of_threshold() {
+        let envelope = throttle_envelope();
+        let events = |count: u64, start: u64| -> Vec<ProviderThrottleRecord> {
+            (0..count)
+                .map(|n| ProviderThrottleRecord {
+                    id: format!("thr-{start}-{n}"),
+                    provider: ProviderKind::GoogleVertex,
+                    observed_unix: start + n,
+                    retry_after_secs: None,
+                    job: None,
+                })
+                .collect()
+        };
+        // 第 6 次冷卻結束後 429 持續：第 7 次起仍須冷卻，不得等到 12 才再進冷卻。
+        let mut persisted = events(6, 10);
+        persisted.extend(events(1, 400));
+        let (consecutive, _, until) = derive_throttle_state(&persisted, &[], 400, &envelope);
+        assert_eq!(consecutive, 7);
+        assert_eq!(until, 700, "第 7 次 429 必須重新開啟冷卻");
+        assert_eq!(
+            throttle_condition(consecutive, 0, &envelope),
+            ThrottleCondition::Cooling
+        );
+        // max_consecutive_429＝0：與 domain 一致，任何 429 都是冷卻（不得 fail-open）。
+        let mut zero = envelope.clone();
+        zero.max_consecutive_429 = 0;
+        let (_, _, until) = derive_throttle_state(&events(1, 10), &[], 10, &zero);
+        assert_eq!(until, 310);
+    }
+
+    #[test]
     fn m5_thr4_elapsed_cooldown_union_excludes_overlap_future_and_gaps() {
         let envelope = throttle_envelope();
         let mut events: Vec<_> = (1..=12)
@@ -1597,10 +1630,11 @@ pub(super) mod tests {
         for event in &mut events[6..] {
             event.observed_unix += 1_000;
         }
-        // [6, 306) and [1012, 1312): the idle gap must never be counted.
+        // [6, 306) and [1007, 1312) (the 7th 429 onward keeps cooling): the idle gap
+        // must never be counted.
         assert_eq!(
             derive_throttle_state(&events, &[], 1_312, &envelope),
-            (12, 600, 1_312)
+            (12, 605, 1_312)
         );
     }
 

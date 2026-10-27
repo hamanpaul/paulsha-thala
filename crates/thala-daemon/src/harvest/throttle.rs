@@ -179,48 +179,87 @@ pub(crate) fn classified_provider(
     }
 }
 
+/// §10.2 第 5 點：只審不建的組合。其餘凍結包絡內的 harness＋model 都是 builder 候選。
+fn reviewer_only(
+    kind: HarnessKind,
+    model: &str,
+    route: thala_domain::measurement::RouteVersionKind,
+) -> bool {
+    use thala_domain::measurement::RouteVersionKind::{Full, NoCopilot};
+    match (kind, route) {
+        (HarnessKind::Claude, _) => model == "claude-sonnet-5-5",
+        (HarnessKind::Pi, NoCopilot) => model == "gemini-4-argon",
+        (HarnessKind::Copilot, NoCopilot) => true,
+        (HarnessKind::Pi | HarnessKind::Copilot, Full) => false,
+        // codex／agy 不在 M5 試跑路由內。
+        (HarnessKind::Codex | HarnessKind::Agy, _) => true,
+    }
+}
+
+fn harness_name(kind: HarnessKind) -> &'static str {
+    match kind {
+        HarnessKind::Codex => "codex",
+        HarnessKind::Claude => "claude",
+        HarnessKind::Agy => "agy",
+        HarnessKind::Pi => "pi",
+        HarnessKind::Copilot => "copilot",
+    }
+}
+
+/// 沒寫 model 的包絡列代表該 harness 的預設 builder。
+fn default_builder_model(
+    kind: HarnessKind,
+    route: thala_domain::measurement::RouteVersionKind,
+) -> Option<&'static str> {
+    use thala_domain::measurement::RouteVersionKind::{Full, NoCopilot};
+    match (kind, route) {
+        (HarnessKind::Claude, _) | (HarnessKind::Pi, NoCopilot) => Some("claude-haiku-5-5"),
+        (HarnessKind::Pi, Full) => Some("gemini-4-argon"),
+        (HarnessKind::Copilot, Full) => Some("mai-code-1.1-flash"),
+        _ => None,
+    }
+}
+
+/// builder 名單由凍結包絡（試跑實際參與的 harness＋model）推導，不再比對寫死的 model 字串。
 fn builder_providers(
     config: &DaemonConfig,
     freeze: &thala_domain::measurement::MeasurementFreezeRecord,
 ) -> BTreeSet<ProviderKind> {
-    // §4.10 r7 / m5-owner-63: Sonnet is reviewer-only; codex is outside M5.
-    // §10.2 NoCopilot also makes argon reviewer-only. Only include combinations
-    // participating in the frozen trial envelope, not every configured profile.
-    let roster: &[_] = match freeze.route_version {
-        thala_domain::measurement::RouteVersionKind::Full => &[
-            (HarnessKind::Claude, "claude", "claude-haiku-5-5"),
-            (HarnessKind::Pi, "pi", "gemini-4-argon"),
-            (HarnessKind::Copilot, "copilot", "mai-code-1.1-flash"),
-        ],
-        thala_domain::measurement::RouteVersionKind::NoCopilot => &[
-            (HarnessKind::Claude, "claude", "claude-haiku-5-5"),
-            (HarnessKind::Pi, "pi", "claude-haiku-5-5"),
-        ],
-    };
-    roster
+    let route = freeze.route_version;
+    freeze
+        .envelope
+        .per_harness
         .iter()
-        .copied()
-        .filter_map(|(kind, harness, model)| {
-            freeze
-                .envelope
-                .per_harness
-                .iter()
-                .any(|entry| {
-                    entry.harness == kind
-                        && entry.model.as_deref().map_or(true, |name| name == model)
-                })
-                .then(|| {
-                    classified_provider(
-                        &AgentModel {
-                            harness: harness.into(),
-                            model: model.into(),
-                        },
-                        config,
-                    )
-                })
-                .flatten()
+        .filter_map(|entry| {
+            let model = match entry.model.as_deref() {
+                Some(model) => model,
+                None => default_builder_model(entry.harness, route)?,
+            };
+            if reviewer_only(entry.harness, model, route) {
+                return None;
+            }
+            classified_provider(
+                &AgentModel {
+                    harness: harness_name(entry.harness).into(),
+                    model: model.into(),
+                },
+                config,
+            )
         })
         .collect()
+}
+
+/// 凍結包絡推不出任何可分類的 builder provider 時，暫停規則無從判定（不得靜默放行）。
+fn builder_roster_gap(
+    config: &DaemonConfig,
+    freeze: &thala_domain::measurement::MeasurementFreezeRecord,
+) -> Option<String> {
+    builder_providers(config, freeze).is_empty().then(|| {
+        format!(
+            "凍結 {} 的包絡找不到可分類 provider 的 builder 候選；provider 限流暫停規則無法判定，請檢查 per_harness 與 api profile",
+            freeze.freeze_digest
+        )
+    })
 }
 
 pub(crate) fn suspend_after_throttle(
@@ -248,6 +287,13 @@ pub(crate) fn suspend_after_throttle(
     let successes = provider_successes(connection, config, installed, now)?;
     let providers = builder_providers(config, &freeze);
     if providers.is_empty() {
+        // 診斷只印一次，避免每個 tick 洗版；規則仍無法判定，不暫停。
+        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if let Some(gap) = builder_roster_gap(config, &freeze) {
+            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                eprintln!("警告：{gap}");
+            }
+        }
         return Ok(());
     }
     let mut threshold = None;
@@ -1860,6 +1906,46 @@ pub(super) mod tests {
             "healthy non-builder providers cannot prevent suspension"
         );
         assert_eq!(spans[0].1, SuspensionCauseKind::ProviderThrottle);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn m5_thr4_builder_roster_derives_from_frozen_envelope_and_reports_gap() {
+        use thala_domain::trial::{EnvelopeLimitKind, HarnessEnvelopeRecord};
+        let temp = tempfile::tempdir().unwrap();
+        let (_connection, config, _launch) = throttle_fixture(temp.path());
+        let entry = |harness, model: Option<&str>| HarnessEnvelopeRecord {
+            harness,
+            model: model.map(Into::into),
+            profile: None,
+            limit: EnvelopeLimitKind::KiloTokens(10_000),
+        };
+        let mut freeze = throttle_freeze();
+        freeze.envelope.per_harness = vec![
+            // 非寫死名單的 model 名仍算 builder；reviewer-only 的 sonnet 不算。
+            entry(HarnessKind::Claude, Some("claude-haiku-9-9")),
+            entry(HarnessKind::Claude, Some("claude-sonnet-5-5")),
+        ];
+        assert_eq!(
+            builder_providers(&config, &freeze),
+            BTreeSet::from([ProviderKind::Anthropic])
+        );
+        assert!(builder_roster_gap(&config, &freeze).is_none());
+        // 只剩 reviewer-only／不在路由內的列：集合為空必須有診斷，不得無聲。
+        freeze.envelope.per_harness = vec![
+            entry(HarnessKind::Claude, Some("claude-sonnet-5-5")),
+            entry(HarnessKind::Codex, Some("gpt-6-luna")),
+        ];
+        assert!(builder_providers(&config, &freeze).is_empty());
+        assert!(builder_roster_gap(&config, &freeze)
+            .unwrap()
+            .contains("builder 候選"));
+        // model 省略＝該 harness 的預設 builder。
+        freeze.envelope.per_harness = vec![entry(HarnessKind::Claude, None)];
+        assert_eq!(
+            builder_providers(&config, &freeze),
+            BTreeSet::from([ProviderKind::Anthropic])
+        );
     }
 
     #[test]

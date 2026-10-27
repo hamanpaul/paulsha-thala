@@ -1080,6 +1080,175 @@ fn m5_iso5_before_agent_leak_never_spawns_wrapper() {
     );
 }
 
+/// 第四次審查 #1c：容器 `UidSeparated` 下 Core 以非 root 執行，讀不到 0700 job HOME 與 0600 worktree 檔。
+/// 探針由 root daemon 在程序樹結束點（`uid_lease::tick`）以租約 UID 執行並寫 `AgentExited` 列；
+/// Core 只讀 store 判定，故 harvest 必須判 Clean，job 不得被判 `Failed(Sandbox)`。
+/// 需要 root、CI Core persona UID 23003 與容器內固定路徑的正式探針，由 WP18 的 root 步驟執行。
+#[test]
+#[ignore = "WP18：需 root、Core persona UID 23003 與 /opt/thala/bin/thala-isolation-probe"]
+fn m5_iso5_nonroot_core_reads_agent_exited_row_written_by_root_daemon() {
+    use thala_daemon::platform::unix::{is_root, set_owner};
+    use thala_domain::intervention::JobCheckpointKind;
+    use thala_domain::job::JobOutcome;
+    use thala_domain::projection::DoctorKind;
+    use thala_domain::trial::IsolationProbeRecord;
+
+    assert!(is_root(), "必須由 CI root 步驟執行（需 chown 與 setuid）");
+    assert!(
+        Path::new("/opt/thala/bin/thala-isolation-probe").is_file(),
+        "正式探針路徑不存在：此 fixture 只能在容器內執行"
+    );
+    let (core_uid, core_gid) = (common::TEST_CORE_UID, common::TEST_CORE_GID);
+    let lease_uid = common::TEST_JOB_UID;
+
+    let mut fixture =
+        common::harvest::CoreHarvestFixture::reviewer_for_core_confirm4("iso-root-core");
+    fixture.config.deployment = thala_daemon::config::DeploymentKind::Container;
+    let job = fixture.job.r#ref.clone();
+    fixture
+    .connection
+    .execute(
+        "INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq, processes_cleared_seq, released_seq)
+         VALUES (?1, 'reviewer', ?2, ?2, ?3, ?4, 1, NULL, NULL)",
+        rusqlite::params![
+            format!("{}:{}", job.job, job.attempt),
+            lease_uid,
+            job.job.as_ref(),
+            job.attempt
+        ],
+    )
+    .expect("lease");
+
+    // job HOME 0700 屬租約 UID；agent 在其中建 0600 檔與 0700 子目錄。
+    let root = fixture.runtime.root.path().to_path_buf();
+    let home = root.join("job-home");
+    let skills = root.join("skills");
+    fs::create_dir_all(&home).unwrap();
+    fs::write(home.join(".gitconfig"), b"[user]\n").unwrap();
+    for path in [&home, &home.join(".gitconfig")] {
+        set_owner(path, lease_uid, lease_uid).unwrap();
+    }
+    chmod(&home, 0o700);
+    chmod(&home.join(".gitconfig"), 0o600);
+    // 租約 UID 必須能穿越暫存根，否則探針在 root 視角之外讀不到自己的 HOME。
+    chmod(&root, 0o755);
+    fs::write(
+        Path::new(&fixture.config.paths.runtime_root)
+            .join(format!("job-{}@{}", job.job, job.attempt))
+            .join("isolation-probe-input.json"),
+        br#"{"peers":[],"self_dirs":[]}"#,
+    )
+    .unwrap();
+
+    // BeforeAgent：與 launch 前置相同，以租約 UID 執行探針後寫列。
+    let self_dirs = json!([
+        {"path": home, "expected_names": [".gitconfig"]},
+        {"path": skills, "expected_names": []},
+    ]);
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_thala-isolation-probe"));
+    cmd.env_clear()
+        .env("HOME", &home)
+        .current_dir(&home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+    thala_daemon::platform::unix::apply_container_job_credentials(&mut cmd, lease_uid, lease_uid);
+    let mut child = cmd.spawn().expect("spawn probe");
+    writeln!(
+        child.stdin.take().unwrap(),
+        "{}",
+        json!({"peers": [], "self_dirs": self_dirs})
+    )
+    .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let before: Value = serde_json::from_slice(&output.stdout).unwrap();
+    thala_store::write::record_isolation_probe(
+        &fixture.connection,
+        &IsolationProbeRecord {
+            job: job.clone(),
+            checkpoint: JobCheckpointKind::BeforeAgent,
+            uid: lease_uid,
+            attempts: before["attempts"].as_u64().unwrap() as u32,
+            denied: before["denied"].as_u64().unwrap() as u32,
+            leaked: Vec::new(),
+            residue_found: before["residue_found"].as_u64().unwrap() as u32,
+        },
+    )
+    .unwrap();
+    assert_eq!(before["residue_found"], 0, "{before}");
+
+    // agent 期間：租約 UID 建 0600 檔與 0700 子目錄。
+    let agent_file = home.join("agent-output.txt");
+    let agent_dir = home.join("agent-cache");
+    fs::write(&agent_file, b"agent output").unwrap();
+    fs::create_dir(&agent_dir).unwrap();
+    for path in [&agent_file, &agent_dir] {
+        set_owner(path, lease_uid, lease_uid).unwrap();
+    }
+    chmod(&agent_file, 0o600);
+    chmod(&agent_dir, 0o700);
+
+    // 程序樹結束後由 root daemon 的正式路徑寫 AgentExited，再清除 processes_cleared。
+    common::wp10_harvest::confirm_synthetic_exit(&fixture);
+    thala_daemon::uid_lease::tick(&fixture.connection, &fixture.config).unwrap();
+    let probes = thala_store::facts::load_isolation_probes(&fixture.connection).unwrap();
+    let exited: Vec<_> = probes
+        .iter()
+        .filter(|probe| probe.job == job && probe.checkpoint == JobCheckpointKind::AgentExited)
+        .collect();
+    assert_eq!(
+        exited.len(),
+        1,
+        "root daemon 必須寫一列 AgentExited：{probes:?}"
+    );
+    assert_eq!(exited[0].uid, lease_uid);
+    assert!(exited[0].leaked.is_empty(), "{:?}", exited[0]);
+    assert_eq!(exited[0].residue_found, 0, "agent 自己的輸出不得算殘留");
+
+    // 把其餘 fixture 樹交給 Core UID；job HOME 維持租約 UID 的 0700。
+    fn chown_except(path: &Path, skip: &Path, uid: u32, gid: u32) {
+        if path == skip {
+            return;
+        }
+        let meta = fs::symlink_metadata(path).unwrap();
+        if meta.file_type().is_symlink() {
+            return;
+        }
+        set_owner(path, uid, gid).unwrap();
+        if meta.is_dir() {
+            for entry in fs::read_dir(path).unwrap() {
+                chown_except(&entry.unwrap().path(), skip, uid, gid);
+            }
+        }
+    }
+    chown_except(&root, &home, core_uid, core_gid);
+    for path in [&home, &agent_file, &agent_dir] {
+        assert!(
+            !common::access_as_uid(path, "-r", core_uid, core_gid),
+            "前提：非 root Core 不得讀取 {path:?}"
+        );
+    }
+
+    let stderr = fixture.collect_with_real_core_as(Some((core_uid, core_gid)));
+
+    let result = fixture.result();
+    assert!(
+        matches!(result.outcome, JobOutcome::Completed { .. }),
+        "非 root Core 讀 daemon 寫的列後必須判 Clean，不得 Failed(Sandbox)：{:?}\n{stderr}",
+        result.outcome
+    );
+    assert!(fixture.evidence().is_some_and(|e| e.accepted), "{stderr}");
+    let doctor_path = Path::new(&fixture.config.paths.state_dir).join("daemon-doctor.json");
+    let doctors: Vec<thala_domain::projection::DoctorEntry> = fs::read(&doctor_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    assert!(
+        !doctors.iter().any(|d| d.kind == DoctorKind::IsolationLeak),
+        "{doctors:?}"
+    );
+}
+
 fn names(dir: &Path) -> Vec<String> {
     let mut v: Vec<String> = fs::read_dir(dir)
         .unwrap()

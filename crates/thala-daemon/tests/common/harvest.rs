@@ -572,6 +572,12 @@ impl CoreHarvestFixture {
     }
 
     pub fn collect_with_real_core_capturing_stderr(&self) -> String {
+        self.collect_with_real_core_as(None)
+    }
+
+    /// Like [`Self::collect_with_real_core_capturing_stderr`], but Core runs as `run_as` (uid, gid)
+    /// with supplementary groups cleared. Used by root-only fixtures that need a non-root Core.
+    pub fn collect_with_real_core_as(&self, run_as: Option<(u32, u32)>) -> String {
         super::initialize_test_store(&self.config)
             .expect("initialize isolated test store before starting Core");
         let config_path = self
@@ -606,6 +612,12 @@ impl CoreHarvestFixture {
             .stderr(Stdio::from(stderr_file));
         // Core runs `git --version` at startup; see `core_loop::spawn_core` for the Windows PATH rule.
         super::add_git_to_command_path(&mut command);
+        #[cfg(unix)]
+        if let Some((uid, gid)) = run_as {
+            thala_daemon::platform::unix::apply_container_job_credentials(&mut command, uid, gid);
+        }
+        #[cfg(not(unix))]
+        let _ = run_as;
         let mut child = command
             .spawn()
             .expect("spawn real Core with captured diagnostics");

@@ -12,7 +12,6 @@ use thala_domain::forge::{
     ForgeObjectKey, ForgeRefreshIntent, ForgeRefreshReason, ForgeResponseKind,
 };
 use thala_domain::ids::Seq;
-use thala_domain::snapshot::SnapshotBody;
 
 const FORBIDDEN_LITERALS: &[&str] = &[
     "POST",
@@ -280,47 +279,89 @@ impl ForgePort for RecordingForgePort<'_> {
     }
 }
 
+#[cfg(all(unix, feature = "test-support"))]
 #[test]
 fn s8_fake_gh_etag_reuse_304_budget_accounting() {
     // Catch a lost conditional header, a replacement snapshot on 304, an unconditional retry,
-    // or a request charged after fetch / refunded after 304 (D-30, M5 SP4).
+    // or a request charged after fetch / refunded after 304 (D-30, M5 SP4). This drives the real
+    // `GhCli` through `thala-fake-gh`: the first response is 200 + ETag, the second is 304.
+    use std::os::unix::fs::{symlink, MetadataExt};
+
+    let root = tempfile::tempdir().expect("isolated forge fixture root");
+    let bin = root.path().join("gh-bin");
+    fs::create_dir(&bin).unwrap();
+    symlink(env!("CARGO_BIN_EXE_thala-fake-gh"), bin.join("gh")).unwrap();
+    let scenario = root.path().join("scenario.json");
+    let log = root.path().join("calls.jsonl");
+    fs::write(
+        &scenario,
+        serde_json::to_vec(&serde_json::json!({"responses": [
+            {"status": 200, "etag": "W/\"e1\"", "body": {"resources": {}}},
+            {"status": 304},
+        ]}))
+        .unwrap(),
+    )
+    .unwrap();
+    let credentials = root.path().join("credentials");
+    fs::create_dir_all(credentials.join("forge")).unwrap();
+    fs::write(credentials.join("forge/token"), "fixture-token").unwrap();
+    let owner = fs::metadata(&credentials).unwrap();
+    let state = root.path().join("state");
+    let config: thala_daemon::config::DaemonConfig = serde_json::from_value(serde_json::json!({
+        "paths": {
+            "state_dir": state,
+            "state_db": state.join("state.db"),
+            "runtime_root": root.path().join("runtime"),
+            "worktree_root": root.path().join("worktrees"),
+            "isolation_root": root.path().join("isolation"),
+            "job_home_root": root.path().join("homes"),
+            "skill_mount_root": root.path().join("skill-mounts"),
+            "skills_root": root.path().join("skills"),
+            "skill_cache_root": root.path().join("skill-cache"),
+            "credential_source_home": root.path().join("credential-home"),
+            "monitor_endpoint": state.join("monitor.sock"),
+            "credential_source_dir": credentials,
+        },
+        "repo_dir": root.path().join("repo"),
+        "harness_tables": [],
+        "harness_executables": {},
+        "persona_uids": {},
+        "core_uid": null,
+        "forge_uid": [owner.uid(), owner.gid()],
+        "same_uid_execution_enabled": true,
+        "discovery_concurrency": 1,
+        "launch_quota_max_age_secs": 1,
+        "job_timeout_secs": {},
+        "gate_timeout_secs": 1,
+        "straggler_grace_secs": 1,
+        "kill_grace_secs": 1,
+        "retention_secs": 1,
+        "tick_interval_ms": 1,
+        "worktree_capacity": 1,
+        "job_git_identity": ["test", "test@example.invalid"],
+        "powershell_bin": "pwsh",
+        "inherited_env": {
+            "PATH": bin,
+            "THALA_FAKE_GH_SCENARIO": scenario,
+            "THALA_FAKE_GH_LOG": log,
+        },
+        "toolchain_executables": {},
+        "forge": {
+            "repo_slug": "example/thala",
+            "token_file": "forge/token",
+            "hourly_request_limit": 5,
+            "periodic_secs": 0,
+        },
+    }))
+    .expect("fake gh daemon config");
+
     let connection = thala_store::connection::open_in_memory().expect("open isolated forge store");
-    let access = ForgeAccessRecord {
-        repo_slug: "example/thala".into(),
-        token_file: "forge/token".into(),
-        hourly_request_limit: 5,
-        periodic_secs: 3_600,
-    };
     let key = ForgeObjectKey("provider:github".into());
     let intent = ForgeRefreshIntent {
         key: key.clone(),
         reason: ForgeRefreshReason::Manual,
         claim: None,
         requested_seq: Seq(0),
-    };
-    let body = SnapshotBody::ProviderStatus {
-        provider: "github".into(),
-        healthy: true,
-    };
-    let port = RecordingForgePort {
-        connection: &connection,
-        calls: RefCell::new(Vec::new()),
-        responses: RefCell::new(VecDeque::from([
-            ForgeFetchRecord {
-                response: ForgeResponseKind::Fresh,
-                etag: Some("W/\"e1\"".into()),
-                body: Some(body.clone()),
-                issue: None,
-                rate_limited: false,
-            },
-            ForgeFetchRecord {
-                response: ForgeResponseKind::NotModified,
-                etag: None,
-                body: None,
-                issue: None,
-                rate_limited: false,
-            },
-        ])),
     };
     let snapshot_count = || {
         connection
@@ -338,33 +379,53 @@ fn s8_fake_gh_etag_reuse_304_budget_accounting() {
             )
             .expect("read cached provider ETag and snapshot")
     };
+    let logged_calls = || -> Vec<serde_json::Value> {
+        fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("fake gh call record is JSON"))
+            .collect()
+    };
 
     let snapshots_before = snapshot_count();
     assert!(thala_store::write::request_forge_refresh(&connection, &intent).unwrap());
-    service_pending(&connection, &access, 3_610, &port).expect("service initial provider refresh");
+    thala_daemon::github::service_configured_pending(&connection, &config, 3_610)
+        .expect("service initial provider refresh");
     assert_eq!(snapshot_count(), snapshots_before + 1);
     let cached_after_fresh = cached_snapshot();
     assert_eq!(cached_after_fresh.0.as_deref(), Some("W/\"e1\""));
-    let stored_body: String = connection
-        .query_row(
-            "SELECT body_json FROM snapshots WHERE snapshot_id = ?1 AND kind = 'provider_status'",
-            [&cached_after_fresh.1],
-            |row| row.get(0),
-        )
-        .expect("ETag references a persisted provider snapshot");
-    assert_eq!(
-        serde_json::from_str::<SnapshotBody>(&stored_body).unwrap(),
-        body
+    let calls = logged_calls();
+    assert_eq!(calls.len(), 1);
+    assert!(
+        calls[0]["if_none_match"].is_null(),
+        "the first request must be unconditional: {}",
+        calls[0]
     );
-    assert_eq!(port.calls.borrow().as_slice(), &[(key.clone(), None)]);
 
     assert!(thala_store::write::request_forge_refresh(&connection, &intent).unwrap());
-    service_pending(&connection, &access, 3_620, &port)
+    thala_daemon::github::service_configured_pending(&connection, &config, 3_620)
         .expect("service conditional provider refresh");
+    let calls = logged_calls();
     assert_eq!(
-        port.calls.borrow().as_slice(),
-        &[(key.clone(), None), (key.clone(), Some("W/\"e1\"".into()))],
-        "the second request must reuse the weak ETag without an unconditional retry"
+        calls.len(),
+        2,
+        "304 must not trigger an unconditional retry: {calls:#?}"
+    );
+    assert_eq!(
+        calls[1]["if_none_match"].as_str(),
+        Some("W/\"e1\""),
+        "the second request must reuse the weak ETag: {}",
+        calls[1]
+    );
+    let argv: Vec<&str> = calls[1]["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert!(
+        argv.contains(&"If-None-Match: W/\"e1\""),
+        "second argv must carry If-None-Match with the first ETag: {argv:?}"
     );
     assert_eq!(
         snapshot_count(),

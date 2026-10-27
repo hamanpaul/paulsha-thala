@@ -18,16 +18,16 @@ use super::{AgentError, CollectedFacts, CommandRunPort, HarnessCommandTable};
 /// 出貨表 `identity_pointer` 預設為 null（不可觀測 → dispatch_enabled=false）。
 /// 若在測試或未來啟用中覆寫為真 CLI 指標，預設以 `assistant.message` 的 `/data/model` 解析。
 pub const COPILOT_IDENTITY_POINTER: &str = "assistant.message:/data/model";
-pub const COPILOT_DISABLED_PREFIX: &str = "copilot is disabled by the owner";
+pub const COPILOT_DISABLED_MARKERS: [&str; 2] =
+    ["disabled by the owner", "blocked: non-interactive"];
 const LAUNCH_RECORD_LIMIT: u64 = 1024 * 1024;
 
 fn is_owner_disabled_output(stdout: &[u8], stderr: &[u8]) -> bool {
     let check = |bytes: &[u8]| -> bool {
-        let text = String::from_utf8_lossy(bytes);
-        text.trim_start().starts_with(COPILOT_DISABLED_PREFIX)
-            || text
-                .lines()
-                .any(|line| line.trim_start().starts_with(COPILOT_DISABLED_PREFIX))
+        let text = String::from_utf8_lossy(bytes).to_lowercase();
+        COPILOT_DISABLED_MARKERS
+            .iter()
+            .any(|marker| text.contains(marker))
     };
     check(stdout) || check(stderr)
 }
@@ -398,6 +398,16 @@ mod tests {
                     Some(1),
                     Vec::new(),
                     b"copilot is disabled by the owner (blocked: probe)\n".to_vec(),
+                ),
+                (
+                    Some(1),
+                    Vec::new(),
+                    b"Error: Copilot is Disabled By The Owner for this month\n".to_vec(),
+                ),
+                (
+                    Some(1),
+                    b"[x] Blocked: Non-Interactive\n".to_vec(),
+                    Vec::new(),
                 ),
             ] {
                 let runner = DisabledRunner {

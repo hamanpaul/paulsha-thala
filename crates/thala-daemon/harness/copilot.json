@@ -8,7 +8,7 @@
   "markers": [
     ["429", "rate_limited"],
     ["rate limit", "rate_limited"],
-    ["copilot is disabled by the owner", "auth_required"],
+    ["disabled by the owner", "auth_required"],
     ["blocked: non-interactive", "auth_required"],
     ["not authenticated", "auth_required"]
   ],

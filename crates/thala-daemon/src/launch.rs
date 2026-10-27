@@ -800,6 +800,18 @@ fn launch_one_inner(
         usage_reporting,
         unix_now(),
     );
+    // §9.4 F-VTX2：`{provider}` 解析不到必須在 spawn 前以 InvalidData 拒絕。
+    // profile 缺失時下方會寫 launch_refusals（外鍵參照 jobs）。列不存在就先寫會違反外鍵，
+    // 所以先拒絕、不寫入。jobs 列已存在時維持既有 fail-closed（refusal + doctor、回 Ok）。
+    if let Some(error) = unresolved_provider_error(table, job, &config.api_profiles) {
+        if job.agent_model.harness == "pi"
+            && thala_domain::measurement::provider_of(&job.agent_model, &config.api_profiles)
+                .is_none()
+            && !job_row_present(connection, &job.r#ref)?
+        {
+            return Err(error);
+        }
+    }
     if let Err(refusals) = initial_recheck.may_launch() {
         thala_store::write::record_launch_refusals(connection, &job.r#ref, &refusals)
             .map_err(store_io)?;
@@ -2451,6 +2463,32 @@ fn load_active_authorizations(
         auths.push(auth);
     }
     Ok(auths)
+}
+
+/// `{provider}` 無法展開時的 config_invalid。argv 沒有這個 placeholder，或已能展開，則為 None。
+fn unresolved_provider_error(
+    table: Option<&crate::agents::HarnessCommandTable>,
+    job: &Job,
+    profiles: &[thala_domain::agent::ApiProfileRecord],
+) -> Option<io::Error> {
+    let table = table?;
+    expand_provider_placeholder(
+        &table.launch_argv,
+        table.harness,
+        &job.agent_model.model,
+        profiles,
+    )
+    .err()
+}
+
+fn job_row_present(connection: &Connection, job: &JobRef) -> io::Result<bool> {
+    let mut statement = connection
+        .prepare("SELECT 1 FROM jobs WHERE job_id = ?1 AND attempt = ?2")
+        .map_err(store_io)?;
+    let mut rows = statement
+        .query(rusqlite::params![job.job.as_ref(), job.attempt])
+        .map_err(store_io)?;
+    Ok(rows.next().map_err(store_io)?.is_some())
 }
 
 /// 依 daemon `api_profiles` 計算所有 launched 未收取 job 的逐 provider 計數（補齊 store 無法判定的 pi profile）。

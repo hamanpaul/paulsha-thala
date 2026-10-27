@@ -1509,6 +1509,130 @@ fn m5_wsd1_harvest_marks_changed_reviewer_suspect_and_blocks_claim() {
     }
 }
 
+/// 第四次審查 #2c：經真的 Core `harvest_job` 的容器路徑端到端（Core 只讀 root daemon 寫入的列）。
+/// (i) AgentExited 摘要後、BeforeHarvest 前改 worktree → WorktreeChanged（Failed(Sandbox)＋BreakGlass）；
+/// (ii) agent 新建 0600 檔、之後未改 → Clean，不寫 BreakGlass(DirectWorkspace)。
+/// 此處以測試 UID 同時扮演 root daemon 與 Core（不需 root）；非 root Core 讀不到 0600 檔的真實隔離留 WP18。
+#[test]
+fn m5_wsd1_container_harvest_reads_stored_digests_changed_and_0600_clean() {
+    use thala_domain::intervention::JobCheckpointKind;
+    use thala_domain::job::{FailureClass, JobOutcome, LaunchRecord};
+    use thala_domain::trial::IsolationProbeRecord;
+
+    for scenario in ["changed", "clean_0600"] {
+        let mut fixture = common::harvest::CoreHarvestFixture::reviewer_for_core_confirm4(
+            &format!("wsd1-container-{scenario}"),
+        );
+        fixture.config.deployment = thala_daemon::config::DeploymentKind::Container;
+        let job = fixture.job.r#ref.clone();
+        let worktree = fixture.runtime.repo_dir.clone();
+        let state = PathBuf::from(&fixture.config.paths.state_dir);
+        let launch_path = Path::new(&fixture.config.paths.runtime_root)
+            .join(format!("job-{}@{}", job.job, job.attempt))
+            .join("launch.json");
+        let mut launch: LaunchRecord = thala_daemon::envelope_io::read_json(&launch_path).unwrap();
+        launch.worktree_path = Some(worktree.to_string_lossy().into_owned());
+        thala_daemon::envelope_io::write_json_atomic(&launch_path, &launch).unwrap();
+        fixture.update_terminal(|terminal| {
+            terminal.workspace_check = Some(thala_domain::job::WorkspaceCheckFacts {
+                head_branch: None,
+                head_commit: launch.launch_commit.clone(),
+                head_descends_from_launch: true,
+                registered_branch: None,
+                worktrees_after: Default::default(),
+                seed_digests_after: launch.seed_digests.clone(),
+            });
+        });
+        fixture
+            .connection
+            .execute(
+                "INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq, processes_cleared_seq, released_seq)
+                 VALUES (?1, 'reviewer', ?2, ?2, ?3, ?4, 1, NULL, NULL)",
+                rusqlite::params![
+                    format!("{}:{}", job.job, job.attempt),
+                    common::TEST_JOB_UID,
+                    job.job.as_ref(),
+                    job.attempt
+                ],
+            )
+            .expect("lease");
+        // root daemon 寫入的 BeforeAgent／AgentExited 探針列（皆無洩漏、無殘留）。
+        for checkpoint in [
+            JobCheckpointKind::BeforeAgent,
+            JobCheckpointKind::AgentExited,
+        ] {
+            thala_store::write::record_isolation_probe(
+                &fixture.connection,
+                &IsolationProbeRecord {
+                    job: job.clone(),
+                    checkpoint,
+                    uid: common::TEST_JOB_UID,
+                    attempts: 0,
+                    denied: 0,
+                    leaked: Vec::new(),
+                    residue_found: 0,
+                },
+            )
+            .unwrap();
+        }
+        // agent 期間新建 0600 檔，之後不再動。
+        let secret = worktree.join("agent-secret.txt");
+        fs::write(&secret, "agent output\n").unwrap();
+        chmod(&secret, 0o600);
+        thala_daemon::worktree_digest::record_checkpoint(
+            &fixture.connection,
+            &job,
+            JobCheckpointKind::AgentExited,
+            &worktree,
+            &state,
+            200,
+        )
+        .unwrap();
+        if scenario == "changed" {
+            fs::write(worktree.join("after-agent.txt"), "outside change\n").unwrap();
+        }
+        thala_daemon::worktree_digest::record_checkpoint(
+            &fixture.connection,
+            &job,
+            JobCheckpointKind::BeforeHarvest,
+            &worktree,
+            &state,
+            300,
+        )
+        .unwrap();
+        common::wp10_harvest::confirm_synthetic_exit(&fixture);
+        thala_store::write::mark_uid_processes_cleared(&fixture.connection, &job).unwrap();
+        // 容器路徑 Core 不得自己寫摘要列：固定為 root daemon 寫的三列（BeforeAgent 未寫）。
+        let stderr = fixture.collect_with_real_core_capturing_stderr();
+
+        let reopened =
+            thala_store::connection::open_read_only(Path::new(&fixture.config.paths.state_db))
+                .unwrap();
+        let rows = thala_store::facts::load_worktree_digests(&reopened, Some(&job)).unwrap();
+        assert_eq!(rows.len(), 2, "{scenario}: Core 不得補寫摘要列\n{stderr}");
+        let result = fixture.result();
+        let interventions = wsd1_interventions(&reopened);
+        if scenario == "clean_0600" {
+            assert!(
+                matches!(result.outcome, JobOutcome::Completed { .. }),
+                "{:?}\n{stderr}",
+                result.outcome
+            );
+            assert!(fixture.evidence().is_some_and(|e| e.accepted), "{stderr}");
+            assert!(
+                interventions.is_empty(),
+                "0600 檔未改不得寫 BreakGlass(DirectWorkspace)：{interventions:?}"
+            );
+        } else {
+            assert_eq!(result.outcome, JobOutcome::Failed(FailureClass::Sandbox));
+            assert!(fixture.evidence().is_none(), "{stderr}");
+            assert_eq!(interventions.len(), 1, "{interventions:?}");
+            assert_eq!(interventions[0].0, "break_glass");
+            assert_eq!(interventions[0].2, "[\"direct_workspace\"]");
+        }
+    }
+}
+
 #[test]
 fn m5_wsd1_harvest_does_not_retain_changed_builder_output() {
     use thala_domain::candidate::CandidateOrigin;

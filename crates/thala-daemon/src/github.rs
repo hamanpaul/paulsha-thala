@@ -788,7 +788,18 @@ where
         // Same rule as the snapshot path: keep the durable request pending (D-30).
         return Ok(RequestDisposition::Finished);
     }
-    let fetched = port.fetch(key, None);
+    // 審查 #8：key 本身不合法（確定性錯誤）重試也不會好；不送請求，直接標 Malformed 已服務，
+    // 避免無限重試、重複預扣與累加全域 consecutive_failures。
+    let fetched = if endpoint_for(key).is_err() {
+        Ok(ForgeFetchRecord {
+            response: ForgeResponseKind::Malformed,
+            etag: None,
+            body: None,
+            issue: None,
+        })
+    } else {
+        port.fetch(key, None)
+    };
     if connection
         .path()
         .is_some_and(|path| crate::release::maintenance_requested(Path::new(path)))
@@ -3472,6 +3483,7 @@ mod tests {
         ghr8_issue_retryable_responses_stay_pending();
         ghr8_unexpected_304_serves_unavailable_without_reusing_verified();
         ghr8_unregistered_issue_is_served_without_a_check_or_retry();
+        ghr8_invalid_issue_key_is_malformed_without_a_request();
         ghr8_replay_of_served_issue_only_updates_the_window();
         #[cfg(unix)]
         ghr8_fake_gh_records_unconditional_issue_argv();
@@ -4044,6 +4056,28 @@ mod tests {
         ghr8_assert_issue_side_tables_unchanged(&connection, 0, "unregistered");
         assert_eq!(ghr8_outcomes(&connection, key), vec![Some("fresh".into())]);
         ghr8_assert_no_retry(&connection, &port, 1);
+    }
+
+    /// 審查 #8：endpoint_for 拒絕的 issue key 不送請求、標 Malformed 已服務、不重試。
+    fn ghr8_invalid_issue_key_is_malformed_without_a_request() {
+        for key in ["issue:o#1", "issue:a/b/c#1"] {
+            let connection = thala_store::connection::open_in_memory().unwrap();
+            request(&connection, key);
+            let port = ScriptedForgePort::new([]);
+            ghr8_service(&connection, &port);
+
+            assert!(
+                port.seen_etags.lock().unwrap().is_empty(),
+                "{key} must not reach the forge port"
+            );
+            assert_eq!(ghr8_pending(&connection), 0, "{key} stayed pending");
+            assert_eq!(
+                ghr8_outcomes(&connection, key),
+                vec![Some("malformed".into())],
+                "{key} outcome"
+            );
+            ghr8_assert_no_retry(&connection, &port, 0);
+        }
     }
 
     /// (4) 請求已被服務時再交一次回應：不寫第二列 check、不再預扣，只更新視窗。

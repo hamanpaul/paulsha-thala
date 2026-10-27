@@ -1692,6 +1692,9 @@ fn status_budget_lines(
     if let Some(remaining) = fallback.api_budget_remaining {
         lines.push(format!("API 剩餘 {}", remaining.0));
     }
+    lines.extend(crate::cli_m5::tier::tier_trace_lines(
+        fallback.tier.as_ref(),
+    ));
     if let Some(refusal) = &fallback.refusal {
         lines.push(format!("拒絕：{refusal}"));
     }
@@ -2391,6 +2394,75 @@ mod wp3_drain_cli_entry_tests {
         );
         assert!(text.contains("選中 pi/model"), "{text}");
         assert!(text.contains("API 剩餘 100"), "{text}");
+    }
+
+    #[test]
+    fn m5_status_budget_lines_include_tier_when_present() {
+        use thala_domain::authorization::AgentModel;
+        use thala_domain::capability::{
+            CapabilityTierKind, ReviewerTierRuleKind, ReviewerTierVerdict, TierSelectionTrace,
+        };
+        use thala_domain::resource::FallbackTrace;
+
+        let trace = FallbackTrace {
+            candidates: Vec::new(),
+            excluded: Vec::new(),
+            reason: None,
+            skipped: Vec::new(),
+            selected: Some(AgentModel {
+                harness: "pi".into(),
+                model: "model".into(),
+            }),
+            entered_api: true,
+            api_budget_remaining: None,
+            api_estimate: None,
+            refusal: None,
+            tier: Some(TierSelectionTrace {
+                tier_set_revision: "m5-owner-63".to_owned(),
+                rule: ReviewerTierRuleKind::ReviewerAboveBuilder,
+                builder: Some(AgentModel {
+                    harness: "pi".into(),
+                    model: "gemini-4-argon".into(),
+                }),
+                verdict_per_candidate: vec![(
+                    AgentModel {
+                        harness: "claude".into(),
+                        model: "claude-haiku-5-5".into(),
+                    },
+                    ReviewerTierVerdict::ReviewerNotHigher {
+                        builder: CapabilityTierKind::Tier1,
+                        reviewer: CapabilityTierKind::Tier1,
+                    },
+                )],
+                downgraded_from: None,
+            }),
+        };
+        let text = super::status_budget_lines(None, Some(&trace)).join("\n");
+        assert!(
+            text.contains("tier 表 m5-owner-63（規則 reviewer_above_builder）"),
+            "{text}"
+        );
+        assert!(text.contains("builder pi/gemini-4-argon"), "{text}");
+        assert!(text.contains("未高於 builder Tier1≤Tier1"), "{text}");
+    }
+
+    #[test]
+    fn m5_status_budget_lines_omit_tier_when_absent() {
+        use thala_domain::resource::FallbackTrace;
+        let trace = FallbackTrace {
+            candidates: Vec::new(),
+            excluded: Vec::new(),
+            reason: None,
+            skipped: Vec::new(),
+            selected: None,
+            entered_api: false,
+            api_budget_remaining: None,
+            api_estimate: None,
+            refusal: None,
+            tier: None,
+        };
+        let text = super::status_budget_lines(None, Some(&trace)).join("\n");
+        assert!(!text.contains("tier 表"), "{text}");
     }
 }
 

@@ -9,6 +9,9 @@ use std::collections::BTreeMap;
 use crate::cli::CliError;
 use crate::config::DaemonConfig;
 
+/// WP12：tier 選模判定的 `inspect`/`status` 顯示（規格 §10.2 第 3 點、F-TIER5）。
+pub(crate) mod tier;
+
 /// stub 子命令的回覆文字（與 `cli_m4::NOT_IMPLEMENTED` 相同）。
 pub(crate) const NOT_IMPLEMENTED: &str = "尚未實作";
 

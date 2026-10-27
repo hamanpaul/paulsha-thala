@@ -12,7 +12,8 @@ use std::path::Path;
 use serde_json::json;
 use thala_daemon::config::{runtime_paths_from, DaemonConfig};
 use thala_daemon::tier_set::{
-    active_tier_set, apply_tier_facts, record_configured_tier_set, tier_set_doctor_entry,
+    active_tier_set, apply_tier_facts, authorization_tier_gap_entries, record_configured_tier_set,
+    tier_set_doctor_entry,
 };
 use thala_domain::authorization::AgentModel;
 use thala_domain::capability::{
@@ -67,6 +68,84 @@ fn table(revision: &str, haiku_tier: CapabilityTierKind) -> CapabilityTierSetRec
 
 fn count(conn: &rusqlite::Connection) -> usize {
     load_capability_tier_sets(conn).unwrap().len()
+}
+
+fn seed_ready_claim(
+    store: &rusqlite::Connection,
+    models: Vec<AgentModel>,
+) -> thala_domain::facts::ClaimFacts {
+    let mut facts = ClaimFactsBuilder::development_m3().build();
+    facts.authorization.allowed_agent_models = models;
+    let mut job = common::worktree::job(None);
+    job.claim = facts.claim.id.clone();
+    job.input.skill_list_digest = facts.plan.as_ref().unwrap().skill_list_digest;
+    facts.jobs.push(job);
+    thala_testkit::builders::write_claim_facts_fixture(store, &facts).unwrap();
+    facts
+}
+
+#[test]
+fn m5_authorization_without_tier_gets_doctor_hint() {
+    use thala_domain::capability::ReviewerTierRuleKind;
+    use thala_domain::projection::DoctorKind;
+
+    let model = |harness: &str, name: &str| AgentModel {
+        harness: harness.into(),
+        model: name.into(),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let store = thala_store::connection::open_path(&dir.path().join("state.db")).unwrap();
+    let mut config = config_in(dir.path());
+    config.capability_tiers = Some(table("r", CapabilityTierKind::Tier1));
+    config.reviewer_tier_rule = ReviewerTierRuleKind::ReviewerAboveBuilder;
+    record_configured_tier_set(&store, &config, 1).unwrap();
+    seed_ready_claim(
+        &store,
+        vec![
+            model("claude", "claude-sonnet-5-5"),
+            model("claude", "haiku"),
+        ],
+    );
+
+    let entries = authorization_tier_gap_entries(&store, &config).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].kind, DoctorKind::TierSetRejected);
+    assert!(entries[0].detail.contains("claude:haiku"));
+    assert!(entries[0].detail.contains("revision r"));
+    assert!(!entries[0].detail.contains("claude-sonnet-5-5"));
+
+    config.reviewer_tier_rule = ReviewerTierRuleKind::Disabled;
+    assert!(authorization_tier_gap_entries(&store, &config)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn m5_authorization_all_with_tier_has_no_doctor_hint() {
+    use thala_domain::capability::ReviewerTierRuleKind;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = thala_store::connection::open_path(&dir.path().join("state.db")).unwrap();
+    let mut config = config_in(dir.path());
+    config.capability_tiers = Some(table("r", CapabilityTierKind::Tier1));
+    config.reviewer_tier_rule = ReviewerTierRuleKind::ReviewerAboveBuilder;
+    record_configured_tier_set(&store, &config, 1).unwrap();
+    seed_ready_claim(
+        &store,
+        vec![
+            AgentModel {
+                harness: "claude".into(),
+                model: "claude-haiku-5-5".into(),
+            },
+            AgentModel {
+                harness: "pi".into(),
+                model: "gemini-4-argon".into(),
+            },
+        ],
+    );
+    assert!(authorization_tier_gap_entries(&store, &config)
+        .unwrap()
+        .is_empty());
 }
 
 #[cfg(target_os = "linux")]

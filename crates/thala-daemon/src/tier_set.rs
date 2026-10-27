@@ -3,10 +3,12 @@
 //! 同 revision 同內容沿用、新 revision 寫入；同 revision 不同內容拒絕並沿用上一個已載入表；
 //! 從未載入＝全部未知（`None`）。
 
+use std::collections::BTreeSet;
 use std::io;
 
 use rusqlite::Connection;
-use thala_domain::capability::CapabilityTierSetRecord;
+use thala_domain::authorization::{AgentModel, Authorization};
+use thala_domain::capability::{tier_of, CapabilityTierSetRecord, ReviewerTierRuleKind};
 use thala_domain::digest::Digest;
 use thala_domain::facts::ClaimFacts;
 use thala_domain::projection::{DoctorEntry, DoctorKind};
@@ -82,6 +84,62 @@ pub fn tier_set_doctor_entry(
         .iter()
         .any(|set| set.revision == configured.revision && Digest::of(&set.entries) != digest)
         .then(|| rejected(&configured.revision)))
+}
+
+fn load_active_authorized_models(conn: &Connection) -> io::Result<BTreeSet<AgentModel>> {
+    let mut statement = conn
+        .prepare(
+            "SELECT a.content_json FROM authorization a
+             WHERE a.version = (SELECT max(b.version) FROM authorization b WHERE b.claim_id = a.claim_id)
+               AND a.claim_id IN (
+                 SELECT j.claim_id FROM jobs j
+                 WHERE (j.state = 'ready' AND j.is_current = 1)
+                    OR (j.state = 'launched' AND j.terminal_collected = 0)
+               )",
+        )
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    let rows = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    let mut models = BTreeSet::new();
+    for row in rows {
+        let raw = row.map_err(|error| io::Error::other(error.to_string()))?;
+        let auth = serde_json::from_str::<Authorization>(&raw).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("failed to deserialize active authorization: {error}"),
+            )
+        })?;
+        models.extend(auth.allowed_agent_models);
+    }
+    Ok(models)
+}
+
+/// 規則啟用且 tier 表已載入時，active claim 授權內 tier 未知的 agent＋model 各出一條提示（§10.1 第 3 點；不自動補）。
+pub fn authorization_tier_gap_entries(
+    conn: &Connection,
+    config: &DaemonConfig,
+) -> io::Result<Vec<DoctorEntry>> {
+    if config.reviewer_tier_rule == ReviewerTierRuleKind::Disabled {
+        return Ok(Vec::new());
+    }
+    let Some(set) = active_tier_set(conn, config)? else {
+        return Ok(Vec::new());
+    };
+    let local_gate = AgentModel::local_gate();
+    Ok(load_active_authorized_models(conn)?
+        .into_iter()
+        .filter(|model| *model != local_gate && tier_of(&set, model).is_none())
+        .map(|model| DoctorEntry {
+            kind: DoctorKind::TierSetRejected,
+            claim: None,
+            job: None,
+            detail: format!(
+                "授權內的 {}:{} 在 tier 表 revision {} 沒有 tier（規則啟用時不合格；請補 tier 表，不會自動補）",
+                model.harness, model.model, set.revision
+            ),
+        })
+        .collect())
 }
 
 /// 把 tier 規則與生效的 tier 表套進 claim facts 的資源段。

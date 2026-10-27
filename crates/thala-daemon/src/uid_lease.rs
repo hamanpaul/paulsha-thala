@@ -161,6 +161,13 @@ fn recover_one(
         record_agent_exited_digest_at_tree_exit(connection, config, job);
         thala_store::write::mark_uid_processes_cleared(connection, job)
             .map_err(io::Error::other)?;
+    } else if tree_exit
+        && pids.is_empty()
+        && lease.processes_cleared_seq.is_some()
+        && !job_collected(connection, job)?
+    {
+        // 清除標記在先前的 tick 已寫（與 AgentExited 至少相隔一個 tick）：以 root 視角補 BeforeHarvest 摘要。
+        record_before_harvest_digest(connection, config, job);
     }
     if tree_exit && !pids.is_empty() {
         record_lease_held(
@@ -233,10 +240,41 @@ fn record_agent_exited_digest_at_tree_exit(
     }
 }
 
+/// M5 WP8 第四次審查 #2b-1：`AgentExited` 之後的下一個以後 tick（job 尚未 collected），以 root 視角
+/// 寫 `BeforeHarvest` 摘要，讓非 root 的 harvest 只讀結果。冪等（已有列即保留）；失敗只記 stderr、不寫列
+/// （缺列由 harvest 判 `WorktreeChanged`，fail-closed；下個 tick 會重試）。
+fn record_before_harvest_digest(connection: &Connection, config: &DaemonConfig, job: &JobRef) {
+    if let Err(error) = try_record_digest(
+        connection,
+        config,
+        job,
+        thala_domain::intervention::JobCheckpointKind::BeforeHarvest,
+    ) {
+        eprintln!(
+            "[thala] tree-exit BeforeHarvest worktree digest failed for {}@{}: {error}",
+            job.job, job.attempt
+        );
+    }
+}
+
 fn try_record_agent_exited_digest(
     connection: &Connection,
     config: &DaemonConfig,
     job: &JobRef,
+) -> io::Result<()> {
+    try_record_digest(
+        connection,
+        config,
+        job,
+        thala_domain::intervention::JobCheckpointKind::AgentExited,
+    )
+}
+
+fn try_record_digest(
+    connection: &Connection,
+    config: &DaemonConfig,
+    job: &JobRef,
+    checkpoint: thala_domain::intervention::JobCheckpointKind,
 ) -> io::Result<()> {
     let path: Option<String> = connection
         .query_row(
@@ -259,7 +297,7 @@ fn try_record_agent_exited_digest(
     crate::worktree_digest::record_checkpoint(
         connection,
         job,
-        thala_domain::intervention::JobCheckpointKind::AgentExited,
+        checkpoint,
         Path::new(&path),
         Path::new(&config.paths.state_dir),
         now,
@@ -1199,6 +1237,79 @@ mod tests {
         let rows = thala_store::facts::load_worktree_digests(&connection, Some(&job)).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].tree_digest, first);
+        test_set_live_pids(None);
+    }
+
+    /// #2b-1：AgentExited 摘要與 BeforeHarvest 摘要相隔一個 tick；已 collected 或已有列則不寫。
+    #[cfg(unix)]
+    #[test]
+    fn s11_6_before_harvest_digest_written_one_tick_after_agent_exited_and_idempotent() {
+        use thala_domain::intervention::JobCheckpointKind as K;
+        let directory = tempfile::tempdir().unwrap();
+        let config = config_at(directory.path());
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let job = seed(&connection, 0);
+        record_exit(&connection);
+        let worktree = Path::new(&config.paths.worktree_root).join("claim-1/job-1/1");
+        fs::create_dir_all(worktree.join(".git")).unwrap();
+        fs::write(worktree.join(".git/HEAD"), format!("{}\n", "a".repeat(40))).unwrap();
+        fs::write(worktree.join("f.txt"), b"v1").unwrap();
+        connection
+            .execute(
+                "INSERT INTO worktrees(worktree_id,job_id,attempt,claim_id,path,created_seq)
+                 VALUES('job-1@1','job-1',1,'claim-1',?1,5)",
+                [worktree.to_str().unwrap()],
+            )
+            .unwrap();
+        let kinds = |c: &Connection| -> Vec<K> {
+            thala_store::facts::load_worktree_digests(c, Some(&job))
+                .unwrap()
+                .into_iter()
+                .map(|row| row.checkpoint)
+                .collect()
+        };
+        test_set_live_pids(Some(vec![]));
+        tick(&connection, &config).unwrap();
+        assert_eq!(
+            kinds(&connection),
+            vec![K::AgentExited],
+            "同一 tick 不寫 BeforeHarvest"
+        );
+        tick(&connection, &config).unwrap();
+        let rows = kinds(&connection);
+        assert!(rows.contains(&K::AgentExited) && rows.contains(&K::BeforeHarvest));
+        assert_eq!(rows.len(), 2);
+        tick(&connection, &config).unwrap();
+        assert_eq!(kinds(&connection).len(), 2, "冪等");
+        test_set_live_pids(None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn s11_6_before_harvest_digest_not_written_once_job_collected() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = config_at(directory.path());
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let job = seed(&connection, 1);
+        record_exit(&connection);
+        let worktree = Path::new(&config.paths.worktree_root).join("claim-1/job-1/1");
+        fs::create_dir_all(worktree.join(".git")).unwrap();
+        fs::write(worktree.join(".git/HEAD"), format!("{}\n", "a".repeat(40))).unwrap();
+        connection
+            .execute(
+                "INSERT INTO worktrees(worktree_id,job_id,attempt,claim_id,path,created_seq)
+                 VALUES('job-1@1','job-1',1,'claim-1',?1,5)",
+                [worktree.to_str().unwrap()],
+            )
+            .unwrap();
+        thala_store::write::mark_uid_processes_cleared(&connection, &job).unwrap();
+        test_set_live_pids(Some(vec![]));
+        let _ = tick(&connection, &config);
+        assert!(
+            thala_store::facts::load_worktree_digests(&connection, Some(&job))
+                .unwrap()
+                .is_empty()
+        );
         test_set_live_pids(None);
     }
 

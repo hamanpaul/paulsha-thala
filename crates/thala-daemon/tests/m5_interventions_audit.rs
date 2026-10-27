@@ -14,6 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest as _, Sha256};
+use thala_daemon::cli::store_doctor_entries;
 use thala_daemon::cli_m5::doctor_compact;
 use thala_daemon::cli_m5::ops::{audit_ops_file, audit_ops_log, receipt_verdicts};
 use thala_daemon::cli_m5::witness::witness_scan_once;
@@ -45,7 +46,7 @@ use thala_domain::measurement::{
     unattributed_break_glass, CohortItemKey, CohortItemView, PriceTableRecord,
     RegisteredIssueRecord, TAXONOMY_REVISION,
 };
-use thala_domain::projection::{SubmitPlacementRecord, SubmitRecord};
+use thala_domain::projection::{DoctorEntry, DoctorKind, SubmitPlacementRecord, SubmitRecord};
 use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
 use thala_domain::trial::{EnvelopeLimitKind, HarnessEnvelopeRecord, TrialEnvelopeRecord};
 use thala_domain::workflow::{ChildClaimDeclaration, Workflow};
@@ -4953,4 +4954,205 @@ fn m5_wit4_confirm_witness_resets_only_detected_table() {
     )
     .unwrap();
     assert_eq!(output.status.code(), Some(3), "{}", stderr_text(&output));
+}
+
+// ---- 修正審查 #6b：doctor 由 store facts 推導 witness／稽核項目（§6.6 第 4 點、§6.5、§4.13）----
+
+/// 只讀取 store facts 推導的 doctor 項目（不經 daemon 監控端、不寫列）。
+fn store_doctor(config: &thala_daemon::config::DaemonConfig) -> Vec<DoctorEntry> {
+    let connection = thala_store::connection::open_read_only(common::cli::state_db(config))
+        .expect("open isolated state read-only");
+    store_doctor_entries(&connection, None).expect("derive doctor entries from store facts")
+}
+
+fn has_doctor_kind(entries: &[DoctorEntry], kind: DoctorKind) -> bool {
+    entries.iter().any(|entry| entry.kind == kind)
+}
+
+/// 無篡改的 store 不產生任何 witness／稽核 doctor 項目（五種皆不產生的基線）。
+#[test]
+fn m5_doctor_witness_entries_absent_on_consistent_store() {
+    let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
+    let config = common::cli::config(&runtime).expect("build injected CLI config");
+    seed_claim(&runtime, &config, "claim-doc0");
+    let store = thala_store::connection::open_path(common::cli::state_db(&config))
+        .expect("open isolated state read-write");
+    assert!(witness_scan_once(&store, now_unix())
+        .expect("witness scan")
+        .is_empty());
+
+    let entries = store_doctor(&config);
+    assert!(entries.is_empty(), "{entries:?}");
+}
+
+/// StateWitnessMismatch：直連 INSERT append-only 列 → 產生；基線時不產生。
+#[test]
+fn m5_doctor_state_witness_mismatch_entry() {
+    let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
+    let config = common::cli::config(&runtime).expect("build injected CLI config");
+    seed_claim(&runtime, &config, "claim-doc1");
+    assert!(!has_doctor_kind(
+        &store_doctor(&config),
+        DoctorKind::StateWitnessMismatch
+    ));
+
+    direct_connection(&config)
+        .execute(
+            "INSERT INTO specs(spec_id, version, content_json, content_digest, derived_from_candidate_id, created_seq)
+             VALUES ('doctor-w1', 1, '{}', 'direct-digest', NULL, 999)",
+            [],
+        )
+        .expect("direct insert");
+    let entries = store_doctor(&config);
+    let entry = entries
+        .iter()
+        .find(|entry| entry.kind == DoctorKind::StateWitnessMismatch)
+        .unwrap_or_else(|| panic!("{entries:?}"));
+    assert!(entry.detail.starts_with("error:"), "{}", entry.detail);
+    assert!(entry.detail.contains("specs"), "{}", entry.detail);
+}
+
+/// MutationUnattested：直連 UPDATE claims（未經 store API）→ 產生；基線時不產生。
+#[test]
+fn m5_doctor_mutation_unattested_entry() {
+    let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
+    let config = common::cli::config(&runtime).expect("build injected CLI config");
+    seed_claim(&runtime, &config, "claim-doc2");
+    assert!(!has_doctor_kind(
+        &store_doctor(&config),
+        DoctorKind::MutationUnattested
+    ));
+
+    direct_connection(&config)
+        .execute(
+            "UPDATE claims SET issue_ref = 'direct-doc2' WHERE claim_id = 'claim-doc2'",
+            [],
+        )
+        .expect("direct update claims");
+    let entries = store_doctor(&config);
+    let entry = entries
+        .iter()
+        .find(|entry| entry.kind == DoctorKind::MutationUnattested)
+        .unwrap_or_else(|| panic!("{entries:?}"));
+    assert!(entry.detail.starts_with("error:"), "{}", entry.detail);
+    assert!(entry.detail.contains("claims"), "{}", entry.detail);
+}
+
+/// TriggerSetDrift：DROP 稽核觸發器 → 產生（missing 方向）；基線時不產生。
+#[test]
+fn m5_doctor_trigger_set_drift_entry() {
+    let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
+    let config = common::cli::config(&runtime).expect("build injected CLI config");
+    seed_claim(&runtime, &config, "claim-doc3");
+    assert!(!has_doctor_kind(
+        &store_doctor(&config),
+        DoctorKind::TriggerSetDrift
+    ));
+
+    direct_connection(&config)
+        .execute_batch("DROP TRIGGER jobs_mutation_audit_update;")
+        .expect("drop audit trigger");
+    let entries = store_doctor(&config);
+    let entry = entries
+        .iter()
+        .find(|entry| entry.kind == DoctorKind::TriggerSetDrift)
+        .unwrap_or_else(|| panic!("{entries:?}"));
+    assert!(entry.detail.starts_with("error:"), "{}", entry.detail);
+    assert!(
+        entry.detail.contains("jobs_mutation_audit_update"),
+        "{}",
+        entry.detail
+    );
+}
+
+/// OpsReceiptMismatch：已簽收的 op 被改寫 → 產生；未改寫或 ops.jsonl 未明示（None）→ 不產生。
+#[test]
+fn m5_doctor_ops_receipt_mismatch_entry() {
+    let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
+    let config = common::cli::config(&runtime).expect("build injected CLI config");
+    let state = thala_store::connection::open_path(common::cli::state_db(&config))
+        .expect("open isolated state read-write");
+    let mut chain = ops_chain(&[("1700000000000-1", "exec cancel", true, None)]);
+    thala_store::write::record_ops_chain_receipt(
+        &state,
+        &chain[0].op_id,
+        &chain[0].hash,
+        1_700_000_000,
+    )
+    .expect("record ops chain receipt");
+    let read = thala_store::connection::open_read_only(common::cli::state_db(&config))
+        .expect("open isolated state read-only");
+
+    let intact = store_doctor_entries(&read, Some(&chain)).expect("doctor entries");
+    assert!(
+        !has_doctor_kind(&intact, DoctorKind::OpsReceiptMismatch),
+        "{intact:?}"
+    );
+    let unchecked = store_doctor_entries(&read, None).expect("doctor entries");
+    assert!(
+        !has_doctor_kind(&unchecked, DoctorKind::OpsReceiptMismatch),
+        "無 ops.jsonl 時不做簽收比對：{unchecked:?}"
+    );
+
+    chain[0].mutating = false;
+    let rewritten = store_doctor_entries(&read, Some(&chain)).expect("doctor entries");
+    let entry = rewritten
+        .iter()
+        .find(|entry| entry.kind == DoctorKind::OpsReceiptMismatch)
+        .unwrap_or_else(|| panic!("{rewritten:?}"));
+    assert!(entry.detail.starts_with("error:"), "{}", entry.detail);
+    assert!(entry.detail.contains("1700000000000-1"), "{}", entry.detail);
+}
+
+/// BreakGlassRecorded：break-glass 列無 follow-up → 產生（claim 無或有皆然）；
+/// owner 沖銷的 witness 自動列除外（與 violates_direct_rescue 同口徑）。
+#[test]
+fn m5_doctor_break_glass_recorded_entry() {
+    let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
+    let config = common::cli::config(&runtime).expect("build injected CLI config");
+    seed_claim(&runtime, &config, "claim-doc5");
+    assert!(!has_doctor_kind(
+        &store_doctor(&config),
+        DoctorKind::BreakGlassRecorded
+    ));
+
+    // 事件時刻取早於現在的時點：CLI 以自己的時鐘判定 `--occurred <= now`，測試端與 CLI 兩次讀取之間不得卡在邊界。
+    let occurred = (now_unix() - 60).to_string();
+    let output = common::cli::run(
+        &runtime,
+        &config,
+        &record_args(
+            None,
+            "break_glass",
+            &["--action", "manual_restart", "--occurred", &occurred],
+        ),
+    )
+    .expect("run thala intervene record");
+    assert!(output.status.success(), "{}", stderr_text(&output));
+    let entries = store_doctor(&config);
+    assert!(
+        has_doctor_kind(&entries, DoctorKind::BreakGlassRecorded),
+        "{entries:?}"
+    );
+
+    // 自動 witness 列（claim=None）未沖銷時亦產生；沖銷後不再因該列產生。
+    let store = thala_store::connection::open_path(common::cli::state_db(&config))
+        .expect("open isolated state read-write");
+    let detected = witness_false_positive(&store);
+    let before = store_doctor(&config);
+    assert!(
+        before.iter().any(|entry| {
+            entry.kind == DoctorKind::BreakGlassRecorded && entry.detail.contains(&detected.id)
+        }),
+        "{before:?}"
+    );
+    let retracted = retract_cli(&runtime, &config, &detected.id);
+    assert!(retracted.status.success(), "{}", stderr_text(&retracted));
+    let after = store_doctor(&config);
+    assert!(
+        !after.iter().any(|entry| {
+            entry.kind == DoctorKind::BreakGlassRecorded && entry.detail.contains(&detected.id)
+        }),
+        "沖銷後的 witness 列不應再產生 BreakGlassRecorded：{after:?}"
+    );
 }

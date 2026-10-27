@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::cli_m5::ops::{load_ops_actions, receipt_verdicts};
 use crate::config::{load_config, DaemonConfig};
 use clap::{Args, Parser, Subcommand};
 use rusqlite::OptionalExtension;
@@ -15,6 +16,9 @@ use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
 use thala_domain::decision::{decision_for_answer, AnswerRecord, AnswerRequest, DecisionOrigin};
 use thala_domain::forge::{ForgeObjectKey, ForgeRefreshIntent, ForgeRefreshReason};
 use thala_domain::ids::{AcceptanceCriterionId, BudgetId, ClaimId, JobId, Seq, SpecId};
+use thala_domain::intervention::{
+    InterventionKind, InterventionSourceKind, OperatorActionRecord, WitnessVerdict,
+};
 use thala_domain::job::{
     InspectOutcome, JobIsolation, JobRef, JobState, LaunchRecord, ProcessTreeRef, RuntimeEnvelope,
     RuntimeRecord,
@@ -27,7 +31,11 @@ use thala_domain::skill::SkillListSnapshot;
 use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
 use thala_domain::spec::{AcceptanceCriterion, JevTypedFields, Spec, VerificationKind};
 use thala_domain::workflow::{Workflow, WorkflowKind};
-use thala_store::connection::{Connection, StoreConnectionReceipt};
+use thala_store::connection::{Connection, StoreConnectionReceipt, StoreError};
+use thala_store::facts::{
+    load_intervention_follow_ups, load_intervention_retractions, load_interventions,
+    load_ops_chain_receipts, witness_check,
+};
 
 const WORKFLOW_FIXTURES: [(&str, &str); 8] = [
     (
@@ -456,7 +464,7 @@ fn handle_command(
                 if strict && doctor_has_error_detail(&doctor.entries) {
                     return Err(CliError::Rejected("doctor --strict 發現 error 項目"));
                 }
-                add_live_doctor_counts(config, &mut doctor)?;
+                add_live_doctor_counts(config, environment, &mut doctor)?;
                 if output.text {
                     Ok(render_doctor_text(&doctor))
                 } else {
@@ -1070,9 +1078,110 @@ fn doctor_view(config: &DaemonConfig) -> Result<DoctorView, CliError> {
     }
 }
 
-fn add_live_doctor_counts(config: &DaemonConfig, doctor: &mut DoctorView) -> Result<(), CliError> {
+/// 由 store facts 推導 witness／稽核的 doctor 項目（§6.6 第 4 點、§6.5、§4.13）。只讀，不寫列。
+///
+/// `witness_check` 在同一 read transaction 內比對；break-glass 的 follow-up 缺漏以 `intervention_follow_ups`
+/// 判定，已由 owner 沖銷的 witness 自動列除外（與 `violates_direct_rescue` 同口徑）。
+/// 每個項目以 `error:` 開頭，與 `doctor --strict` 的拒絕條件一致（皆阻擋定稿）。
+///
+/// `ops_actions` 為 `None` 時不做 ops 簽收比對（無可讀的 ops.jsonl）。
+pub fn store_doctor_entries(
+    connection: &Connection,
+    ops_actions: Option<&[OperatorActionRecord]>,
+) -> Result<Vec<DoctorEntry>, StoreError> {
+    let mut entries = Vec::new();
+    for verdict in witness_check(connection)? {
+        let (kind, detail) = match verdict {
+            // ops 簽收比對另由下方 `ops_actions` 分支產生（需要 ops.jsonl 內容）。
+            WitnessVerdict::Consistent
+            | WitnessVerdict::WorktreeChanged { .. }
+            | WitnessVerdict::OpsReceiptMismatch { .. } => continue,
+            WitnessVerdict::Mismatch { table, .. } => (
+                DoctorKind::StateWitnessMismatch,
+                format!("error: state witness 不符：{table}"),
+            ),
+            WitnessVerdict::UnattestedMutation { table, row_id, .. } => (
+                DoctorKind::MutationUnattested,
+                format!("error: 未經 store 的可變表變更：{table} row_id={row_id}"),
+            ),
+            WitnessVerdict::TriggerSetDrift {
+                missing,
+                unexpected,
+            } => (
+                DoctorKind::TriggerSetDrift,
+                format!(
+                    "error: 稽核觸發器集合不符：missing={}, unexpected={}",
+                    missing.join(","),
+                    unexpected.join(",")
+                ),
+            ),
+        };
+        entries.push(DoctorEntry {
+            kind,
+            claim: None,
+            job: None,
+            detail,
+        });
+    }
+    if let Some(actions) = ops_actions {
+        let receipts = load_ops_chain_receipts(connection)?;
+        for verdict in receipt_verdicts(actions, &receipts) {
+            if let WitnessVerdict::OpsReceiptMismatch { op_id } = verdict {
+                entries.push(DoctorEntry {
+                    kind: DoctorKind::OpsReceiptMismatch,
+                    claim: None,
+                    job: None,
+                    detail: format!("error: 已簽收的 ops 紀錄被改寫：op_id={op_id}"),
+                });
+            }
+        }
+    }
+    let followed: BTreeSet<String> = load_intervention_follow_ups(connection)?
+        .into_iter()
+        .map(|follow_up| follow_up.intervention)
+        .collect();
+    let retracted: BTreeSet<String> = load_intervention_retractions(connection)?
+        .into_iter()
+        .map(|retraction| retraction.intervention)
+        .collect();
+    for record in load_interventions(connection)? {
+        if record.kind != InterventionKind::BreakGlass
+            || followed.contains(&record.id)
+            || (record.source == InterventionSourceKind::DetectedByWitness
+                && retracted.contains(&record.id))
+        {
+            continue;
+        }
+        entries.push(DoctorEntry {
+            kind: DoctorKind::BreakGlassRecorded,
+            claim: record.claim.clone(),
+            job: None,
+            detail: format!("error: break-glass {} 尚未登記 follow-up issue", record.id),
+        });
+    }
+    Ok(entries)
+}
+
+/// 明示 `THALA_OPS_LOG` 時才載入 ops.jsonl 供簽收比對（host 經 stdin 交付者無檔案可比，不猜測路徑）。
+/// 讀取失敗視為空鏈：每筆已簽收 receipt 都判為不符（fail-closed）。
+fn doctor_ops_actions(environment: &BTreeMap<String, String>) -> Option<Vec<OperatorActionRecord>> {
+    let path = environment
+        .get("THALA_OPS_LOG")
+        .filter(|value| !value.trim().is_empty())?;
+    Some(load_ops_actions(Path::new(path)).unwrap_or_default())
+}
+
+fn add_live_doctor_counts(
+    config: &DaemonConfig,
+    environment: &BTreeMap<String, String>,
+    doctor: &mut DoctorView,
+) -> Result<(), CliError> {
     let connection = thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
         .map_err(|_| CliError::Store)?;
+    let ops_actions = doctor_ops_actions(environment);
+    doctor.entries.extend(
+        store_doctor_entries(&connection, ops_actions.as_deref()).map_err(|_| CliError::Store)?,
+    );
     let mut registered_paths = BTreeSet::new();
     let mut registered_branches = BTreeSet::new();
     {

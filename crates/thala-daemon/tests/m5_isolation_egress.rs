@@ -758,6 +758,172 @@ fn m5_iso5_leak_marks_job_suspect_and_claim_blocked() {
     }
 }
 
+/// 容器 launch 走到 `spawn_wrapper` 才計數。回傳錯誤，避免真的啟動 agent。
+struct StopLineProcessTree {
+    spawns: std::sync::atomic::AtomicUsize,
+}
+
+impl StopLineProcessTree {
+    fn new() -> Self {
+        Self {
+            spawns: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn spawn_count(&self) -> usize {
+        self.spawns.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl thala_daemon::platform::ProcessTreePort for StopLineProcessTree {
+    fn spawn_wrapper(
+        &self,
+        _launch_path: &str,
+        _config_path: &str,
+        _launch: &thala_domain::job::LaunchRecord,
+    ) -> Result<std::process::Child, thala_daemon::platform::LaunchError> {
+        self.spawns
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(thala_daemon::platform::LaunchError::Spawn(
+            "stop-the-line regression: wrapper must not start".into(),
+        ))
+    }
+
+    fn probe(
+        &self,
+        _runtime: &thala_domain::job::RuntimeRecord,
+    ) -> thala_domain::job::ProcessFacts {
+        thala_domain::job::ProcessFacts {
+            readable: false,
+            leader_present: false,
+            leader_start_time_matches: None,
+            nonce_matches: None,
+            tree_member_count: None,
+        }
+    }
+
+    fn nonce_process_exists(
+        &self,
+        _nonce: &str,
+        _launch: &thala_domain::job::LaunchRecord,
+    ) -> Option<bool> {
+        None
+    }
+
+    fn kill_tree(
+        &self,
+        _runtime: &thala_domain::job::RuntimeRecord,
+        _grace_secs: u64,
+    ) -> Result<(), thala_daemon::platform::LaunchError> {
+        Ok(())
+    }
+
+    fn kill_by_nonce(
+        &self,
+        _launch: &thala_domain::job::LaunchRecord,
+        _grace_secs: u64,
+    ) -> Result<(), thala_daemon::platform::LaunchError> {
+        Ok(())
+    }
+}
+
+/// §9.1(6) 啟動邊界：BeforeAgent 回報洩漏時不得呼叫 `spawn_wrapper`。
+/// 容器 launch 的目錄 chown 需要 root；一般 gate 不跑這支，由 WP18 的 root 步驟執行。
+#[test]
+#[ignore = "WP18：需 root 才能走容器 launch 的 chown，驗證探針洩漏時 wrapper 絕未啟動"]
+fn m5_iso5_before_agent_leak_never_spawns_wrapper() {
+    use std::collections::BTreeMap;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use thala_domain::agent::{DiscoveryRecord, HarnessKind, LoginState, SkillSupport};
+    use thala_domain::job::{JobIsolation, JobState, UidPoolKind};
+    use thala_domain::projection::DoctorKind;
+
+    assert!(
+        thala_daemon::platform::unix::is_root(),
+        "run through CI root-mode step"
+    );
+    let (runtime, mut config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    config.deployment = thala_daemon::config::DeploymentKind::Container;
+    config.same_uid_execution_enabled = false;
+    config
+        .uid_pools
+        .insert(UidPoolKind::Builder, vec![(39_999, 39_999)]);
+    let probe = runtime.root.path().join("leak-probe");
+    fs::write(
+        &probe,
+        "#!/bin/sh\ncat >/dev/null\necho '{\"attempts\":1,\"denied\":0,\"leaked\":[\"/peer/secret\"],\"residue_found\":0}'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&probe, fs::Permissions::from_mode(0o755)).unwrap();
+    let _override = thala_daemon::isolation_run::override_probe_binary_for_test(Some(probe));
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let discovery = DiscoveryRecord {
+        harness: HarnessKind::Codex,
+        unavailable_reason: None,
+        cli_present: true,
+        version: Some("fake-codex".into()),
+        available_models: vec![job.agent_model.model.clone()],
+        login: LoginState::LoggedIn,
+        quota_readable: false,
+        skill_support: SkillSupport::MaterializedDirectory,
+        signals: Default::default(),
+        observed_unix: now.saturating_sub(60),
+        login_failure_valid_until_unix: None,
+    };
+    let tree = StopLineProcessTree::new();
+    let mut doctor = Vec::new();
+    let mut wrappers = Vec::new();
+    thala_daemon::launch::launch_ready_jobs(
+        &config,
+        &connection,
+        "ri-iso5-stop",
+        Some(JobIsolation::UidSeparated),
+        &BTreeMap::from([(HarnessKind::Codex, discovery)]),
+        &mut doctor,
+        &mut wrappers,
+        &tree,
+    )
+    .unwrap();
+    assert_eq!(
+        tree.spawn_count(),
+        0,
+        "探針洩漏不得呼叫 spawn_wrapper：{doctor:?}"
+    );
+    assert!(wrappers.is_empty(), "{doctor:?}");
+    let stored: Vec<thala_domain::projection::DoctorEntry> =
+        fs::read(Path::new(&config.paths.state_dir).join("daemon-doctor.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+    assert!(
+        stored.iter().any(|entry| {
+            entry.kind == DoctorKind::IsolationLeak && entry.detail.contains("/peer/secret")
+        }),
+        "必須持久化洩漏 doctor：stored={stored:?} doctor={doctor:?}"
+    );
+    let probes = thala_store::facts::load_isolation_probes(&connection).unwrap();
+    assert!(
+        probes
+            .iter()
+            .any(|probe| probe.leaked.iter().any(|path| path == "/peer/secret")),
+        "成功回報的洩漏列必須留下：{probes:?} {doctor:?}"
+    );
+    let jobs = thala_store::facts::load_jobs(&connection, &job.claim).unwrap();
+    let state = &jobs
+        .iter()
+        .find(|candidate| candidate.r#ref == job.r#ref)
+        .expect("job")
+        .state;
+    assert!(
+        matches!(state, JobState::Ready),
+        "拒絕 spawn 後 job 不得進入 launched：{state:?}"
+    );
+}
+
 fn names(dir: &Path) -> Vec<String> {
     let mut v: Vec<String> = fs::read_dir(dir)
         .unwrap()

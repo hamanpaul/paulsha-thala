@@ -1258,26 +1258,26 @@ fn launch_one_inner(
     }
 
     // §13.4「探針前置」掛點（WP8）：wrapper 啟動前、設定檔寫入之後，以租約 UID 跑 BeforeAgent
-    // 隔離探針並寫 isolation_probes（規格 §9.1 第 2 點）。探針本身失敗（`run_probe` 回錯、schema
-    // 拒收等）只記 doctor `ProbeResultRejected` 並繼續 launch，不阻擋既有 launch 流程以外的行為。
-    // isolation_run 為 unix-only 模組，故只在 unix 編譯（windows 無容器 setuid 探針）。
+    // 隔離探針並寫 isolation_probes（規格 §9.1 第 2 點）。探針失敗、逾時、schema 拒收，或回報洩漏／
+    // 殘留時持久化 doctor 並拒絕 spawn（§9.1(6) stop-the-line）。isolation_run 為 unix-only。
     #[cfg(unix)]
-    if config.deployment == crate::config::DeploymentKind::Container {
-        match crate::isolation_run::run_before_agent_probe(connection, config, &job.r#ref) {
-            Ok(_record) => {}
-            Err(probe_error) => {
-                eprintln!(
-                    "[thala] before-agent isolation probe failed for {}@{}: {probe_error}",
-                    job.r#ref.job, job.r#ref.attempt
-                );
-                doctor_entries.push(DoctorEntry {
-                    kind: thala_domain::projection::DoctorKind::ProbeResultRejected,
-                    claim: Some(job.claim.clone()),
-                    job: Some(job.r#ref.clone()),
-                    detail: format!("before-agent 探針失敗：{probe_error}"),
-                });
-            }
-        }
+    if config.deployment == crate::config::DeploymentKind::Container
+        && !crate::isolation_run::before_agent_allows_spawn(
+            connection,
+            config,
+            &job.r#ref,
+            &job.claim,
+            doctor_entries,
+        )
+    {
+        isolate_unlaunched(
+            connection,
+            config,
+            job,
+            &[&runtime_dir, &job_home, &skill_mount],
+        )?;
+        thala_store::write::clear_launch_pending(connection, &job.r#ref).map_err(store_io)?;
+        return Ok(());
     }
 
     // §13.4 worktree 摘要掛點（WP8-4）：BeforeAgent 檢查點，wrapper 啟動之前。摘要失敗只記 stderr；

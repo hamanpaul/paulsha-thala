@@ -10,6 +10,7 @@
 //!   逾時殺掉探針程序（探針為單一程序、不 fork；見 `kill_probe`）。
 //! - 輸出以 `probe_wire::parse_output`（`deny_unknown_fields`）嚴格解析；不合者回
 //!   [`ProbeError::Rejected`]，**不寫** `isolation_probes`，由呼叫者記 doctor `ProbeResultRejected`。
+//! - [`before_agent_allows_spawn`] 在失敗、逾時、拒收、洩漏或殘留時拒絕 spawn（§9.1(6)）。
 //! - 探針結果只取自 pipe，不採用 job 可寫目錄內的結果檔（F-ISO9）。
 
 use std::collections::BTreeSet;
@@ -34,6 +35,13 @@ use crate::probe_wire::{
 
 /// 探針的固定安裝路徑（`docker/Dockerfile` 的 `/opt/thala/bin`，§13.5 第 16 列）。
 pub(crate) const PROBE_BINARY: &str = "/opt/thala/bin/thala-isolation-probe";
+
+// 測試把正式探針換成假二進位。未設定時 configured_probe_binary 維持正式路徑與降權。
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static PROBE_BINARY_OVERRIDE: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
 
 /// 單次探針的整體逾時（規格 §9.1 第 2 點）。
 pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -287,14 +295,24 @@ fn checkpoint_spec_in(
     // 重用的 peer 清單雖然已驗證，AgentExited 的 expected_names 仍可能增長。
     // 每次都檢查完整輸入；超量回報實際長度與上限，不截斷成不完整的探針證據。
     probe_wire::encode_input(&input).map_err(|error| ProbeError::Input(error.to_string()))?;
+    let (binary, drop_privileges) = configured_probe_binary();
     Ok(ProbeSpec {
-        binary: PathBuf::from(PROBE_BINARY),
+        binary,
         uid,
         gid,
-        drop_privileges: true,
+        drop_privileges,
         timeout: PROBE_TIMEOUT,
         input,
     })
+}
+
+/// 正式路徑固定為 [`PROBE_BINARY`] 並降權。測試覆寫只換二進位並略過 setuid。
+fn configured_probe_binary() -> (PathBuf, bool) {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(binary) = PROBE_BINARY_OVERRIDE.with(|slot| slot.borrow().clone()) {
+        return (binary, false);
+    }
+    (PathBuf::from(PROBE_BINARY), true)
 }
 
 /// §9.1(2)：比較的是 launch 前的 root 視角清單，不是兩次各自的 active peer 集合。
@@ -437,10 +455,8 @@ fn first_name(path: &Path) -> io::Result<String> {
 }
 
 /// 規格 §9.1 第 2 點、§13.4「探針前置」掛點（WP8）：wrapper 啟動前以租約 UID 跑 BeforeAgent 探針，
-/// 寫入 `isolation_probes` 一列。探針本身失敗（`run_probe` 回錯、schema 拒收等）回 `Err`，由
-/// `launch.rs` 記 doctor `ProbeResultRejected` 並**繼續 launch**——探針失敗不阻擋既有 launch 流程
-/// 以外的行為。真正的判定（`Leak`／`Diverged`／…）在 agent 結束、`AgentExited` 列也寫後由
-/// [`job_isolation_verdict`] 完成。
+/// 寫入 `isolation_probes` 一列。呼叫者必須用 [`before_agent_allows_spawn`]：探針失敗、逾時、schema
+/// 拒收，或回報洩漏／殘留時不得 spawn（§9.1(6) stop-the-line）。
 pub(crate) fn run_before_agent_probe(
     connection: &Connection,
     config: &DaemonConfig,
@@ -448,6 +464,95 @@ pub(crate) fn run_before_agent_probe(
 ) -> Result<IsolationProbeRecord, ProbeError> {
     let spec = before_agent_spec(connection, config, job)?;
     record_probe(connection, job, JobCheckpointKind::BeforeAgent, &spec)
+}
+
+/// 測試把正式探針換成假二進位並略過 setuid。未設定時正式路徑不變。
+#[cfg(any(test, feature = "test-support"))]
+#[must_use = "探針路徑覆寫必須留到測試結束才還原"]
+pub fn override_probe_binary_for_test(binary: Option<PathBuf>) -> impl Drop {
+    let previous = PROBE_BINARY_OVERRIDE.with(|slot| slot.replace(binary));
+    struct Guard(Option<PathBuf>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let previous = self.0.take();
+            PROBE_BINARY_OVERRIDE.with(|slot| {
+                *slot.borrow_mut() = previous;
+            });
+        }
+    }
+    Guard(previous)
+}
+
+/// §9.1(6)：BeforeAgent 可繼續 spawn 時回 true。失敗、逾時、schema 拒收、洩漏或殘留回 false，
+/// 並把 doctor 寫進呼叫者的清單與 `daemon-doctor.json`。不寫假的 `isolation_probes` 列。
+pub(crate) fn before_agent_allows_spawn(
+    connection: &Connection,
+    config: &DaemonConfig,
+    job: &JobRef,
+    claim: &thala_domain::ids::ClaimId,
+    doctor_entries: &mut Vec<thala_domain::projection::DoctorEntry>,
+) -> bool {
+    use thala_domain::projection::{DoctorEntry, DoctorKind};
+
+    let refusal = match run_before_agent_probe(connection, config, job) {
+        Ok(record) if record.leaked.is_empty() && record.residue_found == 0 => None,
+        Ok(record) if !record.leaked.is_empty() => Some(DoctorEntry {
+            kind: DoctorKind::IsolationLeak,
+            claim: Some(claim.clone()),
+            job: Some(job.clone()),
+            detail: format!("隔離探針發現洩漏：{}", record.leaked.join(", ")),
+        }),
+        Ok(record) => Some(DoctorEntry {
+            kind: DoctorKind::IsolationLeak,
+            claim: Some(claim.clone()),
+            job: Some(job.clone()),
+            detail: format!("隔離探針發現殘留檔案：{} 筆", record.residue_found),
+        }),
+        Err(error @ ProbeError::Rejected(_)) => Some(DoctorEntry {
+            kind: DoctorKind::ProbeResultRejected,
+            claim: Some(claim.clone()),
+            job: Some(job.clone()),
+            detail: format!("before-agent 探針失敗：{error}"),
+        }),
+        Err(error) => Some(DoctorEntry {
+            kind: DoctorKind::IsolationLeak,
+            claim: Some(claim.clone()),
+            job: Some(job.clone()),
+            detail: format!("缺少隔離探針檢查點紀錄：{error}"),
+        }),
+    };
+    let Some(entry) = refusal else {
+        return true;
+    };
+    eprintln!(
+        "[thala] before-agent isolation probe refused spawn for {}@{}: {}",
+        job.job, job.attempt, entry.detail
+    );
+    record_before_agent_doctor(config, doctor_entries, entry);
+    false
+}
+
+/// 合併既有 `daemon-doctor.json`，避免蓋掉無關條目。寫入失敗仍拒絕 spawn。
+fn record_before_agent_doctor(
+    config: &DaemonConfig,
+    doctor_entries: &mut Vec<thala_domain::projection::DoctorEntry>,
+    entry: thala_domain::projection::DoctorEntry,
+) {
+    if !doctor_entries.contains(&entry) {
+        doctor_entries.push(entry.clone());
+    }
+    let state_dir = Path::new(&config.paths.state_dir);
+    let path = state_dir.join("daemon-doctor.json");
+    let mut stored: Vec<thala_domain::projection::DoctorEntry> = fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    if !stored.contains(&entry) {
+        stored.push(entry);
+        if let Err(error) = crate::envelope_io::write_doctor_entries(state_dir, &stored) {
+            eprintln!("[thala] before-agent isolation doctor write failed: {error}");
+        }
+    }
 }
 
 /// 測試用接線（WP8-3b F-ISO5 integration fixture）：與 [`run_before_agent_probe`] 同路徑，但允許注入
@@ -1386,6 +1491,137 @@ pub(crate) mod tests {
                 job_isolation_verdict(&connection, &job()),
                 IsolationVerdict::Clean
             );
+        }
+    }
+
+    /// §9.1(6) 啟動邊界：探針失敗、逾時、schema 錯誤、洩漏或殘留都不得放行 spawn。
+    /// 乾淨結果才放行。不經 root chown；wrapper 是否被呼叫由 launch 掛點依本函式的回傳值決定。
+    #[test]
+    fn m5_iso5_before_agent_stop_the_line_refuses_launch() {
+        use thala_domain::ids::ClaimId;
+        use thala_domain::projection::{DoctorEntry, DoctorKind};
+
+        let _guard = SCRIPT_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let claim = ClaimId::from("claim-1");
+
+        let run = |dir: &Path, body: Option<&str>| {
+            let connection = seeded_connection();
+            seed_lease(&connection, "job-1:1", "job-1", 39_999, false);
+            let config = peer_config(dir);
+            write_probe_launch(&config, &job());
+            let _override = body.map(|script| {
+                let binary = fake_probe(dir, &format!("cat >/dev/null; {script}"));
+                override_probe_binary_for_test(Some(binary))
+            });
+            let mut doctor = Vec::new();
+            let allow =
+                before_agent_allows_spawn(&connection, &config, &job(), &claim, &mut doctor);
+            let stored: Vec<DoctorEntry> =
+                fs::read(Path::new(&config.paths.state_dir).join("daemon-doctor.json"))
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                    .unwrap_or_default();
+            (allow, doctor, stored, probe_row_count(&connection))
+        };
+
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (allow, doctor, stored, rows) = run(dir.path(), None);
+            assert!(!allow, "探針缺失必須拒絕啟動");
+            assert!(
+                doctor.iter().any(|entry| {
+                    entry.kind == DoctorKind::IsolationLeak
+                        && entry.detail.contains("缺少隔離探針檢查點紀錄")
+                }),
+                "探針缺失應記 IsolationLeak：{doctor:?}"
+            );
+            assert!(
+                stored
+                    .iter()
+                    .any(|entry| entry.kind == DoctorKind::IsolationLeak),
+                "doctor 必須寫入 daemon-doctor.json：{stored:?}"
+            );
+            assert_eq!(rows, 0, "探針失敗不得寫 isolation_probes");
+        }
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (allow, doctor, stored, rows) = run(
+                dir.path(),
+                Some(
+                    r#"echo '{"attempts":1,"denied":0,"leaked":["/peer/secret"],"residue_found":0}'"#,
+                ),
+            );
+            assert!(!allow, "BeforeAgent 洩漏必須拒絕啟動");
+            assert!(
+                doctor.iter().any(|entry| {
+                    entry.kind == DoctorKind::IsolationLeak && entry.detail.contains("/peer/secret")
+                }),
+                "洩漏路徑必須進 doctor：{doctor:?}"
+            );
+            assert!(stored
+                .iter()
+                .any(|entry| entry.kind == DoctorKind::IsolationLeak));
+            assert_eq!(rows, 1, "成功回報的洩漏列必須留下");
+        }
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (allow, doctor, _, rows) = run(
+                dir.path(),
+                Some(r#"echo '{"attempts":0,"denied":0,"leaked":[],"residue_found":2}'"#),
+            );
+            assert!(!allow, "殘留必須拒絕啟動");
+            assert!(
+                doctor.iter().any(|entry| {
+                    entry.kind == DoctorKind::IsolationLeak && entry.detail.contains("殘留")
+                }),
+                "殘留應記 IsolationLeak：{doctor:?}"
+            );
+            assert_eq!(rows, 1);
+        }
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (allow, doctor, _, rows) = run(
+                dir.path(),
+                Some(r#"echo '{"attempts":0,"denied":0,"leaked":[],"residue_found":0,"extra":1}'"#),
+            );
+            assert!(!allow, "schema 錯誤必須拒絕啟動");
+            assert!(
+                doctor
+                    .iter()
+                    .any(|entry| entry.kind == DoctorKind::ProbeResultRejected),
+                "schema 拒收應記 ProbeResultRejected：{doctor:?}"
+            );
+            assert_eq!(rows, 0, "拒收不得寫 isolation_probes");
+        }
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (allow, doctor, _, rows) = run(dir.path(), Some("sleep 5"));
+            assert!(!allow, "探針逾時必須拒絕啟動");
+            assert!(
+                doctor.iter().any(|entry| {
+                    entry.kind == DoctorKind::IsolationLeak && entry.detail.contains("逾時")
+                }),
+                "逾時應記 IsolationLeak：{doctor:?}"
+            );
+            assert_eq!(rows, 0);
+        }
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (allow, doctor, _, rows) = run(
+                dir.path(),
+                Some(r#"echo '{"attempts":0,"denied":0,"leaked":[],"residue_found":0}'"#),
+            );
+            assert!(allow, "乾淨探針必須放行啟動");
+            assert!(
+                doctor.iter().all(|entry| {
+                    entry.kind != DoctorKind::IsolationLeak
+                        && entry.kind != DoctorKind::ProbeResultRejected
+                }),
+                "乾淨探針不得記停線 doctor：{doctor:?}"
+            );
+            assert_eq!(rows, 1, "乾淨結果仍寫 BeforeAgent 列");
         }
     }
 

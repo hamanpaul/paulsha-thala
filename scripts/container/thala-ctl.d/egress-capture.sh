@@ -61,8 +61,28 @@ thala_ctl_egress_capture_signal() {
     || true
 }
 
+# 目標容器在 docker0（bridge）上的 IPv4 位址。擷取範圍只限這個來源（§9.3(1)）：
+# 容器未執行、未接在 bridge、或位址不是 IPv4 → 失敗，不退回全機擷取。
+thala_ctl_egress_capture_container_addr() {
+  local running="" addr=""
+  running="$(docker inspect --format '{{.State.Running}}' "$THALA_CONTAINER" 2>/dev/null || true)"
+  if [[ "$running" != true ]]; then
+    printf '目標容器未執行或不存在：%s\n' "$THALA_CONTAINER" >&2
+    return 1
+  fi
+  addr="$(docker inspect --format '{{with index .NetworkSettings.Networks "bridge"}}{{.IPAddress}}{{end}}' "$THALA_CONTAINER" 2>/dev/null || true)"
+  if ! python3 -c 'import ipaddress, sys; ipaddress.IPv4Address(sys.argv[1])' "$addr" >/dev/null 2>&1; then
+    printf '目標容器未接在 docker0（bridge）或沒有 IPv4 位址：%s\n' "$THALA_CONTAINER" >&2
+    return 1
+  fi
+  printf '%s\n' "$addr"
+}
+
 thala_ctl_egress_capture_check_tools() {
   local -a missing=()
+  if ! command -v docker >/dev/null 2>&1; then
+    missing+=("docker (Docker CLI)")
+  fi
   if ! command -v conntrack >/dev/null 2>&1; then
     missing+=("conntrack (conntrack-tools)")
   fi
@@ -102,13 +122,22 @@ thala_ctl_egress_capture_abort() {
 # 不依賴 tcpdump 摘要猜測 SNI、不以轉換時鐘補事件時間，也不等 EOF 才交付證據。
 # conntrack 列恆為無名（sni／dns_qname 皆 null）、ClientHello／DNS 另列一筆；JSONL 保留兩種原始列，
 # 同五元組的名稱關聯在判定端完成（thala-daemon trial_sampler::join_connection_names，finding #4）。
+# argv: session source container_addr。只保留來源位址等於目標容器的列（finding #5）：
+# host、其他容器與 dockerd 的流量在這裡丟棄，不進入 JSONL。
 thala_ctl_egress_capture_decode() {
   local py_script
   read -r -d '' py_script <<'PY' || true
 import ipaddress, json, os, re, sys
 from decimal import Decimal
 
-session, source = sys.argv[1:3]
+session, source, target_text = sys.argv[1:4]
+target = ipaddress.IPv4Address(target_text)
+
+def is_target(ip):
+    try:
+        return ipaddress.ip_address(ip) == target
+    except ValueError:
+        return False
 
 def address(ip, port):
     ip = str(ipaddress.ip_address(ip))
@@ -137,6 +166,8 @@ for line in sys.stdin:
         src, dst = src4 or src6, dst4 or dst6
         proto, sport, dport = ("tcp", tcp_src, tcp_dst) if tcp_src else ("udp", udp_src, udp_dst)
         sni, qname = sni.rstrip(".") or None, qname.rstrip(".") or None
+    if not is_target(src):
+        continue
     if not re.fullmatch(r'\d+(?:\.\d+)?', timestamp):
         raise ValueError("capture event has no original timestamp")
     observed = int(Decimal(timestamp) * 1000)
@@ -146,26 +177,26 @@ for line in sys.stdin:
     # One O_APPEND write per line: concurrent sources cannot interleave JSON fragments.
     os.write(1, (json.dumps(record, ensure_ascii=True) + "\n").encode("ascii"))
 PY
-  python3 -u -c "$py_script" "$1" "$2"
+  python3 -u -c "$py_script" "$1" "$2" "$3"
 }
 
 # 在新 session 啟動一條擷取管線並印出 pid；stderr 永不進 jsonl。
 # 父 setsid 立刻結束，所以 thala-ctl 的命令替換不會等擷取結束。
 thala_ctl_egress_capture_spawn() {
-  local jsonl="$1" token="$2" session="$3" source="$4"
-  shift 4
+  local jsonl="$1" token="$2" session="$3" source="$4" container="$5"
+  shift 5
   local pid_file="$jsonl.$token.pid" pid="" i=0
   rm -f -- "$pid_file"
   (umask 077; : >"$jsonl.$token.stderr") || return 1
   export -f thala_ctl_egress_capture_decode
   if ! setsid -f bash -c '
     set -o pipefail
-    pid_file="$1"; jsonl="$2"; token="$3"; session="$4"; source="$5"; shift 5
+    pid_file="$1"; jsonl="$2"; token="$3"; session="$4"; source="$5"; container="$6"; shift 6
     exec 2>>"$jsonl.$token.stderr"
     trap "wait; exit 0" TERM INT
     printf "%s\n" "$$" >"$pid_file"
-    "$@" </dev/null | thala_ctl_egress_capture_decode "$session" "$source" >>"$jsonl"
-    ' _ "$pid_file" "$jsonl" "$token" "$session" "$source" "$@" \
+    "$@" </dev/null | thala_ctl_egress_capture_decode "$session" "$source" "$container" >>"$jsonl"
+    ' _ "$pid_file" "$jsonl" "$token" "$session" "$source" "$container" "$@" \
     </dev/null >/dev/null 2>&1; then
     rm -f -- "$pid_file"
     return 1
@@ -217,6 +248,11 @@ thala_ctl_egress_capture_start() {
   seq=$((${count:-0} + 1))
   printf -v session '%s-%04d' "$(date -u +%Y%m%d%H%M%S)" "$seq"
 
+  # 先凍結目標容器位址；解析失敗時尚未建立 session、jsonl 或任何擷取行程。
+  local container_addr=""
+  container_addr="$(thala_ctl_egress_capture_container_addr)" \
+    || thala_ctl_failed "無法解析目標容器位址，拒絕擷取全機流量"
+
   local jsonl_file="$egress_dir/${session}.jsonl"
   : >"$jsonl_file"
   chmod 0600 -- "$jsonl_file" || thala_ctl_failed "無法設定外連紀錄權限"
@@ -228,8 +264,9 @@ thala_ctl_egress_capture_start() {
 
   # TLS 需完整 TCP stream 才能重組跨封包的 ClientHello；僅輸出 ClientHello／DNS 查詢欄位。
   # -n 禁止擷取工具自身發 DNS，-l 與 python -u 保證 live 交付，不寫 pcap 或 payload。
-  local docker0_bpf='tcp port 443 or tcp port 53 or udp port 53'
-  local eth0_bpf='port 53'
+  # 來源限定目標容器（finding #5）：docker0 只收目標容器發出的 TLS ClientHello 與 DNS 查詢。
+  # 不擷取 eth0：dockerd 上游 DNS 的來源是 host，無法歸到目標容器，也不得成為它的證據。
+  local docker0_bpf="host ${container_addr} and (tcp port 443 or tcp port 53 or udp port 53)"
   local -a fields=(-n -l -Y 'tls.handshake.type == 1 or dns.flags.response == 0'
     -T fields -E separator=/t -E occurrence=f
     -e frame.time_epoch -e ip.src -e ipv6.src -e tcp.srcport -e udp.srcport
@@ -238,24 +275,17 @@ thala_ctl_egress_capture_start() {
   local -a started_pids=()
   local pid=""
 
-  if ! pid="$(thala_ctl_egress_capture_spawn "$jsonl_file" conntrack "$session" conntrack \
+  if ! pid="$(thala_ctl_egress_capture_spawn "$jsonl_file" conntrack "$session" conntrack "$container_addr" \
     sudo -n conntrack -E -e NEW,DESTROY -o timestamp)"; then
     thala_ctl_egress_capture_abort "$jsonl_file" "${started_pids[@]}"
     thala_ctl_failed "無法啟動 conntrack 擷取"
   fi
   started_pids+=("$pid")
 
-  if ! pid="$(thala_ctl_egress_capture_spawn "$jsonl_file" docker0 "$session" tshark \
+  if ! pid="$(thala_ctl_egress_capture_spawn "$jsonl_file" docker0 "$session" tshark "$container_addr" \
     sudo -n tshark -i docker0 -f "$docker0_bpf" "${fields[@]}")"; then
     thala_ctl_egress_capture_abort "$jsonl_file" "${started_pids[@]}"
     thala_ctl_failed "無法啟動 docker0 擷取"
-  fi
-  started_pids+=("$pid")
-
-  if ! pid="$(thala_ctl_egress_capture_spawn "$jsonl_file" eth0 "$session" tshark \
-    sudo -n tshark -i eth0 -f "$eth0_bpf" "${fields[@]}")"; then
-    thala_ctl_egress_capture_abort "$jsonl_file" "${started_pids[@]}"
-    thala_ctl_failed "無法啟動 eth0 擷取"
   fi
   started_pids+=("$pid")
 
@@ -266,6 +296,7 @@ thala_ctl_egress_capture_start() {
       "${tshark_ver:-tshark unknown}" \
       "${kernel_ver:-unknown}"
     printf 'session=%s\n' "$session"
+    printf 'container_addr=%s\n' "$container_addr"
     printf 'pids=%s\n' "${started_pids[*]}"
     printf 'started_unix=%s\n' "$(date +%s)"
   } >"$state_tmp"

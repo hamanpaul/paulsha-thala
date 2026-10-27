@@ -401,12 +401,15 @@ fn m5_egr12_daemon_violation_and_missing_host_evidence() {
 
 struct Capture {
     root: tempfile::TempDir,
+    container: String,
 }
 
 impl Capture {
-    fn start() -> Self {
+    // finding #5：host capture 只收目標容器的來源，因此必須指定真實存在、執行中的目標容器名稱。
+    fn start(container: &str) -> Self {
         let capture = Self {
             root: tempfile::tempdir().unwrap(),
+            container: container.to_owned(),
         };
         let out = capture.ctl("start");
         assert!(out.status.success(), "host capture prerequisites: {out:?}");
@@ -417,6 +420,7 @@ impl Capture {
             .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/container/thala-ctl"))
             .args(["m5", "egress-capture", action])
             .env("THALA_HOST_ROOT", self.root.path())
+            .env("THALA_CONTAINER", &self.container)
             .env("HOME", self.root.path())
             .current_dir(self.root.path())
             .output()
@@ -633,10 +637,7 @@ fn root_case(
     let listener =
         TcpListener::bind((gateway.as_str(), 443)).expect("docker bridge port 443 must be free");
     listener.set_nonblocking(true).unwrap();
-    let capture = Capture::start();
-    std::thread::sleep(Duration::from_secs(2));
-    let window_start = now();
-    let container_name = format!("thala-egr-{}-{}", std::process::id(), window_start);
+    let container_name = format!("thala-egr-{}-{}", std::process::id(), now());
     struct Remove(String);
     impl Drop for Remove {
         fn drop(&mut self) {
@@ -644,24 +645,39 @@ fn root_case(
         }
     }
     let _remove = Remove(container_name.clone());
+    // 目標容器先存在，正式 capture 才能解析它的 bridge 位址；流量以 docker exec 從它的網路命名空間送出。
+    let created = Command::new("docker")
+        .args([
+            "run",
+            "-d",
+            "--pull=never",
+            "--name",
+            &container_name,
+            "--network=bridge",
+            "--user=0",
+            "--cap-drop=ALL",
+            "--cap-add=SETUID",
+            "--cap-add=SETGID",
+            "--security-opt=no-new-privileges",
+            "--entrypoint",
+            "python3",
+            &image,
+            "-c",
+            "import time\ntime.sleep(600)\n",
+        ])
+        .output()
+        .unwrap();
+    assert!(created.status.success(), "target container: {created:?}");
+    let capture = Capture::start(&container_name);
+    std::thread::sleep(Duration::from_secs(2));
+    let window_start = now();
     let mut traffic = Traffic(
         Command::new("docker")
             .args([
-                "run",
-                "--rm",
+                "exec",
                 "-i",
-                "--pull=never",
-                "--name",
                 &container_name,
-                "--network=bridge",
-                "--user=0",
-                "--cap-drop=ALL",
-                "--cap-add=SETUID",
-                "--cap-add=SETGID",
-                "--security-opt=no-new-privileges",
-                "--entrypoint",
                 "python3",
-                &image,
                 "-c",
                 TRAFFIC,
                 &gateway,

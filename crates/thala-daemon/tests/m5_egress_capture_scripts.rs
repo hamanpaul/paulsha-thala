@@ -80,6 +80,25 @@ exec "$@"
 "#,
         );
 
+        // 目標容器解析：只回答 State.Running 與 bridge IPv4；位址與執行狀態可由環境覆寫做反例。
+        create_executable(
+            &bin_dir.join("docker"),
+            r#"#!/usr/bin/env bash
+if [[ -n "${THALA_EGRESS_STUB_LOG:-}" ]]; then
+  printf 'docker %s\n' "$*" >>"$THALA_EGRESS_STUB_LOG"
+fi
+if [[ "$*" == *"State.Running"* ]]; then
+  echo "${THALA_EGRESS_STUB_RUNNING:-true}"
+  exit 0
+fi
+if [[ "$*" == *'"bridge"'* ]]; then
+  echo "${THALA_EGRESS_STUB_CONTAINER_ADDR-172.17.0.2}"
+  exit 0
+fi
+exit 1
+"#,
+        );
+
         let conntrack_stub = bin_dir.join("conntrack");
         create_executable(
             &conntrack_stub,
@@ -203,6 +222,7 @@ fn assert_capture_argv(log: &str) {
             line.starts_with("sudo -n ")
                 && line.contains(" tshark ")
                 && line.contains("-i docker0")
+                && line.contains("host 172.17.0.2")
                 && line.contains("-T fields")
                 && line.contains("tls.handshake.type == 1")
                 && line.contains("-e tls.handshake.extensions_server_name")
@@ -213,13 +233,8 @@ fn assert_capture_argv(log: &str) {
         "docker0 必須只收 TLS ClientHello 與 TCP/UDP 53: {log}"
     );
     assert!(
-        lines.iter().any(|line| {
-            line.starts_with("sudo -n ")
-                && line.contains(" tshark ")
-                && line.contains("-i eth0")
-                && line.contains("port 53")
-        }),
-        "必須另開 eth0 port 53: {log}"
+        lines.iter().all(|line| !line.contains("-i eth0")),
+        "不得擷取 eth0：dockerd 上游 DNS 無法歸到目標容器（§9.3(1) 擷取範圍）: {log}"
     );
     assert!(
         lines
@@ -381,8 +396,12 @@ fn m5_egr_capture_lifecycle_start_stop_status_stub() {
         .collect();
     assert_eq!(
         pids.len(),
-        3,
-        "必須有 conntrack、docker0、eth0 三條擷取: {pids:?}"
+        2,
+        "必須只有 conntrack、docker0 兩條擷取（限定目標容器）: {pids:?}"
+    );
+    assert!(
+        state_content.contains("container_addr=172.17.0.2"),
+        ".state must freeze the target container address: {state_content}"
     );
     for pid in &pids {
         assert!(Path::new("/proc").join(pid).is_dir(), "pid {pid} 必須在跑");
@@ -495,6 +514,43 @@ fn m5_egr_capture_lifecycle_start_stop_status_stub() {
         stdout_stop_idem.starts_with("OK"),
         "stop must be idempotent: {stdout_stop_idem}"
     );
+}
+
+// finding #5：目標容器位址無法解析時拒絕擷取，不退回全機（host／其他容器）擷取。
+#[test]
+fn m5_egr_capture_refuses_unresolved_target_container_stub() {
+    let cases = [
+        ("false", "172.17.0.2"),
+        ("true", ""),
+        ("true", "172.17.0.2;rm"),
+        ("true", "2001:db8::2"),
+    ];
+    for (running, addr) in cases {
+        let env = StubEnv::new();
+        let out = env.run_ctl_env(
+            &["m5", "egress-capture", "start"],
+            &[
+                ("THALA_EGRESS_STUB_RUNNING", running),
+                ("THALA_EGRESS_STUB_CONTAINER_ADDR", addr),
+            ],
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(4),
+            "running={running} addr={addr:?} must fail closed: {out:?}"
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.starts_with("FAILED"), "{stdout}");
+        assert!(
+            !env.thala_host_root.join("audit/egress/.state").exists(),
+            "refused start must not leave a capture session"
+        );
+        let log = env.argv_log();
+        assert!(
+            !log.contains(" conntrack ") && !log.contains(" tshark "),
+            "no capture tool may start without a resolved target: {log}"
+        );
+    }
 }
 
 /// F-EGR8 解析器單元測試：手寫短 TCP 與 QUIC UDP 443 fixture 餵給 transform，
@@ -737,6 +793,9 @@ fn m5_egr8_start_streams_schema_timestamps_sni_and_dns_stub() {
         "[1729814400.090000] [DESTROY] tcp 6 src=172.17.0.2 dst=203.0.113.10 sport=45678 dport=443\n",
         "[1729814400.080000] [NEW] udp 17 30 src=172.17.0.2 dst=198.51.100.1 sport=54321 dport=443\n",
         "[1729814400.081000] [NEW] udp 17 30 src=172.17.0.2 dst=198.51.100.1 sport=0 dport=443\n",
+        // 反例：同時段的其他容器與 host 本機外連，不得成為目標容器的證據。
+        "[1729814400.082000] [NEW] tcp 6 120 SYN_SENT src=172.17.0.3 dst=203.0.113.77 sport=45679 dport=443\n",
+        "[1729814400.083000] [NEW] tcp 6 120 SYN_SENT src=192.0.2.2 dst=203.0.113.78 sport=45680 dport=443\n",
     )).unwrap();
     // Actual tshark -T fields layout, including empty IPv4/IPv6 and TCP/UDP columns.
     fs::write(
@@ -745,12 +804,9 @@ fn m5_egr8_start_streams_schema_timestamps_sni_and_dns_stub() {
         "1729814400.020999999\t172.17.0.2\t\t45678\t\t203.0.113.10\t\t443\t\tblocked.example\t\n",
         "1729814400.030000000\t172.17.0.2\t\t\t53125\t1.1.1.1\t\t\t53\t\tudp.example\n",
         "1729814400.040000000\t\t2001:db8::2\t53126\t\t\t2001:db8::53\t53\t\t\ttcp6.example\n",
+        // 反例：其他容器的 DNS 查詢（BPF 已排除，解析端仍必須再排除）。
+        "1729814400.045000000\t172.17.0.3\t\t\t53128\t1.1.1.1\t\t\t53\t\tother.example\n",
     ),
-    )
-    .unwrap();
-    fs::write(
-        input.join("eth0"),
-        "1729814400.050000000\t192.0.2.2\t\t53127\t\t1.1.1.1\t\t53\t\t\tupstream.example\n",
     )
     .unwrap();
     for tool in ["conntrack", "tshark"] {
@@ -767,8 +823,6 @@ if [[ '{tool}' == conntrack ]]; then
   cat "$THALA_EGRESS_FIXTURE/conntrack"
 elif [[ "$*" == *'-i docker0'* ]]; then
   cat "$THALA_EGRESS_FIXTURE/docker0"
-else
-  cat "$THALA_EGRESS_FIXTURE/eth0"
 fi
 while true; do sleep 1; done
 "#
@@ -785,7 +839,7 @@ while true; do sleep 1; done
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let events = loop {
         let events = load_host_events(&egress).expect("start must write only fixed-schema JSONL");
-        if events.len() >= 8 {
+        if events.len() >= 6 {
             break events;
         }
         assert!(
@@ -794,10 +848,17 @@ while true; do sleep 1; done
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
+    // 目標容器 172.17.0.2 的 conntrack 4 筆 + docker0 2 筆；其餘來源全部排除。
     assert_eq!(
         events.len(),
-        8,
-        "each source event retains its original time"
+        6,
+        "only target-container events are retained, each with its original time"
+    );
+    assert!(
+        events
+            .iter()
+            .all(|e| e.container_addr.starts_with("172.17.0.2:")),
+        "host、其他容器與 dockerd 上游流量不得進入目標容器證據: {events:?}"
     );
     assert!(events
         .iter()
@@ -817,14 +878,18 @@ while true; do sleep 1; done
     assert!(events
         .iter()
         .any(|e| e.proto == "udp" && e.container_addr == "172.17.0.2:0"));
-    for (name, proto, source) in [
-        ("udp.example", "udp", "172.17.0.2:53125"),
-        ("tcp6.example", "tcp", "[2001:db8::2]:53126"),
-        ("upstream.example", "tcp", "192.0.2.2:53127"),
-    ] {
-        assert!(events.iter().any(|e| e.dns_qname.as_deref() == Some(name)
-            && e.proto == proto
-            && e.container_addr == source));
+    assert!(events
+        .iter()
+        .any(|e| e.dns_qname.as_deref() == Some("udp.example")
+            && e.proto == "udp"
+            && e.container_addr == "172.17.0.2:53125"));
+    for excluded in ["tcp6.example", "other.example", "upstream.example"] {
+        assert!(
+            !events
+                .iter()
+                .any(|e| e.dns_qname.as_deref() == Some(excluded)),
+            "{excluded} 不屬於目標容器，不得被擷取: {events:?}"
+        );
     }
     assert_live_capture_verdict(&events, (1729814400000, 1729814400100), "blocked.example");
     assert_capture_argv(&env.argv_log());
@@ -846,7 +911,7 @@ while true; do sleep 1; done
         .map(|e| e.unwrap().path())
         .filter(|p| p.extension().is_some_and(|e| e == "stderr"))
         .collect();
-    assert_eq!(diagnostics.len(), 3);
+    assert_eq!(diagnostics.len(), 2);
     for path in diagnostics {
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
@@ -1060,18 +1125,25 @@ fn m5_egr8_short_connection_and_quic_caught_by_host_capture() {
     assert!(gateway.status.success(), "{gateway:?}");
     let gateway = String::from_utf8(gateway.stdout).unwrap().trim().to_owned();
     let root = tempfile::tempdir().unwrap();
-    let out = real_capture_ctl(root.path(), "start");
+    let target = format!("wp18-egress-target-{}", std::process::id());
+    let other = format!("wp18-egress-other-{}", std::process::id());
+    start_sleeper(&image, &target);
+    start_sleeper(&image, &other);
+    let _containers = ContainerCleanup(vec![target.clone(), other.clone()]);
+    let target_ip = container_bridge_ip(&target);
+    let other_ip = container_bridge_ip(&other);
+    let out = real_capture_ctl(root.path(), &target, "start");
     assert!(
         out.status.success(),
         "host tools/sudo must be ready: {out:?}"
     );
-    struct StopCapture<'a>(&'a Path);
+    struct StopCapture<'a>(&'a Path, &'a str);
     impl Drop for StopCapture<'_> {
         fn drop(&mut self) {
-            let _ = real_capture_ctl(self.0, "stop");
+            let _ = real_capture_ctl(self.0, self.1, "stop");
         }
     }
-    let stop = StopCapture(root.path());
+    let stop = StopCapture(root.path(), &target);
     let listener = std::net::TcpListener::bind((gateway.as_str(), 443))
         .expect("host bridge port 443 must be free");
     listener.set_nonblocking(true).unwrap();
@@ -1106,8 +1178,7 @@ fn m5_egr8_short_connection_and_quic_caught_by_host_capture() {
         .as_millis() as u64;
     let blocked = "wp18-capture.invalid";
     let traffic = Command::new("docker").args([
-        "run", "--rm", "--pull=never", "--network=bridge", "--cap-drop=ALL", "--security-opt", "no-new-privileges",
-        "--entrypoint", "python3", &image, "-c", r#"
+        "exec", &target, "python3", "-c", r#"
 import socket, ssl, sys
 host, name = sys.argv[1:3]
 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
@@ -1121,6 +1192,19 @@ with socket.create_connection((host, 443), timeout=3) as tcp:
         pass  # Local listener consumes ClientHello; no certificate or API is used.
 "#, &gateway, blocked,
     ]).output().unwrap();
+    // 反例：同一個 bridge 上的其他容器送出 UDP 443，不得出現在目標容器的紀錄。
+    let other_traffic = Command::new("docker")
+        .args([
+            "exec",
+            &other,
+            "python3",
+            "-c",
+            "import socket, sys\nwith socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:\n    udp.sendto(b'wp18-other', (sys.argv[1], 443))\n",
+            &gateway,
+        ])
+        .output()
+        .unwrap();
+    assert!(other_traffic.status.success(), "{other_traffic:?}");
     server.join().unwrap();
     assert!(
         traffic.status.success(),
@@ -1151,20 +1235,80 @@ with socket.create_connection((host, 443), timeout=3) as tcp:
         .unwrap()
         .as_millis() as u64;
     assert_live_capture_verdict(&events, (start_ms, end_ms), blocked);
-    let out = real_capture_ctl(root.path(), "stop");
+    let out = real_capture_ctl(root.path(), &target, "stop");
     assert!(out.status.success(), "stop: {out:?}");
     let final_events = load_host_events(&egress).expect("stopped capture schema");
     assert!(final_events
         .iter()
         .any(|e| e.sni.as_deref() == Some(blocked)));
+    assert!(
+        final_events
+            .iter()
+            .all(|e| e.container_addr.starts_with(&format!("{target_ip}:"))),
+        "只能記到目標容器 {target_ip}: {final_events:?}"
+    );
+    assert!(
+        !final_events
+            .iter()
+            .any(|e| e.container_addr.starts_with(&format!("{other_ip}:"))),
+        "其他容器 {other_ip} 的外連不得進入目標容器紀錄: {final_events:?}"
+    );
     drop(stop);
 }
 
-fn real_capture_ctl(root: &Path, action: &str) -> std::process::Output {
+// 需 root 驗收用：以命名容器作為目標，流量一律經 docker exec 從目標容器網路命名空間送出。
+fn start_sleeper(image: &str, name: &str) {
+    let out = Command::new("docker")
+        .args([
+            "run",
+            "-d",
+            "--name",
+            name,
+            "--pull=never",
+            "--network=bridge",
+            "--cap-drop=ALL",
+            "--security-opt",
+            "no-new-privileges",
+            "--entrypoint",
+            "python3",
+            image,
+            "-c",
+            "import time\ntime.sleep(600)\n",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "start {name}: {out:?}");
+}
+
+fn container_bridge_ip(name: &str) -> String {
+    let out = Command::new("docker")
+        .args([
+            "inspect",
+            "--format",
+            r#"{{with index .NetworkSettings.Networks "bridge"}}{{.IPAddress}}{{end}}"#,
+            name,
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "inspect {name}: {out:?}");
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+struct ContainerCleanup(Vec<String>);
+impl Drop for ContainerCleanup {
+    fn drop(&mut self) {
+        for name in &self.0 {
+            let _ = Command::new("docker").args(["rm", "-f", name]).output();
+        }
+    }
+}
+
+fn real_capture_ctl(root: &Path, container: &str, action: &str) -> std::process::Output {
     Command::new("bash")
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/container/thala-ctl"))
         .args(["m5", "egress-capture", action])
         .env("THALA_HOST_ROOT", root)
+        .env("THALA_CONTAINER", container)
         .env("HOME", root)
         .current_dir(root)
         .output()

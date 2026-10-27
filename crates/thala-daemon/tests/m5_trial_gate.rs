@@ -2303,6 +2303,52 @@ fn m5_pre7_preflight_reads_freeze_draft_before_install() {
     );
 }
 
+/// §1.7 第 4、5、6、13、15、16 項：無 active 凍結時改以凍結草稿判定（審查 #2b）。
+const DRAFT_ROUTE_CHECKS: [&str; 6] = [
+    "copilot_state",
+    "harness_discovery",
+    "quota_snapshot",
+    "trial_branch",
+    "tier_coverage",
+    "credential_scope",
+];
+
+#[test]
+fn m5_pre7_freeze_draft_alone_passes_route_checks_without_active_freeze() {
+    // 只有草稿（無 active 凍結）：六項以草稿判定全 Pass；rc_build_id 仍只看 active 凍結（Note，不擋）。
+    let site = Site::new(true);
+    let bundle = FreezeBundle::valid(&site);
+    record_egress_sample(&site, unix_ms());
+    let mut host = preflight_host(&site);
+    host["freeze_draft"] = serde_json::to_value(&bundle.freeze).expect("草稿 JSON");
+    let view = preflight_view(&site, &host);
+    for kind in DRAFT_ROUTE_CHECKS {
+        assert_eq!(preflight_check(&view, kind).0, "pass", "{kind}: {view}");
+    }
+    assert_eq!(preflight_check(&view, "rc_build_id").0, "note", "{view}");
+    assert_eq!(preflight_check(&view, "load").0, "note", "{view}");
+    assert_eq!(view["ready"], true, "{view}");
+    assert_eq!(freeze_rows(&site.config), 0);
+}
+
+#[test]
+fn m5_pre7_route_checks_fail_without_active_freeze_or_valid_draft() {
+    // 兩者皆無、或草稿無法解析：六項一律 Fail（路由未知，不得放行）。
+    let site = Site::new(true);
+    record_egress_sample(&site, unix_ms());
+    let view = preflight_view(&site, &preflight_host(&site));
+    for kind in DRAFT_ROUTE_CHECKS {
+        assert_eq!(preflight_check(&view, kind).0, "fail", "{kind}: {view}");
+    }
+    let mut host = preflight_host(&site);
+    host["freeze_draft"] = json!("{");
+    let view = preflight_view(&site, &host);
+    for kind in DRAFT_ROUTE_CHECKS {
+        assert_eq!(preflight_check(&view, kind).0, "fail", "{kind}: {view}");
+    }
+    assert_eq!(view["ready"], false, "{view}");
+}
+
 #[test]
 fn m5_pre6_credential_scope_rejects_false_green_on_missing_or_invalid_credentials() {
     let site = Site::new(true);

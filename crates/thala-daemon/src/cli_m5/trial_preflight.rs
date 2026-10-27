@@ -158,6 +158,11 @@ fn readiness_with_egress(
     use ReadinessCheckKind::*;
     use ReadinessOutcomeKind::{Fail, Note, Pass};
     let freeze = facts.freeze.as_ref();
+    // §1.7 第 4、5、6、13、15、16 項：尚無 active 凍結（J14 之前）時改以凍結草稿判定；兩者皆無則各項 Fail。
+    let planned = freeze.or(match &facts.freeze_draft {
+        FreezeDraft::Loaded(draft) => Some(draft.as_ref()),
+        FreezeDraft::Missing | FreezeDraft::Invalid => None,
+    });
     let egress_samples = facts.egress_samples.as_slice();
     let rc = match (&host.source_tree, host.build_id) {
         (Some(tree), Some(build)) if !tree.trim().is_empty() => match freeze {
@@ -253,7 +258,7 @@ fn readiness_with_egress(
         if schema_ok { Pass } else { Fail },
         "schema_compat 需含 (6,6,6)".into(),
     );
-    let quota = quota_readiness(host, freeze);
+    let quota = quota_readiness(host, planned);
     let egress_sampler = if egress_samples
         .iter()
         .any(|sample| is_recent(Some(sample.observed_unix_ms), now_unix_ms))
@@ -296,10 +301,10 @@ fn readiness_with_egress(
         (ClockSkew, clock),
         (JudgmentProvider, flag(host.judgment, "judgment")),
     ];
-    checks.push((TrialBranch, trial_branch_readiness(host, freeze)));
+    checks.push((TrialBranch, trial_branch_readiness(host, planned)));
     checks.push((
         TierCoverage,
-        tier_coverage_readiness(freeze, &facts.tier_sets, &facts.discovery),
+        tier_coverage_readiness(planned, &facts.tier_sets, &facts.discovery),
     ));
     checks.push((
         FollowUpPolicy,
@@ -311,15 +316,15 @@ fn readiness_with_egress(
     ));
     checks.push((
         CopilotState,
-        copilot_state_readiness(host, freeze, &facts.discovery),
+        copilot_state_readiness(host, planned, &facts.discovery),
     ));
     checks.push((
         HarnessDiscovery,
-        harness_discovery_readiness(host, freeze, &facts.discovery),
+        harness_discovery_readiness(host, planned, &facts.discovery),
     ));
     checks.push((
         CredentialScope,
-        credential_scope_readiness(host, freeze, &facts.discovery),
+        credential_scope_readiness(host, planned, &facts.discovery),
     ));
     checks.sort_by_key(|(kind, _)| *kind);
     evaluate_readiness(
@@ -536,6 +541,12 @@ fn copilot_state_readiness(
     discovery: &[DiscoveryRecord],
 ) -> (ReadinessOutcomeKind, String) {
     use ReadinessOutcomeKind::{Fail, Note, Pass};
+    if freeze.is_none() {
+        return (
+            Fail,
+            "copilot 狀態缺少 active 凍結與凍結草稿（route_version）".into(),
+        );
+    }
     let copilot_rec = discovery
         .iter()
         .rfind(|r| r.harness == HarnessKind::Copilot);
@@ -589,6 +600,12 @@ fn harness_discovery_readiness(
     discovery: &[DiscoveryRecord],
 ) -> (ReadinessOutcomeKind, String) {
     use ReadinessOutcomeKind::{Fail, Pass};
+    if freeze.is_none() {
+        return (
+            Fail,
+            "harness discovery 缺少 active 凍結與凍結草稿（route_version）".into(),
+        );
+    }
     let claude_ok = discovery.iter().any(|r| {
         r.harness == HarnessKind::Claude
             && r.cli_present
@@ -717,6 +734,12 @@ fn credential_scope_readiness(
 ) -> (ReadinessOutcomeKind, String) {
     use ReadinessOutcomeKind::{Fail, Pass};
 
+    if freeze.is_none() {
+        return (
+            Fail,
+            "FAIL credential_scope（缺少 active 凍結與凍結草稿，無法判定路由）".into(),
+        );
+    }
     let has_scope_signoff = host
         .branch_protection_signoffs
         .as_deref()

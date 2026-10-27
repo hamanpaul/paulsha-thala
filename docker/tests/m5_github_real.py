@@ -29,6 +29,9 @@ ESTIMATE = {
 HOUR_LIMIT = 20
 STATUS_CALLS = 100
 SERVICE_POLLS = 120
+BUDGET_WATCH_POLLS = 24
+BUDGET_WATCH_SECS = 5
+FORGE_WAIT_ACTION = '等待外部 snapshot'
 TOKEN_SHAPES = (
     re.compile('gh[pousr]' + '_'),
     re.compile('github' + '_pat_'),
@@ -49,6 +52,10 @@ try:
         "SELECT requested_seq, served_seq FROM forge_refresh_requests "
         "WHERE object_key = 'provider:github' AND reason = 'manual' "
         "ORDER BY requested_seq DESC LIMIT 1").fetchone()
+    dependency = connection.execute(
+        "SELECT DISTINCT claim_id FROM forge_refresh_requests "
+        "WHERE served_seq IS NULL AND reason = 'dependency' AND claim_id IS NOT NULL "
+        "ORDER BY claim_id").fetchall()
 finally:
     connection.close()
 account = ''
@@ -70,6 +77,7 @@ print(json.dumps({
     'manual_seq': None if manual is None else int(manual[0]),
     'manual_served': bool(manual is not None and manual[1] is not None),
     'account': account,
+    'forge_dependency_claims': [row[0] for row in dependency],
 }, sort_keys=True))
 '''
 NO_304_NOTE = (
@@ -183,6 +191,9 @@ def read_observe(executor, container):
         raise ObserveError('manual_seq')
     if not isinstance(payload.get('manual_served'), bool):
         raise ObserveError('manual_served')
+    claims = payload.get('forge_dependency_claims')
+    if not isinstance(claims, list) or not all(isinstance(item, str) for item in claims):
+        raise ObserveError('forge_dependency_claims')
     return payload
 
 
@@ -252,25 +263,43 @@ def find_claim(status, claim_id):
     return None
 
 
+def actions_of(claim):
+    actions = (claim.get('rendered') or {}).get('actions') if isinstance(claim, dict) else None
+    return actions if isinstance(actions, list) else []
+
+
 def is_waiting(claim):
-    if not isinstance(claim, dict) or claim.get('closed') is True:
+    # 等待必須是整個 claim 的狀態：closed 必為 False，每個 action 都是等待，沒有執行中或待啟動的 job。
+    if not isinstance(claim, dict) or claim.get('closed') is not False:
         return False
-    actions = (claim.get('rendered') or {}).get('actions') or []
-    if not isinstance(actions, list):
+    actions = actions_of(claim)
+    if not actions or not all(isinstance(item, str) and item.startswith('等待') for item in actions):
         return False
-    waiting = [item for item in actions if isinstance(item, str) and item.startswith('等待')]
-    return bool(waiting) and not (claim.get('running_jobs') or [])
+    return not (claim.get('running_jobs') or claim.get('pending_launch'))
 
 
-def is_progressing(claim):
-    if not isinstance(claim, dict):
+def is_forge_waiting(claim, claim_id, dependency_claims):
+    # 相依 claim 必須同時符合：rendered 為外部 snapshot 等待，且 store 有屬於它、仍未服務的
+    # dependency forge 請求。只看等待文字分不出 forge 耗盡與授權、容量等其他等待，兩者缺一不可。
+    return is_waiting(claim) and FORGE_WAIT_ACTION in actions_of(claim) and claim_id in dependency_claims
+
+
+def progress_mark(claim):
+    jobs = (claim.get('running_jobs') or []) + (claim.get('pending_launch') or [])
+    return [claim.get('facts_seq'), sorted(json.dumps(job, sort_keys=True) for job in jobs)]
+
+
+def progressed(claims):
+    # 無關 claim 必須在整個觀測窗內保持未結案，且 facts_seq 或 job 集合至少變動一次。
+    # 全域停派時 ready job 會留在 pending_launch、facts 不變，這裡判定為沒有進展。
+    if not claims:
         return False
-    if claim.get('closed') is True:
-        return True
-    if claim.get('running_jobs') or claim.get('pending_launch'):
-        return True
-    actions = (claim.get('rendered') or {}).get('actions') or []
-    return any(isinstance(item, str) and not item.startswith('等待') for item in actions)
+    for claim in claims:
+        if not isinstance(claim, dict) or claim.get('closed') is not False:
+            return False
+        if not all(isinstance(claim.get(key) or [], list) for key in ('running_jobs', 'pending_launch')):
+            return False
+    return len({json.dumps(progress_mark(claim)) for claim in claims}) > 1
 
 
 def budget_exhausted(body):
@@ -333,7 +362,7 @@ def run_fixture(args, executor, sleep, clock):
     if fixture == 's8_real_conditional_refresh_304_reuses_snapshot':
         return run_refresh(args, executor, sleep, clock, account, image_id, build_id, started, observed)
     if fixture == 's8_real_budget_exhausted_defers_only_dependent':
-        return run_budget(args, executor, clock, account, image_id, build_id, started, before)
+        return run_budget(args, executor, sleep, clock, account, image_id, build_id, started, before)
     return run_monitor(args, executor, clock, account, image_id, build_id, started, before)
 
 
@@ -370,30 +399,44 @@ def refresh_once(executor, container, previous, account, sleep):
     return wait_served(executor, container, previous, account, sleep)
 
 
-def run_budget(args, executor, clock, account, image_id, build_id, started, before):
+def run_budget(args, executor, sleep, clock, account, image_id, build_id, started, before):
     doctor = run_thala(executor, ['thala-ctl', 'exec', 'doctor', '--json'], account)
-    status = run_thala(executor, ['thala-ctl', 'exec', 'status', '--json'], account)
+    doctor_body = unwrap_json(doctor)
+    bodies = []
+    for index in range(BUDGET_WATCH_POLLS):
+        if index:
+            sleep(BUDGET_WATCH_SECS)
+        body = unwrap_json(run_thala(executor, ['thala-ctl', 'exec', 'status', '--json'], account))
+        if body is None:
+            break
+        bodies.append(body)
+    complete = len(bodies) == BUDGET_WATCH_POLLS
     after_payload = read_observe(executor, args.container)
     after = counts_of(after_payload)
-    doctor_body = unwrap_json(doctor)
-    status_body = unwrap_json(status)
+    dependency_claims = after_payload['forge_dependency_claims']
     exhausted = budget_exhausted(doctor_body)
-    dependent = find_claim(status_body, args.dependent_claim) if status_body else None
-    unrelated = find_claim(status_body, args.unrelated_claim) if status_body else None
-    waiting = is_waiting(dependent)
-    progressing = is_progressing(unrelated)
+    dependent_views = [find_claim(body, args.dependent_claim) for body in bodies]
+    unrelated_views = [find_claim(body, args.unrelated_claim) for body in bodies]
+    waiting = complete and all(is_waiting(view) for view in dependent_views) and is_forge_waiting(
+        dependent_views[-1], args.dependent_claim, dependency_claims)
+    progressing = complete and progressed(unrelated_views)
     if exhausted and waiting and progressing:
-        verdict, note = 'PASS', 'doctor 出現 ForgeBudgetExhausted；相依 claim 為 waiting；無關 claim 照常前進。'
+        verdict, note = 'PASS', (
+            'doctor 出現 ForgeBudgetExhausted；相依 claim 在整個觀測窗為 waiting，且有屬於它、仍未服務的 '
+            'dependency forge 請求；無關 claim 在觀測窗內未結案且有進展。')
     else:
         parts = []
-        if doctor_body is None or status_body is None:
+        if doctor_body is None or not complete:
             parts.append('doctor 或 status 不是 JSON。')
         if not exhausted:
             parts.append('doctor 未出現 ForgeBudgetExhausted。')
         if not waiting:
-            parts.append('相依 claim 不是 waiting。')
+            parts.append('相依 claim 不是 forge 相依的 waiting（需整個觀測窗 open 且只等待、'
+                         '無 running／pending job，rendered 含外部 snapshot 等待，且 store 有屬於它的 '
+                         'pending dependency forge 請求）。')
         if not progressing:
-            parts.append('無關 claim 沒有照常前進。')
+            parts.append('無關 claim 在觀測窗內沒有進展（需未結案，且 facts_seq 或 job 集合有變動）；'
+                         '可能是全域停派。')
         verdict, note = 'FAIL', ''.join(parts)
     return emit(args.out, evidence_for(
         args.fixture, image_id, build_id, started, clock, before, after, verdict, note), account)
@@ -453,6 +496,9 @@ def main(argv=None, *, executor=None, sleep=None, clock=None):
     if args.fixture not in FIXTURES:
         parser.print_usage(sys.stderr)
         return 2
+    if args.fixture == FIXTURES[1] and args.dependent_claim == args.unrelated_claim:
+        parser.print_usage(sys.stderr)
+        return 2
     if executor is None:
         executor = make_executor(args.container)
     try:
@@ -488,6 +534,7 @@ class Scripted:
             'requests': self.requests,
             'snapshots': self.snapshots,
             'window_start_unix': 1_700_000_000,
+            'forge_dependency_claims': [] if self.mode == 'ghr5-authz' else ['dep-claim'],
         }
 
     def __call__(self, argv, input=None, timeout=180):
@@ -554,13 +601,24 @@ class Scripted:
             self.requests += 1
         if self.mode == 'leak-token':
             return CommandResult(0, 'OK thala 命令完成\n' + ('github' + '_pat_' + 'selftest') + '\n', '')
-        body = {'claims': [
-            {'claim': 'dep-claim', 'closed': False,
-             'rendered': {'actions': ['等待外部 snapshot']}, 'running_jobs': [], 'pending_launch': []},
-            {'claim': 'other-claim', 'closed': False,
-             'rendered': {'actions': ['啟動 job planning']},
-             'running_jobs': [{'job': 'job-1', 'attempt': 1}], 'pending_launch': []},
-        ], 'degraded': False}
+        dependent = {'claim': 'dep-claim', 'closed': False, 'facts_seq': 7,
+                     'rendered': {'actions': ['等待外部 snapshot']},
+                     'running_jobs': [], 'pending_launch': []}
+        other = {'claim': 'other-claim', 'closed': False, 'facts_seq': 20,
+                 'rendered': {'actions': ['啟動 job planning']},
+                 'running_jobs': [{'job': 'job-1', 'attempt': 1}], 'pending_launch': []}
+        if self.mode == 'ghr5-authz':
+            dependent['rendered'] = {'actions': ['等待 agent 容量']}
+        if self.mode == 'ghr5-pass':
+            other['facts_seq'] = 20 + self.status_calls
+        if self.mode == 'ghr5-closed':
+            other = {'claim': 'other-claim', 'closed': True, 'facts_seq': 20,
+                     'rendered': {'actions': []}, 'running_jobs': [], 'pending_launch': []}
+        if self.mode == 'ghr5-global-stop':
+            other = {'claim': 'other-claim', 'closed': False, 'facts_seq': 20,
+                     'rendered': {'actions': ['啟動 job planning']}, 'running_jobs': [],
+                     'pending_launch': [{'job': 'job-2', 'attempt': 1}]}
+        body = {'claims': [dependent, other], 'degraded': False}
         return CommandResult(0, 'OK thala 命令完成\n' + json.dumps(body, ensure_ascii=False) + '\n', '')
 
 
@@ -624,6 +682,12 @@ def self_test():
              ('--dependent-claim', 'dep-claim', '--unrelated-claim', 'other-claim'), 3, 'REFUSED', False),
             ('ghr6-pass', 's8_real_monitor_queries_zero_api_calls', 2, (), 0, 'PASS', True),
             ('ghr6-fail', 's8_real_monitor_queries_zero_api_calls', 2, (), 1, 'FAIL', True),
+            ('ghr5-closed', 's8_real_budget_exhausted_defers_only_dependent', 0,
+             ('--dependent-claim', 'dep-claim', '--unrelated-claim', 'other-claim'), 1, 'FAIL', True),
+            ('ghr5-global-stop', 's8_real_budget_exhausted_defers_only_dependent', 0,
+             ('--dependent-claim', 'dep-claim', '--unrelated-claim', 'other-claim'), 1, 'FAIL', True),
+            ('ghr5-authz', 's8_real_budget_exhausted_defers_only_dependent', 0,
+             ('--dependent-claim', 'dep-claim', '--unrelated-claim', 'other-claim'), 1, 'FAIL', True),
         )
         for mode, fixture, requests, extra, expect, verdict, allows_thala in cases:
             code, visible, files, executor = run_scripted(mode, fixture, requests, extra)
@@ -656,12 +720,24 @@ def self_test():
                     failures.append('ghr4-note')
             if mode == 'ghr5-fail' and 'ForgeBudgetExhausted' not in body['note']:
                 failures.append('ghr5-note')
+            if mode in ('ghr5-closed', 'ghr5-global-stop') and '無關 claim' not in body['note']:
+                failures.append(mode + '-note')
+            if mode == 'ghr5-authz' and '相依 claim' not in body['note']:
+                failures.append('ghr5-authz-note')
             if mode == 'ghr6-pass' and executor.status_calls != STATUS_CALLS:
                 failures.append('ghr6-count')
             if mode == 'ghr6-fail' and body['after']['requests'] == body['before']['requests']:
                 failures.append('ghr6-delta')
             if verdict == 'REFUSED' and '20' not in body['note']:
                 failures.append(mode + '-limit')
+        same = io.StringIO()
+        with redirect_stdout(io.StringIO()), redirect_stderr(same):
+            same_code = main([FIXTURES[1], '--container', 'fixture-container', '--out', 'unused-out',
+                              '--dependent-claim', 'x', '--unrelated-claim', 'x'],
+                             executor=Scripted('ghr5-pass', 0), sleep=lambda _s: None,
+                             clock=lambda: 1_700_000_000)
+        if same_code != 2:
+            failures.append('same-claim-args')
         code, visible, files, executor = run_scripted('leak-token', FIXTURES[0], 0)
         sample = 'gh' + 'p_' + 'selftest'
         if code != 4 or files or sample in visible or 'output_scan refused' not in visible:

@@ -37,8 +37,8 @@ def main() -> int:
     ):
         bin_path = args.bin_dir / name
         if not bin_path.exists():
-            # If the harness version variable is not in versions.env, it is omitted.
-            if variable not in expected:
+            # copilot (M5) is omitted only when versions.env does not lock it; other harnesses stay fail-closed.
+            if name == "copilot" and variable not in expected:
                 continue
             # agy is the only optional harness: O-02 vendor file absent (thala.harness-absent).
             # pi is installed from docker/harness/package-lock.json like codex and claude.

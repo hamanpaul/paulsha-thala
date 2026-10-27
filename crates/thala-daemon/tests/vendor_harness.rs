@@ -701,3 +701,41 @@ fn vendor_ci_harness_wrappers_generates_copilot_fake_wrapper_version() {
         serde_json::from_slice(&std::fs::read(&versions_json).unwrap()).unwrap();
     assert_eq!(versions["copilot"], "copilot 1.0.92");
 }
+
+#[test]
+fn vendor_generate_harness_versions_fails_closed_when_codex_missing_from_env_and_image() {
+    let temp = tempfile::tempdir().unwrap();
+    let bin_dir = temp.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let status = Command::new("python3")
+        .arg(repo_root().join("docker/generate-ci-harness-wrappers.py"))
+        .arg("--versions-env")
+        .arg(repo_root().join("docker/versions.env"))
+        .arg("--bin-dir")
+        .arg(&bin_dir)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    std::fs::remove_file(bin_dir.join("codex")).unwrap();
+    let env_without_codex: String =
+        std::fs::read_to_string(repo_root().join("docker/versions.env"))
+            .unwrap()
+            .lines()
+            .filter(|line| !line.starts_with("CODEX_VERSION="))
+            .map(|line| format!("{line}\n"))
+            .collect();
+    let env_path = temp.path().join("versions.env");
+    std::fs::write(&env_path, env_without_codex).unwrap();
+    let output = Command::new("python3")
+        .arg(repo_root().join("docker/generate-harness-versions.py"))
+        .arg("--versions-env")
+        .arg(&env_path)
+        .arg("--bin-dir")
+        .arg(&bin_dir)
+        .arg("--output")
+        .arg(temp.path().join("out.json"))
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("required harness binary missing"));
+}

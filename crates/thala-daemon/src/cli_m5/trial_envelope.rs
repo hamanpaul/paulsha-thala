@@ -84,7 +84,8 @@ pub fn envelope_observe_tick(
 }
 
 /// 偵測帳號層級額度耗盡訊號（§9.6 第 2 點）：
-/// - claude：harvest 解析的 rate_limit_event（Quota 快照 weekly_remaining_pct == Some(0) 或 job_results weekly_quota_exhausted）
+/// - claude：harvest 解析的 rate_limit_event（Quota 快照 weekly_remaining_pct == Some(0) 或 job_results weekly_quota_exhausted）；
+///   失敗標記只採最近一次 Quota 快照之後的終止 job，快照已顯示恢復時較早的標記以快照為準（審查 #3a）
 /// - pi / anthropic profile：pi_dispatchable_remaining（budget.rs:431）為 0
 /// - pi / google-vertex profile：per-profile API budget 為 0 或 Vertex 配額耗盡
 /// - copilot：copilot 回報額度耗盡 marker
@@ -113,8 +114,9 @@ pub fn detect_account_exhausted(
         }
     }
 
-    // 2. Claude 配額快照（harvest 的 rate_limit_event）與最近失敗檢查
+    // 2. Claude 配額快照（harvest 的 rate_limit_event）與其後的失敗檢查
     let mut claude_exhausted = false;
+    let mut claude_snapshot_unix: Option<i64> = None;
     {
         let mut statement = conn.prepare(
             "SELECT body_json FROM snapshots WHERE kind = 'quota' ORDER BY observed_seq DESC",
@@ -127,6 +129,8 @@ pub fn detect_account_exhausted(
                     if q.weekly_remaining_pct == Some(0) || q.five_hour_exhausted {
                         claude_exhausted = true;
                     }
+                    claude_snapshot_unix =
+                        q.observed_unix.and_then(|unix| i64::try_from(unix).ok());
                     break;
                 }
             }
@@ -134,13 +138,16 @@ pub fn detect_account_exhausted(
     }
 
     if !claude_exhausted {
+        // 只採最近一次快照之後終止的 job（審查 #3a）；終止時間未知或快照無時間時不過濾（fail-closed）。
         let mut job_stmt = conn.prepare(
             "SELECT r.failure_class FROM job_results r
              JOIN jobs j ON r.job_id = j.job_id AND r.attempt = j.attempt
+             LEFT JOIN job_result_clock k ON k.job_id = j.job_id AND k.attempt = j.attempt
              WHERE j.agent_harness = 'claude'
+               AND (?1 IS NULL OR k.terminal_unix IS NULL OR k.terminal_unix > ?1)
              ORDER BY r.rowid DESC LIMIT 1",
         )?;
-        let mut job_rows = job_stmt.query([])?;
+        let mut job_rows = job_stmt.query([claude_snapshot_unix])?;
         if let Some(row) = job_rows.next()? {
             let failure: Option<String> = row.get(0)?;
             if failure.as_deref() == Some("weekly_quota_exhausted") {

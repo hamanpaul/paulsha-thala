@@ -3732,6 +3732,77 @@ fn account_quota_exhaustion(conn: &Connection, claim: &ClaimId, harness: &str, m
     .unwrap();
 }
 
+/// 審查 #3a：Claude 的 `weekly_quota_exhausted` 標記只採最近一次 quota 快照之後的事件。
+/// `snapshot` 為 `(weekly_remaining_pct, observed_unix)`；`marker_unix` 為失敗 job 的終止時間。
+fn claude_marker_exhausted(snapshot: Option<(Option<u8>, Option<u64>)>, marker_unix: i64) -> bool {
+    let site = Site::new(true);
+    let mut bundle = FreezeBundle::valid(&site);
+    bundle.freeze.envelope.per_harness = vec![HarnessEnvelopeRecord {
+        harness: HarnessKind::Claude,
+        model: Some("claude-haiku-5-5".into()),
+        profile: None,
+        limit: EnvelopeLimitKind::Requests(100),
+    }];
+    bundle.reseal();
+    install_freeze_direct(&site, &bundle.freeze);
+    let claim = submit_cohort(&site, 1, &full_registry(&site)).expect("cohort claim");
+    let conn = site_connection(&site);
+    if let Some((weekly_remaining_pct, observed_unix)) = snapshot {
+        let quota = thala_domain::resource::SubscriptionAvailability {
+            subscription: "claude-sub-1".into(),
+            agent_model: AgentModel {
+                harness: "claude".into(),
+                model: "claude-haiku-5-5".into(),
+            },
+            weekly_remaining_pct,
+            five_hour_exhausted: false,
+            rate_limited_retry_after_secs: None,
+            credential_ok: true,
+            cli_present: true,
+            weekly_reset_unix: None,
+            five_hour_reset_unix: None,
+            observed_unix,
+            valid_until_unix: None,
+            weekly_observed_unix: None,
+            five_hour_observed_unix: None,
+        };
+        thala_store::write::insert_snapshot_if_changed(
+            &conn,
+            thala_domain::snapshot::SnapshotKind::Quota,
+            thala_domain::snapshot::SnapshotBody::Quota(quota),
+            1000,
+        )
+        .expect("insert claude quota snapshot");
+    }
+    account_quota_exhaustion(&conn, &claim, "claude", "claude-haiku-5-5");
+    conn.execute(
+        "INSERT INTO job_result_clock(job_id, attempt, terminal_unix) VALUES ('external-claude-quota', 1, ?1)",
+        params![marker_unix],
+    )
+    .unwrap();
+    thala_daemon::cli_m5::trial_envelope::detect_account_exhausted(&conn, &site.config)
+        .unwrap()
+        .contains(&(HarnessKind::Claude, None))
+}
+
+/// 審查 #3a：快照已顯示恢復時，較早的失敗標記以快照為準，不判耗盡。
+#[test]
+fn m5_env6_claude_recovered_snapshot_overrides_earlier_quota_marker() {
+    assert!(!claude_marker_exhausted(Some((Some(50), Some(200))), 100));
+}
+
+/// 審查 #3a：快照之後才出現的 `weekly_quota_exhausted` 仍判耗盡。
+#[test]
+fn m5_env6_claude_marker_after_recovered_snapshot_still_exhausts() {
+    assert!(claude_marker_exhausted(Some((Some(50), Some(200))), 300));
+}
+
+/// 審查 #3a：快照沒有觀測時間無法排序，維持既有判定（失敗標記仍計入）。
+#[test]
+fn m5_env6_claude_untimed_recovered_snapshot_keeps_marker_exhausting() {
+    assert!(claude_marker_exhausted(Some((Some(50), None)), 100));
+}
+
 /// 審查 #1a：NoCopilot 路由下 copilot 列（上限 0）視為不適用——略過，不呼叫 `basis_points(used, 0)`
 ///（上限 0 會 fail-closed 錯誤）、也不關閘。Full 路由上限 0 仍為錯誤（另由本檔 / 審查處理）。
 #[test]

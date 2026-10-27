@@ -4896,6 +4896,13 @@ pub(crate) fn apply_authorization(
                             .is_some_and(|previous| previous != model)
                         {
                             Some("SemanticRepair：沿用前次模型")
+                        } else if let Some(tier_reason) = m5_tier_exclusion(
+                            facts,
+                            reconciled.current_source.as_ref(),
+                            &stage_definition,
+                            model,
+                        ) {
+                            Some(tier_reason)
                         } else if !model_independent(facts, reconciled, &stage_definition, model) {
                             Some("未滿足獨立性要求")
                         } else {
@@ -4912,6 +4919,12 @@ pub(crate) fn apply_authorization(
                         &facts.resources,
                         facts.authorization.api_fallback,
                         Units(0),
+                    );
+                    context.tier = m5_tier_selection_trace(
+                        facts,
+                        reconciled.current_source.as_ref(),
+                        &stage_definition,
+                        &excluded,
                     );
                     context.candidates = candidates;
                     context.excluded = excluded;
@@ -6064,19 +6077,24 @@ fn evidence_dispositions(facts: &ClaimFacts, evidence: &Evidence) -> Vec<Finding
 /// §13.4「子 claim 推導段」：`AcceptanceProducer::ChildClaim` 分支（WP16 實作）。
 fn m5_child_claim_producers_hook() {}
 
-/// §13.4「tier 過濾」：在獨立性判定之前排除不合格 tier（WP12）。
+const TIER_REVIEWER_NOT_HIGHER: &str = "tier：reviewer 未高於 builder";
+const TIER_UNKNOWN: &str = "tier：tier 未知";
+const TIER_NO_HEADROOM: &str = "tier：無更高 tier 的可用 reviewer";
+
+/// §13.4「tier 過濾」：在獨立性判定之前排除不合格 tier（WP12）。回傳排除原因；`None` 表示通過。
 ///
 /// `Disabled` 維持 M4。reviewer 且輸出含 `Review` 時，builder 取受審 candidate 的 origin job；
 /// 找不到 candidate 或 builder job 則 fail-closed（等同 `TierUnknown`，不推定同級）。
 /// builder stage 僅在授權、獨立且目前可用的 reviewer 中存在更高 tier 時放行。
-fn m5_tier_filter_hook(
+fn m5_tier_exclusion(
     facts: &ClaimFacts,
     source: Option<&CandidateId>,
     stage: &Stage,
     model: &AgentModel,
-) -> bool {
-    if facts.resources.reviewer_tier_rule == crate::capability::ReviewerTierRuleKind::Disabled {
-        return true;
+) -> Option<&'static str> {
+    let rule = facts.resources.reviewer_tier_rule;
+    if rule == crate::capability::ReviewerTierRuleKind::Disabled {
+        return None;
     }
     if stage.persona == Persona::Builder {
         let independence = match (&facts.workflow.kind, &facts.workflow.params) {
@@ -6097,40 +6115,131 @@ fn m5_tier_filter_hook(
             .filter(|reviewer| m5_reviewer_model_available(facts, reviewer))
             .cloned()
             .collect::<Vec<_>>();
-        return crate::capability::builder_keeps_reviewer_headroom(
-            facts.resources.reviewer_tier_rule,
+        return if crate::capability::builder_keeps_reviewer_headroom(
+            rule,
             facts.resources.capability_tiers.as_ref(),
             model,
             &reviewer_candidates,
-        );
+        ) {
+            None
+        } else {
+            Some(TIER_NO_HEADROOM)
+        };
     }
     if stage.persona != Persona::Reviewer || !stage.outputs.contains(&StageOutput::Review) {
-        return true;
+        return None;
     }
-    let Some(source) = source else {
-        return false;
+    let Some(builder) = m5_review_builder(facts, source) else {
+        return Some(TIER_UNKNOWN);
     };
-    let Some(candidate) = facts
+    match crate::capability::reviewer_tier_verdict(
+        rule,
+        facts.resources.capability_tiers.as_ref(),
+        builder,
+        model,
+    ) {
+        crate::capability::ReviewerTierVerdict::Satisfied { .. }
+        | crate::capability::ReviewerTierVerdict::NotRequired => None,
+        crate::capability::ReviewerTierVerdict::ReviewerNotHigher { .. } => {
+            Some(TIER_REVIEWER_NOT_HIGHER)
+        }
+        crate::capability::ReviewerTierVerdict::TierUnknown { .. } => Some(TIER_UNKNOWN),
+    }
+}
+
+/// review stage 的 builder：受審 candidate 沿 lineage 追溯到的 origin job agent＋model。
+fn m5_review_builder<'a>(
+    facts: &'a ClaimFacts,
+    source: Option<&CandidateId>,
+) -> Option<&'a AgentModel> {
+    let source = source?;
+    let candidate = facts
         .candidates
         .iter()
-        .find(|candidate| &candidate.id == source)
-    else {
-        return false;
+        .find(|candidate| &candidate.id == source)?;
+    let job_ref = candidate_builder_job(candidate, &facts.candidates)?;
+    facts
+        .jobs
+        .iter()
+        .find(|job| &job.r#ref == job_ref)
+        .map(|job| &job.agent_model)
+}
+
+/// §10.2 第 3 點：每次選模的 tier 紀錄，寫進 `FallbackTrace.tier`。`Disabled` 不寫（M4 相容）。
+/// builder stage 的 `downgraded_from` 取被 headroom 排除的候選中 tier 最高者（同 tier 取授權順序第一個）。
+fn m5_tier_selection_trace(
+    facts: &ClaimFacts,
+    source: Option<&CandidateId>,
+    stage: &Stage,
+    excluded: &[(AgentModel, String)],
+) -> Option<crate::capability::TierSelectionTrace> {
+    use crate::capability::{ReviewerTierVerdict, TierSelectionTrace};
+    let rule = facts.resources.reviewer_tier_rule;
+    if rule == crate::capability::ReviewerTierRuleKind::Disabled {
+        return None;
+    }
+    let set = facts.resources.capability_tiers.as_ref();
+    let allowed = &facts.authorization.allowed_agent_models;
+    let tier_set_revision = set.map(|set| set.revision.clone()).unwrap_or_default();
+    if stage.persona == Persona::Builder {
+        let downgraded_from = allowed
+            .iter()
+            .filter(|model| {
+                excluded
+                    .iter()
+                    .any(|(out, reason)| out == *model && reason == TIER_NO_HEADROOM)
+            })
+            .filter_map(|model| {
+                set.and_then(|set| crate::capability::tier_of(set, model))
+                    .map(|tier| (tier, model))
+            })
+            .fold(
+                None,
+                |best: Option<(crate::capability::CapabilityTierKind, &AgentModel)>,
+                 (tier, model)| {
+                    match best {
+                        Some((best_tier, _)) if best_tier >= tier => best,
+                        _ => Some((tier, model)),
+                    }
+                },
+            )
+            .map(|(_, model)| model.clone());
+        return Some(TierSelectionTrace {
+            tier_set_revision,
+            rule,
+            builder: None,
+            verdict_per_candidate: Vec::new(),
+            downgraded_from,
+        });
+    }
+    let review = stage.persona == Persona::Reviewer && stage.outputs.contains(&StageOutput::Review);
+    let builder = if review {
+        m5_review_builder(facts, source)
+    } else {
+        None
     };
-    let Some(builder) = candidate_builder_job(candidate, &facts.candidates)
-        .and_then(|job_ref| facts.jobs.iter().find(|job| &job.r#ref == job_ref))
-    else {
-        return false;
-    };
-    matches!(
-        crate::capability::reviewer_tier_verdict(
-            facts.resources.reviewer_tier_rule,
-            facts.resources.capability_tiers.as_ref(),
-            &builder.agent_model,
-            model,
-        ),
-        crate::capability::ReviewerTierVerdict::Satisfied { .. }
-    )
+    let verdict_per_candidate = allowed
+        .iter()
+        .map(|model| {
+            let verdict = match (review, builder) {
+                (false, _) => ReviewerTierVerdict::NotRequired,
+                (true, Some(builder)) => {
+                    crate::capability::reviewer_tier_verdict(rule, set, builder, model)
+                }
+                (true, None) => ReviewerTierVerdict::TierUnknown {
+                    agent_model: model.clone(),
+                },
+            };
+            (model.clone(), verdict)
+        })
+        .collect();
+    Some(TierSelectionTrace {
+        tier_set_revision,
+        rule,
+        builder: builder.cloned(),
+        verdict_per_candidate,
+        downgraded_from: None,
+    })
 }
 
 fn m5_reviewer_model_available(facts: &ClaimFacts, model: &AgentModel) -> bool {
@@ -6739,7 +6848,7 @@ fn model_independent_for_stage(
     model: &AgentModel,
 ) -> bool {
     // pi API fallback 與 next_available_model 直接呼叫本函式、不經 model_independent。
-    if !m5_tier_filter_hook(facts, source, stage, model) {
+    if m5_tier_exclusion(facts, source, stage, model).is_some() {
         return false;
     }
     if !model_independent_for_facts(facts, source, stage.persona, model) {

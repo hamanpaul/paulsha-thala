@@ -7,7 +7,7 @@ use thala_domain::authorization::{AgentModel, ApiFallback, IndependenceRequireme
 use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
 use thala_domain::capability::{
     CapabilityEvidenceKind, CapabilityTierKind, CapabilityTierSetRecord, ModelCapabilityRecord,
-    ReviewerTierRuleKind,
+    ReviewerTierRuleKind, ReviewerTierVerdict, TierSelectionTrace,
 };
 use thala_domain::facts::ClaimFacts;
 use thala_domain::ids::{AcceptanceCriterionId, BudgetId, StageId};
@@ -392,4 +392,161 @@ fn m5_tier_sonnet_never_builder_under_owner_table() {
         "m5-owner-63 的 Tier3 Sonnet 只當 reviewer，builder 應改選 Tier1 Haiku，actions: {:?}",
         selected.actions()
     );
+}
+
+fn selection_tier_trace(step: &NextStep, stage: &str) -> Option<TierSelectionTrace> {
+    step.selection_traces
+        .get(&StageId::from(stage))
+        .and_then(|trace| trace.tier.clone())
+}
+
+fn builder_stage_tier_trace(step: &NextStep) -> TierSelectionTrace {
+    let stage = step
+        .actions()
+        .iter()
+        .find_map(|action| match action {
+            NextAction::ReadyJob(job) if job.persona == Persona::Builder => Some(job.stage.clone()),
+            _ => None,
+        })
+        .expect("builder ReadyJob 必須存在");
+    step.selection_traces
+        .get(&stage)
+        .and_then(|trace| trace.tier.clone())
+        .expect("builder 選模必須寫入 tier trace")
+}
+
+#[test]
+fn m5_tier_trace_lists_verdicts_for_reviewer_stage() {
+    let facts = review_facts(
+        "tier-trace-reviewer",
+        &haiku(),
+        &[copilot(), argon()],
+        IndependenceRequirement::DifferentAgentModel,
+        Some(owner_63_tiers()),
+    );
+    let step = derive(&facts);
+    assert_eq!(review_models(&step), vec![argon()]);
+
+    let trace = selection_tier_trace(&step, "review").expect("reviewer 選模必須寫入 tier trace");
+    assert_eq!(trace.tier_set_revision, "m5-owner-63");
+    assert_eq!(trace.rule, ReviewerTierRuleKind::ReviewerAboveBuilder);
+    assert_eq!(trace.builder, Some(haiku()));
+    assert_eq!(trace.downgraded_from, None);
+    assert_eq!(
+        trace.verdict_per_candidate,
+        vec![
+            (
+                copilot(),
+                ReviewerTierVerdict::ReviewerNotHigher {
+                    builder: CapabilityTierKind::Tier1,
+                    reviewer: CapabilityTierKind::Tier1,
+                }
+            ),
+            (
+                argon(),
+                ReviewerTierVerdict::Satisfied {
+                    builder: CapabilityTierKind::Tier1,
+                    reviewer: CapabilityTierKind::Tier2,
+                }
+            ),
+        ],
+        "verdict 必須依 allowed_agent_models 順序涵蓋每個授權候選"
+    );
+
+    let review_trace = &step.selection_traces[&StageId::from("review")];
+    assert!(
+        review_trace
+            .excluded
+            .contains(&(copilot(), "tier：reviewer 未高於 builder".to_owned())),
+        "Tier1 reviewer 應以 tier 原因排除，excluded: {:?}",
+        review_trace.excluded
+    );
+}
+
+#[test]
+fn m5_tier_trace_separates_tier_and_independence_reasons() {
+    let facts = review_facts(
+        "tier-trace-reasons",
+        &haiku(),
+        &[copilot(), sonnet(), argon()],
+        IndependenceRequirement::DifferentHarness,
+        Some(owner_63_tiers()),
+    );
+    let step = derive(&facts);
+    assert_eq!(review_models(&step), vec![argon()]);
+    let excluded = &step.selection_traces[&StageId::from("review")].excluded;
+    assert!(
+        excluded.contains(&(copilot(), "tier：reviewer 未高於 builder".to_owned())),
+        "同 harness 之外的 Tier1 reviewer 只因 tier 被排除，excluded: {excluded:?}"
+    );
+    assert!(
+        excluded.contains(&(sonnet(), "未滿足獨立性要求".to_owned())),
+        "Tier3 但同 harness 的 reviewer 只因獨立性被排除，excluded: {excluded:?}"
+    );
+}
+
+#[test]
+fn m5_tier_trace_records_downgraded_from_for_builder_stage() {
+    let tier3_builder = model("claude", "fixture-tier3-builder");
+    let tier1_builder = model("agy", "fixture-tier1-builder");
+    let tier2_reviewer = model("pi", "fixture-tier2-reviewer");
+    let tiers = custom_tiers(&[
+        (tier3_builder.clone(), CapabilityTierKind::Tier3),
+        (tier1_builder.clone(), CapabilityTierKind::Tier1),
+        (tier2_reviewer.clone(), CapabilityTierKind::Tier2),
+    ]);
+    let mut facts = builder_facts("tier-trace-downgrade", tiers);
+    facts.authorization.allowed_agent_models =
+        vec![tier3_builder.clone(), tier1_builder.clone(), tier2_reviewer];
+
+    let step = derive(&facts);
+    assert_eq!(builder_models(&step), vec![tier1_builder]);
+    let trace = builder_stage_tier_trace(&step);
+    assert_eq!(trace.builder, None, "builder stage 不指定 builder");
+    assert!(
+        trace.verdict_per_candidate.is_empty(),
+        "builder stage 不產生 reviewer verdict"
+    );
+    assert_eq!(
+        trace.downgraded_from,
+        Some(tier3_builder),
+        "被 headroom 排除的最高 tier builder 必須記錄為 downgraded_from"
+    );
+}
+
+#[test]
+fn m5_tier_trace_downgraded_from_absent_without_known_tier_exclusion() {
+    let unknown_builder = model("codex", "gpt-6-luna");
+    let mut facts = builder_facts("tier-trace-unknown-builder", owner_63_tiers());
+    facts.authorization.allowed_agent_models = vec![unknown_builder];
+
+    let step = derive(&facts);
+    assert!(
+        builder_models(&step).is_empty(),
+        "未知 tier 的 builder 不得派工，actions: {:?}",
+        step.actions()
+    );
+    let trace = selection_tier_trace(&step, "build").expect("build 選模必須寫入 tier trace");
+    assert_eq!(
+        trace.downgraded_from, None,
+        "未知 tier 不是較高 tier，不得成為 downgraded_from"
+    );
+}
+
+#[test]
+fn m5_tier_trace_absent_when_rule_disabled() {
+    let mut facts = builder_facts("tier-trace-disabled", owner_63_tiers());
+    facts.authorization.allowed_agent_models = vec![haiku(), argon()];
+    facts.resources.reviewer_tier_rule = ReviewerTierRuleKind::Disabled;
+
+    let step = derive(&facts);
+    assert!(!step.selection_traces.is_empty(), "應有選模 trace 可檢查");
+    for trace in step.selection_traces.values() {
+        assert!(trace.tier.is_none(), "Disabled 不得寫入 tier trace");
+        let json = serde_json::to_value(trace).expect("trace serializes");
+        assert!(
+            json.get("tier").is_none(),
+            "Disabled 的 trace_json 不得含 tier 鍵：{json}"
+        );
+    }
 }

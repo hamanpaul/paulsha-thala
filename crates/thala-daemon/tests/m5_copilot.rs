@@ -869,6 +869,60 @@ exec "$FAKE_COPILOT_BIN" "$@"
 
 #[test]
 #[cfg(unix)]
+fn s11_12_copilot_wrapper_rejects_prompt_over_single_argument_limit() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().expect("temporary job HOME");
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../docker/harness/copilot-wrapper.sh");
+    let recorder = root.path().join("record-copilot");
+    fs::write(&recorder, "#!/bin/sh\ntouch \"$HOME/copilot-started\"\n").unwrap();
+    fs::set_permissions(&recorder, fs::Permissions::from_mode(0o700)).unwrap();
+    let rewritten = Command::new("sed")
+        .arg(format!(
+            "s|/opt/harness/node_modules/.bin/copilot|{}|g",
+            recorder.display()
+        ))
+        .arg(source)
+        .output()
+        .expect("replace real Copilot path with recorder");
+    assert!(rewritten.status.success(), "Copilot wrapper must exist");
+    let wrapper = root.path().join("copilot-wrapper.sh");
+    fs::write(&wrapper, rewritten.stdout).unwrap();
+    fs::create_dir(root.path().join("copilot")).unwrap();
+    fs::write(root.path().join("copilot/token"), "github_pat_synthetic\n").unwrap();
+
+    // Linux MAX_ARG_STRLEN = 131072 含結尾 NUL；本文（含結尾換行）最多 131071 bytes。
+    for (len, accepted) in [(131_071usize, true), (131_072, false)] {
+        let _ = fs::remove_file(root.path().join("copilot-started"));
+        let prompt_path = root.path().join("big-prompt.md");
+        let mut body = vec![b'a'; len - 1];
+        body.push(b'\n');
+        fs::write(&prompt_path, body).unwrap();
+        let output = Command::new("sh")
+            .arg(&wrapper)
+            .arg("-p")
+            .arg(&prompt_path)
+            .env_clear()
+            .env("HOME", root.path())
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .expect("run wrapper with a large prompt");
+        if accepted {
+            assert!(output.status.success(), "len {len}");
+            assert!(root.path().join("copilot-started").exists());
+        } else {
+            assert_eq!(output.status.code(), Some(78), "len {len}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.starts_with("thala copilot wrapper: config invalid: "));
+            assert!(stderr.contains("prompt"), "{stderr}");
+            assert!(!root.path().join("copilot-started").exists());
+        }
+    }
+}
+
+#[test]
+#[cfg(unix)]
 fn s11_12_copilot_wrapper_version_without_credentials() {
     let root = tempfile::tempdir().expect("temporary wrapper and HOME");
     let wrapper = copilot_version_wrapper(root.path());

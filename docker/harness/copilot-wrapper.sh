@@ -1,5 +1,8 @@
 #!/bin/sh
 # 憑證只從 job HOME 讀取，以環境變數交付，不寫入 argv 或 log。
+# copilot 必須經本 wrapper 啟動（映像以此檔作為 /opt/harness/bin/copilot）：
+# 出貨表 launch_argv 的 {prompt} 是檔案路徑，直接執行真 CLI 會把路徑當 prompt，
+# 也會跳過憑證交付。
 set -eu
 
 config_invalid() {
@@ -17,6 +20,11 @@ deliver_prompt() {
   esac
   [ -f "$prompt_file" ] && [ -r "$prompt_file" ] && [ ! -L "$prompt_file" ] ||
     config_invalid "prompt file is not a readable regular file"
+  # Linux 單一 argv 上限 128 KiB（含結尾 NUL）；超過 exec 會 E2BIG，先明確拒絕。
+  prompt_size="$(wc -c < "$prompt_file" 2>/dev/null | tr -d ' ')" ||
+    config_invalid "cannot read prompt file"
+  [ -n "$prompt_size" ] && [ "$prompt_size" -lt 131072 ] ||
+    config_invalid "prompt exceeds the 131071-byte single argument limit"
   # 尾端標記保留本文的結尾換行；不 eval、不輸出本文。
   if ! prompt="$(cat -- "$prompt_file" 2>/dev/null && printf '.')"; then
     config_invalid "cannot read prompt file"

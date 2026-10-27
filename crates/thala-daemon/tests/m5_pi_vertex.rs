@@ -370,6 +370,47 @@ fn s17_1_pi_wrapper_maps_endpoint_env_without_argv_secret() {
     assert!(env_g.is_none());
 }
 
+/// F-VTX5 反例（審查 #7）：繞過 sync-creds、直接把使用者 ADC（`authorized_user`）或無 `type`
+/// 的 JSON 放進 pi/vertex-key → wrapper 必須 exit 78 並說明原因，fake pi 不執行，錯誤訊息不含秘密。
+#[test]
+fn s17_1_pi_wrapper_rejects_non_service_account_json() {
+    let harness = WrapperHarness::new();
+    let home = harness.home_dir();
+
+    let refresh_secret = "1//0fixture-refresh-token-secret-value";
+    let authorized_user_json = format!(
+        "{{\n  \"type\": \"authorized_user\",\n  \"client_id\": \"fixture.apps.googleusercontent.com\",\n  \"client_secret\": \"fixture-client-secret\",\n  \"refresh_token\": \"{refresh_secret}\"\n}}\n"
+    );
+    let typeless_json =
+        "{\n  \"project_id\": \"vertex-test-prj\",\n  \"private_key\": \"fixture\"\n}\n";
+
+    for (label, body) in [
+        ("authorized_user ADC", authorized_user_json.as_str()),
+        ("typeless JSON", typeless_json),
+    ] {
+        fs::write(home.join("pi/vertex-key"), body).unwrap();
+        let (output, env, argv, _) = harness.run(
+            &["--provider", "google-vertex", "--mode", "json"],
+            &[
+                ("GOOGLE_CLOUD_PROJECT", "vertex-test-prj"),
+                ("GOOGLE_CLOUD_LOCATION", "us-central1"),
+            ],
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(78), "{label} must exit 78");
+        assert!(
+            stderr.contains("config invalid") && stderr.contains("service_account"),
+            "{label}: stderr should name the reason: {stderr}"
+        );
+        assert!(
+            !stderr.contains(refresh_secret),
+            "{label}: stderr leaked secret"
+        );
+        assert!(env.is_none(), "{label}: probe must not run");
+        assert!(argv.is_empty(), "{label}: probe argv must not be recorded");
+    }
+}
+
 /// F-VTX9: 既有 Anthropic 路徑行為不變回歸（共同）：
 /// 執行 generate-default-config.py 到暫存檔，解析後斷言：
 /// (a) 兩 profile 的 models 不重疊且 validate 通過；

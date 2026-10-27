@@ -6,7 +6,7 @@
 #     pi/workspace-id  選用；token 未綁 workspace 時，寫進 pi 的 models.json 作為 anthropic provider
 #                      的自訂 header `anthropic-workspace-id`。缺檔就不帶 header；內容不合法拒絕執行。
 #   google-vertex 分支：
-#     pi/vertex-key    服務帳號 JSON（首字元 `{`）→ GOOGLE_APPLICATION_CREDENTIALS 指向該檔；
+#     pi/vertex-key    服務帳號 JSON（首字元 `{`，且含 type=service_account，否則拒絕）→ GOOGLE_APPLICATION_CREDENTIALS 指向該檔；
 #                      GOOGLE_CLOUD_PROJECT 與 GOOGLE_CLOUD_LOCATION 必須已由 launch.env 提供。
 #                      或 express API key（單行 [A-Za-z0-9._~+/=-]{16,512}）→ GOOGLE_CLOUD_API_KEY。
 # 不寫入 argv 或 log；M4 只支援 Anthropic 官方端點（profile 的 base_url 不傳給 pi）。
@@ -40,7 +40,11 @@ if [ "$provider" = "google-vertex" ]; then
 
   first_char="$(head -c 1 "$vertex_key_file" 2>/dev/null || cut -c 1 "$vertex_key_file" | head -n 1)"
   if [ "$first_char" = "{" ]; then
-    # 服務帳號 JSON：不得讀進環境變數；以路徑提供給 SDK；project 與 location 必須已提供
+    # 服務帳號 JSON：不得讀進環境變數；以路徑提供給 SDK；project 與 location 必須已提供。
+    # 最低限度的 type 檢查（審查 #7）：繞過 sync-creds 直接放入的 authorized_user ADC 或無 type 檔一律拒絕。
+    if ! grep -Eq '"type"[[:space:]]*:[[:space:]]*"service_account"' "$vertex_key_file"; then
+      config_invalid "pi/vertex-key JSON must be a service_account credential (type=service_account); authorized_user ADC is refused"
+    fi
     export GOOGLE_APPLICATION_CREDENTIALS="$vertex_key_file"
     if [ -z "${GOOGLE_CLOUD_PROJECT:-}" ] || [ -z "${GOOGLE_CLOUD_LOCATION:-}" ]; then
       config_invalid "GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION must be set for vertex service account"

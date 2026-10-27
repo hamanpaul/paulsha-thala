@@ -664,6 +664,17 @@ fn service_request_inner<F>(
 where
     F: FnMut() -> u64,
 {
+    if key.0.starts_with("issue:") {
+        return service_issue_request(
+            connection,
+            key,
+            requested_seq,
+            access,
+            request_window_start_unix,
+            port,
+            now_unix,
+        );
+    }
     let previous = thala_store::facts::load_forge_etag(connection, key).map_err(store_error)?;
     let has_snapshot = !force_unconditional
         && thala_store::facts::forge_etag_has_valid_snapshot(connection, key)
@@ -752,6 +763,77 @@ where
     } else {
         RequestDisposition::Finished
     })
+}
+
+/// §11.1 第 5 點 (b)、(e)（r6 N2；審查 #1）：issue key 一律無條件 GET，不讀寫 `forge_etags`、不寫
+/// `snapshots`；回應的可判定部分交 WP3 的 `record_forge_issue_response` 寫成 `follow_up_issue_checks`
+/// 一列並依 served 規則標記。
+fn service_issue_request<F>(
+    connection: &rusqlite::Connection,
+    key: &ForgeObjectKey,
+    requested_seq: Seq,
+    access: &ForgeAccessRecord,
+    request_window_start_unix: u64,
+    port: &dyn ForgePort,
+    now_unix: &mut F,
+) -> io::Result<RequestDisposition>
+where
+    F: FnMut() -> u64,
+{
+    if connection
+        .path()
+        .is_some_and(|path| crate::release::maintenance_requested(Path::new(path)))
+        || !crate::gates::git_effects_open(connection)?
+    {
+        // Same rule as the snapshot path: keep the durable request pending (D-30).
+        return Ok(RequestDisposition::Finished);
+    }
+    let fetched = port.fetch(key, None);
+    if connection
+        .path()
+        .is_some_and(|path| crate::release::maintenance_requested(Path::new(path)))
+    {
+        return Ok(RequestDisposition::Finished);
+    }
+    let completed_unix = now_unix();
+    let (mut response, etag, issue) = match fetched {
+        Ok(record) => (record.response, record.etag, record.issue),
+        Err(_) => (ForgeResponseKind::Transport, None, None),
+    };
+    // 未送 If-None-Match 卻回 304 屬異常；沒有可判定記錄的 200／404／410 亦同。兩者都標 Malformed：
+    // 已服務、不重試，且不寫成 forge_unavailable 的假讀回。
+    if matches!(response, ForgeResponseKind::NotModified)
+        || (matches!(
+            response,
+            ForgeResponseKind::Fresh | ForgeResponseKind::NotFound
+        ) && issue.is_none())
+    {
+        response = ForgeResponseKind::Malformed;
+    }
+    let issue = matches!(
+        response,
+        ForgeResponseKind::Fresh | ForgeResponseKind::NotFound
+    )
+    .then_some(issue)
+    .flatten();
+    let etag = matches!(response, ForgeResponseKind::Fresh)
+        .then_some(etag)
+        .flatten();
+    thala_store::write::record_forge_issue_response(
+        connection,
+        key,
+        requested_seq,
+        request_window_start_unix,
+        completed_unix,
+        access.hourly_request_limit,
+        FORGE_WINDOW_SECS,
+        &response,
+        etag.as_deref(),
+        issue.as_ref(),
+    )
+    .map_err(store_error)?;
+    record_github_throttle(connection, &response, completed_unix)?;
+    Ok(RequestDisposition::Finished)
 }
 
 fn record_github_throttle(
@@ -3117,5 +3199,134 @@ mod tests {
         ghr8_endpoint_cases();
         ghr8_issue_body_cases();
         ghr8_parse_cases();
+    }
+
+    /// 審查 #1：issue key 必須在 forge worker 路徑轉入 `service_issue_request`，無條件 GET，
+    /// 並把 `ForgeFetchRecord.issue` 交給 WP3 的 `record_forge_issue_response` 寫成
+    /// `follow_up_issue_checks` 一列；不寫 snapshots／forge_etags。
+    #[test]
+    fn s8_issue_key_worker_routes_response_to_follow_up_store() {
+        use std::collections::BTreeSet;
+        use thala_domain::digest::Digest;
+        use thala_domain::intervention::{
+            ForgeIssueRecord, InterventionActionKind, InterventionKind, InterventionRecord,
+            InterventionSourceKind,
+        };
+        use thala_domain::measurement::{CohortItemKey, TAXONOMY_REVISION};
+
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let intervention = thala_store::write::record_intervention(
+            &connection,
+            &InterventionRecord {
+                id: String::new(),
+                claim: None,
+                freeze: None,
+                taxonomy_revision: TAXONOMY_REVISION.into(),
+                kind: InterventionKind::BreakGlass,
+                source: InterventionSourceKind::MainAgentDeclared,
+                actions: BTreeSet::from([InterventionActionKind::DirectDb]),
+                detail: thala_domain::ids::NonEmptyString::new("detail").unwrap(),
+                decision: None,
+                op_id: None,
+                signoff: None,
+                detection_key: None,
+                occurred_unix: 100,
+                recorded_unix: 100,
+                recorded_seq: Seq(0),
+            },
+            None,
+        )
+        .unwrap();
+        let issue = CohortItemKey {
+            repo: "example/thala".into(),
+            issue: "42".into(),
+        };
+        thala_store::write::record_intervention_follow_up(
+            &connection,
+            &intervention.id,
+            &issue,
+            150,
+        )
+        .unwrap();
+        let key = ForgeObjectKey("issue:example/thala#42".into());
+        let marker = format!("thala-int:{}", intervention.id);
+        let detail = ForgeIssueRecord {
+            http_status: 200,
+            repository_url: Some("https://api.github.com/repos/example/thala".into()),
+            number: Some(42),
+            is_pull_request: Some(false),
+            created_unix: Some(120),
+            author_login: Some("owner".into()),
+            state: Some("open".into()),
+            markers: BTreeSet::from([marker.clone()]),
+            body_digest: Some(Digest([4; 32])),
+        };
+        let port = ScriptedForgePort::new([
+            ForgeFetchRecord {
+                response: ForgeResponseKind::Fresh,
+                etag: Some("\"e1\"".into()),
+                body: None,
+                issue: Some(detail.clone()),
+            },
+            ForgeFetchRecord {
+                response: ForgeResponseKind::Transport,
+                etag: None,
+                body: None,
+                issue: None,
+            },
+        ]);
+
+        service_pending(&connection, &access(10), 3_600, &port).unwrap();
+        let checks = thala_store::facts::load_follow_up_issue_checks(&connection).unwrap();
+        assert_eq!(
+            checks.len(),
+            1,
+            "the worker must hand the issue record to the store"
+        );
+        assert_eq!(
+            checks[0].fetch,
+            thala_domain::intervention::FollowUpFetchKind::Fetched
+        );
+        assert_eq!(checks[0].markers, detail.markers);
+        assert_eq!(
+            port.seen_etags.lock().unwrap().as_slice(),
+            &[None],
+            "issue reads are unconditional"
+        );
+        let pending = |connection: &rusqlite::Connection| -> u64 {
+            connection
+                .query_row(
+                    "SELECT COUNT(*) FROM forge_refresh_requests WHERE served_seq IS NULL",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(
+            pending(&connection),
+            0,
+            "a fetched response serves the request"
+        );
+        let count = |connection: &rusqlite::Connection, table: &str| -> u64 {
+            connection
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap()
+        };
+        assert_eq!(count(&connection, "snapshots"), 0);
+        assert_eq!(count(&connection, "forge_etags"), 0);
+
+        // A transient failure keeps the new request pending and records why it was unavailable.
+        request(&connection, &key.0);
+        service_pending(&connection, &access(10), 3_601, &port).unwrap();
+        let checks = thala_store::facts::load_follow_up_issue_checks(&connection).unwrap();
+        assert_eq!(checks.len(), 2);
+        assert_eq!(
+            checks[1].fetch,
+            thala_domain::intervention::FollowUpFetchKind::ForgeUnavailable
+        );
+        assert_eq!(pending(&connection), 1);
+        assert_eq!(port.seen_etags.lock().unwrap().as_slice(), &[None, None]);
     }
 }

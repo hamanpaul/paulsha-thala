@@ -6301,6 +6301,9 @@ fn m5_builder_currently_available(facts: &ClaimFacts, model: &AgentModel) -> boo
 /// 回 `true`）同語意。這樣 builder 在選模時才不會因 discovery 未落盤而誤判較高 tier reviewer
 /// 不可用、把合格 builder 跳過。
 fn m5_reviewer_model_available(facts: &ClaimFacts, model: &AgentModel) -> bool {
+    if crate::agent::harness_owner_disabled(facts, &model.harness) {
+        return false;
+    }
     if model.harness == "pi" {
         return facts.authorization.api_fallback == ApiFallback::AllowedAfterSubscriptions
             && facts.resources.api_budget_remaining.0 > 0;

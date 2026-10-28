@@ -5,6 +5,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use thala_domain::agent::{
+    DiscoveryRecord, HarnessKind, LoginState, SkillSupport, UnavailableReasonKind,
+};
 use thala_domain::authorization::{AgentModel, ApiFallback, IndependenceRequirement};
 use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
 use thala_domain::capability::{
@@ -24,6 +27,7 @@ use thala_domain::next_step::{
 use thala_domain::persona::Persona;
 use thala_domain::ports::DeterministicFallback;
 use thala_domain::resource::{AvailabilityDecision, SubscriptionAvailability};
+use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
 use thala_domain::trial::ProviderKind;
 use thala_testkit::builders::{facts_git_for_test, ClaimFactsBuilder};
 
@@ -101,6 +105,38 @@ fn builder_facts(claim: &str, tiers: CapabilityTierSetRecord) -> ClaimFacts {
         .expect("claim budget scope matches its owner"),
     );
     facts
+}
+
+fn set_owner_disabled_harness(
+    facts: &mut ClaimFacts,
+    harness: HarnessKind,
+    available: Vec<AgentModel>,
+) {
+    let discovery = DiscoveryRecord {
+        harness,
+        cli_present: false,
+        version: None,
+        available_models: Vec::new(),
+        login: LoginState::Unknown,
+        quota_readable: false,
+        skill_support: SkillSupport::Unknown,
+        signals: BTreeSet::new(),
+        observed_unix: 10,
+        login_failure_valid_until_unix: None,
+        unavailable_reason: Some(UnavailableReasonKind::OwnerDisabled),
+    };
+    facts.snapshots.insert(
+        SnapshotKind::AgentCapability,
+        Snapshot::new(
+            SnapshotKind::AgentCapability,
+            Seq(10),
+            SnapshotBody::AgentCapability {
+                available,
+                discovered: vec![discovery],
+            },
+        )
+        .expect("agent capability snapshot is valid"),
+    );
 }
 
 fn subscription(agent_model: AgentModel, five_hour_exhausted: bool) -> SubscriptionAvailability {
@@ -403,6 +439,79 @@ fn m5_tier_builder_headroom_ignores_unavailable_reviewer() {
         blocked_without_eligible_model(&blocked),
         "無可用 reviewer 時必須 fail closed，actions: {:?}",
         blocked.actions()
+    );
+}
+
+#[test]
+fn m5_tier_builder_rejects_owner_disabled_reviewer_without_subscription_snapshot() {
+    let tier1_builder = haiku();
+    let disabled_reviewer = model("agy", "fixture-tier2-reviewer");
+    let tiers = custom_tiers(&[
+        (tier1_builder.clone(), CapabilityTierKind::Tier1),
+        (disabled_reviewer.clone(), CapabilityTierKind::Tier2),
+    ]);
+    let mut facts = builder_facts("tier-owner-disabled-reviewer", tiers);
+    facts.authorization.allowed_agent_models = vec![tier1_builder, disabled_reviewer.clone()];
+    set_owner_disabled_harness(&mut facts, HarnessKind::Agy, vec![haiku()]);
+    assert!(facts
+        .resources
+        .subscriptions
+        .iter()
+        .all(|subscription| subscription.agent_model != disabled_reviewer));
+
+    let blocked = derive(&facts);
+    assert!(
+        builder_models(&blocked).is_empty(),
+        "OwnerDisabled 的唯一較高 tier reviewer 不得保留 headroom，actions: {:?}",
+        blocked.actions()
+    );
+    assert!(
+        blocked_without_eligible_model(&blocked),
+        "沒有可用 reviewer 時必須回 NoEligibleAgentModel，actions: {:?}",
+        blocked.actions()
+    );
+}
+
+#[test]
+fn m5_tier_builder_downgrades_with_owner_disabled_reviewer_and_available_reviewer() {
+    let tier3_builder = model("agy", "fixture-tier3-builder");
+    let tier1_builder = model("claude", "fixture-tier1-builder");
+    let disabled_reviewer = model("pi", "fixture-tier2-disabled-reviewer");
+    let available_reviewer = model("claude", "fixture-tier3-reviewer");
+    let tiers = custom_tiers(&[
+        (tier3_builder.clone(), CapabilityTierKind::Tier3),
+        (tier1_builder.clone(), CapabilityTierKind::Tier1),
+        (disabled_reviewer.clone(), CapabilityTierKind::Tier2),
+        (available_reviewer.clone(), CapabilityTierKind::Tier3),
+    ]);
+    let mut facts = builder_facts("tier-owner-disabled-reviewer-downgrade", tiers);
+    facts.authorization.allowed_agent_models = vec![
+        tier3_builder.clone(),
+        tier1_builder.clone(),
+        disabled_reviewer,
+        available_reviewer,
+    ];
+    set_owner_disabled_harness(
+        &mut facts,
+        HarnessKind::Pi,
+        vec![
+            tier3_builder.clone(),
+            tier1_builder.clone(),
+            model("claude", "fixture-tier3-reviewer"),
+        ],
+    );
+
+    let selected = derive(&facts);
+    assert_eq!(
+        builder_models(&selected),
+        vec![tier1_builder],
+        "Tier3 builder 沒有更高 reviewer 時，應降級到有可用 reviewer headroom 的 Tier1 builder，actions: {:?}",
+        selected.actions()
+    );
+    assert_eq!(
+        builder_stage_tier_trace(&selected).downgraded_from,
+        Some(tier3_builder),
+        "因 headroom 排除的高 tier builder 必須保留在 trace"
     );
 }
 

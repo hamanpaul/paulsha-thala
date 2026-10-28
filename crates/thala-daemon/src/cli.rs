@@ -1082,7 +1082,10 @@ fn doctor_view(config: &DaemonConfig) -> Result<DoctorView, CliError> {
 ///
 /// `witness_check` 在同一 read transaction 內比對；break-glass 的 follow-up 缺漏以 `intervention_follow_ups`
 /// 判定，已由 owner 沖銷的 witness 自動列除外（與 `violates_direct_rescue` 同口徑）。
-/// 每個項目以 `error:` 開頭，與 `doctor --strict` 的拒絕條件一致（皆阻擋定稿）。
+/// 每個項目雖以 `error:` 開頭，但本函式由 `add_live_doctor_counts` 在 `doctor --strict` 拒絕判斷之後
+/// 才追加（strict 拒絕只查 `reject_strict_doctor_file` 的 M4 `daemon-doctor.json`，維持 upgrade-image /
+/// rollback-image 閘門行為）；這些 witness／break-glass 項目的定稿阻擋改由 `report`／`doctor --exit-gate`
+/// 負責，不納入 `doctor --strict` 的拒絕條件。
 ///
 /// `ops_actions` 為 `None` 時不做 ops 簽收比對（無可讀的 ops.jsonl）。
 pub fn store_doctor_entries(

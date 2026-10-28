@@ -638,6 +638,22 @@ pub fn witness_bump(
     apply_witness_deltas(connection, &BTreeMap::from([(table.to_owned(), delta)]))
 }
 
+/// 丟棄本交易已暫存、尚未於 commit 套用的 witness 差額。只供「同交易內把 expected_rows 重設為實際筆數」的
+/// 路徑使用（`confirm_witness_baseline`）：重設後的期望值已含本交易的插入，若仍在 commit 時套用暫存差額會重複計數。
+pub(crate) fn discard_pending_witness_deltas(connection: &rusqlite::Connection) {
+    let key = connection_key(connection);
+    WITNESS_SCOPES.with(|scopes| {
+        if let Some((_, pending)) = scopes
+            .borrow_mut()
+            .iter_mut()
+            .rev()
+            .find(|(scope, _)| *scope == key)
+        {
+            pending.clear();
+        }
+    });
+}
+
 /// 目前每個 witness 表的實際筆數（無 state_witness 時為空）；只供持有寫鎖的交易計算自身插入差額。
 pub(crate) fn witness_table_counts(
     connection: &rusqlite::Connection,

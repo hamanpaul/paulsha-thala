@@ -669,7 +669,7 @@ mod tests {
         let cases = [
             r#"429: {"error":{"code":429,"message":"Resource exhausted. Please try again later.","status":"RESOURCE_EXHAUSTED"}}"#,
             r#"got status: RESOURCE_EXHAUSTED. {"error":{"message":"Quota exceeded for aiplatform.googleapis.com"}}"#,
-            "Quota exceeded for quota metric 'Generate content requests per minute'",
+            "429 Too Many Requests",
         ];
         for text in cases {
             let directory = tempfile::tempdir().unwrap();
@@ -706,6 +706,74 @@ mod tests {
                 "未分類為 RateLimited：{text}"
             );
         }
+    }
+
+    /// 只跑 pi 的出貨 marker 表，回傳其判定的 failure markers（stderr 與 errorMessage 皆可餵入）。
+    fn pi_failure_markers(
+        stderr: &[u8],
+        error_message: Option<&str>,
+    ) -> std::collections::BTreeSet<FailureMarker> {
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = directory.path().join("runtime");
+        std::fs::create_dir_all(&runtime).unwrap();
+        std::fs::write(
+            runtime.join("launch.json"),
+            br#"{"agent_model":{"harness":"pi","model":"gemini-4-argon"}}"#,
+        )
+        .unwrap();
+        std::fs::write(directory.path().join("stderr"), stderr).unwrap();
+        std::fs::write(directory.path().join("payload.json"), b"{}").unwrap();
+        let events = match error_message {
+            Some(text) => {
+                let mut failed = assistant_end(Some("gemini-4-argon"), usage(0, 0, 0, 0));
+                failed["message"]["stopReason"] = "error".into();
+                failed["message"]["errorMessage"] = text.into();
+                vec![failed]
+            }
+            None => Vec::new(),
+        };
+        std::fs::write(runtime.join("stdout"), jsonl(&events)).unwrap();
+        let table = crate::agents::load_harness_command_table(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/harness/pi.json"
+        ))
+        .unwrap();
+        collect(
+            table.identity_pointer.as_deref(),
+            &table.markers,
+            &table.model_aliases,
+            runtime.join("stdout").to_str().unwrap(),
+            directory.path().join("stderr").to_str().unwrap(),
+            directory.path().join("payload.json").to_str().unwrap(),
+        )
+        .failure_markers
+    }
+
+    /// 裸 `429` 數字（行號、埠號）與 `quota exceeded`（配額耗盡，非限流）都不得判成 RateLimited（審查 #9）。
+    #[test]
+    fn f_thr1_pi_bare_429_digits_and_quota_exceeded_are_not_rate_limited() {
+        for text in ["connect failed at line 429", "listening on port 429"] {
+            let markers = pi_failure_markers(text.as_bytes(), None);
+            assert!(
+                !markers.contains(&FailureMarker::RateLimited),
+                "誤判為 RateLimited（stderr）：{text}"
+            );
+        }
+        let quota = "Quota exceeded for quota metric 'Generate content requests per minute'";
+        let markers = pi_failure_markers(b"", Some(quota));
+        assert!(
+            !markers.contains(&FailureMarker::RateLimited),
+            "配額耗盡誤判為 RateLimited：{quota}"
+        );
+    }
+
+    /// HTTP 429 的狀態碼片語與標準原因句仍必須判成 RateLimited（審查 #9）。
+    #[test]
+    fn f_thr1_pi_http_429_phrases_are_rate_limited() {
+        let markers = pi_failure_markers(b"request failed with status 429\n", None);
+        assert!(markers.contains(&FailureMarker::RateLimited));
+        let markers = pi_failure_markers(b"", Some("429 Too Many Requests"));
+        assert!(markers.contains(&FailureMarker::RateLimited));
     }
 
     #[test]

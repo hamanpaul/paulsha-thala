@@ -6,10 +6,13 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use thala_domain::ids::{BuildId, TreeId};
+
 const SECRET_GHP: &str = "ghp_fakefakefakefakefakefake0001";
 const SECRET_PAT: &str = "github_pat_fakefakefakefakefake0001";
 const SECRET_SK: &str = "sk-fakefakefakefakefakefake0001";
 const SECRET_PEM: &str = "-----BEGIN FAKE KEY-----";
+const SOURCE_TREE: &str = "0123456789abcdef0123456789abcdef01234567";
 
 const DOCKER_STUB: &str = r#"#!/usr/bin/env bash
 printf '%s\n' "$*" >> "${DOCKER_LOG:?}"
@@ -31,8 +34,7 @@ case "$sub" in
       shift || true
     done
     case "$format" in
-      *source_tree*) printf '%s\n' 'tree-short' ;;
-      *build_id*) printf '%s\n' '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' ;;
+      *org.opencontainers.image.revision*) printf '%s\n' '0123456789abcdef0123456789abcdef01234567' ;;
       *) printf '%s\n' "${SECRET_SK:-sk-stub-should-not-print}" ;;
     esac
     ;;
@@ -305,12 +307,52 @@ fn m5_pre4_host_script_output_has_no_credential_stub() {
         "含密鑰的 issues.json 不得送進 stdin: {facts}"
     );
     let docker_log = fs::read_to_string(dir.path().join("docker.log")).unwrap();
-    assert!(docker_log.contains("source_tree"), "{docker_log}");
-    assert!(docker_log.contains("build_id"), "{docker_log}");
+    assert!(
+        docker_log.contains("org.opencontainers.image.revision"),
+        "{docker_log}"
+    );
+    assert!(
+        !docker_log.contains(".Config.Labels \"source_tree\""),
+        "{docker_log}"
+    );
+    assert!(
+        !docker_log.contains(".Config.Labels \"build_id\""),
+        "{docker_log}"
+    );
     let gh_log = fs::read_to_string(dir.path().join("gh.log")).unwrap();
     assert!(gh_log.contains("m5-cohort"), "{gh_log}");
     assert!(!gh_log.contains("argv-leak"), "{gh_log}");
     assert!(!docker_log.contains("argv-leak"), "{docker_log}");
+}
+
+#[test]
+fn m5_preflight_uses_oci_revision_and_derives_build_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = run_m5(dir.path(), &["m5", "preflight"]);
+    assert_eq!(run.code, 3, "stdout={} stderr={}", run.stdout, run.stderr);
+
+    let facts: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(dir.path().join("docker.stdin")).unwrap())
+            .unwrap();
+    assert_eq!(facts["source_tree"], SOURCE_TREE);
+    let expected_build_id = BuildId::of_integration_tree(&TreeId::from(SOURCE_TREE))
+        .0
+        .to_string();
+    assert_eq!(facts["build_id"], expected_build_id);
+
+    let docker_log = fs::read_to_string(dir.path().join("docker.log")).unwrap();
+    assert!(
+        docker_log.contains("org.opencontainers.image.revision"),
+        "must inspect the Dockerfile's existing revision label: {docker_log}"
+    );
+    assert!(
+        !docker_log.contains(".Config.Labels \"source_tree\""),
+        "must not inspect a nonexistent source_tree label: {docker_log}"
+    );
+    assert!(
+        !docker_log.contains(".Config.Labels \"build_id\""),
+        "must derive build_id instead of inspecting a nonexistent label: {docker_log}"
+    );
 }
 
 #[test]

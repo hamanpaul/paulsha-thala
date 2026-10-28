@@ -96,6 +96,20 @@ thala_ctl_m5_capture_label() {
   docker image inspect --format "{{ index .Config.Labels \"${key}\" }}" "$image" 2>/dev/null || true
 }
 
+thala_ctl_m5_build_id() {
+  local source_tree="$1"
+  [[ "$source_tree" =~ ^[0-9a-f]{40}$ ]] || return 1
+  # Mirror BuildId::of_integration_tree: Digest::of(("git-tree", TreeId)).
+  python3 - "$source_tree" <<'PY'
+import hashlib, json, re, sys
+tree = sys.argv[1]
+if not re.fullmatch(r"[0-9a-f]{40}", tree):
+    raise SystemExit(1)
+payload = json.dumps(("git-tree", tree), separators=(",", ":")).encode("utf-8")
+print(hashlib.sha256(payload).hexdigest())
+PY
+}
+
 thala_ctl_m5_write_facts() {
   local work="$1"
   python3 - "$work" docs/m5-exit <<'PY'
@@ -499,17 +513,21 @@ thala_ctl_m5_check_vertex() {
 }
 
 thala_ctl_m5_collect() {
-  local work="$1" image="" value="" path="" host_now="" ctr_now="" repo="" number="" line="" code=""
+  local work="$1" image="" value="" build_id="" path="" host_now="" ctr_now="" repo="" number="" line="" code=""
   mkdir -p "$work/in" docs/m5-exit
   image="${THALA_IMAGE:-}"
   if [[ -z "$image" ]]; then
     image="$(thala_ctl_probe_image 2>/dev/null || true)"
   fi
   if [[ -n "$image" ]]; then
-    value="$(thala_ctl_m5_capture_label "$image" source_tree)"
-    printf '%s' "$value" > "$work/in/source_tree"
-    value="$(thala_ctl_m5_capture_label "$image" build_id)"
-    printf '%s' "$value" > "$work/in/build_id"
+    value="$(thala_ctl_m5_capture_label "$image" org.opencontainers.image.revision)"
+    if [[ "$value" =~ ^[0-9a-f]{40}$ ]]; then
+      printf '%s' "$value" > "$work/in/source_tree"
+      build_id="$(thala_ctl_m5_build_id "$value" || true)"
+      if [[ "$build_id" =~ ^[0-9a-f]{64}$ ]]; then
+        printf '%s' "$build_id" > "$work/in/build_id"
+      fi
+    fi
   fi
   if value="$(thala_ctl_m5_min_disk)"; then
     printf '%s' "$value" > "$work/in/disk_available_bytes"

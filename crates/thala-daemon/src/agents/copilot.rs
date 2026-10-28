@@ -583,15 +583,14 @@ mod tests {
     #[test]
     fn s11_12_copilot_prompt_exactly_once_standalone_after_dash_p() {
         let table = shipped_table();
+        let mut valid = table.clone();
+        valid.launch_argv = ["-p", "{prompt}", "--model", "{model}"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert!(harness_table_free_commands_valid(&valid));
         for argv in [
-            vec!["-p", "{prompt}", "--model", "{model}"],
             vec!["--model", "{model}", "-p", "{prompt}"],
-        ] {
-            let mut valid = table.clone();
-            valid.launch_argv = argv.into_iter().map(str::to_owned).collect();
-            assert!(harness_table_free_commands_valid(&valid));
-        }
-        for argv in [
             vec!["--model", "{model}", "--foo={prompt}"],
             vec!["-p", "{prompt}", "--model", "{model}", "{prompt}"],
             vec!["-p", "{prompt}", "{prompt}", "--model", "{model}"],

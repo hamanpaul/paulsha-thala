@@ -277,17 +277,16 @@ pub fn harness_table_free_commands_valid(table: &HarnessCommandTable) -> bool {
     true
 }
 
-/// I-CP2: Copilot may carry `{prompt}` only as the single standalone token right after `-p`.
+/// I-CP2: Copilot must open its argv with `-p {prompt}` and carry `{prompt}` nowhere else.
 fn copilot_prompt_placement_valid(launch_argv: &[String]) -> bool {
     let occurrences = launch_argv
         .iter()
         .map(|part| part.matches("{prompt}").count())
         .sum::<usize>();
-    occurrences == 0
-        || (occurrences == 1
-            && launch_argv
-                .windows(2)
-                .any(|pair| pair[0] == "-p" && pair[1] == "{prompt}"))
+    occurrences == 1
+        && launch_argv.len() >= 2
+        && launch_argv[0] == "-p"
+        && launch_argv[1] == "{prompt}"
 }
 
 fn known_free_command_argv(

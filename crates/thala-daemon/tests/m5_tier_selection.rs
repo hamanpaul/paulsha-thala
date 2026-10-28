@@ -474,16 +474,123 @@ fn s16_tier_trace_recorded_in_selection_trace() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+    // 精確斷言 header 片段（revision ＋ 規則名）；此片段同時把顯示內容綁定到本次派工 job
+    //（revision m5-owner-63 即 tier_trace_recorded 為此 job 取到的那筆 trace）。
+    let expected_header = "tier 表 m5-owner-63（規則 reviewer_above_builder）";
     assert!(
-        text.contains("tier 表"),
-        "inspect job output must show the tier 表 line: {text}"
+        text.contains(expected_header),
+        "inspect job output must show the precise tier 表 line {expected_header}: {text}"
+    );
+    assert!(
+        !text.contains("tier 表未載入"),
+        "inspect job output must not report the table as unloaded: {text}"
     );
 
     let _ = daemon.kill();
     let _ = daemon.wait();
 }
 
-/// Poll the durable selection trace until a row carries a tier record for `revision`.
+/// F-TIER5 反例（Linux）：規則啟用但 tier 表未載入時，派工後的 `thala inspect job`
+/// 顯示「tier 表未載入」且不含任何 revision。
+#[cfg(target_os = "linux")]
+#[test]
+fn s16_tier_trace_not_loaded_shows_not_loaded_in_inspect() {
+    use thala_domain::capability::ReviewerTierRuleKind;
+    use thala_domain::ids::CommitId;
+
+    let runtime = common::TestRuntime::new().expect("isolated runtime");
+    let mut config = common::daemon_config(&runtime).expect("daemon config");
+    config.tick_interval_ms = 10;
+    config.reviewer_tier_rule = ReviewerTierRuleKind::ReviewerAboveBuilder;
+    config.capability_tiers = None; // 未載入任何 tier 表
+    let scenario = runtime
+        .write_scenario(&serde_json::json!({"paid_call": false}))
+        .expect("fake harness scenario");
+    common::launch::add_fake_harness_environment(
+        &mut config,
+        runtime
+            .fake_harness_env("codex", &scenario)
+            .expect("fake harness env"),
+    );
+
+    let head: CommitId = thala_git::cli::GitCli::open(&runtime.repo_dir)
+        .expect("open injected repository")
+        .head_commit(&runtime.repo_dir)
+        .expect("repository has a head commit")
+        .expect("test repository has a commit");
+    let connection = common::launch::open_test_store(&runtime).expect("initialize store");
+    let model = thala_testkit::builders::ClaimFactsBuilder::new("claim-tier-model")
+        .build()
+        .authorization
+        .allowed_agent_models
+        .iter()
+        .find(|model| model.harness == "codex")
+        .expect("fixture authorizes codex")
+        .model
+        .clone();
+    let discovery = codex_discovery(&model);
+
+    let mut facts = thala_testkit::builders::ClaimFactsBuilder::new("claim-tier-counter").build();
+    facts.authorization.same_uid_opt_in = true;
+    let _job = common::wp7::install_ready_builder_claim(
+        &connection,
+        &mut facts,
+        "job-tier-counter",
+        "reservation-tier-counter",
+        "budget-tier-counter",
+        head,
+        discovery,
+        2,
+        None,
+    )
+    .expect("seed one launchable Ready job");
+    adopt_fixture_plan(&connection, &facts, "decision-tier-counter-adopt");
+
+    // 不載入任何 tier 表，使生效表保持未載入（空 revision）→ 顯示「tier 表未載入」。
+
+    let mut daemon = common::daemon::spawn_daemon(&runtime, &config).expect("start real daemon");
+    // 空 revision 的 tier trace（builder stage）會以「tier 表未載入」顯示。
+    let (job_id, attempt) = tier_trace_recorded(&connection, "");
+    let job_ref = thala_domain::job::JobRef {
+        job: thala_domain::ids::JobId::from(job_id),
+        attempt,
+    };
+
+    let output = common::cli::run(
+        &runtime,
+        &config,
+        &[
+            "inspect",
+            "--claim",
+            "claim-tier-counter",
+            &format!("{}@{}", job_ref.job, job_ref.attempt),
+            "--text",
+        ],
+    )
+    .expect("run thala inspect job");
+    assert!(
+        output.status.success(),
+        "inspect job exited non-zero: {:?}",
+        output
+    );
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        text.contains("tier 表未載入"),
+        "inspect job output must report the tier 表 as unloaded: {text}"
+    );
+    // 未載入時不得出現任何 revision 標記。
+    assert!(
+        !text.contains("m5-owner-63") && !text.contains("（規則"),
+        "inspect job output must not carry a revision when the table is unloaded: {text}"
+    );
+
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+}
 #[cfg(target_os = "linux")]
 fn tier_trace_recorded(
     connection: &thala_store::connection::Connection,

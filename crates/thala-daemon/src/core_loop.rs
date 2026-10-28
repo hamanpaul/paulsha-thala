@@ -78,6 +78,11 @@ pub fn run_core(
     )
     .map_err(store_error)?;
     fallback::ensure_configured_api_budgets(&connection, &config)?;
+    if let Some(entry) =
+        crate::tier_set::record_configured_tier_set(&connection, &config, unix_now())?
+    {
+        eprintln!("{}", entry.detail);
+    }
     let git =
         GitCli::open(&config.repo_dir).map_err(|error| io::Error::other(error.to_string()))?;
 
@@ -1595,6 +1600,7 @@ fn load_claim_facts_for_tick(
     };
     fallback::apply_api_budget_config(connection, &mut facts, config)?;
     m5_concurrency::apply(connection, &mut facts, config)?;
+    crate::tier_set::apply_tier_facts(connection, &mut facts, config)?;
     Ok(facts)
 }
 
@@ -8750,6 +8756,54 @@ mod tests {
             )
             .unwrap();
         assert_eq!(q_rows, 1);
+    }
+
+    #[test]
+    fn m5_tier_facts_loaded_for_tick_from_config() {
+        use thala_domain::authorization::AgentModel;
+        use thala_domain::capability::{
+            CapabilityEvidenceKind, CapabilityTierKind, CapabilityTierSetRecord,
+            ModelCapabilityRecord, ReviewerTierRuleKind,
+        };
+
+        let (connection, persisted, mut config, _) = core_api_fixture("core-tier-facts", 50, 100);
+        let claim = &persisted.claim.id;
+
+        // 設定無表：與 M4 相同（None＋Disabled）。
+        let facts = load_claim_facts_for_tick(&connection, claim, "core-tier-runtime", 10, &config)
+            .unwrap();
+        assert_eq!(facts.resources.capability_tiers, None);
+        assert_eq!(
+            facts.resources.reviewer_tier_rule,
+            ReviewerTierRuleKind::Disabled
+        );
+
+        // 設定帶表並依啟動流程載入 → facts 帶同一份表與規則。
+        let table = CapabilityTierSetRecord {
+            revision: "m5-owner-63".into(),
+            entries: vec![ModelCapabilityRecord {
+                agent_model: AgentModel {
+                    harness: "claude".into(),
+                    model: "claude-haiku-5-5".into(),
+                },
+                tier: CapabilityTierKind::Tier1,
+                evidence_source: CapabilityEvidenceKind::OwnerAssignment,
+                evidence_revision: "m5-owner-63".into(),
+            }],
+        };
+        config.capability_tiers = Some(table.clone());
+        config.reviewer_tier_rule = ReviewerTierRuleKind::ReviewerAboveBuilder;
+        assert_eq!(
+            crate::tier_set::record_configured_tier_set(&connection, &config, 11).unwrap(),
+            None
+        );
+        let facts = load_claim_facts_for_tick(&connection, claim, "core-tier-runtime", 12, &config)
+            .unwrap();
+        assert_eq!(facts.resources.capability_tiers, Some(table));
+        assert_eq!(
+            facts.resources.reviewer_tier_rule,
+            ReviewerTierRuleKind::ReviewerAboveBuilder
+        );
     }
 }
 

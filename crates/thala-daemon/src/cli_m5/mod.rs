@@ -15,6 +15,8 @@ pub mod doctor_compact;
 mod intervene;
 /// WP5-7：ops 稽核入口（報表與 `intervene unclassified` 共用；整合測試需從 crate 外呼叫）。
 pub mod ops;
+/// WP12：tier 選模判定的 `inspect`/`status` 顯示（規格 §10.2 第 3 點、F-TIER5）。
+pub(crate) mod tier;
 /// WP5-3：witness 掃描（daemon 60 秒、report、doctor 共用；整合測試需從 crate 外呼叫）。
 pub mod witness;
 

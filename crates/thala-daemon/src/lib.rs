@@ -33,6 +33,7 @@ pub mod schedule;
 pub mod shadow;
 pub mod skills;
 pub mod storage_fault;
+pub mod tier_set;
 pub mod trial_sampler;
 pub mod uid_lease;
 pub mod volume;

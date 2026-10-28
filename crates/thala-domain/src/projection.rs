@@ -503,6 +503,8 @@ pub enum DoctorKind {
     // ---- M5 additive（規格 §4.9）----
     ShadowWriteFailed,
     TierSetRejected,
+    /// 規則啟用時授權內 agent＋model 無 tier，或規則啟用但沒有已載入的 tier 表（§10.1 第 3 點）。
+    TierUnresolved,
     HarnessConfigWriteFailed,
     BreakGlassRecorded,
     StateWitnessMismatch,

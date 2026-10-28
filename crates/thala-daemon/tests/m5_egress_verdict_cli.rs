@@ -84,9 +84,32 @@ impl Fixture {
         }]})
     }
 
+    fn rows(&self) -> Vec<thala_domain::trial::EgressVerdictRecord> {
+        let connection =
+            thala_store::connection::open_path(Path::new(&self.config().paths.state_db)).unwrap();
+        thala_store::facts::load_egress_verdicts(&connection, Some("session-1")).unwrap()
+    }
+
+    /// 由 store 的 `egress_verdicts` 還原 session 最新判定（取代舊 state/egress-verdicts 檔）。
     fn verdict(&self) -> Value {
-        serde_json::from_slice(&fs::read(self.state("egress-verdicts/session-1.json")).unwrap())
-            .unwrap()
+        let rows = self.rows();
+        let mut jobs: Vec<Value> = Vec::new();
+        let mut container: Vec<Value> = Vec::new();
+        for r in &rows {
+            let verdict = serde_json::to_value(&r.verdict).unwrap();
+            match &r.job {
+                Some(job) => {
+                    let entry =
+                        json!({"job": job, "egress_suspect": r.egress_suspect, "verdict": verdict});
+                    match jobs.iter_mut().find(|j| j["job"] == entry["job"]) {
+                        Some(slot) => *slot = entry,
+                        None => jobs.push(entry),
+                    }
+                }
+                None => container.push(verdict),
+            }
+        }
+        json!({"session": "session-1", "jobs": jobs, "container": container})
     }
 }
 
@@ -150,6 +173,7 @@ fn m5_egr1_cli_rejects_bad_stdin_without_clean_record() {
     ] {
         let output = f.run(input.as_bytes());
         assert!(!output.status.success(), "{input}: {output:?}");
+        assert!(f.rows().is_empty());
         assert!(!f.state("egress-verdicts").exists());
         assert!(!f.state("daemon-doctor.json").exists());
     }
@@ -165,6 +189,7 @@ fn m5_egr1_cli_database_read_failure_never_writes_clean() {
         .unwrap();
     let output = f.run(f.request(Some("allowed.example")).to_string().as_bytes());
     assert_eq!(output.status.code(), Some(4), "{output:?}");
+    assert!(f.rows().is_empty());
     assert!(!f.state("egress-verdicts").exists());
 }
 
@@ -285,4 +310,27 @@ fn m5_egr3_cli_per_job_missing_record_continues_and_skips_non_overlapping() {
     assert_eq!(by("job").unwrap()["verdict"], "clean");
     assert_eq!(by("lost").unwrap()["verdict"], "no_host_evidence");
     assert!(by("late").is_none());
+}
+
+// 審查 #8b-2：判定只進 store（不寫 state/egress-verdicts）；同判定重跑不重寫；
+// egress_suspect 由 store 歷史推導（先前違規後，後續乾淨證據仍維持 suspect）。
+#[test]
+fn m5_egr1_cli_verdicts_live_in_store_idempotent_and_suspect_sticky() {
+    let f = Fixture::new();
+    let bad = f.request(Some("evil.example")).to_string();
+    assert_eq!(f.run(bad.as_bytes()).status.code(), Some(3));
+    let first = f.rows().len();
+    assert!(first >= 2, "job 與 container 皆應落表");
+    assert!(!f.state("egress-verdicts").exists());
+    assert_eq!(f.run(bad.as_bytes()).status.code(), Some(3));
+    assert_eq!(f.rows().len(), first, "同判定重跑不得追加列");
+
+    // 之後同 session 只有乾淨證據：job 判定 clean，但 suspect 由歷史維持。
+    let clean = f.request(None).to_string();
+    let output = f.run(clean.as_bytes());
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let job_rows: Vec<_> = f.rows().into_iter().filter(|r| r.job.is_some()).collect();
+    let latest = job_rows.last().unwrap();
+    assert!(latest.egress_suspect);
+    assert_eq!(latest.verdict, thala_domain::trial::EgressVerdict::Clean);
 }

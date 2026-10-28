@@ -1,6 +1,7 @@
 //! WP8：host 證據只經 stdin 進 CLI；daemon 不讀取或掛載 host audit/egress。
 //! launch 白名單解析讀自 store 的 `egress_resolutions`（root daemon 寫入）。
-//! 判定與 egress_suspect 留在 Core 可寫的 state/egress-verdicts，沿用既有 doctor 載體。
+//! 判定與 egress_suspect 寫入 store 的 `egress_verdicts`（append-only；同 session／job 判定未變不重寫），
+//! job 的 egress_suspect 由該表歷史推導；doctor 仍沿用既有 state/daemon-doctor.json 載體。
 
 use std::collections::BTreeSet;
 use std::io::{self, Read};
@@ -9,10 +10,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use thala_domain::agent::HarnessKind;
+use thala_domain::ids::Seq;
 use thala_domain::ids::{ClaimId, JobId};
 use thala_domain::job::JobRef;
 use thala_domain::projection::{DoctorEntry, DoctorKind};
-use thala_domain::trial::{EgressHostEventRecord, EgressVerdict};
+use thala_domain::trial::{EgressHostEventRecord, EgressVerdict, EgressVerdictRecord};
 
 use crate::cli::CliError;
 use crate::config::DaemonConfig;
@@ -25,16 +27,14 @@ struct Input {
     events: Vec<EgressHostEventRecord>,
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
+#[derive(Serialize, PartialEq, Eq)]
 struct JobVerdict {
     job: JobRef,
     egress_suspect: bool,
     verdict: EgressVerdict,
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
+#[derive(Serialize, PartialEq, Eq)]
 struct SessionVerdict {
     session: String,
     jobs: Vec<JobVerdict>,
@@ -114,10 +114,14 @@ pub(super) fn run(args: &[String], config: &DaemonConfig) -> Result<String, CliE
         })
         .map_err(|_| CliError::Store)?;
     let state = Path::new(&config.paths.state_dir);
-    let path = state
-        .join("egress-verdicts")
-        .join(format!("{}.json", input.session));
-    let previous: Option<SessionVerdict> = read_optional(&path)?;
+    // 歷史判定（同一 snapshot）：job 的 egress_suspect 為歷史任一列為真即維持。
+    let history =
+        thala_store::facts::load_egress_verdicts(&tx, None).map_err(|_| CliError::Store)?;
+    let was_suspect = |job: &JobRef| {
+        history
+            .iter()
+            .any(|r| r.egress_suspect && r.job.as_ref() == Some(job))
+    };
     let mut report = SessionVerdict {
         session: input.session,
         jobs: Vec::new(),
@@ -168,9 +172,7 @@ pub(super) fn run(args: &[String], config: &DaemonConfig) -> Result<String, CliE
         });
         let (Some((start, end)), Some(resolved)) = (trusted_window, resolved) else {
             // 缺可信時窗或 launch 白名單紀錄：逐 job 標 NoHostEvidence，繼續其餘 job。
-            let egress_suspect = previous
-                .as_ref()
-                .is_some_and(|p| p.jobs.iter().any(|v| v.job == job && v.egress_suspect));
+            let egress_suspect = was_suspect(&job);
             report.jobs.push(JobVerdict {
                 job,
                 egress_suspect,
@@ -189,10 +191,7 @@ pub(super) fn run(args: &[String], config: &DaemonConfig) -> Result<String, CliE
             &provider_hosts,
         )
         .map_err(|_| CliError::Store)?;
-        let suspect = suspicious(&verdict)
-            || previous
-                .as_ref()
-                .is_some_and(|p| p.jobs.iter().any(|v| v.job == job && v.egress_suspect));
+        let suspect = suspicious(&verdict) || was_suspect(&job);
         if suspicious(&verdict) {
             add_doctor(
                 &mut doctors,
@@ -229,11 +228,49 @@ pub(super) fn run(args: &[String], config: &DaemonConfig) -> Result<String, CliE
     }
     drop(statement);
     tx.commit().map_err(|_| CliError::Store)?;
+    // 先寫判定（失敗時不留 doctor 以外的半套狀態），已記錄且未變者不重寫（冪等）。
+    let recorded_unix = now_ms / 1000;
+    let mut fresh = Vec::new();
+    for v in &report.jobs {
+        let latest = history
+            .iter()
+            .rev()
+            .find(|r| r.session == report.session && r.job.as_ref() == Some(&v.job));
+        if latest.map(|r| (r.egress_suspect, &r.verdict)) != Some((v.egress_suspect, &v.verdict)) {
+            fresh.push(record(
+                &report.session,
+                Some(&v.job),
+                v.egress_suspect,
+                &v.verdict,
+                recorded_unix,
+            ));
+        }
+    }
+    for verdict in &report.container {
+        let known = history
+            .iter()
+            .any(|r| r.session == report.session && r.job.is_none() && &r.verdict == verdict);
+        if !known {
+            fresh.push(record(
+                &report.session,
+                None,
+                suspicious(verdict),
+                verdict,
+                recorded_unix,
+            ));
+        }
+    }
+    if !fresh.is_empty() {
+        let writer = thala_store::connection::open_checked(
+            Path::new(&config.paths.state_db),
+            &crate::cli::current_schema_range(),
+            true,
+        )
+        .map_err(|_| CliError::Store)?;
+        thala_store::write::record_egress_verdicts(&writer, &fresh).map_err(|_| CliError::Store)?;
+    }
     if !doctors.is_empty() {
         envelope_io::write_doctor_entries(state, &doctors).map_err(|_| CliError::Io)?;
-    }
-    if previous.as_ref() != Some(&report) {
-        envelope_io::write_json_atomic(&path, &report).map_err(|_| CliError::Io)?;
     }
     let output = serde_json::to_string_pretty(&report).map_err(|_| CliError::Io)?;
     if report
@@ -253,6 +290,23 @@ fn read_optional<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T
         Ok(value) => Ok(Some(value)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(_) => Err(CliError::Io),
+    }
+}
+
+fn record(
+    session: &str,
+    job: Option<&JobRef>,
+    egress_suspect: bool,
+    verdict: &EgressVerdict,
+    recorded_unix: u64,
+) -> EgressVerdictRecord {
+    EgressVerdictRecord {
+        session: session.to_owned(),
+        job: job.cloned(),
+        egress_suspect,
+        verdict: verdict.clone(),
+        recorded_unix,
+        recorded_seq: Seq(0),
     }
 }
 

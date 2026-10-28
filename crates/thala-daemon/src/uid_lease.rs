@@ -212,7 +212,38 @@ fn record_agent_exited_at_tree_exit(connection: &Connection, config: &DaemonConf
             "[thala] tree-exit AgentExited probe failed for {}@{}: {error}",
             job.job, job.attempt
         );
+        // §9.1(2)：schema 外輸出另記 doctor `ProbeResultRejected`（與 BeforeAgent 同語意）。
+        if matches!(error, crate::isolation_run::ProbeError::Rejected(_)) {
+            record_probe_rejected(connection, config, job, &error.to_string());
+        }
     }
+}
+
+/// 把 `AgentExited` 探針的 schema 拒收併入 `daemon-doctor.json`（與 [`record_lease_held`] 同路徑、去重）。
+#[cfg(unix)]
+fn record_probe_rejected(
+    connection: &Connection,
+    config: &DaemonConfig,
+    job: &JobRef,
+    detail: &str,
+) {
+    let claim = connection
+        .query_row(
+            "SELECT claim_id FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![job.job.as_ref(), job.attempt],
+            |row| row.get::<_, String>(0),
+        )
+        .ok()
+        .map(ClaimId::from);
+    append_doctor_entry(
+        config,
+        DoctorEntry {
+            kind: DoctorKind::ProbeResultRejected,
+            claim,
+            job: Some(job.clone()),
+            detail: format!("agent-exited 探針失敗：{detail}"),
+        },
+    );
 }
 
 #[cfg(not(unix))]
@@ -960,6 +991,19 @@ fn current_uid() -> Option<u32> {
 }
 
 fn record_lease_held(config: &DaemonConfig, job: &JobRef, detail: &str) {
+    let claim = claim_for(config, job);
+    append_doctor_entry(
+        config,
+        DoctorEntry {
+            kind: DoctorKind::UidLeaseHeld,
+            claim,
+            job: Some(job.clone()),
+            detail: detail.to_owned(),
+        },
+    );
+}
+
+fn append_doctor_entry(config: &DaemonConfig, entry: DoctorEntry) {
     let path = Path::new(&config.paths.state_dir).join("daemon-doctor.json");
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
@@ -968,13 +1012,6 @@ fn record_lease_held(config: &DaemonConfig, job: &JobRef, detail: &str) {
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Vec<DoctorEntry>>(&bytes).ok())
         .unwrap_or_default();
-    let claim = claim_for(config, job);
-    let entry = DoctorEntry {
-        kind: DoctorKind::UidLeaseHeld,
-        claim,
-        job: Some(job.clone()),
-        detail: detail.to_owned(),
-    };
     if !entries.contains(&entry) {
         entries.push(entry);
         let _ =
@@ -1311,6 +1348,31 @@ mod tests {
                 .is_empty()
         );
         test_set_live_pids(None);
+    }
+
+    /// 審查 #6：`AgentExited` 探針 schema 拒收時，tree-exit 路徑把 `ProbeResultRejected` 併入 doctor
+    /// （重複拒收去重）；非 Rejected 的失敗（逾時等）不記此類。
+    #[cfg(unix)]
+    #[test]
+    fn m5_iso4_agent_exited_probe_rejection_records_doctor() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = config_at(directory.path());
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let job = seed(&connection, 0);
+        let read = || -> Vec<DoctorEntry> {
+            fs::read(Path::new(&config.paths.state_dir).join("daemon-doctor.json"))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .unwrap_or_default()
+        };
+        assert!(read().is_empty());
+        record_probe_rejected(&connection, &config, &job, "extra field");
+        record_probe_rejected(&connection, &config, &job, "extra field");
+        let entries = read();
+        assert_eq!(entries.len(), 1, "重複拒收應去重：{entries:?}");
+        assert_eq!(entries[0].kind, DoctorKind::ProbeResultRejected);
+        assert_eq!(entries[0].job.as_ref(), Some(&job));
+        assert!(entries[0].claim.is_some(), "應帶 jobs 對應的 claim");
     }
 
     #[test]

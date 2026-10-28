@@ -778,7 +778,15 @@ pub fn mutation_audit_verdict(
 }
 
 /// r3（finding 2）：自動介入列的去重鍵（§4.13 第 4 節格式）；Consistent → None。
-pub fn detection_key_for(verdict: &WitnessVerdict, max_audit_id: Option<i64>) -> Option<String> {
+///
+/// `epoch`＝該表 witness 基線被重設的次數；`unpaired_audit_id`＝該列最後一筆未成對 observed 的 audit_id
+/// （皆由 store 推導）。新格式：`witness:{table}:e{epoch}:d{actual-expected}`、
+/// `rowid:{table}:e{epoch}:{gap}`、`mutation:{table}:{row_id}:{u}`。
+pub fn detection_key_for(
+    verdict: &WitnessVerdict,
+    epoch: i64,
+    unpaired_audit_id: Option<i64>,
+) -> Option<String> {
     match verdict {
         WitnessVerdict::Consistent => None,
         WitnessVerdict::Mismatch {
@@ -786,15 +794,18 @@ pub fn detection_key_for(verdict: &WitnessVerdict, max_audit_id: Option<i64>) ->
             kind: WitnessMismatchKind::RowidGapGrew,
             actual,
             ..
-        } => Some(format!("rowid:{table}:{actual}")),
+        } => Some(format!("rowid:{table}:e{epoch}:{actual}")),
         WitnessVerdict::Mismatch {
             table,
             expected,
             actual,
             ..
-        } => Some(format!("witness:{table}:{expected}:{actual}")),
+        } => Some(format!(
+            "witness:{table}:e{epoch}:d{}",
+            i128::from(*actual) - i128::from(*expected)
+        )),
         WitnessVerdict::UnattestedMutation { table, row_id, .. } => {
-            max_audit_id.map(|max| format!("mutation:{table}:{row_id}:{max}"))
+            unpaired_audit_id.map(|u| format!("mutation:{table}:{row_id}:{u}"))
         }
         WitnessVerdict::TriggerSetDrift {
             missing,
@@ -1273,7 +1284,7 @@ mod tests {
         // 主 agent 合寫一列，但第二次有 witness 自動列（偵測時刻不同）→ 2 個事件。
         let mut witness = break_glass("int-8", 1_000 + 7_200);
         witness.source = InterventionSourceKind::DetectedByWitness;
-        witness.detection_key = Some("witness:jobs:1:2".into());
+        witness.detection_key = Some("witness:jobs:e0:d1".into());
         let events = break_glass_events(
             &[break_glass("int-7", 1_000), witness.clone()],
             &none,
@@ -1598,7 +1609,10 @@ mod tests {
             job: crate::ids::JobId("job".into()),
             attempt: 2,
         };
-        assert_eq!(detection_key_for(&WitnessVerdict::Consistent, None), None);
+        assert_eq!(
+            detection_key_for(&WitnessVerdict::Consistent, 0, None),
+            None
+        );
         assert_eq!(
             detection_key_for(
                 &WitnessVerdict::Mismatch {
@@ -1607,9 +1621,10 @@ mod tests {
                     expected: 1,
                     actual: 2
                 },
+                0,
                 None
             ),
-            Some("witness:jobs:1:2".into())
+            Some("witness:jobs:e0:d1".into())
         );
         assert_eq!(
             detection_key_for(
@@ -1619,9 +1634,10 @@ mod tests {
                     expected: 0,
                     actual: 3
                 },
+                0,
                 None
             ),
-            Some("rowid:jobs:3".into())
+            Some("rowid:jobs:e0:3".into())
         );
         let mutation = WitnessVerdict::UnattestedMutation {
             table: "claims".into(),
@@ -1631,15 +1647,16 @@ mod tests {
             retracted: 0,
         };
         assert_eq!(
-            detection_key_for(&mutation, Some(9)),
+            detection_key_for(&mutation, 0, Some(9)),
             Some("mutation:claims:5:9".into())
         );
-        assert_eq!(detection_key_for(&mutation, None), None);
+        assert_eq!(detection_key_for(&mutation, 0, None), None);
         let drift = detection_key_for(
             &WitnessVerdict::TriggerSetDrift {
                 missing: vec!["t".into()],
                 unexpected: Vec::new(),
             },
+            0,
             None,
         )
         .unwrap();
@@ -1651,6 +1668,7 @@ mod tests {
                     from: JobCheckpointKind::AgentExited,
                     to: JobCheckpointKind::BeforeHarvest
                 },
+                0,
                 None
             ),
             Some("worktree:job:2".into())
@@ -1660,6 +1678,7 @@ mod tests {
                 &WitnessVerdict::OpsReceiptMismatch {
                     op_id: "op-1".into()
                 },
+                0,
                 None
             ),
             Some("ops:op-1".into())

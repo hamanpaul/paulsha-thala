@@ -2,14 +2,14 @@
 //!
 //! daemon 每 60 秒、`report`、`doctor --exit-gate` 共用 `witness_scan_once`。本函式使用既有 store API
 //! （`facts::witness_check` 在同一 read transaction 比對、`facts::load_interventions` 查去重鍵、
-//! `write::record_intervention` 寫列），並讀既有 `mutation_audit` 的該列最大 audit_id，不新增契約。
+//! `write::record_intervention` 寫列），並以 store 的 `witness_epoch`／`last_unpaired_observed_audit_id` 推導偵測鍵，不新增契約。
 //!
 //! 寫列規則（§6.6 第 4 點）：每個非 `Consistent` 的 verdict 取 `detection_key_for` 鍵；鍵已存在於
 //! `interventions.detection_key` 就不重寫（同一偵測在 60 秒重掃時不產生新列）；否則寫一列
 //! `source=DetectedByWitness`、`kind=BreakGlass`、`actions={DirectDb}`、`claim=None`。
 //! 不符的數值改變時鍵改變，會另寫一列。
 //!
-//! `UnattestedMutation` 的鍵帶該 (table, row_id) 當下最大 audit_id；同列新增事件時會產生新鍵。
+//! `UnattestedMutation` 的鍵帶該 (table, row_id) 最後一筆未成對 observed 的 audit_id；自動列寫入不改變它，故每輪同鍵。
 
 use std::collections::BTreeSet;
 
@@ -22,7 +22,7 @@ use thala_domain::intervention::{
 use thala_domain::measurement::TAXONOMY_REVISION;
 use thala_store::connection::StoreError;
 use thala_store::facts::{load_active_measurement_freeze, load_interventions, witness_check};
-use thala_store::write::record_intervention;
+use thala_store::write::{last_unpaired_observed_audit_id, record_intervention, witness_epoch};
 
 /// 比對 state witness 並為每個不符寫一列自動 BreakGlass（以 `detection_key` 去重）。
 ///
@@ -40,15 +40,15 @@ pub fn witness_scan_once(
         .filter_map(|record| record.detection_key)
         .collect();
     for verdict in &verdicts {
-        let max_audit_id = match verdict {
-            WitnessVerdict::UnattestedMutation { table, row_id, .. } => Some(conn_write.query_row(
-                "SELECT max(audit_id) FROM mutation_audit WHERE table_name = ?1 AND row_id = ?2",
-                rusqlite::params![table, row_id],
-                |row| row.get(0),
-            )?),
-            _ => None,
+        let (epoch, unpaired_audit_id) = match verdict {
+            WitnessVerdict::Mismatch { table, .. } => (witness_epoch(conn_write, table)?, None),
+            WitnessVerdict::UnattestedMutation { table, row_id, .. } => (
+                0,
+                last_unpaired_observed_audit_id(conn_write, table, *row_id)?,
+            ),
+            _ => (0, None),
         };
-        let Some(key) = detection_key_for(verdict, max_audit_id) else {
+        let Some(key) = detection_key_for(verdict, epoch, unpaired_audit_id) else {
             continue;
         };
         if existing_keys.contains(&key) {

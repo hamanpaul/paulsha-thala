@@ -1108,7 +1108,7 @@ fn m5_wit2_direct_insert_detected_rows_added() {
     assert_eq!(row.kind, "break_glass");
     assert_eq!(row.claim, None);
     assert!(row.actions.contains("direct_db"), "{}", row.actions);
-    assert_eq!(row.detection_key.as_deref(), Some("witness:specs:1:2"));
+    assert_eq!(row.detection_key.as_deref(), Some("witness:specs:e0:d1"));
 
     // 同一未符狀態重掃：仍回報不符，但不再寫列（§6.6 第 4 點 detection_key 去重）。
     let again = witness_scan_once(&store, now).expect("second witness scan");
@@ -1122,7 +1122,7 @@ fn m5_wit2_direct_insert_detected_rows_added() {
 
 /// 發現 #7a：偵測寫入遇到 `detection_key` 唯一鍵衝突時視為「已存在」並繼續，
 /// 不讓整次掃描回 Err，也不會重複寫列。
-/// 設定一列 specs 直連 INSERT（RowsAdded，自動列鍵為 `witness:specs:1:2`）後，
+/// 設定一列 specs 直連 INSERT（RowsAdded，自動列鍵為 `witness:specs:e0:d1`）後，
 /// 先以直連寫入同 `detection_key` 的自動介入列（模擬其他連線／掃描已先寫入），
 /// 再跑 `witness_scan_once`。若去重機制失效，`record_intervention` 會撞上唯一索引回
 /// `SQLITE_CONSTRAINT_UNIQUE`，使整次掃描回 Err；去重正常則仍回 Ok 且同一偵測不重複寫列。
@@ -1154,7 +1154,7 @@ fn m5_wit2_duplicate_detection_key_treated_as_existing() {
                occurred_unix, recorded_unix, recorded_seq)
              VALUES ('int-pre', NULL, NULL, 'test-rev', 'break_glass', 'detected_by_witness',
                '[\"direct_db\"]', 'pre-existing witness detection', NULL, NULL, NULL,
-               'witness:specs:1:2', ?1, ?1, 0)",
+               'witness:specs:e0:d1', ?1, ?1, 0)",
             params![now_unix()],
         )
         .expect("pre-existing detection_key row");
@@ -1166,11 +1166,11 @@ fn m5_wit2_duplicate_detection_key_treated_as_existing() {
         has_mismatch(&verdicts, "specs", WitnessMismatchKind::RowsAdded),
         "{verdicts:?}"
     );
-    // 「同一偵測」（specs RowsAdded）不得重複寫列：`witness:specs:1:2` 只出现一次。
-    // （直連 INSERT interventions 另行製造一列 `witness:interventions:0:1`，不計入。）
+    // 「同一偵測」（specs RowsAdded）不得重複寫列：`witness:specs:e0:d1` 只出现一次。
+    // （直連 INSERT interventions 另行製造一列 `witness:interventions:e0:d1`，不計入。）
     let specs_hits: usize = detected_rows(&config)
         .into_iter()
-        .filter(|row| row.detection_key.as_deref() == Some("witness:specs:1:2"))
+        .filter(|row| row.detection_key.as_deref() == Some("witness:specs:e0:d1"))
         .count();
     assert_eq!(specs_hits, 1, "same detection must not duplicate");
 }
@@ -1296,7 +1296,7 @@ fn m5_wit3_direct_delete_detected_rows_removed() {
     let rows = detected_rows(&config);
     assert!(
         rows.iter()
-            .any(|row| row.detection_key.as_deref() == Some("witness:specs:1:0")),
+            .any(|row| row.detection_key.as_deref() == Some("witness:specs:e0:d-1")),
         "RowsRemoved 應自動寫 BreakGlass：{rows:?}"
     );
 }
@@ -1487,7 +1487,7 @@ fn m5_wit8_direct_replace_append_only_detected_rowid_gap() {
     let rows = detected_rows(&config);
     assert!(
         rows.iter().any(|row| row.kind == "break_glass"
-            && row.detection_key.as_deref() == Some("rowid:specs:1")),
+            && row.detection_key.as_deref() == Some("rowid:specs:e0:1")),
         "RowidGapGrew 應自動寫 BreakGlass：{rows:?}"
     );
 }
@@ -1820,7 +1820,7 @@ fn m5_mut7_auto_intervention_deduplicated_by_detection_key() {
         "INSERT INTO interventions(intervention_id, claim_id, taxonomy_revision, kind, source, actions_json,
                                    detail, detection_key, occurred_unix, recorded_unix, recorded_seq)
          VALUES ('m5-mut7-stray', 'claim-mut7', ?1, 'manual_retry', 'main_agent_declared', '[]',
-                 'fixture', 'witness:x:1:2', 1, 1, 1)",
+                 'fixture', 'witness:x:e0:d1', 1, 1, 1)",
         [TAXONOMY_REVISION],
     );
     assert!(stray_key.is_err(), "非 witness 來源帶鍵應被拒");
@@ -2507,15 +2507,18 @@ fn m5_mut6_retraction_is_capped_at_detected_audit_id() {
             [],
         )
         .unwrap();
+    // 新偵測鍵格式（u＝最後一筆未成對 observed）下，舊鍵在新事件後已過時：沖銷 REFUSED，
+    // 不得吸收新事件，也不寫任何沖銷列。
     let output = retract_cli(&runtime, &config, &detection.id);
-    assert_eq!(output.status.code(), Some(0), "{}", stderr_text(&output));
-    let retractions = thala_store::facts::load_mutation_audit_retractions(&store).unwrap();
-    assert_eq!(retractions.len(), 1);
-    assert_eq!(retractions[0].through_audit_id, capped);
-    assert_eq!(
-        retractions[0].observed_count - retractions[0].attested_count,
-        1
+    assert_eq!(output.status.code(), Some(3), "{}", stderr_text(&output));
+    assert!(
+        stderr_text(&output).contains("偵測鍵已過時"),
+        "{}",
+        stderr_text(&output)
     );
+    assert!(thala_store::facts::load_mutation_audit_retractions(&store)
+        .unwrap()
+        .is_empty());
     let remaining = thala_store::facts::mutation_audit_findings(&store).unwrap();
     assert_eq!(
         unattested_cells(&remaining),

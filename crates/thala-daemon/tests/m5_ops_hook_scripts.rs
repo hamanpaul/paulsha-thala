@@ -1509,6 +1509,30 @@ fn m5_aud1_trial_mutating_commands_not_misclassified_as_readonly() {
     }
 }
 
+/// F-AUD1：巢狀 envelope 動作的 ops 命令名須保留完整 CLI 路徑，旗標只記名稱。
+#[test]
+fn m5_aud1_trial_envelope_nested_action_command_name() {
+    let env = TestEnv::new();
+    env.set_docker_exec_rc("hold 100\n");
+
+    let (code, stdout, stderr) = env.run_ctl(
+        &[
+            "exec",
+            "trial",
+            "envelope",
+            "suspend",
+            "--control-group-stdin",
+        ],
+        None,
+    );
+
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let records = env.read_ops_records();
+    assert_eq!(records.len(), 1, "變更型 envelope 動作須追加 ops 紀錄");
+    assert_eq!(records[0].command, "exec trial envelope suspend");
+    assert_eq!(records[0].flag_names, vec!["--control-group-stdin"]);
+}
+
 /// F-AUD1：host 原檔維持私有，容器只經 stdin 收到本次匯入資料。
 #[test]
 fn m5_aud1_host_streams_ops_without_audit_mount() {

@@ -387,7 +387,9 @@ elif pos[0] == "exec":
         if sub == "release" and len(pos) >= 3:
             command = f"exec release {pos[2]}"
         elif sub == "trial":
-            if len(pos) >= 4 and pos[2] == "lane" and pos[3] == "open":
+            if len(pos) >= 4 and pos[2] == "envelope":
+                command = f"exec trial envelope {pos[3]}"
+            elif len(pos) >= 4 and pos[2] == "lane" and pos[3] == "open":
                 command = "exec trial lane open"
             elif len(pos) >= 3:
                 command = f"exec trial {pos[2]}"

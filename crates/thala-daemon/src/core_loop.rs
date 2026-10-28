@@ -128,6 +128,7 @@ fn run_loop(
     let mut immediate_rounds = 0_u8;
     let mut discovery_work = CoreDiscoveryWork::default();
     let mut target_tips = TargetTipWatch::default();
+    let mut witness_pacer = WitnessScanPacer::default();
 
     // A restart drain may be the only barrier for already-Ready jobs. Reconcile it after
     // startup has recorded the current runtime, without waiting for a new ReadyJob.
@@ -151,6 +152,7 @@ fn run_loop(
         }
         periodic_skill_scan::tick(&connection, &config, unix_now())?;
         m5_trial_sampler_tick(&connection, &config, unix_now());
+        witness_scan_tick(&connection, &mut witness_pacer);
         let tick = run_tick(
             &connection,
             &config,
@@ -553,6 +555,38 @@ fn next_slow_tick_streak(previous: u32, elapsed: Duration) -> u32 {
     } else {
         0
     }
+}
+
+/// §6.6 第 3 點：daemon 每 60 秒掃一次 state witness（掃描本體在 `cli_m5::witness`）。
+const WITNESS_SCAN_INTERVAL: Duration = Duration::from_secs(60);
+
+/// 記住上一次掃描嘗試的時刻；失敗的嘗試同樣佔用該次節流，不會每個 tick 重試。
+#[derive(Default)]
+struct WitnessScanPacer {
+    last_attempt: Option<Instant>,
+}
+
+/// 到期才執行 `scan`；失敗只記 log，不中止 Core 主迴圈。
+fn witness_scan_paced(
+    pacer: &mut WitnessScanPacer,
+    now: Instant,
+    scan: impl FnOnce() -> Result<(), thala_store::connection::StoreError>,
+) {
+    if let Some(previous) = pacer.last_attempt {
+        if now.saturating_duration_since(previous) < WITNESS_SCAN_INTERVAL {
+            return;
+        }
+    }
+    pacer.last_attempt = Some(now);
+    if let Err(error) = scan() {
+        eprintln!("state witness scan failed: {error}");
+    }
+}
+
+fn witness_scan_tick(connection: &Connection, pacer: &mut WitnessScanPacer) {
+    witness_scan_paced(pacer, Instant::now(), || {
+        crate::cli_m5::witness::witness_scan_once(connection, unix_now()).map(drop)
+    });
 }
 
 fn tick_elapsed(started: Instant, _config: &DaemonConfig) -> Duration {
@@ -5463,6 +5497,60 @@ mod tests {
             u32::MAX
         );
         assert_eq!(next_slow_tick_streak(3, Duration::from_secs(4)), 0);
+    }
+
+    #[test]
+    fn m5_wp5_witness_scan_runs_once_per_sixty_seconds_across_ticks() {
+        let mut pacer = WitnessScanPacer::default();
+        let start = Instant::now();
+        let scans = std::cell::Cell::new(0_u32);
+        let mut scan_at = |offset_secs: u64| {
+            witness_scan_paced(&mut pacer, start + Duration::from_secs(offset_secs), || {
+                scans.set(scans.get() + 1);
+                Ok(())
+            });
+            scans.get()
+        };
+        assert_eq!(scan_at(0), 1, "first tick scans immediately");
+        assert_eq!(scan_at(59), 1, "59 seconds later is still throttled");
+        assert_eq!(scan_at(60), 2, "60 seconds later scans again");
+        assert_eq!(
+            scan_at(61),
+            2,
+            "61 seconds after the last scan is throttled"
+        );
+        assert_eq!(scan_at(120), 3, "two intervals after the last scan scans");
+    }
+
+    #[test]
+    fn m5_wp5_witness_scan_failure_does_not_block_the_next_due_scan() {
+        let mut pacer = WitnessScanPacer::default();
+        let start = Instant::now();
+        let attempts = std::cell::Cell::new(0_u32);
+        witness_scan_paced(&mut pacer, start, || {
+            attempts.set(attempts.get() + 1);
+            Err(thala_store::connection::StoreError::InvalidData(
+                "witness 掃描失敗（測試）".into(),
+            ))
+        });
+        witness_scan_paced(&mut pacer, start + Duration::from_secs(30), || {
+            attempts.set(attempts.get() + 1);
+            Ok(())
+        });
+        assert_eq!(
+            attempts.get(),
+            1,
+            "a failed attempt still paces the next one"
+        );
+        witness_scan_paced(&mut pacer, start + Duration::from_secs(60), || {
+            attempts.set(attempts.get() + 1);
+            Ok(())
+        });
+        assert_eq!(
+            attempts.get(),
+            2,
+            "the scan runs again once 60 seconds passed"
+        );
     }
 
     #[test]

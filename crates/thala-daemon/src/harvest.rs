@@ -5120,7 +5120,7 @@ mod m5_worktree_harvest {
                     decision: None,
                     op_id: None,
                     signoff: None,
-                    detection_key: detection_key_for(verdict, None),
+                    detection_key: detection_key_for(verdict, 0, None), // WorktreeChanged 的鍵不含 witness epoch
                     occurred_unix: now,
                     recorded_unix: now,
                     recorded_seq: Seq(0),

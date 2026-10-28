@@ -33,7 +33,7 @@ use thala_store::write::insert_snapshot_if_changed;
 #[test]
 fn s11_12_shipped_harness_tables_free_commands_disjoint_from_launch() {
     let tables = harness_tables().unwrap();
-    assert_eq!(tables.len(), 4);
+    assert_eq!(tables.len(), 5);
     assert!(tables.iter().all(harness_table_free_commands_valid));
 
     let pi = tables
@@ -711,7 +711,10 @@ fn s8_1_each_free_command_uses_ten_seconds_and_timeout_results_stay_unknown() {
         );
         match table.harness {
             HarnessKind::Copilot => {
-                unreachable!("copilot 出貨表由 WP11 交付；M5 骨架尚無此 harness")
+                assert_eq!(record.version.as_deref(), Some("fake-cli 1.0"));
+                assert_eq!(record.login, LoginState::Unknown);
+                assert_eq!(calls.len(), 1);
+                assert!(!record.signals.contains(&DiscoverySignalKind::LoginStatus));
             }
             HarnessKind::Pi => {
                 assert_eq!(record.version.as_deref(), Some("fake-cli 1.0"));
@@ -1152,7 +1155,7 @@ fn s11_12_zero_paid_calls_argv_subset_of_command_table() {
     for _ in 0..13 {
         logs = run_fake_discovery(&runtime, &scenario, 2).unwrap();
     }
-    assert_eq!(logs.len(), 4);
+    assert_eq!(logs.len(), 5);
 
     let tables_by_harness = tables
         .iter()
@@ -1166,6 +1169,7 @@ fn s11_12_zero_paid_calls_argv_subset_of_command_table() {
             "claude" => HarnessKind::Claude,
             "agy" => HarnessKind::Agy,
             "pi" => HarnessKind::Pi,
+            "copilot" => HarnessKind::Copilot,
             other => panic!("unexpected harness {other}"),
         };
         let expected = tables_by_harness[&harness]
@@ -1201,7 +1205,7 @@ fn s11_12_discover_reports_six_fields_per_harness() {
     )
     .unwrap();
     let tables = harness_tables().unwrap();
-    assert_eq!(records.len(), 4);
+    assert_eq!(records.len(), 5);
     for record in &records {
         let table = tables
             .iter()
@@ -1218,7 +1222,11 @@ fn s11_12_discover_reports_six_fields_per_harness() {
         assert!(record.signals.contains(&DiscoverySignalKind::CliVersion));
         match record.harness {
             HarnessKind::Copilot => {
-                unreachable!("copilot 出貨表由 WP11 交付；M5 骨架尚無此 harness")
+                assert_eq!(record.login, LoginState::Unknown);
+                assert_eq!(record.version.as_deref(), Some("copilot fake 0.1.0"));
+                assert_eq!(record.available_models, table.models);
+                assert!(!record.quota_readable);
+                assert!(!record.signals.contains(&DiscoverySignalKind::LoginStatus));
             }
             HarnessKind::Pi => {
                 assert_eq!(record.login, LoginState::Unknown);
@@ -1308,7 +1316,7 @@ fn s11_12_discovery_pool_is_bounded_and_reuses_its_first_concurrency() {
         }
         records
     };
-    assert_eq!(collect(first, 4).len(), 4);
+    assert_eq!(collect(first, 5).len(), 5);
     let second_records = collect(second, 1);
     assert_eq!(second_records[0].harness, HarnessKind::Codex);
     assert!(second_records[0].cli_present);
@@ -2364,7 +2372,11 @@ fn e4_shipped_codex_and_claude_declare_materialized_skills_and_permission_flags(
     for table in harness_tables().unwrap() {
         match table.harness {
             HarnessKind::Copilot => {
-                unreachable!("copilot 出貨表由 WP11 交付；M5 骨架尚無此 harness")
+                assert_eq!(table.skill_support, SkillSupport::Unknown);
+                assert!(!table.dispatch_enabled);
+                assert!(!table.skill_usage_reporting);
+                assert!(table.identity_pointer.is_none());
+                assert_eq!(table.commands.len(), 1);
             }
             HarnessKind::Pi => {
                 assert_eq!(table.skill_support, SkillSupport::Unknown);

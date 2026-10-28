@@ -1762,7 +1762,7 @@ fn quality(
             stage: thala_domain::ids::StageId::from("review"),
             reviewer: thala_domain::authorization::AgentModel {
                 harness: "copilot".into(),
-                model: "gpt-5.4".into(),
+                model: "mai-code-1.1-flash".into(),
             },
             builder: Some(thala_domain::authorization::AgentModel {
                 harness: "claude".into(),

@@ -1421,7 +1421,7 @@ fn s16_copilot_outage_does_not_record_intervention() {
     facts.authorization.allowed_agent_models =
         vec![seed_model, copilot.clone(), codex.clone(), argon, sonnet];
     facts.resources.subscriptions = vec![SubscriptionAvailability {
-        subscription: "copilot:mai-code-1.1-flash".into(),
+        subscription: "copilot".into(),
         agent_model: copilot.clone(),
         weekly_remaining_pct: Some(0),
         five_hour_exhausted: true,
@@ -1449,6 +1449,8 @@ fn s16_copilot_outage_does_not_record_intervention() {
     .expect("seed one launchable Ready job");
     adopt_fixture_plan(&connection, &facts, "decision-tier-copilot-outage-adopt");
 
+    // The subscription key must equal the harness name: daemon discovery derives an availability
+    // row keyed `copilot`, and a differently keyed exhausted row would race with it (flaky).
     // The Core rebuilds quota from persisted snapshots each tick, so the exhausted Copilot window
     // must be a durable Quota snapshot rather than only a field on the seeded facts.
     let now_unix = std::time::SystemTime::now()
@@ -1459,7 +1461,7 @@ fn s16_copilot_outage_does_not_record_intervention() {
         &connection,
         thala_domain::snapshot::SnapshotKind::Quota,
         thala_domain::snapshot::SnapshotBody::Quota(SubscriptionAvailability {
-            subscription: "copilot:mai-code-1.1-flash".into(),
+            subscription: "copilot".into(),
             agent_model: copilot.clone(),
             weekly_remaining_pct: Some(0),
             five_hour_exhausted: true,

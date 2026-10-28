@@ -3840,3 +3840,108 @@ mod m4_wp8_credentials {
         credential_job(HarnessKind::Pi, "pi", "pi/key");
     }
 }
+
+/// 審查 #1b：UidSeparated（root CI）的 copilot job 必須讀得到 prompt。
+/// 真 thala wrapper 以租約 UID 執行真 `copilot-wrapper.sh`（只把 copilot 執行檔替換成記錄器），
+/// prompt.md 由 thala 以 root 讀取後經 stdin 交付；記錄器收到的 `-p` 本文必須等於 prompt.md。
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires root and the CI persona users"]
+fn s17c_copilot_wrapper_delivers_prompt_under_uid_separation() {
+    use std::os::unix::fs::PermissionsExt;
+    use thala_domain::agent::HarnessKind;
+    use thala_domain::job::{JobIsolation, LaunchKind};
+
+    const WRAPPER: &str = include_str!("../../../docker/harness/copilot-wrapper.sh");
+    const COPILOT_BIN_LINE: &str = "copilot_bin=/opt/harness/node_modules/.bin/copilot";
+    const PROMPT: &str = "copilot prompt body\nsecond line\n";
+
+    let runtime = common::TestRuntime::new_root_mode().unwrap();
+    // 租約 UID 必須能走訪並執行這些檔案；runtime 根目錄的 root 模式權限不允許它進入，故另建 0755 目錄。
+    let fixture_dir = runtime.root.path().join("copilot-uid-fixture");
+    std::fs::create_dir_all(&fixture_dir).unwrap();
+    std::fs::set_permissions(&fixture_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 記錄器只寫入 job HOME（由租約 UID 擁有），測試以 root 讀回。
+    let recorder = fixture_dir.join("copilot-recorder");
+    std::fs::write(
+        &recorder,
+        "#!/bin/sh\n[ \"$1\" = \"-p\" ] || exit 64\nprintf '%s' \"$2\" > \"$HOME/recorded-prompt\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&recorder, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        WRAPPER.matches(COPILOT_BIN_LINE).count(),
+        1,
+        "copilot-wrapper.sh must contain exactly one copilot_bin assignment to substitute"
+    );
+    let wrapper_source = WRAPPER.replace(
+        COPILOT_BIN_LINE,
+        &format!("copilot_bin='{}'", recorder.display()),
+    );
+    let wrapper_path = fixture_dir.join("copilot-wrapper.sh");
+    std::fs::write(&wrapper_path, wrapper_source).unwrap();
+    std::fs::set_permissions(&wrapper_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // job HOME 與 copilot 憑證檔交給租約 UID（非真憑證，僅供 wrapper 的存在與非空檢查）。
+    let job_home = PathBuf::from(&runtime.paths.job_home_root).join("copilot-uid@1");
+    let copilot_home = job_home.join("copilot");
+    std::fs::create_dir_all(&copilot_home).unwrap();
+    let token = copilot_home.join("token");
+    std::fs::write(&token, "fixture-copilot-token\n").unwrap();
+    for (path, mode) in [
+        (job_home.as_path(), 0o700),
+        (copilot_home.as_path(), 0o700),
+        (token.as_path(), 0o600),
+    ] {
+        thala_daemon::platform::unix::set_owner(path, common::TEST_JOB_UID, common::TEST_JOB_GID)
+            .unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    let config = common::daemon_config(&runtime).unwrap();
+    let table = config
+        .harness_tables
+        .iter()
+        .find(|table| table.harness == HarnessKind::Copilot)
+        .unwrap();
+    let runtime_dir = PathBuf::from(&runtime.paths.runtime_root).join("copilot-uid-wrapper");
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+    let prompt = runtime_dir.join("prompt.md");
+    std::fs::write(&prompt, PROMPT).unwrap();
+
+    let mut launch = common::launch_record(
+        &runtime,
+        LaunchKind::Harness,
+        Vec::new(),
+        std::collections::BTreeMap::from([("PATH".into(), "/usr/bin:/bin".into())]),
+        Some((common::TEST_JOB_UID, common::TEST_JOB_GID)),
+    );
+    launch.isolation = JobIsolation::UidSeparated;
+    launch.job_home = job_home.display().to_string();
+    launch.agent_model.harness = "copilot".into();
+    launch.agent_model.model = "mai-code-1.1-flash".into();
+    launch.timeout_secs = 60;
+    launch.argv = thala_daemon::launch::harness_launch_argv(
+        &launch,
+        table,
+        wrapper_path.to_str().unwrap(),
+        prompt.to_str().unwrap(),
+        false,
+    )
+    .unwrap();
+    let launch_path = common::write_launch(&runtime_dir, &launch).unwrap();
+    let terminal = common::run_wrapper(&launch_path, &config).unwrap();
+    let diagnostic = common::wp7::runtime_directory_diagnostic(&runtime_dir);
+    assert_ne!(
+        terminal.exit_code,
+        Some(78),
+        "copilot job ended as config_invalid; {terminal:?}; {diagnostic}"
+    );
+    assert_eq!(terminal.exit_code, Some(0), "{terminal:?}; {diagnostic}");
+    assert_eq!(
+        std::fs::read_to_string(job_home.join("recorded-prompt")).unwrap(),
+        PROMPT,
+        "fake copilot must receive the prompt.md body as -p; {diagnostic}"
+    );
+}

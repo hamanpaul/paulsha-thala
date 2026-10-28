@@ -160,6 +160,7 @@ pub fn run_wrapper(
                 "claude" => HarnessKind::Claude,
                 "agy" => HarnessKind::Agy,
                 "pi" => HarnessKind::Pi,
+                "copilot" => HarnessKind::Copilot,
                 _ => return Err(invalid_input("launch agent model has unknown harness")),
             };
             let table = config
@@ -561,6 +562,7 @@ fn harness_launch_violation(launch: &LaunchRecord, config: &DaemonConfig) -> Opt
         "claude" => HarnessKind::Claude,
         "agy" => HarnessKind::Agy,
         "pi" => HarnessKind::Pi,
+        "copilot" => HarnessKind::Copilot,
         other => return Some(format!("unknown harness \"{other}\"")),
     };
     let Some(configured) = config.harness_executables.get(&harness) else {
@@ -1708,6 +1710,8 @@ fn adopt_mechanically_observed_skills(
             match harness {
                 HarnessKind::Codex => "codex",
                 HarnessKind::Claude => "claude",
+                // "unreachable" only labels a self-report compared with mechanical skill
+                // observation. Copilot has no mechanical observation, so this arm stays.
                 HarnessKind::Agy | HarnessKind::Pi | HarnessKind::Copilot => "unreachable",
             }
         );
@@ -2179,5 +2183,85 @@ mod launch_validation_tests {
         assert!(environment
             .get("GIT_OBJECT_DIRECTORY")
             .is_some_and(|value| value.ends_with("job-1@1")));
+    }
+
+    #[test]
+    fn wp11_copilot_harness_string_configured_executable_matches() {
+        use thala_domain::authorization::AgentModel;
+        use thala_domain::ids::{ClaimId, JobId, StageId};
+        use thala_domain::job::{JobIsolation, JobRef, LaunchKind, LaunchRecord, Shell};
+        use thala_domain::persona::Persona;
+
+        let root = tempfile::tempdir().unwrap();
+        let executable = root.path().join("copilot");
+        std::fs::write(&executable, b"copilot\n").unwrap();
+        let executable_text = executable.to_string_lossy().into_owned();
+        let mut paths = crate::config::runtime_paths_from(root.path(), root.path());
+        paths.job_tmp_root = root.path().join("tmp").display().to_string();
+        paths.attempt_objects_root = root.path().join("attempt-objects").display().to_string();
+        let mut config = serde_json::from_value::<crate::config::DaemonConfig>(serde_json::json!({
+            "paths": paths,
+            "repo_dir": root.path().join("repo"),
+            "harness_tables": [],
+            "persona_uids": {},
+            "core_uid": null,
+            "same_uid_execution_enabled": false,
+            "discovery_concurrency": 1,
+            "launch_quota_max_age_secs": 60,
+            "job_timeout_secs": {},
+            "gate_timeout_secs": 60,
+            "straggler_grace_secs": 0,
+            "kill_grace_secs": 1,
+            "retention_secs": 60,
+            "tick_interval_ms": 10,
+            "worktree_capacity": 2,
+            "job_git_identity": ["thala", "thala@example.invalid"],
+            "powershell_bin": "pwsh",
+            "inherited_env": {},
+            "toolchain_executables": {}
+        }))
+        .unwrap();
+        config
+            .harness_executables
+            .insert(HarnessKind::Copilot, executable_text.clone());
+        let digest = Digest::of(&"copilot-launch");
+        let launch = LaunchRecord {
+            format_version: 1,
+            job: JobRef {
+                job: JobId::from("job-copilot"),
+                attempt: 1,
+            },
+            claim: ClaimId::from("claim-copilot"),
+            stage: StageId::from("stage-copilot"),
+            persona: Persona::Builder,
+            kind: LaunchKind::Harness,
+            agent_model: AgentModel {
+                harness: "copilot".into(),
+                model: "mai-code-1.1-flash".into(),
+            },
+            shell: Shell::Bash,
+            shell_program: "/bin/sh".into(),
+            stage_contract_digest: digest,
+            input_manifest_digest: digest,
+            skill_list_digest: digest,
+            materialized_skills: Vec::new(),
+            skill_mount: root.path().join("skills").display().to_string(),
+            runtime_instance_id: "runtime".into(),
+            nonce: "nonce".into(),
+            isolation: JobIsolation::SameUidOptIn,
+            worktree_path: None,
+            job_home: root.path().join("home").display().to_string(),
+            argv: vec![executable_text],
+            env: std::collections::BTreeMap::new(),
+            uid_gid: None,
+            timeout_secs: 30,
+            launch_commit: None,
+            worktrees_before: std::collections::BTreeSet::new(),
+            seed_digests: std::collections::BTreeMap::new(),
+            checkout_baseline_digest: None,
+            build_input: None,
+        };
+
+        assert_eq!(super::harness_launch_violation(&launch, &config), None);
     }
 }

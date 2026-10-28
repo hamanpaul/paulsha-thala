@@ -579,8 +579,11 @@ fn current_uid() -> Option<u32> {
 #[cfg(all(test, unix))]
 mod tests {
     use std::fs;
+    use std::io::{BufRead, BufReader, Write};
     use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::CommandExt;
     use std::path::Path;
+    use std::process::{Child, ChildStdout, Command, Stdio};
 
     use thala_domain::ids::JobId;
     use thala_domain::job::JobRef;
@@ -941,5 +944,349 @@ mod tests {
             SECRET
         );
         assert_eq!(fs::read(source).unwrap(), SECRET);
+    }
+
+    fn copilot_credential_fixture() -> (
+        tempfile::TempDir,
+        DaemonConfig,
+        thala_store::connection::StoreConnectionReceipt,
+        JobRef,
+        JobRef,
+    ) {
+        let (directory, mut config, connection, claude_job) = fixture_for("claude");
+        config.harness_tables = vec![
+            serde_json::from_str(include_str!("../harness/claude.json")).unwrap(),
+            serde_json::from_str(include_str!("../harness/copilot.json")).unwrap(),
+            serde_json::from_str(include_str!("../harness/codex.json")).unwrap(),
+        ];
+        assert_eq!(
+            grant_files(&config, HarnessKind::Copilot),
+            vec!["copilot/token".to_string()]
+        );
+        assert!(!grant_files(&config, HarnessKind::Claude).contains(&"copilot/token".to_string()));
+        assert!(!grant_files(&config, HarnessKind::Codex).contains(&"copilot/token".to_string()));
+        assert!(!grant_files(&config, HarnessKind::Pi).contains(&"copilot/token".to_string()));
+
+        let copilot_files = grant_files(&config, HarnessKind::Copilot);
+        for forbidden in [
+            ".claude",
+            ".credentials.json",
+            "pi/key",
+            "forge",
+            "token.json",
+        ] {
+            assert!(
+                !copilot_files.iter().any(|file| file.contains(forbidden)),
+                "copilot grant_files must not include {forbidden}"
+            );
+        }
+
+        let cache_copilot = Path::new(&config.paths.credential_cache_dir).join("copilot/token");
+        fs::create_dir_all(cache_copilot.parent().unwrap()).unwrap();
+        fs::write(&cache_copilot, b"ghu_secret_copilot_token").unwrap();
+
+        let cache_claude =
+            Path::new(&config.paths.credential_cache_dir).join(".claude/.credentials.json");
+        fs::create_dir_all(cache_claude.parent().unwrap()).unwrap();
+        fs::write(&cache_claude, b"claude_session_token").unwrap();
+
+        connection
+            .execute_batch(
+                "INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness,
+                                  agent_model, shell, stage_contract_digest, input_manifest_digest,
+                                  input_manifest_json, skill_list_digest, reservation_id,
+                                  generation, state, is_current, terminal_collected, created_seq)
+                 VALUES ('job-2', 1, 'claim-1', 'stage-1', 'builder', 'copilot', 'mai-code-1.1-flash', 'bash',
+                         'd-stage', 'd-manifest', '{}', 'd-skills', 'res-2', 0, 'launched', 1,
+                         0, 5);
+                 INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq)
+                 VALUES ('job-2:1', 'builder', 39998, 39998, 'job-2', 1, 6);",
+            )
+            .unwrap();
+        let copilot_job = JobRef {
+            job: JobId::from("job-2"),
+            attempt: 1,
+        };
+
+        materialize(&connection, &config, &claude_job).unwrap();
+        materialize(&connection, &config, &copilot_job).unwrap();
+
+        (directory, config, connection, claude_job, copilot_job)
+    }
+
+    // Each reader stays alive between probes, including during grant revocation.
+    // No harness CLI, network, or real credential is used. The timeout also bounds
+    // a reader's lifetime if the parent fails before the Drop cleanup runs.
+    struct CredentialReader {
+        child: Child,
+        output: BufReader<ChildStdout>,
+    }
+
+    impl CredentialReader {
+        fn spawn(
+            home: &Path,
+            own_file: &str,
+            expected: &str,
+            peer_file: &Path,
+            identity: Option<(u32, u32)>,
+        ) -> Self {
+            let mut command = Command::new("python3");
+            command
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", home)
+                .env("EXPECTED_CREDENTIAL", expected)
+                .current_dir(home)
+                .args([
+                    "-u",
+                    "-c",
+                    r#"
+import json, os, pathlib, select, sys
+
+def read(path):
+    try:
+        return path.read_bytes(), 0
+    except OSError as error:
+        return None, error.errno
+
+own = pathlib.Path(os.environ['HOME']) / sys.argv[1]
+peer = pathlib.Path(sys.argv[2])
+while select.select([sys.stdin], [], [], 30)[0]:
+    if not sys.stdin.readline():
+        break
+    value, own_errno = read(own)
+    _, peer_errno = read(peer)
+    print(json.dumps({
+        'uid': os.geteuid(), 'gid': os.getegid(), 'pid': os.getpid(),
+        'own_matches': value == os.environ['EXPECTED_CREDENTIAL'].encode(),
+        'own_errno': own_errno, 'peer_errno': peer_errno,
+    }), flush=True)
+"#,
+                    own_file,
+                ])
+                .arg(peer_file)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            if let Some((uid, gid)) = identity {
+                command.uid(uid).gid(gid);
+            }
+            let mut child = command.spawn().expect("start credential reader");
+            let output = BufReader::new(child.stdout.take().unwrap());
+            Self { child, output }
+        }
+
+        fn probe(&mut self) -> serde_json::Value {
+            assert!(self.child.try_wait().unwrap().is_none(), "reader exited");
+            self.child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(b"probe\n")
+                .unwrap();
+            let mut line = String::new();
+            assert_ne!(
+                self.output.read_line(&mut line).unwrap(),
+                0,
+                "reader exited"
+            );
+            let report: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(report["pid"], self.child.id());
+            assert!(self.child.try_wait().unwrap().is_none(), "reader exited");
+            report
+        }
+    }
+
+    impl Drop for CredentialReader {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    #[test]
+    fn s17c_copilot_credential_granted_only_to_copilot_job() {
+        let (directory, config, connection, claude_job, copilot_job) = copilot_credential_fixture();
+        let claude_home = directory.path().join("homes/job-1@1");
+        let copilot_home = directory.path().join("homes/job-2@1");
+
+        let copilot_token = copilot_home.join("copilot/token");
+        assert!(
+            copilot_token.is_file(),
+            "copilot token must exist in copilot home"
+        );
+        assert_eq!(
+            fs::read(&copilot_token).unwrap(),
+            b"ghu_secret_copilot_token"
+        );
+        let mode = fs::metadata(&copilot_token).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "copilot token file mode must be 0600");
+        // Job HOME and credential subdirectories gate peer reads: a degraded
+        // directory mode would expose the token even if the file itself is 0600.
+        for dir in [
+            claude_home.clone(),
+            claude_home.join(".claude"),
+            copilot_home.clone(),
+            copilot_home.join("copilot"),
+        ] {
+            let dir_mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                dir_mode,
+                0o700,
+                "grant directory {} must be 0700",
+                dir.display()
+            );
+        }
+
+        assert!(
+            !claude_home.join("copilot").exists(),
+            "claude home must not contain copilot credentials"
+        );
+        assert!(
+            !copilot_home.join(".claude").exists(),
+            "copilot home must not contain claude credentials"
+        );
+
+        assert_eq!(
+            fs::read(claude_home.join(".claude/.credentials.json")).unwrap(),
+            b"claude_session_token"
+        );
+
+        // On an unprivileged runner these processes share the test UID. The
+        // separate root fixture below checks denial across the actual lease UIDs.
+        let identity = super::current_uid()
+            .filter(|uid| *uid == 0)
+            .map(|_| ((39999, 39999), (39998, 39998)));
+        if identity.is_some() {
+            super::set_mode(directory.path(), 0o711).unwrap();
+            super::set_mode(&directory.path().join("homes"), 0o711).unwrap();
+        }
+        let mut claude = CredentialReader::spawn(
+            &claude_home,
+            ".claude/.credentials.json",
+            "claude_session_token",
+            &copilot_token,
+            identity.map(|(claude, _)| claude),
+        );
+        let mut copilot = CredentialReader::spawn(
+            &copilot_home,
+            "copilot/token",
+            "ghu_secret_copilot_token",
+            &claude_home.join(".claude/.credentials.json"),
+            identity.map(|(_, copilot)| copilot),
+        );
+        assert_eq!(claude.probe()["own_matches"], true);
+        assert_eq!(copilot.probe()["own_matches"], true);
+        assert!(claude.child.try_wait().unwrap().is_none());
+
+        super::revoke(&connection, &config, &copilot_job).unwrap();
+        assert!(
+            !copilot_token.exists(),
+            "copilot token must be removed upon revoke"
+        );
+        assert_eq!(copilot.probe()["own_errno"], libc::ENOENT);
+        assert_eq!(claude.probe()["own_matches"], true);
+
+        super::revoke(&connection, &config, &claude_job).unwrap();
+        assert!(
+            !claude_home.join(".claude/.credentials.json").exists(),
+            "claude credentials must be removed upon revoke"
+        );
+        assert_eq!(claude.probe()["own_errno"], libc::ENOENT);
+    }
+
+    /// F-COP6 cross-job denial acceptance (WP11, no real harness/API involved).
+    /// Executed by the CI Linux root-mode step (`cred_grant` executable in
+    /// `.github/workflows/tests.yml`). Manual run as Linux root:
+    /// `--ignored --exact cred_grant::tests::s17c_copilot_credential_granted_only_to_copilot_job_parallel_uids --nocapture`
+    /// Non-root runs fail fast: lease-UID ownership cannot be established without root.
+    #[test]
+    #[ignore = "F-COP6 requires Linux root for two concurrent lease UIDs; run by the CI root-mode step"]
+    fn s17c_copilot_credential_granted_only_to_copilot_job_parallel_uids() {
+        use std::os::unix::fs::MetadataExt;
+
+        assert_eq!(
+            super::current_uid(),
+            Some(0),
+            "F-COP6 parallel-UID test must run as Linux root (CI root-mode step)"
+        );
+        let (directory, config, connection, claude_job, copilot_job) = copilot_credential_fixture();
+        // Do not let tempfile's 0700 parent mask a leaked job HOME/token.
+        super::set_mode(directory.path(), 0o711).unwrap();
+        super::set_mode(&directory.path().join("homes"), 0o711).unwrap();
+        let claude_home = directory.path().join("homes/job-1@1");
+        let copilot_home = directory.path().join("homes/job-2@1");
+        let claude_token = claude_home.join(".claude/.credentials.json");
+        let copilot_token = copilot_home.join("copilot/token");
+        for (token, uid) in [(&claude_token, 39999), (&copilot_token, 39998)] {
+            let metadata = fs::metadata(token).unwrap();
+            assert_eq!((metadata.uid(), metadata.gid()), (uid, uid));
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        }
+        for (dir, uid) in [
+            (claude_home.clone(), 39999),
+            (claude_home.join(".claude"), 39999),
+            (copilot_home.clone(), 39998),
+            (copilot_home.join("copilot"), 39998),
+        ] {
+            let metadata = fs::metadata(&dir).unwrap();
+            assert_eq!(
+                (metadata.uid(), metadata.gid()),
+                (uid, uid),
+                "grant directory {} owner",
+                dir.display()
+            );
+            assert_eq!(
+                metadata.permissions().mode() & 0o777,
+                0o700,
+                "grant directory {} mode",
+                dir.display()
+            );
+        }
+        let mut claude = CredentialReader::spawn(
+            &claude_home,
+            ".claude/.credentials.json",
+            "claude_session_token",
+            &copilot_token,
+            Some((39999, 39999)),
+        );
+        let mut copilot = CredentialReader::spawn(
+            &copilot_home,
+            "copilot/token",
+            "ghu_secret_copilot_token",
+            &claude_token,
+            Some((39998, 39998)),
+        );
+        for (reader, uid) in [(&mut claude, 39999), (&mut copilot, 39998)] {
+            let report = reader.probe();
+            assert_eq!(report["uid"], uid);
+            assert_eq!(report["gid"], uid);
+            assert_eq!(report["own_matches"], true);
+            assert_eq!(report["peer_errno"], libc::EACCES);
+        }
+        assert!(claude.child.try_wait().unwrap().is_none());
+
+        // Negative control: the same live Claude process must detect an exposed
+        // Copilot token. Restoring through materialize must close that access.
+        super::set_mode(&copilot_home, 0o755).unwrap();
+        super::set_mode(&copilot_home.join("copilot"), 0o755).unwrap();
+        super::set_mode(&copilot_token, 0o644).unwrap();
+        assert_eq!(claude.probe()["peer_errno"], 0);
+        materialize(&connection, &config, &copilot_job).unwrap();
+        assert_eq!(claude.probe()["peer_errno"], libc::EACCES);
+        assert_eq!(copilot.probe()["own_matches"], true);
+        assert_eq!(
+            fs::metadata(&copilot_token).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        super::revoke(&connection, &config, &copilot_job).unwrap();
+        assert_eq!(copilot.probe()["own_errno"], libc::ENOENT);
+        assert_eq!(claude.probe()["peer_errno"], libc::EACCES);
+        assert_eq!(claude.probe()["own_matches"], true);
+        super::revoke(&connection, &config, &claude_job).unwrap();
+        assert_eq!(claude.probe()["own_errno"], libc::ENOENT);
+        assert!(!copilot_token.exists());
+        assert!(!claude_token.exists());
     }
 }

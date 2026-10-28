@@ -194,8 +194,12 @@ fn s17c_1_generated_default_config_keeps_rustup_home_in_job_environment() {
     ));
     let harness_dir = temp.join("harness");
     std::fs::create_dir_all(&harness_dir).unwrap();
-    for name in ["codex", "claude", "agy", "pi"] {
-        std::fs::write(harness_dir.join(format!("{name}.json")), "{}\n").unwrap();
+    for name in ["codex", "claude", "agy", "pi", "copilot"] {
+        std::fs::copy(
+            root.join(format!("crates/thala-daemon/harness/{name}.json")),
+            harness_dir.join(format!("{name}.json")),
+        )
+        .unwrap();
     }
     let output = temp.join("daemon.json");
     let result = Command::new("python3")
@@ -213,6 +217,13 @@ fn s17c_1_generated_default_config_keeps_rustup_home_in_job_environment() {
         serde_json::from_slice(&std::fs::read(&output).unwrap()).expect("generated JSON");
     assert_eq!(config["inherited_env"]["RUSTUP_HOME"], "/opt/rust/rustup");
     assert!(config["inherited_env"]["CARGO_HOME"].is_null());
+    let copilot = config["harness_tables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|table| table["harness"] == "copilot")
+        .expect("generated config includes Copilot");
+    assert_eq!(copilot["dispatch_enabled"], false);
     std::fs::remove_dir_all(temp).unwrap();
 }
 

@@ -126,6 +126,7 @@ build_args=(
   --build-arg "CLAUDE_VERSION=$CLAUDE_VERSION"
   --build-arg "AGY_VERSION=$AGY_VERSION"
   --build-arg "PI_VERSION=$PI_VERSION"
+  --build-arg "COPILOT_VERSION=$COPILOT_VERSION"
   --build-arg "GH_VERSION=$GH_VERSION"
   --build-arg "GH_LINUX_AMD64_SHA256=$GH_LINUX_AMD64_SHA256"
   --build-arg "GIT_MIN_VERSION=$GIT_MIN_VERSION"

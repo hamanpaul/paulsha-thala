@@ -64,7 +64,7 @@ fn x0_missing_agy_pi_keeps_discovery_and_other_harnesses_available() {
             config.toolchain_executables.clone(),
             2,
         );
-        let records = (0..4)
+        let records = (0..config.harness_tables.len())
             .map(|_| records.recv_timeout(Duration::from_secs(30)).unwrap())
             .collect::<Vec<_>>();
         for harness in &missing {

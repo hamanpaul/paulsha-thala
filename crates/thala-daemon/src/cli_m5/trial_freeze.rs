@@ -92,6 +92,9 @@ pub(crate) fn install(
     check_issue_registry(&freeze, &issues)?;
     check_command_map(&freeze);
     check_caps(&freeze)?;
+    if let Some(violation) = super::trial_preflight::route_envelope_violation(&freeze) {
+        return Err(refuse(&violation));
+    }
     let violations = follow_up_policy_violations(&freeze);
     if !violations.is_empty() {
         return Err(refuse(&violations.join("；")));

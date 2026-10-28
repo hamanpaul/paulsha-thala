@@ -497,6 +497,40 @@ pub(super) fn route_roster(route: RouteVersionKind) -> (Vec<AgentModel>, Vec<Age
     )
 }
 
+/// 每個凍結路由模型必須能唯一歸屬到一列包絡。
+/// `model=None` 是同 harness 共用額度列，可成為多個模型各自唯一的匹配；若同時有共用列與模型列，則視為歧義。
+pub(super) fn route_envelope_violation(freeze: &MeasurementFreezeRecord) -> Option<String> {
+    let (builders, reviewers) = route_roster(freeze.route_version);
+    let roster: BTreeSet<_> = builders.into_iter().chain(reviewers).collect();
+    for model in roster {
+        let matches = freeze
+            .envelope
+            .per_harness
+            .iter()
+            .filter(|row| {
+                harness_name(row.harness) == model.harness
+                    && row
+                        .model
+                        .as_deref()
+                        .map_or(true, |row_model| row_model == model.model)
+            })
+            .count();
+        if matches == 0 {
+            return Some(format!(
+                "envelope per_harness 缺少凍結路由 roster 列：{}:{}",
+                model.harness, model.model
+            ));
+        }
+        if matches > 1 {
+            return Some(format!(
+                "envelope per_harness 凍結路由 roster 列不唯一：{}:{}",
+                model.harness, model.model
+            ));
+        }
+    }
+    None
+}
+
 /// 可用模型：discovery 中已安裝且未登出者宣告的 model（與 Core 寫入 `available` 的規則相同）。
 fn available_agent_models(discovery: &[DiscoveryRecord]) -> BTreeSet<AgentModel> {
     discovery
@@ -950,6 +984,9 @@ fn quota_readiness(
     };
     if freeze.envelope.per_harness.is_empty() {
         return (Fail, "envelope 沒有 per_harness 上限".into());
+    }
+    if let Some(violation) = route_envelope_violation(freeze) {
+        return (Fail, violation);
     }
 
     let mut compared = 0usize;

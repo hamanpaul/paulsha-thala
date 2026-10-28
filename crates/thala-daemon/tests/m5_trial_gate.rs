@@ -508,13 +508,48 @@ fn freeze_fields(rc_build: BuildId, base: &str) -> MeasurementFreezeRecord {
         tier_set_digest: Digest::of(&trial_tier_entries()),
         command_map: Vec::new(),
         envelope: TrialEnvelopeRecord {
-            claude_kilo_tokens_per_basis_point: Default::default(),
-            per_harness: vec![HarnessEnvelopeRecord {
-                harness: HarnessKind::Pi,
-                model: Some("gemini-4-argon".into()),
-                profile: Some("vertex".into()),
-                limit: EnvelopeLimitKind::KiloTokens(10_000),
-            }],
+            claude_kilo_tokens_per_basis_point: BTreeMap::from([
+                (
+                    AgentModel {
+                        harness: "claude".into(),
+                        model: "claude-haiku-5-5".into(),
+                    },
+                    1_000,
+                ),
+                (
+                    AgentModel {
+                        harness: "claude".into(),
+                        model: "claude-sonnet-5-5".into(),
+                    },
+                    1_000,
+                ),
+            ]),
+            per_harness: vec![
+                HarnessEnvelopeRecord {
+                    harness: HarnessKind::Pi,
+                    model: Some("gemini-4-argon".into()),
+                    profile: Some("vertex".into()),
+                    limit: EnvelopeLimitKind::KiloTokens(10_000),
+                },
+                HarnessEnvelopeRecord {
+                    harness: HarnessKind::Claude,
+                    model: Some("claude-haiku-5-5".into()),
+                    profile: None,
+                    limit: EnvelopeLimitKind::WeeklyQuotaBasisPoints(10_000),
+                },
+                HarnessEnvelopeRecord {
+                    harness: HarnessKind::Claude,
+                    model: Some("claude-sonnet-5-5".into()),
+                    profile: None,
+                    limit: EnvelopeLimitKind::WeeklyQuotaBasisPoints(10_000),
+                },
+                HarnessEnvelopeRecord {
+                    harness: HarnessKind::Copilot,
+                    model: Some("mai-code-1.1-flash".into()),
+                    profile: None,
+                    limit: EnvelopeLimitKind::Requests(100_000),
+                },
+            ],
             per_claim_job_max: 24,
             warn_basis_points: 8_000,
             suspend_basis_points: 10_000,
@@ -532,6 +567,17 @@ fn freeze_fields(rc_build: BuildId, base: &str) -> MeasurementFreezeRecord {
         child_allowance_cap: None,
         judgment_outbound_revision: "m5-outbound-1".into(),
     }
+}
+
+/// 下層包絡測試使用單一 Pi 列；CLI install 的凍結 fixture 則使用完整路由 roster。
+fn pi_only_freeze(site: &Site) -> MeasurementFreezeRecord {
+    let mut freeze = FreezeBundle::valid(site).freeze;
+    freeze
+        .envelope
+        .per_harness
+        .retain(|row| row.harness == HarnessKind::Pi);
+    freeze.freeze_digest = freeze_digest(&freeze);
+    freeze
 }
 
 fn registered_issue(number: u32, base: &str) -> RegisteredIssueRecord {
@@ -637,6 +683,39 @@ fn s18_1_freeze_install_checks_digest_taxonomy_price_issues_rc_route() {
     let site = Site::new(true);
     let (output, rows) = attempt(&site, &FreezeBundle::valid(&site));
     assert_installed(&output, rows, "合法凍結");
+
+    // 凍結路由中的 Sonnet reviewer 必須有唯一可歸屬的包絡列。
+    let site = Site::new(true);
+    let mut bundle = FreezeBundle::valid(&site);
+    bundle.freeze.envelope.per_harness.retain(|row| {
+        !(row.harness == HarnessKind::Claude && row.model.as_deref() == Some("claude-sonnet-5-5"))
+    });
+    bundle.reseal();
+    let (output, rows) = attempt(&site, &bundle);
+    assert_refused_without_row(&output, rows, "缺少 Sonnet reviewer per_harness 列");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("claude-sonnet-5-5"),
+        "拒絕原因應指出缺少的 Sonnet reviewer：{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // 同一 Sonnet reviewer 對到兩列時也不能含糊安裝。
+    let site = Site::new(true);
+    let mut bundle = FreezeBundle::valid(&site);
+    let sonnet = bundle
+        .freeze
+        .envelope
+        .per_harness
+        .iter()
+        .find(|row| {
+            row.harness == HarnessKind::Claude && row.model.as_deref() == Some("claude-sonnet-5-5")
+        })
+        .expect("valid Full route has a Sonnet reviewer envelope")
+        .clone();
+    bundle.freeze.envelope.per_harness.push(sonnet);
+    bundle.reseal();
+    let (output, rows) = attempt(&site, &bundle);
+    assert_refused_without_row(&output, rows, "重複 Sonnet reviewer per_harness 列");
 
     // digest：凍結內容改動但未重算 freeze_digest。
     let site = Site::new(true);
@@ -2996,6 +3075,58 @@ exec(compile(program, "<container judgment check>", "exec"))
     );
 }
 
+fn complete_route_envelope_rows(
+    route: RouteVersionKind,
+    mut rows: Vec<HarnessEnvelopeRecord>,
+) -> Vec<HarnessEnvelopeRecord> {
+    let mut roster = vec![
+        (
+            HarnessKind::Claude,
+            "claude-haiku-5-5",
+            EnvelopeLimitKind::WeeklyQuotaBasisPoints(10_000),
+            None,
+        ),
+        (
+            HarnessKind::Pi,
+            "gemini-4-argon",
+            EnvelopeLimitKind::KiloTokens(10_000),
+            Some("vertex"),
+        ),
+        (
+            HarnessKind::Claude,
+            "claude-sonnet-5-5",
+            EnvelopeLimitKind::WeeklyQuotaBasisPoints(10_000),
+            None,
+        ),
+    ];
+    if route == RouteVersionKind::Full {
+        roster.push((
+            HarnessKind::Copilot,
+            "mai-code-1.1-flash",
+            EnvelopeLimitKind::Requests(100_000),
+            None,
+        ));
+    }
+    for (harness, model, limit, profile) in roster {
+        let covered = rows.iter().any(|row| {
+            row.harness == harness
+                && row
+                    .model
+                    .as_deref()
+                    .map_or(true, |row_model| row_model == model)
+        });
+        if !covered {
+            rows.push(HarnessEnvelopeRecord {
+                harness,
+                model: Some(model.into()),
+                profile: profile.map(str::to_owned),
+                limit,
+            });
+        }
+    }
+    rows
+}
+
 #[test]
 fn m5_pre3_quota_feasibility_gate_fails_when_envelope_short() {
     fn check(
@@ -3005,7 +3136,8 @@ fn m5_pre3_quota_feasibility_gate_fails_when_envelope_short() {
     ) -> (String, String) {
         let site = Site::new(true);
         let mut bundle = FreezeBundle::valid(&site);
-        bundle.freeze.envelope.per_harness = per_harness;
+        bundle.freeze.envelope.per_harness =
+            complete_route_envelope_rows(route_version, per_harness);
         bundle.freeze.route_version = route_version;
         bundle.signoffs = signoffs;
         bundle.reseal();
@@ -3086,6 +3218,21 @@ fn m5_pre3_quota_feasibility_gate_fails_when_envelope_short() {
     );
     assert_eq!(outcome, "fail", "未定義轉換必須 fail-closed");
     assert!(detail.contains("WeeklyQuotaBasisPoints"), "{detail}");
+
+    let site = Site::new(true);
+    let mut freeze = FreezeBundle::valid(&site).freeze;
+    freeze.envelope.per_harness.retain(|row| {
+        !(row.harness == HarnessKind::Claude && row.model.as_deref() == Some("claude-sonnet-5-5"))
+    });
+    freeze.freeze_digest = freeze_digest(&freeze);
+    install_freeze_direct(&site, &freeze);
+    let view = preflight_view(&site, &preflight_host(&site));
+    let (outcome, detail) = preflight_check(&view, "quota_snapshot");
+    assert_eq!(
+        outcome, "fail",
+        "缺少 Sonnet reviewer 包絡列應使 preflight 失敗：{view}"
+    );
+    assert!(detail.contains("claude-sonnet-5-5"), "{detail}");
 }
 
 #[test]
@@ -4775,8 +4922,8 @@ fn m5_env2_resume_serializes_concurrent_manual_suspension() {
     use std::time::Duration;
 
     let site = Site::new(true);
-    let bundle = FreezeBundle::valid(&site);
-    install_freeze_direct(&site, &bundle.freeze);
+    let freeze = pi_only_freeze(&site);
+    install_freeze_direct(&site, &freeze);
     assert!(
         run_envelope(&site, &["envelope", "suspend", "--reason", "first"])
             .status
@@ -4814,7 +4961,7 @@ fn m5_env2_resume_serializes_concurrent_manual_suspension() {
     let now = unix_now();
     thala_store::write::resume_suspension(
         &conn,
-        (&bundle.freeze.freeze_digest, &span, expected_seq),
+        (&freeze.freeze_digest, &span, expected_seq),
         "resume",
         None,
         now,
@@ -4888,8 +5035,8 @@ fn m5_env3_resume_process_crash_before_commit_recovers_and_can_retry() {
         panic!("parent must kill the process before commit");
     }
     let site = Site::new(true);
-    let bundle = FreezeBundle::valid(&site);
-    install_freeze_direct(&site, &bundle.freeze);
+    let freeze = pi_only_freeze(&site);
+    install_freeze_direct(&site, &freeze);
     assert!(run_envelope(
         &site,
         &["envelope", "suspend", "--reason", "crash recovery"]
@@ -5153,7 +5300,7 @@ fn m5_env3_resume_requires_note_and_cannot_relax_envelope() {
 #[test]
 fn m5_env4_control_arm_shares_envelope_pool() {
     let site = Site::new(true);
-    install_freeze_direct(&site, &FreezeBundle::valid(&site).freeze);
+    install_freeze_direct(&site, &pi_only_freeze(&site));
     let claim = submit_cohort(&site, 1, &full_registry(&site)).expect("cohort claim");
     {
         let conn = site_connection(&site);
@@ -6254,6 +6401,7 @@ fn claude_weekly_freeze(
         profile: None,
         limit: EnvelopeLimitKind::WeeklyQuotaBasisPoints(limit),
     }];
+    freeze.envelope.claude_kilo_tokens_per_basis_point.clear();
     if let Some(rate) = rate {
         // 經實際凍結 JSON 邊界讀回，不能只在記憶體中設值而避開可持久化契約。
         let mut wire = serde_json::to_value(&freeze).unwrap();
@@ -6275,6 +6423,11 @@ fn m5_pre3_claude_weekly_quota_uses_frozen_model_rate_and_rounds_up() {
         let site = Site::new(true);
         let mut bundle = FreezeBundle::valid(&site);
         bundle.freeze = claude_weekly_freeze(bundle.freeze, limit, Some(5));
+        bundle.freeze.envelope.per_harness = complete_route_envelope_rows(
+            RouteVersionKind::Full,
+            bundle.freeze.envelope.per_harness.clone(),
+        );
+        bundle.reseal();
         let (installed, rows) = attempt(&site, &bundle);
         assert_installed(&installed, rows, "Claude weekly freeze");
         record_egress_sample(&site, unix_ms());
@@ -6287,7 +6440,12 @@ fn m5_pre3_claude_weekly_quota_uses_frozen_model_rate_and_rounds_up() {
 fn m5_pre3_claude_weekly_quota_missing_or_zero_model_rate_fails() {
     for rate in [None, Some(0)] {
         let site = Site::new(true);
-        let freeze = claude_weekly_freeze(FreezeBundle::valid(&site).freeze, 6_000, rate);
+        let mut freeze = claude_weekly_freeze(FreezeBundle::valid(&site).freeze, 6_000, rate);
+        freeze.envelope.per_harness = complete_route_envelope_rows(
+            RouteVersionKind::Full,
+            freeze.envelope.per_harness.clone(),
+        );
+        freeze.freeze_digest = freeze_digest(&freeze);
         install_freeze_direct(&site, &freeze);
         let view = preflight_view(&site, &preflight_host(&site));
         let (outcome, detail) = preflight_check(&view, "quota_snapshot");
@@ -6582,6 +6740,10 @@ fn m5_pre3_claude_weekly_unspecified_model_uses_conservative_frozen_rate() {
         let site = Site::new(true);
         let mut freeze = claude_weekly_freeze(FreezeBundle::valid(&site).freeze, limit, Some(4));
         freeze.envelope.per_harness[0].model = None;
+        freeze.envelope.per_harness = complete_route_envelope_rows(
+            RouteVersionKind::Full,
+            freeze.envelope.per_harness.clone(),
+        );
         freeze.freeze_digest = freeze_digest(&freeze);
         install_freeze_direct(&site, &freeze);
         let view = preflight_view(&site, &preflight_host(&site));
@@ -6595,6 +6757,8 @@ fn m5_pre3_claude_weekly_unspecified_model_rejects_missing_route_model_rate() {
     let site = Site::new(true);
     let mut freeze = claude_weekly_freeze(FreezeBundle::valid(&site).freeze, 6_000, Some(4));
     freeze.envelope.per_harness[0].model = None;
+    freeze.envelope.per_harness =
+        complete_route_envelope_rows(RouteVersionKind::Full, freeze.envelope.per_harness.clone());
     freeze
         .envelope
         .claude_kilo_tokens_per_basis_point

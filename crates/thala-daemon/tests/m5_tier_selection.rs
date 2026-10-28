@@ -616,6 +616,7 @@ fn tier_trace_for_claim_stage(
 #[test]
 fn s16_tier_trace_recorded_in_selection_trace() {
     use thala_daemon::tier_set::record_configured_tier_set;
+    use thala_domain::candidate::Surface;
     use thala_domain::capability::{CapabilityTierKind, ReviewerTierRuleKind};
     use thala_domain::ids::CommitId;
 
@@ -649,8 +650,22 @@ fn s16_tier_trace_recorded_in_selection_trace() {
     let scenario = runtime
         .write_scenario(&serde_json::json!({
             "paid_call": false,
-            "write_file": "m5-tier-selection-output.txt",
-            "write_content": "candidate for tier trace review\n"
+            "launch_sequence_state": runtime.root.path().join("tier-trace-sequence"),
+            "launch_sequence": [
+                {"status": "success", "model": builder.model, "payload": {},
+                 "write_file": "m5-tier-selection-output.txt",
+                 "write_content": "candidate for tier trace review\n",
+                 "git_actions": [
+                     ["add", "m5-tier-selection-output.txt"],
+                     ["commit", "-m", "tier trace candidate"]
+                 ]},
+                {"status": "success", "model": reviewer.model, "payload": {"findings": []},
+                 "write_file": null, "git_actions": []},
+                {"status": "success", "model": reviewer.model, "payload": {"findings": []},
+                 "write_file": null, "git_actions": []},
+                {"status": "success", "model": reviewer.model, "payload": {"findings": []},
+                 "write_file": null, "git_actions": []}
+            ]
         }))
         .expect("fake harness scenario");
     common::launch::add_fake_harness_environment(
@@ -660,11 +675,6 @@ fn s16_tier_trace_recorded_in_selection_trace() {
             .expect("fake harness env"),
     );
 
-    let head: CommitId = thala_git::cli::GitCli::open(&runtime.repo_dir)
-        .expect("open injected repository")
-        .head_commit(&runtime.repo_dir)
-        .expect("repository has a head commit")
-        .expect("test repository has a commit");
     let connection = common::launch::open_test_store(&runtime).expect("initialize store");
     let mut discovery = codex_discovery(&high.model);
     discovery.available_models = vec![
@@ -674,9 +684,63 @@ fn s16_tier_trace_recorded_in_selection_trace() {
     ];
 
     let mut facts = thala_testkit::builders::ClaimFactsBuilder::new("claim-tier-trace").build();
+    // The unit and integration gates run through the real worktree-exec runner with a command that
+    // always succeeds; their definitions are committed so the plan's gate sources resolve to them.
+    for gate in &mut facts.gates {
+        gate.how_to_execute = "gate.py".into();
+        gate.required_environment = "runner=worktree-exec\npackage=tier_candidate".into();
+        gate.evidence_surfaces = if gate.id.as_ref() == "unit" {
+            [Surface::WorkDiff, Surface::Spec].into()
+        } else {
+            [Surface::IntegrationTree, Surface::Base, Surface::Spec].into()
+        };
+        let directory = runtime.repo_dir.join(".thala/gates");
+        std::fs::create_dir_all(&directory).expect("create gate definition directory");
+        std::fs::write(
+            directory.join(format!("{}.json", gate.id)),
+            serde_json::to_vec(gate).expect("serialize gate definition"),
+        )
+        .expect("write gate definition");
+    }
+    std::fs::write(runtime.repo_dir.join("gate.py"), "import tier_candidate\n")
+        .expect("write gate script");
+    std::fs::write(
+        runtime.repo_dir.join("tier_candidate.py"),
+        "EXPECTED = 'tier'\n",
+    )
+    .expect("write gate package");
+    runtime
+        .git_fixture(&["add", ".thala", "gate.py", "tier_candidate.py"])
+        .expect("stage gate definitions");
+    runtime
+        .git_fixture(&["commit", "-m", "tier trace gate definitions"])
+        .expect("commit gate definitions");
+    let head: CommitId = thala_git::cli::GitCli::open(&runtime.repo_dir)
+        .expect("open injected repository")
+        .head_commit(&runtime.repo_dir)
+        .expect("repository has a head commit")
+        .expect("test repository has a commit");
+    // Plan validation checks gate sources against the live repository; placeholder commits make
+    // the Core replan instead of dispatching the seeded build job.
+    facts
+        .gate_sources
+        .values_mut()
+        .for_each(|source| *source = head.clone());
     facts.authorization.same_uid_opt_in = true;
     facts.authorization.allowed_agent_models =
         vec![high.clone(), builder.clone(), reviewer.clone()];
+    // The reviewer reads the candidate through its ref, which the Core creates only when the plan
+    // lists CreateCandidateRef as a closing operation the authorization allows.
+    {
+        use thala_domain::git_operation::GitOperationKind;
+        facts
+            .authorization
+            .allowed_git_operations
+            .insert(GitOperationKind::CreateCandidateRef);
+        let plan = facts.plan.as_mut().expect("builder fixture has a plan");
+        plan.required_closing_operations
+            .insert(GitOperationKind::CreateCandidateRef);
+    }
     let _job = common::wp7::install_ready_builder_claim(
         &connection,
         &mut facts,
@@ -685,7 +749,7 @@ fn s16_tier_trace_recorded_in_selection_trace() {
         "budget-tier-trace",
         head,
         discovery,
-        2,
+        4,
         None,
     )
     .expect("seed one launchable Ready job");
@@ -1087,14 +1151,15 @@ fn job_debug_report(connection: &thala_store::connection::Connection, claim_id: 
         .unwrap_or(0);
     out.push_str(&format!("plans_adopted={plan_adopted} "));
     let states: Vec<String> = connection
-        .prepare("SELECT job_id, state, is_current FROM jobs WHERE claim_id = ?1")
+        .prepare("SELECT job_id || '@' || attempt, state, is_current, stage_id FROM jobs WHERE claim_id = ?1")
         .unwrap()
         .query_map([claim_id], |row| {
             Ok(format!(
-                "{}/{}/current={}",
+                "{}/{}/current={}/stage={}",
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?
             ))
         })
         .unwrap()
@@ -1106,7 +1171,34 @@ fn job_debug_report(connection: &thala_store::connection::Connection, claim_id: 
             row.get(0)
         })
         .unwrap_or(0);
-    out.push_str(&format!("trace_rows={traces}"));
+    out.push_str(&format!("trace_rows={traces} "));
+    let operations: Option<String> = connection
+        .query_row(
+            "SELECT group_concat(kind || '/' || ifnull(result_kind, '-') || '/' || ifnull(failure_json, '-'), ' | ')
+             FROM git_operations WHERE claim_id = ?1",
+            [claim_id],
+            |row| row.get(0),
+        )
+        .unwrap_or(None);
+    let view: String = connection
+        .query_row(
+            "SELECT view_json FROM derived_views WHERE claim_id = ?1",
+            [claim_id],
+            |row| row.get(0),
+        )
+        .unwrap_or_else(|error| format!("<view unreadable: {error}>"));
+    let candidates: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM candidates WHERE claim_id = ?1",
+            [claim_id],
+            |row| row.get(0),
+        )
+        .unwrap_or(-1);
+    out.push_str(&format!("candidates={candidates} "));
+    out.push_str(&format!(
+        "git_operations=[{}] view={view}",
+        operations.unwrap_or_default()
+    ));
     out
 }
 
@@ -1263,10 +1355,23 @@ fn s16_copilot_outage_does_not_record_intervention() {
 
     let mut facts =
         thala_testkit::builders::ClaimFactsBuilder::new("claim-tier-copilot-outage").build();
+    // Plan validation checks gate sources against the live repository; placeholder commits make
+    // the Core replan instead of dispatching the seeded build job.
+    facts
+        .gate_sources
+        .values_mut()
+        .for_each(|source| *source = head.clone());
     facts.authorization.same_uid_opt_in = true;
     // copilot 優先、tier 合格但額度耗盡；argon 是可用的更高 tier reviewer，使 codex builder
     // 仍合格。耗盡時 fallback 應跳過 copilot 並派 codex。
-    facts.authorization.allowed_agent_models = vec![copilot.clone(), codex.clone(), argon, sonnet];
+    // The seeded Ready row binds the first Codex model; it is outside the tier table, so the Core
+    // must replace it with a fresh selection (copilot skipped, codex chosen) rather than launch it.
+    let seed_model = AgentModel {
+        harness: "codex".into(),
+        model: "gpt-6-seeded-row".into(),
+    };
+    facts.authorization.allowed_agent_models =
+        vec![seed_model, copilot.clone(), codex.clone(), argon, sonnet];
     facts.resources.subscriptions = vec![SubscriptionAvailability {
         subscription: "copilot:mai-code-1.1-flash".into(),
         agent_model: copilot.clone(),
@@ -1296,6 +1401,34 @@ fn s16_copilot_outage_does_not_record_intervention() {
     .expect("seed one launchable Ready job");
     adopt_fixture_plan(&connection, &facts, "decision-tier-copilot-outage-adopt");
 
+    // The Core rebuilds quota from persisted snapshots each tick, so the exhausted Copilot window
+    // must be a durable Quota snapshot rather than only a field on the seeded facts.
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock after Unix epoch")
+        .as_secs();
+    thala_store::write::insert_snapshot_if_changed(
+        &connection,
+        thala_domain::snapshot::SnapshotKind::Quota,
+        thala_domain::snapshot::SnapshotBody::Quota(SubscriptionAvailability {
+            subscription: "copilot:mai-code-1.1-flash".into(),
+            agent_model: copilot.clone(),
+            weekly_remaining_pct: Some(0),
+            five_hour_exhausted: true,
+            rate_limited_retry_after_secs: None,
+            credential_ok: true,
+            cli_present: true,
+            weekly_reset_unix: Some(now_unix + 3600),
+            five_hour_reset_unix: Some(now_unix + 3600),
+            observed_unix: Some(now_unix),
+            valid_until_unix: Some(now_unix + 3600),
+            weekly_observed_unix: Some(now_unix),
+            five_hour_observed_unix: Some(now_unix),
+        }),
+        now_unix,
+    )
+    .expect("persist exhausted Copilot quota snapshot");
+
     assert_eq!(
         record_configured_tier_set(&connection, &config, 100).unwrap(),
         None
@@ -1318,9 +1451,12 @@ fn s16_copilot_outage_does_not_record_intervention() {
         .iter()
         .find(|job| job.r#ref == job_ref)
         .expect("tier trace belongs to a persisted job");
-    assert_eq!(job.agent_model, codex, "fallback should dispatch codex");
+    assert_eq!(
+        job.agent_model, codex,
+        "fallback should dispatch codex; {job:?} {trace:?}"
+    );
     assert_eq!(trace.selected.as_ref(), Some(&codex));
-    assert_eq!(trace.candidates.first(), Some(&copilot));
+    assert_eq!(trace.candidates.first(), Some(&copilot), "{trace:?}");
     assert!(
         trace.skipped.iter().any(|skip| skip.agent_model == copilot),
         "exhausted copilot must appear in FallbackTrace.skipped: {trace:?}"

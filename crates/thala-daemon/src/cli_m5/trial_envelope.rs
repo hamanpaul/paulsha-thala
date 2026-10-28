@@ -611,11 +611,20 @@ fn calculate_rows(
     // 歸屬失敗不得先寫暫停或觀測列。
     validate_control_samples(&freeze.envelope.per_harness, control_samples)?;
     let usage = thala_store::facts::trial_job_usage_since_freeze(conn, &freeze.freeze_digest)?;
+    if freeze.route_version == RouteVersionKind::NoCopilot
+        && usage
+            .iter()
+            .any(|((harness, _), records)| harness == "copilot" && !records.is_empty())
+    {
+        return Err(StoreError::InvalidData(
+            "REFUSED：NoCopilot 路由出現 Copilot 試跑 job 用量".into(),
+        ));
+    }
     let builders_exhausted = all_frozen_builders_exhausted(freeze, account_exhausted)?;
 
     let mut rows = Vec::with_capacity(freeze.envelope.per_harness.len());
     for (row, rate) in freeze.envelope.per_harness.iter().zip(rates) {
-        // NoCopilot 路由下 Copilot 列（上限 0）不適用：略過，不呼叫 basis_points(used, 0)（上限 0 為 fail-closed 錯誤）、也不關閘。Full 路由下上限 0 仍會由 basis_points 判錯。
+        // 已確認沒有 Copilot job 用量時，NoCopilot 路由略過不適用的 Copilot 列；Full 路由上限 0 仍由 basis_points 判錯。
         if freeze.route_version == RouteVersionKind::NoCopilot
             && row.harness == HarnessKind::Copilot
         {

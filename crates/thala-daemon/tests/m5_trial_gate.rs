@@ -3285,23 +3285,34 @@ fn intake_closed(conn: &Connection) -> bool {
 #[test]
 fn m5_env2_suspended_closes_intake_and_launch_in_flight_finish() {
     let (conn, freeze, claim) = envelope_site();
-    // 試跑自身用量 100%（10,000 kilo tokens＝1,000 萬 token）；另有一筆已派出、仍在跑的 job。
+    // 試跑自身用量共 100%（9,999 + 1 kilo tokens）；其中一筆已派出、仍在跑。
     trial_job(
         &conn,
         &claim,
         "job-exhausted",
         ("pi", "gemini-4-argon", Some("vertex")),
-        10_000_000,
+        9_999_000,
         "terminal",
     );
     trial_job(
         &conn,
         &claim,
         "job-running",
-        ("claude", "claude-haiku-5-5", None),
-        0,
+        ("pi", "gemini-4-argon", None),
+        1_000,
         "launched",
     );
+    // Pi 的已啟動 job 必須有真實 API budget 與已綁定預留，才能由正式 harvest 結算。
+    conn.execute_batch(
+        "INSERT INTO budgets(budget_id, scope, provider, unit_kind, limit_units)
+         VALUES ('api:pi:vertex:v1', 'api', 'pi:vertex', 'kilo_tokens', 100);
+         INSERT INTO job_api_reservations(job_id, attempt, budget_id, reservation_id, profile)
+         VALUES ('job-running', 1, 'api:pi:vertex:v1', 'api:job-running:1', 'vertex');
+         INSERT INTO budget_ledger(entry_id, budget_id, reservation_id, kind, amount, job_id, attempt, seq)
+         VALUES ('api-running-reserve', 'api:pi:vertex:v1', 'api:job-running:1', 'reserve', 1, NULL, NULL, 10),
+                ('api-running-bind', 'api:pi:vertex:v1', 'api:job-running:1', 'bind', 1, 'job-running', 1, 11);",
+    )
+    .expect("已啟動 Pi job 的 vertex 預留");
     thala_store::write::insert_ledger_entry(
         &conn,
         &thala_domain::budget::LedgerEntry {
@@ -4219,6 +4230,46 @@ fn m5_env_no_copilot_zero_copilot_limit_keeps_gates_open_end_to_end() {
     );
     assert!(!intake_closed(&conn));
     assert!(thala_daemon::gates::dispatch_open(&conn).unwrap());
+}
+
+/// 審查 #6a：NoCopilot 不得靜默丟棄 Copilot job 用量，不論凍結是否含 Copilot 列。
+#[test]
+fn m5_env_no_copilot_job_usage_refuses_and_closes_gates_with_or_without_row() {
+    for has_copilot_row in [true, false] {
+        let (conn, mut freeze, claim) = envelope_site();
+        thala_store::write::supersede_measurement_freeze(&conn, "NoCopilot fixture").unwrap();
+        freeze.route_version = RouteVersionKind::NoCopilot;
+        if has_copilot_row {
+            freeze.envelope.per_harness.push(HarnessEnvelopeRecord {
+                harness: HarnessKind::Copilot,
+                model: Some("mai-code-1.1-flash".into()),
+                profile: None,
+                limit: EnvelopeLimitKind::Requests(0),
+            });
+        }
+        freeze.freeze_digest = freeze_digest(&freeze);
+        thala_store::write::install_measurement_freeze(&conn, &freeze, 2_000).unwrap();
+        // 即使沒有 token，已記錄的 Copilot job 用量也不能因路由略過而消失。
+        trial_job(
+            &conn,
+            &claim,
+            "unexpected-copilot",
+            ("copilot", "mai-code-1.1-flash", None),
+            0,
+            "terminal",
+        );
+
+        let result = envelope_observe_tick(&conn, 20_000, &[], 0, &[]);
+        assert!(
+            matches!(result, Err(thala_store::connection::StoreError::InvalidData(ref message)) if message.starts_with("REFUSED")),
+            "has_copilot_row={has_copilot_row}: {result:?}"
+        );
+        assert!(intake_closed(&conn));
+        assert!(!thala_daemon::gates::dispatch_open(&conn).unwrap());
+        assert!(thala_store::facts::load_envelope_observations(&conn)
+            .unwrap()
+            .is_empty());
+    }
 }
 
 /// 審查 #1b 反例：Full 路由下 copilot 上限 0 仍不可觀測，daemon tick 必須關閘，不得因 NoCopilot 的略過規則外溢。
@@ -5345,7 +5396,24 @@ fn m5_env4_control_arm_shares_envelope_pool() {
 #[test]
 fn m5_env6_cli_status_detects_account_exhaustion_and_auto_suspends() {
     let site = Site::new(true);
-    install_freeze_direct(&site, &FreezeBundle::valid(&site).freeze);
+    let mut bundle = FreezeBundle::valid(&site);
+    // 耗盡標記 job 也會寫入用量，必須涵蓋 Claude 與 Copilot；Pi 列與原占比不變。
+    bundle.freeze.envelope.per_harness.extend([
+        HarnessEnvelopeRecord {
+            harness: HarnessKind::Claude,
+            model: Some("claude-haiku-5-5".into()),
+            profile: None,
+            limit: EnvelopeLimitKind::Requests(100),
+        },
+        HarnessEnvelopeRecord {
+            harness: HarnessKind::Copilot,
+            model: Some("mai-code-1.1-flash".into()),
+            profile: None,
+            limit: EnvelopeLimitKind::Requests(100),
+        },
+    ]);
+    bundle.reseal();
+    install_freeze_direct(&site, &bundle.freeze);
     let claim = submit_cohort(&site, 1, &full_registry(&site)).expect("cohort claim");
     {
         let conn = site_connection(&site);
@@ -5436,6 +5504,17 @@ fn m5_env6_cli_status_claude_quota_snapshot_exhausted_triggers_suspend() {
         .push(HarnessEnvelopeRecord {
             harness: HarnessKind::Pi,
             model: Some("gemini-4-argon".into()),
+            profile: None,
+            limit: EnvelopeLimitKind::Requests(100),
+        });
+    // Copilot 耗盡標記的 job 用量也須有對應列。
+    bundle
+        .freeze
+        .envelope
+        .per_harness
+        .push(HarnessEnvelopeRecord {
+            harness: HarnessKind::Copilot,
+            model: Some("mai-code-1.1-flash".into()),
             profile: None,
             limit: EnvelopeLimitKind::Requests(100),
         });
@@ -6232,6 +6311,21 @@ fn m5_env7_claude_weekly_usage_uses_job_tokens_and_account_only_hard_stops() {
         profile: Some("vertex".into()),
         limit: EnvelopeLimitKind::Requests(100),
     });
+    // 隔離計量的反例 job 也須有自己的包絡列；各為 10%，不得併入第一列或觸發暫停。
+    freeze.envelope.per_harness.extend([
+        HarnessEnvelopeRecord {
+            harness: HarnessKind::Claude,
+            model: Some("reviewer-model".into()),
+            profile: None,
+            limit: EnvelopeLimitKind::KiloTokens(10_000),
+        },
+        HarnessEnvelopeRecord {
+            harness: HarnessKind::Pi,
+            model: Some("claude-haiku-5-5".into()),
+            profile: None,
+            limit: EnvelopeLimitKind::KiloTokens(10_000),
+        },
+    ]);
     freeze.freeze_digest = freeze_digest(&freeze);
     let conn = open_in_memory().unwrap();
     thala_store::write::install_measurement_freeze(&conn, &freeze, 500).unwrap();

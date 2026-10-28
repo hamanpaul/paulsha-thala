@@ -936,6 +936,75 @@ pub(super) mod tests {
             .query_row("SELECT count(*) FROM interventions", [], |row| row.get(0))
             .unwrap();
         assert_eq!(intervention_count_after, 0);
+
+        // 3. 連續 3 次 429（達 F-THR1 的觀察門檻）：不計重試、不進入 RetryExhausted、
+        // 推導動作不得 Blocked／AskMainAgent。重試計數以串流前的基準比較（步驟 2 的
+        // 非 429 失敗本身會計 1 次重試）。
+        let derive_429_state = |connection: &Connection| {
+            let facts_now = thala_store::facts::load_claim_facts(connection, &facts.claim.id)
+                .expect("load claim facts for 429 derivation");
+            let git = thala_git::cli::GitCli::open(root.path()).unwrap();
+            let step = match thala_domain::next_step::derive_next_step(
+                &facts_now,
+                &git,
+                &thala_domain::ports::DeterministicFallback,
+            ) {
+                thala_domain::next_step::Derivation::Continue(step) => step,
+                thala_domain::next_step::Derivation::Close(closure) => {
+                    panic!("claim unexpectedly closed during 429 check: {closure:?}")
+                }
+            };
+            let retries = step
+                .trace
+                .reconciled
+                .retry_counts
+                .get(&stage.id)
+                .copied()
+                .unwrap_or(0);
+            (retries, step.actions().to_vec())
+        };
+        let (retries_before, _) = derive_429_state(&connection);
+        for (index, job_id) in ["job-thr-429-2", "job-thr-429-3", "job-thr-429-4"]
+            .into_iter()
+            .enumerate()
+        {
+            run_and_harvest_job(
+                root.path(),
+                &connection,
+                &config,
+                &budget,
+                &facts.claim.id,
+                stage,
+                skill_list_digest,
+                &model,
+                job_id,
+                BTreeSet::from([FailureMarker::RateLimited]),
+                Some(120),
+                now + 20 + 10 * index as u64,
+            )
+            .unwrap();
+        }
+        let events_streak = thala_store::facts::load_provider_throttle_events(&connection).unwrap();
+        assert_eq!(events_streak.len(), 4, "every 429 must record one event");
+        let (retries_after, actions_after) = derive_429_state(&connection);
+        assert_eq!(
+            retries_after, retries_before,
+            "429 must not count toward the stage retry limit"
+        );
+        assert!(
+            retries_after < facts.authorization.retry_limit,
+            "stage must not reach RetryExhausted after the 429 streak"
+        );
+        for action in &actions_after {
+            assert!(
+                !matches!(
+                    action,
+                    thala_domain::next_step::NextAction::Blocked { .. }
+                        | thala_domain::next_step::NextAction::AskMainAgent(_)
+                ),
+                "429 streak must not derive Blocked, AskMainAgent or RetryExhausted: {action:?}"
+            );
+        }
     }
 
     #[cfg(unix)]

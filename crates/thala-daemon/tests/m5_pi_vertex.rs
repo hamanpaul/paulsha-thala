@@ -607,8 +607,13 @@ fn s17_1_pi_anthropic_path_unchanged_regression() {
 /// tests cover the two halves separately; this test covers the joined path with a fake pi.
 #[test]
 fn s17_1_pi_vertex_non_default_key_file_grant_reaches_wrapper() {
+    use std::os::unix::fs::MetadataExt;
+
     let base = tempfile::tempdir().unwrap();
     let root = base.path();
+    // This fixture verifies credential mapping, not UID separation. Use its
+    // actual owner so it also runs in an unprivileged UID-mapped sandbox.
+    let owner = fs::metadata(root).unwrap();
 
     // --- Build a cred_grant fixture: one Vertex profile whose key_file is a non-default path ---
     let key_file = "pi/trial-vertex-key";
@@ -677,9 +682,14 @@ fn s17_1_pi_vertex_non_default_key_file_grant_reaches_wrapper() {
                               generation, state, is_current, terminal_collected, created_seq) \
                VALUES ('job-1', 1, 'claim-1', 'stage-1', 'builder', 'pi', 'gemini-4-argon', 'bash', \
                        'd-stage', 'd-manifest', '{}', 'd-skills', 'res-1', 0, 'launched', 1, \
-                       0, 3); \
-             INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq) \
-               VALUES ('job-1:1', 'builder', 39999, 39999, 'job-1', 1, 4);",
+                       0, 3);",
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq) \
+               VALUES ('job-1:1', 'builder', ?1, ?2, 'job-1', 1, 4)",
+            rusqlite::params![owner.uid(), owner.gid()],
         )
         .unwrap();
     let job = thala_domain::job::JobRef {

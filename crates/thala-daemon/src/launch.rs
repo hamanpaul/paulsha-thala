@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use crate::platform::ProcessTreePort;
 use rusqlite::Connection;
 use thala_domain::agent::{
-    api_profile_for_model, pi_provider_flag, provider_env_allowed, ApiProfileRecord,
-    BuildInputKind, HarnessKind, SkillSupport,
+    api_profile_for_model, pi_provider_flag, provider_env_allowed, ApiEndpointKind,
+    ApiProfileRecord, BuildInputKind, HarnessKind, SkillSupport,
 };
 use thala_domain::budget::LedgerKind;
 use thala_domain::facts::ClaimFacts;
@@ -1095,14 +1095,41 @@ fn launch_one_inner(
     crate::crash_point::crash_point(crate::crash_point::CrashPoint::LaunchAfterSkillsMaterialized);
     if let Some(table) = table {
         if config.deployment != crate::config::DeploymentKind::Container {
+            // Local uses the same selected profile as container grants; the shipped
+            // table's pi/key alone cannot deliver a Vertex credential (F-VTX3).
+            let profile = (table.harness == HarnessKind::Pi)
+                .then(|| api_profile_for_model(&config.api_profiles, &job.agent_model.model))
+                .flatten();
+            let files = profile.map(|profile| {
+                let mut files = vec![profile.key_file.clone()];
+                if profile.endpoint == ApiEndpointKind::Anthropic
+                    && Path::new(&config.paths.credential_source_home)
+                        .join("pi/workspace-id")
+                        .is_file()
+                {
+                    files.push("pi/workspace-id".into());
+                }
+                files
+            });
             let credential_doctor = crate::skills::copy_credentials(
                 Path::new(&config.paths.credential_source_home),
                 &job_home,
-                &table.credential_files,
+                files.as_deref().unwrap_or(&table.credential_files),
                 job.r#ref.clone(),
                 owner,
             )?;
             doctor_entries.extend(credential_doctor);
+            if let Some(profile) = profile.filter(|profile| {
+                profile.endpoint == ApiEndpointKind::GoogleVertex
+                    && profile.key_file != "pi/vertex-key"
+            }) {
+                let source = job_home.join(&profile.key_file);
+                if source.is_file() {
+                    let destination = job_home.join("pi/vertex-key");
+                    fs::create_dir_all(destination.parent().expect("pi directory"))?;
+                    fs::rename(source, destination)?;
+                }
+            }
         }
     }
     let nonce = random_nonce()?;
@@ -1141,10 +1168,10 @@ fn launch_one_inner(
         .as_deref()
         .map(|path| launch_record_path_text(Path::new(path)))
         .transpose()?;
+    let selected_profile = table
+        .filter(|table| table.harness == HarnessKind::Pi)
+        .and_then(|_| api_profile_for_model(&config.api_profiles, &job.agent_model.model));
     let launch_env = if config.deployment == crate::config::DeploymentKind::Container {
-        let selected_profile = table
-            .filter(|table| table.harness == HarnessKind::Pi)
-            .and_then(|_| api_profile_for_model(&config.api_profiles, &job.agent_model.model));
         container_job_environment_for_table(
             config,
             &job.r#ref,
@@ -1154,7 +1181,9 @@ fn launch_one_inner(
             selected_profile,
         )?
     } else {
-        job_launch_environment(&config.inherited_env)
+        let mut environment = job_launch_environment(&config.inherited_env);
+        apply_provider_environment(&mut environment, selected_profile)?;
+        environment
     };
     let kind = gate_kind.unwrap_or(LaunchKind::Harness);
     let fake_harness = table.is_some_and(|table| {
@@ -1979,9 +2008,18 @@ fn container_job_environment_for_table(
             }
         }
     }
-    if let Some(profile) =
-        profile.filter(|_| table.is_some_and(|table| table.harness == HarnessKind::Pi))
-    {
+    apply_provider_environment(
+        &mut environment,
+        profile.filter(|_| table.is_some_and(|table| table.harness == HarnessKind::Pi)),
+    )?;
+    Ok(environment)
+}
+
+fn apply_provider_environment(
+    environment: &mut BTreeMap<String, String>,
+    profile: Option<&ApiProfileRecord>,
+) -> io::Result<()> {
+    if let Some(profile) = profile {
         let allowed = provider_env_allowed(profile.endpoint);
         for (key, value) in &profile.provider_env {
             if !allowed.contains(&key.as_str()) || key.to_ascii_lowercase().starts_with("thala_") {
@@ -1992,7 +2030,7 @@ fn container_job_environment_for_table(
             environment.insert(key.clone(), value.clone());
         }
     }
-    Ok(environment)
+    Ok(())
 }
 
 fn job_launch_environment(inherited_env: &BTreeMap<String, String>) -> BTreeMap<String, String> {

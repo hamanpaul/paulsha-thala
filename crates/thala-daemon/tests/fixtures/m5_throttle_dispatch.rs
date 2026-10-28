@@ -714,6 +714,16 @@ fn two_stage_derivation(
     owner_disabled_copilot: bool,
     cool_claude: bool,
 ) -> (thala_domain::facts::ClaimFacts, Derivation) {
+    two_stage_derivation_with(case, models, owner_disabled_copilot, cool_claude, None)
+}
+
+fn two_stage_derivation_with(
+    case: &str,
+    models: &[AgentModel],
+    owner_disabled_copilot: bool,
+    cool_claude: bool,
+    claude_row_retry_after: Option<u64>,
+) -> (thala_domain::facts::ClaimFacts, Derivation) {
     use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
     use thala_testkit::builders::ClaimFactsBuilder;
     let root = tempfile::tempdir().unwrap();
@@ -783,6 +793,26 @@ fn two_stage_derivation(
         )
         .unwrap(),
     );
+    if let Some(retry_after) = claude_row_retry_after {
+        // A harvested subscription row that already carries a Retry-After.
+        facts.resources.subscriptions.push(
+            thala_domain::resource::SubscriptionAvailability {
+                subscription: "claude-harvested".into(),
+                agent_model: models[0].clone(),
+                weekly_remaining_pct: None,
+                five_hour_exhausted: false,
+                rate_limited_retry_after_secs: Some(retry_after),
+                credential_ok: true,
+                cli_present: true,
+                weekly_reset_unix: None,
+                five_hour_reset_unix: None,
+                observed_unix: None,
+                valid_until_unix: None,
+                weekly_observed_unix: None,
+                five_hour_observed_unix: None,
+            },
+        );
+    }
     let before = facts.clone();
     let mut git = GitCli::open(&config.repo_dir).unwrap();
     let derivation = derive_core_step_for_tick(&connection, &facts, &mut git, &config, 2_050)
@@ -880,4 +910,61 @@ fn m5_thr1_no_cooling_leaves_derivation_unchanged() {
         panic!("expected Continue");
     };
     assert!(!waits_for_retry_after(&step), "{:?}", step.actions());
+}
+
+#[test]
+fn m5_thr1_cooling_claude_row_with_retry_after_still_falls_back_to_codex() {
+    let models = [
+        tt_model("claude", "claude-haiku-5-5"),
+        tt_model("codex", "gpt-6-luna"),
+    ];
+    let (_, derivation) = two_stage_derivation_with("tt-d", &models, false, true, Some(70));
+    let Derivation::Continue(step) = derivation else {
+        panic!("expected Continue");
+    };
+    assert!(no_block_or_ask(&step), "{:?}", step.actions());
+    assert!(!waits_for_retry_after(&step), "{:?}", step.actions());
+    let ready: Vec<_> = step
+        .actions()
+        .iter()
+        .filter_map(|action| match action {
+            NextAction::ReadyJob(job) => Some(job.agent_model.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ready, vec![models[1].clone()], "{:?}", step.actions());
+    assert!(step
+        .selection_traces
+        .values()
+        .all(|trace| trace.excluded.iter().any(|(model, _)| model == &models[0])));
+}
+
+#[test]
+fn m5_thr1_cooling_claude_row_retry_after_waits_with_max_when_no_alternative() {
+    let models = [
+        tt_model("claude", "claude-haiku-5-5"),
+        tt_model("copilot", "mai-code-1.1-flash"),
+    ];
+    let (_, derivation) = two_stage_derivation_with("tt-e", &models, true, true, Some(70));
+    let Derivation::Continue(step) = derivation else {
+        panic!("expected Continue");
+    };
+    assert!(no_block_or_ask(&step), "{:?}", step.actions());
+    let waits: Vec<Option<u64>> = step
+        .actions()
+        .iter()
+        .filter_map(|action| match action {
+            NextAction::Waiting(thala_domain::next_step::WaitingCondition::RateLimitRetryAfter {
+                retry_after_secs,
+                ..
+            }) => Some(*retry_after_secs),
+            _ => None,
+        })
+        .collect();
+    // Cooling ends at least 70 s after `now` here; the wait is max(70, remaining).
+    assert!(
+        waits.iter().any(|secs| secs.is_some_and(|s| s >= 70)),
+        "{:?}",
+        step.actions()
+    );
 }

@@ -1061,6 +1061,9 @@ fn derive_core_step_for_tick(
                             .map_or(retry_after, |v| v.max(retry_after)),
                     );
                 } else {
+                    // A harvested Retry-After would make the domain answer
+                    // WaitingOnly before it ever tries an alternative model.
+                    row.rate_limited_retry_after_secs = None;
                     row.five_hour_exhausted = true;
                     row.five_hour_reset_unix =
                         Some(row.five_hour_reset_unix.map_or(*until, |v| v.max(*until)));

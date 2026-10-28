@@ -999,7 +999,9 @@ fn m5_mut5_direct_delete_insert_merge_queue_reported_store_path_paired() {
 }
 
 fn witness_intervention(conn: &Connection, table: &str, row_id: i64) -> InterventionRecord {
-    let max: i64 = count(conn, "SELECT max(audit_id) FROM mutation_audit");
+    let max = write::last_unpaired_observed_audit_id(conn, table, row_id)
+        .unwrap()
+        .expect("應有未成對 observed");
     let mut record = intervention(
         None,
         InterventionKind::BreakGlass,
@@ -2725,4 +2727,61 @@ fn m5_wp3_cohort_issue_event_requires_active_freeze() {
         &registry(&[1, 2]),
     )
     .unwrap();
+}
+
+#[test]
+fn m5_wit_key_epoch_and_unpaired_u_unaffected_by_auto_rows() {
+    let (_directory, store, direct) = store_and_direct();
+    let table = "ops_chain_receipts";
+    assert_eq!(write::witness_epoch(&store, table).unwrap(), 0);
+    // mutation：直連改 claims → 一筆未成對 observed；寫自動列（會 witness_bump）不改 u。
+    let row: i64 = store
+        .query_row(
+            "SELECT rowid FROM claims WHERE claim_id = 'claim-1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        write::last_unpaired_observed_audit_id(&store, "claims", row).unwrap(),
+        None
+    );
+    direct
+        .execute(
+            "UPDATE claims SET issue_ref = 'a' WHERE claim_id = 'claim-1'",
+            [],
+        )
+        .unwrap();
+    let u = write::last_unpaired_observed_audit_id(&store, "claims", row).unwrap();
+    assert!(u.is_some());
+    let detection = witness_intervention(&store, "claims", row);
+    assert_eq!(
+        write::last_unpaired_observed_audit_id(&store, "claims", row).unwrap(),
+        u
+    );
+    assert_eq!(
+        detection.detection_key,
+        Some(format!("mutation:claims:{row}:{}", u.unwrap()))
+    );
+    // witness：直連多一列 → delta=+1；自動列寫入前後 epoch 不變，沖銷後 epoch+1。
+    direct
+        .execute(
+            "INSERT INTO ops_chain_receipts(op_id, head_hash, received_unix, received_seq) VALUES ('x', ?1, 1, 1)",
+            ["a".repeat(64)],
+        )
+        .unwrap();
+    let key = format!("witness:{table}:e0:d1");
+    let auto = witness_intervention_with_key(&store, key.clone());
+    assert_eq!(write::witness_epoch(&store, table).unwrap(), 0);
+    // 舊格式與錯誤 epoch／delta 的鍵視為過時，沖銷被拒。
+    for stale in [
+        format!("witness:{table}:3:4"),
+        format!("witness:{table}:e1:d1"),
+        format!("witness:{table}:e0:d2"),
+    ] {
+        let old = witness_intervention_with_key(&store, stale);
+        assert!(write::retract_intervention(&store, &old.id, "so-1", "stale", 300).is_err());
+    }
+    write::retract_intervention(&store, &auto.id, "so-2", "false positive", 310).unwrap();
+    assert_eq!(write::witness_epoch(&store, table).unwrap(), 1);
 }

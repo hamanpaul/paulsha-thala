@@ -111,7 +111,23 @@ thala_ctl_exec_raw() {
 thala_ctl_exec_user() {
   local user="$1" status=0
   shift
-  docker exec --user "$user" "$THALA_CONTAINER" sh -c '
+  local -a exec_env=()
+  if [[ -n "${THALA_OP_ID:-}" ]]; then
+    exec_env+=(-e "THALA_OP_ID=${THALA_OP_ID}")
+  fi
+  local ops_fd
+  if thala_ctl_ops_stdin_required "$@"; then
+    # host owner 才能讀原檔；不掛入容器，也不接受 caller stdin／路徑覆寫。
+    thala_ctl_require THALA_HOST_ROOT
+    if ! exec {ops_fd}<"${THALA_HOST_ROOT}/audit/ops.jsonl"; then
+      printf 'REFUSED 無法讀取 host ops.jsonl\n' >&2
+      return 3
+    fi
+    exec_env+=(-i -e THALA_OPS_LOG=)
+  else
+    exec {ops_fd}<&0
+  fi
+  docker exec "${exec_env[@]}" --user "$user" "$THALA_CONTAINER" sh -c '
     if [ -f /etc/thala/daemon.json ]; then
       THALA_CONFIG=/etc/thala/daemon.json
     else
@@ -121,7 +137,8 @@ thala_ctl_exec_user() {
     "$@"
     status=$?
     case "$status" in 0|1|2|3|4|5) exit $((100 + status));; *) exit 106;; esac
-  ' thala-ctl thala "$@" || status=$?
+  ' thala-ctl thala "$@" <&"$ops_fd" || status=$?
+  exec {ops_fd}<&-
   if (( status >= 100 && status <= 105 )); then
     return "$((status - 100))"
   fi

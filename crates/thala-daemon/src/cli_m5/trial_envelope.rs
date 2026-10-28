@@ -14,7 +14,7 @@
 //! `resume` 不接受修改凍結的參數；覆核凍結、span、狀態版本後，同交易重算用量並更新 span 與閘門。
 //! 錯誤回 `StoreError`（tick）或 `CliError`（命令）；退出碼對應由 CLI 決定。
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use rusqlite::Connection;
 use thala_domain::agent::HarnessKind;
@@ -199,59 +199,51 @@ pub fn detect_account_exhausted(
     Ok(exhausted)
 }
 
-/// 預設對照臂候選目錄（§9.6 第 4 點、§5.9、§7.4）。
-fn control_sample_candidate_dirs(config: Option<&DaemonConfig>) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    let mut push_unique = |path: PathBuf| {
-        if !dirs.contains(&path) {
-            dirs.push(path);
-        }
-    };
-    for rel in [
-        "docs/m5-exit/control-group",
-        "control-group",
-        "docs/m5-exit/control-group/raw",
-    ] {
-        push_unique(PathBuf::from(rel));
+/// active 凍結必須在 1200 秒內收到成功回報；daemon 寫列不能代替回報。
+fn require_control_group_report(conn: &Connection, now: u64) -> Result<(), StoreError> {
+    if thala_store::facts::load_active_measurement_freeze(conn)?.is_none() {
+        return Ok(());
     }
-    if let Some(cfg) = config {
-        for base in [
-            Path::new(&cfg.paths.state_dir).parent(),
-            Path::new(&cfg.paths.state_db).parent(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            for rel in [
-                "docs/m5-exit/control-group",
-                "control-group",
-                "docs/m5-exit/control-group/raw",
-            ] {
-                push_unique(base.join(rel));
-            }
-        }
+    let last = thala_store::facts::latest_control_group_report_unix(conn)?;
+    if last.map_or(true, |last| now.saturating_sub(last) > 1_200) {
+        return Err(StoreError::InvalidData(
+            "REFUSED：對照臂回報缺少或已超過 1200 秒".into(),
+        ));
     }
-    dirs
+    Ok(())
 }
 
-/// 從候選目錄載入對照臂樣本；目錄存在但讀取或解析失敗時回傳錯誤（fail-closed）。
-fn load_default_control_samples(
-    config: Option<&DaemonConfig>,
-) -> Result<Vec<ControlSampleRecord>, CliError> {
-    for path in control_sample_candidate_dirs(config) {
-        if is_existing_dir(&path)? {
-            let samples = load_control_samples(&path)?;
-            if !samples.is_empty() {
-                return Ok(samples);
-            }
-        }
+/// 每次 stdin 回報先驗證並獨立寫入；resume 的 measure callback 保持唯讀。
+fn read_control_group_report(
+    conn: &mut Connection,
+    freeze: &MeasurementFreezeRecord,
+    now: u64,
+) -> Result<Vec<ControlSampleRecord>, StoreError> {
+    let samples: Vec<ControlSampleRecord> = serde_json::from_reader(std::io::stdin().lock())
+        .map_err(|_| StoreError::InvalidData("REFUSED：對照臂 stdin JSON 無法讀取或解析".into()))?;
+    let rows = calculate_rows(conn, freeze, now, &[], 0, &samples)?;
+    let mut used_bp = 0;
+    for row in &rows {
+        let limit = freeze
+            .envelope
+            .per_harness
+            .iter()
+            .find(|limit| {
+                limit.harness == row.view.harness
+                    && limit.profile == row.view.profile
+                    && limit.model == row.view.model
+            })
+            .ok_or_else(|| StoreError::InvalidData("REFUSED：對照臂包絡列不存在".into()))?;
+        let (_, limit) = usage_and_limit(limit, &[], 0)?;
+        used_bp = used_bp.max(basis_points(row.control_used, limit)?);
     }
-    Ok(Vec::new())
-}
-
-/// 預設對照臂路徑載入（§9.6 第 4 點、§5.9）。
-pub fn default_control_samples() -> Vec<ControlSampleRecord> {
-    load_default_control_samples(None).unwrap_or_default()
+    thala_store::write::record_control_group_report(
+        conn,
+        used_bp,
+        envelope_condition(used_bp, &freeze.envelope),
+        now,
+    )?;
+    Ok(samples)
 }
 
 /// daemon 週期性執行的試跑包絡自動觀測與暫停（規格 §9.6 第 4 點）。
@@ -265,39 +257,45 @@ pub fn daemon_envelope_tick(
         FAIL_CLOSED_REASON,
         detect_account_exhausted(conn, config),
     )?;
-    let control_samples = close_gates_on_error(
+    close_gates_on_error(
         conn,
         FAIL_CLOSED_REASON,
-        load_default_control_samples(Some(config))
-            .map_err(|_| StoreError::InvalidData("REFUSED：對照臂樣本無法讀取或解析".into())),
+        require_control_group_report(conn, now_unix),
     )?;
-    envelope_observe_tick(conn, now_unix, &account_exhausted, 0, &control_samples)
+    envelope_observe_tick(conn, now_unix, &account_exhausted, 0, &[])
 }
 
 /// `thala trial envelope status`。可選對照臂目錄與試跑臂共用同一包絡（F-ENV4）。
 pub(crate) fn status(
     config: &DaemonConfig,
     control_group: Option<&Path>,
+    control_group_stdin: bool,
 ) -> Result<String, CliError> {
-    let connection = open_write(config)?;
-    // 對照臂樣本無法讀取或解析時，有 active 凍結就先關閉 intake 與派工再回報錯誤。
-    let loaded_samples = control_group.map_or_else(
-        || load_default_control_samples(Some(config)),
-        load_control_samples,
-    );
-    let samples = match loaded_samples {
-        Ok(samples) => samples,
-        Err(err) => {
-            close_gates_if_frozen(&connection, FAIL_CLOSED_REASON).map_err(map_store)?;
-            return Err(err);
-        }
-    };
+    let mut connection = open_write(config)?;
     let now = now_unix();
     let loaded =
         thala_store::facts::load_active_measurement_freeze(&connection).map_err(map_store)?;
     let Some((freeze, _)) = loaded else {
         return Ok("沒有 active 凍結".to_string());
     };
+    let loaded_samples = if control_group_stdin {
+        read_control_group_report(&mut connection, &freeze, now).map_err(map_store)
+    } else {
+        control_group.map_or_else(|| Ok(Vec::new()), load_control_samples)
+    };
+    let samples = match loaded_samples {
+        Ok(samples) => samples,
+        Err(error) => {
+            close_gates_if_frozen(&connection, FAIL_CLOSED_REASON).map_err(map_store)?;
+            return Err(error);
+        }
+    };
+    close_gates_on_error(
+        &connection,
+        FAIL_CLOSED_REASON,
+        require_control_group_report(&connection, now),
+    )
+    .map_err(map_store)?;
     let account_exhausted = close_gates_on_error(
         &connection,
         FAIL_CLOSED_REASON,
@@ -344,23 +342,15 @@ pub(crate) fn resume(
     config: &DaemonConfig,
     note: &str,
     signoff: Option<&str>,
+    control_group_stdin: bool,
 ) -> Result<String, CliError> {
     if note.trim().is_empty() {
         return Err(refuse("REFUSED：恢復註記不可為空"));
     }
     // 空白簽註視同未附，存 NULL；有內容則原樣寫入（不查 signoffs.json，那是 WP6）。
     let signoff = signoff.filter(|value| !value.trim().is_empty());
-    let connection = open_write(config)?;
+    let mut connection = open_write(config)?;
     let now = now_unix();
-    // 先取版本；讀取凍結／span 或載入外部樣本期間有任何狀態前進，交易即拒絕。
-    let expected_seq = connection
-        .query_row(
-            "SELECT next - 1 FROM sequence WHERE name = 'facts'",
-            [],
-            |row| row.get::<_, u64>(0).map(Seq),
-        )
-        .map_err(StoreError::from)
-        .map_err(map_store)?;
     let loaded =
         thala_store::facts::load_active_measurement_freeze(&connection).map_err(map_store)?;
     let Some((freeze, _)) = loaded else {
@@ -377,24 +367,30 @@ pub(crate) fn resume(
     }
     let (span_id, _, _, _) = open[0].clone();
 
-    let control_samples = match load_default_control_samples(Some(config)) {
-        Ok(samples) => samples,
-        Err(err) => {
-            ensure_gates_closed(&connection, "對照臂用量無法取得，維持暫停").map_err(map_store)?;
-            return Err(err);
-        }
-    };
-    if let Err(err) = validate_control_samples(&freeze.envelope.per_harness, &control_samples) {
-        ensure_gates_closed(&connection, "對照臂用量無法驗證，維持暫停").map_err(map_store)?;
-        return Err(map_store(err));
+    if !control_group_stdin {
+        ensure_gates_closed(&connection, "恢復必須經 stdin 提供對照臂回報").map_err(map_store)?;
+        return Err(refuse("REFUSED：恢復必須提供 --control-group-stdin"));
     }
-    thala_store::write::resume_suspension(
+    let report = read_control_group_report(&mut connection, &freeze, now);
+    let control_samples =
+        close_gates_on_error(&connection, FAIL_CLOSED_REASON, report).map_err(map_store)?;
+    // 回報交易完成後取版本；resume 交易仍覆核凍結、span 與後續狀態前進。
+    let expected_seq = connection
+        .query_row(
+            "SELECT next - 1 FROM sequence WHERE name = 'facts'",
+            [],
+            |row| row.get::<_, u64>(0).map(Seq),
+        )
+        .map_err(StoreError::from)
+        .map_err(map_store)?;
+    let resumed = thala_store::write::resume_suspension(
         &connection,
         (&freeze.freeze_digest, &span_id, expected_seq),
         note,
         signoff,
         now,
         |tx, freeze| {
+            require_control_group_report(tx, now)?;
             let account_exhausted = detect_account_exhausted(tx, config)?;
             Ok(
                 calculate_rows(tx, freeze, now, &account_exhausted, 0, &control_samples)?
@@ -403,8 +399,8 @@ pub(crate) fn resume(
                     .collect(),
             )
         },
-    )
-    .map_err(map_store)?;
+    );
+    close_gates_on_error(&connection, FAIL_CLOSED_REASON, resumed).map_err(map_store)?;
     let intake = if intake_closed(&connection).map_err(map_store)? {
         "closed"
     } else {
@@ -442,21 +438,6 @@ fn close_gates_if_frozen(conn: &Connection, reason: &str) -> Result<(), StoreErr
     ensure_gates_closed(conn, reason)
 }
 
-/// 候選目錄是否為目錄：不存在 → false；存在但無法讀取（含懸空符號連結）→ REFUSED，不靜默略過。
-fn is_existing_dir(path: &Path) -> Result<bool, CliError> {
-    if let Err(err) = std::fs::symlink_metadata(path) {
-        return if err.kind() == std::io::ErrorKind::NotFound {
-            Ok(false)
-        } else {
-            Err(refuse("REFUSED：對照臂候選目錄無法讀取"))
-        };
-    }
-    match std::fs::metadata(path) {
-        Ok(meta) => Ok(meta.is_dir()),
-        Err(_) => Err(refuse("REFUSED：對照臂候選目錄無法讀取")),
-    }
-}
-
 fn ensure_gates_closed(conn: &Connection, reason: &str) -> Result<(), StoreError> {
     thala_store::write::set_dispatch_gate_checked(
         conn,
@@ -486,7 +467,8 @@ fn max_observed_bp_since_freeze(
         "SELECT MAX(o.trial_used_basis_points)
          FROM envelope_observations o
          JOIN measurement_freezes f ON f.active = 1
-         WHERE o.harness = ?1 AND o.profile IS ?2 AND o.model IS ?3
+         WHERE o.harness <> 'control_group'
+           AND o.harness = ?1 AND o.profile IS ?2 AND o.model IS ?3
            AND CAST(substr(o.observation_id, 5) AS INTEGER) > f.installed_seq",
         rusqlite::params![tag, profile, model],
         |row| row.get(0),
@@ -568,10 +550,12 @@ fn observe_frozen(
         ensure_gates_closed(conn, "試跑暫停中")?;
     }
 
-    let last = thala_store::facts::load_envelope_observations(conn)?
-        .iter()
-        .map(|view| view.observed_unix)
-        .max();
+    // 在 SQL 讀取端先過濾保留列，避免把 control_group 解析成 HarnessKind。
+    let last: Option<u64> = conn.query_row(
+        "SELECT MAX(observed_unix) FROM envelope_observations WHERE harness <> 'control_group'",
+        [],
+        |row| row.get(0),
+    )?;
     // 寫列只看間隔（§9.6(4)、F-ENV5）。高水位下限已在 calculate_rows 套用，與是否寫列無關。
     let due = match last {
         None => true,

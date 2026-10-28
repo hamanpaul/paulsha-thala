@@ -1165,6 +1165,18 @@ pub fn load_provider_throttle_events(
     .collect()
 }
 
+/// 本次 active 凍結之後最近成功的對照組回報；daemon 觀測不刷新此時刻。
+pub fn latest_control_group_report_unix(connection: &Connection) -> rusqlite::Result<Option<u64>> {
+    connection.query_row(
+        "SELECT MAX(o.observed_unix) FROM envelope_observations o
+         JOIN measurement_freezes f ON f.active = 1
+         WHERE o.harness = 'control_group'
+           AND CAST(substr(o.observation_id, 5) AS INTEGER) > f.installed_seq",
+        [],
+        |row| row.get(0),
+    )
+}
+
 /// 全部包絡觀測（依 observed_unix）。
 pub fn load_envelope_observations(
     connection: &Connection,

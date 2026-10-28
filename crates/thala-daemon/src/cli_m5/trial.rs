@@ -143,6 +143,12 @@ enum EnvelopeCommand {
             help = "對照臂樣本目錄（與試跑臂共用同一包絡）"
         )]
         control_group: Option<PathBuf>,
+        #[arg(
+            long,
+            conflicts_with = "control_group",
+            help = "從 stdin 讀取對照臂樣本 JSON 陣列"
+        )]
+        control_group_stdin: bool,
     },
     #[command(about = "手動暫停試跑")]
     Suspend {
@@ -155,6 +161,8 @@ enum EnvelopeCommand {
         note: String,
         #[arg(long, value_name = "S", help = "owner 簽註")]
         signoff: Option<String>,
+        #[arg(long, help = "從 stdin 讀取對照臂樣本 JSON 陣列（恢復時必須提供）")]
+        control_group_stdin: bool,
     },
 }
 
@@ -229,13 +237,25 @@ pub(crate) fn run(
             }
         },
         TrialCommand::Envelope(envelope) => match &envelope.command {
-            EnvelopeCommand::Status { control_group } => {
-                super::trial_envelope::status(config, control_group.as_deref())
-            }
+            EnvelopeCommand::Status {
+                control_group,
+                control_group_stdin,
+            } => super::trial_envelope::status(
+                config,
+                control_group.as_deref(),
+                *control_group_stdin,
+            ),
             EnvelopeCommand::Suspend { reason } => super::trial_envelope::suspend(config, reason),
-            EnvelopeCommand::Resume { note, signoff } => {
-                super::trial_envelope::resume(config, note, signoff.as_deref())
-            }
+            EnvelopeCommand::Resume {
+                note,
+                signoff,
+                control_group_stdin,
+            } => super::trial_envelope::resume(
+                config,
+                note,
+                signoff.as_deref(),
+                *control_group_stdin,
+            ),
         },
         TrialCommand::Throttle(throttle) => match &throttle.command {
             ThrottleCommand::Status => throttle_status(config),

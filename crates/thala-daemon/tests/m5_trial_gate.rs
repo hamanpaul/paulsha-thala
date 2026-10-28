@@ -3900,6 +3900,7 @@ fn m5_env7_copilot_quota_exhausted_keeps_dispatch_and_resume_open() {
         .unwrap()
         .contains(&(HarnessKind::Copilot, None)));
     for elapsed in [0, freeze.envelope.throttle_suspend_secs + 1] {
+        seed_control_report(&site, unix_now() + elapsed);
         let views = daemon_envelope_tick(&conn, &site.config, unix_now() + elapsed).unwrap();
         assert!(
             views.iter().all(|view| !view.account_exhausted),
@@ -3919,10 +3920,10 @@ fn m5_env7_copilot_quota_exhausted_keeps_dispatch_and_resume_open() {
         &["envelope", "suspend", "--reason", "manual"],
     );
     assert!(out.status.success(), "{out:?}");
-    let out = run_lane(
-        &site.runtime,
-        &site.config,
+    let out = run_envelope_report(
+        &site,
         &["envelope", "resume", "--note", "other builders available"],
+        &[],
     );
     assert!(out.status.success(), "{out:?}");
     assert!(!intake_closed(&conn));
@@ -4055,6 +4056,7 @@ fn m5_env3_claude_and_vertex_exhaustion_resume_after_recovery_without_new_span()
         Some("weekly_quota_exhausted"),
     );
 
+    seed_control_report(&site, unix_now());
     let views = daemon_envelope_tick(&conn, &site.config, unix_now()).expect("exhaustion tick");
     assert!(views.iter().any(|view| view.account_exhausted), "{views:?}");
     assert!(intake_closed(&conn), "耗盡應關閉 intake");
@@ -4065,7 +4067,7 @@ fn m5_env3_claude_and_vertex_exhaustion_resume_after_recovery_without_new_span()
 
     insert_claude_quota(&conn, Some(50), 2_000);
     vertex_job_result(&conn, &claim, "vertex-recovered", None);
-    let resumed = run_envelope(&site, &["envelope", "resume", "--note", "額度已恢復"]);
+    let resumed = run_envelope_report(&site, &["envelope", "resume", "--note", "額度已恢復"], &[]);
     assert_eq!(
         resumed.status.code(),
         Some(0),
@@ -4099,10 +4101,11 @@ fn m5_env3_resume_while_both_still_exhausted_reopens_external_suspension() {
         "vertex-exhausted",
         Some("weekly_quota_exhausted"),
     );
+    seed_control_report(&site, unix_now());
     daemon_envelope_tick(&conn, &site.config, unix_now()).expect("exhaustion tick");
     assert!(intake_closed(&conn));
 
-    let resumed = run_envelope(&site, &["envelope", "resume", "--note", "嘗試恢復"]);
+    let resumed = run_envelope_report(&site, &["envelope", "resume", "--note", "嘗試恢復"], &[]);
     assert_eq!(
         resumed.status.code(),
         Some(0),
@@ -4138,6 +4141,7 @@ fn m5_env3_resume_with_one_builder_still_available_reopens_intake() {
             "vertex-exhausted",
             Some("weekly_quota_exhausted"),
         );
+        seed_control_report(&site, unix_now());
         thala_daemon::cli_m5::trial_envelope::daemon_envelope_tick(&conn, &site.config, unix_now())
             .expect("exhaustion tick");
         assert!(intake_closed(&conn));
@@ -4147,7 +4151,8 @@ fn m5_env3_resume_with_one_builder_still_available_reopens_intake() {
         } else {
             insert_claude_quota(&conn, Some(50), 2_000);
         }
-        let resumed = run_envelope(&site, &["envelope", "resume", "--note", "另一邊可用"]);
+        let resumed =
+            run_envelope_report(&site, &["envelope", "resume", "--note", "另一邊可用"], &[]);
         assert_eq!(
             resumed.status.code(),
             Some(0),
@@ -4329,6 +4334,7 @@ fn m5_env_no_copilot_zero_copilot_limit_keeps_gates_open_end_to_end() {
     install_freeze_direct(&site, &freeze);
     let conn = site_connection(&site);
 
+    seed_control_report(&site, unix_now());
     let views = daemon_envelope_tick(&conn, &site.config, unix_now()).expect("NoCopilot tick");
     assert!(
         views.iter().all(|view| !view.account_exhausted),
@@ -4337,7 +4343,7 @@ fn m5_env_no_copilot_zero_copilot_limit_keeps_gates_open_end_to_end() {
     assert!(!intake_closed(&conn));
     assert!(thala_daemon::gates::dispatch_open(&conn).unwrap());
 
-    let status = run_envelope(&site, &["envelope", "status"]);
+    let status = run_envelope_report(&site, &["envelope", "status"], &[]);
     assert_eq!(
         status.status.code(),
         Some(0),
@@ -4363,7 +4369,11 @@ fn m5_env_no_copilot_zero_copilot_limit_keeps_gates_open_end_to_end() {
     );
     assert!(intake_closed(&conn));
 
-    let resumed = run_envelope(&site, &["envelope", "resume", "--note", "NoCopilot 恢復"]);
+    let resumed = run_envelope_report(
+        &site,
+        &["envelope", "resume", "--note", "NoCopilot 恢復"],
+        &[],
+    );
     assert_eq!(
         resumed.status.code(),
         Some(0),
@@ -4413,9 +4423,7 @@ fn m5_env_no_copilot_job_usage_refuses_and_closes_gates_with_or_without_row() {
         );
         assert!(intake_closed(&conn));
         assert!(!thala_daemon::gates::dispatch_open(&conn).unwrap());
-        assert!(thala_store::facts::load_envelope_observations(&conn)
-            .unwrap()
-            .is_empty());
+        assert!(harness_observations(&conn).unwrap().is_empty());
     }
 }
 
@@ -4465,7 +4473,7 @@ fn m5_env7_unobservable_trial_token_usage_refuses_and_closes_gates() {
         assert_eq!(views[0].condition, EnvelopeCondition::Within);
         assert_eq!(views[0].trial_used_basis_points, 0);
         assert!(!intake_closed(&conn));
-        let before = thala_store::facts::load_envelope_observations(&conn).unwrap();
+        let before = harness_observations(&conn).unwrap();
 
         trial_job_with_usage_source(
             &conn,
@@ -4490,7 +4498,7 @@ fn m5_env7_unobservable_trial_token_usage_refuses_and_closes_gates() {
             let gates = thala_store::facts::load_dispatch_gates(&conn).unwrap();
             assert!(!thala_domain::release::launch_allowed(&gates));
             assert_eq!(
-                thala_store::facts::load_envelope_observations(&conn).unwrap(),
+                harness_observations(&conn).unwrap(),
                 before,
                 "{metering} 拒絕時不得寫入低估的觀測列"
             );
@@ -4528,7 +4536,8 @@ fn m5_env3_resume_refuses_unobservable_trial_usage_and_keeps_suspension() {
     let before = suspension_rows(&site_connection(&site));
 
     for _ in 0..2 {
-        let resumed = run_envelope(&site, &["envelope", "resume", "--note", "嘗試恢復"]);
+        let resumed =
+            run_envelope_report(&site, &["envelope", "resume", "--note", "嘗試恢復"], &[]);
         assert_eq!(
             resumed.status.code(),
             Some(3),
@@ -4543,9 +4552,7 @@ fn m5_env3_resume_refuses_unobservable_trial_usage_and_keeps_suspension() {
         let gates = thala_store::facts::load_dispatch_gates(&conn).unwrap();
         assert!(!thala_domain::release::launch_allowed(&gates));
         assert_eq!(suspension_rows(&conn), before, "拒絕時原暫停必須保持未結束");
-        assert!(thala_store::facts::load_envelope_observations(&conn)
-            .unwrap()
-            .is_empty());
+        assert!(harness_observations(&conn).unwrap().is_empty());
     }
 }
 
@@ -4578,9 +4585,7 @@ fn m5_env2_open_control_sample_unobservable_or_unattributable_closes_gates() {
             "{case} 必須關閉派工"
         );
         assert!(
-            thala_store::facts::load_envelope_observations(&conn)
-                .unwrap()
-                .is_empty(),
+            harness_observations(&conn).unwrap().is_empty(),
             "{case} 拒絕時不得寫觀測列"
         );
     }
@@ -4671,6 +4676,297 @@ fn envelope_stdout(output: &Output) -> String {
 
 fn envelope_stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+/// 真 CLI 的 stdin 回報；不讀測試目錄或使用者設定。
+fn run_envelope_stdin(site: &Site, args: &[&str], input: &str) -> Output {
+    let config_path = common::cli::write_config(&site.runtime, &site.config).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_thala"));
+    command
+        .arg("--config")
+        .arg(config_path)
+        .arg("trial")
+        .args(args)
+        .env_clear()
+        .envs(&site.config.inherited_env)
+        .env("HOME", &site.config.paths.credential_source_home)
+        .env("USERPROFILE", &site.config.paths.credential_source_home)
+        .current_dir(site.runtime.root.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    let written = child.stdin.take().unwrap().write_all(input.as_bytes());
+    if let Err(error) = written {
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+    }
+    child.wait_with_output().unwrap()
+}
+
+fn seed_control_report(site: &Site, now: u64) {
+    let mut conn = site_connection(site);
+    thala_store::write::record_control_group_report(&mut conn, 0, EnvelopeCondition::Within, now)
+        .unwrap();
+}
+
+fn run_envelope_report(site: &Site, args: &[&str], samples: &[ControlSampleRecord]) -> Output {
+    let mut args = args.to_vec();
+    args.push("--control-group-stdin");
+    run_envelope_stdin(site, &args, &serde_json::to_string(samples).unwrap())
+}
+
+/// harness 觀測的讀取端先略過保留列，才還原 HarnessKind。
+fn harness_observations(
+    conn: &Connection,
+) -> Result<Vec<thala_domain::trial::EnvelopeUsageView>, thala_store::connection::StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT harness, profile, model, trial_used_basis_points, account_exhausted, condition, observed_unix
+         FROM envelope_observations WHERE harness <> 'control_group' ORDER BY observed_unix, observation_id",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(json!({
+            "harness": row.get::<_, String>(0)?,
+            "profile": row.get::<_, Option<String>>(1)?,
+            "model": row.get::<_, Option<String>>(2)?,
+            "trial_used_basis_points": row.get::<_, u32>(3)?,
+            "account_exhausted": row.get::<_, bool>(4)?,
+            "condition": row.get::<_, String>(5)?,
+            "observed_unix": row.get::<_, u64>(6)?,
+        }))
+    })?;
+    rows.map(|row| Ok(serde_json::from_value(row?)?)).collect()
+}
+
+#[test]
+fn m5_env5_control_group_1200_second_deadline_is_not_refreshed_by_daemon_rows() {
+    let site = Site::new(true);
+    install_freeze_direct(&site, &FreezeBundle::valid(&site).freeze);
+    let reported = run_envelope_report(&site, &["envelope", "status"], &[]);
+    assert!(reported.status.success(), "{reported:?}");
+    let conn = site_connection(&site);
+    let t0: u64 = conn
+        .query_row(
+            "SELECT observed_unix FROM envelope_observations WHERE harness='control_group'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    for elapsed in [300, 600, 900, 1_200] {
+        thala_daemon::cli_m5::trial_envelope::daemon_envelope_tick(
+            &conn,
+            &site.config,
+            t0 + elapsed,
+        )
+        .expect("1200 秒邊界仍有效，daemon 每 300 秒寫列");
+    }
+    assert_eq!(harness_observations(&conn).unwrap().len(), 20);
+    let expired =
+        thala_daemon::cli_m5::trial_envelope::daemon_envelope_tick(&conn, &site.config, t0 + 1_201);
+    assert!(expired.is_err(), "daemon 列不能掩蓋逾期：{expired:?}");
+    assert!(intake_closed(&conn));
+    assert!(!thala_daemon::gates::dispatch_open(&conn).unwrap());
+    assert_eq!(
+        thala_store::facts::latest_control_group_report_unix(&conn).unwrap(),
+        Some(t0)
+    );
+}
+
+#[test]
+fn m5_env4_control_group_report_persists_usage_condition_and_witness() {
+    let site = Site::new(true);
+    install_freeze_direct(&site, &FreezeBundle::valid(&site).freeze);
+    let output = run_envelope_report(
+        &site,
+        &["envelope", "status"],
+        &[control_sample(ArmKind::DirectSubagent, 8_000_000)],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let conn = site_connection(&site);
+    let (bp, condition): (u32, String) = conn.query_row(
+        "SELECT trial_used_basis_points, condition FROM envelope_observations WHERE harness='control_group'",
+        [], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    assert_eq!((bp, condition.as_str()), (8_000, "warn"));
+    let witness = thala_store::facts::load_state_witness(&conn)
+        .unwrap()
+        .into_iter()
+        .find(|witness| witness.table == "envelope_observations")
+        .unwrap();
+    let count: u64 = conn
+        .query_row("SELECT count(*) FROM envelope_observations", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(witness.expected_rows, count);
+}
+
+#[test]
+fn m5_env2_control_group_invalid_stdin_does_not_refresh_report() {
+    for input in ["{bad", "{}", "null"] {
+        let site = Site::new(true);
+        install_freeze_direct(&site, &FreezeBundle::valid(&site).freeze);
+        let output = run_envelope_stdin(
+            &site,
+            &["envelope", "status", "--control-group-stdin"],
+            input,
+        );
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        let conn = site_connection(&site);
+        assert_eq!(
+            thala_store::facts::latest_control_group_report_unix(&conn).unwrap(),
+            None
+        );
+        assert!(intake_closed(&conn));
+    }
+    let site = Site::new(true);
+    install_freeze_direct(&site, &FreezeBundle::valid(&site).freeze);
+    let mut sample = control_sample(ArmKind::DirectSubagent, 1_000);
+    sample.usage_source = UsageSourceKind::Unobservable;
+    let output = run_envelope_report(&site, &["envelope", "status"], &[sample]);
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    assert_eq!(
+        thala_store::facts::latest_control_group_report_unix(&site_connection(&site)).unwrap(),
+        None
+    );
+}
+
+#[test]
+fn m5_env5_control_group_store_report_is_atomic_and_scoped_to_active_freeze() {
+    let site = Site::new(true);
+    let mut conn = site_connection(&site);
+    thala_store::write::record_control_group_report(
+        &mut conn,
+        100,
+        EnvelopeCondition::Within,
+        20_000,
+    )
+    .unwrap();
+    assert_eq!(
+        thala_store::facts::latest_control_group_report_unix(&conn).unwrap(),
+        None
+    );
+    drop(conn);
+    install_freeze_direct(&site, &FreezeBundle::valid(&site).freeze);
+    let mut conn = site_connection(&site);
+    assert_eq!(
+        thala_store::facts::latest_control_group_report_unix(&conn).unwrap(),
+        None,
+        "舊凍結前的回報不能沿用"
+    );
+    let before = resume_seq(&conn);
+    conn.execute_batch("CREATE TRIGGER report_fault BEFORE INSERT ON envelope_observations WHEN NEW.harness='control_group' BEGIN SELECT RAISE(ABORT, 'fault'); END;").unwrap();
+    assert!(thala_store::write::record_control_group_report(
+        &mut conn,
+        100,
+        EnvelopeCondition::Within,
+        20_001
+    )
+    .is_err());
+    assert_eq!(resume_seq(&conn), before);
+    assert_eq!(
+        thala_store::facts::latest_control_group_report_unix(&conn).unwrap(),
+        None
+    );
+    conn.execute_batch("DROP TRIGGER report_fault").unwrap();
+    thala_store::write::record_control_group_report(
+        &mut conn,
+        100,
+        EnvelopeCondition::Within,
+        20_002,
+    )
+    .unwrap();
+    assert_eq!(
+        thala_store::facts::latest_control_group_report_unix(&conn).unwrap(),
+        Some(20_002)
+    );
+}
+
+#[test]
+fn m5_env2_control_group_stdin_required_and_resume_reopens_gates() {
+    let site = Site::new(true);
+    install_freeze_direct(&site, &FreezeBundle::valid(&site).freeze);
+    // 預設目錄存在也不能代替 stdin 回報。
+    write_control_sample(
+        &site.runtime.root.path().join("control-group"),
+        "direct.json",
+        &control_sample(ArmKind::DirectSubagent, 11_000_000),
+    );
+    let missing = run_envelope(&site, &["envelope", "status"]);
+    assert_eq!(missing.status.code(), Some(3), "{missing:?}");
+    assert!(intake_closed(&site_connection(&site)));
+
+    assert!(
+        run_envelope(&site, &["envelope", "suspend", "--reason", "回報中斷"])
+            .status
+            .success()
+    );
+    let missing = run_envelope(&site, &["envelope", "resume", "--note", "缺 stdin"]);
+    assert_eq!(missing.status.code(), Some(3), "{missing:?}");
+    let reported = run_envelope_stdin(
+        &site,
+        &[
+            "envelope",
+            "resume",
+            "--note",
+            "已回報",
+            "--control-group-stdin",
+        ],
+        "[]",
+    );
+    assert!(reported.status.success(), "{reported:?}");
+    assert!(!intake_closed(&site_connection(&site)));
+    let conn = site_connection(&site);
+    let reports: i64 = conn.query_row(
+        "SELECT count(*) FROM envelope_observations WHERE harness='control_group' AND profile IS NULL AND model IS NULL",
+        [], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(reports, 1);
+    assert_eq!(
+        harness_observations(&conn).unwrap().len(),
+        4,
+        "resume 寫列間隔必須略過剛寫的回報"
+    );
+    let views =
+        thala_daemon::cli_m5::trial_envelope::daemon_envelope_tick(&conn, &site.config, unix_now())
+            .expect("daemon 不讀預設目錄且排除 control_group 保留列");
+    assert!(views
+        .iter()
+        .all(|view| view.condition == EnvelopeCondition::Within));
+    drop(conn);
+    assert!(
+        run_envelope(&site, &["envelope", "suspend", "--reason", "再次暫停"])
+            .status
+            .success()
+    );
+    let missing = run_envelope(&site, &["envelope", "resume", "--note", "舊回報仍新鮮"]);
+    assert_eq!(
+        missing.status.code(),
+        Some(3),
+        "恢復必須在同次呼叫提供 stdin：{missing:?}"
+    );
+    assert!(intake_closed(&site_connection(&site)));
+}
+
+#[test]
+fn m5_env2_control_group_missing_report_fails_closed_only_with_active_freeze() {
+    let site = Site::new(true);
+    let conn = site_connection(&site);
+    assert!(thala_daemon::cli_m5::trial_envelope::daemon_envelope_tick(
+        &conn,
+        &site.config,
+        20_000,
+    )
+    .unwrap()
+    .is_empty());
+    assert!(!intake_closed(&conn));
+    drop(conn);
+    install_freeze_direct(&site, &FreezeBundle::valid(&site).freeze);
+    let conn = site_connection(&site);
+    let result =
+        thala_daemon::cli_m5::trial_envelope::daemon_envelope_tick(&conn, &site.config, 20_000);
+    assert!(result.is_err(), "缺少回報應讀取失敗：{result:?}");
+    assert!(intake_closed(&conn));
+    assert!(!thala_daemon::gates::dispatch_open(&conn).unwrap());
 }
 
 /// 暫停列：(span_id, cause, signoff, ended_unix)。
@@ -4772,7 +5068,7 @@ fn m5_env3_resume_failure_rolls_back_span_observations_and_gates_after_restart()
         let before = {
             let conn = site_connection(&site);
             let clause = match fault {
-                "observation" => "BEFORE INSERT ON envelope_observations",
+                "observation" => "BEFORE INSERT ON envelope_observations WHEN NEW.harness <> 'control_group'",
                 "replacement" => "BEFORE INSERT ON suspension_spans",
                 "drain" => "BEFORE UPDATE ON dispatch_gates WHEN OLD.reason = 'drain' AND NEW.closed_seq IS NOT NULL",
                 "intake" => "BEFORE UPDATE ON dispatch_gates WHEN OLD.reason = 'intake_closed' AND NEW.closed_seq IS NOT NULL",
@@ -4781,14 +5077,17 @@ fn m5_env3_resume_failure_rolls_back_span_observations_and_gates_after_restart()
             conn.execute_batch(&format!(
                 "CREATE TRIGGER resume_fault {clause} BEGIN SELECT RAISE(ABORT, 'resume fault'); END;"
             )).unwrap();
-            (
-                suspension_rows(&conn),
-                thala_store::facts::load_envelope_observations(&conn).unwrap(),
-            )
+            (suspension_rows(&conn), harness_observations(&conn).unwrap())
         };
-        let failed = run_envelope(
+        let samples = if fault == "replacement" {
+            vec![control_sample(ArmKind::DirectSubagent, 11_000_000)]
+        } else {
+            vec![]
+        };
+        let failed = run_envelope_report(
             &site,
             &["envelope", "resume", "--note", "retry after fault"],
+            &samples,
         );
         assert!(!failed.status.success(), "{fault}: {failed:?}");
         {
@@ -4799,7 +5098,7 @@ fn m5_env3_resume_failure_rolls_back_span_observations_and_gates_after_restart()
                 "{fault}: span must roll back"
             );
             assert_eq!(
-                thala_store::facts::load_envelope_observations(&conn).unwrap(),
+                harness_observations(&conn).unwrap(),
                 before.1,
                 "{fault}: observations must roll back"
             );
@@ -4814,7 +5113,11 @@ fn m5_env3_resume_failure_rolls_back_span_observations_and_gates_after_restart()
             );
             conn.execute_batch("DROP TRIGGER resume_fault").unwrap();
         }
-        let restarted = run_envelope(&site, &["envelope", "resume", "--note", "restart retry"]);
+        let restarted = run_envelope_report(
+            &site,
+            &["envelope", "resume", "--note", "restart retry"],
+            &samples,
+        );
         assert!(restarted.status.success(), "{fault}: {restarted:?}");
         let conn = site_connection(&site);
         assert!(suspension_rows(&conn)
@@ -5105,15 +5408,13 @@ fn m5_env3_resume_process_crash_before_commit_recovers_and_can_retry() {
         let recovered = site_connection(&site);
         assert_eq!(suspension_rows(&recovered), before);
         assert!(intake_closed(&recovered));
-        assert!(thala_store::facts::load_envelope_observations(&recovered)
-            .unwrap()
-            .is_empty());
+        assert!(harness_observations(&recovered).unwrap().is_empty());
         assert!(thala_store::facts::load_dispatch_gates(&recovered)
             .unwrap()
             .iter()
             .any(|gate| gate.reason == DispatchGateReason::Drain && gate.closed_seq.is_none()));
     }
-    let retry = run_envelope(&site, &["envelope", "resume", "--note", "restart"]);
+    let retry = run_envelope_report(&site, &["envelope", "resume", "--note", "restart"], &[]);
     assert!(retry.status.success(), "{retry:?}");
     assert!(!intake_closed(&site_connection(&site)));
 }
@@ -5126,7 +5427,7 @@ fn m5_env3_resume_requires_note_and_cannot_relax_envelope() {
     let digest = bundle.freeze.freeze_digest;
     install_freeze_direct(&site, &bundle.freeze);
 
-    let missing = run_envelope(&site, &["envelope", "resume", "--signoff", "so-1"]);
+    let missing = run_envelope_report(&site, &["envelope", "resume", "--signoff", "so-1"], &[]);
     assert_eq!(
         missing.status.code(),
         Some(2),
@@ -5135,7 +5436,7 @@ fn m5_env3_resume_requires_note_and_cannot_relax_envelope() {
     );
 
     for note in ["", "   "] {
-        let output = run_envelope(&site, &["envelope", "resume", "--note", note]);
+        let output = run_envelope_report(&site, &["envelope", "resume", "--note", note], &[]);
         assert_eq!(
             output.status.code(),
             Some(3),
@@ -5176,9 +5477,10 @@ fn m5_env3_resume_requires_note_and_cannot_relax_envelope() {
         assert_eq!(rows[0].3, None, "span 尚未結束");
     }
 
-    let relax_flag = run_envelope(
+    let relax_flag = run_envelope_report(
         &site,
         &["envelope", "resume", "--note", "back", "--limit", "999999"],
+        &[],
     );
     assert_eq!(
         relax_flag.status.code(),
@@ -5195,7 +5497,7 @@ fn m5_env3_resume_requires_note_and_cannot_relax_envelope() {
         assert!(intake_closed(&conn));
     }
 
-    let resumed = run_envelope(
+    let resumed = run_envelope_report(
         &site,
         &[
             "envelope",
@@ -5205,6 +5507,7 @@ fn m5_env3_resume_requires_note_and_cannot_relax_envelope() {
             "--signoff",
             "so-manual",
         ],
+        &[],
     );
     assert_eq!(
         resumed.status.code(),
@@ -5253,7 +5556,7 @@ fn m5_env3_resume_requires_note_and_cannot_relax_envelope() {
         );
         bind_vertex_profile(&conn, "job-full", "budget-cohort-1");
     }
-    let status = run_envelope(&site, &["envelope", "status"]);
+    let status = run_envelope_report(&site, &["envelope", "status"], &[]);
     assert_eq!(
         status.status.code(),
         Some(0),
@@ -5265,7 +5568,7 @@ fn m5_env3_resume_requires_note_and_cannot_relax_envelope() {
         "{}",
         envelope_stdout(&status)
     );
-    let widen = run_envelope(&site, &["envelope", "resume", "--note", "放寬包絡"]);
+    let widen = run_envelope_report(&site, &["envelope", "resume", "--note", "放寬包絡"], &[]);
     assert_eq!(
         widen.status.code(),
         Some(0),
@@ -5316,7 +5619,7 @@ fn m5_env4_control_arm_shares_envelope_pool() {
         bind_vertex_profile(&conn, "job-thala", "budget-cohort-1");
     }
 
-    let alone = run_envelope(&site, &["envelope", "status"]);
+    let alone = run_envelope_report(&site, &["envelope", "status"], &[]);
     assert_eq!(
         alone.status.code(),
         Some(0),
@@ -5404,9 +5707,10 @@ fn m5_env4_control_arm_shares_envelope_pool() {
 
     // 反例（審查 #3）：試跑臂 60%＋對照臂 50% 共池暫停後執行 resume，
     // 必須重新載入對照臂用量並維持 intake 關閉與派工阻擋，不得以空對照臂重算成 60% 放行。
-    let resumed = run_envelope(
+    let resumed = run_envelope_report(
         &site,
         &["envelope", "resume", "--note", "共池越線後嘗試恢復"],
+        &[control_sample(ArmKind::DirectSubagent, 5_000_000)],
     );
     assert_eq!(
         resumed.status.code(),
@@ -5436,9 +5740,16 @@ fn m5_env4_control_arm_shares_envelope_pool() {
 
     // 反例：對照臂樣本損毀無法解析時，resume 必須拒絕且保持 intake 與派工關閉。
     fs::write(dir.join("corrupt.json"), b"{bad json").expect("write corrupt sample");
-    let bad_resume = run_envelope(
+    let bad_resume = run_envelope_stdin(
         &site,
-        &["envelope", "resume", "--note", "對照臂損毀時嘗試恢復"],
+        &[
+            "envelope",
+            "resume",
+            "--note",
+            "對照臂損毀時嘗試恢復",
+            "--control-group-stdin",
+        ],
+        "{bad json",
     );
     assert_eq!(
         bad_resume.status.code(),
@@ -5458,9 +5769,10 @@ fn m5_env4_control_arm_shares_envelope_pool() {
 
     // 反例：對照臂目錄被移除（無法從預設路徑取得樣本）時，resume 仍不得放行已越線的共池暫停。
     fs::remove_dir_all(&dir).expect("remove control-group dir");
-    let missing_dir_resume = run_envelope(
+    let missing_dir_resume = run_envelope_report(
         &site,
         &["envelope", "resume", "--note", "對照臂目錄移除時嘗試恢復"],
+        &[],
     );
     assert_eq!(
         missing_dir_resume.status.code(),
@@ -5513,9 +5825,10 @@ fn m5_env4_control_arm_shares_envelope_pool() {
         "manual suspend：{}",
         envelope_stderr(&manual_suspend)
     );
-    let manual_resume = run_envelope(
+    let manual_resume = run_envelope_report(
         &site2,
         &["envelope", "resume", "--note", "手動暫停後共池越線恢復"],
+        &[control_sample(ArmKind::DirectSubagent, 5_000_000)],
     );
     assert_eq!(
         manual_resume.status.code(),
@@ -5593,7 +5906,7 @@ fn m5_env6_cli_status_detects_account_exhaustion_and_auto_suspends() {
     }
 
     // 從正式 CLI 執行入口驅動
-    let status = run_envelope(&site, &["envelope", "status"]);
+    let status = run_envelope_report(&site, &["envelope", "status"], &[]);
     assert_eq!(
         status.status.code(),
         Some(0),
@@ -5617,7 +5930,7 @@ fn m5_env6_cli_status_detects_account_exhaustion_and_auto_suspends() {
     }
 
     // 嘗試在帳號仍耗盡時 resume：舊 span 結束但立刻重新關閉 intake
-    let resume = run_envelope(&site, &["envelope", "resume", "--note", "嘗試恢復"]);
+    let resume = run_envelope_report(&site, &["envelope", "resume", "--note", "嘗試恢復"], &[]);
     assert_eq!(resume.status.code(), Some(0));
     assert!(
         envelope_stdout(&resume).contains("intake=closed"),
@@ -5701,7 +6014,7 @@ fn m5_env6_cli_status_claude_quota_snapshot_exhausted_triggers_suspend() {
     }
 
     // 從正式 CLI status 驅動
-    let status = run_envelope(&site, &["envelope", "status"]);
+    let status = run_envelope_report(&site, &["envelope", "status"], &[]);
     assert_eq!(
         status.status.code(),
         Some(0),
@@ -5728,24 +6041,25 @@ fn m5_env5_sampler_scheduled_observation_and_auto_suspend() {
     install_freeze_direct(&site, &FreezeBundle::valid(&site).freeze);
     let conn = site_connection(&site);
 
+    seed_control_report(&site, 20_000);
     // 透過 trial_sampler / daemon_envelope_tick 週期性驅動
     let views = thala_daemon::trial_sampler::observe_envelope_tick(&conn, &site.config, 20_000)
         .expect("tick");
     assert!(!views.is_empty());
 
-    let rows = thala_store::facts::load_envelope_observations(&conn).expect("load observations");
+    let rows = harness_observations(&conn).expect("load observations");
     assert_eq!(rows.len(), views.len(), "首次排程 tick 應寫入觀測列");
 
     // 間隔未滿 300 秒，排程 tick 不寫入多餘列
     thala_daemon::trial_sampler::observe_envelope_tick(&conn, &site.config, 20_100)
         .expect("tick 2");
-    let rows2 = thala_store::facts::load_envelope_observations(&conn).expect("load observations 2");
+    let rows2 = harness_observations(&conn).expect("load observations 2");
     assert_eq!(rows2.len(), rows.len(), "未滿 300 秒不應重複寫入");
 
     // 滿 300 秒後再次寫入
     thala_daemon::trial_sampler::observe_envelope_tick(&conn, &site.config, 20_300)
         .expect("tick 3");
-    let rows3 = thala_store::facts::load_envelope_observations(&conn).expect("load observations 3");
+    let rows3 = harness_observations(&conn).expect("load observations 3");
     assert_eq!(rows3.len(), rows.len() * 2, "滿 300 秒應寫入第二輪觀測列");
 }
 
@@ -5830,7 +6144,7 @@ fn m5_clk8_deduction_caps_and_only_trial_usage_suspension_deducted() {
         "CLI suspend：{}",
         envelope_stderr(&suspended)
     );
-    let resumed = run_envelope(&site, &["envelope", "resume", "--note", "無簽註恢復"]);
+    let resumed = run_envelope_report(&site, &["envelope", "resume", "--note", "無簽註恢復"], &[]);
     assert_eq!(
         resumed.status.code(),
         Some(0),
@@ -6591,9 +6905,7 @@ fn m5_env7_claude_weekly_missing_or_zero_model_rate_closes_intake() {
         let gates = thala_store::facts::load_dispatch_gates(&conn).unwrap();
         assert!(!thala_domain::release::launch_allowed(&gates));
         assert!(
-            thala_store::facts::load_envelope_observations(&conn)
-                .unwrap()
-                .is_empty(),
+            harness_observations(&conn).unwrap().is_empty(),
             "無基準不得寫出 0 用量觀測"
         );
     }
@@ -6813,7 +7125,7 @@ fn m5_env_concurrent_suspend_opens_single_span_and_resume_succeeds() {
     assert_eq!(open, 1);
     assert!(intake_closed(&conn));
 
-    let resumed = run_envelope(&site, &["envelope", "resume", "--note", "並行後恢復"]);
+    let resumed = run_envelope_report(&site, &["envelope", "resume", "--note", "並行後恢復"], &[]);
     assert_eq!(
         resumed.status.code(),
         Some(0),

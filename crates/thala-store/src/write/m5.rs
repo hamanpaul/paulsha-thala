@@ -589,7 +589,7 @@ pub fn resume_suspension(
                 None
             };
         let last: Option<u64> = tx.query_row(
-            "SELECT MAX(observed_unix) FROM envelope_observations",
+            "SELECT MAX(observed_unix) FROM envelope_observations WHERE harness <> 'control_group'",
             [],
             |row| row.get(0),
         )?;
@@ -1057,6 +1057,34 @@ pub fn record_provider_throttle(
             id,
             ..record.clone()
         })
+    })
+}
+
+/// 對照組 stdin 回報；保留 harness 值不屬於 HarnessKind。
+pub fn record_control_group_report(
+    connection: &mut rusqlite::Connection,
+    used_basis_points: u32,
+    condition: thala_domain::trial::EnvelopeCondition,
+    observed_unix: u64,
+) -> rusqlite::Result<()> {
+    immediate(connection, |tx| {
+        let seq = allocate_seq(tx)?;
+        let inserted = tx.execute(
+            "INSERT INTO envelope_observations(observation_id, harness, profile, model,
+               trial_used_basis_points, account_exhausted, condition, observed_unix)
+             VALUES (?1, 'control_group', NULL, NULL, ?2, 0, ?3, ?4)",
+            params![
+                format!("env-{seq}"),
+                used_basis_points,
+                tag!(&condition)?,
+                unix(observed_unix, "observed_unix")?
+            ],
+        )?;
+        witness_bump(tx, "envelope_observations", inserted)
+    })
+    .map_err(|error| match error {
+        StoreError::Sqlite(error) => error,
+        other => rusqlite::Error::ToSqlConversionFailure(Box::new(other)),
     })
 }
 

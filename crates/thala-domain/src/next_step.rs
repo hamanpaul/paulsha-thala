@@ -2033,6 +2033,7 @@ pub enum AuthorizedProducer {
     Git(GitOperationIntent),
     EnqueueMergeQueue,
     Close(DoneRecord),
+    CreateChildClaim(crate::child_claim::ChildClaimIntent),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -2044,6 +2045,7 @@ pub enum ScheduledProducer {
     Git(GitOperationIntent),
     EnqueueMergeQueue,
     Close(DoneRecord),
+    CreateChildClaim(crate::child_claim::ChildClaimIntent),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4808,6 +4810,7 @@ pub(crate) fn apply_authorization(
     judgment: &dyn JudgmentPort,
 ) -> Authorized {
     let mut kept = Vec::new();
+    let mut child_names = BTreeSet::new();
     let mut selection_context = BTreeMap::new();
     let mut removed = Vec::new();
     let mut judgments = Vec::new();
@@ -5142,10 +5145,17 @@ pub(crate) fn apply_authorization(
             Producer::Ask(question) => kept.push(AuthorizedProducer::Ask(question)),
             Producer::EnqueueMergeQueue => kept.push(AuthorizedProducer::EnqueueMergeQueue),
             Producer::Close(record) => kept.push(AuthorizedProducer::Close(record)),
-            // M5 骨架（WP1）：尚無任何路徑產生 CreateChild；WP16 以 child_spawn_evaluation 轉成
-            // NextAction::CreateChildClaim／Blocked(ChildClaim)。在此之前維持 M1 的核准問題。
             Producer::CreateChild(name) => {
-                kept.push(AuthorizedProducer::Ask(Question::ApproveChildClaim(name)))
+                if !child_names.insert(name.clone()) {
+                    continue;
+                }
+                match crate::child_claim::child_spawn_evaluation(facts, &name) {
+                    Ok(intent) => kept.push(AuthorizedProducer::CreateChildClaim(intent)),
+                    Err(reason) => removed.push((
+                        Producer::CreateChild(name.clone()),
+                        BlockedReason::ChildClaim { name, reason },
+                    )),
+                }
             }
         }
     }
@@ -5377,6 +5387,9 @@ pub(crate) fn schedule_resources(
                 scheduled.push(ScheduledProducer::EnqueueMergeQueue)
             }
             AuthorizedProducer::Close(record) => scheduled.push(ScheduledProducer::Close(record)),
+            AuthorizedProducer::CreateChildClaim(intent) => {
+                scheduled.push(ScheduledProducer::CreateChildClaim(intent))
+            }
         }
     }
     Scheduled {
@@ -5444,6 +5457,9 @@ pub(crate) fn produce(
                 });
             }
             ScheduledProducer::Close(record) => close_after_candidate_refs = Some(record),
+            ScheduledProducer::CreateChildClaim(intent) => {
+                actions.push(NextAction::CreateChildClaim(intent))
+            }
         }
     }
     let candidate_ref_missing = close_after_candidate_refs.is_some()
@@ -6088,7 +6104,50 @@ fn evidence_dispositions(facts: &ClaimFacts, evidence: &Evidence) -> Vec<Finding
 // ---- M5 掛點（規格 §13.4；WP0 預留空函式，各包實作本體，不改既有行為）----
 
 /// §13.4「子 claim 推導段」：`AcceptanceProducer::ChildClaim` 分支（WP16 實作）。
-fn m5_child_claim_producers_hook() {}
+fn m5_child_claim_producers_hook(
+    facts: &ClaimFacts,
+    reconciled: &Reconciled,
+    plan: &Plan,
+    name: &ChildName,
+) -> Vec<Producer> {
+    if let Some(child) = facts.children.iter().find(|child| &child.name == name) {
+        if child.closure.is_none() {
+            return vec![Producer::WaitChildren(vec![child.id.clone()])];
+        }
+        let Some(stage) = integrator_stage(facts, plan) else {
+            return vec![Producer::Stage {
+                stage: planner_stage(facts).id,
+                input: StageInput::Spec,
+                reason: ProduceReason::Initial,
+            }];
+        };
+        return vec![Producer::Stage {
+            stage: stage.id.clone(),
+            input: StageInput::ChildOutput(name.clone()),
+            reason: stage_reason_for_facts(facts, reconciled, &stage.id),
+        }];
+    }
+    let declared_child_id = ClaimId::from(name.as_ref());
+    let deterministic_child_id = crate::child_claim::child_claim_id(&facts.claim.id, name);
+    let authorized = facts.decisions.iter().any(|decision| {
+        decision.claim.as_ref() == Some(&facts.claim.id)
+            && matches!(
+                &decision.kind,
+                DecisionKind::ChildClaimAuthorized { child, .. }
+                    if child == &declared_child_id || Some(child) == deterministic_child_id.as_ref()
+            )
+    });
+    let allowed = facts
+        .authorization
+        .child_claim_allowance
+        .as_ref()
+        .is_some_and(|allowance| allowance.allowed_children.contains(name));
+    if authorized || allowed {
+        vec![Producer::CreateChild(name.clone())]
+    } else {
+        vec![Producer::Ask(Question::ApproveChildClaim(name.clone()))]
+    }
+}
 
 const TIER_REVIEWER_NOT_HIGHER: &str = "tier：reviewer 未高於 builder";
 const TIER_UNKNOWN: &str = "tier：tier 未知";
@@ -6428,38 +6487,7 @@ fn producers_for_criterion(
     match mapping {
         AcceptanceProducer::GitSnapshot(_) => Vec::new(),
         AcceptanceProducer::ChildClaim(name) => {
-            m5_child_claim_producers_hook();
-            if let Some(child) = facts.children.iter().find(|child| &child.name == name) {
-                if child.closure.is_none() {
-                    return vec![Producer::WaitChildren(vec![child.id.clone()])];
-                }
-                let Some(stage) = integrator_stage(facts, plan) else {
-                    return vec![Producer::Stage {
-                        stage: planner_stage(facts).id,
-                        input: StageInput::Spec,
-                        reason: ProduceReason::Initial,
-                    }];
-                };
-                return vec![Producer::Stage {
-                    stage: stage.id.clone(),
-                    input: StageInput::ChildOutput(name.clone()),
-                    reason: stage_reason_for_facts(facts, reconciled, &stage.id),
-                }];
-            }
-            let declared_child_id = ClaimId::from(name.as_ref());
-            let authorized = facts.decisions.iter().any(|decision| {
-                decision.claim.as_ref() == Some(&facts.claim.id)
-                    && matches!(
-                        &decision.kind,
-                        DecisionKind::ChildClaimAuthorized { child, .. }
-                            if child == &declared_child_id
-                    )
-            });
-            if authorized {
-                Vec::new()
-            } else {
-                vec![Producer::Ask(Question::ApproveChildClaim(name.clone()))]
-            }
+            m5_child_claim_producers_hook(facts, reconciled, plan, name)
         }
         AcceptanceProducer::Stage(stage_id) => {
             if let CriterionVerdict::Failed {

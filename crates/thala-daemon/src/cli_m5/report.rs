@@ -1,5 +1,9 @@
 //! M5 試跑報表與定稿的 CLI（規格 §4.14、§7）。
 
+// WP6-2 provides this parser before the later report assembly connects it.
+#[allow(dead_code)]
+mod inputs;
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 

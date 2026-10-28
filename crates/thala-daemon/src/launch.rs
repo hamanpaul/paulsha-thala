@@ -10,7 +10,10 @@ use std::time::{Duration, Instant};
 
 use crate::platform::ProcessTreePort;
 use rusqlite::Connection;
-use thala_domain::agent::{BuildInputKind, HarnessKind, SkillSupport};
+use thala_domain::agent::{
+    api_profile_for_model, pi_provider_flag, provider_env_allowed, ApiEndpointKind,
+    ApiProfileRecord, BuildInputKind, HarnessKind, SkillSupport,
+};
 use thala_domain::budget::LedgerKind;
 use thala_domain::facts::ClaimFacts;
 use thala_domain::job::{
@@ -62,6 +65,35 @@ pub fn harness_launch_argv(
     argv.push(executable.to_string_lossy().into_owned());
     argv.extend(arguments);
     Ok(argv)
+}
+
+/// M5（規格 §9.4 第 3 點、§4.12 末段；I-AG2）：把 argv 的 `{provider}` 換成選定 model 唯一 profile
+/// 的 pi `--provider` 值。沒有 `{provider}` 原樣回傳；有則只允許 pi，且 model 必須解析到唯一、
+/// endpoint 有 pi provider 的 profile，否則拒絕（不 fallback 到 anthropic）。
+pub fn expand_provider_placeholder(
+    argv: &[String],
+    harness: HarnessKind,
+    model: &str,
+    profiles: &[ApiProfileRecord],
+) -> io::Result<Vec<String>> {
+    if !argv.iter().any(|part| part.contains("{provider}")) {
+        return Ok(argv.to_vec());
+    }
+    if harness != HarnessKind::Pi {
+        return Err(invalid_data(
+            "{provider} placeholder is only valid for the pi harness",
+        ));
+    }
+    let profile = api_profile_for_model(profiles, model).ok_or_else(|| {
+        invalid_data("{provider} cannot be resolved: model has no unique API profile")
+    })?;
+    let provider = pi_provider_flag(profile.endpoint).ok_or_else(|| {
+        invalid_data("{provider} cannot be resolved: API profile endpoint has no pi provider")
+    })?;
+    Ok(argv
+        .iter()
+        .map(|part| part.replace("{provider}", provider))
+        .collect())
 }
 
 /// Record which candidate input the daemon is launching so the wrapper can report the
@@ -625,6 +657,95 @@ fn launch_one(
     result
 }
 
+enum LaunchAuthorization {
+    Started,
+    /// Provider deadline 未到：交易已回滾，job 維持 Ready。
+    Deferred,
+    NotStarted,
+    UidPoolExhausted(thala_domain::job::UidPoolKind),
+}
+
+/// 以唯讀快照判斷該 job 的 provider 是否仍在 deadline 內。
+fn provider_deadline_pending(
+    connection: &Connection,
+    config: &crate::config::DaemonConfig,
+    job: &Job,
+) -> io::Result<bool> {
+    let Some(provider) = crate::harvest::classified_provider(&job.agent_model, config) else {
+        return Ok(false);
+    };
+    let now = unix_now();
+    let deadlines =
+        crate::harvest::provider_throttle_deadlines(connection, config, now).map_err(store_io)?;
+    Ok(deadlines.get(&provider).is_some_and(|until| now < *until))
+}
+
+/// §9.7：在與 `begin_launch` 同一筆 `BEGIN IMMEDIATE` 內重查 provider deadline。
+/// deadline 未到則回滾，不寫 `launch_pending`、不 spawn。
+fn authorize_launch(
+    connection: &Connection,
+    config: &crate::config::DaemonConfig,
+    job: &Job,
+    isolation: JobIsolation,
+) -> io::Result<LaunchAuthorization> {
+    let now = unix_now();
+    let authorization =
+        rusqlite::Transaction::new_unchecked(connection, rusqlite::TransactionBehavior::Immediate)
+            .map_err(store_io)?;
+    let deadlines = match crate::harvest::provider_throttle_deadlines(&authorization, config, now) {
+        Ok(deadlines) => deadlines,
+        Err(error) => {
+            drop(authorization);
+            return Err(store_io(error));
+        }
+    };
+    if crate::harvest::classified_provider(&job.agent_model, config)
+        .is_some_and(|provider| deadlines.get(&provider).is_some_and(|until| now < *until))
+    {
+        drop(authorization);
+        return Ok(LaunchAuthorization::Deferred);
+    }
+    let started = if config.deployment == crate::config::DeploymentKind::Container {
+        let local_gate = job.agent_model == thala_domain::authorization::AgentModel::local_gate();
+        let pool_kind = thala_domain::job::uid_pool_for(job.persona, local_gate);
+        let pool = config
+            .uid_pools
+            .get(&pool_kind)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        match thala_store::write::begin_launch_with_uid_pool_in(
+            &authorization,
+            &job.r#ref,
+            isolation,
+            pool,
+        ) {
+            Ok(started) => started,
+            Err(thala_store::connection::StoreError::UidPoolExhausted { pool }) => {
+                drop(authorization);
+                return Ok(LaunchAuthorization::UidPoolExhausted(pool));
+            }
+            Err(error) => {
+                drop(authorization);
+                return Err(store_io(error));
+            }
+        }
+    } else {
+        match thala_store::write::begin_launch_in(&authorization, &job.r#ref, isolation) {
+            Ok(started) => started,
+            Err(error) => {
+                drop(authorization);
+                return Err(store_io(error));
+            }
+        }
+    };
+    if !started {
+        drop(authorization);
+        return Ok(LaunchAuthorization::NotStarted);
+    }
+    authorization.commit().map_err(store_io)?;
+    Ok(LaunchAuthorization::Started)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn launch_one_inner(
     config: &crate::config::DaemonConfig,
@@ -639,6 +760,11 @@ fn launch_one_inner(
     process_tree: &dyn ProcessTreePort,
     runtime_record_timeout: Duration,
 ) -> io::Result<()> {
+    // 唯讀預檢：provider deadline 未到就不建任何 per-job 目錄或 worktree，
+    // 避免每個 tick 重做準備再搬進 isolation_root。交易內重查（authorize_launch）仍是競態防線。
+    if provider_deadline_pending(connection, config, job)? {
+        return Ok(());
+    }
     let resolved_stage = thala_domain::next_step::stage_for_ready_job(initial_facts, &job.stage)
         .ok_or_else(|| invalid_data("Ready job has no matching stage"))?;
     let stage = &resolved_stage;
@@ -695,6 +821,19 @@ fn launch_one_inner(
         usage_reporting,
         unix_now(),
     );
+    // §9.4 F-VTX2／I-AG2：`{provider}` 解析不到 → config_invalid，spawn 前 fail-closed：
+    // 寫 launch refusal 加 doctor，job 維持 Ready，回 Ok（不是每個 tick 重試的 io error）。
+    if let Some(error) = unresolved_provider_error(table, job, &config.api_profiles) {
+        thala_store::write::record_launch_refusals(connection, &job.r#ref, &[])
+            .map_err(store_io)?;
+        doctor_entries.push(DoctorEntry {
+            kind: thala_domain::projection::DoctorKind::AgentUnavailable,
+            claim: Some(job.claim.clone()),
+            job: Some(job.r#ref.clone()),
+            detail: format!("config_invalid: {error}（model {}）", job.agent_model.model),
+        });
+        return Ok(());
+    }
     if let Err(refusals) = initial_recheck.may_launch() {
         thala_store::write::record_launch_refusals(connection, &job.r#ref, &refusals)
             .map_err(store_io)?;
@@ -956,14 +1095,41 @@ fn launch_one_inner(
     crate::crash_point::crash_point(crate::crash_point::CrashPoint::LaunchAfterSkillsMaterialized);
     if let Some(table) = table {
         if config.deployment != crate::config::DeploymentKind::Container {
+            // Local uses the same selected profile as container grants; the shipped
+            // table's pi/key alone cannot deliver a Vertex credential (F-VTX3).
+            let profile = (table.harness == HarnessKind::Pi)
+                .then(|| api_profile_for_model(&config.api_profiles, &job.agent_model.model))
+                .flatten();
+            let files = profile.map(|profile| {
+                let mut files = vec![profile.key_file.clone()];
+                if profile.endpoint == ApiEndpointKind::Anthropic
+                    && Path::new(&config.paths.credential_source_home)
+                        .join("pi/workspace-id")
+                        .is_file()
+                {
+                    files.push("pi/workspace-id".into());
+                }
+                files
+            });
             let credential_doctor = crate::skills::copy_credentials(
                 Path::new(&config.paths.credential_source_home),
                 &job_home,
-                &table.credential_files,
+                files.as_deref().unwrap_or(&table.credential_files),
                 job.r#ref.clone(),
                 owner,
             )?;
             doctor_entries.extend(credential_doctor);
+            if let Some(profile) = profile.filter(|profile| {
+                profile.endpoint == ApiEndpointKind::GoogleVertex
+                    && profile.key_file != "pi/vertex-key"
+            }) {
+                let source = job_home.join(&profile.key_file);
+                if source.is_file() {
+                    let destination = job_home.join("pi/vertex-key");
+                    fs::create_dir_all(destination.parent().expect("pi directory"))?;
+                    fs::rename(source, destination)?;
+                }
+            }
         }
     }
     let nonce = random_nonce()?;
@@ -1002,10 +1168,22 @@ fn launch_one_inner(
         .as_deref()
         .map(|path| launch_record_path_text(Path::new(path)))
         .transpose()?;
+    let selected_profile = table
+        .filter(|table| table.harness == HarnessKind::Pi)
+        .and_then(|_| api_profile_for_model(&config.api_profiles, &job.agent_model.model));
     let launch_env = if config.deployment == crate::config::DeploymentKind::Container {
-        container_job_environment_for_table(config, &job.r#ref, &job_home_text, 0, table)
+        container_job_environment_for_table(
+            config,
+            &job.r#ref,
+            &job_home_text,
+            0,
+            table,
+            selected_profile,
+        )?
     } else {
-        job_launch_environment(&config.inherited_env)
+        let mut environment = job_launch_environment(&config.inherited_env);
+        apply_provider_environment(&mut environment, selected_profile)?;
+        environment
     };
     let kind = gate_kind.unwrap_or(LaunchKind::Harness);
     let fake_harness = table.is_some_and(|table| {
@@ -1042,7 +1220,12 @@ fn launch_one_inner(
                     isolation,
                     worktree_path: worktree_path_text.clone(),
                     job_home: job_home_text.clone(),
-                    argv: table.launch_argv.clone(),
+                    argv: expand_provider_placeholder(
+                        &table.launch_argv,
+                        table.harness,
+                        &job.agent_model.model,
+                        &config.api_profiles,
+                    )?,
                     env: launch_env.clone(),
                     uid_gid: owner,
                     timeout_secs: config
@@ -1184,46 +1367,32 @@ fn launch_one_inner(
         )?;
         return Ok(());
     }
-    let started = if config.deployment == crate::config::DeploymentKind::Container {
-        let local_gate = job.agent_model == thala_domain::authorization::AgentModel::local_gate();
-        let pool_kind = thala_domain::job::uid_pool_for(job.persona, local_gate);
-        let pool = config
-            .uid_pools
-            .get(&pool_kind)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        match thala_store::write::begin_launch_with_uid_pool(
-            connection, &job.r#ref, isolation, pool,
-        ) {
-            Ok(started) => started,
-            Err(thala_store::connection::StoreError::UidPoolExhausted { pool }) => {
-                doctor_entries.push(DoctorEntry {
-                    kind: thala_domain::projection::DoctorKind::UidPoolExhausted,
-                    claim: Some(job.claim.clone()),
-                    job: Some(job.r#ref.clone()),
-                    detail: format!("UID pool exhausted: {pool:?}"),
-                });
-                isolate_unlaunched(
-                    connection,
-                    config,
-                    job,
-                    &[&runtime_dir, &job_home, &skill_mount],
-                )?;
-                return Ok(());
-            }
-            Err(error) => return Err(store_io(error)),
+    match authorize_launch(connection, config, job, isolation)? {
+        LaunchAuthorization::Started => {}
+        LaunchAuthorization::Deferred | LaunchAuthorization::NotStarted => {
+            isolate_unlaunched(
+                connection,
+                config,
+                job,
+                &[&runtime_dir, &job_home, &skill_mount],
+            )?;
+            return Ok(());
         }
-    } else {
-        thala_store::write::begin_launch(connection, &job.r#ref, isolation).map_err(store_io)?
-    };
-    if !started {
-        isolate_unlaunched(
-            connection,
-            config,
-            job,
-            &[&runtime_dir, &job_home, &skill_mount],
-        )?;
-        return Ok(());
+        LaunchAuthorization::UidPoolExhausted(pool) => {
+            doctor_entries.push(DoctorEntry {
+                kind: thala_domain::projection::DoctorKind::UidPoolExhausted,
+                claim: Some(job.claim.clone()),
+                job: Some(job.r#ref.clone()),
+                detail: format!("UID pool exhausted: {pool:?}"),
+            });
+            isolate_unlaunched(
+                connection,
+                config,
+                job,
+                &[&runtime_dir, &job_home, &skill_mount],
+            )?;
+            return Ok(());
+        }
     }
     // 租約在 begin_launch 的 IMMEDIATE 交易內取得（§13.6 第 31 列，WP3）；此行只把交易內已取得的
     // 租約結果落到 job 環境（WP8）。
@@ -1765,16 +1934,20 @@ pub(crate) fn container_job_environment(
     uid: u32,
 ) -> BTreeMap<String, String> {
     let table = config.harness_tables.first();
-    container_job_environment_for_table(config, job, home, uid, table)
+    container_job_environment_for_table(config, job, home, uid, table, None)
+        .expect("without a selected API profile there is no provider environment to refuse")
 }
 
+/// `profile` 是 pi 選定 model 的 API profile（非 pi 或無 profile 為 None）；其 `provider_env` 只接受
+/// `provider_env_allowed` 內、且不以 THALA_ 開頭的鍵（wrapper 會拒絕 launch.env 的 THALA_*）。
 fn container_job_environment_for_table(
     config: &crate::config::DaemonConfig,
     job: &JobRef,
     home: &str,
     uid: u32,
     table: Option<&crate::agents::HarnessCommandTable>,
-) -> BTreeMap<String, String> {
+    profile: Option<&ApiProfileRecord>,
+) -> io::Result<BTreeMap<String, String>> {
     let key = format!("{}@{}", job.job, job.attempt);
     let mut environment = BTreeMap::new();
     let path = config
@@ -1835,7 +2008,29 @@ fn container_job_environment_for_table(
             }
         }
     }
-    environment
+    apply_provider_environment(
+        &mut environment,
+        profile.filter(|_| table.is_some_and(|table| table.harness == HarnessKind::Pi)),
+    )?;
+    Ok(environment)
+}
+
+fn apply_provider_environment(
+    environment: &mut BTreeMap<String, String>,
+    profile: Option<&ApiProfileRecord>,
+) -> io::Result<()> {
+    if let Some(profile) = profile {
+        let allowed = provider_env_allowed(profile.endpoint);
+        for (key, value) in &profile.provider_env {
+            if !allowed.contains(&key.as_str()) || key.to_ascii_lowercase().starts_with("thala_") {
+                return Err(invalid_data(
+                    "provider_env key is not allowed for the selected API profile",
+                ));
+            }
+            environment.insert(key.clone(), value.clone());
+        }
+    }
+    Ok(())
 }
 
 fn job_launch_environment(inherited_env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
@@ -2329,6 +2524,22 @@ fn load_active_authorizations(
         auths.push(auth);
     }
     Ok(auths)
+}
+
+/// `{provider}` 無法展開時的 config_invalid。argv 沒有這個 placeholder，或已能展開，則為 None。
+fn unresolved_provider_error(
+    table: Option<&crate::agents::HarnessCommandTable>,
+    job: &Job,
+    profiles: &[thala_domain::agent::ApiProfileRecord],
+) -> Option<io::Error> {
+    let table = table?;
+    expand_provider_placeholder(
+        &table.launch_argv,
+        table.harness,
+        &job.agent_model.model,
+        profiles,
+    )
+    .err()
 }
 
 /// 依 daemon `api_profiles` 計算所有 launched 未收取 job 的逐 provider 計數（補齊 store 無法判定的 pi profile）。
@@ -3019,6 +3230,834 @@ mod powershell_probe_tests {
         assert_eq!(first.kind(), io::ErrorKind::Unsupported);
         assert_eq!(second.kind(), io::ErrorKind::Unsupported);
         assert_eq!(second.to_string(), first.to_string());
+    }
+}
+
+#[cfg(test)]
+mod pi_provider_launch_tests {
+    use super::{
+        container_job_environment_for_table, expand_provider_placeholder, harness_launch_argv,
+    };
+    use crate::agents::HarnessCommandTable;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::io;
+    use std::path::Path;
+    use thala_domain::agent::{ApiEndpointKind, ApiProfileRecord, HarnessKind};
+    use thala_domain::authorization::AgentModel;
+    use thala_domain::budget::{BudgetUnitKind, Units};
+    use thala_domain::digest::Digest;
+    use thala_domain::ids::{ClaimId, JobId, StageId};
+    use thala_domain::job::{JobIsolation, JobRef, LaunchKind, LaunchRecord, Shell};
+    use thala_domain::persona::Persona;
+
+    fn api_profile(
+        name: &str,
+        endpoint: ApiEndpointKind,
+        key_file: &str,
+        models: &[&str],
+    ) -> ApiProfileRecord {
+        ApiProfileRecord {
+            profile: name.into(),
+            endpoint,
+            base_url: "https://api.example.invalid".into(),
+            models: models.iter().map(|model| (*model).to_owned()).collect(),
+            key_file: key_file.into(),
+            unit_kind: BudgetUnitKind::KiloTokens,
+            reserve_units_per_job: Units(10),
+            budget_version: 1,
+            provider_env: BTreeMap::new(),
+        }
+    }
+
+    /// anthropic＋google-vertex（規格 §9.4 第 2 點的預設兩列）。
+    fn pi_profiles() -> Vec<ApiProfileRecord> {
+        let mut vertex = api_profile(
+            "google-vertex",
+            ApiEndpointKind::GoogleVertex,
+            "pi/vertex-key",
+            &["gemini-4-argon"],
+        );
+        vertex
+            .provider_env
+            .insert("GOOGLE_CLOUD_PROJECT".into(), "test-project".into());
+        vertex
+            .provider_env
+            .insert("GOOGLE_CLOUD_LOCATION".into(), "us-central1".into());
+        vec![
+            api_profile(
+                "anthropic",
+                ApiEndpointKind::Anthropic,
+                "pi/key",
+                &["claude-haiku-5-5"],
+            ),
+            vertex,
+        ]
+    }
+
+    fn pi_table() -> HarnessCommandTable {
+        serde_json::from_str(include_str!("../harness/pi.json")).expect("shipped pi table")
+    }
+
+    fn pi_config(root: &Path) -> crate::config::DaemonConfig {
+        let path = |name: &str| root.join(name).to_string_lossy().into_owned();
+        serde_json::from_value(serde_json::json!({
+            "paths": {
+                "state_dir": path("state"),
+                "state_db": path("state/state.db"),
+                "runtime_root": path("runtime"),
+                "worktree_root": path("worktrees"),
+                "isolation_root": path("isolation"),
+                "job_home_root": path("homes"),
+                "skill_mount_root": path("mounts"),
+                "skills_root": path("skills"),
+                "skill_cache_root": path("cache"),
+                "credential_source_home": path("credentials"),
+                "monitor_endpoint": path("state/monitor.sock"),
+                "release_root": path("releases"),
+                "job_tmp_root": path("tmp")
+            },
+            "repo_dir": path("repo"),
+            "harness_tables": [],
+            "persona_uids": {},
+            "core_uid": null,
+            "same_uid_execution_enabled": false,
+            "discovery_concurrency": 1,
+            "launch_quota_max_age_secs": 3600,
+            "job_timeout_secs": {},
+            "gate_timeout_secs": 1,
+            "straggler_grace_secs": 1,
+            "kill_grace_secs": 1,
+            "retention_secs": 1,
+            "tick_interval_ms": 10,
+            "worktree_capacity": 1,
+            "job_git_identity": ["Test", "test@example.invalid"],
+            "powershell_bin": "pwsh",
+            "inherited_env": {},
+            "toolchain_executables": {},
+            "api_profiles": []
+        }))
+        .expect("deserialize minimal daemon config")
+    }
+
+    fn pi_job() -> JobRef {
+        JobRef {
+            job: JobId::from("job-pi"),
+            attempt: 1,
+        }
+    }
+
+    fn pi_launch(model: &str, argv: Vec<String>, root: &Path) -> LaunchRecord {
+        let digest = Digest::of(&"pi-provider");
+        LaunchRecord {
+            format_version: 1,
+            job: JobRef {
+                job: JobId::from("job-pi"),
+                attempt: 1,
+            },
+            claim: ClaimId::from("claim-pi"),
+            stage: StageId::from("stage-pi"),
+            persona: Persona::Builder,
+            kind: LaunchKind::Harness,
+            agent_model: AgentModel {
+                harness: "pi".into(),
+                model: model.into(),
+            },
+            shell: Shell::Bash,
+            shell_program: "/bin/sh".into(),
+            stage_contract_digest: digest,
+            input_manifest_digest: digest,
+            skill_list_digest: digest,
+            materialized_skills: Vec::new(),
+            skill_mount: root.join("mounts").display().to_string(),
+            runtime_instance_id: "runtime".into(),
+            nonce: "nonce".into(),
+            isolation: JobIsolation::UidSeparated,
+            worktree_path: None,
+            job_home: root.join("home").display().to_string(),
+            argv,
+            env: BTreeMap::new(),
+            uid_gid: Some((24000, 24000)),
+            timeout_secs: 30,
+            launch_commit: None,
+            worktrees_before: BTreeSet::new(),
+            seed_digests: BTreeMap::new(),
+            checkout_baseline_digest: None,
+            build_input: None,
+        }
+    }
+
+    fn has_pair(argv: &[String], flag: &str, value: &str) -> bool {
+        argv.windows(2)
+            .any(|pair| pair[0] == flag && pair[1] == value)
+    }
+
+    #[test]
+    fn s17_1_pi_google_profile_selects_provider_flag_from_spike() {
+        let table = pi_table();
+        let profiles = pi_profiles();
+        let root = tempfile::tempdir().expect("tempdir");
+        let executable = root.path().join("bin").join("pi").display().to_string();
+        let launch_argv_for = |model: &str| -> Vec<String> {
+            let argv =
+                expand_provider_placeholder(&table.launch_argv, table.harness, model, &profiles)
+                    .expect("provider resolves");
+            let launch = pi_launch(model, argv, root.path());
+            harness_launch_argv(&launch, &table, &executable, "/prompt.md", false)
+                .expect("pi launch argv")
+        };
+
+        let vertex = launch_argv_for("gemini-4-argon");
+        assert!(
+            has_pair(&vertex, "--provider", "google-vertex"),
+            "{vertex:?}"
+        );
+        assert!(has_pair(&vertex, "--model", "gemini-4-argon"), "{vertex:?}");
+        assert!(!has_pair(&vertex, "--provider", "anthropic"), "{vertex:?}");
+
+        let anthropic = launch_argv_for("claude-haiku-5-5");
+        assert!(
+            has_pair(&anthropic, "--provider", "anthropic"),
+            "{anthropic:?}"
+        );
+        assert!(
+            !anthropic.iter().any(|part| part.contains("{provider}")),
+            "{anthropic:?}"
+        );
+
+        // provider_env 只把非 secret 的 project／location 放進 launch.env；key 只走 key_file，
+        // 其路徑與內容都不進 argv 或 env。
+        let profiles = pi_profiles();
+        let config = pi_config(root.path());
+        let home = root.path().join("home").display().to_string();
+        let key_path = Path::new(&config.paths.credential_source_home).join(&profiles[1].key_file);
+        std::fs::create_dir_all(key_path.parent().expect("key parent")).expect("credential dir");
+        let key_contents = "test-only-vertex-secret-content";
+        std::fs::write(&key_path, key_contents).expect("synthetic credential");
+        let env = container_job_environment_for_table(
+            &config,
+            &pi_job(),
+            &home,
+            24000,
+            Some(&table),
+            Some(&profiles[1]),
+        )
+        .expect("vertex provider env");
+        assert_eq!(
+            env.get("GOOGLE_CLOUD_PROJECT").map(String::as_str),
+            Some("test-project")
+        );
+        assert_eq!(
+            env.get("GOOGLE_CLOUD_LOCATION").map(String::as_str),
+            Some("us-central1")
+        );
+        assert!(
+            env.values().all(|value| !value.contains("pi/vertex-key")),
+            "{env:?}"
+        );
+        assert!(
+            vertex.iter().all(|part| !part.contains("pi/vertex-key")),
+            "{vertex:?}"
+        );
+        let mut launch = pi_launch("gemini-4-argon", vertex, root.path());
+        launch.env = env;
+        let launch_json = serde_json::to_string(&launch).expect("launch JSON");
+        assert!(!launch_json.contains(key_contents));
+        assert!(!launch_json.contains("pi/vertex-key"));
+        let anthropic_env = container_job_environment_for_table(
+            &config,
+            &pi_job(),
+            &home,
+            24000,
+            Some(&table),
+            Some(&profiles[0]),
+        )
+        .expect("anthropic env");
+        assert!(!anthropic_env.contains_key("GOOGLE_CLOUD_PROJECT"));
+    }
+
+    #[test]
+    fn s17_1_pi_profile_env_refuses_keys_outside_allowlist() {
+        let table = pi_table();
+        let root = tempfile::tempdir().expect("tempdir");
+        let config = pi_config(root.path());
+        let home = root.path().join("home").display().to_string();
+        for key in [
+            "THALA_PI_KEY",
+            "thala_pi_key",
+            "HOME",
+            "GOOGLE_CLOUD_API_KEY",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+        ] {
+            let mut profile = pi_profiles().remove(1);
+            profile.provider_env = BTreeMap::from([(key.to_owned(), "x".to_owned())]);
+            let error = container_job_environment_for_table(
+                &config,
+                &pi_job(),
+                &home,
+                24000,
+                Some(&table),
+                Some(&profile),
+            )
+            .expect_err(key);
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{key}");
+        }
+    }
+
+    #[test]
+    fn s17_1_pi_profile_env_is_only_applied_to_pi() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let config = pi_config(root.path());
+        let home = root.path().join("home").display().to_string();
+        let profile = pi_profiles().remove(1);
+        let mut table = pi_table();
+        for harness in [
+            HarnessKind::Codex,
+            HarnessKind::Claude,
+            HarnessKind::Agy,
+            HarnessKind::Copilot,
+        ] {
+            table.harness = harness;
+            let env = container_job_environment_for_table(
+                &config,
+                &pi_job(),
+                &home,
+                24000,
+                Some(&table),
+                Some(&profile),
+            )
+            .expect("other harness environment");
+            assert!(!env.contains_key("GOOGLE_CLOUD_PROJECT"), "{harness:?}");
+            assert!(!env.contains_key("GOOGLE_CLOUD_LOCATION"), "{harness:?}");
+        }
+        let env = container_job_environment_for_table(
+            &config,
+            &pi_job(),
+            &home,
+            24000,
+            None,
+            Some(&profile),
+        )
+        .expect("gate environment");
+        assert!(!env.contains_key("GOOGLE_CLOUD_PROJECT"));
+        assert!(!env.contains_key("GOOGLE_CLOUD_LOCATION"));
+    }
+
+    #[test]
+    fn s17_1_pi_unresolved_provider_refuses_launch() {
+        let table = pi_table();
+        let profiles = pi_profiles();
+
+        // 不在任何 profile 的 model：拒絕，不 fallback 到 anthropic。
+        let error = expand_provider_placeholder(
+            &table.launch_argv,
+            HarnessKind::Pi,
+            "unknown-model",
+            &profiles,
+        )
+        .expect_err("model without a profile must refuse");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+
+        // model 只在 LiteLlm profile：pi 不支援該 endpoint，拒絕。
+        let mut litellm = pi_profiles();
+        litellm[1].endpoint = ApiEndpointKind::LiteLlm;
+        let error = expand_provider_placeholder(
+            &table.launch_argv,
+            HarnessKind::Pi,
+            "gemini-4-argon",
+            &litellm,
+        )
+        .expect_err("unsupported pi endpoint must refuse");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+
+        // `{provider}` 不得出現在非 pi harness 的 argv。
+        let error = expand_provider_placeholder(
+            &table.launch_argv,
+            HarnessKind::Codex,
+            "claude-haiku-5-5",
+            &profiles,
+        )
+        .expect_err("provider placeholder is pi-only");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+
+        // 反例（不應拒絕）：沒有 `{provider}` 的 argv 原樣通過，不需要 profile。
+        let plain = vec!["--model".to_owned(), "{model}".to_owned()];
+        assert_eq!(
+            expand_provider_placeholder(&plain, HarnessKind::Codex, "x", &[]).expect("plain argv"),
+            plain
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn s17_1_pi_unresolved_provider_refuses_before_spawn() {
+        use crate::platform::{LaunchError, ProcessTreePort};
+        use std::cell::Cell;
+        use std::process::Child;
+        use std::time::Duration;
+        use thala_domain::budget::{LedgerEntry, LedgerKind};
+        use thala_domain::ids::{BudgetId, LedgerEntryId, ReservationId, Seq};
+        use thala_domain::job::{InputManifest, Job, JobState, ProcessFacts, RuntimeRecord};
+        use thala_testkit::builders::ClaimFactsBuilder;
+
+        struct NoSpawn(Cell<usize>);
+        impl ProcessTreePort for NoSpawn {
+            fn spawn_wrapper(
+                &self,
+                _: &str,
+                _: &str,
+                _: &LaunchRecord,
+            ) -> Result<Child, LaunchError> {
+                self.0.set(self.0.get() + 1);
+                Err(LaunchError::Spawn("unexpected spawn".into()))
+            }
+            fn probe(&self, _: &RuntimeRecord) -> ProcessFacts {
+                panic!("no process to probe")
+            }
+            fn nonce_process_exists(&self, _: &str, _: &LaunchRecord) -> Option<bool> {
+                panic!("no process to find")
+            }
+            fn kill_tree(&self, _: &RuntimeRecord, _: u64) -> Result<(), LaunchError> {
+                panic!("no process to kill")
+            }
+            fn kill_by_nonce(&self, _: &LaunchRecord, _: u64) -> Result<(), LaunchError> {
+                panic!("no process to kill")
+            }
+        }
+
+        for unsupported_endpoint in [false, true] {
+            let root = tempfile::tempdir().expect("tempdir");
+            let mut config = pi_config(root.path());
+            config
+                .inherited_env
+                .insert("PATH".into(), "/usr/bin:/bin".into());
+            config.harness_executables.insert(
+                HarnessKind::Pi,
+                root.path().join("pi").display().to_string(),
+            );
+            config.api_profiles = pi_profiles();
+            let model = if unsupported_endpoint {
+                config.api_profiles[1].endpoint = ApiEndpointKind::LiteLlm;
+                "gemini-4-argon"
+            } else {
+                "unknown-model"
+            };
+            let mut table = pi_table();
+            table.dispatch_enabled = true;
+            let connection = thala_store::connection::open_in_memory().expect("store");
+            let mut facts = ClaimFactsBuilder::new("claim-pi-refusal").build();
+            // A planner needs no worktree or UID change; all paths remain inside the tempdir.
+            let plan = facts.plan.as_mut().expect("plan");
+            let skill_list_digest = plan.skill_list_digest;
+            let stage = &mut plan.stages[0];
+            stage.persona = Persona::Planner;
+            let job = Job {
+                r#ref: pi_job(),
+                claim: facts.claim.id.clone(),
+                stage: stage.id.clone(),
+                persona: Persona::Planner,
+                agent_model: AgentModel {
+                    harness: "pi".into(),
+                    model: model.into(),
+                },
+                shell: Shell::Bash,
+                stage_contract_digest: stage.contract_digest(),
+                input: InputManifest {
+                    skill_list_digest,
+                    required_skill_digests: BTreeSet::new(),
+                    seed_inputs: BTreeMap::new(),
+                    candidate_input: None,
+                    ship_candidate_input: None,
+                    memory_bundle: None,
+                    expected_build: None,
+                },
+                reservation: ReservationId::from("reservation-pi"),
+                generation: 1,
+                state: JobState::Ready,
+                last_runtime_envelope: None,
+                current: true,
+            };
+            facts.authorization.same_uid_opt_in = true;
+            facts
+                .authorization
+                .allowed_agent_models
+                .push(job.agent_model.clone());
+            facts.jobs.push(job.clone());
+            thala_testkit::builders::write_claim_facts_fixture(&connection, &facts)
+                .expect("claim facts fixture");
+            facts.ledger.push(LedgerEntry {
+                id: LedgerEntryId::from("reserve-pi"),
+                budget: BudgetId::from("budget-pi"),
+                reservation: job.reservation.clone(),
+                kind: LedgerKind::Reserve,
+                amount: Units(1),
+                job: None,
+                settlement_key: None,
+                seq: Seq(1),
+            });
+            let process_tree = NoSpawn(Cell::new(0));
+            let mut wrappers = Vec::new();
+            let mut doctor = Vec::new();
+            super::launch_one_inner(
+                &config,
+                &connection,
+                "runtime-pi",
+                JobIsolation::SameUidOptIn,
+                &job,
+                &facts,
+                Some(&table),
+                &mut doctor,
+                &mut wrappers,
+                &process_tree,
+                Duration::from_millis(1),
+            )
+            .expect("unresolved provider is refused, not an io error");
+            assert_eq!(process_tree.0.get(), 0);
+            assert!(wrappers.is_empty());
+            assert!(
+                doctor.iter().any(|entry| {
+                    entry.kind == thala_domain::projection::DoctorKind::AgentUnavailable
+                        && entry.job.as_ref() == Some(&job.r#ref)
+                        && entry.detail.contains("config_invalid")
+                        && entry.detail.contains("{provider}")
+                }),
+                "{doctor:?}"
+            );
+            assert!(
+                thala_store::facts::load_launch_refusals(&connection, &job.claim)
+                    .expect("refusals")
+                    .iter()
+                    .any(|(refused, _)| refused == &job.r#ref)
+            );
+            assert!(!super::runtime_directory(&config, &job)
+                .join("launch.json")
+                .exists());
+        }
+    }
+
+    /// §9.7：既有 Ready job 在啟動授權前重查 provider deadline。另一 job 寫入的
+    /// Retry-After 或 Cooling 未到期時維持 Ready、零 spawn；到期後才嘗試啟動。
+    /// 重開同一檔案庫仍遵守已持久化的期限。
+    #[cfg(unix)]
+    #[test]
+    fn m5_thr1_existing_ready_job_does_not_spawn_before_provider_deadline() {
+        use crate::platform::{LaunchError, ProcessTreePort};
+        use std::cell::Cell;
+        use std::process::Child;
+        use std::time::Duration;
+        use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, LedgerEntry, LedgerKind};
+        use thala_domain::ids::{BudgetId, LedgerEntryId, ReservationId, Seq};
+        use thala_domain::job::{InputManifest, Job, JobState, ProcessFacts, RuntimeRecord};
+        use thala_domain::trial::{ProviderKind, ProviderThrottleRecord};
+        use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
+
+        struct NoSpawn(Cell<usize>);
+        impl ProcessTreePort for NoSpawn {
+            fn spawn_wrapper(
+                &self,
+                _: &str,
+                _: &str,
+                _: &LaunchRecord,
+            ) -> Result<Child, LaunchError> {
+                self.0.set(self.0.get() + 1);
+                Err(LaunchError::Spawn("unexpected spawn".into()))
+            }
+            fn probe(&self, _: &RuntimeRecord) -> ProcessFacts {
+                panic!("no process to probe")
+            }
+            fn nonce_process_exists(&self, _: &str, _: &LaunchRecord) -> Option<bool> {
+                panic!("no process to find")
+            }
+            fn kill_tree(&self, _: &RuntimeRecord, _: u64) -> Result<(), LaunchError> {
+                panic!("no process to kill")
+            }
+            fn kill_by_nonce(&self, _: &LaunchRecord, _: u64) -> Result<(), LaunchError> {
+                panic!("no process to kill")
+            }
+        }
+
+        struct ReadyVertex {
+            config: crate::config::DaemonConfig,
+            job: Job,
+            facts: thala_domain::facts::ClaimFacts,
+            table: HarnessCommandTable,
+        }
+
+        fn prepare(root: &Path) -> (ReadyVertex, thala_store::connection::StoreConnectionReceipt) {
+            let mut config = pi_config(root);
+            config
+                .inherited_env
+                .insert("PATH".into(), "/usr/bin:/bin".into());
+            config
+                .harness_executables
+                .insert(HarnessKind::Pi, root.join("pi").display().to_string());
+            config.api_profiles = pi_profiles();
+            let mut table = pi_table();
+            table.dispatch_enabled = true;
+            let connection =
+                thala_store::connection::open_path(&root.join("state.db")).expect("store");
+            let mut facts = ClaimFactsBuilder::new("claim-vertex-ready").build();
+            let plan = facts.plan.as_mut().expect("plan");
+            let skill_list_digest = plan.skill_list_digest;
+            let stage = &mut plan.stages[0];
+            stage.persona = Persona::Planner;
+            let job = Job {
+                r#ref: pi_job(),
+                claim: facts.claim.id.clone(),
+                stage: stage.id.clone(),
+                persona: Persona::Planner,
+                agent_model: AgentModel {
+                    harness: "pi".into(),
+                    model: "gemini-4-argon".into(),
+                },
+                shell: Shell::Bash,
+                stage_contract_digest: stage.contract_digest(),
+                input: InputManifest {
+                    skill_list_digest,
+                    required_skill_digests: BTreeSet::new(),
+                    seed_inputs: BTreeMap::new(),
+                    candidate_input: None,
+                    ship_candidate_input: None,
+                    memory_bundle: None,
+                    expected_build: None,
+                },
+                reservation: ReservationId::from("reservation-vertex"),
+                generation: 1,
+                state: JobState::Ready,
+                last_runtime_envelope: None,
+                current: true,
+            };
+            facts.authorization.same_uid_opt_in = true;
+            facts.authorization.max_concurrent_jobs_global = 8;
+            facts.authorization.max_concurrent_jobs_per_subscription = 8;
+            facts
+                .authorization
+                .allowed_agent_models
+                .push(job.agent_model.clone());
+            facts.budgets.push(
+                Budget::new(
+                    BudgetId::from("budget-vertex"),
+                    BudgetScope::Claim,
+                    BudgetOwner::Claim(facts.claim.id.clone()),
+                    Units(100),
+                )
+                .expect("budget"),
+            );
+            facts.ledger.push(LedgerEntry {
+                id: LedgerEntryId::from("reserve-vertex"),
+                budget: BudgetId::from("budget-vertex"),
+                reservation: job.reservation.clone(),
+                kind: LedgerKind::Reserve,
+                amount: Units(1),
+                job: None,
+                settlement_key: None,
+                seq: Seq(1),
+            });
+            facts.jobs.push(job);
+            let facts = write_claim_facts_fixture(&connection, &facts)
+                .unwrap_or_else(|error| panic!("persist ready vertex job: {error}"));
+            let job = facts
+                .jobs
+                .iter()
+                .find(|candidate| candidate.r#ref == pi_job())
+                .unwrap_or_else(|| panic!("persisted job missing: {:?}", facts.jobs))
+                .clone();
+            (
+                ReadyVertex {
+                    config,
+                    job,
+                    facts,
+                    table,
+                },
+                connection,
+            )
+        }
+
+        fn record_throttle(
+            connection: &rusqlite::Connection,
+            provider: ProviderKind,
+            observed_unix: u64,
+            retry_after_secs: Option<u32>,
+            count: u32,
+        ) {
+            for _ in 0..count {
+                thala_store::write::record_provider_throttle(
+                    connection,
+                    &ProviderThrottleRecord {
+                        id: String::new(),
+                        provider,
+                        observed_unix,
+                        retry_after_secs,
+                        job: Some(JobRef {
+                            job: JobId::from("job-other"),
+                            attempt: 1,
+                        }),
+                    },
+                )
+                .unwrap_or_else(|error| panic!("record throttle: {error}"));
+            }
+        }
+
+        fn launch(
+            ready: &ReadyVertex,
+            connection: &rusqlite::Connection,
+        ) -> (io::Result<()>, usize) {
+            let process_tree = NoSpawn(Cell::new(0));
+            let mut wrappers = Vec::new();
+            let mut doctor = Vec::new();
+            let result = super::launch_one_inner(
+                &ready.config,
+                connection,
+                "runtime-pi",
+                JobIsolation::SameUidOptIn,
+                &ready.job,
+                &ready.facts,
+                Some(&ready.table),
+                &mut doctor,
+                &mut wrappers,
+                &process_tree,
+                Duration::from_millis(1),
+            );
+            (result, process_tree.0.get())
+        }
+
+        fn assert_still_ready(connection: &rusqlite::Connection, job: &JobRef, label: &str) {
+            let (state, pending): (String, Option<i64>) = connection
+                .query_row(
+                    "SELECT state, launch_pending_seq FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+                    rusqlite::params![job.job.as_ref(), job.attempt],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap_or_else(|error| panic!("{label}: {error}"));
+            assert_eq!(state, "ready", "{label}");
+            assert!(
+                pending.is_none(),
+                "{label}: launch_pending_seq = {pending:?}"
+            );
+            let refusals: i64 = connection
+                .query_row(
+                    "SELECT COUNT(*) FROM launch_refusals WHERE job_id = ?1 AND attempt = ?2",
+                    rusqlite::params![job.job.as_ref(), job.attempt],
+                    |row| row.get(0),
+                )
+                .unwrap_or_else(|error| panic!("{label}: {error}"));
+            assert_eq!(refusals, 0, "{label}");
+        }
+
+        fn assert_spawn_attempted(label: &str, result: io::Result<()>, spawns: usize) {
+            let error = result.unwrap_err();
+            assert_eq!(spawns, 1, "{label}: {error}");
+            assert!(
+                error.to_string().contains("unexpected spawn"),
+                "{label}: {error}"
+            );
+        }
+
+        fn run_case(
+            label: &str,
+            record: impl FnOnce(&rusqlite::Connection, u64),
+            blocked: bool,
+            reopen: bool,
+        ) {
+            let root = tempfile::tempdir().expect("tempdir");
+            let (ready, mut connection) = prepare(root.path());
+            let now = super::unix_now();
+            record(&connection, now);
+            let (result, spawns) = launch(&ready, &connection);
+            if blocked {
+                result.unwrap_or_else(|error| panic!("{label}: {error}"));
+                assert_eq!(spawns, 0, "{label}");
+                assert_still_ready(&connection, &ready.job.r#ref, label);
+                assert!(wrappers_absent(&ready));
+                for _ in 0..5 {
+                    let (result, spawns) = launch(&ready, &connection);
+                    result.unwrap_or_else(|error| panic!("{label} repeat: {error}"));
+                    assert_eq!(spawns, 0, "{label} repeat");
+                }
+                let isolated = std::fs::read_dir(&ready.config.paths.isolation_root)
+                    .map(|entries| entries.count())
+                    .unwrap_or(0);
+                assert_eq!(isolated, 0, "{label}: isolation_root 不得增長");
+                if reopen {
+                    drop(connection);
+                    connection = thala_store::connection::open_path(&root.path().join("state.db"))
+                        .unwrap_or_else(|error| panic!("{label} reopen: {error}"));
+                    let (result, spawns) = launch(&ready, &connection);
+                    result.unwrap_or_else(|error| panic!("{label} restart: {error}"));
+                    assert_eq!(spawns, 0, "{label} restart");
+                    assert_still_ready(&connection, &ready.job.r#ref, label);
+                }
+            } else {
+                assert_spawn_attempted(label, result, spawns);
+            }
+        }
+
+        fn wrappers_absent(ready: &ReadyVertex) -> bool {
+            !super::runtime_directory(&ready.config, &ready.job)
+                .join("launch.json")
+                .exists()
+        }
+
+        run_case("no throttle", |_, _| {}, false, false);
+        run_case(
+            "retry-after expired",
+            |connection, now| {
+                record_throttle(
+                    connection,
+                    ProviderKind::GoogleVertex,
+                    now.saturating_sub(30),
+                    Some(1),
+                    1,
+                );
+            },
+            false,
+            false,
+        );
+        run_case(
+            "single 429 does not cool",
+            |connection, now| {
+                record_throttle(connection, ProviderKind::GoogleVertex, now, None, 1);
+            },
+            false,
+            false,
+        );
+        run_case(
+            "other provider",
+            |connection, now| {
+                record_throttle(connection, ProviderKind::Anthropic, now, Some(3_600), 1);
+            },
+            false,
+            false,
+        );
+        run_case(
+            "cooling expired",
+            |connection, now| {
+                record_throttle(
+                    connection,
+                    ProviderKind::GoogleVertex,
+                    now.saturating_sub(400),
+                    None,
+                    6,
+                );
+            },
+            false,
+            false,
+        );
+        run_case(
+            "retry-after",
+            |connection, now| {
+                record_throttle(connection, ProviderKind::GoogleVertex, now, Some(3_600), 1);
+            },
+            true,
+            true,
+        );
+        run_case(
+            "cooling",
+            |connection, now| {
+                record_throttle(connection, ProviderKind::GoogleVertex, now, None, 6);
+            },
+            true,
+            true,
+        );
     }
 }
 

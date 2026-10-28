@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::agents::HarnessCommandTable;
 use serde::{Deserialize, Serialize};
-use thala_domain::agent::{ApiProfileRecord, HarnessKind};
+use thala_domain::agent::{api_profiles_config_error, ApiProfileRecord, HarnessKind};
 use thala_domain::budget::Units;
 use thala_domain::job::{LaunchRecord, UidPoolKind};
 use thala_domain::persona::Persona;
@@ -347,6 +347,9 @@ impl DaemonConfig {
         }
         #[cfg(windows)]
         self.validate_windows_toolchain_paths(&[])?;
+        if let Some(reason) = api_profiles_config_error(&self.api_profiles) {
+            return Err(invalid_config(reason));
+        }
         Ok(())
     }
 
@@ -834,6 +837,120 @@ mod tests {
         let config = load_config(&path).expect("壞值不得讓 daemon 啟動失敗");
         assert_eq!(config.concurrency_limits, Some(fail_closed()));
         assert!(config.concurrency_limits_doctor_entry().is_some());
+    }
+
+    fn valid_config() -> DaemonConfig {
+        let temp = if cfg!(windows) {
+            r"C:\Windows\Temp"
+        } else {
+            "/tmp"
+        };
+        serde_json::from_value(serde_json::json!({
+            "paths": {
+                "state_dir": temp,
+                "state_db": temp,
+                "runtime_root": temp,
+                "worktree_root": temp,
+                "isolation_root": temp,
+                "job_home_root": temp,
+                "skill_mount_root": temp,
+                "skills_root": temp,
+                "skill_cache_root": temp,
+                "credential_source_home": temp,
+                "monitor_endpoint": temp
+            },
+            "repo_dir": temp,
+            "harness_tables": [],
+            "persona_uids": {},
+            "core_uid": null,
+            "same_uid_execution_enabled": false,
+            "discovery_concurrency": 1,
+            "launch_quota_max_age_secs": 0,
+            "job_timeout_secs": {},
+            "gate_timeout_secs": 0,
+            "straggler_grace_secs": 0,
+            "kill_grace_secs": 0,
+            "retention_secs": 0,
+            "tick_interval_ms": 1,
+            "worktree_capacity": 1,
+            "job_git_identity": ["Test", "test@example.invalid"],
+            "powershell_bin": "pwsh",
+            "inherited_env": {},
+            "toolchain_executables": {}
+        }))
+        .expect("valid daemon configuration fixture")
+    }
+
+    fn api_profile(
+        name: &str,
+        endpoint: thala_domain::agent::ApiEndpointKind,
+        models: &[&str],
+    ) -> ApiProfileRecord {
+        ApiProfileRecord {
+            profile: name.into(),
+            endpoint,
+            base_url: "https://example.invalid".into(),
+            models: models.iter().map(|model| (*model).to_owned()).collect(),
+            key_file: format!("pi/{name}"),
+            unit_kind: thala_domain::budget::BudgetUnitKind::KiloTokens,
+            reserve_units_per_job: Units(10),
+            budget_version: 1,
+            provider_env: BTreeMap::new(),
+        }
+    }
+
+    fn valid_api_profiles() -> Vec<ApiProfileRecord> {
+        let mut vertex = api_profile(
+            "google-vertex",
+            thala_domain::agent::ApiEndpointKind::GoogleVertex,
+            &["gemini-4-argon"],
+        );
+        vertex
+            .provider_env
+            .insert("GOOGLE_CLOUD_PROJECT".into(), "test-project".into());
+        vertex
+            .provider_env
+            .insert("GOOGLE_CLOUD_LOCATION".into(), "us-central1".into());
+        vec![
+            api_profile(
+                "anthropic",
+                thala_domain::agent::ApiEndpointKind::Anthropic,
+                &["claude-haiku-5-5"],
+            ),
+            vertex,
+        ]
+    }
+
+    #[test]
+    fn s17_1_duplicate_model_or_unknown_provider_env_refused() {
+        let mut duplicate_model = valid_config();
+        let mut profiles = valid_api_profiles();
+        profiles[1].models = profiles[0].models.clone();
+        duplicate_model.api_profiles = profiles;
+        let error = duplicate_model
+            .validate()
+            .expect_err("同一 model 不可屬於兩個 profile");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error
+            .to_string()
+            .contains("API model is assigned to multiple profiles"));
+
+        let mut unknown_provider_env = valid_config();
+        let mut profiles = valid_api_profiles();
+        profiles[1]
+            .provider_env
+            .insert("UNKNOWN_PROVIDER_SETTING".into(), "value".into());
+        unknown_provider_env.api_profiles = profiles;
+        assert_eq!(
+            unknown_provider_env.validate().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        let mut valid_profiles_config = valid_config();
+        valid_profiles_config.api_profiles = valid_api_profiles();
+        assert!(valid_profiles_config.validate().is_ok());
+
+        assert!(valid_config().validate().is_ok());
     }
 
     #[test]

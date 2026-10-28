@@ -430,6 +430,50 @@ fn m5_tier_set_rejected_same_revision_reuses_previously_accepted_not_latest() {
     assert_ne!(active, r2);
 }
 
+/// finding #7：新 revision 的 entries 与既有某列相同（revision 不同）時，`body_digest` UNIQUE
+/// 会撞約束；daemon 端直接既有列、不寫入、回 `TierSetRejected`（不讓 Core 進重啟循環）。
+#[test]
+fn m5_tier_set_new_revision_same_body_as_other_revision_is_reused_not_written() {
+    use thala_domain::projection::DoctorKind;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = thala_store::connection::open_path(&dir.path().join("state.db")).unwrap();
+    let mut config = config_in(dir.path());
+
+    // 先用 r1 載入。
+    config.capability_tiers = Some(table("r1", CapabilityTierKind::Tier1));
+    record_configured_tier_set(&store, &config, 1).unwrap();
+    assert_eq!(count(&store), 1);
+
+    // 構造一個 revision＝r2、但 entries 與 r1 完全相同的表（僅顶层 revision 不同）。
+    let mut r2 = table("r1", CapabilityTierKind::Tier1);
+    let r1 = table("r1", CapabilityTierKind::Tier1);
+    r2.revision = "r2".into();
+    assert_ne!(r1.revision, r2.revision);
+    assert_eq!(r1.entries, r2.entries);
+
+    config.capability_tiers = Some(r2.clone());
+    let entry = record_configured_tier_set(&store, &config, 2)
+        .unwrap()
+        .expect("新 revision 内容既有列相同須回 TierSetRejected");
+    assert_eq!(entry.kind, DoctorKind::TierSetRejected);
+    assert!(entry.claim.is_none() && entry.job.is_none());
+
+    // 表內仍 1 列（未寫入 r2）。
+    assert_eq!(count(&store), 1);
+
+    // 生效表為 r1 列（r2 的 digest 相同但 revision 不同）。
+    let active = active_tier_set(&store, &config)
+        .unwrap()
+        .expect("有已載入列時不為 None");
+    assert_eq!(active, r1);
+    assert_ne!(active, r2);
+
+    // 唯讀判定也對這情況出同一條 doctor。
+    let doctor = tier_set_doctor_entry(&store, &config).unwrap();
+    assert_eq!(doctor.map(|e| e.kind), Some(DoctorKind::TierSetRejected));
+}
+
 /// Adopt an installed fixture plan so the real Core will dispatch the Ready builder job.
 #[cfg(target_os = "linux")]
 fn adopt_fixture_plan(

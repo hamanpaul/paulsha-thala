@@ -4,6 +4,10 @@
 #[allow(dead_code)]
 mod inputs;
 
+// WP6-4 verifies the harness event evidence before report assembly consumes it.
+#[allow(dead_code)]
+mod usage;
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 

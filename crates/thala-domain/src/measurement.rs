@@ -527,6 +527,9 @@ pub enum ArmKind {
 #[serde(deny_unknown_fields)]
 pub struct ControlSampleRecord {
     pub pair: CohortItemKey,
+    /// m5-owner-42/43: pair identifies the Thala issue; this identifies the adjacent control issue.
+    #[serde(default)]
+    pub control_issue: Option<u64>,
     pub arm: ArmKind,
     pub agent_model: AgentModel,
     pub reviewer: AgentModel,

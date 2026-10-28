@@ -3,10 +3,18 @@
 use std::collections::BTreeSet;
 use std::fmt::{Display, Formatter};
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 
+use thala_domain::agent::{api_profile_for_model, ApiProfileRecord};
+use thala_domain::budget::{UsageRecord, UsageSourceKind};
 use thala_domain::digest::Digest;
-use thala_domain::measurement::{MeasurementFreezeRecord, PriceTableRecord};
+use thala_domain::ids::JobId;
+use thala_domain::job::JobRef;
+use thala_domain::measurement::{
+    normalized_cost, ArmKind, ControlSampleRecord, MeasurementFreezeRecord, NormalizedCostRecord,
+    PriceTableRecord, RegisteredIssueRecord,
+};
 
 /// A sanitized error for reading report inputs; it never includes a path or file contents.
 #[derive(Debug, PartialEq, Eq)]
@@ -20,9 +28,9 @@ pub(crate) enum ReportInputError {
 impl Display for ReportInputError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Read => formatter.write_str("價格表讀取失敗"),
-            Self::Parse => formatter.write_str("價格表解析失敗"),
-            Self::InvalidShape => formatter.write_str("價格表形狀無效"),
+            Self::Read => formatter.write_str("報表輸入讀取失敗"),
+            Self::Parse => formatter.write_str("報表輸入解析失敗"),
+            Self::InvalidShape => formatter.write_str("報表輸入形狀無效"),
             Self::Refused(reason) => write!(formatter, "REFUSED: {reason}"),
         }
     }
@@ -44,6 +52,141 @@ pub(crate) fn load_price_table(
     }
 
     Ok(table)
+}
+
+/// Read only immediate JSON files; raw event verification belongs to the later report input step.
+/// The frozen issues.json lives beside the control-group directory (§7.2).
+pub(crate) fn load_control_samples(
+    dir: &Path,
+    freeze: &MeasurementFreezeRecord,
+    table: &PriceTableRecord,
+    profiles: &[ApiProfileRecord],
+) -> Result<Vec<(ControlSampleRecord, NormalizedCostRecord)>, ReportInputError> {
+    if freeze.control_group_schema_revision != "m5-control-1" {
+        return Err(ReportInputError::Refused("control_group_schema_revision"));
+    }
+    validate_price_table(table)?;
+    if Digest::of(table) != freeze.price_table_digest {
+        return Err(ReportInputError::Refused("price_table_digest"));
+    }
+    if !fs::symlink_metadata(dir)
+        .map_err(|_| ReportInputError::Read)?
+        .is_dir()
+    {
+        return Err(ReportInputError::InvalidShape);
+    }
+    let registry_path = dir
+        .parent()
+        .ok_or(ReportInputError::InvalidShape)?
+        .join("issues.json");
+    let issues: Vec<RegisteredIssueRecord> =
+        serde_json::from_slice(&read_control_input(&registry_path)?)
+            .map_err(|_| ReportInputError::Parse)?;
+    if Digest::of(&issues) != freeze.issue_registry_digest {
+        return Err(ReportInputError::Refused("issue_registry_digest"));
+    }
+    let cohort: BTreeSet<_> = issues.iter().map(|issue| &issue.issue).collect();
+
+    let mut paths = Vec::new();
+    for entry in fs::read_dir(dir).map_err(|_| ReportInputError::Read)? {
+        let entry = entry.map_err(|_| ReportInputError::Read)?;
+        let path = entry.path();
+        // DirEntry::file_type does not follow symlinks. Directories (including raw/) are skipped.
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "json")
+            && entry
+                .file_type()
+                .map_err(|_| ReportInputError::Read)?
+                .is_file()
+        {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+
+    let mut samples = Vec::new();
+    for path in paths {
+        let mut sample: ControlSampleRecord = serde_json::from_slice(&read_control_input(&path)?)
+            .map_err(|_| ReportInputError::Parse)?;
+        if sample.arm != ArmKind::DirectSubagent {
+            return Err(ReportInputError::Refused("control_arm"));
+        }
+        if !cohort.contains(&sample.pair) {
+            return Err(ReportInputError::Refused("control_pair"));
+        }
+        // This reference only joins the single usage row to its reserve; it is never stored as a job.
+        let job = JobRef {
+            job: JobId::from("m5-control"),
+            attempt: 1,
+        };
+        let usage = UsageRecord {
+            job: job.clone(),
+            agent_model: sample.agent_model.clone(),
+            source: sample.usage_source,
+            input_tokens: sample.input_tokens,
+            output_tokens: sample.output_tokens,
+            cache_read_tokens: sample.cache_read_tokens,
+            cache_write_tokens: sample.cache_write_tokens,
+            cost_micros: None,
+        };
+        let profile = (sample.usage_source == UsageSourceKind::Unobservable)
+            .then(|| api_profile_for_model(profiles, &sample.agent_model.model))
+            .flatten();
+        let upper: Vec<_> = profile
+            .map(|profile| (job, profile.reserve_units_per_job))
+            .into_iter()
+            .collect();
+        let cost = normalized_cost(&[usage], &upper, table);
+        if cost.estimated_jobs > 0 {
+            if let Some(profile) = profile {
+                // Keep estimation provenance in the existing report notes without extending a contract.
+                if !sample.notes.is_empty() {
+                    sample.notes.push('\n');
+                }
+                sample.notes.push_str(&format!(
+                    "reserve_units_per_job={}; profile={}",
+                    profile.reserve_units_per_job.0, profile.profile
+                ));
+            }
+        }
+        samples.push((sample, cost));
+    }
+    Ok(samples)
+}
+
+fn read_control_input(path: &Path) -> Result<Vec<u8>, ReportInputError> {
+    if !fs::symlink_metadata(path)
+        .map_err(|_| ReportInputError::Read)?
+        .is_file()
+    {
+        return Err(ReportInputError::InvalidShape);
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut file = options.open(path).map_err(|_| ReportInputError::Read)?;
+    if !file
+        .metadata()
+        .map_err(|_| ReportInputError::Read)?
+        .is_file()
+    {
+        return Err(ReportInputError::InvalidShape);
+    }
+    let mut contents = Vec::new();
+    file.read_to_end(&mut contents)
+        .map_err(|_| ReportInputError::Read)?;
+    Ok(contents)
 }
 
 fn validate_price_table(table: &PriceTableRecord) -> Result<(), ReportInputError> {
@@ -127,6 +270,8 @@ mod tests {
     };
     use thala_domain::trial::{EnvelopeLimitKind, HarnessEnvelopeRecord, TrialEnvelopeRecord};
 
+    #[cfg(unix)]
+    use super::load_control_samples;
     use super::{load_price_table, ReportInputError};
 
     const VALID_TABLE: &str = r#"{
@@ -360,5 +505,267 @@ mod tests {
             load_price_table(&table_a_path, &freeze).expect("load frozen table A"),
             table_a
         );
+    }
+
+    /// F-BM5: the external schema must describe every serialized control sample field.
+    #[cfg(unix)]
+    #[test]
+    fn x7_control_sample_schema_matches_record() {
+        let sample: thala_domain::measurement::ControlSampleRecord =
+            serde_json::from_value(control_sample_json()).expect("control sample contract");
+        let schema: serde_json::Value = serde_json::from_slice(
+            &fs::read(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../docs/m5-control-group.schema.json"),
+            )
+            .expect("control sample schema exists"),
+        )
+        .expect("valid JSON schema");
+        let serialized = serde_json::to_value(sample).unwrap();
+        assert_eq!(
+            schema["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .collect::<BTreeSet<_>>(),
+            serialized
+                .as_object()
+                .unwrap()
+                .keys()
+                .collect::<BTreeSet<_>>()
+        );
+        assert_eq!(
+            schema["$schema"],
+            "https://json-schema.org/draft/2020-12/schema"
+        );
+        assert!(schema["$id"].as_str().unwrap().contains("m5-control-1"));
+        assert_eq!(schema["additionalProperties"], false);
+    }
+
+    #[cfg(unix)]
+    fn control_sample_json() -> serde_json::Value {
+        serde_json::json!({
+            "pair": {"repo": "owner/repo", "issue": "9"},
+            "arm": "direct_subagent",
+            "agent_model": {"harness": "pi", "model": "gemini-4-argon"},
+            "reviewer": {"harness": "claude", "model": "sonnet"},
+            "usage_source": "harness_events",
+            "raw_usage_digest": "a".repeat(64),
+            "size_bucket": "small", "harness_version": "1.3.0",
+            "image_id": "rc", "base_commit": "a".repeat(40),
+            "started_unix": 100, "finished_unix": 200,
+            "input_tokens": 1000, "output_tokens": 2000,
+            "cache_read_tokens": 3000, "cache_write_tokens": 4000,
+            "requests": 1, "first_review_passed": true, "mergeable": true,
+            "integration_gate_passed": true, "scratch_merged": true,
+            "regression_found": false, "rework_rounds": 0,
+            "interventions": 0, "load_avg_start_milli": 500, "notes": "fixture"
+        })
+    }
+
+    #[cfg(unix)]
+    fn control_fixture() -> (
+        tempfile::TempDir,
+        PathBuf,
+        MeasurementFreezeRecord,
+        PriceTableRecord,
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("control-group");
+        fs::create_dir(&dir).unwrap();
+        let issues: Vec<thala_domain::measurement::RegisteredIssueRecord> =
+            serde_json::from_value(serde_json::json!([{
+                "issue": {"repo": "owner/repo", "issue": "9"},
+                "title": "cli", "created_date": "2026-10-01", "base_commit": "a".repeat(40),
+                "reproduction": "reproduced at base"
+            }, {
+                "issue": {"repo": "owner/repo", "issue": "7"},
+                "title": "ctl", "created_date": "2026-10-01", "base_commit": "a".repeat(40),
+                "reproduction": "reproduced at base"
+            }]))
+            .unwrap();
+        fs::write(
+            root.path().join("issues.json"),
+            serde_json::to_vec(&issues).unwrap(),
+        )
+        .unwrap();
+        let table = price_table();
+        let mut freeze = freeze_with_price_table_digest(Digest::of(&table));
+        freeze.issue_registry_digest = Digest::of(&issues);
+        freeze.freeze_digest = freeze_digest(&freeze);
+        (root, dir, freeze, table)
+    }
+
+    /// F-BM5: missing/extra fields must fail, and control costs must use the frozen Thala table.
+    #[cfg(unix)]
+    #[test]
+    fn x7_control_sample_schema_validates_and_costs_with_same_table() {
+        use thala_domain::budget::{UsageRecord, UsageSourceKind};
+        use thala_domain::ids::JobId;
+        use thala_domain::job::JobRef;
+        use thala_domain::measurement::normalized_cost;
+
+        let (_root, dir, freeze, table) = control_fixture();
+        let mut sample = control_sample_json();
+        for (key, value) in [
+            ("scratch_merged", None),
+            ("extra", Some(serde_json::json!(true))),
+        ] {
+            let mut malformed = sample.clone();
+            match value {
+                Some(value) => {
+                    malformed[key] = value;
+                }
+                None => {
+                    malformed.as_object_mut().unwrap().remove(key);
+                }
+            }
+            write_input(
+                &dir,
+                "sample.json",
+                &serde_json::to_vec(&malformed).unwrap(),
+            );
+            assert_eq!(
+                load_control_samples(&dir, &freeze, &table, &[]),
+                Err(ReportInputError::Parse)
+            );
+        }
+
+        sample["control_issue"] = serde_json::json!(15);
+        write_input(&dir, "sample.json", &serde_json::to_vec(&sample).unwrap());
+        let loaded = load_control_samples(&dir, &freeze, &table, &[]).unwrap();
+        assert_eq!(loaded.len(), 1);
+        let (record, cost) = &loaded[0];
+        assert_eq!(serde_json::to_value(record).unwrap()["control_issue"], 15);
+        assert_eq!(cost.micros, 17_300);
+        assert_eq!(cost.unpriced_jobs, 0);
+        let thala_usage = UsageRecord {
+            job: JobRef {
+                job: JobId::from("thala-job"),
+                attempt: 1,
+            },
+            agent_model: record.agent_model.clone(),
+            source: UsageSourceKind::HarnessEvents,
+            input_tokens: 1000,
+            output_tokens: 2000,
+            cache_read_tokens: 3000,
+            cache_write_tokens: 4000,
+            cost_micros: None,
+        };
+        assert_eq!(*cost, normalized_cost(&[thala_usage], &[], &table));
+
+        sample["agent_model"]["model"] = serde_json::json!("unknown");
+        write_input(&dir, "sample.json", &serde_json::to_vec(&sample).unwrap());
+        let loaded = load_control_samples(&dir, &freeze, &table, &[]).unwrap();
+        assert_eq!(loaded[0].1.micros, 0);
+        assert_eq!(loaded[0].1.unpriced_jobs, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn x7_control_sample_requires_frozen_inputs_and_registered_direct_arm() {
+        let (root, dir, mut freeze, table) = control_fixture();
+        let sample = control_sample_json();
+        write_input(&dir, "sample.json", &serde_json::to_vec(&sample).unwrap());
+        freeze.control_group_schema_revision = "m5-control-2".into();
+        assert!(load_control_samples(&dir, &freeze, &table, &[]).is_err());
+        freeze.control_group_schema_revision = "m5-control-1".into();
+        let mut other_table = table.clone();
+        other_table.entries[0].output_micros_per_mtok *= 2;
+        assert!(load_control_samples(&dir, &freeze, &other_table, &[]).is_err());
+        for (field, value) in [
+            ("arm", serde_json::json!("thala")),
+            (
+                "pair",
+                serde_json::json!({"repo": "owner/repo", "issue": "99"}),
+            ),
+        ] {
+            let mut invalid = sample.clone();
+            invalid[field] = value;
+            write_input(&dir, "sample.json", &serde_json::to_vec(&invalid).unwrap());
+            assert!(load_control_samples(&dir, &freeze, &table, &[]).is_err());
+        }
+        write_input(&dir, "sample.json", &serde_json::to_vec(&sample).unwrap());
+        let loaded = load_control_samples(&dir, &freeze, &table, &[]).unwrap();
+        assert_eq!(
+            serde_json::to_value(&loaded[0].0).unwrap()["control_issue"],
+            serde_json::Value::Null
+        );
+        fs::write(root.path().join("issues.json"), b"[]").unwrap();
+        assert_eq!(
+            load_control_samples(&dir, &freeze, &table, &[]),
+            Err(ReportInputError::Refused("issue_registry_digest"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn x7_control_sample_reads_sorted_json_files_without_recursion_or_symlinks() {
+        let (root, dir, freeze, table) = control_fixture();
+        let sample = control_sample_json();
+        let mut later = sample.clone();
+        later["pair"]["issue"] = serde_json::json!("7");
+        write_input(&dir, "z.json", &serde_json::to_vec(&later).unwrap());
+        write_input(&dir, "a.json", &serde_json::to_vec(&sample).unwrap());
+        write_input(&dir, "ignored.txt", b"invalid");
+        fs::create_dir(dir.join("raw")).unwrap();
+        write_input(&dir.join("raw"), "events.json", b"invalid");
+        fs::create_dir(dir.join("directory.json")).unwrap();
+        let outside = write_input(root.path(), "outside.json", b"invalid");
+        std::os::unix::fs::symlink(outside, dir.join("link.json")).unwrap();
+        let loaded = load_control_samples(&dir, &freeze, &table, &[]).unwrap();
+        assert_eq!(
+            loaded
+                .iter()
+                .map(|(record, _)| record.pair.issue.as_str())
+                .collect::<Vec<_>>(),
+            ["9", "7"]
+        );
+        let linked_dir = root.path().join("linked");
+        std::os::unix::fs::symlink(&dir, &linked_dir).unwrap();
+        assert!(load_control_samples(&linked_dir, &freeze, &table, &[]).is_err());
+    }
+
+    /// F-BM4 input half: an absent/ambiguous profile must remain unpriced for the later finalize lock.
+    #[cfg(unix)]
+    #[test]
+    fn x7_control_sample_unobservable_reserve_cost_and_output() {
+        use thala_domain::agent::{ApiEndpointKind, ApiProfileRecord};
+        use thala_domain::budget::{BudgetUnitKind, Units};
+
+        let (_root, dir, freeze, table) = control_fixture();
+        let mut sample = control_sample_json();
+        sample["usage_source"] = serde_json::json!("unobservable");
+        write_input(&dir, "sample.json", &serde_json::to_vec(&sample).unwrap());
+        let profile = ApiProfileRecord {
+            profile: "vertex".into(),
+            endpoint: ApiEndpointKind::GoogleVertex,
+            base_url: "https://example.invalid".into(),
+            models: vec!["gemini-4-argon".into()],
+            key_file: "vertex.json".into(),
+            unit_kind: BudgetUnitKind::KiloTokens,
+            reserve_units_per_job: Units(32),
+            budget_version: 1,
+            provider_env: BTreeMap::new(),
+        };
+        let loaded =
+            load_control_samples(&dir, &freeze, &table, std::slice::from_ref(&profile)).unwrap();
+        assert_eq!(loaded[0].1.micros, 128_000);
+        assert_eq!(loaded[0].1.estimated_jobs, 1);
+        assert_eq!(loaded[0].1.unpriced_jobs, 0);
+        let output = serde_json::to_value(&loaded[0].0).unwrap();
+        let note = output["notes"].as_str().unwrap();
+        assert!(note.starts_with("fixture\n"));
+        assert!(note.contains("reserve_units_per_job=32"));
+        assert!(note.contains("profile=vertex"));
+        assert!(!note.contains("vertex.json"));
+        assert!(!note.contains("https://"));
+        for profiles in [vec![], vec![profile.clone(), profile]] {
+            let loaded = load_control_samples(&dir, &freeze, &table, &profiles).unwrap();
+            assert_eq!(loaded[0].1.unpriced_jobs, 1);
+            assert_eq!(loaded[0].1.micros, 0);
+            assert_eq!(loaded[0].1.estimated_jobs, 0);
+            assert_eq!(loaded[0].0.notes, "fixture");
+        }
     }
 }

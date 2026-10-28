@@ -427,16 +427,55 @@ pub fn start_suspension(
         let Some((freeze, _)) = m5_facts::load_active_measurement_freeze(tx)? else {
             return Err(refused("沒有 active 凍結"));
         };
-        let seq = allocate_seq(tx)?;
-        let span = format!("span-{seq}");
-        let inserted = tx.execute(
-            "INSERT INTO suspension_spans(span_id, freeze_digest, cause, started_unix, start_reason)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![span, freeze.freeze_digest.to_string(), tag!(&cause)?, unix(now_unix, "started_unix")?, reason],
-        )?;
-        witness_bump(tx, "suspension_spans", inserted)?;
-        Ok(span)
+        insert_suspension_span_tx(tx, &freeze, cause, reason, now_unix)
     })
+}
+
+/// 試跑暫停的原子版本（§9.6；第五次審查 #4）：同一 IMMEDIATE 交易內確認沒有未結束的暫停，
+/// 才開新 span；已有未結束者回 REFUSED、不寫入。手動暫停與包絡自動暫停都應走這裡，避免兩個程序同時通過檢查。
+pub fn start_suspension_if_none(
+    connection: &rusqlite::Connection,
+    cause: SuspensionCauseKind,
+    reason: &str,
+    now_unix: u64,
+) -> Result<String, StoreError> {
+    if reason.trim().is_empty() {
+        return Err(StoreError::InvalidData("暫停原因不可為空".into()));
+    }
+    immediate(connection, |tx| {
+        let Some((freeze, _)) = m5_facts::load_active_measurement_freeze(tx)? else {
+            return Err(refused("沒有 active 凍結"));
+        };
+        let spans = m5_facts::load_suspension_spans(tx, &freeze.freeze_digest)?;
+        if spans.iter().any(|(_, _, _, ended)| ended.is_none()) {
+            return Err(refused("已有未結束的暫停"));
+        }
+        insert_suspension_span_tx(tx, &freeze, cause, reason, now_unix)
+    })
+}
+
+fn insert_suspension_span_tx(
+    tx: &Transaction<'_>,
+    freeze: &MeasurementFreezeRecord,
+    cause: SuspensionCauseKind,
+    reason: &str,
+    now_unix: u64,
+) -> Result<String, StoreError> {
+    let seq = allocate_seq(tx)?;
+    let span = format!("span-{seq}");
+    let inserted = tx.execute(
+        "INSERT INTO suspension_spans(span_id, freeze_digest, cause, started_unix, start_reason)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            span,
+            freeze.freeze_digest.to_string(),
+            tag!(&cause)?,
+            unix(now_unix, "started_unix")?,
+            reason
+        ],
+    )?;
+    witness_bump(tx, "suspension_spans", inserted)?;
+    Ok(span)
 }
 
 /// 結束暫停（只能一次）。

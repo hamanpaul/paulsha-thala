@@ -40,7 +40,8 @@ use thala_domain::measurement::{
 use thala_domain::next_step::{DerivationTrace, NextAction, NextStep, Question, ReconcileSummary};
 use thala_domain::projection::{SubmitPlacementRecord, SubmitRecord};
 use thala_domain::trial::{
-    EnvelopeLimitKind, HarnessEnvelopeRecord, InjectionKind, TrialEnvelopeRecord,
+    EnvelopeLimitKind, HarnessEnvelopeRecord, InjectionKind, SuspensionCauseKind,
+    TrialEnvelopeRecord,
 };
 use thala_domain::workflow::{ChildClaimDeclaration, Workflow};
 use thala_store::connection::{open_in_memory, StoreError};
@@ -2726,4 +2727,61 @@ fn m5_wp3_cohort_issue_event_requires_active_freeze() {
         &registry(&[1, 2]),
     )
     .unwrap();
+}
+
+fn suspension_span_count(conn: &Connection) -> i64 {
+    count(conn, "SELECT COUNT(*) FROM suspension_spans")
+}
+
+#[test]
+fn m5_sus1_start_if_none_refuses_second_open_span_without_writing() {
+    let conn = open_in_memory().unwrap();
+    installed(&conn);
+    let first = write::start_suspension_if_none(&conn, SuspensionCauseKind::Manual, "first", 1_000)
+        .unwrap();
+    assert!(is_refused(write::start_suspension_if_none(
+        &conn,
+        SuspensionCauseKind::EnvelopeTrialUsage,
+        "second",
+        1_100,
+    )));
+    assert_eq!(suspension_span_count(&conn), 1);
+    write::end_suspension(&conn, &first, "resume", None, 1_200).unwrap();
+    write::start_suspension_if_none(&conn, SuspensionCauseKind::Manual, "again", 1_300).unwrap();
+    assert_eq!(suspension_span_count(&conn), 2);
+}
+
+#[test]
+fn m5_sus2_start_if_none_requires_active_freeze_and_reason() {
+    let conn = open_in_memory().unwrap();
+    assert!(is_refused(write::start_suspension_if_none(
+        &conn,
+        SuspensionCauseKind::Manual,
+        "no freeze",
+        1_000,
+    )));
+    installed(&conn);
+    let blank = write::start_suspension_if_none(&conn, SuspensionCauseKind::Manual, "  ", 1_000);
+    assert!(matches!(blank, Err(StoreError::InvalidData(ref m)) if !m.starts_with("REFUSED")));
+    assert_eq!(suspension_span_count(&conn), 0);
+}
+
+#[test]
+fn m5_sus3_start_if_none_two_connections_admit_exactly_one_open_span() {
+    let directory = tempfile::tempdir().expect("temporary state directory");
+    let path = directory.path().join("suspension-race.db");
+    let first = thala_store::connection::open_path(&path).unwrap();
+    installed(&first);
+    let second = thala_store::connection::open_path(&path).unwrap();
+    let results = [
+        write::start_suspension_if_none(&first, SuspensionCauseKind::Manual, "a", 1_000),
+        write::start_suspension_if_none(&second, SuspensionCauseKind::Manual, "b", 1_000),
+    ];
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+    let refused = results
+        .iter()
+        .filter(|r| matches!(r, Err(StoreError::InvalidData(m)) if m.starts_with("REFUSED")))
+        .count();
+    assert_eq!(refused, 1);
+    assert_eq!(suspension_span_count(&first), 1);
 }

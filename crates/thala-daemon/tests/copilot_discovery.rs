@@ -342,3 +342,51 @@ fn s11_12_copilot_owner_disabled_is_unavailable_not_failure() {
         "counterexample: generic non-zero version exit must record command diagnostics"
     );
 }
+
+#[test]
+fn s11_12_copilot_owner_disabled_blocks_eligibility_with_dispatch_enabled() {
+    // 出貨表 copilot.json 目前 dispatch_enabled=false，上方 eligible 斷言會先被 dispatch 閘擋下，
+    // 無法證明 OwnerDisabled 分支本身有效；此處啟用 dispatch 並給定 identity_pointer，隔離 OwnerDisabled 條件。
+    let mut table =
+        load_harness_command_table(concat!(env!("CARGO_MANIFEST_DIR"), "/harness/copilot.json"))
+            .unwrap();
+    table.dispatch_enabled = true;
+    table.identity_pointer = Some("assistant.message:/data/model".to_owned());
+
+    let disabled = thala_domain::agent::DiscoveryRecord {
+        harness: HarnessKind::Copilot,
+        unavailable_reason: Some(UnavailableReasonKind::OwnerDisabled),
+        cli_present: true,
+        version: None,
+        available_models: Vec::new(),
+        login: LoginState::Unknown,
+        quota_readable: false,
+        skill_support: table.skill_support,
+        signals: BTreeSet::from([DiscoverySignalKind::CliVersion]),
+        observed_unix: 1_000,
+        login_failure_valid_until_unix: None,
+    };
+    let enabled = thala_domain::agent::DiscoveryRecord {
+        unavailable_reason: None,
+        available_models: table.models.clone(),
+        version: Some("copilot 1.0.59".to_owned()),
+        ..disabled.clone()
+    };
+
+    assert!(
+        !thala_daemon::discovery::agent_model_eligible(&table, &disabled, false, false),
+        "owner_disabled copilot with dispatch enabled must not be eligible for normal jobs"
+    );
+    assert!(
+        !thala_daemon::discovery::agent_model_eligible(&table, &disabled, false, true),
+        "owner_disabled copilot with dispatch enabled must not be eligible for gate jobs"
+    );
+    assert!(
+        thala_daemon::discovery::agent_model_eligible(&table, &enabled, false, false),
+        "counterexample: enabled copilot with dispatch enabled must be eligible for normal jobs"
+    );
+    assert!(
+        thala_daemon::discovery::agent_model_eligible(&table, &enabled, false, true),
+        "counterexample: enabled copilot with dispatch enabled must be eligible for gate jobs"
+    );
+}

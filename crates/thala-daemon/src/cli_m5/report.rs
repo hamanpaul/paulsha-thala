@@ -1,5 +1,7 @@
 //! M5 試跑報表與定稿的 CLI（規格 §4.14、§7）。
 
+mod assemble;
+
 // WP6-2 provides this parser before the later report assembly connects it.
 #[allow(dead_code)]
 mod inputs;
@@ -9,7 +11,12 @@ mod inputs;
 mod usage;
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use thala_domain::intervention::OperatorAuditVerdict;
+use thala_domain::measurement::{CohortReportView, PriceTableRecord, StatSummaryView};
+use thala_store::facts::{load_active_measurement_freeze, load_cohort_items};
 
 use crate::cli::CliError;
 use crate::config::DaemonConfig;
@@ -62,13 +69,130 @@ pub(crate) struct ReportArgs {
     ops_stdin: bool,
 }
 
-/// 報表內容與 store 讀取由後續子任務接上；目前所有已解析參數皆回退出碼 2。
+/// WP6-5: assemble the complete cohort's item metrics; later tasks add audits and finalization.
 pub(crate) fn run(
-    _args: &ReportArgs,
-    _config: &DaemonConfig,
+    args: &ReportArgs,
+    config: &DaemonConfig,
     _environment: &BTreeMap<String, String>,
 ) -> Result<String, CliError> {
-    Err(CliError::Input(super::NOT_IMPLEMENTED))
+    if !args.cohort {
+        return Err(CliError::Input(super::NOT_IMPLEMENTED));
+    }
+    let connection = thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
+        .map_err(|_| CliError::Store)?;
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(|_| CliError::Store)?;
+    let (freeze, installed_unix) = load_active_measurement_freeze(&transaction)
+        .map_err(|_| CliError::Store)?
+        .ok_or(CliError::Input("REFUSED：缺少 active 量測凍結"))?;
+    let price_table = match &args.price_table {
+        Some(path) => inputs::load_price_table(path, &freeze)
+            .map_err(|_| CliError::Input("REFUSED：價格表無法讀取或不符合凍結"))?,
+        // No prices means jobs remain unpriced in the store's normalized cost records.
+        None => PriceTableRecord {
+            revision: String::new(),
+            effective_date: String::new(),
+            currency: "USD".into(),
+            entries: Vec::new(),
+        },
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| CliError::Store)?
+        .as_secs();
+    let mut items = load_cohort_items(&transaction, &freeze, installed_unix, &price_table, now)
+        .map_err(|_| CliError::Store)?;
+    let summary = assemble::summarize_items(&mut items, &freeze);
+    let report = CohortReportView {
+        freeze: freeze.freeze_digest,
+        superseded_freezes: Vec::new(),
+        rc_build_ids: Vec::new(),
+        build_cohorts: Vec::new(),
+        items,
+        lanes: Vec::new(),
+        issue_events: Vec::new(),
+        denominator: summary.denominator,
+        merged: summary.merged,
+        merged_first_claim: summary.merged_first_claim,
+        interventions: summary.interventions,
+        zero_intervention_milli: summary.zero_intervention_milli,
+        unattributed_break_glass: Vec::new(),
+        follow_up_issues: Vec::new(),
+        unattributed_non_direct: 0,
+        break_glass_events: 0,
+        not_counted_ops: Vec::new(),
+        signoff_gaps: Vec::new(),
+        raw_wall_secs: summary.raw_wall_secs,
+        adjusted_wall_secs: summary.adjusted_wall_secs,
+        cost_micros: summary.cost_micros,
+        control: Vec::new(),
+        cost_ratio_milli: None,
+        judgment_provider_cost_micros: 0,
+        cost_ratio_with_judgment_milli: None,
+        parallel_windows: Vec::new(),
+        reservation_audit: Vec::new(),
+        queue: Vec::new(),
+        shadow: Vec::new(),
+        model_evidence: Vec::new(),
+        operator_audit: OperatorAuditVerdict::Missing,
+        witness: Vec::new(),
+        direct_rescue_violations: Vec::new(),
+        break_glass_without_follow_up: Vec::new(),
+        bypass: None,
+        target_identity_mismatches: 0,
+        restart_lost_jobs: 0,
+        throttle_events: 0,
+        suspended_secs_total: 0,
+        finalizable: false,
+        blockers: vec!["報表稽核與定稿尚未實作".into()],
+    };
+    transaction.commit().map_err(|_| CliError::Store)?;
+    if args.format == "json" {
+        // Serialize the struct directly to retain CohortReportView's declared field order.
+        serde_json::to_string_pretty(&report).map_err(|_| CliError::Store)
+    } else {
+        format_text(&report)
+    }
+}
+
+fn format_text(report: &CohortReportView) -> Result<String, CliError> {
+    let mut text = format!(
+        "cohort 分母：{}，merged：{}，首張 claim merged：{}，零介入率（千分比）：{}\n",
+        report.denominator,
+        report.merged,
+        report.merged_first_claim,
+        report.zero_intervention_milli
+    );
+    for item in &report.items {
+        text.push_str(&serde_json::to_string(item).map_err(|_| CliError::Store)?);
+        text.push('\n');
+    }
+    for (label, stats) in [
+        ("介入", &report.interventions),
+        ("raw wall（秒）", &report.raw_wall_secs),
+        ("adjusted wall（秒）", &report.adjusted_wall_secs),
+        ("成本（micros）", &report.cost_micros),
+    ] {
+        text.push_str(&format_statistic(label, stats));
+        text.push('\n');
+    }
+    text.push_str(&report.blockers.join("；"));
+    Ok(text)
+}
+
+fn format_statistic(label: &str, stats: &StatSummaryView) -> String {
+    if stats.n == 0 {
+        format!("{label}：無資料")
+    } else {
+        format!(
+            "{label}：n={}，平均 {}.{:03}，最差 {}",
+            stats.n,
+            stats.mean_milli / 1000,
+            stats.mean_milli % 1000,
+            stats.max
+        )
+    }
 }
 
 #[cfg(test)]

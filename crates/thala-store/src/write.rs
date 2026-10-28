@@ -1613,7 +1613,7 @@ fn bump_sequence(tx: &Transaction<'_>, seq: Seq) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn allocate_seq(tx: &rusqlite::Connection) -> Result<i64, StoreError> {
+fn allocate_seq(tx: &Transaction<'_>) -> Result<i64, StoreError> {
     next_seq(tx)
 }
 
@@ -3994,7 +3994,7 @@ pub fn begin_launch_in(
 }
 
 fn begin_launch_tx(
-    tx: &rusqlite::Connection,
+    tx: &Transaction<'_>,
     job: &JobRef,
     isolation: JobIsolation,
 ) -> Result<bool, StoreError> {
@@ -4043,26 +4043,31 @@ fn begin_launch_tx(
 
 /// Acquire one UID from the persona's configured pool and mark the Ready job launch-pending
 /// in the same SQLite transaction as the gate check.
-///
-/// 呼叫端若已持有交易，本函式寫入該交易且不提交（與 `begin_launch` 相同）。
 pub fn begin_launch_with_uid_pool(
     connection: &rusqlite::Connection,
     job: &JobRef,
     isolation: JobIsolation,
     pool: &[(u32, u32)],
 ) -> Result<bool, StoreError> {
-    if connection.is_autocommit() {
-        immediate(connection, |tx| {
-            begin_launch_with_uid_pool_tx(tx, job, isolation, pool)
-        })
-    } else {
-        begin_launch_with_uid_pool_tx(connection, job, isolation, pool)
-    }
+    immediate(connection, |tx| {
+        begin_launch_with_uid_pool_tx(tx, job, isolation, pool)
+    })
+}
+
+/// 與 [`begin_launch_with_uid_pool`] 相同的寫入，但在呼叫端交易內執行且不提交（與
+/// [`begin_launch_in`] 對應）。
+pub fn begin_launch_with_uid_pool_in(
+    tx: &Transaction<'_>,
+    job: &JobRef,
+    isolation: JobIsolation,
+    pool: &[(u32, u32)],
+) -> Result<bool, StoreError> {
+    begin_launch_with_uid_pool_tx(tx, job, isolation, pool)
 }
 
 #[allow(clippy::type_complexity)]
 fn begin_launch_with_uid_pool_tx(
-    tx: &rusqlite::Connection,
+    tx: &Transaction<'_>,
     job: &JobRef,
     isolation: JobIsolation,
     pool: &[(u32, u32)],
@@ -8130,7 +8135,7 @@ pub fn compact_notifications(
 }
 
 pub(crate) fn insert_notification_tx(
-    tx: &rusqlite::Connection,
+    tx: &Transaction<'_>,
     claim: Option<&ClaimId>,
     kind: NotificationKind,
     facts_seq: Seq,
@@ -8165,7 +8170,7 @@ pub(crate) fn insert_notification_tx(
     Ok(())
 }
 
-fn current_facts_seq(tx: &rusqlite::Connection) -> Result<Seq, StoreError> {
+fn current_facts_seq(tx: &Transaction<'_>) -> Result<Seq, StoreError> {
     let value: i64 = tx.query_row(
         "SELECT next - 1 FROM sequence WHERE name = 'facts'",
         [],

@@ -712,7 +712,7 @@ fn authorize_launch(
             .get(&pool_kind)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        match thala_store::write::begin_launch_with_uid_pool(
+        match thala_store::write::begin_launch_with_uid_pool_in(
             &authorization,
             &job.r#ref,
             isolation,

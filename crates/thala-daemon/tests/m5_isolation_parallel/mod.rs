@@ -31,7 +31,7 @@ const ARGV: [&str; 10] = [
     ".",
     "-",
 ];
-const CREDS: [&str; 3] = [".claude/.credentials.json", ".pi/api-key", "copilot/token"];
+const CREDS: [&str; 3] = [".claude/.credentials.json", "pi/key", "copilot/token"];
 
 #[test]
 fn m5_iso_root_acceptance_is_ignored_and_requires_opt_in() {
@@ -233,12 +233,19 @@ impl Fixture {
             copilot.credential_files = vec![CREDS[2].into()];
             config.harness_tables.push(copilot);
         }
-        config
-            .harness_tables
-            .iter_mut()
-            .find(|t| t.harness == HarnessKind::Pi)
-            .unwrap()
-            .credential_files = vec![CREDS[1].into()];
+        // pi 改依 API profile 授予其 key_file（出貨表的 credential_files 不再適用，WP9 授權）；
+        // fixture 的 pi job 用 gpt-6-luna，故 profile 的 models 含之、key_file 用 pi/key。
+        config.api_profiles = vec![serde_json::from_value(serde_json::json!({
+            "profile": "anthropic",
+            "endpoint": "anthropic",
+            "base_url": "https://example.invalid",
+            "models": ["gpt-6-luna"],
+            "key_file": "pi/key",
+            "unit_kind": "kilo_tokens",
+            "reserve_units_per_job": 1,
+            "budget_version": 1
+        }))
+        .unwrap()];
         for (i, file) in CREDS.iter().enumerate() {
             let path = Path::new(&config.paths.credential_cache_dir).join(file);
             fs::create_dir_all(path.parent().unwrap()).unwrap();

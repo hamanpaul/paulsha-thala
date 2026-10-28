@@ -861,3 +861,107 @@ fn m5_container_default_config_has_owner_tier_table() {
     );
     assert!(gaps.contains(&am("pi", "gemini-4-argon")), "{gaps:?}");
 }
+
+/// F-TIER10（Linux）：copilot 不可用、raw 照走時不寫介入紀錄。
+///
+/// m5-owner-39 裁決：copilot 不可用（停用／额度耗盡／429 冷卻）不算介入，wall clock（raw）照
+/// 走。本子任務（審查 finding #8）在 daemon 層驗收：copilot 授權但耗盡、builder 選.codex 真派
+/// 工後，`interventions` 表沒有新增列。
+#[cfg(target_os = "linux")]
+#[test]
+fn s16_copilot_outage_does_not_record_intervention() {
+    use thala_daemon::tier_set::record_configured_tier_set;
+    use thala_domain::capability::{CapabilityTierKind, ReviewerTierRuleKind};
+    use thala_domain::ids::CommitId;
+    use thala_domain::resource::SubscriptionAvailability;
+    use thala_store::facts::load_interventions;
+
+    let copilot = AgentModel {
+        harness: "copilot".into(),
+        model: "mai-code-1.1-flash".into(),
+    };
+    let codex = AgentModel {
+        harness: "codex".into(),
+        model: "gpt-6-luna".into(),
+    };
+
+    let runtime = common::TestRuntime::new().expect("isolated runtime");
+    let mut config = common::daemon_config(&runtime).expect("daemon config");
+    config.tick_interval_ms = 10;
+    config.reviewer_tier_rule = ReviewerTierRuleKind::ReviewerAboveBuilder;
+    config.capability_tiers = Some(table("m5-owner-63", CapabilityTierKind::Tier1));
+    let scenario = runtime
+        .write_scenario(&serde_json::json!({"paid_call": false}))
+        .expect("fake harness scenario");
+    common::launch::add_fake_harness_environment(
+        &mut config,
+        runtime
+            .fake_harness_env("codex", &scenario)
+            .expect("fake harness env"),
+    );
+
+    let head: CommitId = thala_git::cli::GitCli::open(&runtime.repo_dir)
+        .expect("open injected repository")
+        .head_commit(&runtime.repo_dir)
+        .expect("repository has a head commit")
+        .expect("test repository has a commit");
+    let connection = common::launch::open_test_store(&runtime).expect("initialize store");
+    let discovery = codex_discovery("gpt-6-luna");
+
+    let mut facts =
+        thala_testkit::builders::ClaimFactsBuilder::new("claim-tier-copilot-outage").build();
+    facts.authorization.same_uid_opt_in = true;
+    // copilot 授權但额度耗盡（不可用）；codex 可用。builder 照 codex 派工（raw 照走）。
+    facts.authorization.allowed_agent_models = vec![copilot.clone(), codex.clone()];
+    facts.resources.subscriptions = vec![SubscriptionAvailability {
+        subscription: "copilot:mai-code-1.1-flash".into(),
+        agent_model: copilot.clone(),
+        weekly_remaining_pct: Some(0),
+        five_hour_exhausted: true,
+        rate_limited_retry_after_secs: None,
+        credential_ok: true,
+        cli_present: true,
+        weekly_reset_unix: None,
+        five_hour_reset_unix: None,
+        observed_unix: None,
+        valid_until_unix: None,
+        weekly_observed_unix: None,
+        five_hour_observed_unix: None,
+    }];
+    let _job = common::wp7::install_ready_builder_claim(
+        &connection,
+        &mut facts,
+        "job-tier-copilot-outage",
+        "reservation-tier-copilot-outage",
+        "budget-tier-copilot-outage",
+        head,
+        discovery,
+        2,
+        None,
+    )
+    .expect("seed one launchable Ready job");
+    adopt_fixture_plan(&connection, &facts, "decision-tier-copilot-outage-adopt");
+
+    assert_eq!(
+        record_configured_tier_set(&connection, &config, 100).unwrap(),
+        None
+    );
+
+    let mut daemon = common::daemon::spawn_daemon(&runtime, &config).expect("start real daemon");
+    // 真派工（raw 照走 codex）後，selection trace 應記下 m5-owner-63 的 tier 紀錄。
+    let (job_id, attempt) = tier_trace_recorded(&connection, "m5-owner-63");
+    let _ = thala_domain::job::JobRef {
+        job: thala_domain::ids::JobId::from(job_id),
+        attempt,
+    };
+
+    // m5-owner-39：copilot 不可用不算介入。派工後 `interventions` 表應沒有任何介入列。
+    assert!(
+        load_interventions(&connection).unwrap().is_empty(),
+        "copilot outage must not record an intervention after raw dispatch; {report}",
+        report = job_debug_report(&connection, "claim-tier-copilot-outage")
+    );
+
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+}

@@ -883,9 +883,12 @@ fn s16_rule_disabled_preserves_m4_selection() {
 fn s16_copilot_outage_downgrades_builder_not_blocks_all() {
     let builder = derive(&owner_route_builder("tier10-builder-copilot-down", false));
     let selected = builder_models(&builder);
-    assert!(
-        selected == vec![haiku()] || selected == vec![argon()],
-        "copilot 不可用時 builder 應改選 haiku 或 argon，actions: {:?}",
+    // argon 因 harness=pi 不進 builder 候選、sonnet 因 headroom（Tier3 無更高 reviewer）被
+    // tier 過濾排除，剩 haiku 與不可用的 copilot；raw 照走選 haiku。
+    assert_eq!(
+        selected,
+        vec![haiku()],
+        "copilot 不可用時 builder 應確定選 haiku，actions: {:?}",
         builder.actions()
     );
     assert!(

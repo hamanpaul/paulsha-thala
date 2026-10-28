@@ -1472,3 +1472,66 @@ fn s16_copilot_outage_does_not_record_intervention() {
     let _ = daemon.kill();
     let _ = daemon.wait();
 }
+
+/// 接線驗收（審查流程規則 3）：真 daemon 啟動時由 Core 自行載入 tier 表（測試不預先寫入），
+/// 且授權含表外模型時，live doctor 與 daemon 停止後的 `thala doctor` 都出 TierUnresolved。
+#[test]
+fn m5_daemon_startup_loads_tier_table_and_reports_tier_unresolved() {
+    use std::time::Duration;
+    use thala_domain::capability::ReviewerTierRuleKind;
+    use thala_domain::projection::{
+        DoctorKind, MonitorProtocolVersion, MonitorQuery, MonitorReply, MonitorRequest,
+    };
+
+    let runtime = common::TestRuntime::new().expect("isolated runtime");
+    let mut config = common::daemon_config(&runtime).expect("daemon config");
+    config.reviewer_tier_rule = ReviewerTierRuleKind::ReviewerAboveBuilder;
+    config.capability_tiers = Some(table("wiring-tier", CapabilityTierKind::Tier1));
+    common::initialize_test_store(&config).expect("initialize store");
+    let connection =
+        thala_store::connection::open_path(Path::new(&config.paths.state_db)).expect("open store");
+    // codex:gpt-6-luna 不在表內；刻意不呼叫 record_configured_tier_set，載入須由 daemon 完成。
+    seed_open_claim(
+        &connection,
+        "claim-wiring-tier",
+        vec![AgentModel {
+            harness: "codex".into(),
+            model: "gpt-6-luna".into(),
+        }],
+        None,
+    );
+    assert_eq!(count(&connection), 0, "fixture must not pre-load the table");
+
+    let mut daemon = common::daemon::spawn_daemon(&runtime, &config).expect("start real daemon");
+    let mut last = None;
+    let seen = common::poll_until(Duration::from_secs(30), || {
+        last = thala_daemon::monitor::client::request(
+            &config.paths.monitor_endpoint,
+            &MonitorRequest {
+                protocol: MonitorProtocolVersion(2),
+                query: MonitorQuery::Doctor,
+            },
+        )
+        .ok();
+        matches!(&last, Some(MonitorReply::Doctor(view)) if view.entries.iter().any(|entry|
+            entry.kind == DoctorKind::TierUnresolved && entry.detail.contains("codex:gpt-6-luna")))
+    });
+    assert!(
+        seen,
+        "live doctor: {last:?}; {}",
+        common::daemon::stderr_text(&daemon)
+    );
+    let sets = load_capability_tier_sets(&connection).expect("load tier sets");
+    assert_eq!(
+        sets.len(),
+        1,
+        "daemon startup must load the configured table"
+    );
+    assert_eq!(sets[0].revision, "wiring-tier");
+
+    daemon.kill().unwrap();
+    daemon.wait().unwrap();
+    let output = common::cli::run(&runtime, &config, &["doctor", "--json"]).unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("tier_unresolved"), "{text}");
+}

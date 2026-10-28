@@ -152,6 +152,8 @@ enum Commands {
     Doctor {
         #[command(subcommand)]
         subcommand: Option<DoctorSubcommand>,
+        #[arg(long, help = "出關 cleanup 判定（唯讀）")]
+        exit_gate: bool,
         #[arg(long, value_name = "JOB@ATTEMPT", help = "只重查程序樹，不寫入資料")]
         confirm_absent: Option<String>,
         #[arg(long, value_name = "TEXT", help = "重查原因")]
@@ -439,11 +441,20 @@ fn handle_command(
         } => cancel(config, &claim, &reason, output.text),
         Commands::Doctor {
             subcommand,
+            exit_gate,
             confirm_absent,
             reason,
             strict,
             output,
         } => {
+            if exit_gate {
+                if subcommand.is_some() || confirm_absent.is_some() || reason.is_some() || strict {
+                    return Err(CliError::Input(
+                        "--exit-gate 不可搭配 doctor 子命令、--confirm-absent、--reason 或 --strict",
+                    ));
+                }
+                return crate::cli_m5::exit_gate::run(config, output.text);
+            }
             if let Some(DoctorSubcommand::CompactAudit(args)) = subcommand {
                 return crate::cli_m5::doctor_compact::run(&args, config, environment);
             }

@@ -8,15 +8,8 @@
 //! | `refs/thala/audit/*` | 本函式分類為暫存 ref 殘留；`disk.rs:349-352` 的未知前綴規則一致。 |
 //!
 //! 分類器只接收 `refs/thala/*`；`exit_gate_view` 負責 Git 與 store 唯讀查詢。
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "WP17-2 lands the exit gate view before CLI wiring"
-    )
-)]
-
 use std::collections::BTreeMap;
+use std::io::{self, Write};
 use std::path::Path;
 
 use rusqlite::OptionalExtension;
@@ -29,6 +22,42 @@ use crate::config::DaemonConfig;
 const CANDIDATE_REF_PREFIX: &str = "refs/thala/candidates/";
 const SHIP_REF_PREFIX: &str = "refs/thala/ship/";
 const AUDIT_REF_PREFIX: &str = "refs/thala/audit/";
+
+/// `doctor --exit-gate`：拒絕時仍先輸出完整 view，再沿用退出碼 3。
+pub(crate) fn run(config: &DaemonConfig, text: bool) -> Result<String, CliError> {
+    let (view, verdict) = exit_gate_view(config)?;
+    let output = if text {
+        let heading = match &verdict {
+            ExitGateVerdict::Pass => "PASS".to_owned(),
+            ExitGateVerdict::Fail { .. } => "FAIL".to_owned(),
+            ExitGateVerdict::RefusedActiveJobs => {
+                format!("REFUSED active_jobs={}", view.active_jobs)
+            }
+        };
+        format!(
+            "{heading}\norphan_worktrees={}\nresidual_local_branches={}\nresidual_temporary_refs={}\ncandidate_refs_retained={}\ncandidate_refs_unaccounted={}\nactive_jobs={}",
+            view.orphan_worktrees,
+            view.residual_local_branches,
+            view.residual_temporary_refs,
+            view.candidate_refs_retained,
+            view.candidate_refs_unaccounted,
+            view.active_jobs,
+        )
+    } else {
+        serde_json::to_string(&serde_json::json!({ "view": view, "verdict": verdict }))
+            .map_err(|_| CliError::Store)?
+    };
+    match verdict {
+        ExitGateVerdict::Pass => Ok(output),
+        ExitGateVerdict::Fail { .. } | ExitGateVerdict::RefusedActiveJobs => {
+            writeln!(io::stdout().lock(), "{output}").map_err(|error| CliError::IoAt {
+                stage: "輸出 cleanup gate",
+                detail: error.to_string(),
+            })?;
+            Err(CliError::Rejected("出關 cleanup gate 未通過"))
+        }
+    }
+}
 
 /// CLI 與 GC 讀回共用的唯讀出關檢查；不清除 worktree、branch 或 ref。
 pub(crate) fn exit_gate_view(

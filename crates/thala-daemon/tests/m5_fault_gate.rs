@@ -3,7 +3,7 @@
 mod common;
 
 use std::path::Path;
-use std::process::Output;
+use std::process::{Command, Output};
 
 use common::{cli, TestRuntime};
 use serde_json::{json, Value};
@@ -243,7 +243,21 @@ fn s17f_6_exit_gate_read_errors_exit_four() {
     assert!(git
         .update_ref_cas("refs/thala/candidates/missing/ref", &tip, None)
         .unwrap());
-    let output = cli::run(&runtime, &config, &["doctor", "--exit-gate"]).unwrap();
+    // cli::run reopens the store for initialization; this case must pass the damaged
+    // store directly to the CLI so the CLI's exit code is what the test observes.
+    let config_path = cli::write_config(&runtime, &config).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_thala"));
+    command
+        .arg("--config")
+        .arg(config_path)
+        .args(["doctor", "--exit-gate"])
+        .env_clear()
+        .envs(&config.inherited_env)
+        .env("HOME", &config.paths.credential_source_home)
+        .env("USERPROFILE", &config.paths.credential_source_home)
+        .current_dir(runtime.root.path());
+    common::add_git_to_command_path(&mut command);
+    let output = command.output().unwrap();
     assert_eq!(output.status.code(), Some(4));
     assert!(output.stdout.is_empty());
 }

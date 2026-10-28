@@ -6110,7 +6110,35 @@ fn m5_child_claim_producers_hook(
     plan: &Plan,
     name: &ChildName,
 ) -> Vec<Producer> {
+    use crate::child_claim::ChildClaimRefusalReason;
+
     if let Some(child) = facts.children.iter().find(|child| &child.name == name) {
+        let spawned = facts
+            .child_spawns
+            .iter()
+            .any(|spawn| spawn.child == child.id);
+        let refusal = if spawned && matches!(&child.closure, Some(Closure::Reject { .. })) {
+            Some(ChildClaimRefusalReason::ChildNotDone {
+                child: child.id.clone(),
+            })
+        } else if !spawned
+            && (facts.authorization.measurement_freeze.is_some()
+                || facts.authorization.child_claim_allowance.is_some())
+        {
+            Some(ChildClaimRefusalReason::SpawnRecordMissing {
+                child: child.id.clone(),
+            })
+        } else {
+            None
+        };
+        if let Some(reason) = refusal {
+            return vec![Producer::Ask(Question::ResolveBlocked(
+                BlockedReason::ChildClaim {
+                    name: name.clone(),
+                    reason,
+                },
+            ))];
+        }
         if child.closure.is_none() {
             return vec![Producer::WaitChildren(vec![child.id.clone()])];
         }
@@ -6126,6 +6154,19 @@ fn m5_child_claim_producers_hook(
             input: StageInput::ChildOutput(name.clone()),
             reason: stage_reason_for_facts(facts, reconciled, &stage.id),
         }];
+    }
+    if !facts
+        .workflow
+        .children
+        .iter()
+        .any(|child| &child.name == name)
+    {
+        return vec![Producer::Ask(Question::ResolveBlocked(
+            BlockedReason::ChildClaim {
+                name: name.clone(),
+                reason: ChildClaimRefusalReason::UndeclaredChild,
+            },
+        ))];
     }
     let declared_child_id = ClaimId::from(name.as_ref());
     let deterministic_child_id = crate::child_claim::child_claim_id(&facts.claim.id, name);

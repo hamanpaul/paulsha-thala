@@ -6,22 +6,27 @@ use thala_domain::authorization::IndependenceRequirement;
 use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
 use thala_domain::child_claim::{
     ChildAuthorizationSourceKind, ChildClaimAllowanceRecord, ChildClaimIntent,
-    ChildClaimRefusalReason,
+    ChildClaimRefusalReason, ChildClaimSpawnRecord,
 };
+use thala_domain::closure::{Closure, DoneRecord};
 use thala_domain::decision::{Decision, DecisionKind};
-use thala_domain::facts::ClaimFacts;
+use thala_domain::digest::Digest;
+use thala_domain::facts::{ChildClaimFact, ClaimFacts};
 use thala_domain::ids::{
-    AcceptanceCriterionId, BudgetId, ChildName, ClaimId, DecisionId, Seq, StageId,
+    AcceptanceCriterionId, BudgetId, CandidateId, ChildName, ClaimId, CommitId, DecisionId,
+    NonEmptyString, OperationId, ReservationId, Seq, ShipCandidateId, StageId,
 };
+use thala_domain::job::InputManifest;
 use thala_domain::next_step::{
-    derive_next_step, BlockedReason, Derivation, NextAction, NextStep, Question,
+    derive_next_step, BlockedReason, Derivation, NextAction, NextStep, Question, ReadyJob,
+    WaitingCondition,
 };
 use thala_domain::persona::Persona;
 use thala_domain::plan::{AcceptanceProducer, Stage, StageInput, StageOutput};
 use thala_domain::ports::DeterministicFallback;
 use thala_domain::spec::VerificationKind;
 use thala_domain::workflow::{BindingSource, ChildClaimDeclaration, Workflow};
-use thala_testkit::builders::{facts_git_for_test, ClaimFactsBuilder};
+use thala_testkit::builders::{builder_model, facts_git_for_test, ClaimFactsBuilder};
 
 fn child_facts(name: &str) -> ClaimFacts {
     let mut facts = ClaimFactsBuilder::new("parent").build();
@@ -284,4 +289,226 @@ fn m5_chd4_other_parent_approval_does_not_authorize_child() {
         .actions()
         .iter()
         .any(|action| matches!(action, NextAction::CreateChildClaim(_))));
+}
+
+fn existing_child_facts(closure: Option<Closure>) -> ClaimFacts {
+    let mut facts = child_facts("research");
+    facts.spec.acceptance_criteria.truncate(1);
+    facts.workflow.bindings.truncate(1);
+    facts.claim.workflow = facts.workflow.identity();
+    facts.plan.as_mut().unwrap().workflow = facts.workflow.identity();
+    facts
+        .plan
+        .as_mut()
+        .unwrap()
+        .acceptance_mapping
+        .retain(|id, _| id == &AcceptanceCriterionId::from("AC-1"));
+    facts.authorization.allowed_agent_models = vec![builder_model()];
+    facts.children.push(ChildClaimFact {
+        id: ClaimId::from("parent~research"),
+        name: ChildName::from("research"),
+        terminal_candidate: closure
+            .as_ref()
+            .map(|_| CandidateId::from("research-output")),
+        closure,
+    });
+    facts
+}
+
+fn rejected_child() -> Closure {
+    Closure::Reject {
+        reason: NonEmptyString::new("research failed").unwrap(),
+        decided_by: DecisionId::from("reject-research"),
+    }
+}
+
+fn child_spawn() -> ChildClaimSpawnRecord {
+    ChildClaimSpawnRecord {
+        child: ClaimId::from("parent~research"),
+        parent: ClaimId::from("parent"),
+        name: ChildName::from("research"),
+        source: ChildAuthorizationSourceKind::ParentAllowance,
+        decision: DecisionId::from("authorize-research"),
+        child_authorization_digest: Digest::of("child-authorization"),
+        parent_authorization_version: 1,
+        budget_units: Units(30),
+        parent_reservation: ReservationId::from("hold:parent~research"),
+        intent_digest: Digest::of("research-intent"),
+        recorded_unix: 100,
+        recorded_seq: Seq(500),
+    }
+}
+
+fn integrator_actions(facts: &ClaimFacts) -> Vec<NextAction> {
+    // M1～M4 的 terminal child 路徑：build stage 作 integrator，輸入來自 ChildOutput。
+    // 完整比對 actions，避免只驗「沒有 Blocked」卻漏掉改派 planner 或丟失子產物。
+    let plan = facts.plan.as_ref().unwrap();
+    vec![NextAction::ReadyJob(ReadyJob {
+        stage: StageId::from("build"),
+        persona: Persona::Builder,
+        attempt: 1,
+        agent_model: builder_model(),
+        input: InputManifest {
+            skill_list_digest: plan.skill_list_digest,
+            required_skill_digests: BTreeSet::new(),
+            seed_inputs: Default::default(),
+            candidate_input: Some(CandidateId::from("research-output")),
+            ship_candidate_input: None,
+            memory_bundle: None,
+            expected_build: None,
+        },
+        stage_contract_digest: plan.stages[0].contract_digest(),
+        estimated_units: Units(1),
+    })]
+}
+
+#[test]
+fn m5_chd9_rejected_child_blocks_parent_no_respawn() {
+    // 拿掉有 spawn 列的 reject 判定，就會錯派 integrator 而非阻擋。
+    let mut facts = existing_child_facts(Some(rejected_child()));
+    facts.child_spawns.push(child_spawn());
+    let reason = BlockedReason::ChildClaim {
+        name: ChildName::from("research"),
+        reason: ChildClaimRefusalReason::ChildNotDone {
+            child: ClaimId::from("parent~research"),
+        },
+    };
+    for m5_authorization in [true, false] {
+        if !m5_authorization {
+            facts.authorization.child_claim_allowance = None;
+            facts.authorization.measurement_freeze = None;
+        }
+        for expired in [false, true] {
+            facts.blocked_deadline_passed = expired;
+            let mut expected = vec![NextAction::Blocked {
+                reason: reason.clone(),
+            }];
+            if expired {
+                expected.push(NextAction::AskMainAgent(Question::ResolveBlocked(
+                    reason.clone(),
+                )));
+            }
+            assert_eq!(derive(&facts).actions(), expected);
+        }
+    }
+}
+
+#[test]
+fn m5_chd9_legacy_rejected_child_keeps_integrator_child_output() {
+    // 把所有 reject（不論 spawn 列）都擋下，會破壞 M1～M4 的既有路徑。
+    let mut facts = existing_child_facts(Some(rejected_child()));
+    facts.authorization.child_claim_allowance = None;
+    facts.authorization.measurement_freeze = None;
+    for expired in [false, true] {
+        facts.blocked_deadline_passed = expired;
+        assert_eq!(derive(&facts).actions(), integrator_actions(&facts));
+    }
+}
+
+#[test]
+fn m5_chd13_m5_parent_with_unspawned_child_blocks() {
+    // 漏判 freeze 或 allowance 的任一種，會讓未經 Core 建立的子 claim 走 WaitChildren。
+    let mut facts = existing_child_facts(None);
+    let allowance = facts.authorization.child_claim_allowance.clone();
+    for (freeze, allowance_present) in [(true, false), (false, true), (true, true)] {
+        facts.authorization.measurement_freeze = freeze.then(|| Digest::of("freeze"));
+        facts.authorization.child_claim_allowance =
+            allowance_present.then(|| allowance.clone().unwrap());
+        assert_eq!(
+            derive(&facts).actions(),
+            vec![NextAction::Blocked {
+                reason: BlockedReason::ChildClaim {
+                    name: ChildName::from("research"),
+                    reason: ChildClaimRefusalReason::SpawnRecordMissing {
+                        child: ClaimId::from("parent~research"),
+                    },
+                },
+            }]
+        );
+    }
+    // 別的子 claim 有 spawn 列不能掩蓋本子 claim 的缺列。
+    let mut unrelated = child_spawn();
+    unrelated.child = ClaimId::from("parent~other");
+    unrelated.name = ChildName::from("other");
+    unrelated.parent_reservation = ReservationId::from("hold:parent~other");
+    facts.child_spawns.push(unrelated);
+    assert_eq!(
+        derive(&facts).actions(),
+        vec![NextAction::Blocked {
+            reason: BlockedReason::ChildClaim {
+                name: ChildName::from("research"),
+                reason: ChildClaimRefusalReason::SpawnRecordMissing {
+                    child: ClaimId::from("parent~research"),
+                },
+            },
+        }]
+    );
+    // 同一拒絕子 claim 若無 spawn 列，M5 應報缺列，不能當作 Core 建立而報 ChildNotDone。
+    facts.children[0].closure = Some(rejected_child());
+    assert!(derive(&facts).actions().contains(&NextAction::Blocked {
+        reason: BlockedReason::ChildClaim {
+            name: ChildName::from("research"),
+            reason: ChildClaimRefusalReason::SpawnRecordMissing {
+                child: ClaimId::from("parent~research"),
+            },
+        },
+    }));
+}
+
+#[test]
+fn m5_chd13_legacy_unspawned_child_keeps_wait_and_child_output() {
+    // 把缺列檢查套到 M1～M4 父授權，這個反例必紅。
+    let mut facts = existing_child_facts(None);
+    facts.authorization.child_claim_allowance = None;
+    facts.authorization.measurement_freeze = None;
+    assert_eq!(
+        derive(&facts).actions(),
+        vec![NextAction::Waiting(WaitingCondition::ChildClaims(vec![
+            ClaimId::from("parent~research"),
+        ]))]
+    );
+    facts.children[0].closure = Some(rejected_child());
+    facts.children[0].terminal_candidate = Some(CandidateId::from("research-output"));
+    assert_eq!(derive(&facts).actions(), integrator_actions(&facts));
+}
+
+#[test]
+fn m5_chd13_spawned_child_keeps_wait_and_child_output() {
+    // M5 的合法 spawn 在未結案時等候，done 時仍送 ChildOutput，不能一律阻擋。
+    let mut facts = existing_child_facts(None);
+    facts.child_spawns.push(child_spawn());
+    assert_eq!(
+        derive(&facts).actions(),
+        vec![NextAction::Waiting(WaitingCondition::ChildClaims(vec![
+            ClaimId::from("parent~research"),
+        ]))]
+    );
+    facts.children[0].closure = Some(Closure::Done(DoneRecord {
+        ship_candidate: ShipCandidateId::from("child-ship"),
+        merge_operation: OperationId::from("child-merge"),
+        merge_commit: CommitId::from("child-commit"),
+        closing_operations: Vec::new(),
+    }));
+    facts.children[0].terminal_candidate = Some(CandidateId::from("research-output"));
+    assert_eq!(derive(&facts).actions(), integrator_actions(&facts));
+}
+
+#[test]
+fn m5_wp16_undeclared_child_blocks_before_asking() {
+    // 若先走核准詢問，未宣告名稱會被問 ApproveChildClaim，而非直接阻擋。
+    let mut facts = existing_child_facts(None);
+    facts.children.clear();
+    facts.plan.as_mut().unwrap().acceptance_mapping.insert(
+        AcceptanceCriterionId::from("AC-1"),
+        AcceptanceProducer::ChildClaim(ChildName::from("undeclared")),
+    );
+    assert_eq!(
+        derive(&facts).actions(),
+        vec![NextAction::Blocked {
+            reason: BlockedReason::ChildClaim {
+                name: ChildName::from("undeclared"),
+                reason: ChildClaimRefusalReason::UndeclaredChild,
+            },
+        }]
+    );
 }

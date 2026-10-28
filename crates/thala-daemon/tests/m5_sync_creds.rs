@@ -1,6 +1,58 @@
 #[cfg(unix)]
+mod ops_fixture {
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::path::Path;
+    use std::process::Output;
+
+    use thala_domain::intervention::{
+        candidate_intervention_kinds, CommandClassRecord, InterventionKind, OperatorActionRecord,
+    };
+
+    fn read_ops(root: &Path) -> Vec<OperatorActionRecord> {
+        let path = root.join("host/audit/ops.jsonl");
+        let Ok(contents) = fs::read_to_string(path) else {
+            return Vec::new();
+        };
+        contents
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("parse OperatorActionRecord"))
+            .collect()
+    }
+
+    fn assert_sync_creds_ops(root: &Path, previous_count: usize) {
+        let records = read_ops(root);
+        assert_eq!(records.len(), previous_count + 1);
+
+        let action = &records[previous_count];
+        assert_eq!(action.command, "sync-creds");
+        assert!(action.mutating);
+
+        // §6.4 derives DataSupplement from command_map for sync-creds.
+        let command_map = [CommandClassRecord {
+            command: "sync-creds".to_owned(),
+            flag_names: Vec::new(),
+            kinds: BTreeSet::from([InterventionKind::DataSupplement]),
+        }];
+        assert_eq!(
+            candidate_intervention_kinds(action, &command_map),
+            BTreeSet::from([InterventionKind::DataSupplement])
+        );
+    }
+
+    pub fn run_tracked(root: &Path, run: impl FnOnce() -> Output) -> Output {
+        fs::create_dir_all(root.join("host/audit")).unwrap();
+        let previous_count = read_ops(root).len();
+        let output = run();
+        assert_sync_creds_ops(root, previous_count);
+        output
+    }
+}
+
+#[cfg(unix)]
 mod vertex_tests {
 
+    use super::ops_fixture::run_tracked;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
@@ -23,20 +75,22 @@ mod vertex_tests {
         let alternate_src = source.join(".pi/vertex-key");
         let key_dest = host.join("creds/pi/vertex-key");
         let ctl = || {
-            Command::new("bash")
-                .arg(repo_root().join("scripts/container/thala-ctl"))
-                .args(["sync-creds", "--harness", "pi-vertex"])
-                .env_clear()
-                .env("PATH", "/usr/bin:/bin")
-                .env("HOME", temp.path())
-                .env("THALA_HOST_ROOT", &host)
-                .env("THALA_CREDENTIAL_SOURCE", &source)
-                .env("THALA_CONTAINER", "thala-ci-vendor-none")
-                .env("THALA_HOST_DISK_PATHS", temp.path())
-                .env("THALA_HOST_DISK_CRITICAL_GIB", "0")
-                .env("THALA_HOST_DISK_HYSTERESIS_GIB", "0")
-                .output()
-                .unwrap()
+            run_tracked(temp.path(), || {
+                Command::new("bash")
+                    .arg(repo_root().join("scripts/container/thala-ctl"))
+                    .args(["sync-creds", "--harness", "pi-vertex"])
+                    .env_clear()
+                    .env("PATH", "/usr/bin:/bin")
+                    .env("HOME", temp.path())
+                    .env("THALA_HOST_ROOT", &host)
+                    .env("THALA_CREDENTIAL_SOURCE", &source)
+                    .env("THALA_CONTAINER", "thala-ci-vendor-none")
+                    .env("THALA_HOST_DISK_PATHS", temp.path())
+                    .env("THALA_HOST_DISK_CRITICAL_GIB", "0")
+                    .env("THALA_HOST_DISK_HYSTERESIS_GIB", "0")
+                    .output()
+                    .unwrap()
+            })
         };
 
         // 合法 key 的上下界、字元集，以及一般文字檔的 LF / CRLF 結尾。
@@ -134,20 +188,22 @@ mod vertex_tests {
         fs::create_dir_all(source.join("pi")).unwrap();
 
         let ctl = |args: &[&str]| {
-            Command::new("bash")
-                .arg(repo_root().join("scripts/container/thala-ctl"))
-                .args(args)
-                .env_clear()
-                .env("PATH", "/usr/bin:/bin")
-                .env("HOME", temp.path())
-                .env("THALA_HOST_ROOT", &host)
-                .env("THALA_CREDENTIAL_SOURCE", &source)
-                .env("THALA_CONTAINER", "thala-ci-vendor-none")
-                .env("THALA_HOST_DISK_PATHS", temp.path())
-                .env("THALA_HOST_DISK_CRITICAL_GIB", "0")
-                .env("THALA_HOST_DISK_HYSTERESIS_GIB", "0")
-                .output()
-                .unwrap()
+            run_tracked(temp.path(), || {
+                Command::new("bash")
+                    .arg(repo_root().join("scripts/container/thala-ctl"))
+                    .args(args)
+                    .env_clear()
+                    .env("PATH", "/usr/bin:/bin")
+                    .env("HOME", temp.path())
+                    .env("THALA_HOST_ROOT", &host)
+                    .env("THALA_CREDENTIAL_SOURCE", &source)
+                    .env("THALA_CONTAINER", "thala-ci-vendor-none")
+                    .env("THALA_HOST_DISK_PATHS", temp.path())
+                    .env("THALA_HOST_DISK_CRITICAL_GIB", "0")
+                    .env("THALA_HOST_DISK_HYSTERESIS_GIB", "0")
+                    .output()
+                    .unwrap()
+            })
         };
 
         let creds = host.join("creds");
@@ -331,6 +387,7 @@ mod vertex_tests {
 #[cfg(unix)]
 mod copilot_tests {
 
+    use super::ops_fixture::run_tracked;
     use std::fs;
     use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
     use std::path::Path;
@@ -348,7 +405,7 @@ mod copilot_tests {
             fs::create_dir(&bin).unwrap();
             // Only local filesystem tools are available; no network client or real AI CLI.
             for tool in [
-                "awk", "bash", "basename", "cat", "chmod", "cp", "df", "dirname", "mkdir",
+                "awk", "bash", "basename", "cat", "chmod", "cp", "df", "dirname", "flock", "mkdir",
                 "mktemp", "mv", "python3", "rm", "sed", "unlink",
             ] {
                 symlink(Path::new("/usr/bin").join(tool), bin.join(tool)).unwrap();
@@ -366,24 +423,28 @@ mod copilot_tests {
             write(bin.join("docker"), b"#!/bin/bash\nexit 1\n");
             fs::set_permissions(bin.join("docker"), fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let output = Command::new("/bin/bash")
-            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/container/thala-ctl"))
-            .args(args)
-            .env_clear()
-            .env("PATH", &bin)
-            .env("HOME", root.join("home"))
-            .env("XDG_CONFIG_HOME", root.join("home/.config"))
-            .env("GH_CONFIG_DIR", root.join("home/.config/gh"))
-            .env("TMPDIR", root)
-            .env("EXTERNAL_CALLS", root.join("external-calls"))
-            .env("THALA_HOST_ROOT", root.join("host"))
-            .env("THALA_CREDENTIAL_SOURCE", root.join("source"))
-            .env("THALA_CONTAINER", "thala-fixture-none")
-            .env("THALA_HOST_DISK_PATHS", root)
-            .env("THALA_HOST_DISK_CRITICAL_GIB", "0")
-            .env("THALA_HOST_DISK_HYSTERESIS_GIB", "0")
-            .output()
-            .unwrap();
+        let output = run_tracked(root, || {
+            Command::new("/bin/bash")
+                .arg(
+                    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/container/thala-ctl"),
+                )
+                .args(args)
+                .env_clear()
+                .env("PATH", &bin)
+                .env("HOME", root.join("home"))
+                .env("XDG_CONFIG_HOME", root.join("home/.config"))
+                .env("GH_CONFIG_DIR", root.join("home/.config/gh"))
+                .env("TMPDIR", root)
+                .env("EXTERNAL_CALLS", root.join("external-calls"))
+                .env("THALA_HOST_ROOT", root.join("host"))
+                .env("THALA_CREDENTIAL_SOURCE", root.join("source"))
+                .env("THALA_CONTAINER", "thala-fixture-none")
+                .env("THALA_HOST_DISK_PATHS", root)
+                .env("THALA_HOST_DISK_CRITICAL_GIB", "0")
+                .env("THALA_HOST_DISK_HYSTERESIS_GIB", "0")
+                .output()
+                .unwrap()
+        });
         assert!(!root.join("external-calls").exists());
         // Neither sync-creds nor a login client may write credential logs.
         assert!(!root.join("host/logs").exists());

@@ -57,37 +57,15 @@ impl std::fmt::Display for AgentError {
 
 impl std::error::Error for AgentError {}
 
-pub trait DiscoveryProfiles {
-    fn profiles(&self) -> &[ApiProfileRecord];
-}
-
-impl DiscoveryProfiles for Option<&ApiProfileRecord> {
-    fn profiles(&self) -> &[ApiProfileRecord] {
-        self.map_or(&[], std::slice::from_ref)
-    }
-}
-
-impl DiscoveryProfiles for &[ApiProfileRecord] {
-    fn profiles(&self) -> &[ApiProfileRecord] {
-        self
-    }
-}
-
-impl<const N: usize> DiscoveryProfiles for &[ApiProfileRecord; N] {
-    fn profiles(&self) -> &[ApiProfileRecord] {
-        *self
-    }
-}
-
 impl dyn AgentPort {
-    pub fn discover<P: DiscoveryProfiles>(
+    pub fn discover(
         &self,
         table: &HarnessCommandTable,
         runner: &dyn CommandRunPort,
-        profiles: P,
+        profiles: &[ApiProfileRecord],
         credential_home: &Path,
     ) -> DiscoveryRecord {
-        self.discover_profiles(table, runner, profiles.profiles(), credential_home)
+        self.discover_profiles(table, runner, profiles, credential_home)
     }
 }
 

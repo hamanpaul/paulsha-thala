@@ -145,7 +145,7 @@ pub(crate) fn session_model_from_event(
         })
 }
 
-/// 從 assistant.message 事件中提取實際回答模型（/data/model）。
+/// 從 assistant.message 事件中提取實際回答模型（未設指標時為 /data/model；設定指標時只採用指標）。
 pub(crate) fn response_model_from_event(
     event: &serde_json::Value,
     identity_pointer: Option<&str>,
@@ -153,21 +153,23 @@ pub(crate) fn response_model_from_event(
     if event.get("type").and_then(serde_json::Value::as_str) != Some("assistant.message") {
         return None;
     }
-    if let Some(pointer) = identity_pointer {
-        let (event_type, json_ptr) = pointer
-            .split_once(':')
-            .map_or((None, pointer), |(event, ptr)| (Some(event), ptr));
-        if event_type.is_none() || event_type == Some("assistant.message") {
-            if let Some(val) = event.pointer(json_ptr).and_then(serde_json::Value::as_str) {
-                let trimmed = val.trim();
-                if !trimmed.is_empty() {
-                    return Some(trimmed.to_owned());
-                }
-            }
-        }
+    let Some(pointer) = identity_pointer else {
+        return event
+            .pointer("/data/model")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_owned);
+    };
+    // 設定指標時只採用指標：指標不適用此事件或取不到值即回 None，不退回 /data/model（審查 #5）。
+    let (event_type, json_ptr) = pointer
+        .split_once(':')
+        .map_or((None, pointer), |(event, ptr)| (Some(event), ptr));
+    if event_type.is_some_and(|kind| kind != "assistant.message") {
+        return None;
     }
     event
-        .pointer("/data/model")
+        .pointer(json_ptr)
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .filter(|m| !m.is_empty())
@@ -911,6 +913,50 @@ mod tests {
                 .failure_markers
                 .contains(&FailureMarker::RateLimited),
             "429 inside an answer or a task summary must not be classified as rate limited"
+        );
+    }
+
+    /// 審查 #5：設定 identity_pointer 時只採用該指標，不得退回 /data/model。
+    #[test]
+    fn test_copilot_answer_model_pointer_has_no_data_model_fallback() {
+        let msg_event = serde_json::json!({
+            "type": "assistant.message",
+            "data": {
+                "content": "done",
+                "model": "mai-code-1.1-flash"
+            }
+        });
+        // 指標指向的欄位不存在 → None，即使 /data/model 有值。
+        assert_eq!(
+            observed_model_from_event(&msg_event, Some("assistant.message:/data/observedModel")),
+            None
+        );
+        // 指標指向其他事件型別 → 對此回答事件不適用，回 None。
+        assert_eq!(
+            observed_model_from_event(&msg_event, Some("session.start:/data/model")),
+            None
+        );
+
+        let observed_event = serde_json::json!({
+            "type": "assistant.message",
+            "data": {
+                "content": "done",
+                "model": "mai-code-1.1-flash",
+                "observedModel": "mai-code-1.1-pro"
+            }
+        });
+        // 指標有值 → 採用指標值（而非 /data/model）。
+        assert_eq!(
+            observed_model_from_event(
+                &observed_event,
+                Some("assistant.message:/data/observedModel")
+            ),
+            Some("mai-code-1.1-pro".into())
+        );
+        // 未設定指標 → 維持既有行為，退回 /data/model。
+        assert_eq!(
+            observed_model_from_event(&msg_event, None),
+            Some("mai-code-1.1-flash".into())
         );
     }
 

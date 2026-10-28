@@ -141,6 +141,62 @@ impl WrapperHarness {
     }
 }
 
+/// 審查 #6（m5-owner-40）：API key 模式不需 project／location，但 owner 設定的
+/// GOOGLE_CLOUD_LOCATION（us-central1 再現 404 時改為 global）必須照傳給 pi；未設時不得補上。
+#[test]
+fn s17_1_pi_vertex_api_key_mode_passes_owner_location_through() {
+    let harness = WrapperHarness::new();
+    let home = harness.home_dir();
+    let api_key = "AIzaSyD-1234567890abcdefghijklmnop";
+    fs::write(home.join("pi/vertex-key"), format!("{api_key}\n")).unwrap();
+    let args = [
+        "--provider",
+        "google-vertex",
+        "--model",
+        "gemini-4-argon",
+        "--mode",
+        "json",
+    ];
+
+    // (a) owner 設 global → 子程序環境含 GOOGLE_CLOUD_LOCATION=global；project 仍被移除。
+    let (output_a, env_a, argv_a, _) = harness.run(
+        &args,
+        &[
+            ("GOOGLE_CLOUD_PROJECT", "stale-project"),
+            ("GOOGLE_CLOUD_LOCATION", "global"),
+        ],
+    );
+    assert!(
+        output_a.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output_a.stderr)
+    );
+    let env_map_a = env_a.expect("probe should have executed for valid API key");
+    sp2::assert_vertex_client(&env_map_a, &argv_a);
+    assert_eq!(
+        env_map_a.get("GOOGLE_CLOUD_LOCATION").map(String::as_str),
+        Some("global")
+    );
+    assert!(!env_map_a.contains_key("GOOGLE_CLOUD_PROJECT"));
+    assert_eq!(
+        env_map_a.get("GOOGLE_CLOUD_API_KEY").map(String::as_str),
+        Some(api_key)
+    );
+
+    // (b) owner 未設 LOCATION → 子程序環境不含 GOOGLE_CLOUD_LOCATION。
+    let (output_b, env_b, argv_b, _) =
+        harness.run(&args, &[("GOOGLE_CLOUD_PROJECT", "stale-project")]);
+    assert!(
+        output_b.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output_b.stderr)
+    );
+    let env_map_b = env_b.expect("probe should have executed for valid API key");
+    sp2::assert_vertex_client(&env_map_b, &argv_b);
+    assert!(!env_map_b.contains_key("GOOGLE_CLOUD_LOCATION"));
+    assert!(!env_map_b.contains_key("GOOGLE_CLOUD_PROJECT"));
+}
+
 /// F-VTX5: fake pi 記錄環境與 argv → key 只在 SP2 確認的變數；argv／stderr 無 key。
 #[test]
 fn s17_1_pi_wrapper_maps_endpoint_env_without_argv_secret() {
@@ -184,7 +240,11 @@ fn s17_1_pi_wrapper_maps_endpoint_env_without_argv_secret() {
     );
     assert!(!env_map_a.contains_key("GOOGLE_APPLICATION_CREDENTIALS"));
     assert!(!env_map_a.contains_key("GOOGLE_CLOUD_PROJECT"));
-    assert!(!env_map_a.contains_key("GOOGLE_CLOUD_LOCATION"));
+    // API key 模式保留 owner 設定的 LOCATION（審查 #6；m5-owner-40）
+    assert_eq!(
+        env_map_a.get("GOOGLE_CLOUD_LOCATION").map(String::as_str),
+        Some("stale-location")
+    );
     assert!(!env_map_a.contains_key("ANTHROPIC_AUTH_TOKEN"));
     assert_eq!(env_map_a.get("PI_OFFLINE").map(String::as_str), Some("1"));
     assert!(

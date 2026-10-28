@@ -8,7 +8,9 @@
 #   google-vertex 分支：
 #     pi/vertex-key    服務帳號 JSON（首字元 `{`，且含 type=service_account，否則拒絕）→ GOOGLE_APPLICATION_CREDENTIALS 指向該檔；
 #                      GOOGLE_CLOUD_PROJECT 與 GOOGLE_CLOUD_LOCATION 必須已由 launch.env 提供。
-#                      或 express API key（單行 [A-Za-z0-9._~+/=-]{16,512}）→ GOOGLE_CLOUD_API_KEY。
+#                      或 express API key（單行 [A-Za-z0-9._~+/=-]{16,512}）→ GOOGLE_CLOUD_API_KEY；
+#                      此模式不需 project，只移除 GOOGLE_CLOUD_PROJECT 與 GOOGLE_APPLICATION_CREDENTIALS；
+#                      launch.env 若提供 GOOGLE_CLOUD_LOCATION（例如 us-central1 再現 404 時的 global）則原樣保留（m5-owner-40）。
 # 不寫入 argv 或 log；M4 只支援 Anthropic 官方端點（profile 的 base_url 不傳給 pi）。
 set -eu
 config_invalid() {
@@ -60,7 +62,8 @@ if [ "$provider" = "google-vertex" ]; then
     fi
     GOOGLE_CLOUD_API_KEY="$(tr -d '\r\n' < "$vertex_key_file")"
     export GOOGLE_CLOUD_API_KEY
-    unset GOOGLE_CLOUD_PROJECT GOOGLE_CLOUD_LOCATION GOOGLE_APPLICATION_CREDENTIALS || true
+    # API key 模式不需 project；owner 設定的 GOOGLE_CLOUD_LOCATION 保留（審查 #6；m5-owner-40）
+    unset GOOGLE_CLOUD_PROJECT GOOGLE_APPLICATION_CREDENTIALS || true
   fi
 else
   # 既有 Anthropic 行為（逐字不改）

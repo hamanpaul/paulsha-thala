@@ -6097,6 +6097,12 @@ fn m5_tier_exclusion(
         return None;
     }
     if stage.persona == Persona::Builder {
+        let Some(tier_set) = facts.resources.capability_tiers.as_ref() else {
+            return Some(TIER_UNKNOWN);
+        };
+        if crate::capability::tier_of(tier_set, model).is_none() {
+            return Some(TIER_UNKNOWN);
+        }
         let independence = match (&facts.workflow.kind, &facts.workflow.params) {
             (WorkflowKind::CrossValidation, KindParams::CrossValidation { independence, .. }) => {
                 *independence

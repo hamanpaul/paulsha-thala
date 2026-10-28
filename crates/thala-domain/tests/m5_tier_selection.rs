@@ -599,6 +599,39 @@ fn m5_tier_trace_downgraded_from_absent_without_known_tier_exclusion() {
 }
 
 #[test]
+fn s16_unknown_builder_tier_is_excluded_as_tier_unknown() {
+    let unknown_builder = model("codex", "gpt-6-luna");
+    let mut facts = builder_facts("tier-unknown-builder-exclusion", owner_63_tiers());
+    facts.authorization.allowed_agent_models = vec![unknown_builder.clone()];
+
+    let step = derive(&facts);
+    assert!(
+        stage_trace(&step, "build")
+            .excluded
+            .contains(&(unknown_builder, "tier：tier 未知".to_owned())),
+        "表內無 builder 時 exclusion 原因應是 TIER_UNKNOWN，trace: {:?}",
+        stage_trace(&step, "build")
+    );
+}
+
+#[test]
+fn s16_unloaded_tier_set_builder_is_excluded_as_tier_unknown() {
+    let unknown_builder = model("codex", "gpt-6-luna");
+    let mut facts = builder_facts("tier-unloaded-builder-exclusion", owner_63_tiers());
+    facts.resources.capability_tiers = None;
+    facts.authorization.allowed_agent_models = vec![unknown_builder.clone()];
+
+    let step = derive(&facts);
+    assert!(
+        stage_trace(&step, "build")
+            .excluded
+            .contains(&(unknown_builder, "tier：tier 未知".to_owned())),
+        "tier 表未載入時 exclusion 原因應是 TIER_UNKNOWN，trace: {:?}",
+        stage_trace(&step, "build")
+    );
+}
+
+#[test]
 fn m5_tier_trace_absent_when_rule_disabled() {
     let mut facts = builder_facts("tier-trace-disabled", owner_63_tiers());
     facts.authorization.allowed_agent_models = vec![haiku(), argon()];

@@ -2305,13 +2305,25 @@ pub(crate) fn collect_for_harness(
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
     crate::agents::strip_skill_reporting_keys(&mut payload);
-    let observed_agent_model = identity_pointer
-        .filter(|_| stdout_read_ok)
-        .and_then(|pointer| {
-            observed_model_from_protocol(harness, pointer, &stdout_facts, stdout_path, payload_path)
-        })
-        .map(|observed| normalize_observed_model(observed, model_aliases));
-    if !stdout_facts.output_nonempty && stderr.is_empty() && payload.is_none() {
+    let observed_agent_model = if stdout_facts.copilot_malformed_event {
+        None
+    } else {
+        identity_pointer
+            .filter(|_| stdout_read_ok)
+            .and_then(|pointer| {
+                observed_model_from_protocol(
+                    harness,
+                    pointer,
+                    &stdout_facts,
+                    stdout_path,
+                    payload_path,
+                )
+            })
+            .map(|observed| normalize_observed_model(observed, model_aliases))
+    };
+    if stdout_facts.copilot_malformed_event
+        || (!stdout_facts.output_nonempty && stderr.is_empty() && payload.is_none())
+    {
         failure_markers.insert(FailureMarker::OutputUnparseable);
     }
     crate::agents::CollectedFacts {
@@ -2338,6 +2350,7 @@ struct ProtocolFacts {
     copilot_model: Option<String>,
     copilot_response_seen: bool,
     copilot_identity_invalid: bool,
+    copilot_malformed_event: bool,
     failure_markers: BTreeSet<FailureMarker>,
     rate_limit_retry_after_secs: Option<u64>,
 }
@@ -2369,8 +2382,17 @@ fn scan_protocol_stdout(
         if let Ok(event) = serde_json::from_slice::<serde_json::Value>(&line) {
             record_protocol_event(&mut facts, harness, identity_pointer, &event, markers, now);
         } else if harness == HarnessKind::Copilot {
-            // 非 JSON 的 stdout 是診斷文字（fake 的 `429 rate limit`）。回答在 JSON 事件裡，不在這裡掃。
-            record_copilot_plain_diagnostic(&mut facts, &line, markers);
+            let starts_like_json = line
+                .iter()
+                .copied()
+                .find(|byte| !byte.is_ascii_whitespace())
+                .is_some_and(|byte| matches!(byte, b'{' | b'['));
+            if starts_like_json {
+                facts.copilot_malformed_event = true;
+            } else {
+                // 非 JSON 的 stdout 是診斷文字（fake 的 `429 rate limit`）。回答在 JSON 事件裡，不在這裡掃。
+                record_copilot_plain_diagnostic(&mut facts, &line, markers);
+            }
         }
         line.clear();
     }
@@ -3487,6 +3509,52 @@ mod tests {
             &payload_path,
         );
         assert_eq!(collected.observed_agent_model, None);
+    }
+
+    #[test]
+    fn c5_copilot_malformed_json_fails_closed_but_plain_rate_limit_stays_classified() {
+        let directory = tempfile::tempdir().unwrap();
+        let identity_pointer = Some(crate::agents::copilot::COPILOT_IDENTITY_POINTER);
+        let markers = [("rate limit".to_owned(), FailureMarker::RateLimited)];
+        let collect = |stdout: &[u8]| {
+            let (stdout_path, stderr_path, payload_path) =
+                write_collection_fixture(directory.path(), directory.path(), stdout, b"{}");
+            collect_for_harness(
+                HarnessKind::Copilot,
+                identity_pointer,
+                &markers,
+                &[],
+                &stdout_path,
+                &stderr_path,
+                &payload_path,
+            )
+        };
+
+        let valid_then_truncated = collect(
+            concat!(
+                "{\"type\":\"assistant.message\",\"data\":{\"model\":\"mai-code-1.1-flash\"}}\n",
+                "{\"type\":\"assistant.message\",\"data\":{\"model\":\"other\"\n",
+            )
+            .as_bytes(),
+        );
+        assert_eq!(valid_then_truncated.observed_agent_model, None);
+        assert!(valid_then_truncated
+            .failure_markers
+            .contains(&FailureMarker::OutputUnparseable));
+
+        let plain_rate_limit = collect(b"429 rate limit\n");
+        assert!(plain_rate_limit
+            .failure_markers
+            .contains(&FailureMarker::RateLimited));
+        assert!(!plain_rate_limit
+            .failure_markers
+            .contains(&FailureMarker::OutputUnparseable));
+
+        let malformed_only = collect(b"  {\n");
+        assert_eq!(malformed_only.observed_agent_model, None);
+        assert!(malformed_only
+            .failure_markers
+            .contains(&FailureMarker::OutputUnparseable));
     }
 
     #[test]

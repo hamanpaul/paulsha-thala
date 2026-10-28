@@ -66,6 +66,25 @@ fn table(revision: &str, haiku_tier: CapabilityTierKind) -> CapabilityTierSetRec
     }
 }
 
+#[cfg(target_os = "linux")]
+fn selection_table(
+    revision: &str,
+    entries: &[(&AgentModel, CapabilityTierKind)],
+) -> CapabilityTierSetRecord {
+    CapabilityTierSetRecord {
+        revision: revision.into(),
+        entries: entries
+            .iter()
+            .map(|(agent_model, tier)| ModelCapabilityRecord {
+                agent_model: (*agent_model).clone(),
+                tier: *tier,
+                evidence_source: CapabilityEvidenceKind::OwnerAssignment,
+                evidence_revision: revision.into(),
+            })
+            .collect(),
+    }
+}
+
 fn count(conn: &rusqlite::Connection) -> usize {
     load_capability_tier_sets(conn).unwrap().len()
 }
@@ -533,25 +552,60 @@ fn codex_discovery(model: &str) -> thala_domain::agent::DiscoveryRecord {
     }
 }
 
-/// Poll the selection trace until the tier record appears (or the deadline elapses).
+/// Poll one claim and stage so a planning or unrelated stage trace cannot satisfy an assertion.
 #[cfg(target_os = "linux")]
-fn tier_trace_after_dispatch(
+fn tier_trace_for_claim_stage(
     connection: &thala_store::connection::Connection,
-    job_ref: &thala_domain::job::JobRef,
-) -> thala_domain::resource::FallbackTrace {
+    claim_id: &str,
+    stage_id: &str,
+    revision: &str,
+) -> (
+    thala_domain::job::JobRef,
+    thala_domain::resource::FallbackTrace,
+) {
     use std::time::{Duration, Instant};
+
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        if let Some(trace) =
-            thala_store::facts::load_job_selection_trace(connection, job_ref).unwrap()
-        {
-            if trace.tier.is_some() {
-                return trace;
+        let rows: Vec<(String, u32, String)> = connection
+            .prepare(
+                "SELECT trace.job_id, trace.attempt, trace.trace_json
+                 FROM job_selection_traces AS trace
+                 JOIN jobs ON jobs.job_id = trace.job_id AND jobs.attempt = trace.attempt
+                 WHERE jobs.claim_id = ?1 AND jobs.stage_id = ?2
+                 ORDER BY jobs.created_seq, trace.job_id, trace.attempt",
+            )
+            .unwrap()
+            .query_map([claim_id, stage_id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        for (job_id, attempt, trace_json) in rows {
+            let Ok(trace) =
+                serde_json::from_str::<thala_domain::resource::FallbackTrace>(&trace_json)
+            else {
+                continue;
+            };
+            if trace
+                .tier
+                .as_ref()
+                .is_some_and(|tier| tier.tier_set_revision == revision)
+            {
+                return (
+                    thala_domain::job::JobRef {
+                        job: thala_domain::ids::JobId::from(job_id),
+                        attempt,
+                    },
+                    trace,
+                );
             }
         }
         assert!(
             Instant::now() < deadline,
-            "selection trace never recorded a tier"
+            "tier trace for claim {claim_id} stage {stage_id} revision {revision} was not recorded; {}",
+            job_debug_report(connection, claim_id)
         );
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -565,13 +619,39 @@ fn s16_tier_trace_recorded_in_selection_trace() {
     use thala_domain::capability::{CapabilityTierKind, ReviewerTierRuleKind};
     use thala_domain::ids::CommitId;
 
+    let high = AgentModel {
+        harness: "codex".into(),
+        model: "gpt-6-astra".into(),
+    };
+    let builder = AgentModel {
+        harness: "codex".into(),
+        model: "gpt-6-luna".into(),
+    };
+    let reviewer = AgentModel {
+        harness: "codex".into(),
+        model: "gpt-6.1-sol".into(),
+    };
+
     let runtime = common::TestRuntime::new().expect("isolated runtime");
     let mut config = common::daemon_config(&runtime).expect("daemon config");
     config.tick_interval_ms = 10;
     config.reviewer_tier_rule = ReviewerTierRuleKind::ReviewerAboveBuilder;
-    config.capability_tiers = Some(table("m5-owner-63", CapabilityTierKind::Tier1));
+    // This synthetic Codex matrix drives the fake harness through the tier rule; it is not the
+    // m5-owner-63 production table (Codex is outside the owner trial).
+    config.capability_tiers = Some(selection_table(
+        "fixture-tier-selection",
+        &[
+            (&high, CapabilityTierKind::Tier3),
+            (&builder, CapabilityTierKind::Tier1),
+            (&reviewer, CapabilityTierKind::Tier2),
+        ],
+    ));
     let scenario = runtime
-        .write_scenario(&serde_json::json!({"paid_call": false}))
+        .write_scenario(&serde_json::json!({
+            "paid_call": false,
+            "write_file": "m5-tier-selection-output.txt",
+            "write_content": "candidate for tier trace review\n"
+        }))
         .expect("fake harness scenario");
     common::launch::add_fake_harness_environment(
         &mut config,
@@ -586,19 +666,17 @@ fn s16_tier_trace_recorded_in_selection_trace() {
         .expect("repository has a head commit")
         .expect("test repository has a commit");
     let connection = common::launch::open_test_store(&runtime).expect("initialize store");
-    let model = thala_testkit::builders::ClaimFactsBuilder::new("claim-tier-model")
-        .build()
-        .authorization
-        .allowed_agent_models
-        .iter()
-        .find(|model| model.harness == "codex")
-        .expect("fixture authorizes codex")
-        .model
-        .clone();
-    let discovery = codex_discovery(&model);
+    let mut discovery = codex_discovery(&high.model);
+    discovery.available_models = vec![
+        high.model.clone(),
+        builder.model.clone(),
+        reviewer.model.clone(),
+    ];
 
     let mut facts = thala_testkit::builders::ClaimFactsBuilder::new("claim-tier-trace").build();
     facts.authorization.same_uid_opt_in = true;
+    facts.authorization.allowed_agent_models =
+        vec![high.clone(), builder.clone(), reviewer.clone()];
     let _job = common::wp7::install_ready_builder_claim(
         &connection,
         &mut facts,
@@ -621,20 +699,31 @@ fn s16_tier_trace_recorded_in_selection_trace() {
     );
 
     let mut daemon = common::daemon::spawn_daemon(&runtime, &config).expect("start real daemon");
-    // The Core derives its own job id from the plan digest, so the trace lands on the dispatched
-    // current job rather than the seeded Ready row. Poll the durable trace for that revision.
-    let (job_id, attempt) = tier_trace_recorded(&connection, "m5-owner-63");
-    let job_ref = thala_domain::job::JobRef {
-        job: thala_domain::ids::JobId::from(job_id),
-        attempt,
-    };
-    let trace = tier_trace_after_dispatch(&connection, &job_ref);
+    let (job_ref, trace) = tier_trace_for_claim_stage(
+        &connection,
+        "claim-tier-trace",
+        "build",
+        "fixture-tier-selection",
+    );
     let tier = trace
         .tier
         .clone()
         .expect("dispatch records a tier selection trace");
-    assert_eq!(tier.tier_set_revision, "m5-owner-63");
+    assert_eq!(tier.tier_set_revision, "fixture-tier-selection");
     assert_eq!(tier.rule, ReviewerTierRuleKind::ReviewerAboveBuilder);
+    assert_eq!(tier.downgraded_from.as_ref(), Some(&high));
+    let claim_facts = thala_store::facts::load_claim_facts(
+        &connection,
+        &thala_domain::ids::ClaimId::from("claim-tier-trace"),
+    )
+    .expect("load dispatched claim facts");
+    let job = claim_facts
+        .jobs
+        .iter()
+        .find(|job| job.r#ref == job_ref)
+        .expect("tier trace belongs to a persisted build job");
+    assert_eq!(job.stage.as_ref(), "build");
+    assert_eq!(job.agent_model, builder);
     let json: serde_json::Value = serde_json::to_value(&trace).expect("trace is serializable");
     assert!(
         json.as_object().expect("object trace").contains_key("tier"),
@@ -665,8 +754,7 @@ fn s16_tier_trace_recorded_in_selection_trace() {
         String::from_utf8_lossy(&output.stderr)
     );
     // 精確斷言 header 片段（revision ＋ 規則名）；此片段同時把顯示內容綁定到本次派工 job
-    //（revision m5-owner-63 即 tier_trace_recorded 為此 job 取到的那筆 trace）。
-    let expected_header = "tier 表 m5-owner-63（規則 reviewer_above_builder）";
+    let expected_header = "tier 表 fixture-tier-selection（規則 reviewer_above_builder）";
     assert!(
         text.contains(expected_header),
         "inspect job output must show the precise tier 表 line {expected_header}: {text}"
@@ -674,6 +762,65 @@ fn s16_tier_trace_recorded_in_selection_trace() {
     assert!(
         !text.contains("tier 表未載入"),
         "inspect job output must not report the table as unloaded: {text}"
+    );
+
+    let downgrade_line = "降級：跳過 codex/gpt-6-astra";
+    assert!(
+        text.contains(downgrade_line),
+        "inspect job output must show the downgraded_from line {downgrade_line}: {text}"
+    );
+
+    // The fake builder writes a candidate, so the same claim reaches the real review stage.
+    // Inspecting its dispatched reviewer job verifies that a useful tier verdict is rendered.
+    let (review_ref, review_trace) = tier_trace_for_claim_stage(
+        &connection,
+        "claim-tier-trace",
+        "review",
+        "fixture-tier-selection",
+    );
+    let review_tier = review_trace
+        .tier
+        .as_ref()
+        .expect("review dispatch records a tier selection trace");
+    assert_eq!(review_tier.builder.as_ref(), Some(&builder));
+    assert!(review_tier
+        .verdict_per_candidate
+        .iter()
+        .any(|(model, verdict)| {
+            model == &high
+                && matches!(
+                    verdict,
+                    thala_domain::capability::ReviewerTierVerdict::Satisfied {
+                        builder: CapabilityTierKind::Tier1,
+                        reviewer: CapabilityTierKind::Tier3,
+                    }
+                )
+        }));
+    let output = common::cli::run(
+        &runtime,
+        &config,
+        &[
+            "inspect",
+            "--claim",
+            "claim-tier-trace",
+            &format!("{}@{}", review_ref.job, review_ref.attempt),
+            "--text",
+        ],
+    )
+    .expect("inspect dispatched reviewer job");
+    assert!(
+        output.status.success(),
+        "inspect reviewer job exited non-zero: {output:?}"
+    );
+    let review_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let verdict_line = "tier codex/gpt-6-astra：合格 Tier3>Tier1";
+    assert!(
+        review_text.contains(verdict_line),
+        "inspect job output must show the reviewer verdict line {verdict_line}: {review_text}"
     );
 
     let _ = daemon.kill();
@@ -1054,9 +1201,8 @@ fn m5_container_default_config_has_owner_tier_table() {
 
 /// F-TIER10（Linux）：copilot 不可用、raw 照走時不寫介入紀錄。
 ///
-/// m5-owner-39 裁決：copilot 不可用（停用／额度耗盡／429 冷卻）不算介入，wall clock（raw）照
-/// 走。本子任務（審查 finding #8）在 daemon 層驗收：copilot 授權但耗盡、builder 選.codex 真派
-/// 工後，`interventions` 表沒有新增列。
+/// m5-owner-39 裁決：copilot 不可用（停用／額度耗盡／429 冷卻）不算介入，wall clock（raw）照
+/// 走。授權順序讓 copilot 原本可先選；耗盡時實際改派 codex，並把 copilot 記在 fallback skipped。
 #[cfg(target_os = "linux")]
 #[test]
 fn s16_copilot_outage_does_not_record_intervention() {
@@ -1074,12 +1220,29 @@ fn s16_copilot_outage_does_not_record_intervention() {
         harness: "codex".into(),
         model: "gpt-6-luna".into(),
     };
+    let argon = AgentModel {
+        harness: "pi".into(),
+        model: "gemini-4-argon".into(),
+    };
+    let sonnet = AgentModel {
+        harness: "claude".into(),
+        model: "claude-sonnet-5-5".into(),
+    };
 
     let runtime = common::TestRuntime::new().expect("isolated runtime");
     let mut config = common::daemon_config(&runtime).expect("daemon config");
     config.tick_interval_ms = 10;
     config.reviewer_tier_rule = ReviewerTierRuleKind::ReviewerAboveBuilder;
-    config.capability_tiers = Some(table("m5-owner-63", CapabilityTierKind::Tier1));
+    // Codex is intentionally fixture-only here so the exhausted Copilot can fall back to it.
+    config.capability_tiers = Some(selection_table(
+        "fixture-tier-selection",
+        &[
+            (&copilot, CapabilityTierKind::Tier1),
+            (&codex, CapabilityTierKind::Tier1),
+            (&argon, CapabilityTierKind::Tier2),
+            (&sonnet, CapabilityTierKind::Tier3),
+        ],
+    ));
     let scenario = runtime
         .write_scenario(&serde_json::json!({"paid_call": false}))
         .expect("fake harness scenario");
@@ -1101,8 +1264,9 @@ fn s16_copilot_outage_does_not_record_intervention() {
     let mut facts =
         thala_testkit::builders::ClaimFactsBuilder::new("claim-tier-copilot-outage").build();
     facts.authorization.same_uid_opt_in = true;
-    // copilot 授權但额度耗盡（不可用）；codex 可用。builder 照 codex 派工（raw 照走）。
-    facts.authorization.allowed_agent_models = vec![copilot.clone(), codex.clone()];
+    // copilot 優先、tier 合格但額度耗盡；argon 是可用的更高 tier reviewer，使 codex builder
+    // 仍合格。耗盡時 fallback 應跳過 copilot 並派 codex。
+    facts.authorization.allowed_agent_models = vec![copilot.clone(), codex.clone(), argon, sonnet];
     facts.resources.subscriptions = vec![SubscriptionAvailability {
         subscription: "copilot:mai-code-1.1-flash".into(),
         agent_model: copilot.clone(),
@@ -1138,14 +1302,31 @@ fn s16_copilot_outage_does_not_record_intervention() {
     );
 
     let mut daemon = common::daemon::spawn_daemon(&runtime, &config).expect("start real daemon");
-    // 真派工（raw 照走 codex）後，selection trace 應記下 m5-owner-63 的 tier 紀錄。
-    let (job_id, attempt) = tier_trace_recorded(&connection, "m5-owner-63");
-    let _ = thala_domain::job::JobRef {
-        job: thala_domain::ids::JobId::from(job_id),
-        attempt,
-    };
+    let (job_ref, trace) = tier_trace_for_claim_stage(
+        &connection,
+        "claim-tier-copilot-outage",
+        "build",
+        "fixture-tier-selection",
+    );
+    let facts = thala_store::facts::load_claim_facts(
+        &connection,
+        &thala_domain::ids::ClaimId::from("claim-tier-copilot-outage"),
+    )
+    .expect("load dispatched claim facts");
+    let job = facts
+        .jobs
+        .iter()
+        .find(|job| job.r#ref == job_ref)
+        .expect("tier trace belongs to a persisted job");
+    assert_eq!(job.agent_model, codex, "fallback should dispatch codex");
+    assert_eq!(trace.selected.as_ref(), Some(&codex));
+    assert_eq!(trace.candidates.first(), Some(&copilot));
+    assert!(
+        trace.skipped.iter().any(|skip| skip.agent_model == copilot),
+        "exhausted copilot must appear in FallbackTrace.skipped: {trace:?}"
+    );
 
-    // m5-owner-39：copilot 不可用不算介入。派工後 `interventions` 表應沒有任何介入列。
+    // m5-owner-39：copilot 不可用不算介入。
     assert!(
         load_interventions(&connection).unwrap().is_empty(),
         "copilot outage must not record an intervention after raw dispatch; {report}",

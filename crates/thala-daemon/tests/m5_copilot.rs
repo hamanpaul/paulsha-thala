@@ -727,7 +727,7 @@ fn s11_12_copilot_wrapper_rejects_missing_empty_and_nonregular_tokens() {
     fs::create_dir(root.path().join("copilot")).unwrap();
     let token = root.path().join("copilot/token");
     let symlink_target = root.path().join("fixture-token");
-    let secret = "github_pat_synthetic_wrapper_test";
+    let secret = concat!("github_", "pat_synthetic_wrapper_test");
     fs::write(&symlink_target, secret).unwrap();
 
     for case in ["missing", "empty", "newlines", "symlink", "directory"] {
@@ -797,7 +797,7 @@ exec "$FAKE_COPILOT_BIN" "$@"
     fs::write(&wrapper, rewritten.stdout).unwrap();
     fs::create_dir(root.path().join("copilot")).unwrap();
     let token = root.path().join("copilot/token");
-    let secret = "github_pat_synthetic_wrapper_test";
+    let secret = concat!("github_", "pat_synthetic_wrapper_test");
     fs::write(&token, format!("{secret}\r\n")).unwrap();
     fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
 

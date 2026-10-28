@@ -161,8 +161,19 @@ skew = read("clock_skew_secs")
 if re.fullmatch(r"[0-9]+", skew):
     facts["clock_skew_secs"] = int(skew)
 
+source_repo = None
+freeze_path = exit_dir / "freeze.json"
+if freeze_path.is_file() and not freeze_path.is_symlink():
+    try:
+        freeze = json.loads(freeze_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        freeze = None
+    candidate = freeze.get("source_repo") if isinstance(freeze, dict) else None
+    if isinstance(candidate, str) and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", candidate):
+        source_repo = candidate
+
 raw_issues = read("gh_issues")
-if raw_issues and not tainted(raw_issues):
+if source_repo and raw_issues and not tainted(raw_issues):
     try:
         rows = json.loads(raw_issues)
     except json.JSONDecodeError:
@@ -182,7 +193,7 @@ if raw_issues and not tainted(raw_issues):
             if issue in seen:
                 continue
             seen.add(issue)
-            keys.append({"repo": "hamanpaul/paulsha-thala", "issue": issue})
+            keys.append({"repo": source_repo, "issue": issue})
     if keys:
         facts["open_cohort_issues"] = keys
 
@@ -324,7 +335,7 @@ remedies = {
     "issue_supply": "以唯讀 token 對齊 m5-cohort open issue 與 docs/m5-exit/issues.json",
     "clock_skew": "對齊 host 與容器時鐘（差須 ≤2 秒）",
     "egress_sampler": "確認容器內 egress 取樣器最近 60 秒有樣本",
-    "trial_branch": "對齊 m5-trial／m5-inject tip 與 base commit，並補 BranchProtection 簽註",
+    "trial_branch": "對齊凍結的 trial_branch／inject_branch tip 與 base commit，並補 BranchProtection 簽註",
     "host_egress_capture": "thala-ctl m5 egress-capture status（最近 60 秒須有 conntrack 與 SNI）",
     "tier_coverage": "補齊 tier 表與合格 reviewer",
     "credential_scope": "thala-ctl sync-creds 離線形狀檢查，並補 CredentialScope 簽註",
@@ -513,8 +524,40 @@ thala_ctl_m5_check_vertex() {
 }
 
 thala_ctl_m5_collect() {
-  local work="$1" image="" value="" build_id="" path="" host_now="" ctr_now="" repo="" number="" line="" code=""
+  local work="$1" image="" value="" build_id="" path="" host_now="" ctr_now="" repo="" trial_branch="" inject_branch="" number="" line="" code=""
+  local -a freeze_fields=()
   mkdir -p "$work/in" docs/m5-exit
+  mapfile -t freeze_fields < <(python3 - docs/m5-exit/freeze.json 2>/dev/null <<'PY' || true
+import json, pathlib, re, sys
+
+path = pathlib.Path(sys.argv[1])
+try:
+    if path.is_symlink() or not path.is_file():
+        raise SystemExit(0)
+    data = json.loads(path.read_text(encoding="utf-8"))
+except (OSError, json.JSONDecodeError):
+    raise SystemExit(0)
+
+if not isinstance(data, dict):
+    raise SystemExit(0)
+repo = data.get("source_repo")
+trial_branch = data.get("trial_branch")
+inject_branch = data.get("inject_branch")
+if not isinstance(repo, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+    raise SystemExit(0)
+for branch in (trial_branch, inject_branch):
+    if not isinstance(branch, str) or not branch or any(ord(char) < 32 or ord(char) == 127 for char in branch):
+        raise SystemExit(0)
+print(repo)
+print(trial_branch)
+print(inject_branch)
+PY
+  )
+  if (( ${#freeze_fields[@]} == 3 )); then
+    repo="${freeze_fields[0]}"
+    trial_branch="${freeze_fields[1]}"
+    inject_branch="${freeze_fields[2]}"
+  fi
   image="${THALA_IMAGE:-}"
   if [[ -z "$image" ]]; then
     image="$(thala_ctl_probe_image 2>/dev/null || true)"
@@ -548,19 +591,9 @@ thala_ctl_m5_collect() {
   if [[ "$host_now" =~ ^[0-9]+$ && "$ctr_now" =~ ^[0-9]+$ ]]; then
     python3 -c 'import sys; print(abs(int(sys.argv[1]) - int(sys.argv[2])))' "$host_now" "$ctr_now" > "$work/in/clock_skew_secs"
   fi
-  gh issue list --repo hamanpaul/paulsha-thala --label m5-cohort --state open --limit 100 --json number > "$work/in/gh_issues" 2>/dev/null || true
-  repo="$(python3 -c '
-import json, re, sys
-path = sys.argv[1]
-try:
-    data = json.load(open(path, encoding="utf-8"))
-except Exception:
-    raise SystemExit(0)
-repo = data.get("source_repo") if isinstance(data, dict) else None
-if isinstance(repo, str) and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
-    print(repo)
-' docs/m5-exit/freeze.json 2>/dev/null || true)"
-  [[ -n "$repo" ]] || repo="hamanpaul/paulsha-thala"
+  if [[ -n "$repo" ]]; then
+    gh issue list --repo "$repo" --label m5-cohort --state open --limit 100 --json number > "$work/in/gh_issues" 2>/dev/null || true
+  fi
   number="$(python3 -c '
 import json, sys
 path = sys.argv[1]
@@ -577,7 +610,7 @@ for row in rows:
         print(int(number))
         break
 ' docs/m5-exit/issues.json 2>/dev/null || true)"
-  if [[ "$number" =~ ^[0-9]+$ ]]; then
+  if [[ -n "$repo" && "$number" =~ ^[0-9]+$ ]]; then
     # 只留狀態列。issue 內文不落檔。
     line="$(gh api -i "repos/${repo}/issues/${number}" 2>/dev/null | awk 'NR==1 { print; exit }' || true)"
     code="$(printf '%s\n' "$line" | awk '{ print $2 }')"
@@ -585,12 +618,18 @@ for row in rows:
       printf '%s' "$code" > "$work/in/follow_up_probe_status"
     fi
   fi
-  value="$(docker exec --user thala-core "${THALA_CONTAINER:-thala-runtime}" git -C /git rev-parse m5-trial 2>/dev/null || true)"
-  printf '%s' "$value" > "$work/in/trial_branch_tip"
-  value="$(docker exec --user thala-core "${THALA_CONTAINER:-thala-runtime}" git -C /git rev-parse m5-inject 2>/dev/null || true)"
-  printf '%s' "$value" > "$work/in/inject_branch_tip"
-  value="$(gh api "repos/hamanpaul/paulsha-thala/commits/m5-trial" --jq .sha 2>/dev/null || true)"
-  printf '%s' "$value" > "$work/in/github_trial_tip"
+  if [[ -n "$trial_branch" ]]; then
+    value="$(docker exec --user thala-core "${THALA_CONTAINER:-thala-runtime}" git -C /git rev-parse "$trial_branch" 2>/dev/null || true)"
+    printf '%s' "$value" > "$work/in/trial_branch_tip"
+  fi
+  if [[ -n "$inject_branch" ]]; then
+    value="$(docker exec --user thala-core "${THALA_CONTAINER:-thala-runtime}" git -C /git rev-parse "$inject_branch" 2>/dev/null || true)"
+    printf '%s' "$value" > "$work/in/inject_branch_tip"
+  fi
+  if [[ -n "$repo" && -n "$trial_branch" ]]; then
+    value="$(gh api "repos/${repo}/commits/${trial_branch}" --jq .sha 2>/dev/null || true)"
+    printf '%s' "$value" > "$work/in/github_trial_tip"
+  fi
   thala_ctl_egress_capture status > "$work/in/egress_status" 2>/dev/null || true
   thala_ctl_m5_check_flaky > "$work/in/flaky_prerequisite_merged" || true
   thala_ctl_m5_check_judgment > "$work/in/judgment" || true

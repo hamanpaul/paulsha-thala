@@ -2182,6 +2182,129 @@ fn preflight_check(view: &Value, kind: &str) -> (String, String) {
 }
 
 #[test]
+fn m5_pre1_host_collector_uses_frozen_repo_and_branch_names() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project");
+    let docs = project.join("docs/m5-exit");
+    fs::create_dir_all(&docs).unwrap();
+
+    let source_repo = "fixture-org/frozen-repo";
+    let trial_branch = "trial-renamed";
+    let inject_branch = "inject-renamed";
+    let base_commit = "1111111111111111111111111111111111111111";
+    fs::write(
+        docs.join("freeze.json"),
+        json!({
+            "source_repo": source_repo,
+            "trial_branch": trial_branch,
+            "inject_branch": inject_branch,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        docs.join("issues.json"),
+        json!([{"issue": {"issue": "42"}}]).to_string(),
+    )
+    .unwrap();
+
+    let work = root.path().join("work");
+    let call_log = root.path().join("calls.jsonl");
+    let script_path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/container/thala-ctl.d/m5.sh");
+    let script = r#"
+set -euo pipefail
+source "$1"
+work="$2"
+docker() {
+  printf 'docker|%s\n' "$*" >> "$THALA_TEST_CALL_LOG"
+  case "$*" in
+    'exec --user thala-core fixture-container date +%s') printf '2000000000\n' ;;
+    *"git -C /git rev-parse $THALA_TEST_TRIAL_BRANCH") printf '%s\n' "$THALA_TEST_BASE_COMMIT" ;;
+    *"git -C /git rev-parse $THALA_TEST_INJECT_BRANCH") printf '%s\n' "$THALA_TEST_BASE_COMMIT" ;;
+    *) return 1 ;;
+  esac
+}
+gh() {
+  printf 'gh|%s\n' "$*" >> "$THALA_TEST_CALL_LOG"
+  case "$*" in
+    "issue list --repo $THALA_TEST_SOURCE_REPO --label m5-cohort --state open --limit 100 --json number") printf '[{"number":42}]\n' ;;
+    "api -i repos/$THALA_TEST_SOURCE_REPO/issues/42") printf 'HTTP/2 200 OK\n' ;;
+    "api repos/$THALA_TEST_SOURCE_REPO/commits/$THALA_TEST_TRIAL_BRANCH --jq .sha") printf '%s\n' "$THALA_TEST_BASE_COMMIT" ;;
+    *) return 1 ;;
+  esac
+}
+crontab() { return 1; }
+thala_ctl_probe_image() { return 1; }
+thala_ctl_m5_min_disk() { printf '214748364800\n'; }
+thala_ctl_m5_container_count() { printf '0\n'; }
+thala_ctl_m5_capture_label() { printf '%s\n' "$THALA_TEST_BASE_COMMIT"; }
+thala_ctl_egress_capture() { printf '{}\n'; }
+thala_ctl_m5_check_flaky() { printf true; }
+thala_ctl_m5_check_judgment() { printf false; }
+thala_ctl_m5_check_vertex() { printf present; }
+thala_ctl_m5_collect "$work"
+thala_ctl_m5_write_facts "$work" > "$work/facts.json"
+"#;
+    let output = Command::new("bash")
+        .args(["-c", script, "m5-pre1"])
+        .arg(script_path)
+        .arg(&work)
+        .current_dir(&project)
+        .env_clear()
+        .env("HOME", root.path())
+        .env("PATH", "/usr/bin:/bin")
+        .env("THALA_HOST_ROOT", root.path())
+        .env("THALA_CONTAINER", "fixture-container")
+        .env("THALA_IMAGE", "")
+        .env("THALA_TEST_CALL_LOG", &call_log)
+        .env("THALA_TEST_SOURCE_REPO", source_repo)
+        .env("THALA_TEST_TRIAL_BRANCH", trial_branch)
+        .env("THALA_TEST_INJECT_BRANCH", inject_branch)
+        .env("THALA_TEST_BASE_COMMIT", base_commit)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "collector stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let facts: Value = serde_json::from_slice(&fs::read(work.join("facts.json")).unwrap()).unwrap();
+    assert_eq!(
+        facts["open_cohort_issues"],
+        json!([{"repo": source_repo, "issue": "42"}])
+    );
+    let calls = fs::read_to_string(&call_log).unwrap();
+    assert!(calls.contains(&format!(
+        "gh|issue list --repo {source_repo} --label m5-cohort --state open --limit 100 --json number"
+    )));
+    assert!(calls.contains(&format!(
+        "gh|api repos/{source_repo}/commits/{trial_branch} --jq .sha"
+    )));
+    for branch in [trial_branch, inject_branch] {
+        assert!(
+            calls.contains(&format!(
+                "docker|exec --user thala-core fixture-container git -C /git rev-parse {branch}"
+            )),
+            "collector must inspect frozen branch {branch}"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(work.join("in/trial_branch_tip")).unwrap(),
+        base_commit
+    );
+    assert_eq!(
+        fs::read_to_string(work.join("in/inject_branch_tip")).unwrap(),
+        base_commit
+    );
+    assert_eq!(
+        fs::read_to_string(work.join("in/github_trial_tip")).unwrap(),
+        base_commit
+    );
+}
+
+#[test]
 fn m5_pre1_readiness_all_pass_ready_true() {
     use thala_domain::trial::{evaluate_readiness, ReadinessOutcomeKind, ReadinessView};
     let site = Site::new(true);

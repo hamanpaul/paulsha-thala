@@ -46,14 +46,15 @@ fn builder_line(model: &AgentModel) -> String {
 
 fn verdict_line(model: &AgentModel, verdict: &ReviewerTierVerdict) -> String {
     match verdict {
-        ReviewerTierVerdict::NotRequired => "不需要".to_owned(),
+        ReviewerTierVerdict::NotRequired => format!("{}/{}：不需要", model.harness, model.model),
         ReviewerTierVerdict::Satisfied { builder, reviewer } => format!(
             "tier {}/{}：合格 {:?}>{:?}",
             model.harness, model.model, reviewer, builder
         ),
-        ReviewerTierVerdict::ReviewerNotHigher { builder, reviewer } => {
-            format!("未高於 builder {:?}≤{:?}", builder, reviewer)
-        }
+        ReviewerTierVerdict::ReviewerNotHigher { builder, reviewer } => format!(
+            "{}/{}：未高於 builder {:?}≤{:?}",
+            model.harness, model.model, builder, reviewer
+        ),
         ReviewerTierVerdict::TierUnknown { agent_model } => {
             format!("tier 未知 {}/{}", agent_model.harness, agent_model.model)
         }
@@ -120,9 +121,9 @@ mod tests {
             "tier 表 m5-owner-63（規則 reviewer_above_builder）".to_owned(),
             "builder pi/gemini-4-argon".to_owned(),
             "tier pi/gemini-4-argon：合格 Tier2>Tier1".to_owned(),
-            "未高於 builder Tier1≤Tier1".to_owned(),
+            "claude/claude-haiku-5-5：未高於 builder Tier1≤Tier1".to_owned(),
             "tier 未知 codex/gpt-6-luna".to_owned(),
-            "不需要".to_owned(),
+            "pi/model：不需要".to_owned(),
             "降級：跳過 pi/gemini-4-argon（無更高 tier 的可用 reviewer）".to_owned(),
         ];
         assert_eq!(lines, expected, "{lines:?}");

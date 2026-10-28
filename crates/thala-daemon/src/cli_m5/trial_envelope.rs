@@ -621,7 +621,7 @@ fn calculate_rows(
         {
             continue;
         }
-        let records = usage_records_for(&usage, row)?;
+        let records = usage_records_for(&usage, row, &freeze.envelope.per_harness)?;
         let (thala_used, limit) = usage_and_limit(row, &records, 0)?;
         let extra = match row.limit {
             EnvelopeLimitKind::KiloTokens(_) | EnvelopeLimitKind::WeeklyQuotaBasisPoints(_) => {
@@ -933,10 +933,36 @@ fn map_store(error: StoreError) -> CliError {
 }
 
 /// 試跑自身 usage 中屬於此包絡列（harness 與 api profile 相符；列指定 model 時也須相符）的紀錄。
+/// 任一筆 job 用量若對不到 `rows` 中的任何列（harness／profile／model）→ REFUSED，不靜默丟棄（審查 #6）。
 fn usage_records_for<'a>(
     usage: &'a std::collections::BTreeMap<(String, Option<String>), Vec<UsageRecord>>,
     row: &HarnessEnvelopeRecord,
+    rows: &[HarnessEnvelopeRecord],
 ) -> Result<Vec<&'a UsageRecord>, StoreError> {
+    for ((harness, profile), records) in usage {
+        for record in records {
+            let mut attributed = false;
+            for candidate in rows {
+                let model_matches = match candidate.model.as_deref() {
+                    None => true,
+                    Some(model) => record.agent_model.model == model,
+                };
+                if harness_tag(candidate.harness)? == *harness
+                    && candidate.profile == *profile
+                    && model_matches
+                {
+                    attributed = true;
+                    break;
+                }
+            }
+            if !attributed {
+                return Err(StoreError::InvalidData(
+                    "REFUSED：試跑 job 用量無法歸屬到任何包絡列（harness／profile／model 不符）"
+                        .into(),
+                ));
+            }
+        }
+    }
     let tag = harness_tag(row.harness)?;
     Ok(usage
         .iter()
@@ -1054,5 +1080,127 @@ fn harness_tag(harness: HarnessKind) -> Result<String, StoreError> {
         other => Err(StoreError::InvalidData(format!(
             "HarnessKind 序列化非字串：{other}"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod usage_attribution_tests {
+    use std::collections::BTreeMap;
+
+    use thala_domain::budget::UsageSourceKind;
+
+    use super::*;
+
+    fn record(harness: &str, model: &str) -> UsageRecord {
+        UsageRecord {
+            job: JobRef {
+                job: JobId::from("job-attribution"),
+                attempt: 1,
+            },
+            agent_model: AgentModel {
+                harness: harness.into(),
+                model: model.into(),
+            },
+            source: UsageSourceKind::HarnessEvents,
+            input_tokens: 1_000,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            cost_micros: None,
+        }
+    }
+
+    fn row(
+        harness: HarnessKind,
+        model: Option<&str>,
+        profile: Option<&str>,
+    ) -> HarnessEnvelopeRecord {
+        HarnessEnvelopeRecord {
+            harness,
+            model: model.map(str::to_string),
+            profile: profile.map(str::to_string),
+            limit: EnvelopeLimitKind::KiloTokens(10_000),
+        }
+    }
+
+    /// 依 (harness, profile) 分組，與 `trial_job_usage_since_freeze` 的回傳形狀相同。
+    fn usage_of(
+        entries: Vec<((&str, Option<&str>), UsageRecord)>,
+    ) -> BTreeMap<(String, Option<String>), Vec<UsageRecord>> {
+        let mut map: BTreeMap<_, Vec<UsageRecord>> = BTreeMap::new();
+        for ((harness, profile), usage) in entries {
+            map.entry((harness.to_string(), profile.map(str::to_string)))
+                .or_default()
+                .push(usage);
+        }
+        map
+    }
+
+    fn is_refused(result: &Result<Vec<&UsageRecord>, StoreError>) -> bool {
+        matches!(result, Err(StoreError::InvalidData(message)) if message.starts_with("REFUSED"))
+    }
+
+    #[test]
+    fn usage_from_harness_without_envelope_row_is_refused() {
+        let usage = usage_of(vec![(("codex", None), record("codex", "gpt-x"))]);
+        let rows = [row(HarnessKind::Claude, None, None)];
+
+        let result = usage_records_for(&usage, &rows[0], &rows);
+
+        assert!(is_refused(&result), "未歸屬用量不得靜默丟棄");
+    }
+
+    #[test]
+    fn usage_from_profile_without_envelope_row_is_refused() {
+        let usage = usage_of(vec![(("claude", Some("p2")), record("claude", "m1"))]);
+        let rows = [row(HarnessKind::Claude, None, Some("p1"))];
+
+        let result = usage_records_for(&usage, &rows[0], &rows);
+
+        assert!(is_refused(&result), "profile 不符的用量不得靜默丟棄");
+    }
+
+    #[test]
+    fn usage_from_model_without_envelope_row_is_refused() {
+        let usage = usage_of(vec![(("claude", None), record("claude", "m2"))]);
+        let rows = [row(HarnessKind::Claude, Some("m1"), None)];
+
+        let result = usage_records_for(&usage, &rows[0], &rows);
+
+        assert!(is_refused(&result), "model 不符的用量不得靜默丟棄");
+    }
+
+    #[test]
+    fn per_model_rows_attribute_usage_to_matching_model_only() {
+        let rows = [
+            row(HarnessKind::Claude, Some("m1"), None),
+            row(HarnessKind::Claude, Some("m2"), None),
+        ];
+        let usage = usage_of(vec![
+            (("claude", None), record("claude", "m1")),
+            (("claude", None), record("claude", "m2")),
+        ]);
+
+        match usage_records_for(&usage, &rows[0], &rows) {
+            Ok(records) => {
+                assert_eq!(records.len(), 1);
+                assert_eq!(records[0].agent_model.model, "m1");
+            }
+            Err(error) => panic!("已歸屬用量不應回錯誤：{error:?}"),
+        }
+    }
+
+    #[test]
+    fn shared_row_without_model_accepts_every_model_of_its_harness() {
+        let rows = [row(HarnessKind::Claude, None, None)];
+        let usage = usage_of(vec![
+            (("claude", None), record("claude", "m1")),
+            (("claude", None), record("claude", "m2")),
+        ]);
+
+        match usage_records_for(&usage, &rows[0], &rows) {
+            Ok(records) => assert_eq!(records.len(), 2),
+            Err(error) => panic!("共用列應接受同 harness 的所有模型：{error:?}"),
+        }
     }
 }

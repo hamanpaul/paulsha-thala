@@ -47,6 +47,7 @@ pub fn harness_launch_argv(
         "claude" => thala_domain::agent::HarnessKind::Claude,
         "agy" => thala_domain::agent::HarnessKind::Agy,
         "pi" => thala_domain::agent::HarnessKind::Pi,
+        "copilot" => thala_domain::agent::HarnessKind::Copilot,
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -2237,6 +2238,7 @@ fn parse_harness(harness: &str) -> Option<HarnessKind> {
         "claude" => Some(HarnessKind::Claude),
         "agy" => Some(HarnessKind::Agy),
         "pi" => Some(HarnessKind::Pi),
+        "copilot" => Some(HarnessKind::Copilot),
         _ => None,
     }
 }
@@ -4018,5 +4020,85 @@ mod pi_provider_launch_tests {
             true,
             true,
         );
+    }
+}
+
+#[cfg(test)]
+mod copilot_harness_string_tests {
+    use std::path::Path;
+
+    use thala_domain::agent::HarnessKind;
+    use thala_domain::authorization::AgentModel;
+    use thala_domain::digest::Digest;
+    use thala_domain::ids::{ClaimId, JobId, StageId};
+    use thala_domain::job::{JobIsolation, JobRef, LaunchKind, LaunchRecord, Shell};
+    use thala_domain::persona::Persona;
+
+    use super::{harness_launch_argv, parse_harness};
+
+    #[test]
+    fn wp11_copilot_harness_string_launch_argv_is_known() {
+        let directory = tempfile::tempdir().unwrap();
+        let table = crate::agents::load_harness_command_table(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("harness/copilot.json"),
+        )
+        .unwrap();
+        let executable = directory.path().join("copilot");
+        let executable_text = executable.to_string_lossy().into_owned();
+        let prompt = directory.path().join("brief.txt");
+        let prompt_body = "keep this prompt body out of the launch record";
+        std::fs::write(&prompt, prompt_body).unwrap();
+        let prompt_text = prompt.to_string_lossy().into_owned();
+        let launch = LaunchRecord {
+            format_version: 1,
+            job: JobRef {
+                job: JobId::from("job-copilot"),
+                attempt: 1,
+            },
+            claim: ClaimId::from("claim-copilot"),
+            stage: StageId::from("stage-copilot"),
+            persona: Persona::Builder,
+            kind: LaunchKind::Harness,
+            agent_model: AgentModel {
+                harness: "copilot".into(),
+                model: "mai-code-1.1-flash".into(),
+            },
+            shell: Shell::Bash,
+            shell_program: "/bin/bash".into(),
+            stage_contract_digest: Digest::of(&"contract"),
+            input_manifest_digest: Digest::of(&"manifest"),
+            skill_list_digest: Digest::of(&"skills"),
+            materialized_skills: Vec::new(),
+            skill_mount: directory
+                .path()
+                .join("skills")
+                .to_string_lossy()
+                .into_owned(),
+            runtime_instance_id: "ri-copilot".into(),
+            nonce: "nonce-copilot".into(),
+            isolation: JobIsolation::SameUidOptIn,
+            worktree_path: None,
+            job_home: directory.path().to_string_lossy().into_owned(),
+            argv: table.launch_argv.clone(),
+            env: Default::default(),
+            uid_gid: None,
+            timeout_secs: 1,
+            launch_commit: None,
+            worktrees_before: Default::default(),
+            seed_digests: Default::default(),
+            checkout_baseline_digest: None,
+            build_input: None,
+        };
+
+        let argv = harness_launch_argv(&launch, &table, &executable_text, &prompt_text, false)
+            .unwrap_or_else(|error| {
+                panic!("copilot launch must not be an unknown harness: {error}")
+            });
+
+        assert_eq!(argv[0], executable_text);
+        assert!(argv.iter().any(|argument| argument == "mai-code-1.1-flash"));
+        assert_eq!(&argv[1..3], ["-p", &prompt_text]);
+        assert!(argv.iter().all(|argument| !argument.contains(prompt_body)));
+        assert_eq!(parse_harness("copilot"), Some(HarnessKind::Copilot));
     }
 }

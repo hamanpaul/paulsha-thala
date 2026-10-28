@@ -797,6 +797,24 @@ pub fn harvest_acceptance(job: &Job, result: &JobResult) -> crate::job::ResultAc
     }
 }
 
+/// 最新 AgentCapability snapshot 中該 harness 的 discovery 為 `owner_disabled` 時回 true。
+/// 停用是一等狀態（§9.5 第 4 點）：next_step 選模與 launch recheck 共用此判定，
+/// 該 harness 的所有 model 一律不可用，且不算失敗、不進 fallback 的 skipped。
+pub fn harness_owner_disabled(facts: &ClaimFacts, harness: &str) -> bool {
+    facts
+        .snapshots
+        .get(&crate::snapshot::SnapshotKind::AgentCapability)
+        .is_some_and(|snapshot| match &snapshot.body {
+            crate::snapshot::SnapshotBody::AgentCapability { discovered, .. } => {
+                discovered.iter().any(|record| {
+                    record.harness.as_str() == harness
+                        && record.unavailable_reason == Some(UnavailableReasonKind::OwnerDisabled)
+                })
+            }
+            _ => false,
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn launch_recheck_for(
     job: &Job,
@@ -898,7 +916,10 @@ pub fn launch_recheck_for(
     let eligible = if gate {
         true
     } else {
-        dispatch_enabled && skill_eligible && quota_eligible
+        dispatch_enabled
+            && skill_eligible
+            && quota_eligible
+            && !harness_owner_disabled(facts, &job.agent_model.harness)
     };
     LaunchRecheck {
         job_current,

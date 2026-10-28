@@ -170,7 +170,7 @@ fn s8_2_command_tables_load_and_static_checks_are_callable() {
         "/harness"
     ))
     .unwrap();
-    assert_eq!(tables.len(), 4);
+    assert_eq!(tables.len(), 5);
     assert!(tables
         .iter()
         .all(thala_daemon::agents::harness_table_free_commands_valid));

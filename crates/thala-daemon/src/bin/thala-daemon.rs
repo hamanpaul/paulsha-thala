@@ -2953,6 +2953,35 @@ mod tests {
         let _ = command;
     }
 
+    #[test]
+    fn wp11_copilot_harness_string_bin_env_resolves() {
+        let directory = tempfile::tempdir().unwrap();
+        let executable = directory.path().join("copilot-bin");
+        fs::write(&executable, b"copilot\n").unwrap();
+        let table = thala_daemon::agents::load_harness_command_table(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/harness/copilot.json"
+        ))
+        .unwrap();
+        assert_eq!(table.executable_env, "THALA_COPILOT_BIN");
+        let environment = BTreeMap::from([(
+            table.executable_env.clone(),
+            executable.to_string_lossy().into_owned(),
+        )]);
+        let resolved = thala_daemon::config::resolve_harness_executables(
+            std::slice::from_ref(&table),
+            &environment,
+        )
+        .unwrap();
+        let stored = resolved
+            .get(&HarnessKind::Copilot)
+            .expect("THALA_COPILOT_BIN resolves to harness_executables[Copilot]");
+        assert_eq!(
+            fs::canonicalize(&executable).unwrap(),
+            fs::canonicalize(stored).unwrap()
+        );
+    }
+
     fn periodic_config(root: &std::path::Path) -> thala_daemon::config::DaemonConfig {
         let mut paths = thala_daemon::config::runtime_paths_from(root, root);
         paths.credential_source_dir = root.join("source").to_string_lossy().into_owned();

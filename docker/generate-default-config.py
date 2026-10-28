@@ -61,10 +61,16 @@ def main() -> int:
         name: uid_pairs[f"THALA_{name.upper()}_UIDS"]
         for name in ("planner", "builder", "reviewer", "candidate_test")
     }
-    harness_tables = [
-        container_harness_table(json.loads((harness_dir / f"{name}.json").read_text(encoding="utf-8")))
-        for name in ("codex", "claude", "agy", "pi")
-    ]
+    harness_tables = []
+    for name in ("codex", "claude", "agy", "pi", "copilot"):
+        table_path = harness_dir / f"{name}.json"
+        try:
+            table_json = table_path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            raise SystemExit(
+                f"generate-default-config: missing shipped harness table: {table_path}"
+            ) from None
+        harness_tables.append(container_harness_table(json.loads(table_json)))
     config = {
         "paths": {
             "state_dir": "/state",

@@ -1826,6 +1826,294 @@ fn m5_mut7_auto_intervention_deduplicated_by_detection_key() {
     assert!(stray_key.is_err(), "非 witness 來源帶鍵應被拒");
 }
 
+// ---- 審查 #1c：`interventions` 表自身的直連寫入也須被 witness 偵測（F-MUT7；§6.6 第 2～5 點）----
+
+/// 直連 INSERT 一列 `interventions`（不經 store、不 bump）。`interventions` 沒有 INSERT 守衛觸發器，
+/// 因此不需停用任何觸發器；觸發器集合維持基線，只報列數不符。
+fn direct_insert_intervention(direct: &Connection, id: &str, seq: i64) {
+    direct
+        .execute(
+            "INSERT INTO interventions(intervention_id, claim_id, taxonomy_revision, kind, source, actions_json,
+                                       detail, occurred_unix, recorded_unix, recorded_seq)
+             VALUES (?1, NULL, ?2, 'break_glass', 'main_agent_declared', '[\"direct_db\"]',
+                     'direct insert fixture', 1, 1, ?3)",
+            params![id, TAXONOMY_REVISION, seq],
+        )
+        .expect("direct insert interventions");
+}
+
+/// 直連刪除一列 `interventions`：`interventions_no_delete` 先取原 DDL 停用，刪除後依原 DDL 還原，
+/// 讓觸發器集合維持基線，只剩列數不符（否則另報 TriggerSetDrift，會多出一列）。
+fn direct_delete_intervention(direct: &Connection, id: &str) {
+    let guard_ddl: String = direct
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'interventions_no_delete'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("append-only guard ddl");
+    direct
+        .execute_batch("DROP TRIGGER interventions_no_delete;")
+        .expect("disable append-only guard");
+    let deleted = direct
+        .execute("DELETE FROM interventions WHERE intervention_id = ?1", [id])
+        .expect("direct delete intervention");
+    assert_eq!(deleted, 1, "應只刪除一列 interventions");
+    direct
+        .execute_batch(&guard_ddl)
+        .expect("restore append-only guard");
+}
+
+fn witness_interventions_rows(store: &Connection) -> Vec<InterventionRecord> {
+    thala_store::facts::load_interventions(store)
+        .expect("load interventions")
+        .into_iter()
+        .filter(|record| {
+            record
+                .detection_key
+                .as_deref()
+                .is_some_and(|key| key.starts_with("witness:interventions:"))
+        })
+        .collect()
+}
+
+fn has_table_mismatch(verdicts: &[WitnessVerdict], table: &str) -> bool {
+    verdicts.iter().any(|verdict| {
+        matches!(
+            verdict,
+            WitnessVerdict::Mismatch { table: found, .. } if found.as_str() == table
+        )
+    })
+}
+
+/// 連掃三次：每次都須報該表不符（不符持續存在），但自動列只能有一列（由呼叫端斷言）。
+fn scan_three_times_report(store: &Connection, table: &str) {
+    for _ in 0..3 {
+        let verdicts = witness_scan_once(store, now_unix()).expect("witness scan");
+        assert!(has_table_mismatch(&verdicts, table), "{verdicts:?}");
+    }
+}
+
+/// 審查 #1c（a）：直連 INSERT 一列 `interventions` → 連掃三次只多一列自動列（差額鍵 `:d1` 去重；
+/// 自動列寫入的 bump 不改變差額）；沖銷後基線重設，下一輪掃描不再偵測、不再寫列。
+#[test]
+fn m5_mut7_interventions_direct_insert_detected_once_and_retractable() {
+    let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
+    let config = common::cli::config(&runtime).expect("injected CLI config");
+    seed_claim(&runtime, &config, "claim-mut7-ins");
+    let store =
+        thala_store::connection::open_path(common::cli::state_db(&config)).expect("open store");
+    assert!(witness_scan_once(&store, now_unix())
+        .expect("witness scan")
+        .is_empty());
+
+    direct_insert_intervention(&direct_connection(&config), "m5-mut7-ins-a", 9001);
+    scan_three_times_report(&store, "interventions");
+    let detected = witness_interventions_rows(&store);
+    assert_eq!(detected.len(), 1, "三次重掃只能多一列自動列：{detected:?}");
+    assert_eq!(
+        detected[0].source,
+        InterventionSourceKind::DetectedByWitness
+    );
+    assert!(
+        detected[0]
+            .detection_key
+            .as_deref()
+            .is_some_and(|key| key.ends_with(":d1")),
+        "{detected:?}"
+    );
+
+    let output = retract_cli(&runtime, &config, &detected[0].id);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_text(&output));
+    assert!(thala_store::facts::witness_check(&store)
+        .unwrap()
+        .is_empty());
+    assert!(witness_scan_once(&store, now_unix())
+        .expect("rescan after retract")
+        .is_empty());
+    assert_eq!(witness_interventions_rows(&store), detected);
+}
+
+/// 審查 #1c（b）：停用 `interventions_no_delete` 後直連刪列 → 連掃三次只多一列自動列（`:d-1`）。
+#[test]
+fn m5_mut7_interventions_direct_delete_detected_once_and_retractable() {
+    let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
+    let config = common::cli::config(&runtime).expect("injected CLI config");
+    seed_claim(&runtime, &config, "claim-mut7-del");
+    let store =
+        thala_store::connection::open_path(common::cli::state_db(&config)).expect("open store");
+    let mut declared = store_intervention(None, InterventionKind::BreakGlass);
+    declared.actions = BTreeSet::from([InterventionActionKind::DirectDb]);
+    let declared = thala_store::write::record_intervention(&store, &declared, None)
+        .expect("store intervention");
+    assert!(witness_scan_once(&store, now_unix())
+        .expect("witness scan")
+        .is_empty());
+
+    direct_delete_intervention(&direct_connection(&config), &declared.id);
+    scan_three_times_report(&store, "interventions");
+    let detected = witness_interventions_rows(&store);
+    assert_eq!(detected.len(), 1, "三次重掃只能多一列自動列：{detected:?}");
+    assert!(
+        detected[0]
+            .detection_key
+            .as_deref()
+            .is_some_and(|key| key.ends_with(":d-1")),
+        "{detected:?}"
+    );
+
+    let output = retract_cli(&runtime, &config, &detected[0].id);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_text(&output));
+    assert!(thala_store::facts::witness_check(&store)
+        .unwrap()
+        .is_empty());
+    assert!(witness_scan_once(&store, now_unix())
+        .expect("rescan after retract")
+        .is_empty());
+    assert_eq!(witness_interventions_rows(&store), detected);
+}
+
+/// 審查 #1c（c）：直連 UPDATE `state_witness` 的 `interventions` expected_rows → 連掃三次只多一列自動列；沖銷後不再偵測。
+#[test]
+fn m5_mut7_interventions_direct_baseline_update_detected_once_and_retractable() {
+    let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
+    let config = common::cli::config(&runtime).expect("injected CLI config");
+    seed_claim(&runtime, &config, "claim-mut7-base");
+    let store =
+        thala_store::connection::open_path(common::cli::state_db(&config)).expect("open store");
+    assert!(witness_scan_once(&store, now_unix())
+        .expect("witness scan")
+        .is_empty());
+
+    direct_connection(&config)
+        .execute(
+            "UPDATE state_witness SET expected_rows = expected_rows + 1 WHERE table_name = 'interventions'",
+            [],
+        )
+        .expect("direct baseline update");
+    scan_three_times_report(&store, "interventions");
+    let detected = witness_interventions_rows(&store);
+    assert_eq!(
+        detected.len(),
+        1,
+        "三次重掃只能多一列 witness 自動列：{detected:?}"
+    );
+    // 直連 UPDATE `state_witness` 本身也是未經 store 的可變表變更（F-MUT1）：另寫一列 mutation 自動列，三次重掃同鍵只一列。
+    let mutation_rows: Vec<InterventionRecord> = thala_store::facts::load_interventions(&store)
+        .expect("load interventions")
+        .into_iter()
+        .filter(|record| {
+            record
+                .detection_key
+                .as_deref()
+                .is_some_and(|key| key.starts_with("mutation:state_witness:"))
+        })
+        .collect();
+    assert_eq!(mutation_rows.len(), 1, "{mutation_rows:?}");
+
+    for id in [&detected[0].id, &mutation_rows[0].id] {
+        let output = retract_cli(&runtime, &config, id);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr_text(&output));
+    }
+    assert!(thala_store::facts::witness_check(&store)
+        .unwrap()
+        .is_empty());
+    assert!(witness_scan_once(&store, now_unix())
+        .expect("rescan after retract")
+        .is_empty());
+    assert_eq!(witness_interventions_rows(&store), detected);
+}
+
+/// 審查 #1c（d）：沖銷後再直連 INSERT 一列 → 新偵測（沖銷使 epoch 遞增，新鍵不同）、多一列；新偵測可再沖銷。
+#[test]
+fn m5_mut7_interventions_direct_insert_after_retraction_is_new_detection() {
+    let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
+    let config = common::cli::config(&runtime).expect("injected CLI config");
+    seed_claim(&runtime, &config, "claim-mut7-after");
+    let store =
+        thala_store::connection::open_path(common::cli::state_db(&config)).expect("open store");
+    assert!(witness_scan_once(&store, now_unix())
+        .expect("witness scan")
+        .is_empty());
+
+    direct_insert_intervention(&direct_connection(&config), "m5-mut7-after-a", 9011);
+    scan_three_times_report(&store, "interventions");
+    let first = witness_interventions_rows(&store);
+    assert_eq!(first.len(), 1, "{first:?}");
+    let output = retract_cli(&runtime, &config, &first[0].id);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_text(&output));
+    assert!(witness_scan_once(&store, now_unix())
+        .expect("rescan after retract")
+        .is_empty());
+
+    direct_insert_intervention(&direct_connection(&config), "m5-mut7-after-b", 9012);
+    scan_three_times_report(&store, "interventions");
+    let second = witness_interventions_rows(&store);
+    assert_eq!(
+        second.len(),
+        2,
+        "沖銷後的新直連寫入應產生新的一列：{second:?}"
+    );
+    assert_ne!(
+        second[1].detection_key, first[0].detection_key,
+        "epoch 應已遞增"
+    );
+
+    let output = retract_cli(&runtime, &config, &second[1].id);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_text(&output));
+    assert!(thala_store::facts::witness_check(&store)
+        .unwrap()
+        .is_empty());
+    assert_eq!(witness_interventions_rows(&store), second);
+}
+
+/// 審查 #1c（e）：直連 INSERT 一列 `interventions` 後改走 `confirm-witness` 確認 → 成功、基線重設、不再偵測。
+#[test]
+fn m5_mut7_interventions_direct_insert_confirm_witness_resets_baseline() {
+    let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
+    let config = common::cli::config(&runtime).expect("injected CLI config");
+    seed_claim(&runtime, &config, "claim-mut7-confirm");
+    let store =
+        thala_store::connection::open_path(common::cli::state_db(&config)).expect("open store");
+    assert!(witness_scan_once(&store, now_unix())
+        .expect("witness scan")
+        .is_empty());
+
+    direct_insert_intervention(&direct_connection(&config), "m5-mut7-confirm-a", 9021);
+    scan_three_times_report(&store, "interventions");
+    let detected = witness_interventions_rows(&store);
+    assert_eq!(detected.len(), 1, "三次重掃只能多一列自動列：{detected:?}");
+
+    let output = common::cli::run(
+        &runtime,
+        &config,
+        &[
+            "intervene",
+            "confirm-witness",
+            "--intervention",
+            detected[0].id.as_str(),
+            "--note",
+            "reconcile direct interventions insert",
+        ],
+    )
+    .expect("run confirm-witness");
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_text(&output));
+    assert!(thala_store::facts::witness_check(&store)
+        .unwrap()
+        .is_empty());
+    assert!(witness_scan_once(&store, now_unix())
+        .expect("rescan after confirm")
+        .is_empty());
+    assert_eq!(witness_interventions_rows(&store), detected);
+    // 直連列＋自動列＋確認列（重設基線本身是一列介入）。
+    assert_eq!(
+        thala_store::facts::load_interventions(&store)
+            .unwrap()
+            .len(),
+        3
+    );
+}
+
 const CHILD_SPEC_TEMPLATE: &str = r#"{"id":"{parent_claim}~{child_name}","version":1,"goal":"research for {issue}","scope":"scope","non_goals":[],"constraints":[],"acceptance_criteria":[{"id":"ac","statement":"statement","verification":{"review":{"independence":"none"}},"gherkin":[]}],"derived_from":null,"jev_fields":{"task_class":null,"sizing_inputs":null,"uncertainty":null,"candidate_context":null,"agent_model_context":[]}}"#;
 
 /// 建立帶 `measurement_freeze` 與 `child_claim_allowance` 的父 claim（F-CHD19）。

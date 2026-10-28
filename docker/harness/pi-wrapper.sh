@@ -41,10 +41,30 @@ if [ "$provider" = "google-vertex" ]; then
   fi
 
   first_char="$(head -c 1 "$vertex_key_file" 2>/dev/null || cut -c 1 "$vertex_key_file" | head -n 1)"
-  if [ "$first_char" = "{" ]; then
+  if [ "$first_char" = "{" ] || [ "$first_char" = "[" ]; then
     # 服務帳號 JSON：不得讀進環境變數；以路徑提供給 SDK；project 與 location 必須已提供。
-    # 最低限度的 type 檢查（審查 #7）：繞過 sync-creds 直接放入的 authorized_user ADC 或無 type 檔一律拒絕。
-    if ! grep -Eq '"type"[[:space:]]*:[[:space:]]*"service_account"' "$vertex_key_file"; then
+    # Parse the complete document so nested or duplicate type keys cannot pass validation.
+    if ! python3 -I -c '
+import json
+import sys
+
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate key")
+        result[key] = value
+    return result
+
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as credential_file:
+        credential = json.load(credential_file, object_pairs_hook=unique_object)
+except (OSError, UnicodeError, ValueError):
+    sys.exit(1)
+
+if not isinstance(credential, dict) or credential.get("type") != "service_account":
+    sys.exit(1)
+' "$vertex_key_file"; then
       config_invalid "pi/vertex-key JSON must be a service_account credential (type=service_account); authorized_user ADC is refused"
     fi
     export GOOGLE_APPLICATION_CREDENTIALS="$vertex_key_file"

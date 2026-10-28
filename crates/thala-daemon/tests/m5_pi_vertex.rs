@@ -443,10 +443,35 @@ fn s17_1_pi_wrapper_rejects_non_service_account_json() {
     );
     let typeless_json =
         "{\n  \"project_id\": \"vertex-test-prj\",\n  \"private_key\": \"fixture\"\n}\n";
+    let private_fragment = "fixture-private-fragment-9x";
+    let nested_type_json = format!(
+        "{{\"type\":\"authorized_user\",\"extra\":{{\"type\":\"service_account\"}},\"private_key\":\"{private_fragment}\"}}"
+    );
+    let duplicate_type_service_account_first = format!(
+        "{{\"type\":\"service_account\",\"type\":\"authorized_user\",\"private_key\":\"{private_fragment}\"}}"
+    );
+    let duplicate_type_authorized_user_first = format!(
+        "{{\"type\":\"authorized_user\",\"type\":\"service_account\",\"private_key\":\"{private_fragment}\"}}"
+    );
+    let malformed_json =
+        format!("{{\"type\":\"service_account\",\"private_key\":\"{private_fragment}\"");
+    let array_json =
+        format!("[{{\"type\":\"service_account\",\"private_key\":\"{private_fragment}\"}}]");
 
     for (label, body) in [
         ("authorized_user ADC", authorized_user_json.as_str()),
         ("typeless JSON", typeless_json),
+        ("nested service_account type", nested_type_json.as_str()),
+        (
+            "duplicate type with service_account first",
+            duplicate_type_service_account_first.as_str(),
+        ),
+        (
+            "duplicate type with authorized_user first",
+            duplicate_type_authorized_user_first.as_str(),
+        ),
+        ("malformed JSON", malformed_json.as_str()),
+        ("top-level array", array_json.as_str()),
     ] {
         fs::write(home.join("pi/vertex-key"), body).unwrap();
         let (output, env, argv, _) = harness.run(
@@ -465,6 +490,18 @@ fn s17_1_pi_wrapper_rejects_non_service_account_json() {
         assert!(
             !stderr.contains(refresh_secret),
             "{label}: stderr leaked secret"
+        );
+        assert!(
+            !String::from_utf8_lossy(&output.stdout).contains(refresh_secret),
+            "{label}: stdout leaked secret"
+        );
+        assert!(
+            !stderr.contains(private_fragment),
+            "{label}: stderr leaked private key fragment"
+        );
+        assert!(
+            !String::from_utf8_lossy(&output.stdout).contains(private_fragment),
+            "{label}: stdout leaked private key fragment"
         );
         assert!(env.is_none(), "{label}: probe must not run");
         assert!(argv.is_empty(), "{label}: probe argv must not be recorded");

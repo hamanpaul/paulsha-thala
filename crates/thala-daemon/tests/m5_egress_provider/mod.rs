@@ -5,8 +5,8 @@
 //! WP18 root/host 入口（host 須有免密 sudo、conntrack、tshark、docker0；image 須已在本機且含 python3）：
 //! `THALA_EGRESS_ROOT_ACCEPTANCE=1 THALA_EGRESS_TEST_IMAGE=<image> cargo test
 //! -p thala-daemon --features test-support --test m5_isolation_egress
-//! m5_egress_provider::m5_egr -- --test-threads=1 --nocapture`
-//! 未啟用時印 NOT RUN，不以普通 CI 的 ok 當 root 實跑證據。啟用後任何缺工具／權限／封包皆失敗。
+//! m5_egress_provider::m5_egr -- --ignored --test-threads=1 --nocapture`
+//! 一般 CI 明列 ignored；以 --ignored 執行時，缺 opt-in、工具、權限或封包皆失敗。
 //!
 //! root 場次使用真 Docker 子程序、真 UID、真 /proc/net 與正式 host capture，不手寫 host 事件。
 //! F-EGR10 root 只驗代理 UID 上游歸因（依真 socket 注入代理事件）；它沒有執行
@@ -604,15 +604,58 @@ fn m5_egr10_cross_process_sampler_uses_live_kernel_sockets() {
     }
 }
 
+#[test]
+fn m5_egr_root_acceptance_is_ignored_and_requires_opt_in() {
+    let executable = std::env::current_exe().unwrap();
+    for name in [
+        "m5_egress_provider::m5_egr10_provider_egress_attributed_to_daemon_not_job",
+        "m5_egress_provider::m5_egr11_provider_host_without_proxy_event_is_flagged",
+        "m5_egress_provider::m5_egr12_daemon_egress_outside_provider_host_detected",
+    ] {
+        let listed = Command::new(&executable)
+            .args([name, "--exact", "--ignored", "--list"])
+            .output()
+            .unwrap();
+        assert!(listed.status.success());
+        assert!(
+            String::from_utf8_lossy(&listed.stdout)
+                .lines()
+                .any(|line| line == format!("{name}: test")),
+            "{name} must be explicitly ignored, not reported as passed"
+        );
+        for opt_in in [None, Some("0")] {
+            let mut command = Command::new(&executable);
+            command
+                .args([name, "--exact", "--ignored", "--nocapture"])
+                .env_remove("THALA_EGRESS_TEST_IMAGE");
+            if let Some(value) = opt_in {
+                command.env("THALA_EGRESS_ROOT_ACCEPTANCE", value);
+            } else {
+                command.env_remove("THALA_EGRESS_ROOT_ACCEPTANCE");
+            }
+            let output = command.output().unwrap();
+            assert!(
+                !output.status.success(),
+                "{name} must fail without host capture opt-in: {opt_in:?}"
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("THALA_EGRESS_ROOT_ACCEPTANCE"),
+                "{name} must reject missing opt-in before Docker: {output:?}"
+            );
+        }
+    }
+}
+
 fn root_case(
     uids: &[u32],
     names: &[&str],
     check: impl FnOnce(&rusqlite::Connection, &[EgressHostEventRecord], &[String], (u64, u64), &str),
 ) {
-    if std::env::var("THALA_EGRESS_ROOT_ACCEPTANCE").as_deref() != Ok("1") {
-        eprintln!("NOT RUN: Linux root/Docker host capture (WP18); WP14 provider half pending");
-        return;
-    }
+    assert_eq!(
+        std::env::var("THALA_EGRESS_ROOT_ACCEPTANCE").as_deref(),
+        Ok("1"),
+        "WP18 host 擷取驗收需設定 THALA_EGRESS_ROOT_ACCEPTANCE=1；WP14 provider 半邊待驗"
+    );
     let image = std::env::var("THALA_EGRESS_TEST_IMAGE").expect("local Python3 image required");
     let inspect = Command::new("docker")
         .args(["image", "inspect", &image])
@@ -794,6 +837,7 @@ fn root_case(
 }
 
 #[test]
+#[ignore = "WP18：需 THALA_EGRESS_ROOT_ACCEPTANCE=1、本地 Python3 image、Docker 與 host root 擷取權限"]
 fn m5_egr10_provider_egress_attributed_to_daemon_not_job() {
     root_case(
         &[24100, 24101, 23014],
@@ -829,6 +873,7 @@ fn m5_egr10_provider_egress_attributed_to_daemon_not_job() {
 }
 
 #[test]
+#[ignore = "WP18：需 THALA_EGRESS_ROOT_ACCEPTANCE=1、本地 Python3 image、Docker 與 host root 擷取權限"]
 fn m5_egr11_provider_host_without_proxy_event_is_flagged() {
     root_case(
         &[24100],
@@ -852,6 +897,7 @@ fn m5_egr11_provider_host_without_proxy_event_is_flagged() {
 }
 
 #[test]
+#[ignore = "WP18：需 THALA_EGRESS_ROOT_ACCEPTANCE=1、本地 Python3 image、Docker 與 host root 擷取權限"]
 fn m5_egr12_daemon_egress_outside_provider_host_detected() {
     root_case(
         &[0],

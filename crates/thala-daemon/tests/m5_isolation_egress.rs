@@ -2206,6 +2206,7 @@ fn m5_iso2_fake_danger_full_access_cannot_read_peers() {
 
 // F-ISO2（§12.2 同名測試函式）：
 #[test]
+#[ignore = "WP18：需容器 root、THALA_M5_ROOT_FIXTURES=1 與四個真租約 UID"]
 #[cfg(target_os = "linux")]
 fn m5_iso2_four_concurrent_leased_uids_danger_full_access_argv_cannot_read_peers() {
     m5_isolation_parallel::four_leased_uids();

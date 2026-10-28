@@ -1,6 +1,6 @@
 //! F-PAR2／F-PAR9／F-ISO2／F-ISO3。root 驗收入口：
 //! THALA_M5_ROOT_FIXTURES=1 cargo test -p thala-daemon --features test-support \
-//!   --test m5_isolation_egress <fixture 名稱> -- --test-threads=1 --nocapture
+//!   --test m5_isolation_egress <fixture 名稱> -- --ignored --test-threads=1 --nocapture
 //! 分別執行 F-PAR2、F-PAR9、F-ISO2、F-ISO3 的具名 fixture（非 root 單元不在此入口）。
 //! 請在 CI 容器內執行；一般 CI 只跑同步機制、授予與可控反例，並明列未跑的 root 驗收。
 
@@ -33,13 +33,54 @@ const ARGV: [&str; 10] = [
 ];
 const CREDS: [&str; 3] = [".claude/.credentials.json", ".pi/api-key", "copilot/token"];
 
-fn root_requested() -> bool {
-    if std::env::var_os("THALA_M5_ROOT_FIXTURES").as_deref() != Some(std::ffi::OsStr::new("1")) {
-        eprintln!("未執行 root 驗收：需在 CI 容器設定 THALA_M5_ROOT_FIXTURES=1（WP18）");
-        return false;
+#[test]
+fn m5_iso_root_acceptance_is_ignored_and_requires_opt_in() {
+    let executable = std::env::current_exe().unwrap();
+    for name in [
+        "m5_iso2_four_concurrent_leased_uids_danger_full_access_argv_cannot_read_peers",
+        "m5_isolation_parallel::s12a_three_claims_concurrent_no_crosstalk_fs_probe",
+        "m5_isolation_parallel::s12a_three_harness_credentials_granted_concurrently",
+        "m5_isolation_parallel::m5_iso3_uid_reuse_after_lease_release_no_residue",
+    ] {
+        let listed = Command::new(&executable)
+            .args([name, "--exact", "--ignored", "--list"])
+            .output()
+            .unwrap();
+        assert!(listed.status.success());
+        assert!(
+            String::from_utf8_lossy(&listed.stdout)
+                .lines()
+                .any(|line| line == format!("{name}: test")),
+            "{name} must be explicitly ignored, not reported as passed"
+        );
+        for opt_in in [None, Some("0")] {
+            let mut command = Command::new(&executable);
+            command.args([name, "--exact", "--ignored", "--nocapture"]);
+            if let Some(value) = opt_in {
+                command.env("THALA_M5_ROOT_FIXTURES", value);
+            } else {
+                command.env_remove("THALA_M5_ROOT_FIXTURES");
+            }
+            let output = command.output().unwrap();
+            assert!(
+                !output.status.success(),
+                "{name} must fail without root opt-in: {opt_in:?}"
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("THALA_M5_ROOT_FIXTURES"),
+                "{name} must reject missing opt-in before privileged setup: {output:?}"
+            );
+        }
     }
+}
+
+fn require_root() {
+    assert_eq!(
+        std::env::var_os("THALA_M5_ROOT_FIXTURES").as_deref(),
+        Some(std::ffi::OsStr::new("1")),
+        "需在 CI 容器設定 THALA_M5_ROOT_FIXTURES=1（WP18）"
+    );
     assert!(unix::is_root(), "THALA_M5_ROOT_FIXTURES=1 必須以 root 執行");
-    true
 }
 
 // Drop 即使遇到斷言失敗仍終止並回收程序；不留下活 UID 污染下一個 fixture。
@@ -431,9 +472,7 @@ fn isolated(rows: &[Vec<Value>]) -> bool {
 }
 
 pub(super) fn four_leased_uids() {
-    if !root_requested() {
-        return;
-    }
+    require_root();
     let f = Fixture::new(4);
     let leases = thala_store::facts::load_uid_leases(&f.connection, false).unwrap();
     assert_eq!(leases.len(), 4);
@@ -484,10 +523,9 @@ fn m5_iso2_live_four_process_barrier_detects_readable_peers() {
 }
 
 #[test]
+#[ignore = "WP18：需容器 root、THALA_M5_ROOT_FIXTURES=1 與三個真租約 UID"]
 fn s12a_three_claims_concurrent_no_crosstalk_fs_probe() {
-    if !root_requested() {
-        return;
-    }
+    require_root();
     let f = Fixture::new(3);
     let mut running = f.start(3, true);
     let config_path = f.scratch.root.join("daemon.json");
@@ -613,10 +651,10 @@ fn credentials(separated: bool) {
 }
 
 #[test]
+#[ignore = "WP18：需容器 root、THALA_M5_ROOT_FIXTURES=1 與三個真租約 UID"]
 fn s12a_three_harness_credentials_granted_concurrently() {
-    if root_requested() {
-        credentials(true);
-    }
+    require_root();
+    credentials(true);
 }
 
 #[test]
@@ -652,10 +690,9 @@ fn only_own_credential(home: &Path, own: usize) -> bool {
 }
 
 #[test]
+#[ignore = "WP18：需容器 root、THALA_M5_ROOT_FIXTURES=1 與真租約 UID 重用"]
 fn m5_iso3_uid_reuse_after_lease_release_no_residue() {
-    if !root_requested() {
-        return;
-    }
+    require_root();
     let mut f = Fixture::new(1);
     let mut running = f.start(1, true);
     assert!(isolated(&f.probe(&mut running, true)));

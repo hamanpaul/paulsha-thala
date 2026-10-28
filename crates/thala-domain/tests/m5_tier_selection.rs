@@ -327,15 +327,23 @@ fn s16_independence_and_tier_both_apply() {
 
 #[test]
 fn s16_top_tier_builder_downgraded_to_keep_reviewer_headroom() {
+    // 審查 #5（round 19）修訂：`m5_reviewer_model_available` 對「非 pi、無訂閱紀錄」的
+    // reviewer 改與主派工路徑（`next_step.rs:5224`）及 `m5_builder_currently_available` 同
+    // 語意（無快照＝可用）。為守住 F-TIER2 斷言而不依賴舊的「無訂閱＝不可用」語意，
+    // 本 Fixture 讓最高 tier builder 與 Tier2 reviewer 同 harness（claude），並用
+    // `DifferentHarness` 獨立性：最高 tier builder 無法當自己的 reviewer，於是「無更高
+    // reviewer → 降級到 Tier1、trace 記 downgraded_from」與「全部不合格 → NoEligibleAgentModel」
+    // 仍然成立。
     let tier3_builder = model("claude", "fixture-tier3-builder");
     let tier1_builder = model("agy", "fixture-tier1-builder");
-    let tier2_reviewer = model("pi", "fixture-tier2-reviewer");
+    let tier2_reviewer = model("claude", "fixture-tier2-reviewer");
     let tiers = custom_tiers(&[
         (tier3_builder.clone(), CapabilityTierKind::Tier3),
         (tier1_builder.clone(), CapabilityTierKind::Tier1),
         (tier2_reviewer.clone(), CapabilityTierKind::Tier2),
     ]);
     let mut facts = builder_facts("tier2-builder-headroom", tiers);
+    facts.authorization.independence = IndependenceRequirement::DifferentHarness;
     facts.authorization.allowed_agent_models =
         vec![tier3_builder.clone(), tier1_builder.clone(), tier2_reviewer];
 
@@ -344,6 +352,12 @@ fn s16_top_tier_builder_downgraded_to_keep_reviewer_headroom() {
         builder_models(&selected),
         vec![tier1_builder.clone()],
         "Tier3 builder 沒有更高 reviewer 時應降級到 Tier1，actions: {:?}",
+        selected.actions()
+    );
+    assert_eq!(
+        builder_stage_tier_trace(&selected).downgraded_from,
+        Some(tier3_builder.clone()),
+        "被 headroom 排除的最高 tier builder 必須記錄為 downgraded_from，actions: {:?}",
         selected.actions()
     );
 
@@ -389,6 +403,45 @@ fn m5_tier_builder_headroom_ignores_unavailable_reviewer() {
         blocked_without_eligible_model(&blocked),
         "無可用 reviewer 時必須 fail closed，actions: {:?}",
         blocked.actions()
+    );
+}
+
+// 審查 #5（round 19）新增：discovery 尚未寫入某非 pi reviewer 的訂閱紀錄時，
+// 該 reviewer 仍視為可用（無快照＝可用，與 `m5_builder_currently_available` 同語意）。
+// 因此 builder 不因 headroom 被跳過，trace 也不得記 downgraded_from=<builder>。
+#[test]
+fn m5_tier_builder_keeps_headroom_when_reviewer_snapshot_not_yet_discovered() {
+    let mut facts = builder_facts("tier-headroom-reviewer-no-snapshot", owner_63_tiers());
+    // argon（Tier2）當 builder、sonnet（Tier3）當 reviewer；兩者都未放訂閱紀錄，
+    // 模擬 discovery 尚未寫入 sonnet 快照的情境。
+    facts.resources.provider_of_model.insert(
+        argon(),
+        ProviderClassKind::Classified(ProviderKind::GoogleVertex),
+    );
+    facts.authorization.allowed_agent_models = vec![argon(), sonnet()];
+    assert!(
+        facts
+            .resources
+            .subscriptions
+            .iter()
+            .all(|subscription| subscription.agent_model != sonnet()),
+        "前置：本測試不得預先寫入 sonnet 訂閱紀錄"
+    );
+
+    let selected = derive(&facts);
+    assert_eq!(
+        builder_models(&selected),
+        vec![argon()],
+        "discovery 尚未寫入 sonnet 訂閱紀錄時，argon builder 不因 headroom 被跳過，actions: {:?}",
+        selected.actions()
+    );
+
+    let trace = builder_stage_tier_trace(&selected);
+    assert_ne!(
+        trace.downgraded_from.as_ref(),
+        Some(&argon()),
+        "argon 未被 headroom 跳過，trace 不得記 downgraded_from=argon，actions: {:?}",
+        selected.actions()
     );
 }
 

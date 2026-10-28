@@ -6264,22 +6264,31 @@ fn m5_builder_currently_available(facts: &ClaimFacts, model: &AgentModel) -> boo
     }
 }
 
+/// reviewer 可用性判定（builder headroom 檢查用）。
+///
+/// `pi` 不走訂閱，依 API fallback 與 quota 判定。非 `pi` 的 reviewer 若有訂閱紀錄，需
+/// `Available`／`AvailableQuotaUnknown` 才算可用；**無訂閱紀錄者視為可用**——discovery 尚未
+/// 寫入快照時不把它當成「不可用」，與主派工路徑（`next_step.rs:5224`「resource snapshot
+/// unavailable; treating agent as available」）及 `m5_builder_currently_available`（無快照
+/// 回 `true`）同語意。這樣 builder 在選模時才不會因 discovery 未落盤而誤判較高 tier reviewer
+/// 不可用、把合格 builder 跳過。
 fn m5_reviewer_model_available(facts: &ClaimFacts, model: &AgentModel) -> bool {
     if model.harness == "pi" {
         return facts.authorization.api_fallback == ApiFallback::AllowedAfterSubscriptions
             && facts.resources.api_budget_remaining.0 > 0;
     }
-    facts
+    match facts
         .resources
         .subscriptions
         .iter()
         .find(|subscription| &subscription.agent_model == model)
-        .is_some_and(|subscription| {
-            matches!(
-                decide_availability(subscription),
-                AvailabilityDecision::Available | AvailabilityDecision::AvailableQuotaUnknown
-            )
-        })
+    {
+        None => true,
+        Some(subscription) => matches!(
+            decide_availability(subscription),
+            AvailabilityDecision::Available | AvailabilityDecision::AvailableQuotaUnknown
+        ),
+    }
 }
 
 /// §13.4「實際上限」：資源段（WP7 實作）。§8.2：實際上限＝min（設定，所有 active claim 授權最小值），

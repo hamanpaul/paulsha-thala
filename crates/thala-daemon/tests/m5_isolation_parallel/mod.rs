@@ -31,11 +31,7 @@ const ARGV: [&str; 10] = [
     ".",
     "-",
 ];
-const CREDS: [&str; 3] = [
-    ".claude/.credentials.json",
-    ".pi/api-key",
-    ".copilot/credentials.json",
-];
+const CREDS: [&str; 3] = [".claude/.credentials.json", ".pi/api-key", "copilot/token"];
 
 fn root_requested() -> bool {
     if std::env::var_os("THALA_M5_ROOT_FIXTURES").as_deref() != Some(std::ffi::OsStr::new("1")) {
@@ -180,16 +176,22 @@ impl Fixture {
             "/harness"
         ))
         .unwrap();
-        // WP11 的出貨表尚未合併；這是明示的 fake 憑證宣告，不聲稱驗過真 Copilot。
-        let mut copilot = config
+        // 一般情況使用 WP11 出貨表；精簡 config 缺少 Copilot 表時才補 fake 表。
+        if !config
             .harness_tables
             .iter()
-            .find(|t| t.harness == HarnessKind::Claude)
-            .unwrap()
-            .clone();
-        copilot.harness = HarnessKind::Copilot;
-        copilot.credential_files = vec![CREDS[2].into()];
-        config.harness_tables.push(copilot);
+            .any(|t| t.harness == HarnessKind::Copilot)
+        {
+            let mut copilot = config
+                .harness_tables
+                .iter()
+                .find(|t| t.harness == HarnessKind::Claude)
+                .unwrap()
+                .clone();
+            copilot.harness = HarnessKind::Copilot;
+            copilot.credential_files = vec![CREDS[2].into()];
+            config.harness_tables.push(copilot);
+        }
         config
             .harness_tables
             .iter_mut()

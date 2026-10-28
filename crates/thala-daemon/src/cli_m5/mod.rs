@@ -15,6 +15,7 @@ pub mod doctor_compact;
 mod intervene;
 /// WP5-7：ops 稽核入口（報表與 `intervene unclassified` 共用；整合測試需從 crate 外呼叫）。
 pub mod ops;
+mod report;
 /// WP5-3：witness 掃描（daemon 60 秒、report、doctor 共用；整合測試需從 crate 外呼叫）。
 pub mod witness;
 
@@ -38,8 +39,8 @@ pub(crate) enum M5Command {
     Trial(StubArgs),
     #[command(about = "介入紀錄、follow-up、witness 確認與沖銷")]
     Intervene(intervene::InterveneArgs),
-    #[command(about = "試跑報表與定稿（尚未實作）", hide = true)]
-    Report(StubArgs),
+    #[command(about = "試跑 cohort 報表、成本對照與定稿")]
+    Report(report::ReportArgs),
     #[command(about = "shadow 匯出與稽核（尚未實作）", hide = true)]
     Shadow(StubArgs),
     #[command(about = "ops 鏈簽收（由 thala-ctl hook 呼叫，不給人工使用）")]
@@ -66,7 +67,8 @@ impl M5Command {
         match self {
             Self::Intervene(args) => intervene::run(args, config, environment),
             Self::Ops(args) => ops::run(args, config, environment),
-            Self::Trial(_) | Self::Report(_) | Self::Shadow(_) | Self::M5(_) => {
+            Self::Report(args) => report::run(args, config, environment),
+            Self::Trial(_) | Self::Shadow(_) | Self::M5(_) => {
                 let _ = (config, environment);
                 Err(CliError::Input(NOT_IMPLEMENTED))
             }

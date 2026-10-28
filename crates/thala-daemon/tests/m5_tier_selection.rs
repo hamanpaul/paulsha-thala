@@ -109,7 +109,7 @@ fn m5_authorization_without_tier_gets_doctor_hint() {
 
     let entries = authorization_tier_gap_entries(&store, &config).unwrap();
     assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].kind, DoctorKind::TierSetRejected);
+    assert_eq!(entries[0].kind, DoctorKind::TierUnresolved);
     assert!(entries[0].detail.contains("claude:haiku"));
     assert!(entries[0].detail.contains("revision r"));
     assert!(!entries[0].detail.contains("claude-sonnet-5-5"));

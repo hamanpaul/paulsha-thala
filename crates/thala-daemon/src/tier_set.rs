@@ -142,7 +142,7 @@ pub fn authorization_tier_gap_entries(
         .into_iter()
         .filter(|model| *model != local_gate && tier_of(&set, model).is_none())
         .map(|model| DoctorEntry {
-            kind: DoctorKind::TierSetRejected,
+            kind: DoctorKind::TierUnresolved,
             claim: None,
             job: None,
             detail: format!(

@@ -1925,6 +1925,7 @@ fn doctor_kind_label(kind: DoctorKind) -> &'static str {
         DoctorKind::ObjectImportRejected => "Git object 匯入遭拒",
         DoctorKind::ShadowWriteFailed => "shadow 輸入寫入失敗",
         DoctorKind::TierSetRejected => "tier 表遭拒",
+        DoctorKind::TierUnresolved => "tier 未定",
         DoctorKind::HarnessConfigWriteFailed => "harness 設定檔寫入失敗",
         DoctorKind::BreakGlassRecorded => "break-glass 尚未登記 follow-up issue",
         DoctorKind::StateWitnessMismatch => "state witness 不符",

@@ -1,10 +1,45 @@
 //! F-COP9: owner-34 permits existing login tokens; delivery stays offline and private.
 #![cfg(unix)]
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::process::{Command, Output};
+use thala_domain::intervention::{
+    candidate_intervention_kinds, CommandClassRecord, InterventionKind, OperatorActionRecord,
+};
+
+fn read_ops(root: &Path) -> Vec<OperatorActionRecord> {
+    let path = root.join("host/audit/ops.jsonl");
+    let Ok(contents) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    contents
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("parse OperatorActionRecord"))
+        .collect()
+}
+
+fn assert_sync_creds_ops(root: &Path, previous_count: usize) {
+    let records = read_ops(root);
+    assert_eq!(records.len(), previous_count + 1);
+
+    let action = &records[previous_count];
+    assert_eq!(action.command, "sync-creds");
+    assert!(action.mutating);
+
+    // §6.4 maps the recorded command to DataSupplement; the class is derived from command_map.
+    let command_map = [CommandClassRecord {
+        command: "sync-creds".to_owned(),
+        flag_names: Vec::new(),
+        kinds: BTreeSet::from([InterventionKind::DataSupplement]),
+    }];
+    assert_eq!(
+        candidate_intervention_kinds(action, &command_map),
+        BTreeSet::from([InterventionKind::DataSupplement])
+    );
+}
 
 fn write(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) {
     let path = path.as_ref();
@@ -13,13 +48,15 @@ fn write(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) {
 }
 
 fn run(root: &Path, args: &[&str]) -> Output {
+    fs::create_dir_all(root.join("host/audit")).unwrap();
+    let previous_ops_count = read_ops(root).len();
     let bin = root.join("bin");
     if !bin.exists() {
         fs::create_dir(&bin).unwrap();
         // Only local filesystem tools are available; no network client or real AI CLI.
         for tool in [
-            "awk", "bash", "basename", "cat", "chmod", "cp", "df", "dirname", "mkdir", "mktemp",
-            "mv", "python3", "rm", "sed", "unlink",
+            "awk", "bash", "basename", "cat", "chmod", "cp", "df", "dirname", "flock", "mkdir",
+            "mktemp", "mv", "python3", "rm", "sed", "unlink",
         ] {
             symlink(Path::new("/usr/bin").join(tool), bin.join(tool)).unwrap();
         }
@@ -54,6 +91,7 @@ fn run(root: &Path, args: &[&str]) -> Output {
         .env("THALA_HOST_DISK_HYSTERESIS_GIB", "0")
         .output()
         .unwrap();
+    assert_sync_creds_ops(root, previous_ops_count);
     assert!(!root.join("external-calls").exists());
     // Neither sync-creds nor a login client may write credential logs.
     assert!(!root.join("host/logs").exists());

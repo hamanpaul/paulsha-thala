@@ -612,8 +612,40 @@ pub fn request_follow_up_issue_refresh(
     immediate(connection, |tx| request_issue_refresh_tx(tx, issue))
 }
 
+/// witness 偵測鍵（`witness:<表>:…`、`rowid:<表>:…`）所指的表；其他鍵（mutation、triggers 等）回 None。
+fn witness_detection_table(key: &str) -> Option<&str> {
+    key.strip_prefix("witness:")
+        .or_else(|| key.strip_prefix("rowid:"))
+        .and_then(|rest| rest.split(':').next())
+        .filter(|table| !table.is_empty())
+}
+
+/// 把單一 witness 表的 expected_rows／rowid_gap 重設為當下實際值（呼叫端持有寫交易）。
+fn reset_witness_baseline_tx(tx: &Transaction<'_>, table: &str) -> Result<(), StoreError> {
+    if !table
+        .bytes()
+        .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
+    {
+        return Err(StoreError::InvalidData(format!(
+            "state_witness 表名不合法：{table}"
+        )));
+    }
+    tx.execute(
+        &format!(
+            "UPDATE state_witness SET expected_rows = (SELECT count(*) FROM main.{table}),
+               rowid_gap = CASE WHEN rowid_gap IS NULL THEN NULL
+                 ELSE (SELECT coalesce(max(rowid), 0) - count(*) FROM main.{table}) END
+             WHERE table_name = ?1"
+        ),
+        [table],
+    )?;
+    Ok(())
+}
+
 /// §6.6 第 4～5 點：owner 沖銷 witness 自動列。`detection_key` 以 `mutation:` 開頭時同一交易依當下計數寫
-/// `mutation_audit_retractions`（同一份簽註；觸發器核對計數、through 遞增與綁定）。
+/// `mutation_audit_retractions`（同一份簽註；觸發器核對計數、through 遞增與綁定）。`witness:`／`rowid:`
+/// 開頭（筆數不符、rowid 跳號的誤報）時，同一交易只把該鍵所指表的 witness 基線重設為當下值——不另寫介入列、
+/// 不帶 DirectDb，沖銷後下一輪掃描不再不符（m5-owner：confirm-witness 不用於誤報）。
 pub fn retract_intervention(
     connection: &rusqlite::Connection,
     intervention: &str,
@@ -627,6 +659,16 @@ pub fn retract_intervention(
         let Some(record) = m5_facts::load_intervention(tx, intervention)? else {
             return Err(refused("介入列不存在"));
         };
+        // 先重設基線再寫沖銷列：本交易隨後對 intervention_retractions 的 bump 仍於 commit 時照常套用。
+        // 偵測鍵過時（偵測後已有直連變更）時拒絕，否則重設會把未掃到的變更吸進基線（X3 漏報）。
+        if let Some(key) = record.detection_key.as_deref() {
+            if let Some(table) = witness_detection_table(key) {
+                if !witness_key_matches(tx, key, table)? {
+                    return Err(refused("偵測鍵已過時，請待下一輪掃描產生新偵測後再沖銷"));
+                }
+                reset_witness_baseline_tx(tx, table)?;
+            }
+        }
         let seq = allocate_seq(tx)?;
         let inserted = tx.execute(
             "INSERT INTO intervention_retractions(intervention_id, signoff, reason, recorded_unix, recorded_seq)
@@ -641,14 +683,22 @@ pub fn retract_intervention(
         {
             let mut parts = target.splitn(3, ':');
             let table = parts.next().unwrap_or_default();
-            let row_id: i64 = parts
-                .next()
-                .and_then(|value| value.parse().ok())
-                .ok_or_else(|| StoreError::InvalidData("mutation detection_key 格式錯誤".into()))?;
+            let mut parse_part = || parts.next().and_then(|value| value.parse::<i64>().ok());
+            let format_error = || StoreError::InvalidData("mutation detection_key 格式錯誤".into());
+            let row_id = parse_part().ok_or_else(format_error)?;
+            // 上限為鍵內 u（偵測當下最後一筆未成對 observed）；偵測後新增的直連變更不得被本次沖銷吸收。
+            let cap = parse_part().ok_or_else(format_error)?;
+            if !witness_key_matches(
+                tx,
+                record.detection_key.as_deref().unwrap_or_default(),
+                table,
+            )? {
+                return Err(refused("偵測鍵已過時，請待下一輪掃描產生新偵測後再沖銷"));
+            }
             let (through, observed, attested): (Option<i64>, i64, i64) = tx.query_row(
                 "SELECT max(audit_id), coalesce(sum(kind = 'observed'), 0), coalesce(sum(kind = 'attested'), 0)
-                 FROM mutation_audit WHERE table_name = ?1 AND row_id = ?2",
-                params![table, row_id],
+                 FROM mutation_audit WHERE table_name = ?1 AND row_id = ?2 AND audit_id <= ?3",
+                params![table, row_id, cap],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?;
             if let Some(through) = through.filter(|_| observed > attested) {
@@ -672,36 +722,167 @@ pub fn retract_intervention(
     })
 }
 
-/// §6.6 第 4 點 `intervene confirm-witness`：同一交易寫一列介入（重設基線本身是一列介入），並把每個 witness
-/// 表的 expected_rows／rowid_gap 重設為當下值。
+/// §6.6 第 4 點 `intervene confirm-witness`：同一交易先核對 `detected` 偵測列（來源須為 witness 自動偵測、
+/// 鍵須為 `witness:`／`rowid:`、未被沖銷、鍵內數值與當下不符一致），再寫一列介入（重設基線本身是一列介入），
+/// 並只把偵測鍵所指表的 expected_rows／rowid_gap 重設為當下值；其他表的不符保留給各自的偵測（F-WIT4）。
 pub fn confirm_witness_baseline(
     connection: &rusqlite::Connection,
+    detected: &str,
     record: &InterventionRecord,
 ) -> Result<InterventionRecord, StoreError> {
     immediate(connection, |tx| {
-        let inserted = insert_intervention_tx(tx, record, None)?;
-        for witness in m5_facts::load_state_witness(tx)? {
-            let table = witness.table.as_str();
-            if !table
-                .bytes()
-                .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
-            {
-                return Err(StoreError::InvalidData(format!(
-                    "state_witness 表名不合法：{table}"
-                )));
-            }
-            tx.execute(
-                &format!(
-                    "UPDATE state_witness SET expected_rows = (SELECT count(*) FROM main.{table}),
-                       rowid_gap = CASE WHEN rowid_gap IS NULL THEN NULL
-                         ELSE (SELECT coalesce(max(rowid), 0) - count(*) FROM main.{table}) END
-                     WHERE table_name = ?1"
-                ),
-                [table],
-            )?;
+        let Some(found) = m5_facts::load_intervention(tx, detected)? else {
+            return Err(refused("介入列不存在"));
+        };
+        if found.source != InterventionSourceKind::DetectedByWitness {
+            return Err(refused("只能確認 witness 自動寫入的介入列"));
         }
+        let key = found.detection_key.as_deref().unwrap_or_default();
+        let Some(table) = witness_detection_table(key) else {
+            return Err(refused("只能確認 witness:／rowid: 鍵的偵測列"));
+        };
+        let retracted: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM intervention_retractions WHERE intervention_id = ?1)",
+            [detected],
+            |row| row.get(0),
+        )?;
+        if retracted {
+            return Err(refused("偵測列已沖銷"));
+        }
+        ensure_witness_key_current(tx, key, table)?;
+        let inserted = insert_intervention_tx(tx, record, None)?;
+        // 偵測表就是 interventions 時，重設後的實際筆數已含上一行插入，丟棄本交易暫存差額以免 commit 時重複 +1；
+        // 其他表保留本交易對 interventions 基線的正常遞增（F-WIT4）。
+        if table == "interventions" {
+            super::discard_pending_witness_deltas(tx);
+        }
+        reset_witness_baseline_tx(tx, table)?;
         Ok(inserted)
     })
+}
+
+/// 偵測鍵內的數值必須仍等於當下不符（`witness:{table}:{expected}:{actual}`／`rowid:{table}:{observed_gap}`）；
+/// 過時（已被後續變動或重設改變）的偵測不得拿來重設基線。
+fn ensure_witness_key_current(
+    tx: &Transaction<'_>,
+    key: &str,
+    table: &str,
+) -> Result<(), StoreError> {
+    if witness_key_matches(tx, key, table)? {
+        Ok(())
+    } else {
+        Err(refused("偵測列已過時：當下不符數值與偵測鍵不一致"))
+    }
+}
+
+/// 該表 witness 基線被重設的次數（epoch）：以 `witness:{table}:`／`rowid:{table}:` 自動列中「已沖銷或已被
+/// confirm-witness 確認」者計。自動列寫入本身不改變 epoch，所以偵測鍵不受自動列影響（審查 #1a）。
+pub fn witness_epoch(connection: &rusqlite::Connection, table: &str) -> Result<i64, StoreError> {
+    witness_epoch_inner(connection, table)
+}
+
+fn witness_epoch_inner(connection: &rusqlite::Connection, table: &str) -> Result<i64, StoreError> {
+    Ok(connection.query_row(
+        "SELECT count(*) FROM interventions a
+         WHERE a.source = 'detected_by_witness'
+           AND (substr(a.detection_key, 1, length(?1)) = ?1 OR substr(a.detection_key, 1, length(?2)) = ?2)
+           AND (EXISTS (SELECT 1 FROM intervention_retractions r WHERE r.intervention_id = a.intervention_id)
+             OR EXISTS (SELECT 1 FROM interventions c
+                  WHERE c.source = 'main_agent_declared' AND c.kind = 'break_glass'
+                    AND substr(c.detail, 1, length('確認 witness 介入 ' || a.intervention_id || '，'))
+                        = '確認 witness 介入 ' || a.intervention_id || '，'))",
+        params![format!("witness:{table}:"), format!("rowid:{table}:")],
+        |row| row.get(0),
+    )?)
+}
+
+/// 該 (table,row_id) 最後一筆「未成對」observed 的 audit_id（沒有 audit_id−1 的同表同列 attested；
+/// 已沖銷到 through_audit_id 以前者扣除）。與 `witness_epoch` 同為唯讀查詢，供 mutation 偵測鍵使用。
+pub fn last_unpaired_observed_audit_id(
+    connection: &rusqlite::Connection,
+    table: &str,
+    row_id: i64,
+) -> Result<Option<i64>, StoreError> {
+    Ok(connection.query_row(
+        "SELECT max(o.audit_id) FROM mutation_audit o
+         WHERE o.table_name = ?1 AND o.row_id = ?2 AND o.kind = 'observed'
+           AND o.audit_id > coalesce((SELECT max(x.through_audit_id) FROM mutation_audit_retractions x
+                                      WHERE x.table_name = ?1 AND x.row_id = ?2), 0)
+           AND NOT EXISTS (SELECT 1 FROM mutation_audit a WHERE a.audit_id = o.audit_id - 1
+                AND a.kind = 'attested' AND a.table_name = o.table_name AND a.row_id = o.row_id)",
+        params![table, row_id],
+        |row| row.get(0),
+    )?)
+}
+
+/// 偵測鍵內數值是否仍與當下狀態一致。新格式：`witness:{table}:e{epoch}:d{delta}`、
+/// `rowid:{table}:e{epoch}:{gap}`、`mutation:{table}:{row_id}:{u}`；舊格式視為過時回 false（不做相容）。
+fn witness_key_matches(tx: &Transaction<'_>, key: &str, table: &str) -> Result<bool, StoreError> {
+    let parts: Vec<&str> = key.split(':').collect();
+    let format_error = || StoreError::InvalidData("witness detection_key 格式錯誤".into());
+    if parts[0] == "mutation" {
+        if parts.len() != 4 {
+            return Ok(false);
+        }
+        let (Ok(row_id), Ok(u)) = (parts[2].parse::<i64>(), parts[3].parse::<i64>()) else {
+            return Ok(false);
+        };
+        return Ok(last_unpaired_observed_audit_id(tx, parts[1], row_id)? == Some(u));
+    }
+    if parts.len() != 4 || parts[1] != table {
+        return Ok(false);
+    }
+    let Some(key_epoch) = parts[2]
+        .strip_prefix('e')
+        .and_then(|v| v.parse::<i64>().ok())
+    else {
+        return Ok(false);
+    };
+    let baseline: Option<(i64, Option<i64>)> = tx
+        .query_row(
+            "SELECT expected_rows, rowid_gap FROM state_witness WHERE table_name = ?1",
+            [table],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((expected_rows, rowid_gap)) = baseline else {
+        return Ok(false);
+    };
+    if !table
+        .bytes()
+        .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
+    {
+        return Err(StoreError::InvalidData(format!(
+            "state_witness 表名不合法：{table}"
+        )));
+    }
+    if key_epoch != witness_epoch_inner(tx, table)? {
+        return Ok(false);
+    }
+    let (count, max_rowid): (i64, i64) = tx.query_row(
+        &format!("SELECT count(*), coalesce(max(rowid), 0) FROM main.{table}"),
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    match parts[0] {
+        "rowid" => {
+            let observed_gap = max_rowid.saturating_sub(count);
+            let Ok(gap) = parts[3].parse::<i64>() else {
+                return Ok(false);
+            };
+            Ok(gap == observed_gap && rowid_gap.is_some_and(|g| observed_gap > g))
+        }
+        "witness" => {
+            let Some(delta) = parts[3]
+                .strip_prefix('d')
+                .and_then(|v| v.parse::<i64>().ok())
+            else {
+                return Ok(false);
+            };
+            Ok(delta != 0 && delta == count - expected_rows)
+        }
+        _ => Err(format_error()),
+    }
 }
 
 // ---- worktree 摘要、ops 簽收、探針、外連、限流、包絡、tier、quality ----

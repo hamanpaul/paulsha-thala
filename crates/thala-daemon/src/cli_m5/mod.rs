@@ -1,6 +1,7 @@
 //! M5 CLI 子命令預切檔（規格 §4.14）。各包只改自己的子檔；`cli.rs` 只保留分派行。
 //!
 //! WP0：所有子命令皆為 clap stub（`#[command(hide = true)]`），執行時回「尚未實作」並以退出碼 2 結束。
+//! WP5 骨架：`intervene`、`ops` 已改為參數樹（取消隱藏），handler 仍回「尚未實作」。
 //! 各包實作時取消隱藏並在本模組新增子檔（`trial.rs`、`intervene.rs`、`report.rs`、`shadow.rs`、
 //! `exit_gate.rs`、`ops.rs`、`m5_root.rs`）。
 
@@ -8,6 +9,14 @@ use std::collections::BTreeMap;
 
 use crate::cli::CliError;
 use crate::config::DaemonConfig;
+
+/// WP5-12：mutation audit 壓縮（doctor compact-audit；整合測試需從 crate 外呼叫）。
+pub mod doctor_compact;
+mod intervene;
+/// WP5-7：ops 稽核入口（報表與 `intervene unclassified` 共用；整合測試需從 crate 外呼叫）。
+pub mod ops;
+/// WP5-3：witness 掃描（daemon 60 秒、report、doctor 共用；整合測試需從 crate 外呼叫）。
+pub mod witness;
 
 /// stub 子命令的回覆文字（與 `cli_m4::NOT_IMPLEMENTED` 相同）。
 pub(crate) const NOT_IMPLEMENTED: &str = "尚未實作";
@@ -27,26 +36,40 @@ pub(crate) enum M5Command {
         hide = true
     )]
     Trial(StubArgs),
-    #[command(about = "介入紀錄與 follow-up（尚未實作）", hide = true)]
-    Intervene(StubArgs),
+    #[command(about = "介入紀錄、follow-up、witness 確認與沖銷")]
+    Intervene(intervene::InterveneArgs),
     #[command(about = "試跑報表與定稿（尚未實作）", hide = true)]
     Report(StubArgs),
     #[command(about = "shadow 匯出與稽核（尚未實作）", hide = true)]
     Shadow(StubArgs),
-    #[command(about = "ops 收據（尚未實作）", hide = true)]
-    Ops(StubArgs),
+    #[command(about = "ops 鏈簽收（由 thala-ctl hook 呼叫，不給人工使用）")]
+    Ops(ops::OpsArgs),
     #[command(about = "M5 root 專用檢查（尚未實作）", hide = true)]
     M5(StubArgs),
 }
 
 impl M5Command {
+    /// `ops receipt --capabilities` 的握手 token。有值時必須在讀設定與開 store 之前成功結束。
+    pub(crate) fn ops_receipt_capability_token(&self) -> Option<&'static str> {
+        match self {
+            Self::Ops(args) => args.capability_token(),
+            _ => None,
+        }
+    }
+
     /// 分派到各子檔的 `run`。WP0 全部回 `NOT_IMPLEMENTED`（退出碼 2）。
     pub(crate) fn run(
         &self,
         config: &DaemonConfig,
         environment: &BTreeMap<String, String>,
     ) -> Result<String, CliError> {
-        let _ = (config, environment);
-        Err(CliError::Input(NOT_IMPLEMENTED))
+        match self {
+            Self::Intervene(args) => intervene::run(args, config, environment),
+            Self::Ops(args) => ops::run(args, config, environment),
+            Self::Trial(_) | Self::Report(_) | Self::Shadow(_) | Self::M5(_) => {
+                let _ = (config, environment);
+                Err(CliError::Input(NOT_IMPLEMENTED))
+            }
+        }
     }
 }

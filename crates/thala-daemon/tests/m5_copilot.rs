@@ -1388,3 +1388,208 @@ fn s11_12_copilot_image_default_reports_missing_shipped_table_without_traceback(
         "incomplete config must not be written"
     );
 }
+
+fn owner_disabled_record(harness: HarnessKind, model: &str, disabled: bool) -> DiscoveryRecord {
+    DiscoveryRecord {
+        harness,
+        cli_present: true,
+        version: Some("fake 1.0".into()),
+        available_models: if disabled {
+            Vec::new()
+        } else {
+            vec![model.to_owned()]
+        },
+        login: LoginState::LoggedIn,
+        quota_readable: false,
+        skill_support: SkillSupport::MaterializedDirectory,
+        signals: BTreeSet::new(),
+        observed_unix: 1_000,
+        login_failure_valid_until_unix: None,
+        unavailable_reason: disabled
+            .then_some(thala_domain::agent::UnavailableReasonKind::OwnerDisabled),
+    }
+}
+
+fn owner_disabled_facts(
+    allowed: Vec<AgentModel>,
+    copilot_disabled: bool,
+) -> thala_domain::facts::ClaimFacts {
+    let mut facts = ClaimFactsBuilder::development_m3().build();
+    facts.authorization.allowed_agent_models = allowed;
+    facts.resources.subscriptions.clear();
+    facts.budgets.push(
+        Budget::new(
+            BudgetId::from("budget-m5-cop2-owner-disabled"),
+            BudgetScope::Claim,
+            BudgetOwner::Claim(facts.claim.id.clone()),
+            Units(10),
+        )
+        .expect("claim budget"),
+    );
+    let seq = Seq(facts.observed_seq.0 + 1);
+    facts.snapshots.insert(
+        SnapshotKind::AgentCapability,
+        Snapshot::new(
+            SnapshotKind::AgentCapability,
+            seq,
+            SnapshotBody::AgentCapability {
+                available: Vec::new(),
+                discovered: vec![
+                    owner_disabled_record(HarnessKind::Copilot, "copilot-model", copilot_disabled),
+                    owner_disabled_record(HarnessKind::Codex, "codex-model", false),
+                ],
+            },
+        )
+        .expect("capability snapshot"),
+    );
+    facts
+}
+
+fn derived_ready_models(facts: &thala_domain::facts::ClaimFacts) -> Vec<AgentModel> {
+    let git = thala_testkit::builders::facts_git_for_test(facts);
+    let thala_domain::next_step::Derivation::Continue(step) =
+        thala_domain::next_step::derive_next_step(
+            facts,
+            &git,
+            &thala_domain::ports::DeterministicFallback,
+        )
+    else {
+        panic!("expected Continue derivation");
+    };
+    eprintln!("ACTIONS {:?}", step.actions());
+    step.actions()
+        .iter()
+        .filter_map(|action| match action {
+            thala_domain::next_step::NextAction::ReadyJob(ready) => Some(ready.agent_model.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn cop2_models() -> (AgentModel, AgentModel) {
+    (
+        AgentModel {
+            harness: "copilot".into(),
+            model: "copilot-model".into(),
+        },
+        AgentModel {
+            harness: "codex".into(),
+            model: "codex-model".into(),
+        },
+    )
+}
+
+#[test]
+fn m5_cop2_owner_disabled_copilot_is_skipped_for_codex_without_failure() {
+    let (copilot, codex) = cop2_models();
+    let enabled = owner_disabled_facts(vec![copilot.clone(), codex.clone()], false);
+    assert_eq!(derived_ready_models(&enabled), vec![copilot.clone()]);
+
+    let disabled = owner_disabled_facts(vec![copilot, codex.clone()], true);
+    assert_eq!(derived_ready_models(&disabled), vec![codex]);
+    let git = thala_testkit::builders::facts_git_for_test(&disabled);
+    let thala_domain::next_step::Derivation::Continue(step) =
+        thala_domain::next_step::derive_next_step(
+            &disabled,
+            &git,
+            &thala_domain::ports::DeterministicFallback,
+        )
+    else {
+        panic!("expected Continue derivation");
+    };
+    assert!(
+        step.actions()
+            .iter()
+            .all(|action| matches!(action, thala_domain::next_step::NextAction::ReadyJob(_))),
+        "owner_disabled must not create failure or intervention actions: {:?}",
+        step.actions()
+    );
+    assert!(
+        step.selection_traces
+            .values()
+            .all(|trace| trace.skipped.is_empty()),
+        "owner_disabled is not a fallback skip failure: {:?}",
+        step.selection_traces
+    );
+}
+
+#[test]
+fn m5_cop2_owner_disabled_only_authorized_copilot_yields_no_ready_job_and_no_failure() {
+    let (copilot, _) = cop2_models();
+    let disabled = owner_disabled_facts(vec![copilot], true);
+    assert!(derived_ready_models(&disabled).is_empty());
+    let git = thala_testkit::builders::facts_git_for_test(&disabled);
+    let thala_domain::next_step::Derivation::Continue(step) =
+        thala_domain::next_step::derive_next_step(
+            &disabled,
+            &git,
+            &thala_domain::ports::DeterministicFallback,
+        )
+    else {
+        panic!("expected Continue derivation");
+    };
+    assert!(
+        step.selection_traces
+            .values()
+            .all(|trace| trace.skipped.is_empty()),
+        "owner_disabled is not a fallback skip failure: {:?}",
+        step.selection_traces
+    );
+}
+
+#[test]
+fn m5_cop2_launch_recheck_rejects_ready_copilot_job_after_owner_disabled() {
+    let (copilot, codex) = cop2_models();
+    let recheck = |disabled: bool| {
+        let mut facts = owner_disabled_facts(vec![copilot.clone(), codex.clone()], disabled);
+        let ready = match &facts.plan {
+            Some(plan) => plan
+                .stages
+                .iter()
+                .find(|stage| stage.id.as_ref() == "build")
+                .cloned(),
+            None => None,
+        }
+        .expect("builder stage");
+        let job = Job {
+            r#ref: JobRef {
+                job: JobId::from("job-m5-cop2"),
+                attempt: 1,
+            },
+            claim: facts.claim.id.clone(),
+            stage: ready.id.clone(),
+            persona: Persona::Builder,
+            agent_model: copilot.clone(),
+            shell: Shell::Bash,
+            stage_contract_digest: ready.contract_digest(),
+            input: InputManifest {
+                skill_list_digest: thala_domain::digest::Digest::of(&"cop2"),
+                required_skill_digests: BTreeSet::new(),
+                seed_inputs: BTreeMap::new(),
+                candidate_input: None,
+                ship_candidate_input: None,
+                memory_bundle: None,
+                expected_build: None,
+            },
+            reservation: ReservationId::from("reservation-m5-cop2"),
+            generation: 1,
+            state: JobState::Ready,
+            last_runtime_envelope: None,
+            current: true,
+        };
+        facts.jobs.push(job.clone());
+        thala_domain::agent::launch_recheck_for(
+            &job,
+            &facts,
+            true,
+            true,
+            SkillSupport::MaterializedDirectory,
+            JobIsolation::UidSeparated,
+            true,
+            true,
+            1_001,
+        )
+    };
+    assert!(recheck(false).agent_model_eligible);
+    assert!(!recheck(true).agent_model_eligible);
+}

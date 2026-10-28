@@ -4889,6 +4889,9 @@ pub(crate) fn apply_authorization(
                     let mut candidates = Vec::new();
                     let mut excluded = Vec::new();
                     for model in &facts.authorization.allowed_agent_models {
+                        if crate::agent::harness_owner_disabled(facts, &model.harness) {
+                            continue;
+                        }
                         let exclusion = if reassign_from.as_ref() == Some(model) {
                             Some("Reassign：排除前次模型")
                         } else if semantic_model
@@ -4927,6 +4930,7 @@ pub(crate) fn apply_authorization(
                         .iter()
                         .filter(|model| {
                             model.harness != "pi"
+                                && !crate::agent::harness_owner_disabled(facts, &model.harness)
                                 && reassign_from.as_ref() != Some(*model)
                                 && semantic_model
                                     .as_ref()
@@ -6855,6 +6859,7 @@ fn next_available_model(
         .allowed_agent_models
         .iter()
         .filter(|model| *model != unavailable)
+        .filter(|model| !crate::agent::harness_owner_disabled(facts, &model.harness))
         .filter(|model| {
             model_independent_for_stage(
                 facts,

@@ -333,6 +333,7 @@ pub(crate) fn idle_eligible(
 
 /// 未結案的 active claim 判定（§6.4 第 5 點；r41 共用）：事件秒 `occurred` 當下，屬 active 凍結的
 /// trial 分支 cohort（已提交、未結案），或開放中的 lane（凍結 digest 相符、opened ≤ t < closed）的 claim。
+/// cohort 歸屬取提交時的第一版授權，之後的授權版本不改寫歷史判定。
 /// `claim` 為 Some 時只看該 claim（歸屬驗證），None 時看任何 claim（稽核窗）。
 /// 結案秒等於 `occurred` 視為仍 active（審查 #2：cancel 的結案寫在 hook 記錄之後，同秒）。
 pub(crate) fn active_claim_exists_at(
@@ -344,7 +345,7 @@ pub(crate) fn active_claim_exists_at(
            SELECT 1 FROM claims c
            JOIN claim_clock k USING(claim_id)
            JOIN authorization a ON a.claim_id = c.claim_id
-             AND a.version = (SELECT max(version) FROM authorization WHERE claim_id = c.claim_id)
+             AND a.version = (SELECT min(version) FROM authorization WHERE claim_id = c.claim_id)
            JOIN measurement_freezes f ON f.active = 1
              AND json_extract(a.content_json, '$.measurement_freeze') = f.freeze_digest
            LEFT JOIN claim_lanes cl ON cl.claim_id = c.claim_id

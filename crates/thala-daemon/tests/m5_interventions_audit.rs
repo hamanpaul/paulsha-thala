@@ -5520,6 +5520,126 @@ fn m5_aud2_active_claim_restart_still_classified_and_unmapped_never_idle() {
     );
 }
 
+/// F-AUD2（r66）：cohort 取提交時的第一版授權；後續移除或恢復 freeze 不改寫同一份 ops 的判定。
+/// 退化：改用最新授權版本時，v2 會把事件誤判為 idle／Clean。
+#[test]
+fn m5_aud2_cohort_restart_uses_first_authorization_after_updates() {
+    let runtime = common::TestRuntime::new().unwrap();
+    let config = config_with_ops_log(&runtime, None);
+    let claim = ClaimId::from("claim-original-cohort");
+    let freeze = seed_cohort_claim(&config, claim.as_ref());
+    let store = thala_store::connection::open_path(common::cli::state_db(&config)).unwrap();
+    let path = runtime.root.path().join("ops.jsonl");
+    let row = OpRow {
+        at_unix_ms: (COHORT_SUBMITTED_UNIX + 100) * 1_000,
+        ..op_row("op-cohort-restart", "restart", &[], None)
+    };
+    write_ops_log(&path, &chain_of(&[row]));
+
+    let mut authorization = thala_testkit::builders::ClaimFactsBuilder::new(claim.as_ref())
+        .build()
+        .authorization;
+    for (version, measurement_freeze) in [
+        (1, Some(freeze.freeze_digest)),
+        (2, None),
+        (3, Some(freeze.freeze_digest)),
+    ] {
+        if version > 1 {
+            authorization.version = version;
+            authorization.measurement_freeze = measurement_freeze;
+            thala_store::write::insert_authorization_version(
+                &store,
+                &claim,
+                version,
+                &authorization,
+            )
+            .expect("append authorization through store API");
+        }
+        let (verdict, _) =
+            audit_ops_log(&path, &store, &BTreeSet::new(), &freeze.command_map).unwrap();
+        assert_eq!(
+            verdict,
+            OperatorAuditVerdict::Unclassified {
+                op_ids: vec!["op-cohort-restart".to_owned()],
+            },
+            "授權 v{version} 不得抹去事件當下已有 cohort claim 的事實"
+        );
+    }
+}
+
+/// F-AUD2（r66 反例）：第一版無 freeze 的 claim，事後補 digest 不得追溯加入 cohort。
+/// 退化：改用最新授權版本時，v2 會把 idle restart 誤判為 Unclassified。
+#[test]
+fn m5_aud2_non_cohort_restart_uses_first_authorization_after_updates() {
+    let runtime = common::TestRuntime::new().unwrap();
+    let config = config_with_ops_log(&runtime, None);
+    common::initialize_test_store(&config).unwrap();
+    let store = thala_store::connection::open_path(common::cli::state_db(&config)).unwrap();
+    let claim = ClaimId::from("claim-original-non-cohort");
+    let facts = thala_testkit::builders::ClaimFactsBuilder::new(claim.as_ref()).build();
+    let workflow: Workflow = serde_json::from_str(include_str!(
+        "../../thala-domain/tests/fixtures/workflow/satisfy_until_done.json"
+    ))
+    .unwrap();
+    let record = SubmitRecord {
+        claim: claim.clone(),
+        issue: Some("#7".into()),
+        repo: "owner/target".into(),
+        target_branch: "m5-trial".into(),
+        spec: facts.spec,
+        authorization: facts.authorization,
+        budget: Budget::new(
+            BudgetId::from("budget-original-non-cohort"),
+            BudgetScope::Claim,
+            BudgetOwner::Claim(claim.clone()),
+            Units(100),
+        )
+        .unwrap(),
+        workflow: workflow.kind,
+    };
+    assert_eq!(record.authorization.measurement_freeze, None);
+    // 先建立未綁 freeze 的歷史資料，再安裝注入時間的凍結；提交秒晚於 installed_unix，
+    // 使排除原因只剩第一版授權未綁定，而非提交時間、repo、branch、issue 或 lane。
+    thala_store::write::submit_claim_m5(
+        &store,
+        &record,
+        &workflow,
+        &SubmitPlacementRecord::default(),
+        &[],
+        COHORT_SUBMITTED_UNIX,
+    )
+    .unwrap();
+    let freeze = install_frozen_command_map(&config);
+    let path = runtime.root.path().join("ops.jsonl");
+    let row = OpRow {
+        at_unix_ms: (COHORT_SUBMITTED_UNIX + 100) * 1_000,
+        ..op_row("op-non-cohort-restart", "restart", &[], None)
+    };
+    write_ops_log(&path, &chain_of(&[row]));
+
+    let mut authorization = record.authorization;
+    for version in [1, 2] {
+        if version > 1 {
+            authorization.version = version;
+            authorization.measurement_freeze = Some(freeze.freeze_digest);
+            thala_store::write::insert_authorization_version(
+                &store,
+                &claim,
+                version,
+                &authorization,
+            )
+            .expect("append authorization through store API");
+        }
+        let (verdict, _) =
+            audit_ops_log(&path, &store, &BTreeSet::new(), &freeze.command_map).unwrap();
+        assert_eq!(
+            verdict,
+            OperatorAuditVerdict::Clean,
+            "授權 v{version} 不得把原本非 cohort 的 claim 追溯納入"
+        );
+    }
+}
+
 /// F-WIT4（審查 #5）：確認只重設偵測鍵所指的表；其他表的竄改仍須留下自己的不符；已沖銷或過時的偵測列被拒。
 #[test]
 fn m5_wit4_confirm_witness_resets_only_detected_table() {

@@ -686,8 +686,15 @@ pub fn retract_intervention(
             let mut parse_part = || parts.next().and_then(|value| value.parse::<i64>().ok());
             let format_error = || StoreError::InvalidData("mutation detection_key 格式錯誤".into());
             let row_id = parse_part().ok_or_else(format_error)?;
-            // 上限為偵測當下的 audit_id；偵測後新增的直連變更不得被本次沖銷吸收（審查 #1b）。
+            // 上限為鍵內 u（偵測當下最後一筆未成對 observed）；偵測後新增的直連變更不得被本次沖銷吸收。
             let cap = parse_part().ok_or_else(format_error)?;
+            if !witness_key_matches(
+                tx,
+                record.detection_key.as_deref().unwrap_or_default(),
+                table,
+            )? {
+                return Err(refused("偵測鍵已過時，請待下一輪掃描產生新偵測後再沖銷"));
+            }
             let (through, observed, attested): (Option<i64>, i64, i64) = tx.query_row(
                 "SELECT max(audit_id), coalesce(sum(kind = 'observed'), 0), coalesce(sum(kind = 'attested'), 0)
                  FROM mutation_audit WHERE table_name = ?1 AND row_id = ?2 AND audit_id <= ?3",
@@ -768,14 +775,68 @@ fn ensure_witness_key_current(
     }
 }
 
-/// 偵測鍵內數值是否仍與當下 witness 狀態一致（格式錯誤回 InvalidData；過時回 false）。
+/// 該表 witness 基線被重設的次數（epoch）：以 `witness:{table}:`／`rowid:{table}:` 自動列中「已沖銷或已被
+/// confirm-witness 確認」者計。自動列寫入本身不改變 epoch，所以偵測鍵不受自動列影響（審查 #1a）。
+pub fn witness_epoch(connection: &rusqlite::Connection, table: &str) -> Result<i64, StoreError> {
+    witness_epoch_inner(connection, table)
+}
+
+fn witness_epoch_inner(connection: &rusqlite::Connection, table: &str) -> Result<i64, StoreError> {
+    Ok(connection.query_row(
+        "SELECT count(*) FROM interventions a
+         WHERE a.source = 'detected_by_witness'
+           AND (substr(a.detection_key, 1, length(?1)) = ?1 OR substr(a.detection_key, 1, length(?2)) = ?2)
+           AND (EXISTS (SELECT 1 FROM intervention_retractions r WHERE r.intervention_id = a.intervention_id)
+             OR EXISTS (SELECT 1 FROM interventions c
+                  WHERE c.source = 'main_agent_declared' AND c.kind = 'break_glass'
+                    AND substr(c.detail, 1, length('確認 witness 介入 ' || a.intervention_id || '，'))
+                        = '確認 witness 介入 ' || a.intervention_id || '，'))",
+        params![format!("witness:{table}:"), format!("rowid:{table}:")],
+        |row| row.get(0),
+    )?)
+}
+
+/// 該 (table,row_id) 最後一筆「未成對」observed 的 audit_id（沒有 audit_id−1 的同表同列 attested；
+/// 已沖銷到 through_audit_id 以前者扣除）。與 `witness_epoch` 同為唯讀查詢，供 mutation 偵測鍵使用。
+pub fn last_unpaired_observed_audit_id(
+    connection: &rusqlite::Connection,
+    table: &str,
+    row_id: i64,
+) -> Result<Option<i64>, StoreError> {
+    Ok(connection.query_row(
+        "SELECT max(o.audit_id) FROM mutation_audit o
+         WHERE o.table_name = ?1 AND o.row_id = ?2 AND o.kind = 'observed'
+           AND o.audit_id > coalesce((SELECT max(x.through_audit_id) FROM mutation_audit_retractions x
+                                      WHERE x.table_name = ?1 AND x.row_id = ?2), 0)
+           AND NOT EXISTS (SELECT 1 FROM mutation_audit a WHERE a.audit_id = o.audit_id - 1
+                AND a.kind = 'attested' AND a.table_name = o.table_name AND a.row_id = o.row_id)",
+        params![table, row_id],
+        |row| row.get(0),
+    )?)
+}
+
+/// 偵測鍵內數值是否仍與當下狀態一致。新格式：`witness:{table}:e{epoch}:d{delta}`、
+/// `rowid:{table}:e{epoch}:{gap}`、`mutation:{table}:{row_id}:{u}`；舊格式視為過時回 false（不做相容）。
 fn witness_key_matches(tx: &Transaction<'_>, key: &str, table: &str) -> Result<bool, StoreError> {
     let parts: Vec<&str> = key.split(':').collect();
-    let number = |index: usize| -> Result<i64, StoreError> {
-        parts
-            .get(index)
-            .and_then(|value| value.parse().ok())
-            .ok_or_else(|| StoreError::InvalidData("witness detection_key 格式錯誤".into()))
+    let format_error = || StoreError::InvalidData("witness detection_key 格式錯誤".into());
+    if parts[0] == "mutation" {
+        if parts.len() != 4 {
+            return Ok(false);
+        }
+        let (Ok(row_id), Ok(u)) = (parts[2].parse::<i64>(), parts[3].parse::<i64>()) else {
+            return Ok(false);
+        };
+        return Ok(last_unpaired_observed_audit_id(tx, parts[1], row_id)? == Some(u));
+    }
+    if parts.len() != 4 || parts[1] != table {
+        return Ok(false);
+    }
+    let Some(key_epoch) = parts[2]
+        .strip_prefix('e')
+        .and_then(|v| v.parse::<i64>().ok())
+    else {
+        return Ok(false);
     };
     let baseline: Option<(i64, Option<i64>)> = tx
         .query_row(
@@ -795,21 +856,32 @@ fn witness_key_matches(tx: &Transaction<'_>, key: &str, table: &str) -> Result<b
             "state_witness 表名不合法：{table}"
         )));
     }
+    if key_epoch != witness_epoch_inner(tx, table)? {
+        return Ok(false);
+    }
     let (count, max_rowid): (i64, i64) = tx.query_row(
         &format!("SELECT count(*), coalesce(max(rowid), 0) FROM main.{table}"),
         [],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    if key.starts_with("rowid:") {
-        let observed_gap = max_rowid.saturating_sub(count);
-        Ok(parts.len() == 3
-            && number(2)? == observed_gap
-            && rowid_gap.is_some_and(|g| observed_gap > g))
-    } else {
-        Ok(parts.len() == 4
-            && number(2)? == expected_rows
-            && number(3)? == count
-            && expected_rows != count)
+    match parts[0] {
+        "rowid" => {
+            let observed_gap = max_rowid.saturating_sub(count);
+            let Ok(gap) = parts[3].parse::<i64>() else {
+                return Ok(false);
+            };
+            Ok(gap == observed_gap && rowid_gap.is_some_and(|g| observed_gap > g))
+        }
+        "witness" => {
+            let Some(delta) = parts[3]
+                .strip_prefix('d')
+                .and_then(|v| v.parse::<i64>().ok())
+            else {
+                return Ok(false);
+            };
+            Ok(delta != 0 && delta == count - expected_rows)
+        }
+        _ => Err(format_error()),
     }
 }
 

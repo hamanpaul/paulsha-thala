@@ -45,6 +45,14 @@ case "$sub" in
     ;;
   exec)
     joined="$*"
+    if [[ "$joined" == *'trial envelope status --control-group-stdin'* ]]; then
+      [[ "${1:-}" == -i ]] || exit 1
+      cat > "${DOCKER_STDIN:?}"
+      cat "${DOCKER_STDIN}" >> "${DOCKER_STDIN}.jsonl"
+      printf '\n' >> "${DOCKER_STDIN}.jsonl"
+      printf '%s\n' 'pi profile=vertex condition=within'
+      exit 100
+    fi
     if [[ "$joined" == *preflight* ]]; then
       cat > "${DOCKER_STDIN:?}"
       if grep -F -e 'ghp_' -e 'github_pat_' -e 'sk-' -e 'BEGIN FAKE' "${DOCKER_STDIN}" >/dev/null; then
@@ -569,6 +577,112 @@ fn run_watch(dir: &Path, free_bytes: &str, extra: &[(&str, &str)]) -> WatchOut {
         stderr,
         docker_log,
         watch_body,
+    }
+}
+
+// 審查 #7b：真實 watch 迴圈每輪以 stdin 傳送 host 樣本；只替代等待與 Docker。
+#[test]
+fn m5_ctl_watch_reports_updated_control_samples_each_iteration() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let bin = root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let control = root.join("docs/m5-exit/control-group");
+    fs::create_dir_all(control.join("raw")).unwrap();
+    let mut sample = serde_json::json!({
+        "pair": {"repo": "hamanpaul/paulsha-thala", "issue": "1"},
+        "arm": "direct_subagent",
+        "agent_model": {"harness": "pi", "model": "gemini-4-argon"},
+        "reviewer": {"harness": "claude", "model": "claude-haiku-5-5"},
+        "usage_source": "harness_events", "raw_usage_digest": "ab".repeat(32),
+        "size_bucket": "s", "harness_version": "1", "image_id": "img",
+        "base_commit": "a".repeat(40), "started_unix": 1, "finished_unix": 2,
+        "input_tokens": 8_000_000, "output_tokens": 0,
+        "cache_read_tokens": 0, "cache_write_tokens": 0, "requests": 0,
+        "first_review_passed": true, "mergeable": true,
+        "integration_gate_passed": true, "scratch_merged": true,
+        "regression_found": null, "rework_rounds": 0, "interventions": 0,
+        "load_avg_start_milli": 0, "notes": ""
+    });
+    // 驗證 fixture 是完整既有契約，避免傳輸測試只靠接受任意資料的 stub。
+    serde_json::from_value::<thala_domain::measurement::ControlSampleRecord>(sample.clone())
+        .unwrap();
+    fs::write(
+        control.join("pair.json"),
+        serde_json::to_vec(&sample).unwrap(),
+    )
+    .unwrap();
+    fs::write(control.join("raw/events.jsonl"), "not a sample").unwrap();
+    sample["input_tokens"] = serde_json::json!(10_000_000);
+    fs::write(
+        root.join("next-control.json"),
+        serde_json::to_vec(&sample).unwrap(),
+    )
+    .unwrap();
+    write_exe(
+        &bin.join("sleep"),
+        r#"#!/usr/bin/env bash
+if [[ ! -e "$HOME/first-watch" ]]; then
+  touch "$HOME/first-watch"
+  cp "$HOME/next-control.json" "$HOME/docs/m5-exit/control-group/pair.json"
+else
+  kill -TERM "$PPID"
+fi
+"#,
+    );
+    let run = run_watch(root, "200000000000", &[]);
+    assert_eq!(run.code, 0, "{} {}", run.stdout, run.stderr);
+    let reports = fs::read_to_string(root.join("docker-watch.stdin.jsonl")).unwrap_or_default();
+    let reports: Vec<serde_json::Value> = reports
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(reports.len(), 2, "{reports:?}");
+    assert_eq!(reports[0].as_array().unwrap().len(), 1);
+    assert_eq!(reports[0][0]["input_tokens"], 8_000_000);
+    assert_eq!(reports[1], serde_json::json!([sample]));
+    assert_eq!(run.watch_body.lines().count(), 2);
+    for row in run.watch_body.lines() {
+        let row: serde_json::Value = serde_json::from_str(row).unwrap();
+        assert!(row["envelope"]
+            .as_str()
+            .unwrap()
+            .contains("condition=within"));
+    }
+}
+
+// 缺目錄／讀取失敗不得偽裝成成功的空回報，延後 daemon 的逾時關閘。
+#[test]
+fn m5_ctl_watch_reports_empty_directory_but_invalid_input_on_collection_failure() {
+    for case in ["empty", "missing", "malformed"] {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        write_exe(
+            &bin.join("sleep"),
+            "#!/usr/bin/env bash\nkill -TERM \"$PPID\"\n",
+        );
+        let control = dir.path().join("docs/m5-exit/control-group");
+        if case != "missing" {
+            fs::create_dir_all(&control).unwrap();
+        }
+        if case == "malformed" {
+            fs::write(control.join("pair.json"), "{invalid").unwrap();
+        }
+        let run = run_watch(dir.path(), "200000000000", &[]);
+        assert_eq!(run.code, 0, "{case}: {} {}", run.stdout, run.stderr);
+        let input = fs::read_to_string(dir.path().join("docker-watch.stdin")).unwrap_or_default();
+        assert!(!input.is_empty(), "{case}: watch 必須送出 stdin");
+        let input: serde_json::Value = serde_json::from_str(&input).unwrap();
+        assert_eq!(
+            input,
+            if case == "empty" {
+                serde_json::json!([])
+            } else {
+                serde_json::Value::Null
+            },
+            "{case}"
+        );
     }
 }
 

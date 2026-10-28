@@ -4715,6 +4715,129 @@ fn run_envelope_report(site: &Site, args: &[&str], samples: &[ControlSampleRecor
     run_envelope_stdin(site, &args, &serde_json::to_string(samples).unwrap())
 }
 
+/// 只替代 Docker 傳輸，stdin 仍由真實 host watch 交給候選 CLI 與隔離 state。
+#[cfg(unix)]
+fn run_host_watch_sample(site: &Site) -> Output {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = site.runtime.root.path();
+    let bin = root.join("watch-bin");
+    fs::create_dir_all(&bin).unwrap();
+    let docker = bin.join("docker");
+    fs::write(
+        &docker,
+        r#"#!/usr/bin/env bash
+if [[ "$1" != exec ]]; then exit 0; fi
+while (($#)) && [[ "$1" != thala ]]; do shift; done
+[[ "${1:-}" == thala ]] || exit 1
+shift
+"${THALA_BIN:?}" --config "${THALA_WATCH_CONFIG:?}" "$@"
+status=$?
+exit $((100 + status))
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
+    let config = common::cli::write_config(&site.runtime, &site.config).unwrap();
+    Command::new("bash")
+        .args([
+            "-c",
+            r#"set -euo pipefail
+source "$1"
+thala_ctl_exec() { :; }
+thala_ctl_m5_min_disk() { printf '%s\n' 214748364800; }
+thala_ctl_m5_watch_sample
+"#,
+            "watch-test",
+        ])
+        .arg(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../scripts/container/thala-ctl.d/m5.sh"),
+        )
+        .current_dir(root)
+        .env_clear()
+        .env("HOME", root)
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("THALA_HOST_ROOT", root)
+        .env("THALA_BIN", env!("CARGO_BIN_EXE_thala"))
+        .env("THALA_WATCH_CONFIG", config)
+        .output()
+        .unwrap()
+}
+
+/// F-ENV4／審查 #7b：每輪重讀 host 樣本，越線即使未到觀測寫列間隔也必須暫停。
+#[cfg(unix)]
+#[test]
+fn m5_env4_host_watch_control_usage_triggers_suspend() {
+    let site = Site::new(true);
+    install_freeze_direct(&site, &pi_only_freeze(&site));
+    let dir = site.runtime.root.path().join("docs/m5-exit/control-group");
+    fs::create_dir_all(&dir).unwrap();
+    let sample_path = dir.join("pair.json");
+    for tokens in [8_000_000, 10_000_000] {
+        fs::write(
+            &sample_path,
+            serde_json::to_vec(&control_sample(ArmKind::DirectSubagent, tokens)).unwrap(),
+        )
+        .unwrap();
+        let output = run_host_watch_sample(&site);
+        assert!(output.status.success(), "{output:?}");
+        let conn = site_connection(&site);
+        let reports: Vec<(u32, String)> = conn
+            .prepare("SELECT trial_used_basis_points, condition FROM envelope_observations WHERE harness='control_group' ORDER BY rowid")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        if tokens == 8_000_000 {
+            assert_eq!(reports, [(8_000, "warn".into())]);
+            assert!(!intake_closed(&conn));
+            assert!(thala_daemon::gates::dispatch_open(&conn).unwrap());
+        } else {
+            assert_eq!(
+                reports,
+                [(8_000, "warn".into()), (10_000, "suspended".into())]
+            );
+            assert!(intake_closed(&conn));
+            assert!(!thala_daemon::gates::dispatch_open(&conn).unwrap());
+            let spans = suspension_rows(&conn);
+            assert_eq!(spans.len(), 1, "{spans:?}");
+            assert_eq!(spans[0].1, "envelope_trial_usage");
+            assert!(spans[0].3.is_none());
+        }
+    }
+}
+
+/// F-ENV5／審查 #7b：host 停止回報後，daemon 的包絡列不能延後 1200 秒期限。
+#[cfg(unix)]
+#[test]
+fn m5_env5_host_watch_report_expires_after_1200_seconds() {
+    let site = Site::new(true);
+    install_freeze_direct(&site, &pi_only_freeze(&site));
+    fs::create_dir_all(site.runtime.root.path().join("docs/m5-exit/control-group")).unwrap();
+    let output = run_host_watch_sample(&site);
+    assert!(output.status.success(), "{output:?}");
+    let conn = site_connection(&site);
+    let reported = thala_store::facts::latest_control_group_report_unix(&conn)
+        .unwrap()
+        .expect("watch 必須成功回報，即使尚無對照臂樣本");
+    let tick =
+        |now| thala_daemon::cli_m5::trial_envelope::daemon_envelope_tick(&conn, &site.config, now);
+    for elapsed in [300, 600, 900, 1_200] {
+        tick(reported + elapsed).unwrap();
+        assert!(!intake_closed(&conn));
+        assert!(thala_daemon::gates::dispatch_open(&conn).unwrap());
+    }
+    assert!(tick(reported + 1_201).is_err());
+    assert!(intake_closed(&conn));
+    assert!(!thala_daemon::gates::dispatch_open(&conn).unwrap());
+    assert_eq!(
+        thala_store::facts::latest_control_group_report_unix(&conn).unwrap(),
+        Some(reported)
+    );
+}
+
 /// harness 觀測的讀取端先略過保留列，才還原 HarnessKind。
 fn harness_observations(
     conn: &Connection,

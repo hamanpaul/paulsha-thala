@@ -675,10 +675,26 @@ thala_ctl_m5_watch_low_disk() {
 }
 
 thala_ctl_m5_watch_sample() {
-  local work="" line="" disk="" load="" warn=""
+  local work="" line="" disk="" load="" warn="" control_samples=""
   work="$(thala_ctl_m5_work_dir)"
   mkdir -p "$work" docs/m5-exit
-  thala_ctl_exec trial envelope status > "$work/envelope" 2>&1 || true
+  # 對照臂留在 host 的 m5-evidence checkout；每輪重讀，只經 stdin 交給容器。
+  if ! control_samples="$(python3 - docs/m5-exit/control-group <<'PY'
+import json, pathlib, sys
+try:
+    paths = sorted(pathlib.Path(sys.argv[1]).iterdir())
+    samples = [json.loads(path.read_text(encoding="utf-8")) for path in paths
+               if path.suffix == ".json" and not path.is_dir()]
+except (OSError, ValueError):
+    raise SystemExit(1)
+print(json.dumps(samples, ensure_ascii=False, separators=(",", ":")))
+PY
+)"; then
+    # 缺目錄或壞樣本不得當作空回報刷新期限；交由 envelope 的驗證失敗路徑關閘。
+    control_samples="null"
+  fi
+  thala_ctl_m5_exec_stdin "$control_samples" trial envelope status --control-group-stdin > "$work/envelope" 2>&1 || true
+  printf '%s\n' "$THALA_M5_EXEC_OUT" >> "$work/envelope"
   thala_ctl_exec status --runtime > "$work/runtime" 2>&1 || true
   thala_ctl_exec trial throttle status > "$work/throttle" 2>&1 || true
   if disk="$(thala_ctl_m5_min_disk)"; then

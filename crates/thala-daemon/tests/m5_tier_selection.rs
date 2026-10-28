@@ -120,6 +120,152 @@ fn m5_authorization_without_tier_gets_doctor_hint() {
         .is_empty());
 }
 
+/// 不建 job、只寫一張未結案 claim 與授權（WP12 第二次審查 finding #2 的 (a)(b)(d)）。
+///
+/// 上一版的 SQL 只取有 ready／launched job 的 claim，被 tier 擋成 NoEligibleAgentModel 的 claim
+/// 永遠不會有 job，故這裡故意不建 job。
+fn seed_open_claim(
+    store: &rusqlite::Connection,
+    name: &str,
+    models: Vec<AgentModel>,
+    closure: Option<thala_domain::closure::Closure>,
+) {
+    let mut facts = ClaimFactsBuilder::new(name).build();
+    facts.authorization.allowed_agent_models = models;
+    facts.claim.closure = closure;
+    thala_testkit::builders::write_claim_facts_fixture(store, &facts).unwrap();
+}
+
+/// finding #2（a）：claim 授權只有不在表內的 codex:gpt-6-luna、且沒有任何 job，
+/// 規則啟用＋表已載入時仍出 TierUnresolved（上一版因為要求 job 而漏報）。
+#[test]
+fn m5_tier_gap_open_claim_without_job_outside_table_gets_doctor_hint() {
+    use thala_domain::capability::ReviewerTierRuleKind;
+    use thala_domain::projection::DoctorKind;
+
+    let model = |harness: &str, name: &str| AgentModel {
+        harness: harness.into(),
+        model: name.into(),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let store = thala_store::connection::open_path(&dir.path().join("state.db")).unwrap();
+    let mut config = config_in(dir.path());
+    config.capability_tiers = Some(table("r", CapabilityTierKind::Tier1));
+    config.reviewer_tier_rule = ReviewerTierRuleKind::ReviewerAboveBuilder;
+    record_configured_tier_set(&store, &config, 1).unwrap();
+    // codex:gpt-6-luna 不在表內，且刻意不建 job。
+    seed_open_claim(
+        &store,
+        "claim-tier-gap-codex",
+        vec![model("codex", "gpt-6-luna")],
+        None,
+    );
+
+    let entries = authorization_tier_gap_entries(&store, &config).unwrap();
+    assert_eq!(entries.len(), 1, "{entries:#?}");
+    assert_eq!(entries[0].kind, DoctorKind::TierUnresolved);
+    assert!(entries[0].detail.contains("codex:gpt-6-luna"));
+    assert!(entries[0].detail.contains("revision r"));
+}
+
+/// finding #2（b）：規則 ReviewerAboveBuilder、設定帶入但無 capability_tiers（生效表為 None）
+/// 且存在未結案 claim → 出「沒有已載入的 tier 表」那條，不限定單一 model。
+#[test]
+fn m5_tier_gap_no_loaded_table_with_open_claim_gets_table_hint() {
+    use thala_domain::capability::ReviewerTierRuleKind;
+    use thala_domain::projection::DoctorKind;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = thala_store::connection::open_path(&dir.path().join("state.db")).unwrap();
+    let mut config = config_in(dir.path());
+    config.reviewer_tier_rule = ReviewerTierRuleKind::ReviewerAboveBuilder;
+    // 不設定 capability_tiers → active_tier_set 為 None。
+    seed_open_claim(
+        &store,
+        "claim-tier-gap-notable",
+        vec![AgentModel {
+            harness: "claude".into(),
+            model: "claude-haiku-5-5".into(),
+        }],
+        None,
+    );
+
+    let entries = authorization_tier_gap_entries(&store, &config).unwrap();
+    assert_eq!(entries.len(), 1, "{entries:#?}");
+    assert_eq!(entries[0].kind, DoctorKind::TierUnresolved);
+    assert!(
+        entries[0]
+            .detail
+            .contains("reviewer_tier_rule 已啟用但沒有已載入的 tier 表"),
+        "unexpected detail: {}",
+        entries[0].detail
+    );
+}
+
+/// finding #2（c）：規則 Disabled → 兩者皆無（無論有無表、有無未結案 claim）。
+#[test]
+fn m5_tier_gap_disabled_emits_nothing() {
+    use thala_domain::capability::ReviewerTierRuleKind;
+    let dir = tempfile::tempdir().unwrap();
+    let store = thala_store::connection::open_path(&dir.path().join("state.db")).unwrap();
+    let mut config = config_in(dir.path());
+    config.reviewer_tier_rule = ReviewerTierRuleKind::Disabled;
+    seed_open_claim(
+        &store,
+        "claim-tier-gap-disabled",
+        vec![AgentModel {
+            harness: "codex".into(),
+            model: "gpt-6-luna".into(),
+        }],
+        None,
+    );
+
+    assert!(
+        authorization_tier_gap_entries(&store, &config)
+            .unwrap()
+            .is_empty(),
+        "Disabled rule must emit nothing"
+    );
+}
+
+/// finding #2（d）：claim 已結案（closure_kind='done'）→ 不列其授權。
+#[test]
+fn m5_tier_gap_closed_claim_authorization_is_not_listed() {
+    use thala_domain::capability::ReviewerTierRuleKind;
+    use thala_domain::closure::{Closure, DoneRecord};
+    use thala_domain::ids::{CommitId, OperationId, ShipCandidateId};
+
+    let model = |harness: &str, name: &str| AgentModel {
+        harness: harness.into(),
+        model: name.into(),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let store = thala_store::connection::open_path(&dir.path().join("state.db")).unwrap();
+    let mut config = config_in(dir.path());
+    config.capability_tiers = Some(table("r", CapabilityTierKind::Tier1));
+    config.reviewer_tier_rule = ReviewerTierRuleKind::ReviewerAboveBuilder;
+    record_configured_tier_set(&store, &config, 1).unwrap();
+    // 一張已結案、授權不在表內的 claim → 不應被列出。
+    seed_open_claim(
+        &store,
+        "claim-tier-gap-closed",
+        vec![model("codex", "gpt-6-luna")],
+        Some(Closure::Done(DoneRecord {
+            ship_candidate: ShipCandidateId("ship".into()),
+            merge_operation: OperationId("merge".into()),
+            merge_commit: CommitId::from("commit"),
+            closing_operations: Vec::new(),
+        })),
+    );
+
+    assert!(
+        authorization_tier_gap_entries(&store, &config)
+            .unwrap()
+            .is_empty(),
+        "closed claim authorization must not be listed"
+    );
+}
+
 #[test]
 fn m5_authorization_all_with_tier_has_no_doctor_hint() {
     use thala_domain::capability::ReviewerTierRuleKind;

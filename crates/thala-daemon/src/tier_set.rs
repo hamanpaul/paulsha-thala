@@ -97,15 +97,32 @@ pub fn tier_set_doctor_entry(
         .then(|| rejected(&configured.revision)))
 }
 
-fn load_active_authorized_models(conn: &Connection) -> io::Result<BTreeSet<AgentModel>> {
+/// 是否存在任一未結案 claim（`closure_kind IS NULL`）。
+///
+/// tier 規則啟用但沒有已載入的 tier 表時使用：被 tier 擋成 `NoEligibleAgentModel` 的 claim
+/// 永遠不會有 ready／launched job，故不能靠 job 判是否有未結案 claim（§10.1 第 3 點、
+/// WP12 第二次審查 finding #2）。
+fn has_open_claim(conn: &Connection) -> io::Result<bool> {
+    let mut statement = conn
+        .prepare("SELECT EXISTS(SELECT 1 FROM claims WHERE closure_kind IS NULL)")
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    let open = statement
+        .query_row([], |row| row.get::<_, Option<i64>>(0))
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    Ok(open.is_some())
+}
+
+/// 所有未結案 claim（`closure_kind IS NULL`）的最新 authorization 版本內的 agent＋model。
+///
+/// 不再要求有 ready／launched job：被 tier 擋成 `NoEligibleAgentModel` 的 claim 永遠不會有 job，
+/// 卻仍是需要補 tier 表的未結案授權（WP12 第二次審查 finding #2）。
+fn load_open_claim_authorized_models(conn: &Connection) -> io::Result<BTreeSet<AgentModel>> {
     let mut statement = conn
         .prepare(
             "SELECT a.content_json FROM authorization a
              WHERE a.version = (SELECT max(b.version) FROM authorization b WHERE b.claim_id = a.claim_id)
                AND a.claim_id IN (
-                 SELECT j.claim_id FROM jobs j
-                 WHERE (j.state = 'ready' AND j.is_current = 1)
-                    OR (j.state = 'launched' AND j.terminal_collected = 0)
+                 SELECT c.claim_id FROM claims c WHERE c.closure_kind IS NULL
                )",
         )
         .map_err(|error| io::Error::other(error.to_string()))?;
@@ -126,7 +143,9 @@ fn load_active_authorized_models(conn: &Connection) -> io::Result<BTreeSet<Agent
     Ok(models)
 }
 
-/// 規則啟用且 tier 表已載入時，active claim 授權內 tier 未知的 agent＋model 各出一條提示（§10.1 第 3 點；不自動補）。
+/// 規則啟用且 tier 表已載入時，未結案 claim 授權內 tier 未知的 agent＋model 各出一條提示（§10.1 第 3 點；不自動補）。
+///
+/// 規則啟用卻無已載入表時，若存在未結案 claim 出一次通用提示（WP12 第二次審查 finding #2）。
 pub fn authorization_tier_gap_entries(
     conn: &Connection,
     config: &DaemonConfig,
@@ -134,23 +153,32 @@ pub fn authorization_tier_gap_entries(
     if config.reviewer_tier_rule == ReviewerTierRuleKind::Disabled {
         return Ok(Vec::new());
     }
-    let Some(set) = active_tier_set(conn, config)? else {
-        return Ok(Vec::new());
-    };
-    let local_gate = AgentModel::local_gate();
-    Ok(load_active_authorized_models(conn)?
-        .into_iter()
-        .filter(|model| *model != local_gate && tier_of(&set, model).is_none())
-        .map(|model| DoctorEntry {
+    match active_tier_set(conn, config)? {
+        // 規則啟用卻沒有已載入的 tier 表：若存在未結案 claim，出一次提示警告所有選模都會被擋。
+        None if has_open_claim(conn)? => Ok(vec![DoctorEntry {
             kind: DoctorKind::TierUnresolved,
             claim: None,
             job: None,
-            detail: format!(
-                "授權內的 {}:{} 在 tier 表 revision {} 沒有 tier（規則啟用時不合格；請補 tier 表，不會自動補）",
-                model.harness, model.model, set.revision
-            ),
-        })
-        .collect())
+            detail: "reviewer_tier_rule 已啟用但沒有已載入的 tier 表，所有 builder／reviewer 選模都會被擋；請在設定加 capability_tiers".into(),
+        }]),
+        None => Ok(Vec::new()),
+        Some(set) => {
+            let local_gate = AgentModel::local_gate();
+            Ok(load_open_claim_authorized_models(conn)?
+                .into_iter()
+                .filter(|model| *model != local_gate && tier_of(&set, model).is_none())
+                .map(|model| DoctorEntry {
+                    kind: DoctorKind::TierUnresolved,
+                    claim: None,
+                    job: None,
+                    detail: format!(
+                        "授權內的 {}:{} 在 tier 表 revision {} 沒有 tier（規則啟用時不合格；請補 tier 表，不會自動補）",
+                        model.harness, model.model, set.revision
+                    ),
+                })
+                .collect())
+        }
+    }
 }
 
 /// 把 tier 規則與生效的 tier 表套進 claim facts 的資源段。

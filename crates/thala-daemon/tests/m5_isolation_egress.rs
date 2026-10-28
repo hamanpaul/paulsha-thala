@@ -1476,7 +1476,11 @@ fn m5_wsd1_harvest_marks_changed_reviewer_suspect_and_blocks_claim() {
             Some(fixture.job.claim.as_ref())
         );
         let doctors: Vec<DoctorEntry> =
-            thala_daemon::envelope_io::read_json(state.join("daemon-doctor.json")).unwrap();
+            thala_daemon::isolation_run::store_derived_doctor_entries(&reopened);
+        assert!(
+            !state.join("daemon-doctor.json").exists(),
+            "{scenario}: harvest must not touch the shared daemon-doctor.json"
+        );
         assert_eq!(
             doctors
                 .iter()

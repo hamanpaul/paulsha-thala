@@ -397,7 +397,6 @@ fn harvest_job(
                 thala_domain::intervention::WitnessVerdict::WorktreeChanged { .. }
             )
         }) {
-            m5_worktree_harvest::record_doctor(config, job)?;
             // I-WSD：以既有 Sandbox recovery 持久化 suspect、阻擋 claim；在 candidate
             // 匯入或 builder ref 更新前拒絕成果，並撤去先前組好的 reviewer/gate evidence。
             result.outcome = JobOutcome::Failed(FailureClass::Sandbox);
@@ -4978,22 +4977,18 @@ mod tests {
     }
 }
 
-/// M5 WP8：I-WSD 的持久化 doctor（§6.6 第 6 點）。
+/// M5 WP8：I-WSD 的 store 判定（§6.6 第 6 點）；doctor 條目由 `isolation_run::store_derived_doctor_entries` 每輪從 store 推導，不再讀改寫共用 `daemon-doctor.json`。
 mod m5_worktree_harvest {
     use std::collections::BTreeSet;
     use std::io;
-    use std::path::Path;
 
     use thala_domain::ids::{ClaimId, NonEmptyString, Seq};
     use thala_domain::intervention::{
         detection_key_for, worktree_digest_verdict, InterventionActionKind, InterventionKind,
         InterventionRecord, InterventionSourceKind, JobCheckpointKind, WitnessVerdict,
     };
-    use thala_domain::job::{Job, JobRef};
+    use thala_domain::job::JobRef;
     use thala_domain::measurement::TAXONOMY_REVISION;
-    use thala_domain::projection::{DoctorEntry, DoctorKind};
-
-    use crate::config::DaemonConfig;
 
     /// 只讀 store 的 `AgentExited`／`BeforeHarvest` 兩列判定（Core 不讀 worktree）。
     /// 尚無 `BeforeHarvest` 列回 `None`（呼叫端本輪提前返回）；缺 `AgentExited` 或兩列不同 → `WorktreeChanged`
@@ -5040,28 +5035,6 @@ mod m5_worktree_harvest {
             }
         }
         Ok(Some(verdicts))
-    }
-
-    pub(super) fn record_doctor(config: &DaemonConfig, job: &Job) -> io::Result<()> {
-        let state = Path::new(&config.paths.state_dir);
-        let mut entries: Vec<DoctorEntry> =
-            match crate::envelope_io::read_json(state.join("daemon-doctor.json")) {
-                Ok(entries) => entries,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
-                Err(error) => return Err(error),
-            };
-        let entry = DoctorEntry {
-            kind: DoctorKind::WorktreeChangedBeforeHarvest,
-            claim: Some(job.claim.clone()),
-            job: Some(job.r#ref.clone()),
-            detail: "AgentExited 與 BeforeHarvest worktree 摘要不同或缺列；job suspect，成果不採納"
-                .into(),
-        };
-        if !entries.contains(&entry) {
-            entries.push(entry);
-            crate::envelope_io::write_doctor_entries(state, &entries)?;
-        }
-        Ok(())
     }
 }
 

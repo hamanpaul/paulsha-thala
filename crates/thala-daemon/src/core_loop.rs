@@ -9728,3 +9728,111 @@ mod m5_concurrency {
 #[cfg(test)]
 #[path = "../tests/m5_wp7/core_loop_tests.rs"]
 mod m5_wp7_tests;
+
+pub mod m5_child_claims {
+    use std::collections::BTreeSet;
+
+    use thala_domain::budget::HOLD_RESERVATION_PREFIX;
+    use thala_domain::child_claim::{
+        child_claim_id, child_spawn_evaluation, ChildClaimRefusalReason,
+    };
+    use thala_domain::closure::Closure;
+    use thala_domain::decision::DecisionKind;
+    use thala_domain::facts::ClaimFacts;
+    use thala_domain::ids::{ChildName, ClaimId};
+    use thala_domain::plan::AcceptanceProducer;
+    use thala_domain::projection::{DoctorEntry, DoctorKind};
+    use thala_store::connection::{Connection, StoreError};
+
+    /// 每輪由 store 事實重建告警；不寫入 Core 狀態或 doctor 檔案。
+    pub fn doctor_entries(
+        connection: &Connection,
+        now_unix: u64,
+    ) -> Result<Vec<DoctorEntry>, StoreError> {
+        let mut entries = Vec::new();
+        for view in thala_store::facts::load_reservation_audit(connection, now_unix)? {
+            for (hold, reason) in view.stale_holds {
+                let child = hold.strip_prefix(HOLD_RESERVATION_PREFIX).ok_or_else(|| {
+                    StoreError::InvalidData(format!("子 claim hold id 無效：{hold}"))
+                })?;
+                entries.push(DoctorEntry {
+                    kind: DoctorKind::ChildHoldPending,
+                    claim: Some(ClaimId::from(child)),
+                    job: None,
+                    detail: format!("{hold}: {}", reason_json(&reason)?),
+                });
+            }
+        }
+        let mut seen = BTreeSet::new();
+        for claim in thala_store::facts::load_open_claims(connection)? {
+            let facts = thala_store::facts::load_claim_facts(connection, &claim.id)?;
+            let Some(plan) = &facts.plan else { continue };
+            for producer in plan.acceptance_mapping.values() {
+                let AcceptanceProducer::ChildClaim(name) = producer else {
+                    continue;
+                };
+                let Some(reason) = child_refusal(&facts, name) else {
+                    continue;
+                };
+                let detail = format!("{name}: {}", reason_json(&reason)?);
+                if seen.insert((claim.id.clone(), detail.clone())) {
+                    entries.push(DoctorEntry {
+                        kind: DoctorKind::ChildClaimRefused,
+                        claim: Some(claim.id.clone()),
+                        job: None,
+                        detail,
+                    });
+                }
+            }
+        }
+        Ok(entries)
+    }
+
+    fn child_refusal(facts: &ClaimFacts, name: &ChildName) -> Option<ChildClaimRefusalReason> {
+        if let Some(child) = facts.children.iter().find(|child| &child.name == name) {
+            let spawned = facts
+                .child_spawns
+                .iter()
+                .any(|spawn| spawn.child == child.id);
+            if spawned && matches!(&child.closure, Some(Closure::Reject { .. })) {
+                return Some(ChildClaimRefusalReason::ChildNotDone {
+                    child: child.id.clone(),
+                });
+            }
+            if !spawned
+                && (facts.authorization.measurement_freeze.is_some()
+                    || facts.authorization.child_claim_allowance.is_some())
+            {
+                return Some(ChildClaimRefusalReason::SpawnRecordMissing {
+                    child: child.id.clone(),
+                });
+            }
+            return None;
+        }
+        let declared_id = ClaimId::from(name.as_ref());
+        let deterministic_id = child_claim_id(&facts.claim.id, name);
+        let authorized = facts.decisions.iter().any(|decision| {
+            decision.claim.as_ref() == Some(&facts.claim.id)
+                && matches!(&decision.kind, DecisionKind::ChildClaimAuthorized { child, .. }
+                    if child == &declared_id || Some(child) == deterministic_id.as_ref())
+        });
+        let allowed = facts
+            .authorization
+            .child_claim_allowance
+            .as_ref()
+            .is_some_and(|allowance| allowance.allowed_children.contains(name));
+        if authorized || allowed {
+            child_spawn_evaluation(facts, name).err()
+        } else {
+            None
+        }
+    }
+
+    fn reason_json(reason: &impl serde::Serialize) -> Result<String, StoreError> {
+        serde_json::to_string(reason).map_err(|error| StoreError::InvalidData(error.to_string()))
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/m5_wp16/core_loop_tests.rs"]
+mod m5_wp16_tests;

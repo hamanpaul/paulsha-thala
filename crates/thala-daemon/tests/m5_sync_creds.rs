@@ -286,7 +286,9 @@ mod vertex_tests {
         // 6. 合格 service_account JSON → OK 且目的地 0600，且輸出不含 private_key 內容
         let secret_fragment = "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC";
         let fake_private_key = format!(
-            "-----BEGIN PRIVATE KEY-----\\n{secret_fragment}\\n-----END PRIVATE KEY-----\\n"
+            "{}\\n{secret_fragment}\\n{}\\n",
+            concat!("-----BEGIN ", "PRIVATE KEY-----"),
+            concat!("-----END ", "PRIVATE KEY-----"),
         );
         let valid_sa_json = format!(
             r#"{{

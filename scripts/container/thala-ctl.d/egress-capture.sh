@@ -63,6 +63,11 @@ thala_ctl_egress_capture_complete() {
   if [[ -f "$state_file" ]]; then
     active="$(grep -E '^session=' "$state_file" | head -n 1 | cut -d= -f2- || true)"
     if [[ "$active" == "$session" ]]; then
+      # IPv6 在 session 期間才出現也必須留下失效紀錄，stop 後仍判 NoHostEvidence。
+      if [[ ! -f "$jsonl.docker0.stderr" ]] \
+          || ! thala_ctl_egress_capture_ipv4_only 2>>"$jsonl.docker0.stderr"; then
+        incomplete=1
+      fi
       pids="$(grep -E '^pids=' "$state_file" | head -n 1 | cut -d= -f2- || true)"
       read -r -a capture_pids <<<"$pids"
       for index in 0 1; do
@@ -95,6 +100,20 @@ thala_ctl_egress_capture_signal() {
     || true
 }
 
+# finding #10 owner 裁決：目前只擷取 IPv4；任一網路可見 IPv6 目標時拒絕部分證據。
+# 沿用 stderr 完整性契約，不新增 session／事件欄位；無法確認也不得當作沒有 IPv6。
+thala_ctl_egress_capture_ipv4_only() {
+  local addr6=""
+  if ! addr6="$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.GlobalIPv6Address}}{{end}}' "$THALA_CONTAINER" 2>/dev/null)"; then
+    printf '無法確認目標容器 IPv6 位址，拒絕不完整擷取\n' >&2
+    return 1
+  fi
+  if [[ -n "$addr6" ]]; then
+    printf '目標容器可見 IPv6 位址，拒絕僅 IPv4 的不完整擷取\n' >&2
+    return 1
+  fi
+}
+
 # 目標容器在 docker0（bridge）上的 IPv4 位址。擷取範圍只限這個來源（§9.3(1)）：
 # 容器未執行、未接在 bridge、或位址不是 IPv4 → 失敗，不退回全機擷取。
 thala_ctl_egress_capture_container_addr() {
@@ -104,6 +123,7 @@ thala_ctl_egress_capture_container_addr() {
     printf '目標容器未執行或不存在：%s\n' "$THALA_CONTAINER" >&2
     return 1
   fi
+  thala_ctl_egress_capture_ipv4_only || return 1
   addr="$(docker inspect --format '{{with index .NetworkSettings.Networks "bridge"}}{{.IPAddress}}{{end}}' "$THALA_CONTAINER" 2>/dev/null || true)"
   if ! python3 -c 'import ipaddress, sys; ipaddress.IPv4Address(sys.argv[1])' "$addr" >/dev/null 2>&1; then
     printf '目標容器未接在 docker0（bridge）或沒有 IPv4 位址：%s\n' "$THALA_CONTAINER" >&2

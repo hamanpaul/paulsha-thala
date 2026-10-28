@@ -80,7 +80,7 @@ exec "$@"
 "#,
         );
 
-        // 目標容器解析：只回答 State.Running 與 bridge IPv4；位址與執行狀態可由環境覆寫做反例。
+        // 目標容器解析：位址與執行狀態可由環境覆寫做反例。
         create_executable(
             &bin_dir.join("docker"),
             r#"#!/usr/bin/env bash
@@ -91,9 +91,18 @@ if [[ "$*" == *"State.Running"* ]]; then
   echo "${THALA_EGRESS_STUB_RUNNING:-true}"
   exit 0
 fi
+if [[ "$*" == *"GlobalIPv6Address"* ]]; then
+  [[ "${THALA_EGRESS_STUB_IPV6_INSPECT_FAIL:-0}" != 1 ]] || exit 1
+  echo "${THALA_EGRESS_STUB_IPV6_ADDR:-}"
+  exit 0
+fi
 if [[ "$*" == *'"bridge"'* ]]; then
   echo "${THALA_EGRESS_STUB_CONTAINER_ADDR-172.17.0.2}"
   exit 0
+fi
+if [[ "${1:-}" == exec && -n "${THALA_EGRESS_STUB_INPUT:-}" ]]; then
+  cat >"$THALA_EGRESS_STUB_INPUT"
+  exit 103
 fi
 exit 1
 "#,
@@ -672,6 +681,137 @@ fn m5_egr_capture_refuses_unresolved_target_container_stub() {
             "no capture tool may start without a resolved target: {log}"
         );
     }
+}
+
+// F-EGR8 / finding #10：未支援 IPv6 時，雙棧目標不能只擷取 IPv4 後宣稱完整。
+#[test]
+fn m5_egr8_ipv6_target_refuses_capture_stub() {
+    for (addr, inspect_fail) in [("2001:db8::2", "0"), ("::ffff:172.17.0.2", "0"), ("", "1")] {
+        let env = StubEnv::new();
+        let out = env.run_ctl_env(
+            &["m5", "egress-capture", "start"],
+            &[
+                ("THALA_EGRESS_STUB_IPV6_ADDR", addr),
+                ("THALA_EGRESS_STUB_IPV6_INSPECT_FAIL", inspect_fail),
+            ],
+        );
+        assert_eq!(out.status.code(), Some(4), "{addr}: {out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("IPv6")
+                || String::from_utf8_lossy(&out.stderr).contains("IPv6"),
+            "refusal must explain IPv6 coverage: {out:?}"
+        );
+        let dir = env.thala_host_root.join("audit/egress");
+        assert!(!dir.join(".state").exists());
+        assert!(!fs::read_dir(dir).unwrap().any(|entry| entry
+            .unwrap()
+            .path()
+            .extension()
+            .is_some_and(|e| e == "jsonl")));
+        let log = env.argv_log();
+        assert!(
+            !log.contains(" conntrack ") && !log.contains(" tshark "),
+            "{log}"
+        );
+    }
+}
+
+// 只 stub Docker／擷取工具；正式 host 入口與 domain 判定均執行，不代表 root 網路實測。
+#[test]
+fn m5_egr8_ipv6_visible_during_session_persists_no_host_evidence_stub() {
+    use std::collections::BTreeSet;
+    use thala_domain::ids::JobId;
+    use thala_domain::job::JobRef;
+    use thala_domain::trial::{egress_verdict, EgressSampleRecord, EgressVerdict};
+
+    let env = StubEnv::new();
+    let out = env.run_ctl(&["m5", "egress-capture", "start"]);
+    assert!(out.status.success(), "{out:?}");
+    let dir = env.thala_host_root.join("audit/egress");
+    let state = fs::read_to_string(dir.join(".state")).unwrap();
+    let session = state
+        .lines()
+        .find_map(|s| s.strip_prefix("session="))
+        .unwrap();
+    let event = EgressHostEventRecord {
+        observed_unix_ms: 2000,
+        container_addr: "172.17.0.2:40000".into(),
+        remote_addr: "203.0.113.9:443".into(),
+        proto: "tcp".into(),
+        sni: Some("allowed.example".into()),
+        dns_qname: None,
+        session: session.into(),
+    };
+    let jsonl = dir.join(format!("{session}.jsonl"));
+    let raw = format!("{}\n", serde_json::to_string(&event).unwrap());
+    fs::write(&jsonl, &raw).unwrap();
+    let input = env._root_dir.path().join("stdin");
+    let job = JobRef {
+        job: JobId::from("ipv6-session"),
+        attempt: 1,
+    };
+    let samples = [EgressSampleRecord {
+        job: Some(job.clone()),
+        proto: "tcp".into(),
+        socket_state: "01".into(),
+        observed_unix_ms: 2000,
+        remote_addr: event.remote_addr.clone(),
+        uid: Some(23100),
+        local_addr: Some(event.container_addr.clone()),
+    }];
+    // 正常 IPv4 session 有可判 Clean 的事件；IPv6 出現後，即使恢復 IPv4 或 stop 也不得恢復完整。
+    for (ipv6, expected) in [
+        ("", EgressVerdict::Clean),
+        ("2001:db8::2", EgressVerdict::NoHostEvidence),
+        ("", EgressVerdict::NoHostEvidence),
+        ("", EgressVerdict::NoHostEvidence),
+    ] {
+        let out = env.run_ctl_env(
+            &["m5", "egress-verdict", "--session", session],
+            &[
+                ("THALA_EGRESS_STUB_IPV6_ADDR", ipv6),
+                ("THALA_EGRESS_STUB_INPUT", input.to_str().unwrap()),
+            ],
+        );
+        assert_eq!(out.status.code(), Some(3), "{out:?}");
+        let envelope: serde_json::Value =
+            serde_json::from_slice(&fs::read(&input).unwrap()).unwrap();
+        let events: Vec<EgressHostEventRecord> =
+            serde_json::from_value(envelope["events"].clone()).unwrap();
+        assert_eq!(
+            egress_verdict(
+                &job,
+                (1000, 3000),
+                &samples,
+                &events,
+                &BTreeSet::from(["allowed.example".into()]),
+                &BTreeSet::new(),
+                &[],
+                &BTreeSet::new()
+            ),
+            expected
+        );
+        assert_eq!(
+            fs::read_to_string(&jsonl).unwrap(),
+            raw,
+            "retain raw evidence"
+        );
+        if !ipv6.is_empty() {
+            let out = env.run_ctl(&["m5", "egress-capture", "status"]);
+            assert!(
+                String::from_utf8_lossy(&out.stdout).contains("running=false"),
+                "{out:?}"
+            );
+        } else if expected == EgressVerdict::NoHostEvidence {
+            let out = env.run_ctl(&["m5", "egress-capture", "stop"]);
+            assert!(out.status.success(), "{out:?}");
+        }
+    }
+    assert!(
+        fs::read_to_string(dir.join(format!("{session}.jsonl.docker0.stderr")))
+            .unwrap()
+            .contains("IPv6")
+    );
 }
 
 /// F-EGR8 解析器單元測試：手寫短 TCP 與 QUIC UDP 443 fixture 餵給 transform，
@@ -1375,6 +1515,64 @@ with socket.create_connection((host, 443), timeout=3) as tcp:
         "其他容器 {other_ip} 的外連不得進入目標容器紀錄: {final_events:?}"
     );
     drop(stop);
+}
+
+// F-EGR8 / finding #10：WP18 需提供已啟用 IPv6 的預設 Docker bridge 與本地 image。
+// 本測試不修改 host 網路設定；缺條件時 --ignored 執行必須失敗。
+// THALA_EGRESS_TEST_IMAGE=<image> cargo test -p thala-daemon --test m5_egress_capture_scripts \
+//   m5_egr8_ipv6_target_refuses_host_capture -- --ignored --exact --nocapture
+#[test]
+#[ignore = "需 Linux root 擷取權限、雙棧 Docker bridge 與本地 Python3 image；留 WP18 實跑"]
+fn m5_egr8_ipv6_target_refuses_host_capture() {
+    let image = std::env::var("THALA_EGRESS_TEST_IMAGE")
+        .expect("THALA_EGRESS_TEST_IMAGE: WP18 must provide a local Python3 image");
+    let target = format!("wp18-egress-ipv6-{}", std::process::id());
+    start_sleeper(&image, &target);
+    let _containers = ContainerCleanup(vec![target.clone()]);
+    assert!(
+        !container_bridge_ip(&target).is_empty(),
+        "dual-stack target needs IPv4"
+    );
+    let ipv6 = Command::new("docker")
+        .args([
+            "inspect",
+            "--format",
+            r#"{{with index .NetworkSettings.Networks "bridge"}}{{.GlobalIPv6Address}}{{end}}"#,
+            &target,
+        ])
+        .output()
+        .unwrap();
+    assert!(ipv6.status.success(), "{ipv6:?}");
+    let ipv6 = String::from_utf8(ipv6.stdout).unwrap();
+    ipv6.trim()
+        .parse::<std::net::Ipv6Addr>()
+        .expect("WP18 must enable IPv6 on the default bridge before this acceptance");
+    let root = tempfile::tempdir().unwrap();
+    let out = real_capture_ctl(root.path(), &target, "start");
+    struct StopCapture<'a>(&'a Path, &'a str);
+    impl Drop for StopCapture<'_> {
+        fn drop(&mut self) {
+            let _ = real_capture_ctl(self.0, self.1, "stop");
+        }
+    }
+    let _stop = StopCapture(root.path(), &target);
+    assert_eq!(
+        out.status.code(),
+        Some(4),
+        "IPv6 target must be refused: {out:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("IPv6")
+            || String::from_utf8_lossy(&out.stderr).contains("IPv6"),
+        "{out:?}"
+    );
+    let dir = root.path().join("audit/egress");
+    assert!(!dir.join(".state").exists());
+    assert!(!fs::read_dir(dir).unwrap().any(|entry| entry
+        .unwrap()
+        .path()
+        .extension()
+        .is_some_and(|e| e == "jsonl")));
 }
 
 // 需 root 驗收用：以命名容器作為目標，流量一律經 docker exec 從目標容器網路命名空間送出。

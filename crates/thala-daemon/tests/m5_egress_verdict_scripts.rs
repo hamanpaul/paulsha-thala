@@ -107,7 +107,7 @@ fn m5_egr8_host_verdict_rejects_incomplete_capture_session() {
     let input_log = tmp.path().join("stdin");
     fs::write(
         bin.join("docker"),
-        "#!/bin/bash\ncat >\"$DOCKER_INPUT\"\nexit 103\n",
+        "#!/bin/bash\nif [[ \"${1:-}\" == inspect ]]; then exit 0; fi\ncat >\"$DOCKER_INPUT\"\nexit 103\n",
     )
     .unwrap();
     fs::set_permissions(bin.join("docker"), fs::Permissions::from_mode(0o755)).unwrap();

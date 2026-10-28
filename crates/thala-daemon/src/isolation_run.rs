@@ -784,6 +784,164 @@ pub fn job_isolation_verdict(connection: &Connection, job: &JobRef) -> Isolation
     isolation_verdict(before, after, job)
 }
 
+/// 外層 doctor 每輪重建 `daemon-doctor.json`，一次性寫入的條目會在下一輪消失。本函式只讀 store 事實
+/// （`isolation_probes`、`worktree_digests`、`interventions`、`egress_verdicts`；皆由 root daemon 寫入），
+/// 每輪重新推導 `IsolationLeak`、`WorktreeChangedBeforeHarvest`、`UnexpectedEgress`；
+/// 探針逾時／schema 拒收不寫列（`ProbeResultRejected` 只在當輪由 `before_agent_allows_spawn` 回報），
+/// 此處以持久 store 事實表達的是探針缺列（`Missing`）。
+/// 只有 BeforeAgent 列、尚無 AgentExited 的 job 仍在執行：僅依該列的洩漏／殘留判定，不當作缺列。
+pub fn store_derived_doctor_entries(
+    connection: &Connection,
+) -> Vec<thala_domain::projection::DoctorEntry> {
+    use thala_domain::ids::{ClaimId, JobId};
+    use thala_domain::intervention::{
+        worktree_digest_verdict, InterventionSourceKind, WitnessVerdict,
+    };
+    use thala_domain::projection::{DoctorEntry, DoctorKind};
+
+    let claim_of = |job: &JobRef| -> Option<ClaimId> {
+        connection
+            .query_row(
+                "SELECT claim_id FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+                params![job.job.as_ref(), job.attempt],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .map(ClaimId::from)
+    };
+    let mut entries: Vec<DoctorEntry> = Vec::new();
+    let mut push = |entry: DoctorEntry| {
+        if !entries.contains(&entry) {
+            entries.push(entry);
+        }
+    };
+
+    if let Ok(probes) = thala_store::facts::load_isolation_probes(connection) {
+        let mut jobs: Vec<&JobRef> = Vec::new();
+        for probe in &probes {
+            if !jobs.contains(&&probe.job) {
+                jobs.push(&probe.job);
+            }
+        }
+        for job in jobs {
+            let has = |checkpoint: JobCheckpointKind| {
+                probes
+                    .iter()
+                    .any(|p| &p.job == job && p.checkpoint == checkpoint)
+            };
+            let verdict = if has(JobCheckpointKind::AgentExited) {
+                job_isolation_verdict(connection, job)
+            } else {
+                let before = probes
+                    .iter()
+                    .find(|p| &p.job == job && p.checkpoint == JobCheckpointKind::BeforeAgent);
+                match before {
+                    Some(p) if !p.leaked.is_empty() => IsolationVerdict::Leak {
+                        job: job.clone(),
+                        paths: p.leaked.clone(),
+                    },
+                    Some(p) if p.residue_found > 0 => IsolationVerdict::Residue {
+                        job: job.clone(),
+                        count: p.residue_found,
+                    },
+                    _ => IsolationVerdict::Clean,
+                }
+            };
+            let detail = match &verdict {
+                IsolationVerdict::Leak { paths, .. } => {
+                    format!("隔離探針發現洩漏：{}", paths.join(", "))
+                }
+                IsolationVerdict::Residue { count, .. } => {
+                    format!("隔離探針發現殘留檔案：{count} 筆")
+                }
+                IsolationVerdict::Missing { .. } => "缺少隔離探針檢查點紀錄".to_string(),
+                IsolationVerdict::Diverged { .. } => {
+                    "BeforeAgent 與 AgentExited 探針結果不一致（權限在執行期間遭變更）".to_string()
+                }
+                IsolationVerdict::Clean => continue,
+            };
+            push(DoctorEntry {
+                kind: DoctorKind::IsolationLeak,
+                claim: claim_of(job),
+                job: Some(job.clone()),
+                detail,
+            });
+        }
+    }
+
+    const WORKTREE_DETAIL: &str =
+        "AgentExited 與 BeforeHarvest worktree 摘要不同或缺列；job suspect，成果不採納";
+    let mut worktree_jobs: Vec<JobRef> = Vec::new();
+    if let Ok(rows) = thala_store::facts::load_worktree_digests(connection, None) {
+        // 尚無 BeforeHarvest 列的 job 還沒到 harvest，不判定（與 harvest 端 stored_verdicts 一致）。
+        let harvested: Vec<_> = rows
+            .iter()
+            .filter(|row| row.checkpoint == JobCheckpointKind::BeforeHarvest)
+            .map(|row| row.job.clone())
+            .collect();
+        let judged: Vec<_> = rows
+            .into_iter()
+            .filter(|row| harvested.contains(&row.job))
+            .collect();
+        for verdict in worktree_digest_verdict(&judged) {
+            if let WitnessVerdict::WorktreeChanged { job, .. } = verdict {
+                worktree_jobs.push(job);
+            }
+        }
+    }
+    if let Ok(interventions) = thala_store::facts::load_interventions(connection) {
+        for record in interventions {
+            if record.source != InterventionSourceKind::DetectedByWitness {
+                continue;
+            }
+            let Some(key) = record.detection_key.as_deref() else {
+                continue;
+            };
+            let Some(rest) = key.strip_prefix("worktree:") else {
+                continue;
+            };
+            let Some((job, attempt)) = rest.rsplit_once(':') else {
+                continue;
+            };
+            let Ok(attempt) = attempt.parse::<u32>() else {
+                continue;
+            };
+            let job = JobRef {
+                job: JobId::from(job),
+                attempt,
+            };
+            if !worktree_jobs.contains(&job) {
+                worktree_jobs.push(job);
+            }
+        }
+    }
+    for job in worktree_jobs {
+        push(DoctorEntry {
+            kind: DoctorKind::WorktreeChangedBeforeHarvest,
+            claim: claim_of(&job),
+            job: Some(job),
+            detail: WORKTREE_DETAIL.into(),
+        });
+    }
+
+    if let Ok(verdicts) = thala_store::facts::load_egress_verdicts(connection, None) {
+        for record in verdicts.iter().filter(|record| record.egress_suspect) {
+            let Ok(json) = serde_json::to_string(&record.verdict) else {
+                continue;
+            };
+            push(DoctorEntry {
+                kind: DoctorKind::UnexpectedEgress,
+                claim: record.job.as_ref().and_then(claim_of),
+                job: record.job.clone(),
+                detail: format!("error: egress_suspect：{json}"),
+            });
+        }
+    }
+    entries
+}
+
 fn store_error(error: thala_store::connection::StoreError) -> io::Error {
     io::Error::other(error.to_string())
 }
@@ -1739,5 +1897,157 @@ pub(crate) mod tests {
         .unwrap();
         config.paths = paths;
         config
+    }
+
+    fn derive_probe(
+        job: JobRef,
+        checkpoint: JobCheckpointKind,
+        leaked: Vec<String>,
+        residue_found: u32,
+    ) -> IsolationProbeRecord {
+        IsolationProbeRecord {
+            job,
+            checkpoint,
+            uid: 39999,
+            attempts: 2,
+            denied: 2 - leaked.len() as u32,
+            leaked,
+            residue_found,
+        }
+    }
+
+    fn derive_digest(
+        job: JobRef,
+        checkpoint: JobCheckpointKind,
+        tree: &str,
+    ) -> thala_domain::intervention::WorktreeDigestRecord {
+        thala_domain::intervention::WorktreeDigestRecord {
+            job,
+            checkpoint,
+            head_commit: "c".repeat(40),
+            tree_digest: tree.repeat(64)[..64].to_owned(),
+            recorded_unix: 1,
+            recorded_seq: thala_domain::ids::Seq(0),
+        }
+    }
+
+    /// 一次性 doctor 會在下一輪重建時消失；store 推導的條目必須在每輪（重複呼叫）都在，
+    /// 且 Clean／進行中的 job 不產生噪音。
+    #[test]
+    fn m5_wp8_store_derived_doctor_entries_persist_across_ticks() {
+        use thala_domain::projection::DoctorKind;
+        let connection = seeded_connection();
+        // 乾淨資料：BeforeAgent 乾淨（進行中，無 AgentExited）→ 無條目。
+        thala_store::write::record_isolation_probe(
+            &connection,
+            &derive_probe(job(), JobCheckpointKind::BeforeAgent, vec![], 0),
+        )
+        .unwrap();
+        assert!(store_derived_doctor_entries(&connection).is_empty());
+
+        // AgentExited 洩漏 → IsolationLeak（Diverged）。
+        thala_store::write::record_isolation_probe(
+            &connection,
+            &derive_probe(
+                job(),
+                JobCheckpointKind::AgentExited,
+                vec!["/peer/secret".into()],
+                0,
+            ),
+        )
+        .unwrap();
+        // worktree 摘要不同 → WorktreeChangedBeforeHarvest。
+        for (checkpoint, tree) in [
+            (JobCheckpointKind::AgentExited, "a"),
+            (JobCheckpointKind::BeforeHarvest, "b"),
+        ] {
+            thala_store::write::record_worktree_digest(
+                &connection,
+                &derive_digest(job(), checkpoint, tree),
+            )
+            .unwrap();
+        }
+        // egress_suspect → UnexpectedEgress。
+        thala_store::write::record_egress_verdicts(
+            &connection,
+            &[thala_domain::trial::EgressVerdictRecord {
+                session: "s1".into(),
+                job: Some(job()),
+                egress_suspect: true,
+                verdict: thala_domain::trial::EgressVerdict::Violation {
+                    job: Some(job()),
+                    remote_addrs: vec!["203.0.113.7:443".into()],
+                    hosts: vec![],
+                },
+                recorded_unix: 1,
+                recorded_seq: thala_domain::ids::Seq(0),
+            }],
+        )
+        .unwrap();
+
+        for tick in 0..3 {
+            let entries = store_derived_doctor_entries(&connection);
+            for kind in [
+                DoctorKind::IsolationLeak,
+                DoctorKind::WorktreeChangedBeforeHarvest,
+                DoctorKind::UnexpectedEgress,
+            ] {
+                let found: Vec<_> = entries.iter().filter(|e| e.kind == kind).collect();
+                assert_eq!(
+                    found.len(),
+                    1,
+                    "tick {tick}：{kind:?} 應恰一筆：{entries:?}"
+                );
+                assert_eq!(found[0].job, Some(job()));
+                assert_eq!(
+                    found[0].claim.as_ref().map(|c| c.as_ref()),
+                    Some("claim-1"),
+                    "claim 由 jobs 列推導"
+                );
+            }
+        }
+    }
+
+    /// 反例：兩側一致且乾淨、摘要相同、egress 未起疑 → 無條目；缺 AgentExited 的 harvest 摘要仍 fail-closed。
+    #[test]
+    fn m5_wp8_store_derived_doctor_entries_clean_and_missing() {
+        use thala_domain::projection::DoctorKind;
+        let connection = seeded_connection();
+        for checkpoint in [
+            JobCheckpointKind::BeforeAgent,
+            JobCheckpointKind::AgentExited,
+        ] {
+            thala_store::write::record_isolation_probe(
+                &connection,
+                &derive_probe(job(), checkpoint, vec![], 0),
+            )
+            .unwrap();
+        }
+        for checkpoint in [
+            JobCheckpointKind::AgentExited,
+            JobCheckpointKind::BeforeHarvest,
+        ] {
+            thala_store::write::record_worktree_digest(
+                &connection,
+                &derive_digest(job(), checkpoint, "s"),
+            )
+            .unwrap();
+        }
+        assert!(store_derived_doctor_entries(&connection).is_empty());
+
+        seed_job(&connection, "job-2", 1);
+        let job2 = JobRef {
+            job: JobId::from("job-2"),
+            attempt: 1,
+        };
+        thala_store::write::record_worktree_digest(
+            &connection,
+            &derive_digest(job2.clone(), JobCheckpointKind::BeforeHarvest, "x"),
+        )
+        .unwrap();
+        let entries = store_derived_doctor_entries(&connection);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].kind, DoctorKind::WorktreeChangedBeforeHarvest);
+        assert_eq!(entries[0].job, Some(job2));
     }
 }

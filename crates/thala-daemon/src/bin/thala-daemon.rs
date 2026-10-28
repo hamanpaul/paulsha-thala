@@ -684,6 +684,12 @@ fn run_daemon() -> io::Result<()> {
                 )?;
                 periodic_discovery.request(refresh);
             }
+            #[cfg(unix)]
+            for entry in thala_daemon::isolation_run::store_derived_doctor_entries(connection) {
+                if !doctor_entries.contains(&entry) {
+                    doctor_entries.push(entry);
+                }
+            }
             doctor_entries.extend(thala_daemon::disk::doctor_entries());
             doctor_entries.extend(thala_daemon::github::doctor_entry(
                 connection,

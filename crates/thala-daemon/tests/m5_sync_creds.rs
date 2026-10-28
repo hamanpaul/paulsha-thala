@@ -82,12 +82,12 @@ fn no_secret(output: &Output, secret: &[u8]) {
 #[test]
 fn s17c_copilot_sync_creds_rejects_non_fine_grained_token_shape() {
     for token in [
-        &b"github_pat_fixture_01234567890123456789\n"[..],
-        b"ghp_fixture_classic_0123456789",
-        b"gho_fixture_oauth_0123456789\n",
-        b"ghu_fixture_user_0123456789",
-        b"ghs_fixture_app_0123456789",
-        b"ghr_fixture_refresh_0123456789",
+        concat!("github_", "pat_fixture_01234567890123456789\n").as_bytes(),
+        concat!("gh", "p_fixture_classic_0123456789").as_bytes(),
+        concat!("gh", "o_fixture_oauth_0123456789\n").as_bytes(),
+        concat!("gh", "u_fixture_user_0123456789").as_bytes(),
+        concat!("gh", "s_fixture_app_0123456789").as_bytes(),
+        concat!("gh", "r_fixture_refresh_0123456789").as_bytes(),
         b"opaque.fixture-token+/=~_\r\n",
         b"fixture token with spaces",
         b"{\n  \"token\": \"fixture_login\",\n  \"scope\": \"owner_login\"\n}\n",

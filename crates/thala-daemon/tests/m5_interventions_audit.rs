@@ -3347,62 +3347,13 @@ const OPS_LOG_ENV: &str = "THALA_OPS_LOG";
 
 /// 凍結命令映射（§6.4 第 4 點列舉的內容）；WP5-8 fixture 以此安裝 active 凍結。
 fn frozen_command_map() -> Vec<CommandClassRecord> {
-    fn entry(command: &str, flags: &[&str], kinds: &[InterventionKind]) -> CommandClassRecord {
-        CommandClassRecord {
-            command: command.to_owned(),
-            flag_names: flags.iter().map(|flag| (*flag).to_owned()).collect(),
-            kinds: kinds.iter().copied().collect(),
-        }
-    }
-    vec![
-        entry("exec submit", &[], &[InterventionKind::Submission]),
-        entry(
-            "exec decide",
-            &[],
-            &[
-                InterventionKind::FinalApproval,
-                InterventionKind::SpecQuestionAnswer,
-                InterventionKind::UnqualifiedReapproval,
-                InterventionKind::MalfunctionDecision,
-            ],
-        ),
-        entry(
-            "exec cancel",
-            &[],
-            &[InterventionKind::ManualRetry, InterventionKind::Takeover],
-        ),
-        entry(
-            "exec refresh",
-            &["--agents"],
-            &[InterventionKind::ManualAgentSwitch],
-        ),
-        entry("sync-creds", &[], &[InterventionKind::DataSupplement]),
-        entry(
-            "exec release install",
-            &[],
-            &[
-                InterventionKind::ManualGitFix,
-                InterventionKind::BypassOverride,
-            ],
-        ),
-        entry(
-            "exec release promote",
-            &[],
-            &[
-                InterventionKind::ManualGitFix,
-                InterventionKind::BypassOverride,
-            ],
-        ),
-        entry("exec reconcile", &[], &[InterventionKind::ForcedReconcile]),
-        entry("up", &[], &[InterventionKind::ManualRetry]),
-        entry("down", &[], &[InterventionKind::ManualRetry]),
-        entry("restart", &[], &[InterventionKind::ManualRetry]),
-        entry("exec trial suspend", &[], &[InterventionKind::ManualRetry]),
-        entry("exec trial resume", &[], &[InterventionKind::ManualRetry]),
-        entry("exec intervene record", &[], &[]),
-        entry("exec trial lane open", &[], &[]),
-        entry("exec report", &["--finalize"], &[]),
-    ]
+    let document = include_str!("../../../docs/m5-measurement-freeze.md");
+    let json = document
+        .split_once("```json\n")
+        .and_then(|(_, rest)| rest.split_once("\n```"))
+        .map(|(json, _)| json)
+        .expect("凍結文件必須交付 command_map JSON");
+    serde_json::from_str(json).expect("command_map 必須符合 CommandClassRecord 契約")
 }
 
 /// 安裝含凍結 `command_map` 的 active 凍結；其餘欄位與 thala-store 的 sample_freeze 同值。
@@ -4388,7 +4339,7 @@ fn m5_int9_gray_zone_table_classification() {
         GrayRow {
             scenario: "額度耗盡或 provider 限流後手動續跑",
             op_id: "op-int9-resume",
-            command: "exec trial resume",
+            command: "exec trial envelope resume",
             flags: &["--note"],
             claim: "claim-int9",
             expected: InterventionKind::ManualRetry,

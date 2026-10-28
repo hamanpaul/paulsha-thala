@@ -8,7 +8,10 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use sha2::{Digest, Sha256};
-use thala_domain::intervention::{OperatorActionRecord, OperatorAuditVerdict, OpsChainReceipt};
+use thala_domain::intervention::{
+    candidate_intervention_kinds, classify_operator_action, CommandClassRecord, InterventionKind,
+    OperatorActionClassKind, OperatorActionRecord, OperatorAuditVerdict, OpsChainReceipt,
+};
 
 const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
@@ -340,6 +343,8 @@ fn m5_aud1_ops_log_appended_for_mutating_commands_stub() {
     let env = TestEnv::new();
 
     // 1. 變更型子命令各一 -> 應各追加一行至 ops.jsonl
+    let report_out = env._dir.path().join("report");
+    let report_out = report_out.to_str().unwrap();
     let mutating_cases = [
         MutatingCase {
             args: &["up"],
@@ -375,7 +380,7 @@ fn m5_aud1_ops_log_appended_for_mutating_commands_stub() {
             calls_docker_exec: true,
         },
         MutatingCase {
-            args: &["exec", "report", "--finalize"],
+            args: &["exec", "report", "--finalize", "--out", report_out],
             expected_claim: None,
             expected_declared_purpose: None,
             calls_docker_exec: true,
@@ -1531,6 +1536,341 @@ fn m5_aud1_trial_envelope_nested_action_command_name() {
     assert_eq!(records.len(), 1, "變更型 envelope 動作須追加 ops 紀錄");
     assert_eq!(records[0].command, "exec trial envelope suspend");
     assert_eq!(records[0].flag_names, vec!["--control-group-stdin"]);
+}
+
+fn frozen_command_map() -> Vec<CommandClassRecord> {
+    let document = include_str!("../../../docs/m5-measurement-freeze.md");
+    let json = document
+        .split_once("```json\n")
+        .and_then(|(_, rest)| rest.split_once("\n```"))
+        .map(|(json, _)| json)
+        .expect("凍結文件必須交付 command_map JSON");
+    serde_json::from_str(json).expect("command_map 必須符合 CommandClassRecord 契約")
+}
+
+/// F-AUD8：§6.4(4) 的真實 argv 經 host hook 後，必須能用交付的映射分類。
+/// Docker 是 stub；本測試驗證 hook → OperatorActionRecord → domain 分類，不驗收其他包的 handler。
+#[test]
+fn m5_aud8_real_hook_argv_matches_frozen_command_map() {
+    use std::collections::BTreeSet;
+    use InterventionKind::*;
+
+    let env = TestEnv::new();
+    env.set_docker_exec_rc("hold 100\n");
+    let input = env._dir.path().join("input.json");
+    let input = input.to_str().unwrap();
+    let out = env._dir.path().join("report");
+    let out = out.to_str().unwrap();
+    let map = frozen_command_map();
+    let cases: &[(&[&str], &str, &[InterventionKind])] = &[
+        (
+            &["exec", "submit", "--file", input],
+            "exec submit",
+            &[Submission],
+        ),
+        (
+            &[
+                "exec",
+                "decide",
+                "--claim",
+                "claim-1",
+                "--question",
+                "0",
+                "--answer",
+                input,
+            ],
+            "exec decide",
+            &[
+                FinalApproval,
+                SpecQuestionAnswer,
+                UnqualifiedReapproval,
+                MalfunctionDecision,
+            ],
+        ),
+        (
+            &["exec", "cancel", "claim-1", "--reason", "retry"],
+            "exec cancel",
+            &[ManualRetry, Takeover],
+        ),
+        (
+            &["exec", "refresh", "--agents"],
+            "exec refresh",
+            &[ManualAgentSwitch],
+        ),
+        (
+            &["sync-creds", "--harness", "agy"],
+            "sync-creds",
+            &[DataSupplement],
+        ),
+        (
+            &["exec", "release", "install", "--from", input],
+            "exec release install",
+            &[ManualGitFix, BypassOverride],
+        ),
+        (
+            &[
+                "exec",
+                "release",
+                "promote",
+                "build-0123456789abcdef",
+                "--approve-sha256",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            ],
+            "exec release promote",
+            &[ManualGitFix, BypassOverride],
+        ),
+        (&["exec", "reconcile"], "exec reconcile", &[ForcedReconcile]),
+        (&["up", "--fresh"], "up", &[ManualRetry]),
+        (&["down", "--crash"], "down", &[ManualRetry]),
+        (&["restart", "--crash"], "restart", &[ManualRetry]),
+        (
+            &[
+                "exec",
+                "trial",
+                "envelope",
+                "suspend",
+                "--reason",
+                "maintenance",
+            ],
+            "exec trial envelope suspend",
+            &[ManualRetry],
+        ),
+        (
+            &[
+                "exec",
+                "trial",
+                "envelope",
+                "resume",
+                "--note",
+                "ready",
+                "--signoff",
+                "owner",
+            ],
+            "exec trial envelope resume",
+            &[ManualRetry],
+        ),
+        (
+            &[
+                "exec",
+                "intervene",
+                "record",
+                "--claim",
+                "claim-1",
+                "--kind",
+                "manual_retry",
+                "--detail",
+                "retry",
+            ],
+            "exec intervene record",
+            &[],
+        ),
+        (
+            &[
+                "exec",
+                "intervene",
+                "unclassified",
+                "--classify",
+                "op-1",
+                "--as",
+                "manual_retry",
+                "--reason",
+                "retry",
+            ],
+            "exec intervene unclassified",
+            &[],
+        ),
+        (
+            &[
+                "exec",
+                "intervene",
+                "follow-up",
+                "--intervention",
+                "int-1",
+                "--issue",
+                "1",
+            ],
+            "exec intervene follow-up",
+            &[],
+        ),
+        (
+            &[
+                "exec",
+                "intervene",
+                "confirm-witness",
+                "--intervention",
+                "int-1",
+                "--note",
+                "confirmed",
+            ],
+            "exec intervene confirm-witness",
+            &[],
+        ),
+        (
+            &[
+                "exec",
+                "intervene",
+                "retract",
+                "--intervention",
+                "int-1",
+                "--signoff",
+                "owner",
+                "--reason",
+                "false alarm",
+            ],
+            "exec intervene retract",
+            &[],
+        ),
+        (
+            &[
+                "exec",
+                "trial",
+                "lane",
+                "open",
+                "--kind",
+                "coverage",
+                "--reason",
+                "coverage",
+                "--signoff",
+                "owner",
+            ],
+            "exec trial lane open",
+            &[],
+        ),
+        (
+            &[
+                "exec",
+                "trial",
+                "issue",
+                "skip",
+                "--issue",
+                "1",
+                "--reason-kind",
+                "duplicate",
+                "--evidence",
+                input,
+                "--signoff",
+                "owner",
+                "--reason",
+                "duplicate",
+            ],
+            "exec trial issue",
+            &[],
+        ),
+        (
+            &[
+                "exec",
+                "trial",
+                "issue",
+                "add-rc-defect",
+                "--issue",
+                "2",
+                "--reason",
+                "defect",
+            ],
+            "exec trial issue",
+            &[],
+        ),
+        (
+            &["exec", "trial", "freeze", "install", "--file", input],
+            "exec trial freeze",
+            &[],
+        ),
+        (
+            &[
+                "exec",
+                "trial",
+                "freeze",
+                "supersede",
+                "--reason",
+                "replace",
+            ],
+            "exec trial freeze",
+            &[],
+        ),
+        (
+            &["exec", "report", "--finalize", "--out", out],
+            "exec report",
+            &[],
+        ),
+        (&["m5", "pair-run", "--issue", "1"], "m5 pair-run", &[]),
+        (
+            &["m5", "egress-capture", "start"],
+            "m5 egress-capture start",
+            &[],
+        ),
+        (
+            &["m5", "egress-capture", "stop"],
+            "m5 egress-capture stop",
+            &[],
+        ),
+    ];
+
+    for (index, (argv, command, kinds)) in cases.iter().enumerate() {
+        let (code, stdout, stderr) = env.run_ctl(argv, None);
+        if argv[0] == "exec" {
+            assert_eq!(code, 0, "{argv:?}: {stdout}{stderr}");
+        }
+        let records = env.read_ops_records();
+        assert_eq!(records.len(), index + 1, "{argv:?}: {stdout}{stderr}");
+        let action = &records[index];
+        assert_eq!(action.command, *command, "{argv:?}");
+        assert!(action.mutating, "{argv:?}");
+        assert_eq!(action.declared_purpose, None, "{argv:?}");
+        let expected_flags: BTreeSet<_> = argv
+            .iter()
+            .copied()
+            .filter(|arg| arg.starts_with("--"))
+            .collect();
+        assert_eq!(
+            action
+                .flag_names
+                .iter()
+                .map(String::as_str)
+                .collect::<BTreeSet<_>>(),
+            expected_flags,
+            "{argv:?}"
+        );
+        let mapped = map
+            .iter()
+            .find(|entry| entry.command == *command)
+            .unwrap_or_else(|| panic!("{command} 必須列入凍結映射"));
+        assert_eq!(mapped.kinds, kinds.iter().copied().collect(), "{argv:?}");
+        let expected = if kinds.is_empty() || *command == "exec submit" {
+            OperatorActionClassKind::NotCounted
+        } else {
+            OperatorActionClassKind::Unclassified
+        };
+        assert_eq!(
+            classify_operator_action(action, &map, None),
+            expected,
+            "{argv:?}"
+        );
+        if *command != "exec decide" {
+            assert_eq!(
+                candidate_intervention_kinds(action, &map),
+                kinds.iter().copied().collect(),
+                "{argv:?}"
+            );
+        }
+        if *command == "exec report" {
+            assert!(action.flag_names.iter().any(|flag| flag == "--finalize"));
+            assert!(action.flag_names.iter().any(|flag| flag == "--out"));
+            assert_eq!(
+                expected,
+                OperatorActionClassKind::NotCounted,
+                "定稿命令不得阻擋自身"
+            );
+            let mut without_finalize = action.clone();
+            without_finalize
+                .flag_names
+                .retain(|flag| flag != "--finalize");
+            assert_eq!(
+                classify_operator_action(&without_finalize, &map, None),
+                OperatorActionClassKind::Unclassified,
+                "映射必須以 --finalize 判別，不能自動排除其他變更型 report"
+            );
+        }
+    }
 }
 
 /// F-AUD1：host 原檔維持私有，容器只經 stdin 收到本次匯入資料。

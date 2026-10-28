@@ -2424,6 +2424,83 @@ fn m5_wit7_stale_witness_detection_refuses_retraction() {
         .is_empty());
 }
 
+/// F-MUT6 反例（審查 #1b）：沖銷以偵測鍵記錄的 audit_id 為上限；偵測後同列再發生直連變更時，
+/// 沖銷不得吸收該新事件，下一輪掃描仍須對它產生偵測。
+#[test]
+fn m5_mut6_retraction_is_capped_at_detected_audit_id() {
+    let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
+    let config = common::cli::config(&runtime).expect("injected CLI config");
+    let input = common::cli::write_submit(&runtime, "claim-mut6-cap", true).unwrap();
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&input).unwrap()).unwrap();
+    record["spec"]["id"] = serde_json::Value::String("spec-claim-mut6-cap".to_owned());
+    std::fs::write(&input, serde_json::to_vec(&record).unwrap()).unwrap();
+    let output = common::cli::run(
+        &runtime,
+        &config,
+        &["submit", "--file", input.to_str().unwrap()],
+    )
+    .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_text(&output));
+    let store = thala_store::connection::open_path(common::cli::state_db(&config)).unwrap();
+    let direct = direct_connection(&config);
+    direct
+        .execute(
+            "UPDATE claims SET issue_ref = 'direct-1' WHERE claim_id = 'claim-mut6-cap'",
+            [],
+        )
+        .unwrap();
+    let row = rowid_of(&store, "claims", "claim_id", "claim-mut6-cap");
+    witness_scan_once(&store, now_unix()).unwrap();
+    let detection = thala_store::facts::load_interventions(&store)
+        .unwrap()
+        .into_iter()
+        .find(|record| {
+            record
+                .detection_key
+                .as_deref()
+                .is_some_and(|key| key.starts_with(&format!("mutation:claims:{row}:")))
+        })
+        .unwrap();
+    let key = detection.detection_key.clone().unwrap();
+    let capped: i64 = key.rsplit(':').next().unwrap().parse().unwrap();
+
+    // 偵測後的新直連變更：audit_id 大於偵測鍵的上限，沖銷不得涵蓋它。
+    direct
+        .execute(
+            "UPDATE claims SET issue_ref = 'direct-2' WHERE claim_id = 'claim-mut6-cap'",
+            [],
+        )
+        .unwrap();
+    let output = retract_cli(&runtime, &config, &detection.id);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_text(&output));
+    let retractions = thala_store::facts::load_mutation_audit_retractions(&store).unwrap();
+    assert_eq!(retractions.len(), 1);
+    assert_eq!(retractions[0].through_audit_id, capped);
+    assert_eq!(
+        retractions[0].observed_count - retractions[0].attested_count,
+        1
+    );
+    let remaining = thala_store::facts::mutation_audit_findings(&store).unwrap();
+    assert_eq!(
+        unattested_cells(&remaining),
+        BTreeSet::from([("claims".to_owned(), row)])
+    );
+
+    witness_scan_once(&store, now_unix()).unwrap();
+    let redetected: Vec<String> = thala_store::facts::load_interventions(&store)
+        .unwrap()
+        .into_iter()
+        .filter_map(|record| record.detection_key)
+        .filter(|candidate| {
+            candidate.starts_with(&format!("mutation:claims:{row}:")) && *candidate != key
+        })
+        .collect();
+    assert_eq!(redetected.len(), 1, "下一輪掃描應對新事件重新偵測");
+    let fresh: i64 = redetected[0].rsplit(':').next().unwrap().parse().unwrap();
+    assert!(fresh > capped);
+}
+
 /// F-MUT6（WP5 半邊）：逐列沖銷扣除殘差、保留明細，同列新增變更重新阻擋；定稿與報表屬 WP6。
 #[test]
 fn m5_mut6_retraction_clears_residual_unretracted_still_blocks() {

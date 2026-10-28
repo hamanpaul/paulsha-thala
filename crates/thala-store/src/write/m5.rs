@@ -683,14 +683,15 @@ pub fn retract_intervention(
         {
             let mut parts = target.splitn(3, ':');
             let table = parts.next().unwrap_or_default();
-            let row_id: i64 = parts
-                .next()
-                .and_then(|value| value.parse().ok())
-                .ok_or_else(|| StoreError::InvalidData("mutation detection_key 格式錯誤".into()))?;
+            let mut parse_part = || parts.next().and_then(|value| value.parse::<i64>().ok());
+            let format_error = || StoreError::InvalidData("mutation detection_key 格式錯誤".into());
+            let row_id = parse_part().ok_or_else(format_error)?;
+            // 上限為偵測當下的 audit_id；偵測後新增的直連變更不得被本次沖銷吸收（審查 #1b）。
+            let cap = parse_part().ok_or_else(format_error)?;
             let (through, observed, attested): (Option<i64>, i64, i64) = tx.query_row(
                 "SELECT max(audit_id), coalesce(sum(kind = 'observed'), 0), coalesce(sum(kind = 'attested'), 0)
-                 FROM mutation_audit WHERE table_name = ?1 AND row_id = ?2",
-                params![table, row_id],
+                 FROM mutation_audit WHERE table_name = ?1 AND row_id = ?2 AND audit_id <= ?3",
+                params![table, row_id, cap],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?;
             if let Some(through) = through.filter(|_| observed > attested) {

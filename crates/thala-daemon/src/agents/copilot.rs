@@ -333,7 +333,7 @@ mod tests {
             };
             let record = adapter_for(HarnessKind::Copilot, fake_harness, &table)
                 .unwrap()
-                .discover(&table, &runner, None, directory.path());
+                .discover(&table, &runner, &[], directory.path());
             assert_eq!(
                 *runner.calls.lock().unwrap(),
                 vec![vec!["--version".to_owned()]]
@@ -420,7 +420,7 @@ mod tests {
                 };
                 let record = adapter_for(HarnessKind::Copilot, fake_harness, &table)
                     .unwrap()
-                    .discover(&table, &runner, None, directory.path());
+                    .discover(&table, &runner, &[], directory.path());
                 assert_eq!(
                     *runner.calls.lock().unwrap(),
                     vec![vec!["--version".to_owned()]]
@@ -454,7 +454,7 @@ mod tests {
             };
             let failed_record = adapter_for(HarnessKind::Copilot, fake_harness, &table)
                 .unwrap()
-                .discover(&table, &generic_failure, None, directory.path());
+                .discover(&table, &generic_failure, &[], directory.path());
             assert_eq!(
                 *generic_failure.calls.lock().unwrap(),
                 vec![vec!["--version".to_owned()]]

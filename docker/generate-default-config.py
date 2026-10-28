@@ -134,7 +134,20 @@ def main() -> int:
                 "unit_kind": "kilo_tokens",
                 "reserve_units_per_job": PI_RESERVE_KILO_TOKENS_PER_JOB,
                 "budget_version": 1,
-            }
+            },
+            {
+                "profile": "google-vertex",
+                "endpoint": "google_vertex",
+                # Recorded only: pi actual endpoint is determined by SDK (SP2 conclusion).
+                "base_url": "https://aiplatform.googleapis.com",
+                "models": ["gemini-4-argon"],
+                "key_file": "pi/vertex-key",
+                "unit_kind": "kilo_tokens",
+                # 待 owner 依 Q-A12 定案
+                "reserve_units_per_job": PI_RESERVE_KILO_TOKENS_PER_JOB,
+                "budget_version": 1,
+                "provider_env": {},
+            },
         ],
         "docker_api_reachable_ack": False,
         "docker_probe_secs": 300,

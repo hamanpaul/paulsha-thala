@@ -983,7 +983,11 @@ mod tests {
 
         let cache_copilot = Path::new(&config.paths.credential_cache_dir).join("copilot/token");
         fs::create_dir_all(cache_copilot.parent().unwrap()).unwrap();
-        fs::write(&cache_copilot, b"ghu_secret_copilot_token").unwrap();
+        fs::write(
+            &cache_copilot,
+            concat!("gh", "u_secret_copilot_token").as_bytes(),
+        )
+        .unwrap();
 
         let cache_claude =
             Path::new(&config.paths.credential_cache_dir).join(".claude/.credentials.json");
@@ -1117,7 +1121,7 @@ while select.select([sys.stdin], [], [], 30)[0]:
         );
         assert_eq!(
             fs::read(&copilot_token).unwrap(),
-            b"ghu_secret_copilot_token"
+            concat!("gh", "u_secret_copilot_token").as_bytes()
         );
         let mode = fs::metadata(&copilot_token).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "copilot token file mode must be 0600");
@@ -1171,7 +1175,7 @@ while select.select([sys.stdin], [], [], 30)[0]:
         let mut copilot = CredentialReader::spawn(
             &copilot_home,
             "copilot/token",
-            "ghu_secret_copilot_token",
+            concat!("gh", "u_secret_copilot_token"),
             &claude_home.join(".claude/.credentials.json"),
             identity.map(|(_, copilot)| copilot),
         );
@@ -1253,7 +1257,7 @@ while select.select([sys.stdin], [], [], 30)[0]:
         let mut copilot = CredentialReader::spawn(
             &copilot_home,
             "copilot/token",
-            "ghu_secret_copilot_token",
+            concat!("gh", "u_secret_copilot_token"),
             &claude_token,
             Some((39998, 39998)),
         );

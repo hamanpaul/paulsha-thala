@@ -3671,7 +3671,8 @@ mod m4_wp8_credentials {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::Path;
     use std::time::Duration;
-    use thala_domain::agent::HarnessKind;
+    use thala_domain::agent::{ApiEndpointKind, ApiProfileRecord, HarnessKind};
+    use thala_domain::budget::{BudgetUnitKind, Units};
     use thala_domain::job::{JobRef, LaunchKind, TerminalRecord};
 
     fn scan(path: &Path, secrets: &[&[u8]]) {
@@ -3732,6 +3733,19 @@ mod m4_wp8_credentials {
             .unwrap();
         table.credential_files = vec![relative.into()];
         let table = table.clone();
+        if harness == HarnessKind::Pi {
+            config.api_profiles.push(ApiProfileRecord {
+                profile: "pi-anthropic".into(),
+                endpoint: ApiEndpointKind::Anthropic,
+                base_url: "https://api.anthropic.com".into(),
+                models: vec!["fixture-model".into()],
+                key_file: relative.into(),
+                unit_kind: BudgetUnitKind::JobUnits,
+                reserve_units_per_job: Units(1),
+                budget_version: 1,
+                provider_env: BTreeMap::new(),
+            });
+        }
         thala_daemon::cred_grant::materialize(&connection, &config, &job).unwrap();
         let home = Path::new(&config.paths.job_home_root).join("wp8-credential@1");
         assert_eq!(fs::read(home.join(relative)).unwrap(), secret.as_bytes());
@@ -3767,7 +3781,13 @@ mod m4_wp8_credentials {
         fs::create_dir_all(&runtime_dir).unwrap();
         let prompt = runtime_dir.join("prompt.md");
         fs::write(&prompt, "fixture prompt").unwrap();
-        launch.argv = table.launch_argv.clone();
+        launch.argv = thala_daemon::launch::expand_provider_placeholder(
+            &table.launch_argv,
+            table.harness,
+            &launch.agent_model.model,
+            &config.api_profiles,
+        )
+        .unwrap();
         launch.argv = thala_daemon::launch::harness_launch_argv(
             &launch,
             &table,

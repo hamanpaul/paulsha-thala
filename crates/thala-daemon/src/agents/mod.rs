@@ -186,6 +186,7 @@ pub fn load_harness_command_tables(
             "claude" => HarnessKind::Claude,
             "agy" => HarnessKind::Agy,
             "pi" => HarnessKind::Pi,
+            "copilot" => HarnessKind::Copilot,
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -221,10 +222,16 @@ pub fn harness_table_free_commands_valid(table: &HarnessCommandTable) -> bool {
             .iter()
             .any(|part| part.contains("{model}"))
         || (table.dispatch_enabled
+            && table.harness != HarnessKind::Copilot
             && table
                 .launch_argv
                 .iter()
                 .any(|part| part.contains("{prompt}")))
+        || (table.harness == HarnessKind::Copilot
+            && table.dispatch_enabled
+            && table.identity_pointer.is_none())
+        || (table.harness == HarnessKind::Copilot
+            && !copilot_prompt_placement_valid(&table.launch_argv))
         || table.launch_argv.iter().any(|part| {
             let mut rest = part.as_str();
             while let Some(open) = rest.find('{') {
@@ -270,6 +277,18 @@ pub fn harness_table_free_commands_valid(table: &HarnessCommandTable) -> bool {
     true
 }
 
+/// I-CP2: Copilot must open its argv with `-p {prompt}` and carry `{prompt}` nowhere else.
+fn copilot_prompt_placement_valid(launch_argv: &[String]) -> bool {
+    let occurrences = launch_argv
+        .iter()
+        .map(|part| part.matches("{prompt}").count())
+        .sum::<usize>();
+    occurrences == 1
+        && launch_argv.len() >= 2
+        && launch_argv[0] == "-p"
+        && launch_argv[1] == "{prompt}"
+}
+
 fn known_free_command_argv(
     harness: HarnessKind,
     kind: HarnessCommandKind,
@@ -280,7 +299,7 @@ fn known_free_command_argv(
     let expected: &[&str] = match (harness, kind) {
         (HarnessKind::Pi, HarnessCommandKind::Version) => &["--version"],
         (HarnessKind::Pi, _) => return false,
-        // M5 骨架（WP1）：copilot 的免費命令由 WP11 定稿；在此之前一律拒絕。
+        (HarnessKind::Copilot, HarnessCommandKind::Version) => &["--version"],
         (HarnessKind::Copilot, _) => return false,
         (_, HarnessCommandKind::Version) => &["--version"],
         (HarnessKind::Codex, HarnessCommandKind::LoginStatus) => &["login", "status"],
@@ -386,8 +405,7 @@ impl AgentPort for HarnessAdapter {
             HarnessKind::Claude => claude::discover(table, runner),
             HarnessKind::Agy => agy::discover(table, runner),
             HarnessKind::Pi => pi::discover(table, runner, api_profile, credential_home),
-            // M5 骨架（WP1）：copilot adapter 由 WP11 交付；在此之前回報未探索。
-            HarnessKind::Copilot => crate::discovery::empty_discovery(HarnessKind::Copilot),
+            HarnessKind::Copilot => copilot::discover(table, runner),
         }
     }
 
@@ -401,10 +419,7 @@ impl AgentPort for HarnessAdapter {
             HarnessKind::Claude => claude::launch_argv(launch, prompt_file),
             HarnessKind::Agy => agy::launch_argv(launch, prompt_file),
             HarnessKind::Pi => pi::launch_argv(launch, prompt_file),
-            // M5 骨架（WP1）：copilot launch 由 WP11 交付；在此之前拒絕。
-            HarnessKind::Copilot => Err(AgentError::UnsupportedOption(
-                "copilot harness adapter is not implemented".into(),
-            )),
+            HarnessKind::Copilot => copilot::launch_argv(launch, prompt_file),
         }
     }
 
@@ -442,15 +457,14 @@ impl AgentPort for HarnessAdapter {
                 stderr_path,
                 payload_path,
             ),
-            // M5 骨架（WP1）：copilot 收取由 WP11 交付；在此之前不觀測任何事實（model 不可觀測 → C5 拒收）。
-            HarnessKind::Copilot => CollectedFacts {
-                observed_agent_model: None,
-                payload: None,
-                failure_markers: BTreeSet::new(),
-                used_skills: Vec::new(),
-                skill_usage_reported: false,
-                rate_limit_retry_after_secs: None,
-            },
+            HarnessKind::Copilot => copilot::collect(
+                self.table.identity_pointer.as_deref(),
+                &self.table.markers,
+                &self.table.model_aliases,
+                stdout_path,
+                stderr_path,
+                payload_path,
+            ),
         };
         collected
     }
@@ -474,6 +488,9 @@ impl AgentPort for FakeAgentAdapter {
         }
         if table.harness == HarnessKind::Pi {
             return pi::discover(table, runner, api_profile, credential_home);
+        }
+        if table.harness == HarnessKind::Copilot {
+            return copilot::discover(table, runner);
         }
         let _ = (api_profile, credential_home);
         let mut signals = BTreeSet::new();
@@ -541,6 +558,9 @@ impl AgentPort for FakeAgentAdapter {
         launch: &LaunchRecord,
         prompt_file: &str,
     ) -> Result<Vec<String>, AgentError> {
+        if self.0.harness == HarnessKind::Copilot {
+            return copilot::launch_argv(launch, prompt_file);
+        }
         let model = launch.agent_model.model.as_str();
         let worktree = launch.worktree_path.as_deref().unwrap_or(&launch.job_home);
         let replacements = [
@@ -557,6 +577,16 @@ impl AgentPort for FakeAgentAdapter {
     fn collect(&self, stdout_path: &str, stderr_path: &str, payload_path: &str) -> CollectedFacts {
         if self.0.harness == HarnessKind::Pi {
             return pi::collect(
+                self.0.identity_pointer.as_deref(),
+                &self.0.markers,
+                &self.0.model_aliases,
+                stdout_path,
+                stderr_path,
+                payload_path,
+            );
+        }
+        if self.0.harness == HarnessKind::Copilot {
+            return copilot::collect(
                 self.0.identity_pointer.as_deref(),
                 &self.0.markers,
                 &self.0.model_aliases,

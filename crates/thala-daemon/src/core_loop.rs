@@ -1333,6 +1333,7 @@ fn model_reports_required_skills(
         "claude" => thala_domain::agent::HarnessKind::Claude,
         "agy" => thala_domain::agent::HarnessKind::Agy,
         "pi" => thala_domain::agent::HarnessKind::Pi,
+        "copilot" => thala_domain::agent::HarnessKind::Copilot,
         _ => return false,
     };
     let Some(table) = harness_tables.iter().find(|table| table.harness == harness) else {
@@ -5115,6 +5116,104 @@ mod tests {
         )));
     }
 
+    /// N-9: copilot must consult the command table. The shipped table reports no skill
+    /// usage, so the result stays false; enabling reporting on a copy must flip it.
+    #[test]
+    fn copilot_required_skill_reporting_consults_command_table() {
+        use thala_domain::agent::SkillSupport;
+        use thala_domain::snapshot::Snapshot;
+
+        let discovered = DiscoveryRecord {
+            harness: HarnessKind::Copilot,
+            unavailable_reason: None,
+            cli_present: true,
+            version: Some("copilot fixture".into()),
+            available_models: vec!["mai-code-1.1-flash".into()],
+            login: LoginState::LoggedIn,
+            quota_readable: false,
+            skill_support: SkillSupport::MaterializedDirectory,
+            signals: BTreeSet::new(),
+            observed_unix: 100,
+            login_failure_valid_until_unix: None,
+        };
+        let mut facts = thala_testkit::builders::ClaimFactsBuilder::development_m2().build();
+        facts.snapshots.insert(
+            SnapshotKind::AgentCapability,
+            Snapshot::new(
+                SnapshotKind::AgentCapability,
+                facts.observed_seq,
+                SnapshotBody::AgentCapability {
+                    available: Vec::new(),
+                    discovered: vec![discovered.clone()],
+                },
+            )
+            .expect("agent capability snapshot"),
+        );
+        let mut stage = facts
+            .plan
+            .as_ref()
+            .expect("development plan")
+            .stages
+            .first()
+            .expect("plan stage")
+            .clone();
+        stage.required_skill_names.insert("fixture-skill".into());
+        let model = AgentModel {
+            harness: "copilot".into(),
+            model: "mai-code-1.1-flash".into(),
+        };
+        let mut table = crate::agents::load_harness_command_table(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/harness/copilot.json"
+        ))
+        .expect("shipped copilot table");
+        assert!(
+            !model_reports_required_skills(&facts, std::slice::from_ref(&table), &stage, &model),
+            "shipped copilot table does not report skill usage"
+        );
+
+        table.dispatch_enabled = true;
+        table.skill_usage_reporting = true;
+        table.skill_support = SkillSupport::MaterializedDirectory;
+        assert!(
+            model_reports_required_skills(&facts, std::slice::from_ref(&table), &stage, &model),
+            "copilot must follow the command table once reporting is enabled"
+        );
+
+        let mut unknown_support = facts.clone();
+        unknown_support.snapshots.insert(
+            SnapshotKind::AgentCapability,
+            Snapshot::new(
+                SnapshotKind::AgentCapability,
+                facts.observed_seq,
+                SnapshotBody::AgentCapability {
+                    available: Vec::new(),
+                    discovered: vec![DiscoveryRecord {
+                        skill_support: SkillSupport::Unknown,
+                        ..discovered
+                    }],
+                },
+            )
+            .expect("unknown skill support snapshot"),
+        );
+        assert!(
+            !model_reports_required_skills(
+                &unknown_support,
+                std::slice::from_ref(&table),
+                &stage,
+                &model
+            ),
+            "discovery must still prove materialized skill support"
+        );
+
+        stage.required_skill_names.clear();
+        stage.required_skill_digests.clear();
+        assert!(
+            !model_reports_required_skills(&facts, std::slice::from_ref(&table), &stage, &model),
+            "a stage without required skills does not ask for a usage report"
+        );
+    }
+
     #[test]
     fn s9_6_unreported_usage_harness_ineligible_for_required_skill_stage() {
         let repository = tempfile::tempdir().expect("temporary Git repository");
@@ -7420,6 +7519,134 @@ mod tests {
                 assert_eq!(ready.agent_model, pi.agent_model);
             }
         }
+    }
+
+    /// WP11 接線：discovery 的 copilot 記錄（含 owner_disabled）與 harvest 寫入的限流冷卻，
+    /// 經 Core 載入 facts 後決定 next_step 實際選到哪個 harness。
+    #[test]
+    fn wp11_copilot_discovery_and_cooldown_drive_next_step_selection() {
+        use thala_domain::agent::{SkillSupport, UnavailableReasonKind};
+        use thala_domain::resource::SubscriptionAvailability;
+
+        let (connection, persisted, config, _pi) = core_api_fixture("copilot-chain", 100, 0);
+        let codex = thala_testkit::builders::builder_model();
+        let copilot = AgentModel {
+            harness: "copilot".into(),
+            model: "mai-code-1.1-flash".into(),
+        };
+        let record =
+            |harness: HarnessKind, model: &AgentModel, owner_disabled: bool| DiscoveryRecord {
+                harness,
+                unavailable_reason: owner_disabled.then_some(UnavailableReasonKind::OwnerDisabled),
+                cli_present: true,
+                version: Some("fixture".into()),
+                available_models: if owner_disabled {
+                    Vec::new()
+                } else {
+                    vec![model.model.clone()]
+                },
+                login: LoginState::LoggedIn,
+                quota_readable: false,
+                skill_support: SkillSupport::Unknown,
+                signals: BTreeSet::new(),
+                observed_unix: 1000,
+                login_failure_valid_until_unix: None,
+            };
+        let persist = |owner_disabled: bool, quota: Option<&SubscriptionAvailability>| {
+            let discovered = vec![
+                record(HarnessKind::Codex, &codex, false),
+                record(HarnessKind::Copilot, &copilot, owner_disabled),
+            ];
+            let available = discovered
+                .iter()
+                .flat_map(|record| {
+                    record.available_models.iter().map(|model| AgentModel {
+                        harness: match record.harness {
+                            HarnessKind::Copilot => "copilot".into(),
+                            _ => "codex".into(),
+                        },
+                        model: model.clone(),
+                    })
+                })
+                .collect();
+            thala_store::write::persist_discovery_batch(
+                &connection,
+                &SnapshotBody::AgentCapability {
+                    available,
+                    discovered,
+                },
+                quota,
+                1000,
+            )
+            .unwrap();
+        };
+        let ready_models = |allowed: Vec<AgentModel>| -> Vec<AgentModel> {
+            let mut facts = load_claim_facts_for_tick(
+                &connection,
+                &persisted.claim.id,
+                "runtime",
+                1001,
+                &config,
+            )
+            .unwrap();
+            facts.authorization.allowed_agent_models = allowed;
+            let git = thala_testkit::builders::facts_git_for_test(&facts);
+            let Derivation::Continue(step) =
+                thala_domain::next_step::derive_next_step(&facts, &git, &DeterministicFallback)
+            else {
+                panic!("open claim")
+            };
+            step.actions()
+                .iter()
+                .filter_map(|action| match action {
+                    NextAction::ReadyJob(ready) => Some(ready.agent_model.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // owner_disabled：discovery 記錄含不可用原因，且不列入可用模型。
+        persist(true, None);
+        let discovered = thala_store::facts::load_runtime_agent_observations(&connection)
+            .unwrap()
+            .0;
+        assert!(discovered
+            .iter()
+            .any(|record| record.harness == HarnessKind::Copilot
+                && record.unavailable_reason == Some(UnavailableReasonKind::OwnerDisabled)));
+        // 已知缺口（回報 spec_gaps）：owner_disabled 目前只清空 available 與擋 discovery 的
+        // eligible 判斷，next_step 與 launch recheck 尚未讀 unavailable_reason，故此處不斷言選模。
+        assert!(discovered
+            .iter()
+            .any(|record| record.harness == HarnessKind::Copilot
+                && record.available_models.is_empty()));
+
+        // 可用：只授權 copilot 時 next_step 選到 copilot。
+        persist(false, None);
+        assert_eq!(ready_models(vec![copilot.clone()]), vec![copilot.clone()]);
+
+        // 429 逾時後 harvest 寫入的冷卻：copilot 不再被選，下一 tick 改選 codex。
+        let cooled = SubscriptionAvailability {
+            subscription: "copilot".into(),
+            agent_model: copilot.clone(),
+            weekly_remaining_pct: None,
+            five_hour_exhausted: false,
+            rate_limited_retry_after_secs: Some(3600),
+            credential_ok: true,
+            cli_present: true,
+            weekly_reset_unix: None,
+            five_hour_reset_unix: None,
+            observed_unix: Some(1000),
+            valid_until_unix: Some(4600),
+            weekly_observed_unix: None,
+            five_hour_observed_unix: None,
+        };
+        persist(false, Some(&cooled));
+        assert!(ready_models(vec![copilot.clone()]).is_empty());
+        // 已知缺口（回報 spec_gaps）：next_step 以授權清單第一個模型為候選，冷卻中的 copilot
+        // 排第一時整體等待（Waiting RateLimitRetryAfter），不會自動改選 codex；
+        // 改選屬 domain next_step 的選模段（WP12），WP11 無授權修改。
+        assert_eq!(ready_models(vec![codex.clone()]), vec![codex]);
     }
 
     #[test]

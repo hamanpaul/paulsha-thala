@@ -2297,6 +2297,21 @@ fn selection_traces_for(
             }
         }
         trace.selected = selected;
+        let stage_definition = facts
+            .plan
+            .as_ref()
+            .and_then(|plan| plan.stages.iter().find(|candidate| &candidate.id == stage))
+            .cloned()
+            .unwrap_or_else(|| bootstrap_stage(stage.clone()));
+        let source = current_source_from_facts(facts);
+        trace.tier = m5_tier_selection_trace(
+            facts,
+            source.as_ref(),
+            &stage_definition,
+            &trace.excluded,
+            &trace.candidates,
+            trace.selected.as_ref(),
+        );
         trace.entered_api = trace
             .selected
             .as_ref()
@@ -4923,12 +4938,6 @@ pub(crate) fn apply_authorization(
                         facts.authorization.api_fallback,
                         Units(0),
                     );
-                    context.tier = m5_tier_selection_trace(
-                        facts,
-                        reconciled.current_source.as_ref(),
-                        &stage_definition,
-                        &excluded,
-                    );
                     context.candidates = candidates;
                     context.excluded = excluded;
                     context.reason = Some(reason.clone());
@@ -6176,13 +6185,15 @@ fn m5_review_builder<'a>(
 }
 
 /// §10.2 第 3 點：每次選模的 tier 紀錄，寫進 `FallbackTrace.tier`。`Disabled` 不寫（M4 相容）。
-/// builder stage 的 `downgraded_from` 取被 headroom 排除且此刻可用的候選中 tier 最高者（同 tier 取授權順序第一個）。
-/// 不可用者（訂閱暫時不可用等，fallback 會記入 skipped）不是「為保留 reviewer 空間而跳過」，不得記為 `downgraded_from`。
+/// builder stage 的 `downgraded_from` 只記錄被 headroom 排除、此刻可用、tier 高於實際選中 builder，且授權順序在前的候選；同 tier 取授權順序第一個。
+/// 選中者不存在或 tier 未知時沿用既有規則。不可用者（訂閱暫時不可用等，fallback 會記入 skipped）不是「為保留 reviewer 空間而跳過」，不得記為 `downgraded_from`。
 fn m5_tier_selection_trace(
     facts: &ClaimFacts,
     source: Option<&CandidateId>,
     stage: &Stage,
     excluded: &[(AgentModel, String)],
+    candidates: &[AgentModel],
+    selected: Option<&AgentModel>,
 ) -> Option<crate::capability::TierSelectionTrace> {
     use crate::capability::{ReviewerTierVerdict, TierSelectionTrace};
     let rule = facts.resources.reviewer_tier_rule;
@@ -6193,17 +6204,30 @@ fn m5_tier_selection_trace(
     let allowed = &facts.authorization.allowed_agent_models;
     let tier_set_revision = set.map(|set| set.revision.clone()).unwrap_or_default();
     if stage.persona == Persona::Builder {
+        let selected_builder = selected
+            .filter(|model| candidates.contains(model))
+            .and_then(|model| {
+                let selected_position = allowed.iter().position(|candidate| candidate == model)?;
+                let selected_tier = set.and_then(|set| crate::capability::tier_of(set, model))?;
+                Some((selected_position, selected_tier))
+            });
         let downgraded_from = allowed
             .iter()
-            .filter(|model| {
+            .enumerate()
+            .filter(|(_, model)| {
                 excluded
                     .iter()
                     .any(|(out, reason)| out == *model && reason == TIER_NO_HEADROOM)
             })
-            .filter(|model| m5_builder_currently_available(facts, model))
-            .filter_map(|model| {
-                set.and_then(|set| crate::capability::tier_of(set, model))
-                    .map(|tier| (tier, model))
+            .filter(|(_, model)| m5_builder_currently_available(facts, model))
+            .filter_map(|(position, model)| {
+                let tier = set.and_then(|set| crate::capability::tier_of(set, model))?;
+                if selected_builder.is_some_and(|(selected_position, selected_tier)| {
+                    position >= selected_position || tier <= selected_tier
+                }) {
+                    return None;
+                }
+                Some((tier, model))
             })
             .fold(
                 None,
@@ -6298,6 +6322,75 @@ fn m5_reviewer_model_available(facts: &ClaimFacts, model: &AgentModel) -> bool {
             decide_availability(subscription),
             AvailabilityDecision::Available | AvailabilityDecision::AvailableQuotaUnknown
         ),
+    }
+}
+
+#[cfg(test)]
+mod wp12_tier_trace_tests {
+    use super::{m5_tier_selection_trace, TIER_NO_HEADROOM};
+    use crate::authorization::AgentModel;
+    use crate::capability::{
+        CapabilityEvidenceKind, CapabilityTierKind, CapabilityTierSetRecord, ModelCapabilityRecord,
+        ReviewerTierRuleKind,
+    };
+    use crate::facts::ClaimFacts;
+    use crate::ids::StageId;
+    use crate::persona::Persona;
+    use crate::plan::{Stage, StageInput, StageOutput};
+    use std::collections::BTreeSet;
+    use thala_testkit::builders::ClaimFactsBuilder;
+
+    fn model(harness: &str, model: &str) -> AgentModel {
+        AgentModel {
+            harness: harness.into(),
+            model: model.into(),
+        }
+    }
+
+    #[test]
+    fn s16_downgraded_from_ignores_lower_tier_than_selected_builder() {
+        let tier1_excluded = model("claude", "tier1-builder");
+        let tier2_selected = model("pi", "tier2-builder");
+        let entry = |agent_model, tier| ModelCapabilityRecord {
+            agent_model,
+            tier,
+            evidence_source: CapabilityEvidenceKind::OwnerAssignment,
+            evidence_revision: "fixture-tier-trace".into(),
+        };
+        let encoded =
+            serde_json::to_value(ClaimFactsBuilder::new("tier-trace-selected-builder").build())
+                .expect("encode test facts");
+        let mut facts: ClaimFacts = serde_json::from_value(encoded).expect("decode test facts");
+        facts.authorization.allowed_agent_models =
+            vec![tier1_excluded.clone(), tier2_selected.clone()];
+        facts.resources.reviewer_tier_rule = ReviewerTierRuleKind::ReviewerAboveBuilder;
+        facts.resources.capability_tiers = Some(CapabilityTierSetRecord {
+            revision: "fixture-tier-trace".into(),
+            entries: vec![
+                entry(tier1_excluded.clone(), CapabilityTierKind::Tier1),
+                entry(tier2_selected.clone(), CapabilityTierKind::Tier2),
+            ],
+        });
+        let stage = Stage {
+            id: StageId::from("build"),
+            persona: Persona::Builder,
+            inputs: vec![StageInput::Spec],
+            outputs: vec![StageOutput::Candidate],
+            required_skill_digests: BTreeSet::new(),
+            required_skill_names: BTreeSet::new(),
+        };
+
+        let trace = m5_tier_selection_trace(
+            &facts,
+            None,
+            &stage,
+            &[(tier1_excluded, TIER_NO_HEADROOM.to_owned())],
+            std::slice::from_ref(&tier2_selected),
+            Some(&tier2_selected),
+        )
+        .expect("enabled tier selection records a trace");
+
+        assert_eq!(trace.downgraded_from, None);
     }
 }
 

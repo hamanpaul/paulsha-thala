@@ -423,6 +423,31 @@ CREATE TRIGGER worktree_digests_immutable BEFORE UPDATE ON worktree_digests
   BEGIN SELECT RAISE(ABORT, 'M5: worktree 摘要不可改寫'); END;
 CREATE TRIGGER worktree_digests_no_delete BEFORE DELETE ON worktree_digests
   BEGIN SELECT RAISE(ABORT, 'M5: worktree 摘要 append-only'); END;
+-- rv5 #2：harvest 前摘要請求／結果。BeforeHarvest 不可沿用背景快取：Core 每次實際 harvest（含重試）前寫 requested，
+-- root daemon 對每筆未答覆請求重新計算摘要，寫 done（含 HEAD／tree 摘要）或 failed（持久化失敗，harvest 拒收成果）；
+-- Core 只接受序號與自己請求相符的答覆，採用後寫 consumed，下一次 harvest 需要新序號。append-only，以 (job, attempt, request_seq, event) 為鍵。
+CREATE TABLE harvest_digest_events (
+  job_id TEXT NOT NULL,
+  attempt INTEGER NOT NULL,
+  request_seq INTEGER NOT NULL CHECK (request_seq >= 1),
+  event TEXT NOT NULL CHECK (event IN ('requested','done','failed','consumed')),
+  head_commit TEXT,
+  tree_digest TEXT,
+  detail TEXT,
+  recorded_unix INTEGER NOT NULL,
+  recorded_seq INTEGER NOT NULL,
+  PRIMARY KEY (job_id, attempt, request_seq, event),
+  FOREIGN KEY (job_id, attempt) REFERENCES jobs(job_id, attempt),
+  CHECK (
+    (event = 'done' AND length(head_commit) = 40 AND length(tree_digest) = 64)
+    OR (event = 'failed' AND head_commit IS NULL AND tree_digest IS NULL AND detail IS NOT NULL)
+    OR (event IN ('requested','consumed') AND head_commit IS NULL AND tree_digest IS NULL)
+  )
+);
+CREATE TRIGGER harvest_digest_events_immutable BEFORE UPDATE ON harvest_digest_events
+  BEGIN SELECT RAISE(ABORT, 'M5: harvest 摘要事件不可改寫'); END;
+CREATE TRIGGER harvest_digest_events_no_delete BEFORE DELETE ON harvest_digest_events
+  BEGIN SELECT RAISE(ABORT, 'M5: harvest 摘要事件 append-only'); END;
 CREATE TABLE ops_chain_receipts (
   op_id TEXT PRIMARY KEY,
   head_hash TEXT NOT NULL CHECK (length(head_hash) = 64),
@@ -837,6 +862,7 @@ INSERT INTO state_witness(table_name, expected_rows, rowid_gap) SELECT 'job_resu
 INSERT INTO state_witness(table_name, expected_rows, rowid_gap) SELECT 'job_selection_traces', count(*), coalesce(max(rowid), 0) - count(*) FROM job_selection_traces;
 INSERT INTO state_witness(table_name, expected_rows, rowid_gap) SELECT 'job_usage', count(*), coalesce(max(rowid), 0) - count(*) FROM job_usage;
 INSERT INTO state_witness(table_name, expected_rows, rowid_gap) SELECT 'jobs', count(*), coalesce(max(rowid), 0) - count(*) FROM jobs;
+INSERT INTO state_witness(table_name, expected_rows, rowid_gap) SELECT 'harvest_digest_events', count(*), coalesce(max(rowid), 0) - count(*) FROM harvest_digest_events;
 INSERT INTO state_witness(table_name, expected_rows, rowid_gap) SELECT 'judgements', count(*), coalesce(max(rowid), 0) - count(*) FROM judgements;
 INSERT INTO state_witness(table_name, expected_rows, rowid_gap) SELECT 'judgment_provider_calls', count(*), coalesce(max(rowid), 0) - count(*) FROM judgment_provider_calls;
 INSERT INTO state_witness(table_name, expected_rows, rowid_gap) SELECT 'judgment_proxy_events', count(*), coalesce(max(rowid), 0) - count(*) FROM judgment_proxy_events;

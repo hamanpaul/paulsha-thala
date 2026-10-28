@@ -1523,13 +1523,40 @@ fn m5_wsd1_container_harvest_reads_stored_digests_changed_and_0600_clean() {
     use thala_domain::job::{FailureClass, JobOutcome, LaunchRecord};
     use thala_domain::trial::IsolationProbeRecord;
 
-    for scenario in ["changed", "clean_0600"] {
+    for scenario in ["changed", "clean_0600", "stale_answer_then_changed"] {
         let mut fixture = common::harvest::CoreHarvestFixture::reviewer_for_core_confirm4(
             &format!("wsd1-container-{scenario}"),
         );
         fixture.config.deployment = thala_daemon::config::DeploymentKind::Container;
         let job = fixture.job.r#ref.clone();
-        let worktree = fixture.runtime.repo_dir.clone();
+        // root daemon 只接受 <worktree_root>/<claim>/<job>/<attempt> 形狀的登記 worktree：複製 fixture repo 到該處並登記。
+        let worktree = Path::new(&fixture.config.paths.worktree_root)
+            .join(fixture.job.claim.as_ref())
+            .join(job.job.as_ref())
+            .join(job.attempt.to_string());
+        fs::create_dir_all(worktree.parent().unwrap()).unwrap();
+        let copied = std::process::Command::new("cp")
+            .arg("-a")
+            .arg(&fixture.runtime.repo_dir)
+            .arg(&worktree)
+            .status()
+            .unwrap();
+        assert!(copied.success());
+        fixture
+            .connection
+            .execute(
+                "INSERT INTO worktrees(worktree_id,job_id,attempt,claim_id,path,created_seq)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 5)",
+                rusqlite::params![
+                    format!("{}@{}", job.job, job.attempt),
+                    job.job.as_ref(),
+                    job.attempt,
+                    fixture.job.claim.as_ref(),
+                    worktree.to_str().unwrap()
+                ],
+            )
+            .unwrap();
+        thala_store::write::witness_bump(&fixture.connection, "worktrees", 1).unwrap();
         let state = PathBuf::from(&fixture.config.paths.state_dir);
         let launch_path = Path::new(&fixture.config.paths.runtime_root)
             .join(format!("job-{}@{}", job.job, job.attempt))
@@ -1595,21 +1622,31 @@ fn m5_wsd1_container_harvest_reads_stored_digests_changed_and_0600_clean() {
             200,
         )
         .unwrap();
-        if scenario == "changed" {
+        if scenario == "stale_answer_then_changed" {
+            // rv5 #2 的反例：摘要已答覆（與 AgentExited 相同）但 Core 還沒採用，之後 root 才改檔。
+            // 沿用該答覆會讓 Core 放行；Core 必須作廢它並要求重算 → Failed(Sandbox)。
+            let exited = thala_store::facts::load_worktree_digests(&fixture.connection, Some(&job))
+                .unwrap()
+                .into_iter()
+                .find(|row| row.checkpoint == JobCheckpointKind::AgentExited)
+                .unwrap();
+            let seq =
+                thala_store::write::request_harvest_digest(&fixture.connection, &job, 250).unwrap();
+            assert!(thala_store::write::answer_harvest_digest(
+                &fixture.connection,
+                &job,
+                seq,
+                Ok((&exited.head_commit, &exited.tree_digest)),
+                260
+            )
+            .unwrap());
+        }
+        if scenario != "clean_0600" {
             fs::write(worktree.join("after-agent.txt"), "outside change\n").unwrap();
         }
-        thala_daemon::worktree_digest::record_checkpoint(
-            &fixture.connection,
-            &job,
-            JobCheckpointKind::BeforeHarvest,
-            &worktree,
-            &state,
-            300,
-        )
-        .unwrap();
         common::wp10_harvest::confirm_synthetic_exit(&fixture);
         thala_store::write::mark_uid_processes_cleared(&fixture.connection, &job).unwrap();
-        // 容器路徑 Core 不得自己寫摘要列：固定為 root daemon 寫的三列（BeforeAgent 未寫）。
+        // 容器路徑 Core 不得自己寫摘要列：BeforeHarvest 由 root daemon（測試替身執行緒）依 Core 的請求重算後答覆。
         let stderr = fixture.collect_with_real_core_capturing_stderr();
 
         let reopened =
@@ -1617,6 +1654,14 @@ fn m5_wsd1_container_harvest_reads_stored_digests_changed_and_0600_clean() {
                 .unwrap();
         let rows = thala_store::facts::load_worktree_digests(&reopened, Some(&job)).unwrap();
         assert_eq!(rows.len(), 2, "{scenario}: Core 不得補寫摘要列\n{stderr}");
+        assert!(
+            thala_store::facts::latest_harvest_digest_request(&reopened, &job)
+                .unwrap()
+                .is_some_and(|seq| {
+                    thala_store::facts::harvest_digest_consumed(&reopened, &job, seq).unwrap()
+                }),
+            "{scenario}: Core 採用答覆後須標記已採用\n{stderr}"
+        );
         let result = fixture.result();
         let interventions = wsd1_interventions(&reopened);
         if scenario == "clean_0600" {
@@ -3614,14 +3659,14 @@ fn m5_chain_lease_cred_probe_sampler_digest_harvest_release() {
 
     // (5) agent 結束後有人改 worktree → 真的 Core harvest 比對 BeforeHarvest 摘要。
     fs::write(worktree.join("after-agent.txt"), "outside change\n").unwrap();
-    // root daemon 的下一個 tick（job 尚未 collected）寫 BeforeHarvest 摘要；容器 Core 只讀這兩列。
-    thala_daemon::uid_lease::tick(connection, &config).expect("before-harvest tick");
+    // root daemon 的下一個 tick 不得預寫 BeforeHarvest（rv5 #2：那是背景快取）；摘要只在 Core 請求時重算。
+    thala_daemon::uid_lease::tick(connection, &config).expect("idle tick");
     let digests = thala_store::facts::load_worktree_digests(connection, Some(&job)).unwrap();
     assert!(
         digests
             .iter()
-            .any(|d| d.checkpoint == JobCheckpointKind::BeforeHarvest),
-        "tick 須寫 BeforeHarvest 摘要：{digests:?}"
+            .all(|d| d.checkpoint != JobCheckpointKind::BeforeHarvest),
+        "沒有請求時不得有 BeforeHarvest 摘要：{digests:?}"
     );
     let stderr = fixture.collect_with_real_core_capturing_stderr();
     let reopened =

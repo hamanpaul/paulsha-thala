@@ -166,8 +166,8 @@ fn recover_one(
         && lease.processes_cleared_seq.is_some()
         && !job_collected(connection, job)?
     {
-        // 清除標記在先前的 tick 已寫（與 AgentExited 至少相隔一個 tick）：以 root 視角補 BeforeHarvest 摘要。
-        record_before_harvest_digest(connection, config, job);
+        // 清除標記在先前的 tick 已寫：對 Core 的每筆 harvest 前摘要請求以 root 視角重新計算並答覆（rv5 #2）。
+        answer_harvest_digest_requests(connection, config, job);
     }
     if tree_exit && !pids.is_empty() {
         record_lease_held(
@@ -271,21 +271,65 @@ fn record_agent_exited_digest_at_tree_exit(
     }
 }
 
-/// M5 WP8 第四次審查 #2b-1：`AgentExited` 之後的下一個以後 tick（job 尚未 collected），以 root 視角
-/// 寫 `BeforeHarvest` 摘要，讓非 root 的 harvest 只讀結果。冪等（已有列即保留）；失敗只記 stderr、不寫列
-/// （缺列由 harvest 判 `WorktreeChanged`，fail-closed；下個 tick 會重試）。
-fn record_before_harvest_digest(connection: &Connection, config: &DaemonConfig, job: &JobRef) {
-    if let Err(error) = try_record_digest(
-        connection,
-        config,
-        job,
-        thala_domain::intervention::JobCheckpointKind::BeforeHarvest,
-    ) {
-        eprintln!(
-            "[thala] tree-exit BeforeHarvest worktree digest failed for {}@{}: {error}",
-            job.job, job.attempt
-        );
+/// M5 WP8 rv5 #2：程序已清除、job 尚未 collected 時，對 Core 寫下的每筆 harvest 前摘要請求以 root 視角重新計算並答覆。
+/// 不再於 `AgentExited` 後的背景 tick 預先寫 `BeforeHarvest`（那是快取，會讓 harvest 接受摘要完成後才發生的改動）。
+/// 摘要失敗寫持久化的 `failed` 答覆；store 寫入失敗只記 stderr，請求仍待答，下個 tick 重試。
+pub fn answer_harvest_digest_requests(
+    connection: &Connection,
+    config: &DaemonConfig,
+    job: &JobRef,
+) {
+    let pending = match thala_store::facts::pending_harvest_digest_requests(connection) {
+        Ok(pending) => pending,
+        Err(error) => {
+            eprintln!("[thala] pending harvest digest requests unreadable: {error}");
+            return;
+        }
+    };
+    for (_, seq) in pending.into_iter().filter(|(pending, _)| pending == job) {
+        if let Err(error) = try_answer_harvest_digest_request(connection, config, job, seq) {
+            eprintln!(
+                "[thala] harvest digest answer failed for {}@{} request {seq}: {error}",
+                job.job, job.attempt
+            );
+        }
     }
+}
+
+fn try_answer_harvest_digest_request(
+    connection: &Connection,
+    config: &DaemonConfig,
+    job: &JobRef,
+    request_seq: u32,
+) -> io::Result<()> {
+    let path: Option<String> = connection
+        .query_row(
+            "SELECT path FROM worktrees WHERE job_id=?1 AND attempt=?2 AND deleted_seq IS NULL",
+            params![job.job.as_ref(), job.attempt],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(io::Error::other)?;
+    let unsafe_detail = path.as_deref().and_then(|path| {
+        crate::launch::unsafe_worktree_path_detail(&config.paths.worktree_root, path)
+    });
+    let worktree = match (&path, &unsafe_detail) {
+        (None, _) => Err("job 沒有登記中的 worktree"),
+        (Some(_), Some(detail)) => Err(detail.as_str()),
+        (Some(path), None) => Ok(Path::new(path.as_str())),
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    crate::worktree_digest::answer_harvest_request(
+        connection,
+        job,
+        request_seq,
+        worktree,
+        Path::new(&config.paths.state_dir),
+        now,
+    )
 }
 
 fn try_record_agent_exited_digest(
@@ -1277,10 +1321,11 @@ mod tests {
         test_set_live_pids(None);
     }
 
-    /// #2b-1：AgentExited 摘要與 BeforeHarvest 摘要相隔一個 tick；已 collected 或已有列則不寫。
+    /// rv5 #2：BeforeHarvest 不得是背景快取。沒有 Core 請求時 tick 不寫任何 BeforeHarvest 摘要；
+    /// 每筆請求都重新計算（摘要完成後的改檔會反映在下一筆答覆），請求只答一次（冪等）。
     #[cfg(unix)]
     #[test]
-    fn s11_6_before_harvest_digest_written_one_tick_after_agent_exited_and_idempotent() {
+    fn rv5_2_tick_recomputes_digest_per_request_and_never_prefetches() {
         use thala_domain::intervention::JobCheckpointKind as K;
         let directory = tempfile::tempdir().unwrap();
         let config = config_at(directory.path());
@@ -1307,17 +1352,74 @@ mod tests {
         };
         test_set_live_pids(Some(vec![]));
         tick(&connection, &config).unwrap();
+        tick(&connection, &config).unwrap();
+        tick(&connection, &config).unwrap();
         assert_eq!(
             kinds(&connection),
             vec![K::AgentExited],
-            "同一 tick 不寫 BeforeHarvest"
+            "沒有請求時不得預先寫 BeforeHarvest（背景快取）"
         );
+
+        let first = thala_store::write::request_harvest_digest(&connection, &job, 1).unwrap();
         tick(&connection, &config).unwrap();
-        let rows = kinds(&connection);
-        assert!(rows.contains(&K::AgentExited) && rows.contains(&K::BeforeHarvest));
-        assert_eq!(rows.len(), 2);
+        let answer = |seq| {
+            thala_store::facts::harvest_digest_answer(&connection, &job, seq)
+                .unwrap()
+                .expect("answered")
+                .expect("done")
+        };
+        let before = answer(first);
+        assert!(kinds(&connection).contains(&K::BeforeHarvest));
+
+        // 摘要完成後 root 改檔；Core 採用後重試 → 新請求 → 新答覆反映改動。
+        fs::write(worktree.join("f.txt"), b"v2-after-digest").unwrap();
         tick(&connection, &config).unwrap();
-        assert_eq!(kinds(&connection).len(), 2, "冪等");
+        assert_eq!(answer(first), before, "已答覆的請求冪等、不覆寫");
+        thala_store::write::consume_harvest_digest(&connection, &job, first, 2).unwrap();
+        let second = thala_store::write::request_harvest_digest(&connection, &job, 3).unwrap();
+        assert_ne!(first, second);
+        tick(&connection, &config).unwrap();
+        assert_ne!(answer(second).1, before.1, "每筆請求都重算");
+        assert_eq!(kinds(&connection).len(), 2, "BeforeHarvest 舊列只保留首次");
+        test_set_live_pids(None);
+    }
+
+    /// rv5 #2：摘要算不出來（worktree 列缺失、HEAD 損壞）→ 持久化 `failed` 答覆，不無限等待。
+    #[cfg(unix)]
+    #[test]
+    fn rv5_2_tick_persists_failed_answer_when_digest_cannot_be_computed() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = config_at(directory.path());
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let job = seed(&connection, 0);
+        record_exit(&connection);
+        test_set_live_pids(Some(vec![]));
+        tick(&connection, &config).unwrap();
+        let seq = thala_store::write::request_harvest_digest(&connection, &job, 1).unwrap();
+        tick(&connection, &config).unwrap();
+        let answer = thala_store::facts::harvest_digest_answer(&connection, &job, seq)
+            .unwrap()
+            .expect("失敗也須有答覆");
+        assert!(answer.is_err(), "沒有 worktree 列 → failed：{answer:?}");
+
+        let worktree = Path::new(&config.paths.worktree_root).join("claim-1/job-1/1");
+        fs::create_dir_all(&worktree).unwrap(); // 沒有 .git → HEAD 解析失敗
+        connection
+            .execute(
+                "INSERT INTO worktrees(worktree_id,job_id,attempt,claim_id,path,created_seq)
+                 VALUES('job-1@1','job-1',1,'claim-1',?1,5)",
+                [worktree.to_str().unwrap()],
+            )
+            .unwrap();
+        thala_store::write::consume_harvest_digest(&connection, &job, seq, 2).unwrap();
+        let next = thala_store::write::request_harvest_digest(&connection, &job, 3).unwrap();
+        tick(&connection, &config).unwrap();
+        assert!(
+            thala_store::facts::harvest_digest_answer(&connection, &job, next)
+                .unwrap()
+                .expect("答覆")
+                .is_err()
+        );
         test_set_live_pids(None);
     }
 

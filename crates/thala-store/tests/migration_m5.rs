@@ -333,7 +333,7 @@ fn new_table_names(sql: &str) -> BTreeSet<String> {
 #[test]
 fn s17c_9_migration_0006_additive_only_lint() {
     let tables = new_table_names(M6_SQL);
-    assert_eq!(tables.len(), 34);
+    assert_eq!(tables.len(), 35);
     additive_lint(M6_SQL, &tables).expect("0006 must be additive only");
 
     // 反例：每一種違規都要被抓到。
@@ -630,12 +630,12 @@ fn s17c_9_immutable_triggers_cover_all_append_only_tables() {
         TABLES.iter().copied().collect::<BTreeSet<_>>()
     );
     // 0006 的規模（規格 §4.13 r5）。
-    assert_eq!(new_table_names(M6_SQL).len(), 34);
+    assert_eq!(new_table_names(M6_SQL).len(), 35);
     assert_eq!(MUTATION_AUDIT_TRIGGERS.len(), 84);
     assert_eq!(MUTATION_ATTEST_TABLES.len(), 28);
     assert_eq!(
         IMMUTABLE_TRIGGERS.len() + INSERT_GUARD_TRIGGERS.len() + MUTATION_AUDIT_TRIGGERS.len(),
-        111 + 169
+        111 + 171
     );
     assert_eq!(INSERT_GUARD_TRIGGERS.len(), 18 + 19);
 }
@@ -694,8 +694,8 @@ fn m5_wit5_migration_0006_baseline_counts() {
     migrate(&mut conn).unwrap();
     assert_eq!(
         count(&conn, "SELECT count(*) FROM state_witness"),
-        76,
-        "既有表 44＋新 append-only 表 32"
+        77,
+        "既有表 44＋新 append-only 表 33"
     );
     assert_eq!(
         count(
@@ -1404,7 +1404,7 @@ fn m5_mut2_audit_triggers_do_not_break_existing_write_paths() {
             &conn,
             "SELECT count(*) FROM sqlite_master WHERE type = 'trigger'"
         ),
-        111 + 169
+        111 + 171
     );
     // 全新 DB 與新 volume 初始化後 mutation_audit 無未成對列。
     let fresh = open_in_memory().unwrap();

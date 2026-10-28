@@ -915,6 +915,118 @@ pub fn record_worktree_digest(
     })
 }
 
+/// rv5 #2：Core 在每次實際 harvest 前請求新的 harvest 前摘要。最新請求尚未被採用（`consumed`）時回傳該序號（冪等）；
+/// 已採用或尚無請求時寫入下一個序號。回傳請求序號。
+pub fn request_harvest_digest(
+    connection: &rusqlite::Connection,
+    job: &JobRef,
+    now: u64,
+) -> Result<u32, StoreError> {
+    immediate(connection, |tx| {
+        if let Some(latest) = m5_facts::latest_harvest_digest_request(tx, job)? {
+            if !m5_facts::harvest_digest_consumed(tx, job, latest)? {
+                return Ok(latest);
+            }
+        }
+        let next = m5_facts::latest_harvest_digest_request(tx, job)?.map_or(1, |n| n + 1);
+        insert_harvest_digest_event(tx, job, next, "requested", None, None, None, now)?;
+        Ok(next)
+    })
+}
+
+/// rv5 #2：root daemon 答覆一筆請求。`Ok((head, tree))` 寫 `done`，`Err(detail)` 寫 `failed`（持久化的計算失敗）。
+/// 請求不存在 → REFUSED；已答覆或已被採用 → `Ok(false)`（不覆寫）。
+pub fn answer_harvest_digest(
+    connection: &rusqlite::Connection,
+    job: &JobRef,
+    request_seq: u32,
+    outcome: Result<(&str, &str), &str>,
+    now: u64,
+) -> Result<bool, StoreError> {
+    immediate(connection, |tx| {
+        let latest = m5_facts::latest_harvest_digest_request(tx, job)?;
+        if request_seq == 0 || latest.map_or(true, |n| n < request_seq) {
+            return Err(refused("harvest 摘要請求不存在"));
+        }
+        if m5_facts::harvest_digest_answer(tx, job, request_seq)?.is_some() {
+            return Ok(false);
+        }
+        match outcome {
+            Ok((head, tree)) => insert_harvest_digest_event(
+                tx,
+                job,
+                request_seq,
+                "done",
+                Some(head),
+                Some(tree),
+                None,
+                now,
+            )?,
+            Err(detail) => insert_harvest_digest_event(
+                tx,
+                job,
+                request_seq,
+                "failed",
+                None,
+                None,
+                Some(detail),
+                now,
+            )?,
+        }
+        Ok(true)
+    })
+}
+
+/// rv5 #2：Core 採用某筆答覆後寫 `consumed`；之後的 harvest（含重試）必須請求新序號。
+/// 尚無答覆 → REFUSED；已採用 → `Ok(false)`。
+pub fn consume_harvest_digest(
+    connection: &rusqlite::Connection,
+    job: &JobRef,
+    request_seq: u32,
+    now: u64,
+) -> Result<bool, StoreError> {
+    immediate(connection, |tx| {
+        if m5_facts::harvest_digest_answer(tx, job, request_seq)?.is_none() {
+            return Err(refused("harvest 摘要尚無答覆，不可採用"));
+        }
+        if m5_facts::harvest_digest_consumed(tx, job, request_seq)? {
+            return Ok(false);
+        }
+        insert_harvest_digest_event(tx, job, request_seq, "consumed", None, None, None, now)?;
+        Ok(true)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_harvest_digest_event(
+    tx: &rusqlite::Transaction<'_>,
+    job: &JobRef,
+    request_seq: u32,
+    event: &str,
+    head: Option<&str>,
+    tree: Option<&str>,
+    detail: Option<&str>,
+    now: u64,
+) -> Result<(), StoreError> {
+    let seq = allocate_seq(tx)?;
+    let inserted = tx.execute(
+        "INSERT INTO harvest_digest_events(job_id, attempt, request_seq, event, head_commit, tree_digest, detail, recorded_unix, recorded_seq)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            job.job.as_ref(),
+            job.attempt,
+            request_seq,
+            event,
+            head,
+            tree,
+            detail,
+            unix(now, "recorded_unix")?,
+            seq,
+        ],
+    )?;
+    witness_bump(tx, "harvest_digest_events", inserted)
+}
+
 /// §6.4 第 6 點 `thala ops receipt`：op_id 已簽收且 head 相同 → 冪等回傳既有；head 不同 → REFUSED。
 pub fn record_ops_chain_receipt(
     connection: &rusqlite::Connection,

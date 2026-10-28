@@ -2785,3 +2785,88 @@ fn m5_wit_key_epoch_and_unpaired_u_unaffected_by_auto_rows() {
     write::retract_intervention(&store, &auto.id, "so-2", "false positive", 310).unwrap();
     assert_eq!(write::witness_epoch(&store, table).unwrap(), 1);
 }
+
+// ---------------------------------------------------------------- rv5 #2：harvest 前摘要請求／答覆
+
+#[test]
+fn rv5_2_harvest_digest_request_answer_consume_state_machine() {
+    let connection = open_in_memory().unwrap();
+    par_seed(&connection, &["hd-claim"]);
+    par_job(&connection, "hd-claim", "hd-job", 1, 2);
+    let job = thala_domain::job::JobRef {
+        job: thala_domain::ids::JobId::from("hd-job"),
+        attempt: 1,
+    };
+    use thala_store::facts::{
+        harvest_digest_answer, harvest_digest_consumed, latest_harvest_digest_request,
+        pending_harvest_digest_requests,
+    };
+    use thala_store::write::{
+        answer_harvest_digest, consume_harvest_digest, request_harvest_digest,
+    };
+
+    assert_eq!(
+        latest_harvest_digest_request(&connection, &job).unwrap(),
+        None
+    );
+    assert_eq!(request_harvest_digest(&connection, &job, 1).unwrap(), 1);
+    assert_eq!(
+        request_harvest_digest(&connection, &job, 2).unwrap(),
+        1,
+        "未採用前冪等"
+    );
+    assert_eq!(
+        pending_harvest_digest_requests(&connection).unwrap(),
+        vec![(job.clone(), 1)]
+    );
+    assert!(
+        consume_harvest_digest(&connection, &job, 1, 3).is_err(),
+        "尚無答覆不可採用"
+    );
+    assert!(
+        answer_harvest_digest(&connection, &job, 9, Err("x"), 3).is_err(),
+        "請求不存在"
+    );
+
+    assert!(answer_harvest_digest(
+        &connection,
+        &job,
+        1,
+        Ok((&"a".repeat(40), &"b".repeat(64))),
+        4
+    )
+    .unwrap());
+    assert!(
+        !answer_harvest_digest(&connection, &job, 1, Err("late"), 5).unwrap(),
+        "不覆寫既有答覆"
+    );
+    assert_eq!(
+        harvest_digest_answer(&connection, &job, 1).unwrap(),
+        Some(Ok(("a".repeat(40), "b".repeat(64))))
+    );
+    assert!(pending_harvest_digest_requests(&connection)
+        .unwrap()
+        .is_empty());
+    assert!(consume_harvest_digest(&connection, &job, 1, 6).unwrap());
+    assert!(!consume_harvest_digest(&connection, &job, 1, 7).unwrap());
+    assert!(harvest_digest_consumed(&connection, &job, 1).unwrap());
+
+    assert_eq!(
+        request_harvest_digest(&connection, &job, 8).unwrap(),
+        2,
+        "採用後須新序號"
+    );
+    assert!(answer_harvest_digest(&connection, &job, 2, Err("EACCES"), 9).unwrap());
+    assert_eq!(
+        harvest_digest_answer(&connection, &job, 2).unwrap(),
+        Some(Err("EACCES".to_owned())),
+        "計算失敗持久化"
+    );
+    // append-only：直接改寫／刪除被觸發器擋下。
+    assert!(connection
+        .execute("UPDATE harvest_digest_events SET detail = 'x'", [])
+        .is_err());
+    assert!(connection
+        .execute("DELETE FROM harvest_digest_events", [])
+        .is_err());
+}

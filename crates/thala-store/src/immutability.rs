@@ -135,6 +135,8 @@ pub const IMMUTABLE_TRIGGERS: &[&str] = &[
     "mutation_audit_retractions_no_delete",
     "worktree_digests_immutable",
     "worktree_digests_no_delete",
+    "harvest_digest_events_immutable",
+    "harvest_digest_events_no_delete",
     "ops_chain_receipts_immutable",
     "ops_chain_receipts_no_delete",
     "isolation_probes_immutable",

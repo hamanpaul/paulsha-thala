@@ -950,6 +950,96 @@ pub fn load_worktree_digests(
     .collect()
 }
 
+/// rv5 #2：該 job 最新的 harvest 前摘要請求序號。
+pub fn latest_harvest_digest_request(
+    connection: &Connection,
+    job: &JobRef,
+) -> Result<Option<u32>, StoreError> {
+    Ok(connection.query_row(
+        "SELECT MAX(request_seq) FROM harvest_digest_events
+         WHERE job_id = ?1 AND attempt = ?2 AND event = 'requested'",
+        params![job.job.as_ref(), job.attempt],
+        |row| row.get::<_, Option<u32>>(0),
+    )?)
+}
+
+/// rv5 #2：某請求序號的答覆。`Ok((head, tree))`＝完成；`Err(detail)`＝持久化的計算失敗；`None`＝尚待計算。
+#[allow(clippy::type_complexity)]
+pub fn harvest_digest_answer(
+    connection: &Connection,
+    job: &JobRef,
+    request_seq: u32,
+) -> Result<Option<Result<(String, String), String>>, StoreError> {
+    let row = connection
+        .query_row(
+            "SELECT event, head_commit, tree_digest, detail FROM harvest_digest_events
+             WHERE job_id = ?1 AND attempt = ?2 AND request_seq = ?3 AND event IN ('done','failed')",
+            params![job.job.as_ref(), job.attempt, request_seq],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            },
+        )
+        .optional()?;
+    Ok(row.map(|(event, head, tree, detail)| {
+        if event == "done" {
+            Ok((head.unwrap_or_default(), tree.unwrap_or_default()))
+        } else {
+            Err(detail.unwrap_or_default())
+        }
+    }))
+}
+
+/// rv5 #2：某請求序號的答覆是否已被 Core 採用。
+pub fn harvest_digest_consumed(
+    connection: &Connection,
+    job: &JobRef,
+    request_seq: u32,
+) -> Result<bool, StoreError> {
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM harvest_digest_events
+         WHERE job_id = ?1 AND attempt = ?2 AND request_seq = ?3 AND event = 'consumed')",
+        params![job.job.as_ref(), job.attempt, request_seq],
+        |row| row.get::<_, bool>(0),
+    )?)
+}
+
+/// rv5 #2：尚未答覆的 harvest 前摘要請求（供 root daemon 逐筆重算）。
+pub fn pending_harvest_digest_requests(
+    connection: &Connection,
+) -> Result<Vec<(JobRef, u32)>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT r.job_id, r.attempt, r.request_seq FROM harvest_digest_events r
+         WHERE r.event = 'requested' AND NOT EXISTS (
+           SELECT 1 FROM harvest_digest_events a
+           WHERE a.job_id = r.job_id AND a.attempt = r.attempt AND a.request_seq = r.request_seq
+             AND a.event IN ('done','failed'))
+         ORDER BY r.recorded_seq",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, u32>(1)?,
+            row.get::<_, u32>(2)?,
+        ))
+    })?;
+    rows.map(|row| {
+        let (job, attempt, seq) = row?;
+        Ok((
+            JobRef {
+                job: JobId::from(job),
+                attempt,
+            },
+            seq,
+        ))
+    })
+    .collect()
+}
+
 /// 全部 ops 簽收。
 pub fn load_ops_chain_receipts(
     connection: &Connection,

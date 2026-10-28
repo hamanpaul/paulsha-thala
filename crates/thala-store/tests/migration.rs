@@ -426,8 +426,8 @@ fn table_names_equal_schema_tables_constant() {
     assert_eq!(names_of(&conn, "table"), set_of(TABLES));
     assert_eq!(
         TABLES.len(),
-        88,
-        "M1～M3 的 34 張表、0005 的 20 張表加上 0006 的 34 張表"
+        89,
+        "M1～M3 的 34 張表、0005 的 20 張表加上 0006 的 35 張表"
     );
 }
 

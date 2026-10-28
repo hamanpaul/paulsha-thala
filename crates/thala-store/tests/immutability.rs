@@ -1416,6 +1416,18 @@ const M5_CASES: &[(&str, &str, bool, &str)] = &[
         "M5: worktree 摘要 append-only",
     ),
     (
+        "harvest_digest_events_immutable",
+        "harvest_digest_events",
+        true,
+        "M5: harvest 摘要事件不可改寫",
+    ),
+    (
+        "harvest_digest_events_no_delete",
+        "harvest_digest_events",
+        false,
+        "M5: harvest 摘要事件 append-only",
+    ),
+    (
         "ops_chain_receipts_immutable",
         "ops_chain_receipts",
         true,
@@ -1775,7 +1787,7 @@ fn cases_cover_every_update_or_delete_trigger_exactly_once() {
         .collect();
     let expected: BTreeSet<&str> = IMMUTABLE_TRIGGERS.iter().copied().collect();
     assert_eq!(covered, expected);
-    assert_eq!(M5_CASES.len(), 66);
+    assert_eq!(M5_CASES.len(), 68);
 }
 
 #[test]

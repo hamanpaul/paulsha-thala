@@ -9,6 +9,8 @@
 //! - `AgentExited`：程序樹確認結束後、任何讀取工作樹的 harvest 步驟之前；
 //! - `BeforeHarvest`：harvest 讀取工作樹的前一刻。
 //!
+//! 容器部署（Core 讀不到 job worktree）的 `BeforeHarvest` 改走 `harvest_digest_events` 請求／答覆（rv5 #2，[`answer_harvest_request`]）；
+//! 以下兩段只描述 Core 直接讀 worktree 的部署。
 //! `BeforeHarvest` 若已有列（harvest 交易失敗後重試），不覆寫既有列，改把目前摘要與既有列比對；
 //! 不同即視為重試期間的改動（fail-closed）。
 
@@ -122,6 +124,62 @@ pub fn before_harvest(
         }
     }
     Ok(verdicts)
+}
+
+/// rv5 #2：root daemon 對一筆 harvest 前摘要請求重新計算摘要並答覆（容器部署；Core 讀不到 job 的 worktree）。
+///
+/// 每筆請求都重算，不沿用任何背景快取。`worktree` 為 `None`（無 worktree 列、路徑不安全）或摘要失敗時，
+/// 寫持久化的 `failed` 答覆，harvest 端據此拒收成果並依 F-WSD1 處置，不會無限等待。
+/// 首次 `done` 答覆同時補寫 `worktree_digests` 的 `BeforeHarvest` 列（供 doctor 與 parallel 窗口推導，已有列則保留）。
+pub fn answer_harvest_request(
+    connection: &Connection,
+    job: &JobRef,
+    request_seq: u32,
+    worktree: Result<&Path, &str>,
+    scratch_root: &Path,
+    now: u64,
+) -> io::Result<()> {
+    let computed = match worktree {
+        Ok(path) => worktree_digest(path, scratch_root).map_err(|error| error.to_string()),
+        Err(detail) => Err(detail.to_owned()),
+    };
+    match &computed {
+        Ok((head, tree)) => {
+            thala_store::write::answer_harvest_digest(
+                connection,
+                job,
+                request_seq,
+                Ok((head, tree)),
+                now,
+            )
+            .map_err(store_io)?;
+            if load_row(connection, job, JobCheckpointKind::BeforeHarvest)?.is_none() {
+                write_row(
+                    connection,
+                    job,
+                    JobCheckpointKind::BeforeHarvest,
+                    head.clone(),
+                    tree.clone(),
+                    now,
+                )?;
+            }
+        }
+        Err(detail) => {
+            eprintln!(
+                "[thala] harvest digest request {request_seq} failed for {}@{}: {detail}",
+                job.job, job.attempt
+            );
+            thala_store::write::answer_harvest_digest(
+                connection,
+                job,
+                request_seq,
+                Err(detail),
+                now,
+            )
+            .map_err(store_io)?;
+        }
+    }
+    Ok(())
 }
 
 /// 自動寫一列 `BreakGlass(DirectWorkspace)`（§6.6 第 6 點）；`detection_key` 去重由 store 處理。

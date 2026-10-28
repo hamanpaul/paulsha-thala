@@ -6185,7 +6185,7 @@ fn m5_review_builder<'a>(
 }
 
 /// §10.2 第 3 點：每次選模的 tier 紀錄，寫進 `FallbackTrace.tier`。`Disabled` 不寫（M4 相容）。
-/// builder stage 的 `downgraded_from` 只記錄被 headroom 排除、此刻可用、tier 高於實際選中 builder，且授權順序在前的候選；同 tier 取授權順序第一個。
+/// builder stage 的 `downgraded_from` 只記錄被 headroom 排除、此刻可用且 tier 高於實際選中 builder 的候選；同 tier 取授權順序第一個。
 /// 選中者不存在或 tier 未知時沿用既有規則。不可用者（訂閱暫時不可用等，fallback 會記入 skipped）不是「為保留 reviewer 空間而跳過」，不得記為 `downgraded_from`。
 fn m5_tier_selection_trace(
     facts: &ClaimFacts,
@@ -6206,11 +6206,7 @@ fn m5_tier_selection_trace(
     if stage.persona == Persona::Builder {
         let selected_builder = selected
             .filter(|model| candidates.contains(model))
-            .and_then(|model| {
-                let selected_position = allowed.iter().position(|candidate| candidate == model)?;
-                let selected_tier = set.and_then(|set| crate::capability::tier_of(set, model))?;
-                Some((selected_position, selected_tier))
-            });
+            .and_then(|model| set.and_then(|set| crate::capability::tier_of(set, model)));
         let downgraded_from = allowed
             .iter()
             .enumerate()
@@ -6220,11 +6216,9 @@ fn m5_tier_selection_trace(
                     .any(|(out, reason)| out == *model && reason == TIER_NO_HEADROOM)
             })
             .filter(|(_, model)| m5_builder_currently_available(facts, model))
-            .filter_map(|(position, model)| {
+            .filter_map(|(_, model)| {
                 let tier = set.and_then(|set| crate::capability::tier_of(set, model))?;
-                if selected_builder.is_some_and(|(selected_position, selected_tier)| {
-                    position >= selected_position || tier <= selected_tier
-                }) {
+                if selected_builder.is_some_and(|selected_tier| tier <= selected_tier) {
                     return None;
                 }
                 Some((tier, model))

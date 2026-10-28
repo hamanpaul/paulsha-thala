@@ -12,6 +12,7 @@ use crate::config::DaemonConfig;
 
 /// WP5-12：mutation audit 壓縮（doctor compact-audit；整合測試需從 crate 外呼叫）。
 pub mod doctor_compact;
+mod exit_gate;
 mod intervene;
 /// WP5-7：ops 稽核入口（報表與 `intervene unclassified` 共用；整合測試需從 crate 外呼叫）。
 pub mod ops;

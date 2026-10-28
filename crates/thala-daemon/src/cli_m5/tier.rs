@@ -25,7 +25,7 @@ pub(crate) fn tier_trace_lines(trace: Option<&TierSelectionTrace>) -> Vec<String
     lines
 }
 
-/// 第一行：revision 為空寫「tier 表未載入」，否则附規則標籤。
+/// 第一行：revision 為空寫「tier 表未載入」，否則附規則標籤。
 fn header_line(revision: &str, rule: ReviewerTierRuleKind) -> String {
     if revision.is_empty() {
         return "tier 表未載入".to_owned();

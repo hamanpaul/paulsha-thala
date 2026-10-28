@@ -319,19 +319,19 @@ pub(crate) fn suspend(config: &DaemonConfig, reason: &str) -> Result<String, Cli
     let now = now_unix();
     let loaded =
         thala_store::facts::load_active_measurement_freeze(&connection).map_err(map_store)?;
-    let Some((freeze, _)) = loaded else {
+    if loaded.is_none() {
         return Err(refuse("REFUSED：沒有 active 凍結"));
-    };
-    let spans = thala_store::facts::load_suspension_spans(&connection, &freeze.freeze_digest)
-        .map_err(map_store)?;
-    if spans.iter().any(|(_, _, _, ended)| ended.is_none()) {
-        return Err(refuse("REFUSED：已有未結束的暫停"));
     }
     // 先關 intake 與派工：後續開 span 失敗時仍不收新工作、不派新 job（I-ENV、§9.6(4)）。
     ensure_gates_closed(&connection, reason).map_err(map_store)?;
-    let span =
-        thala_store::write::start_suspension(&connection, SuspensionCauseKind::Manual, reason, now)
-            .map_err(map_store)?;
+    // 「已有未結束的暫停」改由 store 同一交易內判定，避免兩個程序同時通過檢查（第五次審查 #4）。
+    let span = thala_store::write::start_suspension_if_none(
+        &connection,
+        SuspensionCauseKind::Manual,
+        reason,
+        now,
+    )
+    .map_err(map_store)?;
     Ok(format!("OK span={span} cause=manual intake=closed"))
 }
 
@@ -550,15 +550,20 @@ fn observe_frozen(
     } else {
         None
     };
-    let spans = thala_store::facts::load_suspension_spans(conn, &freeze.freeze_digest)?;
-    let has_open_span = spans.iter().any(|(_, _, _, ended)| ended.is_none());
     if let Some((cause, reason)) = decision {
         // 暫停中 intake 必須關閉且派工阻擋（I-ENV、§9.6(4)）；閘門設定為冪等，每個越線 tick 都確認。
         ensure_gates_closed(conn, reason)?;
-        if !has_open_span {
-            thala_store::write::start_suspension(conn, cause, reason, now_unix)?;
+        // 已有未結束 span（含並行程序剛開）時 store 回 REFUSED，視為已暫停，不重開。
+        match thala_store::write::start_suspension_if_none(conn, cause, reason, now_unix) {
+            Ok(_) => {}
+            Err(StoreError::InvalidData(message)) if message.contains("已有未結束的暫停") =>
+                {}
+            Err(error) => return Err(error),
         }
-    } else if has_open_span {
+    } else if thala_store::facts::load_suspension_spans(conn, &freeze.freeze_digest)?
+        .iter()
+        .any(|(_, _, _, ended)| ended.is_none())
+    {
         // 尚有未結束的暫停時段（如手動暫停或外部耗盡尚未 resume），持續維持 intake 關閉與派工阻擋。
         ensure_gates_closed(conn, "試跑暫停中")?;
     }

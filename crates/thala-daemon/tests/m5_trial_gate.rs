@@ -6422,3 +6422,54 @@ fn m5_pre3_claude_weekly_unspecified_model_rejects_missing_route_model_rate() {
     let view = preflight_view(&site, &preflight_host(&site));
     assert_eq!(preflight_check(&view, "quota_snapshot").0, "fail", "{view}");
 }
+
+/// 第五次審查 #4：兩個 suspend 同時進來，只有一筆未結束 span；resume 能成功結束它。
+#[test]
+fn m5_env_concurrent_suspend_opens_single_span_and_resume_succeeds() {
+    let site = Site::new(true);
+    let freeze = FreezeBundle::valid(&site).freeze;
+    install_freeze_direct(&site, &freeze);
+    let conn = site_connection(&site);
+
+    let outputs = std::thread::scope(|scope| {
+        let handles: Vec<_> = ["並行甲", "並行乙"]
+            .into_iter()
+            .map(|reason| {
+                let site = &site;
+                scope
+                    .spawn(move || run_envelope(site, &["envelope", "suspend", "--reason", reason]))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("suspend thread"))
+            .collect::<Vec<_>>()
+    });
+    let ok = outputs
+        .iter()
+        .filter(|output| output.status.code() == Some(0))
+        .count();
+    assert_eq!(ok, 1, "只應有一個 suspend 成功：{outputs:?}");
+    for output in outputs.iter().filter(|o| o.status.code() != Some(0)) {
+        assert!(
+            envelope_stderr(output).contains("REFUSED"),
+            "失敗者應為 REFUSED：{}",
+            envelope_stderr(output)
+        );
+    }
+    let open = suspension_rows(&conn)
+        .iter()
+        .filter(|row| row.3.is_none())
+        .count();
+    assert_eq!(open, 1);
+    assert!(intake_closed(&conn));
+
+    let resumed = run_envelope(&site, &["envelope", "resume", "--note", "並行後恢復"]);
+    assert_eq!(
+        resumed.status.code(),
+        Some(0),
+        "resume: {}",
+        envelope_stderr(&resumed)
+    );
+    assert!(suspension_rows(&conn).iter().all(|row| row.3.is_some()));
+}

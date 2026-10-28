@@ -59,11 +59,13 @@ pub fn record_configured_tier_set(
     let Some(set) = &config.capability_tiers else {
         return Ok(None);
     };
-    // 新 revision 的 entries 与既有某列（revision 不同）digest 相同：先 load 判定、不呼叫 store。
-    if let Some(previous) = load_sets(conn)?
-        .iter()
-        .find(|s| s.revision != set.revision && Digest::of(&s.entries) == Digest::of(&set.entries))
-    {
+    let sets = load_sets(conn)?;
+    if let Some(previous) = same_revision_set(&sets, &set.revision) {
+        if Digest::of(&previous.entries) != Digest::of(&set.entries) {
+            return Ok(Some(rejected(&set.revision)));
+        }
+    } else if let Some(previous) = same_entries_other_revision(&sets, set) {
+        // 只有 revision 不存在時才以不同 revision 的相同 entries 去重。
         return Ok(Some(same_body_other_revision(
             &set.revision,
             &previous.revision,
@@ -82,15 +84,31 @@ fn load_sets(conn: &Connection) -> io::Result<Vec<CapabilityTierSetRecord>> {
     thala_store::facts::load_capability_tier_sets(conn).map_err(store_error)
 }
 
+fn same_revision_set<'a>(
+    sets: &'a [CapabilityTierSetRecord],
+    revision: &str,
+) -> Option<&'a CapabilityTierSetRecord> {
+    sets.iter().find(|set| set.revision == revision)
+}
+
+fn same_entries_other_revision<'a>(
+    sets: &'a [CapabilityTierSetRecord],
+    configured: &CapabilityTierSetRecord,
+) -> Option<&'a CapabilityTierSetRecord> {
+    let digest = Digest::of(&configured.entries);
+    sets.iter()
+        .find(|set| set.revision != configured.revision && Digest::of(&set.entries) == digest)
+}
+
 /// 目前生效的 tier 表：
 /// 1. 設定表已載入且內容相同 → 設定表；
-/// 2. store 中已有列與設定 entries digest 相同（revision 不同）→ 回該 store 列（body_digest 唯一，不重複寫）；
-/// 3. 設定同 revision 的表先前已被接受（設定 revision 相同但內容被拒）→ 沿用 store 中同 revision 那列；
-/// 4. 沒有同 revision 列 → 上一次實際生效的列（store 最後載入的一列）；store 無列 → `None`。
+/// 2. 設定同 revision 的表先前已被接受（設定 revision 相同但內容被拒）→ 沿用 store 中同 revision 那列；
+/// 3. 沒有同 revision 列、但 store 中已有不同 revision 的相同 entries → 沿用該 store 列；
+/// 4. 以上皆無 → 上一次實際生效的列（store 最後載入的一列）；store 無列 → `None`。
 ///
-/// 第 2 點見 WP12 第二次審查 finding #7：新 revision 的 entries 与既有某列相同（revision 不同）時，
+/// 第 3 點見 WP12 第二次審查 finding #7：新 revision 的 entries 与既有某列相同（revision 不同）時，
 /// 生效表沿用 store 中那列，與不寫入的處理一致。
-/// 第 3、4 點見 I-TR3 與編排者裁決（第 18 輪 finding #4）：設定改回先前已接受但內容不同的 revision
+/// 第 2、4 點見 I-TR3 與編排者裁決（第 18 輪 finding #4）：設定改回先前已接受但內容不同的 revision
 /// 被拒時，生效表沿用 store 中同 revision 先前接受的那列，而不是 store 最後載入的一列。
 pub fn active_tier_set(
     conn: &Connection,
@@ -99,21 +117,15 @@ pub fn active_tier_set(
     let sets = load_sets(conn)?;
     if let Some(configured) = &config.capability_tiers {
         let digest = Digest::of(&configured.entries);
-        if sets
-            .iter()
-            .any(|set| set.revision == configured.revision && Digest::of(&set.entries) == digest)
-        {
-            return Ok(Some(configured.clone()));
+        if let Some(previous) = same_revision_set(&sets, &configured.revision) {
+            return Ok(Some(if Digest::of(&previous.entries) == digest {
+                configured.clone()
+            } else {
+                previous.clone()
+            }));
         }
         // 設定 revision 与某已載入列不同，但 entries digest 相同：沿用 store 那列（body_digest 唯一）。
-        if let Some(previous) = sets
-            .iter()
-            .find(|set| set.revision != configured.revision && Digest::of(&set.entries) == digest)
-        {
-            return Ok(Some(previous.clone()));
-        }
-        // 設定 revision 與已載入版本不同（被拒）：store 中同 revision 的列就是先前接受的那列。
-        if let Some(previous) = sets.iter().find(|set| set.revision == configured.revision) {
+        if let Some(previous) = same_entries_other_revision(&sets, configured) {
             return Ok(Some(previous.clone()));
         }
     }
@@ -133,19 +145,19 @@ pub fn tier_set_doctor_entry(
     };
     let digest = Digest::of(&configured.entries);
     let sets = load_sets(conn)?;
-    if let Some(previous) = sets
-        .iter()
-        .find(|set| set.revision != configured.revision && Digest::of(&set.entries) == digest)
-    {
+    if let Some(previous) = same_revision_set(&sets, &configured.revision) {
+        if Digest::of(&previous.entries) != digest {
+            return Ok(Some(rejected(&configured.revision)));
+        }
+        return Ok(None);
+    }
+    if let Some(previous) = same_entries_other_revision(&sets, configured) {
         return Ok(Some(same_body_other_revision(
             &configured.revision,
             &previous.revision,
         )));
     }
-    Ok(sets
-        .iter()
-        .any(|set| set.revision == configured.revision && Digest::of(&set.entries) != digest)
-        .then(|| rejected(&configured.revision)))
+    Ok(None)
 }
 
 /// 是否存在任一未結案 claim（`closure_kind IS NULL`）。

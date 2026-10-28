@@ -449,6 +449,54 @@ fn m5_tier_set_rejected_same_revision_reuses_previously_accepted_not_latest() {
     assert_ne!(active, r2);
 }
 
+/// 同 revision 衝突優先於跨 revision 的 entries digest 去重（WP12 第三次增量審查 #1）。
+#[test]
+fn m5_tier_set_same_revision_conflict_precedes_other_revision_digest_dedup() {
+    use thala_domain::projection::DoctorKind;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = thala_store::connection::open_path(&dir.path().join("state.db")).unwrap();
+    let mut config = config_in(dir.path());
+
+    let r1_a = table("r1", CapabilityTierKind::Tier1);
+    let r1_b = table("r1", CapabilityTierKind::Tier2);
+    let mut r2_b = r1_b.clone();
+    r2_b.revision = "r2".into();
+
+    config.capability_tiers = Some(r1_a.clone());
+    assert_eq!(
+        record_configured_tier_set(&store, &config, 10).unwrap(),
+        None
+    );
+    config.capability_tiers = Some(r2_b.clone());
+    assert_eq!(
+        record_configured_tier_set(&store, &config, 20).unwrap(),
+        None
+    );
+    assert_eq!(count(&store), 2);
+
+    config.capability_tiers = Some(r1_b);
+    let record_rejection = record_configured_tier_set(&store, &config, 30).unwrap();
+    assert_eq!(
+        count(&store),
+        2,
+        "rejected r1 must not add or replace a row"
+    );
+    let active = active_tier_set(&store, &config).unwrap();
+    let doctor = tier_set_doctor_entry(&store, &config).unwrap();
+
+    let record_rejection = record_rejection.expect("same revision conflict must be rejected");
+    assert_eq!(record_rejection.kind, DoctorKind::TierSetRejected);
+    assert!(
+        !record_rejection.detail.contains("r2"),
+        "{record_rejection:?}"
+    );
+    assert_eq!(active, Some(r1_a));
+    let doctor = doctor.expect("same revision conflict must be reported by doctor");
+    assert_eq!(doctor.kind, DoctorKind::TierSetRejected);
+    assert!(!doctor.detail.contains("r2"), "{doctor:?}");
+}
+
 /// finding #7：新 revision 的 entries 与既有某列相同（revision 不同）時，`body_digest` UNIQUE
 /// 会撞約束；daemon 端直接既有列、不寫入、回 `TierSetRejected`（不讓 Core 進重啟循環）。
 #[test]

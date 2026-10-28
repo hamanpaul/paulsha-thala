@@ -297,6 +297,7 @@ pub fn load_host_events(dir: &Path) -> io::Result<Vec<EgressHostEventRecord>> {
 ///
 /// 歸屬規則（§9.3(2)，寧誤報）：以協定、本地與遠端 IP:port、事件前後一個取樣週期內的樣本
 /// 唯一歸因到 job；缺少 local_addr、歧義或無匹配樣本（例如短連線）者保留給所有 active job。
+/// daemon 的 launch DNS 以全部 `egress_resolutions` 的主機名與解析時間（±5 秒）排除，不歸到任何 job。
 /// 無 host 事件時判 `NoHostEvidence`、無此 job 樣本時判 `NoSamples`，兩者都不得當 `Clean`。
 /// 資料庫讀取失敗回傳 `Err`，不轉成判定結果。
 #[allow(clippy::too_many_arguments)]
@@ -311,9 +312,11 @@ pub fn job_egress_verdict(
     provider_hosts: &BTreeSet<String>,
 ) -> Result<EgressVerdict, StoreError> {
     let samples = thala_store::facts::load_egress_samples(connection)?;
+    let resolutions = thala_store::facts::load_egress_resolutions(connection, None)?;
     let joined = join_connection_names(host_events);
     let attributable: Vec<EgressHostEventRecord> = joined
         .iter()
+        .filter(|event| !daemon_dns_event(event, &resolutions))
         .filter(|event| host_event_belongs_to(job, window, event, &samples))
         .cloned()
         .collect();
@@ -342,16 +345,46 @@ pub fn container_egress_verdict(
     job_windows: &[(JobRef, u64, u64)],
 ) -> Result<Vec<EgressVerdict>, StoreError> {
     let samples = thala_store::facts::load_egress_samples(connection)?;
-    Ok(domain_container_egress_verdict(
+    let resolutions = thala_store::facts::load_egress_resolutions(connection, None)?;
+    let joined = join_connection_names(host_events);
+    let has_daemon_dns = joined.iter().any(|event| {
+        (window.0..=window.1).contains(&event.observed_unix_ms)
+            && daemon_dns_event(event, &resolutions)
+    });
+    let events: Vec<_> = joined
+        .into_iter()
+        .filter(|event| !daemon_dns_event(event, &resolutions))
+        .collect();
+    let mut verdicts = domain_container_egress_verdict(
         window,
-        &join_connection_names(host_events),
+        &events,
         &samples,
         proxy_events,
         provider_hosts,
         daemon_hosts,
         judgment_uid,
         job_windows,
-    ))
+    );
+    // 只有 daemon DNS 時仍有容器證據；job 端則仍須有自己的 host 證據。
+    if has_daemon_dns {
+        verdicts.retain(|verdict| *verdict != EgressVerdict::NoHostEvidence);
+    }
+    Ok(verdicts)
+}
+
+/// 審查 #15：root daemon 為任何 harness 解析白名單所發的 DNS，不屬並行 job。
+/// 只比對 DNS 名與 ±5 秒時窗，不因此豁免同主機的 TLS 外連（SNI 仍優先判定）。
+fn daemon_dns_event(event: &EgressHostEventRecord, resolutions: &[EgressResolutionRecord]) -> bool {
+    event.sni.is_none()
+        && event.dns_qname.as_ref().is_some_and(|qname| {
+            resolutions.iter().any(|resolution| {
+                resolution.hosts.contains(qname)
+                    && resolution
+                        .recorded_unix
+                        .checked_mul(1000)
+                        .is_some_and(|at| event.observed_unix_ms.abs_diff(at) <= 5_000)
+            })
+        })
 }
 
 /// §9.3 第 6、7 點：以 `/proc/net` 列直接對 judgment UID 與代理 UID 進行外連歸因與違規判定。

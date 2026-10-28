@@ -355,3 +355,115 @@ fn m5_egr1_cli_verdicts_live_in_store_idempotent_and_suspect_sticky() {
     assert!(latest.egress_suspect);
     assert_eq!(latest.verdict, thala_domain::trial::EgressVerdict::Clean);
 }
+
+// F-EGR4/F-EGR10，審查 #15：另一 harness 的 launch DNS 屬 daemon；
+// 移除 qname＋解析時間的排除規則，第一個 job 就會被誤判 Violation。
+fn parallel_dns_fixture(recorded_unix: u64) -> Fixture {
+    let f = Fixture::new();
+    let connection =
+        thala_store::connection::open_path(Path::new(&f.config().paths.state_db)).unwrap();
+    connection
+        .execute_batch(
+            "INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness,
+             agent_model, shell, stage_contract_digest, input_manifest_digest,
+             input_manifest_json, skill_list_digest, reservation_id, generation, state,
+             is_current, terminal_collected, created_seq, launched_unix)
+             VALUES ('peer', 1, 'claim', 'stage', 'builder', 'pi', 'model', 'bash',
+             'stage', 'input', '{}', 'skills', 'peer-res', 0, 'terminal', 1, 1, 4, 1);
+         INSERT INTO job_result_clock VALUES ('peer', 1, 9);
+         INSERT INTO egress_samples(job_id, attempt, proto, socket_state,
+             observed_unix_ms, remote_addr, uid)
+             VALUES ('peer', 1, 'tcp', 'ESTABLISHED', 3000, '203.0.113.9:443', 24101);",
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO egress_resolutions(job_id, attempt, harness, hosts_json, ips_json,
+             unresolved_json, recorded_unix, recorded_seq)
+             VALUES ('peer', 1, 'pi', '[\"allowed.example\",\"peer-harness.example\"]',
+             '[\"203.0.113.9\"]', '[]', ?1, 1001)",
+            [recorded_unix],
+        )
+        .unwrap();
+    f
+}
+
+fn dns_event(at: u64, qname: &str) -> Value {
+    json!({
+        "observed_unix_ms": at, "container_addr": "172.18.0.2:41000",
+        "remote_addr": "192.0.2.53:53", "proto": "udp", "sni": null,
+        "dns_qname": qname, "session": "session-1"
+    })
+}
+
+#[test]
+fn m5_egr10_cli_daemon_dns_for_parallel_harness_is_not_job_violation() {
+    // 雙向 5 秒邊界皆包含；job 時窗以外的 daemon DNS 也不算容器違規。
+    for (recorded_unix, at) in [(6, 1000), (4, 9000), (5, 10000)] {
+        let f = parallel_dns_fixture(recorded_unix);
+        let mut input = f.request(Some("allowed.example"));
+        let event = dns_event(at, "peer-harness.example");
+        let mut unnamed = event.clone();
+        unnamed["dns_qname"] = Value::Null; // conntrack 與名稱證據分開紀錄。
+        input["events"]
+            .as_array_mut()
+            .unwrap()
+            .extend([unnamed, event]);
+        let output = f.run(input.to_string().as_bytes());
+        assert!(output.status.success(), "{recorded_unix}/{at}: {output:?}");
+        let report = f.verdict();
+        assert_eq!(report["jobs"].as_array().unwrap().len(), 2);
+        for job in report["jobs"].as_array().unwrap() {
+            assert_eq!(job["verdict"], "clean");
+            assert_eq!(job["egress_suspect"], false);
+        }
+        assert_eq!(report["container"], json!(["clean"]));
+    }
+}
+
+#[test]
+fn m5_egr4_cli_job_dns_outside_resolution_match_still_violates() {
+    for (at, host, dns) in [
+        (6001, "peer-harness.example", true),  // 與紀錄差 5001ms。
+        (4000, "evil.example", true),          // 無對應解析的白名單外查詢。
+        (4000, "peer-harness.example", false), // 只豁免 DNS，不豁免 TLS 外連。
+    ] {
+        let f = parallel_dns_fixture(1);
+        let mut input = f.request(Some("allowed.example"));
+        let mut event = dns_event(at, host);
+        if !dns {
+            event["dns_qname"] = Value::Null;
+            event["sni"] = json!(host);
+            event["proto"] = json!("tcp");
+            event["remote_addr"] = json!("203.0.113.10:443");
+        }
+        input["events"].as_array_mut().unwrap().push(event);
+        let output = f.run(input.to_string().as_bytes());
+        assert_eq!(output.status.code(), Some(3), "{at}/{host}: {output:?}");
+        let report = f.verdict();
+        let job = report["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|j| j["job"]["job"] == "job")
+            .unwrap();
+        assert_eq!(job["verdict"]["violation"]["hosts"], json!([host]));
+        assert_eq!(job["egress_suspect"], true);
+    }
+}
+
+#[test]
+fn m5_egr10_cli_only_daemon_dns_does_not_supply_job_evidence() {
+    let f = parallel_dns_fixture(4);
+    let input = json!({"session": "session-1", "events": [
+        dns_event(4000, "peer-harness.example")
+    ]});
+    let output = f.run(input.to_string().as_bytes());
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let report = f.verdict();
+    for job in report["jobs"].as_array().unwrap() {
+        assert_eq!(job["verdict"], "no_host_evidence");
+        assert_eq!(job["egress_suspect"], false);
+    }
+    assert_eq!(report["container"], json!(["clean"]));
+}

@@ -571,23 +571,32 @@ pub fn break_glass_events(
     events
 }
 
-/// 命令映射表中對應此動作的一列：旗標名集合完全相同者優先，其次「不看旗標」（空集合）者。
+/// 命令映射表中對應此動作的唯一最具體列；同等具體但候選種類不同時回傳 None。
 fn command_class<'a>(
     action: &OperatorActionRecord,
     command_map: &'a [CommandClassRecord],
 ) -> Option<&'a CommandClassRecord> {
-    let flags: BTreeSet<_> = action.flag_names.iter().collect();
-    let same_command = || {
-        command_map
-            .iter()
-            .filter(|entry| entry.command == action.command)
-    };
-    same_command()
-        .find(|entry| {
-            !entry.flag_names.is_empty()
-                && entry.flag_names.iter().collect::<BTreeSet<_>>() == flags
+    let action_flags: BTreeSet<_> = action.flag_names.iter().map(String::as_str).collect();
+    let matches: Vec<_> = command_map
+        .iter()
+        .filter(|entry| entry.command == action.command)
+        .filter_map(|entry| {
+            let flags: BTreeSet<_> = entry.flag_names.iter().map(String::as_str).collect();
+            flags
+                .is_subset(&action_flags)
+                .then_some((flags.len(), entry))
         })
-        .or_else(|| same_command().find(|entry| entry.flag_names.is_empty()))
+        .collect();
+    let most_specific = matches.iter().map(|(count, _)| *count).max()?;
+    let mut candidates = matches
+        .into_iter()
+        .filter(|(count, _)| *count == most_specific)
+        .map(|(_, entry)| entry);
+    let selected = candidates.next()?;
+    if candidates.any(|candidate| candidate.kinds != selected.kinds) {
+        return None;
+    }
+    Some(selected)
 }
 
 fn all_intervention_kinds() -> BTreeSet<InterventionKind> {
@@ -1437,6 +1446,73 @@ mod tests {
         assert_eq!(
             candidate_intervention_kinds(&op("9", "sync-creds", &[], true, "", "h"), &map),
             BTreeSet::from([InterventionKind::DataSupplement])
+        );
+    }
+
+    #[test]
+    fn command_class_uses_flag_subsets_and_prefers_the_most_specific_match() {
+        let map = vec![
+            CommandClassRecord {
+                command: "exec report".into(),
+                flag_names: Vec::new(),
+                kinds: BTreeSet::from([InterventionKind::DataSupplement]),
+            },
+            CommandClassRecord {
+                command: "exec report".into(),
+                flag_names: vec!["--finalize".into()],
+                kinds: BTreeSet::new(),
+            },
+        ];
+
+        let finalize_with_output = op("10", "exec report", &["--finalize", "--out"], true, "", "h");
+        assert_eq!(
+            command_class(&finalize_with_output, &map),
+            Some(&map[1]),
+            "{{--finalize, --out}} must match the --finalize mapping"
+        );
+        assert_eq!(
+            candidate_intervention_kinds(&finalize_with_output, &map),
+            BTreeSet::new()
+        );
+
+        let output_only = op("11", "exec report", &["--out"], true, "", "h");
+        assert_eq!(command_class(&output_only, &map), Some(&map[0]));
+        assert_eq!(
+            candidate_intervention_kinds(&output_only, &map),
+            BTreeSet::from([InterventionKind::DataSupplement])
+        );
+    }
+
+    #[test]
+    fn command_class_tied_specificity_with_different_candidates_is_ambiguous() {
+        let map = vec![
+            CommandClassRecord {
+                command: "exec report".into(),
+                flag_names: Vec::new(),
+                kinds: BTreeSet::from([InterventionKind::DataSupplement]),
+            },
+            CommandClassRecord {
+                command: "exec report".into(),
+                flag_names: vec!["--finalize".into()],
+                kinds: BTreeSet::new(),
+            },
+            CommandClassRecord {
+                command: "exec report".into(),
+                flag_names: vec!["--out".into()],
+                kinds: BTreeSet::from([InterventionKind::Submission]),
+            },
+        ];
+        let action = op("12", "exec report", &["--finalize", "--out"], true, "", "h");
+
+        assert_eq!(command_class(&action, &map), None);
+        assert_eq!(
+            classify_operator_action(&action, &map, None),
+            OperatorActionClassKind::Unclassified
+        );
+        assert_eq!(
+            candidate_intervention_kinds(&action, &map),
+            all_intervention_kinds(),
+            "ambiguous mappings must use the default include-all candidate set"
         );
     }
 

@@ -1174,7 +1174,7 @@ fn doctor_ops_actions(environment: &BTreeMap<String, String>) -> Option<Vec<Oper
     Some(load_ops_actions(Path::new(path)).unwrap_or_default())
 }
 
-fn add_live_doctor_counts(
+pub(crate) fn add_live_doctor_counts(
     config: &DaemonConfig,
     environment: &BTreeMap<String, String>,
     doctor: &mut DoctorView,

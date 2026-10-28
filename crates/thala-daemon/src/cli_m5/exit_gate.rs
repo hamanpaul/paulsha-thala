@@ -1,4 +1,4 @@
-//! 純函式 ref 分類與 §11.4 C-10 對照。
+//! §11.4 的唯讀 cleanup 檢查、純函式 ref 分類與 C-10 對照。
 //!
 //! | §11.4 暫存 ref 類別 | 產生點與處理 |
 //! | --- | --- |
@@ -7,15 +7,132 @@
 //! | conflict preview 暫存 ref | `thala-git/src/operation.rs:280-282` 使用 `merge-tree`，不建立 ref。 |
 //! | `refs/thala/audit/*` | 本函式分類為暫存 ref 殘留；`disk.rs:349-352` 的未知前綴規則一致。 |
 //!
-//! 此分類器只接收 `refs/thala/*`，不做 Git 或 store I/O。
+//! 分類器只接收 `refs/thala/*`；`exit_gate_view` 負責 Git 與 store 唯讀查詢。
 #![cfg_attr(
     not(test),
-    expect(dead_code, reason = "WP17-1 lands this classifier before CLI wiring")
+    expect(
+        dead_code,
+        reason = "WP17-2 lands the exit gate view before CLI wiring"
+    )
 )]
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use rusqlite::OptionalExtension;
+use thala_domain::measurement::{cleanup_gate_verdict, CleanupGateView, ExitGateVerdict};
+use thala_domain::projection::DoctorView;
+
+use crate::cli::CliError;
+use crate::config::DaemonConfig;
 
 const CANDIDATE_REF_PREFIX: &str = "refs/thala/candidates/";
 const SHIP_REF_PREFIX: &str = "refs/thala/ship/";
 const AUDIT_REF_PREFIX: &str = "refs/thala/audit/";
+
+/// CLI 與 GC 讀回共用的唯讀出關檢查；不清除 worktree、branch 或 ref。
+pub(crate) fn exit_gate_view(
+    config: &DaemonConfig,
+) -> Result<(CleanupGateView, ExitGateVerdict), CliError> {
+    let connection = thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
+        .map_err(|_| CliError::Store)?;
+    let mut doctor = DoctorView {
+        orphan_worktrees: 0,
+        residual_local_branches: 0,
+        temporary_refs: 0,
+        candidate_refs: 0,
+        entries: Vec::new(),
+        volumes: Vec::new(),
+        worktree_bytes: None,
+        thala_refs: Vec::new(),
+    };
+    crate::cli::add_live_doctor_counts(config, &BTreeMap::new(), &mut doctor)?;
+    let runtime = crate::release::runtime_facts(&connection, config).map_err(|_| CliError::Io)?;
+    let mut view = CleanupGateView {
+        orphan_worktrees: doctor.orphan_worktrees,
+        residual_local_branches: doctor.residual_local_branches,
+        residual_temporary_refs: 0,
+        candidate_refs_retained: 0,
+        candidate_refs_unaccounted: 0,
+        active_jobs: runtime.active_jobs,
+    };
+    let git = thala_git::cli::GitCli::open(&config.repo_dir).map_err(|error| CliError::IoAt {
+        stage: "打開 Git 倉庫",
+        detail: error.to_string(),
+    })?;
+    for (reference, _) in git
+        .for_each_ref("refs/thala/")
+        .map_err(|error| CliError::IoAt {
+            stage: "列出 thala ref",
+            detail: error.to_string(),
+        })?
+    {
+        let registration: Option<(String, bool)> = connection
+            .query_row(
+                "SELECT claim_id, recycled_by IS NOT NULL FROM candidate_refs WHERE ref_name = ?1",
+                [&reference],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|_| CliError::Store)?;
+        let claim = registration
+            .as_ref()
+            .map(|(claim, _)| claim.as_str())
+            .or_else(|| {
+                reference
+                    .strip_prefix(CANDIDATE_REF_PREFIX)
+                    .or_else(|| reference.strip_prefix(SHIP_REF_PREFIX))?
+                    .rsplit_once('/')
+                    .filter(|(claim, candidate)| !claim.is_empty() && !candidate.is_empty())
+                    .map(|(claim, _)| claim)
+            });
+        let claim_open = match claim {
+            Some(claim) => connection
+                .query_row(
+                    "SELECT closure_kind IS NULL FROM claims WHERE claim_id = ?1",
+                    [claim],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|_| CliError::Store)?,
+            None => None,
+        };
+        match classify_temporary_ref(ExitRefInput {
+            reference: &reference,
+            claim_open,
+            candidate_ref: registration.map(|(_, recycled)| CandidateRefRegistration { recycled }),
+        }) {
+            ExitRefClass::TemporaryResidual => {
+                view.residual_temporary_refs = view.residual_temporary_refs.saturating_add(1);
+            }
+            ExitRefClass::CandidateRetained => {
+                view.candidate_refs_retained = view.candidate_refs_retained.saturating_add(1);
+            }
+            ExitRefClass::CandidateUnaccounted => {
+                view.candidate_refs_unaccounted = view.candidate_refs_unaccounted.saturating_add(1);
+            }
+            ExitRefClass::OpenClaim => {}
+        }
+    }
+    let git_effects_open = crate::gates::git_effects_open(&connection).map_err(|_| CliError::Io)?;
+    let verdict = final_exit_gate_verdict(&view, git_effects_open, runtime.pending_git_operations);
+    Ok((view, verdict))
+}
+
+fn final_exit_gate_verdict(
+    view: &CleanupGateView,
+    git_effects_open: bool,
+    pending_git_operations: u32,
+) -> ExitGateVerdict {
+    match cleanup_gate_verdict(view) {
+        ExitGateVerdict::Pass if !git_effects_open || pending_git_operations > 0 => {
+            ExitGateVerdict::Fail {
+                reasons: vec!["git_effects_gate_closed".into()],
+            }
+        }
+        verdict => verdict,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ExitRefClass {
@@ -67,6 +184,139 @@ pub(super) fn classify_temporary_ref(input: ExitRefInput<'_>) -> ExitRefClass {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn m5_exit_gate_view_reads_live_counts_without_cleanup() {
+        use crate::config::{runtime_paths_from, DaemonConfig};
+        use serde_json::json;
+
+        let temporary = tempfile::tempdir().unwrap();
+        let repo = thala_git::fixture::RepoFixture::init(false);
+        let mut paths =
+            serde_json::to_value(runtime_paths_from(temporary.path(), temporary.path())).unwrap();
+        for (name, value) in paths.as_object_mut().unwrap() {
+            *value = json!(temporary.path().join(name));
+        }
+        let config: DaemonConfig = serde_json::from_value(json!({
+            "paths": paths,
+            "repo_dir": repo.dir.path(),
+            "harness_tables": [],
+            "persona_uids": {},
+            "same_uid_execution_enabled": false,
+            "discovery_concurrency": 1,
+            "launch_quota_max_age_secs": 3600,
+            "job_timeout_secs": {},
+            "gate_timeout_secs": 60,
+            "straggler_grace_secs": 1,
+            "kill_grace_secs": 1,
+            "retention_secs": 3600,
+            "tick_interval_ms": 100,
+            "worktree_capacity": 2,
+            "job_git_identity": ["Test", "test@example.invalid"],
+            "powershell_bin": "pwsh",
+            "inherited_env": {},
+            "toolchain_executables": {}
+        }))
+        .unwrap();
+        let connection =
+            thala_store::connection::open_path(std::path::Path::new(&config.paths.state_db))
+                .unwrap();
+        assert_eq!(exit_gate_view(&config).unwrap().1, ExitGateVerdict::Pass);
+
+        let facts = thala_testkit::builders::ClaimFactsBuilder::new("open/child").build();
+        thala_testkit::builders::write_claim_facts_fixture(&connection, &facts).unwrap();
+        let orphan = std::path::Path::new(&config.paths.worktree_root).join("orphan");
+        std::fs::create_dir_all(&orphan).unwrap();
+        std::fs::write(orphan.join(".git"), b"fixture").unwrap();
+        let tip = repo.commit_file("file", b"fixture", "fixture");
+        repo.branch("thala/residual", &tip);
+        for reference in [
+            "refs/thala/audit/session",
+            "refs/thala/ship/missing/ship",
+            "refs/thala/candidates/missing/candidate",
+            "refs/thala/ship/open/child/ship",
+            "refs/thala/candidates/open/child/candidate",
+        ] {
+            assert!(repo.cli.update_ref_cas(reference, &tip, None).unwrap());
+        }
+        let refs_before = repo.cli.for_each_ref("refs/").unwrap();
+        let audit_before: u64 = connection
+            .query_row("SELECT count(*) FROM mutation_audit", [], |row| row.get(0))
+            .unwrap();
+        let (view, verdict) = exit_gate_view(&config).unwrap();
+        assert_eq!(
+            view,
+            CleanupGateView {
+                orphan_worktrees: 1,
+                residual_local_branches: 1,
+                residual_temporary_refs: 2,
+                candidate_refs_retained: 0,
+                candidate_refs_unaccounted: 1,
+                active_jobs: 0,
+            }
+        );
+        assert_eq!(
+            verdict,
+            ExitGateVerdict::Fail {
+                reasons: vec![
+                    "orphan_worktrees=1".into(),
+                    "residual_local_branches=1".into(),
+                    "residual_temporary_refs=2".into(),
+                    "candidate_refs_unaccounted=1".into(),
+                ],
+            }
+        );
+        assert_eq!(repo.cli.for_each_ref("refs/").unwrap(), refs_before);
+        assert!(orphan.join(".git").is_file());
+        assert_eq!(
+            connection
+                .query_row("SELECT count(*) FROM mutation_audit", [], |row| row
+                    .get::<_, u64>(0))
+                .unwrap(),
+            audit_before
+        );
+    }
+
+    #[test]
+    fn m5_exit_gate_final_verdict_waits_for_git_effects_gate() {
+        let mut view = CleanupGateView {
+            orphan_worktrees: 0,
+            residual_local_branches: 0,
+            residual_temporary_refs: 0,
+            candidate_refs_retained: 0,
+            candidate_refs_unaccounted: 0,
+            active_jobs: 0,
+        };
+        assert_eq!(
+            final_exit_gate_verdict(&view, false, 0),
+            ExitGateVerdict::Fail {
+                reasons: vec!["git_effects_gate_closed".into()],
+            }
+        );
+        assert_eq!(
+            final_exit_gate_verdict(&view, true, 1),
+            ExitGateVerdict::Fail {
+                reasons: vec!["git_effects_gate_closed".into()],
+            }
+        );
+        assert_eq!(
+            final_exit_gate_verdict(&view, true, 0),
+            ExitGateVerdict::Pass
+        );
+        view.active_jobs = 1;
+        assert_eq!(
+            final_exit_gate_verdict(&view, false, 1),
+            ExitGateVerdict::RefusedActiveJobs
+        );
+        view.active_jobs = 0;
+        view.residual_temporary_refs = 1;
+        assert_eq!(
+            final_exit_gate_verdict(&view, false, 1),
+            ExitGateVerdict::Fail {
+                reasons: vec!["residual_temporary_refs=1".into()],
+            }
+        );
+    }
 
     #[test]
     fn s17f_6_temporary_ref_classification_matches_plan() {

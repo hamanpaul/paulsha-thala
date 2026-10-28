@@ -64,6 +64,7 @@ pub fn cancel_process_tree(
         "claude" => Some(HarnessKind::Claude),
         "agy" => Some(HarnessKind::Agy),
         "pi" => Some(HarnessKind::Pi),
+        "copilot" => Some(HarnessKind::Copilot),
         _ => None,
     };
     if table.is_some_and(|table| Some(table.harness) != harness) {

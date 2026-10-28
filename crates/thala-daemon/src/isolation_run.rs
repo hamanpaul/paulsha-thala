@@ -488,6 +488,22 @@ pub(crate) fn run_before_agent_probe(
     job: &JobRef,
 ) -> Result<IsolationProbeRecord, ProbeError> {
     let spec = before_agent_spec(connection, config, job)?;
+    // 對同一 attempt 冪等：`isolation_probes` 主鍵為 (job, attempt, checkpoint)，且列不可變。
+    // spawn_wrapper 暫時失敗後 launch 會重試同一 attempt；已有 BeforeAgent 列時沿用（乾淨與否都照該列
+    // 判定），不重跑也不重寫，避免主鍵衝突被誤判成 IsolationLeak。租約 UID 與既有列不符時 fail-closed。
+    if let Some(existing) = thala_store::facts::load_isolation_probes(connection)
+        .map_err(ProbeError::Store)?
+        .into_iter()
+        .find(|probe| probe.job == *job && probe.checkpoint == JobCheckpointKind::BeforeAgent)
+    {
+        if existing.uid != spec.uid {
+            return Err(ProbeError::Input(format!(
+                "{}@{} 既有 BeforeAgent 探針列的 UID 與目前租約不符",
+                job.job, job.attempt
+            )));
+        }
+        return Ok(existing);
+    }
     record_probe(connection, job, JobCheckpointKind::BeforeAgent, &spec)
 }
 
@@ -1103,6 +1119,47 @@ pub(crate) mod tests {
             job_isolation_verdict(&connection, &at(9)),
             IsolationVerdict::Missing { job: at(9) },
             "從未寫入探針的 attempt 不得當 Clean"
+        );
+    }
+
+    /// 審查 #4：spawn_wrapper 暫時失敗後 launch 會重試同一 attempt。BeforeAgent 對同一 attempt 冪等：
+    /// 已有乾淨列時沿用（不重跑探針、不撞主鍵）；已有洩漏列時沿用並持續拒絕，不新增列。
+    #[test]
+    fn m5_before_agent_probe_is_idempotent_per_attempt() {
+        let _guard = SCRIPT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let claim = thala_domain::ids::ClaimId::from("claim-1");
+        let run_twice = |first: &str, second: &str| {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let connection = seeded_connection();
+            seed_lease(&connection, "job-1:1", "job-1", 39_999, false);
+            let config = peer_config(dir.path());
+            write_probe_launch(&config, &job());
+            let mut doctor = Vec::new();
+            let first_allow = {
+                let binary = fake_probe(dir.path(), &format!("cat >/dev/null; {first}"));
+                let _override = override_probe_binary_for_test(Some(binary));
+                before_agent_allows_spawn(&connection, &config, &job(), &claim, &mut doctor)
+            };
+            // 第二次的探針若被執行就會失敗／換結果；沿用既有列則完全不受影響。
+            let second_allow = {
+                let binary = fake_probe(dir.path(), &format!("cat >/dev/null; {second}"));
+                let _override = override_probe_binary_for_test(Some(binary));
+                before_agent_allows_spawn(&connection, &config, &job(), &claim, &mut doctor)
+            };
+            (first_allow, second_allow, probe_row_count(&connection))
+        };
+        let clean = r#"echo '{"attempts":1,"denied":1,"leaked":[],"residue_found":0}'"#;
+        let leaked =
+            r#"echo '{"attempts":1,"denied":0,"leaked":["/peer/secret"],"residue_found":0}'"#;
+        assert_eq!(
+            run_twice(clean, "exit 1"),
+            (true, true, 1),
+            "乾淨列重試必須沿用"
+        );
+        assert_eq!(
+            run_twice(leaked, clean),
+            (false, false, 1),
+            "洩漏列重試必須持續拒絕，且不得被第二次探針洗白"
         );
     }
 

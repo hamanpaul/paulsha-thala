@@ -1457,6 +1457,8 @@ pub(super) fn daemon_config(
         egress_sampling: false,
         concurrency_limits: None,
         quality_prompt_revision: "test".to_owned(),
+        capability_tiers: None,
+        reviewer_tier_rule: Default::default(),
     })
 }
 

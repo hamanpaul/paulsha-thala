@@ -2297,6 +2297,21 @@ fn selection_traces_for(
             }
         }
         trace.selected = selected;
+        let stage_definition = facts
+            .plan
+            .as_ref()
+            .and_then(|plan| plan.stages.iter().find(|candidate| &candidate.id == stage))
+            .cloned()
+            .unwrap_or_else(|| bootstrap_stage(stage.clone()));
+        let source = current_source_from_facts(facts);
+        trace.tier = m5_tier_selection_trace(
+            facts,
+            source.as_ref(),
+            &stage_definition,
+            &trace.excluded,
+            &trace.candidates,
+            trace.selected.as_ref(),
+        );
         trace.entered_api = trace
             .selected
             .as_ref()
@@ -4899,6 +4914,13 @@ pub(crate) fn apply_authorization(
                             .is_some_and(|previous| previous != model)
                         {
                             Some("SemanticRepair：沿用前次模型")
+                        } else if let Some(tier_reason) = m5_tier_exclusion(
+                            facts,
+                            reconciled.current_source.as_ref(),
+                            &stage_definition,
+                            model,
+                        ) {
+                            Some(tier_reason)
                         } else if !model_independent(facts, reconciled, &stage_definition, model) {
                             Some("未滿足獨立性要求")
                         } else {
@@ -6068,8 +6090,306 @@ fn evidence_dispositions(facts: &ClaimFacts, evidence: &Evidence) -> Vec<Finding
 /// §13.4「子 claim 推導段」：`AcceptanceProducer::ChildClaim` 分支（WP16 實作）。
 fn m5_child_claim_producers_hook() {}
 
-/// §13.4「tier 過濾」：模型獨立性判定之前（WP12 實作）。
-fn m5_tier_filter_hook() {}
+const TIER_REVIEWER_NOT_HIGHER: &str = "tier：reviewer 未高於 builder";
+const TIER_UNKNOWN: &str = "tier：tier 未知";
+const TIER_NO_HEADROOM: &str = "tier：無更高 tier 的可用 reviewer";
+
+/// §13.4「tier 過濾」：在獨立性判定之前排除不合格 tier（WP12）。回傳排除原因；`None` 表示通過。
+///
+/// `Disabled` 維持 M4。reviewer 且輸出含 `Review` 時，builder 取受審 candidate 的 origin job；
+/// 找不到 candidate 或 builder job 則 fail-closed（等同 `TierUnknown`，不推定同級）。
+/// builder stage 僅在授權、獨立且目前可用的 reviewer 中存在更高 tier 時放行。
+fn m5_tier_exclusion(
+    facts: &ClaimFacts,
+    source: Option<&CandidateId>,
+    stage: &Stage,
+    model: &AgentModel,
+) -> Option<&'static str> {
+    let rule = facts.resources.reviewer_tier_rule;
+    if rule == crate::capability::ReviewerTierRuleKind::Disabled {
+        return None;
+    }
+    if stage.persona == Persona::Builder {
+        let Some(tier_set) = facts.resources.capability_tiers.as_ref() else {
+            return Some(TIER_UNKNOWN);
+        };
+        if crate::capability::tier_of(tier_set, model).is_none() {
+            return Some(TIER_UNKNOWN);
+        }
+        let independence = match (&facts.workflow.kind, &facts.workflow.params) {
+            (WorkflowKind::CrossValidation, KindParams::CrossValidation { independence, .. }) => {
+                *independence
+            }
+            _ => facts.authorization.independence,
+        };
+        let reviewer_candidates = facts
+            .authorization
+            .allowed_agent_models
+            .iter()
+            .filter(|reviewer| match independence {
+                IndependenceRequirement::None => true,
+                IndependenceRequirement::DifferentAgentModel => *reviewer != model,
+                IndependenceRequirement::DifferentHarness => reviewer.harness != model.harness,
+            })
+            .filter(|reviewer| m5_reviewer_model_available(facts, reviewer))
+            .cloned()
+            .collect::<Vec<_>>();
+        return if crate::capability::builder_keeps_reviewer_headroom(
+            rule,
+            facts.resources.capability_tiers.as_ref(),
+            model,
+            &reviewer_candidates,
+        ) {
+            None
+        } else {
+            Some(TIER_NO_HEADROOM)
+        };
+    }
+    if stage.persona != Persona::Reviewer || !stage.outputs.contains(&StageOutput::Review) {
+        return None;
+    }
+    let Some(builder) = m5_review_builder(facts, source) else {
+        return Some(TIER_UNKNOWN);
+    };
+    match crate::capability::reviewer_tier_verdict(
+        rule,
+        facts.resources.capability_tiers.as_ref(),
+        builder,
+        model,
+    ) {
+        crate::capability::ReviewerTierVerdict::Satisfied { .. }
+        | crate::capability::ReviewerTierVerdict::NotRequired => None,
+        crate::capability::ReviewerTierVerdict::ReviewerNotHigher { .. } => {
+            Some(TIER_REVIEWER_NOT_HIGHER)
+        }
+        crate::capability::ReviewerTierVerdict::TierUnknown { .. } => Some(TIER_UNKNOWN),
+    }
+}
+
+/// review stage 的 builder：受審 candidate 沿 lineage 追溯到的 origin job agent＋model。
+fn m5_review_builder<'a>(
+    facts: &'a ClaimFacts,
+    source: Option<&CandidateId>,
+) -> Option<&'a AgentModel> {
+    let source = source?;
+    let candidate = facts
+        .candidates
+        .iter()
+        .find(|candidate| &candidate.id == source)?;
+    let job_ref = candidate_builder_job(candidate, &facts.candidates)?;
+    facts
+        .jobs
+        .iter()
+        .find(|job| &job.r#ref == job_ref)
+        .map(|job| &job.agent_model)
+}
+
+/// §10.2 第 3 點：每次選模的 tier 紀錄，寫進 `FallbackTrace.tier`。`Disabled` 不寫（M4 相容）。
+/// builder stage 的 `downgraded_from` 只記錄被 headroom 排除、此刻可用且 tier 高於實際選中 builder 的候選；同 tier 取授權順序第一個。
+/// 選中者不存在或 tier 未知時沿用既有規則。不可用者（訂閱暫時不可用等，fallback 會記入 skipped）不是「為保留 reviewer 空間而跳過」，不得記為 `downgraded_from`。
+fn m5_tier_selection_trace(
+    facts: &ClaimFacts,
+    source: Option<&CandidateId>,
+    stage: &Stage,
+    excluded: &[(AgentModel, String)],
+    candidates: &[AgentModel],
+    selected: Option<&AgentModel>,
+) -> Option<crate::capability::TierSelectionTrace> {
+    use crate::capability::{ReviewerTierVerdict, TierSelectionTrace};
+    let rule = facts.resources.reviewer_tier_rule;
+    if rule == crate::capability::ReviewerTierRuleKind::Disabled {
+        return None;
+    }
+    let set = facts.resources.capability_tiers.as_ref();
+    let allowed = &facts.authorization.allowed_agent_models;
+    let tier_set_revision = set.map(|set| set.revision.clone()).unwrap_or_default();
+    if stage.persona == Persona::Builder {
+        let selected_builder = selected
+            .filter(|model| candidates.contains(model))
+            .and_then(|model| set.and_then(|set| crate::capability::tier_of(set, model)));
+        let downgraded_from = allowed
+            .iter()
+            .enumerate()
+            .filter(|(_, model)| {
+                excluded
+                    .iter()
+                    .any(|(out, reason)| out == *model && reason == TIER_NO_HEADROOM)
+            })
+            .filter(|(_, model)| m5_builder_currently_available(facts, model))
+            .filter_map(|(_, model)| {
+                let tier = set.and_then(|set| crate::capability::tier_of(set, model))?;
+                if selected_builder.is_some_and(|selected_tier| tier <= selected_tier) {
+                    return None;
+                }
+                Some((tier, model))
+            })
+            .fold(
+                None,
+                |best: Option<(crate::capability::CapabilityTierKind, &AgentModel)>,
+                 (tier, model)| {
+                    match best {
+                        Some((best_tier, _)) if best_tier >= tier => best,
+                        _ => Some((tier, model)),
+                    }
+                },
+            )
+            .map(|(_, model)| model.clone());
+        return Some(TierSelectionTrace {
+            tier_set_revision,
+            rule,
+            builder: None,
+            verdict_per_candidate: Vec::new(),
+            downgraded_from,
+        });
+    }
+    let review = stage.persona == Persona::Reviewer && stage.outputs.contains(&StageOutput::Review);
+    let builder = if review {
+        m5_review_builder(facts, source)
+    } else {
+        None
+    };
+    let verdict_per_candidate = allowed
+        .iter()
+        .map(|model| {
+            let verdict = match (review, builder) {
+                (false, _) => ReviewerTierVerdict::NotRequired,
+                (true, Some(builder)) => {
+                    crate::capability::reviewer_tier_verdict(rule, set, builder, model)
+                }
+                (true, None) => ReviewerTierVerdict::TierUnknown {
+                    agent_model: model.clone(),
+                },
+            };
+            (model.clone(), verdict)
+        })
+        .collect();
+    Some(TierSelectionTrace {
+        tier_set_revision,
+        rule,
+        builder: builder.cloned(),
+        verdict_per_candidate,
+        downgraded_from: None,
+    })
+}
+
+/// `downgraded_from` 用的可用性：與 fallback 記入 skipped 的判定一致。有訂閱紀錄者需 Available／AvailableQuotaUnknown；
+/// 無訂閱紀錄者不會被記入 skipped，視為可用；pi 不走訂閱，依 API fallback 條件判定。
+fn m5_builder_currently_available(facts: &ClaimFacts, model: &AgentModel) -> bool {
+    if model.harness == "pi" {
+        return m5_reviewer_model_available(facts, model);
+    }
+    match facts
+        .resources
+        .subscriptions
+        .iter()
+        .find(|subscription| &subscription.agent_model == model)
+    {
+        None => true,
+        Some(subscription) => matches!(
+            decide_availability(subscription),
+            AvailabilityDecision::Available | AvailabilityDecision::AvailableQuotaUnknown
+        ),
+    }
+}
+
+/// reviewer 可用性判定（builder headroom 檢查用）。
+///
+/// `pi` 不走訂閱，依 API fallback 與 quota 判定。非 `pi` 的 reviewer 若有訂閱紀錄，需
+/// `Available`／`AvailableQuotaUnknown` 才算可用；**無訂閱紀錄者視為可用**——discovery 尚未
+/// 寫入快照時不把它當成「不可用」，與主派工路徑（`next_step.rs:5224`「resource snapshot
+/// unavailable; treating agent as available」）及 `m5_builder_currently_available`（無快照
+/// 回 `true`）同語意。這樣 builder 在選模時才不會因 discovery 未落盤而誤判較高 tier reviewer
+/// 不可用、把合格 builder 跳過。
+fn m5_reviewer_model_available(facts: &ClaimFacts, model: &AgentModel) -> bool {
+    if crate::agent::harness_owner_disabled(facts, &model.harness) {
+        return false;
+    }
+    if model.harness == "pi" {
+        return facts.authorization.api_fallback == ApiFallback::AllowedAfterSubscriptions
+            && facts.resources.api_budget_remaining.0 > 0;
+    }
+    match facts
+        .resources
+        .subscriptions
+        .iter()
+        .find(|subscription| &subscription.agent_model == model)
+    {
+        None => true,
+        Some(subscription) => matches!(
+            decide_availability(subscription),
+            AvailabilityDecision::Available | AvailabilityDecision::AvailableQuotaUnknown
+        ),
+    }
+}
+
+#[cfg(test)]
+mod wp12_tier_trace_tests {
+    use super::{m5_tier_selection_trace, TIER_NO_HEADROOM};
+    use crate::authorization::AgentModel;
+    use crate::capability::{
+        CapabilityEvidenceKind, CapabilityTierKind, CapabilityTierSetRecord, ModelCapabilityRecord,
+        ReviewerTierRuleKind,
+    };
+    use crate::facts::ClaimFacts;
+    use crate::ids::StageId;
+    use crate::persona::Persona;
+    use crate::plan::{Stage, StageInput, StageOutput};
+    use std::collections::BTreeSet;
+    use thala_testkit::builders::ClaimFactsBuilder;
+
+    fn model(harness: &str, model: &str) -> AgentModel {
+        AgentModel {
+            harness: harness.into(),
+            model: model.into(),
+        }
+    }
+
+    #[test]
+    fn s16_downgraded_from_ignores_lower_tier_than_selected_builder() {
+        let tier1_excluded = model("claude", "tier1-builder");
+        let tier2_selected = model("pi", "tier2-builder");
+        let entry = |agent_model, tier| ModelCapabilityRecord {
+            agent_model,
+            tier,
+            evidence_source: CapabilityEvidenceKind::OwnerAssignment,
+            evidence_revision: "fixture-tier-trace".into(),
+        };
+        let encoded =
+            serde_json::to_value(ClaimFactsBuilder::new("tier-trace-selected-builder").build())
+                .expect("encode test facts");
+        let mut facts: ClaimFacts = serde_json::from_value(encoded).expect("decode test facts");
+        facts.authorization.allowed_agent_models =
+            vec![tier1_excluded.clone(), tier2_selected.clone()];
+        facts.resources.reviewer_tier_rule = ReviewerTierRuleKind::ReviewerAboveBuilder;
+        facts.resources.capability_tiers = Some(CapabilityTierSetRecord {
+            revision: "fixture-tier-trace".into(),
+            entries: vec![
+                entry(tier1_excluded.clone(), CapabilityTierKind::Tier1),
+                entry(tier2_selected.clone(), CapabilityTierKind::Tier2),
+            ],
+        });
+        let stage = Stage {
+            id: StageId::from("build"),
+            persona: Persona::Builder,
+            inputs: vec![StageInput::Spec],
+            outputs: vec![StageOutput::Candidate],
+            required_skill_digests: BTreeSet::new(),
+            required_skill_names: BTreeSet::new(),
+        };
+
+        let trace = m5_tier_selection_trace(
+            &facts,
+            None,
+            &stage,
+            &[(tier1_excluded, TIER_NO_HEADROOM.to_owned())],
+            std::slice::from_ref(&tier2_selected),
+            Some(&tier2_selected),
+        )
+        .expect("enabled tier selection records a trace");
+
+        assert_eq!(trace.downgraded_from, None);
+    }
+}
 
 /// §13.4「實際上限」：資源段（WP7 實作）。§8.2：實際上限＝min（設定，所有 active claim 授權最小值），
 /// 逐維計算。`ResourceFacts.concurrency_limits` 由 daemon 以設定與其他 active claim 授權的最小值收斂好，
@@ -6649,7 +6969,6 @@ fn model_independent(
     stage: &Stage,
     model: &AgentModel,
 ) -> bool {
-    m5_tier_filter_hook();
     model_independent_for_stage(facts, reconciled.current_source.as_ref(), stage, model)
 }
 
@@ -6659,6 +6978,10 @@ fn model_independent_for_stage(
     stage: &Stage,
     model: &AgentModel,
 ) -> bool {
+    // pi API fallback 與 next_available_model 直接呼叫本函式、不經 model_independent。
+    if m5_tier_exclusion(facts, source, stage, model).is_some() {
+        return false;
+    }
     if !model_independent_for_facts(facts, source, stage.persona, model) {
         return false;
     }

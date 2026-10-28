@@ -705,3 +705,179 @@ fn m5_thr1_core_tick_isolates_job_errors_and_still_settles_and_cleans_up() {
         );
     }
 }
+
+// F-THR1 / review #1 #2: a cooling non-pi model is overlaid on the resource
+// section in two stages and never removed from any Authorization.
+fn two_stage_derivation(
+    case: &str,
+    models: &[AgentModel],
+    owner_disabled_copilot: bool,
+    cool_claude: bool,
+) -> (thala_domain::facts::ClaimFacts, Derivation) {
+    use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
+    use thala_testkit::builders::ClaimFactsBuilder;
+    let root = tempfile::tempdir().unwrap();
+    let (connection, mut config, _budget, _facts) = crate::harvest::harvest_fixture(root.path());
+    config.worktree_capacity = 32;
+    config.api_profiles[0].endpoint = thala_domain::agent::ApiEndpointKind::Anthropic;
+    config.api_profiles[0].models = vec!["claude-haiku-5-5".into()];
+    if cool_claude {
+        thala_store::write::record_provider_throttle(
+            &connection,
+            &thala_domain::trial::ProviderThrottleRecord {
+                id: String::new(),
+                provider: thala_domain::trial::ProviderKind::Anthropic,
+                observed_unix: 2_000,
+                retry_after_secs: Some(120),
+                job: None,
+            },
+        )
+        .unwrap();
+    }
+    let mut facts = ClaimFactsBuilder::new(case).build();
+    facts.authorization.allowed_agent_models = models.to_vec();
+    facts.authorization.api_fallback = thala_domain::authorization::ApiFallback::Forbidden;
+    facts.authorization.max_concurrent_jobs_global = 32;
+    facts.authorization.max_concurrent_jobs_per_subscription = 32;
+    facts.authorization.same_uid_opt_in = true;
+    facts.latest_authorization = Some(facts.authorization.clone());
+    facts.budgets.push(
+        Budget::new(
+            BudgetId::from(format!("{case}-budget")),
+            BudgetScope::Claim,
+            BudgetOwner::Claim(facts.claim.id.clone()),
+            Units(100),
+        )
+        .unwrap(),
+    );
+    let discovered = if owner_disabled_copilot {
+        vec![DiscoveryRecord {
+            harness: HarnessKind::Copilot,
+            unavailable_reason: Some(thala_domain::agent::UnavailableReasonKind::OwnerDisabled),
+            cli_present: true,
+            version: None,
+            available_models: Vec::new(),
+            login: LoginState::LoggedIn,
+            quota_readable: false,
+            skill_support: thala_domain::agent::SkillSupport::Unknown,
+            signals: BTreeSet::new(),
+            observed_unix: 2_000,
+            login_failure_valid_until_unix: None,
+        }]
+    } else {
+        Vec::new()
+    };
+    facts.snapshots.insert(
+        SnapshotKind::AgentCapability,
+        Snapshot::new(
+            SnapshotKind::AgentCapability,
+            Seq(facts.observed_seq.0),
+            SnapshotBody::AgentCapability {
+                available: models
+                    .iter()
+                    .filter(|model| !(owner_disabled_copilot && model.harness == "copilot"))
+                    .cloned()
+                    .collect(),
+                discovered,
+            },
+        )
+        .unwrap(),
+    );
+    let before = facts.clone();
+    let mut git = GitCli::open(&config.repo_dir).unwrap();
+    let derivation = derive_core_step_for_tick(&connection, &facts, &mut git, &config, 2_050)
+        .unwrap();
+    // The derivation works on a copy: the caller's facts are untouched.
+    assert_eq!(
+        facts.authorization.allowed_agent_models, before.authorization.allowed_agent_models
+    );
+    assert_eq!(
+        facts.latest_authorization.as_ref().unwrap().allowed_agent_models,
+        before.latest_authorization.as_ref().unwrap().allowed_agent_models
+    );
+    (facts, derivation)
+}
+
+fn tt_model(harness: &str, model: &str) -> AgentModel {
+    AgentModel {
+        harness: harness.into(),
+        model: model.into(),
+    }
+}
+
+fn waits_for_retry_after(step: &NextStep) -> bool {
+    step.actions().iter().any(|action| {
+        matches!(
+            action,
+            NextAction::Waiting(thala_domain::next_step::WaitingCondition::RateLimitRetryAfter { .. })
+        )
+    })
+}
+
+fn no_block_or_ask(step: &NextStep) -> bool {
+    step.actions().iter().all(|action| {
+        !matches!(action, NextAction::Blocked { .. } | NextAction::AskMainAgent(_))
+    })
+}
+
+#[test]
+fn m5_thr1_cooling_claude_with_owner_disabled_copilot_waits_not_blocked() {
+    let models = [
+        tt_model("claude", "claude-haiku-5-5"),
+        tt_model("copilot", "mai-code-1.1-flash"),
+    ];
+    let (_, derivation) = two_stage_derivation("tt-a", &models, true, true);
+    let Derivation::Continue(step) = derivation else {
+        panic!("expected Continue");
+    };
+    assert!(no_block_or_ask(&step), "{:?}", step.actions());
+    assert!(waits_for_retry_after(&step), "{:?}", step.actions());
+    assert!(step.actions().iter().all(|a| !matches!(a, NextAction::ReadyJob(_))));
+}
+
+#[test]
+fn m5_thr1_cooling_claude_falls_back_to_codex_without_rewriting_authorization() {
+    let models = [
+        tt_model("claude", "claude-haiku-5-5"),
+        tt_model("codex", "gpt-6-luna"),
+    ];
+    let (_, derivation) = two_stage_derivation("tt-b", &models, false, true);
+    let Derivation::Continue(step) = derivation else {
+        panic!("expected Continue");
+    };
+    assert!(no_block_or_ask(&step), "{:?}", step.actions());
+    let ready: Vec<_> = step
+        .actions()
+        .iter()
+        .filter_map(|action| match action {
+            NextAction::ReadyJob(job) => Some(job.agent_model.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ready, vec![models[1].clone()], "{:?}", step.actions());
+    assert!(step
+        .selection_traces
+        .values()
+        .all(|trace| trace.excluded.iter().any(|(model, _)| model == &models[0])));
+}
+
+#[test]
+fn m5_thr1_lone_cooling_claude_waits() {
+    let models = [tt_model("claude", "claude-haiku-5-5")];
+    let (_, derivation) = two_stage_derivation("tt-c", &models, false, true);
+    let Derivation::Continue(step) = derivation else {
+        panic!("expected Continue");
+    };
+    assert!(no_block_or_ask(&step), "{:?}", step.actions());
+    assert!(waits_for_retry_after(&step), "{:?}", step.actions());
+}
+
+#[test]
+fn m5_thr1_no_cooling_leaves_derivation_unchanged() {
+    let models = [tt_model("claude", "claude-haiku-5-5")];
+    let (_, derivation) = two_stage_derivation("tt-n", &models, false, false);
+    let Derivation::Continue(step) = derivation else {
+        panic!("expected Continue");
+    };
+    assert!(!waits_for_retry_after(&step), "{:?}", step.actions());
+}

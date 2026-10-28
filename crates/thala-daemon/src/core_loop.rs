@@ -931,16 +931,20 @@ fn m5_child_claim_dispatch(
 /// §13.4「派工後 shadow 呼叫」：CoreDispatchAfterCommit 之後（WP14 實作）。
 fn m5_shadow_after_dispatch() {}
 
-// WP9 owner ruling (2026-10-26, amended 2026-10-28): the throttled provider is
-// overlaid on the resource section (subscription rows, synthesized when absent)
-// so a lone throttled provider yields a wait instead of Blocked/AskMainAgent
-// (F-THR1). Authorization is never rewritten for models that reach the
-// subscription match, and only when no unthrottled model remains to fall back
-// to (otherwise the throttled ones are excluded as before). pi-harness models are
-// the exception: the domain
-// schedules them via the pi capacity branch before subscription matching, so a
-// subscription row has no effect and they stay narrowed out of the candidate
-// set. Nothing here is persisted; it is only this derivation's copy.
+// WP9 owner ruling (2026-10-26, amended 2026-10-28): Authorization is never
+// rewritten for non-pi models, so a child claim inherits the full grant. A
+// cooling non-pi model is overlaid on the resource section instead (subscription
+// rows, synthesized when absent), in two stages:
+//   1. mark it temporarily unavailable (`five_hour_exhausted`), so the domain's
+//      real eligibility rules (OwnerDisabled, subscription state) pick any
+//      alternative model;
+//   2. only if that derivation is Blocked(NoEligibleAgentModel) or asks the main
+//      agent, mark the same models `rate_limited_retry_after_secs` instead, so
+//      the claim waits (F-THR1, §9.7) rather than Blocking or Asking.
+// pi-harness models are the exception: the domain schedules them via the pi
+// capacity branch before subscription matching, so a subscription row has no
+// effect and throttled ones stay narrowed out of the candidate set. Nothing here
+// is persisted; it is only this derivation's copy.
 fn derive_core_step_for_tick(
     connection: &Connection,
     facts: &ClaimFacts,
@@ -957,23 +961,14 @@ fn derive_core_step_for_tick(
         let authorizations = std::iter::once(&mut available_facts.authorization)
             .chain(available_facts.latest_authorization.as_mut());
         for authorization in authorizations {
-            let throttled = |model: &thala_domain::authorization::AgentModel| {
-                crate::harvest::classified_provider(model, config)
-                    .and_then(|provider| deadlines.get(&provider).map(|until| (provider, *until)))
-            };
-            // Another unthrottled model remains: drop the throttled ones so
-            // dispatch falls back to it. Otherwise keep them and overlay the
-            // wait on the resource section (F-THR1).
-            let has_alternative = authorization
-                .allowed_agent_models
-                .iter()
-                .any(|model| throttled(model).is_none());
             authorization.allowed_agent_models.retain(|model| {
-                let Some((provider, until)) = throttled(model) else {
+                let Some((provider, until)) = crate::harvest::classified_provider(model, config)
+                    .and_then(|provider| deadlines.get(&provider).map(|until| (provider, *until)))
+                else {
                     return true;
                 };
                 excluded.insert(model.clone(), format!("provider 限流退避或冷卻至 {until}"));
-                if has_alternative || model.harness == "pi" {
+                if model.harness == "pi" {
                     return false;
                 }
                 let name = serde_json::to_value(provider)
@@ -985,41 +980,107 @@ fn derive_core_step_for_tick(
             });
         }
     }
-    for (model, until, subscription) in overlays {
-        let retry_after = until.saturating_sub(now).max(1);
-        let subscriptions = &mut available_facts.resources.subscriptions;
-        if let Some(row) = subscriptions
-            .iter_mut()
-            .find(|row| row.agent_model == model)
-        {
-            row.rate_limited_retry_after_secs = Some(
-                row.rate_limited_retry_after_secs
-                    .map_or(retry_after, |v| v.max(retry_after)),
-            );
+    let derive = |facts: &ClaimFacts, git: &mut GitCli| {
+        derive_core_step_with_gate(Some(connection), facts, git, &config.harness_tables)
+    };
+    let mut derivation = if overlays.is_empty() {
+        derive(&available_facts, git)
+    } else {
+        let overlaid = |retry_after_wait: bool| {
+            let mut overlaid = available_facts.clone();
+            // The domain treats an allowed model without a subscription row as
+            // available when it is the first candidate, but only picks a row
+            // that says so as the alternative for an unavailable one. Mirror
+            // the first rule so a cooling model can fall back to it.
+            let mut unobserved = Vec::new();
+            for authorization in std::iter::once(&overlaid.authorization)
+                .chain(overlaid.latest_authorization.as_ref())
+            {
+                for model in &authorization.allowed_agent_models {
+                    let known = overlays.iter().any(|(m, _, _)| m == model)
+                        || overlaid
+                            .resources
+                            .subscriptions
+                            .iter()
+                            .any(|row| &row.agent_model == model)
+                        || unobserved.contains(model);
+                    if !known && model.harness != "pi" {
+                        unobserved.push(model.clone());
+                    }
+                }
+            }
+            for model in unobserved {
+                overlaid.resources.subscriptions.push(
+                    thala_domain::resource::SubscriptionAvailability {
+                        subscription: format!("unobserved:{}", model.harness),
+                        agent_model: model,
+                        weekly_remaining_pct: None,
+                        five_hour_exhausted: false,
+                        rate_limited_retry_after_secs: None,
+                        credential_ok: true,
+                        cli_present: true,
+                        weekly_reset_unix: None,
+                        five_hour_reset_unix: None,
+                        observed_unix: None,
+                        valid_until_unix: None,
+                        weekly_observed_unix: None,
+                        five_hour_observed_unix: None,
+                    },
+                );
+            }
+            for (model, until, subscription) in &overlays {
+                let retry_after = until.saturating_sub(now).max(1);
+                let subscriptions = &mut overlaid.resources.subscriptions;
+                let row = match subscriptions
+                    .iter()
+                    .position(|row| &row.agent_model == model)
+                {
+                    Some(index) => &mut subscriptions[index],
+                    None => {
+                        subscriptions.push(thala_domain::resource::SubscriptionAvailability {
+                            subscription: subscription.clone(),
+                            agent_model: model.clone(),
+                            weekly_remaining_pct: None,
+                            five_hour_exhausted: false,
+                            rate_limited_retry_after_secs: None,
+                            credential_ok: true,
+                            cli_present: true,
+                            weekly_reset_unix: None,
+                            five_hour_reset_unix: None,
+                            observed_unix: None,
+                            valid_until_unix: None,
+                            weekly_observed_unix: None,
+                            five_hour_observed_unix: None,
+                        });
+                        subscriptions.last_mut().expect("row just pushed")
+                    }
+                };
+                if retry_after_wait {
+                    row.rate_limited_retry_after_secs = Some(
+                        row.rate_limited_retry_after_secs
+                            .map_or(retry_after, |v| v.max(retry_after)),
+                    );
+                } else {
+                    row.five_hour_exhausted = true;
+                    row.five_hour_reset_unix =
+                        Some(row.five_hour_reset_unix.map_or(*until, |v| v.max(*until)));
+                }
+            }
+            overlaid
+        };
+        let first = derive(&overlaid(false), git);
+        let needs_wait = matches!(&first, Derivation::Continue(step)
+        if step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::Blocked { reason: BlockedReason::NoEligibleAgentModel }
+                | NextAction::AskMainAgent(_)
+        )));
+        if needs_wait {
+            derive(&overlaid(true), git)
         } else {
-            subscriptions.push(thala_domain::resource::SubscriptionAvailability {
-                subscription,
-                agent_model: model,
-                weekly_remaining_pct: None,
-                five_hour_exhausted: false,
-                rate_limited_retry_after_secs: Some(retry_after),
-                credential_ok: true,
-                cli_present: true,
-                weekly_reset_unix: None,
-                five_hour_reset_unix: None,
-                observed_unix: None,
-                valid_until_unix: None,
-                weekly_observed_unix: None,
-                five_hour_observed_unix: None,
-            });
+            first
         }
-    }
-    let mut derivation = derive_core_step_with_gate(
-        Some(connection),
-        &available_facts,
-        git,
-        &config.harness_tables,
-    );
+    };
     if let Derivation::Continue(step) = &mut derivation {
         for trace in step.selection_traces.values_mut() {
             trace.excluded.extend(

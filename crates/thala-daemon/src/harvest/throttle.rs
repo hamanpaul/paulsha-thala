@@ -18,6 +18,8 @@ use thala_store::connection::{Connection, StoreError};
 use crate::config::DaemonConfig;
 
 const THROTTLE_ORIGIN: &str = "core-provider-throttle";
+/// retry-after 的 deadline 上限（24 小時）；超過者夾為此值。
+const RETRY_AFTER_CAP_SECS: u64 = 86_400;
 
 fn derive_throttle_state(
     events_for_provider: &[ProviderThrottleRecord],
@@ -85,7 +87,22 @@ fn provider_throttle_deadlines_in(
     let mut deadlines: BTreeMap<ProviderKind, u64> = BTreeMap::new();
     for event in events.iter().filter(|event| event.observed_unix <= now) {
         if let Some(retry) = event.retry_after_secs {
-            let until = event.observed_unix.saturating_add(u64::from(retry));
+            // 上游回傳的 retry-after 可能遠大於合理值（最大為 u32::MAX）；超過上限一律夾為 24 小時。
+            let retry = u64::from(retry);
+            if retry > RETRY_AFTER_CAP_SECS {
+                // 每次 tick 都會重算 deadline，只印一次診斷，避免洗版（同 suspend_after_throttle 的 WARNED 做法）。
+                static WARNED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    eprintln!(
+                        "警告：provider {:?} 的 retry-after 超過上限（{retry} 秒），已夾為 {RETRY_AFTER_CAP_SECS} 秒",
+                        event.provider
+                    );
+                }
+            }
+            let until = event
+                .observed_unix
+                .saturating_add(retry.min(RETRY_AFTER_CAP_SECS));
             if now < until {
                 let deadline = deadlines.entry(event.provider).or_default();
                 *deadline = (*deadline).max(until);
@@ -1446,6 +1463,47 @@ pub(super) mod tests {
         assert_eq!(events[0].provider, ProviderKind::GoogleVertex);
         assert_eq!(events[0].retry_after_secs, Some(u32::MAX));
         assert_eq!(events[0].observed_unix, 100);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retry_after_deadline_is_capped_at_one_day() {
+        let temp = tempfile::tempdir().unwrap();
+        let (connection, config, _launch) = throttle_fixture(temp.path());
+        for (provider, retry, observed) in [
+            (ProviderKind::GoogleVertex, u32::MAX, 1_000),
+            (ProviderKind::Anthropic, 120, 2_000),
+        ] {
+            thala_store::write::record_provider_throttle(
+                &connection,
+                &ProviderThrottleRecord {
+                    id: String::new(),
+                    provider,
+                    observed_unix: observed,
+                    retry_after_secs: Some(retry),
+                    job: None,
+                },
+            )
+            .unwrap();
+        }
+        // 超過上限者夾為 observed+86400；未超過者維持原 retry-after。
+        let deadlines = provider_throttle_deadlines(&connection, &config, 1_001).unwrap();
+        assert_eq!(
+            deadlines.get(&ProviderKind::GoogleVertex),
+            Some(&(1_000 + 86_400))
+        );
+        let deadlines = provider_throttle_deadlines(&connection, &config, 2_001).unwrap();
+        assert_eq!(
+            deadlines.get(&ProviderKind::GoogleVertex),
+            Some(&(1_000 + 86_400))
+        );
+        assert_eq!(
+            deadlines.get(&ProviderKind::Anthropic),
+            Some(&(2_000 + 120))
+        );
+        // 夾限後的 deadline 過期即解除，不會因 u32::MAX 永久封鎖。
+        let deadlines = provider_throttle_deadlines(&connection, &config, 1_000 + 86_400).unwrap();
+        assert!(!deadlines.contains_key(&ProviderKind::GoogleVertex));
     }
 
     #[cfg(unix)]

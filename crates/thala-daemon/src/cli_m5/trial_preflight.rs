@@ -14,6 +14,9 @@ use thala_domain::authorization::{AgentModel, IndependenceRequirement};
 use thala_domain::capability::{tier_coverage_gaps, CapabilityTierSetRecord, ReviewerTierRuleKind};
 use thala_domain::digest::Digest;
 use thala_domain::ids::{BuildId, TreeId};
+use thala_domain::judgment_provider::{
+    JudgmentCallOutcomeKind, JudgmentProviderCallRecord, JudgmentProxyEventRecord,
+};
 use thala_domain::measurement::{
     CohortItemKey, MeasurementFreezeRecord, OwnerSignoffRecord, RegisteredIssueRecord,
     RouteVersionKind, SignoffSubjectKind,
@@ -29,7 +32,8 @@ use crate::cli::CliError;
 use crate::config::DaemonConfig;
 
 /// host 蒐集的事實（暫定 stdin 契約）；不接受控制檢查結果的 override。
-/// judgment 是 WP14 綜合 §1.7 第 17 項後的結果；CLI 不持有其憑證。
+/// §1.7 第 17 項只收 WP14 的五個原始事實；DB 部分（呼叫紀錄、代理事件）由 daemon 以 store facts 判定，
+/// 不接受 host 給的結果 bool。CLI 不持有其憑證。
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct HostFacts {
@@ -43,7 +47,18 @@ pub(crate) struct HostFacts {
     open_cohort_issues: Option<Vec<CohortItemKey>>,
     issue_registry: Option<Vec<RegisteredIssueRecord>>,
     clock_skew_secs: Option<f64>,
+    /// 僅供第 15 項（憑證）判 JEV 金鑰存在；第 17 項不讀它。
     judgment: Option<bool>,
+    /// §1.7 第 17 項原始事實（WP14 採集）：provider 端點過 `strict_endpoint_check`（或省略）。
+    judgment_endpoint_strict: Option<bool>,
+    /// judgment 服務 UID 存在。
+    judgment_uid_present: Option<bool>,
+    /// judgment-proxy 服務 UID 存在。
+    judgment_proxy_uid_present: Option<bool>,
+    /// 容器內代理程序運作中。
+    judgment_proxy_running: Option<bool>,
+    /// host 外連紀錄中 provider 端點的上游位址（`ip:port`）。
+    judgment_upstream_addrs: Option<Vec<String>>,
     jobs_per_item_p90: Option<u64>,
     tokens_per_job_p90: Option<u64>,
     egress_capture_conntrack_observed_unix_ms: Option<u64>,
@@ -70,6 +85,9 @@ struct StoreFacts {
     /// §1.7 第 18 項：尚未安裝 active 凍結時改驗的凍結草稿（`docs/m5-exit/freeze.json`）。
     freeze_draft: FreezeDraft,
     egress_samples: Vec<EgressSampleRecord>,
+    /// §1.7 第 17 項：`None`＝讀取失敗（表缺席等），fail-closed。
+    judgment_calls: Option<Vec<JudgmentProviderCallRecord>>,
+    judgment_proxy_events: Option<Vec<JudgmentProxyEventRecord>>,
     tier_sets: Vec<CapabilityTierSetRecord>,
     discovery: Vec<DiscoveryRecord>,
 }
@@ -121,6 +139,8 @@ pub(crate) fn run(config: &DaemonConfig, format: Option<&str>) -> Result<String,
                 .map(|(freeze, _)| freeze),
             egress_samples: thala_store::facts::load_egress_samples(&connection)
                 .map_err(|_| CliError::Store)?,
+            judgment_calls: thala_store::facts::load_judgment_provider_calls(&connection).ok(),
+            judgment_proxy_events: thala_store::facts::load_judgment_proxy_events(&connection).ok(),
             tier_sets: thala_store::facts::load_capability_tier_sets(&connection)
                 .map_err(|_| CliError::Store)?,
             discovery: thala_store::facts::load_runtime_agent_observations(&connection)
@@ -299,7 +319,10 @@ fn readiness_with_egress(
         ),
         (IssueSupply, issues),
         (ClockSkew, clock),
-        (JudgmentProvider, flag(host.judgment, "judgment")),
+        (
+            JudgmentProvider,
+            judgment_readiness(host, facts, now_unix_ms),
+        ),
     ];
     checks.push((TrialBranch, trial_branch_readiness(host, planned)));
     checks.push((
@@ -332,6 +355,82 @@ fn readiness_with_egress(
             .into_iter()
             .map(|(kind, (outcome, detail))| (kind, outcome, detail))
             .collect(),
+    )
+}
+
+/// §1.7 第 17 項：host 給五個原始事實，DB 部分由 store facts 判定；任一缺值或讀取失敗即 Fail。
+/// 最近 24 小時需有放行代理事件支撐、且上游位址對得上 host 外連紀錄的 `answer`；
+/// 同期不得有代理拒絕列，取樣器不得有 judgment UID 的非 loopback 連線（繞過代理）。
+fn judgment_readiness(
+    host: &HostFacts,
+    facts: &StoreFacts,
+    now_unix_ms: Option<u64>,
+) -> (ReadinessOutcomeKind, String) {
+    use ReadinessOutcomeKind::{Fail, Pass};
+    const WINDOW_MS: u64 = 24 * 60 * 60 * 1000;
+    const JUDGMENT_UID: u32 = 23_013;
+    let fail = |detail: &str| (Fail, detail.to_owned());
+    for (value, name) in [
+        (host.judgment_endpoint_strict, "judgment_endpoint_strict"),
+        (host.judgment_uid_present, "judgment_uid_present"),
+        (
+            host.judgment_proxy_uid_present,
+            "judgment_proxy_uid_present",
+        ),
+        (host.judgment_proxy_running, "judgment_proxy_running"),
+    ] {
+        match value {
+            None => return (Fail, format!("缺少 {name}")),
+            Some(false) => return (Fail, format!("{name} 未通過")),
+            Some(true) => {}
+        }
+    }
+    let Some(upstreams) = &host.judgment_upstream_addrs else {
+        return fail("缺少 judgment_upstream_addrs");
+    };
+    let Some(now) = now_unix_ms else {
+        return fail("無法取得目前時間");
+    };
+    let (Some(calls), Some(proxies)) = (&facts.judgment_calls, &facts.judgment_proxy_events) else {
+        return fail("judgment 呼叫紀錄或代理事件無法讀取");
+    };
+    let cutoff = now.saturating_sub(WINDOW_MS);
+    let answered = calls.iter().any(|call| {
+        call.outcome == JudgmentCallOutcomeKind::Answer
+            && call.started_unix_ms >= cutoff
+            && call.proxy_event.as_deref().is_some_and(|id| {
+                proxies.iter().any(|event| {
+                    event.event_id == id
+                        && event.refusal.is_none()
+                        && event
+                            .upstream_remote_addr
+                            .as_ref()
+                            .is_some_and(|addr| upstreams.contains(addr))
+                })
+            })
+    });
+    if !answered {
+        return fail("最近 24 小時沒有放行代理事件支撐且上游位址對得上 host 外連紀錄的 answer");
+    }
+    if proxies
+        .iter()
+        .any(|event| event.refusal.is_some() && event.opened_unix_ms >= cutoff)
+    {
+        return fail("最近 24 小時有代理拒絕列");
+    }
+    let bypass = facts.egress_samples.iter().any(|sample| {
+        sample.uid == Some(JUDGMENT_UID)
+            && sample.observed_unix_ms >= cutoff
+            && !(sample.remote_addr.starts_with("127.0.0.1:")
+                || sample.remote_addr.starts_with("[::1]:")
+                || sample.remote_addr.ends_with(":0"))
+    });
+    if bypass {
+        return fail("取樣器偵測到 judgment UID 繞過代理（JudgmentProxyBypass）");
+    }
+    (
+        Pass,
+        "judgment provider 事實齊全，最近 24 小時有放行 answer 且無拒絕列、無繞過".into(),
     )
 }
 
@@ -1057,6 +1156,7 @@ mod tests {
                     | ReadinessCheckKind::CopilotState
                     | ReadinessCheckKind::HarnessDiscovery
                     | ReadinessCheckKind::CredentialScope
+                    | ReadinessCheckKind::JudgmentProvider
             ) {
                 *outcome = ReadinessOutcomeKind::Pass;
             }
@@ -1086,6 +1186,198 @@ mod tests {
         assert_eq!(
             readiness(&host, false, None).checks[1].1,
             ReadinessOutcomeKind::Fail
+        );
+    }
+
+    const NOW: u64 = 1_800_000_000_000;
+
+    fn judgment_host() -> serde_json::Value {
+        serde_json::json!({
+            "judgment_endpoint_strict": true,
+            "judgment_uid_present": true,
+            "judgment_proxy_uid_present": true,
+            "judgment_proxy_running": true,
+            "judgment_upstream_addrs": ["203.0.113.5:443"],
+        })
+    }
+
+    fn proxy_event(id: &str, refused: bool, opened: u64) -> JudgmentProxyEventRecord {
+        use thala_domain::judgment_provider::JudgmentProxyRefusalReason;
+        JudgmentProxyEventRecord {
+            event_id: id.into(),
+            peer_addr: "127.0.0.1:40000".into(),
+            peer_uid: Some(23_013),
+            target: Some("api.typesafe.ai:443".into()),
+            refusal: refused
+                .then_some(JudgmentProxyRefusalReason::PeerUidNotAllowed { uid: 23_099 }),
+            upstream_local_addr: Some("10.0.0.2:50000".into()),
+            upstream_remote_addr: Some("203.0.113.5:443".into()),
+            opened_unix_ms: opened,
+            closed_unix_ms: opened,
+            bytes_up: 0,
+            bytes_down: 0,
+            recorded_seq: thala_domain::ids::Seq(1),
+        }
+    }
+
+    fn answer_call(proxy: Option<&str>, started: u64) -> JudgmentProviderCallRecord {
+        JudgmentProviderCallRecord {
+            call_id: "jpc-1".into(),
+            provider_id: "jev".into(),
+            kind: thala_domain::judgment_provider::JudgmentProviderKind::Jev,
+            shadow: "shadow-1".into(),
+            attempt: 1,
+            outcome: JudgmentCallOutcomeKind::Answer,
+            http_status: Some(200),
+            started_unix_ms: started,
+            finished_unix_ms: started,
+            local_addr: Some("127.0.0.1:40000".into()),
+            proxy_event: proxy.map(str::to_owned),
+            endpoint_host: "api.typesafe.ai".into(),
+            model: "jev-latest".into(),
+            input_tokens: None,
+            output_tokens: None,
+            cost_micros: 0,
+            cost_estimated: false,
+            deferral: None,
+            recorded_seq: thala_domain::ids::Seq(1),
+        }
+    }
+
+    fn good_store() -> StoreFacts {
+        StoreFacts {
+            judgment_calls: Some(vec![answer_call(Some("pe-1"), NOW - 1_000)]),
+            judgment_proxy_events: Some(vec![proxy_event("pe-1", false, NOW - 1_000)]),
+            ..StoreFacts::default()
+        }
+    }
+
+    fn judgment_outcome(host: serde_json::Value, store: &StoreFacts) -> ReadinessOutcomeKind {
+        let host: HostFacts = serde_json::from_value(host).unwrap();
+        judgment_readiness(&host, store, Some(NOW)).0
+    }
+
+    #[test]
+    fn m5_pre1_judgment_item17_passes_only_with_store_facts() {
+        use ReadinessOutcomeKind::{Fail, Pass};
+        assert_eq!(judgment_outcome(judgment_host(), &good_store()), Pass);
+        // host 的結果 bool 不影響第 17 項。
+        let mut with_bool = judgment_host();
+        with_bool["judgment"] = serde_json::json!(true);
+        assert_eq!(
+            judgment_outcome(with_bool, &StoreFacts::default()),
+            Fail,
+            "只有 host bool、沒有 store facts 不得通過"
+        );
+    }
+
+    #[test]
+    fn m5_pre1_judgment_item17_missing_or_false_raw_fact_fails() {
+        use ReadinessOutcomeKind::Fail;
+        for field in [
+            "judgment_endpoint_strict",
+            "judgment_uid_present",
+            "judgment_proxy_uid_present",
+            "judgment_proxy_running",
+            "judgment_upstream_addrs",
+        ] {
+            let mut missing = judgment_host();
+            missing.as_object_mut().unwrap().remove(field);
+            assert_eq!(judgment_outcome(missing, &good_store()), Fail, "{field}");
+            if field != "judgment_upstream_addrs" {
+                let mut off = judgment_host();
+                off[field] = serde_json::json!(false);
+                assert_eq!(judgment_outcome(off, &good_store()), Fail, "{field}=false");
+            }
+        }
+        let mut wrong_addr = judgment_host();
+        wrong_addr["judgment_upstream_addrs"] = serde_json::json!(["198.51.100.1:443"]);
+        assert_eq!(judgment_outcome(wrong_addr, &good_store()), Fail);
+    }
+
+    #[test]
+    fn m5_pre1_judgment_item17_store_fact_counterexamples_fail() {
+        use ReadinessOutcomeKind::Fail;
+        let mutate = |f: &dyn Fn(&mut StoreFacts)| {
+            let mut store = good_store();
+            f(&mut store);
+            judgment_outcome(judgment_host(), &store)
+        };
+        assert_eq!(mutate(&|s| s.judgment_calls = None), Fail, "呼叫表讀不到");
+        assert_eq!(
+            mutate(&|s| s.judgment_proxy_events = None),
+            Fail,
+            "代理事件表讀不到"
+        );
+        assert_eq!(
+            mutate(&|s| s.judgment_calls = Some(vec![])),
+            Fail,
+            "沒有 answer"
+        );
+        assert_eq!(
+            mutate(&|s| s.judgment_calls = Some(vec![answer_call(None, NOW - 1_000)])),
+            Fail,
+            "answer 沒有代理事件"
+        );
+        assert_eq!(
+            mutate(
+                &|s| s.judgment_calls = Some(vec![answer_call(Some("pe-1"), NOW - 25 * 3_600_000)])
+            ),
+            Fail,
+            "answer 超過 24 小時"
+        );
+        assert_eq!(
+            mutate(&|s| s.judgment_proxy_events = Some(vec![proxy_event("pe-1", true, NOW)])),
+            Fail,
+            "answer 綁的是拒絕事件"
+        );
+        assert_eq!(
+            mutate(
+                &|s| s.judgment_proxy_events.as_mut().unwrap().push(proxy_event(
+                    "pe-2",
+                    true,
+                    NOW - 1_000
+                ))
+            ),
+            Fail,
+            "窗口內有拒絕列"
+        );
+        assert_eq!(
+            mutate(&|s| s.egress_samples.push(EgressSampleRecord {
+                job: None,
+                proto: "tcp".into(),
+                socket_state: "ESTABLISHED".into(),
+                observed_unix_ms: NOW - 1_000,
+                remote_addr: "192.0.2.9:443".into(),
+                uid: Some(23_013),
+            })),
+            Fail,
+            "judgment UID 繞過代理"
+        );
+        // 正例：窗口外的拒絕列與 loopback 的 judgment UID 連線不擋。
+        assert_eq!(
+            mutate(&|s| {
+                s.judgment_proxy_events.as_mut().unwrap().push(proxy_event(
+                    "pe-old",
+                    true,
+                    NOW - 25 * 3_600_000,
+                ));
+                s.egress_samples.push(EgressSampleRecord {
+                    job: None,
+                    proto: "tcp".into(),
+                    socket_state: "ESTABLISHED".into(),
+                    observed_unix_ms: NOW - 1_000,
+                    remote_addr: "127.0.0.1:18080".into(),
+                    uid: Some(23_013),
+                });
+            }),
+            ReadinessOutcomeKind::Pass
+        );
+        let host: HostFacts = serde_json::from_value(judgment_host()).unwrap();
+        assert_eq!(
+            judgment_readiness(&host, &good_store(), None).0,
+            Fail,
+            "無時間"
         );
     }
 

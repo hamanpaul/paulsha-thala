@@ -1834,7 +1834,26 @@ fn run_preflight(site: &Site, input: &str, json_format: bool) -> Output {
     child.wait_with_output().unwrap()
 }
 
+/// 第 17 項的 store facts：在測試 store 補一筆放行代理事件支撐的 answer（已有則不重補）。
+fn ensure_judgment_answer(site: &Site) {
+    let conn = Connection::open(&site.config.paths.state_db).unwrap();
+    conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+    let seeded: i64 = conn
+        .query_row("SELECT count(*) FROM judgment_provider_calls", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    if seeded == 0 {
+        seed_judgment_db(&conn, JudgmentDb::Answer);
+    }
+}
+
 fn preflight_host(site: &Site) -> Value {
+    ensure_judgment_answer(site);
+    preflight_host_facts(site)
+}
+
+fn preflight_host_facts(site: &Site) -> Value {
     let observed = unix_ms().saturating_sub(1_000);
     json!({
         "source_tree": site.tree,
@@ -1848,6 +1867,11 @@ fn preflight_host(site: &Site) -> Value {
         "issue_registry": registry_of(&site.base, &(1..=12).collect::<Vec<_>>()),
         "clock_skew_secs": -2.0,
         "judgment": true,
+        "judgment_endpoint_strict": true,
+        "judgment_uid_present": true,
+        "judgment_proxy_uid_present": true,
+        "judgment_proxy_running": true,
+        "judgment_upstream_addrs": ["203.0.113.5:443"],
         "jobs_per_item_p90": 125,
         "tokens_per_job_p90": 80,
         "egress_capture_conntrack_observed_unix_ms": observed,
@@ -2545,7 +2569,24 @@ fn m5_pre1_host_failures_and_frozen_rc_are_checked() {
             "flaky_prerequisite",
         ),
         ("clock_skew_secs", json!(2.001), "clock_skew"),
-        ("judgment", json!(false), "judgment_provider"),
+        ("judgment", json!(false), "credentials"),
+        (
+            "judgment_endpoint_strict",
+            json!(false),
+            "judgment_provider",
+        ),
+        ("judgment_uid_present", json!(false), "judgment_provider"),
+        (
+            "judgment_proxy_uid_present",
+            json!(false),
+            "judgment_provider",
+        ),
+        ("judgment_proxy_running", json!(false), "judgment_provider"),
+        (
+            "judgment_upstream_addrs",
+            json!(["198.51.100.1:443"]),
+            "judgment_provider",
+        ),
         ("source_tree", json!("different"), "rc_build_id"),
         (
             "build_id",
@@ -2624,6 +2665,60 @@ fn seed_judgment_db(conn: &Connection, db: JudgmentDb) {
         conn.execute_batch("DROP TABLE judgment_proxy_events;")
             .unwrap();
     }
+}
+
+/// F-PRE1 第 17 項：DB 部分由 daemon 以 store facts 判定（不接受 host bool）；逐情境反例。
+#[test]
+fn m5_pre1_judgment_provider_decided_from_store_facts() {
+    for (db, expect) in [
+        (JudgmentDb::Answer, "pass"),
+        (JudgmentDb::AnswerWithOldRefusedProxy, "pass"),
+        (JudgmentDb::NoAnswer, "fail"),
+        (JudgmentDb::AnswerWithRefusedProxy, "fail"),
+        (JudgmentDb::AnswerWithoutProxyTable, "fail"),
+    ] {
+        let site = Site::new(true);
+        record_egress_sample(&site, unix_ms());
+        let conn = Connection::open(&site.config.paths.state_db).unwrap();
+        conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        seed_judgment_db(&conn, db);
+        drop(conn);
+        // 即使 host 宣稱 judgment 通過，第 17 項也只看 store facts。
+        let mut host = preflight_host_facts(&site);
+        host["judgment"] = json!(true);
+        let output = run_preflight(&site, &host.to_string(), true);
+        let view: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            preflight_check(&view, "judgment_provider").0,
+            expect,
+            "{view}"
+        );
+    }
+}
+
+#[test]
+fn m5_pre1_judgment_provider_rejects_proxy_bypass_sample() {
+    let site = Site::new(true);
+    let host = preflight_host(&site);
+    let connection = thala_store::connection::open_path(Path::new(&site.config.paths.state_db))
+        .expect("open test store");
+    thala_store::write::record_egress_samples(
+        &connection,
+        &[EgressSampleRecord {
+            job: None,
+            proto: "tcp".into(),
+            socket_state: "ESTABLISHED".into(),
+            observed_unix_ms: unix_ms(),
+            remote_addr: "192.0.2.9:443".into(),
+            uid: Some(23_013),
+        }],
+    )
+    .unwrap();
+    let output = run_preflight(&site, &host.to_string(), true);
+    let view: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let (outcome, detail) = preflight_check(&view, "judgment_provider");
+    assert_eq!(outcome, "fail", "{detail}");
+    assert!(detail.contains("繞過"), "{detail}");
 }
 
 #[test]
@@ -2861,7 +2956,7 @@ exec(compile(program, "<container judgment check>", "exec"))
     assert_eq!(output.status.code(), Some(3));
     let view: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(view["ready"], false);
-    assert_eq!(preflight_check(&view, "judgment_provider").0, "fail");
+    assert_eq!(preflight_check(&view, "credentials").0, "fail");
 
     // 失敗鏈路 C：金鑰存在但 DB 沒有近期 answer，真正的檢查程式必須拒絕。
     let fail_facts_c = run_collector(repo_dir, Some(&host_dir), JudgmentDb::NoAnswer);
@@ -2876,7 +2971,7 @@ exec(compile(program, "<container judgment check>", "exec"))
     assert_eq!(output.status.code(), Some(3));
     let view: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(view["ready"], false);
-    assert_eq!(preflight_check(&view, "judgment_provider").0, "fail");
+    assert_eq!(preflight_check(&view, "credentials").0, "fail");
 
     // 失敗鏈路 D／E：窗口內有代理拒絕列、或代理事件表缺席，都必須關閉 judgment_provider。
     let judgment_blocked = |db: JudgmentDb, label: &str| {
@@ -2892,11 +2987,7 @@ exec(compile(program, "<container judgment check>", "exec"))
         assert_eq!(output.status.code(), Some(3), "{label}");
         let view: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(view["ready"], false, "{label}: {view}");
-        assert_eq!(
-            preflight_check(&view, "judgment_provider").0,
-            "fail",
-            "{label}"
-        );
+        assert_eq!(preflight_check(&view, "credentials").0, "fail", "{label}");
     };
     judgment_blocked(JudgmentDb::AnswerWithRefusedProxy, "窗口內的代理拒絕列");
     judgment_blocked(

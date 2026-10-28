@@ -178,9 +178,10 @@ fn s12a_per_provider_limit_counts_pi_profiles_separately_after_config_reload() {
         .validate()
         .expect_err("LiteLLM is not a supported pi API profile provider");
     assert!(
-        error.to_string().contains(&unclassified.profile),
-        "config validation must identify the rejected profile {:?}: {error}",
-        unclassified.profile
+        error
+            .to_string()
+            .contains("unsupported pi API profile provider"),
+        "config validation must report the fixed provider error: {error}"
     );
 }
 

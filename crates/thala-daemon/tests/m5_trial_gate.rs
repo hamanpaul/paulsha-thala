@@ -950,6 +950,138 @@ fn s18_1_freeze_install_refuses_second_active_and_bad_caps() {
 }
 
 #[test]
+fn s18_1_freeze_install_refuses_invalid_envelope_parameters() {
+    // F-FRZ1：移除任一包絡數值檢查，就會接受相應反例並寫入凍結列。
+    for route in [RouteVersionKind::Full, RouteVersionKind::NoCopilot] {
+        let site = Site::new(true);
+        let template = FreezeBundle::valid(&site);
+        for (case, envelope) in invalid_envelope_parameters(&template.freeze.envelope, route) {
+            let mut bundle = FreezeBundle::valid(&site);
+            bundle.freeze.route_version = route;
+            bundle.freeze.envelope = envelope;
+            bundle.signoffs = Some(json!([copilot_route_waiver()]));
+            bundle.reseal();
+            let (output, rows) = attempt(&site, &bundle);
+            assert_refused_without_row(&output, rows, &format!("{route:?}: {case}"));
+            assert!(String::from_utf8_lossy(&output.stderr).contains("envelope"));
+        }
+    }
+}
+
+/// owner 裁決的非法參數；Full 每列上限均須正值，NoCopilot 只豁免 copilot 列。
+fn invalid_envelope_parameters(
+    envelope: &TrialEnvelopeRecord,
+    route: RouteVersionKind,
+) -> Vec<(String, TrialEnvelopeRecord)> {
+    let mut cases = Vec::new();
+    for (field, value) in [
+        ("max_consecutive_429", 0),
+        ("warn_basis_points", 10_000),
+        ("warn_basis_points", 10_001),
+        ("suspend_basis_points", 0),
+        ("cooldown_secs", 0),
+    ] {
+        let mut wire = serde_json::to_value(envelope).unwrap();
+        wire[field] = json!(value);
+        cases.push((
+            format!("{field}={value}"),
+            serde_json::from_value(wire).unwrap(),
+        ));
+    }
+    for (index, row) in envelope.per_harness.iter().enumerate() {
+        if route == RouteVersionKind::NoCopilot && row.harness == HarnessKind::Copilot {
+            continue;
+        }
+        let mut invalid = envelope.clone();
+        invalid.per_harness[index].limit = match row.limit {
+            EnvelopeLimitKind::WeeklyQuotaBasisPoints(_) => {
+                EnvelopeLimitKind::WeeklyQuotaBasisPoints(0)
+            }
+            EnvelopeLimitKind::KiloTokens(_) => EnvelopeLimitKind::KiloTokens(0),
+            EnvelopeLimitKind::Requests(_) => EnvelopeLimitKind::Requests(0),
+        };
+        cases.push((format!("per_harness[{index}].limit=0"), invalid));
+    }
+    cases
+}
+
+#[test]
+fn m5_pre3_invalid_envelope_parameters_fail_for_draft_and_active_freeze() {
+    // F-PRE3：只在 install 驗證會漏掉草稿或既存的非法凍結；preflight 也必須拒絕。
+    for route in [RouteVersionKind::Full, RouteVersionKind::NoCopilot] {
+        let template_site = Site::new(true);
+        let template = FreezeBundle::valid(&template_site);
+        for (case, envelope) in invalid_envelope_parameters(&template.freeze.envelope, route) {
+            let site = Site::new(true);
+            let mut bundle = FreezeBundle::valid(&site);
+            bundle.freeze.route_version = route;
+            bundle.freeze.envelope = envelope;
+            bundle.reseal();
+            record_egress_sample(&site, unix_ms());
+            let mut host = preflight_host(&site);
+            host["freeze_draft"] = serde_json::to_value(&bundle.freeze).unwrap();
+            host["branch_protection_signoffs"]
+                .as_array_mut()
+                .unwrap()
+                .push(copilot_route_waiver());
+            for active in [false, true] {
+                if active {
+                    // 直接經既有 store API 模擬未經 CLI 檢查的既存凍結。
+                    install_freeze_direct(&site, &bundle.freeze);
+                    host.as_object_mut().unwrap().remove("freeze_draft");
+                }
+                let output = run_preflight(&site, &host.to_string(), true);
+                let view: Value = serde_json::from_slice(&output.stdout).unwrap();
+                let (outcome, detail) = preflight_check(&view, "quota_snapshot");
+                assert_eq!(
+                    outcome, "fail",
+                    "{route:?}: {case}, active={active}: {view}"
+                );
+                assert!(detail.contains("envelope"), "{case}: {detail}");
+                assert_eq!(output.status.code(), Some(3), "{case}: {output:?}");
+                assert_eq!(view["ready"], false, "{case}: {view}");
+                assert_eq!(freeze_rows(&site.config), i64::from(active));
+            }
+        }
+    }
+}
+
+#[test]
+fn s18_1_freeze_install_accepts_envelope_boundaries_and_no_copilot_zero_limit() {
+    for route in [RouteVersionKind::Full, RouteVersionKind::NoCopilot] {
+        let site = Site::new(true);
+        let mut bundle = FreezeBundle::valid(&site);
+        bundle.freeze.route_version = route;
+        bundle.freeze.envelope.max_consecutive_429 = 1;
+        bundle.freeze.envelope.cooldown_secs = 1;
+        bundle.freeze.envelope.warn_basis_points = 0;
+        bundle.freeze.envelope.suspend_basis_points = 1;
+        if route == RouteVersionKind::NoCopilot {
+            for row in &mut bundle.freeze.envelope.per_harness {
+                if row.harness == HarnessKind::Copilot {
+                    row.limit = EnvelopeLimitKind::Requests(0);
+                }
+            }
+        }
+        bundle.signoffs = Some(json!([copilot_route_waiver()]));
+        bundle.reseal();
+        let (output, rows) = attempt(&site, &bundle);
+        assert_installed(&output, rows, &format!("{route:?} 合法邊界"));
+        record_egress_sample(&site, unix_ms());
+        let mut host = preflight_host(&site);
+        host["branch_protection_signoffs"]
+            .as_array_mut()
+            .unwrap()
+            .push(copilot_route_waiver());
+        let output = run_preflight(&site, &host.to_string(), true);
+        assert_eq!(output.status.code(), Some(0), "{route:?}: {output:?}");
+        let view: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(preflight_check(&view, "quota_snapshot").0, "pass");
+        assert_eq!(view["ready"], true);
+    }
+}
+
+#[test]
 fn s18_1_freeze_binds_target_repo_branches_and_base_commit() {
     // 控制組：base＝RC source tree 的 commit、兩分支皆在 base、tier 表已載入。
     let site = Site::new(true);

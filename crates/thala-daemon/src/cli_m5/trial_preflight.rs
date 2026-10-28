@@ -497,9 +497,40 @@ pub(super) fn route_roster(route: RouteVersionKind) -> (Vec<AgentModel>, Vec<Age
     )
 }
 
-/// 每個凍結路由模型必須能唯一歸屬到一列包絡。
+/// 包絡數值須合法，且每個凍結路由模型必須能唯一歸屬到一列包絡。
 /// `model=None` 是同 harness 共用額度列，可成為多個模型各自唯一的匹配；若同時有共用列與模型列，則視為歧義。
 pub(super) fn route_envelope_violation(freeze: &MeasurementFreezeRecord) -> Option<String> {
+    let envelope = &freeze.envelope;
+    if envelope.max_consecutive_429 == 0 {
+        return Some("envelope max_consecutive_429 必須大於 0".into());
+    }
+    if envelope.suspend_basis_points == 0 {
+        return Some("envelope suspend_basis_points 必須大於 0".into());
+    }
+    if envelope.warn_basis_points >= envelope.suspend_basis_points {
+        return Some("envelope warn_basis_points 必須小於 suspend_basis_points".into());
+    }
+    if envelope.cooldown_secs == 0 {
+        return Some("envelope cooldown_secs 必須大於 0".into());
+    }
+    for (index, row) in envelope.per_harness.iter().enumerate() {
+        if freeze.route_version == RouteVersionKind::NoCopilot
+            && row.harness == HarnessKind::Copilot
+        {
+            continue;
+        }
+        if matches!(
+            row.limit,
+            EnvelopeLimitKind::WeeklyQuotaBasisPoints(0)
+                | EnvelopeLimitKind::KiloTokens(0)
+                | EnvelopeLimitKind::Requests(0)
+        ) {
+            return Some(format!(
+                "envelope per_harness 第 {} 列 limit 必須大於 0",
+                index + 1
+            ));
+        }
+    }
     let (builders, reviewers) = route_roster(freeze.route_version);
     let roster: BTreeSet<_> = builders.into_iter().chain(reviewers).collect();
     for model in roster {

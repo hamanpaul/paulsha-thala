@@ -904,6 +904,49 @@ fn m5_egr8_transform_short_connection_and_quic_parser_unit() {
 }
 
 #[test]
+fn m5_egr8_transform_rejects_events_without_original_timestamps() {
+    let env = StubEnv::new();
+    let stamped =
+        "[1729814400.010000] [NEW] tcp 6 src=172.17.0.2 dst=93.184.216.34 sport=45678 dport=443\n";
+    let unstamped_events = [
+        "[NEW] tcp 6 src=172.17.0.2 dst=203.0.113.10 sport=41111 dport=443\n",
+        "[DESTROY] udp 17 src=172.17.0.2 dst=203.0.113.10 sport=41111 dport=443\n",
+        "IP 172.17.0.2.53125 > 192.0.2.53.53: 123+ A? example.com. (28)\n",
+        "IP 172.17.0.2.42222 > 93.184.216.34.443: Client Hello, Server Name: example.com\n",
+    ];
+    let input_path = env._root_dir.path().join("unstamped.txt");
+    for prefix in ["", stamped] {
+        for event in unstamped_events {
+            let input = format!("{prefix}{event}");
+            fs::write(&input_path, &input).unwrap();
+            for source in ["-", input_path.to_str().unwrap()] {
+                let out = env.run_ctl_stdin(
+                    &[
+                        "m5",
+                        "egress-capture",
+                        "transform",
+                        "--session",
+                        "missing-timestamp",
+                        source,
+                    ],
+                    input.as_bytes(),
+                );
+                assert!(
+                    !out.status.success(),
+                    "missing timestamps must not borrow the conversion clock or a previous event's time: {input:?}, {out:?}"
+                );
+                assert!(
+                    !String::from_utf8_lossy(&out.stdout)
+                        .lines()
+                        .any(|line| line.trim_start().starts_with('{')),
+                    "a rejected batch must emit no partial evidence: {out:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn m5_egr_transform_dns_and_no_payload_leaked() {
     let env = StubEnv::new();
     let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR"))

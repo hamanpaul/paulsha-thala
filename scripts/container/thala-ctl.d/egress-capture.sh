@@ -519,7 +519,7 @@ thala_ctl_egress_capture_transform() {
 
   local py_script
   read -r -d '' py_script <<'PY' || true
-import sys, re, json, time
+import sys, re, json
 
 session = sys.argv[1] if len(sys.argv) > 1 else "default"
 input_path = sys.argv[2] if len(sys.argv) > 2 else "-"
@@ -533,10 +533,10 @@ else:
         sys.stderr.write(f"無法讀取輸入檔: {e}\n")
         sys.exit(1)
 
-def parse_ts(line, default_ms):
+def parse_ts(line):
     m = re.match(r'^\s*\[?(\d+(?:\.\d+)?|\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?|\d{2}:\d{2}:\d{2}(?:\.\d+)?)\]?\s*', line)
     if not m:
-        return default_ms, line
+        return None, line
     raw = m.group(1)
     rest = line[m.end():]
     try:
@@ -551,7 +551,12 @@ def parse_ts(line, default_ms):
             return int(val / 1000), rest
         return int(val), rest
     except Exception:
-        return default_ms, rest
+        return None, rest
+
+def require_ts(ts_ms):
+    if ts_ms is None:
+        sys.stderr.write("外連事件缺少有效的原始時間戳\n")
+        sys.exit(1)
 
 def format_addr(ip, port):
     if ":" in ip and not (ip.startswith("[") and ip.endswith("]")):
@@ -564,15 +569,11 @@ dns_records = []
 pending_snis = {}
 last_tcp_key = None
 
-now_ms = int(time.time() * 1000)
-
 for line in handle:
     line_clean = line.strip()
     if not line_clean:
         continue
-    ts_ms, rest = parse_ts(line_clean, now_ms)
-    if ts_ms > 0:
-        now_ms = ts_ms
+    ts_ms, rest = parse_ts(line_clean)
 
     # 1. DNS 查詢
     dns_m = re.search(
@@ -580,10 +581,11 @@ for line in handle:
         rest
     )
     if dns_m:
+        require_ts(ts_ms)
         src_ip, sport, dst_ip, dport = dns_m.group(1), dns_m.group(2), dns_m.group(3), dns_m.group(4)
         qname = dns_m.group(6).rstrip('.')
         dns_records.append({
-            "observed_unix_ms": ts_ms if ts_ms > 0 else now_ms,
+            "observed_unix_ms": ts_ms,
             "container_addr": format_addr(src_ip, sport),
             "remote_addr": format_addr(dst_ip, dport),
             "proto": "udp",
@@ -597,10 +599,12 @@ for line in handle:
     sni_m = re.search(r'(?:Server Name|server_name|SNI)[:=\s]+([a-zA-Z0-9_.-]+)', rest, re.IGNORECASE)
     ip_m = re.search(r'IP[6]?\s+([0-9a-fA-F:.]+)\.([0-9]+)\s+>\s+([0-9a-fA-F:.]+)\.([0-9]+)', rest)
     if ip_m and "53" not in (ip_m.group(2), ip_m.group(4)):
+        require_ts(ts_ms)
         src_ip, sport, dst_ip, dport = ip_m.group(1), ip_m.group(2), ip_m.group(3), ip_m.group(4)
         last_tcp_key = ("tcp", format_addr(src_ip, sport), format_addr(dst_ip, dport))
 
     if sni_m:
+        # 無時間戳的 SNI 附加行只補前一個封包的名稱，不建立事件或補時間。
         sni_val = sni_m.group(1).rstrip('.')
         key = last_tcp_key
         if key:
@@ -615,6 +619,7 @@ for line in handle:
         rest
     )
     if ct_m:
+        require_ts(ts_ms)
         ev_type = ct_m.group(1)
         p_cand = (ct_m.group(2) or "").lower()
         if p_cand in ("tcp", "udp"):
@@ -634,7 +639,7 @@ for line in handle:
             flow = active_flows.get(key)
             if not flow:
                 flow = {
-                    "observed_unix_ms": ts_ms if ts_ms > 0 else now_ms,
+                    "observed_unix_ms": ts_ms,
                     "container_addr": c_addr,
                     "remote_addr": r_addr,
                     "proto": proto,
@@ -654,7 +659,7 @@ for line in handle:
                 active_flows[key]["has_destroy"] = True
             else:
                 flow = {
-                    "observed_unix_ms": ts_ms if ts_ms > 0 else now_ms,
+                    "observed_unix_ms": ts_ms,
                     "container_addr": c_addr,
                     "remote_addr": r_addr,
                     "proto": proto,

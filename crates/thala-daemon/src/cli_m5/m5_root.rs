@@ -57,6 +57,9 @@ fn probe_leases(
 
     let leases =
         thala_store::facts::load_uid_leases(connection, false).map_err(|_| CliError::Store)?;
+    if leases.is_empty() {
+        return Err(CliError::Rejected("uid-probe 沒有有效租約可供檢查"));
+    }
     let mut rows = Vec::new();
     let mut clean = true;
     for lease in leases {
@@ -72,6 +75,7 @@ fn probe_leases(
             exists_in_root_view: std::fs::symlink_metadata(isolation).is_ok(),
             surface: PeerSurface::Input,
         });
+        peers.retain(|peer| peer.exists_in_root_view);
         let spec = ProbeSpec::for_lease(
             lease.uid,
             lease.gid,
@@ -189,6 +193,26 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let config = config(tmp.path());
         let connection = seed();
+        for path in [&config.paths.state_dir, &config.paths.isolation_root] {
+            fs::create_dir_all(path).unwrap();
+        }
+        for (job, attempt) in [("job-a", 2), ("job-b", 1)] {
+            let key = format!("{job}@{attempt}");
+            for root in [
+                &config.paths.job_home_root,
+                &config.paths.skill_mount_root,
+                &config.paths.attempt_objects_root,
+            ] {
+                fs::create_dir_all(Path::new(root).join(&key)).unwrap();
+            }
+            fs::create_dir_all(
+                Path::new(&config.paths.worktree_root)
+                    .join("claim-1")
+                    .join(job)
+                    .join(attempt.to_string()),
+            )
+            .unwrap();
+        }
         let capture = tmp.path().join("stdin.json");
         let fake = tmp.path().join("probe");
         fs::write(&fake, format!(
@@ -281,9 +305,65 @@ mod tests {
             probe_leases(&connection, &config, |_| Err(ProbeError::Timeout)),
             Err(CliError::Rejected(_))
         ));
+    }
+
+    // F-AUD11：沒有可驗證的有效租約時不得把空輸出當成通過。
+    #[test]
+    fn m5_aud11_uid_probe_without_active_leases_refuses() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = config(tmp.path());
         let empty = thala_store::connection::open_in_memory().unwrap();
-        let rows = probe_leases(&empty, &config, |_| panic!("無租約不執行探針")).unwrap();
-        assert!(rows.is_empty());
+        assert!(matches!(
+            probe_leases(&empty, &config, |_| panic!("無租約不執行探針")),
+            Err(CliError::Rejected(_))
+        ));
+    }
+
+    // F-ISO7／F-AUD11：尚未建立的 peer worktree 等路徑不應進入嘗試分母；
+    // 存在的 HOME、state 與 isolation 仍須送探針。只注入執行，不需 root。
+    #[test]
+    fn m5_iso7_uid_probe_filters_paths_missing_from_root_view() {
+        for (with_isolation, attempts) in [(false, 2), (true, 3)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let config = config(tmp.path());
+            let connection = seed();
+            fs::create_dir_all(&config.paths.state_dir).unwrap();
+            for key in ["job-a@2", "job-b@1"] {
+                fs::create_dir_all(Path::new(&config.paths.job_home_root).join(key)).unwrap();
+            }
+            if with_isolation {
+                fs::create_dir_all(&config.paths.isolation_root).unwrap();
+            }
+            let mut seen = Vec::new();
+            let output = probe_leases(&connection, &config, |spec| {
+                let peer = if spec.uid == 39991 { "job-b@1" } else { "job-a@2" };
+                let mut expected = vec![
+                    Path::new(&config.paths.job_home_root).join(peer),
+                    Path::new(&config.paths.state_dir).to_path_buf(),
+                ];
+                if with_isolation {
+                    expected.push(Path::new(&config.paths.isolation_root).to_path_buf());
+                }
+                assert!(spec.input.peers.iter().all(|peer| peer.exists_in_root_view));
+                let actual: Vec<_> = spec.input.peers.iter().map(|peer| Path::new(&peer.path)).collect();
+                assert_eq!(actual, expected, "只能探測 root 視角存在的路徑");
+                seen.push(spec.uid);
+                Ok(crate::probe_wire::parse_output(
+                    json!({"attempts": attempts, "denied": attempts, "leaked": [], "residue_found": 0})
+                        .to_string().as_bytes(),
+                ).unwrap())
+            }).expect("不存在的 peer 路徑不得造成誤拒絕");
+            assert_eq!(seen, [39991, 39992]);
+            let rows: Vec<Value> = output
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(rows.len(), 2);
+            for row in rows {
+                assert_eq!(row["attempts"], attempts);
+                assert_eq!(row["denied"], attempts);
+            }
+        }
     }
 
     #[test]

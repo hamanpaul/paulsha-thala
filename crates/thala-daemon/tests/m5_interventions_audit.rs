@@ -1175,6 +1175,41 @@ fn m5_wit2_duplicate_detection_key_treated_as_existing() {
     assert_eq!(specs_hits, 1, "same detection must not duplicate");
 }
 
+/// 審查 #4：非唯一鍵的約束錯誤（此處為 BEFORE INSERT 的 RAISE(ABORT)，extended code 非 UNIQUE）
+/// 不得被當成「已存在」略過；掃描必須回 Err，且不留下該偵測的列。
+#[test]
+fn m5_wit2_non_unique_constraint_error_propagates() {
+    let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
+    let config = common::cli::config(&runtime).expect("build injected CLI config");
+    seed_claim(&runtime, &config, "claim-w2d");
+    let store = thala_store::connection::open_path(common::cli::state_db(&config))
+        .expect("open isolated state read-write");
+    assert!(witness_scan_once(&store, now_unix())
+        .expect("witness scan")
+        .is_empty());
+    direct_connection(&config)
+        .execute(
+            "INSERT INTO specs(spec_id, version, content_json, content_digest, derived_from_candidate_id, created_seq)
+             VALUES ('direct-w2d', 1, '{}', 'direct-digest', NULL, 999)",
+            [],
+        )
+        .expect("direct insert");
+    store
+        .execute_batch(
+            "CREATE TEMP TRIGGER m5_wit2d_reject BEFORE INSERT ON interventions
+             WHEN NEW.detection_key IS NOT NULL
+             BEGIN SELECT RAISE(ABORT, 'm5 test rejects witness row'); END;",
+        )
+        .expect("reject trigger");
+
+    let result = witness_scan_once(&store, now_unix());
+    assert!(
+        matches!(result, Err(StoreError::Sqlite(_))),
+        "non-unique constraint error must propagate, got {result:?}"
+    );
+    assert!(detected_rows(&config).is_empty());
+}
+
 /// 發現 #7b：daemon 巡迴與 `report` 兩個掃描並行時都不因去重撞鍵回 Err，且同一偵測只寫一列。
 ///
 /// 模擬規格 §6.6 第 4 點與 finding #7a／#7b：兩個各自獨立的連線（對應 daemon 每 60 秒巡迴與

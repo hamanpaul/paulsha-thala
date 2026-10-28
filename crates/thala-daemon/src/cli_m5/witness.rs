@@ -71,33 +71,46 @@ pub fn witness_scan_once(
             decision: None,
             op_id: None,
             signoff: None,
-            detection_key: Some(key),
+            detection_key: Some(key.clone()),
             occurred_unix: now_unix,
             recorded_unix: now_unix,
             recorded_seq: Seq(0),
         };
         // §6.6 第 4 點：detection_key 唯一索引去重。同一偵測若在兩次掃描之間已由其他連線
         // 寫入（或 existing_keys 漏記），寫入會撞上唯一索引；視為「已存在」並繼續，
-        // 不讓整次掃描回 Err（finding r5-7a）。
+        // 不讓整次掃描回 Err（finding r5-7a）。其他約束錯誤不在此略過（審查 #4）。
         match record_intervention(conn_write, &record, None) {
             Ok(_) => {}
-            Err(conflict) if is_unique_key_conflict(&conflict) => continue,
+            Err(conflict) if is_existing_detection(conn_write, &conflict, &key)? => continue,
             Err(e) => return Err(e),
         }
     }
     Ok(verdicts)
 }
 
-/// 底層 SQLite 錯誤是否為唯一索引／唯一鍵衝突（`SQLITE_CONSTRAINT_UNIQUE`）。
+/// 寫入失敗是否屬於「同一 `detection_key` 已存在」（審查 #4）。
 ///
-/// 只用在 witness 自動列寫入：`interventions` 的 `detection_key` 是唯一索引，
-/// 只有這一路寫入會撞上。其他 ConstraintViolation（PRIMARY KEY 等）在本函式呼叫點不存在。
-fn is_unique_key_conflict(err: &StoreError) -> bool {
-    matches!(
+/// 只有兩個條件同時成立才視為已存在：extended code 為 `SQLITE_CONSTRAINT_UNIQUE`（唯一索引衝突，
+/// 排除 PRIMARY KEY、FK、CHECK、trigger RAISE 等其他約束錯誤），且重查確認該 `detection_key` 已有列。
+fn is_existing_detection(
+    conn: &Connection,
+    err: &StoreError,
+    key: &str,
+) -> Result<bool, StoreError> {
+    let unique_conflict = matches!(
         err,
         StoreError::Sqlite(rusqlite::Error::SqliteFailure(e, _))
-        if e.code == rusqlite::ErrorCode::ConstraintViolation
-    )
+            if e.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+    );
+    if !unique_conflict {
+        return Ok(false);
+    }
+    let count: i64 = conn.query_row(
+        "SELECT count(*) FROM interventions WHERE detection_key = ?1",
+        [key],
+        |row| row.get(0),
+    )?;
+    Ok(count > 0)
 }
 
 /// 不符摘要（介入列的 detail；只含表名、種類與數值，不含憑證或路徑）。
@@ -145,5 +158,69 @@ fn mismatch_name(kind: WitnessMismatchKind) -> &'static str {
         WitnessMismatchKind::RowsRemoved => "rows_removed",
         WitnessMismatchKind::CounterMissing => "counter_missing",
         WitnessMismatchKind::RowidGapGrew => "rowid_gap_grew",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::ffi;
+
+    use super::*;
+
+    fn constraint_error(extended_code: i32) -> StoreError {
+        StoreError::Sqlite(rusqlite::Error::SqliteFailure(
+            ffi::Error {
+                code: ffi::ErrorCode::ConstraintViolation,
+                extended_code,
+            },
+            None,
+        ))
+    }
+
+    fn insert_detection(conn: &Connection, key: &str) {
+        conn.execute(
+            "INSERT INTO interventions(intervention_id, claim_id, freeze_digest, taxonomy_revision,
+               kind, source, actions_json, detail, decision_id, op_id, signoff, detection_key,
+               occurred_unix, recorded_unix, recorded_seq)
+             VALUES ('int-unit', NULL, NULL, 'test-rev', 'break_glass', 'detected_by_witness',
+               '[\"direct_db\"]', 'unit detection', NULL, NULL, NULL, ?1, 1, 1, 0)",
+            [key],
+        )
+        .expect("insert detection row");
+    }
+
+    /// 審查 #4：只有唯一鍵衝突且該鍵已有列，才視為已存在。
+    #[test]
+    fn unique_conflict_on_existing_key_counts_as_existing() {
+        let conn = thala_store::connection::open_in_memory().expect("migrated in-memory store");
+        insert_detection(&conn, "witness:specs:1:2");
+        let err = constraint_error(ffi::SQLITE_CONSTRAINT_UNIQUE);
+        assert!(is_existing_detection(&conn, &err, "witness:specs:1:2").expect("recheck"));
+    }
+
+    /// 唯一鍵衝突但該鍵沒有列：不是「已存在」，必須回 Err 而非略過。
+    #[test]
+    fn unique_conflict_without_existing_key_propagates() {
+        let conn = thala_store::connection::open_in_memory().expect("migrated in-memory store");
+        let err = constraint_error(ffi::SQLITE_CONSTRAINT_UNIQUE);
+        assert!(!is_existing_detection(&conn, &err, "witness:specs:1:2").expect("recheck"));
+    }
+
+    /// 非唯一鍵的約束錯誤（PRIMARY KEY、CHECK、trigger RAISE 等）即使鍵已存在也不略過。
+    #[test]
+    fn non_unique_constraint_on_existing_key_propagates() {
+        let conn = thala_store::connection::open_in_memory().expect("migrated in-memory store");
+        insert_detection(&conn, "witness:specs:1:2");
+        for extended in [
+            ffi::SQLITE_CONSTRAINT_PRIMARYKEY,
+            ffi::SQLITE_CONSTRAINT_CHECK,
+            ffi::SQLITE_CONSTRAINT_TRIGGER,
+        ] {
+            let err = constraint_error(extended);
+            assert!(
+                !is_existing_detection(&conn, &err, "witness:specs:1:2").expect("recheck"),
+                "extended={extended}"
+            );
+        }
     }
 }

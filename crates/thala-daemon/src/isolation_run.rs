@@ -1100,6 +1100,39 @@ pub(crate) mod tests {
         assert_eq!(record.denied, 2);
         assert_eq!(record.uid, 39999);
         assert_eq!(probe_row_count(&connection), 1);
+
+        // schema 拒收不只回 Err／不寫列；由 before_agent_allows_spawn 回報的 doctor 必須是
+        // ProbeResultRejected（F-ISO4 的 doctor 斷言）。走與 §9.1(6) 啟動邊界同一條路徑。
+        {
+            use thala_domain::ids::ClaimId;
+            use thala_domain::projection::DoctorKind;
+            let dir = tempfile::tempdir().expect("tempdir");
+            let connection = seeded_connection();
+            seed_lease(&connection, "job-1:1", "job-1", 39_999, false);
+            let config = peer_config(dir.path());
+            write_probe_launch(&config, &job());
+            let _override = override_probe_binary_for_test(Some(fake_probe(
+                dir.path(),
+                r#"echo '{"attempts":1,"denied":1,"leaked":[],"residue_found":0,"extra":1}'"#,
+            )));
+            let claim = ClaimId::from("claim-1");
+            let mut doctor = Vec::new();
+            let allow =
+                before_agent_allows_spawn(&connection, &config, &job(), &claim, &mut doctor);
+            assert!(!allow, "schema 錯誤必須拒絕啟動");
+            assert!(
+                doctor
+                    .iter()
+                    .any(|entry| entry.kind == DoctorKind::ProbeResultRejected),
+                "schema 拒收應記 ProbeResultRejected：{doctor:?}"
+            );
+            assert!(
+                doctor
+                    .iter()
+                    .all(|entry| entry.kind != DoctorKind::IsolationLeak),
+                "schema 拒收只應記 ProbeResultRejected，不混入 IsolationLeak：{doctor:?}"
+            );
+        }
     }
 
     /// F-ISO9（daemon 側）：job HOME 內預放偽造 probe-result.json，探針真實結果經 pipe 回來 →

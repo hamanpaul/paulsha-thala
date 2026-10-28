@@ -2686,6 +2686,76 @@ fn m5_egr2_launch_records_allowlist_for_copilot_and_gate_jobs() {
         .is_empty());
 }
 
+// F-EGR2（real-launch 接線，審查 #14 / finding #14）：`launch_ready_jobs` 必須把白名單解析寫入
+// `egress_resolutions`。本斷言走真正的 launch （`record_launch_allowlist` 在 launch 主體內呼叫），
+// 不用 `record_launch_allowlist_for_test` 接線——若從 launch 刪除該呼叫，本測試會因 egress_resolutions
+// 缺列而紅。fixture 的 ready job 即為 Codex（同 `ready_launch_fixture` 的既定 harness）。
+#[test]
+fn m5_egr2_launch_ready_jobs_records_allowlist() {
+    use std::collections::BTreeMap;
+    use thala_daemon::launch::launch_ready_jobs;
+    use thala_domain::agent::{HarnessKind, LoginState};
+    use thala_domain::job::JobIsolation;
+    use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
+    use thala_store::facts::{load_claim_facts, load_egress_resolutions};
+
+    let (_runtime, mut config, connection, ready) = common::launch_recovery::ready_launch_fixture();
+
+    // Codex 白名單含迴路位址；解析成功不阻達 launch。
+    config.egress_allowlist = BTreeMap::from([(HarnessKind::Codex, vec!["localhost".to_owned()])]);
+
+    let facts = load_claim_facts(&connection, &ready.claim).unwrap();
+    let mut discovery = match &facts.snapshots[&SnapshotKind::AgentCapability].body {
+        SnapshotBody::AgentCapability { discovered, .. } => discovered[0].clone(),
+        _ => panic!("fixture must have discovery"),
+    };
+    discovery.login = LoginState::LoggedIn;
+
+    let process_tree = common::launch::TestProcessTree::new();
+    let mut wrappers = Vec::new();
+    let mut doctor = Vec::new();
+    let refresh = launch_ready_jobs(
+        &config,
+        &connection,
+        "ri-egr2-launch",
+        Some(JobIsolation::SameUidOptIn),
+        &BTreeMap::from([(HarnessKind::Codex, discovery)]),
+        &mut doctor,
+        &mut wrappers,
+        &process_tree,
+    )
+    .unwrap();
+    for wrapper in &mut wrappers {
+        assert!(wrapper.wait().unwrap().success());
+    }
+    assert!(
+        refresh.is_empty(),
+        "egress allowlist 紀錄不得觸發 discovery 重載"
+    );
+    assert_eq!(
+        process_tree.spawn_count(),
+        1,
+        "Codex job 須成功 spawn：{doctor:?}"
+    );
+
+    // launch 把白名單解析寫入 store（§9.3 第 2 點）。若 launch 不再呼叫 resolve_and_record_allowlist，
+    // 此處列數為 0 而測試紅。
+    let rows = load_egress_resolutions(&connection, Some(&ready.r#ref)).unwrap();
+    assert_eq!(
+        rows.len(),
+        1,
+        "launch 須寫入一列 egress_resolutions：{rows:?}"
+    );
+    assert_eq!(rows[0].harness, HarnessKind::Codex);
+    assert!(
+        rows[0]
+            .ips
+            .iter()
+            .any(|ip| ip == "127.0.0.1" || ip == "::1"),
+        "localhost 須解析到迴路位址：{rows:?}"
+    );
+}
+
 // F-EGR4 `m5_egr4_attribution_by_leased_uid_not_cross_job`（單元層）：兩 job 同時各自連線 → 樣本依租約 uid
 // 各自歸因；host 事件若能以樣本區分就只記到對應 job（不串號）；無樣本可區分者記到所有 active job（寧誤報）。
 #[test]

@@ -410,7 +410,12 @@ if not isinstance(routes, dict):
     print("fail")
     sys.exit(0)
 
-expected_points = ("claim_spec", "stage_plan", "stage_gate", "ship_candidate")
+expected_points = (
+    "agent_model_selection",
+    "sizing_and_usage_forecast",
+    "cost_control_option_evaluation",
+    "model_capability_evidence",
+)
 if not all(routes.get(p) == "jev" for p in expected_points):
     print("fail")
     sys.exit(0)

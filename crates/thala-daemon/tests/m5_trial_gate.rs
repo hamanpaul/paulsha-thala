@@ -2680,8 +2680,8 @@ fn m5_pre1_collector_to_real_cli_success_and_failure() {
             json!({
                 "judgment_providers": [{"monthly_cost_cap_micros": 1}],
                 "shadow_routes": {
-                    "claim_spec": "jev", "stage_plan": "jev",
-                    "stage_gate": "jev", "ship_candidate": "jev"
+                    "agent_model_selection": "jev", "sizing_and_usage_forecast": "jev",
+                    "cost_control_option_evaluation": "jev", "model_capability_evidence": "jev"
                 }
             })
             .to_string(),

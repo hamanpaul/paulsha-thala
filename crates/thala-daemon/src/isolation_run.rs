@@ -525,7 +525,7 @@ pub fn override_probe_binary_for_test(binary: Option<PathBuf>) -> impl Drop {
 }
 
 /// §9.1(6)：BeforeAgent 可繼續 spawn 時回 true。失敗、逾時、schema 拒收、洩漏或殘留回 false，
-/// 並把 doctor 寫進呼叫者的清單與 `daemon-doctor.json`。不寫假的 `isolation_probes` 列。
+/// 並把 doctor 寫進呼叫者的清單（不碰 `daemon-doctor.json`）。不寫假的 `isolation_probes` 列。
 pub(crate) fn before_agent_allows_spawn(
     connection: &Connection,
     config: &DaemonConfig,
@@ -569,30 +569,18 @@ pub(crate) fn before_agent_allows_spawn(
         "[thala] before-agent isolation probe refused spawn for {}@{}: {}",
         job.job, job.attempt, entry.detail
     );
-    record_before_agent_doctor(config, doctor_entries, entry);
+    record_before_agent_doctor(doctor_entries, entry);
     false
 }
 
-/// 合併既有 `daemon-doctor.json`，避免蓋掉無關條目。寫入失敗仍拒絕 spawn。
+/// 只併入呼叫者的行程內清單（外層 tick 於寫 `daemon-doctor.json` 時一併落地）；不讀改寫共用檔，
+/// 避免與其他寫入者競爭。持久事實由 [`store_derived_doctor_entries`] 每輪從 store 推導。
 fn record_before_agent_doctor(
-    config: &DaemonConfig,
     doctor_entries: &mut Vec<thala_domain::projection::DoctorEntry>,
     entry: thala_domain::projection::DoctorEntry,
 ) {
     if !doctor_entries.contains(&entry) {
-        doctor_entries.push(entry.clone());
-    }
-    let state_dir = Path::new(&config.paths.state_dir);
-    let path = state_dir.join("daemon-doctor.json");
-    let mut stored: Vec<thala_domain::projection::DoctorEntry> = fs::read(&path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default();
-    if !stored.contains(&entry) {
-        stored.push(entry);
-        if let Err(error) = crate::envelope_io::write_doctor_entries(state_dir, &stored) {
-            eprintln!("[thala] before-agent isolation doctor write failed: {error}");
-        }
+        doctor_entries.push(entry);
     }
 }
 
@@ -1739,7 +1727,7 @@ pub(crate) mod tests {
     #[test]
     fn m5_iso5_before_agent_stop_the_line_refuses_launch() {
         use thala_domain::ids::ClaimId;
-        use thala_domain::projection::{DoctorEntry, DoctorKind};
+        use thala_domain::projection::DoctorKind;
 
         let _guard = SCRIPT_LOCK
             .lock()
@@ -1758,17 +1746,21 @@ pub(crate) mod tests {
             let mut doctor = Vec::new();
             let allow =
                 before_agent_allows_spawn(&connection, &config, &job(), &claim, &mut doctor);
-            let stored: Vec<DoctorEntry> =
-                fs::read(Path::new(&config.paths.state_dir).join("daemon-doctor.json"))
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-                    .unwrap_or_default();
-            (allow, doctor, stored, probe_row_count(&connection))
+            // 共用 daemon-doctor.json 由外層 tick 單獨寫入；本函式不得建立或改寫它。
+            let doctor_file_written = Path::new(&config.paths.state_dir)
+                .join("daemon-doctor.json")
+                .exists();
+            (
+                allow,
+                doctor,
+                doctor_file_written,
+                probe_row_count(&connection),
+            )
         };
 
         {
             let dir = tempfile::tempdir().expect("tempdir");
-            let (allow, doctor, stored, rows) = run(dir.path(), None);
+            let (allow, doctor, doctor_file_written, rows) = run(dir.path(), None);
             assert!(!allow, "探針缺失必須拒絕啟動");
             assert!(
                 doctor.iter().any(|entry| {
@@ -1777,17 +1769,12 @@ pub(crate) mod tests {
                 }),
                 "探針缺失應記 IsolationLeak：{doctor:?}"
             );
-            assert!(
-                stored
-                    .iter()
-                    .any(|entry| entry.kind == DoctorKind::IsolationLeak),
-                "doctor 必須寫入 daemon-doctor.json：{stored:?}"
-            );
+            assert!(!doctor_file_written, "不得讀改寫共用 daemon-doctor.json");
             assert_eq!(rows, 0, "探針失敗不得寫 isolation_probes");
         }
         {
             let dir = tempfile::tempdir().expect("tempdir");
-            let (allow, doctor, stored, rows) = run(
+            let (allow, doctor, doctor_file_written, rows) = run(
                 dir.path(),
                 Some(
                     r#"echo '{"attempts":1,"denied":0,"leaked":["/peer/secret"],"residue_found":0}'"#,
@@ -1800,9 +1787,7 @@ pub(crate) mod tests {
                 }),
                 "洩漏路徑必須進 doctor：{doctor:?}"
             );
-            assert!(stored
-                .iter()
-                .any(|entry| entry.kind == DoctorKind::IsolationLeak));
+            assert!(!doctor_file_written, "不得讀改寫共用 daemon-doctor.json");
             assert_eq!(rows, 1, "成功回報的洩漏列必須留下");
         }
         {

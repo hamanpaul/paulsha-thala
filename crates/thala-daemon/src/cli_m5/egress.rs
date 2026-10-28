@@ -1,7 +1,8 @@
 //! WP8：host 證據只經 stdin 進 CLI；daemon 不讀取或掛載 host audit/egress。
 //! launch 白名單解析讀自 store 的 `egress_resolutions`（root daemon 寫入）。
 //! 判定與 egress_suspect 寫入 store 的 `egress_verdicts`（append-only；同 session／job 判定未變不重寫），
-//! job 的 egress_suspect 由該表歷史推導；doctor 仍沿用既有 state/daemon-doctor.json 載體。
+//! job 的 egress_suspect 由該表歷史推導；doctor 的 `UnexpectedEgress` 由 daemon 每輪從該表推導
+//! （`isolation_run::store_derived_doctor_entries`），本 CLI 不讀寫共用的 `daemon-doctor.json`。
 
 use std::collections::BTreeSet;
 use std::io::{self, Read};
@@ -10,10 +11,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use thala_domain::agent::HarnessKind;
+use thala_domain::ids::JobId;
 use thala_domain::ids::Seq;
-use thala_domain::ids::{ClaimId, JobId};
 use thala_domain::job::JobRef;
-use thala_domain::projection::{DoctorEntry, DoctorKind};
 use thala_domain::trial::{EgressHostEventRecord, EgressVerdict, EgressVerdictRecord};
 
 use crate::cli::CliError;
@@ -113,7 +113,6 @@ pub(super) fn run(args: &[String], config: &DaemonConfig) -> Result<String, CliE
             ))
         })
         .map_err(|_| CliError::Store)?;
-    let state = Path::new(&config.paths.state_dir);
     // 歷史判定（同一 snapshot）：job 的 egress_suspect 為歷史任一列為真即維持。
     let history =
         thala_store::facts::load_egress_verdicts(&tx, None).map_err(|_| CliError::Store)?;
@@ -135,10 +134,8 @@ pub(super) fn run(args: &[String], config: &DaemonConfig) -> Result<String, CliE
         .fold(None, |acc: Option<(u64, u64)>, t| {
             Some(acc.map_or((t, t), |(lo, hi)| (lo.min(t), hi.max(t))))
         });
-    let mut doctors: Vec<DoctorEntry> =
-        read_optional(&state.join("daemon-doctor.json"))?.unwrap_or_default();
     for row in rows {
-        let (id, attempt, claim, harness, started, terminal, job_state) =
+        let (id, attempt, _claim, harness, started, terminal, job_state) =
             row.map_err(|_| CliError::Store)?;
         let job = JobRef {
             job: JobId::from(id.clone()),
@@ -192,14 +189,6 @@ pub(super) fn run(args: &[String], config: &DaemonConfig) -> Result<String, CliE
         )
         .map_err(|_| CliError::Store)?;
         let suspect = suspicious(&verdict) || was_suspect(&job);
-        if suspicious(&verdict) {
-            add_doctor(
-                &mut doctors,
-                Some(ClaimId::from(claim)),
-                Some(job.clone()),
-                &verdict,
-            )?;
-        }
         windows.push((job.clone(), start, end));
         report.jobs.push(JobVerdict {
             job,
@@ -221,14 +210,9 @@ pub(super) fn run(args: &[String], config: &DaemonConfig) -> Result<String, CliE
     if report.container.is_empty() {
         report.container.push(EgressVerdict::Clean);
     }
-    for verdict in &report.container {
-        if suspicious(verdict) {
-            add_doctor(&mut doctors, None, None, verdict)?;
-        }
-    }
     drop(statement);
     tx.commit().map_err(|_| CliError::Store)?;
-    // 先寫判定（失敗時不留 doctor 以外的半套狀態），已記錄且未變者不重寫（冪等）。
+    // 先寫判定，已記錄且未變者不重寫（冪等）。
     let recorded_unix = now_ms / 1000;
     let mut fresh = Vec::new();
     for v in &report.jobs {
@@ -269,9 +253,6 @@ pub(super) fn run(args: &[String], config: &DaemonConfig) -> Result<String, CliE
         .map_err(|_| CliError::Store)?;
         thala_store::write::record_egress_verdicts(&writer, &fresh).map_err(|_| CliError::Store)?;
     }
-    if !doctors.is_empty() {
-        envelope_io::write_doctor_entries(state, &doctors).map_err(|_| CliError::Io)?;
-    }
     let output = serde_json::to_string_pretty(&report).map_err(|_| CliError::Io)?;
     if report
         .jobs
@@ -283,14 +264,6 @@ pub(super) fn run(args: &[String], config: &DaemonConfig) -> Result<String, CliE
         return Err(CliError::Rejected("外連判定非 Clean；已記錄結果"));
     }
     Ok(output)
-}
-
-fn read_optional<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, CliError> {
-    match envelope_io::read_json(path) {
-        Ok(value) => Ok(Some(value)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(_) => Err(CliError::Io),
-    }
 }
 
 fn record(
@@ -323,25 +296,4 @@ fn suspicious(verdict: &EgressVerdict) -> bool {
         verdict,
         EgressVerdict::Violation { .. } | EgressVerdict::JudgmentProxyBypass { .. }
     )
-}
-
-fn add_doctor(
-    entries: &mut Vec<DoctorEntry>,
-    claim: Option<ClaimId>,
-    job: Option<JobRef>,
-    verdict: &EgressVerdict,
-) -> Result<(), CliError> {
-    let entry = DoctorEntry {
-        kind: DoctorKind::UnexpectedEgress,
-        claim,
-        job,
-        detail: format!(
-            "error: egress_suspect：{}",
-            serde_json::to_string(verdict).map_err(|_| CliError::Io)?
-        ),
-    };
-    if !entries.contains(&entry) {
-        entries.push(entry);
-    }
-    Ok(())
 }

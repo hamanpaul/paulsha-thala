@@ -90,6 +90,14 @@ impl Fixture {
         thala_store::facts::load_egress_verdicts(&connection, Some("session-1")).unwrap()
     }
 
+    /// daemon 每輪由 store 推導的 doctor 條目（CLI 本身不寫 `daemon-doctor.json`）。
+    #[cfg(unix)]
+    fn derived_doctor(&self) -> Vec<thala_domain::projection::DoctorEntry> {
+        let connection =
+            thala_store::connection::open_path(Path::new(&self.config().paths.state_db)).unwrap();
+        thala_daemon::isolation_run::store_derived_doctor_entries(&connection)
+    }
+
     /// 由 store 的 `egress_verdicts` 還原 session 最新判定（取代舊 state/egress-verdicts 檔）。
     fn verdict(&self) -> Value {
         let rows = self.rows();
@@ -127,17 +135,24 @@ fn m5_egr1_cli_violation_persists_suspect_and_doctor_idempotently() {
             verdict["jobs"][0]["verdict"]["violation"]["hosts"],
             json!(["evil.example"])
         );
-        let doctor: Value =
-            serde_json::from_slice(&fs::read(f.state("daemon-doctor.json")).unwrap()).unwrap();
-        let entries: Vec<_> = doctor
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|e| e["kind"] == "unexpected_egress")
-            .collect();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0]["job"], json!({"job":"job", "attempt":1}));
-        assert_eq!(entries[0]["claim"], "claim");
+        assert!(
+            !f.state("daemon-doctor.json").exists(),
+            "CLI 不得讀改寫共用 daemon-doctor.json"
+        );
+        #[cfg(unix)]
+        {
+            let doctor = f.derived_doctor();
+            let entries: Vec<_> = doctor
+                .iter()
+                .filter(|e| e.kind == thala_domain::projection::DoctorKind::UnexpectedEgress)
+                .collect();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(
+                serde_json::to_value(&entries[0].job).unwrap(),
+                json!({"job":"job", "attempt":1})
+            );
+            assert_eq!(entries[0].claim.as_ref().map(AsRef::as_ref), Some("claim"));
+        }
     }
 }
 
@@ -259,10 +274,16 @@ fn m5_egr12_cli_detects_container_violation_outside_job_window() {
         report["container"][0]["violation"]["hosts"],
         json!(["evil.example"])
     );
-    let entries: Value =
-        serde_json::from_slice(&fs::read(f.state("daemon-doctor.json")).unwrap()).unwrap();
-    assert_eq!(entries[0]["kind"], "unexpected_egress");
-    assert_eq!(entries[0]["job"], Value::Null);
+    assert!(!f.state("daemon-doctor.json").exists());
+    #[cfg(unix)]
+    {
+        let entries = f.derived_doctor();
+        assert_eq!(
+            entries[0].kind,
+            thala_domain::projection::DoctorKind::UnexpectedEgress
+        );
+        assert!(entries[0].job.is_none());
+    }
 }
 
 #[test]

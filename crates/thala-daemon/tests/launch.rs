@@ -52,6 +52,7 @@ fn s12a_per_provider_limit_counts_pi_profiles_separately_after_config_reload() {
         ..original.clone()
     };
     let unclassified = ApiProfileRecord {
+        profile: "litellm".into(),
         endpoint: ApiEndpointKind::LiteLlm,
         ..original.clone()
     };
@@ -61,9 +62,6 @@ fn s12a_per_provider_limit_counts_pi_profiles_separately_after_config_reload() {
         ("duplicate", vec![original.clone(), original.clone()], 0),
         ("invalid", vec![invalid], 0),
         ("classified", vec![original.clone()], 0),
-        // LiteLLM（Unclassified）不是 pi 的合法 endpoint：§9.4／D-14／Q-B12(a)，pi_provider_flag
-        // 回 None → config_invalid。expect 零 spawn（fail-closed）。
-        ("unclassified", vec![unclassified], 0),
     ] {
         let (runtime, mut config, seed_connection, ready) =
             common::launch_recovery::ready_launch_fixture();
@@ -154,17 +152,13 @@ fn s12a_per_provider_limit_counts_pi_profiles_separately_after_config_reload() {
             assert!(jobs
                 .iter()
                 .any(|job| job.r#ref == ready.r#ref && job.state == JobState::Ready));
-            // 此案例的待啟動 job 是 claude（argv 無 `{provider}`）；設定含 LiteLLM profile 時由
-            // wrapper 載入設定拒絕，不經 `{provider}` 解析，故不斷言 refusal（pi 案例見下一個測試）。
-            if case != "unclassified" {
-                assert!(
-                    thala_store::facts::load_launch_refusals(&connection, &ready.claim)
-                        .unwrap()
-                        .iter()
-                        .any(|(job, _)| job == &ready.r#ref)
-                );
-            }
-            if case != "classified" && case != "unclassified" {
+            assert!(
+                thala_store::facts::load_launch_refusals(&connection, &ready.claim)
+                    .unwrap()
+                    .iter()
+                    .any(|(job, _)| job == &ready.r#ref)
+            );
+            if case != "classified" {
                 assert!(
                     doctor.iter().any(|entry| {
                         entry.kind == DoctorKind::AgentUnavailable
@@ -177,6 +171,17 @@ fn s12a_per_provider_limit_counts_pi_profiles_separately_after_config_reload() {
             }
         }
     }
+
+    let (_, mut config, _, _) = common::launch_recovery::ready_launch_fixture();
+    config.api_profiles = vec![unclassified.clone()];
+    let error = config
+        .validate()
+        .expect_err("LiteLLM is not a supported pi API profile provider");
+    assert!(
+        error.to_string().contains(&unclassified.profile),
+        "config validation must identify the rejected profile {:?}: {error}",
+        unclassified.profile
+    );
 }
 
 #[test]

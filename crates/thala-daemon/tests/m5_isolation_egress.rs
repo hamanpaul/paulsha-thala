@@ -3407,3 +3407,328 @@ fn m5_wp8_sampler_tick_throttles_and_survives_errors() {
 
     fs::set_permissions(&unreadable, Permissions::from_mode(0o644)).expect("restore chmod");
 }
+
+// 接線＋端到端（審查流程規則 3）：一條 daemon 級鏈，每一段只經正式路徑函式與真的 Core 行程：
+// 租約（uid_leases）→ cred_grant 只授予該 job 的憑證 → BeforeAgent 探針列與 BeforeAgent 摘要 →
+// 程序樹結束後 `uid_lease::tick` 寫 AgentExited 探針與摘要 → agent 結束後改 worktree →
+// 真的 Core（每 tick `m5_trial_sampler_tick` 取樣真 /proc/net、harvest 比對 BeforeHarvest 摘要）→
+// Failed(Sandbox)＋BreakGlass(DirectWorkspace) → 外連判定 → 租約釋放後憑證與 HOME 無殘留。
+// 租約 UID 用測試行程自己的 UID（非 root 無法 chown 到他人；UID 隔離本身由 WP18 root 步驟驗收）。
+// 任一段改成 no-op 都會讓對應斷言紅（見各段註解）。
+#[test]
+fn m5_chain_lease_cred_probe_sampler_digest_harvest_release() {
+    use std::collections::BTreeSet;
+    use std::net::{TcpListener, TcpStream};
+    use std::os::unix::fs::MetadataExt;
+
+    use thala_domain::agent::HarnessKind;
+    use thala_domain::intervention::JobCheckpointKind;
+    use thala_domain::job::{FailureClass, JobOutcome, LaunchRecord};
+    use thala_domain::projection::DoctorKind;
+    use thala_domain::trial::{EgressHostEventRecord, EgressVerdict, IsolationVerdict};
+
+    let own = fs::metadata("/proc/self").expect("self").uid();
+    if fs::metadata("/proc/self").expect("self").gid() != own {
+        eprintln!("略過：租約要求 uid==gid，本機行程 uid!=gid");
+        return;
+    }
+    let mut fixture =
+        common::harvest::CoreHarvestFixture::reviewer_for_core_confirm4("m5-chain-e2e");
+    fixture.config.deployment = thala_daemon::config::DeploymentKind::Container;
+    fixture.config.egress_sampling = true;
+    fixture.config.egress_allowlist =
+        std::collections::BTreeMap::from([(HarnessKind::Claude, vec!["localhost".to_owned()])]);
+    let relative = ".claude/.credentials.json";
+    fixture
+        .config
+        .harness_tables
+        .iter_mut()
+        .find(|table| table.harness == HarnessKind::Claude)
+        .expect("claude table")
+        .credential_files = vec![relative.into()];
+    let job = fixture.job.r#ref.clone();
+    let state = PathBuf::from(&fixture.config.paths.state_dir);
+    let config = fixture.config.clone();
+    let connection = &fixture.connection;
+    // job 的 worktree 登記在 worktree_root/<claim>/<job>/<attempt>（root daemon 的摘要只讀登記路徑）。
+    let worktree = Path::new(&config.paths.worktree_root)
+        .join(fixture.job.claim.as_ref())
+        .join(job.job.as_ref())
+        .join(job.attempt.to_string());
+    fs::create_dir_all(&worktree).unwrap();
+    wsd1_git(&worktree, &["init", "--quiet"]);
+    fs::write(worktree.join("tracked.txt"), "base\n").unwrap();
+    wsd1_git(&worktree, &["add", "--all"]);
+    wsd1_git(&worktree, &["commit", "--quiet", "-m", "base"]);
+    connection
+        .execute(
+            "INSERT INTO worktrees(worktree_id, job_id, attempt, claim_id, path, created_seq)
+             VALUES (?1, ?2, ?3, ?4, ?5, 100)",
+            rusqlite::params![
+                format!("{}:{}", job.job, job.attempt),
+                job.job.as_ref(),
+                job.attempt,
+                fixture.job.claim.as_ref(),
+                worktree.to_string_lossy()
+            ],
+        )
+        .unwrap();
+    // 裸 SQL 建立的登記補 witness 計數，否則 WP5 witness 會記 BreakGlass(DirectDb)。
+    thala_store::write::witness_bump(connection, "worktrees", 1).unwrap();
+
+    // launch manifest：worktree、租約 UID（探針規格與 harvest 都讀它）。
+    let launch_path = Path::new(&config.paths.runtime_root)
+        .join(format!("job-{}@{}", job.job, job.attempt))
+        .join("launch.json");
+    let mut launch: LaunchRecord = thala_daemon::envelope_io::read_json(&launch_path).unwrap();
+    launch.worktree_path = Some(worktree.to_string_lossy().into_owned());
+    launch.uid_gid = Some((own, own));
+    let home = Path::new(&config.paths.job_home_root).join(format!("{}@{}", job.job, job.attempt));
+    launch.job_home = home.to_string_lossy().into_owned();
+    let baseline: Vec<thala_domain::job::TrackedFileBaseline> = Vec::new();
+    launch.checkout_baseline_digest = Some(thala_domain::digest::Digest::of(&baseline));
+    thala_daemon::envelope_io::write_json_atomic(&launch_path, &launch).unwrap();
+    thala_daemon::envelope_io::write_json_atomic(
+        launch_path.parent().unwrap().join("baseline.json"),
+        &baseline,
+    )
+    .unwrap();
+    fixture.update_terminal(|terminal| {
+        terminal.workspace_check = Some(thala_domain::job::WorkspaceCheckFacts {
+            head_branch: None,
+            head_commit: launch.launch_commit.clone(),
+            head_descends_from_launch: true,
+            registered_branch: None,
+            worktrees_after: Default::default(),
+            seed_digests_after: launch.seed_digests.clone(),
+        });
+    });
+
+    // (1) UID 租約。
+    connection
+        .execute(
+            "INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq)
+             VALUES (?1, 'reviewer', ?2, ?2, ?3, ?4, 1)",
+            rusqlite::params![
+                format!("{}:{}", job.job, job.attempt),
+                own,
+                job.job.as_ref(),
+                job.attempt
+            ],
+        )
+        .unwrap();
+    thala_store::write::witness_bump(connection, "uid_leases", 1).unwrap();
+    assert_eq!(
+        thala_store::facts::load_uid_leases(connection, false)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // (2) launch 白名單解析（launch.rs 以同一函式落 store）與 cred_grant 只授予該 job 的憑證。
+    thala_daemon::launch::record_launch_allowlist_for_test(
+        connection,
+        &config,
+        &job,
+        &fixture.job.agent_model,
+    )
+    .expect("allowlist");
+    let resolution = thala_store::facts::load_egress_resolutions(connection, Some(&job)).unwrap();
+    assert_eq!(resolution.len(), 1, "白名單解析須落 store");
+    fs::create_dir_all(&home).unwrap();
+    let secret = b"m5-chain-claude-credential";
+    let cache = Path::new(&config.paths.credential_cache_dir).join(relative);
+    fs::create_dir_all(cache.parent().unwrap()).unwrap();
+    fs::write(&cache, secret).unwrap();
+    let other = Path::new(&config.paths.credential_cache_dir).join(".codex/auth.json");
+    fs::create_dir_all(other.parent().unwrap()).unwrap();
+    fs::write(&other, b"m5-chain-codex-credential").unwrap();
+    thala_daemon::cred_grant::materialize(connection, &config, &job).unwrap();
+    assert_eq!(fs::read(home.join(relative)).unwrap(), secret);
+    assert!(
+        !home.join(".codex/auth.json").exists(),
+        "只授予該 job harness 的憑證"
+    );
+
+    // (3) BeforeAgent：探針列與 worktree 摘要。
+    let probe = fixture.runtime.root.path().join("clean-probe");
+    fs::write(
+        &probe,
+        "#!/bin/sh\ncat >/dev/null\necho '{\"attempts\":0,\"denied\":0,\"leaked\":[],\"residue_found\":0}'\n",
+    )
+    .unwrap();
+    chmod(&probe, 0o755);
+    let before = thala_daemon::isolation_run::run_before_agent_probe_for_test(
+        connection, &config, &job, &probe,
+    )
+    .expect("BeforeAgent 探針");
+    assert_eq!(before.checkpoint, JobCheckpointKind::BeforeAgent);
+    assert_eq!(before.uid, own);
+    thala_daemon::worktree_digest::record_checkpoint(
+        connection,
+        &job,
+        JobCheckpointKind::BeforeAgent,
+        &worktree,
+        &state,
+        100,
+    )
+    .unwrap();
+
+    // agent 期間：新建 0600 檔，並持有一條真的 loopback 連線（Core 的取樣器會在 /proc/net 看到）。
+    let secret_file = worktree.join("agent-secret.txt");
+    fs::write(&secret_file, "agent output\n").unwrap();
+    chmod(&secret_file, 0o600);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listen_addr = listener.local_addr().unwrap().to_string();
+    let _client = TcpStream::connect(&listen_addr).unwrap();
+    let _server_side = listener.accept().unwrap();
+
+    // (4) 程序樹結束 → root daemon 的 `uid_lease::tick` 寫 AgentExited 探針與摘要並標記清除。
+    common::wp10_harvest::confirm_synthetic_exit(&fixture);
+    thala_daemon::uid_lease::test_set_live_pids(Some(Vec::new()));
+    let _probe_override =
+        thala_daemon::isolation_run::override_probe_binary_for_test(Some(probe.clone()));
+    thala_daemon::uid_lease::tick(connection, &config).expect("tick");
+    let probes = thala_store::facts::load_isolation_probes(connection).unwrap();
+    assert!(
+        probes
+            .iter()
+            .any(|p| p.job == job && p.checkpoint == JobCheckpointKind::AgentExited),
+        "tick 須寫 AgentExited 探針列：{probes:?}"
+    );
+    let digests = thala_store::facts::load_worktree_digests(connection, Some(&job)).unwrap();
+    assert!(
+        digests
+            .iter()
+            .any(|d| d.checkpoint == JobCheckpointKind::AgentExited),
+        "tick 須寫 AgentExited 摘要：{digests:?}"
+    );
+    assert_eq!(
+        thala_daemon::isolation_run::job_isolation_verdict(connection, &job),
+        IsolationVerdict::Clean
+    );
+    assert!(
+        thala_daemon::uid_lease::processes_cleared(connection, &job).unwrap(),
+        "探針與摘要之後才標記程序清除"
+    );
+
+    // (5) agent 結束後有人改 worktree → 真的 Core harvest 比對 BeforeHarvest 摘要。
+    fs::write(worktree.join("after-agent.txt"), "outside change\n").unwrap();
+    // root daemon 的下一個 tick（job 尚未 collected）寫 BeforeHarvest 摘要；容器 Core 只讀這兩列。
+    thala_daemon::uid_lease::tick(connection, &config).expect("before-harvest tick");
+    let digests = thala_store::facts::load_worktree_digests(connection, Some(&job)).unwrap();
+    assert!(
+        digests
+            .iter()
+            .any(|d| d.checkpoint == JobCheckpointKind::BeforeHarvest),
+        "tick 須寫 BeforeHarvest 摘要：{digests:?}"
+    );
+    let stderr = fixture.collect_with_real_core_capturing_stderr();
+    let reopened =
+        thala_store::connection::open_read_only(Path::new(&config.paths.state_db)).unwrap();
+    assert_eq!(
+        fixture.result().outcome,
+        JobOutcome::Failed(FailureClass::Sandbox),
+        "{stderr}"
+    );
+    assert!(fixture.evidence().is_none(), "{stderr}");
+    let interventions = wsd1_interventions(&reopened);
+    assert_eq!(interventions.len(), 1, "{interventions:?}\n{stderr}");
+    assert_eq!(interventions[0].0, "break_glass");
+    assert_eq!(interventions[0].2, "[\"direct_workspace\"]");
+    let doctors = thala_daemon::isolation_run::store_derived_doctor_entries(&reopened);
+    assert!(
+        doctors.iter().any(|entry| {
+            entry.kind == DoctorKind::WorktreeChangedBeforeHarvest
+                && entry.job.as_ref() == Some(&job)
+        }),
+        "{doctors:?}"
+    );
+
+    // (6) Core 每 tick 的取樣器寫入 egress_samples（真 /proc/net，歸因到租約 UID 的 job）。
+    let samples = thala_store::facts::load_egress_samples(&reopened).unwrap();
+    let sample = samples
+        .iter()
+        .find(|s| s.job.as_ref() == Some(&job) && s.remote_addr == listen_addr)
+        .unwrap_or_else(|| panic!("Core 取樣器須寫入歸因到 job 的樣本：{samples:?}\n{stderr}"));
+    assert_eq!(sample.uid, Some(own));
+    let local = sample.local_addr.clone().expect("local addr");
+
+    // (7) 外連判定：host 事件對到該樣本；白名單解析含迴路 → Clean，空白名單 → Violation。
+    let event = EgressHostEventRecord {
+        observed_unix_ms: sample.observed_unix_ms,
+        container_addr: local,
+        remote_addr: listen_addr.clone(),
+        proto: "tcp".into(),
+        sni: None,
+        dns_qname: None,
+        session: "chain".into(),
+    };
+    let window = (0, 4_000_000_000_000_u64);
+    let resolved = &resolution[0];
+    let verdict = |hosts: &BTreeSet<String>, ips: &BTreeSet<String>| {
+        thala_daemon::trial_sampler::job_egress_verdict(
+            &reopened,
+            &job,
+            window,
+            std::slice::from_ref(&event),
+            hosts,
+            ips,
+            &[],
+            &BTreeSet::new(),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        verdict(
+            &resolved.hosts.iter().cloned().collect(),
+            &resolved.ips.iter().cloned().collect()
+        ),
+        EgressVerdict::Clean
+    );
+    assert!(
+        matches!(
+            verdict(&BTreeSet::new(), &BTreeSet::new()),
+            EgressVerdict::Violation { .. }
+        ),
+        "白名單外連線須判 Violation"
+    );
+
+    // (8) 結果已收取後租約釋放：HOME 與憑證不留殘留，UID 可重用。
+    // 非 root 無法把 worktree chown 給 Core；清空 worktree_root 模擬「worktree 已不屬租約 UID」。
+    fs::remove_dir_all(&config.paths.worktree_root).unwrap();
+    fs::create_dir_all(&config.paths.worktree_root).unwrap();
+    thala_daemon::uid_lease::tick(connection, &config).expect("release tick");
+    assert!(
+        thala_store::facts::load_uid_leases(connection, false)
+            .unwrap()
+            .is_empty(),
+        "租約須釋放：{:?}",
+        fs::read_to_string(state.join("daemon-doctor.json"))
+    );
+    assert!(!home.join(relative).exists(), "憑證須撤銷");
+    assert!(!home.exists(), "job HOME 須清除");
+    thala_daemon::uid_lease::test_set_live_pids(None);
+}
+
+// 接線（規格 §4.12「容器預設 true」）：容器預設設定必須開啟取樣器，否則 core_loop 的每 tick 取樣在
+// 正式部署上永遠是 no-op，判定端恆為 NoSamples。
+#[test]
+fn m5_egr3_container_default_config_enables_egress_sampling() {
+    let temp = tempfile::tempdir().unwrap();
+    let output = temp.path().join("daemon.json");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let result = Command::new("python3")
+        .arg(root.join("docker/generate-default-config.py"))
+        .arg(root.join("crates/thala-daemon/harness"))
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let config = thala_daemon::config::load_config(&output).expect("default config loads");
+    assert!(config.egress_sampling, "容器預設設定須開啟 egress_sampling");
+}

@@ -160,6 +160,7 @@ while true; do sleep 1; done
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .env("PATH", new_path)
+            .env("HOME", self._root_dir.path())
             .env("THALA_HOST_ROOT", &self.thala_host_root)
             .env("THALA_EGRESS_STUB_LOG", &self.stub_log);
         let mut child = cmd.spawn().unwrap();
@@ -176,6 +177,7 @@ while true; do sleep 1; done
         cmd.arg(&ctl_path)
             .args(args)
             .env("PATH", new_path)
+            .env("HOME", self._root_dir.path())
             .env("THALA_HOST_ROOT", &self.thala_host_root)
             .env("THALA_EGRESS_STUB_LOG", &self.stub_log);
         for (k, v) in extra_envs {
@@ -514,6 +516,125 @@ fn m5_egr_capture_lifecycle_start_stop_status_stub() {
         stdout_stop_idem.starts_with("OK"),
         "stop must be idempotent: {stdout_stop_idem}"
     );
+}
+
+// F-EGR8 / finding #9：即使另一條管線仍存活，少一個 PID 或任何 stderr 都不能回報 running。
+#[test]
+fn m5_egr8_capture_status_requires_both_pipelines_and_empty_stderr_stub() {
+    for (source, dead) in [
+        ("conntrack", true),
+        ("docker0", true),
+        ("conntrack", false),
+        ("docker0", false),
+    ] {
+        let env = StubEnv::new();
+        let out = env.run_ctl(&["m5", "egress-capture", "start"]);
+        assert!(out.status.success(), "{out:?}");
+        let dir = env.thala_host_root.join("audit/egress");
+        let state = fs::read_to_string(dir.join(".state")).unwrap();
+        let session = state
+            .lines()
+            .find_map(|s| s.strip_prefix("session="))
+            .unwrap();
+        if dead {
+            let pids = state.lines().find_map(|s| s.strip_prefix("pids=")).unwrap();
+            let mut pids: Vec<_> = pids.split_whitespace().collect();
+            let index = usize::from(source == "docker0");
+            // 真正終止該管線的程序群組，保留另一條擷取。
+            let out = Command::new("/bin/kill")
+                .args(["-TERM", "--", &format!("-{}", pids[index])])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            pids[index] = "2147483647"; // 已結束 PID；避免依賴孤兒程序的回收時序。
+            fs::write(
+                dir.join(".state"),
+                state.replace(
+                    state.lines().find(|s| s.starts_with("pids=")).unwrap(),
+                    &format!("pids={}", pids.join(" ")),
+                ),
+            )
+            .unwrap();
+        } else {
+            fs::write(
+                dir.join(format!("{session}.jsonl.{source}.stderr")),
+                "capture lost events\n",
+            )
+            .unwrap();
+        }
+        let out = env.run_ctl(&["m5", "egress-capture", "status"]);
+        assert!(out.status.success(), "{out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("running=false"),
+            "{source} dead={dead}: {stdout}"
+        );
+        let out = env.run_ctl(&["m5", "egress-capture", "start"]);
+        assert_eq!(
+            out.status.code(),
+            Some(4),
+            "incomplete capture must not report an idempotent successful start: {out:?}"
+        );
+    }
+}
+
+// F-EGR8 / finding #9：正式 decoder 因壞行結束，或工具靜默結束，stop 後仍不可洗成完整證據。
+#[test]
+fn m5_egr8_capture_pipeline_failure_survives_stop_stub() {
+    for (tool, malformed) in [
+        ("conntrack", true),
+        ("tshark", true),
+        ("conntrack", false),
+        ("tshark", false),
+    ] {
+        let env = StubEnv::new();
+        let trigger = env._root_dir.path().join("fail");
+        create_executable(
+            &env.bin_dir.join(tool),
+            &format!(
+                r#"#!/usr/bin/env bash
+if [[ "$*" == *--version* ]]; then echo '{tool} test'; exit 0; fi
+trap 'exit 0' TERM INT
+while [[ ! -f '{}' ]]; do sleep 0.01; done
+if [[ '{}' == true ]]; then
+  if [[ '{tool}' == conntrack ]]; then
+    echo '[NEW] tcp 6 src=172.17.0.2 dst=203.0.113.9 sport=40000 dport=443'
+  else
+    echo 'invalid tshark fields'
+  fi
+fi
+exit 0
+"#,
+                trigger.display(),
+                malformed
+            ),
+        );
+        let out = env.run_ctl(&["m5", "egress-capture", "start"]);
+        assert!(out.status.success(), "{out:?}");
+        let dir = env.thala_host_root.join("audit/egress");
+        let state = fs::read_to_string(dir.join(".state")).unwrap();
+        let session = state
+            .lines()
+            .find_map(|s| s.strip_prefix("session="))
+            .unwrap();
+        fs::write(trigger, "").unwrap();
+        let source = if tool == "tshark" { "docker0" } else { tool };
+        let stderr = dir.join(format!("{session}.jsonl.{source}.stderr"));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while fs::metadata(&stderr).unwrap().len() == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{tool} malformed={malformed}: unexpected exit must persist incomplete evidence"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let out = env.run_ctl(&["m5", "egress-capture", "stop"]);
+        assert!(out.status.success(), "{out:?}");
+        assert!(
+            fs::metadata(stderr).unwrap().len() > 0,
+            "stop must retain incomplete evidence"
+        );
+    }
 }
 
 // finding #5：目標容器位址無法解析時拒絕擷取，不退回全機（host／其他容器）擷取。

@@ -47,9 +47,43 @@ thala_ctl_egress_capture() {
 
 # root 擷取行程對一般使用者 kill -0 會 EPERM；用 /proc 判斷是否還在。
 thala_ctl_egress_pid_alive() {
-  local pid="$1"
+  local pid="$1" stat=""
   [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
-  [[ -d "/proc/$pid" ]]
+  IFS= read -r stat 2>/dev/null <"/proc/$pid/stat" || return 1
+  stat="${stat##*) }"
+  [[ "$stat" != Z\ * && "$stat" != X\ * ]]
+}
+
+# 兩個來源都是必要證據。沿用既有 stderr 保存失效紀錄，不增加事件或 stdin 契約。
+# 已停止的 session 沒有 .state，仍必須保留兩份空 stderr 才能用於判定。
+thala_ctl_egress_capture_complete() {
+  local jsonl="$1" session="$2" state_file="${1%/*}/.state"
+  local active="" pids="" index source stderr incomplete=0
+  local -a capture_pids=()
+  if [[ -f "$state_file" ]]; then
+    active="$(grep -E '^session=' "$state_file" | head -n 1 | cut -d= -f2- || true)"
+    if [[ "$active" == "$session" ]]; then
+      pids="$(grep -E '^pids=' "$state_file" | head -n 1 | cut -d= -f2- || true)"
+      read -r -a capture_pids <<<"$pids"
+      for index in 0 1; do
+        source=conntrack
+        [[ "$index" -eq 0 ]] || source=docker0
+        if ! thala_ctl_egress_pid_alive "${capture_pids[$index]:-}"; then
+          printf 'capture pipeline is not running\n' >>"$jsonl.$source.stderr" || return 1
+          incomplete=1
+        fi
+      done
+      if [[ "${#capture_pids[@]}" -ne 2 ]]; then
+        printf 'capture pipeline PID list is incomplete\n' >>"$jsonl.conntrack.stderr" || return 1
+        incomplete=1
+      fi
+    fi
+  fi
+  for source in conntrack docker0; do
+    stderr="$jsonl.$source.stderr"
+    [[ -f "$stderr" && -r "$stderr" && ! -s "$stderr" ]] || incomplete=1
+  done
+  [[ "$incomplete" -eq 0 ]]
 }
 
 thala_ctl_egress_capture_signal() {
@@ -196,6 +230,10 @@ thala_ctl_egress_capture_spawn() {
     trap "wait; exit 0" TERM INT
     printf "%s\n" "$$" >"$pid_file"
     "$@" </dev/null | thala_ctl_egress_capture_decode "$session" "$source" "$container" >>"$jsonl"
+    status=$?
+    # 正常 stop 經 TERM/INT trap 收尾；自行結束（即使 rc=0）代表擷取已中斷。
+    printf "capture pipeline exited unexpectedly (status=%s)\n" "$status" >&2
+    exit "$status"
     ' _ "$pid_file" "$jsonl" "$token" "$session" "$source" "$container" "$@" \
     </dev/null >/dev/null 2>&1; then
     rm -f -- "$pid_file"
@@ -226,20 +264,13 @@ thala_ctl_egress_capture_start() {
   mkdir -p -- "$egress_dir"
 
   if [[ -f "$state_file" ]]; then
-    local existing_session="" existing_pids="" pid any=0
+    local existing_session=""
     existing_session="$(grep -E '^session=' "$state_file" | head -n 1 | cut -d= -f2- || true)"
-    existing_pids="$(grep -E '^pids=' "$state_file" | head -n 1 | cut -d= -f2- || true)"
-    for pid in $existing_pids; do
-      if thala_ctl_egress_pid_alive "$pid"; then
-        any=1
-        break
-      fi
-    done
-    if [[ "$any" -eq 1 ]]; then
+    if thala_ctl_egress_capture_complete "$egress_dir/$existing_session.jsonl" "$existing_session"; then
       thala_ctl_ok "egress-capture 已在執行中 session=${existing_session}"
       return 0
     fi
-    rm -f -- "$state_file"
+    thala_ctl_failed "egress-capture session=${existing_session} 不完整；請先 stop 再 start"
   fi
 
   local count="" seq session
@@ -324,6 +355,9 @@ thala_ctl_egress_capture_stop() {
   session="$(grep -E '^session=' "$state_file" | head -n 1 | cut -d= -f2- || true)"
   pids="$(grep -E '^pids=' "$state_file" | head -n 1 | cut -d= -f2- || true)"
 
+  # 在送出預期的終止訊號前保存失效狀態，不能因移除 .state 而把部分證據當完整。
+  thala_ctl_egress_capture_complete "$egress_dir/$session.jsonl" "$session" || true
+
   for pid in $pids; do
     thala_ctl_egress_capture_signal TERM "$pid"
   done
@@ -363,18 +397,14 @@ thala_ctl_egress_capture_status() {
 
   local egress_dir="$THALA_HOST_ROOT/audit/egress"
   local state_file="$egress_dir/.state"
-  local session="none" running=false pids="" pid
+  local session="none" running=false
 
   if [[ -f "$state_file" ]]; then
     session="$(grep -E '^session=' "$state_file" | head -n 1 | cut -d= -f2- || true)"
-    pids="$(grep -E '^pids=' "$state_file" | head -n 1 | cut -d= -f2- || true)"
     [[ -n "$session" ]] || session="none"
-    for pid in $pids; do
-      if thala_ctl_egress_pid_alive "$pid"; then
-        running=true
-        break
-      fi
-    done
+    if thala_ctl_egress_capture_complete "$egress_dir/$session.jsonl" "$session"; then
+      running=true
+    fi
   fi
 
   local jsonl_file="$egress_dir/${session}.jsonl"
@@ -641,10 +671,11 @@ thala_ctl_egress_verdict() {
     return 0
   fi
   [[ $# -eq 2 && "${1:-}" == --session ]] || thala_ctl_usage 'egress-verdict 需要 --session <id>'
-  local session="$2" input out='' status=0
+  local session="$2" input out='' status=0 complete=true
   [[ "$session" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$ ]] || thala_ctl_usage 'session 格式不安全'
   thala_ctl_require THALA_HOST_ROOT
-  input="$(python3 - "$THALA_HOST_ROOT/audit/egress/$session.jsonl" "$session" <<'PY'
+  thala_ctl_egress_capture_complete "$THALA_HOST_ROOT/audit/egress/$session.jsonl" "$session" || complete=false
+  input="$(python3 - "$THALA_HOST_ROOT/audit/egress/$session.jsonl" "$session" "$complete" <<'PY'
 import json, sys
 from pathlib import Path
 path, session = Path(sys.argv[1]), sys.argv[2]
@@ -656,6 +687,9 @@ try:
     events = [json.loads(line) for line in text.splitlines() if line.strip()]
     if any(not isinstance(event, dict) or event.get('session') != session for event in events):
         raise ValueError('session mismatch')
+    # 部分事件仍留在 host 供稽核；判定端收到空集合，既有契約即記 NoHostEvidence。
+    if sys.argv[3] != 'true':
+        events = []
     print(json.dumps({'session': session, 'events': events}))
 except (OSError, UnicodeError, ValueError) as error:
     print('host egress evidence unreadable: ' + str(error), file=sys.stderr)

@@ -1560,6 +1560,9 @@ fn m5_wsd1_container_harvest_reads_stored_digests_changed_and_0600_clean() {
                 ],
             )
             .expect("lease");
+        // 測試設置以裸 SQL 建租約；補上 witness 計數，否則後續 store 寫入（mark_uid_processes_cleared）
+        // 會讓 WP5 witness 判 uid_leases 計數不符並記 BreakGlass(DirectDb)。
+        thala_store::write::witness_bump(&fixture.connection, "uid_leases", 1).unwrap();
         // root daemon 寫入的 BeforeAgent／AgentExited 探針列（皆無洩漏、無殘留）。
         for checkpoint in [
             JobCheckpointKind::BeforeAgent,

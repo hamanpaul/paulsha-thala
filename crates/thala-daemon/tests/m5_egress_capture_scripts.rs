@@ -51,7 +51,7 @@ impl StubEnv {
         let standard_tools = [
             "bash", "sh", "python3", "python", "date", "cut", "grep", "sed", "find", "touch",
             "chmod", "kill", "sleep", "awk", "mktemp", "rm", "mv", "wc", "head", "tail", "cat",
-            "uname", "basename", "dirname", "which", "mkdir", "tr", "env", "setsid",
+            "uname", "basename", "dirname", "which", "mkdir", "tr", "env", "setsid", "flock",
         ];
         for tool in standard_tools {
             if let Some(path) = find_tool(tool) {

@@ -85,7 +85,10 @@ fn m5_egr1_host_verdict_passes_session_evidence_only_via_stdin() {
     for session in ["bad", "../escape"] {
         let output = run(session, "100");
         assert!(!output.status.success(), "{output:?}");
-        assert!(!argv_log.exists(), "壞輸入不得送進 Docker");
+        // WP5 併入後，失敗路徑會以 `thala ops receipt` 記錄 host 操作；壞輸入本身仍不得送進 egress-verdict。
+        let argv = fs::read_to_string(&argv_log).unwrap_or_default();
+        assert!(!argv.contains("egress-verdict"), "壞輸入不得送進 Docker");
+        let _ = fs::remove_file(&argv_log);
     }
 }
 

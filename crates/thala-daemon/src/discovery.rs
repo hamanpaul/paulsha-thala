@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, Read};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -500,7 +500,8 @@ fn run_discovery_task(task: DiscoveryTask) -> DiscoveryRecord {
             return record;
         }
     };
-    let secrets = discovery_credential_values(&temporary_home, &task.table.credential_files);
+    let copied_files = discovery_copied_files(&task);
+    let secrets = discovery_credential_values(&temporary_home, &copied_files);
     let runner = ScopedCommandRunner::new(
         task.table.harness,
         task.table.executable_env.clone(),
@@ -511,10 +512,10 @@ fn run_discovery_task(task: DiscoveryTask) -> DiscoveryRecord {
         task.discovery_uid,
         task.toolchain_executables,
     );
-    let api_profile = if task.table.harness == HarnessKind::Pi {
-        task.api_profiles.first()
+    let api_profiles: &[ApiProfileRecord] = if task.table.harness == HarnessKind::Pi {
+        &task.api_profiles
     } else {
-        None
+        &[]
     };
     let credentials_missing = task.credentials_required
         && !task.table.credential_files.is_empty()
@@ -522,7 +523,7 @@ fn run_discovery_task(task: DiscoveryTask) -> DiscoveryRecord {
             !fs::symlink_metadata(temporary_home.join(file))
                 .is_ok_and(|metadata| metadata.is_file())
         });
-    let mut result = adapter.discover(&task.table, &runner, api_profile, &temporary_home);
+    let mut result = adapter.discover(&task.table, &runner, api_profiles, &temporary_home);
     if result.unavailable_reason == Some(UnavailableReasonKind::OwnerDisabled) {
         result.available_models.clear();
     }
@@ -682,6 +683,32 @@ fn discovery_credential_values(home: &Path, files: &[String]) -> Vec<String> {
     secrets
 }
 
+/// Harness 出貨表的憑證，再加上 pi 每個 profile 的 key 檔。缺檔由複製端略過。
+fn discovery_copied_files(task: &DiscoveryTask) -> Vec<String> {
+    let mut files = task.table.credential_files.clone();
+    if task.table.harness != HarnessKind::Pi {
+        return files;
+    }
+    for profile in &task.api_profiles {
+        if files.iter().any(|file| file == &profile.key_file)
+            || !safe_credential_relative(&profile.key_file)
+        {
+            continue;
+        }
+        files.push(profile.key_file.clone());
+    }
+    files
+}
+
+fn safe_credential_relative(value: &str) -> bool {
+    let path = Path::new(value);
+    !path.as_os_str().is_empty()
+        && !path.is_absolute()
+        && path
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+}
+
 fn prepare_discovery_home(task: &DiscoveryTask) -> io::Result<PathBuf> {
     let root = Path::new(&task.job_tmp_root);
     fs::create_dir_all(root)?;
@@ -695,7 +722,7 @@ fn prepare_discovery_home(task: &DiscoveryTask) -> io::Result<PathBuf> {
                         crate::cred::copy_cached_files(
                             Path::new(&task.credential_cache_dir),
                             &home,
-                            &task.table.credential_files,
+                            &discovery_copied_files(task),
                         )
                     })
                     .and_then(|()| set_discovery_home_owner(&home, task.discovery_uid));
@@ -4359,7 +4386,7 @@ mod tests {
 
         let record = adapter_for(HarnessKind::Codex, false, &table)
             .unwrap()
-            .discover(&table, &runner, None, Path::new(""));
+            .discover(&table, &runner, &[], Path::new(""));
         assert!(!record.cli_present);
         assert_eq!(record.login, LoginState::Unknown);
     }

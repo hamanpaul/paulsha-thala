@@ -9,8 +9,8 @@ use std::fs;
 use std::path::{Component, Path};
 
 use thala_domain::agent::{
-    api_profile_login_state, c5_model_matches, ApiProfileRecord, DiscoveryRecord, FailureMarker,
-    HarnessKind,
+    api_profile_login_state, c5_model_matches, ApiEndpointKind, ApiProfileRecord, DiscoveryRecord,
+    FailureMarker, HarnessKind, LoginState,
 };
 use thala_domain::authorization::AgentModel as SelectedAgentModel;
 use thala_domain::job::LaunchRecord;
@@ -25,16 +25,79 @@ const LAUNCH_RECORD_LIMIT: u64 = 1024 * 1024;
 pub(super) fn discover(
     table: &HarnessCommandTable,
     runner: &dyn CommandRunPort,
-    profile: Option<&ApiProfileRecord>,
+    profiles: &[ApiProfileRecord],
     credential_home: &Path,
 ) -> DiscoveryRecord {
     let mut record =
         crate::discovery::discover_for_harness(HarnessKind::Pi, table, runner, |_| None);
-    if let Some(profile) = profile {
-        record.available_models = profile.models.clone();
-        record.login = api_profile_login_state(profile, key_file_present(profile, credential_home));
-    }
+    apply_profile_discovery(&mut record, profiles, credential_home);
     record
+}
+
+fn apply_profile_discovery(
+    record: &mut DiscoveryRecord,
+    profiles: &[ApiProfileRecord],
+    credential_home: &Path,
+) {
+    if profiles.is_empty() {
+        return;
+    }
+    // 單一非 Vertex profile 維持既有 M4 盤點的相容例外：key 不在時仍回報該 profile
+    // 宣告的 models（M1 discovery 以 `api_profiles.first()` 讀單一 profile；M4 的
+    // LiteLLM fixture 也要求此行為）。Vertex 依 §9.4(6) 只列 key 檔存在之 profile，
+    // 所以單一 Vertex 且 key 不存在時仍走下方分支，`available_models` 為空。
+    if profiles.len() == 1 && profiles[0].endpoint != ApiEndpointKind::GoogleVertex {
+        let profile = &profiles[0];
+        let present = key_file_present(profile, credential_home);
+        eprintln!("{}", profile_discovery_line(profile, present));
+        record.available_models = profile.models.clone();
+        record.login = api_profile_login_state(profile, present);
+        return;
+    }
+    let mut models = Vec::new();
+    let mut any_logged_in = false;
+    let mut all_keys_missing = true;
+    for profile in profiles {
+        let present = key_file_present(profile, credential_home);
+        if present {
+            all_keys_missing = false;
+        }
+        eprintln!("{}", profile_discovery_line(profile, present));
+        if present && api_profile_login_state(profile, present) == LoginState::LoggedIn {
+            any_logged_in = true;
+            for model in &profile.models {
+                if !models.contains(model) {
+                    models.push(model.clone());
+                }
+            }
+        }
+    }
+    record.available_models = models;
+    record.login = if any_logged_in {
+        LoginState::LoggedIn
+    } else if all_keys_missing {
+        LoginState::LoggedOut
+    } else {
+        LoginState::Unknown
+    };
+}
+
+/// 一行一個 profile：名稱、端點、key 檔是否存在。不讀、不寫 key 內容。
+fn profile_discovery_line(profile: &ApiProfileRecord, key_present: bool) -> String {
+    let name = profile.profile.replace(['\n', '\r'], " ");
+    format!(
+        "pi discovery profile={name} endpoint={} key_present={key_present}",
+        endpoint_label(profile.endpoint)
+    )
+}
+
+fn endpoint_label(endpoint: ApiEndpointKind) -> &'static str {
+    match endpoint {
+        ApiEndpointKind::AzureOpenAi => "azure_open_ai",
+        ApiEndpointKind::LiteLlm => "lite_llm",
+        ApiEndpointKind::Anthropic => "anthropic",
+        ApiEndpointKind::GoogleVertex => "google_vertex",
+    }
 }
 
 pub(super) fn launch_argv(
@@ -309,7 +372,12 @@ mod tests {
         assert_eq!(table.credential_files, vec!["pi/key".to_owned()]);
         let runner = VersionRunner(AtomicUsize::new(0));
 
-        let record = discover(&table, &runner, Some(&profile), source.path());
+        let record = discover(
+            &table,
+            &runner,
+            std::slice::from_ref(&profile),
+            source.path(),
+        );
 
         assert_eq!(record.harness, thala_domain::agent::HarnessKind::Pi);
         assert!(record.cli_present);
@@ -328,8 +396,95 @@ mod tests {
         ));
 
         std::fs::remove_file(key_file).unwrap();
-        let absent = discover(&table, &runner, Some(&profile), source.path());
+        let absent = discover(
+            &table,
+            &runner,
+            std::slice::from_ref(&profile),
+            source.path(),
+        );
         assert_eq!(absent.login, LoginState::LoggedOut);
+        assert_eq!(runner.0.load(Ordering::SeqCst), 2);
+        assert!(matches!(
+            endpoint.accept(),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+        ));
+    }
+
+    #[test]
+    fn s11_12_pi_discovery_profile_line_names_endpoint_and_key_presence() {
+        let secret = "vertex-profile-fixture-secret";
+        let profile = ApiProfileRecord {
+            profile: "google-vertex".into(),
+            endpoint: ApiEndpointKind::GoogleVertex,
+            base_url: "https://example.invalid".into(),
+            models: vec!["gemini-4-argon".into()],
+            key_file: "pi/vertex-key".into(),
+            unit_kind: BudgetUnitKind::KiloTokens,
+            reserve_units_per_job: Units(10),
+            budget_version: 1,
+            provider_env: Default::default(),
+        };
+        let absent = super::profile_discovery_line(&profile, false);
+        assert_eq!(
+            absent,
+            "pi discovery profile=google-vertex endpoint=google_vertex key_present=false"
+        );
+        assert!(!absent.contains(secret));
+        assert!(!absent.contains(&profile.key_file));
+        let present = super::profile_discovery_line(&profile, true);
+        assert!(present.contains("key_present=true"));
+        assert!(!present.contains(secret));
+    }
+
+    #[test]
+    fn s11_12_pi_vertex_single_profile_without_key_reports_no_models() {
+        // 單一 Vertex profile 且 key 不存在：依 §9.4(6)，`available_models` 應為空，
+        // 不把 gemini-4-argon 列入（這是 finding #1 要求消除的退化）。
+        let source = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(source.path().join("pi")).unwrap();
+        let endpoint = TcpListener::bind("127.0.0.1:0").unwrap();
+        endpoint.set_nonblocking(true).unwrap();
+        let profile = ApiProfileRecord {
+            profile: "google-vertex".into(),
+            endpoint: ApiEndpointKind::GoogleVertex,
+            base_url: format!("http://{}", endpoint.local_addr().unwrap()),
+            models: vec!["gemini-4-argon".into()],
+            key_file: "pi/vertex-key".into(),
+            unit_kind: BudgetUnitKind::KiloTokens,
+            reserve_units_per_job: Units(10),
+            budget_version: 1,
+            provider_env: Default::default(),
+        };
+        let table = crate::agents::load_harness_command_table(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/harness/pi.json"
+        ))
+        .unwrap();
+        let runner = VersionRunner(AtomicUsize::new(0));
+
+        let absent = discover(
+            &table,
+            &runner,
+            std::slice::from_ref(&profile),
+            source.path(),
+        );
+        assert!(
+            absent.available_models.is_empty(),
+            "key 不存在時不得回報任何 model"
+        );
+        assert_eq!(absent.login, LoginState::LoggedOut);
+        assert_eq!(runner.0.load(Ordering::SeqCst), 1);
+
+        // key 到位後，單一 Vertex profile 才回報其宣告的 model（相容例外不適用於 Vertex）。
+        std::fs::write(source.path().join("pi/vertex-key"), b"fixture").unwrap();
+        let present = discover(
+            &table,
+            &runner,
+            std::slice::from_ref(&profile),
+            source.path(),
+        );
+        assert_eq!(present.available_models, vec!["gemini-4-argon".to_owned()]);
+        assert_eq!(present.login, LoginState::LoggedIn);
         assert_eq!(runner.0.load(Ordering::SeqCst), 2);
         assert!(matches!(
             endpoint.accept(),
@@ -350,7 +505,7 @@ mod tests {
                 "--mode",
                 "json",
                 "--provider",
-                "anthropic",
+                "{provider}",
                 "--model",
                 "{model}",
                 "--no-session"
@@ -505,6 +660,120 @@ mod tests {
         assert!(collected
             .failure_markers
             .contains(&FailureMarker::AuthRequired));
+    }
+
+    /// pi-ai 1.3.0 的 `formatProviderError` 對 Vertex 429 輸出 `<status>: <body>` 或 SDK 訊息本文；
+    /// 真字串留 WP18 RC 驗證（PLAUSIBLE）。三種形狀都必須分類成 RateLimited。
+    #[test]
+    fn f_thr1_pi_vertex_429_error_message_maps_to_rate_limited() {
+        let cases = [
+            r#"429: {"error":{"code":429,"message":"Resource exhausted. Please try again later.","status":"RESOURCE_EXHAUSTED"}}"#,
+            r#"got status: RESOURCE_EXHAUSTED. {"error":{"message":"Quota exceeded for aiplatform.googleapis.com"}}"#,
+            "429 Too Many Requests",
+        ];
+        for text in cases {
+            let directory = tempfile::tempdir().unwrap();
+            let runtime = directory.path().join("runtime");
+            std::fs::create_dir_all(&runtime).unwrap();
+            std::fs::write(
+                runtime.join("launch.json"),
+                br#"{"agent_model":{"harness":"pi","model":"gemini-4-argon"}}"#,
+            )
+            .unwrap();
+            std::fs::write(directory.path().join("stderr"), b"").unwrap();
+            std::fs::write(directory.path().join("payload.json"), b"{}").unwrap();
+            let mut failed = assistant_end(Some("gemini-4-argon"), usage(0, 0, 0, 0));
+            failed["message"]["stopReason"] = "error".into();
+            failed["message"]["errorMessage"] = text.into();
+            std::fs::write(runtime.join("stdout"), jsonl(&[failed])).unwrap();
+            let table = crate::agents::load_harness_command_table(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/harness/pi.json"
+            ))
+            .unwrap();
+            let collected = collect(
+                table.identity_pointer.as_deref(),
+                &table.markers,
+                &table.model_aliases,
+                runtime.join("stdout").to_str().unwrap(),
+                directory.path().join("stderr").to_str().unwrap(),
+                directory.path().join("payload.json").to_str().unwrap(),
+            );
+            assert!(
+                collected
+                    .failure_markers
+                    .contains(&FailureMarker::RateLimited),
+                "未分類為 RateLimited：{text}"
+            );
+        }
+    }
+
+    /// 只跑 pi 的出貨 marker 表，回傳其判定的 failure markers（stderr 與 errorMessage 皆可餵入）。
+    fn pi_failure_markers(
+        stderr: &[u8],
+        error_message: Option<&str>,
+    ) -> std::collections::BTreeSet<FailureMarker> {
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = directory.path().join("runtime");
+        std::fs::create_dir_all(&runtime).unwrap();
+        std::fs::write(
+            runtime.join("launch.json"),
+            br#"{"agent_model":{"harness":"pi","model":"gemini-4-argon"}}"#,
+        )
+        .unwrap();
+        std::fs::write(directory.path().join("stderr"), stderr).unwrap();
+        std::fs::write(directory.path().join("payload.json"), b"{}").unwrap();
+        let events = match error_message {
+            Some(text) => {
+                let mut failed = assistant_end(Some("gemini-4-argon"), usage(0, 0, 0, 0));
+                failed["message"]["stopReason"] = "error".into();
+                failed["message"]["errorMessage"] = text.into();
+                vec![failed]
+            }
+            None => Vec::new(),
+        };
+        std::fs::write(runtime.join("stdout"), jsonl(&events)).unwrap();
+        let table = crate::agents::load_harness_command_table(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/harness/pi.json"
+        ))
+        .unwrap();
+        collect(
+            table.identity_pointer.as_deref(),
+            &table.markers,
+            &table.model_aliases,
+            runtime.join("stdout").to_str().unwrap(),
+            directory.path().join("stderr").to_str().unwrap(),
+            directory.path().join("payload.json").to_str().unwrap(),
+        )
+        .failure_markers
+    }
+
+    /// 裸 `429` 數字（行號、埠號）與 `quota exceeded`（配額耗盡，非限流）都不得判成 RateLimited（審查 #9）。
+    #[test]
+    fn f_thr1_pi_bare_429_digits_and_quota_exceeded_are_not_rate_limited() {
+        for text in ["connect failed at line 429", "listening on port 429"] {
+            let markers = pi_failure_markers(text.as_bytes(), None);
+            assert!(
+                !markers.contains(&FailureMarker::RateLimited),
+                "誤判為 RateLimited（stderr）：{text}"
+            );
+        }
+        let quota = "Quota exceeded for quota metric 'Generate content requests per minute'";
+        let markers = pi_failure_markers(b"", Some(quota));
+        assert!(
+            !markers.contains(&FailureMarker::RateLimited),
+            "配額耗盡誤判為 RateLimited：{quota}"
+        );
+    }
+
+    /// HTTP 429 的狀態碼片語與標準原因句仍必須判成 RateLimited（審查 #9）。
+    #[test]
+    fn f_thr1_pi_http_429_phrases_are_rate_limited() {
+        let markers = pi_failure_markers(b"request failed with status 429\n", None);
+        assert!(markers.contains(&FailureMarker::RateLimited));
+        let markers = pi_failure_markers(b"", Some("429 Too Many Requests"));
+        assert!(markers.contains(&FailureMarker::RateLimited));
     }
 
     #[test]

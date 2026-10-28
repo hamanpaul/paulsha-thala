@@ -22,6 +22,45 @@ thala_ctl_cred_source() {
   fi
 }
 
+thala_ctl_cred_shape_check() {
+  local harness="$1" src="$2"
+  case "$harness" in
+    pi-vertex)
+      if [[ ! -s "$src" ]]; then
+        thala_ctl_refused "Vertex 憑證檔為空"
+      fi
+      # m5-owner-31／40：同時支援 express API key 與專屬服務帳號。
+      # key 形狀沿用 pi wrapper；允許文字檔的單一 LF / CRLF 結尾。
+      if ! python3 -I - "$src" <<'PY' >/dev/null 2>&1
+import json
+import re
+import sys
+
+try:
+    with open(sys.argv[1], "rb") as f:
+        raw = f.read()
+    if not raw.startswith(b"{"):
+        sys.exit(0 if re.fullmatch(rb"[A-Za-z0-9._~+/=-]{16,512}(?:\r?\n)?", raw) else 1)
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        sys.exit(1)
+    if data.get("type") != "service_account":
+        sys.exit(1)
+    for field in ("client_email", "private_key", "project_id"):
+        val = data.get(field)
+        if not isinstance(val, str) or not val.strip():
+            sys.exit(1)
+    sys.exit(0)
+except Exception:
+    sys.exit(1)
+PY
+      then
+        thala_ctl_refused "Vertex 憑證須為有效的 express API key 或 service_account JSON（需含 client_email、private_key、project_id）"
+      fi
+      ;;
+  esac
+}
+
 # m5-owner-34：沿用 owner 登入，只驗存在且非空，不檢查內容或權限範圍。
 thala_ctl_cred_check_copilot() {
   local src="$1"
@@ -58,11 +97,12 @@ thala_ctl_sync_creds() {
   local dest_root="$THALA_HOST_ROOT/creds"
   thala_ctl_stable_dir "$dest_root" 0700
   chmod 0700 "$dest_root"
-  local -a names=(codex claude pi forge copilot)
+  local -a names=(codex claude pi pi-vertex forge copilot)
   declare -A primary=(
     [codex]="codex/auth.json"
     [claude]="claude/.credentials.json"
     [pi]="pi/key"
+    [pi-vertex]="pi/vertex-key"
     [forge]="forge/token"
     [copilot]="copilot/token"
   )
@@ -70,6 +110,7 @@ thala_ctl_sync_creds() {
     [codex]=".codex/auth.json"
     [claude]=".claude/.credentials.json"
     [pi]=".pi/key"
+    [pi-vertex]=".pi/vertex-key"
     [forge]=".forge/token"
     [copilot]=".copilot/token"
   )
@@ -134,6 +175,7 @@ thala_ctl_sync_creds() {
     case "$src" in
       *.claude.json|*/config.toml) thala_ctl_refused "不複製 $src" ;;
     esac
+    thala_ctl_cred_shape_check "$name" "$src"
     if [[ "$name" == copilot ]]; then
       thala_ctl_cred_check_copilot "$src"
     fi

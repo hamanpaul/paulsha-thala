@@ -3019,6 +3019,7 @@ mod tests {
             ship_candidate_input: None,
             memory_bundle: None,
             expected_build: Some(BuildId::of_candidate(&candidate.identity)),
+            child_inputs: BTreeMap::new(),
         };
         let job = Job {
             r#ref: job_ref.clone(),
@@ -3640,6 +3641,7 @@ mod tests {
             ship_candidate_input: None,
             memory_bundle: None,
             expected_build: None,
+            child_inputs: BTreeMap::new(),
         };
         let job = Job {
             r#ref: job_ref.clone(),
@@ -3868,6 +3870,7 @@ mod tests {
                 ship_candidate_input: None,
                 memory_bundle: None,
                 expected_build: None,
+                child_inputs: BTreeMap::new(),
             },
             reservation: ReservationId::from("wp10-resume-reservation"),
             generation: 1,
@@ -4168,6 +4171,7 @@ mod tests {
             ship_candidate_input: None,
             memory_bundle: None,
             expected_build: None,
+            child_inputs: BTreeMap::new(),
         };
         let job = Job {
             r#ref: job_ref.clone(),
@@ -4854,6 +4858,7 @@ mod tests {
             ship_candidate_input: None,
             memory_bundle: None,
             expected_build: None,
+            child_inputs: BTreeMap::new(),
         };
         let job = Job {
             r#ref: job_ref.clone(),

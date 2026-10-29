@@ -150,6 +150,7 @@ mod tests {
                     ship_candidate_input: None,
                     memory_bundle: None,
                     expected_build: None,
+                    child_inputs: BTreeMap::new(),
                 },
                 reservation: ReservationId::from("existing-ready-reservation"),
                 generation: 1,

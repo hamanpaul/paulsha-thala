@@ -298,6 +298,7 @@ impl CoreHarvestFixture {
                 Some(ship) => BuildId::of_integration_tree(&ship.result_tree),
                 None => BuildId::of_candidate(&candidate.identity),
             }),
+            child_inputs: BTreeMap::new(),
         };
         let stage_contract_digest = stage.contract_digest();
         let materialized_skills = facts

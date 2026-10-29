@@ -71,6 +71,7 @@ pub enum WaitingCondition {
     ExternalSnapshot(SnapshotKind),
     AgentCapacity,
     WorkspaceCapacity,
+    ParentIntegration(ClaimId), // M5 additive（§4.3a，m5-owner-64）：引數＝父 claim；子 claim 就緒後等待父整合
 }
 
 #[cfg(test)]
@@ -205,6 +206,7 @@ mod m4_d23_tests {
                 ship_candidate_input: None,
                 memory_bundle: None,
                 expected_build: None,
+                child_inputs: BTreeMap::new(),
             },
             reservation: ReservationId::from("reservation"),
             generation: 1,
@@ -417,6 +419,7 @@ mod m4_d23_tests {
                 ship_candidate_input: None,
                 memory_bundle: None,
                 expected_build: None,
+                child_inputs: BTreeMap::new(),
             },
             reservation: ReservationId::from("reservation"),
             generation: 1,
@@ -832,6 +835,7 @@ mod m3_wp1_selection_tests {
             ship_candidate_input: None,
             memory_bundle: None,
             expected_build: None,
+            child_inputs: BTreeMap::new(),
         };
         crate::job::Job {
             r#ref: JobRef {
@@ -2011,6 +2015,7 @@ pub enum Producer {
     EnqueueMergeQueue,
     Close(DoneRecord),
     CreateChild(ChildName), // M5 additive（§4.3a）；轉換時呼叫 child_spawn_evaluation（WP16）
+    WaitParentIntegration(ClaimId), // M5 additive（§4.3a，m5-owner-64）：子 claim 端等待分支產生（§11.2 第 8 點）
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -2034,6 +2039,7 @@ pub enum AuthorizedProducer {
     EnqueueMergeQueue,
     Close(DoneRecord),
     CreateChildClaim(crate::child_claim::ChildClaimIntent),
+    WaitParentIntegration(ClaimId), // M5 additive（§4.3a，m5-owner-64）：apply_authorization 原樣轉換
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -5133,6 +5139,9 @@ pub(crate) fn apply_authorization(
             }
             Producer::WaitGit(operation) => kept.push(AuthorizedProducer::WaitGit(operation)),
             Producer::WaitQueueTurn => kept.push(AuthorizedProducer::WaitQueueTurn),
+            Producer::WaitParentIntegration(parent) => {
+                kept.push(AuthorizedProducer::WaitParentIntegration(parent))
+            }
             Producer::Ask(Question::ResolveBlocked(
                 reason @ BlockedReason::MergeResultMismatch(_),
             )) => {
@@ -5381,6 +5390,9 @@ pub(crate) fn schedule_resources(
             AuthorizedProducer::WaitQueueTurn => waits.push(WaitingCondition::MergeQueueTurn {
                 ahead: facts.merge_queue.ahead.clone(),
             }),
+            AuthorizedProducer::WaitParentIntegration(parent) => {
+                waits.push(WaitingCondition::ParentIntegration(parent))
+            }
             AuthorizedProducer::Ask(question) => scheduled.push(ScheduledProducer::Ask(question)),
             AuthorizedProducer::Git(intent) => scheduled.push(ScheduledProducer::Git(intent)),
             AuthorizedProducer::EnqueueMergeQueue => {
@@ -5672,7 +5684,7 @@ fn reconciliation_commit(reconciliation: &MergeReconciliation) -> Option<CommitI
     }
 }
 
-fn successful_closing_operations<'a>(
+pub(crate) fn successful_closing_operations<'a>(
     facts: &'a ClaimFacts,
     ship_source: &CandidateId,
 ) -> Vec<&'a GitOperation> {
@@ -5788,7 +5800,7 @@ fn closing_intent(
     }
 }
 
-fn criteria_all_satisfied(
+pub(crate) fn criteria_all_satisfied(
     facts: &ClaimFacts,
     evaluations: &[AcceptanceCriterionEvaluation],
 ) -> bool {
@@ -6947,6 +6959,7 @@ fn input_manifest(
         ship_candidate_input,
         memory_bundle: None,
         expected_build,
+        child_inputs: BTreeMap::new(),
     };
     let manifest = InputManifest::new(manifest, &list)?;
     crate::job::input_manifest_covers_stage_with_adopted(

@@ -4,11 +4,13 @@
 
 use crate::authorization::Authorization;
 use crate::budget::{BudgetOwner, BudgetScope, Units};
+use crate::candidate::{CandidateIdentity, CandidateOrigin};
 use crate::decision::DecisionKind;
 use crate::digest::Digest;
 use crate::facts::ClaimFacts;
 use crate::git_operation::GitOperationKind;
-use crate::ids::{ChildName, ClaimId, DecisionId, ReservationId, Seq};
+use crate::ids::{CandidateId, ChildName, ClaimId, DecisionId, ReservationId, Seq};
+use crate::job::JobState;
 use crate::workflow::WorkflowIdentity;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -367,6 +369,130 @@ pub fn approve_allowance_for(
         },
     };
     Some(clamp(next))
+}
+
+/// 與 `derive_next_step` 相同：claim 尚未改採但內容已載入的最新授權版本優先。
+fn effective_authorization(facts: &ClaimFacts) -> &Authorization {
+    facts
+        .latest_authorization
+        .as_ref()
+        .filter(|latest| {
+            facts.authorization_latest_version > facts.claim.authorization_version
+                && latest.version == facts.authorization_latest_version
+        })
+        .unwrap_or(&facts.authorization)
+}
+
+/// r7c（m5-owner-64）：子 claim 端可交父整合的 candidate（§4.3a）。Some(c) 當且僅當：spawn_record 為 Some；
+/// definitions ok；驗收標準全滿足（與 merge 後 Close 同一判定）；current source＝最新已採信 candidate＝c；
+/// 沒有 current 的 Ready／Launched job；沒有未對帳的 git 操作；不在 merge queue；plan 的
+/// required_closing_operations ⊆ {CreateCandidateRef} 且其中要求者已在 c 上成功；c 為 Git candidate 時
+/// plan 要求且授權含 CreateCandidateRef、並有 live candidate ref。
+pub fn child_output_ready(facts: &ClaimFacts) -> Option<CandidateId> {
+    facts.spawn_record.as_ref()?;
+    let reconciled = crate::next_step::reconcile_from_facts(facts);
+    let definitions = crate::next_step::check_definitions(facts, &reconciled, None);
+    if !definitions.ok {
+        return None;
+    }
+    // ＝evaluate_criteria_for_progress（同一 reconcile 與 definitions）。
+    let evaluations = crate::next_step::evaluate_criteria(facts, &reconciled, &definitions);
+    if !crate::next_step::criteria_all_satisfied(facts, &evaluations) {
+        return None;
+    }
+    let latest = facts
+        .candidates
+        .iter()
+        .filter(|candidate| candidate.claim == facts.claim.id)
+        .filter_map(|candidate| Some((candidate.accepted.as_ref()?.seq, candidate)))
+        .max_by(|left, right| (left.0, &left.1.id).cmp(&(right.0, &right.1.id)))
+        .map(|(_, candidate)| candidate)?;
+    if reconciled.current_source.as_ref() != Some(&latest.id) {
+        return None;
+    }
+    let busy = facts
+        .jobs
+        .iter()
+        .any(|job| job.current && matches!(job.state, JobState::Ready | JobState::Launched(_)));
+    if busy || !reconciled.pending_git_ops.is_empty() || facts.merge_queue.position.is_some() {
+        return None;
+    }
+    let required = &facts.plan.as_ref()?.required_closing_operations;
+    if required
+        .iter()
+        .any(|kind| *kind != GitOperationKind::CreateCandidateRef)
+    {
+        return None;
+    }
+    let succeeded = crate::next_step::successful_closing_operations(facts, &latest.id);
+    if !required
+        .iter()
+        .all(|kind| succeeded.iter().any(|operation| operation.kind == *kind))
+    {
+        return None;
+    }
+    if matches!(latest.identity, CandidateIdentity::Git { .. }) {
+        let ref_allowed = required.contains(&GitOperationKind::CreateCandidateRef)
+            && effective_authorization(facts)
+                .allowed_git_operations
+                .contains(&GitOperationKind::CreateCandidateRef);
+        let live_ref = facts
+            .candidate_refs
+            .iter()
+            .any(|reference| reference.candidate == latest.id && reference.recycled_by.is_none());
+        if !ref_allowed || !live_ref {
+            return None;
+        }
+    }
+    Some(latest.id.clone())
+}
+
+/// r7c（m5-owner-64）：父端自 from 沿 lineage 回溯是否到達 output（§4.3a）。走訪：JobOutput(job) → 該 job 的
+/// input.candidate_input 與 input.child_inputs；Resync／ConflictResolution／Archive → from；legacy
+/// ChildOutput(child) → 該子 claim 的 terminal candidate；Imported → 停止。不走 selection
+/// （CandidateSelected 的未選中→選中不是內容祖先），也不讀 lineage.parent。
+pub fn child_output_integrated(
+    parent: &ClaimFacts,
+    from: &CandidateId,
+    output: &CandidateId,
+) -> bool {
+    let mut pending = vec![from.clone()];
+    let mut visited = BTreeSet::new();
+    while let Some(id) = pending.pop() {
+        if &id == output {
+            return true;
+        }
+        if !visited.insert(id.clone()) {
+            continue;
+        }
+        let Some(candidate) = parent
+            .candidates
+            .iter()
+            .find(|candidate| candidate.id == id)
+        else {
+            continue;
+        };
+        match &candidate.lineage.origin {
+            CandidateOrigin::JobOutput(job) => {
+                if let Some(job) = parent.jobs.iter().find(|record| &record.r#ref == job) {
+                    pending.extend(job.input.candidate_input.iter().cloned());
+                    pending.extend(job.input.child_inputs.values().cloned());
+                }
+            }
+            CandidateOrigin::Resync { from, .. }
+            | CandidateOrigin::ConflictResolution { from, .. }
+            | CandidateOrigin::Archive { from } => pending.push(from.clone()),
+            CandidateOrigin::ChildOutput(child) => pending.extend(
+                parent
+                    .children
+                    .iter()
+                    .filter(|fact| &fact.id == child)
+                    .filter_map(|fact| fact.terminal_candidate.clone()),
+            ),
+            CandidateOrigin::Imported => {}
+        }
+    }
+    false
 }
 
 #[cfg(test)]

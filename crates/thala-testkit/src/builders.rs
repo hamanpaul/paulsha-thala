@@ -670,6 +670,8 @@ fn scaffold(claim: &str) -> ClaimFacts {
         launch_pending_jobs: BTreeSet::new(),
         adopted_skill_list: None,
         child_spawns: Vec::new(),
+        spawn_record: None,
+        child_outputs: BTreeMap::new(),
     }
 }
 
@@ -960,6 +962,7 @@ impl ClaimFactsBuilder {
                 memory_bundle: None,
 
                 expected_build: None,
+                child_inputs: BTreeMap::new(),
             },
             reservation: ReservationId::from(format!("reservation-build-{}", self.candidate_count)),
             generation: 1,
@@ -2342,6 +2345,7 @@ mod tests {
             memory_bundle: None,
 
             expected_build: None,
+            child_inputs: Default::default(),
         };
         let job_ref = JobRef {
             job: JobId::from("unit-gate-failed"),
@@ -3949,6 +3953,7 @@ mod tests {
                 memory_bundle: None,
 
                 expected_build: None,
+                child_inputs: BTreeMap::new(),
             },
             reservation: ReservationId::from("resolution-review-reservation"),
             generation: 1,
@@ -4224,6 +4229,7 @@ mod tests {
                 memory_bundle: None,
 
                 expected_build: None,
+                child_inputs: BTreeMap::new(),
             },
             reservation: ReservationId::from("sim-resolution-review-reservation"),
             generation: 1,

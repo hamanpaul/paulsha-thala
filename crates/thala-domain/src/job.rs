@@ -3,7 +3,8 @@ use crate::authorization::AgentModel;
 use crate::digest::Digest;
 use crate::ids::CandidateId;
 use crate::ids::{
-    BuildId, ClaimId, CommitId, DomainError, JobId, ReservationId, Seq, ShipCandidateId, StageId,
+    BuildId, ChildName, ClaimId, CommitId, DomainError, JobId, ReservationId, Seq, ShipCandidateId,
+    StageId,
 };
 use crate::persona::Persona;
 use crate::plan::{resolve_required_skills, Stage};
@@ -151,6 +152,10 @@ pub struct InputManifest {
     pub memory_bundle: Option<Digest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_build: Option<BuildId>,
+    /// M5 additive（§4.3a，m5-owner-64 (i)）：integrator stage 宣告的每個 ChildOutput(name) → 該 spawned
+    /// 子 claim 的就緒 candidate；空時不序列化，既有 manifest JSON 與 digest 不變。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub child_inputs: BTreeMap<ChildName, CandidateId>,
 }
 
 impl InputManifest {
@@ -1308,6 +1313,7 @@ mod tests {
             memory_bundle: None,
 
             expected_build: None,
+            child_inputs: BTreeMap::new(),
         }
     }
     fn job() -> Job {

@@ -100,6 +100,7 @@ fn c5_container_invalid_planner_payload_is_blocked_without_retry() {
                 ship_candidate_input: None,
                 memory_bundle: None,
                 expected_build: None,
+                child_inputs: BTreeMap::new(),
             },
             reservation: ReservationId::from("wp14c-planner-reservation"),
             generation: 1,

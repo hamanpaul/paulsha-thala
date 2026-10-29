@@ -2314,6 +2314,8 @@ pub(crate) fn load_claim_facts_in_transaction(
         launch_pending_jobs: BTreeSet::new(),
         adopted_skill_list: None,
         child_spawns,
+        spawn_record: None,
+        child_outputs: BTreeMap::new(),
     })
 }
 

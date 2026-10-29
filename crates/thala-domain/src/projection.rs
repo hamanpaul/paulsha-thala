@@ -817,6 +817,7 @@ fn action_label(action: &NextAction) -> String {
             WaitingCondition::ExternalSnapshot(_) => "等待外部 snapshot".into(),
             WaitingCondition::AgentCapacity => "等待 agent 容量".into(),
             WaitingCondition::WorkspaceCapacity => "等待 workspace 容量".into(),
+            WaitingCondition::ParentIntegration(_) => "等待父 claim 整合".into(),
         },
         NextAction::Blocked { reason } => format!("目前受阻：{}", blocked_label(reason)),
         NextAction::AskMainAgent(question) => question_label(question),

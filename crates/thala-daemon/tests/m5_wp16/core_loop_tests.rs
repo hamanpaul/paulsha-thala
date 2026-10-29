@@ -308,7 +308,7 @@ mod dispatch_tests {
         seed_parent_with(connection, id, with_budget, |_| {});
     }
 
-    fn seed_parent_with(
+    pub(super) fn seed_parent_with(
         connection: &Connection,
         id: &str,
         with_budget: bool,
@@ -391,7 +391,7 @@ mod dispatch_tests {
         write_claim_facts_fixture(connection, &parent).unwrap();
     }
 
-    fn derive(connection: &Connection, id: &str) -> (ClaimFacts, NextStep) {
+    pub(super) fn derive(connection: &Connection, id: &str) -> (ClaimFacts, NextStep) {
         let facts = facts::load_claim_facts(connection, &ClaimId::from(id)).unwrap();
         let Derivation::Continue(step) =
             derive_next_step(&facts, &facts_git_for_test(&facts), &DeterministicFallback)
@@ -587,6 +587,7 @@ mod dispatch_tests {
             freeze_digest, MeasurementFreezeRecord, RouteVersionKind, StatDefinitionKind,
             SuspensionClockKind, WallClockPolicyKind, TAXONOMY_REVISION,
         };
+        use thala_domain::next_step::NextAction;
         use thala_domain::next_step::Question;
         use thala_domain::ship_candidate::TargetTip;
         use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
@@ -1438,5 +1439,388 @@ mod hold_checkpoint_tests {
         assert_eq!(pending, 1);
         let stale = facts::load_reservation_audit(&connection, 3_000 + 3_601).unwrap();
         assert!(stale.iter().any(|view| !view.stale_holds.is_empty()));
+    }
+}
+
+/// F-CHD10（§11.2 第 6 點、I-CH6）：父 reject 級聯的 Core 端到端。父經 Core tick 建立兩個子 claim
+///（第三個子 claim 未在 allowance 內，Core 對主 agent 提問，主 agent 以 reject 回答），
+/// 其中一個子 claim 有 running job。
+mod cascade_tests {
+    use super::*;
+    use crate::config::DaemonConfig;
+    use rusqlite::params;
+    use thala_domain::budget::SettlementKey;
+    use thala_domain::budget::{LedgerEntry, LedgerKind, Units};
+    use thala_domain::ids::LedgerEntryId;
+    use thala_domain::job::{
+        FailureClass, Job, JobIsolation, JobOutcome, JobResult, JobResultBinding, JobState,
+        RuntimeEnvelope,
+    };
+    use thala_domain::next_step::NextAction;
+    use thala_git::fixture::RepoFixture;
+
+    use super::super::tests::m4_fixture_config;
+    use super::super::{run_tick, TargetTipWatch};
+
+    const PARENT: &str = "parent";
+
+    fn children() -> [ClaimId; 2] {
+        [
+            ClaimId::from("parent~research"),
+            ClaimId::from("parent~survey"),
+        ]
+    }
+
+    fn seed(connection: &Connection) {
+        super::dispatch_tests::seed_parent_with(connection, PARENT, true, |parent| {
+            let template = parent.workflow.children[0].spec_template.clone();
+            let workflow = parent.workflow.children[0].workflow.clone();
+            let mut criterion = parent.spec.acceptance_criteria[0].clone();
+            let plan = parent.plan.as_mut().unwrap();
+            for (index, name) in ["survey", "audit"].into_iter().enumerate() {
+                criterion.id = AcceptanceCriterionId::from(format!("AC-extra-{index}"));
+                parent.spec.acceptance_criteria.push(criterion.clone());
+                plan.acceptance_mapping.insert(
+                    criterion.id.clone(),
+                    AcceptanceProducer::ChildClaim(ChildName::from(name)),
+                );
+                parent.workflow.children.push(ChildClaimDeclaration {
+                    name: ChildName::from(name),
+                    workflow: workflow.clone(),
+                    spec_template: template.clone(),
+                });
+            }
+            plan.workflow = parent.workflow.identity();
+            parent.claim.workflow = parent.workflow.identity();
+            parent.authorization.max_concurrent_jobs_global = 8;
+            parent.authorization.max_concurrent_jobs_per_subscription = 8;
+            parent
+                .authorization
+                .child_claim_allowance
+                .as_mut()
+                .unwrap()
+                .allowed_children = ["research", "survey"]
+                .into_iter()
+                .map(ChildName::from)
+                .collect();
+        });
+    }
+
+    fn open_children(connection: &Connection) -> Vec<String> {
+        connection
+            .prepare("SELECT claim_id FROM claims WHERE parent_claim_id = ?1 AND closure_kind IS NULL ORDER BY claim_id")
+            .unwrap()
+            .query_map([PARENT], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// 主迴圈一輪：先跑 hold 檢查點（`run` 的迴圈頂端），再跑 production `run_tick`。
+    fn tick(connection: &Connection, config: &DaemonConfig, fixture: &mut RepoFixture) {
+        super::super::m5_hold_checkpoint(connection, 5_000).unwrap();
+        let mut tips = TargetTipWatch::default();
+        run_tick(
+            connection,
+            config,
+            "runtime",
+            JobIsolation::UidSeparated,
+            &mut fixture.cli,
+            &mut tips,
+        )
+        .unwrap();
+    }
+
+    fn ready_job(connection: &Connection, claim: &ClaimId) -> Job {
+        facts::load_claim_facts(connection, claim)
+            .unwrap()
+            .jobs
+            .into_iter()
+            .find(|job| job.current && matches!(job.state, JobState::Ready))
+            .unwrap_or_else(|| panic!("{claim} 沒有 Ready job"))
+    }
+
+    /// 以 store API 模擬 runtime 啟動 Core 派出的 Ready job（同 WP7 harvest 的啟動段）。
+    fn launch(connection: &Connection, job: &Job) {
+        assert!(write::begin_launch(connection, &job.r#ref, JobIsolation::UidSeparated).unwrap());
+        let envelope = RuntimeEnvelope {
+            runtime_instance_id: "runtime".into(),
+            pid: 701,
+            process_start_time: 702,
+            process_group_id: 703,
+            nonce: format!("nonce-{}", job.r#ref.job),
+        };
+        write::launch_job(connection, &job.r#ref, &envelope, 12).unwrap();
+    }
+
+    /// 被取消的 job 之後 terminal：以 store 的 harvest 交易收取並結算（等同既有取消路徑的終點）。
+    fn terminate(connection: &Connection, job: &Job) {
+        let reserve = facts::load_ledger(connection, &job.claim)
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.reservation == job.reservation && entry.kind == LedgerKind::Reserve)
+            .expect("job reservation");
+        let id = format!("{}-{}", job.r#ref.job, job.r#ref.attempt);
+        let spent = 0;
+        let record = write::HarvestRecord {
+            quality: None,
+            job: job.r#ref.clone(),
+            result: JobResult {
+                binding: JobResultBinding {
+                    job: job.r#ref.clone(),
+                    stage_contract_digest: job.stage_contract_digest,
+                    input_manifest_digest: job.input.digest(),
+                    runtime_instance_id: "runtime".into(),
+                    resolved_agent_model: job.agent_model.clone(),
+                    actual_build: job.input.expected_build,
+                },
+                outcome: JobOutcome::Failed(FailureClass::ProcessCrash),
+                used_skills: Vec::new(),
+                result_seq: Seq(0),
+                terminal_exit: None,
+            },
+            isolation: JobIsolation::UidSeparated,
+            candidate: None,
+            evidence: None,
+            settle: Some(LedgerEntry {
+                id: LedgerEntryId::from(format!("{id}-settle")),
+                budget: reserve.budget.clone(),
+                reservation: job.reservation.clone(),
+                kind: LedgerKind::Settle,
+                amount: Units(spent),
+                job: Some(job.r#ref.clone()),
+                settlement_key: Some(SettlementKey::new(format!(
+                    "{}:{}:terminal",
+                    job.r#ref.job, job.r#ref.attempt
+                ))),
+                seq: Seq(0),
+            }),
+            release: Some(LedgerEntry {
+                id: LedgerEntryId::from(format!("{id}-release")),
+                budget: reserve.budget.clone(),
+                reservation: job.reservation.clone(),
+                kind: LedgerKind::Release,
+                amount: Units(reserve.amount.0 - spent),
+                job: None,
+                settlement_key: None,
+                seq: Seq(0),
+            }),
+            quota: None,
+        };
+        let outcome = write::harvest_job_result_with_usage(connection, &record, None, 13).unwrap();
+        assert!(
+            matches!(outcome, write::HarvestOutcome::Collected(_)),
+            "{outcome:?}"
+        );
+    }
+
+    fn hold_kinds(connection: &Connection) -> Vec<(String, String)> {
+        connection
+            .prepare("SELECT child_claim_id, kind FROM budget_holds ORDER BY child_claim_id, seq")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn m5_chd10_parent_reject_cascades_to_open_children() {
+        let mut fixture = RepoFixture::init(false);
+        let connection = open_in_memory().unwrap();
+        seed(&connection);
+        let parent_id = ClaimId::from(PARENT);
+        let facts = facts::load_claim_facts(&connection, &parent_id).unwrap();
+        let config = m4_fixture_config(&fixture, &facts);
+        std::fs::create_dir_all(&config.paths.skills_root).unwrap();
+        std::fs::create_dir_all(&config.paths.skill_cache_root).unwrap();
+
+        // Core 以 production 的 CreateChildClaim 分派建立兩個子 claim；第三個未在 allowance 內，維持提問。
+        let (parent, step) = super::dispatch_tests::derive(&connection, PARENT);
+        for action in step.actions() {
+            if let NextAction::CreateChildClaim(intent) = action {
+                super::super::m5_child_claim_dispatch(&connection, &parent, intent).unwrap();
+            }
+        }
+        assert_eq!(
+            open_children(&connection),
+            ["parent~research", "parent~survey"]
+        );
+        tick(&connection, &config, &mut fixture);
+        let [research, survey] = children();
+        let running = ready_job(&connection, &research);
+        let waiting = ready_job(&connection, &survey);
+        launch(&connection, &running);
+        assert_eq!(
+            hold_kinds(&connection),
+            [
+                ("parent~research".to_owned(), "hold".to_owned()),
+                ("parent~survey".to_owned(), "hold".to_owned())
+            ]
+        );
+
+        // 主 agent reject 父 claim：`thala cancel` 的 store 路徑，同交易寫 reject decision 並結案（級聯掛在此交易）。
+        write::cancel_claim(
+            &connection,
+            &parent_id,
+            "main agent rejects the parent",
+            4_000,
+            0,
+        )
+        .unwrap();
+        let (kind, origin): (String, String) = connection
+            .query_row(
+                "SELECT d.kind, d.origin FROM claims c JOIN decisions d
+                   ON d.decision_id = json_extract(c.closure_json, '$.decided_by')
+                 WHERE c.claim_id = ?1",
+                [PARENT],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (kind.as_str(), origin.as_str()),
+            ("reject", "main_agent_cli")
+        );
+
+        // 級聯交易本身不轉換任何 hold（結算只由檢查點做）。
+        assert!(
+            hold_kinds(&connection)
+                .iter()
+                .all(|(_, kind)| kind == "hold"),
+            "hold 在級聯交易內就被結算"
+        );
+
+        // Core tick 之後的整條鏈：級聯結果、取消請求、hold 檢查點。
+        tick(&connection, &config, &mut fixture);
+
+        // 父與兩個子 claim 皆 reject；子 claim 的 decided_by 是同交易寫入的 Core reject decision id。
+        assert!(
+            open_children(&connection).is_empty(),
+            "子 claim 不得殘留 open"
+        );
+        let closed_parent: String = connection
+            .query_row(
+                "SELECT closure_kind FROM claims WHERE claim_id = ?1",
+                [PARENT],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(closed_parent, "reject");
+        for child in children() {
+            let (kind, reason, decision_kind, decision_origin, decision_content): (
+                String,
+                String,
+                String,
+                String,
+                String,
+            ) = connection
+                .query_row(
+                    "SELECT c.closure_kind, json_extract(c.closure_json, '$.reason'),
+                            d.kind, d.origin, d.content_json
+                     FROM claims c JOIN decisions d
+                       ON d.decision_id = json_extract(c.closure_json, '$.decided_by')
+                     WHERE c.claim_id = ?1 AND d.claim_id = c.claim_id",
+                    [child.as_ref()],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    },
+                )
+                .unwrap_or_else(|error| panic!("{child} 的 decided_by 沒有對應 decision：{error}"));
+            assert_eq!(kind, "reject");
+            assert_eq!(reason, format!("parent_closed:{PARENT}"));
+            assert_eq!(
+                (decision_kind.as_str(), decision_origin.as_str()),
+                ("reject", "core")
+            );
+            assert!(decision_content.contains(&format!("parent_closed:{PARENT}")));
+            let decided_by: String = connection
+                .query_row(
+                    "SELECT json_extract(closure_json, '$.decided_by') FROM claims WHERE claim_id = ?1",
+                    [child.as_ref()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_ne!(
+                decided_by, "core",
+                "decided_by 必須是 decision id，不是字串 core"
+            );
+        }
+
+        // running job 有 Core 的取消請求；尚未 launch 的 Ready job 直接被取代，不寫取消請求。
+        let cancel: (String, String) = connection
+            .query_row(
+                "SELECT reason_kind, origin FROM job_cancel_requests WHERE job_id = ?1 AND attempt = ?2",
+                params![running.r#ref.job.as_ref(), running.r#ref.attempt],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("running job 的取消請求");
+        assert_eq!(cancel, ("claim_rejected".to_owned(), "core".to_owned()));
+        let waiting_cancels: u64 = connection
+            .query_row(
+                "SELECT count(*) FROM job_cancel_requests WHERE job_id = ?1",
+                [waiting.r#ref.job.as_ref()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(waiting_cancels, 0);
+
+        // 檢查點只結算子樹已全數終態的 hold：survey 沒有 running job，已結算；research 的 job 尚未
+        // terminal，hold 不得結算。
+        let before = hold_kinds(&connection);
+        let kinds_of = |rows: &[(String, String)], child: &ClaimId| -> Vec<String> {
+            rows.iter()
+                .filter(|(claim, _)| claim == child.as_ref())
+                .map(|(_, kind)| kind.clone())
+                .collect()
+        };
+        assert_eq!(
+            kinds_of(&before, &research),
+            ["hold"],
+            "job settle 之前 hold 不得結算"
+        );
+        assert_eq!(
+            kinds_of(&before, &survey),
+            ["hold", "hold_settle", "hold_release"]
+        );
+        let facts = facts::load_claim_facts(&connection, &research).unwrap();
+        assert!(!facts
+            .jobs
+            .iter()
+            .any(|job| matches!(job.state, JobState::Terminal { .. })));
+
+        // 既有取消路徑終結 job 並 settle；其後的 tick 由 WP16-7 檢查點結算整棵子樹的 hold。
+        terminate(&connection, &running);
+        tick(&connection, &config, &mut fixture);
+        let after = hold_kinds(&connection);
+        assert_eq!(
+            kinds_of(&after, &research),
+            ["hold", "hold_settle", "hold_release"],
+            "research 的 job settle 之後 hold 才由檢查點結算：{after:?}"
+        );
+        assert_eq!(kinds_of(&after, &survey), kinds_of(&before, &survey));
+        tick(&connection, &config, &mut fixture);
+        assert_eq!(hold_kinds(&connection), after, "檢查點重跑不得再寫");
+
+        // exit-gate 由 WP17 交付；此處以 worktrees 表與 doctor 的 orphan_worktrees 代替。
+        let live_worktrees: u64 = connection
+            .query_row(
+                "SELECT count(*) FROM worktrees WHERE claim_id LIKE 'parent~%' AND deleted_seq IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(live_worktrees, 0);
+        assert_eq!(
+            facts::load_doctor_facts(&connection)
+                .unwrap()
+                .orphan_worktrees,
+            0
+        );
     }
 }

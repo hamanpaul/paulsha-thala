@@ -23,12 +23,17 @@ fn parent() -> Connection {
 
 fn parent_with(configure: impl FnOnce(&mut ClaimFacts)) -> Connection {
     let connection = open_in_memory().unwrap();
+    seed_parent_on(&connection, configure);
+    connection
+}
+
+fn seed_parent_on(connection: &Connection, configure: impl FnOnce(&mut ClaimFacts)) {
     let mut parent = ClaimFactsBuilder::new("parent").build();
     let research: Workflow = serde_json::from_str(include_str!(
         "../../../thala-domain/tests/fixtures/workflow/multi_producer_integrate.json"
     ))
     .unwrap();
-    write::insert_workflow(&connection, &research).unwrap();
+    write::insert_workflow(connection, &research).unwrap();
     let mut template = serde_json::to_value(&parent.spec).unwrap();
     template["id"] = "{parent_claim}~{child_name}".into();
     parent.workflow = research.clone();
@@ -67,8 +72,7 @@ fn parent_with(configure: impl FnOnce(&mut ClaimFacts)) -> Connection {
         .unwrap(),
     );
     configure(&mut parent);
-    write_claim_facts_fixture(&connection, &parent).unwrap();
-    connection
+    write_claim_facts_fixture(connection, &parent).unwrap();
 }
 
 fn total_changes(connection: &Connection) -> u64 {
@@ -1169,5 +1173,270 @@ mod dispatch_tests {
                 .unwrap();
             std::process::abort();
         }
+    }
+}
+
+/// WP16-7：hold 檢查點（F-CHD7 Core 部分、F-BUD6、F-BUD8）。
+mod hold_checkpoint_tests {
+    use super::*;
+    use rusqlite::params;
+    use thala_domain::budget::{balance, SettlementKey};
+    use thala_domain::closure::DoneRecord;
+    use thala_domain::ids::{CommitId, JobId, OperationId, ShipCandidateId};
+    use thala_domain::job::JobRef;
+    use thala_store::connection::open_path;
+
+    const CHILD: &str = "parent~research";
+
+    fn checkpoint(connection: &Connection, now: u64) -> std::io::Result<()> {
+        super::super::m5_hold_checkpoint(connection, now)
+    }
+
+    fn big_hold(parent: &mut ClaimFacts) {
+        parent
+            .authorization
+            .child_claim_allowance
+            .as_mut()
+            .unwrap()
+            .budget_units_per_child = Units(40);
+    }
+
+    fn done(connection: &Connection, child: &ClaimId) {
+        let closure = Closure::Done(DoneRecord {
+            ship_candidate: ShipCandidateId::from("ship-hold"),
+            merge_operation: OperationId::from("merge-hold"),
+            merge_commit: CommitId::from("commit-hold"),
+            closing_operations: Vec::new(),
+        });
+        write::close_claim(connection, child, &closure, 3_000, 60).unwrap();
+    }
+
+    fn insert_ledger(connection: &Connection, tag: &str, kind: LedgerKind, amount: u64, seq: u64) {
+        let reservation = ReservationId::from(format!("res-{tag}"));
+        let job = JobRef {
+            job: JobId::from(format!("job-{tag}")),
+            attempt: 1,
+        };
+        let with_job = matches!(
+            kind,
+            LedgerKind::Bind | LedgerKind::Usage | LedgerKind::Settle
+        );
+        write::insert_ledger_entry(
+            connection,
+            &LedgerEntry {
+                id: LedgerEntryId::from(format!("ledger-{tag}-{seq}")),
+                budget: BudgetId::from(format!("{CHILD}:budget")),
+                reservation,
+                kind,
+                amount: Units(amount),
+                job: with_job.then_some(job),
+                settlement_key: (kind == LedgerKind::Settle)
+                    .then(|| SettlementKey::new(format!("{tag}:settle"))),
+                seq: Seq(seq),
+            },
+        )
+        .unwrap();
+    }
+
+    /// 子 budget 上一個 job：Estimate／Reserve／Bind，仍開著。
+    fn job_open(connection: &Connection, tag: &str, reserved: u64, seq: u64) {
+        connection
+            .execute(
+                "INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness, agent_model, shell,
+                   stage_contract_digest, input_manifest_digest, input_manifest_json, skill_list_digest, reservation_id,
+                   generation, state, is_current, terminal_collected, created_seq)
+                 VALUES (?1, 1, ?2, 'build', 'builder', 'claude', 'haiku', 'bash', 'd', 'd', '{}', 'd', ?3, 0, 'terminal', 1, 0, ?4)",
+                params![format!("job-{tag}"), CHILD, format!("res-{tag}"), seq],
+            )
+            .unwrap();
+        for (offset, kind) in [LedgerKind::Estimate, LedgerKind::Reserve, LedgerKind::Bind]
+            .into_iter()
+            .enumerate()
+        {
+            insert_ledger(connection, tag, kind, reserved, seq + offset as u64);
+        }
+    }
+
+    fn job_close(connection: &Connection, tag: &str, reserved: u64, spent: u64, seq: u64) {
+        insert_ledger(connection, tag, LedgerKind::Settle, spent, seq);
+        insert_ledger(
+            connection,
+            tag,
+            LedgerKind::Release,
+            reserved - spent,
+            seq + 1,
+        );
+    }
+
+    fn hold_rows(connection: &Connection) -> Vec<(String, u64)> {
+        let mut statement = connection
+            .prepare("SELECT kind, amount FROM budget_holds ORDER BY seq")
+            .unwrap();
+        statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    fn parent_balance(connection: &Connection) -> thala_domain::budget::Balance {
+        let facts = facts::load_claim_facts(connection, &ClaimId::from("parent")).unwrap();
+        let balance = balance(&facts.budgets[0], &facts.ledger);
+        assert!(balance.reserved.0 + balance.settled.0 <= 100);
+        balance
+    }
+
+    fn open_holds(connection: &Connection) -> usize {
+        facts::load_reservation_audit(connection, 10_000)
+            .unwrap()
+            .iter()
+            .map(|view| view.open_holds.len())
+            .sum()
+    }
+
+    #[test]
+    fn m5_chd7_child_hold_settles_after_subtree_final() {
+        let connection = parent();
+        let child = spawn(&connection);
+        job_open(&connection, "a", 30, 100);
+        job_close(&connection, "a", 30, 15, 103);
+        let before = facts::load_ledger(&connection, &ClaimId::from("parent")).unwrap();
+        // 子 claim 未結案：檢查點不動。
+        checkpoint(&connection, 3_100).unwrap();
+        assert_eq!(hold_rows(&connection), vec![("hold".to_owned(), 30)]);
+        done(&connection, &child);
+        assert_eq!(
+            facts::load_ledger(&connection, &ClaimId::from("parent")).unwrap(),
+            before,
+            "結案當下父 ledger 無新列"
+        );
+        assert_eq!(open_holds(&connection), 1);
+        checkpoint(&connection, 3_200).unwrap();
+        assert_eq!(
+            hold_rows(&connection),
+            vec![
+                ("hold".to_owned(), 30),
+                ("hold_settle".to_owned(), 15),
+                ("hold_release".to_owned(), 15)
+            ]
+        );
+        assert_eq!(parent_balance(&connection).remaining, Units(85));
+        let changes = total_changes(&connection);
+        checkpoint(&connection, 3_300).unwrap();
+        assert_eq!(total_changes(&connection), changes, "重跑不得再寫");
+        assert_eq!(hold_rows(&connection).len(), 3);
+        assert_eq!(open_holds(&connection), 0);
+        let audit = facts::load_reservation_audit(&connection, 10_000).unwrap();
+        assert!(audit.iter().all(|view| view
+            .orphan_reservations
+            .iter()
+            .all(|r| !r.starts_with("hold:"))));
+    }
+
+    #[test]
+    fn m5_bud6_late_settle_after_child_reject_settles_full_subtree() {
+        let connection = parent_with(big_hold);
+        let child = spawn(&connection);
+        assert_eq!(parent_balance(&connection).remaining, Units(60));
+        job_open(&connection, "a", 10, 100);
+        job_close(&connection, "a", 10, 10, 103);
+        job_open(&connection, "b", 20, 110);
+        reject(&connection, &child);
+        // 結案時刻 job B 仍開著：直連 SQL 寫結案時刻的 10 被觸發器擋下。
+        let error = connection
+            .execute(
+                "INSERT INTO budget_holds(entry_id, budget_id, reservation_id, child_claim_id, kind, amount, settlement_key, seq)
+                 VALUES ('late', 'parent-budget', 'hold:parent~research', 'parent~research', 'hold_settle', 10,
+                         'hold-settle:parent~research', 9000)",
+                [],
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("子樹未全部結算"), "{error}");
+        let changes = total_changes(&connection);
+        checkpoint(&connection, 3_100).unwrap();
+        assert_eq!(
+            total_changes(&connection),
+            changes,
+            "SubtreeReservationOpen 不寫"
+        );
+        assert_eq!(parent_balance(&connection).remaining, Units(60));
+        job_close(&connection, "b", 20, 20, 113);
+        assert_eq!(parent_balance(&connection).remaining, Units(60));
+        checkpoint(&connection, 3_200).unwrap();
+        assert_eq!(
+            hold_rows(&connection),
+            vec![
+                ("hold".to_owned(), 40),
+                ("hold_settle".to_owned(), 30),
+                ("hold_release".to_owned(), 10)
+            ]
+        );
+        assert_eq!(parent_balance(&connection).remaining, Units(70));
+    }
+
+    #[test]
+    fn m5_bud8_hold_settlement_pass_crash_safe_and_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite3");
+        let first = open_path(&path).unwrap();
+        seed_parent_on(&first, |_| {});
+        let child = spawn(&first);
+        job_open(&first, "a", 20, 100);
+        job_close(&first, "a", 20, 5, 103);
+        done(&first, &child);
+        // 第二筆 INSERT 前中止 → 兩筆皆無。
+        first
+            .execute_batch(
+                "CREATE TEMP TRIGGER crash_release BEFORE INSERT ON budget_holds WHEN NEW.kind = 'hold_release'
+                 BEGIN SELECT RAISE(ABORT, 'crash'); END;",
+            )
+            .unwrap();
+        assert!(checkpoint(&first, 3_100).is_err());
+        assert_eq!(hold_rows(&first), vec![("hold".to_owned(), 30)]);
+        first.execute_batch("DROP TRIGGER crash_release").unwrap();
+        // 兩條連線同時跑 → 恰一組。
+        let second = open_path(&path).unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let workers = [first, second]
+            .into_iter()
+            .map(|connection| {
+                let barrier = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    checkpoint(&connection, 3_200)
+                })
+            })
+            .collect::<Vec<_>>();
+        for worker in workers {
+            worker.join().unwrap().unwrap();
+        }
+        let connection = open_path(&path).unwrap();
+        assert_eq!(
+            hold_rows(&connection),
+            vec![
+                ("hold".to_owned(), 30),
+                ("hold_settle".to_owned(), 5),
+                ("hold_release".to_owned(), 25)
+            ]
+        );
+        assert_eq!(open_holds(&connection), 0);
+    }
+
+    #[test]
+    fn m5_bud8_stale_pending_hold_is_reported_not_settled() {
+        let connection = parent();
+        let child = spawn(&connection);
+        job_open(&connection, "a", 20, 100);
+        reject(&connection, &child);
+        checkpoint(&connection, 3_100).unwrap();
+        assert_eq!(hold_rows(&connection), vec![("hold".to_owned(), 30)]);
+        let pending = doctor_entries(&connection, 3_000 + 3_601)
+            .unwrap()
+            .into_iter()
+            .filter(|entry| entry.kind == DoctorKind::ChildHoldPending)
+            .count();
+        assert_eq!(pending, 1);
+        let stale = facts::load_reservation_audit(&connection, 3_000 + 3_601).unwrap();
+        assert!(stale.iter().any(|view| !view.stale_holds.is_empty()));
     }
 }

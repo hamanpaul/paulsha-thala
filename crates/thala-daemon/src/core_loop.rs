@@ -148,7 +148,9 @@ fn run_loop(
         // A down-origin drain can become safe to close after a later reconciliation records
         // the final old-runtime exit. Recheck every tick even when there is no ReadyJob.
         crate::gates::reconcile_after_core_ready(&connection)?;
-        m5_hold_checkpoint();
+        if let Err(error) = m5_hold_checkpoint(&connection, unix_now()) {
+            eprintln!("Core hold 檢查點失敗：{error}");
+        }
         let started = Instant::now();
         if let Err(error) =
             service_due_discoveries(&connection, &config, &mut discovery_work, unix_now())
@@ -945,7 +947,9 @@ fn admit_merged_queue(connection: &Connection, facts: &ClaimFacts, git: &GitCli)
 fn m5_trial_sampler_tick() {}
 
 /// §13.4「hold 檢查點」：每 tick 的 reconcile 段（WP16 實作）。
-fn m5_hold_checkpoint() {}
+fn m5_hold_checkpoint(connection: &Connection, now_unix: u64) -> io::Result<()> {
+    m5_child_claims::settle_holds(connection, now_unix)
+}
 
 /// §13.4「代理程序啟停」：daemon 主迴圈啟動處（WP14 實作；provider 未註冊則不啟動）。
 fn m5_judgment_proxy_lifecycle(_config: &DaemonConfig) {}
@@ -9765,6 +9769,30 @@ pub mod m5_child_claims {
                 Ok(())
             }
         }
+    }
+
+    /// §4.3b Core 檢查點：對每個未結算 hold 嘗試結算；拒絕原因都不是錯誤，下一 tick 重判。
+    /// store 錯誤不中斷其餘 hold，最後回報第一個錯誤。
+    pub fn settle_holds(connection: &Connection, now_unix: u64) -> io::Result<()> {
+        let mut first_error = None;
+        for view in thala_store::facts::load_reservation_audit(connection, now_unix)
+            .map_err(super::store_error)?
+        {
+            for hold in view.open_holds {
+                let Some(child) = hold.strip_prefix(HOLD_RESERVATION_PREFIX) else {
+                    continue;
+                };
+                // Ok(Ok) 已結算、HoldAlreadySettled 視為完成；其餘拒絕不寫，由 doctor 的 stale_holds 呈現。
+                if let Err(error) = thala_store::write::settle_child_hold(
+                    connection,
+                    &ClaimId::from(child),
+                    now_unix,
+                ) {
+                    first_error.get_or_insert(super::store_error(error));
+                }
+            }
+        }
+        first_error.map_or(Ok(()), Err)
     }
 
     /// 每輪由 store 事實重建告警；不寫入 Core 狀態或 doctor 檔案。

@@ -1,9 +1,8 @@
 //! M5 CLI 子命令 `trial`（規格 §4.14）：preflight、freeze、lane、issue、envelope、throttle、
 //! parallel-window、reservation。
 //!
-//! WP4-1（骨架）：參數樹與共用 helper 已定義；尚未實作的 handler 回「尚未實作」（退出碼 2）。
-//! 後續子任務只替換 handler 本體。WP4-11 在 `envelope status` 加 `--control-group`
-//! （§4.14 未列此旗標，見回報 spec_gap）。helper 全部接上後須移除模組級 `dead_code` 允許。
+//! WP4 已實作 trial 參數樹與 handler；首層幫助文字與 CLI 行為需與實際狀態一致。
+//! `envelope status` 兼容 `--control-group`（§4.14 未列此旗標，見回報 spec_gap）。
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -28,19 +27,19 @@ enum TrialCommand {
         #[arg(long, value_parser = ["json"], help = "輸出格式（僅 json）")]
         format: Option<String>,
     },
-    #[command(about = "凍結檔安裝、狀態與作廢（尚未實作）")]
+    #[command(about = "凍結檔安裝、狀態與作廢")]
     Freeze(FreezeArgs),
-    #[command(about = "lane 登記與關閉（尚未實作）")]
+    #[command(about = "lane 登記與關閉")]
     Lane(LaneArgs),
     #[command(about = "issue 略過與 RC 缺陷登記")]
     Issue(IssueArgs),
     #[command(about = "額度包絡狀態、暫停與恢復")]
     Envelope(EnvelopeArgs),
-    #[command(about = "provider 限流狀態（尚未實作）")]
+    #[command(about = "provider 限流狀態")]
     Throttle(ThrottleArgs),
-    #[command(about = "並行時段認證（尚未實作）")]
+    #[command(about = "並行時段認證")]
     ParallelWindow(ParallelWindowArgs),
-    #[command(about = "預留對帳稽核（尚未實作）")]
+    #[command(about = "預留對帳稽核")]
     Reservation(ReservationArgs),
 }
 
@@ -52,14 +51,14 @@ struct FreezeArgs {
 
 #[derive(Debug, clap::Subcommand)]
 enum FreezeCommand {
-    #[command(about = "安裝凍結檔（尚未實作）")]
+    #[command(about = "安裝凍結檔")]
     Install {
         #[arg(long, value_name = "F", help = "凍結檔路徑")]
         file: PathBuf,
     },
-    #[command(about = "顯示凍結狀態（尚未實作）")]
+    #[command(about = "顯示凍結狀態")]
     Status,
-    #[command(about = "作廢有效的凍結（尚未實作）")]
+    #[command(about = "作廢有效的凍結")]
     Supersede {
         #[arg(long, value_name = "R", help = "作廢原因")]
         reason: String,
@@ -74,7 +73,7 @@ struct LaneArgs {
 
 #[derive(Debug, clap::Subcommand)]
 enum LaneCommand {
-    #[command(about = "登記 lane（尚未實作）")]
+    #[command(about = "登記 lane")]
     Open {
         #[arg(long, value_parser = ["coverage", "fault_injection"], help = "lane 種類")]
         kind: String,
@@ -85,7 +84,7 @@ enum LaneCommand {
         #[arg(long, value_name = "INJ-nn", help = "fault_injection 的情境編號")]
         scenario: Option<String>,
     },
-    #[command(about = "關閉 lane（尚未實作）")]
+    #[command(about = "關閉 lane")]
     Close {
         #[arg(long, value_name = "L", help = "lane_id")]
         lane: String,
@@ -174,7 +173,7 @@ struct ThrottleArgs {
 
 #[derive(Debug, clap::Subcommand)]
 enum ThrottleCommand {
-    #[command(about = "provider 限流狀態（尚未實作）")]
+    #[command(about = "provider 限流狀態")]
     Status,
 }
 
@@ -186,7 +185,7 @@ struct ParallelWindowArgs {
 
 #[derive(Debug, clap::Subcommand)]
 enum ParallelWindowCommand {
-    #[command(about = "認證並行時段（尚未實作）")]
+    #[command(about = "認證並行時段")]
     Certify,
 }
 
@@ -198,7 +197,7 @@ struct ReservationArgs {
 
 #[derive(Debug, clap::Subcommand)]
 enum ReservationCommand {
-    #[command(about = "預留對帳稽核（尚未實作）")]
+    #[command(about = "預留對帳稽核")]
     Audit,
 }
 

@@ -55,9 +55,6 @@ fn run_lane(runtime: &common::TestRuntime, config: &DaemonConfig, args: &[&str])
     common::cli::run(runtime, config, &full).expect("run thala trial lane")
 }
 
-/// 仍為 stub（回「尚未實作」、退出 2）的葉命令。已實作的命令不在此列（WP4 全部 trial 葉命令已全數實作）。
-const UNIMPLEMENTED_COMMANDS: &[&[&str]] = &[];
-
 #[test]
 fn m5_wp4_trial_help_lists_all_subcommands() {
     let top = run_trial(&["--help"]);
@@ -98,14 +95,26 @@ fn m5_wp4_trial_help_lists_all_subcommands() {
 }
 
 #[test]
-fn m5_wp4_trial_unimplemented_handlers_exit_2() {
-    for args in UNIMPLEMENTED_COMMANDS {
+fn m5_wp4_trial_help_does_not_claim_unimplemented() {
+    let top = run_trial(&["--help"]);
+    let text = String::from_utf8_lossy(&top.stdout);
+    assert!(
+        !text.contains("尚未實作"),
+        "trial --help 應反映實際狀態，不得宣稱「尚未實作」：\n{text}"
+    );
+
+    for args in [
+        &["freeze", "--help"],
+        &["lane", "--help"],
+        &["throttle", "--help"],
+        &["parallel-window", "--help"],
+        &["reservation", "--help"],
+    ] {
         let output = run_trial(args);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(output.status.code(), Some(2), "{args:?}：{stderr}");
+        let help = String::from_utf8_lossy(&output.stdout);
         assert!(
-            stderr.contains("尚未實作"),
-            "{args:?} 應回「尚未實作」：{stderr}"
+            !help.contains("尚未實作"),
+            "{args:?} --help 不得標示「尚未實作」：\n{help}"
         );
     }
 }

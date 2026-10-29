@@ -1,7 +1,6 @@
 //! M5 CLI 子命令預切檔（規格 §4.14）。各包只改自己的子檔；`cli.rs` 只保留分派行。
 //!
-//! WP0：所有子命令皆為 clap stub（`#[command(hide = true)]`），執行時回「尚未實作」並以退出碼 2 結束。
-//! WP5 骨架：`intervene`、`ops` 已改為參數樹（取消隱藏），handler 仍回「尚未實作」。
+//! WP0 仍保留 `report`、`shadow`、`m5` 等 stub；`intervene`、`ops` 與 `trial` 已帶入正式參數樹。
 //! 各包實作時取消隱藏並在本模組新增子檔（`trial.rs`、`intervene.rs`、`report.rs`、`shadow.rs`、
 //! `exit_gate.rs`、`ops.rs`、`m5_root.rs`）。
 
@@ -42,7 +41,9 @@ pub(crate) struct StubArgs {
 /// M5 新增的頂層子命令（§4.14）。各變體在實作時改為包一個子檔的參數型別。
 #[derive(Debug, clap::Subcommand)]
 pub(crate) enum M5Command {
-    #[command(about = "試跑 preflight、freeze、lane、issue、envelope（尚未實作）")]
+    #[command(
+        about = "試跑 preflight、freeze、lane、issue、envelope、throttle、parallel-window、reservation"
+    )]
     Trial(trial::TrialArgs),
     #[command(about = "介入紀錄、follow-up、witness 確認與沖銷")]
     Intervene(intervene::InterveneArgs),

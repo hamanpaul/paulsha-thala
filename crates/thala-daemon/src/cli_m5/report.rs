@@ -1,6 +1,7 @@
 //! M5 試跑報表與定稿的 CLI（規格 §4.14、§7）。
 
 mod assemble;
+mod audit;
 mod follow_up;
 mod interventions;
 
@@ -183,15 +184,25 @@ pub(crate) fn run(
     )?;
     interventions::populate(&transaction, &freeze, &mut report)?;
     transaction.commit().map_err(|_| CliError::Store)?;
+    // witness_check opens its own read transaction, so it runs once the cohort snapshot is closed.
+    let retracted_lines = audit::populate(&connection, &mut report)?;
     if args.format == "json" {
         // Serialize the struct directly to retain CohortReportView's declared field order.
         serde_json::to_string_pretty(&report).map_err(|_| CliError::Store)
     } else {
-        format_text(&report, freeze.break_glass_readiness_threshold)
+        format_text(
+            &report,
+            freeze.break_glass_readiness_threshold,
+            &retracted_lines,
+        )
     }
 }
 
-fn format_text(report: &CohortReportView, readiness_threshold: u32) -> Result<String, CliError> {
+fn format_text(
+    report: &CohortReportView,
+    readiness_threshold: u32,
+    retracted_lines: &[String],
+) -> Result<String, CliError> {
     let mut text = format!(
         "cohort 分母：{}，merged：{}，首張 claim merged：{}，零介入率（千分比）：{}\n",
         report.denominator,
@@ -215,6 +226,15 @@ fn format_text(report: &CohortReportView, readiness_threshold: u32) -> Result<St
         ("成本（micros）", &report.cost_micros),
     ] {
         text.push_str(&format_statistic(label, stats));
+        text.push('\n');
+    }
+    for verdict in &report.witness {
+        text.push_str("witness：");
+        text.push_str(&serde_json::to_string(verdict).map_err(|_| CliError::Store)?);
+        text.push('\n');
+    }
+    for line in retracted_lines {
+        text.push_str(line);
         text.push('\n');
     }
     if let Some(line) = interventions::readiness_line(report, readiness_threshold) {

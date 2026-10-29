@@ -1375,3 +1375,138 @@ fn m5_int15_follow_up_issue_tamper_cases() {
     }
     assert!(!report.break_glass_without_follow_up.contains(&cases[2].id));
 }
+
+impl Fixture {
+    /// 以另開的連線直接改受稽核表；該連線沒有 store 的 TEMP 觸發器，所以只留下 observed。
+    fn direct_update_claim(&self, claim: &str, value: &str) {
+        let direct = rusqlite::Connection::open(self.root.path().join("state.sqlite")).unwrap();
+        let changed = direct
+            .execute(
+                "UPDATE claims SET issue_ref = ?1 WHERE claim_id = ?2",
+                [value, claim],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+    }
+
+    /// 為 claims 某列寫一列 mutation 偵測介入（鍵格式見 §6.6 第 4 點）。
+    fn mutation_detection(&self, claim: &str) -> InterventionRecord {
+        let row_id: i64 = self
+            .store
+            .query_row(
+                "SELECT rowid FROM claims WHERE claim_id = ?1",
+                [claim],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let last = write::last_unpaired_observed_audit_id(&self.store, "claims", row_id)
+            .unwrap()
+            .expect("應有未成對 observed");
+        write::record_intervention(
+            &self.store,
+            &InterventionRecord {
+                id: String::new(),
+                claim: None,
+                freeze: Some(self.freeze.freeze_digest),
+                taxonomy_revision: TAXONOMY_REVISION.into(),
+                kind: InterventionKind::BreakGlass,
+                source: InterventionSourceKind::DetectedByWitness,
+                actions: BTreeSet::from([InterventionActionKind::DirectDb]),
+                detail: NonEmptyString::new("mutation detection").unwrap(),
+                decision: None,
+                op_id: None,
+                signoff: None,
+                detection_key: Some(format!("mutation:claims:{row_id}:{last}")),
+                occurred_unix: now() - 5,
+                recorded_unix: now() - 5,
+                recorded_seq: Seq(0),
+            },
+            None,
+        )
+        .unwrap()
+    }
+}
+
+fn unattested_rows(report: &CohortReportView) -> usize {
+    report
+        .witness
+        .iter()
+        .filter(|verdict| {
+            matches!(
+                verdict,
+                thala_domain::intervention::WitnessVerdict::UnattestedMutation { .. }
+            )
+        })
+        .count()
+}
+
+fn blocks_on_witness(fixture: &Fixture, report: &CohortReportView) -> bool {
+    thala_domain::measurement::finalize_blockers(report, &fixture.freeze, now())
+        .iter()
+        .any(|blocker| blocker.starts_with("(d)"))
+}
+
+/// F-WIT7 報表半邊：沖銷的 witness 自動列不計入 X3，報表另列已沖銷且原列仍在。
+#[test]
+fn m5_wit7_owner_retraction_excludes_false_positive_from_x3() {
+    let fixture = Fixture::new();
+    let witness = fixture.break_glass_actions(
+        None,
+        InterventionSourceKind::DetectedByWitness,
+        now() - 10,
+        &[InterventionActionKind::DirectDb],
+    );
+    let before = fixture.follow_up_report();
+    assert!(before.direct_rescue_violations.contains(&witness.id));
+    assert!(!fixture.follow_up_output("text").contains("已沖銷"));
+    write::retract_intervention(&fixture.store, &witness.id, "owner-signoff", "false", now())
+        .unwrap();
+    let after = fixture.follow_up_report();
+    assert!(!after.direct_rescue_violations.contains(&witness.id));
+    let text = fixture.follow_up_output("text");
+    assert!(text.contains("已沖銷"), "{text}");
+    assert!(text.contains(&witness.id), "{text}");
+    assert!(facts::load_intervention(&fixture.store, &witness.id)
+        .unwrap()
+        .is_some());
+}
+
+/// F-MUT6 定稿部分：沖銷只扣已沖銷列的殘差；未沖銷者仍阻擋，沖銷後原列仍在。
+#[test]
+fn m5_mut6_retraction_clears_residual_unretracted_still_blocks() {
+    let fixture = Fixture::new();
+    let workflow = workflow();
+    fixture.submit(&fixture.submission("mut-a", "12", &workflow), &workflow);
+    fixture.submit(&fixture.submission("mut-b", "13", &workflow), &workflow);
+    assert_eq!(unattested_rows(&fixture.follow_up_report()), 0);
+
+    fixture.direct_update_claim("mut-a", "a");
+    fixture.direct_update_claim("mut-b", "b");
+    let report = fixture.follow_up_report();
+    assert_eq!(unattested_rows(&report), 2, "{:?}", report.witness);
+    assert!(blocks_on_witness(&fixture, &report));
+
+    let first = fixture.mutation_detection("mut-a");
+    write::retract_intervention(&fixture.store, &first.id, "so-1", "owner retract", now()).unwrap();
+    let report = fixture.follow_up_report();
+    assert_eq!(unattested_rows(&report), 1, "{:?}", report.witness);
+    assert!(blocks_on_witness(&fixture, &report));
+
+    let second = fixture.mutation_detection("mut-b");
+    write::retract_intervention(&fixture.store, &second.id, "so-2", "owner retract", now())
+        .unwrap();
+    let report = fixture.follow_up_report();
+    assert_eq!(unattested_rows(&report), 0, "{:?}", report.witness);
+    assert!(!blocks_on_witness(&fixture, &report));
+    let text = fixture.follow_up_output("text");
+    assert!(text.contains("已沖銷") && text.contains(&first.id) && text.contains(&second.id));
+    assert!(facts::load_intervention(&fixture.store, &first.id)
+        .unwrap()
+        .is_some());
+
+    // 沖銷後同列再被直連 → 殘差重新出現。
+    fixture.direct_update_claim("mut-a", "c");
+    let report = fixture.follow_up_report();
+    assert_eq!(unattested_rows(&report), 1, "{:?}", report.witness);
+    assert!(blocks_on_witness(&fixture, &report));
+}

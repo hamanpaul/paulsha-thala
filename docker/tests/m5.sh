@@ -21,6 +21,7 @@ m5_usage() {
 }
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+export script_dir
 
 # --- argument parsing ---
 declare -a m5_cases=()
@@ -77,6 +78,7 @@ if ((${#m5_positional[@]} != 2)); then
 fi
 m5_release_image="${m5_positional[0]}"
 m5_test_image="${m5_positional[1]}"
+export m5_release_image m5_test_image
 
 if ((m5_rc_subset == 1 && ${#m5_cases[@]})); then
   echo "m5.sh: --rc-subset does not combine with --case" >&2
@@ -126,7 +128,7 @@ declare -A m5_case_dispatch=(
   [F-INJ-10]='__UNIMPLEMENTED__'
   [F-INJ-11]='__UNIMPLEMENTED__'
   [F-INJ-12]='__UNIMPLEMENTED__'
-  [F-INJ-13]='__UNIMPLEMENTED__'
+  [F-INJ-13]='python3 "$script_dir/m5_fault_gate.py" host "$m5_release_image" "$m5_test_image" --case F-INJ-13'
   [F-CZ1]='__UNIMPLEMENTED__'
   [F-CZ2]='__UNIMPLEMENTED__'
   [F-CZ3]='__UNIMPLEMENTED__'

@@ -2,6 +2,7 @@
 
 mod assemble;
 mod follow_up;
+mod interventions;
 
 // WP6-2 provides this parser before the later report assembly connects it.
 #[allow(dead_code)]
@@ -180,16 +181,17 @@ pub(crate) fn run(
         now,
         &mut report,
     )?;
+    interventions::populate(&transaction, &freeze, &mut report)?;
     transaction.commit().map_err(|_| CliError::Store)?;
     if args.format == "json" {
         // Serialize the struct directly to retain CohortReportView's declared field order.
         serde_json::to_string_pretty(&report).map_err(|_| CliError::Store)
     } else {
-        format_text(&report)
+        format_text(&report, freeze.break_glass_readiness_threshold)
     }
 }
 
-fn format_text(report: &CohortReportView) -> Result<String, CliError> {
+fn format_text(report: &CohortReportView, readiness_threshold: u32) -> Result<String, CliError> {
     let mut text = format!(
         "cohort 分母：{}，merged：{}，首張 claim merged：{}，零介入率（千分比）：{}\n",
         report.denominator,
@@ -213,6 +215,10 @@ fn format_text(report: &CohortReportView) -> Result<String, CliError> {
         ("成本（micros）", &report.cost_micros),
     ] {
         text.push_str(&format_statistic(label, stats));
+        text.push('\n');
+    }
+    if let Some(line) = interventions::readiness_line(report, readiness_threshold) {
+        text.push_str(&line);
         text.push('\n');
     }
     text.push_str(&report.blockers.join("；"));

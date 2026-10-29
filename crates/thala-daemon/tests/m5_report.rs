@@ -210,6 +210,14 @@ impl Fixture {
             base_commit: "a".repeat(40),
             reproduction: NonEmptyString::new("reproduce").unwrap(),
         }];
+        let mut registry = registry.to_vec();
+        registry.push(RegisteredIssueRecord {
+            issue: CohortItemKey {
+                repo: self.freeze.target_repo.clone(),
+                issue: "13".into(),
+            },
+            ..registry[0].clone()
+        });
         write::submit_claim_m5(
             &self.store,
             record,
@@ -1074,4 +1082,296 @@ fn m5_iss3_skip_cap_blocks_finalize() {
     let report = fixture.report();
     assert_eq!(report.issue_events, [first, second]);
     assert_eq!(report.denominator, 0);
+}
+
+impl Fixture {
+    fn break_glass_actions(
+        &self,
+        claim: Option<&str>,
+        source: InterventionSourceKind,
+        occurred: u64,
+        actions: &[InterventionActionKind],
+    ) -> InterventionRecord {
+        write::record_intervention(
+            &self.store,
+            &InterventionRecord {
+                id: String::new(),
+                claim: claim.map(ClaimId::from),
+                freeze: Some(self.freeze.freeze_digest),
+                taxonomy_revision: TAXONOMY_REVISION.into(),
+                kind: InterventionKind::BreakGlass,
+                source,
+                actions: actions.iter().copied().collect(),
+                detail: NonEmptyString::new("follow-up fixture").unwrap(),
+                decision: None,
+                op_id: None,
+                signoff: None,
+                detection_key: (source == InterventionSourceKind::DetectedByWitness)
+                    .then(|| format!("triggers:fixture-actions:{occurred}")),
+                occurred_unix: occurred,
+                recorded_unix: occurred,
+                recorded_seq: Seq(0),
+            },
+            None,
+        )
+        .unwrap()
+    }
+}
+
+fn plain_issue(number: u64, created: u64, markers: BTreeSet<String>) -> ForgeIssueRecord {
+    ForgeIssueRecord {
+        http_status: 200,
+        repository_url: Some("https://api.github.com/repos/owner/repo".into()),
+        number: Some(number),
+        is_pull_request: Some(false),
+        created_unix: Some(created),
+        author_login: Some("owner".into()),
+        state: Some("open".into()),
+        markers,
+        body_digest: Some(Digest([4; 32])),
+    }
+}
+
+/// F-INT6：break-glass 含 Direct* 動作，不論 claim 有無都列入 direct_rescue_violations。
+#[test]
+fn x3_break_glass_direct_action_fails_x3() {
+    let fixture = Fixture::new();
+    let workflow = workflow();
+    fixture.submit(&fixture.submission("direct", "12", &workflow), &workflow);
+    let bound = fixture.break_glass_actions(
+        Some("direct"),
+        InterventionSourceKind::MainAgentDeclared,
+        now(),
+        &[InterventionActionKind::DirectDb],
+    );
+    let unbound = fixture.break_glass_actions(
+        None,
+        InterventionSourceKind::MainAgentDeclared,
+        now(),
+        &[InterventionActionKind::DirectDb],
+    );
+    let clean = fixture.break_glass_actions(
+        None,
+        InterventionSourceKind::MainAgentDeclared,
+        now(),
+        &[InterventionActionKind::CliOnly],
+    );
+    let report = fixture.follow_up_report();
+    let mut expected = vec![bound.id.clone(), unbound.id.clone()];
+    expected.sort();
+    assert_eq!(report.direct_rescue_violations, expected);
+    assert!(!report.direct_rescue_violations.contains(&clean.id));
+}
+
+/// F-INT11 報表半邊：未綁定 claim 的 break-glass 只列不計。
+#[test]
+fn m5_int11_unbound_break_glass_listed_unattributed_never_counted() {
+    let fixture = Fixture::new();
+    let workflow = workflow();
+    fixture.submit(&fixture.submission("first", "12", &workflow), &workflow);
+    fixture.submit(&fixture.submission("second", "13", &workflow), &workflow);
+    let before = fixture.follow_up_report();
+    let counted: Vec<_> = before
+        .items
+        .iter()
+        .map(|item| item.counted_interventions)
+        .collect();
+    let direct = fixture.break_glass_actions(
+        None,
+        InterventionSourceKind::MainAgentDeclared,
+        now(),
+        &[InterventionActionKind::DirectDb],
+    );
+    let report = fixture.follow_up_report();
+    assert_eq!(
+        report
+            .items
+            .iter()
+            .map(|item| item.counted_interventions)
+            .collect::<Vec<_>>(),
+        counted
+    );
+    assert_eq!(report.unattributed_break_glass.len(), 1);
+    assert_eq!(report.unattributed_break_glass[0].intervention, direct.id);
+    assert!(report.unattributed_break_glass[0].direct);
+    assert_eq!(report.unattributed_non_direct, 0);
+    assert_eq!(
+        report.direct_rescue_violations,
+        std::slice::from_ref(&direct.id)
+    );
+
+    let cli_only = fixture.break_glass_actions(
+        None,
+        InterventionSourceKind::MainAgentDeclared,
+        now() + 10_000,
+        &[InterventionActionKind::CliOnly],
+    );
+    let report = fixture.follow_up_report();
+    assert_eq!(report.unattributed_break_glass.len(), 2);
+    assert_eq!(report.unattributed_non_direct, 1);
+    assert_eq!(report.direct_rescue_violations, [direct.id]);
+    assert!(report
+        .unattributed_break_glass
+        .iter()
+        .any(|row| row.intervention == cli_only.id && !row.direct));
+    assert_eq!(
+        report
+            .items
+            .iter()
+            .map(|item| item.counted_interventions)
+            .collect::<Vec<_>>(),
+        counted
+    );
+}
+
+/// F-INT8：相隔超過 gap 的兩次事件觸發 readiness FAIL；同一事件拆多列只算一次。
+#[test]
+fn s17d_6_repeated_break_glass_flags_self_host_readiness() {
+    let fixture = Fixture::new();
+    let base = now() - 100_000;
+    for offset in [0, 10, 20] {
+        fixture.break_glass(
+            None,
+            InterventionSourceKind::MainAgentDeclared,
+            base + offset,
+        );
+    }
+    let report = fixture.follow_up_report();
+    assert_eq!(report.break_glass_events, 1);
+    assert!(!fixture
+        .follow_up_output("text")
+        .contains("self-host readiness: FAIL"));
+
+    fixture.break_glass(
+        None,
+        InterventionSourceKind::MainAgentDeclared,
+        base + 1_800 + 21,
+    );
+    let report = fixture.follow_up_report();
+    assert_eq!(report.break_glass_events, 2);
+    assert!(fixture
+        .follow_up_output("text")
+        .contains("self-host readiness: FAIL events=2 threshold=2"));
+}
+
+/// F-INT17 報表半邊：已沖銷的自動列不計入 readiness 事件。
+#[test]
+fn m5_int17_break_glass_event_granularity() {
+    let fixture = Fixture::new();
+    let base = now() - 100_000;
+    fixture.break_glass(None, InterventionSourceKind::MainAgentDeclared, base);
+    let witness = fixture.break_glass(
+        None,
+        InterventionSourceKind::DetectedByWitness,
+        base + 10_000,
+    );
+    assert_eq!(fixture.follow_up_report().break_glass_events, 2);
+    write::retract_intervention(&fixture.store, &witness.id, "owner-signoff", "false", now())
+        .unwrap();
+    let report = fixture.follow_up_report();
+    assert_eq!(report.break_glass_events, 1);
+    assert!(!fixture
+        .follow_up_output("text")
+        .contains("self-host readiness: FAIL"));
+}
+
+/// F-INT15 定稿前半：各種竄改的 follow-up issue 都是 MarkerMissing 並列入缺 follow-up。
+#[test]
+fn m5_int15_follow_up_issue_tamper_cases() {
+    let fixture = Fixture::new();
+    let base = now() - 100_000;
+    let mut cases = Vec::new();
+    for index in 0..6_u64 {
+        cases.push(fixture.break_glass(
+            None,
+            InterventionSourceKind::MainAgentDeclared,
+            base + index * 10_000,
+        ));
+    }
+    let issue = |index: usize| fixture.follow_up(&cases[index], &format!("{}", 50 + index));
+    // 0: empty body.
+    let empty = issue(0);
+    fixture.forge_response(
+        &empty,
+        ForgeResponseKind::Fresh,
+        Some(&plain_issue(50, cases[0].occurred_unix, BTreeSet::new())),
+        now(),
+    );
+    // 1: another intervention's marker.
+    let other = issue(1);
+    fixture.forge_response(
+        &other,
+        ForgeResponseKind::Fresh,
+        Some(&plain_issue(
+            51,
+            cases[1].occurred_unix,
+            BTreeSet::from([follow_up_issue_marker(&cases[0].id)]),
+        )),
+        now(),
+    );
+    // 2 and 3 share one issue that only marks case 2.
+    let shared = issue(2);
+    write::record_intervention_follow_up(&fixture.store, &cases[3].id, &shared, now()).unwrap();
+    fixture.forge_response(
+        &shared,
+        ForgeResponseKind::Fresh,
+        Some(&plain_issue(
+            52,
+            cases[3].occurred_unix,
+            BTreeSet::from([follow_up_issue_marker(&cases[2].id)]),
+        )),
+        now(),
+    );
+    // 4: created 240 seconds before the event, without a marker.
+    let early = issue(4);
+    fixture.forge_response(
+        &early,
+        ForgeResponseKind::Fresh,
+        Some(&plain_issue(
+            54,
+            cases[4].occurred_unix - 240,
+            BTreeSet::new(),
+        )),
+        now(),
+    );
+    // 5: marker present at first, removed after registration.
+    let edited = issue(5);
+    fixture.forge_response(
+        &edited,
+        ForgeResponseKind::Fresh,
+        Some(&plain_issue(
+            55,
+            cases[5].occurred_unix,
+            BTreeSet::from([follow_up_issue_marker(&cases[5].id)]),
+        )),
+        now() - 10,
+    );
+    write::request_follow_up_issue_refresh(&fixture.store, &edited).unwrap();
+    fixture.forge_response(
+        &edited,
+        ForgeResponseKind::Fresh,
+        Some(&plain_issue(55, cases[5].occurred_unix, BTreeSet::new())),
+        now(),
+    );
+    let report = fixture.follow_up_report();
+    let verdict = |index: usize| {
+        report
+            .follow_up_issues
+            .iter()
+            .find(|row| row.0 == cases[index].id)
+            .unwrap()
+            .2
+    };
+    assert_eq!(verdict(2), FollowUpIssueVerdict::Verified);
+    for index in [0, 1, 3, 4, 5] {
+        assert_eq!(
+            verdict(index),
+            FollowUpIssueVerdict::MarkerMissing,
+            "{index}"
+        );
+        assert!(report
+            .break_glass_without_follow_up
+            .contains(&cases[index].id));
+    }
+    assert!(!report.break_glass_without_follow_up.contains(&cases[2].id));
 }

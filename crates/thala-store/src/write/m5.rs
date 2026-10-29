@@ -1113,6 +1113,185 @@ pub fn record_isolation_incident(
     })
 }
 
+// (job_id, attempt, claim_id, 既有 resolution, 既有 resolved_seq)。
+type IncidentResolutionRow = (String, u32, String, Option<String>, Option<i64>);
+
+/// ISO-2：owner 裁決隔離事故，裁決與 job／claim 收尾在同一 IMMEDIATE 交易完成；回傳 resolved_seq。
+/// `retry`：claim 必須開放；事故 attempt 仍為 Ready 時以既有 supersede 鏈讓它不再是 current，
+/// budget／subscription／API reservation 依既有結算鏈回收，UID 依 ISO-1 守衛保持持有，Core 之後推導新 attempt；
+/// 已啟動的 attempt 沒有 Ready attempt 可 supersede，只寫裁決，收尾走既有收取路徑。
+/// `withdraw`：claim 開放時以 [`cancel_claim`] 的撤回語意（CLI decision＋`close_claim_tx`）結案，
+/// `retention_secs` 同 `cancel_claim`；claim 已被一般 cancel 關閉時只寫裁決。
+/// 重送相同裁決回傳既有 resolved_seq 且不寫入；對已裁決事故送相反裁決 → REFUSED。
+pub fn resolve_isolation_incident(
+    connection: &rusqlite::Connection,
+    incident: &str,
+    resolution: &str,
+    note: &str,
+    now_unix: u64,
+    retention_secs: u64,
+) -> Result<Seq, StoreError> {
+    if !matches!(resolution, "retry" | "withdraw") {
+        return Err(refused(format!("未知的隔離事故裁決：{resolution}")));
+    }
+    let note = NonEmptyString::new(note).map_err(|_| refused("隔離事故裁決需要非空的說明"))?;
+    let resolved_unix = unix(now_unix, "resolved_unix")?;
+    let retain_until = resolved_unix
+        .checked_add(unix(retention_secs, "retention_secs")?)
+        .ok_or_else(|| StoreError::InvalidData("candidate ref retain_until_unix 溢位".into()))?;
+    immediate(connection, |tx| {
+        let row: Option<IncidentResolutionRow> = tx
+            .query_row(
+                "SELECT i.job_id, i.attempt, i.claim_id, r.resolution, r.resolved_seq
+                 FROM isolation_incidents i
+                 LEFT JOIN isolation_incident_resolutions r ON r.incident_id = i.incident_id
+                 WHERE i.incident_id = ?1",
+                [incident],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((job, attempt, claim, existing, existing_seq)) = row else {
+            return Err(refused(format!("隔離事故不存在：{incident}")));
+        };
+        if let (Some(existing), Some(existing_seq)) = (existing, existing_seq) {
+            if existing == resolution {
+                return seq_value(existing_seq);
+            }
+            return Err(refused(format!(
+                "隔離事故 {incident} 已裁決為 {existing}，不接受 {resolution}"
+            )));
+        }
+        let job = JobRef {
+            job: thala_domain::ids::JobId::from(job),
+            attempt,
+        };
+        let claim = ClaimId::from(claim);
+        let claim_open = crate::facts::load_claim_row_is_open(tx, &claim)?;
+        if resolution == "retry" && !claim_open {
+            return Err(refused(format!("claim 已結案，不接受 retry：{claim}")));
+        }
+        let seq = allocate_seq(tx)?;
+        let inserted = tx.execute(
+            "INSERT INTO isolation_incident_resolutions(incident_id, resolution, note,
+               resolved_unix, resolved_seq) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![incident, resolution, note.as_str(), resolved_unix, seq],
+        )?;
+        witness_bump(tx, "isolation_incident_resolutions", inserted)?;
+        if resolution == "retry" {
+            let state: String = tx.query_row(
+                "SELECT state FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+                params![job.job.as_ref(), job.attempt],
+                |row| row.get(0),
+            )?;
+            if state == "ready" {
+                supersede_ready_job_tx(tx, &job, now_unix)?;
+            }
+        } else if claim_open {
+            withdraw_isolation_claim_tx(tx, &claim, incident, &note, resolved_unix, retain_until)?;
+        }
+        seq_value(seq)
+    })
+}
+
+/// 與 [`cancel_claim`] 相同的撤回：CLI 來源的 Reject decision（id 以 `cancel-` 起頭，量測歸為 Withdrawn）與結案。
+fn withdraw_isolation_claim_tx(
+    tx: &Transaction<'_>,
+    claim: &ClaimId,
+    incident: &str,
+    note: &NonEmptyString,
+    now_unix: i64,
+    retain_until: i64,
+) -> Result<(), StoreError> {
+    require_no_release_switch(tx)?;
+    let reason = NonEmptyString::new(&format!("隔離事故 {incident} 撤回：{}", note.as_str()))
+        .map_err(|error| StoreError::InvalidData(error.to_string()))?;
+    let seq = allocate_seq(tx)?;
+    let decision_id = DecisionId::from(format!("cancel-{}-{seq}", claim.as_ref()));
+    let decision = Decision {
+        id: decision_id.clone(),
+        claim: Some(claim.clone()),
+        kind: DecisionKind::Reject {
+            reason: reason.clone(),
+        },
+        seq: seq_value(seq)?,
+    };
+    insert_decision_with_origin_tx(tx, &decision, Some("main_agent_cli"))?;
+    close_claim_tx(
+        tx,
+        claim,
+        &Closure::Reject {
+            reason,
+            decided_by: decision_id,
+        },
+        now_unix,
+        retain_until,
+    )
+}
+
+/// ISO-2：root daemon 完成隔離清理後寫入清理證據（只給 root daemon 用）；回傳 cleaned_seq。
+/// 同一交易內經既有未啟動釋放入口釋放該 attempt 的 UID lease（該 attempt 全部事故都有清理證據時 ISO-1 守衛才放行），
+/// 條件與既有入口一致：attempt 仍為 Ready、無 launch 中登記，且已不是 current 或 claim 已結案。
+/// 仍為開放 claim 的 current Ready 時 UID 留待 retry／withdraw 的 supersede 釋放；已啟動 attempt 走既有 process 回收路徑。
+/// 重送回傳既有 cleaned_seq 且不寫入。
+pub fn record_isolation_cleanup(
+    connection: &rusqlite::Connection,
+    incident: &str,
+    detail: &str,
+    cleaned_unix: u64,
+) -> Result<Seq, StoreError> {
+    let cleaned_unix = unix(cleaned_unix, "cleaned_unix")?;
+    immediate(connection, |tx| {
+        let row: Option<(String, u32, String, Option<i64>)> = tx
+            .query_row(
+                "SELECT i.job_id, i.attempt, i.claim_id, c.cleaned_seq
+                 FROM isolation_incidents i
+                 LEFT JOIN isolation_incident_cleanups c ON c.incident_id = i.incident_id
+                 WHERE i.incident_id = ?1",
+                [incident],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        let Some((job, attempt, claim, existing)) = row else {
+            return Err(refused(format!("隔離事故不存在：{incident}")));
+        };
+        if let Some(existing) = existing {
+            return seq_value(existing);
+        }
+        let seq = allocate_seq(tx)?;
+        let inserted = tx.execute(
+            "INSERT INTO isolation_incident_cleanups(incident_id, cleaned_unix, cleaned_seq, detail)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![incident, cleaned_unix, seq, detail],
+        )?;
+        witness_bump(tx, "isolation_incident_cleanups", inserted)?;
+        let job = JobRef {
+            job: thala_domain::ids::JobId::from(job),
+            attempt,
+        };
+        let (state, is_current, launch_pending): (String, bool, Option<i64>) = tx.query_row(
+            "SELECT state, is_current, launch_pending_seq FROM jobs
+             WHERE job_id = ?1 AND attempt = ?2",
+            params![job.job.as_ref(), job.attempt],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        if state == "ready"
+            && launch_pending.is_none()
+            && (!is_current || !crate::facts::load_claim_row_is_open(tx, &ClaimId::from(claim))?)
+        {
+            release_unlaunched_uid_lease_tx(tx, &job)?;
+        }
+        seq_value(seq)
+    })
+}
+
 /// §9.1：隔離探針結果（只經 pipe 交 daemon 後寫入）。
 pub fn record_isolation_probe(
     connection: &rusqlite::Connection,

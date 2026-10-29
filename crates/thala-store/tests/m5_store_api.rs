@@ -13,7 +13,7 @@ use thala_domain::budget::{
     Budget, BudgetOwner, BudgetScope, LedgerEntry, LedgerKind, SettlementKey, Units,
 };
 use thala_domain::candidate::{
-    Candidate, CandidateIdentity, CandidateOrigin, CandidateRefRecord, Surface,
+    Candidate, CandidateIdentity, CandidateOrigin, CandidateRefRecord, Lineage, Surface,
 };
 use thala_domain::child_claim::{
     child_output_ready, child_spawn_evaluation, ChildAuthorizationSourceKind,
@@ -36,7 +36,7 @@ use thala_domain::intervention::{
     InterventionSourceKind, WitnessVerdict,
 };
 use thala_domain::job::{
-    JobIsolation, JobOutcome, JobRef, JobResult, JobResultBinding, JobState, RuntimeEnvelope,
+    Job, JobIsolation, JobOutcome, JobRef, JobResult, JobResultBinding, JobState, RuntimeEnvelope,
 };
 use thala_domain::measurement::{
     freeze_digest, CohortIssueEventKind, CohortItemKey, CohortOutcomeKind, LaneKind,
@@ -3065,6 +3065,273 @@ fn m5_wp16_cleanup_protects_child_inputs() {
     assert!(
         !outcome(WorktreeOutcome::Delete),
         "job terminal 收取後不再保護（否則永久保護）"
+    );
+}
+
+/// r7c（(i)）：父 integrator job（`child_inputs`＝inputs、`candidate_input`＝None、非 current）與其
+/// JobOutput candidate（已採信，綁定該 job）；label 區分 job、reservation 與 tree。
+fn integrator_output(
+    family: &Family,
+    label: &str,
+    inputs: &[(&str, &CandidateId)],
+) -> (Job, Candidate) {
+    let parent = family.parent.facts.claim.id.clone();
+    let template = ClaimFactsBuilder::new(parent.as_ref())
+        .accepted_candidate(&format!("tree-{parent}-{label}"), "T0")
+        .build();
+    let mut job = template.jobs[0].clone();
+    job.r#ref = JobRef {
+        job: JobId::from(format!("job-{label}-{parent}")),
+        attempt: 1,
+    };
+    job.reservation = ReservationId::from(format!("reservation-{label}-{parent}"));
+    job.current = false;
+    job.input.candidate_input = None;
+    job.input.child_inputs = inputs
+        .iter()
+        .map(|(name, candidate)| (ChildName::from(*name), (*candidate).clone()))
+        .collect();
+    let mut candidate = template.candidates[0].clone();
+    candidate.lineage.origin = CandidateOrigin::JobOutput(job.r#ref.clone());
+    candidate.accepted.as_mut().unwrap().by_job = Some(job.r#ref.clone());
+    (job, candidate)
+}
+
+/// 指向 candidate 的 (parent_candidate_id, kind)，依內容排序。
+fn edges_into(conn: &Connection, candidate: &CandidateId) -> Vec<(String, String)> {
+    conn.prepare(
+        "SELECT parent_candidate_id, kind FROM candidate_edges WHERE child_candidate_id = ?1
+         ORDER BY parent_candidate_id, kind",
+    )
+    .unwrap()
+    .query_map([candidate.as_ref()], |row| Ok((row.get(0)?, row.get(1)?)))
+    .unwrap()
+    .collect::<Result<Vec<_>, _>>()
+    .unwrap()
+}
+
+fn child_output_edges(outputs: &[&CandidateId]) -> Vec<(String, String)> {
+    let mut edges = outputs
+        .iter()
+        .map(|output| (output.to_string(), "child_output".to_owned()))
+        .collect::<Vec<_>>();
+    edges.sort();
+    edges
+}
+
+#[test]
+fn m5_wp16_integrator_edges_one_per_child_input() {
+    // F-CHD32：integrator 產出（JobOutput）對每個 child_inputs 值恰寫一條 child_output 邊、沒有 chain_input；
+    // 只讀 candidate_input 會少邊；不驗靜態事實，不屬 <P>~<name>、無 spawn 列或未採信的 candidate 也會成為子產出邊。
+    let family = family("cc32", &["research", "other"]);
+    let conn = family.conn();
+    let parent = family.parent.facts.claim.clone();
+    let (research, other) = (family.output("research"), family.output("other"));
+    let (job, candidate) = integrator_output(
+        &family,
+        "integrate",
+        &[("research", &research), ("other", &other)],
+    );
+    write::insert_job(conn, &job).unwrap();
+    insert_accepted_candidate(conn, &candidate);
+    assert_eq!(
+        edges_into(conn, &candidate.id),
+        child_output_edges(&[&research, &other])
+    );
+
+    // 無 spawn 列：直連建立的 `<P>~legacy`（M1～M4 形式），其已採信 candidate。
+    let legacy = ClaimId::from(format!("{}~legacy", parent.id));
+    let mut legacy_claim = parent.clone();
+    legacy_claim.id = legacy.clone();
+    legacy_claim.parent = Some(parent.id.clone());
+    write::insert_claim(conn, &legacy_claim).unwrap();
+    let legacy_facts = ClaimFactsBuilder::new(legacy.as_ref())
+        .accepted_candidate("tree-cc32-legacy", "T0")
+        .build();
+    let mut legacy_job = legacy_facts.jobs[0].clone();
+    legacy_job.r#ref = JobRef {
+        job: JobId::from(format!("job-build-{legacy}")),
+        attempt: 1,
+    };
+    legacy_job.reservation = ReservationId::from(format!("reservation-build-{legacy}"));
+    write::insert_job(conn, &legacy_job).unwrap();
+    let mut legacy_output = legacy_facts.candidates[0].clone();
+    legacy_output.lineage.origin = CandidateOrigin::JobOutput(legacy_job.r#ref.clone());
+    legacy_output.accepted.as_mut().unwrap().by_job = Some(legacy_job.r#ref.clone());
+    insert_accepted_candidate(conn, &legacy_output);
+    // 未採信：`<P>~research` 名下尚未採信的 candidate。
+    let unaccepted = Candidate::new(
+        family.child("research"),
+        CandidateIdentity::Git {
+            tree: TreeId::from("tree-cc32-unaccepted"),
+            base: CommitId::from("T0"),
+            work_diff: thala_domain::ids::WorkDiffId::from("wd-cc32-unaccepted"),
+        },
+        family.children["research"].facts.spec.version,
+        Lineage {
+            parent: None,
+            origin: CandidateOrigin::Imported,
+        },
+        None,
+    );
+    write::insert_candidate(conn, &unaccepted).unwrap();
+    for (label, name, input) in [
+        ("missing", "research", CandidateId::from("cc32-missing")),
+        ("foreign", "research", other.clone()),
+        ("unspawned", "legacy", legacy_output.id.clone()),
+        ("unaccepted", "research", unaccepted.id.clone()),
+    ] {
+        let (job, mut candidate) = integrator_output(&family, label, &[(name, &input)]);
+        write::insert_job(conn, &job).unwrap();
+        candidate.accepted = None;
+        let error = write::insert_candidate(conn, &candidate).unwrap_err();
+        assert!(
+            matches!(&error, StoreError::InvalidData(message) if message.contains("child_inputs")),
+            "{label}: {error:?}"
+        );
+        assert_eq!(
+            count(
+                conn,
+                &format!(
+                    "SELECT count(*) FROM candidates WHERE candidate_id = '{}'",
+                    candidate.id
+                )
+            ),
+            0,
+            "{label}：candidate 與邊必須整體回滾"
+        );
+        assert!(edges_into(conn, &candidate.id).is_empty(), "{label}");
+    }
+}
+
+#[test]
+fn m5_wp16_harvest_accepts_child_input_superseded_by_newer_child_candidate() {
+    // F-CHD33：integrator 執行中子 claim 又有更新的已採信 candidate；套用 legacy「子 claim 最新已採信者」規則，
+    // harvest 交易會整體回滾、reservation 不 release。邊必須指向 manifest 宣告的那個子 candidate。
+    let family = family("cc33", &["research", "other"]);
+    let conn = family.conn();
+    let parent = family.parent.facts.claim.id.clone();
+    let budget = family.parent.facts.budgets[0].id.clone();
+    let (research, other) = (family.output("research"), family.output("other"));
+    let (mut job, candidate) = integrator_output(
+        &family,
+        "integrate",
+        &[("research", &research), ("other", &other)],
+    );
+    let runtime = RuntimeEnvelope {
+        runtime_instance_id: "parent-runtime".into(),
+        pid: 51,
+        process_start_time: 52,
+        process_group_id: 53,
+        nonce: "cc33-integrator".into(),
+    };
+    job.state = JobState::Launched(runtime.clone());
+    job.last_runtime_envelope = Some(runtime.clone());
+    job.current = true;
+    write::insert_job(conn, &job).unwrap();
+    for (index, (kind, bound)) in [
+        (LedgerKind::Estimate, false),
+        (LedgerKind::Reserve, false),
+        (LedgerKind::Bind, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        write::insert_ledger_entry(
+            conn,
+            &LedgerEntry {
+                id: LedgerEntryId::from(format!("{parent}-integrate-ledger-{index}")),
+                budget: budget.clone(),
+                reservation: job.reservation.clone(),
+                kind,
+                amount: Units(10),
+                job: bound.then(|| job.r#ref.clone()),
+                settlement_key: None,
+                seq: Seq(9_000 + index as u64),
+            },
+        )
+        .unwrap();
+    }
+    // integrator 執行中，research 子 claim 產出更新的已採信 candidate。
+    let newer = family.newer_output("research");
+    assert_ne!(newer, research);
+    let result = JobResult {
+        binding: JobResultBinding {
+            job: job.r#ref.clone(),
+            stage_contract_digest: job.stage_contract_digest,
+            input_manifest_digest: job.input.digest(),
+            runtime_instance_id: runtime.runtime_instance_id.clone(),
+            resolved_agent_model: job.agent_model.clone(),
+            actual_build: None,
+        },
+        outcome: JobOutcome::Completed {
+            payload: serde_json::Value::Null,
+        },
+        used_skills: Vec::new(),
+        result_seq: Seq(0),
+        terminal_exit: Some(0),
+    };
+    write::harvest_job_result(
+        conn,
+        &write::HarvestRecord {
+            job: job.r#ref.clone(),
+            result,
+            isolation: JobIsolation::SameUidOptIn,
+            candidate: Some(candidate.clone()),
+            evidence: None,
+            settle: Some(LedgerEntry {
+                id: LedgerEntryId::from(format!("{parent}-integrate-settle")),
+                budget: budget.clone(),
+                reservation: job.reservation.clone(),
+                kind: LedgerKind::Settle,
+                amount: Units(4),
+                job: Some(job.r#ref.clone()),
+                settlement_key: Some(SettlementKey::new(format!(
+                    "{}:{}:terminal",
+                    job.r#ref.job, job.r#ref.attempt
+                ))),
+                seq: Seq(0),
+            }),
+            release: Some(LedgerEntry {
+                id: LedgerEntryId::from(format!("{parent}-integrate-release")),
+                budget: budget.clone(),
+                reservation: job.reservation.clone(),
+                kind: LedgerKind::Release,
+                amount: Units(6),
+                job: None,
+                settlement_key: None,
+                seq: Seq(0),
+            }),
+            quota: None,
+            quality: None,
+        },
+        6_000,
+    )
+    .expect("子 claim 有更新的 candidate，manifest 宣告的子產出仍是合法輸入");
+    assert_eq!(
+        edges_into(conn, &candidate.id),
+        child_output_edges(&[&research, &other])
+    );
+    assert_eq!(
+        count(
+            conn,
+            &format!(
+                "SELECT count(*) FROM candidates WHERE candidate_id = '{}' AND accepted_seq IS NOT NULL",
+                candidate.id
+            )
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            conn,
+            &format!(
+                "SELECT count(*) FROM budget_ledger WHERE reservation_id = '{}' AND kind = 'release'",
+                job.reservation
+            )
+        ),
+        1,
+        "reservation 必須 release"
     );
 }
 

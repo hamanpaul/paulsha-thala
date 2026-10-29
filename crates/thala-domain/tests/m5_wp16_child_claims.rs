@@ -22,10 +22,13 @@ use thala_domain::ids::{
     AcceptanceCriterionId, BudgetId, CandidateId, ChildName, ClaimId, CommitId, DecisionId, JobId,
     NonEmptyString, OperationId, ReservationId, Seq, ShipCandidateId, StageId, TreeId, WorkDiffId,
 };
-use thala_domain::job::{InputManifest, Job, JobRef, JobState, RuntimeEnvelope, Shell};
+use thala_domain::job::{
+    reconcile_pending_ready, InputManifest, Job, JobRef, JobState, PendingReadyOutcome,
+    RuntimeEnvelope, Shell,
+};
 use thala_domain::next_step::{
-    derive_next_step, BlockedReason, Derivation, NextAction, NextStep, Question, ReadyJob,
-    WaitingCondition,
+    derive_next_step, BlockedReason, Derivation, Diagnostic, NextAction, NextStep, Question,
+    ReadyJob, WaitingCondition,
 };
 use thala_domain::persona::Persona;
 use thala_domain::plan::{AcceptanceProducer, Stage, StageInput, StageOutput};
@@ -480,9 +483,50 @@ fn m5_chd13_legacy_unspawned_child_keeps_wait_and_child_output() {
     assert_eq!(derive(&facts).actions(), integrator_actions(&facts));
 }
 
+/// r7c（(i)）：spawned 子 claim 的 integrator（build stage）以 `child_inputs` 取子產出，`candidate_input`＝None。
+fn child_inputs_actions(facts: &ClaimFacts, inputs: &[(&str, &str)]) -> Vec<NextAction> {
+    let plan = facts.plan.as_ref().unwrap();
+    let build = plan
+        .stages
+        .iter()
+        .find(|stage| stage.id == StageId::from("build"))
+        .unwrap();
+    vec![NextAction::ReadyJob(ReadyJob {
+        stage: build.id.clone(),
+        persona: Persona::Builder,
+        attempt: 1,
+        agent_model: builder_model(),
+        input: InputManifest {
+            skill_list_digest: plan.skill_list_digest,
+            required_skill_digests: BTreeSet::new(),
+            seed_inputs: Default::default(),
+            candidate_input: None,
+            ship_candidate_input: None,
+            memory_bundle: None,
+            expected_build: None,
+            child_inputs: inputs
+                .iter()
+                .map(|(name, candidate)| (ChildName::from(*name), CandidateId::from(*candidate)))
+                .collect(),
+        },
+        stage_contract_digest: build.contract_digest(),
+        estimated_units: Units(1),
+    })]
+}
+
+fn done_child() -> Closure {
+    Closure::Done(DoneRecord {
+        ship_candidate: ShipCandidateId::from("child-ship"),
+        merge_operation: OperationId::from("child-merge"),
+        merge_commit: CommitId::from("child-commit"),
+        closing_operations: Vec::new(),
+    })
+}
+
 #[test]
 fn m5_chd13_spawned_child_keeps_wait_and_child_output() {
-    // M5 的合法 spawn 在未結案時等候，done 時仍送 ChildOutput，不能一律阻擋。
+    // M5 的合法 spawn 在未結案時等候，done 時仍交出子產出，不能一律阻擋。
+    // r7c（(i)，F-CHD12 授權）：spawned 子 claim 的子產出改經 child_inputs，不再放 candidate_input。
     let mut facts = existing_child_facts(None);
     facts.child_spawns.push(child_spawn());
     assert_eq!(
@@ -491,14 +535,12 @@ fn m5_chd13_spawned_child_keeps_wait_and_child_output() {
             ClaimId::from("parent~research"),
         ]))]
     );
-    facts.children[0].closure = Some(Closure::Done(DoneRecord {
-        ship_candidate: ShipCandidateId::from("child-ship"),
-        merge_operation: OperationId::from("child-merge"),
-        merge_commit: CommitId::from("child-commit"),
-        closing_operations: Vec::new(),
-    }));
+    facts.children[0].closure = Some(done_child());
     facts.children[0].terminal_candidate = Some(CandidateId::from("research-output"));
-    assert_eq!(derive(&facts).actions(), integrator_actions(&facts));
+    assert_eq!(
+        derive(&facts).actions(),
+        child_inputs_actions(&facts, &[("research", "research-output")])
+    );
 }
 
 #[test]
@@ -1129,4 +1171,183 @@ fn m5_wp16_waiting_parent_integration_round_trip() {
         next_step_view(&waiting).actions,
         vec!["等待父 claim 整合".to_owned()]
     );
+}
+
+// ── r7c（m5-owner-64）CC3：integrator 多子輸入 (i) ──
+
+/// 父 plan 的 build stage 作 integrator，宣告 `ChildOutput(p1)`、`ChildOutput(p2)`；AC-1／AC-2 各對到一個
+/// Core 建立（有 spawn 列）、未結案的子 claim。
+fn two_child_facts() -> ClaimFacts {
+    let mut facts = child_facts("p1");
+    facts.workflow.children[1] = ChildClaimDeclaration {
+        name: ChildName::from("p2"),
+        ..facts.workflow.children[0].clone()
+    };
+    facts.workflow.bindings[1].from = BindingSource::Child(ChildName::from("p2"));
+    let integration = AcceptanceCriterionId::from("AC-3");
+    facts
+        .spec
+        .acceptance_criteria
+        .retain(|criterion| criterion.id != integration);
+    facts.claim.workflow = facts.workflow.identity();
+    facts.authorization.allowed_agent_models = vec![builder_model()];
+    let plan = facts.plan.as_mut().unwrap();
+    plan.workflow = facts.workflow.identity();
+    plan.acceptance_mapping.remove(&integration);
+    plan.acceptance_mapping.insert(
+        AcceptanceCriterionId::from("AC-2"),
+        AcceptanceProducer::ChildClaim(ChildName::from("p2")),
+    );
+    plan.stages
+        .iter_mut()
+        .find(|stage| stage.id == StageId::from("build"))
+        .unwrap()
+        .inputs = vec![
+        StageInput::ChildOutput(ChildName::from("p1")),
+        StageInput::ChildOutput(ChildName::from("p2")),
+    ];
+    for name in ["p1", "p2"] {
+        let child = ClaimId::from(format!("parent~{name}"));
+        facts.children.push(ChildClaimFact {
+            id: child.clone(),
+            name: ChildName::from(name),
+            closure: None,
+            terminal_candidate: None,
+        });
+        let mut spawn = child_spawn();
+        spawn.child = child.clone();
+        spawn.name = ChildName::from(name);
+        spawn.parent_reservation = ReservationId::from(format!("hold:{child}"));
+        facts.child_spawns.push(spawn);
+    }
+    facts
+}
+
+#[test]
+fn m5_wp16_integrator_single_ready_job_for_all_children() {
+    // F-CHD31：每個子名稱各推一個帶單一子產出的 integrator job，會被同 stage 不同綁定去重成 NoLegalPath；
+    // 部分就緒就派，integrator 會漏掉尚未就緒的子產出。
+    let mut facts = two_child_facts();
+    let (p1, p2) = (ClaimId::from("parent~p1"), ClaimId::from("parent~p2"));
+    // 只有 p1 就緒 → 等 p2，不派。
+    facts
+        .child_outputs
+        .insert(p1.clone(), CandidateId::from("p1-output"));
+    assert_eq!(
+        derive(&facts).actions(),
+        vec![NextAction::Waiting(WaitingCondition::ChildClaims(vec![
+            p2.clone()
+        ]))]
+    );
+    // 兩個都就緒 → 恰一個 integrator ReadyJob：child_inputs＝{p1, p2}、candidate_input＝None。
+    facts
+        .child_outputs
+        .insert(p2.clone(), CandidateId::from("p2-output"));
+    let expected = child_inputs_actions(&facts, &[("p1", "p1-output"), ("p2", "p2-output")]);
+    assert_eq!(derive(&facts).actions(), expected);
+    let outcome = dispatch(&facts);
+    assert_eq!(outcome.effective_actions, expected);
+    assert_eq!(outcome.dispatch.len(), 1);
+    // 已 Done 的子 claim 保留 Done 分支：取其 terminal candidate，同樣放進 child_inputs。
+    facts.child_outputs.remove(&p1);
+    facts.children[0].closure = Some(done_child());
+    facts.children[0].terminal_candidate = Some(CandidateId::from("p1-terminal"));
+    assert_eq!(
+        derive(&facts).actions(),
+        child_inputs_actions(&facts, &[("p1", "p1-terminal"), ("p2", "p2-output")])
+    );
+    // 被 reject 的子 claim 不算就緒：其他子 claim 都就緒也不派 integrator。
+    facts.children[0].closure = Some(rejected_child());
+    let actions = derive(&facts).actions().to_vec();
+    assert!(
+        !actions
+            .iter()
+            .any(|action| matches!(action, NextAction::ReadyJob(_))),
+        "{actions:?}"
+    );
+    // p2 尚未建立：先建立 p2（allowance 涵蓋），就緒的 p1 不得先派 integrator。
+    let mut pending = two_child_facts();
+    pending.children.retain(|child| child.id == p1);
+    pending.child_spawns.retain(|spawn| spawn.child == p1);
+    pending
+        .child_outputs
+        .insert(p1.clone(), CandidateId::from("p1-output"));
+    pending
+        .authorization
+        .child_claim_allowance
+        .as_mut()
+        .unwrap()
+        .allowed_children = BTreeSet::from([ChildName::from("p1"), ChildName::from("p2")]);
+    let actions = derive(&pending).actions().to_vec();
+    assert!(
+        actions.iter().any(|action| matches!(
+            action,
+            NextAction::CreateChildClaim(intent) if intent.name == ChildName::from("p2")
+        )),
+        "{actions:?}"
+    );
+    assert!(
+        !actions
+            .iter()
+            .any(|action| matches!(action, NextAction::ReadyJob(_))),
+        "{actions:?}"
+    );
+
+    // N＝1 也走 child_inputs：以 spawn 列為閘門，不是以 N≥2 為閘門。
+    let mut single = existing_child_facts(None);
+    single.child_spawns.push(child_spawn());
+    single
+        .child_outputs
+        .insert(ClaimId::from(CHILD), CandidateId::from("research-output"));
+    assert_eq!(
+        derive(&single).actions(),
+        child_inputs_actions(&single, &[("research", "research-output")])
+    );
+
+    // 無 spawn 列的 legacy 照舊：每個子 claim 各推一個單一 candidate_input 的 job，派工時互相去重成 NoLegalPath。
+    let mut legacy = two_child_facts();
+    legacy.child_spawns.clear();
+    legacy.authorization.child_claim_allowance = None;
+    legacy.authorization.measurement_freeze = None;
+    for child in &mut legacy.children {
+        child.closure = Some(done_child());
+        child.terminal_candidate =
+            Some(CandidateId::from(format!("{}-output", child.name.as_ref())));
+    }
+    let inputs = derive(&legacy)
+        .actions()
+        .iter()
+        .map(|action| match action {
+            NextAction::ReadyJob(ready) => {
+                assert!(ready.input.child_inputs.is_empty());
+                ready.input.candidate_input.clone()
+            }
+            other => panic!("legacy 只推 integrator job：{other:?}"),
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        inputs,
+        [
+            Some(CandidateId::from("p1-output")),
+            Some(CandidateId::from("p2-output"))
+        ]
+    );
+    let outcome = dispatch(&legacy);
+    assert!(outcome.dispatch.is_empty());
+    assert_eq!(
+        outcome.effective_actions,
+        [NextAction::Blocked {
+            reason: BlockedReason::NoLegalPath {
+                diagnostics: vec![Diagnostic::ResourcePolicy(
+                    "同一 stage 推導出兩個綁定不同的 job：build".into()
+                )],
+            },
+        }]
+    );
+}
+
+/// Core 的派工正規化（同 stage 不同綁定 → NoLegalPath；相同綁定只派一個）。
+fn dispatch(facts: &ClaimFacts) -> PendingReadyOutcome {
+    let actions = derive(facts).actions().to_vec();
+    reconcile_pending_ready(facts, &actions, &actions)
 }

@@ -4273,9 +4273,16 @@ fn find_producers_inner(
             }
         } else {
             ship_front_missing |= !git_snapshot;
-            producers.extend(producers_for_criterion(
-                facts, reconciled, plan, criterion, evaluation,
-            ));
+            let mapped = producers_for_criterion(facts, reconciled, plan, criterion, evaluation);
+            if spawned_child_mapping(facts, plan, &criterion.id) {
+                for producer in mapped {
+                    if !producers.contains(&producer) {
+                        producers.push(producer);
+                    }
+                }
+            } else {
+                producers.extend(mapped);
+            }
         }
     }
     if producers
@@ -6151,6 +6158,35 @@ fn m5_child_claim_producers_hook(
                 },
             ))];
         }
+        if spawned {
+            // r7c（m5-owner-64，§11.2 第 9 點 (a)）：多子輸入 (i)。integrator stage 宣告的每個子產出都就緒，
+            // 才對每個名稱推出相同的 integrator producer（呼叫端以 contains 去重）；部分就緒 → 等未就緒者。
+            let stage = integrator_stage(facts, plan);
+            let names = stage.map_or_else(
+                || vec![name.clone()],
+                |stage| integrator_child_names(stage, name),
+            );
+            let waiting = child_input_readiness(facts, &names)
+                .into_iter()
+                .flatten()
+                .filter_map(|(_, readiness)| readiness.err())
+                .collect::<Vec<_>>();
+            if !waiting.is_empty() {
+                return vec![Producer::WaitChildren(waiting)];
+            }
+            let Some(stage) = stage else {
+                return vec![Producer::Stage {
+                    stage: planner_stage(facts).id,
+                    input: StageInput::Spec,
+                    reason: ProduceReason::Initial,
+                }];
+            };
+            return vec![Producer::Stage {
+                stage: stage.id.clone(),
+                input: StageInput::ChildOutput(names[0].clone()),
+                reason: stage_reason_for_facts(facts, reconciled, &stage.id),
+            }];
+        }
         if child.closure.is_none() {
             return vec![Producer::WaitChildren(vec![child.id.clone()])];
         }
@@ -6200,6 +6236,69 @@ fn m5_child_claim_producers_hook(
     } else {
         vec![Producer::Ask(Question::ApproveChildClaim(name.clone()))]
     }
+}
+
+/// r7c（(i)）：驗收標準對到有 spawn 列的子 claim 時，各名稱推出的 producer 相同，只留一個。
+fn spawned_child_mapping(
+    facts: &ClaimFacts,
+    plan: &Plan,
+    criterion: &AcceptanceCriterionId,
+) -> bool {
+    matches!(
+        plan.acceptance_mapping.get(criterion),
+        Some(AcceptanceProducer::ChildClaim(name))
+            if facts.child_spawns.iter().any(|spawn| &spawn.name == name)
+    )
+}
+
+/// r7c（(i)）：integrator stage 宣告的子產出名稱；`name` 不在宣告中時只有 `name`（N＝1 也走同一路徑）。
+fn integrator_child_names(stage: &Stage, name: &ChildName) -> Vec<ChildName> {
+    let declared = stage
+        .inputs
+        .iter()
+        .filter_map(|input| match input {
+            StageInput::ChildOutput(declared) => Some(declared.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    if declared.contains(name) {
+        declared
+    } else {
+        vec![name.clone()]
+    }
+}
+
+/// r7c（(i)）：`names` 中任一子 claim 有 spawn 列時為 Some（以 spawn 列為閘門，不以 N≥2）。每個名稱對到
+/// 子產出：未結案者取 `child_outputs`、已 Done 者取 terminal candidate；未就緒（含 reject、尚未建立）
+/// 為 Err(要等的子 claim)。
+fn child_input_readiness(
+    facts: &ClaimFacts,
+    names: &[ChildName],
+) -> Option<Vec<(ChildName, Result<CandidateId, ClaimId>)>> {
+    if !names
+        .iter()
+        .any(|name| facts.child_spawns.iter().any(|spawn| &spawn.name == name))
+    {
+        return None;
+    }
+    Some(
+        names
+            .iter()
+            .map(|name| {
+                let readiness = match facts.children.iter().find(|child| &child.name == name) {
+                    Some(child) => match &child.closure {
+                        None => facts.child_outputs.get(&child.id).cloned(),
+                        Some(Closure::Done(_)) => child.terminal_candidate.clone(),
+                        Some(Closure::Reject { .. }) => None,
+                    }
+                    .ok_or_else(|| child.id.clone()),
+                    None => Err(crate::child_claim::child_claim_id(&facts.claim.id, name)
+                        .unwrap_or_else(|| ClaimId::from(name.as_ref()))),
+                };
+                (name.clone(), readiness)
+            })
+            .collect(),
+    )
 }
 
 const TIER_REVIEWER_NOT_HIGHER: &str = "tier：reviewer 未高於 builder";
@@ -6903,7 +7002,16 @@ fn input_manifest(
             Digest::of("missing-skill-list"),
         ),
     };
+    // r7c（(i)）：spawned 子 claim 的子產出經 child_inputs（integrator stage 宣告的全部名稱），
+    // candidate_input＝None；無 spawn 列的 legacy 照舊取該子 claim 的 terminal candidate。
+    let child_inputs = match stage_input {
+        StageInput::ChildOutput(name) => {
+            child_input_readiness(facts, &integrator_child_names(stage, name))
+        }
+        StageInput::Spec | StageInput::CurrentCandidate | StageInput::ShipCandidate => None,
+    };
     let candidate_input = match stage_input {
+        StageInput::ChildOutput(_) if child_inputs.is_some() => None,
         StageInput::ChildOutput(name) => facts
             .children
             .iter()
@@ -6959,7 +7067,11 @@ fn input_manifest(
         ship_candidate_input,
         memory_bundle: None,
         expected_build,
-        child_inputs: BTreeMap::new(),
+        child_inputs: child_inputs
+            .into_iter()
+            .flatten()
+            .filter_map(|(name, readiness)| Some((name, readiness.ok()?)))
+            .collect(),
     };
     let manifest = InputManifest::new(manifest, &list)?;
     crate::job::input_manifest_covers_stage_with_adopted(

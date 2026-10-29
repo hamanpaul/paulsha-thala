@@ -433,9 +433,11 @@ fn harvest_job_with_throttle_fence(
         }
     }
     // §13.4 agent 結束後檢查點（WP8）：程序樹結束、candidate 匯入前，只讀 store 的
-    // BeforeAgent／AgentExited 兩列判定（列由 root daemon 寫入；Core 不執行探針）。非 Clean 標記失敗、清除成果，
-    // 衍生 IsolationLeak doctor，使 claim 進 blocked（§9.1 第 6 點、F-ISO5）。判定必須先於
-    // builder_candidate_at_harvest：失敗結果不會被接受，故不匯入物件、不移動 builder ref。
+    // BeforeAgent／AgentExited 兩列判定（列由 root daemon 寫入；Core 不執行探針）。非 Clean 標記失敗、清除成果。
+    // job suspect、claim 整張受阻與全域停派由 root daemon 在程序樹結束點依同一判定寫入的 `agent_exited` 隔離事故
+    // 承擔（review6 #1；容器收取以清除標記為前提，而清除標記只在事故落地後寫入），IsolationLeak doctor 由 store
+    // 重建（§9.1 第 6 點、F-ISO5、F-ISO10）。判定必須先於 builder_candidate_at_harvest：失敗結果不會被接受，
+    // 故不匯入物件、不移動 builder ref。
     #[allow(unused_mut)]
     let mut isolation_blocked = false;
     #[cfg(unix)]

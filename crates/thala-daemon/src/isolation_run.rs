@@ -773,6 +773,25 @@ pub fn job_isolation_verdict(connection: &Connection, job: &JobRef) -> Isolation
     isolation_verdict(before, after, job)
 }
 
+/// §9.1 第 6 點：非 Clean 判定對應的 `isolation_incidents.kind` 與說明（說明同 doctor `IsolationLeak` 的 detail）；
+/// Clean 回 `None`。
+pub(crate) fn verdict_incident(verdict: &IsolationVerdict) -> Option<(&'static str, String)> {
+    match verdict {
+        IsolationVerdict::Leak { paths, .. } => {
+            Some(("leak", format!("隔離探針發現洩漏：{}", paths.join(", "))))
+        }
+        IsolationVerdict::Residue { count, .. } => {
+            Some(("residue", format!("隔離探針發現殘留檔案：{count} 筆")))
+        }
+        IsolationVerdict::Missing { .. } => Some(("missing", "缺少隔離探針檢查點紀錄".to_string())),
+        IsolationVerdict::Diverged { .. } => Some((
+            "diverged",
+            "BeforeAgent 與 AgentExited 探針結果不一致（權限在執行期間遭變更）".to_string(),
+        )),
+        IsolationVerdict::Clean => None,
+    }
+}
+
 /// 外層 doctor 每輪重建 `daemon-doctor.json`，一次性寫入的條目會在下一輪消失。本函式只讀 store 事實
 /// （`isolation_probes`、`isolation_incidents`、`worktree_digests`、`interventions`、`egress_verdicts`；
 /// 皆由 root daemon 寫入），每輪重新推導 `IsolationLeak`、`ProbeResultRejected`、`WorktreeChangedBeforeHarvest`、
@@ -841,18 +860,8 @@ pub fn store_derived_doctor_entries(
                     _ => IsolationVerdict::Clean,
                 }
             };
-            let detail = match &verdict {
-                IsolationVerdict::Leak { paths, .. } => {
-                    format!("隔離探針發現洩漏：{}", paths.join(", "))
-                }
-                IsolationVerdict::Residue { count, .. } => {
-                    format!("隔離探針發現殘留檔案：{count} 筆")
-                }
-                IsolationVerdict::Missing { .. } => "缺少隔離探針檢查點紀錄".to_string(),
-                IsolationVerdict::Diverged { .. } => {
-                    "BeforeAgent 與 AgentExited 探針結果不一致（權限在執行期間遭變更）".to_string()
-                }
-                IsolationVerdict::Clean => continue,
+            let Some((_, detail)) = verdict_incident(&verdict) else {
+                continue;
             };
             push(DoctorEntry {
                 kind: DoctorKind::IsolationLeak,

@@ -577,27 +577,43 @@ fn unix_now() -> u64 {
 /// M5 WP8 第四次審查 #1a：程序樹結束點（root daemon，清除標記之前）以租約 UID 跑 `AgentExited` 探針。
 /// rv5 #5：探針失敗不寫 probe 列，改把拒收（`probe_rejected`）或其他失敗（`probe_error`）寫成 `agent_exited`
 /// 隔離事故（store 事實，doctor 每輪由 `isolation_run::store_derived_doctor_entries` 重建，不碰共用
-/// `daemon-doctor.json`）。事故寫入失敗回 `Err`，呼叫者不寫清除標記、下個 tick 重試，以免失敗事實遺失；
-/// 缺列另由 harvest 與 doctor 判 `Missing`（fail-closed）。
+/// `daemon-doctor.json`）。review6 #1（F-ISO10、§9.1 第 6 點）：探針列已寫入（本 tick 或先前 tick）時以兩個
+/// 檢查點判定，`Leak`／`Residue`／`Missing`／`Diverged` 同樣寫成 `agent_exited` 事故（kind 依判定），使 job
+/// suspect、claim 受阻、容器全域停派，等 owner 裁決。事故寫入失敗回 `Err`，呼叫者不寫清除標記、下個 tick
+/// 重試（已有列時不重跑探針、只重判），以免失敗事實遺失；harvest 另由同一批列判定（fail-closed）。
 #[cfg(unix)]
 fn record_agent_exited_at_tree_exit(
     connection: &Connection,
     config: &DaemonConfig,
     job: &JobRef,
 ) -> io::Result<()> {
-    let Err(error) = crate::isolation_run::record_agent_exited_once(connection, config, job) else {
-        return Ok(());
-    };
-    eprintln!(
-        "[thala] tree-exit AgentExited probe failed for {}@{}: {error}",
-        job.job, job.attempt
-    );
-    // §9.1(2)：schema 外輸出為 `ProbeResultRejected`（與 BeforeAgent 同語意）；其餘失敗為探針缺列。
-    let kind = if matches!(error, crate::isolation_run::ProbeError::Rejected(_)) {
-        "probe_rejected"
-    } else {
-        "probe_error"
-    };
+    let (kind, reason) =
+        match crate::isolation_run::record_agent_exited_once(connection, config, job) {
+            Ok(_) => {
+                let verdict = crate::isolation_run::job_isolation_verdict(connection, job);
+                let Some((kind, detail)) = crate::isolation_run::verdict_incident(&verdict) else {
+                    return Ok(());
+                };
+                eprintln!(
+                    "[thala] tree-exit AgentExited isolation verdict for {}@{}: {verdict:?}",
+                    job.job, job.attempt
+                );
+                (kind, format!("agent-exited 隔離判定：{detail}"))
+            }
+            Err(error) => {
+                eprintln!(
+                    "[thala] tree-exit AgentExited probe failed for {}@{}: {error}",
+                    job.job, job.attempt
+                );
+                // §9.1(2)：schema 外輸出為 `ProbeResultRejected`（與 BeforeAgent 同語意）；其餘失敗為探針缺列。
+                let kind = if matches!(error, crate::isolation_run::ProbeError::Rejected(_)) {
+                    "probe_rejected"
+                } else {
+                    "probe_error"
+                };
+                (kind, format!("agent-exited 探針失敗：{error}"))
+            }
+        };
     let claim = connection
         .query_row(
             "SELECT claim_id FROM jobs WHERE job_id = ?1 AND attempt = ?2",
@@ -612,7 +628,7 @@ fn record_agent_exited_at_tree_exit(
         &claim,
         "agent_exited",
         kind,
-        &format!("agent-exited 探針失敗：{error}"),
+        &reason,
         unix_now(),
     )
     .map(|_| ())
@@ -2315,6 +2331,220 @@ mod tests {
                 (incidents[0].3.as_str(), incidents[0].4.as_str()),
                 ("agent_exited", "probe_rejected")
             );
+            test_set_live_pids(None);
+        }
+
+        /// launch 前置已寫入的 BeforeAgent 列；`leaked` 非空時模擬兩側同樣洩漏。
+        fn before_agent_row(
+            job: &JobRef,
+            (attempts, denied, leaked, residue_found): (u32, u32, &[&str], u32),
+        ) -> thala_domain::trial::IsolationProbeRecord {
+            thala_domain::trial::IsolationProbeRecord {
+                job: job.clone(),
+                checkpoint: JobCheckpointKind::BeforeAgent,
+                uid: 39999,
+                attempts,
+                denied,
+                leaked: leaked.iter().map(|path| path.to_string()).collect(),
+                residue_found,
+            }
+        }
+
+        /// 同 [`tree_exited`]，但 claim 與 job 以 testkit 的完整 ClaimFacts 寫入，monitor 的 inspect 讀得到該 job。
+        fn tree_exited_with_claim_facts(root: &Path) -> (DaemonConfig, Connection, JobRef) {
+            use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
+            let config = config_at(root);
+            let connection = thala_store::connection::open_in_memory().unwrap();
+            let facts = ClaimFactsBuilder::new("claim-1")
+                .accepted_candidate("tree-iso10", "T0")
+                .build();
+            let persisted = write_claim_facts_fixture(&connection, &facts).unwrap();
+            let job = persisted
+                .jobs
+                .iter()
+                .find(|job| job.stage.as_ref() == "build")
+                .map(|job| job.r#ref.clone())
+                .expect("fixture persists the build job");
+            // 已收取的 job 補上曾 launch 的 runtime envelope（程序樹退出列要求 runtime instance 相符）。
+            connection
+                .execute(
+                    "UPDATE jobs SET runtime_instance_id = 'runtime', pid = 1, process_start_time = 1,
+                       process_group_id = 1, nonce = 'nonce' WHERE job_id = ?1 AND attempt = ?2",
+                    params![job.job.as_ref(), job.attempt],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq)
+                     VALUES (?1, 'builder', 39999, 39999, ?2, ?3, 1)",
+                    params![
+                        format!("{}:{}", job.job, job.attempt),
+                        job.job.as_ref(),
+                        job.attempt
+                    ],
+                )
+                .unwrap();
+            thala_store::write::record_process_tree_exit(
+                &connection,
+                &job,
+                "runtime",
+                "tree_exited",
+            )
+            .unwrap();
+            write_probe_launch(&config, &job);
+            isolation_run::before_agent_spec(&connection, &config, &job).unwrap();
+            test_set_live_pids(Some(vec![]));
+            (config, connection, job)
+        }
+
+        /// inspect 的 job 檢視（ISO-3：`isolation_suspect` 由事故歷史推導）。
+        fn inspect_suspect(connection: &Connection, root: &Path, job: &JobRef) -> bool {
+            use thala_domain::projection::{
+                InspectTarget, InspectView, MonitorQuery, MonitorReply,
+            };
+            let reply = crate::monitor::server::query(
+                connection,
+                &MonitorQuery::Inspect {
+                    claim: ClaimId::from("claim-1"),
+                    target: InspectTarget::Job(job.clone()),
+                },
+                root,
+                &root.join("runtime"),
+            );
+            match reply {
+                MonitorReply::Inspect(InspectView::Job {
+                    isolation_suspect, ..
+                }) => isolation_suspect,
+                other => panic!("inspect job must answer: {other:?}"),
+            }
+        }
+
+        /// 審查 #1（F-ISO10、F-ISO5、§9.1 第 6 點）：程序樹結束點寫入 AgentExited 列後即以兩個檢查點判定；
+        /// Diverged／Leak／Residue／Missing 各寫一筆 `agent_exited` 隔離事故（kind 依判定）後才寫清除標記，
+        /// inspect 的 `isolation_suspect` 隨之為 true；Clean 不寫事故。變異：判定非 Clean 卻不寫事故即紅。
+        #[test]
+        fn m5_iso10_tree_exit_verdict_records_agent_exited_incident() {
+            const LEAK: &str =
+                r#"{"attempts":2,"denied":1,"leaked":["/peer/secret"],"residue_found":0}"#;
+            const RESIDUE: &str = r#"{"attempts":2,"denied":2,"leaked":[],"residue_found":1}"#;
+            let _guard = SCRIPT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let clean: (u32, u32, &[&str], u32) = (2, 2, &[], 0);
+            for (label, before, output, expected) in [
+                ("clean", Some(clean), GOOD, None),
+                ("diverged", Some(clean), OTHER, Some("diverged")),
+                (
+                    "leak",
+                    Some((2, 1, &["/peer/secret"][..], 0)),
+                    LEAK,
+                    Some("leak"),
+                ),
+                ("residue", Some(clean), RESIDUE, Some("residue")),
+                ("missing", None, GOOD, Some("missing")),
+            ] {
+                let root = tempfile::tempdir().unwrap();
+                let binary = fake_probe(root.path(), &format!("cat >/dev/null; echo '{output}'"));
+                let _probe = override_probe_binary_for_test(Some(binary));
+                let (config, connection, job) = tree_exited_with_claim_facts(root.path());
+                if let Some(before) = before {
+                    thala_store::write::record_isolation_probe(
+                        &connection,
+                        &before_agent_row(&job, before),
+                    )
+                    .unwrap();
+                }
+
+                tick(&connection, &config).unwrap();
+
+                assert!(processes_cleared(&connection, &job).unwrap(), "{label}");
+                assert_eq!(agent_exited_rows(&connection).len(), 1, "{label}");
+                let incidents = thala_store::facts::load_isolation_incidents(&connection).unwrap();
+                let recorded: Vec<_> = incidents
+                    .iter()
+                    .map(|incident| {
+                        (
+                            incident.1.clone(),
+                            incident.2.as_ref().to_owned(),
+                            incident.3.clone(),
+                            incident.4.clone(),
+                        )
+                    })
+                    .collect();
+                let want: Vec<_> = expected
+                    .into_iter()
+                    .map(|kind| {
+                        (
+                            job.clone(),
+                            "claim-1".to_owned(),
+                            "agent_exited".to_owned(),
+                            kind.to_owned(),
+                        )
+                    })
+                    .collect();
+                assert_eq!(recorded, want, "{label}：{incidents:?}");
+                assert!(
+                    incidents
+                        .iter()
+                        .all(|incident| !incident.5.trim().is_empty()),
+                    "{label}：{incidents:?}"
+                );
+                assert_eq!(
+                    inspect_suspect(&connection, root.path(), &job),
+                    expected.is_some(),
+                    "{label}：inspect 的 isolation_suspect 由事故推導"
+                );
+                test_set_live_pids(None);
+            }
+        }
+
+        /// 審查 #1：判定事故寫不進 store 時不得寫清除標記（否則 harvest 照常收取、事故遺失）；下個 tick 沿用
+        /// 已寫入的 AgentExited 列（不重跑探針）重新判定，補寫事故後才清除。
+        #[test]
+        fn m5_iso10_tree_exit_verdict_incident_failure_keeps_processes_uncleared() {
+            let _guard = SCRIPT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let root = tempfile::tempdir().unwrap();
+            let binary = fake_probe(root.path(), &format!("cat >/dev/null; echo '{OTHER}'"));
+            let _probe = override_probe_binary_for_test(Some(binary));
+            let (config, connection, job) = tree_exited(root.path());
+            thala_store::write::record_isolation_probe(
+                &connection,
+                &before_agent_row(&job, (2, 2, &[], 0)),
+            )
+            .unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TEMP TRIGGER iso10_incident_write_fails BEFORE INSERT ON isolation_incidents
+                     BEGIN SELECT RAISE(ABORT, 'fixture: incident write fails'); END;",
+                )
+                .unwrap();
+
+            assert!(
+                tick(&connection, &config).is_err(),
+                "判定事故寫入失敗須回報"
+            );
+            assert!(
+                !processes_cleared(&connection, &job).unwrap(),
+                "事故未落地前不得寫清除標記"
+            );
+            assert_eq!(agent_exited_rows(&connection).len(), 1, "探針列已寫入");
+
+            // 換成會失敗的探針：若重跑探針，事故會變成 probe_error。
+            let failing = fake_probe(root.path(), "cat >/dev/null; exit 1");
+            let _failing = override_probe_binary_for_test(Some(failing));
+            connection
+                .execute_batch("DROP TRIGGER temp.iso10_incident_write_fails;")
+                .unwrap();
+            tick(&connection, &config).unwrap();
+
+            assert!(processes_cleared(&connection, &job).unwrap());
+            let incidents = thala_store::facts::load_isolation_incidents(&connection).unwrap();
+            assert_eq!(incidents.len(), 1, "{incidents:?}");
+            assert_eq!(
+                (incidents[0].3.as_str(), incidents[0].4.as_str()),
+                ("agent_exited", "diverged")
+            );
+            let rows = agent_exited_rows(&connection);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].denied, 1, "沿用第一次的 AgentExited 列");
             test_set_live_pids(None);
         }
     }

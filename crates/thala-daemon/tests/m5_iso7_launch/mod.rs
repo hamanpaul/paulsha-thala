@@ -496,6 +496,114 @@ impl Iso7 {
         job
     }
 
+    /// 已 launch、程序樹已結束但 root daemon 尚未跑 tree-exit 的 attempt：以 store 既有 API 取得 UID 租約、
+    /// 寫 runtime envelope 與程序樹結束列；daemon 保管的 launch manifest 與 launch 前 peer 清單寫在 attempt
+    /// runtime。`before` 是 launch 前置寫入的 BeforeAgent 列（`None`＝缺列）。
+    fn launched_and_exited(&self, job: &Job, before: Option<(u32, u32, &[&str], u32)>) {
+        let key = format!("{}@{}", job.r#ref.job, job.r#ref.attempt);
+        assert!(thala_store::write::begin_launch_with_uid_pool(
+            &self.connection,
+            &job.r#ref,
+            JobIsolation::UidSeparated,
+            &POOL
+        )
+        .unwrap());
+        let uid = self.lease(&job.r#ref).expect("launch takes a UID lease");
+        let instance = format!("ri-iso10-{key}");
+        let envelope = RuntimeEnvelope {
+            runtime_instance_id: instance.clone(),
+            pid: 4_000_002,
+            process_start_time: 1,
+            process_group_id: 4_000_002,
+            nonce: format!("nonce-iso10-{key}"),
+        };
+        thala_store::write::launch_job(&self.connection, &job.r#ref, &envelope, now() - 600)
+            .unwrap();
+        let runtime = self.runtime_dir(&job.r#ref);
+        let skill_mount = Path::new(&self.config.paths.skill_mount_root).join(&key);
+        for dir in [&runtime, &self.job_home(&job.r#ref), &skill_mount] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let digest = thala_domain::digest::Digest::of(&"iso10");
+        let launch: thala_domain::job::LaunchRecord = serde_json::from_value(serde_json::json!({
+            "format_version":1,"job":job.r#ref,"claim":job.claim,"stage":job.stage,
+            "persona":"planner","kind":"harness","agent_model":job.agent_model,
+            "shell":"bash","shell_program":"/bin/bash","stage_contract_digest":digest,
+            "input_manifest_digest":digest,"skill_list_digest":digest,"materialized_skills":[],
+            "skill_mount":skill_mount,"runtime_instance_id":instance,"nonce":envelope.nonce,
+            "isolation":"uid_separated","worktree_path":null,"job_home":self.job_home(&job.r#ref),
+            "argv":[],"env":{},"uid_gid":[uid,uid],"timeout_secs":60,"launch_commit":null,
+            "worktrees_before":[],"seed_digests":{},"checkout_baseline_digest":null
+        }))
+        .unwrap();
+        fs::write(
+            runtime.join("launch.json"),
+            serde_json::to_vec(&launch).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            runtime.join("isolation-probe-input.json"),
+            br#"{"peers":[],"self_dirs":[]}"#,
+        )
+        .unwrap();
+        if let Some((attempts, denied, leaked, residue_found)) = before {
+            thala_store::write::record_isolation_probe(
+                &self.connection,
+                &IsolationProbeRecord {
+                    job: job.r#ref.clone(),
+                    checkpoint: JobCheckpointKind::BeforeAgent,
+                    uid,
+                    attempts,
+                    denied,
+                    leaked: leaked.iter().map(|path| path.to_string()).collect(),
+                    residue_found,
+                },
+            )
+            .unwrap();
+        }
+        thala_store::write::record_process_tree_exit(
+            &self.connection,
+            &job.r#ref,
+            &instance,
+            "tree_exited",
+        )
+        .unwrap();
+    }
+
+    /// claim 的 next step 的全部動作（stop-the-line 時只剩 `Blocked(IsolationIncident)`）。
+    fn actions(&self, claim: &str) -> Vec<NextAction> {
+        let facts =
+            thala_store::facts::load_claim_facts(&self.connection, &ClaimId::from(claim)).unwrap();
+        let git = facts_git_for_test(&facts);
+        match derive_next_step(&facts, &git, &DeterministicFallback) {
+            Derivation::Continue(step) => step.actions().to_vec(),
+            Derivation::Close(_) => panic!("claim {claim} must stay open"),
+        }
+    }
+
+    /// owner 經 host `thala-ctl exec trial isolation resolve` 執行的同一個 CLI（本 fixture 的設定與 store）。
+    fn cli_resolve(&self, incident: &str) -> std::process::Output {
+        let root = self.runtime.root.path();
+        let config = root.join("iso10-cli-config.json");
+        fs::write(&config, serde_json::to_vec(&self.config).unwrap()).unwrap();
+        std::process::Command::new(env!("CARGO_BIN_EXE_thala"))
+            .env_clear()
+            .env("HOME", root)
+            .env("THALA_OP_ID", "1700000000000-0")
+            .current_dir(root)
+            .arg("--config")
+            .arg(&config)
+            .args(["trial", "isolation", "resolve", "--incident", incident])
+            .args([
+                "--resolution",
+                "retry",
+                "--note",
+                "owner reviewed the agent-exited incident",
+            ])
+            .output()
+            .unwrap()
+    }
+
     fn window(&self) -> thala_domain::measurement::ParallelWindowView {
         let windows =
             thala_store::facts::load_parallel_windows(&self.connection, &window_freeze(), now())
@@ -1137,4 +1245,106 @@ fn m5_iso7_empty_incident_set_and_local_deployment_keep_launch_behavior() {
     assert_eq!(tree.spawn_count(), 2, "Local 不全域停派");
     assert!(local.probes(&local.job(CLAIM_A, 1).r#ref).is_empty());
     assert_eq!(local.incidents().len(), 1, "Local launch 不寫事故");
+}
+
+/// 審查 #1（F-ISO10、F-ISO5、§9.1 第 6 點、ISO-3／ISO-7）：已 launch 的 job 在 root daemon 程序樹結束點
+/// （`uid_lease::tick`）以租約 UID 跑 AgentExited 探針，判出 Diverged（agent 期間權限被改）、Leak、Residue 或
+/// Missing → 寫 `agent_exited` 事故（job suspect）；claim 整張只剩 `Blocked(IsolationIncident)`、doctor 由 store
+/// 重建 `IsolationLeak`、容器全域停派（他 claim 的 Ready job 不準備、不 spawn）；owner 以 CLI
+/// `trial isolation resolve` 裁決後停派解除、事故歷史保留。Clean 對照：不寫事故、他 claim 照常 launch。
+/// 變異：tree-exit 判定非 Clean 卻不寫事故，則 claim 不受阻、B 照常 spawn 即紅。
+#[test]
+fn m5_iso10_agent_exited_verdict_records_incident_blocks_claim_and_halts_launch() {
+    let clean: (u32, u32, &[&str], u32) = (0, 0, &[], 0);
+    for (label, before, after, expected) in [
+        (
+            "diverged",
+            Some((1, 1, &[][..], 0)),
+            Probe::Clean,
+            Some("diverged"),
+        ),
+        (
+            "leak",
+            Some((1, 0, &["/peer/secret"][..], 0)),
+            Probe::Leak,
+            Some("leak"),
+        ),
+        ("residue", Some(clean), Probe::Residue, Some("residue")),
+        ("missing", None, Probe::Clean, Some("missing")),
+        ("clean", Some(clean), Probe::Clean, None),
+    ] {
+        let fixture = Iso7::new(DeploymentKind::Container, &[CLAIM_A, CLAIM_B]);
+        let _guards = fixture.guards();
+        let a = fixture.job(CLAIM_A, 1);
+        let b = fixture.job(CLAIM_B, 1).r#ref;
+        fixture.launched_and_exited(&a, before);
+        fixture.set_probe(&[(&a.r#ref, after)], Probe::Clean);
+
+        thala_daemon::uid_lease::test_set_live_pids(Some(Vec::new()));
+        thala_daemon::uid_lease::tick(&fixture.connection, &fixture.config).unwrap();
+        thala_daemon::uid_lease::test_set_live_pids(None);
+
+        assert!(
+            thala_daemon::uid_lease::processes_cleared(&fixture.connection, &a.r#ref).unwrap(),
+            "{label}"
+        );
+        assert!(
+            fixture
+                .probes(&a.r#ref)
+                .iter()
+                .any(|probe| probe.checkpoint == JobCheckpointKind::AgentExited),
+            "{label}：tree-exit 寫 AgentExited 列"
+        );
+        let incidents = fixture.incidents();
+        let Some(kind) = expected else {
+            assert!(incidents.is_empty(), "{label}：{incidents:?}");
+            assert_eq!(fixture.blocked_on(CLAIM_A), None, "{label}");
+            let tree = StopLineProcessTree::new();
+            fixture.tick(&tree).unwrap();
+            assert_eq!(tree.spawn_count(), 1, "{label}：他 claim 照常 launch");
+            continue;
+        };
+        assert_eq!(incidents.len(), 1, "{label}：{incidents:?}");
+        let (incident, job, claim, phase, recorded_kind, reason) = &incidents[0];
+        assert_eq!(
+            (job, claim, phase.as_str(), recorded_kind.as_str()),
+            (&a.r#ref, &a.claim, "agent_exited", kind),
+            "{label}"
+        );
+        assert!(!reason.trim().is_empty(), "{label}");
+        assert_eq!(
+            fixture.actions(CLAIM_A),
+            vec![NextAction::Blocked {
+                reason: BlockedReason::IsolationIncident {
+                    job: a.r#ref.clone(),
+                    kind: kind.to_owned(),
+                },
+            }],
+            "{label}：claim 整張受阻，不派任何 stage"
+        );
+        assert!(fixture.store_doctor_names_leak(&a.r#ref), "{label}");
+
+        let tree = StopLineProcessTree::new();
+        fixture.tick(&tree).unwrap();
+        assert_eq!(tree.spawn_count(), 0, "{label}：全域停派");
+        assert!(
+            fixture.lease(&b).is_none()
+                && !fixture.pending(&b)
+                && !fixture.runtime_dir(&b).exists(),
+            "{label}：他 claim 的 job 不得被準備或授權"
+        );
+
+        let output = fixture.cli_resolve(incident);
+        assert_eq!(output.status.code(), Some(0), "{label}：{output:?}");
+        assert!(fixture.unresolved().is_empty(), "{label}");
+        assert_eq!(
+            fixture.incidents().len(),
+            1,
+            "{label}：事故歷史保留（suspect）"
+        );
+        assert_eq!(fixture.blocked_on(CLAIM_A), None, "{label}");
+        let after_resolve = StopLineProcessTree::new();
+        fixture.tick(&after_resolve).unwrap();
+        assert_eq!(after_resolve.spawn_count(), 1, "{label}：裁決後停派解除");
+    }
 }

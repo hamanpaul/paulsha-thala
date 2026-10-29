@@ -20,7 +20,7 @@ thala_ctl_load_env
 thala_ctl_main_help() {
   cat <<'EOF'
 OK thala-ctl <子命令>
-子命令：build preflight up down restart reload init-reset exec exec-root health logs sync-creds sync-skills seed-repo volume-key disk-guard doctor replace restore-backup upgrade-image rollback-image
+子命令：build preflight up down restart reload init-reset exec exec-root health logs sync-creds sync-skills seed-repo volume-key disk-guard doctor replace restore-backup advance-target upgrade-image rollback-image
 EOF
 }
 
@@ -59,6 +59,7 @@ main() {
     disk-guard) thala_ctl_disk_guard "$@" ;;
     doctor) thala_ctl_doctor "$@" ;;
     replace) thala_ctl_replace "$@" ;;
+    advance-target) thala_ctl_advance_target "$@" ;;
     restore-backup|upgrade-image|rollback-image)
       if declare -F "thala_ctl_${cmd//-/_}" >/dev/null 2>&1; then
         "thala_ctl_${cmd//-/_}" "$@"

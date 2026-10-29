@@ -163,3 +163,213 @@ fn m5_sh_unimplemented_case_never_passes() {
     assert_eq!(code, 4, "code={code} stdout={stdout}");
     assert!(!stdout.contains("PASS"), "code={code} stdout={stdout}");
 }
+
+const FAKE_DOCKER_ADVANCE_TARGET: &str = r#"#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${DOCKER_LOG:?}"
+if [[ "${1:-}" != "exec" ]]; then
+  exit 0
+fi
+shift || true
+cmd=""
+while (($# > 0)); do
+  if [[ "${1:-}" == "sh" || "${1:-}" == "bash" ]]; then
+    shift || true
+    if [[ "${1:-}" == "-lc" || "${1:-}" == "-c" ]]; then
+      shift || true
+      cmd="${1:-}"
+      break
+    fi
+  fi
+  shift || true
+done
+case "$cmd" in
+  *"cat-file -e"*)
+    if [[ "${FAKE_DOCKER_CAT_FILE_RC:-0}" == "1" ]]; then
+      printf '%s\n' "fatal: Not a valid object name ${FAKE_DOCKER_BAD_COMMIT:-deadbeefdeadbeefdeadbeefdeadbeefdeadbeef}" >&2
+      exit 1
+    fi
+    ;;
+  *"rev-parse refs/heads/"*)
+    printf '%s\n' "${FAKE_DOCKER_TIP:-0123456789abcdef0123456789abcdef01234567}"
+    exit 0
+    ;;
+  *"update-ref refs/heads/"*)
+    if [[ "${FAKE_DOCKER_UPDATE_REF_RC:-0}" == "1" ]]; then
+      printf '%s\n' "fatal: cannot lock ref refs/heads/${FAKE_DOCKER_BRANCH:-m5-inject}" >&2
+      exit 1
+    fi
+    exit 0
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+exit 0
+"#;
+
+fn run_advance_target_script(
+    function_name: &str,
+    args: &[&str],
+    docker_stub: &str,
+    docker_log: &PathBuf,
+    extra_env: &[(&str, &str)],
+) -> (i32, String, String) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = dir.path().join("bin");
+    fs::create_dir_all(&bin).expect("create bin dir");
+    let docker = bin.join("docker");
+    fs::write(&docker, docker_stub).expect("write fake docker");
+    fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).expect("chmod fake docker");
+
+    let script = repo_root().join("scripts/container/thala-ctl.d/advance-target.sh");
+    let target_function = match function_name {
+        "cas" => "thala_ctl_advance_target_cas",
+        "main" => "thala_ctl_advance_target",
+        "" => "thala_ctl_advance_target",
+        _ => "thala_ctl_advance_target",
+    };
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(format!(
+            "source \"$THALA_TEST_SCRIPT\"; {target_function} \"$@\""
+        ))
+        .arg("advance-target")
+        .args(args)
+        .env_clear()
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("HOME", dir.path())
+        .env("THALA_TEST_SCRIPT", &script)
+        .env("THALA_CONTAINER", "thala-test")
+        .env("DOCKER_LOG", docker_log)
+        .envs(extra_env.iter().copied())
+        .output()
+        .expect("run advance-target fixture");
+
+    (
+        output.status.code().unwrap_or(99),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn advance_target_cas_refuses_moved_tip() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let docker_log = dir.path().join("docker.log");
+    let (code, stdout, stderr) = run_advance_target_script(
+        "cas",
+        &[
+            "--repo",
+            "repo",
+            "--branch",
+            "m5-inject",
+            "--commit",
+            "0123456789abcdef0123456789abcdef01234567",
+        ],
+        FAKE_DOCKER_ADVANCE_TARGET,
+        &docker_log,
+        &[("FAKE_DOCKER_UPDATE_REF_RC", "1")],
+    );
+    assert_eq!(code, 3, "code={code} stdout={stdout} stderr={stderr}");
+    assert!(stdout.starts_with("REFUSED"), "stdout={stdout}");
+    assert!(
+        !stdout.contains("OK advance-target"),
+        "docker should refuse CAS on moved tip: stdout={stdout}"
+    );
+    let log = fs::read_to_string(&docker_log).unwrap_or_default();
+    assert!(log.contains("update-ref refs/heads/m5-inject"), "log={log}");
+}
+
+#[test]
+fn advance_target_refuses_missing_commit_before_update_ref() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let docker_log = dir.path().join("docker.log");
+    let (code, stdout, stderr) = run_advance_target_script(
+        "cas",
+        &[
+            "--repo",
+            "repo",
+            "--branch",
+            "m5-inject",
+            "--commit",
+            "0123456789abcdef0123456789abcdef01234567",
+        ],
+        FAKE_DOCKER_ADVANCE_TARGET,
+        &docker_log,
+        &[("FAKE_DOCKER_CAT_FILE_RC", "1")],
+    );
+    assert_eq!(code, 3, "code={code} stdout={stdout} stderr={stderr}");
+    assert!(stdout.starts_with("REFUSED"), "stdout={stdout}");
+    let log = fs::read_to_string(&docker_log).unwrap_or_default();
+    assert!(log.contains("cat-file -e"), "log={log}");
+    assert!(
+        !log.contains("update-ref refs/heads/m5-inject"),
+        "log={log}"
+    );
+}
+
+#[test]
+fn advance_target_usage_errors_exit_2() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let docker_log = dir.path().join("docker.log");
+    for args in [
+        &["--repo", "repo"][..],
+        &["--branch", "m5-inject"][..],
+        &["--repo", "repo", "--branch", "m5-inject", "--commit", ""][..],
+        &[
+            "--repo",
+            "repo",
+            "--branch",
+            "m5-inject",
+            "--commit",
+            "deadbeef",
+            "--unknown",
+        ][..],
+        &[
+            "--repo",
+            "repo",
+            "--branch",
+            "refs/heads/m5-inject",
+            "--commit",
+            "0123456789abcdef0123456789abcdef01234567",
+        ][..],
+    ] {
+        let (code, stdout, stderr) =
+            run_advance_target_script("cas", args, FAKE_DOCKER_ADVANCE_TARGET, &docker_log, &[]);
+        assert_eq!(
+            code, 2,
+            "args={args:?} code={code} stdout={stdout} stderr={stderr}"
+        );
+        assert!(
+            stdout.starts_with("FAILED") || stderr.starts_with("FAILED"),
+            "args={args:?} stdout={stdout} stderr={stderr}"
+        );
+    }
+}
+
+#[test]
+fn advance_target_main_fails_closed_without_frozen_inject_branch() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let docker_log = dir.path().join("docker.log");
+    let (code, stdout, stderr) = run_advance_target_script(
+        "main",
+        &[
+            "--repo",
+            "repo",
+            "--branch",
+            "m5-inject",
+            "--commit",
+            "0123456789abcdef0123456789abcdef01234567",
+        ],
+        FAKE_DOCKER_ADVANCE_TARGET,
+        &docker_log,
+        &[],
+    );
+    assert_eq!(code, 3, "code={code} stdout={stdout} stderr={stderr}");
+    assert!(stdout.starts_with("REFUSED"), "stdout={stdout}");
+    let log = fs::read_to_string(&docker_log).unwrap_or_default();
+    assert!(
+        log.is_empty(),
+        "docker should not run when inject_branch is frozen: {log}"
+    );
+}

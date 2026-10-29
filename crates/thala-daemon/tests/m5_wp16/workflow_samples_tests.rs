@@ -1,11 +1,13 @@
-//! WP16-12：F-WF6 generate/select 的 daemon 端到端（§11.2 第 9 點 (b)；m5-owner-16：與 F-WF9 各自獨立必備）。
+//! WP16-12／WP16-13：F-WF6 generate/select 與 F-WF9 pairwise 的 daemon 端到端（§11.2 第 9 點 (b)、(c)；
+//! m5-owner-16：兩者各自獨立必備）。
 //!
 //! 以 production `run_tick`（含主迴圈頂端的 hold 檢查點）推進真 Git repo 與 in-memory store。fake harness
 //! 只扮演 agent 與 runtime：builder 在 target tip 上提交 Git candidate；gate／reviewer 只交出輸出
 //! payload，evidence 一律由 production `harvest::build_evidence` 依 launch 種類組出（selector 走 GS1 的
-//! `recommended` 輸出契約，ship gate 走 GS2 的 Base 面）；兩者都經 store 的 harvest 交易收取（同
-//! `m5_wp7_tests`）。主 agent 的回答經 `request_answer`（同 `thala decide`）交 Core 套用。workflow 用
-//! 出貨的 `generate_select.json`（不改；identity 須等於 `cli.rs` 鎖定的內建 workflow）。
+//! `recommended`、comparison 走 GS1 的 `preferred` 輸出契約，ship gate 走 GS2 的 Base 面）；都經 store 的
+//! harvest 交易收取（同 `m5_wp7_tests`）。主 agent 的回答經 `request_answer`（同 `thala decide`）交 Core
+//! 套用。workflow 用出貨的 `generate_select.json`／`compare_tournament.json`（不改；identity 須等於 `cli.rs`
+//! 鎖定的內建 workflow）。
 
 use super::tests::m4_fixture_config;
 use super::{run_tick, TargetTipWatch};
@@ -23,36 +25,37 @@ use thala_domain::candidate::{
 use thala_domain::closure::Closure;
 use thala_domain::decision::{AnswerRecord, AnswerRequest, DecisionKind, DecisionOrigin};
 use thala_domain::digest::Digest;
-use thala_domain::evidence::{Evidence, EvidenceProducer, EvidenceSubject};
+use thala_domain::evidence::{Evidence, EvidenceProducer, EvidenceSubject, EvidenceVerdict};
 use thala_domain::facts::ClaimFacts;
 use thala_domain::git_operation::{GitOperationKind, GitOperationResult};
 use thala_domain::ids::{
-    AcceptanceCriterionId, BudgetId, BuildId, CandidateId, ClaimId, GateId, LedgerEntryId, Seq,
-    StageId,
+    AcceptanceCriterionId, BudgetId, BuildId, CandidateId, ClaimId, GateId, JobId, LedgerEntryId,
+    ReservationId, Seq, StageId,
 };
 use thala_domain::job::{
-    Job, JobIsolation, JobOutcome, JobResult, JobResultBinding, JobState, LaunchKind, LaunchRecord,
-    RuntimeEnvelope,
+    InputManifest, Job, JobIsolation, JobOutcome, JobRef, JobResult, JobResultBinding, JobState,
+    LaunchKind, LaunchRecord, RuntimeEnvelope, Shell,
 };
 use thala_domain::measurement::{
     freeze_digest, LaneKind, MeasurementFreezeRecord, RouteVersionKind, StatDefinitionKind,
     SuspensionClockKind, WallClockPolicyKind, TAXONOMY_REVISION,
 };
-use thala_domain::next_step::Question;
+use thala_domain::next_step::{Derivation, NextAction, Question};
 use thala_domain::persona::Persona;
 use thala_domain::plan::{AcceptanceProducer, StageInput, StageOutput};
+use thala_domain::projection::{workflow_progress, WorkflowProgress};
 use thala_domain::snapshot::{Snapshot, SnapshotBody};
 use thala_domain::spec::{AcceptanceCriterion, VerificationKind};
 use thala_domain::trial::TrialEnvelopeRecord;
-use thala_domain::workflow::{KindParams, Workflow};
+use thala_domain::workflow::{ComparisonSchedule, KindParams, Workflow};
 use thala_git::fixture::RepoFixture;
 use thala_store::connection::{open_in_memory, Connection};
 use thala_store::{facts, write};
-use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
+use thala_testkit::builders::{builder_model, write_claim_facts_fixture, ClaimFactsBuilder};
 
 const CLAIM: &str = "GS";
-/// 三個 generator candidate、一次 selector、unit gate、ship、integration gate、final approval、merge
-/// 各只需一兩個 tick；上限留餘裕但不允許無界重試（不用牆鐘）。
+/// generate/select 的三個 generator candidate 與一次 selector（pairwise 的三次 comparison）、unit gate、ship、
+/// integration gate、final approval、merge 各只需一兩個 tick；上限留餘裕但不允許無界重試（不用牆鐘）。
 const TICK_LIMIT: usize = 30;
 
 /// 出貨的 `generate_select.json`（不改）：generators=3、selector=`select`、selection criteria=[AC-1]。
@@ -72,9 +75,8 @@ fn shipped_generate_select() -> Workflow {
     workflow
 }
 
-/// coverage lane 的 generate/select 根 claim：spec 的 AC-1 是 selection 準則（Review，對到 selector
-/// stage），AC-2 是 unit gate，AC-3 是 ship 上的 integration gate。回傳 (facts, lane id)。
-fn seed(fixture: &RepoFixture, connection: &Connection) -> (ClaimFacts, String) {
+/// testkit 根 claim 對齊 fixture repo 的 target tip：gate source、merge queue 與 target tip snapshot。
+fn target_tip_claim(fixture: &RepoFixture) -> ClaimFacts {
     let tip = fixture.cli.resolve_ref("refs/heads/main").unwrap().unwrap();
     // testkit 的 integration gate 只宣告 IntegrationTree（不手加 Base）：ship gate evidence 的 Base 面由
     // production `build_evidence` 依 GS2 補上。
@@ -100,6 +102,13 @@ fn seed(fixture: &RepoFixture, connection: &Connection) -> (ClaimFacts, String) 
             .unwrap();
         }
     }
+    claim
+}
+
+/// coverage lane 的 generate/select 根 claim：spec 的 AC-1 是 selection 準則（Review，對到 selector
+/// stage），AC-2 是 unit gate，AC-3 是 ship 上的 integration gate。回傳 (facts, lane id)。
+fn seed(fixture: &RepoFixture, connection: &Connection) -> (ClaimFacts, String) {
+    let mut claim = target_tip_claim(fixture);
     let workflow = shipped_generate_select();
     let KindParams::GenerateSelect { selection, .. } = &workflow.params else {
         panic!("generate_select.json 必須是 GenerateSelect");
@@ -185,12 +194,22 @@ fn seed(fixture: &RepoFixture, connection: &Connection) -> (ClaimFacts, String) 
         )
         .unwrap(),
     );
-    write_claim_facts_fixture(connection, &claim).unwrap();
-    install_freeze(connection, &claim);
+    install_claim(connection, &claim, "F-WF6", "F-WF6 generate/select sample")
+}
+
+/// 寫入根 claim、安裝 coverage lane 的凍結並開 lane；回傳 (facts, lane id)。
+fn install_claim(
+    connection: &Connection,
+    claim: &ClaimFacts,
+    rc_fixture: &str,
+    description: &str,
+) -> (ClaimFacts, String) {
+    write_claim_facts_fixture(connection, claim).unwrap();
+    install_freeze(connection, claim, rc_fixture);
     let lane = write::open_measurement_lane(
         connection,
         LaneKind::Coverage,
-        "F-WF6 generate/select sample",
+        description,
         None,
         "fixture-owner-signoff",
         600,
@@ -216,8 +235,8 @@ fn seed(fixture: &RepoFixture, connection: &Connection) -> (ClaimFacts, String) 
 }
 
 /// coverage lane 需要 active 凍結（`open_measurement_lane`）；數值沿用 WP16 其他 fixture。
-/// generate/select 沒有子 claim，凍結不帶 child allowance cap。
-fn install_freeze(connection: &Connection, claim: &ClaimFacts) {
+/// generate/select 與 pairwise 都沒有子 claim，凍結不帶 child allowance cap。
+fn install_freeze(connection: &Connection, claim: &ClaimFacts, rc_fixture: &str) {
     let mut freeze = MeasurementFreezeRecord {
         freeze_digest: Digest([0; 32]),
         schema_version: 1,
@@ -264,7 +283,7 @@ fn install_freeze(connection: &Connection, claim: &ClaimFacts) {
         lane_caps: [(LaneKind::Coverage, 6)].into_iter().collect(),
         skip_cap: 1,
         break_glass_readiness_threshold: 2,
-        rc_subset_fixtures: vec!["F-WF6".into()],
+        rc_subset_fixtures: vec![rc_fixture.into()],
         follow_up_issue_authors: ["owner".into()].into_iter().collect(),
         follow_up_check_max_age_secs: 86_400,
         break_glass_event_gap_secs: 1_800,
@@ -937,6 +956,541 @@ fn s9_generate_select_daemon_e2e() {
             created.expected_source,
             "{} 的 Git ref 必須保留在 candidate 的 commit",
             reference.ref_name
+        );
+    }
+}
+
+/// 出貨的 `compare_tournament.json`（不改）：producers=gen（builder）、compare（reviewer）、RoundRobin。
+fn shipped_compare_tournament() -> Workflow {
+    let workflow: Workflow = serde_json::from_str(include_str!(
+        "../../../thala-domain/tests/fixtures/workflow/compare_tournament.json"
+    ))
+    .unwrap();
+    workflow.validate().unwrap();
+    let identity = serde_json::to_value(workflow.identity()).unwrap();
+    assert!(
+        crate::cli::built_in_workflow_identities()
+            .iter()
+            .any(|known| identity.as_str() == Some(known.as_str())),
+        "compare_tournament.json 必須是 CLI 鎖定 digest 的出貨版本"
+    );
+    workflow
+}
+
+/// coverage lane 的 CompareTournament 根 claim（同一 claim id，各測試各自一個 in-memory store）：spec 的 AC-1
+/// 是 unit gate、AC-2 是 ship 上的 integration gate；pairwise 的 Preferred evidence 不參與 criterion 判定
+/// （M2 §6.3 第 2 點），compare stage 不對應任何驗收標準。
+///
+/// 3 個 candidate 由 fixture 預置：Core 的 CompareTournament 段只在 current candidate 少於 2 個時派 gen
+/// （`next_step.rs` 的 `candidates.len() < 2`，本包不改），不會自己產出第 3 個。每個 candidate 是 target tip
+/// 上的真 commit，出自一個已收取的 gen job（同 harvest 收取後的 facts）。回傳 (facts, lane id,
+/// candidate → 產生順序)。
+fn seed_pairwise(
+    fixture: &RepoFixture,
+    connection: &Connection,
+) -> (ClaimFacts, String, BTreeMap<CandidateId, usize>) {
+    let mut claim = target_tip_claim(fixture);
+    let workflow = shipped_compare_tournament();
+    assert_eq!(
+        workflow.params,
+        KindParams::CompareTournament {
+            comparisons: ComparisonSchedule::RoundRobin
+        }
+    );
+    let gate = |id: &str, statement: &str, gate: &str| AcceptanceCriterion {
+        id: AcceptanceCriterionId::from(id),
+        statement: statement.into(),
+        verification: VerificationKind::MachineGate {
+            gate: GateId::from(gate),
+        },
+        gherkin: Vec::new(),
+    };
+    claim.spec.acceptance_criteria = vec![
+        gate("AC-1", "unit gate passes", "unit"),
+        gate("AC-2", "integration gate passes", "integration"),
+    ];
+    claim.claim.workflow = workflow.identity();
+    let plan = claim.plan.as_mut().unwrap();
+    plan.workflow = workflow.identity();
+    let stage = |id: &str| {
+        plan.stages
+            .iter()
+            .find(|stage| stage.id == StageId::from(id))
+            .unwrap()
+            .clone()
+    };
+    // stage 名稱對到 workflow 的 producer：gen（builder）與 compare（plan 第一個輸出 Review 的 reviewer
+    // stage，即 comparison stage；輸入只有 spec，pair 經 seed inputs 交給它）。
+    let mut generate = stage("build");
+    generate.id = StageId::from("gen");
+    let mut compare = stage("review");
+    compare.id = StageId::from("compare");
+    compare.inputs = vec![StageInput::Spec];
+    plan.stages = vec![
+        generate,
+        compare,
+        stage("unit-gate"),
+        stage("integration-gate"),
+    ];
+    plan.acceptance_mapping = [("AC-1", "unit-gate"), ("AC-2", "integration-gate")]
+        .into_iter()
+        .map(|(criterion, stage)| {
+            (
+                AcceptanceCriterionId::from(criterion),
+                AcceptanceProducer::Stage(StageId::from(stage)),
+            )
+        })
+        .collect();
+    let generate = plan.stages[0].clone();
+    let skill_list_digest = plan.skill_list_digest;
+    claim.workflow = workflow;
+    let mut generation = BTreeMap::new();
+    for index in 1..=3_u64 {
+        let job = Job {
+            r#ref: JobRef {
+                job: JobId::from(format!("gen-{index}")),
+                attempt: 1,
+            },
+            claim: claim.claim.id.clone(),
+            stage: generate.id.clone(),
+            persona: Persona::Builder,
+            agent_model: builder_model(),
+            shell: Shell::Bash,
+            stage_contract_digest: generate.contract_digest(),
+            input: InputManifest {
+                skill_list_digest,
+                required_skill_digests: BTreeSet::new(),
+                seed_inputs: BTreeMap::new(),
+                candidate_input: None,
+                ship_candidate_input: None,
+                memory_bundle: None,
+                expected_build: None,
+            },
+            reservation: ReservationId::from(format!("reservation-gen-{index}")),
+            generation: 1,
+            state: JobState::Terminal { collected: true },
+            last_runtime_envelope: None,
+            current: true,
+        };
+        let file = format!("pairwise-{index}.md");
+        let mut candidate = git_candidate(fixture, &claim, &job, &file);
+        candidate.accepted.as_mut().unwrap().seq = Seq(claim.observed_seq.0 + index);
+        claim
+            .candidate_touched_paths
+            .insert(candidate.id.clone(), BTreeSet::from([file]));
+        generation.insert(candidate.id.clone(), index as usize);
+        claim.candidates.push(candidate);
+        claim.jobs.push(job);
+    }
+    claim.budgets.push(
+        Budget::new(
+            BudgetId::from("GS-budget"),
+            BudgetScope::Claim,
+            BudgetOwner::Claim(claim.claim.id.clone()),
+            Units(100),
+        )
+        .unwrap(),
+    );
+    let (facts, lane) = install_claim(connection, &claim, "F-WF9", "F-WF9 pairwise sample");
+    (facts, lane, generation)
+}
+
+/// comparison job 的 seed（`left`／`right` → BuildId）所指的 candidate id。
+fn seeded_pair(facts: &ClaimFacts, job: &Job) -> (CandidateId, CandidateId) {
+    let side = |key: &str| {
+        let build =
+            job.input.seed_inputs.get(key).unwrap_or_else(|| {
+                panic!("comparison job 的 seed inputs 缺 {key}：{:?}", job.input)
+            });
+        let matches = facts
+            .candidates
+            .iter()
+            .filter(|candidate| BuildId::of_candidate(&candidate.identity).0 == *build)
+            .collect::<Vec<_>>();
+        assert_eq!(matches.len(), 1, "seed {key} 必須對到唯一 candidate");
+        matches[0].id.clone()
+    };
+    (side("left"), side("right"))
+}
+
+/// accepted、出自 compare stage 的 job、subject 為 CandidatePair、verdict 為 Preferred 的 reviewer evidence。
+fn comparison_evidence(facts: &ClaimFacts) -> Vec<Evidence> {
+    facts
+        .evidence
+        .iter()
+        .filter(|evidence| {
+            evidence.accepted
+                && matches!(evidence.producer, EvidenceProducer::Reviewer { .. })
+                && matches!(evidence.subject, EvidenceSubject::CandidatePair { .. })
+                && matches!(evidence.verdict, EvidenceVerdict::Preferred { .. })
+                && facts.jobs.iter().any(|job| {
+                    job.r#ref == evidence.origin && job.stage == StageId::from("compare")
+                })
+        })
+        .cloned()
+        .collect()
+}
+
+/// 測試自己的 oracle：只由 store 內的 pairwise evidence 推導 RoundRobin 勝出集合（M2 §6.4 第 3 點：
+/// 每個 pair 取 accepted Preferred 的 winner，勝場最多者）。每個排程 pair 恰有一筆 evidence。
+fn pairwise_winners(facts: &ClaimFacts) -> (usize, BTreeSet<CandidateId>) {
+    let mut ids = facts
+        .candidates
+        .iter()
+        .filter(|candidate| {
+            candidate.accepted.is_some() && candidate.spec_version == facts.spec.version
+        })
+        .map(|candidate| candidate.id.clone())
+        .collect::<Vec<_>>();
+    ids.sort();
+    let evidence = comparison_evidence(facts);
+    let mut pairs = 0;
+    let mut wins = BTreeMap::<CandidateId, usize>::new();
+    for (index, left) in ids.iter().enumerate() {
+        for right in &ids[index + 1..] {
+            pairs += 1;
+            let subject = EvidenceSubject::CandidatePair {
+                left: left.clone(),
+                right: right.clone(),
+            };
+            let verdicts = evidence
+                .iter()
+                .filter(|evidence| evidence.subject == subject)
+                .map(|evidence| &evidence.verdict)
+                .collect::<Vec<_>>();
+            let [EvidenceVerdict::Preferred { winner }] = verdicts.as_slice() else {
+                panic!("pair ({left}, {right}) 必須恰有一筆 Preferred evidence：{verdicts:?}");
+            };
+            *wins.entry(winner.clone()).or_default() += 1;
+        }
+    }
+    let max = wins.values().copied().max().unwrap_or_default();
+    (
+        pairs,
+        wins.into_iter()
+            .filter_map(|(candidate, count)| (count == max).then_some(candidate))
+            .collect(),
+    )
+}
+
+/// production Core 推導出的 SelectCandidate 問題的 considered（沒有則 None）。
+fn derived_selection(derivation: &Derivation) -> Option<BTreeSet<CandidateId>> {
+    let Derivation::Continue(step) = derivation else {
+        return None;
+    };
+    step.actions().iter().find_map(|action| match action {
+        NextAction::AskMainAgent(Question::SelectCandidate { considered }) => {
+            Some(considered.clone())
+        }
+        _ => None,
+    })
+}
+
+/// F-WF9（§11.2 第 9 點 (c)）：coverage lane 的 CompareTournament 根 claim，用出貨的
+/// `compare_tournament.json`：3 個 candidate → RoundRobin 每個 pair 派一次 comparison job → production
+/// harvest 依 GS1 `preferred` 組出 CandidatePair／Preferred evidence → Core 由 evidence 推導勝出集合問
+/// SelectCandidate → 被選中者走 ship 路徑到 done。round 只作 projection：store 沒有 round 專用列，勝出集合
+/// 由 evidence 重推得同值，同 facts 重推兩次結果相等。退化會紅：勝出集合與 evidence 推導不符、任一 tick
+/// 沒有進展或在 tick 上限內未結案、出現可變 round 紀錄。
+#[test]
+fn s9_pairwise_compare_daemon_e2e() {
+    let mut fixture = RepoFixture::init(false);
+    let connection = open_in_memory().unwrap();
+    let (claim, lane, generation) = seed_pairwise(&fixture, &connection);
+    let config = m4_fixture_config(&fixture, &claim);
+    std::fs::create_dir_all(&config.paths.skills_root).unwrap();
+    std::fs::create_dir_all(&config.paths.skill_cache_root).unwrap();
+    let mut tips = TargetTipWatch::default();
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT lane_id FROM claim_lanes WHERE claim_id = ?1",
+                [CLAIM],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap(),
+        lane
+    );
+
+    // fake reviewer 的偏好：第 2 個 candidate > 第 3 個 > 第 1 個（勝出者不是產生順序的首尾）。
+    let strength = |generation: usize| [0, 1, 3, 2][generation];
+    let mut log: Vec<(usize, Vec<String>)> = Vec::new();
+    let mut compared = Vec::<(CandidateId, CandidateId)>::new();
+    let mut asked: Option<BTreeSet<CandidateId>> = None;
+    let mut closed_at = None;
+    for round in 1..=TICK_LIMIT {
+        let before = progress(&connection);
+        tick(&connection, &config, &mut fixture, &mut tips);
+        let facts = load(&connection);
+        log.push((round, rendered(&connection)));
+        if facts.claim.closure.is_some() {
+            closed_at = Some(round);
+            break;
+        }
+        for job in ready_jobs(&facts) {
+            let facts = load(&connection);
+            match (job.persona, job.stage.as_ref()) {
+                (Persona::Builder, _) => {
+                    panic!("已有 3 個 current candidate，Core 不得再派 builder：{job:?}")
+                }
+                (Persona::Reviewer, "compare") => {
+                    // comparison job 只看 seed inputs 的 left／right，交出 GS1 的 `preferred`。
+                    assert_eq!(job.input.candidate_input, None);
+                    let (left, right) = seeded_pair(&facts, &job);
+                    assert!(
+                        left < right,
+                        "seed pair 依 candidate id 排序：{left} {right}"
+                    );
+                    assert!(
+                        !compared.contains(&(left.clone(), right.clone())),
+                        "pair ({left}, {right}) 已有 Preferred evidence，Core 不得重派"
+                    );
+                    let preferred = if strength(generation[&left]) > strength(generation[&right]) {
+                        left.clone()
+                    } else {
+                        right.clone()
+                    };
+                    let payload = serde_json::json!({"findings": [], "preferred": preferred});
+                    let evidence = harvest(&connection, &job, payload, None).unwrap_or_else(|| {
+                        panic!(
+                            "production `build_evidence` 組不出 comparison job {}@{} 的 evidence：{:?}",
+                            job.r#ref.job, job.r#ref.attempt, job.input
+                        )
+                    });
+                    assert_eq!(
+                        evidence.subject,
+                        EvidenceSubject::CandidatePair {
+                            left: left.clone(),
+                            right: right.clone()
+                        }
+                    );
+                    assert_eq!(
+                        evidence.verdict,
+                        EvidenceVerdict::Preferred { winner: preferred }
+                    );
+                    compared.push((left, right));
+                }
+                _ => {
+                    let payload = serde_json::json!({"status": "ok", "findings": []});
+                    let evidence = harvest(&connection, &job, payload, None);
+                    assert!(
+                        evidence.is_some(),
+                        "production `build_evidence` 組不出 {}（{}）的 evidence：{:?}",
+                        job.r#ref.job,
+                        job.stage,
+                        job.input
+                    );
+                }
+            }
+        }
+        for question in questions(&connection) {
+            match &question {
+                // 回答在下一個 tick 才由 Core 套用；套用前 derived view 仍列著同一問題，只答一次。
+                Question::SelectCandidate { considered } if asked.is_none() => {
+                    // 勝出集合只由 evidence 推導：與測試 oracle、與 projection 的進度一致，且同 facts
+                    // 重推兩次（含重新載入、evidence 順序反轉）結果相等。
+                    let facts = load(&connection);
+                    let (pairs, winners) = pairwise_winners(&facts);
+                    assert_eq!(
+                        considered, &winners,
+                        "SelectCandidate 的勝出集合必須等於由 pairwise evidence 推導者"
+                    );
+                    assert_eq!(
+                        workflow_progress(&facts.workflow, &facts),
+                        WorkflowProgress::Comparisons {
+                            done: pairs,
+                            required: pairs
+                        }
+                    );
+                    let first = super::derive_core_step(&facts, &mut fixture.cli, &[]);
+                    let second = super::derive_core_step(&load(&connection), &mut fixture.cli, &[]);
+                    assert_eq!(first, second, "同 facts 重推兩次結果必須相等");
+                    let mut reordered = facts.clone();
+                    reordered.evidence.reverse();
+                    assert_eq!(
+                        derived_selection(&super::derive_core_step(
+                            &reordered,
+                            &mut fixture.cli,
+                            &[]
+                        )),
+                        Some(winners.clone()),
+                        "勝出集合不得依 evidence 的排列順序改變"
+                    );
+                    assert_eq!(derived_selection(&first), Some(winners.clone()));
+                    let pick = winners.first().unwrap().clone();
+                    asked = Some(winners);
+                    answer(
+                        &connection,
+                        question,
+                        AnswerRecord::Select { candidate: pick },
+                    );
+                }
+                Question::FinalApproval(_) => answer(&connection, question, AnswerRecord::Approve),
+                _ => {}
+            }
+        }
+        assert_ne!(
+            before,
+            progress(&connection),
+            "第 {round} 個 tick 沒有任何進展（流程卡住）：{:?}",
+            log.last()
+        );
+    }
+    let closed_at =
+        closed_at.unwrap_or_else(|| panic!("在 {TICK_LIMIT} 個 tick 內未到達結案：{log:#?}"));
+
+    let facts = load(&connection);
+    // 3 個 candidate，每個 pair（RoundRobin：3 個）恰比較一次。
+    let candidates = facts
+        .candidates
+        .iter()
+        .filter(|candidate| candidate.accepted.is_some())
+        .map(|candidate| candidate.id.clone())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(candidates.len(), 3, "{closed_at}: {:?}", facts.candidates);
+    let (pairs, winners) = pairwise_winners(&facts);
+    assert_eq!(pairs, 3);
+    assert_eq!(compared.len(), pairs, "{compared:?}");
+    let comparisons = comparison_evidence(&facts);
+    assert_eq!(comparisons.len(), pairs, "{comparisons:?}");
+    // fake reviewer 的偏好下第 2 個 candidate 兩勝：勝出集合恰為它。
+    let strongest = generation
+        .iter()
+        .find(|(_, index)| **index == 2)
+        .map(|(candidate, _)| candidate.clone())
+        .expect("第 2 個 candidate");
+    assert_eq!(winners, BTreeSet::from([strongest.clone()]));
+    assert_eq!(
+        asked.as_ref(),
+        Some(&winners),
+        "SelectCandidate 必須問且只問勝出集合"
+    );
+    let dispatched = |stage: &str| {
+        facts
+            .jobs
+            .iter()
+            .filter(|job| job.stage == StageId::from(stage))
+            .count()
+    };
+    for (stage, expected) in [
+        ("gen", 3),
+        ("compare", pairs),
+        ("unit-gate", 1),
+        ("integration-gate", 1),
+    ] {
+        assert_eq!(
+            dispatched(stage),
+            expected,
+            "{stage} 的 job 派出次數：{:?}",
+            facts
+                .jobs
+                .iter()
+                .map(|job| (job.stage.clone(), job.r#ref.attempt, job.state.clone()))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    // 主 agent 的 CandidateSelected decision：considered＝勝出集合，引用的 evidence 只來自 pairwise evidence。
+    let (selected, considered, selection_evidence) = facts
+        .decisions
+        .iter()
+        .find_map(|decision| match &decision.kind {
+            DecisionKind::CandidateSelected {
+                selected,
+                considered,
+                selection_evidence,
+                spec_version,
+            } if *spec_version == facts.spec.version => Some((
+                selected.clone(),
+                considered.clone(),
+                selection_evidence.clone(),
+            )),
+            _ => None,
+        })
+        .expect("CandidateSelected decision");
+    assert_eq!(selected, strongest);
+    assert_eq!(considered, winners);
+    let comparison_ids = comparisons
+        .iter()
+        .map(|evidence| evidence.id.clone())
+        .collect::<BTreeSet<_>>();
+    assert!(selection_evidence.is_subset(&comparison_ids));
+
+    // round 只作 projection：沒有 tournament／round 專用的表，也沒有 round 範圍的 budget；結案後由 evidence
+    // 重推的勝出集合仍等於 decision 的 considered。
+    let tables: Vec<String> = connection
+        .prepare("SELECT name FROM sqlite_master WHERE type IN ('table', 'view')")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    for name in &tables {
+        let name = name.to_ascii_lowercase();
+        assert!(
+            !["round", "tournament", "standing", "bracket", "comparison"]
+                .iter()
+                .any(|word| name.contains(word)),
+            "store 不得有 round 專用的表：{name}"
+        );
+    }
+    let round_budgets: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM budgets WHERE scope = 'round'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(round_budgets, 0);
+    assert_eq!(
+        workflow_progress(&facts.workflow, &facts),
+        WorkflowProgress::Comparisons {
+            done: pairs,
+            required: pairs
+        }
+    );
+
+    // 被選中者走 ship 路徑：done 綁的 ship 以 selected 為 source，FormShipCandidate／Merge 成功，target 只含
+    // 被選中 candidate 的變更。
+    let Some(Closure::Done(done)) = &facts.claim.closure else {
+        panic!("claim 必須以 done 結案：{:?}", facts.claim.closure);
+    };
+    let ship = facts
+        .ship_candidates
+        .iter()
+        .find(|ship| ship.id == done.ship_candidate)
+        .unwrap();
+    assert_eq!(ship.source, selected);
+    for kind in [GitOperationKind::FormShipCandidate, GitOperationKind::Merge] {
+        assert!(
+            facts
+                .git_operations
+                .iter()
+                .any(|operation| operation.kind == kind
+                    && matches!(operation.result, Some(GitOperationResult::Succeeded { .. }))),
+            "{kind:?} 必須成功"
+        );
+    }
+    let tip = fixture.cli.resolve_ref("refs/heads/main").unwrap().unwrap();
+    assert_eq!(tip, done.merge_commit);
+    let tracked = String::from_utf8(
+        fixture
+            .cli
+            .run_with_timeout(
+                ["ls-tree", "-r", "--name-only", tip.as_ref()],
+                Duration::from_secs(10),
+            )
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    for (candidate, index) in &generation {
+        assert_eq!(
+            tracked
+                .lines()
+                .any(|line| line == format!("pairwise-{index}.md")),
+            *candidate == selected,
+            "pairwise-{index}.md：只有被選中 candidate 的變更進 target"
         );
     }
 }

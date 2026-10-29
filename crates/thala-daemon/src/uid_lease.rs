@@ -1,8 +1,6 @@
 //! UID 租約（規格 §8.1）。容器模式才啟用；Local 部署維持 M3。
 
-use std::collections::BTreeMap;
-#[cfg(any(test, feature = "test-support"))]
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -121,6 +119,12 @@ pub fn tick(connection: &Connection, config: &DaemonConfig) -> io::Result<()> {
     for lease in leases {
         recover_one(connection, config, &lease)?;
     }
+    clean_unlaunched_incidents(
+        connection,
+        config,
+        &mut RootUnlaunchedCleanup { connection, config },
+        unix_now(),
+    )?;
     crate::cred_grant::retry_revoke(connection, config)?;
     Ok(())
 }
@@ -201,6 +205,373 @@ fn recover_one(
     thala_store::write::release_uid_lease(connection, job, "cleanup complete")
         .map_err(|error| io::Error::other(error.to_string()))?;
     Ok(())
+}
+
+/// ISO-4：一個從未 launch（runtime 欄位全 NULL）、帶尚未清理隔離事故的 attempt，是未啟動事故清理的單位。
+struct UnlaunchedIncidentAttempt {
+    job: JobRef,
+    claim: ClaimId,
+    /// 尚無 cleanup 證據的事故（依偵測序）；全部步驟成功後逐筆寫入清理證據。
+    pending: Vec<String>,
+    /// 最早一筆事故的偵測時間；doctor 的持有時長由此起算。
+    detected_unix: u64,
+    local_gate: bool,
+    /// 該 attempt 未釋放的 UID 租約；沒有就沒有可歸屬於它的 UID，不終止任何程序。
+    lease: Option<thala_domain::job::UidLeaseRecord>,
+}
+
+/// ISO-4 未啟動事故清理的步驟，依 [`UnlaunchedCleanupStep::ORDER`] 執行，任一步失敗即停。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnlaunchedCleanupStep {
+    ConfirmNeverSpawned,
+    StopUidProcesses,
+    RevokeCredentials,
+    RestoreWorktreeIdentity,
+    RemoveWritablePaths,
+}
+
+impl UnlaunchedCleanupStep {
+    const ORDER: [Self; 5] = [
+        Self::ConfirmNeverSpawned,
+        Self::StopUidProcesses,
+        Self::RevokeCredentials,
+        Self::RestoreWorktreeIdentity,
+        Self::RemoveWritablePaths,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::ConfirmNeverSpawned => "確認沒有 spawn",
+            Self::StopUidProcesses => "終止租約 UID 的程序",
+            Self::RevokeCredentials => "撤銷憑證",
+            Self::RestoreWorktreeIdentity => "復原 worktree 身分",
+            Self::RemoveWritablePaths => "清理 HOME／TMP／attempt objects／candidate",
+        }
+    }
+}
+
+/// 未啟動事故清理各步驟的執行者：root daemon 用 [`RootUnlaunchedCleanup`]，單元測試注入假步驟。
+trait UnlaunchedCleanup {
+    fn run(
+        &mut self,
+        step: UnlaunchedCleanupStep,
+        attempt: &UnlaunchedIncidentAttempt,
+    ) -> io::Result<()>;
+}
+
+/// doctor `UidLeaseHeld` 中本流程持有原因的前綴；同 job 只留最新一項（時長每輪不同，不累加）。
+const UNLAUNCHED_HOLD_PREFIX: &str = "未啟動隔離事故清理未完成，UID 租約保持：";
+
+/// ISO-4（容器模式，root daemon 週期執行）：從未 launch 的事故 attempt，在它的事故全部有 owner 裁決後，依序
+/// 確認沒有 spawn、終止租約 UID 的程序並確認消失、撤銷憑證、復原 worktree 身分、清理 HOME／TMP／attempt
+/// objects／candidate；全部成功才逐筆寫清理證據（最後一筆時 store 釋放 UID）。任一步失敗即停在該步，UID 保持
+/// 持有，記 stderr 與 doctor（原因與持有時長），下一輪重試。未裁決時不動現場，供 owner 檢查。
+/// 已 launch 的 attempt 走 [`recover_one`]；本流程不寫 process_tree_exits。
+fn clean_unlaunched_incidents(
+    connection: &Connection,
+    config: &DaemonConfig,
+    cleanup: &mut dyn UnlaunchedCleanup,
+    now_unix: u64,
+) -> io::Result<()> {
+    for attempt in unlaunched_incident_attempts(connection)? {
+        let result = UnlaunchedCleanupStep::ORDER
+            .into_iter()
+            .try_for_each(|step| {
+                cleanup
+                    .run(step, &attempt)
+                    .map_err(|error| (step.label(), error))
+            })
+            .and_then(|()| {
+                record_unlaunched_cleanup(connection, &attempt, now_unix)
+                    .map_err(|error| ("寫入清理證據", error))
+            });
+        match result {
+            Ok(()) => replace_unlaunched_hold(config, &attempt.job, None),
+            Err((step, error)) => {
+                let held = now_unix.saturating_sub(attempt.detected_unix);
+                let detail = format!(
+                    "{UNLAUNCHED_HOLD_PREFIX}事故 {}；{step}失敗：{error}；自事故偵測起已持有 {held} 秒",
+                    attempt.pending.join("、")
+                );
+                eprintln!(
+                    "[thala] UID lease held for {}@{}: {detail}",
+                    attempt.job.job, attempt.job.attempt
+                );
+                replace_unlaunched_hold(
+                    config,
+                    &attempt.job,
+                    Some(DoctorEntry {
+                        kind: DoctorKind::UidLeaseHeld,
+                        claim: Some(attempt.claim.clone()),
+                        job: Some(attempt.job.clone()),
+                        detail,
+                    }),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 尚有事故未清理、事故全部已裁決、且從未 launch 的 attempt（依最早事故的偵測序）。
+fn unlaunched_incident_attempts(
+    connection: &Connection,
+) -> io::Result<Vec<UnlaunchedIncidentAttempt>> {
+    let store = |error: thala_store::connection::StoreError| io::Error::other(error.to_string());
+    let unresolved = thala_store::facts::load_unresolved_isolation_incidents(connection)
+        .map_err(store)?
+        .into_iter()
+        .map(|incident| incident.1)
+        .collect::<BTreeSet<_>>();
+    let leases = thala_store::facts::load_uid_leases(connection, false).map_err(store)?;
+    let mut attempts: Vec<UnlaunchedIncidentAttempt> = Vec::new();
+    for (incident, job, claim, _, _, _, detected_unix, _) in
+        thala_store::facts::load_isolation_incidents_pending_cleanup(connection).map_err(store)?
+    {
+        if let Some(attempt) = attempts.iter_mut().find(|attempt| attempt.job == job) {
+            attempt.pending.push(incident);
+            attempt.detected_unix = attempt.detected_unix.min(detected_unix);
+            continue;
+        }
+        // 未裁決（含同 attempt 其他 phase 的事故）：保持現場；owner 長時間未裁決時持有屬預期。
+        if unresolved.contains(&job) {
+            continue;
+        }
+        let Some(local_gate) = never_launched(connection, &job)? else {
+            continue;
+        };
+        let lease = leases.iter().find(|lease| lease.job == job).cloned();
+        attempts.push(UnlaunchedIncidentAttempt {
+            job,
+            claim,
+            pending: vec![incident],
+            detected_unix,
+            local_gate,
+            lease,
+        });
+    }
+    Ok(attempts)
+}
+
+/// 從未 launch（runtime 欄位全 NULL）時回 `Some(是否為 local gate)`；已有 runtime 紀錄或沒有 job 列回 `None`。
+fn never_launched(connection: &Connection, job: &JobRef) -> io::Result<Option<bool>> {
+    let model: Option<(String, String)> = connection
+        .query_row(
+            "SELECT agent_harness, agent_model FROM jobs
+             WHERE job_id = ?1 AND attempt = ?2 AND runtime_instance_id IS NULL AND pid IS NULL
+               AND process_start_time IS NULL AND process_group_id IS NULL AND nonce IS NULL
+               AND launched_unix IS NULL",
+            params![job.job.as_ref(), job.attempt],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    Ok(model.map(|(harness, model)| {
+        thala_domain::authorization::AgentModel { harness, model }
+            == thala_domain::authorization::AgentModel::local_gate()
+    }))
+}
+
+fn record_unlaunched_cleanup(
+    connection: &Connection,
+    attempt: &UnlaunchedIncidentAttempt,
+    now_unix: u64,
+) -> io::Result<()> {
+    let uid = attempt.lease.as_ref().map_or_else(
+        || "無現役租約".to_owned(),
+        |lease| format!("UID {}", lease.uid),
+    );
+    let detail = format!(
+        "root daemon 未啟動事故清理完成（{uid}）：已確認沒有 spawn、程序已清空、憑證已撤銷、\
+         worktree 身分已復原、HOME／TMP／attempt objects／candidate 已清理"
+    );
+    for incident in &attempt.pending {
+        thala_store::write::record_isolation_cleanup(connection, incident, &detail, now_unix)
+            .map_err(|error| io::Error::other(error.to_string()))?;
+    }
+    Ok(())
+}
+
+/// 以新的持有原因取代同 job 的舊項；`None` 只移除（清理完成）。
+fn replace_unlaunched_hold(config: &DaemonConfig, job: &JobRef, entry: Option<DoctorEntry>) {
+    let state_dir = Path::new(&config.paths.state_dir);
+    let mut entries = fs::read(state_dir.join("daemon-doctor.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Vec<DoctorEntry>>(&bytes).ok())
+        .unwrap_or_default();
+    let before = entries.len();
+    entries.retain(|existing| {
+        !(existing.kind == DoctorKind::UidLeaseHeld
+            && existing.job.as_ref() == Some(job)
+            && existing.detail.starts_with(UNLAUNCHED_HOLD_PREFIX))
+    });
+    if entry.is_none() && entries.len() == before {
+        return;
+    }
+    entries.extend(entry);
+    let _ = fs::create_dir_all(state_dir);
+    let _ = crate::envelope_io::write_doctor_entries(state_dir, &entries);
+}
+
+/// root daemon 的未啟動事故清理步驟（容器模式）。
+struct RootUnlaunchedCleanup<'a> {
+    connection: &'a Connection,
+    config: &'a DaemonConfig,
+}
+
+impl UnlaunchedCleanup for RootUnlaunchedCleanup<'_> {
+    fn run(
+        &mut self,
+        step: UnlaunchedCleanupStep,
+        attempt: &UnlaunchedIncidentAttempt,
+    ) -> io::Result<()> {
+        let (connection, config) = (self.connection, self.config);
+        match step {
+            UnlaunchedCleanupStep::ConfirmNeverSpawned => {
+                confirm_never_spawned(connection, config, attempt)
+            }
+            UnlaunchedCleanupStep::StopUidProcesses => stop_unlaunched_uid(config, attempt),
+            UnlaunchedCleanupStep::RevokeCredentials => {
+                crate::cred_grant::revoke(connection, config, &attempt.job)?;
+                if crate::cred_grant::revoked(connection, &attempt.job)? {
+                    Ok(())
+                } else {
+                    Err(io::Error::other("憑證撤銷尚未完成"))
+                }
+            }
+            UnlaunchedCleanupStep::RestoreWorktreeIdentity => match config
+                .core_uid
+                .or_else(|| attempt.lease.as_ref().map(|lease| (lease.uid, lease.gid)))
+            {
+                Some((uid, gid)) => {
+                    set_worktree_identity(connection, config, &attempt.job, uid, gid)
+                }
+                None => Ok(()),
+            },
+            UnlaunchedCleanupStep::RemoveWritablePaths => remove_unlaunched_paths(config, attempt),
+        }
+    }
+}
+
+/// 確認沒有 spawn：仍為 Ready、runtime 欄位全 NULL、沒有 launch 中登記與程序樹退出列，且 launch 準備已整份
+/// 封存（runtime 目錄、HOME、skill mount，local gate 另含 candidate-test 目錄都不在原位；封存由 launch 或
+/// rediscover 完成，封存未完成前不刪任何東西，以免事故證據被當成可寫目錄清掉）。
+fn confirm_never_spawned(
+    connection: &Connection,
+    config: &DaemonConfig,
+    attempt: &UnlaunchedIncidentAttempt,
+) -> io::Result<()> {
+    let row: Option<(String, Option<i64>, bool)> = connection
+        .query_row(
+            "SELECT j.state, j.launch_pending_seq,
+                    EXISTS(SELECT 1 FROM process_tree_exits e
+                           WHERE e.job_id = j.job_id AND e.attempt = j.attempt)
+             FROM jobs j
+             WHERE j.job_id = ?1 AND j.attempt = ?2 AND j.runtime_instance_id IS NULL
+               AND j.pid IS NULL AND j.process_start_time IS NULL AND j.process_group_id IS NULL
+               AND j.nonce IS NULL AND j.launched_unix IS NULL",
+            params![attempt.job.job.as_ref(), attempt.job.attempt],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    let Some((state, pending, exited)) = row else {
+        return Err(io::Error::other(
+            "job 已有 runtime 紀錄，不是未啟動 attempt",
+        ));
+    };
+    if state != "ready" {
+        return Err(io::Error::other(format!("job 狀態為 {state}，不是 Ready")));
+    }
+    if pending.is_some() {
+        return Err(io::Error::other(
+            "launch 中登記尚未清除，無法確認沒有 spawn",
+        ));
+    }
+    if exited {
+        return Err(io::Error::other("已有程序樹退出列"));
+    }
+    let key = attempt_key(&attempt.job);
+    let mut live = vec![
+        Path::new(&config.paths.runtime_root).join(format!("job-{key}")),
+        Path::new(&config.paths.job_home_root).join(&key),
+        Path::new(&config.paths.skill_mount_root).join(&key),
+    ];
+    if attempt.local_gate {
+        live.push(Path::new(&config.paths.candidate_test_root).join(&key));
+    }
+    for path in live {
+        match fs::symlink_metadata(&path) {
+            Ok(_) => {
+                return Err(io::Error::other(format!(
+                    "launch 準備尚未封存：{}",
+                    path.display()
+                )))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+/// 終止租約 UID 下的程序（BeforeAgent 探針子程序等）並確認消失；受保護身分一律拒絕。
+fn stop_unlaunched_uid(
+    config: &DaemonConfig,
+    attempt: &UnlaunchedIncidentAttempt,
+) -> io::Result<()> {
+    let Some(lease) = &attempt.lease else {
+        return Ok(());
+    };
+    if !lease_identity_safe(config, lease.uid, lease.gid) {
+        return Err(io::Error::other("租約 UID 與受保護身分重疊，拒絕清理"));
+    }
+    if !live_pids(lease.uid)?.is_empty() {
+        kill_uid(lease.uid);
+    }
+    let pids = live_pids(lease.uid)?;
+    if pids.is_empty() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "UID {} 仍有程序：{pids:?}",
+            lease.uid
+        )))
+    }
+}
+
+/// 清理 attempt 的可寫目錄（HOME、TMP、attempt objects、candidate-test），並確認租約 UID 已無殘留。
+fn remove_unlaunched_paths(
+    config: &DaemonConfig,
+    attempt: &UnlaunchedIncidentAttempt,
+) -> io::Result<()> {
+    let key = attempt_key(&attempt.job);
+    let paths = [
+        &config.paths.job_home_root,
+        &config.paths.job_tmp_root,
+        &config.paths.attempt_objects_root,
+        &config.paths.candidate_test_root,
+    ]
+    .map(|root| Path::new(root).join(&key));
+    for path in &paths {
+        remove_child(path)?;
+    }
+    let pending = match &attempt.lease {
+        Some(lease) => cleanup_pending(config, lease, &key),
+        None => paths.iter().any(|path| fs::symlink_metadata(path).is_ok()),
+    };
+    if pending {
+        Err(io::Error::other("可寫路徑或殘留尚未清完"))
+    } else {
+        Ok(())
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 /// M5 WP8 第四次審查 #1a：程序樹結束點（root daemon，清除標記之前）以租約 UID 跑 `AgentExited` 探針。
@@ -1802,6 +2173,458 @@ mod tests {
                 IsolationVerdict::Missing { job: job.clone() },
                 "缺 AgentExited 列由 harvest 判 Missing（fail-closed）"
             );
+        }
+    }
+
+    /// ISO-4：root daemon 對未啟動事故 attempt 的清理（非 root；真正的 UID 程序終止見 #[ignore] 的 root 測試）。
+    mod unlaunched_incident {
+        use super::*;
+
+        const NOW: u64 = 1_020;
+
+        /// 從未 launch 的 current Ready attempt 與其 UID 租約；daemon 偵測事故、封存後已清 launch 中登記。
+        fn seed_unlaunched(connection: &Connection) -> JobRef {
+            connection
+                .execute_batch(
+                    "INSERT INTO specs(spec_id, version, content_json, content_digest, created_seq)
+                       VALUES ('spec-1', 1, '{}', 'd-spec', 1);
+                     INSERT INTO workflows(workflow_identity, kind, version, definition_json)
+                       VALUES ('wf-1', 'classify_children', 1, '{}');
+                     INSERT INTO claims(claim_id, root_claim_id, parent_claim_id, issue_ref, repo,
+                                        target_branch, spec_id, spec_version, workflow_identity,
+                                        authorization_version, created_seq)
+                       VALUES ('claim-1', 'claim-1', NULL, NULL, 'org/repo', 'main', 'spec-1', 1,
+                               'wf-1', 1, 2);
+                     INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness,
+                                      agent_model, shell, stage_contract_digest, input_manifest_digest,
+                                      input_manifest_json, skill_list_digest, reservation_id,
+                                      generation, state, is_current, terminal_collected, created_seq)
+                       VALUES ('job-1', 1, 'claim-1', 'stage-1', 'builder', 'codex', 'model-x', 'bash',
+                               'd-stage', 'd-manifest', '{}', 'd-skills', 'res-1', 0, 'ready', 1, 0, 3);
+                     INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq)
+                       VALUES ('job-1:1', 'builder', 39999, 39999, 'job-1', 1, 4);",
+                )
+                .unwrap();
+            JobRef {
+                job: JobId::from("job-1"),
+                attempt: 1,
+            }
+        }
+
+        fn incident(connection: &Connection, job: &JobRef, phase: &str) -> String {
+            thala_store::write::record_isolation_incident(
+                connection,
+                job,
+                &ClaimId::from("claim-1"),
+                phase,
+                "leak",
+                "peer readable",
+                20,
+            )
+            .unwrap()
+        }
+
+        fn resolve(connection: &Connection, incident: &str) {
+            thala_store::write::resolve_isolation_incident(
+                connection,
+                incident,
+                "retry",
+                "owner retry",
+                30,
+                60,
+            )
+            .unwrap();
+        }
+
+        fn lease_held(connection: &Connection) -> bool {
+            !thala_store::facts::load_uid_leases(connection, false)
+                .unwrap()
+                .is_empty()
+        }
+
+        fn cleaned(connection: &Connection) -> Vec<String> {
+            let mut statement = connection
+                .prepare("SELECT detail FROM isolation_incident_cleanups ORDER BY cleaned_seq")
+                .unwrap();
+            statement
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        }
+
+        fn tree_exit_rows(connection: &Connection) -> i64 {
+            connection
+                .query_row("SELECT count(*) FROM process_tree_exits", [], |row| {
+                    row.get(0)
+                })
+                .unwrap()
+        }
+
+        fn holds(config: &DaemonConfig) -> Vec<DoctorEntry> {
+            fs::read(Path::new(&config.paths.state_dir).join("daemon-doctor.json"))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Vec<DoctorEntry>>(&bytes).ok())
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|entry| entry.detail.starts_with(UNLAUNCHED_HOLD_PREFIX))
+                .collect()
+        }
+
+        /// 注入的清理步驟：記錄呼叫順序，於 `fail_at` 那一步回錯。
+        #[derive(Default)]
+        struct ScriptedCleanup {
+            calls: Vec<UnlaunchedCleanupStep>,
+            fail_at: Option<UnlaunchedCleanupStep>,
+        }
+
+        impl UnlaunchedCleanup for ScriptedCleanup {
+            fn run(
+                &mut self,
+                step: UnlaunchedCleanupStep,
+                _attempt: &UnlaunchedIncidentAttempt,
+            ) -> io::Result<()> {
+                self.calls.push(step);
+                if self.fail_at == Some(step) {
+                    Err(io::Error::other("injected failure"))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        fn clean(
+            connection: &Connection,
+            config: &DaemonConfig,
+            cleanup: &mut ScriptedCleanup,
+            now: u64,
+        ) {
+            clean_unlaunched_incidents(connection, config, cleanup, now).unwrap();
+        }
+
+        #[test]
+        fn m5_iso4_unlaunched_cleanup_waits_until_every_incident_of_the_attempt_is_resolved() {
+            let directory = tempfile::tempdir().unwrap();
+            let config = config_at(directory.path());
+            let connection = thala_store::connection::open_in_memory().unwrap();
+            let job = seed_unlaunched(&connection);
+            let first = incident(&connection, &job, "launch_prepare");
+            let second = incident(&connection, &job, "before_agent");
+            let mut cleanup = ScriptedCleanup::default();
+
+            clean(&connection, &config, &mut cleanup, NOW);
+            resolve(&connection, &first);
+            clean(&connection, &config, &mut cleanup, NOW);
+            assert!(
+                cleanup.calls.is_empty(),
+                "未裁決的事故保持現場：{:?}",
+                cleanup.calls
+            );
+            assert!(cleaned(&connection).is_empty());
+            assert!(lease_held(&connection), "未裁決時 UID 保持持有");
+            assert!(holds(&config).is_empty(), "等待 owner 裁決不是清理失敗");
+
+            resolve(&connection, &second);
+            clean(&connection, &config, &mut cleanup, NOW);
+            assert_eq!(cleanup.calls, UnlaunchedCleanupStep::ORDER.to_vec());
+            assert_eq!(
+                cleaned(&connection).len(),
+                2,
+                "同 attempt 的事故都寫清理證據"
+            );
+            assert!(!lease_held(&connection), "最後一筆清理證據寫入時釋放 UID");
+        }
+
+        #[test]
+        fn m5_iso4_unlaunched_cleanup_runs_steps_in_order_then_records_and_releases_uid() {
+            let directory = tempfile::tempdir().unwrap();
+            let config = config_at(directory.path());
+            let connection = thala_store::connection::open_in_memory().unwrap();
+            let job = seed_unlaunched(&connection);
+            let id = incident(&connection, &job, "before_agent");
+            resolve(&connection, &id);
+            assert!(lease_held(&connection), "裁決不代表已清理");
+            let mut cleanup = ScriptedCleanup::default();
+
+            clean(&connection, &config, &mut cleanup, NOW);
+
+            assert_eq!(cleanup.calls, UnlaunchedCleanupStep::ORDER.to_vec());
+            let details = cleaned(&connection);
+            assert_eq!(details.len(), 1);
+            assert!(details[0].contains("UID 39999"), "{details:?}");
+            assert!(!lease_held(&connection));
+            let (reason, cleared): (String, Option<i64>) = connection
+                .query_row(
+                    "SELECT release_reason, processes_cleared_seq FROM uid_leases",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(reason, "superseded_before_launch");
+            assert!(cleared.is_none(), "未啟動 attempt 不偽造程序清除標記");
+            assert_eq!(
+                tree_exit_rows(&connection),
+                0,
+                "不得偽造 process_tree_exits"
+            );
+
+            clean(&connection, &config, &mut cleanup, NOW + 1);
+            assert_eq!(cleanup.calls.len(), 5, "已清理的事故不再重跑");
+        }
+
+        #[test]
+        fn m5_iso4_unlaunched_cleanup_failure_holds_uid_records_doctor_and_retries() {
+            for (index, failing) in UnlaunchedCleanupStep::ORDER.into_iter().enumerate() {
+                let directory = tempfile::tempdir().unwrap();
+                let config = config_at(directory.path());
+                let connection = thala_store::connection::open_in_memory().unwrap();
+                let job = seed_unlaunched(&connection);
+                let id = incident(&connection, &job, "before_agent");
+                resolve(&connection, &id);
+                let mut cleanup = ScriptedCleanup {
+                    calls: Vec::new(),
+                    fail_at: Some(failing),
+                };
+
+                clean(&connection, &config, &mut cleanup, NOW);
+                assert_eq!(
+                    cleanup.calls,
+                    UnlaunchedCleanupStep::ORDER[..=index].to_vec(),
+                    "{failing:?} 失敗後不得執行後續步驟"
+                );
+                assert!(cleaned(&connection).is_empty(), "{failing:?}");
+                assert!(lease_held(&connection), "{failing:?}：失敗時 UID 保持持有");
+                let entries = holds(&config);
+                assert_eq!(entries.len(), 1, "{failing:?}: {entries:?}");
+                assert_eq!(entries[0].kind, DoctorKind::UidLeaseHeld);
+                assert_eq!(entries[0].job.as_ref(), Some(&job));
+                assert_eq!(entries[0].claim, Some(ClaimId::from("claim-1")));
+                assert!(entries[0].detail.contains(failing.label()), "{entries:?}");
+                assert!(
+                    entries[0].detail.contains("injected failure"),
+                    "{entries:?}"
+                );
+                assert!(entries[0].detail.contains(&id), "{entries:?}");
+                assert!(entries[0].detail.contains("已持有 1000 秒"), "{entries:?}");
+
+                // 下一輪仍失敗：持有原因以最新時長取代，不累加。
+                clean(&connection, &config, &mut cleanup, NOW + 10);
+                let entries = holds(&config);
+                assert_eq!(entries.len(), 1, "{failing:?}: {entries:?}");
+                assert!(entries[0].detail.contains("已持有 1010 秒"), "{entries:?}");
+
+                cleanup.fail_at = None;
+                clean(&connection, &config, &mut cleanup, NOW + 20);
+                assert_eq!(cleaned(&connection).len(), 1, "{failing:?}：重試成功");
+                assert!(!lease_held(&connection), "{failing:?}");
+                assert!(holds(&config).is_empty(), "清理完成後移除持有原因");
+                assert_eq!(tree_exit_rows(&connection), 0);
+            }
+        }
+
+        #[test]
+        fn m5_iso4_unlaunched_cleanup_leaves_launched_attempts_to_the_tree_exit_path() {
+            let directory = tempfile::tempdir().unwrap();
+            let config = config_at(directory.path());
+            let connection = thala_store::connection::open_in_memory().unwrap();
+            let job = seed_unlaunched(&connection);
+            connection
+                .execute_batch(
+                    "UPDATE jobs SET state = 'launched', runtime_instance_id = 'runtime', pid = 7,
+                       process_start_time = 8, process_group_id = 7, nonce = 'nonce',
+                       launched_unix = 9 WHERE job_id = 'job-1' AND attempt = 1;",
+                )
+                .unwrap();
+            let id = incident(&connection, &job, "before_agent");
+            resolve(&connection, &id);
+            let mut cleanup = ScriptedCleanup::default();
+
+            clean(&connection, &config, &mut cleanup, NOW);
+
+            assert!(
+                cleanup.calls.is_empty(),
+                "已 launch 的 attempt 不走未啟動清理"
+            );
+            assert!(cleaned(&connection).is_empty());
+            assert!(lease_held(&connection));
+        }
+
+        /// 實際步驟（以假 pid 取代 /proc 掃描）：封存保留、可寫目錄清除、UID 釋放。
+        #[test]
+        fn m5_iso4_root_tick_cleans_resolved_unlaunched_incident_and_keeps_the_archive() {
+            let directory = tempfile::tempdir().unwrap();
+            let config = config_at(directory.path());
+            let connection = thala_store::connection::open_in_memory().unwrap();
+            let job = seed_unlaunched(&connection);
+            let id = incident(&connection, &job, "before_agent");
+            let tmp = Path::new(&config.paths.job_tmp_root).join("job-1@1");
+            let objects = Path::new(&config.paths.attempt_objects_root).join("job-1@1");
+            let candidate = Path::new(&config.paths.candidate_test_root).join("job-1@1");
+            let archive = Path::new(&config.paths.isolation_root)
+                .join(format!("launch-abandoned-job-1@1-0-1-{}", "a".repeat(32)));
+            for path in [&tmp, &objects, &candidate, &archive] {
+                fs::create_dir_all(path).unwrap();
+                fs::write(path.join("marker"), b"scene").unwrap();
+            }
+            test_set_live_pids(Some(vec![]));
+
+            tick(&connection, &config).unwrap();
+            assert!(tmp.is_dir() && objects.is_dir(), "未裁決時不動現場");
+            assert!(cleaned(&connection).is_empty());
+
+            resolve(&connection, &id);
+            tick(&connection, &config).unwrap();
+
+            assert_eq!(cleaned(&connection).len(), 1, "{:?}", holds(&config));
+            assert!(!lease_held(&connection));
+            for path in [&tmp, &objects, &candidate] {
+                assert!(!path.exists(), "可寫目錄必須清除：{}", path.display());
+            }
+            assert!(
+                archive.join("marker").is_file(),
+                "封存是事故證據，不由清理刪除"
+            );
+            assert_eq!(tree_exit_rows(&connection), 0);
+            test_set_live_pids(None);
+        }
+
+        /// 實際步驟的反例：無法確認沒有 spawn、封存未完成、UID 程序殺不掉、受保護身分 → 一律保持持有、不刪現場。
+        #[test]
+        fn m5_iso4_root_tick_holds_uid_when_any_real_step_cannot_complete() {
+            type Case = (
+                &'static str,
+                fn(&Connection, &mut DaemonConfig),
+                &'static str,
+            );
+            let cases: [Case; 5] = [
+                (
+                    "launch 中登記",
+                    |connection, _| {
+                        connection
+                            .execute("UPDATE jobs SET launch_pending_seq = 9", [])
+                            .unwrap();
+                    },
+                    "launch 中登記尚未清除",
+                ),
+                (
+                    "runtime 目錄",
+                    |_, config| {
+                        let runtime = Path::new(&config.paths.runtime_root).join("job-job-1@1");
+                        fs::create_dir_all(&runtime).unwrap();
+                        fs::write(runtime.join("launch.json"), b"{}").unwrap();
+                    },
+                    "launch 準備尚未封存",
+                ),
+                (
+                    "HOME",
+                    |_, config| {
+                        fs::create_dir_all(Path::new(&config.paths.job_home_root).join("job-1@1"))
+                            .unwrap();
+                    },
+                    "launch 準備尚未封存",
+                ),
+                (
+                    "殺不掉的程序",
+                    |_, _| {
+                        test_set_unkillable_pids([7]);
+                        test_set_live_pids(Some(vec![7]));
+                    },
+                    "UID 39999 仍有程序",
+                ),
+                (
+                    "受保護身分",
+                    |_, config| {
+                        config.core_uid = Some((39999, 39999));
+                        test_set_live_pids(Some(vec![8]));
+                    },
+                    "受保護身分",
+                ),
+            ];
+            for (label, arrange, expected) in cases {
+                let directory = tempfile::tempdir().unwrap();
+                let mut config = config_at(directory.path());
+                let connection = thala_store::connection::open_in_memory().unwrap();
+                let job = seed_unlaunched(&connection);
+                let id = incident(&connection, &job, "before_agent");
+                let tmp = Path::new(&config.paths.job_tmp_root).join("job-1@1");
+                fs::create_dir_all(&tmp).unwrap();
+                test_set_live_pids(Some(vec![]));
+                arrange(&connection, &mut config);
+                resolve(&connection, &id);
+
+                tick(&connection, &config).unwrap();
+
+                assert!(cleaned(&connection).is_empty(), "{label}");
+                assert!(lease_held(&connection), "{label}：UID 保持持有");
+                assert!(tmp.is_dir(), "{label}：失敗步驟之前不刪可寫目錄");
+                let entries = holds(&config);
+                assert_eq!(entries.len(), 1, "{label}: {entries:?}");
+                assert!(entries[0].detail.contains(expected), "{label}: {entries:?}");
+                if label == "受保護身分" {
+                    assert_eq!(
+                        fake_pid_override(),
+                        Some(vec![8]),
+                        "受保護身分不得被終止程序"
+                    );
+                }
+                test_set_unkillable_pids([]);
+                test_set_live_pids(None);
+            }
+        }
+
+        /// WP18：需 root 才能以租約 UID 起程序並由清理終止；非 root 執行時明確失敗。
+        #[cfg(target_os = "linux")]
+        #[test]
+        #[ignore = "WP18：需 root，以租約 UID 39999 執行探針替身程序，驗證未啟動清理終止程序並釋放 UID"]
+        fn m5_iso4_root_unlaunched_cleanup_kills_uid_processes_and_releases_lease() {
+            use std::os::unix::process::CommandExt;
+            assert_eq!(
+                current_uid(),
+                Some(0),
+                "必須由 CI root 步驟執行（需 setuid 與 kill）"
+            );
+            let directory = tempfile::tempdir().unwrap();
+            let config = config_at(directory.path());
+            let connection = thala_store::connection::open_in_memory().unwrap();
+            let job = seed_unlaunched(&connection);
+            let id = incident(&connection, &job, "before_agent");
+            let tmp = Path::new(&config.paths.job_tmp_root).join("job-1@1");
+            let objects = Path::new(&config.paths.attempt_objects_root).join("job-1@1");
+            for path in [&tmp, &objects] {
+                fs::create_dir_all(path).unwrap();
+                std::os::unix::fs::chown(path, Some(39999), Some(39999)).unwrap();
+            }
+            let mut probe = std::process::Command::new("/bin/sleep")
+                .arg("300")
+                .uid(39999)
+                .gid(39999)
+                .spawn()
+                .unwrap();
+            let (sender, exited) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = sender.send(probe.wait());
+            });
+            test_set_live_pids(None);
+            assert!(!live_pids(39999).unwrap().is_empty());
+            resolve(&connection, &id);
+
+            for _ in 0..3 {
+                tick(&connection, &config).unwrap();
+                if !cleaned(&connection).is_empty() {
+                    break;
+                }
+            }
+
+            let status = exited
+                .recv_timeout(Duration::from_secs(10))
+                .expect("租約 UID 的程序必須被終止")
+                .unwrap();
+            assert!(!status.success());
+            assert!(live_pids(39999).unwrap().is_empty());
+            assert_eq!(cleaned(&connection).len(), 1, "{:?}", holds(&config));
+            assert!(!lease_held(&connection));
+            assert!(!tmp.exists() && !objects.exists());
+            assert_eq!(tree_exit_rows(&connection), 0);
         }
     }
 }

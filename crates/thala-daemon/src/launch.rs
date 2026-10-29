@@ -299,6 +299,17 @@ pub fn rediscover_ready_jobs(
         .into_iter()
         .map(|(_, _, claim, _)| claim)
         .collect::<BTreeSet<_>>();
+    // ISO-4：容器模式下尚待清理的隔離事故 attempt。重啟時要把「事故已記錄但封存或清除 launch 中登記尚未
+    // 完成」的狀態補完（local gate 的 candidate-test 目錄也屬封存範圍），root daemon 的未啟動清理才會接手。
+    let incident_attempts = if config.deployment == crate::config::DeploymentKind::Container {
+        thala_store::facts::load_isolation_incidents_pending_cleanup(connection)
+            .map_err(store_io)?
+            .into_iter()
+            .map(|incident| incident.1)
+            .collect::<BTreeSet<_>>()
+    } else {
+        BTreeSet::new()
+    };
 
     let mut jobs = Vec::new();
     for claim_id in claim_ids {
@@ -322,18 +333,25 @@ pub fn rediscover_ready_jobs(
         let launch_present = launch_path.is_file();
         let job_home_present = path_exists_without_following(&job_home)?;
         let skill_mount_present = path_exists_without_following(&skill_mount)?;
+        let incident_candidate_present = incident_attempts.contains(&job.r#ref)
+            && job.agent_model == thala_domain::authorization::AgentModel::local_gate()
+            && path_exists_without_following(
+                &Path::new(&config.paths.candidate_test_root)
+                    .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt)),
+            )?;
         let pending = pending_refs.contains(&(job.r#ref.job.to_string(), job.r#ref.attempt));
         if !pending
             && !runtime_dir_present
             && !launch_present
             && !job_home_present
             && !skill_mount_present
+            && !incident_candidate_present
         {
             continue;
         }
         if !path_exists_without_following(&runtime_dir)?
             && !launch_path.is_file()
-            && (job_home_present || skill_mount_present)
+            && (job_home_present || skill_mount_present || incident_candidate_present)
         {
             if let Err(error) =
                 isolate_unlaunched(connection, config, &job, &[&job_home, &skill_mount])

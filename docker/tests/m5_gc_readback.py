@@ -1,16 +1,143 @@
 #!/usr/bin/env python3
-"""M5 GC 讀回驗收骨架（規格 §11.3）：經 `thala-ctl exec-root m5 gc-readback` 執行。
+"""M5 §11.5 host 前置檢查與 evidence 保存；只經 thala-ctl 操作。
 
-WP0 骨架：只印用法並以退出碼 2 結束；實作由 WP17（m5-fault-gate）交付。
+受管 repo 快照入口尚缺，正式執行會在 exec-root 前 REFUSED。
 """
 
+import argparse
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
 import sys
 
 
+class _Refused(Exception):
+    pass
+
+
+class _Failure(Exception):
+    pass
+
+
+def _ctl_json(ctl: str, *args: str) -> tuple[bytes, dict]:
+    result = subprocess.run(
+        [ctl, *args], stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+    )
+    if result.returncode == 3:
+        raise _Refused("thala-ctl 拒絕命令")
+    if result.returncode != 0:
+        raise _Failure("thala-ctl 命令失敗")
+    heading, separator, raw = result.stdout.partition(b"\n")
+    if not separator or heading != "OK thala 命令完成".encode():
+        raise _Failure("thala-ctl 缺少 OK")
+    try:
+        document = json.loads(raw)
+    except (ValueError, UnicodeError):
+        raise _Failure("thala-ctl 未回傳有效 JSON") from None
+    if not isinstance(document, dict):
+        raise _Failure("thala-ctl JSON 形狀無效")
+    return raw, document
+
+
+def _precheck(ctl: str) -> None:
+    _, gate = _ctl_json(ctl, "exec", "doctor", "--exit-gate")
+    if gate.get("verdict") != "pass":
+        raise _Refused("exit-gate 非 pass")
+    _, status = _ctl_json(ctl, "exec", "drain", "status", "--json")
+    # Do not let missing fields, false or string "0" stand in for a job count.
+    if (type(status.get("active_jobs")) is not int or status["active_jobs"] != 0
+            or type(status.get("pending_git_operations")) is not int
+            or status["pending_git_operations"] != 0):
+        raise _Refused("drain 尚未完成：active job 或 git 操作未清零")
+    gates = status.get("gates")
+    if not isinstance(gates, list) or not any(
+        isinstance(gate, dict) and gate.get("reason") == "drain"
+        and "closed_seq" in gate and gate["closed_seq"] is None
+        for gate in gates
+    ):
+        raise _Refused("drain 尚未生效")
+
+
+def _snapshot_managed_repo(ctl: str) -> None:
+    # m5-owner-52 requires a managed-repo snapshot. restore-backup.sh restores
+    # only SQLite; upgrade-image.sh's --backup-to likewise only backs up state.db.
+    # No existing repo snapshot command is available. Do not invent a Docker,
+    # tar or thala-ctl interface, or treat the state.db backup as a repo snapshot.
+    del ctl
+    raise _Refused("缺受管 repo 快照入口")
+
+
+def _check_evidence(report: dict) -> None:
+    # Consume the existing gc_readback.rs JSON contract without adding fields.
+    if set(report) != {"scenarios", "missing"} or report["missing"] != []:
+        raise _Failure("GC 讀回 evidence 形狀無效或缺少物件")
+    scenarios = report["scenarios"]
+    if not isinstance(scenarios, dict) or set(scenarios) != {"reject", "squash_merge", "child_closed"}:
+        raise _Failure("GC 讀回 evidence 缺少情境")
+    sensitive = re.compile(
+        r"access[_-]?token|refresh[_-]?token|authorization|api[_-]?key|bearer\s"
+        r"|sk-(?:ant-|proj-)?[a-z0-9_-]+|gh[pousr]_[a-z0-9_]+|github_pat_[a-z0-9_]+"
+        r"|/(?:home|users)/|[a-z]:[\\/]users[\\/]", re.IGNORECASE,
+    )
+    for rows in scenarios.values():
+        if not isinstance(rows, list):
+            raise _Failure("GC 讀回 evidence 情境形狀無效")
+        for row in rows:
+            if (not isinstance(row, dict) or set(row) != {"ref", "tree"}
+                    or not isinstance(row["ref"], str)
+                    or not re.fullmatch(r"refs/thala/candidates/[A-Za-z0-9._/-]+", row["ref"])
+                    or sensitive.search(row["ref"])
+                    or not isinstance(row["tree"], str)
+                    or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", row["tree"])):
+                raise _Failure("GC 讀回 evidence 含無效或敏感資料")
+
+
+def _save_evidence(out: Path, raw: bytes) -> None:
+    directory = out / "gc-readback"
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    target = directory / (timestamp + ".json")
+    # Exclusive creation never overwrites earlier evidence or follows a file
+    # symlink. fchmod also guarantees 0600 under an unusually restrictive umask.
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as evidence:
+            os.fchmod(evidence.fileno(), 0o600)
+            evidence.write(raw)
+            evidence.flush()
+            os.fsync(evidence.fileno())
+    except OSError:
+        target.unlink(missing_ok=True)
+        raise
+
+
 def main(argv: list[str]) -> int:
-    del argv
-    print("用法：m5_gc_readback.py（尚未實作，見規格 §11.3）", file=sys.stderr)
-    return 2
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--out", type=Path, required=True, help="evidence 目錄")
+    parser.add_argument("--thala-ctl", default="thala-ctl", help="thala-ctl 執行檔")
+    args = parser.parse_args(argv)
+    try:
+        _precheck(args.thala_ctl)
+        _snapshot_managed_repo(args.thala_ctl)
+        raw, report = _ctl_json(args.thala_ctl, "exec-root", "m5", "gc-readback")
+        _check_evidence(report)
+        _save_evidence(args.out, raw)
+    except _Refused as error:
+        print(f"REFUSED {error}", file=sys.stderr)
+        return 3
+    except _Failure as error:
+        print(f"FAILED {error}", file=sys.stderr)
+        return 4
+    except OSError:
+        # Do not echo command output, credentials or host paths from exceptions.
+        print("FAILED 無法執行 thala-ctl 或寫入 evidence", file=sys.stderr)
+        return 4
+    print("OK GC 讀回 evidence 已保存")
+    return 0
 
 
 if __name__ == "__main__":

@@ -1558,6 +1558,103 @@ fn m5_int15_follow_up_issue_tamper_cases() {
             .contains(&cases[index].id));
     }
     assert!(!report.break_glass_without_follow_up.contains(&cases[2].id));
+
+    // 定稿後半：以這份報表與同一份讀回寫出定稿快照（定稿鎖本身由 F-RPT6 測）。
+    use thala_daemon::cli_m5::report::output::write_evidence;
+    let evidence = Evidence::new(&fixture);
+    let checks = facts::load_follow_up_issue_checks(&fixture.store).unwrap();
+    write_evidence(&evidence.out, &report, &checks, "report text").unwrap();
+    let snapshot = evidence.read("follow-up-issues.json");
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&snapshot).unwrap();
+    assert_eq!(rows.len(), cases.len());
+    let row = |index: usize| {
+        rows.iter()
+            .find(|row| row["intervention"] == cases[index].id.as_str())
+            .unwrap()
+    };
+    let used = |issue: &CohortItemKey| {
+        checks
+            .iter()
+            .filter(|check| &check.issue == issue)
+            .max_by_key(|check| check.recorded_seq)
+            .unwrap()
+    };
+    let verified = row(2);
+    assert_eq!(
+        verified
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([
+            "intervention",
+            "issue",
+            "verdict",
+            "check_id",
+            "created_unix",
+            "author_login",
+            "state",
+            "markers",
+            "body_digest",
+        ]),
+        "快照不含 title／body 原文"
+    );
+    assert_eq!(verified["issue"], serde_json::to_value(&shared).unwrap());
+    assert_eq!(
+        verified["verdict"],
+        serde_json::to_value(FollowUpIssueVerdict::Verified).unwrap()
+    );
+    assert_eq!(verified["check_id"], used(&shared).check_id.as_str());
+    assert_eq!(verified["created_unix"], cases[3].occurred_unix);
+    assert_eq!(verified["author_login"], "owner");
+    assert_eq!(verified["state"], "open");
+    assert_eq!(
+        verified["markers"],
+        serde_json::json!([follow_up_issue_marker(&cases[2].id)])
+    );
+    assert_eq!(verified["body_digest"], Digest([4; 32]).to_string());
+    // 登記後被編輯的那筆：快照記的是判定所用的最後一筆讀回。
+    assert_eq!(
+        row(5)["verdict"],
+        serde_json::to_value(FollowUpIssueVerdict::MarkerMissing).unwrap()
+    );
+    assert_eq!(row(5)["check_id"], used(&edited).check_id.as_str());
+    assert_eq!(row(5)["markers"], serde_json::json!([]));
+
+    // 定稿後 issue 被編輯移除標記：下一次讀回 MarkerMissing、再次定稿拒絕，快照位元不變（反例：定稿後重判）。
+    write::request_follow_up_issue_refresh(&fixture.store, &shared).unwrap();
+    fixture.forge_response(
+        &shared,
+        ForgeResponseKind::Fresh,
+        Some(&plain_issue(52, cases[3].occurred_unix, BTreeSet::new())),
+        now(),
+    );
+    let after = fixture.follow_up_report();
+    assert_eq!(
+        after
+            .follow_up_issues
+            .iter()
+            .find(|row| row.0 == cases[2].id)
+            .unwrap()
+            .2,
+        FollowUpIssueVerdict::MarkerMissing
+    );
+    let blockers = fixture.finalize_refused(&evidence.out);
+    assert!(
+        blockers.iter().any(|blocker| blocker.starts_with("(i)")),
+        "{blockers:?}"
+    );
+    assert_eq!(evidence.read("follow-up-issues.json"), snapshot);
+    let checks = facts::load_follow_up_issue_checks(&fixture.store).unwrap();
+    let refusal = write_evidence(&evidence.out, &after, &checks, "report text").unwrap_err();
+    assert!(
+        refusal
+            .iter()
+            .any(|line| line.contains("follow-up-issues.json")),
+        "{refusal:?}"
+    );
+    assert_eq!(evidence.read("follow-up-issues.json"), snapshot);
 }
 
 impl Fixture {
@@ -3029,6 +3126,7 @@ mod finalize_fixture_tests {
     use super::*;
     use sha2::{Digest as _, Sha256};
     use thala_daemon::cli_m5::report::finalize::lock_blockers;
+    use thala_daemon::cli_m5::report::output::{secret_scan, write_evidence};
     use thala_domain::capability::ShadowAuditView;
     use thala_domain::ids::JobId;
     use thala_domain::intervention::{
@@ -3470,5 +3568,245 @@ mod finalize_fixture_tests {
             blockers.iter().any(|blocker| blocker.starts_with("(n)")),
             "{blockers:?}"
         );
+    }
+
+    /// 定稿鎖全數通過的報表，與 `report --finalize` 寫出前相同：blockers 清空、finalizable。
+    fn finalizable(fixture: &Fixture, evidence: &Evidence) -> CohortReportView {
+        let mut report = passing_baseline(fixture, evidence);
+        report.blockers = lock_blockers(&evidence.out, &fixture.freeze, &mut report, now());
+        assert_eq!(report.blockers, Vec::<String>::new());
+        report.finalizable = true;
+        report
+    }
+
+    /// 測試端獨立走訪：out 目錄下所有一般檔（遞迴、不跟 symlink）的相對路徑（`/` 分隔）→ 內容。
+    fn regular_files(out: &std::path::Path) -> BTreeMap<String, Vec<u8>> {
+        fn walk(directory: &std::path::Path, prefix: &str, files: &mut BTreeMap<String, Vec<u8>>) {
+            for entry in fs::read_dir(directory).unwrap() {
+                let entry = entry.unwrap();
+                let name = entry.file_name().into_string().unwrap();
+                let relative = if prefix.is_empty() {
+                    name
+                } else {
+                    format!("{prefix}/{name}")
+                };
+                let metadata = fs::symlink_metadata(entry.path()).unwrap();
+                if metadata.is_dir() {
+                    walk(&entry.path(), &relative, files);
+                } else if metadata.is_file() {
+                    files.insert(relative, fs::read(entry.path()).unwrap());
+                }
+            }
+        }
+        let mut files = BTreeMap::new();
+        walk(out, "", &mut files);
+        files
+    }
+
+    /// 逐檔重算 sha256（頂層 manifest.json 自身除外）。
+    fn recompute(out: &std::path::Path) -> BTreeMap<String, String> {
+        regular_files(out)
+            .into_iter()
+            .filter(|(path, _)| path != "manifest.json")
+            .map(|(path, bytes)| (path, sha256_hex(&bytes)))
+            .collect()
+    }
+
+    /// manifest 與重算不符的相對路徑（任一邊缺少也算），依路徑排序。
+    fn manifest_mismatches(out: &std::path::Path) -> Vec<String> {
+        let manifest: BTreeMap<String, String> =
+            serde_json::from_slice(&fs::read(out.join("manifest.json")).unwrap()).unwrap();
+        let actual = recompute(out);
+        manifest
+            .keys()
+            .chain(actual.keys())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter(|path| manifest.get(*path) != actual.get(*path))
+            .cloned()
+            .collect()
+    }
+
+    /// F-RPT7：定稿寫出 report.json、report.md、follow-up-issues.json 與 manifest.json；manifest＝out 目錄所有一般
+    /// 檔（含主 agent 放入的巢狀檔；symlink 與 manifest 自身除外）依路徑排序的 sha256，逐檔重算相符；改一檔或多一
+    /// 檔即不符（反例：不符仍通過）；再次定稿拒絕且位元不變。
+    #[test]
+    fn m5_rpt7_output_dir_manifest_digests_match() {
+        let fixture = Fixture::for_finalize();
+        let evidence = Evidence::new(&fixture);
+        let report = finalizable(&fixture, &evidence);
+        evidence.write_bytes("egress/t2-job.jsonl", b"{\"verdict\":\"clean\"}\n");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            evidence.out.join("freeze.json"),
+            evidence.out.join("linked.json"),
+        )
+        .unwrap();
+        let files = write_evidence(&evidence.out, &report, &[], "report text").unwrap();
+
+        let manifest_bytes = evidence.read("manifest.json");
+        let manifest: BTreeMap<String, String> = serde_json::from_slice(&manifest_bytes).unwrap();
+        assert_eq!(
+            manifest_bytes,
+            [
+                serde_json::to_vec_pretty(&manifest).unwrap(),
+                b"\n".to_vec()
+            ]
+            .concat(),
+            "依路徑排序、結尾換行"
+        );
+        assert_eq!(manifest.len(), files);
+        assert_eq!(manifest, recompute(&evidence.out));
+        for name in [
+            "report.json",
+            "report.md",
+            "follow-up-issues.json",
+            "freeze.json",
+            "price-table.json",
+            "issues.json",
+            RAW_PATH,
+            "egress/t2-job.jsonl",
+        ] {
+            assert!(manifest.contains_key(name), "{name}: {manifest:?}");
+        }
+        assert!(manifest.keys().any(|path| path.starts_with("rc-subset/")));
+        assert!(!manifest.contains_key("manifest.json"));
+        assert!(!manifest.contains_key("linked.json"), "symlink 不列入");
+        let json = evidence.read("report.json");
+        assert_eq!(
+            json,
+            [serde_json::to_vec_pretty(&report).unwrap(), b"\n".to_vec()].concat()
+        );
+        assert_eq!(
+            serde_json::from_slice::<CohortReportView>(&json).unwrap(),
+            report
+        );
+        assert_eq!(evidence.read("report.md"), b"report text\n");
+        assert_eq!(evidence.read("follow-up-issues.json"), b"[]\n");
+        assert_eq!(manifest_mismatches(&evidence.out), Vec::<String>::new());
+
+        let freeze = evidence.read("freeze.json");
+        evidence.write_bytes("freeze.json", &[freeze.as_slice(), b" "].concat());
+        assert_eq!(manifest_mismatches(&evidence.out), ["freeze.json"]);
+        evidence.write_bytes("freeze.json", &freeze);
+        evidence.write_bytes("faults/late.jsonl", b"{}\n");
+        assert_eq!(manifest_mismatches(&evidence.out), ["faults/late.jsonl"]);
+        fs::remove_file(evidence.out.join("faults/late.jsonl")).unwrap();
+        assert_eq!(manifest_mismatches(&evidence.out), Vec::<String>::new());
+
+        let before = regular_files(&evidence.out);
+        let refusal = write_evidence(&evidence.out, &report, &[], "other text").unwrap_err();
+        assert!(
+            refusal
+                .iter()
+                .any(|line| line.contains("follow-up-issues.json")),
+            "{refusal:?}"
+        );
+        assert_eq!(regular_files(&evidence.out), before, "定稿後不重判、不改寫");
+    }
+
+    /// F-SEC1（報表部分）：out 目錄任一檔、要寫出的內容或檔名命中憑證／個人絕對路徑樣式 → 拒絕、一個檔都不寫，
+    /// 拒絕訊息只有檔名與樣式代號；正常定稿輸出 0 命中；本包的 tests fixture 檔與對照組 schema 0 命中（反例：命中
+    /// 仍寫出、拒絕訊息含命中內容）。合成值皆以拼接產生，本檔自身因此掃描乾淨。
+    #[test]
+    fn m5_sec1_no_credential_material_in_reports_logs_fixtures() {
+        let fixture = Fixture::for_finalize();
+        let evidence = Evidence::new(&fixture);
+        let report = finalizable(&fixture, &evidence);
+        let none_written = |case: &str| {
+            for name in [
+                "report.json",
+                "report.md",
+                "follow-up-issues.json",
+                "manifest.json",
+            ] {
+                assert!(!evidence.out.join(name).exists(), "{case}: {name} 不得寫出");
+            }
+        };
+        let windows_profile = ["C:", "\\", "Us", "ers\\", "someone"].concat();
+        let samples = [
+            ("R01", ["sk", "-ant-", "fixture"].concat()),
+            ("R02", ["SK", "-proj-", "fixture"].concat()),
+            ("R03", ["sk", "-", &"a1_-".repeat(4)].concat()),
+            ("R04", ["Authorization: ", "Bear", "er fixture"].concat()),
+            ("R05", ["gh", "p_", "fixture"].concat()),
+            ("R06", ["github", "_pat_", "fixture"].concat()),
+            ("R07", ["-----", "BEGIN ", "CERTIFICATE-----"].concat()),
+            ("R08", ["/ho", "me/", "someone/work"].concat()),
+            ("R08", ["/Us", "ers/", "someone/work"].concat()),
+            ("R08", windows_profile.clone()),
+        ];
+        for (code, secret) in &samples {
+            assert_eq!(secret_scan(secret.as_bytes()), [*code], "{code}");
+            // Debug 跳脫與 JSON 相同：反斜線成對出現。
+            evidence.write_bytes(
+                "faults/leak.jsonl",
+                format!("{{\"note\":{secret:?}}}\n").as_bytes(),
+            );
+            let refusal = write_evidence(&evidence.out, &report, &[], "report text").unwrap_err();
+            assert_eq!(
+                refusal,
+                [format!("secret_scan faults/leak.jsonl: {code}")],
+                "{code}"
+            );
+            assert!(!refusal.iter().any(|line| line.contains(secret.as_str())));
+            none_written(code);
+        }
+        fs::remove_file(evidence.out.join("faults/leak.jsonl")).unwrap();
+        // 字詞邊界與長度：不足 16 字元的 sk 前綴、黏在字詞中的授權字樣、相對路徑都不算命中。
+        for clean in [
+            ["sk", "-short"].concat(),
+            ["un", "bear", "erable"].concat(),
+            ["docs/", "us", "ers/guide"].concat(),
+        ] {
+            assert_eq!(secret_scan(clean.as_bytes()), Vec::<&str>::new(), "{clean}");
+        }
+
+        // 要寫出的內容本身命中：report.json（JSON 跳脫後的反斜線）與 report.md。
+        let leaky = with(&report, |report| {
+            report.signoff_gaps = vec![windows_profile.clone()]
+        });
+        let refusal = write_evidence(&evidence.out, &leaky, &[], "report text").unwrap_err();
+        assert_eq!(refusal, ["secret_scan report.json: R08"]);
+        none_written("report.json");
+        let refusal = write_evidence(&evidence.out, &report, &[], &samples[0].1).unwrap_err();
+        assert_eq!(refusal, ["secret_scan report.md: R01"]);
+        none_written("report.md");
+
+        // 檔名本身命中：不印檔名，manifest 因列入該路徑也命中。
+        let token = ["gh", "p_", "name"].concat();
+        let named = format!("faults/{token}.jsonl");
+        evidence.write_bytes(&named, format!("{token}\n").as_bytes());
+        let refusal = write_evidence(&evidence.out, &report, &[], "report text").unwrap_err();
+        assert_eq!(refusal.len(), 2, "{refusal:?}");
+        assert!(!refusal.iter().any(|line| line.contains(&token)));
+        assert!(refusal.contains(&"secret_scan manifest.json: R05".to_owned()));
+        none_written("file name");
+        fs::remove_file(evidence.out.join(&named)).unwrap();
+
+        // 正常定稿：每個輸出檔與相對路徑都 0 命中。
+        write_evidence(&evidence.out, &report, &[], "report text").unwrap();
+        for (path, bytes) in regular_files(&evidence.out) {
+            assert_eq!(secret_scan(&bytes), Vec::<&str>::new(), "{path}");
+            assert_eq!(secret_scan(path.as_bytes()), Vec::<&str>::new(), "{path}");
+        }
+
+        // 本包的 tests fixture 檔與對照組 schema。
+        let crate_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for path in [
+            crate_dir.join("tests").join("m5_report.rs"),
+            crate_dir
+                .join("..")
+                .join("..")
+                .join("docs")
+                .join("m5-control-group.schema.json"),
+        ] {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            assert_eq!(
+                secret_scan(&fs::read(&path).unwrap()),
+                Vec::<&str>::new(),
+                "{name}"
+            );
+        }
     }
 }

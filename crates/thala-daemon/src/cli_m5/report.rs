@@ -7,6 +7,8 @@ mod bypass;
 pub mod finalize;
 mod follow_up;
 mod interventions;
+/// WP6-15：定稿輸出目錄、manifest 與輸出秘密掃描（整合測試需從 crate 外呼叫）。
+pub mod output;
 pub mod signoffs;
 mod x3;
 pub mod x7;
@@ -23,7 +25,9 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use thala_domain::intervention::OperatorAuditVerdict;
 use thala_domain::measurement::{CohortReportView, PriceTableRecord, StatSummaryView};
-use thala_store::facts::{load_active_measurement_freeze, load_cohort_items};
+use thala_store::facts::{
+    load_active_measurement_freeze, load_cohort_items, load_follow_up_issue_checks,
+};
 
 use crate::cli::CliError;
 use crate::config::DaemonConfig;
@@ -229,6 +233,11 @@ pub(crate) fn run(
     if let Some(chain) = &chain {
         report.bypass = Some(bypass::verdict(&transaction, chain.as_deref())?);
     }
+    // follow-up 定稿快照與判定取自同一份快照。
+    let follow_up_checks = match out {
+        Some(_) => load_follow_up_issue_checks(&transaction).map_err(|_| CliError::Store)?,
+        None => Vec::new(),
+    };
     transaction.commit().map_err(|_| CliError::Store)?;
     // witness_check opens its own read transaction, so it runs once the cohort snapshot is closed.
     let retracted_lines = audit::populate(&connection, &mut report)?;
@@ -238,8 +247,15 @@ pub(crate) fn run(
         if !report.finalizable {
             return Err(finalize::refused(&report.blockers));
         }
-        // 定稿鎖全數通過：寫出 evidence 目錄由 WP6-15 接上。
-        return Err(CliError::Input(super::NOT_IMPLEMENTED));
+        // report.md 先用純文字摘要（WP6-16 替換）。
+        let text = format_text(
+            &report,
+            freeze.break_glass_readiness_threshold,
+            &retracted_lines,
+        )?;
+        let files = output::write_evidence(out, &report, &follow_up_checks, &text)
+            .map_err(|lines| finalize::refused(&lines))?;
+        return Ok(format!("定稿完成：manifest.json 列 {files} 個檔"));
     }
     if args.format == "json" {
         // Serialize the struct directly to retain CohortReportView's declared field order.

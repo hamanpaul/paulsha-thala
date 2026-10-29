@@ -2379,3 +2379,469 @@ mod bypass_audit_fixture_tests {
         );
     }
 }
+
+mod signoff_fixture_tests {
+    use super::*;
+    use std::path::Path;
+    use thala_daemon::cli_m5::report::signoffs::{author_gaps, withdrawal_blocker};
+    use thala_daemon::cli_m5::report::x7::{x7_summary, X7DirectionKind};
+    use thala_domain::measurement::{
+        finalize_blockers, CohortIssueEventKind, CohortOutcomeKind, ControlSampleRecord,
+        NormalizedCostRecord, OwnerSignoffRecord,
+    };
+    use thala_domain::trial::SuspensionCauseKind;
+
+    const OWNER: &str = "owner@example.invalid";
+    const AGENT: &str = "agent@example.invalid";
+
+    fn signoff(id: &str, subject: &str, subject_ref: &str) -> serde_json::Value {
+        serde_json::json!({
+            "signoff_id": id,
+            "subject": subject,
+            "subject_ref": subject_ref,
+            "note": "owner batch",
+            "signed_date": "2026-10-28"
+        })
+    }
+
+    impl Fixture {
+        /// 以 `--signoffs` 跑 cohort 報表（None＝不帶簽註檔）；缺簽不得讓 --cohort 失敗。
+        fn signoff_output(&self, format: &str, signoffs: Option<&serde_json::Value>) -> String {
+            let before = facts_seq(self);
+            let mut command = Command::new(env!("CARGO_BIN_EXE_thala"));
+            command
+                .env_clear()
+                .env("HOME", self.root.path())
+                .env("USERPROFILE", self.root.path());
+            #[cfg(windows)]
+            if let Some(system_root) = std::env::var_os("SystemRoot") {
+                command.env("SystemRoot", system_root);
+            }
+            command
+                .current_dir(self.root.path())
+                .arg("--config")
+                .arg(self.root.path().join("config.json"))
+                .args([
+                    "report",
+                    "--cohort",
+                    "--forge-wait-secs",
+                    "0",
+                    "--format",
+                    format,
+                ]);
+            if let Some(records) = signoffs {
+                let path = self.root.path().join("signoffs.json");
+                fs::write(&path, serde_json::to_vec_pretty(records).unwrap()).unwrap();
+                command.arg("--signoffs").arg(path);
+            }
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(before, facts_seq(self), "report must not write facts");
+            String::from_utf8(output.stdout).unwrap()
+        }
+
+        fn signoff_report(&self, signoffs: Option<&serde_json::Value>) -> CohortReportView {
+            serde_json::from_str(&self.signoff_output("json", signoffs)).unwrap()
+        }
+    }
+
+    fn facts_seq(fixture: &Fixture) -> u64 {
+        fixture
+            .store
+            .query_row(
+                "SELECT next FROM sequence WHERE name = 'facts'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    fn scratch_merged_control(issue: &str) -> (ControlSampleRecord, NormalizedCostRecord) {
+        (
+            serde_json::from_value(serde_json::json!({
+                "pair": {"repo": "owner/repo", "issue": issue},
+                "control_issue": 10,
+                "arm": "direct_subagent",
+                "agent_model": {"harness": "claude", "model": "haiku"},
+                "reviewer": {"harness": "claude", "model": "haiku"},
+                "usage_source": "harness_events",
+                "raw_usage_digest": "abc",
+                "size_bucket": "small",
+                "harness_version": "v1",
+                "image_id": "img",
+                "base_commit": "a".repeat(40),
+                "started_unix": 100,
+                "finished_unix": 200,
+                "input_tokens": 1,
+                "output_tokens": 1,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0,
+                "requests": 1,
+                "first_review_passed": true,
+                "mergeable": true,
+                "integration_gate_passed": true,
+                "scratch_merged": true,
+                "regression_found": null,
+                "rework_rounds": 0,
+                "interventions": 0,
+                "load_avg_start_milli": 0,
+                "notes": ""
+            }))
+            .unwrap(),
+            NormalizedCostRecord {
+                micros: 1,
+                estimated_jobs: 0,
+                unpriced_jobs: 0,
+            },
+        )
+    }
+
+    /// F-RPT13：Withdrawn 缺 `Withdrawal` 簽註 → signoff_gaps、定稿 (o)(p) 阻擋；補簽後不在缺口，
+    /// X7 完成度仍判失敗（反例：放行定稿或把撤回當成功）。
+    #[test]
+    fn m5_rpt13_withdrawn_without_signoff_blocks_finalize_and_fails_x7() {
+        let fixture = Fixture::new();
+        let workflow = workflow();
+        fixture.submit(&fixture.submission("withdrawn", "12", &workflow), &workflow);
+        write::cancel_claim(
+            &fixture.store,
+            &ClaimId::from("withdrawn"),
+            "operator withdrew",
+            i64::try_from(now()).unwrap(),
+            60,
+        )
+        .unwrap();
+        let standing = [
+            signoff("so-2", "credential_scope", "vertex"),
+            signoff("so-3", "branch_protection", "m5-trial"),
+        ];
+
+        let report = fixture.signoff_report(Some(&serde_json::json!(standing)));
+        assert_eq!(report.items.len(), 1);
+        assert_eq!(report.items[0].outcome, CohortOutcomeKind::Withdrawn);
+        assert!(
+            report
+                .signoff_gaps
+                .contains(&"withdrawal:owner/repo#12".to_owned()),
+            "{:?}",
+            report.signoff_gaps
+        );
+        let blockers = finalize_blockers(&report, &fixture.freeze, now());
+        assert!(
+            blockers.iter().any(|blocker| blocker.starts_with("(o)")
+                && blocker.contains("withdrawal:owner/repo#12")),
+            "{blockers:?}"
+        );
+        assert_eq!(
+            withdrawal_blocker(&report).as_deref(),
+            Some("(p) withdrawn_without_signoff=owner/repo#12")
+        );
+        assert!(!report.finalizable);
+
+        let mut signed = vec![signoff("so-1", "withdrawal", "owner/repo#12")];
+        signed.extend(standing);
+        let report = fixture.signoff_report(Some(&serde_json::json!(signed)));
+        // owner 身分來源尚未接上：簽註列一律 author_unverified（fail-closed），主題缺口已補齊。
+        assert_eq!(
+            report.signoff_gaps,
+            [
+                "author_unverified:so-1",
+                "author_unverified:so-2",
+                "author_unverified:so-3"
+            ]
+        );
+        assert_eq!(withdrawal_blocker(&report), None);
+        assert_eq!(report.items[0].outcome, CohortOutcomeKind::Withdrawn);
+        assert_eq!(report.merged_first_claim, 0);
+        let summary = x7_summary(
+            &report.items,
+            &[scratch_merged_control("12")],
+            &fixture.freeze,
+            0,
+        );
+        assert_eq!(summary.pairs_used, 1);
+        assert_eq!(summary.completion, X7DirectionKind::Worse);
+    }
+
+    /// m5-owner-51：缺簽只記待簽（pending_batch），--cohort 照常退出 0。CLI 帶的 signoff_id 只驗存在與
+    /// 主題（引用不存在或主題不符即缺口），其餘以 subject_ref 對應；缺口 `<subject>:<ref>` 依字典序。
+    #[test]
+    fn m5_report_signoff_gaps_pending_batch_do_not_block_cohort() {
+        let fixture = Fixture::with_freeze(|freeze| {
+            freeze.route_version = RouteVersionKind::NoCopilot;
+        });
+        let workflow = workflow();
+        let signed_lane = write::open_measurement_lane(
+            &fixture.store,
+            LaneKind::Coverage,
+            "planned coverage",
+            None,
+            "so-1",
+            now(),
+        )
+        .unwrap();
+        let mislabelled_lane = write::open_measurement_lane(
+            &fixture.store,
+            LaneKind::Coverage,
+            "unplanned coverage",
+            None,
+            "so-2",
+            now(),
+        )
+        .unwrap();
+        issue_event(&fixture, "12", CohortIssueEventKind::Skip);
+        issue_event(&fixture, "13", CohortIssueEventKind::Skip);
+        let unsigned_span = write::start_suspension(
+            &fixture.store,
+            SuspensionCauseKind::Manual,
+            "manual pause",
+            now(),
+        )
+        .unwrap();
+        write::end_suspension(&fixture.store, &unsigned_span, "resume", None, now()).unwrap();
+        let batch_span = write::start_suspension(
+            &fixture.store,
+            SuspensionCauseKind::Manual,
+            "manual pause",
+            now(),
+        )
+        .unwrap();
+        write::end_suspension(&fixture.store, &batch_span, "resume", None, now()).unwrap();
+        let dangling_span = write::start_suspension(
+            &fixture.store,
+            SuspensionCauseKind::Manual,
+            "manual pause",
+            now(),
+        )
+        .unwrap();
+        write::end_suspension(
+            &fixture.store,
+            &dangling_span,
+            "resume",
+            Some("so-404"),
+            now(),
+        )
+        .unwrap();
+        let automatic = write::start_suspension(
+            &fixture.store,
+            SuspensionCauseKind::EnvelopeTrialUsage,
+            "envelope",
+            now(),
+        )
+        .unwrap();
+        write::end_suspension(&fixture.store, &automatic, "refilled", None, now()).unwrap();
+        fixture.submit(
+            &fixture.submission("classified", "12", &workflow),
+            &workflow,
+        );
+        write::record_intervention(
+            &fixture.store,
+            &InterventionRecord {
+                id: String::new(),
+                claim: Some(ClaimId::from("classified")),
+                freeze: Some(fixture.freeze.freeze_digest),
+                taxonomy_revision: TAXONOMY_REVISION.into(),
+                kind: InterventionKind::Submission,
+                source: InterventionSourceKind::ClassifiedFromOperatorAction,
+                actions: BTreeSet::new(),
+                detail: NonEmptyString::new("classified submission").unwrap(),
+                decision: None,
+                op_id: Some("op-7".into()),
+                signoff: Some("so-7".into()),
+                detection_key: None,
+                occurred_unix: now() - 5,
+                recorded_unix: now() - 5,
+                recorded_seq: Seq(0),
+            },
+            None,
+        )
+        .unwrap();
+        let detected = fixture.break_glass(None, InterventionSourceKind::DetectedByWitness, now());
+        write::retract_intervention(
+            &fixture.store,
+            &detected.id,
+            "so-8",
+            "false positive",
+            now(),
+        )
+        .unwrap();
+        let records = serde_json::json!([
+            signoff("so-1", "lane_open", "planned coverage lane"),
+            signoff("so-2", "issue_skip", &mislabelled_lane.lane_id),
+            signoff("signoff-12", "issue_skip", "owner/repo#12"),
+            signoff("so-4", "manual_suspension", &batch_span),
+            signoff("so-5", "manual_suspension", &dangling_span),
+            signoff("so-6", "credential_scope", "vertex"),
+            signoff("so-7", "witness_retraction", "op-7"),
+            signoff("so-8", "witness_retraction", &detected.id),
+        ]);
+
+        let report = fixture.signoff_report(Some(&records));
+        let mut expected: Vec<String> = [
+            "signoff-12",
+            "so-1",
+            "so-2",
+            "so-4",
+            "so-5",
+            "so-6",
+            "so-7",
+            "so-8",
+        ]
+        .iter()
+        .map(|id| format!("author_unverified:{id}"))
+        .collect();
+        expected.extend([
+            "branch_protection:m5-trial".to_owned(),
+            "copilot_route_waiver:copilot".to_owned(),
+            "issue_skip:owner/repo#13".to_owned(),
+            format!("lane_open:{}", mislabelled_lane.lane_id),
+            format!("manual_suspension:{dangling_span}"),
+            format!("manual_suspension:{unsigned_span}"),
+            "not_counted_classification:op-7".to_owned(),
+        ]);
+        expected.sort();
+        assert_eq!(report.signoff_gaps, expected);
+        assert!(!report
+            .signoff_gaps
+            .iter()
+            .any(|gap| gap.contains(&signed_lane.lane_id)
+                || gap.contains(&batch_span)
+                || gap.contains(&automatic)
+                || gap.contains(&detected.id)));
+        assert!(
+            report
+                .blockers
+                .iter()
+                .any(|blocker| blocker.starts_with("pending_batch")),
+            "{:?}",
+            report.blockers
+        );
+        assert!(!report.finalizable);
+        assert!(finalize_blockers(&report, &fixture.freeze, now())
+            .iter()
+            .any(|blocker| blocker.starts_with("(o)")));
+        let text = fixture.signoff_output("text", Some(&records));
+        assert!(text.contains("pending_batch"), "{text}");
+        assert!(text.contains("not_counted_classification:op-7"), "{text}");
+
+        // 未帶簽註檔：每個需簽對象都是缺口，--cohort 仍退出 0。
+        let report = fixture.signoff_report(None);
+        assert!(report
+            .signoff_gaps
+            .contains(&format!("lane_open:{}", signed_lane.lane_id)));
+        assert!(report
+            .signoff_gaps
+            .contains(&"credential_scope:vertex".to_owned()));
+        assert!(!report
+            .signoff_gaps
+            .iter()
+            .any(|gap| gap.starts_with("author_unverified:")));
+    }
+
+    /// 測試自己的 git：不讀使用者的全域或系統設定；作者與 committer 由參數指定。
+    fn git(home: &Path, repo: &Path, author: &str, args: &[&str]) {
+        let output = Command::new("git")
+            .current_dir(repo)
+            .args(["-c", "init.defaultBranch=main"])
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", home.join("empty-gitconfig"))
+            .env("HOME", home)
+            .env("XDG_CONFIG_HOME", home)
+            .env("GIT_AUTHOR_NAME", "Signer")
+            .env("GIT_AUTHOR_EMAIL", author)
+            .env("GIT_COMMITTER_NAME", "Signer")
+            .env("GIT_COMMITTER_EMAIL", author)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// §5.10 第 1、3 點：只認 owner 身分 commit 加入的列。注入身分 A、列由身分 B commit → 缺口；
+    /// 非 owner 改寫 owner 的列、未 commit 的列、未設定身分 → 一律缺口；身分值不寫入缺口字串。
+    #[test]
+    fn m5_report_signoff_by_non_owner_commit_is_gap() {
+        let home = tempfile::tempdir().unwrap();
+        fs::write(home.path().join("empty-gitconfig"), b"").unwrap();
+        let repo = home.path().join("evidence");
+        fs::create_dir_all(repo.join("docs").join("m5-exit")).unwrap();
+        git(home.path(), &repo, OWNER, &["init"]);
+        let path = repo.join("docs").join("m5-exit").join("signoffs.json");
+        let commit = |author: &str, rows: &[&serde_json::Value]| {
+            fs::write(&path, serde_json::to_vec_pretty(rows).unwrap()).unwrap();
+            git(
+                home.path(),
+                &repo,
+                author,
+                &["add", "docs/m5-exit/signoffs.json"],
+            );
+            git(home.path(), &repo, author, &["commit", "-m", "signoffs"]);
+        };
+        let records = |rows: &[&serde_json::Value]| -> Vec<OwnerSignoffRecord> {
+            serde_json::from_value(serde_json::json!(rows)).unwrap()
+        };
+        let owners = [OWNER.to_owned()];
+        let owner_row = signoff("so-1", "credential_scope", "vertex");
+        let agent_row = signoff("so-2", "branch_protection", "m5-trial");
+
+        commit(OWNER, &[&owner_row]);
+        commit(AGENT, &[&owner_row, &agent_row]);
+        let current = records(&[&owner_row, &agent_row]);
+        assert_eq!(
+            author_gaps(&path, &current, Some(&owners)),
+            ["author_unverified:so-2"]
+        );
+        let all = ["author_unverified:so-1", "author_unverified:so-2"];
+        assert_eq!(author_gaps(&path, &current, None), all);
+        assert_eq!(author_gaps(&path, &current, Some(&[])), all);
+        assert_eq!(
+            author_gaps(&path, &current, Some(&[AGENT.to_owned()])),
+            ["author_unverified:so-1"]
+        );
+
+        // 主 agent 改寫 owner 的列：內容已不是 owner 加入的那一列。
+        let tampered = signoff("so-1", "credential_scope", "copilot");
+        commit(AGENT, &[&tampered, &agent_row]);
+        assert_eq!(
+            author_gaps(&path, &records(&[&tampered, &agent_row]), Some(&owners)),
+            all
+        );
+
+        // owner 以自己的 commit 改回原列 → 驗證；工作區未 commit 的新列 → 缺口。
+        commit(OWNER, &[&owner_row, &agent_row]);
+        let pending = signoff("so-3", "lane_open", "lane-1");
+        fs::write(
+            &path,
+            serde_json::to_vec_pretty(&[&owner_row, &agent_row, &pending]).unwrap(),
+        )
+        .unwrap();
+        let gaps = author_gaps(
+            &path,
+            &records(&[&owner_row, &agent_row, &pending]),
+            Some(&owners),
+        );
+        assert_eq!(gaps, ["author_unverified:so-2", "author_unverified:so-3"]);
+        assert!(!gaps
+            .iter()
+            .any(|gap| gap.contains(OWNER) || gap.contains(AGENT)));
+
+        // 不在 git 裡的簽註檔：讀不到作者 → 每列缺口。
+        let loose = home.path().join("loose-signoffs.json");
+        fs::write(&loose, serde_json::to_vec_pretty(&[&owner_row]).unwrap()).unwrap();
+        assert_eq!(
+            author_gaps(&loose, &records(&[&owner_row]), Some(&owners)),
+            ["author_unverified:so-1"]
+        );
+    }
+}

@@ -5,6 +5,7 @@ mod audit;
 mod bypass;
 mod follow_up;
 mod interventions;
+pub mod signoffs;
 mod x3;
 pub mod x7;
 
@@ -96,6 +97,15 @@ pub(crate) fn run(
     if args.bypass_audit {
         bypass::check_target_ref(args.target_ref.as_deref(), &active)?;
     }
+    // owner 身分來源（DaemonConfig.owner_git_identities，編排者已授權）尚未接上：傳 None，每列都
+    // author_unverified（fail-closed）。git 讀取在快照交易外完成。
+    let (signoff_records, signoff_author_gaps) = match &args.signoffs {
+        Some(path) => {
+            let records = signoffs::load_signoffs(path)?;
+            signoffs::verify_authors(path, &records, None)
+        }
+        None => (Vec::new(), Vec::new()),
+    };
     let started = Instant::now();
     follow_up::refresh(
         &connection,
@@ -200,6 +210,16 @@ pub(crate) fn run(
     )?;
     interventions::populate(&transaction, &freeze, &mut report)?;
     x3::populate(&transaction, &freeze, &mut report)?;
+    signoffs::populate(
+        &transaction,
+        &freeze,
+        &signoff_records,
+        &signoff_author_gaps,
+        &mut report,
+    )?;
+    report
+        .blockers
+        .extend(signoffs::pending_batch_line(&report));
     if let Some(chain) = &chain {
         report.bypass = Some(bypass::verdict(&transaction, chain.as_deref())?);
     }
@@ -232,6 +252,10 @@ fn format_text(
     );
     for item in &report.items {
         text.push_str(&serde_json::to_string(item).map_err(|_| CliError::Store)?);
+        text.push('\n');
+    }
+    if let Some(line) = signoffs::text_line(report) {
+        text.push_str(&line);
         text.push('\n');
     }
     for row in &report.follow_up_issues {

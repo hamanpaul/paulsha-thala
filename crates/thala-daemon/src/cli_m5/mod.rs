@@ -14,6 +14,8 @@ use crate::config::DaemonConfig;
 pub mod doctor_compact;
 mod egress;
 mod intervene;
+/// ISO-6：隔離事故的 owner 裁決與唯讀列表（`trial isolation resolve|list`）。
+mod isolation;
 mod m5_root;
 /// WP5-7：ops 稽核入口（報表與 `intervene unclassified` 共用；整合測試需從 crate 外呼叫）。
 pub mod ops;
@@ -35,7 +37,9 @@ pub(crate) struct StubArgs {
 /// M5 新增的頂層子命令（§4.14）。各變體在實作時改為包一個子檔的參數型別。
 #[derive(Debug, clap::Subcommand)]
 pub(crate) enum M5Command {
-    #[command(about = "試跑：egress-verdict 從 stdin 讀取 host 證據並持久化判定")]
+    #[command(
+        about = "試跑：egress-verdict 從 stdin 讀取 host 證據並持久化判定；isolation resolve／list 裁決與列出隔離事故"
+    )]
     Trial(StubArgs),
     #[command(about = "介入紀錄、follow-up、witness 確認與沖銷")]
     Intervene(intervene::InterveneArgs),
@@ -68,6 +72,10 @@ impl M5Command {
         environment: &BTreeMap<String, String>,
     ) -> Result<String, CliError> {
         match self {
+            // ISO-6：`trial isolation` 先分派；egress-verdict 與其 stdin 契約不變（WP4 交付 trial 參數樹時再整合）。
+            Self::Trial(args) if args.rest.first().is_some_and(|sub| sub == "isolation") => {
+                isolation::run(&args.rest[1..], config)
+            }
             Self::Trial(args) => egress::run(&args.rest, config),
             Self::M5 { command } => command.run(config),
             Self::Intervene(args) => intervene::run(args, config, environment),

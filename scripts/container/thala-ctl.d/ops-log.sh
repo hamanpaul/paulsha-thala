@@ -391,6 +391,9 @@ elif pos[0] == "exec":
                 command = f"exec trial envelope {pos[3]}"
             elif len(pos) >= 4 and pos[2] == "lane" and pos[3] == "open":
                 command = "exec trial lane open"
+            # ISO-6：保留 isolation 的末層動作；其他位置參數不入命令名（旗標值與 --note 內容一律不記）。
+            elif len(pos) >= 4 and pos[2] == "isolation" and pos[3] in ("resolve", "list"):
+                command = f"exec trial isolation {pos[3]}"
             elif len(pos) >= 3:
                 command = f"exec trial {pos[2]}"
             else:

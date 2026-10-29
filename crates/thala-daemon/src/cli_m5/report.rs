@@ -104,14 +104,24 @@ pub(crate) fn run(
     let mut items = load_cohort_items(&transaction, &freeze, installed_unix, &price_table, now)
         .map_err(|_| CliError::Store)?;
     let summary = assemble::summarize_items(&mut items, &freeze);
+    let groups = assemble::load_report_groups(
+        &transaction,
+        &freeze,
+        installed_unix,
+        &price_table,
+        now,
+        &items,
+    )
+    .map_err(|_| CliError::Store)?;
     let report = CohortReportView {
         freeze: freeze.freeze_digest,
-        superseded_freezes: Vec::new(),
-        rc_build_ids: Vec::new(),
-        build_cohorts: Vec::new(),
+        superseded_freezes: groups.superseded_freezes,
+        superseded_cohorts: groups.superseded_cohorts,
+        rc_build_ids: groups.rc_build_ids,
+        build_cohorts: groups.build_cohorts,
         items,
-        lanes: Vec::new(),
-        issue_events: Vec::new(),
+        lanes: groups.lanes,
+        issue_events: groups.issue_events,
         denominator: summary.denominator,
         merged: summary.merged,
         merged_first_claim: summary.merged_first_claim,

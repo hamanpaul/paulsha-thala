@@ -447,3 +447,320 @@ fn m5_report_empty_cohort_has_zero_statistics_and_text_no_data() {
     assert!(json.find("\"freeze\"").unwrap() < json.find("\"denominator\"").unwrap());
     assert!(json.find("\"denominator\"").unwrap() < json.find("\"interventions\"").unwrap());
 }
+
+fn issue_event(
+    fixture: &Fixture,
+    issue: &str,
+    kind: thala_domain::measurement::CohortIssueEventKind,
+) -> thala_domain::measurement::CohortIssueEventRecord {
+    use thala_domain::measurement::{
+        CohortIssueEventKind, CohortIssueEventRecord, IssueSkipReason,
+    };
+    write::record_cohort_issue_event(
+        &fixture.store,
+        &CohortIssueEventRecord {
+            freeze: fixture.freeze.freeze_digest,
+            issue: CohortItemKey {
+                repo: "owner/repo".into(),
+                issue: issue.into(),
+            },
+            kind,
+            reason: NonEmptyString::new(&format!("issue {issue} event")).unwrap(),
+            skip_reason: (kind == CohortIssueEventKind::Skip).then_some(IssueSkipReason::Duplicate),
+            evidence: Some(format!("evidence-{issue}")),
+            signoff: Some(format!("signoff-{issue}")),
+            recorded_unix: 600,
+            recorded_seq: Seq(0),
+        },
+    )
+    .unwrap()
+}
+
+/// F-LNE5: omitting lanes, sorting by creation order, or counting children would misreport coverage.
+#[test]
+fn m5_lne5_all_lanes_listed_in_report() {
+    use thala_domain::measurement::CohortIssueEventKind;
+    use thala_domain::trial::InjectionKind;
+    let fixture = Fixture::new();
+    // Put the two lane ids on opposite sides of a decimal boundary: lane-10 sorts before lane-9.
+    for issue in 80..87 {
+        issue_event(
+            &fixture,
+            &issue.to_string(),
+            CohortIssueEventKind::RcDefectAdded,
+        );
+    }
+    let coverage = write::open_measurement_lane(
+        &fixture.store,
+        LaneKind::Coverage,
+        "coverage reason",
+        None,
+        "so-cov",
+        600,
+    )
+    .unwrap();
+    let fault = write::open_measurement_lane(
+        &fixture.store,
+        LaneKind::FaultInjection,
+        "fault reason",
+        Some(InjectionKind::CoreKill),
+        "so-fault",
+        600,
+    )
+    .unwrap();
+    assert_eq!((&*coverage.lane_id, &*fault.lane_id), ("lane-9", "lane-10"));
+    let mut research: Workflow = serde_json::from_str(include_str!(
+        "../../thala-domain/tests/fixtures/workflow/multi_producer_integrate.json"
+    ))
+    .unwrap();
+    let child_workflow = research.clone();
+    write::insert_workflow(&fixture.store, &child_workflow).unwrap();
+    let mut spec = ClaimFactsBuilder::new("template").build().spec;
+    spec.id = SpecId::from("{parent_claim}~{child_name}");
+    research.children = vec![ChildClaimDeclaration {
+        name: ChildName::from("research"),
+        workflow: child_workflow.identity(),
+        spec_template: serde_json::to_string(&spec).unwrap(),
+    }];
+    let mut parent = fixture.submission("lane-parent", "coverage-claim", &research);
+    parent.authorization.child_claim_allowance = Some(ChildClaimAllowanceRecord {
+        allowed_children: BTreeSet::from([ChildName::from("research")]),
+        budget_units_per_child: Units(40),
+        total_budget_units: Units(40),
+        max_children: 1,
+    });
+    write::submit_claim_m5(
+        &fixture.store,
+        &parent,
+        &research,
+        &SubmitPlacementRecord {
+            lane: Some(coverage.lane_id.clone()),
+            ..Default::default()
+        },
+        &[],
+        now() - 10,
+    )
+    .unwrap();
+    let tip = thala_domain::snapshot::Snapshot::new(
+        thala_domain::snapshot::SnapshotKind::GitTargetTip,
+        Seq(1),
+        thala_domain::snapshot::SnapshotBody::GitTargetTip(
+            thala_domain::ship_candidate::TargetTip {
+                repo: thala_domain::ids::RepoId::from("owner/repo"),
+                branch: thala_domain::ids::BranchName::from("m5-trial"),
+                commit: thala_domain::ids::CommitId::from("T0"),
+            },
+        ),
+    )
+    .unwrap();
+    write::insert_snapshot(&fixture.store, &tip).unwrap();
+    let parent_facts = facts::load_claim_facts(&fixture.store, &parent.claim).unwrap();
+    let intent = child_spawn_evaluation(&parent_facts, &ChildName::from("research")).unwrap();
+    write::spawn_child_claim(&fixture.store, &intent, now() - 8)
+        .unwrap()
+        .unwrap();
+    let mut injection = fixture.submission("lane-fault", "inject/INJ-01", &child_workflow);
+    injection.target_branch = "m5-inject".into();
+    write::submit_claim_m5(
+        &fixture.store,
+        &injection,
+        &child_workflow,
+        &SubmitPlacementRecord {
+            lane: Some(fault.lane_id.clone()),
+            ..Default::default()
+        },
+        &[],
+        now() - 8,
+    )
+    .unwrap();
+    write::close_measurement_lane(&fixture.store, &coverage.lane_id, now() - 2).unwrap();
+    let report = fixture.report();
+    assert_eq!(
+        report.lanes,
+        vec![
+            (fault, 1),
+            (
+                facts::load_measurement_lane(&fixture.store, &coverage.lane_id)
+                    .unwrap()
+                    .unwrap(),
+                1
+            )
+        ]
+    );
+    assert_eq!(report.denominator, 0);
+}
+
+/// F-FRZ4: superseding a freeze must retain its cohort without adding it to current statistics.
+#[test]
+fn s18_1_supersede_keeps_old_cohort_listed() {
+    let mut fixture = Fixture::new();
+    let workflow = workflow();
+    fixture.submit(&fixture.submission("old", "12", &workflow), &workflow);
+    fixture.intervene("old");
+    let old = fixture.freeze.freeze_digest;
+    write::supersede_measurement_freeze(&fixture.store, "replace RC").unwrap();
+    fixture.freeze.rc_build_id = BuildId(Digest([8; 32]));
+    fixture.freeze.freeze_digest = freeze_digest(&fixture.freeze);
+    write::install_measurement_freeze(&fixture.store, &fixture.freeze, 501).unwrap();
+    fixture.submit(&fixture.submission("current", "12", &workflow), &workflow);
+    let report = fixture.report();
+    assert_eq!(report.superseded_freezes, [old]);
+    let json = serde_json::to_value(&report).unwrap();
+    let cohorts = json["superseded_cohorts"]
+        .as_array()
+        .expect("superseded cohorts must be retained");
+    assert_eq!(cohorts.len(), 1);
+    assert_eq!(cohorts[0]["freeze"], serde_json::to_value(old).unwrap());
+    assert_eq!(cohorts[0]["reason"], "replace RC");
+    assert!(cohorts[0]["superseded_seq"].as_u64().unwrap() > 0);
+    assert_eq!(cohorts[0]["items"][0]["claims"], serde_json::json!(["old"]));
+    assert_eq!(cohorts[0]["items"][0]["counted_interventions"], 1);
+    assert_eq!(report.items.len(), 1);
+    assert_eq!(report.items[0].claims, [ClaimId::from("current")]);
+    assert_eq!(report.denominator, 1);
+    assert_eq!(report.interventions.mean_milli, 0);
+    assert_eq!(report.build_cohorts.len(), 1);
+    assert_eq!(
+        report.build_cohorts[0].items,
+        [report.items[0].item.clone()]
+    );
+    // Backward-compatible read of the previous report shape.
+    let mut legacy = json;
+    legacy.as_object_mut().unwrap().remove("superseded_cohorts");
+    serde_json::from_value::<CohortReportView>(legacy).unwrap();
+}
+
+fn promote_build(fixture: &Fixture, build: BuildId, linked_request: bool) {
+    use thala_domain::release::*;
+    let release = ReleaseId(format!("build-{}", build.0));
+    let digest = Digest::of(&release);
+    write::record_release_manifest(
+        &fixture.store,
+        &ReleaseManifestRecord {
+            format_version: 1,
+            release: release.clone(),
+            source_tree: Some(build),
+            binary_sha256: digest,
+            schema_version: 6,
+            daemon_protocol: 1,
+            monitor_wire: 1,
+            envelope_format: 1,
+            terminal_contract: 1,
+            stage_contract: 1,
+            build_flavor: BuildFlavorKind::Release,
+        },
+    )
+    .unwrap();
+    write::record_image_builtin_release(&fixture.store, &build, &release).unwrap();
+    let id = if linked_request {
+        let request = write::insert_release_request(
+            &fixture.store,
+            &ReleaseRequestRecord {
+                kind: ReleaseRequestKind::Promote,
+                release: Some(release.clone()),
+                source_path: None,
+                expect_source_tree: Some(build),
+                approved_sha256: Some(digest),
+                origin: "test".into(),
+                requested_seq: Seq(0),
+            },
+            200,
+        )
+        .unwrap();
+        // Deliberately older than all claim wall times: membership must use facts sequences.
+        write::complete_release_request(&fixture.store, request.requested_seq, 300, "done", None)
+            .unwrap();
+        PromotionId(format!("promotion-{}", request.requested_seq.0))
+    } else {
+        PromotionId(format!("unlinked-{}", build.0))
+    };
+    write::insert_release_promotion(
+        &fixture.store,
+        &ReleasePromotionRecord {
+            id: id.clone(),
+            from: None,
+            to: release,
+            approved_sha256: digest,
+            origin: "test".into(),
+            state: PromotionStateKind::Requested,
+            backup: None,
+            backup_sha256: None,
+            reason: None,
+            requested_seq: Seq(0),
+            updated_seq: Seq(0),
+        },
+    )
+    .unwrap();
+    for event in [
+        PromotionEvent::CompatEvaluated(ReleaseCompatVerdict::HotSwitch),
+        PromotionEvent::CurrentSwitched,
+        PromotionEvent::CoreHealthy { build: Some(build) },
+    ] {
+        write::advance_release_promotion(&fixture.store, &id, &event, None).unwrap();
+    }
+}
+
+/// F-RPT14 grouping half; finalization and the last-build subset lock are added by WP6-14.
+#[test]
+fn m5_rpt14_report_groups_cohort_by_build_and_requires_last_build_subset() {
+    let fixture = Fixture::new();
+    let workflow = workflow();
+    fixture.submit(
+        &fixture.submission("before-promote", "12", &workflow),
+        &workflow,
+    );
+    let promoted = BuildId(Digest([7; 32]));
+    promote_build(&fixture, promoted, true);
+    issue_event(
+        &fixture,
+        "13",
+        thala_domain::measurement::CohortIssueEventKind::RcDefectAdded,
+    );
+    fixture.submit(
+        &fixture.submission("after-promote", "13", &workflow),
+        &workflow,
+    );
+    let report = fixture.report();
+    assert_eq!(report.rc_build_ids, [fixture.freeze.rc_build_id, promoted]);
+    assert_eq!(report.build_cohorts.len(), 2);
+    for (group, issue, unix) in [(0, "12", 500), (1, "13", 300)] {
+        assert_eq!(
+            report.build_cohorts[group].items,
+            [CohortItemKey {
+                repo: "owner/repo".into(),
+                issue: issue.into()
+            }]
+        );
+        assert_eq!(report.build_cohorts[group].promoted_unix, unix);
+        assert_eq!(report.build_cohorts[group].rc_subset_passed, None);
+    }
+}
+
+#[test]
+fn m5_report_unlinked_promotion_still_groups_items_with_unknown_display_time() {
+    let fixture = Fixture::new();
+    let workflow = workflow();
+    let build = BuildId(Digest([6; 32]));
+    promote_build(&fixture, build, false);
+    fixture.submit(&fixture.submission("unlinked", "12", &workflow), &workflow);
+    let report = fixture.report();
+    assert_eq!(report.rc_build_ids, [fixture.freeze.rc_build_id, build]);
+    assert!(report.build_cohorts[0].items.is_empty());
+    assert_eq!(report.build_cohorts[1].promoted_unix, 0);
+    assert_eq!(
+        report.build_cohorts[1].items,
+        [report.items[0].item.clone()]
+    );
+}
+
+/// F-ISS3 report half; skip-cap finalization refusal is added by WP6-14.
+#[test]
+fn m5_iss3_skip_cap_blocks_finalize() {
+    use thala_domain::measurement::CohortIssueEventKind;
+    let fixture = Fixture::new();
+    let first = issue_event(&fixture, "12", CohortIssueEventKind::Skip);
+    let second = issue_event(&fixture, "13", CohortIssueEventKind::Skip);
+    let report = fixture.report();
+    assert_eq!(report.issue_events, [first, second]);
+    assert_eq!(report.denominator, 0);
+}

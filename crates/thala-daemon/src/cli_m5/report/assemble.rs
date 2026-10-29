@@ -1,8 +1,107 @@
-//! Cohort item counts and statistics (M5 WP6-5).
+//! Cohort item statistics, lanes, history and build groups (M5 WP6-5/6).
 
+use rusqlite::Connection;
+use thala_domain::digest::Digest;
+use thala_domain::ids::BuildId;
 use thala_domain::measurement::{
-    stat_summary, CohortItemView, CohortOutcomeKind, MeasurementFreezeRecord, StatSummaryView,
+    stat_summary, BuildCohortView, CohortIssueEventRecord, CohortItemView, CohortOutcomeKind,
+    MeasurementFreezeRecord, MeasurementLaneRecord, PriceTableRecord, StatSummaryView,
+    SupersededCohortView,
 };
+use thala_store::connection::StoreError;
+use thala_store::facts;
+
+pub(crate) struct ReportGroups {
+    pub(crate) superseded_freezes: Vec<Digest>,
+    pub(crate) superseded_cohorts: Vec<SupersededCohortView>,
+    pub(crate) rc_build_ids: Vec<BuildId>,
+    pub(crate) build_cohorts: Vec<BuildCohortView>,
+    pub(crate) lanes: Vec<(MeasurementLaneRecord, u32)>,
+    pub(crate) issue_events: Vec<CohortIssueEventRecord>,
+}
+
+/// All reads share the caller's read-only transaction, including the historical cohorts.
+pub(crate) fn load_report_groups(
+    connection: &Connection,
+    freeze: &MeasurementFreezeRecord,
+    installed_unix: u64,
+    price_table: &PriceTableRecord,
+    now: u64,
+    items: &[CohortItemView],
+) -> Result<ReportGroups, StoreError> {
+    let freezes = facts::load_measurement_freezes(connection)?;
+    let installed_seq = freezes
+        .iter()
+        .find(|(record, _, _, _)| record.freeze_digest == freeze.freeze_digest)
+        .map(|(_, _, seq, _)| *seq)
+        .ok_or_else(|| StoreError::InvalidData("缺少量測凍結安裝序號".into()))?;
+    // The legacy digest list keeps installation order; the detailed views keep supersession order.
+    let superseded_freezes = freezes
+        .iter()
+        .filter(|(_, _, _, reason)| reason.is_some())
+        .map(|(record, _, _, _)| record.freeze_digest)
+        .collect();
+    let mut superseded_cohorts = Vec::new();
+    for (digest, seq, reason) in facts::load_measurement_freeze_supersessions(connection)? {
+        let (old, installed, _, _) = freezes
+            .iter()
+            .find(|(record, _, _, _)| record.freeze_digest == digest)
+            .ok_or_else(|| StoreError::InvalidData("缺少作廢量測凍結".into()))?;
+        let mut old_items =
+            facts::load_cohort_items(connection, old, *installed, price_table, now)?;
+        summarize_items(&mut old_items, old);
+        superseded_cohorts.push(SupersededCohortView {
+            freeze: digest,
+            superseded_seq: seq.0,
+            reason,
+            items: old_items,
+        });
+    }
+
+    let mut starts = vec![(freeze.rc_build_id, installed_seq, installed_unix)];
+    starts.extend(facts::load_healthy_release_builds(
+        connection,
+        installed_seq,
+    )?);
+    let mut build_cohorts: Vec<_> = starts
+        .iter()
+        .map(|(build, _, unix)| BuildCohortView {
+            build: *build,
+            promoted_unix: *unix,
+            items: Vec::new(),
+            rc_subset_passed: None,
+        })
+        .collect();
+    let submissions = facts::load_root_claim_submission_seqs(connection)?;
+    for item in items {
+        for claim in &item.claims {
+            let submitted = submissions
+                .get(claim)
+                .ok_or_else(|| StoreError::InvalidData("缺少根 claim 提交序號".into()))?;
+            let position = starts
+                .partition_point(|(_, start, _)| start <= submitted)
+                .checked_sub(1)
+                .ok_or_else(|| StoreError::InvalidData("cohort claim 早於量測凍結".into()))?;
+            build_cohorts[position].items.push(item.item.clone());
+        }
+    }
+    for cohort in &mut build_cohorts {
+        cohort.items.sort();
+        cohort.items.dedup();
+    }
+    let rc_build_ids = build_cohorts.iter().map(|cohort| cohort.build).collect();
+    let mut lanes = facts::load_measurement_lanes(connection)?;
+    lanes.sort_by(|(left, _), (right, _)| left.lane_id.cmp(&right.lane_id));
+    let issue_events = facts::load_cohort_issue_events(connection)?;
+    Ok(ReportGroups {
+        superseded_freezes,
+        superseded_cohorts,
+        rc_build_ids,
+        build_cohorts,
+        lanes,
+        issue_events,
+    })
+}
 
 pub(crate) struct ItemSummary {
     pub(crate) denominator: u32,

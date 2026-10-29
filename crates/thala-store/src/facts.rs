@@ -3502,6 +3502,68 @@ pub fn load_release_promotions(
         .collect()
 }
 
+/// Healthy promotions after a freeze: (build, effective facts sequence, display unix time).
+/// The request id is the daemon's persisted `promotion-<request_seq>` identity. An unlinked
+/// promotion has no recorded display time; never substitute its requested or install time.
+#[allow(clippy::type_complexity)]
+pub fn load_healthy_release_builds(
+    connection: &Connection,
+    after: Seq,
+) -> Result<Vec<(thala_domain::ids::BuildId, Seq, u64)>, StoreError> {
+    use thala_domain::release::PromotionStateKind;
+
+    let mut promotions: Vec<_> = load_release_promotions(connection)?
+        .into_iter()
+        .filter(|promotion| {
+            promotion.state == PromotionStateKind::Healthy && promotion.updated_seq > after
+        })
+        .collect();
+    promotions
+        .sort_by(|left, right| (left.updated_seq, &left.id).cmp(&(right.updated_seq, &right.id)));
+    let manifests = load_release_manifests(connection)?;
+    let builtins = load_image_builtin_releases(connection)?;
+    let mut times = connection.prepare(
+        "SELECT processed_unix FROM release_requests
+         WHERE 'promotion-' || request_seq = ?1 AND kind IN ('promote', 'rollback')",
+    )?;
+    promotions
+        .into_iter()
+        .map(|promotion| {
+            let source_tree = manifests
+                .iter()
+                .find(|manifest| manifest.release == promotion.to)
+                .and_then(|manifest| manifest.source_tree);
+            let build = match source_tree {
+                Some(build) => build,
+                None => {
+                    let images: BTreeSet<_> = builtins
+                        .iter()
+                        .filter(|(_, release, _)| release == &promotion.to)
+                        .map(|(image, _, _)| image)
+                        .collect();
+                    if images.len() != 1 {
+                        return Err(StoreError::InvalidData(
+                            "healthy release 缺少可判定的 build-id".into(),
+                        ));
+                    }
+                    serde_json::from_value(serde_json::Value::String(
+                        images.into_iter().next().expect("one image").clone(),
+                    ))?
+                }
+            };
+            let processed: Option<i64> = times
+                .query_row([promotion.id.0], |row| row.get(0))
+                .optional()?
+                .flatten();
+            let unix = processed
+                .map(|value| m5::unsigned(value, "release processed_unix"))
+                .transpose()?
+                .unwrap_or(0);
+            Ok((build, promotion.updated_seq, unix))
+        })
+        .collect()
+}
+
 /// Load built-in release mappings in the order the image identities were first seen.
 pub fn load_image_builtin_releases(
     connection: &Connection,

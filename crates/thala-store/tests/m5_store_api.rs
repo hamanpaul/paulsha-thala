@@ -2785,3 +2785,198 @@ fn m5_wit_key_epoch_and_unpaired_u_unaffected_by_auto_rows() {
     write::retract_intervention(&store, &auto.id, "so-2", "false positive", 310).unwrap();
     assert_eq!(write::witness_epoch(&store, table).unwrap(), 1);
 }
+
+// WP6-6 additive facts queries authorized by the orchestrator on 2026-10-29.
+mod m5_report_facts {
+    use super::*;
+    use thala_domain::release::*;
+
+    #[test]
+    fn supersessions_retain_reason_and_sequence_and_exclude_active_freeze() {
+        let conn = open_in_memory().unwrap();
+        let first = installed(&conn);
+        assert!(facts::load_measurement_freeze_supersessions(&conn)
+            .unwrap()
+            .is_empty());
+        write::supersede_measurement_freeze(&conn, "replace first").unwrap();
+        let mut second = first.clone();
+        second.rc_build_id = BuildId(Digest([8; 32]));
+        second.freeze_digest = freeze_digest(&second);
+        write::install_measurement_freeze(&conn, &second, 400).unwrap();
+        write::supersede_measurement_freeze(&conn, "replace second").unwrap();
+        let mut active = second.clone();
+        active.rc_build_id = BuildId(Digest([7; 32]));
+        active.freeze_digest = freeze_digest(&active);
+        write::install_measurement_freeze(&conn, &active, 300).unwrap();
+        let rows = facts::load_measurement_freeze_supersessions(&conn).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0, first.freeze_digest);
+        assert_eq!(rows[0].2, "replace first");
+        assert_eq!(rows[1].0, second.freeze_digest);
+        assert_eq!(rows[1].2, "replace second");
+        assert!(rows[0].1 < rows[1].1);
+        for (digest, seq, _) in rows {
+            let stored: u64 = conn
+                .query_row(
+                    "SELECT superseded_seq FROM measurement_freezes WHERE freeze_digest = ?1",
+                    [digest.to_string()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(seq, Seq(stored));
+        }
+    }
+
+    #[test]
+    fn root_submission_sequences_exclude_spawned_child() {
+        let mut parent = parent(
+            "report-parent",
+            Some(allowance(&["research"], 40, 40, 1)),
+            true,
+        );
+        parent.spawn("research").unwrap();
+        let rows = facts::load_root_claim_submission_seqs(&parent.conn).unwrap();
+        assert_eq!(rows.len(), 1);
+        let stored: u64 = parent
+            .conn
+            .query_row(
+                "SELECT created_seq FROM claims WHERE claim_id = 'report-parent'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            rows.get(&ClaimId::from("report-parent")),
+            Some(&Seq(stored))
+        );
+        assert!(!rows.contains_key(&ClaimId::from("report-parent~research")));
+    }
+
+    fn requested(
+        conn: &Connection,
+        label: &str,
+        build: Option<BuildId>,
+        linked: bool,
+    ) -> PromotionId {
+        let release = ReleaseId(label.into());
+        let digest = Digest::of(&release);
+        write::record_release_manifest(
+            conn,
+            &ReleaseManifestRecord {
+                format_version: 1,
+                release: release.clone(),
+                source_tree: build,
+                binary_sha256: digest,
+                schema_version: 6,
+                daemon_protocol: 1,
+                monitor_wire: 1,
+                envelope_format: 1,
+                terminal_contract: 1,
+                stage_contract: 1,
+                build_flavor: BuildFlavorKind::Release,
+            },
+        )
+        .unwrap();
+        let id = if linked {
+            let request = write::insert_release_request(
+                conn,
+                &ReleaseRequestRecord {
+                    kind: ReleaseRequestKind::Promote,
+                    release: Some(release.clone()),
+                    source_path: None,
+                    expect_source_tree: build,
+                    approved_sha256: Some(digest),
+                    origin: "test".into(),
+                    requested_seq: Seq(0),
+                },
+                123,
+            )
+            .unwrap();
+            write::complete_release_request(conn, request.requested_seq, 456, "done", None)
+                .unwrap();
+            PromotionId(format!("promotion-{}", request.requested_seq.0))
+        } else {
+            PromotionId(label.into())
+        };
+        write::insert_release_promotion(
+            conn,
+            &ReleasePromotionRecord {
+                id: id.clone(),
+                from: None,
+                to: release,
+                approved_sha256: digest,
+                origin: "test".into(),
+                state: PromotionStateKind::Requested,
+                backup: None,
+                backup_sha256: None,
+                reason: None,
+                requested_seq: Seq(0),
+                updated_seq: Seq(0),
+            },
+        )
+        .unwrap();
+        id
+    }
+
+    fn healthy(conn: &Connection, id: &PromotionId) -> Seq {
+        for event in [
+            PromotionEvent::CompatEvaluated(ReleaseCompatVerdict::HotSwitch),
+            PromotionEvent::CurrentSwitched,
+        ] {
+            write::advance_release_promotion(conn, id, &event, None).unwrap();
+        }
+        write::advance_release_promotion(
+            conn,
+            id,
+            &PromotionEvent::CoreHealthy { build: None },
+            None,
+        )
+        .unwrap()
+        .0
+        .updated_seq
+    }
+
+    #[test]
+    fn healthy_builds_use_updated_sequence_and_only_linked_processed_time() {
+        let conn = open_in_memory().unwrap();
+        let older = requested(&conn, "older", Some(BuildId(Digest([1; 32]))), true);
+        let cutoff = healthy(&conn, &older);
+        let first = requested(&conn, "first", Some(BuildId(Digest([2; 32]))), true);
+        let second = requested(&conn, "second", Some(BuildId(Digest([3; 32]))), false);
+        let second_seq = healthy(&conn, &second);
+        let first_seq = healthy(&conn, &first);
+        // Requested but not healthy must never create an interval.
+        requested(&conn, "pending", Some(BuildId(Digest([4; 32]))), true);
+        assert_eq!(
+            facts::load_healthy_release_builds(&conn, cutoff).unwrap(),
+            vec![
+                (BuildId(Digest([3; 32])), second_seq, 0),
+                (BuildId(Digest([2; 32])), first_seq, 456),
+            ]
+        );
+    }
+
+    #[test]
+    fn healthy_builds_use_builtin_mapping_if_manifest_has_no_source_tree() {
+        let conn = open_in_memory().unwrap();
+        let id = requested(&conn, "builtin", None, false);
+        let build = BuildId(Digest([5; 32]));
+        write::record_image_builtin_release(&conn, &build, &ReleaseId("builtin".into())).unwrap();
+        let seq = healthy(&conn, &id);
+        assert_eq!(
+            facts::load_healthy_release_builds(&conn, Seq(0)).unwrap(),
+            [(build, seq, 0)]
+        );
+    }
+
+    #[test]
+    fn healthy_builds_refuse_unknown_build_instead_of_dropping_promotion() {
+        let conn = open_in_memory().unwrap();
+        let id = requested(&conn, "unknown", None, false);
+        healthy(&conn, &id);
+        assert!(matches!(
+            facts::load_healthy_release_builds(&conn, Seq(0)),
+            Err(StoreError::InvalidData(_))
+        ));
+    }
+}

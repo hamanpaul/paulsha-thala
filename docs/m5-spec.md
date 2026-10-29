@@ -1050,6 +1050,7 @@ pub struct ClaimFacts {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub child_spawns: Vec<ChildClaimSpawnRecord>,
 }
+// projection.rs ClaimStatusView additive（實作期修訂，WP4-L1；由 claim_lanes 讀出、None 不序列化；lane_id 同 SubmitPlacementRecord.lane 用 String）：#[serde(default, skip_serializing_if = "Option::is_none")] pub lane: Option<String>,
 
 // next_step.rs:1698 NextAction additive 變體：
 pub enum NextAction {

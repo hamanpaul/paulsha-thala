@@ -206,9 +206,10 @@ fn trial_tier_entries() -> Vec<ModelCapabilityRecord> {
     ]
 }
 
-/// 在測試暫存的受管 repo 內執行 git（隔離使用者與系統設定），回傳去尾端空白的 stdout。
-fn git_output(runtime: &common::TestRuntime, args: &[&str]) -> String {
-    let output = Command::new("git")
+/// 測試暫存受管 repo 內的 git 命令（隔離使用者與系統設定）。
+fn git_command(runtime: &common::TestRuntime, args: &[&str]) -> Command {
+    let mut command = Command::new("git");
+    command
         .arg("-C")
         .arg(&runtime.repo_dir)
         .args(args)
@@ -221,7 +222,13 @@ fn git_output(runtime: &common::TestRuntime, args: &[&str]) -> String {
         .env("GIT_AUTHOR_NAME", "Test Fixture")
         .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
         .env("GIT_COMMITTER_NAME", "Test Fixture")
-        .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+        .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid");
+    command
+}
+
+/// 在測試暫存的受管 repo 內執行 git（隔離使用者與系統設定），回傳去尾端空白的 stdout。
+fn git_output(runtime: &common::TestRuntime, args: &[&str]) -> String {
+    let output = git_command(runtime, args)
         .output()
         .expect("run git in test repo");
     assert!(
@@ -7714,4 +7721,572 @@ fn m5_env_concurrent_suspend_opens_single_span_and_resume_succeeds() {
         envelope_stderr(&resumed)
     );
     assert!(suspension_rows(&conn).iter().all(|row| row.3.is_some()));
+}
+
+// ---- WP4-L1：`thala submit --lane／--spec-input` 接線與 status 的 lane（§4.15a WP5 第 1 點、§13.3 J15、命令表）----
+
+/// 同 [`git_output`]，另經 stdin 交付 `input`（`git mktree` 用）。
+fn git_output_with_stdin(runtime: &common::TestRuntime, args: &[&str], input: &str) -> String {
+    let mut child = git_command(runtime, args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn git in test repo");
+    child
+        .stdin
+        .take()
+        .expect("git stdin")
+        .write_all(input.as_bytes())
+        .expect("寫入 git stdin");
+    let output = child.wait_with_output().expect("wait git");
+    assert!(
+        output.status.success(),
+        "git {args:?} 失敗：{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .expect("git 輸出為 UTF-8")
+        .trim()
+        .to_owned()
+}
+
+/// 以 plumbing 建立（或改寫）受管 repo 的凍結 evidence 分支：tip 只含 `docs/m5-exit/issues.json`（§5.3 第 1 點）。
+fn publish_evidence_registry(site: &Site, branch: &str, issues: &Value) {
+    let runtime = &site.runtime;
+    let file = runtime.root.path().join("evidence-issues.json");
+    fs::write(
+        &file,
+        serde_json::to_vec_pretty(issues).expect("issues JSON"),
+    )
+    .expect("寫入 evidence issues.json");
+    let blob = git_output(
+        runtime,
+        &["hash-object", "-w", file.to_str().expect("UTF-8 路徑")],
+    );
+    let exit_dir = git_output_with_stdin(
+        runtime,
+        &["mktree"],
+        &format!("100644 blob {blob}\tissues.json\n"),
+    );
+    let docs = git_output_with_stdin(
+        runtime,
+        &["mktree"],
+        &format!("040000 tree {exit_dir}\tm5-exit\n"),
+    );
+    let root = git_output_with_stdin(runtime, &["mktree"], &format!("040000 tree {docs}\tdocs\n"));
+    let commit = git_output(
+        runtime,
+        &["commit-tree", &root, "-m", "m5 evidence registry"],
+    );
+    git_output(
+        runtime,
+        &["update-ref", &format!("refs/heads/{branch}"), &commit],
+    );
+}
+
+/// 出貨 SatisfyUntilDone（cohort／development）workflow。
+fn development_workflow() -> Workflow {
+    serde_json::from_str(include_str!(
+        "../../thala-domain/tests/fixtures/workflow/satisfy_until_done.json"
+    ))
+    .expect("satisfy_until_done workflow")
+}
+
+/// 內建 multi-producer→integrate（coverage／research）workflow。
+fn research_workflow() -> Workflow {
+    serde_json::from_str(include_str!(
+        "../../thala-domain/tests/fixtures/workflow/multi_producer_integrate.json"
+    ))
+    .expect("multi_producer_integrate workflow")
+}
+
+/// CLI 提交用的 SubmitRecord（claim id＝`name`，spec／budget id 依名稱各自獨立）。`freeze` 為 Some 時授權綁其
+/// digest，repo／target 取凍結的 target_repo／trial_branch；None 時沿用 builder 的 repo 與分支（無凍結的 M4 形狀）。
+fn cli_record(
+    name: &str,
+    workflow: &Workflow,
+    freeze: Option<&MeasurementFreezeRecord>,
+    issue: Option<String>,
+) -> SubmitRecord {
+    let facts = ClaimFactsBuilder::new(name).build();
+    let mut spec = facts.spec.clone();
+    spec.id = SpecId::from(format!("spec-{name}"));
+    let mut authorization = facts.authorization.clone();
+    authorization.measurement_freeze = freeze.map(|freeze| freeze.freeze_digest);
+    let (repo, target_branch) = match freeze {
+        Some(freeze) => (freeze.target_repo.clone(), freeze.trial_branch.clone()),
+        None => (
+            facts.claim.repo.as_ref().to_owned(),
+            facts.claim.target_branch.as_ref().to_owned(),
+        ),
+    };
+    SubmitRecord {
+        claim: facts.claim.id.clone(),
+        issue,
+        repo,
+        target_branch,
+        spec,
+        authorization,
+        budget: Budget::new(
+            BudgetId::from(format!("budget-{name}")),
+            BudgetScope::Claim,
+            BudgetOwner::Claim(facts.claim.id.clone()),
+            Units(100),
+        )
+        .expect("budget"),
+        workflow: workflow.kind,
+    }
+}
+
+/// 以 CLI 執行 `thala submit --file <record> <extra>…`。
+fn run_submit(site: &Site, record: &SubmitRecord, extra: &[&str]) -> Output {
+    let file = site
+        .runtime
+        .root
+        .path()
+        .join(format!("submit-{}.json", record.claim));
+    fs::write(
+        &file,
+        serde_json::to_vec_pretty(record).expect("SubmitRecord JSON"),
+    )
+    .expect("寫入提交檔");
+    let mut args = vec!["submit", "--file", file.to_str().expect("UTF-8 路徑")];
+    args.extend_from_slice(extra);
+    common::cli::run(&site.runtime, &site.config, &args).expect("run thala submit")
+}
+
+/// 提交成功（退出 0）。
+fn assert_submitted(output: &Output, case: &str) {
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{case} 應提交成功：{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// 站台 state db 的唯讀連線（CLI 子行程執行前即釋放）。
+fn site_read(site: &Site) -> thala_store::connection::StoreConnectionReceipt {
+    thala_store::connection::open_read_only(common::cli::state_db(&site.config))
+        .expect("開啟測試 state db")
+}
+
+/// 提交被拒：退出 3、stderr 標 `REFUSED`，且該 claim 沒有寫入任何列。
+fn assert_submit_refused(site: &Site, output: &Output, claim: &str, case: &str) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "{case} 應 REFUSED（退出 3）：{stderr}"
+    );
+    assert!(
+        stderr.contains("REFUSED"),
+        "{case} 的 stderr 應標 REFUSED：{stderr}"
+    );
+    let rows: i64 = site_read(site)
+        .query_row(
+            "SELECT COUNT(*) FROM claims WHERE claim_id = ?1",
+            [claim],
+            |row| row.get(0),
+        )
+        .expect("計算 claim 列");
+    assert_eq!(rows, 0, "{case} 不得寫入 claim");
+}
+
+/// 以 CLI 開一個 lane，回傳新 lane 的 lane_id。
+fn open_cli_lane(site: &Site, kind: &str, extra: &[&str]) -> String {
+    let before = lanes_at(&site.config).len();
+    let mut args = vec![
+        "lane",
+        "open",
+        "--kind",
+        kind,
+        "--reason",
+        "WP4-L1 提交測試",
+        "--signoff",
+        "so-1",
+    ];
+    args.extend_from_slice(extra);
+    let output = run_lane(&site.runtime, &site.config, &args);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "lane open：{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let lanes = lanes_at(&site.config);
+    assert_eq!(lanes.len(), before + 1, "lane open 應寫一列");
+    lanes
+        .last()
+        .map(|lane| lane.lane_id.clone())
+        .expect("新 lane")
+}
+
+/// `thala status --claim C --json` 的該 claim 項（monitor 未啟動，CLI 降級讀唯讀快照）；先補一筆 derived view。
+fn status_claim_json(site: &Site, claim: &str) -> Value {
+    {
+        let conn = site_connection(site);
+        let seq: i64 = conn
+            .query_row(
+                "SELECT next - 1 FROM sequence WHERE name = 'facts'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("讀 facts 序號");
+        let view = common::monitor::derived_view(
+            ClaimId::from(claim),
+            u64::try_from(seq).expect("facts 序號非負"),
+        );
+        thala_store::write::persist_derived_view(&conn, &view).expect("寫入 derived view");
+    }
+    let output = common::cli::run(
+        &site.runtime,
+        &site.config,
+        &["status", "--claim", claim, "--json"],
+    )
+    .expect("run thala status");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "status：{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let view: Value = serde_json::from_slice(&output.stdout).expect("status JSON");
+    assert_eq!(view["claims"].as_array().map(Vec::len), Some(1), "{view}");
+    view["claims"][0].clone()
+}
+
+/// WP4-L1：`--lane` 在提交交易內寫 `claim_lanes`（並照常寫 `claim_clock`），`status --json` 出現該 lane。
+#[test]
+fn m5_wp4_l1_submit_lane_writes_claim_lane_and_status_lists_lane() {
+    let site = Site::new(true);
+    let (output, rows) = attempt(&site, &FreezeBundle::valid(&site));
+    assert_installed(&output, rows, "安裝凍結");
+    let lane = open_cli_lane(&site, "coverage", &[]);
+    let (freeze, _) = site_active_freeze(&site);
+    let record = cli_record("cli-cov-1", &research_workflow(), Some(&freeze), None);
+
+    let output = run_submit(&site, &record, &["--lane", lane.as_str()]);
+    assert_submitted(&output, "coverage lane 提交");
+    {
+        let conn = site_read(&site);
+        assert_eq!(
+            thala_store::facts::load_claim_lane(&conn, &record.claim)
+                .expect("讀 claim lane")
+                .as_deref(),
+            Some(lane.as_str()),
+            "claim_lanes 應登記該 lane"
+        );
+        assert!(
+            thala_store::facts::load_claim_clock(&conn, &record.claim)
+                .expect("讀 claim_clock")
+                .is_some(),
+            "提交交易應寫 claim_clock"
+        );
+    }
+    let status = status_claim_json(&site, "cli-cov-1");
+    assert_eq!(status["lane"], json!(lane), "status 應列出 lane：{status}");
+    let text = common::cli::run(
+        &site.runtime,
+        &site.config,
+        &["status", "--claim", "cli-cov-1", "--text"],
+    )
+    .expect("run thala status --text");
+    assert!(
+        String::from_utf8_lossy(&text.stdout).contains(&format!("lane：{lane}")),
+        "文字 status 應列出 lane：{}",
+        String::from_utf8_lossy(&text.stdout)
+    );
+}
+
+/// WP4-L1：未開、已關或已達 `lane_caps` 的 lane → `REFUSED`（退出 3），不寫任何列（F-LNE2、F-LNE4 的 CLI 半邊）。
+#[test]
+fn m5_wp4_l1_submit_lane_unknown_closed_or_over_cap_refused() {
+    let site = Site::new(true);
+    let mut bundle = FreezeBundle::valid(&site);
+    bundle.freeze.lane_caps.insert(LaneKind::Coverage, 1);
+    bundle.reseal();
+    let (output, rows) = attempt(&site, &bundle);
+    assert_installed(&output, rows, "安裝 coverage cap＝1 的凍結");
+    let (freeze, _) = site_active_freeze(&site);
+    let workflow = research_workflow();
+
+    let unknown = cli_record("cli-lane-unknown", &workflow, Some(&freeze), None);
+    let output = run_submit(&site, &unknown, &["--lane", "lane-999"]);
+    assert_submit_refused(&site, &output, "cli-lane-unknown", "未登記的 lane");
+
+    let lane = open_cli_lane(&site, "coverage", &[]);
+    let first = cli_record("cli-lane-first", &workflow, Some(&freeze), None);
+    assert_submitted(
+        &run_submit(&site, &first, &["--lane", lane.as_str()]),
+        "cap 內第 1 張",
+    );
+    let over = cli_record("cli-lane-over", &workflow, Some(&freeze), None);
+    let output = run_submit(&site, &over, &["--lane", lane.as_str()]);
+    assert_submit_refused(&site, &output, "cli-lane-over", "超過 lane_caps");
+
+    let closed = open_cli_lane(&site, "coverage", &[]);
+    let output = run_lane(
+        &site.runtime,
+        &site.config,
+        &["lane", "close", "--lane", closed.as_str()],
+    );
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let late = cli_record("cli-lane-closed", &workflow, Some(&freeze), None);
+    let output = run_submit(&site, &late, &["--lane", closed.as_str()]);
+    assert_submit_refused(&site, &output, "cli-lane-closed", "已關閉的 lane");
+    assert_eq!(
+        thala_store::facts::load_measurement_lanes(&site_read(&site))
+            .expect("讀 lane")
+            .iter()
+            .map(|(lane, claims)| (lane.lane_id.clone(), *claims))
+            .collect::<Vec<_>>(),
+        vec![(lane, 1), (closed, 0)],
+        "只有 cap 內的一張掛上 lane"
+    );
+}
+
+/// WP4-L1：`--spec-input B` 在提交交易內寫 `claim_spec_inputs`；B 未結案或不存在 → `REFUSED`；
+/// 重複或格式錯為用法錯（退出 2）（F-WF3 的 CLI 半邊）。
+#[test]
+fn m5_wp4_l1_submit_spec_input_writes_claim_spec_inputs() {
+    let site = Site::new(true);
+    let research = cli_record("cli-research-b", &research_workflow(), None, None);
+    assert_submitted(&run_submit(&site, &research, &[]), "research B");
+    let development = development_workflow();
+
+    let pending = cli_record("cli-dev-pending", &development, None, None);
+    let output = run_submit(&site, &pending, &["--spec-input", "cli-research-b"]);
+    assert_submit_refused(&site, &output, "cli-dev-pending", "B 尚未 done");
+    let missing = cli_record("cli-dev-missing", &development, None, None);
+    let output = run_submit(&site, &missing, &["--spec-input", "cli-no-such-claim"]);
+    assert_submit_refused(&site, &output, "cli-dev-missing", "B 不存在");
+
+    {
+        let conn = site_connection(&site);
+        thala_store::write::close_claim(
+            &conn,
+            &research.claim,
+            &thala_domain::closure::Closure::Done(thala_domain::closure::DoneRecord {
+                ship_candidate: thala_domain::ids::ShipCandidateId::from("ship-cli-research-b"),
+                merge_operation: thala_domain::ids::OperationId::from("merge-cli-research-b"),
+                merge_commit: CommitId::from("commit-cli-research-b"),
+                closing_operations: Vec::new(),
+            }),
+            i64::try_from(unix_now()).expect("unix 秒"),
+            60,
+        )
+        .expect("B 以 done 結案");
+    }
+
+    let twice = cli_record("cli-dev-twice", &development, None, None);
+    let output = run_submit(
+        &site,
+        &twice,
+        &[
+            "--spec-input",
+            "cli-research-b",
+            "--spec-input",
+            "cli-research-b",
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "重複 --spec-input 應為用法錯"
+    );
+    let unsafe_id = cli_record("cli-dev-unsafe", &development, None, None);
+    let output = run_submit(&site, &unsafe_id, &["--spec-input", "../cli-research-b"]);
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "不安全的 claim id 應為用法錯"
+    );
+
+    let accepted = cli_record("cli-dev-ok", &development, None, None);
+    let output = run_submit(&site, &accepted, &["--spec-input", "cli-research-b"]);
+    assert_submitted(&output, "B done 後提交");
+    let conn = site_read(&site);
+    assert_eq!(
+        thala_store::facts::load_claim_spec_inputs(&conn, &accepted.claim).expect("讀 spec 輸入"),
+        vec![research.claim.clone()],
+        "claim_spec_inputs 應登記 B"
+    );
+    let rows: i64 = conn
+        .query_row("SELECT COUNT(*) FROM claim_spec_inputs", [], |row| {
+            row.get(0)
+        })
+        .expect("計算 spec 輸入列");
+    assert_eq!(rows, 1, "被拒與用法錯的提交不得留下 spec 輸入列");
+}
+
+/// WP4-L1：凍結有效時 `submit --smoke`（檔案與內建兩種）→ `REFUSED`（退出 3）；無凍結的同一狀態照常接受；
+/// smoke 不接受 placement 旗標（用法錯）。
+#[test]
+fn m5_wp4_l1_smoke_submit_refused_while_freeze_active() {
+    let close_intake = |site: &Site| {
+        let conn = site_connection(site);
+        thala_store::write::set_dispatch_gate(
+            &conn,
+            DispatchGateReason::IntakeClosed,
+            "installer",
+            "WP4-L1",
+            true,
+        )
+        .expect("installer 關閉 intake");
+    };
+
+    let control = Site::new(true);
+    close_intake(&control);
+    let file = common::cli::write_submit(&control.runtime, "smoke-fixed", true).expect("smoke 檔");
+    let output = common::cli::run(
+        &control.runtime,
+        &control.config,
+        &[
+            "submit",
+            "--smoke",
+            "--file",
+            file.to_str().expect("UTF-8 路徑"),
+        ],
+    )
+    .expect("run thala submit --smoke");
+    assert_submitted(&output, "無凍結的 smoke");
+
+    let site = Site::new(true);
+    let (output, rows) = attempt(&site, &FreezeBundle::valid(&site));
+    assert_installed(&output, rows, "安裝凍結");
+    close_intake(&site);
+    let file = common::cli::write_submit(&site.runtime, "smoke-fixed", true).expect("smoke 檔");
+    let file = file.to_str().expect("UTF-8 路徑");
+    let output = common::cli::run(
+        &site.runtime,
+        &site.config,
+        &["submit", "--smoke", "--file", file],
+    )
+    .expect("run thala submit --smoke");
+    assert_submit_refused(&site, &output, "smoke-fixed", "凍結有效的 smoke 檔");
+    let output = common::cli::run(
+        &site.runtime,
+        &site.config,
+        &["submit", "--smoke", "--claim-id", "smoke-builtin"],
+    )
+    .expect("run thala submit --smoke --claim-id");
+    assert_submit_refused(&site, &output, "smoke-builtin", "凍結有效的內建 smoke");
+    for extra in [["--lane", "lane-1"], ["--spec-input", "smoke-fixed"]] {
+        let mut args = vec!["submit", "--smoke", "--file", file];
+        args.extend_from_slice(&extra);
+        let output =
+            common::cli::run(&site.runtime, &site.config, &args).expect("run thala submit");
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "smoke 帶 {extra:?} 應為用法錯"
+        );
+    }
+    let claims: i64 = site_read(&site)
+        .query_row("SELECT COUNT(*) FROM claims", [], |row| row.get(0))
+        .expect("計算 claim 列");
+    assert_eq!(claims, 0, "凍結有效時 smoke 不得寫入任何 claim");
+}
+
+/// WP4-L1：凍結有效且無 lane 時，CLI 從凍結 evidence 分支讀登記清單（digest 須等於凍結）並套登記順序；
+/// 讀不到或內容被改 → 只接受 RC 缺陷 issue（F-ISS1、F-ISS2 的 CLI 半邊）。
+#[test]
+fn m5_wp4_l1_cli_submit_applies_registry_order_under_freeze() {
+    let site = Site::new(true);
+    let bundle = FreezeBundle::valid(&site);
+    let (output, rows) = attempt(&site, &bundle);
+    assert_installed(&output, rows, "安裝凍結");
+    let (freeze, _) = site_active_freeze(&site);
+    let workflow = development_workflow();
+    let submit_issue = |number: u32| {
+        let record = cli_record(
+            &format!("cli-cohort-{number}"),
+            &workflow,
+            Some(&freeze),
+            Some(number.to_string()),
+        );
+        run_submit(&site, &record, &[])
+    };
+
+    // evidence 分支尚無登記清單：登記 issue 也被拒，RC 缺陷 issue 仍可提交。
+    assert_submit_refused(&site, &submit_issue(1), "cli-cohort-1", "無登記清單");
+    let output = run_issue(
+        &site,
+        &[
+            "add-rc-defect",
+            "--issue",
+            "42",
+            "--reason",
+            "試跑中發現的 RC 缺陷",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_submitted(&submit_issue(42), "RC 缺陷 issue");
+
+    publish_evidence_registry(&site, &freeze.evidence_branch, &bundle.issues);
+    assert_submit_refused(
+        &site,
+        &submit_issue(2),
+        "cli-cohort-2",
+        "跳號（1 未提交也未 skip）",
+    );
+    assert_submitted(&submit_issue(1), "登記第 1 筆");
+    assert_submitted(&submit_issue(2), "登記第 2 筆");
+    assert_submit_refused(&site, &submit_issue(99), "cli-cohort-99", "登記清單外");
+
+    // evidence 分支的登記清單被改（拿掉 3）：digest 與凍結不符，不得據以放行 4。
+    let mut tampered = bundle.issues.as_array().expect("issues 陣列").clone();
+    tampered.retain(|row| row["issue"]["issue"] != json!("3"));
+    publish_evidence_registry(&site, &freeze.evidence_branch, &Value::Array(tampered));
+    assert_submit_refused(&site, &submit_issue(4), "cli-cohort-4", "登記清單遭改");
+    publish_evidence_registry(&site, &freeze.evidence_branch, &bundle.issues);
+    assert_submitted(&submit_issue(3), "還原後的第 3 筆");
+    assert_eq!(
+        thala_store::facts::load_claim_lane(&site_read(&site), &ClaimId::from("cli-cohort-3"))
+            .expect("讀 claim lane"),
+        None,
+        "cohort claim 不掛 lane"
+    );
+}
+
+/// WP4-L1：無凍結、無 lane、無 spec input 的提交與 M4 相同（輸出、無 lane／spec 輸入列）；status 無 lane 時
+/// JSON 不含 `lane` 鍵；無凍結時帶 `--lane` → `REFUSED`；`--parent` 仍是未知參數（F-CHD1 的 CLI 半邊）。
+#[test]
+fn m5_wp4_l1_submit_without_freeze_matches_m4_and_status_omits_lane() {
+    let site = Site::new(true);
+    let workflow = development_workflow();
+    let record = cli_record("cli-plain", &workflow, None, None);
+    let output = run_submit(&site, &record, &[]);
+    assert_submitted(&output, "M4 形狀的提交");
+    let stdout: Value = serde_json::from_slice(&output.stdout).expect("submit JSON");
+    assert_eq!(stdout, json!({"claim": "cli-plain", "訊息": "已提交"}));
+    {
+        let conn = site_read(&site);
+        assert_eq!(
+            thala_store::facts::load_claim_lane(&conn, &record.claim).expect("讀 claim lane"),
+            None
+        );
+        assert!(
+            thala_store::facts::load_claim_spec_inputs(&conn, &record.claim)
+                .expect("讀 spec 輸入")
+                .is_empty()
+        );
+        assert!(thala_store::facts::load_claim_clock(&conn, &record.claim)
+            .expect("讀 claim_clock")
+            .is_some());
+    }
+    let status = status_claim_json(&site, "cli-plain");
+    assert!(
+        status.get("lane").is_none(),
+        "無 lane 時 status JSON 不得含 lane 鍵：{status}"
+    );
+
+    let laned = cli_record("cli-plain-lane", &workflow, None, None);
+    let output = run_submit(&site, &laned, &["--lane", "lane-1"]);
+    assert_submit_refused(&site, &output, "cli-plain-lane", "無凍結時帶 --lane");
+    let child = cli_record("cli-plain-child", &workflow, None, None);
+    let output = run_submit(&site, &child, &["--parent", "cli-plain"]);
+    assert_eq!(output.status.code(), Some(2), "--parent 應為未知參數");
 }

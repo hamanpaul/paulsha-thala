@@ -23,9 +23,10 @@ use thala_domain::job::{
     InspectOutcome, JobIsolation, JobRef, JobState, LaunchRecord, ProcessTreeRef, RuntimeEnvelope,
     RuntimeRecord,
 };
+use thala_domain::measurement::{MeasurementFreezeRecord, RegisteredIssueRecord};
 use thala_domain::projection::{
     DoctorEntry, DoctorKind, DoctorView, MonitorError, MonitorProtocolVersion, MonitorQuery,
-    MonitorReply, MonitorRequest, StatusView, SubmitRecord,
+    MonitorReply, MonitorRequest, StatusView, SubmitPlacementRecord, SubmitRecord,
 };
 use thala_domain::skill::SkillListSnapshot;
 use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
@@ -102,6 +103,20 @@ enum Commands {
             help = "內建固定 smoke 的 claim id；只在 --smoke 且沒有 --file 時使用"
         )]
         claim_id: Option<String>,
+        #[arg(
+            long,
+            value_name = "L",
+            conflicts_with_all = ["smoke", "revise_spec", "revise_authorization"],
+            help = "M5：在提交交易內掛上已開啟的 lane（lane_id）"
+        )]
+        lane: Option<String>,
+        #[arg(
+            long,
+            value_name = "B",
+            conflicts_with_all = ["smoke", "revise_spec", "revise_authorization"],
+            help = "M5：spec 輸入，已 done 的非 development claim；可重複"
+        )]
+        spec_input: Vec<String>,
         #[command(flatten)]
         output: OutputOptions,
     },
@@ -371,6 +386,8 @@ fn handle_command(
             revise_authorization,
             smoke,
             claim_id,
+            lane,
+            spec_input,
             output,
         } => submit(
             config,
@@ -379,6 +396,7 @@ fn handle_command(
             revise_authorization,
             smoke,
             claim_id,
+            submit_placement(lane, spec_input)?,
             output.text,
         ),
         Commands::Status {
@@ -533,7 +551,7 @@ fn submit_builtin_smoke(
     let workflow = built_in_workflow(&record.workflow)?;
     let connection = open_checked_state(config)?;
     thala_store::write::submit_smoke_claim(&connection, &record, &workflow)
-        .map_err(map_business_write_error)?;
+        .map_err(map_submit_write_error)?;
     if text {
         Ok(format!("已提交 claim：{}", record.claim))
     } else {
@@ -643,6 +661,7 @@ fn builtin_smoke_record(config: &DaemonConfig, claim: &str) -> Result<SubmitReco
     })
 }
 
+#[allow(clippy::too_many_arguments)] // clap 的 Submit 旗標逐一傳入；placement 只在新提交使用（clap 互斥）。
 fn submit(
     config: &DaemonConfig,
     file: Option<PathBuf>,
@@ -650,6 +669,7 @@ fn submit(
     revise_authorization_claim: Option<String>,
     smoke: bool,
     claim_id: Option<String>,
+    placement: SubmitPlacementRecord,
     text: bool,
 ) -> Result<String, CliError> {
     if smoke && file.is_none() {
@@ -694,9 +714,19 @@ fn submit(
     if smoke {
         thala_store::write::submit_smoke_claim(&connection, &record, &workflow)
     } else {
-        thala_store::write::submit_claim(&connection, &record, &workflow)
+        // §4.13 同步清單 6：placement 與登記清單在同一提交交易內套用 validate_submit_m5。無凍結、無 lane、
+        // 無 spec input 時與 M4 相同（`submit_claim` 即以預設 placement 與空清單委派此入口）。
+        let registry = submit_issue_registry(config, &connection, &record, &placement)?;
+        thala_store::write::submit_claim_m5(
+            &connection,
+            &record,
+            &workflow,
+            &placement,
+            &registry,
+            unix_now(),
+        )
     }
-    .map_err(map_business_write_error)?;
+    .map_err(map_submit_write_error)?;
     if text {
         Ok(format!("已提交 claim：{}", record.claim))
     } else {
@@ -704,6 +734,87 @@ fn submit(
             "claim": record.claim,
             "訊息": "已提交",
         }))
+    }
+}
+
+/// M5 提交位置（命令表 `thala submit --file C [--lane L] [--spec-input B]…`）：spec input 的 claim id
+/// 格式錯或重複為用法錯；lane 是否存在、開啟、未超 cap 由提交交易判定（REFUSED）。
+fn submit_placement(
+    lane: Option<String>,
+    spec_inputs: Vec<String>,
+) -> Result<SubmitPlacementRecord, CliError> {
+    let mut seen = BTreeSet::new();
+    for input in &spec_inputs {
+        validate_claim_id(input)?;
+        if !seen.insert(input.as_str()) {
+            return Err(CliError::Input("--spec-input 不可重複"));
+        }
+    }
+    Ok(SubmitPlacementRecord {
+        lane,
+        spec_inputs: spec_inputs.into_iter().map(ClaimId::from).collect(),
+    })
+}
+
+/// 凍結 evidence 分支上的登記清單（§5.3 第 1 點：`m5-evidence` 的 `docs/m5-exit/issues.json`）。
+const EVIDENCE_ISSUE_REGISTRY_PATH: &str = "docs/m5-exit/issues.json";
+const EVIDENCE_GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// 登記順序判定用的登記清單（§5.3 第 2 點）：只在凍結有效、提交不帶 lane 且授權綁該凍結時讀取。
+/// 來源是受管 repo 的 `refs/heads/<evidence_branch>:docs/m5-exit/issues.json`，內容必須等於凍結的
+/// `issue_registry_digest`；讀不到或不符時回空清單——store 只接受已有 `rc_defect_added` 事件的 issue（fail-closed）。
+fn submit_issue_registry(
+    config: &DaemonConfig,
+    connection: &Connection,
+    record: &SubmitRecord,
+    placement: &SubmitPlacementRecord,
+) -> Result<Vec<RegisteredIssueRecord>, CliError> {
+    if placement.lane.is_some() {
+        return Ok(Vec::new());
+    }
+    let Some((freeze, _)) = thala_store::facts::load_active_measurement_freeze(connection)
+        .map_err(|_| CliError::Store)?
+    else {
+        return Ok(Vec::new());
+    };
+    if record.authorization.measurement_freeze != Some(freeze.freeze_digest) {
+        return Ok(Vec::new());
+    }
+    Ok(evidence_issue_registry(config, &freeze).unwrap_or_else(|| {
+        eprintln!(
+            "凍結 evidence 分支 {} 沒有與 issue_registry_digest 相符的 {EVIDENCE_ISSUE_REGISTRY_PATH}；只接受 RC 缺陷 issue",
+            freeze.evidence_branch
+        );
+        Vec::new()
+    }))
+}
+
+fn evidence_issue_registry(
+    config: &DaemonConfig,
+    freeze: &MeasurementFreezeRecord,
+) -> Option<Vec<RegisteredIssueRecord>> {
+    let git = thala_git::cli::GitCli::open(&config.repo_dir).ok()?;
+    let object = format!(
+        "refs/heads/{}:{EVIDENCE_ISSUE_REGISTRY_PATH}",
+        freeze.evidence_branch
+    );
+    let output = git
+        .run_with_timeout(["cat-file", "blob", object.as_str()], EVIDENCE_GIT_TIMEOUT)
+        .ok()?;
+    let registry: Vec<RegisteredIssueRecord> = serde_json::from_slice(&output.stdout).ok()?;
+    (thala_domain::digest::Digest::of(&registry) == freeze.issue_registry_digest)
+        .then_some(registry)
+}
+
+/// 提交的 store 錯誤：M5 提交規則（凍結、lane、登記順序、spec input、smoke）的拒絕為 `REFUSED`（退出 3），
+/// 細節先印到 stderr；其餘沿用 [`map_business_write_error`]。
+fn map_submit_write_error(error: StoreError) -> CliError {
+    match error {
+        StoreError::InvalidData(message) if message.starts_with("REFUSED") => {
+            eprintln!("{message}");
+            CliError::Rejected("REFUSED")
+        }
+        error => map_business_write_error(error),
     }
 }
 
@@ -1869,6 +1980,9 @@ fn render_status_text(status: &StatusView) -> String {
                 "投影已更新"
             },
         ));
+        if let Some(lane) = &claim.lane {
+            lines.push(format!("  lane：{lane}"));
+        }
         if claim.rendered.actions.is_empty() {
             lines.push("  下一步：尚無".to_owned());
         } else {

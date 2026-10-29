@@ -845,6 +845,7 @@ fn claim_status(
     let recent_answer_outcomes = outcomes
         .query_map([view.claim.as_ref()], |row| row.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
+    let lane = facts::load_claim_lane(connection, &view.claim)?;
     Ok(ClaimStatusView {
         claim: view.claim,
         closed: view.closed,
@@ -859,6 +860,7 @@ fn claim_status(
         recent_answer_outcomes,
         fallback: None,
         cost: None,
+        lane,
     })
 }
 

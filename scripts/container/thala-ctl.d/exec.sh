@@ -11,7 +11,7 @@ thala_ctl_exec() {
 
 thala_ctl_exec_root() {
   if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
-    printf 'OK exec-root：白名單 admin init-layout --repair 與 volume adopt\n'
+    printf 'OK exec-root：白名單 admin init-layout --repair、volume adopt 與 m5 gc-readback\n'
     return 0
   fi
   local allowed=0
@@ -19,6 +19,9 @@ thala_ctl_exec_root() {
     allowed=1
   fi
   if [[ "${1:-}" == "volume" && "${2:-}" == "adopt" ]]; then
+    allowed=1
+  fi
+  if [[ "${1:-}" == "m5" && "${2:-}" == "gc-readback" && $# -eq 2 ]]; then
     allowed=1
   fi
   if (( allowed == 0 )); then

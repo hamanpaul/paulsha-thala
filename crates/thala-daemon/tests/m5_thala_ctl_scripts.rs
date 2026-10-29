@@ -483,31 +483,33 @@ fn m5_ctl_watch_uses_600_second_default_interval() {
 #[test]
 fn m5_pre_collector_rejects_random_wp_f_mentions() {
     let dir = tempfile::tempdir().unwrap();
-    Command::new("git")
-        .args(["init"])
-        .current_dir(dir.path())
-        .output()
-        .unwrap();
-    Command::new("git")
-        .args(["config", "user.email", "test@example.com"])
-        .current_dir(dir.path())
-        .output()
-        .unwrap();
-    Command::new("git")
-        .args(["config", "user.name", "test"])
-        .current_dir(dir.path())
-        .output()
-        .unwrap();
-    Command::new("git")
-        .args([
+    // git 前置命令要檢查退出碼，避免 commit 失敗時仍假設成功。
+    for args in [
+        &["init"][..],
+        &["config", "user.email", "test@example.com"][..],
+        &["config", "user.name", "test"][..],
+        &[
             "commit",
             "--allow-empty",
             "-m",
             "docs: WP-F cleanup note without the flaky carryover merge",
-        ])
-        .current_dir(dir.path())
-        .output()
-        .unwrap();
+        ][..],
+    ] {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(dir.path())
+            .output()
+            .unwrap()
+            .status;
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    // 隔離 env_clear，PATH 指向測試 bin 目錄並放回空輸出的 docker／gh stub
+    // （同檔 run_m5 的做法），HOME 設為暫存目錄，避免 exec 進真實容器。
+    let bin = dir.path().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    write_exe(&bin.join("docker"), "#!/usr/bin/env bash\nexit 0\n");
+    write_exe(&bin.join("gh"), "#!/usr/bin/env bash\nexit 0\n");
 
     let script = format!(
         r#"source "{}/thala-ctl.d/common.sh" 2>/dev/null || true
@@ -524,6 +526,9 @@ thala_ctl_m5_check_flaky"#,
         .arg("-c")
         .arg(&script)
         .current_dir(dir.path())
+        .env_clear()
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("HOME", dir.path())
         .output()
         .unwrap();
     assert!(

@@ -8053,9 +8053,15 @@ fn close_claim_tx(
          WHERE claim_id = ?2 AND outcome IS NULL",
         params![seq, claim.as_ref()],
     )?;
-    if matches!(closure, Closure::Reject { .. }) {
+    match closure {
         // §13.4「父 reject 級聯」掛點：同一結案交易處理 Core 建立的未結案子 claim。
-        m5::cascade_parent_reject_tx(tx, claim, closure_unix, retain_until)?;
+        Closure::Reject { .. } => {
+            m5::cascade_parent_reject_tx(tx, claim, closure_unix, retain_until)?
+        }
+        // §13.4「父 done 級聯」掛點（m5-owner-64）：同一結案交易分區結案 Core 建立的未結案子 claim。
+        Closure::Done(done) => {
+            m5::cascade_parent_done_tx(tx, claim, done, closure_unix, retain_until)?
+        }
     }
     insert_notification_tx(
         tx,

@@ -12,25 +12,31 @@ use thala_domain::authorization::Authorization;
 use thala_domain::budget::{
     Budget, BudgetOwner, BudgetScope, LedgerEntry, LedgerKind, SettlementKey, Units,
 };
+use thala_domain::candidate::{
+    Candidate, CandidateIdentity, CandidateOrigin, CandidateRefRecord, Surface,
+};
 use thala_domain::child_claim::{
-    child_spawn_evaluation, ChildAuthorizationSourceKind, ChildClaimAllowanceRecord,
-    ChildClaimIntent, ChildClaimRefusalReason,
+    child_output_ready, child_spawn_evaluation, ChildAuthorizationSourceKind,
+    ChildClaimAllowanceRecord, ChildClaimIntent, ChildClaimRefusalReason,
 };
 use thala_domain::closure::{Closure, DoneRecord};
 use thala_domain::decision::{AnswerRecord, AnswerRequest, DecisionOrigin};
 use thala_domain::digest::Digest;
 use thala_domain::facts::ClaimFacts;
-use thala_domain::git_operation::GitOperationKind;
+use thala_domain::git_operation::{
+    ExpectedResult, GitOperation, GitOperationKind, GitOperationResult,
+};
 use thala_domain::ids::{
-    BudgetId, BuildId, ChildName, ClaimId, CommitId, JobId, LedgerEntryId, NonEmptyString,
-    OperationId, ReservationId, Seq, ShipCandidateId,
+    AcceptanceCriterionId, BudgetId, BuildId, CandidateId, ChildName, ClaimId, CommitId,
+    EvidenceId, JobId, LedgerEntryId, NonEmptyString, OperationId, ReservationId, Seq,
+    ShipCandidateId, StageId, TreeId, WorktreeId,
 };
 use thala_domain::intervention::{
     counted_intervention_kinds, InterventionActionKind, InterventionKind, InterventionRecord,
     InterventionSourceKind, WitnessVerdict,
 };
 use thala_domain::job::{
-    JobIsolation, JobOutcome, JobRef, JobResult, JobResultBinding, RuntimeEnvelope,
+    JobIsolation, JobOutcome, JobRef, JobResult, JobResultBinding, JobState, RuntimeEnvelope,
 };
 use thala_domain::measurement::{
     freeze_digest, CohortIssueEventKind, CohortItemKey, CohortOutcomeKind, LaneKind,
@@ -38,15 +44,23 @@ use thala_domain::measurement::{
     SuspensionClockKind, WallClockPolicyKind, TAXONOMY_REVISION,
 };
 use thala_domain::next_step::{DerivationTrace, NextAction, NextStep, Question, ReconcileSummary};
+use thala_domain::persona::Persona;
+use thala_domain::ports::GitHistoryPort;
 use thala_domain::projection::{SubmitPlacementRecord, SubmitRecord};
+use thala_domain::ship_candidate::{MergeStrategy, ShipCandidate, TargetTip};
+use thala_domain::snapshot::SnapshotKind;
 use thala_domain::trial::{
     EnvelopeLimitKind, HarnessEnvelopeRecord, InjectionKind, TrialEnvelopeRecord,
 };
 use thala_domain::workflow::{ChildClaimDeclaration, Workflow};
+use thala_domain::worktree::{
+    worktree_cleanup, worktree_condition, WorktreeEvent, WorktreeIntent, WorktreeOutcome,
+    WorktreeReason,
+};
 use thala_store::connection::{open_in_memory, StoreError};
 use thala_store::facts;
 use thala_store::write;
-use thala_testkit::builders::ClaimFactsBuilder;
+use thala_testkit::builders::{facts_git_for_test, reviewer_model, ClaimFactsBuilder};
 
 // ---- 共用 ----
 
@@ -1920,11 +1934,8 @@ struct Parent {
 
 /// 父 claim：research workflow 宣告三個 producer 子名稱；父授權帶 allowance；claim budget 100。
 fn parent(id: &str, allowance: Option<ChildClaimAllowanceRecord>, lane: bool) -> Parent {
-    let conn = open_in_memory().unwrap();
     let research = workflow_fixture("multi_producer_integrate");
-    write::insert_workflow(&conn, &research).unwrap();
-    let mut workflow = research.clone();
-    workflow.children = ["research", "other", "third"]
+    let children = ["research", "other", "third"]
         .iter()
         .map(|name| ChildClaimDeclaration {
             name: ChildName::from(*name),
@@ -1932,6 +1943,21 @@ fn parent(id: &str, allowance: Option<ChildClaimAllowanceRecord>, lane: bool) ->
             spec_template: TEMPLATE.into(),
         })
         .collect();
+    parent_declaring(id, allowance, lane, children)
+}
+
+/// 同 `parent`，子名稱宣告由呼叫端給定（子 workflow 須已寫入或與父 workflow 相同）。
+fn parent_declaring(
+    id: &str,
+    allowance: Option<ChildClaimAllowanceRecord>,
+    lane: bool,
+    children: Vec<ChildClaimDeclaration>,
+) -> Parent {
+    let conn = open_in_memory().unwrap();
+    let research = workflow_fixture("multi_producer_integrate");
+    write::insert_workflow(&conn, &research).unwrap();
+    let mut workflow = research.clone();
+    workflow.children = children;
     let mut submission = submission(
         id,
         workflow.clone(),
@@ -2436,6 +2462,609 @@ fn m5_wp16_child_authorization_widening_is_refused() {
     assert_eq!(
         latest_authorization(&parent.conn, &legacy.id),
         (2, legacy_wider)
+    );
+}
+
+// ---- WP16 CC2（m5-owner-64）：父 done 的分區級聯（F-CHD26～F-CHD28）、cleanup 保護 child_inputs（F-CHD30）----
+
+/// 子 claim 的內容：與 domain 的 `ready_child`（`m5_wp16_child_claims.rs`）同構——ClaimFactsBuilder 的已採信 Git
+/// candidate、plan 只要求 CreateCandidateRef、ref 已在該 candidate 上建立；只留 Review 驗收標準 AC-2（gate evidence
+/// 的採信必須經 job result，C4 觸發器，不屬本 store 單元）。job／evidence id 帶子 claim id，讓多個子 claim 同存一個
+/// store。spec 與 workflow 經父 workflow 的 children 宣告由 spawn 交易寫入，其餘由 `write_child_content` 寫入。
+struct ChildContent {
+    facts: ClaimFacts,
+    candidate: CandidateId,
+}
+
+fn old_runtime(key: &str) -> RuntimeEnvelope {
+    RuntimeEnvelope {
+        runtime_instance_id: "old-runtime".into(),
+        pid: 10,
+        process_start_time: 20,
+        process_group_id: 30,
+        nonce: format!("nonce-{key}"),
+    }
+}
+
+fn child_content(parent: &str, name: &str) -> ChildContent {
+    let claim = format!("{parent}~{name}");
+    let mut facts = ClaimFactsBuilder::new(&claim)
+        .accepted_candidate(&format!("tree-{claim}"), "T0")
+        .build();
+    let review = AcceptanceCriterionId::from("AC-2");
+    facts
+        .spec
+        .acceptance_criteria
+        .retain(|criterion| criterion.id == review);
+    for binding in &mut facts.workflow.bindings {
+        binding.satisfies.retain(|id| id == &review);
+    }
+    let workflow = facts.workflow.identity();
+    let plan = facts.plan.as_mut().unwrap();
+    plan.workflow = workflow;
+    plan.acceptance_mapping.retain(|id, _| id == &review);
+    plan.required_closing_operations = BTreeSet::from([GitOperationKind::CreateCandidateRef]);
+    let build = JobRef {
+        job: JobId::from(format!("job-build-{claim}")),
+        attempt: 1,
+    };
+    facts.jobs[0].r#ref = build.clone();
+    facts.jobs[0].last_runtime_envelope = Some(old_runtime(&claim));
+    let candidate = &mut facts.candidates[0];
+    candidate.lineage.origin = CandidateOrigin::JobOutput(build.clone());
+    candidate.accepted.as_mut().unwrap().by_job = Some(build);
+    let candidate = candidate.id.clone();
+    let spec_digest = facts.spec.content_digest();
+    facts
+        .evidence
+        .retain(|evidence| evidence.criteria.contains(&review));
+    let evidence = &mut facts.evidence[0];
+    evidence.id = EvidenceId::from(format!("ev-review-{claim}"));
+    evidence.origin = JobRef {
+        job: JobId::from(format!("job-review-{claim}")),
+        attempt: 1,
+    };
+    if let Some(digest) = evidence.required_surfaces.get_mut(&Surface::Spec) {
+        *digest = spec_digest;
+    }
+    // reviewer evidence 的 origin job（FK）；已收取、非 current，不影響就緒判定。
+    let mut origin = facts.jobs[0].clone();
+    origin.r#ref = evidence.origin.clone();
+    origin.stage = StageId::from("review");
+    origin.persona = Persona::Reviewer;
+    origin.agent_model = reviewer_model();
+    origin.input.candidate_input = Some(candidate.clone());
+    origin.last_runtime_envelope = Some(old_runtime(&format!("review-{claim}")));
+    origin.current = false;
+    facts.jobs.push(origin);
+    let operation = OperationId::from(format!("ref-{claim}"));
+    let identity = facts.candidates[0].identity.clone();
+    let CandidateIdentity::Git { tree, .. } = &identity else {
+        panic!("fixture candidate is Git")
+    };
+    let source = facts_git_for_test(&facts).commit_of_candidate(&identity);
+    facts.git_operations.push(GitOperation {
+        id: operation.clone(),
+        claim: ClaimId::from(claim.as_str()),
+        kind: GitOperationKind::CreateCandidateRef,
+        expected_source: source,
+        expected_target: None,
+        strategy: None,
+        expected_result: Some(ExpectedResult::ResultTree(tree.clone())),
+        ship_candidate: None,
+        candidate: Some(candidate.clone()),
+        child_candidate: None,
+        requested_seq: Seq(600),
+        result: Some(GitOperationResult::Succeeded {
+            receipt: None,
+            ship_candidate: None,
+            pr_number: None,
+            resync: None,
+            archive: None,
+            completed_seq: Seq(601),
+        }),
+    });
+    facts.candidate_refs.push(CandidateRefRecord {
+        claim: ClaimId::from(claim.as_str()),
+        candidate: candidate.clone(),
+        ref_name: format!("refs/thala/candidates/{claim}/{candidate}"),
+        created_by: operation,
+        recycled_by: None,
+        retain_until_unix: None,
+    });
+    ChildContent { facts, candidate }
+}
+
+fn insert_accepted_candidate(conn: &Connection, candidate: &Candidate) {
+    let mut identity = candidate.clone();
+    let acceptance = identity.accepted.take().unwrap();
+    write::insert_candidate_with_touched_paths(conn, &identity, None).unwrap();
+    write::accept_candidate(conn, &candidate.id, &acceptance).unwrap();
+}
+
+fn write_child_content(conn: &Connection, content: &ChildContent) {
+    let facts = &content.facts;
+    write::insert_plan(conn, facts.plan.as_ref().unwrap()).unwrap();
+    for job in &facts.jobs {
+        write::insert_job(conn, job).unwrap();
+    }
+    for candidate in &facts.candidates {
+        insert_accepted_candidate(conn, candidate);
+    }
+    for evidence in &facts.evidence {
+        write::insert_evidence_fixture_accepted(conn, evidence).unwrap();
+    }
+    for operation in &facts.git_operations {
+        write::insert_git_operation(conn, operation).unwrap();
+    }
+    for reference in &facts.candidate_refs {
+        write::insert_candidate_ref(conn, reference).unwrap();
+    }
+}
+
+/// 父 claim（allowance 每子 30、合計 100）與 names 的 Core 建立子 claim，每個子 claim 都已就緒待父整合。
+struct Family {
+    parent: Parent,
+    children: BTreeMap<&'static str, ChildContent>,
+}
+
+impl Family {
+    fn child(&self, name: &str) -> ClaimId {
+        ClaimId::from(format!("{}~{name}", self.parent.facts.claim.id))
+    }
+
+    fn output(&self, name: &str) -> CandidateId {
+        self.children[name].candidate.clone()
+    }
+
+    fn conn(&self) -> &Connection {
+        &self.parent.conn
+    }
+
+    /// 某子 claim 再產出一個更新的已採信 candidate（沒有 evidence、沒有 ref → 不再就緒）。
+    fn newer_output(&self, name: &str) -> CandidateId {
+        let child = self.child(name);
+        let mut newer = ClaimFactsBuilder::new(child.as_ref())
+            .accepted_candidate(&format!("tree-{child}-newer"), "T0")
+            .build();
+        let job = JobRef {
+            job: JobId::from(format!("job-rebuild-{child}")),
+            attempt: 1,
+        };
+        newer.jobs[0].r#ref = job.clone();
+        let candidate = &mut newer.candidates[0];
+        candidate.lineage.origin = CandidateOrigin::JobOutput(job.clone());
+        let acceptance = candidate.accepted.as_mut().unwrap();
+        acceptance.by_job = Some(job);
+        acceptance.seq = Seq(8_000);
+        write::insert_job(self.conn(), &newer.jobs[0]).unwrap();
+        insert_accepted_candidate(self.conn(), candidate);
+        candidate.id.clone()
+    }
+}
+
+fn family(id: &str, names: &[&'static str]) -> Family {
+    let children: BTreeMap<_, _> = names
+        .iter()
+        .map(|name| (*name, child_content(id, name)))
+        .collect();
+    let declarations = children
+        .iter()
+        .map(|(name, content)| ChildClaimDeclaration {
+            name: ChildName::from(*name),
+            workflow: content.facts.workflow.identity(),
+            spec_template: serde_json::to_string(&content.facts.spec).unwrap(),
+        })
+        .collect();
+    let mut parent = parent_declaring(id, Some(allowance(names, 30, 100, 3)), false, declarations);
+    let (sample, gates) = ClaimFactsBuilder::new(id).build_with_gate_records();
+    let workflow = &children.values().next().unwrap().facts.workflow;
+    write::insert_workflow(&parent.conn, workflow).unwrap();
+    for record in &gates {
+        write::insert_gate(&parent.conn, record).unwrap();
+    }
+    write::insert_snapshot(&parent.conn, &sample.snapshots[&SnapshotKind::SkillList]).unwrap();
+    for (name, content) in &children {
+        parent.spawn(name).unwrap();
+        write_child_content(&parent.conn, content);
+    }
+    Family { parent, children }
+}
+
+/// 父 integrator（current job 以 child_inputs 取 names 的子產出）產出父 candidate（JobOutput）並形成 ship candidate；
+/// 回傳父 merge 對帳後推出的 DoneRecord（merge 已入 target）。
+fn integrate(family: &Family, names: &[&str]) -> DoneRecord {
+    let conn = family.conn();
+    let parent = family.parent.facts.claim.clone();
+    let template = ClaimFactsBuilder::new(parent.id.as_ref())
+        .accepted_candidate(&format!("tree-{}-integrated", parent.id), "T0")
+        .build();
+    let mut job = template.jobs[0].clone();
+    job.r#ref = JobRef {
+        job: JobId::from(format!("job-integrate-{}", parent.id)),
+        attempt: 1,
+    };
+    job.input.child_inputs = names
+        .iter()
+        .map(|name| (ChildName::from(*name), family.output(name)))
+        .collect();
+    write::insert_job(conn, &job).unwrap();
+    let mut candidate = template.candidates[0].clone();
+    candidate.lineage.origin = CandidateOrigin::JobOutput(job.r#ref.clone());
+    let acceptance = candidate.accepted.as_mut().unwrap();
+    acceptance.by_job = Some(job.r#ref.clone());
+    acceptance.seq = Seq(7_000);
+    insert_accepted_candidate(conn, &candidate);
+    let ship = ShipCandidate::new(
+        parent.id.clone(),
+        candidate.id.clone(),
+        TargetTip {
+            repo: parent.repo.clone(),
+            branch: parent.target_branch.clone(),
+            commit: CommitId::from("T0"),
+        },
+        MergeStrategy::MergeCommit,
+        TreeId::from(format!("merged-{}", parent.id)),
+        None,
+        Seq(7_001),
+    );
+    write::insert_ship_candidate(conn, &ship).unwrap();
+    DoneRecord {
+        ship_candidate: ship.id,
+        merge_operation: OperationId::from(format!("merge-{}", parent.id)),
+        merge_commit: CommitId::from(format!("M-{}", parent.id)),
+        closing_operations: Vec::new(),
+    }
+}
+
+fn facts_seq(conn: &Connection) -> i64 {
+    count(conn, "SELECT next - 1 FROM sequence WHERE name = 'facts'")
+}
+
+/// (closure_kind, closure_seq, closure_unix)；未結案為 (None, None, None)。
+fn closure_columns(
+    conn: &Connection,
+    claim: &ClaimId,
+) -> (Option<String>, Option<i64>, Option<i64>) {
+    conn.query_row(
+        "SELECT closure_kind, closure_seq, closure_unix FROM claims WHERE claim_id = ?1",
+        [claim.as_ref()],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )
+    .unwrap()
+}
+
+/// 子 claim 的 reject 結案是 Core 的 `Reject{parent_closed:<parent>}` decision（含 decision_clock）所決定。
+fn parent_closed_reject(conn: &Connection, child: &ClaimId) -> (String, String) {
+    conn.query_row(
+        "SELECT json_extract(c.closure_json, '$.reason'), d.origin
+         FROM claims c JOIN decisions d ON d.decision_id = json_extract(c.closure_json, '$.decided_by')
+         JOIN decision_clock k ON k.decision_id = d.decision_id
+         WHERE c.claim_id = ?1 AND c.closure_kind = 'reject' AND d.kind = 'reject' AND d.claim_id = ?1",
+        [child.as_ref()],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .unwrap()
+}
+
+fn borrowed_done(done: &DoneRecord, child: &ClaimId) -> Closure {
+    Closure::Done(DoneRecord {
+        closing_operations: vec![OperationId::from(format!("ref-{child}"))],
+        ..done.clone()
+    })
+}
+
+#[test]
+fn m5_wp16_parent_done_closes_integrated_children_same_transaction() {
+    // F-CHD26：父 done 的同一結案交易，已整合的子 claim 以父的 ship／merge 紀錄 Done。
+    let family = family("cc26", &["research", "other"]);
+    let conn = family.conn();
+    let parent = family.parent.facts.claim.id.clone();
+    // 夾具自證：兩個子 claim 都有 spawn 列且就緒，父端 loader 以同一判定推得 child_outputs。
+    for name in ["research", "other"] {
+        let loaded = facts::load_claim_facts(conn, &family.child(name)).unwrap();
+        assert!(loaded.spawn_record.is_some(), "{name} 缺 spawn_record");
+        assert_eq!(
+            child_output_ready(&loaded),
+            Some(family.output(name)),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        facts::load_claim_facts(conn, &parent)
+            .unwrap()
+            .child_outputs,
+        BTreeMap::from([
+            (family.child("research"), family.output("research")),
+            (family.child("other"), family.output("other")),
+        ])
+    );
+    let done = integrate(&family, &["research", "other"]);
+    let holds = count(conn, "SELECT count(*) FROM budget_holds");
+    let before = facts_seq(conn);
+    write::close_claim(conn, &parent, &Closure::Done(done.clone()), 5_000, 60).unwrap();
+    let after = facts_seq(conn);
+    let (kind, parent_seq, parent_unix) = closure_columns(conn, &parent);
+    assert_eq!(kind.as_deref(), Some("done"));
+    let parent_seq = parent_seq.unwrap();
+    assert!(before < parent_seq && parent_seq <= after);
+    for name in ["research", "other"] {
+        let child = family.child(name);
+        let (kind, seq, unix) = closure_columns(conn, &child);
+        assert_eq!(kind.as_deref(), Some("done"), "{name} 未隨父結案");
+        let seq = seq.unwrap();
+        assert!(
+            parent_seq < seq && seq <= after,
+            "{name} 的結案必須寫在父結案的同一交易（{before} < {parent_seq} < {seq} ≤ {after}）"
+        );
+        assert_eq!(unix, parent_unix, "{name}");
+        assert_eq!(
+            facts::load_claim_facts(conn, &child).unwrap().claim.closure,
+            Some(borrowed_done(&done, &child)),
+            "{name}：ship／merge 借用父的，closing 操作取子 claim 在就緒 candidate 上成功者"
+        );
+        assert_eq!(
+            count(
+                conn,
+                &format!("SELECT retain_until_unix FROM candidate_refs WHERE claim_id = '{child}'")
+            ),
+            5_060,
+            "{name}"
+        );
+    }
+    assert_eq!(
+        count(conn, "SELECT count(*) FROM decisions WHERE kind = 'reject'"),
+        0
+    );
+    assert_eq!(count(conn, "SELECT count(*) FROM budget_holds"), holds);
+}
+
+#[test]
+fn m5_wp16_parent_done_rejects_unintegrated_open_child() {
+    // F-CHD27：已整合者 Done；未整合（仍就緒，但父 plan 改版後不再對應）者走 reject 級聯單元；已 reject 者不動。
+    let family = family("cc27", &["research", "other", "third"]);
+    let conn = family.conn();
+    let parent = family.parent.facts.claim.id.clone();
+    let (research, other, third) = (
+        family.child("research"),
+        family.child("other"),
+        family.child("third"),
+    );
+    write::cancel_claim(conn, &third, "operator cancelled", 4_000, 60).unwrap();
+    let third_before = closure_columns(conn, &third);
+    let mut stale = family.children["other"].facts.jobs[0].clone();
+    stale.r#ref = JobRef {
+        job: JobId::from(format!("job-stale-{other}")),
+        attempt: 1,
+    };
+    stale.state = JobState::Launched(old_runtime("stale"));
+    stale.last_runtime_envelope = Some(old_runtime("stale"));
+    stale.current = false;
+    write::insert_job(conn, &stale).unwrap();
+    assert_eq!(
+        child_output_ready(&facts::load_claim_facts(conn, &other).unwrap()),
+        Some(family.output("other")),
+        "夾具：other 仍就緒，只是父不再整合它"
+    );
+    let done = integrate(&family, &["research"]);
+    write::close_claim(conn, &parent, &Closure::Done(done.clone()), 5_000, 60).unwrap();
+    assert_eq!(
+        facts::load_claim_facts(conn, &research)
+            .unwrap()
+            .claim
+            .closure,
+        Some(borrowed_done(&done, &research))
+    );
+    assert_eq!(
+        parent_closed_reject(conn, &other),
+        (format!("parent_closed:{parent}"), "core".to_owned()),
+        "未整合的子 claim 不得被標 Done，也不得留成孤兒"
+    );
+    let cancel: (String, String) = conn
+        .query_row(
+            "SELECT reason_kind, origin FROM job_cancel_requests WHERE job_id = ?1",
+            [stale.r#ref.job.as_ref()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(cancel, ("claim_rejected".into(), "core".into()));
+    assert_eq!(closure_columns(conn, &third), third_before);
+    assert_eq!(
+        count(
+            conn,
+            &format!(
+                "SELECT count(*) FROM decisions WHERE claim_id = '{third}' AND kind = 'reject'"
+            )
+        ),
+        1
+    );
+    assert_eq!(closure_columns(conn, &parent).0.as_deref(), Some("done"));
+}
+
+#[test]
+fn m5_wp16_parent_done_never_rolls_back_after_merge() {
+    // F-CHD28：merge 已入 target，分區結果不構成回滾理由；只有 store 真錯誤回滾，且重推可完成。
+    let family = family("cc28", &["research", "other"]);
+    let conn = family.conn();
+    let parent = family.parent.facts.claim.id.clone();
+    let (research, other) = (family.child("research"), family.child("other"));
+    let done = integrate(&family, &["research", "other"]);
+    // (1) merge 後、close 前主 agent `thala cancel P~research`。
+    write::cancel_claim(conn, &research, "operator cancelled after merge", 4_500, 60).unwrap();
+    let research_before = closure_columns(conn, &research);
+    // (2) other 在 merge 後出現新的已採信 candidate → 不再就緒。
+    family.newer_output("other");
+    assert_eq!(
+        child_output_ready(&facts::load_claim_facts(conn, &other).unwrap()),
+        None
+    );
+    // 注入 store 錯誤：子 claim 的結案寫入被擋 → 整個父結案交易回滾，父子都未結案。
+    conn.execute_batch(&format!(
+        "CREATE TEMP TRIGGER inject_child_close BEFORE UPDATE OF closure_kind ON main.claims
+           WHEN NEW.claim_id = '{other}' BEGIN SELECT RAISE(ABORT, 'injected'); END;"
+    ))
+    .unwrap();
+    assert!(
+        write::close_claim(conn, &parent, &Closure::Done(done.clone()), 5_000, 60).is_err(),
+        "子 claim 結案失敗必須讓整個父結案交易回滾"
+    );
+    assert_eq!(closure_columns(conn, &parent), (None, None, None));
+    assert_eq!(closure_columns(conn, &other), (None, None, None));
+    assert_eq!(closure_columns(conn, &research), research_before);
+    conn.execute_batch("DROP TRIGGER temp.inject_child_close;")
+        .unwrap();
+    // 下一次重推 Close：父 Done 成功，other 走 reject 分區，已 cancel 者不動。
+    write::close_claim(conn, &parent, &Closure::Done(done), 5_100, 60).unwrap();
+    assert_eq!(closure_columns(conn, &parent).0.as_deref(), Some("done"));
+    assert_eq!(
+        parent_closed_reject(conn, &other),
+        (format!("parent_closed:{parent}"), "core".to_owned())
+    );
+    assert_eq!(closure_columns(conn, &research), research_before);
+}
+
+#[test]
+fn m5_wp16_cleanup_protects_child_inputs() {
+    // F-CHD30：父 integrator 的 current job 以 child_inputs 引用子 candidate → 子 claim 的 cleanup 保護；收取後解除。
+    let family = family("cc30", &["research"]);
+    let conn = family.conn();
+    let child = family.child("research");
+    let output = family.output("research");
+    // 子 claim 之後有更新的已採信 candidate：output 不再是子 claim 的 terminal candidate，只剩 child_inputs 引用它。
+    family.newer_output("research");
+    let build = JobRef {
+        job: JobId::from(format!("job-build-{child}")),
+        attempt: 1,
+    };
+    let worktree = WorktreeIntent {
+        id: WorktreeId(format!("{}@{}", build.job, build.attempt)),
+        job: build.clone(),
+        claim: child.clone(),
+        path: "tmp/cc30-research".into(),
+        branch: None,
+        temp_ref: None,
+    };
+    write::insert_worktree_intent(conn, &worktree).unwrap();
+    write::append_worktree_event(conn, &worktree.id, &WorktreeEvent::Created).unwrap();
+    let parent = family.parent.facts.claim.id.clone();
+    let mut integrator = family.children["research"].facts.jobs[0].clone();
+    integrator.r#ref = JobRef {
+        job: JobId::from(format!("job-integrate-{parent}")),
+        attempt: 1,
+    };
+    integrator.claim = parent.clone();
+    integrator.input.candidate_input = None;
+    integrator.input.child_inputs = BTreeMap::from([(ChildName::from("research"), output.clone())]);
+    let runtime = RuntimeEnvelope {
+        runtime_instance_id: "parent-runtime".into(),
+        pid: 41,
+        process_start_time: 42,
+        process_group_id: 43,
+        nonce: "cc30-integrator".into(),
+    };
+    integrator.state = JobState::Launched(runtime.clone());
+    integrator.last_runtime_envelope = Some(runtime.clone());
+    integrator.current = true;
+    integrator.reservation = ReservationId::from(format!("reservation-integrate-{parent}"));
+    write::insert_job(conn, &integrator).unwrap();
+    // 收取需要 job 綁定的 claim budget 預留（Estimate → Reserve → Bind）。
+    for (index, (kind, bound)) in [
+        (LedgerKind::Estimate, false),
+        (LedgerKind::Reserve, false),
+        (LedgerKind::Bind, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        write::insert_ledger_entry(
+            conn,
+            &LedgerEntry {
+                id: LedgerEntryId::from(format!("{parent}-integrate-ledger-{index}")),
+                budget: family.parent.facts.budgets[0].id.clone(),
+                reservation: integrator.reservation.clone(),
+                kind,
+                amount: Units(10),
+                job: bound.then(|| integrator.r#ref.clone()),
+                settlement_key: None,
+                seq: Seq(9_000 + index as u64),
+            },
+        )
+        .unwrap();
+    }
+    let outcome = |expected: WorktreeOutcome| {
+        let mut loaded = facts::load_claim_facts(conn, &child).unwrap();
+        loaded.current_runtime_instance_id = "current-runtime".into();
+        let record = loaded
+            .worktrees
+            .iter()
+            .find(|record| record.intent.id == worktree.id)
+            .unwrap();
+        let condition = worktree_condition(&loaded, record);
+        assert_eq!(worktree_cleanup(record, &condition), expected);
+        loaded.cleanup_candidate_references.contains(&output)
+    };
+    assert!(
+        outcome(WorktreeOutcome::Keep {
+            reasons: vec![WorktreeReason::StillReferenced],
+        }),
+        "child_inputs 引用的子 candidate 必須受 cleanup 保護"
+    );
+    let result = JobResult {
+        binding: JobResultBinding {
+            job: integrator.r#ref.clone(),
+            stage_contract_digest: integrator.stage_contract_digest,
+            input_manifest_digest: integrator.input.digest(),
+            runtime_instance_id: runtime.runtime_instance_id.clone(),
+            resolved_agent_model: integrator.agent_model.clone(),
+            actual_build: None,
+        },
+        outcome: JobOutcome::Completed {
+            payload: serde_json::Value::Null,
+        },
+        used_skills: Vec::new(),
+        result_seq: Seq(0),
+        terminal_exit: Some(0),
+    };
+    write::harvest_job_result(
+        conn,
+        &write::HarvestRecord {
+            job: integrator.r#ref.clone(),
+            result,
+            isolation: JobIsolation::SameUidOptIn,
+            candidate: None,
+            evidence: None,
+            settle: Some(LedgerEntry {
+                id: LedgerEntryId::from(format!("{parent}-integrate-settle")),
+                budget: family.parent.facts.budgets[0].id.clone(),
+                reservation: integrator.reservation.clone(),
+                kind: LedgerKind::Settle,
+                amount: Units(4),
+                job: Some(integrator.r#ref.clone()),
+                settlement_key: Some(SettlementKey::new(format!(
+                    "{}:{}:terminal",
+                    integrator.r#ref.job, integrator.r#ref.attempt
+                ))),
+                seq: Seq(0),
+            }),
+            release: Some(LedgerEntry {
+                id: LedgerEntryId::from(format!("{parent}-integrate-release")),
+                budget: family.parent.facts.budgets[0].id.clone(),
+                reservation: integrator.reservation.clone(),
+                kind: LedgerKind::Release,
+                amount: Units(6),
+                job: None,
+                settlement_key: None,
+                seq: Seq(0),
+            }),
+            quota: None,
+            quality: None,
+        },
+        6_000,
+    )
+    .unwrap();
+    assert!(
+        !outcome(WorktreeOutcome::Delete),
+        "job terminal 收取後不再保護（否則永久保護）"
     );
 }
 

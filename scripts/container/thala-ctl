@@ -58,6 +58,7 @@ main() {
     volume-key) thala_ctl_volume_key "$@" ;;
     disk-guard) thala_ctl_disk_guard "$@" ;;
     doctor) thala_ctl_doctor "$@" ;;
+    m5) thala_ctl_m5 "$@" ;;
     replace) thala_ctl_replace "$@" ;;
     restore-backup|upgrade-image|rollback-image)
       if declare -F "thala_ctl_${cmd//-/_}" >/dev/null 2>&1; then

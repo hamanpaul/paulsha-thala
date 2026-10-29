@@ -489,6 +489,7 @@ CREATE TABLE envelope_observations (
   observation_id TEXT PRIMARY KEY,
   harness TEXT NOT NULL,
   profile TEXT,
+  model TEXT,
   trial_used_basis_points INTEGER NOT NULL CHECK (trial_used_basis_points >= 0),
   account_exhausted INTEGER NOT NULL DEFAULT 0 CHECK (account_exhausted IN (0,1)),
   condition TEXT NOT NULL CHECK (condition IN ('within','warn','suspended')),

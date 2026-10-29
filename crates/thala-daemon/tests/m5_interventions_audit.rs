@@ -3053,6 +3053,7 @@ fn ops_chain(specs: &[(&str, &str, bool, Option<&str>)]) -> Vec<OperatorActionRe
                 mutating: *mutating,
                 claim: None,
                 declared_purpose: purpose.map(str::to_owned),
+                preflight_digest: None,
                 prev_hash: previous.clone(),
                 hash: String::new(),
             };
@@ -3407,6 +3408,7 @@ fn install_frozen_command_map(
             max_consecutive_429: 6,
             cooldown_secs: 300,
             throttle_suspend_secs: 7_200,
+            claude_kilo_tokens_per_basis_point: Default::default(),
         },
         lane_caps: BTreeMap::from([(LaneKind::Coverage, 6), (LaneKind::FaultInjection, 14)]),
         skip_cap: 1,
@@ -3460,6 +3462,7 @@ fn chain_of(rows: &[OpRow]) -> Vec<OperatorActionRecord> {
                 mutating: true,
                 claim: row.claim.clone(),
                 declared_purpose: row.purpose.clone(),
+                preflight_digest: None,
                 prev_hash: previous.clone(),
                 hash: String::new(),
             };

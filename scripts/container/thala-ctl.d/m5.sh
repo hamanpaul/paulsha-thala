@@ -126,11 +126,11 @@ def read(name):
 
 def tainted(text):
     raw = "" if text is None else str(text)
-    for key in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GOOGLE_APPLICATION_CREDENTIALS"):
+    for key in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_API_KEY", "VERTEX_API_KEY"):
         value = os.environ.get(key)
         if value and value in raw:
             return True
-    return any(part in raw for part in ("sk-", "ghp_", "github_pat_", "-----BEGIN"))
+    return any(part in raw for part in ("sk-", "ghp_", "github_pat_", "AIza", "-----BEGIN"))
 
 def clean(text):
     text = (text or "").strip()
@@ -271,9 +271,9 @@ flaky = read("flaky_prerequisite_merged")
 if flaky in ("true", "false"):
     facts["flaky_prerequisite_merged"] = flaky == "true"
 
-vertex_key = clean(read("vertex_api_key"))
-if vertex_key:
-    facts["vertex_api_key"] = vertex_key
+vertex_shape = read("vertex_key_shape_ok")
+if vertex_shape in ("true", "false"):
+    facts["vertex_key_shape_ok"] = vertex_shape == "true"
 
 judgment = read("judgment")
 if judgment in ("true", "false"):
@@ -501,33 +501,21 @@ PY
   fi
 }
 
+# §1.7 第 16 項（實作期修訂，WP4 review7）：只在 host 以 sync-creds 的離線形狀檢查判定 sync-creds 交付的 Vertex 憑證檔，
+# 只印 true／false，找不到憑證檔不印。原值不進 shell 變數、暫存檔或 HostFacts，也不經 docker exec 讀容器內憑證
+# （§2.2：Core 對 Vertex 憑證檔為「—」）；host 環境變數不是交付路徑，不代替憑證檔。
 thala_ctl_m5_check_vertex() {
-  local p key_val=""
-  for p in "${THALA_HOST_ROOT:-}/creds/pi/vertex-key" "/etc/thala/creds/pi/vertex-key"; do
-    if [[ -n "$p" && -f "$p" ]]; then
-      key_val="$(tr -d ' \t\r\n' < "$p" 2>/dev/null || true)"
-      if [[ -n "$key_val" ]]; then
-        printf '%s' "$key_val"
-        return 0
-      fi
+  local p
+  for p in ${THALA_HOST_ROOT:+"$THALA_HOST_ROOT/creds/pi/vertex-key"} "/etc/thala/creds/pi/vertex-key"; do
+    [[ -f "$p" ]] || continue
+    # thala_ctl_cred_shape_check 不合格時 REFUSED 並 exit；放進子殼只取結果，不讓它結束 preflight。
+    if (thala_ctl_cred_shape_check pi-vertex "$p") >/dev/null 2>&1; then
+      printf 'true'
+    else
+      printf 'false'
     fi
-  done
-  if [[ -n "${GOOGLE_CLOUD_API_KEY:-}" ]]; then
-    printf '%s' "$GOOGLE_CLOUD_API_KEY"
     return 0
-  fi
-  key_val="$(docker exec --user thala-core "${THALA_CONTAINER:-thala-runtime}" sh -c '
-    for p in /run/thala/cred/pi/vertex-key /run/thala-cred-src/pi/vertex-key; do
-      if [ -f "$p" ]; then
-        tr -d " \t\r\n" < "$p"
-        exit 0
-      fi
-    done
-    exit 1
-  ' 2>/dev/null || true)"
-  if [[ -n "$key_val" ]]; then
-    printf '%s' "$key_val"
-  fi
+  done
 }
 
 thala_ctl_m5_collect() {
@@ -640,7 +628,7 @@ for row in rows:
   thala_ctl_egress_capture status > "$work/in/egress_status" 2>/dev/null || true
   thala_ctl_m5_check_flaky > "$work/in/flaky_prerequisite_merged" || true
   thala_ctl_m5_check_judgment > "$work/in/judgment" || true
-  thala_ctl_m5_check_vertex > "$work/in/vertex_api_key" || true
+  thala_ctl_m5_check_vertex > "$work/in/vertex_key_shape_ok" || true
 }
 
 thala_ctl_m5_preflight() {

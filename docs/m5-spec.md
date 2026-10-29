@@ -4012,7 +4012,7 @@ pub fn retract_intervention(connection: &rusqlite::Connection, intervention: &st
 
 ### 5.2 就緒檢查（契約：`ReadinessCheckKind`、`ReadinessView`；J13）
 
-十八項如 §1.7（r2 加第 13～16 項；r4 加第 17 項；r6 加第 18 項）；daemon 側純函式 `evaluate_readiness`（domain，零 I/O），host 側 `thala-ctl.d/m5.sh` 蒐集 image label、`gh`（唯讀 token）、`df`、`loadavg`、discovery 結果後餵入。輸出存 `docs/m5-exit/preflight-<ts>.json`，並把其 digest 寫進凍結後第一列 `ops.jsonl`，讓報表能指出開跑時的就緒證據。任一 `Fail` → 退出 3；`Note` 不擋。
+十八項如 §1.7（r2 加第 13～16 項；r4 加第 17 項；r6 加第 18 項）；daemon 側純函式 `evaluate_readiness`（domain，零 I/O），host 側 `thala-ctl.d/m5.sh` 蒐集 image label、`gh`（唯讀 token）、`df`、`loadavg`、discovery 結果後餵入；第 16 項的 Vertex 憑證由 host 以 `sync-creds` 的離線形狀檢查判定，HostFacts 只送 `vertex_key_shape_ok: bool`（找不到憑證檔則不送），不送原值、不寫原值暫存檔，容器端不收原值（實作期修訂，WP4 review7）。輸出存 `docs/m5-exit/preflight-<ts>.json`，並把其 digest 寫進凍結後第一列 `ops.jsonl`，讓報表能指出開跑時的就緒證據。任一 `Fail` → 退出 3；`Note` 不擋。
 
 ### 5.3 issue 供應與提交順序（m5-owner-1；契約：`CohortIssueEventRecord`；I-ISS）
 

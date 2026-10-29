@@ -2132,7 +2132,7 @@ fn preflight_host_facts(site: &Site) -> Value {
         "github_trial_tip": site.base,
         "branch_protection_signoffs": [branch_protection_signoff(), credential_scope_signoff()],
         "follow_up_probe_status": 200,
-        "vertex_api_key": "AIzaSyFakeValidVertexApiKey0123456789"
+        "vertex_key_shape_ok": true
     })
 }
 
@@ -2282,7 +2282,7 @@ thala_ctl_m5_capture_label() { printf '%s\n' "$THALA_TEST_BASE_COMMIT"; }
 thala_ctl_egress_capture() { printf '{}\n'; }
 thala_ctl_m5_check_flaky() { printf true; }
 thala_ctl_m5_check_judgment() { printf false; }
-thala_ctl_m5_check_vertex() { printf present; }
+thala_ctl_m5_check_vertex() { printf true; }
 thala_ctl_m5_collect "$work"
 thala_ctl_m5_write_facts "$work" > "$work/facts.json"
 "#;
@@ -2315,6 +2315,8 @@ thala_ctl_m5_write_facts "$work" > "$work/facts.json"
         facts["open_cohort_issues"],
         json!([{"repo": source_repo, "issue": "42"}])
     );
+    assert_eq!(facts["vertex_key_shape_ok"], json!(true), "{facts}");
+    assert!(facts.get("vertex_api_key").is_none(), "{facts}");
     let calls = fs::read_to_string(&call_log).unwrap();
     assert!(calls.contains(&format!(
         "gh|issue list --repo {source_repo} --label m5-cohort --state open --limit 100 --json number"
@@ -2760,9 +2762,9 @@ fn m5_pre6_credential_scope_rejects_false_green_on_missing_or_invalid_credential
         "基準情況應 Pass：{view}"
     );
 
-    // 反例 1：簽註存在但 Vertex API key 缺失 → Fail
+    // 反例 1：簽註存在但 host 找不到 Vertex 憑證檔 → Fail
     let mut invalid = host.clone();
-    invalid["vertex_api_key"] = Value::Null;
+    invalid["vertex_key_shape_ok"] = Value::Null;
     let view = preflight_view(&site, &invalid);
     let (outcome, detail) = preflight_check(&view, "credential_scope");
     assert_eq!(outcome, "fail", "Vertex 缺失應 FAIL：{view}");
@@ -2771,9 +2773,9 @@ fn m5_pre6_credential_scope_rejects_false_green_on_missing_or_invalid_credential
         "{detail}"
     );
 
-    // 反例 2：簽註存在但 Vertex API key 形狀不合法（非 AIza 開頭或長度不符）→ Fail
+    // 反例 2：簽註存在但 Vertex 憑證未通過 host 的 sync-creds 離線形狀檢查 → Fail
     let mut invalid = host.clone();
-    invalid["vertex_api_key"] = json!("not-a-valid-vertex-key");
+    invalid["vertex_key_shape_ok"] = json!(false);
     let view = preflight_view(&site, &invalid);
     let (outcome, detail) = preflight_check(&view, "credential_scope");
     assert_eq!(outcome, "fail", "Vertex 形狀不符應 FAIL：{view}");
@@ -2879,6 +2881,30 @@ fn m5_pre4_preflight_output_contains_no_credential_material() {
                 assert_eq!(preflight_check(&view, "load").0, "fail");
                 assert_eq!(preflight_check(&view, "load").1, "[REDACTED]");
             }
+        }
+    }
+}
+
+/// review7 #1：容器端不收 Vertex key 原值；HostFacts 帶 `vertex_api_key` 一律整份拒收，輸出不回顯原值。
+#[test]
+fn m5_pre4_host_facts_refuses_raw_vertex_key() {
+    let site = Site::new(true);
+    let secret = format!("AIza{}", "FakeVertexKeyForPreflightTest0001");
+    let mut with_bool = preflight_host(&site);
+    with_bool["vertex_api_key"] = json!(secret);
+    let mut raw_only = preflight_host(&site);
+    raw_only
+        .as_object_mut()
+        .unwrap()
+        .remove("vertex_key_shape_ok");
+    raw_only["vertex_api_key"] = json!(secret);
+    for host in [with_bool, raw_only] {
+        for json_format in [false, true] {
+            let output = run_preflight(&site, &host.to_string(), json_format);
+            assert_eq!(output.status.code(), Some(2), "{:?}", output);
+            assert!(output.stdout.is_empty(), "{:?}", output);
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(!stderr.contains(&secret), "{stderr}");
         }
     }
 }

@@ -71,8 +71,9 @@ pub(crate) struct HostFacts {
     branch_protection_signoffs: Option<Vec<OwnerSignoffRecord>>,
     /// §1.7 第 18 項：唯讀 token 讀取凍結 source_repo 既有 issue 的 HTTP 狀態碼（host 採集）。
     follow_up_probe_status: Option<u16>,
-    /// §1.7 第 16 項：Google Vertex express API key（host 採集；m5-owner-31／33／34）。
-    vertex_api_key: Option<String>,
+    /// §1.7 第 16 項：host 以 `sync-creds` 離線形狀檢查判定 Vertex 憑證的結果（m5-owner-31／33／34；
+    /// 實作期修訂，WP4 review7）。`None`＝host 找不到憑證檔。不收原值（§2.2：Core 對 Vertex 憑證檔為「—」）。
+    vertex_key_shape_ok: Option<bool>,
     /// §1.7 第 18 項：尚未安裝 active 凍結時改驗的凍結草稿（host 採集 `docs/m5-exit/freeze.json` 內容；容器內讀不到 host 檔）。
     #[serde(default)]
     freeze_draft: Option<serde_json::Value>,
@@ -887,7 +888,7 @@ fn credentials_readiness(
 /// 都不另開範圍受限的憑證。因此 CredentialScope 不驗憑證範圍，改為逐項驗：
 /// 1. owner 的 CredentialScope 簽註存在；
 /// 2. copilot 憑證存在且最近一次非互動 discovery／最小呼叫成功（除非 NoCopilot 且含豁免簽註）；
-/// 3. Vertex API key 存在且形狀合法（AIza 開頭且長度合規的 Google express API key）；
+/// 3. Vertex 憑證存在且通過 host 端 `sync-creds` 的離線形狀檢查（HostFacts 只帶結果布林，不帶原值）；
 /// 4. GitHub token 存在且可讀既有 issue。
 ///
 /// 只要存在簽註就判 Pass 的假綠已移除；任一項缺或失敗即 Fail，並在訊息指出是哪一項。
@@ -942,17 +943,17 @@ fn credential_scope_readiness(
         }
     }
 
-    match host.vertex_api_key.as_deref() {
-        Some(key) if !key.trim().is_empty() => {
-            if !is_vertex_express_api_key_shape(key) {
-                return (
-                    Fail,
-                    "FAIL credential_scope（Vertex API key 形狀不合法，格式或長度不合規）".into(),
-                );
-            }
+    match host.vertex_key_shape_ok {
+        Some(true) => {}
+        Some(false) => {
+            return (
+                Fail,
+                "FAIL credential_scope（Vertex 憑證形狀不合法，未通過 sync-creds 離線形狀檢查）"
+                    .into(),
+            );
         }
-        _ => {
-            return (Fail, "FAIL credential_scope（缺少 Vertex API key）".into());
+        None => {
+            return (Fail, "FAIL credential_scope（缺少 Vertex 憑證）".into());
         }
     }
 
@@ -974,17 +975,8 @@ fn credential_scope_readiness(
 
     (
         Pass,
-        "owner CredentialScope 簽註存在且 copilot、Vertex API key、GitHub token 檢查通過".into(),
+        "owner CredentialScope 簽註存在且 copilot、Vertex 憑證形狀、GitHub token 檢查通過".into(),
     )
-}
-
-pub(crate) fn is_vertex_express_api_key_shape(key: &str) -> bool {
-    let key = key.trim();
-    key.starts_with("AIza")
-        && (35..=45).contains(&key.len())
-        && key
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 fn quota_readiness(
@@ -1565,22 +1557,15 @@ mod tests {
     }
 
     #[test]
-    fn test_vertex_express_api_key_shape() {
-        assert!(is_vertex_express_api_key_shape(
-            "AIzaSyFakeValidVertexApiKey0123456789"
-        ));
-        assert!(is_vertex_express_api_key_shape(
-            "AIza01234567890123456789012345678901234"
-        ));
-        assert!(!is_vertex_express_api_key_shape(""));
-        assert!(!is_vertex_express_api_key_shape("   "));
-        assert!(!is_vertex_express_api_key_shape("bad-key"));
-        assert!(!is_vertex_express_api_key_shape("AIzaShort"));
-        assert!(!is_vertex_express_api_key_shape(
-            "sk-ant-api03-abcdefghijklmnopqrstuvwxyz1234567890"
-        ));
-        assert!(!is_vertex_express_api_key_shape(
-            "AIza!invalidchar01234567890123456789012"
-        ));
+    fn m5_pre4_host_facts_carry_vertex_shape_bool_not_raw_key() {
+        // review7 #1：容器端只收 host 形狀檢查的布林；帶 Vertex key 原值的 HostFacts 整份拒收。
+        let raw = serde_json::json!({
+            "vertex_api_key": format!("AIza{}", "FakeVertexKeyForPreflightTest0001")
+        });
+        assert!(serde_json::from_value::<HostFacts>(raw).is_err());
+        let host: HostFacts =
+            serde_json::from_value(serde_json::json!({ "vertex_key_shape_ok": false })).unwrap();
+        assert_eq!(host.vertex_key_shape_ok, Some(false));
+        assert_eq!(HostFacts::default().vertex_key_shape_ok, None);
     }
 }

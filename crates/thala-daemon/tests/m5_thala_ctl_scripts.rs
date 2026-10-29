@@ -13,12 +13,14 @@ const SECRET_GHP: &str = concat!("ghp_", "fakefakefakefakefakefake0001");
 const SECRET_PAT: &str = concat!("github_pat_", "fakefakefakefakefake0001");
 const SECRET_SK: &str = "sk-fakefakefakefakefakefake0001";
 const SECRET_PEM: &str = "-----BEGIN FAKE KEY-----";
+// 假 Vertex express key（AIza 前綴，形狀可過 sync-creds 離線檢查）；拆字面理由同上。
+const SECRET_VERTEX: &str = concat!("AIza", "FakeVertexKeyForPreflightTest0001");
 const SOURCE_TREE: &str = "0123456789abcdef0123456789abcdef01234567";
 
 const DOCKER_STUB: &str = r#"#!/usr/bin/env bash
 printf '%s\n' "$*" >> "${DOCKER_LOG:?}"
 case "$*" in
-  *ghp_*|*github_pat_*|*sk-*|*BEGIN\ FAKE*)
+  *ghp_*|*github_pat_*|*sk-*|*BEGIN\ FAKE*|*AIza*)
     printf 'argv-leak\n' >> "${DOCKER_LOG}"
     ;;
 esac
@@ -58,6 +60,10 @@ case "$sub" in
     fi
     if [[ "$joined" == *preflight* ]]; then
       cat > "${DOCKER_STDIN:?}"
+      if [[ -n "${DOCKER_WORK_SNAPSHOT:-}" ]]; then
+        # host 暫存目錄在 preflight 結束時由 trap 刪除；交付 HostFacts 當下複製一份供測試掃描。
+        cp -R "${THALA_HOST_ROOT:?}"/m5.* "${DOCKER_WORK_SNAPSHOT}/"
+      fi
       if grep -F -e 'ghp_' -e 'github_pat_' -e 'sk-' -e 'BEGIN FAKE' "${DOCKER_STDIN}" >/dev/null; then
         printf '%s\n' '{"checks":[["load","fail","forwarded credential"]],"ready":false}'
         printf '%s\n' 'forwarded'
@@ -126,7 +132,7 @@ esac
 const GH_STUB: &str = r#"#!/usr/bin/env bash
 printf '%s\n' "$*" >> "${GH_LOG:?}"
 case "$*" in
-  *ghp_*|*github_pat_*|*sk-*|*BEGIN\ FAKE*)
+  *ghp_*|*github_pat_*|*sk-*|*BEGIN\ FAKE*|*AIza*)
     printf 'argv-leak\n' >> "${GH_LOG}"
     ;;
 esac
@@ -177,6 +183,7 @@ fn assert_clean(label: &str, text: &str) {
         SECRET_PAT,
         SECRET_SK,
         SECRET_PEM,
+        SECRET_VERTEX,
         "issue-body-must-not-be-saved",
     ] {
         assert!(
@@ -187,6 +194,10 @@ fn assert_clean(label: &str, text: &str) {
 }
 
 fn run_m5(dir: &Path, args: &[&str]) -> Run {
+    run_m5_with(dir, args, &[])
+}
+
+fn run_m5_with(dir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Run {
     let bin = dir.join("bin");
     fs::create_dir_all(&bin).unwrap();
     write_exe(&bin.join("docker"), DOCKER_STUB);
@@ -231,6 +242,9 @@ fn run_m5(dir: &Path, args: &[&str]) -> Run {
         .env("GH_LOG", &gh_log)
         .env("SECRET_SK", SECRET_SK)
         .env("SECRET_GHP", SECRET_GHP);
+    for (key, value) in extra_env {
+        command.env(key, value);
+    }
     let output = command.output().unwrap();
     Run {
         code: output.status.code().unwrap_or(99),
@@ -366,6 +380,160 @@ fn m5_preflight_uses_oci_revision_and_derives_build_id() {
         !docker_log.contains(".Config.Labels \"build_id\""),
         "must derive build_id instead of inspecting a nonexistent label: {docker_log}"
     );
+}
+
+fn files_under(root: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        for entry in fs::read_dir(&path).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    files
+}
+
+fn assert_clean_files(label: &str, files: &[PathBuf]) {
+    for path in files {
+        let body = String::from_utf8_lossy(&fs::read(path).unwrap()).into_owned();
+        assert_clean(&format!("{label}:{}", path.display()), &body);
+    }
+}
+
+/// review7 #1：Vertex key 只在 host 端以 sync-creds 的離線形狀檢查讀取；HostFacts 只送
+/// `vertex_key_shape_ok`，host 暫存目錄、stdin、argv、證據檔都不得出現原值，也不經 docker exec 讀容器內憑證。
+#[test]
+fn m5_pre4_vertex_key_raw_value_stays_in_host_shape_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let cred = dir.path().join("host/creds/pi/vertex-key");
+    fs::create_dir_all(cred.parent().unwrap()).unwrap();
+    fs::write(&cred, format!("{SECRET_VERTEX}\n")).unwrap();
+    // host 端 tainted() 也要攔 AIza 形狀：誤貼 key 的簽註檔不得轉送。
+    fs::create_dir_all(dir.path().join("docs/m5-exit")).unwrap();
+    fs::write(
+        dir.path().join("docs/m5-exit/freeze.json"),
+        serde_json::json!({
+            "source_repo": "fixture-org/fixture-repo",
+            "trial_branch": "m5-trial",
+            "inject_branch": "m5-inject",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("docs/m5-exit/signoffs.json"),
+        serde_json::json!([{"signoff_id": "so-leak", "note": SECRET_VERTEX}]).to_string(),
+    )
+    .unwrap();
+    let snapshot = dir.path().join("work-snapshot");
+    fs::create_dir_all(&snapshot).unwrap();
+    let run = run_m5_with(
+        dir.path(),
+        &["m5", "preflight"],
+        &[("DOCKER_WORK_SNAPSHOT", snapshot.to_str().unwrap())],
+    );
+    assert_eq!(run.code, 3, "stdout={} stderr={}", run.stdout, run.stderr);
+    assert_clean("stdout", &run.stdout);
+    assert_clean("stderr", &run.stderr);
+
+    let stdin_body = fs::read_to_string(dir.path().join("docker.stdin")).unwrap();
+    assert_clean("host-facts-stdin", &stdin_body);
+    let facts: serde_json::Value = serde_json::from_str(&stdin_body).unwrap();
+    assert_eq!(
+        facts.get("vertex_key_shape_ok"),
+        Some(&serde_json::json!(true)),
+        "形狀合格的 Vertex key 應只送布林 true: {facts}"
+    );
+    assert!(facts.get("vertex_api_key").is_none(), "{facts}");
+    assert!(
+        facts.get("branch_protection_signoffs").is_none(),
+        "含 AIza 形狀的簽註檔不得送進 stdin: {facts}"
+    );
+
+    let work_files = files_under(&snapshot);
+    assert!(
+        work_files.iter().any(|path| path.ends_with("in/judgment")),
+        "快照應含交付 HostFacts 當下的 host 暫存目錄: {work_files:?}"
+    );
+    assert_clean_files("host-work-dir", &work_files);
+    let host_files: Vec<_> = files_under(&dir.path().join("host"))
+        .into_iter()
+        .filter(|path| path != &cred)
+        .collect();
+    assert_clean_files("host-root", &host_files);
+    let evidence: Vec<_> = files_under(&dir.path().join("docs/m5-exit"))
+        .into_iter()
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("preflight-"))
+        })
+        .collect();
+    assert_eq!(evidence.len(), 1, "preflight 證據: {evidence:?}");
+    assert_clean_files("evidence", &evidence);
+
+    let docker_log = fs::read_to_string(dir.path().join("docker.log")).unwrap();
+    let gh_log = fs::read_to_string(dir.path().join("gh.log")).unwrap();
+    assert_clean("docker-log", &docker_log);
+    assert_clean("gh-log", &gh_log);
+    assert!(!docker_log.contains("argv-leak"), "{docker_log}");
+    assert!(!gh_log.contains("argv-leak"), "{gh_log}");
+    assert!(
+        !docker_log.contains("vertex-key"),
+        "不得經 docker exec 讀容器內的 Vertex 憑證: {docker_log}"
+    );
+}
+
+/// review7 #1：形狀不合格送 false、找不到憑證檔不送欄位；host 環境變數的 key 不轉送、不代替憑證檔。
+#[test]
+fn m5_pre4_vertex_key_shape_check_reports_bool_only() {
+    for (label, content, expected) in [
+        (
+            "authorized_user ADC",
+            Some(r#"{"type":"authorized_user","client_id":"x"}"#),
+            Some(serde_json::json!(false)),
+        ),
+        ("空檔", Some(""), Some(serde_json::json!(false))),
+        (
+            "不合字元集",
+            Some("bad key with spaces!"),
+            Some(serde_json::json!(false)),
+        ),
+        ("缺憑證檔", None, None),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        if let Some(content) = content {
+            let cred = dir.path().join("host/creds/pi/vertex-key");
+            fs::create_dir_all(cred.parent().unwrap()).unwrap();
+            fs::write(&cred, content).unwrap();
+        }
+        let run = run_m5_with(
+            dir.path(),
+            &["m5", "preflight"],
+            &[("GOOGLE_CLOUD_API_KEY", SECRET_VERTEX)],
+        );
+        assert_eq!(
+            run.code, 3,
+            "{label}: stdout={} stderr={}",
+            run.stdout, run.stderr
+        );
+        let stdin_body = fs::read_to_string(dir.path().join("docker.stdin")).unwrap();
+        assert_clean(label, &stdin_body);
+        let facts: serde_json::Value = serde_json::from_str(&stdin_body).unwrap();
+        assert_eq!(
+            facts.get("vertex_key_shape_ok"),
+            expected.as_ref(),
+            "{label}: {facts}"
+        );
+        assert!(facts.get("vertex_api_key").is_none(), "{label}: {facts}");
+        let docker_log = fs::read_to_string(dir.path().join("docker.log")).unwrap();
+        assert!(!docker_log.contains("vertex-key"), "{label}: {docker_log}");
+    }
 }
 
 #[test]

@@ -107,9 +107,15 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_freeze(|_| {})
+    }
+
+    /// 安裝前先調整凍結內容（bypass audit 需要真實的 `base_commit`）。
+    fn with_freeze(edit: impl FnOnce(&mut MeasurementFreezeRecord)) -> Self {
         let root = tempfile::tempdir().unwrap();
         let store = open_path(&root.path().join("state.sqlite")).unwrap();
         let mut freeze = sample_freeze("owner/repo");
+        edit(&mut freeze);
         let table = PriceTableRecord {
             revision: "m5-price-1".into(),
             effective_date: "2026-10-26".into(),
@@ -1825,6 +1831,551 @@ mod x7_report_fixture_tests {
             summary.text.contains("實作完成、缺實證"),
             "{}",
             summary.text
+        );
+    }
+}
+
+/// WP6-12 bypass audit（§7.5 第二列、§8.5；F-BYP1～F-BYP4、F-BYP6）：tempdir 內 bare repo 當 origin
+/// （扮演 GitHub 的 trial 分支）、受管 repo 為其 clone；merge_intents 只經 store API 寫入。
+mod bypass_audit_fixture_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+    use std::process::Output;
+    use thala_domain::candidate::{Candidate, CandidateIdentity, CandidateOrigin, Lineage};
+    use thala_domain::git_operation::{
+        ExpectedResult, GitOperation, GitOperationKind, GitOperationResult,
+    };
+    use thala_domain::ids::{CommitId, OperationId, TreeId, WorkDiffId};
+    use thala_domain::measurement::{finalize_blockers, MergeBypassVerdict};
+    use thala_domain::merge_queue::MergeIntentRecord;
+    use thala_domain::ship_candidate::{MergeStrategy, ShipCandidate, TargetTip};
+
+    const TRIAL: &str = "refs/heads/m5-trial";
+
+    /// `origin.git`（bare）與其 clone `managed`（受管 repo）；commit 一律以 plumbing 建立，不動 checkout。
+    struct TrialRepos {
+        dir: TempDir,
+        base: String,
+    }
+
+    impl TrialRepos {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(dir.path().join("empty-gitconfig"), b"").unwrap();
+            let mut repos = Self {
+                dir,
+                base: String::new(),
+            };
+            let (origin, managed) = (repos.origin(), repos.managed());
+            repos.git(repos.dir.path(), &["init", "--bare", path_text(&origin)]);
+            repos.git(
+                repos.dir.path(),
+                &["clone", path_text(&origin), path_text(&managed)],
+            );
+            repos.base = repos.commit(&managed, &[], "base");
+            repos.git(&managed, &["update-ref", TRIAL, &repos.base]);
+            repos.push(TRIAL);
+            repos
+        }
+
+        fn origin(&self) -> PathBuf {
+            self.dir.path().join("origin.git")
+        }
+
+        fn managed(&self) -> PathBuf {
+            self.dir.path().join("managed")
+        }
+
+        /// 測試自己的 git：不讀使用者的全域或系統設定。
+        fn git(&self, repo: &Path, args: &[&str]) -> String {
+            let output = Command::new("git")
+                .current_dir(repo)
+                .args(["-c", "init.defaultBranch=main"])
+                .args(args)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", self.dir.path().join("empty-gitconfig"))
+                .env("HOME", self.dir.path())
+                .env("XDG_CONFIG_HOME", self.dir.path())
+                .env("GIT_AUTHOR_NAME", "Thala Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+                .env("GIT_COMMITTER_NAME", "Thala Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        }
+
+        fn commit(&self, repo: &Path, parents: &[&str], message: &str) -> String {
+            let tree = self.git(repo, &["mktree"]);
+            let mut args = vec!["commit-tree", tree.as_str(), "-m", message];
+            for parent in parents {
+                args.extend(["-p", parent]);
+            }
+            self.git(repo, &args)
+        }
+
+        fn tip(&self, repo: &Path, reference: &str) -> String {
+            self.git(repo, &["rev-parse", reference])
+        }
+
+        /// 受管 repo 上一次 Thala merge 的形狀（`--no-ff`：feature commit 不在 first-parent 鏈上）；
+        /// 回傳 (merge 前的 trial tip, merge 結果 commit)。
+        fn thala_merge(&self, name: &str) -> (String, String) {
+            let managed = self.managed();
+            let old = self.tip(&managed, TRIAL);
+            let feature = self.commit(&managed, &[&old], &format!("feature {name}"));
+            let merged = self.commit(&managed, &[&old, &feature], &format!("Thala merge {name}"));
+            self.git(&managed, &["update-ref", TRIAL, &merged, &old]);
+            (old, merged)
+        }
+
+        /// host 端把受管 repo 的 ref 原樣（fast-forward）推到 origin。
+        fn push(&self, reference: &str) {
+            self.git(
+                &self.managed(),
+                &["push", "origin", &format!("{reference}:{reference}")],
+            );
+        }
+
+        fn audit_refs(&self) -> String {
+            self.git(&self.managed(), &["for-each-ref", "refs/thala/audit/"])
+        }
+    }
+
+    fn path_text(path: &Path) -> &str {
+        path.to_str().unwrap()
+    }
+
+    fn facts_seq(fixture: &Fixture) -> u64 {
+        fixture
+            .store
+            .query_row(
+                "SELECT next FROM sequence WHERE name = 'facts'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    impl Fixture {
+        /// 凍結的 base_commit 取 origin 上 trial 分支的起點，受管 repo 指向 `repos.managed()`。
+        fn for_trial(repos: &TrialRepos) -> Self {
+            let fixture = Self::with_freeze(|freeze| freeze.base_commit = repos.base.clone());
+            let path = fixture.root.path().join("config.json");
+            let mut config: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            config["repo_dir"] = serde_json::json!(repos.managed());
+            fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+            let workflow = workflow();
+            fixture.submit(&fixture.submission("trial-a", "12", &workflow), &workflow);
+            let tip = thala_domain::snapshot::Snapshot::new(
+                thala_domain::snapshot::SnapshotKind::GitTargetTip,
+                Seq(1),
+                thala_domain::snapshot::SnapshotBody::GitTargetTip(TargetTip {
+                    repo: thala_domain::ids::RepoId::from(fixture.freeze.target_repo.clone()),
+                    branch: thala_domain::ids::BranchName::from(
+                        fixture.freeze.trial_branch.clone(),
+                    ),
+                    commit: CommitId::from(repos.base.clone()),
+                }),
+            )
+            .unwrap();
+            write::insert_snapshot(&fixture.store, &tip).unwrap();
+            fixture
+        }
+
+        /// 以 store API 寫一次 Thala merge：candidate → FormShipCandidate 結果（含 ship candidate）
+        /// → merge 操作 → merge intent（planned_commit＝受管 repo 的 merge 結果 commit）。
+        fn record_thala_merge(&self, claim: &str, name: &str, old: &str, planned: &str) {
+            let claim_id = ClaimId::from(claim);
+            let facts = facts::load_claim_facts(&self.store, &claim_id).unwrap();
+            let candidate = Candidate::new(
+                claim_id.clone(),
+                CandidateIdentity::Git {
+                    tree: TreeId::from(format!("{name}-source-tree")),
+                    base: CommitId::from(old),
+                    work_diff: WorkDiffId::from(format!("{name}-diff")),
+                },
+                facts.spec.version,
+                Lineage {
+                    parent: None,
+                    origin: CandidateOrigin::Imported,
+                },
+                None,
+            );
+            write::insert_candidate(&self.store, &candidate).unwrap();
+            let target = TargetTip {
+                repo: facts.claim.repo.clone(),
+                branch: facts.claim.target_branch.clone(),
+                commit: CommitId::from(old),
+            };
+            let seq = facts_seq(self);
+            let ship = ShipCandidate::new(
+                claim_id.clone(),
+                candidate.id.clone(),
+                target.clone(),
+                MergeStrategy::MergeCommit,
+                TreeId::from(format!("{name}-result-tree")),
+                None,
+                Seq(seq),
+            );
+            let source = CommitId::from(format!("{name}-source"));
+            let form = GitOperation {
+                id: OperationId::from(format!("{name}-form")),
+                claim: claim_id.clone(),
+                kind: GitOperationKind::FormShipCandidate,
+                expected_source: Some(source.clone()),
+                expected_target: Some(target.clone()),
+                strategy: Some(MergeStrategy::MergeCommit),
+                expected_result: Some(ExpectedResult::ResultTree(ship.result_tree.clone())),
+                ship_candidate: None,
+                candidate: Some(candidate.id.clone()),
+                child_candidate: None,
+                requested_seq: Seq(seq),
+                result: None,
+            };
+            write::insert_git_operation(&self.store, &form).unwrap();
+            write::record_git_operation_result_with_ship_candidate(
+                &self.store,
+                &form.id,
+                &GitOperationResult::Succeeded {
+                    receipt: None,
+                    ship_candidate: Some(ship.id.clone()),
+                    pr_number: None,
+                    resync: None,
+                    archive: None,
+                    completed_seq: Seq(seq + 1),
+                },
+                Some(&ship),
+            )
+            .unwrap();
+            let merge = GitOperation {
+                id: OperationId::from(format!("{name}-merge")),
+                kind: GitOperationKind::Merge,
+                ship_candidate: Some(ship.id.clone()),
+                candidate: None,
+                requested_seq: Seq(seq + 2),
+                ..form
+            };
+            write::insert_git_operation(&self.store, &merge).unwrap();
+            write::record_merge_intent(
+                &self.store,
+                &MergeIntentRecord {
+                    operation: merge.id,
+                    planned_commit: CommitId::from(planned),
+                    planned_tree: ship.result_tree,
+                    expected_old: CommitId::from(old),
+                    strategy: MergeStrategy::MergeCommit,
+                    created_seq: Seq(seq + 3),
+                },
+            )
+            .unwrap();
+        }
+
+        fn bypass_run(&self, target_ref: Option<&str>) -> Output {
+            self.bypass_command(target_ref).output().unwrap()
+        }
+
+        /// `thala report --cohort --bypass-audit`；report 自己跑 git，只帶 PATH 與暫存目錄。
+        fn bypass_command(&self, target_ref: Option<&str>) -> Command {
+            let temp = self.root.path().join("tmp");
+            fs::create_dir_all(&temp).unwrap();
+            let mut command = Command::new(env!("CARGO_BIN_EXE_thala"));
+            command
+                .env_clear()
+                .env("HOME", self.root.path())
+                .env("USERPROFILE", self.root.path())
+                .env("TMPDIR", &temp)
+                .env("TMP", &temp)
+                .env("TEMP", &temp);
+            if let Some(path) = std::env::var_os("PATH") {
+                command.env("PATH", path);
+            }
+            #[cfg(windows)]
+            if let Some(system_root) = std::env::var_os("SystemRoot") {
+                command.env("SystemRoot", system_root);
+            }
+            command
+                .current_dir(self.root.path())
+                .arg("--config")
+                .arg(self.root.path().join("config.json"))
+                .args([
+                    "report",
+                    "--cohort",
+                    "--format",
+                    "json",
+                    "--forge-wait-secs",
+                    "0",
+                    "--bypass-audit",
+                ]);
+            if let Some(target_ref) = target_ref {
+                command.args(["--target-ref", target_ref]);
+            }
+            command
+        }
+
+        fn bypass_report(&self) -> CohortReportView {
+            let before = facts_seq(self);
+            let output = self.bypass_run(Some("m5-trial"));
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(before, facts_seq(self), "bypass audit must not write facts");
+            serde_json::from_slice(&output.stdout).unwrap()
+        }
+    }
+
+    fn blocks_on_bypass(fixture: &Fixture, report: &CohortReportView) -> bool {
+        finalize_blockers(report, &fixture.freeze, now())
+            .iter()
+            .any(|blocker| blocker.starts_with("(m)"))
+    }
+
+    /// F-BYP1：trial 鏈上每個 commit 都是 merge_intents 結果 → Clean；只數 first-parent 鏈
+    /// （feature commit 不是 merge 結果、也不在鏈上，數進去就是誤判）。
+    #[test]
+    fn m5_byp1_audit_clean_when_every_commit_is_a_merge_intent_result() {
+        let repos = TrialRepos::new();
+        let fixture = Fixture::for_trial(&repos);
+        assert_eq!(
+            fixture.bypass_report().bypass,
+            Some(MergeBypassVerdict::Clean { checked_commits: 0 })
+        );
+        for name in ["first", "second"] {
+            let (old, merged) = repos.thala_merge(name);
+            fixture.record_thala_merge("trial-a", name, &old, &merged);
+        }
+        repos.push(TRIAL);
+        let report = fixture.bypass_report();
+        assert_eq!(
+            report.bypass,
+            Some(MergeBypassVerdict::Clean { checked_commits: 2 })
+        );
+        assert!(!blocks_on_bypass(&fixture, &report));
+        // 沒跑 bypass audit 也不得當 Clean：報表欄為 None，定稿鎖 (m) 阻擋。
+        let report = fixture.report();
+        assert_eq!(report.bypass, None);
+        assert!(blocks_on_bypass(&fixture, &report));
+    }
+
+    /// F-BYP2：GitHub 上 trial 被手動推了一個非 Thala merge 的 commit → Bypassed{[c]}；
+    /// 該 commit 只在 origin，受管 repo 的本地分支沒有，證明稽核讀的是 fetch 下來的 trial。
+    #[test]
+    fn x3_merge_bypass_verdict_rejects_foreign_first_parent() {
+        let repos = TrialRepos::new();
+        let fixture = Fixture::for_trial(&repos);
+        let (old, merged) = repos.thala_merge("first");
+        fixture.record_thala_merge("trial-a", "first", &old, &merged);
+        repos.push(TRIAL);
+        let origin = repos.origin();
+        let manual = repos.commit(&origin, &[&merged], "manual push");
+        repos.git(&origin, &["update-ref", TRIAL, &manual, &merged]);
+        assert_eq!(repos.tip(&repos.managed(), TRIAL), merged);
+
+        let report = fixture.bypass_report();
+        assert_eq!(
+            report.bypass,
+            Some(MergeBypassVerdict::Bypassed {
+                foreign_commits: vec![manual.clone()]
+            })
+        );
+        assert!(blocks_on_bypass(&fixture, &report));
+        // 之後的 Thala merge 不會洗掉鏈上較早的手動 commit。
+        let next = repos.commit(&origin, &[&manual], "Thala merge second");
+        fixture.record_thala_merge("trial-a", "second", &manual, &next);
+        repos.git(&origin, &["update-ref", TRIAL, &next, &manual]);
+        assert_eq!(
+            fixture.bypass_report().bypass,
+            Some(MergeBypassVerdict::Bypassed {
+                foreign_commits: vec![manual]
+            })
+        );
+    }
+
+    /// F-BYP3（本包部分）：Clean、Bypassed、讀不到三種結局之後 `refs/thala/audit/` 皆為空。
+    /// 殘留被 exit-gate 計入由 WP17 的 ref 分類表測試，本測試不涵蓋。
+    #[test]
+    fn m5_byp3_audit_ref_deleted_and_counted_in_cleanup() {
+        let repos = TrialRepos::new();
+        let fixture = Fixture::for_trial(&repos);
+        let (old, merged) = repos.thala_merge("first");
+        fixture.record_thala_merge("trial-a", "first", &old, &merged);
+        repos.push(TRIAL);
+        assert!(matches!(
+            fixture.bypass_report().bypass,
+            Some(MergeBypassVerdict::Clean { checked_commits: 1 })
+        ));
+        assert_eq!(repos.audit_refs(), "");
+
+        let origin = repos.origin();
+        let manual = repos.commit(&origin, &[&merged], "manual push");
+        repos.git(&origin, &["update-ref", TRIAL, &manual, &merged]);
+        assert!(matches!(
+            fixture.bypass_report().bypass,
+            Some(MergeBypassVerdict::Bypassed { .. })
+        ));
+        assert_eq!(repos.audit_refs(), "");
+
+        repos.git(&origin, &["update-ref", "-d", TRIAL]);
+        assert_eq!(
+            fixture.bypass_report().bypass,
+            Some(MergeBypassVerdict::TargetUnreadable)
+        );
+        assert_eq!(repos.audit_refs(), "");
+    }
+
+    /// F-BYP4：fetch 失敗（origin 移除）或 trial 分支不存在 → TargetUnreadable，定稿鎖 (m) 阻擋。
+    #[test]
+    fn m5_byp4_target_unreadable_is_not_clean() {
+        let repos = TrialRepos::new();
+        let fixture = Fixture::for_trial(&repos);
+        let (old, merged) = repos.thala_merge("first");
+        fixture.record_thala_merge("trial-a", "first", &old, &merged);
+        repos.push(TRIAL);
+        repos.git(&repos.origin(), &["update-ref", "-d", TRIAL]);
+        let report = fixture.bypass_report();
+        assert_eq!(report.bypass, Some(MergeBypassVerdict::TargetUnreadable));
+        assert!(blocks_on_bypass(&fixture, &report));
+
+        repos.push(TRIAL);
+        repos.git(&repos.managed(), &["remote", "remove", "origin"]);
+        let report = fixture.bypass_report();
+        assert_eq!(report.bypass, Some(MergeBypassVerdict::TargetUnreadable));
+        assert!(blocks_on_bypass(&fixture, &report));
+        assert_eq!(repos.audit_refs(), "");
+    }
+
+    /// F-BYP6：證據 commit 在獨立的 evidence 分支 → trial 鏈全為 merge 結果、Clean；
+    /// 把同一個證據 commit 推進 trial → Bypassed。
+    #[test]
+    fn m5_byp6_trial_branch_contains_only_thala_merges_evidence_on_separate_branch() {
+        let repos = TrialRepos::new();
+        let fixture = Fixture::for_trial(&repos);
+        let (old, merged) = repos.thala_merge("first");
+        fixture.record_thala_merge("trial-a", "first", &old, &merged);
+        let managed = repos.managed();
+        let evidence = repos.commit(&managed, &[&merged], "m5 evidence");
+        repos.git(
+            &managed,
+            &["update-ref", "refs/heads/m5-evidence", &evidence],
+        );
+        repos.push(TRIAL);
+        repos.push("refs/heads/m5-evidence");
+        assert_eq!(
+            fixture.bypass_report().bypass,
+            Some(MergeBypassVerdict::Clean { checked_commits: 1 })
+        );
+
+        repos.git(&managed, &["update-ref", TRIAL, &evidence, &merged]);
+        repos.push(TRIAL);
+        let report = fixture.bypass_report();
+        assert_eq!(
+            report.bypass,
+            Some(MergeBypassVerdict::Bypassed {
+                foreign_commits: vec![evidence]
+            })
+        );
+        assert!(blocks_on_bypass(&fixture, &report));
+    }
+
+    /// 暫存 ref 刪除失敗：輸出錯誤、verdict 維持原值，殘留留給 exit-gate 的 ref 分類計入（WP17）。
+    #[cfg(unix)]
+    #[test]
+    fn m5_report_bypass_delete_failure_keeps_verdict_and_reports() {
+        use std::os::unix::fs::PermissionsExt;
+        let repos = TrialRepos::new();
+        let fixture = Fixture::for_trial(&repos);
+        let (old, merged) = repos.thala_merge("first");
+        fixture.record_thala_merge("trial-a", "first", &old, &merged);
+        repos.push(TRIAL);
+        let git = Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap();
+        assert!(git.status.success());
+        let wrapper = repos.dir.path().join("git-no-delete");
+        fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\ncase \" $* \" in *\" update-ref -d \"*) exit 1;; esac\nexec '{}' \"$@\"\n",
+                String::from_utf8(git.stdout).unwrap().trim()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+        let output = fixture
+            .bypass_command(Some("m5-trial"))
+            .env("THALA_GIT_BIN", &wrapper)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("刪除失敗"));
+        let report: CohortReportView = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            report.bypass,
+            Some(MergeBypassVerdict::Clean { checked_commits: 1 })
+        );
+        let residual = repos.audit_refs();
+        assert!(
+            residual.starts_with(&merged) && residual.contains("refs/thala/audit/"),
+            "{residual}"
+        );
+    }
+
+    /// `--target-ref` 只接受凍結的 trial_branch：inject／evidence 分支 → REFUSED，不 fetch、不寫任何列。
+    #[test]
+    fn m5_report_bypass_target_ref_must_be_trial_branch() {
+        let repos = TrialRepos::new();
+        let fixture = Fixture::for_trial(&repos);
+        // 登記時排入的讀回請求先服務掉，否則 report 會沿用它、看不出 REFUSED 之前是否已寫入。
+        let intervention =
+            fixture.break_glass(None, InterventionSourceKind::MainAgentDeclared, now());
+        let issue = fixture.follow_up(&intervention, "42");
+        fixture.forge_response(&issue, ForgeResponseKind::NotFound, None, now());
+        let requests = facts::load_forge_refresh_requests(&fixture.store, false)
+            .unwrap()
+            .len();
+        let before = facts_seq(&fixture);
+        for target_ref in ["m5-inject", "m5-evidence", "refs/heads/m5-trial"] {
+            let output = fixture.bypass_run(Some(target_ref));
+            assert_eq!(output.status.code(), Some(3), "{target_ref}");
+            assert!(output.stdout.is_empty(), "{target_ref}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("REFUSED"),
+                "{target_ref}"
+            );
+        }
+        let output = fixture.bypass_run(None);
+        assert_eq!(output.status.code(), Some(2));
+        assert_eq!(before, facts_seq(&fixture));
+        assert_eq!(
+            facts::load_forge_refresh_requests(&fixture.store, false)
+                .unwrap()
+                .len(),
+            requests
+        );
+        assert_eq!(repos.audit_refs(), "");
+        assert_eq!(
+            repos.git(&repos.managed(), &["for-each-ref", "--format=%(refname)"]),
+            "refs/heads/m5-trial\nrefs/remotes/origin/m5-trial"
+        );
+        // 對照：凍結的 trial 分支才會走到唯一的寫入例外（follow-up 讀回請求）。
+        assert!(fixture.bypass_run(Some("m5-trial")).status.success());
+        assert_eq!(
+            facts::load_forge_refresh_requests(&fixture.store, false)
+                .unwrap()
+                .len(),
+            requests + 1
         );
     }
 }

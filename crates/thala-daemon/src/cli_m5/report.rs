@@ -2,6 +2,7 @@
 
 mod assemble;
 mod audit;
+mod bypass;
 mod follow_up;
 mod interventions;
 mod x3;
@@ -85,12 +86,15 @@ pub(crate) fn run(
     }
     let connection = thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
         .map_err(|_| CliError::Store)?;
-    // Refuse a missing freeze before the sole write exception (follow-up refresh requests).
-    if load_active_measurement_freeze(&connection)
-        .map_err(|_| CliError::Store)?
-        .is_none()
-    {
+    // Refuse a missing freeze or a non-trial audit target before the sole write exception
+    // (follow-up refresh requests).
+    let Some((active, _)) =
+        load_active_measurement_freeze(&connection).map_err(|_| CliError::Store)?
+    else {
         return Err(CliError::Input("REFUSED：缺少 active 量測凍結"));
+    };
+    if args.bypass_audit {
+        bypass::check_target_ref(args.target_ref.as_deref(), &active)?;
     }
     let started = Instant::now();
     follow_up::refresh(
@@ -100,6 +104,16 @@ pub(crate) fn run(
         || started.elapsed(),
         std::thread::sleep,
     )?;
+    // Fetch before the report snapshot: a pushed commit's merge intent is recorded before its CAS.
+    let chain = if args.bypass_audit {
+        Some(bypass::first_parent_chain(
+            Path::new(&config.repo_dir),
+            &connection,
+            &active,
+        )?)
+    } else {
+        None
+    };
     let transaction = connection
         .unchecked_transaction()
         .map_err(|_| CliError::Store)?;
@@ -186,6 +200,9 @@ pub(crate) fn run(
     )?;
     interventions::populate(&transaction, &freeze, &mut report)?;
     x3::populate(&transaction, &freeze, &mut report)?;
+    if let Some(chain) = &chain {
+        report.bypass = Some(bypass::verdict(&transaction, chain.as_deref())?);
+    }
     transaction.commit().map_err(|_| CliError::Store)?;
     // witness_check opens its own read transaction, so it runs once the cohort snapshot is closed.
     let retracted_lines = audit::populate(&connection, &mut report)?;
@@ -249,6 +266,10 @@ fn format_text(
         report.restart_lost_jobs,
     ));
     text.push('\n');
+    if let Some(verdict) = &report.bypass {
+        text.push_str(&bypass::text_line(verdict));
+        text.push('\n');
+    }
     text.push_str(&report.blockers.join("；"));
     Ok(text)
 }
